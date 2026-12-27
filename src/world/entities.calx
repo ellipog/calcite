@@ -5501,21 +5501,23 @@ impl Entities {
         return row < self.hot.len() and self.hot[row].valid and self.hot[row].kind_bit == FALLING and self.hot[row].entered < before
     }
 
-    pub fn next_is_item(self, before: u64) -> bool {
+    pub fn next_in_item_streak(self, before: u64, include_others: bool) -> bool {
         if self.cursor >= self.end {
             return false
         }
         let cand_id = self.scheduled(self.cursor) else return false
         let row = self.at.get(cand_id) else return false
-        return row < self.hot.len() and self.hot[row].valid and self.hot[row].kind_bit == 1 and self.hot[row].entered < before
+        if row >= self.hot.len() or not self.hot[row].valid or self.hot[row].entered >= before { return false }
+        let kind = self.hot[row].kind_bit
+        return kind == 1 or (include_others and (kind == 2 or kind == 16))
     }
 
-    /// Ticks consecutive `ItemEntity` entries in `tick_list` before `before` (and before any
-    /// earlier `CompactFalling`) without per-item round-trips to `Network`.
-    pub fn tick_item_streak<B: CollisionBlocks + EntityTicking + Rain + Gateways, S: StackSizes + Wearing>(mut self, before: u64, f: Facts, m: MovementStates, t: BodyFacts, types: DamageTypes, codecs: S, blocks: mut B, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) -> (usize, i32, i32, i32, i32?) {
+    /// Tick consecutive items, orbs and grounded arrows until the server has work to do.
+    pub fn tick_item_streak<B: CollisionBlocks + EntityTicking + Rain + Gateways, S: StackSizes + Wearing>(mut self, before: u64, f: Facts, m: MovementStates, t: BodyFacts, types: DamageTypes, codecs: S, blocks: mut B, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>, players: List<Follower>, include_others: bool) -> (usize, i32, i32, i32, i32?) {
         if self.cut_active or self.frozen or self.yielded_id() != none or self.crash_test != none or self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or not self.riders.is_empty() or not self.unseated.is_empty() or not self.landing.is_empty() or not self.iso_done.is_empty() {
             return (0usize, -1, 0, 0, none)
         }
+        self.count_tnt()
         if let done = self.ticking.take() {
             self.ride_done(done.0, done.1)
             if not self.riders.is_empty() or not self.unseated.is_empty() {
@@ -5540,9 +5542,19 @@ impl Entities {
                 break
             }
             let h = self.hot[row]
-            // Items in portals need the server to read the destination before they tick.
-            if not h.valid or h.kind_bit != 1 or h.removed or not h.fast_not_slow {
-                break
+            if not h.valid or h.removed { break }
+            if h.kind_bit == 1 {
+                if not h.fast_not_slow { break }
+            } else {
+                if not include_others or (h.kind_bit != 2 and h.kind_bit != 16) or not self.riding_players.is_empty() { break }
+                // Leave portal changes and one-turn exclusions to the normal dispatch.
+                if h.portal_open != self.portal_open or h.end_open != self.end_portal_open or self.stuck == some(cand_id) or self.end_stuck == some(cand_id) { break }
+                if h.kind_bit == 16 {
+                    // A grounded arrow can lose its support but won't fly until its next turn.
+                    let slot = self.stores[self.home[row]].rows[self.offset[row]] else break
+                    let Entity.Arrow(a) = slot.value else break
+                    if not a.in_ground() or a.trident or a.body.no_physics or a.body.portal_process != none or self.has_compact_falling() { break }
+                } else if not h.fast_not_slow { break }
             }
             // One that rides something ticks after it, and what rides one ticks after that. A player
             // riding something else is no reason to stop: no item's tick gives a mob an effect they'd
@@ -5571,7 +5583,15 @@ impl Entities {
             }
             let taken = self.take_live_row(row) else continue
             sounds.clear()
-            self.tick_item_box(row, taken, f, m, t, types, codecs, blocks, min_y, fast_lava, mut sounds)
+            // An orb takes others in before it sets this, so what the last turn made mustn't count.
+            self.heard = 0
+            if h.kind_bit == 2 {
+                self.tick_orb(row, taken, f, m, t, types, blocks, min_y, fast_lava, players, mut sounds)
+            } else if h.kind_bit == 16 {
+                self.tick_arrow(row, taken, f, m, t, codecs, blocks, min_y, fast_lava, players, mut sounds)
+            } else {
+                self.tick_item_box(row, taken, f, m, t, types, codecs, blocks, min_y, fast_lava, mut sounds)
+            }
             ran += 1
             if not sounds.is_empty() or self.left_by_ticks() or self.has_listener(cand_id) or not self.entity_asks.is_empty() or not blocks.item_streak_clean() {
                 return (ran, entity_type_index("minecraft:item"), last_ccx, last_ccz, some(cand_id))
@@ -12343,48 +12363,6 @@ impl Entities {
             }
             return (false, handled, kind, packed, attrs)
         }
-        // Metadata changes still need the stack and rocket codecs in Network.track_thrown.
-        if kind == 6u8 and not self.nonlocal(idx) {
-            self.ensure_frozen_handle(idx)
-            if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
-                if let Entity.Thrown(p) = mut slot.value {
-                    if not p.item_dirty and not p.data.is_dirty() {
-                        if tr.section_changed or p.body.needs_sync or ticking {
-                            tr.send_thrown_changes(mut p.body, false, mut out)
-                            // The tracker emits a marker even when there is no metadata to pack.
-                            out.retain(|s| match s {
-                                Sent.Dirty => false,
-                                _ => true,
-                            })
-                            tr.section_changed = false
-                        }
-                        if has_hot { self.hot[idx].needs_sync = p.body.needs_sync }
-                        return (false, true, kind, none, List<Snapshot>())
-                    }
-                }
-            }
-        }
-        // An interaction or a display with no values to send runs where it is, as thousands may stand
-        // still; one whose values changed goes by Network.track_prop.
-        if kind == 20u8 and not self.nonlocal(idx) {
-            self.ensure_frozen_handle(idx)
-            if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
-                if let Entity.Prop(p) = mut slot.value {
-                    if not p.data.is_dirty() {
-                        if tr.section_changed or p.body.needs_sync or ticking {
-                            tr.send_thrown_changes(mut p.body, false, mut out)
-                            out.retain(|s| match s {
-                                Sent.Dirty => false,
-                                _ => true,
-                            })
-                            tr.section_changed = false
-                        }
-                        if has_hot { self.hot[idx].needs_sync = p.body.needs_sync }
-                        return (false, true, kind, none, List<Snapshot>())
-                    }
-                }
-            }
-        }
         if kind == 1u8 {
             let handled = self.track_item_send(id, mut tr, ticking, mut out)
             return (false, handled, kind, none, List<Snapshot>())
@@ -12400,6 +12378,59 @@ impl Entities {
         if kind == 14u8 {
             let (handled, pk) = self.track_cart_send(id, mut tr, ticking, mut out)
             return (false, handled, kind, pk, List<Snapshot>())
+        }
+        // Dirty values still need the type-specific metadata codecs in Network.
+        // Fireballs also bundle projectile power with motion, even with clean data.
+        if not self.nonlocal(idx) and kind != 10u8 and kind != 16u8 and kind != 21u8 {
+            self.ensure_frozen_handle(idx)
+            if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
+                if let entity = mut slot.value {
+                    let sync = match mut entity {
+                        Entity.Thrown(p) => track_plain(mut tr, mut p.body, p.item_dirty or p.data.is_dirty(), ticking, mut out),
+                        Entity.Eye(p) => track_plain(mut tr, mut p.body, p.item_dirty or p.data.is_dirty(), ticking, mut out),
+                        Entity.Cloud(p) => track_plain(mut tr, mut p.body, p.data.is_dirty(), ticking, mut out),
+                        Entity.Crystal(p) => track_plain(mut tr, mut p.body, p.data.is_dirty(), ticking, mut out),
+                        Entity.Boat(p) => track_plain(mut tr, mut p.body, p.data.is_dirty(), ticking, mut out),
+                        Entity.Knot(p) => track_plain(mut tr, mut p.body, p.data.is_dirty(), ticking, mut out),
+                        Entity.Fangs(p) => track_plain(mut tr, mut p.body, p.data.is_dirty(), ticking, mut out),
+                        Entity.Bolt(p) => track_plain(mut tr, mut p.body, p.data.is_dirty(), ticking, mut out),
+                        Entity.Omen(p) => track_plain(mut tr, mut p.body, p.data.is_dirty(), ticking, mut out),
+                        Entity.Prop(p) => track_plain(mut tr, mut p.body, p.data.is_dirty(), ticking, mut out),
+                        Entity.Orb(o) => {
+                            if o.value_changed or o.flags_changed or o.frozen_changed or o.named.is_dirty() {
+                                none
+                            } else {
+                                if tr.section_changed or o.body.needs_sync or ticking {
+                                    tr.send_changes(mut o.body, none, (List<u8>(), List<u8>()), none, none, mut out)
+                                    tr.section_changed = false
+                                }
+                                some(o.body.needs_sync)
+                            }
+                        },
+                        Entity.Arrow(a) => {
+                            if a.data.is_dirty() {
+                                none
+                            } else {
+                                if tr.section_changed or a.body.needs_sync or ticking {
+                                    tr.send_arrow_changes(mut a.body, false, mut out)
+                                    tr.section_changed = false
+                                }
+                                some(a.body.needs_sync)
+                            }
+                        },
+                        _ => none,
+                    }
+                    if let needs_sync = sync {
+                        // The tracker marks the metadata position even if nothing changed.
+                        out.retain(|s| match s {
+                            Sent.Dirty => false,
+                            _ => true,
+                        })
+                        if has_hot { self.hot[idx].needs_sync = needs_sync }
+                        return (false, true, kind, none, List<Snapshot>())
+                    }
+                }
+            }
         }
         return (false, false, kind, none, List<Snapshot>())
     }
@@ -19586,16 +19617,6 @@ impl Entities {
         return can_merge(o, pick, value)
     }
 
-    // The orb `id`, where it's here and an orb, to read.
-    fn orb_view(self, id: i32) -> ExperienceOrb? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return none
-        let Entity.Orb(o) = slot.value else return none
-        return some(o.copy())
-    }
-
     /// A tick of every entity there is that ticks, as `ServerLevel.tick` runs its tick list, among
     /// `blocks`, in a level whose floor is `min_y`, where lava's fast if `fast_lava`, with no
     /// players for orbs to follow; the sounds they play go to `sounds`.
@@ -21186,7 +21207,10 @@ impl Entities {
                 }
                 return false
             },
-            Entity.Arrow(_) | Entity.Thrown(_) | Entity.Fireball(_) => return true,
+            // portals_coming previews only airborne arrows. A pending trip still
+            // needs portals_due, and tick_one materializes compact falling blocks.
+            Entity.Arrow(a) => return not a.in_ground() or a.body.portal_process != none or a.body.vehicle != none or self.has_compact_falling(),
+            Entity.Thrown(_) | Entity.Fireball(_) => return true,
             Entity.Item(i) => return i.body.portal_process != none,
             Entity.Orb(o) => return o.body.portal_process != none,
             Entity.Cloud(c) => return c.body.portal_process != none,
@@ -22577,6 +22601,8 @@ impl Entities {
             Entity.Item(_) => 1u8,
             Entity.Cart(_) => 5u8,
             Entity.Falling(_) => 6u8,
+            Entity.Orb(_) => 7u8,
+            Entity.Arrow(_) => 8u8,
             _ => 0u8,
         }
         if kind == 4u8 {
@@ -22595,6 +22621,10 @@ impl Entities {
             self.tick_cart_box(i, taken, f, m, t, lf, codecs, blocks, min_y, fast_lava, players, mut sounds)
         } else if kind == 6u8 {
             self.tick_falling_box(i, taken, f, m, t, blocks, min_y, mut sounds)
+        } else if kind == 7u8 {
+            self.tick_orb(i, taken, f, m, t, lf.damage, blocks, min_y, fast_lava, players, mut sounds)
+        } else if kind == 8u8 {
+            self.tick_arrow(i, taken, f, m, t, codecs, blocks, min_y, fast_lava, players, mut sounds)
         } else {
             self.tick_other(i, unbox_entity(taken), ticks, f, m, t, lf, codecs, blocks, min_y, fast_lava, players, mut sounds)
         }
@@ -22661,7 +22691,7 @@ impl Entities {
         match taken {
             // `tick_at` handles Mob, Stand, Item, TNT, and Cart through their box-backed paths.
             Entity.Item(e) => self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Item(e))),
-            Entity.Orb(o) => self.tick_orb(i, o, f, m, t, lf.damage, blocks, min_y, fast_lava, players, mut sounds),
+            Entity.Orb(_) | Entity.Arrow(_) => panic("tick_at keeps orbs and arrows boxed"),
             Entity.Stand(__sb289) => {
                 let a = unbox_stand(__sb289)
                 self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Stand(box_stand(a))))
@@ -22670,7 +22700,6 @@ impl Entities {
                 let mob = unbox_mob(__mb290)
                 self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Mob(box_mob(mob))))
             },
-            Entity.Arrow(a) => self.tick_arrow(i, a, f, m, t, codecs, blocks, min_y, fast_lava, players, mut sounds),
             Entity.Thrown(p) => self.tick_thrown(i, p, f, m, t, blocks, min_y, fast_lava, players, mut sounds),
             Entity.Cloud(c) => self.tick_cloud(i, c, lf, f, t, blocks, min_y, fast_lava, players, mut sounds),
             Entity.Crystal(c) => self.tick_crystal(i, c, lf, f, t, blocks, mut sounds),
@@ -27077,18 +27106,22 @@ impl Entities {
     // An arrow's tick, at `i` (CAL-159): to its steps, `tick_start`, its owner found among the
     // level's entities and `players` where it's to fly or it's a loyal trident, which comes back
     // to them from the ground (CAL-214), then its steps, `arrow_steps`.
-    fn tick_arrow<B: CollisionBlocks + Rain + Gateways, S: StackSizes>(mut self, i: usize, arrow: own Arrow, f: Facts, m: MovementStates, t: BodyFacts, codecs: S, blocks: B, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
-        var a = arrow
+    fn tick_arrow<B: CollisionBlocks + Rain + Gateways, S: StackSizes>(mut self, i: usize, taken: own Box<Entity?>, f: Facts, m: MovementStates, t: BodyFacts, codecs: S, blocks: B, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
+        var bx = taken
         var owner: OwnerView? = none
-        if not a.in_ground() or (a.trident and a.loyalty() > 0) {
-            owner = self.owner_of(a.owner, players)
-        }
-        let border = self.border ?? widest_border()
-        if a.tick_start(f, m, t, blocks, min_y, fast_lava, owner, border, mut sounds) {
-            self.arrow_steps(i, a, owner, f, m, t, codecs, blocks, min_y, fast_lava, players, mut sounds)
+        let steps = if let Entity.Arrow(a) = mut bx.value {
+            if not a.in_ground() or (a.trident and a.loyalty() > 0) {
+                owner = self.owner_of(a.owner, players)
+            }
+            let border = self.border ?? widest_border()
+            a.tick_start(f, m, t, blocks, min_y, fast_lava, owner, border, mut sounds)
+        } else { panic("unexpected entity") }
+        if steps {
+            let Entity.Arrow(flying) = unbox_entity(bx) else panic("expected arrow")
+            self.arrow_steps(i, flying, owner, f, m, t, codecs, blocks, min_y, fast_lava, players, mut sounds)
             return
         }
-        self.arrow_done(i, a, sounds.len())
+        self.arrow_done_box(i, bx, sounds.len())
     }
 
     // The arrow at `i` after its level dealt the hits it stopped at (CAL-159): landed on the block
@@ -27242,14 +27275,19 @@ impl Entities {
     // The arrow `a` back at `i` with its tick done, `heard` its sounds: what blocks did that its
     // level's to do kept with its ID, and it moved into its section, or gone (CAL-159).
     fn arrow_done(mut self, i: usize, arrow: own Arrow, heard: usize) {
-        var a = arrow
-        let id = a.body.id
-        self.keep_acted(id, a.body.bounding_box(), a.acted, a.acted_after)
-        a.acted.clear()
-        a.acted_after.clear()
-        let key = section_key(a.body.x, a.body.y, a.body.z)
-        let removed = a.body.removed
-        self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Arrow(a)))
+        self.arrow_done_box(i, box_entity(Entity.Arrow(arrow)), heard)
+    }
+
+    fn arrow_done_box(mut self, i: usize, taken: own Box<Entity?>, heard: usize) {
+        var bx = taken
+        let (id, key, removed) = if let Entity.Arrow(a) = mut bx.value {
+            let id = a.body.id
+            self.keep_acted(id, a.body.bounding_box(), a.acted, a.acted_after)
+            a.acted.clear()
+            a.acted_after.clear()
+            (id, section_key(a.body.x, a.body.y, a.body.z), a.body.removed)
+        } else { panic("unexpected entity") }
+        self.stores[self.home[i]].rows[self.offset[i]] = some(bx)
         self.heard = heard
         if removed {
             self.remove(id)
@@ -35715,27 +35753,33 @@ impl Entities {
 
     // An orb's tick, at `i`: to where it looks for orbs to take in, its look, then the rest; what
     // blocks did that its level's to do kept with its ID, and its sounds heard (D435).
-    fn tick_orb<B: CollisionBlocks + EntityTicking + Rain + Gateways>(mut self, i: usize, orb: own ExperienceOrb, f: Facts, m: MovementStates, t: BodyFacts, types: DamageTypes, blocks: B, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
-        var o = orb
-        // The boats, living shulkers and still happy ghasts about it, which hold it up and which
-        // it moves against, `noCollision` and `move(MoverType.SELF)`'s `getEntityCollisions`
-        // (CAL-1137).
-        o.body.others = self.boat_boxes_near(o.body)
-        o.tick_start(f, m, t, types, blocks, min_y, fast_lava, self.game_time)
-        let id = o.body.id
-        let due = o.merge_due
-        self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Orb(o)))
-        if due {
-            self.scan_merges(id)
+    fn tick_orb<B: CollisionBlocks + EntityTicking + Rain + Gateways>(mut self, i: usize, taken: own Box<Entity?>, f: Facts, m: MovementStates, t: BodyFacts, types: DamageTypes, blocks: B, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
+        var bx = taken
+        let (id, matches) = if let Entity.Orb(o) = mut bx.value {
+            // The boats, living shulkers and still happy ghasts about it, which hold it up and which
+            // it moves against, `noCollision` and `move(MoverType.SELF)`'s `getEntityCollisions`
+            // (CAL-1137).
+            o.body.others = self.boat_boxes_near(o.body)
+            o.tick_start(f, m, t, types, blocks, min_y, fast_lava, self.game_time)
+            (o.body.id, if o.merge_due { self.merge_candidates(o) } else { none })
+        } else { panic("unexpected entity") }
+        // Make the receiver visible before removing any of its neighbours.
+        if let candidates = matches {
+            self.stores[self.home[i]].rows[self.offset[i]] = some(bx)
+            self.merge_orbs(id, candidates)
+            let (_, merged) = self.take_own_row(id) else return
+            bx = merged
         }
-        var after = self.lend_orb(id) else return
-        after.tick_rest(f, m, t, types, blocks, players, self.away, mut sounds)
-        after.body.others.clear()
-        let done = after.body.removed
-        self.keep_acted(id, after.body.bounding_box(), after.acted, after.acted_after)
-        after.acted.clear()
-        after.acted_after.clear()
-        self.give_back_orb(after)
+        let (key, done) = if let Entity.Orb(after) = mut bx.value {
+            after.tick_rest(f, m, t, types, blocks, players, self.away, mut sounds)
+            after.body.others.clear()
+            self.keep_acted(id, after.body.bounding_box(), after.acted, after.acted_after)
+            after.acted.clear()
+            after.acted_after.clear()
+            (section_key(after.body.x, after.body.y, after.body.z), after.body.removed)
+        } else { panic("unexpected entity") }
+        self.stores[self.home[i]].rows[self.offset[i]] = some(bx)
+        if not done { self.move_section(id, key) }
         self.heard = sounds.len()
         if done {
             self.remove(id)
@@ -35744,16 +35788,16 @@ impl Entities {
 
     // `scanForMerges` for the orb `id`: each orb it may take in whose box meets its own, half a
     // block bigger each way, found first, then taken in in the order they were found.
-    fn scan_merges(mut self, id: i32) {
-        let me = self.orb_view(id) else return
+    fn merge_candidates(self, me: ExperienceOrb) -> List<i32>? {
+        let id = me.body.id
         let b = me.body.bounding_box()
         let near = Aabb { min_x: b.min_x - 0.5, min_y: b.min_y - 0.5, min_z: b.min_z - 0.5, max_x: b.max_x + 0.5, max_y: b.max_y + 0.5, max_z: b.max_z + 0.5 }
-        var found = List<i32>()
-        for other in self.find_orbs(near, id) {
-            if other != id and self.orb_merges(other, id, me.value) {
-                found.push(other)
-            }
-        }
+        var found = self.find_orbs(near, id)
+        found.retain(|other| other != id and self.orb_merges(other, id, me.value))
+        return if found.is_empty() { none } else { some(found) }
+    }
+
+    fn merge_orbs(mut self, id: i32, found: List<i32>) {
         for other in found {
             var into = self.lend_orb(id) else return
             var from = self.lend_orb(other) else {
@@ -37451,6 +37495,17 @@ fn tick_count_of(e: Entity) -> i32 {
         Entity.Prop(p) => p.body.tick_count,
         Entity.Custom(p) => p.body.tick_count,
     }
+}
+
+// A clean entity using the ordinary movement packets can stay in its row.
+// Return the sync flag after sending, or none to leave dirty metadata to Network.
+fn track_plain(tr: mut ItemTracker, body: mut Body, dirty: bool, ticking: bool, out: mut List<Sent>) -> bool? {
+    if dirty { return none }
+    if tr.section_changed or body.needs_sync or ticking {
+        tr.send_thrown_changes(mut body, false, mut out)
+        tr.section_changed = false
+    }
+    return some(body.needs_sync)
 }
 
 // What `f` reads of the entity's body where it is, with no copy of it and of the custom data it
