@@ -1278,7 +1278,7 @@ Reserves a villager's future trade batches and sends a preview to the player aft
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 434 | 1.38 | region, server, live | `world_write` | `modded_clients` | version-resilient |
+| 434 | 1.38 | region, server, live | `world_write` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
