@@ -16524,7 +16524,10 @@ pub fn check_zstd_section_jobs(context: ChunkContext, storage: own RecordStore, 
     assert(zstd.is_zstd(patched_zstd) and validate_zstd_frame(patched_zstd) == none, "patch_starts_job zstd frame invalid")
     assert(zstd.decompress(patched_zstd, u64(MAX_SECTION_PAYLOAD))! == patched_plain, "patch_starts_job zstd round-trip mismatch")
 
-    // `IoState.pending_stored` must transparently decompress a pending Zstd snapshot.
+    // `IoState.pending_stored` must transparently decompress a pending Zstd snapshot, and
+    // `Ask.Bulk(true)` / `Ask.Bulk(false)` through `step_io` must carry the pregen flag to the store.
+    var io_asks = Receiver<Ask>()
+    var to_io = io_asks.sender()
     let work_rx = Receiver<Work>()
     let saves_rx = Receiver<Work>()
     let done_rx = Receiver<Done>()
@@ -16536,6 +16539,30 @@ pub fn check_zstd_section_jobs(context: ChunkContext, storage: own RecordStore, 
     var lines = List<Entry>()
     let Tag.Compound(root) = unpack_root(pos, stored, mut lines)! ?? panic("pending_stored root empty") else panic("pending_stored root not compound")
     assert(root["xPos"] == Tag.Int(pos.x) and root["zPos"] == Tag.Int(pos.z), "pending_stored unpacked wrong chunk coords")
+    // First flush writes rev 1 (first save -> mode 2).
+    io.write_ready()
+
+    // Now toggle `Ask.Bulk(true)` through `step_io` and re-save a modified Zstd snapshot: must reach
+    // the store with `pregen = true` (mode 2).
+    to_io.send(Ask.Bulk(true))
+    while step_io(mut io, mut io_asks, false) {}
+    assert(io.bulk, "Ask.Bulk(true) did not set IoState.bulk")
+    var d3 = started_data(context.format, context.table, pos.x, pos.z, context.min_section, context.sections, Tag.Compound(JavaHashMap<String, Tag>()))
+    d3.inhabited_time = 42
+    let z3 = encode_save(context, d3, mut cache, true, none, true) else panic("encode_save z3 failed")
+    io.write(pos, some(z3))
+    io.write_ready()
+
+    // Now toggle `Ask.Bulk(false)` through `step_io` and re-save again: must reach the store with
+    // `pregen = false` (mode 0 delta).
+    to_io.send(Ask.Bulk(false))
+    while step_io(mut io, mut io_asks, false) {}
+    assert(not io.bulk, "Ask.Bulk(false) did not clear IoState.bulk")
+    var d4 = started_data(context.format, context.table, pos.x, pos.z, context.min_section, context.sections, Tag.Compound(JavaHashMap<String, Tag>()))
+    d4.inhabited_time = 99
+    let z4 = encode_save(context, d4, mut cache, true, none, true) else panic("encode_save z4 failed")
+    io.write(pos, some(z4))
+    io.write_ready()
     _ = io.storage.close()
 
     // `ChunkJobs.hand_to_saver` must disable Zstd pre-compression so dynamic worlds do not

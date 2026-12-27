@@ -228,7 +228,7 @@ import storage.pin.{pin_read}
 import storage.region.{External, Stored, file_name as region_file, index_of, saved_times, unpack, write_chunks_again}
 import storage.regions.{ChunkRead, RegionStorage, unpack_root}
 import storage.section_delta.{MAX_SECTION_PAYLOAD, SectionEntry, decode_section_entry, validate_section_entry, validate_zstd_frame, wire_section_revision}
-import storage.store.{JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RecordStore, RevisionRead, RevisionWrite, StoreId, WorldId, changed_elsewhere, keep_late, revision_start, revision_step}
+import storage.store.{JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RecordStore, RevisionRead, RevisionWrite, SectionJournalItem, StoreId, WorldId, changed_elsewhere, keep_late, revision_start, revision_step}
 import storage.world.{LEVEL_QUOTA, join, read_gzipped, replace_file}
 import world.pos.{ChunkPos}
 
@@ -6723,16 +6723,16 @@ impl LiveProviderJournal {
 
     /// As `Journal.fail_syncs`, of the entities' and the points of interest's, and of the chunks' by
     /// section once it's there.
-    pub fn fail_syncs(self, count: u32) {
+    pub fn fail_syncs(self, count: u32, works: u32 = 0) {
         var from = self.journal.value.share()
         var put = from.sender()
         var journal = from.wait()!
-        journal.fail_syncs(count)
+        journal.fail_syncs(count, works)
         put.send(journal)
         var s_from = self.sections.value.share()
         var s_put = s_from.sender()
         var section = s_from.wait()!
-        if let s = mut section { s.fail_syncs(count) }
+        if let s = mut section { s.fail_syncs(count, works) }
         s_put.send(section)
     }
 
@@ -6880,7 +6880,7 @@ impl JournalReplay for LiveProviderJournal {
         return out
     }
 
-    fn sync_sections_zstd_batch_or_restore(mut self, id: StoreId, items: mut List<(ChunkPos, u64, u64, List<u8>)>) -> List<JournalWrite> ! String {
+    fn sync_sections_mixed_batch_or_restore(mut self, id: StoreId, items: mut List<SectionJournalItem>) -> List<JournalWrite> ! String {
         if items.is_empty() { return List<JournalWrite>() }
         if id.world != self.live.world or id.dimension != self.dimension { fail "the journal belongs to another store" }
         let names = id.dimension.split(":")
@@ -6890,38 +6890,63 @@ impl JournalReplay for LiveProviderJournal {
         // Validate every item before taking payloads out of `items` so a mid-batch failure leaves
         // `items` completely intact in its original order.
         var keys = List<String>()
+        var kinds = List<u8>()
         keys.reserve(count)
-        for (pos, base_n, next_n, zbytes) in items {
-            let key = spatial_key(folder.copy(), pos)
-            if not section_key(key) { fail "a section entry needs a chunk record key" }
-            if next_n == 0 or next_n <= base_n { fail "the section journal has mismatched revisions" }
-            if zbytes.len() > MAX_SECTION_PAYLOAD { fail "invalid compressed section snapshot" }
-            if let why = validate_zstd_frame(zbytes) { fail why }
-            if 16 + zbytes.len() > usize(4294967295u32) - key.len() - RECORD_HEAD - BATCH_HEAD {
-                fail "section record is too large for a journal batch"
+        kinds.reserve(count)
+        for item in items {
+            match item {
+                SectionJournalItem.Encoded(pos, entry, payload) => {
+                    let key = spatial_key(folder.copy(), pos)
+                    if not section_key(key) { fail "a section entry needs a chunk record key" }
+                    if payload.len() > usize(4294967295u32) - key.len() - RECORD_HEAD - BATCH_HEAD {
+                        fail "section record is too large for a journal batch"
+                    }
+                    let (base, revision, snapshot) = if let e = entry { (e.base, e.revision, e.snapshot) } else { (0u64, 1u64, true) }
+                    if (try validate_section_entry(payload, snapshot)) != (base, revision) { fail "the section journal has mismatched revisions" }
+                    keys.push(key)
+                    kinds.push(if snapshot { KIND_SECTION_SNAPSHOT } else { KIND_SECTION_DELTA })
+                },
+                SectionJournalItem.Zstd(pos, base_n, next_n, zbytes) => {
+                    let key = spatial_key(folder.copy(), pos)
+                    if not section_key(key) { fail "a section entry needs a chunk record key" }
+                    if next_n == 0 or next_n <= base_n { fail "the section journal has mismatched revisions" }
+                    if zbytes.len() > MAX_SECTION_PAYLOAD { fail "invalid compressed section snapshot" }
+                    if let why = validate_zstd_frame(zbytes) { fail why }
+                    if 16 + zbytes.len() > usize(4294967295u32) - key.len() - RECORD_HEAD - BATCH_HEAD {
+                        fail "section record is too large for a journal batch"
+                    }
+                    keys.push(key)
+                    kinds.push(KIND_SECTION_SNAPSHOT_ZSTD)
+                },
             }
-            keys.push(key)
         }
-        var meta = List<(ChunkPos, u64, u64, List<u8>)>()
+        // Keep metadata (and zstd payloads) alongside `entries` so failure restores `items` in order
+        // without copying uncompressed payloads.
+        var kept = List<SectionJournalItem>()
         var entries = List<(String, u64, List<u8>)>()
         var force = List<bool>()
-        var kinds = List<u8>()
-        meta.reserve(count)
+        kept.reserve(count)
         entries.reserve(count)
         force.reserve(count)
-        kinds.reserve(count)
         items.reverse()
         var k = 0usize
-        while let (pos, base_n, next_n, zbytes) = items.pop() {
-            var jpayload = List<u8>()
-            jpayload.reserve(16 + zbytes.len())
-            put_u64_le(mut jpayload, base_n)
-            put_u64_le(mut jpayload, next_n)
-            jpayload.extend(zbytes)
-            meta.push((pos, base_n, next_n, zbytes))
-            entries.push((keys[k].copy(), 0u64, jpayload))
+        while let item = items.pop() {
+            match item {
+                SectionJournalItem.Encoded(pos, entry, payload) => {
+                    kept.push(SectionJournalItem.Encoded(pos, entry, List<u8>()))
+                    entries.push((keys[k].copy(), 0u64, payload))
+                },
+                SectionJournalItem.Zstd(pos, base_n, next_n, zbytes) => {
+                    var jpayload = List<u8>()
+                    jpayload.reserve(16 + zbytes.len())
+                    put_u64_le(mut jpayload, base_n)
+                    put_u64_le(mut jpayload, next_n)
+                    jpayload.extend(zbytes)
+                    kept.push(SectionJournalItem.Zstd(pos, base_n, next_n, zbytes))
+                    entries.push((keys[k].copy(), 0u64, jpayload))
+                },
+            }
             force.push(true)
-            kinds.push(KIND_SECTION_SNAPSHOT_ZSTD)
             k += 1
         }
         var lines = List<Entry>()
@@ -6940,8 +6965,15 @@ impl JournalReplay for LiveProviderJournal {
             var section_log = Journal.open(setup, world, mut lines)
             if not section_log.active() {
                 send_section.send(none)
-                meta.reverse()
-                while let m = meta.pop() { items.push(m) }
+                kept.reverse()
+                entries.reverse()
+                while let slot = kept.pop() {
+                    let (_, _, payload) = entries.pop()!
+                    match slot {
+                        SectionJournalItem.Encoded(pos, entry, _) => items.push(SectionJournalItem.Encoded(pos, entry, payload)),
+                        SectionJournalItem.Zstd(pos, base_n, next_n, zbytes) => items.push(SectionJournalItem.Zstd(pos, base_n, next_n, zbytes)),
+                    }
+                }
                 fail "the section journal could not be opened"
             }
             section_log.publish_to(self.live.copy())
@@ -6955,19 +6987,41 @@ impl JournalReplay for LiveProviderJournal {
         let batch = section_log.seq
         send_section.send(some(section_log))
         if not synced {
-            meta.reverse()
-            while let m = meta.pop() { items.push(m) }
+            kept.reverse()
+            entries.reverse()
+            while let slot = kept.pop() {
+                let (_, _, payload) = entries.pop()!
+                match slot {
+                    SectionJournalItem.Encoded(pos, entry, _) => items.push(SectionJournalItem.Encoded(pos, entry, payload)),
+                    SectionJournalItem.Zstd(pos, base_n, next_n, zbytes) => items.push(SectionJournalItem.Zstd(pos, base_n, next_n, zbytes)),
+                }
+            }
             fail "the provider section mutation could not be synced"
         }
         var out = List<JournalWrite>()
         out.reserve(count)
-        meta.reverse()
+        kept.reverse()
+        entries.reverse()
         var i = 0usize
-        while let (pos, base_n, next_n, zbytes) = meta.pop() {
+        while let slot = kept.pop() {
+            let (_, _, payload) = entries.pop()!
             let order = JournalRevision { tick: 0, saver: false, prefix: prefix.copy(), file: file, batch: batch, index: i }
-            let base: [u8; 16]? = if base_n == 0 { none } else { some(wire_section_revision(base_n)) }
-            let provider = ProviderRevision { base: base, next: wire_section_revision(next_n) }
-            out.push(JournalWrite { id: id.copy(), kind: RecordKind.Chunk, pos: pos, nbt: none, sections: none, section_bytes: some(zbytes), section_zstd: true, revision: order, provider: some(provider) })
+            match slot {
+                SectionJournalItem.Encoded(pos, entry, _) => {
+                    let provider = if let e = entry {
+                        let base: [u8; 16]? = if e.base == 0 { none } else { some(wire_section_revision(e.base)) }
+                        ProviderRevision { base: base, next: wire_section_revision(e.revision) }
+                    } else {
+                        ProviderRevision { base: none, next: wire_section_revision(1) }
+                    }
+                    out.push(JournalWrite { id: id.copy(), kind: RecordKind.Chunk, pos: pos, nbt: none, sections: entry, section_bytes: some(payload), revision: order, provider: some(provider) })
+                },
+                SectionJournalItem.Zstd(pos, base_n, next_n, zbytes) => {
+                    let base: [u8; 16]? = if base_n == 0 { none } else { some(wire_section_revision(base_n)) }
+                    let provider = ProviderRevision { base: base, next: wire_section_revision(next_n) }
+                    out.push(JournalWrite { id: id.copy(), kind: RecordKind.Chunk, pos: pos, nbt: none, sections: none, section_bytes: some(zbytes), section_zstd: true, revision: order, provider: some(provider) })
+                },
+            }
             i += 1
         }
         return out

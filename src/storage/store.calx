@@ -519,6 +519,14 @@ fn a_batch_grows_only_as_the_instance_answers_in_time() {
     assert(next_batch(20000000, bound, 30000000) == 1)
 }
 
+/// One section record handed to `JournalReplay.sync_sections_mixed_batch_or_restore`:
+/// either an uncompressed format-3 entry `(pos, entry?, payload)` or a Zstd-compressed
+/// canonical snapshot `(pos, base_rev, next_rev, zstd_frame)`.
+pub enum SectionJournalItem {
+    Encoded(ChunkPos, SectionEntry?, List<u8>)
+    Zstd(ChunkPos, u64, u64, List<u8>)
+}
+
 pub interface JournalReplay {
     fn snapshot(self, id: StoreId) -> List<JournalWrite> ! String
 
@@ -557,14 +565,44 @@ pub interface JournalReplay {
     // Syncs Zstd-compressed canonical section snapshots `(pos, base, next, zbytes)` in one batch,
     // preserving `items` untouched on failure.
     fn sync_sections_zstd_batch_or_restore(mut self, id: StoreId, items: mut List<(ChunkPos, u64, u64, List<u8>)>) -> List<JournalWrite> ! String {
+        var mixed = List<SectionJournalItem>()
+        mixed.reserve(items.len())
+        items.reverse()
+        while let (pos, base_n, next_n, zbytes) = items.pop() {
+            mixed.push(SectionJournalItem.Zstd(pos, base_n, next_n, zbytes))
+        }
+        return match self.sync_sections_mixed_batch_or_restore(id, mut mixed) {
+            ok(done) => done,
+            err(why) => {
+                mixed.reverse()
+                while let item = mixed.pop() {
+                    if let SectionJournalItem.Zstd(pos, base_n, next_n, zbytes) = item {
+                        items.push((pos, base_n, next_n, zbytes))
+                    }
+                }
+                fail why
+            },
+        }
+    }
+
+    // Syncs a mixed batch of uncompressed format-3 entries and Zstd-compressed canonical section
+    // snapshots in ONE atomic journal batch, preserving `items` untouched on failure.
+    fn sync_sections_mixed_batch_or_restore(mut self, id: StoreId, items: mut List<SectionJournalItem>) -> List<JournalWrite> ! String {
         var decoded = List<(ChunkPos, SectionEntry?, List<u8>)>()
         decoded.reserve(items.len())
-        for (pos, base_n, next_n, zbytes) in items {
-            var raw = try decompress_section_snapshot(zbytes)
-            set_u64_le(mut raw, 0, base_n)
-            set_u64_le(mut raw, 8, next_n)
-            let entry: SectionEntry? = if base_n == 0 and next_n == 1 { none } else { some(try decode_section_entry(raw.copy(), true)) }
-            decoded.push((pos, entry, raw))
+        for item in items {
+            match item {
+                SectionJournalItem.Encoded(pos, entry, payload) => {
+                    decoded.push((pos, entry.copy(), payload.copy()))
+                },
+                SectionJournalItem.Zstd(pos, base_n, next_n, zbytes) => {
+                    var raw = try decompress_section_snapshot(zbytes)
+                    set_u64_le(mut raw, 0, base_n)
+                    set_u64_le(mut raw, 8, next_n)
+                    let entry: SectionEntry? = if base_n == 0 and next_n == 1 { none } else { some(try decode_section_entry(raw.copy(), true)) }
+                    decoded.push((pos, entry, raw))
+                },
+            }
         }
         let out = try self.sync_sections_encoded_batch(id, decoded)
         items.clear()
@@ -1926,53 +1964,33 @@ impl Repair {
     }
 
     // Like `journal_all`, with the bytes of each chunk by section back in `writes` where it fails, as
-    // nothing else has them. Mixed Zstd + uncompressed section batches are synced in two journal
-    // batches rather than decompressing the Zstd items on the store thread.
+    // nothing else has them. Mixed Zstd + uncompressed section batches are synced in ONE atomic
+    // journal batch (with per-record kinds) so Zstd payloads are never decompressed on the store
+    // thread and a failed sync can never leave a partial batch synced.
     fn journal_all_or_restore(mut self, id: StoreId, kind: RecordKind, writes: mut List<JournalWrite>) -> List<JournalWrite> ! String {
         let total = writes.len()
-        var zstd_idx = List<usize>()
-        var plain_idx = List<usize>()
+        var by_section = 0usize
+        var has_zstd = false
         // Encode/validate everything that can fail before taking any payload out of `writes`.
         for i in 0..total {
             if writes[i].section_zstd {
                 if writes[i].section_bytes == none or writes[i].provider == none {
                     fail "invalid compressed section snapshot"
                 }
-                zstd_idx.push(i)
+                has_zstd = true
+                by_section += 1
             } else {
                 if writes[i].section_bytes == none {
                     var encoded: List<u8>? = none
                     if let entry = writes[i].sections { encoded = some(try entry.encode()) }
                     writes[i].section_bytes = encoded
                 }
-                if writes[i].section_bytes != none { plain_idx.push(i) }
+                if writes[i].section_bytes != none { by_section += 1 }
             }
         }
-        let by_section = zstd_idx.len() + plain_idx.len()
         if by_section > 0 {
             if by_section < total { fail "a journal batch has chunks by section or whole records, not both" }
-            if plain_idx.is_empty() {
-                var zitems = List<(ChunkPos, u64, u64, List<u8>)>()
-                zitems.reserve(total)
-                for i in 0..total {
-                    let p = writes[i].provider!
-                    let base_n = if let b = p.base { section_revision(b) ?? 0u64 } else { 0u64 }
-                    let next_n = section_revision(p.next) ?? 1u64
-                    zitems.push((writes[i].pos, base_n, next_n, writes[i].section_bytes.take()!))
-                }
-                return match self.journal.sync_sections_zstd_batch_or_restore(id, mut zitems) {
-                    ok(done) => done,
-                    err(why) => {
-                        zitems.reverse()
-                        for write in mut writes {
-                            let (_, _, _, zbytes) = zitems.pop()!
-                            write.section_bytes = some(zbytes)
-                        }
-                        fail why
-                    },
-                }
-            }
-            if zstd_idx.is_empty() {
+            if not has_zstd {
                 var sections = List<(ChunkPos, SectionEntry?, List<u8>)>()
                 sections.reserve(total)
                 for write in mut writes { sections.push((write.pos, write.sections.take(), write.section_bytes.take()!)) }
@@ -1989,65 +2007,36 @@ impl Repair {
                     },
                 }
             }
-            // Mixed batch: sync uncompressed section writes and Zstd snapshots in two separate
-            // journal batches so Zstd payloads are never decompressed on the store thread.
-            var plain_items = List<(ChunkPos, SectionEntry?, List<u8>)>()
-            plain_items.reserve(plain_idx.len())
-            for idx in plain_idx {
-                plain_items.push((writes[idx].pos, writes[idx].sections.take(), writes[idx].section_bytes.take()!))
-            }
-            let plain_done = match self.journal.sync_sections_encoded_batch_or_restore(id, mut plain_items) {
-                ok(done) => done,
-                err(why) => {
-                    plain_items.reverse()
-                    for idx in plain_idx {
-                        let (_, entry, bytes) = plain_items.pop()!
-                        writes[idx].sections = entry
-                        writes[idx].section_bytes = some(bytes)
-                    }
-                    fail why
-                },
-            }
-            var zitems = List<(ChunkPos, u64, u64, List<u8>)>()
-            zitems.reserve(zstd_idx.len())
-            for idx in zstd_idx {
-                let p = writes[idx].provider!
-                let base_n = if let b = p.base { section_revision(b) ?? 0u64 } else { 0u64 }
-                let next_n = section_revision(p.next) ?? 1u64
-                zitems.push((writes[idx].pos, base_n, next_n, writes[idx].section_bytes.take()!))
-            }
-            let zstd_done = match self.journal.sync_sections_zstd_batch_or_restore(id, mut zitems) {
-                ok(done) => done,
-                err(why) => {
-                    zitems.reverse()
-                    for idx in zstd_idx {
-                        let (_, _, _, zbytes) = zitems.pop()!
-                        writes[idx].section_bytes = some(zbytes)
-                    }
-                    var p_back = plain_done
-                    p_back.reverse()
-                    for idx in plain_idx {
-                        let done_w = p_back.pop()!
-                        writes[idx].sections = done_w.sections
-                        writes[idx].section_bytes = done_w.section_bytes
-                    }
-                    fail why
-                },
-            }
-            var out = List<JournalWrite>()
-            out.reserve(total)
-            var pi = 0usize
-            var zi = 0usize
+            var mixed = List<SectionJournalItem>()
+            mixed.reserve(total)
             for i in 0..total {
-                if zi < zstd_idx.len() and zstd_idx[zi] == i {
-                    out.push(zstd_done[zi].copy())
-                    zi += 1
+                if writes[i].section_zstd {
+                    let p = writes[i].provider!
+                    let base_n = if let b = p.base { section_revision(b) ?? 0u64 } else { 0u64 }
+                    let next_n = section_revision(p.next) ?? 1u64
+                    mixed.push(SectionJournalItem.Zstd(writes[i].pos, base_n, next_n, writes[i].section_bytes.take()!))
                 } else {
-                    out.push(plain_done[pi].copy())
-                    pi += 1
+                    mixed.push(SectionJournalItem.Encoded(writes[i].pos, writes[i].sections.take(), writes[i].section_bytes.take()!))
                 }
             }
-            return out
+            return match self.journal.sync_sections_mixed_batch_or_restore(id, mut mixed) {
+                ok(done) => done,
+                err(why) => {
+                    mixed.reverse()
+                    for write in mut writes {
+                        match mixed.pop()! {
+                            SectionJournalItem.Encoded(_, entry, bytes) => {
+                                write.sections = entry
+                                write.section_bytes = some(bytes)
+                            },
+                            SectionJournalItem.Zstd(_, _, _, zbytes) => {
+                                write.section_bytes = some(zbytes)
+                            },
+                        }
+                    }
+                    fail why
+                },
+            }
         }
         var nbt = List<(ChunkPos, List<u8>?, ProviderRevision)>()
         for write in mut writes { nbt.push((write.pos, write.nbt.take(), write.provider!)) }

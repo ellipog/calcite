@@ -121,6 +121,7 @@ struct Disk {
     // Whether an instance that faults takes with it what no flush had.
     forgets: bool = false
     calls: List<String> = List<String>()
+    section_modes: List<u8> = List<u8>()
     // The records whose saves it refused so far.
     refused: Set<(u8, i64)> = Set<(u8, i64)>()
 }
@@ -313,6 +314,15 @@ impl Provider {
     }
 
     /// Another provider with what this one has now, that refuses the same.
+    /// The section save modes received so far (0=delta, 1=snapshot, 2=zstd snapshot), cleared.
+    pub fn section_modes(self) -> List<u8> {
+        var (disk, put) = self.take()
+        let out = disk.section_modes.copy()
+        disk.section_modes.clear()
+        put.send(disk)
+        return out
+    }
+
     pub fn copied(self) -> Provider {
         let other = Provider.new()
         var (_, put) = other.take()
@@ -491,6 +501,8 @@ impl StorageInstance for MemoryInstance {
         var result = RevisionWrite.Accepted
         if let entry = mutation.section_entry()! {
             check(self.raw or mutation.sections != none, "a provider that doesn't take bytes alone was given them")
+            let mode: u8 = if mutation.section_zstd { 2u8 } else if entry.snapshot { 1u8 } else { 0u8 }
+            disk.section_modes.push(mode)
             var state = if let had = disk.sections.find(key.1) { had.copy() } else { SectionState() }
             if disk.refuses.contains("changes {mutation.pos.x}") and not entry.snapshot {
                 result = RevisionWrite.Conflict
@@ -4404,7 +4416,9 @@ fn zstd_sections_refused_mixed_and_recovery(dir: String) {
     holds_chunk(w.provider, 3, sections_with([(0, 3u8), (1, 20u8)]), "zstd held chunk 3 after retry")
 
     // Small mixed batch (< 8 items): existing chunk 1 (becomes a delta) + brand-new chunk 20
-    // (prepared as zstd), exercising the mixed-batch fallback in `journal_all_or_restore`.
+    // (prepared as zstd), synced in ONE atomic journal batch (1 sync, zero decompression of zstd).
+    let syncs_before_mixed = w.journal!.syncs()
+    _ = w.provider.section_modes()
     let u1 = sections_with([(0, 91u8), (1, 20u8)])
     let s20 = sections_with([(0, 20u8), (1, 22u8)])
     let mixed: List<(ChunkPos, List<u8>?)> = [
@@ -4412,8 +4426,43 @@ fn zstd_sections_refused_mixed_and_recovery(dir: String) {
         (at(20), some(zstd.compress(s20.encode_snapshot()!, 1, false))),
     ]
     check(chunks.write(mixed, 2, mut lines).all_written(), "zstd mixed batch failed: {lines}")
+    check(w.journal!.syncs() == syncs_before_mixed + 1, "mixed delta+zstd batch should take 1 journal sync, got {w.journal!.syncs() - syncs_before_mixed}")
+    check(w.provider.section_modes() == [0u8, 2u8], "mixed batch should dispatch mode 0 delta then mode 2 zstd")
     holds_chunk(w.provider, 1, u1, "zstd mixed batch delta chunk 1")
     holds_chunk(w.provider, 20, s20, "zstd mixed batch fresh chunk 20")
+
+    // Mixed batch whose journal sync fails must fail atomically without leaving a partial batch
+    // synced: re-saving chunk 1 with different contents and crashing before flush must recover
+    // cleanly without `a provider revision was reused`.
+    var fw = open_world(dir, "zstd-mixed-sync-fail", by_section: true, batch_revisions: true, zstd_sections: true)
+    var fchunks = fw.stores.take(RecordKind.Chunk)!
+    let fbase1 = sections_with([(0, 1u8), (1, 10u8)])
+    check(fchunks.write([(at(1), some(zstd.compress(fbase1.encode_snapshot()!, 1, false)))], 1, mut lines).all_written(), "mixed-fail seed chunk 1: {lines}")
+    check(fchunks.sync() == none, "mixed-fail initial sync")
+    // Fail the next journal sync (the mixed delta + zstd batch).
+    fw.journal!.fail_syncs(1, 0)
+    let ffailed1 = sections_with([(0, 55u8), (1, 10u8)])
+    let fnew2 = sections_with([(0, 22u8), (1, 20u8)])
+    check(fchunks.write([
+        (at(1), some(zstd.compress(ffailed1.encode_snapshot()!, 1, false))),
+        (at(2), some(zstd.compress(fnew2.encode_snapshot()!, 1, false))),
+    ], 2, mut lines).all_written(), "mixed-fail save into memory: {lines}")
+    check(fw.source.snapshot(fw.id)!.is_empty(), "failed mixed batch must not leave a partial batch synced in the journal")
+    // Now journal works again; save chunk 1 with DIFFERENT contents (rev 2) + chunk 3 and crash before flush.
+    let fnext1 = sections_with([(0, 88u8), (1, 10u8)])
+    let fnew3 = sections_with([(0, 33u8), (1, 30u8)])
+    check(fchunks.write([
+        (at(1), some(zstd.compress(fnext1.encode_snapshot()!, 1, false))),
+        (at(3), some(zstd.compress(fnew3.encode_snapshot()!, 1, false))),
+    ], 3, mut lines).all_written(), "mixed-fail follow-up save: {lines}")
+    let fcrashed = "{dir}/zstd-mixed-sync-fail-crashed"
+    copy_dir_all(fw.case.copy(), fcrashed.copy())!
+    let fafter = fw.provider.after_a_crash()
+    let frec = next_start(fcrashed, fw.id.world, fafter, true, "03-00-01", mut lines)
+    check(match frec { Recovery.Done(_) => true, _ => false }, "recovery after failed mixed sync failed: {lines}")
+    holds_chunk(fafter, 1, fnext1, "recovered chunk 1 after failed mixed sync")
+    holds_chunk(fafter, 3, fnew3, "recovered chunk 3 after failed mixed sync")
+    check(fchunks.close() == none and fw.close() == none, "mixed-fail store didn't close")
 
     // Unflushed bulk pregen re-save of chunks 1..10 (rev -> +1), then simulated crash recovery.
     var resaved = List<(ChunkPos, List<u8>?)>()
@@ -4494,11 +4543,14 @@ fn zstd_sections_refused_mixed_and_recovery(dir: String) {
     check(hgot.sections == hstate.sections and hgot.revision == 1, "saver handed zstd chunk mismatch")
     check(hs.stores.drain_rest().is_empty(), "the zstd handed server store didn't close")
 
-    // End-to-end `encode_save`, `patch_starts_job`, `IoState.pending_stored`, and `ChunkJobs.hand_to_saver`.
+    // End-to-end `encode_save`, `patch_starts_job`, `IoState.pending_stored`, `Ask.Bulk(true/false)`
+    // through `step_io` (verifying mode 2 under bulk pregen and mode 0 after), and `ChunkJobs.hand_to_saver`.
     var ew1 = open_world(dir, "zstd-e2e-jobs-1", by_section: true, batch_revisions: true, zstd_sections: true)
     var ew2 = open_world(dir, "zstd-e2e-jobs-2", by_section: true, batch_revisions: true, zstd_sections: true)
     let net = Net.new()!
     check_zstd_section_jobs(chunk_context(), ew1.stores.take(RecordKind.Chunk)!, ew2.stores.take(RecordKind.Chunk)!, net.waker()!)
+    // First save -> mode 2, Ask.Bulk(true) re-save -> mode 2, Ask.Bulk(false) re-save -> mode 0 delta.
+    check(ew1.provider.section_modes() == [2u8, 2u8, 0u8], "IoState Ask.Bulk(true/false) did not drive mode 2 vs mode 0")
     check(ew1.close() == none and ew2.close() == none, "zstd e2e job worlds didn't close")
 
     let crashed = "{dir}/zstd-refused-mixed-crashed"
