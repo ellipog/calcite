@@ -18743,6 +18743,21 @@ impl Network {
                 self.level_lines()
                 self.levels[d].dispatch()
             },
+            Input.Unavailable(d, pos, io, made) => {
+                if d >= self.levels.len() or not self.levels[d].unavailable(pos, io, made) {
+                    self.link.diverged("chunk {pos.x}, {pos.z} of dimension {d} couldn't be made, which the server didn't ask for")
+                    return
+                }
+                self.level_lines()
+                self.levels[d].dispatch()
+            },
+            Input.TerrainRetried(d, keys) => {
+                if d >= self.levels.len() or not self.levels[d].ask_failed_again(keys) {
+                    self.link.diverged("chunks of dimension {d} were asked for again that hadn't failed")
+                    return
+                }
+                self.levels[d].dispatch()
+            },
             Input.InitRead(d, pos) => {
                 // The next read of the chunk the recording's generator handed back decorated and
                 // no further (CAL-901).
@@ -22552,7 +22567,7 @@ impl Network {
                     }
                 }
             }
-            for level in mut self.levels { level.retry_terrain() }
+            self.retry_terrain()
             self.entities_read()
             var light_any = false
             for dim in 0..dim_count {
@@ -23280,6 +23295,8 @@ impl Network {
         self.tick_callbacks = none
         self.live_read.clear()
         self.profiler.lap(STEP_PLUGIN_TURNS)
+        // Between what the loop hands the server, where a replay's told of it.
+        self.retry_failed()
         self.link.tick(now)
         let has_terrain_requests = if let d = self.driver.value {
             not d.host.terrain_requests.is_empty() or not d.host.terrain_tickets.is_empty() or d.host.has_loading_mail()
@@ -185074,14 +185091,18 @@ impl Network {
                 }
                 if not p.join {
                     // A managed read may need another batch before the next tick.
-                    // Settle closed batches on this step, before retrying queued reads.
+                    // Settle closed batches on this step, before sending queued reads.
                     if self.link.recording() {
                         if let driver = mut self.driver.value {
                             if driver.host.records_terrain() { terrain = driver.host.settle_terrain(skip_empty: true) }
                         }
                         if not terrain.is_empty() { self.apply_plugin_terrain(terrain) }
                     }
-                    for level in mut self.levels { level.retry_terrain() }
+                    // Only in its own levels: `dispatch` would send what the tick asked of others.
+                    for i in 0..self.levels.len() {
+                        if p.takes(i) { self.retry_failed_in(i) }
+                    }
+                    for level in mut self.levels { level.send_terrain() }
                 }
                 if arrived or self.link.recording() {
                     break
@@ -185154,7 +185175,7 @@ impl Network {
     // way.
     fn pass_given(mut self, input: own Input) {
         match input {
-            Input.Region(_, _, _, _) | Input.Chunk(_, _, _, _) | Input.Withdrawn(_, _, _, _) | Input.Look(_, _, _) | Input.Decorated(_, _, _) | Input.GenPois(_, _) | Input.GenSets(_, _) | Input.GenData(_, _) | Input.Redecorated(_, _) | Input.InitRead(_, _) | Input.Proto(_, _, _, _) | Input.Pois(_, _, _, _) | Input.Light(_, _) | Input.LightReset(_, _, _) | Input.Spawn(_) | Input.Saved(_) | Input.Drained(_) | Input.RefsSaved(_, _, _) | Input.RefsDropped(_, _) | Input.Terrain(_, _, _) => self.given(input),
+            Input.Region(_, _, _, _) | Input.Chunk(_, _, _, _) | Input.Withdrawn(_, _, _, _) | Input.Unavailable(_, _, _, _) | Input.TerrainRetried(_, _) | Input.Look(_, _, _) | Input.Decorated(_, _, _) | Input.GenPois(_, _) | Input.GenSets(_, _) | Input.GenData(_, _) | Input.Redecorated(_, _) | Input.InitRead(_, _) | Input.Proto(_, _, _, _) | Input.Pois(_, _, _, _) | Input.Light(_, _) | Input.LightReset(_, _, _) | Input.Spawn(_) | Input.Saved(_) | Input.Drained(_) | Input.RefsSaved(_, _, _) | Input.RefsDropped(_, _) | Input.Terrain(_, _, _) => self.given(input),
             _ => self.link.diverged(String("the server was handed something its loop hands it in a main-thread pass in its tick")),
         }
     }
@@ -186225,8 +186246,26 @@ impl Network {
                 any = true
             }
         }
-        for level in mut self.levels { level.retry_terrain() }
+        self.retry_terrain()
         return any
+    }
+
+    // Asks again for the chunks that couldn't be made, once they're due.
+    fn retry_failed(mut self) {
+        for d in 0..self.levels.len() { self.retry_failed_in(d) }
+    }
+
+    fn retry_failed_in(mut self, d: usize) {
+        if let again = self.levels[d].retry_failed_terrain() {
+            self.link.terrain_retried(d, again)
+            self.levels[d].dispatch()
+        }
+    }
+
+    // The same, and sends what the levels hold for their terrain providers.
+    fn retry_terrain(mut self) {
+        self.retry_failed()
+        for level in mut self.levels { level.send_terrain() }
     }
 
     // Takes in what the dimension's IO thread and chunk workers have done, as `chunks_read`, the
@@ -186280,6 +186319,7 @@ impl Network {
                     }
                 },
                 Done.Unavailable(pos, io, made) => {
+                    self.link.chunk_unavailable(dim, pos, io, made)
                     _ = self.levels[dim].unavailable(pos, io, made)
                 },
                 Done.ProviderReadFailed(pos, io, failure) => {

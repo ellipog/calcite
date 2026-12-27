@@ -23932,7 +23932,6 @@ impl Level {
 
     pub fn dispatch(mut self) {
         self.flush_light()
-        if self.spawn_failed or not self.reading.failed.is_empty() { self.retry_failed_terrain() }
         if not self.poi_asks.is_empty() {
             if let held = self.poi_jobs.take() {
                 var j = held
@@ -23953,16 +23952,22 @@ impl Level {
         if let jobs = mut self.jobs { jobs.flush_pregen_off() }
     }
 
-    // Leave the holder loading, never writable. Don't keep a batch open or
-    // resubmit on every poll if heap allocation still fails below the cap.
-    // Backoff is tracked per key so a newly-arrived stale failure from a
-    // sibling chunk isn't blocked behind an earlier retry.
-    fn retry_failed_terrain(mut self) {
-        if self.jobs == none or not self.jobs!.terrain_capacity() { return }
+    /// Asks again for the chunks that couldn't be made, and for a spawn that couldn't be found, once
+    /// they're due and there's memory for them, which `dispatch` then sends. Gives back the chunks,
+    /// which a recording keeps, as it goes by the clock (CAL-3445), or none if it asked for nothing.
+    pub fn retry_failed_terrain(mut self) -> List<i64>? {
+        // Leave the holder loading, never writable. Don't keep a batch open or
+        // resubmit on every poll if heap allocation still fails below the cap.
+        // Backoff is tracked per key so a newly-arrived stale failure from a
+        // sibling chunk isn't blocked behind an earlier retry.
+        if not self.spawn_failed and self.reading.failed.is_empty() { return none }
+        if self.jobs == none or not self.jobs!.terrain_capacity() { return none }
         let now = unsafe { Instant.now() }
+        var asked = false
         if self.spawn_failed {
             let due = if let last = self.spawn_terrain_retried { now.nanos_since(last) >= 250000000 } else { true }
             if due {
+                asked = true
                 self.spawn_terrain_retried = some(now)
                 self.spawn_failed = false
                 self.asks.push(Ask.Spawn)
@@ -23974,9 +23979,17 @@ impl Level {
             if due { keys.push(k) }
         }
         keys.sort()
+        for k in keys { self.terrain_retried.insert(k, now) }
+        _ = self.ask_failed_again(keys)
+        return if asked or not keys.is_empty() { some(keys) } else { none }
+    }
+
+    /// Asks again for the chunks `keys`, which couldn't be made: those `retry_failed_terrain` finds
+    /// due, or in a replay those its recording did. False where one of them hadn't failed.
+    pub fn ask_failed_again(mut self, keys: List<i64>) -> bool {
         for k in keys {
+            if not self.reading.failed.contains(k) { return false }
             self.reading.failed.remove(k)
-            self.terrain_retried.insert(k, now)
             if self.finish_asked.contains(k) and self.init_bodies.contains(k) {
                 self.read_again(k)
             } else if self.reading.chunks.contains(k) or self.far.contains(k) {
@@ -23986,11 +23999,12 @@ impl Level {
                 self.ask(k)
             }
         }
+        return true
     }
 
     // A managed read may advance another level's already submitted batches,
     // but must not flush that level's current tick or consume its game events.
-    pub fn retry_terrain(mut self) {
+    pub fn send_terrain(mut self) {
         if not self.terrain_batches.is_empty() { self.send_asks([]) }
     }
 
