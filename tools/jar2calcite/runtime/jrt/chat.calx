@@ -11,8 +11,9 @@ import std.nbt.{Tag, parse_snbt}
 pub struct Node {
     pub contents: Contents
     pub style: Style = Style()
-    /// The pieces after it, which take its style where theirs doesn't say.
-    pub extra: List<Node> = []
+    /// The pieces after it, which take its style where theirs doesn't say. Components share them, as in Java: a
+    /// plugin that puts a text together of hundreds of pieces, one by one, copies only the list each time.
+    pub extra: List<Shared<Node>> = []
 }
 
 pub enum Contents {
@@ -288,15 +289,26 @@ impl Node {
             }
         }
         for e in self.extra {
-            e.renderers(mut out)
+            e.value.renderers(mut out)
         }
     }
 
     /// Adds a piece after it.
     pub fn add(mut self, more: own Node) {
         if not more.is_nothing() {
-            self.extra.push(more)
+            self.extra.push(Shared(more))
         }
+    }
+
+    /// About how many bytes it takes, but for the pieces after it, which others may have too.
+    pub fn weight(self) -> usize {
+        let words = match self.contents {
+            Text(t) => t.len(),
+            Rendered(r) => r.said.len(),
+            Translatable(t) => t.key.len() + t.args.len() * 512,
+            _ => 256,
+        }
+        return 512 + words + self.extra.capacity() * 8
     }
 
     /// `Component.compact()`: the same text in the fewest pieces. `around` is the style of what it
@@ -312,7 +324,7 @@ impl Node {
     fn shrink(mut self, around: Style) {
         let whole = self.unwrap(around)
         for i in 0..self.extra.len() {
-            self.extra[i].shrink(whole)
+            self.extra[i] = shrunk(self.extra[i].value, whole)
         }
         self.join_up(whole)
     }
@@ -326,7 +338,7 @@ impl Node {
         }
         // Only a wrapper, so its one child takes its place, and what's around that is in it now.
         while self.extra.len() == 1 and self.has_no_text() {
-            var child = self.extra.remove(0)
+            var child = self.extra.remove(0).value.copy()
             child.style = child.style.over(self.style)
             self = child
         }
@@ -336,9 +348,9 @@ impl Node {
     // Leaves out the pieces with nothing in them, and puts text that looks the same together.
     @noinline
     fn join_up(mut self, whole: Style) {
-        self.extra.retain(|e| not (e.extra.is_empty() and e.has_no_text()))
+        self.extra.retain(|e| not (e.value.extra.is_empty() and e.value.has_no_text()))
         while self.takes_first(whole) {
-            var first = self.extra.remove(0)
+            var first = self.extra.remove(0).value.copy()
             if let Text(own_text) = mut self.contents {
                 own_text.push_str(first.text_of())
             }
@@ -350,24 +362,25 @@ impl Node {
         self.extra.reverse()
         while let next = self.extra.pop() {
             let at = done.len()
-            if at > 0 and goes_on(done[at - 1], next, whole) {
+            if at > 0 and goes_on(done[at - 1], next.value, whole) {
                 if let Text(before) = mut done[at - 1].contents {
-                    before.push_str(next.text_of())
+                    before.push_str(next.value.text_of())
                 }
-                done[at - 1].extra = next.extra
+                done[at - 1].extra = next.value.extra.copy()
             } else {
-                done.push(next)
+                done.push(next.value.copy())
             }
         }
-        self.extra = done
+        self.extra = []
+        for one in done { self.extra.push(Shared(one.copy())) }
     }
 
     // Whether the first piece is text that looks like this one's own, and can go in that.
     fn takes_first(self, whole: Style) -> bool {
-        if self.extra.is_empty() or not self.is_text() or not self.extra[0].is_text() {
+        if self.extra.is_empty() or not self.is_text() or not self.extra[0].value.is_text() {
             return false
         }
-        return self.extra[0].style.over(whole) == whole
+        return self.extra[0].value.style.over(whole) == whole
     }
 
     fn is_text(self) -> bool {
@@ -389,7 +402,7 @@ impl Node {
     fn add_plain(self, out: mut String) {
         out.push_str(self.own_text())
         for e in self.extra {
-            e.add_plain(mut out)
+            e.value.add_plain(mut out)
         }
     }
 
@@ -418,9 +431,16 @@ impl Node {
             out.push((t, whole.copy()))
         }
         for e in self.extra {
-            e.runs(whole, mut out)
+            e.value.runs(whole, mut out)
         }
     }
+}
+
+@noinline
+fn shrunk(n: Node, around: Style) -> Shared<Node> {
+    var out = n.copy()
+    out.shrink(around)
+    return Shared(out)
 }
 
 fn renderers_of(n: Box<Node>?, out: mut List<Ref>) {
@@ -584,7 +604,7 @@ impl Node {
         var f = Fields()
         self.style.write(mut f, form)
         if not self.extra.is_empty() {
-            f.raw("extra", list_json(self.extra, form))
+            f.raw("extra", pieces_json(self.extra, form))
         }
         match self.contents {
             Text(_) | Rendered(_) | Virtual(_) | Literal(_) => f.text("text", self.own_text()),
@@ -686,6 +706,10 @@ fn source_name(source: String) -> str {
 
 fn list_json(nodes: List<Node>, form: Form) -> String {
     return "[{nodes.map(|n| n.json_in(form)).join(",")}]"
+}
+
+fn pieces_json(nodes: List<Shared<Node>>, form: Form) -> String {
+    return "[{nodes.map(|n| n.value.json_in(form)).join(",")}]"
 }
 
 /// What a click sends back as JSON of it, from its SNBT.
