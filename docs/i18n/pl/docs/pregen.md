@@ -1,4 +1,9 @@
-# Wstępne generowanie chunków
+---
+title: Jak wstępnie wygenerować chunki
+description: Wygeneruj chunki świata Minecraft poleceniem /pregen, zanim gracze zaczną go zwiedzać, żeby nie czekali na nowy teren. Podpolecenia są takie same jak w modzie Chunky.
+---
+
+# Jak wstępnie wygenerować chunki
 
 W Calcite możesz z wyprzedzeniem wygenerować chunki na wybranym obszarze, tak jak w modzie Chunky. Dzięki temu gracze, którzy później wyruszą w te okolice, nie będą czekać na wygenerowanie świata. To wbudowana funkcja, więc nie musisz niczego instalować. Polecenie `/pregen` obsługuje te same podpolecenia co Chunky. Może na wiele godzin zająć wszystkie wątki generatora, dlatego możesz go użyć tylko w konsoli lub jako operator z uprawnieniami poziomu 4.
 

@@ -478,7 +478,7 @@ export const SERVER_EN: ServerDict = {
 			title: 'Light',
 			p1: "The rig runs its light probe on vanilla's server and on Calcite, 15 times each after a warm-up, on three workloads, and checks that the two engines give every block the same light level, from 0 to 15. They did in every run.",
 			p2Before: 'How the rig checks the rest of vanilla, block for block and packet for packet, is in ',
-			p2Link: 'Worlds and vanilla',
+			p2Link: 'Moving from vanilla or Paper',
 			p2After: '.',
 			p3: "A flat world's light is the sky's, one level at a time, so there's little work either way. Terrain is where the difference shows.",
 			figTitle: 'Milliseconds to light, median of 15',
