@@ -239,7 +239,7 @@ A call that panics or runs out of its budget is stopped, and the instance's memo
 
 A call that returns a negative status is a fault too, but the memory isn't freed: the same instance gets `start`, `chunk_load` and the rest again. So clear everything at `start`, or each block entity is there twice. Better, never return a negative status. Log the error and return 0, as the example does.
 
-After 5 faults in 60 seconds the plugin is [disabled](capabilities-and-budgets.md#faults) until the server restarts. Its instance gets no `save` or `stop` then, as its calls no longer run: what it hadn't written into block entities, entities or records is lost. Its blocks stay, and do nothing.
+After 5 faults in 60 seconds the plugin is [disabled](capabilities-and-budgets.md#faults) until the server restarts. Its instance gets no `save` or `stop` then, as its calls no longer run: what it hadn't written into block entities, entities or records is lost. Its blocks stay, and do nothing. Its entities stay too, but those of a type `live_entity_spawn_data` was used for are no longer sent to clients that have its mod, unless they have them already or the payload was given without `when_seen` since the entity was loaded.
 
 ## What a change sets off
 

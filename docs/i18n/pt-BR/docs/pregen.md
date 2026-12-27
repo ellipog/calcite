@@ -55,7 +55,7 @@ As tarefas sobrevivem a reinícios e crashes. O progresso de cada uma é salvo e
 
 Os jogadores têm prioridade. Enquanto os chunks de um jogador estão carregando na dimensão, ao entrar ou ao viajar para terreno novo, a tarefa não inicia chunks novos, e a linha de progresso dela mostra `giving way to players`. Ela continua assim que os chunks dele chegam. Na nossa máquina de testes, um cliente real entrando com distância de renderização 32 tinha 90% dos chunks aos 2.8 s sem nenhuma pré-geração rodando e entre 3.5 e 3.7 s com uma rodando.
 
-Um chunk pré-gerado é o mesmo chunk que um jogador andando até lá teria gerado.
+Um chunk pré-gerado é o chunk que um jogador andando até lá teria gerado, exceto por detalhes como minérios e manchas de granito. Eles dependem da ordem em que os chunks são gerados, como no vanilla, e podem variar onde duas pré-gerações se encontram ou onde uma foi reiniciada.
 
 Na nossa máquina de testes, com 32 threads, o Overworld de um mundo novo é pré-gerado a cerca de 2,000 chunks por segundo: um raio de 2000 blocos, 62,500 chunks, leva 31 segundos, com o servidor usando no máximo 764 MB. A pré-geração vai tão rápido quanto o Calcite gera chunks, então com mais núcleos fica mais rápida. `chunk-workers` em calcite.properties define quantas threads geram chunks.
 

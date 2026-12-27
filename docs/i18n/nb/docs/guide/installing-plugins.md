@@ -11,7 +11,7 @@ description: Finn, installer, oppdater, fjern og angre plugins med /plugin.
 
 | Kommando | Hva den gjør |
 | --- | --- |
-| `/plugin list` eller `/plugin` | Viser de installerte pluginene: versjonene, hvilke som har en oppdatering, hvilke butikken har trukket tilbake, og hva som venter på omstart |
+| `/plugin list` eller `/plugin` | Viser de installerte pluginene: versjonene, hvilke som har en oppdatering, hvilke som ikke lenger er i butikken, og hva som venter på omstart |
 | `/plugin browse [<page>]` | Viser pluginene i butikken |
 | `/plugin search <words>` | Søker i butikken. Skriv `--page 2` til slutt for neste side |
 | `/plugin info <id>` | Viser utvikleren og versjonene av en plugin, hva den virker med, hva den trenger og hva den ber om |

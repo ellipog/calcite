@@ -332,11 +332,11 @@ int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offs
 | `ticket` | `i64` | ID-en fra `break_blocks_as_player`. |
 | `offset` | `i32` | Startindeks regnet fra null. Negative verdier eller verdier over `count` gir `bad_argument`. Siden er tom ved eller forbi slutten av de ferdige resultatene. |
 
-Resultat: `bytes`. En navnløs NBT-forbindelse med `origin:Long`, `count:Int`, `offset:Int` og `results:List<Compound>`. Hver post har `pos:IntArray`, `op:Long` og `reason:String`. I tillegg til årsakene fra `player_break_result` brukes `blocked` når en overordnet blokk mislyktes, og `tool_reserve` for å bevare minste holdbarhet.
+Resultat: `bytes`. En navnløs NBT-compound med `origin:Long`, `count:Int`, `offset:Int` og `results:List<Compound>`. Hver post har `pos:IntArray`, `op:Long` og `reason:String`. I tillegg til årsakene fra `player_break_result` brukes `blocked` når en overordnet blokk mislyktes, og `tool_reserve` for å bevare minste holdbarhet.
 
 ## block_decay_leaves
 
-Ber om et naturlig tikk for løv med persistent=false og avstand 7. Samme sjekker, budsjett og rekkefølge som block_set. En vellykket forespørsel legges i kø. Endret tilstand, andre blokker, støttet eller permanent løv og beskyttede posisjoner hoppes over ved utføring. Vanlige tikkregler og gjenstandsslipp gjelder.
+Ber om en naturlig tick for løv med persistent=false og avstand 7. Samme sjekker, budsjett og rekkefølge som `block_set`. En vellykket forespørsel legges i kø. Endret tilstand, andre blokker, støttet eller permanent løv og beskyttede posisjoner hoppes over ved utføring. Vanlige tick-regler gjelder, og items droppes som vanlig.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

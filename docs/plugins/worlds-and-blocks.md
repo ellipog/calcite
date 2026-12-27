@@ -65,6 +65,7 @@ Each call only queues the work, which happens off the tick. Keep the `World` han
 | `like` | From API 1.11, in place of the three above. The name of a loaded world. The new one is generated as it was, without telling the plugin the seed. |
 | `storage` | Optional. `anvil`, the default, or the name of a plugin's [storage claim](STORAGE.md). |
 | `source` | Optional, with `anvil` only. The name of a template to copy when the world doesn't exist yet. |
+| `seamless` | Optional. The byte 1 lets players go in and out without a loading screen, where both worlds have the same dimension type: their client isn't told that it's another world, and only gets other chunks and entities. It isn't saved with the world, so give it each time. A server that doesn't know it yet ignores it, and players get the loading screen. |
 
 A world that's saved already opens only with the `dimension_type`, `generator`, `seed` and `storage` it was made with. Players and terrain in a created world work as in any other, and it's gone from the list after a restart until the plugin creates it again, with its saved chunks.
 
@@ -309,7 +310,7 @@ Read pages with `read_changes` and store each before you read on from its `next`
 
 Each world has a log of its own, with its own numbers, and it isn't saved. A new one begins when the server starts, a hot restart included, when the world is loaded again, and when a plugin starts watching a world none was watching. A `next` from an earlier log gives a page from the oldest change kept, with `missed` set to `MISSED_UNKNOWN`, even if the plugin had read everything. A plugin reload doesn't begin a new log. `on_unload` can't read the log, and `"server_stopping"` only can for a plugin with `whole_world`, so if nothing may be lost, read to the end in `"tick_end"` and store with each page whether its `waiting` was 0. After a restart, that tells whether the plugin was behind. What changed after its last read, as players left and the server stopped, isn't kept for any plugin.
 
-`Edit` collects blocks for `queue`, which spreads them over ticks and loads the chunks it needs. Set each block once, as parts of a large edit run side by side. `read_edit` gives the progress and, at the end, the rows that undo it. `queue_rows` applies those, leaving blocks that have changed since. If an edit set some blocks twice and its undo takes more than one page, queue each page once the edit of the one before is done, or some of those blocks stay as they are. An edit doesn't survive a server stop. A block another plugin's box protects counts as a conflict. From API 1.27, `refused` counts those conflicts only with `stream: true` and stays zero otherwise. `set_line` and `fill` take as little room as one block for each row going east, `set_biome` sets biomes, and `add_entity` and `remove_entity` add and take out entities, all of which the undo brings back. An edit that keeps undo leaves a block in place and counts a failure in `failed` if it can't write the block entity's NBT. Only with `stream: true` does it also skip a block or entity and count a failure if the undo row and its 64-byte page header would exceed 1 MiB. What breaks beside an edit isn't in its undo, such as a torch on a wall it took or the other half of a door. Pass `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` and those stay as they are.
+`Edit` collects blocks for `queue`, which spreads them over ticks and loads the chunks it needs. Set each block once, as parts of a large edit run side by side. `read_edit` gives the progress and, at the end, the rows that undo it. `queue_rows` applies those, leaving blocks that have changed since. If an edit set some blocks twice and its undo takes more than one page, queue each page once the edit of the one before is done, or some of those blocks stay as they are. An edit doesn't survive a server stop. A block another plugin's box protects counts as a conflict. From API 1.31, `refused` counts those conflicts only with `stream: true` and stays zero otherwise. `set_line` and `fill` take as little room as one block for each row going east, `set_biome` sets biomes, and `add_entity` and `remove_entity` add and take out entities, all of which the undo brings back. An edit that keeps undo leaves a block in place and counts a failure in `failed` if it can't write the block entity's NBT. Only with `stream: true` does it also skip a block or entity and count a failure if the undo row and its 64-byte page header would exceed 1 MiB. What breaks beside an edit isn't in its undo, such as a torch on a wall it took or the other half of a door. Pass `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` and those stay as they are.
 
 `copy_area` copies a box of any size up to 268,435,456 blocks, near or far, with its block entity data and, if asked, its biomes and entities. Read its rows with `read_edit` once it's done, then `paste` each page moved as far as you like, or go through `rows_in` to turn or filter them first. While an edit or a copy goes on in a world, paintings and item frames there don't fall if their wall is missing, so they can be pasted before it. A plugin's copies, edits and undo rows hold at most 64 MiB in a world, and one that finds no more room stops there with `EDIT_STOPPED`. With `stream: true`, the copy stops before a row that would exceed 1 MiB with its 64-byte page header. Asking a box takes far less than a microsecond however many there are, watching adds a little to each block change, and nothing is recorded in a world no plugin watches.
 
@@ -373,9 +374,75 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### Put items back into a container
+
+`Edit.set_slot`, from API 1.33, sets one slot of a container, near or far, and leaves the rest of it alone. Give it what should be in the slot by then as `expect`, or `none` for anything, and a slot someone has used since stays as it is and counts as a conflict. `undo_slot` does this for a change `read_changes` gave: it puts back what was in the slot, or the text of a sign and the record in a jukebox, if what replaced it is still there.
+
+- A stack is NBT without a slot, as a logged change has it, and empty for nothing.
+- Slots are the block entity's own, so each half of a double chest has 0 to 26.
+- The server reads and writes all a container holds, even for one slot. So each row counts towards `rate` as a block for each slot, and one more for each 8 bytes of the container's data. So does taking or setting a whole block that holds data, or an entity. A chest full of filled shulker boxes can count as over 10,000 blocks.
+- The block itself stays as it is, but for a chiseled bookshelf, a jukebox and a lectern, which show in their state whether something is in them.
+- A container whose loot isn't rolled yet refuses all of it as conflicts. An item the server can't read, a slot the container hasn't, or a loot table counts in `failed`, and what was there stays. So a chest whose loot has been rolled can be emptied again, but not unrolled.
+- An open menu shows the new stack in the same tick. A player who took the stack first keeps it, and the edit then finds a conflict, so nothing is doubled.
+- The undo of such an edit is read and queued like any other.
+
+`/guard_chests` starts to log, and `/give_back` undoes what was moved since. A slot that changed several times is set once, as parts of a large edit run side by side:
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{CHANGE_DATA, CHANGE_SLOT, Change, Edit, read_changes, watch_changes}
+
+@plugin(id: "give_back", name: "Give back", version: "0.1.0")
+pub struct GiveBack {
+    use_it: UseIt
+    guard_chests: GuardChests
+    give_back: GiveBackCommand
+}
+
+@permission("give_back.use", default: Access.Op, level: 2)
+pub struct UseIt {}
+
+@command("guard_chests", requires: "give_back.use")
+pub fn guard_chests(ctx: GlobalCtx) -> Text ! Text {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")))
+    return Text.plain("Logging.")
+}
+
+@command("give_back", requires: "give_back.use")
+pub fn give_back_command(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    // What each slot held before the first of its changes and after the last.
+    var slots = LinkedMap<String, Change>()
+    var from = 0i64
+    loop {
+        // Reading on lets the server forget the page before.
+        let page = try read_changes(ctx, world, from: from)
+        if page.changes.is_empty() { break }
+        for change in page.changes {
+            // Not what this command put back earlier, or it would take that out again.
+            if page.causes[change.cause].plugin == "give_back" { continue }
+            if change.kind != CHANGE_SLOT and change.kind != CHANGE_DATA { continue }
+            let key = "{change.pos.x} {change.pos.y} {change.pos.z} {change.slot}"
+            var whole = change.copy()
+            if let first = slots.find(key) { whole.before = first.before.copy() }
+            slots.insert(key, whole)
+        }
+        from = page.next
+    }
+    var edit = Edit.new()
+    for (_, change) in slots { _ = try edit.undo_slot(change) }
+    if edit.len() > 0 { _ = try edit.queue(ctx, world) }
+    return Text.plain("Putting back {edit.len()} changes.")
+}
+```
+
+It requests `action_audit`, `commands`, `permissions` and `world_write`.
+
 ### Paste a copy mirrored or turned
 
-Give `paste` a `turn`, from API 1.29, and the server places the rows: mirrored, then turned about the block `about`, then moved by `by`. The plugin passes each page on as it read it, whatever it holds.
+Give `paste` a `turn`, from API 1.34, and the server places the rows: mirrored, then turned about the block `about`, then moved by `by`. The plugin passes each page on as it read it, whatever it holds.
 
 - `mirror` and `rotation` are those of [`blocks_transform`](#mirror-and-rotate-a-selection), `BLOCK_MIRROR_UPSIDE_DOWN` among them, and blocks turn as they do there. Chests keep their items and signs their text.
 - Item frames and paintings turn with their wall, and other entities with what rides them. Upside down, those stay upright, as high up in their block as they were.
@@ -441,7 +508,7 @@ It requests `commands`, `permissions`, `persistence` and `world_write`.
 
 ### Replace and mix blocks in a large area
 
-`Edit.fill_box`, from API 1.28, is one row of an edit whatever its size, so the plugin does the same work for ten blocks as for ten million. `states` names the blocks it may replace and `mix` the ones it puts there, and the server picks for each block.
+`Edit.fill_box`, from API 1.32, is one row of an edit whatever its size, so the plugin does the same work for ten blocks as for ten million. `states` names the blocks it may replace and `mix` the ones it puts there, and the server picks for each block.
 
 - `states` takes ranges of state IDs. `states_of` gives a block's, whichever way it's turned. With `except: true` it's every state but those.
 - Blocks the set leaves out stay and aren't conflicts, but they do count towards `rate`, which is at most 65,536 blocks a tick for all edits in a world. A box of 100 by 100 by 100 blocks takes at least 16 ticks.
@@ -486,7 +553,7 @@ It requests `commands`, `permissions` and `world_write`.
 
 ### Keep an edit's undo through a crash
 
-Rows read once an edit has ended are lost if the server stops or crashes before that, while the blocks it had changed stay. Queue the edit with `stream: true`, from API 1.27, and `read_edit` gives the rows as it runs. Read them each tick and keep each page with `save_rows` in the same call. Blocks change before `@every` and `tick_start` run, and the rescue journal saves a tick's blocks and records together, so a killed server comes back with both or neither. A stop saves both too.
+Rows read once an edit has ended are lost if the server stops or crashes before that, while the blocks it had changed stay. Queue the edit with `stream: true`, from API 1.31, and `read_edit` gives the rows as it runs. Read them each tick and keep each page with `save_rows` in the same call. Blocks change before `@every` and `tick_start` run, and the rescue journal saves a tick's blocks and records together, so a killed server comes back with both or neither. A stop saves both too.
 
 - Streamed rows come in the order the blocks changed. Undo with the last page first, each page turned by `last_first` and queued once the edit before it is done.
 - Reading on from `next` tells the server that you have the rows before it, which it then forgets. That frees their part of the 64 MiB, so an edit's undo can be of any size. The rows it was queued with still count until they're done. A read from before those it still has gives no rows, and `next` is then the first it has.
@@ -605,7 +672,7 @@ Block entity and chunk data calls require an ordinary region call and a full chu
 `blocks_transform(box, states, mirror, rotation)` takes the bytes `blocks_read` gave for a box, mirrors them, then turns them, and gives back bytes for `blocks_write`. Stairs, doors and the like turn with the box, as vanilla's structures do. It changes no blocks. Block entities and entities aren't in the bytes, so a chest comes out empty.
 
 - `mirror` is `BLOCK_MIRROR_NONE`, `BLOCK_MIRROR_LEFT_RIGHT` or `BLOCK_MIRROR_FRONT_BACK`, and `rotation` is `BLOCK_ROTATION_NONE`, `BLOCK_ROTATION_CLOCKWISE_90`, `BLOCK_ROTATION_CLOCKWISE_180` or `BLOCK_ROTATION_COUNTERCLOCKWISE_90`.
-- `BLOCK_MIRROR_UPSIDE_DOWN` turns the box upside down, and `BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT` and `BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK` mirror it sideways too. Slabs, stairs, trapdoors, doors and tall plants, dripstone, bells, lanterns, crafters, jigsaws, buttons, levers and grindstones, and what faces up or down turn over with it, and so do the up and down sides of mushroom blocks, chorus plants and things like glow lichen. A block with no such state, such as a rail, a vine, a torch or a hopper, keeps its own, and one that can't stay where it ends up breaks as usual if you write it with block updates. The three are from API 1.29. An older server returns `bad_argument` for them.
+- `BLOCK_MIRROR_UPSIDE_DOWN` turns the box upside down, and `BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT` and `BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK` mirror it sideways too. Slabs, stairs, trapdoors, doors and tall plants, dripstone, bells, lanterns, crafters, jigsaws, buttons, levers and grindstones, and what faces up or down turn over with it, and so do the up and down sides of mushroom blocks, chorus plants and things like glow lichen. A block with no such state, such as a rail, a vine, a torch or a hopper, keeps its own, and one that can't stay where it ends up breaks as usual if you write it with block updates. The three are from API 1.34. An older server returns `bad_argument` for them.
 - Only the size of `box` counts, at most 4,096 blocks. A quarter turn swaps its X and Z sizes, so the box you write must have them swapped too.
 - It fails with `bad_argument` for a box, a number of bytes, a state, a mirror or a rotation that isn't right, and with `wrong_phase` outside a region.
 

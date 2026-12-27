@@ -38,7 +38,7 @@ The claim works as on [Providers](providers.md): it needs the `providers` capabi
 
 ## When it runs
 
-Native providers must be built from source by the server, with `compile-source-plugins=true` and the ID listed in `trusted-source-plugins`, not `trusted-plugins`. A prebuilt native library can't generate terrain. A WASM provider needs neither setting. Recordings keep committed terrain results; replay reads those results without calling the provider.
+Native libraries can generate terrain, whether you build them or the server does. A prebuilt one needs what any prebuilt native library does: with `require-trusted-plugins=true`, its ID in `trusted-plugins`. The server builds one from source with `compile-source-plugins=true` and the ID in `trusted-source-plugins`. A WASM provider needs none of these settings. On Calcite 1.0 and 1.1 a prebuilt native library can't generate terrain. Recordings keep committed terrain results; replay reads those results without calling the provider.
 
 Without the feature `provider_claim` fails with `unsupported` and the plugin doesn't load. `@override` makes its claim while the plugin loads, whether the feature is there or not, so a provider that should be optional needs its own registration. One way is a plugin of its own for the provider. Another keeps one plugin: implement `Part` by hand, have its `part_target` call the generated provider's `part_target` only when `has_feature(FEATURE_WORLDGEN)` is true, and forward `part_call` to it.
 
@@ -86,7 +86,7 @@ The input is the op ID, the origin's X, Y and Z, the world's lowest Y and its he
 
 The calls are `worldgen_random_next`, `worldgen_height`, `worldgen_blocks_read` and `worldgen_blocks_write`. They only work in these calls: in a chunk stage they fail with `wrong_phase`, and so do the chunk stage's calls here. The random is the one vanilla would give the feature, so what's placed after it depends on how much it draws. Draw the same for the same input. Several chunks place features at once, each on its own thread, so keep no state between calls.
 
-A prebuilt native library in `trusted-plugins` can add feature types, though it can't generate terrain: it has the feature `feature_types` but not `worldgen`. The server calls it from several threads at once, so its code has to be ready for that. If the plugin is disabled, the next plugin with the type places its features, and without one they place nothing.
+A prebuilt native library can add feature types too. The server calls it from several threads at once, so its code has to be ready for that. If the plugin is disabled, the next plugin with the type places its features, and without one they place nothing.
 
 A replay of a recording calls the plugin again.
 

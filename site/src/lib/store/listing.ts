@@ -99,20 +99,12 @@ export interface Listing {
 	trailer?: string;
 }
 
-// Earlier directory entries have no Norwegian or Swedish title. Preserve that when editing them.
-type OptionalTitleLocale = 'nb' | 'sv';
-type FeaturedTitle = Record<Exclude<Locale, OptionalTitleLocale>, string> & Partial<Record<OptionalTitleLocale, string>>;
-
-/** Whether a featured title may leave out `locale`, as catalogs from before it was added do. */
-export function optionalTitle(locale: Locale): locale is OptionalTitleLocale {
-	return locale === 'nb' || locale === 'sv';
-}
+/** A featured title: the one every language falls back to, and any translations of it. */
+export type FeaturedTitle = { en: string } & Partial<Record<Locale, string>>;
 
 /** A featured list an admin sets: the shape the directory service's
  *  /api/v1/featured sends and /api/v1/admin/featured takes. */
 export interface Shelf {
-	id: string;
-	tab: 'plugins' | 'ports';
 	title: FeaturedTitle;
 	/** Approval IDs, in order. */
 	items: string[];
@@ -123,7 +115,6 @@ export interface Shelf {
 /** An event an admin sets beside the shelves, as /api/v1/featured sends it: its first and last
  *  UTC days, its art, and its entries, which the store tags with its title. */
 export interface StoreEvent {
-	tab: 'plugins' | 'ports';
 	title: FeaturedTitle;
 	starts: string;
 	ends: string;
@@ -142,16 +133,16 @@ export interface Category {
 
 /** The categories a [directory] table accepts, in src/server/i18n.calx's order. */
 export const CATEGORIES: Category[] = [
-	{ id: 'admin', name: { en: 'Admin', zh: '管理', ja: '管理', es: 'Administración', pt: 'Administração', nb: 'Administrasjon', sv: 'Administration' } },
-	{ id: 'chat', name: { en: 'Chat', zh: '聊天', ja: 'チャット', es: 'Chat', pt: 'Chat', nb: 'Chat', sv: 'Chatt' } },
-	{ id: 'economy', name: { en: 'Economy', zh: '经济', ja: '経済', es: 'Economía', pt: 'Economia', nb: 'Økonomi', sv: 'Ekonomi' } },
-	{ id: 'gameplay', name: { en: 'Gameplay', zh: '玩法', ja: 'ゲームプレイ', es: 'Jugabilidad', pt: 'Jogabilidade', nb: 'Spillmekanikk', sv: 'Spelmekanik' } },
-	{ id: 'library', name: { en: 'Libraries', zh: '库', ja: 'ライブラリ', es: 'Bibliotecas', pt: 'Bibliotecas', nb: 'Biblioteker', sv: 'Bibliotek' } },
-	{ id: 'minigames', name: { en: 'Minigames', zh: '小游戏', ja: 'ミニゲーム', es: 'Minijuegos', pt: 'Minijogos', nb: 'Minispill', sv: 'Minispel' } },
-	{ id: 'protection', name: { en: 'Protection', zh: '保护', ja: '保護', es: 'Protección', pt: 'Proteção', nb: 'Beskyttelse', sv: 'Skydd' } },
-	{ id: 'utility', name: { en: 'Utilities', zh: '实用工具', ja: 'ユーティリティ', es: 'Utilidades', pt: 'Utilitários', nb: 'Verktøy', sv: 'Verktyg' } },
-	{ id: 'world', name: { en: 'World', zh: '世界', ja: 'ワールド', es: 'Mundo', pt: 'Mundo', nb: 'Verden', sv: 'Värld' } },
-	{ id: 'other', name: { en: 'Other', zh: '其他', ja: 'その他', es: 'Otros', pt: 'Outros', nb: 'Annet', sv: 'Övrigt' } },
+	{ id: 'admin', name: { en: 'Admin', zh: '管理', ja: '管理', es: 'Administración', pt: 'Administração', nb: 'Administrasjon', sv: 'Administration', de: 'Verwaltung', pl: 'Administracja' } },
+	{ id: 'chat', name: { en: 'Chat', zh: '聊天', ja: 'チャット', es: 'Chat', pt: 'Chat', nb: 'Chat', sv: 'Chatt', de: 'Chat', pl: 'Czat' } },
+	{ id: 'economy', name: { en: 'Economy', zh: '经济', ja: '経済', es: 'Economía', pt: 'Economia', nb: 'Økonomi', sv: 'Ekonomi', de: 'Wirtschaft', pl: 'Ekonomia' } },
+	{ id: 'gameplay', name: { en: 'Gameplay', zh: '玩法', ja: 'ゲームプレイ', es: 'Jugabilidad', pt: 'Jogabilidade', nb: 'Spillmekanikk', sv: 'Spelmekanik', de: 'Spielmechanik', pl: 'Rozgrywka' } },
+	{ id: 'library', name: { en: 'Libraries', zh: '库', ja: 'ライブラリ', es: 'Bibliotecas', pt: 'Bibliotecas', nb: 'Biblioteker', sv: 'Bibliotek', de: 'Bibliotheken', pl: 'Biblioteki' } },
+	{ id: 'minigames', name: { en: 'Minigames', zh: '小游戏', ja: 'ミニゲーム', es: 'Minijuegos', pt: 'Minijogos', nb: 'Minispill', sv: 'Minispel', de: 'Minispiele', pl: 'Minigry' } },
+	{ id: 'protection', name: { en: 'Protection', zh: '保护', ja: '保護', es: 'Protección', pt: 'Proteção', nb: 'Beskyttelse', sv: 'Skydd', de: 'Schutz', pl: 'Ochrona' } },
+	{ id: 'utility', name: { en: 'Utilities', zh: '实用工具', ja: 'ユーティリティ', es: 'Utilidades', pt: 'Utilitários', nb: 'Verktøy', sv: 'Verktyg', de: 'Werkzeuge', pl: 'Narzędzia' } },
+	{ id: 'world', name: { en: 'World', zh: '世界', ja: 'ワールド', es: 'Mundo', pt: 'Mundo', nb: 'Verden', sv: 'Värld', de: 'Welt', pl: 'Świat' } },
+	{ id: 'other', name: { en: 'Other', zh: '其他', ja: 'その他', es: 'Otros', pt: 'Outros', nb: 'Annet', sv: 'Övrigt', de: 'Sonstiges', pl: 'Inne' } },
 ];
 
 type Json = Record<string, unknown>;
@@ -217,21 +208,17 @@ export function apiListingOf(v: unknown): ApiListing | null {
 }
 
 function titleOf(value: unknown): FeaturedTitle | null {
-	if (!isObject(value)) return null;
-	const entries = LOCALES.filter((l) => !optionalTitle(l) || value[l] !== undefined);
-	if (!entries.every((l) => typeof value[l] === 'string')) return null;
-	return Object.fromEntries(entries.map((l) => [l, value[l]])) as FeaturedTitle;
+	const en = isObject(value) && text(value.en);
+	if (!isObject(value) || !en) return null;
+	return { en, ...Object.fromEntries(LOCALES.flatMap((l) => (l !== 'en' && text(value[l]) ? [[l, value[l]]] : []))) };
 }
 
 /** A shelf from the service, or null when it is malformed. */
 export function shelfOf(v: unknown): Shelf | null {
 	if (!isObject(v) || !Array.isArray(v.items)) return null;
-	const id = text(v.id);
 	const title = titleOf(v.title);
-	if (!id || (v.tab !== 'plugins' && v.tab !== 'ports') || !title) return null;
+	if (!title) return null;
 	return {
-		id,
-		tab: v.tab,
 		title,
 		items: v.items.filter((i): i is string => typeof i === 'string'),
 		ranked: v.ranked === true,
@@ -249,10 +236,9 @@ export function eventOf(v: unknown): StoreEvent | null {
 	const title = titleOf(v.title);
 	const starts = text(v.starts) ?? '';
 	const ends = text(v.ends) ?? '';
-	if ((v.tab !== 'plugins' && v.tab !== 'ports') || (v.placement !== 'feature' && v.placement !== 'strip')) return null;
+	if (v.placement !== 'feature' && v.placement !== 'strip') return null;
 	if (!isDay(starts) || !isDay(ends) || ends < starts || !title) return null;
 	return {
-		tab: v.tab,
 		title,
 		starts,
 		ends,

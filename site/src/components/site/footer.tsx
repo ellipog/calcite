@@ -4,6 +4,7 @@ import { Mark } from '@/components/mark';
 import { Ground } from '@/components/site/ground';
 import { LangSwitcher } from '@/components/site/lang-switcher';
 import { getClientDict } from '@/lib/i18n/client';
+import { COMPARE, getCompareDict } from '@/lib/i18n/compare';
 import { DEFAULT_LOCALE, localePath, type Locale } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
 import { PLUGIN_STORE, SITE } from '@/lib/site';
@@ -16,6 +17,7 @@ export function SiteFooter({ locale = DEFAULT_LOCALE }: { locale?: Locale }) {
 	const nav = [
 		{ href: localePath(locale, '/docs'), label: c.nav.docs },
 		{ href: localePath(locale, '/benchmarks'), label: c.nav.benchmarks },
+		{ href: localePath(locale, COMPARE), label: getCompareDict(locale).nav },
 		{ href: localePath(locale, PLUGIN_STORE), label: c.nav.plugins },
 		{ href: localePath(locale, '/profile'), label: c.nav.profiler },
 		{ href: localePath(locale, '/download'), label: c.nav.download },

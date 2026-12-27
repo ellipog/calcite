@@ -42,6 +42,12 @@ Pack links 发布资源包并向玩家提供下载链接。`/pack` 列出资源�
 
 在 `packlink/` 中使用 `calx build --plugin packlink.calx` 或 `calx build --target wasm32 packlink.calx` 构建 [`packlink.calx`](../../../../../plugins/samples/packlink/packlink.calx)，并将二进制文件放在 [`packlink.toml`](../../../../../plugins/samples/packlink/packlink.toml) 旁边。将已打包好的 zip 或包含 `pack.mcmeta` 的目录放入 `plugins/packlink/files/`，并在 `plugins/packlink/config.toml` 中写明名称，例如 `packs = ["blocks.zip", "sounds"]`。玩家从游戏自身的端口下载。参见[资源包](../../docs/plugins/resource-packs.md)。
 
+## Web link {#web-link}
+
+Web link 把本机上某个程序的网页放到玩家加入服务器所用的地址上，并向玩家提供链接。`/web` 显示该链接，点击即可在浏览器中打开。该命令使用 `weblink.use`。
+
+在 `weblink/` 中使用 `calx build --plugin weblink.calx` 或 `calx build --target wasm32 weblink.calx` 构建 [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx)，并将二进制文件放在 [`weblink.toml`](../../../../../plugins/samples/weblink/weblink.toml) 旁边。在 `plugins/weblink/config.toml` 中设置 `path`（例如 `"/"`）和程序的 `address`（例如 `"127.0.0.1:8000"`）。设为 `require-trusted-plugins=true` 时，需要授予它 `web`。参见[网页](../../docs/plugins/web-pages.md)。
+
 ## 模组客户端示例 {#modded-client-showcase}
 
 在 `modded_showcase/` 目录用 `calx build --plugin modded_showcase.calx` 或 `calx build --target wasm32 modded_showcase.calx` 构建 [`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/modded_showcase.calx)。将二进制文件放在 [`modded_showcase.toml`](../../../../../plugins/samples/modded_showcase/modded_showcase.toml) 旁。它需要在 `plugins/capabilities.toml` 的 `[plugins.modded_showcase]` 下授予 `registries` 和 `modded_clients`。

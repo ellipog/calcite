@@ -50,7 +50,7 @@ function Uptime({ locale }: { locale: Locale }) {
 		{ label: d.statCrashLabel, value: sec(panic.back[0]), note: t(d.statCrashNote, { runs: C.runs, worst: sec(panic.back[1]) }) },
 		{ label: d.statLostLabel, value: sec(C.rolled), note: t(d.statLostNote, { offRolled: sec(C.offRolled) }) },
 	];
-	if (C.noneLost) items.push({ label: d.statDupLabel, value: '0', note: t(d.statDupNote, { offDuplicated: C.offDuplicated }) });
+	if (C.noneLost) items.push({ label: d.statDupLabel, value: '0', note: t(d.statDupNote, C.offDuplicated) });
 	return (
 		<Band id="more">
 			<SectionHead

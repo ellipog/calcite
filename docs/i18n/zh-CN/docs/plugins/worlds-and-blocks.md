@@ -65,6 +65,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `like` | 自 API 1.11 起，可代替上面三项。一个已加载世界的名称。新世界会按它的方式生成，但不会把种子告诉插件。 |
 | `storage` | 可选。默认的 `anvil`，或某个插件的[存储声明](../../../../../docs/plugins/STORAGE.md)的名称。 |
 | `source` | 可选，仅适用于 `anvil`。世界尚不存在时要复制的模板名称。 |
+| `seamless` | 可选。设为字节 1 时，只要两个世界的维度类型相同，玩家进出就不会出现加载画面：客户端不会得知这是另一个世界，只会收到不同的区块和实体。它不会随世界保存，因此每次都要给出。尚不支持它的服务器会忽略它，玩家会看到加载画面。 |
 
 已经保存过的世界只能用创建时的 `dimension_type`、`generator`、`seed` 和 `storage` 打开。所创建世界中的玩家和地形与其他世界中的一样。重启后它会从列表中消失，直到插件再次创建它，届时已保存的区块仍在。
 
@@ -309,7 +310,7 @@ API 1.11 为区域保护、更改记录和大规模编辑提供了专门的调�
 
 每个世界都有自己的更改记录，编号各自独立，且不会存盘。以下情况会开始新的记录：服务器启动（包括热重启）、世界重新加载，以及某个插件开始监视一个此前没有插件监视的世界。使用旧记录中的 `next` 会得到从保存的最旧更改开始的一页，`missed` 为 `MISSED_UNKNOWN`，即使插件之前已经全部读完。重新加载插件不会开始新的记录。`on_unload` 不能读取记录，`"server_stopping"` 也只有具备 `whole_world` 的插件才能读取，因此如果不能有任何丢失，请在 `"tick_end"` 中读到末尾，并随每一页保存其 `waiting` 是否为 0。重启后即可据此判断插件当时是否落后。插件最后一次读取之后、玩家离开和服务器停止期间发生的更改，不会为任何插件保留。
 
-`Edit` 收集方块并交给 `queue`，由它分摊到多个刻中，并加载所需区块。大型编辑的各部分并行进行，因此每个方块只设置一次。`read_edit` 返回进度，并在结束后返回撤销所需的行。`queue_rows` 应用这些行，并保留之后又变动的方块。如果一次编辑对某些方块设置了两次，且其撤销超过一页，请在上一页的编辑完成后再将下一页加入队列，否则其中一些方块会保持原样。编辑不会在服务器停止后继续。受其他插件的区域框保护的方块计为冲突。从 API 1.27 起，仅在 `stream: true` 时才将这些冲突计入 `refused`，否则该值保持为零。`set_line` 和 `fill` 中每一行向东的方块只占一个方块的空间，`set_biome` 设置生物群系，`add_entity` 和 `remove_entity` 添加和移除实体；撤销时这些都会恢复。如果编辑保留撤销行，但无法写入方块实体的 NBT，就会保留该方块并计入 `failed`。仅在使用 `stream: true` 时，如果撤销行加上 64 字节的页头超过 1 MiB，编辑也会跳过该方块或实体并计为失败。编辑旁边被连带破坏的东西不包含在撤销中，例如被它移除的墙上的火把，或门的另一半。传入 `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE`，它们就会保持原样。
+`Edit` 收集方块并交给 `queue`，由它分摊到多个刻中，并加载所需区块。大型编辑的各部分并行进行，因此每个方块只设置一次。`read_edit` 返回进度，并在结束后返回撤销所需的行。`queue_rows` 应用这些行，并保留之后又变动的方块。如果一次编辑对某些方块设置了两次，且其撤销超过一页，请在上一页的编辑完成后再将下一页加入队列，否则其中一些方块会保持原样。编辑不会在服务器停止后继续。受其他插件的区域框保护的方块计为冲突。从 API 1.31 起，仅在 `stream: true` 时才将这些冲突计入 `refused`，否则该值保持为零。`set_line` 和 `fill` 中每一行向东的方块只占一个方块的空间，`set_biome` 设置生物群系，`add_entity` 和 `remove_entity` 添加和移除实体；撤销时这些都会恢复。如果编辑保留撤销行，但无法写入方块实体的 NBT，就会保留该方块并计入 `failed`。仅在使用 `stream: true` 时，如果撤销行加上 64 字节的页头超过 1 MiB，编辑也会跳过该方块或实体并计为失败。编辑旁边被连带破坏的东西不包含在撤销中，例如被它移除的墙上的火把，或门的另一半。传入 `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE`，它们就会保持原样。
 
 `copy_area` 可复制最多 268,435,456 个方块的框，无论远近，包括方块实体数据，并可按要求包括生物群系和实体。完成后用 `read_edit` 读取各行，再用 `paste` 将每一页移动任意距离后粘贴，或先通过 `rows_in` 旋转或筛选。世界中有编辑或复制正在进行时，其中的画和物品展示框缺少墙面也不会掉落，因此可以先于墙面粘贴。一个插件的复制、编辑和撤销行在一个世界中最多占用 64 MiB，空间用尽的会以 `EDIT_STOPPED` 停在那里。使用 `stream: true` 时，如果某一行加上 64 字节的页头超过 1 MiB，复制会在该行之前停止。无论有多少区域框，查询一次都远不到一微秒；监视会让每次方块更改多花一点时间；没有插件监视的世界不会记录任何内容。
 
@@ -373,9 +374,75 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### 将物品放回容器 {#put-items-back-into-a-container}
+
+从 API 1.33 起，`Edit.set_slot` 设置容器的一个槽位，无论远近，其余部分保持不变。用 `expect` 给出届时槽位中应有的内容，或用 `none` 表示任何内容均可；此后被人动过的槽位会保持原样，并计为冲突。`undo_slot` 对 `read_changes` 给出的更改执行此操作：如果替换它的内容仍在，就放回槽位中原有的东西，或告示牌的文字和唱片机中的唱片。
+
+- 物品堆是不带槽位的 NBT，与记录中的更改形式相同，为空表示没有东西。
+- 槽位是方块实体自己的，因此大箱子的每一半都有 0 到 26。
+- 即使只涉及一个槽位，服务器也会读写容器中的全部内容。因此每一行计入 `rate` 时，每个槽位算一个方块，容器数据每 8 字节再算一个。移除或设置整个带数据的方块或实体时也是如此。装满了满的潜影盒的箱子可能算作超过 10,000 个方块。
+- 方块本身保持不变，但雕纹书架、唱片机和讲台除外，它们的状态会显示其中是否有东西。
+- 战利品尚未生成的容器会将所有操作作为冲突拒绝。服务器无法读取的物品、容器没有的槽位或战利品表会计入 `failed`，原有的内容保持不变。因此，已生成战利品的箱子可以再次清空，但无法回到生成之前。
+- 打开的菜单会在同一刻显示新的物品堆。先取走物品堆的玩家会保留它，编辑随后会发现冲突，因此不会有东西被复制。
+- 这种编辑的撤销与其他编辑一样读取和加入队列。
+
+`/guard_chests` 开始记录，`/give_back` 撤销此后被移动的内容。大型编辑的各部分并行进行，因此多次变化的槽位只设置一次：
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{CHANGE_DATA, CHANGE_SLOT, Change, Edit, read_changes, watch_changes}
+
+@plugin(id: "give_back", name: "Give back", version: "0.1.0")
+pub struct GiveBack {
+    use_it: UseIt
+    guard_chests: GuardChests
+    give_back: GiveBackCommand
+}
+
+@permission("give_back.use", default: Access.Op, level: 2)
+pub struct UseIt {}
+
+@command("guard_chests", requires: "give_back.use")
+pub fn guard_chests(ctx: GlobalCtx) -> Text ! Text {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")))
+    return Text.plain("Logging.")
+}
+
+@command("give_back", requires: "give_back.use")
+pub fn give_back_command(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    // What each slot held before the first of its changes and after the last.
+    var slots = LinkedMap<String, Change>()
+    var from = 0i64
+    loop {
+        // Reading on lets the server forget the page before.
+        let page = try read_changes(ctx, world, from: from)
+        if page.changes.is_empty() { break }
+        for change in page.changes {
+            // Not what this command put back earlier, or it would take that out again.
+            if page.causes[change.cause].plugin == "give_back" { continue }
+            if change.kind != CHANGE_SLOT and change.kind != CHANGE_DATA { continue }
+            let key = "{change.pos.x} {change.pos.y} {change.pos.z} {change.slot}"
+            var whole = change.copy()
+            if let first = slots.find(key) { whole.before = first.before.copy() }
+            slots.insert(key, whole)
+        }
+        from = page.next
+    }
+    var edit = Edit.new()
+    for (_, change) in slots { _ = try edit.undo_slot(change) }
+    if edit.len() > 0 { _ = try edit.queue(ctx, world) }
+    return Text.plain("Putting back {edit.len()} changes.")
+}
+```
+
+它请求 `action_audit`、`commands`、`permissions` 和 `world_write`。
+
 ### 镜像或旋转后粘贴副本 {#paste-a-copy-mirrored-or-turned}
 
-从 API 1.29 起，给 `paste` 一个 `turn`，服务器就会放置各行：先镜像，再围绕方块 `about` 旋转，然后移动 `by`。无论页中包含什么，插件都按读取时的样子传递每一页。
+从 API 1.34 起，给 `paste` 一个 `turn`，服务器就会放置各行：先镜像，再围绕方块 `about` 旋转，然后移动 `by`。无论页中包含什么，插件都按读取时的样子传递每一页。
 
 - `mirror` 和 `rotation` 与 [`blocks_transform`](#mirror-and-rotate-a-selection) 的相同，包括 `BLOCK_MIRROR_UPSIDE_DOWN`，方块也以同样的方式转动。箱子保留其物品，告示牌保留其文字。
 - 物品展示框和画随所在的墙转动，其他实体随骑乘在它们上面的东西一起转动。上下颠倒时，后者仍保持直立，在其方块中的高度不变。
@@ -441,7 +508,7 @@ pub fn paste_house(ctx: GlobalCtx, x: i32, y: i32, z: i32) -> Text ! Text {
 
 ### 在大范围内替换和混合方块 {#replace-and-mix-blocks-in-a-large-area}
 
-从 API 1.28 起，`Edit.fill_box` 无论大小都只占编辑的一行，因此插件处理十个方块与一千万个方块的工作量相同。`states` 指定可以替换的方块，`mix` 指定要放在那里的方块，由服务器为每个方块做出选择。
+从 API 1.32 起，`Edit.fill_box` 无论大小都只占编辑的一行，因此插件处理十个方块与一千万个方块的工作量相同。`states` 指定可以替换的方块，`mix` 指定要放在那里的方块，由服务器为每个方块做出选择。
 
 - `states` 接受状态 ID 的范围。`states_of` 给出一个方块的全部状态，无论其朝向如何。使用 `except: true` 时，表示除此之外的所有状态。
 - 集合未包含的方块保持不变，也不算冲突，但会计入 `rate`；一个世界中所有编辑合计每刻最多 65,536 个方块。100 × 100 × 100 个方块的框至少需要 16 刻。
@@ -486,7 +553,7 @@ pub fn weather_walls(ctx: GlobalCtx) -> Text ! Text {
 
 ### 崩溃后仍保留编辑的撤销 {#keep-an-edits-undo-through-a-crash}
 
-如果在编辑结束后才读取各行，服务器在此之前停止或崩溃就会丢失它们，而已更改的方块仍会保留。从 API 1.27 起，用 `stream: true` 将编辑加入队列，`read_edit` 就会在其运行时给出各行。请每刻读取它们，并在同一次调用中用 `save_rows` 保存每一页。方块在 `@every` 和 `tick_start` 运行之前更改，救援日志将一刻中的方块和记录一起保存，因此被强制终止的服务器恢复后要么两者都有，要么都没有。正常停止时也会同时保存两者。
+如果在编辑结束后才读取各行，服务器在此之前停止或崩溃就会丢失它们，而已更改的方块仍会保留。从 API 1.31 起，用 `stream: true` 将编辑加入队列，`read_edit` 就会在其运行时给出各行。请每刻读取它们，并在同一次调用中用 `save_rows` 保存每一页。方块在 `@every` 和 `tick_start` 运行之前更改，救援日志将一刻中的方块和记录一起保存，因此被强制终止的服务器恢复后要么两者都有，要么都没有。正常停止时也会同时保存两者。
 
 - 流式传输的各行按方块更改的顺序到来。撤销时从最后一页开始，用 `last_first` 反转每一页，并在前一次编辑完成后再加入队列。
 - 从 `next` 继续读取会告诉服务器你已拥有之前的各行，服务器随后会丢弃它们。这会释放它们在 64 MiB 中占用的部分，因此编辑的撤销可以是任何大小。加入队列时的行在处理完之前仍会计入。如果从服务器仍保留的行之前开始读取，则不会得到任何行，此时 `next` 是它现有的第一行。
@@ -605,7 +672,7 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 `blocks_transform(box, states, mirror, rotation)` 接受 `blocks_read` 为某个框返回的字节，先镜像，再旋转，然后返回可供 `blocks_write` 使用的字节。楼梯、门等方块会随框一起转动，与原版的结构相同。它不更改任何方块。这些字节不包含方块实体和实体，因此箱子会变成空的。
 
 - `mirror` 为 `BLOCK_MIRROR_NONE`、`BLOCK_MIRROR_LEFT_RIGHT` 或 `BLOCK_MIRROR_FRONT_BACK`，`rotation` 为 `BLOCK_ROTATION_NONE`、`BLOCK_ROTATION_CLOCKWISE_90`、`BLOCK_ROTATION_CLOCKWISE_180` 或 `BLOCK_ROTATION_COUNTERCLOCKWISE_90`。
-- `BLOCK_MIRROR_UPSIDE_DOWN` 将框上下颠倒，`BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT` 和 `BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK` 还会将其横向镜像。台阶、楼梯、活板门、门和高大植物、滴水石锥、钟、灯笼、合成器、拼图方块、按钮、拉杆和砂轮，以及朝上或朝下的方块会随之翻转，蘑菇方块、紫颂植株和发光地衣等的上下两面也会翻转。没有这种状态的方块，例如铁轨、藤蔓、火把或漏斗，保持自己的状态；无法留在最终位置的方块，如果写入时带有方块更新，会照常被破坏。这三个值来自 API 1.29。较旧的服务器会为它们返回 `bad_argument`。
+- `BLOCK_MIRROR_UPSIDE_DOWN` 将框上下颠倒，`BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT` 和 `BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK` 还会将其横向镜像。台阶、楼梯、活板门、门和高大植物、滴水石锥、钟、灯笼、合成器、拼图方块、按钮、拉杆和砂轮，以及朝上或朝下的方块会随之翻转，蘑菇方块、紫颂植株和发光地衣等的上下两面也会翻转。没有这种状态的方块，例如铁轨、藤蔓、火把或漏斗，保持自己的状态；无法留在最终位置的方块，如果写入时带有方块更新，会照常被破坏。这三个值来自 API 1.34。较旧的服务器会为它们返回 `bad_argument`。
 - 只有 `box` 的大小起作用，最多 4,096 个方块。旋转四分之一圈会交换其 X 和 Z 方向的大小，因此写入时使用的框也必须交换这两个大小。
 - 框、字节数、状态、镜像或旋转不正确时返回 `bad_argument`，在区域之外返回 `wrong_phase`。
 
