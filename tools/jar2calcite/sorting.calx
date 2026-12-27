@@ -34,6 +34,8 @@ pub struct Card {
     names: List<String>
     /// The texts in its code that could be a plugin's name, as Bukkit compares those.
     texts: Set<String>
+    /// How much code there is in those, in bytes.
+    weight: usize
 }
 
 const ANNOTATION: u16 = 0x2000
@@ -55,6 +57,8 @@ pub struct Bunch {
     pub after: usize
     pub members: List<usize>
     pub ties: List<Tie>
+    /// What ties one of them to a plugin in another bundle, as all of them were too large for one.
+    pub cut: List<Tie> = []
 }
 
 /// `held` is the jars that the plugin opens itself, and `is_papers` says whether Paper has a class.
@@ -71,12 +75,15 @@ pub fn card(path: String, p: PluginJar, held: List<LibraryJar>, is_papers: Fn(St
     var named = Set<String>()
     var marks = Set<String>()
     var texts = Set<String>()
+    var weight: usize = 0
     for c in p.jar.classes {
         note(mut named, has, mut marks, mut texts, c)
+        weight += code_in(c)
     }
     for l in held {
         for c in l.classes() {
             note(mut named, has, mut marks, mut texts, c)
+            weight += code_in(c)
         }
     }
     // A class that others are in can be there for its annotations alone, as JetBrains' `ApiStatus` is.
@@ -99,7 +106,15 @@ pub fn card(path: String, p: PluginJar, held: List<LibraryJar>, is_papers: Fn(St
         }
     }
     names.sort()
-    return Card { path: path.copy(), file: p.file.copy(), info: p.info.copy(), has: has, marks: marks, names: names, texts: texts }
+    return Card { path: path.copy(), file: p.file.copy(), info: p.info.copy(), has: has, marks: marks, names: names, texts: texts, weight: weight }
+}
+
+fn code_in(c: ClassFile) -> usize {
+    var n: usize = 0
+    for m in c.methods {
+        if let code = m.code { n += code.bytes.len() }
+    }
+    return n
 }
 
 fn note(named: mut Set<String>, has: Set<String>, marks: mut Set<String>, texts: mut Set<String>, c: ClassFile) {
@@ -230,6 +245,78 @@ pub fn sorted(all: List<Card>, those: List<usize>) -> List<Bunch> {
         out.push(Bunch { after: most_needed(all, members, theirs), members: members, ties: theirs })
     }
     return out
+}
+
+/// The plugins of a bundle that's too large, in several: those that depend on each other stay together, and of the
+/// others as many as there's room for. `share` is how much of the bundle there's room for in one. Nothing if all of
+/// them depend on each other.
+pub fn smaller(all: List<Card>, b: Bunch, share: f64) -> List<Bunch> {
+    var parts: List<List<usize>> = []
+    for m in b.members { parts.push([m]) }
+    for t in b.ties {
+        if t.class.is_empty() { join_up(mut parts, t) }
+    }
+    if parts.len() < 2 {
+        return []
+    }
+    var whole: usize = 0
+    for m in b.members { whole += all[m].weight }
+    // All of them never fit, whatever their weights say.
+    let room = f64.nearest(whole) * share.min(0.95)
+    for t in b.ties {
+        var together: usize = 0
+        var both: usize = 0
+        for p in parts {
+            if p.contains(t.from) or p.contains(t.to) {
+                both += p.len()
+                for m in p { together += all[m].weight }
+            }
+        }
+        if both < b.members.len() and f64.nearest(together) <= room { join_up(mut parts, t) }
+    }
+    for p in mut parts { p.sort() }
+    parts.sort_by(|x, y| x[0].cmp(y[0]))
+    var out: List<Bunch> = []
+    for p in parts {
+        let members = p.copy()
+        let theirs = b.ties.filter(|t| members.contains(t.from) and members.contains(t.to))
+        var cut = b.cut.filter(|t| members.contains(t.from))
+        cut.extend(b.ties.filter(|t| members.contains(t.from) and not members.contains(t.to)))
+        out.push(Bunch { after: most_needed(all, members, theirs), members: members, ties: theirs, cut: cut })
+    }
+    return out
+}
+
+// Makes one of the two parts that a tie is between.
+fn join_up(parts: mut List<List<usize>>, t: Tie) {
+    let one = parts.position(|p| p.contains(t.from)) else return
+    let other = parts.position(|p| p.contains(t.to)) else return
+    if one == other {
+        return
+    }
+    let moved = parts[other].copy()
+    parts[one].extend(moved)
+    _ = parts.remove(other)
+}
+
+// One of a test's, with so much code.
+fn trial(name: str, weight: usize) -> Card {
+    let info = PluginInfo { file: "plugin.yml", name: String(name), version: "1", main: "{name}/Main", api_version: "", description: "", commands: [], needs: [], likes: [], before: [], provides: [], joins: [], is_early: false, libraries: [], extends_outside: "", differences: [], refused: "" }
+    return Card { path: "{name}.jar", file: "{name}.jar", info: info, has: Set(), marks: Set(), names: [], texts: Set(), weight: weight }
+}
+
+@test
+fn a_bundle_too_large_is_taken_apart() {
+    let all = [trial("Rights", 70), trial("Login", 100), trial("Shop", 5), trial("Till", 5)].to_list()
+    let tie = |from: usize, to: usize, class: str| Tie { from: from, to: to, class: String(class) }
+    let whole = Bunch { after: 0, members: [0, 1, 2, 3], ties: [tie(1, 0, "rights.Api"), tie(2, 0, "rights.Api"), tie(3, 2, "")] }
+    let two = smaller(all, whole, 0.7)
+    assert(two.map(|b| b.members.copy()) == [[0, 2, 3], [1]], "{two.map(|b| b.members.copy())}")
+    assert(two[0].cut.is_empty() and two[1].cut.map(|t| (t.from, t.to)) == [(1, 0)] and two[0].ties.len() == 2, "what's cut")
+    // Even where the weights say that they'd fit.
+    assert(smaller(all, whole, 1.0).len() == 2, "one of them goes")
+    // Those that depend on each other can't be apart.
+    assert(smaller(all, Bunch { after: 2, members: [2, 3], ties: [tie(3, 2, "")] }, 0.5).is_empty(), "nothing to take apart")
 }
 
 /// The plugins that have nothing to do with each other, by their numbers, those that belong together in one list.
