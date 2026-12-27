@@ -54,7 +54,20 @@ Da mehrere Worker-Threads den Provider gleichzeitig aufrufen, darf er zwischen d
 
 Sobald der Server das Plugin deaktiviert, generiert er in den Dimensionen, in denen es generiert, keine neuen Chunks mehr, bis er mit einem funktionierenden Plugin neu startet. Weder der nächste registrierte Provider noch Vanilla springt ein, weil deren Chunks nicht zum Rest der Welt passen würden. Bereits gespeicherte Chunks werden weiterhin geladen.
 
-Die Welt hält in `data/calcite/generators.dat` in ihrem Ordner fest, welche Plugins ihre Dimensionen generieren, mit Version und Reihenfolge. Der Server speichert die Datei, bevor er den ersten Chunk generiert, und vergleicht sie bei jedem Start. Er warnt, wenn ein Plugin fehlt, weniger generiert als bisher, eine andere Version hat oder in anderer Reihenfolge läuft, weil neue Chunks dann möglicherweise nicht zu den gespeicherten passen. Ein für die Welt neues Plugin wird aufgenommen. Würde es eines ersetzen, das schon einen Teil der Welt generiert hat, macht das alte weiter, unabhängig von den Prioritäten. Zum Wechseln legst du das neue in `plugins/overrides.toml` fest. Ist die Datei beschädigt, startet der Server erst wieder, wenn du eine Kopie zurücklegst oder sie entfernst. Eine Welt, in der kein Plugin generiert, hat keine solche Datei.
+Die Welt hält in `data/calcite/generators.dat` in ihrem Ordner fest, welche Plugins ihre Dimensionen generieren, mit Version und Reihenfolge. Der Server speichert die Datei, bevor er den ersten Chunk generiert, und vergleicht sie bei jedem Start. Ein für die Welt neues Plugin wird aufgenommen. Würde es eines ersetzen, das schon einen Teil der Welt generiert hat, macht das alte weiter, unabhängig von den Prioritäten. Eine Welt, in der kein Plugin generiert, hat keine solche Datei.
+
+Der Server startet nicht, wenn neue Chunks möglicherweise nicht zu den gespeicherten passen: wenn ein Plugin aus der Datei fehlt, weniger generiert als bisher, in anderer Reihenfolge läuft oder eine Version hat, die die dort festgehaltene nicht fortsetzt, oder wenn `plugins/overrides.toml` ein anderes auswählt. Das gilt auch für Wrapper. Öffnet ein Plugin eine solche Welt im laufenden Betrieb, bleibt nur diese Welt geschlossen.
+
+Um mit den jetzt installierten Plugins weiterzumachen, lege eine leere Datei namens `clear-generators` in den Ordner `data/calcite/` der Welt und starte den Server. Er leert die Liste aller Dimensionen, entfernt diese Datei und behält die alte Liste neben der neuen. Das brauchst du, um zu einem anderen Generator zu wechseln, einen Wrapper zu entfernen oder mit einer beschädigten Liste zu starten, von der du keine Kopie hast.
+
+Erzeugt eine neue Version aus demselben Seed dieselben Chunks, nenne in `plugin.toml` die Versionen, die sie fortsetzt:
+
+```toml
+[worldgen]
+continues = ">=1.4, <2"
+```
+
+Ohne diese Angabe starten Welten, die die alte Version generiert hat, nicht mit der neuen, und `/plugin update` und `/update --plugins` lassen sie aus, wenn eine Welt im Ordner des Servers die alte braucht. Auch der Weg zurück zu einer älteren Version zählt als Änderung: Nach `/plugin rollback` muss die ältere Version die neuere nennen, oder die Liste muss geleert werden.
 
 Unter [Karten von Welten und Generatoren](../guide/maps.md) erfährst du, wie du das erzeugte Gelände ohne Server darstellst und prüfst, ob der Generator jedes Mal dieselben Chunks erzeugt.
 

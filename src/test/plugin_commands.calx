@@ -27,6 +27,8 @@ import std.fs.{exists, is_file, list, make_dir_all, read, read_text, remove_dir_
 import std.hash.{sha256}
 import std.json
 import std.json.{Json}
+import std.path.{file_name, join, parent_dir}
+import storage.generators.{GeneratorPin, PinPart, PinnedDimension, save_generators}
 import std.thread.{sleep}
 import std.time.{Instant, Timestamp}
 import std.zip.{Writer}
@@ -69,6 +71,8 @@ struct Offer {
     library: List<u8> = List<u8>()
     // The one system it has a build for, where that isn't this one, or empty.
     system: str = ""
+    // The versions of it whose worlds it goes on with, or empty.
+    continues: str = ""
 }
 
 struct Store {
@@ -114,6 +118,7 @@ fn file_of(o: Offer) -> List<u8> {
         toml.push_str("[dependencies]\n")
         for (id, req) in o.needs { toml = "{toml}{id} = '{req}'\n" }
     }
+    if o.continues != "" { toml = "{toml}[worldgen]\ncontinues = '{o.continues}'\n" }
     var zip = Writer.new()
     zip.add(String("plugin.toml"), toml.to_bytes())
     if o.library.is_empty() {
@@ -620,6 +625,52 @@ fn older_updates() {
     publish(mut s)
     let one = ran(mut up, PluginAsk.Update(some(String("one"))), now)
     check(one.console[0] == "Also installing a 1.0.0, b 1.0.0, base 1.0.0, which one needs" and one.updated == [String("one")], "one of them: {one.console}")
+    up.stop()
+    closed(s)
+}
+
+// The world folder `name` has chunks that each of `made` generated part of.
+fn world_of(s: Store, name: String, made: List<(str, str)>) {
+    let beside = parent_dir(s.setup.world_dir.copy())!
+    var pins = List<GeneratorPin>()
+    for (id, version) in made { pins.push(GeneratorPin { plugin: String(id), version: String(version), target: String("*"), kind: PinPart.Stage(2), wrap: true }) }
+    save_generators(join(beside, name.copy()), [PinnedDimension { dimension: String("minecraft:overworld"), pins: pins }])!
+}
+
+// An update that doesn't go on with a world its plugin made part of is left out, whichever world that
+// is, and so is what needs it (CAL-3448). The others go in.
+fn worlds_made() {
+    var s = store()
+    var now = List<HostPlugin>()
+    for id in ["land", "caves", "free", "user"] { now.push(had(mut s, id)) }
+    let served = file_name(s.setup.world_dir.copy())!
+    world_of(s, served, [("land", "1.0.0")])
+    world_of(s, String("second"), [("land", "1.0.0"), ("caves", "1.0.0")])
+    // `land` goes on with them, `caves` doesn't, and `user` needs that one.
+    _ = offer(mut s, Offer { id: String("land"), version: "2.0.0", continues: "^1.0.0" })
+    _ = offer(mut s, Offer { id: String("caves"), version: "2.0.0", continues: ">=1.5, <2" })
+    _ = offer(mut s, Offer { id: String("free"), version: "2.0.0" })
+    _ = offer(mut s, Offer { id: String("user"), version: "2.0.0", needs: [("caves", "^2.0.0")] })
+    publish(mut s)
+    let before = read("{s.setup.plugins_dir}/caves.calcite")!
+    var up = Updater.start_with(s.setup.copy())
+    let unfit = "caves 2.0.0 doesn't say that it goes on with worlds of version 1.0.0, which generated part of the world second, so it isn't installed"
+    let one = ran(mut up, PluginAsk.Update(some(String("caves"))), now)
+    same(one.console, [String(unfit)], "one that doesn't go on")
+    check(one.updated.is_empty() and read("{s.setup.plugins_dir}/caves.calcite")! == before, "it went in")
+
+    let all = ran(mut up, PluginAsk.Update(none), now)
+    check(all.has(String(unfit)) and all.has(String("user needs caves ^2.0.0, and caves would be 1.0.0")), "what's left out: {all.console}")
+    check(all.updated.len() == 2 and all.has(String("Updated free 2.0.0, land 2.0.0.")), "the others: {all.console}")
+    check(read("{s.setup.plugins_dir}/caves.calcite")! == before, "the one left out isn't as it was")
+    // Nothing's left to update, then, but what can't be.
+    let again = ran(mut up, PluginAsk.Update(none), now)
+    check(again.has(String(unfit)) and again.updated.is_empty(), "again: {again.console}")
+    // A new version that says so goes in, with what needs it.
+    _ = offer(mut s, Offer { id: String("caves"), version: "2.1.0", continues: ">=1, <2" })
+    publish(mut s)
+    let fits = ran(mut up, PluginAsk.Update(none), now)
+    check(fits.updated.len() == 2 and fits.has(String("caves 2.1.0")) and fits.has(String("user 2.0.0")), "one that goes on: {fits.console}")
     up.stop()
     closed(s)
 }
@@ -1194,6 +1245,7 @@ pub fn main() {
     installs()
     older_versions()
     older_updates()
+    worlds_made()
     plans_tried()
     trust()
     updates()

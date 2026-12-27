@@ -3,7 +3,8 @@
 /// chunks; an unchanged one says nothing and isn't written again; a second plugin that would replace
 /// the first doesn't take over, and a replay goes the same way; a version that doesn't go on from the
 /// one before, a plugin that's gone and an override for another stop the start, or keep only that world
-/// closed where it's opened while the server runs (CAL-3448); an owner can have what's kept cleared, and
+/// closed where it's opened while the server runs (CAL-3448); a hot restart into such a start leaves the
+/// old server running, told why; a wrapper that's gone stops the start too; an owner can have what's kept cleared, and
 /// then another goes on in turn; a damaged file stops the start and stays as it is till then; a dimension opened while its plugin is disabled isn't pinned to the next
 /// one, and one that's deleted keeps no pins; and a save that fails as one opens doesn't make a replay
 /// differ.
@@ -11,7 +12,7 @@ module test.plugin_generators
 
 import calcite.{main as server_main}
 import plugin.bundle.{native_ext}
-import std.env.{variable}
+import std.env.{os, variable}
 import std.fs.{copy_dir_all, exists, list, make_dir_all, read, remove_dir_all, remove_file, temp_dir, walk, write, write_text}
 import std.path.{join}
 import std.process.{Child, Command, Stdio, current_exe, exit}
@@ -107,7 +108,7 @@ fn started(exe: String, startup: String) -> Child {
 }
 
 fn settings(startup: String, recording: bool = false) {
-    give_settings(startup, "crash-guard=false\ntrusted-plugins=islands,rival,third,late,far,low,maker\nrecord-inputs={recording}\n")
+    give_settings(startup, "crash-guard=false\ntrusted-plugins=islands,rival,third,late,far,low,maker,around\nrecord-inputs={recording}\n")
 }
 
 // Starts the server, runs `first` where there is one, has it load the chunk at `x`, 0 of `world`, checks
@@ -225,6 +226,40 @@ fn disabled(exe: String, startup: String, fixtures: String) {
     }
 }
 
+// A restart into a version of `islands` that doesn't go on leaves the server running, which says why.
+fn kept_running(exe: String, startup: String) {
+    let file = generators_path(join(startup.copy(), "world"))
+    let before = read(file)!
+    var console = Console { server: started(exe, startup) }
+    console.hear(0, "Done (")
+    version(startup, "islands", "3.0.0")
+    console.enter("restart")
+    console.hear(0, "RESTART FAILED")
+    let why = "this server runs on with its players. Why: it couldn't take over: islands generated part of the chunks in {EVERYWHERE} with version 2.0.0. It's now version 3.0.0, which doesn't say"
+    if not console.lines.any(|line| line.contains(why)) { console.give_up("the old server wasn't told why") }
+    let from = console.lines.len()
+    console.enter("forceload add 24000 0")
+    console.hear(from, "force loaded")
+    console.stop()
+    assert(read(file)! == before, "the restart changed the file")
+    version(startup, "islands", "2.0.0", ">=1.0, <2")
+}
+
+// `around` wraps a stage of a world that's vanilla's otherwise. Without it the world doesn't start, with
+// no plugin left at all.
+fn unwrapped(exe: String, startup: String, fixtures: String) {
+    let ext = native_ext()
+    let world = join(startup.copy(), "world")
+    copy_file(fixtures, startup, "around.{ext}")
+    version(startup, "around", "1.0.0")
+    told(session(exe, startup, 0, "grass_block"), ["around 1.0.0 generates part of each new chunk in {EVERYWHERE} from now on."])
+    let all = load_generators(world)! ?? panic("a wrapper isn't kept")
+    assert(all[0].pins.len() == 1 and all[0].pins[0].wrap, "it isn't kept as a wrapper")
+    remove_file(join(startup.copy(), "plugins/around.{ext}"))!
+    remove_file(join(startup.copy(), "plugins/around.toml"))!
+    refused(exe, startup, ["around 1.0.0 generated part of the chunks in {EVERYWHERE}, and now it doesn't"])
+}
+
 // The save fails as `maker` opens its world, here for a folder where the file goes.
 fn unsaved(exe: String, startup: String) {
     let file = generators_path(join(startup.copy(), "world"))
@@ -294,6 +329,8 @@ fn run(fixtures: String) {
     version(startup, "islands", "2.0.0", ">=1.0, <2")
     told(session(exe, startup, 4800, "diamond_block"), ["islands generated part of the chunks in {EVERYWHERE} with version 1.0.0, and goes on with them as version 2.0.0."])
     assert(pinned(world) == ["islands 2.0.0"], "{pinned(world)}")
+    // Windows has no hot restart.
+    if os() != "windows" { kept_running(exe, startup) }
 
     // A dimension opened while the server runs is pinned as it opens.
     copy_file(fixtures, startup, "maker.{ext}")
@@ -378,6 +415,10 @@ fn run(fixtures: String) {
     remove_file(join(startup.copy(), "plugins/islands.toml"))!
     clear_folder(world)
     disabled(exe, startup, fixtures)
+    remove_file(join(startup.copy(), "plugins/maker.{ext}"))!
+    remove_file(join(startup.copy(), "plugins/maker.toml"))!
+    clear_folder(world)
+    unwrapped(exe, startup, fixtures)
     clear_folder(startup)
 }
 
@@ -405,6 +446,8 @@ pub fn main() {
     assert(build_plugin(made.copy(), "third", code("minecraft:overworld", 20, "emerald_block"), "\"providers\""), "building the fixtures needs calx")
     let staged = code("*", 20, "emerald_block").replace("abi.provider_claim(ctx, PROVIDER_WORLDGEN, ", "abi.worldgen_claim(ctx, ").replace("20, mut claim", "20, 4, mut claim").replace(", PROVIDER_WORLDGEN\}", "\}")
     assert(build_plugin(made.copy(), "late", staged, "\"providers\""), "building the fixtures needs calx")
+    let wrapping = staged.replace("PROVIDER_MODE_REPLACE", "PROVIDER_MODE_WRAP")
+    assert(build_plugin(made.copy(), "around", wrapping, "\"providers\""), "building the fixtures needs calx")
     let failing = code("*", 0, "diamond_block").replace("import std.bytes", "import calcite.\{StageInfo\}\nimport std.bytes").replace("    var block = 0u32", FAILS)
     assert(build_plugin(made.copy(), "far", failing, "\"providers\""), "building the fixtures needs calx")
     assert(build_plugin(made.copy(), "low", code("*", -5, "gold_block"), "\"providers\""), "building the fixtures needs calx")

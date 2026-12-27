@@ -9,7 +9,7 @@
 /// extracting or swapping the binary.
 module server.updater
 
-import plugin.bundle.{Artifact, discover, target as plugin_target, wasm_bytes}
+import plugin.bundle.{Artifact, discover, read_bundle, target as plugin_target, wasm_bytes}
 import plugin.capabilities.{CAPABILITIES_FILE, Policy}
 import plugin.db_copy.{CopyAsk, CopyAsks}
 import plugin.directory_client.{FetchProblem, Source, build_time, check_directory, stage_release as stage_plugin_release}
@@ -24,7 +24,7 @@ import protocol.ids.{game_version}
 import server.build_info.{BUILD_BASE, BUILD_CHANNEL, BUILD_COMMIT, BUILD_TAG, build_name, current_target, is_legacy_target, is_release_build, short_commit, tag_version}
 import server.config.{with_setting}
 import server.i18n.{
-    Locale, upgrade_forced_plugins, upgrade_plugin_incompatible, upgrade_plugin_unchecked, upgrade_reason_api, upgrade_reason_mc,
+    Locale, log_generators_unusable, upgrade_forced_plugins, upgrade_plugin_incompatible, upgrade_plugin_unchecked, upgrade_reason_api, upgrade_reason_mc,
     upgrade_reason_protocol, upgrade_reason_unknown_api, upgrade_reason_unknown_mc, upgrade_reason_unknown_protocol,
     upgrade_refused_plugins, upgrade_rejoin, updater_already_latest_build, updater_already_newest_mc, updater_available,
     updater_available_upgrades, updater_backing_up, updater_backup_failed, updater_backup_saved, updater_channel_now, updater_channel_set,
@@ -51,7 +51,8 @@ import server.plugin_store.{HostPlugin, InstalledPlugin, Installation, PlanProbl
 import server.log.{Level, Log, Look}
 import std.bytes.{hex}
 import std.env.{os}
-import std.fs.{copy, is_dir, is_file, make_dir_all, metadata, read, read_text, remove_dir_all, remove_file, rename, rename_synced, set_mode, set_modified, temp_dir, walk, write, write_parts, write_text}
+import storage.generators.{GENERATORS_FILE, load_generators}
+import std.fs.{copy, is_dir, is_file, list as names_in, make_dir_all, metadata, read, read_text, remove_dir_all, remove_file, rename, rename_synced, set_mode, set_modified, temp_dir, walk, write, write_parts, write_text}
 import std.hash.{sha256}
 import std.http.{Header, Version, get, head}
 import std.json.{Json, parse}
@@ -1921,6 +1922,12 @@ impl PluginDownloads {
     }
 }
 
+// What generates one world: its folder's name, and each plugin with a version its chunks are from.
+struct WorldPins {
+    world: String
+    pins: List<(String, String)> = []
+}
+
 // Why `/plugin` can't use the store.
 enum StoreProblem {
     // calcite.properties' plugin directory settings can't be used.
@@ -2067,9 +2074,82 @@ impl UpdaterWorker {
             return PluginDownloads {}
         }
         self.announce(steps, disk)
-        return match fetched(source, index, steps) {
-            ok(downloads) => downloads,
+        match self.fetched_fitting(source, index, shelf, disk, steps, left, true) {
+            ok((downloads, unfit)) => {
+                for p in unfit { self.log(Level.Warn, p.words(loc)) }
+                return downloads
+            },
             err(p) => fail updater_plugins_stopped(loc, directory.id.copy(), p.words(loc)),
+        }
+    }
+
+    // What generates each world beside the server's and the server's own, as `plugins/` is all of
+    // theirs. One whose file can't be read doesn't start till its owner has seen to it, so it's only said.
+    fn world_pins(self) -> List<WorldPins> {
+        var out = List<WorldPins>()
+        let beside = path.parent_dir(self.setup.world_dir.copy()) ?? String(".")
+        let folder = if beside.is_empty() { String(".") } else { beside }
+        let names = match names_in(folder.copy()) { ok(n) => n, err(_) => return out }
+        for name in names {
+            match load_generators(path.join(folder.copy(), name.copy())) {
+                ok(some(all)) => {
+                    var one = WorldPins { world: name.copy() }
+                    for d in all {
+                        for pin in d.pins {
+                            if not one.pins.any(|p| p.0 == pin.plugin and p.1 == pin.version) { one.pins.push((pin.plugin.copy(), pin.version.copy())) }
+                        }
+                    }
+                    out.push(one)
+                },
+                ok(none) => {},
+                err(why) => self.log(Level.Warn, log_generators_unusable(self.setup.locale, GENERATORS_FILE, "{name}: {why}")),
+            }
+        }
+        return out
+    }
+
+    // The downloads of `steps`, without the updates of plugins that don't go on with a world their
+    // version now made part of (CAL-3448), and why each of those was left out. Only the bundle says which
+    // versions it goes on from, so they're planned again without them where `all` are asked for, and
+    // otherwise nothing's left. `told` is what was said of the plan before.
+    fn fetched_fitting(self, source: Source, index: Index, shelf: Shelf, disk: List<InstalledPlugin>, steps: List<Step>, told: List<PlanProblem>, all: bool) -> (PluginDownloads, List<PlanProblem>) ! FetchProblem {
+        let worlds = self.world_pins()
+        var wanted = steps.copy()
+        var said = told.map(|p| p.words(Locale.En))
+        var without = List<String>()
+        var out = List<PlanProblem>()
+        loop {
+            let downloads = try fetched(source, index, wanted)
+            var unfit = false
+            for i in 0..wanted.len() {
+                let s = wanted[i].copy()
+                if s.from.is_empty() { continue }
+                let why = other_world(worlds, s, path.join(downloads.dir.copy(), "{s.release.sha256}.part")) else continue
+                unfit = true
+                if not said.contains(why.words(Locale.En)) {
+                    said.push(why.words(Locale.En))
+                    out.push(why)
+                }
+                for id in [s.root.copy(), s.release.id.copy()] { if not without.contains(id.copy()) { without.push(id.copy()) } }
+            }
+            if not unfit { return (downloads, out) }
+            if not all { return (PluginDownloads {}, out) }
+            let (next, left) = match plan_update(index, shelf, disk, none, without: without) {
+                ok(plan) => plan,
+                err(p) => {
+                    out.push(p)
+                    return (PluginDownloads {}, out)
+                },
+            }
+            for p in left {
+                if said.contains(p.words(Locale.En)) { continue }
+                said.push(p.words(Locale.En))
+                out.push(p.copy())
+            }
+            if next.is_empty() { return (PluginDownloads {}, out) }
+            // What a plan brings that wasn't said before, as the older version of something it needs.
+            if next.any(|n| not wanted.any(|w| w.release.id == n.release.id and w.release.version == n.release.version)) { self.announce(next, disk) }
+            wanted = next
         }
     }
 
@@ -2249,8 +2329,17 @@ impl UpdaterWorker {
             return
         }
         self.announce(steps, disk)
-        match fetched(source, index, steps) {
-            ok(downloads) => {
+        match self.fetched_fitting(source, index, shelf, disk, steps, left, asked == none and only == none) {
+            ok((downloads, unfit)) => {
+                let level = if asked == none and only == none { Level.Warn } else { Level.Error }
+                if not unfit.is_empty() {
+                    self.say(true, |loc| {
+                        var out = List<StoreLine>()
+                        for p in unfit { out.push(plain_line(p.words(loc), level)) }
+                        out
+                    })
+                }
+                if downloads.files.is_empty() { return }
                 let with_binary = not self.staged_tag.is_empty()
                 _ = self.apply_plugins(downloads, with_binary, false, new_only: asked != none)
             },
@@ -3011,6 +3100,24 @@ fn not_in(loc: Locale, steps: List<Step>, install: bool, why: String) -> String 
 
 // Downloads the release of each of `steps` into a temporary folder, each checked against the
 // signed index. Where one can't be had, all of them are dropped.
+// Why the update `s`, whose bundle is at `file`, can't go in for one of `worlds`, none where it may.
+fn other_world(worlds: List<WorldPins>, s: Step, file: String) -> PlanProblem? {
+    var manifest: Manifest? = none
+    for one in worlds {
+        for (id, was) in one.pins {
+            if id != s.release.id { continue }
+            if manifest == none {
+                if let ok(bundle) = read_bundle(file.copy()) {
+                    if let ok(m) = Manifest.parse(bundle.manifest.copy() ?? String()) { manifest = some(m) }
+                }
+            }
+            let goes_on = if let m = manifest { m.goes_on_from(was) } else { false }
+            if not goes_on { return some(PlanProblem.OtherWorld("{release_name(s.release)} {shown(s.release.version.copy())}", one.world.copy(), was.copy())) }
+        }
+    }
+    return none
+}
+
 fn fetched(source: Source, index: Index, steps: List<Step>) -> PluginDownloads ! FetchProblem {
     var downloads = PluginDownloads { steps: steps.copy() }
     downloads.dir = match temp_dir() {
