@@ -2461,6 +2461,17 @@ fn compound_in(m: JavaHashMap<String, Tag>, key: str) -> JavaHashMap<String, Tag
     return JavaHashMap<String, Tag>()
 }
 
+// The most health of what `held` saves of an entity to begin with, where it says.
+fn saved_most_health(held: JavaHashMap<String, Tag>) -> f64? {
+    if not held.contains("attributes") { return none }
+    let Tag.List(all) = held["attributes"] else return none
+    for one in all {
+        let Tag.Compound(a) = one else continue
+        if text_field(a, "id") == some("minecraft:max_health") and a.contains("base") { return some(double_field(a, "base", 8.0)) }
+    }
+    return none
+}
+
 // Whether a plugin's act on `mob` can be done at any moment: saved values that can be set by themselves, its
 // state and its attributes, but not where one of it is another entity, which isn't at hand (CAL-2835).
 fn acts_alone(mob: Mob, act: String, m: JavaHashMap<String, Tag>) -> bool {
@@ -49344,6 +49355,15 @@ impl Network {
         if not worn and self.mob_pack(d, id, some((at, stack.copy()))) != none { return }
         let ids = self.entity_bag_ids(d, id, worn)
         if at < ids.len() { _ = self.put_slot(SlotRef { owner: 0, id: ids[at], entity: some((d, id)) }, stack.copy(), quiet: quiet, freely: true) }
+        // A saddle or armor for its body, put on it through what it carries.
+        if worn or stack == none or at >= ids.len() or ids[at] < 105 or ids[at] > 106 or not self.follows_paper() { return }
+        var es = self.take_entities(d)
+        if let lent = if es.list.is_mob(id) { es.list.lend_mob(id) } else { none } {
+            var mob = lent
+            mob.keeps_for_good(usize.wrap(ids[at] - 99))
+            es.list.give_back_mob(mob)
+        }
+        self.put_entities(d, es)
     }
 
     // Slot `n` of the menu a player has open holding `stack`, as a plugin puts it there, or what's on
@@ -55082,7 +55102,17 @@ impl Network {
         // One that's tame with no owner isn't saved so, and would be wild once it's read again.
         let had_owner = if let Tag.Compound(held) = before { held.contains("Owner") } else { false }
         let was_tame = self.entity_told(d, id, "tame")
+        let most = if let Tag.Compound(held) = after { saved_most_health(held) } else { none }
         if let ok = self.entity_data_set(d, id, after) {
+            if most != none and self.follows_paper() {
+                var es = self.take_entities(d)
+                if let lent = if es.list.is_mob(id) and es.list.mob(id).species == WOLF { es.list.lend_mob(id) } else { none } {
+                    var mob = lent
+                    mob.has_most_health(most ?? 8.0)
+                    es.list.give_back_mob(mob)
+                }
+                self.put_entities(d, es)
+            }
             if was_tame and not self.entity_told(d, id, "tame") and not had_owner {
                 var all_now = self.take_entities(d)
                 _ = all_now.list.set_trait(id, String("tame"), Tag.Byte(1i8))
@@ -55232,7 +55262,8 @@ impl Network {
         match who {
             Picked.Entity(_, id) => {
                 let lf = self.living_facts.take() else return false
-                let changed = if gives { self.effect_entity(d, id, lf, e) } else { self.clear_entity_effects(d, id, lf, kind) }
+                let anyway = self.follows_paper()
+                let changed = if gives { self.effect_entity(d, id, lf, e, anyway: anyway) } else { self.clear_entity_effects(d, id, lf, kind) }
                 self.living_facts = some(lf)
                 self.show_outside_tick(d)
                 return changed
@@ -108117,6 +108148,15 @@ impl Network {
             if let err(_) = self.summon_for(SPAWN_REASON_PLUGIN, source, kind, none, order.nbt.copy(), true, on_peaceful: order.on_peaceful) {}
             self.given_ids.clear()
             self.given_seeds.clear()
+            if self.follows_paper() {
+                var es = self.take_entities(d)
+                if let lent = if es.list.is_mob(order.id) { es.list.lend_mob(order.id) } else { none } {
+                    var mob = lent
+                    mob.as_made(if let Tag.Compound(given) = order.nbt { given.copy() } else { JavaHashMap<String, Tag>() })
+                    es.list.give_back_mob(mob)
+                }
+                self.put_entities(d, es)
+            }
         }
     }
 
@@ -163457,14 +163497,15 @@ impl Network {
     // `addEffect` of `e` to the entity `id` of the level `d`, which isn't a player, as `effect
     // give` gives it (CAL-165): a mob's or an armor stand's, its sound played; none for another,
     // which isn't living. Whether it changed.
-    fn effect_entity(mut self, d: usize, id: i32, lf: LivingFacts, e: ActiveEffect) -> bool {
+    // Where `anyway`, one that takes no effects has it too, as a plugin gives it on Paper (CAL-2839).
+    fn effect_entity(mut self, d: usize, id: i32, lf: LivingFacts, e: ActiveEffect, anyway: bool = false) -> bool {
         var all = self.take_entities(d)
         var sounds = List<EntitySound>()
         var changed = false
         if all.list.is_mob(id) {
             if let lent = all.list.lend_mob(id) {
                 var m = lent
-                changed = m.add_effect(lf, e, mut sounds)
+                changed = if anyway { m.add_effect_anyway(lf, e, mut sounds) } else { m.add_effect(lf, e, mut sounds) }
                 all.list.give_back_mob(m)
             }
         } else if all.list.is_stand(id) {
