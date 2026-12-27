@@ -13,6 +13,8 @@ Calcite liest die Vanilla-Datei wie Vanilla selbst als UTF-8 ein. Ist sie anders
 
 Beim Start schreibt der Server die Datei wie Vanilla zurück. Ein neuer Server erhält dadurch alle Vanilla-Einstellungen mit ihren Standardwerten. Die einzige Ausnahme ist `white-list`. Bei Vanilla steht sie auf `true`, bei Calcite auf `false` ([Grund dafür](../../../../../rig/differences/properties-whitelist-default.md)). Schlüssel, die Vanilla nicht ausliest, bleiben unverändert.
 
+Der [Generator für server.properties](https://calcitemc.com/de/server-properties-generator) erstellt die Datei für einen neuen Server, der [MOTD-Editor](https://calcitemc.com/de/minecraft-motd-editor) die Zeile `motd` und das Icon.
+
 Die folgende Tabelle erklärt die einzelnen Einstellungen.
 
 | Einstellung | Wirkung |

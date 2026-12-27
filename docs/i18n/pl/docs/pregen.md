@@ -64,6 +64,8 @@ Chunk wygenerowany z wyprzedzeniem jest taki sam jak ten, który powstałby, gdy
 
 Na naszym komputerze testowym z 32 wątkami Calcite generuje nowy świat podstawowy w tempie około 2000 chunków na sekundę. Przy promieniu 2000 bloków wygenerowanie 62 500 chunków zajmuje 31 sekund, a serwer zużywa najwyżej 764 MB pamięci. Wstępne generowanie wykorzystuje pełną wydajność generatora Calcite, więc przy większej liczbie rdzeni działa szybciej. Liczbę wątków generujących chunki ustawisz za pomocą `chunk-workers` w pliku calcite.properties.
 
+[Kalkulator wstępnego generowania](https://calcitemc.com/pl/pregeneration-calculator) podaje liczbę chunków, czas i miejsce na dysku dla promienia lub granicy świata.
+
 ## Generowanie z użyciem karty graficznej {#with-a-graphics-card}
 
 Karta graficzna może obliczyć znaczną część terenu w każdym nowym chunku, w tym układ skał i jaskiń oraz rozmieszczenie w nich wody i lawy. Procesor nadal odpowiada za biomy, powierzchnię terenu, rudy, struktury, rośliny i oświetlenie. Gdy serwer działał na czterech rdzeniach procesora Core i9-13900K, karta RTX 4090 przejęła od 5 do 10% pracy procesora przy wstępnym generowaniu świata podstawowego. Im większą część pracy stanowią obliczenia związane z terenem, tym bardziej karta odciąża procesor. Układ graficzny zintegrowany z procesorem może być zbyt wolny, by przyspieszyć generowanie.

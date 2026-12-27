@@ -64,6 +64,8 @@ Um chunk pré-gerado é o chunk que um jogador andando até lá teria gerado, ex
 
 Na nossa máquina de testes, com 32 threads, o Overworld de um mundo novo é pré-gerado a cerca de 2,000 chunks por segundo: um raio de 2000 blocos, 62,500 chunks, leva 31 segundos, com o servidor usando no máximo 764 MB. A pré-geração vai tão rápido quanto o Calcite gera chunks, então com mais núcleos fica mais rápida. `chunk-workers` em calcite.properties define quantas threads geram chunks.
 
+A [calculadora de pré-geração](https://calcitemc.com/pt/pregeneration-calculator) mostra os chunks, o tempo e o espaço em disco de um raio ou de uma borda do mundo.
+
 ## Com uma placa de vídeo {#with-a-graphics-card}
 
 Uma placa de vídeo pode calcular a maior parte do terreno de cada chunk novo: a pedra, as cavernas e a água e a lava dentro delas. O processador continua cuidando dos biomas, da superfície, dos minérios, das estruturas, das plantas e da luz. Com o servidor em quatro núcleos de um Core i9-13900K, uma RTX 4090 tirou do processador de 5 a 10% do trabalho de pré-gerar o Overworld. Ela tira mais onde o terreno é uma parte maior do trabalho. O vídeo integrado simples de um processador pode ser lento demais para ajudar.

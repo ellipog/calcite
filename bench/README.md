@@ -184,6 +184,18 @@ Vanilla's own worldgen, without the packs: Calcite (Minecraft 26.4.1, commit 65e
 
 Calcite led every thread count: 4.65 times Pumpkin's rate on one thread (7.24 times C2ME's, 6.65 times Paper's, 9.49 times vanilla's), 7.17 times Pumpkin on 8 (5.60 times C2ME), 6.03 times Pumpkin on 16 (5.22 times C2ME), and 4.11 times Pumpkin on 32 (4.38 times C2ME, 21.89 times vanilla). Pumpkin was the fastest competitor on 1, 2 and 32 threads (reaching 1,346.2 chunks/s unrestricted at 32 threads), while C2ME led it on 4 to 16 threads and Paper on 4 and 8, because Pumpkin sizes its internal compute pool from half its visible CPUs (at 16 threads Pumpkin's three passes were 864.0, 909.4 and one slow outlier at 491.0; all pass spreads are in the JSON files). Over the whole launch, Calcite used 50 s of CPU on one thread (against Pumpkin's 162 s, Paper's 308 s, C2ME's 343 s and vanilla's 401 s), 60 s at 8 threads (against 172, 335, 360 and 476 s), and 95 s at 32 threads (against 241, 491, 585 and 676 s). Peak RSS ranged from 761 MiB (1 thread) to 1,307 MiB (32 threads) for Calcite, and 668 MiB to 1,079 MiB for Pumpkin. Earlier on Linux 26.3 at commit dbd4af7, Calcite made 484.9, 950.0, 1,785.6, 3,012.7, 3,542.6 and 3,824.4 across 1 to 32 threads; earlier on Windows 11 (`results/worldgen-windows.json`), Calcite made 150.6, 1,014.1, 1,559.4 and 2,022.1 at 565d961 (and 136.3, 832.1, 1,286.4 and 1,689.8 at 868e0a0). Here the workers spent 59 to 62% on terrain, 29 to 31% on features, 3% on biomes, 2% on starts and 3 to 4% finishing chunks. These go through the whole server, as a player's chunks do: each chunk is lit, saved to its region file, deflated, and kept until it's let go. The generator by itself, with no server around it, made 3,078 to 3,091 chunks a second on 31 workers under WSL, over a 120-chunk radius on another seed (CAL-88).
 
+### Disk space
+
+What a pregenerated chunk takes on the disk, for the site's pregeneration calculator, recorded in [`results/pregen-disk-linux.json`](results/pregen-disk-linux.json): the 1.0.0 release (Minecraft 26.4.1, commit fe8d579) with 4 `chunk-workers` and its other settings at their defaults, on a new world with the same seed. `pregen` made three squares of 4,096 chunks in each dimension, around 0, 0, around 10,240, 10,240 and around -20,480, 5,120, and then the server was stopped. The sizes are the files' own.
+
+| Dimension | Region files, a chunk | Entities and points of interest, a chunk | Around the squares, a chunk along the edge |
+| --- | --- | --- | --- |
+| Overworld | 9,929 bytes | 388 bytes | 82,688 bytes |
+| Nether | 6,470 bytes | 131 bytes | 59,760 bytes |
+| End | 4,350 bytes | 15 bytes | 54,645 bytes |
+
+The chunks around an area are made in part and saved too. That's the last column, over the 256 chunks along each square's four edges, so it matters less the larger the area is.
+
 ## A real client
 
 ```sh

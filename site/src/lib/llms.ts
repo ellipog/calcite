@@ -7,9 +7,10 @@ import { DEFAULT_RELEASE_LINE } from '@/lib/downloads';
 import { docHref, groups, routes } from '@/lib/docs';
 import { CHECKED, COMPARE, getCompareDict } from '@/lib/i18n/compare';
 import { getServerDict } from '@/lib/i18n/server';
+import { getToolsDict, type ToolId } from '@/lib/i18n/tools';
 import { abs } from '@/lib/ld';
 import { guideIndex, type Doc } from '@/lib/repo';
-import { PLUGIN_DOCS, SITE } from '@/lib/site';
+import { PLUGIN_DOCS, SITE, TOOLS } from '@/lib/site';
 
 const head = () => `# Calcite\n\n> A server for Minecraft: Java Edition ${DEFAULT_RELEASE_LINE.version}, written in Calx. It runs on Windows, Linux and macOS.\n`;
 
@@ -24,6 +25,7 @@ export function llmsIndex(): string {
 		item('Writing plugins', PLUGIN_DOCS, plugins.description),
 		item(benchmarks.title, '/benchmarks', benchmarks.description),
 		item(getCompareDict('en').title, COMPARE, getCompareDict('en').description),
+		...(Object.keys(TOOLS) as ToolId[]).map((id) => item(getToolsDict('en')[id].title, TOOLS[id], getToolsDict('en')[id].description)),
 		item('All the documentation in one file', '/llms-full.txt', 'The text of every page below.'),
 		`- [Source code](${SITE.github}): The server, its tests and this documentation.`,
 	];
