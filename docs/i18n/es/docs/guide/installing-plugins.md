@@ -62,6 +62,8 @@ Antes de cada instalación, actualización y eliminación, el servidor copia `pl
 
 Si un plugin no carga tras un reinicio, el servidor arranca sin él y el registro dice por qué. Usa `/plugin rollback` para recuperar la versión anterior.
 
+Si un plugin genera parte de tu mundo, el servidor no arranca sin él ni con una versión que no continúe la anterior. El registro dice cómo seguir. Consulta [Generación de mundos](../plugins/worldgen.md).
+
 El servidor no borra las copias antiguas.
 
 ## Actualizar Calcite y los plugins a la vez {#updating-calcite-and-plugins-together}

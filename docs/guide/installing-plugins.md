@@ -62,6 +62,8 @@ Before each install, update and removal, the server copies `plugins/` and `plugi
 
 If a plugin doesn't load after a restart, the server starts without it and the log says why. Use `/plugin rollback` to get the old version back.
 
+If a plugin generates part of your world, the server doesn't start without it, or with a version that doesn't go on from the old one. The log says how to go on. See [World generation](../plugins/worldgen.md).
+
 The server doesn't delete old backups.
 
 ## Updating Calcite and plugins together
