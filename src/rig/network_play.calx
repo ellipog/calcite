@@ -1,0 +1,408 @@
+module rig.network_play
+
+// Two of Calcite's servers behind one port, to try in the game what `src/test/server_switch.calx`
+// checks: a player goes from one to the other with `/server` and stays connected.
+//
+//     calx src/rig/network_play.calx --server EXE --accept-eula [--port 25565] [--op NAME]
+//
+// - `lobby`, which takes everyone who joins, is a peaceful flat world. Not in adventure mode: vanilla
+//   puts who's new to such a world at its bottom where the spawn's chunk isn't loaded yet, and so does
+//   Calcite.
+// - `survival` is a world as vanilla makes it.
+// - `waiting` isn't a server: it's this program, which keeps whoever goes there in the
+//   configuration phase, with no world, and shows them a dialog with how long they've waited and
+//   two buttons. It's there to learn what the game does with a dialog there (`docs/network-design.md`,
+//   the waiting room).
+//
+// Each server has a folder of its own in build/network_play/, kept from one run to the next. One
+// that ends without being told to is started again, up to three times, and its players are held
+// meanwhile. Ctrl+C, or SIGTERM, stops both, each saving its world.
+//
+// `--accept-eula` says that whoever runs this agrees to Minecraft's EULA, https://aka.ms/MinecraftEULA,
+// without which no server starts. `--offline` lets anyone in under any name, for a check with a client
+// that has no account: then it listens on 127.0.0.1 alone.
+
+import nbt.snbt.{parse as parse_snbt}
+import protocol.codec.{Decoder, Encoder}
+import protocol.common.{ClientboundDisconnect, ClientboundKeepAlive, ClientboundShowDialog, ServerboundCustomClickAction}
+import chat.component.{Component}
+import protocol.state.{State}
+import protocol.wire.{Reader, Writer}
+import server.handoff.{signal_line}
+import server.proxy.{CLOSE, Enveloped, LET_GO, Member, Offer, PHASE, Proxy, Resume, Said, gate_hello, offer_of, packet_bytes, phase_byte, record}
+import server.restart.{GATE_PARTS, GATE_SENDS}
+import std.bytes.{hex}
+import std.cli.{cli}
+import std.fs.{absolute, exists, make_dir_all, write_text}
+import std.net.{Conn, Event, Net, close_socket}
+import std.path
+import std.process.{Child, Command, Stdio, exit}
+import std.signal.{Signal, handle, take}
+import std.time.{Instant}
+
+/// Starts two servers behind one port, to go from one to the other in the game.
+@cli(name: "network_play")
+struct Args {
+    /// The server's release build.
+    server: String
+    /// Whoever runs this agrees to Minecraft's EULA.
+    accept_eula: bool = false
+    /// The port players join on.
+    port: u16 = 25565
+    /// The folder the servers' own are in.
+    folder: String = "build/network_play"
+    /// A player to make an operator on both servers.
+    op: String = ""
+    /// Lets anyone in under any name, on this machine alone.
+    offline: bool = false
+}
+
+// What the waiting room is called, its place among the gate's members after the servers.
+const WAITING: str = "waiting"
+const WAITING_AT: usize = 2
+
+// How often someone in the waiting room is sent a keep-alive, and their dialog again, in ms.
+const KEEP_ALIVE_MS: u64 = 10000
+const SHOW_MS: u64 = 5000
+
+// How many times a server that ends by itself is started again.
+const MOST_STARTS: usize = 4
+
+fn die(message: String) -> never {
+    eprintln("network_play: {message}")
+    exit(1)
+}
+
+fn ms_since(t: Instant) -> u64 {
+    return unsafe { Instant.now() }.nanos_since(t) / 1000000
+}
+
+// A server's process, with the channel the gate's lines go to it on.
+struct Running {
+    id: String
+    folder: String
+    child: Child
+    control: Conn
+    said: List<u8> = List<u8>()
+    ticked: bool = false
+    gone: bool = false
+    starts: usize = 1
+}
+
+// Someone in the waiting room.
+struct Guest {
+    conn: Conn
+    decoder: Decoder
+    encoder: Encoder
+    since: Instant
+    shown_at: Instant? = none
+    kept_at: Instant
+}
+
+// A server's folder, its settings written the first time.
+fn prepare(a: Args, id: String, settings: String) -> String {
+    let folder = path.join(absolute(a.folder.copy())!, id)
+    if let err(e) = make_dir_all(folder) { die("making {folder}: {e}") }
+    if let err(e) = write_text(path.join(folder, "eula.txt"), "eula=true\n") { die("writing {folder}/eula.txt: {e}") }
+    let config = path.join(folder, "calcite.properties")
+    if not exists(config) {
+        if let err(e) = write_text(config, "heartbeat=false\n") { die("writing {config}: {e}") }
+    }
+    let file = path.join(folder, "server.properties")
+    if not exists(file) {
+        let online = not a.offline
+        if let err(e) = write_text(file, "motd=Calcite: {id}\nonline-mode={online}\nenforce-secure-profile={online}\nmax-players=20\nview-distance=8\nsimulation-distance=6\nspawn-protection=0\n{settings}") { die("writing {file}: {e}") }
+    }
+    return folder
+}
+
+fn start(net: Net, gate: Proxy, program: String, id: String, folder: String) -> Running {
+    let (control, theirs) = match net.pair() {
+        ok(p) => p,
+        err(e) => die("a channel to {id}: {e}"),
+    }
+    var names = List<String>()
+    for m in gate.members { names.push(m.id.copy()) }
+    let command = Command.new(program.copy()).dir(folder.copy()).args([String("--gated"), "{theirs}"]).pass(theirs).args([String("--gate-socket"), gate.local.copy(), String("--gate-port"), "{gate.port}", String(GATE_SENDS), String(GATE_PARTS), String("--member"), id.copy(), String("--network"), names.join(",")])
+    let child = match command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn() {
+        ok(c) => c,
+        err(e) => die("starting {id}, {program}: {e}"),
+    }
+    close_socket(theirs)
+    return Running { id: id.copy(), folder: folder.copy(), child: child, control: control }
+}
+
+// The dialog the waiting room shows, as the configuration phase has it: the dialog itself, with no ID
+// of a registry's before it as in play, since there's no registry yet.
+fn dialog_packet(waited: u64) -> List<u8> {
+    let text = "\{type:\"minecraft:multi_action\",title:\"The server is full\",can_close_with_escape:0b,pause:0b,after_action:\"none\",columns:2,body:[\{type:\"minecraft:plain_message\",contents:\"You've waited {waited} s. There's no world behind this window.\"\}],actions:[\{label:\"Back to the lobby\",action:\{type:\"minecraft:dynamic/custom\",id:\"calcite:lobby\"\}\},\{label:\"Leave\",action:\{type:\"minecraft:dynamic/custom\",id:\"calcite:leave\"\}\}]\}"
+    let tag = match parse_snbt(text) {
+        ok(t) => t,
+        err(_) => die("the dialog doesn't read"),
+    }
+    var w = Writer.new()
+    w.varint(ClientboundShowDialog.id(State.Configuration))
+    w.nbt(tag)
+    return w.into_bytes()
+}
+
+// Sends them a packet of the configuration phase, and says to the gate that they're in that phase with
+// nothing of it begun: only so can it give them to a server.
+fn say(net: Net, g: mut Guest, packet: own List<u8>) {
+    let sent = match g.encoder.encode(packet) {
+        ok(b) => b,
+        err(_) => die("a packet that doesn't fit"),
+    }
+    var e = Enveloped.new(true)
+    e.frames(sent)
+    net.write(g.conn, e.finish())
+    net.write(g.conn, record(PHASE, [phase_byte(State.Configuration)]))
+}
+
+struct Room {
+    net: Net
+    guests: List<Guest> = List<Guest>()
+    challenge: i64 = 1
+}
+
+impl Room {
+    // What the gate says to the room: whether there's a place, or that someone's here.
+    fn told(mut self, gate: mut Proxy, offer: Offer) {
+        match offer {
+            Offer.Admit { ticket, .. } => gate.heard("admitted {hex(ticket)}", WAITING_AT),
+            Offer.Resume { id, token, blob } => {
+                let resume = match Resume.from_blob(blob.copy()) {
+                    ok(r) => r,
+                    err(_) => return,
+                }
+                let decoder = Decoder.from_handed(resume.decoder.copy()) else return
+                let encoder = Encoder.from_handed(resume.encoder.copy()) else return
+                let conn = match self.net.connect_local(gate.local.copy()) {
+                    ok(c) => c,
+                    err(_) => return,
+                }
+                self.net.write(conn, gate_hello(id, token))
+                let now = unsafe { Instant.now() }
+                self.guests.push(Guest { conn: conn, decoder: decoder, encoder: encoder, since: now, kept_at: now })
+                println("[{WAITING}] someone waits")
+            },
+            _ => {},
+        }
+    }
+
+    fn turn(mut self) {
+        var events = List<Event>()
+        self.net.poll(0, mut events)
+        var i: usize = 0
+        while i < self.guests.len() {
+            var g = self.guests.remove(i)
+            var stays = true
+            for e in events {
+                if e == Event.Closed(g.conn) { stays = false }
+                if e == Event.Received(g.conn) and stays { stays = self.read(mut g) }
+            }
+            if stays {
+                if ms_since(g.kept_at) >= KEEP_ALIVE_MS {
+                    g.kept_at = unsafe { Instant.now() }
+                    self.challenge += 1
+                    say(self.net, mut g, packet_bytes(ClientboundKeepAlive { challenge: self.challenge }, State.Configuration))
+                }
+                let due = if let at = g.shown_at { ms_since(at) >= SHOW_MS } else { true }
+                if due {
+                    g.shown_at = some(unsafe { Instant.now() })
+                    let waited = ms_since(g.since) / 1000
+                    say(self.net, mut g, dialog_packet(waited))
+                }
+                self.guests.insert(i, g)
+                i += 1
+            } else {
+                println("[{WAITING}] someone went after {ms_since(g.since) / 1000} s")
+            }
+        }
+        self.net.flush()
+    }
+
+    // What someone in the room sent, and whether they stay.
+    fn read(self, g: mut Guest) -> bool {
+        var bytes = List<u8>()
+        _ = self.net.read(g.conn, mut bytes)
+        g.decoder.push(bytes)
+        loop {
+            let body = match g.decoder.next() {
+                ok(some(b)) => b,
+                ok(none) => return true,
+                err(e) => {
+                    println("[{WAITING}] what the client sent doesn't read: {e}")
+                    self.net.close(g.conn)
+                    return false
+                },
+            }
+            var r = Reader.new(body)
+            let id = match r.varint() {
+                ok(v) => v,
+                err(_) => continue,
+            }
+            if id != ServerboundCustomClickAction.id(State.Configuration) { continue }
+            let action = match ServerboundCustomClickAction.read(mut r) {
+                ok(click) => click.action.to_string(),
+                err(_) => continue,
+            }
+            println("[{WAITING}] pressed {action}")
+            if action == "calcite:lobby" {
+                // One let go without a place kept for them goes to the entry, the lobby.
+                self.net.write(g.conn, record(LET_GO, []))
+            } else {
+                say(self.net, mut g, packet_bytes(ClientboundDisconnect { reason: Component.literal("You left the waiting room") }, State.Configuration))
+                self.net.write(g.conn, record(CLOSE, [0u8]))
+            }
+            self.net.close(g.conn)
+            return false
+        }
+    }
+}
+
+struct Play {
+    args: Args
+    net: Net
+    gate: Proxy
+    servers: List<Running> = List<Running>()
+    room: Room
+    stopping: bool = false
+}
+
+impl Play {
+    // A line the server `i` said on its channel, those that are the gate's alone.
+    fn heard(mut self, i: usize, line: String) {
+        if line.starts_with("beat ") and not self.servers[i].ticked {
+            self.servers[i].ticked = true
+            self.gate.server_up(i)
+            println("[{self.servers[i].id}] is up")
+            if not self.args.op.is_empty() {
+                if let err(e) = self.servers[i].child.write_text("op {self.args.op}\n") { println("[{self.servers[i].id}] {e}") }
+            }
+        } else if line.starts_with("gate ") {
+            self.gate.heard(line[5..], i)
+        }
+    }
+
+    fn read_control(mut self, i: usize) {
+        _ = self.net.read(self.servers[i].control, mut self.servers[i].said)
+        var at: usize = 0
+        while at < self.servers[i].said.len() {
+            if self.servers[i].said[at] != 10 {
+                at += 1
+                continue
+            }
+            let line = String.from_utf8(self.servers[i].said[..at]) ?? String()
+            self.servers[i].said = self.servers[i].said[at + 1..]
+            at = 0
+            self.heard(i, line)
+        }
+    }
+
+    // The server `i` has gone: the gate holds its players, and it's started again unless it was to stop.
+    fn ended(mut self, i: usize) {
+        self.show(i)
+        self.gate.server_died(i)
+        let starts = self.servers[i].starts
+        if self.stopping or starts >= MOST_STARTS or not self.servers[i].ticked {
+            self.servers[i].gone = true
+            println("[{self.servers[i].id}] has ended")
+            return
+        }
+        println("[{self.servers[i].id}] ended by itself: starting it again")
+        var again = start(self.net, self.gate, self.args.server.copy(), self.servers[i].id.copy(), self.servers[i].folder.copy())
+        again.starts = starts + 1
+        var old = self.servers.remove(i)
+        self.servers.insert(i, again)
+        _ = old.child.wait()
+    }
+
+    // What the server `i` wrote, each line after its name.
+    fn show(self, i: usize) {
+        while let line = self.servers[i].child.read_line(0) { println("[{self.servers[i].id}] {line}") }
+    }
+
+    fn turn(mut self) {
+        var events = List<Event>()
+        self.net.poll(10, mut events)
+        for e in events {
+            var its = false
+            for i in 0..self.servers.len() {
+                if self.servers[i].gone { continue }
+                if e == Event.Received(self.servers[i].control) {
+                    its = true
+                    self.read_control(i)
+                } else if e == Event.Closed(self.servers[i].control) {
+                    its = true
+                    self.read_control(i)
+                    self.ended(i)
+                }
+                if its { break }
+            }
+            if not its { _ = self.gate.handle(e) }
+        }
+        self.gate.tick()
+        for i in 0..self.gate.members.len() {
+            let lines = self.gate.members[i].lines.copy()
+            self.gate.members[i].lines.clear()
+            for line in lines {
+                if i == WAITING_AT {
+                    if let offer = offer_of(line) { self.room.told(mut self.gate, offer) }
+                } else if not self.servers[i].gone {
+                    self.net.write(self.servers[i].control, "{line}\n".to_bytes())
+                }
+            }
+        }
+        for s in self.gate.said {
+            match s {
+                Said.Info(m) => println("[gate] {m}"),
+                Said.Warn(m) => println("[gate] {m}"),
+            }
+        }
+        self.gate.said.clear()
+        self.room.turn()
+        self.net.flush()
+        for i in 0..self.servers.len() {
+            if not self.servers[i].gone { self.show(i) }
+        }
+        while let s = take() {
+            self.stopping = true
+            for i in 0..self.servers.len() {
+                if not self.servers[i].gone { self.net.write(self.servers[i].control, signal_line(s)) }
+            }
+            self.net.flush()
+        }
+    }
+}
+
+pub fn main() {
+    let a = Args.parse()
+    if not a.accept_eula { die("no server starts without agreeing to Minecraft's EULA, https://aka.ms/MinecraftEULA. If you do, add --accept-eula") }
+    var args = a.copy()
+    args.server = absolute(a.server.copy())!
+    if not exists(args.server) { die("there's no {args.server}") }
+    let net = Net.new()!
+    var gate = match Proxy.open(net, if args.offline { "127.0.0.1" } else { String() }, args.port) {
+        ok(g) => g,
+        err(e) => die("the port {args.port}: {e}"),
+    }
+    gate.members = [Member { id: "lobby" }, Member { id: "survival" }, Member { id: WAITING, up: true }]
+    handle([Signal.Interrupt, Signal.Terminate, Signal.Hangup])
+    if let err(e) = net.wake_on_signal() { die("the signals: {e}") }
+    let lobby = prepare(args, "lobby", "level-type=minecraft:flat\ngenerate-structures=false\ngamemode=survival\ndifficulty=peaceful\n")
+    let survival = prepare(args, "survival", "level-type=minecraft:normal\ngamemode=survival\ndifficulty=easy\n")
+    var play = Play { args: args.copy(), net: net, gate: gate, room: Room { net: Net.new()! } }
+    play.servers.push(start(net, play.gate, args.server.copy(), "lobby", lobby))
+    play.servers.push(start(net, play.gate, args.server.copy(), "survival", survival))
+    println("Join localhost:{play.gate.port}, then /server survival, /server {WAITING} and /server lobby")
+    loop {
+        play.turn()
+        var left = false
+        for s in play.servers {
+            if not s.gone { left = true }
+        }
+        if not left { break }
+    }
+    println("Both servers have ended")
+}

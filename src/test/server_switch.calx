@@ -21,6 +21,7 @@ import protocol.configuration.{ClientboundFinishConfiguration, ClientboundSelect
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION}
 import protocol.login.{ClientboundLoginFinished, ClientboundSetupCompression, FLAG_COMPRESSION, KeySignature, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
+import protocol.chat.{ServerboundChatCommand}
 import protocol.play.{ClientboundStartConfiguration, ClientboundSystemChat, ServerboundConfigurationAcknowledged}
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer}
@@ -54,6 +55,7 @@ struct Player {
     threshold: i32 = -1
     // What it was last told in chat since it was last in configuration, and why it was disconnected.
     hears: String = String()
+    told: List<String> = List<String>()
     why: String = String()
     closed: bool = false
     // How many times it was asked back to configuration, and told to drop its packs.
@@ -119,6 +121,7 @@ impl Player {
                     _ => {
                         if id == ClientboundSystemChat.id(State.Play) {
                             self.hears = ClientboundSystemChat.read(mut r)!.content.get_string(Language.empty())
+                            self.told.push(self.hears.copy())
                         } else if id == ClientboundStartConfiguration.id(State.Play) {
                             self.resets += 1
                             self.hears = String()
@@ -168,6 +171,8 @@ enum Takes {
     Idle
     // It connects, and stops halfway through its configuration.
     Half
+    // It connects and keeps it in configuration, as a waiting room does.
+    Waits
     // It lets it in.
     All
 }
@@ -301,6 +306,9 @@ impl Rig {
                 var l = Line { conn: c, decoder: Decoder.from_handed(resume.decoder.copy())!, encoder: Encoder.from_handed(resume.encoder.copy())!, state: State.Configuration }
                 if self.servers[i].takes == Takes.Half {
                     l.say(net, packet_bytes(ClientboundSelectKnownPacks { packs: [] }, State.Configuration))
+                } else if self.servers[i].takes == Takes.Waits {
+                    l.say(net, packet_bytes(ClientboundKeepAlive { challenge: 77 }, State.Configuration))
+                    net.write(c, record(PHASE, [phase_byte(State.Configuration)]))
                 } else if self.servers[i].takes == Takes.All {
                     l.finish(net)
                 }
@@ -571,6 +579,18 @@ fn the_next_server_fails() {
     rig.die(2)
     rig.until("closed: join again", "arena died halfway through the client's configuration")
     rig.end()
+    // In configuration all along, as in a waiting room, and let go with no place kept for it.
+    rig = on_survival()
+    rig.servers[2].takes = Takes.Waits
+    rig.ask(1, "arena")
+    rig.until_offered(2)
+    rig.rest(50)
+    check("{rig.at()} {rig.player.resets}", "configuration 2", String("where the client waits, and how many times it was asked back"))
+    rig.net.write(rig.servers[2].line!.conn, record(LET_GO, []))
+    rig.until("play lobby", "arena let the client go from configuration")
+    check("{rig.player.resets}", "2", String("how many times it was asked back, there already"))
+    rig.talk(0, 9, "arena let the client go from configuration")
+    rig.end()
     // Up, and never takes it: offered three times, then the entry has it, and an offer that's over
     // is no one's, though the entry hasn't taken the client yet.
     rig = on_survival()
@@ -679,7 +699,8 @@ struct Real {
     log: List<String> = List<String>()
 }
 
-fn calcite(net: Net, gate: Proxy, threshold: i32, places: i32) -> Network {
+// The server at `here` among the gate's, or, told of one that isn't there, `arena`.
+fn calcite(net: Net, gate: Proxy, here: usize, threshold: i32, places: i32) -> Network {
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("switch"), 20, none), motd: "switch" }
     let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: threshold, log_ips: true, prevent_proxy_connections: false, velocity_secret: none }
     let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
@@ -687,6 +708,7 @@ fn calcite(net: Net, gate: Proxy, threshold: i32, places: i32) -> Network {
     world.settings.max_players = places
     var server = Network.new(Link.live(net), status, settings, Language.empty(), Services.offline(), configuration, world)
     server.set_gate(gate.local.copy())
+    server.set_members(gate.members[here].id.copy(), ["lobby", "survival", "arena"])
     return server
 }
 
@@ -739,6 +761,12 @@ impl Real {
         }
     }
 
+    // The client runs a command.
+    fn run(mut self, command: str) {
+        self.player.hears = String()
+        self.player.send(self.net, packet_bytes(ServerboundChatCommand { command: String(command) }, State.Play))
+    }
+
     // Turns till the client is told `want` in chat.
     fn until_told(mut self, want: str) {
         let began = unsafe { Instant.now() }
@@ -756,8 +784,8 @@ fn between_calcites() {
     let conn = net.connect("127.0.0.1", gate.port)!
     // A client's compression is its first server's for good, so the other's setting mustn't matter.
     var real = Real { gate: gate, net: net, player: Player { conn: conn, codec: Codec.new(), strict: false } }
-    real.servers.push(calcite(net, real.gate, 256, 1))
-    real.servers.push(calcite(net, real.gate, 64, 20))
+    real.servers.push(calcite(net, real.gate, 0, 256, 1))
+    real.servers.push(calcite(net, real.gate, 1, 64, 20))
     real.player.send(net, packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
     real.player.send(net, packet_bytes(ServerboundHello { name: "Alice", profile_id: Uuid.new(0, 0) }, State.Login))
     real.until(1, 0, "Alice logs in")
@@ -776,6 +804,21 @@ fn between_calcites() {
         if i == 1 { real.until(1, 0, "switch {n}") } else { real.until(0, 1, "switch {n}") }
     }
     real.until(0, 1, "Alice ends on survival")
+    // By the command, which says what it does, and what it can't.
+    real.run("server lobby")
+    real.until(1, 0, "Alice runs the command")
+    assert(real.player.told.contains("Taking you to lobby"), "server_switch: the command said {real.player.told}")
+    real.run("server")
+    real.until_told("You're on lobby. Servers: lobby, survival, arena")
+    real.run("server lobby")
+    real.until_told("You're already on lobby")
+    real.run("server nether")
+    real.until_told("There's no server called nether. Servers: lobby, survival, arena")
+    // One the gate doesn't know, though the server was told of it.
+    real.run("server arena")
+    real.until_told("multiplayer.status.cannot_connect")
+    real.run("server survival")
+    real.until(0, 1, "Alice runs the command back")
     // Banned on the lobby, she's told so where she is, and stays.
     let resets = real.player.resets
     real.servers[0].command(String("ban Alice"))

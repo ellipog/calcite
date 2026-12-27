@@ -5,7 +5,7 @@ description: Progetto di una rete di server Calcite dietro una sola porta, dichi
 
 # Calcite network
 
-**Stato:** bozza di progetto. Di quanto segue sono scritti il gate che conosce più server e il cambio di server ([sezione 5](#5-il-cambio-di-server)), provato in `src/test/server_switch.calx`. Mancano il comando `/server` e chi avvia più server, quindi per chi usa Calcite non cambia ancora niente.
+**Stato:** bozza di progetto. Di quanto segue sono scritti il gate che conosce più server e il cambio di server ([sezione 5](#5-il-cambio-di-server)), provato in `src/test/server_switch.calx`, e il comando `/server`. Manca chi avvia più server: per ora lo fa solo il programma di prova `src/rig/network_play.calx`, quindi per chi usa Calcite non cambia ancora niente.
 
 ## 1. Obiettivo
 
@@ -173,7 +173,7 @@ Il profilo `lobby` ha due parti.
 
 **Parte A, con ciò che esiste oggi.** Nessuna modifica al gioco:
 
-- `gamemode=adventure`, `force-gamemode=true`, `difficulty=peaceful`
+- `gamemode=adventure`, `force-gamemode=true`, `difficulty=peaceful`. **Da risolvere:** in un mondo che nasce in avventura, chi entra la prima volta finisce sul fondo se il chunk dello spawn non è ancora caricato. Lo fa anche vanilla (`PlayerSpawnFinder`), quindi il profilo deve caricare prima quel chunk
 - `simulation-distance=3`, `view-distance=8`
 - `spawn_mobs`, `advance_time`, `advance_weather`, `pvp`, `fall_damage`, `fire_damage`, `mob_griefing` a `false`
 - `random_tick_speed=0`
@@ -222,7 +222,9 @@ Chi aspetta non ha mondo, chunk, entità o tick. Costa una connessione e un segn
 
 **Limiti:** `max` persone in attesa, poi si rifiuta come oggi. La finestra si aggiorna solo se la posizione cambia, al massimo una volta al secondo.
 
-**Da scrivere:** il pacchetto `show_dialog` per la configurazione. Quello che c'è (`ClientboundShowDialog`) ha la forma usata in gioco, e quella della configurazione va controllata sul client di vanilla. Va anche letta la risposta ai pulsanti (`custom_click_action`), che oggi il gate ignora.
+**Visto con il client 26.4.1:** la finestra si apre in configurazione e i suoi pulsanti rispondono (`custom_click_action`). Lì il pacchetto `show_dialog` contiene la finestra da sola, senza il numero che la precede in gioco. `src/rig/network_play.calx` la mostra così a chi scrive `/server waiting`.
+
+**Da scrivere:** quel pacchetto, che in `ClientboundShowDialog` ha solo la forma usata in gioco, e la lettura della risposta, che oggi il gate ignora.
 
 ### Se un giorno serve anche un mondo
 
@@ -248,7 +250,7 @@ Un'isola nel vuoto dove aspettare sarebbe un secondo tipo di attesa: gli stessi 
 | `src/server/supervisor.calx` | **Fatto:** passa al gate le risposte del server (`gate …`). **Da fare:** con un genitore non apre il gate e gli passa gli eventi. Senza, come oggi |
 | `src/server/restart.calx` | **Fatto:** le risposte del server al gate |
 | `src/server/network.calx` | **Fatto:** `MOVE`, `LET_GO`, `admit` col posto riservato, `resume_held` per chi arriva da un altro server. **Da fare:** `WAIT` |
-| `src/server/commands.calx`, `src/server/i18n.calx` | `/server` e i messaggi nelle nove lingue |
+| `src/server/commands.calx`, `src/server/i18n.calx` | **Fatto:** `/server` e i messaggi nelle nove lingue. C'è solo per un server avviato con `--member` e `--network` |
 
 **Prove:**
 
