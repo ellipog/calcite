@@ -85,7 +85,7 @@ export default function config(phase: string): NextConfig {
 				afterFiles: [
 					{ source: '/', destination: '/en' },
 					{
-						source: `/:path((?!(?:${LOCALES.join('|')}|api)(?:/|$)|_next(?:/|$)|download/archive(?:/|$)|docs-media(?:/|$)|brand(?:/|$)|components(?:/|$)|opengraph-image(?:/|$)|install\\.(?:sh|ps1)$|llms(?:-full)?\\.txt$|robots\\.txt$|sitemap\\.xml$|manifest\\.webmanifest$|favicon\\.ico$|icon\\.svg$|apple-icon\\.png$).*)`,
+						source: `/:path((?!(?:${LOCALES.join('|')}|api)(?:/|$)|_next(?:/|$)|download/archive(?:/|$)|docs-media(?:/|$)|brand(?:/|$)|components(?:/|$)|opengraph-image(?:/|$)|install(?:-stable)?\\.(?:sh|ps1)$|llms(?:-full)?\\.txt$|robots\\.txt$|sitemap\\.xml$|manifest\\.webmanifest$|favicon\\.ico$|icon\\.svg$|apple-icon\\.png$).*)`,
 						destination: '/en/:path',
 					},
 				],
