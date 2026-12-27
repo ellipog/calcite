@@ -374,6 +374,51 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### Zastępowanie i mieszanie bloków na dużym obszarze {#replace-and-mix-blocks-in-a-large-area}
+
+Metoda `Edit.fill_box`, dostępna od wersji 1.32 API, tworzy jeden wiersz edycji niezależnie od wielkości obszaru. Wtyczka wykonuje więc tyle samo pracy przy dziesięciu blokach co przy dziesięciu milionach. Metoda `states` wskazuje bloki, które można zastąpić, a `mix` bloki, które mają się tam znaleźć. Serwer wybiera jeden z nich osobno dla każdego miejsca.
+
+- Metoda `states` przyjmuje zakresy identyfikatorów stanów. Funkcja `states_of` zwraca zakres dla danego bloku niezależnie od jego ustawienia. Z `except: true` zestaw obejmuje wszystkie stany oprócz podanych.
+- Bloki spoza zestawu pozostają bez zmian i nie są konfliktami, ale liczą się do `rate`. Limit wynosi 65 536 bloków na tick łącznie dla wszystkich edycji w świecie. Obszar 100 × 100 × 100 bloków zajmuje więc co najmniej 16 ticków.
+- Metoda `mix` przyjmuje stany wraz z ich wagami. Ta sama mieszanka i to samo ziarno dają w danym miejscu zawsze ten sam blok, więc obszar możesz wypełniać po części lub ponownie.
+- Wyniki `states` i `mix` działają tylko w obiekcie `Edit`, na którym wywołano te metody, dla bloków, rzędów i obszarów dodanych później. Jedna edycja może zawierać najwyżej 64 zestawy i 64 mieszanki.
+- Jeden wiersz może obejmować najwyżej 268 435 456 bloków. Większy obszar metoda `fill_box` dzieli na części.
+- Dane do cofnięcia mieszanki zajmują około 24 bajtów na blok, więc przy ponad 2,8 miliona bloków osiągną limit 64 MiB. Dodaj wtedy edycję do kolejki z `stream: true` i odczytuj wiersze w trakcie jej działania, jak pokazano poniżej, albo użyj `undo: false`.
+
+Polecenie `/weather_walls` zamienia kamień na danym obszarze w mieszankę, która wygląda na starą, i pozostawia resztę bez zmian.
+
+```calx
+import calcite.{BlockPos, GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{Edit, states_of}
+
+@plugin(id: "weathering", name: "Weathering", version: "0.1.0")
+pub struct Weathering {
+    use_it: UseWeathering
+    weather: WeatherWalls
+}
+
+@permission("weathering.use", default: Access.Op, level: 2)
+pub struct UseWeathering {}
+
+@command("weather_walls", requires: "weathering.use")
+pub fn weather_walls(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let whole = try ctx.block_state_resolve(String("minecraft:stone_bricks"))
+    let cracked = try ctx.block_state_resolve(String("minecraft:cracked_stone_bricks"))
+    let mossy = try ctx.block_state_resolve(String("minecraft:mossy_stone_bricks"))
+    var edit = Edit.new()
+    let stone = try edit.states([try states_of(ctx, String("minecraft:stone")), try states_of(ctx, String("minecraft:stone_bricks"))])
+    let old = try edit.mix([(whole, 6), (cracked, 3), (mossy, 1)], seed: 42)
+    edit.fill_box(BlockPos { x: 0, y: 60, z: 0 }, BlockPos { x: 199, y: 99, z: 199 }, old, expect: some(stone))
+    _ = try edit.queue(ctx, world, rate: 16384)
+    return Text.plain("Weathering {edit.len()} blocks.")
+}
+```
+
+Wtyczka prosi o uprawnienia `commands`, `permissions` i `world_write`.
+
 ### Cofanie edycji po awarii {#keep-an-edits-undo-through-a-crash}
 
 Jeśli odczytujesz wiersze dopiero po zakończeniu edycji, a serwer wcześniej się zatrzyma lub ulegnie awarii, wiersze przepadną, a zmienione już bloki pozostaną. Od wersji 1.31 API możesz dodać edycję do kolejki z `stream: true`. Funkcja `read_edit` zwraca wtedy wiersze już w trakcie edycji. Odczytuj je w każdym ticku i w tym samym wywołaniu zapisuj każdą stronę za pomocą `save_rows`. Bloki zmieniają się przed uruchomieniem `@every` i `tick_start`, a dziennik ratunkowy zapisuje bloki i rekordy z danego ticka razem. Dlatego po nagłym przerwaniu pracy serwera odzyskasz albo jedno i drugie, albo żadne z nich. Zwykłe zatrzymanie serwera również zapisuje oba rodzaje danych.

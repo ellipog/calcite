@@ -374,6 +374,51 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### Blöcke in einem großen Bereich ersetzen und mischen {#replace-and-mix-blocks-in-a-large-area}
+
+`Edit.fill_box` (ab API 1.32) belegt unabhängig von der Größe nur eine Zeile einer Bearbeitung. Das Plugin hat also mit zehn Blöcken genauso viel Arbeit wie mit zehn Millionen. `states` nennt die Blöcke, die ersetzt werden dürfen, und `mix` die Blöcke, die an ihre Stelle treten. Der Server wählt für jeden Block einen davon aus.
+
+- `states` nimmt Bereiche von Zustands-IDs entgegen. `states_of` liefert die IDs eines Blocks in allen Ausrichtungen. Mit `except: true` sind alle Zustände außer diesen gemeint.
+- Blöcke, die nicht zur Menge gehören, bleiben stehen und gelten nicht als Konflikte. Sie zählen aber für `rate`. Dieser Wert beträgt höchstens 65.536 Blöcke pro Tick für alle Bearbeitungen einer Welt zusammen. Ein Quader von 100 × 100 × 100 Blöcken dauert mindestens 16 Ticks.
+- `mix` nimmt Zustände mit ihrer jeweiligen Gewichtung entgegen. Mit derselben Mischung und demselben Seed erhält eine Position immer denselben Block. Du kannst einen Bereich also in Teilen oder noch einmal bearbeiten.
+- Die Ergebnisse von `states` und `mix` gelten nur in dem `Edit`, für das du die Funktionen aufgerufen hast, und nur für danach hinzugefügte Blöcke, Reihen und Quader. Ein `Edit` darf von beiden jeweils höchstens 64 enthalten.
+- Eine Zeile fasst einen Quader von höchstens 268.435.456 Blöcken. Größere Quader teilt `fill_box` auf.
+- Um eine Mischung rückgängig zu machen, sind etwa 24 Byte pro Block nötig. Ab rund 2,8 Millionen Blöcken sind die 64 MiB daher erreicht. Merke eine solche Bearbeitung mit `stream: true` vor und lies ihre Zeilen schon während der Ausführung, wie unten gezeigt, oder verwende `undo: false`.
+
+`/weather_walls` verwandelt den Stein in einem Bereich in eine alt aussehende Mischung und lässt alles andere stehen:
+
+```calx
+import calcite.{BlockPos, GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{Edit, states_of}
+
+@plugin(id: "weathering", name: "Weathering", version: "0.1.0")
+pub struct Weathering {
+    use_it: UseWeathering
+    weather: WeatherWalls
+}
+
+@permission("weathering.use", default: Access.Op, level: 2)
+pub struct UseWeathering {}
+
+@command("weather_walls", requires: "weathering.use")
+pub fn weather_walls(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let whole = try ctx.block_state_resolve(String("minecraft:stone_bricks"))
+    let cracked = try ctx.block_state_resolve(String("minecraft:cracked_stone_bricks"))
+    let mossy = try ctx.block_state_resolve(String("minecraft:mossy_stone_bricks"))
+    var edit = Edit.new()
+    let stone = try edit.states([try states_of(ctx, String("minecraft:stone")), try states_of(ctx, String("minecraft:stone_bricks"))])
+    let old = try edit.mix([(whole, 6), (cracked, 3), (mossy, 1)], seed: 42)
+    edit.fill_box(BlockPos { x: 0, y: 60, z: 0 }, BlockPos { x: 199, y: 99, z: 199 }, old, expect: some(stone))
+    _ = try edit.queue(ctx, world, rate: 16384)
+    return Text.plain("Weathering {edit.len()} blocks.")
+}
+```
+
+Das Plugin fordert `commands`, `permissions` und `world_write` an.
+
 ### Rückgängig-Zeilen über einen Absturz hinweg behalten {#keep-an-edits-undo-through-a-crash}
 
 Liest du die Zeilen erst nach Abschluss einer Bearbeitung, gehen sie verloren, wenn der Server vorher stoppt oder abstürzt. Die bis dahin geänderten Blöcke bleiben dagegen geändert. Merke die Bearbeitung deshalb mit `stream: true` vor (ab API 1.31). Dann liefert `read_edit` die Zeilen schon während der Bearbeitung. Lies sie in jedem Tick und speichere jede Seite im selben Aufruf mit `save_rows`. Die Blöcke ändern sich, bevor `@every` und `tick_start` laufen, und das Rettungsjournal sichert die Blöcke und Datensätze eines Ticks gemeinsam. Nach einem abrupten Ende des Servers ist also beides vorhanden oder keines von beiden. Auch beim regulären Herunterfahren wird beides gespeichert.
