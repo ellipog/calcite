@@ -62,7 +62,7 @@ import storage.held.{Contents, Room}
 import storage.section_delta.{SectionState, read_section_state}
 import storage.region.{Compression}
 import storage.regions.{encode_tag}
-import storage.rescue.{Journal, JournalSetup, LiveJournal, ProviderMutation, Record, SAVER, dimension_of as storage_dimension, end_past, forget_ended, is_chunk_key, journal_files, keep_past, mark_all_past, mark_past, marked_at, mark_stores_past, remove_journals, remove_plugin_file, shared_provider_record, shared_record_problem, shared_section_record, spatial_key}
+import storage.rescue.{Journal, JournalSetup, LiveJournal, ProviderMutation, Record, SAVER, dimension_of as storage_dimension, end_past, forget_ended, is_chunk_key, journal_files, keep_past, mark_all_past, mark_dimension_past, mark_past, marked_at, mark_stores_past, remove_journals, remove_plugin_file, shared_provider_record, shared_record_problem, shared_section_record, spatial_key}
 import storage.saved.{SavedFiles}
 import storage.store.{Checkpointed, Given, JournalRevision, JournalWrite, MUTATE_BATCH_BYTES, MUTATE_BATCH_MAX, NO_ROOM, Prepared, ProviderCheckpoint, RecordKind, checkpoint_contents, kinds}
 import storage.world_gen.{world_gen_id}
@@ -181,6 +181,9 @@ enum Ask {
     // Before a stop's levels write what they have whatever the journal has: where the journal can't be
     // written, what it holds is marked as older than the world.
     PassJournal
+    // Before a stop closes the store of the dimension, after the last it's handed for that: where the journal
+    // can't be written, its provider may have what waits for that.
+    FreeProvider(String)
     // What the disk refused tried again, with whether the journal has it all after. Not counted among
     // the saves handed over.
     CatchUp(Sender<bool>)
@@ -668,6 +671,10 @@ struct Saver {
     // what's saved of them builds on what no journal has, so it stays out of that too (CAL-3287).
     carried: List<List<Record>> = []
     not_carried: Set<String> = Set<String>()
+    // The dimensions whose providers have all the journals had of them, and get newer saves as their stores
+    // close, `free_provider`: none of it is taken along, as a start couldn't put it on those, and none of what
+    // comes after goes in a journal, as a start skips it there (CAL-2948).
+    freed: Set<String> = Set<String>()
     // Whether the stores' own journals were left alone by a stop with no mark for them, `mark_stores_past`.
     stores_unmarked: bool = false
     // How many journals were opened, and the number of the one the world is saved past, till another is
@@ -1134,7 +1141,7 @@ impl Saver {
         var folders = List<String>()
         for dimension in self.provider_names() {
             let provider = mut self.providers.find(dimension) else continue
-            if not provider.shared_journal { continue }
+            if not provider.shared_journal or self.freed.contains(dimension) { continue }
             // All of those of one that can't say which.
             let kept = kept_by(mut provider, mut self.notes)
             if let its = kept {
@@ -1175,6 +1182,7 @@ impl Saver {
         var keys = self.unheard.map(|c| c.key.copy())
         var folders = List<String>()
         for dimension in self.provider_names() {
+            if self.freed.contains(dimension) { continue }
             let provider = mut self.providers.find(dimension) else continue
             let kept = kept_by(mut provider, mut self.notes)
             if let its = kept { keys.extend(its.map(|one| record_key(dimension, one.0, one.1))) } else { folders.extend(folders_of(dimension)) }
@@ -1468,6 +1476,19 @@ impl Saver {
                     var lines = List<Entry>()
                     self.pass_journal(mut lines)
                     self.reply(lines)
+                },
+                Ask.FreeProvider(dimension) => {
+                    _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held, now: true)
+                    self.land()
+                    entries = []
+                    held = Deque<(Ask, bool, usize?)>()
+                    tick = 0
+                    first_tick = 0
+                    entity_seq = 0
+                    first_entity_seq = 0
+                    self.journal_aside(true)
+                    self.free_provider(dimension)
+                    self.reply([])
                 },
                 Ask.CatchUp(to) => {
                     _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held, now: true)
@@ -2542,7 +2563,7 @@ impl Saver {
         var ready = List<(String, RecordKind, ChunkPos, Contents, bool)>()
         for dimension in self.provider_names() {
             let provider = mut self.providers.find(dimension) else continue
-            if not provider.shared_journal { continue }
+            if not provider.shared_journal or self.freed.contains(dimension) { continue }
             for (kind, pos, contents, handed) in provider.aside(force, mut self.notes) {
                 ready.push((dimension.copy(), kind, pos, contents.copy(), handed))
             }
@@ -2571,7 +2592,7 @@ impl Saver {
             let provider = mut self.providers.find(staged.dimension) else continue
             let order = JournalRevision { tick: staged.tick ?? self.last_tick, saver: true, prefix: String(SAVER), file: 0, batch: 0, index: 0 }
             let room = if force { Room.Any } else if staged.handed { Room.Half } else { Room.All }
-            let prepared = if self.not_carried.contains(key) {
+            let prepared = if self.not_carried.contains(key) or self.freed.contains(staged.dimension) {
                 match provider.put_aside(staged.kind, staged.pos, staged.contents.copy(), room, mut self.notes) {
                     Checkpointed.Saved => Prepared.Aside,
                     Checkpointed.Dropped => Prepared.Dropped,
@@ -2759,6 +2780,32 @@ impl Saver {
             // Those in memory alone go in the journal, and to their provider, where there's room now.
             _ = self.flush(0, 0, 0, 0, [], Deque<(Ask, bool, usize?)>())
         }
+    }
+
+    // Before the store of `dimension` closes for good: where the journal can't be written to the last, but its
+    // provider has made durable all of its own that's in there, no start is to go by that any more, and the
+    // provider gets what's in memory alone as it closes (CAL-2948). Where it lacks any of it, or that can't be
+    // said, those saves are lost, as a start would take them for something else's changes.
+    fn free_provider(mut self, dimension: String) {
+        if not self.owed.journal or self.unheard.any(|c| c.dimension == dimension) { return }
+        if not self.has_all_of_it(dimension) { return }
+        // From the first mark on, whether they can all be made or not.
+        self.freed.insert(dimension.copy())
+        self.forget_carried()
+        var ids = self.passed.copy()
+        if let journal = self.journal { ids.push(journal.id()) }
+        if not mark_dimension_past(self.world, self.rescue, ids, dimension) { return }
+        if let provider = mut self.providers.find(dimension) { provider.free(mut self.notes) }
+    }
+
+    // Whether that provider has made all the journal has of it durable.
+    fn has_all_of_it(mut self, dimension: String) -> bool {
+        let provider = mut self.providers.find(dimension) else return false
+        if not provider.shared_journal or provider.stuck() { return false }
+        if provider.waiting().ended { return false }
+        if provider.sync(mut self.notes) != none { return false }
+        let kept = provider.kept(mut self.notes) else return false
+        return kept.is_empty()
     }
 
     // Every save the stores keep in memory alone that the journal may have put in it, or, with
@@ -2961,6 +3008,11 @@ fn grouped(group: mut Deque<Ask>, ask: own Ask, held: mut bool) -> bool {
         },
         Ask.PassJournal => {
             group.push_last(Ask.PassJournal)
+            held = false
+            return true
+        },
+        Ask.FreeProvider(dimension) => {
+            group.push_last(Ask.FreeProvider(dimension))
             held = false
             return true
         },
@@ -3668,6 +3720,17 @@ impl Saving {
             return
         }
         self.to.send(Ask.PassJournal)
+        self.issued += 1
+        self.pending += 1
+    }
+
+    /// Before a stop closes the store of `dimension`, the last it's handed for that: where the journal can't be
+    /// written, its provider gets what waits for that as it closes, if it can (CAL-2948).
+    pub fn free_provider(mut self, dimension: own String) {
+        if not self.journaling {
+            return
+        }
+        self.to.send(Ask.FreeProvider(dimension))
         self.issued += 1
         self.pending += 1
     }

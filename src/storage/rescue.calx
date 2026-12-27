@@ -191,6 +191,11 @@
 /// leaves, and a start that goes on with it leaves those and no others. The start whose recovery leaves the
 /// world whole removes the mark, once the journal is gone.
 ///
+/// A storage provider's records have no such times. One that shares the journal and has all of it that's its
+/// own is given what the journal never had as the server stops, and first `mark_dimension_past` leaves
+/// `rescue-past-<journal's ID>-in-<its dimension, hashed>`: a recovery then skips that dimension's records in
+/// that journal, whatever else it puts back from it (CAL-2948, D2724).
+///
 /// **Plugins' data** (D36, CAL-1564) is journaled too: a record keyed `plugins-data/<plugin>/...`,
 /// its payload the file as `plugin.storage` writes it, or nothing for one whose records are all
 /// gone, is replayed into `plugins-data/` beside the world's folder, not inside it. What a removal cut
@@ -2811,6 +2816,9 @@ pub fn preview_pinned_recovery(rescue: String, world: String, level: String, wor
 const PAST: str = "rescue-past-"
 const PAST_ALL: str = "all"
 
+// What comes after a journal's ID, and before what stands for a dimension, where only that is past it.
+const PAST_IN: str = "-in-"
+
 // That the world is written past the journal `id`.
 struct Past {
     id: String
@@ -2910,6 +2918,40 @@ pub fn mark_stores_past(world: String, rescue: String) -> bool {
     return said
 }
 
+// The start of the names of the marks that say so of one dimension, for the journal `id`.
+fn past_in(id: String) -> String { return "{PAST}{id}{PAST_IN}" }
+
+// What stands for `dimension` in such a name, where its own could be too long.
+fn past_name(dimension: String) -> String { return hex(sha256(dimension.to_bytes()))[..32].copy() }
+
+/// Says in the world's folder that the storage provider of `dimension` has all that any of the saver's
+/// journals in `rescue` holds of it, and may have newer saves, so a start skips it there. `ids` are the
+/// journals the saver knows of. Whether it's said of each of them, and of each that's in the folder
+/// (CAL-2948).
+pub fn mark_dimension_past(world: String, rescue: String, ids: List<String>, dimension: String) -> bool {
+    var all = Set<String>()
+    for id in ids { all.insert(id.copy()) }
+    let ok(found) = listed_journals(rescue) else return false
+    for (prefix, _, file) in found {
+        if prefix != SAVER { continue }
+        let ok(m) = metadata(file.copy()) else return false
+        // Its header is all that's needed. A recovery takes nothing from a file without one.
+        let ok(start) = read_part(file, 0, usize.wrap(m.size.min(4096))) else return false
+        if let h = read_journal(start).header { all.insert(h.id.copy()) }
+    }
+    for id in all {
+        let mark = join(world.copy(), "{past_in(id)}{past_name(dimension)}")
+        if exists(mark.copy()) { continue }
+        let temp = "{mark}{PART}"
+        if let err(_) = write_parts(temp.copy(), [], true) { return false }
+        if let err(_) = rename_synced(temp.copy(), mark) {
+            forget(temp)
+            return false
+        }
+    }
+    return true
+}
+
 /// The second and the millisecond since 1970 of the mark that `mark_past` made for the journal `id`: a chunk
 /// saved before the one, and a file with a time not after the other, count as older than what the journal
 /// has of them. None where there's no such mark.
@@ -2937,7 +2979,7 @@ pub fn mark_all_past(world: String, id: String) {
     let ok(names) = listed(world.copy()) else return
     let all = "{PAST}{id}-{PAST_ALL}"
     for name in names {
-        if name.starts_with("{PAST}{id}-") and name != all and not name.ends_with(PART) {
+        if name.starts_with("{PAST}{id}-") and name != all and not name.ends_with(PART) and not name.starts_with(past_in(id)) {
             if let err(_) = rename_synced(join(world.copy(), name.copy()), join(world.copy(), all.copy())) { return }
         }
     }
@@ -3549,6 +3591,11 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
         ok(m) => m,
         err(e) => return cant_read(rescue, e, loc, mut stuck),
     }
+    // Those of one dimension each.
+    let dimension_marks = match listed(world.copy()) {
+        ok(all) => all.filter(|name| name.starts_with(PAST) and name.contains(PAST_IN) and not name.ends_with(PART)),
+        err(e) => return cant_read(rescue, e, loc, mut stuck),
+    }
     var marked = false
     // Whether any is there but those that a storage provider's stores keep themselves.
     var others = false
@@ -3601,7 +3648,10 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
         for i in 0..marks.len() {
             if marks[i].id == h.id and (past == none or marks[i].from == none) { past = some(i) }
         }
-        marked = marked or past != none
+        // What starts the names of the marks that a dimension is past this journal.
+        let within = past_in(h.id)
+        let some_past = dimension_marks.any(|mark| mark.starts_with(within))
+        marked = marked or past != none or some_past
         others = others or not of_store(prefix)
         let saver = prefix == SAVER or deferred
         if prefix == SAVER {
@@ -3655,6 +3705,8 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
                     let mutating = JournalRevision { tick: rec.tick, saver: saver, prefix: prefix.copy(), file: number, batch: b.seq, index: i }
                     if shared {
                         let dimension = shared_dimension(rec.key)
+                        // Its provider has this and newer (CAL-2948).
+                        if some_past and dimension_marks.contains("{within}{past_name(dimension)}") { continue }
                         if player { player_worlds.insert(dimension.copy()) }
                         if unavailable.contains(dimension) {
                             if player {
@@ -6826,6 +6878,23 @@ impl JournalReplay for LiveProviderJournal {
         return went
     }
 
+    fn leave(mut self) -> bool {
+        var from = self.journal.value.share()
+        var put = from.sender()
+        var journal = from.wait()!
+        // One that a power cut brought back would have a start find the provider past it.
+        var gone = journal.clean_for_good()
+        put.send(journal)
+        var section_from = self.sections.value.share()
+        var section_put = section_from.sender()
+        var section = section_from.wait()!
+        if let log = mut section {
+            gone = log.clean_for_good() and gone
+        }
+        section_put.send(section)
+        return gone
+    }
+
     fn sync_mutation(mut self, id: StoreId, kind: RecordKind, pos: ChunkPos, nbt: List<u8>?, revision: ProviderRevision) -> JournalWrite ! String {
         let writes = try self.sync_mutation_batch(id, kind, [(pos, nbt.copy(), revision)])
         return writes[0].copy()
@@ -8861,6 +8930,22 @@ impl Journal {
     /// those that are left.
     pub fn clean(mut self) {
         self.drop_all()
+    }
+
+    /// The same, with every one gone even if the power's cut right after: whether it is.
+    pub fn clean_for_good(mut self) -> bool {
+        self.close()
+        var gone = true
+        // The oldest first, as those after it have the newer records of what's in it.
+        for (_, file) in journal_files(self.setup.folder.copy(), self.setup.prefix.copy()) {
+            if remove_synced(file.copy()) != none {
+                gone = false
+                break
+            }
+        }
+        self.drop_all()
+        let ok(left) = self.left_behind() else return false
+        return gone and left.is_empty()
     }
 
     /// Lets go of the file it writes, which stays as it is, as the process ending would: for one
