@@ -80,7 +80,7 @@ name = "Survival"
 max-players = 100
 difficulty = "hard"
 rules = { keep_inventory = true }
-settings = { level-seed = "42" }
+level-seed = "42"
 deep-sleep = true
 deep-sleep-after-seconds = 300
 ```
@@ -116,10 +116,10 @@ max = 500
 | --- | --- |
 | `idle` | `true` tiene fermo il mondo, come `/tick freeze`: niente mob, crescita, tempo o meteo. I giocatori si muovono, parlano e usano i comandi |
 | `tick-rate` | Quanti tick al secondo, da 1 a 10000. Senza, 20 |
-| `max-players`, `view-distance`, `simulation-distance`, `gamemode`, `difficulty`, `motd` | Le voci di `server.properties` che si usano di più, senza scrivere `settings` |
+| Qualsiasi voce di `server.properties` | Per esempio `view-distance`, `gamemode`, `difficulty`, `max-players`, `motd`, `level-type` o `rcon.port`, col nome che ha in quel file |
 | `deep-sleep` | `true` spegne il server quando è vuoto e lo riaccende quando ci va qualcuno ([sezione 4](#server-che-dormono)). Senza, `false` |
 | `deep-sleep-after-seconds` | Dopo quanti secondi vuoto si spegne, da 1 in su. Senza, 60 |
-| `settings` | Tutte le altre voci di `server.properties` |
+| `settings` | Un altro modo di scrivere le voci di `server.properties`, raccolte in una tabella. Vale lo stesso, ma ogni voce va scritta in un posto solo |
 | `calcite` | Tutte le altre voci di `calcite.properties` |
 | `rules` | Game rule, coi nomi di vanilla |
 
@@ -264,7 +264,9 @@ gamemode = "adventure"
 difficulty = "peaceful"
 view-distance = 6
 simulation-distance = 3
-settings = { force-gamemode = true, spawn-protection = 0, generate-structures = false }
+force-gamemode = true
+spawn-protection = 0
+generate-structures = false
 rules = { pvp = false, fall_damage = false, fire_damage = false, show_advancement_messages = false }
 ```
 
