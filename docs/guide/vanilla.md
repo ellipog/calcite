@@ -1,27 +1,13 @@
 ---
-title: Worlds and vanilla
-description: Vanilla parity checks, intentional differences, and moving worlds.
+title: Moving from vanilla or Paper
+description: Move your Minecraft world from a vanilla or Paper server and back, see what to use in place of Paper's plugins, and how Calcite is checked against vanilla.
 ---
 
-# Worlds and vanilla
+# Moving from vanilla or Paper
 
-Calcite means to do what vanilla does, to the bit, wherever a player, a farm or a data pack could tell. The exceptions are vanilla's bugs and exploits, which it fixes and lists.
-
-## How it's checked
-
-An oracle rig runs the same inputs through vanilla's server code and through Calcite's, and compares the results bit for bit: floats as raw bits, so a near miss is a failure. Vanilla's results are recorded once and their hashes committed, and Calcite is scored against them on every change. The rig covers, among the rest:
-
-- **Worldgen.** The Overworld, the Nether and the End pass the worldgen suites on the rig's grid of seeds, block for block. With Terralith and Terratonic, every one of 264 sampled chunks has what must be vanilla's; the blocks that differ are those the order chunks are decorated in decides, which vanilla doesn't fix either.
-- **Light.** Every block gets the same light level, from 0 to 15, as in vanilla, in every workload.
-- **The protocol.** The login and configuration suites match vanilla packet for packet, and Mojang's own client joins, walks and chats.
-- **Saves.** A world vanilla made, loaded and saved by Calcite, reads back in vanilla.
-- **Lockstep.** A session recorded on many threads, replayed on one, gives the same packets and lines.
-
-How the rig works, and how to run it, is in [its README](../../rig/README.md).
+Calcite reads and writes vanilla's world format: region files, `level.dat`, player data and the rest. So a world can move from a vanilla or Paper server to Calcite and back.
 
 ## Moving a world
-
-Calcite reads and writes vanilla's format, its region files, `level.dat`, player data and the rest, so a world can move from vanilla or Paper to Calcite and back.
 
 ### To Calcite
 
@@ -35,7 +21,7 @@ If you installed as root on Linux, or use Docker, the copied files have to belon
 
 From Paper:
 
-- Paper's plugins, their data and Paper's own settings don't work in Calcite.
+- Plugins for Bukkit, Spigot and Paper don't run on Calcite, and it doesn't read their data or Paper's own settings. See [what to use instead](#plugins-to-use-instead-of-papers).
 - A world from Paper 26.4.1 opens as it is. Paper keeps the seed, game rules, weather, time, wandering trader and scheduled functions in each dimension's folder, and Calcite takes the Overworld's for the whole world. Paper's own files stay as they are.
 - Paper before 26.1 keeps the Nether and the End outside the world's folder. Before Calcite opens the world for the first time, copy `world_nether/DIM-1` and `world_the_end/DIM1` into the world's folder, as `DIM-1` and `DIM1`. Without them Calcite makes a new Nether and End.
 - If Calcite has already opened such a world, and nobody has been in its new Nether and End, stop it and copy the folders `region`, `entities` and `poi`, those that are there, from `world_nether/DIM-1` into `world/dimensions/minecraft/the_nether` and from `world_the_end/DIM1` into `world/dimensions/minecraft/the_end`. Force-loaded chunks and world borders don't come along that way.
@@ -53,6 +39,49 @@ A world that came from Paper 26.4.1 goes on there with the game rules, time, wea
 ### Older worlds
 
 Calcite upgrades a world from an older version as vanilla upgrades it, with vanilla's fixes from 1.9 on; like vanilla, it reads anything older as 1.9's. A world still in the McRegion format, from before 1.2, isn't opened. Once upgraded, a world doesn't open in the older version any more.
+
+## Plugins to use instead of Paper's
+
+Plugins for Bukkit, Spigot and Paper don't run on Calcite. The ones here do the same job, or part of it. Install one with `/plugin install` and the name in the table, then run `/restart` ([Installing plugins](installing-plugins.md)).
+
+| On Paper | On Calcite | What it does |
+| --- | --- | --- |
+| Chunky | Built in: [`/pregen`](../pregen.md) | Generates chunks before players get there, with Chunky's subcommands |
+| spark | Built in: [`/profile`](profiling.md) | Shows what takes the time when the server lags |
+| Paper's anti-xray, Orebfuscator | Built in: [`hide-ores`](configuration.md#anti-xray) | Hides ores and chests from players until they can see them |
+| EssentialsX | [`calcentials`](https://calcitemc.com/plugins/calcentials) | Homes, warps, spawn, `/back`, teleport requests, mail, money, kits, jails, mutes and AFK |
+| WorldEdit | [`caledit`](https://calcitemc.com/plugins/caledit) | Selects, sets, replaces, copies, pastes and undoes, with brushes and WorldEdit's `.schem` files. Commands have one slash: `/set`, not `//set` |
+| ViaVersion, ViaBackwards | [`refract`](https://calcitemc.com/plugins/refract) | Lets players with Java Edition 1.8 and newer join |
+| Geyser, Floodgate | [`bedrock`](https://calcitemc.com/plugins/bedrock), [`bedrock_identity`](https://calcitemc.com/plugins/bedrock_identity) | Lets Bedrock players join. The server needs Java 21 for it, on Windows or Linux with an x86-64 processor. It's a preview, and needs `hot-restart=false` in `calcite.properties` |
+| dynmap, BlueMap, squaremap | [`atlas`](https://calcitemc.com/plugins/atlas) | A map of the world with the players on it, in a browser on the server's own computer |
+| dynmap, BlueMap, squaremap | [`sunstone`](https://calcitemc.com/plugins/sunstone) | A 3D map in the browser, at the address players join by. It needs Calcite 1.2 |
+| AuctionHouse, QuickShop | [`mercato`](https://calcitemc.com/plugins/mercato) | Auctions, chest shops and trades between players |
+| PlaceholderAPI | [`placeholderapi`](https://calcitemc.com/plugins/placeholderapi) | Placeholders such as `%player_name%` for Calcite's plugins. Expansions made for Paper don't work |
+| SkinsRestorer | [`calskins`](https://calcitemc.com/plugins/calskins) | Changes players' skins |
+| Plugins that put a dead player's items in a grave | [`universal_graves`](https://calcitemc.com/plugins/universal_graves) | Keeps items and XP in a grave where the player died |
+| GriefPrevention | [`chunkclaim`](https://calcitemc.com/plugins/chunkclaim) | Lets players claim chunks, so others can't build there. Windows only |
+| DecentHolograms, FancyHolograms | [`fancyholograms`](https://calcitemc.com/plugins/fancyholograms) | Floating text, items and blocks. Windows only |
+| Citizens, FancyNpcs | [`fancynpcs`](https://calcitemc.com/plugins/fancynpcs) | Characters that stand in the world and run commands when clicked. Windows only |
+| InvSee++ | [`invseeplusplus`](https://calcitemc.com/plugins/invseeplusplus) | Opens another player's inventory and ender chest. Windows only |
+| TAB, MiniMOTD | [`tabmotd`](https://calcitemc.com/plugins/tabmotd) | Text above and below the player list, and the server's text in the server list. Windows only |
+
+The store has no plugin for permission groups (as LuckPerms has), protected regions (WorldGuard), a log of block changes to roll back (CoreProtect) or more worlds (Multiverse).
+
+[Minecraft server software](https://calcitemc.com/minecraft-server-software) compares Calcite with Paper and other servers.
+
+## How it's checked
+
+Calcite means to do what vanilla does, to the bit, wherever a player, a farm or a data pack could tell. The exceptions are vanilla's bugs and exploits, which it fixes and lists.
+
+An oracle rig runs the same inputs through vanilla's server code and through Calcite's, and compares the results bit for bit: floats as raw bits, so a near miss is a failure. Vanilla's results are recorded once and their hashes committed, and Calcite is scored against them on every change. The rig covers, among the rest:
+
+- **Worldgen.** The Overworld, the Nether and the End pass the worldgen suites on the rig's grid of seeds, block for block. With Terralith and Terratonic, every one of 264 sampled chunks has what must be vanilla's; the blocks that differ are those the order chunks are decorated in decides, which vanilla doesn't fix either.
+- **Light.** Every block gets the same light level, from 0 to 15, as in vanilla, in every workload.
+- **The protocol.** The login and configuration suites match vanilla packet for packet, and Mojang's own client joins, walks and chats.
+- **Saves.** A world vanilla made, loaded and saved by Calcite, reads back in vanilla.
+- **Lockstep.** A session recorded on many threads, replayed on one, gives the same packets and lines.
+
+How the rig works, and how to run it, is in [its README](../../rig/README.md).
 
 ## Data packs
 

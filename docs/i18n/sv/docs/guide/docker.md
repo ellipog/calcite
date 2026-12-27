@@ -1,9 +1,11 @@
 ---
-title: Docker och hostingpaneler
-description: Calcites Docker-avbildning, Docker Compose, äggen för Pterodactyl och Pelican, och deras begränsningar.
+title: Minecraft-server i Docker
+description: Kör en Minecraft-server i Docker eller Docker Compose med Calcites avbildning. Inställningar, data, uppdateringar, konsolen och CPU-gränser, och variablerna i panelernas ägg.
 ---
 
-# Docker och hostingpaneler
+# Minecraft-server i Docker
+
+Calcites Docker-avbildning kör en server för Minecraft: Java Edition i en enda container. Använder du Pterodactyl eller Pelican börjar du med [guiden till ägget](pterodactyl.md).
 
 ## Docker {#docker}
 
@@ -154,7 +156,7 @@ Varje panel har ett eget ägg:
 - Pterodactyl: [`docker/eggs/pterodactyl/egg-calcite.json`](https://raw.githubusercontent.com/ellipog/calcite/main/docker/eggs/pterodactyl/egg-calcite.json)
 - Pelican: [`docker/eggs/pelican/egg-calcite.json`](https://raw.githubusercontent.com/ellipog/calcite/main/docker/eggs/pelican/egg-calcite.json)
 
-Importera det i panelens administrationsdel (Pterodactyl: Nests, Import Egg; Pelican: Eggs, Import) och skapa sedan en server med det. Servrarna körs i `ghcr.io/ellipog/calcite-runtime:bookworm`, och installationen laddar ner Calcite från GitHub Releases.
+[Ägg för Pterodactyl och Pelican](pterodactyl.md) visar steg för steg hur du importerar det och skapar en server. Servrarna körs i `ghcr.io/ellipog/calcite-runtime:bookworm`, och installationen laddar ner Calcite från GitHub Releases.
 
 Ett egg som importerades före 1.0 känner inte till stabila versioner, och en installation med `CALCITE_BUILD=release` misslyckas. Importera det nya egget över det först.
 

@@ -245,7 +245,7 @@ export const SERVER_NB: ServerDict = {
 			title: 'Lys',
 			p1: 'Riggen kjører lysmålingen sin på vanillas server og på Calcite, 15 ganger på hver etter oppvarming, med tre ulike arbeidslaster. Den sjekker at de to motorene gir hver blokk samme lysnivå, fra 0 til 15. Det gjorde de i hver eneste kjøring.',
 			p2Before: 'Hvordan riggen sjekker resten av vanilla, blokk for blokk og pakke for pakke, står i ',
-			p2Link: 'Verdener og vanilla',
+			p2Link: 'Flytt fra vanilla eller Paper',
 			p2After: '.',
 			p3: 'Lyset i en flat verden kommer fra himmelen, ett nivå om gangen, så det er lite arbeid uansett. Det er i terreng forskjellen viser seg.',
 			figTitle: 'Millisekunder for å beregne lys, median av 15',

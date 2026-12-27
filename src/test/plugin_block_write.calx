@@ -21,6 +21,9 @@ import protocol.ids.{packet_names}
 import protocol.play.{ClientboundBlockUpdate, ClientboundSectionBlocksUpdate, ClientboundSetHealth, ClientboundSystemChat, ServerboundCommandSuggestion}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
+import registry.builtin.{builtin_entries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
 import server.i18n.{Locale}
 import server.layout.{Layout, Placed}
 import server.link.{Link}
@@ -35,14 +38,16 @@ import std.pool.{set_workers}
 import std.process.{Command, current_exe}
 import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, open_server, open_server_on, packet, stopped, use_item, use_on}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, run_child_on}
+import world.chunk.{BlockStates}
 import world.pos.{BlockPos}
+import worldgen.facts.{Facts}
 
 const ID: str = "builder"
 const CAPABILITIES: str = "\"commands\", \"events\", \"world_write\", \"persistence\""
 
 const BUILDER: str = #"
 import calcite.{AbiError, BlockBox, BlockPos, Chunk, DATA_OWNER_GLOBAL, HEIGHTMAP_WORLD_SURFACE, HEIGHTMAP_WORLD_SURFACE_WG, LIFETIME_SESSION, Player, RegionCtx, TASK_OWNER_CHUNK, World}
-import calcite.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_LEFT_RIGHT, BLOCK_MIRROR_NONE, BLOCK_ROTATION_CLOCKWISE_90, BLOCK_ROTATION_COUNTERCLOCKWISE_90, BLOCK_ROTATION_NONE}
+import calcite.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_LEFT_RIGHT, BLOCK_MIRROR_NONE, BLOCK_MIRROR_UPSIDE_DOWN, BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK, BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT, BLOCK_ROTATION_CLOCKWISE_90, BLOCK_ROTATION_COUNTERCLOCKWISE_90, BLOCK_ROTATION_NONE}
 import calcite.attrs.{command, on, plugin, task}
 import calcite.kit.{Event, Phrase, Source, TaskOn, Text, schedule}
 import std.bytes.{put_u32_le, u32_le}
@@ -352,6 +357,7 @@ fn clipboard_at(ctx: RegionCtx, mode: i32) -> String ! AbiError {
         if flipped.len() != 4 or u32_le(flipped, 0) != west { return String("single mismatch.") }
         return String("line and single verified.")
     }
+    if mode == 4 { return try turned_over(ctx) }
     let data = try ctx.blocks_read(world, source)
     if mode == 3 {
         let huge = BlockBox { min_x: -2147483647 - 1, min_y: 0, min_z: 0, max_x: 2147483647, max_y: 0, max_z: 0 }
@@ -375,6 +381,69 @@ fn clipboard_at(ctx: RegionCtx, mode: i32) -> String ! AbiError {
     let still = try ctx.blocks_read(world, target)
     if still != old { return String("write visible early.") }
     return String("rectangle queued.")
+}
+
+// Blocks and what they are upside down, without `minecraft:`.
+const OVER: [(str, str); 30] = [
+    ("oak_slab[type=bottom]", "oak_slab[type=top]"), ("oak_slab[type=double]", "oak_slab[type=double]"),
+    ("oak_stairs[facing=east,half=bottom,shape=inner_left]", "oak_stairs[facing=east,half=top,shape=inner_left]"),
+    ("oak_door[facing=north,half=lower,hinge=right,open=true]", "oak_door[facing=north,half=upper,hinge=right,open=true]"),
+    ("tall_grass[half=upper]", "tall_grass[half=lower]"), ("oak_trapdoor[half=top,open=true]", "oak_trapdoor[half=bottom,open=true]"),
+    ("lever[face=floor,facing=south,powered=true]", "lever[face=ceiling,facing=south,powered=true]"), ("lever[face=wall]", "lever[face=wall]"),
+    ("stone_button[face=ceiling]", "stone_button[face=floor]"), ("bell[attachment=ceiling]", "bell[attachment=floor]"),
+    ("bell[attachment=single_wall]", "bell[attachment=single_wall]"), ("lantern[hanging=false,waterlogged=true]", "lantern[hanging=true,waterlogged=true]"),
+    ("copper_lantern[hanging=true]", "copper_lantern[hanging=false]"), ("mangrove_propagule[hanging=true]", "mangrove_propagule[hanging=true]"),
+    ("pointed_dripstone[thickness=tip,vertical_direction=up]", "pointed_dripstone[thickness=tip,vertical_direction=down]"),
+    ("piston[extended=true,facing=up]", "piston[extended=true,facing=down]"), ("piston[facing=west]", "piston[facing=west]"),
+    ("hopper[facing=down]", "hopper[facing=down]"), ("crafter[orientation=down_east]", "crafter[orientation=up_east]"),
+    ("jigsaw[orientation=up_north]", "jigsaw[orientation=down_north]"), ("crafter[orientation=west_up]", "crafter[orientation=west_up]"),
+    ("brown_mushroom_block[down=true,up=false]", "brown_mushroom_block[down=false,up=true]"),
+    ("glow_lichen[down=true,north=true]", "glow_lichen[north=true,up=true]"), ("chorus_plant[down=true,up=true]", "chorus_plant[down=true,up=true]"),
+    ("cobblestone_wall[up=false]", "cobblestone_wall[up=false]"), ("vine[up=true]", "vine[up=true]"),
+    ("rail[shape=ascending_east]", "rail[shape=ascending_east]"), ("redstone_wire[north=up]", "redstone_wire[north=up]"),
+    ("water[level=3]", "water[level=3]"), ("oak_log[axis=x]", "oak_log[axis=x]"),
+]
+
+// A box of `rows`, its layers' rows from the lowest up.
+fn boxed(ctx: RegionCtx, rows: List<List<String>>) -> List<u8> ! AbiError {
+    var out = List<u8>()
+    for row in rows {
+        for block in row {
+            put_u32_le(mut out, match ctx.block_state_resolve("minecraft:{block}") { ok(state) => state, err(e) => panic("{block}: {e.code}") })
+        }
+    }
+    return out
+}
+
+fn turned_over(ctx: RegionCtx) -> String ! AbiError {
+    var (low, high, marked, plain) = (List<String>(), List<String>(), List<String>(), List<String>())
+    for (block, over) in OVER {
+        low.push(String(block))
+        high.push(String(over))
+        marked.push(if marked.is_empty() { String("gold_block") } else { String("air") })
+        plain.push(String("stone"))
+    }
+    let upright = try boxed(ctx, [low.copy(), plain.copy(), marked.copy(), high.copy()])
+    let over = try boxed(ctx, [marked, low, high, plain])
+    let box = BlockBox { min_x: 0, min_y: 0, min_z: 0, max_x: 29, max_y: 1, max_z: 1 }
+    let got = try ctx.blocks_transform(box, upright.copy(), BLOCK_MIRROR_UPSIDE_DOWN, BLOCK_ROTATION_NONE)
+    for i in 0usize..120 {
+        if u32_le(got, 4 * i) != u32_le(over, 4 * i) { return "block {i}: {try ctx.block_state_name(u32_le(got, 4 * i))}." }
+    }
+    // With each mirror and turn, as those of the box that's already upside down.
+    for (mirror, both) in [(BLOCK_MIRROR_NONE, BLOCK_MIRROR_UPSIDE_DOWN), (BLOCK_MIRROR_LEFT_RIGHT, BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT), (BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK)] {
+        for turn in 0u32..4 {
+            let made = try ctx.blocks_transform(box, upright.copy(), both, turn)
+            if made != try ctx.blocks_transform(box, over.copy(), mirror, turn) { return "mirror {mirror} and turn {turn} mismatch." }
+        }
+    }
+    let tower = BlockBox { min_x: 0, min_y: 0, min_z: 0, max_x: 0, max_y: 2, max_z: 0 }
+    let stood = try boxed(ctx, [[String("stone")], [String("oak_slab[type=top]")], [String("dirt")]])
+    let hung = try boxed(ctx, [[String("dirt")], [String("oak_slab[type=bottom]")], [String("stone")]])
+    if try ctx.blocks_transform(tower, stood.copy(), BLOCK_MIRROR_UPSIDE_DOWN, BLOCK_ROTATION_NONE) != hung { return String("tower mismatch.") }
+    var refused = String("turned over, refused")
+    for mirror in [3u32, 7, 8, 12, 2147483652] { refused.push_str(" {transform_code(ctx, tower, stood.copy(), mirror, 0u32)}") }
+    return "{refused}."
 }
 
 fn transform_code(ctx: RegionCtx, box: BlockBox, data: List<u8>, mirror: u32, rotation: u32) -> i32 {
@@ -1192,6 +1261,7 @@ fn clipboard_roundtrip(rig: mut Rig, steve: usize) {
     _ = expect(mut rig, steve, "bclipboard 0", "rectangle verified.")
     _ = expect(mut rig, steve, "bclipboard 2", "line and single verified.")
     _ = expect(mut rig, steve, "bclipboard 3", "refused -1 -1 -1 -1 -1 -1.")
+    _ = expect(mut rig, steve, "bclipboard 4", "turned over, refused -1 -1 -1 -1 -1.")
     for i in 0..12 {
         check(holds(mut rig, 24 + i % 3, -58 + i / 6, 20 + (i / 3) % 2, "minecraft:stone"), "pure transform changed target {i}")
     }
@@ -1202,6 +1272,35 @@ fn clipboard_roundtrip(rig: mut Rig, steve: usize) {
         check(holds(mut rig, 18 + i % 2, -58 + i / 6, 20 + (i / 2) % 3, block), "clipboard changed source {i}: {block}")
         check(holds(mut rig, 24 + i % 3, -58 + i / 6, 20 + (i / 3) % 2, moved), "clipboard target {i}: expected {moved}")
     }
+}
+
+fn builtin(name: str, index: usize) -> Registry {
+    var out = Registry.new(Identifier { namespace: "minecraft", path: String(name) }, false)
+    for e in builtin_entries(index) { out.add(Identifier { namespace: "minecraft", path: e.copy() }, none) }
+    return out
+}
+
+// Every state upside down is another of its block's, or itself, and is itself again turned back.
+// Nothing but what says which way up it is differs.
+fn upended_states() {
+    let (blocks, fluids) = (builtin("block", 5), builtin("fluid", 2))
+    let facts = Facts.new(blocks, fluids, BlockStates.new([1], [1], 1))!
+    var turned = 0
+    for state in 0..facts.codec.total() {
+        let over = facts.upend(state)
+        let text = facts.codec.command_text(state)
+        check(facts.upend(over) == state, "{text} doesn't turn back over")
+        check(facts.block(over) == facts.block(state), "{text} turns into another block")
+        if over == state { continue }
+        turned += 1
+        for p in facts.codec.props(facts.block(state)) {
+            let (was, now) = (facts.codec.value_name(p, p.get(state)), facts.codec.value_name(p, p.get(over)))
+            if was == now { continue }
+            let name = facts.codec.prop_name(p)
+            check(["half", "type", "facing", "face", "attachment", "vertical_direction", "orientation", "up", "down", "hanging"].any(|n| name == n), "{text}: {name} changes")
+        }
+    }
+    check(turned > 5000, "only {turned} states have an upside down")
 }
 
 fn chunk_data_roundtrip(rig: mut Rig, steve: usize, stone: u32) {
@@ -1304,6 +1403,7 @@ fn exercise(dir: String, runtime: String) {
 
     clipboard_roundtrip(mut rig, steve)
     println("{runtime}: clipboard orientations, 4,096 cells, refusals, source and deferred paste verified")
+    if not wasm { upended_states() }
 
     // 2: the change is sent to clients, and with 0 it isn't.
     for (x, flags, sent) in [(2, 0, false), (6, 2, true)] {

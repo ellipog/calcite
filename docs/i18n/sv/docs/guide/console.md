@@ -57,9 +57,9 @@ Calcites egna kommandon kommer efter vanillas. `gmc` och liknande, `flyspeed`, `
 | `tps` | Aktuell TPS (5 s, 10 s, 1 min, 5 min, 15 min), MSPT för 10 s, CPU och RAM |
 | `mspt` | Percentiler för ticktid (snitt, p50, p95, p99, max) över 10 s, 1 min och 5 min, plus de tyngsta tickfaserna |
 | `health` | Ögonblicksbild av serverns hälsa: TPS, MSPT, CPU, RAM, antal per dimension, arbetarköer och toppar |
-| `profile ...` | Inbyggd profilerare: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray`, `monitor` ([Profilering](profiling.md)) |
+| `profile ...` | Inbyggd profilerare: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray`, `monitor` ([Profilering av lagg på servern](profiling.md)) |
 | `diag [full]` | Skriver en enda fil med det som behövs för att undersöka ett problem: versionen, maskinen, inställningarna, tickarna, de senaste kraschrapporterna, slutet av loggen och en profil ([En fil att lämna över](profiling.md#a-file-to-hand-over)) |
-| `pregen ...` | Genererar ett område i förväg ([Förgenerera chunkar](../pregen.md)) |
+| `pregen ...` | Genererar ett område i förväg ([Så förgenererar du chunkar](../pregen.md)) |
 | `restart`, `restart transfer`, `restart into <path>` | Startar om servern, och spelarna förblir anslutna där det går. Bara konsolen kan använda `restart into`, och RCON med `restart-into-from-rcon=true` ([Hot restart](../hosting.md#hot-restarts)) |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | Installerar den senaste versionen för samma Minecraft-version, säger om det finns en, eller går tillbaka till versionen före ([Uppdateringar och uppgraderingar](configuration.md#updates-and-upgrades)) |
 | `update channel [release\|nightly]` | Säger om servern följer nightlyer eller stabila versioner, eller byter |
