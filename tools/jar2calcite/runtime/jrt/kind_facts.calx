@@ -2,13 +2,14 @@ module jrt.kind_facts
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.classes.{CRAFT_PLAYER, CRAFT_SOUND, LIVING_ENTITY, MATERIAL, PISTON_MOVE_REACTION, SOUND_CATEGORY, UNSUPPORTED_OPERATION_EXCEPTION}
-import jrt.entities.{is_so, kind_of, known_as, uuid_of, value}
+import jrt.entities.{flag_tag, is_so, kind_of, known_as, uuid_of, value}
 import jrt.entity_host.{attribute}
-import jrt.entity_parts.{is_baby}
+import jrt.entity_parts.{bat_awake, is_baby, item_of, whole}
 import jrt.enums_bukkit.{find_constant, known}
 import jrt.players.{get_name}
 import jrt.slots.{new_server_item}
 import jrt.stack.{Stack}
+import jrt.tempers.{is_angry}
 import jrt.vm.{Vm}
 import std.nbt.{Tag}
 
@@ -54,11 +55,23 @@ fn voice(kind: String) -> String {
     }
 }
 
+/// Kinds with sounds by their `sound_variant`. The classic ones are the kind's own.
+const VOICED: [str; 5] = ["cat", "chicken", "cow", "pig", "wolf"]
+
+// The voice of one: its kind's, its variant's or a screaming goat's.
+fn voice_of(vm: mut Vm, this: Ref, kind: String) -> String ! Thrown {
+    if kind == "goat" { return if (try whole(mut vm, this, "IsScreamingGoat", 0)) != 0 { "goat.screaming" } else { "goat" } }
+    if not VOICED.any(|k| k == kind) { return voice(kind) }
+    let name = ((try value(mut vm, this, "sound_variant")) ?? Tag.End).as_str() ?? ""
+    let (_, plain) = name.split_once(":") ?? (String(), name.copy())
+    return if plain.is_empty() or plain == "classic" { kind.copy() } else { "{kind}_{plain}" }
+}
+
 // The sound of being hurt or dying, `what`.
 fn cry(vm: mut Vm, this: Ref, what: str) -> Ref ! Thrown {
     let kind = try bare_kind(mut vm, this)
     let is_hurt = what == "hurt"
-    let of = voice(kind)
+    let of = try voice_of(mut vm, this, kind)
     if kind == "armor_stand" {
         return sound(mut vm, if is_hurt { "entity.armor_stand.hit" } else { "entity.armor_stand.break" })
     }
@@ -95,6 +108,9 @@ pub fn death_sound(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 //@ org/bukkit/entity/Mob.getAmbientSound()Lorg/bukkit/Sound;
 pub fn ambient_sound(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let kind = try bare_kind(mut vm, this)
+    if kind == "bat" and try bat_awake(mut vm, this) {
+        return sound(mut vm, "entity.bat.ambient")
+    }
     if is_in(kind, SILENT) {
         return NULL
     }
@@ -102,12 +118,16 @@ pub fn ambient_sound(vm: mut Vm, this: Ref) -> Ref ! Thrown {
         return sound(mut vm, "entity.{kind}.ambient_land")
     }
     let key: String = match kind {
-        "allay" => "entity.allay.ambient_without_item",
+        "allay" => if (try value(mut vm, this, "equipment.mainhand")) == none { "entity.allay.ambient_without_item" } else { "entity.allay.ambient_with_item" },
+        "fox" if (try whole(mut vm, this, "Sleeping", 0)) != 0 => "entity.fox.sleep",
+        "wolf" if try is_angry(mut vm, this) => "entity.{try voice_of(mut vm, this, kind)}.growl",
+        "zombified_piglin" if try is_angry(mut vm, this) => "entity.zombified_piglin.angry",
         "sniffer" => "entity.sniffer.idle",
         "axolotl" | "breeze" => if try is_so(mut vm, "water", this) { "entity.{kind}.idle_water" } else { "entity.{kind}.idle_air" },
-        "hoglin" | "piglin" => "entity.{kind}.retreat",
-        "cat" => if (try value(mut vm, this, "Owner")) == none { "entity.cat.stray_ambient" } else { "entity.cat.ambient" },
-        _ => "entity.{voice(kind)}.ambient",
+        // They're after a way home where they'd turn into zombies.
+        "hoglin" | "piglin" if (try whole(mut vm, this, "IsImmuneToZombification", 0)) == 0 => "entity.{kind}.retreat",
+        "cat" => "entity.{try voice_of(mut vm, this, kind)}.{if (try value(mut vm, this, "Owner")) == none { "stray_ambient" } else { "ambient" }}",
+        _ => "entity.{try voice_of(mut vm, this, kind)}.ambient",
     }
     return sound(mut vm, key)
 }
@@ -177,7 +197,9 @@ pub fn sound_category(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 pub fn sound_volume(vm: mut Vm, this: Ref) -> f32 ! Thrown {
     return match try bare_kind(mut vm, this) {
         "bat" => 0.1f32,
-        "allay" | "bee" | "cow" | "glow_squid" | "magma_cube" | "mooshroom" | "slime" | "squid" | "sulfur_cube" | "wolf" => 0.4f32,
+        // The bigger, the louder.
+        "magma_cube" | "slime" | "sulfur_cube" => 0.4f32 * (f32.nearest(try figure(mut vm, this, "Size")) + 1.0f32),
+        "allay" | "bee" | "cow" | "glow_squid" | "mooshroom" | "squid" | "wolf" => 0.4f32,
         "camel" | "camel_husk" | "donkey" | "horse" | "llama" | "mule" | "skeleton_horse" | "trader_llama" | "zombie_horse" => 0.8f32,
         "happy_ghast" | "warden" => 4.0f32,
         "ender_dragon" | "ghast" => 5.0f32,
@@ -277,14 +299,18 @@ pub fn gravity(vm: mut Vm, this: Ref) -> f64 ! Thrown {
 //@ org/bukkit/entity/Entity.getPistonMoveReaction()Lorg/bukkit/block/PistonMoveReaction;
 pub fn piston_reaction(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let kind = try bare_kind(mut vm, this)
-    let stays = is_in(kind, "area_effect_cloud block_display interaction item_display marker ominous_item_spawner text_display")
+    let is_marker = kind == "armor_stand" and (try value(mut vm, this, "Marker")) == some(flag_tag(true))
+    let stays = is_marker or is_in(kind, "area_effect_cloud block_display interaction item_display marker ominous_item_spawner text_display")
     return known(mut vm, PISTON_MOVE_REACTION, if stays { "IGNORE" } else { "MOVE" })
 }
 
-/// What somebody in creative mode gets who picks it: the item that brings one, or air.
+/// What somebody in creative mode gets who picks it: the item that brings one, or air. A frame gives what's in it.
 //@ org/bukkit/entity/Entity.getPickItemStack()Lorg/bukkit/inventory/ItemStack;
 pub fn picked_as(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let kind = try bare_kind(mut vm, this)
+    if (kind == "item_frame" or kind == "glow_item_frame") and (try value(mut vm, this, "Item")) != none {
+        return try item_of(mut vm, "Item", this)
+    }
     let name: String = match kind {
         "leash_knot" => String("lead"),
         "spawner_minecart" => String("minecart"),
