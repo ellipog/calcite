@@ -104,6 +104,31 @@ Do obliczania poziomów i punktów doświadczenia służy moduł `calcite.experi
 
 Teleportacja wywołuje zdarzenie `"player_teleport"`. Pole `cause` wskazuje jej przyczynę. Może to być polecenie, enderperła, owoc refrenusu, portal lub wtyczka.
 
+## Gracze bez klienta {#players-without-a-client}
+
+`player_add(world, uuid, name, with)` tworzy gracza, którym nikt nie gra, dla wtyczki z `whole_world` i `world_write`. `with` to złożony tag NBT: `at`, czyli miejsce jako trzy wartości double, oraz w razie potrzeby `yaw`, `pitch`, `textures` i `signature` skórki, `options`, czyli złożony tag z danymi czynności o tej nazwie, a także `address` i `port`, które `get_client` podaje potem jako miejsce, z którego się łączy.
+
+To gracz jak każdy inny: na liście, w świecie, cel dla mobów, wliczany przy spaniu i do `max-players`, choć zmieści się także na pełnym serwerze. Chunki wokół niego pozostają wczytane. Nie ma logowania, więc nie są sprawdzane ani bany, ani biała lista, a gracz za każdym razem zaczyna od nowa, bez zapisanych danych poza statystykami i postępami. Prawdziwy gracz może mieć taką samą nazwę. `player_by_name` i polecenia znajdują wtedy tego, kto pojawił się pierwszy.
+
+Wszyscy widzą, że dołącza. `"player_join"` następuje po zakończeniu wywołania. Aby odróżnić takich graczy od innych, sprawdź, czy odpowiedź [odczytu](entities.md#looks) `get_client` zawiera `made`.
+
+Twoja wtyczka daje mu ticki, najwyżej jeden na tick serwera. Bez nich stoi w miejscu, także w powietrzu:
+
+```calx
+@every(1)
+pub fn tick_them(ctx: ServerCtx) ! AbiError {
+    for player in try ctx.server_players() {
+        let entity = try ctx.player_entity(Player { raw: player.player })
+        let ok(Tag.Compound(client)) = from_bytes(try ctx.entity_act(entity, "get_client", [])) else continue
+        if client.contains("made") { _ = try ctx.entity_act(entity, "tick", []) }
+    }
+}
+```
+
+W tym ticku gracz spada, pływa i jest popychany. Z `forward` idzie. `click` sprawia, że używa, uderza i kopie, `options` ustawia to, co klient powiedziałby o sobie, np. zasięg widoczności, a `leave` każe mu wyjść. [Poradnik o bytach](entities.md#acts) podaje dane każdej czynności. Upadek nie zadaje mu obrażeń, chyba że zada je twoja wtyczka, i nigdy nie wywołuje on `"player_move"` ani `"player_slot_change"`, bo te pochodzą od klienta.
+
+Wychodzi, gdy twoja wtyczka zostaje wyłączona lub przeładowana, oraz przed restartem na gorąco. Jednocześnie może ich być 1000.
+
 ## Blokowanie graczy {#player-bans}
 
 Te funkcje wymagają uprawnienia `moderation` i działają tylko w poleceniach oraz zaplanowanych funkcjach zwrotnych instancji globalnej. W innych przypadkach zwracają `wrong_phase`. Odczytują i zmieniają te same blokady co polecenia `/ban` i `/pardon`. Korzystają z UUID, więc gracz nie musi być na serwerze.

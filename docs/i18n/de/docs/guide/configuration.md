@@ -289,6 +289,7 @@ Ein Plugin, das aus einem Java-Plugin für Paper entstanden ist, hat `follows = 
 | Was der Client eines Spielers nach einem Respawn oder Weltwechsel mit dem Inventar erhält | Keine Attribute | Auch die Attribute des Spielers |
 | Selektoren, Punktestände und Daten in einem Buch, wenn es geöffnet oder auf ein Lesepult gelegt wird | Sie werden eingesetzt, und das Buch wird als fertig markiert | Das Buch bleibt, wie es ist |
 | Was `/time` und Schlafen in einer Welt ändern, der ein Plugin eine eigene Zeit gegeben hat | Die Zeit dieser Welt und die, die sich alle anderen Welten teilen | Nur die Zeit dieser Welt |
+| Ein Monster, das ein solches Plugin im friedlichen Modus spawnt | Es lässt sich nicht spawnen | Es wird gespawnt und ist einen Tick später weg |
 
 Alles andere bleibt wie im Spiel, und auf einem Server ohne ein solches Plugin auch das hier. Soll auch das mit einem solchen Plugin wie im Spiel bleiben, setze `follow-paper=false` in `calcite.properties`. Standard ist `true`. Ein konvertiertes Plugin, das sich auf etwas davon verlässt, kann dann anders funktionieren als auf Paper.
 

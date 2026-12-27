@@ -289,6 +289,7 @@ Wtyczka powstała z wtyczki Javy dla Paper ma w `plugin.toml` wpis `follows = "p
 | Co klient gracza otrzymuje wraz z ekwipunkiem po odrodzeniu lub zmianie świata | Bez atrybutów | Także atrybuty gracza |
 | Selektory, wyniki i dane w książce, gdy jest otwierana lub kładziona na pulpicie | Zostają uzupełnione, a książka jest oznaczana jako gotowa | Książka pozostaje bez zmian |
 | Co zmieniają `/time` i sen w świecie, któremu wtyczka nadała własny czas | Czas tego świata i ten wspólny dla wszystkich pozostałych światów | Tylko czas tego świata |
+| Potwór przywołany przez taką wtyczkę w trybie pokojowym | Nie można go przywołać | Pojawia się i po jednym ticku znika |
 
 Wszystko inne pozostaje takie jak w grze, a na serwerze bez takiej wtyczki dotyczy to też powyższych rzeczy. Aby i one pozostały takie jak w grze, ustaw `follow-paper=false` w `calcite.properties`. Wartość domyślna to `true`. Przekonwertowana wtyczka, która na którejś z nich polega, może wtedy działać inaczej niż w Paper.
 

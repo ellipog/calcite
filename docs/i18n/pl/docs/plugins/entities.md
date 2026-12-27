@@ -249,6 +249,16 @@ Te dotyczą graczy:
 | `completions` | Zmienia podpowiedzi czatu dla niego. | `action`, 0 dodaj, 1 usuń i 2 ustaw, oraz `words`. |
 | `add_pack`, `remove_pack` | Proponuje paczkę zasobów lub ją usuwa. | `id`, `url`, `hash`, `required` i `prompt`. Bez `id` znikają wszystkie. |
 
+Te dotyczą graczy utworzonych przez wtyczkę za pomocą `player_add`, którzy [nie mają klienta](players.md#players-without-a-client). Dla każdego innego gracza zwracają `bad_argument`. Wszystkie oprócz `leave` następują po zakończeniu wywołania, w kolejności z innymi zleceniami dla tych graczy, więc wtyczki otrzymują wynikające z nich zdarzenia.
+
+| Czynność | Działanie | Dane |
+| --- | --- | --- |
+| `tick` | Tick gracza, który innym daje połączenie ich klienta: porusza się, oddycha, je i otrzymuje obrażenia. Czeka, dopóki jego chunk nie jest wczytany. | Klawisze, które w nim trzyma: `forward` i `sideways`, wartości float od -1 do 1, w lewo powyżej 0, i `jump`, 0 lub 1. |
+| `place` | Gracz jest w innym miejscu swojego świata lub inaczej obrócony i porusza się dalej tak jak przedtem. Bez zdarzenia. | `at`, trzy wartości double, `yaw` i `pitch`. To, co pominięte, pozostaje bez zmian. |
+| `options` | To, co klient powiedziałby o sobie. Chunki, które gracz utrzymuje wczytane, zależą od `view_distance`, równego 2, dopóki go nie ustawisz, i od wartości serwera. Zmiana wywołuje `"client_options"`. | `locale`, `view_distance`, `chat_visibility`: `full`, `system` lub `hidden`, `chat_colors`, `skin_parts`, po bicie na każdą część, `main_hand`: `left` lub `right`, `text_filtering`, `server_listing` i `particles`: `all`, `decreased` lub `minimal`. To, co pominięte, pozostaje bez zmian. |
+| `click` | Kliknięcie lub klawisz, jakby pochodziły od klienta gracza: te same reguły i te same zdarzenia. Klient próbuje obiema rękami na tym, na co wskazuje, a potem bez tego, aż któraś próba coś da. Zleć wszystkie w tej kolejności, a te po pierwszej skutecznej zostaną pominięte. | `do`: `use_block`, `use_item`, `use_entity`, `attack`, `punch` dla towarzyszącego machnięcia, `dig`, aby zacząć kopać blok, `stop_digging`, `dug`, gdy jest wykopany, `release`, aby puścić używany przedmiot, np. łuk, `stop_using`, `swap_hands`, `drop`, `drop_all`, `stab` lub `loaded`, bo bez niego nic innego nie liczy się w pierwszych trzech sekundach gracza. `pos` i `face` dla bloku, `cursor`, czyli kliknięty punkt, liczony od narożnika bloku lub stóp bytu, `entity` i `hand`, 1 dla drugiej. |
+| `leave` | Gracz wychodzi i jest zapisywany. Na czacie nikt się o tym nie dowiaduje, choć `"player_quit"` zawiera komunikat. Wywołanie już go nie znajduje, a zdarzenie następuje w następnym ticku. | |
+
 A te zmieniają tylko to, co pokazuje klient gracza, dopóki serwer nie wyśle następnym razem prawdziwego stanu:
 
 | Czynność | Pokazuje | Dane |
@@ -291,7 +301,7 @@ Czynność o nazwie zaczynającej się od `get_` tylko odczytuje i odpowiada tym
 | `get_viewers` | `viewers`, czyli UUID graczy, których klienci mają byt, i `by_default`. | |
 | `get_guards` | `guards`, czyli ile z obrażeń odjąłby każdy rodzaj ochrony. | `type` i `amount`. |
 | `get_sees` | 1 lub 0, jeśli wtyczka ukrywa coś przed graczem. | `uuid`. |
-| `get_client` | Co serwer wie o kliencie gracza, np. `brand`, `address`, `input` i `idle_ms`. | |
+| `get_client` | Co serwer wie o kliencie gracza, np. `brand`, `address`, `input` i `idle_ms`. `loaded` ma wartość 1, gdy klient ma już świat wokół siebie. `made` jest obecne, z wartością 1, dla gracza utworzonego przez wtyczkę, który klienta nie ma. | |
 | `get_respawn` | Gdzie gracz odrodziłby się dzięki łóżku lub kotwicy: `dimension`, `at`, `yaw` i `pitch`. | |
 | `get_stat`, `get_cooldown` | `count` lub `ticks`. | `kind` i `value` lub `group`. |
 
@@ -307,6 +317,7 @@ A dla świata, przez `world_act`:
 | `get_poi` | Typy punktów zainteresowania w okolicy, `found`, i miejsce każdego, `at`. | `pos`, `of`, czyli lista ID typów, `radius` w blokach, najwyżej 4096, i `taken`, 0 dla tych z wolnym miejscem i 1 dla zajętych. |
 | `get_attributes` | `attributes`, czyli atrybuty, z którymi zaczynają byty danego typu, każdy z wartością bazową. | `of`, czyli ID typu. |
 | `get_burn` | Przez ile `ticks` przedmiot pali się jako paliwo, 0 dla takiego, który się nie pali. Piec hutniczy lub wędzarnia zużywa go szybciej. | `item`, czyli stos przedmiotów. |
+| `get_left` | Czym był byt w chwili opuszczenia świata: to, co zapisał, jako `data`, jego bryła `box`, wysokość oczu `eyes` i przez ile `ticks` istniał. Nic dla bytu, którego serwer nie zachował: zachowuje kilka tysięcy ostatnich, o które pytała wtyczka, i tylko wtedy, gdy działa wtyczka zachowująca się jak w Paper. | `entity`, czyli uchwyt, który miał. |
 | `get_synced_type` | `values`, czyli co klienci mają o świeżo utworzonym mobie danego typu, tak jak w `get_synced`. | `of`, czyli ID typu. |
 | `get_path_type` | Czym jest miejsce dla chodzącego moba, `type`: nazwa z Minecrafta małymi literami, np. `walkable`. | `pos`. |
 | `get_saved` | Zapisane `data` gracza, `count` statystyki lub czas, kiedy przyszedł po raz pierwszy, wyszedł poprzednim razem, ostatnio się zalogował i był ostatnio widziany. Nie musi być online. | `uuid` oraz `kind` i `value` lub `times`. |
@@ -332,6 +343,8 @@ Tak lub nie to 1 lub 0. Inny byt to w czynności jego uchwyt lub 0, jeśli żade
 | Wilki | `interested`, czyli czy przechyla głowę. Tylko do odczytu: `wet`. |
 | Lisy | `interested`, `pouncing`, `faceplanted` i `defending`. |
 | Koty | `lying` i `head_up`. |
+| Wielbłądy, wielbłądy posuchów | `sitting`, 1, aby usiadł, i 0, aby wstał, od razu. |
+| Wilki, koty, papugi, łodziki | `tame`, niezależnie od właściciela. Bez właściciela nie jest zapisywane. |
 | Pandy | `sitting`, `on_back`, `rolling` i `sneezing`. `unhappy`, `sneeze` i `eating` w tickach. Tylko do odczytu: `thunder`, czyli czy boi się burzy. |
 | Osadnicy, wędrowni handlarze | `unhappy`, czyli przez ile ticków kręci głową. |
 | Otuszki | `dancing` i `can_duplicate`. `keeps_dancing`, 1, aby tańczyła dalej bez szafy grającej. `jukebox`, czyli miejsce tej, do której tańczy, tablica trzech wartości int. |
@@ -368,6 +381,7 @@ Tak lub nie to 1 lub 0. Inny byt to w czynności jego uchwyt lub 0, jeśli żade
 | Stojaki na zbroję | `moves`, 0, aby pozostał na miejscu. `ticks_itself`, 0, aby nic się z nim nie działo. |
 | Przedmioty | `mob_pickup`, 0, aby moby go nie podnosiły. |
 | Spadające bloki | `expires`, 0, aby spadał tak długo, jak trzeba. |
+| Wyświetlacze bloków, przedmiotów i tekstu | `start_interpolation`, czyli liczba ticków do rozpoczęcia ruchu, nigdy nie zapisywana. Tylko do odczytu: zmień ją przez `start_interpolation` w danych bytu. |
 | Wagoniki | `damage`, czyli jak blisko jest rozpadnięcia się. `max_speed` w blokach na tick. `slows_empty`, czyli czy zwalnia, gdy nikt w nim nie siedzi. `in_air` i `derailed`, trzy wartości double, przez które jego prędkość jest mnożona w każdym ticku w powietrzu i poza torami. |
 | Łodzie | Tylko do odczytu: `status`: 0 na wodzie, 1 pod wodą, 2 pod płynącą wodą, 3 na lądzie, 4 w powietrzu. |
 | Haczyki wędki | `hooked`, czyli kogo złapał. `wait_ticks`, czyli za ile przypłynie ryba, i `bite_ticks`, za ile weźmie. `least_wait`, `most_wait`, `least_bite` i `most_bite`, czyli z czego są losowane. `least_angle` i `most_angle`, czyli skąd przypływa ryba. `lures`, `sky` i `rain`, 0, aby pominąć wpływ przynęty, zasłoniętego nieba i deszczu na czas czekania. Tylko do odczytu: `hook_state`, 0 leci, 1 zahaczony, 2 unosi się na wodzie, a także `bites` i `open_water` oraz `angler`, czyli UUID tego, kto go zarzucił. |

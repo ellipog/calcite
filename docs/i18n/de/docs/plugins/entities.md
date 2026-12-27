@@ -249,6 +249,16 @@ Diese gelten für Spieler:
 | `completions` | Ändert, was der Chat für ihn vervollständigt. | `action`, 0 hinzufügen, 1 entfernen und 2 setzen, und `words`. |
 | `add_pack`, `remove_pack` | Bietet ein Ressourcenpaket an oder nimmt eines weg. | `id`, `url`, `hash`, `required` und `prompt`. Ohne `id` verschwinden alle. |
 
+Diese gelten für die Spieler, die ein Plugin mit `player_add` erstellt hat und die [keinen Client](players.md#players-without-a-client) haben. Bei jedem anderen Spieler liefern sie `bad_argument`. Alle außer `leave` geschehen nach dem Ende des Aufrufs, in der Reihenfolge mit dem, was er sonst von ihnen verlangt. Plugins erhalten also die Ereignisse, die daraus folgen.
+
+| Aktion | Funktion | Angaben |
+| --- | --- | --- |
+| `tick` | Ein Tick des Spielers, wie ihn die anderen durch die Verbindung ihres Clients erhalten: Er bewegt sich, atmet, isst und wird verletzt. Solange sein Chunk nicht geladen ist, wartet er. | Die Tasten, die er dabei hält: `forward` und `sideways`, Floats von -1 bis 1, links über 0, und `jump`, 0 oder 1. |
+| `place` | Er ist woanders in seiner Welt oder anders gedreht und bewegt sich weiter wie zuvor. Kein Ereignis. | `at`, drei Doubles, `yaw` und `pitch`. Was fehlt, bleibt. |
+| `options` | Was ein Client über sich sagen würde. Welche Chunks der Spieler geladen hält, richtet sich nach `view_distance`, 2, bis du es setzt, und nach der Sichtweite des Servers. Eine Änderung löst `"client_options"` aus. | `locale`, `view_distance`, `chat_visibility`: `full`, `system` oder `hidden`, `chat_colors`, `skin_parts`, ein Bit für jeden Teil, `main_hand`: `left` oder `right`, `text_filtering`, `server_listing` und `particles`: `all`, `decreased` oder `minimal`. Was fehlt, bleibt. |
+| `click` | Ein Klick oder Tastendruck, als käme er vom Client des Spielers, mit denselben Regeln und denselben Ereignissen. Ein Client versucht es mit beiden Händen an dem, worauf er zeigt, und dann ohne, bis eine etwas bewirkt. Verlange alle in dieser Reihenfolge. Die nach der ersten, die etwas bewirkt, entfallen. | `do`: `use_block`, `use_item`, `use_entity`, `attack`, `punch` für den zugehörigen Armschwung, `dig`, um einen Block anzufangen, `stop_digging`, `dug`, wenn er durch ist, `release`, um den benutzten Gegenstand loszulassen, etwa einen Bogen, `stop_using`, `swap_hands`, `drop`, `drop_all`, `stab` oder `loaded`, denn ohne das zählt in den ersten drei Sekunden des Spielers nichts anderes. `pos` und `face` für einen Block, `cursor`, die angeklickte Stelle, von der Ecke des Blocks oder den Füßen der Entität aus, `entity` und `hand`, 1 für die andere. |
+| `leave` | Der Spieler geht und wird gespeichert. Im Chat erfährt es niemand, `"player_quit"` hat die Meldung aber. Der Aufruf findet ihn nicht mehr, und das Ereignis kommt im nächsten Tick. | |
+
 Und diese ändern nur, was der Client eines Spielers zeigt, bis der Server das nächste Mal das Echte sendet:
 
 | Aktion | Zeigt | Angaben |
@@ -291,7 +301,7 @@ Eine Aktion, deren Name mit `get_` beginnt, sieht nur nach und antwortet mit dem
 | `get_viewers` | `viewers`, die UUIDs der Spieler, deren Clients sie haben, und `by_default`. | |
 | `get_guards` | `guards`, was jede Art von Schutz von einem Schaden abzöge. | `type` und `amount`. |
 | `get_sees` | 1 oder 0, wenn ein Plugin etwas vor dem Spieler verbirgt. | `uuid`. |
-| `get_client` | Was der Server über den Client des Spielers weiß, etwa `brand`, `address`, `input` und `idle_ms`. | |
+| `get_client` | Was der Server über den Client des Spielers weiß, etwa `brand`, `address`, `input` und `idle_ms`. `loaded` ist 1, sobald er die Welt um sich hat. `made` ist mit dem Wert 1 da, wenn ein Plugin den Spieler erstellt hat, der dann keinen hat. | |
 | `get_respawn` | Wo der Spieler durch sein Bett oder seinen Anker respawnen würde: `dimension`, `at`, `yaw` und `pitch`. | |
 | `get_stat`, `get_cooldown` | `count` oder `ticks`. | `kind` und `value` oder `group`. |
 
@@ -307,6 +317,7 @@ Und von einer Welt, mit `world_act`:
 | `get_poi` | Die Typen der Points of Interest in der Umgebung, `found`, und wo jeder ist, `at`. | `pos`, `of`, eine Liste von Typ-IDs, `radius` in Blöcken, höchstens 4096, und `taken`, 0 für die mit freiem Platz und 1 für die, die jemand belegt. |
 | `get_attributes` | `attributes`, die Attribute, mit denen Entitäten eines Typs beginnen, jeweils mit ihrem Basiswert. | `of`, die ID des Typs. |
 | `get_burn` | Wie viele `ticks` ein Gegenstand als Brennstoff brennt, 0 für einen, der nicht brennt. Ein Schmelzofen oder Räucherofen verbraucht ihn schneller. | `item`, der Gegenstandsstapel. |
+| `get_left` | Was eine Entität war, als sie die Welt verließ: was sie gespeichert hat als `data`, ihr Quader `box`, wie hoch ihre Augen sind, `eyes`, und wie viele `ticks` sie da war. Nichts für eine, die nicht aufbewahrt wird: Der Server behält die letzten paar tausend, nach denen ein Plugin gefragt hat, und nur, solange ein Plugin läuft, das sich nach Paper richtet. | `entity`, das Handle, das sie hatte. |
 | `get_synced_type` | `values`, was Clients von einem frisch erzeugten Mob eines Typs haben, wie bei `get_synced`. | `of`, die ID des Typs. |
 | `get_path_type` | Was eine Stelle für einen gehenden Mob ist, `type`: der Name von Minecraft dafür in Kleinbuchstaben, etwa `walkable`. | `pos`. |
 | `get_saved` | Die gespeicherten `data` eines Spielers, `count` einer Statistik oder wann er zum ersten Mal kam, das vorletzte Mal ging, sich zuletzt anmeldete und zuletzt gesehen wurde. Er muss nicht online sein. | `uuid` und `kind` und `value` oder `times`. |
@@ -332,6 +343,8 @@ Ja oder nein ist 1 oder 0. Eine andere Entität ist in der Aktion ihr Handle ode
 | Wölfe | `interested`, ob er den Kopf schief legt. Nur zum Lesen: `wet`. |
 | Füchse | `interested`, `pouncing`, `faceplanted` und `defending`. |
 | Katzen | `lying` und `head_up`. |
+| Kamele, Wüstenzombie-Kamele | `sitting`, 1 zum Hinsetzen und 0 zum Aufstehen, sofort. |
+| Wölfe, Katzen, Papageien, Nautilusse | `tame`, egal wem es gehört. Ohne Besitzer wird es nicht gespeichert. |
 | Pandas | `sitting`, `on_back`, `rolling` und `sneezing`. `unhappy`, `sneeze` und `eating` in Ticks. Nur zum Lesen: `thunder`, ob er Angst vor einem Gewitter hat. |
 | Dorfbewohner, fahrende Händler | `unhappy`, wie viele Ticks lang er den Kopf schüttelt. |
 | Hilfsgeister | `dancing` und `can_duplicate`. `keeps_dancing`, 1, um ohne Plattenspieler weiterzutanzen. `jukebox`, wo der steht, zu dem er tanzt, ein Int-Array aus drei Werten. |
@@ -368,6 +381,7 @@ Ja oder nein ist 1 oder 0. Eine andere Entität ist in der Aktion ihr Handle ode
 | Rüstungsständer | `moves`, 0, damit er bleibt, wo er ist. `ticks_itself`, 0, damit nichts mit ihm geschieht. |
 | Gegenstände | `mob_pickup`, 0, damit Mobs ihn nicht aufheben. |
 | Fallende Blöcke | `expires`, 0, um ihn so lange fallen zu lassen, wie es dauert. |
+| Block-, Gegenstands- und Textanzeigen | `start_interpolation`, die Ticks, bis sie sich zu bewegen beginnt, die nie gespeichert werden. Nur zum Lesen: Ändere sie über `start_interpolation` in ihren Daten. |
 | Loren | `damage`, wie nah sie am Zerbrechen ist. `max_speed` in Blöcken je Tick. `slows_empty`, ob sie leer langsamer wird. `in_air` und `derailed`, drei Doubles, mit denen ihr Tempo in jedem Tick in der Luft und abseits der Schienen multipliziert wird. |
 | Boote | Nur zum Lesen: `status`: 0 auf dem Wasser, 1 darunter, 2 unter fließendem Wasser, 3 an Land, 4 in der Luft. |
 | Angelhaken | `hooked`, wen er gefangen hat. `wait_ticks`, wie lange es dauert, bis ein Fisch kommt, und `bite_ticks`, bis er anbeißt. `least_wait`, `most_wait`, `least_bite` und `most_bite`, woraus diese ausgelost werden. `least_angle` und `most_angle`, woher der Fisch kommt. `lures`, `sky` und `rain`, 0, um wegzulassen, was Köder, ein verdeckter Himmel und Regen an der Wartezeit ändern. Nur zum Lesen: `hook_state`, 0 fliegt, 1 eingehakt, 2 treibt, dazu `bites` und `open_water` sowie `angler`, die UUID dessen, der ihn ausgeworfen hat. |

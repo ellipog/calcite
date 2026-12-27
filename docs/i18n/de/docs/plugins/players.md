@@ -104,6 +104,31 @@ Die Berechnungen übernimmt `calcite.experience`. Mit `spendable(xp)` ermittelst
 
 Eine Teleportation löst `"player_teleport"` aus. Das Feld `cause` nennt den Auslöser: Befehl, Enderperle, Chorusfrucht, Portal oder Plugin.
 
+## Spieler ohne Client {#players-without-a-client}
+
+`player_add(world, uuid, name, with)` erstellt einen Spieler, den niemand spielt, für ein Plugin mit `whole_world` und `world_write`. `with` ist ein NBT-Compound: `at`, sein Ort als drei Doubles, und bei Bedarf `yaw`, `pitch`, `textures` und `signature` des Skins, `options`, ein Compound mit den Angaben der gleichnamigen Aktion, sowie `address` und `port`, die `get_client` dann als seine Herkunft nennt.
+
+Er ist ein Spieler wie jeder andere: in der Liste, in der Welt, ein Ziel für Mobs, und er zählt beim Schlafen und für `max-players`, findet aber auch auf einem vollen Server Platz. Die Chunks um ihn herum bleiben geladen. Eine Anmeldung gibt es nicht. Deshalb werden weder Sperren noch die Whitelist geprüft, und er beginnt jedes Mal neu, ohne gespeicherte Daten außer Statistiken und Fortschritten. Ein echter Spieler kann denselben Namen haben. `player_by_name` und Befehle finden dann den, der zuerst kam.
+
+Alle sehen seinen Beitritt. `"player_join"` kommt, wenn der Aufruf vorbei ist. Um solche Spieler von den anderen zu unterscheiden, sieh nach, ob die Antwort der [Abfrage](entities.md#looks) `get_client` `made` enthält.
+
+Dein Plugin gibt ihm seine Ticks, höchstens einen je Tick. Sonst steht er still, auch in der Luft:
+
+```calx
+@every(1)
+pub fn tick_them(ctx: ServerCtx) ! AbiError {
+    for player in try ctx.server_players() {
+        let entity = try ctx.player_entity(Player { raw: player.player })
+        let ok(Tag.Compound(client)) = from_bytes(try ctx.entity_act(entity, "get_client", [])) else continue
+        if client.contains("made") { _ = try ctx.entity_act(entity, "tick", []) }
+    }
+}
+```
+
+In diesem Tick fällt er, schwimmt und wird geschoben. Mit `forward` darin geht er. `click` lässt ihn benutzen, schlagen und graben, `options` setzt, was ein Client über sich sagen würde, etwa seine Sichtweite, und `leave` lässt ihn gehen. Der [Leitfaden zu Entitäten](entities.md#acts) nennt die Angaben für jede Aktion. Durch einen Sturz nimmt er nur Schaden, wenn dein Plugin ihn zufügt, und er löst nie `"player_move"` oder `"player_slot_change"` aus, da diese von einem Client kommen.
+
+Er geht, wenn dein Plugin ausgeschaltet oder neu geladen wird, und vor einem Hot Restart. Es können 1.000 gleichzeitig da sein.
+
 ## Spielersperren {#player-bans}
 
 Für diese Aufrufe brauchst du `moderation`. Sie funktionieren nur in Befehlen und geplanten Callbacks der globalen Instanz (sonst `wrong_phase`). Du liest und änderst dieselben Sperren wie mit `/ban` und `/pardon`. Da die UUID den Spieler identifiziert, kann er dabei offline sein.

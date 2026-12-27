@@ -82,6 +82,7 @@ Rejestry wskazujesz za pomocą stałych `REGISTRY_*`, a w wywołaniach obejmują
 | `id_resolve` | Uchwyt wpisu wyszukanego w rejestrze na podstawie identyfikatora z przestrzenią nazw, np. `minecraft:stone`. | `not_found` |
 | `id_name` | Identyfikator z przestrzenią nazw odpowiadający uchwytowi. | `bad_handle` |
 | `id_in_tag` | Czy wpis należy do danego tagu zgodnie z aktualnymi definicjami w paczkach danych. | |
+| `entity_type_flags` | Czy byty danego typu można przywołać, czy są odporne na ogień, pojawiają się daleko od graczy i mogą być w świecie w trybie pokojowym. | `not_found` |
 | `registry_names` | ID z dowolnego rejestru lub ID jego tagów. | `not_found` |
 | `registry_read` | Co plik paczki danych mówi o wpisie, np. zaklęciu, jako NBT. Obejmuje własne wpisy paczek danych i wpisy Minecrafta. | `not_found`. `unsupported` dla tego, co gra definiuje w kodzie, np. przedmiotów. |
 | `tag_entries` | ID z tagu dowolnego rejestru, zgodnie z bieżącymi definicjami w paczkach danych. | `not_found` |
