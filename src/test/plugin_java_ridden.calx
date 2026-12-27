@@ -3,22 +3,24 @@
 /// it. All of it on one thread, and once more with the regions side by side on several.
 module test.plugin_java_ridden
 
-import protocol.play.{ClientboundSetPassengers, PERFORM_RESPAWN, ServerboundClientCommand, ServerboundMovePlayerPos, ServerboundPlayerInput}
+import protocol.play.{ClientboundSetPassengers, PERFORM_RESPAWN, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundMovePlayerPosRot, ServerboundPlayerInput}
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer}
 import std.fs.{make_dir_all, read, remove_dir_all, temp_dir, write}
 import std.path.{join}
 import std.pool.{set_workers, workers}
-import test.support.hostile.{answer_fast, named, packet}
+import test.support.hostile.{answer_fast, chunks_received, named, packet}
 import test.support.java_lines.{plugin_jar}
 import test.support.java_server.{Server, convert}
 import test.support.plugin_compiler.{has_wasm_ld, test_calx}
 
 const PLUGIN: str = #"
 field Boolean refuses
+field Boolean watches
 field ArmorStand stand
 enable
   refuses = Boolean.FALSE
+  watches = Boolean.FALSE
 on EntityMountEvent
   log "mounts", e.getEntity().getName(), e.getMount().getName()
   e.setCancelled(refuses.booleanValue())
@@ -31,8 +33,16 @@ on VehicleExitEvent
   log "exits"
 on PlayerDeathEvent
   log "dies", e.getEntity().getName(), e.getEntity().isInsideVehicle(), e.getEntity().getPassengers().size()
+on PlayerMoveEvent
+  if watches.booleanValue()
+    log "moves", e.getPlayer().getName()
+  end
 on PlayerQuitEvent
   log "quits", e.getPlayer().getName(), e.getPlayer().isInsideVehicle(), e.getPlayer().getPassengers().size()
+command watch
+  watches = Boolean.TRUE
+command unwatch
+  watches = Boolean.FALSE
 command refuse
   refuses = Boolean.TRUE
 command allow
@@ -142,6 +152,14 @@ fn accept(s: mut Server, who: List<usize>) {
     for at in who { s.rig.accept_pending(at) }
 }
 
+// Has the clients take the chunks of where they've come to, as they do on their way.
+fn arrives(s: mut Server, who: List<usize>) {
+    for _ in 0..12 {
+        for at in who { s.rig.send(at, chunks_received()) }
+        s.rig.tick_n(5)
+    }
+}
+
 fn respawns(s: mut Server, at: usize) {
     s.rig.send(at, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
     s.rig.tick_n(2)
@@ -190,6 +208,7 @@ fn plays(dir: String, side_by_side: bool) {
     says(mut s, "set", ["leaves Bob Ann", "set false"], "set while he's on, he's off")
     accept(mut s, [bob])
     sits(mut s, "seat", 1.8, "he's on her head as he gets off")
+    says(mut s, "set", ["set false"], "set with nobody on, he doesn't get on")
     says(mut s, "remove", ["remove true"], "true with nobody on")
     says(mut s, "eject", ["eject false"], "false with nobody on")
     says(mut s, "leave", ["leave false"], "he rides nothing")
@@ -217,13 +236,19 @@ fn plays(dir: String, side_by_side: bool) {
     // They're where she is at the end of each tick, as she walks and jumps.
     for step in [(1.0, -60.0), (1.4, -60.0), (1.8, -59.6), (2.2, -59.4), (2.6, -60.0)] {
         s.rig.send(ann, packet(ServerboundMovePlayerPos { x: step.0, y: step.1, z: 0.5, flags: if step.1 == -60.0 { 1u8 } else { 0u8 } }, State.Play))
+        s.rig.send(ann, packet(ServerboundClientTickEnd {}, State.Play))
         s.rig.tick_n(1)
         sits(mut s, "seat", 1.2, "Bob comes along")
         sits(mut s, "post", 1.8, "the stand comes along")
     }
-    // Places of his own don't move him.
-    s.rig.send(bob, packet(ServerboundMovePlayerPos { x: 9.0, y: -60.0, z: 9.0, flags: 1u8 }, State.Play))
-    s.rig.tick_n(2)
+    // Places of his own don't move him, and nobody hears of his turns, but of her moves.
+    _ = said(mut s, "watch")
+    s.log.clear()
+    s.rig.send(bob, packet(ServerboundMovePlayerPosRot { x: 9.0, y: -60.0, z: 9.0, y_rot: 40.0f32, x_rot: 5.0f32, flags: 1u8 }, State.Play))
+    s.rig.send(ann, packet(ServerboundMovePlayerPos { x: 2.7, y: -60.0, z: 0.5, flags: 1u8 }, State.Play))
+    let moved = hears_since(mut s)
+    s.want(moved == ["moves Ann"], "only she moves: {moved}")
+    _ = said(mut s, "unwatch")
     sits(mut s, "seat", 1.2, "he can't walk off")
     // She sneaks.
     s.rig.send(ann, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
@@ -244,7 +269,10 @@ fn plays(dir: String, side_by_side: bool) {
     s.want(held.len() >= 2 and held.all(|l| l == "leaves Bob Ann"), "asked each tick while he sneaks: {held}")
     s.rig.send(bob, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
     _ = hears(mut s, 2)
+    _ = s.sent(bob)
     says(mut s, "eject", ["leaves Bob Ann", "eject true"], "refused, she's told he's off")
+    let still = carries(mut s, bob)
+    s.want(still == [(a, [b])], "his client's told that he's on: {still}")
     says(mut s, "remove", ["leaves Bob Ann", "remove true"], "and so by the next")
     says(mut s, "leave", ["leaves Bob Ann", "leave true"], "and he's too")
     says(mut s, "who", ["who 1 true"], "he's still on")
@@ -268,7 +296,7 @@ fn plays(dir: String, side_by_side: bool) {
     _ = s.sent(bob)
     says(mut s, "far", ["far true"], "she goes far")
     accept(mut s, [ann, bob])
-    s.rig.tick_n(60)
+    arrives(mut s, [ann, bob])
     sits(mut s, "seat", 1.2, "he's gone far with her")
     let anew = carries(mut s, bob)
     s.want(anew.contains((a, [b])), "he's told again whom he rides: {anew}")
@@ -281,7 +309,7 @@ fn plays(dir: String, side_by_side: bool) {
     s.rig.console("tp Cid Ann")
     s.rig.console("tp Bob Ann")
     accept(mut s, [cid, bob])
-    s.rig.tick_n(60)
+    arrives(mut s, [bob, cid])
     says(mut s, "mount", ["mounts Bob Ann", "mount true"], "Bob's on beside Cid")
     accept(mut s, [bob])
     _ = said(mut s, "hide")
@@ -352,6 +380,11 @@ fn plays(dir: String, side_by_side: bool) {
     let she_went = hears_since(mut s)
     s.want(she_went == ["leaves Bob Ann", "quits Ann false 0"], "off first, then she quits: {she_went}")
 
+    if not s.wrong.is_empty() {
+        // Why somebody was put off the server, where that's what went wrong.
+        let lost = s.rig.server.take_logs().map(|e| e.message.copy()).filter(|m| m.contains("lost connection") or m.contains("moved"))
+        s.want(false, "the server's log: {lost.join("; ")}")
+    }
     s.stop()
     s.all_well()
 }
