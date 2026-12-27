@@ -5,7 +5,7 @@ description: Progetto di una rete di server Calcite dietro una sola porta, dichi
 
 # Calcite network
 
-**Stato:** bozza di progetto. Di quanto segue è scritto solo il gate che conosce più server (`Member` e `Proxy.members` in `src/server/proxy.calx`). Nessuno ne avvia ancora più di uno, quindi per chi usa Calcite non cambia niente.
+**Stato:** bozza di progetto. Di quanto segue sono scritti il gate che conosce più server e il cambio di server ([sezione 5](#5-il-cambio-di-server)), provato in `src/test/server_switch.calx`. Mancano il comando `/server` e chi avvia più server, quindi per chi usa Calcite non cambia ancora niente.
 
 ## 1. Obiettivo
 
@@ -123,12 +123,12 @@ Riusa ciò che il gate fa dopo un crash (D1813): rimette il client in configuraz
 
 1. Il giocatore scrive `/server survival` in `lobby`.
 2. `lobby` manda al gate un record `MOVE` con l'id di destinazione.
-3. Il gate chiede a `survival`: `admit`, con UUID, nome e indirizzo. Se `survival` dorme, prima lo sveglia.
+3. Il gate chiede a `survival` se c'è posto: `admit`, con il profilo e l'indirizzo. Se `survival` dorme, prima lo sveglia.
 4. `survival` controlla ban, whitelist e posti, poi risponde. Se accetta, tiene il posto per 30 secondi.
 5. **Se rifiuta, il giocatore resta in `lobby`** e legge il motivo. Se il motivo è "pieno" e c'è `queue`, si va alla [sezione 7](#7-la-sala-dattesa).
-6. Se accetta, `lobby` chiude i menu del giocatore, lo salva su disco, lo toglie dal mondo e manda `LET_GO`. Da lì non scrive più niente a quel client.
-7. Il gate manda `start_configuration`, aspetta la conferma e offre il client a `survival`.
-8. `survival` lo configura e lo fa entrare con un normale messaggio di ingresso.
+6. Se accetta, il gate dice a `lobby` di lasciarlo andare: `release`. `lobby` chiude i suoi menu, lo toglie dal mondo, lo salva e manda `LET_GO`. Da lì il gate ignora tutto ciò che `lobby` dice di lui.
+7. Il gate manda `start_configuration` e aspetta la conferma. Poi toglie i pacchetti di risorse di `lobby`, aspetta che il client risponda e lo offre a `survival`.
+8. `survival` chiede ai plugin (`player_login`), lo configura e lo fa entrare con un normale messaggio di ingresso.
 
 ### Messaggi nuovi
 
@@ -136,23 +136,28 @@ Riusa ciò che il gate fa dopo un crash (D1813): rimette il client in configuraz
 | --- | --- | --- | --- |
 | Server | Gate | `MOVE`, id di destinazione | Record sulla connessione del giocatore |
 | Server | Gate | `LET_GO` | Record sulla connessione del giocatore |
-| Server | Gate | `WAIT`: login riuscito, ma il server è pieno | Record sulla connessione del giocatore |
+| Server | Gate | `WAIT`: login riuscito, ma il server è pieno (fase 2, da fare) | Record sulla connessione del giocatore |
 | Gate | Server | `admit`, `release`, `refused` | Canale del supervisore |
-| Server | Gate | `admitted`, `full`, `denied` | Canale del supervisore |
-| Supervisore | Rete | `up`, `died`, `asleep`, `exit` | Canale nuovo tra i due processi |
+| Server | Gate | `gate admitted`, `gate full`, `gate denied` | Canale del supervisore |
+| Supervisore | Rete | `up`, `died`, `asleep`, `exit` (da fare) | Canale nuovo tra i due processi |
 
-`Resume` passa al formato 2, con il motivo dell'arrivo: crash o cambio di server. Oggi `resume_held` segna sempre il giocatore come rientrato dopo un crash, quindi entra senza messaggio.
+Il `Resume` di chi cambia server ha il formato 2, e il server lo fa entrare come chi fa il login. Quello di chi rientra dopo un crash resta nel formato 1, che anche un server più vecchio sa leggere.
 
 ### Quando qualcosa va storto
 
 | Caso | Cosa succede |
 | --- | --- |
-| `survival` crasha prima del passo 6 | Il giocatore resta in `lobby` |
-| `survival` crasha dopo il passo 6 | Il gate lo tiene e lo offre a `entry` |
-| `survival` non lo prende in tempo | Come sopra |
+| `survival` non esiste, è giù, rifiuta o non risponde entro 10 secondi | Il giocatore resta in `lobby` e legge il motivo |
+| `survival` crasha prima del passo 6 | Come sopra |
+| `survival` crasha dopo il passo 6 | Il gate tiene il giocatore e lo offre a `entry` |
+| `survival` non lo prende dopo tre offerte, una ogni 5 secondi | Come sopra |
+| `survival` crasha mentre lo sta configurando (passo 8) | Il giocatore legge di rientrare. Un client a metà configurazione non può ricominciarla con un altro server |
+| Un plugin di `survival` lo rifiuta al passo 8 | Disconnessione dalla rete, con il motivo del plugin: `lobby` l'ha già lasciato andare |
+| `lobby` crasha prima del passo 6 | Il cambio si annulla e il giocatore aspetta `lobby`, come dopo ogni crash |
 | `lobby` crasha durante il passo 6 | Il gate completa il cambio. Vale l'ultimo salvataggio di `lobby` |
-| Anche `entry` è giù | Sala d'attesa finché un server torna su |
-| `server stop survival` | I giocatori vanno in `entry`, poi il server si ferma |
+| `lobby` non lo lascia andare | Il gate glielo ripete tre volte, poi rinuncia. Il giocatore resta in `lobby` |
+| Anche `entry` è giù | Il giocatore aspetta in configurazione finché `entry` torna su. Se dorme, si sveglia |
+| `server stop survival` (da fare) | I giocatori vanno in `entry`, poi il server si ferma |
 | Kick da un server | Disconnessione dalla rete, come in vanilla |
 
 ## 6. Profili
@@ -230,7 +235,7 @@ Un'isola nel vuoto dove aspettare sarebbe un secondo tipo di attesa: gli stessi 
 - **Connessioni legate al membro.** Il gate registra a chi ha offerto ogni client e rifiuta gli altri.
 - **Chiavi.** Il `Resume` contiene le chiavi di cifratura della connessione. Resta sui canali locali e non si scrive mai nei log.
 - **Permessi.** `/server` è per tutti. `server create`, `start`, `stop` e `network apply` sono per la console e gli operatori di livello 4.
-- **Doppio accesso.** Un UUID può stare su un solo membro. Un secondo login chiude il primo, come in vanilla.
+- **Doppio accesso.** Un UUID può stare su un solo membro. Un secondo login chiude il primo, come in vanilla. **Da fare:** oggi vale solo dentro uno stesso server, anche per chi ci arriva da un altro.
 - **Plugin nativi.** Girano senza sandbox nel processo del loro server. Un membro con un plugin nativo ostile può mentire al gate, quindi i membri di una rete devono fidarsi l'uno dell'altro.
 
 ## 9. Modifiche e prove
@@ -239,10 +244,10 @@ Un'isola nel vuoto dove aspettare sarebbe un secondo tipo di attesa: gli stessi 
 | --- | --- |
 | Nuovo modulo per il file | Legge e controlla `network.toml` con `std.toml`, calcola i valori effettivi |
 | Nuovo modulo per la rete | Processo principale: gate, membri, console, comandi |
-| `src/server/proxy.calx` | **Fatto:** `up`, `status`, `lines`, `asleep` e `crashed_at` sono di ogni membro, e `server_died` tocca solo i suoi giocatori. `entry` dice chi riceve chi entra. Le pagine web dei plugin restano quelle di `entry`. **Da fare:** i record del cambio di server |
-| `src/server/supervisor.calx` | Con un genitore non apre il gate e gli passa gli eventi. Senza, come oggi |
-| `src/server/restart.calx` | Le righe nuove sul canale |
-| `src/server/network.calx` | `MOVE`, `LET_GO`, `WAIT`, `admit`, `resume_held` col motivo dell'arrivo |
+| `src/server/proxy.calx` | **Fatto:** lo stato di ogni membro e il cambio di server. `entry` dice chi riceve chi entra. Le pagine web dei plugin restano quelle di `entry` |
+| `src/server/supervisor.calx` | **Fatto:** passa al gate le risposte del server (`gate …`). **Da fare:** con un genitore non apre il gate e gli passa gli eventi. Senza, come oggi |
+| `src/server/restart.calx` | **Fatto:** le risposte del server al gate |
+| `src/server/network.calx` | **Fatto:** `MOVE`, `LET_GO`, `admit` col posto riservato, `resume_held` per chi arriva da un altro server. **Da fare:** `WAIT` |
 | `src/server/commands.calx`, `src/server/i18n.calx` | `/server` e i messaggi nelle nove lingue |
 
 **Prove:**
@@ -275,6 +280,7 @@ Un'isola nel vuoto dove aspettare sarebbe un secondo tipo di attesa: gli stessi 
 **Da verificare con il client vero:**
 
 - La finestra in configurazione: cosa succede con Esc e se aggiornarla disturba chi sta per premere un pulsante.
+- Cosa resta del server lasciato: i link nel menu di pausa, per esempio, il gate non li toglie.
 - Quanto a lungo un client accetta di restare in configurazione. Finora lo si è visto solo per la durata di un riavvio.
 
 **Da decidere:**
