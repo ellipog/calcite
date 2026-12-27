@@ -2610,6 +2610,10 @@ pub struct NativeDeadline {
     /// With no watchdog, the clock reading past which the call's next host call stops it, 0 for
     /// none, as a call running ahead on a worker has (CAL-1801).
     pub until_ns: u64 = 0
+    /// Whether the call is of a library that isn't a Calx one, which runs outside the plugin's heap.
+    pub foreign: bool = false
+    // The mark of the thread such a call runs on.
+    thread: u64 = 0
     entry: i64 = 0
     stopped: i64 = -1
 }
@@ -2624,6 +2628,7 @@ pub fn arm_native_deadline(state: u64, deadline: NativeDeadline) {
     if state == 0 { return }
     var s = unsafe { state_at(state) }
     s.value.native_deadline = deadline
+    if deadline.foreign { s.value.native_deadline.thread = unsafe { calcite_storage_thread() } }
     unsafe { _ = s.into_ptr() }
 }
 
@@ -2634,6 +2639,15 @@ pub fn disarm_native_deadline(state: u64) -> i64 {
     s.value.native_deadline = NativeDeadline()
     unsafe { _ = s.into_ptr() }
     return stopped
+}
+
+// Whether this is the thread of a call of a library that isn't a Calx one, as its deadline says. On a
+// thread that the library started there's no guard to take a panic.
+fn on_foreign_call(at: u64) -> bool {
+    let s = unsafe { state_at(at) }
+    let thread = s.value.native_deadline.thread
+    unsafe { _ = s.into_ptr() }
+    return thread != 0 and thread == unsafe { calcite_storage_thread() }
 }
 
 fn check_native_deadline(at: u64) -> bool {
@@ -10579,6 +10593,10 @@ pub fn route(host: u64, id: u32, ctx: u64, args: own List<u64>) -> i32 {
         if check_native_deadline(state) {
             _ = b.into_ptr()
             discard_native_args(args)
+            // Outside a plugin's heap no fuel is counted, so running out of it would stop nothing, or,
+            // in a service that a Calx plugin called, that plugin's call and not this one. A panic goes
+            // to this call's own guard, which knows its time was up (CAL-3431).
+            if on_foreign_call(state) { panic("the call's time was up") }
             cx_fuel_out()
             return STATUS_BUDGET_EXCEEDED
         }
