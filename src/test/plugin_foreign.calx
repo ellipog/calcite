@@ -1,0 +1,393 @@
+/// Native plugins written in C, which have no Calx descriptor (CAL-3431). What the server keeps of what
+/// one hands it has to outlast the call: records written one a tick are all there while the server runs,
+/// after a reload and after a stop and a new start, and so are the captures of tasks it schedules, with
+/// a live instance and without one. A call that fails or is stopped costs only what it wrote itself. The
+/// files the storage worker opens for such a plugin stay open between its calls too.
+module test.plugin_foreign
+
+import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS}
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import server.i18n.{Locale}
+import server.log.{Entry}
+import std.env.{arch, os, variable}
+import std.fs.{current_dir, exists, make_dir_all, rename, temp_dir, write_text}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+import std.time.{Instant}
+import storage.region.{Compression, encode, unpack}
+import storage.regions.{ChunkRead}
+import storage.store.{JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, StoreId, StoreOwners, WorldId, kinds}
+import test.support.hostile.{Rig, answer, stopped}
+import test.support.live_probe.{plugin_server}
+import test.support.plugin_compiler.{test_calx}
+import test.support.plugin_fixture.{run_child}
+import world.pos.{ChunkPos}
+
+const NAME: str = "plugin_foreign"
+
+// Writes one set of 20 records, one each tick, or the second set where the first is there as it starts,
+// each with bytes that its name gives. Each of those ticks it also schedules a task, whose captures the
+// task checks.
+const LEDGER: str = #"
+#include "calcite_v1.h"
+#ifndef _WIN32
+#include <pthread.h>
+#endif
+
+#define SET 20
+#define LAST 60
+#define BYTES 40
+static uint64_t sub;
+static uint32_t ticks, set, tasks, wrong_tasks, live;
+
+static uint32_t add(char *to, uint32_t at, const char *text) {
+    while (*text) to[at++] = *text++;
+    return at;
+}
+static uint32_t add_number(char *to, uint32_t at, uint32_t n) {
+    if (n > 9) at = add_number(to, at, n / 10);
+    to[at++] = (char)('0' + n % 10);
+    return at;
+}
+static uint8_t byte_of(uint32_t record, uint32_t i) { return (uint8_t)(record * 13 + i * 7 + 1); }
+
+static uint32_t name_of(uint32_t record, char *name) { return add_number(name, add(name, 0, "record-"), record); }
+
+static int32_t write(uint64_t ctx, uint32_t record) {
+    char name[16];
+    uint8_t nbt[BYTES + 10];
+    const uint8_t head[9] = {10, 7, 0, 1, 'b', 0, 0, 0, BYTES};
+    for (uint32_t i = 0; i < 9; i++) nbt[i] = head[i];
+    for (uint32_t i = 0; i < BYTES; i++) nbt[9 + i] = byte_of(record, i);
+    nbt[9 + BYTES] = 0;
+    return calcite_v1_data_write(ctx, 0, 0, 0, (const uint8_t *)name, name_of(record, name), nbt, sizeof nbt);
+}
+
+static int right(uint64_t ctx, uint32_t record) {
+    char name[16];
+    uint8_t got[256];
+    if (calcite_v1_data_read(ctx, 0, 0, 0, (const uint8_t *)name, name_of(record, name), got, sizeof got) != BYTES + 10) return 0;
+    for (uint32_t i = 0; i < BYTES; i++) if (got[9 + i] != byte_of(record, i)) return 0;
+    return 1;
+}
+
+static uint32_t rights(uint64_t ctx, uint32_t from) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < SET; i++) n += (uint32_t)right(ctx, from + i);
+    return n;
+}
+
+static void say(uint64_t ctx, const char *text, uint32_t a, uint32_t b) {
+    char line[96];
+    uint32_t at = add_number(line, add(line, 0, text), a);
+    at = add_number(line, add(line, at, " and "), b);
+    calcite_v1_log(ctx, 2, (const uint8_t *)line, at);
+}
+
+// A thread of the plugin's own that calls the server while the call it works for waits, till that call's
+// time is up. It's told so, and nothing stops it.
+static volatile int helped;
+static void *helper(void *ctx) {
+    while (calcite_v1_has_feature(*(uint64_t *)ctx, 0) != CALCITE_V1_STATUS_BUDGET_EXCEEDED) {}
+    helped = 1;
+    return 0;
+}
+static void with_helper(uint64_t ctx) {
+#ifndef _WIN32
+    pthread_t thread;
+    if (pthread_create(&thread, 0, helper, &ctx)) return;
+    while (!helped) {}
+    pthread_join(thread, 0);
+#else
+    (void)ctx;
+    (void)helper;
+    helped = 1;
+#endif
+}
+
+CALCITE_V1_EXPORT uint32_t calcite_v1_plugin_abi(void) { return CALCITE_V1_ABI_VERSION; }
+
+CALCITE_V1_EXPORT int32_t calcite_v1_on_load(uint64_t ctx) {
+    return calcite_v1_event_subscribe(ctx, CALCITE_V1_EVENT_TICK_START, 2, &sub);
+}
+
+static int32_t ran(uint64_t ctx, uint32_t len) {
+    uint8_t in[256];
+    int ok = len <= sizeof in && len >= BYTES && calcite_v1_invocation_input(ctx, in, sizeof in) == (int32_t)len;
+    if (ok) {
+        const uint8_t *captures = in + len - BYTES;
+        for (uint32_t i = 1; i < BYTES; i++) if (captures[i] != byte_of(captures[0], i)) ok = 0;
+    }
+    if (ok) tasks++; else wrong_tasks++;
+    return 0;
+}
+
+CALCITE_V1_EXPORT int32_t calcite_v1_on_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t len) {
+    (void)target;
+    if (kind == CALCITE_V1_CALL_KIND_TASK) return ran(ctx, len);
+    if (kind == CALCITE_V1_CALL_KIND_LIVE) { live++; return 0; }
+    if (kind != CALCITE_V1_CALL_KIND_EVENT) return 0;
+    ticks++;
+    if (ticks == 1) {
+        uint32_t first = rights(ctx, 0);
+        say(ctx, "at the start ", first, rights(ctx, SET));
+        set = first == SET ? SET : 0;
+    }
+    if (ticks <= SET) {
+        uint8_t captures[BYTES];
+        uint64_t task;
+        captures[0] = (uint8_t)ticks;
+        for (uint32_t i = 1; i < BYTES; i++) captures[i] = byte_of(ticks, i);
+        if (write(ctx, set + ticks - 1)) return -30;
+        if (calcite_v1_task_schedule(ctx, 0, 0, 3, 0, 1, captures, sizeof captures, &task)) return -31;
+    }
+    if (ticks == 30) {
+        say(ctx, "records ", rights(ctx, 0), rights(ctx, SET));
+        say(ctx, "tasks ", tasks, wrong_tasks);
+        say(ctx, "live ", live > 0, 0);
+    }
+    if (ticks == 31) {
+        write(ctx, LAST);
+        return -7;
+    }
+    if (ticks == 32) say(ctx, "after a failed call ", (uint32_t)right(ctx, LAST), rights(ctx, 0));
+    if (ticks == 33) {
+        write(ctx, LAST + 1);
+        with_helper(ctx);
+        for (;;) calcite_v1_has_feature(ctx, 0);
+    }
+    if (ticks == 34) {
+        say(ctx, "after a stopped call ", (uint32_t)right(ctx, LAST + 1), rights(ctx, 0));
+        say(ctx, "helped ", (uint32_t)helped, 0);
+    }
+    return 0;
+}
+"#
+
+// Keeps each record of a world in a file of its own.
+const SHELF: str = #"
+#include "calcite_v1.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+CALCITE_V1_EXPORT uint32_t calcite_v1_plugin_abi(void) { return CALCITE_V1_ABI_VERSION; }
+
+CALCITE_V1_EXPORT int32_t calcite_v1_on_load(uint64_t ctx) {
+    uint64_t claim;
+    return calcite_v1_storage_claim(ctx, (const uint8_t *)"shelf:store", 11, 1, &claim);
+}
+
+static int32_t number(const uint8_t *p) { int32_t n; memcpy(&n, p, 4); return n; }
+
+CALCITE_V1_EXPORT int32_t calcite_v1_on_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t len) {
+    (void)target;
+    uint64_t store;
+    uint8_t *in = malloc(len), out[21 + 4096] = {0};
+    char name[64];
+    int32_t code = -1;
+    if (kind != CALCITE_V1_CALL_KIND_PROVIDER || !in || calcite_v1_invocation_input(ctx, in, len) != (int32_t)len || calcite_v1_storage_current_handle(ctx, &store)) goto done;
+    uint32_t n = 1, op = (uint32_t)number(in + 4);
+    if (op == 5) { memcpy(out + 1, in + 8, 8); n = 9; }
+    if (op == 6) n = 129;
+    if (op == 7) n = 5;
+    if (op == 2 || op == 3) {
+        int l = snprintf(name, sizeof name, "%d.%d.%d", in[8], number(in + 9), number(in + 13));
+        const uint8_t *file = (const uint8_t *)name;
+        if (op == 2) {
+            uint64_t size;
+            int32_t found = calcite_v1_storage_file_size(ctx, store, file, (size_t)l, &size);
+            if (found == CALCITE_V1_STATUS_NOT_FOUND) out[0] = 1;
+            else if (found || size > sizeof out - 1 || calcite_v1_storage_file_read_at(ctx, store, file, (size_t)l, 0, (uint32_t)size, out + 1, size) != (int32_t)size) goto done;
+            else n = 1 + (uint32_t)size;
+        } else {
+            const uint8_t *next = in + (in[25] ? 42 : 26);
+            if (calcite_v1_storage_file_write_at(ctx, store, file, (size_t)l, 0, next, (size_t)(in + len - next)) < 0) goto done;
+            memcpy(out + 1, next, 16);
+            n = 17;
+        }
+    }
+    code = calcite_v1_invocation_output(ctx, out, n);
+done:
+    free(in);
+    return code;
+}
+"#
+
+// The machine's C compiler, which such a plugin is built with. On Windows it's the one that comes with
+// Calx, or none.
+fn compiler() -> String? {
+    if os() != "windows" { return some(String("cc")) }
+    let calx = test_calx() else return none
+    let home = parent_dir(parent_dir(calx) ?? String(".")) ?? String(".")
+    let clang = join(home, "toolchain/bin/clang.exe")
+    return if exists(clang) { some(clang) } else { none }
+}
+
+// Builds the plugin `id` from `code` into `dir`'s `plugins` folder.
+fn build(cc: String, dir: String, id: str, code: str, version: str, api: str, asks: str) {
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let source = join(dir.copy(), "{id}.c")
+    write_text(source.copy(), code)!
+    write_text(join(plugins.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"{version}\"\napi_version = \"{api}\"\ncapabilities = [{asks}]\n")!
+    write_text(join(plugins.copy(), "capabilities.toml"), "[plugins.{id}]\ngrant = [{asks}]\n")!
+    let sdk = join(current_dir()!, "plugins/sdk")
+    var args: List<String> = ["-shared", "-O1"]
+    // Calx's own target there, whose headers and linker come with it.
+    if os() == "windows" { args.push("--target={arch()}-w64-windows-gnu") } else { args.push("-fPIC") }
+    args.extend(["-I{sdk}/include", source, "{sdk}/native/calcite_v1_native.c", "-o", join(plugins, "{id}.{native_ext()}")])
+    let built = Command.new(cc.copy()).args(args).output()!
+    assert(built.status.success(), "{built.text()}{built.error_text()}")
+}
+
+fn started(dir: String, fresh: bool) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ["ledger"] }
+    // A call that never ends is stopped after this.
+    settings.budgets.tick_ms = 400
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.load_order == [String("ledger")])
+    var rig = plugin_server(host, dir, fresh, saving: true)
+    rig.server.server_started()
+    return rig
+}
+
+// Ticks `n` times and adds what the plugin logged and its faults.
+fn hear(rig: mut Rig, n: i32, logged: mut List<String>, faults: mut List<String>) {
+    for _ in 0..n {
+        rig.tick()
+        let d = mut rig.server.driver.value else panic("no plugins")
+        for notice in d.host.take_notices() {
+            match notice {
+                Notice.Log(_, _, line) => logged.push(line.copy()),
+                Notice.Faulted(f) => faults.push(f.message.copy()),
+                Notice.NotReloaded(_, _, problem) => panic(why(problem, Locale.En)),
+                _ => {},
+            }
+        }
+    }
+}
+
+// Ticks until the version `version` of the plugin has had its 34 ticks, and checks what it said: the
+// records it found of its two sets, and what's there after it wrote one of them.
+fn plays(rig: mut Rig, version: str, live: bool, found: str, then: str) {
+    var logged = List<String>()
+    var faults = List<String>()
+    let began = unsafe { Instant.now() }
+    while "{rig.server.driver.value!.host.plugins[0].manifest.version}" != version {
+        assert(unsafe { Instant.now() }.secs_since(began) < 60.0, "the plugin was never reloaded")
+        hear(mut rig, 1, mut logged, mut faults)
+        rig.wait_step()
+    }
+    hear(mut rig, 40, mut logged, mut faults)
+    // What a call wrote before it failed or was stopped is dropped, as any plugin's is.
+    let want: List<String> = ["at the start {found}", "records {then}", "tasks 20 and 0", "live {if live { 1 } else { 0 }} and 0", "after a failed call 0 and 20", "after a stopped call 0 and 20", "helped 1 and 0"]
+    assert(logged == want, "logged {logged}, faults {faults}")
+    // A plugin with a live instance has 5 seconds for each call, whatever the budget.
+    let ms = if live { 5000 } else { 400 }
+    assert(faults.len() == 2 and faults[0].contains("-7") and faults[1].contains("ran past its {ms} ms budget"), "{faults}")
+}
+
+fn capabilities(live: bool) -> str {
+    return if live { "\"events\", \"persistence\", \"live\"" } else { "\"events\", \"persistence\"" }
+}
+
+// The server's first run: it writes both sets, the second after a reload, and stops.
+fn first_run(cc: String, dir: String, live: bool) {
+    var rig = started(dir, true)
+    plays(mut rig, "1.0.0", live, "0 and 0", "20 and 0")
+    // Windows lets a library that's in use be renamed, but not written over.
+    let library = join(dir.copy(), "plugins/ledger.{native_ext()}")
+    rename(library.copy(), "{library}.old")!
+    build(cc, dir, "ledger", LEDGER, "1.1.0", "1.22", capabilities(live))
+    let reply = answer(mut rig, String("plugin reload ledger"))
+    assert(reply.contains("ready to reload"), reply)
+    plays(mut rig, "1.1.0", live, "20 and 0", "20 and 20")
+    stopped(mut rig)
+}
+
+// The next run finds every record as it starts.
+fn second_run(dir: String) {
+    var rig = started(dir, false)
+    var logged = List<String>()
+    var faults = List<String>()
+    hear(mut rig, 5, mut logged, mut faults)
+    assert(logged == ["at the start 20 and 20"] and faults.is_empty(), "logged {logged}, faults {faults}")
+    stopped(mut rig)
+}
+
+struct NoJournal {}
+
+impl JournalReplay for NoJournal {
+    fn snapshot(self, id: StoreId) -> List<JournalWrite> ! String { return List<JournalWrite>() }
+    fn takes_mutations(self) -> bool { return true }
+    fn sync_mutation(mut self, id: StoreId, kind: RecordKind, pos: ChunkPos, nbt: List<u8>?, revision: ProviderRevision) -> JournalWrite ! String {
+        return JournalWrite { id: id.copy(), kind: kind, pos: pos, nbt: nbt.copy(), revision: JournalRevision { tick: 0, saver: false, prefix: String(), file: 0, batch: 0, index: 0 }, provider: some(revision) }
+    }
+}
+
+fn record(pos: ChunkPos) -> List<u8> {
+    var out: List<u8> = [10, 0, 0, 7, 0, 1, 98, 0, 0, 4, 0]
+    for i in 0..1024 { out.push(u8.wrap(pos.x * 7 + pos.z * 3 + i)) }
+    out.push(0)
+    return out
+}
+
+// Forty records of each kind, written and read back, then read by a store opened again.
+fn stores(dir: String) {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["shelf"] }
+    settings.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
+    var host = PluginHost.before_packs(settings)
+    let made = match host.pinned_storage_factory("shelf", 1) {
+        ok(factory) => factory,
+        err(problem) => panic("{problem}: {host.take_notices()}"),
+    }
+    let factory = made.in_dimension(join(dir.copy(), "world"), "minecraft:overworld")!
+    let id = StoreId { world: WorldId.mint().to_string(), dimension: "minecraft:overworld" }
+    for round in 0..2 {
+        var owners = StoreOwners.new()
+        var opened = owners.open_recoverable(id.copy(), factory.copy(), NoJournal {})!
+        var lines = List<Entry>()
+        assert(opened.open_provider(mut lines) == none, "the C plugin's store didn't open: {lines}")
+        for kind in kinds() {
+            var store = opened.take(kind)!
+            for i in 0..40 {
+                let pos = ChunkPos { x: i, z: -i }
+                if round == 0 { assert(store.write_owned([(pos, some(encode(record(pos), Compression.Stored)))], 0, mut lines).all_written(), "{lines}") }
+                let ChunkRead.Stored(stored) = store.read_chunk(pos, mut lines) else panic("{kind.folder()} {i} is gone in round {round}: {lines}")
+                assert(unpack(pos, stored, mut lines)! == some(record(pos)))
+            }
+            assert(store.sync() == none and store.close() == none)
+        }
+    }
+    host.shutdown()
+}
+
+pub fn main() {
+    let cc = compiler() else {
+        println("skipped: there's no C compiler to build the plugin with")
+        println("ok")
+        return
+    }
+    // Each run is a process of its own, as a server's is, and as Windows keeps a plugin's library open
+    // until its process ends.
+    if let dir = variable("CALCITE_FOREIGN_FIRST") { first_run(cc, dir, false); return }
+    if let dir = variable("CALCITE_FOREIGN_LIVE") { first_run(cc, dir, true); return }
+    if let dir = variable("CALCITE_FOREIGN_SECOND") { second_run(dir); return }
+    if let dir = variable("CALCITE_FOREIGN_STORE") { stores(dir); return }
+    for (key, live) in [("CALCITE_FOREIGN_FIRST", false), ("CALCITE_FOREIGN_LIVE", true)] {
+        let ledger = temp_dir()!
+        build(cc, ledger, "ledger", LEDGER, "1.0.0", "1.22", capabilities(live))
+        run_child(NAME, key, ledger.copy(), keep: true)
+        run_child(NAME, "CALCITE_FOREIGN_SECOND", ledger)
+    }
+    let shelf = temp_dir()!
+    build(cc, shelf, "shelf", SHELF, "1.0.0", "1.7", "\"providers\", \"dynamic_worlds\"")
+    run_child(NAME, "CALCITE_FOREIGN_STORE", shelf)
+    println("ok")
+}
