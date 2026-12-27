@@ -628,7 +628,7 @@ int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, in
 
 ## connection_resend_light
 
-将转译客户端已有区块中部分区段的光照再发送一次，用于以其他方块代替其不认识的方块来显示的客户端。客户端会根据所显示的方块自行计算发生变化的方块周围的光照，因此显示为不发光方块的灯会一直是暗的。调用成功后，一旦光照引擎处理完调用之前的所有变化，多数情况下在下一刻，客户端就会收到一个 `light_update`，其中包含这些区段的天空光照和方块光照。它像其他包一样作为帧到达插件。在此之前对同一区块的多次调用会合并为一次发送，包含所请求的最低区段到最高区段之间的所有区段。对于客户端没有的区块，或在任一轴上距玩家超过 33 的区块，不会发送任何内容。`highest_section` 低于 `lowest_section` 时返回 `bad_argument`，在 `PRIORITY_OBSERVE` 中或本插件未用 `connection_translate` 接管该连接时返回 `denied`，在 play 之外以及 `closed`、`accepted` 和身份验证提供者调用中返回 `wrong_phase`，其他连接返回 `stale_handle`。
+将转译客户端已有区块中部分区段的光照再发送一次，用于以其他方块代替其不认识的方块来显示的客户端。客户端会根据所显示的方块自行计算发生变化的方块周围的光照，因此显示为不发光方块的灯会一直是暗的。调用成功后，一旦光照引擎处理完调用之前的所有变化，多数情况下在下一刻，客户端就会收到一个 `light_update`，其中包含这些区段的天空光照和方块光照。它像其他包一样作为帧到达插件。在此之前对同一区块的多次调用会合并为一次发送，包含所请求的最低区段到最高区段之间的所有区段。已有 1,024 个区块的光照在等待时，再请求一个会像 `connection_resend` 那样发送客户端拥有的所有区块。对于客户端没有的区块，或在任一轴上距玩家超过 33 的区块，不会发送任何内容。对于世界之外的区块或 `highest_section` 低于 `lowest_section` 时返回 `bad_argument`，在 `PRIORITY_OBSERVE` 中或本插件未用 `connection_translate` 接管该连接时返回 `denied`，在 play 之外以及 `closed`、`accepted` 和身份验证提供者调用中返回 `wrong_phase`，其他连接返回 `stale_handle`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
