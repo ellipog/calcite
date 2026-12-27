@@ -114,7 +114,7 @@ import world.change_log.{CHANGE_BLOCK, CHANGE_ENTITY_PUT, CHANGE_ITEM_GONE, Chan
 import world.edits.{Edits}
 import world.guards.{Doer, GuardBox, GuardSet, Guards}
 import world.world_causes.{ACT_BUILD, CAUSE_COMMAND, CAUSE_DECAY, CAUSE_DISPENSER, CAUSE_FALLING, CAUSE_FLUID_FORM, CAUSE_FREEZE, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LAVA_FLOW, CAUSE_LIGHTNING, CAUSE_MELT, CAUSE_MOB, CAUSE_OTHER, CAUSE_PISTON, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_PORTAL, CAUSE_SOIL, CAUSE_SPREAD, CAUSE_WATER_FLOW, CAUSE_WEATHERING, cause_bit, refused_on_write}
-import world.chunk.{AIR_STATE, BlockStates, Chunk, HEIGHTMAP_KINDS, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR_WG, TickBits, WORLD_SURFACE, WORLD_SURFACE_WG}
+import world.chunk.{AIR_STATE, BlockStates, Chunk, HEIGHTMAP_KINDS, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR_WG, StripHit, TickBits, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, PathCalls, ReadStamp, Rings, TravelCalls, facing_steps, lid_grown}
 import world.living_view.{LivingView}
 import world.distance.{DistanceManager, MAX_CHUNK_COORDINATE, Nearby, Ticking}
@@ -33043,6 +33043,20 @@ impl Level {
             _ = self.asked_chunks.wait(k, level)
         }
     }
+
+    // Only the block data of a full chunk. The caller handles the order of the tickets.
+    fn fluid_in_chunk(self, k: i64, x0: i32, x1: i32, y: i32, z0: i32, z1: i32, flags: List<u8>, mask: u8) -> StripHit? {
+        if not self.full_k(k) { return none }
+        if let idx = self.columns.live_idx.get(k) {
+            return some(self.columns.live_chunks[idx].fluid_in_strip(x0 & 15, x1 & 15, y, z0 & 15, z1 & 15, flags, mask))
+        }
+        if let slot = self.columns.slots.find(k) {
+            if let Body.Saved(saved) = slot {
+                return some(saved.chunk.value.fluid_in_strip(x0 & 15, x1 & 15, y, z0 & 15, z1 & 15, flags, mask))
+            }
+        }
+        return none
+    }
 }
 
 // Collisions see the full chunks, as `getChunkForCollisions` gives them.
@@ -33063,6 +33077,26 @@ impl SpawnLevel for Level {
 
     fn spawn_state(self, x: i32, y: i32, z: i32) -> u32 {
         return self.collision_state(x, y, z) ?? AIR_STATE
+    }
+
+    fn spawn_fluid_in_strip(self, x0: i32, x1: i32, y: i32, z0: i32, z1: i32, flags: List<u8>, mask: u8) -> bool? {
+        if y & 15 == 15 or self.region != none or self.post_center != none or self.terrain != none { return none }
+        let a = pack_chunk(x0 >> 4, z0 >> 4)
+        let end = (z0 | 15).min(z1)
+        let left = self.fluid_in_chunk(a, x0, x1, y, z0, end, flags, mask) else return none
+        if end == z1 or left == StripHit.FirstRow {
+            self.read_block_chunk_k(a, x0, y, z0)
+            return some(left != StripHit.Miss)
+        }
+        let b = pack_chunk(x0 >> 4, z1 >> 4)
+        let right = self.fluid_in_chunk(b, x0, x1, y, end + 1, z1, flags, mask) else return none
+
+        // The first row visits A then B. A hit doesn't move its cache slot, so a miss on B
+        // can still evict A. After the next read of A both are held and the rest all hit.
+        self.read_block_chunk_k(a, x0, y, z0)
+        self.read_block_chunk_k(b, x0, y, end + 1)
+        if right != StripHit.FirstRow { self.read_block_chunk_k(a, x0, y + 1, z0) }
+        return some(left != StripHit.Miss or right != StripHit.Miss)
     }
 
     fn is_flat_around_chunk(self, x: i32, z: i32) -> bool {
