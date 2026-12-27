@@ -1,11 +1,11 @@
 ---
-title: Spela med vänner
-description: Låt andra ansluta till din server från samma nätverk eller över internet, och vad du kontrollerar när de inte kommer in.
+title: Minecraft-server för vänner
+description: Kör en Minecraft-server på din egen dator och låt vänner ansluta, på samma wifi eller över internet med öppnad port, och se vad du kontrollerar när de inte kommer in.
 ---
 
-# Spela med vänner
+# Minecraft-server för vänner
 
-En server på din egen dator når du från samma dator på `localhost`. Andra behöver dess adress och en väg genom brandväggen och routern. Alla behöver Minecraft: Java Edition i den version som servern visar när den startar. Har din server en annan `server-port` än 25565 använder du den i stegen här och skriver den efter adressen, som i `192.168.1.20:25570`.
+Du kan köra en Minecraft-server på din egen dator och spela på den med vänner. [Kom igång](start.md) visar hur du installerar den. En server på din egen dator når du från samma dator på `localhost`. Andra behöver dess adress och en väg genom brandväggen och routern. Alla behöver Minecraft: Java Edition i den version som servern visar när den startar. Har din server en annan `server-port` än 25565 använder du den i stegen här och skriver den efter adressen, som i `192.168.1.20:25570`.
 
 ## På samma nätverk {#on-the-same-network}
 

@@ -52,7 +52,7 @@ Det ritar allt som är sparat av Övervärlden, uppifrån med norr överst. Det 
 ./calcite --render-generator my_generator --seed 5 --area -512,-512,511,511
 ```
 
-Pluginen kopieras innan den laddas, så ingenting i dess mapp ändras. En plugin utan WebAssembly byggs från sin källkod. Då behövs Calx, och SDK:n där pluginens `calx.toml` säger, bredvid dess mapp eller i `plugins/sdk`. Pluginens kod körs sedan på din dator utan sandlåda, så ange bara en du litar på. Precis som på en server kan ett färdigbyggt native bibliotek inte generera terräng: se [Världsgenerering](../plugins/worldgen.md#when-it-runs).
+Pluginen kopieras innan den laddas, så ingenting i dess mapp ändras. En plugin utan WebAssembly byggs från sin källkod. Då behövs Calx, och SDK:n där pluginens `calx.toml` säger, bredvid dess mapp eller i `plugins/sdk`. Pluginens kod körs sedan på din dator utan sandlåda, så ange bara en du litar på. Detsamma gäller en `.calcite`-fil med ett native bibliotek och utan WebAssembly, som kör det biblioteket.
 
 Chunkarna görs som `/pregen` gör dem, i en tillfällig mapp som tas bort efteråt. Spelets data kommer från `cache` i mappen du står i, där en server lägger dem. Om de inte finns där betyder `eula=true` i `eula.txt` att du godkänner [Minecrafts EULA](https://aka.ms/MinecraftEULA), och då laddas de ner.
 

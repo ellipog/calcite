@@ -89,6 +89,9 @@ A direção em que a seleção de blocos será espelhada antes da rotação.
 | `none` | 0 | Não espelha a seleção. |
 | `left_right` | 1 | Inverte o eixo Z, trocando norte e sul. |
 | `front_back` | 2 | Inverte o eixo X, trocando leste e oeste. |
+| `upside_down` | 4 | Inverte o eixo Y, virando cada bloco que pode ficar de cabeça para baixo. |
+| `upside_down_left_right` | 5 | Inverte Y e Z, como `upside_down` e `left_right` juntos. |
+| `upside_down_front_back` | 6 | Inverte Y e X, como `upside_down` e `front_back` juntos. |
 
 ### BlockRotation
 
@@ -262,6 +265,7 @@ A partir do que `resource_pack_publish` cria o pacote.
 | `folder` | 1 | Uma pasta em `plugins/<id>/files/`, que o Calcite compacta. Nomes que começam com ponto ficam de fora. |
 | `zip` | 2 | Os bytes de um zip pronto, servidos exatamente como estão. |
 | `entries` | 3 | Arquivos que o Calcite compacta: um composto NBT sem nome de cada caminho no pacote, como `assets/minecraft/lang/en_us.json`, para seus bytes em um array de bytes. |
+| `bundle` | 4 | Um zip pronto na pasta `assets/` do próprio plugin, servido exatamente como está: no arquivo `.calcite` dele ou na pasta de um plugin que o servidor compila. Um servidor anterior à 1.35 responde `bad_argument`. |
 
 ### SocketKind
 
@@ -613,16 +617,16 @@ Por que uma entidade foi gerada.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `natural` | 0 | Geração natural. |
+| `natural` | 0 | Geração natural, incluindo patrulhas, phantoms, cercos, gatos e vendedores ambulantes. |
 | `spawner` | 1 | Um gerador ou gerador de desafio. |
 | `spawn_egg` | 2 | Um ovo gerador. |
-| `breeding` | 3 | Reprodução. |
+| `breeding` | 3 | Reprodução, eclosão, ou um shulker ou allay que cria outro. |
 | `command` | 4 | Um comando. |
 | `plugin` | 5 | Um plugin. |
-| `chunk_generation` | 6 | Geração de chunks. |
-| `structure` | 7 | Uma estrutura. |
+| `chunk_generation` | 6 | Geração de chunks, incluindo as estruturas neles. |
+| `structure` | 7 | Uma estrutura colocada no mundo, por exemplo com `/place`. |
 | `conversion` | 8 | A conversão de outra entidade, como ao curar um aldeão zumbi. |
-| `other` | 9 | Qualquer outro caso. |
+| `other` | 9 | Qualquer outro caso, como um item solto, um projétil, um bloco que cai, um golem construído ou uma invasão. |
 
 ### WorldgenStage
 

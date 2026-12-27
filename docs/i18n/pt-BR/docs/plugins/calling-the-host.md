@@ -77,7 +77,7 @@ Os registros são nomeados por constantes `REGISTRY_*`. Um handle de `id_resolve
 | --- | --- | --- |
 | `id_resolve` | Um handle para um ID com namespace, como `minecraft:stone`, em um registro. | `not_found` |
 | `id_name` | O ID com namespace de um handle. | `bad_handle` |
-| `id_in_tag` | Se uma entrada está em uma tag, conforme os data packs a definem no momento. | `unsupported`, exceto para um bloco em uma chamada do [provedor `"feature"`](worldgen.md#feature-types). |
+| `id_in_tag` | Se uma entrada está em uma tag, conforme os data packs a definem no momento. Um [callback de `"feature"`](worldgen.md#feature-types) consulta apenas blocos no instantâneo do registro do local de colocação. Uma tag ausente retorna `0`. | `bad_handle` para uma entrada inválida e `wrong_phase` durante o carregamento. No callback, `unsupported` para entradas que não sejam blocos. Fora dele, `unsupported` para `loot_table` e `dimension`, `bad_argument` para um ID de tag inválido e `not_found` para uma tag desconhecida. |
 | `block_state_resolve` | O ID de runtime de um estado de bloco escrito como nos comandos, como `minecraft:oak_stairs[facing=east]`. As propriedades omitidas ficam com o valor padrão. | `not_found` para um bloco que não existe. `bad_argument` para um texto que não pode ser lido. `wrong_phase` durante o carregamento para um bloco personalizado cujos estados ainda não foram dados. |
 | `block_state_name` | Um estado de bloco escrito com todas as propriedades, como `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` depois do último estado. |
 | `text_parse` | Um componente de texto, em NBT, a partir de marcação como `<green>Hi <bold>{name}`. `kit.Text.parse` a envolve. | `unsupported` nas threads de trabalho de worldgen. |
@@ -115,7 +115,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 }
 ```
 
-Uma chamada vê as próprias mudanças na hora: jogadores e entidades onde ela os moveu, blocos que colocou, entidades que criou ou removeu, e os itens, modos de jogo, habilidades, comida e experiência que definiu. Dano, cura, efeitos, dados de entidades de bloco e mapas de altura aparecem em chamadas posteriores. O host aplica as mudanças quando a chamada retorna, se ela teve sucesso, e move os jogadores no fim do tick, depois de carregar os chunks aonde eles chegam.
+Uma chamada vê as próprias mudanças na hora: jogadores e entidades onde ela os moveu, blocos que colocou, entidades que criou ou removeu, e os itens, modos de jogo, habilidades, comida e experiência que definiu. Dano, cura, efeitos, dados de entidades de bloco e mapas de altura aparecem em chamadas posteriores. Já em uma chamada `whole_world`, as consultas de altura contam os blocos colocados antes. O host aplica as mudanças quando a chamada retorna, se ela teve sucesso, e move os jogadores no fim do tick, depois de carregar os chunks aonde eles chegam.
 
 | Chamada | Retorna | Falha com |
 | --- | --- | --- |

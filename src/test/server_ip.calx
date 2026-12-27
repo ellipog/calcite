@@ -1,0 +1,173 @@
+module test.server_ip
+
+// `server-ip` as Java's `InetAddress.getByName` reads it (CAL-3351): an IPv6 address may be in
+// brackets, and nothing else may. `[::]`, `::` and an empty one take clients over IPv4 and IPv6, in
+// the server, RCON and the query, and text that's no address is said to be none.
+import java.properties.{Properties}
+import server.handoff.{listen_label, listen_why, same_listen_ip}
+import server.i18n.{Locale}
+import server.log.{Log}
+import server.properties.{ServerProperties, listen_address}
+import server.query.{Query, QueryInfo}
+import server.rcon.{Rcon}
+import std.net.{Address, Event, Ip, Net, NetError}
+
+fn check(got: String, want: String, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+// Whether the machine has IPv6, which a container may not.
+fn has_ipv6() -> bool {
+    let net = Net.new()!
+    let has = match net.listen("::1", 0) {
+        ok(_) => true,
+        err(_) => false,
+    }
+    net.free()
+    return has
+}
+
+// Whether a client reaches `port` at `host`.
+fn reaches(host: str, port: u16) -> bool {
+    let net = Net.new()!
+    var events = List<Event>()
+    var reached = false
+    var closed = false
+    if let ok(c) = net.connect(host, port) {
+        for _ in 0..50 {
+            net.poll(100, mut events)
+            for e in events {
+                match e {
+                    Event.Connected(to) => if to == c { reached = true },
+                    Event.Closed(from) => if from == c and not reached { closed = true },
+                    _ => {},
+                }
+            }
+            if reached or closed { break }
+        }
+    }
+    net.free()
+    return reached
+}
+
+fn listens(written: str, v4: bool, v6: bool) {
+    var p = Properties.new()
+    p.set("server-ip", String(written))
+    let props = ServerProperties.from(p)
+    check(props.server_ip.copy(), written, "server-ip as it's written")
+    let net = Net.new()!
+    // A port that's free at the other loopback address too, which another test may have in use.
+    var port: u16 = 0
+    for _ in 0..20 {
+        port = net.listen(props.listen_ip(), 0)!
+        let alone = (v4 or not reaches("127.0.0.1", port)) and (v6 or not reaches("::1", port))
+        if alone { break }
+        _ = net.stop_listening(port)
+    }
+    check("{reaches("127.0.0.1", port)}", "{v4}", "'{written}' over IPv4")
+    check("{reaches("::1", port)}", "{v6}", "'{written}' over IPv6")
+    net.free()
+}
+
+fn refused(written: str, want: str) {
+    let net = Net.new()!
+    let ip = listen_address(String(written))
+    match net.listen(ip.copy(), 0) {
+        ok(_) => panic("'{written}' was listened on"),
+        err(e) => check(listen_why(Locale.En, ip, e), want, "why not '{written}'"),
+    }
+    net.free()
+}
+
+fn info() -> QueryInfo {
+    return QueryInfo { server_name: String("A"), world_name: String("world"), max_players: 20, server_port: 25565, host_ip: String(), version: String("26.4"), plugins: false }
+}
+
+// RCON and the query with `[::]`, each over IPv4 and IPv6.
+fn others() {
+    let net = Net.new()!
+    var out = Log.console()
+    var threads = 0
+    var rcon: Rcon? = none
+    var rcon_port: u16 = 0
+    for port in 47900..47999 {
+        rcon = Rcon.start(String("[::]"), port, String("secret"), net.waker()!, mut threads, mut out)
+        rcon_port = u16.wrap(port)
+        if rcon != none { break }
+    }
+    let r = rcon.take() else panic("RCON never listened on [::]")
+    check("{reaches("127.0.0.1", rcon_port)}", "true", "RCON on [::] over IPv4")
+    check("{reaches("::1", rcon_port)}", "true", "RCON on [::] over IPv6")
+    r.stop()
+
+    var query: Query? = none
+    var query_port: u16 = 0
+    for port in 47900..47999 {
+        query = Query.start(String("[0::0]"), port, info(), net, mut threads, mut out)
+        query_port = u16.wrap(port)
+        if query != none { break }
+    }
+    var q = query.take() else panic("the query never listened on [::]")
+    for host in ["127.0.0.1", "::1"] {
+        let client = net.bind_udp(host, 0)!
+        let to = net_address(host, query_port)
+        client.send_to([0xFE, 0xFD, 9, 0, 0, 0, 1], to)!
+        var answered = false
+        var events = List<Event>()
+        for _ in 0..50 {
+            net.poll(100, mut events)
+            q.serve(1, List<String>())
+            if client.receive_from() != none {
+                answered = true
+                break
+            }
+        }
+        check("{answered}", "true", "the query on [::] from {host}")
+        client.close()
+    }
+    q.stop(mut out)
+}
+
+fn net_address(host: str, port: u16) -> Address {
+    return Address { ip: Ip.parse(host)!, port: port }
+}
+
+fn addresses() {
+    for (written, want) in [("", ""), ("::", "::"), ("[::]", "::"), ("[::1]", "::1"), ("[0:0:0:0:0:0:0:1]", "0:0:0:0:0:0:0:1"), ("[::1%lo]", "::1%lo"), ("[::ffff:127.0.0.1]", "::ffff:127.0.0.1"), ("127.0.0.1", "127.0.0.1"), ("localhost", "localhost"), ("[127.0.0.1]", "[127.0.0.1]"), ("[localhost]", "[localhost]"), ("[]", "[]"), ("[", "["), ("]", "]"), ("[::", "[::"), ("::]", "::]"), ("[[::]]", "[[::]]"), ("[::] ", "[::] "), ("[::]:25565", "[::]:25565"), ("[%lo]", "[%lo]")] {
+        check(listen_address(String(written)), want, "the address in '{written}'")
+    }
+    check("{same_listen_ip(listen_address(String("[::]")), String())}", "true", "[::] and an empty server-ip are the same at a hot restart")
+    check("{same_listen_ip(listen_address(String("[::1]")), String("::1"))}", "true", "[::1] and ::1 are the same at a hot restart")
+    check(listen_label(listen_address(String("[::1]")), 25565), "[::1]:25565", "the label of [::1]")
+    check(listen_label(String("[::"), 25565), "[:::25565", "the label of text that's no address")
+}
+
+fn reasons() {
+    let none_such = "server-ip isn't an IP address or a host name of this machine"
+    for written in ["not an address", "[127.0.0.1]", "[localhost]", "[::", "::]", "[]"] {
+        refused(written, none_such)
+    }
+    // 192.0.2.0/24 is for examples, so no machine has it.
+    refused("192.0.2.1", "server-ip isn't an address of this machine")
+    check(listen_why(Locale.En, String("::"), NetError.AddressInUse), "something else is listening there, such as another server", "a port that's taken")
+}
+
+fn clients() {
+    listens("127.0.0.1", true, false)
+    if has_ipv6() {
+        listens("", true, true)
+        listens("::", true, true)
+        listens("[::]", true, true)
+        listens("[::1]", false, true)
+        others()
+    }
+}
+
+pub fn main() {
+    addresses()
+    reasons()
+    clients()
+    println("ok")
+}

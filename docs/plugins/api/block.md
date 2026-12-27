@@ -274,7 +274,7 @@ Result: `u32`. The runtime block-state ID.
 
 ## blocks_transform
 
-Mirror a box of block states, then turn it. Positions and states follow vanilla structure placement. A plugin's blocks turn as their definitions say, or stay as they are. No blocks are read or written. The buffer carries no block entity data or entities. Returns `wrong_phase` without the region's live registry and `bad_argument` for an invalid box, buffer length, state ID, mirror or rotation.
+Mirror a box of block states, then turn it. Positions and states follow vanilla structure placement, which has no upside down. Turned over, a state swaps top and bottom, floor and ceiling, and up and down where the block has both, and others stay as they are. A plugin's blocks turn as their definitions say, or stay as they are. No blocks are read or written. The buffer carries no block entity data or entities. Returns `wrong_phase` without the region's live registry and `bad_argument` for an invalid box, buffer length, state ID, mirror or rotation.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -291,7 +291,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 | `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | The reflection to apply first. |
 | `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | The turn after reflection. |
 
-Result: `bytes`. The same layout for `blocks_write`, starting at the new minimum corner. A quarter turn swaps X and Z lengths. Y stays the same.
+Result: `bytes`. The same layout for `blocks_write`, starting at the new minimum corner. A quarter turn swaps X and Z lengths. The Y length stays the same.
 
 ## break_blocks_as_player
 
@@ -360,7 +360,7 @@ What a block state is like, vanilla's or a plugin's: its block, hardness, light,
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 427 | 1.27 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 435 | 1.39 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -378,7 +378,7 @@ The boxes that make up a block state's shape, with no entity in mind and before 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 428 | 1.27 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 436 | 1.39 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);

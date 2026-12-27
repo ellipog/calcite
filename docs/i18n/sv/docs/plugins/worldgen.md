@@ -38,7 +38,7 @@ Anspråket fungerar som under [Leverantörer](providers.md): det kräver behöri
 
 ## När den körs {#when-it-runs}
 
-Native leverantörer måste byggas från källkod av servern, med `compile-source-plugins=true` och id:t i `trusted-source-plugins`, inte `trusted-plugins`. Ett färdigbyggt native bibliotek kan inte generera terräng. En WASM-leverantör behöver ingen av inställningarna. Inspelningar behåller bekräftade terrängresultat; uppspelning läser de resultaten utan att anropa leverantören.
+Native bibliotek kan generera terräng, oavsett om du bygger dem själv eller låter servern göra det. Ett färdigbyggt behöver samma sak som alla andra färdigbyggda: med `require-trusted-plugins=true` ska id:t stå i `trusted-plugins`. Servern bygger ett från källkod med `compile-source-plugins=true` och id:t i `trusted-source-plugins`. En WASM-leverantör behöver ingen av de här inställningarna. På Calcite 1.0 och 1.1 kan ett färdigbyggt native bibliotek inte generera terräng. Inspelningar behåller bekräftade terrängresultat; uppspelning läser de resultaten utan att anropa leverantören.
 
 Utan featuren misslyckas `provider_claim` med `unsupported` och pluginen laddas inte. `@override` gör sitt anspråk medan pluginen laddas, oavsett om featuren finns eller inte, så en leverantör som ska vara valfri behöver en egen registrering. Ett sätt är en egen plugin för leverantören. Ett annat behåller en plugin: implementera `Part` för hand, låt dess `part_target` anropa den genererade leverantörens `part_target` bara när `has_feature(FEATURE_WORLDGEN)` är sant, och skicka vidare `part_call` till den.
 
@@ -46,11 +46,30 @@ En omslutning av `initial_mobs` kan behålla eller undertrycka vanillas spawning
 
 I stegmasken utgör ytregler och utgrävning ett steg, `surface_and_carvers`. Vanilla varvar dem, så de kan inte göras anspråk på separat. En omslutning som bara skickar vidare till vanilla måste lämna chunken oförändrad jämfört med vanilla.
 
+Superplatta världar och felsökningsvärldar kör också de här stegen. Där får en omslutning av `terrain` de platta lagren, eller luft i en felsökningsvärld, och vanillas `surface_and_carvers` ändrar ingenting.
+
 Spawnposition och strukturuppslag går bara att ersätta än så länge. En omslutningsmask som innehåller någon av de åtgärderna returnerar `bad_argument`.
 
 För `structure_starts` returnerar en ersättning en NBT-lista med strukturstarter i sparat format via `invocation_output`. En ogiltig start avvisar hela resultatet med en varning. Vanilla används bara om det uttryckligen begärs. Uppspelning använder den inspelade utdatan utan att anropa leverantören, och starter läses in oförändrade från den sparade världen.
 
-Anrop körs på flera arbetartrådar samtidigt, så leverantören får inte behålla tillstånd mellan dem. Allt som en chunk behöver kommer från steget, seeden och chunkens egna sektioner. Ett anrop som misslyckas eller kraschar räknas mot pluginens kraschgräns, och när den har inaktiverats genererar nästa anspråk eller vanilla senare chunkar.
+Anrop körs på flera arbetartrådar samtidigt, så leverantören får inte behålla tillstånd mellan dem. Allt som en chunk behöver kommer från steget, seeden och chunkens egna sektioner. Ett anrop som misslyckas eller kraschar räknas mot pluginens kraschgräns. Dess chunk varken skickas eller sparas, och servern ber om den igen. Det gäller även när en wrapper bortser från ett misslyckat anrop under sig.
+
+När pluginen har stängts av genereras inga nya chunkar i de dimensioner den genererar i förrän servern startas om med en plugin som fungerar. Varken nästa anspråk eller vanilla tar över, eftersom deras chunkar inte skulle passa resten av världen. Chunkar som redan är sparade laddas fortfarande.
+
+Världen sparar vilka plugins som genererar var och en av dess dimensioner, med version och ordning, i `data/calcite/generators.dat` i sin mapp. Servern sparar filen innan den sparar den första chunken och jämför den vid varje start. En plugin som är ny för världen läggs till. Om den skulle ersätta en som redan har genererat en del av världen fortsätter den gamla, oavsett prioritet. En värld där ingen plugin genererar har ingen sådan fil.
+
+Servern startar inte om nya chunkar kanske inte passar ihop med de sparade: när en plugin i filen saknas, genererar mindre än förut, körs i en annan ordning eller har en version som inte fortsätter från den som är sparad där, eller när `plugins/overrides.toml` väljer en annan. Det gäller även omslutningar. Om en plugin öppnar en sådan värld medan servern körs är det bara den världen som förblir stängd.
+
+För att fortsätta med de plugins som är installerade nu lägger du en tom fil med namnet `clear-generators` i världens mapp `data/calcite/` och startar servern. Den rensar listan för alla dimensioner, tar bort filen och behåller den gamla listan bredvid den nya. Det behöver du för att byta till en annan generator, för att ta bort en omslutning och för att starta med en skadad lista som du inte har någon kopia av.
+
+Om en ny version skapar samma chunkar från samma seed anger du i `plugin.toml` vilka versioner den fortsätter från:
+
+```toml
+[worldgen]
+continues = ">=1.4, <2"
+```
+
+Utan det startar inte världar som den gamla versionen genererade med den nya, och `/plugin update` och `/update --plugins` utelämnar den om någon värld i serverns mapp behöver den gamla. Att gå tillbaka till en äldre version räknas också som en ändring: efter `/plugin rollback` måste den äldre versionen ange den nyare, eller så måste listan rensas.
 
 [Kartor över världar och generatorer](../guide/maps.md) visar hur du ritar det en generator gör utan en server, och hur du kontrollerar att den gör samma chunkar varje gång.
 
@@ -86,7 +105,7 @@ Indata är operationens id, ursprungets X, Y och Z, världens lägsta Y och dess
 
 Anropen är `worldgen_random_next`, `worldgen_height`, `worldgen_blocks_read` och `worldgen_blocks_write`. De fungerar bara i de här anropen: i ett chunksteg misslyckas de med `wrong_phase`, och det gör också chunkstegets anrop här. Slumptalen är de som vanilla skulle ge featuren, så det som placeras efter den beror på hur många den drar. Dra lika många för samma indata. Flera chunkar placerar features samtidigt, var och en på sin egen tråd, så behåll inget tillstånd mellan anrop.
 
-Ett förbyggt native-bibliotek i `trusted-plugins` kan lägga till featuretyper, även om det inte kan generera terräng: det har funktionen `feature_types` men inte `worldgen`. Servern anropar det från flera trådar samtidigt, så dess kod måste vara redo för det. Om pluginen stängs av placerar nästa plugin med typen dess features, och utan en sådan placerar de ingenting.
+Ett förbyggt native-bibliotek kan också lägga till featuretyper. Servern anropar det från flera trådar samtidigt, så dess kod måste vara redo för det. När ett anrop misslyckas skapas inte dess chunk, precis som i ett chunksteg. Om en plugin med en featuretyp stängs av genereras inga nya chunkar i någon dimension, vare sig biomen där använder typen eller inte.
 
 En uppspelning av en inspelning anropar pluginen igen.
 

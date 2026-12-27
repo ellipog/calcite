@@ -7,6 +7,8 @@ description: Como encontrar jogadores, ler onde estão e enviar mensagens a eles
 
 Um plugin identifica um jogador por um handle `Player`. Os handlers recebem um do evento (`e.player("player")`), e `server_players`, `player_by_name` e `player_by_uuid` buscam jogadores. Um handle representa uma sessão: depois que o jogador sai, `player_online` responde que não e as outras chamadas falham com `stale_handle`.
 
+Um jogador na tela de morte continua online. É possível ler o inventário, a comida, a experiência e os progressos dele, mas as chamadas que os alteram ou usam a entidade do jogador falham com `stale_handle` até ele renascer. Versões mais antigas do Calcite também recusam as leituras.
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -42,7 +44,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 O plugin solicita as capacidades `events`, `player_admin` e `world_write` em `plugin.toml`, que são concedidas mediante solicitação.
 
-As alterações entram em uma fila e são aplicadas em ordem quando o handler retorna. Leituras posteriores na mesma chamada já veem a maioria delas, então `player_game_mode` retorna o novo modo logo depois de `player_set_game_mode`. As exceções, como experiência, prefixos e skins, estão indicadas abaixo.
+As alterações entram em uma fila e são aplicadas em ordem quando o handler retorna. Leituras posteriores na mesma chamada já veem a maioria delas, então `player_game_mode` retorna o novo modo logo depois de `player_set_game_mode`. As exceções, como experiência, prefixos, sufixos e skins, estão indicadas abaixo.
 
 ## Regiões {#regions}
 
@@ -92,7 +94,7 @@ O handle de um jogador offline que o servidor já viu antes só funciona com `pl
 | `player_show_experience(player, level, progress)` | Mostra outro nível e outra barra apenas no cliente do jogador, como uma contagem regressiva. A experiência dele não muda. Permanece até o próximo envio da experiência real. Mostre o que `player_experience` lê para restaurá-la. | `bad_argument` para um nível negativo ou um progresso fora de 0 a 1. |
 | `player_merchant_reset(player)` | Gera novas ofertas para o aldeão cujo menu de troca o jogador tem aberto, como o vanilla gera as primeiras ofertas de um aldeão pela profissão e pelo nível, e as mostra ao jogador com os preços. Aplicado quando a chamada retorna, se o menu ainda estiver aberto. Precisa de `world_write`. Quais aldeões podem ser reiniciados é decisão do plugin: leia `player_merchant` antes. | `not_found` quando não há menu de troca aberto. `bad_argument` para o de um vendedor ambulante. |
 | `player_set_abilities(player, abilities)` | Muda as habilidades e as envia ao cliente. Exige `player_admin`. | `bad_argument` para flags acima de 15, a flag voando sem a flag pode voar, ou uma velocidade fora do intervalo de 0 a 1. |
-| `player_kick(player, reason)` | Desconecta o jogador com um motivo. | `unsupported`. |
+| `player_kick(player, reason)` | Desconecta um jogador com um motivo, como o `/kick` faz. A desconexão é enfileirada: quando o manipulador ou callback que fez a chamada retorna, `player_kick` é disparado como no `/kick`, e um cancelamento mantém o jogador aqui. Quem chamou vê o resultado em seu próprio manipulador de `player_kick`. | `bad_argument` ou `bad_layout` se o motivo não for um componente de texto NBT. `denied` em um manipulador de `"player_kick"` ou `"player_transfer"`. `stale_handle` se o jogador estiver saindo. Requer `player_admin`. |
 | `player_transfer(player, server, port)` | Envia o jogador para outro servidor, como `/transfer` faz. O envio fica na fila: quando o handler ou callback que fez a chamada retorna, `"player_transfer"` dispara como para `/transfer`, e um cancelamento descarta o envio. Quem chamou vê o resultado no próprio handler de `"player_transfer"`. Precisa de `player_admin`. | `bad_argument` se `server` estiver vazio ou passar de 32767 bytes, ou se a porta não estiver entre 1 e 65535. `denied` dentro de um handler de `"player_transfer"`. `stale_handle` para um jogador que está saindo. |
 | `player_connection(player)` | A conexão do jogador, para [payloads personalizados e pacotes brutos](raw-packets.md). Nos handlers de `player_login` e `configuration_start`, também a do jogador do evento, que ainda não está online. | `stale_handle` para um jogador que não está online ou está saindo. |
 | `connection_player(connection)` | O inverso, na thread de rede: o jogador na conexão de que trata a chamada atual, como quem enviou um payload personalizado. | `wrong_phase` fora de uma chamada de rede, ou antes de a conexão estar em jogo. |
@@ -100,8 +102,6 @@ O handle de um jogador offline que o servidor já viu antes só funciona com `pl
 `calcite.experience` faz as contas. `spendable(xp)` dá os pontos que um jogador pode gastar, `to_reach(level)` os necessários para chegar a um nível, `needed(level)` os de um nível até o próximo e `from_points(points)` o `ExperienceStatus` que eles formam. `spend(ctx, player, points)` cobra os pontos só se o jogador puder pagar e diz se cobrou. Chame-a uma única vez por jogador em cada chamada, pois ela não vê alterações ainda pendentes. `drop_points(ctx, world, at, points)` solta orbes nesse valor.
 
 Um teleporte dispara `"player_teleport"` com sua `cause`: um comando, uma pérola do Ender, uma fruta do coro, um portal ou um plugin.
-
-Ainda não estão no host: `player_kick`. Ela retorna `unsupported`.
 
 ## Banimentos de jogadores {#player-bans}
 
@@ -156,10 +156,55 @@ Estas funcionam em uma região ou na instância global, com qualquer jogador onl
 | `player_set_prefix(player, prefix)` | Mostra marcação antes do nome do jogador no chat, na lista do Tab e em um rótulo acima da cabeça dele, até ser limpa com `""`. Não altera os times nem o chat assinado. Exige `virtual`. | `bad_argument` acima de 256 bytes. `stale_handle`. |
 | `player_set_prefix_layer(player, prefix)` | O mesmo para um prefixo temporário como `[AFK]`, separado do prefixo base. A camada mais recente vem antes das antigas e do prefixo base. Atualizar uma camada mantém a posição dela, e `""` limpa só a deste plugin. As camadas são removidas quando o jogador se desconecta ou o plugin é descarregado ou recarregado. Exige `virtual`. | `bad_argument` acima de 256 bytes. `stale_handle`. |
 | `player_prefix(player)` | O prefixo que os plugins dão ao jogador, incluindo as camadas, como um componente de texto NBT. Os times e as mudanças ainda na fila não aparecem nele. | `stale_handle`. |
+| `player_set_suffix(player, suffix)` | Mostra marcação depois do nome do jogador no chat e na lista de jogadores, após o que a equipe dele acrescenta. O rótulo acima da cabeça é uma linha própria sobre o nome, então ali ele vem depois do prefixo. Não muda equipes nem o chat assinado. O sufixo de um só plugin aparece por vez: o último a definir um substitui o de outro plugin, e `""` limpa só o deste plugin. Exige `virtual`. | `bad_argument` se passar de 256 bytes ou tiver um caractere de controle, como uma quebra de linha. `stale_handle`. |
+| `player_suffix(player)` | O sufixo que os plugins deram ao jogador, como componente de texto NBT. Não inclui equipes nem mudanças ainda na fila. | `stale_handle`. |
 | `player_set_op_level(player, level)` | Dá ao jogador um nível de operador de 0 a 4 até que seja limpo, ele se desconecte ou o plugin seja descarregado. `ops.json` não é alterado. Exige `session_op`. | `bad_argument` fora de 0 a 4. `stale_handle`. |
 | `player_clear_op_level(player)` | Remove o nível de operador do plugin, voltando ao nível salvo do jogador. Exige `session_op`. | `stale_handle`. |
 
 `session_op` é concedida quando o manifesto a pede, a menos que o operador a negue. Com `require-trusted-plugins=true`, ela precisa de um `grant` em `plugins/capabilities.toml`, mesmo para um plugin em `trusted-plugins`. Veja [capacidades](capabilities-and-budgets.md#capabilities).
+
+Um prefixo e um sufixo duram até serem limpos, o jogador sair ou o plugin ser desativado, e permanecem quando o plugin é recarregado. Um hot restart também acaba com eles, e `"player_join"` não dispara depois de um. Então defina os dois quando um jogador entrar, em `"hot_restart_adopt"` e sempre que o rank dele mudar. Definir o que já está lá não envia nada.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.attrs.{Access, on, permission, plugin}
+import calcite.kit.{Event, has_permission}
+
+@plugin(id: "badges", name: "Badges", version: "0.1.0", api: "1.26")
+pub struct Badges {
+    staff: Staff
+    member: Member
+    join: Join
+    back: Back
+}
+
+@permission("badges.staff", default: Access.Op)
+pub struct Staff {}
+
+@permission("badges.member", default: Access.Everyone)
+pub struct Member {}
+
+// `[Staff] Steve *` in chat and the tab list. Call it again when a rank changes.
+fn show(ctx: RegionCtx, player: Player) ! AbiError {
+    let staff = try has_permission(ctx, player, "badges.staff")
+    let member = try has_permission(ctx, player, "badges.member")
+    try ctx.player_set_prefix(player, if staff { "<red>[Staff]</red> " } else { "" })
+    try ctx.player_set_suffix(player, if member { " <gold>*</gold>" } else { "" })
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+
+// A hot restart brought them along without a join.
+@on("hot_restart_adopt")
+pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+```
 
 ## Títulos, alimento e livros {#titles-food-and-books}
 

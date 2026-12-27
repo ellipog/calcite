@@ -1,0 +1,155 @@
+/// Takes a connection out of a `Net`, its socket still open, for another `Net` of this program to
+/// `adopt`, or this one again later.
+///
+/// - **How.** The socket is duplicated and the `Net` closes its own of the two, which ends nothing
+///   for the other side. What the `Net` had queued and not sent goes along, and so must what it had
+///   read, which the caller takes first.
+/// - **What it's for.** The web pages' thread takes a client over from the game's `Net`, and takes a
+///   connection out of its own while there's no room for what comes on it, since a `Net` that's
+///   polled reads all of its connections. Unread bytes then wait in the system, which has the other
+///   side wait too.
+/// - **Linux.** epoll goes by the socket, not by the descriptor, so closing one of two would leave the
+///   `Net` woken by the other for good. So it's taken off the `Net`'s epoll first, which is the one
+///   that `/proc/self/fdinfo` says watches it. Where that can't be read, `clean` is false: moving a
+///   connection once does no harm then, but it isn't done over and over.
+/// - **Windows** has none of this: `moves` is false.
+module server.web_move
+
+import std.c.{CLibrary}
+import std.env.{os}
+import std.fs.{list, read_part}
+import std.net.{Conn, Net}
+
+const F_DUPFD_CLOEXEC: i32 = 1030
+const EPOLL_CTL_DEL: i32 = 2
+
+// How much the system may hold on its way to one client, in bytes, of which Linux makes twice as many.
+const SENDING: i32 = 262144
+
+/// For one `Net`.
+pub struct Mover {
+    lib: CLibrary? = none
+    linux: bool = false
+    // The descriptor of the `Net`'s epoll, once it's known.
+    epoll: i32 = -1
+    /// Whether the last connection taken left nothing behind in the `Net`.
+    pub clean: bool = true
+}
+
+/// A connection's socket, and what was still to go on it.
+pub struct Moved {
+    pub socket: i64
+    pub unsent: List<u8>
+}
+
+impl Mover {
+    pub fn new() -> Mover {
+        let system = os()
+        if system != "linux" and system != "macos" { return Mover {} }
+        let name = if system == "macos" { "libSystem.dylib" } else { "libc.so.6" }
+        return match unsafe { CLibrary.open(String(name)) } {
+            ok(l) => Mover { lib: some(l), linux: system == "linux" },
+            err(_) => Mover {},
+        }
+    }
+
+    /// Whether this system can.
+    pub fn moves(self) -> bool {
+        return self.lib != none
+    }
+
+    /// Has the system hold little on its way to the other side of `socket`, or of each connection it
+    /// accepts from now on where it's a listener. Left to itself Linux takes up to 4 MiB for one, and
+    /// macOS about 1, whether its client reads or not: too much, as a thousand may be connected, and
+    /// nothing here could tell who's behind. Windows has no more than it's given.
+    pub fn narrow(self, socket: i64) {
+        let l = self.lib else return
+        let size: List<i32> = [SENDING]
+        // SOL_SOCKET and SO_SNDBUF. Where it can't be, it's as it was.
+        let (level, name) = if self.linux { (1, 7) } else { (0xffff, 0x1001) }
+        unsafe {
+            let f = l.symbol(String("setsockopt")).to_fn<extern "C" fn(i32, i32, i32, *const i32, u32) -> i32>()
+            _ = f(i32.wrap(socket), level, name, size.as_ptr(), 4)
+        }
+    }
+
+    /// Takes `c`, whose bytes have all been read, out of `net`. None where it can't be, and then
+    /// it's as it was.
+    pub fn take(mut self, net: Net, c: Conn) -> Moved? {
+        let held = net.socket(c) else return none
+        let fd = i32.wrap(held)
+        let copy = if let l = self.lib { copy_of(l, fd, self.linux) } else { -1 }
+        if copy < 0 { return none }
+        let unsent = net.unsent(c)
+        if self.linux { self.unwatch(fd) }
+        net.close(c, 0)
+        return some(Moved { socket: i64(copy), unsent: unsent })
+    }
+
+    // Takes `fd` off the epoll that watches it, which is the same each time.
+    fn unwatch(mut self, fd: i32) {
+        self.clean = self.off(fd)
+        if not self.clean {
+            self.epoll = watcher(fd) ?? -1
+            self.clean = self.off(fd)
+        }
+    }
+
+    fn off(self, fd: i32) -> bool {
+        let l = self.lib else return false
+        return self.epoll >= 0 and take_off(l, self.epoll, fd)
+    }
+}
+
+// Another descriptor of the socket `fd`, which no program this one starts gets: none does on macOS,
+// and on Linux it's made so at once.
+fn copy_of(l: CLibrary, fd: i32, linux: bool) -> i32 {
+    return unsafe {
+        if linux {
+            let f = l.symbol(String("fcntl")).to_fn<extern "C" fn(i32, i32, i32) -> i32>()
+            f(fd, F_DUPFD_CLOEXEC, 3)
+        } else {
+            let f = l.symbol(String("dup")).to_fn<extern "C" fn(i32) -> i32>()
+            f(fd)
+        }
+    }
+}
+
+fn take_off(l: CLibrary, epoll: i32, fd: i32) -> bool {
+    return unsafe {
+        let f = l.symbol(String("epoll_ctl")).to_fn<extern "C" fn(i32, i32, i32, usize) -> i32>()
+        f(epoll, EPOLL_CTL_DEL, fd, 0) == 0
+    }
+}
+
+// The epoll of this program's that watches `fd`: its file under `fdinfo` has a line `tfd: FD ...`.
+fn watcher(fd: i32) -> i32? {
+    let names = match list("/proc/self/fdinfo") {
+        ok(n) => n,
+        err(_) => return none,
+    }
+    for name in names {
+        let n = i32.parse(name) else continue
+        let bytes = match read_part("/proc/self/fdinfo/{name}", 0, 1048576) {
+            ok(b) => b,
+            err(_) => continue,
+        }
+        if watches(String.from_utf8(bytes) ?? String(), fd) { return some(n) }
+    }
+    return none
+}
+
+fn watches(info: String, fd: i32) -> bool {
+    for l in info.lines() {
+        if not l.starts_with("tfd:") { continue }
+        let words = l[4..].split_whitespace()
+        if not words.is_empty() and words[0] == "{fd}" { return true }
+    }
+    return false
+}
+
+@test
+fn an_epolls_file_says_what_it_watches() {
+    let info = "pos:\t0\nflags:\t02000002\nmnt_id:\t15\nino:\t1057\ntfd:       10 events: 80002019 data: ffffffff00000000  pos:0 ino:7a sdev:8\ntfd:        1 events:       19 data:                1\n"
+    assert(watches(info, 10) and watches(info, 1) and not watches(info, 0) and not watches(info, 100))
+}

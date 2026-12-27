@@ -26,6 +26,8 @@ velocity-secret=the text of forwarding.secret
 
 玩家无法通过代理下载插件的资源包。如果你的插件带有资源包，请将 `plugin-resource-pack-url` 设为玩家能够访问的地址。请参阅[插件资源包](configuration.md#plugin-resource-packs)。
 
+插件的网页也是如此。请将 `plugin-web-url` 设为浏览器能够访问的地址。请参阅[插件网页](configuration.md#plugin-web-pages)。
+
 ## 工作方式 {#what-it-does}
 
 - 玩家发起登录握手后，Calcite 会通过 `velocity:player_info`（版本 4）向代理请求玩家信息，并使用共享密钥验证其签名。

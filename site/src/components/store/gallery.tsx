@@ -12,7 +12,7 @@ import { Icon } from './icons';
 import { SharpImage } from './sharp-image';
 import { StoreImage } from './store-image';
 
-const motion = (): ScrollBehavior => (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth');
+export const motion = (): ScrollBehavior => (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth');
 
 /** The element dialogs mount in, so the store's styles reach them. */
 export const layer = () => document.querySelector<HTMLElement>('.store') ?? document.body;

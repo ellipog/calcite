@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { LocaleProvider } from '@/components/locale-provider';
 import { getClientDict } from '@/lib/i18n/client';
-import type { Locale } from '@/lib/i18n/config';
+import { LOCALES, type Locale } from '@/lib/i18n/config';
 import { profileText } from '@/lib/i18n/profile';
 import { profileCharts, profilePhases } from '@/lib/i18n/profile-charts';
 import { poolLabel, runText, waitLabel } from '@/lib/i18n/profile-run';
@@ -11,7 +11,7 @@ import { stepLabel, stepText } from '@/lib/i18n/profile-steps';
 import { analyzeProfile, diffProfiles, makeSampleProfile, parseUploadedFile, tickCause, type CalciteProfile } from '@/lib/profile-types';
 import { ChunkHeatmap } from './chunk-heatmap';
 import { FlamegraphView } from './flamegraph';
-import { Compare, EntitiesPanel, Findings, Overview, ProfileHeader, SpikesPanel, StepsPanel, SystemPanel } from './panels';
+import { Compare, EntitiesPanel, Findings, Landing, Overview, ProfileHeader, SpikesPanel, StepsPanel, SystemPanel } from './panels';
 import { phaseFills } from './parts';
 import { TickTimeline } from './tick-timeline';
 
@@ -33,7 +33,16 @@ test('a Bokmål sample profile shows localized measurements, findings and contro
 	assert.doesNotMatch(html, /Slowest tick|tick work|tick budget|Block entities|Worldgen workers|\{\w+\}/);
 });
 
-const LOCALES = ['en', 'zh', 'ja', 'es', 'pt', 'nb', 'sv'] as const;
+test('the Bokmål landing page explains profile sharing and preserves copyable commands', () => {
+	const html = renderToStaticMarkup(
+		<LocaleProvider locale="nb" dict={getClientDict('nb')}>
+			<Landing onFile={() => {}} onSample={() => {}} />
+		</LocaleProvider>,
+	);
+	for (const text of ['Dra en profil hit', 'Åpne eksempelprofil', 'Profilen slettes når du lukker fanen.', 'gyldig i 24 timer', 'nylige lag spikes', '/profile stop --share', '/profile spikes']) {
+		assert.ok(html.includes(text), text);
+	}
+});
 
 test('invalid profile files return a localized error', async () => {
 	const file = new File(['{'], 'invalid.json');
@@ -231,6 +240,9 @@ test('the system panel shows what the server ran with, in every language', () =>
 				<SystemPanel profile={p} />
 			</LocaleProvider>,
 		);
+		if (locale === 'nb') {
+			for (const label of ['Datapacks', 'Gamerules', 'Gamerule', 'Maks. antall tråder']) assert.ok(html.includes(`>${label}<`), label);
+		}
 		const packs = `vanilla, trade_rebalance, ${text.otherPacks.replace('{count}', '2')}`;
 		for (const shown of [text.build, `${text.release} · `, text.localChanges.replace('{branch}', 'my-branch'), '0.1.0 (fedcba9)', 'AMD EPYC 7763', `>${text.yes}<`, packs, text.threads, poolLabel(locale, 'generators'), text.perDimension.replace('{count}', '7'), 'made_later', 'max-tick-time', 'lz4', '>true<', text.rules, 'random_tick_speed']) {
 			assert.ok(html.includes(shown), `${locale} ${shown}`);
@@ -244,4 +256,36 @@ test('the system panel shows what the server ran with, in every language', () =>
 	);
 	const text = runText('en');
 	for (const word of [text.build, text.processor, text.container, text.threads, text.settings, text.rules, text.packs]) assert.ok(!older.includes(`>${word}<`), word);
+});
+
+test('German profile measurements, findings and file errors use the selected language', async () => {
+	const profile = makeSampleProfile();
+	profile.server.tick_rate = 12.5;
+	const html = renderToStaticMarkup(
+		<LocaleProvider locale="de" dict={getClientDict('de')}>
+			<Overview profile={profile} />
+			<Findings findings={analyzeProfile(profile, 'de', profilePhases('de'))} />
+			<Compare base={profile} head={profile} diff={diffProfiles(profile, profile)} onClose={() => {}} />
+			<EntitiesPanel profile={profile} ticks={profile.tick_count} />
+			<SystemPanel profile={profile} />
+		</LocaleProvider>,
+	);
+	for (const text of ['12,5 TPS', 'Langsamster Tick', 'Ergebnisse', 'Vergleichen', 'Entitäten', 'Umgebung']) {
+		assert.ok(html.includes(text), text);
+	}
+	assert.doesNotMatch(html, /Slowest tick|tick work|tick budget|Block entities|Worldgen workers|\{\w+\}/);
+	await assert.rejects(parseUploadedFile(new File(['{'], 'invalid.json'), 'de'), { message: 'Die Datei enthält kein gültiges JSON.' });
+});
+
+test('Polish profile counters agree with their rendered values', () => {
+	const profile = makeSampleProfile();
+	profile.summary.spike_count = 22;
+	profile.server.cpus = 12;
+	profile.dimensions = [{ ...profile.dimensions[0], loaded_chunks: 1, entities: 3 }];
+	const html = renderToStaticMarkup(
+		<LocaleProvider locale="pl" dict={getClientDict('pl')}>
+			<Overview profile={profile} />
+		</LocaleProvider>,
+	);
+	for (const text of ['22 skoki', '12 rdzeni', '1 chunk · 3 byty', 'Najwolniejszy tick']) assert.ok(html.includes(text), text);
 });

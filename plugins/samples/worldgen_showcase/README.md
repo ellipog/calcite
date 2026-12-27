@@ -20,7 +20,11 @@ Run `calcite --pack-plugin worldgen_showcase` on the staging folder and install 
 
 ## Package for native
 
-The server only lets a native plugin generate terrain if it compiled the plugin itself, so the bundle holds the source. Leave `plugin.wasm` out: the server runs it instead of compiling the source.
+Leave `plugin.wasm` out of these, or the server runs that instead.
+
+With a library built for each system it runs on, as `native/linux-x64.so`, `native/windows-x64.dll` and so on, the bundle needs nothing more ([packaging](../../../docs/plugins/packaging.md#choose-the-target)). Calcite 1.0 and 1.1 don't let such a library generate terrain, later versions do.
+
+Or have the server build it, from a bundle with the source:
 
 ```
 worldgen_showcase/

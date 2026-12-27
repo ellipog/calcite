@@ -89,6 +89,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `none` | 0 | 反転しない。 |
 | `left_right` | 1 | Z 軸の向きを反転し、北と南を入れ替えます。 |
 | `front_back` | 2 | X 軸の向きを反転し、東と西を入れ替えます。 |
+| `upside_down` | 4 | Y 軸の向きを反転し、上下逆にできるブロックをひっくり返します。 |
+| `upside_down_left_right` | 5 | Y 軸と Z 軸の向きを反転します。`upside_down` と `left_right` を合わせたものです。 |
+| `upside_down_front_back` | 6 | Y 軸と X 軸の向きを反転します。`upside_down` と `front_back` を合わせたものです。 |
 
 ### BlockRotation
 
@@ -262,6 +265,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `folder` | 1 | `plugins/<id>/files/` 内のフォルダー。Calcite が zip にまとめます。ドットで始まる名前は含めません。 |
 | `zip` | 2 | 完成した zip のバイト列。そのまま配信します。 |
 | `entries` | 3 | Calcite が zip にまとめるファイル。`assets/minecraft/lang/en_us.json` のようなパック内のパスから、内容のバイト配列への名前なし NBT 複合タグです。 |
+| `bundle` | 4 | プラグイン自身の `assets/` フォルダーにある完成した zip。`.calcite` ファイルの中、またはサーバーがビルドするプラグインのフォルダーから、そのまま配信します。1.35 より前のサーバーは `bad_argument` を返します。 |
 
 ### SocketKind
 
@@ -613,16 +617,16 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `natural` | 0 | 自然スポーン。 |
+| `natural` | 0 | 自然スポーン。襲撃部隊のパトロール、ファントム、ゾンビの包囲、ネコ、行商人を含みます。 |
 | `spawner` | 1 | スポナーまたはトライアルスポナー。 |
 | `spawn_egg` | 2 | スポーンエッグ。 |
-| `breeding` | 3 | 繁殖。 |
+| `breeding` | 3 | 繁殖や孵化、またはシュルカーやアレイの増殖。 |
 | `command` | 4 | コマンド。 |
 | `plugin` | 5 | プラグイン。 |
-| `chunk_generation` | 6 | チャンク生成。 |
-| `structure` | 7 | 構造物。 |
+| `chunk_generation` | 6 | チャンク生成。その中の構造物を含みます。 |
+| `structure` | 7 | `/place` などでワールドに置かれた構造物。 |
 | `conversion` | 8 | 別のエンティティからの変化。たとえば村人ゾンビの治療。 |
-| `other` | 9 | その他。 |
+| `other` | 9 | その他。ドロップしたアイテム、投射物、落下するブロック、組み立てたゴーレム、襲撃など。 |
 
 ### WorldgenStage
 
