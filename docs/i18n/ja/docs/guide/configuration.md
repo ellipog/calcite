@@ -225,7 +225,7 @@ WASM に強制したプラグインの権限は変わりません。`require-tru
 
 Wasmtime はプラグインのマニフェストとは別の共有ライブラリです。最初の WASM プラグインを読み込む際、サーバーは `CALCITE_WASMTIME` が指すファイルを確認し、なければサーバーの実行ファイルと同じ場所で `libwasmtime.so`、`wasmtime.dll` または `libwasmtime.dylib` を探します。自動ダウンロードはしません。
 
-バンドル内の項目名は重複できません。バンドルのサイズは展開前も展開後も 512 MiB 以内、展開後の各項目は 128 MiB 以内（`plugin.toml` は 1 MiB 以内）です。ネイティブプラグインのログは呼び出しごとに最大 128 行、64 KiB で、メッセージ内の改行も数えます。
+バンドル内の項目名は重複できません。バンドルのサイズは展開前も展開後も 512 MiB 以内、展開後の各項目は 128 MiB 以内（`plugin.wasm` は 256 MiB 以内、`plugin.toml` は 1 MiB 以内）です。ネイティブプラグインのログは呼び出しごとに最大 128 行、64 KiB で、メッセージ内の改行も数えます。
 
 サーバーの起動時にプラグインは並列に読み込まれ、依存関係に必要な順番でロードされます。それぞれにかかった時間はコンソールに表示されます。プラグインの呼び出しがパニックしたり `plugin-tick-budget-ms` を超えたりすると、サーバーを止めずにその呼び出しだけが停止され、`crash-reports/plugin-<time>-<id>.txt` にレポートが残ります。`plugin-fault-window-seconds` 以内にこうした障害が `plugin-fault-limit` 回起きるとそのプラグインは無効化され、OP にチャットで通知されます。`plugin-fault-limit=0` なら無効化されません。`plugins/capabilities.toml` の `fault-limit` で、1 つのプラグインだけの上限を設定できます ([障害](../plugins/capabilities-and-budgets.md#faults))。無効化されたのが権限を管理するプラグインなら、サーバーを再起動するまで、プラグインの権限を持つのはレベル 4 の OP だけです。`plugin-permission-fallback=true` にすると、代わりに各権限の既定値に従います。その場合、拒否されていた権限をプレイヤーが持つことがあります。
 
