@@ -129,7 +129,7 @@ function useSwitchLocale() {
 		const { path } = stripLocale(pathname);
 		router.push(localePath(next, path) + window.location.search + window.location.hash);
 		// The browser can translate the creators' texts there, but may need a click such as this one first.
-		if (path === STORE_BASE || path.startsWith(`${STORE_BASE}/`)) void import('@/lib/store/translation').then((t) => t.pick(next));
+		if (path === STORE_BASE || path.startsWith(`${STORE_BASE}/`)) void import('@/lib/store/translation').then((t) => t.pick(next)).catch(() => {});
 	};
 }
 

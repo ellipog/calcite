@@ -7,7 +7,6 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import type { Locale } from '@/lib/i18n/config';
 import { fill } from '@/lib/i18n/store-en';
 import type { Block } from '@/lib/markdown';
-import type { Source } from '@/lib/store/listing';
 import { look, start, stateOf, subscribe, translateBlocks, translateTo, version, type State, type Translate } from '@/lib/store/translation';
 import { useStore } from './context';
 import { useOriginals } from './prefs';
@@ -16,18 +15,18 @@ import { RichBlocks } from './rich';
 const first = () => 0;
 
 /** What the browser can do from each of `sources`. Nothing until the page is hydrated. */
-function useStates(sources: Source[]): (State | undefined)[] {
+function useStates(sources: Locale[]): (State | undefined)[] {
 	const { locale } = useStore();
 	const all = sources.join();
 	useEffect(() => {
-		for (const from of all.split(',')) if (from) void look(from as Source, locale);
+		for (const from of all.split(',')) if (from) void look(from as Locale, locale);
 	}, [all, locale]);
 	const changes = useSyncExternalStore(subscribe, version, first);
 	return sources.map((from) => (changes ? stateOf(from, locale) : undefined));
 }
 
 /** `value` once `work` has translated it, and as written until then or when the reader wants that. */
-export function useTranslated<T>(value: T, sources: Source[], work: (value: T, locale: Locale, translate: Translate) => Promise<T>): T {
+export function useTranslated<T>(value: T, sources: Locale[], work: (value: T, locale: Locale, translate: Translate) => Promise<T>): T {
 	const { locale } = useStore();
 	const [originals] = useOriginals();
 	const states = useStates(sources);
@@ -45,14 +44,14 @@ export function useTranslated<T>(value: T, sources: Source[], work: (value: T, l
 }
 
 /** A description that isn't in the reader's language. */
-export function Description({ list, from, name }: { list: Block[]; from: Source; name: string }) {
+export function Description({ list, from, name }: { list: Block[]; from: Locale; name: string }) {
 	const work = useCallback((blocks: Block[], _: Locale, translate: Translate) => translateBlocks(blocks, from, name, translate), [from, name]);
 	return <RichBlocks list={useTranslated(list, [from], work)} />;
 }
 
 /** Says that the browser translated the page's texts, with a way back to the originals, or offers to
  *  when it has to download the language first. Nothing where it can't translate. */
-export function TranslationBar({ sources }: { sources: Source[] }) {
+export function TranslationBar({ sources }: { sources: Locale[] }) {
 	const { d, locale, intl } = useStore();
 	const t = d.translation;
 	const [originals, setOriginals] = useOriginals();
