@@ -45,14 +45,14 @@ På Linux:
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-Installationsprogrammet använder nightlyer om du inte väljer stabila versioner. En nightly byggs varje natt av de senaste ändringarna. En stabil version är för dig som hellre vill ha en version som bara har fått rättningar ett tag än de senaste funktionerna. Du väljer den med `-Release` på Windows och `--release` på Linux:
+Installationsprogrammet använder nightlyer om du inte väljer stabila versioner. En nightly byggs varje natt av de senaste ändringarna. En stabil version är för dig som hellre vill ha en version som bara har fått rättningar ett tag än de senaste funktionerna. Installera den med det första av de här kommandona på Windows eller det andra på Linux:
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+irm https://calcitemc.com/install-stable.ps1 | iex
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
 ```
 
 Du kan [byta mellan de två](https://calcitemc.com/sv/docs/start#nightlies-and-stable-releases) senare.

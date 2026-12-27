@@ -21,14 +21,14 @@ Gib unter Linux diesen Befehl im Terminal ein:
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-Damit bekommst du den neuesten Nightly-Build. Für die neueste stabile Version ergänzt du unter Windows `-Release` und unter Linux `--release`:
+Damit bekommst du den neuesten Nightly-Build. Für die neueste stabile Version nimmst du unter Windows den ersten dieser Befehle und unter Linux den zweiten:
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+irm https://calcitemc.com/install-stable.ps1 | iex
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
 ```
 
 Eine stabile Version passt zu dir, wenn dir ein Build, der eine Zeit lang nur Fehlerbehebungen erhalten hat, lieber ist als die neuesten Funktionen. Unter [Nightly-Builds und stabile Versionen](#nightlies-and-stable-releases) erfährst du, wie du später wechselst.

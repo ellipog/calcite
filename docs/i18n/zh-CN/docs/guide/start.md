@@ -21,14 +21,14 @@ irm https://calcitemc.com/install.ps1 | iex
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-这会获取最新的每夜构建。要获取最新的稳定版，请在 Windows 上加上 `-Release`，在 Linux 上加上 `--release`：
+这会获取最新的每夜构建。要获取最新的稳定版，请在 Windows 上使用下面的第一条命令，在 Linux 上使用第二条：
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+irm https://calcitemc.com/install-stable.ps1 | iex
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
 ```
 
 如果比起最新功能，你更想要一个一段时间以来只做过修复的版本，请选择稳定版。之后如何更换见[每夜构建与稳定版](#nightlies-and-stable-releases)。
