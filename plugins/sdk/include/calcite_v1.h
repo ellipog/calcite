@@ -4348,13 +4348,14 @@ CALCITE_V1_IMPORT("recipe_holders_stream") int32_t calcite_v1_recipe_holders_str
  * block light of those sections, once the light engine has taken in everything that changed before
  * the call, most often in the next tick. It reaches the plugin as a frame like any other. Calls
  * for the same chunk before then are sent as one, with every section from the lowest to the
- * highest asked for. With the light of 1,024 chunks waiting, one more has every chunk the client
- * has sent, as `connection_resend` does. Nothing is sent for a chunk the client doesn't have, or
- * one more than 33 from the player on either axis. Returns `bad_argument` for a chunk outside the
- * world or if `highest_section` is below `lowest_section`, `denied` in `PRIORITY_OBSERVE` or if
- * this plugin didn't claim the connection with `connection_translate`, `wrong_phase` outside play
- * and on `closed`, `accepted` and auth-provider calls, and `stale_handle` for another connection.
- * (ID 434)
+ * highest asked for. What's asked for once light works on the first goes as one more after it.
+ * With 1,024 chunks waiting for their light, one more has every chunk the client has sent, as
+ * `connection_resend` does. Nothing is sent for a chunk the client doesn't have, or one more than
+ * 33 from the player on either axis. Returns `bad_argument` for a chunk outside the world or if
+ * `highest_section` is below `lowest_section`, `denied` in `PRIORITY_OBSERVE` or if this plugin
+ * didn't claim the connection with `connection_translate`, `wrong_phase` outside play and on
+ * `closed`, `accepted` and auth-provider calls, and `stale_handle` for another connection. (ID
+ * 434)
  */
 CALCITE_V1_IMPORT("connection_resend_light") int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z, int32_t lowest_section, int32_t highest_section);
 
