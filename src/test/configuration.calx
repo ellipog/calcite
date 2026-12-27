@@ -13,13 +13,15 @@ import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, STATUS_OK}
 import plugin.registries.{PluginRegistries}
 import protocol.codec.{Codec}
 import protocol.compression.{compress}
-import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ResourcePackAction, ServerboundClientInformation, ServerboundKeepAlive, ServerboundResourcePack}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, LinkKind, ParticleStatus, ResourcePackAction, ServerLink, ServerboundClientInformation, ServerboundKeepAlive, ServerboundResourcePack}
 import protocol.configuration.{ClientboundRegistryData, ClientboundSelectKnownPacks, ServerboundAcceptCodeOfConduct, ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{packet_names}
 import protocol.login.{ServerboundCookieResponse, ServerboundHello, ServerboundLoginAcknowledged}
 import protocol.state.{State, Bound}
 import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
+import registry.codec.{Codecs, Refs}
+import registry.codecs.{dialog_direct}
 import registry.registries.{Registries}
 import registry.registry.{Registry, Tag}
 import resources.identifier.{Identifier}
@@ -27,6 +29,7 @@ import server.configuration.{CodeOfConduct, Configuration, ResourcePack}
 import server.link.{Link}
 import server.network.{LoginSettings, Network, StatusInfo}
 import server.play.{World}
+import server.server_menu.{SERVER_MENU, server_menu}
 import server.status.{ServerStatus}
 import std.fs.{append, make_dir_all, write}
 import std.net.{Net, Conn, Event}
@@ -599,6 +602,91 @@ fn reoffered() {
     assert(c.offer == offered and c.synced == synced, "the offer and entries offered again")
 }
 
+// A tag of the dialogs in `c`'s tags, or none where they have none of that name.
+fn shown_in(c: Configuration, regs: Registries, name: str) -> String {
+    for r in c.tags_of(regs).registries {
+        if not r.registry.is_named("dialog") { continue }
+        for t in r.tags {
+            if t.name.is_named(name) { return "{t.ids}" }
+        }
+    }
+    return String("none")
+}
+
+// The menu of a network's servers is one more dialog after the packs' own, and in the tags the client's
+// pause screen and quick actions show; and it's there still after what makes them anew.
+fn menu() {
+    assert(server_menu(String("a"), []) == none and server_menu(String("a"), [(String("a"), String("A"))]) == none, "a menu with nowhere to go")
+    let all: List<(String, String)> = [(String("a"), String("The \"A\"")), (String("b"), String("B é")), (String("c"), String("c"))]
+    let tag = server_menu(String("a"), all)!
+    // As vanilla reads it, with nothing dropped.
+    var codecs = Codecs.new()
+    let at = dialog_direct(mut codecs)
+    var refs = Refs.new()
+    let read = codecs.read(at, tag.to_typed_json(), registries(), mut refs)
+    check("{read.error}", "none")
+    let shown = read.value!.to_snbt()
+    for want in ["/server b", "/server c", "B é", "options.online.servers.header", "gui.back", "minecraft:multi_action", "minecraft:run_command"] { assert(shown.contains(want), "the menu has no {want}: {shown}") }
+    assert(not shown.contains("/server a"), "the menu has the server they're on: {shown}")
+    var many = List<(String, String)>()
+    for i in 0..9 { many.push(("s{i}", "s{i}")) }
+    assert(server_menu(String("s0"), many)!.to_snbt().contains("columns:1") and server_menu(String("x"), many)!.to_snbt().contains("columns:2"), "how many columns the menu has")
+
+    var c = plain()
+    check(shown_in(c, registries(), "quick_actions"), "none")
+    let before = c.synced.copy()
+    c.ensure_compressed(true, 1)
+    c.set_menu(registries(), tag.copy())!
+    var w = Writer.new()
+    w.nbt(tag)
+    let dialogs = "7:{s("minecraft:dialog")}01{s(SERVER_MENU)}01{hex(w.into_bytes())}"
+    let now = "{c.synced[1][0]}:{hex(c.synced[1][1..].copy())}"
+    check(now, dialogs)
+    assert(c.synced[0] == before[0] and c.synced[2] != before[2] and c.synced.len() == 3, "what else the menu changes")
+    assert(c.compressed_at(true, 1, 1) == none or c.compressed_at(true, 1, 1)!.value == compress(c.synced[1], 1)!, "the packet as it was, compressed")
+    let dialog = c.synced[1].copy()
+    let tags = c.synced[2].copy()
+    let full = c.build_full(registries())
+    assert(full[1] == dialog and full[2] == tags, "the menu for a client that knows no pack")
+    c.retag(registries())
+    assert(c.synced[1] == dialog and c.synced[2] == tags, "the menu after a reload")
+    c.reoffer(registries(), [])!
+    assert(c.synced[1] == dialog and c.synced[2] == tags, "the menu with other packs offered")
+    var custom = PluginRegistries.of(registries(), 0)
+    custom.freeze()
+    let next = c.with_registry_reload(registries(), Shared(custom))!
+    assert(next.synced[1] == dialog and next.synced[2] == tags and next.full[1] == dialog and next.full[2] == tags, "the menu with the registries read again")
+    for name in ["pause_screen_additions", "quick_actions"] { check(shown_in(c, registries(), name), "[0]") }
+
+    // A data pack's own dialogs stay where they are, and what it shows there too.
+    var regs = registries()
+    var theirs = Registry.new(id("dialog"), true)
+    theirs.add(id("server_links"), some(0))
+    theirs.add(id("rules"), some(0))
+    theirs.contents = [cat(String("x")), cat(String("y"))]
+    theirs.tags.push(Tag { name: id("pause_screen_additions"), values: [1] })
+    regs.synced[1] = theirs.copy()
+    let packs: List<KnownPack?> = [some(core())]
+    var bare = Configuration.new("calcite", [], [id("vanilla")], regs, packs)
+    bare.set_menu(regs, tag.copy())!
+    check("{shown_in(bare, regs, "pause_screen_additions")} {shown_in(bare, regs, "quick_actions")}", "[1, 2] [2]")
+    // And the server's links, which the client has a button for only while there's nothing else.
+    let link = ServerLink { kind: LinkKind.Known(0), link: "https://example.com" }
+    var linked = Configuration.new("calcite", [link], [id("vanilla")], regs, packs)
+    check("{shown_in(linked, regs, "pause_screen_additions")}", "[1]")
+    linked.set_menu(regs, tag.copy())!
+    check("{shown_in(linked, regs, "pause_screen_additions")} {shown_in(linked, regs, "quick_actions")}", "[1, 2, 0] [2]")
+    // One of the menu's name is a pack's to say.
+    theirs.add(Identifier.parse(SERVER_MENU)!, none)
+    theirs.contents.push(cat(String("z")))
+    regs.synced[1] = theirs.copy()
+    var named = Configuration.new("calcite", [], [id("vanilla")], regs, packs)
+    let packed = named.synced[1].copy()
+    named.set_menu(regs, tag.copy())!
+    assert(named.synced[1] == packed, "a pack's own menu")
+    check("{shown_in(named, regs, "pause_screen_additions")}", "[1, 2]")
+}
+
 fn reloaded_registries() {
     var regs = registries()
     var damage = Registry.new(id("damage_type"), true)
@@ -851,6 +939,7 @@ pub fn main() {
     tasks()
     rechecked()
     reoffered()
+    menu()
     reloaded_registries()
     dropped_full_compression()
     duplicate_login()

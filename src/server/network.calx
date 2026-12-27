@@ -219,7 +219,8 @@ import server.config.{CRASH_MESSAGE_BACK, RESTART_BACK, RESTART_FAILED, RESTART_
 import server.client_ids.{client_block_state, client_entity_type, client_explosion, client_falling_body, client_menu_slot, client_packet, filter_metadata, mapped, mapped_chunks, plain_chunk, shares_view, view_only}
 import server.client_debug_info.{ClientDebugInfo}
 import server.fake_blocks.{FakeSpot, FakeView, overlaid}
-import server.configuration.{Configuration, strip_color, update_tags}
+import server.configuration.{Configuration, strip_color}
+import server.server_menu.{server_menu}
 import server.plugin_resource_pack.{Listener as PluginPackListener, Settings as PluginPackSettings, pack_id as plugin_pack_id, url as plugin_pack_url}
 import server.handoff.{HandedClaim, HandedHooks, HandedIntercept, HandedPack, HandedPlayer, HandedServer, needs_configuring}
 import server.i18n.{cmd_server_going, cmd_server_here, cmd_server_list, cmd_server_unknown, server_lost, server_sent_back, server_waking}
@@ -269,7 +270,7 @@ import server.i18n.{cmd_diag_already, cmd_diag_done, cmd_diag_failed, cmd_diag_l
 import server.profile_facts.{BuildFacts, Fact, RunFacts, fact_lines, is_on, live_settings, pack_facts, pool_facts, rule_facts, run_lines}
 import server.threads.{here as thread_plan}
 import server.sending.{INLINE_BYTES, Outbox, SectionReveal, Sending, UNTRANSLATED_CHUNK, append_fast_raw, append_fast_raw_slice, append_raw_bytes, unsaid_reason, written as write_encoded}
-import server.status.{PlayerSample, ServerStatus}
+import server.status.{Crowd, PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter, apply_mask, chat_mask_tag, plugin_chat_mask}
 import server.play.{environment_with, with_card, World, WorldState, block_states, component_of as text_of, damage_types_of, entity_tag_kinds, entity_tag_names, natural_source, poi_tag_bits, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
 import server.entity_io.{DecodedEntityChunk, EntityDone, EntityJobs, decode_entity_chunk}
@@ -10734,6 +10735,8 @@ pub struct Network {
     // the gate's to be told of those it asked about.
     seats: List<(Uuid, i64)> = List<(Uuid, i64)>()
     gate_lines: List<String> = List<String>()
+    // Who's on the network, where this server is its entry.
+    crowd: Crowd? = none
     // Its ID in the network, and every server's, itself among them. None where there's no network.
     member: String = String()
     members: List<String> = List<String>()
@@ -12669,11 +12672,20 @@ impl Network {
     /// `names` are what players are told they're called, in the same order, and none for their IDs.
     ///
     /// `entry` is the one whose clients stay on it till they leave: those another is done with go there.
-    pub fn set_members(mut self, here: String, members: List<String>, names: List<String> = [], entry: String = String()) {
+    pub fn set_members(mut self, here: String, members: List<String>, names: List<String> = [], entry: String = String(), menu: List<String> = []) {
         self.member = here.copy()
         self.falls_back = not entry.is_empty() and entry != here
         self.members = members.copy()
         self.member_names = names.copy()
+        var shown = List<(String, String)>()
+        for i in 0..members.len() {
+            if menu.contains(members[i].copy()) { shown.push((members[i].copy(), if i < names.len() { names[i].copy() } else { members[i].copy() })) }
+        }
+        let dialog = server_menu(here, shown) else return
+        let registries = self.world.registries.copy() else return
+        if let err(e) = self.configuration.set_menu(registries.value, dialog) {
+            self.logs.push(Entry.warn("The menu of the network's servers can't be shown: {e}"))
+        }
     }
 
     /// The tick rate a server of a network starts with, 20 for none, and whether its world stands still,
@@ -12828,6 +12840,22 @@ impl Network {
         self.flush()
     }
 
+    // The gate says the player has logged in to the network again, on another of its servers: they go from
+    // this one, for good, as if they had logged in again here.
+    fn goes_elsewhere(mut self, player: Uuid) {
+        for slot in 0..self.connections.len() {
+            var con = self.take_conn(slot) else continue
+            let theirs = if let p = con.profile { p.id == player } else { false }
+            if theirs and not con.gone and not con.closing {
+                con.for_good = true
+                self.disconnect(mut con, Component.translatable("multiplayer.disconnect.duplicate_login", []))
+                self.close(mut con)
+            }
+            self.put_conn(slot, con)
+        }
+        self.flush()
+    }
+
     // The gate says the player stays here, and why: they're told what the other server gave as its
     // reason, that it's full, or that there's no reaching it, in vanilla's words, which their client
     // has in its own language.
@@ -12870,6 +12898,16 @@ impl Network {
             },
             Offer.Waking { player, to } => {
                 self.waits_for(player, to)
+                return
+            },
+            Offer.Elsewhere { player } => {
+                self.goes_elsewhere(player)
+                return
+            },
+            Offer.Crowd(crowd) => {
+                // At once: one that's paused, with nobody on it itself, doesn't get to it by its ticks.
+                self.crowd = some(crowd)
+                self.rebuild_status()
                 return
             },
             _ => {},
@@ -16587,7 +16625,13 @@ impl Network {
     // The status as `buildServerStatus` makes it, with its players, `buildPlayerStatus`, and
     // whether secure chat is enforced, which changes once the services' keys come.
     fn rebuild_status(mut self) {
-        self.player_status()
+        // A network's entry shows everyone on it, as its gate last said.
+        if self.crowd == none { self.player_status() }
+        if let crowd = self.crowd.copy() {
+            self.status.status.online = crowd.online
+            self.status.status.max_players = crowd.places
+            self.status.status.sample = if self.status.hide_online_players { [] } else { crowd.sample.copy() }
+        }
         self.status.status.enforces_secure_chat = self.enforces_secure_chat()
         self.status_json = self.status.status.to_json()
     }
@@ -132380,7 +132424,7 @@ impl Network {
         // The functions read against the new commands, in the library's place at once,
         // `replaceLibrary` (CAL-827).
         self.replace_library()
-        let tags = update_tags(registries.value)
+        let tags = self.configuration.tags_of(registries.value)
         for i in 0..self.connections.len() {
             if not self.playing(i) {
                 continue

@@ -32,10 +32,11 @@ import server.properties.{boolean, int}
 import server.proxy.{Member, Proxy, Said}
 import server.restart.{GATE_PAGES, GATE_PARTS, GATE_SENDS, SUPERVISOR_SLEEP}
 import server.sleep.{Slept, slept_of}
+import server.status.{check_icon}
 import server.supervisor.{NETWORKED, supervisor_locale}
 import world.game_rule_map.{rule_is_number}
 import std.env.{os}
-import std.fs.{is_file, make_dir_all, read, write}
+import std.fs.{absolute, is_file, make_dir_all, read, write}
 import std.io.{flush}
 import std.net.{Conn, Event, Net, close_socket}
 import std.process.{Child, Command, Status, Stdio, exit}
@@ -117,6 +118,9 @@ pub struct Folder {
     pub calcite: String
     /// Whether its calcite.properties has it sleep while nobody's on it.
     pub sleeps: bool = false
+    /// How many players its server.properties has room for, and whether it has the server list name none.
+    pub places: i32 = 20
+    pub hides_names: bool = false
 }
 
 // The text of the file at `path`, empty where there's none.
@@ -158,6 +162,14 @@ pub fn folders_of(plan: NetworkPlan, base: String) -> List<Folder> ! String {
     // The ports the servers' own services listen on, each with whose it is: a server's own for UDP.
     var tcp: List<(i32, String)> = [(i32(plan.port), String("the network's own"))]
     var udp = List<(i32, String)>()
+    if let icon = plan.icon {
+        match read("{base}{icon}") {
+            ok(bytes) => {
+                if let err(_) = check_icon(bytes) { wrong.push("icon: {base}{icon} has to be a PNG of 64 by 64 pixels") }
+            },
+            err(e) => wrong.push("icon: {base}{icon}: {e}"),
+        }
+    }
     for s in plan.servers {
         let path = "{base}{SERVERS}/{s.id}"
         var settings = s.setup.settings.copy()
@@ -190,6 +202,10 @@ pub fn folders_of(plan: NetworkPlan, base: String) -> List<Folder> ! String {
                 }
                 if over_tcp { tcp.push((port, mine)) } else { udp.push((port, mine)) }
             }
+        }
+        if let ok(p) = Properties.parse(folder.properties) {
+            folder.places = int(p, "max-players", 20)
+            folder.hides_names = boolean(p, "hide-online-players", false)
         }
         if let ok(p) = Properties.parse(folder.calcite) {
             let c = CalciteConfig.from(p)
@@ -267,6 +283,10 @@ struct Host {
     // one that is, with the process it had and since when.
     to_restart: List<usize> = List<usize>()
     restarting: (usize, u32, Instant)? = none
+    // The last the entry was told of who's on the network, empty for one that hasn't been, and when that was
+    // last looked at.
+    crowd_told: String = String()
+    crowd_at: Instant
 }
 
 fn ms_since(t: Instant) -> u64 {
@@ -277,6 +297,9 @@ fn ms_since(t: Instant) -> u64 {
 const TURN_MS: i64 = 250
 const SENDING_MS: i64 = 20
 const IDLE_MS: i64 = 1000
+
+// How often the entry's told who's on the network, in ms.
+const CROWD_MS: u64 = 1000
 
 // How long one server's restart is waited for before the next one's, in ms.
 const RESTART_MS: u64 = 90000
@@ -325,6 +348,23 @@ impl Host {
         return out
     }
 
+    // Tells the entry who's on the network, once a second at most and where that has changed, so that the
+    // server list shows it. Its next process hasn't heard.
+    fn tell_crowd(mut self) {
+        let entry = self.gate.entry
+        if self.servers[entry].doing != Doing.Up {
+            self.crowd_told = String()
+            return
+        }
+        if ms_since(self.crowd_at) < CROWD_MS { return }
+        self.crowd_at = unsafe { Instant.now() }
+        let crowd = self.gate.crowd() else return
+        let line = crowd.line()
+        if line == self.crowd_told { return }
+        self.gate.members[entry].lines.push(line.copy())
+        self.crowd_told = line
+    }
+
     // Starts the servers that are asleep and somebody's going to.
     fn wake(mut self) {
         if self.stopping { return }
@@ -352,8 +392,19 @@ impl Host {
         let setup = self.servers[i].plan.setup.copy()
         // Before what the network was given, where a `--` may end the options.
         var arguments: List<String> = [String(NETWORKED), "{theirs}", String("--gate-socket"), self.gate.local.copy(), String("--gate-port"), "{self.gate.port}", String(GATE_SENDS), String(GATE_PARTS), String("--member"), id.copy(), String("--network"), self.all(false).join(","), String("--network-names"), self.all(true).join(BETWEEN), String("--network-entry"), self.plan.entry.copy()]
-        // The plugins' web pages are the entry's.
-        if i == self.gate.entry { arguments.push(String(GATE_PAGES)) }
+        var menu = List<String>()
+        for s in self.plan.servers {
+            if s.setup.menu ?? true { menu.push(s.id.copy()) }
+        }
+        if not menu.is_empty() { arguments.extend([String("--network-menu"), menu.join(",")]) }
+        if i == self.gate.entry {
+            // The plugins' web pages are the entry's, and what the server list shows.
+            arguments.push(String(GATE_PAGES))
+            if let icon = self.plan.icon {
+                // The server's in a folder of its own.
+                if let ok(path) = absolute(icon) { arguments.extend([String("--network-icon"), path]) }
+            }
+        }
         if not setup.rules.is_empty() { arguments.extend([String("--member-rules"), rules_line(setup.rules)]) }
         if let rate = setup.tick_rate { arguments.extend([String("--member-tick-rate"), "{rate}"]) }
         if setup.idle ?? false { arguments.push(String("--member-idle")) }
@@ -440,7 +491,10 @@ impl Host {
                     self.say(Level.Info, "{id} has restarted, in {ms_since(since)} ms")
                 }
             }
-            if i == self.gate.entry { self.gate.pages_of(pid) }
+            if i == self.gate.entry {
+                self.gate.pages_of(pid)
+                self.crowd_told = String()
+            }
         } else if i == self.gate.entry and line.starts_with("pages ") {
             let words = line.split(" ")
             if words.len() == 3 { self.gate.tell_pages(u32.parse(words[1]) ?? 0, words[2].copy()) }
@@ -682,6 +736,7 @@ impl Host {
         self.restart_next()
         self.gate.tick()
         self.wake()
+        self.tell_crowd()
         for i in 0..self.servers.len() {
             let lines = self.gate.members[i].lines.copy()
             self.gate.members[i].lines.clear()
@@ -774,7 +829,7 @@ pub fn host_network(program: String, all: List<String>) -> never {
         ok(waker) => _ = unsafe { Thread.spawn(ConsoleReader { to: typed.sender(), waker: waker, note: StopNote.new(-1) }) },
         err(e) => refuse("the console: {e}"),
     }
-    var host = Host { program: program.copy(), arguments: all.copy(), net: net, out: out, gate: gate, plan: plan.copy(), typed: typed }
+    var host = Host { program: program.copy(), arguments: all.copy(), net: net, out: out, gate: gate, plan: plan.copy(), typed: typed, crowd_at: unsafe { Instant.now() } }
     var members = List<Member>()
     for i in 0..plan.servers.len() {
         let s = plan.servers[i].copy()
@@ -783,6 +838,10 @@ pub fn host_network(program: String, all: List<String>) -> never {
         host.servers.push(Hosted { plan: s, folder: folders[i].path.copy(), sleeps: folders[i].sleeps })
     }
     host.gate.members = members
+    var places: i32 = 0
+    for f in folders { places = places.saturating_add(f.places.max(0)) }
+    host.gate.places = some(places)
+    host.gate.hides_names = folders[host.gate.entry].hides_names
     host.gate_words()
     if is_file(String("server.properties")) {
         host.say(Level.Info, "The server in this folder itself isn't one of the network's. To make it one, move its files to {SERVERS}/ID/ and add [servers.ID]")

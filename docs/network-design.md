@@ -56,6 +56,8 @@ Un esempio completo di ciò che funziona oggi:
 entry = "lobby"
 port = 25565
 online-mode = true
+motd = "La nostra rete"
+icon = "icona.png"
 
 [defaults]
 view-distance = 10
@@ -109,6 +111,8 @@ max = 500
 | `port` | `25565` | La porta dei giocatori. `--port` vince |
 | `ip` | tutti gli indirizzi | L'indirizzo su cui ascoltare |
 | `online-mode` | `true` | Vale per tutti i server |
+| `motd` | quello di `entry` | Il testo nella lista dei server. Vince su `[defaults]` e sul profilo di `entry` |
+| `icon` | `server-icon.png` nella cartella di `entry` | L'immagine nella lista dei server: un PNG di 64×64 pixel, col percorso a partire da `network.toml` |
 
 ### Chiavi di `[defaults]`, di un profilo e di un server
 
@@ -116,6 +120,7 @@ max = 500
 | --- | --- |
 | `idle` | `true` tiene fermo il mondo, come `/tick freeze`: niente mob, crescita, tempo o meteo. I giocatori si muovono, parlano e usano i comandi |
 | `tick-rate` | Quanti tick al secondo, da 1 a 10000. Senza, 20 |
+| `menu` | `false` toglie il server dal menu di Esc ([sezione 5](#il-menu-dei-server)). `/server` ci va lo stesso. Senza, `true` |
 | Qualsiasi voce di `server.properties` | Per esempio `view-distance`, `gamemode`, `difficulty`, `max-players`, `motd`, `level-type` o `rcon.port`, col nome che ha in quel file |
 | Qualsiasi voce di `calcite.properties` | Come sopra, per esempio `heartbeat`. Nessuna ha lo stesso nome di una di `server.properties` |
 | `deep-sleep` | Una di queste: `true` spegne il server quando è vuoto e lo riaccende quando ci va qualcuno ([sezione 4](#server-che-dormono)). Senza, `false` |
@@ -156,7 +161,7 @@ giocatori ──► rete (gate comune)
 
 **Alternativa scartata:** un solo supervisore che segue tutti. Risparmia un processo per server, circa 11 MB ciascuno secondo D2663, ma costringe a riscrivere proprio la parte che protegge dai crash.
 
-Ogni supervisore nasce con `--networked FD`, un canale verso la rete. Se la rete finisce, in qualunque modo, il canale si chiude e ogni server salva e si ferma. Il server riceve il resto sulla riga di comando: `--member`, `--network`, `--network-names`, `--network-entry`, `--member-rules`, `--member-tick-rate`, `--member-idle`.
+Ogni supervisore nasce con `--networked FD`, un canale verso la rete. Se la rete finisce, in qualunque modo, il canale si chiude e ogni server salva e si ferma. Il server riceve il resto sulla riga di comando: `--member`, `--network`, `--network-names`, `--network-entry`, `--network-menu`, `--network-icon`, `--member-rules`, `--member-tick-rate`, `--member-idle`.
 
 ### La console
 
@@ -208,11 +213,30 @@ Riusa ciò che il gate fa dopo un crash (D1813): rimette il client in configuraz
 | Server | Gate | `LET_GO`, col motivo se il server non vuole più il giocatore | Record sulla connessione del giocatore |
 | Server | Gate | `WAIT`: login riuscito, ma il server è pieno (fase 2, da fare) | Record sulla connessione del giocatore |
 | Gate | Server | `admit`, `release`, `refused`, e `waking` se il server scelto si sta avviando | Canale del supervisore |
+| Gate | Server | `elsewhere`: il giocatore ha rifatto l'accesso, e questa sua connessione va chiusa | Canale del supervisore |
+| Rete | `entry` | `crowd`: quanti giocatori ha la rete, quanti posti e alcuni nomi | Canale del supervisore |
 | Server | Gate | `gate admitted`, `gate full`, `gate denied` | Canale del supervisore |
 | Supervisore | Rete | `up`, `died`, `sleeping` quando il server va a dormire, `asleep` con lo stato per la lista quando dorme, e le righe `gate`, `pages` e `pid` del server | Canale tra i due processi |
 | Rete | Supervisore | `tell`, una riga per il server, e `stop` | Canale tra i due processi |
 
 Il `Resume` di chi cambia server ha il formato 2, e il server lo fa entrare come chi fa il login. Quello di chi rientra dopo un crash resta nel formato 1, che anche un server più vecchio sa leggere. Quello di chi viene tolto da un server ha il formato 3: in fondo ci sono l'id di quel server e il motivo.
+
+### Il menu dei server
+
+Nel menu di Esc c'è un pulsante "Server", nella lingua del client. Apre una finestra con un pulsante per ogni server, tranne quello in cui si è già. Ognuno esegue `/server ID`. Lo stesso menu si apre col tasto delle azioni rapide. Non serve installare niente.
+
+- È un dialogo di vanilla, `calcite:servers`, che ogni server aggiunge in fondo al registro dei dialoghi e nei tag `pause_screen_additions` e `quick_actions`. A ogni cambio il client rifà la configurazione, quindi riceve il menu del server nuovo.
+- **Con altri dialoghi nel menu di Esc**, da un datapack o dai link del server, il client mostra un solo pulsante che li elenca tutti.
+- **Un datapack** può mettere un suo dialogo `calcite:servers`, e si vede quello.
+- `menu = false` toglie un server. Se non ne resta nessuno, il pulsante non c'è.
+
+### Quanti giocatori ci sono
+
+La lista dei server mostra i giocatori di tutta la rete e la somma dei `max-players` di tutti i server, anche di quelli spenti o che dormono. Li conta il gate, che ha tutte le connessioni, e li dice a `entry` quando cambiano, al massimo una volta al secondo. Se `entry` dorme, li mette lui nell'ultima risposta che lei ha dato. `hide-online-players` di `entry` nasconde i nomi. `/list` resta di un server solo.
+
+### Lo stesso account due volte
+
+Un secondo accesso riuscito chiude il primo, ovunque sia nella rete, col messaggio di vanilla. Lo chiude il server che ha il giocatore, così lo salva. Se quel server non risponde a tre richieste, o se in quel momento nessun server ha il giocatore, lo chiude il gate. Vale solo dopo il login: chi non supera il controllo di Mojang non può buttare fuori nessuno. Con `online-mode = false` quel controllo non c'è.
 
 ### Chi viene tolto da un server
 
@@ -355,6 +379,7 @@ Un'isola nel vuoto dove aspettare sarebbe un secondo tipo di attesa: gli stessi 
 - Tutte le prove di oggi su gate, riavvio a caldo e crash passano senza modifiche.
 - Un client passa da un server all'altro 100 volte, cifrato e compresso, senza disconnettersi.
 - Ogni riga della tabella "Quando qualcosa va storto" ha la sua prova.
+- Un secondo accesso chiude il primo in ogni momento di un cambio, e nella lista dei server il giocatore conta una volta.
 - Un crash di un membro non interrompe chi sta sugli altri.
 - Oggetti: dopo un cambio con crash in ogni punto, nessun oggetto è doppio in uno stesso server.
 
@@ -381,9 +406,9 @@ Un'isola nel vuoto dove aspettare sarebbe un secondo tipo di attesa: gli stessi 
 
 - La finestra in configurazione: cosa succede con Esc e se aggiornarla disturba chi sta per premere un pulsante.
 - Cosa resta del server lasciato: i link nel menu di pausa, per esempio, il gate non li toglie.
+- Il menu dei server da Esc: il pulsante, la finestra e il passaggio da un server all'altro. Finora l'hanno letto solo i client delle prove.
 - Quanto a lungo un client accetta di restare in configurazione. Finora lo si è visto solo per la durata di un riavvio.
 
 **Da decidere:**
 
-1. Da quale server prendere MOTD e icona per la lista dei server. Proposta: da `entry`, con la somma dei giocatori di tutta la rete.
-2. Se la coda debba avere priorità, per esempio per chi ha un permesso. Proposta: non nella prima versione.
+1. Se la coda debba avere priorità, per esempio per chi ha un permesso. Proposta: non nella prima versione.
