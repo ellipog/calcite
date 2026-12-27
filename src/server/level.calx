@@ -2380,6 +2380,9 @@ enum Ask {
     Region(ChunkPos)
     Spawn
     Chunk(ChunkPos)
+    // One loaded ahead of a player who waits in a nether portal, and one of those something else needs now.
+    Ahead(ChunkPos)
+    Sooner(ChunkPos)
     Drop(ChunkPos)
     TicketLevel(ChunkPos, i32)
     // A chunk read for a status before `FULL`, its starts made where it's to have them (CAL-526).
@@ -3791,6 +3794,8 @@ pub struct Level {
     pregen_ticket_snapshot: OpenHashSet<i64> = OpenHashSet<i64>()
     bulk_non_pregen: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
     bulk_non_pregen_dirty: bool = true
+    // The chunks being read for a `portal_ahead` ticket alone, `only_ahead`.
+    asked_ahead: OpenHashSet<i64> = OpenHashSet<i64>()
     bulk_unsafe_all: bool = false
     pregen_held: OpenHashSet<i64> = OpenHashSet<i64>()
     pregen_ready: List<i64> = List<i64>()
@@ -10417,6 +10422,51 @@ impl Level {
             return false
         }
         return self.dm.chunk_level(pos.pack(), false) <= FULL
+    }
+
+    /// Adds a `portal_ahead` ticket at `chunk` alone, at `level`, `LIGHT_BORDER` or above, or has the one
+    /// there last as long as a new one. What it comes to loads at the next `pump`. No chunk is full for it,
+    /// so nothing that asks for a loaded chunk finds one more, and none's entities are read. Those given
+    /// between two pumps are asked for in the order given (D2705).
+    pub fn load_ahead(mut self, chunk: ChunkPos, level: i32) {
+        self.bulk_non_pregen_dirty = true
+        _ = self.dm.add_ticket(chunk.pack(), Ticket.new(TicketType.PortalAhead, level))
+    }
+
+    // Whether the chunk at `k`, whose level is `LIGHT_BORDER`, is there for its `portal_ahead` ticket alone, and
+    // not to light a full one beside it with, so its read can wait for what players wait for.
+    fn only_ahead(self, k: i64) -> bool {
+        var ahead = false
+        for t in self.dm.tickets.tickets_at(k) {
+            if t.kind == TicketType.PortalAhead {
+                ahead = true
+            } else if t.kind.loads() and t.level <= LIGHT_BORDER {
+                return false
+            }
+        }
+        if not ahead { return false }
+        let pos = unpacked(k)
+        for x in pos.x - 1..pos.x + 2 {
+            for z in pos.z - 1..pos.z + 2 {
+                if self.dm.chunk_level(ChunkPos { x: x, z: z }.pack(), false) <= FULL { return false }
+            }
+        }
+        return true
+    }
+
+    // The chunk at `k` came to a full level: its read, and those of the chunks beside it, which light it, go
+    // with the others players wait for where they were asked for ahead.
+    fn read_sooner(mut self, k: i64) {
+        let pos = unpacked(k)
+        for x in pos.x - 1..pos.x + 2 {
+            for z in pos.z - 1..pos.z + 2 {
+                let c = ChunkPos { x: x, z: z }
+                if self.asked_ahead.contains(c.pack()) {
+                    self.asked_ahead.remove(c.pack())
+                    self.asks.push(Ask.Sooner(c))
+                }
+            }
+        }
     }
 
     /// Whether the dry run's view `view` asked for a chunk this live level has a holder for at a
@@ -23815,12 +23865,19 @@ impl Level {
             var control = List<Ask>()
             for a in asks {
                 match a {
-                    Ask.Chunk(_) | Ask.Spawn => batch.push(a),
+                    Ask.Chunk(_) | Ask.Ahead(_) | Ask.Spawn => batch.push(a),
                     Ask.Init(p, what) => {
                         // FINISH can expand a pending decoration into a full
                         // pyramid. Let the original read deliver its snapshot
                         // before admitting the promotion, just like read_again.
                         if what == INIT_WANT or what == INIT_FINISH or queued_for(batch, p) {
+                            batch.push(a)
+                        } else if not self.queue_control(p, a) {
+                            control.push(a)
+                        }
+                    },
+                    Ask.Sooner(p) => {
+                        if queued_for(batch, p) {
                             batch.push(a)
                         } else if not self.queue_control(p, a) {
                             control.push(a)
@@ -23849,7 +23906,7 @@ impl Level {
                 var reads = false
                 for a in next {
                     match a {
-                        Ask.Chunk(_) | Ask.Spawn => reads = true,
+                        Ask.Chunk(_) | Ask.Ahead(_) | Ask.Spawn => reads = true,
                         _ => {},
                     }
                 }
@@ -23865,6 +23922,8 @@ impl Level {
                 Ask.Region(r) => jobs.ask_region(r),
                 Ask.Spawn => jobs.ask_spawn(),
                 Ask.Chunk(p) => jobs.ask_chunk(p),
+                Ask.Ahead(p) => jobs.ask_ahead(p),
+                Ask.Sooner(p) => jobs.ask_sooner(p),
                 Ask.Drop(p) => jobs.drop_chunk(p),
                 Ask.TicketLevel(p, level) => jobs.ticket_level(p, level),
                 Ask.Proto(p, starts) => jobs.ask_proto(p, starts),
@@ -26509,6 +26568,7 @@ impl Level {
         if n == 0 {
             return false
         }
+        self.asked_ahead.remove(k)
         // What decorations changed of its starts since it was read goes in (CAL-2554).
         var loaded = read
         if self.late_loading.contains(k) {
@@ -27075,6 +27135,7 @@ impl Level {
             self.asked.insert(k, n - 1)
         }
         self.dropping.remove(k)
+        self.asked_ahead.remove(k)
         for e in io {
             self.lines.push(e.copy())
         }
@@ -27263,6 +27324,7 @@ impl Level {
         if self.opened and level <= FULL and self.init_asked.contains(k) and not self.finish_asked.contains(k) {
             self.ask_finished(k)
         }
+        if level <= FULL and not self.asked_ahead.is_empty() { self.read_sooner(k) }
         // One held, or read, decorated and no further is full to light only once it's finished,
         // as vanilla lights a chunk only as its neighbours' features are done (CAL-901).
         if self.opened {
@@ -31673,6 +31735,11 @@ impl Level {
             self.parked.push(k)
             return
         }
+        if self.dm.chunk_level(k, false) == LIGHT_BORDER and self.only_ahead(k) {
+            self.asked_ahead.insert(k)
+            self.asks.push(Ask.Ahead(unpacked(k)))
+            return
+        }
         self.asks.push(Ask.Chunk(unpacked(k)))
     }
 
@@ -31702,6 +31769,51 @@ impl Level {
             _ => {},
         }
     }
+}
+
+// The chunks asked for whole since it was last called: "a" for one ahead of a player in a portal, "s" for
+// one of those that's to be read sooner, "r" for any other.
+fn whole_asks(level: mut Level) -> List<String> {
+    var out = List<String>()
+    for a in level.asks {
+        match a {
+            Ask.Ahead(p) => out.push("a{p.x},{p.z}"),
+            Ask.Sooner(p) => out.push("s{p.x},{p.z}"),
+            Ask.Chunk(p) => out.push("r{p.x},{p.z}"),
+            _ => {},
+        }
+    }
+    level.asks.clear()
+    return out
+}
+
+// Chunks loaded ahead of a player in a portal are asked for in the order they're given in (D2705). As
+// another player comes to see some of them, or some light what they see, those go with the rest, and none's
+// asked for twice.
+@test
+fn reads_ahead_go_with_the_rest_once_a_player_sees_them() {
+    var level = Level.new(2, 2)
+    level.set_bounds(0, 16, 0)
+    level.opened = true
+    for (x, z) in [(3, 0), (1, 1), (40, 0), (0, 2), (41, -1), (-1, 0)] { level.load_ahead(ChunkPos { x: x, z: z }, LIGHT_BORDER) }
+    level.pump()
+    let ahead = whole_asks(mut level)
+    assert(ahead == [String("a3,0"), String("a1,1"), String("a40,0"), String("a0,2"), String("a41,-1"), String("a-1,0")], "asked for ahead: {ahead}")
+
+    level.add_player(ChunkPos { x: 0, z: 0 }, 1)
+    level.pump()
+    let seen = whole_asks(mut level)
+    for (x, z) in [(1, 1), (0, 2), (-1, 0), (3, 0)] {
+        assert(seen.filter(|a| a == "s{x},{z}").len() == 1 and not seen.contains("r{x},{z}"), "{x}, {z} isn't read sooner, once: {seen}")
+    }
+    assert(seen.contains("r0,0") and seen.contains("r2,2"), "the player's own chunks aren't asked for: {seen}")
+    assert(seen.filter(|a| a.starts_with("s")).len() == 4 and seen.filter(|a| a.starts_with("a")).is_empty(), "others are read sooner: {seen}")
+
+    // One a player already sees isn't asked for again.
+    level.load_ahead(ChunkPos { x: 2, z: 2 }, LIGHT_BORDER)
+    level.pump()
+    let again = whole_asks(mut level)
+    assert(again.is_empty(), "asked for again: {again}")
 }
 
 @test
@@ -42000,6 +42112,7 @@ fn body(loaded: own Loaded) -> Body {
 fn queued_for(batch: List<Ask>, pos: ChunkPos) -> bool {
     for ask in batch {
         if let Ask.Chunk(p) = ask { if p == pos { return true } }
+        if let Ask.Ahead(p) = ask { if p == pos { return true } }
         if let Ask.Init(p, what) = ask { if p == pos and what == INIT_WANT { return true } }
     }
     return false

@@ -491,7 +491,7 @@ import world.item.{ItemStack, SentOffers, SentStack, WornSlot, WornSlots, is_ite
 import world.modes.{Difficulty, GameType, PreviousGameType}
 import world.poi.{BEE_HOME_TYPES, MEETING, HOME, LIGHTNING_ROD, NETHER_PORTAL, Occupancy, TEST_INSTANCE, VILLAGE_TYPES, types_of}
 import world.villager_brain.{ALL_ACQUIRABLE_JOBS}
-import world.portal.{Heights, PortalSite, Rect, exit_target, free_position, largest_rectangle, largest_rectangle_reading, portal_site, portal_site_reading, relative_position}
+import world.portal.{Heights, PortalSite, Rect, exit_target, free_position, largest_rectangle, largest_rectangle_reading, portal_site, portal_site_reading, relative_position, spiral}
 import world.path_finder.{Node as PathNode}
 import world.pos.{BlockPos, ChunkPos}
 import world.change_log.{CHANGE_ENTITY_PUT, CHANGE_ITEM_MADE, CHANGE_ITEM_TAKEN, ChangeCause, ItemNote, same_tag as same_data, slot_stack, slots_held, tag_bytes, with_slots}
@@ -9112,8 +9112,15 @@ const DISK_BUSY_S: i64 = 150
 // (CAL-526): `FULL`'s 33; `STRUCTURE_STARTS`' and `EMPTY`'s 44, `FULL`'s generation reaching 11
 // chunks out to them.
 const FULL_STATUS_LEVEL: i32 = 33
+// The last level before `FULL`'s, of a chunk that lights a full one beside it.
+const LIGHT_STATUS_LEVEL: i32 = 34
 const STARTS_STATUS_LEVEL: i32 = 44
 const EMPTY_STATUS_LEVEL: i32 = 44
+// The ticks between what loads ahead of a player who waits in a nether portal, `portal_ahead`.
+const PORTAL_AHEAD_EVERY: i32 = 5
+// How many ticks before they go that begins at the earliest. A world can keep its portals shut with a
+// wait of days, where one who stands in a portal shouldn't have the other side loaded.
+const PORTAL_AHEAD_FROM: i32 = 200
 // `ChunkLevel.byStatus(BIOMES)`, the level at or below which a holder's chunk is read for a biome,
 // `getNoiseBiome`'s `getChunk` (CAL-1263).
 const BIOMES_STATUS_LEVEL: i32 = 44
@@ -32243,6 +32250,16 @@ impl Network {
         if not record {
             self.saved_spawn_state_for_test = none
         }
+    }
+
+    /// The world's spawn as it is with the border, `effective_respawn`.
+    pub fn effective_spawn_for_test(self) -> BlockPos {
+        return self.effective_respawn.pos
+    }
+
+    /// The mobs of each category that count for how many may spawn in the level `d`, `spawn_state_of`.
+    pub fn counted_mobs_for_test(mut self, d: usize) -> List<i32> {
+        return self.spawn_state_of(d, 0, List<SpawnerPlayer>()).counts
     }
 
     pub fn last_spawn_state_for_test(self) -> SpawnState? {
@@ -106436,10 +106453,13 @@ impl Network {
             return
         }
         var goes = false
+        var waits = false
         if p.inside {
             p.inside = false
             if can_use_portal(con) {
-                goes = p.time >= self.portal_wait(con, p)
+                let wait = self.portal_wait(con, p)
+                goes = p.time >= wait
+                waits = not goes and wait - p.time <= PORTAL_AHEAD_FROM
                 p.time += 1
             }
         } else {
@@ -106450,6 +106470,9 @@ impl Network {
                 con.player.portal = some(p)
             }
             con.player.portal_known = none
+            if waits and p.time % PORTAL_AHEAD_EVERY == 1 {
+                self.portal_ahead(con)
+            }
             return
         }
         con.player.portal = some(p)
@@ -106478,6 +106501,85 @@ impl Network {
             self.portal_travel(mut con, exit)
         }
         con.player.portal_known = none
+    }
+
+    // What the way of the nether portal the player waits in reads, loaded while they wait, so the
+    // server's thread needn't wait for it as they go. Vanilla loads none of it before, one chunk
+    // after the other, and where the other side was never generated that takes seconds. Asked again
+    // every few ticks, as what's to load next depends on what's there, and as its tickets run out
+    // soon after nobody waits: first what the search for a portal reads; then the chunks with one,
+    // or those where one would be built, `portal_site`, and those the ticket of a player who comes
+    // out keeps loaded, `load_portal`. Nothing's built or chosen here. They're held one level short
+    // of full, so until the player goes nothing in the game finds them loaded, and the trip itself
+    // makes them full, which reads no more, as the chunks beside them are held too (D2705).
+    fn portal_ahead(mut self, con: Connection) {
+        if self.dry != none or not self.chunk_priority_allowed() { return }
+        let t = self.traveller_of(con) else return
+        if t.end or t.gateway or t.spectator { return }
+        let to = self.portal_target(t.from) else return
+        if self.dim_is(to, "the_nether") and not self.world.nether_portals { return }
+        let aim = self.portal_aim(t, to)
+        let center = aim.chunk()
+        let radius = self.portal_radius(to)
+        let r = radius.floor_div(16) + 1
+        var exits = List<ChunkPos>()
+        var middle = center
+        if radius > 16 {
+            for cx in center.x - r..center.x + r + 1 {
+                for cz in center.z - r..center.z + r + 1 {
+                    self.levels[to].load_ahead(ChunkPos { x: cx, z: cz }, EMPTY_STATUS_LEVEL)
+                }
+            }
+            if not self.levels[to].pois_known(center, r) { return }
+            for cx in center.x - r + 1..center.x + r {
+                for cz in center.z - r + 1..center.z + r {
+                    let c = ChunkPos { x: cx, z: cz }
+                    if self.levels[to].poi_first_invalid(c) >= 0 and not self.levels[to].reached(c, EMPTY_STATUS_LEVEL, false) { return }
+                }
+            }
+            var nearest = i64.MAX
+            for pos in self.portal_points(to, aim, radius) {
+                let c = ChunkPos { x: pos.x >> 4, z: pos.z >> 4 }
+                if not exits.contains(c) { exits.push(c) }
+                let (dx, dy, dz) = (i64(pos.x) - i64(aim.x), i64(pos.y) - i64(aim.y), i64(pos.z) - i64(aim.z))
+                let d = dx * dx + dy * dy + dz * dz
+                if d < nearest {
+                    nearest = d
+                    middle = c
+                }
+            }
+        }
+        if exits.is_empty() {
+            // The chunks of the spiral's columns, in the order `portal_site_reading` comes to them, then
+            // what a frame at its edge has past them.
+            for (x, z) in spiral(aim.x, aim.z, 16) {
+                let c = ChunkPos { x: x >> 4, z: z >> 4 }
+                if not exits.contains(c) { exits.push(c) }
+            }
+            for cx in (aim.x - 17) >> 4..((aim.x + 18) >> 4) + 1 {
+                for cz in (aim.z - 17) >> 4..((aim.z + 18) >> 4) + 1 {
+                    let c = ChunkPos { x: cx, z: cz }
+                    if not exits.contains(c) { exits.push(c) }
+                }
+            }
+        }
+        // Each with those about it by x, then by z, as the trip would have them made (D2335): in what
+        // order chunks are decorated changes their blocks, and with those where a portal's built.
+        // The first is decorated after all about it but the last, as on the trip: it's to be full there, and
+        // waits for more than they do.
+        for (x, z) in [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (0, 0)] {
+            self.levels[to].load_ahead(ChunkPos { x: exits[0].x + x, z: exits[0].z + z }, LIGHT_STATUS_LEVEL)
+        }
+        for c in exits { self.load_ahead_around(to, c, 1) }
+        self.load_ahead_around(to, middle, PORTAL_RADIUS + 1)
+    }
+
+    fn load_ahead_around(mut self, d: usize, center: ChunkPos, r: i32) {
+        for cx in center.x - r..center.x + r + 1 {
+            for cz in center.z - r..center.z + r + 1 {
+                self.levels[d].load_ahead(ChunkPos { x: cx, z: cz }, LIGHT_STATUS_LEVEL)
+            }
+        }
     }
 
     // The plugins' `portal_use` for the player about to go through the portal `p`, its way read:
@@ -148462,6 +148564,12 @@ impl Network {
 
     pub fn chunk_full_for_test(self, d: usize, cx: i32, cz: i32) -> bool {
         return self.levels[d].full(ChunkPos { x: cx, z: cz })
+    }
+
+    /// Whether the chunk at `cx`, `cz` in level `d` was read, or made, as far as one a portal leads to is
+    /// ahead of a trip.
+    pub fn chunk_ready_for_test(self, d: usize, cx: i32, cz: i32) -> bool {
+        return self.levels[d].reached(ChunkPos { x: cx, z: cz }, LIGHT_STATUS_LEVEL, false)
     }
 
     /// Whether the chunk at `cx`, `cz` in level `d` has the ticket the server's thread's block
