@@ -4,7 +4,9 @@
 /// the first doesn't take over, and a replay goes the same way; a version that doesn't go on from the
 /// one before, a plugin that's gone and an override for another stop the start, or keep only that world
 /// closed where it's opened while the server runs (CAL-3448); a hot restart into such a start leaves the
-/// old server running, told why; a wrapper that's gone stops the start too; an owner can have what's kept cleared, and
+/// old server running, told why; a start that fails for another reason, cold or as a restart that had
+/// taken over, leaves what's kept as it was; a refused start says that a plugin it misses is quarantined,
+/// and isn't tried again after a crash; a wrapper that's gone stops the start too; an owner can have what's kept cleared, and
 /// then another goes on in turn; a damaged file stops the start and stays as it is till then; a dimension opened while its plugin is disabled isn't pinned to the next
 /// one, and one that's deleted keeps no pins; and a save that fails as one opens doesn't make a replay
 /// differ.
@@ -14,6 +16,7 @@ import calcite.{main as server_main}
 import plugin.bundle.{native_ext}
 import std.env.{os, variable}
 import std.fs.{copy_dir_all, exists, list, make_dir_all, read, remove_dir_all, remove_file, temp_dir, walk, write, write_text}
+import std.net.{Net}
 import std.path.{join}
 import std.process.{Child, Command, Stdio, current_exe, exit}
 import storage.generators.{PinPart, generators_path, load_generators}
@@ -102,8 +105,8 @@ fn code(target: str, priority: i32, block: str) -> String {
     return CODE.replace("TARGET", target).replace("PRIORITY", "{priority}").replace("BLOCK", block)
 }
 
-fn started(exe: String, startup: String) -> Child {
-    let command = Command.new(exe).args(["--port", "0"]).dir(startup).env("CALCITE_CI_ROLE", "server")
+fn started(exe: String, startup: String, port: u16 = 0, more: List<String> = []) -> Child {
+    let command = Command.new(exe).args([String("--port"), "{port}"]).args(more).dir(startup).env("CALCITE_CI_ROLE", "server")
     return command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()!
 }
 
@@ -245,6 +248,67 @@ fn kept_running(exe: String, startup: String) {
     version(startup, "islands", "2.0.0", ">=1.0, <2")
 }
 
+// A start with a version of `islands` that goes on, but on a port that's taken: the one from before still
+// fits the world, and what's asked for is still to do.
+fn failed_later(exe: String, startup: String) {
+    let world = join(startup.copy(), "world")
+    let before = read(generators_path(world))!
+    let asks = join(world.copy(), "data/calcite/clear-generators")
+    version(startup, "islands", "3.0.0", ">=1.0, <3")
+    let net = Net.new()!
+    let port = net.listen("127.0.0.1", 0)!
+    for clearing in [false, true] {
+        if clearing { write(asks, [])! }
+        var console = Console { server: started(exe, startup, port: port) }
+        _ = console.end()
+        if console.heard(0, "Done (") or not console.heard(0, "FAILED TO BIND TO PORT") { console.give_up("the port wasn't taken") }
+        if console.heard(0, "was cleared") { console.give_up("what's kept was cleared") }
+        assert(read(generators_path(world))! == before and exists(asks) == clearing, "a start that failed changed what's kept")
+    }
+    net.free()
+    remove_file(asks)!
+    version(startup, "islands", "2.0.0", ">=1.0, <2")
+}
+
+// A restart into a version that goes on, which ends right after it took over: the old server saves its own
+// again.
+fn taken_back(exe: String, startup: String) {
+    let file = generators_path(join(startup.copy(), "world"))
+    let before = read(file)!
+    var console = Console { server: started(exe, startup, more: [String("--hot-test"), String("files")]) }
+    console.hear(0, "Done (")
+    version(startup, "islands", "3.0.0", ">=1.0, <3")
+    write_text(join(startup.copy(), "hot-test-once.txt"), "die=go:exit\ndie=cold:exit\n")!
+    console.enter("restart")
+    console.hear(0, "RESTART FAILED after the new process took over")
+    if not console.heard(0, "goes on with them as version 3.0.0") { console.give_up("the new process didn't take the world on") }
+    assert(read(file)! == before, "the new process's stayed")
+    console.stop()
+    version(startup, "islands", "2.0.0", ">=1.0, <2")
+}
+
+// The plugin is there, but quarantined: the start says so, and how to let it back without a server.
+fn quarantined(exe: String, startup: String) {
+    let list_file = join(startup.copy(), "calcite-quarantine.json")
+    write_text(list_file.copy(), "\{\"held\":[\{\"id\":1,\"kind\":\"plugin\",\"plugin\":\"islands\"\}],\"next\":2\}\n")!
+    refused(exe, startup, ["islands 2.0.0 generated part of the chunks in {EVERYWHERE}, and now it doesn't", String("it crashed the server and is quarantined"), String("delete its entry from calcite-quarantine.json")])
+    remove_file(list_file)!
+}
+
+// The server crashes, and the start after that is refused: the supervisor ends, and tries no more.
+fn crashed(exe: String, startup: String, fixtures: String) {
+    give_settings(startup, String("crash-guard=true\ntrusted-plugins=islands\n"))
+    var console = Console { server: started(exe, startup, more: [String("--crash-test"), String("files")]) }
+    console.hear(0, "Done (")
+    remove_file(join(startup.copy(), "plugins/islands.{native_ext()}"))!
+    write_text(join(startup.copy(), "crash-test-now.txt"), "panic\n")!
+    let ended = console.end()
+    let crashes = console.lines.filter(|line| line.contains("The server crashed (")).len()
+    if crashes != 1 or ended.success() or not console.heard(0, "put an empty file named data/calcite/clear-generators") { console.give_up("{crashes} crashes, and it {ended}") }
+    copy_file(fixtures, startup, "islands.{native_ext()}")
+    settings(startup)
+}
+
 // `around` wraps a stage of a world that's vanilla's otherwise. Without it the world doesn't start, with
 // no plugin left at all.
 fn unwrapped(exe: String, startup: String, fixtures: String) {
@@ -329,8 +393,14 @@ fn run(fixtures: String) {
     version(startup, "islands", "2.0.0", ">=1.0, <2")
     told(session(exe, startup, 4800, "diamond_block"), ["islands generated part of the chunks in {EVERYWHERE} with version 1.0.0, and goes on with them as version 2.0.0."])
     assert(pinned(world) == ["islands 2.0.0"], "{pinned(world)}")
-    // Windows has no hot restart.
-    if os() != "windows" { kept_running(exe, startup) }
+    failed_later(exe, startup)
+    quarantined(exe, startup)
+    // Windows has no hot restart, and no start after a crash.
+    if os() != "windows" {
+        kept_running(exe, startup)
+        taken_back(exe, startup)
+        crashed(exe, startup, fixtures)
+    }
 
     // A dimension opened while the server runs is pinned as it opens.
     copy_file(fixtures, startup, "maker.{ext}")

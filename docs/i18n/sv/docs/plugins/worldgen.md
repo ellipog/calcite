@@ -54,7 +54,7 @@ Anrop körs på flera arbetartrådar samtidigt, så leverantören får inte beh�
 
 När pluginen har stängts av genereras inga nya chunkar i de dimensioner den genererar i förrän servern startas om med en plugin som fungerar. Varken nästa anspråk eller vanilla tar över, eftersom deras chunkar inte skulle passa resten av världen. Chunkar som redan är sparade laddas fortfarande.
 
-Världen sparar vilka plugins som genererar var och en av dess dimensioner, med version och ordning, i `data/calcite/generators.dat` i sin mapp. Servern sparar filen innan den genererar den första chunken och jämför den vid varje start. En plugin som är ny för världen läggs till. Om den skulle ersätta en som redan har genererat en del av världen fortsätter den gamla, oavsett prioritet. En värld där ingen plugin genererar har ingen sådan fil.
+Världen sparar vilka plugins som genererar var och en av dess dimensioner, med version och ordning, i `data/calcite/generators.dat` i sin mapp. Servern sparar filen innan den sparar den första chunken och jämför den vid varje start. En plugin som är ny för världen läggs till. Om den skulle ersätta en som redan har genererat en del av världen fortsätter den gamla, oavsett prioritet. En värld där ingen plugin genererar har ingen sådan fil.
 
 Servern startar inte om nya chunkar kanske inte passar ihop med de sparade: när en plugin i filen saknas, genererar mindre än förut, körs i en annan ordning eller har en version som inte fortsätter från den som är sparad där, eller när `plugins/overrides.toml` väljer en annan. Det gäller även omslutningar. Om en plugin öppnar en sådan värld medan servern körs är det bara den världen som förblir stängd.
 
