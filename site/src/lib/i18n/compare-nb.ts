@@ -28,7 +28,7 @@ export const COMPARE_NB: CompareDict = {
 			{
 				want: 'Du vil ha mods',
 				pick: '[Fabric](https://fabricmc.net/use/server/), [NeoForge](https://neoforged.net/) eller [Calcite](/plugins/create)',
-				text: 'Skal du ha en modpack, velger du Fabric eller NeoForge, alt etter hva modsene i den er laget for. Calcite laster ikke mods, men en mod kan porteres til den som en plugin. Den første store er [Create Onward](/plugins/create), en uoffisiell portert versjon av Create med tog og bevegelige maskiner. Spillerne trenger Fabric-modden som hører til, og må bygge den selv.',
+				text: 'Skal du ha en modpack, velger du Fabric eller NeoForge, alt etter hva modsene i den er laget for. Calcite laster ikke mods, men en mod kan porteres til den som en plugin. Den første store er [Create Onward](/plugins/create), en uoffisiell portert versjon av Create med tog og bevegelige maskiner. Spillerne trenger [Fabric-modden som hører til](https://github.com/ellipog/create-onward/releases/latest).',
 			},
 			{
 				want: 'Du har mange spillere som er langt fra hverandre',
@@ -82,11 +82,11 @@ export const COMPARE_NB: CompareDict = {
 			},
 			{
 				q: 'Kan en Minecraft-server starte på nytt uten å kicke spillerne?',
-				a: 'Calcite kan det, på Linux og macOS. Den nye prosessen tar over tilkoblingene, så spillerne blir i verdenen og merker bare en kort pause. [Det tok 0,14 sekunder](/docs/hosting#how-long-it-takes) med to spillere i en liten verden, og tar lengre tid når det er mer å lagre. Med andre servere kan en proxy som [Velocity](https://papermc.io/software/velocity) flytte spillerne til en annen server mens den ene starter på nytt.',
+				a: 'Calcite kan det, på Linux og macOS. Den nye prosessen tar over tilkoblingene, så spillerne blir i verdenen og merker bare en kort pause. [Det tok 0,14 sekunder](/docs/hosting#how-long-it-takes) med to spillere i en liten verden, og tar lengre tid når det er mer å lagre. Med andre servere kan en proxy som [Velocity](https://papermc.io/software/velocity) flytte spillerne til en annen server mens den ene starter på nytt. Guiden har [stegene for hver måte](/docs/restart-without-kicking).',
 			},
 			{
 				q: 'Kan en server kjøre Create og plugins samtidig?',
-				a: 'På Calcite kjører Create som en plugin ved siden av de andre: [Create Onward](/plugins/create), en uoffisiell portert versjon. Spillerne trenger Fabric-modden som hører til, og må bygge den selv. Create selv er en mod for NeoForge, som ikke laster Paper-plugins.',
+				a: 'På Calcite kjører Create som en plugin ved siden av de andre: [Create Onward](/plugins/create), en uoffisiell portert versjon. Spillerne trenger [Fabric-modden som hører til](https://github.com/ellipog/create-onward/releases/latest). Create selv er en mod for NeoForge, som ikke laster Paper-plugins. Guiden har [stegene, og to andre måter](/docs/create-server).',
 			},
 			{
 				q: 'Kan jeg flytte verdenen min fra vanilla eller Paper til Calcite?',

@@ -28,7 +28,7 @@ export const COMPARE_PT: CompareDict = {
 			{
 				want: 'Você quer mods',
 				pick: '[Fabric](https://fabricmc.net/use/server/), [NeoForge](https://neoforged.net/) ou [Calcite](/plugins/create)',
-				text: 'Para um modpack, escolha Fabric ou NeoForge, dependendo de para qual dos dois os mods dele foram feitos. O Calcite não carrega mods, mas um mod pode ser portado para ele como plugin. O primeiro port grande é o [Create Onward](/plugins/create), uma versão não oficial do Create com os trens e as máquinas móveis. Os jogadores precisam do mod dele para Fabric e têm que compilá-lo por conta própria.',
+				text: 'Para um modpack, escolha Fabric ou NeoForge, dependendo de para qual dos dois os mods dele foram feitos. O Calcite não carrega mods, mas um mod pode ser portado para ele como plugin. O primeiro port grande é o [Create Onward](/plugins/create), uma versão não oficial do Create com os trens e as máquinas móveis. Os jogadores precisam [do mod dele para Fabric](https://github.com/ellipog/create-onward/releases/latest).',
 			},
 			{
 				want: 'Você tem muitos jogadores, longe uns dos outros',
@@ -82,11 +82,11 @@ export const COMPARE_PT: CompareDict = {
 			},
 			{
 				q: 'Dá para reiniciar um servidor de Minecraft sem derrubar os jogadores?',
-				a: 'Com o Calcite, sim, no Linux e no macOS. O novo processo assume as conexões, então os jogadores continuam no mundo e só notam uma pausa curta. [Levou 0,14 segundo](/docs/hosting#how-long-it-takes) com dois jogadores em um mundo pequeno, e leva mais quando há mais para salvar. Com outros servidores, um proxy como o [Velocity](https://papermc.io/software/velocity) pode passar os jogadores para outro servidor enquanto um reinicia.',
+				a: 'Com o Calcite, sim, no Linux e no macOS. O novo processo assume as conexões, então os jogadores continuam no mundo e só notam uma pausa curta. [Levou 0,14 segundo](/docs/hosting#how-long-it-takes) com dois jogadores em um mundo pequeno, e leva mais quando há mais para salvar. Com outros servidores, um proxy como o [Velocity](https://papermc.io/software/velocity) pode passar os jogadores para outro servidor enquanto um reinicia. O guia tem [o passo a passo de cada jeito](/docs/restart-without-kicking).',
 			},
 			{
 				q: 'Um servidor pode rodar o mod Create e plugins juntos?',
-				a: 'No Calcite, o Create roda como um plugin ao lado dos outros: o [Create Onward](/plugins/create), um port não oficial. Os jogadores precisam do mod dele para Fabric e têm que compilá-lo por conta própria. O Create em si é um mod para NeoForge, que não carrega plugins do Paper.',
+				a: 'No Calcite, o Create roda como um plugin ao lado dos outros: o [Create Onward](/plugins/create), um port não oficial. Os jogadores precisam [do mod dele para Fabric](https://github.com/ellipog/create-onward/releases/latest). O Create em si é um mod para NeoForge, que não carrega plugins do Paper. O guia tem [o passo a passo e outros dois jeitos](/docs/create-server).',
 			},
 			{
 				q: 'Posso levar meu mundo do vanilla ou do Paper para o Calcite?',

@@ -28,7 +28,7 @@ export const COMPARE_DE: CompareDict = {
 			{
 				want: 'Du willst Mods',
 				pick: '[Fabric](https://fabricmc.net/use/server/), [NeoForge](https://neoforged.net/) oder [Calcite](/plugins/create)',
-				text: 'Für ein Modpack nimmst du Fabric oder NeoForge, je nachdem, wofür seine Mods gemacht sind. Calcite lädt keine Mods, aber eine Mod lässt sich als Plugin portieren. Die erste große ist [Create Onward](/plugins/create), eine inoffizielle Portierung von Create mit Zügen und beweglichen Maschinen. Die Spieler brauchen dazu die Mod für Fabric und müssen sie selbst kompilieren.',
+				text: 'Für ein Modpack nimmst du Fabric oder NeoForge, je nachdem, wofür seine Mods gemacht sind. Calcite lädt keine Mods, aber eine Mod lässt sich als Plugin portieren. Die erste große ist [Create Onward](/plugins/create), eine inoffizielle Portierung von Create mit Zügen und beweglichen Maschinen. Die Spieler brauchen dazu [die Mod für Fabric](https://github.com/ellipog/create-onward/releases/latest).',
 			},
 			{
 				want: 'Du hast viele Spieler, die weit voneinander entfernt sind',
@@ -82,11 +82,11 @@ export const COMPARE_DE: CompareDict = {
 			},
 			{
 				q: 'Kann ein Minecraft-Server neu starten, ohne die Spieler rauszuwerfen?',
-				a: 'Calcite kann das unter Linux und macOS. Der neue Prozess übernimmt die Verbindungen. Die Spieler bleiben in der Welt und merken nur eine kurze Pause. [Das dauerte 0,14 Sekunden](/docs/hosting#how-long-it-takes) mit zwei Spielern in einer kleinen Welt und dauert länger, wenn mehr zu speichern ist. Bei anderen Servern kann ein Proxy wie [Velocity](https://papermc.io/software/velocity) die Spieler auf einen anderen Server verschieben, während einer neu startet.',
+				a: 'Calcite kann das unter Linux und macOS. Der neue Prozess übernimmt die Verbindungen. Die Spieler bleiben in der Welt und merken nur eine kurze Pause. [Das dauerte 0,14 Sekunden](/docs/hosting#how-long-it-takes) mit zwei Spielern in einer kleinen Welt und dauert länger, wenn mehr zu speichern ist. Bei anderen Servern kann ein Proxy wie [Velocity](https://papermc.io/software/velocity) die Spieler auf einen anderen Server verschieben, während einer neu startet. Die Anleitung nennt [die Schritte für jeden Weg](/docs/restart-without-kicking).',
 			},
 			{
 				q: 'Kann ein Server Create und Plugins zusammen ausführen?',
-				a: 'Auf Calcite läuft Create als Plugin neben den anderen: [Create Onward](/plugins/create), eine inoffizielle Portierung. Die Spieler brauchen dazu die Mod für Fabric und müssen sie selbst kompilieren. Create selbst ist eine Mod für NeoForge, und dort laufen keine Paper-Plugins.',
+				a: 'Auf Calcite läuft Create als Plugin neben den anderen: [Create Onward](/plugins/create), eine inoffizielle Portierung. Die Spieler brauchen dazu [die Mod für Fabric](https://github.com/ellipog/create-onward/releases/latest). Create selbst ist eine Mod für NeoForge, und dort laufen keine Paper-Plugins. Die Anleitung nennt [die Schritte und zwei andere Wege](/docs/create-server).',
 			},
 			{
 				q: 'Kann ich meine Welt von Vanilla oder Paper zu Calcite übertragen?',
