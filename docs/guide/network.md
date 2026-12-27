@@ -42,6 +42,7 @@ If you already have a server, move its files into `servers/survival/`, or whatev
 | Part | What it's for |
 | --- | --- |
 | The top of the file | The network itself: the port, who takes new players, what the server list shows |
+| `[menu]` | How the menu of the servers looks, which players open from Esc |
 | `[defaults]` | Settings for every server |
 | `[profiles.NAME]` | Settings for the servers that ask for them. You choose the name, and any number of servers can use one |
 | `[servers.ID]` | One server. The ID is its folder's name and what players type after `/server` |
@@ -57,6 +58,11 @@ entry = "lobby"
 motd = "Our network"
 icon = "icon.png"
 
+[menu]
+icon = "compass"
+button = "Change server"
+title = "Where to?"
+
 [defaults]
 view-distance = 10
 
@@ -65,6 +71,7 @@ idle = true
 tick-rate = 10
 gamemode = "adventure"
 difficulty = "peaceful"
+menu-icon = "nether_star"
 rules = { pvp = false, fall_damage = false }
 
 [servers.lobby]
@@ -80,6 +87,7 @@ menu = false
 [servers.survival]
 name = "Survival"
 difficulty = "hard"
+menu-icon = "iron_sword"
 rules = { keep_inventory = true }
 deep-sleep = true
 deep-sleep-after-seconds = 300
@@ -110,6 +118,7 @@ These work in `[defaults]`, in a profile and in a server:
 | `idle` | `true` stops the world, as `/tick freeze` does: no mobs, growth, time or weather. Players still move, chat and use commands |
 | `tick-rate` | How many ticks a second the server runs, from 1 to 10000. 20 by default |
 | `menu` | `false` leaves the server out of the menu. `/server` still goes there |
+| `menu-icon` | The [icon](#icons) before the server's name in the menu. None by default |
 
 These are for one server alone:
 
@@ -119,6 +128,36 @@ These are for one server alone:
 | `profile` | The profile it uses |
 
 `server-port`, `server-ip` and `online-mode` are the network's, so a server can't have its own. Nor can it have `velocity-forwarding`, `velocity-secret`, `crash-guard`, `crash-keep-players` or `record-inputs`.
+
+## The menu
+
+Players open it from Esc. It has a button for each server but the one they're on. These settings go under `[menu]`, and you can leave out any of them:
+
+| Setting | What it does |
+| --- | --- |
+| `button` | The text of the button on the Esc screen |
+| `title` | The text at the top of the menu |
+| `icon` | The [icon](#icons) before both texts |
+
+Without `button` or `title`, players see **Servers** in their own language. A text you write is the same for everyone.
+
+With other buttons of this kind on the Esc screen, from a data pack or from `bug-report-link`, the game shows one button that opens a list of them all.
+
+### Icons
+
+An icon is as tall as the text beside it. It's one of the game's own pictures, so players download nothing. `icon` under `[menu]` and `menu-icon` both take:
+
+| You write | Players see |
+| --- | --- |
+| `"iron_sword"` | An item, by its name in commands such as `/give` |
+| `"block/grass_block_side"` | One face of a block, by the name of its picture |
+| `"player:Notch"` | A player's head |
+| `""` | No icon, for a server whose profile has one |
+
+- **Most blocks have no flat picture**, only the 3D one in the inventory. Calcite says so as it starts, and you can use one of the block's faces instead.
+- **Names after `block/` or `item/` aren't checked**, as only the game has the pictures. If you see a purple and black square, the name is wrong.
+
+`icon` at the top of the file is something else: your own picture in the server list.
 
 ## Common setups
 
@@ -220,3 +259,4 @@ network.toml: servers.lobby.idel: there's no such setting here.
 | `there's no [servers.lobby]` | `entry` names a server that isn't in the file |
 | `port 25575 is lobby's rcon.port already` | Give each server a port of its own |
 | `icon.png has to be a PNG of 64 by 64 pixels` | Resize the picture, or save it as PNG |
+| `stone is a block, which has no flat picture` | Use one of its faces, such as `block/stone`, or an item |

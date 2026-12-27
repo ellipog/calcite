@@ -3,9 +3,15 @@
 /// which runs `/server` as if they'd typed it. Vanilla's client shows it by itself, as the dialog's in the
 /// registry a server sends in configuration and in the tags of those two places
 /// (`server.configuration`). A player's configured again by each server they go to, so each sends its own.
+///
+/// Its texts and icons are network.toml's to say. An icon is drawn in the text, as vanilla draws a sprite or
+/// a head there (`ObjectContents`), so it's of the pictures every client has.
 module server.server_menu
 
+import chat.component.{Component, Contents, ObjectInfo, ObjectText}
 import nbt.tag.{Tag}
+import registry.builtin.{builtin_entries, builtin_names}
+import resources.identifier.{Identifier}
 
 /// The dialog's name. A data pack that has one of that name has it shown instead.
 pub const SERVER_MENU: str = "calcite:servers"
@@ -22,27 +28,157 @@ fn compound(fields: List<(str, Tag)>) -> Tag {
     return Tag.Compound(out)
 }
 
-fn translated(key: str) -> Tag {
-    return compound([("translate", Tag.Str(String(key)))])
+/// How the menu looks, and which servers are in it.
+pub struct ServerMenu {
+    /// The icon beside both texts, and what the button on the pause screen and the menu itself are called:
+    /// each empty for none, which has the client say `Servers` in its own language.
+    pub icon: String = String()
+    pub button: String = String()
+    pub title: String = String()
+    /// The ID and the icon of each server in it, which has none where that's empty.
+    pub servers: List<(String, String)> = List<(String, String)>()
 }
 
-/// The menu for players on the server `here`, `servers` being each one that's to be in it, its ID and what
-/// players are told it's called. None where there's no other to go to.
-pub fn server_menu(here: String, servers: List<(String, String)>) -> Tag? {
+// What the parts of a menu's line have between them, which none has in it (`one_line`).
+const BETWEEN: str = "\u{1F}"
+
+impl ServerMenu {
+    /// It as an argument of a server's command line: its icon and its texts, then each server's ID and icon.
+    pub fn line(self) -> String {
+        var parts: List<String> = [self.icon.copy(), self.button.copy(), self.title.copy()]
+        for (id, icon) in self.servers { parts.extend([id.copy(), icon.copy()]) }
+        return parts.join(BETWEEN)
+    }
+
+    /// What such an argument says.
+    pub fn of_line(line: String) -> ServerMenu {
+        let parts = line.split(BETWEEN)
+        if parts.len() < 3 { return ServerMenu {} }
+        var out = ServerMenu { icon: parts[0].copy(), button: parts[1].copy(), title: parts[2].copy() }
+        var i: usize = 3
+        while i + 1 < parts.len() {
+            out.servers.push((parts[i].copy(), parts[i + 1].copy()))
+            i += 2
+        }
+        return out
+    }
+}
+
+/// Whether `text` can be shown on a button or over the menu: something on one line.
+pub fn one_line(text: String) -> bool {
+    for c in text.runes() {
+        if u32(c) < 32 { return false }
+    }
+    return not text.trim().is_empty()
+}
+
+// The items whose picture goes by another name than theirs. A shield has none that's flat.
+const DRAWN_AS: [(str, str); 7] = [("clock", "clock_00"), ("compass", "compass_16"), ("crossbow", "crossbow_standby"), ("debug_stick", "stick"), ("enchanted_golden_apple", "golden_apple"), ("recovery_compass", "recovery_compass_16"), ("tipped_arrow", "tipped_arrow_head")]
+
+// The blocks that have a flat picture as items, by the ends of their names and by name. The others are drawn
+// in 3D or from a block's own pictures. As in 26.4.1's client, whose items' pictures are in `item/`.
+const FLAT_ENDS: [str; 6] = ["_sign", "_door", "_candle", "lantern", "_chain", "_campfire"]
+const NOT_FLAT: [str; 2] = ["sea_lantern", "jack_o_lantern"]
+const FLAT: [str; 35] = [
+    "bamboo", "barrier", "bell", "brewing_stand", "cake", "campfire", "candle", "cauldron", "comparator", "firefly_bush", "flower_pot",
+    "glow_item_frame", "hopper", "ice_crystal", "icicle", "item_frame", "kelp", "leaf_litter", "mangrove_propagule", "nether_sprouts",
+    "nether_wart", "pink_petals", "pitcher_plant", "pointed_dripstone", "repeater", "resin_clump", "sea_pickle", "seagrass", "sniffer_egg",
+    "structure_void", "sugar_cane", "sulfur_spike", "turtle_egg", "wheat", "wildflowers",
+]
+
+// Whether vanilla has a `kind`, `item` or `block`, called `name`.
+fn vanilla_has(kind: str, name: String) -> bool {
+    let kinds = builtin_names()
+    for i in 0..kinds.len() {
+        if kinds[i] == kind { return builtin_entries(i).contains(name.copy()) }
+    }
+    return false
+}
+
+fn among(names: List<str>, name: String) -> bool {
+    for n in names {
+        if name == n { return true }
+    }
+    return false
+}
+
+// The picture of the item `name`, without the `item/` they're all in.
+fn drawn_as(name: String) -> String ! String {
+    if not vanilla_has("item", name) { fail "there's no item called {name}" }
+    for (item, picture) in DRAWN_AS {
+        if name == item { return String(picture) }
+    }
+    if name == "shield" { fail String("a shield has no flat picture. Choose another item") }
+    if not vanilla_has("block", name) { return name.copy() }
+    // One that's waxed looks as it did.
+    let plain = name.trim_prefix("waxed_")
+    var flat = among(FLAT.to_list(), plain)
+    for end in FLAT_ENDS { flat = flat or plain.ends_with(end) }
+    if not flat or among(NOT_FLAT.to_list(), plain) { fail "{name} is a block, which has no flat picture. Say one of its faces, such as block/stone or block/grass_block_side" }
+    return plain
+}
+
+/// The icon `text` says, as a text that has it drawn: an item by its name, such as `iron_sword`; a picture of
+/// the client's by its path, such as `block/grass_block_side` or `item/clock_32`, which isn't checked, as
+/// only clients have them; or a player's head, `player:NAME`. Fails with what's wrong with it.
+pub fn icon_text(text: String) -> Component ! String {
+    if text.starts_with("player:") {
+        let name = text[7..].copy()
+        var fine = name.len() >= 1 and name.len() <= 16
+        for b in name.to_bytes() { fine = fine and ((b >= 48 and b <= 57) or (b >= 65 and b <= 90) or b == 95 or (b >= 97 and b <= 122)) }
+        if not fine { fail "{name} can't be a player's name" }
+        return drawn(ObjectInfo.Player(compound([("name", Tag.Str(name))]), true))
+    }
+    let ok(at) = Identifier.parse(text.copy()) else fail "it has to be an item, such as iron_sword, a picture of the game's, such as block/stone, or a player's head, such as player:Notch"
+    var atlas = String("items")
+    var picture = at.copy()
+    if at.path.starts_with("block/") {
+        atlas = String("blocks")
+    } else if not at.path.starts_with("item/") {
+        if at.namespace != "minecraft" or at.path.contains("/") { fail "a picture's path starts with item/ or block/" }
+        picture.path = "item/{try drawn_as(at.path)}"
+    }
+    return drawn(ObjectInfo.Atlas(Identifier { namespace: "minecraft", path: atlas }, picture))
+}
+
+// A text that's the picture alone. Read out, or where it can't be drawn, it's nothing.
+fn drawn(info: own ObjectInfo) -> Component {
+    return Component { contents: Contents.Object(ObjectText { info: info, fallback: some(Box(Component.empty())) }), extra: List<Component>() }
+}
+
+// `text` with `icon` before it, where there's one.
+fn with_icon(icon: String, text: own Component) -> Tag {
+    if icon.is_empty() { return text.to_nbt() }
+    let ok(picture) = icon_text(icon) else return text.to_nbt()
+    var out = Component.empty()
+    out.extra = [picture, Component.literal(" "), text]
+    return out.to_nbt()
+}
+
+// What the menu or its button is called: what it's said to be, or else the client's own word.
+fn called(said: String) -> Component {
+    return if said.is_empty() { Component.translatable(TITLE, []) } else { Component.literal(said) }
+}
+
+/// The menu for players on the server `here`, as `menu` has it, `names` being what players are told each of
+/// its servers is called. None where there's no other to go to.
+pub fn server_menu(here: String, menu: ServerMenu, names: List<String>) -> Tag? {
     var buttons = List<Tag>()
-    for (id, name) in servers {
+    for i in 0..menu.servers.len() {
+        let (id, icon) = menu.servers[i].copy()
         if id == here { continue }
+        let label = with_icon(icon, Component.literal(if i < names.len() { names[i].copy() } else { id.copy() }))
         let runs = compound([("type", Tag.Str(String("minecraft:run_command"))), ("command", Tag.Str("/server {id}"))])
-        buttons.push(compound([("label", Tag.Str(name.copy())), ("width", Tag.Int(200)), ("action", runs)]))
+        buttons.push(compound([("label", label), ("width", Tag.Int(200)), ("action", runs)]))
     }
     if buttons.is_empty() { return none }
     let columns = if buttons.len() > ONE_COLUMN { 2i32 } else { 1i32 }
     return some(compound([
         ("type", Tag.Str(String("minecraft:multi_action"))),
-        ("title", translated(TITLE)),
-        ("external_title", translated(TITLE)),
+        ("title", with_icon(menu.icon, called(menu.title))),
+        ("external_title", with_icon(menu.icon, called(menu.button))),
         ("actions", Tag.List(buttons)),
         ("columns", Tag.Int(columns)),
-        ("exit_action", compound([("label", translated("gui.back")), ("width", Tag.Int(200))])),
+        ("exit_action", compound([("label", Component.translatable("gui.back", []).to_nbt()), ("width", Tag.Int(200))])),
     ]))
 }

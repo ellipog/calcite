@@ -61,6 +61,11 @@ online-mode = true
 motd = "La nostra rete"
 icon = "icona.png"
 
+[menu]
+icon = "compass"
+button = "Cambia server"
+title = "Dove vuoi andare?"
+
 [defaults]
 view-distance = 10
 
@@ -116,6 +121,14 @@ max = 500
 | `motd` | quello di `entry` | Il testo nella lista dei server. Vince su `[defaults]` e sul profilo di `entry` |
 | `icon` | `server-icon.png` nella cartella di `entry` | L'immagine nella lista dei server: un PNG di 64×64 pixel, col percorso a partire da `network.toml` |
 
+### Chiavi di `[menu]`
+
+| Chiave | Predefinito | Cosa fa |
+| --- | --- | --- |
+| `button` | "Server", nella lingua del client | Il testo del pulsante in Esc |
+| `title` | come sopra | Il titolo della finestra |
+| `icon` | nessuna | L'[icona](#le-icone-del-menu) davanti ai due testi |
+
 ### Chiavi di `[defaults]`, di un profilo e di un server
 
 | Chiave | Cosa fa |
@@ -123,6 +136,7 @@ max = 500
 | `idle` | `true` tiene fermo il mondo, come `/tick freeze`: niente mob, crescita, tempo o meteo. I giocatori si muovono, parlano e usano i comandi |
 | `tick-rate` | Quanti tick al secondo, da 1 a 10000. Senza, 20 |
 | `menu` | `false` toglie il server dal menu di Esc ([sezione 5](#il-menu-dei-server)). `/server` ci va lo stesso. Senza, `true` |
+| `menu-icon` | L'[icona](#le-icone-del-menu) davanti al nome del server nel menu. `""` toglie quella del profilo |
 | Qualsiasi voce di `server.properties` | Per esempio `view-distance`, `gamemode`, `difficulty`, `max-players`, `motd`, `level-type` o `rcon.port`, col nome che ha in quel file |
 | Qualsiasi voce di `calcite.properties` | Come sopra, per esempio `heartbeat`. Nessuna ha lo stesso nome di una di `server.properties` |
 | `deep-sleep` | Una di queste: `true` spegne il server quando è vuoto e lo riaccende quando ci va qualcuno ([sezione 4](#server-che-dormono)). Senza, `false` |
@@ -231,6 +245,18 @@ Nel menu di Esc c'è un pulsante "Server", nella lingua del client. Apre una fin
 - **Con altri dialoghi nel menu di Esc**, da un datapack o dai link del server, il client mostra un solo pulsante che li elenca tutti.
 - **Un datapack** può mettere un suo dialogo `calcite:servers`, e si vede quello.
 - `menu = false` toglie un server. Se non ne resta nessuno, il pulsante non c'è.
+
+#### Le icone del menu
+
+Un'icona è un pezzo di testo: il componente `object` di vanilla, che il client disegna con le sue immagini. Le forme sono tre.
+
+| Si scrive | Atlante | Controllo all'avvio |
+| --- | --- | --- |
+| `iron_sword` | `minecraft:items`, `item/iron_sword` | L'oggetto esiste e ha un'immagine piatta |
+| `block/…`, `item/…` | `minecraft:blocks`, `minecraft:items` | Nessuno: le immagini le ha solo il client |
+| `player:NOME` | la testa di quel giocatore | Il nome può essere di un giocatore |
+
+Pochi oggetti hanno un'immagine con un altro nome, per esempio `compass` usa `item/compass_16`. Quell'elenco e quello dei blocchi con un'immagine piatta sono in `src/server/server_menu.calx`, presi dal client 26.4.1. A ogni nuova versione di Minecraft vanno riguardati: un blocco nuovo che manca viene rifiutato, ma si può scrivere `item/NOME`.
 
 ### Quanti giocatori ci sono
 
