@@ -460,6 +460,8 @@ pub struct LootParams {
     /// What the level answered of the exploration maps a roll asked for, in the order it asked
     /// (CAL-167), as `roll_asking` asks and its caller answers.
     pub explored: List<Explored> = List<Explored>()
+    /// Reserve the map type now and locate its target when the trade unlocks.
+    pub defer_trade_maps: bool = false
     /// The names of the context's entities as score holders, by the target that names each,
     /// `this` or `target_entity` (CAL-364).
     pub holders: List<(String, String)> = List<(String, String)>()
@@ -2751,6 +2753,33 @@ pub fn trade_asking<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f:
     return (out, roll.asks.copy())
 }
 
+// Only defer the explorer map and its discard-on-miss filter. Other modifiers
+// can change the price or consume random draws during selection.
+fn explorer_trade(trade: JavaHashMap<String, Tag>) -> bool {
+    let Tag.List(steps) = trade.find("given_item_modifier") else return false
+    if steps.len() != 2 { return false }
+    let Tag.Compound(map) = steps[0] else return false
+    let Tag.Compound(filter) = steps[1] else return false
+    if text_of(map, "type") != "minecraft:exploration_map" or map.contains("condition") { return false }
+    if text_of(filter, "type") != "minecraft:filtered" or filter.contains("on_pass") { return false }
+    let Tag.Compound(fallback) = filter.find("on_fail") else return false
+    let Tag.Compound(item) = filter.find("item_filter") else return false
+    let Tag.Compound(predicates) = item.find("predicates") else return false
+    return predicates.contains("minecraft:map_id") and text_of(fallback, "type") == "minecraft:discard"
+}
+
+// Resolve saved references through the active trade set. Never execute a modifier from NBT.
+pub fn reserved_map_modifier(loot: Loot, name: String, id: String, sale: Tag) -> Tag? {
+    let Tag.Compound(set) = loot.entry(TRADE_SETS, name) else return none
+    let Tag.List(ids) = set.find("trades") else return none
+    if not ids.contains(Tag.Str(id.copy())) { return none }
+    let Tag.Compound(trade) = loot.entry(TRADES, id) else return none
+    let Tag.Compound(gives) = trade.find("gives") else return none
+    let Tag.Compound(stack) = sale else return none
+    if text_of(gives, "id") != text_of(stack, "id") or not explorer_trade(trade) { return none }
+    return some(trade["given_item_modifier"].copy())
+}
+
 // `VillagerTrade.getOffer` of the trade `id`: none where the merchant isn't what it must be;
 // what it gives made, `ItemStackTemplate.create`, nothing where that isn't valid, warned of in
 // `roll.warned` (CAL-1234), and changed as its modifier says, none where that leaves nothing; the
@@ -2776,7 +2805,8 @@ fn trade_offer<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Fact
     let unmade = made == none
     var result = Stack.from(made) ?? Stack { id: String("minecraft:air"), count: 0, patch: JavaHashMap<String, Tag>() }
     var extra = 0
-    if trade.contains("given_item_modifier") {
+    let deferred = params.defer_trade_maps and not unmade and explorer_trade(trade)
+    if not deferred and trade.contains("given_item_modifier") {
         result = modify(loot, f, level, mut random, params, mut roll, result, trade["given_item_modifier"])
         // What a modifier does to `ItemStack.EMPTY` leaves it empty (CAL-1234).
         if unmade or result.empty() {
@@ -2808,6 +2838,7 @@ fn trade_offer<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Fact
     let xp = if trade.contains("xp") { int_value(loot, f, level, mut random, params, mut roll, trade["xp"]) } else { 1 }
     let discount = if trade.contains("reputation_discount") { float_value(loot, f, level, mut random, params, mut roll, trade["reputation_discount"]) } else { 0.0f32 }
     var o = JavaHashMap<String, Tag>()
+    if deferred { o.insert(String("calcite:map_trade"), Tag.Str(id.copy())) }
     o.insert(String("buy"), buy)
     if let b = buy_b {
         o.insert(String("buyB"), b)
