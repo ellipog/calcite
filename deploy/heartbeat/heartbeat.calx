@@ -1,7 +1,8 @@
 // Counts active Calcite servers for https://calcitemc.com/api/heartbeat (CAL-1530, CAL-3484).
 // Listens on 127.0.0.1 only, behind Caddy, which passes on no client addresses.
-// Keeps each server's random install id and when it was last seen, for 24 hours. Never logs or
-// stores IPs. README.md has how it's installed.
+// Keeps each server's random install id and when it was last seen, for 24 hours, and the most
+// servers active at once on each day (UTC), for good. Never logs or stores IPs. README.md has how
+// it's installed.
 
 import std.env.{variable}
 import std.fs.{make_dir_all}
@@ -19,6 +20,8 @@ const DEFAULT_PORT: u16 = 4695
 const ACTIVE_WINDOW_SECS: i64 = 5400
 const RETAIN_SECS: i64 = 86400
 const PRUNE_EVERY_SECS: i64 = 600
+// How many days a GET answers with.
+const DAYS: i64 = 90
 
 fn die(msg: String) -> never {
     println("calcite-heartbeat: {msg}")
@@ -31,6 +34,32 @@ fn count_since(db: Database, cutoff: i64) -> i64 {
         ok(some(row)) => row[0].as_int() ?? 0,
         _ => 0,
     }
+}
+
+// Raises the day's highest count to the active servers now. Reports are what raises the count, so
+// it's asked after each.
+fn note_day(db: Database, now: i64) {
+    match db.execute(
+        String("INSERT INTO days (day, most) VALUES (date(?, 'unixepoch'), ?) ON CONFLICT(day) DO UPDATE SET most = max(most, excluded.most)"),
+        [Value.Int(now), Value.Int(count_since(db, now - ACTIVE_WINDOW_SECS))],
+    ) {
+        ok(_) => {},
+        err(e) => {
+            println("calcite-heartbeat: save the day's count: {e}")
+            flush()
+        },
+    }
+}
+
+// The last days' highest counts as JSON, the oldest first.
+fn days_json(db: Database) -> String {
+    let ok(rows) = db.query(String("SELECT day, most FROM (SELECT day, most FROM days ORDER BY day DESC LIMIT ?) ORDER BY day"), [Value.Int(DAYS)]) else return String("[]")
+    var parts = List<String>()
+    for row in rows {
+        let day = row[0].as_text() ?? ""
+        parts.push("\{\"day\":\"{day}\",\"most\":{row[1].as_int() ?? 0}\}")
+    }
+    return "[{parts.join(",")}]"
 }
 
 fn parse_id(body: String) -> String? {
@@ -58,7 +87,7 @@ fn main() {
         ok(d) => d,
         err(e) => die("can't open {db_path}: {e}"),
     }
-    match db.execute_script(String("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS servers (id TEXT PRIMARY KEY, last_seen INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_servers_last_seen ON servers(last_seen);")) {
+    match db.execute_script(String("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS servers (id TEXT PRIMARY KEY, last_seen INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_servers_last_seen ON servers(last_seen); CREATE TABLE IF NOT EXISTS days (day TEXT PRIMARY KEY, most INTEGER NOT NULL);")) {
         ok => {},
         err(e) => die("init db: {e}"),
     }
@@ -117,11 +146,12 @@ fn main() {
                     continue
                 },
             }
+            note_day(db, now)
             server.respond(req, Response.new(204, String("text/plain"), List<u8>()).with_header(String("Cache-Control"), String("no-store")))
         } else if req.method == "GET" {
             let active = count_since(db, now - ACTIVE_WINDOW_SECS)
             let seen_24h = count_since(db, now - RETAIN_SECS)
-            let payload = "\{\"active\":{active},\"seen_24h\":{seen_24h},\"window_minutes\":90\}\n"
+            let payload = "\{\"active\":{active},\"seen_24h\":{seen_24h},\"window_minutes\":90,\"days\":{days_json(db)}\}\n"
             server.respond(req, Response.json(payload).with_header(String("Cache-Control"), String("public, max-age=30")))
         } else {
             server.respond(req, Response.text(String("method not allowed\n"), 405).with_header(String("Allow"), String("GET, POST")))
