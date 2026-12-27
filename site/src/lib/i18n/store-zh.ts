@@ -36,7 +36,7 @@ export const STORE_ZH: StoreDict = {
 		noSavedPorts: '没有已收藏的模组移植',
 		browseAll: '浏览全部',
 	},
-	card: { downloads: '下载次数', save: '收藏', saved: '已收藏', unsave: '取消收藏', saveNamed: '收藏 {name}', more: '还有 {n} 个', less: '收起' },
+	card: { downloads: '下载次数', updated: '{when}更新', save: '收藏', saved: '已收藏', unsave: '取消收藏', saveNamed: '收藏 {name}', more: '还有 {n} 个', less: '收起' },
 	clients: { vanilla: '原版客户端' },
 	port: { tag: '模组移植', unofficial: '非官方', confirmed: '已确认为官方' },
 	byline: '{name} 发布的插件和模组移植。',

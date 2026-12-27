@@ -38,16 +38,15 @@ function Facet({ label, options, value, onPick }: { label: string; options: Opti
 	const shown = fold && !open ? options.filter(([v], i) => i < FOLD || v === value) : options;
 	return (
 		<fieldset className="facet">
-			<legend>{label}</legend>
+			<legend>{label}</legend>{' '}
 			{shown.map(([v, text, n]) => (
 				<button key={v} type="button" aria-pressed={v === value} onClick={() => onPick(v === value ? '' : v)}>
-					<span>{text}</span>
-					<span className="n">{n}</span>
+					<span>{text}</span> <span className="n">{n}</span>{' '}
 				</button>
 			))}
 			{fold && (
 				<button type="button" className="fold" aria-expanded={open} onClick={() => setOpen(!open)}>
-					{open ? d.card.less : fill(d.card.more, { n: options.length - FOLD })}
+					{open ? d.card.less : fill(d.card.more, { n: options.length - FOLD })}{' '}
 				</button>
 			)}
 		</fieldset>
@@ -220,7 +219,7 @@ export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; proj
 
 	return (
 		<div className="shop" data-layout={layout} ref={root}>
-			<h1 className="sr-only">{d.tabs[type ?? 'plugins']}</h1>
+			<h1 className="sr-only">{d.tabs[type ?? 'plugins']}</h1>{' '}
 			<label className="search">
 				<Icon name="search" size={20} />
 				<input
@@ -237,10 +236,10 @@ export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; proj
 						setJump((n) => n + 1);
 					}}
 				/>
-				<output aria-live="polite">{searching ? fill(list.length === 1 ? d.search.one : d.search.many, { n: list.length }) : ''}</output>
+				<output aria-live="polite">{searching ? fill(list.length === 1 ? d.search.one : d.search.many, { n: list.length }) : ''}</output>{' '}
 				<kbd aria-hidden="true">/</kbd>
-			</label>
-			{front && banner && <EventBanner event={banner} entries={entered} onTag={onTag} />}
+			</label>{' '}
+			{front && banner && <EventBanner event={banner} entries={entered} onTag={onTag} />}{' '}
 			{front && banner?.placement !== 'feature' && (
 				<Featured label={ports ? d.featured.ports : d.featured.plugins} shelves={shelves} projects={typed} />
 			)}
@@ -253,15 +252,15 @@ export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; proj
 			) : (
 				<div className="catalog">
 					<div className="tools">
-						<h2>{searching ? d.browse.results : savedOnly ? d.browse.saved : d.browse.heading}</h2>
+						<h2>{searching ? d.browse.results : savedOnly ? d.browse.saved : d.browse.heading}</h2>{' '}
 						<button type="button" className="toggle filters" aria-expanded={expanded} aria-controls="store-filters" onClick={() => setExpanded(!expanded)}>
 							<Icon name="filter" />
 							{d.browse.filters}
-						</button>
+						</button>{' '}
 						<button type="button" className="toggle saved-filter" aria-pressed={savedOnly} onClick={() => setSavedOnly(!savedOnly)}>
 							<Icon name={savedOnly ? 'saved' : 'save'} size={15} />
 							{d.browse.savedToggle}
-						</button>
+						</button>{' '}
 						<Select
 							label={d.browse.sortLabel}
 							value={sort}

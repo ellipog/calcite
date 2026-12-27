@@ -77,22 +77,22 @@ function Row({ shelf, entries, paused, onSwipe }: { shelf: Shelf; entries: Proje
 					<li key={p.id} data-on={i === active ? '' : undefined} onPointerEnter={(e) => e.pointerType === 'mouse' && show(i)} onFocus={() => show(i)}>
 						<DetailLink href={href(projectPath(p.id))} onNavigate={visit}>
 							<Picture listing={p.listing} large />
-							{shelf.ranked && <span className="place">{i + 1}</span>}
+							{shelf.ranked && <span className="place">{i + 1}</span>}{' '}
 							<Emblem listing={p.listing} />
 							<span className="what">
 								<span className="named">
 									<span>
-										<b>{p.name}</b>
+										<b>{p.name}</b>{' '}
 										{p.releases[0].entry.port && <span className="port-tag">{d.port.tag}</span>}
-									</span>
+									</span>{' '}
 									{p.releases[0].entry.port && (
 										<span className="official">
 											<StatusText project={p} />
 										</span>
 									)}
-								</span>
+								</span>{' '}
 								<span>{p.listing.directory.summary}</span>
-							</span>
+							</span>{' '}
 						</DetailLink>
 						{i === active && entries.length > 1 && <i className="turn" aria-hidden="true" onAnimationEnd={next} />}
 					</li>
@@ -119,13 +119,13 @@ export function Featured({ label, shelves, projects }: { label: string; shelves:
 					<div className="shelves">
 						{filled.map(({ shelf }, i) => (
 							<button key={i} type="button" aria-pressed={shelf === current.shelf} onClick={() => setChosen(i)}>
-								{title(shelf)}
+								{title(shelf)}{' '}
 							</button>
 						))}
 					</div>
 				) : (
 					<h2>{title(current.shelf)}</h2>
-				)}
+				)}{' '}
 				{current.entries.length > 1 && (
 					<button type="button" className="hold" aria-label={paused ? d.player.play : d.player.pause} onClick={() => setPaused(!paused)}>
 						<Icon name={paused ? 'start' : 'pause'} size={16} />
