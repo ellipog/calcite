@@ -252,6 +252,7 @@ En spelare bröt ett block. Att avbryta behåller blocket. Ett brytande som uppd
 | `drops` | `list:item` | ja | Vad det släpper. |
 | `xp` | `i32` | ja | Erfarenheten det släpper. |
 | `input_flags` | `i32` | nej | Senaste rörelsestyrning som klienten rapporterade på brytningens körningstick (inklusive sekundära brytningar): framåt 1, bakåt 2, vänster 4, höger 8, hoppa 16, smyga 32, springa 64. Odefinierade högre bitar nollställs. Det här är indata, inte fysiska tangentkoder eller bevis på rörelse. Valfritt. |
+| `drop_data` | `list:nbt` | ja | Det ett plugin har gett föremålsentiteterna som faller, en compound för varje i `drops`, i samma ordning. Var och en slås ihop med sitt föremål när det spawnar, som `nbt` i `item_drop`, och föremålet får dess `UUID`. Saknas tills ett plugin sätter det. En lista med en annan längd än `drops` gör ingenting. Tillagt i Calcite 1.37. Valfritt. |
 
 ## block_place
 
@@ -492,7 +493,7 @@ Innan en effekt från en brygd eller ett förbrukningsföremål når ett mål. A
 | `effect` | [`handle:registry_entry`](README.md#handles) | nej | Effekten. |
 | `duration` | `i32` | ja | Tickar efter vanillas skalning, eller -1 för oändligt. Ange ett positivt värde eller -1. Skrivskyddat när `instant` är true. |
 | `amplifier` | `i32` | ja | Nivån minus ett, från 0 till 255. |
-| `cause` | `str` | nej | Hur den levererades. En av `drink`, `consume`, `splash`, `cloud` eller `arrow`. |
+| `cause` | `str` | nej | Hur den levererades. En av `drink`, `consume`, `splash`, `cloud`, `arrow` eller `plugin`, det sista för det ett plugin ger en mobb med `told` i sin `entity_act`. |
 | `instant` | `bool` | nej | Om den här dosen tillämpas direkt i stället för att läggas till som en aktiv effekt. När true är `duration` och `flags` skrivskyddade. |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren som får effekten, utelämnas för mobbar. Valfritt. |
 | `potion` | `str` | nej | Grundbrygdens id med namnrymd, inklusive eventuellt prefix `long_` eller `strong_`. Saknas för egna effekter utan grundbrygd. Valfritt. |
@@ -1637,7 +1638,7 @@ En målning, en ram, en koppelknut eller en kudde ska just gå sönder, eller f�
 
 ## entity_air
 
-En spelares eller mobbs luft ska just ändras: mindre under vatten, mer ovanför. Att avbryta låter den vara som den är.
+En spelares eller mobbs luft ska just ändras: mindre under vatten, mer ovanför, eller det ett plugin sätter med handlingen `air`. Att avbryta låter den vara som den är.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -3690,7 +3691,7 @@ En spelare har inte längre en effekt. Vid död kommer den när spelaren tas ur 
 
 ## player_effect_give
 
-Servern är på väg att ge en spelare en effekt: från ett kommando, en beacon, en conduit, en totem eller en varelse. Avbryts den förblir effekterna som de är. Brygder, mat, moln och pilar med brygd har `effect_apply` i stället, och det ett plugin ger har ingen av dem.
+Servern är på väg att ge en spelare en effekt: från ett kommando, en beacon, en conduit, en totem eller en varelse. Avbryts den förblir effekterna som de är. Brygder, mat, moln och pilar med brygd har `effect_apply` i stället, och det ett plugin ger har den här bara med `told` i sin `entity_act`.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -3703,7 +3704,7 @@ Servern är på väg att ge en spelare en effekt: från ett kommando, en beacon,
 | `duration` | `i32` | nej | Antal tickar, -1 för oändligt. |
 | `amplifier` | `i32` | nej | Förstärkningen, 0 för första nivån. |
 | `flags` | `i32` | nej | 1 för omgivningseffekt, 2 för partiklar och 4 för ikonen, ihopräknade. |
-| `cause` | `str` | nej | Vad som ger den: `command`, `beacon`, `conduit`, `totem`, `attack`, `arrow` (en spektralpil), `axolotl`, `dolphin`, `illusioner`, `nautilus`, `turtle_helmet`, `warden`, `wither_rose` eller `other`. |
+| `cause` | `str` | nej | Vad som ger den: `command`, `beacon`, `conduit`, `totem`, `attack`, `arrow` (en spektralpil), `axolotl`, `dolphin`, `illusioner`, `nautilus`, `turtle_helmet`, `warden`, `wither_rose`, `plugin` eller `other`. |
 | `replaces` | `bool` | nej | Om den ändrar det spelaren har. Falskt när effekten spelaren har av denna typ är starkare eller varar längre. |
 | `source` | [`handle:entity`](README.md#handles) | nej | Entiteten den kommer från, om det finns någon. Valfritt. |
 | `current_duration` | `i32` | nej | Tickarna som är kvar av effekten spelaren har av denna typ. Valfritt. |

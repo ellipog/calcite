@@ -252,6 +252,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `drops` | `list:item` | はい | ドロップするアイテム。 |
 | `xp` | `i32` | はい | ドロップする経験値。 |
 | `input_flags` | `i32` | いいえ | 破壊が実行されたティックでクライアントから最後に受信した移動入力（二次破壊を含む）: 前進 1、後退 2、左 4、右 8、ジャンプ 16、スニーク 32、ダッシュ 64。未定義の上位ビットは 0 になります。物理キーのコードでも実際の移動の証明でもありません。 省略できます。 |
+| `drop_data` | `list:nbt` | はい | プラグインがドロップするアイテムエンティティに与えたもの。`drops` の各要素に対応するコンパウンドが同じ順序で1つずつ並びます。それぞれ `item_drop` の `nbt` と同様に、スポーン時にアイテムへ統合され、アイテムはその `UUID` を持ちます。プラグインが設定するまでは省略されます。`drops` と長さが異なるリストは何の効果もありません。Calcite 1.37 で追加。 省略できます。 |
 
 ## block_place
 
@@ -492,7 +493,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `effect` | [`handle:registry_entry`](README.md#handles) | いいえ | ステータス効果。 |
 | `duration` | `i32` | はい | ゲームによる補正後の持続時間。正のティック数または無限を表す -1 を指定します。`instant` が true の場合は読み取り専用です。 |
 | `amplifier` | `i32` | はい | レベルから 1 を引いた値。範囲は 0 ～ 255 です。 |
-| `cause` | `str` | いいえ | 効果の適用経路。`drink`、`consume`、`splash`、`cloud`、`arrow` のいずれかです。 |
+| `cause` | `str` | いいえ | 効果の適用経路。`drink`、`consume`、`splash`、`cloud`、`arrow`、`plugin` のいずれかです。`plugin` は、プラグインが `entity_act` の `told` を付けてモブに与えたものです。 |
 | `instant` | `bool` | いいえ | この効果が有効なステータス効果として追加されるのではなく即座に適用されるかどうか。true の場合、`duration` と `flags` は読み取り専用です。 |
 | `player` | [`handle:player`](README.md#handles) | いいえ | 効果を受けるプレイヤー。Mob の場合は省略されます。 省略できます。 |
 | `potion` | `str` | いいえ | 元のポーションの名前空間付き ID。`long_` や `strong_` の接頭辞も含みます。元のポーションがない場合は省略されます。 省略できます。 |
@@ -1637,7 +1638,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## entity_air
 
-プレイヤーかモブの空気が変わる直前です。水中では減り、水の外では増えます。キャンセルすると、そのままです。
+プレイヤーかモブの空気が変わる直前です。水中では減り、水の外では増えます。プラグインが `air` の操作で設定するときも起きます。キャンセルすると、そのままです。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -3690,7 +3691,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 ## player_effect_give
 
-サーバーがプレイヤーに効果を与えようとしています。コマンド、ビーコン、コンジット、トーテム、モブによるものです。キャンセルすると、今の効果はそのままです。ポーション、食べ物、クラウド、効能付きの矢には代わりに `effect_apply` があり、プラグインが与える効果にはどちらもありません。
+サーバーがプレイヤーに効果を与えようとしています。コマンド、ビーコン、コンジット、トーテム、モブによるものです。キャンセルすると、今の効果はそのままです。ポーション、食べ物、クラウド、効能付きの矢には代わりに `effect_apply` があり、プラグインが与える効果では、その `entity_act` に `told` があるときだけこのイベントが起きます。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -3703,7 +3704,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 | `duration` | `i32` | いいえ | ティック数。無限の場合は -1 です。 |
 | `amplifier` | `i32` | いいえ | 効果の増幅値。最初のレベルは 0 です。 |
 | `flags` | `i32` | いいえ | 環境効果は 1、パーティクルは 2、アイコンは 4 を足した値。 |
-| `cause` | `str` | いいえ | 効果の出どころ。`command`、`beacon`、`conduit`、`totem`、`attack`、`arrow`（光の矢）、`axolotl`、`dolphin`、`illusioner`、`nautilus`、`turtle_helmet`、`warden`、`wither_rose`、`other` のいずれかです。 |
+| `cause` | `str` | いいえ | 効果の出どころ。`command`、`beacon`、`conduit`、`totem`、`attack`、`arrow`（光の矢）、`axolotl`、`dolphin`、`illusioner`、`nautilus`、`turtle_helmet`、`warden`、`wither_rose`、`plugin`、`other` のいずれかです。 |
 | `replaces` | `bool` | いいえ | 今の効果が変わるかどうか。同じ種類の今の効果のほうが強いか長い場合は false です。 |
 | `source` | [`handle:entity`](README.md#handles) | いいえ | 効果の元のエンティティ。ある場合のみです。 省略できます。 |
 | `current_duration` | `i32` | いいえ | 同じ種類の今の効果の残りティック数。 省略できます。 |

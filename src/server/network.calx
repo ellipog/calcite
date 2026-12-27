@@ -2097,6 +2097,9 @@ struct BreakRewards {
 struct BreakEdits {
     items: List<Tag>? = none
     xp: i32? = none
+    // What plugins gave the entities, one for each of `items`, or where those stay as they were, of `was` (CAL-2835).
+    shapes: List<Tag> = []
+    was: List<Tag> = []
 }
 
 // A projected break: its rewards, where it could be projected, and the exploration map
@@ -2879,6 +2882,30 @@ fn potion_fields(entity: u64, effect: ActiveEffect, instant: bool, cause: str, p
     if let name = potion { fields.insert(String("potion"), Tag.Str(name.copy())) }
     if let who = source { fields.insert(String("source_uuid"), Tag.Str(Uuid.new(who.0, who.1).to_string())) }
     if let id = cloud { fields.insert(String("cloud_uuid"), Tag.Str(Uuid.new(id.0, id.1).to_string())) }
+    return fields
+}
+
+// The fields of a `player_effect_give` of the effect `e` for the player of `con`, but for who they are and what it
+// comes from.
+fn effect_give_fields(con: Connection, e: ActiveEffect, cause: str) -> JavaHashMap<String, Tag> {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("effect"), Tag.Long(i64.wrap(entry_handle(REGISTRY_MOB_EFFECT, u32.wrap(e.id)).raw)))
+    fields.insert(String("duration"), Tag.Int(e.duration()))
+    fields.insert(String("amplifier"), Tag.Int(e.amplifier()))
+    fields.insert(String("flags"), Tag.Int(effect_flags(e.now)))
+    fields.insert(String("cause"), Tag.Str(String(cause)))
+    var takes = true
+    if let i = con.player.effects.at(e.id) {
+        // What they wear gives way to any.
+        if not con.player.effects.from_equipment(e.id) {
+            var had = con.player.effects.list[i].copy()
+            fields.insert(String("current_duration"), Tag.Int(had.duration()))
+            fields.insert(String("current_amplifier"), Tag.Int(had.amplifier()))
+            fields.insert(String("current_flags"), Tag.Int(effect_flags(had.now)))
+            takes = had.update(e.now)
+        }
+    }
+    fields.insert(String("replaces"), Tag.Byte(if takes { 1i8 } else { 0i8 }))
     return fields
 }
 
@@ -3885,6 +3912,7 @@ impl LentRegionEntities for LentEntities {
             if let u = es.value.list.uuid_of(whole) {
                 if es.value.list.id_with_uuid(u) == some(whole) { found = some(Uuid.new(u.0, u.1)) }
             }
+            if found == none { found = passed_uuid(es.value.list, id) }
             unsafe { _ = es.into_ptr() }
         }
         return found
@@ -4087,6 +4115,7 @@ impl LentRegionEntities for TurnEntities {
         if let u = es.value.list.uuid_of(whole) {
             if es.value.list.id_with_uuid(u) == some(whole) { found = some(Uuid.new(u.0, u.1)) }
         }
+        if found == none { found = passed_uuid(es.value.list, id) }
         unsafe { _ = es.into_ptr() }
         return found
     }
@@ -4977,6 +5006,14 @@ fn knock_fields(entity: u64, by: u64, d: Damage, k: Knock, was: (f64, f64, f64),
     fields.insert(String("strength"), Tag.Double(k.strength))
     fields.insert(String("push"), Tag.List([Tag.Double(to.0 - was.0), Tag.Double(to.1 - was.1), Tag.Double(to.2 - was.2)]))
     return fields
+}
+
+// The UUID of an entity that went as it did what an event tells of, which plugins may still ask about by its
+// number (CAL-2835).
+fn passed_uuid(list: Entities, id: i32) -> Uuid? {
+    let kept = list.passed.find(id) else return none
+    let Tag.Compound(saved) = kept else return none
+    return uuid_field(saved, "UUID")
 }
 
 // Puts what touched somebody, the entity `direct`, among an event's fields, where that isn't the one who
@@ -14111,6 +14148,8 @@ pub struct Network {
     // Whether a mob's use is under way with its level's entities out, so what it gives the
     // player that has no room in their inventory is held, `held_drops`, `drop_unfit`, for the use
     // to drop where vanilla's `drop` comes in it once they're back, `drop_kept` (CAL-1226).
+    // What a plugin gave the item that's made next (CAL-2835).
+    drop_shape: Tag? = none
     holding_drops: bool = false
     held_drops: List<Tag> = List<Tag>()
     // The advancements done while what their loot or function needs was out, granted once that's
@@ -54083,9 +54122,25 @@ impl Network {
                 }
                 return done
             },
+            "air" => {
+                // Its plugin has told its own listeners, and the others may leave less of it or none (CAL-2835).
+                let had = self.air_of(picked)
+                let wanted = int_or(m, "air", had)
+                var left = wanted
+                if let outcome = self.others_say(picked, d, EVENT_ENTITY_AIR, air_fields(0, had, wanted), plugin) { left = air_left(outcome, had, wanted) }
+                var air = JavaHashMap<String, Tag>()
+                air.insert(String("Air"), Tag.Short(i16.wrap(left)))
+                var patch = JavaHashMap<String, Tag>()
+                patch.insert(String("patch"), Tag.Compound(air))
+                match picked {
+                    Picked.Entity(_, id) => self.plugin_entity_set(d, id, patch),
+                    Picked.Player(slot) => self.plugin_player_set(slot, patch),
+                }
+                return done
+            },
             "effect" | "remove_effect" => {
                 self.effect_taker = plugin.copy()
-                let changed = self.plugin_effect(picked, d, what == "effect", m)
+                let changed = self.plugin_effect(picked, d, what == "effect", m, if int_or(m, "told", 0) != 0 { plugin.copy() } else { String() })
                 self.effect_taker = String()
                 var out = JavaHashMap<String, Tag>()
                 out.insert(String("changed"), Tag.Byte(if changed { 1 } else { 0 }))
@@ -55228,7 +55283,9 @@ impl Network {
 
     // `effect`: one given as `effect give` gives it, and `remove_effect`: one taken, or all where it
     // names none. Whether anything changed.
-    fn plugin_effect(mut self, who: Picked, d: usize, gives: bool, m: JavaHashMap<String, Tag>) -> bool {
+    // `teller` is the plugin that gives it and has told its own listeners, so the others are asked: empty for
+    // one that hasn't (CAL-2835).
+    fn plugin_effect(mut self, who: Picked, d: usize, gives: bool, m: JavaHashMap<String, Tag>, teller: String) -> bool {
         if not self.living_ready(d) { return false }
         var kind: i32? = none
         if let name = text_field(m, "id") {
@@ -55240,6 +55297,10 @@ impl Network {
         e.now.ambient = flags & 1 != 0
         e.now.visible = flags & 2 != 0
         e.now.show_icon = flags & 4 != 0
+        if gives and not teller.is_empty() {
+            let left = self.effect_said(who, d, e, teller) else return false
+            e = left
+        }
         match who {
             Picked.Entity(_, id) => {
                 let lf = self.living_facts.take() else return false
@@ -55264,6 +55325,98 @@ impl Network {
                 self.put_conn(slot, con)
                 return changed
             },
+        }
+    }
+
+    // The effect `e` that the plugin `teller` gives `who`, as the other plugins leave it, none where one stops it
+    // (CAL-2835).
+    fn effect_said(mut self, who: Picked, d: usize, e: ActiveEffect, teller: String) -> ActiveEffect? {
+        if self.dry != none { return some(e.copy()) }
+        match who {
+            Picked.Entity(_, id) => {
+                var current: Details? = none
+                if let held = self.entities[d] { if let es = held.value { current = es.list.mob_effect_details(id, e.id) } }
+                let fields = potion_fields(mob_handle(id), e, false, "plugin", none, none, current)
+                let outcome = self.others_say(who, d, EVENT_EFFECT_APPLY, fields, teller) else return some(e.copy())
+                return potion_result(e, false, outcome)
+            },
+            Picked.Player(slot) => {
+                let con = self.take_conn(slot) else return some(e.copy())
+                let fields = effect_give_fields(con, e, "plugin")
+                self.put_conn(slot, con)
+                let outcome = self.others_say(who, d, EVENT_PLAYER_EFFECT_GIVE, fields, teller) else return some(e.copy())
+                return if outcome.cancelled { none } else { some(e.copy()) }
+            },
+        }
+    }
+
+    // What the plugins besides `teller`, whose own listeners have heard it, say to `event` about `who`, with
+    // `fields` but for whom it's about: in the middle of its call too, and none where nobody else listens
+    // (CAL-2835).
+    fn others_say(mut self, who: Picked, d: usize, event: u32, fields: own JavaHashMap<String, Tag>, teller: String) -> EventOutcome? {
+        if self.dry != none { return none }
+        let is_inside = self.loading_for_plugin
+        if not (if is_inside { self.asked_apart(event) } else { self.others_listen(event, teller) }) { return none }
+        var told = fields
+        var spot: (i32, i32)? = none
+        var slot = 0usize
+        match who {
+            Picked.Entity(_, id) => {
+                let held = self.entities[d] else return none
+                let es = held.value else return none
+                let (x, _, z) = es.list.place(id) else return none
+                spot = some((mth_floor(x), mth_floor(z)))
+                told.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+            },
+            Picked.Player(at) => {
+                slot = at
+                var con = self.take_conn(at) else return none
+                if con.closing or con.gone or con.player.removed {
+                    self.put_conn(at, con)
+                    return none
+                }
+                told.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+                told.insert(String("entity"), Tag.Long(i64.wrap(player_handle(mut con.player, mut self.plugin_entities))))
+                self.put_conn(at, con)
+            },
+        }
+        if not is_inside { self.unheard_by(event, teller) }
+        let outcome = if let (x, z) = spot { self.region_event_apart(d, event, told, x, z) } else { self.slot_event_apart(slot, event, told) }
+        self.heard_by_all()
+        return some(outcome)
+    }
+
+    // The air it has now, 300 for what has none.
+    fn air_of(self, who: Picked) -> i32 {
+        match who {
+            Picked.Entity(d, id) => {
+                if let held = self.entities[d] { if let es = held.value { if es.list.is_mob(id) { return es.list.mob(id).living.body.air } } }
+            },
+            Picked.Player(slot) => {
+                if let held = self.connections[slot] { if let con = held.value { return con.player.entity_data.number(AIR_SUPPLY) } }
+            },
+        }
+        return 300
+    }
+
+    // `located_region_event`, out of the live call under way where one is, as `slot_event_apart` is.
+    fn region_event_apart(mut self, d: usize, event: u32, fields: own JavaHashMap<String, Tag>, x: i32, z: i32) -> EventOutcome {
+        let lend: List<(i32, i32)> = [(x >> 4, z >> 4)]
+        if not self.step_out() { return self.located_region_event(d, event, fields, x, z, none, 0, lend) }
+        let at = unsafe { u64(addr_of(mut self).addr()) }
+        match unsafe {
+            isolate_unsafe(|| {
+                var net = network_at(at)
+                let told = net.value.located_region_event(d, event, fields.copy(), x, z, none, 0, lend)
+                _ = net.into_ptr()
+                told
+            })
+        } {
+            ok(outcome) => {
+                self.step_back()
+                return outcome
+            },
+            err(p) => return self.step_back_from(event, p),
         }
     }
 
@@ -70214,6 +70367,12 @@ impl Network {
             Dropped.CrafterCrafted(x, y, z, at, grid) => {
                 self.crafter_crafted(d, x, y, z, at, grid)
                 return none
+            },
+            Dropped.Shaped(one, given) => {
+                self.drop_shape = some(given)
+                let made = self.make_drop(d, one.value.copy(), except)
+                self.drop_shape = none
+                return made
             },
             Dropped.Item(x, y, z, stack) => {
                 if not spawns_item(stack, self.items) { return none }
@@ -85560,24 +85719,7 @@ impl Network {
             self.tell_effect_ends()
             self.take_lent(mut con, true)
         }
-        var fields = JavaHashMap<String, Tag>()
-        fields.insert(String("effect"), Tag.Long(i64.wrap(entry_handle(REGISTRY_MOB_EFFECT, u32.wrap(e.id)).raw)))
-        fields.insert(String("duration"), Tag.Int(e.duration()))
-        fields.insert(String("amplifier"), Tag.Int(e.amplifier()))
-        fields.insert(String("flags"), Tag.Int(effect_flags(e.now)))
-        fields.insert(String("cause"), Tag.Str(String(cause)))
-        var takes = true
-        if let i = con.player.effects.at(e.id) {
-            // What they wear gives way to any.
-            if not con.player.effects.from_equipment(e.id) {
-                var had = con.player.effects.list[i].copy()
-                fields.insert(String("current_duration"), Tag.Int(had.duration()))
-                fields.insert(String("current_amplifier"), Tag.Int(had.amplifier()))
-                fields.insert(String("current_flags"), Tag.Int(effect_flags(had.now)))
-                takes = had.update(e.now)
-            }
-        }
-        fields.insert(String("replaces"), Tag.Byte(if takes { 1i8 } else { 0i8 }))
+        var fields = effect_give_fields(con, e, cause)
         if by >= 0 { fields.insert(String("source"), Tag.Long(i64.wrap(self.live_handle_of(by)))) }
         // A mob that has just struck them is out of its level's list meanwhile, and plugins find it all the same.
         var striker: Striker? = none
@@ -96045,6 +96187,9 @@ impl Network {
                     if let there = es.list.uuid_of(id) {
                         uuid = some(there)
                         fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+                    } else if uuid == none {
+                        // A crystal, a fireball, a skull or a wind charge, which is gone as it goes off.
+                        if let theirs = passed_uuid(es.list, id) { uuid = some((theirs.most, theirs.least)) }
                     }
                 }
             }
@@ -114579,13 +114724,19 @@ impl Network {
         if self.dry_stop(DryStop.OtherEntity) {
             return
         }
-        if self.uuid_refused(d, "ItemEntity", e.body) {
-            return
-        }
-        if self.asks_spawns() and not self.spawn_let(d, e.body.id, sight_of_entity(Entity.Item(e.copy()))) {
-            return
-        }
         var item = e
+        if let given = self.drop_shape.take() {
+            self.shape_drop(mut item, given)
+            if let Tag.Compound(m) = given {
+                if let id = uuid_field(m, "UUID") { item.body.uuid = (id.most, id.least) }
+            }
+        }
+        if self.uuid_refused(d, "ItemEntity", item.body) {
+            return
+        }
+        if self.asks_spawns() and not self.spawn_let(d, item.body.id, sight_of_entity(Entity.Item(item.copy()))) {
+            return
+        }
         if self.asks_of_spawn() {
             let had = self.coming_let(d, Entity.Item(item.copy())) else return
             let Entity.Item(now) = had else return
@@ -136202,7 +136353,16 @@ impl Network {
                 if let Tag.List(tags) = drops { changes.items = some(tags) }
             }
         }
-        if changes.items == none and changes.xp == none { return none }
+        if result.changed("drop_data") {
+            let stacks = changes.items.copy() ?? rewards.items.copy()
+            if let Tag.List(shapes) = result.field("drop_data") ?? Tag.End {
+                if not stacks.is_empty() and shapes.len() == stacks.len() {
+                    changes.shapes = shapes
+                    if changes.items == none { changes.was = stacks }
+                }
+            }
+        }
+        if changes.items == none and changes.xp == none and changes.shapes.is_empty() { return none }
         return some(changes)
     }
 
@@ -136219,11 +136379,15 @@ impl Network {
         var rewards = BreakRewards { items: spawned.items.copy(), xp: spawned.xp + queued.xp }
         for stack in queued.items { rewards.items.push(stack.copy()) }
         var fixed = List<String>()
-        if not spawned.items.is_empty() { fixed.push(String("drops")) }
+        if not spawned.items.is_empty() {
+            fixed.push(String("drops"))
+            fixed.push(String("drop_data"))
+        }
         if spawned.xp > 0 { fixed.push(String("xp")) }
         let result = self.break_event(EVENT_BLOCK_BREAK, mut con, x, y, z, state, rewards, false, fixed)
         let edit = self.break_edits(d, result, rewards) else return
         self.levels[d].omit_mining_rewards(from, edit.items != none, edit.xp != none)
+        if edit.items == none { _ = self.levels[d].shape_rewards(from, edit.was, edit.shapes, 0) }
         self.emit_break_edits(d, x, y, z, edit)
     }
 
@@ -136481,8 +136645,11 @@ impl Network {
         if late and not drops_later {
             self.late_break(mut con, x, y, z, state, first, BreakRewards(), mut dispatched)
         }
+        // How many of the rewards the event had this phase dropped, where a plugin gave them anything.
+        var shaped = 0usize
         if let edit = edits {
             self.levels[d].omit_mining_rewards(first, edit.items != none, edit.xp != none)
+            if edit.items == none { shaped = self.levels[d].shape_rewards(first, edit.was, edit.shapes, 0) }
             if not drops_later { self.emit_break_edits(d, x, y, z, edit) }
         }
         // Ice and turtle eggs can replace the air in playerDestroy. These
@@ -136564,6 +136731,7 @@ impl Network {
             if let edit = edits {
                 if drops_later {
                     self.levels[d].omit_mining_rewards(direct, edit.items != none, edit.xp != none)
+                    if edit.items == none { _ = self.levels[d].shape_rewards(direct, edit.was, edit.shapes, shaped) }
                     self.emit_break_edits(d, x, y, z, edit)
                 }
             }
@@ -136655,7 +136823,11 @@ impl Network {
 
     fn emit_break_edits(mut self, d: usize, x: i32, y: i32, z: i32, edit: BreakEdits) {
         if let items = edit.items {
-            for stack in items { pop_resource(mut self.levels[d], x, y, z, some(stack.copy()), true) }
+            for (i, stack) in items.enumerate() {
+                let had = self.levels[d].dropped.len()
+                pop_resource(mut self.levels[d], x, y, z, some(stack.copy()), true)
+                if i < edit.shapes.len() and self.levels[d].dropped.len() == had + 1 { self.levels[d].shape_dropped(had, edit.shapes[i]) }
+            }
         }
         if let xp = edit.xp {
             if xp > 0 { award_experience(mut self.levels[d], f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, xp) }

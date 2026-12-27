@@ -349,7 +349,7 @@ O evento dispara depois que os itens com Maldição do Desaparecimento somem e a
 | Evento | Cancelável | Campos |
 | --- | --- | --- |
 | `"player_break_check"` | sim | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags`? |
-| `"block_break"` | sim | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`? |
+| `"block_break"` | sim | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`?, `drop_data`*? |
 | `"player_mined"` | não | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | sim | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
 | `"item_drop"` | sim | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |

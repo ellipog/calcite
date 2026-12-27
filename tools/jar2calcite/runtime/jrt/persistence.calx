@@ -2,11 +2,12 @@ module jrt.persistence
 
 import jrt.bags.{Keeper}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{BOOLEAN, BOOLEAN_DATA_TYPE, BYTE, BYTE_ARRAY, CLASS, CRAFT_BLOCK_ENTITY_STATE, CRAFT_CHUNK, CRAFT_ENTITY, CRAFT_PLAYER, CRAFT_WORLD, DATA_ADAPTER_CONTEXT, DATA_CONTAINER, DATA_LIST_TYPE, DATA_LIST_TYPES, DATA_TYPE, DOUBLE, FLOAT, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, IOEXCEPTION, ITEM_META, ITEM_STACK, LONG, NO_SUCH_METHOD_ERROR, SHORT, STRING}
-import jrt.bodies.{merged, tag_of}
+import jrt.classes.{BOOLEAN, BOOLEAN_DATA_TYPE, BYTE, BYTE_ARRAY, CLASS, CRAFT_BLOCK_ENTITY_STATE, CRAFT_CHUNK, CRAFT_ENTITY, CRAFT_PLAYER, CRAFT_WORLD, DATA_ADAPTER_CONTEXT, DATA_CONTAINER, DATA_LIST_TYPE, DATA_LIST_TYPES, DATA_TYPE, DOUBLE, FLOAT, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, IOEXCEPTION, ITEM_META, ITEM_STACK, LATE_VALUES, LONG, NO_SUCH_METHOD_ERROR, SHORT, STRING}
+import jrt.bodies.{merged, tag_at, tag_of}
 import jrt.data.{Data}
 import jrt.enums_bukkit.{new_key, whole_key}
 import jrt.game.{ENUMS, elements, name_in, named_in, need, table_in}
+import jrt.jobs.{after_ticks}
 import jrt.object.{box_bool, box_double, box_float, box_int, box_long, new_table, shared_box, table_put}
 import jrt.outside.{Uuid}
 import jrt.slots.{catch_up, set_stack, stack_of}
@@ -95,6 +96,9 @@ pub fn values_of(vm: Vm, this: Ref) -> LinkedMap<String, Tag> ! Thrown {
     if vm.is_a(owner, CRAFT_BLOCK_ENTITY_STATE) {
         return child(child(compound(try field(vm, owner, "components")), CUSTOM_DATA), BLOCK_VALUES)
     }
+    if has_own(vm, owner) {
+        if let mine = own_values(vm, owner) { return mine.value.parts.copy() }
+    }
     let k = keeper(vm, owner) else return LinkedMap()
     let reads = vm.read_kept
     return reads(vm, k)
@@ -104,6 +108,9 @@ pub fn values_of(vm: Vm, this: Ref) -> LinkedMap<String, Tag> ! Thrown {
 /// many of them is looked through again and again, and a copy each time costs more than all the rest.
 fn looked<T, F: Fn(LinkedMap<String, Tag>) -> T>(vm: Vm, this: Ref, nothing: own T, look: F) -> T ! Thrown {
     let owner = try vm.get_r(this, OWNER)
+    if owner != NULL and has_own(vm, owner) {
+        if let mine = own_values(vm, owner) { return look(mine.value.parts) }
+    }
     if owner != NULL and not is_item(vm, owner) {
         return look(try values_of(vm, this))
     }
@@ -133,6 +140,10 @@ fn read_kept(vm: Vm, k: Keeper) -> LinkedMap<String, Tag> {
     // An entity that isn't in the world yet has it among what it'll be made of.
     if let Entity(who) = k {
         if let at = coming_at(vm, who) {
+            let raw = vm.host.unborn[at].raw
+            if raw != 0 and tag_at(vm.host.unborn[at].tag, KEPT) == none {
+                return vm.host.bags.kept_of_gone(raw)
+            }
             let Compound(all) = vm.host.unborn[at].tag else return LinkedMap()
             return child(all, KEPT)
         }
@@ -147,11 +158,41 @@ fn coming_at(vm: Vm, who: Uuid) -> usize? {
 fn write_kept(vm: mut Vm, k: Keeper, values: LinkedMap<String, Tag>) {
     if let Entity(who) = k {
         if let at = coming_at(vm, who) {
-            vm.host.unborn[at].tag = merged(vm.host.unborn[at].tag.copy(), tag_of(KEPT, Tag.Compound(values.copy())))
+            // What was there goes first, or what's taken out of it would stay.
+            let bare = merged(vm.host.unborn[at].tag.copy(), tag_of(KEPT, Tag.End))
+            vm.host.unborn[at].tag = merged(bare, tag_of(KEPT, Tag.Compound(values.copy())))
             return
         }
     }
     vm.host.bags.keep(k, values)
+}
+
+// An entity that isn't a player has them with its object too, from the first time a plugin asks. Nobody else changes
+// them, so the server isn't asked again, and they're there for as long as the plugin holds an entity that has gone.
+fn has_own(vm: Vm, owner: Ref) -> bool {
+    return vm.is_a(owner, CRAFT_ENTITY) and not vm.is_a(owner, CRAFT_PLAYER)
+}
+
+fn get_ready(vm: mut Vm, owner: Ref) {
+    if owner == NULL or not has_own(vm, owner) or own_values(vm, owner) != none { return }
+    let k = keeper(vm, owner) else return
+    let values = read_kept(vm, k)
+    vm.set_data(owner, Data.Item(Shared(Stack { parts: values })))
+}
+
+fn own_values(vm: Vm, owner: Ref) -> Shared<Stack>? {
+    return if let Item(s) = vm.objects[owner.page()].value[owner.slot()].data { some(s.copy()) } else { none }
+}
+
+/// Gives the server what was kept on an entity before it was in its world.
+//@ calcite/LateValues.run()V
+pub fn late_values(vm: mut Vm, this: Ref) {
+    let owner = vm.peek_r(this, 0)
+    let who = Uuid { most: vm.peek_l(owner, 0), least: vm.peek_l(owner, 1) }
+    let values = own_values(vm, owner) else return
+    if vm.host.mob(who) != none and coming_at(vm, who) == none {
+        vm.host.bags.keep(Keeper.Entity(who), values.value.parts)
+    }
 }
 
 fn set_values(vm: mut Vm, this: Ref, values: own LinkedMap<String, Tag>) ! Thrown {
@@ -199,6 +240,18 @@ fn set_values(vm: mut Vm, this: Ref, values: own LinkedMap<String, Tag>) ! Throw
     if let k = keeper(vm, owner) {
         let writes = vm.write_kept
         writes(mut vm, k, values)
+        if has_own(vm, owner) {
+            vm.set_data(owner, Data.Item(Shared(Stack { parts: values })))
+            if let Entity(who) = k {
+                if let at = coming_at(vm, who) {
+                    if not vm.host.unborn[at].is_leaving {
+                        let later = vm.new_object(LATE_VALUES)
+                        vm.put_r(later, 0, owner)
+                        _ = after_ticks(mut vm, later, NULL, 0, 0)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -207,6 +260,7 @@ fn set_values(vm: mut Vm, this: Ref, values: own LinkedMap<String, Tag>) ! Throw
 pub fn get_container(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     vm.read_kept = read_kept
     vm.write_kept = write_kept
+    get_ready(mut vm, this)
     return try item_container(mut vm, this)
 }
 

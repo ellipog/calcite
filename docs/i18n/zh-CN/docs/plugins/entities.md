@@ -183,7 +183,8 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `attribute` | 更改属性。 | `attribute`，以及以下之一：`base`，一个 double；`reset`；`add`，修饰符的 ID，附带 `amount` 和 `operation`；`remove`，修饰符的 ID。以 `keep` 0 添加的修饰符不会保存。`register` 为实体添加其类型所没有的属性，取该属性自身的默认值。已有的属性会重新开始。 |
 | `hurt` | 造成伤害。返回 `hurt` 和 `dead`。 | `amount`；`type`，伤害类型；`by`，攻击者；`direct`，击中它的东西，例如箭；`at`，伤害来自哪里。`final` 是无论有何防护最终扣除的数值。带有 `told` 时，不会运行该插件自己的 `"entity_damage"` 处理程序。 |
 | `kill` | 杀死它。 | `type`。 |
-| `effect`、`remove_effect` | 施加或移除状态效果。返回 `changed`。 | `id`、以游戏刻为单位的 `duration`、`amplifier` 和 `flags`，与 `entity_add_effect` 相同。`remove_effect` 不带 `id` 时移除全部。 |
+| `effect`、`remove_effect` | 施加或移除状态效果。返回 `changed`。 | `id`、以游戏刻为单位的 `duration`、`amplifier` 和 `flags`，与 `entity_add_effect` 相同。`remove_effect` 不带 `id` 时移除全部。 带上 `told` 时会先询问其他插件，它们可以阻止：玩家用 `"player_effect_give"`，生物用 `"effect_apply"`。 |
+| `air` | 设置它有多少空气。会先用 `"entity_air"` 询问其他插件，它们可以更改或阻止。 | `air`，以游戏刻为单位。 |
 | `ride` | 让它骑乘某物或下来。做不到时返回 `conflict`。 | `on`，不带则下来。 |
 | `state` | 更改它正在做的事。 | `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible` 和闪电的 `visual_only`，取 0 或 1；`no_physics` 让它穿过方块，对玩家只持续到其下一刻；`no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows` 和 `stingers`；`velocity`，以三个数的列表表示的运动，在受击事件中设置时，这次受击的推力会加在它上面；以及[状态词](#states)中的词。 |
 | `swing` | 挥动一只手。 | `hand`。 |

@@ -252,6 +252,7 @@ Ein Spieler hat einen Block abgebaut. Bei Abbruch bleibt der Block erhalten. Der
 | `drops` | `list:item` | ja | Die fallengelassene Beute. |
 | `xp` | `i32` | ja | Die abgegebenen Erfahrungspunkte. |
 | `input_flags` | `i32` | nein | Die letzten vom Client im Tick des Blockabbaus gemeldeten Bewegungseingaben, auch bei Folgeaktionen: vorwärts 1, rückwärts 2, links 4, rechts 8, springen 16, schleichen 32, sprinten 64. Nicht definierte höhere Bits werden gelöscht. Dies sind Eingaben, keine physischen Tastencodes oder Belege für eine Bewegung. Optional. |
+| `drop_data` | `list:nbt` | ja | Was ein Plugin den fallenden Gegenstandsentitäten gegeben hat, eine Compound je Eintrag in `drops`, in derselben Reihenfolge. Jede wird beim Spawnen mit ihrem Gegenstand zusammengeführt, wie `nbt` bei `item_drop`, und er bekommt ihre `UUID`. Fehlt, bis ein Plugin es setzt. Eine Liste mit einer anderen Länge als `drops` bewirkt nichts. Hinzugefügt in Calcite 1.37. Optional. |
 
 ## block_place
 
@@ -492,7 +493,7 @@ Bevor der Effekt eines Tranks oder Verbrauchsgegenstands auf ein einzelnes Ziel 
 | `effect` | [`handle:registry_entry`](README.md#handles) | nein | Der Statuseffekt. |
 | `duration` | `i32` | ja | Dauer in Ticks nach der Skalierung durch Vanilla oder -1 für unbegrenzte Dauer. Setze einen positiven Wert oder -1. Ist `instant` wahr, ist das Feld schreibgeschützt. |
 | `amplifier` | `i32` | ja | Effektstufe minus eins, von 0 bis 255. |
-| `cause` | `str` | nein | Art der Verabreichung (`drink`, `consume`, `splash`, `cloud` oder `arrow`). |
+| `cause` | `str` | nein | Art der Verabreichung (`drink`, `consume`, `splash`, `cloud`, `arrow` oder `plugin`, letzteres für das, was ein Plugin einem Mob mit `told` in seinem `entity_act` gibt). |
 | `instant` | `bool` | nein | Ob diese Dosis sofort wirkt, statt als aktiver Effekt hinzugefügt zu werden. In diesem Fall sind `duration` und `flags` schreibgeschützt. |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der den Effekt erhält. Bei Mobs entfällt dieses Feld. Optional. |
 | `potion` | `str` | nein | ID des Basistranks mit Namensraum und gegebenenfalls dem Präfix `long_` oder `strong_`. Fehlt bei eigenen Effekten ohne Basistrank. Optional. |
@@ -1637,7 +1638,7 @@ Ein Gemälde, ein Rahmen, ein Leinenknoten oder ein Kissen geht gleich kaputt, o
 
 ## entity_air
 
-Die Atemluft eines Spielers oder Mobs ändert sich gleich: Unter Wasser wird sie weniger, außerhalb mehr. Bei einem Abbruch bleibt sie, wie sie ist.
+Die Atemluft eines Spielers oder Mobs ändert sich gleich: Unter Wasser wird sie weniger, außerhalb mehr, oder ein Plugin setzt sie mit dem Akt `air`. Bei einem Abbruch bleibt sie, wie sie ist.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3690,7 +3691,7 @@ Ein Spieler hat einen Effekt nicht mehr. Beim Tod kommt das Ereignis, wenn er au
 
 ## player_effect_give
 
-Der Server gibt einem Spieler gleich einen Effekt: durch einen Befehl, ein Leuchtfeuer, einen Aquisator, ein Totem oder einen Mob. Bei einem Abbruch bleiben seine Effekte unverändert. Tränke, Nahrung, Wolken und getränkte Pfeile haben stattdessen `effect_apply`. Was ein Plugin gibt, löst keines von beiden aus.
+Der Server gibt einem Spieler gleich einen Effekt: durch einen Befehl, ein Leuchtfeuer, einen Aquisator, ein Totem oder einen Mob. Bei einem Abbruch bleiben seine Effekte unverändert. Tränke, Nahrung, Wolken und getränkte Pfeile haben stattdessen `effect_apply`. Was ein Plugin gibt, löst dieses nur mit `told` in seinem `entity_act` aus.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3703,7 +3704,7 @@ Der Server gibt einem Spieler gleich einen Effekt: durch einen Befehl, ein Leuch
 | `duration` | `i32` | nein | Seine Ticks, -1 für unbegrenzt. |
 | `amplifier` | `i32` | nein | Seine Verstärkung, 0 für die erste Stufe. |
 | `flags` | `i32` | nein | 1 für Umgebungseffekt, 2 für Partikel, 4 für das Symbol, zusammengezählt. |
-| `cause` | `str` | nein | Wodurch er kommt: `command`, `beacon`, `conduit`, `totem`, `attack`, `arrow` (ein Spektralpfeil), `axolotl`, `dolphin`, `illusioner`, `nautilus`, `turtle_helmet`, `warden`, `wither_rose` oder `other`. |
+| `cause` | `str` | nein | Wodurch er kommt: `command`, `beacon`, `conduit`, `totem`, `attack`, `arrow` (ein Spektralpfeil), `axolotl`, `dolphin`, `illusioner`, `nautilus`, `turtle_helmet`, `warden`, `wither_rose`, `plugin` oder `other`. |
 | `replaces` | `bool` | nein | Ob er etwas am Vorhandenen ändert. False, wenn der vorhandene Effekt dieses Typs stärker ist oder länger dauert. |
 | `source` | [`handle:entity`](README.md#handles) | nein | Die Entität, von der er kommt, falls es eine gibt. Optional. |
 | `current_duration` | `i32` | nein | Die restlichen Ticks des vorhandenen Effekts dieses Typs. Optional. |

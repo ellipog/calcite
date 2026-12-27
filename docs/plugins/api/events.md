@@ -252,6 +252,7 @@ A player broke a block. Cancelling keeps the block. A break that updates a block
 | `drops` | `list:item` | yes | What it drops. |
 | `xp` | `i32` | yes | The experience it drops. |
 | `input_flags` | `i32` | no | Last movement controls reported by the client on the break's execution tick (including secondary breaks): forward 1, backward 2, left 4, right 8, jump 16, sneak 32, sprint 64. Undefined higher bits are cleared. These are inputs, not physical key codes or proof of movement. Optional. |
+| `drop_data` | `list:nbt` | yes | What a plugin gave the item entities that drop, one compound for each of `drops`, in the same order. Each is merged into its item as it spawns, as `nbt` of `item_drop` is, and its `UUID` is the one the item gets. It's left out until a plugin sets it, and a list of another length than `drops` does nothing. Added in Calcite 1.37. Optional. |
 
 ## block_place
 
@@ -492,7 +493,7 @@ Before a potion or consumable effect reaches one target. Cancelling skips this d
 | `effect` | [`handle:registry_entry`](README.md#handles) | no | The mob effect. |
 | `duration` | `i32` | yes | Ticks after vanilla scaling, or -1 for infinite. Set a positive value or -1. Read-only when `instant` is true. |
 | `amplifier` | `i32` | yes | Level minus one, from 0 to 255. |
-| `cause` | `str` | no | How it was delivered. One of `drink`, `consume`, `splash`, `cloud` or `arrow`. |
+| `cause` | `str` | no | How it was delivered. One of `drink`, `consume`, `splash`, `cloud`, `arrow` or `plugin`, the last for what a plugin gives a mob with `told` in its `entity_act`. |
 | `instant` | `bool` | no | Whether this dose applies immediately instead of being added as an active effect. When true, `duration` and `flags` are read-only. |
 | `player` | [`handle:player`](README.md#handles) | no | The player receiving the effect, omitted for mobs. Optional. |
 | `potion` | `str` | no | The namespaced base potion ID, including any `long_` or `strong_` prefix. Absent for custom effects with no base potion. Optional. |
@@ -1637,7 +1638,7 @@ A painting, an item frame, a leash's knot or a cushion is about to break, or a f
 
 ## entity_air
 
-The air of a player or a mob is about to change: less under water, more out of it. Cancelling leaves it as it is.
+The air of a player or a mob is about to change: less under water, more out of it, or as a plugin sets it with the act `air`. Cancelling leaves it as it is.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3690,7 +3691,7 @@ A player no longer has an effect. With their death it comes as they're taken out
 
 ## player_effect_give
 
-The server is about to give a player an effect: from a command, a beacon, a conduit, a totem or a mob. Cancelling it leaves their effects as they are. Potions, food, clouds and tipped arrows have `effect_apply` instead, and what a plugin gives has neither.
+The server is about to give a player an effect: from a command, a beacon, a conduit, a totem or a mob. Cancelling it leaves their effects as they are. Potions, food, clouds and tipped arrows have `effect_apply` instead, and what a plugin gives has this only with `told` in its `entity_act`.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3703,7 +3704,7 @@ The server is about to give a player an effect: from a command, a beacon, a cond
 | `duration` | `i32` | no | Its ticks, -1 for ever. |
 | `amplifier` | `i32` | no | Its amplifier, 0 for the first level. |
 | `flags` | `i32` | no | 1 for ambient, 2 for particles, 4 for the icon, added up. |
-| `cause` | `str` | no | What gives it: `command`, `beacon`, `conduit`, `totem`, `attack`, `arrow` (a spectral one), `axolotl`, `dolphin`, `illusioner`, `nautilus`, `turtle_helmet`, `warden`, `wither_rose` or `other`. |
+| `cause` | `str` | no | What gives it: `command`, `beacon`, `conduit`, `totem`, `attack`, `arrow` (a spectral one), `axolotl`, `dolphin`, `illusioner`, `nautilus`, `turtle_helmet`, `warden`, `wither_rose`, `plugin` or `other`. |
 | `replaces` | `bool` | no | Whether it changes what they have. False where the effect they have of this type is stronger or lasts longer. |
 | `source` | [`handle:entity`](README.md#handles) | no | The entity it comes from, where there is one. Optional. |
 | `current_duration` | `i32` | no | The ticks left of the effect they have of this type. Optional. |

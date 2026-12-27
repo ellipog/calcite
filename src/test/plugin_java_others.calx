@@ -1,0 +1,96 @@
+/// What a converted plugin does to a player and to a mob, told to a plugin of another file on a live server
+/// (CAL-2835): the effects it gives and the air it sets. As on Paper the other hears of each once and can stop or
+/// change it, and so does the first one's own listener.
+module test.plugin_java_others
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const FIRST: str = #"
+field Pig pig
+command makes
+  Player ann = Bukkit.getPlayer("Ann")
+  pig = ann.getWorld().spawn(ann.getLocation(), Pig.class) as Pig
+  pig.setAI(false)
+command gives
+  Player ann = Bukkit.getPlayer("Ann")
+  log "ann", ann.addPotionEffect(new PotionEffect(PotionEffectType.SPEED, 200, 1)), ann.hasPotionEffect(PotionEffectType.SPEED)
+  log "pig", pig.addPotionEffect(new PotionEffect(PotionEffectType.SPEED, 200, 1)), pig.hasPotionEffect(PotionEffectType.SPEED)
+command stronger
+  Player ann = Bukkit.getPlayer("Ann")
+  log "ann", ann.addPotionEffect(new PotionEffect(PotionEffectType.SPEED, 200, 3))
+command stopped
+  Player ann = Bukkit.getPlayer("Ann")
+  log "ann", ann.addPotionEffect(new PotionEffect(PotionEffectType.LUCK, 200, 1)), ann.hasPotionEffect(PotionEffectType.LUCK)
+  log "pig", pig.addPotionEffect(new PotionEffect(PotionEffectType.LUCK, 200, 1)), pig.hasPotionEffect(PotionEffectType.LUCK)
+command air
+  Player ann = Bukkit.getPlayer("Ann")
+  ann.setRemainingAir(250)
+  pig.setRemainingAir(240)
+  log "left", ann.getRemainingAir(), pig.getRemainingAir()
+  ann.setRemainingAir(77)
+  log "stays", ann.getRemainingAir()
+on EntityPotionEffectEvent
+  log "own effect", e.getEntity().getType(), e.getAction(), e.getCause()
+on EntityAirChangeEvent
+  log "own air", e.getEntity().getType(), e.getAmount()
+"#
+
+const SECOND: str = #"
+on EntityPotionEffectEvent
+  log "other effect", e.getEntity().getType(), e.getAction(), e.getCause(), e.getNewEffect().getAmplifier()
+  if e.getModifiedType().equals(PotionEffectType.LUCK)
+    e.setCancelled(true)
+  end
+on EntityAirChangeEvent
+  log "other air", e.getEntity().getType(), e.getAmount()
+  if Integer.valueOf(e.getAmount()).equals(Integer.valueOf(77))
+    e.setCancelled(true)
+  end
+"#
+
+fn told(s: mut Server, command: str, want: List<str>, what: str) {
+    s.listen()
+    s.log.clear()
+    s.rig.console(String(command))
+    s.listen()
+    let is_quiet = s.faults.is_empty()
+    let faults: String = "{what}: faults: {s.faults}"
+    s.want(is_quiet, faults)
+    let got = s.log.map(|l| l.trim_prefix("[first] ").trim_prefix("[second] ").copy())
+    let fine = got == want.map(|w| String(w))
+    s.want(fine, "{what}: {got}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    for (name, body) in [("First", FIRST), ("Second", SECOND)] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar, plugin_jar(name, body))!
+        let converted = convert(calx, [jar], join(plugins, "{name.to_lower_root()}.calcite"))
+        assert(not converted.contains("aren't there") and not converted.contains("never tells it"), converted)
+    }
+    var s = Server.start(dir.copy(), plugins: 2)
+    _ = s.join("Ann")
+    s.rig.console("gamerule minecraft:spawn_mobs false")
+    s.rig.tick_n(20)
+    told(mut s, "makes", [], "a pig")
+    told(mut s, "gives", ["own effect PLAYER ADDED PLUGIN", "other effect PLAYER ADDED PLUGIN 1", "ann true true", "own effect PIG ADDED PLUGIN", "other effect PIG ADDED PLUGIN 1", "pig true true"], "an effect given")
+    told(mut s, "stronger", ["own effect PLAYER CHANGED PLUGIN", "other effect PLAYER CHANGED PLUGIN 3", "ann true"], "a stronger one")
+    told(mut s, "stopped", ["own effect PLAYER ADDED PLUGIN", "other effect PLAYER ADDED PLUGIN 1", "ann false false", "own effect PIG ADDED PLUGIN", "other effect PIG ADDED PLUGIN 1", "pig false false"], "one the other stops")
+    told(mut s, "air", ["own air PLAYER 250", "other air PLAYER 250", "own air PIG 240", "other air PIG 240", "left 250 240", "own air PLAYER 77", "other air PLAYER 77", "stays 250"], "air that's set")
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

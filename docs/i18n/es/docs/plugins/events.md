@@ -349,7 +349,7 @@ Se dispara después de que desaparezcan los objetos con maldición de desaparici
 | Evento | Cancelable | Campos |
 | --- | --- | --- |
 | `"player_break_check"` | sí | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags`? |
-| `"block_break"` | sí | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`? |
+| `"block_break"` | sí | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`?, `drop_data`*? |
 | `"player_mined"` | no | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | sí | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
 | `"item_drop"` | sí | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |

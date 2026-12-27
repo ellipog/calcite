@@ -252,6 +252,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `drops` | `list:item` | 是 | 掉落的物品。 |
 | `xp` | `i32` | 是 | 掉落的经验值。 |
 | `input_flags` | `i32` | 否 | 方块破坏执行刻客户端最后报告的移动输入（包括次级破坏）：前进 1，后退 2，左移 4，右移 8，跳跃 16，潜行 32，疾跑 64。未定义的高位会清零。这些值不是物理键码，也不代表实际移动。 可选。 |
+| `drop_data` | `list:nbt` | 是 | 插件赋予掉落的物品实体的数据，与 `drops` 中的每一项一一对应，顺序相同。每个复合标签会在物品生成时合并进去，与 `item_drop` 的 `nbt` 相同，物品也会使用其中的 `UUID`。在插件设置之前不存在。长度与 `drops` 不同的列表不起作用。在 Calcite 1.37 中添加。 可选。 |
 
 ## block_place
 
@@ -492,7 +493,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `effect` | [`handle:registry_entry`](README.md#handles) | 否 | 状态效果。 |
 | `duration` | `i32` | 是 | 经游戏缩放后的持续时间。可设为正整数游戏刻或代表无限的 -1。当 `instant` 为 true 时只读。 |
 | `amplifier` | `i32` | 是 | 等级减一，范围为 0 到 255。 |
-| `cause` | `str` | 否 | 效果的施加方式，取值为 `drink`、`consume`、`splash`、`cloud` 或 `arrow`。 |
+| `cause` | `str` | 否 | 效果的施加方式，取值为 `drink`、`consume`、`splash`、`cloud`、`arrow` 或 `plugin`。`plugin` 表示插件通过带 `told` 的 `entity_act` 给予生物的效果。 |
 | `instant` | `bool` | 否 | 本次剂量是否立即生效而非作为持续效果加入列表。为 true 时，`duration` 和 `flags` 为只读。 |
 | `player` | [`handle:player`](README.md#handles) | 否 | 接受效果的玩家。目标为生物时省略。 可选。 |
 | `potion` | `str` | 否 | 基础药水的命名空间 ID，保留 `long_` 或 `strong_` 前缀。没有基础药水时省略。 可选。 |
@@ -1637,7 +1638,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 
 ## entity_air
 
-玩家或生物的空气值即将改变：在水下减少，离开水后增加。取消会让它保持原样。
+玩家或生物的空气值即将改变：在水下减少，离开水后增加，或由插件用 `air` 操作设置。取消会让它保持原样。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -3690,7 +3691,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 
 ## player_effect_give
 
-服务器即将给玩家一个效果，来自命令、信标、潮涌核心、不死图腾或生物。取消后，玩家的效果保持不变。药水、食物、效果云和药箭改用 `effect_apply`，插件给予的效果两者都没有。
+服务器即将给玩家一个效果，来自命令、信标、潮涌核心、不死图腾或生物。取消后，玩家的效果保持不变。药水、食物、效果云和药箭改用 `effect_apply`，插件给予的效果只有在其 `entity_act` 带有 `told` 时才触发此事件。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -3703,7 +3704,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `duration` | `i32` | 否 | 持续的刻数，无限为 -1。 |
 | `amplifier` | `i32` | 否 | 倍率，第一级为 0。 |
 | `flags` | `i32` | 否 | 环境效果为 1，粒子为 2，图标为 4，相加而成。 |
-| `cause` | `str` | 否 | 效果的来源：`command`、`beacon`、`conduit`、`totem`、`attack`、`arrow`（光灵箭）、`axolotl`、`dolphin`、`illusioner`、`nautilus`、`turtle_helmet`、`warden`、`wither_rose` 或 `other`。 |
+| `cause` | `str` | 否 | 效果的来源：`command`、`beacon`、`conduit`、`totem`、`attack`、`arrow`（光灵箭）、`axolotl`、`dolphin`、`illusioner`、`nautilus`、`turtle_helmet`、`warden`、`wither_rose`、`plugin` 或 `other`。 |
 | `replaces` | `bool` | 否 | 是否会改变玩家已有的效果。已有的同类效果更强或更久时为 false。 |
 | `source` | [`handle:entity`](README.md#handles) | 否 | 效果来自的实体，如果有的话。 可选。 |
 | `current_duration` | `i32` | 否 | 已有的同类效果剩余的刻数。 可选。 |

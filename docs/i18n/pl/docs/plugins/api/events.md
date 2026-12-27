@@ -252,6 +252,7 @@ Gracz zniszczył blok. Po anulowaniu zdarzenia blok pozostaje na miejscu. Nie mo
 | `drops` | `list:item` | tak | Przedmioty, które wypadają z bloku. |
 | `xp` | `i32` | tak | Doświadczenie, które wypada z bloku. |
 | `input_flags` | `i32` | nie | Ostatni stan sterowania ruchem zgłoszony przez klienta w ticku zniszczenia bloku (także przy zniszczeniach wtórnych). Ruch do przodu ma wartość 1, do tyłu 2, w lewo 4, w prawo 8, skok 16, skradanie się 32, sprint 64. Niezdefiniowane starsze bity są zerowane. Te dane wejściowe nie zawierają kodów fizycznych klawiszy ani nie potwierdzają, że gracz się poruszył. Opcjonalne. |
+| `drop_data` | `list:nbt` | tak | To, co plugin nadał wypadającym encjom przedmiotów, po jednym compoundzie na każdy element `drops`, w tej samej kolejności. Każdy jest łączony ze swoim przedmiotem, gdy ten się pojawia, tak jak `nbt` w `item_drop`, a przedmiot dostaje jego `UUID`. Brak, dopóki plugin tego nie ustawi. Lista o innej długości niż `drops` nic nie zmienia. Dodano w Calcite 1.37. Opcjonalne. |
 
 ## block_place
 
@@ -492,7 +493,7 @@ Zanim efekt mikstury lub przedmiotu do spożycia zadziała na pojedynczy cel. An
 | `effect` | [`handle:registry_entry`](README.md#handles) | nie | Efekt statusu. |
 | `duration` | `i32` | tak | Czas w tickach po przeskalowaniu zgodnie z zasadami podstawowej gry lub -1 dla efektu bezterminowego. Ustaw wartość dodatnią lub -1. Gdy `instant` ma wartość true, pole jest tylko do odczytu. |
 | `amplifier` | `i32` | tak | Poziom pomniejszony o jeden, od 0 do 255. |
-| `cause` | `str` | nie | Sposób podania dawki. Możliwe wartości to `drink`, `consume`, `splash`, `cloud` lub `arrow`. |
+| `cause` | `str` | nie | Sposób podania dawki. Możliwe wartości to `drink`, `consume`, `splash`, `cloud`, `arrow` lub `plugin`, to ostatnie dla tego, co wtyczka nadaje mobowi z `told` w swoim `entity_act`. |
 | `instant` | `bool` | nie | Czy dawka działa natychmiast zamiast dodawać aktywny efekt. Przy wartości true pola `duration` i `flags` są tylko do odczytu. |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz, na którego działa efekt. Pole pomijane dla mobów. Opcjonalne. |
 | `potion` | `str` | nie | ID mikstury bazowej z przestrzenią nazw i ewentualnym przedrostkiem `long_` lub `strong_`. Pole pomijane dla własnych efektów bez mikstury bazowej. Opcjonalne. |
@@ -1637,7 +1638,7 @@ Obraz, ramka, węzeł smyczy lub poduszka ma się zniszczyć albo przedmiot ma z
 
 ## entity_air
 
-Zapas powietrza gracza lub moba ma się zmienić: pod wodą maleje, poza nią rośnie. Po anulowaniu pozostaje bez zmian.
+Zapas powietrza gracza lub moba ma się zmienić: pod wodą maleje, poza nią rośnie, albo ustawia go wtyczka czynnością `air`. Po anulowaniu pozostaje bez zmian.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
@@ -3690,7 +3691,7 @@ Gracz nie ma już efektu. Przy śmierci zdarzenie występuje w chwili usuwania g
 
 ## player_effect_give
 
-Serwer ma nadać graczowi efekt: z polecenia, magicznej latarni, przewodnika, totemu lub od moba. Po anulowaniu efekty gracza pozostają bez zmian. Mikstury, jedzenie, chmury i nasączone strzały mają zamiast tego `effect_apply`, a efekt nadany przez wtyczkę nie wywołuje żadnego z nich.
+Serwer ma nadać graczowi efekt: z polecenia, magicznej latarni, przewodnika, totemu lub od moba. Po anulowaniu efekty gracza pozostają bez zmian. Mikstury, jedzenie, chmury i nasączone strzały mają zamiast tego `effect_apply`, a efekt nadany przez wtyczkę wywołuje to zdarzenie tylko z `told` w jej `entity_act`.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
@@ -3703,7 +3704,7 @@ Serwer ma nadać graczowi efekt: z polecenia, magicznej latarni, przewodnika, to
 | `duration` | `i32` | nie | Czas trwania w tickach, -1 oznacza bezterminowo. |
 | `amplifier` | `i32` | nie | Wzmocnienie efektu, 0 dla pierwszego poziomu. |
 | `flags` | `i32` | nie | Suma wartości: 1 dla efektu otoczenia, 2 dla cząsteczek, 4 dla ikony. |
-| `cause` | `str` | nie | Źródło efektu: `command`, `beacon`, `conduit`, `totem`, `attack`, `arrow` (widmowa strzała), `axolotl`, `dolphin`, `illusioner`, `nautilus`, `turtle_helmet`, `warden`, `wither_rose` lub `other`. |
+| `cause` | `str` | nie | Źródło efektu: `command`, `beacon`, `conduit`, `totem`, `attack`, `arrow` (widmowa strzała), `axolotl`, `dolphin`, `illusioner`, `nautilus`, `turtle_helmet`, `warden`, `wither_rose`, `plugin` lub `other`. |
 | `replaces` | `bool` | nie | Czy zmienia obecny stan. False, jeśli posiadany efekt tego typu jest silniejszy lub trwa dłużej. |
 | `source` | [`handle:entity`](README.md#handles) | nie | Byt, od którego pochodzi, jeśli taki jest. Opcjonalne. |
 | `current_duration` | `i32` | nie | Pozostałe ticki posiadanego efektu tego typu. Opcjonalne. |

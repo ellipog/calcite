@@ -3,8 +3,9 @@ module jrt.player_blocks
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.block_data.{block_table}
 import jrt.block_states.{coming_state, state_at}
-import jrt.bodies.{Unborn, tag_at}
+import jrt.bodies.{Unborn, merged, tag_at, tag_uuid, uuid_tag}
 import jrt.classes.{BLOCK_BREAK_EVENT, BLOCK_DROP_ITEM_EVENT, BLOCK_MULTI_PLACE_EVENT, BLOCK_PLACE_EVENT, EQUIPMENT_SLOT, LATE_BLOCK}
+import jrt.entities.{never_came}
 import jrt.enums_bukkit.{known}
 import jrt.events.{new_event}
 import jrt.game.{elements}
@@ -73,10 +74,11 @@ pub fn breaks(vm: mut Vm, e: Happening, reply: mut Reply) {
     }
 }
 
-/// An item that's about to drop from a block's place, which the plugin sees as if it were there.
-fn item_from(vm: mut Vm, world: String, at: (i32, i32, i32), stack: Tag) -> (Ref, Uuid) {
+/// An item that's about to drop from a block's place, which the plugin sees as if it were there. `given` is what the
+/// plugins of another file gave it, who know it by its UUID already.
+fn item_from(vm: mut Vm, world: String, at: (i32, i32, i32), stack: Tag, given: Tag) -> (Ref, Uuid, Tag) {
     let id = random_uuid(mut vm)
-    let who = Uuid { most: vm.peek_l(id, 0), least: vm.peek_l(id, 1) }
+    let who = tag_uuid(tag_at(given, "UUID") ?? Tag.End) ?? Uuid { most: vm.peek_l(id, 0), least: vm.peek_l(id, 1) }
     var tag = LinkedMap<String, Tag>()
     tag.insert("Pos", Tag.List([Tag.Double(f64(at.0) + 0.5), Tag.Double(f64(at.1) + 0.5), Tag.Double(f64(at.2) + 0.5)]))
     tag.insert("Motion", Tag.List([Tag.Double(0.0), Tag.Double(0.2), Tag.Double(0.0)]))
@@ -84,12 +86,27 @@ fn item_from(vm: mut Vm, world: String, at: (i32, i32, i32), stack: Tag) -> (Ref
     tag.insert("Age", Tag.Short(0))
     tag.insert("PickupDelay", Tag.Short(10))
     tag.insert("Item", stack.copy())
-    vm.host.unborn.push(Unborn { id: who, kind: "minecraft:item", world: world.copy(), tag: Tag.Compound(tag) })
-    return (entity_ref(mut vm, who), who)
+    let whole = merged(Tag.Compound(tag), given)
+    vm.host.unborn.push(Unborn { id: who, kind: "minecraft:item", world: world.copy(), tag: whole.copy() })
+    return (entity_ref(mut vm, who), who, whole)
 }
 
-/// What a broken block drops, unless a listener to the break kept it from that. Of what listeners do to
-/// an item, the server is told of its stack, and whether it drops at all.
+// What the server is to give an item besides its stack: which one it is, and all that's changed of it.
+fn changed_of(now: Tag, was: Tag, given: Tag, id: Uuid) -> Tag {
+    var out = if let Compound(had) = given { had.copy() } else { LinkedMap() }
+    if let Compound(tags) = now {
+        for (key, value) in tags {
+            if key != "Item" and key != "Pos" and tag_at(was, key) != some(value.copy()) {
+                out.insert(key.copy(), value.copy())
+            }
+        }
+    }
+    out.insert("UUID", uuid_tag(id))
+    return Tag.Compound(out)
+}
+
+/// What a broken block drops, unless a listener to the break kept it from that. The server is told what listeners
+/// make of each item, and whether it drops at all, and it spawns the very one they were shown.
 //@on block_break org/bukkit/event/block/BlockDropItemEvent
 pub fn drops(vm: mut Vm, e: Happening, reply: mut Reply) {
     if (reply.cancelled ?? e.is_cancelled) or reply.changes.any(|c| c.0 == "drops") {
@@ -108,9 +125,13 @@ pub fn drops(vm: mut Vm, e: Happening, reply: mut Reply) {
     let is_wet = (vm.host.block(world, at.0, at.1, at.2) ?? "").contains("waterlogged=true")
     let gone = table.value.parse(if is_wet { "minecraft:water" } else { "minecraft:air" }) else return
     vm.host.show_block(world, at, gone, none)
-    var made: List<(Ref, Uuid)> = []
-    for stack in stacks {
-        made.push(item_from(mut vm, world, at, stack))
+    let List(given) = e.tag("drop_data") ?? Tag.List([]) else return
+    let known_data = given.len() == stacks.len()
+    var made: List<(Ref, Uuid, Tag, Tag)> = []
+    for (i, stack) in stacks.enumerate() {
+        let its = if known_data { given[i].copy() } else { Tag.Compound(LinkedMap()) }
+        let (item, id, whole) = item_from(mut vm, world, at, stack, its)
+        made.push((item, id, whole, its))
     }
     let items = vm.new_list(made.map(|m| m.0))
     let player = player_ref(mut vm, who)
@@ -121,15 +142,22 @@ pub fn drops(vm: mut Vm, e: Happening, reply: mut Reply) {
     let is_off = tell(mut vm, event)
     let kept: List<Ref> = if let ok(all) = elements(mut vm, items) { all } else { [] }
     var left: List<Tag> = []
-    for (item, id) in made {
+    var data: List<Tag> = []
+    for (item, id, whole, its) in made {
         let i = vm.host.unborn.position(|u| u.id == id) else continue
         let now = vm.host.unborn.swap_remove(i)
         if not is_off and not now.is_gone and kept.contains(item) {
             left.push(tag_at(now.tag, "Item") ?? Tag.End)
+            data.push(changed_of(now.tag, whole, its, id))
+        } else {
+            never_came(mut vm, item, id)
         }
     }
     if left != stacks {
         reply.set("drops", Tag.List(left))
+    }
+    if not data.is_empty() {
+        reply.set("drop_data", Tag.List(data))
     }
     // The server still has the block, so what they put in its place comes after it's gone.
     for s in vm.host.take_shown() {

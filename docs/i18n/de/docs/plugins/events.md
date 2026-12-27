@@ -349,7 +349,7 @@ Zu diesem Zeitpunkt sind Gegenstände mit dem Fluch des Verschwindens bereits ve
 | Ereignis | Abbrechbar | Felder |
 | --- | --- | --- |
 | `"player_break_check"` | Ja | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags`? |
-| `"block_break"` | Ja | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`? |
+| `"block_break"` | Ja | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`?, `drop_data`*? |
 | `"player_mined"` | Nein | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | Ja | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
 | `"item_drop"` | Ja | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |

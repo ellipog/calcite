@@ -349,7 +349,7 @@ Zdarzenie występuje po zniknięciu przedmiotów z Klątwą znikania, zanim coko
 | Zdarzenie | Można anulować | Pola |
 | --- | --- | --- |
 | `"player_break_check"` | Tak | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags`? |
-| `"block_break"` | Tak | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`? |
+| `"block_break"` | Tak | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`?, `drop_data`*? |
 | `"player_mined"` | Nie | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | Tak | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
 | `"item_drop"` | Tak | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |

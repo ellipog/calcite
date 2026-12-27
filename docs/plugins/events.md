@@ -349,7 +349,7 @@ It fires after Curse of Vanishing items are gone and before anything drops. `dro
 | Event | Cancellable | Fields |
 | --- | --- | --- |
 | `"player_break_check"` | yes | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags`? |
-| `"block_break"` | yes | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`? |
+| `"block_break"` | yes | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`?, `drop_data`*? |
 | `"player_mined"` | no | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | yes | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
 | `"item_drop"` | yes | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |

@@ -252,6 +252,7 @@ En spiller ødela en blokk. Avbryter du, blir blokken stående. Du kan ikke avbr
 | `drops` | `list:item` | ja | Hva blokken slipper. |
 | `xp` | `i32` | ja | Hvor mye erfaring blokken gir. |
 | `input_flags` | `i32` | nei | Siste bevegelsesvalg klienten meldte i ticken da blokkbruddet kjøres (også for sekundære brudd): fremover 1, bakover 2, venstre 4, høyre 8, hopp 16, snik 32, sprint 64. Udefinerte høyere biter nullstilles. Verdiene angir inndata, ikke fysiske taster eller bekreftet bevegelse. Valgfritt. |
+| `drop_data` | `list:nbt` | ja | Det et plugin har gitt itementitetene som faller, én compound for hver i `drops`, i samme rekkefølge. Hver flettes inn i sitt item når det kommer til verden, slik `nbt` i `item_drop` gjør, og itemet får dens `UUID`. Mangler til et plugin setter det. En liste med en annen lengde enn `drops` gjør ingenting. Lagt til i Calcite 1.37. Valgfritt. |
 
 ## block_place
 
@@ -492,7 +493,7 @@ Før en effekt fra en eliksir eller et item som forbrukes, gis til én mottaker.
 | `effect` | [`handle:registry_entry`](README.md#handles) | nei | Mob-effekten. |
 | `duration` | `i32` | ja | Antall tick etter spillets skalering, eller -1 for ubegrenset varighet. Angi et positivt tall eller -1. Skrivebeskyttet når `instant` er true. |
 | `amplifier` | `i32` | ja | Nivået minus én, fra 0 til 255. |
-| `cause` | `str` | nei | Hvordan effekten ble gitt. Verdien er `drink`, `consume`, `splash`, `cloud` eller `arrow`. |
+| `cause` | `str` | nei | Hvordan effekten ble gitt. Verdien er `drink`, `consume`, `splash`, `cloud`, `arrow` eller `plugin`, det siste for det en plugin gir en mob med `told` i sin `entity_act`. |
 | `instant` | `bool` | nei | Om denne dosen virker umiddelbart i stedet for å bli lagt til som en aktiv effekt. Når true, er `duration` og `flags` skrivebeskyttet. |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren som får effekten. Utelates for mobs. Valgfritt. |
 | `potion` | `str` | nei | ID-en til grunneliksiren med navnerom og eventuelt prefikset `long_` eller `strong_`. Utelates hvis effekten ikke har en grunneliksir. Valgfritt. |
@@ -1637,7 +1638,7 @@ Et maleri, en ramme, en knute på et bånd eller en pute skal til å gå i stykk
 
 ## entity_air
 
-Luften til en spiller eller en mob skal til å endre seg: mindre under vann, mer over vann. Avbryter du, blir den som den er.
+Luften til en spiller eller en mob skal til å endre seg: mindre under vann, mer over vann, eller det en plugin setter med handlingen `air`. Avbryter du, blir den som den er.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -3690,7 +3691,7 @@ En spiller har ikke lenger en effekt. Ved død kommer den når spilleren tas ut 
 
 ## player_effect_give
 
-Serveren er i ferd med å gi en spiller en effekt: fra en kommando, et beacon, en conduit, en totem eller et vesen. Avbrytes den, blir effektene som de er. Potions, mat, skyer og piler med potion har `effect_apply` i stedet, og det en plugin gir har ingen av dem.
+Serveren er i ferd med å gi en spiller en effekt: fra en kommando, et beacon, en conduit, en totem eller et vesen. Avbrytes den, blir effektene som de er. Potions, mat, skyer og piler med potion har `effect_apply` i stedet, og det en plugin gir har denne bare med `told` i sin `entity_act`.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -3703,7 +3704,7 @@ Serveren er i ferd med å gi en spiller en effekt: fra en kommando, et beacon, e
 | `duration` | `i32` | nei | Antall tick, -1 for ubegrenset. |
 | `amplifier` | `i32` | nei | Forsterkningen, 0 for første nivå. |
 | `flags` | `i32` | nei | 1 for omgivelseseffekt, 2 for partikler og 4 for ikonet, lagt sammen. |
-| `cause` | `str` | nei | Hva som gir den: `command`, `beacon`, `conduit`, `totem`, `attack`, `arrow` (en spektralpil), `axolotl`, `dolphin`, `illusioner`, `nautilus`, `turtle_helmet`, `warden`, `wither_rose` eller `other`. |
+| `cause` | `str` | nei | Hva som gir den: `command`, `beacon`, `conduit`, `totem`, `attack`, `arrow` (en spektralpil), `axolotl`, `dolphin`, `illusioner`, `nautilus`, `turtle_helmet`, `warden`, `wither_rose`, `plugin` eller `other`. |
 | `replaces` | `bool` | nei | Om den endrer det spilleren har. Usann når effekten spilleren har av denne typen er sterkere eller varer lenger. |
 | `source` | [`handle:entity`](README.md#handles) | nei | Entiteten den kommer fra, hvis det finnes en. Valgfritt. |
 | `current_duration` | `i32` | nei | Gjenværende tick av effekten spilleren har av denne typen. Valgfritt. |

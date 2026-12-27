@@ -252,6 +252,7 @@ Un jugador rompió un bloque. Cancelar conserva el bloque. No se puede cancelar 
 | `drops` | `list:item` | sí | Los objetos que suelta. |
 | `xp` | `i32` | sí | La experiencia que suelta. |
 | `input_flags` | `i32` | no | Últimos controles de movimiento del cliente en el tick de ejecución de la rotura (incluidas las roturas secundarias): adelante 1, atrás 2, izquierda 4, derecha 8, saltar 16, agacharse 32, esprintar 64. Los bits superiores no definidos se ponen a cero. No indican teclas físicas ni prueban el movimiento. Opcional. |
+| `drop_data` | `list:nbt` | sí | Lo que un plugin dio a las entidades de objeto que caen, un compound por cada elemento de `drops`, en el mismo orden. Cada uno se combina con su objeto cuando aparece, como `nbt` de `item_drop`, y el objeto recibe su `UUID`. Falta hasta que un plugin lo establece. Una lista de longitud distinta a la de `drops` no hace nada. Añadido en Calcite 1.37. Opcional. |
 
 ## block_place
 
@@ -492,7 +493,7 @@ Antes de aplicar un efecto de poción o de un objeto consumible a un objetivo. C
 | `effect` | [`handle:registry_entry`](README.md#handles) | no | El efecto de estado. |
 | `duration` | `i32` | sí | Duración en ticks tras el ajuste del juego, o -1 para una duración infinita. Admite valores positivos o -1. Solo lectura cuando `instant` es true. |
 | `amplifier` | `i32` | sí | El nivel menos uno, de 0 a 255. |
-| `cause` | `str` | no | Cómo se aplicó. Puede ser `drink`, `consume`, `splash`, `cloud` o `arrow`. |
+| `cause` | `str` | no | Cómo se aplicó. Puede ser `drink`, `consume`, `splash`, `cloud`, `arrow` o `plugin`, este último para lo que un plugin da a una criatura con `told` en su `entity_act`. |
 | `instant` | `bool` | no | Indica si esta dosis se aplica de inmediato en lugar de añadirse como efecto activo. Cuando es true, `duration` y `flags` son de solo lectura. |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador que recibe el efecto. Se omite para las criaturas. Opcional. |
 | `potion` | `str` | no | ID de la poción base con su espacio de nombres y el prefijo `long_` o `strong_`, si lo lleva. Se omite si no hay poción base. Opcional. |
@@ -1637,7 +1638,7 @@ Un cuadro, un marco, el nudo de una correa o un cojín está a punto de romperse
 
 ## entity_air
 
-El aire de un jugador o de una criatura está a punto de cambiar: menos bajo el agua, más fuera de ella. Cancelar lo deja como está.
+El aire de un jugador o de una criatura está a punto de cambiar: menos bajo el agua, más fuera de ella, o lo que un plugin fije con el acto `air`. Cancelar lo deja como está.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -3690,7 +3691,7 @@ Un jugador ya no tiene un efecto. Con su muerte llega cuando se le saca del mund
 
 ## player_effect_give
 
-El servidor está a punto de dar un efecto a un jugador: por un comando, un faro, un canalizador, un tótem o una criatura. Si se cancela, sus efectos quedan como están. Las pociones, la comida, las nubes y las flechas con poción tienen `effect_apply` en su lugar, y lo que da un plugin no tiene ninguno.
+El servidor está a punto de dar un efecto a un jugador: por un comando, un faro, un canalizador, un tótem o una criatura. Si se cancela, sus efectos quedan como están. Las pociones, la comida, las nubes y las flechas con poción tienen `effect_apply` en su lugar, y lo que da un plugin solo tiene este con `told` en su `entity_act`.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -3703,7 +3704,7 @@ El servidor está a punto de dar un efecto a un jugador: por un comando, un faro
 | `duration` | `i32` | no | Sus ticks, -1 si es infinito. |
 | `amplifier` | `i32` | no | Su amplificador, 0 para el primer nivel. |
 | `flags` | `i32` | no | 1 para ambiental, 2 para partículas y 4 para el icono, sumados. |
-| `cause` | `str` | no | Qué lo da: `command`, `beacon`, `conduit`, `totem`, `attack`, `arrow` (una espectral), `axolotl`, `dolphin`, `illusioner`, `nautilus`, `turtle_helmet`, `warden`, `wither_rose` u `other`. |
+| `cause` | `str` | no | Qué lo da: `command`, `beacon`, `conduit`, `totem`, `attack`, `arrow` (una espectral), `axolotl`, `dolphin`, `illusioner`, `nautilus`, `turtle_helmet`, `warden`, `wither_rose`, `plugin` u `other`. |
 | `replaces` | `bool` | no | Si cambia lo que tiene. Falso cuando el efecto que tiene de este tipo es más fuerte o dura más. |
 | `source` | [`handle:entity`](README.md#handles) | no | La entidad de la que viene, si hay una. Opcional. |
 | `current_duration` | `i32` | no | Los ticks que quedan del efecto que tiene de este tipo. Opcional. |
