@@ -18,8 +18,10 @@ import std.nbt.{Tag}
 
 /// The record plugins' values are kept in, which Bukkit has in an entity's `BukkitValues`.
 const VALUES: str = "bukkit:values"
-/// How many places a player's inventory has on the server.
+/// How many places a player's inventory has on the server. Bukkit has two more, for what's on their body and their
+/// saddle, which come after the six others an entity wears.
 const PLAYER_SLOTS: i32 = 41
+const FIRST_MOUNT_SLOT: i32 = 6
 
 pub struct BagHost {
     token: u64 = 0
@@ -37,6 +39,9 @@ pub struct BagHost {
     /// there is what the server gives it from then on, until it puts something else there or a command runs in
     /// between.
     last: (Uuid, i32, Shared<Stack>)? = none
+    // Whether each player had something on their body or for a saddle when they were first looked at, or was given
+    // it since. Hardly anyone ever has, and asking each time would make every look at an inventory twice as long.
+    saddled: Map<String, bool> = Map()
     /// The hotbar slot each player holds, once the plugin changed it in this call.
     hands: Map<String, i32> = Map()
     /// The revision each of the plugin's containers had when it was last read.
@@ -297,6 +302,9 @@ impl BagHost {
 
     pub fn slot(mut self, bag: Bag, at: i32) -> Stack? {
         if let i = self.shown_at(bag) { return self.shown[i].slot(at) }
+        if let Player(who) = bag {
+            if at >= PLAYER_SLOTS { return if self.is_saddled(who) { self.slot(Bag.QuietGear(who), at - PLAYER_SLOTS + FIRST_MOUNT_SLOT) } else { none } }
+        }
         let there = self.find(bag) else return none
         let ok(bytes) = self.ctx().inventory_get(there, u32.wrap(at)) else return none
         let ok(tag) = from_bytes(bytes) else return none
@@ -308,7 +316,22 @@ impl BagHost {
         let there = self.find(bag) else return []
         let ok(bytes) = self.ctx().inventory_read(there) else return []
         let ok(List(all)) = from_bytes(bytes) else return []
-        return all.map(|t| stack_from(t))
+        var out = all.map(|t| stack_from(t))
+        if let Player(who) = bag {
+            if self.is_saddled(who) {
+                while out.len() < usize.wrap(PLAYER_SLOTS) { out.push(none) }
+                for at in 0..2 { out.push(self.slot(bag, PLAYER_SLOTS + at)) }
+            }
+        }
+        return out
+    }
+
+    fn is_saddled(mut self, who: Uuid) -> bool {
+        if let known = self.saddled.get(who.text()) { return known }
+        let worn = self.slots(Bag.QuietGear(who))
+        let has = worn.len() > usize.wrap(FIRST_MOUNT_SLOT) and worn[usize.wrap(FIRST_MOUNT_SLOT)..].any(|s| s != none)
+        self.saddled.insert(who.text(), has)
+        return has
     }
 
     pub fn customer(self, villager: Uuid) -> Uuid? {
@@ -361,8 +384,13 @@ impl BagHost {
     // Whether the server took it.
     fn set(mut self, bag: Bag, at: i32, bytes: List<u8>) -> bool {
         self.last = none
-        // Bukkit has places here for what a horse wears, and the server has none.
-        if let Player(_) = bag { if at >= PLAYER_SLOTS and bytes.is_empty() { return true } }
+        if let Player(who) = bag {
+            if at >= PLAYER_SLOTS {
+                if bytes.is_empty() and not self.is_saddled(who) { return true }
+                self.saddled.insert(who.text(), true)
+                return self.set(Bag.QuietGear(who), at - PLAYER_SLOTS + FIRST_MOUNT_SLOT, bytes)
+            }
+        }
         let there = self.find(bag) else return false
         let code = if let err(e) = self.ctx().inventory_set(there, u32.wrap(at), bytes) { e.code } else { 0 }
         if code == STATUS_BAD_ARGUMENT and not self.refused.contains("inventory_set") {

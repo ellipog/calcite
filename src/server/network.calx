@@ -17727,6 +17727,11 @@ impl Network {
         self.start_settings = settings
     }
 
+    /// Sets the game mode that server.properties names, which plugins read with or without a management server.
+    pub fn set_mode_setting(mut self, mode: GameType) {
+        self.mode_setting = mode
+    }
+
     /// Sets what the world saved of its weather, clocks and borders, and what else the tick reads
     /// (CAL-105), once `set_level` has set the game time: each dimension's border is set up then,
     /// as `applyInitialSettings` sets it up, each level's random is seeded, and each level that
@@ -48745,6 +48750,18 @@ impl Network {
         return out
     }
 
+    // The slot of the player whose handle as an entity is `raw`, who wears things as others do (CAL-2839).
+    fn player_wearing(self, raw: u64) -> usize? {
+        let handle = AbiHandle { raw: raw }
+        if not handle.is(HANDLE_ENTITY) or handle.generation() == MOB_HANDLE_GENERATION { return none }
+        for i in 0..self.connections.len() {
+            let there = self.connections[i] else continue
+            let c = there.value else continue
+            if goes_by(c.player, raw) { return some(i) }
+        }
+        return none
+    }
+
     // The slots a vehicle's or a mount's inventory or what an entity wears has, by the numbers `item` knows them by.
     fn entity_bag_ids(self, d: usize, id: i32, worn: bool) -> List<i32> {
         if worn { return [98, 99, 100, 101, 102, 103, 105, 106] }
@@ -48766,6 +48783,13 @@ impl Network {
     }
 
     fn entity_bag(mut self, raw: u64, worn: bool) -> List<Tag?>? {
+        if worn {
+            if let slot = self.player_wearing(raw) {
+                let there = self.connections[slot] else return none
+                let c = there.value else return none
+                return some(self.entity_bag_ids(c.player.dim, c.player.entity_id, true).map(|n| c.player.inventory.slot(n, c.player.selected)))
+            }
+        }
         let (d, id) = self.plugin_entity_at(raw) else return none
         if not worn {
             if let pack = self.mob_pack(d, id, none) { return some(pack) }
@@ -49401,6 +49425,16 @@ impl Network {
     }
 
     fn put_in_entity(mut self, raw: u64, at: usize, stack: Tag?, worn: bool, quiet: bool) {
+        if worn {
+            if let slot = self.player_wearing(raw) {
+                var con = self.take_conn(slot) else return
+                let ids = self.entity_bag_ids(con.player.dim, con.player.entity_id, true)
+                if at == 0 { hand_moving(mut con) }
+                if at < ids.len() { con.player.inventory.set_slot(ids[at], con.player.selected, stack.copy()) }
+                self.put_conn(slot, con)
+                return
+            }
+        }
         let (d, id) = self.plugin_entity_at(raw) else return
         if not worn and self.mob_pack(d, id, some((at, stack.copy()))) != none { return }
         let ids = self.entity_bag_ids(d, id, worn)
@@ -51242,10 +51276,23 @@ impl Network {
         self.world.dims[d].border.dirty = true
     }
 
+    // Has one of the server's own levels go by the rule `name` again, after a plugin's `setPVP` or the like
+    // gave it a value of its own there (CAL-2839).
+    fn follow_rule(mut self, d: usize, name: String) {
+        if name == "pvp" and self.world.dims[d].pvp_override != none {
+            self.world.dims[d].pvp_override = none
+            self.world.dims[d].border.dirty = true
+        } else if name == "spawn_mobs" and self.world.dims[d].spawn_mobs_override != none {
+            self.world.dims[d].spawn_mobs_override = none
+            self.world.dims[d].border.dirty = true
+        }
+    }
+
     // The rule `name` set to `value` in the level `d`: its own where it has one, saved with it, else the
     // server's, which every other world goes by.
     fn set_rule_in(mut self, d: usize, name: String, value: i32, cause: u32) {
         if not self.has_own_rule(d, name) {
+            self.follow_rule(d, name)
             self.world.game_rules.set(name.copy(), value)
             self.rule_changed(name.copy(), value, some(cause))
             return
@@ -52201,7 +52248,12 @@ impl Network {
                     let was = self.rule_in(d, name) ?? 0
                     if was == value {
                         // Its own from now on, whatever the server's becomes.
-                        if self.has_own_rule(d, name) { self.set_rule_in(d, name, value, STATE_CAUSE_PLUGIN) }
+                        if self.has_own_rule(d, name) {
+                            self.set_rule_in(d, name, value, STATE_CAUSE_PLUGIN)
+                        } else if rule_of_world(name) {
+                            self.follow_rule(d, name)
+                            self.world_state_changed(some(STATE_CAUSE_PLUGIN))
+                        }
                         continue
                     }
                     let chosen = self.choose_rule(d, name, was, value, "plugin", none) else continue
