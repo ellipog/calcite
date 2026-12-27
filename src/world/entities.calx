@@ -2840,6 +2840,11 @@ pub struct Entities {
     item_ids: OpenHashSet<i32> = OpenHashSet<i32>()
     pearl_ids: List<i32> = List<i32>()
     mob_ids: List<i32> = List<i32>()
+    // The place in `mob_ids` of the mob in each row, `u32.MAX` for a row of anything else.
+    nav_place: List<u32> = List<u32>()
+    // A bit for each place in `mob_ids`, set as its mob's row changes. One that's clear is of a mob
+    // that neither navigates nor rides, so a block's change needn't look at it.
+    nav_watch: List<u64> = List<u64>()
     non_mob_source_ids: List<i32> = List<i32>()
     // The rows leash knots were put in, in order, some since emptied, so `knot_at` looks at no others.
     knot_rows: List<usize> = List<usize>()
@@ -3565,7 +3570,75 @@ impl Entities {
         if i < self.nears_at.len() {
             self.nears_at[i] = 0
         }
+        if i < self.nav_place.len() and self.nav_place[i] != u32.MAX {
+            let place = usize(self.nav_place[i])
+            self.watch_nav(place)
+        }
         self.touch_listener(i)
+    }
+
+    // The mob at `place` in `mob_ids` may navigate or ride from here on.
+    fn watch_nav(mut self, place: usize) {
+        while self.nav_watch.len() <= place >> 6 {
+            self.nav_watch.push(0u64)
+        }
+        self.nav_watch[place >> 6] |= 1u64 << (place & 63)
+    }
+
+    // The mob in the row `idx`, at `place` in `mob_ids`, was found neither navigating nor riding. A
+    // read of the cut says nothing of what its live row does.
+    fn unwatch_nav(mut self, place: usize, idx: usize) {
+        if place >> 6 < self.nav_watch.len() and not self.reads_cut(idx) {
+            self.nav_watch[place >> 6] &= ~(1u64 << (place & 63))
+        }
+    }
+
+    fn watches_nav(self, place: usize) -> bool {
+        return place >> 6 < self.nav_watch.len() and self.nav_watch[place >> 6] >> (place & 63) & 1u64 != 0u64
+    }
+
+    // The first place in `mob_ids` from `from` on that's watched, or `from` itself where `each`.
+    fn next_nav(self, from: usize, each: bool) -> usize? {
+        let most = self.mob_ids.len()
+        if each {
+            return if from < most { some(from) } else { none }
+        }
+        var word = from >> 6
+        if word >= self.nav_watch.len() {
+            return none
+        }
+        var bits = self.nav_watch[word] & (u64.MAX << (from & 63))
+        while bits == 0u64 {
+            word += 1
+            if word >= self.nav_watch.len() {
+                return none
+            }
+            bits = self.nav_watch[word]
+        }
+        let place = word << 6 | usize.wrap(bits.trailing_zeros())
+        return if place < most { some(place) } else { none }
+    }
+
+    // Whether the mob in the row `idx` navigates, and whether it rides; none where no mob's there.
+    fn mob_nav(self, idx: usize) -> (bool, bool)? {
+        if self.reads_hot(idx) and self.hot[idx].valid {
+            return if self.hot[idx].kind_bit == 8 { some((self.hot[idx].navigating, self.hot[idx].has_vehicle)) } else { none }
+        }
+        let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else return none
+        let Entity.Mob(__mb336) = slot.value else return none
+        let mob = __mb336.value else panic("empty mob")
+        return some((mob.navigating(), mob.living.body.vehicle != none))
+    }
+
+    /// Clears the bit of the mob `id` in `nav_watch`, whatever it does, for a test.
+    pub fn unwatch_nav_for_test(mut self, id: i32) {
+        let place = usize(self.nav_place[self.at[id]])
+        self.nav_watch[place >> 6] &= ~(1u64 << (place & 63))
+    }
+
+    /// Whether a block's change looks at the mob `id`, for a test.
+    pub fn watches_nav_for_test(self, id: i32) -> bool {
+        return self.watches_nav(usize(self.nav_place[self.at[id]]))
     }
 
     // `unsee` of every row, as where handles move or what rows are read with changes (CAL-2665).
@@ -4220,7 +4293,8 @@ impl Entities {
     }
 
     // With CALCITE_CHECK_ENTITIES set, stops the server where a valid hot row isn't what its live
-    // row makes (CAL-2677). One may ask for a send its row doesn't need.
+    // row makes (CAL-2677). One may ask for a send its row doesn't need. Stops it too where a mob
+    // navigates or rides with its bit in `nav_watch` clear, which no block's change would tell.
     fn check_hot(self, phase: str) {
         if not self.check_entities {
             return
@@ -4246,6 +4320,19 @@ impl Entities {
             // One at a NaN place equals nothing, itself included.
             if had != now and now == now {
                 panic("CALCITE_CHECK_ENTITIES ({phase}): hot row {i} is {had}, its live row makes {now}")
+            }
+        }
+        for i in 0..self.nav_place.len() {
+            let row = self.stores[self.home[i]].rows[self.offset[i]] else continue
+            let Entity.Mob(__mb_watch) = row.value else continue
+            let mob = __mb_watch.value else panic("empty mob")
+            let id = mob.living.body.id
+            let place = usize(self.nav_place[i])
+            if place >= self.mob_ids.len() or self.mob_ids[place] != id {
+                panic("CALCITE_CHECK_ENTITIES ({phase}): mob {id} in row {i} isn't at {place} among the mobs")
+            }
+            if (mob.navigating() or mob.living.body.vehicle != none) and not self.watches_nav(place) {
+                panic("CALCITE_CHECK_ENTITIES ({phase}): mob {id} navigates or rides with its nav_watch bit clear")
             }
         }
         for (key, slots) in self.non_thrown_slots {
@@ -4729,6 +4816,7 @@ impl Entities {
             if w < self.hot.len() and i < self.hot.len() {
                 self.hot[w] = self.hot[i]
             }
+            self.nav_place[w] = self.nav_place[i]
             if i != w {
                 self.at.put_live(id, w)
             }
@@ -4738,6 +4826,7 @@ impl Entities {
         self.home.truncate(w)
         self.offset.truncate(w)
         self.hot.truncate(w)
+        self.nav_place.truncate(w)
         self.empty = 0
         self.stores = next
         self.width = size
@@ -5371,6 +5460,7 @@ impl Entities {
         self.home.push(k)
         self.offset.push(self.stores[k].rows.len())
         self.hot.push(hot_entry)
+        self.nav_place.push(u32.MAX)
         let bx = if let recycled = self.free_boxes.pop() {
             var b = recycled
             b.value = some(Entity.Falling(p))
@@ -9467,6 +9557,7 @@ impl Entities {
         self.home.push(k)
         self.offset.push(self.stores[k].rows.len())
         self.hot.push(hot_entry)
+        self.nav_place.push(u32.MAX)
         let bx = if let recycled = self.free_boxes.pop() {
             var b = recycled
             b.value = some(Entity.Falling(p))
@@ -10323,10 +10414,17 @@ impl Entities {
             Entity.Arrow(_) => (false, false, false, false, false, true, false, false, false),
             _ => (false, false, false, false, false, false, false, false, false),
         }
-        if is_mob and not self.mob_ids.contains(id) {
-            self.mob_ids.push(id)
-        }
+        var nav_place = u32.MAX
         if is_mob {
+            var at = 0usize
+            while at < self.mob_ids.len() and self.mob_ids[at] != id {
+                at += 1
+            }
+            if at == self.mob_ids.len() {
+                self.mob_ids.push(id)
+            }
+            nav_place = u32.wrap(at)
+            self.watch_nav(at)
             self.team_new.push(id)
         }
         if warden and not self.warden_ids.contains(id) {
@@ -10442,6 +10540,7 @@ impl Entities {
         self.home.push(k)
         self.offset.push(self.stores[k].rows.len())
         self.hot.push(hot_entry)
+        self.nav_place.push(nav_place)
         self.stores[k].rows.push(some(box_entity(e)))
         if self.cut_active {
             self.stores[self.width + k].rows.push(none)
@@ -20665,8 +20764,14 @@ impl Entities {
         var wmb: usize = 0
         for i in 0..self.mob_ids.len() {
             let cid = self.mob_ids[i]
-            if self.at.contains(cid) {
-                self.mob_ids[wmb] = cid
+            if let idx = self.at.get(cid) {
+                if wmb != i {
+                    self.mob_ids[wmb] = cid
+                    if self.nav_place[idx] != u32.MAX {
+                        self.nav_place[idx] = u32.wrap(wmb)
+                    }
+                    self.watch_nav(wmb)
+                }
                 wmb += 1
             }
         }
@@ -28629,24 +28734,23 @@ impl Entities {
             return false
         }
         var others = false
-        if not self.mob_ids.is_empty() {
-            for id in self.mob_ids {
-                if let idx = self.at.get(id) {
-                    if let t = teller {
-                        if self.home[idx] != t {
-                            others = true
-                            continue
-                        }
-                    }
-                    if let slot = self.stores[self.source(idx)].rows[self.offset[idx]] {
-                        if let Entity.Mob(__mb336) = slot.value {
-                            let mob = __mb336.value else panic("empty mob")
-                            if mob.navigating() {
-                                return true
-                            }
-                        }
-                    }
+        // A turn looks at each mob, as it's to know whether another owner has any.
+        var from = 0usize
+        while let place = self.next_nav(from, teller != none) {
+            from = place + 1
+            let idx = self.at.get(self.mob_ids[place]) else continue
+            if let t = teller {
+                if self.home[idx] != t {
+                    others = true
+                    continue
                 }
+            }
+            let (navigating, riding) = self.mob_nav(idx) else continue
+            if navigating {
+                return true
+            }
+            if not riding {
+                self.unwatch_nav(place, idx)
             }
         }
         self.sent_seen = total
@@ -28708,7 +28812,10 @@ impl Entities {
         // told twice, as each of them has it (CAL-1129).
         var going = List<i32>()
         var others = false
-        for id in self.mob_ids {
+        var from = 0usize
+        while let place = self.next_nav(from, teller != none) {
+            from = place + 1
+            let id = self.mob_ids[place]
             let idx = self.at.get(id) else continue
             if let t = teller {
                 if self.home[idx] != t {
@@ -28719,11 +28826,9 @@ impl Entities {
             // A mob on foot owns its navigation. The active mob may be lent out,
             // and riders still follow the full chain of steering passengers.
             if active_id != some(id) {
-                let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
-                let Entity.Mob(__mb337) = slot.value else continue
-                let mob = __mb337.value else panic("empty mob")
-                if mob.living.body.vehicle == none {
-                    if mob.navigating() { going.push(id) }
+                let (navigating, riding) = self.mob_nav(idx) else continue
+                if not riding {
+                    if navigating { going.push(id) } else { self.unwatch_nav(place, idx) }
                     continue
                 }
             }
@@ -37265,6 +37370,7 @@ impl Entities {
                 if w < self.hot.len() {
                     self.hot[w] = was_hot
                 }
+                self.nav_place[w] = self.nav_place[i]
                 w += 1
             }
         }
@@ -37272,6 +37378,7 @@ impl Entities {
         self.home.truncate(w)
         self.offset.truncate(w)
         self.hot.truncate(w)
+        self.nav_place.truncate(w)
         self.empty = 0
         self.refresh_non_player_section_indices()
     }
@@ -40746,6 +40853,8 @@ struct EntityHot {
     iso_pure: bool = false
     iso_wide: bool = false
     has_vehicle: bool = false
+    // Whether it's a mob whose navigation has a path it hasn't finished.
+    navigating: bool = false
     portal_open: bool = true
     end_open: bool = true
     entered: u64 = 0u64
@@ -40842,6 +40951,7 @@ fn refresh_hot_slime_fast(h: mut EntityHot, m: Mob, pos_sec: i64) {
     h.needs_sync = m.living.body.needs_sync
     h.fast_not_slow = true
     h.has_vehicle = false
+    h.navigating = m.navigating()
     h.portal_open = m.living.body.portal_open
     h.end_open = m.living.body.end_open
     h.entered = m.living.body.entered
@@ -40878,6 +40988,7 @@ fn refresh_hot_mob(h: mut EntityHot, m: Mob, pos_sec: i64) {
     h.needs_sync = m.living.body.needs_sync or m.living.effects_dirty
     h.fast_not_slow = m.living.body.portal_process == none and m.species != CREAKING and not m.ai_claimed and not m.ai_wrapped and equipment_all_none(m.living.equipment)
     h.has_vehicle = m.living.body.vehicle != none
+    h.navigating = m.navigating()
     h.portal_open = m.living.body.portal_open
     h.end_open = m.living.body.end_open
     h.entered = m.living.body.entered
@@ -40932,6 +41043,7 @@ fn hot_of_entity(e: Entity) -> EntityHot {
                 m.living.body.portal_process == none and m.species != CREAKING and not m.ai_claimed and not m.ai_wrapped and equipment_all_none(m.living.equipment),
             )
             h.led = m.leash_holder() != none
+            h.navigating = m.navigating()
             h.counted_mob = not m.persistence_required and not m.custom_persistence() and not m.living.body.removed
             h.has_target = m.target != none or m.species == IRON_GOLEM
             h.owner_away_maybe = m.tamable() or ((m.ai_claimed or m.ai_wrapped) and m.equine()) or m.species == WARDEN

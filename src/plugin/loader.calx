@@ -401,6 +401,9 @@ pub enum Problem {
     OnLoad(i32)
     /// Its `on_load` faulted, in words.
     OnLoadFault(String)
+    /// It didn't build, open or load, as given, and it's made for a newer minor version of
+    /// `calcite_v1`, given, than this server has (CAL-3404).
+    Newer(u32, Box<Problem>)
     /// `/quarantine` holds it.
     Quarantined
     /// `plugins/capabilities.toml` couldn't be read or parsed, in words.
@@ -4343,6 +4346,7 @@ pub struct PluginHost {
     /// The edits queued since the last tick, and those to end.
     pub edits: List<(u64, EditJob)> = []
     pub edits_ended: List<(u64, String, i64)> = []
+    pub edits_read: List<(u64, String, i64, i64)> = []
     pub edit_serial: i64 = 1
     pub settings: Settings
     pub plugins: List<Plugin>
@@ -4732,7 +4736,7 @@ impl PluginHost {
         host.say_checked()
         for c in candidates {
             if let p = c.problem.copy() {
-                host.notices.push(Notice.Refused(c.manifest.id.copy(), p))
+                host.notices.push(Notice.Refused(c.manifest.id.copy(), newer(c.manifest, p)))
                 refused += 1
             }
         }
@@ -4936,7 +4940,7 @@ impl PluginHost {
             match mapped.start(c.granted, features, budgets.limits(true)) {
                 ok(lib) => native = some(lib),
                 err(e) => {
-                    self.notices.push(Notice.Refused(id.copy(), open_problem(e)))
+                    self.notices.push(Notice.Refused(id.copy(), newer(c.manifest, open_problem(e))))
                     return false
                 },
             }
@@ -4984,7 +4988,7 @@ impl PluginHost {
                         loaded = true
                     },
                     err(e) => {
-                        self.notices.push(Notice.Refused(id.copy(), Problem.LoadFailed(e)))
+                        self.notices.push(Notice.Refused(id.copy(), newer(c.manifest, Problem.LoadFailed(e))))
                         return false
                     },
                 }
@@ -5001,7 +5005,7 @@ impl PluginHost {
                         loaded = true
                     },
                     err(e) => {
-                        self.notices.push(Notice.Refused(id.copy(), Problem.LoadFailed(e)))
+                        self.notices.push(Notice.Refused(id.copy(), newer(c.manifest, Problem.LoadFailed(e))))
                         return false
                     },
                 }
@@ -5067,9 +5071,9 @@ impl PluginHost {
         var ok_load = false
         if let f = out.fault {
             self.notices.push(Notice.Faulted(f.copy()))
-            self.notices.push(Notice.Refused(id.copy(), Problem.OnLoadFault(f.message.copy())))
+            self.notices.push(Notice.Refused(id.copy(), newer(p.manifest, Problem.OnLoadFault(f.message.copy()))))
         } else if out.code() < 0 {
-            self.notices.push(Notice.Refused(id.copy(), Problem.OnLoad(out.code())))
+            self.notices.push(Notice.Refused(id.copy(), newer(p.manifest, Problem.OnLoad(out.code()))))
         } else {
             ok_load = true
         }
@@ -7917,6 +7921,7 @@ impl PluginHost {
         }
         for (world, job) in effects.edits { self.edits.push((world, job.copy())) }
         for (world, edit) in effects.edits_ended { self.edits_ended.push((world, id.copy(), edit)) }
+        for (world, edit, from) in effects.edits_read { self.edits_read.push((world, id.copy(), edit, from)) }
     }
 
     fn guard(mut self, id: String, world: u64, boxes: GuardSet) {
@@ -7961,6 +7966,7 @@ impl PluginHost {
         for id in watched { _ = self.watches.remove((id.copy(), world)) }
         self.edits.retain(|e| e.0 != world)
         self.edits_ended.retain(|e| e.0 != world)
+        self.edits_read.retain(|e| e.0 != world)
     }
 
     /// Forgets the UUID of the world `name`, whose folder went with the file that has it.
@@ -10134,6 +10140,16 @@ fn ready_input(c: mut Candidate, s: Settings, calx_text: String) -> NativeInput?
     return some(input)
 }
 
+// The problem `p` of the plugin of `m`, with the version it's made for where that's newer than this
+// server's and may be why.
+fn newer(m: Manifest, p: own Problem) -> Problem {
+    if m.api_major != ABI_MAJOR or m.api_minor <= ABI_MINOR { return p }
+    return match p {
+        Problem.CompileFailed(_) | Problem.LoadFailed(_) | Problem.OnLoad(_) | Problem.OnLoadFault(_) => Problem.Newer(m.api_minor, Box(p)),
+        _ => p,
+    }
+}
+
 fn open_problem(e: own OpenError) -> Problem {
     return match e {
         OpenError.HeapUnavailable => Problem.HeapUnavailable,
@@ -10891,7 +10907,7 @@ fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run
     r.faults = policy.fault_limit(id.copy(), s.fault_limit)
     r.foreign = c.foreign
     r.cache_entry = c.cache_entry.copy()
-    r.problem = c.problem.copy()
+    if let p = c.problem.copy() { r.problem = some(newer(c.manifest, p)) }
     r.manifest = some(c.manifest.copy())
     r.artifact = some(c.artifact.copy())
     r.micros = unsafe { Instant.now() }.nanos_since(began) / 1000
@@ -11167,19 +11183,19 @@ impl PluginHost {
             if not r.mapped { self.count_mapping(id.copy()) }
             let mapped = match MappedLib.open(input, id.copy(), native_authorized(a, self.settings, r.trusted), self.settings.trusted_source.contains(id.copy())) {
                 ok(lib) => lib,
-                err(e) => return self.refused(r, from, open_problem(e)),
+                err(e) => return self.refused(r, from, newer(m, open_problem(e))),
             }
             if self.settings.live_terrain { features |= mapped.worker_features() }
             match mapped.start(r.granted, features, r.budgets.limits(true)) {
                 ok(lib) => backend = Backend.Native(lib),
-                err(e) => return self.not_reloaded(id, from, open_problem(e)),
+                err(e) => return self.not_reloaded(id, from, newer(m, open_problem(e))),
             }
             native = true
         } else if r.foreign and self.settings.wasm != none {
             runtime = String("wasm")
             match self.open_compiled_or_wasm(a, m, precompiled, r.granted, r.budgets) {
                 ok(instance) => backend = Backend.Wasm(instance, HostBox.new(id.copy(), r.granted, features, r.budgets.limits(false))),
-                err(e) => return self.not_reloaded(id, from, Problem.LoadFailed(e)),
+                err(e) => return self.not_reloaded(id, from, newer(m, Problem.LoadFailed(e))),
             }
         } else {
             return self.not_reloaded(id, from, Problem.NoRuntime(String(a.kind.name())))
@@ -11275,11 +11291,11 @@ impl PluginHost {
         var problem: Problem? = none
         if let f = out.fault {
             self.notices.push(Notice.Faulted(f.copy()))
-            problem = some(Problem.OnLoadFault(f.message.copy()))
+            problem = some(newer(fresh.manifest, Problem.OnLoadFault(f.message.copy())))
         } else if out.effects.reload_registration_rejected {
             problem = some(Problem.ReloadRegistries)
         } else if out.code() < 0 {
-            problem = some(Problem.OnLoad(out.code()))
+            problem = some(newer(fresh.manifest, Problem.OnLoad(out.code())))
         }
         // An event changed in a way its subscribers can't read is the reason, whatever `on_load`
         // made of the `conflict` it got (CAL-2085).

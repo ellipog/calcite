@@ -122,7 +122,7 @@ pub fn delay(ctx: GlobalCtx, player: u64, home: own String) -> i32? ! AbiError {
 }
 ```
 
-Aby zasubskrybować zdarzenie w innej wtyczce, podaj w `@on` identyfikator wtyczki źródłowej i nazwę zdarzenia. Zadeklaruj zależność od wtyczki źródłowej, aby załadowała się pierwsza. Jeśli zdarzenie nie istnieje, ładowanie drugiej wtyczki się nie powiedzie. Gdy ustawisz `optional: true`, serwer pominie tylko funkcję obsługi.
+Aby zasubskrybować zdarzenie w innej wtyczce, podaj w `@on` identyfikator wtyczki źródłowej i nazwę zdarzenia. Zadeklaruj zależność od wtyczki źródłowej, aby załadowała się pierwsza. Jeśli zdarzenie nie istnieje, ładowanie drugiej wtyczki się nie powiedzie. Gdy ustawisz `optional: true`, serwer pominie tylko funkcję obsługi. Dotyczy to także wbudowanego zdarzenia, którego starszy serwer nie obsługuje.
 
 ```calx
 import calcite.{AbiError, GlobalCtx}
@@ -155,7 +155,7 @@ Gdy korzystasz z atrybutów, SDK wykonuje poniższe wywołania za ciebie. Jeśli
 
 | Wywołanie | Działanie lub wartość zwracana | Błędy |
 | --- | --- | --- |
-| `event_subscribe` | Podczas ładowania wtyczki subskrybuje zdarzenie z podanym priorytetem. Wywołuje je `@on`. | `missing_capability`, gdy wtyczce brakuje [dodatkowego uprawnienia](#events-that-need-another-capability) wymaganego przez zdarzenie. `conflict` przy ponownej subskrypcji z tym samym priorytetem. `denied` dla własnego zdarzenia wtyczki. `not_found`, gdy żadna wtyczka nie zdefiniowała takiego zdarzenia. `unsupported` dla wbudowanego zdarzenia, którego ten serwer nie obsługuje. `bad_argument` dla priorytetu wykraczającego poza `Observe`. `wrong_phase` po zakończeniu ładowania. |
+| `event_subscribe` | Podczas ładowania wtyczki subskrybuje zdarzenie z podanym priorytetem. Wywołuje je `@on`. | `missing_capability`, gdy wtyczce brakuje [dodatkowego uprawnienia](#events-that-need-another-capability) wymaganego przez zdarzenie. `conflict` przy ponownej subskrypcji z tym samym priorytetem. `denied` dla własnego zdarzenia wtyczki. `not_found`, gdy żadna wtyczka nie zdefiniowała takiego zdarzenia. `bad_argument` dla wbudowanego zdarzenia, którego ten serwer nie obsługuje, lub priorytetu wykraczającego poza `Observe`. `wrong_phase` po zakończeniu ładowania. |
 | `event_cancel` | Anuluje bieżące zdarzenie lub cofa anulowanie. | `denied` w funkcji z priorytetem `Observe`, przy zdarzeniu, którego nie można anulować, lub przy próbie cofnięcia sprzeciwu w `"player_break_check"` albo `"block_break_check"`. `wrong_phase` poza funkcją obsługi zdarzenia. |
 | `event_levels` | W dowolnej chwili określa, na którym z sześciu poziomów wtyczka słyszy subskrybowane zdarzenie wbudowane. | `bad_argument` dla nieistniejącego poziomu lub własnego zdarzenia wtyczki. `not_found` dla zdarzenia, którego wtyczka nie subskrybuje. |
 | `event_cancelled` | Informuje, czy bieżące zdarzenie jest w tej chwili anulowane. | `wrong_phase` poza funkcją obsługi zdarzenia. |

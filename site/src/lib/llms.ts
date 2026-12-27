@@ -2,8 +2,10 @@
 // /llms.txt lists every page, and /llms-full.txt has the text of all of them. Both are in English.
 
 import { resolve } from '@/components/markdown';
+import { DATA } from '@/lib/data';
 import { DEFAULT_RELEASE_LINE } from '@/lib/downloads';
 import { docHref, groups, routes } from '@/lib/docs';
+import { CHECKED, COMPARE, getCompareDict } from '@/lib/i18n/compare';
 import { getServerDict } from '@/lib/i18n/server';
 import { abs } from '@/lib/ld';
 import { guideIndex, type Doc } from '@/lib/repo';
@@ -21,6 +23,7 @@ export function llmsIndex(): string {
 		item('Documentation', '/docs', guideIndex().description),
 		item('Writing plugins', PLUGIN_DOCS, plugins.description),
 		item(benchmarks.title, '/benchmarks', benchmarks.description),
+		item(getCompareDict('en').title, COMPARE, getCompareDict('en').description),
 		item('All the documentation in one file', '/llms-full.txt', 'The text of every page below.'),
 		`- [Source code](${SITE.github}): The server, its tests and this documentation.`,
 	];
@@ -47,9 +50,38 @@ function text(doc: Doc, links: Record<string, string>): string {
 	return `# ${doc.title}\n\n${abs(docHref(doc))}\n\n${doc.description}\n\n${body}\n`;
 }
 
+/** The page that compares server software, as Markdown. */
+function compared(): string {
+	const c = getCompareDict('en'), W = DATA.worldgen;
+	const full = (line: string) => line.replace(/\]\((\/[^)]*)\)/g, (_, path: string) => `](${abs(path)})`);
+	const table = ([columns, ...rows]: string[][]) => [columns, columns.map(() => '---'), ...rows].map((r) => `| ${r.join(' | ')} |`).join('\n');
+	const threads = [1, 8, 32];
+	const speeds = ([['Calcite', W.runs], ['Pumpkin', W.pumpkin], [c.speed.c2me, W.c2me], ['Paper', W.paper], ['Vanilla', W.vanilla]] as const).map(([name, runs]) => [
+		name,
+		...threads.map((n) => String(Math.round(runs.find((r) => r.threads === n)?.cps ?? NaN))),
+	]);
+	return full(
+		[
+			`# ${c.title}`,
+			abs(COMPARE),
+			c.lead,
+			c.checked.replace('{date}', CHECKED),
+			`## ${c.picks.title}`,
+			...c.picks.items.map((p) => `### ${p.want}: ${p.pick}\n\n${p.text}`),
+			`## ${c.table.title}`,
+			table([c.table.columns, ...c.table.rows]),
+			`## ${c.speed.title}`,
+			c.speed.text.replace('{cpu}', DATA.machine.cpu).replace('{os}', DATA.machine.os),
+			table([[c.speed.server, ...threads.map(c.speed.threads)], ...speeds]),
+			`## ${c.questions.title}`,
+			...c.questions.items.map(({ q, a }) => `### ${q}\n\n${a}`),
+		].join('\n\n') + '\n',
+	);
+}
+
 export function llmsFull(): string {
 	const links = routes();
-	return [head(), ...[guideIndex(), ...groups().flatMap((g) => g.pages)].map((p) => text(p, links))].join('\n');
+	return [head(), compared(), ...[guideIndex(), ...groups().flatMap((g) => g.pages)].map((p) => text(p, links))].join('\n');
 }
 
 /** Plain text that a cache keeps for an hour, as the pages it's made from change with a deploy. */

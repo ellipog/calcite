@@ -149,7 +149,7 @@ Un identificador es un `u64`: el índice del slot en los bits 0 a 31, su generac
 | `management_rpc` | 11 | 1.0 | Métodos que un plugin añade a la API JSON-RPC del servidor de administración. |
 | `resource_packs` | 12 | 1.8 | Paquetes de recursos que un plugin publica con el servidor en marcha y que los jugadores descargan desde el propio puerto del servidor o desde la dirección del operador. |
 | `live` | 14 | 1.22 | Una instancia live: memoria que dura entre las llamadas del plugin, salvo las de generación de mundos y paquetes sin procesar, y funciones que leen y cambian el mundo al instante. Solo para plugins nativos. |
-| `feature_types` | 15 | 1.22 | Tipos de feature del plugin para que los paquetes de datos los usen en la generación de mundos. Una biblioteca nativa en `trusted-plugins` también la tiene, aunque no `worldgen`. |
+| `feature_types` | 15 | 1.22 | Tipos de feature del plugin para que los paquetes de datos los usen en la generación de mundos. Una biblioteca nativa precompilada también la tiene. |
 | `data_folder` | 13 | 1.20 | Una carpeta de `plugins/` que un plugin lee y escribe al momento, como la que tenía cuando era un plugin de Java. |
 | `web` | 16 | 1.28 | Páginas web en el propio puerto del servidor, o en uno que configure el operador, a las que responde un programa de esta máquina. Un servidor con `plugin-web=false` no la tiene. |
 

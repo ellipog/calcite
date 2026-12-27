@@ -1,6 +1,6 @@
 ---
 title: Ejecutar Calcite
-description: Instalación, configuración, pregeneración, proxies, consola y perfilado.
+description: Guías para llevar un servidor de Minecraft con Calcite. Instalación, amigos, paso desde vanilla o Paper, Docker, Pterodactyl, lag, plugins y ajustes.
 ---
 
 # Ejecutar Calcite
@@ -21,16 +21,18 @@ En Linux y macOS, los jugadores permanecen conectados mientras el servidor se re
 ## Páginas {#pages}
 
 1. [Primeros pasos](start.md)
-2. [Jugar con amigos](friends.md)
-3. [Configuración](configuration.md)
-4. [Reinicios, fallos y alojamiento](../hosting.md)
-5. [Docker y paneles de alojamiento](docker.md)
-6. [Pregenerar chunks](../pregen.md)
-7. [Detrás de un proxy](proxies.md)
-8. [La consola](console.md)
-9. [Instalar plugins](installing-plugins.md)
-10. [Grabación y reproducción](recording.md)
-11. [Mundos y vanilla](vanilla.md)
-12. [Mapas de mundos y generadores](maps.md)
-13. [Perfilado](profiling.md)
-14. [Tu primer plugin nativo en Calx](../plugins/first-plugin.md)
+2. [Servidor de Minecraft para jugar con amigos](friends.md)
+3. [Pasar de vanilla o Paper a Calcite](vanilla.md)
+4. [Configuración](configuration.md)
+5. [Reinicios, fallos y alojamiento](../hosting.md)
+6. [Servidor de Minecraft en Docker](docker.md)
+7. [Egg para Pterodactyl y Pelican](pterodactyl.md)
+8. [Cómo quitar el lag del servidor](lag.md)
+9. [Analizar el lag del servidor](profiling.md)
+10. [Cómo pregenerar chunks](../pregen.md)
+11. [Detrás de un proxy](proxies.md)
+12. [La consola](console.md)
+13. [Instalar plugins](installing-plugins.md)
+14. [Grabación y reproducción](recording.md)
+15. [Mapas de mundos y generadores](maps.md)
+16. [Tu primer plugin nativo en Calx](../plugins/first-plugin.md)

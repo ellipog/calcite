@@ -122,7 +122,7 @@ pub fn delay(ctx: GlobalCtx, player: u64, home: own String) -> i32? ! AbiError {
 }
 ```
 
-In einem anderen Plugin abonnierst du das Ereignis mit `@on` und den Namen des Plugins und des Ereignisses. Gib das bereitstellende Plugin als Abhängigkeit an, damit es zuerst lädt. Fehlt das Ereignis, schlägt das Laden fehl. Mit `optional: true` entfällt in diesem Fall nur der Handler.
+In einem anderen Plugin abonnierst du das Ereignis mit `@on` und den Namen des Plugins und des Ereignisses. Gib das bereitstellende Plugin als Abhängigkeit an, damit es zuerst lädt. Fehlt das Ereignis, schlägt das Laden fehl. Mit `optional: true` entfällt in diesem Fall nur der Handler. Das gilt auch für ein integriertes Ereignis, das ein älterer Server nicht hat.
 
 ```calx
 import calcite.{AbiError, GlobalCtx}
@@ -155,7 +155,7 @@ Die Attribute lösen die folgenden Aufrufe aus. Ohne SDK musst du sie selbst aus
 
 | Aufruf | Wirkung oder Rückgabewert | Fehler |
 | --- | --- | --- |
-| `event_subscribe` | Abonniert beim Laden ein Ereignis mit der angegebenen Priorität. Wird von `@on` aufgerufen. | `missing_capability` bei fehlender [zusätzlicher Berechtigung](#events-that-need-another-capability), `conflict` bei erneutem Abonnement mit gleicher Priorität, `denied` bei eigenen Ereignissen, `not_found` bei undefinierten Plugin-Ereignissen, `unsupported` bei integrierten Ereignissen, die der Server nicht unterstützt, `bad_argument` bei einer Priorität nach `Observe`, `wrong_phase` nach Abschluss des Ladevorgangs. |
+| `event_subscribe` | Abonniert beim Laden ein Ereignis mit der angegebenen Priorität. Wird von `@on` aufgerufen. | `missing_capability` bei fehlender [zusätzlicher Berechtigung](#events-that-need-another-capability), `conflict` bei erneutem Abonnement mit gleicher Priorität, `denied` bei eigenen Ereignissen, `not_found` bei undefinierten Plugin-Ereignissen, `bad_argument` bei integrierten Ereignissen, die der Server nicht unterstützt, oder einer Priorität nach `Observe`, `wrong_phase` nach Abschluss des Ladevorgangs. |
 | `event_cancel` | Bricht das aktuelle Ereignis ab oder hebt den Abbruch auf. | `denied` in einem Handler mit `Observe`, bei nicht abbrechbaren Ereignissen oder beim Versuch, ein Veto bei `"player_break_check"` oder `"block_break_check"` aufzuheben. `wrong_phase` außerhalb eines Ereignishandlers. |
 | `event_levels` | Legt jederzeit fest, auf welcher von sechs Stufen das Plugin ein abonniertes eingebautes Ereignis hört. | `bad_argument` für eine Stufe, die es nicht gibt, oder ein eigenes Ereignis eines Plugins. `not_found` für ein Ereignis, das das Plugin nicht abonniert hat. |
 | `event_cancelled` | Gibt an, ob das aktuelle Ereignis bisher abgebrochen wurde. | `wrong_phase` außerhalb eines Ereignishandlers. |

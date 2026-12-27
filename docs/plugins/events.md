@@ -122,7 +122,7 @@ pub fn delay(ctx: GlobalCtx, player: u64, home: own String) -> i32? ! AbiError {
 }
 ```
 
-Another plugin subscribes with `@on` and the event's plugin and name, and depends on that plugin so it loads first. The load fails if the event isn't there; with `optional: true` the handler is left out instead.
+Another plugin subscribes with `@on` and the event's plugin and name, and depends on that plugin so it loads first. The load fails if the event isn't there; with `optional: true` the handler is left out instead. The same goes for a built-in event that an older server doesn't have.
 
 ```calx
 import calcite.{AbiError, GlobalCtx}
@@ -155,7 +155,7 @@ The attributes make these calls; a plugin without the SDK makes them itself.
 
 | Call | Returns | Fails with |
 | --- | --- | --- |
-| `event_subscribe` | Subscribes to an event at a priority, at load. `@on` calls it. | `missing_capability` for an event that [needs one](#events-that-need-another-capability) the plugin doesn't have, `conflict` for a second subscription at the same priority, `denied` for the plugin's own event, `not_found` for a plugin event nobody defined, `unsupported` for a built-in event this server doesn't have, `bad_argument` for a priority past `Observe`, `wrong_phase` after the load. |
+| `event_subscribe` | Subscribes to an event at a priority, at load. `@on` calls it. | `missing_capability` for an event that [needs one](#events-that-need-another-capability) the plugin doesn't have, `conflict` for a second subscription at the same priority, `denied` for the plugin's own event, `not_found` for a plugin event nobody defined, `bad_argument` for a built-in event this server doesn't have or a priority past `Observe`, `wrong_phase` after the load. |
 | `event_cancel` | Cancels or uncancels the current event. | `denied` in an `Observe` handler, for an event that can't be cancelled, or to take back a veto of a `"player_break_check"` or `"block_break_check"`, `wrong_phase` outside an event handler. |
 | `event_levels` | Says at which of six levels the plugin hears a built-in event it's subscribed to, at any time. | `bad_argument` for a level there isn't or a plugin's own event. `not_found` for an event the plugin isn't subscribed to. |
 | `event_cancelled` | Whether the current event is cancelled so far. | `wrong_phase` outside an event handler. |

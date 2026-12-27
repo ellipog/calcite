@@ -274,7 +274,7 @@ Resultat: `u32`. Blocktillståndets id vid körning.
 
 ## blocks_transform
 
-Spegla en låda med blocktillstånd och vrid den sedan. Positioner och tillstånd följer strukturplaceringen i vanilla. En plugins block vrids som deras definitioner säger, eller förblir som de är. Inga block läses eller skrivs. Bufferten innehåller varken blockentitetsdata eller entiteter. Returnerar `wrong_phase` utan regionens aktiva register och `bad_argument` för en ogiltig låda, buffertlängd, spegling eller rotation eller ett ogiltigt tillstånds-id.
+Speglar en låda med blocktillstånd och vrider den sedan. Positioner och tillstånd följer vanillas strukturplacering, som inte har något upp och ner. När det vänds byter ett tillstånd plats på topp och botten, golv och tak, och upp och ner där blocket har båda, och andra förblir som de är. En plugins block vrids som deras definitioner säger, eller förblir som de är. Inga block läses eller skrivs. Bufferten bär ingen blockentitetsdata eller entiteter. Returnerar `wrong_phase` utan regionens aktiva register och `bad_argument` för en ogiltig låda, buffertlängd, tillstånds-id, spegling eller vridning.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -291,7 +291,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 | `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | Speglingen som ska tillämpas först. |
 | `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | Vridningen efter speglingen. |
 
-Resultat: `bytes`. Samma layout för `blocks_write`, med start vid det nya lägsta hörnet. En kvarts vridning byter längderna för X och Z. Y förblir oförändrat.
+Resultat: `bytes`. Samma layout för `blocks_write`, med start vid det nya lägsta hörnet. En kvarts vridning byter längderna för X och Z. Längden i Y förblir oförändrad.
 
 ## break_blocks_as_player
 

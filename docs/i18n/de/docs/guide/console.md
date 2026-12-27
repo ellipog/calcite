@@ -57,7 +57,7 @@ Nach den Vanilla-Befehlen folgen die eigenen Befehle von Calcite. Für `gmc` und
 | `tps` | Aktuelle TPS über 5 s, 10 s, 1 min, 5 min und 15 min, MSPT über 10 s sowie CPU- und RAM-Auslastung |
 | `mspt` | Tick-Dauer (Durchschnitt, p50, p95, p99, Maximum) über 10 s, 1 min und 5 min sowie die zeitaufwendigsten Tick-Phasen |
 | `health` | Momentaufnahme des Serverzustands mit TPS, MSPT, CPU, RAM, Zählerständen je Dimension, Warteschlangen der Worker und Lastspitzen |
-| `profile ...` | Integrierter Profiler mit `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray` und `monitor` ([Profiling](profiling.md)) |
+| `profile ...` | Integrierter Profiler mit `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray` und `monitor` ([Server-Lags mit dem Profiler untersuchen](profiling.md)) |
 | `diag [full]` | Schreibt alle Daten zur Fehlersuche in eine Datei, darunter Version, Rechnerdaten, Einstellungen, Ticks, letzte Absturzberichte, Ende des Logs und ein Profil ([Diagnosedatei weitergeben](profiling.md#a-file-to-hand-over)) |
 | `pregen ...` | Generiert ein Gebiet im Voraus ([Chunks vorgenerieren](../pregen.md)) |
 | `restart`, `restart transfer`, `restart into <path>` | Startet den Server neu und hält die Verbindung zu den Spielern nach Möglichkeit aufrecht. `restart into` ist nur in der Konsole und bei `restart-into-from-rcon=true` auch über RCON verfügbar ([Hot Restarts](../hosting.md#hot-restarts)) |

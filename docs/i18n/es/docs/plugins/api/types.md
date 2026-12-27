@@ -89,6 +89,9 @@ La dirección en la que se refleja una selección de bloques antes de girarla.
 | `none` | 0 | No se refleja la selección. |
 | `left_right` | 1 | Invierte el eje Z e intercambia el norte y el sur. |
 | `front_back` | 2 | Invierte el eje X e intercambia el este y el oeste. |
+| `upside_down` | 4 | Invierte el eje Y y da la vuelta a cada bloque que puede estar boca abajo. |
+| `upside_down_left_right` | 5 | Invierte Y y Z, como `upside_down` y `left_right` juntos. |
+| `upside_down_front_back` | 6 | Invierte Y y X, como `upside_down` y `front_back` juntos. |
 
 ### BlockRotation
 

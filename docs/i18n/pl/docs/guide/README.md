@@ -1,6 +1,6 @@
 ---
 title: Jak prowadzić serwer Calcite
-description: Instalacja, konfiguracja, wstępne generowanie chunków, serwery proxy, konsola i profilowanie.
+description: Poradniki o prowadzeniu serwera Minecraft z Calcite. Instalacja, gra ze znajomymi, przejście z vanilla lub Paper, Docker, Pterodactyl, lagi, wtyczki i ustawienia.
 ---
 
 # Jak prowadzić serwer Calcite
@@ -21,16 +21,18 @@ W systemach Linux i macOS gracze pozostają połączeni z serwerem zarówno podc
 ## Spis treści {#pages}
 
 1. [Pierwsze kroki](start.md)
-2. [Gra ze znajomymi](friends.md)
-3. [Konfiguracja](configuration.md)
-4. [Restarty, awarie i hosting](../hosting.md)
-5. [Docker i panele hostingowe](docker.md)
-6. [Wstępne generowanie chunków](../pregen.md)
-7. [Serwer za proxy](proxies.md)
-8. [Konsola](console.md)
-9. [Instalowanie wtyczek](installing-plugins.md)
-10. [Nagrywanie i odtwarzanie](recording.md)
-11. [Światy i zgodność z wersją vanilla](vanilla.md)
-12. [Mapy światów i generatorów](maps.md)
-13. [Profilowanie](profiling.md)
-14. [Twoja pierwsza natywna wtyczka w języku Calx](../plugins/first-plugin.md)
+2. [Serwer Minecraft dla znajomych](friends.md)
+3. [Przejście z serwera vanilla lub Paper](vanilla.md)
+4. [Konfiguracja](configuration.md)
+5. [Restarty, awarie i hosting](../hosting.md)
+6. [Serwer Minecraft w Dockerze](docker.md)
+7. [Szablon (egg) dla paneli Pterodactyl i Pelican](pterodactyl.md)
+8. [Jak naprawić lagi na serwerze](lag.md)
+9. [Profilowanie lagów na serwerze](profiling.md)
+10. [Jak wstępnie wygenerować chunki](../pregen.md)
+11. [Serwer za proxy](proxies.md)
+12. [Konsola](console.md)
+13. [Instalowanie wtyczek](installing-plugins.md)
+14. [Nagrywanie i odtwarzanie](recording.md)
+15. [Mapy światów i generatorów](maps.md)
+16. [Twoja pierwsza natywna wtyczka w języku Calx](../plugins/first-plugin.md)

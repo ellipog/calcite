@@ -245,7 +245,7 @@ export const SERVER_ES: ServerDict = {
 			title: 'Iluminación',
 			p1: 'El banco de pruebas ejecuta su sonda de luz en vanilla y en Calcite 15 veces tras calentar, sobre tres cargas de trabajo, verificando que ambos motores den a cada bloque el mismo nivel de luz de 0 a 15. Coincidieron en todas.',
 			p2Before: 'Cómo comprueba el banco el resto de vanilla, bloque por bloque y paquete por paquete, está en ',
-			p2Link: 'Mundos y vanilla',
+			p2Link: 'Pasar de vanilla o Paper a Calcite',
 			p2After: '.',
 			p3: 'La luz de un mundo plano es solo luz del cielo capa a capa, así que hay poco trabajo en ambos. En terreno real es donde se nota la diferencia.',
 			figTitle: 'Milisegundos para iluminar, mediana de 15',

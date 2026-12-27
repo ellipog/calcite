@@ -273,7 +273,7 @@ export const SERVER_PL: ServerDict = {
 			title: 'Oświetlenie',
 			p1: 'Po rozgrzewce zestaw testowy wykonuje na serwerze Vanilla i na Calcite po 15 pomiarów oświetlenia dla trzech rodzajów obciążenia. Sprawdzamy, czy oba silniki przypisują każdemu blokowi ten sam poziom światła w skali od 0 do 15. Wyniki były zgodne w każdej próbie.',
 			p2Before: 'Sposób, w jaki sprawdzamy pozostałe aspekty zgodności z Vanilla blok po bloku i pakiet po pakiecie, opisuje rozdział ',
-			p2Link: 'Światy i Vanilla',
+			p2Link: 'Przejście z serwera vanilla lub Paper',
 			p2After: '.',
 			p3: 'W płaskim świecie wystarczy rozprowadzić światło nieba poziom po poziomie, więc oba silniki mają niewiele pracy. Różnicę widać na zróżnicowanym terenie.',
 			figTitle: 'Czas obliczania oświetlenia w milisekundach, mediana z 15 prób',
