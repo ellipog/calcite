@@ -4801,8 +4801,37 @@ fn plugin_trade_offers(host: mut PluginHost, chain: List<(usize, u64)>, vanilla:
     if out.fault != none or out.status == none or out.code() < 0 { return vanilla }
     let answer = host.output(i)
     if answer == bytes { return vanilla }
-    return trade_answer(answer, items) ?? vanilla
+    let checked = trade_answer(answer, items) else return vanilla
+    if level <= mob.villager_level() { return checked }
+    return restore_trade_maps(checked, vanilla)
 }
+
+// A provider can reorder offers or change their prices. Only the original server
+// draw can supply a deferred map reference, never the provider's untrusted NBT.
+fn restore_trade_maps(checked: List<Tag>, vanilla: List<Tag>) -> List<Tag> {
+    var out = List<Tag>()
+    for offer in checked {
+        let Tag.Compound(fields) = offer else continue
+        let sale = fields.find("sell") else continue
+        if not is_filled_map(some(sale.copy())) or map_of(some(sale.copy())) != none {
+            out.push(offer.copy())
+            continue
+        }
+        for original in vanilla {
+            let Tag.Compound(source) = original else continue
+            let Tag.Str(id) = source.find("calcite:map_trade") else continue
+            let placeholder = source.find("sell") else continue
+            if placeholder != sale { continue }
+            var restored = fields.copy()
+            restored.insert("calcite:map_trade", Tag.Str(id.copy()))
+            if let tried = source.find("calcite:tried") { restored.insert("calcite:tried", tried.copy()) }
+            out.push(Tag.Compound(restored))
+            break
+        }
+    }
+    return out
+}
+
 // What the claims `chain` on a loot table make of a roll of it, whose vanilla stacks are `base`:
 // none where they keep those, or the first call fails or answers with what isn't loot. `key` names
 // the roll, for the calls' seeds.
@@ -8545,6 +8574,16 @@ fn reserved_through(codecs: ItemCodecs, saved: Tag) -> Tag? {
                 let Tag.Compound(parsed_offer) = recipes[i] else continue
                 var offer = parsed_offer.copy()
                 offer.insert(String("calcite:map_trade"), Tag.Str(id.copy()))
+                if let Tag.List(tried) = raw.find("calcite:tried") {
+                    var ids = List<Tag>()
+                    for entry in tried {
+                        if let Tag.Str(name) = entry { ids.push(Tag.Str(name.copy())) }
+                    }
+                    offer.insert("calcite:tried", Tag.List(ids))
+                }
+                if raw.contains("calcite:unlocked") and raw["calcite:unlocked"] == Tag.Byte(1i8) {
+                    offer.insert("calcite:unlocked", Tag.Byte(1i8))
+                }
                 kept[i] = Tag.Compound(offer)
             }
             clean.insert(key, Tag.List(kept))
@@ -56252,10 +56291,16 @@ impl Network {
         }
         var drawn = false
         if mob.villager_merchant() {
+            let current = mob.villager_level()
+            let uuid = mob.living.body.uuid
+            self.trade_maps.retain(|job| job.uuid != uuid or job.level > current)
             let offers = self.draw_offers(d, mob, none)
             // Redraw any advertised batches before the merchant packet triggers a new preview.
             for level in 2..6 {
-                if level <= mob.villager_level() { continue }
+                if level <= current {
+                    _ = mob.take_reserved_offers(level)
+                    continue
+                }
                 if mob.can_redraw_batch(level) {
                     let future = self.draw_offers_at_level(d, mob, none, level)
                     mob.reserve_offers(level, future)
@@ -126391,7 +126436,7 @@ impl Network {
     fn draw_offers_at_level(mut self, d: usize, mob: Mob, at: (f64, f64, f64)?, level: i32) -> List<Tag> {
         var offers = List<Tag>()
         for name in mob.trade_sets(level) {
-            let more = self.draw_set_offers(d, mob, at, name, level > mob.villager_level())
+            let more = self.draw_set_offers(d, mob, at, name, level > mob.villager_level(), none)
             for o in more {
                 offers.push(o.copy())
             }
@@ -126417,8 +126462,12 @@ impl Network {
         for offer in offers {
             let Tag.Compound(fields) = offer else continue
             if fields.contains("calcite:map_trade") {
-                pending.push(offer.copy())
+                var waiting = fields.copy()
+                waiting.insert("calcite:unlocked", Tag.Byte(1i8))
+                pending.push(Tag.Compound(waiting))
             } else {
+                let sale = fields.find("sell") else continue
+                if is_filled_map(some(sale.copy())) and map_of(some(sale.copy())) == none { continue }
                 ready.push(offer.copy())
             }
         }
@@ -126434,7 +126483,7 @@ impl Network {
         let batch = mob.reserved_offers(level) else return
         if batch.is_empty() { return }
         let Tag.Compound(fields) = batch[0] else return
-        if not fields.contains("calcite:map_trade") { return }
+        if not fields.contains("calcite:unlocked") or not fields.contains("calcite:map_trade") { return }
         for job in self.trade_maps {
             if job.uuid == mob.living.body.uuid and job.level == level and job.dim == d { return }
         }
@@ -126460,13 +126509,16 @@ impl Network {
                     if let done = self.poll_trade(d, mob, mut job) {
                         var remaining = batch.copy()
                         _ = remaining.remove(0)
+                        let available = if done.is_empty() {
+                            self.replace_missed_trade(d, mob, job, mut remaining)
+                        } else { done }
                         _ = mob.take_reserved_offers(job.level)
                         if not remaining.is_empty() {
                             mob.reserve_offers(job.level, remaining)
                             self.queue_trade_map(d, mob, job.level)
                         }
-                        if not done.is_empty() {
-                            mob.add_offers(done)
+                        if not available.is_empty() {
+                            mob.add_offers(available)
                             changed = mob.reprice()
                         }
                     } else {
@@ -126491,6 +126543,43 @@ impl Network {
         self.put_conn(i, con)
     }
 
+    // A missing destination consumes an entry, not an offer slot. Keep any
+    // replacement map on the same asynchronous path and never try an entry twice.
+    fn replace_missed_trade(mut self, d: usize, mob: Mob, job: PendingTrade, remaining: mut List<Tag>) -> List<Tag> {
+        let Tag.Compound(fields) = job.offer else return []
+        let Tag.Str(id) = fields.find("calcite:map_trade") else return []
+        let sets = mob.trade_sets(job.level)
+        if sets.is_empty() { return [] }
+        var tried = List<Tag>()
+        if let Tag.List(saved) = fields.find("calcite:tried") { tried = saved.copy() }
+        if not tried.contains(Tag.Str(id.copy())) { tried.push(Tag.Str(id.copy())) }
+        for pending in remaining {
+            let Tag.Compound(other) = pending else continue
+            let marker = other.find("calcite:map_trade") else continue
+            if not tried.contains(marker) { tried.push(marker.copy()) }
+        }
+        let replacement = self.draw_set_offers(d, mob, none, sets[0].copy(), true, some(tried))
+        if replacement.is_empty() { return [] }
+        let Tag.Compound(next) = replacement[0] else return []
+        let seen = next.find("calcite:tried") else return []
+        for i in 0..remaining.len() {
+            let Tag.Compound(other) = remaining[i].copy() else continue
+            var updated = other
+            updated.insert("calcite:tried", seen.copy())
+            remaining[i] = Tag.Compound(updated)
+        }
+        var offer = next.copy()
+        if offer.contains("calcite:map_trade") {
+            offer.insert("calcite:unlocked", Tag.Byte(1i8))
+            remaining.push(Tag.Compound(offer))
+            return []
+        }
+        _ = offer.remove("calcite:tried")
+        let sale = offer.find("sell") else return []
+        if is_filled_map(some(sale.copy())) and map_of(some(sale.copy())) == none { return [] }
+        return [Tag.Compound(offer.copy())]
+    }
+
     fn poll_trade(mut self, d: usize, mob: Mob, job: mut PendingTrade) -> List<Tag>? {
         let Tag.Compound(fields) = job.offer.copy() else return some(List<Tag>())
         let Tag.Str(id) = fields.find("calcite:map_trade") else return some(List<Tag>())
@@ -126504,7 +126593,7 @@ impl Network {
         var params = mob.trade_params()
         if let search = mut job.search {
             let lent = self.maps_acquire(d)
-            let answer = self.levels[d].poll_trade_map(mut search)
+            let answer = self.levels[d].poll_trade_map(mut search, mut self.link)
             self.maps_release(d, lent)
             let found = answer else return none
             if not found.found { return some(List<Tag>()) }
@@ -126516,25 +126605,29 @@ impl Network {
         self.levels[d].give_back_level_random(random)
         if job.search == none {
             if made.asks.len() != 1 { return some(List<Tag>()) }
-            job.search = self.levels[d].start_trade_map(made.asks[0])
+            job.search = self.levels[d].start_trade_map(made.asks[0], mut self.link)
             if job.search == none { return some(List<Tag>()) }
             return none
         }
         let map = made.item else return some(List<Tag>())
+        if map_of(some(map.copy())) == none { return some(List<Tag>()) }
         var ready = fields.copy()
+        _ = ready.remove("calcite:tried")
+        _ = ready.remove("calcite:unlocked")
         _ = ready.remove("calcite:map_trade")
         ready.insert(String("sell"), map.copy())
         return some([Tag.Compound(ready)])
     }
 
     // The offers the merchant `mob`'s trade set `name` makes, `addOffersFromTradeSet` (CAL-160).
-    fn draw_set_offers(mut self, d: usize, mob: Mob, at: (f64, f64, f64)?, name: String, future: bool) -> List<Tag> {
+    fn draw_set_offers(mut self, d: usize, mob: Mob, at: (f64, f64, f64)?, name: String, future: bool, tried: List<Tag>?) -> List<Tag> {
         var offers = List<Tag>()
         if let shared = self.levels[d].world_loot() {
             if let env = self.levels[d].shared_env() {
                 let Env { facts: f, .. } = env.value
                 var params = mob.trade_params()
                 params.defer_trade_maps = future
+                params.tried_trades = tried.copy()
                 if let p = at {
                     params.origin = some(p)
                 }

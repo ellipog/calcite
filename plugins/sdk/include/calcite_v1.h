@@ -4347,12 +4347,13 @@ CALCITE_V1_IMPORT("recipe_holders_stream") int32_t calcite_v1_recipe_holders_str
  * saved with the villager and become its real offers on level-up. Requires `protocol` in
  * `plugin.toml` or returns `unsupported`. Offers are drawn at the villager's preview location,
  * before reputation and Hero of the Village discounts. Reset can reroll vanilla explorer maps
- * until their level unlocks. At unlock the server searches in the background from the villager’s
- * current position. Map offers appear when ready. Offers without a destination are dropped.
- * Batches with existing maps stay unchanged. Oversized payloads are silently skipped. Request a
- * fresh preview after each reset or level-up. `not_found` for no open merchant or unregistered
- * channel. `bad_argument` for a wandering trader. `denied` for a channel the plugin cannot use.
- * (ID 434)
+ * until their level unlocks. At unlock the server searches in the background from the villager's
+ * current position. Map offers appear when ready. If no destination is found, the server tries
+ * another unused trade from the same set. Only the vanilla explorer map modifier followed by its
+ * discard filter is deferred. Other datapack layouts can still search during the tick. Batches
+ * with existing maps stay unchanged. Oversized payloads are silently skipped. Request a fresh
+ * preview after each reset or level-up. `not_found` for no open merchant or unregistered channel.
+ * `bad_argument` for a wandering trader. `denied` for a channel the plugin cannot use. (ID 434)
  */
 CALCITE_V1_IMPORT("player_merchant_preview") int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
 

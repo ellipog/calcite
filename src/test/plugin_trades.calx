@@ -9,7 +9,9 @@ import protocol.ids.{packet_names}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
 import resources.identifier.{Identifier}
-import server.link.{Link}
+import server.counters.{Drawn}
+import server.level.{Level}
+import server.link.{Link, LocateCame, LocateStage}
 import std.env.{variable}
 import std.fs.{copy, copy_dir_all, is_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
 import std.net.{Net}
@@ -17,9 +19,12 @@ import std.path.{join}
 import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe, which}
 import test.plugin_mob_ai.{build, mob_server, same_lines}
-import test.support.hostile.{Rig, Vanilla, answer, click_slot, load_vanilla_data, packet, stopped}
+import test.support.hostile.{Rig, Vanilla, answer, click_slot, VanillaBoot, packet, stopped}
 import test.support.plugin_compiler.{has_wasm_ld}
+import world.loot.{ExploreAsk}
+import world.maps.{MapLoan, Maps}
 import world.menu.{QUICK_MOVE}
+import worldgen.locate.{Nearest}
 
 pub const TRADE_FIXTURE: str = #"
 import calcite.abi
@@ -104,6 +109,13 @@ fn call(ctx: u64, kind: u32, claim: u64, len: u32) -> i32 {
     } else {
         let s = abi.provider_call_vanilla(ctx, claim, input, mut output)
         if s < 0 { return s }
+        // Force the host through the offer codec without replacing the map sale.
+        if text.contains("minecraft:cartographer") and output.len() > 6 {
+            output[5] += 1
+            stack(mut output, "buy", "minecraft:emerald")
+            stack(mut output, "sell", "minecraft:cookie")
+            output.push(0)
+        }
         if abi.log(ctx, LOG_LEVEL_INFO, "trade vanilla") != STATUS_OK { return -56 }
     }
     return abi.invocation_output(ctx, output)
@@ -183,8 +195,9 @@ fn preview(rig: mut Rig, at: usize) {
 
 // The flat fixture cannot supply a mansion. A preview still shows the type and
 // cost, while a real level-up must never sell a map without a destination.
-fn cartographer(rig: mut Rig, at: usize) {
-    rig.console(#"summon villager 0.5 -60 2.5 {Tags:["carto"],NoAI:1b,Xp:249,VillagerData:{profession:"minecraft:cartographer",type:"minecraft:plains",level:4},Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:bread",count:1},xp:10}]}}"#)
+fn cartographer(rig: mut Rig, at: usize, normal: bool = false) {
+    let y = if normal { 200 } else { -60 }
+    rig.console(#"summon villager 0.5 #{y} 2.5 {Tags:["carto"],NoAI:1b,Xp:249,VillagerData:{profession:"minecraft:cartographer",type:"minecraft:plains",level:4},Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:bread",count:1},xp:10}]}}"#)
     rig.tick()
     let id = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
     rig.send(at, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
@@ -192,7 +205,7 @@ fn cartographer(rig: mut Rig, at: usize) {
     let body = request(mut rig, at, 0) else panic("missing cartographer preview")
     let query = String(#"data get entity @e[tag=carto,limit=1] "calcite:reserved_offers""#)
     let saved = answer(mut rig, query.copy())
-    assert(saved.contains("minecraft:woodland_mansion_map") and saved.contains("calcite:map_trade") and not saved.contains("minecraft:map_id"), "expected a deferred map: {saved}")
+    assert(saved.contains("minecraft:cookie") and saved.contains("minecraft:woodland_mansion_map") and saved.contains("calcite:map_trade") and not saved.contains("minecraft:map_id"), "expected a deferred map: {saved}")
     rig.console("data modify entity @e[tag=carto,limit=1] Xp set value 248")
     assert(request(mut rig, at, 0) == some(body.copy()), "reloading changed the map preview")
     assert(answer(mut rig, query.copy()).contains("calcite:map_trade"), "lost the deferred trade")
@@ -201,11 +214,79 @@ fn cartographer(rig: mut Rig, at: usize) {
     rig.tick()
     let click = click_slot(rig.clients[at].container, rig.clients[at].state_id, 2, 0, QUICK_MOVE)
     rig.send(at, click)
-    for _ in 0..8 { rig.tick() }
+    for _ in 0..500 {
+        rig.tick()
+        if not answer(mut rig, query.copy()).contains("calcite:map_trade") { break }
+        rig.wait_step()
+    }
     assert(answer(mut rig, "data get entity @e[tag=carto,limit=1] VillagerData.level").ends_with(": 5"), "cartographer did not level up")
     assert(not answer(mut rig, query).contains("calcite:map_trade"), "map request was not consumed")
-    assert(not answer(mut rig, "data get entity @e[tag=carto,limit=1] Offers").contains("woodland_mansion_map"), "sold a map without a target")
+    let offers = answer(mut rig, "data get entity @e[tag=carto,limit=1] Offers")
+    assert(offers.contains("minecraft:cookie"), "lost provider offer: {offers}")
+    if normal { assert(offers.contains(#""minecraft:map_id": 0"#), "reset allocated an obsolete map: {offers}") }
+    assert(offers.contains("woodland_mansion_map") == normal and offers.contains("minecraft:map_id") == normal, "unexpected map result: {offers}")
     rig.console("kill @e[tag=carto]")
+    rig.tick()
+}
+
+// The two maps cannot find a structure here. The only unused entry is the
+// compass trade. A third, unmarked explorer map must never reach the menu.
+fn missed_maps(rig: mut Rig, at: usize) {
+    rig.console(#"summon villager 0.5 -60 2.5 {Tags:["miss"],NoAI:1b,Xp:69,VillagerData:{profession:"minecraft:cartographer",type:"minecraft:plains",level:2},Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:bread",count:1},xp:10}]},"calcite:reserved_offers":{profession:"minecraft:cartographer","3":[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:ocean_monument_map",count:1},"calcite:map_trade":"minecraft:cartographer/3/emerald_and_compass_ocean_monument_map"},{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:buried_trial_chambers_map",count:1},"calcite:map_trade":"minecraft:cartographer/3/emerald_and_compass_buried_trial_chambers_map"},{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:woodland_mansion_map",count:1}}]}}"#)
+    rig.tick()
+    let id = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
+    rig.send(at, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    rig.console("give Trader minecraft:emerald")
+    rig.send(at, packet(ServerboundSelectTrade { item: 0 }, State.Play))
+    rig.tick()
+    let click = click_slot(rig.clients[at].container, rig.clients[at].state_id, 2, 0, QUICK_MOVE)
+    rig.send(at, click)
+    let query = String(#"data get entity @e[tag=miss,limit=1] "calcite:reserved_offers""#)
+    for _ in 0..100 {
+        rig.tick()
+        if not answer(mut rig, query.copy()).contains("calcite:map_trade") { break }
+        rig.wait_step()
+    }
+    let offers = answer(mut rig, "data get entity @e[tag=miss,limit=1] Offers")
+    assert(offers.contains("minecraft:compass") and not offers.contains("_map"), "missing fallback or blank map: {offers}")
+    assert(not answer(mut rig, "data get entity @e[tag=miss,limit=1] Offers.Recipes[2]").contains("sell"), "duplicate fallback: {offers}")
+    rig.console("kill @e[tag=miss]")
+    rig.tick()
+}
+
+// The menu reopens after a level-up with a saved map still in flight. Reset
+// before the worker answers. Level four itself has no maps.
+fn reset_pending(rig: mut Rig, at: usize) {
+    rig.console(#"summon villager 0.5 200 2.5 {Tags:["waiting"],NoAI:1b,VillagerData:{profession:"minecraft:cartographer",type:"minecraft:plains",level:4},Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:bread",count:1}}]},"calcite:reserved_offers":{profession:"minecraft:cartographer","3":[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:ocean_monument_map",count:1},"calcite:map_trade":"minecraft:cartographer/3/emerald_and_compass_ocean_monument_map","calcite:unlocked":1b}]}}"#)
+    rig.tick()
+    let id = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
+    rig.send(at, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    let query = String(#"data get entity @e[tag=waiting,limit=1] "calcite:reserved_offers""#)
+    assert(answer(mut rig, query.copy()).contains("calcite:unlocked"), "missing waiting map")
+    _ = request(mut rig, at, 1)
+    assert(not answer(mut rig, query).contains("calcite:map_trade"), "reset kept a waiting map")
+    let offers = answer(mut rig, "data get entity @e[tag=waiting,limit=1] Offers")
+    assert(offers.contains("minecraft:cookie") and not offers.contains("ocean_monument_map"), "reset added an old map: {offers}")
+    rig.console("kill @e[tag=waiting]")
+    rig.tick()
+}
+
+// Raising the level via /data does not perform the trade that unlocks a batch.
+fn skipped_level(rig: mut Rig, at: usize) {
+    rig.console(#"summon villager 0.5 -60 2.5 {Tags:["skip"],NoAI:1b,VillagerData:{profession:"minecraft:cartographer",type:"minecraft:plains",level:4},Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:bread",count:1}}]},"calcite:reserved_offers":{profession:"minecraft:cartographer","5":[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:woodland_mansion_map",count:1},"calcite:map_trade":"minecraft:cartographer/5/emerald_and_compass_woodland_mansion_map"},{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:cookie",count:1}}]}}"#)
+    rig.tick()
+    rig.console("data modify entity @e[tag=skip,limit=1] VillagerData.level set value 5")
+    let id = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
+    rig.send(at, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    for _ in 0..10 { rig.tick() }
+    let query = String(#"data get entity @e[tag=skip,limit=1] "calcite:reserved_offers""#)
+    let kept = answer(mut rig, query.copy())
+    assert(kept.contains("calcite:map_trade") and kept.contains("minecraft:cookie"), "partially unlocked: {kept}")
+    _ = request(mut rig, at, 1)
+    assert(not answer(mut rig, query).contains("calcite:map_trade"), "reset kept an obsolete reservation")
+    rig.console("kill @e[tag=skip]")
     rig.tick()
 }
 
@@ -295,6 +376,8 @@ fn scene(v: Vanilla, dir: String, mode: str, record: bool) -> (List<String>, Lis
     rig.console("kill @e[tag=high]")
     rig.tick()
     cartographer(mut rig, a)
+    missed_maps(mut rig, a)
+    skipped_level(mut rig, a)
     for scenario in ["kept", "profession", "invalid"] { level_up(mut rig, a, scenario) }
     let logs = if let d = mut rig.server.driver.value { traces(d.host.take_notices()) } else { panic("missing trades host") }
     let log = if record {
@@ -305,10 +388,68 @@ fn scene(v: Vanilla, dir: String, mode: str, record: bool) -> (List<String>, Lis
     return (logs, log)
 }
 
+// Another map claimed the first start while the worker was sampling biomes.
+// Feed both answers through the recording to make the race deterministic.
+fn claimed_map() {
+    var recording = Link.record(Net.new()!)
+    for x in [32, 64] {
+        _ = recording.locate_came(LocateStage.TradeStart, some(LocateCame.Late))
+        let found = Nearest { at: some((x, 64, 0)), chunk: some((x >> 4, 0)), structure: "minecraft:mansion" }
+        _ = recording.locate_came(LocateStage.TradeSearch, some(LocateCame.Found(found)))
+        var samples = List<i32>()
+        for _ in 0..16384 { samples.push(1) }
+        _ = recording.trade_biomes(some(samples))
+    }
+    recording.halt()
+    var replay = Link.replay(recording.take_log())!
+    var level = Level.new(2, 2)
+    level.map_loan = some(MapLoan { maps: Maps {}, dimension: "minecraft:overworld", watery: [], ids: Drawn.alone(-1) })
+    let ask = ExploreAsk { destination: "minecraft:mansion", x: 0, y: 64, z: 0, radius: 100, skip: true, zoom: 2 }
+    var job = level.start_trade_map(ask, mut replay)!
+    assert(level.poll_trade_map(mut job, mut replay) == none, "expected biome request")
+    level.claim_start(2, 0, "minecraft:mansion")
+    assert(level.poll_trade_map(mut job, mut replay) == none, "expected retry")
+    assert(level.poll_trade_map(mut job, mut replay) == none, "expected new biome request")
+    let map = level.poll_trade_map(mut job, mut replay) else panic("retry did not finish")
+    assert(map.found and map.x == 64 and map.map == 0, "wrong target or extra allocation")
+}
+
+// A real structure and biome search must deliver the same packets on replay without workers.
+fn replay_map(normal: Vanilla, dir: String) {
+    let net = Net.new()!
+    var server = mob_server(normal, Link.record(net), join(dir.copy(), "map-world"))
+    let port = server.listen("127.0.0.1", 0)!
+    server.install_plugins(host(normal, dir.copy(), "map-native", "native", false))
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let at = rig.join(String("Trader"))
+    rig.console("gamerule spawn_mobs false")
+    rig.console("fill -2 199 -2 2 199 4 stone")
+    rig.console("tp Trader 0.5 200 0.5 0 0")
+    rig.accept_pending(at)
+    rig.send(at, packet(ServerboundCustomPayload { channel: Identifier.parse("minecraft:register")!, payload: "trade_test:preview".to_bytes() }, State.Play))
+    rig.tick()
+    reset_pending(mut rig, at)
+    cartographer(mut rig, at, true)
+    let pixels = rig.server.map_colors_snapshot(0)
+    assert(pixels.len() == 16384, "missing mansion map pixels")
+    _ = rig.server.take_logs()
+    let log = rig.server.take_log()
+    stopped(mut rig)
+    var replay = mob_server(normal, Link.replay(log)!, join(dir.copy(), "map-replay"))
+    replay.install_plugins(host(normal, dir, "map-back", "native", true))
+    let result = replay.replay_all()
+    assert(result.same(), "map replay differs: {result.to_string()}")
+    assert(replay.map_colors_snapshot(0) == pixels, "replayed map colors differ")
+    println("ok mansion map replay")
+}
+
 fn exercise(dir: String) {
     let original = unsafe { workers() }
     set_workers(1)
-    let v = load_vanilla_data()
+    claimed_map()
+    let boot = VanillaBoot.load()
+    let v = boot.world()
+    replay_map(boot.world_with(boot.registries, none, true), dir.copy())
     let (logs, log) = scene(v, dir.copy(), "native", true)
     for line in ["trade_test trade replaced", "trade_test trade vanilla", "trade_test trade malformed", "trade_wrap trade wrapped", "trade_wrap trade rejected answer"] {
         assert(logs.contains(String(line)), "missing {line}: {logs}")

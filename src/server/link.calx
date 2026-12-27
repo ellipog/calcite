@@ -82,6 +82,9 @@ pub enum LocateStage {
     /// As a tick takes in the chunks vanilla's searches read, by the search's place among those
     /// answered whose reads are still to come.
     Reads(usize)
+    TradeStart
+    TradeSearch
+    TradeBiomes
 }
 
 /// What has come of a `locate` search (CAL-3075).
@@ -2407,18 +2410,23 @@ impl Link {
         return answer
     }
 
+    fn locate_record(mut self, stage: LocateStage) -> (Reader, usize)? {
+        if self.stopped != none or self.inputs.is_empty() or self.inputs[0].tag != LOCATED { return none }
+        let whose = locate_stage(stage)
+        if self.inputs[0].body.len() < whose.len() or self.inputs[0].body[..whose.len()] != whose[..] { return none }
+        let record = self.inputs.pop_first() else return none
+        return some((Reader.new(record.body), whose.len()))
+    }
+
     /// What has come of a `locate` search where the server looks for it, `stage`: `live`, recorded, as
     /// the clock decides it. None where it's still to come, or nothing searches off the tick. A replay
     /// has what the recording had there, so it answers and reads on the same ticks (CAL-3075); none
     /// as its command runs is a log made before these were kept.
     pub fn locate_came(mut self, stage: LocateStage, live: own LocateCame?) -> LocateCame? {
         if self.replaying() {
-            if self.stopped != none or self.inputs.is_empty() or self.inputs[0].tag != LOCATED { return none }
-            let whose = locate_stage(stage)
-            if self.inputs[0].body.len() < whose.len() or self.inputs[0].body[..whose.len()] != whose[..] { return none }
-            let record = self.inputs.pop_first() else return none
-            var r = Reader.new(record.body)
-            match read_located(mut r, whose.len()) {
+            let (reader, skip) = self.locate_record(stage) else return none
+            var r = reader
+            match read_located(mut r, skip) {
                 ok(came) => return some(came),
                 err(e) => self.damaged(e),
             }
@@ -2438,6 +2446,29 @@ impl Link {
             self.put(LOCATED, w)
         }
         return some(came)
+    }
+
+    // Only the head of the merchant queue is polled. Keep the samples on the tick
+    // they arrived, separately from the structure search that requested them.
+    pub fn trade_biomes(mut self, live: own List<i32>?) -> List<i32>? {
+        if self.replaying() {
+            let (reader, skip) = self.locate_record(LocateStage.TradeBiomes) else return none
+            var r = reader
+            match read_trade_biomes(mut r, skip) {
+                ok(values) => return some(values),
+                err(e) => self.damaged(e),
+            }
+            return none
+        }
+        let values = live else return none
+        if self.recording() {
+            var w = Writer.new()
+            w.raw(locate_stage(LocateStage.TradeBiomes))
+            w.count(values.len())
+            for value in values { w.varint(value) }
+            self.put(LOCATED, w)
+        }
+        return some(values)
     }
 
     /// Replaying, stops: what the recording kept of its plugins' clocks can't be read (CAL-1737).
@@ -3289,10 +3320,22 @@ fn locate_stage(stage: LocateStage) -> List<u8> {
         LocateStage.Asked(dim) => (0u8, dim),
         LocateStage.Answered(at) => (1u8, at),
         LocateStage.Reads(at) => (2u8, at),
+        LocateStage.TradeStart => (3u8, 0usize),
+        LocateStage.TradeSearch => (4u8, 0usize),
+        LocateStage.TradeBiomes => (5u8, 0usize),
     }
     w.u8(kind)
     w.varint(i32.wrap(at))
     return w.into_bytes()
+}
+
+fn read_trade_biomes(r: mut Reader, skip: usize) -> List<i32> ! DecodeError {
+    _ = try r.bytes(skip)
+    let count = try r.count(128 * 128)
+    var values = List<i32>()
+    for _ in 0..count { values.push(try r.varint()) }
+    if r.left() != 0 { fail DecodeError { message: String("trailing trade biome bytes") } }
+    return values
 }
 
 // What `locate_came` recorded, after the `skip` bytes that say whose it is.
