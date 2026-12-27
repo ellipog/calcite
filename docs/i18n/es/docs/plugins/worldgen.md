@@ -54,6 +54,21 @@ Las llamadas se ejecutan en varios hilos de trabajo a la vez, así que el provee
 
 Cuando el plugin queda desactivado, no se generan chunks nuevos en las dimensiones en las que genera hasta que el servidor se reinicia con un plugin que funcione. Ni la siguiente reclamación ni vanilla lo sustituyen, porque sus chunks no encajarían con el resto del mundo. Los chunks ya guardados se siguen cargando.
 
+El mundo guarda en `data/calcite/generators.dat`, dentro de su carpeta, qué plugins generan cada una de sus dimensiones, con sus versiones y el orden en que se ejecutan. El servidor lo guarda antes de guardar el primer chunk y lo compara en cada inicio. Un plugin nuevo para el mundo se añade. Si fuera a reemplazar a uno que ya generó parte del mundo, sigue el antiguo, sean cuales sean sus prioridades. Un mundo en el que no genera ningún plugin no tiene ese archivo.
+
+El servidor no arranca si los chunks nuevos pueden no encajar con los guardados: cuando un plugin del archivo ya no está, genera menos que antes, se ejecuta en otro orden o tiene una versión que no continúa la guardada, o cuando `plugins/overrides.toml` elige otro. Esto vale también para las envolturas. Si un plugin abre un mundo así con el servidor en marcha, solo ese mundo queda cerrado.
+
+Para seguir con los plugins instalados ahora, pon un archivo vacío llamado `clear-generators` en la carpeta `data/calcite/` del mundo e inicia el servidor. Borra la lista de todas las dimensiones, quita ese archivo y conserva la lista anterior junto a la nueva. Lo necesitas para cambiar de generador, para quitar una envoltura y para arrancar con una lista dañada de la que no tienes copia.
+
+Si una versión nueva crea los mismos chunks a partir de la misma semilla, indica en `plugin.toml` qué versiones continúa:
+
+```toml
+[worldgen]
+continues = ">=1.4, <2"
+```
+
+Sin eso, los mundos que generó la versión antigua no arrancan con la nueva, y `/plugin update` y `/update --plugins` la omiten si algún mundo de la carpeta del servidor necesita la antigua. Volver a una versión anterior también cuenta como cambio: tras `/plugin rollback`, la versión anterior tiene que nombrar la más nueva, o hay que borrar la lista.
+
 [Mapas de mundos y generadores](../guide/maps.md) explica cómo dibujar sin un servidor lo que crea un generador y cómo comprobar que crea los mismos chunks cada vez.
 
 ## Caché del trabajador {#worker-cache}

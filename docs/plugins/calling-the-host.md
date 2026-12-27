@@ -115,7 +115,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 }
 ```
 
-A call sees its own changes at once: players and entities where it moved them, blocks it set, entities it spawned or removed, and the items, game modes, abilities, food and experience it set. Damage, healing, effects, block entity data and heightmaps show in later calls. The host makes the changes once the call returns, if it succeeded, and moves players at the end of the tick, loading the chunks they arrive in.
+A call sees its own changes at once: players and entities where it moved them, blocks it set, entities it spawned or removed, and the items, game modes, abilities, food and experience it set. Damage, healing, effects and block entity data show in later calls, and so do heightmaps, except in a `whole_world` call, where height queries count the blocks set before them. The host makes the changes once the call returns, if it succeeded, and moves players at the end of the tick, loading the chunks they arrive in.
 
 | Call | Returns | Fails with |
 | --- | --- | --- |

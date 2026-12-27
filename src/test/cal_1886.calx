@@ -84,6 +84,12 @@ const BOUND_WORDS: str = "0.4"
 // How long the slow call takes: well past the bound here, and well short of `CALL_BOUND_NS`.
 const SLOW_NS: u64 = 1500000000
 
+// How long a call that's told to wait for the test does so at most.
+const HELD_NS: u64 = 60000000000
+
+// The bound of calls that mustn't wait at all: one that did would take this long.
+const LONG_BOUND_NS: u64 = 30000000000
+
 // How long the entity store's read waits after the chunk store's load enters the store, so the
 // chunk load always reaches its bound strictly first while the entity read still queues behind it.
 const BEHIND_NS: u64 = 80000000
@@ -141,8 +147,9 @@ fn note(calls: String, what: String) {
 // what it kept as it closes, as a provider's that buffers its writes; else it writes each at
 // once. Each call is added to the file `calls`, as `open <dimension>`, `load <kind>`, `batches`,
 // `save <kind>`, `flush`, `close` and so on. The next call the file `mode` names, or the next of
-// any kind where it names the call alone, as `load`, takes `SLOW_NS` first, then `<call> done`
-// is added, and it goes on as any call does.
+// any kind where it names the call alone, as `load`, takes `SLOW_NS` first, and longer while the
+// file `<mode>.hold` is there, up to `HELD_NS`, then `<call> done` is added, and it goes on as any
+// call does.
 struct Slow {
     dir: String
     mode: String
@@ -165,6 +172,20 @@ fn tell(case: String, call: str) {
     put_over("{case}/mode.tmp", "{case}/mode")
 }
 
+// As `tell`, and the call goes on until `let_go`, so what comes back before that didn't wait for it,
+// however busy the machine is.
+fn tell_held(case: String, call: str) {
+    write("{case}/mode.hold", [1u8])!
+    tell(case, call)
+}
+
+// Checks that `what` came back before the call `tell_held` told was over, and lets that call go.
+fn let_go(case: String, what: str) {
+    let calls = calls_in(case.copy())
+    check(not calls.is_empty() and not calls[calls.len() - 1].ends_with(" done"), "{what} waited for the slow call: {calls}")
+    remove_file("{case}/mode.hold")!
+}
+
 impl Slow {
     fn call(self, call: String) {
         note(self.calls.copy(), call.copy())
@@ -179,6 +200,8 @@ impl Slow {
                     to.send(now())
                 }
                 unsafe { sleep(SLOW_NS) }
+                let held_from = now()
+                while is_file("{self.mode}.hold") and now().nanos_since(held_from) < HELD_NS { unsafe { sleep(10000000) } }
                 note(self.calls.copy(), "{call} done")
             }
         }
@@ -505,7 +528,7 @@ fn unit(dir: String) {
     let case = "{dir}/unit"
     make_dir_all(case.copy())!
     put(file_in("{case}/store", RecordKind.Chunk, origin()), [1u8, 2u8, 3u8])
-    tell(case.copy(), "load region")
+    tell_held(case.copy(), "load region")
     var owners = StoreOwners.new()
     owners.set_call_bound_for_test(BOUND_NS)
     let load_started = Receiver<Instant>()
@@ -526,17 +549,20 @@ fn unit(dir: String) {
     let began = now()
     let first = chunk.read_chunk(origin(), mut lines)
     let took = now().nanos_since(began)
-    check(took >= BOUND_NS and took < SLOW_NS, "unit: the load past the bound took {took / 1000000} ms")
+    check(took >= BOUND_NS, "unit: the load past the bound took {took / 1000000} ms")
     check(failed_with(first.copy(), why.copy()), "unit: the load past the bound read {read_words(first)}")
     check(lines.len() == 1 and late_lines(lines.copy()).len() == 1 and lines[0].message == why, "unit: the load's lines are {shown(lines)}")
     // The read waiting behind it fails as its own bound passes, with no line of its own.
     var waiting = waited
     let w = waiting.wait() ?? panic("cal_1886: unit: the read behind the load never came back")
-    check(w.took >= BOUND_NS and w.took < SLOW_NS, "unit: the read behind the load took {w.took / 1000000} ms")
+    check(w.took >= BOUND_NS, "unit: the read behind the load took {w.took / 1000000} ms")
     check(failed_with(w.read.copy(), why.copy()), "unit: the read behind the load read {read_words(w.read.copy())}")
     check(w.lines.is_empty(), "unit: the read behind the load has lines: {shown(w.lines.copy())}")
     var entity_store = w.store
     // Each kind's calls after it fail at once, as the load did, with no line.
+    chunk.set_call_bound_for_test(LONG_BOUND_NS)
+    entity_store.set_call_bound_for_test(LONG_BOUND_NS)
+    poi.set_call_bound_for_test(LONG_BOUND_NS)
     let after = now()
     var written_lines = List<Entry>()
     let written = entity_store.write([(origin(), some(pig_chunk()))], 0, mut written_lines)
@@ -548,7 +574,8 @@ fn unit(dir: String) {
     check(presence_lines.is_empty() and poi.untold().is_empty() and chunk.untold().is_empty() and entity_store.untold().is_empty(), "unit: a line after the fault: {shown(presence_lines)}")
     check(chunk.faulted() == some(why.copy()) and entity_store.faulted() == some(why.copy()) and poi.faulted() == some(why.copy()), String("unit: a kind doesn't say it's faulted"))
     let at_once = now().nanos_since(after)
-    check(at_once < BOUND_NS / 2, "unit: the calls after the fault took {at_once / 1000000} ms")
+    check(at_once < LONG_BOUND_NS, "unit: the calls after the fault took {at_once / 1000000} ms")
+    let_go(case.copy(), "unit: a call")
     // Once the load's answer has come, the chunk store doesn't take it for its next read.
     wait_for_call(case.copy(), "load region done")
     unsafe { sleep(BEHIND_NS) }
@@ -598,7 +625,7 @@ fn unit(dir: String) {
 fn batching(dir: String) {
     let case = "{dir}/batches"
     make_dir_all(case.copy())!
-    tell(case.copy(), "batches")
+    tell_held(case.copy(), "batches")
     var owners = StoreOwners.new()
     owners.set_call_bound_for_test(BOUND_NS)
     var stores = owners.open_instance(overworld(), slow(case.copy(), false))!
@@ -608,7 +635,8 @@ fn batching(dir: String) {
     let began = now()
     let written = entities.write([(origin(), some(pig_chunk()))], 0, mut lines)
     let took = now().nanos_since(began)
-    check(took >= BOUND_NS and took < SLOW_NS, "batches: the write past the bound took {took / 1000000} ms")
+    check(took >= BOUND_NS, "batches: the write past the bound took {took / 1000000} ms")
+    let_go(case.copy(), "batches: the write")
     check(written.failed.len() == 1 and written.failed[0].1 == why, "batches: the write past the bound failed with {written.failed}")
     check(late_lines(lines.copy()) == [why.copy()], "batches: the write's lines are {shown(lines)}")
     wait_for_call(case.copy(), "batches done")
@@ -628,7 +656,7 @@ fn losers(dir: String) {
         let case = "{dir}/losers-{round}"
         cases.push(case.copy())
         make_dir_all(case.copy())!
-        tell(case.copy(), "load")
+        tell_held(case.copy(), "load")
         var owners = StoreOwners.new()
         owners.set_call_bound_for_test(BOUND_NS)
         var stores = owners.open_instance(overworld(), slow(case.copy(), false))!
@@ -650,7 +678,7 @@ fn losers(dir: String) {
         var lines = List<Entry>()
         for _ in 0..3 {
             let w = waiting.wait() ?? panic("cal_1886: losers: a read never came back")
-            check(w.took >= BOUND_NS and w.took < SLOW_NS, "losers: round {round}: a read took {w.took / 1000000} ms")
+            check(w.took >= BOUND_NS, "losers: round {round}: a read took {w.took / 1000000} ms")
             let failed = match w.read {
                 ChunkRead.Failed(_) => true,
                 _ => false,
@@ -658,6 +686,7 @@ fn losers(dir: String) {
             check(failed, "losers: round {round}: a read behind the load read {read_words(w.read.copy())}")
             lines.extend(w.lines.copy())
         }
+        let_go(case.copy(), "losers: a read")
         check(late_lines(lines.copy()).len() == 1, "losers: round {round}: the reads' lines are {shown(lines)}")
     }
     // Each round's slow load, which still runs, done before its folder goes.
@@ -676,7 +705,7 @@ fn unstarted(dir: String) {
     let net = Net.new()!
     let case = "{dir}/unstarted-entities"
     make_dir_all(case.copy())!
-    tell(case.copy(), "close")
+    tell_held(case.copy(), "close")
     var owners = StoreOwners.new()
     owners.set_call_bound_for_test(BOUND_NS)
     var stores = owners.open_instance(overworld(), slow(case.copy(), false))!
@@ -691,14 +720,15 @@ fn unstarted(dir: String) {
     let began = now()
     let sealed = entities.seal()
     let took = now().nanos_since(began)
-    check(sealed != none and took >= BOUND_NS and took < SLOW_NS, "unstarted: the entities' seal gave {sealed} in {took / 1000000} ms")
+    check(sealed != none and took >= BOUND_NS, "unstarted: the entities' seal gave {sealed} in {took / 1000000} ms")
+    let_go(case.copy(), "unstarted: the entities' seal")
     let entity_lines = entities.take_lines()
     check(late_lines(entity_lines.copy()) == [late(RecordKind.Entities, "close")], "unstarted: the entities' lines are {shown(entity_lines)}")
     wait_for_call(case.copy(), "close done")
 
     let chunk_case = "{dir}/unstarted-chunks"
     make_dir_all(chunk_case.copy())!
-    tell(chunk_case.copy(), "close")
+    tell_held(chunk_case.copy(), "close")
     var chunk_owners = StoreOwners.new()
     chunk_owners.set_call_bound_for_test(BOUND_NS)
     var chunk_stores = chunk_owners.open_instance(overworld(), slow(chunk_case.copy(), false))!
@@ -709,8 +739,9 @@ fn unstarted(dir: String) {
     check(other_entities.close() == none and other_poi.close() == none, String("unstarted: the entity or POI store didn't close"))
     let chunk_store = chunk_stores.take(RecordKind.Chunk) ?? panic("cal_1886: unstarted: no chunk store")
     var chunks = ChunkJobs.with_store(chunk_store, chunk_context(), none, net.waker()!, 1)
-    let (chunk_why, let_go) = chunks.seal()
-    check(chunk_why != none and not let_go, "unstarted: the chunks' seal gave {chunk_why}, let go: {let_go}")
+    let (chunk_why, closed) = chunks.seal()
+    let_go(chunk_case.copy(), "unstarted: the chunks' seal")
+    check(chunk_why != none and not closed, "unstarted: the chunks' seal gave {chunk_why}, let go: {closed}")
     let logged = logged_by(mut chunks)
     check(late_lines(logged.copy()) == [late(RecordKind.Chunk, "close")], "unstarted: the chunks' lines are {shown(logged)}")
     wait_for_call(chunk_case.copy(), "close done")
@@ -775,7 +806,7 @@ fn reading(case: String) -> (StoreOwners, ChunkJobs, Net) {
     let store = stores.take(RecordKind.Chunk) ?? panic("cal_1886: reads: no chunk store")
     let net = Net.new()!
     let chunks = ChunkJobs.with_store(store, chunk_context(), none, net.waker()!, 1)
-    tell(case, "load region")
+    tell_held(case, "load region")
     return (owners, chunks, net)
 }
 
@@ -793,7 +824,8 @@ fn reads_child() {
     let scan = scanning.scan_starts(origin())
     check(scan.unavailable, String("reads: a provider scan failure must not look absent"))
     var took = now().nanos_since(began)
-    check(took >= BOUND_NS and took < SLOW_NS, "reads: the scan took {took / 1000000} ms")
+    check(took >= BOUND_NS, "reads: the scan took {took / 1000000} ms")
+    let_go(scan_case.copy(), "reads: the scan")
     check(late_lines(scan.lines.copy()).is_empty(), "reads: the scan's own lines are {shown(scan.lines.copy())}")
     let scan_logged = logged_by(mut scanning)
     check(late_lines(scan_logged.copy()) == [late(RecordKind.Chunk, "load")], "reads: the scan sent {shown(scan_logged)}")
@@ -805,7 +837,8 @@ fn reads_child() {
     let proto = reading_now.read_starts_now(origin())
     check(proto.unavailable and not proto.started, String("reads: a provider failure furnished a proto"))
     took = now().nanos_since(began)
-    check(took >= BOUND_NS and took < SLOW_NS, "reads: the read waited for took {took / 1000000} ms")
+    check(took >= BOUND_NS, "reads: the read waited for took {took / 1000000} ms")
+    let_go(now_case.copy(), "reads: the read")
     let now_logged = logged_by(mut reading_now)
     check(late_lines(now_logged.copy()) == [late(RecordKind.Chunk, "load")], "reads: the read waited for sent {shown(now_logged)}")
     wait_for_call(now_case, "load region done")
@@ -1080,13 +1113,13 @@ fn play() {
     // journal, its line before its first call to the store.
     let told = "told {log_rescue_recovering(Locale.En, rescue.copy())}"
     var from = calls_in(case.copy()).len()
-    tell(case.copy(), "save region")
-    let (saving, saving_lines, saving_took) = recover(case.copy(), some(BOUND_NS), "2026-12-15_10-00-00")
+    tell_held(case.copy(), "save region")
+    let (saving, saving_lines, _) = recover(case.copy(), some(BOUND_NS), "2026-12-15_10-00-00")
+    let_go(case.copy(), "play: recovery through a save past the bound")
     match saving {
         Recovery.Retry(_) => {},
         _ => panic("cal_1886: play: recovery through a save past the bound didn't stop: {shown(saving_lines)}"),
     }
-    check(saving_took < SLOW_NS, "play: recovery through a save past the bound took {saving_took / 1000000} ms")
     check(late_lines(saving_lines.copy()) == [late(RecordKind.Chunk, "save")], "play: recovery through a save past the bound logged {shown(saving_lines)}")
     check(journal_holds(rescue.copy(), chunk_key()), String("play: recovery through a save past the bound let go of the journal"))
     wait_for_call(case.copy(), "save region done")
@@ -1095,13 +1128,13 @@ fn play() {
     check(calls[calls.len() - 2] == "save region", "play: the instance was called after the save past the bound: {calls}")
     // Through one whose first flush passes the bound, the same.
     from = calls_in(case.copy()).len()
-    tell(case.copy(), "flush")
-    let (flushing, flushing_lines, flushing_took) = recover(case.copy(), some(BOUND_NS), "2026-12-15_11-00-00")
+    tell_held(case.copy(), "flush")
+    let (flushing, flushing_lines, _) = recover(case.copy(), some(BOUND_NS), "2026-12-15_11-00-00")
+    let_go(case.copy(), "play: recovery through a flush past the bound")
     match flushing {
         Recovery.Retry(_) => {},
         _ => panic("cal_1886: play: recovery through a flush past the bound didn't stop: {shown(flushing_lines)}"),
     }
-    check(flushing_took < SLOW_NS, "play: recovery through a flush past the bound took {flushing_took / 1000000} ms")
     check(late_lines(flushing_lines.copy()) == [late(RecordKind.Chunk, "flush")], "play: recovery through a flush past the bound logged {shown(flushing_lines)}")
     check(journal_holds(rescue.copy(), chunk_key()), String("play: recovery through a flush past the bound let go of the journal"))
     wait_for_call(case.copy(), "flush done")
@@ -1111,13 +1144,13 @@ fn play() {
     // in the store and flushed, but the instance never closes, so it stops, keeping the journal,
     // and says which call it was.
     from = calls_in(case.copy()).len()
-    tell(case.copy(), "close")
-    let (closing, closing_lines, closing_took) = recover(case.copy(), some(BOUND_NS), "2026-12-15_11-30-00")
+    tell_held(case.copy(), "close")
+    let (closing, closing_lines, _) = recover(case.copy(), some(BOUND_NS), "2026-12-15_11-30-00")
+    let_go(case.copy(), "play: recovery through a close past the bound")
     match closing {
         Recovery.Retry(_) => {},
         _ => panic("cal_1886: play: recovery through a close past the bound didn't stop: {shown(closing_lines)}"),
     }
-    check(closing_took < SLOW_NS, "play: recovery through a close past the bound took {closing_took / 1000000} ms")
     let closing_late = late_lines(closing_lines.copy())
     check(closing_late.len() == 1 and closing_late[0].contains("`close`"), "play: recovery through a close past the bound logged {shown(closing_lines)}")
     check(journal_holds(rescue.copy(), chunk_key()), String("play: recovery through a close past the bound let go of the journal"))
@@ -1145,13 +1178,13 @@ fn play() {
     }
     check(journal_holds(rescue.copy(), chunk_key()), String("play: the journal put back doesn't hold the chunk"))
     from = calls_in(case.copy()).len()
-    tell(case.copy(), "close")
-    let (unchanged, unchanged_lines, unchanged_took) = recover(case.copy(), some(BOUND_NS), "2026-12-15_12-10-00")
+    tell_held(case.copy(), "close")
+    let (unchanged, unchanged_lines, _) = recover(case.copy(), some(BOUND_NS), "2026-12-15_12-10-00")
+    let_go(case.copy(), "play: recovery with nothing to change, through a close past the bound,")
     match unchanged {
         Recovery.Retry(_) => {},
         _ => panic("cal_1886: play: recovery with nothing to change, through a close past the bound, didn't stop: {shown(unchanged_lines)}"),
     }
-    check(unchanged_took < SLOW_NS, "play: recovery with nothing to change, through a close past the bound, took {unchanged_took / 1000000} ms")
     let unchanged_late = late_lines(unchanged_lines.copy())
     check(unchanged_late.len() == 1 and unchanged_late[0].contains("`close`"), "play: recovery with nothing to change, through a close past the bound, logged {shown(unchanged_lines)}")
     check(journal_holds(rescue.copy(), chunk_key()), String("play: recovery with nothing to change, through a close past the bound, let go of the journal"))

@@ -54,6 +54,21 @@ Kilka wątków roboczych wywołuje dostawcę jednocześnie, więc nie może on p
 
 Gdy serwer wyłączy wtyczkę, w wymiarach, które generuje, nie powstają nowe chunki, dopóki serwer nie uruchomi się ponownie z działającą wtyczką. Nie zastępuje jej ani następny zarejestrowany dostawca, ani domyślny generator gry, bo ich chunki nie pasowałyby do reszty świata. Zapisane już chunki nadal się wczytują.
 
+Świat zapisuje w pliku `data/calcite/generators.dat` w swoim folderze, które wtyczki generują każdy z jego wymiarów, w jakich wersjach i w jakiej kolejności. Serwer zapisuje ten plik przed zapisaniem pierwszego chunka i porównuje go przy każdym uruchomieniu. Wtyczka nowa dla świata zostaje dodana. Jeśli miałaby zastąpić taką, która wygenerowała już część świata, dalej działa stara, bez względu na priorytety. Świat, w którym nie generuje żadna wtyczka, nie ma takiego pliku.
+
+Serwer nie uruchomi się, jeśli nowe chunki mogłyby nie pasować do zapisanych: gdy wtyczki z pliku brakuje, generuje mniej niż wcześniej, działa w innej kolejności lub ma wersję, która nie kontynuuje tej zapisanej, albo gdy `plugins/overrides.toml` wybiera inną. Dotyczy to też warstw pośrednich. Jeśli wtyczka otworzy taki świat podczas działania serwera, zamknięty pozostanie tylko ten świat.
+
+Aby kontynuować z wtyczkami zainstalowanymi teraz, umieść pusty plik o nazwie `clear-generators` w folderze `data/calcite/` świata i uruchom serwer. Wyczyści on listę wszystkich wymiarów, usunie ten plik i zachowa starą listę obok nowej. Jest to potrzebne, aby zmienić generator, usunąć warstwę pośrednią albo uruchomić serwer z uszkodzoną listą, której kopii nie masz.
+
+Jeśli nowa wersja tworzy z tego samego ziarna te same chunki, podaj w `plugin.toml`, które wersje kontynuuje:
+
+```toml
+[worldgen]
+continues = ">=1.4, <2"
+```
+
+Bez tego światy wygenerowane przez starą wersję nie uruchomią się z nową, a `/plugin update` i `/update --plugins` pominą ją, jeśli jakiś świat w folderze serwera potrzebuje starej. Powrót do starszej wersji też liczy się jako zmiana: po `/plugin rollback` starsza wersja musi wymieniać nowszą albo trzeba wyczyścić listę.
+
 Z poradnika [Mapy światów i generatorów](../guide/maps.md) dowiesz się, jak bez uruchamiania serwera narysować mapę wygenerowanego terenu i sprawdzić, czy generator za każdym razem tworzy takie same chunki.
 
 ## Pamięć podręczna wątku roboczego {#worker-cache}

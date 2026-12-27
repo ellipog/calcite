@@ -62,6 +62,8 @@ description: 用 /plugin 查找、安装、更新、删除和回滚插件。
 
 如果重启后某个插件没有加载，服务器会在没有它的情况下启动，并在日志中说明原因。使用 `/plugin rollback` 可以恢复旧版本。
 
+如果某个插件生成了你的世界的一部分，那么没有该插件，或其版本不能继续旧版本时，服务端不会启动。日志会说明如何继续。参见[世界生成](../plugins/worldgen.md)。
+
 服务器不会删除旧备份。
 
 ## 同时更新 Calcite 和插件 {#updating-calcite-and-plugins-together}
