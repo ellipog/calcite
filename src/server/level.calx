@@ -35223,6 +35223,44 @@ impl DropLevel for Level {
     }
 }
 
+fn empty_chest_half(tag: Tag) -> bool {
+    let Tag.Compound(fields) = tag else return false
+    let Tag.List(items) = fields.find("Items") else return false
+    return items.is_empty() and not fields.contains("LootTable")
+}
+
+// full_opening counts overstacked slots as full. hopper_full requires exact
+// counts (CAL-1108). repeated slot numbers leave gaps in either case
+fn packed_inventory(tag: Tag, loot: Loot, slots: usize, exact: bool) -> bool {
+    let Tag.Compound(fields) = tag else return false
+    if fields.contains("LootTable") { return false }
+    let Tag.List(items) = fields.find("Items") else return false
+    if items.len() != slots { return false }
+    // A sorted chest often repeats one plain item. Only reuse its limit
+    // within this scan, and never for a stack with component overrides.
+    var plain = String("")
+    var plain_limit = 0
+    for (index, item) in items.enumerate() {
+        let Tag.Compound(stack) = item else return false
+        let Tag.Byte(slot) = stack.find("Slot") else return false
+        let Tag.Int(count) = stack.find("count") else return false
+        if usize.wrap(slot) != index { return false }
+        var limit = 0
+        if not stack.contains("components") {
+            let Tag.Str(id) = stack.find("id") else return false
+            if plain_limit == 0 or id != plain {
+                plain = id.copy()
+                plain_limit = loot.items.max_stack_size(item)
+            }
+            limit = plain_limit
+        } else {
+            limit = loot.items.max_stack_size(item)
+        }
+        if count < limit or (exact and count > limit) { return false }
+    }
+    return true
+}
+
 // Only an ordered, already materialized inventory can be edited without
 // ContainerHelper's slot normalization. Leave pending loot and malformed saves
 // to the regular transfer path.
@@ -36041,6 +36079,33 @@ impl Level {
             }
         }
         self.mark_terrain_dirty(pos.chunk().pack())
+    }
+
+    // a large chest may expose either one or both halves. the answer must
+    // hold for either result of chest_parts, even for an unmatched neighbor
+    fn chest_matches<F: Fn(Tag) -> bool>(self, f: Facts, pos: BlockPos, state: u32, matches: F) -> bool {
+        if state >= STATE_COUNT or self.columns.hopper_batch != none or self.terrain != none or self.region != none or self.post_center != none or self.peeking {
+            return false
+        }
+        let block = f.block(state)
+        if not f.block_entity_kind_is(block, "minecraft:chest") and not f.block_entity_kind_is(block, "minecraft:trapped_chest") {
+            return false
+        }
+        let chunk = self.columns.block_entities.find(pos.chunk().pack()) else return false
+        let here = chunk.find(pos) else return false
+        if not matches(here) { return false }
+
+        // leave reads that can ticket another chunk, promote a waiting block
+        // entity or open pending loot to the ordinary slot walk
+        let (x, y, z) = match chest_connected_pos(f, state, pos.x, pos.y, pos.z) {
+            ok(some(other)) => other,
+            ok(none) => return true,
+            err(_) => return false,
+        }
+        let other = BlockPos { x: x, y: y, z: z }
+        if other.chunk() != pos.chunk() { return false }
+        let there = chunk.find(other) else return false
+        return matches(there)
     }
 
     fn inspect_hopper_transfer(self, f: Facts, from: BlockPos, into: BlockPos, state: u32, into_ticked: bool) -> (i32, i32, String, i32)? {
@@ -38481,13 +38546,20 @@ impl BlockLevel for Level {
         return some(most.max(inc))
     }
 
-    fn merge_hopper_item(mut self, f: Facts, from: BlockPos, into: BlockPos, into_ticked: bool) -> bool ! Thrown {
+    fn try_hopper_push(mut self, f: Facts, from: BlockPos, into: BlockPos, into_ticked: bool) -> bool? ! Thrown {
         if from == into or not self.is_loaded(into.x, into.y, into.z) {
-            return false
+            return none
         }
         self.flush_hoppers()
         let state = try self.state(f, into.x, into.y, into.z)
-        let plan = self.inspect_hopper_transfer(f, from, into, state, into_ticked) else return false
+        let plan = self.inspect_hopper_transfer(f, from, into, state, into_ticked) else {
+            if let loot = self.loot {
+                if self.chest_matches(f, into, state, |tag: Tag| packed_inventory(tag, loot.value, 27, exact: false)) {
+                    return some(false)
+                }
+            }
+            return none
+        }
         if plan.0 == 0 {
             if plan.1 == 0 {
                 self.move_first_item(from, into, plan.3)
@@ -38495,11 +38567,28 @@ impl BlockLevel for Level {
                 self.set_first_count(from, plan.1)
                 self.insert_first_item(into, plan.2, plan.3)
             }
-            return true
+            return some(true)
         }
         self.set_first_count(from, plan.1)
         self.set_first_count(into, plan.3)
-        return true
+        return some(true)
+    }
+
+    fn hopper_pull_blocked(self, f: Facts, pos: BlockPos) -> bool ! Thrown {
+        let above = BlockPos { x: pos.x, y: pos.y + 1, z: pos.z }
+        // keep the usual read of the block above even when the hopper is full
+        if not self.has_hopper_entities(pos.x, pos.y, pos.z) and self.is_loaded(above.x, above.y, above.z) {
+            let state = try self.state(f, above.x, above.y, above.z)
+            if state == f.ids.air_state or self.chest_matches(f, above, state, empty_chest_half) {
+                return true
+            }
+        }
+        // like container_items, leave a batched inventory to its live slot view
+        if self.columns.hopper_batch != none { return false }
+        let loot = self.loot else return false
+        let chunk = self.columns.block_entities.find(pos.chunk().pack()) else return false
+        let here = chunk.find(pos) else return false
+        return packed_inventory(here, loot.value, 5, exact: true)
     }
 
     fn tick_hopper_cooldown(mut self, pos: BlockPos) -> bool? {
