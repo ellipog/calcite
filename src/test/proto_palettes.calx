@@ -1,0 +1,96 @@
+/// The two structure and POI readers must reject exactly the same out-of-range
+/// indices as a scalar walk, including in sections with no points of interest.
+module test.proto_palettes
+
+import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import storage.chunk.{ChunkData, ChunkFormat, LoadCache}
+import world.chunk.{BlockStates}
+import world.pos.{ChunkPos}
+
+fn scalar(words: List<i64>, bits: usize, entries: usize, count: usize) -> bool {
+    let per = 64usize / bits
+    if words.len() != (entries + per - 1) / per { return false }
+    let mask = (1u64 << u64(bits)) - 1
+    for i in 0..entries {
+        let value = (u64.wrap(words[i / per]) >> u64((i % per) * bits)) & mask
+        if value >= u64(count) { return false }
+    }
+    return true
+}
+
+fn check(f: ChunkFormat, table: BlockStates, key: str, count: usize, bits: usize, entries: usize, words: List<i64>) {
+    let want = scalar(words, bits, entries, count)
+    var palette = List<Tag>()
+    for _ in 0..count {
+        palette.push(if key == "block_states" { Tag.Str("minecraft:stone") } else { Tag.Str("minecraft:plains") })
+    }
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("palette", Tag.List(palette))
+    fields.insert("data", Tag.LongArray(words.copy()))
+    var section = JavaHashMap<String, Tag>()
+    section.insert("Y", Tag.Byte(0))
+    section.insert(String(key), Tag.Compound(fields))
+    var root = JavaHashMap<String, Tag>()
+    root.insert("DataVersion", Tag.Int(DATA_VERSION))
+    root.insert("status", Tag.Str("minecraft:full"))
+    root.insert("xPos", Tag.Int(0))
+    root.insert("zPos", Tag.Int(0))
+    root.insert("sections", Tag.List([Tag.Compound(section)]))
+    var raw = List<u8>()
+    Tag.Compound(root.copy()).write_unnamed(mut raw)
+    let pos = ChunkPos { x: 0, z: 0 }
+    var cache = LoadCache.new()
+    let tags = ChunkData.parse_proto_fast(f, table, 0, 1, pos, root) != none
+    let bytes = ChunkData.parse_proto_bytes(f, table, 0, 1, pos, raw, mut cache) != none
+    assert(tags == want and bytes == want, "{key} palette of {count}, {words.len()} longs: expected {want}, tags {tags}, bytes {bytes}")
+}
+
+pub fn main() {
+    var biomes = Registry.new(Identifier.parse("minecraft:worldgen/biome")!, true)
+    biomes.add(Identifier.parse("minecraft:plains")!, some(0))
+    let f = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin_registries() })!
+    let table = BlockStates.new([], [], f.biomes.len())
+    for (key, count, bits) in [
+        ("block_states", 2usize, 4usize), ("block_states", 7usize, 4usize),
+        ("block_states", 8usize, 4usize), ("block_states", 9usize, 4usize),
+        ("block_states", 15usize, 4usize), ("block_states", 16usize, 4usize),
+        ("block_states", 17usize, 5usize), ("block_states", 33usize, 6usize),
+        ("block_states", 65usize, 7usize), ("block_states", 129usize, 8usize),
+        ("biomes", 2usize, 1usize), ("biomes", 3usize, 2usize),
+        ("biomes", 5usize, 3usize), ("noise_biomes", 5usize, 3usize),
+        ("noise_biomes", 257usize, 9usize),
+    ] {
+        let entries = if key == "noise_biomes" { 64usize } else { 4096usize }
+        let per = 64usize / bits
+        let mask = (1u64 << u64(bits)) - 1
+        // Fill unused high bits and the tail of the last word with ones.
+        var words: List<i64> = [-1i64; (entries + per - 1) / per]
+        for i in 0..entries {
+            let shift = u64((i % per) * bits)
+            let index = u64(count - 1 - i % count)
+            let word = u64.wrap(words[i / per])
+            words[i / per] = i64.wrap((word & ~(mask << shift)) | (index << shift))
+        }
+        check(f, table, key, count, bits, entries, words)
+        if u64(count) <= mask {
+            for i in [0usize, per - 1, per, entries - 1] {
+                let old = words[i / per]
+                let shift = u64((i % per) * bits)
+                words[i / per] = i64.wrap((u64.wrap(old) & ~(mask << shift)) | (u64(count) << shift))
+                check(f, table, key, count, bits, entries, words)
+                words[i / per] = old
+            }
+        }
+        // Even when every index fits, the array length must still match.
+        let length = words.len()
+        words.push(0)
+        check(f, table, key, count, bits, entries, words)
+        words.truncate(length - 1)
+        check(f, table, key, count, bits, entries, words)
+    }
+    println("ok")
+}
