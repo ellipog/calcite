@@ -189,6 +189,21 @@ Każdy ma `priority` od 0 do 1000 (najniższy idzie pierwszy) oraz te klucze:
 
 `target` to `minecraft:player` lub jeden z mobów z vanilla i nigdy nie obejmuje własnego typu moba. Prędkości mnożą jego szybkość ruchu, najwyżej przez 3. Cele działają bez wywoływania wtyczki, a `goal_add`, `goal_remove` i `goal_move` działają obok nich, z nazwami podanymi tutaj. `goals` jest dostępne od API 1.37.
 
+### Jaja przywołujące i spawnery {#spawn-eggs-and-spawners}
+
+Od Calcite 1.2 jaja przywołujące, spawnery i spawnery prób przyjmują ID typów twojej wtyczki z ustawioną flagą `summonable` tak samo jak ID typów z vanilli. Pozostałe typy się nie pojawiają.
+
+```
+/give @s pig_spawn_egg[entity_data={id:"brutes:brute"}]
+/setblock ~ ~ ~ spawner{SpawnData:{entity:{id:"brutes:brute"}}}
+```
+
+- **Mob** pojawia się tam, gdzie pojawiłby się mob bazowy: oparty na zombie potrzebuje przy spawnerze ciemności, a na trybie pokojowym jego jajo nic nie robi. Każdy inny typ potrzebuje tylko miejsca na swój rozmiar.
+- **`MaxNearbyEntities`** liczy byty jego własnego typu, a nie typu bazowego.
+- **Środkowy przycisk myszy** daje graczowi w trybie kreatywnym jajo moba bazowego z własnym ID moba.
+- **Klienci vanilla** otrzymują moba bazowego albo `template`, a gdy nie ma żadnego z nich, `minecraft:marker`. Jajo ma wtedy ID typu w `custom_data` pod kluczem `"calcite:entity"`. Ten klucz należy do serwera, więc nie ustawiaj go.
+- **Bez twojej wtyczki** spawner zachowuje typ i czeka, a jajo traci go i odtąd jest zwykłym jajem.
+
 ### Gdy wtyczka nie jest wczytana {#while-the-plugin-isnt-loaded}
 
 Jeśli wtyczka z jakiegokolwiek powodu nie jest wczytana, zapisane byty jej typów pozostają w zapisie świata. Nie ma ich w samym świecie: gracze ich nie widzą, selektory ich nie znajdują, a limity mobów ich nie uwzględniają. Wracają razem z wtyczką, ze wszystkim, co miały.

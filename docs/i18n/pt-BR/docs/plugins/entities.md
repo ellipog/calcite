@@ -189,6 +189,21 @@ Cada uma leva uma `priority` de 0 a 1.000, a menor primeiro, e estas chaves:
 
 `target` é `minecraft:player` ou uma das criaturas do vanilla, e nunca inclui o próprio tipo. As velocidades multiplicam a velocidade de movimento dela, por no máximo 3. As metas rodam sem chamar o seu plugin, e `goal_add`, `goal_remove` e `goal_move` funcionam junto com elas, pelos nomes daqui. `goals` chegou na API 1.37.
 
+### Ovos geradores e geradores {#spawn-eggs-and-spawners}
+
+Ovos geradores, geradores e geradores de desafio aceitam o ID dos tipos `summonable` do seu plugin como aceitam o de um tipo vanilla, a partir do Calcite 1.2. Um que não é `summonable` não aparece.
+
+```
+/give @s pig_spawn_egg[entity_data={id:"brutes:brute"}]
+/setblock ~ ~ ~ spawner{SpawnData:{entity:{id:"brutes:brute"}}}
+```
+
+- **Uma criatura** aparece onde a base apareceria: uma feita sobre um zumbi precisa de escuridão em um gerador, e o ovo dela não faz nada no pacífico. Qualquer outro tipo só precisa de espaço para o seu tamanho.
+- **`MaxNearbyEntities`** conta entidades do próprio tipo, não as da base.
+- **O botão do meio do mouse** dá no criativo o ovo da base com o ID da própria criatura.
+- **Clientes vanilla** recebem a base ou o `template`, ou `minecraft:marker` sem nenhum dos dois. O ovo então tem o ID do tipo em `custom_data`, como `"calcite:entity"`, que é do servidor: não o defina você.
+- **Sem o seu plugin,** um gerador mantém o tipo e espera, enquanto um ovo o perde e passa a ser um comum.
+
 ### Enquanto o plugin não está carregado {#while-the-plugin-isnt-loaded}
 
 Se o seu plugin não estiver carregado, seja qual for o motivo, as entidades salvas dos tipos dele continuam no mundo salvo. Elas não ficam no mundo: os jogadores não as veem, os seletores não as encontram e os limites de criaturas não as contam. Elas voltam quando o plugin volta, com tudo o que tinham.

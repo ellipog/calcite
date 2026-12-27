@@ -1,0 +1,544 @@
+/// Checks that a spawn egg, a dispenser, a spawner and a trial spawner that name a plugin's entity type
+/// spawn it (CAL-2193, D2734), on a live server, natively and on Wasmtime. A plugin's mobs come as
+/// vanilla's do, tick for tick, on a server where the names are the plugin's beside one where none is,
+/// each with a player of its own near. A type that isn't `summonable` comes from none of them, one that
+/// isn't a mob goes by its own box, and a spawner counts a plugin's mobs apart from their base's. A
+/// vanilla client is told of a type it has wherever such a stack or spawner is sent, and a creative
+/// client's stack comes back as it was.
+module test.plugin_type_spawns
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundBlockEntityData, ServerboundInteract, ServerboundPickItemFromEntity}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, current_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.plugin_vanilla_items.{Vanilla, click, component, creative_slot, field, kept_count, seen, vanilla_client}
+import test.support.hostile.{Rig, answer, load_vanilla_data, load_vanilla_data_for, open_server_on, packet, stopped, use_on}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.pos.{BlockPos}
+
+const ID: str = "nest"
+
+const NEST: str = ##"
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{command, entity, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{ACT_MOB_SPAWN, Guard, mask_of, set_guards}
+
+@plugin(id: "nest", name: "Nest", version: "1.0.0", api: "1.20")
+pub struct Nest {
+    boar: Boar
+    ghoul: Ghoul
+    shy: Shy
+    lamp: Lamp
+    hidden: Hidden
+    warding: Warding
+}
+
+@entity("nest:boar")
+pub struct Boar {
+    pub mob: String = #"{base:'minecraft:pig'}"#
+}
+
+@entity("nest:ghoul")
+pub struct Ghoul {
+    pub mob: String = #"{base:'minecraft:zombie'}"#
+}
+
+@entity("nest:shy")
+pub struct Shy {
+    pub mob: String = #"{base:'minecraft:pig'}"#
+    pub summonable: bool = false
+}
+
+// Shown to a vanilla client as TNT, whose size it has.
+@entity("nest:lamp")
+pub struct Lamp {
+    pub template: String = "minecraft:tnt"
+    pub width: f32 = 0.98
+    pub height: f32 = 0.98
+    pub eye_height: f32 = 0.15
+}
+
+// Not shown to one at all.
+@entity("nest:hidden")
+pub struct Hidden {
+    pub width: f32 = 2.0
+    pub height: f32 = 2.0
+}
+
+fn warded(ctx: RegionCtx, turn: i32) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let corner = BlockPos { x: -100, y: -64, z: -100 }
+    let far = BlockPos { x: 100, y: 100, z: 100 }
+    var guards = List<Guard>()
+    if turn > 0 { guards.push(Guard { min: corner, max: far, deny: mask_of([ACT_MOB_SPAWN]), mobs: [String(if turn == 1 { "minecraft:pig" } else { "nest:boar" })] }) }
+    try set_guards(ctx, world, guards)
+}
+
+@command("warding")
+pub fn warding(ctx: RegionCtx, turn: i32) -> Text { return Text.plain(match warded(ctx, turn) { ok => "warded", err(e) => "failed {e.code}" }) }
+"##
+
+fn check(okay: bool, reason: String) {
+    if not okay { panic(reason) }
+}
+
+fn wasmtime() -> bool {
+    var notes = List<String>()
+    return match locate(none, true, join(current_dir()!, "cache"), mut notes) {
+        ok(_) => true,
+        err(_) => {
+            if variable("CI") != none { panic("missing Wasmtime") }
+            false
+        },
+    }
+}
+
+// A host for a copy of the plugin in `dir` of its own, `name`, as a native library binds to one host
+// in a process.
+fn host_for(dir: String, name: String, wasm: bool) -> PluginHost {
+    let plugins = join(dir.copy(), "plugins-{name}")
+    copy_dir_all(join(dir.copy(), "plugins"), plugins.copy())!
+    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"), universe: join(dir, "universe-{name}"), trusted: [String(ID)] }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.before_packs(settings)
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+// A server with the plugin, and Steve on it, who's its first client.
+fn started(dir: String, name: String, wasm: bool) -> Rig {
+    let (vanilla, host) = load_vanilla_data_for(host_for(dir.copy(), name, wasm))
+    let net = Net.new()!
+    var server = open_server_on(vanilla, Link.live(net), join(dir, "world-{name}"), true)
+    server.seed_entities_from(7919)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set noon", "weather clear", "difficulty normal", "forceload add 0 0"] { rig.console(String(c)) }
+    rig.tick_n(20)
+    let steve = rig.join(String("Steve"))
+    rig.console("effect give Steve resistance infinite 4 true")
+    placed(mut rig)
+    rig.clients[steve].play_bytes = some([])
+    return rig
+}
+
+// Steve where the scenes are played from.
+fn placed(rig: mut Rig) {
+    rig.console("tp Steve 8.5 -60 8.5 0 0")
+    rig.tick_n(3)
+    rig.accept_pending(0)
+    rig.tick_n(2)
+}
+
+fn count(rig: mut Rig, s: String) -> i32 {
+    let said = answer(mut rig, "execute if entity {s}")
+    let colon = said.find("Count: ") else return 0
+    return i32.parse(said[colon + 7..].trim().copy()) ?? panic("{s}: {said}")
+}
+
+// `command` on both, `<boar>` and `<ghoul>` the plugin's on `a` and what they're made on on `b`.
+fn both(a: mut Rig, b: mut Rig, command: String) {
+    a.console(command.replace("<boar>", "nest:boar").replace("<ghoul>", "nest:ghoul"))
+    b.console(command.replace("<boar>", "minecraft:pig").replace("<ghoul>", "minecraft:zombie"))
+}
+
+// The same tick for tick on `a`, where the names are the plugin's, as on `b`.
+fn alike(a: mut Rig, b: mut Rig, ticks: i32, scene: str) {
+    for t in 0..ticks {
+        a.tick()
+        b.tick()
+        let (ours, theirs) = (a.server.mob_snapshot_for_test(0), b.server.mob_snapshot_for_test(0))
+        for k in 0..ours.len().min(theirs.len()) { check(ours[k] == theirs[k], "{scene}, tick {t}: {ours[k]}, beside vanilla's {theirs[k]}") }
+        check(ours.len() == theirs.len(), "{scene}, tick {t}: {ours.len()} mobs, beside vanilla's {theirs.len()}")
+    }
+}
+
+// Every mob on `a` is of the plugin's type `kind`, and there's at least one.
+fn all_of(a: mut Rig, kind: str, scene: str) {
+    let there = count(mut a, "@e[type=nest:{kind}]")
+    let every = count(mut a, String("@e[type=!player,type=!item,type=!experience_orb]"))
+    check(there > 0 and there == every, "{scene}: {there} of nest:{kind} among {every}")
+}
+
+fn cleared(rig: mut Rig) {
+    rig.console("fill 0 -60 0 15 -57 15 air")
+    for _ in 0..2 {
+        rig.console("kill @e[type=!player]")
+        rig.tick_n(25)
+    }
+}
+
+fn egg(kind: str) -> String {
+    return "pig_spawn_egg[entity_data=\{id:\"{kind}\"\}]"
+}
+
+fn trial(kind: str) -> String {
+    let one = "\{spawn_potentials:[\{data:\{entity:\{id:\"{kind}\"\}\},weight:1\}],total_mobs:4.0f,simultaneous_mobs:2.0f,ticks_between_spawn:10,spawn_range:3\}"
+    return "trial_spawner\{normal_config:{one},ominous_config:{one}\}"
+}
+
+fn dispenser(kind: str) -> String {
+    return "dispenser[facing=up]\{Items:[\{Slot:0b,id:\"minecraft:pig_spawn_egg\",count:3,components:\{\"minecraft:entity_data\":\{id:\"{kind}\"\}\}\}]\}"
+}
+
+fn beside_vanilla(dir: String, wasm: bool) {
+    var a = started(dir.copy(), String("ours"), wasm)
+    var b = started(dir, String("twin"), wasm)
+
+    let timing = "Delay:5,MinSpawnDelay:10,MaxSpawnDelay:30,SpawnCount:3,MaxNearbyEntities:6"
+    both(mut a, mut b, "setblock 4 -60 4 spawner\{SpawnData:\{entity:\{id:\"<boar>\"\}\},{timing}\}")
+    alike(mut a, mut b, 150, "a spawner")
+    all_of(mut a, "boar", "a spawner")
+    check(count(mut a, String("@e[type=nest:boar]")) >= 6, "a spawner stopped early")
+    cleared(mut a)
+    cleared(mut b)
+
+    // Its base's rules: a zombie's spawner waits for the dark, and one with rules of its own doesn't.
+    both(mut a, mut b, "setblock 4 -60 4 spawner\{SpawnData:\{entity:\{id:\"<ghoul>\"\}\},{timing}\}")
+    alike(mut a, mut b, 60, "a spawner by day")
+    check(count(mut a, String("@e[type=nest:ghoul]")) == 0, "a ghoul by day")
+    both(mut a, mut b, String("time set midnight"))
+    alike(mut a, mut b, 60, "a spawner by night")
+    all_of(mut a, "ghoul", "a spawner by night")
+    both(mut a, mut b, String("time set noon"))
+    cleared(mut a)
+    cleared(mut b)
+    let bright = "custom_spawn_rules:\{block_light_limit:[0,15],sky_light_limit:[0,15]\}"
+    both(mut a, mut b, "setblock 4 -60 4 spawner\{SpawnData:\{entity:\{id:\"<ghoul>\"\},{bright}\},{timing}\}")
+    alike(mut a, mut b, 60, "a spawner with rules of its own")
+    all_of(mut a, "ghoul", "a spawner with rules of its own")
+    cleared(mut a)
+    cleared(mut b)
+
+    both(mut a, mut b, "setblock 5 -60 8 {trial("<boar>")}")
+    both(mut a, mut b, String("gamemode survival Steve"))
+    // A trial spawner spawns nothing without the rule, by which others may come too.
+    both(mut a, mut b, String("gamerule spawn_mobs true"))
+    alike(mut a, mut b, 150, "a trial spawner")
+    let tried = count(mut a, String("@e[type=nest:boar]"))
+    check(tried == 2, "{tried} boars from a trial spawner")
+    both(mut a, mut b, String("gamerule spawn_mobs false"))
+    cleared(mut a)
+    cleared(mut b)
+
+    both(mut a, mut b, "setblock 4 -60 4 {dispenser("<boar>")}")
+    for _ in 0..3 {
+        both(mut a, mut b, String("setblock 5 -60 4 redstone_block"))
+        alike(mut a, mut b, 10, "a dispenser")
+        both(mut a, mut b, String("setblock 5 -60 4 air"))
+        alike(mut a, mut b, 10, "a dispenser")
+    }
+    all_of(mut a, "boar", "a dispenser")
+    check(count(mut a, String("@e[type=nest:boar]")) == 3, "a dispenser's three eggs")
+    cleared(mut a)
+    cleared(mut b)
+
+    // A player's egg on the ground, whose name the mob takes, and one on a mob of its kind.
+    both(mut a, mut b, String("item replace entity Steve weapon.mainhand with pig_spawn_egg[entity_data=\{id:\"<boar>\"\},custom_name=\"Tusk\"] 5"))
+    alike(mut a, mut b, 2, "an egg")
+    a.send(0, use_on(BlockPos { x: 8, y: -61, z: 10 }, 1))
+    b.send(0, use_on(BlockPos { x: 8, y: -61, z: 10 }, 1))
+    alike(mut a, mut b, 5, "an egg")
+    all_of(mut a, "boar", "an egg")
+    check(count(mut a, String("@e[type=nest:boar,name=Tusk]")) == 1, "the egg's name")
+    let shown = a.server.mob_snapshot_for_test(0)
+    let first = shown[0].find(":")!
+    let mob = i32.parse(shown[0][..first].copy())!
+    a.send(0, on_mob(mob))
+    b.send(0, on_mob(mob))
+    alike(mut a, mut b, 40, "an egg on its own kind")
+    check(count(mut a, String("@e[type=nest:boar]")) == 2, "no young one: {a.server.mob_snapshot_for_test(0)}")
+    let age = answer(mut a, String("data get entity @e[type=nest:boar,sort=furthest,limit=1] Age"))
+    let other = answer(mut a, String("data get entity @e[type=nest:boar,sort=nearest,limit=1] Age"))
+    check(age.contains("-2") or other.contains("-2"), "ages {age} and {other}")
+    let left = answer(mut a, String("data get entity Steve SelectedItem.count"))
+    check(left.contains("3"), "eggs left: {left}")
+    // A pig's egg does nothing to a boar.
+    a.console("item replace entity Steve weapon.mainhand with pig_spawn_egg")
+    a.tick_n(2)
+    a.send(0, on_mob(mob))
+    a.tick_n(3)
+    check(count(mut a, String("@e[type=nest:boar]")) == 2 and count(mut a, String("@e[type=pig]")) == 0, "a pig's egg on a boar")
+    stopped(mut a)
+    stopped(mut b)
+}
+
+fn on_mob(id: i32) -> List<u8> {
+    return packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play)
+}
+
+fn powered(rig: mut Rig, block: String) {
+    rig.console("setblock 4 -60 4 {block}")
+    rig.tick_n(1)
+    rig.console("setblock 5 -60 4 redstone_block")
+    rig.tick_n(10)
+}
+
+fn of_their_own(dir: String, wasm: bool) {
+    let world = join(dir.copy(), "world-own")
+    var rig = started(dir, String("own"), wasm)
+    rig.console("gamemode survival Steve")
+    let quick = "Delay:5,MinSpawnDelay:10,MaxSpawnDelay:20,SpawnCount:4,MaxNearbyEntities:3"
+
+    // One that isn't summonable comes from none of them, and nothing's used up.
+    rig.console("setblock 11 -60 4 spawner\{SpawnData:\{entity:\{id:\"nest:shy\"\}\},{quick}\}")
+    rig.console("setblock 5 -60 11 {trial("nest:shy")}")
+    rig.console("gamerule spawn_mobs true")
+    powered(mut rig, dispenser("nest:shy"))
+    rig.console("item replace entity Steve weapon.mainhand with {egg("nest:shy")} 5")
+    rig.tick_n(2)
+    rig.send(0, use_on(BlockPos { x: 8, y: -61, z: 10 }, 1))
+    rig.tick_n(60)
+    rig.console("gamerule spawn_mobs false")
+    check(count(mut rig, String("@e[type=nest:shy]")) == 0, "a shy one: {rig.server.mob_snapshot_for_test(0)}")
+    let kept = answer(mut rig, String("data get block 4 -60 4 Items[0].count"))
+    check(kept.contains("3"), "the dispenser's eggs: {kept}")
+    let held = answer(mut rig, String("data get entity Steve SelectedItem.count"))
+    check(held.contains("5"), "the player's eggs: {held}")
+    cleared(mut rig)
+
+    // Not a monster's egg where it's peaceful, which a zombie's isn't either.
+    rig.console("difficulty peaceful")
+    powered(mut rig, dispenser("nest:ghoul"))
+    let peaceful = answer(mut rig, String("data get block 4 -60 4 Items[0].count"))
+    check(peaceful.contains("3") and rig.server.mob_snapshot_for_test(0).is_empty(), "a ghoul in peaceful: {peaceful}")
+    rig.console("difficulty normal")
+    cleared(mut rig)
+
+    // A spawner counts a plugin's mobs apart from the ones they're made on.
+    for x in 1..5 { rig.console("summon nest:boar {x}.5 -60 1.5 \{NoAI:1b\}") }
+    rig.console("setblock 4 -60 4 spawner\{SpawnData:\{entity:\{id:\"minecraft:pig\",NoAI:1b\}\},{quick}\}")
+    rig.tick_n(60)
+    check(count(mut rig, String("@e[type=pig]")) == 3, "{count(mut rig, String("@e[type=pig]"))} pigs beside four boars")
+    cleared(mut rig)
+    for x in 1..5 { rig.console("summon pig {x}.5 -60 1.5 \{NoAI:1b\}") }
+    rig.console("setblock 4 -60 4 spawner\{SpawnData:\{entity:\{id:\"nest:boar\",NoAI:1b\}\},{quick}\}")
+    rig.tick_n(60)
+    check(count(mut rig, String("@e[type=nest:boar]")) == 3, "{count(mut rig, String("@e[type=nest:boar]"))} boars beside four pigs")
+    cleared(mut rig)
+
+    // One that isn't a mob, from each, and by its own box, which a wall is in the way of.
+    rig.console("setblock 4 -60 4 spawner\{SpawnData:\{entity:\{id:\"nest:lamp\"\}\},{quick}\}")
+    rig.tick_n(60)
+    check(count(mut rig, String("@e[type=nest:lamp]")) == 3, "{count(mut rig, String("@e[type=nest:lamp]"))} lamps from a spawner")
+    cleared(mut rig)
+    rig.console("setblock 5 -60 8 {trial("nest:lamp")}")
+    rig.console("gamerule spawn_mobs true")
+    rig.tick_n(150)
+    rig.console("gamerule spawn_mobs false")
+    check(count(mut rig, String("@e[type=nest:lamp]")) == 2, "{count(mut rig, String("@e[type=nest:lamp]"))} lamps from a trial spawner")
+    cleared(mut rig)
+    powered(mut rig, dispenser("nest:lamp"))
+    check(count(mut rig, String("@e[type=nest:lamp]")) == 1, "a dispenser's lamp")
+    rig.console("item replace entity Steve weapon.mainhand with {egg("nest:hidden")} 5")
+    rig.tick_n(2)
+    rig.send(0, use_on(BlockPos { x: 8, y: -61, z: 11 }, 1))
+    rig.tick_n(3)
+    check(count(mut rig, String("@e[type=nest:hidden]")) == 1, "a player's hidden one")
+    cleared(mut rig)
+    rig.console("setblock 13 -60 12 stone")
+    rig.console("setblock 11 -60 9 spawner\{SpawnData:\{entity:\{id:\"nest:hidden\",Pos:[12.5d,-60.0d,12.5d]\}\},{quick}\}")
+    rig.tick_n(60)
+    check(count(mut rig, String("@e[type=nest:hidden]")) == 0, "one in a wall")
+    rig.console("setblock 13 -60 12 air")
+    rig.tick_n(60)
+    check(count(mut rig, String("@e[type=nest:hidden]")) > 0, "none with the wall gone")
+    cleared(mut rig)
+
+    // What guards say of its own type, not of its base's.
+    for (turn, guarded, comes) in [(1, "minecraft:pig", true), (2, "nest:boar", false), (0, "none", true)] {
+        rig.send(0, packet(ServerboundChatCommand { command: "warding {turn}" }, State.Play))
+        rig.tick_n(5)
+        rig.console("setblock 4 -60 4 spawner\{SpawnData:\{entity:\{id:\"nest:boar\"\}\},{quick}\}")
+        rig.tick_n(40)
+        check((count(mut rig, String("@e[type=nest:boar]")) > 0) == comes, "boars where {guarded} is guarded")
+        cleared(mut rig)
+    }
+
+    // An egg used on a spawner has it spawn the egg's type.
+    rig.console("setblock 8 -60 10 spawner")
+    rig.console("item replace entity Steve weapon.mainhand with {egg("nest:boar")}")
+    rig.tick_n(2)
+    rig.send(0, use_on(BlockPos { x: 8, y: -60, z: 10 }, 1))
+    rig.tick_n(2)
+    let set = answer(mut rig, String("data get block 8 -60 10 SpawnData.entity.id"))
+    check(set.contains("nest:boar"), "an egg on a spawner: {set}")
+    cleared(mut rig)
+
+    // The same after `/reload`.
+    rig.console("reload")
+    rig.tick_n(40)
+    powered(mut rig, dispenser("nest:boar"))
+    check(count(mut rig, String("@e[type=nest:boar]")) == 1, "a dispenser's boar after a reload")
+    as_sent(mut rig)
+
+    // Without the plugin a spawner keeps what it names and waits.
+    rig.console("setblock 4 -60 4 spawner\{SpawnData:\{entity:\{id:\"nest:boar\"\}\},{quick}\}")
+    rig.console("setblock 11 -60 4 chest\{Items:[\{Slot:0b,id:\"minecraft:pig_spawn_egg\",count:3,components:\{\"minecraft:entity_data\":\{id:\"nest:boar\"\}\}\},\{Slot:1b,id:\"minecraft:stone\",count:1\}]\}")
+    rig.console("kill @e[type=!player]")
+    stopped(mut rig)
+    let net = Net.new()!
+    let plain = open_server_on(load_vanilla_data(), Link.live(net), world, false)
+    let port = plain.listen("127.0.0.1", 0)!
+    var later = Rig { net: net, server: plain, port: port, clients: [], now: 0, loud: false }
+    later.console("gamerule spawn_mobs false")
+    later.tick_n(20)
+    _ = later.join(String("Steve"))
+    placed(mut later)
+    later.tick_n(60)
+    let spawner = answer(mut later, String("data get block 4 -60 4 SpawnData.entity.id"))
+    check(spawner.contains("nest:boar") and count(mut later, String("@e[type=!player,type=!item,x=4,y=-60,z=4,distance=..8]")) == 0, "a spawner without the plugin: {spawner}")
+    // An egg is left as the plain egg it's made of.
+    let chest = answer(mut later, String("data get block 11 -60 4 Items[0]"))
+    check(chest.contains("minecraft:pig_spawn_egg") and chest.contains("count: 3") and not chest.contains("nest"), "an egg without the plugin: {chest}")
+    stopped(mut later)
+}
+
+// What the client's told of the block entity at `pos` since `from`, the last of it.
+fn sent_block(rig: Rig, pos: BlockPos, from: usize) -> Tag? {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[0].play_bytes.copy() ?? panic("no packets kept")
+    var out: Tag? = none
+    for i in from..raw.len() {
+        let (id, body) = raw[i].copy()
+        if names[usize.wrap(id)] != "block_entity_data" { continue }
+        var r = Reader.new(body)
+        let u = ClientboundBlockEntityData.read(mut r)!
+        if u.pos == pos { out = some(u.tag.copy()) }
+    }
+    return out
+}
+
+fn named(kind: str) -> Tag? {
+    return some(Tag.Str(String(kind)))
+}
+
+// The stack in the slot 36, the hand, as the client's been sent it since `from`.
+fn in_hand(client: mut Vanilla, rig: Rig, from: usize, what: str) -> Tag {
+    let s = seen(mut client, rig, 0, from, what)
+    let slot = s.slots.find(36) else panic("{what}: nothing sent")
+    return slot.copy() ?? panic("{what}: an empty hand")
+}
+
+fn as_sent(rig: mut Rig) {
+    var client = vanilla_client()
+    placed(mut rig)
+    for (kind, shown) in [("nest:boar", "minecraft:pig"), ("nest:shy", "minecraft:pig"), ("nest:lamp", "minecraft:tnt"), ("nest:hidden", "minecraft:marker")] {
+        let from = kept_count(rig, 0)
+        rig.console("item replace entity Steve weapon.mainhand with pig_spawn_egg[entity_data=\{id:\"{kind}\",Glowing:1b\},custom_data=\{mine:1\}] 5")
+        rig.tick_n(2)
+        let stack = in_hand(mut client, rig, from, kind)
+        let data = component(stack, "minecraft:entity_data") ?? panic("{kind}: no entity_data")
+        check(field(data, "id") == named(shown) and field(data, "Glowing") == some(Tag.Byte(1i8)), "{kind}: sent as {data.to_snbt()}")
+        check(component(stack, "minecraft:custom_data") == some(parse("\{mine:1,'calcite:entity':'{kind}'\}")!), "{kind}: {stack.to_snbt()}")
+
+        // A click that says what the client's left with is right, so nothing's sent again.
+        let state = seen(mut client, rig, 0, from, kind).state_id ?? 0
+        let clicked = kept_count(rig, 0)
+        rig.send(0, click(client, state, 36i16, none, some(stack.copy())))
+        rig.tick_n(2)
+        let after = seen(mut client, rig, 0, clicked, "a click")
+        check(after.slots.is_empty(), "{kind}: sent again after a click, {after.slots.len()} slots")
+        rig.send(0, click(client, state, 36i16, some(stack.copy()), none))
+        rig.tick_n(2)
+
+        // Back from a creative client, it's as it was.
+        rig.console("gamemode creative Steve")
+        rig.tick_n(2)
+        rig.send(0, creative_slot(client, 37i16, stack))
+        rig.tick_n(2)
+        let had = answer(mut rig, String("data get entity Steve Inventory[\{Slot:1b\}].components"))
+        check(had.contains("id: \"{kind}\"") and had.contains("mine: 1") and not had.contains("calcite:entity"), "{kind}: back from creative {had}")
+        rig.console("gamemode survival Steve")
+        rig.console("clear Steve")
+        rig.tick_n(2)
+    }
+
+    // A spawner's shown entity, and what rides it, and a trial spawner's.
+    let from = kept_count(rig, 0)
+    rig.console("setblock 11 -60 4 spawner\{Delay:900s,SpawnData:\{entity:\{id:\"nest:boar\",Passengers:[\{id:\"nest:hidden\"\},\{id:\"minecraft:bat\"\}]\}\}\}")
+    rig.console("setblock 11 -60 11 trial_spawner[trial_spawner_state=inactive]\{spawn_data:\{entity:\{id:\"nest:lamp\"\}\}\}")
+    rig.tick_n(2)
+    let spawner = sent_block(rig, BlockPos { x: 11, y: -60, z: 4 }, from) ?? panic("no spawner sent")
+    let entity = field(field(spawner, "SpawnData")!, "entity")!
+    check(field(entity, "id") == named("minecraft:pig"), "a spawner is sent {spawner.to_snbt()}")
+    check(field(entity, "Passengers") == some(parse("[\{id:\"minecraft:marker\"\},\{id:\"minecraft:bat\"\}]")!), "its riders: {spawner.to_snbt()}")
+    let trial_sent = sent_block(rig, BlockPos { x: 11, y: -60, z: 11 }, from) ?? panic("no trial spawner sent")
+    check(field(field(trial_sent, "spawn_data")!, "entity") == some(parse("\{id:\"minecraft:tnt\"\}")!), "a trial spawner is sent {trial_sent.to_snbt()}")
+    let kept = answer(mut rig, String("data get block 11 -60 4 SpawnData.entity.id"))
+    check(kept.contains("nest:boar"), "the spawner itself: {kept}")
+    cleared(mut rig)
+
+    // Picking a boar gives an egg that spawns one.
+    rig.console("gamemode creative Steve")
+    rig.console("summon nest:boar 8.5 -60 10.5 \{NoAI:1b\}")
+    rig.tick_n(3)
+    let boar = rig.server.mob_snapshot_for_test(0)[0].copy()
+    let id = i32.parse(boar[..boar.find(":")!].copy())!
+    rig.send(0, packet(ServerboundPickItemFromEntity { entity_id: id, include_data: false }, State.Play))
+    rig.tick_n(2)
+    let picked = answer(mut rig, String("data get entity Steve SelectedItem"))
+    check(picked.contains("minecraft:pig_spawn_egg") and picked.contains("id: \"nest:boar\""), "picked: {picked}")
+    check(not rig.clients[0].closed, "Steve left")
+}
+
+fn exercise(dir: String, runtime: String) {
+    let wasm = runtime == "wasm"
+    if wasm and not wasmtime() {
+        println("no Wasmtime, skipping it")
+        return
+    }
+    of_their_own(dir.copy(), wasm)
+    beside_vanilla(dir, wasm)
+    println("{runtime}: a plugin's types from eggs, dispensers and spawners")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_TYPE_SPAWNS_DIR") {
+        exercise(dir, variable("CALCITE_TYPE_SPAWNS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_TYPE_SPAWNS_FIXTURES")
+    let publish = "CALCITE_BUILD_TYPE_SPAWNS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            check(build_plugin(dir.copy(), ID, String(NEST), "\"registries\", \"commands\", \"world_write\"", runtime == "wasm", "1.20"), "building the plugin needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+            remove_dir_all(dir)!
+            continue
+        }
+        // Native libraries stay mapped till the process that loaded them exits, which on Windows
+        // keeps their files.
+        let child = Command.new(current_exe()).arg("plugin_type_spawns").env("CALCITE_TYPE_SPAWNS_DIR", dir.copy()).env("CALCITE_TYPE_SPAWNS_RUNTIME", String(runtime)).output()!
+        check(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+        print(child.text())
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

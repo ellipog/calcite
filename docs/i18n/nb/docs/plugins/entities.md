@@ -189,6 +189,21 @@ Hvert mål har en `priority` fra 0 til 1000, der den laveste går først, og dis
 
 `target` er `minecraft:player` eller en av vanilla-mobbene, og gjelder aldri mobbens egen type. Fartene ganges med bevegelsesfarten og er høyst 3. Målene kjører uten kall til pluginen din, og `goal_add`, `goal_remove` og `goal_move` virker ved siden av dem, med navnene her. `goals` kom med API 1.37.
 
+### Spawnegg og spawnere {#spawn-eggs-and-spawners}
+
+Spawnegg, spawnere og prøvelsesspawnere tar ID-en til de `summonable` typene i pluginen din slik de tar en vanilla-type, fra Calcite 1.2. En type som ikke er `summonable`, kommer ikke.
+
+```
+/give @s pig_spawn_egg[entity_data={id:"brutes:brute"}]
+/setblock ~ ~ ~ spawner{SpawnData:{entity:{id:"brutes:brute"}}}
+```
+
+- **En mob** kommer der basen ville kommet: En som er laget på en zombie, trenger mørke ved en spawner, og egget gjør ingenting på fredelig. Alle andre typer trenger bare plass til størrelsen sin.
+- **`MaxNearbyEntities`** teller entiteter av dens egen type, ikke av basens.
+- **Den midterste museknappen** gir en spiller i kreativ modus egget til basen med mobens egen ID.
+- **Vanilla-klienter** får basen eller `template`, eller `minecraft:marker` uten noen av dem. Et egg har da ID-en til typen i `custom_data` som `"calcite:entity"`. Den nøkkelen er serverens, så ikke sett den selv.
+- **Uten pluginen din** beholder en spawner typen og venter, mens et egg mister den og er et vanlig egg fra da av.
+
 ### Mens pluginen ikke er lastet inn {#while-the-plugin-isnt-loaded}
 
 Hvis pluginen din ikke er lastet inn, uansett grunn, blir de lagrede entitetene av typene dens liggende i verdenens lagring. De er ikke i verdenen: Spillerne ser dem ikke, selektorer finner dem ikke, og mobgrensene teller dem ikke. De kommer tilbake når pluginen gjør det, med alt de hadde.

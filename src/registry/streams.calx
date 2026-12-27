@@ -13,7 +13,7 @@ import nbt.tag.{Accounter, DEFAULT_QUOTA, FLIGHT, Tag, flight_duration, is_calci
 import plugin.value_codec.{Codec as Shape, HeldReader, HeldWriter}
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.codec.{Codec, Codecs, Read, Refs, Then}
-import registry.item_views.{CUSTOM_DATA, MARKER, has_views, marked_item, restored_patch, shown_patch, view_of}
+import registry.item_views.{CUSTOM_DATA, MARKER, has_views, marked_item, restored_patch, restored_type_patch, shown_patch, shown_type_patch, shows_stacks, view_of}
 import registry.registries.{ItemExtensions, Registries, block_states, builtin_registries}
 import resources.identifier.{Identifier}
 
@@ -1147,7 +1147,11 @@ impl Streams {
             },
             Stream.Typed(kind) => {
                 var m = compound_of(value)
-                let id = if m.contains(String("id")) { m[String("id")].copy() } else { Tag.End }
+                var id = if m.contains(String("id")) { m[String("id")].copy() } else { Tag.End }
+                // A plugin's entity type is never told to a client that may not know it (CAL-2193).
+                if r.spawned != none and self.all[kind] == Stream.Registry("minecraft:entity_type") {
+                    if let shown = r.shown_type(text_of(id)) { id = Tag.Str(shown) }
+                }
                 self.write(kind, id, Json.Null, r, mut w)
                 _ = m.remove(String("id"))
                 w.nbt(Tag.Compound(m))
@@ -1225,6 +1229,12 @@ impl Streams {
                             components_hint = Json.Null
                             item = v.value.base.copy()
                         }
+                    }
+                }
+                if r.spawned != none {
+                    if let typed = shown_type_patch(r, patch_list(compound_of(components))) {
+                        components = Tag.Compound(patch_compound(typed))
+                        components_hint = Json.Null
                     }
                 }
                 match network_id(r, String("minecraft:item"), item.copy()) {
@@ -1819,6 +1829,12 @@ impl Streams {
                 return
             }
         }
+        if r.spawned != none {
+            if let shown = shown_type_parts(components, r) {
+                self.write_parts(item, count, shown, r, mut w)
+                return
+            }
+        }
         w.varint(count)
         match network_id(r, String("minecraft:item"), item.copy()) {
             some(id) => w.varint(id),
@@ -2132,7 +2148,7 @@ pub fn filter_wire(value: mut Tag, part: WirePart, r: Registries) -> bool {
     }
     // A custom item with a base is shown as the base, in a stack or a template or a hover event
     // that shows one (CAL-2079). Its patch is then filtered as any other.
-    if has_views(r) and (part == WirePart.Template or (part == WirePart.Hover and fields.contains("id") and text_of(fields["action"]) == "show_item")) {
+    if shows_stacks(r) and (part == WirePart.Template or (part == WirePart.Hover and fields.contains("id") and text_of(fields["action"]) == "show_item")) {
         if show_fields(mut fields, r) {
             changed = true
         }
@@ -2794,9 +2810,10 @@ pub fn entry_of(r: Registries, registry: String, id: i32) -> String? {
 }
 
 /// Whether what's written for a client is filtered: a plugin registered component types, which
-/// only the ones that are synced are sent of, or a custom item is shown as its base (CAL-2079).
+/// only the ones that are synced are sent of, a custom item is shown as its base (CAL-2079), or an
+/// entity type is (CAL-2193).
 pub fn has_filters(r: Registries) -> bool {
-    return has_components(r) or has_views(r)
+    return has_components(r) or shows_stacks(r)
 }
 
 // `components`, a stack's patch, each type's whole ID or `!` and one, as a list.
@@ -2843,10 +2860,39 @@ pub fn shown_parts(item: String, components: List<(String, Tag, Json)>, r: Regis
     return some((v.value.base.copy(), out))
 }
 
+// `shown_type_patch` of the patch `components`, each part keeping the hint it came with where it's
+// sent as it was.
+fn shown_type_parts(components: List<(String, Tag, Json)>, r: Registries) -> List<(String, Tag, Json)>? {
+    var patch = List<(String, Tag)>()
+    for (k, value, _) in components { patch.push((whole_key(k.copy()), value.copy())) }
+    let shown = shown_type_patch(r, patch) else return none
+    var out = List<(String, Tag, Json)>()
+    for (k, value) in shown {
+        var hint = Json.Null
+        for (given, was, h) in components {
+            if whole_key(given.copy()) == k and was == value { hint = h.copy() }
+        }
+        out.push((k.copy(), value.copy(), hint))
+    }
+    return some(out)
+}
+
 /// The stack in `fields`, an item stack or a template as its codec writes it to NBT or a
-/// `show_item` hover event, as a vanilla client is shown it where its item is shown as a base:
-/// the base's ID, and the patch over the base's defaults. Whether it was one.
+/// `show_item` hover event, as a vanilla client is shown it where its item is shown as a base, the
+/// base's ID and the patch over the base's defaults, or where it names a plugin's entity type.
+/// Whether it was one.
 pub fn show_fields(fields: mut JavaHashMap<String, Tag>, r: Registries) -> bool {
+    let based = show_based(mut fields, r)
+    if r.spawned == none { return based }
+    var patch = List<(String, Tag)>()
+    if let Tag.Compound(m) = fields.find("components") { patch = patch_list(m.copy()) }
+    let shown = shown_type_patch(r, patch) else return based
+    fields.insert(String("components"), Tag.Compound(patch_compound(shown)))
+    return true
+}
+
+// `show_fields` of a custom item shown as a base.
+fn show_based(fields: mut JavaHashMap<String, Tag>, r: Registries) -> bool {
     var item = String()
     if let Tag.Str(id) = fields.find("id") {
         item = whole_key(id.copy())
@@ -3003,7 +3049,7 @@ fn show_in(value: mut Tag, part: WirePart, r: Registries) -> bool {
 /// `stack` with it and each stack it holds as a vanilla client is shown it, where any is a custom
 /// item shown as its base (CAL-2079), or `none` where none is.
 pub fn shown_in(stack: Tag, r: Registries) -> Tag? {
-    if not has_views(r) {
+    if not shows_stacks(r) {
         return none
     }
     var t = stack.copy()
@@ -3076,8 +3122,15 @@ fn restore_one(fields: JavaHashMap<String, Tag>, r: Registries) -> (bool, JavaHa
     if let Tag.Compound(m) = fields.find("components") {
         components = m.copy()
     }
-    let patch = patch_list(components)
-    let custom = marked_item(r, item, patch.copy()) else return (false, none)
+    var patch = patch_list(components)
+    let typed = restored_type_patch(r, patch)
+    if let back = typed { patch = back.copy() }
+    let custom = marked_item(r, item, patch.copy()) else {
+        if typed == none { return (false, none) }
+        var alone = fields.copy()
+        alone.insert(String("components"), Tag.Compound(patch_compound(patch)))
+        return (true, some(alone))
+    }
     let v = view_of(r, custom.copy()) else return (false, none)
     let ext = r.item_extensions.copy() else return (false, none)
     if not v.value.creative {
