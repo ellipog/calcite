@@ -1,0 +1,100 @@
+module test.plugin_java_places
+
+import protocol.play.{ON_GROUND, ServerboundClientTickEnd, ServerboundMovePlayerPosRot}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+// Where things are and end up, as asked of Paper 26.4.1: each of the server's worlds has a spawn that a player can
+// stand on, a falling block nobody said the block of is the one at its place, and a move that's cancelled while its
+// player is teleported ends where it began, turned as the teleport said. And a method that's handed on by its name
+// takes what one that's called takes.
+const PLUGIN: str = #"
+field boolean takes
+enable
+  for World w : Bukkit.getWorlds()
+    Block b = w.getSpawnLocation().getBlock()
+    log "spawn", w.getEnvironment(), b.isEmpty(), b.getRelative(BlockFace.DOWN).isEmpty(), b.getRelative(BlockFace.DOWN).isLiquid()
+  end
+command falls
+  Location l = new Location(Bukkit.getPlayer("Ann").getWorld(), 8.5, -50.0, 8.5)
+  l.getBlock().setType(Material.STONE)
+  FallingBlock a = l.getWorld().createEntity(l, FallingBlock.class) as FallingBlock
+  log "unborn", a.getBlockData().getMaterial(), a.isValid()
+  FallingBlock b = l.getWorld().spawn(l, FallingBlock.class) as FallingBlock
+  log "born", b.getBlockData().getMaterial(), b.isValid(), l.getBlock().getType()
+command names
+  Function f = EntityType::valueOf as Function
+  log "kind", f.apply("zombie")
+  log "kind", f.apply("Ann")
+command moves
+  takes = true
+command where
+  Location l = Bukkit.getPlayer("Ann").getLocation()
+  log "at", l.getX(), l.getY(), l.getZ(), l.getYaw(), l.getPitch()
+on PlayerMoveEvent
+  if takes
+    takes = false
+    e.setCancelled(true)
+    log "went", e.getPlayer().teleport(new Location(e.getPlayer().getWorld(), 20.5, -60.0, 20.5, 90.0f, 10.0f)), e.getPlayer().getLocation().getX()
+  end
+on PlayerTeleportEvent
+  log "teleport", e.getTo().getX()
+"#
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Places.jar")
+    write(jar, plugin_jar("Places", PLUGIN))!
+    _ = convert(calx, [jar], join(plugins, "places.calcite"))
+    var s = Server.start(dir.copy(), saves: true, spawns: true)
+    let spawns = s.log.filter(|l| l.contains("spawn "))
+    for world in ["NETHER", "THE_END"] {
+        assert(spawns.any(|l| l.contains("spawn {world} true false false")), "nobody can stand at the spawn: {spawns}")
+    }
+
+    let ann = s.join("Ann")
+    s.rig.accept_pending(ann)
+    s.rig.console("gamemode survival Ann")
+    s.rig.console("tp Ann 0.5 -60 0.5 0 0")
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(2)
+    s.listen()
+
+    s.log.clear()
+    s.rig.console("falls")
+    s.rig.console("names")
+    s.listen()
+    let told = s.log.copy()
+    for line in ["unborn STONE false", "born STONE true STONE", "kind ZOMBIE", "No enum constant org.bukkit.entity.EntityType.ANN"] {
+        assert(told.any(|l| l.contains(line)), "`{line}` isn't in {told}")
+    }
+
+    s.rig.send(ann, packet(ServerboundClientTickEnd {}, State.Play))
+    s.rig.tick()
+    s.log.clear()
+    s.rig.console("moves")
+    s.rig.send(ann, packet(ServerboundMovePlayerPosRot { x: 0.7, y: -60.0, z: 0.5, y_rot: 0.0f32, x_rot: 0.0f32, flags: ON_GROUND }, State.Play))
+    s.rig.tick_n(2)
+    s.rig.console("where")
+    s.listen()
+    let moved = s.log.copy()
+    assert(moved.any(|l| l.contains("went true 20.5")), "in the handler: {moved}")
+    assert(moved.any(|l| l.contains("at 0.5 -60.0 0.5 90.0 10.0")), "where Ann ends up: {moved}")
+    assert(moved.filter(|l| l.contains("teleport ")).len() == 1, "one teleport is told of: {moved}")
+    s.all_well()
+    s.stop()
+    remove_dir_all(dir)!
+    println("ok")
+}
