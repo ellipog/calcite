@@ -15,7 +15,7 @@ SQLite-Datenbanken im Datenordner des Plugins, Aufruf für Aufruf gesteuert wie 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 600 | 1.35 | region, global, net, server, live | `data_folder` | `data_folder` | versionsunabhängig |
+| 600 | 1.37 | region, global, net, server, live | `data_folder` | `data_folder` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_database_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t flags, uint8_t* out_ptr, size_t out_cap);
@@ -34,7 +34,7 @@ Schließt eine Datenbank und verwirft ihre Anweisungen. Eine offene Transaktion 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 601 | 1.35 | region, global, net, server, live | `data_folder` | `data_folder` | versionsunabhängig |
+| 601 | 1.37 | region, global, net, server, live | `data_folder` | `data_folder` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_database_close(uint64_t ctx, uint32_t database, uint8_t* out_ptr, size_t out_cap);
@@ -52,7 +52,7 @@ Führt alle Anweisungen eines Texts aus, ohne ihre Zeilen zu liefern.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 602 | 1.35 | region, global, net, server, live | `data_folder` | `data_folder` | versionsunabhängig |
+| 602 | 1.37 | region, global, net, server, live | `data_folder` | `data_folder` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint32_t later, uint8_t* out_ptr, size_t out_cap);
@@ -72,7 +72,7 @@ Kompiliert die erste Anweisung eines Texts.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 603 | 1.35 | region, global, net, server, live | `data_folder` | `data_folder` | versionsunabhängig |
+| 603 | 1.37 | region, global, net, server, live | `data_folder` | `data_folder` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_database_prepare(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
@@ -91,7 +91,7 @@ Führt eine Anweisung aus, bis sie endet oder genug Zeilen geliefert hat. Der Co
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 604 | 1.35 | region, global, net, server, live | `data_folder` | `data_folder` | versionsunabhängig |
+| 604 | 1.37 | region, global, net, server, live | `data_folder` | `data_folder` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint32_t later, uint8_t* out_ptr, size_t out_cap);
@@ -113,7 +113,7 @@ Setzt eine Anweisung auf den Anfang zurück und gibt ihre Sperren frei oder verw
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 605 | 1.35 | region, global, net, server, live | `data_folder` | `data_folder` | versionsunabhängig |
+| 605 | 1.37 | region, global, net, server, live | `data_folder` | `data_folder` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_database_reset(uint64_t ctx, uint32_t statement, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
@@ -132,7 +132,7 @@ Ergebnis: `bytes`. Eine Antwort.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 606 | 1.35 | region, global, net, server, live | `data_folder` | `data_folder` | versionsunabhängig |
+| 606 | 1.37 | region, global, net, server, live | `data_folder` | `data_folder` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_database_set(uint64_t ctx, uint32_t database, uint32_t setting, int64_t value, uint8_t* out_ptr, size_t out_cap);
@@ -152,7 +152,7 @@ Sagt, woher die Spalten der Zeilen einer Anweisung kommen.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 607 | 1.35 | region, global, net, server, live | `data_folder` | `data_folder` | versionsunabhängig |
+| 607 | 1.37 | region, global, net, server, live | `data_folder` | `data_folder` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_database_columns(uint64_t ctx, uint32_t statement, uint8_t* out_ptr, size_t out_cap);
@@ -170,7 +170,7 @@ Kopiert eine Datenbank in eine Datei im Datenordner oder eine solche Datei über
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 608 | 1.35 | region, global, net, server, live | `data_folder` | `data_folder` | versionsunabhängig |
+| 608 | 1.37 | region, global, net, server, live | `data_folder` | `data_folder` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_database_copy(uint64_t ctx, uint32_t database, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len, uint32_t restore, uint8_t* out_ptr, size_t out_cap);
@@ -191,7 +191,7 @@ Liefert einmal die Antwort eines Aufrufs, der außerhalb des Ticks weiterlief.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 609 | 1.35 | region, global, net, server, live | `data_folder` | `data_folder` | versionsunabhängig |
+| 609 | 1.37 | region, global, net, server, live | `data_folder` | `data_folder` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_database_result(uint64_t ctx, uint32_t call, uint32_t wait, uint8_t* out_ptr, size_t out_cap);

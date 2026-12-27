@@ -169,7 +169,7 @@ Hält den Server an, bis ein Vorgang des Plugins ein Ergebnis oder einer seiner 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 610 | 1.35 | global, net, server, live | `hold_tick` | `async_io` | versionsunabhängig |
+| 610 | 1.37 | global, net, server, live | `hold_tick` | `async_io` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -187,7 +187,7 @@ Lauscht auf TCP-Verbindungen. Das erste Ergebnis meldet, dass der Port offen ist
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 614 | 1.35 | global, server, live | `tcp_listen` | `async_io` | versionsunabhängig |
+| 614 | 1.37 | global, server, live | `tcp_listen` | `async_io` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -206,7 +206,7 @@ Fordert einen `between`-Aufruf an, sobald der Server zwischen zwei Ticks Zeit ha
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 630 | 1.35 | global, server, live | keine | `async_io` | versionsunabhängig |
+| 630 | 1.37 | global, server, live | keine | `async_io` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_between_ask(uint64_t ctx);
@@ -220,7 +220,7 @@ Wie lange der `between`-Aufruf noch dauern darf, laut Eingabeprotokoll. Ein Plug
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 631 | 1.35 | global, server, live | keine | `async_io` | versionsunabhängig |
+| 631 | 1.37 | global, server, live | keine | `async_io` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_between_left(uint64_t ctx);
@@ -234,7 +234,7 @@ Hasht ein Passwort außerhalb des Ticks mit Argon2, BCrypt oder PBKDF2, da das S
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 654 | 1.35 | region, global, net, server, live | keine | `async_io` | versionsunabhängig |
+| 654 | 1.37 | region, global, net, server, live | keine | `async_io` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
@@ -253,7 +253,7 @@ Setzt einen offenen TCP-Socket unter TLS fort, für ein Protokoll, das unverschl
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 705 | 1.35 | region, global, net, server, live | `sockets` | `async_io` | versionsunabhängig |
+| 705 | 1.37 | region, global, net, server, live | `sockets` | `async_io` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);

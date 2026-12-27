@@ -266,7 +266,7 @@ A partir de qué crea el paquete `resource_pack_publish`.
 | `folder` | 1 | Una carpeta en `plugins/<id>/files/`, que Calcite comprime. Se omiten los nombres que empiezan por un punto. |
 | `zip` | 2 | Los bytes de un zip terminado, que se sirven exactamente como están. |
 | `entries` | 3 | Archivos que Calcite comprime: un compuesto NBT sin nombre de cada ruta del paquete, como `assets/minecraft/lang/en_us.json`, a sus bytes en un array de bytes. |
-| `bundle` | 4 | Un zip terminado en la carpeta `assets/` del propio plugin, que se sirve exactamente como está: en su archivo `.calcite` o en la carpeta de un plugin que compila el servidor. Un servidor anterior a 1.35 responde `bad_argument`. |
+| `bundle` | 4 | Un zip terminado en la carpeta `assets/` del propio plugin, que se sirve exactamente como está: en su archivo `.calcite` o en la carpeta de un plugin que compila el servidor. Un servidor anterior a 1.37 responde `bad_argument`. |
 
 ### SocketKind
 

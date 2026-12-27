@@ -32,7 +32,7 @@ Ein Client hat den Serverstatus für die Serverliste abgefragt. Änderungen an d
 | `sample` | `list:str` | ja | Die Namen, die ein Client beim Zeigen auf die Spielerzahl auflistet. Gesendet werden die ersten 100 mit je höchstens 256 Bytes. |
 | `hide_players` | `bool` | ja | Ob Zahlen und Namen weggelassen werden, sodass Clients `???` zeigen. |
 | `icon` | `str` | ja | Ein Symbol anstelle des servereigenen, ein PNG mit 64 mal 64 Pixeln in Base64. Entfällt, bis ein Handler eines angibt. Ein leeres zeigt keines. Eines, das kein Base64 oder größer als 64 KiB ist, ändert nichts. Optional. |
-| `contact` | `str` | ja | Wie der Serverbetreiber zu erreichen ist, `status-contact-details` in `server.properties`. Leer für keine Angabe. Ein Wert über 1 KiB ändert nichts. Neu in Calcite 1.35. |
+| `contact` | `str` | ja | Wie der Serverbetreiber zu erreichen ist, `status-contact-details` in `server.properties`. Leer für keine Angabe. Ein Wert über 1 KiB ändert nichts. Neu in Calcite 1.37. |
 
 ## pre_auth
 
@@ -74,7 +74,7 @@ Ein Spieler ist dem Server beigetreten und befindet sich in der Welt. Bei Spiele
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `message` | `text` | ja | Die Beitrittsnachricht. Lass das Feld weg, um keine Nachricht zu senden. Optional. |
-| `to_player` | `bool` | ja | Wird nie gesendet. Setze true, damit auch der beitretende Spieler die Nachricht erhält. Sonst erhält er sie wie in Vanilla nicht. Neu in Calcite 1.35. Optional. |
+| `to_player` | `bool` | ja | Wird nie gesendet. Setze true, damit auch der beitretende Spieler die Nachricht erhält. Sonst erhält er sie wie in Vanilla nicht. Neu in Calcite 1.37. Optional. |
 
 ## player_quit
 
@@ -88,7 +88,7 @@ Ein Spieler hat den Server verlassen.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `message` | `text` | ja | Die Abschiedsnachricht. Lass das Feld weg, um keine Nachricht zu senden. Optional. |
-| `kicked` | `bool` | nein | Ob er geht, weil er geworfen wurde. Entfällt sonst. Seit 1.35. Optional. |
+| `kicked` | `bool` | nein | Ob er geht, weil er geworfen wurde. Entfällt sonst. Seit 1.37. Optional. |
 
 ## player_kick
 
@@ -102,9 +102,9 @@ Ein Spieler soll vom Server geworfen werden. Bei einem Abbruch bleibt er verbund
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `reason` | `text` | ja | Der Grund, den der Spieler sieht. |
-| `by_plugin` | `bool` | nein | Ob ein Plugin es mit `player_kick` verlangt hat und nicht `/kick`. Seit 1.35. |
-| `leave_message` | `text` | ja | Was alle anderen erfahren, wenn er geht. Solange ein Plugin läuft, das sich nach Paper richtet, ist der Name darin wie dort nicht anklickbar. Ohne Angabe erfährt es niemand. Seit 1.35. Optional. |
-| `cause` | `str` | nein | Der Grund: `command` für `/kick`, `plugin`, `ban` für `/ban`, `ip_ban` für `/ban-ip`, `whitelist`, wenn er auf einer durchgesetzten Whitelist fehlt, `idle` nach zu langer Untätigkeit oder `flying`, wenn der Server jemanden wirft, der zu lange schwebt. Alle außer den ersten beiden kommen nur, solange ein Plugin mit `whole_world` geladen ist. Seit 1.35. Optional. |
+| `by_plugin` | `bool` | nein | Ob ein Plugin es mit `player_kick` verlangt hat und nicht `/kick`. Seit 1.37. |
+| `leave_message` | `text` | ja | Was alle anderen erfahren, wenn er geht. Solange ein Plugin läuft, das sich nach Paper richtet, ist der Name darin wie dort nicht anklickbar. Ohne Angabe erfährt es niemand. Seit 1.37. Optional. |
+| `cause` | `str` | nein | Der Grund: `command` für `/kick`, `plugin`, `ban` für `/ban`, `ip_ban` für `/ban-ip`, `whitelist`, wenn er auf einer durchgesetzten Whitelist fehlt, `idle` nach zu langer Untätigkeit oder `flying`, wenn der Server jemanden wirft, der zu lange schwebt. Alle außer den ersten beiden kommen nur, solange ein Plugin mit `whole_world` geladen ist. Seit 1.37. Optional. |
 
 ## player_move_block
 
@@ -136,9 +136,9 @@ Ein Spieler wird gleich teleportiert.
 | `to` | `vec3` | ja | Das Ziel. |
 | `to_world` | [`handle:world`](README.md#handles) | ja | Die Zielwelt des Spielers. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nein | Der Grund für die Teleportation. |
-| `gateway` | `block_pos` | nein | Das Endtransitportal in seiner jetzigen Welt, das ihn mitnimmt. Hosts ab 1.35 senden es. Optional. |
-| `yaw` | `f32` | ja | In welche Richtung er blicken wird, in Grad. Mit `facing` in `/tp` dreht er sich erst am Ziel. Dann ist es die Blickrichtung davor. Hosts ab 1.35 senden es. Optional. |
-| `pitch` | `f32` | ja | Wie weit er nach oben oder unten blicken wird, in Grad. Hosts ab 1.35 senden es. Optional. |
+| `gateway` | `block_pos` | nein | Das Endtransitportal in seiner jetzigen Welt, das ihn mitnimmt. Hosts ab 1.37 senden es. Optional. |
+| `yaw` | `f32` | ja | In welche Richtung er blicken wird, in Grad. Mit `facing` in `/tp` dreht er sich erst am Ziel. Dann ist es die Blickrichtung davor. Hosts ab 1.37 senden es. Optional. |
+| `pitch` | `f32` | ja | Wie weit er nach oben oder unten blicken wird, in Grad. Hosts ab 1.37 senden es. Optional. |
 
 ## player_change_world
 
@@ -167,12 +167,12 @@ Ein Spieler respawnt.
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `world` | [`handle:world`](README.md#handles) | ja | Die Welt, in der der Spieler respawnt. |
 | `at` | `vec3` | ja | Die Respawn-Position des Spielers. |
-| `yaw` | `f32` | ja | In welche Richtung er blicken wird. Seit 1.35. |
-| `pitch` | `f32` | ja | Wie weit nach oben oder unten. Seit 1.35. |
-| `kind` | `str` | nein | Woran er wieder einsteigt: `bed`, `anchor`, `forced` für einen von Befehl oder Plugin festgelegten Ort oder `world`. Seit 1.35. |
-| `missing` | `bool` | nein | Ob sein Bett oder Anker fehlt. Seit 1.35. |
-| `ends` | `bool` | nein | Ob er aus dem Abspann des Endes kommt und nicht nach dem Tod. Seit 1.35. |
-| `asked` | `bool` | nein | Ob ein Plugin den Wiedereinstieg auslöst und nicht der Client. Seit 1.35. |
+| `yaw` | `f32` | ja | In welche Richtung er blicken wird. Seit 1.37. |
+| `pitch` | `f32` | ja | Wie weit nach oben oder unten. Seit 1.37. |
+| `kind` | `str` | nein | Woran er wieder einsteigt: `bed`, `anchor`, `forced` für einen von Befehl oder Plugin festgelegten Ort oder `world`. Seit 1.37. |
+| `missing` | `bool` | nein | Ob sein Bett oder Anker fehlt. Seit 1.37. |
+| `ends` | `bool` | nein | Ob er aus dem Abspann des Endes kommt und nicht nach dem Tod. Seit 1.37. |
+| `asked` | `bool` | nein | Ob ein Plugin den Wiedereinstieg auslöst und nicht der Client. Seit 1.37. |
 
 ## player_chat
 
@@ -218,7 +218,7 @@ Ein Spieler hat einen Gegenstand auf einen Block angewendet oder den Block mit l
 | `face` | [`enum:Face`](types.md#face) | nein | Die angeklickte Blockseite. |
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
 | `item` | `item` | nein | Der Gegenstand in der Hand. Entfällt bei leerer Hand. Optional. |
-| `at` | `vec3` | nein | Die angeklickte Stelle des Blocks als Position in der Welt. Seit 1.35. |
+| `at` | `vec3` | nein | Die angeklickte Stelle des Blocks als Position in der Welt. Seit 1.37. |
 
 ## player_interact_entity
 
@@ -233,7 +233,7 @@ Ein Spieler hat einen Gegenstand auf eine Entität angewendet oder sie mit leere
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
-| `at` | `vec3` | nein | Die angeklickte Stelle der Entität, von ihren Füßen aus. Seit 1.35. |
+| `at` | `vec3` | nein | Die angeklickte Stelle der Entität, von ihren Füßen aus. Seit 1.37. |
 
 ## block_break
 
@@ -266,8 +266,8 @@ Ein Spieler platziert einen Block. Das Ereignis tritt ein, bevor der Server den 
 | `pos` | `block_pos` | nein | Position des platzierten Blocks. |
 | `state` | `u32` | ja | Die Laufzeit-ID des Blockzustands. |
 | `against` | `block_pos` | nein | Der Block, an dem der neue Block platziert wurde. |
-| `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die den Block hält. Seit 1.35. |
-| `data` | `nbt` | ja | Was seine Blockentität enthalten wird, wie der Gegenstand es vorgibt und `block_entity_nbt_read` es zeigen würde. Fehlt bei einem Block ohne Blockentität. Was ein Handler setzt, erhält sie, sobald der Block gesetzt ist. `id`, `x`, `y` und `z` lassen sich nicht ändern. Seit 1.35. Optional. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die den Block hält. Seit 1.37. |
+| `data` | `nbt` | ja | Was seine Blockentität enthalten wird, wie der Gegenstand es vorgibt und `block_entity_nbt_read` es zeigen würde. Fehlt bei einem Block ohne Blockentität. Was ein Handler setzt, erhält sie, sobald der Block gesetzt ist. `id`, `x`, `y` und `z` lassen sich nicht ändern. Seit 1.37. Optional. |
 
 ## item_drop
 
@@ -428,14 +428,14 @@ Ein Spieler oder Mob erleidet gleich Schaden. Ein Abbruch macht den Treffer voll
 | `amount` | `f32` | ja | Schaden vor Berücksichtigung von Schild und Rüstung. Während der Unverwundbarkeitszeit zählt nur der Schaden, der den des letzten Treffers übersteigt. Der Wert muss endlich und mindestens 0 sein. |
 | `knockback` | `f64` | ja | Stärke des mit dem Schaden verbundenen Rückstoßes. Der Wert muss endlich und mindestens 0 sein. |
 | `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Hosts ab 1.21 senden es. Optional. |
-| `guards` | `nbt` | nein | Was die Entität schützt, jeweils als Double und ausgelassen, wenn es nichts bewirkt. Noch von `amount` abzuziehen sind in dieser Reihenfolge: `shield`, der Anteil eines erhobenen Schilds, `armor` und `toughness`, jeweils in Punkten, `resistance` und `enchantments`, jeweils als Anteil, und `absorption` in Punkten. In `amount` schon enthalten sind `last`, was der letzte Treffer abdeckt, `cold`, wie viel stärker Kälte schadet, und `hat`, der Anteil des Helms. Neu in Calcite 1.35. Optional. |
-| `final` | `f32` | ja | Wird nie gesendet. Setze es, damit genau so viel Schaden abgezogen wird, egal was die Entität schützt. Nur Absorption nimmt weiterhin zuerst ihren Teil. Endlich und mindestens 0. Neu in Calcite 1.35. Optional. |
-| `critical` | `bool` | nein | Ob es ein kritischer Treffer eines Spielers ist. Neu in Calcite 1.35. Optional. |
+| `guards` | `nbt` | nein | Was die Entität schützt, jeweils als Double und ausgelassen, wenn es nichts bewirkt. Noch von `amount` abzuziehen sind in dieser Reihenfolge: `shield`, der Anteil eines erhobenen Schilds, `armor` und `toughness`, jeweils in Punkten, `resistance` und `enchantments`, jeweils als Anteil, und `absorption` in Punkten. In `amount` schon enthalten sind `last`, was der letzte Treffer abdeckt, `cold`, wie viel stärker Kälte schadet, und `hat`, der Anteil des Helms. Neu in Calcite 1.37. Optional. |
+| `final` | `f32` | ja | Wird nie gesendet. Setze es, damit genau so viel Schaden abgezogen wird, egal was die Entität schützt. Nur Absorption nimmt weiterhin zuerst ihren Teil. Endlich und mindestens 0. Neu in Calcite 1.37. Optional. |
+| `critical` | `bool` | nein | Ob es ein kritischer Treffer eines Spielers ist. Neu in Calcite 1.37. Optional. |
 | `direct` | [`handle:entity`](README.md#handles) | nein | Was die Entität getroffen hat, wenn das nicht `attacker` ist, etwa der Pfeil. Hosts ab 1.21 senden es. Optional. |
 
 ## entity_death
 
-Ein Mob stirbt gerade. Bei einem Abbruch bleibt er mit `revive` Gesundheit am Leben und lässt nichts fallen (neu in Calcite 1.35). Der Abschuss ist dann schon angerechnet, und ein Plünderer hat seinen Überfall verlassen.
+Ein Mob stirbt gerade. Bei einem Abbruch bleibt er mit `revive` Gesundheit am Leben und lässt nichts fallen (neu in Calcite 1.37). Der Abschuss ist dann schon angerechnet, und ein Plünderer hat seinen Überfall verlassen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -451,11 +451,11 @@ Ein Mob stirbt gerade. Bei einem Abbruch bleibt er mit `revive` Gesundheit am Le
 | `source` | [`handle:registry_entry`](README.md#handles) | nein | Die tödliche Schadensart, sofern bekannt. Optional. |
 | `attacker` | [`handle:player`](README.md#handles) | nein | Der verbundene Spieler, der den tödlichen Schaden verursacht hat, sofern bekannt. Die Tötung kann jemand anderem angerechnet werden. Optional. |
 | `direct` | `bool` | nein | Ob die verursachende Entität den Schaden selbst zugefügt hat, sofern beide Entitäten bekannt sind. Optional. |
-| `revive` | `f32` | ja | Die Gesundheit, die ihm bei einem Abbruch bleibt, mehr als 0 und höchstens sein Maximum. Ohne Angabe das Maximum. Neu in Calcite 1.35. Optional. |
-| `sound` | `str` | ja | Die ID des Todesgeräuschs, etwa `minecraft:entity.zombie.death`. Ohne Angabe ist nichts zu hören. Neu in Calcite 1.35. Optional. |
-| `sound_category` | `str` | ja | Als was das Geräusch abgespielt wird, mit dem Namen aus `/playsound`, etwa `hostile`. Neu in Calcite 1.35. Optional. |
-| `sound_volume` | `f32` | ja | Seine Lautstärke, 1 ist normal. Neu in Calcite 1.35. Optional. |
-| `sound_pitch` | `f32` | ja | Seine Tonhöhe, 1 ist normal. Neu in Calcite 1.35. Optional. |
+| `revive` | `f32` | ja | Die Gesundheit, die ihm bei einem Abbruch bleibt, mehr als 0 und höchstens sein Maximum. Ohne Angabe das Maximum. Neu in Calcite 1.37. Optional. |
+| `sound` | `str` | ja | Die ID des Todesgeräuschs, etwa `minecraft:entity.zombie.death`. Ohne Angabe ist nichts zu hören. Neu in Calcite 1.37. Optional. |
+| `sound_category` | `str` | ja | Als was das Geräusch abgespielt wird, mit dem Namen aus `/playsound`, etwa `hostile`. Neu in Calcite 1.37. Optional. |
+| `sound_volume` | `f32` | ja | Seine Lautstärke, 1 ist normal. Neu in Calcite 1.37. Optional. |
+| `sound_pitch` | `f32` | ja | Seine Tonhöhe, 1 ist normal. Neu in Calcite 1.37. Optional. |
 
 ## entity_heal
 
@@ -509,7 +509,7 @@ Ein Projektil trifft gleich eine Entität oder einen Block. Brichst du einen Tre
 | `projectile` | [`handle:entity`](README.md#handles) | nein | Das Projektil. |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die getroffene Entität, sofern vorhanden. Optional. |
 | `pos` | `block_pos` | nein | Der getroffene Block, sofern vorhanden. Optional. |
-| `face` | [`enum:Face`](types.md#face) | nein | Die Seite dieses Blocks. Neu in Calcite 1.35. Optional. |
+| `face` | [`enum:Face`](types.md#face) | nein | Die Seite dieses Blocks. Neu in Calcite 1.37. Optional. |
 
 ## explosion
 
@@ -684,8 +684,8 @@ Die Weltphase eines Ticks ist in allen Regionen und in der globalen Phase abgesc
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
 | `tick` | `i64` | nein | Die Spielzeit. |
-| `took` | `i64` | nein | Wie lange der Tick bisher gedauert hat, in Nanosekunden. Neu in Calcite 1.35. |
-| `left` | `i64` | nein | Wie lange es bis zum nächsten Tick dauert, in Nanosekunden, unter 0 bei Verspätung. Neu in Calcite 1.35. |
+| `took` | `i64` | nein | Wie lange der Tick bisher gedauert hat, in Nanosekunden. Neu in Calcite 1.37. |
+| `left` | `i64` | nein | Wie lange es bis zum nächsten Tick dauert, in Nanosekunden, unter 0 bei Verspätung. Neu in Calcite 1.37. |
 
 ## datapack_reload
 
@@ -825,9 +825,9 @@ Ein Spieler hat Vorschläge für einen Befehl angefordert. Der Host sendet die e
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `command` | `str` | nein | Die Eingabe des Spielers ohne den führenden Schrägstrich. |
 | `suggestions` | `list:str` | ja | Die Vorschläge, die jeweils den gleichen Bereich des Befehls ersetzen. |
-| `from` | `i32` | ja | Wo dieser Bereich in `command` beginnt, in UTF-16-Einheiten. Er wird auf den Befehl begrenzt. Neu in Calcite 1.35. |
-| `length` | `i32` | ja | Wie lang dieser Bereich ist, in UTF-16-Einheiten. Neu in Calcite 1.35. |
-| `tooltips` | `list:nbt` | ja | Was der Client beim Zeigen auf einen Vorschlag anzeigt: eine Liste von Compounds mit dem Vorschlag als `text` und einer Textkomponente als `tooltip`. Vorschläge ohne Hinweis stehen nicht darin. Neu in Calcite 1.35. |
+| `from` | `i32` | ja | Wo dieser Bereich in `command` beginnt, in UTF-16-Einheiten. Er wird auf den Befehl begrenzt. Neu in Calcite 1.37. |
+| `length` | `i32` | ja | Wie lang dieser Bereich ist, in UTF-16-Einheiten. Neu in Calcite 1.37. |
+| `tooltips` | `list:nbt` | ja | Was der Client beim Zeigen auf einen Vorschlag anzeigt: eine Liste von Compounds mit dem Vorschlag als `text` und einer Textkomponente als `tooltip`. Vorschläge ohne Hinweis stehen nicht darin. Neu in Calcite 1.37. |
 
 ## virtual_interact
 
@@ -848,7 +848,7 @@ Ein Spieler hat eine vom Plugin erzeugte virtuelle Entität angegriffen oder mit
 
 ## player_death
 
-Ein Spieler stirbt gerade. Noch hat es niemand erfahren, und nichts ist gefallen. Bei einem Abbruch bleibt er mit `revive` Gesundheit am Leben, und sonst geschieht nichts (neu in Calcite 1.35). Bei aktiviertem `keepInventory` oder im Zuschauermodus bleibt `drops` leer und `xp` beträgt 0. Gegenstände mit dem Fluch des Verschwindens und Beute aus separaten Beutetabellen sind in `drops` nicht enthalten.
+Ein Spieler stirbt gerade. Noch hat es niemand erfahren, und nichts ist gefallen. Bei einem Abbruch bleibt er mit `revive` Gesundheit am Leben, und sonst geschieht nichts (neu in Calcite 1.37). Bei aktiviertem `keepInventory` oder im Zuschauermodus bleibt `drops` leer und `xp` beträgt 0. Gegenstände mit dem Fluch des Verschwindens und Beute aus separaten Beutetabellen sind in `drops` nicht enthalten.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -865,20 +865,20 @@ Ein Spieler stirbt gerade. Noch hat es niemand erfahren, und nichts ist gefallen
 | `direct` | `bool` | nein | Ob die verursachende Entität den Schaden selbst zugefügt hat, sofern beide Entitäten bekannt sind. Optional. |
 | `killer` | [`handle:player`](README.md#handles) | nein | Der verbundene Spieler, dem die Tötung angerechnet wird, sofern vorhanden. Optional. |
 | `weapon` | `item` | nein | Momentaufnahme der Waffe des Spielers, dem die Tötung angerechnet wird, zum Todeszeitpunkt. Optional. |
-| `message` | `text` | ja | Was alle erfahren und der Todesbildschirm zeigt. Ohne Angabe erfährt es niemand, und der Bildschirm nennt keinen Grund. Neu in Calcite 1.35. Optional. |
-| `screen_message` | `text` | ja | Was der Todesbildschirm anstelle von `message` zeigt. Neu in Calcite 1.35. Optional. |
-| `show_messages` | `bool` | ja | Ob `message` überhaupt gezeigt wird. Entspricht `showDeathMessages`, solange kein Handler es ändert. Neu in Calcite 1.35. Optional. |
-| `keep_inventory` | `bool` | ja | Ob er behält, was er bei sich trägt. Entspricht `keepInventory`, solange kein Handler es ändert. `drops` fällt in jedem Fall. Neu in Calcite 1.35. Optional. |
-| `keep_level` | `bool` | ja | Ob er seine Erfahrung behält. Entspricht `keepInventory`, solange kein Handler es ändert. `xp` fällt in jedem Fall. Neu in Calcite 1.35. Optional. |
-| `keep_items` | `list:item` | ja | Gegenstände, die ihm bleiben, wenn er den Rest verliert. Nimm sie aus `drops` heraus, sonst gibt es jeden doppelt. Neu in Calcite 1.35. Optional. |
-| `respawn_xp` | `i32` | ja | Erfahrungspunkte, die er beim Wiedereinstieg erhält, wenn `keep_level` nicht gesetzt ist. Neu in Calcite 1.35. Optional. |
-| `respawn_level` | `i32` | ja | Das Level beim Wiedereinstieg, vor `respawn_xp`, wenn `keep_level` nicht gesetzt ist. Neu in Calcite 1.35. Optional. |
-| `respawn_total_xp` | `i32` | ja | Die gesamte Erfahrung beim Wiedereinstieg, vor `respawn_xp`, wenn `keep_level` nicht gesetzt ist. Neu in Calcite 1.35. Optional. |
-| `revive` | `f32` | ja | Die Gesundheit, die ihm bei einem abgebrochenen Tod bleibt, mehr als 0 und höchstens sein Maximum. Ohne Angabe das Maximum. Neu in Calcite 1.35. Optional. |
-| `sound` | `str` | ja | Die ID des Geräuschs, das andere beim Tod hören, etwa `minecraft:entity.player.death`. Ohne Angabe ist nichts zu hören. Neu in Calcite 1.35. Optional. |
-| `sound_category` | `str` | ja | Als was das Geräusch abgespielt wird, mit dem Namen aus `/playsound`, etwa `player`. Neu in Calcite 1.35. Optional. |
-| `sound_volume` | `f32` | ja | Seine Lautstärke, 1 ist normal. Neu in Calcite 1.35. Optional. |
-| `sound_pitch` | `f32` | ja | Seine Tonhöhe, 1 ist normal. Neu in Calcite 1.35. Optional. |
+| `message` | `text` | ja | Was alle erfahren und der Todesbildschirm zeigt. Ohne Angabe erfährt es niemand, und der Bildschirm nennt keinen Grund. Neu in Calcite 1.37. Optional. |
+| `screen_message` | `text` | ja | Was der Todesbildschirm anstelle von `message` zeigt. Neu in Calcite 1.37. Optional. |
+| `show_messages` | `bool` | ja | Ob `message` überhaupt gezeigt wird. Entspricht `showDeathMessages`, solange kein Handler es ändert. Neu in Calcite 1.37. Optional. |
+| `keep_inventory` | `bool` | ja | Ob er behält, was er bei sich trägt. Entspricht `keepInventory`, solange kein Handler es ändert. `drops` fällt in jedem Fall. Neu in Calcite 1.37. Optional. |
+| `keep_level` | `bool` | ja | Ob er seine Erfahrung behält. Entspricht `keepInventory`, solange kein Handler es ändert. `xp` fällt in jedem Fall. Neu in Calcite 1.37. Optional. |
+| `keep_items` | `list:item` | ja | Gegenstände, die ihm bleiben, wenn er den Rest verliert. Nimm sie aus `drops` heraus, sonst gibt es jeden doppelt. Neu in Calcite 1.37. Optional. |
+| `respawn_xp` | `i32` | ja | Erfahrungspunkte, die er beim Wiedereinstieg erhält, wenn `keep_level` nicht gesetzt ist. Neu in Calcite 1.37. Optional. |
+| `respawn_level` | `i32` | ja | Das Level beim Wiedereinstieg, vor `respawn_xp`, wenn `keep_level` nicht gesetzt ist. Neu in Calcite 1.37. Optional. |
+| `respawn_total_xp` | `i32` | ja | Die gesamte Erfahrung beim Wiedereinstieg, vor `respawn_xp`, wenn `keep_level` nicht gesetzt ist. Neu in Calcite 1.37. Optional. |
+| `revive` | `f32` | ja | Die Gesundheit, die ihm bei einem abgebrochenen Tod bleibt, mehr als 0 und höchstens sein Maximum. Ohne Angabe das Maximum. Neu in Calcite 1.37. Optional. |
+| `sound` | `str` | ja | Die ID des Geräuschs, das andere beim Tod hören, etwa `minecraft:entity.player.death`. Ohne Angabe ist nichts zu hören. Neu in Calcite 1.37. Optional. |
+| `sound_category` | `str` | ja | Als was das Geräusch abgespielt wird, mit dem Namen aus `/playsound`, etwa `player`. Neu in Calcite 1.37. Optional. |
+| `sound_volume` | `f32` | ja | Seine Lautstärke, 1 ist normal. Neu in Calcite 1.37. Optional. |
+| `sound_pitch` | `f32` | ja | Seine Tonhöhe, 1 ist normal. Neu in Calcite 1.37. Optional. |
 
 ## player_swing
 
@@ -894,9 +894,9 @@ Ein Client hat eine Schlagbewegung angefordert. Der Server hat sie noch nicht ve
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die Haupthand. |
 | `item` | `item` | nein | Der Stapel in der Haupthand. Entfällt bei leerer Hand. Optional. |
 | `sneaking` | `bool` | nein | Ob der Spieler aus Sicht des Servers schleicht. |
-| `block` | `block_pos` | nein | Der Block, den er anblickt, wenn einer in Reichweite ist und keine Entität davor steht. Seit 1.35. Optional. |
-| `face` | [`enum:Face`](types.md#face) | nein | Die Seite davon, die er anblickt. Seit 1.35. Optional. |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität, die er anblickt, wenn eine in Reichweite ist und kein Block davor steht. Seit 1.35. Optional. |
+| `block` | `block_pos` | nein | Der Block, den er anblickt, wenn einer in Reichweite ist und keine Entität davor steht. Seit 1.37. Optional. |
+| `face` | [`enum:Face`](types.md#face) | nein | Die Seite davon, die er anblickt. Seit 1.37. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität, die er anblickt, wenn eine in Reichweite ist und kein Block davor steht. Seit 1.37. Optional. |
 
 ## player_slot_change
 
@@ -1127,9 +1127,9 @@ Ein Spieler will den Stapel in seiner Hand verwenden, ohne gezielt mit einem Blo
 | `sneaking` | `bool` | nein | Ob der Spieler aus Sicht des Servers schleicht. |
 | `handled` | `bool` | ja | Setze den Wert auf true, um die normale Verwendung zu ersetzen. Der Gegenstand bleibt erhalten und der Server wendet nur die angeforderte Abklingzeit an. |
 | `cooldown_ticks` | `i32` | ja | Ein Wert von 1 bis 72000 legt die Abklingzeit in Ticks für die normale Gruppe des Stapels fest, unabhängig davon, ob das Plugin die Verwendung übernimmt. Sie beginnt mit der Verwendung und ersetzt die eigene Abklingzeit des Gegenstands. Bei 0 startet keine Ersatzabklingzeit. Bei normaler Verwendung gilt dann die eigene Abklingzeit des Gegenstands. |
-| `block` | `block_pos` | nein | Der angeblickte Block in Reichweite, auch hinter einer Entität. Seit 1.35. Optional. |
-| `face` | [`enum:Face`](types.md#face) | nein | Die Seite davon, die er anblickt. Seit 1.35. Optional. |
-| `at` | `vec3` | nein | Die angeblickte Stelle darauf als Position in der Welt. Seit 1.35. Optional. |
+| `block` | `block_pos` | nein | Der angeblickte Block in Reichweite, auch hinter einer Entität. Seit 1.37. Optional. |
+| `face` | [`enum:Face`](types.md#face) | nein | Die Seite davon, die er anblickt. Seit 1.37. Optional. |
+| `at` | `vec3` | nein | Die angeblickte Stelle darauf als Position in der Welt. Seit 1.37. Optional. |
 
 ## player_crafted
 
@@ -1268,7 +1268,7 @@ Ein Spieler holt zu einem Nahkampftreffer gegen eine Entität in Reichweite aus.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität, gegebenenfalls ein Spieler. |
-| `aimed` | `bool` | nein | Ob es der Treffer selbst ist und nicht ein Schwung, der die Entität mit erreicht. Der Stoß eines Speers ist einer für jede getroffene Entität, unmittelbar bevor sie Schaden nimmt. Neu in Calcite 1.35. Optional. |
+| `aimed` | `bool` | nein | Ob es der Treffer selbst ist und nicht ein Schwung, der die Entität mit erreicht. Der Stoß eines Speers ist einer für jede getroffene Entität, unmittelbar bevor sie Schaden nimmt. Neu in Calcite 1.37. Optional. |
 
 ## player_boxes_changed
 
@@ -1342,7 +1342,7 @@ Eine Spielregel hat einen neuen Wert. Der Server meldet die Änderung an der nä
 | `cause` | [`enum:StateCause`](types.md#statecause) | nein | Die Ursache der Änderung, bei mehreren die letzte. |
 | `before` | `str` | nein | Der vorherige Wert, also `true`, `false` oder eine ganze Zahl. |
 | `after` | `str` | nein | Der aktuelle Wert. |
-| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, deren eigene Regel es ist, also eine von einem Plugin erstellte. Entfällt bei einer Regel des Servers, die sich die anderen Welten teilen. Hosts ab 1.35 senden es. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, deren eigene Regel es ist, also eine von einem Plugin erstellte. Entfällt bei einer Regel des Servers, die sich die anderen Welten teilen. Hosts ab 1.37 senden es. Optional. |
 
 ## player_advancement_awarded
 
@@ -1396,7 +1396,7 @@ Eine Explosion hat verletzt und weggestoßen, was sie erreicht hat, und zerstör
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 85 | 1.35 | region | ja | `core` |
+| 85 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1418,7 +1418,7 @@ Eine Entität, die kein Spieler ist, ändert gleich einen Block: Ein Enderman ni
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 86 | 1.35 | region | ja | `core` |
+| 86 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1434,7 +1434,7 @@ Ein Spieler oder Mob schießt gleich mit einem Bogen oder einer Armbrust. Das Er
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 87 | 1.35 | region | ja | `core` |
+| 87 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1452,7 +1452,7 @@ Ein Spieler beginnt oder beendet gleich Schleichen, Sprinten, Fliegen, Gleiten o
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 88 | 1.35 | region | ja | `core` |
+| 88 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1466,7 +1466,7 @@ Der Hunger eines Spielers ändert sich gleich, weil er isst, hungrig wird oder e
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 89 | 1.35 | region | ja | `core` |
+| 89 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1482,7 +1482,7 @@ Ein Mob, ein Spieler, ein fallengelassener Gegenstand oder eine Erfahrungskugel 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 90 | 1.35 | region | ja | `core` |
+| 90 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1498,7 +1498,7 @@ Ein Spieler wirft eine Angel aus oder holt sie ein. Bricht man das Auswerfen ab,
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 91 | 1.35 | region | ja | `core` |
+| 91 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1515,7 +1515,7 @@ Ein Spieler schert gleich einen Mob. Bei einem Abbruch bleiben Mob und Schere un
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 92 | 1.35 | region | ja | `core` |
+| 92 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1531,7 +1531,7 @@ Ein Spieler legt sich gleich in ein Bett, hat es bei einem ungeeigneten versucht
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 93 | 1.35 | region | ja | `core` |
+| 93 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1550,7 +1550,7 @@ Ein Plugin hat einen Spieler oder eine Entität vor einem Spieler verborgen oder
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 94 | 1.35 | region | nein | `core` |
+| 94 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1564,7 +1564,7 @@ Eine Entität, die kein Spieler ist, löst gleich einen Block aus, weil sie dara
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 95 | 1.35 | region | ja | `core` |
+| 95 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1579,7 +1579,7 @@ Eine Entität oder ein Spieler steigt auf eine andere Entität auf oder davon ab
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 96 | 1.35 | region | ja | `core` |
+| 96 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1594,7 +1594,7 @@ Ein Boot oder eine Lore nimmt gleich Schaden durch einen Angriff, ein Geschoss o
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 97 | 1.35 | region | ja | `core` |
+| 97 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1612,7 +1612,7 @@ Ein Gemälde, ein Rahmen, ein Leinenknoten oder ein Kissen geht gleich kaputt, o
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 98 | 1.35 | region | ja | `core` |
+| 98 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1630,7 +1630,7 @@ Die Atemluft eines Spielers oder Mobs ändert sich gleich: Unter Wasser wird sie
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 99 | 1.35 | region | ja | `core` |
+| 99 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1644,7 +1644,7 @@ Die Leine einer Entität wird gleich an etwas befestigt oder löst sich. Tut das
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 100 | 1.35 | region | ja | `core` |
+| 100 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1660,7 +1660,7 @@ Ein Spieler hat einen Mob gezähmt. Bei einem Abbruch bleibt er wild, als hätte
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 101 | 1.35 | region | ja | `core` |
+| 101 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1673,7 +1673,7 @@ Ein Blitz lädt gleich einen Creeper auf. Bei einem Abbruch bleibt er, wie er is
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 102 | 1.35 | region | ja | `core` |
+| 102 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1686,7 +1686,7 @@ Ein Treffer oder eine Explosion stößt gleich einen Mob oder Spieler weg. Bei e
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 103 | 1.35 | region | ja | `core` |
+| 103 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1705,7 +1705,7 @@ Ein Client in der Spielphase hat eigene Nutzdaten auf einem Kanal gesendet, den 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 104 | 1.35 | region | nein | `core` |
+| 104 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1719,7 +1719,7 @@ Ein Client in der Spielphase hat Kanäle für eigene Nutzdaten angemeldet, die e
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 105 | 1.35 | region | nein | `core` |
+| 105 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1733,7 +1733,7 @@ Ein Spieler, die Konsole, RCON, ein Befehlsblock oder eine Befehlsblocklore hat 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 106 | 1.35 | region, global | nein | `core` |
+| 106 | 1.37 | region, global | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1752,7 +1752,7 @@ Der Client eines Spielers erhält gleich die Befehle, die er anzeigt und vervoll
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 107 | 1.35 | region | nein | `core` |
+| 107 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1766,7 +1766,7 @@ Ein Spieler im Spiel hat die Optionen seines Clients geändert.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 108 | 1.35 | region | nein | `core` |
+| 108 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1780,7 +1780,7 @@ Ein Spieler füllt gleich einen Eimer aus einem Block oder leert einen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 109 | 1.35 | region | ja | `core` |
+| 109 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1800,7 +1800,7 @@ Ein Spieler hat einen Block angeklickt, um ihn abzubauen. Das Ereignis kommt ein
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 110 | 1.35 | region | ja | `core` |
+| 110 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1816,7 +1816,7 @@ Ein Spieler hat von einem Block in Reichweite abgelassen, bevor er zerbrach, auc
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 111 | 1.35 | region | nein | `core` |
+| 111 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1830,7 +1830,7 @@ Ein Spieler hat einen benutzten Gegenstand losgelassen, etwa einen Bogen oder Sc
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 112 | 1.35 | region | nein | `core` |
+| 112 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1845,7 +1845,7 @@ Der Schritt eines Spielers drückt gleich eine Druckplatte, zertrampelt Ackerbod
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 113 | 1.35 | region | ja | `core` |
+| 113 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1858,7 +1858,7 @@ Ein Hot Restart speichert gleich die Welt und übergibt die Spieler an den neuen
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 114 | 1.35 | global | nein | `core` |
+| 114 | 1.37 | global | nein | `core` |
 
 ## item_despawn
 
@@ -1866,7 +1866,7 @@ Ein Gegenstand liegt seit fünf Minuten da und verschwindet gleich. Bei einem Ab
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 115 | 1.35 | region | ja | `core` |
+| 115 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1879,7 +1879,7 @@ Ein geworfener Trank ist zerbrochen, hat aber noch nichts bewirkt. Bei einem Abb
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 116 | 1.35 | region | ja | `core` |
+| 116 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1904,7 +1904,7 @@ Zwei Tiere oder Dorfbewohner bekommen gleich Nachwuchs. Ein Abbruch verhindert d
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 117 | 1.35 | region | ja | `core` |
+| 117 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1920,7 +1920,7 @@ Ein Spieler stirbt gleich, wenn ihn kein Totem der Unsterblichkeit rettet. Das E
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 118 | 1.35 | region | nein | `core` |
+| 118 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1934,7 +1934,7 @@ Ein Schleim, Magmawürfel oder Schwefelwürfel ist gestorben und teilt sich glei
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 119 | 1.35 | region | ja | `core` |
+| 119 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1948,7 +1948,7 @@ Ein Spieler gibt einem Rüstungsständer gleich etwas, nimmt ihm etwas ab oder b
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 120 | 1.35 | region | ja | `core` |
+| 120 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1965,7 +1965,7 @@ Ein Boot oder eine Lore hat sich bewegt oder gedreht. Das Ereignis kommt einmal 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 121 | 1.35 | region | nein | `core` |
+| 121 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1984,7 +1984,7 @@ Ein Spieler hat losgelassen, nachdem er einen Stapel über die Slots eines Menü
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 122 | 1.35 | region | ja | `core` |
+| 122 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2001,7 +2001,7 @@ Ein Spieler im Kreativmodus legt über das Kreativmenü einen Stapel in sein Inv
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 123 | 1.35 | region | ja | `core` |
+| 123 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2015,7 +2015,7 @@ Ein Spieler hat sein eigenes Inventar geschlossen. Was im Herstellungsraster lie
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 124 | 1.35 | region | nein | `core` |
+| 124 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2027,7 +2027,7 @@ Ein Spieler tauscht, was er hält, mit seiner Nebenhand.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 125 | 1.35 | region | ja | `core` |
+| 125 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2041,7 +2041,7 @@ Ein Gegenstand, den ein Spieler benutzt oder trägt, verliert gleich Haltbarkeit
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 126 | 1.35 | region | ja | `core` |
+| 126 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2057,7 +2057,7 @@ Ein Gegenstand, den ein Spieler benutzt oder trägt, ist abgenutzt und geht glei
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 127 | 1.35 | region | nein | `core` |
+| 127 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2071,7 +2071,7 @@ Erfahrung repariert gleich einen Gegenstand, den ein Spieler hält oder trägt. 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 128 | 1.35 | region | ja | `core` |
+| 128 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2088,7 +2088,7 @@ Der Inhalt eines Herstellungsrasters, Ambosses, Schmiedetischs, Schleifsteins, K
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 129 | 1.35 | region | nein | `core` |
+| 129 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2104,7 +2104,7 @@ Ein Trichter, eine Trichterlore, ein Spender oder ein Crafter schiebt gleich ein
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 130 | 1.35 | region | ja | `core` |
+| 130 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2120,7 +2120,7 @@ Ein Trichter oder eine Trichterlore nimmt gleich einen Gegenstand auf, der darau
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 131 | 1.35 | region | ja | `core` |
+| 131 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2136,7 +2136,7 @@ Ein Ofen, Schmelzofen oder Räucherofen verbrennt gleich Brennstoff. Bei einem A
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 132 | 1.35 | region | ja | `core` |
+| 132 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2152,7 +2152,7 @@ Ein Ofen, Schmelzofen oder Räucherofen beginnt mit einem Gegenstand.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 133 | 1.35 | region | nein | `core` |
+| 133 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2168,7 +2168,7 @@ Ein Ofen, Schmelzofen oder Räucherofen ist mit einem Gegenstand fertig. Bei ein
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 134 | 1.35 | region | ja | `core` |
+| 134 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2184,7 +2184,7 @@ Ein Spieler hat das Ergebnis aus einem Ofen genommen und erhält die Erfahrung d
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 135 | 1.35 | region | nein | `core` |
+| 135 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2202,7 +2202,7 @@ Ein Braustand nimmt gleich Brennstoff. Bei einem Abbruch bleibt der Brennstoff, 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 136 | 1.35 | region | ja | `core` |
+| 136 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2218,7 +2218,7 @@ Ein Zaubertisch zeigt einem Spieler gleich, was er mit einem Gegenstand tun kann
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 137 | 1.35 | region | ja | `core` |
+| 137 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2234,7 +2234,7 @@ Ein Spieler verzaubert einen Gegenstand an einem Zaubertisch. Bei einem Abbruch 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 138 | 1.35 | region | ja | `core` |
+| 138 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2253,7 +2253,7 @@ Ein Spieler wählt im Händlermenü ein Angebot, wodurch die Bezahlung aus seine
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 139 | 1.35 | region | ja | `core` |
+| 139 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2267,7 +2267,7 @@ Eine Entität ist in ihre Welt gekommen: gespawnt, mit ihrem Chunk geladen oder 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 140 | 1.35 | region | nein | `core` |
+| 140 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2280,7 +2280,7 @@ Ein Dorfbewohner oder fahrender Händler erhält gleich ein weiteres Angebot. Be
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 141 | 1.35 | region | ja | `core` |
+| 141 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2293,7 +2293,7 @@ Ein Erfahrungsfläschchen ist zerbrochen und gibt gleich seine Erfahrung ab.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 142 | 1.35 | region | nein | `core` |
+| 142 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2311,7 +2311,7 @@ Ein liegender Gegenstand vereint sich gleich mit einem gleichen. Bei einem Abbru
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 143 | 1.35 | region | ja | `core` |
+| 143 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2324,7 +2324,7 @@ Eine Effektwolke, etwa die eines Verweiltranks, wirkt gleich auf alle darin.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 144 | 1.35 | region | ja | `core` |
+| 144 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2337,7 +2337,7 @@ Eine Entität, die kein Spieler ist, ist gleich sofort an einem anderen Ort: dur
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 145 | 1.35 | region | ja | `core` |
+| 145 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2353,7 +2353,7 @@ Ein Spieler oder eine andere Entität steht in einem Portal. Das Ereignis kommt 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 146 | 1.35 | region | ja | `core` |
+| 146 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2368,7 +2368,7 @@ Ein Spieler hebt gleich einen Pfeil oder einen Dreizack auf. Bei einem Abbruch b
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 147 | 1.35 | region | ja | `core` |
+| 147 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2382,7 +2382,7 @@ Was ein Spieler getan hat oder was ihm zugestoßen ist, macht ihn gleich hungrig
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 148 | 1.35 | region | ja | `core` |
+| 148 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2396,7 +2396,7 @@ Ein Spieler nimmt gleich eine Erfahrungskugel auf. Bei einem Abbruch bleibt sie,
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 149 | 1.35 | region | ja | `core` |
+| 149 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2409,7 +2409,7 @@ Gleich wird Feuer entzündet, wo keines war. Was ein Plugin oder ein Befehl dort
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 150 | 1.35 | region | ja | `core` |
+| 150 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2428,7 +2428,7 @@ Feuer verbrennt gleich einen Block.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 151 | 1.35 | region | ja | `core` |
+| 151 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2446,7 +2446,7 @@ Ein Block breitet sich gleich an eine andere Stelle aus, wie Feuer, Gras und Pil
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 152 | 1.35 | region | ja | `core` |
+| 152 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2465,7 +2465,7 @@ Ein Block entsteht gleich: Schnee und Eis bei Kälte, Stein, wo Lava und Wasser 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 153 | 1.35 | region | ja | `core` |
+| 153 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2484,7 +2484,7 @@ Ein Block schmilzt, stirbt, trocknet aus oder erlischt gleich: Eis und Schnee, G
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 154 | 1.35 | region | ja | `core` |
+| 154 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2503,7 +2503,7 @@ Eine Pflanze wächst gleich um eine Stufe oder einen Block. Bäume und anderes, 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 155 | 1.35 | region | ja | `core` |
+| 155 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2522,7 +2522,7 @@ Wasser oder Lava fließt gleich von einem Block zum nächsten.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 156 | 1.35 | region | ja | `core` |
+| 156 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2540,7 +2540,7 @@ Gleich wachsen viele Blöcke auf einmal: ein Baum, ein Riesenpilz oder was Knoch
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 157 | 1.35 | region | ja | `core` |
+| 157 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2558,7 +2558,7 @@ Ein Werfer oder Spender tut gleich etwas mit einem Gegenstand. Bei einem Abbruch
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 158 | 1.35 | region | ja | `core` |
+| 158 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2579,7 +2579,7 @@ Ein Spieler beschriftet gleich ein Schild. Bei einem Abbruch bleibt der alte Tex
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 159 | 1.35 | region | ja | `core` |
+| 159 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2595,7 +2595,7 @@ Ein Portal entsteht gleich: im Rahmen entzündet, am Ziel eines anderen gebaut o
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 160 | 1.35 | region | ja | `core` |
+| 160 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2612,7 +2612,7 @@ Ein Schwamm saugt gleich das Wasser um sich herum auf. Bei einem Abbruch bleiben
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 161 | 1.35 | region | ja | `core` |
+| 161 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2628,7 +2628,7 @@ Ein Kessel füllt oder leert sich gleich. Bei einem Abbruch bleiben er und der d
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 162 | 1.35 | region | ja | `core` |
+| 162 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2646,7 +2646,7 @@ Ein TNT-Block wird gleich gezündet. Bei einem Abbruch bleibt der Block, oder da
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 163 | 1.35 | region | ja | `core` |
+| 163 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2663,7 +2663,7 @@ Ein Spieler hat Chunks erhalten oder welche hinter sich gelassen, die sein Clien
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 164 | 1.35 | region | nein | `core` |
+| 164 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2678,7 +2678,7 @@ Es ist etwas geschehen, das Sculk-Sensoren, Wärter und Hilfsgeister hören kön
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 165 | 1.35 | region | ja | `core` |
+| 165 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2695,7 +2695,7 @@ Ein Befehl, ein Spieler oder ein Plugin ändert gleich eine Spielregel. Bei eine
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 166 | 1.35 | global | ja | `core` |
+| 166 | 1.37 | global | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2712,7 +2712,7 @@ Die Uhr einer Welt springt gleich, durch einen Befehl, ein Plugin oder weil alle
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 167 | 1.35 | global | ja | `core` |
+| 167 | 1.37 | global | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2728,7 +2728,7 @@ Die Entitäten eines Chunks sind in die Welt gekommen oder werden gleich gespeic
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 168 | 1.35 | global | nein | `core` |
+| 168 | 1.37 | global | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2744,7 +2744,7 @@ Wasser oder Lava ohne Zufluss sinkt oder versiegt gleich. Bei einem Abbruch blei
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 169 | 1.35 | region | ja | `core` |
+| 169 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2762,7 +2762,7 @@ Eine Welt wurde im laufenden Betrieb geöffnet. Das Ereignis kommt nach dem Aufr
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 170 | 1.35 | global | nein | `core` |
+| 170 | 1.37 | global | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2776,7 +2776,7 @@ Eine Welt wurde im laufenden Betrieb geschlossen und ist weg. Das Ereignis kommt
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 171 | 1.35 | global | nein | `core` |
+| 171 | 1.37 | global | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2790,7 +2790,7 @@ Chunks von Welten, die ein Plugin mit `made` geöffnet hat, warten auf das Plugi
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 172 | 1.35 | global | nein | `core` |
+| 172 | 1.37 | global | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2802,7 +2802,7 @@ Eine Karte wurde erstellt oder zum ersten Mal seit dem Serverstart gelesen. Das 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 173 | 1.35 | global | nein | `core` |
+| 173 | 1.37 | global | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2814,7 +2814,7 @@ Ein Spieler hat eine von einem Plugin gezeichnete Karte im Inventar oder in eine
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 174 | 1.35 | global | nein | `core` |
+| 174 | 1.37 | global | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2829,7 +2829,7 @@ Die Beute einer Truhe, eines anderen Containers oder eines Truhenfahrzeugs wurde
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 175 | 1.35 | region | ja | `core` |
+| 175 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2849,7 +2849,7 @@ Ein Crafter stellt gleich etwas her. Bei einem Abbruch bleibt sein Inhalt.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 176 | 1.35 | region | ja | `core` |
+| 176 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2864,7 +2864,7 @@ Nahrung beginnt auf einem Lagerfeuer zu garen oder ist dort fertig, oder ein Bra
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 177 | 1.35 | region | ja | `core` |
+| 177 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2886,7 +2886,7 @@ Ein Block zerbricht gleich, ohne dass ihn jemand abbaut, etwa eine Fackel, deren
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 178 | 1.35 | region | ja | `core` |
+| 178 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2905,7 +2905,7 @@ Ein Notenblock erklingt oder eine Glocke läutet gleich, oder eine geläutete Gl
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 179 | 1.35 | region | ja | `core` |
+| 179 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2925,7 +2925,7 @@ Ein Spieler nimmt das Buch von einem Lesepult. Bei einem Abbruch bleibt es dort.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 180 | 1.35 | region | ja | `core` |
+| 180 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2939,7 +2939,7 @@ Ein Spieler hat in ein Buch geschrieben oder es signiert, und der Server speiche
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 181 | 1.35 | region | ja | `core` |
+| 181 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2955,7 +2955,7 @@ Der Spielmodus eines Spielers ändert sich gleich. Bei einem Abbruch bleibt der 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 182 | 1.35 | region | ja | `core` |
+| 182 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2971,7 +2971,7 @@ Ein Spieler ist gesprungen. Das Ereignis kommt vor `player_move` für dieselbe B
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 183 | 1.35 | region | ja | `core` |
+| 183 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2989,7 +2989,7 @@ Ein gleitender Spieler benutzt gleich eine Feuerwerksrakete, um schneller zu wer
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 184 | 1.35 | region | ja | `core` |
+| 184 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3007,7 +3007,7 @@ Ein von einem Spieler geworfenes Ei hat etwas getroffen, egal ob etwas daraus sc
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 185 | 1.35 | region | nein | `core` |
+| 185 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3024,7 +3024,7 @@ Ein Spieler bearbeitet gleich ein Schild, und sein Client öffnet den Editor. Be
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 186 | 1.35 | region | ja | `core` |
+| 186 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3039,7 +3039,7 @@ Ein Spieler hat lange genug geschlafen, um zum Ende der Nacht beizutragen. Bei e
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 187 | 1.35 | region | ja | `core` |
+| 187 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3051,7 +3051,7 @@ Ein Spieler setzt gleich eine Pflanze in einen Blumentopf oder nimmt eine heraus
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 188 | 1.35 | region | ja | `core` |
+| 188 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3066,7 +3066,7 @@ Der Server lehnt gleich die Bewegung eines Spielers ab und schickt ihn zurück.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 189 | 1.35 | region | nein | `core` |
+| 189 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3087,7 +3087,7 @@ Der Server teilt dem Client eines Spielers gleich mit, wie sich dieser bewegt, e
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 190 | 1.35 | region | ja | `core` |
+| 190 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3101,7 +3101,7 @@ Ein Spieler lässt einen Dreizack mit Sog los und wird gleich mitgerissen. Sein 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 191 | 1.35 | region | ja | `core` |
+| 191 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3115,7 +3115,7 @@ Ein Spieler hat einen Fortschritt abgeschlossen. Danach erhält er die Belohnung
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 192 | 1.35 | region | nein | `core` |
+| 192 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3129,7 +3129,7 @@ Ein Spieler hat ein Kriterium eines Fortschritts erhalten oder es wurde ihm wied
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 193 | 1.35 | region | ja | `core` |
+| 193 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3144,7 +3144,7 @@ Ein Spieler pflückt gleich die Beeren eines Süßbeerenstrauchs oder von Höhle
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 194 | 1.35 | region | ja | `core` |
+| 194 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3159,7 +3159,7 @@ Ein Spieler nimmt gleich einen Fisch, einen Axolotl, eine Kaulquappe oder einen 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 195 | 1.35 | region | ja | `core` |
+| 195 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3175,7 +3175,7 @@ Ein Spieler erhält gleich ein neues Rezept in seinem Rezeptbuch. Bei einem Abbr
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 196 | 1.35 | region | ja | `core` |
+| 196 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3189,7 +3189,7 @@ Der Inhalt eines Slots im eigenen Inventar eines Spielers hat sich geändert, eg
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 197 | 1.35 | region | nein | `core` |
+| 197 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3206,7 +3206,7 @@ Das geöffnete Menü eines Spielers wird gleich geschlossen. In seinen Slots und
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 200 | 1.35 | region | nein | `core` |
+| 200 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3220,7 +3220,7 @@ Die Operatorstufe eines verbundenen Spielers hat sich geändert, egal wodurch. D
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 215 | 1.35 | region | nein | `core` |
+| 215 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3234,7 +3234,7 @@ Ein beitretender Spieler erhält gleich seine erste Befehlsliste. Er ist schon o
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 216 | 1.35 | region | nein | `core` |
+| 216 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3246,7 +3246,7 @@ Ein Mob, ein Spieler oder eine andere Entität tut gleich etwas oder hat gerade 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 220 | 1.35 | region | ja | `core` |
+| 220 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3266,7 +3266,7 @@ Ein Mob bewegt sich gleich fort. `act` sagt, wie: `find_path`, `jump` oder bei e
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 221 | 1.35 | region | ja | `core` |
+| 221 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3283,7 +3283,7 @@ Eine Statistik eines Spielers ist im letzten Tick gestiegen. Zeiten und Entfernu
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 222 | 1.35 | region | ja | `core` |
+| 222 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3299,7 +3299,7 @@ Ein Piglin wirft gleich, was er beim Tauschhandel gibt. Bei einem Abbruch gibt e
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 223 | 1.35 | region | ja | `core` |
+| 223 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3314,7 +3314,7 @@ Ein Spieler nimmt gleich das Ergebnis eines Handels aus dem Händlermenü. Ein K
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 224 | 1.35 | region | ja | `core` |
+| 224 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3330,7 +3330,7 @@ Der Spawnpunkt eines Spielers wird gleich gesetzt, durch ein Bett, einen Seelena
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 225 | 1.35 | region | ja | `core` |
+| 225 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3350,7 +3350,7 @@ Ein Boot oder eine Lore ist im letzten Tick gegen eine Entität oder einen Block
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 226 | 1.35 | region | ja | `core` |
+| 226 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3367,7 +3367,7 @@ Ein Mob oder ein Rüstungsständer hat sich im letzten Tick bewegt oder gedreht.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 227 | 1.35 | region | ja | `core` |
+| 227 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3386,7 +3386,7 @@ Ein Boot oder eine Lore hatte ihren Tick, egal ob sie sich bewegt hat. Das Ereig
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 228 | 1.35 | region | nein | `core` |
+| 228 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3399,7 +3399,7 @@ Eine Entität ist einem Spieler so nah gekommen, dass er sie sieht, oder aus sei
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 229 | 1.35 | region | ja | `core` |
+| 229 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3414,7 +3414,7 @@ Was ein Mob, ein Rüstungsständer oder ein Spieler hält oder trägt, hat sich 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 230 | 1.35 | region | nein | `core` |
+| 230 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3428,7 +3428,7 @@ Ein Spieler hat eine Bewegungstaste gedrückt oder losgelassen. `player_state` l
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 231 | 1.35 | region | nein | `core` |
+| 231 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3441,7 +3441,7 @@ Ein Spieler hat eine Entität angeklickt, die der Server nicht hat, etwa eine, d
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 232 | 1.35 | region | nein | `core` |
+| 232 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3457,7 +3457,7 @@ Ein Mob stirbt gleich, wenn ihn kein Totem der Unsterblichkeit rettet. Das Ereig
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 233 | 1.35 | region | nein | `core` |
+| 233 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3471,7 +3471,7 @@ Eine nicht lebende Entität, etwa ein fallengelassener Gegenstand, eine Erfahrun
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 234 | 1.35 | region | ja | `core` |
+| 234 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3488,7 +3488,7 @@ Die kleineren Teile eines Schleims, Magmawürfels oder Schwefelwürfels sind ers
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 235 | 1.35 | region | ja | `core` |
+| 235 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3502,7 +3502,7 @@ Ein Gegenstand fällt gleich von einem gestorbenen Spieler, ohne dass dieser ihn
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 236 | 1.35 | region | ja | `core` |
+| 236 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3519,7 +3519,7 @@ Ein Rüstungsständer zerbricht gleich oder wird getötet. Er trägt noch, was e
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 237 | 1.35 | region | ja | `core` |
+| 237 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3537,7 +3537,7 @@ Ein Block fällt gleich: Sand, Kies, ein Amboss, ein Gerüst, ein Stalaktit und 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 238 | 1.35 | region | ja | `core` |
+| 238 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3552,7 +3552,7 @@ Ein Spieler ist wieder eingestiegen und an seinem Ziel. In einer Hardcore-Welt k
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 239 | 1.35 | region | nein | `core` |
+| 239 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3564,7 +3564,7 @@ Wo ein beitretender Spieler ins Spiel kommt, bevor die Chunks dort geladen sind.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 240 | 1.35 | global | nein | `core` |
+| 240 | 1.37 | global | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3582,7 +3582,7 @@ Es steht fest, wer ein Client ist, durch den Sitzungsserver, den Authentifizieru
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 241 | 1.35 | net | ja | `core` |
+| 241 | 1.37 | net | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3603,7 +3603,7 @@ Ein Client hat gesendet, was der Spieler im Schildeditor geschrieben hat. Das Er
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 242 | 1.35 | region | ja | `core` |
+| 242 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3619,7 +3619,7 @@ Die Konfiguration eines Spielers ist fertig, und er tritt gleich bei. Lehnt der 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 243 | 1.35 | net | ja | `core` |
+| 243 | 1.37 | net | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3636,7 +3636,7 @@ Ein Befehlsblock oder eine Befehlsblocklore führt gleich den Befehl aus. Bei ei
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 244 | 1.35 | global | ja | `core` |
+| 244 | 1.37 | global | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3652,7 +3652,7 @@ Ein Spieler macht mit seinem Speer gleich einen Ausfall, nachdem der Stich selbs
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 247 | 1.35 | region | ja | `core` |
+| 247 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3665,7 +3665,7 @@ Ein Spieler hat einen Effekt nicht mehr. Beim Tod kommt das Ereignis, wenn er au
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 260 | 1.35 | region | nein | `core` |
+| 260 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3683,7 +3683,7 @@ Der Server gibt einem Spieler gleich einen Effekt: durch einen Befehl, ein Leuch
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 261 | 1.35 | region | ja | `core` |
+| 261 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3705,7 +3705,7 @@ Der Effekt eines Spielers ist abgelaufen und verschwindet gleich. Bei einem Abbr
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 262 | 1.35 | region | ja | `core` |
+| 262 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3721,7 +3721,7 @@ Ein Spieler benutzt gleich eine Schere an einem Block: Er schnitzt einen Kürbis
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 280 | 1.35 | region | ja | `core` |
+| 280 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3737,7 +3737,7 @@ Der Server sucht gleich das nächste Bauwerk, für einen Befehl, einen Delfin od
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 281 | 1.35 | global | ja | `core` |
+| 281 | 1.37 | global | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3753,7 +3753,7 @@ Die Schwierigkeit hat sich geändert. Das Ereignis tritt für jede Welt auf.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 282 | 1.35 | global | nein | `core` |
+| 282 | 1.37 | global | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3768,7 +3768,7 @@ Ein Spieler bezahlt gleich ein Leuchtfeuer für seine Effekte. Bei einem Abbruch
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 283 | 1.35 | region | ja | `core` |
+| 283 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3784,7 +3784,7 @@ Ein Überfall beginnt oder verschärft sich gleich, hat eine Welle geschickt ode
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 284 | 1.35 | global | ja | `core` |
+| 284 | 1.37 | global | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3803,7 +3803,7 @@ Ein Befehl oder Plugin ändert gleich die Grenze einer Welt, oder die Grenze ist
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 285 | 1.35 | global | ja | `core` |
+| 285 | 1.37 | global | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3821,7 +3821,7 @@ Ein Leuchtfeuer gibt einem Spieler gleich einen Effekt, wie es alle vier Sekunde
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 286 | 1.35 | region | ja | `core` |
+| 286 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3837,7 +3837,7 @@ Ein Amboss wird gleich abgenutzt, weil ein Spieler ihn benutzt hat. Bei einem Ab
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 287 | 1.35 | region | ja | `core` |
+| 287 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3853,7 +3853,7 @@ Etwas Geworfenes oder Geschossenes hat einen Zielblock getroffen, der gleich sei
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 288 | 1.35 | region | ja | `core` |
+| 288 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3869,7 +3869,7 @@ Ein Tresor ändert gleich seinen Zustand oder zeigt einen anderen Gegenstand. Be
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 289 | 1.35 | region | ja | `core` |
+| 289 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3887,7 +3887,7 @@ Die Beute eines Tresors oder Prüfungsspawners wurde ausgelost und kommt gleich 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 290 | 1.35 | region | ja | `core` |
+| 290 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3903,7 +3903,7 @@ Ein Spielereignis erreicht einen Sculk-Sensor, einen Kreischer, einen Wärter od
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 291 | 1.35 | region | nein | `core` |
+| 291 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3919,7 +3919,7 @@ Ein Spieler öffnet gleich einen Block, der ein Schloss haben kann, etwa eine Tr
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 292 | 1.35 | region | nein | `core` |
+| 292 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3937,7 +3937,7 @@ Das Drachenei erscheint gleich, weil der erste Drache stirbt.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 293 | 1.35 | region | ja | `core` |
+| 293 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3952,7 +3952,7 @@ Einströmendes Wasser oder ein Kolben zerbricht einen Block, und was er fallen l
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 294 | 1.35 | region | nein | `core` |
+| 294 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3968,7 +3968,7 @@ Ein Block tut von sich aus etwas, das kein anderes Ereignis meldet. Nur `bloom` 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 296 | 1.35 | region | ja | `core` |
+| 296 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -3985,7 +3985,7 @@ Ein Spieler versucht, einen Block zu setzen, und der Server hat ermittelt, ob er
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 297 | 1.35 | region | nein | `core` |
+| 297 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4001,7 +4001,7 @@ Die Risse auf einem Block, der gerade abgebaut wird, oder auf einer Tür, die ei
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 298 | 1.35 | region | nein | `core` |
+| 298 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4017,7 +4017,7 @@ Der Spawnpunkt einer Welt wurde verschoben, oder ein Plugin hat ihn an dieselbe 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 299 | 1.35 | global | nein | `core` |
+| 299 | 1.37 | global | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4033,7 +4033,7 @@ Fragt nach einem Stapel in einem Braustand, für eine Mischung, die `brew_mix_ad
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 300 | 1.35 | region | nein | `core` |
+| 300 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4050,7 +4050,7 @@ Ein Client in der Spielphase hat einen Text oder in einem Dialog eine Schaltflä
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 310 | 1.35 | region | nein | `core` |
+| 310 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4064,7 +4064,7 @@ Die Whitelist wird gleich ein- oder ausgeschaltet, durch `/whitelist`, den Verwa
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 311 | 1.35 | global | nein | `core` |
+| 311 | 1.37 | global | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4076,7 +4076,7 @@ Ein Spieler kommt gleich auf die Whitelist oder wird davon entfernt, durch `/whi
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 312 | 1.35 | global | ja | `core` |
+| 312 | 1.37 | global | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4090,7 +4090,7 @@ Ein Programm hat den Serverstatus über die GameSpy4-Abfrage angefordert, die `e
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 313 | 1.35 | global | nein | `core` |
+| 313 | 1.37 | global | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4113,7 +4113,7 @@ Ein Client ist mit der Konfiguration fertig, bis auf den Platz seines Spielers i
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 314 | 1.35 | net | nein | `core` |
+| 314 | 1.37 | net | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4127,7 +4127,7 @@ Ein Client in der Konfigurationsphase hat in einem Dialog eine Schaltfläche ang
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 315 | 1.35 | net | nein | `core` |
+| 315 | 1.37 | net | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4142,7 +4142,7 @@ Ein Client hat auf die Frage nach einem Cookie geantwortet, die dieses Plugin mi
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 316 | 1.35 | net | nein | `core` |
+| 316 | 1.37 | net | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4157,7 +4157,7 @@ Ein Client in der Konfigurationsphase erhält gleich den Verhaltenskodex, den de
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 317 | 1.35 | net | nein | `core` |
+| 317 | 1.37 | net | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4171,7 +4171,7 @@ Der Client eines Spielers meldet, dass er die Umgebung geladen hat, oder hat das
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 318 | 1.35 | region | nein | `core` |
+| 318 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4184,7 +4184,7 @@ Ein Spieler hat in einem Bündel im geöffneten Menü oder in seinem Inventar ei
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 320 | 1.35 | region | nein | `core` |
+| 320 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4201,7 +4201,7 @@ Was ein Händler für die Bezahlung in seinem Menü gibt, wurde neu berechnet, w
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 321 | 1.35 | region | nein | `core` |
+| 321 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4216,7 +4216,7 @@ Ein Trichter oder eine Trichterlore durchsucht gleich einen Container nach einem
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 322 | 1.35 | region | nein | `core` |
+| 322 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4233,7 +4233,7 @@ Ein Trichter oder eine Trichterlore sucht einen Container, um etwas herauszunehm
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 323 | 1.35 | region | nein | `core` |
+| 323 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4249,7 +4249,7 @@ Gegenstände eines Spielers erhalten gleich eine Abklingzeit. Bei einem Abbruch 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 324 | 1.35 | region | ja | `core` |
+| 324 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4264,7 +4264,7 @@ Ein Spieler wählt an einem Webstuhl ein Muster. Bei einem Abbruch bleibt das zu
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 325 | 1.35 | region | ja | `core` |
+| 325 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4278,7 +4278,7 @@ Ein Spieler wählt an einer Steinsäge ein Rezept. Bei einem Abbruch bleibt das 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 326 | 1.35 | region | ja | `core` |
+| 326 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4292,7 +4292,7 @@ Ein Spieler blättert in einem Buch auf einem Lesepult. Bei einem Abbruch bleibt
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 327 | 1.35 | region | ja | `core` |
+| 327 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4309,7 +4309,7 @@ Ein Spieler legt ein Buch auf ein Lesepult. Bei einem Abbruch bleibt es in der H
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 328 | 1.35 | region | ja | `core` |
+| 328 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4323,7 +4323,7 @@ Ein Spieler hat eine leere Karte benutzt, und eine neue wurde für ihn erstellt.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 329 | 1.35 | region | nein | `core` |
+| 329 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4337,7 +4337,7 @@ Ein Spieler wählt einen Block oder eine Entität mit der mittleren Maustaste au
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 330 | 1.35 | region | ja | `core` |
+| 330 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4355,7 +4355,7 @@ Ein Spieler legt an, was er hält, indem er es benutzt. Bei einem Abbruch bleibt
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 331 | 1.35 | region | ja | `core` |
+| 331 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4370,7 +4370,7 @@ Ein Spieler hat im Rezeptbuch ein Rezept angeklickt, das die Zutaten ins Raster 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 332 | 1.35 | region | ja | `core` |
+| 332 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4385,7 +4385,7 @@ Ein Spieler hat ein Rezeptbuch geöffnet oder geschlossen oder umgestellt, ob es
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 333 | 1.35 | region | nein | `core` |
+| 333 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4400,7 +4400,7 @@ Ein Gegenstand kommt gleich aus der Hand eines Spielers oder einem Trichter in e
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 334 | 1.35 | region | ja | `core` |
+| 334 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4416,7 +4416,7 @@ Ein Werfer schert gleich einen Mob vor sich. Bei einem Abbruch bleiben Mob und S
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 335 | 1.35 | region | ja | `core` |
+| 335 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4432,7 +4432,7 @@ Eine Entität kommt gleich in ihre Welt. Ein Abbruch verhindert das, das Entfern
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 336 | 1.35 | region | ja | `core` |
+| 336 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4461,7 +4461,7 @@ Eine Entität hat ihre Welt verlassen: getötet, entfernt, despawnt, entladen od
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 337 | 1.35 | region | nein | `core` |
+| 337 | 1.37 | region | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -4478,7 +4478,7 @@ Ein Mob nimmt gleich ein Ziel ins Visier oder lässt von seinem bisherigen ab. B
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 338 | 1.35 | region | ja | `core` |
+| 338 | 1.37 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |

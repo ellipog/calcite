@@ -32,7 +32,7 @@ Klient wysłał zapytanie o stan serwera na potrzeby listy serwerów. Zmiana pó
 | `sample` | `list:str` | tak | Nazwy, które klient wyświetla po wskazaniu liczby graczy. Wysyłanych jest pierwszych 100, każda do 256 bajtów. |
 | `hide_players` | `bool` | tak | Czy pominąć liczby i nazwy, aby klienci pokazywali `???`. |
 | `icon` | `str` | tak | Ikona pokazywana zamiast ikony serwera, PNG o wymiarach 64 na 64 w base64. Pole jest pomijane, dopóki funkcja obsługi go nie poda. Pusta wartość oznacza brak ikony, a wartość, która nie jest w base64 lub przekracza 64 KiB, niczego nie zmienia. Opcjonalne. |
-| `contact` | `str` | tak | Jak skontaktować się z prowadzącym serwer, `status-contact-details` w `server.properties`. Pusta wartość oznacza brak, a dłuższa niż 1 KiB niczego nie zmienia. Dodano w Calcite 1.35. |
+| `contact` | `str` | tak | Jak skontaktować się z prowadzącym serwer, `status-contact-details` w `server.properties`. Pusta wartość oznacza brak, a dłuższa niż 1 KiB niczego nie zmienia. Dodano w Calcite 1.37. |
 
 ## pre_auth
 
@@ -74,7 +74,7 @@ Gracz dołączył do serwera i jest już w świecie. Dla graczy przeniesionych p
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `message` | `text` | tak | Wiadomość o dołączeniu. Pomiń pole, aby jej nie wysyłać. Opcjonalne. |
-| `to_player` | `bool` | tak | Nigdy nie jest wysyłane. Ustaw true, aby wiadomość otrzymał też dołączający gracz. Bez tego jej nie dostanie, tak jak w podstawowej wersji gry. Dodano w Calcite 1.35. Opcjonalne. |
+| `to_player` | `bool` | tak | Nigdy nie jest wysyłane. Ustaw true, aby wiadomość otrzymał też dołączający gracz. Bez tego jej nie dostanie, tak jak w podstawowej wersji gry. Dodano w Calcite 1.37. Opcjonalne. |
 
 ## player_quit
 
@@ -88,7 +88,7 @@ Gracz opuścił serwer.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `message` | `text` | tak | Wiadomość o opuszczeniu serwera. Pomiń pole, aby jej nie wysyłać. Opcjonalne. |
-| `kicked` | `bool` | nie | Czy odchodzi, ponieważ go wyrzucono. W innym przypadku pole jest pomijane. Dostępne od wersji 1.35. Opcjonalne. |
+| `kicked` | `bool` | nie | Czy odchodzi, ponieważ go wyrzucono. W innym przypadku pole jest pomijane. Dostępne od wersji 1.37. Opcjonalne. |
 
 ## player_kick
 
@@ -102,9 +102,9 @@ Gracz jest wyrzucany z serwera. Po anulowaniu pozostaje na serwerze.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `reason` | `text` | tak | Powód wyświetlany graczowi. |
-| `by_plugin` | `bool` | nie | Czy zażądała tego wtyczka za pomocą `player_kick`, a nie `/kick`. Dostępne od wersji 1.35. |
-| `leave_message` | `text` | tak | Wiadomość dla pozostałych graczy, gdy opuszcza serwer. Dopóki działa wtyczka zgodna z Paper, nazwy w tej wiadomości nie można kliknąć, tak jak tam. Jeśli pominiesz pole, nikt jej nie zobaczy. Dostępne od wersji 1.35. Opcjonalne. |
-| `cause` | `str` | nie | Powód: `command` dla `/kick`, `plugin`, `ban` dla `/ban`, `ip_ban` dla `/ban-ip`, `whitelist`, gdy gracza nie ma na wymuszanej białej liście, `idle` przy zbyt długiej bezczynności lub `flying`, gdy serwer wyrzuca kogoś, kto zbyt długo unosi się w powietrzu. Wszystkie poza dwoma pierwszymi występują tylko wtedy, gdy wczytana jest wtyczka z `whole_world`. Dostępne od wersji 1.35. Opcjonalne. |
+| `by_plugin` | `bool` | nie | Czy zażądała tego wtyczka za pomocą `player_kick`, a nie `/kick`. Dostępne od wersji 1.37. |
+| `leave_message` | `text` | tak | Wiadomość dla pozostałych graczy, gdy opuszcza serwer. Dopóki działa wtyczka zgodna z Paper, nazwy w tej wiadomości nie można kliknąć, tak jak tam. Jeśli pominiesz pole, nikt jej nie zobaczy. Dostępne od wersji 1.37. Opcjonalne. |
+| `cause` | `str` | nie | Powód: `command` dla `/kick`, `plugin`, `ban` dla `/ban`, `ip_ban` dla `/ban-ip`, `whitelist`, gdy gracza nie ma na wymuszanej białej liście, `idle` przy zbyt długiej bezczynności lub `flying`, gdy serwer wyrzuca kogoś, kto zbyt długo unosi się w powietrzu. Wszystkie poza dwoma pierwszymi występują tylko wtedy, gdy wczytana jest wtyczka z `whole_world`. Dostępne od wersji 1.37. Opcjonalne. |
 
 ## player_move_block
 
@@ -136,9 +136,9 @@ Gracz ma zostać teleportowany.
 | `to` | `vec3` | tak | Docelowa pozycja gracza. |
 | `to_world` | [`handle:world`](README.md#handles) | tak | Świat docelowy gracza. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nie | Przyczyna teleportacji gracza. |
-| `gateway` | `block_pos` | nie | Brama Endu w obecnym świecie gracza, która go przenosi. Wysyłane przez hosty od wersji 1.35. Opcjonalne. |
-| `yaw` | `f32` | tak | Kierunek, w którym będzie zwrócony, w stopniach. Z `facing` w `/tp` gracz obraca się dopiero na miejscu, więc jest to kierunek sprzed obrotu. Wysyłane przez hosty od wersji 1.35. Opcjonalne. |
-| `pitch` | `f32` | tak | Jak bardzo w górę lub w dół będzie patrzył, w stopniach. Wysyłane przez hosty od wersji 1.35. Opcjonalne. |
+| `gateway` | `block_pos` | nie | Brama Endu w obecnym świecie gracza, która go przenosi. Wysyłane przez hosty od wersji 1.37. Opcjonalne. |
+| `yaw` | `f32` | tak | Kierunek, w którym będzie zwrócony, w stopniach. Z `facing` w `/tp` gracz obraca się dopiero na miejscu, więc jest to kierunek sprzed obrotu. Wysyłane przez hosty od wersji 1.37. Opcjonalne. |
+| `pitch` | `f32` | tak | Jak bardzo w górę lub w dół będzie patrzył, w stopniach. Wysyłane przez hosty od wersji 1.37. Opcjonalne. |
 
 ## player_change_world
 
@@ -167,12 +167,12 @@ Gracz się odradza.
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `world` | [`handle:world`](README.md#handles) | tak | Świat, w którym gracz się odradza. |
 | `at` | `vec3` | tak | Miejsce odrodzenia gracza. |
-| `yaw` | `f32` | tak | Kierunek, w którym będzie zwrócony. Dostępne od wersji 1.35. |
-| `pitch` | `f32` | tak | Jak bardzo w górę lub w dół. Dostępne od wersji 1.35. |
-| `kind` | `str` | nie | Gdzie się odradza: `bed`, `anchor`, `forced` dla miejsca wyznaczonego przez polecenie lub wtyczkę albo `world`. Dostępne od wersji 1.35. |
-| `missing` | `bool` | nie | Czy brakuje jego łóżka lub kotwicy. Dostępne od wersji 1.35. |
-| `ends` | `bool` | nie | Czy gracz wraca z napisów końcowych Endu, a nie po śmierci. Dostępne od wersji 1.35. |
-| `asked` | `bool` | nie | Czy odrodzenie wywołała wtyczka, a nie klient. Dostępne od wersji 1.35. |
+| `yaw` | `f32` | tak | Kierunek, w którym będzie zwrócony. Dostępne od wersji 1.37. |
+| `pitch` | `f32` | tak | Jak bardzo w górę lub w dół. Dostępne od wersji 1.37. |
+| `kind` | `str` | nie | Gdzie się odradza: `bed`, `anchor`, `forced` dla miejsca wyznaczonego przez polecenie lub wtyczkę albo `world`. Dostępne od wersji 1.37. |
+| `missing` | `bool` | nie | Czy brakuje jego łóżka lub kotwicy. Dostępne od wersji 1.37. |
+| `ends` | `bool` | nie | Czy gracz wraca z napisów końcowych Endu, a nie po śmierci. Dostępne od wersji 1.37. |
+| `asked` | `bool` | nie | Czy odrodzenie wywołała wtyczka, a nie klient. Dostępne od wersji 1.37. |
 
 ## player_chat
 
@@ -218,7 +218,7 @@ Gracz użył przedmiotu na bloku lub kliknął blok pustą ręką.
 | `face` | [`enum:Face`](types.md#face) | nie | Kliknięta ściana bloku. |
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka użyta do wykonania akcji. |
 | `item` | `item` | nie | Przedmiot w tej ręce. Pole pomijane, gdy ręka jest pusta. Opcjonalne. |
-| `at` | `vec3` | nie | Kliknięte miejsce na bloku jako pozycja w świecie. Dostępne od wersji 1.35. |
+| `at` | `vec3` | nie | Kliknięte miejsce na bloku jako pozycja w świecie. Dostępne od wersji 1.37. |
 
 ## player_interact_entity
 
@@ -233,7 +233,7 @@ Gracz użył przedmiotu na bycie lub kliknął byt pustą ręką.
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka użyta do wykonania akcji. |
-| `at` | `vec3` | nie | Kliknięte miejsce na bycie, licząc od jego stóp. Dostępne od wersji 1.35. |
+| `at` | `vec3` | nie | Kliknięte miejsce na bycie, licząc od jego stóp. Dostępne od wersji 1.37. |
 
 ## block_break
 
@@ -266,8 +266,8 @@ Gracz stawia blok. Zdarzenie występuje, zanim serwer zapisze blok lub użyje pr
 | `pos` | `block_pos` | nie | Miejsce postawienia bloku. |
 | `state` | `u32` | tak | ID stanu bloku nadane w czasie działania serwera. |
 | `against` | `block_pos` | nie | Blok, do którego dostawiono nowy blok. |
-| `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka trzymająca blok. Dostępne od wersji 1.35. |
-| `data` | `nbt` | tak | Co będzie zawierał byt blokowy, zgodnie z danymi przedmiotu i w takiej postaci, w jakiej pokazałoby to `block_entity_nbt_read`. Pole nie występuje dla bloku bez bytu blokowego. Dane ustawione przez funkcję obsługi zostaną mu nadane po postawieniu bloku. Pól `id`, `x`, `y` i `z` nie można zmienić. Dostępne od wersji 1.35. Opcjonalne. |
+| `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka trzymająca blok. Dostępne od wersji 1.37. |
+| `data` | `nbt` | tak | Co będzie zawierał byt blokowy, zgodnie z danymi przedmiotu i w takiej postaci, w jakiej pokazałoby to `block_entity_nbt_read`. Pole nie występuje dla bloku bez bytu blokowego. Dane ustawione przez funkcję obsługi zostaną mu nadane po postawieniu bloku. Pól `id`, `x`, `y` i `z` nie można zmienić. Dostępne od wersji 1.37. Opcjonalne. |
 
 ## item_drop
 
@@ -428,14 +428,14 @@ Gracz lub mob ma otrzymać obrażenia. Anulowanie cofa skutki trafienia, jakby d
 | `amount` | `f32` | tak | Obrażenia przed uwzględnieniem tarczy i zbroi. W okresie ochrony po trafieniu liczy się tylko nadwyżka względem poprzedniego trafienia. Wartość musi być skończona i wynosić co najmniej 0. |
 | `knockback` | `f64` | tak | Siła odrzutu towarzyszącego obrażeniom. Wartość musi być skończona i wynosić co najmniej 0. |
 | `gone` | `nbt` | nie | Byty wymienione w zdarzeniu, których już nie ma, na przykład śnieżka, która trafiła w cel, lub TNT, które wybuchło. Lista złożonych tagów z uchwytami `entity` i `world` oraz z `body`, czyli zapisanymi danymi bytu z `id` i `UUID`. Wysyłane przez hosty od wersji 1.21. Opcjonalne. |
-| `guards` | `nbt` | nie | Ochrona bytu. Każda wartość to double i jest pomijana, jeśli nic nie daje. Od `amount` pozostaje odjąć kolejno: `shield`, czyli część przejmowaną przez uniesioną tarczę, `armor` i `toughness` w punktach, `resistance` i `enchantments`, czyli części przejmowane przez każde z nich, oraz `absorption` w punktach. W `amount` uwzględniono już: `last`, czyli to, co pokrywa poprzednie trafienie, `cold`, czyli o ile bardziej szkodzi zimno, i `hat`, czyli część przejmowaną przez hełm. Dodano w Calcite 1.35. Opcjonalne. |
-| `final` | `f32` | tak | Nigdy nie jest wysyłane. Ustaw je, aby odjąć dokładnie tyle zdrowia, niezależnie od ochrony. Absorpcja nadal przejmuje najpierw swoją część. Wartość skończona, co najmniej 0. Dodano w Calcite 1.35. Opcjonalne. |
-| `critical` | `bool` | nie | Czy jest to trafienie krytyczne gracza. Dodano w Calcite 1.35. Opcjonalne. |
+| `guards` | `nbt` | nie | Ochrona bytu. Każda wartość to double i jest pomijana, jeśli nic nie daje. Od `amount` pozostaje odjąć kolejno: `shield`, czyli część przejmowaną przez uniesioną tarczę, `armor` i `toughness` w punktach, `resistance` i `enchantments`, czyli części przejmowane przez każde z nich, oraz `absorption` w punktach. W `amount` uwzględniono już: `last`, czyli to, co pokrywa poprzednie trafienie, `cold`, czyli o ile bardziej szkodzi zimno, i `hat`, czyli część przejmowaną przez hełm. Dodano w Calcite 1.37. Opcjonalne. |
+| `final` | `f32` | tak | Nigdy nie jest wysyłane. Ustaw je, aby odjąć dokładnie tyle zdrowia, niezależnie od ochrony. Absorpcja nadal przejmuje najpierw swoją część. Wartość skończona, co najmniej 0. Dodano w Calcite 1.37. Opcjonalne. |
+| `critical` | `bool` | nie | Czy jest to trafienie krytyczne gracza. Dodano w Calcite 1.37. Opcjonalne. |
 | `direct` | [`handle:entity`](README.md#handles) | nie | Co trafiło byt, jeśli nie jest to `attacker`, np. strzała. Wysyłane przez hosty od wersji 1.21. Opcjonalne. |
 
 ## entity_death
 
-Mob ginie. Po anulowaniu zostaje przy życiu z liczbą punktów zdrowia `revive` i nic z niego nie wypada (dodano w Calcite 1.35). Zabójstwo jest już wtedy zaliczone, a najeźdźca opuścił swój najazd.
+Mob ginie. Po anulowaniu zostaje przy życiu z liczbą punktów zdrowia `revive` i nic z niego nie wypada (dodano w Calcite 1.37). Zabójstwo jest już wtedy zaliczone, a najeźdźca opuścił swój najazd.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
@@ -451,11 +451,11 @@ Mob ginie. Po anulowaniu zostaje przy życiu z liczbą punktów zdrowia `revive`
 | `source` | [`handle:registry_entry`](README.md#handles) | nie | Typ obrażeń, od których zginęła ofiara, o ile jest znany. Opcjonalne. |
 | `attacker` | [`handle:player`](README.md#handles) | nie | Połączony gracz, który spowodował śmiertelne obrażenia, o ile jest znany. Zabójstwo może zostać przypisane komuś innemu. Opcjonalne. |
 | `direct` | `bool` | nie | Czy byt odpowiedzialny za obrażenia zadał je bezpośrednio, o ile oba byty są znane. Opcjonalne. |
-| `revive` | `f32` | tak | Zdrowie, które zostaje mu po anulowaniu śmierci, większe od 0 i nie większe niż jego maksimum. Jeśli pominiesz pole, będzie to maksimum. Dodano w Calcite 1.35. Opcjonalne. |
-| `sound` | `str` | tak | ID dźwięku śmierci, np. `minecraft:entity.zombie.death`. Jeśli pominiesz pole, nic nie będzie słychać. Dodano w Calcite 1.35. Opcjonalne. |
-| `sound_category` | `str` | tak | Kategoria tego dźwięku o nazwie takiej jak w `/playsound`, np. `hostile`. Dodano w Calcite 1.35. Opcjonalne. |
-| `sound_volume` | `f32` | tak | Głośność dźwięku, 1 to wartość normalna. Dodano w Calcite 1.35. Opcjonalne. |
-| `sound_pitch` | `f32` | tak | Wysokość dźwięku, 1 to wartość normalna. Dodano w Calcite 1.35. Opcjonalne. |
+| `revive` | `f32` | tak | Zdrowie, które zostaje mu po anulowaniu śmierci, większe od 0 i nie większe niż jego maksimum. Jeśli pominiesz pole, będzie to maksimum. Dodano w Calcite 1.37. Opcjonalne. |
+| `sound` | `str` | tak | ID dźwięku śmierci, np. `minecraft:entity.zombie.death`. Jeśli pominiesz pole, nic nie będzie słychać. Dodano w Calcite 1.37. Opcjonalne. |
+| `sound_category` | `str` | tak | Kategoria tego dźwięku o nazwie takiej jak w `/playsound`, np. `hostile`. Dodano w Calcite 1.37. Opcjonalne. |
+| `sound_volume` | `f32` | tak | Głośność dźwięku, 1 to wartość normalna. Dodano w Calcite 1.37. Opcjonalne. |
+| `sound_pitch` | `f32` | tak | Wysokość dźwięku, 1 to wartość normalna. Dodano w Calcite 1.37. Opcjonalne. |
 
 ## entity_heal
 
@@ -509,7 +509,7 @@ Pocisk ma trafić byt lub blok. Po anulowaniu trafienia w byt pocisk leci dalej,
 | `projectile` | [`handle:entity`](README.md#handles) | nie | Pocisk. |
 | `entity` | [`handle:entity`](README.md#handles) | nie | Trafiony byt, o ile taki był. Opcjonalne. |
 | `pos` | `block_pos` | nie | Trafiony blok, o ile taki był. Opcjonalne. |
-| `face` | [`enum:Face`](types.md#face) | nie | Ściana tego bloku. Dodano w Calcite 1.35. Opcjonalne. |
+| `face` | [`enum:Face`](types.md#face) | nie | Ściana tego bloku. Dodano w Calcite 1.37. Opcjonalne. |
 
 ## explosion
 
@@ -684,8 +684,8 @@ Zakończyła się faza przetwarzania świata w bieżącym ticku. Zdarzenie wyst�
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
 | `tick` | `i64` | nie | Czas gry. |
-| `took` | `i64` | nie | Dotychczasowy czas trwania ticka w nanosekundach. Dodano w Calcite 1.35. |
-| `left` | `i64` | nie | Czas do następnego ticka w nanosekundach, ujemny, jeśli jest opóźniony. Dodano w Calcite 1.35. |
+| `took` | `i64` | nie | Dotychczasowy czas trwania ticka w nanosekundach. Dodano w Calcite 1.37. |
+| `left` | `i64` | nie | Czas do następnego ticka w nanosekundach, ujemny, jeśli jest opóźniony. Dodano w Calcite 1.37. |
 
 ## datapack_reload
 
@@ -825,9 +825,9 @@ Gracz poprosił o podpowiedzi do polecenia. Host wysyła pierwsze 1000 podpowied
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `command` | `str` | nie | Tekst wpisany przez gracza bez początkowego ukośnika. |
 | `suggestions` | `list:str` | tak | Podpowiedzi, z których każda zastępuje ten sam fragment polecenia. |
-| `from` | `i32` | tak | Gdzie w `command` zaczyna się ten zakres, w jednostkach UTF-16. Jest ograniczany do długości polecenia. Dodano w Calcite 1.35. |
-| `length` | `i32` | tak | Długość tego zakresu w jednostkach UTF-16. Dodano w Calcite 1.35. |
-| `tooltips` | `list:nbt` | tak | Co klient pokazuje po wskazaniu podpowiedzi: lista złożonych tagów, każdy z podpowiedzią jako `text` i komponentem tekstowym jako `tooltip`. Nie ma w niej podpowiedzi bez opisu. Dodano w Calcite 1.35. |
+| `from` | `i32` | tak | Gdzie w `command` zaczyna się ten zakres, w jednostkach UTF-16. Jest ograniczany do długości polecenia. Dodano w Calcite 1.37. |
+| `length` | `i32` | tak | Długość tego zakresu w jednostkach UTF-16. Dodano w Calcite 1.37. |
+| `tooltips` | `list:nbt` | tak | Co klient pokazuje po wskazaniu podpowiedzi: lista złożonych tagów, każdy z podpowiedzią jako `text` i komponentem tekstowym jako `tooltip`. Nie ma w niej podpowiedzi bez opisu. Dodano w Calcite 1.37. |
 
 ## virtual_interact
 
@@ -848,7 +848,7 @@ Gracz zaatakował wirtualny byt wyświetlony przez wtyczkę lub wszedł z nim w 
 
 ## player_death
 
-Gracz ginie. Nikt jeszcze o tym nie wie i nic nie wypadło. Po anulowaniu zostaje przy życiu z liczbą punktów zdrowia `revive` i nic więcej się nie dzieje (dodano w Calcite 1.35). Przy włączonej regule `keepInventory` lub w trybie widza pole `drops` jest puste, a `xp` ma wartość 0. Pole `drops` nie obejmuje przedmiotów z Klątwą znikania ani osobnych tabel łupów.
+Gracz ginie. Nikt jeszcze o tym nie wie i nic nie wypadło. Po anulowaniu zostaje przy życiu z liczbą punktów zdrowia `revive` i nic więcej się nie dzieje (dodano w Calcite 1.37). Przy włączonej regule `keepInventory` lub w trybie widza pole `drops` jest puste, a `xp` ma wartość 0. Pole `drops` nie obejmuje przedmiotów z Klątwą znikania ani osobnych tabel łupów.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
@@ -865,20 +865,20 @@ Gracz ginie. Nikt jeszcze o tym nie wie i nic nie wypadło. Po anulowaniu zostaj
 | `direct` | `bool` | nie | Czy byt odpowiedzialny za obrażenia zadał je bezpośrednio, o ile oba byty są znane. Opcjonalne. |
 | `killer` | [`handle:player`](README.md#handles) | nie | Połączony gracz, któremu przypisano zabójstwo, jeśli taki jest. Opcjonalne. |
 | `weapon` | `item` | nie | Migawka broni gracza, któremu przypisano zabójstwo, z chwili śmierci ofiary. Opcjonalne. |
-| `message` | `text` | tak | Wiadomość dla wszystkich, pokazywana też na ekranie śmierci. Jeśli pominiesz pole, nikt jej nie zobaczy, a ekran nie poda przyczyny. Dodano w Calcite 1.35. Opcjonalne. |
-| `screen_message` | `text` | tak | Co ekran śmierci pokazuje zamiast `message`. Dodano w Calcite 1.35. Opcjonalne. |
-| `show_messages` | `bool` | tak | Czy w ogóle pokazywać `message`. Zgodnie z `showDeathMessages`, chyba że zmieni to funkcja obsługi. Dodano w Calcite 1.35. Opcjonalne. |
-| `keep_inventory` | `bool` | tak | Czy zachowuje to, co ma przy sobie. Zgodnie z `keepInventory`, chyba że zmieni to funkcja obsługi. Zawartość `drops` wypada tak czy inaczej. Dodano w Calcite 1.35. Opcjonalne. |
-| `keep_level` | `bool` | tak | Czy zachowuje doświadczenie. Zgodnie z `keepInventory`, chyba że zmieni to funkcja obsługi. Zawartość `xp` wypada tak czy inaczej. Dodano w Calcite 1.35. Opcjonalne. |
-| `keep_items` | `list:item` | tak | Przedmioty, które mu zostają, gdy traci resztę. Usuń je z `drops`, bo inaczej będą podwójne. Dodano w Calcite 1.35. Opcjonalne. |
-| `respawn_xp` | `i32` | tak | Punkty doświadczenia otrzymywane przy odrodzeniu, chyba że ustawiono `keep_level`. Dodano w Calcite 1.35. Opcjonalne. |
-| `respawn_level` | `i32` | tak | Poziom po odrodzeniu, przed dodaniem `respawn_xp`, chyba że ustawiono `keep_level`. Dodano w Calcite 1.35. Opcjonalne. |
-| `respawn_total_xp` | `i32` | tak | Łączne doświadczenie po odrodzeniu, przed dodaniem `respawn_xp`, chyba że ustawiono `keep_level`. Dodano w Calcite 1.35. Opcjonalne. |
-| `revive` | `f32` | tak | Zdrowie, które zostaje graczowi po anulowaniu śmierci, większe od 0 i nie większe niż jego maksimum. Jeśli pominiesz pole, będzie to maksimum. Dodano w Calcite 1.35. Opcjonalne. |
-| `sound` | `str` | tak | ID dźwięku, który inni słyszą przy śmierci, np. `minecraft:entity.player.death`. Jeśli pominiesz pole, nic nie będzie słychać. Dodano w Calcite 1.35. Opcjonalne. |
-| `sound_category` | `str` | tak | Kategoria tego dźwięku o nazwie takiej jak w `/playsound`, np. `player`. Dodano w Calcite 1.35. Opcjonalne. |
-| `sound_volume` | `f32` | tak | Głośność dźwięku, 1 to wartość normalna. Dodano w Calcite 1.35. Opcjonalne. |
-| `sound_pitch` | `f32` | tak | Wysokość dźwięku, 1 to wartość normalna. Dodano w Calcite 1.35. Opcjonalne. |
+| `message` | `text` | tak | Wiadomość dla wszystkich, pokazywana też na ekranie śmierci. Jeśli pominiesz pole, nikt jej nie zobaczy, a ekran nie poda przyczyny. Dodano w Calcite 1.37. Opcjonalne. |
+| `screen_message` | `text` | tak | Co ekran śmierci pokazuje zamiast `message`. Dodano w Calcite 1.37. Opcjonalne. |
+| `show_messages` | `bool` | tak | Czy w ogóle pokazywać `message`. Zgodnie z `showDeathMessages`, chyba że zmieni to funkcja obsługi. Dodano w Calcite 1.37. Opcjonalne. |
+| `keep_inventory` | `bool` | tak | Czy zachowuje to, co ma przy sobie. Zgodnie z `keepInventory`, chyba że zmieni to funkcja obsługi. Zawartość `drops` wypada tak czy inaczej. Dodano w Calcite 1.37. Opcjonalne. |
+| `keep_level` | `bool` | tak | Czy zachowuje doświadczenie. Zgodnie z `keepInventory`, chyba że zmieni to funkcja obsługi. Zawartość `xp` wypada tak czy inaczej. Dodano w Calcite 1.37. Opcjonalne. |
+| `keep_items` | `list:item` | tak | Przedmioty, które mu zostają, gdy traci resztę. Usuń je z `drops`, bo inaczej będą podwójne. Dodano w Calcite 1.37. Opcjonalne. |
+| `respawn_xp` | `i32` | tak | Punkty doświadczenia otrzymywane przy odrodzeniu, chyba że ustawiono `keep_level`. Dodano w Calcite 1.37. Opcjonalne. |
+| `respawn_level` | `i32` | tak | Poziom po odrodzeniu, przed dodaniem `respawn_xp`, chyba że ustawiono `keep_level`. Dodano w Calcite 1.37. Opcjonalne. |
+| `respawn_total_xp` | `i32` | tak | Łączne doświadczenie po odrodzeniu, przed dodaniem `respawn_xp`, chyba że ustawiono `keep_level`. Dodano w Calcite 1.37. Opcjonalne. |
+| `revive` | `f32` | tak | Zdrowie, które zostaje graczowi po anulowaniu śmierci, większe od 0 i nie większe niż jego maksimum. Jeśli pominiesz pole, będzie to maksimum. Dodano w Calcite 1.37. Opcjonalne. |
+| `sound` | `str` | tak | ID dźwięku, który inni słyszą przy śmierci, np. `minecraft:entity.player.death`. Jeśli pominiesz pole, nic nie będzie słychać. Dodano w Calcite 1.37. Opcjonalne. |
+| `sound_category` | `str` | tak | Kategoria tego dźwięku o nazwie takiej jak w `/playsound`, np. `player`. Dodano w Calcite 1.37. Opcjonalne. |
+| `sound_volume` | `f32` | tak | Głośność dźwięku, 1 to wartość normalna. Dodano w Calcite 1.37. Opcjonalne. |
+| `sound_pitch` | `f32` | tak | Wysokość dźwięku, 1 to wartość normalna. Dodano w Calcite 1.37. Opcjonalne. |
 
 ## player_swing
 
@@ -894,9 +894,9 @@ Klient zgłosił zamach ręką. Zdarzenie występuje przed obsługą zamachu prz
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka główna. |
 | `item` | `item` | nie | Stos w ręce głównej. Pole pomijane, gdy ręka jest pusta. Opcjonalne. |
 | `sneaking` | `bool` | nie | Czy według serwera gracz się skrada. |
-| `block` | `block_pos` | nie | Blok, na który gracz patrzy, jeśli jest w zasięgu i nie zasłania go byt. Dostępne od wersji 1.35. Opcjonalne. |
-| `face` | [`enum:Face`](types.md#face) | nie | Ściana, na którą gracz patrzy. Dostępne od wersji 1.35. Opcjonalne. |
-| `entity` | [`handle:entity`](README.md#handles) | nie | Byt, na który gracz patrzy, jeśli jest w zasięgu i nie zasłania go blok. Dostępne od wersji 1.35. Opcjonalne. |
+| `block` | `block_pos` | nie | Blok, na który gracz patrzy, jeśli jest w zasięgu i nie zasłania go byt. Dostępne od wersji 1.37. Opcjonalne. |
+| `face` | [`enum:Face`](types.md#face) | nie | Ściana, na którą gracz patrzy. Dostępne od wersji 1.37. Opcjonalne. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Byt, na który gracz patrzy, jeśli jest w zasięgu i nie zasłania go blok. Dostępne od wersji 1.37. Opcjonalne. |
 
 ## player_slot_change
 
@@ -1127,9 +1127,9 @@ Zdarzenie występuje przed użyciem trzymanego stosu przez gracza, gdy użycie n
 | `sneaking` | `bool` | nie | Czy według serwera gracz się skrada. |
 | `handled` | `bool` | tak | Ustaw true, aby zastąpić zwykłe użycie. Serwer zachowa przedmiot i zastosuje tylko wskazany czas odnowienia. |
 | `cooldown_ticks` | `i32` | tak | Wartość od 1 do 72000 ustawia czas odnowienia w tickach dla domyślnej grupy stosu, niezależnie od tego, czy wtyczka obsłużyła użycie. Odliczanie zaczyna się w chwili użycia i zastępuje własny czas odnowienia przedmiotu. Wartość 0 nie uruchamia odliczania, a przy zwykłym użyciu przedmiot zachowuje własny czas odnowienia. |
-| `block` | `block_pos` | nie | Blok w zasięgu, na który gracz patrzy, także za bytem. Dostępne od wersji 1.35. Opcjonalne. |
-| `face` | [`enum:Face`](types.md#face) | nie | Ściana, na którą gracz patrzy. Dostępne od wersji 1.35. Opcjonalne. |
-| `at` | `vec3` | nie | Miejsce na bloku, na które gracz patrzy, jako pozycja w świecie. Dostępne od wersji 1.35. Opcjonalne. |
+| `block` | `block_pos` | nie | Blok w zasięgu, na który gracz patrzy, także za bytem. Dostępne od wersji 1.37. Opcjonalne. |
+| `face` | [`enum:Face`](types.md#face) | nie | Ściana, na którą gracz patrzy. Dostępne od wersji 1.37. Opcjonalne. |
+| `at` | `vec3` | nie | Miejsce na bloku, na które gracz patrzy, jako pozycja w świecie. Dostępne od wersji 1.37. Opcjonalne. |
 
 ## player_crafted
 
@@ -1268,7 +1268,7 @@ Gracz ma własną ręką uderzyć byt w swoim zasięgu. Może to być mob, inny 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `entity` | [`handle:entity`](README.md#handles) | nie | Atakowany byt, którym może być też gracz. |
-| `aimed` | `bool` | nie | Czy jest to samo trafienie, a nie zamach, który przy okazji dosięga bytu. Pchnięcie włócznią liczy się osobno dla każdego trafionego bytu, tuż przed zadaniem mu obrażeń. Dodano w Calcite 1.35. Opcjonalne. |
+| `aimed` | `bool` | nie | Czy jest to samo trafienie, a nie zamach, który przy okazji dosięga bytu. Pchnięcie włócznią liczy się osobno dla każdego trafionego bytu, tuż przed zadaniem mu obrażeń. Dodano w Calcite 1.37. Opcjonalne. |
 
 ## player_boxes_changed
 
@@ -1342,7 +1342,7 @@ Reguła gry ma nową wartość. Host przekazuje zdarzenie na następnej barierze
 | `cause` | [`enum:StateCause`](types.md#statecause) | nie | Przyczyna zmiany. Jeśli zmian było kilka, podawana jest przyczyna ostatniej. |
 | `before` | `str` | nie | Poprzednia wartość, czyli `true`, `false` lub liczba całkowita. |
 | `after` | `str` | nie | Bieżąca wartość. |
-| `world` | [`handle:world`](README.md#handles) | nie | Świat, do którego należy ta reguła, utworzony przez wtyczkę. Pole pomijane dla reguły serwera, wspólnej dla pozostałych światów. Wysyłane przez hosty od wersji 1.35. Opcjonalne. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, do którego należy ta reguła, utworzony przez wtyczkę. Pole pomijane dla reguły serwera, wspólnej dla pozostałych światów. Wysyłane przez hosty od wersji 1.37. Opcjonalne. |
 
 ## player_advancement_awarded
 
@@ -1396,7 +1396,7 @@ Wybuch zranił i odepchnął wszystko w swoim zasięgu, a teraz ma zniszczyć bl
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 85 | 1.35 | region | tak | `core` |
+| 85 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1418,7 +1418,7 @@ Byt, który nie jest graczem, ma zmienić blok: enderman zabiera lub stawia blok
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 86 | 1.35 | region | tak | `core` |
+| 86 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1434,7 +1434,7 @@ Gracz lub mob ma strzelić z łuku lub kuszy. Zdarzenie występuje przed `entity
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 87 | 1.35 | region | tak | `core` |
+| 87 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1452,7 +1452,7 @@ Gracz ma zacząć lub przestać się skradać, biec, latać, szybować lub pływ
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 88 | 1.35 | region | tak | `core` |
+| 88 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1466,7 +1466,7 @@ Najedzenie gracza ma się zmienić, ponieważ je, głodnieje lub ma efekt nasyce
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 89 | 1.35 | region | tak | `core` |
+| 89 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1482,7 +1482,7 @@ Podpalono moba, gracza, upuszczony przedmiot lub kulę doświadczenia, zanim zac
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 90 | 1.35 | region | tak | `core` |
+| 90 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1498,7 +1498,7 @@ Gracz zarzuca wędkę lub ją zwija. Anulowanie zarzucenia sprawia, że haczyk n
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 91 | 1.35 | region | tak | `core` |
+| 91 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1515,7 +1515,7 @@ Gracz ma ostrzyc moba. Po anulowaniu mob i nożyce pozostają bez zmian.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 92 | 1.35 | region | tak | `core` |
+| 92 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1531,7 +1531,7 @@ Gracz ma się położyć do łóżka, próbował położyć się do nieodpowiedn
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 93 | 1.35 | region | tak | `core` |
+| 93 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1550,7 +1550,7 @@ Wtyczka ukryła gracza lub byt przed graczem albo znów mu go pokazuje. Zdarzeni
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 94 | 1.35 | region | nie | `core` |
+| 94 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1564,7 +1564,7 @@ Byt, który nie jest graczem, ma uruchomić blok, ponieważ na nim stoi, jest w 
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 95 | 1.35 | region | tak | `core` |
+| 95 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1579,7 +1579,7 @@ Byt lub gracz wsiada na inny byt albo z niego zsiada. Anulowanie temu zapobiega,
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 96 | 1.35 | region | tak | `core` |
+| 96 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1594,7 +1594,7 @@ Byt lub gracz wsiada na inny byt albo z niego zsiada. Anulowanie temu zapobiega,
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 97 | 1.35 | region | tak | `core` |
+| 97 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1612,7 +1612,7 @@ Obraz, ramka, węzeł smyczy lub poduszka ma się zniszczyć albo przedmiot ma z
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 98 | 1.35 | region | tak | `core` |
+| 98 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1630,7 +1630,7 @@ Zapas powietrza gracza lub moba ma się zmienić: pod wodą maleje, poza nią ro
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 99 | 1.35 | region | tak | `core` |
+| 99 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1644,7 +1644,7 @@ Smycz bytu ma zostać do czegoś przywiązana albo się odczepia. Jeśli robi to
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 100 | 1.35 | region | tak | `core` |
+| 100 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1660,7 +1660,7 @@ Gracz oswoił moba. Po anulowaniu mob pozostaje dziki, jakby oswajanie się nie 
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 101 | 1.35 | region | tak | `core` |
+| 101 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1673,7 +1673,7 @@ Piorun ma naładować creepera. Po anulowaniu creeper pozostaje bez zmian, ale i
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 102 | 1.35 | region | tak | `core` |
+| 102 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1686,7 +1686,7 @@ Trafienie lub wybuch ma odepchnąć moba lub gracza. Po anulowaniu jego ruch poz
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 103 | 1.35 | region | tak | `core` |
+| 103 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1705,7 +1705,7 @@ Klient w fazie gry wysłał niestandardowe dane kanałem otwartym przez wtyczki 
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 104 | 1.35 | region | nie | `core` |
+| 104 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1719,7 +1719,7 @@ Klient w fazie gry zgłosił kanały niestandardowych danych, których wcześnie
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 105 | 1.35 | region | nie | `core` |
+| 105 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1733,7 +1733,7 @@ Gracz, konsola, RCON, blok poleceń lub wagonik z blokiem poleceń wydał niezna
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 106 | 1.35 | region, global | nie | `core` |
+| 106 | 1.37 | region, global | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1752,7 +1752,7 @@ Klient gracza ma otrzymać polecenia, które wyświetla i uzupełnia. Nazwa usun
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 107 | 1.35 | region | nie | `core` |
+| 107 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1766,7 +1766,7 @@ Gracz będący w grze zmienił opcje swojego klienta.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 108 | 1.35 | region | nie | `core` |
+| 108 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1780,7 +1780,7 @@ Gracz ma napełnić wiadro z bloku albo je opróżnić.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 109 | 1.35 | region | tak | `core` |
+| 109 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1800,7 +1800,7 @@ Gracz kliknął blok, aby zacząć go kopać. Zdarzenie występuje raz na klikni
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 110 | 1.35 | region | tak | `core` |
+| 110 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1816,7 +1816,7 @@ Gracz przestał kopać blok w swoim zasięgu, zanim go zniszczył, także taki, 
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 111 | 1.35 | region | nie | `core` |
+| 111 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1830,7 +1830,7 @@ Gracz przestał używać przedmiotu, np. łuku lub tarczy, zanim przedmiot zadzi
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 112 | 1.35 | region | nie | `core` |
+| 112 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1845,7 +1845,7 @@ Krok gracza ma nacisnąć płytę naciskową, stratować pole uprawne lub rozbi�
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 113 | 1.35 | region | tak | `core` |
+| 113 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1858,7 +1858,7 @@ Restart na gorąco ma zapisać świat i przekazać graczy nowemu procesowi. `on_
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 114 | 1.35 | global | nie | `core` |
+| 114 | 1.37 | global | nie | `core` |
 
 ## item_despawn
 
@@ -1866,7 +1866,7 @@ Przedmiot leży od pięciu minut i ma zniknąć. Po anulowaniu zostaje na kolejn
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 115 | 1.35 | region | tak | `core` |
+| 115 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1879,7 +1879,7 @@ Rzucona mikstura się rozbiła, ale jeszcze na nikogo nie zadziałała. Po anulo
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 116 | 1.35 | region | tak | `core` |
+| 116 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1904,7 +1904,7 @@ Dwa zwierzęta lub dwoje osadników ma mieć potomstwo. Anulowanie zapobiega nar
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 117 | 1.35 | region | tak | `core` |
+| 117 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1920,7 +1920,7 @@ Gracz ma zginąć, o ile nie ocali go totem nieśmiertelności. Zdarzenie wystę
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 118 | 1.35 | region | nie | `core` |
+| 118 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1934,7 +1934,7 @@ Szlam, kostka magmy lub siarkowa kostka zginęła i ma się podzielić na mniejs
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 119 | 1.35 | region | tak | `core` |
+| 119 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1948,7 +1948,7 @@ Gracz ma dać coś stojakowi na zbroję, zabrać coś z niego lub jedno i drugie
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 120 | 1.35 | region | tak | `core` |
+| 120 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1965,7 +1965,7 @@ Gracz ma dać coś stojakowi na zbroję, zabrać coś z niego lub jedno i drugie
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 121 | 1.35 | region | nie | `core` |
+| 121 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1984,7 +1984,7 @@ Gracz puścił przycisk po przeciągnięciu stosu po slotach menu, a przedmioty 
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 122 | 1.35 | region | tak | `core` |
+| 122 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2001,7 +2001,7 @@ Gracz w trybie kreatywnym umieszcza stos w ekwipunku lub wyrzuca go z menu trybu
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 123 | 1.35 | region | tak | `core` |
+| 123 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2015,7 +2015,7 @@ Gracz zamknął własny ekwipunek, a przedmioty z siatki wytwarzania jeszcze do 
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 124 | 1.35 | region | nie | `core` |
+| 124 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2027,7 +2027,7 @@ Gracz zamienia trzymany przedmiot z tym w drugiej ręce.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 125 | 1.35 | region | tak | `core` |
+| 125 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2041,7 +2041,7 @@ Przedmiot używany lub noszony przez gracza ma stracić wytrzymałość.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 126 | 1.35 | region | tak | `core` |
+| 126 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2057,7 +2057,7 @@ Przedmiot używany lub noszony przez gracza jest zużyty i ma się zniszczyć.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 127 | 1.35 | region | nie | `core` |
+| 127 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2071,7 +2071,7 @@ Doświadczenie ma naprawić przedmiot trzymany lub noszony przez gracza. Po anul
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 128 | 1.35 | region | tak | `core` |
+| 128 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2088,7 +2088,7 @@ Zmieniła się zawartość siatki wytwarzania, kowadła, stołu kowalskiego, kam
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 129 | 1.35 | region | nie | `core` |
+| 129 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2104,7 +2104,7 @@ Lej, wagonik z lejem, podajnik lub wytwarzacz ma przenieść przedmiot z jednego
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 130 | 1.35 | region | tak | `core` |
+| 130 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2120,7 +2120,7 @@ Lej lub wagonik z lejem ma wciągnąć przedmiot leżący na nim lub nad nim. Po
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 131 | 1.35 | region | tak | `core` |
+| 131 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2136,7 +2136,7 @@ Piec, piec hutniczy lub wędzarka ma spalić paliwo. Po anulowaniu paliwo zostaj
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 132 | 1.35 | region | tak | `core` |
+| 132 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2152,7 +2152,7 @@ Piec, piec hutniczy lub wędzarka zaczyna przetapiać przedmiot.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 133 | 1.35 | region | nie | `core` |
+| 133 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2168,7 +2168,7 @@ Piec, piec hutniczy lub wędzarka zakończyły przetapianie przedmiotu. Po anulo
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 134 | 1.35 | region | tak | `core` |
+| 134 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2184,7 +2184,7 @@ Gracz wyjął gotowy produkt z pieca i otrzymuje za to doświadczenie. Zdarzenie
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 135 | 1.35 | region | nie | `core` |
+| 135 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2202,7 +2202,7 @@ Statyw alchemiczny ma pobrać paliwo. Po anulowaniu paliwo zostaje, a statyw zap
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 136 | 1.35 | region | tak | `core` |
+| 136 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2218,7 +2218,7 @@ Stół do zaklinania ma pokazać graczowi, co można zrobić z przedmiotem. Po a
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 137 | 1.35 | region | tak | `core` |
+| 137 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2234,7 +2234,7 @@ Gracz zaklina przedmiot przy stole do zaklinania. Po anulowaniu przedmiot, pozio
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 138 | 1.35 | region | tak | `core` |
+| 138 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2253,7 +2253,7 @@ Gracz wybiera ofertę w menu handlarza, co przenosi do niego zapłatę z ekwipun
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 139 | 1.35 | region | tak | `core` |
+| 139 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2267,7 +2267,7 @@ Byt pojawił się w swoim świecie: utworzony, wczytany z chunkiem lub przybyły
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 140 | 1.35 | region | nie | `core` |
+| 140 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2280,7 +2280,7 @@ Osadnik lub wędrowny handlarz ma otrzymać kolejną ofertę. Po anulowaniu ofer
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 141 | 1.35 | region | tak | `core` |
+| 141 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2293,7 +2293,7 @@ Butelka z zaklęciem się rozbiła i ma oddać doświadczenie.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 142 | 1.35 | region | nie | `core` |
+| 142 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2311,7 +2311,7 @@ Leżący przedmiot ma się połączyć z innym tego samego rodzaju. Po anulowani
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 143 | 1.35 | region | tak | `core` |
+| 143 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2324,7 +2324,7 @@ Chmura efektów, na przykład z trwałej mikstury, ma nadać efekty tym, którzy
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 144 | 1.35 | region | tak | `core` |
+| 144 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2337,7 +2337,7 @@ Byt, który nie jest graczem, ma natychmiast znaleźć się gdzie indziej: przez
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 145 | 1.35 | region | tak | `core` |
+| 145 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2353,7 +2353,7 @@ Gracz lub inny byt znajduje się w portalu. Zdarzenie występuje wtedy pod konie
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 146 | 1.35 | region | tak | `core` |
+| 146 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2368,7 +2368,7 @@ Gracz ma podnieść strzałę lub trójząb. Po anulowaniu pozostają na swoim m
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 147 | 1.35 | region | tak | `core` |
+| 147 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2382,7 +2382,7 @@ To, co gracz zrobił lub co mu się przydarzyło, ma zwiększyć jego głód.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 148 | 1.35 | region | tak | `core` |
+| 148 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2396,7 +2396,7 @@ Gracz ma zebrać kulę doświadczenia. Po anulowaniu kula zostaje na miejscu.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 149 | 1.35 | region | tak | `core` |
+| 149 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2409,7 +2409,7 @@ Ma zapłonąć ogień w miejscu, gdzie go nie było. Ogień umieszczony przez wt
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 150 | 1.35 | region | tak | `core` |
+| 150 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2428,7 +2428,7 @@ Ogień ma spalić blok.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 151 | 1.35 | region | tak | `core` |
+| 151 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2446,7 +2446,7 @@ Blok ma się rozprzestrzenić w inne miejsce, tak jak ogień, trawa i grzyby.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 152 | 1.35 | region | tak | `core` |
+| 152 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2465,7 +2465,7 @@ Ma powstać blok: śnieg i lód na mrozie, kamień w miejscu zetknięcia lawy z 
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 153 | 1.35 | region | tak | `core` |
+| 153 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2484,7 +2484,7 @@ Blok ma stopnieć, obumrzeć, wyschnąć lub zgasnąć. Dotyczy lodu i śniegu, 
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 154 | 1.35 | region | tak | `core` |
+| 154 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2503,7 +2503,7 @@ Roślina ma urosnąć o jeden etap lub blok. Drzewa i inne rośliny, które twor
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 155 | 1.35 | region | tak | `core` |
+| 155 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2522,7 +2522,7 @@ Woda lub lawa ma przepłynąć z jednego bloku do następnego.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 156 | 1.35 | region | tak | `core` |
+| 156 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2540,7 +2540,7 @@ Ma wyrosnąć wiele bloków naraz: drzewo, wielki grzyb lub to, co tworzy mączk
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 157 | 1.35 | region | tak | `core` |
+| 157 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2558,7 +2558,7 @@ Dozownik lub podajnik ma użyć przedmiotu. Po anulowaniu przedmiot pozostaje w 
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 158 | 1.35 | region | tak | `core` |
+| 158 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2579,7 +2579,7 @@ Gracz ma napisać coś na tabliczce. Po anulowaniu pozostaje poprzedni tekst.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 159 | 1.35 | region | tak | `core` |
+| 159 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2595,7 +2595,7 @@ Ma powstać portal: zapalony w ramie, zbudowany tam, dokąd prowadzi inny, lub p
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 160 | 1.35 | region | tak | `core` |
+| 160 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2612,7 +2612,7 @@ Gąbka ma wchłonąć otaczającą ją wodę. Po anulowaniu woda zostaje, a gąb
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 161 | 1.35 | region | tak | `core` |
+| 161 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2628,7 +2628,7 @@ Kocioł ma się napełnić lub opróżnić. Po anulowaniu kocioł i użyty na ni
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 162 | 1.35 | region | tak | `core` |
+| 162 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2646,7 +2646,7 @@ Blok TNT ma zostać odpalony. Po anulowaniu blok pozostaje, a jeśli i tak znika
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 163 | 1.35 | region | tak | `core` |
+| 163 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2663,7 +2663,7 @@ Do gracza wysłano chunki albo zostawił on za sobą takie, o których jego klie
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 164 | 1.35 | region | nie | `core` |
+| 164 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2678,7 +2678,7 @@ Stało się coś, co mogą usłyszeć sculkowe czujniki, strażnicy i otuszki, n
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 165 | 1.35 | region | tak | `core` |
+| 165 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2695,7 +2695,7 @@ Polecenie, gracz lub wtyczka ma zmienić regułę gry. Po anulowaniu reguła poz
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 166 | 1.35 | global | tak | `core` |
+| 166 | 1.37 | global | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2712,7 +2712,7 @@ Zegar świata ma przeskoczyć z powodu polecenia, wtyczki lub dlatego, że wszys
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 167 | 1.35 | global | tak | `core` |
+| 167 | 1.37 | global | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2728,7 +2728,7 @@ Byty chunka pojawiły się w świecie albo mają zostać zapisane i opuścić go
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 168 | 1.35 | global | nie | `core` |
+| 168 | 1.37 | global | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2744,7 +2744,7 @@ Woda lub lawa, która nie jest już zasilana, ma opaść lub wyschnąć. Po anul
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 169 | 1.35 | region | tak | `core` |
+| 169 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2762,7 +2762,7 @@ Otwarto świat podczas działania serwera. Zdarzenie występuje po zakończeniu 
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 170 | 1.35 | global | nie | `core` |
+| 170 | 1.37 | global | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2776,7 +2776,7 @@ Zamknięto świat podczas działania serwera i już go nie ma. Zdarzenie występ
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 171 | 1.35 | global | nie | `core` |
+| 171 | 1.37 | global | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2790,7 +2790,7 @@ Chunki światów otwartych przez wtyczkę z `made` czekają na nią. Wtyczka pob
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 172 | 1.35 | global | nie | `core` |
+| 172 | 1.37 | global | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2802,7 +2802,7 @@ Mapa została utworzona lub odczytana po raz pierwszy od uruchomienia serwera. Z
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 173 | 1.35 | global | nie | `core` |
+| 173 | 1.37 | global | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2814,7 +2814,7 @@ Gracz ma mapę rysowaną przez wtyczkę w ekwipunku lub w pobliskiej ramce. Zdar
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 174 | 1.35 | global | nie | `core` |
+| 174 | 1.37 | global | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2829,7 +2829,7 @@ Wylosowano z tabeli łupów zawartość skrzyni, innego pojemnika lub pojazdu ze
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 175 | 1.35 | region | tak | `core` |
+| 175 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2849,7 +2849,7 @@ Wytwarzacz ma coś wytworzyć. Po anulowaniu jego zawartość pozostaje.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 176 | 1.35 | region | tak | `core` |
+| 176 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2864,7 +2864,7 @@ Jedzenie zaczyna się piec na ognisku lub jest tam gotowe albo statyw alchemiczn
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 177 | 1.35 | region | tak | `core` |
+| 177 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2886,7 +2886,7 @@ Blok ma się zniszczyć, choć nikt go nie wydobywa, na przykład pochodnia bez 
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 178 | 1.35 | region | tak | `core` |
+| 178 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2905,7 +2905,7 @@ Blok muzyczny ma zagrać, dzwon ma zadzwonić albo dzwon po uderzeniu pokazuje p
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 179 | 1.35 | region | tak | `core` |
+| 179 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2925,7 +2925,7 @@ Gracz zabiera książkę z pulpitu. Po anulowaniu zostaje ona na miejscu.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 180 | 1.35 | region | tak | `core` |
+| 180 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2939,7 +2939,7 @@ Gracz napisał coś w książce lub ją podpisał, a serwer ma to zapisać. Po a
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 181 | 1.35 | region | tak | `core` |
+| 181 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2955,7 +2955,7 @@ Tryb gry gracza ma się zmienić. Po anulowaniu pozostaje obecny.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 182 | 1.35 | region | tak | `core` |
+| 182 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2971,7 +2971,7 @@ Gracz podskoczył. Zdarzenie występuje przed `player_move` dla tego samego ruch
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 183 | 1.35 | region | tak | `core` |
+| 183 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2989,7 +2989,7 @@ Szybujący gracz ma użyć fajerwerku, aby przyspieszyć. Po anulowaniu nic się
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 184 | 1.35 | region | tak | `core` |
+| 184 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3007,7 +3007,7 @@ Jajko rzucone przez gracza w coś trafiło, niezależnie od tego, czy coś się 
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 185 | 1.35 | region | nie | `core` |
+| 185 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3024,7 +3024,7 @@ Gracz ma edytować tabliczkę, a jego klient ma otworzyć edytor. Po anulowaniu 
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 186 | 1.35 | region | tak | `core` |
+| 186 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3039,7 +3039,7 @@ Gracz spał wystarczająco długo, aby pomóc w przespaniu nocy. Po anulowaniu n
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 187 | 1.35 | region | tak | `core` |
+| 187 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3051,7 +3051,7 @@ Gracz ma włożyć roślinę do doniczki lub ją wyjąć. Po anulowaniu doniczka
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 188 | 1.35 | region | tak | `core` |
+| 188 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3066,7 +3066,7 @@ Serwer ma odrzucić ruch gracza i cofnąć go.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 189 | 1.35 | region | nie | `core` |
+| 189 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3087,7 +3087,7 @@ Serwer ma poinformować klienta gracza o jego ruchu, np. po trafieniu, wybuchu l
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 190 | 1.35 | region | tak | `core` |
+| 190 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3101,7 +3101,7 @@ Gracz puszcza trójząb z zaklęciem Torpeda i ma zostać pociągnięty. Jego kl
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 191 | 1.35 | region | tak | `core` |
+| 191 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3115,7 +3115,7 @@ Gracz ukończył postęp. Następnie otrzymuje nagrody, a potem dowiadują się 
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 192 | 1.35 | region | nie | `core` |
+| 192 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3129,7 +3129,7 @@ Gracz spełnił jedno z kryteriów postępu albo mu je odebrano. Anulowanie cofa
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 193 | 1.35 | region | tak | `core` |
+| 193 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3144,7 +3144,7 @@ Gracz ma zebrać jagody z krzaka słodkich jagód lub z jaskiniowych pnączy, a 
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 194 | 1.35 | region | tak | `core` |
+| 194 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3159,7 +3159,7 @@ Gracz ma zabrać do wiadra rybę, aksolotla, kijankę lub siarkową kostkę. Po 
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 195 | 1.35 | region | tak | `core` |
+| 195 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3175,7 +3175,7 @@ Gracz ma otrzymać w książce receptur recepturę, której nie miał. Po anulow
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 196 | 1.35 | region | tak | `core` |
+| 196 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3189,7 +3189,7 @@ Zmieniła się zawartość slotu we własnym ekwipunku gracza, niezależnie od p
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 197 | 1.35 | region | nie | `core` |
+| 197 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3206,7 +3206,7 @@ Menu otwarte przez gracza ma zostać zamknięte. Wszystko jest jeszcze w slotach
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 200 | 1.35 | region | nie | `core` |
+| 200 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3220,7 +3220,7 @@ Zmienił się poziom operatora gracza będącego na serwerze, niezależnie od pr
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 215 | 1.35 | region | nie | `core` |
+| 215 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3234,7 +3234,7 @@ Dołączający gracz ma otrzymać pierwszą listę poleceń. Jest już na serwer
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 216 | 1.35 | region | nie | `core` |
+| 216 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3246,7 +3246,7 @@ Mob, gracz lub inny byt ma coś zrobić albo właśnie zaczął. `act` określa,
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 220 | 1.35 | region | tak | `core` |
+| 220 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3266,7 +3266,7 @@ Mob ma się przemieścić. `act` określa sposób: `find_path`, `jump` lub w prz
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 221 | 1.35 | region | tak | `core` |
+| 221 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3283,7 +3283,7 @@ W ostatnim ticku wzrosła jedna ze statystyk gracza. Nie dotyczy to czasów i od
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 222 | 1.35 | region | tak | `core` |
+| 222 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3299,7 +3299,7 @@ Piglin ma rzucić to, co daje w barterze. Po anulowaniu nic nie daje, a otrzyman
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 223 | 1.35 | region | tak | `core` |
+| 223 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3314,7 +3314,7 @@ Gracz ma zabrać z menu handlarza to, co daje wymiana. Kliknięcie z klawiszem S
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 224 | 1.35 | region | tak | `core` |
+| 224 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3330,7 +3330,7 @@ Ma zostać ustawiony punkt odrodzenia gracza przez łóżko, kotwicę odrodzenia
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 225 | 1.35 | region | tak | `core` |
+| 225 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3350,7 +3350,7 @@ Ma zostać ustawiony punkt odrodzenia gracza przez łóżko, kotwicę odrodzenia
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 226 | 1.35 | region | tak | `core` |
+| 226 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3367,7 +3367,7 @@ Mob lub stojak na zbroję poruszył się lub obrócił w ostatnim ticku. Anulowa
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 227 | 1.35 | region | tak | `core` |
+| 227 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3386,7 +3386,7 @@ Mob lub stojak na zbroję poruszył się lub obrócił w ostatnim ticku. Anulowa
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 228 | 1.35 | region | nie | `core` |
+| 228 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3399,7 +3399,7 @@ Byt zbliżył się na tyle, że gracz go widzi, albo zniknął mu z oczu. Zdarze
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 229 | 1.35 | region | tak | `core` |
+| 229 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3414,7 +3414,7 @@ W ostatnim ticku zmieniło się to, co mob, stojak na zbroję lub gracz trzyma l
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 230 | 1.35 | region | nie | `core` |
+| 230 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3428,7 +3428,7 @@ Gracz nacisnął lub puścił klawisz ruchu. `player_state` nadal zwraca poprzed
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 231 | 1.35 | region | nie | `core` |
+| 231 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3441,7 +3441,7 @@ Gracz kliknął byt, którego serwer nie ma, np. wysłany przez wtyczkę tylko w
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 232 | 1.35 | region | nie | `core` |
+| 232 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3457,7 +3457,7 @@ Mob ma zginąć, o ile nie ocali go totem nieśmiertelności. Zdarzenie występu
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 233 | 1.35 | region | nie | `core` |
+| 233 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3471,7 +3471,7 @@ Nieożywiony byt, taki jak upuszczony przedmiot, kula doświadczenia, kryształ 
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 234 | 1.35 | region | tak | `core` |
+| 234 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3488,7 +3488,7 @@ Mniejsze części, na które dzieli się szlam, kostka magmy lub siarkowa kostka
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 235 | 1.35 | region | tak | `core` |
+| 235 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3502,7 +3502,7 @@ Z gracza, który zginął, ma wypaść przedmiot, choć sam go nie wyrzucił: to
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 236 | 1.35 | region | tak | `core` |
+| 236 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3519,7 +3519,7 @@ Stojak na zbroję ma się rozpaść lub zostać zabity. Nadal ma na sobie wyposa
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 237 | 1.35 | region | tak | `core` |
+| 237 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3537,7 +3537,7 @@ Blok ma spaść: piasek, żwir, kowadło, rusztowanie, stalaktyt i podobne. Pows
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 238 | 1.35 | region | tak | `core` |
+| 238 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3552,7 +3552,7 @@ Gracz się odrodził i jest już na miejscu. W świecie hardcore zaraz potem prz
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 239 | 1.35 | region | nie | `core` |
+| 239 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3564,7 +3564,7 @@ Miejsce, w którym dołączający gracz pojawi się w grze, zanim wczytają się
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 240 | 1.35 | global | nie | `core` |
+| 240 | 1.37 | global | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3582,7 +3582,7 @@ Ustalono, kim jest klient, na podstawie serwera sesji, dostawcy uwierzytelniania
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 241 | 1.35 | net | tak | `core` |
+| 241 | 1.37 | net | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3603,7 +3603,7 @@ Klient wysłał tekst wpisany przez gracza w edytorze tabliczki. Zdarzenie wyst�
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 242 | 1.35 | region | tak | `core` |
+| 242 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3619,7 +3619,7 @@ Konfiguracja gracza jest zakończona i ma on dołączyć do gry. Jeśli serwer t
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 243 | 1.35 | net | tak | `core` |
+| 243 | 1.37 | net | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3636,7 +3636,7 @@ Blok poleceń lub wagonik z blokiem poleceń ma wykonać swoje polecenie. Po anu
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 244 | 1.35 | global | tak | `core` |
+| 244 | 1.37 | global | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3652,7 +3652,7 @@ Gracz ma wykonać wypad włócznią, już po skutkach samego pchnięcia. Po anul
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 247 | 1.35 | region | tak | `core` |
+| 247 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3665,7 +3665,7 @@ Gracz nie ma już efektu. Przy śmierci zdarzenie występuje w chwili usuwania g
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 260 | 1.35 | region | nie | `core` |
+| 260 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3683,7 +3683,7 @@ Serwer ma nadać graczowi efekt: z polecenia, magicznej latarni, przewodnika, to
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 261 | 1.35 | region | tak | `core` |
+| 261 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3705,7 +3705,7 @@ Efekt gracza się skończył i ma zniknąć. Po anulowaniu pozostaje bez ticków
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 262 | 1.35 | region | tak | `core` |
+| 262 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3721,7 +3721,7 @@ Gracz ma użyć nożyc na bloku, aby wyciąć dynię, zabrać plaster miodu z ul
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 280 | 1.35 | region | tak | `core` |
+| 280 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3737,7 +3737,7 @@ Serwer ma szukać najbliższej struktury dla polecenia, delfina lub oka Endu. Po
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 281 | 1.35 | global | tak | `core` |
+| 281 | 1.37 | global | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3753,7 +3753,7 @@ Zmienił się poziom trudności. Zdarzenie występuje dla każdego świata.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 282 | 1.35 | global | nie | `core` |
+| 282 | 1.37 | global | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3768,7 +3768,7 @@ Gracz ma zapłacić magicznej latarni za jej efekty. Po anulowaniu latarnia i za
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 283 | 1.35 | region | tak | `core` |
+| 283 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3784,7 +3784,7 @@ Najazd ma się zacząć lub nasilić, wysłał falę albo się zakończył. Anul
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 284 | 1.35 | global | tak | `core` |
+| 284 | 1.37 | global | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3803,7 +3803,7 @@ Polecenie lub wtyczka ma zmienić granicę świata albo granica skończyła się
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 285 | 1.35 | global | tak | `core` |
+| 285 | 1.37 | global | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3821,7 +3821,7 @@ Magiczna latarnia ma nadać graczowi efekt, co robi co cztery sekundy.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 286 | 1.35 | region | tak | `core` |
+| 286 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3837,7 +3837,7 @@ Kowadło ma się zużyć w wyniku działania gracza. Po anulowaniu pozostaje bez
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 287 | 1.35 | region | tak | `core` |
+| 287 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3853,7 +3853,7 @@ Coś rzuconego lub wystrzelonego trafiło w blok tarczy, który ma wysłać sygn
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 288 | 1.35 | region | tak | `core` |
+| 288 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3869,7 +3869,7 @@ Skarbiec ma zmienić stan lub pokazać inny przedmiot. Po anulowaniu pozostaje b
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 289 | 1.35 | region | tak | `core` |
+| 289 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3887,7 +3887,7 @@ Wylosowano łupy skarbca lub spawnera prób i za chwilę z niego wypadną. Po an
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 290 | 1.35 | region | tak | `core` |
+| 290 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3903,7 +3903,7 @@ Zdarzenie gry dociera do sculkowego czujnika, wrzeszczącego bloku, strażnika l
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 291 | 1.35 | region | nie | `core` |
+| 291 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3919,7 +3919,7 @@ Gracz ma otworzyć blok, który może mieć zamek, np. skrzynię, piec lub magic
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 292 | 1.35 | region | nie | `core` |
+| 292 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3937,7 +3937,7 @@ Ma się pojawić smocze jajo, ponieważ ginie pierwszy smok.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 293 | 1.35 | region | tak | `core` |
+| 293 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3952,7 +3952,7 @@ Napływająca woda lub tłok niszczy blok i za chwilę wypadnie z niego zawarto�
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 294 | 1.35 | region | nie | `core` |
+| 294 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3968,7 +3968,7 @@ Blok robi samoczynnie coś, czego nie zgłasza żadne inne zdarzenie. Anulować 
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 296 | 1.35 | region | tak | `core` |
+| 296 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -3985,7 +3985,7 @@ Gracz próbuje postawić blok, a serwer ustalił, czy blok się zmieści. Zdarze
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 297 | 1.35 | region | nie | `core` |
+| 297 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4001,7 +4001,7 @@ Zmieniają się pęknięcia na wydobywanym bloku lub na drzwiach wyłamywanych p
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 298 | 1.35 | region | nie | `core` |
+| 298 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4017,7 +4017,7 @@ Punkt odrodzenia świata został przeniesiony albo wtyczka ustawiła go w tym sa
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 299 | 1.35 | global | nie | `core` |
+| 299 | 1.37 | global | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4033,7 +4033,7 @@ Pyta o stos w statywie alchemicznym w przypadku mieszanki dodanej przez `brew_mi
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 300 | 1.35 | region | nie | `core` |
+| 300 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4050,7 +4050,7 @@ Klient w fazie gry kliknął tekst lub przycisk w oknie dialogowym z akcją typu
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 310 | 1.35 | region | nie | `core` |
+| 310 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4064,7 +4064,7 @@ Biała lista ma zostać włączona lub wyłączona przez `/whitelist`, serwer za
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 311 | 1.35 | global | nie | `core` |
+| 311 | 1.37 | global | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4076,7 +4076,7 @@ Gracz ma zostać dodany do białej listy lub z niej usunięty przez `/whitelist`
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 312 | 1.35 | global | tak | `core` |
+| 312 | 1.37 | global | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4090,7 +4090,7 @@ Program zapytał o stan serwera przez protokół GameSpy4, który włącza `enab
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 313 | 1.35 | global | nie | `core` |
+| 313 | 1.37 | global | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4113,7 +4113,7 @@ Klient zakończył konfigurację, z wyjątkiem miejsca gracza w świecie, które
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 314 | 1.35 | net | nie | `core` |
+| 314 | 1.37 | net | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4127,7 +4127,7 @@ Klient w fazie konfiguracji kliknął w oknie dialogowym przycisk z akcją typu 
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 315 | 1.35 | net | nie | `core` |
+| 315 | 1.37 | net | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4142,7 +4142,7 @@ Klient odpowiedział na prośbę o plik cookie, którą ta wtyczka wysłała za 
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 316 | 1.35 | net | nie | `core` |
+| 316 | 1.37 | net | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4157,7 +4157,7 @@ Klient w fazie konfiguracji ma otrzymać zasady zachowania, które gracz musi za
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 317 | 1.35 | net | nie | `core` |
+| 317 | 1.37 | net | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4171,7 +4171,7 @@ Klient gracza zgłasza, że wczytał otaczający świat, albo nie zrobił tego w
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 318 | 1.35 | region | nie | `core` |
+| 318 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4184,7 +4184,7 @@ Gracz wskazał inny przedmiot w tobołku w otwartym menu lub w swoim ekwipunku. 
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 320 | 1.35 | region | nie | `core` |
+| 320 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4201,7 +4201,7 @@ Ponownie obliczono, co handlarz daje za zapłatę w menu, ponieważ zmieniła si
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 321 | 1.35 | region | nie | `core` |
+| 321 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4216,7 +4216,7 @@ Lej lub wagonik z lejem ma przeszukać pojemnik w poszukiwaniu przedmiotu do prz
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 322 | 1.35 | region | nie | `core` |
+| 322 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4233,7 +4233,7 @@ Lej lub wagonik z lejem szuka pojemnika, z którego pobierze lub do którego wł
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 323 | 1.35 | region | nie | `core` |
+| 323 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4249,7 +4249,7 @@ Przedmioty gracza mają otrzymać czas odnowienia. Po anulowaniu pozostają goto
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 324 | 1.35 | region | tak | `core` |
+| 324 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4264,7 +4264,7 @@ Gracz wybiera wzór na krośnie. Po anulowaniu pozostaje poprzednio wybrany.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 325 | 1.35 | region | tak | `core` |
+| 325 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4278,7 +4278,7 @@ Gracz wybiera recepturę w przecinarce do kamienia. Po anulowaniu pozostaje popr
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 326 | 1.35 | region | tak | `core` |
+| 326 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4292,7 +4292,7 @@ Gracz przewraca stronę książki na pulpicie. Po anulowaniu strona się nie zmi
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 327 | 1.35 | region | tak | `core` |
+| 327 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4309,7 +4309,7 @@ Gracz kładzie książkę na pulpicie. Po anulowaniu zostaje ona w ręce.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 328 | 1.35 | region | tak | `core` |
+| 328 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4323,7 +4323,7 @@ Gracz użył pustej mapy i utworzono dla niego nową.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 329 | 1.35 | region | nie | `core` |
+| 329 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4337,7 +4337,7 @@ Gracz wybiera blok lub byt środkowym przyciskiem myszy, aby dostać odpowiadaj�
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 330 | 1.35 | region | tak | `core` |
+| 330 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4355,7 +4355,7 @@ Gracz zakłada trzymany przedmiot, używając go. Po anulowaniu przedmiot pozost
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 331 | 1.35 | region | tak | `core` |
+| 331 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4370,7 +4370,7 @@ Gracz kliknął recepturę w książce receptur, co umieszcza składniki w siatc
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 332 | 1.35 | region | tak | `core` |
+| 332 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4385,7 +4385,7 @@ Gracz otworzył lub zamknął książkę receptur albo zmienił to, czy pokazuje
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 333 | 1.35 | region | nie | `core` |
+| 333 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4400,7 +4400,7 @@ Przedmiot od gracza lub z leja ma trafić do kompostownika. Po anulowaniu przedm
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 334 | 1.35 | region | tak | `core` |
+| 334 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4416,7 +4416,7 @@ Dozownik ma ostrzyc moba przed sobą. Po anulowaniu mob i nożyce pozostają bez
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 335 | 1.35 | region | tak | `core` |
+| 335 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4432,7 +4432,7 @@ Byt ma się pojawić w swoim świecie. Zapobiega temu anulowanie zdarzenia, a ta
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 336 | 1.35 | region | tak | `core` |
+| 336 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4461,7 +4461,7 @@ Byt opuścił swój świat: został zabity, usunięty, zniknął samoistnie, usu
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 337 | 1.35 | region | nie | `core` |
+| 337 | 1.37 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -4478,7 +4478,7 @@ Mob ma obrać cel lub porzuca dotychczasowy. Po anulowaniu nic się nie zmienia,
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 338 | 1.35 | region | tak | `core` |
+| 338 | 1.37 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
