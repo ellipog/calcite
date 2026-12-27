@@ -377,7 +377,7 @@ Envie de 1 a 1024 entradas `BreakTarget` distintas com posição `pos` e estado 
 
 A fila de lotes do servidor comporta 4096 alvos no total. Uma lista inválida é rejeitada por inteiro. Uma lista válida pode levar vários ticks e ter sucesso parcial. O prazo original de 200 ticks, o carregamento dos chunks, a região, o alcance, a ferramenta e a proteção continuam sendo verificados para cada alvo.
 
-Os plugins compartilham a fila. Cada jogador pode ter até 2048 alvos na fila por vez. O servidor alterna entre jogadores a cada bloco e mantém a ordem dos lotes de cada um. Enviar vários lotes não concede turnos extras. Se a fila estiver cheia, aguarde antes de enviar uma lista menor. Uma solicitação recusada retorna `budget_exceeded` sem ticket. A espera não prolonga o prazo original.
+Os plugins compartilham a fila. Cada jogador pode ter até 2048 alvos na fila por vez. O servidor alterna entre jogadores a cada bloco e mantém a ordem dos lotes de cada um. Enviar vários lotes não concede turnos extras. Se a fila estiver cheia, aguarde antes de enviar uma lista menor. Uma solicitação recusada retorna `budget_exceeded` sem ticket. A espera não prolonga o prazo original. Os lotes de um jogador também aguardam enquanto ele escava outro bloco, e terminam se ele quebrar um diretamente. Solicitações individuais não aguardam.
 
 O servidor processa até 32 pedidos de quebra por tick entre todos os jogadores, incluindo até 16 pedidos individuais. Divida trabalhos maiores em vários lotes. Os índices dos pais só valem no mesmo lote. Espere o resultado `mined` antes de continuar um ramo em outro lote. Enviar mais pedidos não reinicia o prazo de 200 ticks. O plugin escolhe quais blocos vizinhos incluir.
 

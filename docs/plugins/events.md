@@ -377,7 +377,7 @@ Submit 1 to 1024 distinct `BreakTarget` entries with a position `pos` and exact 
 
 The server can queue 4096 batch targets in total. An invalid list queues nothing. A valid list can take several ticks and succeed only in part. The original 200-tick window, loaded chunks, region, reach, tool and protection checks still apply to each target.
 
-Batch slots are shared across plugins. Each player can queue up to 2048 targets at once. The server rotates through players one block at a time and keeps each player's tickets in order. Multiple tickets give no extra turns. If the queue is full, wait before submitting a smaller list. A rejected submission returns `budget_exceeded` without a ticket. Waiting does not extend the original deadline.
+Batch slots are shared across plugins. Each player can queue up to 2048 targets at once. The server rotates through players one block at a time and keeps each player's tickets in order. Multiple tickets give no extra turns. If the queue is full, wait before submitting a smaller list. A rejected submission returns `budget_exceeded` without a ticket. Waiting does not extend the original deadline. A player's batches also wait while that player digs another block, and end if the player breaks one directly. Single requests do not wait.
 
 The server handles up to 32 requested breaks per tick across all players, including up to 16 single requests. Split larger jobs across tickets. Parent indices are local to a ticket, so wait for a confirmed `mined` result before continuing a branch on another ticket. Submitting more work does not restart the 200-tick window. Plugins choose which neighbors to include.
 

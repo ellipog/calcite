@@ -116264,10 +116264,6 @@ impl Network {
     }
 
     fn block_break_action(mut self, con: mut Connection, x: i32, y: i32, z: i32, action: i32, direction: i32) {
-        if action == START_DESTROY_BLOCK or action == ABORT_DESTROY_BLOCK {
-            con.mining_origin = none
-            self.settle_player_batches(plugin_player(con), none, "interrupted")
-        }
         // A demo that's over digs nothing, `DemoMode.handleBlockBreakAction` (CAL-507).
         if self.demo_over(mut con) {
             return
@@ -116309,6 +116305,8 @@ impl Network {
                 return
             }
             let there = self.block_at(d, f, x, y, z) ?? f.ids.air_state
+            // A swing at the block that just broke leaves the player's batches waiting.
+            if con.mining_origin != none and f.is_air(there) and self.has_player_batches(con) { return }
             if self.half_barred(mut con, ACT_BREAK, f, there, x, y, z, false) {
                 self.dig_over(mut con, f, x, y, z)
                 return
@@ -116433,6 +116431,11 @@ impl Network {
         })
     }
 
+    fn has_player_batches(self, con: Connection) -> bool {
+        let driver = self.driver.value else return false
+        return driver.host.has_player_batches(plugin_player(con))
+    }
+
     fn current_mining_tool(self, con: Connection) -> bool {
         if not mining_recipient(con) { return false }
         let base = con.mining_origin else return false
@@ -116497,7 +116500,7 @@ impl Network {
         }
     }
 
-    fn stale_batch_reason(self, req: MineRequest) -> (String, bool)? {
+    fn stale_batch_reason(self, req: MineRequest, paused: mut bool) -> (String, bool)? {
         let slot = self.plugin_teleport_slot(req.player) else return some((String("offline"), true))
         let d = self.plugin_world_slot(req.world) else return some((String("wrong_world"), false))
         let cell = self.connections[slot] else return some((String("offline"), true))
@@ -116510,6 +116513,7 @@ impl Network {
             con.phase != Phase.Play or not player_alive(con) or con.player.mode != GameType.Survival
         if gone { return some((String("interrupted"), true)) }
         if base.op != req.origin { return some((String("interrupted"), false)) }
+        paused = (con.player.digging.destroying or con.player.digging.delayed) and self.current_mining_tool(con)
         return none
     }
 
@@ -116527,13 +116531,18 @@ impl Network {
             let (owner, epoch, req) = next else break
             if self.plugin_epoch(owner) != some(epoch) { continue }
             if req.batch != 0 {
-                if let (stale, all) = self.stale_batch_reason(req) {
+                var paused = false
+                if let (stale, all) = self.stale_batch_reason(req, mut paused) {
                     if let d = mut self.driver.value {
                         let outcome = if d.host.batch_ready(owner, req) { stale.copy() } else { String("blocked") }
                         d.host.batch_result(owner, req, 0, outcome)
                         let origin: i64? = if all { none } else { some(req.origin) }
                         _ = d.host.settle_player_batches(req.player, origin, stale)
                     }
+                    continue
+                }
+                if paused {
+                    if let d = mut self.driver.value { d.host.defer_batch(owner, epoch, req) }
                     continue
                 }
             }
@@ -118163,6 +118172,12 @@ impl Network {
     // level and tool. A teleport or slot replacement must not redirect the break.
     // `cancelled` where a plugin cancelled the break (CAL-1685).
     fn destroy_block(mut self, con: mut Connection, x: i32, y: i32, z: i32, cancelled: mut bool, delayed: bool = false) -> bool {
+        // Holding attack can start a dig behind a block that just broke. The previous
+        // batch waits until the player lets go or commits to breaking the next block.
+        if con.mining_origin != none {
+            con.mining_origin = none
+            self.settle_player_batches(plugin_player(con), none, "interrupted")
+        }
         var attempt = MiningAttempt()
         return self.attempt_break(mut con, x, y, z, delayed, mut cancelled, mut attempt)
     }
