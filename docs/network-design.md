@@ -117,11 +117,11 @@ max = 500
 | `idle` | `true` tiene fermo il mondo, come `/tick freeze`: niente mob, crescita, tempo o meteo. I giocatori si muovono, parlano e usano i comandi |
 | `tick-rate` | Quanti tick al secondo, da 1 a 10000. Senza, 20 |
 | Qualsiasi voce di `server.properties` | Per esempio `view-distance`, `gamemode`, `difficulty`, `max-players`, `motd`, `level-type` o `rcon.port`, col nome che ha in quel file |
-| `deep-sleep` | `true` spegne il server quando è vuoto e lo riaccende quando ci va qualcuno ([sezione 4](#server-che-dormono)). Senza, `false` |
+| Qualsiasi voce di `calcite.properties` | Come sopra, per esempio `heartbeat`. Nessuna ha lo stesso nome di una di `server.properties` |
+| `deep-sleep` | Una di queste: `true` spegne il server quando è vuoto e lo riaccende quando ci va qualcuno ([sezione 4](#server-che-dormono)). Senza, `false` |
 | `deep-sleep-after-seconds` | Dopo quanti secondi vuoto si spegne, da 1 in su. Senza, 60 |
-| `settings` | Un altro modo di scrivere le voci di `server.properties`, raccolte in una tabella. Vale lo stesso, ma ogni voce va scritta in un posto solo |
-| `calcite` | Tutte le altre voci di `calcite.properties` |
-| `rules` | Game rule, coi nomi di vanilla |
+| `rules` | Game rule, coi nomi di vanilla. Stanno a parte perché sono regole salvate nel mondo, non impostazioni del server |
+| `settings`, `calcite` | Un altro modo di scrivere le voci dei due file, raccolte in una tabella per file. Vale lo stesso, ma ogni voce va scritta in un posto solo |
 
 Un server ha in più:
 
