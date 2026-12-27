@@ -11373,6 +11373,8 @@ pub struct Network {
     journal_staged: LinkedMap<String, LinkedMap<i64, (ChunkPos, ChunkWhole?)>>? = none
     journal_staged_count: usize = 0
     journal_stage_started: u64? = none
+    // Whether saves that a store turned away came back and wait for the next batch (CAL-3472).
+    journal_again: bool = false
     // The autosave whose chunks the chunk and entity threads are to be asked about at the next
     // batch, and once asked, its tick and their answers to come; and whether a clean stop's to
     // remove the journal once everything's written (CAL-1040). Each with the save's number among
@@ -18705,7 +18707,7 @@ impl Network {
         }
         // Counted only where there is one, as entity chunks saved later wait for the batch after it.
         if saves.is_empty() { return }
-        self.levels[d].batched(batch_seq)
+        _ = self.levels[d].batched(batch_seq)
         self.journal_batches = batch_seq
         if not self.hand_batch(saves, [], batch_seq) { return }
         if let s = mut self.saving {
@@ -19090,20 +19092,30 @@ impl Network {
     }
 
     // While an empty server is paused no batch follows another, so what a world's store turned away is
-    // looked for here, as often, and a batch made only where some came back (CAL-3187).
+    // looked for here, as often, and a batch made only where some came back (CAL-3187), be it as the last
+    // batch was made (CAL-3472).
     fn journal_paused(mut self) {
         if self.journal_every <= 0 or self.halted or self.empty_ticks % self.journal_every != 0 { return }
-        var came = false
         for d in self.all_levels() {
             if not self.shared_provider_dimensions.contains(d) { continue }
-            came = self.levels[d].take_again() or came
+            if self.levels[d].take_again() { self.journal_again = true }
             var es = self.take_entities(d)
-            came = entities_again(mut es) or came
+            if entities_again(mut es) { self.journal_again = true }
             self.put_entities(d, es)
         }
         // One that couldn't have every chunk in this tick goes on in the next.
-        if came or self.journal_stage_started != none { _ = self.journal_snapshot_live() }
+        if self.journal_again or self.journal_stage_started != none { _ = self.journal_snapshot_live() }
     }
+
+    /// Makes a batch now, unless the saver is busy. Whether saves that a store turned away came back as it
+    /// was made, and wait for the next.
+    pub fn batch_for_test(mut self) -> bool {
+        _ = self.journal_snapshot_live()
+        return self.journal_again
+    }
+
+    /// Whether such saves still wait for a batch.
+    pub fn batch_due_for_test(self) -> bool { return self.journal_again }
 
     // One atomic batch for the rescue journal, all as this tick left it (CAL-1039): each player in
     // the world as `save_player_as` saves them, with their statistics and advancements staggered
@@ -19117,6 +19129,7 @@ impl Network {
         let dims = self.all_levels()
         let whole = self.journal_whole
         self.journal_whole = false
+        self.journal_again = false
         if drain_all {
             self.drain_all_journal_chunks(dims.copy())
         }
@@ -19174,7 +19187,7 @@ impl Network {
             for (pos, tag) in pois {
                 saves.push(Save.Poi("{folder}/poi", pos, tag.copy()))
             }
-            self.levels[d].batched(batch_seq)
+            if self.levels[d].batched(batch_seq) { self.journal_again = true }
         }
         if drain_all and self.journal_in == 0 {
             self.journal_in = self.journal_every
@@ -19449,7 +19462,7 @@ impl Network {
             if let jobs = mut es.jobs { jobs.batched(batch_seq) }
             cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX)
             // Only now, as the cap lets go of the oldest, and these aren't in a batch yet.
-            _ = entities_again(mut es)
+            if entities_again(mut es) { self.journal_again = true }
         }
         self.put_entities_box_inner(d, es_bx, false)
     }
