@@ -7,7 +7,7 @@ module test.regions
 
 import nbt.tag.{Tag}
 import server.log.{Entry, Level}
-import std.fs.{is_dir, is_file, list, remove_dir_all, temp_dir}
+import std.fs.{is_dir, is_file, list, make_dir_all, remove_dir_all, temp_dir}
 import storage.region.{Compression, External, Stored, configured, encode, unpack}
 import storage.regions.{KEPT, RegionStorage, encode_tag, read_root, unpack_root}
 import std.lz4.{compress as lz4_compress}
@@ -82,7 +82,85 @@ fn check_cut(pos: ChunkPos, compression: u8, stream: List<u8>, want: str?, what:
     }
 }
 
+// Region files written and synced at the same time: twenty regions in one save, more than go at once, each with
+// chunks of its own, a clear and one chunk twice. One that can't be written fails the save and says why, once
+// the others are on the disk, and a file that can't be opened leaves those before it written. The files kept
+// stay in the order they were used in.
+fn check_regions_together(sync: bool) {
+    let dir = temp_dir()!
+    let folder = "{dir}/region"
+    var lines: List<Entry> = []
+    var storage = RegionStorage.new(folder, sync)
+    var batch: List<(ChunkPos, List<u8>?)> = []
+    for i in 0i32..20 {
+        let at = ChunkPos { x: i * 32 + i, z: -i * 32 }
+        batch.push((at, some(encode_tag(root(at, 7), Compression.Deflate))))
+        batch.push((ChunkPos { x: at.x + 1, z: at.z }, some(encode_tag(root(at, 90), Compression.Lz4))))
+        batch.push((ChunkPos { x: at.x + 1, z: at.z }, none))
+        batch.push((at, some(encode_tag(root(at, 500 + usize.wrap(i)), Compression.Deflate))))
+    }
+    storage.write(batch, 1000, mut lines)!
+    check(i64.wrap(lines.len()), 0, "sync {sync}: the lines of twenty regions")
+    check(i64.wrap(storage.regions_kept()), 20, "sync {sync}: the regions kept")
+    storage.sync_all()!
+    var fresh = RegionStorage.new(folder, false)
+    for i in 0i32..20 {
+        let at = ChunkPos { x: i * 32 + i, z: -i * 32 }
+        read_back(mut fresh, at, root(at, 500 + usize.wrap(i)), "sync {sync}: region {i}'s chunk, read afresh")
+        not_there(mut fresh, ChunkPos { x: at.x + 1, z: at.z }, "sync {sync}: region {i}'s cleared chunk")
+    }
+    fresh.close()!
+
+    // Its file outside the region can't take its place, as something else has it: region 2 of three fails.
+    let far = ChunkPos { x: 3300, z: 0 }
+    let near = ChunkPos { x: 3200, z: 0 }
+    let last = ChunkPos { x: 3400, z: 0 }
+    make_dir_all("{folder}/c.{far.x}.{far.z}.mcc/taken")!
+    var big: List<u8> = []
+    for i in 0u32..1100000 { big.push(u8.wrap((i * 2654435761) >> 24)) }
+    let three: List<(ChunkPos, List<u8>?)> = [
+        (near, some(encode_tag(root(near, 3), Compression.Deflate))),
+        (far, some(encode(big, Compression.Stored))),
+        (last, some(encode_tag(root(last, 4), Compression.Deflate))),
+    ]
+    match storage.write(three, 1001, mut lines) {
+        ok => panic("sync {sync}: a chunk whose own file can't be put in place was saved"),
+        err(_) => {},
+    }
+    read_back(mut storage, near, root(near, 3), "sync {sync}: the region before the one that failed")
+    if sync { read_back(mut storage, last, root(last, 4), "sync {sync}: the region after the one that failed") }
+
+    // A region file that can't be opened: the one found before it is written all the same.
+    make_dir_all("{folder}/r.200.0.mca")!
+    let shut = ChunkPos { x: 6400, z: 0 }
+    let before = ChunkPos { x: 6300, z: 0 }
+    let two: List<(ChunkPos, List<u8>?)> = [
+        (before, some(encode_tag(root(before, 5), Compression.Deflate))),
+        (shut, some(encode_tag(root(shut, 6), Compression.Deflate))),
+    ]
+    match storage.write(two, 1002, mut lines) {
+        ok => panic("sync {sync}: a chunk was saved to a directory"),
+        err(_) => {},
+    }
+    read_back(mut storage, before, root(before, 5), "sync {sync}: the region found before the one that can't be opened")
+
+    // What was used last stays longest, also across a sync of them all.
+    lines.clear()
+    for i in 0..KEPT { not_there(mut storage, ChunkPos { x: 32 * i32.wrap(i), z: 5000 }, "sync {sync}: region {i}") }
+    let kept = ChunkPos { x: 0, z: 5000 }
+    storage.write([(kept, some(encode_tag(root(kept, 8), Compression.Deflate)))], 1003, mut lines)!
+    storage.sync_all()!
+    for i in 1..KEPT { not_there(mut storage, ChunkPos { x: 32 * i32.wrap(i), z: 6000 }, "sync {sync}: another region {i}") }
+    remove_dir_all(folder)!
+    // Its file is gone, and it's still read through the one kept open.
+    read_back(mut storage, kept, root(kept, 8), "sync {sync}: the region used last before the sync")
+    storage.close()!
+    remove_dir_all(dir)!
+}
+
 pub fn main() {
+    check_regions_together(true)
+    check_regions_together(false)
     let dir = temp_dir()!
     let folder = "{dir}/region"
     var storage = RegionStorage.new(folder, true)
