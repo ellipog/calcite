@@ -54,6 +54,8 @@ Da mehrere Worker-Threads den Provider gleichzeitig aufrufen, darf er zwischen d
 
 Sobald der Server das Plugin deaktiviert, generiert er in den Dimensionen, in denen es generiert, keine neuen Chunks mehr, bis er mit einem funktionierenden Plugin neu startet. Weder der nächste registrierte Provider noch Vanilla springt ein, weil deren Chunks nicht zum Rest der Welt passen würden. Bereits gespeicherte Chunks werden weiterhin geladen.
 
+Die Welt hält in `data/calcite/generators.dat` in ihrem Ordner fest, welche Plugins ihre Dimensionen generieren, mit Version und Reihenfolge. Der Server speichert die Datei, bevor er den ersten Chunk generiert, und vergleicht sie bei jedem Start. Er warnt, wenn ein Plugin fehlt, weniger generiert als bisher, eine andere Version hat oder in anderer Reihenfolge läuft, weil neue Chunks dann möglicherweise nicht zu den gespeicherten passen. Ein für die Welt neues Plugin wird aufgenommen. Würde es eines ersetzen, das schon einen Teil der Welt generiert hat, macht das alte weiter, unabhängig von den Prioritäten. Zum Wechseln legst du das neue in `plugins/overrides.toml` fest. Ist die Datei beschädigt, startet der Server erst wieder, wenn du eine Kopie zurücklegst oder sie entfernst. Eine Welt, in der kein Plugin generiert, hat keine solche Datei.
+
 Unter [Karten von Welten und Generatoren](../guide/maps.md) erfährst du, wie du das erzeugte Gelände ohne Server darstellst und prüfst, ob der Generator jedes Mal dieselben Chunks erzeugt.
 
 ## Cache pro Worker {#worker-cache}

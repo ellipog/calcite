@@ -54,6 +54,8 @@ Flere arbeidstråder kjører kall samtidig, så leverandøren må ikke beholde t
 
 Slås pluginen av, genereres det ingen nye chunker i dimensjonene den genererer i, før serveren startes på nytt med en plugin som virker. Verken neste registrerte leverandør eller vanilla tar over, for chunkene deres ville ikke passet med resten av verdenen. Chunker som alt er lagret, lastes fortsatt.
 
+Verdenen tar vare på hvilke plugins som genererer hver av dimensjonene, med versjon og rekkefølge, i `data/calcite/generators.dat` i mappen sin. Serveren lagrer filen før den genererer den første chunken, og sammenligner den ved hver start. Den advarer når en plugin er borte, genererer mindre enn før, har en annen versjon eller kjører i en annen rekkefølge, for da passer kanskje ikke nye chunker med de lagrede. En plugin som er ny for verdenen, blir lagt til. Hvis den ville erstattet en som alt har generert en del av verdenen, fortsetter den gamle, uansett prioritet. For å bytte låser du den nye i `plugins/overrides.toml`. Er filen skadet, starter ikke serveren før du legger tilbake en kopi eller fjerner den. En verden der ingen plugin genererer, har ingen slik fil.
+
 [Kart over verdener og generatorer](../guide/maps.md) viser hvordan du tegner det en generator lager uten en server, og hvordan du sjekker at den lager de samme chunkene hver gang.
 
 ## Arbeiderbuffer {#worker-cache}
