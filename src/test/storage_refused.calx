@@ -370,6 +370,7 @@ struct MemoryInstance {
     by_section: bool = false
     // Whether it takes a chunk's sections as bytes alone.
     raw: bool = true
+    batch_revisions: bool = false
     // Whether it's a recovery's, whose store flushes it as it closes whatever it came to.
     recovers: bool = false
     fault: String? = none
@@ -454,6 +455,24 @@ impl StorageInstance for MemoryInstance {
 
     fn write_revision(mut self, mutation: JournalWrite) -> String? {
         return self.write_revision_checked(mutation).problem()
+    }
+
+    fn batches_revisions(self) -> bool { return self.batch_revisions }
+
+    fn write_revisions_checked(mut self, mutations: List<JournalWrite>) -> List<RevisionWrite> {
+        var (disk, put) = self.provider.take()
+        disk.calls.push("batch {mutations.len()}")
+        put.send(disk)
+        var out = List<RevisionWrite>()
+        out.reserve(mutations.len())
+        for i in 0..mutations.len() {
+            if self.fault != none {
+                out.push(RevisionWrite.Failed(self.fault!.copy()))
+            } else {
+                out.push(self.write_revision_checked(mutations[i]))
+            }
+        }
+        return out
     }
 
     fn write_revision_checked(mut self, mutation: JournalWrite) -> RevisionWrite {
@@ -542,11 +561,12 @@ pub struct MemoryFactory {
     pub provider: Provider
     pub by_section: bool
     pub raw: bool = true
+    pub batch_revisions: bool = false
 }
 
 impl InstanceFactory for MemoryFactory {
     fn make(mut self) -> dyn StorageInstance {
-        return MemoryInstance { provider: self.provider.copy(), by_section: self.by_section, raw: self.raw }
+        return MemoryInstance { provider: self.provider.copy(), by_section: self.by_section, raw: self.raw, batch_revisions: self.batch_revisions }
     }
 }
 
@@ -612,7 +632,7 @@ pub struct World {
 
 /// Opens one in a new world, its journal of `most` bytes before it's too big. With `whole` the journal
 /// keeps what a flush covers.
-pub fn open_world(dir: String, name: String, by_section: bool = false, limit: u64 = 1 << 20, retry: u64 = RETRY, raw: bool = true, most: u64 = 1 << 30, whole: bool = false, packed: u64 = PACKED_LIMIT) -> World {
+pub fn open_world(dir: String, name: String, by_section: bool = false, limit: u64 = 1 << 20, retry: u64 = RETRY, raw: bool = true, most: u64 = 1 << 30, whole: bool = false, packed: u64 = PACKED_LIMIT, batch_revisions: bool = false) -> World {
     let case = "{dir}/{name}"
     new_world(case)
     let folder = "{case}/world"
@@ -626,7 +646,7 @@ pub fn open_world(dir: String, name: String, by_section: bool = false, limit: u6
     let provider = Provider.new()
     var owners = StoreOwners.new()
     owners.set_retries_for_test(limit, retry, packed)
-    let factory = MemoryFactory { provider: provider.copy(), by_section: by_section, raw: raw }
+    let factory = MemoryFactory { provider: provider.copy(), by_section: by_section, raw: raw, batch_revisions: batch_revisions }
     var stores = if whole {
         owners.open_pinned(folder, pin.world, id.dimension, factory, WholeJournal { of: journal.copy() })!
     } else {
@@ -4191,6 +4211,165 @@ fn level_at(time: i64) -> Tag {
     return compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION)), ("Time", Tag.Long(time))])
 }
 
+// A provider that negotiates batched revisions receives multi-record saves in one batch call,
+// handling per-item accept, refusal (held for retry), and delta conflict (retried whole).
+fn batched_revisions_mixed_outcomes(dir: String) {
+    var w = open_world(dir, "batched-mixed", by_section: true, batch_revisions: true)
+    var chunks = w.stores.take(RecordKind.Chunk)!
+    var lines = List<Entry>()
+    let s0 = sections_with([(0, 9u8)])
+    check(chunks.write([(at(0), some(s0.encode_snapshot()!))], 1, mut lines).all_written(), "warmup save failed: {lines}")
+    let s1 = sections_with([(0, 1u8), (1, 1u8)])
+    let s2 = sections_with([(0, 2u8), (1, 2u8)])
+    let s3 = sections_with([(0, 3u8), (1, 3u8)])
+    _ = w.provider.calls()
+    check(chunks.write([(at(1), some(s1.encode_snapshot()!)), (at(2), some(s2.encode_snapshot()!)), (at(3), some(s3.encode_snapshot()!))], 1, mut lines).all_written(), "initial batched save failed: {lines}")
+    let first_calls = w.provider.calls()
+    check(first_calls.contains("batch 3"), "initial multi-chunk save did not use batched revisions: {first_calls}")
+    check(chunks.sync() == none, "flush after batched save failed")
+    check(w.provider.calls().contains("flush"), "flush after batched save was skipped")
+    holds_chunk(w.provider, 1, s1, "initial batch 1")
+    holds_chunk(w.provider, 2, s2, "initial batch 2")
+    holds_chunk(w.provider, 3, s3, "initial batch 3")
+
+    // Mixed batch: 1 accepted, 2 refused (held), 3 delta conflict (retried whole and accepted).
+    let u1 = sections_with([(0, 11u8), (1, 1u8)])
+    let u2 = sections_with([(0, 22u8), (1, 2u8)])
+    let u3 = sections_with([(0, 33u8), (1, 3u8)])
+    w.provider.refuse(["save 2", "changes 3"])
+    _ = w.provider.calls()
+    check(chunks.write([(at(1), some(u1.encode_snapshot()!)), (at(2), some(u2.encode_snapshot()!)), (at(3), some(u3.encode_snapshot()!))], 2, mut lines).all_written(), "mixed batched save failed: {lines}")
+    let mixed_calls = w.provider.calls()
+    check(mixed_calls.contains("batch 3"), "mixed multi-chunk save did not use batched revisions: {mixed_calls}")
+    holds_chunk(w.provider, 1, u1, "mixed batch accepted 1")
+    holds_chunk(w.provider, 2, s2, "mixed batch refused 2 stays old")
+    holds_chunk(w.provider, 3, u3, "mixed batch conflict 3 retried whole")
+
+    // Once refusal clears, held chunk 2 is delivered and flushed.
+    w.provider.refuse([])
+    told(mut chunks, ["refused", "taken"], "a batched refused chunk", mut lines)
+    holds_chunk(w.provider, 2, u2, "held chunk 2 after retry")
+    check(chunks.close() == none and w.close() == none, "the batched store didn't close")
+}
+
+// In a mixed batch with timestamps, a record that is stored keeps its time (blocking an older save),
+// a refused record held by the journal also keeps its time, and a record that fails forgets its time
+// so an older save of it still goes through (#1883).
+fn batched_failed_item_forgets_its_time(dir: String) {
+    var w = open_world(dir, "batched-mixed-time", batch_revisions: true)
+    let times = moments(3)
+    var cp = w.stores.checkpoint()!
+    // Warm up so ProviderCheckpoint grows batch size > 1.
+    let warm = cp.write_batch(RecordKind.Entities, [(at(0), Contents.Nbt(some(nbt_of(at(0), "warm"))))], mut w.lines, [some(times[0])])
+    check(warm == [Checkpointed.Saved], "batched mixed time warmup: {warm}")
+
+    // Mixed batch: 1 and 3 stored in one batch call at times[1]; 32 (in another region whose
+    // presence isn't cached) reads corrupt and fails.
+    w.provider.refuse(["presence", "corrupt 32"])
+    _ = w.provider.calls()
+    let got = cp.write_batch(
+        RecordKind.Entities,
+        [
+            (at(1), Contents.Nbt(some(nbt_of(at(1), "newer")))),
+            (at(32), Contents.Nbt(some(nbt_of(at(32), "newer")))),
+            (at(3), Contents.Nbt(some(nbt_of(at(3), "newer")))),
+        ],
+        mut w.lines,
+        [some(times[1]), some(times[1]), some(times[1])],
+    )
+    check(got.len() == 3 and got[0] == Checkpointed.Saved and got[1] != Checkpointed.Saved and got[2] == Checkpointed.Saved, "mixed batch outcomes: {got}")
+    let calls = w.provider.calls()
+    check(calls.contains("batch 2"), "mixed timestamp batch did not use batched revisions: {calls}")
+
+    // Clear refusal and send older saves (times[0]): 1 and 3 keep "newer", while failed 32 takes "older".
+    w.provider.refuse([])
+    let older = cp.write_batch(
+        RecordKind.Entities,
+        [
+            (at(1), Contents.Nbt(some(nbt_of(at(1), "older")))),
+            (at(32), Contents.Nbt(some(nbt_of(at(32), "older")))),
+            (at(3), Contents.Nbt(some(nbt_of(at(3), "older")))),
+        ],
+        mut w.lines,
+        [some(times[0]), some(times[0]), some(times[0])],
+    )
+    check(older == [Checkpointed.Saved, Checkpointed.Saved, Checkpointed.Saved], "older saves after mixed batch: {older}")
+    w.reads(1, "newer", "stored item 1 kept its newer time")
+    w.reads(32, "older", "failed item 32 forgot its time and took the older save")
+    w.reads(3, "newer", "stored item 3 kept its newer time")
+
+    // A refused item in a mixed batch is held by the journal and keeps its newer time.
+    w.provider.refuse(["save 5"])
+    let held = cp.write_batch(
+        RecordKind.Entities,
+        [
+            (at(4), Contents.Nbt(some(nbt_of(at(4), "newer")))),
+            (at(5), Contents.Nbt(some(nbt_of(at(5), "newer")))),
+        ],
+        mut w.lines,
+        [some(times[1]), some(times[1])],
+    )
+    check(held == [Checkpointed.Saved, Checkpointed.Saved], "mixed batch with held save: {held}")
+    let older_held = cp.write_batch(
+        RecordKind.Entities,
+        [
+            (at(4), Contents.Nbt(some(nbt_of(at(4), "older")))),
+            (at(5), Contents.Nbt(some(nbt_of(at(5), "older")))),
+        ],
+        mut w.lines,
+        [some(times[0]), some(times[0])],
+    )
+    check(older_held == [Checkpointed.Saved, Checkpointed.Saved], "older saves after held batch: {older_held}")
+    w.reads(4, "newer", "stored item 4 kept its newer time")
+    w.reads(5, "newer", "held item 5 kept its newer time")
+    w.provider.refuse([])
+    check(w.close() == none, "the batched mixed-time store didn't close")
+
+    // Direct `give_writes` `Given.Failed` in a mixed section batch: chunk 1 is accepted in
+    // `batch 2`, chunk 2 conflicts and its snapshot retry faults (ending the store so `taken` is
+    // not cleared by replacement). Chunk 1 keeps `times[1]`; failed chunk 2 forgets `times[1]`
+    // so an older save at `times[0]` still goes through.
+    var sw = open_world(dir, "batched-give-failed-time", by_section: true, batch_revisions: true)
+    var scp = sw.stores.checkpoint()!
+    var chunks = sw.stores.take(RecordKind.Chunk)!
+    let base1 = sections_with([(0, 1u8), (1, 1u8)])
+    let base2 = sections_with([(0, 2u8), (1, 2u8)])
+    check(scp.write_batch(RecordKind.Chunk, [(at(0), Contents.Sections(sections_with([(0, 9u8)])))], mut sw.lines, [some(times[0])]) == [Checkpointed.Saved], "section mixed time warmup")
+    check(scp.write_batch(RecordKind.Chunk, [(at(1), Contents.Sections(base1)), (at(2), Contents.Sections(base2))], mut sw.lines, [some(times[0]), some(times[0])]) == [Checkpointed.Saved, Checkpointed.Saved], "section mixed time seed")
+    let newer1 = sections_with([(0, 11u8), (1, 1u8)])
+    let newer2 = sections_with([(0, 22u8), (1, 2u8)])
+    let older1 = sections_with([(0, 101u8), (1, 1u8)])
+    let older2 = sections_with([(0, 102u8), (1, 2u8)])
+    sw.provider.fault("save 2")
+    sw.provider.refuse(["changes 2", "open"])
+    _ = sw.provider.calls()
+    let mixed = scp.write_batch(
+        RecordKind.Chunk,
+        [(at(1), Contents.Sections(newer1.copy())), (at(2), Contents.Sections(newer2.copy()))],
+        mut sw.lines,
+        [some(times[1]), some(times[1])],
+    )
+    check(mixed == [Checkpointed.Saved, Checkpointed.Saved], "give_writes mixed fault retried on ended store: {mixed}")
+    let scalls = sw.provider.calls()
+    check(scalls.contains("batch 2"), "section mixed fault did not use batched revisions: {scalls}")
+    let after = scp.write_batch(
+        RecordKind.Chunk,
+        [(at(1), Contents.Sections(older1)), (at(2), Contents.Sections(older2))],
+        mut sw.lines,
+        [some(times[0]), some(times[0])],
+    )
+    check(after == [Checkpointed.Saved, Checkpointed.Saved], "older saves after give_writes fault: {after}")
+    holds_chunk(sw.provider, 1, newer1.copy(), "accepted chunk 1")
+    let after_p = sw.provider.after_a_crash()
+    after_p.refuse([])
+    _ = chunks.close()
+    _ = sw.close()
+    let recovered = next_start(sw.case, sw.id.world, after_p, true, "02-00-00", mut sw.lines)
+    check(if let Recovery.Done(_) = recovered { true } else { false }, "recovery after give_writes fault: {sw.lines}")
+    holds_chunk(after_p, 1, newer1, "accepted chunk 1 after recovery")
+    holds_chunk(after_p, 2, newer2, "retried chunk 2 after recovery")
+}
+
 pub fn main() {
     let dir = temp_dir()!
     for ends in [false, true] { stop_without_a_mark(dir, ends) }
@@ -4214,6 +4393,8 @@ pub fn main() {
     flushed_with_a_broken_journal(dir)
     refused_sections(dir, true)
     refused_sections(dir, false)
+    batched_revisions_mixed_outcomes(dir)
+    batched_failed_item_forgets_its_time(dir)
     first_saves_through_a_crash(dir)
     journal_checks_the_bytes(dir)
     past_the_limit(dir)
