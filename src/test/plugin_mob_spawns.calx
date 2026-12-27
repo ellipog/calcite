@@ -1,0 +1,587 @@
+/// Checks that a plugin's mobs spawn by themselves where their type's `spawns` says (CAL-3394, D2737), on
+/// a live server, natively and on Wasmtime. They come after a biome's own in its lists, in the order of
+/// the types' numbers, and stay there under a timeline's layer. Beside a server whose lists have the
+/// mobs they're made on in their place, every tick is the same. One of another category than its base's
+/// goes by its own, for the caps too, and guards are asked of its own type. Chunks have them as they
+/// generate, and keep them. A recording plays back the same on one worker and on four, by region and
+/// with mobs' turns split. A `spawns` that doesn't read is refused.
+module test.plugin_mob_spawns
+
+import calcite.{main as server_main}
+import nbt.snbt.{parse}
+import pack.repository.{Setup as PackSetup}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.registries.{MOB_BASES}
+import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.state.{State}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.network.{Network}
+import std.env.{variable}
+import std.fs.{copy_dir_all, current_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import std.process.{Command, Stdio, current_exe, exit}
+import std.thread.{sleep}
+import storage.level.{DataPacks, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, load_vanilla_data_for, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import test.support.server_console.{Console, give_settings, give_vanilla}
+import world.entity_facts.{CREATURE, MONSTER}
+import world.natural.{Mobs, Spawner}
+
+const ID: str = "wild"
+const SEEDS: i64 = 7919
+
+const WILD: str = ##"
+import calcite.{AbiError, BlockPos, GlobalCtx, REGISTRY_ENTITY_TYPE, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.attrs.{command, entity, plugin}
+import calcite.kit.{Part, Text, to_bytes}
+import calcite.world_tools.{ACT_MOB_SPAWN, Guard, mask_of, set_guards}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "wild", name: "Wild", version: "1.0.0", api: "1.20")
+pub struct Wild {
+    boar: Boar
+    ghoul: Ghoul
+    lurker: Lurker
+    sentry: Sentry
+    roamer: Roamer
+    tame: Tame
+    warding: Warding
+    wrong: Wrong
+}
+
+@entity("wild:boar")
+pub struct Boar {
+    pub mob: String = #"{base:'minecraft:pig',spawns:[{biomes:'plains',weight:100,min:2,max:4},{biomes:['minecraft:taiga','#is_forest'],weight:7}]}"#
+}
+
+// In the plains by a tag. Not made on a zombie, which a plugin's never rides a chicken as vanilla's does.
+@entity("wild:ghoul")
+pub struct Ghoul {
+    pub mob: String = #"{base:'minecraft:skeleton',spawns:[{biomes:['#minecraft:has_structure/village_plains','wild:nowhere','#wild:nothing'],weight:400,min:1,max:3}]}"#
+}
+
+// A cow, which wants light and grass, among the monsters.
+@entity("wild:lurker")
+pub struct Lurker {
+    pub category: String = "monster"
+    pub mob: String = #"{base:'minecraft:cow',spawns:[{biomes:'minecraft:desert',weight:2000,min:4}]}"#
+}
+
+// Vanilla's never spawn by themselves.
+@entity("wild:sentry")
+pub struct Sentry {
+    pub category: String = "creature"
+    pub mob: String = #"{base:'minecraft:iron_golem',spawns:[{biomes:'minecraft:desert',weight:2000}]}"#
+}
+
+// Nearly every animal of new chunks where it's in the biome.
+@entity("wild:roamer")
+pub struct Roamer {
+    pub mob: String = #"{base:'minecraft:pig',spawns:[{biomes:['#minecraft:is_forest','#minecraft:is_taiga','#minecraft:is_savanna','#minecraft:is_hill','#minecraft:is_jungle','#minecraft:is_mountain'],weight:10000,min:4}]}"#
+}
+
+@entity("wild:tame")
+pub struct Tame {
+    pub mob: String = #"{base:'minecraft:pig'}"#
+}
+
+fn warded(ctx: RegionCtx, on: i32) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    var guards = List<Guard>()
+    if on > 0 { guards.push(Guard { min: BlockPos { x: -300, y: -64, z: -300 }, max: BlockPos { x: 300, y: 100, z: 300 }, deny: mask_of([ACT_MOB_SPAWN]), mobs: [String("wild:lurker")] }) }
+    try set_guards(ctx, world, guards)
+}
+
+@command("warding")
+pub fn warding(ctx: RegionCtx, on: i32) -> Text { return Text.plain(match warded(ctx, on) { ok => "warded", err(e) => "failed {e.code}" }) }
+
+pub struct Wrong {}
+
+impl Part for Wrong {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // One on each base, in a biome no world here has. A zombie or a spider by itself may be part of a jockey in vanilla,
+        // and an iron golem is in no category that spawns.
+        for base in ["zombie", "skeleton", "spider", "cow", "pig", "sheep", "chicken", "wolf", "creeper", "enderman", "iron_golem"] {
+            let spawns = if base == "iron_golem" or base == "zombie" or base == "spider" { "" } else { ",spawns:[\{biomes:'minecraft:the_void',weight:100,max:2\}]" }
+            let ok(definition) = parse_snbt("\{mob:\{base:'minecraft:{base}'{spawns}\}\}") else panic("{base} doesn't read")
+            _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, String(base), to_bytes(definition))
+        }
+        for rest in [
+            #"mob:{base:'minecraft:pig',spawns:'plains'}"#,
+            #"mob:{base:'minecraft:pig',spawns:[{weight:1}]}"#,
+            #"mob:{base:'minecraft:pig',spawns:[{biomes:[],weight:1}]}"#,
+            #"mob:{base:'minecraft:pig',spawns:[{biomes:'plains'}]}"#,
+            #"mob:{base:'minecraft:pig',spawns:[{biomes:'plains',weight:0}]}"#,
+            #"mob:{base:'minecraft:pig',spawns:[{biomes:'plains',weight:10001}]}"#,
+            #"mob:{base:'minecraft:pig',spawns:[{biomes:'plains',weight:1.5d}]}"#,
+            #"mob:{base:'minecraft:pig',spawns:[{biomes:'plains',weight:1,min:3,max:2}]}"#,
+            #"mob:{base:'minecraft:pig',spawns:[{biomes:'plains',weight:1,max:65}]}"#,
+            #"mob:{base:'minecraft:pig',spawns:[{biomes:'plains',weight:1,light:3}]}"#,
+            #"mob:{base:'minecraft:pig',spawns:[{biomes:'Not One',weight:1}]}"#,
+            #"mob:{base:'minecraft:iron_golem',spawns:[{biomes:'plains',weight:1}]}"#,
+            #"summonable:0b,mob:{base:'minecraft:pig',spawns:[{biomes:'plains',weight:1}]}"#,
+        ] {
+            let ok(definition) = parse_snbt("\{{rest}\}") else panic("{rest} doesn't read")
+            match ctx.registry_register(REGISTRY_ENTITY_TYPE, String("wrong"), to_bytes(definition)) {
+                ok(_) => panic("a type took {rest}"),
+                err(e) => if e.code != STATUS_BAD_ARGUMENT { fail e },
+            }
+        }
+    }
+}
+"##
+
+fn check(okay: bool, reason: String) {
+    if not okay { panic(reason) }
+}
+
+fn wasmtime() -> bool {
+    var notes = List<String>()
+    return match locate(none, true, join(current_dir()!, "cache"), mut notes) {
+        ok(_) => true,
+        err(_) => {
+            if variable("CI") != none { panic("missing Wasmtime") }
+            false
+        },
+    }
+}
+
+// A host for a copy of the plugin in `dir` of its own, `name`, as a native library binds to one host
+// in a process.
+fn host_for(dir: String, name: String, wasm: bool, replays: bool = false) -> PluginHost {
+    let plugins = join(dir.copy(), "plugins-{name}")
+    copy_dir_all(join(dir.copy(), "plugins"), plugins.copy())!
+    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"), universe: join(dir, "universe-{name}"), trusted: [String(ID)], replays: replays }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.before_packs(settings)
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+// A server with the plugin at midnight, where nothing spawns yet, and where `/reload` looks for data packs
+// in `packs`.
+fn started(dir: String, name: String, wasm: bool, record: bool = false, packs: String? = none) -> Rig {
+    let (loaded, host) = load_vanilla_data_for(host_for(dir.copy(), name.copy(), wasm))
+    var vanilla = loaded
+    if let folder = packs {
+        make_dir_all(folder.copy())!
+        vanilla.world.packs_setup = some(PackSetup { datapacks: folder.copy(), make: false, safe: false, init: true, features: VANILLA_FEATURES, config: DataPacks { enabled: [String("vanilla")], disabled: [] } })
+        vanilla.world.allow = some(AllowList.nothing())
+    }
+    let net = Net.new()!
+    var server = open_server_on(vanilla, if record { Link.record(net) } else { Link.live(net) }, join(dir, "world-{name}"), true)
+    server.seed_entities_from(SEEDS)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    if packs != none { rig.server.find_packs_at_start() }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule advance_weather false", "time set midnight", "weather clear", "difficulty normal"] { rig.console(String(c)) }
+    rig.tick_n(20)
+    return rig
+}
+
+// Mobs spawn from now on, and monsters too, which wait for the difficulty to be set after the rule's
+// been off.
+fn spawning(rig: mut Rig) {
+    for c in ["gamerule spawn_mobs true", "difficulty easy", "difficulty normal"] { rig.console(String(c)) }
+}
+
+// Steve in the middle, whom nothing hurts, with every chunk about loaded.
+fn settled(rig: mut Rig) {
+    _ = rig.join(String("Steve"))
+    for c in ["effect give Steve resistance infinite 4 true", "tp Steve 8.5 -60 8.5"] { rig.console(String(c)) }
+    rig.tick_n(3)
+    rig.accept_pending(0)
+    rig.tick_n(60)
+}
+
+fn mobs_of(server: mut Network) -> List<String> {
+    var out = server.mob_snapshot_for_test(0)
+    for (p, _, _, _, _) in server.entity_turns(0) { out.push("{p.id} {p.kind} {p.uuid} {p.x} {p.y} {p.z}") }
+    return out
+}
+
+fn count(rig: Rig, kind: String) -> i32 {
+    var n: i32 = 0
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.kind == kind { n += 1 }
+    }
+    return n
+}
+
+// How many of them are in the chunks whose entities tick, as those in others stay whatever they are.
+fn ticking(rig: Rig, kind: str) -> i32 {
+    var n: i32 = 0
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.kind == kind and p.x > -31.0 and p.x < 47.0 and p.z > -31.0 and p.z < 47.0 { n += 1 }
+    }
+    return n
+}
+
+// The last ID a mob of `kind` has had.
+fn newest(rig: Rig, kind: str) -> i32 {
+    var id: i32 = 0
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.kind == kind { id = id.max(p.id) }
+    }
+    return id
+}
+
+fn cleared(rig: mut Rig) {
+    for _ in 0..2 {
+        rig.console("kill @e[type=!player]")
+        rig.tick_n(25)
+    }
+}
+
+// The plugin's in a biome's list of `category`, each its type's number with its weight, all after
+// vanilla's.
+fn plugins_in(mobs: Mobs, biome: usize, category: i32) -> List<(i32, i32)> {
+    var out = List<(i32, i32)>()
+    let held = mobs.by_biome[biome].lists[usize.wrap(category)] else return out
+    var total: i32 = 0
+    for s in held {
+        total += s.weight
+        if s.plugin_kind >= 0 { out.push((s.plugin_kind, s.weight)) } else { check(out.is_empty(), "biome {biome}: one of vanilla's after a plugin's") }
+    }
+    check(mobs.by_biome[biome].totals[usize.wrap(category)] == total, "biome {biome}: a total that isn't {total}")
+    return out
+}
+
+// The biome's lists with the types the plugin's are made on in their place.
+fn as_vanilla(mobs: Mobs) -> Mobs {
+    var out = mobs.copy()
+    for settings in mut out.by_biome {
+        for held in mut settings.lists {
+            var list = List<Spawner>()
+            let was = held.copy() else continue
+            for s in was {
+                var plain = s.copy()
+                plain.plugin_kind = -1
+                list.push(plain)
+            }
+            held = some(list)
+        }
+    }
+    return out
+}
+
+fn place_of(biomes: List<String>, name: str) -> usize {
+    return biomes.position(|b| b == name) ?? panic("no {name}")
+}
+
+fn lists(dir: String, wasm: bool) {
+    let packs = join(dir.copy(), "packs")
+    var rig = started(dir, String("lists"), wasm, packs: some(packs.copy()))
+    spawning(mut rig)
+    settled(mut rig)
+    let mobs = rig.server.mobs_for_test(0)
+    let biomes = rig.server.biome_names_for_test()
+    let (boar, ghoul, lurker, sentry, roamer) = (rig.server.plugin_mob_for_test("wild:boar"), rig.server.plugin_mob_for_test("wild:ghoul"), rig.server.plugin_mob_for_test("wild:lurker"), rig.server.plugin_mob_for_test("wild:sentry"), rig.server.plugin_mob_for_test("wild:roamer"))
+    let plains = place_of(biomes, "minecraft:plains")
+    check(plugins_in(mobs, plains, CREATURE) == [(boar, 100)], "the plains' creatures: {plugins_in(mobs, plains, CREATURE)}")
+    check(plugins_in(mobs, plains, MONSTER) == [(ghoul, 400)], "the plains' monsters: {plugins_in(mobs, plains, MONSTER)}")
+    for name in ["minecraft:taiga", "minecraft:forest", "minecraft:birch_forest"] { check(plugins_in(mobs, place_of(biomes, name), CREATURE) == [(boar, 7), (roamer, 10000)], "{name}: {plugins_in(mobs, place_of(biomes, name), CREATURE)}") }
+    let desert = place_of(biomes, "minecraft:desert")
+    check(plugins_in(mobs, desert, MONSTER) == [(lurker, 2000)] and plugins_in(mobs, desert, CREATURE) == [(sentry, 2000)], "the desert's")
+    let swamp = place_of(biomes, "minecraft:swamp")
+    check(plugins_in(mobs, swamp, CREATURE).is_empty() and plugins_in(mobs, swamp, MONSTER).is_empty(), "the swamp's")
+
+    // A timeline's layer that has other creatures in place of the biome's leaves the plugins' after them,
+    // and one that has none of theirs leaves each once.
+    var timed = mobs.copy()
+    timed.retime([parse("\{spawns_by_category:\{creature:[\{type:\"minecraft:wolf\",weight:3,count:1\}]\}\}")!])
+    check(plugins_in(timed, plains, CREATURE) == [(boar, 100)] and timed.by_biome[plains].totals[usize.wrap(CREATURE)] == 103, "under a layer: {plugins_in(timed, plains, CREATURE)}")
+    timed.retime([parse("\{modifier:\"overlay\",argument:\{spawns_by_category:\{ambient:[]\}\}\}")!])
+    check(plugins_in(timed, plains, CREATURE) == [(boar, 100)] and plugins_in(timed, plains, MONSTER) == [(ghoul, 400)], "under another layer")
+    timed.retime([])
+    check(plugins_in(timed, plains, CREATURE) == [(boar, 100)] and timed.by_biome[plains].totals == mobs.by_biome[plains].totals, "with no layer again")
+
+    // The plains with the desert's mobs, by day, when no monster of vanilla's but a slime comes.
+    cleared(mut rig)
+    var swapped = mobs.copy()
+    swapped.by_biome[plains] = mobs.by_biome[desert].copy()
+    rig.server.lend_mobs_for_test(0, swapped)
+    rig.console("time set noon")
+    rig.console("kill @e[type=!player]")
+    rig.server.set_record_spawn_state_for_test(true)
+    rig.tick_n(500)
+    let (lurkers, sentries) = (count(rig, String("wild:lurker")), count(rig, String("wild:sentry")))
+    check(lurkers > 10 and sentries > 0, "{lurkers} lurkers and {sentries} sentries: {rig.server.last_spawn_state_for_test()!.counts} {mobs_of(mut rig.server)}")
+    let counts = rig.server.last_spawn_state_for_test()!.counts
+    let slimes = count(rig, String("minecraft:slime"))
+    // The state's of the last tick's start, and one more pack may have come since.
+    check((lurkers + slimes - counts[usize.wrap(MONSTER)]).abs() <= 8 and counts[usize.wrap(CREATURE)] > 0, "counted {counts} of {lurkers} lurkers, {slimes} slimes and {sentries} sentries")
+    // No more than a cap's worth.
+    rig.tick_n(300)
+    let later = count(rig, String("wild:lurker"))
+    check(later <= 80, "{later} lurkers")
+
+    // What guards say of its own type.
+    rig.send(0, packet(ServerboundChatCommand { command: String("warding 1") }, State.Play))
+    rig.tick_n(3)
+    // Those in chunks whose entities don't tick stay, so only new ones count.
+    cleared(mut rig)
+    let last = newest(rig, "wild:lurker")
+    rig.tick_n(100)
+    check(newest(rig, "wild:lurker") == last, "a lurker came where they're guarded")
+    rig.send(0, packet(ServerboundChatCommand { command: String("warding 0") }, State.Play))
+    rig.tick_n(100)
+    check(newest(rig, "wild:lurker") > last, "no lurkers with the guard gone")
+    check(count(rig, String("wild:tame")) == 0, "a type that has no spawns came")
+
+    // Far from any player, a cow among the monsters goes, as a monster does, and a golem among the
+    // creatures stays.
+    rig.console("summon wild:sentry 12.5 -60 12.5")
+    rig.tick()
+    check(ticking(rig, "wild:lurker") > 0, "no lurkers near")
+    rig.console("tp Steve 8.5 200 8.5")
+    rig.tick_n(3)
+    check(ticking(rig, "wild:lurker") == 0 and ticking(rig, "wild:sentry") > 0, "{ticking(rig, "wild:lurker")} lurkers and {ticking(rig, "wild:sentry")} sentries far from Steve")
+
+    // `/reload` takes in the biomes of a tag that a new data pack fills.
+    let pack = join(packs, "more")
+    make_dir_all(join(pack.copy(), "data/wild/tags/worldgen/biome"))!
+    write_text(join(pack.copy(), "pack.mcmeta"), String(#"{"pack":{"description":"more","min_format":129,"max_format":129}}"#))!
+    write_text(join(pack, "data/wild/tags/worldgen/biome/nothing.json"), String(#"{"values":["minecraft:swamp"]}"#))!
+    rig.console("reload")
+    rig.tick_n(40)
+    let again = rig.server.mobs_for_test(0)
+    check(plugins_in(again, swamp, MONSTER) == [(ghoul, 400)] and plugins_in(again, swamp, CREATURE).is_empty(), "the swamp's after a reload: {plugins_in(again, swamp, MONSTER)}")
+    check(plugins_in(again, plains, MONSTER) == [(ghoul, 400)] and plugins_in(again, plains, CREATURE) == [(boar, 100)], "the plains' after a reload")
+    if not again.fixed.is_empty() { check(again.fixed[swamp].totals == again.by_biome[swamp].totals, "the swamp's under no layer after a reload") }
+    check(not rig.clients[0].closed, "Steve left")
+    stopped(mut rig)
+}
+
+// Both servers' mobs are the same after each of `ticks` ticks.
+fn alike(a: mut Rig, b: mut Rig, ticks: i32) {
+    for t in 0..ticks {
+        a.tick()
+        b.tick()
+        let (ours, theirs) = (a.server.mob_snapshot_for_test(0), b.server.mob_snapshot_for_test(0))
+        for k in 0..ours.len().min(theirs.len()) { check(ours[k] == theirs[k], "tick {t}: {ours[k]}, beside vanilla's {theirs[k]}") }
+        check(ours.len() == theirs.len(), "tick {t}: {ours.len()} mobs, beside vanilla's {theirs.len()}")
+        check(a.server.peek_level_random_for_test(0) == b.server.peek_level_random_for_test(0), "tick {t}: the level's random")
+    }
+}
+
+// A plugin's mob on each base beside vanilla's: from a spawner on the ground and one in water, with light
+// rules of their own, then by itself.
+fn every_base(a: mut Rig, b: mut Rig) {
+    for ours in [true, false] {
+        var commands = List<String>()
+        for c in ["time set midnight", "kill @e[type=!player]"] { commands.push(String(c)) }
+        for k in 0usize..MOB_BASES.len() * 2 {
+            let base = MOB_BASES[k / 2][10..]
+            let wet = k % 2 == 1
+            let (x, z) = ([-3, 1, 5, 11, 15, 19][k % 6], [-1, 3, 13, 17][k / 6])
+            if wet { commands.push("fill {x - 1} -63 {z - 1} {x + 1} -61 {z + 1} water") }
+            commands.push("setblock {x} {if wet { -62 } else { -60 }} {z} spawner\{SpawnData:\{entity:\{id:\"{if ours { "wild" } else { "minecraft" }}:{base}\",NoAI:1b\},custom_spawn_rules:\{block_light_limit:[0,15],sky_light_limit:[0,15]\}\},Delay:1s,MinSpawnDelay:10s,MaxSpawnDelay:20s,SpawnCount:4s,SpawnRange:1s\}")
+        }
+        for c in commands {
+            if ours { a.console(c) } else { b.console(c) }
+        }
+    }
+    alike(mut a, mut b, 100)
+    for named in MOB_BASES {
+        let base = named[10..]
+        check(count(a, "wild:{base}") > 0, "no {base} from a spawner")
+    }
+    let void = place_of(a.server.biome_names_for_test(), "minecraft:the_void")
+    let plains = place_of(a.server.biome_names_for_test(), "minecraft:plains")
+    var swapped = a.server.mobs_for_test(0)
+    swapped.by_biome[plains] = swapped.by_biome[void].copy()
+    b.server.lend_mobs_for_test(0, as_vanilla(swapped))
+    a.server.lend_mobs_for_test(0, swapped)
+    a.console("fill -4 -63 -4 20 -60 20 air replace spawner")
+    b.console("fill -4 -63 -4 20 -60 20 air replace spawner")
+    // A slime that's killed leaves smaller ones, till the third time.
+    for _ in 0..2 {
+        cleared(mut a)
+        cleared(mut b)
+    }
+    alike(mut a, mut b, 450)
+    var kinds = 0
+    for named in MOB_BASES {
+        if count(a, "wild:{named[10..]}") > 0 { kinds += 1 }
+    }
+    check(kinds >= 3, "only {kinds} bases' came by themselves")
+}
+
+// The plugin's mobs on one server come as those they're made on do on another whose lists have them in
+// the same places, tick for tick.
+fn beside_vanilla(dir: String, wasm: bool) {
+    var a = started(dir.copy(), String("ours"), wasm)
+    var b = started(dir, String("twin"), wasm)
+    settled(mut a)
+    settled(mut b)
+    spawning(mut a)
+    spawning(mut b)
+    a.tick()
+    b.tick()
+    cleared(mut a)
+    cleared(mut b)
+    let plain = as_vanilla(b.server.mobs_for_test(0))
+    b.server.lend_mobs_for_test(0, plain)
+    for r in [0, 1] {
+        for c in ["kill @e[type=!player]", if r == 0 { "time set midnight" } else { "time set noon" }] {
+            a.console(String(c))
+            b.console(String(c))
+        }
+        alike(mut a, mut b, 450)
+        let came = if r == 0 { count(a, String("wild:ghoul")) } else { count(a, String("wild:boar")) }
+        check(came > 3, "only {came}, round {r}: {mobs_of(mut a.server)}")
+        check(count(b, String("wild:ghoul")) == 0 and count(b, String("wild:boar")) == 0, "the plugin's beside themselves")
+    }
+    every_base(mut a, mut b)
+    stopped(mut a)
+    stopped(mut b)
+}
+
+// Two players far apart, whose regions' mobs spawn side by side, played back on one worker and on four.
+fn by_region(dir: String, runtime: String, split: bool) {
+    let wasm = runtime == "wasm"
+    let name = if split { "split" } else { "regions" }
+    var rig = started(dir.copy(), String(name), wasm, record: true)
+    check(rig.server.use_parallel_regions(true), "parallel-regions didn't turn on")
+    if split { rig.server.split_entities_for_test() }
+    _ = rig.join(String("Steve"))
+    _ = rig.join(String("Alex"))
+    for c in ["effect give @a resistance infinite 4 true", "tp Steve 8.5 -60 8.5", "tp Alex 1032.5 -60 8.5"] { rig.console(String(c)) }
+    rig.tick_n(3)
+    for k in 0usize..2 { rig.accept_pending(k) }
+    rig.tick_n(40)
+    spawning(mut rig)
+    var most: usize = 0
+    for _ in 0..450 {
+        rig.tick()
+        most = most.max(rig.server.spawn_region_count_for_test(0))
+    }
+    check(split or most > 1, "the regions' mobs never spawned side by side")
+    let ended = mobs_of(mut rig.server)
+    check(count(rig, String("wild:ghoul")) > 3 and count(rig, String("wild:boar")) > 0, "{name}: {count(rig, String("wild:ghoul"))} ghouls and {count(rig, String("wild:boar"))} boars")
+    _ = rig.server.take_logs()
+    let tape = rig.server.take_log()
+    stopped(mut rig)
+    let original = unsafe { workers() }
+    for threads in [1usize, 4usize] {
+        set_workers(threads)
+        let (vanilla, host) = load_vanilla_data_for(host_for(dir.copy(), "{name}-{threads}", wasm, true))
+        var replay = open_server_on(vanilla, Link.replay(tape.copy())!, join(dir.copy(), "world-{name}-{threads}"), true, false)
+        check(replay.use_parallel_regions(true), "parallel-regions didn't turn on")
+        if split { replay.split_entities_for_test() }
+        replay.seed_entities_from(SEEDS)
+        replay.install_plugins(host)
+        _ = replay.take_logs()
+        let report = replay.replay_all()
+        check(report.same() and report.compared > 1000, "{runtime} on {threads} workers: {report.to_string()}")
+        let now = mobs_of(mut replay)
+        check(now == ended, "{runtime} on {threads} workers: {now}, live {ended}")
+        if let d = mut replay.driver.value { d.host.shutdown() }
+        println("{runtime}: {name} on {threads} workers: {report.to_string()}")
+    }
+    set_workers(original)
+}
+
+// A real server in `startup`, ready for commands.
+fn server_at(startup: String) -> Console {
+    let exe = variable("CALCITE_TEST_SERVER") ?? current_exe()
+    let command = Command.new(exe).args(["--port", "0"]).dir(startup).env("CALCITE_CI_ROLE", "server")
+    var console = Console { server: command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()! }
+    console.hear(0, "Done (")
+    return console
+}
+
+// Whether `server` has any of `kind`, asked till it says so.
+fn has_some(server: mut Console, kind: str) {
+    for _ in 0..240 {
+        let from = server.lines.len()
+        server.enter("execute if entity @e[type={kind}]")
+        server.hear(from, "Test ")
+        if server.heard(from, "Test passed") { return }
+        unsafe { sleep(500000000) }
+    }
+    server.give_up("no {kind}")
+}
+
+// The animals of new chunks, with no player there, whom others would come for, and the same after a
+// restart.
+fn with_new_chunks(dir: String) {
+    let startup = join(dir.copy(), "startup")
+    give_vanilla(startup.copy())
+    give_settings(startup.copy(), String("crash-guard=false\nlanguage=en\n"))
+    write_text(join(startup.copy(), "server.properties"), "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nlevel-seed=1234\n")!
+    copy_dir_all(join(dir, "plugins"), join(startup.copy(), "plugins"))!
+    var server = server_at(startup.copy())
+    // Mostly forest and taiga with this seed.
+    server.enter(String("forceload add -784 0 -625 159"))
+    has_some(mut server, "wild:roamer")
+    server.stop()
+    var later = server_at(startup)
+    has_some(mut later, "wild:roamer")
+    later.stop()
+}
+
+fn exercise(dir: String, runtime: String) {
+    let wasm = runtime == "wasm"
+    if wasm and not wasmtime() {
+        println("no Wasmtime, skipping it")
+        return
+    }
+    if not wasm { with_new_chunks(dir.copy()) }
+    lists(dir.copy(), wasm)
+    beside_vanilla(dir.copy(), wasm)
+    by_region(dir.copy(), runtime.copy(), false)
+    by_region(dir, runtime.copy(), true)
+    println("{runtime}: a plugin's mobs spawned by themselves")
+}
+
+pub fn main() {
+    if variable("CALCITE_CI_ROLE") == some(String("server")) {
+        if let err(e) = server_main() {
+            eprintln(e)
+            exit(1)
+        }
+        return
+    }
+    if let dir = variable("CALCITE_MOB_SPAWNS_DIR") {
+        exercise(dir, variable("CALCITE_MOB_SPAWNS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_MOB_SPAWNS_FIXTURES")
+    let publish = "CALCITE_BUILD_MOB_SPAWNS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            check(build_plugin(dir.copy(), ID, String(WILD), "\"registries\", \"commands\", \"world_write\"", runtime == "wasm", "1.20"), "building the plugin needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+            remove_dir_all(dir)!
+            continue
+        }
+        // Native libraries stay mapped till the process that loaded them exits, which on Windows
+        // keeps their files.
+        let child = Command.new(current_exe()).arg("plugin_mob_spawns").env("CALCITE_MOB_SPAWNS_DIR", dir.copy()).env("CALCITE_MOB_SPAWNS_RUNTIME", String(runtime)).output()!
+        check(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+        print(child.text())
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

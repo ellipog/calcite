@@ -138,6 +138,7 @@ pub struct Brute {
 | `name` | Vad den heter när en klient saknar översättning för typen. |
 | `goals` | Vad den gör: `'base'` (standard), `'none'` eller en [lista med mål](#goals-of-its-own). |
 | `sounds` | Hur den låter: `ambient`, `hurt`, `death` och `step`, var och en ID:t för ett ljud eller `'none'` (standard är basens), och `ambient_interval`, hur många tick den minst är tyst efter ett omgivningsljud. Ett ID som inte är `minecraft:` hörs av spelare vars resurspaket har det. Från API 1.38. |
+| `spawns` | Var den [spawnar av sig själv](#spawning-by-itself) (standard är ingenstans). Från API 1.39. |
 
 Utöver `mob` kan en sådan typ ha `callbacks` (enbart `interact`), `category`, `summonable` och samma `template`, `width`, `height` och `eye_height` som basen. Att registrera den med en annan nyckel, även inuti `mob`, returnerar `bad_argument`.
 
@@ -147,7 +148,7 @@ Utöver `mob` kan en sådan typ ha `callbacks` (enbart `interact`), `category`, 
 - **När en spelare använder den** gör den det basen gör, om inte dess [`interact`-återanrop](registries.md#callbacks) hanterar användningen. Ett klick kan anropa det för huvudhanden och sedan för den andra handen, så kontrollera `hand`.
 - **Bytet** kommer från loot-tabellen `<namespace>:entities/<path>` när pluginens eller världens datapaket har den, annars från basens.
 - **Den förblir vad den är.** Vatten, pudersnö och blixtar gör den inte till en annan mobb, den kallar inte på förstärkning och rider inte på en annan mobb när den dyker upp. Den förökar sig bara med sin egen typ.
-- **Mobbgränserna** räknar den i dess `category` (standard är basens). Den dyker inte upp av sig själv.
+- **Mobbgränserna** räknar den i dess `category` (standard är basens). Den spawnar av sig själv bara där [`spawns`](#spawning-by-itself) säger det.
 - **Klienter** ser basen, om de inte känner till typen genom sin ommappning.
 
 Anrop och anspråk som tar dess ID, och återanropet `interact`, kom med API 1.36.
@@ -190,6 +191,32 @@ Varje mål har en `priority` från 0 till 1 000, där den lägsta går först, o
 `target` är `minecraft:player` eller en av vanilla-mobbarna och gäller aldrig mobbens egen typ. Farterna multipliceras med dess rörelsefart och är högst 3. Målen körs utan anrop till din plugin, och `goal_add`, `goal_remove` och `goal_move` fungerar tillsammans med dem, med namnen här. `goals` kom med API 1.37.
 
 Gränserna: `distance` är 1 till 64, `interval` 0 till 1 200 tick och `chance` 0 till 1, och en typ kan ha högst 32 mål. En typ som går över någon av dem registreras inte: `bad_argument`.
+
+### Att spawna av sig själv {#spawning-by-itself}
+
+`spawns` listar de biom där mobben kommer av sig själv, som vanillas mobbar gör:
+
+```calx
+@entity("brutes:boar")
+pub struct Boar {
+    pub mob: String = #"{base:'minecraft:pig',spawns:[
+        {biomes:'#minecraft:is_forest',weight:10,min:2,max:4},
+        {biomes:['minecraft:plains','minecraft:meadow'],weight:3}
+    ]}"#
+}
+```
+
+| Nyckel | Vad den är |
+| --- | --- |
+| `biomes` | Ett biom, en biomtagg med `#` framför eller en lista med sådana. Det som inte finns i världen hoppas över. |
+| `weight` | Hur ofta den väljs bland mobbarna i sin `category` där, från 1 till 10 000. Vanillas gris har 10 på slätterna. |
+| `min`, `max` | Hur många som kommer i en flock, från 1 till 64 (standard är 1, och för `max` samma som `min`). Utanför nya chunkar slutar en flock vid det mesta basen kommer i, oftast 4. |
+
+- **Ljus, mark och plats** är som för basen: en som är gjord på en zombie behöver mörker, och en som är gjord på en ko behöver gräs och ljus. Dess `scale` räknas inte med.
+- **Dess `category`** avgör hur ofta det prövas. Ett `monster` kan komma varje tick, medan en `creature` kommer i nya chunkar och sedan var 400:e tick. Inget i `misc`, järngolemens, spawnar av sig själv, så en typ gjord på den behöver en annan `category`. Är den en annan än basens avgör den också vilka som stannar: en `creature` blir kvar, och alla andra försvinner när ingen spelare är i närheten.
+- **Byggnadsverk** med egna mobbar, till exempel en netherfästning, får bara dem.
+
+En typ har högst 32 poster. En med ett värde utanför sitt område, eller som inte är `summonable`, registreras inte: `bad_argument`. `spawns` kom med API 1.39.
 
 ### Spawnägg och spawners {#spawn-eggs-and-spawners}
 
