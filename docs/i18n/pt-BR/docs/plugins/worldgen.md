@@ -54,7 +54,20 @@ As chamadas rodam em várias threads de trabalho ao mesmo tempo, então o proved
 
 Depois que o plugin é desativado, nenhum chunk novo é gerado nas dimensões em que ele gera até o servidor reiniciar com um plugin que funcione. Nem a próxima reivindicação nem o vanilla assume, porque os chunks deles não combinariam com o resto do mundo. Os chunks já salvos continuam carregando.
 
-O mundo guarda em `data/calcite/generators.dat`, na pasta dele, quais plugins geram cada uma das dimensões, com as versões e a ordem em que são executados. O servidor salva o arquivo antes de gerar o primeiro chunk e o compara a cada início. Ele avisa quando um plugin sumiu, gera menos do que antes, tem outra versão ou é executado em outra ordem, porque aí os chunks novos podem não combinar com os salvos. Um plugin novo para o mundo é adicionado. Se ele fosse substituir um que já gerou parte do mundo, o antigo continua, sejam quais forem as prioridades. Para trocar, fixe o novo em `plugins/overrides.toml`. Se o arquivo estiver danificado, o servidor não inicia até você restaurar uma cópia ou apagá-lo. Um mundo em que nenhum plugin gera não tem esse arquivo.
+O mundo guarda em `data/calcite/generators.dat`, na pasta dele, quais plugins geram cada uma das dimensões, com as versões e a ordem em que são executados. O servidor salva o arquivo antes de salvar o primeiro chunk e o compara a cada início. Um plugin novo para o mundo é adicionado. Se ele fosse substituir um que já gerou parte do mundo, o antigo continua, sejam quais forem as prioridades. Um mundo em que nenhum plugin gera não tem esse arquivo.
+
+O servidor não inicia se os chunks novos puderem não combinar com os salvos: quando um plugin do arquivo sumiu, gera menos do que antes, é executado em outra ordem ou tem uma versão que não continua a que está guardada ali, ou quando `plugins/overrides.toml` escolhe outro. Isso vale também para wrappers. Se um plugin abrir um mundo assim com o servidor em execução, só esse mundo fica fechado.
+
+Para continuar com os plugins instalados agora, coloque um arquivo vazio chamado `clear-generators` na pasta `data/calcite/` do mundo e inicie o servidor. Ele limpa a lista de todas as dimensões, remove esse arquivo e guarda a lista antiga ao lado da nova. Você precisa disso para trocar de gerador, para tirar um wrapper e para iniciar com uma lista danificada da qual não tem cópia.
+
+Se uma versão nova cria os mesmos chunks a partir da mesma seed, informe no `plugin.toml` quais versões ela continua:
+
+```toml
+[worldgen]
+continues = ">=1.4, <2"
+```
+
+Sem isso, os mundos que a versão antiga gerou não iniciam com a nova, e `/plugin update` e `/update --plugins` a deixam de fora se algum mundo na pasta do servidor precisar da antiga. Voltar para uma versão mais antiga também conta como mudança: depois de `/plugin rollback`, a versão mais antiga precisa citar a mais nova, ou a lista precisa ser limpa.
 
 [Mapas de mundos e geradores](../guide/maps.md) mostra como desenhar sem um servidor o que um gerador cria e como conferir se ele cria os mesmos chunks todas as vezes.
 

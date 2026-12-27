@@ -52,7 +52,7 @@ permissions = "ranks"
 
 针对某个维度的指定优先于 `*` 的指定。如果指定的插件没有相应声明，会记录日志并忽略该指定。
 
-已替换过某个世界部分区块的 `"worldgen"` 声明，优先于优先级更高的其他声明。只有在 `plugins/overrides.toml` 中指定才能改变这一点。见[世界生成](worldgen.md)。
+已替换过某个世界部分区块的 `"worldgen"` 声明，优先于优先级更高的其他声明。如果 `plugins/overrides.toml` 在那里指定了其他插件，则在清除该世界的生成器列表之前，服务端不会启动。见[世界生成](worldgen.md)。
 
 ## 调用 {#calls}
 

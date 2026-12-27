@@ -155,7 +155,7 @@ import std.plugin.{Stop, memory}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 import std.toml
-import storage.generators.{GeneratorPin, PinPart, PinnedDimension, compare_pins}
+import storage.generators.{GeneratorPin, PinPart, PinProblem, PinnedDimension, compare_pins, pin_problems}
 import storage.pin.{Pin, pin_first, pin_read}
 import world.chunk.{BlockStates, Chunk}
 
@@ -543,6 +543,9 @@ pub enum Notice {
     GeneratorReplaced(String, String, String, List<String>)
     /// It generates them with another version than before: its ID, that one and the one it has now.
     GeneratorChanged(String, String, String, List<String>)
+    /// It generated them with a version that the one it has now doesn't go on from: its ID and both
+    /// (CAL-3448).
+    GeneratorUnfit(String, String, String, List<String>)
     /// It generates part of these dimensions' chunks from now on: its ID and version.
     GeneratorAdded(String, String, List<String>)
     /// The plugins that generate these dimensions' chunks run in another order than before.
@@ -5490,6 +5493,41 @@ impl PluginHost {
             let i = chain[0].0
             out.push(GeneratorPin { plugin: self.plugins[i].manifest.id.copy(), version: self.version_of(i), target: kind.copy(), kind: PinPart.Feature(kind.copy()) })
         }
+        return out
+    }
+
+    // Whether the plugin `id`, at the version it has now, goes on with a world its version `was` made.
+    fn goes_on_from(self, id: String, was: String) -> bool {
+        let i = self.plugins.position(|p| p.manifest.id == id) else return false
+        return was == self.version_of(i) or self.plugins[i].manifest.goes_on_from(was)
+    }
+
+    /// Why the dimensions `keys` can't go on with the plugins that would generate them now, one line for
+    /// each plugin's reason: none where they can (CAL-3448). Where a disabled plugin has stopped a
+    /// dimension's generation, no chunk is made that could differ.
+    pub fn generator_problems(self, keys: List<String>) -> List<Notice> {
+        var gone = List<(String, String, List<String>)>()
+        var unfit = List<(String, String, String, List<String>)>()
+        var reordered = List<String>()
+        for key in keys {
+            let at = self.settings.generators.position(|one| one.dimension == key) else continue
+            if self.generation_stopped(key) or not self.lost_makers(key).is_empty() { continue }
+            for problem in pin_problems(self.settings.generators[at].pins, self.makers(key), |id, was| self.goes_on_from(id, was)) {
+                match problem {
+                    PinProblem.Missing(id, version) => {
+                        if let i = gone.position(|g| g.0 == id and g.1 == version) { gone[i].2.push(key.copy()) } else { gone.push((id.copy(), version.copy(), [key.copy()])) }
+                    },
+                    PinProblem.Version(id, was, version) => {
+                        if let i = unfit.position(|c| c.0 == id and c.1 == was) { unfit[i].3.push(key.copy()) } else { unfit.push((id.copy(), was.copy(), version.copy(), [key.copy()])) }
+                    },
+                    PinProblem.Order => reordered.push(key.copy()),
+                }
+            }
+        }
+        var out = List<Notice>()
+        for (id, version, dims) in gone { out.push(Notice.GeneratorGone(id.copy(), version.copy(), dims.copy())) }
+        for (id, was, version, dims) in unfit { out.push(Notice.GeneratorUnfit(id.copy(), was.copy(), version.copy(), dims.copy())) }
+        if not reordered.is_empty() { out.push(Notice.GeneratorsReordered(reordered)) }
         return out
     }
 

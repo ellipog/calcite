@@ -17,7 +17,7 @@ import protocol.ids.{DATA_VERSION}
 import registry.names.{Names}
 import registry.registries.{Registries}
 import server.log.{Entry}
-import std.bytes.{put_u32_le, put_u64_le}
+import std.bytes.{put_u32_le, put_u64_le, u64_be}
 import std.lz4.{compress_into as lz4_compress, decompress_into as lz4_decompress}
 import std.palette.{BitStorage, Error, Packed, PalettedContainer, Strategy}
 import std.text.mutf8.{decode as mutf8_decode}
@@ -603,6 +603,16 @@ fn slice_eq(arena: List<u8>, off: usize, bytes: List<u8>, start: usize, len: usi
     unsafe {
         let ap = arena.as_ptr().add(off)
         let bp = bytes.as_ptr().add(start)
+        if len >= 16 {
+            // The last group ends at the slice boundary, even for a short tail.
+            let last = len - 16
+            var i = 0usize
+            while i < last {
+                if u8x16.load(ap.add(i)).ne(u8x16.load(bp.add(i))).any() { return false }
+                i += 16
+            }
+            return u8x16.load(ap.add(last)).eq(u8x16.load(bp.add(last))).all()
+        }
         for i in 0usize..len {
             if ap.add(i).read() != bp.add(i).read() {
                 return false
@@ -5107,6 +5117,16 @@ fn rd_i64_safe(b: List<u8>, at: mut usize) -> i64? {
 fn is_plain_ascii(b: List<u8>, start: usize, len: usize) -> bool {
     unsafe {
         let bp = b.as_ptr().add(start)
+        if len >= 16 {
+            // Signed bytes greater than zero are precisely 0x01 through 0x7f.
+            let last = len - 16
+            var i = 0usize
+            while i < last {
+                if not u8x16.load(bp.add(i)).bitcast<i8x16>().gt(i8x16.zero()).all() { return false }
+                i += 16
+            }
+            return u8x16.load(bp.add(last)).bitcast<i8x16>().gt(i8x16.zero()).all()
+        }
         for i in 0usize..len {
             let c = bp.add(i).read()
             if c == 0u8 or c >= 128u8 {
@@ -5115,6 +5135,31 @@ fn is_plain_ascii(b: List<u8>, start: usize, len: usize) -> bool {
         }
     }
     return true
+}
+
+// The last group may overlap the one before it. Check every possible bad byte,
+// including zeros and high bytes, with different offsets in the two buffers.
+@test
+fn chunk_key_spans() {
+    for len in 0usize..66 {
+        let off = len % 11
+        let start = len % 7 + 1
+        var a: List<u8> = [0; off + len]
+        var b: List<u8> = [255; start + len]
+        for i in 0usize..len {
+            a[off + i] = if i % 2 == 0 { 1u8 } else { 127u8 }
+            b[start + i] = a[off + i]
+        }
+        assert(slice_eq(a, off, b, start, len) and is_plain_ascii(b, start, len))
+        for i in 0usize..len {
+            for c in [0u8, 128u8, 255u8] {
+                b[start + i] = c
+                assert(not slice_eq(a, off, b, start, len))
+                assert(not is_plain_ascii(b, start, len))
+            }
+            b[start + i] = a[off + i]
+        }
+    }
 }
 
 fn eq_key(b: List<u8>, start: usize, len: usize, want: str) -> bool {
@@ -5657,70 +5702,66 @@ fn ceil_log2_proto(n: usize) -> i32 {
     return bits
 }
 
+// A proto read falls back on any invalid index. Check all the indices in a long
+// together, leaving out the unused bits at the top of each long.
+struct PackedLimit {
+    whole: usize = 0
+    tail: u64 = 0
+    low: u64 = 0
+    high: u64 = 0
+    bias: u64 = 0
+    upper: bool = false
+}
+
+impl PackedLimit {
+    fn new(words: usize, bits: i32, entries: usize, count: usize) -> PackedLimit? {
+        if bits <= 0 or bits > 32 { return none }
+        let per = usize.wrap(64 / bits)
+        if words != (entries + per - 1usize) / per { return none }
+        let width = u64.wrap(bits)
+        let size = 1u64 << width
+        if entries == 0 or u64(count) >= size { return some(PackedLimit()) }
+        if count == 0 { return none }
+
+        // One at the bottom of each complete index. Reserve its high bit so the
+        // addition below can never carry into the next index.
+        let ones = (u64.MAX >> (64u64 % width)) / (size - 1)
+        let half = size >> 1
+        return some(PackedLimit {
+            whole: entries / per,
+            tail: (1u64 << (u64(entries % per) * width)) - 1,
+            low: ones * (half - 1),
+            high: ones * half,
+            bias: ones * ((size - u64(count)) & (half - 1)),
+            upper: u64(count) > half,
+        })
+    }
+
+    fn accepts(self, word: u64) -> bool {
+        // Below half the range, either an existing high bit or a carry makes an
+        // index too large. Above half it takes both. At half the bias is zero.
+        let sum = (word & self.low) + self.bias
+        let bad = if self.upper { word & sum } else { word | sum }
+        return (bad & self.high) == 0
+    }
+}
+
 fn validate_packed_indices_longs(ls: List<i64>, bits: i32, entries: usize, pal_len: usize) -> bool {
-    if bits <= 0 or bits > 32 {
-        return false
+    let limit = PackedLimit.new(ls.len(), bits, entries, pal_len) else return false
+    for i in 0..limit.whole {
+        if not limit.accepts(u64.wrap(ls[i])) { return false }
     }
-    let per_long = usize.wrap(64 / bits)
-    let expected_longs = (entries + per_long - 1usize) / per_long
-    if ls.len() != expected_longs {
-        return false
-    }
-    if bits < 32 and pal_len == (1usize << usize.wrap(bits)) {
-        return true
-    }
-    let step = u64.wrap(bits)
-    let mask = (1u64 << step) - 1u64
-    let limit = u64(pal_len)
-    var slot = 0usize
-    for raw in ls {
-        var w = u64.wrap(raw)
-        var j = 0usize
-        while j < per_long and slot < entries {
-            if (w & mask) >= limit {
-                return false
-            }
-            w = w >> step
-            j += 1usize
-            slot += 1usize
-        }
-    }
-    return true
+    return limit.tail == 0 or limit.accepts(u64.wrap(ls[limit.whole]) & limit.tail)
 }
 
 fn validate_packed_indices_bytes(b: List<u8>, data_off: usize, data_len: usize, bits: i32, entries: usize, pal_len: usize) -> bool {
-    if bits <= 0 or bits > 32 {
-        return false
-    }
-    let per_long = usize.wrap(64 / bits)
-    let expected_longs = (entries + per_long - 1usize) / per_long
-    if data_len != expected_longs {
-        return false
-    }
-    if bits < 32 and pal_len == (1usize << usize.wrap(bits)) {
-        return true
-    }
-    let step = u64.wrap(bits)
-    let mask = (1u64 << step) - 1u64
-    let limit = u64(pal_len)
-    var slot = 0usize
+    let limit = PackedLimit.new(data_len, bits, entries, pal_len) else return false
     var p = data_off
-    for _ in 0usize..expected_longs {
-        let hi = (u64(b[p]) << 56) | (u64(b[p + 1]) << 48) | (u64(b[p + 2]) << 40) | (u64(b[p + 3]) << 32)
-        let lo = (u64(b[p + 4]) << 24) | (u64(b[p + 5]) << 16) | (u64(b[p + 6]) << 8) | u64(b[p + 7])
-        var w = hi | lo
-        var j = 0usize
-        while j < per_long and slot < entries {
-            if (w & mask) >= limit {
-                return false
-            }
-            w = w >> step
-            j += 1usize
-            slot += 1usize
-        }
-        p += 8usize
+    for _ in 0..limit.whole {
+        if not limit.accepts(u64_be(b, p)) { return false }
+        p += 8
     }
-    return true
+    return limit.tail == 0 or limit.accepts(u64_be(b, p) & limit.tail)
 }
 
 fn validate_biome_container_tag(format: ChunkFormat, fields: JavaHashMap<String, Tag>, entries: usize) -> bool {
