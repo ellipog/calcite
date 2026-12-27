@@ -567,6 +567,7 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | `portal` | 2 | 通过传送门移动。 |
 | `ender_pearl` | 3 | 末影珍珠落地。 |
 | `chorus_fruit` | 4 | 食用紫颂果。 |
+| `dismount` | 5 | 从所骑乘的对象上下来，到达落脚的位置。仅在有 `follows = "paper"` 的插件运行时发送。 |
 
 ### Adoption
 

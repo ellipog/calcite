@@ -293,6 +293,7 @@ Um plugin feito a partir de um plugin Java para Paper tem `follows = "paper"` no
 | O que `/time` e dormir mudam em um mundo ao qual um plugin deu um horário próprio | O horário desse mundo e o que todos os outros compartilham | Só o horário desse mundo |
 | Montar em um jogador | Nada pode | Um plugin pode fazer um jogador ou uma entidade montar |
 | Um monstro que um plugin desses gera na dificuldade pacífica | Não pode ser gerado | É gerado e some um tick depois |
+| Onde um jogador fica ao desmontar | Os plugins não ficam sabendo | Os plugins recebem isso como um teletransporte e podem recusá-lo ou escolher outro lugar |
 
 Todo o resto continua como no jogo, e em um servidor sem um plugin assim isto também continua. Para manter também estas coisas como no jogo, defina `follow-paper=false` em `calcite.properties`. O padrão é `true`. Um plugin convertido que conte com alguma delas pode então funcionar de um jeito diferente do Paper.
 

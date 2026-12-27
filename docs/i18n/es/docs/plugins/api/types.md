@@ -567,6 +567,7 @@ Por qué se teletransporta a un jugador fuera de la reaparición.
 | `portal` | 2 | Viaje por un portal. |
 | `ender_pearl` | 3 | El aterrizaje de una perla de ender. |
 | `chorus_fruit` | 4 | Comer una fruta coral. |
+| `dismount` | 5 | Bajarse de lo que montaban, al lugar donde quedan. Solo se envía mientras funciona un plugin con `follows = "paper"`. |
 
 ### Adoption
 

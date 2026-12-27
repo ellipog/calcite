@@ -567,6 +567,7 @@ Przyczyna teleportacji gracza poza odrodzeniem.
 | `portal` | 2 | Przejście przez portal. |
 | `ender_pearl` | 3 | Upadek perły Endu. |
 | `chorus_fruit` | 4 | Zjedzenie owocu refrenusu. |
+| `dismount` | 5 | Zejście z tego, na czym jechali, tam, gdzie się wtedy znajdą. Wysyłane tylko, gdy działa wtyczka z `follows = "paper"`. |
 
 ### Adoption
 
