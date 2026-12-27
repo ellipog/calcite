@@ -132,7 +132,7 @@ pub struct Brute {
 
 | Chave em `mob` | O que é |
 | --- | --- |
-| `base` | A criatura em que se baseia: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` ou, desde a API 1.38, `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` ou `minecraft:iron_golem`. |
+| `base` | A criatura em que se baseia: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` ou, desde a API 1.38, `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` ou `minecraft:iron_golem`. Desde a API 1.40, também `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` e `minecraft:guardian`. |
 | `attributes` | Valores base por atributo (o padrão são os da base). Uma criatura começa com a vida cheia. `minecraft:scale` dá outro tamanho a ela, que os clientes vanilla mostram. Um atributo que nem a base nem uma meta de `goals` dá a ela, ou um valor fora do intervalo é recusado. |
 | `experience` | O que ela dá ao ser morta por um jogador, até 1.000.000 (o padrão é o da base). |
 | `name` | Como ela se chama quando um cliente não tem tradução para o tipo. |
@@ -140,7 +140,7 @@ pub struct Brute {
 | `sounds` | Como ela soa: `ambient`, `hurt`, `death` e `step`, cada um o ID de um som ou `'none'` (o padrão são os da base), e `ambient_interval`, quantos ticks ela fica em silêncio no mínimo após um som ambiente. Um ID que não seja `minecraft:` é ouvido por jogadores cujo pacote de recursos o tenha. Desde a API 1.38. |
 | `spawns` | Onde ela [surge sozinha](#spawning-by-itself) (por padrão, em lugar nenhum). Desde a API 1.39. |
 
-Além de `mob`, um tipo assim aceita `callbacks` (só `interact`), `category`, `summonable` e os mesmos `template`, `width`, `height` e `eye_height` da base. Registrá-lo com outra chave, também dentro de `mob`, retorna `bad_argument`.
+Além de `mob`, um tipo assim aceita `callbacks` (só `interact`), `category`, `summonable`, os mesmos `width`, `height` e `eye_height` da base, e [`template` e `data`](#what-its-shown-as). Registrá-lo com outra chave, também dentro de `mob`, retorna `bad_argument`.
 
 - **Pelo que ela é tomada:** pela sua base. Um golem de ferro ataca uma baseada em um zumbi, e um aldeão morto por ela pode virar um aldeão zumbi. Ela está em todas as tags de tipo de entidade em que a base está, e um pacote de dados pode adicioná-la a outras.
 - **Seletores e predicados** usam o tipo dela: `@e[type=zombie]` não encontra uma baseada em um zumbi.
@@ -149,7 +149,7 @@ Além de `mob`, um tipo assim aceita `callbacks` (só `interact`), `category`, `
 - **Os drops** vêm da tabela de saque `<namespace>:entities/<path>` quando o pacote de dados do plugin ou do mundo a tem; senão, da tabela da base.
 - **Ela continua sendo o que é.** Água, neve fofa e raios não a transformam em outra criatura, ela não chama reforços e não surge montada em outra criatura. Só se reproduz com as do próprio tipo.
 - **Os limites de criaturas** a contam na sua `category` (o padrão é a da base). Ela só surge sozinha onde [`spawns`](#spawning-by-itself) diz.
-- **Os clientes** veem a base, a menos que conheçam o tipo pelo remapeamento.
+- **Os clientes** veem o [`template`](#what-its-shown-as) dela (o padrão é a base), a menos que conheçam o tipo pelo remapeamento.
 
 As chamadas e reivindicações que aceitam o ID dela e o callback `interact` chegaram na API 1.36.
 
@@ -191,6 +191,37 @@ Cada uma leva uma `priority` de 0 a 1.000, a menor primeiro, e estas chaves:
 `target` é `minecraft:player` ou uma das criaturas do vanilla, e nunca inclui o próprio tipo. As velocidades multiplicam a velocidade de movimento dela, por no máximo 3. As metas rodam sem chamar o seu plugin, e `goal_add`, `goal_remove` e `goal_move` funcionam junto com elas, pelos nomes daqui. `goals` chegou na API 1.37.
 
 Os limites: `distance` vai de 1 a 64, `interval` de 0 a 1.200 ticks e `chance` de 0 a 1, e um tipo lista no máximo 32 metas. Um tipo que passa de um deles não é registrado: `bad_argument`.
+
+Uma criatura baseada em um vex, phantom, ghast, lula ou lula brilhante só se move com as metas da própria base, então o `goals` dela é `'base'` ou `'none'`. Uma baseada em um golfinho ou guardião não pode listar `FloatGoal`, `WaterAvoidingRandomStrollGoal` nem `PanicGoal`, que são para criaturas que andam.
+
+### Como os clientes a veem {#what-its-shown-as}
+
+Um cliente que não conhece o tipo vê o `template` dela: a base ou outra criatura do vanilla que você indicar.
+
+```calx
+@entity("brutes:lurker")
+pub struct Lurker {
+    pub mob: String = #"{base:'minecraft:guardian'}"#
+    pub template: String = "minecraft:zombie"
+}
+```
+
+Para o servidor ela continua sendo a base e tem o tamanho da base, então escolha uma de tamanho parecido. O cliente vê o nome, a vida, os efeitos, o fogo, o equipamento e a morte, e que ela é um filhote quando as duas podem ser. Ele não vê o que só a base tem, como a coleira de um lobo ou o raio de um guardião. O dragão do End não pode ser o `template`, nem nada que não seja uma criatura.
+
+`data` dá a ela valores próprios, enviados só aos clientes que conhecem o tipo. Eles são escritos como no [exemplo de um tipo simples](registries.md#callbacks), mas o `index` deles continua depois do último da base:
+
+| Base | Primeiro `index` |
+| --- | --- |
+| `minecraft:skeleton`, `minecraft:spider`, `minecraft:iron_golem`, `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex` | 17 |
+| `minecraft:squid`, `minecraft:guardian` | 18 |
+| `minecraft:sheep`, `minecraft:creeper`, `minecraft:enderman`, `minecraft:glow_squid` | 19 |
+| `minecraft:zombie`, `minecraft:cow`, `minecraft:chicken`, `minecraft:dolphin` | 20 |
+| `minecraft:pig` | 21 |
+| `minecraft:wolf` | 25 |
+
+A criatura os guarda pelo nome em `calcite:data`, no NBT dela. `entity_nbt_merge` com `{"calcite:data":{"brutes:mood":2}}` muda um deles. Um valor que falta ou não serve para o codec conta como o padrão. Codecs que precisam dos registros do servidor, como `item` e `text`, são recusados.
+
+`data` e um `template` diferente da base chegaram na API 1.40.
 
 ### Surgimento natural {#spawning-by-itself}
 

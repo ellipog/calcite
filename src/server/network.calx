@@ -118,6 +118,7 @@ import plugin.virtual_hud.{HudView}
 import protocol.play.{ClientboundTabList}
 import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
 import server.fake_entities.{FakeEntities, ShownEntity}
+import server.shown_mobs.{ShownMob, as_shown, trimmed_entity, trims}
 import server.type_displays.{Anchor as DisplayAnchor, AnchorKey as DisplayKey, Models as DisplayModels, TypeDisplays}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
 import world.entities.{CompactFalling, Enchanted, same_places, IsoMobLane, MobClaims, MobSight, run_iso_mob_lane, sight_of, Entity, DeferredEntityItem, FALLING}
@@ -487,7 +488,7 @@ import world.poi.{BEE_HOME_TYPES, MEETING, HOME, LIGHTNING_ROD, NETHER_PORTAL, O
 import world.villager_brain.{ALL_ACQUIRABLE_JOBS}
 import world.portal.{Heights, PortalSite, Rect, exit_target, free_position, largest_rectangle, largest_rectangle_reading, portal_site, portal_site_reading, relative_position}
 import world.path_finder.{Node as PathNode}
-import world.plugin_mobs.{PluginMob, PluginMobs, plugin_key}
+import world.plugin_mobs.{OwnSlot, PluginMob, PluginMobs, plugin_key}
 import world.plugin_types.{plugin_types_id}
 import world.pos.{BlockPos, ChunkPos}
 import world.change_log.{CHANGE_ENTITY_PUT, CHANGE_ITEM_MADE, CHANGE_ITEM_TAKEN, ChangeCause, ItemNote}
@@ -1172,6 +1173,8 @@ struct Connection {
     // (CAL-2075).
     fake_entities: FakeEntities = FakeEntities {}
     type_displays: TypeDisplays = TypeDisplays {}
+    // The plugins' mobs it's shown as one of vanilla's without all they have (CAL-3395), by entity.
+    shown_mobs: Map<i32, ShownMob> = Map<i32, ShownMob>()
     virtual_camera: i32? = none
     virtual_dialog: Box<(u64, u64, Dialog)>? = none
     virtual_borders: SortedMap<u64, ClientboundInitializeBorder> = SortedMap<u64, ClientboundInitializeBorder>()
@@ -34142,7 +34145,7 @@ impl Network {
         self.ensure_fast_send(slot)
         let (can_raw, idle_raw, thr, is_gated) = con.out.is_fast_plain()
         let can_fast = can_raw and self.world.scoreboard.objectives.is_empty() and in_world(con) and not con.gone and not con.closing and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play and not mapped(con.hooks, self.net_hooks) and con.hooks.translator == none and not con.registry_configuring and not con.registry_join_waiting
-        let no_fakes = con.fakes.is_empty() and con.virtual_borders.is_empty() and con.virtual_camera == none and con.virtual_hud.is_empty() and con.type_displays.entities.is_empty() and con.type_displays.blocks.is_empty() and not con.type_displays.loaded and con.fake_entities.is_empty() and not con.fake_entities.any_taken()
+        let no_fakes = con.shown_mobs.is_empty() and con.fakes.is_empty() and con.virtual_borders.is_empty() and con.virtual_camera == none and con.virtual_hud.is_empty() and con.type_displays.entities.is_empty() and con.type_displays.blocks.is_empty() and not con.type_displays.loaded and con.fake_entities.is_empty() and not con.fake_entities.any_taken()
         self.fast_send[slot].entity_id = con.player.entity_id
         self.fast_send[slot].conn = some(con.conn)
         self.fast_send[slot].joined = con.player.joined
@@ -34202,7 +34205,7 @@ impl Network {
                 present = true
                 let (can_raw, ir, t, g) = con.out.is_fast_plain()
                 can_fast = can_raw and self.world.scoreboard.objectives.is_empty() and in_world(con) and not con.gone and not con.closing and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play and not mapped(con.hooks, self.net_hooks) and con.hooks.translator == none and not con.registry_configuring and not con.registry_join_waiting
-                no_fakes = con.fakes.is_empty() and con.virtual_borders.is_empty() and con.virtual_camera == none and con.virtual_hud.is_empty() and con.type_displays.entities.is_empty() and con.type_displays.blocks.is_empty() and not con.type_displays.loaded and con.fake_entities.is_empty() and not con.fake_entities.any_taken()
+                no_fakes = con.shown_mobs.is_empty() and con.fakes.is_empty() and con.virtual_borders.is_empty() and con.virtual_camera == none and con.virtual_hud.is_empty() and con.type_displays.entities.is_empty() and con.type_displays.blocks.is_empty() and not con.type_displays.loaded and con.fake_entities.is_empty() and not con.fake_entities.any_taken()
                 idle_raw = ir
                 thr = t
                 is_gated = g
@@ -91242,13 +91245,17 @@ impl Network {
     }
 
     // The type the client of `con` is sent a living entity of the type `kind` as: a plugin's mob its
-    // base, but to a client that has the type (CAL-3389).
-    fn living_shown_as(self, con: Connection, kind: u32) -> u32 {
-        let r = self.world.custom_entities else return kind
-        let e = r.value.entry(REGISTRY_ENTITY_TYPE, kind) else return kind
-        let PluginDef.Entity(def) = e.def else return kind
-        let mob = def.mob else return kind
-        return if self.reads_entity_type(con, i32.wrap(kind)) { kind } else { u32.wrap(mob.base) }
+    // `template`, its base where it has none, but to a client that has the type (CAL-3389). With it
+    // how it's shown, where that's not with all its values (CAL-3395).
+    fn living_shown_as(self, con: Connection, kind: u32) -> (u32, ShownMob?) {
+        let r = self.world.custom_entities else return (kind, none)
+        let e = r.value.entry(REGISTRY_ENTITY_TYPE, kind) else return (kind, none)
+        let PluginDef.Entity(def) = e.def else return (kind, none)
+        let mob = def.mob else return (kind, none)
+        if self.reads_entity_type(con, i32.wrap(kind)) { return (kind, none) }
+        let (template, slots) = def.template else return (u32.wrap(mob.base), none)
+        let other = template != mob.base
+        return (u32.wrap(template), if other or not def.data.is_empty() { some(ShownMob { slots: slots, other: other }) } else { none })
     }
 
     // `addPairing` of a living entity, an armor stand or a mob (CAL-155, CAL-156): its
@@ -91260,7 +91267,9 @@ impl Network {
         // A warden's data 1 where it's emerging, `Warden.getAddEntityPacket` (CAL-207); only a
         // warden emerges.
         let data = if l.data.number(POSE_ID) == EMERGING { 1 } else { 0 }
-        let body = tr.add_entity_with(l.body, i32.wrap(self.living_shown_as(con, l.kind)), data)
+        let (shown_as, how) = self.living_shown_as(con, l.kind)
+        let body = tr.add_entity_with(l.body, i32.wrap(shown_as), data)
+        if let h = how { con.shown_mobs.insert(id, h) }
         self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
         self.send(mut con, ClientboundAddEntity { entity_id: id, body: body }, State.Play)
         if let values = tr.values {
@@ -92071,7 +92080,7 @@ impl Network {
                 let fast_len = self.entity_slot_fast.len()
                 let conns_len = self.connections.len()
                 let fs_len = self.fast_send.len()
-                let use_fast = not can_fake and self.world.scoreboard.objectives.is_empty()
+                let use_fast = self.world.scoreboard.objectives.is_empty()
                 var fallbacks = List<i32>()
                 for p in seen {
                     if p == me {
@@ -92095,7 +92104,7 @@ impl Network {
                             if s1 > 0usize {
                                 let slot = s1 - 1usize
                                 if use_fast and slot < fs_len {
-                                    if self.fast_send[slot].entity_id == p and self.fast_send[slot].fast_play and self.fast_send[slot].threshold == threshold {
+                                    if self.fast_send[slot].entity_id == p and self.fast_send[slot].fast_play and self.fast_send[slot].threshold == threshold and (not can_fake or (not fake_add and self.fast_send[slot].no_fakes)) {
                                         self.fast_send[slot].last_pid = pid
                                         append_fast_raw(mut self.fast_send[slot].raw_buf, self.fast_send[slot].gated, f)
                                         if not self.fast_send[slot].listed {
@@ -168671,6 +168680,20 @@ impl Network {
         }
         var display_evicted: DisplayKey? = none
         var reset_holder: String? = none
+        if con.outbound == State.Play and not con.shown_mobs.is_empty() and not plugins_own {
+            let pid = leading_varint(packet)
+            if trims(pid) {
+                if let how = con.shown_mobs.find(trimmed_entity(pid, packet)) {
+                    let less = as_shown(packet, how)
+                    if less.is_empty() { return }
+                    packet = less
+                }
+            } else if pid == ClientboundRemoveEntities.id(State.Play) {
+                for gone in removed_entity_ids(packet) { _ = con.shown_mobs.remove(gone) }
+            } else if pid == ClientboundRespawn.id(State.Play) or pid == ClientboundStartConfiguration.id(State.Play) {
+                con.shown_mobs.clear()
+            }
+        }
         if con.outbound == State.Play {
             let pid = leading_varint(packet)
             if not virtual_view {
@@ -174829,7 +174852,7 @@ fn plugin_mobs_of(r: PluginRegistries) -> PluginMobs {
         let PluginDef.Entity(def) = e.def else continue
         let m = def.mob else continue
         let leaves: bool? = if m.spawns.is_empty() or m.category == type_facts()[usize.wrap(m.base)].category { none } else { some(m.category != CREATURE and m.category != MISC) }
-        all.push(PluginMob { kind: e.id, name: e.name.copy(), species: m.species, base: u32.wrap(m.base), attributes: m.attributes.copy(), experience: m.experience, label: m.label.copy(), category: m.category, callbacks: def.callbacks, goals: m.goals.copy(), sounds: m.sounds.copy(), leaves: leaves })
+        all.push(PluginMob { slots: def.data.map(|s| OwnSlot.of(s.name, s.serializer, s.codec, s.default)), kind: e.id, name: e.name.copy(), species: m.species, base: u32.wrap(m.base), attributes: m.attributes.copy(), experience: m.experience, label: m.label.copy(), category: m.category, callbacks: def.callbacks, goals: m.goals.copy(), sounds: m.sounds.copy(), leaves: leaves })
     }
     return PluginMobs.of(all)
 }
@@ -178492,12 +178515,13 @@ fn try_preframe_sent_list(id: i32, out: List<Sent>, threshold: i32, pkt_buf: own
 fn packet_can_fake(pid: i32, fake_add: bool) -> bool {
     if fake_add { return true }
     let play = State.Play
-    return overlaid(pid) or border_update(pid) or type_block_packet(pid) or pid == ClientboundSetCamera.id(play) or pid == ClientboundSetDisplayObjective.id(play) or pid == ClientboundSetPlayerTeam.id(play) or pid == ClientboundTabList.id(play) or pid == ClientboundResetScore.id(play) or pid == ClientboundPlayerInfoUpdate.id(play) or pid == ClientboundRemoveEntities.id(play) or pid == ClientboundRespawn.id(play) or pid == ClientboundStartConfiguration.id(play) or pid == ClientboundAddEntity.id(play)
+    return trims(pid) or overlaid(pid) or border_update(pid) or type_block_packet(pid) or pid == ClientboundSetCamera.id(play) or pid == ClientboundSetDisplayObjective.id(play) or pid == ClientboundSetPlayerTeam.id(play) or pid == ClientboundTabList.id(play) or pid == ClientboundResetScore.id(play) or pid == ClientboundPlayerInfoUpdate.id(play) or pid == ClientboundRemoveEntities.id(play) or pid == ClientboundRespawn.id(play) or pid == ClientboundStartConfiguration.id(play) or pid == ClientboundAddEntity.id(play)
 }
 
 fn faked_packet(con: Connection, pid: i32, fake_add: bool) -> bool {
     if con.outbound != State.Play { return false }
     if fake_add { return true }
+    if not con.shown_mobs.is_empty() and (trims(pid) or pid == ClientboundRemoveEntities.id(State.Play) or pid == ClientboundRespawn.id(State.Play) or pid == ClientboundStartConfiguration.id(State.Play)) { return true }
     if not con.fakes.is_empty() and overlaid(pid) { return true }
     if not con.virtual_borders.is_empty() and border_update(pid) { return true }
     if con.virtual_camera != none and pid == ClientboundSetCamera.id(State.Play) { return true }

@@ -132,7 +132,7 @@ pub struct Brute {
 
 | Key in `mob` | What it is |
 | --- | --- |
-| `base` | The mob it's made on: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig`, or since API 1.38 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` or `minecraft:iron_golem`. |
+| `base` | The mob it's made on: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig`, or since API 1.38 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` or `minecraft:iron_golem`. Since API 1.40 also `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` and `minecraft:guardian`. |
 | `attributes` | Base values by attribute (default the base's). A mob starts at its full health. `minecraft:scale` gives it another size, which vanilla clients draw. An attribute that neither the base nor a goal in `goals` gives it, or a value out of its range, is refused. |
 | `experience` | What a player's kill gives, up to 1,000,000 (default the base's). |
 | `name` | What it's called where a client has no translation for the type. |
@@ -140,7 +140,7 @@ pub struct Brute {
 | `sounds` | What it sounds like: `ambient`, `hurt`, `death` and `step`, each a sound's ID or `'none'` (default the base's), and `ambient_interval`, how many ticks it's quiet at least after an ambient sound. An ID that isn't `minecraft:` is heard by players whose resource pack has it. Since API 1.38. |
 | `spawns` | Where it [spawns by itself](#spawning-by-itself) (default nowhere). Since API 1.39. |
 
-Beside `mob`, such a type takes `callbacks` (only `interact`), `category`, `summonable`, and the base's own `template`, `width`, `height` and `eye_height`. Registering it with another key, in `mob` too, returns `bad_argument`.
+Beside `mob`, such a type takes `callbacks` (only `interact`), `category`, `summonable`, the base's own `width`, `height` and `eye_height`, and [`template` and `data`](#what-its-shown-as). Registering it with another key, in `mob` too, returns `bad_argument`.
 
 - **What it's taken for:** its base. An iron golem attacks one made on a zombie, and a villager that one kills can turn into a zombie villager. It's in every entity type tag its base is in, and a data pack can add it to more.
 - **Selectors and predicates** go by its own type: `@e[type=zombie]` doesn't find one made on a zombie.
@@ -149,7 +149,7 @@ Beside `mob`, such a type takes `callbacks` (only `interact`), `category`, `summ
 - **Drops** come from the loot table `<namespace>:entities/<path>` where the plugin's or the world's data pack has it, else from its base's.
 - **It stays what it is.** Water, powder snow and lightning don't turn it into another mob, it calls no reinforcements and rides no other mob as it spawns. It breeds only with its own type.
 - **Mob caps** count it in its `category` (default the base's). It spawns by itself only where [`spawns`](#spawning-by-itself) says so.
-- **Clients** are shown the base, unless they know the type through their remap.
+- **Clients** are shown its [`template`](#what-its-shown-as) (default the base), unless they know the type through their remap.
 
 Calls and claims that take its ID, and its `interact` callback, came in API 1.36.
 
@@ -191,6 +191,37 @@ Each takes a `priority` from 0 to 1,000, lowest first, and these keys:
 `target` is `minecraft:player` or one of vanilla's mobs, and never takes in the mob's own type. Speeds multiply its movement speed, by 3 at most. The goals run without a call to your plugin, and `goal_add`, `goal_remove` and `goal_move` work beside them, by the names here. `goals` came in API 1.37.
 
 The limits: `distance` is 1 to 64, `interval` 0 to 1,200 ticks and `chance` 0 to 1, and a type lists at most 32 goals. A type that goes past one isn't registered: `bad_argument`.
+
+A mob made on a vex, phantom, ghast, squid or glow squid moves only by its base's own goals, so its `goals` is `'base'` or `'none'`. One made on a dolphin or guardian can't list `FloatGoal`, `WaterAvoidingRandomStrollGoal` or `PanicGoal`, which are for mobs that walk.
+
+### What it's shown as
+
+A client that doesn't know the type is shown its `template`: the base, or another of vanilla's mobs that you name.
+
+```calx
+@entity("brutes:lurker")
+pub struct Lurker {
+    pub mob: String = #"{base:'minecraft:guardian'}"#
+    pub template: String = "minecraft:zombie"
+}
+```
+
+To the server it's still its base, with the base's size, so pick one that's about as big. The client sees its name, health, effects, fire, equipment and death, and that it's a baby where both can be one. It doesn't see what only the base has, such as a wolf's collar or a guardian's beam. An ender dragon can't be the `template`, nor can anything that isn't a mob.
+
+`data` gives it values of its own, which only clients that know the type are sent. They're written as in the [example for a plain type](registries.md#callbacks), but their `index` goes on from the base's last:
+
+| Base | First `index` |
+| --- | --- |
+| `minecraft:skeleton`, `minecraft:spider`, `minecraft:iron_golem`, `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex` | 17 |
+| `minecraft:squid`, `minecraft:guardian` | 18 |
+| `minecraft:sheep`, `minecraft:creeper`, `minecraft:enderman`, `minecraft:glow_squid` | 19 |
+| `minecraft:zombie`, `minecraft:cow`, `minecraft:chicken`, `minecraft:dolphin` | 20 |
+| `minecraft:pig` | 21 |
+| `minecraft:wolf` | 25 |
+
+The mob keeps them by name under `calcite:data` in its NBT. `entity_nbt_merge` with `{"calcite:data":{"brutes:mood":2}}` changes one. A value that's missing or doesn't fit its codec counts as the default. Codecs that need the server's registries, such as `item` and `text`, are refused.
+
+`data` and a `template` other than the base came in API 1.40.
 
 ### Spawning by itself
 

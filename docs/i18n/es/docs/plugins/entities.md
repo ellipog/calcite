@@ -132,7 +132,7 @@ pub struct Brute {
 
 | Clave en `mob` | Qué es |
 | --- | --- |
-| `base` | La criatura en la que se basa: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` o, desde la API 1.38, `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` o `minecraft:iron_golem`. |
+| `base` | La criatura en la que se basa: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` o, desde la API 1.38, `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` o `minecraft:iron_golem`. Desde la API 1.40, también `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` y `minecraft:guardian`. |
 | `attributes` | Valores base por atributo (por defecto, los de la base). Una criatura empieza con toda su salud. `minecraft:scale` le da otro tamaño, que los clientes de vanilla muestran. Se rechaza un atributo que no tenga la base ni dé una meta de `goals`, o un valor fuera de su rango. |
 | `experience` | Lo que da cuando la mata un jugador, hasta 1.000.000 (por defecto, lo de la base). |
 | `name` | Cómo se llama cuando un cliente no tiene traducción para el tipo. |
@@ -140,7 +140,7 @@ pub struct Brute {
 | `sounds` | Cómo suena: `ambient`, `hurt`, `death` y `step`, cada uno el ID de un sonido o `'none'` (por defecto, los de la base), y `ambient_interval`, cuántos ticks calla como mínimo tras un sonido ambiental. Un ID que no sea `minecraft:` lo oyen los jugadores cuyo paquete de recursos lo tenga. Desde la API 1.38. |
 | `spawns` | Dónde [aparece por sí sola](#spawning-by-itself) (por defecto, en ningún sitio). Desde la API 1.39. |
 
-Además de `mob`, un tipo así admite `callbacks` (solo `interact`), `category`, `summonable` y los mismos `template`, `width`, `height` y `eye_height` de la base. Registrarlo con otra clave, también dentro de `mob`, devuelve `bad_argument`.
+Además de `mob`, un tipo así admite `callbacks` (solo `interact`), `category`, `summonable`, los mismos `width`, `height` y `eye_height` de la base, y [`template` y `data`](#what-its-shown-as). Registrarlo con otra clave, también dentro de `mob`, devuelve `bad_argument`.
 
 - **Por qué se la toma:** por su base. Un gólem de hierro ataca a una basada en un zombi, y un aldeano al que esta mata puede convertirse en aldeano zombi. Está en todas las etiquetas de tipos de entidad en las que está su base, y un paquete de datos puede añadirla a más.
 - **Los selectores y predicados** usan su propio tipo: `@e[type=zombie]` no encuentra una basada en un zombi.
@@ -149,7 +149,7 @@ Además de `mob`, un tipo así admite `callbacks` (solo `interact`), `category`,
 - **El botín** sale de la tabla `<namespace>:entities/<path>` si la tiene el paquete de datos del plugin o del mundo; si no, de la de su base.
 - **Sigue siendo lo que es.** El agua, la nieve en polvo y los rayos no la convierten en otra criatura, no llama refuerzos y no aparece montada en otra criatura. Solo se reproduce con las de su propio tipo.
 - **Los límites de criaturas** la cuentan en su `category` (por defecto, la de la base). Solo aparece por sí sola donde lo dice [`spawns`](#spawning-by-itself).
-- **Los clientes** ven la base, salvo que conozcan el tipo por su remapeo.
+- **Los clientes** ven su [`template`](#what-its-shown-as) (por defecto, la base), salvo que conozcan el tipo por su remapeo.
 
 Las llamadas y reclamaciones que aceptan su ID y su callback `interact` llegaron con la API 1.36.
 
@@ -191,6 +191,37 @@ Cada una lleva una `priority` de 0 a 1000, la más baja primero, y estas claves:
 `target` es `minecraft:player` o una de las criaturas de vanilla, y nunca incluye el propio tipo. Las velocidades multiplican su velocidad de movimiento, por 3 como máximo. Las metas funcionan sin llamar a tu plugin, y `goal_add`, `goal_remove` y `goal_move` actúan junto a ellas, con los nombres de aquí. `goals` llegó con la API 1.37.
 
 Los límites: `distance` va de 1 a 64, `interval` de 0 a 1200 ticks y `chance` de 0 a 1, y un tipo lista 32 metas como máximo. Un tipo que se pasa de alguno no se registra: `bad_argument`.
+
+Una criatura basada en un vex, un fantasma, un ghast, un calamar o un calamar brillante solo se mueve con las metas de su base, así que su `goals` es `'base'` o `'none'`. Una basada en un delfín o un guardián no puede listar `FloatGoal`, `WaterAvoidingRandomStrollGoal` ni `PanicGoal`, que son para criaturas que caminan.
+
+### Cómo la ven los clientes {#what-its-shown-as}
+
+Un cliente que no conoce el tipo ve su `template`: la base u otra criatura de vanilla que indiques.
+
+```calx
+@entity("brutes:lurker")
+pub struct Lurker {
+    pub mob: String = #"{base:'minecraft:guardian'}"#
+    pub template: String = "minecraft:zombie"
+}
+```
+
+Para el servidor sigue siendo su base y tiene el tamaño de la base, así que elige una de tamaño parecido. El cliente ve su nombre, salud, efectos, fuego, equipamiento y muerte, y si es una cría cuando ambas pueden serlo. No ve lo que solo tiene la base, como el collar de un lobo o el rayo de un guardián. El dragón del End no puede ser el `template`, ni tampoco nada que no sea una criatura.
+
+`data` le da valores propios, que solo se envían a los clientes que conocen el tipo. Se escriben como en el [ejemplo de un tipo simple](registries.md#callbacks), pero su `index` continúa después del último de la base:
+
+| Base | Primer `index` |
+| --- | --- |
+| `minecraft:skeleton`, `minecraft:spider`, `minecraft:iron_golem`, `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex` | 17 |
+| `minecraft:squid`, `minecraft:guardian` | 18 |
+| `minecraft:sheep`, `minecraft:creeper`, `minecraft:enderman`, `minecraft:glow_squid` | 19 |
+| `minecraft:zombie`, `minecraft:cow`, `minecraft:chicken`, `minecraft:dolphin` | 20 |
+| `minecraft:pig` | 21 |
+| `minecraft:wolf` | 25 |
+
+La criatura los guarda por nombre en `calcite:data`, dentro de su NBT. `entity_nbt_merge` con `{"calcite:data":{"brutes:mood":2}}` cambia uno. Si un valor falta o no encaja con su códec, cuenta el valor por defecto. Se rechazan los códecs que necesitan los registros del servidor, como `item` y `text`.
+
+`data` y un `template` distinto de la base llegaron con la API 1.40.
 
 ### Aparición natural {#spawning-by-itself}
 

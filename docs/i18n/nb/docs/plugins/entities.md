@@ -132,7 +132,7 @@ pub struct Brute {
 
 | Nøkkel i `mob` | Hva den er |
 | --- | --- |
-| `base` | Mobben den bygger på: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` eller fra API 1.38 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` eller `minecraft:iron_golem`. |
+| `base` | Mobben den bygger på: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` eller fra API 1.38 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` eller `minecraft:iron_golem`. Fra API 1.40 også `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` og `minecraft:guardian`. |
 | `attributes` | Grunnverdier for hvert attributt (standard er de samme som i basen). En mob starter med full helse. `minecraft:scale` gir den en annen størrelse, som vanilla-klienter også viser. Et attributt som verken basen eller et mål i `goals` gir den, eller en verdi utenfor området, blir avvist. |
 | `experience` | Erfaringen den gir når en spiller dreper den, opptil 1 000 000 (standard er det samme som basen). |
 | `name` | Hva den heter når klienten ikke har noen oversettelse av typen. |
@@ -140,7 +140,7 @@ pub struct Brute {
 | `sounds` | Hvordan den høres ut: `ambient`, `hurt`, `death` og `step`, hver med ID-en til en lyd eller `'none'` (standard er lydene til basen), og `ambient_interval`, hvor mange ticks den minst er stille etter en omgivelseslyd. En ID som ikke er `minecraft:`, høres av spillere som har den i ressurspakken sin. Fra API 1.38. |
 | `spawns` | Hvor den [spawner av seg selv](#spawning-by-itself) (standard er ingen steder). Fra API 1.39. |
 
-Ved siden av `mob` kan en slik type ha `callbacks` (bare `interact`), `category`, `summonable` og de samme verdiene som basen for `template`, `width`, `height` og `eye_height`. Registrering med en annen nøkkel, også inne i `mob`, gir `bad_argument`.
+Ved siden av `mob` kan en slik type ha `callbacks` (bare `interact`), `category`, `summonable`, de samme verdiene som basen for `width`, `height` og `eye_height`, og [`template` og `data`](#what-its-shown-as). Registrering med en annen nøkkel, også inne i `mob`, gir `bad_argument`.
 
 - **Hva den regnes som:** basen. En jerngolem angriper en som bygger på en zombie, og en landsbyboer den dreper, kan bli en zombielandsbyboer. Den er med i alle entitetstype-tagger basen er med i, og en datapakke kan legge den til i flere.
 - **Selektorer og predikater** går etter dens egen type: `@e[type=zombie]` finner ikke en som bygger på en zombie.
@@ -149,7 +149,7 @@ Ved siden av `mob` kan en slik type ha `callbacks` (bare `interact`), `category`
 - **Loot** kommer fra loot-tabellen `<namespace>:entities/<path>` når datapakken til pluginen eller verdenen har den, ellers fra basens.
 - **Den forblir det den er.** Vann, puddersnø og lyn gjør den ikke om til en annen mob, den tilkaller ikke forsterkninger, og den rir ikke på en annen mob når den dukker opp. Den formerer seg bare med sin egen type.
 - **Mobgrensene** teller den i sin `category` (standard er den samme som basen). Den spawner bare av seg selv der [`spawns`](#spawning-by-itself) sier det.
-- **Klienter** ser basen, med mindre de kjenner typen gjennom ID-tilordningen sin.
+- **Klienter** ser [`template`](#what-its-shown-as) (standard er basen), med mindre de kjenner typen gjennom ID-tilordningen sin.
 
 Kall og registreringer som tar ID-en dens, og `interact`-callbacken kom med API 1.36.
 
@@ -191,6 +191,37 @@ Hvert mål har en `priority` fra 0 til 1000, der den laveste går først, og dis
 `target` er `minecraft:player` eller en av vanilla-mobbene, og gjelder aldri mobbens egen type. Fartene ganges med bevegelsesfarten og er høyst 3. Målene kjører uten kall til pluginen din, og `goal_add`, `goal_remove` og `goal_move` virker ved siden av dem, med navnene her. `goals` kom med API 1.37.
 
 Grensene: `distance` er 1 til 64, `interval` 0 til 1200 ticks og `chance` 0 til 1, og en type kan ha høyst 32 mål. En type som går over en av dem, blir ikke registrert: `bad_argument`.
+
+En mob som bygger på en vex, phantom, ghast, blekksprut eller glødeblekksprut, beveger seg bare med målene til basen, så `goals` er `'base'` eller `'none'` for den. En som bygger på en delfin eller guardian, kan ikke ha `FloatGoal`, `WaterAvoidingRandomStrollGoal` eller `PanicGoal`, som er for mobber som går.
+
+### Slik ser klientene den {#what-its-shown-as}
+
+En klient som ikke kjenner typen, ser `template`: basen, eller en annen vanilla-mob du oppgir.
+
+```calx
+@entity("brutes:lurker")
+pub struct Lurker {
+    pub mob: String = #"{base:'minecraft:guardian'}"#
+    pub template: String = "minecraft:zombie"
+}
+```
+
+For serveren er den fortsatt basen og har størrelsen til basen, så velg en som er omtrent like stor. Klienten ser navn, helse, effekter, ild, utstyr og død, og at den er en unge når begge kan være det. Den ser ikke det bare basen har, som halsbåndet til en ulv eller strålen til en guardian. En enderdrage kan ikke være `template`, og heller ikke noe som ikke er en mob.
+
+`data` gir den egne verdier, som bare sendes til klienter som kjenner typen. De skrives som i [eksempelet på en vanlig type](registries.md#callbacks), men `index` fortsetter etter den siste i basen:
+
+| Base | Første `index` |
+| --- | --- |
+| `minecraft:skeleton`, `minecraft:spider`, `minecraft:iron_golem`, `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex` | 17 |
+| `minecraft:squid`, `minecraft:guardian` | 18 |
+| `minecraft:sheep`, `minecraft:creeper`, `minecraft:enderman`, `minecraft:glow_squid` | 19 |
+| `minecraft:zombie`, `minecraft:cow`, `minecraft:chicken`, `minecraft:dolphin` | 20 |
+| `minecraft:pig` | 21 |
+| `minecraft:wolf` | 25 |
+
+Mobben lagrer dem etter navn under `calcite:data` i NBT-dataene sine. `entity_nbt_merge` med `{"calcite:data":{"brutes:mood":2}}` endrer én. Mangler en verdi, eller passer den ikke til codecen, gjelder standardverdien. Codecer som trenger registrene til serveren, som `item` og `text`, blir avvist.
+
+`data` og en annen `template` enn basen kom med API 1.40.
 
 ### Å spawne av seg selv {#spawning-by-itself}
 
