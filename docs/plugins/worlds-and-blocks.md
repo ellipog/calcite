@@ -141,6 +141,8 @@ They're safe with `rescue-journal=true`, the default. Before a world is deleted 
 
 For that the server writes the journal anew without the world, away from the tick. It took up to a quarter of a second for a 32 MiB journal on the machine it was measured on, about a second for 256 MiB, past which its files are merged by default, and two to three seconds for 500 MiB, about the most it holds. With the CPU and the disk busy it can take several times as long. Until it's done, the tick waits if you unload another world or make one of these calls for it. To clear several worlds, wait for one to be done before you start the next.
 
+A snapshot also keeps which plugins generated the world, and a rollback has them go on with it. If one of them no longer fits, as when it's gone or has a version that doesn't go on from the old one, `world_rollback` fails with `conflict` and leaves the world open. The log says why. See [World generation](worldgen.md#when-it-runs).
+
 A plugin's own [saved records](data-and-config.md) aren't deleted or rolled back with the world. Those for the world and its chunks are kept under its name, so a new world with the same name has them. Clear what you don't want before you delete the world, or once the new one is open.
 
 ### Storage

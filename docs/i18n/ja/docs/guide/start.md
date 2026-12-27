@@ -21,14 +21,14 @@ Linux では、ターミナルで次を実行します。
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-これで最新のナイトリーが入ります。最新の安定版を使うには、Windows では `-Release`、Linux では `--release` を付けます。
+これで最新のナイトリーが入ります。最新の安定版を使うには、Windows では次の 1 つ目、Linux では 2 つ目のコマンドを実行します。
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+irm https://calcitemc.com/install-stable.ps1 | iex
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
 ```
 
 最新の機能よりも、しばらく修正だけを重ねてきたビルドを使いたい場合は、安定版が向いています。あとから切り替える方法は[ナイトリーと安定版](#nightlies-and-stable-releases)を参照してください。

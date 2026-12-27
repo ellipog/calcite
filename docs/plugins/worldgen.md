@@ -46,6 +46,8 @@ An `initial_mobs` wrapper can keep or suppress vanilla spawning and add entities
 
 In the stage mask, surface rules and carving form one stage, `surface_and_carvers`. Vanilla interleaves them, so they cannot be claimed separately. A wrapper that only forwards to vanilla must leave the chunk unchanged from vanilla.
 
+Superflat and debug worlds run these stages too. There, vanilla gives a `terrain` wrapper the flat layers, or air in a debug world, and vanilla's `surface_and_carvers` changes nothing.
+
 Spawn position and structure lookup are replace-only for now. A wrap mask that includes either operation returns `bad_argument`.
 
 For `structure_starts`, a replacement returns an NBT list of saved-format structure starts via `invocation_output`. An invalid start rejects the entire result with a warning. Vanilla is used only if explicitly requested. Replay uses the recorded output without calling the provider, and starts reload unchanged from the saved world.

@@ -21,14 +21,14 @@ På Linux, i en terminal:
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-Då får du den senaste nightlyn. Vill du ha den senaste stabila versionen lägger du till `-Release` på Windows eller `--release` på Linux:
+Då får du den senaste nightlyn. Vill du ha den senaste stabila versionen använder du det första av de här kommandona på Windows eller det andra på Linux:
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+irm https://calcitemc.com/install-stable.ps1 | iex
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
 ```
 
 En stabil version är för dig som hellre vill ha en version som bara har fått rättningar ett tag än de senaste funktionerna. [Nightlyer och stabila versioner](#nightlies-and-stable-releases) förklarar hur du byter senare.

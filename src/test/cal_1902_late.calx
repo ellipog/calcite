@@ -2,7 +2,8 @@
 /// goes on without it, so a chunk can unload, be saved, be walked into, or the server stop before it's in.
 /// Each case keeps the read of one chunk back and checks that each entity is there once: in the world, on
 /// the disk, and after a crash. Others have an entity in a chunk nobody asked for, which the server asks for
-/// itself (CAL-2914), and the pregens' cases one in a chunk made after it came there (CAL-2913).
+/// itself (CAL-2914), and the pregens' cases one in a chunk made after it came there (CAL-2913). `changes` has
+/// one change while an empty server's paused, which no later batch would take to the disk (CAL-3512).
 module test.cal_1902_late
 
 import java.uuid.{Uuid}
@@ -121,8 +122,9 @@ impl Case {
     }
 
     // What a start after a crash now would find: the disk as it is, with the rescue journal put into it. The
-    // overworld's chunks, then the other levels' after their names, where they have any.
-    fn after_crash(mut self) -> String {
+    // overworld's chunks, then the other levels' after their names, where they have any. The journal may have
+    // let go of all it had where `pruned`, as the world's files have it.
+    fn after_crash(mut self, pruned: bool = false) -> String {
         var waits = 0
         while self.rig.server.saves_away() > 0 {
             assert(waits < 5000, "the journal's batch didn't get to the disk")
@@ -145,7 +147,7 @@ impl Case {
         match recover("{self.base}/crashed-rescue", world, String("world"), String("test"), none, mut lines) {
             Recovery.Done(_) => {},
             Recovery.Refused(why) => panic("the journal was refused: {why}"),
-            _ => panic("the journal had nothing"),
+            _ => assert(pruned, "the journal had nothing"),
         }
         var out = String()
         for level in LEVELS {
@@ -501,6 +503,41 @@ fn pauses(v: Vanilla) {
     assert(times(last.split("chunk 76: ")[1].copy(), COW) == 1, "the cow isn't in chunk 76: {last}")
     c.stop()
     println("ok pauses")
+}
+
+// A cow's renamed where it stands, which no batch looks for, just before an empty server pauses, and then
+// while it's paused, with each kind of save after. A crash soon after finds its last name, though the server
+// hasn't ticked since the save (CAL-3512).
+fn changes_in_a_pause(v: Vanilla) {
+    var c = start(v, String("changes"), true)
+    c.rig.server.set_pause_when_empty(1)
+    c.rig.tick_n(8)
+    var lost = List<String>()
+    for (name, save) in [("first", ""), ("second", "save-all"), ("third", "save-all flush")] {
+        let told = answer(mut c.rig, "data merge entity @e[tag=came,limit=1] \{CustomName:\"{name}\"\}")
+        assert(told.contains("Modified"), "the name {name}: {told}")
+        var paused = save != ""
+        for _ in 0..20 {
+            if paused { break }
+            c.rig.tick()
+            paused = c.rig.server.take_logs().any(|e| e.message.contains("pausing"))
+        }
+        assert(paused, "the server hasn't paused")
+        if save != "" { c.run(save) }
+        // The server doesn't tick any more, as an empty one doesn't. The entity thread has 30 seconds.
+        let saved_at = unsafe { Instant.now() }
+        while unsafe { Instant.now() }.secs_since(saved_at) < 30.0 {
+            let left = c.rig.server.entity_io_for_test(0)!
+            if left.queued == 0 and left.writes == 0 { break }
+            c.rig.wait_step()
+        }
+        let found = c.after_crash(pruned: true)
+        once(found.copy(), [PIG, COW], "with the {name} name")
+        if found.split("\"{name}\"").len() != 2 { lost.push("{name}, {if save == "" { "saved by the pause" } else { save }}") }
+    }
+    assert(lost.is_empty(), "a crash in the pause loses the names: {lost}")
+    c.stop()
+    println("ok changes-in-a-pause")
 }
 
 // A cow's teleported into a chunk nobody asked for while an empty server is paused, and `/reload` saves the
@@ -894,7 +931,7 @@ pub fn main() {
     v.world.settings.entities_wait_ns = 5000000
     // Not an argument: CI's suite is one program, whose arguments are the names of the tests it runs.
     let only = variable("CALCITE_CAL1902_CASE") ?? String()
-    assert(only.is_empty() or ["unloads", "saves", "moves", "teleports", "dismounts", "pauses", "leaves", "stops", "restarts", "regions", "pregens", "replays"].any(|name| only == name), "there's no case {only}")
+    assert(only.is_empty() or ["unloads", "saves", "moves", "teleports", "dismounts", "pauses", "changes", "leaves", "stops", "restarts", "regions", "pregens", "replays"].any(|name| only == name), "there's no case {only}")
     if only.is_empty() or only == "unloads" { unloads(v) }
     if only.is_empty() or only == "saves" { saves(v) }
     if only.is_empty() or only == "moves" {
@@ -917,6 +954,7 @@ pub fn main() {
         pauses(v)
         reloads_in_a_pause(v)
     }
+    if only.is_empty() or only == "changes" { changes_in_a_pause(v) }
     if only.is_empty() or only == "leaves" { leaves(v) }
     if only.is_empty() or only == "stops" {
         stops(v, false)

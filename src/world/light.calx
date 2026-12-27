@@ -2405,14 +2405,16 @@ impl Storage {
         if self.layer_ptrs[slot] == 0usize {
             return
         }
+        if self.hot_ring.is_empty() {
+            self.hot_ring = [0u32; HOT_OWNED_CAP]
+            // After a quiet spell the first edit can be anywhere in an existing pool.
+            self.in_hot = [0u8; self.layers.len()]
+        }
         while self.in_hot.len() <= slot {
             self.in_hot.push(0u8)
         }
         if self.in_hot[slot] != 0u8 {
             return
-        }
-        if self.hot_ring.is_empty() {
-            self.hot_ring = [0u32; HOT_OWNED_CAP]
         }
         let mask = HOT_OWNED_CAP - 1usize
         if self.hot_tail - self.hot_head == HOT_OWNED_CAP {
@@ -2442,10 +2444,10 @@ impl Storage {
                 self.layer_compact(slot)
             }
         }
+        // Eviction and draining clear each flag. Reuse the buffers until the worker
+        // goes quiet so one edit doesn't have to rebuild the whole membership table.
         self.hot_head = 0usize
         self.hot_tail = 0usize
-        self.hot_ring = List<u32>()
-        self.in_hot = List<u8>()
     }
 
     fn note_column(mut self, column: i64) {
@@ -3749,6 +3751,8 @@ impl Engine {
     // Releases per-engine queues and high-water freelist tables when chunks unload (CAL-593).
     fn let_go_of_bytes(mut self) {
         self.storage.drain_hot()
+        self.storage.hot_ring = List<u32>()
+        self.storage.in_hot = List<u8>()
         if self.decreases.is_empty() {
             self.decreases = PairRingQueue {}
         }
@@ -5702,4 +5706,43 @@ fn set_bit(bits: mut List<u8>, i: i32) {
         bits.push(0)
     }
     bits[byte] |= u8.wrap(1 << (i & 7))
+}
+
+@test
+fn deferred_layers_reuse_slots_until_quiet() {
+    for sky in [false, true] {
+        var e = Engine.new(sky, -4, 24)
+        // One more than fits, so both eviction and draining have flags to clear.
+        let count = HOT_OWNED_CAP + 1usize
+        for i in 0..count {
+            _ = e.storage.put(section_node(i32.wrap(i), 4, 0), Layer.filled(0))
+        }
+        for level in [14, 0, 15] {
+            for i in 0..count {
+                e.storage.set_level(block_node(i32.wrap(i) * 16 + 15, 64, 0), level)
+            }
+            e.storage.swap()
+            e.storage.drain_hot()
+            assert(e.storage.in_hot.len() == count and e.storage.hot_ring.len() == HOT_OWNED_CAP)
+            for i in 0..count {
+                assert(e.storage.in_hot[i] == 0u8)
+                assert(e.storage.layer_ptrs[i] == 0usize)
+                assert(e.storage.layers[i].get(15) == level)
+            }
+        }
+        // The pool can grow while the same ring is in use.
+        _ = e.storage.put(section_node(i32.wrap(count), 4, 0), Layer.filled(0))
+        let node = block_node(i32.wrap(count) * 16, 64, 0)
+        e.storage.set_level(node, 8)
+        e.storage.swap()
+        e.storage.drain_hot()
+        assert(e.storage.in_hot[count] == 0u8 and e.storage.layers[count].get(0) == 8)
+
+        e.let_go_of_bytes()
+        assert(e.storage.in_hot.capacity() == 0 and e.storage.hot_ring.capacity() == 0)
+        e.storage.set_level(node, 3)
+        e.storage.swap()
+        e.storage.drain_hot()
+        assert(e.storage.layer_ptrs[count] == 0usize and e.storage.layers[count].get(0) == 3)
+    }
 }

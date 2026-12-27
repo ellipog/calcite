@@ -141,6 +141,8 @@ Elas são seguras com `rescue-journal=true`, o padrão. Antes de um mundo ser ex
 
 Para isso, o servidor grava o diário de novo sem esse mundo, fora do tick. Na máquina em que foi medido, isso levou até um quarto de segundo com um diário de 32 MiB, cerca de um segundo com um de 256 MiB, o tamanho a partir do qual seus arquivos são mesclados por padrão, e de dois a três segundos com um de 500 MiB, mais ou menos o máximo que ele ocupa. Com a CPU e o disco ocupados, pode levar várias vezes mais. Até terminar, descarregar outro mundo ou fazer uma dessas chamadas para ele faz o tick esperar. Se for excluir ou restaurar vários mundos, espere um terminar antes de começar o próximo.
 
+Um snapshot também guarda quais plugins geraram o mundo, e depois de uma restauração eles continuam a gerá-lo. Se um deles não servir mais, por exemplo porque sumiu ou porque sua versão não continua a antiga, `world_rollback` falha com `conflict` e deixa o mundo aberto. O motivo fica no log do servidor. Veja [Geração de mundo](worldgen.md#when-it-runs).
+
 Os [registros salvos](data-and-config.md) do próprio plugin não são excluídos nem restaurados com o mundo. Os do mundo e dos chunks dele são mantidos sob o nome do mundo, então um mundo novo com o mesmo nome fica com eles. Remova os que não quiser antes de excluir o mundo, ou quando o novo já estiver aberto.
 
 ### Armazenamento {#storage}

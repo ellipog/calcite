@@ -625,3 +625,25 @@ int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, in
 | `chunk_z` | `i32` | Współrzędna Z chunku. |
 
 W razie powodzenia zwraca 0.
+
+## connection_resend_light
+
+Ponownie wysyła klientowi z translacją protokołu oświetlenie kilku sekcji chunku, który klient już ma. Przydaje się, gdy klient widzi inny blok w miejscu bloku, którego nie zna. Klient samodzielnie oblicza światło wokół zmienionego bloku na podstawie tego, który widzi, więc lampa pokazana jako blok bez światła pozostaje ciemna. Po udanym wywołaniu klient otrzymuje `light_update` ze światłem nieba i bloków w tych sekcjach, gdy tylko obliczenia oświetlenia uwzględnią wszystkie zmiany sprzed wywołania, zwykle w następnym ticku. Pakiet trafia do wtyczki jak każda inna ramka. Kolejne wywołania dla tego samego chunku do tego czasu są łączone w jedno i obejmują wszystkie sekcje od najniższej do najwyższej z żądanych. To, o co wtyczka poprosi, gdy trwają już obliczenia dla pierwszego żądania, serwer wysyła po nim jako jeszcze jeden pakiet. Gdy na oświetlenie czekają już 1,024 chunki, kolejne żądanie powoduje ponowne wysłanie wszystkich chunków, które klient ma, tak jak w `connection_resend`. Serwer niczego nie wysyła, jeśli klient nie ma danego chunku lub jeśli jest on oddalony od gracza o więcej niż 33 chunki wzdłuż którejkolwiek osi. Funkcja zwraca `bad_argument` dla chunku poza granicami świata lub gdy `highest_section` jest niżej niż `lowest_section`, `denied` w `PRIORITY_OBSERVE` lub jeśli ta wtyczka nie przejęła połączenia przez `connection_translate`, `wrong_phase` poza fazą gry oraz w wywołaniach `closed`, `accepted` i dostawcy uwierzytelniania, a także `stale_handle` dla innego połączenia.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 434 | 1.38 | net | `raw_packets` | `raw_packets` | zależne od wersji protokołu |
+
+```c
+int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z, int32_t lowest_section, int32_t highest_section);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Bieżące połączenie przejęte przez tę wtyczkę. |
+| `chunk_x` | `i32` | Współrzędna X chunku, czyli współrzędna X bloku podzielona przez 16 i zaokrąglona w dół. |
+| `chunk_z` | `i32` | Współrzędna Z chunku. |
+| `lowest_section` | `i32` | Współrzędna Y najniższej sekcji, czyli współrzędna Y bloku podzielona przez 16 i zaokrąglona w dół. Sekcja tuż pod światem też ma oświetlenie, a wszystko poniżej jest pomijane. |
+| `highest_section` | `i32` | Współrzędna Y najwyższej sekcji. Sekcja tuż nad światem też ma oświetlenie, a wszystko powyżej jest pomijane. |
+
+W razie powodzenia zwraca 0.

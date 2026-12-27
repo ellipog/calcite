@@ -45,14 +45,14 @@ irm https://calcitemc.com/install.ps1 | iex
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-除非你选择稳定版，否则安装程序会使用每夜构建。每夜构建每晚根据最新的改动生成。如果比起最新功能，你更想要一个一段时间以来只做过修复的版本，请选择稳定版：Windows 上用 `-Release`，Linux 上用 `--release`。
+除非你选择稳定版，否则安装程序会使用每夜构建。每夜构建每晚根据最新的改动生成。如果比起最新功能，你更想要一个一段时间以来只做过修复的版本，请选择稳定版。在 Windows 上使用下面的第一条命令，在 Linux 上使用第二条：
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+irm https://calcitemc.com/install-stable.ps1 | iex
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
 ```
 
 之后也可以[在两者之间切换](https://calcitemc.com/zh/docs/start#nightlies-and-stable-releases)。

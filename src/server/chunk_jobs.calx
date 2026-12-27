@@ -8,7 +8,8 @@
 /// start as chunks need them, up to as many as the generator has, and at most 8. As many savers
 /// encode the chunks the server saves, and the IO thread writes them (D258). It hands the workers
 /// some reads at a time and keeps the rest: one the server's thread waits for goes first, then the
-/// whole chunks, then those read only for their starts, which nobody waits for (D2704).
+/// whole chunks, then those read only for their starts, which nobody waits for (D2704), and those
+/// loaded ahead of a player who waits in a nether portal (D2705).
 ///
 /// What the IO thread reads is the server's input, as the network's bytes are: the link records
 /// it, and a replay hands it over in the same order. What the workers make of it depends only on
@@ -2368,6 +2369,11 @@ pub enum Ask {
     ReadDone(i64?)
     // The chunks a chunk just read says it has structures from, whose starts the server's thread soon looks at.
     StartsSoon(List<i64>)
+    // A chunk read whole ahead of a player who waits in a nether portal, once nothing players wait for is
+    // left to read (D2705), with its number among the generator's asks, 0 for none; and one of those that
+    // something else needs now, which goes with the rest.
+    Ahead(ChunkPos, u64)
+    Sooner(ChunkPos)
     ProbeRegistry(u64, u64)
     /// For a test: nothing more taken till a message comes on this, or every end that sends to it
     /// is gone, as a thread whose disk has stopped answering (CAL-1974).
@@ -2844,12 +2850,17 @@ pub struct IoState {
     held_protos: List<(ChunkPos, bool)> = List<(ChunkPos, bool)>()
     // The reads that wait for the readers to have room: the chunks to be read whole, each with its ask's
     // number and, where it's to be read for its starts too, whether they're made, then those to be read
-    // only for their starts, each with whether they're made. With the order each were asked in, which can
-    // still have ones that no longer wait.
+    // only for their starts, each with whether they're made, and those to be read whole ahead of a player in a
+    // portal, which take turns with them. With the order each were asked in, which can still have ones that no
+    // longer wait.
     later_chunks: Map<i64, (ChunkPos, u64, bool?)> = Map<i64, (ChunkPos, u64, bool?)>()
     later_chunk_order: Deque<i64> = Deque<i64>()
     later_protos: Map<i64, (ChunkPos, bool)> = Map<i64, (ChunkPos, bool)>()
+    later_ahead: Map<i64, (ChunkPos, u64, bool?)> = Map<i64, (ChunkPos, u64, bool?)>()
     later_proto_order: Deque<i64> = Deque<i64>()
+    // What's saved of the region the last `Ask.Ahead` was in, for one that comes right after it, or after only
+    // ended reads: a storage provider can be slow to say, and nothing's saved, deleted or written between.
+    saved_ahead: (ChunkPos, List<u64>)? = none
     // What `work` has that no reader has taken yet, to have the reads the server's thread waits for go ahead.
     not_taken: Receiver<Work>? = none
     held_protos_now: List<(ChunkPos, Sender<Proto>)> = List<(ChunkPos, Sender<Proto>)>()
@@ -2964,7 +2975,7 @@ const SERVER_WAITS_AGAIN_NS: u64 = 20000000
 
 fn is_read_ask(ask: Ask) -> bool {
     return match ask {
-        Ask.Region(_) | Ask.Chunk(_, _) | Ask.Presence(_) | Ask.Peek(_) | Ask.Whole(_) | Ask.Starts(_, _) | Ask.Bits(_, _) | Ask.Proto(_, _) | Ask.ProtoNow(_, _) => true,
+        Ask.Region(_) | Ask.Chunk(_, _) | Ask.Ahead(_, _) | Ask.Presence(_) | Ask.Peek(_) | Ask.Whole(_) | Ask.Starts(_, _) | Ask.Bits(_, _) | Ask.Proto(_, _) | Ask.ProtoNow(_, _) => true,
         _ => false,
     }
 }
@@ -2973,6 +2984,7 @@ fn is_read_ask(ask: Ask) -> bool {
 fn chunk_read_key(ask: Ask) -> i64? {
     return match ask {
         Ask.Chunk(pos, _) => some(chunk_key(pos.x, pos.z)),
+        Ask.Ahead(pos, _) => some(chunk_key(pos.x, pos.z)),
         Ask.Proto(pos, _) => some(chunk_key(pos.x, pos.z)),
         _ => none,
     }
@@ -3052,6 +3064,7 @@ fn next_save_done(queue: mut Deque<Ask>) -> Ask? {
 
 pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> bool {
     s.tell_lost()
+    var known = s.saved_ahead.take()
     var got: Ask? = none
     if not s.sealed {
         s.drain_asks(mut asks)
@@ -3169,6 +3182,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             return false
         }
         if got == none {
+            known = none
             let due: u64? = if s.sealed { none } else { s.retry.left(s.now_ns()) }
             if let left = due {
                 got = unsafe { asks.wait_for(left) }
@@ -3179,11 +3193,23 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             }
         }
     }
-    let ask = got else return false
+    let asked = got else return false
+    var ask = asked
     if s.asks_due > 0 and not is_saved_ask(ask) { s.asks_due -= 1 }
     if s.sealed {
         s.while_sealed(ask)
         return true
+    }
+    if let Ask.Ahead(pos, seq) = ask {
+        if seq > 0 {
+            // A new one has nothing to read. It's made in its turn, as the order chunks are asked for in
+            // changes what's in them (D2303). One that's saved gives up its number, which would hold up the
+            // generator's later asks till it's read.
+            if s.make_new(pos, seq, known.copy()) { return true }
+            s.gen.send(GenIn.AskDone(seq))
+        }
+        if s.waits_ahead(pos) { return true }
+        ask = Ask.Chunk(pos, 0)
     }
     // What's asked for before a chunk is saved again is read before, as it was when it was asked.
     if s.any_later() {
@@ -3229,8 +3255,14 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 }
             }
         },
-        Ask.ReadDone(key) => s.reader_done(key),
+        Ask.ReadDone(key) => {
+            s.reader_done(key)
+            s.saved_ahead = known
+        },
         Ask.StartsSoon(keys) => s.start_soon(keys),
+        // Taken above.
+        Ask.Ahead(_, _) => {},
+        Ask.Sooner(pos) => s.read_sooner(chunk_key(pos.x, pos.z)),
         Ask.ProbeRegistry(id, revision) => {
             s.registry_probe = some((id, revision))
         },
@@ -3783,6 +3815,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 } else {
                     // One asked for before that still waits is read as well.
                     if let (p, q, st) = s.later_chunks.remove(key) { s.read(p, q, st) }
+                    if let (p, q, st) = s.later_ahead.remove(key) { s.read(p, q, st) }
                     let starts: bool? = if let (_, st) = s.later_protos.remove(key) { some(st) } else { none }
                     if s.reads_now(key, s.later_chunks.is_empty(), READS_BEFORE_CHUNKS) {
                         s.read(pos, seq, starts)
@@ -3923,12 +3956,61 @@ impl IoState {
     }
 
     fn any_later(self) -> bool {
-        return not self.later_chunks.is_empty() or not self.later_protos.is_empty()
+        return not self.later_chunks.is_empty() or not self.later_protos.is_empty() or not self.later_ahead.is_empty()
+    }
+
+    // Has the generator make the chunk at `pos`, its ask numbered `seq`, if nothing's saved of it, which `known`
+    // says of its region if it's that one's. Whether it does.
+    fn make_new(mut self, pos: ChunkPos, seq: u64, known: own (ChunkPos, List<u64>)?) -> bool {
+        let key = chunk_key(pos.x, pos.z)
+        if self.recent.contains(key) { return false }
+        let region = ChunkPos { x: pos.x >> 5, z: pos.z >> 5 }
+        var saved = List<u64>()
+        if let (r, bits) = known {
+            if r == region { saved = bits }
+        }
+        if saved.is_empty() {
+            // What finding it logs isn't logged, as the level's own ask of the region's file logs it.
+            var logged = List<Entry>()
+            saved = self.storage.presence(region, mut logged)
+            self.tell_late(mut logged)
+            self.overlay_presence(region, mut saved)
+        }
+        self.saved_ahead = some((region, saved.copy()))
+        let place = (pos.x & 31) + ((pos.z & 31) << 5)
+        if saved[usize.wrap(place >> 6)] & (1u64 << u64.wrap(place & 63)) != 0 { return false }
+        let starts: bool? = if let (_, st) = self.later_protos.remove(key) { some(st) } else { none }
+        self.read(pos, seq, starts)
+        return true
+    }
+
+    // Whether the chunk at `pos`, to be read ahead of a player who waits in a portal, waits for the readers to
+    // have room for it, as one read only for its starts does, and in turn with those.
+    fn waits_ahead(mut self, pos: ChunkPos) -> bool {
+        let key = chunk_key(pos.x, pos.z)
+        if self.recent.contains(key) or self.encoding.contains(key) or self.reads_now(key, not self.any_later(), READS_BEFORE_PROTOS) { return false }
+        if let (p, q, st) = self.later_ahead.remove(key) { self.read(p, q, st) }
+        let starts: bool? = if let (_, st) = self.later_protos.remove(key) { some(st) } else { none }
+        self.later_ahead.insert(key, (pos, 0, starts))
+        self.later_proto_order.push_last(key)
+        return true
+    }
+
+    // Has the read of the chunk at `key` ahead of a player in a portal go with those of the other whole
+    // chunks, if it still waits, as something else needs it now.
+    fn read_sooner(mut self, key: i64) {
+        if let read = self.later_ahead.remove(key) {
+            // One asked for before that still waits is read as well.
+            if let (p, q, st) = self.later_chunks.remove(key) { self.read(p, q, st) }
+            self.later_chunks.insert(key, read)
+            self.later_chunk_order.push_last(key)
+        }
     }
 
     // Has the first of the reads that wait go, if the readers have room for it, one of a whole chunk
     // before one only for its starts: around what a player sees there are about twice as many of those as
-    // there are chunks to send, and nobody waits for them. Whether it did.
+    // there are chunks to send, and nobody waits for them. One ahead of a player in a portal goes with
+    // those. Whether it did.
     fn start_next_later(mut self) -> bool {
         if not self.any_later() {
             // What these still have no longer waits.
@@ -3947,6 +4029,10 @@ impl IoState {
         while let key = self.later_proto_order.pop_first() {
             if let (pos, starts) = self.later_protos.remove(key) {
                 self.read_proto(pos, starts)
+                return true
+            }
+            if let (pos, seq, starts) = self.later_ahead.remove(key) {
+                self.read(pos, seq, starts)
                 return true
             }
         }
@@ -3969,11 +4055,15 @@ impl IoState {
     // Has none of the reads that wait go any more, as nobody waits for them once the server stops, and says
     // how many they were, so none counts as asked for still.
     fn drop_later(mut self) {
-        let wholes = self.later_chunks.len()
+        let wholes = self.later_chunks.len() + self.later_ahead.len()
         var starts = self.later_protos.len()
         for (_, (_, _, made)) in self.later_chunks {
             if made != none { starts += 1 }
         }
+        for (_, (_, _, made)) in self.later_ahead {
+            if made != none { starts += 1 }
+        }
+        self.later_ahead.clear()
         self.later_chunks.clear()
         self.later_chunk_order.clear()
         self.later_protos.clear()
@@ -3992,6 +4082,7 @@ impl IoState {
     // Has the reads of the chunk at `key` that wait go now.
     fn start_later(mut self, key: i64) {
         if let (pos, seq, starts) = self.later_chunks.remove(key) { self.read(pos, seq, starts) }
+        if let (pos, seq, starts) = self.later_ahead.remove(key) { self.read(pos, seq, starts) }
         if let (pos, starts) = self.later_protos.remove(key) { self.read_proto(pos, starts) }
     }
 
@@ -4191,7 +4282,7 @@ impl IoState {
         var reply = to
         reply.send(IoDiag {
             queued: self.inbox.len() + self.deferred.len() + self.saved_done.len(),
-            reads: self.inbox_reads + self.deferred_reads + self.later_chunks.len() + self.later_protos.len(),
+            reads: self.inbox_reads + self.deferred_reads + self.later_chunks.len() + self.later_protos.len() + self.later_ahead.len(),
             writes: self.writes.len() + self.away.len(),
             ready: self.writes.ready_len(),
             encoding: self.encoding.len(),
@@ -8669,29 +8760,33 @@ impl GenState {
     }
 }
 
-fn active_gen_cap(s: GenState) -> usize {
-    if not s.bulk or s.live_terrain or s.cpus == 0 or s.workers <= 1usize {
-        return s.workers
+// How many generators an idle bulk pregen can start. The dispatcher allows
+// two outstanding tasks per generator, including any still in the shared queue.
+fn bulk_gen_cap(cpus: usize, workers: usize, save_pressured: bool) -> usize {
+    if cpus == 0 or workers <= 1usize {
+        return workers
     }
-    let avail = s.cpus.saturating_sub(1usize).max(1usize)
-    let reserve = if s.cpus >= 24 {
-        7usize
-    } else if s.cpus >= 12 {
-        4usize
-    } else if s.cpus >= 6 {
-        2usize
-    } else {
-        1usize
+    if cpus >= 24 {
+        let reserve = if save_pressured { 9usize } else { 8usize }
+        return (cpus - reserve).min(workers)
     }
-    let extra_save = if s.save_pressured and s.cpus >= 24 { 1usize } else { 0usize }
-    let floor = if s.cpus >= 24 {
-        avail.saturating_sub(8usize).max(11usize)
-    } else if s.cpus >= 16 {
-        11usize
-    } else {
-        (s.cpus / 2).max(1usize)
-    }
-    return avail.saturating_sub(reserve + extra_save).max(floor).min(s.workers)
+    // Lighting, dispatch and saves can share time with the generators. Reserve
+    // one processor per six, at least one. Stop adding generators at 16 unless
+    // the previous five-processor reserve already allowed more.
+    let reserve = (cpus / 6).max(1usize)
+    let ceiling = cpus.saturating_sub(5usize).max(16usize)
+    return cpus.saturating_sub(reserve).max(1usize).min(ceiling).min(workers)
+}
+
+@test
+fn bulk_reserves_processors_for_saves() {
+    assert(bulk_gen_cap(4, 4, false) == 3usize)
+    assert(bulk_gen_cap(6, 6, false) == 5usize)
+    assert(bulk_gen_cap(8, 4, false) == 4usize)
+    assert(bulk_gen_cap(20, 20, false) == 16usize)
+    assert(bulk_gen_cap(23, 23, false) == 18usize)
+    assert(bulk_gen_cap(24, 24, false) == 16usize)
+    assert(bulk_gen_cap(24, 24, true) == 15usize)
 }
 
 fn gen_in_needs_init(m: GenIn) -> bool {
@@ -10135,7 +10230,7 @@ impl GenOut {
             // own (D298). Otherwise jobs go out one a task, so a few urgent ones spread over the
             // workers.
             let urgent_gen = s.spawn_wanted or s.spawn != none or s.join_urgent or not s.locates.is_empty() or not s.protos.is_empty() or not s.protos_now.is_empty()
-            let gen_cap = active_gen_cap(s)
+            let gen_cap = if bulk and not s.live_terrain { bulk_gen_cap(s.cpus, s.workers, s.save_pressured) } else { s.workers }
             let batch = if (s.save_pressured and not bulk) or not s.urgent_wants.is_empty() { 1usize } else if not bulk and sched.proto_count() >= 384usize { 1usize } else if sched.ready() > gen_cap * 2 { if bulk and s.workers > 1 { 8usize } else { TERRAIN_BATCH } } else { 1usize }
             let task_cap = if bulk { gen_cap * 2 } else if s.save_pressured and s.join_urgent { 1usize.max(s.workers / 2) } else { s.workers * 2 }
             let save_throttled = s.save_pressured and not bulk and not urgent_gen
@@ -13096,6 +13191,21 @@ impl ChunkJobs {
 
     /// Asks for the chunk at `pos`, starting another worker if each started has a chunk.
     pub fn ask_chunk(mut self, pos: ChunkPos) {
+        self.ask_whole(pos, false)
+    }
+
+    /// Asks for the chunk at `pos` ahead of a player who waits in a nether portal, which is read after what
+    /// players wait for, or made in its turn if it's new (D2705).
+    pub fn ask_ahead(mut self, pos: ChunkPos) {
+        self.ask_whole(pos, true)
+    }
+
+    /// Has the chunk at `pos`, asked for with `ask_ahead`, read with those players wait for, if it still waits.
+    pub fn ask_sooner(mut self, pos: ChunkPos) {
+        self.to_asks.send(Ask.Sooner(pos))
+    }
+
+    fn ask_whole(mut self, pos: ChunkPos, ahead: bool) {
         self.begin_wave()
         self.start()
         self.start_gen()
@@ -13109,7 +13219,7 @@ impl ChunkJobs {
             seq = self.next_ask_seq
         }
         self.flush_pending_gen_time()
-        self.to_asks.send(Ask.Chunk(pos, seq))
+        self.to_asks.send(if ahead { Ask.Ahead(pos, seq) } else { Ask.Chunk(pos, seq) })
         self.chunks_away += 1
     }
 
