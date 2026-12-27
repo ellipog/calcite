@@ -13,6 +13,8 @@ Vanilla's file, read as vanilla reads it: UTF-8, or ISO-8859-1 if it isn't, with
 
 As the server starts, it writes the file back as vanilla does, so a new server gets one with every setting vanilla has, at vanilla's default. The one exception is `white-list`, which is `true` in vanilla's and `false` in Calcite's ([why](../../rig/differences/properties-whitelist-default.md)). Keys vanilla doesn't read are kept as they are.
 
+The [server.properties generator](https://calcitemc.com/server-properties-generator) makes the file for a new server, and the [MOTD editor](https://calcitemc.com/minecraft-motd-editor) makes the `motd` line and the icon.
+
 What each setting does:
 
 | Setting | What it does |
