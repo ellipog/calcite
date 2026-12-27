@@ -275,6 +275,7 @@ A te zmieniają tylko to, co pokazuje klient gracza, dopóki serwer nie wyśle n
 | `compass` | Inne miejsce wskazywane przez kompasy. | `pos`, `dimension` i `yaw`. |
 | `show_effect` | Efekt lub, z `gone`, jego brak. | `entity`, `id`, `amplifier`, `duration` i `flags`. |
 | `show_event`, `show_hurt` | Zdarzenie bytu lub przechylenie przy zranieniu. | `entity` oraz `event` lub `yaw`. |
+| `show_sound` | Dźwięk, który podąża za bytem. | `entity`, `sound`, czyli ID, oraz opcjonalnie `category` o numerach jak w `player_sound`, `volume`, `pitch` i `seed`. |
 | `show_equipment` | Co byt trzyma i nosi. | `entity` i `slots`, czyli złożony tag z przedmiotami. |
 | `stop_sound` | Zatrzymuje dźwięki. | `sound` i `category`. |
 | `game_event` | Zdarzenie gry, np. deszcz. | `event` i `param`. |

@@ -275,6 +275,7 @@ And these only change what a player's client shows, until the server next sends 
 | `compass` | Another place for compasses to point to. | `pos`, `dimension` and `yaw`. |
 | `show_effect` | An effect, or with `gone` none. | `entity`, `id`, `amplifier`, `duration` and `flags`. |
 | `show_event`, `show_hurt` | An entity event, or the tilt of being hurt. | `entity`, and `event` or `yaw`. |
+| `show_sound` | A sound that goes along with an entity. | `entity`, `sound`, its ID, and optionally `category`, as `player_sound` numbers it, `volume`, `pitch` and `seed`. |
 | `show_equipment` | What an entity holds and wears. | `entity` and `slots`, a compound of items. |
 | `stop_sound` | Stops sounds. | `sound` and `category`. |
 | `game_event` | A game event, such as rain. | `event` and `param`. |

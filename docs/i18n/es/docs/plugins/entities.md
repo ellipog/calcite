@@ -275,6 +275,7 @@ Y estas solo cambian lo que muestra el cliente de un jugador, hasta que el servi
 | `compass` | Otro lugar al que apuntan las brújulas. | `pos`, `dimension` y `yaw`. |
 | `show_effect` | Un efecto, o ninguno con `gone`. | `entity`, `id`, `amplifier`, `duration` y `flags`. |
 | `show_event`, `show_hurt` | Un evento de entidad o la sacudida del daño. | `entity`, y `event` o `yaw`. |
+| `show_sound` | Un sonido que acompaña a una entidad. | `entity`, `sound`, su ID, y si quieres `category`, numerada como en `player_sound`, `volume`, `pitch` y `seed`. |
 | `show_equipment` | Lo que una entidad sostiene y lleva puesto. | `entity` y `slots`, un compuesto de objetos. |
 | `stop_sound` | Detiene sonidos. | `sound` y `category`. |
 | `game_event` | Un evento de juego, como la lluvia. | `event` y `param`. |

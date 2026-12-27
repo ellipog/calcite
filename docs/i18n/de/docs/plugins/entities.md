@@ -275,6 +275,7 @@ Und diese ändern nur, was der Client eines Spielers zeigt, bis der Server das n
 | `compass` | Einen anderen Ort, auf den Kompasse zeigen. | `pos`, `dimension` und `yaw`. |
 | `show_effect` | Einen Effekt oder mit `gone` keinen. | `entity`, `id`, `amplifier`, `duration` und `flags`. |
 | `show_event`, `show_hurt` | Ein Entitätsereignis oder die Neigung bei Verletzung. | `entity` und `event` oder `yaw`. |
+| `show_sound` | Ein Geräusch, das einer Entität folgt. | `entity`, `sound` mit der ID und wahlweise `category`, nummeriert wie bei `player_sound`, `volume`, `pitch` und `seed`. |
 | `show_equipment` | Was eine Entität hält und trägt. | `entity` und `slots`, ein Compound aus Gegenständen. |
 | `stop_sound` | Stoppt Geräusche. | `sound` und `category`. |
 | `game_event` | Ein Spielereignis, etwa Regen. | `event` und `param`. |

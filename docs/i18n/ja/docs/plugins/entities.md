@@ -275,6 +275,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `compass` | コンパスが指す別の場所。 | `pos`、`dimension`、`yaw`。 |
 | `show_effect` | 効果。`gone` を入れると効果なし。 | `entity`、`id`、`amplifier`、`duration`、`flags`。 |
 | `show_event`、`show_hurt` | エンティティイベント、またはダメージを受けたときの揺れ。 | `entity` と、`event` または `yaw`。 |
+| `show_sound` | エンティティについていくサウンド。 | `entity`、ID の `sound`、任意で `category`（番号は `player_sound` と同じ）、`volume`、`pitch`、`seed`。 |
 | `show_equipment` | エンティティが持っているものと身に着けているもの。 | `entity` と、アイテムのコンパウンド `slots`。 |
 | `stop_sound` | 音を止めます。 | `sound` と `category`。 |
 | `game_event` | 雨などのゲームイベント。 | `event` と `param`。 |
