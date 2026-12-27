@@ -3224,6 +3224,8 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 } else {
                     s.install_worker_context(fence)
                     s.fence_workers()
+                    // Those that came while the readers were fenced took their turn.
+                    s.bring_urgent_ahead()
                 }
             }
         },
@@ -4022,7 +4024,8 @@ impl IoState {
     // Has the reads the server's thread waits for go ahead of the rest where they were handed over before it
     // waited, but for what a reader has taken: the first of each chunk, where the readers have none but those
     // here, as `send_read` has it. The readers can take every fence while this looks, so with one out it
-    // leaves them.
+    // leaves them. They can take a chunk's second read too, once its first is out of the queue here. That
+    // takes a chunk with two in the queue at once, and the first that comes back is the one taken in.
     fn bring_urgent_ahead(mut self) {
         if self.sealed or self.urgent_reads.is_empty() or self.readers_out == 0 or self.asked_order or self.workers_fenced != none { return }
         var all = Deque<Work>()
@@ -16666,6 +16669,16 @@ pub fn check_waited_reads_go_first(region_dir: String, context: ChunkContext, wa
     assert(after == "now 51, 0", "after the fence the reader took them as {after}")
 }
 
+/// For `cal_3270`: of the chunks a wait has made first, only those it needs whole are read first.
+pub fn check_wait_asks_for_needed(region_dir: String, context: own ChunkContext, waker: Waker) {
+    var jobs = ChunkJobs.new(region_dir, context, none, waker, 1, false)
+    jobs.to_gen = some(jobs.gen_inbox.sender())
+    jobs.prioritize_chunk_wait([1, 2, 3], [2])
+    assert(match jobs.asks.next() { some(Ask.ChunkWait(k)) => k == [2], _ => false }, "the files' thread wasn't told the one that's needed")
+    assert(match jobs.gen_inbox.next() { some(GenIn.ChunkWait(k)) => k == [1, 2, 3], _ => false }, "the generator wasn't told all three")
+    jobs.to_gen = none
+}
+
 /// For `cal_3270`: the chunk the server's thread waits for is read before a full queue, and no other
 /// is, nor once the wait's over; one being saved still waits for its save, and a second read of a chunk
 /// for the first, and goes ahead once that's done (CAL-3387).
@@ -16762,6 +16775,26 @@ pub fn check_waited_chunks_go_first(region_dir: String, context: own ChunkContex
     assert(match first_ahead.next() { some(Work.Read(p, _, _, _, _)) => p == twice, _ => false }, "with the older one done, the next wasn't brought ahead")
     while ordinary.next() != none {}
     to_io.send(Ask.ReadDone(some(chunk_key(71, 0))))
+    while step_io(mut io, mut asks, false) {}
+
+    // One asked for while the readers are fenced waits its turn, and goes ahead once they're through.
+    let past = ChunkPos { x: 76, z: 0 }
+    let ready = Receiver<bool>()
+    let resume = Receiver<(Shared<ChunkContext>, Sender<bool>)>()
+    let installed = Receiver<bool>()
+    var release = resume.sender()
+    release.send((given.copy(), installed.sender()))
+    to_io.send(Ask.FenceWorkers(1, 1, 0, WorkerFence { ready: ready.sender(), resume: resume.share() }))
+    to_io.send(Ask.ChunkWait([chunk_key(76, 0)]))
+    to_io.send(Ask.Chunk(past, 0))
+    while step_io(mut io, mut asks, false) {}
+    assert(first_ahead.next() == none, "a read went ahead of a fence")
+    assert(match ordinary.next() { some(Work.Fence(_, _)) => true, _ => false }, "the fence is missing")
+    to_io.send(Ask.WorkerFenced(1))
+    while step_io(mut io, mut asks, false) {}
+    assert(match first_ahead.next() { some(Work.Read(p, _, _, _, _)) => p == past, _ => false }, "with the fence done, the read wasn't brought ahead")
+    while ordinary.next() != none {}
+    to_io.send(Ask.ReadDone(some(chunk_key(76, 0))))
     while step_io(mut io, mut asks, false) {}
 
     // Nor before one for a status before `FULL`. However each of them ends, none still counts as out.
