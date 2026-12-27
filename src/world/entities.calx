@@ -2476,6 +2476,15 @@ impl PlayerPlaces {
     }
 }
 
+// One bit per place in `mob_ids`. Insertion, a move in the list or a change to the mob
+// makes both answers unknown again. Each search can clear just its own bit. Only villagers have
+// a sleeper bit, so a search for one doesn't look at every other mob that changed.
+struct MobWatch {
+    navigation: u64 = 0u64
+    sleeper: u64 = 0u64
+    villager: u64 = 0u64
+}
+
 pub struct Entities {
     // Whether the level had a boat as its tick began, so its mobs look for boats to collide with
     // only then (CAL-315); and the IDs of its boats, shulkers and happy ghasts then, which a
@@ -2770,9 +2779,7 @@ pub struct Entities {
     mob_ids: List<i32> = List<i32>()
     // The place in `mob_ids` of the mob in each row, `u32.MAX` for a row of anything else.
     nav_place: List<u32> = List<u32>()
-    // A bit for each place in `mob_ids`, set as its mob's row changes. One that's clear is of a mob
-    // that neither navigates nor rides, so a block's change needn't look at it.
-    nav_watch: List<u64> = List<u64>()
+    mob_watch: List<MobWatch> = List<MobWatch>()
     non_mob_source_ids: List<i32> = List<i32>()
     // The rows leash knots were put in, in order, some since emptied, so `knot_at` looks at no others.
     knot_rows: List<usize> = List<usize>()
@@ -3470,29 +3477,45 @@ impl Entities {
         }
         if i < self.nav_place.len() and self.nav_place[i] != u32.MAX {
             let place = usize(self.nav_place[i])
-            self.watch_nav(place)
+            self.watch_mob(place)
         }
         self.touch_listener(i)
     }
 
-    // The mob at `place` in `mob_ids` may navigate or ride from here on.
-    fn watch_nav(mut self, place: usize) {
-        while self.nav_watch.len() <= place >> 6 {
-            self.nav_watch.push(0u64)
+    fn watch_mob(mut self, place: usize) {
+        while self.mob_watch.len() <= place >> 6 {
+            self.mob_watch.push(MobWatch())
         }
-        self.nav_watch[place >> 6] |= 1u64 << (place & 63)
+        let bit = 1u64 << (place & 63)
+        self.mob_watch[place >> 6].navigation |= bit
+        self.mob_watch[place >> 6].sleeper |= bit & self.mob_watch[place >> 6].villager
+    }
+
+    // A mob comes to `place` in `mob_ids`, a new one or one that moves in the list.
+    fn place_mob(mut self, place: usize, villager: bool) {
+        while self.mob_watch.len() <= place >> 6 {
+            self.mob_watch.push(MobWatch())
+        }
+        let bit = 1u64 << (place & 63)
+        if villager {
+            self.mob_watch[place >> 6].villager |= bit
+        } else {
+            self.mob_watch[place >> 6].villager &= ~bit
+            self.mob_watch[place >> 6].sleeper &= ~bit
+        }
+        self.watch_mob(place)
     }
 
     // The mob in the row `idx`, at `place` in `mob_ids`, was found neither navigating nor riding. A
     // read of the cut says nothing of what its live row does.
     fn unwatch_nav(mut self, place: usize, idx: usize) {
-        if place >> 6 < self.nav_watch.len() and not self.reads_cut(idx) {
-            self.nav_watch[place >> 6] &= ~(1u64 << (place & 63))
+        if place >> 6 < self.mob_watch.len() and not self.reads_cut(idx) {
+            self.mob_watch[place >> 6].navigation &= ~(1u64 << (place & 63))
         }
     }
 
     fn watches_nav(self, place: usize) -> bool {
-        return place >> 6 < self.nav_watch.len() and self.nav_watch[place >> 6] >> (place & 63) & 1u64 != 0u64
+        return place >> 6 < self.mob_watch.len() and self.mob_watch[place >> 6].navigation >> (place & 63) & 1u64 != 0u64
     }
 
     // The first place in `mob_ids` from `from` on that's watched, or `from` itself where `each`.
@@ -3502,16 +3525,16 @@ impl Entities {
             return if from < most { some(from) } else { none }
         }
         var word = from >> 6
-        if word >= self.nav_watch.len() {
+        if word >= self.mob_watch.len() {
             return none
         }
-        var bits = self.nav_watch[word] & (u64.MAX << (from & 63))
+        var bits = self.mob_watch[word].navigation & (u64.MAX << (from & 63))
         while bits == 0u64 {
             word += 1
-            if word >= self.nav_watch.len() {
+            if word >= self.mob_watch.len() {
                 return none
             }
-            bits = self.nav_watch[word]
+            bits = self.mob_watch[word].navigation
         }
         let place = word << 6 | usize.wrap(bits.trailing_zeros())
         return if place < most { some(place) } else { none }
@@ -3528,10 +3551,10 @@ impl Entities {
         return some((mob.navigating(), mob.living.body.vehicle != none))
     }
 
-    /// Clears the bit of the mob `id` in `nav_watch`, whatever it does, for a test.
+    /// Clears the navigation bit of the mob `id`, whatever it does, for a test.
     pub fn unwatch_nav_for_test(mut self, id: i32) {
         let place = usize(self.nav_place[self.at[id]])
-        self.nav_watch[place >> 6] &= ~(1u64 << (place & 63))
+        self.mob_watch[place >> 6].navigation &= ~(1u64 << (place & 63))
     }
 
     /// Whether a block's change looks at the mob `id`, for a test.
@@ -4192,7 +4215,7 @@ impl Entities {
 
     // With CALCITE_CHECK_ENTITIES set, stops the server where a valid hot row isn't what its live
     // row makes (CAL-2677). One may ask for a send its row doesn't need. Stops it too where a mob
-    // navigates or rides with its bit in `nav_watch` clear, which no block's change would tell.
+    // navigates or rides with its navigation bit clear, which no block's change would tell.
     fn check_hot(self, phase: str) {
         if not self.check_entities {
             return
@@ -4231,6 +4254,9 @@ impl Entities {
             }
             if (mob.navigating() or mob.living.body.vehicle != none) and not self.watches_nav(place) {
                 panic("CALCITE_CHECK_ENTITIES ({phase}): mob {id} navigates or rides with its nav_watch bit clear")
+            }
+            if mob.species == VILLAGER and mob.living.sleeping != none and not mob.living.body.removed and self.mob_watch[place >> 6].sleeper & (1u64 << (place & 63)) == 0u64 {
+                panic("CALCITE_CHECK_ENTITIES ({phase}): sleeping villager {id} has its sleeper bit clear")
             }
         }
         for (key, slots) in self.non_thrown_slots {
@@ -10185,14 +10211,14 @@ impl Entities {
     fn put_new(mut self, id: i32, key: i64, e: own Entity) {
         // A warden among the wardens here, whom what's taken out tells why (CAL-1206), plus
         // incremental per-kind indices so tick-hot lookups never scan every store.
-        let (is_mob, warden, is_cat, is_chicken, is_cart, is_arrow, is_creaking, is_copper_golem, is_iron_golem) = match e {
+        let (is_mob, villager, warden, is_cat, is_chicken, is_cart, is_arrow, is_creaking, is_copper_golem, is_iron_golem) = match e {
             Entity.Mob(__mb93) => {
                 let m = __mb93.value else panic("empty mob")
-                (true, m.species == WARDEN, m.species == CAT, m.species == CHICKEN, false, false, m.species == CREAKING, m.species == COPPER_GOLEM, m.species == IRON_GOLEM)
+                (true, m.species == VILLAGER, m.species == WARDEN, m.species == CAT, m.species == CHICKEN, false, false, m.species == CREAKING, m.species == COPPER_GOLEM, m.species == IRON_GOLEM)
             },
-            Entity.Cart(_) => (false, false, false, false, true, false, false, false, false),
-            Entity.Arrow(_) => (false, false, false, false, false, true, false, false, false),
-            _ => (false, false, false, false, false, false, false, false, false),
+            Entity.Cart(_) => (false, false, false, false, false, true, false, false, false, false),
+            Entity.Arrow(_) => (false, false, false, false, false, false, true, false, false, false),
+            _ => (false, false, false, false, false, false, false, false, false, false),
         }
         var nav_place = u32.MAX
         if is_mob {
@@ -10204,7 +10230,7 @@ impl Entities {
                 self.mob_ids.push(id)
             }
             nav_place = u32.wrap(at)
-            self.watch_nav(at)
+            self.place_mob(at, villager)
             self.team_new.push(id)
         }
         if warden and not self.warden_ids.contains(id) {
@@ -20268,7 +20294,8 @@ impl Entities {
                     if self.nav_place[idx] != u32.MAX {
                         self.nav_place[idx] = u32.wrap(wmb)
                     }
-                    self.watch_nav(wmb)
+                    let villager = self.mob_watch[i >> 6].villager >> (i & 63) & 1u64 != 0u64
+                    self.place_mob(wmb, villager)
                 }
                 wmb += 1
             }
@@ -31978,20 +32005,58 @@ impl Entities {
         return some(self.mob_follower(o))
     }
 
-    // The villager's remembered POI blocks in this dimension where a sleeping villager's box
-    // intersects `new AABB(pos)`, `ValidateNearbyPoi.bedIsOccupiedByVillager` (CAL-1433).
-    fn sleeping_villager_pois(self, a: Mob) -> List<BlockPos> {
+    // A lent row has no answer until it comes back.
+    fn sleeping_villager(self, idx: usize) -> bool? {
+        let row = self.stores[self.source(idx)].rows[self.offset[idx]] else return none
+        let Entity.Mob(held) = row.value else return some(false)
+        let mob = held.value else panic("empty mob")
+        return some(mob.species == VILLAGER and mob.living.sleeping != none and not mob.living.body.removed)
+    }
+
+    // A negative answer rules out all of this villager's bed searches. Look only at mobs
+    // that have changed since we last ruled them out. A lent row may return asleep, so
+    // leave its bit set. A split tick can see different rows at the cut and on the owner.
+    fn possible_sleeper(mut self, except: i32) -> bool {
+        if self.cut_active or self.running != none or self.at.reader != none or self.shot_cause != none or self.debug_no_hot_reads {
+            return true
+        }
+        for word in 0..self.mob_watch.len() {
+            var bits = self.mob_watch[word].sleeper
+            while bits != 0u64 {
+                let bit = usize.wrap(bits.trailing_zeros())
+                bits &= bits - 1u64
+                let place = word << 6 | bit
+                if place >= self.mob_ids.len() { return false }
+                let id = self.mob_ids[place]
+                if id == except { continue }
+                let idx = self.at.get(id) else continue
+                let asleep = self.sleeping_villager(idx) else continue
+                if asleep { return true }
+                self.mob_watch[word].sleeper &= ~(1u64 << bit)
+            }
+        }
+        return false
+    }
+
+    /// The remembered POI blocks in this dimension whose unit boxes intersect another
+    /// sleeping villager, including those outside the caller's follow range (CAL-1433).
+    pub fn sleeping_villager_pois(mut self, a: Mob) -> List<BlockPos> {
         var out = List<BlockPos>()
-        for pos in a.poi_places(self.dimension) {
+        let places = a.poi_places(self.dimension)
+        if places.is_empty() { return out }
+        let possible = self.possible_sleeper(a.living.body.id)
+        if not possible and not self.check_entities {
+            return out
+        }
+        for pos in places {
             let box = Aabb { min_x: f64(pos.x), min_y: f64(pos.y), min_z: f64(pos.z), max_x: f64(pos.x) + 1.0, max_y: f64(pos.y) + 1.0, max_z: f64(pos.z) + 1.0 }
             for o in self.found(box, a.living.body.id, 8) {
-                let slot = self.stores[self.source(self.at[o])].rows[self.offset[self.at[o]]] else continue
-                if let Entity.Mob(__mb391) = slot.value {
-                    let e = __mb391.value else panic("empty mob")
-                    if e.species == VILLAGER and e.living.sleeping != none and not e.living.body.removed {
-                        out.push(pos)
-                        break
+                if self.sleeping_villager(self.at[o]) == some(true) {
+                    if not possible {
+                        panic("CALCITE_CHECK_ENTITIES (sleeping_villager_pois): missed sleeper {o} at {pos}")
                     }
+                    out.push(pos)
+                    break
                 }
             }
         }
