@@ -1,9 +1,11 @@
 ---
-title: Docker e painéis de hospedagem
-description: A imagem Docker do Calcite, o Docker Compose, os eggs do Pterodactyl e do Pelican, e seus limites.
+title: Servidor de Minecraft no Docker
+description: Rode um servidor de Minecraft no Docker ou no Docker Compose com a imagem do Calcite. Configurações, dados, atualizações, console e limites de CPU, e as variáveis dos eggs para painéis.
 ---
 
-# Docker e painéis de hospedagem
+# Servidor de Minecraft no Docker
+
+A imagem Docker do Calcite roda um servidor de Minecraft: Java Edition em um único contêiner. Para o Pterodactyl ou o Pelican, comece pelo [guia do egg](pterodactyl.md).
 
 ## Docker {#docker}
 
@@ -154,7 +156,7 @@ Cada painel tem seu próprio egg:
 - Pterodactyl: [`docker/eggs/pterodactyl/egg-calcite.json`](https://raw.githubusercontent.com/ellipog/calcite/main/docker/eggs/pterodactyl/egg-calcite.json)
 - Pelican: [`docker/eggs/pelican/egg-calcite.json`](https://raw.githubusercontent.com/ellipog/calcite/main/docker/eggs/pelican/egg-calcite.json)
 
-Importe o egg na área de administração do painel (Pterodactyl: Nests, Import Egg; Pelican: Eggs, Import) e crie um servidor com ele. Os servidores rodam em `ghcr.io/ellipog/calcite-runtime:bookworm`, e a instalação baixa o Calcite do GitHub Releases.
+[Egg para Pterodactyl e Pelican](pterodactyl.md) mostra passo a passo como importar o egg e criar um servidor. Os servidores rodam em `ghcr.io/ellipog/calcite-runtime:bookworm`, e a instalação baixa o Calcite do GitHub Releases.
 
 Um egg importado antes da 1.0 não conhece as versões estáveis, e uma instalação com `CALCITE_BUILD=release` falha. Importe antes o egg novo por cima dele.
 

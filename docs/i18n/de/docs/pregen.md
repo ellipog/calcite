@@ -1,3 +1,8 @@
+---
+title: Chunks vorgenerieren
+description: Generiere die Chunks einer Minecraft-Welt mit /pregen, bevor Spieler sie erkunden, damit niemand auf neues Gelände warten muss. Die Unterbefehle sind die der Mod Chunky.
+---
+
 # Chunks vorgenerieren
 
 Wie mit der Mod Chunky kannst du mit Calcite die Chunks eines Gebiets im Voraus generieren. Wer das Gebiet später erkundet, muss dann nicht auf die Weltgenerierung warten. Die Funktion ist eingebaut, du musst nichts installieren. Der Befehl lautet `/pregen`. Die Unterbefehle kennst du vielleicht schon von Chunky. Nur die Konsole und Operatoren der Stufe 4 können ihn verwenden, da er alle Threads für die Weltgenerierung stundenlang auslasten kann.

@@ -245,7 +245,7 @@ export const SERVER_SV: ServerDict = {
 			title: 'Ljus',
 			p1: 'Riggen kör sin ljusmätning på vanillas server och på Calcite, 15 gånger på varje efter uppvärmning, med tre olika arbetslaster. Den kontrollerar att de två motorerna ger varje block samma ljusnivå, från 0 till 15. Det gjorde de i varenda körning.',
 			p2Before: 'Hur riggen kontrollerar resten av vanilla, block för block och paket för paket, står i ',
-			p2Link: 'Världar och vanilla',
+			p2Link: 'Flytta från vanilla eller Paper',
 			p2After: '.',
 			p3: 'Ljuset i en platt värld kommer från himlen, en nivå åt gången, så det är lite arbete oavsett. Det är i terräng som skillnaden syns.',
 			figTitle: 'Millisekunder för att beräkna ljus, median av 15',
