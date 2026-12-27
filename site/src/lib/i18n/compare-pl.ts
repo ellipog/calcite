@@ -28,7 +28,7 @@ export const COMPARE_PL: CompareDict = {
 			{
 				want: 'Chcesz modów',
 				pick: '[Fabric](https://fabricmc.net/use/server/), [NeoForge](https://neoforged.net/) lub [Calcite](/plugins/create)',
-				text: 'Do paczki modów wybierz Fabric lub NeoForge, zależnie od tego, dla którego z nich powstały jej mody. Calcite nie wczytuje modów, ale mod można przenieść na niego jako wtyczkę. Pierwszym dużym jest [Create Onward](/plugins/create), nieoficjalny port moda Create z pociągami i ruchomymi maszynami. Gracze potrzebują do niego moda dla Fabric i muszą go sami skompilować.',
+				text: 'Do paczki modów wybierz Fabric lub NeoForge, zależnie od tego, dla którego z nich powstały jej mody. Calcite nie wczytuje modów, ale mod można przenieść na niego jako wtyczkę. Pierwszym dużym jest [Create Onward](/plugins/create), nieoficjalny port moda Create z pociągami i ruchomymi maszynami. Gracze potrzebują do niego [moda dla Fabric](https://github.com/ellipog/create-onward/releases/latest).',
 			},
 			{
 				want: 'Masz wielu graczy, którzy są daleko od siebie',
@@ -86,11 +86,11 @@ export const COMPARE_PL: CompareDict = {
 			},
 			{
 				q: 'Czy serwer Minecraft może się zrestartować bez rozłączania graczy?',
-				a: 'Calcite to potrafi w systemach Linux i macOS. Nowy proces przejmuje połączenia, więc gracze zostają w świecie i zauważają tylko krótką przerwę. [Trwało to 0,14 sekundy](/docs/hosting#how-long-it-takes) przy dwóch graczach w małym świecie, a trwa dłużej, gdy jest więcej do zapisania. Na innych serwerach proxy, takie jak [Velocity](https://papermc.io/software/velocity), może przenieść graczy na inny serwer na czas restartu.',
+				a: 'Calcite to potrafi w systemach Linux i macOS. Nowy proces przejmuje połączenia, więc gracze zostają w świecie i zauważają tylko krótką przerwę. [Trwało to 0,14 sekundy](/docs/hosting#how-long-it-takes) przy dwóch graczach w małym świecie, a trwa dłużej, gdy jest więcej do zapisania. Na innych serwerach proxy, takie jak [Velocity](https://papermc.io/software/velocity), może przenieść graczy na inny serwer na czas restartu. W poradniku są [kroki dla każdego sposobu](/docs/restart-without-kicking).',
 			},
 			{
 				q: 'Czy na jednym serwerze mogą działać Create i wtyczki?',
-				a: 'Na Calcite Create działa jako wtyczka obok innych: [Create Onward](/plugins/create), nieoficjalny port. Gracze potrzebują do niego moda dla Fabric i muszą go sami skompilować. Sam Create to mod dla NeoForge, który nie wczytuje wtyczek z Paper.',
+				a: 'Na Calcite Create działa jako wtyczka obok innych: [Create Onward](/plugins/create), nieoficjalny port. Gracze potrzebują do niego [moda dla Fabric](https://github.com/ellipog/create-onward/releases/latest). Sam Create to mod dla NeoForge, który nie wczytuje wtyczek z Paper. W poradniku są [kroki i dwa inne sposoby](/docs/create-server).',
 			},
 			{
 				q: 'Czy mogę przenieść świat z Vanilla lub Paper na Calcite?',

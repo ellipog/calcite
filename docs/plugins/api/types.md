@@ -265,6 +265,7 @@ What `resource_pack_publish` makes the pack from.
 | `folder` | 1 | A folder under `plugins/<id>/files/`, which Calcite zips. Names that start with a dot are left out. |
 | `zip` | 2 | A finished zip's bytes, served exactly as they are. |
 | `entries` | 3 | Files Calcite zips: an unnamed NBT compound from each path in the pack, such as `assets/minecraft/lang/en_us.json`, to its bytes as a byte array. |
+| `bundle` | 4 | A finished zip in the plugin's own `assets/` folder, served exactly as it is: in its `.calcite` file, or in the folder of a plugin the server builds. A server before 1.35 answers `bad_argument`. |
 
 ### SocketKind
 

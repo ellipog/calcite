@@ -28,7 +28,7 @@ export const COMPARE_ZH: CompareDict = {
 			{
 				want: '想玩模组',
 				pick: '[Fabric](https://fabricmc.net/use/server/)、[NeoForge](https://neoforged.net/) 或 [Calcite](/plugins/create)',
-				text: '玩整合包就选 Fabric 或 NeoForge，看其中的模组是为哪个制作的。Calcite 不加载模组，但模组可以移植成它的插件。第一个大型移植是 [Create Onward](/plugins/create)，即机械动力（Create）的非官方移植版，包含列车和动态结构。玩家需要安装它的 Fabric 模组，并且要自行构建。',
+				text: '玩整合包就选 Fabric 或 NeoForge，看其中的模组是为哪个制作的。Calcite 不加载模组，但模组可以移植成它的插件。第一个大型移植是 [Create Onward](/plugins/create)，即机械动力（Create）的非官方移植版，包含列车和动态结构。玩家需要安装[它的 Fabric 模组](https://github.com/ellipog/create-onward/releases/latest)。',
 			},
 			{
 				want: '玩家很多，而且彼此相距很远',
@@ -82,11 +82,11 @@ export const COMPARE_ZH: CompareDict = {
 			},
 			{
 				q: 'Minecraft 服务器能在不踢出玩家的情况下重启吗？',
-				a: 'Calcite 在 Linux 和 macOS 上可以。新进程会接管连接，玩家留在世界里，只会感到短暂停顿。在一个小世界里有两名玩家时，[耗时 0.14 秒](/docs/hosting#how-long-it-takes)；需要保存的内容越多，耗时越长。使用其他服务端时，可以通过 [Velocity](https://papermc.io/software/velocity) 之类的代理，在一个服务器重启期间把玩家转移到另一个服务器。',
+				a: 'Calcite 在 Linux 和 macOS 上可以。新进程会接管连接，玩家留在世界里，只会感到短暂停顿。在一个小世界里有两名玩家时，[耗时 0.14 秒](/docs/hosting#how-long-it-takes)；需要保存的内容越多，耗时越长。使用其他服务端时，可以通过 [Velocity](https://papermc.io/software/velocity) 之类的代理，在一个服务器重启期间把玩家转移到另一个服务器。指南里有[各种办法的步骤](/docs/restart-without-kicking)。',
 			},
 			{
 				q: '一个服务器能同时运行机械动力（Create）和插件吗？',
-				a: '在 Calcite 上，机械动力作为插件与其他插件一起运行，即非官方移植版 [Create Onward](/plugins/create)。玩家需要安装它的 Fabric 模组，并且要自行构建。机械动力本身是 NeoForge 模组，而 NeoForge 不加载 Paper 插件。',
+				a: '在 Calcite 上，机械动力作为插件与其他插件一起运行，即非官方移植版 [Create Onward](/plugins/create)。玩家需要安装[它的 Fabric 模组](https://github.com/ellipog/create-onward/releases/latest)。机械动力本身是 NeoForge 模组，而 NeoForge 不加载 Paper 插件。指南里有[搭建步骤和另外两种办法](/docs/create-server)。',
 			},
 			{
 				q: '能把世界从原版或 Paper 迁移到 Calcite 吗？',

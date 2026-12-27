@@ -265,6 +265,7 @@ Rodzaj asynchronicznej operacji na plikach we własnym katalogu wtyczki.
 | `folder` | 1 | Katalog w `plugins/<id>/files/`, który Calcite pakuje do archiwum ZIP. Nazwy zaczynające się od kropki są pomijane. |
 | `zip` | 2 | Bajty gotowego archiwum ZIP, udostępniane bez zmian. |
 | `entries` | 3 | Pliki, które Calcite pakuje do archiwum ZIP. Bezimienny znacznik złożony NBT przypisuje każdej ścieżce w paczce, np. `assets/minecraft/lang/en_us.json`, zawartość pliku w postaci tablicy bajtów. |
+| `bundle` | 4 | Gotowe archiwum ZIP z własnego katalogu `assets/` wtyczki, udostępniane bez zmian: z jej pliku `.calcite` albo z folderu wtyczki kompilowanej przez serwer. Serwer w wersji starszej niż 1.35 zwraca `bad_argument`. |
 
 ### SocketKind
 

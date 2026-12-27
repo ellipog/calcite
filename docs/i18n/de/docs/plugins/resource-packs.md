@@ -53,12 +53,13 @@ Das [Beispiel für Paketlinks](../../../../../plugins/samples/packlink/packlink.
 | `PackSource.Folder(path)` | Ein Ordner im selben Verzeichnis, aus dem Calcite eine ZIP-Datei erstellt. Dateien und Ordner, deren Name mit einem Punkt beginnt, lässt Calcite aus. |
 | `PackSource.Zip(bytes)` | Eine fertige ZIP-Datei, die das Plugin im Arbeitsspeicher hält. |
 | `PackSource.Files(files)` | Dateien im Arbeitsspeicher des Plugins. Für jede Datei gibst du den Pfad im Paket und den Inhalt in Bytes an. Calcite erstellt daraus die ZIP-Datei. |
+| `PackSource.Bundle(path)` | Eine fertige ZIP-Datei, die dem Plugin beiliegt: `PackSource.Bundle(String("lobby.zip"))` ist `assets/lobby.zip` in seiner `.calcite`-Datei. Lege sie direkt in `assets/` ab: Was dort in einem Unterordner liegt, wird allen Spielern angeboten. Benötigt Calcite 1.2. |
 
 Die Verarbeitung läuft außerhalb des Ticks. Sobald das Paket verfügbar ist, wird der [`@io`](async-io.md)-Callback ausgeführt. Dann enthält `r.pack` die SHA-1-Prüfsumme, die Größe und den Pfad am Ende der Downloadadresse. Schlägt die Veröffentlichung fehl, ist `r.ok` falsch und `r.error` nennt die Ursache. In beiden Fällen enthält `r.pack_name` den Paketnamen.
 
 - Der Name gilt nur innerhalb des Plugins und darf 1 bis 64 Zeichen lang sein. Erlaubt sind `a` bis `z`, `0` bis `9`, `_`, `-` und `.`. Zwei Plugins dürfen denselben Namen verwenden.
 - Veröffentlichst du ein Paket erneut unter demselben Namen, ersetzt es das alte Paket, sobald das neue verfügbar ist. Schlägt die Veröffentlichung fehl, bleibt das alte Paket verfügbar.
-- Ein Paket darf bis zu 250 MiB groß sein. Pro Plugin sind bis zu 128 Pakete mit einer Gesamtgröße von höchstens 1 GiB erlaubt.
+- Ein Paket darf bis zu 250 MiB (128 MiB aus dem eigenen `assets/`-Ordner des Plugins) groß sein. Pro Plugin sind bis zu 128 Pakete mit einer Gesamtgröße von höchstens 1 GiB erlaubt.
 - Der Browser speichert das Paket als `<name>.zip`. Über `file_name` kannst du einen anderen Dateinamen festlegen.
 - Beim Neuladen des Plugins und bei einem Hot-Restart bleiben die Pakete erhalten. Nach einem normalen Serverstart musst du sie erneut veröffentlichen.
 
