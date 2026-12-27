@@ -76,7 +76,8 @@ import world.effects.{ActiveEffect, Details, HERO_OF_THE_VILLAGE, SPEED, effect_
 import world.explosion.{Explosion}
 import world.experience_orb.{ExperienceOrb, Follower, Mask, can_merge}
 import world.knot.{LeashKnot}
-import world.hanging.{Hanging}
+import world.hanging.{CHECK_INTERVAL, Hanging}
+import world.maps.{is_filled_map}
 import world.fangs.{EvokerFangs}
 import world.lightning.{BoltDue, LightningBolt, thunder_fire}
 import world.omen_spawner.{OmenDue, OminousItemSpawner}
@@ -5477,22 +5478,26 @@ impl Entities {
         return (ran, if ran > 0usize { entity_type_index("minecraft:item") } else { -1 }, last_ccx, last_ccz, none)
     }
 
-    /// Whether the next entry in the tick list, from before `before`, is a marker, an interaction
-    /// or a display.
+    /// Whether the next entry can be a prop or a frame whose turn only counts time.
     pub fn next_is_prop(self, before: u64) -> bool {
         if self.cursor >= self.end {
             return false
         }
         let cand_id = self.scheduled(self.cursor) else return false
         let row = self.at.get(cand_id) else return false
-        return row < self.hot.len() and self.hot[row].valid and self.hot[row].kind_bit == PROPS and self.hot[row].entered < before
+        return row < self.hot.len() and self.hot[row].valid and (self.hot[row].kind_bit & (PROPS | HANGING)) != 0 and self.hot[row].entered < before
     }
 
-    /// Ticks consecutive markers, interactions and displays in `tick_list` before `before` where
-    /// they are, as `tick_prop` does: their ticks only count, so none leaves the level anything to
-    /// do. Stops at one that rides or is ridden, is in a portal or whose portals open or shut, for
-    /// its turn alone. Returns how many turns it went through.
-    pub fn tick_prop_streak<B: EntityTicking>(mut self, before: u64, blocks: B) -> usize {
+    fn prop_turn(self, b: Body) -> (u64, i32, i32)? {
+        if b.removed or b.vehicle != none or not b.passengers.is_empty() or b.portal_process != none or b.portal_open != self.portal_open or b.end_open != self.end_portal_open {
+            return none
+        }
+        return some((b.entered, i32.saturate(b.x.floor()) >> 4, i32.saturate(b.z.floor()) >> 4))
+    }
+
+    /// Ticks consecutive markers, interactions, displays and item frames in place.
+    /// Stop before a frame can break or ask its level to check its support.
+    pub fn tick_prop_streak<B: EntityTicking>(mut self, before: u64, blocks: B, min_y: i32) -> usize {
         if self.cut_active or self.frozen or self.yielded_id() != none or self.crash_test != none or self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or not self.riders.is_empty() or not self.unseated.is_empty() or not self.landing.is_empty() or self.left_by_ticks() {
             return 0usize
         }
@@ -5520,19 +5525,18 @@ impl Entities {
                 break
             }
             let row = self.at[cand_id]
-            var entered: u64 = 0u64
-            var ccx: i32 = 0
-            var ccz: i32 = 0
-            var still = false
+            var turn: (u64, i32, i32)? = none
             if let e = self.stores[self.home[row]].rows[self.offset[row]] {
                 if let Entity.Prop(p) = e.value {
-                    entered = p.body.entered
-                    ccx = i32.saturate(p.body.x.floor()) >> 4
-                    ccz = i32.saturate(p.body.z.floor()) >> 4
-                    still = not p.body.removed and p.body.vehicle == none and p.body.passengers.is_empty() and p.body.portal_process == none and p.body.portal_open == self.portal_open and p.body.end_open == self.end_portal_open
+                    turn = self.prop_turn(p.body)
+                } else if let Entity.Hanging(h) = e.value {
+                    if h.is_frame() and h.since_check < CHECK_INTERVAL and h.body.y >= f64(min_y - 64) {
+                        turn = self.prop_turn(h.body)
+                    }
                 }
             }
-            if not still or entered >= before or self.has_compact_before(entered) {
+            let (entered, ccx, ccz) = turn else break
+            if entered >= before or self.has_compact_before(entered) {
                 break
             }
             if not has_last_cc or ccx != last_ccx or ccz != last_ccz {
@@ -5549,6 +5553,8 @@ impl Entities {
                 if let e = mut self.stores[self.home[row]].rows[self.offset[row]] {
                     if let Entity.Prop(p) = mut e.value {
                         p.tick()
+                    } else if let Entity.Hanging(h) = mut e.value {
+                        _ = h.tick(min_y)
                     }
                 }
             }
@@ -9748,6 +9754,18 @@ impl Entities {
             Entity.Hanging(_) => true,
             _ => false,
         }
+    }
+
+    // A quiet frame still supplies its comparator signal even when nothing is sent.
+    pub fn quiet_frame(self, id: i32, tr: mut ItemTracker) -> ((i32, i32, i32), i32, i32)? {
+        let i = self.at.get(id) else return none
+        if self.nonlocal(i) { return none }
+        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        let Entity.Hanging(h) = slot.value else return none
+        if not h.is_frame() or h.body.removed or h.data.is_dirty() or (tr.runs() % 10 == 0 and is_filled_map(h.item)) or not tr.skip_quiet_frame(h.body) {
+            return none
+        }
+        return some((h.at, h.dir, h.analog_output()))
     }
 
     /// Takes the hanging entity `id` out to be worked on, as `lend` takes an item (CAL-354).
