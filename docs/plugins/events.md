@@ -234,7 +234,7 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"player_change_world"` | no | `player`, `from`, `to` |
 | `"player_respawn"` | no | `player`, `world`*, `at`*, `yaw`*, `pitch`*, `kind`, `missing`, `ends`, `asked` |
 | `"player_death"` | yes | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`?, `message`*?, `screen_message`*?, `show_messages`*?, `keep_inventory`*?, `keep_level`*?, `keep_items`*?, `respawn_xp`*?, `respawn_level`*?, `respawn_total_xp`*?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*? |
-| `"player_chat"` | yes | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
+| `"player_chat"` | yes | `player`, `message`, `filter_mask`*?, `excluded_recipients`*?, `shown`*? |
 | `"command_preprocess"` | yes | `player`?, `command`*, `rcon`? |
 | `"block_command"` | yes | `world`, `pos`?, `minecart`?, `name`, `command`* |
 | `"unknown_command"` | no | `player`?, `command`, `message`*?, `rcon`?, `world`?, `pos`?, `minecart`?, `name`? |
@@ -316,7 +316,7 @@ In `net` scope, `player_kick` queues the request. The server fires the event aft
 
 `"tab_complete"` fires when a player asks for a command's suggestions. A handler can add, remove or reorder `suggestions`. One that was there keeps its tooltip; a new one has none. The server then sends the first 1000, each replacing the same part of the command. A handler that sets `tooltips` decides them all, and `from` and `length` change which part of the command the suggestions replace.
 
-`"player_chat"` fires before the server broadcasts ordinary player chat, after the server's text filter, on the client's budget. Cancelling drops the message for everyone. A plugin mask reaches every recipient except the sender, regardless of their text-filter setting. Vanilla's mask keeps its normal opt-in behavior if the plugin does not set a valid mask. The signed text is never changed.
+`"player_chat"` fires before the server broadcasts ordinary player chat, after the server's text filter, on the client's budget. Cancelling drops the message for everyone. A plugin mask reaches every recipient except the sender, regardless of their text-filter setting. Vanilla's mask keeps its normal opt-in behavior if the plugin does not set a valid mask. The signed text is never changed. `shown` puts other words beside it, for each player their own, which clients show in its place (D3009).
 
 The optional `filter_mask` is a compound with a `type` of `pass_through`, `fully_filtered`, or `partially_filtered`. For a partial mask, `mask` is a long array whose bits mark UTF-16 code units, least significant bit first. The server ignores an invalid mask.
 

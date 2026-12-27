@@ -42,7 +42,7 @@ import nbt.path.{NbtPath, PathFailure, compare_nbt, parse as parse_path, too_dee
 import nbt.pretty.{pretty, pretty_plain as pretty_plain_nbt}
 import nbt.tag.{Accounter, DEFAULT_QUOTA, MAX_DEPTH, Tag, flight_duration, merge_compound, read_any}
 import server.game_tests.{GameTests, NONE, TestBatch, TestBlock, TestDef, TestGrid, TestRun, environment_name, rotated, start_corner, structure_box, structure_pos, test_def, turned_about}
-import protocol.chat.{ChatSession, ChatTypeBound, ClientboundDeleteChat, ClientboundDisguisedChat, ClientboundPlayerChat, FilterMask, MessageSignature, PackedSignature, SIGNATURE_BYTES, ServerboundChat, ServerboundChatCommandSigned, SignedBody}
+import protocol.chat.{ChatSession, ChatTypeBound, WHOLE_LINE, ClientboundDeleteChat, ClientboundDisguisedChat, ClientboundPlayerChat, FilterMask, MessageSignature, PackedSignature, SIGNATURE_BYTES, ServerboundChat, ServerboundChatCommandSigned, SignedBody}
 import protocol.codec.{Decoder, Encoder, frame_packet_for, preframe_body, preframe_compressed, preframe_plain, preframe_plain_into}
 import protocol.compression.{DeflatedTail, compress_spliced, deflate_tail}
 import protocol.frame.{MAX_FRAME}
@@ -145884,17 +145884,88 @@ impl Network {
                 if let Tag.Long(raw) = player { excluded.insert(u64.wrap(raw)) }
             }
         }
+        var said = message.copy()
+        var is_masked = false
         if outcome.changed("filter_mask") {
             if let tag = outcome.field("filter_mask") {
                 if let mask = plugin_chat_mask(tag, message.body.content.utf16_len()) {
-                    var filtered = message.copy()
-                    filtered.filter_mask = if relay { stricter_chat_mask(message.filter_mask, mask) } else { mask }
-                    self.deliver_chat(mut con, filtered, true, excluded, relay)
-                    return
+                    said.filter_mask = if relay { stricter_chat_mask(message.filter_mask, mask) } else { mask }
+                    is_masked = true
                 }
             }
         }
-        self.deliver_chat(mut con, message, false, excluded, relay)
+        if not relay and outcome.changed("shown") {
+            if let Tag.Compound(shown) = outcome.field("shown") ?? Tag.End {
+                self.broadcast_shown_chat(mut con, said, shown, is_masked, excluded)
+                return
+            }
+        }
+        self.deliver_chat(mut con, said, is_masked, excluded, relay)
+    }
+
+    // `broadcast_chat` of a message that plugins have shown as `shown` says, the `player_chat` field: beside the
+    // text its sender sent, which stays as it was signed (D3009).
+    fn broadcast_shown_chat(mut self, con: mut Connection, message: ChatMessage, shown: JavaHashMap<String, Tag>, force_mask: bool, excluded: Set<u64>) {
+        let profile = con.profile.copy() else return
+        let sender = self.ranked_name(con, profile)
+        var words = Map<u64, Component>()
+        if let Tag.List(lines) = (if shown.contains("lines") { shown["lines"].copy() } else { Tag.End }) {
+            for line in lines {
+                let Tag.Compound(m) = line else continue
+                if not m.contains("to") or not m.contains("text") { continue }
+                let Tag.List(to) = m["to"] else continue
+                let ok(text) = Component.from_nbt(m["text"]) else continue
+                for one in to { if let Tag.Long(raw) = one { words.insert(u64.wrap(raw), text.copy()) } }
+            }
+        }
+        var line = self.world.chat_decoration().decorate(Component.literal(message.body.content), sender, none)
+        if shown.contains("console") {
+            if let ok(text) = Component.from_nbt(shown["console"]) { line = text }
+        }
+        let told = line.get_string(self.lang)
+        if not told.is_empty() {
+            var runs = line.runs(self.lang)
+            if not message.trusted(self.clock.unix_ms) {
+                let plain = Component.literal("[Not Secure] ").runs(self.lang)
+                runs = plain.copy()
+                runs.extend(line.runs(self.lang))
+            }
+            let look = if runs.all(|r| r.paint.is_plain()) { Look.Plain } else { Look.Painted(runs.copy()) }
+            self.logs.push(Entry.info(runs.map(|r| r.text.copy()).join("")).calcite(look))
+        }
+        let usual = ChatTypeBound { chat_type: self.world.chat, name: sender, target_name: none }
+        var whole = usual.copy()
+        if int_or(shown, "whole", 0) != 0 { whole.chat_type = WHOLE_LINE }
+        let kept = self.kept_from_sender(message.sender)
+        let lent = self.lend_player(con)
+        var fully = false
+        for i in 0..self.connections.len() {
+            if not self.playing(i) { continue }
+            var other = self.take_conn(i) else continue
+            let raw = plugin_player(other)
+            if excluded.contains(raw) or other.information.chat_visibility != ChatVisibility.Full {
+                self.put_conn(i, other)
+                continue
+            }
+            let is_sender = other.conn == con.conn
+            let filtered = not is_sender and (force_mask or con.information.text_filtering_enabled or other.information.text_filtering_enabled)
+            let text: Component? = if let t = words.find(raw) { some(t.copy()) } else { none }
+            let is_shown = words.contains(raw)
+            if kept.contains(i) or (is_shown and other.local_chat_owner != none) {
+                // They get the words and nothing else of the sender, and so does a client that's translated for.
+                let mask = if filtered { message.filter_mask.copy() } else { FilterMask.PassThrough }
+                if let plain = apply_mask(mask, message.body.content) {
+                    let chat = if is_shown { whole.copy() } else { usual.copy() }
+                    self.send(mut other, ClientboundDisguisedChat { message: text ?? Component.literal(plain), chat_type: chat }, State.Play)
+                }
+            } else {
+                self.player_chat_filtered(mut other, message, text, if is_shown { whole.copy() } else { usual.copy() }, filtered)
+                fully = fully or (filtered and message.filter_mask == FilterMask.FullyFiltered)
+            }
+            self.put_conn(i, other)
+        }
+        self.take_lent(mut con, lent)
+        if fully { self.system_message(mut con, Component.translatable("chat.filtered_full", [])) }
     }
 
     // `handleEditBook` (CAL-446): for a hotbar slot or the offhand, 40, its title, where it's
@@ -147453,10 +147524,8 @@ impl Network {
                 answer.length = i32.wrap(units.len() - from)
             }
         }
-        // On Paper nobody's answered for a command that isn't there for them (CAL-2839).
-        if answer.suggestions.is_empty() and self.follows_paper() {
-            if let source = self.player_source(slot) { if not self.has_command(source, command.trim_prefix("/").copy()) { return } }
-        }
+        // On Paper there's no answer without a suggestion in it, for the game's own commands neither (CAL-2839).
+        if answer.suggestions.is_empty() and self.follows_paper() { return }
         var back = self.take_conn(slot) else return
         self.send_suggestions(mut back, answer, contributors)
         self.put_conn(slot, back)

@@ -294,6 +294,9 @@ En plugin laget av en Java-plugin for Paper har `follows = "paper"` i sin `plugi
 | Å ri på en spiller | Ingenting kan det | En plugin kan la en spiller eller en entitet gjøre det |
 | Et monster som en slik plugin lager på vanskelighetsgraden Fredelig | Det kan ikke lages | Det lages, og er borte et tick senere |
 | Hvor en spiller havner når de går av det de rir på | Plugins får ikke vite om det | Plugins får vite om det som en teleportering, og kan avslå den eller velge et annet sted |
+| Det en spiller får vite om en kommando som ikke kan leses | To meldinger | Én melding med begge linjene |
+| Forslag til en kommando når det ikke finnes noen | Et tomt svar | Ikke noe svar |
+| En spiller som er død og ikke har kommet tilbake ennå | Kan chatte og kjøre kommandoer | Kan ikke |
 
 Alt annet er som i spillet, og på en server uten en slik plugin er dette det også. Sett `follow-paper=false` i `calcite.properties` for å beholde også dette som i spillet. Standard er `true`. En konvertert plugin som regner med noe av dette, kan da oppføre seg annerledes enn på Paper.
 

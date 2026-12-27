@@ -234,7 +234,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_change_world"` | 否 | `player`、`from`、`to` |
 | `"player_respawn"` | 否 | `player`、`world`*、`at`*、`yaw`*、`pitch`*、`kind`、`missing`、`ends`、`asked` |
 | `"player_death"` | 是 | `player`、`pos`、`drops`*、`xp`*、`source`?、`attacker`?、`direct`?、`killer`?、`weapon`?、`message`*?、`screen_message`*?、`show_messages`*?、`keep_inventory`*?、`keep_level`*?、`keep_items`*?、`respawn_xp`*?、`respawn_level`*?、`respawn_total_xp`*?、`revive`*?、`sound`*?、`sound_category`*?、`sound_volume`*?、`sound_pitch`*? |
-| `"player_chat"` | 是 | `player`、`message`、`filter_mask`*?、`excluded_recipients`*? |
+| `"player_chat"` | 是 | `player`、`message`、`filter_mask`*?、`excluded_recipients`*?、`shown`*? |
 | `"command_preprocess"` | 是 | `player`?、`command`*、`rcon`? |
 | `"block_command"` | 是 | `world`、`pos`?、`minecart`?、`name`、`command`* |
 | `"unknown_command"` | 否 | `player`?、`command`、`message`*?、`rcon`?、`world`?、`pos`?、`minecart`?、`name`? |
@@ -316,7 +316,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"tab_complete"` 在玩家请求命令补全建议时触发。处理函数可以添加、删除或重新排序 `suggestions`。原有的建议保留其提示文字，新加的没有。服务器随后发送前 1000 条，每条都替换命令中的同一部分。设置了 `tooltips` 的处理函数决定全部提示文字，`from` 和 `length` 可以改变建议替换命令中的哪一部分。
 
-`"player_chat"` 在服务器完成文本过滤后、广播普通玩家聊天前触发，使用该客户端的预算。取消后不会向任何人发送。插件设置的遮蔽会应用于发送者以外的所有接收者，不受文本过滤设置影响。若插件未设置有效的遮蔽，原版遮蔽仍按原有设置生效。签名文本不会改变。
+`"player_chat"` 在服务器完成文本过滤后、广播普通玩家聊天前触发，使用该客户端的预算。取消后不会向任何人发送。插件设置的遮蔽会应用于发送者以外的所有接收者，不受文本过滤设置影响。若插件未设置有效的遮蔽，原版遮蔽仍按原有设置生效。签名文本不会改变。`shown` 可在其旁附上其他文字，也可为每位玩家分别设置，客户端会显示这些文字来代替原文（D3009）。
 
 可选字段 `filter_mask` 是一个复合标签，其 `type` 可为 `pass_through`、`fully_filtered` 或 `partially_filtered`。部分遮蔽的 `mask` 是一个长整型数组，按最低有效位优先标记 UTF-16 代码单元。服务器会忽略无效的遮蔽。
 

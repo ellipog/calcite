@@ -294,6 +294,9 @@ Wtyczka powstała z wtyczki Javy dla Paper ma w `plugin.toml` wpis `follows = "p
 | Jazda na graczu | Nic nie może tego robić | Wtyczka może posadzić na nim gracza lub byt |
 | Potwór przywołany przez taką wtyczkę w trybie pokojowym | Nie można go przywołać | Pojawia się i po jednym ticku znika |
 | Gdzie trafia gracz po zejściu z tego, na czym jedzie | Wtyczki się o tym nie dowiadują | Wtyczki dowiadują się o tym jako o teleportacji i mogą ją odrzucić lub wybrać inne miejsce |
+| Co gracz widzi, gdy polecenia nie da się odczytać | Dwie wiadomości | Jedna wiadomość z oboma wierszami |
+| Podpowiedzi do polecenia, gdy żadnych nie ma | Pusta odpowiedź | Brak odpowiedzi |
+| Gracz, który zginął i jeszcze się nie odrodził | Może pisać na czacie i używać poleceń | Nie może |
 
 Wszystko inne pozostaje takie jak w grze, a na serwerze bez takiej wtyczki dotyczy to też powyższych rzeczy. Aby i one pozostały takie jak w grze, ustaw `follow-paper=false` w `calcite.properties`. Wartość domyślna to `true`. Przekonwertowana wtyczka, która na którejś z nich polega, może wtedy działać inaczej niż w Paper.
 

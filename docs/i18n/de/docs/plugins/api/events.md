@@ -188,6 +188,7 @@ Ein Spieler hat eine signierte Chatnachricht gesendet. Du kannst die Zustellung 
 | `message` | `str` | nein | Die Nachricht. |
 | `filter_mask` | `nbt` | ja | Vanilla-Filtermaske mit `type` und bei teilweiser Maskierung auch `mask` als Long-Array. Optional. |
 | `excluded_recipients` | [`list:handle:player`](README.md#handles) | ja | Handles der Spieler, die diese Nachricht nicht erhalten dürfen. Fehlt die Liste oder ist sie leer, wird niemand ausgeschlossen. Eine neue Liste ersetzt alle bisherigen Ausschlüsse. Auch der Absender kann ausgeschlossen werden. Doppelte oder veraltete Handles und Handles anderer Entitäten bleiben wirkungslos. Optional. |
+| `shown` | `nbt` | ja | Was statt des Textes zu sehen ist. Der Text selbst geht so mit, wie ihn sein Absender signiert hat. `lines` ist eine Liste von Compounds mit `to`, einer Liste von Handles der Spieler, und `text`, einer Textkomponente. Mit `whole` gleich 1 ist `text` die ganze Zeile, sonst nur das, was nach dem Namen des Absenders steht. `console` ist die Textkomponente für die Konsole. Eine leere wird nicht protokolliert. Wer in keiner Zeile steht, erhält die Nachricht unverändert. Seit 1.37. Optional. |
 
 ## command_preprocess
 

@@ -13,14 +13,15 @@ import jrt.player_events.{tell}
 import jrt.players.{as_sent, console, everyone, name_component, player_ref, uuid_of}
 import jrt.plugins.{Chat, chat_told, player_chat}
 import jrt.rounds.{is_over}
+import jrt.text_tags.{message_tag}
 import jrt.vm.{Vm, int}
 import std.nbt.{Tag}
 
 // A chat message. Bukkit's older event comes first, with a format and who gets it, and Paper's after it,
 // with a component and a renderer that says how each viewer sees it.
 //
-// A message its player signed can't be changed. One that nobody changed goes on as the server had it, and
-// any other goes out as the plugin's own in its place.
+// A message its player signed can't be changed. One that nobody changed goes on as the server had it, and any
+// other with what's shown of it in place of its text, which goes beside it, as on Paper.
 
 /// The older event's format before anyone changes it.
 const USUAL: str = "<%1$s> %2$s"
@@ -36,9 +37,9 @@ const SENT: usize = 6
 pub fn chatted(vm: mut Vm, e: Happening, reply: mut Reply) {
     let who = e.player(vm, "player") else return
     let said = e.text("message") ?? ""
-    // One that another bundle has shown in its own way is refused for the server alone, and nobody shows it again.
+    // One that another bundle has shown in its own way isn't shown again.
     let is_off = takes_refusal(mut vm)
-    let is_shown = is_off and are_all_left_out(vm, e)
+    let is_shown = e.tag("shown") != none or (is_off and are_all_left_out(vm, e))
     let is_refused = is_off and not is_shown
     if let hears = vm.hear_answer {
         if hears(mut vm, who, said) {
@@ -115,14 +116,44 @@ pub fn chatted(vm: mut Vm, e: Happening, reply: mut Reply) {
         leave_out(vm, mut reply, seen)
         return
     }
-    reply.cancel()
-    leave_out(vm, mut reply, [])
     let how = vm.peek_r(event, 3)
     let what = vm.peek_r(event, 5)
+    var shown = Shown { is_whole: vm.class_at(how) != DEFAULT_CHAT_RENDERER }
     for v in all {
-        if let err(why) = show(mut vm, how, player, what, v) {
+        if let err(why) = show(mut vm, how, player, what, v, mut shown) {
             log_thrown(mut vm, "ERROR", "Could not show a chat message", why)
         }
+    }
+    keep_from(vm, mut reply, shown.seen)
+    reply.set("shown", shown.as_tag())
+}
+
+// What everybody is shown of a message.
+struct Shown {
+    // Whether that's the whole line, and not only what comes after who said it.
+    is_whole: bool
+    // The JSON of each text, with the handles of those who are shown it.
+    lines: List<(String, List<Tag>)> = []
+    seen: List<(i64, i64)> = []
+    // As the console has it, or nothing where it isn't among those who see it.
+    console: String = "\"\""
+}
+
+impl Shown {
+    // The event's `shown`.
+    fn as_tag(self) -> Tag {
+        var each: List<Tag> = []
+        for (json, to) in self.lines {
+            var line = LinkedMap<String, Tag>()
+            line.insert("to", Tag.List(to.copy()))
+            line.insert("text", message_tag(json))
+            each.push(Tag.Compound(line))
+        }
+        var all = LinkedMap<String, Tag>()
+        all.insert("lines", Tag.List(each))
+        all.insert("console", message_tag(self.console))
+        if self.is_whole { all.insert("whole", Tag.Byte(1)) }
+        return Tag.Compound(all)
     }
 }
 
@@ -206,13 +237,15 @@ fn are_all_left_out(vm: Vm, e: Happening) -> bool {
 
 // Keeps the message from those who aren't among `seen`.
 fn leave_out(vm: Vm, reply: mut Reply, seen: List<(i64, i64)>) {
+    keep_from(vm, mut reply, seen.filter(|s| not vm.in_conversation.any(|u| u.most == s.0 and u.least == s.1)))
+}
+
+// `leave_out`, but for whom a conversation keeps it from.
+fn keep_from(vm: Vm, reply: mut Reply, seen: List<(i64, i64)>) {
     var out: List<Tag> = []
     for p in vm.host.online_players() {
-        if not seen.contains((p.most, p.least)) or vm.in_conversation.any(|u| u.most == p.most and u.least == p.least) {
-            if let raw = vm.host.player_handle(p) {
-                out.push(Tag.Long(i64.wrap(raw)))
-            }
-        }
+        if seen.contains((p.most, p.least)) { continue }
+        if let raw = vm.host.player_handle(p) { out.push(Tag.Long(i64.wrap(raw))) }
     }
     if not out.is_empty() {
         reply.set("excluded_recipients", Tag.List(out))
@@ -259,17 +292,23 @@ pub fn signed_message(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return made
 }
 
-fn show(vm: mut Vm, renderer: Ref, player: Ref, message: Ref, viewer: Ref) ! Thrown {
-    let name = try name_component(mut vm, player)
-    let shown = try (vm.hooks.render_chat)(mut vm, renderer, player, name, message, viewer)
+fn show(vm: mut Vm, renderer: Ref, player: Ref, message: Ref, viewer: Ref, all: mut Shown) ! Thrown {
+    let is_player = vm.is_a(viewer, CRAFT_PLAYER)
+    var shown = message
+    if all.is_whole or not is_player {
+        let name = try name_component(mut vm, player)
+        shown = try (vm.hooks.render_chat)(mut vm, renderer, player, name, message, viewer)
+    }
     let json = (try json_of(vm, shown)) else return
-    if vm.is_a(viewer, CRAFT_PLAYER) {
+    if is_player {
         let to = try uuid_of(vm, viewer)
+        let raw = vm.host.player_handle(to) else return
         let said = try as_sent(mut vm, to, json)
-        vm.host.send(to, said)
+        all.seen.push((to.most, to.least))
+        let handle = Tag.Long(i64.wrap(raw))
+        if let at = all.lines.position(|l| l.0 == said) { all.lines[at].1.push(handle) } else { all.lines.push((said, [handle])) }
     } else if vm.is_a(viewer, TERMINAL_CONSOLE_COMMAND_SENDER) {
-        let said = try in_language(mut vm, json, ENGLISH)
-        vm.host.send_console(said)
+        all.console = try in_language(mut vm, json, ENGLISH)
     } else {
         try (vm.hooks.send_to_audience)(mut vm, viewer, shown)
     }

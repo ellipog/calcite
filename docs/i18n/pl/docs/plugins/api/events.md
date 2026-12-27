@@ -188,6 +188,7 @@ Gracz wysłał podpisaną wiadomość na czacie. Można anulować jej wysłanie 
 | `message` | `str` | nie | Wiadomość. |
 | `filter_mask` | `nbt` | tak | Standardowa maska filtra gry zawiera pole `type`, a przy częściowym maskowaniu także pole `mask` w postaci tablicy liczb typu long. Opcjonalne. |
 | `excluded_recipients` | [`list:handle:player`](README.md#handles) | tak | Uchwyty graczy, którzy nie mogą otrzymać tej wiadomości. Brak pola lub pusta lista oznacza brak wykluczeń. Nowa lista zastępuje wcześniejsze wykluczenia. Można wykluczyć nadawcę. Powtórzone i nieaktualne uchwyty oraz uchwyty obiektów innych niż gracze są ignorowane. Opcjonalne. |
+| `shown` | `nbt` | tak | To, co widać zamiast tekstu. Sam tekst jest nadal wysyłany tak, jak podpisał go nadawca. `lines` to lista compoundów z polem `to`, czyli listą uchwytów graczy, i polem `text`, czyli komponentem tekstowym. Gdy `whole` ma wartość 1, `text` jest całym wierszem, a w przeciwnym razie tym, co następuje po nazwie nadawcy. `console` to komponent tekstowy dla konsoli. Pusty nie trafia do dziennika. Kto nie występuje w żadnym wierszu, dostaje wiadomość bez zmian. Od 1.37. Opcjonalne. |
 
 ## command_preprocess
 

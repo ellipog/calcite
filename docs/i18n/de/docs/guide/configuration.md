@@ -294,6 +294,9 @@ Ein Plugin, das aus einem Java-Plugin für Paper entstanden ist, hat `follows = 
 | Auf einem Spieler reiten | Das kann nichts | Ein Plugin kann einen Spieler oder eine Entität darauf setzen |
 | Ein Monster, das ein solches Plugin im friedlichen Modus spawnt | Es lässt sich nicht spawnen | Es wird gespawnt und ist einen Tick später weg |
 | Wo ein Spieler landet, wenn er absteigt | Plugins erfahren nichts davon | Plugins erfahren davon als Teleport und können ihn ablehnen oder einen anderen Ort wählen |
+| Was ein Spieler zu einem Befehl erfährt, der sich nicht lesen lässt | Zwei Nachrichten | Eine Nachricht mit beiden Zeilen |
+| Vorschläge zu einem Befehl, wenn es keine gibt | Eine leere Antwort | Keine Antwort |
+| Ein Spieler, der tot ist und noch keinen Respawn hatte | Kann chatten und Befehle ausführen | Kann es nicht |
 
 Alles andere bleibt wie im Spiel, und auf einem Server ohne ein solches Plugin auch das hier. Soll auch das mit einem solchen Plugin wie im Spiel bleiben, setze `follow-paper=false` in `calcite.properties`. Standard ist `true`. Ein konvertiertes Plugin, das sich auf etwas davon verlässt, kann dann anders funktionieren als auf Paper.
 

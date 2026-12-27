@@ -234,7 +234,7 @@ W jednym ticku serwer wywołuje najwyżej 16 zdarzeń `"status_ping"` i 16 zdarz
 | `"player_change_world"` | Nie | `player`, `from`, `to` |
 | `"player_respawn"` | Nie | `player`, `world`*, `at`*, `yaw`*, `pitch`*, `kind`, `missing`, `ends`, `asked` |
 | `"player_death"` | Tak | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`?, `message`*?, `screen_message`*?, `show_messages`*?, `keep_inventory`*?, `keep_level`*?, `keep_items`*?, `respawn_xp`*?, `respawn_level`*?, `respawn_total_xp`*?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*? |
-| `"player_chat"` | Tak | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
+| `"player_chat"` | Tak | `player`, `message`, `filter_mask`*?, `excluded_recipients`*?, `shown`*? |
 | `"command_preprocess"` | Tak | `player`?, `command`*, `rcon`? |
 | `"block_command"` | Tak | `world`, `pos`?, `minecart`?, `name`, `command`* |
 | `"unknown_command"` | Nie | `player`?, `command`, `message`*?, `rcon`?, `world`?, `pos`?, `minecart`?, `name`? |
@@ -316,7 +316,7 @@ Serwer wywołuje `"player_move"` dla każdego pakietu ruchu, który zmienia pozy
 
 Serwer wywołuje `"tab_complete"`, gdy gracz prosi o podpowiedzi do polecenia. W funkcji obsługi możesz dodawać i usuwać elementy listy `suggestions` oraz zmieniać ich kolejność. Dotychczasowe podpowiedzi zachowują opisy wyświetlane po najechaniu kursorem, a nowe ich nie mają. Serwer wysyła pierwszych 1000 podpowiedzi. Każda zastępuje ten sam fragment polecenia. Funkcja obsługi, która ustawia `tooltips`, decyduje o wszystkich opisach, a `from` i `length` zmieniają fragment polecenia zastępowany przez podpowiedzi.
 
-Serwer wywołuje `"player_chat"` po przefiltrowaniu tekstu, zanim roześle zwykłą wiadomość gracza na czacie. Obsługa zdarzenia obciąża budżet klienta. Jeśli anulujesz zdarzenie, nikt nie otrzyma wiadomości. Maska ustawiona przez wtyczkę obowiązuje wszystkich odbiorców poza nadawcą, niezależnie od ich ustawień filtrowania tekstu. Jeśli wtyczka nie ustawi prawidłowej maski, standardowa maska gry działa jak zwykle tylko u osób, które włączyły filtrowanie. Podpisany tekst nigdy się nie zmienia.
+Serwer wywołuje `"player_chat"` po przefiltrowaniu tekstu, zanim roześle zwykłą wiadomość gracza na czacie. Obsługa zdarzenia obciąża budżet klienta. Jeśli anulujesz zdarzenie, nikt nie otrzyma wiadomości. Maska ustawiona przez wtyczkę obowiązuje wszystkich odbiorców poza nadawcą, niezależnie od ich ustawień filtrowania tekstu. Jeśli wtyczka nie ustawi prawidłowej maski, standardowa maska gry działa jak zwykle tylko u osób, które włączyły filtrowanie. Podpisany tekst nigdy się nie zmienia. `shown` dodaje obok niego inne słowa, w razie potrzeby osobne dla każdego gracza, a klient pokazuje je zamiast niego (D3009).
 
 Opcjonalne pole `filter_mask` to tag złożony, w którym `type` ma wartość `pass_through`, `fully_filtered` lub `partially_filtered`. W przypadku maski częściowej `mask` jest tablicą wartości typu Long. Jej bity oznaczają jednostki kodowe UTF-16, począwszy od najmniej znaczącego bitu. Serwer ignoruje nieprawidłową maskę.
 

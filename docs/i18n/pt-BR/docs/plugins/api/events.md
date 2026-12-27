@@ -188,6 +188,7 @@ Um jogador enviou uma mensagem de chat assinada. É possível cancelá-la ou ocu
 | `message` | `str` | não | A mensagem. |
 | `filter_mask` | `nbt` | sim | A máscara de filtro do jogo vanilla: `type` e, se a máscara for parcial, `mask` como array de inteiros longos. Opcional. |
 | `excluded_recipients` | [`list:handle:player`](README.md#handles) | sim | Identificadores de jogadores que não devem receber a mensagem. Uma lista ausente ou vazia não exclui ninguém. Substituir a lista substitui as exclusões anteriores. O remetente pode ser excluído. Identificadores duplicados, expirados ou que não sejam de jogadores não têm efeito. Opcional. |
+| `shown` | `nbt` | sim | O que aparece no lugar do texto, que continua sendo enviado como o remetente o assinou. `lines` é uma lista de compounds com `to`, uma lista de identificadores de jogadores, e `text`, um componente de texto. Com `whole` em 1, `text` é a linha inteira; caso contrário, é o que vem depois do nome do remetente. `console` é o componente de texto que o console recebe. Se estiver vazio, nada é registrado. Quem não está em nenhuma linha recebe a mensagem como ela é. Desde 1.37. Opcional. |
 
 ## command_preprocess
 
