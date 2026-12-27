@@ -225,7 +225,7 @@ Legacy x86-64-v2 构建（见[下载每夜构建](start.md#download-a-nightly)�
 
 Wasmtime 是共享库，与插件清单无关。加载首个 WASM 插件时，服务器先检查 `CALCITE_WASMTIME` 指定的文件，再到服务器可执行文件所在目录查找 `libwasmtime.so`、`wasmtime.dll` 或 `libwasmtime.dylib`，不会自动下载 Wasmtime。
 
-插件包内的条目名称不能重复。插件包在磁盘上的大小和解压后的总大小均不得超过 512 MiB。解压后每个条目不得超过 128 MiB，`plugin.toml` 不得超过 1 MiB。原生插件每次调用最多可写入 128 行、64 KiB 的日志，消息内的换行也计入行数。
+插件包内的条目名称不能重复。插件包在磁盘上的大小和解压后的总大小均不得超过 512 MiB。解压后每个条目不得超过 128 MiB，其中 `plugin.wasm` 不得超过 256 MiB，`plugin.toml` 不得超过 1 MiB。原生插件每次调用最多可写入 128 行、64 KiB 的日志，消息内的换行也计入行数。
 
 服务端启动时会并行读取插件，并按依赖关系所需的顺序加载，控制台会显示每个插件的耗时。插件的某次调用发生 panic 或超出 `plugin-tick-budget-ms` 时，只会停止这次调用，不会停止服务端，并在 `crash-reports/plugin-<time>-<id>.txt` 中留下报告。在 `plugin-fault-window-seconds` 内出现 `plugin-fault-limit` 次此类故障后，插件会被停用，并在聊天中通知管理员。设为 `plugin-fault-limit=0` 时不会停用任何插件，`plugins/capabilities.toml` 中的 `fault-limit` 则为单个插件设置上限（[故障](../plugins/capabilities-and-budgets.md#faults)）。如果被停用的是负责权限的插件，则在服务端重启前，只有 4 级管理员拥有插件权限。设为 `plugin-permission-fallback=true` 可改用每项权限的默认值，这可能会让玩家获得原本被拒绝的权限。
 
@@ -294,6 +294,9 @@ Calcite 在 `cache/plugins/packs/` 中为每个由游戏端口提供的资源包
 | 骑乘玩家 | 任何东西都不能 | 插件可以让玩家或实体骑乘 |
 | 这类插件在和平难度下生成的怪物 | 无法生成 | 会生成，并在 1 刻后消失 |
 | 玩家离开坐骑后所在的位置 | 插件不会得知 | 插件会将其作为传送事件得知，并可以拒绝或选择其他位置 |
+| 命令无法解析时玩家收到的提示 | 两条消息 | 一条包含两行内容的消息 |
+| 没有可用建议时的命令建议 | 空回复 | 不回复 |
+| 已死亡且尚未重生的玩家 | 可以聊天和执行命令 | 不可以 |
 
 其他一切都与游戏本来的方式相同；没有这类插件的服务器上，以上事项也是如此。如果希望以上事项也始终保持游戏本来的方式，请在 `calcite.properties` 中设置 `follow-paper=false`。默认值为 `true`。这样一来，依赖其中某一项的转换插件可能会与在 Paper 上的表现不同。
 

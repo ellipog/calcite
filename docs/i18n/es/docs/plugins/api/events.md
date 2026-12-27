@@ -188,6 +188,7 @@ Un jugador envió un mensaje de chat firmado. Se puede cancelar u ocultar con la
 | `message` | `str` | no | El mensaje. |
 | `filter_mask` | `nbt` | sí | La máscara de filtro de vanilla: `type` y, si es parcial, `mask` como arreglo de enteros largos. Opcional. |
 | `excluded_recipients` | [`list:handle:player`](README.md#handles) | sí | Identificadores de jugadores que no deben recibir el mensaje. Una lista ausente o vacía no excluye a nadie. Reemplazarla sustituye las exclusiones anteriores. Se puede excluir al remitente. Los identificadores duplicados, caducados o que no correspondan a jugadores no tienen efecto. Opcional. |
+| `shown` | `nbt` | sí | Lo que se muestra en lugar del texto, que se sigue enviando tal como lo firmó su remitente. `lines` es una lista de compounds con `to`, una lista de identificadores de jugadores, y `text`, un componente de texto. Con `whole` en 1, `text` es la línea entera; si no, lo que va después del nombre del remitente. `console` es el componente de texto que recibe la consola. Si está vacío, no se registra nada. Quien no esté en ninguna línea recibe el mensaje tal cual. Desde 1.37. Opcional. |
 
 ## command_preprocess
 

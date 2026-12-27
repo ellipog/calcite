@@ -1,0 +1,108 @@
+module test.plugin_java_leech
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import protocol.play.{ON_GROUND, ServerboundAttack, ServerboundMovePlayerPosRot}
+import protocol.state.{State}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+// What a converted plugin does to a player as it hears of one thing is there when it hears of the next, also where
+// one blow kills or hurts several at once (D3008): what it gives for each adds up, as on Paper.
+const PLUGIN: str = #"
+on EntityDeathEvent
+  if e.getEntityType().equals(EntityType.CHICKEN)
+    Player p = Bukkit.getPlayer("Ann")
+    log "had", p.getHealth(), p.getScoreboardTags().size(), p.getLevel(), p.getFoodLevel(), p.getInventory().containsAtLeast(new ItemStack(Material.DIAMOND), 2)
+    p.setHealth(Double.sum(p.getHealth(), 2.0))
+    p.addScoreboardTag(String.valueOf(e.getEntity().getEntityId()))
+    p.setLevel(Integer.sum(p.getLevel(), 1))
+    p.setFoodLevel(Integer.sum(p.getFoodLevel(), -1))
+    p.getInventory().addItem(new ItemStack(Material.DIAMOND, 1))
+  end
+on EntityDamageEvent
+  if e.getEntityType().equals(EntityType.PIG)
+    Player p = Bukkit.getPlayer("Ann")
+    log "had", p.getHealth(), p.getScoreboardTags().size(), p.getLevel(), p.getFoodLevel(), p.getInventory().containsAtLeast(new ItemStack(Material.DIAMOND), 2)
+    p.setHealth(Double.sum(p.getHealth(), 2.0))
+    p.addScoreboardTag(String.valueOf(e.getEntity().getEntityId()))
+    p.setLevel(Integer.sum(p.getLevel(), 1))
+    p.setFoodLevel(Integer.sum(p.getFoodLevel(), -1))
+    p.getInventory().addItem(new ItemStack(Material.DIAMOND, 1))
+  end
+"#
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Leech.jar")
+    write(jar, plugin_jar("Leech", PLUGIN))!
+    _ = convert(calx, [jar], join(plugins, "leech.calcite"))
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    s.rig.accept_pending(ann)
+    s.rig.console("gamemode survival Ann")
+    s.rig.console("tp Ann 0.5 -60 0.5")
+    s.rig.accept_pending(ann)
+    s.rig.tick()
+    s.rig.send(ann, packet(ServerboundMovePlayerPosRot { x: 0.5, y: -60.0, z: 0.5, y_rot: -90.0f32, x_rot: 20.0f32, flags: ON_GROUND }, State.Play))
+    // Food neither heals nor starves anyone meanwhile.
+    for line in ["gamerule natural_health_regeneration false", "attribute Ann max_health base set 100", "attribute Ann explosion_knockback_resistance base set 1"] { s.rig.console(line) }
+    for (kind, line) in [
+        ("chicken", "kill @e[type=chicken]"), ("chicken", "summon tnt 12.5 -60 0.5 \{fuse:1\}"), ("chicken", ""),
+        ("pig", "execute as @e[type=pig] run damage @s 1"), ("pig", "summon tnt 12.5 -60 0.5 \{fuse:1\}"), ("pig", ""),
+    ] {
+        let life = if kind == "pig" { 100 } else { 1 }
+        let far = if line.is_empty() { 2.5 } else { 11.5 }
+        for (x, z) in [(far, 0.5), (far + 0.5, 1.2), (far + 0.5, -0.2)] { s.rig.console("summon {kind} {x} -60 {z} \{NoAI:1b,Health:{life}f,attributes:[\{id:max_health,base:100\}]\}") }
+        for first in ["clear Ann", "xp set Ann 0 levels", "effect give Ann saturation 1 20", "give Ann diamond_sword"] { s.rig.console(first) }
+        s.rig.tick_n(25)
+        s.listen()
+        s.log.clear()
+        let before = life_of(mut s)
+        let tags = tags_of(mut s)
+        if line.is_empty() {
+            let first = s.rig.server.entity_turns(0).find(|p| p.0.kind == "minecraft:{kind}")!.0.id
+            s.rig.send(ann, packet(ServerboundAttack { entity_id: first }, State.Play))
+        } else {
+            s.rig.console(line)
+        }
+        s.rig.tick_n(6)
+        s.listen()
+        let what = "{kind} {line}"
+        assert(s.faults.is_empty(), "faults: {s.faults}")
+        assert(s.log.len() == 3, "{what}: heard of three: {s.log}")
+        for i in 0usize..3 {
+            let wanted = "[leech] had {before + 2.0 * f64.nearest(i)} {tags + i} {i} {20 - i} {i == 2}"
+            assert(s.log[i] == wanted, "{what}: {wanted}: {s.log}")
+        }
+        assert(life_of(mut s) == before + 6.0, "{what}: it adds up: {life_of(mut s)} after {before}")
+        assert(answer_fast(mut s.rig, "xp query Ann levels").contains(" 3 "), "{what}: levels")
+        assert(answer_fast(mut s.rig, "clear Ann diamond 0").contains(" 3 "), "{what}: diamonds")
+        for after in ["kill @e[type={kind}]", "kill @e[type=item]"] { s.rig.console(after) }
+        s.rig.tick_n(22)
+    }
+    s.stop()
+    remove_dir_all(dir)!
+    println("ok")
+}
+
+fn life_of(s: mut Server) -> f64 {
+    let said = answer_fast(mut s.rig, "data get entity Ann Health")
+    let words = said.split(" ")
+    let word = words[words.len() - 1].copy()
+    return f64.parse(word[..word.len() - 1])!
+}
+
+fn tags_of(s: mut Server) -> usize {
+    let said = answer_fast(mut s.rig, "data get entity Ann Tags")
+    return said.split("\"").len() / 2
+}

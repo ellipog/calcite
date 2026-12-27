@@ -225,7 +225,7 @@ A replay runs the plugins in `plugins/` with the current `calcite.properties`, w
 
 Wasmtime is a shared library, separate from the plugin manifest. When the first WASM plugin loads, the server checks the file named by `CALCITE_WASMTIME`, then looks beside the server executable for `libwasmtime.so`, `wasmtime.dll` or `libwasmtime.dylib`. It doesn't download Wasmtime automatically.
 
-Bundles must have unique entry names and fit within 512 MiB both on disk and unpacked. Each unpacked entry is limited to 128 MiB, or 1 MiB for `plugin.toml`. A native plugin can log up to 128 lines and 64 KiB per call, counting line breaks within messages.
+Bundles must have unique entry names and fit within 512 MiB both on disk and unpacked. Each unpacked entry is limited to 128 MiB, except `plugin.wasm` with 256 MiB and `plugin.toml` with 1 MiB. A native plugin can log up to 128 lines and 64 KiB per call, counting line breaks within messages.
 
 They're read in parallel as the server starts and load in the order their dependencies need, and the console says how long each took. A plugin's call that panics or runs over `plugin-tick-budget-ms` is stopped without stopping the server, and leaves a report in `crash-reports/plugin-<time>-<id>.txt`. After `plugin-fault-limit` such faults within `plugin-fault-window-seconds` it's disabled, and operators are told in chat. `plugin-fault-limit=0` never disables one, and `fault-limit` in `plugins/capabilities.toml` sets the limit for one plugin ([Faults](../plugins/capabilities-and-budgets.md#faults)). If the disabled plugin is the one that decides permissions, only operators of level 4 have plugins' permissions until the server restarts. Set `plugin-permission-fallback=true` to go by each permission's default instead, which can give players some they were denied.
 
@@ -294,6 +294,9 @@ A plugin made from a Java plugin for Paper has `follows = "paper"` in its `plugi
 | Riding a player | Nothing can | A plugin can have a player or an entity do it |
 | A monster that such a plugin spawns on peaceful | It can't be spawned | It's spawned, and gone a tick later |
 | Where a player ends up on getting off what they ride | Plugins hear nothing of it | Plugins hear of it as a teleport, and can refuse it or choose another place |
+| What a player is told about a command that can't be read | Two messages | One message with both lines |
+| Suggestions for a command when there are none | An empty answer | No answer |
+| A player who's dead and hasn't respawned | Can chat and run commands | Can't |
 
 Everything else stays as in the game, and so does all of it on a server without such a plugin. To keep these as in the game too, set `follow-paper=false` in `calcite.properties`. The default is `true`. A converted plugin that counts on one of them may then work differently than on Paper.
 

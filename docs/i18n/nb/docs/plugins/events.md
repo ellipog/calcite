@@ -234,7 +234,7 @@ Hver tick utløser opptil 16 `"status_ping"`- og 16 `"pre_auth"`-hendelser. En k
 | `"player_change_world"` | nei | `player`, `from`, `to` |
 | `"player_respawn"` | nei | `player`, `world`*, `at`*, `yaw`*, `pitch`*, `kind`, `missing`, `ends`, `asked` |
 | `"player_death"` | ja | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`?, `message`*?, `screen_message`*?, `show_messages`*?, `keep_inventory`*?, `keep_level`*?, `keep_items`*?, `respawn_xp`*?, `respawn_level`*?, `respawn_total_xp`*?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*? |
-| `"player_chat"` | ja | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
+| `"player_chat"` | ja | `player`, `message`, `filter_mask`*?, `excluded_recipients`*?, `shown`*? |
 | `"command_preprocess"` | ja | `player`?, `command`*, `rcon`? |
 | `"block_command"` | ja | `world`, `pos`?, `minecart`?, `name`, `command`* |
 | `"unknown_command"` | nei | `player`?, `command`, `message`*?, `rcon`?, `world`?, `pos`?, `minecart`?, `name`? |
@@ -316,7 +316,7 @@ I `net` legger `player_kick` forespørselen i kø. Hendelsen utløses når tilba
 
 `"tab_complete"` utløses når en spiller ber om kommandoforslag. En håndterer kan legge til, fjerne eller endre rekkefølgen på `suggestions`. Eksisterende forslag beholder verktøytipsene sine. Nye forslag har ingen. Serveren sender de første 1 000, som alle erstatter samme del av kommandoen. En håndterer som setter `tooltips`, bestemmer alle, og `from` og `length` endrer hvilken del av kommandoen forslagene erstatter.
 
-`"player_chat"` utløses etter serverens tekstfilter og før serveren kringkaster vanlig spillerchat. Den bruker klientbudsjettet. Avbrudd forkaster meldingen for alle. En maske fra en plugin gjelder alle mottakere unntatt avsenderen uavhengig av innstillingen for tekstfiltrering. Hvis pluginen ikke angir en gyldig maske, gjelder vanilla-masken som vanlig for dem som har valgt den. Den signerte teksten endres aldri.
+`"player_chat"` utløses etter serverens tekstfilter og før serveren kringkaster vanlig spillerchat. Den bruker klientbudsjettet. Avbrudd forkaster meldingen for alle. En maske fra en plugin gjelder alle mottakere unntatt avsenderen uavhengig av innstillingen for tekstfiltrering. Hvis pluginen ikke angir en gyldig maske, gjelder vanilla-masken som vanlig for dem som har valgt den. Den signerte teksten endres aldri. `shown` legger andre ord ved siden av den, egne for hver spiller om du vil, og klienten viser dem i stedet (D3009).
 
 Det valgfrie feltet `filter_mask` er en sammensatt verdi med `type` satt til `pass_through`, `fully_filtered` eller `partially_filtered`. For en delvis maske er `mask` en tabell av typen long der bitene markerer UTF-16-kodeenheter, med minst signifikante bit først. Serveren ignorerer en ugyldig maske.
 

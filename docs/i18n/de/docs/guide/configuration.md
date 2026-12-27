@@ -225,7 +225,7 @@ Bei einer Wiedergabe laufen die Plugins aus `plugins/` mit der aktuellen `calcit
 
 Wasmtime ist eine dynamische Bibliothek, die vom Plugin-Manifest unabhängig ist. Beim Laden des ersten WASM-Plugins prüft der Server zunächst die unter `CALCITE_WASMTIME` angegebene Datei. Danach sucht er neben dem Serverprogramm nach `libwasmtime.so`, `wasmtime.dll` oder `libwasmtime.dylib`. Er lädt Wasmtime nicht automatisch herunter.
 
-Die Einträge eines Plugin-Pakets müssen eindeutige Namen haben. Das Paket darf sowohl auf dem Datenträger als auch entpackt höchstens 512 MiB groß sein. Pro entpacktem Eintrag gilt ein Limit von 128 MiB, für `plugin.toml` von 1 MiB. Ein natives Plugin darf pro Aufruf höchstens 128 Zeilen und 64 KiB ins Log schreiben. Zeilenumbrüche innerhalb von Meldungen zählen mit.
+Die Einträge eines Plugin-Pakets müssen eindeutige Namen haben. Das Paket darf sowohl auf dem Datenträger als auch entpackt höchstens 512 MiB groß sein. Pro entpacktem Eintrag gilt ein Limit von 128 MiB, für `plugin.wasm` von 256 MiB und für `plugin.toml` von 1 MiB. Ein natives Plugin darf pro Aufruf höchstens 128 Zeilen und 64 KiB ins Log schreiben. Zeilenumbrüche innerhalb von Meldungen zählen mit.
 
 Beim Start liest der Server die Plugins parallel ein und lädt sie in der Reihenfolge, die ihre Abhängigkeiten vorgeben. In der Konsole siehst du, wie lange jedes Plugin dafür gebraucht hat. Löst ein Aufruf eine Panic aus oder überschreitet er `plugin-tick-budget-ms`, bricht der Server den Aufruf ab, läuft selbst weiter und legt einen Bericht unter `crash-reports/plugin-<time>-<id>.txt` ab. Nach `plugin-fault-limit` solchen Fehlern innerhalb von `plugin-fault-window-seconds` deaktiviert er das Plugin und benachrichtigt die Operatoren im Chat. Mit `plugin-fault-limit=0` deaktiviert er kein Plugin. Über `fault-limit` in `plugins/capabilities.toml` legst du die Grenze für ein einzelnes Plugin fest ([Fehler](../plugins/capabilities-and-budgets.md#faults)). Wird das Plugin deaktiviert, das über Berechtigungen entscheidet, haben bis zum nächsten Serverneustart nur Operatoren der Stufe 4 Plugin-Berechtigungen. Mit `plugin-permission-fallback=true` gilt stattdessen der Standardwert der jeweiligen Berechtigung. Dadurch können Spieler zuvor verweigerte Rechte erhalten.
 
@@ -294,6 +294,9 @@ Ein Plugin, das aus einem Java-Plugin für Paper entstanden ist, hat `follows = 
 | Auf einem Spieler reiten | Das kann nichts | Ein Plugin kann einen Spieler oder eine Entität darauf setzen |
 | Ein Monster, das ein solches Plugin im friedlichen Modus spawnt | Es lässt sich nicht spawnen | Es wird gespawnt und ist einen Tick später weg |
 | Wo ein Spieler landet, wenn er absteigt | Plugins erfahren nichts davon | Plugins erfahren davon als Teleport und können ihn ablehnen oder einen anderen Ort wählen |
+| Was ein Spieler zu einem Befehl erfährt, der sich nicht lesen lässt | Zwei Nachrichten | Eine Nachricht mit beiden Zeilen |
+| Vorschläge zu einem Befehl, wenn es keine gibt | Eine leere Antwort | Keine Antwort |
+| Ein Spieler, der tot ist und noch keinen Respawn hatte | Kann chatten und Befehle ausführen | Kann es nicht |
 
 Alles andere bleibt wie im Spiel, und auf einem Server ohne ein solches Plugin auch das hier. Soll auch das mit einem solchen Plugin wie im Spiel bleiben, setze `follow-paper=false` in `calcite.properties`. Standard ist `true`. Ein konvertiertes Plugin, das sich auf etwas davon verlässt, kann dann anders funktionieren als auf Paper.
 

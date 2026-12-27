@@ -234,7 +234,7 @@ Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así qu
 | `"player_change_world"` | no | `player`, `from`, `to` |
 | `"player_respawn"` | no | `player`, `world`*, `at`*, `yaw`*, `pitch`*, `kind`, `missing`, `ends`, `asked` |
 | `"player_death"` | sí | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`?, `message`*?, `screen_message`*?, `show_messages`*?, `keep_inventory`*?, `keep_level`*?, `keep_items`*?, `respawn_xp`*?, `respawn_level`*?, `respawn_total_xp`*?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*? |
-| `"player_chat"` | sí | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
+| `"player_chat"` | sí | `player`, `message`, `filter_mask`*?, `excluded_recipients`*?, `shown`*? |
 | `"command_preprocess"` | sí | `player`?, `command`*, `rcon`? |
 | `"block_command"` | sí | `world`, `pos`?, `minecart`?, `name`, `command`* |
 | `"unknown_command"` | no | `player`?, `command`, `message`*?, `rcon`?, `world`?, `pos`?, `minecart`?, `name`? |
@@ -316,7 +316,7 @@ En el ámbito `net`, `player_kick` pone la solicitud en cola. El evento se dispa
 
 `"tab_complete"` se dispara cuando un jugador pide las sugerencias de un comando. Un manejador puede añadir, quitar o reordenar `suggestions`. Una que ya estaba conserva su descripción emergente; una nueva no tiene. Después el servidor envía las primeras 1000, cada una reemplazando la misma parte del comando. Un manejador que asigna `tooltips` las decide todas, y `from` y `length` cambian qué parte del comando reemplazan las sugerencias.
 
-`"player_chat"` se ejecuta con el presupuesto del cliente, después del filtro de texto del servidor y antes de difundir el chat normal del jugador. Si se cancela, nadie recibe el mensaje. Una máscara del plugin se aplica a todos los destinatarios salvo el remitente, sin importar su configuración de filtrado. Si el plugin no establece una máscara válida, la de vanilla sigue respetando esa configuración. El texto firmado nunca cambia.
+`"player_chat"` se ejecuta con el presupuesto del cliente, después del filtro de texto del servidor y antes de difundir el chat normal del jugador. Si se cancela, nadie recibe el mensaje. Una máscara del plugin se aplica a todos los destinatarios salvo el remitente, sin importar su configuración de filtrado. Si el plugin no establece una máscara válida, la de vanilla sigue respetando esa configuración. El texto firmado nunca cambia. `shown` añade junto a él otras palabras, distintas para cada jugador si quieres, que el cliente muestra en su lugar (D3009).
 
 El campo opcional `filter_mask` es un compuesto con un `type` que puede ser `pass_through`, `fully_filtered` o `partially_filtered`. En una máscara parcial, `mask` es un arreglo de enteros largos cuyos bits marcan unidades de código UTF-16, empezando por el bit menos significativo. El servidor ignora las máscaras no válidas.
 

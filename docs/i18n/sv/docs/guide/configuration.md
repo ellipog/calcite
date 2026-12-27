@@ -225,7 +225,7 @@ En uppspelning kör pluginerna i `plugins/` med nuvarande `calcite.properties`, 
 
 Wasmtime är ett delat bibliotek, skilt från pluginmanifestet. När den första WASM-pluginen läses in kontrollerar servern filen som `CALCITE_WASMTIME` anger, och letar sedan bredvid serverns körbara fil efter `libwasmtime.so`, `wasmtime.dll` eller `libwasmtime.dylib`. Den laddar inte ner Wasmtime automatiskt.
 
-Paket måste ha unika namn på posterna och rymmas inom 512 MiB både på disk och uppackade. Varje uppackad post får vara högst 128 MiB, eller 1 MiB för `plugin.toml`. En native plugin kan logga upp till 128 rader och 64 KiB per anrop, inklusive radbrytningar inuti meddelanden.
+Paket måste ha unika namn på posterna och rymmas inom 512 MiB både på disk och uppackade. Varje uppackad post får vara högst 128 MiB, men 256 MiB för `plugin.wasm` och 1 MiB för `plugin.toml`. En native plugin kan logga upp till 128 rader och 64 KiB per anrop, inklusive radbrytningar inuti meddelanden.
 
 De läses parallellt när servern startar och läses in i den ordning deras beroenden kräver, och konsolen säger hur lång tid var och en tog. Ett pluginanrop som får panik eller går över `plugin-tick-budget-ms` stoppas utan att servern stoppas, och lämnar en rapport i `crash-reports/plugin-<time>-<id>.txt`. Efter `plugin-fault-limit` sådana fel inom `plugin-fault-window-seconds` inaktiveras pluginen, och operatörerna får veta det i chatten. Med `plugin-fault-limit=0` inaktiveras ingen, och `fault-limit` i `plugins/capabilities.toml` sätter gränsen för en enda plugin ([Krascher](../plugins/capabilities-and-budgets.md#faults)). Är det pluginen som styr behörigheterna som inaktiveras har bara operatörer på nivå 4 pluginernas behörigheter tills servern startas om. Sätt `plugin-permission-fallback=true` för att i stället följa varje behörighets standardvärde, vilket kan ge spelare några som de nekades.
 
@@ -294,6 +294,9 @@ En plugin som gjorts av en Java-plugin för Paper har `follows = "paper"` i sin 
 | Rida på en spelare | Inget kan det | En plugin kan låta en spelare eller en entitet göra det |
 | Ett monster som ett sådant plugin skapar på svårighetsgraden Fridfull | Det kan inte skapas | Det skapas och är borta en tick senare |
 | Var en spelare hamnar när de kliver av det de rider på | Plugins får inte veta det | Plugins får veta det som en teleportering och kan neka den eller välja en annan plats |
+| Vad en spelare får veta om ett kommando som inte går att läsa | Två meddelanden | Ett meddelande med båda raderna |
+| Förslag till ett kommando när det inte finns några | Ett tomt svar | Inget svar |
+| En spelare som är död och inte har återuppstått | Kan chatta och köra kommandon | Kan inte |
 
 Allt annat är som i spelet, och på en server utan en sådan plugin är det här det också. Sätt `follow-paper=false` i `calcite.properties` för att behålla även det här som i spelet. Standard är `true`. En konverterad plugin som räknar med något av det kan då bete sig annorlunda än på Paper.
 

@@ -234,7 +234,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_change_world"` | いいえ | `player`, `from`, `to` |
 | `"player_respawn"` | いいえ | `player`, `world`*, `at`*, `yaw`*, `pitch`*, `kind`, `missing`, `ends`, `asked` |
 | `"player_death"` | はい | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`?, `message`*?, `screen_message`*?, `show_messages`*?, `keep_inventory`*?, `keep_level`*?, `keep_items`*?, `respawn_xp`*?, `respawn_level`*?, `respawn_total_xp`*?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*? |
-| `"player_chat"` | はい | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
+| `"player_chat"` | はい | `player`, `message`, `filter_mask`*?, `excluded_recipients`*?, `shown`*? |
 | `"command_preprocess"` | はい | `player`?, `command`*, `rcon`? |
 | `"block_command"` | はい | `world`, `pos`?, `minecart`?, `name`, `command`* |
 | `"unknown_command"` | いいえ | `player`?, `command`, `message`*?, `rcon`?, `world`?, `pos`?, `minecart`?, `name`? |
@@ -316,7 +316,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"tab_complete"` は、プレイヤーがコマンドの補完候補を求めたときに発火します。ハンドラーは `suggestions` を追加、削除、並べ替えできます。もとからある候補はツールチップを保ち、新しい候補にはツールチップがありません。そのあとサーバーは先頭の 1000 件を送り、どれもコマンドの同じ部分を置き換えます。`tooltips` を設定したハンドラーがすべてのツールチップを決めます。`from` と `length` で、候補が置き換えるコマンドの部分を変えられます。
 
-`"player_chat"` は通常のプレイヤーチャットをサーバーがテキストフィルターに通した後、配信する前に、クライアントの予算で実行されます。キャンセルすると誰にも配信されません。プラグインのマスクはテキストフィルターの設定に関わらず、送信者以外の全員に適用されます。有効なマスクが設定されなければ、バニラのマスクは従来どおり設定に従います。署名された本文は変更されません。
+`"player_chat"` は通常のプレイヤーチャットをサーバーがテキストフィルターに通した後、配信する前に、クライアントの予算で実行されます。キャンセルすると誰にも配信されません。プラグインのマスクはテキストフィルターの設定に関わらず、送信者以外の全員に適用されます。有効なマスクが設定されなければ、バニラのマスクは従来どおり設定に従います。署名された本文は変更されません。`shown` は本文に別の文言を添えます。プレイヤーごとに変えることもでき、クライアントは本文の代わりにそれを表示します（D3009）。
 
 省略可能な `filter_mask` は複合タグで、`type` は `pass_through`、`fully_filtered`、`partially_filtered` のいずれかです。部分マスクの `mask` は long 型配列で、最下位ビットから順に UTF-16 コード単位を示します。無効なマスクはサーバーに無視されます。
 

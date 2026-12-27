@@ -234,7 +234,7 @@ Pro Tick löst der Server höchstens 16 Mal `"status_ping"` und 16 Mal `"pre_aut
 | `"player_change_world"` | Nein | `player`, `from`, `to` |
 | `"player_respawn"` | Nein | `player`, `world`*, `at`*, `yaw`*, `pitch`*, `kind`, `missing`, `ends`, `asked` |
 | `"player_death"` | Ja | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`?, `message`*?, `screen_message`*?, `show_messages`*?, `keep_inventory`*?, `keep_level`*?, `keep_items`*?, `respawn_xp`*?, `respawn_level`*?, `respawn_total_xp`*?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*? |
-| `"player_chat"` | Ja | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
+| `"player_chat"` | Ja | `player`, `message`, `filter_mask`*?, `excluded_recipients`*?, `shown`*? |
 | `"command_preprocess"` | Ja | `player`?, `command`*, `rcon`? |
 | `"block_command"` | Ja | `world`, `pos`?, `minecart`?, `name`, `command`* |
 | `"unknown_command"` | Nein | `player`?, `command`, `message`*?, `rcon`?, `world`?, `pos`?, `minecart`?, `name`? |
@@ -316,7 +316,7 @@ Im Bereich `net` merkt `player_kick` die Trennung vor. Der Server löst das Erei
 
 `"tab_complete"` tritt auf, wenn ein Spieler Vorschläge für einen Befehl anfordert. In `suggestions` kannst du Vorschläge hinzufügen, entfernen oder umsortieren. Bestehende Vorschläge behalten ihren Tooltip, neue haben keinen. Der Server sendet die ersten 1000 Vorschläge. Sie ersetzen alle denselben Teil des Befehls. Setzt ein Handler `tooltips`, bestimmt er damit alle Tooltips. Mit `from` und `length` änderst du, welchen Teil des Befehls die Vorschläge ersetzen.
 
-`"player_chat"` läuft nach dem Textfilter des Servers und vor dem Versand gewöhnlicher Chatnachrichten auf Kosten des Clientbudgets. Ein Abbruch unterdrückt die Nachricht für alle. Eine Plugin-Maske gilt unabhängig von den Textfiltereinstellungen für alle Empfänger außer dem Absender. Fehlt eine gültige Plugin-Maske, greift die Vanilla-Maske wie gewohnt nur bei aktiviertem Filter. Der signierte Text bleibt immer unverändert.
+`"player_chat"` läuft nach dem Textfilter des Servers und vor dem Versand gewöhnlicher Chatnachrichten auf Kosten des Clientbudgets. Ein Abbruch unterdrückt die Nachricht für alle. Eine Plugin-Maske gilt unabhängig von den Textfiltereinstellungen für alle Empfänger außer dem Absender. Fehlt eine gültige Plugin-Maske, greift die Vanilla-Maske wie gewohnt nur bei aktiviertem Filter. Der signierte Text bleibt immer unverändert. `shown` stellt ihm andere Worte zur Seite, auf Wunsch für jeden Spieler eigene, die der Client an seiner Stelle anzeigt (D3009).
 
 Das optionale Feld `filter_mask` ist ein Compound. Für `type` sind `pass_through`, `fully_filtered` und `partially_filtered` zulässig. Bei einer Teilmaske enthält `mask` ein Long-Array, dessen Bits UTF-16-Codeeinheiten markieren, beginnend mit dem niederwertigsten Bit. Ungültige Masken ignoriert der Server.
 

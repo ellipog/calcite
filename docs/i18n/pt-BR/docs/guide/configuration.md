@@ -225,7 +225,7 @@ Um replay roda os plugins de `plugins/` com o `calcite.properties` atual, seja q
 
 O Wasmtime é uma biblioteca compartilhada, separada do manifesto do plugin. Ao carregar o primeiro plugin WASM, o servidor procura primeiro o arquivo indicado por `CALCITE_WASMTIME` e depois `libwasmtime.so`, `wasmtime.dll` ou `libwasmtime.dylib` ao lado do executável do servidor. Ele não baixa o Wasmtime automaticamente.
 
-Os nomes das entradas do pacote não podem se repetir. O limite é de 512 MiB tanto em disco quanto após a descompactação, com no máximo 128 MiB por entrada e 1 MiB para `plugin.toml`. Um plugin nativo pode registrar até 128 linhas e 64 KiB por chamada, contando as quebras de linha dentro das mensagens.
+Os nomes das entradas do pacote não podem se repetir. O limite é de 512 MiB tanto em disco quanto após a descompactação, com no máximo 128 MiB por entrada, 256 MiB para `plugin.wasm` e 1 MiB para `plugin.toml`. Um plugin nativo pode registrar até 128 linhas e 64 KiB por chamada, contando as quebras de linha dentro das mensagens.
 
 Eles são lidos em paralelo quando o servidor inicia e carregados na ordem que suas dependências exigem, e o console mostra quanto tempo cada um levou. Uma chamada de plugin que entra em pânico ou estoura `plugin-tick-budget-ms` é interrompida sem parar o servidor e deixa um relatório em `crash-reports/plugin-<time>-<id>.txt`. Depois de `plugin-fault-limit` falhas assim em `plugin-fault-window-seconds`, o plugin é desativado e os operadores são avisados no chat. Com `plugin-fault-limit=0` nenhum é desativado, e `fault-limit` em `plugins/capabilities.toml` define o limite de um único plugin ([Falhas](../plugins/capabilities-and-budgets.md#faults)). Se o plugin desativado é o que decide as permissões, só operadores de nível 4 têm as permissões dos plugins até o servidor reiniciar. Defina `plugin-permission-fallback=true` para seguir o padrão de cada permissão, o que pode dar aos jogadores algumas que lhes eram negadas.
 
@@ -294,6 +294,9 @@ Um plugin feito a partir de um plugin Java para Paper tem `follows = "paper"` no
 | Montar em um jogador | Nada pode | Um plugin pode fazer um jogador ou uma entidade montar |
 | Um monstro que um plugin desses gera na dificuldade pacífica | Não pode ser gerado | É gerado e some um tick depois |
 | Onde um jogador fica ao desmontar | Os plugins não ficam sabendo | Os plugins recebem isso como um teletransporte e podem recusá-lo ou escolher outro lugar |
+| O que um jogador fica sabendo sobre um comando que não pode ser lido | Duas mensagens | Uma mensagem com as duas linhas |
+| As sugestões para um comando quando não há nenhuma | Uma resposta vazia | Nenhuma resposta |
+| Um jogador morto que ainda não renasceu | Pode usar o chat e executar comandos | Não pode |
 
 Todo o resto continua como no jogo, e em um servidor sem um plugin assim isto também continua. Para manter também estas coisas como no jogo, defina `follow-paper=false` em `calcite.properties`. O padrão é `true`. Um plugin convertido que conte com alguma delas pode então funcionar de um jeito diferente do Paper.
 

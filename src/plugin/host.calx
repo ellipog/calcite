@@ -3595,91 +3595,113 @@ impl Bindings {
     // server scope sees the moves to other regions and worlds and the experience it sets as well
     // (CAL-2839).
     pub fn project_player(mut self, change: PlayerChange) {
-        let raw = match change {
-            PlayerChange.Visibility(id, _, _, _, _) => id,
-            PlayerChange.Teleport(id, _) => id,
-            PlayerChange.Handoff(id, _) => if self.whole { id } else { return },
-            PlayerChange.MoveBy(id, _, _) => id,
-            PlayerChange.HandoffBy(id, _, _) => if self.whole { id } else { return },
-            PlayerChange.SetExperience(id, _) => if self.whole { id } else { return },
-            PlayerChange.Mode(id, _) => id,
-            PlayerChange.Abilities(id, _) => id,
-            PlayerChange.Food(id, _) => id,
+        self.project_players([change.copy()])
+    }
+
+    /// `project_player` of each of `changes`, in their order.
+    pub fn project_players(mut self, changes: List<PlayerChange>) {
+        var players: List<OnlinePlayer>? = none
+        for change in changes {
+            let raw = self.shown_of(change) else continue
+            if self.lacks_players() and not self.online!.value.any(|p| p.info.player == raw) {
+                if let all = players.take() { self.online = some(Shared(all)) }
+                self.fill_online()
+            }
+            let directory = self.online.copy() else return
+            var all = players.take() ?? directory.value.copy()
+            for p in mut all {
+                if p.info.player != raw { continue }
+                self.lay_over(mut p, change)
+                break
+            }
+            players = some(all)
+        }
+        if let all = players { self.online = some(Shared(all)) }
+    }
+
+    // Whose it is where `project_player` shows it.
+    fn shown_of(self, change: PlayerChange) -> u64? {
+        return match change {
+            PlayerChange.Visibility(id, _, _, _, _) => some(id),
+            PlayerChange.Teleport(id, _) => some(id),
+            PlayerChange.Handoff(id, _) => if self.whole { some(id) } else { none },
+            PlayerChange.MoveBy(id, _, _) => some(id),
+            PlayerChange.HandoffBy(id, _, _) => if self.whole { some(id) } else { none },
+            PlayerChange.SetExperience(id, _) => if self.whole { some(id) } else { none },
+            PlayerChange.Mode(id, _) => some(id),
+            PlayerChange.Abilities(id, _) => some(id),
+            PlayerChange.Food(id, _) => some(id),
+            _ => none,
+        }
+    }
+
+    // Has `p`, whose `change` is, as it leaves them.
+    fn lay_over(self, p: mut OnlinePlayer, change: PlayerChange) {
+        if let PlayerChange.Visibility(_, world, owner, revision, ticks) = change {
+            if let v = mut p.visibility {
+                if p.info.world == world and v.lease.permits(owner, revision) {
+                    v.lease.set(owner, 0, v.tick, ticks)
+                    v.pending = true
+                }
+            }
+            return
+        }
+        if let PlayerChange.Food(_, status) = change {
+            p.food = status
+            return
+        }
+        if let PlayerChange.Abilities(_, a) = change {
+            p.abilities = a
+            return
+        }
+        if let PlayerChange.Mode(_, mode) = change {
+            let id = u32.wrap(mode.id())
+            if p.info.game_mode == id { return }
+            p.info.game_mode = id
+            if mode == GameType.Spectator or p.invisibility_effect {
+                p.snapshot.flags |= 16
+            } else {
+                p.snapshot.flags &= ~16u32
+            }
+            // Vanilla keeps both speeds and carries flight into creative. The
+            // server checks for a landing against the live world at commit.
+            var a = PlayerAbilities { flying: p.abilities.flags & 2 != 0 }
+            a.update(mode)
+            p.abilities.flags = u32(a.flags())
+            return
+        }
+        if let PlayerChange.SetExperience(_, status) = change {
+            p.experience = some(status)
+            return
+        }
+        let (to, stops) = match change {
+            PlayerChange.Teleport(_, at) => (at, true),
+            PlayerChange.Handoff(_, at) => (at, true),
+            PlayerChange.MoveBy(_, _, at) => (at, false),
+            PlayerChange.HandoffBy(_, _, at) => (at, false),
             _ => return,
         }
-        if self.lacks_players() and not self.online!.value.any(|p| p.info.player == raw) { self.fill_online() }
-        let directory = self.online.copy() else return
-        var players = directory.value.copy()
-        for p in mut players {
-            if p.info.player != raw { continue }
-            if let PlayerChange.Visibility(_, world, owner, revision, ticks) = change {
-                if let v = mut p.visibility {
-                    if p.info.world == world and v.lease.permits(owner, revision) {
-                        v.lease.set(owner, 0, v.tick, ticks)
-                        v.pending = true
-                    }
-                }
-                break
-            }
-            if let PlayerChange.Food(_, status) = change {
-                p.food = status
-                break
-            }
-            if let PlayerChange.Abilities(_, a) = change {
-                p.abilities = a
-                break
-            }
-            if let PlayerChange.Mode(_, mode) = change {
-                let id = u32.wrap(mode.id())
-                if p.info.game_mode == id { return }
-                p.info.game_mode = id
-                if mode == GameType.Spectator or p.invisibility_effect {
-                    p.snapshot.flags |= 16
-                } else {
-                    p.snapshot.flags &= ~16u32
-                }
-                // Vanilla keeps both speeds and carries flight into creative. The
-                // server checks for a landing against the live world at commit.
-                var a = PlayerAbilities { flying: p.abilities.flags & 2 != 0 }
-                a.update(mode)
-                p.abilities.flags = u32(a.flags())
-                break
-            }
-            if let PlayerChange.SetExperience(_, status) = change {
-                p.experience = some(status)
-                break
-            }
-            let (to, stops) = match change {
-                PlayerChange.Teleport(_, at) => (at, true),
-                PlayerChange.Handoff(_, at) => (at, true),
-                PlayerChange.MoveBy(_, _, at) => (at, false),
-                PlayerChange.HandoffBy(_, _, at) => (at, false),
-                _ => return,
-            }
-            if self.whole {
-                p.info.world = to.world
-                p.region = region_at(self.worlds, self.owners, to.world, to.x, to.z)
-            }
-            p.info.x = to.x
-            p.info.y = to.y
-            p.info.z = to.z
-            p.yaw = wrap_degrees(to.yaw)
-            p.pitch = wrap_degrees(to.pitch).max(-90.0f32).min(90.0f32)
-            p.snapshot.x = p.info.x
-            p.snapshot.y = p.info.y
-            p.snapshot.z = p.info.z
-            p.snapshot.yaw = p.yaw
-            p.snapshot.pitch = p.pitch
-            // An absolute teleport clears motion but only settles non-gliding players.
-            if stops {
-                p.snapshot.vx = 0.0
-                p.snapshot.vy = 0.0
-                p.snapshot.vz = 0.0
-            }
-            if not p.gliding { p.snapshot.flags |= 1 }
-            break
+        if self.whole {
+            p.info.world = to.world
+            p.region = region_at(self.worlds, self.owners, to.world, to.x, to.z)
         }
-        self.online = some(Shared(players))
+        p.info.x = to.x
+        p.info.y = to.y
+        p.info.z = to.z
+        p.yaw = wrap_degrees(to.yaw)
+        p.pitch = wrap_degrees(to.pitch).max(-90.0f32).min(90.0f32)
+        p.snapshot.x = p.info.x
+        p.snapshot.y = p.info.y
+        p.snapshot.z = p.info.z
+        p.snapshot.yaw = p.yaw
+        p.snapshot.pitch = p.pitch
+        // An absolute teleport clears motion but only settles non-gliding players.
+        if stops {
+            p.snapshot.vx = 0.0
+            p.snapshot.vy = 0.0
+            p.snapshot.vz = 0.0
+        }
+        if not p.gliding { p.snapshot.flags |= 1 }
     }
 
     // A pack-backed entry registered before pack selection has no final numeric

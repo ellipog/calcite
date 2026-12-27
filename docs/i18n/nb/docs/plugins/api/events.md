@@ -188,6 +188,7 @@ En spiller sendte en signert chatmelding. For å bevare signaturen kan du bare a
 | `message` | `str` | nei | Meldingen. |
 | `filter_mask` | `nbt` | ja | Vanillas filtermaske med `type` og, ved delvis maskering, `mask` som en tabell av typen long. Valgfritt. |
 | `excluded_recipients` | [`list:handle:player`](README.md#handles) | ja | Handles til spillere som ikke skal få meldingen. Et tomt eller utelatt felt utelukker ingen. En ny liste erstatter tidligere unntak. Du kan også utelukke avsenderen. Duplikater, utdaterte handles og handles til annet enn spillere ignoreres. Valgfritt. |
+| `shown` | `nbt` | ja | Det som vises i stedet for teksten, som likevel sendes med slik avsenderen signerte den. `lines` er en liste med compounds med `to`, en liste med handles til spillere, og `text`, en tekstkomponent. Med `whole` lik 1 er `text` hele linjen, ellers det som kommer etter navnet på avsenderen. `console` er tekstkomponenten konsollen får. En tom logges ikke. Den som ikke står i noen linje, får meldingen som den er. Siden 1.37. Valgfritt. |
 
 ## command_preprocess
 

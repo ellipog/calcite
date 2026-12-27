@@ -225,7 +225,7 @@ Ved avspilling brukes pluginene i `plugins/` og dagens `calcite.properties`, uan
 
 Wasmtime er et delt bibliotek, atskilt fra pluginmanifestet. Når den første WASM-pluginen lastes, sjekker serveren filen som `CALCITE_WASMTIME` peker på, og ser deretter etter `libwasmtime.so`, `wasmtime.dll` eller `libwasmtime.dylib` ved siden av programfilen til serveren. Den laster ikke ned Wasmtime automatisk.
 
-Pluginpakker må ha unike navn på oppføringene og holde seg innenfor 512 MiB både på disk og utpakket. Hver utpakket oppføring kan være på høyst 128 MiB, eller 1 MiB for `plugin.toml`. En native plugin kan logge opptil 128 linjer og 64 KiB per kall, medregnet linjeskift inne i meldingene.
+Pluginpakker må ha unike navn på oppføringene og holde seg innenfor 512 MiB både på disk og utpakket. Hver utpakket oppføring kan være på høyst 128 MiB, men 256 MiB for `plugin.wasm` og 1 MiB for `plugin.toml`. En native plugin kan logge opptil 128 linjer og 64 KiB per kall, medregnet linjeskift inne i meldingene.
 
 Pluginene leses parallelt når serveren starter, og lastes i den rekkefølgen avhengighetene krever. Konsollen viser hvor lang tid hver av dem brukte. Et kall til en plugin som får panic eller går over `plugin-tick-budget-ms`, stoppes uten at serveren stopper, og etterlater en rapport i `crash-reports/plugin-<time>-<id>.txt`. Etter `plugin-fault-limit` slike feil innenfor `plugin-fault-window-seconds` blir pluginen slått av, og operatørene får beskjed i chatten. Med `plugin-fault-limit=0` slås ingen av, og `fault-limit` i `plugins/capabilities.toml` setter grensen for én enkelt plugin ([Feil](../plugins/capabilities-and-budgets.md#faults)). Er det pluginen som styrer tillatelsene som slås av, har bare operatører på nivå 4 tillatelsene fra plugins til serveren startes på nytt. Sett `plugin-permission-fallback=true` for å følge standardverdien til hver tillatelse i stedet. Da kan spillere få noen de var nektet.
 
@@ -294,6 +294,9 @@ En plugin laget av en Java-plugin for Paper har `follows = "paper"` i sin `plugi
 | Å ri på en spiller | Ingenting kan det | En plugin kan la en spiller eller en entitet gjøre det |
 | Et monster som en slik plugin lager på vanskelighetsgraden Fredelig | Det kan ikke lages | Det lages, og er borte et tick senere |
 | Hvor en spiller havner når de går av det de rir på | Plugins får ikke vite om det | Plugins får vite om det som en teleportering, og kan avslå den eller velge et annet sted |
+| Det en spiller får vite om en kommando som ikke kan leses | To meldinger | Én melding med begge linjene |
+| Forslag til en kommando når det ikke finnes noen | Et tomt svar | Ikke noe svar |
+| En spiller som er død og ikke har kommet tilbake ennå | Kan chatte og kjøre kommandoer | Kan ikke |
 
 Alt annet er som i spillet, og på en server uten en slik plugin er dette det også. Sett `follow-paper=false` i `calcite.properties` for å beholde også dette som i spillet. Standard er `true`. En konvertert plugin som regner med noe av dette, kan da oppføre seg annerledes enn på Paper.
 

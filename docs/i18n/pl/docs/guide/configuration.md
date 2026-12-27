@@ -225,7 +225,7 @@ Przy odtwarzaniu nagrania serwer uruchamia wtyczki z `plugins/` z bieżącymi us
 
 Wasmtime to biblioteka współdzielona, niezależna od manifestu wtyczki. Przy wczytywaniu pierwszej wtyczki WASM serwer sprawdza plik wskazany przez `CALCITE_WASMTIME`, a następnie szuka pliku `libwasmtime.so`, `wasmtime.dll` lub `libwasmtime.dylib` obok pliku wykonywalnego serwera. Nie pobiera Wasmtime automatycznie.
 
-Nazwy wpisów w pakiecie muszą być unikalne. Rozmiar pakietu zarówno na dysku, jak i po rozpakowaniu nie może przekroczyć 512 MiB. Limit pojedynczego wpisu po rozpakowaniu to 128 MiB, a dla `plugin.toml` wynosi 1 MiB. Wtyczka natywna może podczas jednego wywołania zapisać w dzienniku najwyżej 128 wierszy i 64 KiB tekstu. Do limitu wliczają się też podziały wierszy wewnątrz komunikatów.
+Nazwy wpisów w pakiecie muszą być unikalne. Rozmiar pakietu zarówno na dysku, jak i po rozpakowaniu nie może przekroczyć 512 MiB. Limit pojedynczego wpisu po rozpakowaniu to 128 MiB, a dla `plugin.wasm` wynosi 256 MiB i dla `plugin.toml` 1 MiB. Wtyczka natywna może podczas jednego wywołania zapisać w dzienniku najwyżej 128 wierszy i 64 KiB tekstu. Do limitu wliczają się też podziały wierszy wewnątrz komunikatów.
 
 Przy uruchomieniu serwer odczytuje wtyczki równolegle, a następnie wczytuje je w kolejności wynikającej z ich zależności. W konsoli zobaczysz, ile czasu zajęło wczytanie każdej wtyczki. Jeśli wywołanie wtyczki zakończy się paniką lub przekroczy `plugin-tick-budget-ms`, serwer przerywa wywołanie, zapisuje raport w `crash-reports/plugin-<time>-<id>.txt` i działa dalej. Gdy liczba takich błędów osiągnie `plugin-fault-limit` w ciągu `plugin-fault-window-seconds` sekund, serwer wyłączy wtyczkę i powiadomi operatorów na czacie. Przy ustawieniu `plugin-fault-limit=0` serwer nigdy nie wyłącza wtyczek z powodu błędów. Za pomocą `fault-limit` w `plugins/capabilities.toml` możesz ustawić limit dla pojedynczej wtyczki ([Awarie](../plugins/capabilities-and-budgets.md#faults)). Jeśli serwer wyłączy wtyczkę zarządzającą uprawnieniami, do następnego restartu tylko operatorzy poziomu 4 będą mieli uprawnienia do korzystania z funkcji wtyczek. Możesz ustawić `plugin-permission-fallback=true`, aby serwer stosował wtedy domyślną wartość każdego uprawnienia. Gracze mogą w ten sposób uzyskać uprawnienia, których wcześniej im odmówiono.
 
@@ -294,6 +294,9 @@ Wtyczka powstała z wtyczki Javy dla Paper ma w `plugin.toml` wpis `follows = "p
 | Jazda na graczu | Nic nie może tego robić | Wtyczka może posadzić na nim gracza lub byt |
 | Potwór przywołany przez taką wtyczkę w trybie pokojowym | Nie można go przywołać | Pojawia się i po jednym ticku znika |
 | Gdzie trafia gracz po zejściu z tego, na czym jedzie | Wtyczki się o tym nie dowiadują | Wtyczki dowiadują się o tym jako o teleportacji i mogą ją odrzucić lub wybrać inne miejsce |
+| Co gracz widzi, gdy polecenia nie da się odczytać | Dwie wiadomości | Jedna wiadomość z oboma wierszami |
+| Podpowiedzi do polecenia, gdy żadnych nie ma | Pusta odpowiedź | Brak odpowiedzi |
+| Gracz, który zginął i jeszcze się nie odrodził | Może pisać na czacie i używać poleceń | Nie może |
 
 Wszystko inne pozostaje takie jak w grze, a na serwerze bez takiej wtyczki dotyczy to też powyższych rzeczy. Aby i one pozostały takie jak w grze, ustaw `follow-paper=false` w `calcite.properties`. Wartość domyślna to `true`. Przekonwertowana wtyczka, która na którejś z nich polega, może wtedy działać inaczej niż w Paper.
 

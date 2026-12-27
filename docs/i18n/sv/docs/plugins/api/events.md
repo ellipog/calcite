@@ -188,6 +188,7 @@ En spelare skickade ett signerat chattmeddelande. Det kan avbrytas eller maskera
 | `message` | `str` | nej | Meddelandet. |
 | `filter_mask` | `nbt` | ja | Vanillas filtermask: `type`, och `mask` som en long-array för en partiell mask. Valfritt. |
 | `excluded_recipients` | [`list:handle:player`](README.md#handles) | ja | Spelarhandtag som inte får ta emot meddelandet. Saknas eller tom utesluter ingen. Att ersätta listan ersätter tidigare uteslutningar. Avsändaren kan uteslutas. Dubbletter, inaktuella handtag och handtag som inte är spelare har ingen effekt. Valfritt. |
+| `shown` | `nbt` | ja | Det som visas i stället för texten, som ändå skickas med så som avsändaren signerade den. `lines` är en lista med compounds med `to`, en lista med spelarhandtag, och `text`, en textkomponent. Med `whole` satt till 1 är `text` hela raden, annars det som kommer efter avsändarens namn. `console` är textkomponenten som konsolen får. En tom loggas inte. Den som inte finns på någon rad får meddelandet som det är. Sedan 1.37. Valfritt. |
 
 ## command_preprocess
 
