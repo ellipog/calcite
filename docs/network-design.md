@@ -9,7 +9,8 @@ description: Progetto di una rete di server Calcite dietro una sola porta, dichi
 
 - il file `network.toml` ([sezione 3](#3-il-file)), con i profili decisi da chi lo scrive ([sezione 6](#6-profili)). Lo prova `src/test/network_file.calx`;
 - il processo che avvia tutti i server e ne tiene la porta e la console ([sezione 4](#4-i-processi)). Lo prova `src/test/network_host.calx`;
-- il cambio di server ([sezione 5](#5-il-cambio-di-server)) e il comando `/server`. Li prova `src/test/server_switch.calx`.
+- il cambio di server ([sezione 5](#5-il-cambio-di-server)) e il comando `/server`. Li prova `src/test/server_switch.calx`;
+- il ritorno su `entry` di chi viene tolto da un altro server ([sezione 5](#chi-viene-tolto-da-un-server)). Lo provano `src/test/server_switch.calx` e, col programma vero, `src/rig/network_live.calx`.
 
 Mancano la sala d'attesa, le code, `sleep`, i modelli e le modifiche a rete accesa. I messaggi della rete sono solo in inglese.
 
@@ -153,7 +154,7 @@ giocatori ──► rete (gate comune)
 
 **Alternativa scartata:** un solo supervisore che segue tutti. Risparmia un processo per server, circa 11 MB ciascuno secondo D2663, ma costringe a riscrivere proprio la parte che protegge dai crash.
 
-Ogni supervisore nasce con `--networked FD`, un canale verso la rete. Se la rete finisce, in qualunque modo, il canale si chiude e ogni server salva e si ferma. Il server riceve il resto sulla riga di comando: `--member`, `--network`, `--network-names`, `--member-rules`, `--member-tick-rate`, `--member-idle`.
+Ogni supervisore nasce con `--networked FD`, un canale verso la rete. Se la rete finisce, in qualunque modo, il canale si chiude e ogni server salva e si ferma. Il server riceve il resto sulla riga di comando: `--member`, `--network`, `--network-names`, `--network-entry`, `--member-rules`, `--member-tick-rate`, `--member-idle`.
 
 ### La console
 
@@ -164,8 +165,12 @@ Ogni riga di un server comincia con il suo id: `[survival] ...`. Quello che si s
 | `use survival` | Da qui in poi ciò che si scrive va a `survival` |
 | `use network` | Si torna alla rete |
 | `servers` | Elenca i server e come stanno |
-| `start survival`, `stop survival` | Avvia o ferma un server solo |
+| `start survival`, `stop survival` | Avvia o ferma un server solo. Chi è su un server che si ferma va su `entry` |
+| `restart survival` | Riavvia un server a caldo, come il suo `restart`: chi ci gioca resta dov'è. Se è fermo, lo avvia |
+| `restart` | Riavvia tutti i server accesi, uno alla volta: mentre si riavvia, un server occupa memoria per due |
 | `stop` | Ferma tutti |
+
+`restart` non rilegge `network.toml`: per ora le modifiche al file valgono quando si riavvia tutta la rete.
 
 Il gate resta su un thread solo, come oggi. La misura di D1812 è circa lo 0,12% di un core per giocatore. Va rifatta con più server (sezione 9).
 
@@ -187,14 +192,29 @@ Riusa ciò che il gate fa dopo un crash (D1813): rimette il client in configuraz
 | Da | A | Messaggio | Dove passa |
 | --- | --- | --- | --- |
 | Server | Gate | `MOVE`, id di destinazione | Record sulla connessione del giocatore |
-| Server | Gate | `LET_GO` | Record sulla connessione del giocatore |
+| Server | Gate | `LET_GO`, col motivo se il server non vuole più il giocatore | Record sulla connessione del giocatore |
 | Server | Gate | `WAIT`: login riuscito, ma il server è pieno (fase 2, da fare) | Record sulla connessione del giocatore |
 | Gate | Server | `admit`, `release`, `refused` | Canale del supervisore |
 | Server | Gate | `gate admitted`, `gate full`, `gate denied` | Canale del supervisore |
 | Supervisore | Rete | `up`, `died`, e le righe `gate`, `pages` e `pid` del server | Canale tra i due processi |
 | Rete | Supervisore | `tell`, una riga per il server, e `stop` | Canale tra i due processi |
 
-Il `Resume` di chi cambia server ha il formato 2, e il server lo fa entrare come chi fa il login. Quello di chi rientra dopo un crash resta nel formato 1, che anche un server più vecchio sa leggere.
+Il `Resume` di chi cambia server ha il formato 2, e il server lo fa entrare come chi fa il login. Quello di chi rientra dopo un crash resta nel formato 1, che anche un server più vecchio sa leggere. Quello di chi viene tolto da un server ha il formato 3: in fondo ci sono l'id di quel server e il motivo.
+
+### Chi viene tolto da un server
+
+`entry` fa da riserva. Chi viene tolto da un altro server, per qualsiasi motivo, ci torna e legge in chat da dove arriva e perché: kick, ban, server fermato, troppi pacchetti, crash.
+
+1. Il server non manda il pacchetto di disconnessione. Manda `LET_GO` con il motivo, e il gate fa il resto come in un cambio.
+2. Dopo un crash decide il gate: se `entry` è accesa ci manda subito i giocatori, senza aspettare che il server riparta. Se è spenta, li accoglie il primo dei due che torna.
+3. `entry` li prende anche se è piena. Ban e whitelist di `entry` valgono sempre.
+
+Si esce dalla rete solo così:
+
+- un kick da `entry`;
+- un secondo accesso con lo stesso account, che chiude il primo;
+- la rete che si ferma, o `entry` ferma e nessuno che la stia riavviando;
+- un client tradotto da un plugin, o a metà configurazione, che il gate non può spostare.
 
 ### Quando qualcosa va storto
 
@@ -203,15 +223,18 @@ Il `Resume` di chi cambia server ha il formato 2, e il server lo fa entrare come
 | `survival` non esiste, è giù, rifiuta o non risponde entro 10 secondi | Il giocatore resta in `lobby` e legge il motivo |
 | `survival` crasha prima del passo 6 | Come sopra |
 | `survival` crasha dopo il passo 6 | Il gate tiene il giocatore e lo offre a `entry` |
+| `survival` crasha con lui dentro | Va su `entry`. Se anche `entry` è giù, aspetta il primo dei due che torna |
 | `survival` non lo prende dopo tre offerte, una ogni 5 secondi | Come sopra |
 | `survival` crasha mentre lo sta configurando (passo 8) | Il giocatore legge di rientrare. Un client a metà configurazione non può ricominciarla con un altro server |
-| Un plugin di `survival` lo rifiuta al passo 8 | Disconnessione dalla rete, con il motivo del plugin: `lobby` l'ha già lasciato andare |
-| `lobby` crasha prima del passo 6 | Il cambio si annulla e il giocatore aspetta `lobby`, come dopo ogni crash |
+| Un plugin di `survival` lo rifiuta al passo 8 | Torna su `entry`, con il motivo del plugin |
+| `lobby` crasha prima del passo 6 | Il cambio si annulla. Se `lobby` è `entry` il giocatore la aspetta, come dopo ogni crash. Se no va su `entry` |
 | `lobby` crasha durante il passo 6 | Il gate completa il cambio. Vale l'ultimo salvataggio di `lobby` |
 | `lobby` non lo lascia andare | Il gate glielo ripete tre volte, poi rinuncia. Il giocatore resta in `lobby` |
-| Anche `entry` è giù | Il giocatore aspetta in configurazione finché `entry` torna su. Se dorme, si sveglia |
-| `server stop survival` (da fare) | I giocatori vanno in `entry`, poi il server si ferma |
-| Kick da un server | Disconnessione dalla rete, come in vanilla |
+| Anche `entry` è giù | Il giocatore aspetta in configurazione finché `entry` torna su. Se dorme, si sveglia. Se è stata fermata, si disconnette e legge il motivo |
+| `stop survival` | I giocatori vanno su `entry`, poi il server si ferma |
+| Kick da `survival` | Va su `entry` e legge il motivo |
+| Kick da `entry` | Disconnessione dalla rete, come in vanilla |
+| `stop` di tutta la rete | Tutti si disconnettono e leggono che il server è chiuso |
 
 ## 6. Profili
 

@@ -36,7 +36,7 @@ import std.io.{flush}
 import std.net.{Conn, Event, Net, close_socket}
 import std.process.{Child, Command, Status, Stdio, exit}
 import std.signal.{Signal, handle, take}
-import std.time.{Timestamp}
+import std.time.{Instant, Timestamp}
 
 /// The folder the servers' own are in, beside `network.toml`.
 pub const SERVERS: str = "servers"
@@ -231,6 +231,8 @@ struct Hosted {
     channel: Conn? = none
     said: List<u8> = List<u8>()
     doing: Doing = Doing.Down
+    // The server's process, which a restart changes, or 0 till it's said.
+    pid: u32 = 0
 }
 
 struct Host {
@@ -250,12 +252,23 @@ struct Host {
     code: u8 = 0
     // Whether it was said that all of them are up.
     told_up: bool = false
+    // The servers still to restart, one after another as each needs the room of two while it does, and the
+    // one that is, with the process it had and since when.
+    to_restart: List<usize> = List<usize>()
+    restarting: (usize, u32, Instant)? = none
+}
+
+fn ms_since(t: Instant) -> u64 {
+    return unsafe { Instant.now() }.nanos_since(t) / 1000000
 }
 
 // How often the gate's looked after while it has connections, while it sends a file, and with none, in ms.
 const TURN_MS: i64 = 250
 const SENDING_MS: i64 = 20
 const IDLE_MS: i64 = 1000
+
+// How long one server's restart is waited for before the next one's, in ms.
+const RESTART_MS: u64 = 90000
 
 impl Host {
     fn say(mut self, level: Level, message: String) {
@@ -299,12 +312,13 @@ impl Host {
             ok(p) => p,
             err(e) => {
                 self.say(Level.Error, "{id} couldn't be started: a channel to it: {e}")
+                self.gate.server_gone(i)
                 return
             },
         }
         let setup = self.servers[i].plan.setup.copy()
         // Before what the network was given, where a `--` may end the options.
-        var arguments: List<String> = [String(NETWORKED), "{theirs}", String("--gate-socket"), self.gate.local.copy(), String("--gate-port"), "{self.gate.port}", String(GATE_SENDS), String(GATE_PARTS), String("--member"), id.copy(), String("--network"), self.all(false).join(","), String("--network-names"), self.all(true).join(BETWEEN)]
+        var arguments: List<String> = [String(NETWORKED), "{theirs}", String("--gate-socket"), self.gate.local.copy(), String("--gate-port"), "{self.gate.port}", String(GATE_SENDS), String(GATE_PARTS), String("--member"), id.copy(), String("--network"), self.all(false).join(","), String("--network-names"), self.all(true).join(BETWEEN), String("--network-entry"), self.plan.entry.copy()]
         // The plugins' web pages are the entry's.
         if i == self.gate.entry { arguments.push(String(GATE_PAGES)) }
         if not setup.rules.is_empty() { arguments.extend([String("--member-rules"), rules_line(setup.rules)]) }
@@ -324,6 +338,7 @@ impl Host {
         let child = spawned else {
             self.net.close(channel, 0)
             self.say(Level.Error, failed)
+            self.gate.server_gone(i)
             return
         }
         if let ok(waker) = self.net.waker() { child.wake_on(waker) }
@@ -331,6 +346,8 @@ impl Host {
         self.servers[i].channel = some(channel)
         self.servers[i].said.clear()
         self.servers[i].doing = Doing.Starting
+        self.servers[i].pid = 0
+        self.gate.server_starting(i)
     }
 
     // What the server `i`'s supervisor said, a line at a time.
@@ -372,8 +389,16 @@ impl Host {
             if ran { self.say(Level.Warn, "{id} crashed. The other servers go on") }
         } else if line.starts_with("gate ") {
             self.gate.heard(line[5..], i)
-        } else if i == self.gate.entry and line.starts_with("pid ") {
-            self.gate.pages_of(u32.parse(line[4..]) ?? 0)
+        } else if line.starts_with("pid ") {
+            let pid = u32.parse(line[4..]) ?? 0
+            self.servers[i].pid = pid
+            if let (at, had, since) = self.restarting {
+                if at == i and pid != had {
+                    self.restarting = none
+                    self.say(Level.Info, "{id} has restarted, in {ms_since(since)} ms")
+                }
+            }
+            if i == self.gate.entry { self.gate.pages_of(pid) }
         } else if i == self.gate.entry and line.starts_with("pages ") {
             let words = line.split(" ")
             if words.len() == 3 { self.gate.tell_pages(u32.parse(words[1]) ?? 0, words[2].copy()) }
@@ -402,7 +427,8 @@ impl Host {
             while let line = c.read_line(200) { println("[{id}] {line}") }
         }
         self.servers[i].doing = Doing.Down
-        self.gate.server_died(i)
+        // Its players, if any, go to the entry.
+        self.gate.server_gone(i)
         let id = self.servers[i].plan.id.copy()
         let code = u8.try_from(status.code ?? 1) ?? 1
         if self.stopping or code == 0 {
@@ -447,6 +473,8 @@ impl Host {
     fn begin_stop(mut self) {
         if not self.stopping { self.code = 0 }
         self.stopping = true
+        self.to_restart.clear()
+        self.gate.stop_moving()
     }
 
     fn stop_all(mut self) {
@@ -454,6 +482,33 @@ impl Host {
         for i in 0..self.servers.len() {
             if self.servers[i].child != none { self.type_to(i, String("stop")) }
         }
+    }
+
+    // Restarts the next server there is to, once the one before has.
+    fn restart_next(mut self) {
+        if let (i, _, since) = self.restarting {
+            let waited = ms_since(since) >= RESTART_MS
+            if not waited and self.servers[i].child != none { return }
+            let id = self.servers[i].plan.id.copy()
+            if waited { self.say(Level.Warn, "{id} hasn't restarted in {RESTART_MS / 1000} seconds: its lines above say why") }
+            self.restarting = none
+        }
+        if self.to_restart.is_empty() { return }
+        let i = self.to_restart.remove(0)
+        if self.servers[i].child == none {
+            self.start(i)
+            return
+        }
+        // One that has only just been started is new already.
+        if self.servers[i].doing != Doing.Up { return }
+        self.restarting = some((i, self.servers[i].pid, unsafe { Instant.now() }))
+        self.type_to(i, String("restart"))
+    }
+
+    // Has the server `i` restart, where it isn't going to already.
+    fn restart(mut self, i: usize) {
+        let now = if let (at, _, _) = self.restarting { at == i } else { false }
+        if not now and not self.to_restart.contains(i) { self.to_restart.push(i) }
     }
 
     // A line typed into the console.
@@ -470,12 +525,12 @@ impl Host {
             }
         }
         if first.is_empty() { return }
-        // `use`, `start` and `stop` are of a server.
+        // `use`, `start`, `stop` and `restart` are of a server.
         var of: usize? = none
         if words.len() == 2 { of = self.place_of(words[1]) }
         let itself = words.len() == 2 and words[1] == NETWORK_ITSELF
         if words.len() > 2 or (words.len() == 2 and of == none and not (first == "use" and itself)) {
-            if first == "use" or first == "start" or first == "stop" {
+            if first == "use" or first == "start" or first == "stop" or first == "restart" {
                 let there = self.all(false).join(", ")
                 self.say(Level.Warn, "There's no server called {words[1..].join(" ")}. There are {there}")
                 return
@@ -502,6 +557,15 @@ impl Host {
             self.stop_all()
         } else if first == "stop" and of != none {
             self.type_to(of ?? 0, String("stop"))
+        } else if first == "restart" and (of != none or words.len() == 1) {
+            // Its players stay on it, as with its own `restart`. One that's stopped is started.
+            if let i = of {
+                self.restart(i)
+            } else {
+                for i in 0..self.servers.len() {
+                    if self.servers[i].child != none { self.restart(i) }
+                }
+            }
         } else if first == "start" and of != none {
             let i = of ?? 0
             if self.servers[i].child != none {
@@ -510,7 +574,7 @@ impl Host {
                 self.start(i)
             }
         } else {
-            self.say(Level.Info, "There are `use SERVER`, to have what you type go to a server, `use {NETWORK_ITSELF}`, to have it come back here, `servers`, `start SERVER`, `stop SERVER` and `stop`, which stops them all")
+            self.say(Level.Info, "There are `use SERVER`, to have what you type go to a server, `use {NETWORK_ITSELF}`, to have it come back here, `servers`, `start SERVER`, `stop SERVER`, `restart SERVER`, whose players stay on it, `restart`, which restarts them all, one after another, and `stop`, which stops them all")
         }
     }
 
@@ -556,6 +620,7 @@ impl Host {
                 if let c = self.servers[i].channel { self.net.write(c, "stop\n".to_bytes()) }
             }
         }
+        self.restart_next()
         self.gate.tick()
         for i in 0..self.servers.len() {
             let lines = self.gate.members[i].lines.copy()
