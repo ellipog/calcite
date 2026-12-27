@@ -17,11 +17,11 @@ import tools.jar2calcite.licences.{UNSAID, data_notices, packed_in, terms}
 import tools.jar2calcite.loaders.{Boot, LibraryJar, Member, World, new_world, open_library, ours}
 import tools.jar2calcite.maven.{Artifact, CENTRAL, GAME, Store, artifact, is_not_there, open_store}
 import tools.jar2calcite.moved.{put_back}
-import tools.jar2calcite.pack.{Ask, PACKETS, Plan, asks_for, first_start, pack, plan, plugin_id, plugins_in, server_files, unheard, why_unheard, write_all}
+import tools.jar2calcite.pack.{Ask, PACKETS, Plan, asks_for, first_start, likely_size, most_module, pack, plan, plugin_id, plugins_in, server_files, too_large, unheard, why_unheard, write_all, write_data}
 import tools.jar2calcite.old_names.{names_for}
 import tools.jar2calcite.program.{Program, shown}
 import tools.jar2calcite.reflect.{build}
-import tools.jar2calcite.sorting.{Bunch, apart, Card, card, sorted, why_together}
+import tools.jar2calcite.sorting.{Bunch, Tie, apart, Card, card, smaller, sorted, why_together}
 import tools.jar2calcite.versions.{is_games}
 import tools.repo.{root}
 
@@ -632,7 +632,14 @@ fn convert_jars(jars: List<String>, wanted: String) ! Error {
     let name = path.file_stem(if wanted.is_empty() { path.normalize(jars[0]) } else { wanted.copy() }) ?? "plugins"
     let as_plugin = try plan_of(r, name, Beside {})
     let out = if wanted.is_empty() { "{as_plugin.id}.calcite" } else { wanted.copy() }
-    try make_bundle(r, as_plugin, out, started, Beside { lines: try better_apart(jars, r, out) })
+    if let size = try make_bundle(r, as_plugin, out, started, Beside { lines: try better_apart(jars, r, out) }) {
+        let why = too_large(size, most_module())
+        if r.group.all.len() == 1 {
+            fail why
+        }
+        let parent = path.parent_dir(out) ?? ""
+        fail "{why}. To have as many of them in one as there's room for, run: calx tools/jar2calcite.calx {jars.map(|j| in_shell(j)).join(" ")} {EACH} {in_shell(if parent.is_empty() { String("plugins") } else { parent })}"
+    }
 }
 
 // Says which of a bundle's plugins would do as well in one of their own, if any would.
@@ -657,7 +664,8 @@ fn better_apart(jars: List<String>, r: Ready, out: String) -> List<String> ! Err
     return ["these don't need each other: {bundles}. In one bundle they take more memory and longer to load than each in its own. To have them apart, delete {in_shell(out)} and run: calx tools/jar2calcite.calx {jars.map(|j| in_shell(j)).join(" ")} {EACH} {in_shell(folder)}"]
 }
 
-fn make_bundle(r: Ready, as_plugin: Plan, out: String, started: Instant, beside: Beside) ! Error {
+// The size of its module if that's more than a server takes, and then there's no bundle.
+fn make_bundle(r: Ready, as_plugin: Plan, out: String, started: Instant, beside: Beside) -> usize? ! Error {
     let alone = r.group.all.len() == 1
     let p = try convert(r)
     let missing = left_of(p)
@@ -672,9 +680,18 @@ fn make_bundle(r: Ready, as_plugin: Plan, out: String, started: Instant, beside:
     let statistics = [("bStats", "bstats/"), ("FastStats", "faststats/")].filter(|s| p.files.any(|f| f.name.contains(s.1)))
     let notices = try notices_of(p)
     tell_libraries(p)
-    let (files, methods) = try for_a_server(r, p, as_plugin.folders)
+    let (files, data, methods) = try for_a_server(r, p, as_plugin.folders)
     let translated = seconds_since(started)
-    let packed = try pack(files, notices, as_plugin, asks.map(|a| a.capability.copy()), out)
+    let likely = likely_size(files, data)
+    // It can come out somewhat smaller, so one that's close is built to see.
+    if likely > most_module() / 10 * 11 {
+        return some(likely)
+    }
+    say("building {as_plugin.id} from {methods} methods, which takes the most of the time")
+    let packed = try pack(files, data, notices, as_plugin, asks.map(|a| a.capability.copy()), out)
+    if packed.module_size > most_module() {
+        return some(packed.module_size)
+    }
     if alone {
         let info = r.group.all[0].info.copy()
         say("{out}: {info.name} {info.version} as the plugin {as_plugin.id} {as_plugin.version}, {packed.bundle_size / 1024} KiB")
@@ -710,6 +727,7 @@ fn make_bundle(r: Ready, as_plugin: Plan, out: String, started: Instant, beside:
     tell_nowhere(nowhere)
     tell_unasked(unasked)
     tell_notes(notes)
+    return none
 }
 
 // Makes a bundle of the plugins that need each other, and one of each of the rest, in the folder `out`.
@@ -759,11 +777,24 @@ fn convert_each(files: List<String>, out: String) ! Error {
             continue
         }
         match bundle_of(cards, bunches, b, path.join(out, file), mut notes) {
-            ok(none) => {
+            ok(Went.Made) => {
                 made.push(file)
                 plugins.extend(b.members.map(|m| cards[m].info.name.copy()))
             },
-            ok(some((n, why))) => {
+            ok(Went.TooLarge(size)) => {
+                let why = too_large(size, most_module())
+                let parts = smaller(cards, b, f64.nearest(most_module()) / f64.nearest(size))
+                if parts.is_empty() {
+                    let together = if b.members.len() > 1 { ", and they depend on each other" } else { "" }
+                    left_out.push("{names_of(cards, b.members)} can't be converted: {why}{together}")
+                } else {
+                    say("{names_of(cards, b.members)} don't fit in one bundle: {why}. They go apart:")
+                    tell_bunches(cards, parts)
+                    bunches[at - 1].members = []
+                    bunches.extend(parts)
+                }
+            },
+            ok(Went.Without(n, why)) => {
                 left_out.push("{cards[n].path} can't be converted: {why}")
                 let rest = sorted(cards, b.members.filter(|m| m != n))
                 if not rest.is_empty() {
@@ -822,13 +853,23 @@ fn tell_bunches(cards: List<Card>, bunches: List<Bunch>) {
     }
 }
 
-// Makes one of the bundles of `--each`, or says which of its plugins can't be converted and why.
-fn bundle_of(cards: List<Card>, bunches: List<Bunch>, b: Bunch, out: String, notes: mut List<String>) -> (usize, String)? ! Error {
+// How it went with one of the bundles of `--each`.
+enum Went {
+    Made
+    // One of its plugins can't be converted, and why.
+    Without(usize, String)
+    // Its module would have so many bytes, which is more than a server takes.
+    TooLarge(usize)
+}
+
+// Makes one of the bundles of `--each`.
+fn bundle_of(cards: List<Card>, bunches: List<Bunch>, b: Bunch, out: String, notes: mut List<String>) -> Went ! Error {
     let started = unsafe { Instant.now() }
     let group = try grouped(try open_jars(b.members.map(|m| cards[m].path.copy()), tell_nothing))
     if let (n, why) = group.trouble() {
         let name = group.all[n].info.name.copy()
-        return b.members.find(|m| cards[m].info.name == name).map(|m| (m, why.copy()))
+        let m = b.members.find(|m| cards[m].info.name == name) else return Went.Made
+        return Went.Without(m, why.copy())
     }
     var r = try ready_group(group)
     let lacking = r.group.lacks()
@@ -837,7 +878,12 @@ fn bundle_of(cards: List<Card>, bunches: List<Bunch>, b: Bunch, out: String, not
     }
     let beside = beside_of(cards, bunches, b, path.parent_dir(out) ?? "")
     let as_plugin = try plan_of(r, cards[b.after].info.name.replace(" ", "_"), beside)
-    try make_bundle(r, as_plugin, out, started, beside)
+    if let size = try make_bundle(r, as_plugin, out, started, beside) {
+        return Went.TooLarge(size)
+    }
+    for t in b.cut {
+        notes.push(cut_off(cards, bunches, t))
+    }
     for (n, lacks) in lacking.enumerate() {
         if lacks.is_empty() {
             continue
@@ -851,13 +897,23 @@ fn bundle_of(cards: List<Card>, bunches: List<Bunch>, b: Bunch, out: String, not
             notes.push("{name} needs {listed(absent)}, and there's no jar of {them} here. Like Paper, the server doesn't load {name} without {them}. Add {them} and run this again")
         }
     }
-    return none
+    return Went.Made
+}
+
+// What a plugin loses that would be in one bundle with another's classes if they fit.
+fn cut_off(cards: List<Card>, bunches: List<Bunch>, t: Tie) -> String {
+    let (one, other) = (cards[t.from].info.name.copy(), cards[t.to].info.name.copy())
+    let there = bunches.find(|b| b.members.contains(t.to)).map(|b| " (in {bundle_id(cards[b.after])}.calcite)") ?? ""
+    return "{one} uses {t.class}, which {other} has{there}, but they're too large for one bundle. {one} runs as if {other} weren't there"
 }
 
 // What there's to know of the plugins that some in `b` like and that another bundle has.
 fn beside_of(cards: List<Card>, bunches: List<Bunch>, b: Bunch, folder: String) -> Beside {
     let who = called(cards.map(|c| c.info.copy()))
     var out = Beside {}
+    for t in b.cut {
+        out.lines.push(cut_off(cards, bunches, t))
+    }
     for m in b.members {
         let name = cards[m].info.name.copy()
         var with: List<Bunch> = [b.copy()]
@@ -869,6 +925,9 @@ fn beside_of(cards: List<Card>, bunches: List<Bunch>, b: Bunch, folder: String) 
                 continue
             }
             out.there.push((n.copy(), cards[there.after].info.name.copy()))
+            if b.cut.any(|t| t.from == m and t.to == k) {
+                continue
+            }
             likes.push("{cards[k].info.name} (in {bundle_id(cards[there.after])}.calcite)")
             if not with.any(|o| o.after == there.after) {
                 with.push(there.copy())
@@ -1081,21 +1140,22 @@ fn write_sdk(jars: List<String>, out: String) ! Error {
     let p = try convert(r)
     tell_libraries(p)
     let notices = try notices_of(p)
-    let (files, methods) = try for_a_server(r, p, as_plugin.folders)
+    let (files, data, methods) = try for_a_server(r, p, as_plugin.folders)
     try write_all(out, files)
+    try write_data(out, data)
     try write_all(out, notices)
     say("{out}: {methods} methods. Build it with calx build --release --target wasm32 main.calx -o plugin.wasm")
 }
 
 // Every file of the program on Calcite's SDK, and how many of the plugins' methods are in it.
-fn for_a_server(r: Ready, p: own Program, folders: List<String>) -> (List<(String, String)>, usize) ! Error {
+fn for_a_server(r: Ready, p: own Program, folders: List<String>) -> (List<(String, String)>, List<u8>, usize) ! Error {
     var files = p.lib.files.copy()
     let for_server = try server_files(p, folders)
     let resources = try jars_files(r.group, p)
     let written = try write_program(p, mains_of(r), resources)
     files.extend(written.files)
     files.extend(for_server)
-    return (files, written.functions)
+    return (files, written.data, written.functions)
 }
 
 // The files in the plugins' jars, and in those of libraries that ask for them. The machine has the first
@@ -1309,4 +1369,5 @@ fn write_files(out: String, lib: Lib, written: Written) ! Error {
     for (name, text) in written.files {
         try write(path.join(out, name), text.to_bytes())
     }
+    try write_data(out, written.data)
 }
