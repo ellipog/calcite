@@ -1,0 +1,243 @@
+/// A provider's failed call leaves the chunk unmade, whichever part of it the call was for
+/// (CAL-3446): it isn't sent or saved, and once the call works the chunk is what it would have been
+/// had nothing failed. A recording of it replays the same.
+module test.terrain_failed_stages
+
+import nbt.tag.{Tag}
+import plugin.abi_v1.{WORLDGEN_STAGE_BIOMES, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_SURFACE_AND_CARVERS, WORLDGEN_STAGE_TERRAIN}
+import server.link.{Link}
+import server.network.{Network}
+import std.net.{Net}
+import std.thread
+import storage.regions.{ChunkRead, RegionStorage, unpack_root}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server_on, stopped}
+import server.log.{Entry}
+import world.chunk.{BlockStates, Chunk}
+import world.pos.{ChunkPos}
+import worldgen.density.{DensitySource}
+import worldgen.generator.{StartsResult, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
+
+const WORLDS: str = "build/worlds"
+// How far apart the chunks are, so none is made for another.
+const APART: i32 = 40
+const FULL: str = "status: \"minecraft:full\""
+const NEVER: i32 = 1000000
+const STONE: u32 = 1
+
+// What fails: a stage, or `WHOLE`, a provider's of the whole terrain, for the chunk at `x`, 0, so many
+// times.
+struct Fails {
+    stage: u32
+    x: i32
+    times: i32
+}
+
+const WHOLE: u32 = 99
+const STAGES: [u32; 7] = [WHOLE, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_BIOMES, WORLDGEN_STAGE_TERRAIN, WORLDGEN_STAGE_SURFACE_AND_CARVERS, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_INITIAL_MOBS]
+
+// A chunk's statuses, and for each stage how many of them come before it's done.
+const STATUSES: [str; 11] = ["structure_starts", "structure_references", "biomes", "noise", "surface", "carvers", "features", "initialize_light", "light", "spawn", "full"]
+const BEFORE: [usize; 7] = [3, 0, 2, 3, 4, 6, 10]
+
+// A provider of every part of a chunk, which asks for vanilla's wherever it doesn't fail. Its
+// features are only a block of stone above the roof, as vanilla's reach into the chunks around, so
+// they'd go by which was decorated first. The generator's threads take `left` in turn.
+struct Failing {
+    left: Shared<Receiver<List<Fails>>>
+}
+
+impl Failing {
+    fn fails(self, stage: u32, x: i32, z: i32) -> bool {
+        var turns = self.left.value.share()
+        var back = turns.sender()
+        var held = turns.wait()!
+        var failed = false
+        for f in mut held {
+            if f.stage == stage and f.x == x and z == 0 and f.times > 0 {
+                f.times -= 1
+                failed = true
+            }
+        }
+        back.send(held)
+        return failed
+    }
+
+    fn answer(self, stage: u32, x: i32, z: i32) -> TerrainResult {
+        return if self.fails(stage, x, z) { TerrainResult.Unavailable } else { TerrainResult.Vanilla }
+    }
+}
+
+impl TerrainProvider for Failing {
+    fn capacity(self) -> bool { return true }
+    fn queue(self, joining: bool) { _ = joining }
+    fn batch(self, opening: bool) { _ = opening }
+    fn draining(self) -> bool { return false }
+    fn active(self) -> bool { return true }
+    fn claims_starts(self) -> bool { return true }
+    fn claims_biomes(self) -> bool { return true }
+    fn claims_chunk_stage(self, stage: u32) -> bool {
+        _ = stage
+        return true
+    }
+
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, density: DensitySource?, registries: TerrainRegistries?) -> TerrainResult {
+        _ = states
+        _ = chunk
+        _ = density
+        _ = registries
+        return self.answer(WHOLE, x, z)
+    }
+
+    fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>, registries: TerrainRegistries?, density: DensitySource?) -> StartsResult {
+        _ = states
+        _ = chunk
+        _ = vanilla
+        _ = density
+        _ = registries
+        return if self.fails(WORLDGEN_STAGE_STRUCTURE_STARTS, x, z) { StartsResult.Unavailable } else { StartsResult.Vanilla }
+    }
+
+    fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
+        _ = states
+        _ = source
+        _ = chunk
+        _ = density
+        _ = registries
+        return self.answer(WORLDGEN_STAGE_BIOMES, x, z)
+    }
+
+    fn replace_chunk_stage(self, stage: u32, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, vanilla: mut bool, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
+        _ = states
+        _ = density
+        _ = registries
+        vanilla = stage != WORLDGEN_STAGE_FEATURES
+        let answer = self.answer(stage, x, z)
+        if vanilla { return answer }
+        if let TerrainResult.Unavailable = answer { return answer }
+        chunk = source.copy()
+        _ = chunk.set_block(states, 8, 200, 8, STONE)
+        return TerrainResult.Replaced(String("stone"))
+    }
+}
+
+// Where the chunk is that fails at `stage` some times, or every time.
+fn at(stage: usize, never: bool) -> i32 {
+    return APART * (1 + i32.wrap(stage) * 2 + if never { 1 } else { 0 })
+}
+
+fn opened(v: Vanilla, fails: List<Fails>, left: Shared<Receiver<List<Fails>>>, link: own Link, name: String, net: own Net) -> Rig {
+    var first = left.value.sender()
+    first.send(fails.copy())
+    var hooked = v.copy()
+    var nether = hooked.world.dims[1].gen.copy()!
+    nether.terrain_hook = some(TerrainHook.new(Failing { left: left.copy() }))
+    hooked.world.dims[1].gen = some(nether)
+    let server = open_server_on(hooked, link, "{WORLDS}/{name}", true)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join("Steve")
+    return rig
+}
+
+fn made(rig: mut Rig) {
+    // So no lava flows in what's compared.
+    rig.console("tick freeze")
+    for s in 0..STAGES.len() {
+        for never in [false, true] {
+            let x = at(s, never)
+            rig.console("execute in minecraft:the_nether run forceload add {x * 16} 0")
+        }
+    }
+    for s in 0..STAGES.len() {
+        let x = at(s, false)
+        for _ in 0..2000 {
+            if rig.server.chunk_full_for_test(1, x, 0) { break }
+            rig.tick()
+            unsafe { thread.sleep(5000000) }
+        }
+        assert(rig.server.chunk_full_for_test(1, x, 0), "the chunk that fails at {STAGES[s]} never came")
+    }
+}
+
+// The chunk at `x`, 0 as saved in the world `name`, but for what goes by the time.
+fn saved(name: String, x: i32) -> List<String>? {
+    var disk = RegionStorage.new("{WORLDS}/{name}/dim1/region", false)
+    var lines = List<Entry>()
+    let pos = ChunkPos { x: x, z: 0 }
+    let found: List<String>? = match disk.read_chunk(pos, mut lines) {
+        ChunkRead.Absent => none,
+        ChunkRead.Stored(stored) => {
+            let Tag.Compound(root) = unpack_root(pos, stored, mut lines)!! else panic("the chunk is no compound")
+
+            var parts = List<String>()
+            for (key, value) in root {
+                if key != "LastUpdate" and key != "InhabitedTime" { parts.push("{key}: {value.to_snbt()}") }
+            }
+            parts.sort()
+            some(parts)
+        },
+        ChunkRead.Failed(e) => panic(e.message),
+    }
+    disk.close()!
+    return found
+}
+
+// What `a` has about where it first differs from `b`.
+fn apart(a: String, b: String) -> String {
+    let (one, other) = (a.to_bytes(), b.to_bytes())
+    var i = 0usize
+    while i < one.len() and i < other.len() and one[i] == other[i] { i += 1 }
+    return "{a.len()} bytes, at {i}: {a[i.max(200) - 200..(i + 200).min(a.len())]}"
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    // In the Nether, as a flat world has no terrain or surface stage.
+
+    let plain_net = Net.new()!
+    var plain = opened(v, [], Shared(Receiver<List<Fails>>()), Link.live(plain_net), "terrain-failed-plain", plain_net)
+    made(mut plain)
+    stopped(mut plain)
+
+    let left = Shared(Receiver<List<Fails>>())
+    var fails = List<Fails>()
+    for s in 0..STAGES.len() {
+        fails.push(Fails { stage: STAGES[s], x: at(s, false), times: 3 })
+        fails.push(Fails { stage: STAGES[s], x: at(s, true), times: NEVER })
+    }
+    let net = Net.new()!
+    var rig = opened(v, fails, left, Link.record(net), "terrain-failed", net)
+    made(mut rig)
+    rig.tick_n(20)
+    for s in 0..STAGES.len() {
+        assert(not rig.server.chunk_full_for_test(1, at(s, true), 0), "the chunk that always fails at {STAGES[s]} came")
+    }
+    _ = rig.server.take_logs()
+    let log = rig.server.take_log()
+    stopped(mut rig)
+    var turns = left.value.share()
+    for f in turns.wait()! {
+        assert(if f.times < 3 { f.times == 0 } else { f.times < NEVER }, "the chunk at {f.x} was tried too seldom at {f.stage}: {f.times} left")
+    }
+
+    for s in 0..STAGES.len() {
+        let x = at(s, false)
+        let meant = saved("terrain-failed-plain", x) ?? List<String>()
+        assert(meant.contains(FULL), "the plain world has no chunk at {x}: {meant.len()}")
+        assert(meant.filter(|part| part.starts_with("sections: ") and part.contains("minecraft:stone\"")).len() == 1, "the plain world's chunk at {x} has no features")
+        let got = saved("terrain-failed", x) ?? panic("the chunk that failed at {STAGES[s]} wasn't saved")
+        for (a, b) in got.zip(meant) {
+            assert(a == b, "the chunk that failed at {STAGES[s]} isn't what it would have been:\n{apart(a, b)}\n{apart(b, a)}")
+        }
+        // Of one that always fails, no more is saved than what came before.
+        let status = (saved("terrain-failed", at(s, true)) ?? List<String>()).filter(|part| part.starts_with("status: "))
+        for i in BEFORE[s]..STATUSES.len() {
+            assert(not status.contains("status: \"minecraft:{STATUSES[i]}\""), "the chunk that always fails at {STAGES[s]} was saved with {status}")
+        }
+    }
+
+    var server: Network = open_server_on(v, Link.replay(log)!, "{WORLDS}/terrain-failed-replay", true, false)
+    let report = server.replay_all()
+    assert(report.same() and report.compared > 0, "the recording doesn't replay the same: {report}")
+    println("ok")
+}

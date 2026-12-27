@@ -50,7 +50,9 @@ Wyznaczanie punktu odrodzenia i wyszukiwanie struktur można na razie tylko zast
 
 Jeśli zastępujesz etap `structure_starts`, zwróć przez `invocation_output` listę NBT z danymi początkowymi struktur w formacie zapisu świata. Jeśli choć jeden wpis jest nieprawidłowy, serwer odrzuca cały wynik i wyświetla ostrzeżenie. Używa domyślnego generatora tylko na wyraźne żądanie. Podczas odtwarzania serwer korzysta z nagranego wyniku bez wywoływania dostawcy. Przy ponownym wczytaniu świata odczytuje zapisane dane początkowe bez zmian.
 
-Kilka wątków roboczych wywołuje dostawcę jednocześnie, więc nie może on przechowywać stanu między wywołaniami. Do wygenerowania chunka wystarczą dane etapu, ziarno i sekcje samego chunka. Jeśli wywołanie się nie powiedzie lub wystąpi błąd wykonania, serwer wlicza to wywołanie do limitu awarii wtyczki. Gdy serwer ją wyłączy, kolejne chunki wygeneruje następny zarejestrowany dostawca lub domyślny generator gry.
+Kilka wątków roboczych wywołuje dostawcę jednocześnie, więc nie może on przechowywać stanu między wywołaniami. Do wygenerowania chunka wystarczą dane etapu, ziarno i sekcje samego chunka. Jeśli wywołanie się nie powiedzie lub wystąpi błąd wykonania, serwer wlicza to wywołanie do limitu awarii wtyczki. Takiego chunka nie wysyła ani nie zapisuje, tylko prosi o niego ponownie. Dotyczy to też sytuacji, w której dostawca opakowujący ignoruje nieudane wywołanie pod sobą.
+
+Gdy serwer wyłączy wtyczkę, w wymiarach, które generuje, nie powstają nowe chunki, dopóki serwer nie uruchomi się ponownie z działającą wtyczką. Nie zastępuje jej ani następny zarejestrowany dostawca, ani domyślny generator gry, bo ich chunki nie pasowałyby do reszty świata. Zapisane już chunki nadal się wczytują.
 
 Z poradnika [Mapy światów i generatorów](../guide/maps.md) dowiesz się, jak bez uruchamiania serwera narysować mapę wygenerowanego terenu i sprawdzić, czy generator za każdym razem tworzy takie same chunki.
 
@@ -86,7 +88,7 @@ Na początku danych wejściowych znajdują się kolejno identyfikator operacji, 
 
 Funkcje `worldgen_random_next`, `worldgen_height`, `worldgen_blocks_read` i `worldgen_blocks_write` są dostępne tylko podczas umieszczania elementu terenu. Na etapie generowania chunka zwracają `wrong_phase`. Taki sam błąd zwracają tutaj funkcje przeznaczone do obsługi etapów generowania chunka. Element terenu korzysta z tego samego generatora liczb losowych, który przydzieliłaby mu gra. Liczba losowań wpływa więc na rozmieszczenie kolejnych elementów. Dla tych samych danych wejściowych zawsze wykonuj te same losowania. Serwer rozmieszcza elementy w kilku chunkach jednocześnie, w osobnym wątku dla każdego z nich, więc nie przechowuj stanu między wywołaniami.
 
-Gotowa biblioteka natywna może też dodawać typy elementów terenu. Serwer wywołuje ją z kilku wątków jednocześnie, więc jej kod musi obsługiwać takie wywołania. Po wyłączeniu wtyczki rozmieszczanie elementów przejmuje następna wtyczka, która zarejestrowała ten typ. Jeśli takiej wtyczki nie ma, elementy tego typu się nie pojawiają.
+Gotowa biblioteka natywna może też dodawać typy elementów terenu. Serwer wywołuje ją z kilku wątków jednocześnie, więc jej kod musi obsługiwać takie wywołania. Po nieudanym wywołaniu chunk nie powstaje, tak samo jak na etapie chunka. Wyłączenie wtyczki z typem elementów terenu zatrzymuje generowanie nowych chunków we wszystkich wymiarach, nawet jeśli tamtejsze biomy nie używają tego typu.
 
 Podczas odtwarzania nagrania serwer ponownie wywołuje wtyczkę.
 

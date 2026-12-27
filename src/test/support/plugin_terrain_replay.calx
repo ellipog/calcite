@@ -51,7 +51,7 @@ import world.light.{LightStates}
 import world.pos.{BlockPos, ChunkPos}
 import worldgen.flat_gen.{FlatGen}
 import worldgen.density.{DensitySource, Functions}
-import worldgen.generator.{TerrainRegistries, GenSetup, Job, Made, TerrainHook, TerrainProvider, TerrainResult, Worker, setup_data}
+import worldgen.generator.{BLOCK_SHIFT, TerrainRegistries, GenSetup, Job, Made, TerrainHook, TerrainProvider, TerrainResult, Worker, setup_data}
 import worldgen.pieces.{Start}
 import worldgen.sampler.{Context, sample}
 import worldgen.structures.{Rings}
@@ -218,6 +218,7 @@ impl TerrainProvider for Ordered {
     fn batch(self, opening: bool) { self.inner.value.batch(opening) }
     fn draining(self) -> bool { return self.inner.value.draining() }
     fn active(self) -> bool { return self.inner.value.active() }
+    fn frozen(self) -> bool { return self.inner.value.frozen() }
 
     fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, density: DensitySource?, registries: TerrainRegistries?) -> TerrainResult {
         let first = x == self.first.x and z == self.first.z
@@ -343,6 +344,8 @@ struct Recording {
     warnings: List<String> = []
     spawning: Map<i64, bool> = Map<i64, bool>()
     scheduled: Map<i64, ScheduledTicks> = Map<i64, ScheduledTicks>()
+    // The chunks that couldn't be made, in the order they came back.
+    unmade: List<i64> = []
 }
 
 // Records `waves` of chunks asked of `workers` chunk workers, one wave after another, with what
@@ -361,6 +364,7 @@ fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, 
     var warnings = List<String>()
     var spawning = Map<i64, bool>()
     var scheduled = Map<i64, ScheduledTicks>()
+    var unmade = List<i64>()
     var wave = 0
     for asks in waves {
         let dir = "{path}/{wave}"
@@ -372,9 +376,10 @@ fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, 
         if park { withdraw(mut jobs, net, asks[0]) }
         var signal = Receiver<bool>()
         let keep = signal.sender()
-        let waits = ordered and hook != none
+        // With its provider disabled, a chunk may be given up before its own terrain is reached.
+        let waits = ordered and hook != none and not hook!.value.frozen()
         if let h = hook {
-            if ordered {
+            if waits {
                 jobs.bind_terrain(TerrainHook.new(Ordered { inner: h.copy(), first: asks[0], second: asks[1], reverse: workers > 1, ready: Shared(signal.share()), committed: Shared(Receiver<bool>()) }), true)
             } else {
                 jobs.bind_terrain(h.copy(), true)
@@ -431,6 +436,12 @@ fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, 
                         received += 1
                         if received == asks.len() { jobs.close() }
                     },
+                    Done.Unavailable(pos, io, made) => {
+                        link.chunk_unavailable(0, pos, io, made)
+                        unmade.push(pos.pack())
+                        received += 1
+                        if received == asks.len() { jobs.close() }
+                    },
                     Done.Drained => jobs.close_io(),
                     Done.Closed(_, _) => { closed = true },
                     Done.Logged(e) => panic("generation failed: {e}; earlier warnings: {warnings}"),
@@ -443,7 +454,7 @@ fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, 
     }
     // The last batch settles at the next tick.
     tick(mut link, mut host, mut ticks, mut seen)
-    return Recording { log: link.take_log(), ticks: ticks, seen: seen, chunks: chunks, details: details, arrivals: arrivals, starts: starts, warnings: warnings, spawning: spawning, scheduled: scheduled }
+    return Recording { log: link.take_log(), ticks: ticks, seen: seen, chunks: chunks, details: details, arrivals: arrivals, starts: starts, warnings: warnings, spawning: spawning, scheduled: scheduled, unmade: unmade }
 }
 
 struct Replayed {
@@ -460,6 +471,7 @@ struct Replayed {
     warnings: List<String> = []
     spawning: Map<i64, bool> = Map<i64, bool>()
     scheduled: Map<i64, ScheduledTicks> = Map<i64, ScheduledTicks>()
+    unmade: List<i64> = []
 }
 
 // Process each arrival before reading the next input, as Network.given does. With `lookups`, the
@@ -489,6 +501,7 @@ fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<Strin
     var warnings = List<String>()
     var spawning = Map<i64, bool>()
     var scheduled = Map<i64, ScheduledTicks>()
+    var unmade = List<i64>()
     while let input = link.next_input() {
         match input {
             Input.Tick(now) => {
@@ -529,6 +542,11 @@ fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<Strin
                 }
                 level.dispatch()
             },
+            Input.Unavailable(0, pos, io, made) => {
+                if not level.unavailable(pos, io, made) { link.diverged("unexpected unmade chunk at {pos.x}, {pos.z}") }
+                unmade.push(pos.pack())
+                level.dispatch()
+            },
             Input.RefsSaved(0, pos, stage) => level.refs_saved_in_recording(pos, stage),
             Input.RefsDropped(0, pos) => {
                 if not level.refs_dropped_in_recording(pos) { link.diverged("unexpected reference release") }
@@ -557,8 +575,8 @@ fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<Strin
             _ => link.diverged(String("the log handed the replay something else")),
         }
     }
-    if arrivals.len() != asks.len() { link.diverged(String("missing chunk arrival")) }
-    return Replayed { seen: seen, chunks: chunks, details: details, arrivals: arrivals, stopped: link.report().stopped, terrain: terrain, left: level.pending_terrain(), starts: starts, warnings: warnings, spawning: spawning, scheduled: scheduled }
+    if arrivals.len() + unmade.len() != asks.len() { link.diverged(String("missing chunk arrival")) }
+    return Replayed { seen: seen, chunks: chunks, details: details, arrivals: arrivals, stopped: link.report().stopped, terrain: terrain, left: level.pending_terrain(), starts: starts, warnings: warnings, spawning: spawning, scheduled: scheduled, unmade: unmade }
 }
 
 // The replay went as the recording did: the same effects at the same ticks, every record taken,
@@ -569,7 +587,9 @@ fn matches(rec: Recording, back: Replayed, asks: List<ChunkPos>, what: String) {
     assert(back.seen.ticked == rec.seen.ticked, "{what}: the replay's effects differ: {rec.seen.ticked} against {back.seen.ticked}")
     assert(back.left == 0, "{what}: the replay's generator left {back.left} terrain records")
     assert(back.arrivals == rec.arrivals, "{what}: the chunk arrivals differ")
+    assert(back.unmade == rec.unmade, "{what}: the unmade chunks differ: {rec.unmade} against {back.unmade}")
     for p in asks {
+        if rec.unmade.contains(p.pack()) { continue }
         let a = rec.chunks.find(key(p.x, p.z)) else panic("{what}: no chunk {p.x}, {p.z} recorded")
         let b = back.chunks.find(key(p.x, p.z)) else panic("{what}: no chunk {p.x}, {p.z} replayed")
         if let (refs, entities) = rec.details.find(p.pack()) {
@@ -609,11 +629,12 @@ fn provider_sources() -> List<(str, String)> {
     return [("ridge", source.replace("MARK", "2")), ("valley", source.replace("world == 2", "world == 1").replace("MARK", "3"))]
 }
 
-// The first provider, but its calls panic where they'd fail, so each fault gets a crash report.
+// The first provider, but its calls panic where they'd fail, so each fault gets a crash report. Only
+// every eighth chunk's does, so a chunk asked for there has one fault around it.
 fn panicking_source() -> String {
     let source = provider_sources()[0].1.copy()
     let panics = source.replace(#"return if world == 2 { 0 } else { -1 }"#, #"
-    if world != 2 { panic("no terrain") }
+    if world != 2 and x % 8 == 0 and z == 0 { panic("no terrain") }
     return 0
 "#)
     assert(panics != source, "the provider doesn't fail as it did")
@@ -702,7 +723,7 @@ fn call(ctx: u64, _kind: u32, target: u64, _len: u32) -> i32 {
     if i32_le(stage, 32) != 0 { return -1 }
     if x == 0 and z == 0 { return abi.invocation_output(ctx, [GOOD_BYTES]) }
     if x == 1 and z == 0 { return abi.invocation_output(ctx, [BAD_BYTES]) }
-    if x == 2 and z == 0 { return -1 }
+    if x == 64 and z == 0 { return -1 }
     var vanilla = List<u8>()
     let status = abi.provider_call_vanilla(ctx, target, input, mut vanilla)
     if status < 0 { return status }
@@ -849,7 +870,7 @@ fn hold_every_slot(held: mut List<Heap>) {
 // register, so its stores take none, and its chain doesn't wait. The WASM worker-cache provider's
 // does, so its chain waits till a slot is free. The native worker-cache provider's scratch heap
 // takes one, so a chain with it beside the WASM pass-through provider waits too, till a fault
-// disables it and leaves the pass-through provider alone.
+// disables it, when nothing's made again anyway.
 fn terrain_capacity(world: World, dir: String, builds: Builds, wasm: String) {
     // Only Linux reserves the heap slots without committing a MiB per heap.
     if os() != "linux" { return }
@@ -1041,16 +1062,20 @@ fn many_worlds(world: World, dir: String, builds: Builds, both: List<String>) {
     let notices = live.take_notices()
     assert(notices == [Notice.TerrainHeapUnavailable("ridge")] and replay.take_notices() == notices, "capacity notice changed on replay")
     assert(replay.plugins[0].guard.metrics() == before, "failed admission counted as a provider call")
-    // Check the actual dispatch order on every retained hook, including calls that
-    // roll back. Close each winner's account to reveal its successor.
-    for i in 0..both.len() {
+    // Every retained hook calls the winner, and once its account is closed nobody, as the next
+    // one doesn't take over.
+    for closed in [false, true] {
         for h in hooks {
             var chunk = Chunk.new(world.ctx.table, -64, 24, world.ctx.format.plains)
             _ = h.value.replace(8, 0, world.ctx.table, mut chunk)
+            assert(h.value.frozen() == closed, "a hook is frozen with its provider running, or isn't without")
         }
-        let calls = live.plugins[i].guard.stage_settle(false).calls
-        assert(calls == u64(hooks.len()), "{both[i]} ran on {calls} of {hooks.len()} hooks at position {i}")
-        live.plugins[i].guard.share_stages().close()
+        for i in 0..both.len() {
+            let calls = live.plugins[i].guard.stage_settle(false).calls
+            let want = if closed or i != 0 { 0u64 } else { u64(hooks.len()) }
+            assert(calls == want, "{both[i]} ran on {calls} of {hooks.len()} hooks, the winner closed: {closed}")
+        }
+        if not closed { live.plugins[0].guard.share_stages().close() }
     }
     assert(replay.settle_terrain() == empty, "replay ran a terrain provider")
     replay.shutdown()
@@ -1569,8 +1594,13 @@ fn live_structure_starts(world: World, dir: String, builds: Builds, wasm: String
     let Made.Starts(_, _, starts, problems, _) = worker.run(Job.Starts(0, 0, rings, false, List<(i64, List<Start>)>())) else panic("not structure starts")
     assert(starts[0].len() == 1 and starts[0][0].tag().java_equals(single[0].tag()), "batch starts differ from single-chunk starts")
     assert(starts[1].is_empty(), "partial invalid starts were published")
-    assert(problems.len() == 2 and problems[0].message.contains("duplicate structure minecraft:buried_treasure"), "missing validation warning: {problems}")
-    assert(starts[2].is_empty() and problems[1].message.contains("provider returned status -"), "provider failure was not rejected: {problems}")
+    assert(problems.len() == 1 and problems[0].message.contains("duplicate structure minecraft:buried_treasure"), "missing validation warning: {problems}")
+    // A failed call leaves the whole block of chunks without starts.
+    let failing = 64 >> BLOCK_SHIFT
+    match worker.run(Job.Starts(failing, 0, Rings { sets: [], lists: [] }, false, List<(i64, List<Start>)>())) {
+        Made.NoStarts(bx, bz) => assert(bx == failing and bz == 0, "the wrong block has no starts: {bx}, {bz}"),
+        _ => panic("structure starts were made whose provider failed"),
+    }
     let Made.Biomes(_, _, biomes, biome_problems) = worker.run(Job.Biomes(0, 0, [])) else panic("not biomes")
     assert(biome_problems.is_empty() and biomes[0][0] == 1, "the biome hook did not replace the first section: biome {biomes[0][0]}, problems {biome_problems}")
     let plain_setup = world.setup.copy()
@@ -1602,8 +1632,7 @@ fn live_structure_starts(world: World, dir: String, builds: Builds, wasm: String
     replay.shutdown()
     assert(rec.warnings.any(|w| w.contains("duplicate structure minecraft:buried_treasure")), "recording omitted structure-start warning")
     assert(back.warnings.any(|w| w.contains("duplicate structure minecraft:buried_treasure")), "replay omitted structure-start warning")
-    assert(rec.warnings.any(|w| w.contains("provider returned status -")), "recording omitted provider failure warning")
-    assert(back.warnings.any(|w| w.contains("provider returned status -")), "replay omitted provider failure warning")
+
     var regions = RegionStorage.new("{path}/0", false)
     var level = Level.new(4, 4)
     var flat = FlatWorld.empty(world.ctx.table.copy(), -64, 24, world.ctx.format.plains)
@@ -1911,11 +1940,9 @@ fn exercise_faults(dir: String, builds: Builds) {
     let type_id = world.type_id
     let seed = world.setup.seed
     let one: List<String> = [String("ridge")]
-    let nobody = List<String>()
-    let origin: List<ChunkPos> = [ChunkPos { x: 0, z: 0 }]
 
-    // A fault rolls its chunk back to the generator's own terrain, recorded as such, and the
-    // replay counts it without disabling the provider.
+    // A fault leaves its chunk unmade, recorded as such, and the replay counts it without
+    // disabling the provider.
     var f = open_host(world, dir, builds, "one", "faulted", one, 40, false)
     let hf = f.terrain_hook(1, 3, type_id, seed, -64, 384)
     let live_start = f.plugins[0].guard.metrics().busy_ns
@@ -1928,52 +1955,42 @@ fn exercise_faults(dir: String, builds: Builds) {
     let fault_ids = fp.replay_terrain(1, 3, type_id, seed, -64, 384)
     let replay_start = fp.plugins[0].guard.metrics().busy_ns
     let fault_back = replay_log(world, faulted.log, mut fp, fault_ids, row(0))
-    matches(faulted, fault_back, row(0), "a fault rolled back")
+    matches(faulted, fault_back, row(0), "a chunk unmade")
     assert(fp.plugins[0].guard.metrics().busy_ns - replay_start == elapsed, "the replay rounded the workers' time")
-    assert(fault_back.terrain.contains("0 0 vanilla") and fault_back.terrain.contains("1 0 ridge"), "the rolled-back chunk was recorded as the provider's: {fault_back.terrain}")
+    assert(fault_back.terrain.contains("8 0 ridge") and not fault_back.terrain.any(|line| line.starts_with("0 0 ") or line.ends_with(" vanilla")), "terrain was recorded for the failed call: {fault_back.terrain}")
     assert(fp.plugins[0].enabled and fp.plugins[0].guard.faults == 1 and fp.plugins[0].guard.calls == recorded_calls, "the replay counted the fault otherwise")
     fp.shutdown()
-    // Its neighbours are the provider's, so only the provider's blocks are checked gone; the
-    // chunk is the generator's own block for block where every call faults, below.
-    let rolled = faulted.chunks.find(key(0, 0)) else panic("no faulted chunk")
-    assert(rolled.block(0, 304, 0) == 0, "the rolled-back chunk kept the provider's blocks")
+    assert(faulted.unmade == [key(0, 0)], "unmade: {faulted.unmade}")
     var said = false
     for line in faulted.seen.ticked {
         if line.contains("fault ridge") and line.ends_with(" 1 false") { said = true }
     }
     assert(said, "the fault wasn't said: {faulted.seen.ticked}")
 
-    // Every call faulting, each is rolled back and counted, recorded and replayed alike, and the
-    // chunk is the generator's own. With a fault limit of 0, only the first few get crash reports.
-    var n = open_host(world, dir, builds, "none", "plain", nobody, 40, false)
-    let plain = record_waves(world, mut n, none, "{dir}/plain", 3, [origin.copy()], false, false)
-    n.shutdown()
+    // Every call faulting, each is counted, recorded and replayed alike, and none of the chunks is
+    // made. With a fault limit of 0, only the first few get crash reports.
+    var asks = List<ChunkPos>()
+    for i in 0..12 { asks.push(ChunkPos { x: i * 8, z: 0 }) }
     plugins("{dir}/panics", [("ridge", panicking_source())])
     for limit in [40, 0] {
         let reports = reports_in("{dir}/panics/reports")
         var a = open_host(world, dir, builds, "panics", "all-faulted-{limit}", one, limit, false)
         let ha = a.terrain_hook(0, 3, type_id, seed, -64, 384)
-        let all_faulted = record_waves(world, mut a, ha, "{dir}/all-faulted-{limit}", 3, [origin.copy()], false, false)
+        let all_faulted = record_waves(world, mut a, ha, "{dir}/all-faulted-{limit}", 3, [asks.copy()], false, false)
         let all_calls = a.plugins[0].guard.calls
         let all_faults = a.plugins[0].guard.faults
         assert(a.plugins[0].enabled, "{all_faults} faults disabled the provider")
         a.shutdown()
         let written = reports_in("{dir}/panics/reports") - reports
         let want = if limit == 0 { FAULTS_LOGGED } else { usize.wrap(all_faults) }
-        assert(all_faults > u64(FAULTS_LOGGED) and written == want, "a fault limit of {limit}: {written} crash reports of {all_faults} faults")
+        assert(all_faults == u64(asks.len()) and written == want, "a fault limit of {limit}: {written} crash reports of {all_faults} faults")
         var ap = open_host(world, dir, builds, "panics", "all-faulted-replay-{limit}", one, limit, true)
         let all_ids = ap.replay_terrain(0, 3, type_id, seed, -64, 384)
-        let all_back = replay_log(world, all_faulted.log, mut ap, all_ids, origin.copy())
-        matches(all_faulted, all_back, origin.copy(), "every call faulted")
+        let all_back = replay_log(world, all_faulted.log, mut ap, all_ids, asks)
+        matches(all_faulted, all_back, asks, "every call faulted")
         assert(ap.plugins[0].enabled and ap.plugins[0].guard.faults == all_faults and ap.plugins[0].guard.calls == all_calls, "the replay counted the faults otherwise")
         ap.shutdown()
-        assert(all_faults == u64(all_back.terrain.len()), "{all_faults} faults of {all_back.terrain.len()} terrain calls")
-        for line in all_back.terrain {
-            assert(line.ends_with(" vanilla"), "a faulted call's terrain was recorded as the provider's: {line}")
-        }
-        let all_rolled = all_faulted.chunks.find(key(0, 0)) else panic("no chunk every call faulted around")
-        let generated = plain.chunks.find(key(0, 0)) else panic("no plain chunk")
-        same(all_rolled, generated, String("a chunk every call faulted around against the generator's own"))
+        assert(all_faulted.unmade.len() == asks.len() and all_back.terrain.is_empty(), "made or recorded without the provider: {all_faulted.unmade.len()}, {all_back.terrain}")
     }
 }
 
@@ -1984,27 +2001,30 @@ fn exercise_mixed(dir: String, builds: Builds) {
     let one: List<String> = [String("ridge")]
     let both: List<String> = [String("ridge"), String("valley")]
 
-    // A fault that disables the first provider promotes the next for the next wave, at the same
-    // tick replaying as recording.
+    // A fault that disables the first provider, at the same tick replaying as recording, leaves
+    // the next wave unmade. The next provider doesn't take over.
     var m = open_host(world, dir, builds, "two", "mixed", both, 1, false)
     let hm = m.terrain_hook(1, 3, type_id, seed, -64, 384)
     let mixed = record_waves(world, mut m, hm, "{dir}/mixed", 3, [row(0), row(16)], true, false)
-    assert(not m.plugins[0].enabled and m.plugins[1].enabled, "the fault didn't promote the next provider")
+    assert(not m.plugins[0].enabled and m.plugins[1].enabled, "the fault didn't disable the first provider alone")
     m.shutdown()
     var asks = row(0)
     for p in row(16) { asks.push(p) }
     for p in asks {
+        if p.z == 16 or p.x == 0 {
+            assert(mixed.unmade.contains(p.pack()), "{p.x}, {p.z} was made without its provider")
+            continue
+        }
         let c = mixed.chunks.find(key(p.x, p.z)) else panic("no mixed chunk")
-        let marker = if p.z == 16 { 3u32 } else if p.x == 0 { 0u32 } else { 2u32 }
-        assert(c.block(0, 304, 0) == marker, "unexpected marker at {p.x}, {p.z}")
+        assert(c.block(0, 304, 0) == 2, "unexpected marker at {p.x}, {p.z}")
     }
     var mp = open_host(world, dir, builds, "two", "mixed-replay", both, 1, true)
     let mixed_ids = mp.replay_terrain(1, 3, type_id, seed, -64, 384)
     assert(mixed_ids == some(both.copy()), "the replay selected other providers")
     let mixed_back = replay_log(world, mixed.log, mut mp, mixed_ids, asks)
-    matches(mixed, mixed_back, asks, "a provider promoted")
-    assert(mixed_back.terrain.contains("0 0 vanilla") and mixed_back.terrain.contains("8 0 ridge") and mixed_back.terrain.contains("0 16 valley"), "the promotion wasn't recorded: {mixed_back.terrain}")
-    assert(not mp.plugins[0].enabled and mp.plugins[1].enabled, "the replay didn't promote the next provider")
+    matches(mixed, mixed_back, asks, "a provider disabled")
+    assert(mixed_back.terrain.contains("8 0 ridge") and mixed_back.terrain.all(|line| line.ends_with(" ridge")), "terrain was recorded without its provider: {mixed_back.terrain}")
+    assert(not mp.plugins[0].enabled and mp.plugins[1].enabled, "the replay didn't disable the first provider alone")
     mp.shutdown()
     var disabled = false
     for line in mixed.seen.ticked {
@@ -3282,14 +3302,14 @@ fn legacy_init_fault(world: World, dir: String, builds: Builds) {
     var chunk = Chunk.new(table, -64, 24, 0)
     for count in 1usize..3 {
         worker_cache.begin()
-        let TerrainResult.Vanilla = hook.value.dispatch(0, 0, table, mut chunk, none, none) else panic("failed init did not fall back")
+        let TerrainResult.Unavailable = hook.value.dispatch(0, 0, table, mut chunk, none, none) else panic("made terrain whose provider's init failed")
         worker_cache.end(false)
         host.collect_terrain()
         let faults = host.take_notices().filter(|notice| match notice { Notice.Faulted(_) => true, _ => false })
         assert(faults.len() == 1, "expected one init fault: {faults}")
         let Notice.Faulted(f) = faults[0] else panic("expected a fault")
         assert(f.handler == "worldgen.init" and f.count == count and f.disabled == (count == 2), "wrong init fault: {f}")
-        assert(hook.value.active() == (count == 1))
+        assert(hook.value.active() and hook.value.frozen() == (count == 2))
     }
     host.shutdown()
 }
@@ -3515,8 +3535,8 @@ fn unlive_replay(world: World, dir: String, builds: Builds, wasm: String) {
 
 // The spinning WASM provider at `row(0)` of world 2 on three chunk workers, where the epoch
 // deadline stops each of the three stages, recorded, then replayed: the replay calls no provider,
-// so stops nothing, and makes the same chunks, with the same faults and notices at the same
-// ticks (CAL-1696).
+// so stops nothing, and leaves the same chunks unmade, with the same faults and notices at the
+// same ticks (CAL-1696).
 fn deadline_replay(world: World, dir: String, builds: Builds, wasm: String) {
     var live = wasm_host(world, "{dir}/record", builds, wasm, "ridge_spin", false, true)
     let hook = live.terrain_hook(2, 3, world.type_id, world.setup.seed, -64, 384)!
@@ -3538,11 +3558,7 @@ fn deadline_replay(world: World, dir: String, builds: Builds, wasm: String) {
     assert(replay.plugins[0].guard.faults == faults and replay.plugins[0].enabled, "the replay's faults differ: {replay.plugins[0].guard.faults}")
     assert(replay.settle_terrain(skip_empty: true).is_empty(), "the replay called its provider")
     replay.shutdown()
-    for p in row(0) {
-        assert(back.terrain.contains("{p.x} {p.z} vanilla"), "a stopped stage's chunk {p.x} wasn't the generator's own: {back.terrain}")
-        let chunk = back.chunks.find(key(p.x, p.z)) else panic("no chunk {p.x} replayed")
-        assert(chunk.block(0, 304, 0) == 0, "a stopped stage kept its writes at {p.x}")
-    }
+    assert(back.unmade.len() == 3 and back.chunks.is_empty(), "a stopped stage's chunk was made")
 }
 
 /// A WASM terrain provider's stages the epoch deadline stopped, recorded and replayed
