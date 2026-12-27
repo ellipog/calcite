@@ -23,7 +23,7 @@ export function PropertiesGenerator({ d, download }: { d: Pick<ToolsDict, 'save'
 	const toast = useToast();
 	const [s, setS] = useState<Setup>(DEFAULTS);
 	const set = useCallback((f: (s: Setup) => Setup) => setS(f), []);
-	const { icon, picker } = useIcon();
+	const { icon, hand, picker } = useIcon();
 	useLinked(setS);
 	const made = useMemo(() => files(s, null, icon?.png ?? null), [s, icon]);
 	const link = `#setup=${encode(s)}`;
@@ -37,6 +37,12 @@ export function PropertiesGenerator({ d, download }: { d: Pick<ToolsDict, 'save'
 		}
 	};
 
+	// Takes the icon along, and leaves the settings in this page's address for the way back.
+	const leave = () => {
+		hand();
+		history.replaceState(null, '', link);
+	};
+
 	return (
 		<div className="grid grid-cols-1 gap-8 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] lg:gap-16">
 			<div className="grid min-w-0 content-start gap-6">
@@ -45,7 +51,7 @@ export function PropertiesGenerator({ d, download }: { d: Pick<ToolsDict, 'save'
 					<Presets preset={presetOf(s)} onPick={(p) => setS((x) => applyPreset(x, p))} />
 				</div>
 				<div className="grid min-w-0 gap-2">
-					<AccessFields s={s} set={set} />
+					<AccessFields s={s} set={set} heading="h2" />
 					<Group title={sd.groups.game}>
 						<GameFields s={s} set={set} />
 					</Group>
@@ -80,7 +86,7 @@ export function PropertiesGenerator({ d, download }: { d: Pick<ToolsDict, 'save'
 					<button type="button" className="link" onClick={share}>
 						{sd.preview.copyLink}
 					</button>
-					<Link href={download + link} prefetch={false} className="link">
+					<Link href={download + link} prefetch={false} className="link" onClick={leave}>
 						{d.withCalcite}
 					</Link>
 				</div>

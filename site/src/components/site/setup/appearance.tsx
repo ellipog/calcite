@@ -60,7 +60,11 @@ export function MotdFields({ motd, onChange, open }: { motd: Motd; onChange: (mo
 	);
 }
 
-/** The icon, made from the image picked, and what `IconPicker` needs to pick it. */
+// The image handed from one page to the next beside a link to a setup, which has no room for it.
+let handed: { image: Blob; fit: Fit } | null = null;
+
+/** The icon, made from the image picked, and what `IconPicker` needs to pick it. `hand` keeps the
+ *  image for the next page that opens with a setup in its address. */
 export function useIcon() {
 	const toast = useToast();
 	const { dict } = useLocale();
@@ -68,6 +72,20 @@ export function useIcon() {
 	const [icon, setIcon] = useState<{ png: Uint8Array<ArrayBuffer>; url: string } | null>(null);
 	const [image, setImage] = useState<Blob | null>(null);
 	const [fit, setFit] = useState<Fit>('fill');
+	useEffect(() => {
+		let live = true;
+		queueMicrotask(() => {
+			if (!live || !handed || !location.hash.startsWith('#setup=')) return;
+			setImage(handed.image);
+			setFit(handed.fit);
+		});
+		return () => {
+			live = false;
+		};
+	}, []);
+	const hand = () => {
+		handed = image && { image, fit };
+	};
 	useEffect(() => {
 		if (!image) return;
 		let live = true;
@@ -94,5 +112,5 @@ export function useIcon() {
 			setIcon(null);
 		}
 	};
-	return { icon, picker: { icon: icon?.url ?? null, fit, onFit: setFit, onImage, onError: toast } };
+	return { icon, hand, picker: { icon: icon?.url ?? null, fit, onFit: setFit, onImage, onError: toast } };
 }

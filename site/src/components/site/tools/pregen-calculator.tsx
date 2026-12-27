@@ -24,7 +24,9 @@ export function PregenCalculator({ d, speeds, disk }: { d: ToolsDict['pregen']; 
 	const [own, setOwn] = useState('');
 
 	const sides = area === 'border' ? 2 : 1;
-	const radius = Math.min(MAX_RADIUS, Math.max(MIN_RADIUS, Math.ceil((Number(blocks) || 0) / sides)));
+	const half = Math.min(MAX_RADIUS, Math.max(MIN_RADIUS, Math.ceil((Number(blocks) || 0) / sides)));
+	// Players reach every chunk the border cuts through, so it's counted out to whole chunks.
+	const radius = area === 'border' ? Math.ceil(half / 16) * 16 : half;
 	const chunks = squareChunks(radius);
 	const mine = Number(own);
 	const rows = [
@@ -35,7 +37,7 @@ export function PregenCalculator({ d, speeds, disk }: { d: ToolsDict['pregen']; 
 	const pick = (to: string) => {
 		if (to === area) return;
 		setArea(to as typeof area);
-		setBlocks(String(to === 'border' ? radius * 2 : radius));
+		setBlocks(String(to === 'border' ? half * 2 : half));
 	};
 	const commands = (name: string) => `${name} center 0 0\n${name} shape square\n${name} radius ${radius}\n${name} start`;
 

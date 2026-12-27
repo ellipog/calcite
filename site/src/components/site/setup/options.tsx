@@ -72,12 +72,12 @@ export function Presets({ preset, onPick }: { preset: string | null; onPick: (p:
 	);
 }
 
-export function AccessFields({ s, set }: Fields) {
+export function AccessFields({ s, set, heading: Heading = 'h3' }: Fields & { heading?: 'h2' | 'h3' }) {
 	const sd = useLocale().dict.setup;
 	const put = putter(set);
 	return (
 		<div className="grid gap-4 rule-b pb-5">
-			<h3 className="text-xl font-bold">{sd.groups.access}</h3>
+			<Heading className="text-xl font-bold">{sd.groups.access}</Heading>
 			<Switch checked={s.whitelist} onChange={(e) => put('whitelist', e.target.checked)}>
 				{sd.access.whitelist}
 			</Switch>

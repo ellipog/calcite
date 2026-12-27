@@ -232,6 +232,19 @@ export function runs(line: string): Run[] {
 	return out;
 }
 
+/** The MOTD's two lines as runs. The game carries the first line's last style over to the second. */
+export function motdRuns(motd: Setup['motd']): [Run[], Run[]] {
+	const out: [Run[], Run[]] = [[], []];
+	let line = 0;
+	for (const r of runs(motd.join('\n'))) {
+		r.text.split('\n').forEach((text, i) => {
+			if (i > 0) line = 1;
+			if (text) out[line].push({ ...r, text });
+		});
+	}
+	return out;
+}
+
 /** The MOTD as it reads, without codes, to count what fits. */
 export const plainMotd = (line: string) => line.replace(/[&§][0-9a-fk-or]/gi, '');
 

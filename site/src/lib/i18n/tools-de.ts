@@ -30,7 +30,7 @@ export const TOOLS_DE: ToolsDict = {
 		time: 'Dauer',
 		timeNote: 'Die Geschwindigkeiten wurden in der Oberwelt auf einem {cpu} mit {os} gemessen. Andere Prozessoren, Laufwerke und Spieler auf dem Server ändern sie.',
 		disk: 'Speicherplatz',
-		diskNote: 'Gemessen an neuen Welten von Calcite {version}. Er wächst, wenn Spieler bauen und erkunden.',
+		diskNote: 'Gemessen an neuen Welten von Calcite {version}. Der Bedarf wächst, wenn Spieler bauen und erkunden.',
 		overworld: 'Oberwelt',
 		nether: 'Nether',
 		end: 'Ende',

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DATA } from '../data';
 import { diskBytes, diskSize, duration, squareChunks } from '../pregen';
-import { applyPreset, DEFAULTS, files, motdLine, PRESETS, serverProperties, type Setup } from './settings';
+import { applyPreset, DEFAULTS, files, motdLine, motdRuns, PRESETS, serverProperties, type Setup } from './settings';
 
 // The keys Minecraft 26.4 reads from server.properties that the setup writes.
 const VANILLA = [
@@ -27,6 +27,14 @@ test('the MOTD\'s line is the one server.properties gets', () => {
 	assert.equal(motdLine(motd), 'motd=\\u00A7a\\u00C6rlig & \\\\o/\\n\\u00A7lsecond');
 	assert.ok(serverProperties({ ...DEFAULTS, motd }).split('\n').includes(motdLine(motd)));
 	assert.equal(motdLine(DEFAULTS.motd), 'motd=A Minecraft Server');
+});
+
+test('the MOTD\'s second line starts in the style the first ends in', () => {
+	const green = { text: 'World', colour: '#55FF55' };
+	assert.deepEqual(motdRuns(['&aHello', 'World']), [[{ ...green, text: 'Hello' }], [green]]);
+	assert.deepEqual(motdRuns(['Hello&a', 'World']), [[{ text: 'Hello' }], [green]]);
+	assert.deepEqual(motdRuns(['&aHello', '&rWorld']), [[{ ...green, text: 'Hello' }], [{ text: 'World' }]]);
+	assert.deepEqual(motdRuns(['', '']), [[], []]);
 });
 
 test('a pregenerated area\'s chunks, time and disk space', () => {
