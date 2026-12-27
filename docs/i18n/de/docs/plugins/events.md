@@ -361,7 +361,7 @@ Zu diesem Zeitpunkt sind Gegenstände mit dem Fluch des Verschwindens bereits ve
 | `"item_pickup_committed"` | Nein | `player`, `record` |
 | `"world_restore_result"` | Nein | `request`, `world`, `record` |
 | `"item_consumed"` | Ja | `player`, `item`*, `hand`?, `replacement`*? |
-| `"inventory_click"` | Ja | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `menu`?, `accepts`?, `gives`?, `most`? |
+| `"inventory_click"` | Ja | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `menu`?, `accepts`?, `gives`?, `most`?, `clicked`? |
 | `"recipe_book_place"` | Ja | `player`, `inventory`, `recipe`, `all` |
 | `"virtual_menu"` | Nein | `uuid`, `view`, `key`, `phase`, `size`, `player`?, `slot`?, `button`?, `action`?, `carried`?, `inventory`? |
 | `"container_open"` | Ja | `player`, `pos`?, `inventory`, `info`?, `title`*? |

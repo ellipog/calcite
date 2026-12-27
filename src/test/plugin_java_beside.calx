@@ -1,0 +1,96 @@
+module test.plugin_java_beside
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_menus.{Hands, PICKUP, QUICK_MOVE}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+// What a plugin of one `.calcite` sees of a window that a plugin of another opened, and of what that one did with a
+// click before it, as recorded on Paper 26.4.1 with a listener beside AxTrade (round 92): the item as the first left
+// it, the action as the click began, and null for an empty slot. And how a player's own window closes as they go to
+// another world or leave.
+const OWNER: str = #"
+field Inventory box
+enable
+  box = Bukkit.createInventory(null, 27, "Box")
+  box.setItem(0, new ItemStack(Material.RED_CONCRETE))
+command opens
+  Player p = sender as Player
+  p.openInventory(box)
+on InventoryClickEvent
+  e.setCancelled(true)
+  if e.getClickedInventory().equals(box)
+    box.setItem(0, new ItemStack(Material.LIME_CONCRETE, 5))
+  else
+    e.getWhoClicked().getInventory().setItem(e.getSlot(), null)
+  end
+"#
+
+const WATCHER: str = #"
+on InventoryClickEvent MONITOR
+  log "saw", e.isCancelled(), e.getAction(), e.getCurrentItem(), e.getView().getItem(5), e.getInventory().getClass().getSimpleName()
+on InventoryCloseEvent
+  log "closed", e.getReason(), e.getInventory().getClass().getSimpleName(), e.getViewers().size()
+on PlayerChangedWorldEvent
+  log "crossed"
+on PlayerQuitEvent
+  log "left"
+"#
+
+// What the watcher has said since the last time.
+fn watched(s: mut Server) -> List<String> {
+    s.rig.tick_n(2)
+    s.listen()
+    assert(s.faults.is_empty(), "faults: {s.faults}, the log: {s.log}")
+    let said = s.log.filter(|l| l.starts_with("[watcher]")).map(|l| l.trim_prefix("[watcher] ").trim_prefix("[Watcher] ").copy())
+    s.log.clear()
+    return said
+}
+
+fn same(got: List<String>, want: List<str>, what: str) {
+    assert(got == want.map(|w| String(w)), "{what}: {got}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    for (name, lines) in [("Owner", OWNER), ("Watcher", WATCHER)] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar, plugin_jar(name, lines))!
+        _ = convert(calx, [jar], join(plugins, "{name.to_lower_root()}.calcite"))
+    }
+    var s = Server.start(dir.copy(), plugins: 2)
+    let ann = s.join("Ann")
+    s.rig.accept_pending(ann)
+    s.rig.console("gamemode survival Ann")
+    s.rig.console("give Ann stone 3")
+    var hands = Hands { at: ann }
+    hands.run(mut s, "opens")
+    _ = watched(mut s)
+    hands.click(mut s, 0, 0, PICKUP)
+    same(watched(mut s), ["saw true PICKUP_ALL ItemStack\{LIME_CONCRETE x 5\} null CraftInventoryCustom"], "a click in the box")
+    // The first place of the hotbar, after the box and the rest of what they carry.
+    hands.click(mut s, 54, 0, QUICK_MOVE)
+    same(watched(mut s), ["saw true MOVE_TO_OTHER_INVENTORY null null CraftInventoryCustom"], "a shift-click in their own")
+
+    // With the box open, and then with nothing open.
+    s.rig.console("execute in minecraft:the_nether run tp Ann 4.5 120 4.5")
+    s.rig.accept_pending(ann)
+    same(watched(mut s), ["closed UNLOADED CraftInventoryCustom 1", "crossed"], "to another world with a box open")
+    s.rig.console("execute in minecraft:overworld run tp Ann 0.5 -60 0.5")
+    s.rig.accept_pending(ann)
+    same(watched(mut s), ["closed UNLOADED CraftInventoryCrafting 1", "crossed"], "and back with none")
+    s.rig.console("kick Ann")
+    same(watched(mut s), ["left", "closed UNLOADED CraftInventoryCrafting 1"], "leaving")
+    s.stop()
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -336,6 +336,7 @@ Un jugador hizo clic en un contenedor abierto o en su inventario, incluidos los 
 | `accepts` | `bool` | no | Si la ranura acepta lo que el clic pondría en ella: lo que hay en el cursor o, en un intercambio, en la otra ranura. Se omite fuera de la ventana. Opcional. |
 | `gives` | `bool` | no | Si el jugador puede tomar lo que hay en la ranura. Opcional. |
 | `most` | `i32` | no | Cuántos de lo que el clic pondría ahí caben en la ranura. Opcional. |
+| `clicked` | `item` | no | Lo que había en la ranura al hacer clic, omitido si estaba vacía. Un manejador anterior puede haber puesto otra cosa desde entonces. Añadido en Calcite 1.37. Opcional. |
 
 ## container_open
 

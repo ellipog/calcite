@@ -336,6 +336,7 @@ En spelare klickade i en öppen behållare eller sitt inventarium, även i en vi
 | `accepts` | `bool` | nej | Om platsen tar emot det som klicket skulle lägga där: det på muspekaren eller, vid ett byte, det i den andra platsen. Utelämnas utanför fönstret. Valfritt. |
 | `gives` | `bool` | nej | Om spelaren får ta det som ligger i platsen. Valfritt. |
 | `most` | `i32` | nej | Hur många av det som klicket skulle lägga där platsen rymmer. Valfritt. |
+| `clicked` | `item` | nej | Det som låg i platsen vid klicket, utelämnat om den var tom. En hanterare som kördes tidigare kan ha lagt något annat där sedan dess. Tillagt i Calcite 1.37. Valfritt. |
 
 ## container_open
 

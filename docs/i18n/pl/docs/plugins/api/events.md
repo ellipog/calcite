@@ -336,6 +336,7 @@ Gracz kliknął w otwartym pojemniku lub we własnym ekwipunku. Dotyczy to takż
 | `accepts` | `bool` | nie | Czy slot przyjmie to, co umieściłoby w nim kliknięcie: przedmiot na kursorze lub, przy zamianie, w drugim slocie. Pole pomijane poza oknem. Opcjonalne. |
 | `gives` | `bool` | nie | Czy gracz może zabrać zawartość slotu. Opcjonalne. |
 | `most` | `i32` | nie | Ile sztuk tego, co umieściłoby kliknięcie, mieści slot. Opcjonalne. |
+| `clicked` | `item` | nie | Zawartość slotu w chwili kliknięcia. Pole pomijane, gdy slot był pusty. Wcześniejsza funkcja obsługi mogła od tego czasu włożyć tam coś innego. Dodano w Calcite 1.37. Opcjonalne. |
 
 ## container_open
 
