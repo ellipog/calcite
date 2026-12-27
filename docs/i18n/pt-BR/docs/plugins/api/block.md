@@ -274,7 +274,7 @@ Resultado: `u32`. O ID de execução do estado do bloco.
 
 ## blocks_transform
 
-Espelha uma caixa de estados de bloco e depois a gira. As posições e os estados seguem a colocação de estruturas do vanilla. Os blocos de um plugin giram como dizem suas definições, ou ficam como estão. Nenhum bloco é lido nem gravado. O buffer não contém dados de entidades de bloco nem entidades. Retorna `wrong_phase` sem o registro ativo da região e `bad_argument` para uma caixa, um tamanho de buffer, um ID de estado, um espelhamento ou uma rotação inválidos.
+Espelha uma caixa de estados de bloco e depois a gira. As posições e os estados seguem as regras de posicionamento de estruturas do vanilla, que não tem nada de cabeça para baixo. Virado, um estado troca cima e baixo, chão e teto, e para cima e para baixo quando o bloco tem os dois, e os outros ficam como estão. Os blocos de um plugin giram como dizem suas definições, ou ficam como estão. Nenhum bloco é lido ou gravado. O buffer não contém dados de entidades de bloco nem entidades. Retorna `wrong_phase` se o registro ativo da região não estiver disponível e `bad_argument` se a caixa, o tamanho do buffer, um ID de estado, o espelhamento ou a rotação forem inválidos.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -291,7 +291,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 | `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | O espelhamento aplicado primeiro. |
 | `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | A rotação após o espelhamento. |
 
-Resultado: `bytes`. O mesmo formato para `blocks_write`, a partir do novo canto com as menores coordenadas. Um quarto de volta troca os comprimentos em X e Z. Y não muda.
+Resultado: `bytes`. O mesmo formato para `blocks_write`, a partir do novo canto com as menores coordenadas. Um quarto de volta troca os comprimentos em X e Z. O comprimento em Y não muda.
 
 ## break_blocks_as_player
 
@@ -360,7 +360,7 @@ O bioma, a luz, os sinais de redstone e o clima de um bloco, e se um estado pode
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 582 | 1.31 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 582 | 1.35 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -380,7 +380,7 @@ Faz algo com um bloco como o jogo faz, quando termina o passo que fez a chamada,
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 583 | 1.31 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+| 583 | 1.35 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -400,7 +400,7 @@ O que um bloco soltaria se fosse quebrado, sem quebrá-lo. O que depende do acas
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 584 | 1.31 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 584 | 1.35 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +421,7 @@ O contorno de um estado de bloco, como o vê um jogador que olha para ele. `bloc
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 590 | 1.31 | server | nenhuma | `core` | independente da versão do protocolo |
+| 590 | 1.35 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -441,7 +441,7 @@ Faz o que definir com `flags` o bloco que já está ali faria, sem defini-lo, qu
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 623 | 1.31 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+| 623 | 1.35 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

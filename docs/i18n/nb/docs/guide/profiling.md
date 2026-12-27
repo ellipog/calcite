@@ -1,9 +1,11 @@
 ---
-title: Profilering
-description: Innebygd profiler i serveren, /tps, /mspt, /health, profilering av avspillinger, calcitemc.com/profile og perf på Linux.
+title: Profilering av lag på serveren
+description: Se hva som får en Minecraft-server til å lagge, med den innebygde profileren i Calcite. Hva /tps, /mspt, /health og /profile viser, rapporten i nettleseren og perf på Linux.
 ---
 
-# Profilering
+# Profilering av lag på serveren
+
+Vil du finne og fikse lag steg for steg, begynner du med [Slik fikser du lag på serveren](lag.md). Denne siden har alle kommandoene og forklarer hva en rapport inneholder.
 
 Calcite har en innebygd profiler, en opptaker for lag spikes som alltid står på, kommandoer som viser ytelsen live, og en nettvisning på [calcitemc.com/profile](https://calcitemc.com/nb/profile). Den virker på Linux, Windows og macOS uten ekstra rettigheter eller tilgang til et skall.
 

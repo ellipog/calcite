@@ -28,23 +28,48 @@
 ///   it. `publisher` and `staged_at` are the upload's as the admin saw them, given together: another
 ///   account can withdraw or send the same bytes meanwhile, and then nothing is decided and it's
 ///   refused with `changed` (409).
-/// - `POST /api/v1/admin/ids/<id>/force-handover`: `{"to": ACCOUNT, "reason": "account_lost" |
-///   "account_compromised" | "bad_faith"}`.
+/// - `POST /api/v1/admin/ids/<id>/force-handover`: `{"from": ACCOUNT, "to": ACCOUNT, "reason":
+///   "account_lost" | "account_compromised" | "bad_faith"}`, `from` being its owner as the admin saw
+///   it: it's refused with `changed` (409) when that's another account now. It answers `{"changed":
+///   true, "from", "to"}`, each an `ACCOUNT` with its `login` and `verified`.
+/// - `GET /api/v1/admin/uploads/<sha256>`: `{"upload": DETAILS}`.
+/// - `GET /api/v1/admin/ids/<id>`: `{"id", "owner", "releases": [RELEASE, ...], "more"}`, its uploads,
+///   newest first, whatever became of them. `owner` is an `ACCOUNT` with its `login` and `verified`,
+///   or null before the first approval. `RELEASE` is `REVIEW` with `publisher`, `staged_at`,
+///   `decided_at`, `official`, `published_at`, `revoked_at`, `revoked_reason`, `taken_down` and
+///   `by_creator`, as `DETAILS` has them.
+/// - `GET /api/v1/admin/creators/github/<account ID>`, or `/@<login>` as for `verified` below:
+///   `{"account": ACCOUNT, "login", "verified", "plugins": [{"id", "owned", "published",
+///   "pending"}, ...], "more"}`, the plugins they own or have an upload in review for, with how many
+///   releases are published and how many of their uploads wait.
 /// - `POST /api/v1/admin/revoke/<sha256>`: no body, or `{"reason"}`, kept with the revoke. The
 ///   release is withdrawn and its bytes are kept.
 /// - `POST /api/v1/admin/takedown/<sha256>`: `{"reason"}`. The release is withdrawn as a revoke
 ///   withdraws it, or stays withdrawn when it was revoked, its bytes are removed, and the same
 ///   bytes are never kept again (CAL-2284). While the storage of its public bytes is away, their
 ///   removal is tried again until they're gone.
-/// - `PUT /api/v1/admin/featured`: `{"shelves": [SHELF, ...], "event": EVENT}`, `event` left out
-///   or null for none, as `plugin.directory_featured` reads it, refused with `bad_shelves` (400)
-///   and what's wrong. `GET /api/v1/featured` gives `{"shelves", "event"}` as set last.
+/// - `PUT /api/v1/admin/featured`: `{"shelves": [SHELF, ...], "event": EVENT, "set_at"}`, `event`
+///   left out or null for none, as `plugin.directory_featured` reads it, refused with
+///   `bad_shelves` (400), what's wrong, and as `field` the part it's wrong in, `shelves.` and a
+///   place from 0, or `event`. It replaces everything, so `set_at` is the one `GET` of the same
+///   address gave with `{"shelves", "event", "set_at"}`, null before anything was set, and it's
+///   refused with `changed` (409) when it has been set since. It answers `{"changed": true,
+///   "set_at"}`. `GET /api/v1/featured` gives anyone `{"shelves", "event"}`.
+/// - `GET /api/v1/admin/plugins?q=<text>`: `{"plugins": [FOUND, ...], "more"}`, the listed plugins
+///   and Mod Ports with every word of the text in their name, ID or creator. A `FOUND` has `id`,
+///   `name`, `summary`, `version`, `port`, `downloads` and `creator`, an `ACCOUNT` with its `login`
+///   and `name`, null when the directory has none, and `verified`.
+/// - `PUT` and `DELETE /api/v1/admin/verified/github/<account ID>`, or `/@<login>` for the account
+///   that last signed in with that login: `{"verified", "changed", "account": ACCOUNT, "login"}`.
+///   A login nobody has here is refused with `unknown_login` (404), and one that several accounts
+///   have with `shared_login` (409), since a login can be renamed and taken by somebody else.
 /// - `POST /api/v1/admin/webhooks`: `{"name", "url", "events": [TYPE, ...]}`, which answers 201
 ///   with `{"hook": HOOK, "secret"}`, the only time the secret is given, or is refused with
 ///   `bad_webhook` (400) and what's wrong. `POST .../webhooks/<id>/rotate` gives a new secret as
 ///   `{"secret"}`, `.../pause` and `.../resume` pause and resume it, `.../retry` takes
 ///   `{"event": ID}` and tries a delivery that's waiting for a Retry once more, and `DELETE
-///   .../webhooks/<id>` deletes it and its deliveries.
+///   .../webhooks/<id>` deletes it and its deliveries. `GET /api/v1/admin/webhooks` takes
+///   `?limit=<n>`, how many deliveries and events it gives.
 ///
 /// Writes to the featured shelves and the decisions with feedback take up to `LONG_BODY_MAX`
 /// bytes. A write that changes something answers `{"changed": true}`, and one that changes
@@ -217,11 +242,13 @@ import directory.blobs.{canonical_digest}
 import directory.limits.{Over}
 import directory.media.{MediaKind}
 import plugin.directory_canonical.{SAFE_INTEGER}
+import plugin.directory_featured.{ShelfProblem}
 import plugin.directory_handover.{ForcedReason, Owner, forced_reason}
 import plugin.directory_review.{Decision, Review}
 import directory.webhooks.{EventKind}
-import plugin.directory_store.{ACTIVITY_DAYS, DayCounts, FOCUS_MAX, HandoverPage, Listed, MediaRow, ReviewDetails, TakenOut, Source, route_name, source_named}
+import plugin.directory_store.{ACTIVITY_DAYS, DayCounts, FOCUS_MAX, HandoverPage, HeldPlugin, Listed, MediaRow, ReviewDetails, TakenOut, Source, route_name, source_named}
 import plugin.directory_listing.{FieldProblem, NOT_TEXT, characters, field_problem, link_problem, long_text, text_problem, unknown_field}
+import plugin.directory_members.{Creator, github_login_ok}
 import plugin.escape.{hidden}
 import plugin.manifest.{id_problem}
 import server.i18n.{Locale, directory_account_busy, directory_bad_field, directory_bad_request, directory_busy, directory_daily, directory_hourly, directory_service_busy, directory_storage, directory_too_large}
@@ -304,17 +331,25 @@ pub enum Route {
     Handovers(String)
     /// `GET /api/v1/admin/pending`, `POST /api/v1/admin/reviews/<sha256>`,
     /// `.../publish/<sha256>`, `.../revoke/<sha256>`, `.../takedown/<sha256>`,
-    /// `.../ids/<id>/force-handover`.
+    /// `.../ids/<id>/force-handover`, `GET /api/v1/admin/uploads/<sha256>`, `.../ids/<id>`,
+    /// `.../creators/<provider>/<account>` and `.../creators/github/@<login>`.
+    AdminUpload(String)
+    AdminPlugin(String)
+    AdminCreator(String, String)
+    AdminCreatorLogin(String)
     Pending
     Decide(String)
     Publish(String)
     Revoke(String)
     TakeDown(String)
     ForceHandover(String)
-    /// `GET /api/v1/featured`; `GET /api/v1/admin/decisions`, `PUT /api/v1/admin/featured`.
+    /// `GET /api/v1/featured`; `GET /api/v1/admin/decisions`, `GET` and `PUT
+    /// /api/v1/admin/featured`, `GET /api/v1/admin/plugins`.
     Featured
     Decisions
+    AdminFeatured
     SetFeatured
+    FindPlugins
     /// `GET` and `POST /api/v1/admin/webhooks`, and for the webhook with this ID `DELETE
     /// .../webhooks/<id>` and `POST .../webhooks/<id>/pause`, `.../resume`, `.../rotate`,
     /// `.../retry`.
@@ -346,6 +381,9 @@ pub enum Route {
     Verified
     Verify(String, String)
     Unverify(String, String)
+    /// The same by a GitHub login.
+    VerifyLogin(String)
+    UnverifyLogin(String)
     /// `GET` and `POST /api/v1/admin/mcp-keys`, `DELETE /api/v1/admin/mcp-keys/<id>`: the
     /// signed-in admin's MCP keys.
     AdminKeys
@@ -380,6 +418,8 @@ impl Route {
             Route.TakeDown(_) => true,
             Route.ForceHandover(_) => true,
             Route.SetFeatured => true,
+            Route.VerifyLogin(_) => true,
+            Route.UnverifyLogin(_) => true,
             Route.AddWebhook => true,
             Route.DeleteWebhook(_) => true,
             Route.PauseWebhook(_) => true,
@@ -419,6 +459,10 @@ impl Route {
     /// Whether only an admin may send it.
     pub fn admins_only(self) -> bool {
         return match self {
+            Route.AdminUpload(_) => true,
+            Route.AdminPlugin(_) => true,
+            Route.AdminCreator(_, _) => true,
+            Route.AdminCreatorLogin(_) => true,
             Route.Pending => true,
             Route.Decide(_) => true,
             Route.Publish(_) => true,
@@ -426,7 +470,11 @@ impl Route {
             Route.TakeDown(_) => true,
             Route.ForceHandover(_) => true,
             Route.Decisions => true,
+            Route.AdminFeatured => true,
             Route.SetFeatured => true,
+            Route.FindPlugins => true,
+            Route.VerifyLogin(_) => true,
+            Route.UnverifyLogin(_) => true,
             Route.Webhooks => true,
             Route.AddWebhook => true,
             Route.DeleteWebhook(_) => true,
@@ -577,7 +625,8 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
         return match p1.copy() {
             "pending" => some((Route.Pending, "GET")),
             "decisions" => some((Route.Decisions, "GET")),
-            "featured" => some((Route.SetFeatured, "PUT")),
+            "featured" => some((if method == "PUT" { Route.SetFeatured } else { Route.AdminFeatured }, "GET, PUT")),
+            "plugins" => some((Route.FindPlugins, "GET")),
             "webhooks" => some((if method == "POST" { Route.AddWebhook } else { Route.Webhooks }, "GET, POST")),
             "media" => some((Route.PendingMedia, "GET")),
             "verified" => some((Route.Verified, "GET")),
@@ -588,10 +637,23 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
     if n == 3 and p1 == "mcp-keys" and parts[2].len() == 43 {
         return some((Route.RevokeAdminKey(parts[2].copy()), "DELETE"))
     }
-    if n == 4 and p1 == "verified" {
+    if n == 4 and (p1 == "verified" or p1 == "creators") and parts[2] == "github" and parts[3].starts_with("@") {
+        let login = parts[3][1..].copy()
+        if not github_login_ok(login.copy()) {
+            return none
+        }
+        if p1 == "creators" {
+            return some((Route.AdminCreatorLogin(login), "GET"))
+        }
+        return some((if method == "DELETE" { Route.UnverifyLogin(login) } else { Route.VerifyLogin(login) }, "PUT, DELETE"))
+    }
+    if n == 4 and (p1 == "verified" or p1 == "creators") {
         let who = Owner { provider: parts[2].copy(), account: parts[3].copy() }
         if who.problem() != none {
             return none
+        }
+        if p1 == "creators" {
+            return some((Route.AdminCreator(who.provider, who.account), "GET"))
         }
         return some((if method == "DELETE" { Route.Unverify(who.provider, who.account) } else { Route.Verify(who.provider, who.account) }, "PUT, DELETE"))
     }
@@ -611,6 +673,7 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
     if n == 3 and canonical_digest(parts[2].copy()) {
         let digest = parts[2].copy()
         return match p1.copy() {
+            "uploads" => some((Route.AdminUpload(digest), "GET")),
             "reviews" => some((Route.Decide(digest), "POST")),
             "publish" => some((Route.Publish(digest), "POST")),
             "revoke" => some((Route.Revoke(digest), "POST")),
@@ -621,6 +684,9 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
     }
     if n == 4 and p1 == "media" and parts[3] == "takedown" and canonical_digest(parts[2].copy()) {
         return some((Route.Takedown(parts[2].copy()), "POST"))
+    }
+    if n == 3 and p1 == "ids" and id_problem(parts[2].copy()) == none {
+        return some((Route.AdminPlugin(parts[2].copy()), "GET"))
     }
     if n == 4 and p1 == "ids" and parts[3] == "force-handover" and id_problem(parts[2].copy()) == none {
         return some((Route.ForceHandover(parts[2].copy()), "POST"))
@@ -755,6 +821,45 @@ pub fn field_refusal(problem: FieldProblem, loc: Locale) -> Response {
     }
     body.insert(String("reason"), Json.Str(problem.why.copy()))
     return answer(400, Json.Object(body))
+}
+
+/// The answer to what's featured being refused, for `problem`.
+pub fn featured_refusal(problem: ShelfProblem, loc: Locale) -> Response {
+    if problem == ShelfProblem.Changed {
+        return refusal(409, "changed", problem.describe(loc))
+    }
+    var body = LinkedMap<String, Json>()
+    body.insert(String("error"), Json.Str(String("bad_shelves")))
+    body.insert(String("message"), Json.Str(problem.describe(loc)))
+    let place = problem.place()
+    if not place.is_empty() {
+        body.insert(String("field"), Json.Str(place))
+    }
+    return answer(400, Json.Object(body))
+}
+
+/// A listed plugin as a `FOUND`, by the creator the store has for it, who's `verified` or not.
+pub fn found_json(l: Listed, creator: Creator?, verified: bool) -> Json {
+    let Json.Object(account) = account_json(l.owner.copy()) else return Json.Null
+    var by = account.copy()
+    var login = Json.Null
+    var called = Json.Null
+    if let c = creator {
+        login = if let text = c.login { Json.Str(text.copy()) } else { Json.Null }
+        called = if let text = c.name { Json.Str(text.copy()) } else { Json.Null }
+    }
+    by.insert(String("login"), login)
+    by.insert(String("name"), called)
+    by.insert(String("verified"), Json.Bool(verified))
+    var m = LinkedMap<String, Json>()
+    m.insert(String("id"), Json.Str(l.id.copy()))
+    m.insert(String("name"), l.entry.get(String("name")) ?? Json.Null)
+    m.insert(String("summary"), l.entry.get(String("summary")) ?? Json.Null)
+    m.insert(String("version"), Json.Str(l.release.copy()))
+    m.insert(String("port"), Json.Bool(l.entry.get(String("port")) != none))
+    m.insert(String("downloads"), Json.Int(l.downloads))
+    m.insert(String("creator"), Json.Object(by))
+    return Json.Object(m)
 }
 
 /// An upload the store refused: `{"error": "refused", "message", "reasons": [TEXT, ...]}`, the
@@ -1007,11 +1112,12 @@ fn handle(text: String) -> bool {
 }
 
 /// Whom a forced hand-over's body moves the ID to, and why.
-pub fn forced_in(doc: Json) -> (Owner, ForcedReason)? {
+pub fn forced_in(doc: Json) -> (Owner, Owner, ForcedReason)? {
+    let from = owner_in(doc.copy(), "from") else return none
     let to = owner_in(doc.copy(), "to") else return none
     let Json.Str(name) = doc.get(String("reason")) ?? Json.Null else return none
     let reason = forced_reason(name) else return none
-    return some((to, reason))
+    return some((from, to, reason))
 }
 
 /// A page of a list: the key it starts after, and how many it gives at most.
@@ -1241,6 +1347,32 @@ pub fn details_json(d: ReviewDetails) -> Json {
     out.insert(String("by_creator"), Json.Bool(d.by_creator))
     said(mut out, d.submission.copy())
     return Json.Object(out)
+}
+
+/// An upload in a plugin's list, as an admin reads it: `RELEASE`.
+pub fn release_json(d: ReviewDetails) -> Json {
+    let Json.Object(m) = review_json(d.review.copy()) else return Json.Null
+    var out = m.copy()
+    out.insert(String("publisher"), account_json(d.publisher.copy()))
+    out.insert(String("staged_at"), Json.Int(d.staged_at))
+    out.insert(String("decided_at"), if let t = d.decided_at { Json.Int(t) } else { Json.Null })
+    out.insert(String("official"), Json.Bool(d.official))
+    out.insert(String("published_at"), if let t = d.published_at { Json.Int(t) } else { Json.Null })
+    out.insert(String("revoked_at"), if let t = d.revoked_at { Json.Int(t) } else { Json.Null })
+    out.insert(String("revoked_reason"), if let r = d.revoked_reason { Json.Str(r.copy()) } else { Json.Null })
+    out.insert(String("taken_down"), Json.Bool(d.taken_down))
+    out.insert(String("by_creator"), Json.Bool(d.by_creator))
+    return Json.Object(out)
+}
+
+/// A creator's plugin, as an admin reads it.
+pub fn held_json(p: HeldPlugin) -> Json {
+    var m = LinkedMap<String, Json>()
+    m.insert(String("id"), Json.Str(p.id.copy()))
+    m.insert(String("owned"), Json.Bool(p.owned))
+    m.insert(String("published"), Json.Int(p.published))
+    m.insert(String("pending"), Json.Int(p.pending))
+    return Json.Object(m)
 }
 
 /// `DETAILS` with `verified`, and `login` when there's one, added to its `key` account.

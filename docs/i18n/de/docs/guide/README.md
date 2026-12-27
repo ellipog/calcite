@@ -1,6 +1,6 @@
 ---
 title: Calcite betreiben
-description: Einrichtung, Konfiguration, Vorgenerierung, Proxys, Konsole und Profiling.
+description: Anleitungen für den Betrieb eines Minecraft-Servers mit Calcite. Einrichtung, Freunde, Umzug von Vanilla oder Paper, Docker, Pterodactyl, Lags, Plugins und Einstellungen.
 ---
 
 # Calcite betreiben
@@ -21,16 +21,18 @@ Unter Linux und macOS bleiben Spieler verbunden, wenn der Server mit einem neuen
 ## Übersicht {#pages}
 
 1. [Erste Schritte](start.md)
-2. [Mit Freunden spielen](friends.md)
-3. [Konfiguration](configuration.md)
-4. [Neustarts, Abstürze und Hosting](../hosting.md)
-5. [Docker und Hosting-Panels](docker.md)
-6. [Chunks vorgenerieren](../pregen.md)
-7. [Betrieb hinter einem Proxy](proxies.md)
-8. [Die Konsole](console.md)
-9. [Plugins installieren](installing-plugins.md)
-10. [Aufzeichnung und Wiedergabe](recording.md)
-11. [Welten und Vanilla](vanilla.md)
-12. [Karten von Welten und Generatoren](maps.md)
-13. [Profiling](profiling.md)
-14. [Dein erstes natives Calx-Plugin](../plugins/first-plugin.md)
+2. [Minecraft-Server für Freunde](friends.md)
+3. [Umzug von Vanilla oder Paper](vanilla.md)
+4. [Konfiguration](configuration.md)
+5. [Neustarts, Abstürze und Hosting](../hosting.md)
+6. [Minecraft-Server in Docker](docker.md)
+7. [Egg für Pterodactyl und Pelican](pterodactyl.md)
+8. [Server-Lags beheben](lag.md)
+9. [Server-Lags mit dem Profiler untersuchen](profiling.md)
+10. [Chunks vorgenerieren](../pregen.md)
+11. [Betrieb hinter einem Proxy](proxies.md)
+12. [Die Konsole](console.md)
+13. [Plugins installieren](installing-plugins.md)
+14. [Aufzeichnung und Wiedergabe](recording.md)
+15. [Karten von Welten und Generatoren](maps.md)
+16. [Dein erstes natives Calx-Plugin](../plugins/first-plugin.md)

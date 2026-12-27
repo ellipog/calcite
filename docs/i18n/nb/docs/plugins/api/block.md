@@ -274,7 +274,7 @@ Resultat: `u32`. Blokktilstandens ID ved kjøring.
 
 ## blocks_transform
 
-Speil en boks med blokktilstander, og roter den deretter. Posisjoner og tilstander følger strukturplasseringen i vanilla. Blokkene til en plugin roteres slik definisjonene deres sier, eller blir som de er. Ingen blokker leses eller skrives. Bufferen inneholder verken data for blokkentiteter eller entiteter. Gir `wrong_phase` uten regionens aktive register og `bad_argument` for en ugyldig boks, bufferlengde, tilstands-ID, speiling eller rotasjon.
+Speilvender et område med blokktilstander og roterer det deretter. Posisjoner og tilstander følger reglene for plassering av strukturer i vanilla, som ikke har noe opp ned. Når den snus, bytter en tilstand topp og bunn, gulv og tak, og opp og ned der blokken har begge, og andre forblir som de er. Blokkene til en plugin roteres slik definisjonene deres sier, eller blir som de er. Ingen blokker leses eller skrives. Bufferen inneholder verken data om blokkentiteter eller entiteter. Gir `wrong_phase` hvis regionens aktive register er utilgjengelig og `bad_argument` ved ugyldig område, bufferlengde, tilstands-ID, speilvending eller rotasjon.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -291,7 +291,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 | `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | Speilvendingen som utføres først. |
 | `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | Rotasjonen etter speilvendingen. |
 
-Resultat: `bytes`. Samme format for `blocks_write`, fra det nye hjørnet med lavest koordinater. En kvart omdreining bytter lengdene langs X og Z. Y er uendret.
+Resultat: `bytes`. Samme format for `blocks_write`, fra det nye hjørnet med lavest koordinater. En kvart omdreining bytter lengdene langs X og Z. Lengden i Y er uendret.
 
 ## break_blocks_as_player
 
@@ -360,7 +360,7 @@ Biomet, lyset, redstone-signalene og klimaet til en blokk, og om en tilstand kun
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 582 | 1.31 | region, server, live | ingen | `core` | versjonsuavhengig |
+| 582 | 1.35 | region, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -380,7 +380,7 @@ Gjør noe med en blokk slik spillet gjør det, når steget som gjorde kallet er 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 583 | 1.31 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+| 583 | 1.35 | region, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -400,7 +400,7 @@ Hva en blokk ville sluppet hvis den ble knust, uten å knuse den. Det som er til
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 584 | 1.31 | region, server, live | ingen | `core` | versjonsuavhengig |
+| 584 | 1.35 | region, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +421,7 @@ Omrisset av en blokktilstand, slik en spiller som ser på den, ser det. `block_f
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 590 | 1.31 | server | ingen | `core` | versjonsuavhengig |
+| 590 | 1.35 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -441,7 +441,7 @@ Gjør det som å sette blokken som står der med `flags` ville gjort, uten å se
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 623 | 1.31 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+| 623 | 1.35 | region, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

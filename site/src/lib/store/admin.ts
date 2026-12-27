@@ -2,11 +2,15 @@
 // takes, one fetch helper for every call, and the pure checks the pages run before a write.
 // Everything a publisher or the server wrote stays text: the pages never render it as HTML.
 
-import { INTL_LOCALE, LOCALE_LABELS, LOCALES } from '@/lib/i18n/config';
+import { INTL_LOCALE, type Locale } from '@/lib/i18n/config';
 import { fill, type StoreDict } from '@/lib/i18n/store-en';
+import { readListings, readPublisher, type Get } from './api';
+import { catalogueOf, type Project } from './catalogue';
+import { creatorsOf, displayName, sameAccount } from './creators';
 import type { Entry } from './directory';
-import { isDay, optionalTitle, type Shelf, type StoreEvent, type Translations } from './listing';
+import { isDay, type FeaturedTitle, type Shelf, type StoreEvent, type Translations } from './listing';
 import { httpsUrl } from './safe';
+import { normalize } from './search';
 
 export type Account = { provider: 'github'; account_id: string };
 export type Named = Account & { login?: string; verified?: boolean };
@@ -229,8 +233,26 @@ export const revoke = (token: string, sha256: string, reason?: string) =>
 export const takeDown = (token: string, sha256: string, reason: string) =>
 	api<{ changed: true }>('POST', `/admin/takedown/${encodeURIComponent(sha256)}`, token, { reason });
 
-export const featured = () => api<{ shelves: Shelf[]; event?: StoreEvent | null }>('GET', '/featured').then((r) => ({ shelves: r.shelves, event: r.event ?? null }));
-export const saveFeatured = (token: string, shelves: Shelf[], event: StoreEvent | null) => api<{ changed: true }>('PUT', '/admin/featured', token, { shelves, event });
+/** What's featured. `set_at` is when it was set last, which a save gives back: it's refused when
+ *  somebody has set it since. */
+export interface Featuring {
+	shelves: Shelf[];
+	event: StoreEvent | null;
+	set_at: number | null;
+}
+
+export const featured = () => api<Featuring>('GET', '/admin/featured');
+
+/** The title and the translations that say something. */
+const saidTitle = (t: FeaturedTitle) => Object.fromEntries(Object.entries(t).flatMap(([l, text]) => (text?.trim() ? [[l, text.trim()]] : []))) as FeaturedTitle;
+
+/** Saves what's featured, for when it was set. */
+export const saveFeatured = (token: string, { shelves, event, set_at }: Featuring) =>
+	api<{ set_at: number }>('PUT', '/admin/featured', token, {
+		shelves: shelves.map((s) => ({ ...s, title: saidTitle(s.title) })),
+		event: event && { ...event, title: saidTitle(event.title) },
+		set_at,
+	}).then((r) => r.set_at);
 
 export const webhooks = () => api<Webhooks>('GET', '/admin/webhooks');
 export const addHook = (token: string, body: { name: string; url: string; events: string[] }) =>
@@ -266,118 +288,80 @@ export function formatTimestamp(intl: string, seconds: number): string {
 
 export const SHELVES_MAX = 12;
 export const SHELF_ITEMS_MAX = 24;
-export const SHELF_ID = /^[a-z][a-z0-9-]*$/;
-export const SHELF_ID_BYTES = 40;
 export const SHELF_TITLE_MAX = 80;
 
-export type ShelfProblem =
-	| { kind: 'shelves'; max: number }
-	| { kind: 'items'; shelf: number; max: number }
-	| { kind: 'id'; shelf: number }
-	| { kind: 'duplicateId'; shelf: number; id: string }
-	| { kind: 'title'; shelf: number; locale: (typeof LOCALES)[number] }
-	| { kind: 'duplicateItem'; shelf: number; item: string };
+/** What's wrong with a shelf or the event, a line for each part of it: `whole` is what the service
+ *  said about it. */
+export type Faults = Partial<Record<'whole' | 'title' | 'dates' | 'art' | 'items', string>>;
 
-/** What's wrong with the shelves against the service's limits, by shelf index, or nothing. */
-export function shelfProblems(shelves: Shelf[]): ShelfProblem[] {
-	const out: ShelfProblem[] = [];
-	if (shelves.length > SHELVES_MAX) out.push({ kind: 'shelves', max: SHELVES_MAX });
-	const ids = new Set<string>();
-	shelves.forEach((s, shelf) => {
-		if (!SHELF_ID.test(s.id) || new TextEncoder().encode(s.id).length > SHELF_ID_BYTES) out.push({ kind: 'id', shelf });
-		else if (ids.has(s.id)) out.push({ kind: 'duplicateId', shelf, id: s.id });
-		ids.add(s.id);
-		for (const locale of LOCALES) {
-			if (optionalTitle(locale) && s.title[locale] === undefined) continue;
-			const n = [...(s.title[locale] ?? '')].length;
-			if (n < 1 || n > SHELF_TITLE_MAX) out.push({ kind: 'title', shelf, locale });
-		}
-		if (s.items.length < 1 || s.items.length > SHELF_ITEMS_MAX) out.push({ kind: 'items', shelf, max: SHELF_ITEMS_MAX });
-		const seen = new Set<string>();
-		for (const item of s.items) {
-			if (seen.has(item)) out.push({ kind: 'duplicateItem', shelf, item });
-			seen.add(item);
-		}
-	});
-	return out;
-}
+const faultsOf = (d: StoreDict, title: FeaturedTitle, items: string[]): Faults => ({
+	...(title.en.trim() ? {} : { title: d.admin.problems.title }),
+	...(items.length < 1 || items.length > SHELF_ITEMS_MAX ? { items: fill(d.admin.problems.items, { n: SHELF_ITEMS_MAX }) } : {}),
+});
+const orNull = (f: Faults) => (Object.keys(f).length ? f : null);
 
-export type EventProblem =
-	| { kind: 'title'; locale: (typeof LOCALES)[number] }
-	| { kind: 'dates' }
-	| { kind: 'art' }
-	| { kind: 'items'; max: number }
-	| { kind: 'duplicateItem'; item: string };
+/** What's wrong with a shelf against the service's limits, or null. */
+export const shelfFaults = (d: StoreDict, s: Shelf): Faults | null => orNull(faultsOf(d, s.title, s.items));
 
-/** What's wrong with the event against the service's limits, or nothing. */
-export function eventProblems(e: StoreEvent): EventProblem[] {
-	const out: EventProblem[] = [];
-	for (const locale of LOCALES) {
-		if (optionalTitle(locale) && e.title[locale] === undefined) continue;
-		const n = [...(e.title[locale] ?? '')].length;
-		if (n < 1 || n > SHELF_TITLE_MAX) out.push({ kind: 'title', locale });
-	}
-	if (!isDay(e.starts) || !isDay(e.ends) || e.ends < e.starts) out.push({ kind: 'dates' });
-	if (e.art !== null && !httpsUrl(e.art)) out.push({ kind: 'art' });
-	if (e.entries.length < 1 || e.entries.length > SHELF_ITEMS_MAX) out.push({ kind: 'items', max: SHELF_ITEMS_MAX });
-	const seen = new Set<string>();
-	for (const item of e.entries) {
-		if (seen.has(item)) out.push({ kind: 'duplicateItem', item });
-		seen.add(item);
-	}
-	return out;
-}
-
-/** Each event problem as a line. */
-export function eventLines(d: StoreDict, problems: EventProblem[]): string[] {
-	const p = d.admin.problems;
-	const shelf = d.admin.event;
-	return problems.map((x) => {
-		switch (x.kind) {
-			case 'title':
-				return fill(p.title, { shelf, language: LOCALE_LABELS[x.locale].native, n: SHELF_TITLE_MAX });
-			case 'dates':
-				return fill(p.dates, { shelf });
-			case 'art':
-				return fill(p.art, { shelf });
-			case 'items':
-				return fill(p.items, { shelf, n: x.max });
-			case 'duplicateItem':
-				return fill(p.duplicateItem, { shelf, item: x.item });
-		}
+/** What's wrong with the event against the service's limits, or null. */
+export function eventFaults(d: StoreDict, e: StoreEvent): Faults | null {
+	return orNull({
+		...faultsOf(d, e.title, e.entries),
+		...(!isDay(e.starts) || !isDay(e.ends) || e.ends < e.starts ? { dates: d.admin.problems.dates } : {}),
+		...(e.art !== null && !httpsUrl(e.art) ? { art: d.admin.problems.art } : {}),
 	});
 }
 
-/** Move the entry at `from` by `by` places, or return the list unchanged past either end. */
-export function move<T>(list: readonly T[], from: number, by: number): T[] {
-	const to = from + by;
-	if (from < 0 || from >= list.length || to < 0 || to >= list.length) return [...list];
+/** Where in what was saved a refusal's `field` is: the shelf's place, the event, or null. */
+export function placeOf(field: string): number | 'event' | null {
+	const shelf = /^shelves\.(\d+)$/.exec(field);
+	return shelf ? Number(shelf[1]) : field === 'event' ? 'event' : null;
+}
+
+/** The entry at `from` moved to be the one at `to`. */
+export function moveTo<T>(list: readonly T[], from: number, to: number): T[] {
 	const out = [...list];
-	const [x] = out.splice(from, 1);
-	out.splice(to, 0, x);
+	out.splice(to, 0, ...out.splice(from, 1));
 	return out;
 }
 
-/** Each problem as a line naming its shelf by ID, or by its place when it has none. */
-export function problemLines(d: StoreDict, shelves: Shelf[], problems: ShelfProblem[]): string[] {
-	const p = d.admin.problems;
-	const name = (i: number) => shelves[i].id || fill(d.admin.shelfN, { n: i + 1 });
-	return problems.map((x) => {
-		switch (x.kind) {
-			case 'shelves':
-				return fill(p.shelves, { n: x.max });
-			case 'items':
-				return fill(p.items, { shelf: name(x.shelf), n: x.max });
-			case 'id':
-				return fill(p.id, { shelf: name(x.shelf), n: SHELF_ID_BYTES });
-			case 'duplicateId':
-				return fill(p.duplicateId, { id: x.id });
-			case 'title':
-				return fill(p.title, { shelf: name(x.shelf), language: LOCALE_LABELS[x.locale].native, n: SHELF_TITLE_MAX });
-			case 'duplicateItem':
-				return fill(p.duplicateItem, { shelf: name(x.shelf), item: x.item });
-		}
-	});
+/** A listed plugin or mod port to feature, and the text a search looks in. */
+export interface Pickable {
+	project: Project;
+	creator: string;
+	text: string;
+}
+
+const publicly: Get = (path) => api('GET', path);
+
+/** Everything the store lists, by name, with who made it. */
+export async function listed(d: StoreDict, locale: Locale): Promise<Pickable[]> {
+	const projects = catalogueOf((await readListings(publicly)).listings, locale);
+	const accounts = creatorsOf(projects).map((c) => c.account);
+	const publishers = await Promise.all(accounts.map((a) => readPublisher(publicly, a).catch(() => null)));
+	return projects
+		.map((project) => {
+			const { entry } = project.releases[0];
+			const by = publishers[accounts.findIndex((a) => sameAccount(a, project.listing.publisher))];
+			const { name, login } = { ...entry.creator, ...(by?.login ? { login: by.login } : {}) };
+			const creator = by ? displayName(d, by) : name || login || d.creators.unnamed;
+			return { project, creator, text: normalize([project.name, entry.name, project.id, by || name || login ? creator : '', login ?? '', ...(entry.port?.authors ?? [])].join(' ')) };
+		})
+		.sort((a, b) => a.project.name.localeCompare(b.project.name, locale));
+}
+
+const FOUND_MAX = 50;
+
+/** What a search for `query` finds: every word in a name, a creator or an ID, with those whose
+ *  name or ID starts with it first, then the most downloaded. Nothing typed finds everything. */
+export function findListed(all: Pickable[], query: string): Pickable[] {
+	const q = normalize(query);
+	const words = q.split(' ');
+	const starts = ({ project: p }: Pickable) => (q && [p.name, p.id].some((n) => normalize(n).startsWith(q)) ? 1 : 0);
+	return all
+		.filter((p) => words.every((w) => p.text.includes(w)))
+		.sort((a, b) => starts(b) - starts(a) || b.project.downloads - a.project.downloads)
+		.slice(0, FOUND_MAX);
 }
 
 /** One of the signed-in admin's MCP keys. The token itself is only in the answer that issued it. */
@@ -398,18 +382,32 @@ export const revokeAdminKey = (token: string, id: string) => api<null>('DELETE',
 export const ADMIN_MCP_TOOLS: readonly { name: string; required: readonly string[] }[] = [
 	{ name: 'list_pending', required: [] },
 	{ name: 'list_decisions', required: [] },
+	{ name: 'get_upload', required: ['sha256'] },
+	{ name: 'get_plugin', required: ['project'] },
+	{ name: 'get_creator', required: ['account | login'] },
 	{ name: 'approve_release', required: ['sha256', 'account', 'staged_at'] },
 	{ name: 'reject_release', required: ['sha256', 'account', 'staged_at'] },
 	{ name: 'publish_release', required: ['sha256'] },
 	{ name: 'revoke_release', required: ['sha256'] },
 	{ name: 'take_down_release', required: ['sha256', 'reason'] },
+	{ name: 'force_handover', required: ['project', 'from_account', 'to_account', 'reason'] },
 	{ name: 'list_pending_media', required: [] },
 	{ name: 'approve_media', required: ['project', 'sha256'] },
 	{ name: 'reject_media', required: ['project', 'sha256', 'reason'] },
 	{ name: 'take_down_media', required: ['sha256', 'reason'] },
 	{ name: 'list_verified', required: [] },
-	{ name: 'verify_creator', required: ['account'] },
-	{ name: 'unverify_creator', required: ['account'] },
+	{ name: 'verify_creator', required: ['account | login'] },
+	{ name: 'unverify_creator', required: ['account | login'] },
+	{ name: 'find_plugins', required: ['query'] },
+	{ name: 'get_featured', required: [] },
+	{ name: 'set_featured', required: ['shelves', 'set_at'] },
+	{ name: 'list_webhooks', required: [] },
+	{ name: 'add_webhook', required: ['name', 'url', 'events'] },
+	{ name: 'delete_webhook', required: ['webhook'] },
+	{ name: 'pause_webhook', required: ['webhook'] },
+	{ name: 'resume_webhook', required: ['webhook'] },
+	{ name: 'rotate_webhook_secret', required: ['webhook'] },
+	{ name: 'retry_webhook_delivery', required: ['webhook', 'event'] },
 ];
 
 /** A creator whose releases and media skip review. */

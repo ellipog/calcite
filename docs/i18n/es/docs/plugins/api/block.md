@@ -274,7 +274,7 @@ Resultado: `u32`. El ID de ejecución del estado del bloque.
 
 ## blocks_transform
 
-Refleja una caja de estados de bloque y luego la gira. Las posiciones y los estados siguen la colocación de estructuras de vanilla. Los bloques de un plugin giran como indican sus definiciones o se quedan como están. No se leen ni se escriben bloques. El búfer no lleva datos de entidades de bloque ni entidades. Devuelve `wrong_phase` sin el registro activo de la región y `bad_argument` para una caja, longitud de búfer, ID de estado, reflejo o rotación no válidos.
+Refleja una caja de estados de bloque y luego la gira. Las posiciones y los estados siguen las reglas de colocación de estructuras de vanilla, que no tiene nada boca abajo. Al dar la vuelta, un estado intercambia arriba y abajo, suelo y techo, y hacia arriba y hacia abajo si el bloque tiene ambos, y los demás quedan como están. Los bloques de un plugin giran como indican sus definiciones o se quedan como están. No se leen ni se escriben bloques. El búfer no incluye datos de entidades de bloque ni entidades. Devuelve `wrong_phase` si el registro activo de la región no está disponible y `bad_argument` si la caja, la longitud del búfer, un ID de estado, el reflejo o el giro no son válidos.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -291,7 +291,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 | `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | El reflejo que se aplica primero. |
 | `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | El giro que sigue al reflejo. |
 
-Resultado: `bytes`. El mismo formato para `blocks_write`, desde la nueva esquina de coordenadas mínimas. Un cuarto de vuelta intercambia las longitudes en X y Z. Y no cambia.
+Resultado: `bytes`. El mismo formato para `blocks_write`, desde la nueva esquina de coordenadas mínimas. Un cuarto de vuelta intercambia las longitudes en X y Z. La longitud en Y no cambia.
 
 ## break_blocks_as_player
 
@@ -360,7 +360,7 @@ El bioma, la luz, las señales de redstone y el clima de un bloque, y si un esta
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 582 | 1.31 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 582 | 1.35 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -380,7 +380,7 @@ Le hace algo a un bloque como lo hace el juego, cuando termina el paso que hizo 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 583 | 1.31 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+| 583 | 1.35 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -400,7 +400,7 @@ Lo que soltaría un bloque si se rompiera, sin romperlo. Lo que depende del azar
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 584 | 1.31 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 584 | 1.35 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +421,7 @@ El contorno de un estado de bloque, tal como lo ve un jugador que lo mira. `bloc
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 590 | 1.31 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 590 | 1.35 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -441,7 +441,7 @@ Hace lo que haría fijar con `flags` el bloque que ya está ahí, sin fijarlo, a
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 623 | 1.31 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+| 623 | 1.35 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

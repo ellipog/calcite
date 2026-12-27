@@ -274,7 +274,7 @@ int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t
 
 ## blocks_transform
 
-先镜像一个方块状态区域，再旋转它。位置和状态遵循原版的结构放置规则。插件的方块按其定义旋转，否则保持不变。不读取或写入任何方块。缓冲区不含方块实体数据或实体。没有区域的有效注册表时返回 `wrong_phase`；区域、缓冲区长度、状态 ID、镜像或旋转无效时返回 `bad_argument`。
+先镜像再旋转长方体区域内的方块状态。位置和状态遵循原版结构放置规则，而原版没有上下颠倒。翻转时，对于上下两种形式都有的方块，其状态会互换顶部与底部、地面与天花板、朝上与朝下，其他方块保持不变。插件的方块按其定义旋转，否则保持不变。此操作不会读写世界中的方块。缓冲区不含方块实体数据或实体。无法访问区域当前的注册表时返回 `wrong_phase`。范围、缓冲区长度、状态 ID、镜像或旋转参数无效时返回 `bad_argument`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -360,7 +360,7 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 582 | 1.31 | region, server, live | 无 | `core` | 不绑定协议版本 |
+| 582 | 1.35 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -380,7 +380,7 @@ int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_p
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 583 | 1.31 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+| 583 | 1.35 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -400,7 +400,7 @@ int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 584 | 1.31 | region, server, live | 无 | `core` | 不绑定协议版本 |
+| 584 | 1.35 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +421,7 @@ int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 590 | 1.31 | server | 无 | `core` | 不绑定协议版本 |
+| 590 | 1.35 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -441,7 +441,7 @@ int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 623 | 1.31 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+| 623 | 1.35 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

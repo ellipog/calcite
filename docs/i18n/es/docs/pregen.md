@@ -1,4 +1,9 @@
-# Pregenerar chunks
+---
+title: Cómo pregenerar chunks
+description: Pregenera los chunks de un mundo de Minecraft con /pregen antes de que los jugadores lo exploren, para que no esperen al terreno nuevo. Tiene los subcomandos del mod Chunky.
+---
+
+# Cómo pregenerar chunks
 
 Calcite puede generar los chunks de un área por adelantado, como hace el mod Chunky, para que los jugadores que exploran allí nunca esperen a la generación de mundo. Viene integrado: no hay que instalar nada. El comando es `/pregen`, con los subcomandos de Chunky, así que lo que ya conoces sigue sirviendo. Solo pueden usarlo la consola y los operadores de nivel 4, ya que puede mantener ocupados todos los hilos de generación durante horas.
 

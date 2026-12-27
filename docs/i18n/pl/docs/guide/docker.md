@@ -1,9 +1,11 @@
 ---
-title: Docker i panele hostingowe
-description: Obraz Dockera dla Calcite, Docker Compose, szablony dla paneli Pterodactyl i Pelican oraz ograniczenia tych rozwiązań.
+title: Serwer Minecraft w Dockerze
+description: Uruchom serwer Minecraft w Dockerze lub Docker Compose z obrazem Calcite. Ustawienia, dane, aktualizacje, konsola i limity CPU oraz zmienne szablonów dla paneli.
 ---
 
-# Docker i panele hostingowe
+# Serwer Minecraft w Dockerze
+
+Obraz Dockera dla Calcite uruchamia serwer Minecraft: Java Edition w jednym kontenerze. Jeśli używasz panelu Pterodactyl lub Pelican, zacznij od [poradnika o szablonie](pterodactyl.md).
 
 ## Docker {#docker}
 
@@ -154,7 +156,7 @@ Każdy panel ma własny szablon (egg).
 - Pterodactyl: [`docker/eggs/pterodactyl/egg-calcite.json`](https://raw.githubusercontent.com/ellipog/calcite/main/docker/eggs/pterodactyl/egg-calcite.json)
 - Pelican: [`docker/eggs/pelican/egg-calcite.json`](https://raw.githubusercontent.com/ellipog/calcite/main/docker/eggs/pelican/egg-calcite.json)
 
-Zaimportuj szablon w części administracyjnej panelu. W panelu Pterodactyl wybierz „Nests → Import Egg”, a w panelu Pelican „Eggs → Import”. Następnie utwórz serwer z tego szablonu. Serwery działają w obrazie `ghcr.io/ellipog/calcite-runtime:bookworm`. Instalator pobiera Calcite z GitHub Releases.
+Poradnik [Szablon (egg) dla paneli Pterodactyl i Pelican](pterodactyl.md) pokazuje krok po kroku, jak zaimportować szablon i utworzyć z niego serwer. Serwery działają w obrazie `ghcr.io/ellipog/calcite-runtime:bookworm`. Instalator pobiera Calcite z GitHub Releases.
 
 Szablon zaimportowany przed wydaniem 1.0 nie zna stabilnych wydań, więc instalacja z `CALCITE_BUILD=release` się nie powiedzie. Najpierw zaimportuj w jego miejsce nowy szablon.
 

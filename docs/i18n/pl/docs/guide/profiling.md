@@ -1,9 +1,11 @@
 ---
-title: Profilowanie
-description: Wbudowany profiler serwera, polecenia /tps, /mspt i /health, profilowanie podczas odtwarzania, przeglądarka profili na calcitemc.com/pl/profile i narzędzie perf w Linuksie.
+title: Profilowanie lagów na serwerze
+description: Sprawdź we wbudowanym profilerze Calcite, co powoduje lagi na serwerze Minecraft. Co pokazują /tps, /mspt, /health i /profile, raport w przeglądarce oraz perf w Linuksie.
 ---
 
-# Profilowanie
+# Profilowanie lagów na serwerze
+
+Jeśli chcesz krok po kroku znaleźć i usunąć przyczynę lagów, zacznij od poradnika [Jak naprawić lagi na serwerze](lag.md). Ta strona opisuje wszystkie polecenia i zawartość raportu.
 
 Calcite ma wbudowany profiler, stale rejestruje skoki opóźnień i udostępnia polecenia do sprawdzania wydajności na bieżąco. Profile możesz przeglądać na stronie [calcitemc.com/pl/profile](https://calcitemc.com/pl/profile). Wszystko to działa w systemach Linux, Windows i macOS bez dodatkowych uprawnień ani dostępu do powłoki.
 

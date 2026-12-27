@@ -274,7 +274,7 @@ Ergebnis: `u32`. Die Laufzeit-ID des Blockzustands.
 
 ## blocks_transform
 
-Spiegelt einen Quader aus Blockzuständen und dreht ihn anschließend. Positionen und Zustände folgen den Vanilla-Regeln für das Platzieren von Strukturen. Plugin-Blöcke drehen sich gemäß ihrer Definition oder bleiben unverändert. Der Aufruf liest und schreibt keine Blöcke in der Welt. Der Puffer enthält weder Blockentitätsdaten noch Entitäten. Ohne aktive Registry der Region lautet das Ergebnis `wrong_phase`. Bei ungültigem Quader, ungültiger Pufferlänge, Zustands-ID, Spiegelung oder Drehung lautet es `bad_argument`.
+Spiegelt einen Quader aus Blockzuständen und dreht ihn anschließend. Positionen und Zustände folgen den Vanilla-Regeln für das Platzieren von Strukturen, die kein Umdrehen auf den Kopf kennen. Beim Umdrehen vertauscht ein Zustand oben und unten sowie Boden und Decke, sofern der Block beides kennt. Andere Zustände bleiben unverändert. Plugin-Blöcke drehen sich gemäß ihrer Definition oder bleiben unverändert. Der Aufruf liest und schreibt keine Blöcke in der Welt. Der Puffer enthält weder Blockentitätsdaten noch Entitäten. Ohne aktive Registry der Region lautet das Ergebnis `wrong_phase`. Bei ungültigem Quader, ungültiger Pufferlänge, Zustands-ID, Spiegelung oder Drehung lautet es `bad_argument`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -291,7 +291,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 | `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | Die zuerst anzuwendende Spiegelung. |
 | `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | Die Drehung nach der Spiegelung. |
 
-Ergebnis: `bytes`. Dasselbe Format für `blocks_write`, beginnend an der neuen Ecke mit den kleinsten Koordinaten. Eine Vierteldrehung vertauscht die Ausdehnungen entlang X und Z. Y bleibt gleich.
+Ergebnis: `bytes`. Dasselbe Format für `blocks_write`, beginnend an der neuen Ecke mit den kleinsten Koordinaten. Eine Vierteldrehung vertauscht die Ausdehnungen entlang X und Z. Die Ausdehnung entlang Y bleibt gleich.
 
 ## break_blocks_as_player
 
@@ -360,7 +360,7 @@ Biom, Licht, Redstone-Signale und Klima eines Blocks und ob ein Zustand dort Bes
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 582 | 1.31 | region, server, live | keine | `core` | versionsunabhängig |
+| 582 | 1.35 | region, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -380,7 +380,7 @@ Macht etwas mit einem Block, wie das Spiel es tut, am Ende des aufrufenden Schri
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 583 | 1.31 | region, server, live | `world_write` | `core` | versionsunabhängig |
+| 583 | 1.35 | region, server, live | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -400,7 +400,7 @@ Was ein Block beim Abbau fallen ließe, ohne ihn abzubauen. Zufälliges wird jed
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 584 | 1.31 | region, server, live | keine | `core` | versionsunabhängig |
+| 584 | 1.35 | region, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +421,7 @@ Der Umriss eines Blockzustands, wie ihn ein Spieler beim Ansehen sieht. Woran ma
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 590 | 1.31 | server | keine | `core` | versionsunabhängig |
+| 590 | 1.35 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -441,7 +441,7 @@ Tut, was das Setzen des dort stehenden Blocks mit `flags` täte, ohne ihn zu set
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 623 | 1.31 | region, server, live | `world_write` | `core` | versionsunabhängig |
+| 623 | 1.35 | region, server, live | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

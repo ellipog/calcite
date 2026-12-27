@@ -36,7 +36,7 @@ export interface StoreDict {
 		noSavedPorts: string;
 		browseAll: string;
 	};
-	card: { downloads: string; save: string; saved: string; unsave: string; saveNamed: string; more: string; less: string };
+	card: { downloads: string; updated: string; save: string; saved: string; unsave: string; saveNamed: string; more: string; less: string };
 	clients: { vanilla: string };
 	port: { tag: string; unofficial: string; confirmed: string };
 	/** A creator's description when their profile has no bio. */
@@ -234,20 +234,20 @@ export interface AdminDict {
 	activity: string;
 	noEvents: string;
 	types: Record<EventType, string>;
+	shelves: string;
+	shelfTitle: string;
+	find: string;
+	findPlaceholder: string;
+	picked: string;
+	move: string;
+	notListed: string;
 	noShelves: string;
 	addShelf: string;
 	removeShelf: string;
-	shelfId: string;
 	ranked: string;
-	items: string;
-	itemPlaceholder: string;
-	add: string;
-	up: string;
-	down: string;
 	remove: string;
 	save: string;
-	shelvesSaved: string;
-	shelfN: string;
+	saved: string;
 	event: string;
 	addEvent: string;
 	removeEvent: string;
@@ -256,7 +256,7 @@ export interface AdminDict {
 	starts: string;
 	ends: string;
 	art: string;
-	problems: { shelves: string; items: string; id: string; duplicateId: string; title: string; duplicateItem: string; dates: string; art: string };
+	problems: { items: string; title: string; dates: string; art: string };
 }
 
 /** The creator pages: projects, releases, media, performance, profile and publishing. */
@@ -427,7 +427,7 @@ export const STORE_EN: StoreDict = {
 		noSavedPorts: 'No saved mod ports',
 		browseAll: 'Browse all',
 	},
-	card: { downloads: 'Downloads', save: 'Save', saved: 'Saved', unsave: 'Remove from saved', saveNamed: 'Save {name}', more: '+{n} more', less: 'Less' },
+	card: { downloads: 'Downloads', updated: 'Updated {when}', save: 'Save', saved: 'Saved', unsave: 'Remove from saved', saveNamed: 'Save {name}', more: '+{n} more', less: 'Less' },
 	clients: { vanilla: 'Vanilla client' },
 	port: { tag: 'Mod port', unofficial: 'Unofficial', confirmed: 'Confirmed official' },
 	byline: 'Plugins and mod ports by {name}.',
@@ -685,20 +685,20 @@ export const STORE_EN: StoreDict = {
 			'review.approved': 'Approved',
 			'review.rejected': 'Rejected',
 		},
+		shelves: 'Shelves',
+		shelfTitle: 'Title',
+		find: 'Plugins and mod ports',
+		findPlaceholder: 'Name, creator or ID',
+		picked: 'Added',
+		move: 'Move {name}',
+		notListed: 'Not in the store',
 		noShelves: 'No shelves',
 		addShelf: 'Add shelf',
 		removeShelf: 'Remove shelf',
-		shelfId: 'Shelf ID',
 		ranked: 'Ranked',
-		items: 'Plugin IDs',
-		itemPlaceholder: 'plugin-id',
-		add: 'Add',
-		up: 'Move {id} up',
-		down: 'Move {id} down',
-		remove: 'Remove {id}',
-		save: 'Save shelves',
-		shelvesSaved: 'Shelves saved',
-		shelfN: 'Shelf {n}',
+		remove: 'Remove {name}',
+		save: 'Save',
+		saved: 'Saved',
 		event: 'Event',
 		addEvent: 'Add event',
 		removeEvent: 'Remove event',
@@ -708,14 +708,10 @@ export const STORE_EN: StoreDict = {
 		ends: 'Ends',
 		art: 'Art',
 		problems: {
-			shelves: 'At most {n} shelves',
-			items: '{shelf}: 1 to {n} plugins',
-			id: '{shelf}: the ID takes lowercase letters, digits and hyphens, starts with a letter, and is at most {n} bytes',
-			duplicateId: 'Shelf ID {id} is used more than once',
-			title: '{shelf}: the {language} title needs 1 to {n} characters',
-			duplicateItem: '{shelf}: {item} is listed more than once',
-			dates: '{shelf}: give a start and an end on or after it',
-			art: '{shelf}: the art needs an https address',
+			items: 'Add 1 to {n} plugins or mod ports',
+			title: 'Give it a title',
+			dates: 'Give a start, and an end on or after it',
+			art: 'The art needs an https address',
 		},
 	},
 	studio: {

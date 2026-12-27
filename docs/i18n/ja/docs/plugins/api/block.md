@@ -274,7 +274,7 @@ int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t
 
 ## blocks_transform
 
-ブロック状態の直方体を反転し、次に回転します。位置と状態はバニラの構造物の配置に従います。プラグインのブロックは定義のとおりに回転するか、そのままです。ブロックの読み書きは行いません。バッファーにはブロックエンティティのデータもエンティティも含みません。リージョンの有効なレジストリがなければ `wrong_phase` を、直方体、バッファーの長さ、状態 ID、反転、回転が無効なら `bad_argument` を返します。
+直方体の範囲のブロック状態を反転してから回転します。位置と状態にはバニラの構造物配置と同じ規則を使いますが、バニラに上下逆はありません。ひっくり返すと、上と下、床と天井、上向きと下向きの両方があるブロックの状態は入れ替わり、ほかはそのままです。プラグインのブロックは定義のとおりに回転するか、そのままです。ワールドのブロックの読み書きは行いません。バッファにはブロックエンティティのデータもエンティティも含まれません。リージョンの有効なレジストリを利用できない場合は `wrong_phase`、範囲、バッファ長、状態 ID、反転または回転が不正な場合は `bad_argument` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -291,7 +291,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 | `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | 最初に適用する反転。 |
 | `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | 反転後に適用する回転。 |
 
-結果: `bytes`. 変換後の各座標が最小の角を起点とする `blocks_write` と同じ形式です。90° 回すと X と Z の長さが入れ替わります。Y は変わりません。
+結果: `bytes`. 変換後の各座標が最小の角を起点とする `blocks_write` と同じ形式です。90° 回すと X と Z の長さが入れ替わります。Y の長さは変わりません。
 
 ## break_blocks_as_player
 
@@ -360,7 +360,7 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 582 | 1.31 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 582 | 1.35 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -380,7 +380,7 @@ int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_p
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 583 | 1.31 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 583 | 1.35 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -400,7 +400,7 @@ int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 584 | 1.31 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 584 | 1.35 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +421,7 @@ int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 590 | 1.31 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 590 | 1.35 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -441,7 +441,7 @@ int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 623 | 1.31 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 623 | 1.35 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

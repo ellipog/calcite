@@ -495,7 +495,7 @@ Returnerer 0 når kallet lykkes.
 
 ## world_edit
 
-Setter en redigering av et hvilket som helst antall blokker, biomer og entiteter hvor som helst i en verden i kø. Den starter ved neste tick, endrer blokkene i oppgitt rekkefølge, høyst `rate` per tick, laster chunkene den trenger når den når dem, og fortsetter selv om pluginen lastes ut. Blokker som erstattes, slipper ingenting, uansett hva de inneholder. En blokk som ikke er den forventede, eller som en annen plugins boks avviser, blir stående og telles som en konflikt. Følg den og hent radene som angrer den med `world_edit_read`. Serverens endringer viser pluginen og `actor` som årsak. En redigering som pågår når serveren stopper, fullføres ikke senere, og en som ikke får plass til flere angrerader, stopper der. Returnerer `budget_exceeded` med 64 MiB av pluginens redigeringer og angrerader i verdenen, og `bad_argument` for feilformede rader, en ukjent blokktilstand eller en høyde utenfor verdenen.
+Setter en redigering av et hvilket som helst antall blokker, biomer og entiteter hvor som helst i en verden i kø. Den starter ved neste tick, endrer blokkene i oppgitt rekkefølge, høyst `rate` per tick, laster chunkene den trenger når den når dem, og fortsetter selv om pluginen lastes ut. Blokker som erstattes, slipper ingenting, uansett hva de inneholder. En blokk som ikke er den forventede, eller som en annen plugins boks avviser, blir stående og telles som en konflikt. Følg den og hent radene som angrer den med `world_edit_read`. Serverens endringer viser pluginen og `actor` som årsak. En redigering som pågår når serveren stopper, fullføres ikke senere, og en som ikke får plass til flere angrerader, stopper der. Sett bit 30 i `flags` for å kunne angre begge deler så langt de kom. En redigering med den biten stopper også hvis pluginen slås av. En redigering som lagrer angrerader, lar blokken stå og teller en feil hvis den ikke kan skrive blokkentitetens NBT. Bare med bit 30 satt hopper den også over en blokk eller entitet og teller en feil hvis angreraden og sidehodet på 64 byte til sammen ville overskride 1 MiB. Returnerer `budget_exceeded` med 64 MiB av pluginens redigeringer og angrerader i verdenen, og `bad_argument` for feilformede rader, en ukjent blokktilstand eller en høyde utenfor verdenen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -508,17 +508,17 @@ int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int3
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `flags` | `u32` | `BLOCK_UPDATE_*`-flagg for hver blokk, som for `block_set`. Bit 31 lagrer ingen angrerader. |
+| `flags` | `u32` | `BLOCK_UPDATE_*`-flagg for hver blokk, som for `block_set`. Bit 31 lagrer ingen angrerader. Bit 30, fra API 1.31, lar `world_edit_read` gi dem mens redigeringen pågår, og kan ikke brukes sammen med bit 31. En eldre server avviser den med `bad_argument`. |
 | `rate` | `i32` | Høyst så mange blokker per tick, fra 1 til 65 536. Redigeringene i en verden deler 65 536. |
 | `actor_most` | `i64` | Den mest signifikante halvdelen av UUID-en til spilleren den er for, eller 0. |
 | `actor_least` | `i64` | Den minst signifikante halvdelen, eller 0. |
-| `rows` | `bytes` | Blokkene, little-endian: x, y, z `i32`, tilstanden `u32` som forventes der nå, eller 0xFFFFFFFF for hvilken som helst, tilstanden `u32` som skal settes, og så lengden `i32` på blokkentitetens data og disse dataene som et NBT-compound. En negativ lengde er en annen slags rad: -1 setter en linje med blokker, fulgt av antallet `i32` østover; -2 setter et biom, der tilstanden er biomets register-ID, i så mange celler på 4 x 4 x 4 oppover som `i32` etter den sier; -3 legger til en entitet, fulgt av lengden `i32` på dens NBT og selve NBT-en; og -4 fjerner en entitet og alt som rir på den unntatt spillere, fulgt av dens UUID som to `i64`. |
+| `rows` | `bytes` | Blokkene, little-endian: x, y, z `i32`, tilstanden `u32` som forventes der nå, eller 0xFFFFFFFF for hvilken som helst, tilstanden `u32` som skal settes, og så lengden `i32` på blokkentitetens data og disse dataene som et NBT-compound. En negativ lengde er en annen slags rad: -1 setter en linje med blokker, fulgt av antallet `i32` østover; -2 setter et biom, der tilstanden er biomets register-ID, i så mange celler på 4 x 4 x 4 oppover som `i32` etter den sier; -3 legger til en entitet, fulgt av lengden `i32` på dens NBT og selve NBT-en; og -4 fjerner en entitet og alt som rir på den unntatt spillere, fulgt av dens UUID som to `i64`. -6 setter en boks: 12, og så tre størrelser `i32`, mot øst, oppover og mot sør, på høyst 268 435 456 blokker i alt. Den går chunk for chunk, og i hver av dem mot øst, mot sør og så oppover. -7 navngir et sett tilstander og -8 en blanding av dem, for radene etter den i dette kallet: et nummer fra 0 til 63 som x, 0 som y og z, lengden `i32` på resten, og så 1 til 4 096 par av `u32`. Parene i et sett er den første og den siste tilstanden i hvert område, den forventede tilstanden er 0 for disse eller 1 for alle unntatt disse, og tilstanden er 0. Parene i en blanding er en tilstand og hvor mye den veier, minst 1 og 2 147 483 647 i alt, og den forventede tilstanden og tilstanden er den lave og den høye halvdelen av en seed. En blokk, linje eller boks har da 0xC0000000 pluss nummeret på et sett som den forventede tilstanden, eller pluss nummeret på en blanding som den som skal settes, men ikke sammen med dataene til en blokkentitet. En blokk et sett utelater, gås gjennom og er ikke en konflikt. En blanding velger bare ut fra plassen til blokken og seeden, likt i alle versjoner. Å navngi en teller mot `rate` som like mange blokker som den har par. Fra API 1.33 setter -9 plasser i beholderen der og lar de andre og blokken være, selv om en utskåret bokhylle, en platespiller og en lesepult da viser i tilstanden hva de inneholder: 0 som tilstanden som skal settes, lengden `i32` på resten, og så for hver av 1 til 256 plasser, ingen av dem to ganger, nummeret `i32`, lengden `i32` på stabelen som forventes i den, eller -1 for hva som helst, lengden `i32` på stabelen som skal legges der, og begge som NBT-compounder uten plass, slik `world_changes_read` gir dem, eller tomme for ingen. Plass -1 er det blokkentiteten har utenom items, som teksten på et skilt eller platen i en platespiller. Hver plass teller som en blokk. En loot table i plass -1 mislykkes, siden looten ville tatt plassen til alt beholderen inneholder. En plass som ikke inneholder det som forventes, er en konflikt, og det er alle sammen når det ikke er noen blokkentitet der eller looten ikke er trukket ennå, og en som ikke ville beholdt stabelen, mislykkes. En stabel er ikke et item som er laget eller tapt, så ingen hendelse spør om den. -5 plasserer radene etter den, fram til neste -5: 0 som lengden, og en `BlockMirror` som den forventede tilstanden og en `BlockRotation` som tilstanden. De speiles, dreies så om blokken i 0, 0, 0 og flyttes så med x, y og z. Det gjelder også tilstandene til blokker og entiteter, og en entitet opp ned forblir stående, bortsett fra rammer og malerier. Biomer går til cellen der hjørnet av deres havner. En forventet tilstand sammenlignes slik den er gitt, og -4 endres ikke. Én slik rad kan komme i tillegg til 1 MiB. En eldre server avviser en redigering med noen av disse med `bad_argument`. |
 
 Resultat: `i64`. Nummeret på redigeringen.
 
 ## world_edit_read
 
-Hvor langt en av pluginens redigeringer er kommet og, når den er ferdig, radene som angrer den, med den sist endrede blokken først. Gi radene til `world_edit` for å angre; hver rad forventer blokken redigeringen etterlot, så det som er endret siden, blir stående. En ferdig redigering beholdes i 12 000 ticks. Returnerer `not_found` for alle andre redigeringer og i ticken den settes i kø. For en kopi fra `world_copy` gir den det som ble kopiert.
+Hvor langt en av pluginens redigeringer er kommet og, når den er ferdig, radene som angrer den, med den sist endrede blokken først. Gi radene til `world_edit` for å angre; hver rad forventer blokken redigeringen etterlot, så det som er endret siden, blir stående. En redigering satt i kø med bit 30 i `flags`, eller en kopi med 4 i `kinds`, gir radene sine også mens den pågår, i den rekkefølgen den laget dem, så det som angrer den, er de radene fra den siste til den første. En rad endres aldri når den først kan leses, og radene fra en tick kan leses fra pakkefasen i den ticken. Å lese en slik redigering fra et tall over 0 sier at denne pluginen har radene før det, som serveren glemmer hvis kallet lykkes, og som ikke lenger teller mot de 64 MiB. En lesing fra før den første raden som fortsatt holdes, gir ingen rader, bare tallet å fortsette fra. Mens serveren er satt på pause uten spillere på, venter en slik redigering, siden ingen plugin kalles. En ferdig redigering beholdes i 12 000 ticks. Returnerer `not_found` for alle andre redigeringer og i ticken den settes i kø. For en kopi fra `world_copy` gir den det som ble kopiert.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -532,10 +532,10 @@ int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, i
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Verdenen. |
 | `edit` | `i64` | Nummeret på redigeringen. |
-| `from` | `i64` | Hvor mange angrerader som skal hoppes over, fra forrige side, eller 0. |
-| `most` | `i32` | Høyst så mange angrerader, fra 0 til 65 536. En side er høyst 1 MiB, eller én større rad alene. |
+| `from` | `i64` | Hvor mange rader som skal hoppes over, fra forrige side, eller 0. |
+| `most` | `i32` | Høyst så mange angrerader, fra 0 til 65 536. En side er høyst 1 MiB. Bare redigeringer og kopier uten strømming kan gi en større rad alene. |
 
-Resultat: `bytes`. Little-endian: tilstanden `i32` (0 venter, 1 pågår, 2 ferdig, 3 stoppet), 4 nullbyte, og så som `i64` antall blokker gjennomgått, alle blokkene, de endrede, konflikter, de som mislyktes, hvor mange angrerader som skal hoppes over neste gang, og hvor mange det er i alt. Så følger angreradene slik `world_edit` tar dem.
+Resultat: `bytes`. Little-endian: tilstanden `i32` (0 venter, 1 pågår, 2 ferdig, 3 stoppet), antallet `u32` konflikter som boksen til en annen plugin avviste, som stopper på maksimum og er 0 i byte 4 til 7 med mindre redigeringen har bit 30 satt (fra API 1.31), og så som `i64` antall blokker gjennomgått, alle blokkene, de endrede, konflikter, de som mislyktes, hvor mange angrerader som skal hoppes over neste gang, og hvor mange det er i alt, også de glemte. Så følger angreradene slik `world_edit` tar dem.
 
 ## world_edit_end
 
@@ -558,7 +558,7 @@ Returnerer 0 når kallet lykkes.
 
 ## world_copy
 
-Setter i kø en kopi av en boks hvor som helst i en verden til rader `world_edit` tar imot. Den starter i neste tick, leser høyst `rate` blokker per tick og laster chunkene den trenger etter hvert som den når dem, én etter én. Følg den med `world_edit_read`, som gir radene når den er ferdig, det først kopierte først, og glem den med `world_edit_end`. Det som endres bak den mens den går, er ikke med. Legg den samme forskyvningen til plassen i hver rad for å lime dem inn et annet sted. En kopi som ville holdt mer enn 64 MiB sammen med pluginens redigeringer, stopper der. Returnerer `budget_exceeded` for mer enn 268 435 456 blokker eller uten plass igjen, og `bad_argument` for en boks med hjørnene feil vei eller utenfor verdenen.
+Setter i kø en kopi av en boks hvor som helst i en verden til rader `world_edit` tar imot. Den starter i neste tick, leser høyst `rate` blokker per tick og laster chunkene den trenger etter hvert som den når dem, én etter én. Følg den med `world_edit_read`, som gir radene når den er ferdig, det først kopierte først, og glem den med `world_edit_end`. Det som endres bak den mens den går, er ikke med. For å lime dem inn et annet sted legger du den samme forskyvningen til plassen i hver rad, eller, fra API 1.34, setter en rad -5 foran dem, som også kan speile og dreie dem. En kopi som ville holdt mer enn 64 MiB sammen med pluginens redigeringer, stopper der, så les en større mens den pågår, med 4 i `kinds`. Med 4 i `kinds` stopper kopien før en rad som sammen med sidehodet på 64 byte ville overskride 1 MiB. Returnerer `budget_exceeded` for mer enn 268 435 456 blokker eller uten plass igjen, og `bad_argument` for en boks med hjørnene feil vei eller utenfor verdenen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -572,7 +572,7 @@ int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_p
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Verdenen. |
 | `box` | [`layout:BlockBox`](types.md#blockbox) | Boksen, med begge hjørnene i den. |
-| `kinds` | `u32` | Hva som kopieres i tillegg til blokker og blokkentitetsdata: 1 for biomer, 2 for entiteter unntatt spillere. |
+| `kinds` | `u32` | Hva som kopieres i tillegg til blokker og blokkentitetsdata: 1 for biomer, 2 for entiteter unntatt spillere. Legg til 4, fra API 1.31, for å lese radene mens den pågår, slik `world_edit_read` sier. En eldre server avviser den med `bad_argument`. |
 | `rate` | `i32` | Det meste av blokker å lese per tick, fra 1 til 65 536. Redigeringer og kopier i en verden deler 65 536. |
 
 Resultat: `i64`. Nummeret på kopien, som for en redigering.
@@ -592,7 +592,7 @@ int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* pa
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `particle` | `bytes` | En navnløs binær NBT-compound: `type` og typens tilleggsvalg, som i `/particle`. Fra 1.31 også `speeds`, tre flyttall for aksene i stedet for `speed`, og `randomization`, som er `default`, `alternative` eller `alternative_with_speed`. |
+| `particle` | `bytes` | En navnløs binær NBT-compound: `type` og typens tilleggsvalg, som i `/particle`. Fra 1.35 også `speeds`, tre flyttall for aksene i stedet for `speed`, og `randomization`, som er `default`, `alternative` eller `alternative_with_speed`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Midtpunktet. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Spredningen langs hver akse. |
 | `count` | `i32` | Antall. Med 0 vises én partikkel som beveger seg langs `spread` med farten `speed`. |
@@ -726,7 +726,7 @@ Leser én del av en innlastet verden, der det dette kallet og kallene før det h
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 585 | 1.31 | server | ingen | `core` | versjonsuavhengig |
+| 585 | 1.35 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -745,7 +745,7 @@ Endrer noe ved en innlastet verden ved tick-barrieren etter et vellykket kall. `
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 586 | 1.31 | server | `world_write` | `core` | versjonsuavhengig |
+| 586 | 1.35 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
@@ -764,7 +764,7 @@ Hva en feature, som et tre, ville satt på et sted, uten å sette det. Det blir 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 587 | 1.31 | server | ingen | `core` | versjonsuavhengig |
+| 587 | 1.35 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
@@ -785,7 +785,7 @@ Leser én del av hvordan en chunk er akkurat nå, uten å laste den inn. `state`
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 588 | 1.31 | server | ingen | `core` | versjonsuavhengig |
+| 588 | 1.35 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -806,7 +806,7 @@ Blokkene, biomene eller lyset i en hel innlastet chunk i ett kall. Gir `not_foun
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 589 | 1.31 | server | ingen | `core` | versjonsuavhengig |
+| 589 | 1.35 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
@@ -827,7 +827,7 @@ Resultat: `bytes`. Seksjonene i chunken fra den laveste. Hver begynner med en by
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 591 | 1.31 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 591 | 1.35 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -846,7 +846,7 @@ Lukker en verden som en plugin har åpnet, mens kallet venter. Med `whole_world`
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 592 | 1.31 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 592 | 1.35 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
@@ -865,7 +865,7 @@ Den neste chunken som venter på denne pluginen, i en verden den åpnet med `mad
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 593 | 1.31 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 593 | 1.35 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -879,7 +879,7 @@ Gir en chunk fra `terrain_next` blokkene og biomene sine, og lar genereringen av
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 594 | 1.31 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 594 | 1.35 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
@@ -900,7 +900,7 @@ Hva en loot table gir, trukket fra pluginens egen tilfeldighet, uten å legge de
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 595 | 1.31 | server | ingen | `core` | versjonsuavhengig |
+| 595 | 1.35 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
@@ -919,7 +919,7 @@ Leser en strukturmal slik filen har den: en fra datapakkene eller fra verdenens 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 596 | 1.31 | server | ingen | `core` | versjonsuavhengig |
+| 596 | 1.35 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -937,7 +937,7 @@ Hva en strukturmal ville satt på et sted, uten å sette det. Chunker som ikke e
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 597 | 1.31 | server | ingen | `core` | versjonsuavhengig |
+| 597 | 1.35 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
@@ -956,7 +956,7 @@ Leser én del av et kart. `view` har midten, `x` og `z`, `scale`, 0 til 4, `dime
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 598 | 1.31 | server | ingen | `core` | versjonsuavhengig |
+| 598 | 1.35 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -975,7 +975,7 @@ Lager et kart eller endrer et, med en gang. Returnerer `not_found` for et kart s
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 599 | 1.31 | server | `world_write` | `core` | versjonsuavhengig |
+| 599 | 1.35 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
@@ -993,7 +993,7 @@ Hva en struktur laget på et sted ville satt i én chunk, uten å sette det. Det
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 624 | 1.31 | server | ingen | `core` | versjonsuavhengig |
+| 624 | 1.35 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -1015,7 +1015,7 @@ Et stykke av en verden som en eldre versjon av Minecraft lagret, slik denne lagr
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 625 | 1.31 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 625 | 1.35 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -1035,7 +1035,7 @@ Laster inn flere chunker før kallet returnerer, slik `chunk_load` laster inn é
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 626 | 1.31 | server | `world_write` | `core` | versjonsuavhengig |
+| 626 | 1.35 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
@@ -1054,7 +1054,7 @@ Flytter mappen til en verden som ikke er åpen, til pluginens datamappe, mens ka
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 665 | 1.31 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 665 | 1.35 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
@@ -1073,7 +1073,7 @@ Sletter mappen til en verden som ikke er åpen, mens kallet venter. Navnet kan b
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 682 | 1.31 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 682 | 1.35 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -1091,7 +1091,7 @@ Kopierer mappen til en verden til et nytt navn, mens kallet venter. Chunkene, sk
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 683 | 1.31 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 683 | 1.35 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);

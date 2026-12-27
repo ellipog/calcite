@@ -92,7 +92,7 @@ Gibt einem Spieler Berechtigungsknoten oder entzieht sie ihm, unabhängig von se
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.31 | region, global, server, live | `player_admin` | `core` | versionsunabhängig |
+| 507 | 1.35 | region, global, server, live | `player_admin` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
@@ -111,7 +111,7 @@ Lässt den Server das Plugin fragen, ob ein Spieler einen Berechtigungsknoten ha
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 650 | 1.31 | region, global, server, live | `player_admin` | `core` | versionsunabhängig |
+| 650 | 1.35 | region, global, server, live | `player_admin` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
@@ -129,7 +129,7 @@ Die von Plugins registrierten und von ihren Befehlen verlangten Berechtigungskno
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 652 | 1.31 | region, global, net, server, live | keine | `core` | versionsunabhängig |
+| 652 | 1.35 | region, global, net, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
@@ -147,7 +147,7 @@ Registriert nach dem Laden des Plugins einen Berechtigungsknoten oder ändert de
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 656 | 1.31 | region, global, net, server, live | keine | `core` | versionsunabhängig |
+| 656 | 1.35 | region, global, net, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_permission_set_default(uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);

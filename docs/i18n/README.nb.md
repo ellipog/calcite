@@ -57,7 +57,7 @@ curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
 
 Du kan [bytte mellom de to](https://calcitemc.com/nb/docs/start#nightlies-and-stable-releases) senere.
 
-[Spill med venner](nb/docs/guide/friends.md) forklarer hvordan andre kobler til. Stegene under gjør det samme for hånd.
+[Minecraft-server for venner](nb/docs/guide/friends.md) forklarer hvordan andre kobler til. Stegene under gjør det samme for hånd.
 
 `eula=true` i disse kommandoene betyr at du godtar [Minecrafts EULA](https://aka.ms/MinecraftEULA) (lisensavtalen).
 
@@ -178,7 +178,7 @@ Calcite skal gjøre det samme som vanilla overalt der en spiller, en farm eller 
 
 ## Dokumentasjon
 
-**Kjør en server:** [Kom i gang](nb/docs/guide/start.md) · [Spill med venner](nb/docs/guide/friends.md) · [Innstillinger](nb/docs/guide/configuration.md) · [Docker og serverpaneler](nb/docs/guide/docker.md) · [Omstart, krasj og drift](nb/docs/hosting.md) · [Forhåndsgenerere chunker](nb/docs/pregen.md) · [Bak en proxy](nb/docs/guide/proxies.md) · [Konsollen](nb/docs/guide/console.md) · [Profilering](nb/docs/guide/profiling.md) · [Opptak og avspilling](nb/docs/guide/recording.md) · [Verdener og vanilla](nb/docs/guide/vanilla.md) · [Kart over verdener og generatorer](nb/docs/guide/maps.md)
+**Kjør en server:** [Kom i gang](nb/docs/guide/start.md) · [Minecraft-server for venner](nb/docs/guide/friends.md) · [Flytt fra vanilla eller Paper](nb/docs/guide/vanilla.md) · [Innstillinger](nb/docs/guide/configuration.md) · [Minecraft-server i Docker](nb/docs/guide/docker.md) · [Egg for Pterodactyl og Pelican](nb/docs/guide/pterodactyl.md) · [Omstart, krasj og drift](nb/docs/hosting.md) · [Slik fikser du lag på serveren](nb/docs/guide/lag.md) · [Profilering av lag på serveren](nb/docs/guide/profiling.md) · [Slik forhåndsgenererer du chunker](nb/docs/pregen.md) · [Bak en proxy](nb/docs/guide/proxies.md) · [Konsollen](nb/docs/guide/console.md) · [Opptak og avspilling](nb/docs/guide/recording.md) · [Kart over verdener og generatorer](nb/docs/guide/maps.md)
 
 **Skriv plugins:** [Din første plugin](nb/docs/plugins/first-plugin.md) · [Plugin-API-et, med alle guidene](nb/plugins/api/HOST_API.md) · [API-referanse](nb/docs/plugins/api/README.md) · [Pakking](nb/docs/plugins/packaging.md) · [WebAssembly](nb/docs/plugins/wasm.md) · [Testing](nb/docs/plugins/testing.md) · [Eksempler](nb/plugins/samples/README.md)
 

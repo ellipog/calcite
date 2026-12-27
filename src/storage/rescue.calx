@@ -182,11 +182,19 @@
 /// server killed halfway through such a stop keeps what it wrote and gets the rest back from the
 /// journal. Once all is written the mark says `all` in the second's place, and nothing of the journal is
 /// used, should it still be there. What's journaled after the mark, should the journal work again as the
-/// stop goes on, is newer than what's written, so it goes in a file with another ID, `Journal.renew`. As the
+/// stop goes on, is newer than what's written, so it goes in a file with another ID, `Journal.renew`. The last
+/// batch of the one before may have failed and be on the disk all the same, and what a storage provider's records
+/// had in it is saved again there on what they had before. So where one there builds on the same as one in that
+/// batch, a recovery leaves the earlier out (CAL-3287). As the
 /// mark says the journal is of this world, its `level.dat` needn't be one the journal saw. What a recovery
 /// itself writes or puts back has a time after the mark as well, so an attempt's marker names the records it
 /// leaves, and a start that goes on with it leaves those and no others. The start whose recovery leaves the
 /// world whole removes the mark, once the journal is gone.
+///
+/// A storage provider's records have no such times. One that shares the journal and has all of it that's its
+/// own is given what the journal never had as the server stops, and first `mark_dimension_past` leaves
+/// `rescue-past-<journal's ID>-in-<its dimension, hashed>`: a recovery then skips that dimension's records in
+/// that journal, whatever else it puts back from it (CAL-2948, D2724).
 ///
 /// **Plugins' data** (D36, CAL-1564) is journaled too: a record keyed `plugins-data/<plugin>/...`,
 /// its payload the file as `plugin.storage` writes it, or nothing for one whose records are all
@@ -2077,6 +2085,8 @@ struct Latest {
     pinned_world: String? = none
     // The changes in whose place the chain has the whole chunk: a journal written again has both.
     replaced: List<(ProviderMutation, SectionEntry?)> = []
+    // Where else a save of the chain's is, by its number: the same one again, or one it stands in place of.
+    copies: List<([u8; 16], JournalRevision)> = []
 }
 
 fn read_spatial_mutation(record: Record, sections: bool) -> (ProviderMutation, SectionEntry?) ! String {
@@ -2806,6 +2816,9 @@ pub fn preview_pinned_recovery(rescue: String, world: String, level: String, wor
 const PAST: str = "rescue-past-"
 const PAST_ALL: str = "all"
 
+// What comes after a journal's ID, and before what stands for a dimension, where only that is past it.
+const PAST_IN: str = "-in-"
+
 // That the world is written past the journal `id`.
 struct Past {
     id: String
@@ -2905,6 +2918,40 @@ pub fn mark_stores_past(world: String, rescue: String) -> bool {
     return said
 }
 
+// The start of the names of the marks that say so of one dimension, for the journal `id`.
+fn past_in(id: String) -> String { return "{PAST}{id}{PAST_IN}" }
+
+// What stands for `dimension` in such a name, where its own could be too long.
+fn past_name(dimension: String) -> String { return hex(sha256(dimension.to_bytes()))[..32].copy() }
+
+/// Says in the world's folder that the storage provider of `dimension` has all that any of the saver's
+/// journals in `rescue` holds of it, and may have newer saves, so a start skips it there. `ids` are the
+/// journals the saver knows of. Whether it's said of each of them, and of each that's in the folder
+/// (CAL-2948).
+pub fn mark_dimension_past(world: String, rescue: String, ids: List<String>, dimension: String) -> bool {
+    var all = Set<String>()
+    for id in ids { all.insert(id.copy()) }
+    let ok(found) = listed_journals(rescue) else return false
+    for (prefix, _, file) in found {
+        if prefix != SAVER { continue }
+        let ok(m) = metadata(file.copy()) else return false
+        // Its header is all that's needed. A recovery takes nothing from a file without one.
+        let ok(start) = read_part(file, 0, usize.wrap(m.size.min(4096))) else return false
+        if let h = read_journal(start).header { all.insert(h.id.copy()) }
+    }
+    for id in all {
+        let mark = join(world.copy(), "{past_in(id)}{past_name(dimension)}")
+        if exists(mark.copy()) { continue }
+        let temp = "{mark}{PART}"
+        if let err(_) = write_parts(temp.copy(), [], true) { return false }
+        if let err(_) = rename_synced(temp.copy(), mark) {
+            forget(temp)
+            return false
+        }
+    }
+    return true
+}
+
 /// The second and the millisecond since 1970 of the mark that `mark_past` made for the journal `id`: a chunk
 /// saved before the one, and a file with a time not after the other, count as older than what the journal
 /// has of them. None where there's no such mark.
@@ -2932,7 +2979,7 @@ pub fn mark_all_past(world: String, id: String) {
     let ok(names) = listed(world.copy()) else return
     let all = "{PAST}{id}-{PAST_ALL}"
     for name in names {
-        if name.starts_with("{PAST}{id}-") and name != all and not name.ends_with(PART) {
+        if name.starts_with("{PAST}{id}-") and name != all and not name.ends_with(PART) and not name.starts_with(past_in(id)) {
             if let err(_) = rename_synced(join(world.copy(), name.copy()), join(world.copy(), all.copy())) { return }
         }
     }
@@ -3195,6 +3242,43 @@ const MANY: usize = 500
 const COMPARING: usize = 1
 const WRITING: usize = 2
 const CHECKING: usize = 3
+
+// The ID of the journal that goes on from the one with the ID `id` once that's marked as older than the world.
+fn renewed_id(id: String) -> String { return hex(sha256("{id} renewed".to_bytes())) }
+
+// From where on what `chain` has of a record was never taken: a save of it in a journal that `renew` made,
+// `mutation`, builds on what one there does, so the batch that one was in had failed, though it's on the disk.
+// None where there's no such save, or where any of them, or of their `copies`, is in another batch than one of
+// `last_ones`, the last of each journal before it: that's no failed batch, and two saves on the same one then stop
+// the start (CAL-3287).
+fn failed_from(chain: List<(ProviderMutation, JournalRevision, SectionEntry?)>, copies: List<([u8; 16], JournalRevision)>, mutation: ProviderMutation, entry: SectionEntry?, last_ones: List<(u64, u64)>) -> usize? {
+    if last_ones.is_empty() { return none }
+    for i in 0..chain.len() {
+        if chain[i].0.base != mutation.base { continue }
+        if chain[i].0 == mutation and chain[i].2 == entry { return none }
+        for (one, its, _) in chain[i..] {
+            if its.prefix != SAVER or not last_ones.contains((its.file, its.batch)) { return none }
+            for (next, copy) in copies {
+                if next == one.next and (copy.prefix != SAVER or not last_ones.contains((copy.file, copy.batch))) { return none }
+            }
+        }
+        return some(i)
+    }
+    return none
+}
+
+// `batches`, whose records are from `places`, without those in `failed`.
+fn without_failed(batches: List<Batch>, places: List<List<JournalRevision>>, failed: List<JournalRevision>) -> List<Batch> {
+    var out = List<Batch>()
+    for i in 0..batches.len() {
+        var records = List<Record>()
+        for j in 0..batches[i].records.len() {
+            if not failed.contains(places[i][j]) { records.push(batches[i].records[j].copy()) }
+        }
+        if not records.is_empty() { out.push(Batch { seq: batches[i].seq, tick: batches[i].tick, records: records }) }
+    }
+    return out
+}
 
 // How far a recovery is, which the log says every few seconds: a long one looked like a server that hangs, and
 // one that's killed starts over (CAL-3290). One with little to put back says nothing, however long it takes, as
@@ -3483,6 +3567,14 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
     var ordinary_journal = false
     var ordinary_batches = false
     var deferred_batches = List<Batch>()
+    // Where each record of those is from.
+    var deferred_from = List<List<JournalRevision>>()
+    // The saver's journal that's read: its ID and its last batch so far, by its file and number. And the last
+    // batches of those before it that `renew` had it go on from, any of which may have failed (CAL-3287).
+    var reading: (String, (u64, u64)?)? = none
+    var last_ones = List<(u64, u64)>()
+    // The saves left out, as the batch they're in had failed.
+    var failed_saves = List<JournalRevision>()
     var player_worlds = Set<String>()
     for (prefix, _, _) in journals {
         if prefix.starts_with(DEFERRED) {
@@ -3497,6 +3589,11 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
     }
     let marks = match marks_in(world) {
         ok(m) => m,
+        err(e) => return cant_read(rescue, e, loc, mut stuck),
+    }
+    // Those of one dimension each.
+    let dimension_marks = match listed(world.copy()) {
+        ok(all) => all.filter(|name| name.starts_with(PAST) and name.contains(PAST_IN) and not name.ends_with(PART)),
         err(e) => return cant_read(rescue, e, loc, mut stuck),
     }
     var marked = false
@@ -3551,9 +3648,25 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
         for i in 0..marks.len() {
             if marks[i].id == h.id and (past == none or marks[i].from == none) { past = some(i) }
         }
-        marked = marked or past != none
+        // What starts the names of the marks that a dimension is past this journal.
+        let within = past_in(h.id)
+        let some_past = dimension_marks.any(|mark| mark.starts_with(within))
+        marked = marked or past != none or some_past
         others = others or not of_store(prefix)
         let saver = prefix == SAVER or deferred
+        if prefix == SAVER {
+            var its_last: (u64, u64)? = none
+            if let (id, last) = reading {
+                if id == h.id {
+                    its_last = last
+                } else if renewed_id(id) == h.id {
+                    if let its = last { last_ones.push(its) }
+                } else {
+                    last_ones = []
+                }
+            }
+            reading = some((h.id.copy(), its_last))
+        }
         loop {
             stores.moved_on()
             let b = match pieces.next() {
@@ -3562,9 +3675,11 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
                 err(e) => return waits(rescue, "{name} can't be read: {e}", half_applied, loc, mut stuck),
             }
             batches += 1
+            if prefix == SAVER { reading = some((h.id.copy(), some((number, b.seq)))) }
             ordinary_batches = ordinary_batches or not deferred
             let player = saver and b.records.any(|rec| rec.kind == KIND_FILE and rec.key.starts_with("players/data/"))
             var deferred_records = List<Record>()
+            var deferred_places = List<JournalRevision>()
             if b.tick > tick {
                 tick = b.tick
             }
@@ -3587,14 +3702,18 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
                             break
                         },
                     }
+                    let mutating = JournalRevision { tick: rec.tick, saver: saver, prefix: prefix.copy(), file: number, batch: b.seq, index: i }
                     if shared {
                         let dimension = shared_dimension(rec.key)
+                        // Its provider has this and newer (CAL-2948).
+                        if some_past and dimension_marks.contains("{within}{past_name(dimension)}") { continue }
                         if player { player_worlds.insert(dimension.copy()) }
                         if unavailable.contains(dimension) {
                             if player {
                                 return unfinished(rescue, "{name}: pinned world {dimension} has a pending player write", loc, mut lines)
                             }
                             deferred_records.push(rec.copy())
+                            deferred_places.push(mutating.copy())
                         }
                     }
                     if mutation.payload.is_empty() {
@@ -3603,9 +3722,9 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
                             break
                         }
                     }
-                    let mutating = JournalRevision { tick: rec.tick, saver: saver, prefix: prefix.copy(), file: number, batch: b.seq, index: i }
                     var chain = List<(ProviderMutation, JournalRevision, SectionEntry?)>()
                     var replaced = List<(ProviderMutation, SectionEntry?)>()
+                    var copies = List<([u8; 16], JournalRevision)>()
                     if let prev = latest.remove(rec.key) {
                         if prev.chain.is_empty() or prev.pinned_world != pin {
                             problem = some("{name}: {rec.key}: mixed provider and legacy records")
@@ -3613,23 +3732,37 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
                         }
                         chain = prev.chain
                         replaced = prev.replaced
+                        copies = prev.copies
                     } else {
                         order.push(rec.key.copy())
+                    }
+                    if prefix == SAVER {
+                        if let from = failed_from(chain, copies, mutation, entry, last_ones) {
+                            while chain.len() > from {
+                                let (one, its, _) = chain.pop()!
+                                failed_saves.push(its)
+                                for (next, copy) in copies { if next == one.next { failed_saves.push(copy.copy()) } }
+                                copies.retain(|c| c.0 != one.next)
+                            }
+                        }
                     }
                     if chain.any(|pair| pair.0.next == mutation.next) {
                         let last = chain.len() - 1
                         if section_retry(entry, chain[last].2) {
                             replaced.push((chain[last].0.copy(), chain[last].2.copy()))
+                            copies.push((mutation.next, chain[last].1.copy()))
                             chain[last] = (mutation.copy(), mutating, entry)
                         } else if not chain.any(|pair| pair.0 == mutation and pair.2 == entry) and not replaced.any(|pair| pair.0 == mutation and pair.1 == entry) {
                             problem = some("{name}: {rec.key}: a provider revision was reused")
                             break
+                        } else {
+                            copies.push((mutation.next, mutating))
                         }
                     } else {
                         chain.push((mutation.copy(), mutating, entry))
                     }
                     let payload = chain[chain.len() - 1].0.payload.copy()
-                    latest.insert(rec.key.copy(), Latest { tick: rec.tick, payload: payload, chain: chain, pinned_world: pin, replaced: replaced })
+                    latest.insert(rec.key.copy(), Latest { tick: rec.tick, payload: payload, chain: chain, pinned_world: pin, replaced: replaced, copies: copies })
                     continue
                 }
                 if latest.contains(rec.key) and not latest[rec.key].chain.is_empty() {
@@ -3669,6 +3802,7 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
             }
             if not deferred_records.is_empty() {
                 deferred_batches.push(Batch { seq: b.seq, tick: b.tick, records: deferred_records })
+                deferred_from.push(deferred_places)
             }
             if problem != none {
                 break
@@ -3678,6 +3812,7 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
             break
         }
     }
+    if not failed_saves.is_empty() { deferred_batches = without_failed(deferred_batches, deferred_from, failed_saves) }
     stores.moved_on()
     if problem == none and batches == 0 and half_applied {
         problem = some(String("its journal holds no batch"))
@@ -6743,6 +6878,23 @@ impl JournalReplay for LiveProviderJournal {
         return went
     }
 
+    fn leave(mut self) -> bool {
+        var from = self.journal.value.share()
+        var put = from.sender()
+        var journal = from.wait()!
+        // One that a power cut brought back would have a start find the provider past it.
+        var gone = journal.clean_for_good()
+        put.send(journal)
+        var section_from = self.sections.value.share()
+        var section_put = section_from.sender()
+        var section = section_from.wait()!
+        if let log = mut section {
+            gone = log.clean_for_good() and gone
+        }
+        section_put.send(section)
+        return gone
+    }
+
     fn sync_mutation(mut self, id: StoreId, kind: RecordKind, pos: ChunkPos, nbt: List<u8>?, revision: ProviderRevision) -> JournalWrite ! String {
         let writes = try self.sync_mutation_batch(id, kind, [(pos, nbt.copy(), revision)])
         return writes[0].copy()
@@ -7311,6 +7463,10 @@ pub struct Journal {
     // number of the first file with that ID, or 0.
     renewed: bool = false
     renewed_at: u64 = 0
+    // Its files with an ID before that, or that `clean` couldn't remove, how much of each is synced, and the keys
+    // of what those have, where that may be a storage provider's (CAL-3287).
+    before: List<(String, u64)> = []
+    keys_before: Set<String> = Set<String>()
     // For tests: how many batches are to work yet, then how many after them can't be synced.
     syncs_that_work: u32 = 0
     syncs_that_fail: u32 = 0
@@ -8095,8 +8251,26 @@ impl Journal {
     /// Has the next batch start a file with another ID, with nothing of those before it, which stay as
     /// they are: `mark_past` marked them, and what's added from now on isn't older than the world.
     pub fn renew(mut self) {
-        self.setup.id = hex(sha256("{self.setup.id} renewed".to_bytes()))
+        // With nothing in one of its ID yet, its files are those that are noted already.
+        self.note_before()
+        self.setup.id = renewed_id(self.setup.id)
         self.renewed = true
+    }
+
+    // Notes its files and their keys as those from before, but where they're noted already.
+    fn note_before(mut self) {
+        if self.renewed { return }
+        for f in self.closed { self.before.push((f.path.copy(), f.size)) }
+        let current = self.current_path.copy()
+        if let name = current { self.before.push((name, self.size)) }
+        if self.shared { for (key, _) in self.meta { self.keys_before.insert(key.copy()) } }
+    }
+
+    /// Lets go of what it knows of its files from before, as some of them are gone: what's in the others may build
+    /// on what was in those.
+    pub fn forget_before(mut self) {
+        self.before = []
+        self.keys_before = Set<String>()
     }
 
     /// Whether nothing has been put in a file with its ID yet, after `renew`.
@@ -8664,11 +8838,48 @@ impl Journal {
     // The number of the last full save whose base is done, its files on the disk.
     fn last_base(self) -> u64 { return self.unsaved_from ?? self.gen }
 
-    /// The keys of the records it has that are in one of `folders`, by `dimension_of`.
+    /// The keys of the records it has that are in one of `folders`, by `dimension_of`, and of a storage provider's
+    /// in its files from before.
     pub fn keys_in(self, folders: List<String>) -> List<String> {
         var out = List<String>()
+        for key in self.keys_before {
+            if not self.meta.contains(key) and folders.contains(dimension_of(key)) { out.push(key.copy()) }
+        }
         for (key, _) in self.meta {
             if folders.contains(dimension_of(key)) { out.push(key.copy()) }
+        }
+        return out
+    }
+
+    /// Every record of a storage provider's that its files have, those before `renew` too, of each of `keys` and
+    /// of all in `folders`, as they have them and in their order, for the journal after it once this one is
+    /// removed (CAL-3287).
+    pub fn provider_records(self, keys: Set<String>, folders: List<String>) -> List<List<Record>> ! String {
+        var wanted = LinkedMap<String, List<Record>>()
+        var files = List<(String, u64)>()
+        for (name, size) in self.before {
+            if exists(name.copy()) { files.push((name.copy(), size)) }
+        }
+        if not self.renewed {
+            for f in self.closed { files.push((f.path.copy(), f.size)) }
+            if let current = self.current_path { files.push((current.copy(), self.size)) }
+        }
+        for (name, size) in files {
+            let file = match open_read(name.copy()) {
+                ok(f) => f,
+                err(e) => fail "{name}: {e}",
+            }
+            var source = Source { number: 0, path: name.copy(), size: size, file: file }
+            var refused: String? = none
+            if let err(e) = read_records(mut source, keys, folders, mut wanted) { refused = some("{e}") }
+            close_quietly(source.file)
+            if let why = refused { fail "{name}: {why}" }
+        }
+        var found = List<String>()
+        for (key, _) in wanted { found.push(key.copy()) }
+        var out = List<List<Record>>()
+        for key in found {
+            if let its = wanted.remove(key) { out.push(its) }
         }
         return out
     }
@@ -8715,9 +8926,26 @@ impl Journal {
         return out
     }
 
-    /// A clean stop: every journal of its prefix removed, up to one that can't be.
+    /// A clean stop: every journal of its prefix removed, up to one that can't be. `provider_records` still reads
+    /// those that are left.
     pub fn clean(mut self) {
         self.drop_all()
+    }
+
+    /// The same, with every one gone even if the power's cut right after: whether it is.
+    pub fn clean_for_good(mut self) -> bool {
+        self.close()
+        var gone = true
+        // The oldest first, as those after it have the newer records of what's in it.
+        for (_, file) in journal_files(self.setup.folder.copy(), self.setup.prefix.copy()) {
+            if remove_synced(file.copy()) != none {
+                gone = false
+                break
+            }
+        }
+        self.drop_all()
+        let ok(left) = self.left_behind() else return false
+        return gone and left.is_empty()
     }
 
     /// Lets go of the file it writes, which stays as it is, as the process ending would: for one
@@ -8738,16 +8966,39 @@ impl Journal {
 
     // The journal files of its prefix removed, up to one that can't be, and what it held forgotten.
     fn drop_all(mut self) {
+        self.note_before()
         self.close()
         self.publish()
         self.last_ok = false
         remove_oldest_first(self.setup.folder.copy(), self.setup.prefix.copy())
         self.know_held()
+        self.before.retain(|file| exists(file.0.copy()))
+        if self.before.is_empty() { self.keys_before = Set<String>() }
         self.meta = Map<String, LatestMeta>()
         self.order = []
         self.size = 0
         self.seq = 0
         release_thread_mem()
+    }
+}
+
+// Adds a storage provider's records in `from`, a file of a journal's, of `keys` and all in `folders`, to those
+// `out` has of the same key.
+fn read_records(from: mut Source, keys: Set<String>, folders: List<String>, out: mut LinkedMap<String, List<Record>>) ! Error {
+    let start = MAGIC.to_bytes().len()
+    if not try from.need(start, READ_PIECE) { fail "it's cut short" }
+    from.pos = start
+    loop {
+        let (whole, batch) = try from.next(0, READ_PIECE)
+        if not whole { fail "it's damaged" }
+        let heads = batch else return
+        for r in heads.records {
+            if not shared_kind(r.kind) or not (keys.contains(r.key) or folders.contains(dimension_of(r.key))) { continue }
+            let bytes = try from.file.read_part(r.at, r.len)
+            if bytes.len() != r.len or crc32c_range(bytes, 0, bytes.len()) != r.sum { fail "it's damaged" }
+            if not out.contains(r.key) { out.insert(r.key.copy(), []) }
+            out[r.key].push(Record { kind: r.kind, tick: r.tick, key: r.key.copy(), payload: bytes })
+        }
     }
 }
 
