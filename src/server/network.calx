@@ -7854,13 +7854,14 @@ struct RidersLeft {
     // The last first, each taken off as it's read.
     riders: List<Tag>
     read: i32 = 0
-    // The place in the group of what they ride, and the reporter it was read under.
-    under: usize
+    // The place in the group of what they ride, none where that's gone, and the reporter it was read
+    // under.
+    under: usize?
     at: usize
 }
 
 impl RidersLeft {
-    fn new(riders: own List<Tag>, under: usize, at: usize) -> RidersLeft {
+    fn new(riders: own List<Tag>, under: usize?, at: usize) -> RidersLeft {
         var turned = riders
         turned.reverse()
         return RidersLeft { riders: turned, under: under, at: at }
@@ -8050,13 +8051,23 @@ fn read_with_body(e: own ReadEntity, b: own Body) -> ReadEntity {
     }
 }
 
+// Whether the entity `tag` saves is of a type that isn't the game's own.
+fn of_a_plugin(tag: JavaHashMap<String, Tag>) -> bool {
+    let Tag.Str(name) = tag.find("id") else return false
+    return match Identifier.read_codec(name) {
+        ok(id) => id.namespace != "minecraft",
+        err(_) => false,
+    }
+}
+
 // What was read, `group`, each with what it rides by its place among them, made to ride it, as
 // `startRiding(force)` has them, before any's added (D708): each rider's vehicle set, and each
 // vehicle's riders in order, which each rider's told of; and each rider stood up,
 // `setPose(STANDING)`, as a mannequin read crouching is (CAL-485). One whose vehicle takes
-// nothing, a marker, an ominous item spawner, a leash knot, a lightning bolt or a plugin's
-// entity (CAL-1592), `couldAcceptPassenger`, rides nothing, and as it's added with what it rode,
-// `addFreshEntityWithPassengers`, it's left out, with what rides it (CAL-518).
+// nothing, a marker, an ominous item spawner, a leash knot or a lightning bolt,
+// `couldAcceptPassenger`, rides nothing, and as it's added with what it rode,
+// `addFreshEntityWithPassengers`, it's left out, with what rides it (CAL-518). A plugin's entity
+// takes whatever rode it, as anything can be forced on it in play (CAL-3408).
 fn linked(group: own List<(ReadEntity, usize?)>) -> List<ReadEntity> {
     var ids = List<i32?>()
     var unders = List<usize?>()
@@ -8068,7 +8079,6 @@ fn linked(group: own List<(ReadEntity, usize?)>) -> List<ReadEntity> {
         riders.push(List<i32>())
         refused.push(match e {
             ReadEntity.Prop(p) => p.kind == MARKER,
-            ReadEntity.Custom(_) => true,
             ReadEntity.Omen(_) => true,
             ReadEntity.Knot(_) => true,
             ReadEntity.Bolt(_) => true,
@@ -11528,6 +11538,8 @@ pub struct Network {
     // While a joining player's saved vehicle is read, the UUIDs of its entities read so far, each
     // added as it's read, `addWithUUID`, `spawn_saved_vehicle`; none otherwise (CAL-510).
     vehicle_seen: List<(i64, i64)>? = none
+    // Whether a plugin's entity that was read since couldn't be, as its plugin is gone (CAL-3408).
+    plugin_entity_gone: bool = false
     // The piglins to tell of what hurt one of them, `broadcastAngerTarget` and
     // `broadcastUniversalAnger`, once its level's entities are back, `put_entities` (CAL-200).
     piglin_alerts: List<PiglinAlert> = List<PiglinAlert>()
@@ -47513,7 +47525,9 @@ impl Network {
             self.reading_at = self.reading_child(Step.Field(String("Entity")))
         }
         self.vehicle_seen = some(List<(i64, i64)>())
+        self.plugin_entity_gone = false
         let group = self.entities_with_riders(d, entity, mut lines)
+        let seat_gone = self.plugin_entity_gone
         self.vehicle_seen = none
         self.reading_at = vehicle_at
         // `Attach`, read once there's a vehicle.
@@ -47553,6 +47567,8 @@ impl Network {
         }
         if con.player.vehicle == none {
             self.logs.push(Entry.warn(String("Couldn't reattach entity to player")))
+            // Where a plugin's entity among them can't be read, the rest stay without it (CAL-3408).
+            if seat_gone { return }
             var after = self.take_entities(d)
             for id in going {
                 if after.list.place(id) != none {
@@ -71191,7 +71207,7 @@ impl Network {
         if let m = loaded {
             if not riders.is_empty() {
                 group.push((ReadEntity.Mob(m.copy()), none))
-                self.place_riders(d, riders, mut group, mut lines)
+                self.place_riders(d, riders, some(0), mut group, mut lines)
                 for k in 1..group.len() {
                     let (rider, under) = group[k].copy()
                     if let rb = read_body(rider) {
@@ -73283,7 +73299,7 @@ impl Network {
         if let m = loaded {
             if not riders.is_empty() {
                 group.push((ReadEntity.Mob(m.copy()), none))
-                self.place_riders(d, riders, mut group, mut lines)
+                self.place_riders(d, riders, some(0), mut group, mut lines)
                 for k in 1..group.len() {
                     let (rider, under) = group[k].copy()
                     if let rb = read_body(rider) {
@@ -92620,14 +92636,18 @@ impl Network {
     fn entities_placed_in(mut self, d: usize, input: own EntityRoot, lines: mut List<Entry>) -> List<(ReadEntity, usize?)> {
         var out = List<(ReadEntity, usize?)>()
         let (lowest, riders) = self.entity_placed(d, input, mut lines)
-        let root = lowest else return out
+        let root = lowest else {
+            self.place_riders(d, riders, none, mut out, mut lines)
+            return out
+        }
         out.push((root, none))
-        self.place_riders(d, riders, mut out, mut lines)
+        self.place_riders(d, riders, some(0), mut out, mut lines)
         return out
     }
 
     // The entity of `input` alone, none where it isn't added, and what's left to read of what rides it,
-    // nothing where it's kept as it was, with its passengers in it.
+    // nothing where it's kept as it was, with its passengers in it. What rides a plugin's that can't be
+    // read, as its plugin is gone, stays where it was saved, riding nothing (CAL-3408).
     fn entity_placed(mut self, d: usize, input: own EntityRoot, lines: mut List<Entry>) -> (ReadEntity?, List<Tag>) {
         let EntityRoot { original: original, bare: bare, riders: riders, problems: problems, reporter: _ } = input
         // An item whose stack is nothing, discarded as it's read, is in a summon's tree all the
@@ -92644,7 +92664,11 @@ impl Network {
                 kept = some(ReadEntity.Item(it))
             }
         }
-        let root = kept else return (none, [])
+        let root = kept else {
+            if not of_a_plugin(bare) { return (none, []) }
+            self.plugin_entity_gone = true
+            return (none, riders.filter(|r| if let Tag.Compound(m) = r { m.contains("Pos") } else { false }))
+        }
         // Where a joining player's saved vehicle is read, one whose UUID is loaded already, or
         // was read before it there, isn't added, `addWithUUID`, so what rides it isn't read,
         // `loadEntityRecursive` (CAL-510).
@@ -92677,16 +92701,16 @@ impl Network {
         return (some(root), riders)
     }
 
-    // The passengers `riders` of the first of `out`, `loadPassengersRecursive` (D708), each read
-    // with theirs after it, put after it with the place of what they ride. What's left to read is
-    // kept in a list, as a call for each one on top of the other would run out of stack in a tall
-    // one, and stop the server each time its chunk is read (CAL-3012).
-    fn place_riders(mut self, d: usize, riders: List<Tag>, out: mut List<(ReadEntity, usize?)>, lines: mut List<Entry>) {
+    // The passengers `riders` of what's at `under_all` in `out`, or of nothing that's there,
+    // `loadPassengersRecursive` (D708), each read with theirs after it, put after it with the place of
+    // what they ride. What's left to read is kept in a list, as a call for each one on top of the other
+    // would run out of stack in a tall one, and stop the server each time its chunk is read (CAL-3012).
+    fn place_riders(mut self, d: usize, riders: List<Tag>, under_all: usize?, out: mut List<(ReadEntity, usize?)>, lines: mut List<Entry>) {
         // Each read under its own reporter, `childrenListOrEmpty`'s `.Passengers[i]` (CAL-853).
         let began = self.begin_reading()
         let parent = self.reading_at
         var left = List<RidersLeft>()
-        left.push(RidersLeft.new(riders.copy(), 0, parent))
+        left.push(RidersLeft.new(riders.copy(), under_all, parent))
         while not left.is_empty() {
             let last = left.len() - 1
             let tag = left[last].riders.pop() else {
@@ -92702,9 +92726,12 @@ impl Network {
             var root = EntityRoot { bare: m, reporter: at }
             root.split()
             let (rider, theirs) = self.entity_placed(d, root, mut lines)
-            let e = rider else continue
-            let under: usize? = if read_id(e) == none { none } else { some(left[last].under) }
-            let place = out.len()
+            let e = rider else {
+                if not theirs.is_empty() { left.push(RidersLeft.new(theirs, none, at)) }
+                continue
+            }
+            let under: usize? = if read_id(e) == none { none } else { left[last].under }
+            let place = some(out.len())
             out.push((e, under))
             if not theirs.is_empty() {
                 left.push(RidersLeft.new(theirs, place, at))
@@ -92726,7 +92753,7 @@ impl Network {
         group.push((root, none))
         var lines = List<Entry>()
         self.keep_discarded = true
-        self.place_riders(d, riders, mut group, mut lines)
+        self.place_riders(d, riders, some(0), mut group, mut lines)
         self.keep_discarded = false
         for e in lines {
             self.logs.push(e.copy())
