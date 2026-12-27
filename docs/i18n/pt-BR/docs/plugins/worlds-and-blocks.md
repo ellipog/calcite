@@ -386,6 +386,8 @@ fn list(ctx: RegionCtx) ! AbiError {
 - Um menu aberto mostra a pilha nova no mesmo tick. Um jogador que pegou a pilha antes fica com ela, e a edição então encontra um conflito, então nada é duplicado.
 - O que desfaz uma edição dessas é lido e posto na fila como qualquer outro.
 
+Para conferir as alterações antes de desfazê-las, chame `row.slots()` em cada linha de `rows_in`. Cada `SlotEdit` indica o slot, a pilha a restaurar e o conteúdo esperado. O slot `-1` contém os demais dados da entidade de bloco. Se `stack` estiver vazio, o slot será esvaziado. Em `expect`, `none` aceita qualquer conteúdo e `some([])` exige que o slot esteja vazio. Linhas de outros tipos retornam uma lista vazia.
+
 `/guard_chests` começa a registrar, e `/give_back` desfaz o que foi movido desde então. Um slot que mudou várias vezes é definido uma só vez, pois as partes de uma edição grande andam lado a lado:
 
 ```calx
