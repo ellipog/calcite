@@ -1,6 +1,6 @@
 ---
 title: Köra Calcite
-description: Installation, inställningar, förgenerering, proxyer, konsolen och profilering.
+description: Guider till att köra en Minecraft-server med Calcite. Installation, vänner, flytt från vanilla eller Paper, Docker, Pterodactyl, lagg, pluginer och inställningar.
 ---
 
 # Köra Calcite
@@ -21,18 +21,20 @@ På Linux och macOS förblir spelarna anslutna medan servern startar om med en n
 ## Sidor {#pages}
 
 1. [Kom igång](start.md)
-2. [Spela med vänner](friends.md)
-3. [Inställningar](configuration.md)
-4. [Omstarter, krascher och hosting](../hosting.md)
-5. [Så startar du om en Minecraft-server utan att sparka ut spelarna](restart-without-kicking.md)
-6. [Docker och hostingpaneler](docker.md)
-7. [Förgenerera chunkar](../pregen.md)
-8. [Bakom en proxy](proxies.md)
-9. [Konsolen](console.md)
-10. [Installera pluginer](installing-plugins.md)
-11. [Så kör du en Create-server med pluginer](create-server.md)
-12. [Inspelning och uppspelning](recording.md)
-13. [Världar och vanilla](vanilla.md)
-14. [Kartor över världar och generatorer](maps.md)
-15. [Profilering](profiling.md)
-16. [Din första native Calx-plugin](../plugins/first-plugin.md)
+2. [Minecraft-server för vänner](friends.md)
+3. [Flytta från vanilla eller Paper](vanilla.md)
+4. [Inställningar](configuration.md)
+5. [Omstarter, krascher och hosting](../hosting.md)
+6. [Så startar du om en Minecraft-server utan att sparka ut spelarna](restart-without-kicking.md)
+7. [Minecraft-server i Docker](docker.md)
+8. [Ägg för Pterodactyl och Pelican](pterodactyl.md)
+9. [Så fixar du lagg på servern](lag.md)
+10. [Profilering av lagg på servern](profiling.md)
+11. [Så förgenererar du chunkar](../pregen.md)
+12. [Bakom en proxy](proxies.md)
+13. [Konsolen](console.md)
+14. [Installera pluginer](installing-plugins.md)
+15. [Så kör du en Create-server med pluginer](create-server.md)
+16. [Inspelning och uppspelning](recording.md)
+17. [Kartor över världar och generatorer](maps.md)
+18. [Din första native Calx-plugin](../plugins/first-plugin.md)

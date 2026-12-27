@@ -1,6 +1,6 @@
 ---
 title: Rodando o Calcite
-description: Instalação, configuração, pré-geração, proxies, console e profiling.
+description: Guias para rodar um servidor de Minecraft com o Calcite. Instalação, amigos, migração do vanilla ou do Paper, Docker, Pterodactyl, lag, plugins e configurações.
 ---
 
 # Rodando o Calcite
@@ -21,18 +21,20 @@ No Linux e no macOS, os jogadores continuam conectados enquanto o servidor reini
 ## Páginas {#pages}
 
 1. [Primeiros passos](start.md)
-2. [Jogar com amigos](friends.md)
-3. [Configuração](configuration.md)
-4. [Reinícios, crashes e hospedagem](../hosting.md)
-5. [Como reiniciar um servidor de Minecraft sem expulsar os jogadores](restart-without-kicking.md)
-6. [Docker e painéis de hospedagem](docker.md)
-7. [Pré-geração de chunks](../pregen.md)
-8. [Atrás de um proxy](proxies.md)
-9. [O console](console.md)
-10. [Instalar plugins](installing-plugins.md)
-11. [Como montar um servidor de Create com plugins](create-server.md)
-12. [Gravação e replay](recording.md)
-13. [Mundos e vanilla](vanilla.md)
-14. [Mapas de mundos e geradores](maps.md)
-15. [Profiling](profiling.md)
-16. [Seu primeiro plugin nativo em Calx](../plugins/first-plugin.md)
+2. [Servidor de Minecraft para jogar com amigos](friends.md)
+3. [Migrar do vanilla ou do Paper](vanilla.md)
+4. [Configuração](configuration.md)
+5. [Reinícios, crashes e hospedagem](../hosting.md)
+6. [Como reiniciar um servidor de Minecraft sem expulsar os jogadores](restart-without-kicking.md)
+7. [Servidor de Minecraft no Docker](docker.md)
+8. [Egg para Pterodactyl e Pelican](pterodactyl.md)
+9. [Como tirar o lag do servidor](lag.md)
+10. [Analisar o lag do servidor](profiling.md)
+11. [Como pré-gerar chunks](../pregen.md)
+12. [Atrás de um proxy](proxies.md)
+13. [O console](console.md)
+14. [Instalar plugins](installing-plugins.md)
+15. [Como montar um servidor de Create com plugins](create-server.md)
+16. [Gravação e replay](recording.md)
+17. [Mapas de mundos e geradores](maps.md)
+18. [Seu primeiro plugin nativo em Calx](../plugins/first-plugin.md)

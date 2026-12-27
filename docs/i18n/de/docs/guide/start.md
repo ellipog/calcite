@@ -33,7 +33,7 @@ curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
 
 Eine stabile Version passt zu dir, wenn dir ein Build, der eine Zeit lang nur Fehlerbehebungen erhalten hat, lieber ist als die neuesten Funktionen. Unter [Nightly-Builds und stabile Versionen](#nightlies-and-stable-releases) erfährst du, wie du später wechselst.
 
-Das Installationsprogramm lädt den Build für deinen Prozessor herunter und prüft die SHA-256-Prüfsumme. Es fragt dich nach dem Installationsordner, nach Nightly-Builds oder stabilen Versionen, dem Servernamen und deinem Minecraft-Namen. Du legst fest, wer beitreten darf, und entscheidest, ob du der Minecraft-EULA zustimmst. Mit der Eingabetaste übernimmst du den jeweiligen Vorschlag. Wenn du weitere Einstellungen vornehmen möchtest, kannst du auch Spielmodus, Schwierigkeit, Welttyp, Seed, Spielerlimit, Sichtweite und Port festlegen. Belegt ein anderer Server bereits Port 25565, schlägt das Programm den nächsten freien Port vor. Am Ende zeigt es dir die Serveradresse an oder erklärt, warum der Server nicht starten konnte. Die Leiste unten im Serverfenster gehört zu [`console-dashboard`](console.md#the-dashboard). Wie andere deinen Server erreichen, erfährst du unter [Mit Freunden spielen](friends.md).
+Das Installationsprogramm lädt den Build für deinen Prozessor herunter und prüft die SHA-256-Prüfsumme. Es fragt dich nach dem Installationsordner, nach Nightly-Builds oder stabilen Versionen, dem Servernamen und deinem Minecraft-Namen. Du legst fest, wer beitreten darf, und entscheidest, ob du der Minecraft-EULA zustimmst. Mit der Eingabetaste übernimmst du den jeweiligen Vorschlag. Wenn du weitere Einstellungen vornehmen möchtest, kannst du auch Spielmodus, Schwierigkeit, Welttyp, Seed, Spielerlimit, Sichtweite und Port festlegen. Belegt ein anderer Server bereits Port 25565, schlägt das Programm den nächsten freien Port vor. Am Ende zeigt es dir die Serveradresse an oder erklärt, warum der Server nicht starten konnte. Die Leiste unten im Serverfenster gehört zu [`console-dashboard`](console.md#the-dashboard). Wie andere deinen Server erreichen, erfährst du unter [Minecraft-Server für Freunde](friends.md).
 
 - Unter Windows landet der Server im Ordner `calcite` in deinem Benutzerverzeichnis. Auf dem Desktop und im Startmenü findest du jeweils eine Verknüpfung. Du brauchst keine Administratorrechte.
 - Unter Linux liegt der Server in `~/calcite`. Mit systemd kann er im Hintergrund laufen und beim Hochfahren automatisch starten. Mit `~/calcite/manage` startest und stoppst du ihn, verfolgst das Log und führst Konsolenbefehle aus. Installierst du ihn als root, erhält er ein eigenes Benutzerkonto namens `calcite` und einen Systemdienst. Die Dateien liegen dann in `/opt/calcite` und der Befehl lautet `sudo /usr/local/bin/calcite`.
@@ -205,7 +205,7 @@ Die Whitelist ist standardmäßig ausgeschaltet (`white-list=false`). Damit kann
 
 Konsolenbefehle speichern die Listen sofort. Wenn du `whitelist.json` von Hand bearbeitest, führe anschließend `whitelist reload` aus oder starte den Server neu. Operatoren trägst du genauso in `ops.json` ein, zusätzlich mit einem `level`. Für `pregen` brauchst du Stufe 4 oder Zugriff auf die Konsole.
 
-Unter [Mit Freunden spielen](friends.md) erfährst du, wie du andere Computer im Heimnetz und Freunde über das Internet verbindest.
+Unter [Minecraft-Server für Freunde](friends.md) erfährst du, wie du andere Computer im Heimnetz und Freunde über das Internet verbindest.
 
 ## Beitreten {#join}
 
@@ -215,7 +215,7 @@ Gib zum Beenden `stop` in die Serverkonsole ein oder drücke Strg+C. Die Signale
 
 ## Docker {#docker}
 
-Für Calcite gibt es ein eigenes Image, `ghcr.io/ellipog/calcite`, und Eggs für Pterodactyl und Pelican. Mehr dazu unter [Docker und Hosting-Panels](docker.md). Du kannst auch selbst ein Image auf einer anderen Basis erstellen.
+Für Calcite gibt es ein eigenes Image, `ghcr.io/ellipog/calcite`, und Eggs für Pterodactyl und Pelican. Mehr dazu unter [Minecraft-Server in Docker](docker.md) und [Egg für Pterodactyl und Pelican](pterodactyl.md). Du kannst auch selbst ein Image auf einer anderen Basis erstellen.
 
 Bei einem minimalen Image musst du libcurl und die CA-Zertifikate ergänzen. Dieses `Dockerfile` startet den neuesten Nightly-Build mit den Serverdateien in `/data`, oder die neueste stabile Version, wenn du `release/` vor den Dateinamen setzt. Je nach Wert von `TARGETARCH` wählt es `calcite-linux-x64.tar.gz` oder `calcite-linux-arm64.tar.gz`. So funktioniert dieselbe Datei auf x86-64 und ARM64:
 
@@ -245,4 +245,6 @@ Wie auf jedem System hält der Server beim ersten Start wegen der EULA an. Setze
 - [Konfiguration](configuration.md) erklärt die einzelnen Einstellungen.
 - [Chunks vorgenerieren](../pregen.md) zeigt, wie du Chunks erzeugst, bevor jemand sie betritt.
 - [Hinter einem Proxy](proxies.md) erklärt den Betrieb mit Velocity.
-- [Docker und Hosting-Panels](docker.md) behandelt das Image, Docker Compose, Pterodactyl und Pelican.
+- [Umzug von Vanilla oder Paper](vanilla.md): So bringst du eine vorhandene Welt mit.
+- [Minecraft-Server in Docker](docker.md): Das Image, Docker Compose und die Einstellungen.
+- [Egg für Pterodactyl und Pelican](pterodactyl.md): So betreibst du den Server auf einem Hosting-Panel.

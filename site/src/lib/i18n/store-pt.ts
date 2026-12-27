@@ -36,7 +36,7 @@ export const STORE_PT: StoreDict = {
 		noSavedPorts: 'Nenhum port de mod salvo',
 		browseAll: 'Ver tudo',
 	},
-	card: { downloads: 'Downloads', save: 'Salvar', saved: 'Salvo', unsave: 'Remover dos salvos', saveNamed: 'Salvar {name}', more: '+{n} mais', less: 'Menos' },
+	card: { downloads: 'Downloads', updated: 'Atualizado {when}', save: 'Salvar', saved: 'Salvo', unsave: 'Remover dos salvos', saveNamed: 'Salvar {name}', more: '+{n} mais', less: 'Menos' },
 	clients: { vanilla: 'Cliente vanilla' },
 	port: { tag: 'Port de mod', unofficial: 'Não oficial', confirmed: 'Oficial confirmado' },
 	byline: 'Plugins e ports de mods de {name}.',

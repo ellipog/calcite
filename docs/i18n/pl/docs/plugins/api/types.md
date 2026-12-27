@@ -89,6 +89,9 @@ Kierunek odbicia lustrzanego zaznaczonych bloków przed obrotem.
 | `none` | 0 | Pozostaw zaznaczenie bez zmian. |
 | `left_right` | 1 | Odwróć oś Z, zamieniając miejscami północ i południe. |
 | `front_back` | 2 | Odwróć oś X, zamieniając miejscami wschód i zachód. |
+| `upside_down` | 4 | Odwróć oś Y, odwracając do góry nogami każdy blok, który może być tak ustawiony. |
+| `upside_down_left_right` | 5 | Odwróć osie Y i Z, tak jak `upside_down` i `left_right` razem. |
+| `upside_down_front_back` | 6 | Odwróć osie Y i X, tak jak `upside_down` i `front_back` razem. |
 
 ### BlockRotation
 

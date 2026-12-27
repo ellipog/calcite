@@ -15,8 +15,8 @@ export function EventBanner({ event, entries, onTag }: { event: StoreEvent; entr
 		<section className={`campaign ${event.placement}`}>
 			{event.art && <span className="art" style={{ backgroundImage: `url(${JSON.stringify(event.art)})` }} />}
 			<div>
-				<h2>{title}</h2>
-				<time dateTime={event.starts}>{dayRange(intl, event.starts, event.ends)}</time>
+				<h2>{title}</h2>{' '}
+				<time dateTime={event.starts}>{dayRange(intl, event.starts, event.ends)}</time>{' '}
 				{entries > 0 && (
 					<button type="button" className="action" onClick={() => onTag(title)}>
 						{entries === 1 ? d.event.browseOne : fill(d.event.browse, { n: entries })}

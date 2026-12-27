@@ -374,6 +374,138 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### Devolver objetos a un contenedor {#put-items-back-into-a-container}
+
+`Edit.set_slot`, desde la API 1.33, pone una ranura de un contenedor, cerca o lejos, y deja el resto como está. Dale en `expect` lo que debería haber en la ranura para entonces, o `none` para cualquier cosa, y una ranura que alguien haya usado desde entonces se queda como está y cuenta como conflicto. `undo_slot` hace esto para un cambio que dio `read_changes`: repone lo que había en la ranura, o el texto de un cartel y el disco de un tocadiscos, si lo que lo reemplazó sigue ahí.
+
+- Una pila es NBT sin ranura, como la tiene un cambio registrado, y vacío para nada.
+- Las ranuras son las de la entidad de bloque, así que cada mitad de un cofre doble tiene de la 0 a la 26.
+- El servidor lee y escribe todo lo que tiene un contenedor, aunque sea para una sola ranura. Por eso cada fila cuenta para `rate` como un bloque por cada ranura, y uno más por cada 8 bytes de los datos del contenedor. Lo mismo ocurre al quitar o poner un bloque entero con datos, o una entidad. Un cofre lleno de cajas de shulker llenas puede contar como más de 10.000 bloques.
+- El bloque en sí se queda como está, salvo una estantería tallada, un tocadiscos y un atril, que muestran en su estado si tienen algo dentro.
+- Un contenedor cuyo botín aún no se ha generado lo rechaza todo como conflictos. Un objeto que el servidor no puede leer, una ranura que el contenedor no tiene o una tabla de botín cuentan en `failed`, y lo que había se queda. Así, un cofre cuyo botín ya se ha generado se puede volver a vaciar, pero no devolver a como estaba antes de generarlo.
+- Un menú abierto muestra la pila nueva en el mismo tick. Un jugador que tomó la pila antes se la queda, y la edición encuentra entonces un conflicto, así que nada se duplica.
+- Lo necesario para deshacer una edición así se lee y se pone en cola como cualquier otro.
+
+`/guard_chests` empieza a registrar, y `/give_back` deshace lo que se movió desde entonces. Una ranura que cambió varias veces se pone una sola vez, porque las partes de una edición grande se ejecutan a la vez:
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{CHANGE_DATA, CHANGE_SLOT, Change, Edit, read_changes, watch_changes}
+
+@plugin(id: "give_back", name: "Give back", version: "0.1.0")
+pub struct GiveBack {
+    use_it: UseIt
+    guard_chests: GuardChests
+    give_back: GiveBackCommand
+}
+
+@permission("give_back.use", default: Access.Op, level: 2)
+pub struct UseIt {}
+
+@command("guard_chests", requires: "give_back.use")
+pub fn guard_chests(ctx: GlobalCtx) -> Text ! Text {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")))
+    return Text.plain("Logging.")
+}
+
+@command("give_back", requires: "give_back.use")
+pub fn give_back_command(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    // What each slot held before the first of its changes and after the last.
+    var slots = LinkedMap<String, Change>()
+    var from = 0i64
+    loop {
+        // Reading on lets the server forget the page before.
+        let page = try read_changes(ctx, world, from: from)
+        if page.changes.is_empty() { break }
+        for change in page.changes {
+            // Not what this command put back earlier, or it would take that out again.
+            if page.causes[change.cause].plugin == "give_back" { continue }
+            if change.kind != CHANGE_SLOT and change.kind != CHANGE_DATA { continue }
+            let key = "{change.pos.x} {change.pos.y} {change.pos.z} {change.slot}"
+            var whole = change.copy()
+            if let first = slots.find(key) { whole.before = first.before.copy() }
+            slots.insert(key, whole)
+        }
+        from = page.next
+    }
+    var edit = Edit.new()
+    for (_, change) in slots { _ = try edit.undo_slot(change) }
+    if edit.len() > 0 { _ = try edit.queue(ctx, world) }
+    return Text.plain("Putting back {edit.len()} changes.")
+}
+```
+
+Pide `action_audit`, `commands`, `permissions` y `world_write`.
+
+### Pegar una copia reflejada o girada {#paste-a-copy-mirrored-or-turned}
+
+Da un `turn` a `paste`, desde la API 1.34, y el servidor coloca las filas: reflejadas, luego giradas alrededor del bloque `about` y luego movidas según `by`. El plugin pasa cada página tal como la leyó, contenga lo que contenga.
+
+- `mirror` y `rotation` son los de [`blocks_transform`](#mirror-and-rotate-a-selection), incluido `BLOCK_MIRROR_UPSIDE_DOWN`, y los bloques giran como allí. Los cofres conservan sus objetos y los carteles su texto.
+- Los marcos y los cuadros giran con su pared, y las demás entidades, con lo que llevan montado. Boca abajo, estas siguen derechas, a la misma altura dentro de su bloque.
+- Las referencias a otros lugares en los datos, como `hive_pos` de una abeja o `exit_portal` de una puerta de enlace del End, conservan sus coordenadas originales.
+- `Turn {}` solo mueve las filas. Es más rápido que `paste` sin él, que recorre cada fila en el plugin.
+- `Turn.place` dice adónde va un bloque, para hallar las esquinas de la zona que cubrirá un pegado.
+- Los biomas van en celdas de 4 bloques por lado. Encajan cuando la esquina de una celda girada cae en la esquina de otra, y si no, van a la celda en la que cae.
+- `Edit.turn` hace lo mismo con las filas que añades a un `Edit` después de él. Un estado que esperan se compara tal como lo diste, sin girar.
+- Una edición que pondría un bloque por encima o por debajo del mundo se rechaza entera, con `bad_argument`.
+
+`/copy_house` copia una zona, y `/paste_house` la coloca girada un cuarto de vuelta, con su esquina donde digas:
+
+```calx
+import calcite.{BLOCK_ROTATION_CLOCKWISE_90, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, permission, plugin, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Turn, copy_area, paste, read_edit}
+
+@plugin(id: "house", name: "House", version: "0.1.0")
+pub struct House {
+    use_it: UseHouse
+    copied: Copied
+    copy_house: CopyHouse
+    paste_house: PasteHouse
+}
+
+@permission("house.use", default: Access.Op, level: 2)
+pub struct UseHouse {}
+
+@session(per: Owner.Global)
+pub struct Copied {
+    pub number: i64 = 0
+}
+
+@command("copy_house", requires: "house.use")
+pub fn copy_house(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = try copy_area(ctx, world, BlockPos { x: 0, y: 64, z: 0 }, BlockPos { x: 15, y: 79, z: 15 }, entities: true)
+    try (Copied { number: number }).put(ctx)
+    return Text.plain("Copying.")
+}
+
+@command("paste_house", requires: "house.use")
+pub fn paste_house(ctx: GlobalCtx, x: i32, y: i32, z: i32) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = (try Copied.of(ctx)).number
+    if (try read_edit(ctx, world, number)).phase != EDIT_DONE { return Text.plain("Copy it first, and wait until that's done.") }
+    let turn = Turn { rotation: BLOCK_ROTATION_CLOCKWISE_90, about: BlockPos { x: 0, y: 64, z: 0 } }
+    // The corner of the house then is where its south-west one goes.
+    let corner = turn.place(BlockPos { x: 0, y: 64, z: 15 })
+    var next = 0i64
+    loop {
+        let page = try read_edit(ctx, world, number, next, 65536)
+        if page.undo.is_empty() { break }
+        _ = try paste(ctx, world, page.undo, BlockPos { x: x - corner.x, y: y - corner.y, z: z - corner.z }, turn: some(turn))
+        next = page.next
+    }
+    return Text.plain("Pasting.")
+}
+```
+
+Pide `commands`, `permissions`, `persistence` y `world_write`.
+
 ### Reemplazar y mezclar bloques en una zona grande {#replace-and-mix-blocks-in-a-large-area}
 
 `Edit.fill_box`, desde la API 1.32, es una sola fila de una edición sea cual sea su tamaño, así que el plugin hace el mismo trabajo para diez bloques que para diez millones. `states` nombra los bloques que puede reemplazar y `mix` los que pone allí, y el servidor elige para cada bloque.
@@ -540,6 +672,7 @@ Las llamadas de datos de entidades de bloque y chunks requieren una llamada norm
 `blocks_transform(box, states, mirror, rotation)` toma los bytes que dio `blocks_read` para una caja, los refleja, luego los gira y devuelve bytes para `blocks_write`. Las escaleras, las puertas y similares giran con la caja, como en las estructuras de vanilla. No cambia ningún bloque. Las entidades de bloque y las entidades no están en los bytes, así que un cofre sale vacío.
 
 - `mirror` es `BLOCK_MIRROR_NONE`, `BLOCK_MIRROR_LEFT_RIGHT` o `BLOCK_MIRROR_FRONT_BACK`, y `rotation` es `BLOCK_ROTATION_NONE`, `BLOCK_ROTATION_CLOCKWISE_90`, `BLOCK_ROTATION_CLOCKWISE_180` o `BLOCK_ROTATION_COUNTERCLOCKWISE_90`.
+- `BLOCK_MIRROR_UPSIDE_DOWN` pone la caja boca abajo, y `BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT` y `BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK` la reflejan además de lado. Las losas, escaleras, trampillas, puertas y plantas altas, la caliza puntiaguda, las campanas, los faroles, los fabricadores, los bloques rompecabezas, los botones, las palancas y las afiladoras, y lo que mira hacia arriba o hacia abajo se dan la vuelta con ella, y también las caras de arriba y de abajo de los bloques de champiñón, las plantas chorus y cosas como el liquen luminoso. Un bloque sin un estado así, como un raíl, una enredadera, una antorcha o una tolva, conserva el suyo, y uno que no puede quedarse donde acaba se rompe como siempre si lo escribes con actualizaciones de bloque. Los tres son de la API 1.34. Un servidor anterior devuelve `bad_argument` para ellos.
 - Solo cuenta el tamaño de `box`, de 4.096 bloques como mucho. Un cuarto de vuelta intercambia sus tamaños en X y Z, así que la caja que escribas también debe tenerlos intercambiados.
 - Falla con `bad_argument` para una caja, un número de bytes, un estado, un reflejo o un giro que no es correcto, y con `wrong_phase` fuera de una región.
 

@@ -84,6 +84,7 @@ export const STORE_DE: StoreDict = {
 	},
 	card: {
 		downloads: 'Downloads',
+		updated: '{when} aktualisiert',
 		save: 'Speichern',
 		saved: 'Gespeichert',
 		unsave: 'Aus gespeicherten Projekten entfernen',

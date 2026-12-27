@@ -1,6 +1,6 @@
 ---
 title: Running Calcite
-description: Setup, configuration, pregen, proxies, console, and profiling.
+description: Guides to running a Minecraft server with Calcite. Setup, friends, moving from vanilla or Paper, Docker, Pterodactyl, lag, plugins and settings.
 ---
 
 # Running Calcite
@@ -21,18 +21,20 @@ On Linux and macOS, players stay connected while the server restarts into a new 
 ## Pages
 
 1. [Getting started](start.md)
-2. [Playing with friends](friends.md)
-3. [Configuration](configuration.md)
-4. [Restarts, crashes and hosting](../hosting.md)
-5. [How to restart a Minecraft server without kicking players](restart-without-kicking.md)
-6. [Docker and hosting panels](docker.md)
-7. [Pregenerating chunks](../pregen.md)
-8. [Behind a proxy](proxies.md)
-9. [The console](console.md)
-10. [Installing plugins](installing-plugins.md)
-11. [How to run a Create server with plugins](create-server.md)
-12. [Recording and replay](recording.md)
-13. [Worlds and vanilla](vanilla.md)
-14. [Maps of worlds and generators](maps.md)
-15. [Profiling](profiling.md)
-16. [Your first native Calx plugin](../plugins/first-plugin.md)
+2. [Hosting a server for friends](friends.md)
+3. [Moving from vanilla or Paper](vanilla.md)
+4. [Configuration](configuration.md)
+5. [Restarts, crashes and hosting](../hosting.md)
+6. [How to restart a Minecraft server without kicking players](restart-without-kicking.md)
+7. [Minecraft server in Docker](docker.md)
+8. [Pterodactyl and Pelican egg](pterodactyl.md)
+9. [How to fix server lag](lag.md)
+10. [Profiling server lag](profiling.md)
+11. [How to pregenerate chunks](../pregen.md)
+12. [Behind a proxy](proxies.md)
+13. [The console](console.md)
+14. [Installing plugins](installing-plugins.md)
+15. [How to run a Create server with plugins](create-server.md)
+16. [Recording and replay](recording.md)
+17. [Maps of worlds and generators](maps.md)
+18. [Your first native Calx plugin](../plugins/first-plugin.md)

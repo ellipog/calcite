@@ -75,7 +75,7 @@ import directory.public_blobs.{PublicBlobs}
 import directory.admin_mcp
 import directory.mcp
 import directory.remote_blobs.{Credentials, RemoteBlobs}
-import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, asking_for_all, bearer, blob, blob_head, blob_headers, body_json, body_problem, decision_in, details_json, document, empty_profile, event_in, featured_refusal, field_refusal, focus_in, forced_in, found_json, handover_page_of, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, seen_in, too_busy, taken_out_json, upload_json, view_source, wrapped}
+import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, asking_for_all, bearer, blob, blob_head, blob_headers, body_json, body_problem, decision_in, details_json, document, empty_profile, event_in, featured_refusal, field_refusal, focus_in, forced_in, found_json, handover_page_of, handovers_json, held_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, release_json, repositories_in, review_json, route, same_site, seen_in, too_busy, taken_out_json, upload_json, view_source, wrapped}
 import directory.sessions.{AdminKey, CreatorKey, SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, SweepClock, cookie, set_cookie}
 import directory.settings.{Account, Backend, CiSettings, MediaSettings, Settings, read_credentials, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SignTimer}
@@ -88,9 +88,9 @@ import plugin.directory_listing.{field_problem}
 import plugin.directory_members.{Creator}
 import plugin.directory_mcp.{Result as McpResult, Tool, field, projects, take_member, valid_said}
 import plugin.directory_review.{Decision, Review}
-import plugin.directory_store.{CiSource, DECIDED_MAX, DayCounts, DirectoryStore, FEEDBACK_MAX, FeaturedSet, HandoverPage, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Source, Staged, StoreError, UploadDraft, feedback_problem, unix_day, Withdrawn}
+import plugin.directory_store.{CiSource, DECIDED_MAX, DayCounts, DirectoryStore, FEEDBACK_MAX, FeaturedSet, HandoverPage, HeldPlugin, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Source, Staged, StoreError, UploadDraft, feedback_problem, unix_day, Withdrawn}
 import plugin.escape.{escaped}
-import server.i18n.{Locale, directory_admins_only, directory_log_admin_mcp, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_key_skipped, directory_log_ci_keys, directory_log_error, directory_log_index_reset, directory_log_sign_in, directory_log_sweep_clock_behind, directory_login_shared, directory_login_unknown, directory_media_blocked, directory_media_full, directory_media_off, directory_media_other_kind, directory_media_owner, directory_not_found, directory_project_exists, directory_release_approved, directory_release_decided, directory_release_restaged, directory_release_withdrawn, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_revision_conflict, directory_unchanged, directory_wrong_method}
+import server.i18n.{Locale, directory_admins_only, directory_log_admin_mcp, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_key_skipped, directory_log_ci_keys, directory_log_error, directory_log_index_reset, directory_log_sign_in, directory_log_sweep_clock_behind, directory_login_shared, directory_login_unknown, directory_media_blocked, directory_media_full, directory_media_off, directory_media_other_kind, directory_media_owner, directory_not_found, directory_owner_changed, directory_project_exists, directory_release_approved, directory_release_decided, directory_release_restaged, directory_release_withdrawn, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_revision_conflict, directory_unchanged, directory_wrong_method}
 import std.bytes.{from_base64, hex}
 import std.crypto.{compare_digest, random_bytes}
 import std.env.{args}
@@ -130,6 +130,8 @@ const PUBLIC_WAITING_MAX: usize = 32
 const CI_WAITING_MAX: usize = 32
 // How many reviews or listings a page gives unless it asks for another number.
 const PAGE_SIZE: usize = 100
+// How many of a plugin's uploads, and of a creator's plugins, an admin reads at once.
+const ADMIN_LIST_MAX: usize = 100
 // The most webhook attempts on their way at once.
 const SENDS_MAX: usize = 8
 // Connections open at once, to the service and to the media host.
@@ -333,6 +335,11 @@ enum StoreAsk {
     // The admins' queue, and the reviews decided last.
     Pending(u64, String?, usize)
     Decisions(u64)
+    // For an admin: the upload of this digest, a plugin ID's owner and uploads, and what this
+    // account has.
+    DetailsOf(u64, String)
+    PluginOf(u64, String)
+    PluginsOf(u64, Owner)
     // An admin's decision on the review of this digest, whether it confirms a port official, and
     // its feedback, and the upload's publisher and when it was staged as the admin saw them, when
     // they said (CAL-3356).
@@ -343,10 +350,10 @@ enum StoreAsk {
     Revoke(u64, String, String?, Owner, i64)
     TakeDown(u64, String, String, Owner, i64)
     // A hand-over of the plugin ID offered by its owner to another publisher, taken by the one
-    // it was offered to, or forced by an admin.
+    // it was offered to, or forced by an admin, from the owner they saw to another account.
     Offer(u64, String, Owner, Owner, i64)
     Accept(u64, String, Owner, i64)
-    Force(u64, String, Owner, ForcedReason, Owner, i64)
+    Force(u64, String, Owner, Owner, ForcedReason, Owner, i64)
     // The repositories the plugin ID's owner takes CI uploads from.
     CiRepositories(u64, String, Owner, List<i64>)
     Listings(u64, String?, usize, i64)
@@ -418,6 +425,11 @@ enum StoreAnswer {
     Changed(u64, bool?)
     // The upload an admin decided on isn't as they saw it, so nothing was decided.
     Restaged(u64)
+    // This plugin ID has another owner than the one an admin saw, so it wasn't handed over.
+    OwnerChanged(u64, String)
+    // A plugin ID's owner and uploads, and this account's plugins, each with whether there are more.
+    Plugin(u64, String, Owner?, List<ReviewDetails>, bool)
+    Plugins(u64, Owner, List<HeldPlugin>, bool)
     // A publish or revoke of this digest changed the store, and the index that lists it couldn't
     // be signed.
     Unserved(u64, String)
@@ -469,6 +481,9 @@ impl StoreAnswer {
             StoreAnswer.Details(t, _) => t,
             StoreAnswer.Changed(t, _) => t,
             StoreAnswer.Restaged(t) => t,
+            StoreAnswer.OwnerChanged(t, _) => t,
+            StoreAnswer.Plugin(t, _, _, _, _) => t,
+            StoreAnswer.Plugins(t, _, _, _) => t,
             StoreAnswer.Unserved(t, _) => t,
             StoreAnswer.Listed(t, _) => t,
             StoreAnswer.Counted(t, _) => t,
@@ -793,6 +808,30 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own St
             ok(list) => [StoreAnswer.Details(t, list)],
             err(e) => [failed(t, e)],
         },
+        StoreAsk.DetailsOf(t, digest) => match store.details(digest) {
+            ok(some(d)) => [StoreAnswer.Details(t, [d].to_list())],
+            ok(none) => [StoreAnswer.Changed(t, none)],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.PluginOf(t, id) => {
+            let owner = match store.owner(id.copy()) {
+                ok(o) => o,
+                err(e) => return [failed(t, e)],
+            }
+            match store.uploads_for(id.copy(), ADMIN_LIST_MAX) {
+                ok((list, more)) => {
+                    if owner == none and list.is_empty() {
+                        return [StoreAnswer.Changed(t, none)]
+                    }
+                    [StoreAnswer.Plugin(t, id, owner, list, more)]
+                },
+                err(e) => [failed(t, e)],
+            }
+        },
+        StoreAsk.PluginsOf(t, who) => match store.plugins_of(who.copy(), ADMIN_LIST_MAX) {
+            ok((list, more)) => [StoreAnswer.Plugins(t, who, list, more)],
+            err(e) => [failed(t, e)],
+        },
         StoreAsk.Decide(t, digest, decision, confirms, feedback, seen, admin, now) => {
             let d = match store.details(digest) {
                 ok(some(d)) => d,
@@ -884,7 +923,16 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own St
                 err(e) => [failed(t, e)],
             }
         },
-        StoreAsk.Force(t, id, to, reason, admin, now) => {
+        StoreAsk.Force(t, id, from, to, reason, admin, now) => {
+            match store.owner(id.copy()) {
+                ok(some(owner)) => {
+                    if owner != from {
+                        return [StoreAnswer.OwnerChanged(t, id)]
+                    }
+                },
+                ok(none) => {},
+                err(e) => return [failed(t, e)],
+            }
             let event = StoreAnswer.Event(EventKind.ProjectUpdated, project_data(id.copy(), to.copy(), some("owner")))
             match store.force_handover(id, to, reason, admin, signer, now) {
                 ok(true) => changed_with(t, List<StoreAnswer>(), some(event)),
@@ -1606,6 +1654,10 @@ enum Then {
     Studio(str)
     // The reviews decided last.
     Decisions
+    // One upload, for an admin.
+    Upload
+    // A forced hand-over from one account to another.
+    Handed(Owner, Owner)
     // The releases of this plugin ID.
     Listing(String)
     // This publisher's page.
@@ -1984,6 +2036,16 @@ impl Loop {
         return named(details, String(key), self.login_of(owner), self.verified(who))
     }
 
+    // `owner` as an admin sees an account on its own: `ACCOUNT` with `login`, null when the
+    // directory has none, and `verified`.
+    fn account_shown(self, owner: Owner) -> Json {
+        let Json.Object(m) = account_json(owner) else return Json.Null
+        var out = m.copy()
+        out.insert(String("login"), if let l = self.login_of(owner) { Json.Str(l) } else { Json.Null })
+        out.insert(String("verified"), Json.Bool(self.verified(Account { provider: owner.provider.copy(), account: owner.account.copy() })))
+        return Json.Object(out)
+    }
+
     fn login_of(self, owner: Owner) -> String? {
         return match self.db.login(Account { provider: owner.provider.copy(), account: owner.account.copy() }) {
             ok(l) => l,
@@ -2005,7 +2067,8 @@ impl Loop {
 
     fn send(mut self, at: own Parked, res: own Response) {
         if let id = at.rpc {
-            let doc = body_json(res.body) ?? Json.Null
+            // An answer may be longer than any request.
+            let doc = long_body_json(res.body, res.body.len()) ?? Json.Null
             let reply = if res.status < 300 { mcp.result(id, McpResult.Data(doc)) } else {
                 let code = field(doc, "error")
                 let why = if at.says_why { field(doc, "message") } else { String() }
@@ -2454,16 +2517,10 @@ impl Loop {
     // As `verified_reply`, for the one account that last signed in as `login`. When several did,
     // the login doesn't say which is meant.
     fn verified_login_reply(self, login: String, verify: bool, by: Account, loc: Locale, now: i64) -> Response ! SqliteError {
-        let accounts = try self.db.accounts_of(login)
-        if accounts.is_empty() {
-            return refusal(404, "unknown_login", directory_login_unknown(loc, login.copy()))
+        return match login_owner(try self.db.accounts_of(login), login, loc) {
+            ok(account) => try self.verified_reply(account, verify, by, now),
+            err(res) => res,
         }
-        if accounts.len() > 1 {
-            var numbers: List<String> = []
-            for a in accounts { numbers.push(a.account.copy()) }
-            return refusal(409, "shared_login", directory_login_shared(loc, login.copy(), numbers.join(", ")))
-        }
-        return try self.verified_reply(accounts[0], verify, by, now)
     }
 
     fn creator_key_reply(self, request: Route, account: Account, loc: Locale, now: i64) -> Response ! SqliteError {
@@ -2888,10 +2945,35 @@ impl Loop {
                     self.bad_request(at)
                     return
                 }
-                let (to, reason) = given
+                let (from, to, reason) = given
                 let t = self.ticket()
-                self.store_asks.send(StoreAsk.Force(t, id.copy(), to, reason, owner_of(session.account), now))
+                self.store_asks.send(StoreAsk.Force(t, id.copy(), from.copy(), to.copy(), reason, owner_of(session.account), now))
+                self.park(t, at, Then.Handed(from, to))
+            },
+            Route.AdminUpload(digest) => {
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.DetailsOf(t, digest.copy()))
+                self.park(t, at, Then.Upload)
+            },
+            Route.AdminPlugin(id) => {
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.PluginOf(t, id.copy()))
                 self.park(t, at, Then.Plain)
+            },
+            Route.AdminCreator(provider, account) => self.creator_for_admin(at, Owner { provider: provider.copy(), account: account.copy() }),
+            Route.AdminCreatorLogin(login) => {
+                let accounts = match self.db.accounts_of(login) {
+                    ok(a) => a,
+                    err(e) => {
+                        self.note("{e}")
+                        self.unavailable(at)
+                        return
+                    },
+                }
+                match login_owner(accounts, login, loc) {
+                    ok(account) => self.creator_for_admin(at, owner_of(account)),
+                    err(res) => self.send(at, res),
+                }
             },
             Route.Decisions => {
                 let t = self.ticket()
@@ -3017,9 +3099,19 @@ impl Loop {
         }
     }
 
+    fn creator_for_admin(mut self, at: own Parked, who: own Owner) {
+        let t = self.ticket()
+        self.store_asks.send(StoreAsk.PluginsOf(t, who))
+        self.park(t, at, Then.Plain)
+    }
+
     // `GET /api/v1/admin/webhooks`: every webhook, and the last deliveries and events.
     fn webhooks(mut self, at: own Parked) {
-        match self.webhooks_json() {
+        let page = page_of(at.req.query.copy(), true, LIST_MAX, LIST_MAX) else {
+            self.bad_request(at)
+            return
+        }
+        match self.webhooks_json(page.limit) {
             ok(body) => self.send(at, answer(200, body)),
             err(e) => {
                 self.note("{e}")
@@ -3028,17 +3120,17 @@ impl Loop {
         }
     }
 
-    fn webhooks_json(self) -> Json ! SqliteError {
+    fn webhooks_json(self, limit: usize) -> Json ! SqliteError {
         var hooks: List<Json> = []
         for h in try self.hooks.hooks() {
             hooks.push(hook_json(h))
         }
         var deliveries: List<Json> = []
-        for d in try self.hooks.deliveries(LIST_MAX) {
+        for d in try self.hooks.deliveries(limit) {
             deliveries.push(delivery_json(d))
         }
         var events: List<Json> = []
-        for e in try self.hooks.events(LIST_MAX) {
+        for e in try self.hooks.events(limit) {
             events.push(event_json(e))
         }
         var body = LinkedMap<String, Json>()
@@ -3910,6 +4002,9 @@ impl Loop {
                         body.insert(String("pending"), Json.Array(items))
                         body.insert(String("next"), next)
                     },
+                    Then.Upload => {
+                        body.insert(String("upload"), items[0].copy())
+                    },
                     _ => {
                         body.insert(String("decided"), Json.Array(items))
                     },
@@ -3954,7 +4049,45 @@ impl Loop {
                 body.insert(String("more"), Json.Bool(more))
                 self.send(at, answer(200, Json.Object(body)))
             },
+            StoreAnswer.Plugin(_, id, owner, list, more) => {
+                var releases: List<Json> = []
+                for d in list {
+                    releases.push(self.with_name(release_json(d), "publisher", d.publisher.copy()))
+                }
+                var body = LinkedMap<String, Json>()
+                body.insert(String("id"), Json.Str(id))
+                body.insert(String("owner"), if let o = owner { self.account_shown(o) } else { Json.Null })
+                body.insert(String("releases"), Json.Array(releases))
+                body.insert(String("more"), Json.Bool(more))
+                self.send(at, answer(200, Json.Object(body)))
+            },
+            StoreAnswer.Plugins(_, who, list, more) => {
+                let login = self.login_of(who)
+                let verified = self.verified(Account { provider: who.provider.copy(), account: who.account.copy() })
+                if login == none and not verified and list.is_empty() {
+                    self.send(at, refusal(404, "not_found", directory_not_found(loc)))
+                    return
+                }
+                var plugins: List<Json> = []
+                for p in list { plugins.push(held_json(p)) }
+                var body = LinkedMap<String, Json>()
+                body.insert(String("account"), account_json(who))
+                body.insert(String("login"), if let l = login { Json.Str(l) } else { Json.Null })
+                body.insert(String("verified"), Json.Bool(verified))
+                body.insert(String("plugins"), Json.Array(plugins))
+                body.insert(String("more"), Json.Bool(more))
+                self.send(at, answer(200, Json.Object(body)))
+            },
+            StoreAnswer.OwnerChanged(_, id) => self.send(at, refusal(409, "changed", directory_owner_changed(loc, id))),
             StoreAnswer.Changed(_, some(true)) => {
+                if let Then.Handed(from, to) = then {
+                    var body = LinkedMap<String, Json>()
+                    body.insert(String("changed"), Json.Bool(true))
+                    body.insert(String("from"), self.account_shown(from))
+                    body.insert(String("to"), self.account_shown(to))
+                    self.send(at, answer(200, Json.Object(body)))
+                    return
+                }
                 if let Then.Decided(digest, true) = then {
                     // A rejected upload stops counting against its uploader's storage.
                     if let err(e) = self.db.drop_upload(digest) {
@@ -4135,6 +4268,20 @@ fn over_code(over: Over) -> str {
         Over.Busy(_) => "busy",
         Over.AccountBusy(_) => "account_busy",
     }
+}
+
+// The one account of `accounts`, those that last signed in as `login`, or why the login doesn't
+// say whose it is.
+fn login_owner(accounts: List<Account>, login: String, loc: Locale) -> Account ! Response {
+    if accounts.is_empty() {
+        fail refusal(404, "unknown_login", directory_login_unknown(loc, login.copy()))
+    }
+    if accounts.len() > 1 {
+        var numbers: List<String> = []
+        for a in accounts { numbers.push(a.account.copy()) }
+        fail refusal(409, "shared_login", directory_login_shared(loc, login.copy(), numbers.join(", ")))
+    }
+    return accounts[0].copy()
 }
 
 // The publisher a signed-in account is to the store.

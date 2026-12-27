@@ -1,27 +1,13 @@
 ---
-title: Världar och vanilla
-description: Kontroller mot vanilla, avsiktliga skillnader och flytt av världar.
+title: Flytta från vanilla eller Paper
+description: Flytta din Minecraft-värld från en vanilla- eller Paper-server och tillbaka, se vad du använder i stället för Papers pluginer och läs hur Calcite kontrolleras mot vanilla.
 ---
 
-# Världar och vanilla
+# Flytta från vanilla eller Paper
 
-Calcite ska göra det vanilla gör, bit för bit, överallt där en spelare, en farm eller ett datapaket skulle kunna märka skillnad. Undantagen är vanillas buggar och exploits, som Calcite rättar och listar.
-
-## Hur det kontrolleras {#how-its-checked}
-
-En orakelrigg kör samma indata genom vanillas serverkod och genom Calcites och jämför resultaten bit för bit: flyttal som råa bitar, så att det som nästan stämmer räknas som fel. Vanillas resultat spelas in en gång och deras hashar checkas in, och Calcite bedöms mot dem vid varje ändring. Riggen täcker bland annat:
-
-- **Världsgenerering.** Övervärlden, Nether och End klarar testerna för världsgenerering på riggens rutnät av seeds, block för block. Med Terralith och Terratonic har varenda en av 264 utvalda chunkar det som måste stämma med vanilla. De block som skiljer sig är de som avgörs av i vilken ordning chunkarna dekoreras, och den ligger inte fast i vanilla heller.
-- **Ljus.** Varje block får samma ljusnivå, från 0 till 15, som i vanilla, i varje test.
-- **Protokollet.** Testerna för inloggning och konfiguration stämmer med vanilla paket för paket, och Mojangs egen klient ansluter, går och chattar.
-- **Sparfiler.** En värld som vanilla skapat, och som Calcite läst in och sparat, går att läsa i vanilla igen.
-- **Lockstep.** En session som spelats in på många trådar och spelas upp på en ger samma paket och rader.
-
-Hur riggen fungerar, och hur du kör den, står i [dess README](../../../../../rig/README.md).
+Calcite läser och skriver vanillas världsformat, med regionfiler, `level.dat`, spelardata och resten. Därför kan en värld flyttas från en vanilla- eller Paper-server till Calcite och tillbaka.
 
 ## Flytta en värld {#moving-a-world}
-
-Calcite läser och skriver vanillas format, regionfilerna, `level.dat`, spelardata och resten, så en värld kan flyttas från vanilla eller Paper till Calcite och tillbaka.
 
 ### Till Calcite {#to-calcite}
 
@@ -35,7 +21,7 @@ Om du installerade som root på Linux, eller använder Docker, måste de kopiera
 
 Från Paper:
 
-- Papers pluginer, deras data och Papers egna inställningar fungerar inte i Calcite.
+- Pluginer för Bukkit, Spigot och Paper körs inte på Calcite, och Calcite läser varken deras data eller Papers egna inställningar. Se [vad du kan använda i stället](#plugins-to-use-instead-of-papers).
 - En värld från Paper 26.4.1 öppnas som den är. Paper sparar seeden, spelreglerna, vädret, tiden, den kringvandrande handlaren och de schemalagda funktionerna i varje dimensions mapp, och Calcite använder Overworlds för hela världen. Papers egna filer lämnas som de är.
 - Paper före 26.1 har Nether och End utanför världens mapp. Innan Calcite öppnar världen för första gången kopierar du `world_nether/DIM-1` och `world_the_end/DIM1` till världens mapp, som `DIM-1` och `DIM1`. Utan dem skapar Calcite ett nytt Nether och ett nytt End.
 - Om Calcite redan har öppnat en sådan värld, och ingen har varit i dess nya Nether och End, stoppar du servern och kopierar mapparna `region`, `entities` och `poi`, de som finns, från `world_nether/DIM-1` till `world/dimensions/minecraft/the_nether` och från `world_the_end/DIM1` till `world/dimensions/minecraft/the_end`. Tvångsladdade chunkar och världsgränser följer inte med på det sättet.
@@ -53,6 +39,49 @@ En värld som kom från Paper 26.4.1 fortsätter där med de spelregler, den tid
 ### Äldre världar {#older-worlds}
 
 Calcite uppgraderar en värld från en äldre version som vanilla uppgraderar den, med vanillas datarättningar från 1.9 och framåt. Som vanilla läser den allt äldre som om det kom från 1.9. En värld som fortfarande är i McRegion-formatet, från före 1.2, öppnas inte. När en värld har uppgraderats kan den inte längre öppnas i den gamla versionen.
+
+## Pluginer att använda i stället för Papers {#plugins-to-use-instead-of-papers}
+
+Pluginer för Bukkit, Spigot och Paper körs inte på Calcite. Pluginerna i tabellen gör samma jobb, eller en del av det. Installera en av dem med `/plugin install` och namnet i tabellen och kör sedan `/restart` ([Installera pluginer](installing-plugins.md)).
+
+| På Paper | På Calcite | Vad den gör |
+| --- | --- | --- |
+| Chunky | Inbyggt: [`/pregen`](../pregen.md) | Genererar chunkar innan spelarna kommer dit, med Chunkys underkommandon |
+| spark | Inbyggt: [`/profile`](profiling.md) | Visar vad som tar tid när servern laggar |
+| Papers anti-xray, Orebfuscator | Inbyggt: [`hide-ores`](configuration.md#anti-xray) | Döljer malm och kistor för spelarna tills de kan se dem |
+| EssentialsX | [`calcentials`](https://calcitemc.com/sv/plugins/calcentials) | Hem, warps, spawn, `/back`, teleportförfrågningar, post, pengar, kits, fängelser, mutning och AFK |
+| WorldEdit | [`caledit`](https://calcitemc.com/sv/plugins/caledit) | Markerar, sätter, ersätter, kopierar, klistrar in och ångrar, med penslar och WorldEdits `.schem`-filer. Kommandona har ett snedstreck: `/set`, inte `//set` |
+| ViaVersion, ViaBackwards | [`refract`](https://calcitemc.com/sv/plugins/refract) | Låter spelare med Java Edition 1.8 och senare ansluta |
+| Geyser, Floodgate | [`bedrock`](https://calcitemc.com/sv/plugins/bedrock), [`bedrock_identity`](https://calcitemc.com/sv/plugins/bedrock_identity) | Låter Bedrock-spelare ansluta. Servern behöver Java 21 för det, på Windows eller Linux med en x86-64-processor. Den är en förhandsversion och kräver `hot-restart=false` i `calcite.properties` |
+| dynmap, BlueMap, squaremap | [`atlas`](https://calcitemc.com/sv/plugins/atlas) | En karta över världen med spelarna på, i en webbläsare på serverns egen dator |
+| dynmap, BlueMap, squaremap | [`sunstone`](https://calcitemc.com/sv/plugins/sunstone) | En 3D-karta i webbläsaren, på adressen spelarna ansluter till. Kräver Calcite 1.2 |
+| AuctionHouse, QuickShop | [`mercato`](https://calcitemc.com/sv/plugins/mercato) | Auktioner, kistbutiker och byten mellan spelare |
+| PlaceholderAPI | [`placeholderapi`](https://calcitemc.com/sv/plugins/placeholderapi) | Platshållare som `%player_name%` för Calcites pluginer. Tillägg gjorda för Paper fungerar inte |
+| SkinsRestorer | [`calskins`](https://calcitemc.com/sv/plugins/calskins) | Ändrar spelarnas skins |
+| Pluginer som lägger en död spelares saker i en grav | [`universal_graves`](https://calcitemc.com/sv/plugins/universal_graves) | Sparar saker och XP i en grav där spelaren dog |
+| GriefPrevention | [`chunkclaim`](https://calcitemc.com/sv/plugins/chunkclaim) | Låter spelare göra anspråk på chunkar, så att andra inte kan bygga där. Bara Windows |
+| DecentHolograms, FancyHolograms | [`fancyholograms`](https://calcitemc.com/sv/plugins/fancyholograms) | Svävande text, föremål och block. Bara Windows |
+| Citizens, FancyNpcs | [`fancynpcs`](https://calcitemc.com/sv/plugins/fancynpcs) | Figurer som står i världen och kör kommandon när någon klickar på dem. Bara Windows |
+| InvSee++ | [`invseeplusplus`](https://calcitemc.com/sv/plugins/invseeplusplus) | Öppnar en annan spelares inventarie och enderkista. Bara Windows |
+| TAB, MiniMOTD | [`tabmotd`](https://calcitemc.com/sv/plugins/tabmotd) | Text ovanför och under spelarlistan och serverns text i serverlistan. Bara Windows |
+
+Butiken har ingen plugin för behörighetsgrupper (som LuckPerms), skyddade områden (WorldGuard), en logg över blockändringar som kan rullas tillbaka (CoreProtect) eller fler världar (Multiverse).
+
+[Programvara för Minecraft-servrar](https://calcitemc.com/sv/minecraft-server-software) jämför Calcite med Paper och andra servrar.
+
+## Hur det kontrolleras {#how-its-checked}
+
+Calcite ska göra det vanilla gör, bit för bit, överallt där en spelare, en farm eller ett datapaket skulle kunna märka skillnad. Undantagen är vanillas buggar och exploits, som Calcite rättar och listar.
+
+En orakelrigg kör samma indata genom vanillas serverkod och genom Calcites och jämför resultaten bit för bit: flyttal som råa bitar, så att det som nästan stämmer räknas som fel. Vanillas resultat spelas in en gång och deras hashar checkas in, och Calcite bedöms mot dem vid varje ändring. Riggen täcker bland annat:
+
+- **Världsgenerering.** Övervärlden, Nether och End klarar testerna för världsgenerering på riggens rutnät av seeds, block för block. Med Terralith och Terratonic har varenda en av 264 utvalda chunkar det som måste stämma med vanilla. De block som skiljer sig är de som avgörs av i vilken ordning chunkarna dekoreras, och den ligger inte fast i vanilla heller.
+- **Ljus.** Varje block får samma ljusnivå, från 0 till 15, som i vanilla, i varje test.
+- **Protokollet.** Testerna för inloggning och konfiguration stämmer med vanilla paket för paket, och Mojangs egen klient ansluter, går och chattar.
+- **Sparfiler.** En värld som vanilla skapat, och som Calcite läst in och sparat, går att läsa i vanilla igen.
+- **Lockstep.** En session som spelats in på många trådar och spelas upp på en ger samma paket och rader.
+
+Hur riggen fungerar, och hur du kör den, står i [dess README](../../../../../rig/README.md).
 
 ## Datapaket {#data-packs}
 

@@ -1,6 +1,6 @@
 ---
 title: Calcite betreiben
-description: Einrichtung, Konfiguration, Vorgenerierung, Proxys, Konsole und Profiling.
+description: Anleitungen für den Betrieb eines Minecraft-Servers mit Calcite. Einrichtung, Freunde, Umzug von Vanilla oder Paper, Docker, Pterodactyl, Lags, Plugins und Einstellungen.
 ---
 
 # Calcite betreiben
@@ -21,18 +21,20 @@ Unter Linux und macOS bleiben Spieler verbunden, wenn der Server mit einem neuen
 ## Übersicht {#pages}
 
 1. [Erste Schritte](start.md)
-2. [Mit Freunden spielen](friends.md)
-3. [Konfiguration](configuration.md)
-4. [Neustarts, Abstürze und Hosting](../hosting.md)
-5. [Minecraft-Server neu starten, ohne Spieler zu kicken](restart-without-kicking.md)
-6. [Docker und Hosting-Panels](docker.md)
-7. [Chunks vorgenerieren](../pregen.md)
-8. [Betrieb hinter einem Proxy](proxies.md)
-9. [Die Konsole](console.md)
-10. [Plugins installieren](installing-plugins.md)
-11. [Einen Create-Server mit Plugins betreiben](create-server.md)
-12. [Aufzeichnung und Wiedergabe](recording.md)
-13. [Welten und Vanilla](vanilla.md)
-14. [Karten von Welten und Generatoren](maps.md)
-15. [Profiling](profiling.md)
-16. [Dein erstes natives Calx-Plugin](../plugins/first-plugin.md)
+2. [Minecraft-Server für Freunde](friends.md)
+3. [Umzug von Vanilla oder Paper](vanilla.md)
+4. [Konfiguration](configuration.md)
+5. [Neustarts, Abstürze und Hosting](../hosting.md)
+6. [Minecraft-Server neu starten, ohne Spieler zu kicken](restart-without-kicking.md)
+7. [Minecraft-Server in Docker](docker.md)
+8. [Egg für Pterodactyl und Pelican](pterodactyl.md)
+9. [Server-Lags beheben](lag.md)
+10. [Server-Lags mit dem Profiler untersuchen](profiling.md)
+11. [Chunks vorgenerieren](../pregen.md)
+12. [Betrieb hinter einem Proxy](proxies.md)
+13. [Die Konsole](console.md)
+14. [Plugins installieren](installing-plugins.md)
+15. [Einen Create-Server mit Plugins betreiben](create-server.md)
+16. [Aufzeichnung und Wiedergabe](recording.md)
+17. [Karten von Welten und Generatoren](maps.md)
+18. [Dein erstes natives Calx-Plugin](../plugins/first-plugin.md)

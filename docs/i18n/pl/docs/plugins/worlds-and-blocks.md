@@ -374,6 +374,138 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### Przywracanie przedmiotów do pojemnika {#put-items-back-into-a-container}
+
+Metoda `Edit.set_slot`, dostępna od wersji 1.33 API, ustawia jeden slot pojemnika niezależnie od odległości i nie zmienia pozostałych. W `expect` podaj to, co powinno się wtedy znajdować w slocie, lub `none`, jeśli zawartość nie ma znaczenia. Slot, którego ktoś w międzyczasie użył, pozostaje bez zmian i liczy się jako konflikt. Metoda `undo_slot` robi to na podstawie zmiany odczytanej przez `read_changes`. Przywraca poprzednią zawartość slotu, tekst tabliczki lub płytę w szafie grającej, jeśli nadal znajduje się tam to, co je zastąpiło.
+
+- Stos podaj jako dane NBT bez slotu, w takiej postaci jak w zarejestrowanej zmianie. Puste dane oznaczają brak przedmiotu.
+- Sloty mają numery bytu blokowego, więc każda połowa podwójnej skrzyni ma sloty od 0 do 26.
+- Serwer odczytuje i zapisuje całą zawartość pojemnika, nawet gdy zmieniasz jeden slot. Dlatego każdy wiersz liczy się do `rate` jako jeden blok za każdy slot i jeden za każde 8 bajtów danych pojemnika. Tak samo liczy się skopiowanie lub ustawienie całego bloku z danymi albo bytu. Skrzynia pełna wypełnionych shulkerowych skrzyń może liczyć się jako ponad 10 000 bloków.
+- Sam blok pozostaje bez zmian. Wyjątkiem są rzeźbiona biblioteczka, szafa grająca i pulpit, których stan pokazuje, czy coś się w nich znajduje.
+- Jeśli łupy w pojemniku nie zostały jeszcze wylosowane, wszystkie jego sloty są konfliktami. Przedmiot, którego serwer nie może odczytać, slot nieistniejący w pojemniku i tabela łupów liczą się do `failed`, a dotychczasowa zawartość pozostaje. Skrzynię, której łupy już wylosowano, można więc ponownie opróżnić, ale nie można cofnąć losowania.
+- Otwarte menu pokazuje nowy stos w tym samym ticku. Gracz, który wcześniej zabrał stos, zachowuje go, a edycja napotyka wtedy konflikt, więc nic się nie powiela.
+- Wiersze potrzebne do cofnięcia takiej edycji odczytujesz i dodajesz do kolejki tak jak przy każdej innej.
+
+Polecenie `/guard_chests` włącza rejestrowanie, a `/give_back` cofa późniejsze przeniesienia. Slot, który zmienił się kilka razy, jest ustawiany tylko raz, ponieważ części dużej edycji działają równolegle.
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{CHANGE_DATA, CHANGE_SLOT, Change, Edit, read_changes, watch_changes}
+
+@plugin(id: "give_back", name: "Give back", version: "0.1.0")
+pub struct GiveBack {
+    use_it: UseIt
+    guard_chests: GuardChests
+    give_back: GiveBackCommand
+}
+
+@permission("give_back.use", default: Access.Op, level: 2)
+pub struct UseIt {}
+
+@command("guard_chests", requires: "give_back.use")
+pub fn guard_chests(ctx: GlobalCtx) -> Text ! Text {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")))
+    return Text.plain("Logging.")
+}
+
+@command("give_back", requires: "give_back.use")
+pub fn give_back_command(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    // What each slot held before the first of its changes and after the last.
+    var slots = LinkedMap<String, Change>()
+    var from = 0i64
+    loop {
+        // Reading on lets the server forget the page before.
+        let page = try read_changes(ctx, world, from: from)
+        if page.changes.is_empty() { break }
+        for change in page.changes {
+            // Not what this command put back earlier, or it would take that out again.
+            if page.causes[change.cause].plugin == "give_back" { continue }
+            if change.kind != CHANGE_SLOT and change.kind != CHANGE_DATA { continue }
+            let key = "{change.pos.x} {change.pos.y} {change.pos.z} {change.slot}"
+            var whole = change.copy()
+            if let first = slots.find(key) { whole.before = first.before.copy() }
+            slots.insert(key, whole)
+        }
+        from = page.next
+    }
+    var edit = Edit.new()
+    for (_, change) in slots { _ = try edit.undo_slot(change) }
+    if edit.len() > 0 { _ = try edit.queue(ctx, world) }
+    return Text.plain("Putting back {edit.len()} changes.")
+}
+```
+
+Wtyczka prosi o uprawnienia `action_audit`, `commands`, `permissions` i `world_write`.
+
+### Wklejanie kopii odbitej lub obróconej {#paste-a-copy-mirrored-or-turned}
+
+Od wersji 1.34 API możesz przekazać do `paste` parametr `turn`, a serwer sam rozmieści wiersze. Najpierw wykona odbicie, potem obrót wokół bloku `about`, a na końcu przesunięcie o `by`. Wtyczka przekazuje każdą stronę w takiej postaci, w jakiej ją odczytała, niezależnie od zawartości.
+
+- Pola `mirror` i `rotation` przyjmują te same wartości co [`blocks_transform`](#mirror-and-rotate-a-selection), w tym `BLOCK_MIRROR_UPSIDE_DOWN`, a bloki obracają się tak samo jak tam. Skrzynie zachowują przedmioty, a tabliczki tekst.
+- Ramki na przedmioty i obrazy obracają się wraz ze ścianą, a pozostałe byty wraz ze swoimi pasażerami. Przy odwróceniu do góry nogami te pozostałe byty zachowują pionową pozycję i tę samą wysokość wewnątrz bloku.
+- Odwołania do innych miejsc zapisane w danych, np. `hive_pos` pszczoły lub `exit_portal` bramy Endu, zachowują pierwotne współrzędne.
+- `Turn {}` tylko przesuwa wiersze. Działa to szybciej niż `paste` bez tego parametru, ponieważ wtedy wtyczka sama przechodzi po każdym wierszu.
+- Metoda `Turn.place` podaje, gdzie trafi dany blok. Dzięki niej wyznaczysz narożniki obszaru, który zajmie wklejona kopia.
+- Biomy są zapisane w komórkach o boku 4 bloków. Pasują dokładnie, gdy narożnik obróconej komórki trafia w narożnik innej. W przeciwnym razie biom trafia do komórki, w której znajdzie się ten narożnik.
+- Metoda `Edit.turn` działa tak samo na wiersze dodane do `Edit` po jej wywołaniu. Oczekiwany stan jest porównywany w podanej postaci, bez obracania.
+- Jeśli edycja umieściłaby jakiś blok powyżej lub poniżej świata, serwer odrzuca ją w całości, zwracając `bad_argument`.
+
+Polecenie `/copy_house` kopiuje obszar, a `/paste_house` wstawia go z obrotem o 90° tak, aby jego narożnik znalazł się we wskazanym miejscu.
+
+```calx
+import calcite.{BLOCK_ROTATION_CLOCKWISE_90, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, permission, plugin, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Turn, copy_area, paste, read_edit}
+
+@plugin(id: "house", name: "House", version: "0.1.0")
+pub struct House {
+    use_it: UseHouse
+    copied: Copied
+    copy_house: CopyHouse
+    paste_house: PasteHouse
+}
+
+@permission("house.use", default: Access.Op, level: 2)
+pub struct UseHouse {}
+
+@session(per: Owner.Global)
+pub struct Copied {
+    pub number: i64 = 0
+}
+
+@command("copy_house", requires: "house.use")
+pub fn copy_house(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = try copy_area(ctx, world, BlockPos { x: 0, y: 64, z: 0 }, BlockPos { x: 15, y: 79, z: 15 }, entities: true)
+    try (Copied { number: number }).put(ctx)
+    return Text.plain("Copying.")
+}
+
+@command("paste_house", requires: "house.use")
+pub fn paste_house(ctx: GlobalCtx, x: i32, y: i32, z: i32) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = (try Copied.of(ctx)).number
+    if (try read_edit(ctx, world, number)).phase != EDIT_DONE { return Text.plain("Copy it first, and wait until that's done.") }
+    let turn = Turn { rotation: BLOCK_ROTATION_CLOCKWISE_90, about: BlockPos { x: 0, y: 64, z: 0 } }
+    // The corner of the house then is where its south-west one goes.
+    let corner = turn.place(BlockPos { x: 0, y: 64, z: 15 })
+    var next = 0i64
+    loop {
+        let page = try read_edit(ctx, world, number, next, 65536)
+        if page.undo.is_empty() { break }
+        _ = try paste(ctx, world, page.undo, BlockPos { x: x - corner.x, y: y - corner.y, z: z - corner.z }, turn: some(turn))
+        next = page.next
+    }
+    return Text.plain("Pasting.")
+}
+```
+
+Wtyczka prosi o uprawnienia `commands`, `permissions`, `persistence` i `world_write`.
+
 ### Zastępowanie i mieszanie bloków na dużym obszarze {#replace-and-mix-blocks-in-a-large-area}
 
 Metoda `Edit.fill_box`, dostępna od wersji 1.32 API, tworzy jeden wiersz edycji niezależnie od wielkości obszaru. Wtyczka wykonuje więc tyle samo pracy przy dziesięciu blokach co przy dziesięciu milionach. Metoda `states` wskazuje bloki, które można zastąpić, a `mix` bloki, które mają się tam znaleźć. Serwer wybiera jeden z nich osobno dla każdego miejsca.
@@ -540,6 +672,7 @@ Dostęp do danych bytów blokowych i chunków wymaga zwykłego wywołania region
 Funkcja `blocks_transform(box, states, mirror, rotation)` przyjmuje bajty zwrócone przez `blocks_read` dla danego obszaru, wykonuje odbicie lustrzane, a potem obrót i zwraca bajty gotowe do przekazania do `blocks_write`. Schody, drzwi i podobne bloki obracają się wraz z całym obszarem, tak jak w strukturach standardowego Minecrafta. Sama funkcja nie zmienia żadnych bloków. Dane nie zawierają bytów blokowych ani innych bytów, więc skopiowana skrzynia będzie pusta.
 
 - Parametr `mirror` przyjmuje wartość `BLOCK_MIRROR_NONE`, `BLOCK_MIRROR_LEFT_RIGHT` lub `BLOCK_MIRROR_FRONT_BACK`, a `rotation` wartość `BLOCK_ROTATION_NONE`, `BLOCK_ROTATION_CLOCKWISE_90`, `BLOCK_ROTATION_CLOCKWISE_180` lub `BLOCK_ROTATION_COUNTERCLOCKWISE_90`.
+- `BLOCK_MIRROR_UPSIDE_DOWN` odwraca obszar do góry nogami, a `BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT` i `BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK` dodatkowo wykonują odbicie w poziomie. Wraz z obszarem odwracają się płyty, schody, klapy, drzwi i wysokie rośliny, nacieki, dzwony, latarnie, wytwarzacze, bloki konstrukcyjne, przyciski, dźwignie i kamienie szlifierskie oraz wszystko, co jest skierowane w górę lub w dół. To samo dotyczy górnych i dolnych ścian bloków grzybów, łodyg refrenusu i bloków takich jak świecący porost. Blok bez takiego stanu, np. tory, pnącza, pochodnia lub lej, zachowuje swój stan. Jeśli blok nie może pozostać w nowym miejscu, a zapisujesz go z aktualizacjami bloków, zniszczy się jak zwykle. Te trzy wartości są dostępne od wersji 1.34 API. Starszy serwer zwraca dla nich `bad_argument`.
 - Liczą się tylko wymiary obszaru `box`. Może on zawierać do 4096 bloków. Obrót o 90° zamienia miejscami wymiary wzdłuż osi X i Z, więc w obszarze docelowym również musisz je zamienić.
 - Funkcja zwraca `bad_argument` dla nieprawidłowego obszaru, liczby bajtów, stanu bloku, odbicia lub obrotu, a `wrong_phase` poza wywołaniem regionalnym.
 

@@ -1,6 +1,6 @@
 ---
 title: Jak prowadzić serwer Calcite
-description: Instalacja, konfiguracja, wstępne generowanie chunków, serwery proxy, konsola i profilowanie.
+description: Poradniki o prowadzeniu serwera Minecraft z Calcite. Instalacja, gra ze znajomymi, przejście z vanilla lub Paper, Docker, Pterodactyl, lagi, wtyczki i ustawienia.
 ---
 
 # Jak prowadzić serwer Calcite
@@ -21,18 +21,20 @@ W systemach Linux i macOS gracze pozostają połączeni z serwerem zarówno podc
 ## Spis treści {#pages}
 
 1. [Pierwsze kroki](start.md)
-2. [Gra ze znajomymi](friends.md)
-3. [Konfiguracja](configuration.md)
-4. [Restarty, awarie i hosting](../hosting.md)
-5. [Jak zrestartować serwer Minecraft bez wyrzucania graczy](restart-without-kicking.md)
-6. [Docker i panele hostingowe](docker.md)
-7. [Wstępne generowanie chunków](../pregen.md)
-8. [Serwer za proxy](proxies.md)
-9. [Konsola](console.md)
-10. [Instalowanie wtyczek](installing-plugins.md)
-11. [Jak uruchomić serwer Create z wtyczkami](create-server.md)
-12. [Nagrywanie i odtwarzanie](recording.md)
-13. [Światy i zgodność z wersją vanilla](vanilla.md)
-14. [Mapy światów i generatorów](maps.md)
-15. [Profilowanie](profiling.md)
-16. [Twoja pierwsza natywna wtyczka w języku Calx](../plugins/first-plugin.md)
+2. [Serwer Minecraft dla znajomych](friends.md)
+3. [Przejście z serwera vanilla lub Paper](vanilla.md)
+4. [Konfiguracja](configuration.md)
+5. [Restarty, awarie i hosting](../hosting.md)
+6. [Jak zrestartować serwer Minecraft bez wyrzucania graczy](restart-without-kicking.md)
+7. [Serwer Minecraft w Dockerze](docker.md)
+8. [Szablon (egg) dla paneli Pterodactyl i Pelican](pterodactyl.md)
+9. [Jak naprawić lagi na serwerze](lag.md)
+10. [Profilowanie lagów na serwerze](profiling.md)
+11. [Jak wstępnie wygenerować chunki](../pregen.md)
+12. [Serwer za proxy](proxies.md)
+13. [Konsola](console.md)
+14. [Instalowanie wtyczek](installing-plugins.md)
+15. [Jak uruchomić serwer Create z wtyczkami](create-server.md)
+16. [Nagrywanie i odtwarzanie](recording.md)
+17. [Mapy światów i generatorów](maps.md)
+18. [Twoja pierwsza natywna wtyczka w języku Calx](../plugins/first-plugin.md)

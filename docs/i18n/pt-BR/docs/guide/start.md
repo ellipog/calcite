@@ -33,7 +33,7 @@ curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
 
 Uma versão estável é para você se prefere uma build que há algum tempo só recebe correções a ter as últimas novidades. [Nightlies e versões estáveis](#nightlies-and-stable-releases) explica como trocar depois.
 
-O instalador baixa a build para o seu processador, confere o SHA-256 e pergunta a pasta, se você quer nightlies ou versões estáveis, o nome do servidor, o seu nome no Minecraft, quem pode entrar e se você aceita o EULA do Minecraft. Enter mantém a resposta sugerida, e quem quiser mudar mais coisas também escolhe o modo de jogo, a dificuldade, o tipo de mundo, a seed, o limite de jogadores, a distância de visão e a porta. Se outro servidor já usa a porta 25565, ele sugere a próxima livre. No final, ele mostra o endereço para entrar, ou diz por que o servidor não conseguiu iniciar. A barra na parte de baixo da janela do servidor vem de [`console-dashboard`](console.md#the-dashboard). [Jogar com amigos](friends.md) explica como os outros chegam até ele. As perguntas são em inglês.
+O instalador baixa a build para o seu processador, confere o SHA-256 e pergunta a pasta, se você quer nightlies ou versões estáveis, o nome do servidor, o seu nome no Minecraft, quem pode entrar e se você aceita o EULA do Minecraft. Enter mantém a resposta sugerida, e quem quiser mudar mais coisas também escolhe o modo de jogo, a dificuldade, o tipo de mundo, a seed, o limite de jogadores, a distância de visão e a porta. Se outro servidor já usa a porta 25565, ele sugere a próxima livre. No final, ele mostra o endereço para entrar, ou diz por que o servidor não conseguiu iniciar. A barra na parte de baixo da janela do servidor vem de [`console-dashboard`](console.md#the-dashboard). [Servidor de Minecraft para jogar com amigos](friends.md) explica como os outros chegam até ele. As perguntas são em inglês.
 
 - No Windows, o servidor fica em `calcite`, na sua pasta de usuário, com um atalho na área de trabalho e no menu Iniciar. Não precisa de direitos de administrador.
 - No Linux, fica em `~/calcite`, e pode rodar em segundo plano com o systemd e iniciar junto com a máquina. O `~/calcite/manage` inicia e para o servidor, acompanha o log e executa comandos do console. Como root, o servidor ganha um usuário próprio, `calcite`, e um serviço do sistema com os arquivos em `/opt/calcite`, e o comando é `sudo /usr/local/bin/calcite`.
@@ -205,7 +205,7 @@ A whitelist vem desligada por padrão (`white-list=false`), então qualquer um p
 
 Os comandos do console salvam as listas na hora; se você editar o `whitelist.json` à mão, rode `whitelist reload` ou reinicie o servidor. Os operadores entram no `ops.json` da mesma forma, com um `level`; o `pregen` exige nível 4, ou o console.
 
-[Jogar com amigos](friends.md) trata dos outros computadores de casa e dos amigos pela internet.
+[Servidor de Minecraft para jogar com amigos](friends.md) trata dos outros computadores de casa e dos amigos pela internet.
 
 ## Entrar {#join}
 
@@ -215,7 +215,7 @@ Para parar o servidor, digite `stop` no console dele ou pressione Ctrl+C. SIGTER
 
 ## Docker {#docker}
 
-O Calcite tem uma imagem própria, `ghcr.io/ellipog/calcite`, e eggs para o Pterodactyl e o Pelican: veja [Docker e painéis de hospedagem](docker.md). Para montar sua própria imagem sobre outra base:
+O Calcite tem uma imagem própria, `ghcr.io/ellipog/calcite`, e eggs para o Pterodactyl e o Pelican: veja [Servidor de Minecraft no Docker](docker.md) e [Egg para Pterodactyl e Pelican](pterodactyl.md). Para montar sua própria imagem sobre outra base:
 
 Uma imagem mínima precisa de libcurl e dos certificados CA adicionados. Este `Dockerfile` roda a nightly mais recente com os arquivos em `/data`, ou a última versão estável se você puser `release/` antes do nome do arquivo, escolhendo `calcite-linux-x64.tar.gz` ou `calcite-linux-arm64.tar.gz` a partir do `TARGETARCH` do Docker, para que o mesmo arquivo funcione tanto em x86-64 quanto em ARM64:
 
@@ -243,6 +243,8 @@ O primeiro início para no EULA, como em qualquer sistema: defina `eula=true` em
 ## Próximos passos {#next}
 
 - [Configuração](configuration.md): o que você pode definir e como.
-- [Pré-geração de chunks](../pregen.md): gere os chunks de um mundo antes que alguém passe por lá.
+- [Como pré-gerar chunks](../pregen.md): gere os chunks de um mundo antes que alguém passe por lá.
 - [Atrás de um proxy](proxies.md): rode o servidor atrás do Velocity.
-- [Docker e painéis de hospedagem](docker.md): a imagem, o Docker Compose, o Pterodactyl e o Pelican.
+- [Migrar do vanilla ou do Paper](vanilla.md): traga um mundo que você já tem.
+- [Servidor de Minecraft no Docker](docker.md): a imagem, o Docker Compose e as configurações.
+- [Egg para Pterodactyl e Pelican](pterodactyl.md): rode o servidor em um painel de hospedagem.

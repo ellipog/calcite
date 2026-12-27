@@ -1,6 +1,6 @@
 ---
 title: Ejecutar Calcite
-description: Instalación, configuración, pregeneración, proxies, consola y perfilado.
+description: Guías para llevar un servidor de Minecraft con Calcite. Instalación, amigos, paso desde vanilla o Paper, Docker, Pterodactyl, lag, plugins y ajustes.
 ---
 
 # Ejecutar Calcite
@@ -21,18 +21,20 @@ En Linux y macOS, los jugadores permanecen conectados mientras el servidor se re
 ## Páginas {#pages}
 
 1. [Primeros pasos](start.md)
-2. [Jugar con amigos](friends.md)
-3. [Configuración](configuration.md)
-4. [Reinicios, fallos y alojamiento](../hosting.md)
-5. [Cómo reiniciar un servidor de Minecraft sin expulsar a los jugadores](restart-without-kicking.md)
-6. [Docker y paneles de alojamiento](docker.md)
-7. [Pregenerar chunks](../pregen.md)
-8. [Detrás de un proxy](proxies.md)
-9. [La consola](console.md)
-10. [Instalar plugins](installing-plugins.md)
-11. [Cómo montar un servidor de Create con plugins](create-server.md)
-12. [Grabación y reproducción](recording.md)
-13. [Mundos y vanilla](vanilla.md)
-14. [Mapas de mundos y generadores](maps.md)
-15. [Perfilado](profiling.md)
-16. [Tu primer plugin nativo en Calx](../plugins/first-plugin.md)
+2. [Servidor de Minecraft para jugar con amigos](friends.md)
+3. [Pasar de vanilla o Paper a Calcite](vanilla.md)
+4. [Configuración](configuration.md)
+5. [Reinicios, fallos y alojamiento](../hosting.md)
+6. [Cómo reiniciar un servidor de Minecraft sin expulsar a los jugadores](restart-without-kicking.md)
+7. [Servidor de Minecraft en Docker](docker.md)
+8. [Egg para Pterodactyl y Pelican](pterodactyl.md)
+9. [Cómo quitar el lag del servidor](lag.md)
+10. [Analizar el lag del servidor](profiling.md)
+11. [Cómo pregenerar chunks](../pregen.md)
+12. [Detrás de un proxy](proxies.md)
+13. [La consola](console.md)
+14. [Instalar plugins](installing-plugins.md)
+15. [Cómo montar un servidor de Create con plugins](create-server.md)
+16. [Grabación y reproducción](recording.md)
+17. [Mapas de mundos y generadores](maps.md)
+18. [Tu primer plugin nativo en Calx](../plugins/first-plugin.md)

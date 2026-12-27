@@ -374,6 +374,138 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### Lägg tillbaka föremål i en behållare {#put-items-back-into-a-container}
+
+`Edit.set_slot`, från API 1.33, sätter en plats i en behållare, nära eller långt bort, och låter resten vara. Ge den det som ska finnas på platsen vid det laget som `expect`, eller `none` för vad som helst, så blir en plats som någon har använt sedan dess kvar som den är och räknas som en konflikt. `undo_slot` gör detta för en ändring som `read_changes` gav: den lägger tillbaka det som fanns på platsen, eller texten på en skylt och skivan i en jukebox, om det som ersatte det fortfarande är där.
+
+- En stapel är NBT utan plats, som en loggad ändring har den, och tom för inget.
+- Platserna är blockentitetens egna, så varje halva av en dubbelkista har 0 till 26.
+- Servern läser och skriver allt som en behållare innehåller, även för en enda plats. Därför räknas varje rad mot `rate` som ett block för varje plats, och ett till för var åttonde byte av behållarens data. Det gör också att ta bort eller sätta ett helt block med data, eller en entitet. En kista full av fyllda shulkerlådor kan räknas som över 10 000 block.
+- Själva blocket blir kvar som det är, utom en mejslad bokhylla, en jukebox och en läspulpet, som visar i sitt tillstånd om något finns i dem.
+- En behållare vars loot inte har slumpats fram än nekar allt som konflikter. Ett föremål som servern inte kan läsa, en plats som behållaren inte har eller en loot-tabell räknas i `failed`, och det som fanns där blir kvar. Så en kista vars loot har slumpats fram kan tömmas igen, men inte återgå till hur den var före det.
+- En öppen meny visar den nya stapeln i samma tick. En spelare som tog stapeln först behåller den, och redigeringen hittar då en konflikt, så inget dubbleras.
+- Ångringen av en sådan redigering läses och köas som vilken annan som helst.
+
+`/guard_chests` börjar logga, och `/give_back` ångrar det som flyttats sedan dess. En plats som ändrades flera gånger sätts en gång, eftersom delarna av en stor redigering går sida vid sida:
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{CHANGE_DATA, CHANGE_SLOT, Change, Edit, read_changes, watch_changes}
+
+@plugin(id: "give_back", name: "Give back", version: "0.1.0")
+pub struct GiveBack {
+    use_it: UseIt
+    guard_chests: GuardChests
+    give_back: GiveBackCommand
+}
+
+@permission("give_back.use", default: Access.Op, level: 2)
+pub struct UseIt {}
+
+@command("guard_chests", requires: "give_back.use")
+pub fn guard_chests(ctx: GlobalCtx) -> Text ! Text {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")))
+    return Text.plain("Logging.")
+}
+
+@command("give_back", requires: "give_back.use")
+pub fn give_back_command(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    // What each slot held before the first of its changes and after the last.
+    var slots = LinkedMap<String, Change>()
+    var from = 0i64
+    loop {
+        // Reading on lets the server forget the page before.
+        let page = try read_changes(ctx, world, from: from)
+        if page.changes.is_empty() { break }
+        for change in page.changes {
+            // Not what this command put back earlier, or it would take that out again.
+            if page.causes[change.cause].plugin == "give_back" { continue }
+            if change.kind != CHANGE_SLOT and change.kind != CHANGE_DATA { continue }
+            let key = "{change.pos.x} {change.pos.y} {change.pos.z} {change.slot}"
+            var whole = change.copy()
+            if let first = slots.find(key) { whole.before = first.before.copy() }
+            slots.insert(key, whole)
+        }
+        from = page.next
+    }
+    var edit = Edit.new()
+    for (_, change) in slots { _ = try edit.undo_slot(change) }
+    if edit.len() > 0 { _ = try edit.queue(ctx, world) }
+    return Text.plain("Putting back {edit.len()} changes.")
+}
+```
+
+Den begär `action_audit`, `commands`, `permissions` och `world_write`.
+
+### Klistra in en kopia speglad eller vriden {#paste-a-copy-mirrored-or-turned}
+
+Ge `paste` en `turn`, från API 1.34, så placerar servern raderna: speglade, sedan vridna runt blocket `about` och därefter flyttade med `by`. Pluginen skickar varje sida vidare så som den läste den, vad den än innehåller.
+
+- `mirror` och `rotation` är samma som i [`blocks_transform`](#mirror-and-rotate-a-selection), även `BLOCK_MIRROR_UPSIDE_DOWN`, och block vrids som de gör där. Kistor behåller sina föremål och skyltar sin text.
+- Ramar och tavlor vrids med sin vägg, och andra entiteter med det som rider på dem. Upp och ner förblir de senare upprätta, lika högt upp i sitt block som förut.
+- Hänvisningar till andra platser i data, som `hive_pos` för ett bi eller `exit_portal` för en Endport, behåller sina ursprungliga koordinater.
+- `Turn {}` flyttar bara raderna. Det är snabbare än `paste` utan den, som går igenom varje rad i pluginen.
+- `Turn.place` säger vart ett block hamnar, för att hitta hörnen på området som en inklistring kommer att täcka.
+- Biom kommer i celler på 4 block åt varje håll. De passar ihop där hörnet på en vriden cell hamnar på hörnet av en annan, och går annars till cellen som det hamnar i.
+- `Edit.turn` gör detsamma för raderna som du lägger till i en `Edit` efter den. Ett tillstånd som de förväntar sig jämförs så som du gav det, inte vridet.
+- En redigering som skulle sätta ett block ovanför eller under världen nekas i sin helhet, med `bad_argument`.
+
+`/copy_house` kopierar ett område, och `/paste_house` sätter ner det vridet ett kvarts varv med hörnet där du säger:
+
+```calx
+import calcite.{BLOCK_ROTATION_CLOCKWISE_90, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, permission, plugin, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Turn, copy_area, paste, read_edit}
+
+@plugin(id: "house", name: "House", version: "0.1.0")
+pub struct House {
+    use_it: UseHouse
+    copied: Copied
+    copy_house: CopyHouse
+    paste_house: PasteHouse
+}
+
+@permission("house.use", default: Access.Op, level: 2)
+pub struct UseHouse {}
+
+@session(per: Owner.Global)
+pub struct Copied {
+    pub number: i64 = 0
+}
+
+@command("copy_house", requires: "house.use")
+pub fn copy_house(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = try copy_area(ctx, world, BlockPos { x: 0, y: 64, z: 0 }, BlockPos { x: 15, y: 79, z: 15 }, entities: true)
+    try (Copied { number: number }).put(ctx)
+    return Text.plain("Copying.")
+}
+
+@command("paste_house", requires: "house.use")
+pub fn paste_house(ctx: GlobalCtx, x: i32, y: i32, z: i32) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = (try Copied.of(ctx)).number
+    if (try read_edit(ctx, world, number)).phase != EDIT_DONE { return Text.plain("Copy it first, and wait until that's done.") }
+    let turn = Turn { rotation: BLOCK_ROTATION_CLOCKWISE_90, about: BlockPos { x: 0, y: 64, z: 0 } }
+    // The corner of the house then is where its south-west one goes.
+    let corner = turn.place(BlockPos { x: 0, y: 64, z: 15 })
+    var next = 0i64
+    loop {
+        let page = try read_edit(ctx, world, number, next, 65536)
+        if page.undo.is_empty() { break }
+        _ = try paste(ctx, world, page.undo, BlockPos { x: x - corner.x, y: y - corner.y, z: z - corner.z }, turn: some(turn))
+        next = page.next
+    }
+    return Text.plain("Pasting.")
+}
+```
+
+Den begär `commands`, `permissions`, `persistence` och `world_write`.
+
 ### Ersätt och blanda block i ett stort område {#replace-and-mix-blocks-in-a-large-area}
 
 `Edit.fill_box`, från API 1.32, är en enda rad i en redigering oavsett storlek, så pluginen gör samma arbete för tio block som för tio miljoner. `states` nämner blocken som den får ersätta och `mix` dem som den sätter där, och servern väljer för varje block.
@@ -540,6 +672,7 @@ Anrop för blockentitets- och chunkdata kräver ett vanligt regionanrop och en f
 `blocks_transform(box, states, mirror, rotation)` tar bytes som `blocks_read` gav för en låda, speglar dem, vrider dem sedan och ger tillbaka bytes för `blocks_write`. Trappor, dörrar och liknande vrids med lådan, som i vanillas strukturer. Anropet ändrar inga block. Blockentiteter och entiteter finns inte med i dessa bytes, så en kista blir tom.
 
 - `mirror` är `BLOCK_MIRROR_NONE`, `BLOCK_MIRROR_LEFT_RIGHT` eller `BLOCK_MIRROR_FRONT_BACK`, och `rotation` är `BLOCK_ROTATION_NONE`, `BLOCK_ROTATION_CLOCKWISE_90`, `BLOCK_ROTATION_CLOCKWISE_180` eller `BLOCK_ROTATION_COUNTERCLOCKWISE_90`.
+- `BLOCK_MIRROR_UPSIDE_DOWN` vänder lådan upp och ner, och `BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT` och `BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK` speglar den i sidled också. Plattor, trappor, falluckor, dörrar och höga växter, droppsten, ringklockor, lyktor, tillverkare, pusselbitsblock, knappar, spakar och slipstenar, och det som är vänt uppåt eller nedåt vänds med den, och det gör också över- och undersidorna på svampblock, körplantor och sådant som självlysande lav. Ett block utan ett sådant tillstånd, som en räls, en klätterväxt, en fackla eller en tratt, behåller sitt eget, och ett som inte kan sitta kvar där det hamnar går sönder som vanligt om du skriver det med blockuppdateringar. De tre är från API 1.34. En äldre server returnerar `bad_argument` för dem.
 - Bara storleken på `box` räknas, högst 4 096 block. Ett kvarts varv byter plats på dess storlek i X och Z, så lådan som du skriver måste också ha dem ombytta.
 - Det misslyckas med `bad_argument` för en låda, ett antal bytes, ett tillstånd, en spegling eller en vridning som inte stämmer, och med `wrong_phase` utanför en region.
 

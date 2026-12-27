@@ -1,6 +1,6 @@
 ---
 title: Calcite の運用
-description: Calcite サーバーのビルドからプレイヤーの参加許可、チャンクの事前生成、プロキシ、コンソール、録画、プロファイリングまでの運用ガイドです。
+description: Calcite で Minecraft サーバーを動かすためのガイドです。インストール、フレンドの参加、バニラや Paper からの移行、Docker、Pterodactyl、ラグ、プラグイン、設定を扱います。
 ---
 
 # Calcite の運用
@@ -21,18 +21,20 @@ Linux と macOS では、新しいビルドへの再起動中でもプレイヤ�
 ## ページ一覧 {#pages}
 
 1. [はじめに](start.md)
-2. [フレンドと遊ぶ](friends.md)
-3. [設定](configuration.md)
-4. [再起動・クラッシュ・ホスティング](../hosting.md)
-5. [プレイヤーを切断せずに Minecraft サーバーを再起動する方法](restart-without-kicking.md)
-6. [Docker とホスティングパネル](docker.md)
-7. [チャンクの事前生成](../pregen.md)
-8. [プロキシの背後での運用](proxies.md)
-9. [コンソール](console.md)
-10. [プラグインのインストール](installing-plugins.md)
-11. [Create サーバーでプラグインも使う方法](create-server.md)
-12. [録画とリプレイ](recording.md)
-13. [ワールドとバニラ互換性](vanilla.md)
-14. [ワールドとジェネレーターの地図](maps.md)
-15. [プロファイリング](profiling.md)
-16. [初めての Calx ネイティブプラグイン](../plugins/first-plugin.md)
+2. [フレンドと遊ぶマイクラサーバーの立て方](friends.md)
+3. [バニラや Paper からの移行](vanilla.md)
+4. [設定](configuration.md)
+5. [再起動・クラッシュ・ホスティング](../hosting.md)
+6. [プレイヤーを切断せずに Minecraft サーバーを再起動する方法](restart-without-kicking.md)
+7. [Docker で Minecraft サーバーを動かす](docker.md)
+8. [Pterodactyl と Pelican の egg](pterodactyl.md)
+9. [サーバーのラグを直す方法](lag.md)
+10. [サーバーのラグを調べる](profiling.md)
+11. [チャンクを事前生成する方法](../pregen.md)
+12. [プロキシの背後での運用](proxies.md)
+13. [コンソール](console.md)
+14. [プラグインのインストール](installing-plugins.md)
+15. [Create サーバーでプラグインも使う方法](create-server.md)
+16. [録画とリプレイ](recording.md)
+17. [ワールドとジェネレーターの地図](maps.md)
+18. [初めての Calx ネイティブプラグイン](../plugins/first-plugin.md)

@@ -1,6 +1,6 @@
 ---
 title: 运行 Calcite
-description: 如何运行 Calcite 服务端：从构建、开放玩家加入，到预生成区块、代理、控制台、录制与性能分析。
+description: 用 Calcite 运行 Minecraft 服务器的指南。包括安装、好友联机、从原版或 Paper 迁移、Docker、Pterodactyl、卡顿、插件和设置。
 ---
 
 # 运行 Calcite
@@ -21,18 +21,20 @@ Calcite 已通过其[开发计划](../../../../PLAN.md)中第 0 至第 6 阶段�
 ## 页面目录 {#pages}
 
 1. [快速开始](start.md)
-2. [与好友一起玩](friends.md)
-3. [配置](configuration.md)
-4. [重启、崩溃与托管](../hosting.md)
-5. [如何在不踢出玩家的情况下重启 Minecraft 服务器](restart-without-kicking.md)
-6. [Docker 与托管面板](docker.md)
-7. [预生成区块](../pregen.md)
-8. [在代理后运行](proxies.md)
-9. [控制台](console.md)
-10. [安装插件](installing-plugins.md)
-11. [如何搭建带插件的机械动力（Create）服务器](create-server.md)
-12. [录制与回放](recording.md)
-13. [世界与原版兼容性](vanilla.md)
-14. [世界与生成器的地图](maps.md)
-15. [性能分析](profiling.md)
-16. [编写第一个原生 Calx 插件](../plugins/first-plugin.md)
+2. [开 Minecraft 服务器与好友联机](friends.md)
+3. [从原版或 Paper 迁移](vanilla.md)
+4. [配置](configuration.md)
+5. [重启、崩溃与托管](../hosting.md)
+6. [如何在不踢出玩家的情况下重启 Minecraft 服务器](restart-without-kicking.md)
+7. [用 Docker 运行 Minecraft 服务器](docker.md)
+8. [Pterodactyl 与 Pelican 的 egg](pterodactyl.md)
+9. [如何解决服务器卡顿](lag.md)
+10. [分析服务器卡顿](profiling.md)
+11. [如何预生成区块](../pregen.md)
+12. [在代理后运行](proxies.md)
+13. [控制台](console.md)
+14. [安装插件](installing-plugins.md)
+15. [如何搭建带插件的机械动力（Create）服务器](create-server.md)
+16. [录制与回放](recording.md)
+17. [世界与生成器的地图](maps.md)
+18. [编写第一个原生 Calx 插件](../plugins/first-plugin.md)

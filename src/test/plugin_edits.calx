@@ -6,6 +6,11 @@ module test.plugin_edits
 
 import auth.services.{Services}
 import chat.component.{Component}
+import chat.language.{Language}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{State}
+import protocol.wire.{Reader}
 import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND}
 import plugin.loader.{Notice}
 import resources.identifier.{Identifier}
@@ -26,23 +31,23 @@ import storage.level.{Spawn}
 import storage.players.{PlayerFiles}
 import storage.rescue.{JournalSetup, Recovery, recover}
 import test.disconnect_journal_save.{stop_server, wait_saves}
-import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, stopped}
-import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_with_data, replayed_with_data, run_child, run_child_on}
+import test.support.hostile.{Rig, answer, click_slot, load_vanilla_data_for, open_server_on, packet, stopped, use_on}
+import test.support.plugin_fixture.{build_plugin, case_workers, closed, fixture_runtimes, plugin_host, published, recorded_with_data, replayed_with_data, run_child, run_child_on}
 import world.pos.{BlockPos}
 import world.random_sequences.{RandomSequences}
 
-const CAPABILITIES: str = "\"commands\", \"events\", \"world_write\", \"persistence\", \"files\""
+const CAPABILITIES: str = "\"commands\", \"events\", \"world_write\", \"persistence\", \"files\", \"action_audit\""
 
 const SMITH: str = #"
-import calcite.{AbiError, BlockBox, BlockPos, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_BIOME, STATUS_NOT_FOUND, Uuid, World}
+import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_KNOWN_SHAPE, BlockBox, BlockPos, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_BIOME, RegionCtx, STATUS_NOT_FOUND, Uuid, World}
 import calcite.abi
 import calcite.attrs.{Owner, command, every, io, plugin, save, session}
 import calcite.kit
 import calcite.kit.{FileOp, IoResult, Text, to_bytes}
-import calcite.world_tools.{EDIT_DONE, Edit, EditRow, ROW_ADD_ENTITY, ROW_BIOME, ROW_BLOCK, ROW_LINE, copy_area, end_edit, forget_rows, last_first, queue_rows, read_edit, rows_in, save_rows, saved_rows, states_of}
+import calcite.world_tools.{EDIT_DONE, Edit, EditRow, ROW_ADD_ENTITY, ROW_BIOME, ROW_BLOCK, ROW_LINE, Turn, copy_area, end_edit, forget_rows, last_first, paste, queue_rows, read_changes, read_edit, rows_in, save_rows, saved_rows, states_of, unwatch_changes, watch_changes}
 import std.nbt.{Tag}
 
-@plugin(id: "smith", api: "1.32")
+@plugin(id: "smith", api: "1.34")
 pub struct Smith {
     pages: Pages
     jobs: Jobs
@@ -64,9 +69,18 @@ pub struct Smith {
     crash: Crash
     take: Take
     clip: Clip
+    slot_command: SlotCommand
+    watch: Watch
+    roll_back: RollBack
     raw: Raw
     shape: Shape
     raw_rows: RawRows
+    turned: Turned
+    alike: Alike
+    turned_line: TurnedLine
+    turned_stand: TurnedStand
+    turned_page: TurnedPage
+    unturn: Unturn
     part_size: PartSize
     file_written: FileWritten
     file_read: FileRead
@@ -388,14 +402,14 @@ fn compared(ctx: GlobalCtx, name: String, number: i64, copies: bool) -> String !
 pub fn same(ctx: GlobalCtx, name: String, number: i32, copies: i32) -> Text { return Text.plain(match compared(ctx, name, i64(number), copies == 1) { ok(s) => s, err(e) => "failed {e.code}." }) }
 
 // Queues what undoes an ordinary edit.
-fn put(ctx: GlobalCtx, number: i64) -> String ! AbiError {
+fn put(ctx: GlobalCtx, number: i64, flags: u32 = 2) -> String ! AbiError {
     let world = try overworld(ctx)
     var page = try read_edit(ctx, world, number, 0, 65536)
-    var last = try queue_rows(ctx, world, page.undo, stream: true)
+    var last = try queue_rows(ctx, world, page.undo, flags: flags, stream: true)
     loop {
         page = try read_edit(ctx, world, number, page.next, 65536)
         if page.undo.is_empty() { return "queued {last}." }
-        last = try queue_rows(ctx, world, page.undo, stream: true)
+        last = try queue_rows(ctx, world, page.undo, flags: flags, stream: true)
     }
 }
 
@@ -556,6 +570,12 @@ pub fn raw_rows(ctx: GlobalCtx, kind: i32) -> Text {
         8 => put_all(mut rows, [0, 319, 0, -1, 1, -6, 12, 1, 2, 1]),
         9 => put_all(mut rows, [0, 0, 0, -1, 1, -6, 12, 1, 0, 1]),
         10 => put_all(mut rows, [0, 0, 0, -1, 1, -6, 12, 65536, 2, 2049]),
+        // A mirror and a rotation there aren't, a turn with data, and turned past the top and the edge.
+        11 => put_all(mut rows, [0, 0, 0, 3, 0, -5, 0]),
+        12 => put_all(mut rows, [0, 0, 0, 0, 4, -5, 0]),
+        13 => put_all(mut rows, [0, 0, 0, 0, 0, -5, 4, 1]),
+        14 => put_all(mut rows, [0, 300, 0, 4, 0, -5, 0, 0, -20, 0, -1, 1, 0]),
+        15 => put_all(mut rows, [2147483647, 0, 0, 0, 0, -5, 0, 1, -58, 0, -1, 1, 0]),
         _ => put_all(mut rows, [0, 0, 0, -1, 1, -10, 0]),
     }
     var number = 0i64
@@ -578,6 +598,191 @@ pub fn clip(ctx: GlobalCtx, x: i32, y: i32, z: i32, stream: bool) -> Text {
     let ok(world) = overworld(ctx) else return Text.plain("failed.")
     return Text.plain(match copy_area(ctx, world, at(x, y, z), at(x + 7, y + 7, z + 7), biomes: true, entities: true, stream: stream) { ok(n) => "copy {n}.", err(e) => "failed {e.code}." })
 }
+
+fn turn_of(mirror: i32, rotation: i32) -> Turn { return Turn { mirror: u32.wrap(mirror), rotation: u32.wrap(rotation), about: at(40, -24, 40) } }
+
+fn pasted(ctx: GlobalCtx, copy: i64, mirror: i32, rotation: i32, x: i32, y: i32, z: i32) -> String ! AbiError {
+    let world = try overworld(ctx)
+    let rows = (try read_edit(ctx, world, copy, 0, 65536)).undo
+    return "paste {try paste(ctx, world, rows, at(x, y, z), turn: some(turn_of(mirror, rotation)))}."
+}
+
+@command("turned")
+pub fn turned(ctx: GlobalCtx, number: i32, mirror: i32, rotation: i32, x: i32, y: i32, z: i32) -> Text {
+    return Text.plain(match pasted(ctx, i64(number), mirror, rotation, x, y, z) { ok(s) => s, err(e) => "failed {e.code}." })
+}
+
+// How many blocks of the clip aren't where and what `blocks_transform` makes them.
+fn compared_box(ctx: RegionCtx, mirror: i32, rotation: i32, x: i32, y: i32, z: i32) -> i32 ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let box = |low: BlockPos| BlockBox { min_x: low.x, min_y: low.y, min_z: low.z, max_x: low.x + 7, max_y: low.y + 7, max_z: low.z + 7 }
+    let want = try ctx.blocks_transform(box(at(40, -24, 40)), try ctx.blocks_read(world, box(at(40, -24, 40))), u32.wrap(mirror), u32.wrap(rotation))
+    let (a, b) = (turn_of(mirror, rotation).place(at(40, -24, 40)), turn_of(mirror, rotation).place(at(47, -17, 47)))
+    let got = try ctx.blocks_read(world, box(at(a.x.min(b.x) + x, a.y.min(b.y) + y, a.z.min(b.z) + z)))
+    var n = 0
+    for i in 0..want.len() / 4 { for k in 0..4usize { if want[i * 4 + k] != got[i * 4 + k] {
+        n += 1
+        break
+    } } }
+    return n
+}
+
+@command("alike")
+pub fn alike(ctx: RegionCtx, mirror: i32, rotation: i32, x: i32, y: i32, z: i32) -> Text {
+    return Text.plain(match compared_box(ctx, mirror, rotation, x, y, z) { ok(n) => "apart {n}.", err(e) => "failed {e.code}." })
+}
+
+// A line, a mix and a set placed by one turn, then a block by the next.
+fn line_turned(ctx: GlobalCtx) -> String ! AbiError {
+    let world = try overworld(ctx)
+    let gold = try ctx.block_state_resolve(String("minecraft:gold_block"))
+    let stairs = try ctx.block_state_resolve(String("minecraft:oak_stairs[facing=north]"))
+    var e = Edit.new()
+    let air = try e.states([(0, 0)])
+    let mix = try e.mix([(stairs, 1)])
+    e.turn(Turn { rotation: 1 }, at(10, -30, 0))
+    e.set_line(at(0, 0, 0), 40, mix, some(air))
+    e.turn(Turn { mirror: 4 }, at(12, -30, 0))
+    e.set(at(0, 1, 0), gold)
+    e.set(at(1, 1, 0), stairs)
+    return "line {(try e.queue(ctx, world))[0]}."
+}
+
+@command("turnedline")
+pub fn turned_line(ctx: GlobalCtx) -> Text { return Text.plain(match line_turned(ctx) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+// Restore both halves together. Otherwise the first half of a door removes the other.
+@command("unturn")
+pub fn unturn(ctx: GlobalCtx, number: i32) -> Text {
+    return Text.plain(match put(ctx, i64(number), BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE) { ok(s) => s, err(e) => "failed {e.code}." })
+}
+
+// A full page can be sent as it is with just the turn in front of it.
+fn full_page(ctx: GlobalCtx) -> String ! AbiError {
+    let world = try overworld(ctx)
+    let gold = try state(ctx, "minecraft:gold_block")
+    var rows = List<u8>()
+    put_all(mut rows, [0, -30, 0, i32.wrap(gold), 0, 1048576 - 24])
+    // A compound with one byte array. Where it lands isn't gold, so it won't replace it.
+    rows.extend([10, 7, 0, 1, 97, 0, 15, 255, 222])
+    rows.reserve(1048576)
+    while rows.len() < 1048576 { rows.push(0) }
+    let how = Turn { rotation: 1, about: at(1073741824, 0, 1073741824) }
+    let moved = Turn { about: at(2147483647, 0, 0) }.place(at(-10, 0, 0))
+    if moved.x != -10 { return "wrong place." }
+    let n = try paste(ctx, world, rows, at(-2147483646, 0, 0), turn: some(how))
+    return "page {n}."
+}
+
+@command("turnedpage")
+pub fn turned_page(ctx: GlobalCtx) -> Text { return Text.plain(match full_page(ctx) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+// With its feet on the edge of a block the stand ends up one chunk past the turned block.
+fn stand_turned(ctx: GlobalCtx) -> String ! AbiError {
+    var fields = LinkedMap<String, Tag>()
+    fields.insert(String("id"), Tag.String("minecraft:armor_stand"))
+    fields.insert(String("NoGravity"), Tag.Byte(1))
+    fields.insert(String("Pos"), Tag.List([Tag.Double(0.25), Tag.Double(-23.0), Tag.Double(0.0)]))
+    var e = Edit.new()
+    e.turn(Turn { rotation: 1 }, at(3023, 0, 3000))
+    try e.add_entity(at(0, -23, 0), Tag.Compound(fields))
+    return "stand {(try e.queue(ctx, try overworld(ctx)))[0]}."
+}
+
+@command("turnedstand")
+pub fn turned_stand(ctx: GlobalCtx) -> Text { return Text.plain(match stand_turned(ctx) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+// "diamond.5" as a slot holds it, "none" for an empty one, "junk" for what isn't NBT.
+fn item(word: String) -> List<u8> {
+    if word == "none" { return [] }
+    if word == "junk" { return [1, 2, 3] }
+    if word == "deep" {
+        // The stack, components and 507 compounds of custom data make 509.
+        var parts = LinkedMap<String, Tag>()
+        parts.insert(String("minecraft:custom_data"), Tag.Compound(LinkedMap<String, Tag>()))
+        var stack = LinkedMap<String, Tag>()
+        stack.insert(String("id"), Tag.String("minecraft:stone"))
+        stack.insert(String("components"), Tag.Compound(parts))
+        var data = to_bytes(Tag.Compound(stack))
+        for _ in 0..3 { _ = data.pop() }
+        for _ in 0..506 { data.extend([10, 0, 1, 97]) }
+        for _ in 0..509 { data.push(0) }
+        return data
+    }
+    if word == "lectern" {
+        var data = LinkedMap<String, Tag>()
+        data.insert(String("Book"), book(1, 6))
+        return to_bytes(Tag.Compound(data))
+    }
+    let (name, count) = if word == "extra" { (String("coal"), String("3")) } else { word.split_once(".") ?? (word.copy(), String("1")) }
+    var fields = LinkedMap<String, Tag>()
+    fields.insert(String("id"), Tag.String("minecraft:{name}"))
+    fields.insert(String("count"), Tag.Int(i32.parse(count) ?? 1))
+    var bytes = to_bytes(Tag.Compound(fields))
+    if word == "extra" { bytes.push(0) }
+    return bytes
+}
+
+fn slotted(ctx: GlobalCtx, pos: BlockPos, n: i32, stack: String, wanted: String) -> String ! AbiError {
+    var e = Edit.new()
+    if stack == "all" {
+        for slot in -1..256 { try e.set_slot(pos, slot, [], none) }
+        return "slot edit {(try e.queue(ctx, try overworld(ctx), rate: 1))[0]}."
+    }
+    if stack == "mixed" {
+        // A set named between two slots of the same chest goes after the first one's row.
+        try e.set_slot(pos, 0, item("coal"), none)
+        let stone = try e.states([(1u32, 1u32)])
+        try e.set_slot(pos, 1, item("coal"), none)
+        e.set(at(pos.x, pos.y + 1, pos.z), 0, expect: some(stone))
+        return "slot edit {(try e.queue(ctx, try overworld(ctx)))[0]}."
+    }
+    if stack == "turned" {
+        // The same chest named again after a turn is the one two blocks south.
+        try e.set_slot(pos, 0, item("coal"), none)
+        e.turn(Turn { rotation: 1, about: pos }, at(0, 0, 2))
+        try e.set_slot(pos, 1, item("coal"), none)
+        return "slot edit {(try e.queue(ctx, try overworld(ctx)))[0]}."
+    }
+    if stack == "part" {
+        // Each part starts with the set, which leaves that much less for a stack.
+        _ = try e.states([(1u32, 1u32)])
+        let most: usize = 1048576 - 36 - 28 - 12
+        try e.set_slot(pos, 0, "x".repeat(most).to_bytes(), none)
+        try e.set_slot(pos, 1, "x".repeat(most + 1).to_bytes(), none)
+        return "too long a stack fits."
+    }
+    let there: List<u8>? = if wanted == "any" { none } else { some(item(wanted)) }
+    try e.set_slot(pos, n, item(stack), there)
+    return "slot edit {(try e.queue(ctx, try overworld(ctx), stream: true))[0]}."
+}
+
+@command("slot")
+pub fn slot_command(ctx: GlobalCtx, x: i32, z: i32, n: i32, stack: String, wanted: String) -> Text {
+    return Text.plain(match slotted(ctx, at(x, -60, z), n, stack, wanted) { ok(s) => s, err(e) => "failed {e.code}." })
+}
+
+@command("watch")
+pub fn watch(ctx: GlobalCtx, on: i32) -> Text {
+    let ok(world) = overworld(ctx) else return Text.plain("failed.")
+    if on == 0 { return Text.plain(match unwatch_changes(ctx, world) { ok => "done.", err(e) => "failed {e.code}." }) }
+    return Text.plain(match watch_changes(ctx, world) { ok => "watching.", err(e) => "failed {e.code}." })
+}
+
+// Undoes what was logged of slots and block entity data, the last change first.
+fn rolled(ctx: GlobalCtx) -> String ! AbiError {
+    let world = try overworld(ctx)
+    let page = try read_changes(ctx, world)
+    var e = Edit.new()
+    var n = 0
+    for k in 0..page.changes.len() { if try e.undo_slot(page.changes[page.changes.len() - 1 - k]) { n += 1 } }
+    let number = (try e.queue(ctx, world))[0]
+    try unwatch_changes(ctx, world)
+    return "rolling {n} back in edit {number}."
+}
+
+@command("rollback")
+pub fn roll_back(ctx: GlobalCtx) -> Text { return Text.plain(match rolled(ctx) { ok(s) => s, err(e) => "failed {e.code}." }) }
 
 // The raw calls, with what the SDK never sends.
 @command("rawedit")
@@ -602,7 +807,7 @@ import calcite.attrs.{command, plugin}
 import calcite.kit.{Text}
 import calcite.world_tools.{CAUSE_PLUGIN, Guard, end_edit, mask_of, read_edit, set_guards}
 
-@plugin(id: "warden", api: "1.32")
+@plugin(id: "warden", api: "1.34")
 pub struct Warden {
     fence: Fence
     peek: Peek
@@ -835,13 +1040,17 @@ fn scene(rig: mut Rig) -> List<String> {
     _ = says(mut rig, "readon {d} 7 5", "rows 0 next {rows} of {rows}.")
 
     long_rows(mut rig)
+
+    slots(mut rig)
+    open_menu(mut rig)
     shapes(mut rig)
+    turns(mut rig)
     return trace
 }
 
 // Queues what an edit left to undo it, and how that ended.
-fn put_back(rig: mut Rig, number: i64) -> String {
-    let undo = number_after(says(mut rig, "putback {number}", "queued "), "queued")
+fn put_back(rig: mut Rig, number: i64, command: str = "putback") -> String {
+    let undo = number_after(says(mut rig, "{command} {number}", "queued "), "queued")
     return until_ended(mut rig, undo)
 }
 
@@ -938,6 +1147,224 @@ fn long_rows(rig: mut Rig) {
     rig.tick()
     assert(put_back(mut rig, unread).contains("conflicts 0 refused 0 failed 0 ") and books_in(mut rig, "block 0 -60 46") == 27, "not all came back")
     rig.console("fill 0 -60 46 7 -60 46 air")
+}
+
+fn items_at(rig: mut Rig, x: i32, z: i32) -> String {
+    let got = answer(mut rig, "data get block {x} -60 {z} Items")
+    let (_, items) = got.split_once("data: ") else return got
+    return items.copy()
+}
+
+// Queues `command` and gives how its edit ended.
+fn outcome(rig: mut Rig, command: String) -> String {
+    let got = answer(mut rig, command.copy())
+    assert(got.contains("edit "), "{command}: {got}")
+    return until_ended(mut rig, number_after(got, "edit"))
+}
+
+fn has(rig: mut Rig, command: String, want: str) {
+    let got = outcome(mut rig, command.copy())
+    assert(got.contains(want), "{command}: {got}, not {want}")
+}
+
+// A lectern reads as full with a single page. A bookshelf still reads the slot last used by a player.
+fn book_slots(rig: mut Rig) {
+    rig.console("setblock 0 -60 44 lectern")
+    rig.console("setblock 4 -60 44 chiseled_bookshelf\{last_interacted_slot:3\}")
+    for x in [0, 4] { rig.console("setblock {x} -60 43 comparator[facing=south]") }
+    rig.tick_n(4)
+    for full in [true, false] {
+        let lectern = if full { "lectern" } else { "none" }
+        let shelf = if full { "book" } else { "none" }
+        has(mut rig, "slot 0 44 -1 {lectern} any", "changed 1 conflicts 0 refused 0 failed 0")
+        has(mut rig, "slot 4 44 2 {shelf} any", "changed 1 conflicts 0 refused 0 failed 0")
+        rig.tick_n(4)
+        assert(test_passes(mut rig, "execute if block 0 -60 44 lectern[has_book={full}]"), "lectern full: {full}")
+        assert(test_passes(mut rig, "execute if block 4 -60 44 chiseled_bookshelf[slot_2_occupied={full}]"), "shelf full: {full}")
+        let signal = if full { 15 } else { 0 }
+        _ = says(mut rig, "data get block 0 -60 43 OutputSignal", "data: {signal}")
+        _ = says(mut rig, "data get block 4 -60 43 OutputSignal", "data: 4")
+    }
+}
+
+// The edit runs at the start of the tick, before the hopper takes one from the new stack.
+fn hopper_slot(rig: mut Rig) {
+    rig.console("setblock 8 -60 44 chest")
+    rig.console("setblock 8 -61 44 hopper")
+    let edit = number_after(says(mut rig, "slot 8 44 0 coal.3 none", "slot edit "), "edit")
+    rig.tick()
+    _ = says(mut rig, "how {edit}", "changed 1 conflicts 0 refused 0 failed 0")
+    _ = says(mut rig, "data get block 8 -60 44 Items[0].count", "data: 2")
+    _ = says(mut rig, "data get block 8 -61 44 Items[0].id", "minecraft:coal")
+    assert(put_back(mut rig, edit).contains("changed 0 conflicts 1"), "the hopper changed the stack before undo")
+}
+
+// Slots of containers set one by one, each only where what's expected is in it.
+fn slots(rig: mut Rig) {
+    for line in [
+        "setblock 0 -60 40 chest", "item replace block 0 -60 40 container.0 with diamond 5", "item replace block 0 -60 40 container.1 with iron_ingot 10",
+        "item replace block 0 -60 40 container.2 with dirt", "item replace block 0 -60 40 container.26 with diamond_sword[enchantments=\{sharpness:3\},damage=7]",
+        "setblock 3 -60 40 chest[facing=north,type=left]", "setblock 2 -60 40 chest[facing=north,type=right]", "setblock 5 -60 40 hopper[enabled=false]", "setblock 6 -60 40 furnace",
+        "setblock 7 -60 40 shulker_box", "setblock 8 -60 40 oak_sign", "setblock 9 -60 40 jukebox[has_record=true]", "setblock 10 -60 40 barrel",
+        "data merge block 8 -60 40 \{front_text:\{messages:[\"one\",\"\",\"\",\"\"]\}\}", "data merge block 9 -60 40 \{RecordItem:\{id:\"minecraft:music_disc_cat\",count:1\}\}",
+        "data merge block 10 -60 40 \{LootTable:\"minecraft:chests/simple_dungeon\"\}",
+    ] { rig.console(line) }
+    let full = items_at(mut rig, 0, 40)
+    let sign = answer(mut rig, "data get block 8 -60 40 front_text")
+    assert(full.contains("sharpness") and full.contains("count: 10"), full.copy())
+
+    // What was logged as taken goes back, but for a slot someone has used since, and the rest of
+    // the chest stays as it is. Undone, what went back is taken again.
+    _ = says(mut rig, "watch 1", "watching.")
+    rig.tick_n(2)
+    for line in [
+        "item replace block 0 -60 40 container.0 with air", "item replace block 0 -60 40 container.1 with air", "item replace block 0 -60 40 container.26 with air",
+        "data merge block 8 -60 40 \{front_text:\{messages:[\"two\",\"\",\"\",\"\"]\}\}", "data merge block 9 -60 40 \{RecordItem:\{id:\"minecraft:music_disc_far\",count:1\}\}",
+    ] { rig.console(line) }
+    let robbed = items_at(mut rig, 0, 40)
+    var got = says(mut rig, "rollback", "rolling 5 back")
+    rig.console("item replace block 0 -60 40 container.1 with gold_ingot 2")
+    let back = number_after(got, "edit")
+    got = until_ended(mut rig, back)
+    assert(got.contains("changed 4 conflicts 1 refused 0 failed 0"), got.copy())
+    got = items_at(mut rig, 0, 40)
+    assert(got.contains("minecraft:diamond\"") and got.contains("sharpness") and got.contains("damage\": 7") and got.contains("gold_ingot") and not got.contains("iron_ingot"), got.copy())
+    assert(answer(mut rig, "data get block 8 -60 40 front_text") == sign, "the sign's text")
+    assert(answer(mut rig, "data get block 9 -60 40 RecordItem").contains("music_disc_cat"), "the record")
+    let undo = number_after(says(mut rig, "putback {back}", "queued "), "queued")
+    got = until_ended(mut rig, undo)
+    assert(got.contains("changed 4 conflicts 0"), got.copy())
+    rig.console("item replace block 0 -60 40 container.1 with air")
+    assert(items_at(mut rig, 0, 40) == robbed, "undone {items_at(mut rig, 0, 40)}, not {robbed}")
+
+    // Each kind of container, its own number of slots, both halves of a double chest.
+    for (x, slot) in [(2, 26), (3, 0), (5, 4), (6, 1), (7, 26)] {
+        has(mut rig, "slot {x} 40 {slot} coal.3 none", "changed 1 conflicts 0")
+        got = items_at(mut rig, x, 40)
+        assert(got.contains("coal") and got.contains("Slot: {slot}b"), "{x}: {got}")
+        has(mut rig, "slot {x} 40 {slot} coal.4 coal.4", "changed 0 conflicts 1")
+        has(mut rig, "slot {x} 40 {slot} coal.3 coal.3", "changed 0 conflicts 0 refused 0 failed 0")
+    }
+    // A slot it hasn't, no item there is and no NBT at all fail, and leave what was in the slot.
+    has(mut rig, "slot 5 40 5 coal any", "changed 0 conflicts 0 refused 0 failed 1")
+    has(mut rig, "slot 5 40 4 no_such_item.2 coal.3", "changed 0 conflicts 0 refused 0 failed 1")
+    has(mut rig, "slot 5 40 4 junk any", "failed 1")
+    has(mut rig, "slot 5 40 4 none junk", "failed 1")
+    has(mut rig, "slot 5 40 4 extra any", "failed 1")
+    has(mut rig, "slot 5 40 4 none extra", "failed 1")
+    assert(items_at(mut rig, 5, 40).contains("coal"), "a refused item took the place of another")
+    has(mut rig, "slot 5 40 4 none coal.3", "changed 1 conflicts 0")
+    // Nothing goes into a container whose loot isn't rolled yet, or where there's none.
+    has(mut rig, "slot 10 40 0 coal any", "changed 0 conflicts 1")
+    has(mut rig, "slot 12 40 0 coal any", "changed 0 conflicts 1")
+    for bad in [-2, 256] { _ = says(mut rig, "slot 5 40 {bad} coal any", "failed {STATUS_BAD_ARGUMENT}.") }
+    // At rate one a whole row runs per tick. No container here, so every slot is a conflict.
+    let all = number_after(says(mut rig, "slot 12 40 -1 all any", "slot edit "), "edit")
+    rig.tick()
+    _ = says(mut rig, "how {all}", "done 256 of 257 changed 0 conflicts 256")
+    assert(until_ended(mut rig, all).contains("done 257 of 257 changed 0 conflicts 257"), "the last slot")
+    let long = "x".repeat(65536)
+    rig.console("setblock 12 -60 44 chest\{CustomName:'{long}'\}")
+    has(mut rig, "slot 12 44 -1 none any", "changed 0 conflicts 0 refused 0 failed 1")
+    assert(test_passes(mut rig, "execute if data block 12 -60 44 CustomName"), "the name was lost")
+    rig.console("setblock 12 -60 44 air")
+    book_slots(mut rig)
+    hopper_slot(mut rig)
+    rig.console("setblock 14 -60 44 chest")
+    rig.console("setblock 14 -59 44 stone")
+    rig.console("setblock 15 -59 44 stone")
+    has(mut rig, "slot 14 44 0 mixed any", "done 3 of 3 changed 3 conflicts 0 refused 0 failed 0")
+    for slot in 0..2 { _ = says(mut rig, "data get block 14 -60 44 Items[{slot}].id", "minecraft:coal") }
+    assert(test_passes(mut rig, "execute if block 14 -59 44 air"), "the block over the chest stayed")
+    assert(test_passes(mut rig, "execute if block 15 -59 44 stone"), "the block beside it went")
+    _ = says(mut rig, "slot 14 44 0 part any", "failed {STATUS_BAD_ARGUMENT}.")
+    for z in [44, 46] { rig.console("setblock 14 -60 {z} barrel") }
+    has(mut rig, "slot 14 44 0 turned any", "done 2 of 2 changed 2 conflicts 0 refused 0 failed 0")
+    for (z, slot) in [(44, 0), (46, 1)] {
+        _ = says(mut rig, "data get block 14 -60 {z} Items[0].Slot", "data: {slot}b")
+        assert(not test_passes(mut rig, "execute if data block 14 -60 {z} Items[1]"), "both went to {z}")
+    }
+
+    // Another plugin's box.
+    _ = says(mut rig, "guardhere 1", "guarded.")
+    rig.console("setblock 1 -60 33 barrel")
+    rig.tick_n(2)
+    has(mut rig, "slot 1 33 0 coal none", "changed 0 conflicts 1 refused 1")
+    _ = says(mut rig, "guardhere 0", "guarded.")
+    rig.tick()
+    has(mut rig, "slot 1 33 0 coal none", "changed 1 conflicts 0 refused 0")
+
+    // Far from anybody, once the chunk has gone.
+    rig.console("forceload add 3000 40")
+    for _ in 0..400 {
+        rig.tick()
+        rig.wait_step()
+        if test_passes(mut rig, "execute if loaded 3000 0 40") { break }
+    }
+    rig.console("setblock 3000 -60 40 chest")
+    rig.console("item replace block 3000 -60 40 container.5 with emerald 9")
+    rig.console("forceload remove 3000 40")
+    for _ in 0..2000 {
+        rig.tick()
+        rig.wait_step()
+        if not test_passes(mut rig, "execute if loaded 3000 0 40") { break }
+    }
+    assert(not test_passes(mut rig, "execute if loaded 3000 0 40"), "the chunk stayed")
+    has(mut rig, "slot 3000 40 5 emerald.1 emerald.9", "changed 1 conflicts 0")
+}
+
+fn diamonds(rig: mut Rig) -> i64 {
+    let got = answer(mut rig, "clear Steve diamond 0")
+    return if got.contains("Found ") { number_after(got, "Found") } else { 0 }
+}
+
+fn click(rig: mut Rig, who: usize, at: i16) {
+    let taken = click_slot(rig.clients[who].container, rig.clients[who].state_id, at, 0, 0)
+    rig.send(who, taken)
+}
+
+// A player with the chest open sees what an edit put in it, and one who takes a stack in the tick
+// an edit takes it leaves one of them with it.
+fn open_menu(rig: mut Rig) {
+    let steve = rig.join("Steve")
+    rig.console("tp Steve 0.5 -60 38.5")
+    rig.accept_pending(steve)
+    rig.console("item replace block 0 -60 40 container.0 with diamond 5")
+    rig.send(steve, use_on(BlockPos { x: 0, y: -60, z: 40 }, 1))
+    rig.tick_n(3)
+    let menu = rig.clients[steve].container
+    assert(menu > 0, "the chest didn't open")
+    rig.clients[steve].listening = true
+    has(mut rig, "slot 0 40 9 emerald.7 none", "changed 1 ")
+    rig.tick_n(2)
+    assert(rig.clients[steve].heard.contains(String("container_set_slot")), "the open menu wasn't told: {rig.clients[steve].heard}")
+    rig.clients[steve].listening = false
+    var first = 0
+    for turn in 0..3 {
+        // The click comes before the edit, with it or a tick after it.
+        if turn == 0 { click(mut rig, steve, 0) }
+        let number = number_after(answer(mut rig, "slot 0 40 0 none diamond.5"), "edit")
+        if turn == 2 { rig.tick() }
+        if turn > 0 { click(mut rig, steve, 0) }
+        let got = until_ended(mut rig, number)
+        rig.tick_n(2)
+        // What's on the cursor goes to the last slot of the hotbar.
+        click(mut rig, steve, 62)
+        rig.tick_n(2)
+        let mine = diamonds(mut rig)
+        let there = if items_at(mut rig, 0, 40).contains("minecraft:diamond\"") { 5i64 } else { 0i64 }
+        if got.contains("changed 1 ") {
+            first += 1
+            assert(mine == 0 and there == 0, "turn {turn}: {got} {mine} on Steve, {there} in the chest")
+        } else {
+            assert(got.contains("conflicts 1 ") and mine == 5 and there == 0, "turn {turn}: {got} {mine} on Steve, {there} in the chest")
+        }
+        rig.console("clear Steve")
+        rig.console("item replace block 0 -60 40 container.0 with diamond 5")
+        rig.tick_n(2)
+    }
+    assert(first > 0, "the edit never came first")
+    closed(mut rig, steve)
 }
 
 fn is_wasm(dir: String) -> bool { return exists(join(dir, "plugins/smith.wasm")) }
@@ -1053,10 +1480,161 @@ fn shapes(rig: mut Rig) {
         _ = says(mut rig, "partsize {entity} 0", "fits.")
         _ = says(mut rig, "partsize {entity} 1", "failed {STATUS_BAD_ARGUMENT}.")
     }
-    for kind in 0..12 { _ = says(mut rig, "rawrows {kind}", "raw {STATUS_BAD_ARGUMENT}.") }
+    for kind in 0..17 { _ = says(mut rig, "rawrows {kind}", "raw {STATUS_BAD_ARGUMENT}.") }
     rig.tick_n(2)
     assert(shaped(rig) == before, "a refused edit changed something")
     rig.console("fill -4 -58 0 40 -52 30 air")
+}
+
+// Where a block of the clip goes, worked out apart from the server and the SDK.
+fn goes(p: (i32, i32, i32), mirror: i32, rotation: i32, by: (i32, i32, i32)) -> (i32, i32, i32) {
+    var (x, z) = (p.0 - 40, p.2 - 40)
+    if mirror & 3 == 1 { z = -z }
+    if mirror & 3 == 2 { x = -x }
+    for _ in 0..rotation {
+        let across = -z
+        z = x
+        x = across
+    }
+    let y = if mirror & 4 != 0 { -24 - (p.1 + 24) } else { p.1 }
+    return (x + 40 + by.0, y + by.1, z + 40 + by.2)
+}
+
+fn count_in(rig: mut Rig, kind: str, at: (i32, i32, i32)) -> i64 {
+    let got = answer(mut rig, "execute if entity @e[type={kind},x={at.0},y={at.1},z={at.2},dx=7,dy=7,dz=7]")
+    return if got.contains("Count: ") { number_after(got, "Count:") } else { 0 }
+}
+
+// Whether a yaw as `data get` gives it is `yaw`, which can be kept past half a turn as well.
+fn looks(got: String, yaw: f64) -> bool { return got.contains("data: {yaw}f") or got.contains("data: {yaw + 360.0}f") }
+
+// A corner of a house pasted each way it can be turned.
+fn turns(rig: mut Rig) {
+    let steve = rig.join("Steve")
+    rig.console("gamemode spectator Steve")
+    // Typing this many commands would be spam from anyone else.
+    rig.console("op Steve")
+    for line in [
+        "fill 40 -24 40 47 -24 47 stone", "fill 43 -22 47 44 -21 47 oak_planks", "fill 40 -22 47 41 -22 47 oak_planks", "setblock 47 -20 47 oak_planks", "setblock 41 -23 41 oak_stairs[facing=east,shape=straight]", "setblock 42 -23 41 oak_slab[type=bottom]",
+        "setblock 43 -23 41 chest[facing=west,type=right]\{Items:[\{Slot:3b,id:diamond,count:4\}]\}", "setblock 43 -23 42 chest[facing=west,type=left]\{Items:[\{Slot:3b,id:emerald,count:2\}]\}",
+        "setblock 46 -23 43 oak_door[facing=north,half=lower,hinge=right]", "setblock 46 -22 43 oak_door[facing=north,half=upper,hinge=right]", "setblock 46 -21 43 stone",
+        "setblock 44 -23 41 oak_sign[rotation=3]", "setblock 45 -23 41 lever[face=floor,facing=east]", "setblock 46 -23 41 oak_fence[east=true]",
+        "setblock 41 -23 43 piston[facing=up]", "setblock 42 -23 43 oak_log[axis=x]", "setblock 40 -20 40 oak_trapdoor[half=top,facing=south,open=true]",
+        "setblock 40 -21 46 oak_stairs[facing=south,half=top]", "data merge block 44 -23 41 \{front_text:\{messages:[\"here\",\"\",\"\",\"\"]\}\}",
+        "fillbiome 40 -24 40 43 -21 43 desert",
+        "summon armor_stand 45.25 -23 44.75 \{Rotation:[30f,0f],NoGravity:1b\}", "summon item_frame 41 -22 46 \{Facing:2b,Item:\{id:\"minecraft:clock\",count:1\}\}",
+        "summon block_display 41.5 -21 44.5 \{Passengers:[\{id:\"minecraft:item_display\",Rotation:[30f,0f]\}]\}",
+        "summon item_frame 43 -23 44 \{Facing:1b,Item:\{id:\"minecraft:compass\",count:1\}\}", "summon glow_item_frame 40 -22 46 \{Facing:2b,Item:\{id:\"minecraft:clock\",count:1\}\}", "summon painting 44 -22 46 \{facing:2b,variant:\"minecraft:match\"\}", "summon painting 47 -20 46 \{facing:2b,variant:\"minecraft:kebab\"\}",
+    ] { rig.console(line) }
+    // Nothing behind the larger painting but what it covers, so it falls anywhere else.
+    rig.tick_n(3)
+    let before = states(rig)
+    let number = number_after(says(mut rig, "clip 40 -24 40 false", "copy "), "copy")
+    _ = until_ended(mut rig, number)
+    let source = (40, -24, 40)
+    let (frames, paintings) = (count_in(mut rig, "item_frame", source), count_in(mut rig, "painting", source))
+    assert(frames == 2 and paintings == 2 and count_in(mut rig, "armor_stand", source) == 1, "{frames} frames and {paintings} paintings")
+
+    var placed = List<(i32, i32, (i32, i32, i32), (i32, i32, i32), i64)>()
+    for mirror in [0, 1, 2, 4, 5, 6] {
+        for rotation in 0..4 {
+            let k = i32.wrap(placed.len())
+            // Each in cells of its own, its lowest corner on one's.
+            let to = (-8 + k % 4 * 12, if k < 12 { -48 } else { -36 }, -8 + k / 4 % 3 * 12)
+            let (a, b) = (goes(source, mirror, rotation, (0, 0, 0)), goes((47, -17, 47), mirror, rotation, (0, 0, 0)))
+            let by = (to.0 - a.0.min(b.0), to.1 - a.1.min(b.1), to.2 - a.2.min(b.2))
+            let got = says(mut rig, "turned {number} {mirror} {rotation} {by.0} {by.1} {by.2}", "paste ")
+            placed.push((mirror, rotation, to, by, number_after(got, "paste")))
+        }
+    }
+    for p in placed {
+        let got = until_ended(mut rig, p.4)
+        assert(got.contains("phase 2 ") and got.contains("conflicts 0 refused 0 failed 0"), "{p.0} {p.1}: {got}")
+    }
+    // Long enough for a frame or a painting with nothing behind it to fall.
+    rig.tick_n(110)
+    for (mirror, rotation, to, by, _) in placed {
+        let what = "mirror {mirror} rotation {rotation}"
+        let got = typed(mut rig, steve, "alike {mirror} {rotation} {by.0} {by.1} {by.2}")
+        assert(got.contains("apart 0."), "{what}: {got}")
+        assert(count_in(mut rig, "glow_item_frame", to) == 1, "{what}: the glowing frame")
+        assert(count_in(mut rig, "item_frame", to) == 2 and count_in(mut rig, "painting", to) == 2 and count_in(mut rig, "armor_stand", to) == 1, "{what}: {count_in(mut rig, "item_frame", to)} frames, {count_in(mut rig, "painting", to)} paintings, {count_in(mut rig, "armor_stand", to)} stands")
+        for (z, item) in [(41, "diamond"), (42, "emerald")] {
+            let chest = goes((43, -23, z), mirror, rotation, by)
+            let held = answer(mut rig, "data get block {chest.0} {chest.1} {chest.2} Items[0].id")
+            assert(held.contains(item), "{what}: chest half at {z} held {held}")
+        }
+        let sign = goes((44, -23, 41), mirror, rotation, by)
+        assert(answer(mut rig, "data get block {sign.0} {sign.1} {sign.2} front_text").contains("here"), "{what}: the sign")
+        if mirror == 0 and rotation == 1 {
+            assert(test_passes(mut rig, "execute if block {sign.0} {sign.1} {sign.2} oak_sign[rotation=7]"), "the sign did not turn")
+            for (y, half) in [(-23, "lower"), (-22, "upper")] {
+                let door = goes((46, y, 43), mirror, rotation, by)
+                assert(test_passes(mut rig, "execute if block {door.0} {door.1} {door.2} oak_door[facing=east,half={half},hinge=right]"), "{what}: the {half} half of the door")
+            }
+        }
+        let (dry, wet) = (goes((41, -23, 42), mirror, rotation, by), goes((45, -19, 45), mirror, rotation, by))
+        assert(test_passes(mut rig, "execute if biome {dry.0} {dry.1} {dry.2} desert") and not test_passes(mut rig, "execute if biome {wet.0} {wet.1} {wet.2} desert"), "{what}: the biomes")
+        // The stand: its place, and the way it looks turned as the way itself is.
+        let stand = answer(mut rig, "data get entity @e[type=armor_stand,limit=1,x={to.0},y={to.1},z={to.2},dx=7,dy=7,dz=7] Rotation[0]")
+        let at = answer(mut rig, "data get entity @e[type=armor_stand,limit=1,x={to.0},y={to.1},z={to.2},dx=7,dy=7,dz=7] Pos")
+        var yaw = 30.0
+        if mirror & 3 == 1 { yaw = 180.0 - yaw }
+        if mirror & 3 == 2 { yaw = -yaw }
+        yaw += f64(rotation) * 90.0
+        while yaw >= 180.0 { yaw -= 360.0 }
+        let rider = answer(mut rig, "data get entity @e[type=item_display,limit=1,x={to.0},y={to.1},z={to.2},dx=7,dy=7,dz=7] Rotation[0]")
+        assert(looks(stand, yaw) and looks(rider, yaw), "{what}: {stand} and {rider}, not {yaw}")
+        var (x, z) = (5.25, 4.75)
+        if mirror & 3 == 1 { z = 1.0 - z }
+        if mirror & 3 == 2 { x = 1.0 - x }
+        for _ in 0..rotation {
+            let across = 1.0 - z
+            z = x
+            x = across
+        }
+        let y = goes((45, -23, 44), mirror, rotation, by).1
+        assert(at.contains("[{x + 40.0 + f64(by.0)}d, {f64(y)}d, {z + 40.0 + f64(by.2)}d]"), "{what}: {at}")
+    }
+
+    // Undone, the last first, nothing of them is left.
+    while let (_, _, _, _, number_of) = placed.pop() { _ = put_back(mut rig, number_of, "unturn") }
+    assert(states(rig) == before, "the pastes left {blocks_apart(before, states(rig))} blocks")
+    assert(count_in(mut rig, "item_frame", (-8, -48, -8)) == 0, "a frame stayed")
+    _ = says(mut rig, "turned {number} 0 1 4 280 4", "paste ")
+    _ = says(mut rig, "turned {number} 4 0 4 -40 4", "failed {STATUS_BAD_ARGUMENT}.")
+
+    // Over regions' edges, where nothing's loaded.
+    let far = number_after(says(mut rig, "turned {number} 1 3 988 0 980", "paste "), "paste")
+    var got = until_ended(mut rig, far)
+    assert(got.contains("phase 2 ") and got.contains("conflicts 0 refused 0 failed 0"), got.copy())
+    let changed = number_after(got, "changed")
+    got = put_back(mut rig, far, "unturn")
+    assert(got.contains("changed {changed} conflicts 0 refused 0 failed 0"), got.copy())
+
+    let page = number_after(says(mut rig, "turnedpage", "page "), "page")
+    got = until_ended(mut rig, page)
+    assert(got.contains("done 1 of 1 changed 0 conflicts 1 refused 0 failed 0"), got.copy())
+
+    // Only an entity asks for these chunks. Its data puts it across the edge at x = 3024.
+    assert(not test_passes(mut rig, "execute if loaded 3024 -23 3000"), "the stand's chunk was already loaded")
+    let lone = number_after(says(mut rig, "turnedstand", "stand "), "stand")
+    got = until_ended(mut rig, lone)
+    assert(got.contains("done 1 of 1 changed 1 conflicts 0 refused 0 failed 0"), got.copy())
+    let there = String("execute positioned 3024.0 -23 3000.25 if entity @e[type=armor_stand,distance=..0.01]")
+    assert(test_passes(mut rig, there.copy()), "the stand wasn't at the turned point")
+    got = put_back(mut rig, lone)
+    assert(got.contains("changed 1 conflicts 0") and not test_passes(mut rig, there.copy()), got.copy())
+
+    // A line that then goes south, and a turn that takes the place of the one before.
+    let line = number_after(says(mut rig, "turnedline", "line "), "line")
+    got = until_ended(mut rig, line)
+    assert(got.contains("changed 42 conflicts 0"), got.copy())
+    for z in [0, 20, 39] { assert(test_passes(mut rig, "execute if block 10 -30 {z} oak_stairs[facing=east]"), "the line at {z}") }
+    assert(test_passes(mut rig, "execute if block 12 -31 0 gold_block") and test_passes(mut rig, "execute if block 13 -31 0 oak_stairs[facing=north]"), "the blocks after it")
+    rig.console("fill 40 -24 40 47 -17 47 air")
+    rig.console("kill @e[type=!player]")
+    closed(mut rig, steve)
 }
 
 fn record(dir: String, wasm: bool) {
@@ -1123,6 +1701,13 @@ fn unrecorded(dir: String, wasm: bool) {
     assert(rig.server.live_actor_count() == 2, "the world didn't split")
     let further = number_after(says(mut rig, "how {slow}", "phase 1 "), "done")
     assert(further > done, "it stayed at {done} with players on")
+    // Slots of a chest in each region.
+    for x in [20, 1024] {
+        rig.console("setblock {x} -60 40 chest")
+        has(mut rig, "slot {x} 40 7 coal.3 none", "changed 1 conflicts 0")
+        has(mut rig, "slot {x} 40 7 none coal.3", "changed 1 conflicts 0")
+        rig.console("setblock {x} -60 40 air")
+    }
     _ = says(mut rig, "plugin reload smith", "ready to reload")
     var swapped = false
     for _ in 0..600 {
@@ -1201,6 +1786,9 @@ fn saved_server(dir: String) -> Rig {
 // ticks where that isn't 0.
 fn serve(dir: String, way: i32, stop: i32) {
     var rig = saved_server(dir.copy())
+    rig.console("setblock 0 -60 49 chest")
+    has(mut rig, "slot 0 49 0 diamond none", "changed 1 conflicts 0")
+    has(mut rig, "slot 0 49 0 deep any", "changed 0 conflicts 0 refused 0 failed 1")
     let lay = number_after(says(mut rig, "carve lay 1 65536 3", "in 1."), "edit")
     _ = until_ended(mut rig, lay)
     rig.console("save-all")
@@ -1237,6 +1825,7 @@ fn mend(dir: String) {
         _ => panic("not recovered: {lines.map(|e| e.message.copy())}"),
     }
     var rig = saved_server(dir.copy())
+    _ = says(mut rig, "data get block 0 -60 49 Items[0].id", "minecraft:diamond")
     let before = read(join(dir, "before"))!
     let cut = blocks_apart(before, states(rig))
     assert(cut > 0, "nothing was changed when it ended")
@@ -1301,10 +1890,11 @@ pub fn main() {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
             for (id, code) in [("smith", SMITH), ("warden", WARDEN)] {
-                assert(build_plugin(dir.copy(), id, String(code), CAPABILITIES, runtime == "wasm", "1.32"), "building {id} needs calx")
+                assert(build_plugin(dir.copy(), id, String(code), CAPABILITIES, runtime == "wasm", "1.34"), "building {id} needs calx")
             }
         }
         if published(dir.copy(), publish, runtime) { continue }
+        write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.smith]\ngrant = [\"action_audit\"]\n")!
         let apart = temp_dir()!
         copy_dir_all(join(dir.copy(), "plugins"), join(apart.copy(), "plugins"))!
         run_child("plugin_edits", "CALCITE_EDITS_RECORD", dir.copy(), true)
@@ -1325,4 +1915,25 @@ pub fn main() {
         remove_dir_all(dir)!
     }
     println("ok")
+}
+
+fn typed(rig: mut Rig, client: usize, command: String) -> String {
+    rig.clients[client].command_packets = some([])
+    rig.send(client, packet(ServerboundChatCommand { command: command.copy() }, State.Play))
+    for _ in 0..20 {
+        var response = String()
+        if let packets = rig.clients[client].command_packets {
+            for (name, body) in packets {
+                if name != "system_chat" { continue }
+                var r = Reader.new(body.copy())
+                response.push_str(ClientboundSystemChat.read(mut r)!.content.get_string(Language.empty()))
+            }
+        }
+        if not response.is_empty() {
+            rig.clients[client].command_packets = none
+            return response
+        }
+        rig.tick()
+    }
+    panic("{command}: no answer")
 }
