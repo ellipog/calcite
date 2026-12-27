@@ -35,7 +35,7 @@ export default async function Download({ params }: { params: Promise<{ locale: s
 	const day = (iso: string) =>
 		iso ? new Date(iso).toLocaleDateString(locale === 'en' ? 'en-GB' : INTL_LOCALE[locale], { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }) : '';
 
-	const [lines, releases, versions] = await Promise.all([fetchReleaseCatalog(day), fetchReleases(day), fetchMinecraftVersions()]);
+	const [lines, releases, pages] = await Promise.all([fetchReleaseCatalog(day), fetchReleases(day), fetchMinecraftVersions()]);
 	return (
 		<>
 			<JsonLd things={[trail([[sd.pages.download.title, '/download']], locale)]} />
@@ -52,7 +52,7 @@ export default async function Download({ params }: { params: Promise<{ locale: s
 					<Link href={lp('/docs/start')} className="link">
 						{dl.gettingStarted}
 					</Link>
-					{versions?.map(({ version }) => (
+					{pages?.versions.map(({ version }) => (
 						<Link key={version} href={lp(versionPath(version))} className="link">
 							{t(getVersionsDict(locale).title, { version })}
 						</Link>

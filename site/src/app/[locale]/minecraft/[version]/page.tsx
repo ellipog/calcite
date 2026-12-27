@@ -15,6 +15,7 @@ import { getServerDict } from '@/lib/i18n/server';
 import { getVersionsDict } from '@/lib/i18n/versions';
 import { JsonLd, trail, versionLd } from '@/lib/ld';
 import { meta } from '@/lib/meta';
+import { SITE } from '@/lib/site';
 import { findVersion, versionNotes, versionPath } from '@/lib/versions';
 
 // The locale layout says dynamicParams = false, so a version that comes out after the build is only
@@ -65,7 +66,7 @@ export default async function Version({ params }: Params) {
 	const d = getVersionsDict(locale), sd = getServerDict(locale), dl = getClientDict(locale).downloads;
 	const notes = versionNotes(version, locale);
 	const title = t(d.title, { version });
-	const outdated = page.support !== 'current';
+	const outdated = page.support === 'current' || page.support === 'unknown' ? null : page.support;
 
 	const build = (b: ReleaseBuild, name: string) => {
 		const archives = releaseArchives(b);
@@ -103,10 +104,10 @@ export default async function Version({ params }: Params) {
 		<>
 			<JsonLd things={[trail([[title, versionPath(version)]], locale), versionLd({ page, title, description: t(d.description, { version }), locale })]} />
 			<div className="wrap">
-				<PageHead bare title={title} lead={outdated ? undefined : <p>{t(d.support.current, { version })}</p>} />
+				<PageHead bare title={title} lead={page.support === 'current' && <p>{t(d.support.current, { version })}</p>} />
 				{outdated && (
-					<Callout strong title={page.support === 'lastStable' ? t(dl.stable, { version: stable[0].version }) : page.support === 'maintenance' ? dl.maintenanceOnly : dl.noLongerSupported}>
-						<p>{t(d.support[page.support], { version, newest, stable: stable[0]?.version ?? '' })}</p>
+					<Callout strong title={outdated === 'lastStable' ? t(dl.stable, { version: stable[0].version }) : outdated === 'maintenance' ? dl.maintenanceOnly : dl.noLongerSupported}>
+						<p>{t(d.support[outdated], { version, newest, stable: stable[0]?.version ?? '' })}</p>
 						<Link href={lp(versionPath(newest))} className="link">
 							{t(d.title, { version: newest })}
 						</Link>
@@ -134,6 +135,11 @@ export default async function Version({ params }: Params) {
 							<Link href={lp('/download')} className="link">
 								{sd.download.title}
 							</Link>
+							{page.support === 'unknown' && (
+								<a href={SITE.releases} className="link">
+									{sd.download.nightlyOnGithub}
+								</a>
+							)}
 							<Link href={lp('/docs/start')} className="link">
 								{sd.download.gettingStarted}
 							</Link>

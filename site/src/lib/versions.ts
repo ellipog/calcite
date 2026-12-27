@@ -12,8 +12,9 @@ export const versionPath = (version: string) => `/minecraft/${version}`;
 export interface VersionPage extends MinecraftVersion {
 	/** The newest Minecraft version Calcite has a build for. */
 	newest: string;
-	/** `lastStable` is an older version that Calcite's newest stable release still runs. */
-	support: 'current' | 'lastStable' | 'maintenance' | 'unsupported';
+	/** `lastStable` is an older version that Calcite's newest stable release still runs, and
+	 *  `unknown` is that GitHub didn't say which builds there are. */
+	support: 'current' | 'lastStable' | 'maintenance' | 'unsupported' | 'unknown';
 	/** The other versions with a page, the newest first. */
 	others: string[];
 	/** The update channel a server has to be on to upgrade to this version, when only one has it. */
@@ -25,7 +26,7 @@ export function versionPage(versions: MinecraftVersion[], version: string): Vers
 	const own = versions.find((v) => v.version === version);
 	if (!own) return null;
 	const newest = versions[0].version;
-	const support = versionSupport(version, newest);
+	const support = own.nightly || own.stable.length > 0 ? versionSupport(version, newest) : 'unknown';
 	return {
 		...own,
 		newest,
@@ -45,16 +46,17 @@ export type Found = { page: VersionPage } | { moved: string } | null;
  *  back later instead of dropping the page. */
 export async function findVersion(version: string, formatDate?: (iso: string) => string): Promise<Found> {
 	if (!hasVersionPage(version)) return null;
-	const versions = await fetchMinecraftVersions(formatDate);
-	const page = versionPage(versions ?? UNKNOWN, version);
+	const known = await fetchMinecraftVersions(formatDate);
+	const versions = known?.versions ?? UNKNOWN;
+	const page = versionPage(versions, version);
 	if (page) return { page };
-	if (!versions) throw new Error(`GitHub didn't say which builds there are for Minecraft ${version}`);
+	if (!known?.complete) throw new Error(`GitHub didn't say which builds there are for Minecraft ${version}`);
 	return versions.length > 0 && compareVersionsDesc(version, versions[0].version) > 0 ? { moved: versions[0].version } : null;
 }
 
 /** Each version's page for the sitemap, with when its newest build came out. */
 export async function versionPages(): Promise<[path: string, at?: string][]> {
-	return ((await fetchMinecraftVersions()) ?? UNKNOWN).map(({ version, nightly, stable }) => {
+	return ((await fetchMinecraftVersions())?.versions ?? UNKNOWN).map(({ version, nightly, stable }) => {
 		const built = [nightly, ...stable].flatMap((b) => (b ? [b.nightly?.built || b.publishedAt] : [])).sort();
 		return [versionPath(version), built.at(-1)];
 	});

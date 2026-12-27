@@ -25,12 +25,13 @@ const nightly = (day: string, minecraft: string): Build => ({ tag: `nightly-${da
 const stable = (version: string, minecraft: string, day: string): Build => ({ tag: `v${version}`, minecraft, title: `Calcite ${version} for Minecraft ${minecraft}`, day });
 
 /** GitHub with these releases, or one that doesn't answer. Those in `bare` have no metadata to read. */
-function github(builds: Build[] | null, bare: string[] = []) {
+function github(builds: Build[] | null, bare: string[] = [], pages = Infinity) {
 	globalThis.fetch = async (input) => {
 		const url = String(input);
 		if (url.startsWith('https://api.github.com/')) {
 			if (!builds) return new Response(null, { status: 503 });
 			const page = Number(new URL(url).searchParams.get('page') ?? 1);
+			if (page > pages) return new Response(null, { status: 503 });
 			return Response.json(
 				[...builds].sort((a, b) => b.day.localeCompare(a.day)).slice((page - 1) * 30, page * 30).map((b) => ({
 					tag_name: b.tag,
@@ -69,7 +70,7 @@ test('there are pages from 26.4.1 on', async () => {
 	for (const v of ['26.4.1', '26.4.2', '26.5', '26.10', '27.1', '27.1.3']) assert.equal(hasVersionPage(v), true, v);
 	for (const v of ['26.4', '26.3', '26.3.9', '1.21.11', '26', '26.5.0', '26.05', '26.5-rc-1', '../26.5', '']) assert.equal(hasVersionPage(v), false, v);
 	github(TODAY);
-	assert.deepEqual((await fetchMinecraftVersions())?.map((v) => v.version), ['26.4.1']);
+	assert.deepEqual((await fetchMinecraftVersions())?.versions.map((v) => v.version), ['26.4.1']);
 	assert.equal(await findVersion('26.4'), null);
 	assert.equal(await findVersion('26.5'), null);
 });
@@ -111,6 +112,14 @@ test("the page is there while the new nightly's metadata can't be read", async (
 	assert.match(await text('26.5'), /nightly-2027-03-02.*no stable release/);
 });
 
+test("a stable release counts while its metadata can't be read", async () => {
+	github(DAYS_LATER, ['v1.10.0']);
+	const said = await text('26.5');
+	assert.match(said, /Stable 1\.10\.0/);
+	assert.doesNotMatch(said, /update channel|no stable release/);
+	assert.match(await text('26.4.1'), /no longer gets new builds/);
+});
+
 test('once a new version has a stable release, the old one gets no more builds', async () => {
 	github(DAYS_LATER);
 	const said = await text('26.5');
@@ -127,18 +136,24 @@ test("an old version keeps its page while GitHub has its last stable release, an
 	const later = Array.from({ length: 40 }, (_, i) => stable(`1.${11 + i}.0`, '26.5', new Date(Date.UTC(2027, 2, 13 + 7 * i)).toISOString().slice(0, 10)));
 	const old = [stable('1.9.0', '26.4.1', '2027-02-27'), stable('1.8.0', '26.4.1', '2027-02-20')];
 	github([...old, ...later, nightly('2027-12-20', '26.5')]);
-	const versions = await fetchMinecraftVersions();
+	const versions = (await fetchMinecraftVersions())?.versions;
 	assert.deepEqual(versions?.map((v) => [v.version, v.nightly?.tag, v.stable[0].version]), [['26.5', 'nightly-2027-12-20', '1.50.0'], ['26.4.1', undefined, '1.9.0']]);
 	assert.equal(versionPage(versions ?? [], '26.4.1')?.support, 'unsupported');
 
 	github([...later, nightly('2027-12-20', '26.5')]);
 	assert.deepEqual(await findVersion('26.4.1'), { moved: '26.5' });
 	assert.equal(await findVersion('26.6'), null);
+
+	// Its last stable release is on a page of the list that GitHub didn't give.
+	github([...old, ...later], [], 1);
+	await assert.rejects(findVersion('26.4.1'), /GitHub/);
 });
 
 test("when GitHub doesn't answer, the known version stays and no page goes missing", async () => {
 	github(null);
-	assert.match(await text('26.4.1'), /Minecraft 26\.4\.1 server/);
+	const said = await text('26.4.1');
+	assert.match(said, /Minecraft 26\.4\.1 server/);
+	assert.doesNotMatch(said, /newest version|new builds/);
 	await assert.rejects(findVersion('26.5'), /GitHub/);
 	assert.equal((await sitemapUrls()).length, LOCALES.length);
 });

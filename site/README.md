@@ -100,7 +100,7 @@ The pregeneration calculator counts chunks as `/pregen` does (`src/lib/pregen.ts
 
 What changed in Calcite for a version and what's missing can go in `docs/versions/<version>.md`, with its translations in `docs/i18n/`. Each second-level heading becomes a section of the page. Without the file the page leaves those sections out. The file alone doesn't make a page.
 
-An older version's page says which version is newest and links to it. Its nightlies are deleted after 30 days, and it stays for as long as GitHub lists a stable release for it. After that its address leads to the newest version's page. When GitHub doesn't answer, only the page of the version in `DEFAULT_RELEASE_LINE` can be drawn, without its builds, and the others give an error instead of a 404.
+An older version's page says which version is newest and links to it. Its nightlies are deleted after 30 days, and it stays while its last stable release is among the 120 newest builds on GitHub. After that its address leads to the newest version's page. When GitHub doesn't answer, only the page of the version in `DEFAULT_RELEASE_LINE` can be drawn, without its builds, and the others give an error instead of a 404.
 
 ### The home page's world
 
