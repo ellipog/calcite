@@ -103,6 +103,7 @@ export const SERVER_PL: ServerDict = {
 		setup: 'Skonfiguruj serwer',
 		start: 'Instrukcja instalacji',
 		warning: 'Przed otwarciem świata zrób jego kopię zapasową.',
+		activeServers: { one: 'aktywny serwer', few: 'aktywne serwery', many: 'aktywnych serwerów', other: 'aktywnego serwera' },
 		worlds: {
 			title: 'Przenoszenie świata z serwera Vanilla',
 			text: 'Użyj kopii folderu ze światem. Paczki danych, biała lista i plik server.properties działają bez konwersji.',

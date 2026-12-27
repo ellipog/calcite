@@ -3,6 +3,7 @@ import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { Flyover } from '@/components/flyover';
 import { Bitmap } from '@/components/mark';
+import { ActiveServers } from '@/components/site/active-servers';
 import { Compatibility } from '@/components/site/compatibility';
 import { GenSteps } from '@/components/site/gen-steps';
 import { Band, SectionHead, Stats, type Stat } from '@/components/site/parts';
@@ -100,6 +101,7 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
 							<ButtonLink className="max-lg:px-2!" variant="secondary" href={lp('/download#setup')}>{h.setup}</ButtonLink>
 						</div>
 						<p className="mt-3 text-sm text-pretty">{h.warning}</p>
+						<ActiveServers locale={locale} />
 					</div>
 				</div>
 				<Flyover className="mt-4 flex-1" cps={DATA.worldgen.runs.at(-1)!.cps} />

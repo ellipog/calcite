@@ -74,6 +74,7 @@ export interface ServerDict {
 		setup: string;
 		start: string;
 		warning: string;
+		activeServers: Partial<Record<Intl.LDMLPluralRule, string>> & { other: string };
 		worlds: { title: string; text: string };
 		cores: { title: string; text: string };
 		plugins: { title: string; text: string };
@@ -332,6 +333,7 @@ export const SERVER_EN: ServerDict = {
 		setup: 'Configure a server',
 		start: 'Installation guide',
 		warning: 'Back up your world before opening it.',
+		activeServers: { one: 'active server', other: 'active servers' },
 		worlds: { title: 'Moving a vanilla world', text: 'Use a copy of your world folder. Your data packs, whitelist and server.properties work without conversion.' },
 		cores: { title: 'Multithreading', text: 'World generation, lighting and saves run on worker threads. So do spawning, growth and weather where players are far apart. Entities tick on one thread.' },
 		plugins: { title: 'Plugin support', text: 'Calcite loads native Calx and WebAssembly plugins, not Bukkit plugins. Try a player command with a permission check.' },

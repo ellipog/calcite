@@ -99,6 +99,7 @@ export const SERVER_PT: ServerDict = {
 		setup: 'Configurar servidor',
 		start: 'Guia de instalação',
 		warning: 'Faça um backup do mundo antes de abri-lo.',
+		activeServers: { one: 'servidor ativo', other: 'servidores ativos' },
 		worlds: { title: 'Migrar um mundo vanilla', text: 'Use uma cópia da pasta do mundo. Os pacotes de dados, a lista de permissões e o server.properties não precisam de conversão.' },
 		cores: { title: 'Uso de vários núcleos', text: 'A geração, a iluminação e o salvamento usam várias threads. A geração de mobs, o crescimento e o clima também, se os jogadores estiverem longe uns dos outros. As entidades rodam em uma só.' },
 		plugins: { title: 'Plugins', text: 'O Calcite carrega plugins nativos em Calx e plugins WebAssembly, não plugins do Bukkit. Teste um comando de jogador com verificação de permissão.' },

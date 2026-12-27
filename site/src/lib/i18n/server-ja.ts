@@ -99,6 +99,7 @@ export const SERVER_JA: ServerDict = {
 		setup: 'サーバーを設定',
 		start: 'インストール手順',
 		warning: '開く前にワールドをバックアップしてください。',
+		activeServers: { other: '台のサーバーが稼働中' },
 		worlds: { title: 'バニラからの移行', text: 'ワールドフォルダーのコピーを使ってください。データパック、ホワイトリスト、server.properties は変換不要です。' },
 		cores: { title: 'マルチスレッド処理', text: '地形生成、照明計算、保存は並列処理します。プレイヤー同士が離れていれば、スポーン、作物の成長、天候も並列処理します。エンティティは単一スレッドで動作します。' },
 		plugins: { title: 'プラグイン', text: 'Calcite は Calx ネイティブプラグインと WebAssembly プラグインを読み込みます。Bukkit には非対応です。権限チェック付きのプレイヤーコマンドを試せます。' },

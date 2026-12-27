@@ -1,0 +1,136 @@
+// Counts active Calcite servers for https://calcitemc.com/api/heartbeat (CAL-1530, CAL-3484).
+// Listens on 127.0.0.1 only, behind Caddy, which passes on no client addresses.
+// Keeps each server's random install id and when it was last seen, for 24 hours. Never logs or
+// stores IPs. README.md has how it's installed.
+
+import std.env.{variable}
+import std.fs.{make_dir_all}
+import std.http.server.{Response, Server}
+import std.io.{flush}
+import std.json.{Json, parse}
+import std.path
+import std.process.{exit}
+import std.signal
+import std.sqlite.{Database, Value}
+import std.time.{Timestamp}
+import std.uuid.{Uuid}
+
+const DEFAULT_PORT: u16 = 4695
+const ACTIVE_WINDOW_SECS: i64 = 5400
+const RETAIN_SECS: i64 = 86400
+const PRUNE_EVERY_SECS: i64 = 600
+
+fn die(msg: String) -> never {
+    println("calcite-heartbeat: {msg}")
+    flush()
+    exit(1)
+}
+
+fn count_since(db: Database, cutoff: i64) -> i64 {
+    return match db.query_one(String("SELECT COUNT(*) FROM servers WHERE last_seen >= ?"), [Value.Int(cutoff)]) {
+        ok(some(row)) => row[0].as_int() ?? 0,
+        _ => 0,
+    }
+}
+
+fn parse_id(body: String) -> String? {
+    let ok(root) = parse(body) else return none
+    let Json.Object(obj) = root else return none
+    let Json.Str(raw) = obj.find(String("id")) else return none
+    let parsed = Uuid.parse(raw.trim().copy()) else return none
+    return some("{parsed}")
+}
+
+fn main() {
+    let port: u16 = match variable("HEARTBEAT_PORT") {
+        some(s) => u16.parse(s) ?? DEFAULT_PORT,
+        none => DEFAULT_PORT,
+    }
+    let db_path = variable("HEARTBEAT_DB") ?? String("heartbeats.db")
+    if let parent = path.parent_dir(db_path.copy()) {
+        match make_dir_all(parent) {
+            ok => {},
+            err(e) => die("mkdir {db_path}: {e}"),
+        }
+    }
+
+    let db = match Database.open(db_path.copy()) {
+        ok(d) => d,
+        err(e) => die("can't open {db_path}: {e}"),
+    }
+    match db.execute_script(String("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS servers (id TEXT PRIMARY KEY, last_seen INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_servers_last_seen ON servers(last_seen);")) {
+        ok => {},
+        err(e) => die("init db: {e}"),
+    }
+
+    var server = match Server.listen(port) {
+        ok(s) => s,
+        err(e) => die("listen 127.0.0.1:{port}: {e}"),
+    }
+    server.log = false
+    server.max_body = 512
+
+    signal.handle()
+    match server.wake_on_signal() {
+        ok => {},
+        err(e) => die("wake_on_signal: {e}"),
+    }
+
+    var last_prune: i64 = unsafe { Timestamp.now() }.unix_ms / 1000
+
+    loop {
+        if signal.take() != none {
+            break
+        }
+        let req = server.next(5000) else continue
+        let now = unsafe { Timestamp.now() }.unix_ms / 1000
+
+        if now - last_prune >= PRUNE_EVERY_SECS {
+            match db.execute(String("DELETE FROM servers WHERE last_seen < ?"), [Value.Int(now - RETAIN_SECS)]) {
+                ok(_) => {},
+                err(_) => {},
+            }
+            last_prune = now
+        }
+
+        if req.path != "/api/heartbeat" {
+            server.respond(req, Response.text(String("not found\n"), 404))
+            continue
+        }
+
+        if req.method == "POST" {
+            let body = req.text() ?? String()
+            let id = match parse_id(body) {
+                some(v) => v,
+                none => {
+                    server.respond(req, Response.text(String("invalid id\n"), 400).with_header(String("Cache-Control"), String("no-store")))
+                    continue
+                },
+            }
+            match db.execute(
+                String("INSERT INTO servers (id, last_seen) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET last_seen = excluded.last_seen"),
+                [Value.Text(id), Value.Int(now)],
+            ) {
+                ok(_) => {},
+                err(_) => {
+                    server.respond(req, Response.text(String("error\n"), 500).with_header(String("Cache-Control"), String("no-store")))
+                    continue
+                },
+            }
+            server.respond(req, Response.new(204, String("text/plain"), List<u8>()).with_header(String("Cache-Control"), String("no-store")))
+        } else if req.method == "GET" {
+            let active = count_since(db, now - ACTIVE_WINDOW_SECS)
+            let seen_24h = count_since(db, now - RETAIN_SECS)
+            let payload = "\{\"active\":{active},\"seen_24h\":{seen_24h},\"window_minutes\":90\}\n"
+            server.respond(req, Response.json(payload).with_header(String("Cache-Control"), String("public, max-age=30")))
+        } else {
+            server.respond(req, Response.text(String("method not allowed\n"), 405).with_header(String("Allow"), String("GET, POST")))
+        }
+    }
+
+    server.shutdown(2000)
+    match db.close() {
+        ok => {},
+        err(_) => {},
+    }
+}
