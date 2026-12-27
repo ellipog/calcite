@@ -65,6 +65,7 @@ Cada chamada só enfileira o trabalho, que acontece fora do tick. Guarde o handl
 | `like` | Desde a API 1.11, no lugar das três acima. O nome de um mundo carregado. O novo é gerado como ele, sem revelar a semente ao plugin. |
 | `storage` | Opcional. `anvil`, o padrão, ou o nome da [oferta de armazenamento](../../../../../docs/plugins/STORAGE.md) de um plugin. |
 | `source` | Opcional, só com `anvil`. O nome de um modelo a copiar quando o mundo ainda não existe. |
+| `seamless` | Opcional. O byte 1 deixa os jogadores entrarem e saírem sem tela de carregamento quando os dois mundos têm o mesmo tipo de dimensão: o cliente não fica sabendo que é outro mundo e só recebe outros chunks e entidades. Não é salvo com o mundo, então informe-o todas as vezes. Um servidor que ainda não o conhece o ignora, e os jogadores veem a tela de carregamento. |
 
 Um mundo que já está salvo só abre com o `dimension_type`, o `generator`, a `seed` e o `storage` com que foi criado. Jogadores e terreno em um mundo criado funcionam como em qualquer outro. Depois de um reinício ele some da lista até o plugin criá-lo de novo, com os chunks salvos dele.
 
@@ -309,7 +310,7 @@ Leia as páginas com `read_changes` e guarde cada uma antes de continuar a parti
 
 Cada mundo tem seu próprio registro de mudanças, com seus próprios números, e esse registro não é salvo em disco. Um novo começa quando o servidor inicia, inclusive num reinício a quente, quando o mundo é carregado de novo e quando um plugin começa a observar um mundo que nenhum observava. Um `next` de um registro anterior dá uma página a partir da mudança mais antiga guardada, com `missed` igual a `MISSED_UNKNOWN`, mesmo que o plugin tivesse lido tudo. Recarregar um plugin não começa um registro novo. `on_unload` não pode ler o registro, e `"server_stopping"` só pode para um plugin com `whole_world`. Então, se nada pode se perder, leia até o fim em `"tick_end"` e guarde com cada página se o `waiting` dela era 0. Depois de um reinício, isso diz se o plugin estava atrasado. O que mudou depois da última leitura, enquanto os jogadores saíam e o servidor parava, não é guardado para nenhum plugin.
 
-`Edit` reúne blocos para `queue`, que os distribui entre ticks e carrega os chunks necessários. Defina cada bloco uma só vez, pois as partes de uma edição grande andam lado a lado. `read_edit` dá o progresso e, no fim, as linhas que a desfazem. `queue_rows` as aplica e deixa os blocos que mudaram depois. Se uma edição definiu alguns blocos duas vezes e desfazê-la ocupa mais de uma página, ponha cada página na fila quando a edição da anterior terminar, ou alguns desses blocos ficam como estão. Uma edição não sobrevive à parada do servidor. Os blocos protegidos pela caixa de outro plugin contam como conflitos. A partir da API 1.27, `refused` só conta esses conflitos com `stream: true` e fica em zero nos demais casos. `set_line` e `fill` ocupam o mesmo que um bloco para cada fileira a leste, `set_biome` define biomas, e `add_entity` e `remove_entity` adicionam e removem entidades; tudo isso volta ao desfazer. Se a edição guarda linhas de desfazer e não consegue gravar o NBT de uma entidade de bloco, o bloco fica intacto e a edição conta uma falha em `failed`. Só com `stream: true` a edição também pula o bloco ou a entidade e conta uma falha se a linha de desfazer e o cabeçalho de página de 64 bytes juntos passarem de 1 MiB. O que quebra ao lado de uma edição não está no que se desfaz, como uma tocha em uma parede que ela tirou ou a outra metade de uma porta. Passe `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` e eles ficam como estão.
+`Edit` reúne blocos para `queue`, que os distribui entre ticks e carrega os chunks necessários. Defina cada bloco uma só vez, pois as partes de uma edição grande andam lado a lado. `read_edit` dá o progresso e, no fim, as linhas que a desfazem. `queue_rows` as aplica e deixa os blocos que mudaram depois. Se uma edição definiu alguns blocos duas vezes e desfazê-la ocupa mais de uma página, ponha cada página na fila quando a edição da anterior terminar, ou alguns desses blocos ficam como estão. Uma edição não sobrevive à parada do servidor. Os blocos protegidos pela caixa de outro plugin contam como conflitos. A partir da API 1.31, `refused` só conta esses conflitos com `stream: true` e fica em zero nos demais casos. `set_line` e `fill` ocupam o mesmo que um bloco para cada fileira a leste, `set_biome` define biomas, e `add_entity` e `remove_entity` adicionam e removem entidades; tudo isso volta ao desfazer. Se a edição guarda linhas de desfazer e não consegue gravar o NBT de uma entidade de bloco, o bloco fica intacto e a edição conta uma falha em `failed`. Só com `stream: true` a edição também pula o bloco ou a entidade e conta uma falha se a linha de desfazer e o cabeçalho de página de 64 bytes juntos passarem de 1 MiB. O que quebra ao lado de uma edição não está no que se desfaz, como uma tocha em uma parede que ela tirou ou a outra metade de uma porta. Passe `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` e eles ficam como estão.
 
 `copy_area` copia uma caixa de até 268.435.456 blocos, perto ou longe, com os dados das entidades de bloco e, se pedido, os biomas e as entidades. Leia as linhas com `read_edit` quando terminar e cole cada página com `paste`, deslocada o quanto quiser, ou passe por `rows_in` para girá-las ou filtrá-las antes. Enquanto uma edição ou cópia está em andamento num mundo, os quadros e as molduras dele não caem se faltar a parede, então podem ser colados antes dela. As cópias, edições e linhas de desfazer de um plugin ocupam no máximo 64 MiB num mundo, e a que não encontra mais espaço para ali com `EDIT_STOPPED`. Com `stream: true`, a cópia para antes de uma linha que, junto com o cabeçalho de página de 64 bytes, passaria de 1 MiB. Consultar as caixas leva bem menos de um microssegundo, por mais que existam, observar acrescenta um pouco a cada mudança de bloco, e nada é registrado num mundo que nenhum plugin observa.
 
@@ -375,7 +376,7 @@ fn list(ctx: RegionCtx) ! AbiError {
 
 ### Pôr itens de volta em um recipiente {#put-items-back-into-a-container}
 
-`Edit.set_slot`, a partir da API 1.28, define um slot de um recipiente, perto ou longe, e deixa o resto como está. Dê em `expect` o que deveria estar no slot nesse momento, ou `none` para qualquer coisa, e um slot que alguém usou desde então fica como está e conta como conflito. `undo_slot` faz isso para uma mudança que `read_changes` deu: põe de volta o que estava no slot, ou o texto de uma placa e o disco de uma jukebox, se o que o substituiu ainda estiver lá.
+`Edit.set_slot`, a partir da API 1.33, define um slot de um recipiente, perto ou longe, e deixa o resto como está. Dê em `expect` o que deveria estar no slot nesse momento, ou `none` para qualquer coisa, e um slot que alguém usou desde então fica como está e conta como conflito. `undo_slot` faz isso para uma mudança que `read_changes` deu: põe de volta o que estava no slot, ou o texto de uma placa e o disco de uma jukebox, se o que o substituiu ainda estiver lá.
 
 - Uma pilha é NBT sem slot, como uma mudança registrada a tem, e vazio para nada.
 - Os slots são os da própria entidade de bloco, então cada metade de um baú duplo tem de 0 a 26.
@@ -439,9 +440,54 @@ pub fn give_back_command(ctx: GlobalCtx) -> Text ! Text {
 
 Ele pede `action_audit`, `commands`, `permissions` e `world_write`.
 
+### Substituir e misturar blocos em uma área grande {#replace-and-mix-blocks-in-a-large-area}
+
+`Edit.fill_box`, a partir da API 1.32, é uma só linha de uma edição, seja qual for o tamanho, então o plugin faz o mesmo trabalho para dez blocos e para dez milhões. `states` nomeia os blocos que ela pode substituir e `mix`, os que ela põe ali, e o servidor escolhe para cada bloco.
+
+- `states` recebe intervalos de IDs de estado. `states_of` dá os de um bloco, não importa como esteja girado. Com `except: true`, são todos os estados menos esses.
+- Os blocos que o conjunto deixa de fora ficam e não são conflitos, mas contam para `rate`, que é de no máximo 65.536 blocos por tick para todas as edições em um mundo. Uma caixa de 100 por 100 por 100 blocos leva pelo menos 16 ticks.
+- `mix` recebe estados com o peso de cada um. A mesma mistura e a mesma seed dão a um lugar o mesmo bloco todas as vezes, então uma área pode ser feita em partes, ou de novo.
+- O que `states` e `mix` dão só vale no `Edit` em que foram chamados, para blocos, linhas e caixas adicionados depois. Uma edição tem no máximo 64 de cada.
+- Uma caixa tem no máximo 268.435.456 blocos em uma linha, e `fill_box` divide uma maior.
+- Desfazer uma mistura ocupa cerca de 24 bytes por bloco, então uma de mais de 2,8 milhões de blocos chega aos 64 MiB. Ponha-a na fila com `stream: true` e leia as linhas enquanto ela roda, como mostrado abaixo, ou com `undo: false`.
+
+`/weather_walls` transforma a pedra de uma área em uma mistura que parece antiga, e deixa todo o resto:
+
+```calx
+import calcite.{BlockPos, GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{Edit, states_of}
+
+@plugin(id: "weathering", name: "Weathering", version: "0.1.0")
+pub struct Weathering {
+    use_it: UseWeathering
+    weather: WeatherWalls
+}
+
+@permission("weathering.use", default: Access.Op, level: 2)
+pub struct UseWeathering {}
+
+@command("weather_walls", requires: "weathering.use")
+pub fn weather_walls(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let whole = try ctx.block_state_resolve(String("minecraft:stone_bricks"))
+    let cracked = try ctx.block_state_resolve(String("minecraft:cracked_stone_bricks"))
+    let mossy = try ctx.block_state_resolve(String("minecraft:mossy_stone_bricks"))
+    var edit = Edit.new()
+    let stone = try edit.states([try states_of(ctx, String("minecraft:stone")), try states_of(ctx, String("minecraft:stone_bricks"))])
+    let old = try edit.mix([(whole, 6), (cracked, 3), (mossy, 1)], seed: 42)
+    edit.fill_box(BlockPos { x: 0, y: 60, z: 0 }, BlockPos { x: 199, y: 99, z: 199 }, old, expect: some(stone))
+    _ = try edit.queue(ctx, world, rate: 16384)
+    return Text.plain("Weathering {edit.len()} blocks.")
+}
+```
+
+Ele pede `commands`, `permissions` e `world_write`.
+
 ### Manter depois de um crash como desfazer uma edição {#keep-an-edits-undo-through-a-crash}
 
-As linhas lidas quando uma edição já terminou se perdem se o servidor parar ou sofrer um crash antes disso, enquanto os blocos que ela já tinha mudado ficam. Ponha a edição na fila com `stream: true`, a partir da API 1.27, e `read_edit` dá as linhas enquanto ela roda. Leia-as a cada tick e guarde cada página com `save_rows` na mesma chamada. Os blocos mudam antes que `@every` e `tick_start` rodem, e o diário de resgate salva juntos os blocos e os registros de um tick, então um servidor encerrado à força volta com os dois ou com nenhum. Uma parada também salva os dois.
+As linhas lidas quando uma edição já terminou se perdem se o servidor parar ou sofrer um crash antes disso, enquanto os blocos que ela já tinha mudado ficam. Ponha a edição na fila com `stream: true`, a partir da API 1.31, e `read_edit` dá as linhas enquanto ela roda. Leia-as a cada tick e guarde cada página com `save_rows` na mesma chamada. Os blocos mudam antes que `@every` e `tick_start` rodem, e o diário de resgate salva juntos os blocos e os registros de um tick, então um servidor encerrado à força volta com os dois ou com nenhum. Uma parada também salva os dois.
 
 - As linhas com `stream` vêm na ordem em que os blocos mudaram. Desfaça começando pela última página, cada uma invertida com `last_first` e posta na fila quando a edição anterior terminar.
 - Continuar a leitura a partir de `next` diz ao servidor que você já tem as linhas anteriores, e ele então as esquece. Isso libera a parte delas dos 64 MiB, então o que desfaz uma edição pode ter qualquer tamanho. As linhas com que ela foi posta na fila ainda contam até serem feitas. Uma leitura de antes das que ele ainda tem não dá linhas, e `next` é então a primeira que ele tem.

@@ -1,0 +1,279 @@
+---
+title: Inventare und Gegenstände
+description: Inventare lesen und ändern, Gegenstände erstellen und Menüs ohne zugehörigen Block öffnen.
+---
+
+# Inventare und Gegenstände
+
+Von tools/gen_plugin_abi.calx aus plugins/api/v1/calcite_v1.toml generiert. Nicht bearbeiten.
+
+Zugriff auf Inventare per Handle, virtuelle Container und Gegenstandsstapel im NBT-Format.
+
+## inventory_size
+
+Wie viele Slots ein Inventar hat.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 68 | 1.0 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Das Inventar. |
+
+Gibt die Anzahl zurück. Die Anzahl der Slots.
+
+## inventory_get
+
+Der Gegenstandsstapel in einem Slot.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 69 | 1.0 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Das Inventar. |
+| `slot` | `u32` | Der Slot. |
+
+Ergebnis: `bytes`. Der Gegenstandsstapel als NBT oder ein leerer Wert bei leerem Slot.
+
+## inventory_set
+
+Legt einen Gegenstandsstapel in einen Slot. Gibt `denied` bei einer schreibgeschützten Momentaufnahme wie `inventory_click` zurück und `conflict` beim Zugriff auf ein Spielerinventar nach `player_grant_items` im selben Aufruf.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 70 | 1.0 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Das Inventar. |
+| `slot` | `u32` | Der Slot. |
+| `item` | `bytes` | Der Gegenstandsstapel als NBT oder leer, um den Slot zu leeren. |
+
+Gibt bei Erfolg 0 zurück.
+
+## inventory_open_virtual
+
+Merkt das Öffnen eines Truhen-, Amboss- oder Trichtermenüs ohne zugehörigen Block vor. Klicks lösen `inventory_click` aus, ohne Gegenstände zu verschieben. Andere Menütypen führen zu `unsupported`, `denied` gilt für Aufrufe in einem Handler für `container_open` oder `container_close`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 71 | 1.0 | region, server, live | `virtual` | `virtual` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len, uint64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+| `menu` | [`handle:registry_entry`](README.md#handles) | Der Menütyp. |
+| `title` | `bytes` | Der Titel als NBT-Textkomponente. |
+
+Ergebnis: [`handle:inventory`](README.md#handles). Das Inventar des Containers, beschreibbar während des aktuellen Aufrufs.
+
+## item_make
+
+Erstellt einen Gegenstandsstapel und prüft die Datenkomponenten mit ihren Codecs.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 72 | 1.0 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const uint8_t* components_ptr, size_t components_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | Der Gegenstand. |
+| `count` | `i32` | Die Stapelgröße. |
+| `components` | `bytes` | Ein NBT-Compound mit Änderungen an Datenkomponenten oder ein leerer Wert. |
+
+Ergebnis: `bytes`. Der Gegenstandsstapel als NBT.
+
+## item_component
+
+Eine Datenkomponente eines Gegenstandsstapels. Überschreibt der Stapel die Komponente nicht, gilt der Standardwert des Gegenstands.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 73 | 1.0 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint64_t component, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `stack` | `bytes` | Der Gegenstandsstapel als NBT. |
+| `component` | [`handle:registry_entry`](README.md#handles) | Der Typ der Datenkomponente. |
+
+Ergebnis: `bytes`. Der Komponentenwert als NBT oder ein leerer Wert, wenn der Stapel die Komponente nicht enthält.
+
+## inventory_track_virtual
+
+Aktiviert die Nachverfolgung eines vorgemerkten virtuellen Menüs. Rufe die Funktion beim Öffnen genau einmal auf. Nur das zuständige Plugin erhält `virtual_menu`-Benachrichtigungen. Warte auf `opened`, bevor du die Ansicht bearbeitest oder schließt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 221 | 1.4 | region, server, live | `virtual` | `virtual` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Das von `inventory_open_virtual` zurückgegebene Inventar. |
+| `key` | `i64` | Eine vom Plugin gewählte nichtnegative Zahl, inklusive Null. |
+
+Ergebnis: `i64`. Eine positive Ansichtsnummer für diesen Spieler, die nur bis zum nächsten Serverneustart gilt.
+
+## inventory_edit_virtual
+
+Bearbeitet eine Kopie der angezeigten Slots deines geöffneten Menüs. Alle Änderungen werden gemeinsam übernommen, wenn der Aufruf erfolgreich und dieselbe Ansicht noch geöffnet ist.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 222 | 1.4 | region, server, live | `virtual` | `virtual` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region, der das Menü betrachtet. |
+| `view` | `i64` | Die von `inventory_track_virtual` zurückgegebene Ansichtsnummer. |
+
+Ergebnis: [`handle:inventory`](README.md#handles). Eine beschreibbare Kopie, die nur während dieses Aufrufs gültig ist. Das Schreiben mit `inventory_set` erfordert `world_write`.
+
+## inventory_close_virtual
+
+Merkt das Schließen deines offenen Menüs vor. Das Menü schließt sich nach erfolgreichem Aufruf, sofern dieselbe Ansicht noch geöffnet ist.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 223 | 1.4 | region, server, live | `virtual` | `virtual` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region, der das Menü betrachtet. |
+| `view` | `i64` | Die von `inventory_track_virtual` zurückgegebene Ansichtsnummer. |
+
+Gibt bei Erfolg 0 zurück.
+
+## inventory_set_virtual_title
+
+Legt beim Bearbeiten einer nachverfolgten virtuellen Truhe einen neuen Titel fest. Titel und Slots werden zusammen aktualisiert, ohne die Ansicht zu schließen. Schlägt ein Schreibvorgang fehl, wird die gesamte Änderung verworfen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 231 | 1.6 | region, server, live | `virtual` | `virtual` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Die in diesem Aufruf von `inventory_edit_virtual` zurückgegebene Bearbeitung. |
+| `title` | `bytes` | Der Titel als NBT-Textkomponente. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_grant_sequence
+
+Liest für den Absender eines Regionsbefehls die Nummer der letzten abgeschlossenen Vergabe dieses Plugins. Prüfe die Vergabe in einem späteren Befehl. Das Vormerken allein bestätigt keinen Erfolg. Die Nummern gelten nur für die aktuelle Sitzung und den laufenden Serverprozess.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 237 | 1.6 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Absender dieses Spielerbefehls. |
+
+Ergebnis: `i64`. Null vor der ersten Vergabe, danach die Nummer der letzten abgeschlossenen Vergabe.
+
+## player_grant_items
+
+Merkt eine Vergabe von Gegenständen an den Befehlsabsender vor. Die Gegenstände müssen vollständig in die 36 Slots von Hotbar und Inventar passen. Andernfalls wird auch im Kreativmodus denied zurückgegeben. Eine wiederholte oder übersprungene Nummer oder eine widersprüchliche Slotänderung führt zu conflict. Es wird nichts fallen gelassen und keine Ausrüstung geändert. Die Vergabe erfolgt nach erfolgreichem Befehlsabschluss und anderen vorgemerkten Änderungen, sofern Sitzung, Position, Auswahl und Inventar noch übereinstimmen. Eine Fehlermeldung als Antwort verwirft die Vergabe. Prüfe später player_grant_sequence.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 238 | 1.6 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Absender dieses Spielerbefehls. |
+| `sequence` | `i64` | Die nächste Nummer, beginnend mit eins. Verwende bei einem erneuten Versuch in derselben Sitzung dieselbe Nummer. |
+| `items` | `bytes` | Eine unbenannte NBT-Liste mit 1 bis 36 gültigen Gegenstandsstapeln und höchstens 262144 Bytes. Jeder Stapel muss seine Größenbeschränkung einhalten. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_item_lore
+
+Ersetzt für einen Betrachter die von diesem Plugin angezeigten Gegenstandsbeschreibungen im Inventar und im geöffneten Behälter. Maßgeblich ist der Schlüssel calcite:lore in custom_data des Stapels. Fehlt er, gilt die registrierte Gegenstands-ID. Nur der Namensraum des aufrufenden Plugins ist zulässig. Der gespeicherte Stapel bleibt unverändert. Im Kreativmodus erscheint das Original. Die Änderungen gelten bis zum Ersetzen, Neuladen des Plugins oder Trennen der Verbindung.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 246 | 1.7 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Betrachter in dieser Region. |
+| `rows` | `bytes` | Ein NBT-Compound ordnet bis zu 32 IDs mit Namensraum Listen mit jeweils bis zu 16 wörtlichen Zeichenketten zu. Zulässig sind 256 UTF-8-Bytes pro Zeile und 8192 Bytes insgesamt. Eine leere Liste blendet die Beschreibung aus. Eine leere Bytefolge löscht alle Anpassungen dieses Plugins für diesen Betrachter. |
+
+Gibt bei Erfolg 0 zurück.
+
+## inventory_set_virtual_interactive
+
+Erlaubt Spielern, Gegenstände in einem nachverfolgten virtuellen Menü zu verschieben. Rufe die Funktion beim Öffnen des Menüs auf. `put` und `take` enthalten je ein Bit pro Slot, das niedrigste für Slot 0. Jeder Slot kann Gegenstände aufnehmen, abgeben, beides erlauben oder als Schaltfläche gesperrt bleiben. Alle Klickarten einer Truhe sind möglich. Ohne gesetzte Bits besteht das Menü wie ohne diesen Aufruf nur aus Schaltflächen. `inventory_click` wird weiterhin vor jedem Klick ausgelöst und kann ihn abbrechen. Anschließend meldet `virtual_menu` mit `click` den Abschluss der Verschiebung, auch wenn sich nichts bewegt hat, und beim Schließen mit `closed` den letzten Slotinhalt. Das Plugin ist für diese Gegenstände verantwortlich und muss sie bei jedem Klick speichern. Beim Schließen erhält der Spieler nur die Gegenstände am Cursor zurück. Die Funktion gibt `conflict` für ein nicht nachverfolgtes Menü zurück, `unsupported` für einen Amboss, `bad_argument` für ein Bit hinter dem letzten Slot und `denied` für ein fremdes oder bereits geöffnetes Menü.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Das von `inventory_open_virtual` zurückgegebene Inventar. |
+| `put` | `u64` | Die Slots, in die Spieler Gegenstände legen dürfen. |
+| `take` | `u64` | Die Slots, aus denen Spieler Gegenstände nehmen dürfen. |
+
+Gibt bei Erfolg 0 zurück.

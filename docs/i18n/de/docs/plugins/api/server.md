@@ -1,0 +1,187 @@
+---
+title: Server, Zeit und Zufall
+description: Spielzeit und verbundene Spieler abfragen, eine Nachricht an alle senden und bei der Wiedergabe reproduzierbare Zufallszahlen erzeugen.
+---
+
+# Server, Zeit und Zufall
+
+Von tools/gen_plugin_abi.calx aus plugins/api/v1/calcite_v1.toml generiert. Nicht bearbeiten.
+
+Spielzeit, Zeitstempel des Ticks, Spielerverzeichnis, Rundnachrichten und deterministische Zufallszahlenfolgen pro Plugin (D44).
+
+## server_tick
+
+Die Spielzeit in Vanilla, gemessen in Ticks seit Erstellung der Welt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 10 | 1.0 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_tick(uint64_t ctx, int64_t* out);
+```
+
+Ergebnis: `i64`. Die Spielzeit.
+
+## server_now_millis
+
+Die Systemzeit wird zu Beginn dieses Ticks einmal ausgelesen und im Eingabeprotokoll festgehalten. So sehen alle Aufrufer im selben Tick dieselbe Zeit und `--replay` kann sie reproduzieren (D44).
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 11 | 1.0 | region, global, net, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_now_millis(uint64_t ctx, int64_t* out);
+```
+
+Ergebnis: `i64`. Millisekunden seit der Unix-Epoche.
+
+## server_players
+
+Das Spielerverzeichnis zu Beginn dieses Ticks in fester Reihenfolge.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 12 | 1.0 | region, global, net, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_players(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Ergebnis: [`layouts:PlayerInfo`](types.md#playerinfo). Ein Datensatz pro angemeldetem Spieler.
+
+## server_broadcast
+
+Sendet eine Systemnachricht an alle angemeldeten Spieler oder nur an Spieler mit einer bestimmten Berechtigung. Die Verteilung erfolgt noch im selben Tick an der Tick-Barriere.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 13 | 1.0 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_broadcast(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, const uint8_t* permission_ptr, size_t permission_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `text` | `bytes` | Die Nachricht als NBT-Textkomponente. |
+| `permission` | `str` | Die erforderliche Berechtigung oder ein leerer Wert für alle Spieler. |
+
+Gibt bei Erfolg 0 zurück.
+
+## server_protocol
+
+Die vom Server verwendete Protokollversion.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 14 | 1.0 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_protocol(uint64_t ctx, uint32_t* out);
+```
+
+Ergebnis: `u32`. Die Protokoll-Versionsnummer.
+
+## server_game_version
+
+Die Minecraft-Version dieses Servers, etwa `26.4`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 15 | 1.0 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_game_version(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Ergebnis: `str`. Der Name der Version.
+
+## random_u64
+
+Der nächste Wert aus dem eigenen Zufallszahlenstrom des Plugins für diese Region, die globale Instanz oder diese Phase der Chunk-Generierung. Der Startwert wird deterministisch festgelegt (D44).
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 16 | 1.0 | region, global, worldgen, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_random_u64(uint64_t ctx, uint64_t* out);
+```
+
+Ergebnis: `u64`. 64 zufällige Bits.
+
+## random_bytes
+
+Bytes aus demselben Zufallszahlenstrom wie `random_u64`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 17 | 1.0 | region, global, worldgen, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_random_bytes(uint64_t ctx, uint32_t len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `len` | `u32` | Die Anzahl der Bytes. |
+
+Ergebnis: `bytes`. `len` zufällige Bytes.
+
+## server_worlds
+
+Alle geladenen Welten mit ihrer Bauhöhe, die Oberwelt zuerst. `world_name` liefert den Namen einer Welt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 278 | 1.20 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Ergebnis: [`layouts:WorldInfo`](types.md#worldinfo). Ein Datensatz pro Welt.
+
+## server_online_mode
+
+Ob der Server die Spielerkonten bei Mojang überprüft (`online-mode`).
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 292 | 1.20 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_online_mode(uint64_t ctx);
+```
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## server_max_players
+
+Die maximale Spielerzahl des Servers gemäß `max-players`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 293 | 1.20 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_max_players(uint64_t ctx);
+```
+
+Gibt die Anzahl zurück. Die maximale Spielerzahl.
+
+## server_level_name
+
+Der Name des Weltordners, `level-name`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 294 | 1.20 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Ergebnis: `str`. Der Name, wie `world`.

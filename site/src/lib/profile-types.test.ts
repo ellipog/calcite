@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { makeSampleProfile, validateProfile } from '@/lib/profile-types';
+import { LOCALES } from '@/lib/i18n/config';
+import { profileText } from '@/lib/i18n/profile';
+import { makeSampleProfile, parseUploadedFile, validateProfile } from '@/lib/profile-types';
 
 test('older profiles keep their shape without plugin fields', () => {
 	const sample = makeSampleProfile();
@@ -171,4 +173,22 @@ test('keeps what the server ran with, drops what no server writes, and adds none
 	const older = validateProfile(sample);
 	assert.ok(older);
 	for (const key of Object.keys(run)) assert.equal(key in older.server, false);
+});
+
+test('the profile viewer explains ZIP errors in the selected language', async () => {
+	const broken = new File([new Uint8Array([0x50, 0x4b, 3, 4])], 'perf.zip');
+	for (const locale of LOCALES) {
+		const message = profileText(locale).zipError;
+		assert.match(message, /server\/profile\.json/);
+		assert.doesNotMatch(message, /ticks\.csv/);
+		await assert.rejects(parseUploadedFile(broken, locale), { message });
+	}
+});
+
+test('the same invalid JSON gives the same Bokmål error inside a /perf ZIP', async () => {
+	// A stored server/profile.json containing only an opening brace.
+	const archive = Buffer.from('UEsDBBQAAAAAAAAAIQA5R9UVAQAAAAEAAAATAAAAc2VydmVyL3Byb2ZpbGUuanNvbntQSwECFAMUAAAAAAAAACEAOUfVFQEAAAABAAAAEwAAAAAAAAAAAAAAgAEAAAAAc2VydmVyL3Byb2ZpbGUuanNvblBLBQYAAAAAAQABAEEAAAAyAAAAAAA=', 'base64');
+	for (const file of [new File(['{'], 'profile.json'), new File([archive], 'perf.zip')]) {
+		await assert.rejects(parseUploadedFile(file, 'nb'), { message: 'Filen inneholder ikke gyldig JSON.' });
+	}
 });

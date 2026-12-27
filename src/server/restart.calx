@@ -36,8 +36,8 @@ import server.config.{CalciteConfig}
 import server.configuration.{Configuration}
 import server.console.{ConsoleInput, is_stop}
 import server.crash.{system_details}
-import server.handoff.{Control, HandedServer, Heard, MAGIC, Received, SwitchResult, cold_upgrade_line, contract_changes, contract_detail, exit_line, from_blob, hold, holder_signals, listen_label, needs_configuring, socket_local_ip, split_gate_listen, switch_listener}
-import server.i18n.{Locale, console_restart_failed, console_restart_failed_after, console_restart_failed_timeout, log_restart_adopt_listener_failed, log_restart_cant_carry, log_restart_cant_in_place, log_restart_cant_take_over, log_restart_changed_contract, log_restart_config_fallback, log_restart_handed, log_restart_into, log_restart_listening_again, log_restart_made_executable, log_restart_needs_unix, log_restart_new_has_players, log_restart_new_running, log_restart_new_stopping, log_restart_no_program, log_restart_old_signal, log_restart_other_owns_world, log_restart_passing_signal, log_restart_preflushed, log_restart_prewarm_spawn_failed, log_restart_relisten_after_fail, log_restart_relock_failed, log_restart_spawn_eacces, log_restart_spawn_enoent, log_restart_spawn_enoexec, log_restart_spawn_eperm, log_restart_spawn_error, log_restart_spawn_etxtbsy, log_restart_spawn_failed, log_restart_stays_stopped, log_restart_stops_first, log_restart_took_over, log_restart_transfer_fallback, log_restart_transfer_running, log_restart_transfer_sent, restart_stores, restart_why_flush_failed, restart_why_flush_late, updater_handoff_forwarding}
+import server.handoff.{Control, HandedServer, Heard, MAGIC, Received, SwitchResult, cold_upgrade_line, contract_changes, contract_detail, exit_line, from_blob, hold, holder_signals, listen_label, listen_why, needs_configuring, socket_local_ip, split_gate_listen, switch_listener}
+import server.i18n.{Locale, console_restart_failed, console_restart_failed_after, console_restart_failed_timeout, log_restart_adopt_listener_failed, log_restart_cant_carry, log_restart_cant_in_place, log_restart_cant_take_over, log_restart_changed_contract, log_restart_config_fallback, log_restart_handed, log_restart_into, log_restart_listening_again, log_restart_made_executable, log_restart_needs_unix, log_restart_new_has_players, log_restart_new_running, log_restart_new_stopping, log_restart_no_program, log_restart_no_starter, log_restart_old_signal, log_restart_other_owns_world, log_restart_passing_signal, log_restart_preflushed, log_restart_prewarm_spawn_failed, log_restart_relisten_after_fail, log_restart_relock_failed, log_restart_spawn_eacces, log_restart_spawn_enoent, log_restart_spawn_enoexec, log_restart_spawn_eperm, log_restart_spawn_error, log_restart_spawn_etxtbsy, log_restart_spawn_failed, log_restart_stays_stopped, log_restart_stops_first, log_restart_took_over, log_restart_transfer_fallback, log_restart_transfer_running, log_restart_transfer_sent, restart_stores, restart_why_flush_failed, restart_why_flush_late, updater_handoff_forwarding}
 import server.proxy.{Offer, split_offers}
 import server.sleep.{Slept, asleep_line}
 import server.start_pulse.{StartPulse}
@@ -217,6 +217,10 @@ pub const GATE_SENDS: str = "-Dcalcite.gateSends=true"
 /// The same for a part of a file, `proxy.PART`.
 pub const GATE_PARTS: str = "-Dcalcite.gateParts=true"
 
+/// How a supervisor says its gate can serve plugins' web pages, and reads what it's told of them
+/// (CAL-2732).
+pub const GATE_PAGES: str = "-Dcalcite.gatePages=true"
+
 /// How the holder on Windows (`server.windows_holder`) says it holds the server's place, its process's
 /// ID after it, for the same reason (D2655).
 pub const HELD_BY: str = "-Dcalcite.heldBy="
@@ -305,6 +309,7 @@ pub struct Restarter {
     pub sleep_after: i32 = 0
     pub gate_sends: bool = false
     pub gate_parts: bool = false
+    pub gate_pages: bool = false
     gate_socket_arg: String? = none
     gate_port_arg: String? = none
     /// The console channel a supervisor started this server with, `-Dcalcite.consoleChannel=FD`,
@@ -677,6 +682,11 @@ impl Restarter {
                 i += 1
                 continue
             }
+            if a == GATE_PAGES {
+                r.gate_pages = true
+                i += 1
+                continue
+            }
             if a == "--gate-socket" or a == "--gate-port" {
                 if i + 1 < arguments.len() {
                     if a == "--gate-socket" {
@@ -837,6 +847,9 @@ impl Restarter {
         }
         if self.gate_parts {
             args.push(String(GATE_PARTS))
+        }
+        if self.gate_pages {
+            args.push(String(GATE_PAGES))
         }
         return args
     }
@@ -1105,6 +1118,13 @@ impl Restarter {
         }
         let c = self.holder_conn else return
         net.write(c, "{line}\n".to_bytes())
+    }
+
+    /// Tells the gate of the plugins' web pages: `line` is a `web_proxy.Table`, in hex. With this
+    /// process's ID, so the gate doesn't go on with one a server before it said.
+    pub fn tell_pages(self, net: Net, line: String) {
+        self.tell(net, "pages {self.pid} {line}")
+        net.flush()
     }
 
     /// A tick ran: the supervisor is told, at most once a second, with this process's ID and the
@@ -1467,8 +1487,8 @@ impl Restarter {
         // On Windows without a holder nothing here can start the server again: a process of its own
         // would be taken for a second server by whatever started this one, and by its console.
         if os() == "windows" and self.held == none {
-            say(mut out, Level.Warn, log_restart_stays_stopped(loc))
-            network.restart_by_transfer(String("crash-guard=false has nothing start the server again on Windows"))
+            say(mut out, Level.Warn, if config.crash_guard { log_restart_no_starter(loc) } else { log_restart_stays_stopped(loc) })
+            network.restart_by_transfer(String(if config.crash_guard { "nothing that would start the server again on Windows is running" } else { "crash-guard=false has nothing start the server again on Windows" }))
             network.set_restarting(false)
             return
         }
@@ -1956,6 +1976,7 @@ impl Restarter {
     // socket and joining its thread, so the new program can listen there as it starts (CAL-925).
     fn stop_listeners(mut self, network: mut Network, rcon: mut Rcon?, query: mut Query?, out: mut Log) {
         network.stop_plugin_resource_pack()
+        network.stop_pages()
         if let r = rcon.take() {
             r.stop()
         }
@@ -2230,7 +2251,7 @@ impl Restarter {
                     err(e) => {
                         if i64.wrap(unsafe { Instant.now() }.nanos_since(began) / 1000000) >= RELISTEN_MS {
                             let loc = out.locale()
-                            say(mut out, Level.Error, log_restart_relisten_after_fail(loc, listen_label(host, self.port), "{e}"))
+                            say(mut out, Level.Error, log_restart_relisten_after_fail(loc, listen_label(host.copy(), self.port), listen_why(loc, host, e)))
                             break
                         }
                         unsafe { thread.sleep(50000000) }
@@ -2242,6 +2263,7 @@ impl Restarter {
         }
         self.start_listeners(net, mut rcon, mut query, mut out)
         network.resume_plugin_resource_pack()
+        network.resume_pages()
         let players = if went { "its players' connections closed, as their streams went on in the new process ({dropped} of them); they can join again" } else { String("its players kept") }
         let loc = out.locale()
         out.write("Server thread", Level.Error, "**** RESTART FAILED after the new process took over, so this server runs on, {players}. The management server stays off till the next restart. Why: {why}", Look.Words(console_restart_failed_after(loc, players.copy(), why.copy())))

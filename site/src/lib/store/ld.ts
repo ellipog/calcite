@@ -33,7 +33,7 @@ function person(d: StoreDict, locale: Locale, p: Publisher | null, path: string)
 }
 
 export function projectLd(d: StoreDict, locale: Locale, p: Project, publisher: Publisher | null): Thing {
-	const path = projectPath(p.tab, p.id);
+	const path = projectPath(p.id);
 	const l = p.listing;
 	const newest = p.releases[0];
 	const first = p.releases.findLast((r) => r.published)?.published;
@@ -71,7 +71,7 @@ export function creatorLd(d: StoreDict, locale: Locale, publisher: Publisher, pr
 		name: displayName(d, publisher),
 		inLanguage: HTML_LANG[locale],
 		mainEntity: { ...person(d, locale, publisher, path), ...(bio ? { description: bio } : {}) },
-		...(projects.length ? { hasPart: projects.slice(0, LIST_MAX).map((p) => ({ '@id': `${page('en', projectPath(p.tab, p.id))}#software` })) } : {}),
+		...(projects.length ? { hasPart: projects.slice(0, LIST_MAX).map((p) => ({ '@id': `${page('en', projectPath(p.id))}#software` })) } : {}),
 	};
 }
 

@@ -2,7 +2,7 @@
 
 import type { Metadata } from 'next';
 import type { Project } from './catalogue';
-import { projectPath, STORE_BASE, tabPath, type Tab } from './config';
+import { projectPath, STORE_BASE, tabPath } from './config';
 import { CREATORS, creatorPath, creatorsOf } from './creators';
 
 /** Opt in to Store indexing and sitemap inclusion. */
@@ -23,14 +23,13 @@ const newest = (projects: Project[]) =>
 		.at(-1);
 
 /** The Store pages a sitemap lists, unprefixed, each with the day it last changed when known:
- *  the two browse pages, every plugin and port, the creator index and every creator. */
-export function storePages(projects: Record<Tab, Project[]>): [path: string, modified?: string][] {
-	const all = [...projects.plugins, ...projects.ports];
+ *  the browse page, its mod ports, every project, the creator index and every creator. */
+export function storePages(projects: Project[]): [path: string, modified?: string][] {
 	return [
-		[STORE_BASE, newest(projects.plugins)],
-		[tabPath('ports'), newest(projects.ports)],
-		...all.map((p): [string, string?] => [projectPath(p.tab, p.id), newest([p])]),
-		[CREATORS, newest(all)],
-		...creatorsOf(all).map((c): [string, string?] => [creatorPath(c.account), newest(c.projects)]),
+		[STORE_BASE, newest(projects)],
+		[tabPath('ports'), newest(projects.filter((p) => p.tab === 'ports'))],
+		...projects.map((p): [string, string?] => [projectPath(p.id), newest([p])]),
+		[CREATORS, newest(projects)],
+		...creatorsOf(projects).map((c): [string, string?] => [creatorPath(c.account), newest(c.projects)]),
 	];
 }

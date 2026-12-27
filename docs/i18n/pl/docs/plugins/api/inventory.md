@@ -1,0 +1,279 @@
+---
+title: Ekwipunki i przedmioty
+description: Odczytuj i zmieniaj zawartość ekwipunków, twórz przedmioty i otwieraj menu niepowiązane z żadnym blokiem.
+---
+
+# Ekwipunki i przedmioty
+
+Wygenerowano za pomocą tools/gen_plugin_abi.calx na podstawie plugins/api/v1/calcite_v1.toml. Nie edytuj.
+
+Dostęp do ekwipunków przez uchwyty, wirtualne pojemniki i stosy przedmiotów w formacie NBT.
+
+## inventory_size
+
+Zwraca liczbę slotów w ekwipunku.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 68 | 1.0 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Ekwipunek. |
+
+Zwraca liczbę elementów. Liczba slotów.
+
+## inventory_get
+
+Stos przedmiotów w slocie.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 69 | 1.0 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Ekwipunek. |
+| `slot` | `u32` | Slot. |
+
+Wynik: `bytes`. Stos przedmiotów w formacie NBT. Dla pustego slotu wynik jest pusty.
+
+## inventory_set
+
+Umieszcza stos przedmiotów w slocie. Zwraca `denied` dla migawki tylko do odczytu, np. ze zdarzenia `inventory_click`, oraz `conflict` dla ekwipunku gracza po użyciu `player_grant_items` w tym samym wywołaniu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 70 | 1.0 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Ekwipunek. |
+| `slot` | `u32` | Slot. |
+| `item` | `bytes` | Stos przedmiotów w formacie NBT lub pusta wartość, aby wyczyścić slot. |
+
+W razie powodzenia zwraca 0.
+
+## inventory_open_virtual
+
+Dodaje do kolejki żądanie otwarcia ekranu skrzyni, kowadła lub leja bez odpowiadającego mu bloku w świecie. Kliknięcia wywołują zdarzenie `inventory_click` bez przenoszenia przedmiotów. Funkcja zwraca `unsupported` dla innego typu menu oraz `denied` podczas obsługi `container_open` lub `container_close`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 71 | 1.0 | region, server, live | `virtual` | `virtual` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+| `menu` | [`handle:registry_entry`](README.md#handles) | Typ menu. |
+| `title` | `bytes` | Tytuł w postaci komponentu tekstowego NBT. |
+
+Wynik: [`handle:inventory`](README.md#handles). Ekwipunek pojemnika z możliwością zapisu podczas bieżącego wywołania.
+
+## item_make
+
+Tworzy stos przedmiotów i sprawdza zgodność jego komponentów danych z ich kodekami.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 72 | 1.0 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const uint8_t* components_ptr, size_t components_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | Przedmiot. |
+| `count` | `i32` | Liczba przedmiotów w stosie. |
+| `components` | `bytes` | Złożony znacznik NBT ze zmianami komponentów danych lub pusta wartość. |
+
+Wynik: `bytes`. Stos przedmiotów w formacie NBT.
+
+## item_component
+
+Zwraca jeden komponent danych stosu przedmiotów. Jeśli stos go nie modyfikuje, zwraca domyślną wartość dla danego przedmiotu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 73 | 1.0 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint64_t component, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `stack` | `bytes` | Stos przedmiotów w formacie NBT. |
+| `component` | [`handle:registry_entry`](README.md#handles) | Typ komponentu danych. |
+
+Wynik: `bytes`. Wartość komponentu w formacie NBT. Jeśli stos nie ma tego komponentu, wynik jest pusty.
+
+## inventory_track_virtual
+
+Rozpoczyna śledzenie wirtualnego menu, które czeka na otwarcie. Użyj tej funkcji tylko raz w trakcie wywołania otwierającego menu. Tylko właściciel otrzymuje powiadomienia `virtual_menu`. Przed edycją lub zamknięciem widoku poczekaj na `opened`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 221 | 1.4 | region, server, live | `virtual` | `virtual` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Ekwipunek zwrócony przez `inventory_open_virtual`. |
+| `key` | `i64` | Nieujemna liczba wybrana przez wtyczkę. Może być zerem. |
+
+Wynik: `i64`. Dodatni numer widoku dla tego gracza, ważny tylko do zakończenia bieżącej sesji serwera.
+
+## inventory_edit_virtual
+
+Umożliwia edycję kopii slotów wyświetlanych w otwartym menu wtyczki. Wszystkie zmiany są stosowane jednocześnie, jeśli wywołanie zakończy się powodzeniem i nadal otwarty jest ten sam widok.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 222 | 1.4 | region, server, live | `virtual` | `virtual` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie, który ma otwarte menu. |
+| `view` | `i64` | Numer widoku zwrócony przez `inventory_track_virtual`. |
+
+Wynik: [`handle:inventory`](README.md#handles). Kopia z możliwością zapisu, ważna tylko podczas tego wywołania. Zapis za pomocą `inventory_set` wymaga uprawnienia `world_write`.
+
+## inventory_close_virtual
+
+Dodaje do kolejki żądanie zamknięcia otwartego menu wtyczki. Menu zamknie się po udanym wywołaniu tylko wtedy, gdy nadal otwarty jest ten sam widok.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 223 | 1.4 | region, server, live | `virtual` | `virtual` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie, który ma otwarte menu. |
+| `view` | `i64` | Numer widoku zwrócony przez `inventory_track_virtual`. |
+
+W razie powodzenia zwraca 0.
+
+## inventory_set_virtual_title
+
+Ustawia nowy tytuł w ramach edycji śledzonej wirtualnej skrzyni. Zmiany tytułu i zawartości slotów są stosowane razem, bez zamykania widoku. Jeśli zapis się nie powiedzie, wszystkie zmiany z tej edycji zostaną odrzucone.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 231 | 1.6 | region, server, live | `virtual` | `virtual` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Edycja zwrócona przez `inventory_edit_virtual` w bieżącym wywołaniu. |
+| `title` | `bytes` | Tytuł w postaci komponentu tekstowego NBT. |
+
+W razie powodzenia zwraca 0.
+
+## player_grant_sequence
+
+Odczytuje numer ostatniego zatwierdzonego przyznania przedmiotów przez tę wtyczkę nadawcy polecenia regionalnego. Potwierdź przyznanie w późniejszym poleceniu. Samo przygotowanie operacji nie gwarantuje powodzenia. Numery obowiązują wyłącznie w bieżącej sesji i procesie serwera.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 237 | 1.6 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz, który wydał to polecenie. |
+
+Wynik: `i64`. Zero przed pierwszym przyznaniem przedmiotów, potem numer ostatniego zatwierdzonego przyznania.
+
+## player_grant_items
+
+Przygotowuje jednorazowe dodanie przedmiotów do 36 slotów paska szybkiego dostępu i ekwipunku nadawcy polecenia. Gracz otrzyma wszystkie przedmioty albo żadnego. Pełny ekwipunek powoduje zwrócenie denied, także w trybie kreatywnym. Powtórzenie lub pominięcie numeru albo kolidująca zmiana slotu powoduje zwrócenie conflict. Przedmioty nie wypadają na ziemię, a wyposażenie się nie zmienia. Przyznanie przedmiotów zostaje zatwierdzone po pomyślnym wykonaniu polecenia i zastosowaniu pozostałych zmian z kolejki, o ile sesja, pozycja, wybrany slot i zawartość ekwipunku nadal się zgadzają. Odpowiedź sygnalizująca błąd anuluje przyznanie. Sprawdź później player_grant_sequence.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 238 | 1.6 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz, który wydał to polecenie. |
+| `sequence` | `i64` | Kolejny numer, począwszy od jedynki. Przy ponowieniu próby w tej samej sesji użyj tego samego numeru. |
+| `items` | `bytes` | Jedna bezimienna lista NBT zawierająca od 1 do 36 prawidłowych stosów przedmiotów, maksymalnie 262144 bajty. Każdy stos musi mieścić się we własnym limicie. |
+
+W razie powodzenia zwraca 0.
+
+## player_item_lore
+
+Zastępuje opisy przedmiotów wyświetlane przez tę wtyczkę jednemu graczowi w ekwipunku i otwartym pojemniku. Dopasowuje stos według klucza calcite:lore w custom_data, a w razie braku klucza według zarejestrowanego identyfikatora przedmiotu. Akceptuje tylko przestrzeń nazw wtyczki wywołującej funkcję. Zapisany stos pozostaje bez zmian. W trybie kreatywnym widać oryginalny opis. Zmiany obowiązują do ich zastąpienia, przeładowania wtyczki lub rozłączenia gracza.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 246 | 1.7 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie, któremu wyświetlane są opisy. |
+| `rows` | `bytes` | Tag złożony NBT przypisujący maksymalnie 32 identyfikatorom z przestrzenią nazw listy zawierające do 16 dosłownych ciągów znaków. Limit wynosi 256 bajtów w kodowaniu UTF-8 na wiersz i 8192 bajty łącznie. Pusta lista ukrywa opis. Pusty ciąg bajtów usuwa wszystkie zmiany opisów wprowadzone przez tę wtyczkę dla tego gracza. |
+
+W razie powodzenia zwraca 0.
+
+## inventory_set_virtual_interactive
+
+Pozwala graczom przenosić przedmioty w śledzonym menu wirtualnym. Funkcję należy wywołać w trakcie otwierania menu. Maski `put` i `take` mają po jednym bicie na każdy slot. Najmniej znaczący bit odpowiada slotowi 0. Slot może pozwalać na wkładanie przedmiotów, ich wyjmowanie, obie te czynności lub pozostać zablokowany i działać jako przycisk. Dostępne są wszystkie rodzaje kliknięć obsługiwane przez skrzynię. Jeśli żaden bit nie jest ustawiony, menu składa się z samych przycisków, tak jak bez tego wywołania. Zdarzenie `inventory_click` nadal poprzedza obsługę kliknięcia i pozwala je anulować. Następnie `virtual_menu` wysyła `click` po przeniesieniu przedmiotów, także gdy kliknięcie niczego nie przeniosło, a przy zamknięciu wysyła `closed` wraz z zawartością slotów. Przedmioty te należą do wtyczki, więc musi ona zapisywać je po każdym kliknięciu. Zamknięcie menu zwraca tylko przedmioty trzymane na kursorze. Funkcja zwraca `conflict` dla menu, które nie jest śledzone, `unsupported` dla kowadła, `bad_argument` dla bitu poza ostatnim slotem oraz `denied` dla menu innej wtyczki lub menu, które jest już otwarte.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Ekwipunek zwrócony przez `inventory_open_virtual`. |
+| `put` | `u64` | Sloty, do których gracze mogą wkładać przedmioty. |
+| `take` | `u64` | Sloty, z których gracze mogą wyjmować przedmioty. |
+
+W razie powodzenia zwraca 0.

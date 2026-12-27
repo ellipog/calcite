@@ -65,6 +65,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `like` | 自 API 1.11 起，可代替上面三项。一个已加载世界的名称。新世界会按它的方式生成，但不会把种子告诉插件。 |
 | `storage` | 可选。默认的 `anvil`，或某个插件的[存储声明](../../../../../docs/plugins/STORAGE.md)的名称。 |
 | `source` | 可选，仅适用于 `anvil`。世界尚不存在时要复制的模板名称。 |
+| `seamless` | 可选。设为字节 1 时，只要两个世界的维度类型相同，玩家进出就不会出现加载画面：客户端不会得知这是另一个世界，只会收到不同的区块和实体。它不会随世界保存，因此每次都要给出。尚不支持它的服务器会忽略它，玩家会看到加载画面。 |
 
 已经保存过的世界只能用创建时的 `dimension_type`、`generator`、`seed` 和 `storage` 打开。所创建世界中的玩家和地形与其他世界中的一样。重启后它会从列表中消失，直到插件再次创建它，届时已保存的区块仍在。
 
@@ -309,7 +310,7 @@ API 1.11 为区域保护、更改记录和大规模编辑提供了专门的调�
 
 每个世界都有自己的更改记录，编号各自独立，且不会存盘。以下情况会开始新的记录：服务器启动（包括热重启）、世界重新加载，以及某个插件开始监视一个此前没有插件监视的世界。使用旧记录中的 `next` 会得到从保存的最旧更改开始的一页，`missed` 为 `MISSED_UNKNOWN`，即使插件之前已经全部读完。重新加载插件不会开始新的记录。`on_unload` 不能读取记录，`"server_stopping"` 也只有具备 `whole_world` 的插件才能读取，因此如果不能有任何丢失，请在 `"tick_end"` 中读到末尾，并随每一页保存其 `waiting` 是否为 0。重启后即可据此判断插件当时是否落后。插件最后一次读取之后、玩家离开和服务器停止期间发生的更改，不会为任何插件保留。
 
-`Edit` 收集方块并交给 `queue`，由它分摊到多个刻中，并加载所需区块。大型编辑的各部分并行进行，因此每个方块只设置一次。`read_edit` 返回进度，并在结束后返回撤销所需的行。`queue_rows` 应用这些行，并保留之后又变动的方块。如果一次编辑对某些方块设置了两次，且其撤销超过一页，请在上一页的编辑完成后再将下一页加入队列，否则其中一些方块会保持原样。编辑不会在服务器停止后继续。受其他插件的区域框保护的方块计为冲突。从 API 1.27 起，仅在 `stream: true` 时才将这些冲突计入 `refused`，否则该值保持为零。`set_line` 和 `fill` 中每一行向东的方块只占一个方块的空间，`set_biome` 设置生物群系，`add_entity` 和 `remove_entity` 添加和移除实体；撤销时这些都会恢复。如果编辑保留撤销行，但无法写入方块实体的 NBT，就会保留该方块并计入 `failed`。仅在使用 `stream: true` 时，如果撤销行加上 64 字节的页头超过 1 MiB，编辑也会跳过该方块或实体并计为失败。编辑旁边被连带破坏的东西不包含在撤销中，例如被它移除的墙上的火把，或门的另一半。传入 `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE`，它们就会保持原样。
+`Edit` 收集方块并交给 `queue`，由它分摊到多个刻中，并加载所需区块。大型编辑的各部分并行进行，因此每个方块只设置一次。`read_edit` 返回进度，并在结束后返回撤销所需的行。`queue_rows` 应用这些行，并保留之后又变动的方块。如果一次编辑对某些方块设置了两次，且其撤销超过一页，请在上一页的编辑完成后再将下一页加入队列，否则其中一些方块会保持原样。编辑不会在服务器停止后继续。受其他插件的区域框保护的方块计为冲突。从 API 1.31 起，仅在 `stream: true` 时才将这些冲突计入 `refused`，否则该值保持为零。`set_line` 和 `fill` 中每一行向东的方块只占一个方块的空间，`set_biome` 设置生物群系，`add_entity` 和 `remove_entity` 添加和移除实体；撤销时这些都会恢复。如果编辑保留撤销行，但无法写入方块实体的 NBT，就会保留该方块并计入 `failed`。仅在使用 `stream: true` 时，如果撤销行加上 64 字节的页头超过 1 MiB，编辑也会跳过该方块或实体并计为失败。编辑旁边被连带破坏的东西不包含在撤销中，例如被它移除的墙上的火把，或门的另一半。传入 `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE`，它们就会保持原样。
 
 `copy_area` 可复制最多 268,435,456 个方块的框，无论远近，包括方块实体数据，并可按要求包括生物群系和实体。完成后用 `read_edit` 读取各行，再用 `paste` 将每一页移动任意距离后粘贴，或先通过 `rows_in` 旋转或筛选。世界中有编辑或复制正在进行时，其中的画和物品展示框缺少墙面也不会掉落，因此可以先于墙面粘贴。一个插件的复制、编辑和撤销行在一个世界中最多占用 64 MiB，空间用尽的会以 `EDIT_STOPPED` 停在那里。使用 `stream: true` 时，如果某一行加上 64 字节的页头超过 1 MiB，复制会在该行之前停止。无论有多少区域框，查询一次都远不到一微秒；监视会让每次方块更改多花一点时间；没有插件监视的世界不会记录任何内容。
 
@@ -375,7 +376,7 @@ fn list(ctx: RegionCtx) ! AbiError {
 
 ### 将物品放回容器 {#put-items-back-into-a-container}
 
-从 API 1.28 起，`Edit.set_slot` 设置容器的一个槽位，无论远近，其余部分保持不变。用 `expect` 给出届时槽位中应有的内容，或用 `none` 表示任何内容均可；此后被人动过的槽位会保持原样，并计为冲突。`undo_slot` 对 `read_changes` 给出的更改执行此操作：如果替换它的内容仍在，就放回槽位中原有的东西，或告示牌的文字和唱片机中的唱片。
+从 API 1.33 起，`Edit.set_slot` 设置容器的一个槽位，无论远近，其余部分保持不变。用 `expect` 给出届时槽位中应有的内容，或用 `none` 表示任何内容均可；此后被人动过的槽位会保持原样，并计为冲突。`undo_slot` 对 `read_changes` 给出的更改执行此操作：如果替换它的内容仍在，就放回槽位中原有的东西，或告示牌的文字和唱片机中的唱片。
 
 - 物品堆是不带槽位的 NBT，与记录中的更改形式相同，为空表示没有东西。
 - 槽位是方块实体自己的，因此大箱子的每一半都有 0 到 26。
@@ -439,9 +440,54 @@ pub fn give_back_command(ctx: GlobalCtx) -> Text ! Text {
 
 它请求 `action_audit`、`commands`、`permissions` 和 `world_write`。
 
+### 在大范围内替换和混合方块 {#replace-and-mix-blocks-in-a-large-area}
+
+从 API 1.32 起，`Edit.fill_box` 无论大小都只占编辑的一行，因此插件处理十个方块与一千万个方块的工作量相同。`states` 指定可以替换的方块，`mix` 指定要放在那里的方块，由服务器为每个方块做出选择。
+
+- `states` 接受状态 ID 的范围。`states_of` 给出一个方块的全部状态，无论其朝向如何。使用 `except: true` 时，表示除此之外的所有状态。
+- 集合未包含的方块保持不变，也不算冲突，但会计入 `rate`；一个世界中所有编辑合计每刻最多 65,536 个方块。100 × 100 × 100 个方块的框至少需要 16 刻。
+- `mix` 接受各个状态及其权重。同样的混合和种子每次都会让同一位置得到相同的方块，因此可以分块完成一个区域，也可以重做。
+- `states` 和 `mix` 给出的内容只在调用它们的那个 `Edit` 中有效，用于之后添加的方块、线和框。一次编辑中两者各最多 64 个。
+- 一行中的框最多包含 268,435,456 个方块，更大的框由 `fill_box` 拆分。
+- 撤销混合时每个方块约需 24 字节，因此超过 280 万个方块的混合会达到 64 MiB。请用 `stream: true` 将其加入队列，并如下文所示在运行时读取各行，或使用 `undo: false`。
+
+`/weather_walls` 把一个区域中的石头变成看起来陈旧的混合，其他一切保持不变：
+
+```calx
+import calcite.{BlockPos, GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{Edit, states_of}
+
+@plugin(id: "weathering", name: "Weathering", version: "0.1.0")
+pub struct Weathering {
+    use_it: UseWeathering
+    weather: WeatherWalls
+}
+
+@permission("weathering.use", default: Access.Op, level: 2)
+pub struct UseWeathering {}
+
+@command("weather_walls", requires: "weathering.use")
+pub fn weather_walls(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let whole = try ctx.block_state_resolve(String("minecraft:stone_bricks"))
+    let cracked = try ctx.block_state_resolve(String("minecraft:cracked_stone_bricks"))
+    let mossy = try ctx.block_state_resolve(String("minecraft:mossy_stone_bricks"))
+    var edit = Edit.new()
+    let stone = try edit.states([try states_of(ctx, String("minecraft:stone")), try states_of(ctx, String("minecraft:stone_bricks"))])
+    let old = try edit.mix([(whole, 6), (cracked, 3), (mossy, 1)], seed: 42)
+    edit.fill_box(BlockPos { x: 0, y: 60, z: 0 }, BlockPos { x: 199, y: 99, z: 199 }, old, expect: some(stone))
+    _ = try edit.queue(ctx, world, rate: 16384)
+    return Text.plain("Weathering {edit.len()} blocks.")
+}
+```
+
+它请求 `commands`、`permissions` 和 `world_write`。
+
 ### 崩溃后仍保留编辑的撤销 {#keep-an-edits-undo-through-a-crash}
 
-如果在编辑结束后才读取各行，服务器在此之前停止或崩溃就会丢失它们，而已更改的方块仍会保留。从 API 1.27 起，用 `stream: true` 将编辑加入队列，`read_edit` 就会在其运行时给出各行。请每刻读取它们，并在同一次调用中用 `save_rows` 保存每一页。方块在 `@every` 和 `tick_start` 运行之前更改，救援日志将一刻中的方块和记录一起保存，因此被强制终止的服务器恢复后要么两者都有，要么都没有。正常停止时也会同时保存两者。
+如果在编辑结束后才读取各行，服务器在此之前停止或崩溃就会丢失它们，而已更改的方块仍会保留。从 API 1.31 起，用 `stream: true` 将编辑加入队列，`read_edit` 就会在其运行时给出各行。请每刻读取它们，并在同一次调用中用 `save_rows` 保存每一页。方块在 `@every` 和 `tick_start` 运行之前更改，救援日志将一刻中的方块和记录一起保存，因此被强制终止的服务器恢复后要么两者都有，要么都没有。正常停止时也会同时保存两者。
 
 - 流式传输的各行按方块更改的顺序到来。撤销时从最后一页开始，用 `last_first` 反转每一页，并在前一次编辑完成后再加入队列。
 - 从 `next` 继续读取会告诉服务器你已拥有之前的各行，服务器随后会丢弃它们。这会释放它们在 64 MiB 中占用的部分，因此编辑的撤销可以是任何大小。加入队列时的行在处理完之前仍会计入。如果从服务器仍保留的行之前开始读取，则不会得到任何行，此时 `next` 是它现有的第一行。

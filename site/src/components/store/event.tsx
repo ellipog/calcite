@@ -1,6 +1,6 @@
 'use client';
 
-// The event an admin set for this tab (CAL-2311): its title and days, its art coming out of the ink
+// The event an admin set (CAL-2311): its title and days, its art coming out of the ink
 // beside them, and a button that filters the listings to its entries.
 
 import { fill } from '@/lib/i18n/store-en';

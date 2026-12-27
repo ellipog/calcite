@@ -1,0 +1,630 @@
+/// The thread that serves plugins' web pages (`server.web_proxy`), and how a client's connection gets
+/// there from the `Net` it came to, the game's or the gate's.
+///
+/// - **Linux and macOS.** The connection itself is handed over (`server.web_move`), so nothing that
+///   comes or goes on it touches the thread it came to again.
+/// - **Windows** can't hand one over. There the thread that has it passes its bytes on through a pipe
+///   between two ticks, till it closes. The pipe's name is random, and it opens with a token that
+///   only these two threads know and that's good once, since who a client is comes from what's said
+///   with it: no other program may say that. A resource pack doesn't go through the pipe: the thread
+///   that has the client sends it from its file.
+/// - **Only so many wait.** Should the thread stop taking connections in, those handed over would pile
+///   up, each with an open file that players need too. So together with those it has there may be as
+///   many as it may have, and whoever comes past that is closed.
+/// - **A bug** in the loop itself closes its connections and starts it afresh, a few times at most.
+///   Nothing that happens here ends the process.
+module server.web_thread
+
+import server.open_files.{raise_open_files}
+import server.pack_feed.{Allowance, Body, Fed, Feed}
+import server.web_proxy.{BUDGET, COUNTED, End, Handed, MOST_EXTRA, PAIR_BUDGET, PageServer, TOKEN, Table, room_for}
+import server.web_move.{Mover}
+import std.bytes.{hex}
+import std.crypto.{random_bytes}
+import std.env.{os}
+import std.net.{Address, Conn, Event, Net, Waker, close_socket}
+import std.panic.{isolate_owned}
+import std.thread.{Task, set_name as thread_name}
+import std.time.{Instant}
+
+// How many bugs it goes on after. What one was doing isn't freed, so there's an end to it.
+const MOST_PANICS: usize = 50
+
+const LINGER_MS: i64 = 5000
+
+// How often what's passed on is looked at, in ns.
+const SWEEP_NS: u64 = 4000000
+
+// How long the thread may leave a client that's to come through a pipe before no more are sent there. On
+// Windows a pipe has room for one that hasn't been taken in, and the next would keep the main thread
+// waiting for seconds.
+const STUCK_NS: u64 = 1000000000
+
+enum Say {
+    Tell(Table)
+    Take { socket: i64, peer: Address, origin: i64, bytes: List<u8> }
+    Expect { token: List<u8>, peer: Address, origin: i64 }
+    /// How many bytes the other thread holds of the clients whose bytes it passes on.
+    Held(u64)
+    /// For the tests: a request for `/panic` meets a bug, or the loop does.
+    Trap(bool)
+    /// For the tests: it does nothing it's told till it's told to go on.
+    Rest(bool)
+    Stop
+}
+
+// What the thread has done with those it was handed: how many it took in since it last said, and how
+// many connections it has now.
+struct Taken {
+    took: usize
+    there: usize
+}
+
+/// What the thread has to say, to be logged.
+pub enum Told {
+    /// A bug ended a connection, or all of them.
+    Panicked
+    /// It met too many, and serves nothing more.
+    GaveUp
+}
+
+// A client whose bytes are passed on, and its pipe till that closes.
+struct Relay {
+    client: End
+    pipe: Conn?
+    token: List<u8>
+    // How many bytes have come through the pipe for it.
+    came: u64 = 0
+    // The resource pack it gets once all before that has come, and that on its way.
+    next: Handed? = none
+    feed: Feed? = none
+}
+
+impl Relay {
+    // How many bytes are held for it, of which a pack's aren't: they're in its file.
+    fn holds(self, net: Net) -> u64 {
+        let up = if let p = self.pipe { u64(net.queued(p)) } else { 0u64 }
+        return up + (if self.feed != none { 0u64 } else { self.client.waiting(net) })
+    }
+
+    // Whether there's anything to do for it without its client or the pipe saying anything.
+    fn busy(self, net: Net) -> bool {
+        return self.next != none or self.feed != none or self.client.waiting(net) > 0
+    }
+
+    fn cut(mut self, net: Net) {
+        self.client.cut(net)
+        if let p = self.pipe { net.abort(p) }
+        self.stop()
+    }
+
+    fn stop(mut self) {
+        if let f = self.feed.take() { f.stop() }
+    }
+
+    // Goes on with its pack, of which it may be given `room` bytes more. False where it's to be cut off:
+    // the file can't be read any more, or its client is stuck.
+    fn send(mut self, net: Net, allowance: mut Allowance, room: u64, now: u64) -> bool {
+        // It goes after all that waits.
+        let c = self.client.ready() else return true
+        if let h = self.next.copy() {
+            // What's before it never comes once the pipe has closed.
+            if self.came < h.after { return self.pipe != none }
+            let opened = Feed.part(Body.File(h.file.copy()), h.from, h.end, now) else return false
+            self.next = none
+            self.feed = some(opened)
+        }
+        let feed = self.feed.take() else return true
+        var f = feed
+        let (how, used) = f.step(net, c, now, room)
+        allowance.spend(used)
+        match how {
+            Fed.More => self.feed = some(f),
+            Fed.Sent => {
+                f.stop()
+                self.client.close(net, LINGER_MS)
+            },
+            Fed.Stuck => {
+                f.stop()
+                return false
+            },
+        }
+        return true
+    }
+}
+
+/// The thread, for the one that has the clients.
+pub struct Pages {
+    to: Sender<Say>
+    told: Receiver<Told>
+    // The packs to send to those whose bytes are passed on.
+    packs: Receiver<Handed>
+    allowance: Allowance = Allowance {}
+    // The most connections the thread may have besides the few that are only told so, how many it has, how
+    // many it was handed and hasn't taken in, and since when it has taken in none of those.
+    places: usize
+    taken: Receiver<Taken>
+    there: usize = 0
+    queued: usize = 0
+    quiet_since: u64 = 0
+    waker: Waker
+    thread: Thread
+    // Of the `Net` the clients come to.
+    mover: Mover
+    // Where the pipes lead, empty where connections are handed over, and each client that has one.
+    pipe: String
+    relays: List<Relay> = List<Relay>()
+    // The clock those go by, and when they were last looked at.
+    began: Instant
+    swept: u64 = 0
+    // The most bytes held for all pages together, here and in the thread, and how many it was last told
+    // are held here.
+    budget: u64
+    said: u64 = 0
+    // How many were held here at the last look, and how many have come since.
+    held: u64 = 0
+    came: u64 = 0
+    /// The most that ever were held here.
+    pub peak: u64 = 0
+    /// Whether it has to be run again soon, though nothing may come till then.
+    pub busy: bool = false
+    /// For the tests: how far ahead that clock is.
+    pub ahead: u64 = 0
+    /// The port it listens on itself, 0 where it doesn't.
+    pub port: u16
+}
+
+impl Pages {
+    /// Starts it, listening on `bind` where that's given. With `pipes` it works as on Windows: clients'
+    /// bytes are passed on, and nothing is made to wait. It has room for `places` connections, or for as
+    /// many as the system has files for.
+    pub fn start(bind: (String, u16)?, pipes: bool = false, budget: u64 = BUDGET, places: usize? = none) -> Pages ! String {
+        let net = match Net.new() {
+            ok(n) => n,
+            err(e) => fail "{e}",
+        }
+        var port: u16 = 0
+        if let (host, wanted) = bind {
+            match net.listen(host.copy(), wanted) {
+                ok(p) => port = p,
+                err(e) => {
+                    net.free()
+                    fail "{host}:{wanted}: {e}"
+                },
+            }
+        }
+        let mover = Mover.new()
+        if port != 0 {
+            if let socket = net.listen_socket(port) { mover.narrow(socket) }
+        }
+        var pipe = String()
+        if pipes or not mover.moves() {
+            pipe = "calcite-pages-{hex(random_bytes(16))}"
+            if let err(e) = net.listen_local(pipe.copy()) {
+                net.free()
+                fail "{e}"
+            }
+        }
+        let waker = match net.waker() {
+            ok(w) => w,
+            err(e) => fail "{e}",
+        }
+        let inbox = Receiver<Say>()
+        let to = inbox.sender()
+        let told = Receiver<Told>()
+        let packs = Receiver<Handed>()
+        let taken = Receiver<Taken>()
+        // Windows has no limit on open files, and a system that doesn't say what it is may have a low one.
+        let most = places ?? room_for(raise_open_files() ?? if os() == "windows" { u64.MAX } else { 0u64 })
+        let thread = unsafe { Thread.spawn(Serving { net: net, inbox: inbox, told: told.sender(), packs: packs.sender(), taken: taken.sender(), port: port, most: most, pipes: pipes, budget: budget }) }
+        return Pages { to: to, told: told, packs: packs, taken: taken, places: most, waker: waker, thread: thread, mover: mover, pipe: pipe, began: unsafe { Instant.now() }, budget: budget, port: port }
+    }
+
+    /// Has it serve `table` from now on.
+    pub fn tell(mut self, table: own Table) {
+        self.to.send(Say.Tell(table))
+        self.waker.wake()
+    }
+
+    /// Hands over the connection `c` of `net`, from `peer`, whose address counts as `origin`, and who
+    /// has sent `bytes`, or closes it where too many are. `net` reports it closed after, which means
+    /// nothing any more. False where it can't be, and it's still the caller's.
+    pub fn give(mut self, net: Net, c: Conn, peer: Address, origin: i64, bytes: own List<u8>) -> bool {
+        self.hear()
+        if self.is_full(net) {
+            net.abort(c)
+            return true
+        }
+        var all = bytes
+        _ = net.read(c, mut all)
+        if self.pipe.is_empty() {
+            let moved = self.mover.take(net, c) else return false
+            self.queue()
+            self.to.send(Say.Take { socket: moved.socket, peer: peer, origin: origin, bytes: all })
+            self.waker.wake()
+            return true
+        }
+        let token = random_bytes(TOKEN)
+        let pipe = match net.connect_local(self.pipe.copy()) {
+            ok(p) => p,
+            err(_) => return false,
+        }
+        self.queue()
+        self.to.send(Say.Expect { token: token.copy(), peer: peer, origin: origin })
+        self.waker.wake()
+        net.write(pipe, token)
+        net.write(pipe, all)
+        self.relays.push(Relay { client: End.of(c, self.now(), true), pipe: some(pipe), token: token })
+        return true
+    }
+
+    fn queue(mut self) {
+        if self.queued == 0 { self.quiet_since = self.now() }
+        self.queued += 1
+    }
+
+    // Takes in what the thread has done with those it was handed.
+    fn hear(mut self) {
+        while let t = self.taken.next() {
+            self.queued = self.queued.saturating_sub(t.took)
+            self.there = t.there
+            self.quiet_since = self.now()
+        }
+    }
+
+    // Whether there's no room for one more, once one that only takes the last of what it's sent has gone
+    // for it.
+    fn is_full(mut self, net: Net) -> bool {
+        let all = self.places + MOST_EXTRA
+        if self.pipe.is_empty() { return self.there + self.queued >= all }
+        if self.queued > 0 and self.now().saturating_sub(self.quiet_since) > STUCK_NS { return true }
+        if self.relays.len() < all { return false }
+        let at = self.relays.position(|r| r.pipe == none) else return true
+        var done = self.relays.remove(at)
+        done.cut(net)
+        return false
+    }
+
+    fn now(self) -> u64 {
+        return unsafe { Instant.now() }.nanos_since(self.began) + self.ahead
+    }
+
+    /// Whether `e` is of a connection whose bytes it passes on, done.
+    pub fn handle(mut self, net: Net, e: Event) -> bool {
+        if self.relays.is_empty() { return false }
+        let c = match e {
+            Event.Received(c) => c,
+            Event.Closed(c) => c,
+            Event.Connected(c) => c,
+            _ => return false,
+        }
+        let at = self.relays.position(|r| r.client.is(c) or r.pipe == some(c)) else return false
+        let by_client = self.relays[at].client.is(c)
+        match e {
+            Event.Received(_) => {
+                var bytes = List<u8>()
+                _ = net.read(c, mut bytes)
+                if by_client {
+                    if let p = self.relays[at].pipe { net.write(p, bytes) }
+                } else {
+                    self.relays[at].came += u64(bytes.len())
+                    self.relays[at].client.send(net, bytes)
+                }
+                self.came += u64(bytes.len())
+                if self.relays[at].holds(net) > PAIR_BUDGET {
+                    var r = self.relays.remove(at)
+                    r.cut(net)
+                }
+                // Much can come before the next `step`.
+                if self.came >= COUNTED and self.held + self.came > self.most() {
+                    let now = self.now()
+                    self.sweep(net, now)
+                }
+            },
+            Event.Closed(_) => {
+                if by_client {
+                    var r = self.relays.remove(at)
+                    if let p = r.pipe { net.close(p, LINGER_MS) }
+                    r.stop()
+                } else {
+                    // The client gets what's still on its way first, and counts till then.
+                    self.relays[at].pipe = none
+                    self.take_packs()
+                    if self.relays[at].next == none and self.relays[at].feed == none { self.relays[at].client.close(net, LINGER_MS) }
+                }
+            },
+            _ => {},
+        }
+        return true
+    }
+
+    /// Goes on with the clients whose bytes are passed on, gives up those that take nothing, and cuts
+    /// off whoever has the most waiting till it all fits: `Net` reads what comes whatever is waiting, so
+    /// nothing gentler works here. Run between polls.
+    pub fn step(mut self, net: Net) {
+        self.hear()
+        self.take_packs()
+        if self.relays.is_empty() and self.said == 0 {
+            self.busy = false
+            return
+        }
+        let now = self.now()
+        if now.saturating_sub(self.swept) >= SWEEP_NS { self.sweep(net, now) }
+    }
+
+    // Takes in which packs are to be sent, and to whom. One whose client has gone meanwhile is nobody's.
+    fn take_packs(mut self) {
+        while let h = self.packs.next() {
+            if let at = self.relays.position(|r| r.token == h.token) { self.relays[at].next = some(h) }
+        }
+    }
+
+    // The most that may be held here. A quarter is the thread's at least, so those who keep up have room
+    // there.
+    fn most(self) -> u64 {
+        return self.budget / 4 * 3
+    }
+
+    fn sweep(mut self, net: Net, now: u64) {
+        self.swept = now
+        var sizes = List<(u64, usize)>()
+        var all: u64 = 0
+        var gone = List<usize>()
+        var sending: usize = 0
+        for r in self.relays {
+            if r.next != none or r.feed != none { sending += 1 }
+        }
+        let share = if sending > 0 { self.allowance.share(sending, now) } else { 0u64 }
+        let count = self.relays.len()
+        let first = self.allowance.turn
+        for k in 0..count {
+            // The turn goes round, so those that send a pack get as much as each other.
+            let i = (first + k) % count
+            self.relays[i].client.feed(net)
+            if self.relays[i].next != none or self.relays[i].feed != none {
+                let room = if self.allowance.left() { share } else { 0u64 }
+                if room > 0 { self.allowance.turn = (i + 1) % count }
+                if not self.relays[i].send(net, mut self.allowance, room, now) { gone.push(i) }
+                continue
+            }
+            let n = self.relays[i].holds(net)
+            all += n
+            if self.relays[i].client.stalled(net, now) { gone.push(i) } else if n > 0 { sizes.push((n, i)) }
+        }
+        self.peak = self.peak.max(all)
+        let most = self.most()
+        if all > most {
+            sizes.sort()
+            while all > most {
+                let (n, i) = sizes.pop() else break
+                all -= n
+                gone.push(i)
+            }
+        }
+        // From the last, so the others stay where they are.
+        gone.sort()
+        while let i = gone.pop() {
+            var r = self.relays.remove(i)
+            r.cut(net)
+        }
+        self.held = all
+        self.came = 0
+        self.busy = self.relays.any(|r| r.busy(net))
+        if all > self.said + self.budget / 64 or all + self.budget / 64 < self.said or (all == 0 and self.said > 0) {
+            self.said = all
+            self.to.send(Say.Held(all))
+            self.waker.wake()
+        }
+    }
+
+    /// How many clients it passes bytes on for.
+    pub fn relaying(self) -> usize {
+        return self.relays.len()
+    }
+
+    /// For the tests: how many it was handed that the thread hasn't taken in, and how many that has.
+    pub fn queue_of(mut self) -> (usize, usize) {
+        self.hear()
+        return (self.queued, self.there)
+    }
+
+    /// For the tests: has the thread do nothing it's told, or go on.
+    pub fn rest(mut self, on: bool) {
+        self.to.send(Say.Rest(on))
+        self.waker.wake()
+    }
+
+    /// How many of those the pages still send something.
+    pub fn serving(self) -> usize {
+        var n: usize = 0
+        for r in self.relays {
+            if r.pipe != none { n += 1 }
+        }
+        return n
+    }
+
+    /// How it stands with them, for a test that fails.
+    pub fn state(self) -> String {
+        var next: usize = 0
+        var sending: usize = 0
+        var closed: usize = 0
+        for r in self.relays {
+            if r.next != none { next += 1 }
+            if r.feed != none { sending += 1 }
+            if r.pipe == none { closed += 1 }
+        }
+        return "{self.relays.len()} passed on, {next} about to get a pack, {sending} getting one, {closed} whose pipe has closed"
+    }
+
+    /// What it has to say since last time.
+    pub fn next_told(mut self) -> Told? {
+        return self.told.next()
+    }
+
+    /// For the tests: has a request for `/panic` meet a bug, or the loop itself.
+    pub fn trap(mut self, whole: bool) {
+        self.to.send(Say.Trap(whole))
+        self.waker.wake()
+    }
+
+    /// Ends every connection, and the thread. The gate doesn't wait for that: a thread that's stuck
+    /// may not hold up the supervisor.
+    pub fn stop(own self, net: Net?, waits: bool = true) {
+        var me = self
+        me.to.send(Say.Stop)
+        me.waker.wake()
+        if let n = net {
+            for r in mut me.relays { r.cut(n) }
+        }
+        if waits { me.thread.join() }
+    }
+}
+
+struct Serving {
+    net: Net
+    inbox: Receiver<Say>
+    told: Sender<Told>
+    packs: Sender<Handed>
+    taken: Sender<Taken>
+    port: u16
+    // How many connections it may have, whether it does without making any wait, and how many bytes may
+    // be held.
+    most: usize
+    pipes: bool
+    budget: u64
+}
+
+impl Serving {
+    fn server(self) -> PageServer {
+        var s = PageServer.new(self.net, self.most)
+        if self.pipes { s.holds_back = false }
+        s.budget = self.budget
+        return s
+    }
+}
+
+// One turn of the loop, which `isolate_owned` runs.
+struct Round {
+    server: PageServer
+    events: List<Event>
+    orders: List<Say>
+    now: u64
+}
+
+fn round(own_round: own Round) -> PageServer {
+    let r = own_round
+    var server = r.server
+    for order in r.orders {
+        match order {
+            Say.Tell(table) => server.tell(table.copy()),
+            Say.Take { socket: socket, peer: peer, origin: origin, bytes: bytes } => server.take(socket, peer, origin, bytes.copy(), r.now),
+            Say.Expect { token: token, peer: peer, origin: origin } => server.expect(token, peer, origin, r.now),
+            Say.Held(n) => server.elsewhere = n,
+            Say.Trap(whole) => {
+                if whole { panic("a trap") }
+                server.trap = "/panic"
+            },
+            Say.Rest(_) => {},
+            Say.Stop => {},
+        }
+    }
+    for e in r.events { server.handle(e, r.now) }
+    server.step(r.now)
+    return server
+}
+
+impl Task for Serving {
+    fn run(own self) {
+        thread_name("Web pages")
+        var me = self
+        let net = me.net
+        let start = unsafe { Instant.now() }
+        var server = me.server()
+        var table = Shared(Table {})
+        var wait: i64 = 2000
+        var bugs: usize = 0
+        var seen: usize = 0
+        // Its connections, for when a bug loses the rest of what's known of them.
+        var open = List<Conn>()
+        var sockets = List<i64>()
+        // How many connections it last said it has. For the tests: whether it rests, and what it has been
+        // told meanwhile.
+        var said: usize = 0
+        var rests = false
+        var later = List<Say>()
+        loop {
+            var events = List<Event>()
+            net.poll(wait, mut events)
+            var orders = later.copy()
+            later.clear()
+            var stop = false
+            while let order = me.inbox.next() {
+                match order {
+                    Say.Stop => stop = true,
+                    Say.Rest(on) => rests = on,
+                    _ => {},
+                }
+                orders.push(order)
+            }
+            if rests and not stop {
+                later = orders.copy()
+                orders.clear()
+            }
+            var took: usize = 0
+            for order in orders {
+                match order {
+                    Say.Take { socket: _, peer: _, origin: _, bytes: _ } => took += 1,
+                    Say.Expect { token: _, peer: _, origin: _ } => took += 1,
+                    _ => {},
+                }
+            }
+            if stop or bugs > MOST_PANICS {
+                server.stop()
+                for order in orders {
+                    if let Say.Take { socket: socket, peer: _, origin: _, bytes: _ } = order { close_socket(socket) }
+                }
+                if me.port != 0 { _ = net.stop_listening(me.port) }
+                net.flush()
+                if stop { return }
+                // Nothing more is served, and whoever still comes is closed, not left waiting.
+                for e in events {
+                    if let Event.Accepted(c) = e { net.abort(c) }
+                }
+                me.port = 0
+                wait = 2000
+                me.taken.send(Taken { took: took, there: 0 })
+                said = 0
+                continue
+            }
+            let now = unsafe { Instant.now() }.nanos_since(start)
+            match isolate_owned(Round { server: server, events: events, orders: orders, now: now }, round) {
+                ok(after) => {
+                    server = after
+                    for h in server.handed { me.packs.send(h.copy()) }
+                    server.handed.clear()
+                    if server.panics > seen {
+                        bugs += server.panics - seen
+                        seen = server.panics
+                        me.told.send(if bugs > MOST_PANICS { Told.GaveUp } else { Told.Panicked })
+                    }
+                },
+                err(_) => {
+                    for c in open { net.abort(c) }
+                    for s in sockets { close_socket(s) }
+                    bugs += 1
+                    seen = 0
+                    me.told.send(if bugs > MOST_PANICS { Told.GaveUp } else { Told.Panicked })
+                    server = me.server()
+                    server.table = table.copy()
+                },
+            }
+            if took > 0 or server.len() != said {
+                said = server.len()
+                me.taken.send(Taken { took: took, there: said })
+            }
+            table = server.table.copy()
+            server.open(mut open, mut sockets)
+            wait = server.wait_ms()
+        }
+    }
+}

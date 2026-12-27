@@ -38,7 +38,7 @@ A reivindicação funciona como em [Provedores](providers.md): exige a capacidad
 
 ## Quando roda {#when-it-runs}
 
-Provedores nativos precisam ser compilados a partir do código-fonte pelo servidor, com `compile-source-plugins=true` e o ID em `trusted-source-plugins`, não em `trusted-plugins`. Uma biblioteca nativa pré-compilada não consegue gerar terreno. Um provedor WASM não precisa de nenhuma das duas configurações. A gravação guarda o terreno aplicado; a reprodução lê esses resultados sem chamar o provedor.
+Bibliotecas nativas podem gerar terreno, tanto as que você compila quanto as que o servidor compila. Uma pré-compilada precisa do mesmo que qualquer outra: com `require-trusted-plugins=true`, o ID dela em `trusted-plugins`. Para o servidor compilar a partir do código-fonte, use `compile-source-plugins=true` e coloque o ID em `trusted-source-plugins`. Um provedor WASM não precisa de nenhuma dessas configurações. No Calcite 1.0 e 1.1, uma biblioteca nativa pré-compilada não consegue gerar terreno. A gravação guarda o terreno aplicado; a reprodução lê esses resultados sem chamar o provedor.
 
 Sem o recurso, `provider_claim` falha com `unsupported` e o plugin não carrega. `@override` faz sua reivindicação enquanto o plugin carrega, com ou sem o recurso, então um provedor que deve ser opcional precisa de um registro próprio. Uma forma é colocar o provedor em um plugin à parte. Outra mantém um só plugin: implemente `Part` à mão, faça seu `part_target` chamar o `part_target` do provedor gerado só quando `has_feature(FEATURE_WORLDGEN)` for verdadeiro e encaminhe `part_call` para ele.
 
@@ -86,7 +86,7 @@ A entrada é o ID da operação, X, Y e Z da origem, o Y mais baixo do mundo e a
 
 As chamadas são `worldgen_random_next`, `worldgen_height`, `worldgen_blocks_read` e `worldgen_blocks_write`. Elas só funcionam nestas chamadas: em um estágio de chunk falham com `wrong_phase`, assim como as chamadas dos estágios de chunk aqui. Os números aleatórios são os que o vanilla daria à característica, então o que é colocado depois dela depende de quantos ela tira. Tire os mesmos para a mesma entrada. Vários chunks colocam características ao mesmo tempo, cada um na sua própria thread, então não guarde estado entre chamadas.
 
-Uma biblioteca nativa pré-compilada em `trusted-plugins` pode adicionar tipos de característica, embora não possa gerar terreno: ela tem o recurso `feature_types`, mas não `worldgen`. O servidor a chama de várias threads ao mesmo tempo, então o código dela precisa estar pronto para isso. Se o plugin for desativado, o próximo plugin com o tipo coloca as características dele, e sem nenhum elas não colocam nada.
+Uma biblioteca nativa pré-compilada também pode adicionar tipos de característica. O servidor a chama de várias threads ao mesmo tempo, então o código dela precisa estar pronto para isso. Se o plugin for desativado, o próximo plugin com o tipo coloca as características dele, e sem nenhum elas não colocam nada.
 
 Uma reprodução de uma gravação chama o plugin de novo.
 
