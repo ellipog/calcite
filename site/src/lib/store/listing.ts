@@ -248,19 +248,38 @@ export function eventOf(v: unknown): StoreEvent | null {
 	};
 }
 
+const KANA = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
+
+/** Whether a default text needs no translation for a reader of `locale`, as far as its script tells:
+ *  it's in Chinese or Japanese, or for an English reader in neither. */
+export function writtenIn(locale: Locale, given: string): boolean {
+	const script = KANA.test(given) ? 'ja' : /\p{Script=Han}/u.test(given) ? 'zh' : 'en';
+	return locale === script;
+}
+
+/** A field for a reader of `locale`: its translation, else the default when that's in their
+ *  language, else the publisher's English one, else the default. */
+export function localized(l: ApiListing, field: 'name' | 'summary', locale: Locale): string;
+export function localized(l: ApiListing, field: 'description', locale: Locale): string | null;
+export function localized(l: ApiListing, field: 'name' | 'summary' | 'description', locale: Locale): string | null {
+	const own = l.translations?.[locale]?.[field];
+	if (own) return own;
+	const given = field === 'description' ? l.description : l.entry[field];
+	return given && writtenIn(locale, given) ? given : (l.translations?.en?.[field] ?? given);
+}
+
 const linkOf = (v: unknown) => httpsUrl(text(v)) ?? undefined;
 
 /** What a project's page shows from its newest release. */
 export function listingOf(l: ApiListing, locale: Locale = 'en'): Listing {
 	const e = l.entry;
-	const translation = l.translations?.[locale];
-	const description = translation?.description ?? l.description;
+	const description = localized(l, 'description', locale);
 	const links = isObject(e.links) ? e.links : {};
 	const tags = Array.isArray(e.tags) ? e.tags.filter((t): t is string => typeof t === 'string') : [];
 	return {
 		id: l.id,
 		directory: {
-			summary: translation?.summary ?? e.summary,
+			summary: localized(l, 'summary', locale),
 			category: CATEGORIES.some((c) => c.id === e.category) ? e.category : 'other',
 			...(tags.length ? { tags } : {}),
 			...(linkOf(links.homepage) ? { homepage: linkOf(links.homepage) } : {}),

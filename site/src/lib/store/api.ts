@@ -8,6 +8,7 @@ import type { Locale } from '@/lib/i18n/config';
 import { catalogueOf, projectOf, ymd, type Project } from './catalogue';
 import { isAccount, publisherOf, sameAccount, type Publisher } from './creators';
 import { apiListingOf, eventOf, PLUGIN_ID, shelfOf, type Account, type ApiListing, type Shelf, type StoreEvent } from './listing';
+import { withSummaries } from './summaries';
 
 export const REVALIDATE = 60;
 /** Pages of listings read at most, so a service that never ends its list can't hold a render. */
@@ -85,13 +86,13 @@ export async function readShelves(get: Get | null): Promise<Shelf[]> {
 
 export async function catalogue(get = directory(), locale?: Locale): Promise<{ asOf: string; projects: Project[] }> {
 	const { asOf, listings } = await readListings(get);
-	return { asOf, projects: catalogueOf(listings, locale) };
+	return { asOf, projects: catalogueOf(listings.map(withSummaries), locale) };
 }
 
 /** The project with `id`, with every release. */
 export async function findProject(id: string, get = directory(), locale?: Locale): Promise<Project | undefined> {
 	const releases = await readReleases(get, id);
-	return releases ? projectOf(releases, locale) : undefined;
+	return releases ? projectOf(releases.map(withSummaries), locale) : undefined;
 }
 
 export const featured = (get = directory()): Promise<Shelf[]> => readShelves(get);
