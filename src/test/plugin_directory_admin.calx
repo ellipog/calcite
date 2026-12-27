@@ -5,11 +5,11 @@ module test.plugin_directory_admin
 // catalog formats 2 and 3, and the featured shelves.
 
 import plugin.directory_canonical.{parse_strict}
-import plugin.directory_featured.{Placement, SHELVES_MAX, Shelf, ShelfProblem, Tab, event_of, featured_text, shelves_of, shelves_text}
+import plugin.directory_featured.{Event, Featured, Placement, SHELVES_MAX, ShelfProblem, featured_of, featured_text, set_at_in, stored_featured}
 import plugin.directory_handover.{Owner}
 import plugin.directory_inspect.{Route}
 import plugin.directory_review.{Decision, Review}
-import plugin.directory_store.{CATALOG_FORMAT, DirectoryStore, FEEDBACK_MAX, ReviewDetails, StoreError, feedback_problem}
+import plugin.directory_store.{CATALOG_FORMAT, DirectoryStore, FEEDBACK_MAX, FeaturedSet, ReviewDetails, StoreError, feedback_problem}
 import server.i18n.{Locale}
 import std.fs.{FsError, make_dir_all, remove_dir_all, temp_dir, try_lock}
 import std.json.{Json}
@@ -300,24 +300,28 @@ const LANTERNS: str = #""lanterns""#
 const BOTH: str = #""sample","lanterns""#
 
 // One ranked shelf as JSON text, titled with TITLES.
-fn shelf(id: String, tab: str, items: str) -> String {
-    return "\{\"id\":\"{id}\",\"tab\":\"{tab}\",\"title\":{TITLES},\"items\":[{items}],\"ranked\":true\}"
+fn shelf(items: str) -> String {
+    return "\{\"title\":{TITLES},\"items\":[{items}],\"ranked\":true\}"
 }
 
-// The document an admin sends to set `shelves`.
+// The document an admin sends to set `shelves`, with no event.
 fn shelves_doc(shelves: List<String>) -> String {
     let joined = shelves.join(",")
     return "\{\"shelves\":[{joined}]\}"
 }
 
-fn read_shelves(shelves: List<String>) -> List<Shelf> {
-    let parsed = parse_strict(shelves_doc(shelves))!
-    return shelves_of(parsed)!
+fn read_text_of(text: String) -> Featured {
+    let parsed = parse_strict(text.copy())!
+    return featured_of(parsed)!
+}
+
+fn read_shelves(shelves: List<String>) -> Featured {
+    return read_text_of(shelves_doc(shelves))
 }
 
 fn problem(text: String) -> ShelfProblem {
     let parsed = parse_strict(text.copy())!
-    return match shelves_of(parsed) {
+    return match featured_of(parsed) {
         ok(_) => panic("took {text}"),
         err(p) => p,
     }
@@ -325,20 +329,21 @@ fn problem(text: String) -> ShelfProblem {
 
 // An event's members, with the one `from` given as `to`.
 fn jam(from: str, to: str) -> String {
-    let all = String(#"{"tab":"plugins","title":{"en":"Winter Plugin Jam","zh":"冬季插件大赛","ja":"冬のプラグインジャム","es":"Jam de plugins de invierno","pt":"Jam de plugins de inverno"},"starts":"2026-12-01","ends":"2026-12-14","art":"https://media.example.invalid/ice.webp","entries":["sample"],"placement":"strip"}"#)
+    let all = String(#"{"title":{"en":"Winter Plugin Jam","zh":"冬季插件大赛","ja":"冬のプラグインジャム"},"starts":"2026-12-01","ends":"2026-12-14","art":"https://media.example.invalid/ice.webp","entries":["sample"],"placement":"strip"}"#)
     return all.replace(from, to)
 }
 
 // A document of no shelves and the event `event`.
-fn event_doc(event: String) -> Json {
-    return parse_strict("\{\"shelves\":[],\"event\":{event}\}")!
+fn event_doc(event: String) -> String {
+    return "\{\"shelves\":[],\"event\":{event}\}"
 }
 
 fn event_problem(event: String) -> ShelfProblem {
-    return match event_of(event_doc(event.copy())) {
-        ok(_) => panic("took {event}"),
-        err(p) => p,
-    }
+    return problem(event_doc(event))
+}
+
+fn event_in(event: String) -> Event {
+    return read_text_of(event_doc(event)).event ?? panic("no event")
 }
 
 // The problem with a document of the single shelf `one`.
@@ -346,91 +351,120 @@ fn alone(one: String) -> ShelfProblem {
     return problem(shelves_doc([one.copy()].to_list()))
 }
 
-// Featured shelves are checked member by member, and the store takes only plugin IDs listed on
-// each shelf's tab.
+// When the store set it, or a panic for why it didn't.
+fn set_when(answer: FeaturedSet) -> i64 {
+    return match answer {
+        FeaturedSet.Set(at) => at,
+        FeaturedSet.Refused(p) => panic("refused: {p.describe(Locale.En)}"),
+    }
+}
+
+fn why_not(answer: FeaturedSet) -> ShelfProblem {
+    return match answer {
+        FeaturedSet.Set(at) => panic("set at {at}"),
+        FeaturedSet.Refused(p) => p.copy(),
+    }
+}
+
+// Featured shelves are checked member by member, and the store takes only plugin IDs that are
+// listed, plugins and Mod Ports together.
 fn featured() {
-    let both = read_shelves([shelf("picks", "plugins", SAMPLE), shelf("port-picks", "ports", LANTERNS)].to_list())
-    check(both.len() == 2 and both[0].id == "picks" and both[0].tab == Tab.Plugins and both[1].tab == Tab.Ports, "two shelves")
-    check(both[0].titles.len() == 5 and both[0].titles[1] == "编辑精选" and both[0].items == [String("sample")].to_list() and both[0].ranked, "a shelf's members")
-    let kept = parse_strict(shelves_text(both.copy()))!
-    check(shelves_of(kept)! == both, "canonical text reads back the same")
-    check(read_shelves(List<String>()).is_empty(), "no shelves")
+    let both = read_shelves([shelf(BOTH), shelf(LANTERNS)].to_list())
+    check(both.shelves.len() == 2 and both.event == none, "two shelves")
+    check(both.shelves[0].titles.len() == 5 and both.shelves[0].titles[1] == (String("zh"), String("编辑精选")) and both.shelves[0].items == [String("sample"), String("lanterns")].to_list() and both.shelves[0].ranked, "a shelf's members")
+    check(stored_featured(featured_text(both.copy()))! == both, "canonical text reads back the same")
+    check(read_shelves(List<String>()).shelves.is_empty(), "no shelves")
 
     check(problem(String("[]")) == ShelfProblem.Shape, "not an object")
     check(problem(String(#"{"shelves":[],"more":1}"#)) == ShelfProblem.Shape, "a member besides shelves")
     check(problem(String(#"{"shelves":{}}"#)) == ShelfProblem.Shape, "shelves isn't a list")
-    let title_less = String(#"{"id":"picks","tab":"plugins","title":{"en":"Picks"},"items":["sample"],"ranked":false}"#)
-    check(alone(title_less) == ShelfProblem.Field(1, String("title.zh")), "a title missing a language")
-    check(alone(shelf("Picks", "plugins", SAMPLE)) == ShelfProblem.Field(1, String("id")), "an ID with a capital")
-    check(alone(shelf("1picks", "plugins", SAMPLE)) == ShelfProblem.Field(1, String("id")), "an ID from a digit")
-    check(alone(shelf("picks", "mods", SAMPLE)) == ShelfProblem.Field(1, String("tab")), "a tab the store doesn't have")
-    check(alone(shelf("picks", "plugins", "")) == ShelfProblem.Field(1, String("items")), "no items")
-    check(alone(shelf("picks", "plugins", #""sample","sample""#)) == ShelfProblem.Field(1, String("items")), "an item twice")
-    check(alone(shelf("picks", "plugins", #""Not an ID""#)) == ShelfProblem.Field(1, String("items")), "an item that isn't a plugin ID")
-    let same = shelves_doc([shelf("picks", "plugins", SAMPLE), shelf("picks", "ports", LANTERNS)].to_list())
-    check(problem(same) == ShelfProblem.SameId(2), "two shelves with one ID")
-    let base = shelf("picks", "plugins", SAMPLE)
+
+    // One title is enough, as text or in English, and a translation is one more.
+    let plain = read_shelves([String(#"{"title":"Picks","items":["sample"]}"#)].to_list())
+    check(plain.shelves[0].titles == [(String("en"), String("Picks"))].to_list() and not plain.shelves[0].ranked, "a title and a list of IDs")
+    check(read_shelves([String(#"{"title":{"en":"Picks"},"items":["sample"],"ranked":false}"#)].to_list()) == plain, "and the same title in English")
+    check(alone(String(#"{"title":{"ja":"おすすめ"},"items":["sample"]}"#)) == ShelfProblem.Field(1, String("title.en")), "a translation of no title")
+    check(alone(String(#"{"items":["sample"]}"#)) == ShelfProblem.Field(1, String("title")), "no title")
+    check(alone(String(#"{"title":7,"items":["sample"]}"#)) == ShelfProblem.Field(1, String("title")), "a title that's a number")
+    check(alone(shelf("")) == ShelfProblem.Field(1, String("items")), "no items")
+    check(alone(shelf(#""sample","sample""#)) == ShelfProblem.Twice(1, String("sample")), "an item twice")
+    check(alone(shelf(#""Not an ID""#)) == ShelfProblem.Unlisted(1, String("Not an ID")), "an item that can't be a plugin's ID")
+    let base = shelf(SAMPLE)
     let localized = base.replace(#""pt":"#, #""nb":"Våre favoritter","pt":"#)
     let norwegian = read_shelves([localized.copy()].to_list())
-    check(norwegian[0].titles[5] == "Våre favoritter", "the Norwegian title")
-    check(shelves_of(parse_strict(shelves_text(norwegian.copy()))!)! == norwegian, "the Norwegian title survives a round trip")
+    check(norwegian.shelves[0].titles[5] == (String("nb"), String("Våre favoritter")), "the Norwegian title")
+    check(stored_featured(featured_text(norwegian.copy()))! == norwegian, "the Norwegian title survives a round trip")
     check(alone(localized.replace("Våre favoritter", " ")) == ShelfProblem.Field(1, String("title.nb")), "a blank Norwegian title")
     check(alone(base.replace("\"ranked\":true", "\"ranked\":true,\"colour\":\"red\"")) == ShelfProblem.Field(1, String("colour")), "a member no shelf has")
+    check(alone(base.replace("\"ranked\":true", "\"ranked\":true,\"tab\":\"plugins\"")) == ShelfProblem.Field(1, String("tab")), "a tab, which a shelf no longer has")
     check(alone(base.replace("\"ranked\":true", "\"ranked\":\"yes\"")) == ShelfProblem.Field(1, String("ranked")), "ranked isn't a bool")
-    check(alone(base.replace(#""pt":"#, #""xx":"Unknown","pt":"#)) == ShelfProblem.Field(1, String("title.xx")), "a language the site doesn't have")
-    let polish = base.replace(#""pt":"#, #""pl":"Polecane","pt":"#)
-    let picks = read_shelves([polish.copy()].to_list())
-    check(picks[0].titles[8] == "Polecane" and shelves_of(parse_strict(shelves_text(picks.copy()))!)! == picks, "a Polish title survives gaps in the older catalog")
-    check(alone(polish.replace("Polecane", " ")) == ShelfProblem.Field(1, String("title.pl")), "a blank Polish title")
-    let german = base.replace(#""pt":"#, #""de":"Auswahl","pt":"#)
-    let sparse = read_shelves([german.copy()].to_list())
-    check(sparse[0].titles[7] == "Auswahl", "a German title without Norwegian or Swedish")
-    let saved = shelves_text(sparse.copy())
-    check(not saved.contains(#""nb":"#) and not saved.contains(#""sv":"#) and shelves_of(parse_strict(saved)!)! == sparse, "only supplied titles survive a round trip")
-    check(alone(german.replace("Auswahl", " ")) == ShelfProblem.Field(1, String("title.de")), "a blank German title")
+    check(alone(base.replace("\"pt\":", "\"xx\":\"Auswahl\",\"pt\":")) == ShelfProblem.Field(1, String("title.xx")), "a language the site doesn't have")
+    let german_text = base.replace(#""pt":"#, #""de":"Auswahl","pt":"#)
+    let german = read_shelves([german_text.copy()].to_list())
+    check(german.shelves[0].titles.len() == 6 and german.shelves[0].titles[5] == (String("de"), String("Auswahl")) and stored_featured(featured_text(german.copy()))! == german, "a German title without Norwegian or Swedish")
+    let polish_text = base.replace(#""pt":"#, #""pl":"Polecane","pt":"#)
+    let polish = read_shelves([polish_text.copy()].to_list())
+    check(polish.shelves[0].titles[5] == (String("pl"), String("Polecane")) and stored_featured(featured_text(polish.copy()))! == polish, "a Polish title without the languages before it")
+    check(alone(polish_text.replace("Polecane", " ")) == ShelfProblem.Field(1, String("title.pl")), "a blank Polish title")
+    check(alone(german_text.replace("Auswahl", " ")) == ShelfProblem.Field(1, String("title.de")), "a blank German title")
     check(alone(base.replace("\"Staff picks\"", "\"  \"")) == ShelfProblem.Field(1, String("title.en")), "a blank title")
-    let longest = read_shelves([german.replace("Auswahl", "ä".repeat(80))].to_list())
-    check(longest[0].titles[7] == "ä".repeat(80), "a German title uses characters, not bytes")
-    check(alone(german.replace("Auswahl", "ä".repeat(81))) == ShelfProblem.Field(1, String("title.de")), "a German title over 80 characters")
+    let longest = read_shelves([german_text.replace("Auswahl", "ä".repeat(80))].to_list())
+    check(longest.shelves[0].titles[5].1 == "ä".repeat(80), "a German title uses characters, not bytes")
+    check(alone(german_text.replace("Auswahl", "ä".repeat(81))) == ShelfProblem.Field(1, String("title.de")), "a German title over 80 characters")
     let xs = "x".repeat(81)
     check(alone(base.replace("\"Staff picks\"", "\"{xs}\"")) == ShelfProblem.Field(1, String("title.en")), "a title over 80 characters")
     var many = List<String>()
-    for i in 0..(SHELVES_MAX + 1) {
-        many.push(shelf("s{i}", "plugins", SAMPLE))
+    for _ in 0..(SHELVES_MAX + 1) {
+        many.push(shelf(SAMPLE))
     }
     check(problem(shelves_doc(many)) == ShelfProblem.Shape, "too many shelves")
     says(ShelfProblem.Field(2, String("title.ja")).describe(Locale.Ja), "title.ja", "a field problem in Japanese")
     says(ShelfProblem.Shape.describe(Locale.Es), "12 estantes", "the shape problem in Spanish")
+    says(ShelfProblem.Twice(1, String("sample")).describe(Locale.Nb), "`sample`", "an ID twice in Norwegian")
+    check(ShelfProblem.Twice(2, String("sample")).place() == "shelves.1" and ShelfProblem.EventTwice(String("sample")).place() == "event" and ShelfProblem.Shape.place().is_empty(), "where a problem is")
 
     // An event beside the shelves is checked member by member too.
-    let translated = event_of(event_doc(jam(#""pt":"#, #""de":"Winterfest","pt":"#)))! ?? panic("no German event")
-    check(translated.titles[7] == "Winterfest" and event_of(parse_strict(featured_text(both.copy(), some(translated.copy())))!)! == some(translated), "a German event title survives a round trip")
-    let winter = event_of(event_doc(jam("", "")))! ?? panic("no event")
-    check(winter.tab == Tab.Plugins and winter.titles[2] == "冬のプラグインジャム" and winter.starts == "2026-12-01" and winter.ends == "2026-12-14", "an event's tab, title and days")
+    let winter = event_in(jam("", ""))
+    check(winter.titles[2] == (String("ja"), String("冬のプラグインジャム")) and winter.starts == "2026-12-01" and winter.ends == "2026-12-14", "an event's title and days")
     check(winter.art == some(String("https://media.example.invalid/ice.webp")) and winter.entries == [String("sample")].to_list() and winter.placement == Placement.Strip, "its art, entries and placement")
-    check(shelves_of(event_doc(jam("", "")))!.is_empty(), "the shelves beside an event")
-    check(event_of(parse_strict(String(#"{"shelves":[]}"#))!)! == none and event_of(event_doc(String("null")))! == none, "no event, or null")
+    check(read_text_of(event_doc(String("null"))).event == none, "a null event is none")
     check(problem(String(#"{"shelves":[],"event":null,"more":1}"#)) == ShelfProblem.Shape, "a member besides shelves and event")
-    let kept_event = parse_strict(featured_text(both.copy(), some(winter.copy())))!
-    check(event_of(kept_event.copy())! == some(winter.copy()) and shelves_of(kept_event)! == both, "canonical text with an event reads back the same")
-    check(featured_text(both.copy(), none) == shelves_text(both.copy()), "no event member without one")
-    let artless = event_of(event_doc(jam("\"https://media.example.invalid/ice.webp\"", "null")))! ?? panic("no event")
-    check(artless.art == none and event_of(event_doc(jam("\"strip\"", "\"feature\"")))!.map(|e| e.placement) == some(Placement.Feature), "no art, and the feature placement")
+    let with_event = Featured { shelves: both.shelves.copy(), event: some(winter.copy()) }
+    check(stored_featured(featured_text(with_event.copy()))! == with_event, "canonical text with an event reads back the same")
+    check(not featured_text(both.copy()).contains("event"), "no event member without one")
+    let least = event_in(String(#"{"title":"Jam","starts":"2026-12-01","ends":"2026-12-01","entries":["sample"]}"#))
+    check(least.art == none and least.placement == Placement.Feature and least.titles == [(String("en"), String("Jam"))].to_list(), "what an event may leave out")
+    check(event_in(jam("\"https://media.example.invalid/ice.webp\"", "null")).art == none, "no art")
     check(event_problem(String("[]")) == ShelfProblem.EventField(String()), "an event that isn't an object")
     check(event_problem(jam("\"placement\"", "\"colour\":\"red\",\"placement\"")) == ShelfProblem.EventField(String("colour")), "a member no event has")
-    check(event_problem(jam("\"tab\":\"plugins\"", "\"tab\":\"mods\"")) == ShelfProblem.EventField(String("tab")), "a tab the store doesn't have")
-    check(event_problem(jam("\"zh\":\"冬季插件大赛\",", "")) == ShelfProblem.EventField(String("title.zh")), "a title missing a language")
+    check(event_problem(jam("\"en\":\"Winter Plugin Jam\",", "")) == ShelfProblem.EventField(String("title.en")), "translations of no title")
     check(event_problem(jam("2026-12-01", "2026-13-01")) == ShelfProblem.EventField(String("starts")), "a month past 12")
     check(event_problem(jam("2026-12-14", "2026-12-1")) == ShelfProblem.EventField(String("ends")), "a short day")
     check(event_problem(jam("2026-12-14", "2027-02-29")) == ShelfProblem.EventField(String("ends")), "a February 29 outside a leap year")
     check(event_problem(jam("2026-12-01", "2026-02-31")) == ShelfProblem.EventField(String("starts")), "a day past its month's end")
-    check(event_of(event_doc(jam("2026-12-14", "2028-02-29")))!.map(|e| e.ends.copy()) == some(String("2028-02-29")), "February 29 in a leap year")
+    check(event_in(jam("2026-12-14", "2028-02-29")).ends == "2028-02-29", "February 29 in a leap year")
     check(event_problem(jam("2026-12-14", "2026-11-30")) == ShelfProblem.EventField(String("ends")), "an end before the start")
     check(event_problem(jam("\"https://media", "\"http://media")) == ShelfProblem.EventField(String("art")), "art over http")
     check(event_problem(jam("\"sample\"", "")) == ShelfProblem.EventField(String("entries")), "no entries")
-    check(event_problem(jam("\"sample\"", "\"sample\",\"sample\"")) == ShelfProblem.EventField(String("entries")), "an entry twice")
+    check(event_problem(jam("\"sample\"", "\"sample\",\"sample\"")) == ShelfProblem.EventTwice(String("sample")), "an entry twice")
     check(event_problem(jam("\"strip\"", "\"banner\"")) == ShelfProblem.EventField(String("placement")), "a placement the store doesn't have")
     says(ShelfProblem.EventField(String("ends")).describe(Locale.Ja), "`ends`", "an event problem in Japanese")
+
+    // Text from before CAL-3406, with IDs and tabs, reads as the same shelves and event without.
+    let old_shelf = shelf(BOTH).replace("\{\"title\"", "\{\"id\":\"picks\",\"tab\":\"plugins\",\"title\"")
+    let old_event = jam("\{\"title\"", "\{\"tab\":\"plugins\",\"title\"")
+    let old = "\{\"event\":{old_event},\"shelves\":[{old_shelf},{shelf(LANTERNS)}]\}"
+    check(stored_featured(old)! == with_event, "text in the old shape")
+    check(stored_featured(String(#"{"shelves":[]}"#))! == Featured {}, "and with nothing in it")
+    for bad in ["", "[]", "\{\"shelves\":[7]\}"] {
+        match stored_featured(String(bad)) {
+            ok(_) => panic("read {bad}"),
+            err(why) => check(not why.is_empty(), "why {bad} can't be read"),
+        }
+    }
+
+    // What it was read with, or none.
+    check(set_at_in(parse_strict(String(#"{"set_at":7}"#))!) == some(7) and set_at_in(parse_strict(String(#"{"set_at":null}"#))!) == none and set_at_in(parse_strict(String("\{\}"))!) == none, "when it was read")
 
     let dir = temp_dir()!
     let keys = "{dir}/keys"
@@ -444,31 +478,45 @@ fn featured() {
         check(store.decide(r.copy(), Decision.ManuallyApproved, false, admin(), NOW)! and store.publish(r.sha256.copy(), signer, NOW)!, "publish {r.id}")
     }
     check(store.published_count(String("sample"))! == 1 and store.published_count(String("missing"))! == 0, "published releases per ID")
-    check(store.featured()! == none, "no shelves before an admin sets them")
-    check(store.set_featured(both.copy(), none, admin(), NOW + 1)! == none, "set the shelves")
-    check(store.featured()! == some(shelves_text(both.copy())), "the shelves as set")
 
-    let swapped = read_shelves([shelf("picks", "plugins", BOTH)].to_list())
-    check(store.set_featured(swapped, none, admin(), NOW + 2)! == some(ShelfProblem.Unlisted(1, String("lanterns"))), "a port on the plugins tab")
-    let missing = read_shelves([shelf("picks", "plugins", SAMPLE), shelf("more", "plugins", #""missing""#)].to_list())
-    let refused = store.set_featured(missing, none, admin(), NOW + 2)! ?? panic("took an ID that isn't listed")
+    // Found by name, ID or creator, with whoever it's by.
+    let (all, all_more) = store.find_listed(String(), 10, NOW)!
+    check(all.len() == 2 and not all_more, "an empty search finds every one")
+    let (first, first_more) = store.find_listed(String(), 1, NOW)!
+    check(first.len() == 1 and first_more, "no more than asked for")
+    let (ports, _) = store.find_listed(String(" LANT "), 10, NOW)!
+    check(ports.len() == 1 and ports[0].0.id == "lanterns", "part of an ID, in capitals")
+    let (none_found, _) = store.find_listed(String("lanterns elsewhere"), 10, NOW)!
+    check(none_found.is_empty(), "every word has to match")
+
+    check(store.featured()! == none, "no shelves before an admin sets them")
+    check(why_not(store.set_featured(both.copy(), some(NOW), admin(), NOW + 1)!) == ShelfProblem.Changed, "a time before anything was set")
+    check(set_when(store.set_featured(both.copy(), none, admin(), NOW + 1)!) == NOW + 1, "set the shelves")
+    check(store.featured()! == some((featured_text(both.copy()), NOW + 1)), "the shelves as set")
+
+    let missing = read_shelves([shelf(SAMPLE), shelf(#""sample","missing""#)].to_list())
+    let refused = why_not(store.set_featured(missing, some(NOW + 1), admin(), NOW + 2)!)
     check(refused == ShelfProblem.Unlisted(2, String("missing")), "an ID that isn't listed")
     says(refused.describe(Locale.Pt), "`missing`", "the unlisted problem in Portuguese")
-    check(store.featured()! == some(shelves_text(both.copy())), "a refusal changes nothing")
-    match store.set_featured(both.copy(), none, account("01"), NOW + 3) {
+    check(store.featured()! == some((featured_text(both.copy()), NOW + 1)), "a refusal changes nothing")
+    match store.set_featured(both.copy(), some(NOW + 1), account("01"), NOW + 3) {
         err(StoreError.InvalidRecord) => {},
         _ => panic("set by an account that isn't one"),
     }
 
-    check(store.set_featured(both.copy(), some(winter.copy()), admin(), NOW + 4)! == none, "set the shelves and the event")
-    check(store.featured()! == some(featured_text(both.copy(), some(winter.copy()))), "the event as set")
-    let on_ports = event_of(event_doc(jam("\"sample\"", "\"lanterns\"")))!
-    check(store.set_featured(both.copy(), on_ports, admin(), NOW + 5)! == some(ShelfProblem.EventUnlisted(String("lanterns"))), "a port in a plugins event")
-    let unlisted = event_of(event_doc(jam("\"sample\"", "\"sample\",\"missing\"")))!
-    let gone = store.set_featured(both.copy(), unlisted, admin(), NOW + 5)! ?? panic("took an entry that isn't listed")
+    // An old copy can't undo a newer change, even one from the same second.
+    check(set_when(store.set_featured(with_event.copy(), some(NOW + 1), admin(), NOW + 1)!) == NOW + 2, "set again in the same second")
+    let never: i64? = none
+    for old_copy in [never, some(NOW + 1)] {
+        check(why_not(store.set_featured(both.copy(), old_copy, admin(), NOW + 9)!) == ShelfProblem.Changed, "set from an old copy")
+    }
+    check(store.featured()! == some((featured_text(with_event.copy()), NOW + 2)), "the event as set")
+    let unlisted = read_text_of(event_doc(jam("\"sample\"", "\"sample\",\"missing\"")))
+    let gone = why_not(store.set_featured(unlisted, some(NOW + 2), admin(), NOW + 5)!)
     check(gone == ShelfProblem.EventUnlisted(String("missing")), "an entry that isn't listed")
     says(gone.describe(Locale.Es), "`missing`", "the unlisted entry in Spanish")
-    check(store.featured()! == some(featured_text(both.copy(), some(winter.copy()))), "and nothing changed")
+    check(store.featured()! == some((featured_text(with_event.copy()), NOW + 2)), "and nothing changed")
+    check(set_when(store.set_featured(read_text_of(event_doc(jam("\"sample\"", BOTH))), some(NOW + 2), admin(), NOW + 5)!) == NOW + 5, "a plugin and a port in one event")
     store.close()!
     remove_dir_all(dir)!
 }

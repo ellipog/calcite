@@ -310,9 +310,9 @@ Pobieraj strony za pomocą `read_changes`. Zapisz każdą stronę, zanim odczyta
 
 Każdy świat ma własny dziennik z własną numeracją. Serwer nie zapisuje go na dysku. Nowy dziennik powstaje przy każdym uruchomieniu serwera, w tym przy restarcie na gorąco, po ponownym wczytaniu świata oraz gdy wtyczka zaczyna obserwować świat, którego w danej chwili nie obserwuje żadna inna wtyczka. Jeśli podasz `next` z poprzedniego dziennika, otrzymasz stronę od najstarszej zachowanej zmiany z polem `missed` ustawionym na `MISSED_UNKNOWN`, nawet jeśli wtyczka zdążyła wszystko odczytać. Przeładowanie wtyczki nie rozpoczyna nowego dziennika. W `on_unload` nie można odczytać dziennika, a podczas obsługi `"server_stopping"` mogą to zrobić tylko wtyczki z uprawnieniem `whole_world`. Jeśli zależy ci na zachowaniu wszystkich zmian, podczas obsługi `"tick_end"` czytaj do końca dziennika i przy każdej stronie zapisz, czy pole `waiting` miało wartość 0. Po restarcie dowiesz się dzięki temu, czy wtyczka nadążała z odczytem. Serwer nie zachowuje dla żadnej wtyczki zmian, które zaszły po jej ostatnim odczycie, gdy gracze opuszczali grę, a serwer kończył pracę.
 
-Obiekt `Edit` gromadzi bloki, a metoda `queue` rozkłada ich ustawianie na kolejne ticki i wczytuje potrzebne chunki. Każdy blok ustawiaj tylko raz, ponieważ serwer wykonuje części dużej edycji równolegle. Funkcja `read_edit` zwraca postęp operacji, a po jej zakończeniu również wiersze potrzebne do jej cofnięcia. Funkcja `queue_rows` stosuje te wiersze, pomijając bloki, które od tego czasu się zmieniły. Zatrzymanie serwera przerywa edycję bez możliwości jej wznowienia. Obszary chronione przez inną wtyczkę mogą zablokować zmianę niektórych bloków. Serwer liczy je jako konflikty. Dzięki `set_line` i `fill` każdy rząd bloków biegnący na wschód może zajmować tyle miejsca co pojedynczy blok. Funkcja `set_biome` ustawia biomy, a `add_entity` i `remove_entity` dodają i usuwają byty. Wszystkie te zmiany można cofnąć.
+Obiekt `Edit` gromadzi bloki, a metoda `queue` rozkłada ich ustawianie na kolejne ticki i wczytuje potrzebne chunki. Każdy blok ustawiaj tylko raz, ponieważ serwer wykonuje części dużej edycji równolegle. Funkcja `read_edit` zwraca postęp operacji, a po jej zakończeniu również wiersze potrzebne do jej cofnięcia. Funkcja `queue_rows` stosuje te wiersze, pomijając bloki, które od tego czasu się zmieniły. Jeśli edycja ustawiła niektóre bloki dwukrotnie, a wiersze do jej cofnięcia zajmują więcej niż jedną stronę, dodawaj każdą stronę do kolejki dopiero po zakończeniu edycji z poprzedniej. W przeciwnym razie część tych bloków pozostanie bez zmian. Zatrzymanie serwera przerywa edycję bez możliwości jej wznowienia. Blok chroniony przez obszar innej wtyczki liczy się jako konflikt. Od wersji 1.31 API pole `refused` podaje liczbę takich konfliktów tylko przy `stream: true`, a w pozostałych przypadkach ma wartość zero. Dzięki `set_line` i `fill` każdy rząd bloków biegnący na wschód może zajmować tyle miejsca co pojedynczy blok. Funkcja `set_biome` ustawia biomy, a `add_entity` i `remove_entity` dodają i usuwają byty. Wszystkie te zmiany można cofnąć. Jeśli edycja z możliwością cofnięcia nie może zapisać danych NBT bytu blokowego, pozostawia blok na miejscu i dolicza błąd do `failed`. Tylko przy `stream: true` pomija też blok lub byt i dolicza błąd, gdy wiersz cofania wraz z 64-bajtowym nagłówkiem strony przekroczyłby 1 MiB. Wiersze cofania nie obejmują tego, co zniszczy się obok edytowanych bloków, np. pochodni na usuniętej ścianie lub drugiej połowy drzwi. Aby takie elementy pozostały bez zmian, przekaż `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE`.
 
-Funkcja `copy_area` kopiuje prostopadłościenny obszar o wielkości do 268 435 456 bloków, niezależnie od odległości. Kopiuje również dane bytów blokowych, a na żądanie także biomy i byty. Po zakończeniu operacji odczytaj wiersze za pomocą `read_edit`, a następnie wklej każdą stronę za pomocą `paste` z dowolnym przesunięciem. Jeśli chcesz najpierw obrócić lub przefiltrować dane, przejdź po wierszach za pomocą `rows_in`. Podczas edycji lub kopiowania w danym świecie obrazy i ramki na przedmioty nie odpadają nawet wtedy, gdy brakuje ściany, więc możesz je wkleić przed ścianą. Kopie, edycje i wiersze służące do cofania zmian jednej wtyczki mogą łącznie zajmować w danym świecie do 64 MiB. Gdy zabraknie miejsca, bieżąca operacja zatrzymuje się ze stanem `EDIT_STOPPED`. Sprawdzenie ochrony zajmuje znacznie mniej niż mikrosekundę niezależnie od liczby obszarów. Obserwowanie świata nieznacznie zwiększa koszt każdej zmiany bloku. W świecie, którego nie obserwuje żadna wtyczka, serwer niczego nie rejestruje.
+Funkcja `copy_area` kopiuje prostopadłościenny obszar o wielkości do 268 435 456 bloków, niezależnie od odległości. Kopiuje również dane bytów blokowych, a na żądanie także biomy i byty. Po zakończeniu operacji odczytaj wiersze za pomocą `read_edit`, a następnie wklej każdą stronę za pomocą `paste` z dowolnym przesunięciem. Jeśli chcesz najpierw obrócić lub przefiltrować dane, przejdź po wierszach za pomocą `rows_in`. Podczas edycji lub kopiowania w danym świecie obrazy i ramki na przedmioty nie odpadają nawet wtedy, gdy brakuje ściany, więc możesz je wkleić przed ścianą. Kopie, edycje i wiersze służące do cofania zmian jednej wtyczki mogą łącznie zajmować w danym świecie do 64 MiB. Gdy zabraknie miejsca, bieżąca operacja zatrzymuje się ze stanem `EDIT_STOPPED`. Przy `stream: true` kopiowanie zatrzymuje się przed wierszem, który wraz z 64-bajtowym nagłówkiem strony przekroczyłby 1 MiB. Sprawdzenie ochrony zajmuje znacznie mniej niż mikrosekundę niezależnie od liczby obszarów. Obserwowanie świata nieznacznie zwiększa koszt każdej zmiany bloku. W świecie, którego nie obserwuje żadna wtyczka, serwer niczego nie rejestruje.
 
 Aby przywrócić obszar do stanu z chwili wygenerowania, otwórz tymczasowy świat za pomocą `world_like`. Funkcja ta ustawia pole `like` w opisanych wyżej ustawieniach. Skopiuj z tymczasowego świata ten sam obszar za pomocą `copy_area`. Wklej wiersze do właściwego świata bez przesunięcia, po czym usuń tymczasowy świat za pomocą `world_delete`. Ta operacja wymaga uprawnienia `dynamic_worlds`.
 
@@ -373,6 +373,222 @@ fn list(ctx: RegionCtx) ! AbiError {
     }
 }
 ```
+
+### Przywracanie przedmiotów do pojemnika {#put-items-back-into-a-container}
+
+Metoda `Edit.set_slot`, dostępna od wersji 1.33 API, ustawia jeden slot pojemnika niezależnie od odległości i nie zmienia pozostałych. W `expect` podaj to, co powinno się wtedy znajdować w slocie, lub `none`, jeśli zawartość nie ma znaczenia. Slot, którego ktoś w międzyczasie użył, pozostaje bez zmian i liczy się jako konflikt. Metoda `undo_slot` robi to na podstawie zmiany odczytanej przez `read_changes`. Przywraca poprzednią zawartość slotu, tekst tabliczki lub płytę w szafie grającej, jeśli nadal znajduje się tam to, co je zastąpiło.
+
+- Stos podaj jako dane NBT bez slotu, w takiej postaci jak w zarejestrowanej zmianie. Puste dane oznaczają brak przedmiotu.
+- Sloty mają numery bytu blokowego, więc każda połowa podwójnej skrzyni ma sloty od 0 do 26.
+- Serwer odczytuje i zapisuje całą zawartość pojemnika, nawet gdy zmieniasz jeden slot. Dlatego każdy wiersz liczy się do `rate` jako jeden blok za każdy slot i jeden za każde 8 bajtów danych pojemnika. Tak samo liczy się skopiowanie lub ustawienie całego bloku z danymi albo bytu. Skrzynia pełna wypełnionych shulkerowych skrzyń może liczyć się jako ponad 10 000 bloków.
+- Sam blok pozostaje bez zmian. Wyjątkiem są rzeźbiona biblioteczka, szafa grająca i pulpit, których stan pokazuje, czy coś się w nich znajduje.
+- Jeśli łupy w pojemniku nie zostały jeszcze wylosowane, wszystkie jego sloty są konfliktami. Przedmiot, którego serwer nie może odczytać, slot nieistniejący w pojemniku i tabela łupów liczą się do `failed`, a dotychczasowa zawartość pozostaje. Skrzynię, której łupy już wylosowano, można więc ponownie opróżnić, ale nie można cofnąć losowania.
+- Otwarte menu pokazuje nowy stos w tym samym ticku. Gracz, który wcześniej zabrał stos, zachowuje go, a edycja napotyka wtedy konflikt, więc nic się nie powiela.
+- Wiersze potrzebne do cofnięcia takiej edycji odczytujesz i dodajesz do kolejki tak jak przy każdej innej.
+
+Polecenie `/guard_chests` włącza rejestrowanie, a `/give_back` cofa późniejsze przeniesienia. Slot, który zmienił się kilka razy, jest ustawiany tylko raz, ponieważ części dużej edycji działają równolegle.
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{CHANGE_DATA, CHANGE_SLOT, Change, Edit, read_changes, watch_changes}
+
+@plugin(id: "give_back", name: "Give back", version: "0.1.0")
+pub struct GiveBack {
+    use_it: UseIt
+    guard_chests: GuardChests
+    give_back: GiveBackCommand
+}
+
+@permission("give_back.use", default: Access.Op, level: 2)
+pub struct UseIt {}
+
+@command("guard_chests", requires: "give_back.use")
+pub fn guard_chests(ctx: GlobalCtx) -> Text ! Text {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")))
+    return Text.plain("Logging.")
+}
+
+@command("give_back", requires: "give_back.use")
+pub fn give_back_command(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    // What each slot held before the first of its changes and after the last.
+    var slots = LinkedMap<String, Change>()
+    var from = 0i64
+    loop {
+        // Reading on lets the server forget the page before.
+        let page = try read_changes(ctx, world, from: from)
+        if page.changes.is_empty() { break }
+        for change in page.changes {
+            // Not what this command put back earlier, or it would take that out again.
+            if page.causes[change.cause].plugin == "give_back" { continue }
+            if change.kind != CHANGE_SLOT and change.kind != CHANGE_DATA { continue }
+            let key = "{change.pos.x} {change.pos.y} {change.pos.z} {change.slot}"
+            var whole = change.copy()
+            if let first = slots.find(key) { whole.before = first.before.copy() }
+            slots.insert(key, whole)
+        }
+        from = page.next
+    }
+    var edit = Edit.new()
+    for (_, change) in slots { _ = try edit.undo_slot(change) }
+    if edit.len() > 0 { _ = try edit.queue(ctx, world) }
+    return Text.plain("Putting back {edit.len()} changes.")
+}
+```
+
+Wtyczka prosi o uprawnienia `action_audit`, `commands`, `permissions` i `world_write`.
+
+### Zastępowanie i mieszanie bloków na dużym obszarze {#replace-and-mix-blocks-in-a-large-area}
+
+Metoda `Edit.fill_box`, dostępna od wersji 1.32 API, tworzy jeden wiersz edycji niezależnie od wielkości obszaru. Wtyczka wykonuje więc tyle samo pracy przy dziesięciu blokach co przy dziesięciu milionach. Metoda `states` wskazuje bloki, które można zastąpić, a `mix` bloki, które mają się tam znaleźć. Serwer wybiera jeden z nich osobno dla każdego miejsca.
+
+- Metoda `states` przyjmuje zakresy identyfikatorów stanów. Funkcja `states_of` zwraca zakres dla danego bloku niezależnie od jego ustawienia. Z `except: true` zestaw obejmuje wszystkie stany oprócz podanych.
+- Bloki spoza zestawu pozostają bez zmian i nie są konfliktami, ale liczą się do `rate`. Limit wynosi 65 536 bloków na tick łącznie dla wszystkich edycji w świecie. Obszar 100 × 100 × 100 bloków zajmuje więc co najmniej 16 ticków.
+- Metoda `mix` przyjmuje stany wraz z ich wagami. Ta sama mieszanka i to samo ziarno dają w danym miejscu zawsze ten sam blok, więc obszar możesz wypełniać po części lub ponownie.
+- Wyniki `states` i `mix` działają tylko w obiekcie `Edit`, na którym wywołano te metody, dla bloków, rzędów i obszarów dodanych później. Jedna edycja może zawierać najwyżej 64 zestawy i 64 mieszanki.
+- Jeden wiersz może obejmować najwyżej 268 435 456 bloków. Większy obszar metoda `fill_box` dzieli na części.
+- Dane do cofnięcia mieszanki zajmują około 24 bajtów na blok, więc przy ponad 2,8 miliona bloków osiągną limit 64 MiB. Dodaj wtedy edycję do kolejki z `stream: true` i odczytuj wiersze w trakcie jej działania, jak pokazano poniżej, albo użyj `undo: false`.
+
+Polecenie `/weather_walls` zamienia kamień na danym obszarze w mieszankę, która wygląda na starą, i pozostawia resztę bez zmian.
+
+```calx
+import calcite.{BlockPos, GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{Edit, states_of}
+
+@plugin(id: "weathering", name: "Weathering", version: "0.1.0")
+pub struct Weathering {
+    use_it: UseWeathering
+    weather: WeatherWalls
+}
+
+@permission("weathering.use", default: Access.Op, level: 2)
+pub struct UseWeathering {}
+
+@command("weather_walls", requires: "weathering.use")
+pub fn weather_walls(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let whole = try ctx.block_state_resolve(String("minecraft:stone_bricks"))
+    let cracked = try ctx.block_state_resolve(String("minecraft:cracked_stone_bricks"))
+    let mossy = try ctx.block_state_resolve(String("minecraft:mossy_stone_bricks"))
+    var edit = Edit.new()
+    let stone = try edit.states([try states_of(ctx, String("minecraft:stone")), try states_of(ctx, String("minecraft:stone_bricks"))])
+    let old = try edit.mix([(whole, 6), (cracked, 3), (mossy, 1)], seed: 42)
+    edit.fill_box(BlockPos { x: 0, y: 60, z: 0 }, BlockPos { x: 199, y: 99, z: 199 }, old, expect: some(stone))
+    _ = try edit.queue(ctx, world, rate: 16384)
+    return Text.plain("Weathering {edit.len()} blocks.")
+}
+```
+
+Wtyczka prosi o uprawnienia `commands`, `permissions` i `world_write`.
+
+### Cofanie edycji po awarii {#keep-an-edits-undo-through-a-crash}
+
+Jeśli odczytujesz wiersze dopiero po zakończeniu edycji, a serwer wcześniej się zatrzyma lub ulegnie awarii, wiersze przepadną, a zmienione już bloki pozostaną. Od wersji 1.31 API możesz dodać edycję do kolejki z `stream: true`. Funkcja `read_edit` zwraca wtedy wiersze już w trakcie edycji. Odczytuj je w każdym ticku i w tym samym wywołaniu zapisuj każdą stronę za pomocą `save_rows`. Bloki zmieniają się przed uruchomieniem `@every` i `tick_start`, a dziennik ratunkowy zapisuje bloki i rekordy z danego ticka razem. Dlatego po nagłym przerwaniu pracy serwera odzyskasz albo jedno i drugie, albo żadne z nich. Zwykłe zatrzymanie serwera również zapisuje oba rodzaje danych.
+
+- Wiersze przekazywane na bieżąco mają kolejność, w jakiej zmieniały się bloki. Cofanie zacznij od ostatniej strony. Odwróć każdą stronę za pomocą `last_first` i dodaj ją do kolejki dopiero po zakończeniu poprzedniej edycji.
+- Odczyt od pozycji `next` informuje serwer, że masz już wcześniejsze wiersze, więc serwer je usuwa. Zwalnia to zajmowaną przez nie część limitu 64 MiB, dzięki czemu dane do cofnięcia edycji mogą mieć dowolny rozmiar. Wiersze, z którymi edycja trafiła do kolejki, liczą się do limitu, dopóki nie zostaną wykonane. Odczyt od pozycji wcześniejszej niż pierwszy zachowany wiersz nie zwraca żadnych wierszy, a `next` wskazuje wtedy pierwszy z zachowanych.
+- Wiersze, których wtyczka nie zapisała, przepadają przy zatrzymaniu lub awarii serwera. To samo dotyczy wierszy z ostatniego ticka, jeśli wywołanie wtyczki w tym ticku się nie powiodło, zostało pominięte lub zostało przerwane, bo [skończył się jego czas](capabilities-and-budgets.md). Jeśli nikt nie odczytuje wierszy, edycja zatrzymuje się po osiągnięciu 64 MiB jak każda inna. Zatrzymuje się też po wyłączeniu wtyczki.
+- Odczyt i zapis strony zużywają czas wtyczki, czyli 10 ms na tick, chyba że właściciel serwera przyzna jej więcej. Wtyczka, która przekroczy ten czas pięć razy w ciągu minuty, zostaje wyłączona, a jej edycje z `stream: true` zatrzymują się w miejscu, do którego dotarły. Każdy blok różniący się od sąsiednich zajmuje osobny wiersz, więc przy takiej edycji ustaw `rate` na najwyżej 8 192.
+- Edycja z `stream: true` czeka, gdy serwer jest wstrzymany z powodu braku graczy, ponieważ nie działa wtedy żadna wtyczka.
+- Kolejność obu zapisów gwarantuje dziennik ratunkowy, który jest domyślnie włączony. Przy `rescue-journal=false` po awarii mogą pozostać zmienione bloki bez odpowiadających im wierszy.
+- Wszystkie rekordy świata znajdują się w jednym pliku, który serwer zapisuje od nowa po każdej zmianie. Jeśli wiersze zajmują więcej niż kilka MiB, zapisuj każdą stronę także do [pliku](async-io.md), po jednej naraz. Funkcję `forget_rows` wywołuj dopiero wtedy, gdy `@io` potwierdzi zapis, nigdy wcześniej.
+
+Numer edycji jest ważny tylko do zatrzymania serwera. Przechowuj go w rekordzie `@session`, a dane potrzebne do cofnięcia edycji w rekordach zapisywanych na dysku.
+
+Polecenie `/pave` układa podłogę i zachowuje to, co było w jej miejscu, a `/unpave` przywraca poprzedni stan, również po awarii w trakcie `/pave`.
+
+```calx
+import calcite.{AbiError, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, every, permission, plugin, save, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Edit, forget_rows, last_first, queue_rows, read_edit, save_rows, saved_rows}
+
+@plugin(id: "paver", name: "Paver", version: "0.1.0")
+pub struct Paver {
+    use_paver: UsePaver
+    kept: Kept
+    work: Work
+    pave: Pave
+    unpave: Unpave
+    go_on: GoOn
+}
+
+@permission("paver.use", default: Access.Op, level: 2)
+pub struct UsePaver {}
+
+// How many pages undo the floor.
+@save(per: Owner.Global)
+pub struct Kept {
+    pub pages: i32 = 0
+}
+
+// The edit that's running, and the next of its rows to keep.
+@session(per: Owner.Global)
+pub struct Work {
+    pub edit: i64 = 0
+    pub next: i64 = 0
+    pub undoing: bool = false
+}
+
+@command("pave", requires: "paver.use")
+pub fn pave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).undoing or (try Work.of(ctx)).edit != 0 or (try Kept.of(ctx)).pages > 0 { fail Text.plain("Use /unpave first.") }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let stone = try ctx.block_state_resolve(String("minecraft:smooth_stone"))
+    var floor = Edit.new()
+    floor.fill(BlockPos { x: 0, y: 80, z: 0 }, BlockPos { x: 255, y: 80, z: 255 }, stone)
+    let numbers = try floor.queue(ctx, world, rate: 2048, stream: true)
+    try (Work { edit: numbers[0] }).put(ctx)
+    return Text.plain("Paving.")
+}
+
+@command("unpave", requires: "paver.use")
+pub fn unpave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).edit != 0 { fail Text.plain("Wait until it's done.") }
+    try (Work { undoing: true }).put(ctx)
+    return Text.plain("Putting it back.")
+}
+
+@every(ticks: 1)
+pub fn go_on(ctx: GlobalCtx) ! AbiError {
+    var work = try Work.of(ctx)
+    var kept = try Kept.of(ctx)
+    if work.edit == 0 and not work.undoing { return }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    if work.undoing {
+        if work.edit != 0 and (try read_edit(ctx, world, work.edit)).phase < EDIT_DONE { return }
+        if work.edit != 0 {
+            kept.pages -= 1
+            try forget_rows(ctx, world, "floor {kept.pages}")
+            try kept.put(ctx)
+        }
+        work.edit = 0
+        if kept.pages == 0 {
+            work.undoing = false
+        } else {
+            let rows = try saved_rows(ctx, world, "floor {kept.pages - 1}")
+            work.edit = try queue_rows(ctx, world, try last_first(rows))
+        }
+    } else {
+        let page = try read_edit(ctx, world, work.edit, work.next, 65536)
+        if not page.undo.is_empty() {
+            try save_rows(ctx, world, "floor {kept.pages}", page.undo)
+            kept.pages += 1
+            try kept.put(ctx)
+            work.next = page.next
+        } else if page.phase >= EDIT_DONE {
+            work.edit = 0
+        }
+    }
+    try work.put(ctx)
+}
+```
+
+Wtyczka prosi o uprawnienia `commands`, `permissions`, `persistence` i `world_write`.
 
 ## Chunki {#chunks}
 

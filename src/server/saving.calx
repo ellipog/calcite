@@ -62,7 +62,7 @@ import storage.held.{Contents, Room}
 import storage.section_delta.{SectionState, read_section_state}
 import storage.region.{Compression}
 import storage.regions.{encode_tag}
-import storage.rescue.{Journal, JournalSetup, LiveJournal, ProviderMutation, Record, SAVER, dimension_of as storage_dimension, end_past, forget_ended, is_chunk_key, keep_past, mark_all_past, mark_past, marked_at, mark_stores_past, remove_journals, remove_plugin_file, shared_provider_record, shared_record_problem, shared_section_record, spatial_key}
+import storage.rescue.{Journal, JournalSetup, LiveJournal, ProviderMutation, Record, SAVER, dimension_of as storage_dimension, end_past, forget_ended, is_chunk_key, journal_files, keep_past, mark_all_past, mark_past, marked_at, mark_stores_past, remove_journals, remove_plugin_file, shared_provider_record, shared_record_problem, shared_section_record, spatial_key}
 import storage.saved.{SavedFiles}
 import storage.store.{Checkpointed, Given, JournalRevision, JournalWrite, MUTATE_BATCH_BYTES, MUTATE_BATCH_MAX, NO_ROOM, Prepared, ProviderCheckpoint, RecordKind, checkpoint_contents, kinds}
 import storage.world_gen.{world_gen_id}
@@ -354,6 +354,9 @@ const RETRY_MOST_NANOS: u64 = 30000000000
 
 // How many bytes of records may wait for the journal before chunks are left out of it.
 const OWED_MOST: u64 = 268435456
+
+// How many bytes of what `carry` took along go in the journal at once, but for one record that has more.
+const CARRIED_BYTES: usize = 8388608
 
 // How many bytes may wait for the journal, here and in the levels' threads, before the world is saved past
 // it, and how many may wait in all before the longest held are let go of (CAL-2984).
@@ -660,6 +663,11 @@ struct Saver {
     owed: Owed = Owed {}
     // The IDs of the journals that are marked as older than the world, by a stop or as `past` says.
     passed: List<String> = []
+    // What a storage provider refused, or hadn't flushed, of a journal that a stop removed, each record's
+    // saves together: they go in the next file ahead of all else. And the keys of those that couldn't be read:
+    // what's saved of them builds on what no journal has, so it stays out of that too (CAL-3287).
+    carried: List<List<Record>> = []
+    not_carried: Set<String> = Set<String>()
     // Whether the stores' own journals were left alone by a stop with no mark for them, `mark_stores_past`.
     stores_unmarked: bool = false
     // How many journals were opened, and the number of the one the world is saved past, till another is
@@ -1086,31 +1094,139 @@ impl Saver {
     // it (CAL-2891).
     fn pass_journal(mut self, lines: mut List<Entry>) {
         if not self.owed.journal { return }
-        if let j = self.journal.take() {
-            var journal = j
-            if not journal.is_renewed() {
-                match mark_past(self.world, journal.id(), self.past_latest) {
-                    ok => {
-                        self.passed.push(journal.id())
-                        // Its second may not have come yet, with the clock set back since the mark before it.
-                        if self.past_latest != none {
-                            self.past_from = marked_at(self.world, journal.id())
-                            self.past_latest = self.past_from ?? self.past_latest
-                            self.tell_past_from()
-                        }
-                    },
-                    err(why) => {
-                        lines.push(Entry.error(log_rescue_not_marked(self.locale, self.rescue.copy(), why)))
-                        journal.clean()
-                        // The stores haven't closed yet, so what a provider refuses is in their own (CAL-3265).
-                        remove_journals(self.rescue.copy(), self.locale, mut lines, true)
-                        // That may have made the room it takes. If not, it's tried again at the end.
-                        self.stores_unmarked = not mark_stores_past(self.world, self.rescue)
-                    },
+        var tried = false
+        loop {
+            if let j = self.journal.take() {
+                var journal = j
+                if not journal.is_renewed() {
+                    match mark_past(self.world, journal.id(), self.past_latest) {
+                        ok => {
+                            self.passed.push(journal.id())
+                            // Its second may not have come yet, with the clock set back since the mark before it.
+                            if self.past_latest != none {
+                                self.past_from = marked_at(self.world, journal.id())
+                                self.past_latest = self.past_from ?? self.past_latest
+                                self.tell_past_from()
+                            }
+                        },
+                        err(why) => {
+                            if not tried { lines.push(Entry.error(log_rescue_not_marked(self.locale, self.rescue.copy(), why))) }
+                            self.remove_unmarked(mut journal, mut lines)
+                        },
+                    }
+                    journal.renew()
                 }
-                journal.renew()
+                self.journal = some(journal)
             }
-            self.journal = some(journal)
+            if tried or self.carried.is_empty() { return }
+            // Without the files before it the disk may take it. Where it takes only some, that file knows less
+            // than the world will have, so it's marked too, or removed as well.
+            _ = self.flush(0, 0, 0, 0, [], Deque<(Ask, bool, usize?)>(), now: true)
+            if not self.owed.journal { return }
+            tried = true
+        }
+    }
+
+    // Removes `journal`, which couldn't be marked as older than the world, and takes along what it alone has of
+    // the providers' records.
+    fn remove_unmarked(mut self, journal: mut Journal, lines: mut List<Entry>) {
+        var keys = Set<String>()
+        var folders = List<String>()
+        for dimension in self.provider_names() {
+            let provider = mut self.providers.find(dimension) else continue
+            if not provider.shared_journal { continue }
+            // All of those of one that can't say which.
+            let kept = kept_by(mut provider, mut self.notes)
+            if let its = kept {
+                for (kind, pos) in its { keys.insert(record_key(dimension, kind, pos)) }
+            } else {
+                folders.extend(folders_of(dimension))
+                for key in journal.keys_in(folders_of(dimension)) { keys.insert(key.copy()) }
+            }
+        }
+        for c in self.unheard { keys.insert(c.key.copy()) }
+        for its in self.carried { keys.remove(its[0].key) }
+        var read: List<List<Record>>? = none
+        if let ok(records) = journal.provider_records(keys, folders) { read = some(records) }
+        let before = journal_files(self.rescue.copy(), String(SAVER)).len()
+        journal.clean()
+        // The stores haven't closed yet, so what a provider refuses is in their own (CAL-3265).
+        remove_journals(self.rescue.copy(), self.locale, mut lines, true)
+        // That may have made the room it takes. If not, it's tried again at the end.
+        self.stores_unmarked = not mark_stores_past(self.world, self.rescue)
+        let left = if let ok(files) = journal.left_behind() { files.len() } else { before }
+        // Where none of it could be removed, a start still finds them there, and what comes after goes on from it.
+        if left > 0 and left >= before { return }
+        journal.forget_before()
+        var missing = keys
+        if let records = read {
+            // With some of its files still there, a start would find the older saves after the newer ones.
+            if left == 0 {
+                for its in records { missing.remove(its[0].key) }
+                self.carried.extend(records)
+            }
+        }
+        for key in missing { self.not_carried.insert(key.copy()) }
+    }
+
+    // Lets go of those saves whose provider has them by now, so what's saved of them next builds on what it has.
+    fn forget_carried(mut self) {
+        if self.carried.is_empty() and self.not_carried.is_empty() { return }
+        var keys = self.unheard.map(|c| c.key.copy())
+        var folders = List<String>()
+        for dimension in self.provider_names() {
+            let provider = mut self.providers.find(dimension) else continue
+            let kept = kept_by(mut provider, mut self.notes)
+            if let its = kept { keys.extend(its.map(|one| record_key(dimension, one.0, one.1))) } else { folders.extend(folders_of(dimension)) }
+        }
+        var waits = Set<String>()
+        for key in keys { waits.insert(key.copy()) }
+        self.carried.retain(|its| waits.contains(its[0].key) or folders.contains(storage_dimension(its[0].key)))
+        var left = Set<String>()
+        for key in self.not_carried {
+            if waits.contains(key) or folders.contains(storage_dimension(key)) { left.insert(key.copy()) }
+        }
+        self.not_carried = left
+    }
+
+    // Puts what `carry` took along in `journal`, a few records at a time: whether it has it all. All the
+    // saves of a record go in one batch, as a start wouldn't know a provider's newer one after some of them.
+    fn add_carried(mut self, journal: mut Journal, lines: mut List<Entry>) -> bool {
+        while not self.carried.is_empty() {
+            var batch = List<Record>()
+            var size: usize = 0
+            var to: usize = 0
+            while to < self.carried.len() and (to == 0 or size < CARRIED_BYTES) {
+                for r in self.carried[self.carried.len() - 1 - to] {
+                    size += r.payload.len()
+                    batch.push(r.copy())
+                }
+                to += 1
+            }
+            var orders = List<JournalRevision>()
+            journal.add_shared(self.last_tick, [], batch, mut lines, mut orders)
+            if not journal.took() { return false }
+            for _ in 0..to { _ = self.carried.pop() }
+        }
+        return true
+    }
+
+    // Says how many of those saves a stop loses, where the provider doesn't have them to the last and no
+    // journal took them.
+    fn tell_not_carried(mut self, lines: mut List<Entry>) {
+        self.forget_carried()
+        var gone = List<String>()
+        for key in self.not_carried { gone.push(key.copy()) }
+        for its in self.carried { gone.push(its[0].key.copy()) }
+        for dimension in self.provider_names() {
+            let provider = mut self.providers.find(dimension) else continue
+            let count = provider.waiting()
+            if count.held == 0 and not count.unflushed and not provider.stuck() { continue }
+            let its = folders_of(dimension)
+            var lost = gone.filter(|key| its.contains(storage_dimension(key))).len()
+            // One that can't say which has these at most.
+            if count.held > 0 { lost = lost.min(count.held) }
+            if lost > 0 { lines.push(provider.lost(lost)) }
         }
     }
 
@@ -1651,6 +1767,7 @@ impl Saver {
                         self.pass_journal(mut lines)
                         self.write_owed(mut lines)
                     }
+                    self.tell_not_carried(mut lines)
                     if self.stores_unmarked { self.stores_unmarked = not mark_stores_past(self.world, self.rescue) }
                     if let (level, ids) = last {
                         if not self.any_waits(ids) {
@@ -1858,17 +1975,21 @@ impl Saver {
             var records = List<Record>()
             var checkpoints = List<Checkpoint>()
             var orders = List<JournalRevision>()
+            self.forget_carried()
             self.stage_aside(force)
             if not self.provider_staged.is_empty() { checkpoints = self.prepare_providers(force, mut records) }
             var older = self.owed.take_older(batch)
             own_from = older.len()
             older.extend(batch)
             batch = older
-            if not batch.is_empty() or not records.is_empty() or owed_before {
+            if not batch.is_empty() or not records.is_empty() or owed_before or not self.carried.is_empty() {
                 if let j = self.journal.take() {
                     var journal = j
-                    journal.add_shared(if tick > 0 { tick } else { self.last_tick }, batch, records, mut journal_lines, mut orders)
-                    has_it = journal.took()
+                    has_it = self.add_carried(mut journal, mut journal_lines)
+                    if has_it {
+                        journal.add_shared(if tick > 0 { tick } else { self.last_tick }, batch, records, mut journal_lines, mut orders)
+                        has_it = journal.took()
+                    }
                     self.journal = some(journal)
                     if has_it and self.marks_left {
                         self.marks_left = false
@@ -2450,7 +2571,17 @@ impl Saver {
             let provider = mut self.providers.find(staged.dimension) else continue
             let order = JournalRevision { tick: staged.tick ?? self.last_tick, saver: true, prefix: String(SAVER), file: 0, batch: 0, index: 0 }
             let room = if force { Room.Any } else if staged.handed { Room.Half } else { Room.All }
-            match provider.prepare(staged.kind, staged.pos, staged.contents.copy(), order, room, mut self.notes) {
+            let prepared = if self.not_carried.contains(key) {
+                match provider.put_aside(staged.kind, staged.pos, staged.contents.copy(), room, mut self.notes) {
+                    Checkpointed.Saved => Prepared.Aside,
+                    Checkpointed.Dropped => Prepared.Dropped,
+                    Checkpointed.Unheard(why) => Prepared.Unheard(why.copy()),
+                    Checkpointed.Failed(why) => Prepared.Failed(why.copy()),
+                }
+            } else {
+                provider.prepare(staged.kind, staged.pos, staged.contents.copy(), order, room, mut self.notes)
+            }
+            match prepared {
                 Prepared.Write(given) => {
                     match shared_checkpoint_record(key.copy(), given) {
                         ok(record) => {
@@ -2735,6 +2866,12 @@ fn refused_of(refused: List<(String, RecordKind, ChunkPos)>, dimension: String, 
         if k == kind and d == dimension { out.push(pos) }
     }
     return out
+}
+
+// The records whose saves the journal must keep for `provider`: none where it can't say which.
+fn kept_by(provider: mut ProviderCheckpoint, lines: mut List<Entry>) -> List<(RecordKind, ChunkPos)>? {
+    if provider.waiting().ended or provider.stuck() { return none }
+    return provider.kept(mut lines)
 }
 
 // The folders of the records of `dimension`, as `storage_dimension` gives them: a record's kind comes after

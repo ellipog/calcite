@@ -122,7 +122,7 @@ pub fn delay(ctx: GlobalCtx, player: u64, home: own String) -> i32? ! AbiError {
 }
 ```
 
-En annan plugin prenumererar med `@on` och händelsens plugin och namn, och beror på den pluginen så att den laddas först. Laddningen misslyckas om händelsen inte finns; med `optional: true` utelämnas hanteraren i stället.
+En annan plugin prenumererar med `@on` och händelsens plugin och namn, och beror på den pluginen så att den laddas först. Laddningen misslyckas om händelsen inte finns; med `optional: true` utelämnas hanteraren i stället. Detsamma gäller en inbyggd händelse som en äldre server inte har.
 
 ```calx
 import calcite.{AbiError, GlobalCtx}
@@ -155,7 +155,7 @@ Attributen gör de här anropen; en plugin utan SDK:n gör dem själv.
 
 | Anrop | Returnerar | Misslyckas med |
 | --- | --- | --- |
-| `event_subscribe` | Prenumererar på en händelse med en prioritet, vid laddningen. `@on` anropar det. | `missing_capability` för en händelse som [kräver en behörighet](#events-that-need-another-capability) som pluginen inte har, `conflict` för en andra prenumeration med samma prioritet, `denied` för pluginens egen händelse, `not_found` för en pluginhändelse som ingen har definierat, `unsupported` för en inbyggd händelse som den här servern inte har, `bad_argument` för en prioritet bortom `Observe`, `wrong_phase` efter laddningen. |
+| `event_subscribe` | Prenumererar på en händelse med en prioritet, vid laddningen. `@on` anropar det. | `missing_capability` för en händelse som [kräver en behörighet](#events-that-need-another-capability) som pluginen inte har, `conflict` för en andra prenumeration med samma prioritet, `denied` för pluginens egen händelse, `not_found` för en pluginhändelse som ingen har definierat, `bad_argument` för en inbyggd händelse som den här servern inte har eller en prioritet bortom `Observe`, `wrong_phase` efter laddningen. |
 | `event_cancel` | Avbryter eller häver avbrottet av den aktuella händelsen. | `denied` i en `Observe`-hanterare, för en händelse som inte kan avbrytas, eller för att ta tillbaka ett veto mot en `"player_break_check"` eller `"block_break_check"`, `wrong_phase` utanför en händelsehanterare. |
 | `event_cancelled` | Om den aktuella händelsen hittills är avbruten. | `wrong_phase` utanför en händelsehanterare. |
 | `event_flags` | Vad hanteraren kan göra med den aktuella händelsen, som `EVENT_FLAG_`-bitar: om den kan avbryta den eller ändra ett fält, och om den hittills är avbruten. | `wrong_phase` utanför en händelsehanterare. |

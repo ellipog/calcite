@@ -7,8 +7,10 @@ module directory.admin_mcp
 
 import directory.mcp.{failure, success, tool_error}
 import plugin.directory_canonical.{parse_strict}
-import plugin.directory_mcp.{field}
+import plugin.directory_featured.{SHELF_ITEMS_MAX, SHELVES_MAX}
 import plugin.directory_handover.{Owner}
+import plugin.directory_mcp.{field}
+import plugin.directory_members.{github_login_ok}
 import plugin.manifest.{id_problem}
 import std.http.server.{Response}
 import std.json.{Json, parse}
@@ -40,6 +42,13 @@ pub fn tools() -> Json {
     let reason = #""reason":{"type":"string","minLength":1,"maxLength":1000}"#
     let project = #""project":{"type":"string","minLength":1,"maxLength":64}"#
     let account = #""account":{"type":"string","pattern":"^[1-9][0-9]{0,19}$","description":"GitHub numeric account ID"}"#
+    let who = #"#{account},"login":{"type":"string","minLength":1,"maxLength":39,"description":"GitHub login, in place of account"}"#
+    let title = #""title":{"description":"One title, or an object with one per language, where en is required and the others are optional","type":["string","object"]}"#
+    let ids = #"{"type":"array","minItems":1,"maxItems":#{SHELF_ITEMS_MAX},"uniqueItems":true,"items":{"type":"string"},"description":"Plugin IDs in order, as find_plugins gives them"}"#
+    let shelf = #"{"type":"object","additionalProperties":false,"properties":{#{title},"items":#{ids},"ranked":{"type":"boolean","description":"Whether the shelf numbers its plugins. false when left out"}},"required":["title","items"]}"#
+    let day = #"{"type":"string","description":"A UTC day as YYYY-MM-DD"}"#
+    let event = #"{"type":["object","null"],"additionalProperties":false,"properties":{#{title},"starts":#{day},"ends":#{day},"entries":#{ids},"art":{"type":["string","null"],"description":"The https address of an image"},"placement":{"enum":["feature","strip"],"description":"feature shows it large in place of the shelves, strip as a line above them. feature when left out"}},"required":["title","starts","ends","entries"]}"#
+    let featured = #""shelves":{"type":"array","maxItems":#{SHELVES_MAX},"items":#{shelf}},"event":#{event},"set_at":{"type":["integer","null"],"description":"The set_at get_featured gave"}"#
     let staged = #""staged_at":{"type":"integer","minimum":0}"#
     let definitions = [
         schema("list_pending", "List releases waiting for review, oldest first. Pass the last sha256 as after for the next page.", String(page)),
@@ -54,8 +63,11 @@ pub fn tools() -> Json {
         schema("reject_media", "Reject a pending image or trailer.", "{project},{digest},{reason}", #"["project","sha256","reason"]"#),
         schema("take_down_media", "Take an image or trailer down from every listing.", "{digest},{reason}", #"["sha256","reason"]"#),
         schema("list_verified", "List verified publishers, whose uploads are approved and published without review.", String()),
-        schema("verify_creator", "Verify a publisher by GitHub account ID.", String(account), #"["account"]"#),
-        schema("unverify_creator", "End a publisher's verification.", String(account), #"["account"]"#),
+        schema("verify_creator", "Verify a publisher, so their uploads are approved and published without review, until unverify_creator. Pass account, or login for the account that last signed in to the store with it: a login can be renamed and taken by somebody else, so check the account and login in the answer.", who.copy()),
+        schema("unverify_creator", "End a publisher's verification, so their next uploads wait for review. Pass account, or login as for verify_creator.", who.copy()),
+        schema("find_plugins", "Find published plugins and mod ports by name, creator or plugin ID. Every word of query has to match. Each one comes with its publisher's account_id, login and whether they're verified. An empty query gives the most downloaded.", #""query":{"type":"string","maxLength":200}"#, #"["query"]"#),
+        schema("get_featured", "Read the shelves and the event the store shows, and set_at, which set_featured takes.", String()),
+        schema("set_featured", "Set the shelves and the event the store shows. This replaces everything, so read get_featured first, change what it gave and pass it all back with its set_at. It's refused with changed when somebody set it since: read it again. A refusal says which plugin ID is wrong and why. A shelf takes plugins and mod ports together. Leave event out for none.", featured, #"["shelves","set_at"]"#),
     ]
     return parse("[{definitions.join(",")}]")!
 }
@@ -192,12 +204,30 @@ pub fn call(name: String, args: Json) -> Call? {
             return some(post(name.copy(), admin_path("media/{digest}"), body_of(members)))
         },
         "verify_creator" | "unverify_creator" => {
-            if not only(args.copy(), ["account"]) { return none }
-            let who = Owner { provider: String("github"), account: field(args.copy(), "account") }
-            if who.problem() != none { return none }
+            // One or the other, since they may be two accounts.
+            if not only(args.copy(), ["account", "login"]) or (args.get(String("account")) == none) == (args.get(String("login")) == none) { return none }
+            var who = field(args.copy(), "account")
+            if who.is_empty() {
+                let login = field(args.copy(), "login")
+                if not github_login_ok(login.copy()) { return none }
+                who = "@{login}"
+            } else if (Owner { provider: String("github"), account: who.copy() }).problem() != none {
+                return none
+            }
             let method = String(if name == "verify_creator" { "PUT" } else { "DELETE" })
-            return some(Call { name: name.copy(), method: method, path: admin_path("verified/github/{who.account}"), query: String(), body: List<u8>() })
+            return some(Call { name: name.copy(), method: method, path: admin_path("verified/github/{who}"), query: String(), body: List<u8>() })
         },
+        "find_plugins" => {
+            if not only(args.copy(), ["query"]) or args.get(String("query")) == none { return none }
+            let query = form_encode([(String("q"), field(args.copy(), "query"))])
+            return some(Call { name: name.copy(), method: String("GET"), path: admin_path(String("plugins")), query: query, body: List<u8>() })
+        },
+        "get_featured" => {
+            if not only(args.copy(), []) { return none }
+            return some(Call { name: name.copy(), method: String("GET"), path: admin_path(String("featured")), query: String(), body: List<u8>() })
+        },
+        // The admin API says what's wrong with these, so they go to it as they are.
+        "set_featured" => return some(Call { name: name.copy(), method: String("PUT"), path: admin_path(String("featured")), query: String(), body: "{args}".to_bytes() }),
         _ => return none,
     }
 }
