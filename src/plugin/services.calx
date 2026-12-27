@@ -5,7 +5,8 @@
 ///
 /// - **Random.** A plugin's streams are seeded from the world's seed, the plugin's ID and where the
 ///   stream is, `global`, a region's ID or a chunk stage's key, so no plugin's draws move
-///   another's, or vanilla's.
+///   another's, or vanilla's. One made for Paper makes its keys and IDs of them, which nobody may work out, so
+///   its streams come from a secret of the system's, which the input log keeps (CAL-2839).
 /// - **Clock.** `server.now()` is the wall clock read once as the tick starts and recorded in the
 ///   input log (`Link.clock`), so every caller in a tick sees one time, and `--replay` sees it too.
 /// - **Tasks.** A task follows its owner, the global instance, a player, an entity or a chunk, and
@@ -19,6 +20,7 @@ module plugin.services
 
 import java.uuid.{Uuid}
 import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_OK}
+import std.hash.{hmac_sha256}
 import std.mail.{Mail, Outbox}
 import std.random.{Random}
 
@@ -35,16 +37,59 @@ pub fn mix(seed: u64, text: String) -> u64 {
     return h ^ (h >> 31)
 }
 
+// The streams of a plugin whose numbers nobody can work out: its secret, and of each stream how many blocks it has
+// had and what's left of the last. A block is the HMAC of the stream's name and the block's number.
+struct Guarded {
+    secret: List<u8>
+    streams: Map<String, (u64, List<u64>)>
+}
+
+impl Guarded {
+    fn next(mut self, place: String) -> u64 {
+        if not self.streams.contains(place) { self.streams.insert(place.copy(), (0u64, List<u64>())) }
+        let (had, left) = self.streams[place].copy()
+        var blocks = had
+        var rest = left
+        if rest.is_empty() {
+            var what = place.to_bytes()
+            what.push(0)
+            for shift in [0u64, 8, 16, 24, 32, 40, 48, 56] { what.push(u8.wrap(blocks >> shift)) }
+            let block = hmac_sha256(self.secret, what)
+            for i in 0usize..4 {
+                var v = 0u64
+                for k in 0usize..8 { v = (v << 8) | u64(block[i * 8 + k]) }
+                rest.push(v)
+            }
+            blocks += 1
+        }
+        let v = rest.pop()!
+        self.streams.insert(place.copy(), (blocks, rest))
+        return v
+    }
+}
+
 /// Every plugin's random streams.
 pub struct Randoms {
     seed: u64
     streams: Map<String, Random>
+    guarded: Map<String, Guarded> = Map()
 }
 
 impl Randoms {
     /// The streams of a world whose seed is `seed`.
     pub fn new(seed: i64) -> Randoms {
         return Randoms { seed: u64.wrap(seed), streams: Map<String, Random>() }
+    }
+
+    /// Has `plugin`'s numbers come from `secret` from now on, and not from the world's seed.
+    pub fn guard(mut self, plugin: String, secret: List<u8>) {
+        self.guarded.insert(plugin.copy(), Guarded { secret: secret.copy(), streams: Map() })
+    }
+
+    /// Starts the others again from the world's `seed`, once it's known.
+    pub fn reseed(mut self, seed: i64) {
+        self.seed = u64.wrap(seed)
+        self.streams.clear()
     }
 
     pub fn snapshot(self) -> List<(String, [u64; 4])> {
@@ -70,6 +115,8 @@ impl Randoms {
         for (key, stream) in saved.streams {
             if key.starts_with(prefix.copy()) { self.streams.insert(key.copy(), stream) }
         }
+        _ = self.guarded.remove(plugin)
+        if let had = saved.guarded.find(plugin) { self.guarded.insert(plugin.copy(), had.copy()) }
     }
 
     // Load runs before the world seed is known. As on a cold start, its draws
@@ -85,6 +132,7 @@ impl Randoms {
     /// The next value of `plugin`'s stream at `place`: `global`, `region <id>`, or a chunk stage's
     /// key.
     pub fn next(mut self, plugin: String, place: String) -> u64 {
+        if let own_ones = mut self.guarded.find(plugin) { return own_ones.next(place) }
         let key = "{plugin}\u{0}{place}"
         if not self.streams.contains(key) {
             self.streams.insert(key.copy(), Random.new(mix(self.seed, key)))
@@ -117,7 +165,37 @@ impl Randoms {
         for k in gone {
             _ = self.streams.remove(k)
         }
+        _ = self.guarded.remove(plugin)
     }
+}
+
+@test
+fn a_guarded_plugin_draws_what_nobody_can_work_out() {
+    var one = Randoms.new(2839)
+    var other = Randoms.new(2839)
+    let plain = one.next("shop", "global")
+    assert(other.next("shop", "global") == plain, "the same seed gives the same numbers")
+    one.guard("crates", [1u8; 32])
+    other.guard("crates", [2u8; 32])
+    var seen = Set<u64>()
+    for _ in 0..100 {
+        seen.insert(one.next("crates", "global"))
+        seen.insert(one.next("crates", "region 3"))
+        seen.insert(other.next("crates", "global"))
+    }
+    assert(seen.len() == 300, "a number came twice: {seen.len()}")
+    // The world's seed starts the others again, and leaves these going on.
+    one.reseed(2839)
+    assert(one.next("shop", "global") == plain and not seen.contains(one.next("crates", "global")), "after the seed is known")
+    // From the same secret the same come again, as for a replay, and a reload that fails has them go on.
+    var again = Randoms.new(5)
+    again.guard("crates", [1u8; 32])
+    assert(seen.contains(again.next("crates", "global")), "not the same from the same secret")
+    let kept = again.copy()
+    let next = again.next("crates", "global")
+    again.guard("crates", [3u8; 32])
+    again.restore_plugin("crates", kept)
+    assert(again.next("crates", "global") == next, "a failed reload changed them")
 }
 
 // --- clock ---------------------------------------------------------------------------------------
