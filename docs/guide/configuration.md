@@ -297,6 +297,7 @@ A plugin made from a Java plugin for Paper has `follows = "paper"` in its `plugi
 | What a player is told about a command that can't be read | Two messages | One message with both lines |
 | Suggestions for a command when there are none | An empty answer | No answer |
 | A player who's dead and hasn't respawned | Can chat and run commands | Can't |
+| The damage of a thrown trident with a `damage` of its own saved | 8, before enchantments | What's saved, before enchantments |
 
 Everything else stays as in the game, and so does all of it on a server without such a plugin. To keep these as in the game too, set `follow-paper=false` in `calcite.properties`. The default is `true`. A converted plugin that counts on one of them may then work differently than on Paper.
 
