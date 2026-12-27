@@ -104,7 +104,6 @@ O handle de um jogador offline que o servidor já viu antes só funciona com `pl
 
 Um teleporte dispara `"player_teleport"` com sua `cause`: um comando, uma pérola do Ender, uma fruta do coro, um portal ou um plugin.
 
-
 ## Banimentos de jogadores {#player-bans}
 
 Estas exigem `moderation` e só rodam nos comandos e callbacks agendados da instância global (`wrong_phase` em outro lugar). Elas leem e alteram os mesmos banimentos que `/ban` e `/pardon`, pelo UUID, então o jogador pode estar offline.
@@ -165,33 +164,6 @@ Estas funcionam em uma região ou na instância global, com qualquer jogador onl
 
 `session_op` é concedida quando o manifesto a pede, a menos que o operador a negue. Com `require-trusted-plugins=true`, ela precisa de um `grant` em `plugins/capabilities.toml`, mesmo para um plugin em `trusted-plugins`. Veja [capacidades](capabilities-and-budgets.md#capabilities).
 
-## O placar, as listas e as configurações {#the-scoreboard-the-lists-and-the-settings}
-
-Elas precisam de um manifesto com a API 1.31. O que mudam é mudado quando a chamada termina, e as leituras não têm isso antes. As mudanças são para a instância global, e `access_read` e `server_settings` funcionam também em uma região.
-
-| Chamada | O que faz | Erros possíveis |
-| --- | --- | --- |
-| `scoreboard_read()` | O placar do mundo como o NBT que o jogo salva: `Objectives`, `PlayerScores`, `DisplaySlots` e `Teams`. Só para um plugin com `whole_world`. | `wrong_phase` para os outros. |
-| `scoreboard_change(changes)` | Faz uma lista de mudanças em ordem, sem dizer nada no chat. Cada uma é um composto com um `op` da tabela abaixo. Precisa de `world_write`. | `bad_layout` se não for uma lista de compostos. |
-| `access_read(list)` | Os operadores, a lista de permissões, os banimentos de jogadores ou os de IP, conforme `AccessList`. Precisa de `moderation`. | `bad_argument` para outra lista. |
-| `access_change(list, entry, add)` | Adiciona uma entrada, sobre a que houver, ou a remove, e salva a lista. `uuid`, ou `ip`, diz de quem é. Ninguém é avisado nem desconectado. Precisa de `moderation`. | `bad_argument` sem um `uuid` ou `ip` válido. |
-| `server_settings()` | As configurações com que o servidor funciona agora, pelos nomes em `server.properties`. | |
-| `server_set_setting(name, value)` | Muda uma configuração e a grava em `server.properties`. Precisa de `console`. | `not_found` para uma que exige reinício. `bad_argument` para um valor que ela não pode ter. |
-
-O que não está em uma mudança fica como está, e um objetivo ou uma equipe que não existe é criado. Um composto vazio tira um `format` ou o `display_name` de uma pontuação.
-
-| `op` | Campos |
-| --- | --- |
-| `objective` | `name`, `criteria` para um novo, `display_name`, `hearts`, `auto_update`, `format` |
-| `remove_objective` | `name` |
-| `display` | `slot`, como `sidebar`, e `objective`, vazio para não mostrar nenhum |
-| `score` | `holder`, `objective`, `value`, `display_name`, `format`, e `locked` 0 para destravar um trigger |
-| `reset` | `holder`, e `objective`, vazio para todos |
-| `team` | `name`, `display_name`, `prefix`, `suffix`, `color` de 0 a 15 ou -1 para nenhuma, `friendly_fire`, `see_friendly_invisibles`, e `name_tags`, `death_messages` e `collision` como o jogo os numera, 0 para sempre e 1 para nunca |
-| `remove_team` | `name` |
-| `join` | `holder`, e o `name` da equipe |
-| `leave` | `holder` |
-
 Um prefixo e um sufixo duram até serem limpos, o jogador sair ou o plugin ser desativado, e permanecem quando o plugin é recarregado. Um hot restart também acaba com eles, e `"player_join"` não dispara depois de um. Então defina os dois quando um jogador entrar, em `"hot_restart_adopt"` e sempre que o rank dele mudar. Definir o que já está lá não envia nada.
 
 ```calx
@@ -234,6 +206,33 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
     try show(ctx, player)
 }
 ```
+
+## O placar, as listas e as configurações {#the-scoreboard-the-lists-and-the-settings}
+
+Elas precisam de um manifesto com a API 1.31. O que mudam é mudado quando a chamada termina, e as leituras não têm isso antes. As mudanças são para a instância global, e `access_read` e `server_settings` funcionam também em uma região.
+
+| Chamada | O que faz | Erros possíveis |
+| --- | --- | --- |
+| `scoreboard_read()` | O placar do mundo como o NBT que o jogo salva: `Objectives`, `PlayerScores`, `DisplaySlots` e `Teams`. Só para um plugin com `whole_world`. | `wrong_phase` para os outros. |
+| `scoreboard_change(changes)` | Faz uma lista de mudanças em ordem, sem dizer nada no chat. Cada uma é um composto com um `op` da tabela abaixo. Precisa de `world_write`. | `bad_layout` se não for uma lista de compostos. |
+| `access_read(list)` | Os operadores, a lista de permissões, os banimentos de jogadores ou os de IP, conforme `AccessList`. Precisa de `moderation`. | `bad_argument` para outra lista. |
+| `access_change(list, entry, add)` | Adiciona uma entrada, sobre a que houver, ou a remove, e salva a lista. `uuid`, ou `ip`, diz de quem é. Ninguém é avisado nem desconectado. Precisa de `moderation`. | `bad_argument` sem um `uuid` ou `ip` válido. |
+| `server_settings()` | As configurações com que o servidor funciona agora, pelos nomes em `server.properties`. | |
+| `server_set_setting(name, value)` | Muda uma configuração e a grava em `server.properties`. Precisa de `console`. | `not_found` para uma que exige reinício. `bad_argument` para um valor que ela não pode ter. |
+
+O que não está em uma mudança fica como está, e um objetivo ou uma equipe que não existe é criado. Um composto vazio tira um `format` ou o `display_name` de uma pontuação.
+
+| `op` | Campos |
+| --- | --- |
+| `objective` | `name`, `criteria` para um novo, `display_name`, `hearts`, `auto_update`, `format` |
+| `remove_objective` | `name` |
+| `display` | `slot`, como `sidebar`, e `objective`, vazio para não mostrar nenhum |
+| `score` | `holder`, `objective`, `value`, `display_name`, `format`, e `locked` 0 para destravar um trigger |
+| `reset` | `holder`, e `objective`, vazio para todos |
+| `team` | `name`, `display_name`, `prefix`, `suffix`, `color` de 0 a 15 ou -1 para nenhuma, `friendly_fire`, `see_friendly_invisibles`, e `name_tags`, `death_messages` e `collision` como o jogo os numera, 0 para sempre e 1 para nunca |
+| `remove_team` | `name` |
+| `join` | `holder`, e o `name` da equipe |
+| `leave` | `holder` |
 
 ## Títulos, alimento e livros {#titles-food-and-books}
 

@@ -104,7 +104,6 @@ Et handle for en frakoblet spiller som serveren har sett før, virker bare med `
 
 En teleportering utløser `"player_teleport"` med en `cause`: en kommando, en enderperle, en chorusfrukt, en portal eller en plugin.
 
-
 ## Banne spillere {#player-bans}
 
 Disse kallene krever `moderation` og virker bare i kommandoer og planlagte callbacks i den globale instansen (`wrong_phase` ellers). De leser og endrer de samme utestengelsene som `/ban` og `/pardon`, etter UUID, så spilleren trenger ikke å være pålogget.
@@ -165,33 +164,6 @@ Disse kallene virker i en region eller den globale instansen for alle påloggede
 
 En plugin får `session_op` når manifestet ber om det, med mindre operatøren nekter det. Med `require-trusted-plugins=true` kreves det en `grant` i `plugins/capabilities.toml`, også for en plugin i `trusted-plugins`. Se [rettigheter](capabilities-and-budgets.md#capabilities).
 
-## Poengtavlen, listene og innstillingene {#the-scoreboard-the-lists-and-the-settings}
-
-Disse krever et manifest med API 1.31. Endringene gjøres når kallet er over, og lesingen har dem ikke før det. Endringene hører til den globale instansen, og `access_read` og `server_settings` virker også i en region.
-
-| Kall | Hva det gjør | Mulige feil |
-| --- | --- | --- |
-| `scoreboard_read()` | Verdenens poengtavle som den NBT-en spillet lagrer: `Objectives`, `PlayerScores`, `DisplaySlots` og `Teams`. Bare for en plugin med `whole_world`. | `wrong_phase` for andre. |
-| `scoreboard_change(changes)` | Gjør en liste med endringer i rekkefølge, uten et ord i chatten. Hver er en samling med en `op` fra tabellen under. Krever `world_write`. | `bad_layout` for alt annet enn en liste med samlinger. |
-| `access_read(list)` | Operatørene, hvitelisten, spillerutestengelsene eller IP-utestengelsene, etter `AccessList`. Krever `moderation`. | `bad_argument` for en annen liste. |
-| `access_change(list, entry, add)` | Legger til en oppføring, over en som er der, eller tar den av, og lagrer listen. `uuid`, eller `ip`, sier hvem det gjelder. Ingen får beskjed eller kobles fra. Krever `moderation`. | `bad_argument` uten en gyldig `uuid` eller `ip`. |
-| `server_settings()` | Innstillingene serveren kjører med nå, etter navnene i `server.properties`. | |
-| `server_set_setting(name, value)` | Endrer en innstilling og skriver den til `server.properties`. Krever `console`. | `not_found` for en som krever omstart. `bad_argument` for en verdi den ikke kan ha. |
-
-Det som ikke er med i en endring, blir som det er, og et mål eller et lag som ikke finnes, opprettes. En tom samling tar bort en `format` eller en poengsums `display_name`.
-
-| `op` | Felter |
-| --- | --- |
-| `objective` | `name`, `criteria` for et nytt, `display_name`, `hearts`, `auto_update`, `format` |
-| `remove_objective` | `name` |
-| `display` | `slot`, for eksempel `sidebar`, og `objective`, tom for å ikke vise noe |
-| `score` | `holder`, `objective`, `value`, `display_name`, `format`, og `locked` 0 for å låse opp en trigger |
-| `reset` | `holder`, og `objective`, tom for alle |
-| `team` | `name`, `display_name`, `prefix`, `suffix`, `color` fra 0 til 15 eller -1 for ingen, `friendly_fire`, `see_friendly_invisibles`, og `name_tags`, `death_messages` og `collision` slik spillet nummererer dem, 0 for alltid og 1 for aldri |
-| `remove_team` | `name` |
-| `join` | `holder`, og lagets `name` |
-| `leave` | `holder` |
-
 Et prefiks og et suffiks varer til de fjernes, spilleren går eller pluginen slås av, og blir værende når pluginen lastes inn på nytt. En hot restart fjerner dem også, og `"player_join"` utløses ikke etter en. Sett derfor begge når en spiller logger på, ved `"hot_restart_adopt"` og hver gang rangen endres. Å sette det som allerede er der, sender ingenting.
 
 ```calx
@@ -234,6 +206,33 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
     try show(ctx, player)
 }
 ```
+
+## Poengtavlen, listene og innstillingene {#the-scoreboard-the-lists-and-the-settings}
+
+Disse krever et manifest med API 1.31. Endringene gjøres når kallet er over, og lesingen har dem ikke før det. Endringene hører til den globale instansen, og `access_read` og `server_settings` virker også i en region.
+
+| Kall | Hva det gjør | Mulige feil |
+| --- | --- | --- |
+| `scoreboard_read()` | Verdenens poengtavle som den NBT-en spillet lagrer: `Objectives`, `PlayerScores`, `DisplaySlots` og `Teams`. Bare for en plugin med `whole_world`. | `wrong_phase` for andre. |
+| `scoreboard_change(changes)` | Gjør en liste med endringer i rekkefølge, uten et ord i chatten. Hver er en samling med en `op` fra tabellen under. Krever `world_write`. | `bad_layout` for alt annet enn en liste med samlinger. |
+| `access_read(list)` | Operatørene, hvitelisten, spillerutestengelsene eller IP-utestengelsene, etter `AccessList`. Krever `moderation`. | `bad_argument` for en annen liste. |
+| `access_change(list, entry, add)` | Legger til en oppføring, over en som er der, eller tar den av, og lagrer listen. `uuid`, eller `ip`, sier hvem det gjelder. Ingen får beskjed eller kobles fra. Krever `moderation`. | `bad_argument` uten en gyldig `uuid` eller `ip`. |
+| `server_settings()` | Innstillingene serveren kjører med nå, etter navnene i `server.properties`. | |
+| `server_set_setting(name, value)` | Endrer en innstilling og skriver den til `server.properties`. Krever `console`. | `not_found` for en som krever omstart. `bad_argument` for en verdi den ikke kan ha. |
+
+Det som ikke er med i en endring, blir som det er, og et mål eller et lag som ikke finnes, opprettes. En tom samling tar bort en `format` eller en poengsums `display_name`.
+
+| `op` | Felter |
+| --- | --- |
+| `objective` | `name`, `criteria` for et nytt, `display_name`, `hearts`, `auto_update`, `format` |
+| `remove_objective` | `name` |
+| `display` | `slot`, for eksempel `sidebar`, og `objective`, tom for å ikke vise noe |
+| `score` | `holder`, `objective`, `value`, `display_name`, `format`, og `locked` 0 for å låse opp en trigger |
+| `reset` | `holder`, og `objective`, tom for alle |
+| `team` | `name`, `display_name`, `prefix`, `suffix`, `color` fra 0 til 15 eller -1 for ingen, `friendly_fire`, `see_friendly_invisibles`, og `name_tags`, `death_messages` og `collision` slik spillet nummererer dem, 0 for alltid og 1 for aldri |
+| `remove_team` | `name` |
+| `join` | `holder`, og lagets `name` |
+| `leave` | `holder` |
 
 ## Titler, mat og bøker {#titles-food-and-books}
 
