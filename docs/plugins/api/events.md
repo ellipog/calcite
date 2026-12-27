@@ -1282,7 +1282,7 @@ This event runs before a player launches an arrow, crossbow rocket, thrown potio
 
 ## recipe_book_place
 
-A player picked a recipe in the recipe book, so the server is about to move their items into the crafting grid or furnace they have open. It comes even where they have too few items and would only see what's missing. Cancelling moves nothing. No `inventory_click` comes for it.
+A player picked a recipe in the recipe book, so the server is about to move their items into the crafting grid or furnace they have open. It comes even where they have too few items and would only see what's missing. Cancelling moves nothing. No `inventory_click` comes for it. It comes for a `crafting_transfer` too, when the player has the items and they make a recipe.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

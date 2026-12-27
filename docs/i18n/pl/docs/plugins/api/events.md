@@ -1282,7 +1282,7 @@ Zdarzenie następuje, zanim gracz wystrzeli lub rzuci strzałę, rakietę z kusz
 
 ## recipe_book_place
 
-Gracz wybrał recepturę w księdze receptur i serwer zaraz przeniesie jego przedmioty do otwartej siatki wytwarzania lub otwartego pieca. Zdarzenie występuje także wtedy, gdy graczowi brakuje przedmiotów i księga pokazałaby tylko, których. Po anulowaniu nic nie zostaje przeniesione. Nie towarzyszy mu `inventory_click`.
+Gracz wybrał recepturę w księdze receptur i serwer zaraz przeniesie jego przedmioty do otwartej siatki wytwarzania lub otwartego pieca. Zdarzenie występuje także wtedy, gdy graczowi brakuje przedmiotów i księga pokazałaby tylko, których. Po anulowaniu nic nie zostaje przeniesione. Nie towarzyszy mu `inventory_click`. Występuje też przy `crafting_transfer`, gdy gracz ma przedmioty i tworzą one recepturę.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |

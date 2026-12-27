@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 36u
-#define CALCITE_V1_ABI_VERSION 0x10024u
-#define CALCITE_V1_FN_COUNT 431u
+#define CALCITE_V1_ABI_MINOR 37u
+#define CALCITE_V1_ABI_VERSION 0x10025u
+#define CALCITE_V1_FN_COUNT 434u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2305,6 +2305,9 @@ typedef struct CalciteHostV1 {
     int32_t (*web_url)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_set_suffix)(void* host, uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
     int32_t (*player_suffix)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*recipe_stream)(void* host, uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*crafting_transfer)(void* host, uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
+    int32_t (*recipe_holders_stream)(void* host, uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3342,7 +3345,9 @@ CALCITE_V1_IMPORT("async_udp_listen") int32_t calcite_v1_async_udp_listen(uint64
  * 1024 total. For shaped, shapeless and transmutation recipes, set `player_only` to true to skip
  * automatic crafting and dye mixing. Check player permissions in `craft_item`. The default is
  * false. For a trim, supply a named `pattern` instead of `result`. The server skips recipes with
- * missing patterns. (ID 233)
+ * missing patterns. Register the custom recipe and its calcite:example example through
+ * recipe_register after the serializer. Custom serializer recipes from data packs keep only their
+ * type, so examples must be declared through this API. (ID 233)
  */
 CALCITE_V1_IMPORT("recipe_register") int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);
 /* Reads the visible textures property of an online player at the last snapshot. Queued changes are
@@ -4314,6 +4319,27 @@ CALCITE_V1_IMPORT("player_set_suffix") int32_t calcite_v1_player_set_suffix(uint
  * adds after the name or look at queued writes. (ID 430)
  */
 CALCITE_V1_IMPORT("player_suffix") int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Encodes recipes from the active table for modded clients. It includes recipes from loaded packs
+ * and plugin declarations that a supported vanilla stream codec can represent. Custom crafting
+ * serializers may supply a validated shaped or shapeless example in calcite:example. Player-only
+ * recipes are included. Component-constrained ingredients and custom matchers without an example
+ * are omitted. Returns `wrong_phase` before recipes are ready. (ID 431)
+ */
+CALCITE_V1_IMPORT("recipe_stream") int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
+/* Queues an atomic transfer of the current client's items into its open vanilla crafting table.
+ * Call from a play custom payload handler. Only the nine input slots and 36 main inventory slots
+ * participate. Only successful complete placements change the inventories. The server recomputes
+ * the result and sends the menu changes. When a reply channel is supplied, the server appends a
+ * byte to the reply prefix, 1 if committed or 0 if refused. An empty channel requests no reply.
+ * `recipe_book_place` comes first, and cancelling it refuses the transfer. (ID 432)
+ */
+CALCITE_V1_IMPORT("crafting_transfer") int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
+/* Encodes the active recipes as vanilla recipe holders, including the recipe types present. Custom
+ * crafting serializers may supply a validated shaped or shapeless example in calcite:example.
+ * Player-only recipes are included. Component-constrained ingredients and custom matchers without
+ * an example are omitted. Returns `wrong_phase` before recipes are ready. (ID 433)
+ */
+CALCITE_V1_IMPORT("recipe_holders_stream") int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

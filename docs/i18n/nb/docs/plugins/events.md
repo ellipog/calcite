@@ -385,7 +385,7 @@ Fra neste tick kan du kalle `poll_breaks(ctx, ticket, offset)` i en region eller
 
 `"inventory_click"` bruker klientbudsjettet. Avbryter du den, sendes menyen og markøren på nytt uten at klikket utføres. Inventaret er et skrivebeskyttet øyeblikksbilde i menyens plassrekkefølge og er bare gyldig i håndtereren. `slot` er -999 for et klikk utenfor vinduet. `carried` er stabelen på markøren og mangler når markøren er tom.
 
-`"recipe_book_place"` kjøres før oppskriftsboken flytter en spillers gjenstander til craftingrutenettet eller ovnen de har åpen, noe `"inventory_click"` ikke får vite om. Avbryter du den, flyttes ingenting. Den kommer også når spilleren har for få gjenstander, for da viser boken bare hva som mangler. `all` er true for et shift-klikk, som ber om så mange som får plass. `inventory` har plassene i den åpne menyen, som i `"inventory_click"`. En plugin som holder en spillers gjenstander på plass, trenger begge hendelsene.
+`"recipe_book_place"` kjøres før oppskriftsboken flytter en spillers gjenstander til craftingrutenettet eller ovnen de har åpen, noe `"inventory_click"` ikke får vite om. Avbryter du den, flyttes ingenting. Den kommer også når spilleren har for få gjenstander, for da viser boken bare hva som mangler. `all` er true for et shift-klikk, som ber om så mange som får plass. `inventory` har plassene i den åpne menyen, som i `"inventory_click"`. En plugin som holder en spillers gjenstander på plass, trenger begge hendelsene. Den kjøres også før `crafting_transfer` fra en plugin flytter noe, med oppskriften gjenstandene ville gitt.
 
 `"player_attack_entity"` utløses før en spillers eget slag mot en entitet innen rekkevidde, også spillere, rammer, rustningsstativer og fartøyer. Den utløses ikke for prosjektiler.
 

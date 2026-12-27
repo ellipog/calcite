@@ -39,6 +39,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 O plugin solicita as capacidades `events` e `world_write` em `plugin.toml`, que são concedidas mediante solicitação.
 
+Um manipulador de payload em jogo pode usar `crafting_transfer` para colocar conjuntos completos na bancada de trabalho aberta. O servidor usa os itens do jogador, atualiza o inventário e a grade juntos e pode informar se concluiu a transferência.
+
 ## Inventários de jogadores {#player-inventories}
 
 O inventário de um jogador tem 41 slots: de 0 a 8 a hotbar, de 9 a 35 o restante, de 36 a 39 pés, pernas, peito e cabeça, e 40 a mão secundária. O handle de `player_inventory` vale até o fim da chamada. As escritas entram em uma fila e são aplicadas em ordem quando o handler retorna, e leituras posteriores na mesma chamada já as veem.
