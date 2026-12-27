@@ -374,6 +374,72 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### Przywracanie przedmiotów do pojemnika {#put-items-back-into-a-container}
+
+Metoda `Edit.set_slot`, dostępna od wersji 1.33 API, ustawia jeden slot pojemnika niezależnie od odległości i nie zmienia pozostałych. W `expect` podaj to, co powinno się wtedy znajdować w slocie, lub `none`, jeśli zawartość nie ma znaczenia. Slot, którego ktoś w międzyczasie użył, pozostaje bez zmian i liczy się jako konflikt. Metoda `undo_slot` robi to na podstawie zmiany odczytanej przez `read_changes`. Przywraca poprzednią zawartość slotu, tekst tabliczki lub płytę w szafie grającej, jeśli nadal znajduje się tam to, co je zastąpiło.
+
+- Stos podaj jako dane NBT bez slotu, w takiej postaci jak w zarejestrowanej zmianie. Puste dane oznaczają brak przedmiotu.
+- Sloty mają numery bytu blokowego, więc każda połowa podwójnej skrzyni ma sloty od 0 do 26.
+- Serwer odczytuje i zapisuje całą zawartość pojemnika, nawet gdy zmieniasz jeden slot. Dlatego każdy wiersz liczy się do `rate` jako jeden blok za każdy slot i jeden za każde 8 bajtów danych pojemnika. Tak samo liczy się skopiowanie lub ustawienie całego bloku z danymi albo bytu. Skrzynia pełna wypełnionych shulkerowych skrzyń może liczyć się jako ponad 10 000 bloków.
+- Sam blok pozostaje bez zmian. Wyjątkiem są rzeźbiona biblioteczka, szafa grająca i pulpit, których stan pokazuje, czy coś się w nich znajduje.
+- Jeśli łupy w pojemniku nie zostały jeszcze wylosowane, wszystkie jego sloty są konfliktami. Przedmiot, którego serwer nie może odczytać, slot nieistniejący w pojemniku i tabela łupów liczą się do `failed`, a dotychczasowa zawartość pozostaje. Skrzynię, której łupy już wylosowano, można więc ponownie opróżnić, ale nie można cofnąć losowania.
+- Otwarte menu pokazuje nowy stos w tym samym ticku. Gracz, który wcześniej zabrał stos, zachowuje go, a edycja napotyka wtedy konflikt, więc nic się nie powiela.
+- Wiersze potrzebne do cofnięcia takiej edycji odczytujesz i dodajesz do kolejki tak jak przy każdej innej.
+
+Polecenie `/guard_chests` włącza rejestrowanie, a `/give_back` cofa późniejsze przeniesienia. Slot, który zmienił się kilka razy, jest ustawiany tylko raz, ponieważ części dużej edycji działają równolegle.
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{CHANGE_DATA, CHANGE_SLOT, Change, Edit, read_changes, watch_changes}
+
+@plugin(id: "give_back", name: "Give back", version: "0.1.0")
+pub struct GiveBack {
+    use_it: UseIt
+    guard_chests: GuardChests
+    give_back: GiveBackCommand
+}
+
+@permission("give_back.use", default: Access.Op, level: 2)
+pub struct UseIt {}
+
+@command("guard_chests", requires: "give_back.use")
+pub fn guard_chests(ctx: GlobalCtx) -> Text ! Text {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")))
+    return Text.plain("Logging.")
+}
+
+@command("give_back", requires: "give_back.use")
+pub fn give_back_command(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    // What each slot held before the first of its changes and after the last.
+    var slots = LinkedMap<String, Change>()
+    var from = 0i64
+    loop {
+        // Reading on lets the server forget the page before.
+        let page = try read_changes(ctx, world, from: from)
+        if page.changes.is_empty() { break }
+        for change in page.changes {
+            // Not what this command put back earlier, or it would take that out again.
+            if page.causes[change.cause].plugin == "give_back" { continue }
+            if change.kind != CHANGE_SLOT and change.kind != CHANGE_DATA { continue }
+            let key = "{change.pos.x} {change.pos.y} {change.pos.z} {change.slot}"
+            var whole = change.copy()
+            if let first = slots.find(key) { whole.before = first.before.copy() }
+            slots.insert(key, whole)
+        }
+        from = page.next
+    }
+    var edit = Edit.new()
+    for (_, change) in slots { _ = try edit.undo_slot(change) }
+    if edit.len() > 0 { _ = try edit.queue(ctx, world) }
+    return Text.plain("Putting back {edit.len()} changes.")
+}
+```
+
+Wtyczka prosi o uprawnienia `action_audit`, `commands`, `permissions` i `world_write`.
+
 ### Zastępowanie i mieszanie bloków na dużym obszarze {#replace-and-mix-blocks-in-a-large-area}
 
 Metoda `Edit.fill_box`, dostępna od wersji 1.32 API, tworzy jeden wiersz edycji niezależnie od wielkości obszaru. Wtyczka wykonuje więc tyle samo pracy przy dziesięciu blokach co przy dziesięciu milionach. Metoda `states` wskazuje bloki, które można zastąpić, a `mix` bloki, które mają się tam znaleźć. Serwer wybiera jeden z nich osobno dla każdego miejsca.

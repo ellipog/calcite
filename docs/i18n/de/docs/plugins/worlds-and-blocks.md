@@ -374,6 +374,72 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### Gegenstände in einen Behälter zurücklegen {#put-items-back-into-a-container}
+
+`Edit.set_slot` (ab API 1.33) setzt einen einzelnen Slot eines beliebig weit entfernten Behälters und lässt die übrigen unberührt. Gib mit `expect` an, was dann im Slot liegen soll, oder mit `none`, dass der Inhalt beliebig ist. Hat inzwischen jemand den Slot benutzt, bleibt er unverändert und zählt als Konflikt. `undo_slot` erledigt das für eine Änderung aus `read_changes`. Die Funktion legt den früheren Inhalt des Slots zurück oder stellt den Text eines Schilds oder die Schallplatte in einem Plattenspieler wieder her, sofern noch vorhanden ist, was an deren Stelle trat.
+
+- Ein Stapel besteht wie in einer protokollierten Änderung aus NBT-Daten ohne Slot. Leere Daten stehen für einen leeren Slot.
+- Es gelten die Slots der Blockentität selbst. Jede Hälfte einer großen Truhe hat also die Slots 0 bis 26.
+- Selbst für einen einzelnen Slot liest und schreibt der Server den gesamten Inhalt des Behälters. Für `rate` zählt deshalb jede Zeile einen Block pro Slot und einen weiteren pro 8 Byte an Behälterdaten. Das gilt auch, wenn du einen ganzen Block mit Daten oder eine Entität entfernst oder setzt. Eine Truhe voller gefüllter Shulkerkisten kann für über 10.000 Blöcke zählen.
+- Der Block selbst bleibt unverändert. Ausgenommen sind gemeißelte Bücherregale, Plattenspieler und Lesepulte, deren Zustand anzeigt, ob etwas darin ist.
+- Ein Behälter, dessen Beutetabelle noch nicht ausgewertet ist, lehnt alles als Konflikt ab. Ein für den Server unlesbarer Gegenstand, ein Slot, den der Behälter nicht hat, und eine Beutetabelle zählen in `failed`. Der bisherige Inhalt bleibt dann erhalten. Eine Truhe mit bereits ausgewerteter Beutetabelle kannst du also wieder leeren, aber die Auswertung nicht rückgängig machen.
+- Ein geöffnetes Menü zeigt den neuen Stapel noch im selben Tick. Hat ein Spieler den Stapel vorher genommen, behält er ihn. Die Bearbeitung stößt dann auf einen Konflikt, sodass nichts verdoppelt wird.
+- Die Rückgängig-Zeilen einer solchen Bearbeitung liest du und merkst sie vor wie alle anderen.
+
+`/guard_chests` startet die Protokollierung und `/give_back` macht rückgängig, was seither bewegt wurde. Ein mehrfach geänderter Slot wird nur einmal gesetzt, da Teile einer großen Bearbeitung parallel laufen:
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{CHANGE_DATA, CHANGE_SLOT, Change, Edit, read_changes, watch_changes}
+
+@plugin(id: "give_back", name: "Give back", version: "0.1.0")
+pub struct GiveBack {
+    use_it: UseIt
+    guard_chests: GuardChests
+    give_back: GiveBackCommand
+}
+
+@permission("give_back.use", default: Access.Op, level: 2)
+pub struct UseIt {}
+
+@command("guard_chests", requires: "give_back.use")
+pub fn guard_chests(ctx: GlobalCtx) -> Text ! Text {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")))
+    return Text.plain("Logging.")
+}
+
+@command("give_back", requires: "give_back.use")
+pub fn give_back_command(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    // What each slot held before the first of its changes and after the last.
+    var slots = LinkedMap<String, Change>()
+    var from = 0i64
+    loop {
+        // Reading on lets the server forget the page before.
+        let page = try read_changes(ctx, world, from: from)
+        if page.changes.is_empty() { break }
+        for change in page.changes {
+            // Not what this command put back earlier, or it would take that out again.
+            if page.causes[change.cause].plugin == "give_back" { continue }
+            if change.kind != CHANGE_SLOT and change.kind != CHANGE_DATA { continue }
+            let key = "{change.pos.x} {change.pos.y} {change.pos.z} {change.slot}"
+            var whole = change.copy()
+            if let first = slots.find(key) { whole.before = first.before.copy() }
+            slots.insert(key, whole)
+        }
+        from = page.next
+    }
+    var edit = Edit.new()
+    for (_, change) in slots { _ = try edit.undo_slot(change) }
+    if edit.len() > 0 { _ = try edit.queue(ctx, world) }
+    return Text.plain("Putting back {edit.len()} changes.")
+}
+```
+
+Das Plugin fordert `action_audit`, `commands`, `permissions` und `world_write` an.
+
 ### Blöcke in einem großen Bereich ersetzen und mischen {#replace-and-mix-blocks-in-a-large-area}
 
 `Edit.fill_box` (ab API 1.32) belegt unabhängig von der Größe nur eine Zeile einer Bearbeitung. Das Plugin hat also mit zehn Blöcken genauso viel Arbeit wie mit zehn Millionen. `states` nennt die Blöcke, die ersetzt werden dürfen, und `mix` die Blöcke, die an ihre Stelle treten. Der Server wählt für jeden Block einen davon aus.
