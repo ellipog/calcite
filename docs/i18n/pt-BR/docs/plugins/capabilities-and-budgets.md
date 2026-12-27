@@ -88,6 +88,8 @@ A chamada a um plugin de armazenamento pelo mundo que ele guarda tem pelo menos 
 - **Nativo.** Cada chamada roda em um heap próprio do plugin que comporta até o limite e é esvaziado quando a chamada retorna. Uma chamada que o enche entra em pânico, o que é uma falha. O que um plugin guarda entre chamadas fica no host, como os [dados e a configuração](data-and-config.md) dele, e nos handles de registro que ele define em `on_load`. Um plugin com a capacidade `live` também tem uma [instância live](live-instance.md), cuja memória não é esvaziada.
 - **WebAssembly.** O limite vale para a memória linear de cada instância, que dura entre chamadas e nunca diminui. As chamadas do plugin compartilham uma instância, e um plugin de terreno tem até 16 a mais para as etapas de geração do mundo. O módulo não consegue aumentar a memória além do limite: um plugin em Calx entra em pânico, o que é uma falha.
 
+Um plugin nativo escrito em outra linguagem, como C ou Rust, não tem nenhum desses limites. As chamadas dele rodam na memória do próprio servidor: nenhum combustível é contado, não há limite de memória, e o que uma chamada aloca não é liberado quando ela retorna ou falha. Uma chamada que estoura o orçamento ainda para na próxima função do host que chamar, mas deixa como estava tudo o que tinha aberto ou bloqueado. Se não chamar nenhuma, roda até o fim, então um laço infinito segura o servidor até o `crash-hang-seconds` reiniciá-lo. Instale um plugin assim só se você confia no autor, ou compile-o para WebAssembly, onde os limites valem em qualquer linguagem.
+
 ## Falhas {#faults}
 
 Uma chamada falha quando:
