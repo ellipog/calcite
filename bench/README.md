@@ -302,6 +302,7 @@ These print their results, or write them where they're told. None is recorded in
 | [`chest_unload_bench.calx`](../src/rig/chest_unload_bench.calx) | The slowest tick as 16 chunks with up to 16,384 full chests unload, unchanged or with a block changed in each, and as they load again |
 | [`channel_crowd_bench.calx`](../src/rig/channel_crowd_bench.calx) | The tick as a crowd watches cows wander, without a plugin and with one that only opens a network channel |
 | [`golem_chests_bench.calx`](../src/rig/golem_chests_bench.calx) | The tick as 1 or 10 copper golems look for chests among 4,096 full ones, as placed and as loaded from disk |
+| [`bone_meal_chests_bench.calx`](../src/rig/bone_meal_chests_bench.calx) | The slowest tick of one bone meal on grass, alone and beside 1,344 full chests, as they were placed and once loaded again |
 | [`mob_ai_bench.calx`](../src/rig/mob_ai_bench.calx) | The tick with a field of mobs, without a plugin and with one running their AI |
 | [`player_move_bench.calx`](../src/rig/player_move_bench.calx) | Time per move with no plugin, an idle listener, a handler that reads the mover or one that lists all players |
 | [`gate_cost.calx`](../src/rig/gate_cost.calx) | What passing connections through the supervisor costs, for `crash-keep-players` |

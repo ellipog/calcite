@@ -211,7 +211,7 @@ import worldgen.blending.{OldChunk}
 import worldgen.secret.{Keyed}
 import worldgen.predicates.{PredAccess, Readers}
 import worldgen.biome_manager.{corner}
-import worldgen.block_entities.{components_loaded, fresh_of, front_across, kept_next_spawn, loaded_reporting_with, spawn_data_reads, spawns_alone, test_instance_reads, wide_spawner_counts}
+import worldgen.block_entities.{components_loaded, fresh_of, front_across, kept_next_spawn, loaded_reporting_with, plugins_own, spawn_data_reads, spawns_alone, test_instance_reads, wide_spawner_counts}
 import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
 import registry.registries.{Registries}
 import world.variants.{MobFacts}
@@ -1961,6 +1961,26 @@ impl Columns {
             batch.apply(pos, mut out)
         }
         return out
+    }
+
+    // `current_tag` without its `Items`, where `leaves_items` takes its type.
+    fn current_tag_without_items(self, pos: BlockPos, saved: Tag) -> Tag {
+        if let batch = self.hopper_batch {
+            if batch.roles.contains(pos) {
+                return self.current_tag(pos, saved)
+            }
+        }
+        let Tag.Compound(m) = saved else return saved.copy()
+        if not m.contains("Items") or not leaves_items(kind_of(saved) ?? String()) {
+            return saved.copy()
+        }
+        var out = JavaHashMap<String, Tag>()
+        for (key, value) in m {
+            if key != "Items" {
+                out.insert(key.copy(), value.copy())
+            }
+        }
+        return Tag.Compound(out)
     }
 
     // Fold the live clock and transfer count back into the tag map before
@@ -22133,14 +22153,44 @@ impl Level {
     }
 
     // Live block entities of chunk `k` for a runtime placement `RegionChunk` (CAL-1461), so
-    // `update_edges` reads live `OutputSignal` and other block entity state.
+    // `update_edges` reads live `OutputSignal` and other block entity state. A container of vanilla's
+    // comes without its `Items`: nothing a placement does reads them, a loot table takes their place
+    // and a template's data replaces them, and the level only takes back those two.
     fn live_region_block_entities(self, k: i64) -> List<BlockEntity> {
         var out = List<BlockEntity>()
         var seen = OpenHashSet<BlockPos>()
-        for (pos, tag) in self.block_entities_of(k) {
-            seen.insert(pos)
-            if let be = live_block_entity(pos, tag) {
-                out.push(be)
+        let has_vib = self.live_vib_chunks.contains(k)
+        if let entries = self.columns.block_entities.find(k) {
+            for (pos, saved) in entries {
+                seen.insert(pos)
+                if not has_vib {
+                    if let Tag.Compound(m) = saved {
+                        if let be = bare_block_entity(pos, m) {
+                            out.push(be)
+                            continue
+                        }
+                    }
+                }
+                var cur = self.columns.current_tag_without_items(pos, saved)
+                self.with_hopper_wait(pos, mut cur)
+                if has_vib {
+                    self.with_heard(pos, mut cur)
+                }
+                if let be = live_block_entity(pos, cur) {
+                    out.push(be)
+                }
+            }
+        } else {
+            for saved in self.columns.rests.block_entities_without_items(k, leaves_items) {
+                let pos = place_of(saved) else continue
+                seen.insert(pos)
+                var cur = saved.copy()
+                if has_vib {
+                    self.with_heard(pos, mut cur)
+                }
+                if let be = live_block_entity(pos, cur) {
+                    out.push(be)
+                }
             }
         }
         if let pending = self.columns.pending.find(k) {
@@ -22175,19 +22225,9 @@ impl Level {
         if self.columns.block_entities.contains(k) {
             for (pos, t) in self.columns.block_entities[k] {
                 var cur = self.columns.current_tag(pos, t)
-                if not self.hopper_cool_until.is_empty() {
-                    if let wake = self.hopper_cool_until.get(pos.pack()) {
-                        if let Tag.Compound(fields) = mut cur {
-                            fields["TransferCooldown"] = Tag.Int(self.hopper_cool_remaining(pos.pack(), wake))
-                        }
-                    }
-                }
+                self.with_hopper_wait(pos, mut cur)
                 if has_vib {
-                    if let lv = self.live_vib.find(pos.pack()) {
-                        if lv.dirty_listener or lv.dirty_freq {
-                            self.apply_vibration_live(lv, mut cur)
-                        }
-                    }
+                    self.with_heard(pos, mut cur)
                 }
                 out.push((pos, cur))
             }
@@ -22197,16 +22237,34 @@ impl Level {
             if let pos = place_of(t) {
                 var cur = t.copy()
                 if has_vib {
-                    if let lv = self.live_vib.find(pos.pack()) {
-                        if lv.dirty_listener or lv.dirty_freq {
-                            self.apply_vibration_live(lv, mut cur)
-                        }
-                    }
+                    self.with_heard(pos, mut cur)
                 }
                 out.push((pos, cur))
             }
         }
         return out
+    }
+
+    // Puts the ticks left of the hopper at `pos` in `cur`, its data, where the level keeps when they
+    // end in place of counting them down.
+    fn with_hopper_wait(self, pos: BlockPos, cur: mut Tag) {
+        if self.hopper_cool_until.is_empty() {
+            return
+        }
+        if let wake = self.hopper_cool_until.get(pos.pack()) {
+            if let Tag.Compound(fields) = mut cur {
+                fields["TransferCooldown"] = Tag.Int(self.hopper_cool_remaining(pos.pack(), wake))
+            }
+        }
+    }
+
+    // Puts what the sculk block at `pos` has heard since it was saved in `cur`, its data.
+    fn with_heard(self, pos: BlockPos, cur: mut Tag) {
+        if let lv = self.live_vib.find(pos.pack()) {
+            if lv.dirty_listener or lv.dirty_freq {
+                self.apply_vibration_live(lv, mut cur)
+            }
+        }
     }
 
     // The block entity the chunk at `k` holds at `pos`, as it saves, if it has one: in its map
@@ -43091,22 +43149,48 @@ impl RandomSource for Level {
     }
 }
 
+// Whether a block entity of the type `kind` is given to a placement without its `Items`: one of
+// vanilla's. A plugin's own keeps all it was given.
+fn leaves_items(kind: String) -> bool {
+    return not plugins_own(kind)
+}
+
+// A block entity with nothing but its type, its place, no components and maybe a container's items,
+// as most chests are, as `live_block_entity` gives it, but with no tag made: a placement asks no more of it
+// than its type until it gives it data, which makes its tag. None for any other.
+fn bare_block_entity(pos: BlockPos, m: JavaHashMap<String, Tag>) -> BlockEntity? {
+    for (key, value) in m {
+        if key == "components" {
+            let Tag.Compound(components) = value else continue
+            if not components.is_empty() {
+                return none
+            }
+        } else if not (key == "id" or key == "x" or key == "y" or key == "z" or key == "Items" or key == "keepPacked") {
+            return none
+        }
+    }
+    let Tag.Str(kind) = m.find("id") else return none
+    if kind.is_empty() or kind == "DUMMY" or (m.contains("Items") and not leaves_items(kind)) {
+        return none
+    }
+    return some(BlockEntity { x: pos.x, y: pos.y, z: pos.z, tag: Tag.End, real: true, kind: kind.copy() })
+}
+
 fn live_block_entity(pos: BlockPos, tag: Tag) -> BlockEntity? {
     let Tag.Compound(m) = tag else return none
+    if let be = bare_block_entity(pos, m) {
+        return some(be)
+    }
     var kind = String()
-    if m.contains("id") {
-        if let Tag.Str(s) = m["id"] {
-            kind = s.copy()
-        }
+    if let Tag.Str(s) = m.find("id") {
+        kind = s.copy()
     }
     if kind.is_empty() or kind == "DUMMY" {
         return none
     }
     var components = JavaHashMap<String, Tag>()
-    if m.contains("components") {
-        if let Tag.Compound(c) = m["components"] {
-            components = c.copy()
-        }
+    if let Tag.Compound(c) = m.find("components") {
+        components = c.copy()
     }
     var fields = m.copy()
     for key in ["id", "x", "y", "z", "components", "keepPacked"] {
@@ -46521,6 +46605,66 @@ fn kinds_are_as_the_block_entities_read_whole() {
             }
             let lent = columns.block_entity_kinds_of(k)
             assert(lent == want and lent == kinds_in(columns.block_entities_of(k)), "{count} in chunk {k}, as a worker reads it")
+        }
+    }
+}
+
+// What a placement is given of a block entity is what reading it whole gives but a container's items,
+// from a chunk's own map and from its rest: each kind of one alone, then all in their order.
+@test
+fn a_placement_is_given_block_entities_but_for_their_items() {
+    let items = "Items:[\{Slot:0b,id:\"minecraft:stone\",count:5\}]"
+    let cases: List<String> = [
+        "\{id:\"minecraft:chest\",{items}\}",
+        "\{id:\"minecraft:chest\",{items},components:\{\},keepPacked:0b\}",
+        "\{id:\"minecraft:chest\",{items},components:\{\"minecraft:custom_data\":\{a:1\}\}\}",
+        "\{id:\"minecraft:chest\",{items},CustomName:\"Box\"\}",
+        "\{id:\"minecraft:chest\",{items},\"näme\":1\}",
+        "\{id:\"minecraft:hopper\",{items},TransferCooldown:4\}",
+        "\{id:\"minecraft:chest\"\}",
+        "\{id:\"minecraft:comparator\",OutputSignal:7\}",
+        "\{id:\"minecraft:jukebox\",RecordItem:\{id:\"minecraft:music_disc_cat\",count:1\},ticks_since_song_started:3L\}",
+        "\{id:\"minecraft:test_block\",powered:1b\}",
+        "\{id:\"minecraft:beehive\",bees:[\{ticks_in_hive:1\}]\}",
+        "\{id:\"plugin:crate\",{items}\}",
+        "\{id:\"DUMMY\"\}",
+        "\{{items}\}",
+    ]
+    var saved = List<Tag>()
+    for i in 0..cases.len() {
+        let read = parse_compound(cases[i])!
+        let Tag.Compound(given) = read else panic("case {i} isn't a compound")
+        var tags = given.copy()
+        tags.insert(String("x"), Tag.Int(i32.wrap(i) % 16))
+        tags.insert(String("y"), Tag.Int(60))
+        tags.insert(String("z"), Tag.Int(i32.wrap(i) / 16))
+        saved.push(Tag.Compound(tags))
+    }
+    var sets = List<List<Tag>>()
+    for t in saved { sets.push([t.copy()]) }
+    sets.push(saved)
+    for n in 0..sets.len() {
+        var level = Level.new(0, 0)
+        level.columns.rests.put(0, PackedRest.of(ChunkRest.empty(24)).with_block_entities(sets[n]))
+        for held in [false, true] {
+            if held { assert(level.columns.ensure_block_entities(0), "set {n} isn't read") }
+            var want = List<BlockEntity>()
+            for (pos, tag) in level.block_entities_of(0) {
+                if let be = live_block_entity(pos, tag) { want.push(be) }
+            }
+            let got = level.live_region_block_entities(0)
+            assert(got.len() == want.len(), "set {n}: {got.len()} of {want.len()}")
+            for i in 0..want.len() {
+                var whole = want[i].copy()
+                var given = got[i].copy()
+                if whole.kind != "plugin:crate" { _ = whole.fields.remove("Items") }
+                assert(given.kind == whole.kind and given.real and whole.real, "set {n}, {i}: {given.kind}, not {whole.kind}")
+                assert(given.fields == whole.fields and given.components == whole.components, "set {n}, {i}: the data of a {whole.kind} differs")
+                // As its data is written once a placement gives it some.
+                given.rebuild()
+                whole.rebuild()
+                assert(given.tag == whole.tag, "set {n}, {i}: a {whole.kind} is written otherwise")
+            }
         }
     }
 }
