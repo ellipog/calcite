@@ -1317,6 +1317,9 @@ pub enum Done {
     NotSaved(ChunkPos)
     /// Internal save-queue pressure signal consumed by `ChunkJobs.take_done` (CAL-1791).
     SavePressure(bool)
+    /// How many chunks asked for whole, and for their starts, aren't read any more as the files close,
+    /// which `ChunkJobs.take_done` counts as back.
+    Dropped(usize, usize)
 }
 
 /// A chunk read for `STRUCTURE_STARTS` or `EMPTY`, as vanilla's `ProtoChunk` is read from its
@@ -3597,11 +3600,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         },
         Ask.Stopping => s.stopping = true,
         Ask.Close => {
-            // Nobody waits for these as the server stops.
-            s.later_chunks.clear()
-            s.later_chunk_order.clear()
-            s.later_protos.clear()
-            s.later_proto_order.clear()
+            s.drop_later()
             s.keeps = false
             s.recent.clear()
             s.recent_order.clear()
@@ -3861,15 +3860,17 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             if not served {
                 if s.encoding.contains(key) {
                     s.held_protos.push((pos, starts))
-                } else if s.urgent_reads.contains(key) and s.asked_whole_too(key) {
-                    // The read of the whole chunk goes next, and does for both.
-                    s.later_protos.insert(key, (pos, starts))
-                    s.later_proto_order.push_last(key)
-                } else if s.reads_now(key, not s.any_later(), READS_BEFORE_PROTOS) {
-                    s.read_proto(pos, starts)
                 } else {
-                    s.later_protos.insert(key, (pos, starts))
-                    s.later_proto_order.push_last(key)
+                    // One asked for before that still waits is read as well, as each is answered.
+                    if let (p, st) = s.later_protos.remove(key) { s.read_proto(p, st) }
+                    // Where the whole chunk is asked for too, its read goes next, and does for both.
+                    let with_whole = s.urgent_reads.contains(key) and s.asked_whole_too(key)
+                    if not with_whole and s.reads_now(key, not s.any_later(), READS_BEFORE_PROTOS) {
+                        s.read_proto(pos, starts)
+                    } else {
+                        s.later_protos.insert(key, (pos, starts))
+                        s.later_proto_order.push_last(key)
+                    }
                 }
             }
         },
@@ -3961,6 +3962,23 @@ impl IoState {
     // it isn't read yet.
     fn start_soon(mut self, keys: List<i64>) {
         for k in keys { self.start_later(k) }
+    }
+
+    // Has none of the reads that wait go any more, as nobody waits for them once the server stops, and says
+    // how many they were, so none counts as asked for still.
+    fn drop_later(mut self) {
+        let wholes = self.later_chunks.len()
+        var starts = self.later_protos.len()
+        for (_, (_, _, made)) in self.later_chunks {
+            if made != none { starts += 1 }
+        }
+        self.later_chunks.clear()
+        self.later_chunk_order.clear()
+        self.later_protos.clear()
+        self.later_proto_order.clear()
+        if wholes + starts == 0 { return }
+        self.done.send(Done.Dropped(wholes, starts))
+        self.waker.wake()
     }
 
     // Has every read that waits go.
@@ -13360,6 +13378,11 @@ impl ChunkJobs {
                     self.save_pressured_flag = p
                     continue
                 },
+                Done.Dropped(wholes, starts) => {
+                    self.chunks_away -= wholes + starts
+                    if let wave = mut self.wave { wave.outstanding -= wholes }
+                    continue
+                },
                 Done.Rested(n) => {
                     if self.gen_rest_asked and n == self.gen_rest { self.gen_rested = true }
                     continue
@@ -13389,7 +13412,7 @@ impl ChunkJobs {
                 Done.Logged(_) => {},
                 Done.Wrote(_) | Done.DrainLogs(_) | Done.LetGo(_) => {},
                 Done.NotSaved(_) => {},
-                Done.SavePressure(_) => {},
+                Done.SavePressure(_) | Done.Dropped(_, _) => {},
                 Done.Blended(_, _) => {},
                 Done.Proto(_, _, _, _, _) => self.chunks_away -= 1,
             }
