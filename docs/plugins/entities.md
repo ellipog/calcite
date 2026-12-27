@@ -190,7 +190,7 @@ These are for any entity:
 | `sight_range` | Has it seen from that far off, as far as a player's view goes, till its chunk unloads. Without `blocks` it's as far as its type says again. | `blocks`. |
 | `event`, `animate`, `hurt_look` | Shows those who see it an entity event, an animation or the red tilt of being hurt. | `event`, `action` or `yaw`. |
 | `by_default` | Whether players see it whom no plugin showed or hid it from, which is saved with it. Gives `changed`, the UUIDs of the players whose sight of it that changed, in the order they joined. | `on`, 0 or 1. |
-| `target`, `attack` | Has a mob go after something, or hit it once. | `to`. Without it, `target` has the mob let go. |
+| `target`, `attack` | Has a mob go after something, or hit it once. `attack` also has a player hit it, by the rules of a click of theirs but from any distance. | `to`. Without it, `target` has the mob let go. |
 | `shoot` | Has a mob that shoots or throws do so at somebody, on its next turn. | `entity`, and `power`, how far a bow is drawn, 1 if left out. |
 | `blink` | Has an enderman teleport. Answers `moved`. | `entity`, to get near somebody, or nothing for anywhere within 32 blocks. |
 | `burst` | Has a thrown potion splash or a wind charge burst where it is, after which it's gone. | |
