@@ -140,6 +140,50 @@ pub fn compare_pins(was: List<GeneratorPin>, now: List<GeneratorPin>) -> PinChan
     return out
 }
 
+/// Why a dimension can't go on with what generates it now (CAL-3448).
+pub enum PinProblem {
+    /// This plugin, with the version pinned, no longer makes a part it did.
+    Missing(String, String)
+    /// This plugin's version pinned, and its version now, which doesn't go on from it.
+    Version(String, String, String)
+    /// The same plugins run in another order.
+    Order
+}
+
+/// Each reason that `now` can't go on with chunks the pins `was` made, a plugin once for each kind.
+/// `goes_on` says whether a plugin, at its version now, takes on a world of the version pinned. What
+/// `now` only adds is none.
+pub fn pin_problems(was: List<GeneratorPin>, now: List<GeneratorPin>, goes_on: Fn(String, String) -> bool) -> List<PinProblem> {
+    var out = List<PinProblem>()
+    var told = Set<String>()
+    var reordered = false
+    var parts = List<PinPart>()
+    for pin in was {
+        if not parts.any(|p| p.same(pin.kind)) { parts.push(pin.kind.copy()) }
+    }
+    for part in parts {
+        let before = was.filter(|pin| pin.kind.same(part))
+        let after = now.filter(|pin| pin.kind.same(part))
+        for pin in before {
+            if let i = after.position(|a| a.same(pin)) {
+                if goes_on(pin.plugin.copy(), pin.version.copy()) or told.contains("version {pin.plugin}") { continue }
+                told.insert("version {pin.plugin}")
+                out.push(PinProblem.Version(pin.plugin.copy(), pin.version.copy(), after[i].version.copy()))
+            } else if not told.contains("missing {pin.plugin}") {
+                told.insert("missing {pin.plugin}")
+                out.push(PinProblem.Missing(pin.plugin.copy(), pin.version.copy()))
+            }
+        }
+        let stay = before.filter(|pin| after.any(|a| a.same(pin)))
+        let still = after.filter(|pin| before.any(|b| b.same(pin)))
+        for i in 0..stay.len() {
+            if i < still.len() and not stay[i].same(still[i]) { reordered = true }
+        }
+    }
+    if reordered { out.push(PinProblem.Order) }
+    return out
+}
+
 /// Where the file is in the world folder `world`.
 pub fn generators_path(world: String) -> String {
     return join(join(join(world, "data"), "calcite"), "generators.dat")
@@ -299,6 +343,43 @@ fn refused(bytes: List<u8>) -> String {
         ok(_) => panic("a bad file was taken"),
         err(e) => e,
     }
+}
+
+fn problems(was: List<GeneratorPin>, now: List<GeneratorPin>) -> String {
+    var out = List<String>()
+    for p in pin_problems(was, now, |id, version| id == "ores" and version == "3.0.1") {
+        out.push(match p {
+            PinProblem.Missing(id, version) => "{id} {version} missing",
+            PinProblem.Version(id, before, after) => "{id} {before} to {after}",
+            PinProblem.Order => String("order"),
+        })
+    }
+    return out.join(", ")
+}
+
+@test
+fn what_a_world_cant_go_on_with() {
+    let ores = GeneratorPin { plugin: String("ores"), version: String("3.0.1"), target: String("*"), kind: PinPart.Stage(5), wrap: true }
+    let caves = GeneratorPin { plugin: String("ores"), version: String("3.0.1"), target: String("*"), kind: PinPart.Stage(16), wrap: true }
+    var newer = ores.copy()
+    newer.version = String("3.1.0")
+    var replacing = ores.copy()
+    replacing.wrap = false
+    let islands = GeneratorPin { plugin: String("islands"), version: String("1.2.0"), target: String("*"), kind: PinPart.Stage(5) }
+    var rivers = ores.copy()
+    rivers.plugin = String("rivers")
+    assert(problems([], [ores.copy(), islands.copy()]).is_empty(), "a new world was refused")
+    assert(problems([ores.copy()], [rivers.copy(), ores.copy(), caves.copy()]).is_empty(), "what's only added was refused")
+    assert(problems([ores.copy()], [newer]).is_empty(), "a version that goes on was refused")
+    assert(problems([ores.copy(), caves.copy()], []) == "ores 3.0.1 missing", problems([ores.copy(), caves.copy()], []))
+    // One of its two parts, and the same part made another way.
+    assert(problems([ores.copy(), caves.copy()], [ores.copy()]) == "ores 3.0.1 missing", "a part less was taken")
+    assert(problems([ores.copy()], [replacing]) == "ores 3.0.1 missing", "a wrap that replaces now was taken")
+    var other = islands.copy()
+    other.version = String("2.0.0")
+    assert(problems([islands.copy()], [other]) == "islands 1.2.0 to 2.0.0", "a version that doesn't go on was taken")
+    let turned = problems([ores.copy(), islands.copy()], [islands.copy(), ores.copy()])
+    assert(turned.contains("order"), turned)
 }
 
 @test
