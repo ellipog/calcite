@@ -3998,6 +3998,8 @@ pub struct Level {
     // vanilla's `ProtoChunk`s, and those being read (CAL-526).
     protos: Map<i64, Proto> = Map<i64, Proto>()
     proto_asked: OpenHashSet<i64> = OpenHashSet<i64>()
+    // Those whose starts couldn't be made when they were last asked for, so nothing waits for them.
+    proto_failed: OpenHashSet<i64> = OpenHashSet<i64>()
     // The chunks a holder took to `BIOMES` or past, 36 or below, so vanilla's has made their
     // references, `STRUCTURE_REFERENCES`, before they were to be read for 34 or below; vanilla's
     // save keeps those references as its holder lets it go (CAL-1326).
@@ -9352,16 +9354,44 @@ impl Level {
         return self.jobs != none and self.jobs!.terrain_pending()
     }
 
-    // A full read can also be waiting on the light border's features.
+    /// Whether the chunk at `pos` can't come to be full, as it couldn't be made, or one beside it
+    /// couldn't be made as far as its light needs; for none, whether any couldn't be made.
     pub fn terrain_blocked(self, pos: ChunkPos?) -> bool {
         if self.reading.failed.is_empty() { return false }
         let center = pos else return true
+        if self.reading.failed.contains(center.pack()) { return true }
         for z in center.z - 1..center.z + 2 {
             for x in center.x - 1..center.x + 2 {
+                let k = ChunkPos { x: x, z: z }.pack()
+                // One held decorated and no further is all that light beside it needs, and one
+                // asked for finished at once may be saved decorated, which asking again finds.
+                if self.reading.failed.contains(k) and not self.init_bodies.contains(k) and not self.asked_whole(k) { return true }
+            }
+        }
+        return false
+    }
+
+    /// Whether a wait for the chunk at `pos` to be at the status whose level is `level` is over, as
+    /// it can't come there. Unless the generation there is `stopped`, what couldn't be made is asked
+    /// for again later, and one beside it ends the wait too, rather than the server's thread waiting
+    /// till then.
+    pub fn wait_blocked(self, pos: ChunkPos, level: i32, stopped: bool) -> bool {
+        let k = pos.pack()
+        if level > FULL { return self.proto_failed.contains(k) or self.reading.failed.contains(k) }
+        if self.reading.failed.is_empty() { return false }
+        if stopped { return self.terrain_blocked(some(pos)) }
+        for z in pos.z - 1..pos.z + 2 {
+            for x in pos.x - 1..pos.x + 2 {
                 if self.reading.failed.contains(ChunkPos { x: x, z: z }.pack()) { return true }
             }
         }
         return false
+    }
+
+    // Whether the chunk at `k` is being read for its holder finished at once, so where that can't
+    // be done it isn't known how far it's saved.
+    fn asked_whole(self, k: i64) -> bool {
+        return self.reading.chunks.contains(k) and not self.init_bodies.contains(k) and (not self.init_asked.contains(k) or self.finish_asked.contains(k))
     }
 
     // A managed wait polls only its own level. A provider shared with a
@@ -10233,6 +10263,7 @@ impl Level {
     fn ask_proto(mut self, k: i64) {
         let pos = unpacked(k)
         self.ask_pois(k)
+        self.proto_failed.remove(k)
         self.proto_asked.insert(k)
         self.asks.push(Ask.Proto(pos, true))
     }
@@ -10251,6 +10282,7 @@ impl Level {
         }
         if proto.unavailable {
             self.proto_asked.remove(k)
+            self.proto_failed.insert(k)
             self.lines.extend(io)
             self.lines.extend(made)
             return true
@@ -10261,6 +10293,7 @@ impl Level {
         }
         if self.poi_unavailable.contains(k) {
             self.proto_asked.remove(k)
+            self.proto_failed.insert(k)
             self.lines.extend(io)
             self.lines.extend(made)
             return true
@@ -10491,6 +10524,7 @@ impl Level {
     // references maps claimed on it, `Scheduler.starts_tag`.
     fn drop_proto(mut self, k: i64) {
         _ = self.protos.remove(k)
+        self.proto_failed.remove(k)
         _ = self.fetched_starts.remove(k)
         _ = self.loading_starts.remove(k)
     }
@@ -23978,13 +24012,27 @@ impl Level {
     /// Asks again for the chunks that couldn't be made, and for a spawn that couldn't be found, once
     /// they're due and there's memory for them, which `dispatch` then sends. Gives back the chunks,
     /// which a recording keeps, as it goes by the clock (CAL-3445), or none if it asked for nothing.
-    pub fn retry_failed_terrain(mut self) -> List<i64>? {
+    /// Where the generation there is `stopped`, only those that may be saved decorated are.
+    pub fn retry_failed_terrain(mut self, stopped: bool) -> List<i64>? {
         // Leave the holder loading, never writable. Don't keep a batch open or
         // resubmit on every poll if heap allocation still fails below the cap.
         // Backoff is tracked per key so a newly-arrived stale failure from a
         // sibling chunk isn't blocked behind an earlier retry.
         if not self.spawn_failed and self.reading.failed.is_empty() { return none }
-        if self.jobs == none or not self.jobs!.terrain_capacity() { return none }
+        if self.jobs == none { return none }
+        if stopped {
+            // Without the plugin that makes them, they stay unmade till the server restarts. One
+            // saved decorated is still read so, for those beside it to be lit.
+            var saved = List<i64>()
+            for k in self.reading.failed {
+                if self.asked_whole(k) { saved.push(k) }
+            }
+            if saved.is_empty() { return none }
+            saved.sort()
+            _ = self.ask_failed_again(saved, true)
+            return some(saved)
+        }
+        if not self.jobs!.terrain_capacity() or self.jobs!.frozen() { return none }
         let now = unsafe { Instant.now() }
         var asked = false
         if self.spawn_failed {
@@ -24003,19 +24051,27 @@ impl Level {
         }
         keys.sort()
         for k in keys { self.terrain_retried.insert(k, now) }
-        _ = self.ask_failed_again(keys)
+        _ = self.ask_failed_again(keys, false)
         return if asked or not keys.is_empty() { some(keys) } else { none }
     }
 
     /// Asks again for the chunks `keys`, which couldn't be made: those `retry_failed_terrain` finds
     /// due, or in a replay those its recording did. False where one of them hadn't failed.
-    pub fn ask_failed_again(mut self, keys: List<i64>) -> bool {
+    /// Where the generation there is `stopped`, they're asked for decorated first.
+    pub fn ask_failed_again(mut self, keys: List<i64>, stopped: bool) -> bool {
         for k in keys {
             if not self.reading.failed.contains(k) { return false }
             self.reading.failed.remove(k)
             if self.finish_asked.contains(k) and self.init_bodies.contains(k) {
                 self.read_again(k)
             } else if self.reading.chunks.contains(k) or self.far.contains(k) {
+                if stopped and self.asked_whole(k) {
+                    // Then finished, `accept`, so one that's saved decorated is held so, though it
+                    // can't be finished.
+                    self.init_asked.insert(k)
+                    self.finish_asked.remove(k)
+                    if self.opened { self.tell_full(k, false) }
+                }
                 if self.init_asked.contains(k) and not self.finish_asked.contains(k) {
                     self.asks.push(Ask.Init(unpacked(k), INIT_WANT))
                 }
@@ -30496,7 +30552,9 @@ impl Level {
                     self.init_bodies.insert(k)
                     if self.finish_asked.contains(k) {
                         self.read_again(k)
-                    } else if not self.init_asked.contains(k) {
+                    } else {
+                        // Asked for so again as it couldn't be finished, `ask_failed_again`, it's
+                        // asked for finished now too.
                         self.init_asked.insert(k)
                         if self.opened and self.dm.chunk_level(k, false) <= FULL {
                             self.tell_full(k, false)

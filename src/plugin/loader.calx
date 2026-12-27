@@ -103,9 +103,9 @@ import plugin.rpc_methods.{RpcMethod}
 import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_FEATURE_TYPES, FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_INIT, PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE, PROVIDER_WORLDGEN_OP_SHUTDOWN, PROVIDER_WORLDGEN_OP_SPAWN_POSITION}
 import plugin.abi_v1.{WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_SURFACE_AND_CARVERS}
-import worldgen.custom_features.{FeatureHook, FeatureProvider}
+import worldgen.custom_features.{FeatureHook, FeatureProvider, Placing}
 import worldgen.density.{DensitySource}
-import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
+import worldgen.generator.{StartOutput, StartsResult, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
 import worldgen.worker_cache
 import plugin.native_v1.{table as native_table}
 import plugin.manifest.{Manifest, Version, id_problem, reserved_namespace}
@@ -530,6 +530,9 @@ pub enum Notice {
     /// A plugin without `session_op` gave a player these nodes of commands for operators of level 3 and 4, where
     /// that takes it: they don't count (D2927).
     GivenInVain(String, List<String>)
+    /// The plugin made part of each new chunk of these dimensions, so no more are made there till
+    /// the server restarts (CAL-3446).
+    GenerationStopped(String, List<String>)
     /// The plugin that decided permissions was disabled: its ID, and whether nodes go by their
     /// defaults, not to operators of level 4 alone (CAL-2799).
     PermissionsLost(String, bool)
@@ -621,6 +624,8 @@ pub struct Plugin {
     spawning: Shared<Map<String, Claim>>? = none
     fluid_rules: Shared<Map<String, Claim>>? = none
     trades: bool = false
+    // The dimensions whose new chunks it makes part of.
+    makes_chunks: List<String> = []
     // Whether it claimed a loot table.
     loot: bool = false
     // Whether it claimed a recipe type (D3003).
@@ -1116,6 +1121,8 @@ struct StageInvocation {
     heap: usize = 0
     vanilla: bool = false
     continued_output: List<u8> = []
+    // It was called and failed, whatever a provider around it made of that.
+    failed: bool = false
 }
 
 struct StageAnswer {
@@ -1211,6 +1218,7 @@ impl StageChain {
             err(code) => (code, none, List<LogLine>()),
         } }
         var returned = unsafe { cell.as_ptr().cast<*StageFrame>().read().to_box() }
+        returned.value.calls[i].failed = status < 0
         let bytes = if let outcome = out {
             if outcome.output.is_empty() { returned.value.calls[i].continued_output.copy() } else { outcome.output.copy() }
         } else { [] }
@@ -1222,12 +1230,13 @@ impl StageChain {
         returned.value.calls[i].worker = some(worker)
         let vanilla = returned.value.calls[i].vanilla
         unsafe { _ = returned.into_ptr() }
-        if not ready { return next.run() }
         return some(StageAnswer { status: status, output: StartOutput { id: id, bytes: bytes }, chunk: chunk, vanilla: vanilla })
     }
 }
 
 impl StagePlan {
+    // What the providers came to, none where one of them failed, is disabled or had no memory, as
+    // the chunk can't be made without it (CAL-3446).
     fn run(self) -> StageAnswer? {
         var frame = Box(StageFrame { calls: [], x: self.x, z: self.z, states: self.states.copy(), chunk: self.chunk.copy() })
         // Acquire in loader order, independently of wrapper priority.
@@ -1235,13 +1244,17 @@ impl StagePlan {
         choices.sort_by(|a, b| a.slot.value.plugin.cmp(b.slot.value.plugin))
         for i in 0..choices.len() {
             let choice = choices[i].copy()
-            if choice.pool.account.disabled() { continue }
+            if choice.pool.account.disabled() {
+                self.release(mut frame.value)
+                return none
+            }
             var permits = choice.pool.permits.value.share()
             var back = permits.sender()
             let active = permits.wait()!
             if not active or choice.pool.account.disabled() {
                 back.send(active)
-                continue
+                self.release(mut frame.value)
+                return none
             }
             let slot = choice.slot.copy()
             let guard = Guard.new(slot.value.id.copy(), slot.value.budgets, slot.value.limit, slot.value.seconds, native: slot.value.native())
@@ -1296,8 +1309,9 @@ impl StagePlan {
         let answer = chain.run()
         let cell: [u64; 1] = [addr]
         var finished = unsafe { cell.as_ptr().cast<*StageFrame>().read().to_box() }
+        let failed = finished.value.calls.any(|c| c.failed)
         self.release(mut finished.value)
-        return answer
+        return if failed { none } else { answer }
     }
 
     fn release(self, frame: mut StageFrame) {
@@ -1331,6 +1345,57 @@ impl StagePlan {
     }
 }
 
+// Makes nothing, for a dimension opened again after a plugin that makes part of its chunks was
+// disabled (CAL-3446).
+struct StoppedTerrain {}
+
+impl TerrainProvider for StoppedTerrain {
+    fn batch(self, opening: bool) { _ = opening }
+    fn queue(self, joining: bool) { _ = joining }
+    fn draining(self) -> bool { return false }
+    fn active(self) -> bool { return true }
+    fn capacity(self) -> bool { return true }
+    fn frozen(self) -> bool { return true }
+    fn claims_starts(self) -> bool { return true }
+    fn claims_biomes(self) -> bool { return true }
+
+    fn claims_chunk_stage(self, stage: u32) -> bool {
+        _ = stage
+        return true
+    }
+
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, density: DensitySource?, registries: TerrainRegistries?) -> TerrainResult {
+        _ = (x, z)
+        _ = states
+        _ = chunk
+        _ = density
+        _ = registries
+        return TerrainResult.Unavailable
+    }
+
+    fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>, registries: TerrainRegistries?, density: DensitySource?) -> StartsResult {
+        _ = (x, z)
+        _ = states
+        _ = chunk
+        _ = vanilla
+        _ = density
+        _ = registries
+        return StartsResult.Unavailable
+    }
+
+    fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
+        _ = source
+        return self.replace(x, z, states, mut chunk, density, registries)
+    }
+
+    fn replace_chunk_stage(self, stage: u32, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, vanilla: mut bool, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
+        _ = stage
+        _ = source
+        vanilla = false
+        return self.replace(x, z, states, mut chunk, density, registries)
+    }
+}
+
 impl TerrainProvider for TerrainChain {
     fn worker_cache(self) -> bool {
         for group in [self.choices.copy(), self.starts.copy(), self.biomes.copy(), self.terrain.copy(), self.surface.copy(), self.features.copy(), self.initial_mobs.copy()] {
@@ -1361,37 +1426,35 @@ impl TerrainProvider for TerrainChain {
         return false
     }
 
+    // A disabled provider's claims still stand, as what it makes can't be made without it.
     fn active(self) -> bool {
-        for choice in self.choices {
-            if not choice.pool.account.disabled() { return true }
+        return not self.choices.is_empty()
+    }
+
+    fn frozen(self) -> bool {
+        for group in [self.starts.copy(), self.biomes.copy(), self.terrain.copy(), self.surface.copy(), self.features.copy(), self.initial_mobs.copy()] {
+            if group.any(|c| c.pool.account.disabled()) { return true }
         }
-        return false
+        return not self.choices.is_empty() and self.choices[0].pool.account.disabled()
     }
 
     fn claims_starts(self) -> bool {
-        for choice in self.starts {
-            if not choice.pool.account.disabled() { return true }
-        }
-        return false
+        return not self.starts.is_empty()
     }
 
-    fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>, registries: TerrainRegistries?, density: DensitySource?) -> StartOutput? {
+    fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>, registries: TerrainRegistries?, density: DensitySource?) -> StartsResult {
+        if self.starts.is_empty() { return StartsResult.Vanilla }
         let chain = StagePlan { choices: self.starts.copy(), x: x, z: z, states: states.copy(), chunk: chunk.copy(), vanilla: vanilla.copy(), registries: registries.copy(), density: density.copy() }
-        let answer = chain.run() else return none
-        if answer.status >= 0 and answer.output.bytes == vanilla { return none }
-        if answer.status < 0 {
-            if answer.vanilla { return none }
-            return some(StartOutput { id: answer.output.id.copy(), bytes: [], rejected: some("provider returned status {answer.status}") })
-        }
-        return some(answer.output)
+        let answer = chain.run() else return StartsResult.Unavailable
+        return if answer.output.bytes == vanilla { StartsResult.Vanilla } else { StartsResult.Replaced(answer.output) }
     }
 
     fn claims_biomes(self) -> bool {
-        return self.biomes.any(|choice| not choice.pool.account.disabled())
+        return not self.biomes.is_empty()
     }
 
     fn claims_chunk_stage(self, stage: u32) -> bool {
-        return self.chunk_stage(stage).any(|c| not c.pool.account.disabled())
+        return not self.chunk_stage(stage).is_empty()
     }
 
     fn replace_chunk_stage(self, stage: u32, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, vanilla: mut bool, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
@@ -1399,9 +1462,8 @@ impl TerrainProvider for TerrainChain {
         let choices = self.chunk_stage(stage)
         if choices.is_empty() { return TerrainResult.Vanilla }
         let chain = StagePlan { choices: choices, x: x, z: z, states: states.copy(), chunk: source.copy(), vanilla: [], base: some(chunk.copy()), registries: registries.copy(), density: density.copy() }
-        let answer = chain.run() else return TerrainResult.Vanilla
-        if answer.status < 0 and answer.vanilla { return TerrainResult.Vanilla }
-        let next = if answer.status < 0 { source.copy() } else { answer.chunk.copy() }
+        let answer = chain.run() else return TerrainResult.Unavailable
+        let next = answer.chunk.copy()
         if answer.vanilla and next.same_as(chunk) and next.terrain_edits == none { return TerrainResult.Vanilla }
         vanilla = answer.vanilla
         chunk = next
@@ -1409,10 +1471,10 @@ impl TerrainProvider for TerrainChain {
     }
 
     fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
+        if self.biomes.is_empty() { return TerrainResult.Vanilla }
         let chain = StagePlan { choices: self.biomes.copy(), x: x, z: z, states: states.copy(), chunk: source.copy(), vanilla: [], base: some(chunk.copy()), registries: registries.copy(), density: density.copy() }
-        let answer = chain.run() else return TerrainResult.Vanilla
-        if answer.status < 0 and answer.vanilla { return TerrainResult.Vanilla }
-        chunk = if answer.status < 0 { source.copy() } else { answer.chunk.copy() }
+        let answer = chain.run() else return TerrainResult.Unavailable
+        chunk = answer.chunk.copy()
         return TerrainResult.Replaced(answer.output.id.copy())
     }
 
@@ -1423,39 +1485,39 @@ impl TerrainProvider for TerrainChain {
 
 impl TerrainChain {
     fn run(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
-        for choice in self.choices {
-            if choice.pool.account.disabled() { continue }
-            var permits = choice.pool.permits.value.share()
-            var back = permits.sender()
-            let active = permits.wait()!
-            if not active or choice.pool.account.disabled() {
-                back.send(active)
-                continue
-            }
-            // GenRun catches host panics without dropping locals. Return the
-            // permit before propagating one to the generator's normal retry.
-            // Only a native stage took a scratch heap to give back.
-            let native = choice.slot.value.native()
-            let result = match isolate(|| choice.slot.value.run_stage(choice, self.scratch, x, z, states, chunk, registries, density)) {
-                ok(generated) => generated,
-                err(p) => {
-                    if native { self.scratch.release() }
-                    back.send(true)
-                    panic(p.message)
-                },
-            }
-            let (status, generated, _) = result else {
-                choice.pool.account.heap_unavailable()
-                back.send(true)
-                return TerrainResult.Unavailable
-            }
-            if native { self.scratch.release() }
-            back.send(true)
-            if status < 0 { return TerrainResult.Vanilla }
-            chunk = generated
-            return TerrainResult.Replaced(choice.slot.value.id.copy())
+        // Only the claim that won makes terrain. The next one doesn't take over from it (CAL-3446).
+        if self.choices.is_empty() { return TerrainResult.Vanilla }
+        let choice = self.choices[0].copy()
+        if choice.pool.account.disabled() { return TerrainResult.Unavailable }
+        var permits = choice.pool.permits.value.share()
+        var back = permits.sender()
+        let active = permits.wait()!
+        if not active or choice.pool.account.disabled() {
+            back.send(active)
+            return TerrainResult.Unavailable
         }
-        return TerrainResult.Vanilla
+        // GenRun catches host panics without dropping locals. Return the
+        // permit before propagating one to the generator's normal retry.
+        // Only a native stage took a scratch heap to give back.
+        let native = choice.slot.value.native()
+        let result = match isolate(|| choice.slot.value.run_stage(choice, self.scratch, x, z, states, chunk, registries, density)) {
+            ok(generated) => generated,
+            err(p) => {
+                if native { self.scratch.release() }
+                back.send(true)
+                panic(p.message)
+            },
+        }
+        let (status, generated, _) = result else {
+            choice.pool.account.heap_unavailable()
+            back.send(true)
+            return TerrainResult.Unavailable
+        }
+        if native { self.scratch.release() }
+        back.send(true)
+        if status < 0 { return TerrainResult.Unavailable }
+        chunk = generated
+        return TerrainResult.Replaced(choice.slot.value.id.copy())
     }
 }
 
@@ -1485,36 +1547,43 @@ impl FeatureProvider for FeatureChain {
         return self.types.contains(kind)
     }
 
-    fn place(self, kind: String, input: List<u8>, site: u64) -> bool {
-        let choices = self.types.find(kind) else return false
-        for choice in choices {
-            if choice.pool.account.disabled() { continue }
-            var permits = choice.pool.permits.value.share()
-            var back = permits.sender()
-            let active = permits.wait()!
-            if not active or choice.pool.account.disabled() {
-                back.send(active)
-                continue
-            }
-            // As `TerrainChain.run` gives back what it holds before a panic goes on.
-            let native = choice.slot.value.native()
-            let placed = match isolate(|| choice.slot.value.place_feature(self.scratch, input, site, self.quiet)) {
-                ok(p) => p,
-                err(p) => {
-                    if native { self.scratch.release() }
-                    back.send(true)
-                    panic(p.message)
-                },
-            }
-            if placed == none {
-                choice.pool.account.heap_unavailable()
-            } else if native {
-                self.scratch.release()
-            }
-            back.send(true)
-            return placed ?? false
+    fn frozen(self) -> bool {
+        for (_, choices) in self.types {
+            if not choices.is_empty() and choices[0].pool.account.disabled() { return true }
         }
         return false
+    }
+
+    fn place(self, kind: String, input: List<u8>, site: u64) -> Placing {
+        let choices = self.types.find(kind) else return Placing.Nothing
+        if choices.is_empty() { return Placing.Nothing }
+        // As in `TerrainChain.run`, only the claim that won places it.
+        let choice = choices[0].copy()
+        if choice.pool.account.disabled() { return Placing.Failed }
+        var permits = choice.pool.permits.value.share()
+        var back = permits.sender()
+        let active = permits.wait()!
+        if not active or choice.pool.account.disabled() {
+            back.send(active)
+            return Placing.Failed
+        }
+        // As `TerrainChain.run` gives back what it holds before a panic goes on.
+        let native = choice.slot.value.native()
+        let placed = match isolate(|| choice.slot.value.place_feature(self.scratch, input, site, self.quiet)) {
+            ok(p) => p,
+            err(p) => {
+                if native { self.scratch.release() }
+                back.send(true)
+                panic(p.message)
+            },
+        }
+        if placed == none {
+            choice.pool.account.heap_unavailable()
+        } else if native {
+            self.scratch.release()
+        }
+        back.send(true)
+        return placed ?? Placing.Failed
     }
 }
 
@@ -1920,10 +1989,9 @@ impl TerrainSlot {
         return some((if out.fault != none { STATUS_SERVICE_FAILED } else { out.code() }, candidate, out.output.copy()))
     }
 
-    // Has the plugin place a feature, given `input`, in the site at `site`: whether it placed
-    // anything, none where there's no heap or store for the call. `quiet`, it's stopped by its fuel
-    // alone and counted nowhere.
-    fn place_feature(self, scratch: TerrainScratch, input: List<u8>, site: u64, quiet: bool) -> bool? {
+    // Has the plugin place a feature, given `input`, in the site at `site`, or none where there's no
+    // heap or store for the call. `quiet`, it's stopped by its fuel alone and counted nowhere.
+    fn place_feature(self, scratch: TerrainScratch, input: List<u8>, site: u64, quiet: bool) -> Placing? {
         let acquired = if self.native() { scratch.acquire(self) } else { Guard.new(self.id.copy(), self.budgets, self.limit, self.seconds, native: false) }
         let guard = acquired else return none
         var worker = self.worker(guard, none, none)
@@ -1935,7 +2003,7 @@ impl TerrainSlot {
         }
         let (out, logs) = match worker.place_feature(input, site) {
             ok(result) => result,
-            err(code) => return if code == STORE_UNAVAILABLE { none } else { some(false) },
+            err(code) => return if code == STORE_UNAVAILABLE { none } else { some(Placing.Failed) },
         }
         let answer = worker.host.output()
         let placed = not answer.is_empty() and answer[0] == 1
@@ -1943,7 +2011,8 @@ impl TerrainSlot {
             let at = if input.len() >= 16 { (i32.wrap(u32_le(input, 4)) >> 4, i32.wrap(u32_le(input, 12)) >> 4) } else { (0, 0) }
             self.account.publish(out, StageReport { world: self.info.world, x: at.0, z: at.1, logs: logs, fault: out.fault.copy() }, heap: worker.guard.heap_peak())
         }
-        return some(placed and out.fault == none and out.code() >= 0)
+        if out.fault != none or out.code() < 0 { return some(Placing.Failed) }
+        return some(if placed { Placing.Placed } else { Placing.Nothing })
     }
 
     fn worker(self, given: own Guard, registries: TerrainRegistries?, density: DensitySource?) -> TerrainWorker {
@@ -4219,6 +4288,9 @@ pub struct PluginHost {
     pub worldgen_conflicts: List<Notice> = []
     generation_policy: Selection = Selection()
     stage_claims: List<(usize, String, StageClaim)> = []
+    // The claims of the plugins disabled since, for a dimension opened after.
+    lost_claims: List<Claimant> = []
+    lost_stages: List<(usize, String, StageClaim)> = []
     pub mob_ai_conflicts: List<Notice> = []
     // Which plugin runs each claimed mob type's AI, and how many claims it last chose among.
     mob_policy: Selection = Selection()
@@ -6167,6 +6239,7 @@ impl PluginHost {
     /// Resolve once when opening this dimension, including successors in case
     /// the winner is disabled. World indices and dimension type IDs are distinct.
     pub fn terrain_hook(mut self, world: usize, worlds: usize, type_id: i32, seed: i64, min_y: i32, height: i32) -> Shared<TerrainHook>? {
+        if self.opened_stopped(world) { return some(TerrainHook.new(StoppedTerrain {})) }
         let explicit = self.has_explicit_stage(WORLDGEN_STAGE_TERRAIN)
         let choices: List<TerrainChoice> = if explicit { [] } else { self.terrain_choices(world, worlds, type_id, seed, min_y, height) }
         let terrain = self.stage_choices(WORLDGEN_STAGE_TERRAIN, world, worlds, type_id, seed, min_y, height)
@@ -6186,6 +6259,10 @@ impl PluginHost {
             }
         }
         if accounts.is_empty() { return none }
+        var makers = List<TerrainChoice>()
+        if not choices.is_empty() { makers.push(choices[0].copy()) }
+        for group in [starts.copy(), biomes.copy(), terrain.copy(), surface.copy(), features.copy(), initial_mobs.copy()] { makers.extend(group) }
+        self.makes_chunks(world, makers)
         if self.terrain_scratch == none { self.terrain_scratch = some(TerrainScratch.new()) }
         return some(TerrainHook.new(TerrainChain { choices: choices, starts: starts, biomes: biomes, terrain: terrain, surface: surface, features: features, initial_mobs: initial_mobs, accounts: accounts, scratch: self.terrain_scratch!.copy() }))
     }
@@ -6210,6 +6287,7 @@ impl PluginHost {
             min_y: min_y, height: height, stage: WORLDGEN_STAGE_FEATURES,
         }
         var types = Map<String, List<TerrainChoice>>()
+        var makers = List<TerrainChoice>()
         for kind in kinds {
             var enabled = Set<usize>()
             for c in selection.claims { enabled.insert(c.index) }
@@ -6222,8 +6300,10 @@ impl PluginHost {
                 if let choice = self.terrain_choice(i, claim, info, seed) { choices.push(choice) }
                 enabled.remove(i)
             }
+            if not choices.is_empty() { makers.push(choices[0].copy()) }
             types.insert(kind.copy(), choices)
         }
+        self.makes_chunks(world, makers)
         if self.terrain_scratch == none { self.terrain_scratch = some(TerrainScratch.new()) }
         return some(FeatureHook.new(FeatureChain { types: types, scratch: self.terrain_scratch!.copy(), quiet: self.settings.replays }))
     }
@@ -6232,21 +6312,103 @@ impl PluginHost {
     /// reserved as it reserves them but never called, as a replay's generator takes the terrain
     /// they made from the log (CAL-1689).
     pub fn replay_terrain(mut self, world: usize, worlds: usize, type_id: i32, seed: i64, min_y: i32, height: i32) -> List<String>? {
+        if self.opened_stopped(world) { return some([]) }
         var choices = if self.has_explicit_stage(WORLDGEN_STAGE_TERRAIN) {
             self.stage_choices(WORLDGEN_STAGE_TERRAIN, world, worlds, type_id, seed, min_y, height)
         } else { self.terrain_choices(world, worlds, type_id, seed, min_y, height) }
+        var makers = if self.has_explicit_stage(WORLDGEN_STAGE_TERRAIN) or choices.is_empty() { choices.copy() } else { [choices[0].copy()] }
+        let from = choices.len()
         choices.extend(self.stage_choices(WORLDGEN_STAGE_STRUCTURE_STARTS, world, worlds, type_id, seed, min_y, height))
         choices.extend(self.stage_choices(WORLDGEN_STAGE_BIOMES, world, worlds, type_id, seed, min_y, height))
         choices.extend(self.stage_choices(WORLDGEN_STAGE_SURFACE_AND_CARVERS, world, worlds, type_id, seed, min_y, height))
         choices.extend(self.stage_choices(WORLDGEN_STAGE_FEATURES, world, worlds, type_id, seed, min_y, height))
         choices.extend(self.stage_choices(WORLDGEN_STAGE_INITIAL_MOBS, world, worlds, type_id, seed, min_y, height))
         if choices.is_empty() { return none }
+        for i in from..choices.len() { makers.push(choices[i].copy()) }
+        self.makes_chunks(world, makers)
         var ids = List<String>()
         for choice in choices {
             if not ids.contains(choice.slot.value.id.copy()) { ids.push(choice.slot.value.id.copy()) }
         }
         self.replay_choices.extend(choices)
         return some(ids)
+    }
+
+    /// Whether a plugin that makes part of each new chunk of the dimension `key` is disabled, so
+    /// none can be made there till the server restarts (CAL-3446).
+    pub fn generation_stopped(self, key: String) -> bool {
+        return self.plugins.any(|p| not p.enabled and p.makes_chunks.contains(key))
+    }
+
+    // Whether no new chunk can be made in the dimension about to open, as a disabled plugin makes
+    // part of them, or would have if it had opened before the plugin was disabled.
+    fn opened_stopped(mut self, world: usize) -> bool {
+        if world >= self.dimensions.len() or self.unload_prepared { return false }
+        let key = self.dimensions[world].1.copy()
+        if key.is_empty() { return false }
+        for i in self.lost_makers(key) {
+            if self.plugins[i].makes_chunks.contains(key.copy()) { continue }
+            self.plugins[i].makes_chunks.push(key.copy())
+            self.notices.push(Notice.GenerationStopped(self.plugins[i].manifest.id.copy(), [key.copy()]))
+        }
+        return self.generation_stopped(key)
+    }
+
+    // The disabled plugins that would make part of each new chunk of the dimension `key` if none
+    // were disabled, by the same choice as `terrain_hook` and `feature_hook`.
+    fn lost_makers(self, key: String) -> List<usize> {
+        var out = List<usize>()
+        var all = Set<usize>()
+        var types = Selection()
+        var kinds = List<String>()
+        var lost_type = false
+        for (i, p) in self.plugins.enumerate() {
+            all.insert(i)
+            if p.features.is_empty() { continue }
+            if not p.enabled { lost_type = true }
+            types.claims.push(Claimant { index: i, id: p.manifest.id.copy(), targets: p.features.copy() })
+            for (kind, _) in p.features {
+                if not kinds.contains(kind.copy()) { kinds.push(kind.copy()) }
+            }
+        }
+        if lost_type {
+            for kind in kinds {
+                let chain = types.op_chain(kind.copy(), 0, all)
+                if chain.is_empty() { continue }
+                let (i, _) = chain[0]
+                if not self.plugins[i].enabled and not out.contains(i) { out.push(i) }
+            }
+        }
+        if self.lost_claims.is_empty() and self.lost_stages.is_empty() { return out }
+        var policy = self.generation_policy.copy()
+        policy.claims.extend(self.lost_claims.copy())
+        policy.claims.sort_by(|a, b| a.index.cmp(b.index))
+        var stages = self.stage_claims.copy()
+        stages.extend(self.lost_stages.copy())
+        stages.sort_by(|a, b| a.0.cmp(b.0))
+        for stage in 0u32..WORLDGEN_LOCATE {
+            if WORLDGEN_CHUNK_STAGES & (1u32 << stage) == 0 { continue }
+            var makers = List<usize>()
+            if stages.any(|entry| entry.2.stages & (1u32 << stage) != 0) {
+                for (i, _) in policy.for_stage(stage, stages).op_chain(key.copy(), 0, all) { makers.push(i) }
+            } else if stage == WORLDGEN_STAGE_TERRAIN {
+                _ = policy.resolve()
+                if let i = policy.maker(key.copy()) { makers.push(i) }
+            }
+            for i in makers {
+                if not self.plugins[i].enabled and not out.contains(i) { out.push(i) }
+            }
+        }
+        return out
+    }
+
+    // Notes that chunks of the dimension aren't made without the plugins of `makers`.
+    fn makes_chunks(mut self, world: usize, makers: List<TerrainChoice>) {
+        let key = self.dimensions[world].1.copy()
+        for choice in makers {
+            let i = usize(choice.slot.value.plugin)
+            if not self.plugins[i].makes_chunks.contains(key.copy()) { self.plugins[i].makes_chunks.push(key.copy()) }
+        }
     }
 
     fn stage_choices(mut self, stage: u32, world: usize, worlds: usize, type_id: i32, seed: i64, min_y: i32, height: i32) -> List<TerrainChoice> {
@@ -7286,6 +7448,9 @@ impl PluginHost {
                     break
                 }
             }
+            if not self.plugins[i].makes_chunks.is_empty() {
+                self.notices.push(Notice.GenerationStopped(self.plugins[i].manifest.id.copy(), self.plugins[i].makes_chunks.copy()))
+            }
         }
         let decided = self.bindings.permissions == some(u32.wrap(i))
         if decided { self.drop_permissions() }
@@ -7305,6 +7470,12 @@ impl PluginHost {
         if self.plugins[i].assets != none { self.assets_changed = true }
         if self.plugins[i].worldgen {
             self.plugins[i].stop_terrain()
+            for claimant in self.generation_policy.claims {
+                if claimant.index == i { self.lost_claims.push(claimant.copy()) }
+            }
+            for entry in self.stage_claims {
+                if entry.0 == i { self.lost_stages.push(entry.copy()) }
+            }
             self.generation_policy.remove(i)
             self.stage_claims.retain(|entry| entry.0 != i)
         }
@@ -8603,6 +8774,8 @@ impl PluginHost {
         self.replay_choices.clear()
         self.generation_policy = Selection()
         self.stage_claims.clear()
+        self.lost_claims.clear()
+        self.lost_stages.clear()
         self.worldgen_conflicts.clear()
         self.mob_policy = Selection()
         self.mob_ai_conflicts.clear()

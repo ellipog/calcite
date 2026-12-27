@@ -4,7 +4,7 @@
 module world_tools
 
 import abi
-import calcite.{AbiError, BlockBox, BlockPos, DATA_OWNER_WORLD, GlobalCtx, LIFETIME_SAVED, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, STATUS_NOT_FOUND, Uuid, World}
+import calcite.{AbiError, BlockBox, BlockPos, DATA_OWNER_WORLD, GlobalCtx, LIFETIME_SAVED, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND, Uuid, World}
 import kit.{Ctx, Event, TickCtx, bytes_of, checked, from_bytes, signed, to_bytes}
 import std.bytes.{i32_le, i64_le, put_i32_le, put_u32_le, put_u64_le, u32_le}
 import std.nbt.{Tag, encode_any}
@@ -456,6 +456,9 @@ pub struct Edit {
     rows: List<u8> = []
     // Where each part of at most `CALL_BYTES` ends.
     ends: List<usize> = []
+    // A turn and the names on their own make no edit.
+    has_rows: bool = false
+    oversized: bool = false
     count: i64 = 0
     // The last row where it sets slots: its container, its first byte and the slots.
     open: (BlockPos, usize, List<i32>)? = none
@@ -579,7 +582,17 @@ impl Edit {
     fn make_room(mut self, more: usize) {
         let part = if self.ends.is_empty() { 0usize } else { self.ends[self.ends.len() - 1] }
         if self.rows.len() - part + more <= CALL_BYTES { return }
-        self.ends.push(self.rows.len())
+        // A raw row from a copy may leave no room for the names. A single
+        // turn is allowed beyond the limit. Catch this before queuing any part.
+        if self.named.len() + more > CALL_BYTES { self.oversized = true }
+        if self.has_rows {
+            self.ends.push(self.rows.len())
+            self.has_rows = false
+        } else {
+            // A turn can go before a full page. Keep only the latest turn, without
+            // making a part out of what goes before the first change.
+            self.rows.truncate(part)
+        }
         var first = self.named.copy()
         first.extend(self.turning)
         self.rows.extend(first)
@@ -652,7 +665,9 @@ impl Edit {
     /// Adds a row as `rows_in` gave it.
     pub fn row(mut self, r: EditRow) {
         self.open = none
-        self.make_room(28 + r.data.len())
+        let header = if r.kind == ROW_BLOCK or r.kind == ROW_REMOVE_ENTITY { 24usize } else { 28usize }
+        self.make_room(header + r.data.len())
+        self.has_rows = true
         for v in [r.pos.x, r.pos.y, r.pos.z] { put_i32_le(mut self.rows, v) }
         put_u32_le(mut self.rows, r.expect)
         put_u32_le(mut self.rows, r.state)
@@ -668,13 +683,16 @@ impl Edit {
     /// by one and far more in lines. With `stream`, `read_edit` gives what undoes it while it runs.
     /// When keeping undo, a block whose block entity can't be written stays and counts in `failed`.
     /// Only with `stream` does the same apply to a block or entity whose undo row and 64-byte
-    /// page header together would exceed 1 MiB.
+    /// page header together would exceed 1 MiB. The list is empty where there's nothing to change,
+    /// such as after only a turn.
     pub fn queue<C: TickCtx>(self, c: C, world: World, rate: i32 = 4096, actor: Uuid? = none, flags: u32 = 2, undo: bool = true, stream: bool = false) -> List<i64> ! AbiError {
+        if self.oversized { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
         let who = actor ?? Uuid {}
         let how = flags | (if undo { 0u32 } else { NO_UNDO }) | (if stream { STREAM_UNDO } else { 0u32 })
         var numbers = List<i64>()
         var start: usize = 0
         for k in 0..self.ends.len() + 1 {
+            if k == self.ends.len() and not self.has_rows { break }
             let end = if k < self.ends.len() { self.ends[k] } else { self.rows.len() }
             if end == start { continue }
             var part = List<u8>()
@@ -730,8 +748,30 @@ pub struct EditRow {
     /// How many blocks going east, biome cells going up, or slots.
     pub count: i32 = 1
     /// A block entity's or an entity's NBT, a removed entity's UUID, or a container's slots as
-    /// `world_edit` takes them.
+    /// `world_edit` takes them. Use `slots` to read individual slot changes.
     pub data: List<u8> = []
+}
+
+/// One change in a container row, in the form `Edit.set_slot` takes. The row's own `expect`
+/// still applies to the block.
+pub struct SlotEdit {
+    /// Slot -1 holds the block entity's data besides its items.
+    pub slot: i32
+    /// The stack to put there, as NBT without its slot. Empty clears the slot. `kit.one_tag`
+    /// reads this and the expected stack.
+    pub stack: List<u8>
+    /// None accepts anything. An empty list requires an empty slot.
+    pub expect: List<u8>?
+}
+
+impl EditRow {
+    /// The slots in this row, in order. Empty for other kinds of rows. For an undo, `stack`
+    /// puts back what was there and `expect` checks that nobody changed it since.
+    pub fn slots(self) -> List<SlotEdit> ! AbiError {
+        if self.kind != ROW_SLOTS { return [] }
+        let (_, slots) = try slots_in(self, true)
+        return slots
+    }
 }
 
 /// The rows of a copy or an undo, to turn, change or leave out before they go into another `Edit`.
@@ -761,21 +801,46 @@ pub fn rows_in(bytes: List<u8>) -> List<EditRow> ! AbiError {
             }
         }
         r.data = try slice(bytes, mut at, length)
-        if size == ROW_SLOTS { r.count = try slots_in(r.data) }
+        if size == ROW_SLOTS {
+            let (count, _) = try slots_in(r, false)
+            r.count = count
+        }
         out.push(r)
     }
     return out
 }
 
-fn slots_in(data: List<u8>) -> i32 ! AbiError {
-    var n = 0
+// Check the same layout when counting rows as when reading the slots. A plugin passing
+// whole rows on to another edit needn't copy the stacks out of them.
+fn slots_in(row: EditRow, read: bool) -> (i32, List<SlotEdit>) ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_LAYOUT }
+    if row.state != 0 or row.data.is_empty() { fail bad }
+    // Index zero is the block entity itself. The other 256 are its possible slots.
+    var seen: [bool; 257] = [false; 257]
+    var count = 0
+    var slots = List<SlotEdit>()
     var at: usize = 0
-    while at < data.len() {
-        if at + 12 > data.len() { fail AbiError { code: STATUS_BAD_LAYOUT } }
-        at += 12 + usize.wrap(i32_le(data, at + 4).max(0)) + usize.wrap(i32_le(data, at + 8).max(0))
-        n += 1
+    while at < row.data.len() {
+        if row.data.len() - at < 12 or count == 256 { fail bad }
+        let (slot, expect, stack) = (i32_le(row.data, at), i32_le(row.data, at + 4), i32_le(row.data, at + 8))
+        if slot < -1 or slot > 255 or expect < -1 or stack < 0 { fail bad }
+        let i = usize.wrap(slot + 1)
+        if seen[i] { fail bad }
+        seen[i] = true
+        count += 1
+        let next = i64.wrap(at) + 12 + i64(expect.max(0)) + i64(stack)
+        if next > i64.wrap(row.data.len()) { fail bad }
+        if read {
+            let start = usize.wrap(next) - usize.wrap(stack)
+            slots.push(SlotEdit {
+                slot: slot,
+                stack: row.data[start..usize.wrap(next)].copy(),
+                expect: if expect < 0 { none } else { some(row.data[at + 12..start].copy()) },
+            })
+        }
+        at = usize.wrap(next)
     }
-    return n
+    return (count, slots)
 }
 
 pub struct EditStatus {
