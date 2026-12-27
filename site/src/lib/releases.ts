@@ -7,6 +7,7 @@
 import {
 	compareVersionsDesc,
 	DEFAULT_RELEASE_LINE,
+	hasVersionPage,
 	isNightlyTag,
 	isValidReleaseTag,
 	parseVersionFromRelease,
@@ -168,12 +169,14 @@ export async function fetchReleases(formatDate: (iso: string) => string = (iso) 
 	}
 	const listed = stable(raw).slice(0, MAX_RELEASES);
 	const releases = await Promise.all(
-		listed.map(async (rel) => {
-			const release = asRelease(rel.tag_name, await fetchNightlyJson(rel.tag_name), rel.published_at ?? rel.created_at, formatDate);
-			return release && { ...release, assets: rel.assets.map((a) => a.name) };
-		}),
+		listed.map((rel) => readRelease(rel, formatDate)),
 	);
 	return releases.filter((release) => release !== null);
+}
+
+async function readRelease(rel: GithubRelease, formatDate: (iso: string) => string): Promise<Release | null> {
+	const release = asRelease(rel.tag_name, await fetchNightlyJson(rel.tag_name), rel.published_at ?? rel.created_at, formatDate);
+	return release && { ...release, assets: rel.assets.map((a) => a.name) };
 }
 
 function asRelease(tag: string, meta: Nightly | null, publishedAt: string, formatDate: (iso: string) => string): Release | null {
@@ -286,4 +289,45 @@ export async function resolveReleaseTag(tagOrAlias: string, options?: { fresh?: 
 	}
 	if (!isValidReleaseTag(tagOrAlias) && !releaseVersion(tagOrAlias)) return null;
 	return tagOrAlias;
+}
+
+/** A Minecraft version Calcite has builds for, with a page of its own. */
+export interface MinecraftVersion {
+	version: string;
+	/** The newest nightly or, for a version that only gets fixes, the newest maintenance build. */
+	nightly: ReleaseBuild | null;
+	/** The stable releases for it, the newest first. */
+	stable: Release[];
+	/** Whether the newest of them is Calcite's newest stable release. */
+	newestStable: boolean;
+}
+
+/** Every Minecraft version with a page that GitHub has a build for, the newest first.
+ *  Null when GitHub doesn't say. */
+export async function fetchMinecraftVersions(formatDate: (iso: string) => string = (iso) => iso.slice(0, 10)): Promise<MinecraftVersion[] | null> {
+	const raw = await fetchGithubReleases();
+	if (!raw) return null;
+	const [lines, recent] = await Promise.all([fetchReleaseCatalog(formatDate), fetchReleases(formatDate)]);
+
+	// The last stable release for an older version, which newer ones have pushed off the short list.
+	const listed = new Set(recent.map((release) => release.minecraft));
+	const older: GithubRelease[] = [];
+	for (const rel of stable(raw).slice(MAX_RELEASES)) {
+		const version = parseVersionFromRelease('', rel.name ?? '', null);
+		if (!version || listed.has(version)) continue;
+		listed.add(version);
+		older.push(rel);
+	}
+	const releases = [...recent, ...(await Promise.all(older.map((rel) => readRelease(rel, formatDate)))).filter((release) => release !== null)];
+
+	const versions = new Set([...lines.filter((line) => line.builds.length > 0).map((line) => line.version), ...releases.map((release) => release.minecraft)]);
+	return [...versions]
+		.filter(hasVersionPage)
+		.sort(compareVersionsDesc)
+		.map((version) => ({
+			version,
+			nightly: lines.find((line) => line.version === version)?.builds[0] ?? null,
+			stable: releases.filter((release) => release.minecraft === version),
+			newestStable: releases[0]?.minecraft === version,
+		}));
 }
