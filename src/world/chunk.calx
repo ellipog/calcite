@@ -50,8 +50,8 @@ const NEVER_CONDUCTS: u8 = 4
 
 struct BlockStatesData {
     extra: List<StateRow> = List<StateRow>()
-    // `CONDUCTS`, `NEVER_CONDUCTS` and `MAY_TICK` of each vanilla state. A custom one's can change as
-    // plugins are loaded again, so `cell_flags` has it perhaps conducting and perhaps ticking.
+    // Custom states can change when plugins reload. Their only flag is MAY_TICK,
+    // leaving whether they conduct unknown.
     cell_flags: List<u8>
     // Each state's flags, with a bit for each heightmap that counts it from HEIGHTMAP_SHIFT up.
     entries: List<u32>
@@ -191,6 +191,7 @@ impl BlockStates {
                     e |= blocking
                 }
                 d.entries.push(e)
+                d.cell_flags.push(MAY_TICK)
                 d.state_blocks.push(bid)
             }
             d.firsts.push(firsts[b])
@@ -600,9 +601,8 @@ impl Section {
         }
     }
 
-    // Its `CellGroups`, `states` room to read its blocks into, and the words of its groups that are
-    // `mixed` at the end of `words`.
-    fn cell_groups(self, table: BlockStates, states: mut List<u32>, words: mut List<u64>) -> CellGroups {
+    // Each group covers 64 consecutive entries in section order, low bit first.
+    fn cell_groups(self, table: BlockStates, cells: mut List<u8>, words: mut List<u64>) -> CellGroups {
         // Custom states can count as air and still need random ticks.
         if self.only_uniform_air() {
             return CellGroups()
@@ -611,35 +611,36 @@ impl Section {
             let flags = table.cell_flags(self.block_container.get_index(0))
             return CellGroups { conduct: if flags & CONDUCTS != 0 { ~0u64 } else { 0u64 }, clear: if flags & NEVER_CONDUCTS != 0 { ~0u64 } else { 0u64 }, ticking: if flags & MAY_TICK != 0 { ~0u64 } else { 0u64 } }
         }
-        states.clear()
-        self.block_container.values_into(mut states)
+        // Map each palette entry once. An older section can still name states
+        // past the current table. Treat them like other unknown custom states.
+        if usize(self.block_registry_size) <= table.data.value.cell_flags.len() {
+            self.block_container.map_into(table.data.value.cell_flags, mut cells)
+        } else {
+            var states = List<u32>()
+            self.block_container.values_into(mut states)
+            cells.clear()
+            for state in states { cells.push(table.cell_flags(state)) }
+        }
         var out = CellGroups { clear: 0, first: u32.wrap(words.len()) }
+        // The last pair of loads reads bytes 4032..4096 of the section.
+        assert(cells.len() == 4096)
         for g in 0..64usize {
-            var all = CONDUCTS | NEVER_CONDUCTS
-            var any = 0u8
-            var told = true
-            var word = 0u64
-            for i in 0..64usize {
-                let flags = table.cell_flags(states[g * 64 + i])
-                all &= flags
-                any |= flags
-                told = told and flags & (CONDUCTS | NEVER_CONDUCTS) != 0
-                if flags & CONDUCTS != 0 {
-                    word |= 1u64 << u64(i)
-                }
+            let a = unsafe { u8x32.load(cells.as_ptr().add(g * 64)) }
+            let b = unsafe { u8x32.load(cells.as_ptr().add(g * 64 + 32)) }
+            let bit = 1u64 << u64(g)
+            let conduct = cell_mask(a, b, CONDUCTS)
+            let clear = cell_mask(a, b, NEVER_CONDUCTS)
+            if conduct == ~0u64 {
+                out.conduct |= bit
+            } else if clear == ~0u64 {
+                out.clear |= bit
+            } else if conduct | clear == ~0u64 {
+                // A mixed group needs a definite answer for every block.
+                out.mixed |= bit
+                words.push(conduct)
             }
-            if told and all & (CONDUCTS | NEVER_CONDUCTS) == 0 {
-                out.mixed |= 1u64 << u64(g)
-                words.push(word)
-            }
-            if all & CONDUCTS != 0 {
-                out.conduct |= 1u64 << u64(g)
-            }
-            if all & NEVER_CONDUCTS != 0 {
-                out.clear |= 1u64 << u64(g)
-            }
-            if any & MAY_TICK != 0 {
-                out.ticking |= 1u64 << u64(g)
+            if cell_mask(a, b, MAY_TICK) != 0u64 {
+                out.ticking |= bit
             }
         }
         out.told = out.mixed
@@ -1082,6 +1083,14 @@ impl Section {
             out.push(word)
         }
     }
+}
+
+fn cell_mask(a: u8x32, b: u8x32, flag: u8) -> u64 {
+    let mask = u8x32.splat(flag)
+    let zero = u8x32.splat(0u8)
+    let lo = (a & mask).ne(zero).movemask()
+    let hi = (b & mask).ne(zero).movemask()
+    return u64(lo) | (u64(hi) << 32)
 }
 
 fn set_i16(out: mut List<u8>, at: usize, v: i32) {
@@ -2409,17 +2418,17 @@ impl Chunk {
     fn group_cells(mut self, table: BlockStates) {
         var groups = List<CellGroups>()
         groups.reserve(self.place.len())
-        var states = List<u32>()
+        var cells = List<u8>()
         var words = List<u64>()
         for i in 0..self.place.len() {
             let p = self.place[i]
             if p == SHARED {
                 match self.kept[i] {
-                    some(s) => groups.push(s.value.cell_groups(table, mut states, mut words)),
+                    some(s) => groups.push(s.value.cell_groups(table, mut cells, mut words)),
                     none => panic("section {i} is neither a chunk's own nor shared"),
                 }
             } else {
-                groups.push(self.mine[usize(p)].cell_groups(table, mut states, mut words))
+                groups.push(self.mine[usize(p)].cell_groups(table, mut cells, mut words))
             }
         }
         self.groups = some(Shared(groups))
