@@ -135,6 +135,11 @@ pub enum Input {
     /// A chunk of a dimension the generator didn't make, as nothing wanted it, with what the IO
     /// thread and the workers logged (D243).
     Withdrawn(usize, ChunkPos, List<Entry>, List<Entry>)
+    /// A chunk of a dimension that couldn't be made, as its terrain provider had no memory for it,
+    /// with what the IO thread and the workers logged (CAL-3445).
+    Unavailable(usize, ChunkPos, List<Entry>, List<Entry>)
+    /// The chunks of a dimension that couldn't be made and were asked for again, by packed place.
+    TerrainRetried(usize, List<i64>)
     /// What a dimension's entities' IO thread read of the entity chunk at the place, with the
     /// lines it logged (CAL-148).
     Entities(usize, ChunkPos, List<Entry>, ChunkRead)
@@ -392,6 +397,10 @@ const FLUSH_FAILED: u8 = 79
 // vanilla's search reads, which come after it (CAL-3075). A log without any was made before they were
 // kept, and its replay searches as each command runs.
 const LOCATED: u8 = 80
+// That a chunk couldn't be made, `Done.Unavailable`, and that the ones that couldn't were asked for
+// again, which goes by the clock (CAL-3445). 81 and 82 are held.
+const UNAVAILABLE: u8 = 83
+const TERRAIN_RETRIED: u8 = 84
 
 // The time zone of the server's machine, which plugins ask for. A log without one is of a server in UTC, or
 // one made before it was kept (D2951).
@@ -587,6 +596,8 @@ pub fn kind_name(tag: u8) -> String {
         FLUSH_FAILED => String("waited for a save that failed"),
         LOCATED => String("looked for what a locate search had come to"),
         BETWEEN => String("called a plugin between two ticks"),
+        UNAVAILABLE => String("had a chunk that couldn't be made"),
+        TERRAIN_RETRIED => String("asked again for chunks that couldn't be made"),
         _ => "did something this build doesn't know ({tag})",
     }
 }
@@ -1613,6 +1624,29 @@ impl Link {
     /// nothing wanted it, with what the IO thread and the workers logged, as the server is handed
     /// it (D243).
     pub fn chunk_withdrawn(mut self, dim: usize, pos: ChunkPos, lines: List<Entry>, made: List<Entry>) {
+        self.put_unmade(WITHDRAWN, dim, pos, lines, made)
+    }
+
+    /// Records that the chunk at `pos` of dimension `dim` couldn't be made, with what the IO thread
+    /// and the workers logged, as the server is handed it (CAL-3445).
+    pub fn chunk_unavailable(mut self, dim: usize, pos: ChunkPos, lines: List<Entry>, made: List<Entry>) {
+        self.put_unmade(UNAVAILABLE, dim, pos, lines, made)
+    }
+
+    /// Records that the server asked again for the chunks `keys` of dimension `dim`, which couldn't
+    /// be made before (CAL-3445).
+    pub fn terrain_retried(mut self, dim: usize, keys: List<i64>) {
+        if not self.recording() or keys.is_empty() {
+            return
+        }
+        var w = Writer.new()
+        w.varint(i32.wrap(dim))
+        for k in keys { w.i64(k) }
+        self.put(TERRAIN_RETRIED, w)
+    }
+
+    // Records a chunk that came back unmade, as a record of the kind `tag`.
+    fn put_unmade(mut self, tag: u8, dim: usize, pos: ChunkPos, lines: List<Entry>, made: List<Entry>) {
         if not self.recording() {
             return
         }
@@ -1622,7 +1656,7 @@ impl Link {
         w.varint(pos.z)
         write_entries(mut w, lines)
         write_entries(mut w, made)
-        self.put(WITHDRAWN, w)
+        self.put(tag, w)
     }
 
     /// Whether a flush the server waited for saved everything, or a save's chunks could go to the
@@ -3016,6 +3050,19 @@ fn read_input(tag: u8, r: mut Reader) -> Input? ! DecodeError {
             let lines = try read_entries(mut r)
             let made = try read_entries(mut r)
             return some(Input.Withdrawn(dim, pos, lines, made))
+        },
+        UNAVAILABLE => {
+            let dim = try read_dim(mut r)
+            let pos = ChunkPos { x: try r.varint(), z: try r.varint() }
+            let lines = try read_entries(mut r)
+            let made = try read_entries(mut r)
+            return some(Input.Unavailable(dim, pos, lines, made))
+        },
+        TERRAIN_RETRIED => {
+            let dim = try read_dim(mut r)
+            var keys = List<i64>()
+            while r.left() > 0 { keys.push(try r.i64()) }
+            return some(Input.TerrainRetried(dim, keys))
         },
         REGION => {
             let dim = try read_dim(mut r)
