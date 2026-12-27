@@ -5,9 +5,11 @@ module test.network_host
 // server's files and on its command line, and what was in the files stays; a player who joins goes to the
 // entry; what's typed goes to the network or to the server it's to; a server that crashes is started
 // again, one that crashes over and over isn't, and one that's stopped is once it's asked for, all while
-// the others go on; `restart` has one restart, or all of them, each once the one before has; and `stop`, SIGTERM and the network's end by SIGKILL end every process. A file with a
-// mistake in it, servers that would share a port and a EULA nobody agreed to start nothing and change
-// nothing. Skipped on Windows, which has no supervisor.
+// the others go on; `restart` has one restart, or all of them, each once the one before has; one with
+// `deep-sleep` has no process till a player goes to it, and the network goes on with every one asleep; and
+// `stop`, SIGTERM and the network's end by SIGKILL end every process. A file with a mistake in it, servers
+// that would share a port and a EULA nobody agreed to start nothing and change nothing. Skipped on Windows,
+// which has no supervisor.
 import protocol.frame.{frame}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION}
@@ -17,7 +19,7 @@ import nbt.tag.{Tag}
 import server.network_host.{host_network, rules_in, with_rules}
 import world.game_rule_map.{GameRuleMap, read_rules}
 import server.proxy.{packet_bytes}
-import server.restart.{CONSOLE_CHANNEL}
+import server.restart.{CONSOLE_CHANNEL, SUPERVISOR_SLEEP}
 import server.supervisor.{supervise}
 import std.env.{args, os, variable}
 import std.fs.{exists, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
@@ -52,7 +54,7 @@ fn say(net: Net, control: Conn, line: String) {
 }
 
 // A server, as far as its supervisor and the network know one. Typed `crash` it ends without a word, and
-// typed `stop`, or told of a signal, it stops. Typed `restart` it says another process of its own is the
+// typed `stop`, or told of a signal, it stops. Typed `doze` it stops because nobody's on it. Typed `restart` it says another process of its own is the
 // server from then on, as one that restarts has it.
 fn play(all: List<String>) -> never {
     // As a server does: a signal to the network's process group is no end to it.
@@ -97,6 +99,11 @@ fn play(all: List<String>) -> never {
                 flush()
                 if line == "crash" { exit(3) }
                 if line == "stop" { stops = true }
+                if line == "doze" {
+                    assert(all.contains(SUPERVISOR_SLEEP), "network_host: it isn't told it may sleep")
+                    for word in ["sleeping", "stopping", "asleep -"] { say(net, control, String(word)) }
+                    exit(0)
+                }
                 if line == "restart" {
                     let c = Command.new(String("sleep")).arg("30").spawn()!
                     say(net, control, "beat {c.id()} 0")
@@ -162,6 +169,18 @@ impl Going {
         self.network.write_text("{line}\n")!
     }
 
+    // Connects to the network as a client that wants `intention`.
+    fn joins(self, net: Net, intention: ClientIntent) {
+        let said = self.file("out.txt")
+        let after = said[(said.find("join on port ") ?? 0) + 13..].copy()
+        let port = u16.parse(after.split(" ")[0]) ?? self.fail_with(String("no port"))
+        let c = net.connect(String("127.0.0.1"), port)!
+        var events = List<Event>()
+        net.poll(5000, mut events)
+        net.write(c, frame(packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: port, intention: intention }, State.Handshake))!)
+        _ = net.drain(1000)
+    }
+
     fn ends(self, code: i32) {
         let status = self.network.wait_timeout(WAIT_MS) ?? self.fail_with(String("it never ended"))
         if status.code != some(code) { self.fail_with("it ended with {status}, not {code}") }
@@ -222,6 +241,20 @@ const TWO: str = #"
     calcite = { heartbeat = false, crash-loop-limit = 2 }
     "#
 
+const SLEEPY: str = #"
+    entry = "lobby"
+    ip = "127.0.0.1"
+    online-mode = false
+
+    [defaults]
+    deep-sleep = true
+
+    [servers.lobby]
+
+    [servers.survival]
+    deep-sleep-after-seconds = 300
+    "#
+
 fn whole(root: String) {
     let dir = "{root}/whole/servers/survival"
     make_dir_all(dir.copy())!
@@ -242,15 +275,8 @@ fn whole(root: String) {
     if theirs.contains("--member-idle") or theirs.contains("--member-rules") or theirs.contains("--networked") { g.fail_with("survival's command line:\n{theirs}") }
 
     // Who joins goes to the entry.
-    let said = g.file("out.txt")
-    let after = said[(said.find("join on port ") ?? 0) + 13..].copy()
-    let port = u16.parse(after.split(" ")[0]) ?? g.fail_with(String("no port"))
     let net = Net.new()!
-    let c = net.connect(String("127.0.0.1"), port)!
-    var events = List<Event>()
-    net.poll(5000, mut events)
-    net.write(c, frame(packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: port, intention: ClientIntent.Login }, State.Handshake))!)
-    _ = net.drain(1000)
+    g.joins(net, ClientIntent.Login)
     g.until_said(String("[lobby] told client"))
     if g.file("out.txt").contains("[survival] told") { g.fail_with(String("survival was offered them")) }
 
@@ -302,6 +328,55 @@ fn whole(root: String) {
     g.typed("restart survival")
     g.until_said(String("survival is up"), 5)
     g.typed("stop")
+    g.ends(0)
+    g.all_gone()
+}
+
+// Servers that sleep while nobody's on them. The entry starts with the network all the same.
+fn sleepy(root: String) {
+    let g = Going.start(root, "sleepy", SLEEPY, true)
+    g.until_said(String("Starting lobby\n"))
+    g.until_said(String("Every server is up but survival, asleep till a player goes there. Players join on port "))
+    g.typed("servers")
+    g.until_said(String("lobby (up), survival (asleep)"))
+    if exists("{g.dir}/servers/survival/pids.txt") { g.fail_with(String("survival was started")) }
+    g.has("servers/survival/calcite.properties", "deep-sleep=true\ndeep-sleep-after-seconds=300\n")
+    // Stopped, it isn't started by a player; asked for, it is.
+    g.typed("stop survival")
+    g.until_said(String("survival stays stopped, whoever goes there"))
+    g.typed("servers")
+    g.until_said(String("lobby (up), survival (stopped)"))
+    g.typed("start survival")
+    g.until_said(String("survival is up"))
+    g.typed("use survival")
+    g.typed("doze")
+    g.until_said(String("survival has stopped, as nobody was on it. It starts again when a player goes there"))
+    g.typed("use lobby")
+    g.typed("doze")
+    g.until_said(String("lobby has stopped, as nobody was on it"))
+    // With no server left running, the network goes on, and who asks for its status starts none.
+    let net = Net.new()!
+    g.joins(net, ClientIntent.Status)
+    g.typed("servers")
+    g.until_said(String("lobby (asleep), survival (asleep)"))
+    if g.pids("lobby").len() != 1 { g.fail_with(String("a status request woke the lobby")) }
+    g.joins(net, ClientIntent.Login)
+    g.until_said(String("A player is going to lobby, so it starts"))
+    g.until_said(String("[lobby] told client"))
+    if g.pids("lobby").len() != 2 or g.pids("survival").len() != 1 { g.fail_with(String("not the lobby alone was started")) }
+    g.typed("stop")
+    g.ends(0)
+    g.all_gone()
+}
+
+// The network told to stop with every server asleep.
+fn ends_asleep(root: String, what: str) {
+    let g = Going.start(root, what, SLEEPY, true)
+    g.until_said(String("Every server is up but survival"))
+    g.typed("use lobby")
+    g.typed("doze")
+    g.until_said(String("lobby has stopped, as nobody was on it"))
+    if what == "asleep-stop" { g.typed("stop") } else { g.network.signal(15)! }
     g.ends(0)
     g.all_gone()
 }
@@ -359,6 +434,9 @@ impl Task for Checked {
             3 => refused(self.root, "mistakes", "entry = \"loby\"\n[servers.lobby]\nidel = true\n", true, 1, [String("network.toml: servers.lobby.idel: there's no such setting here"), String("network.toml: entry: there's no [servers.loby]"), String("nothing was changed")]),
             4 => refused(self.root, "ports", "entry = \"a\"\nip = \"127.0.0.1\"\n[defaults]\nsettings = \{ enable-rcon = true \}\n[servers.a]\n[servers.b]\n", true, 1, [String("servers.b.settings.\"rcon.port\": port 25575 is a's rcon.port already")]),
             5 => refused(self.root, "eula", TWO, false, 0, [String("You need to agree to the EULA")]),
+            6 => sleepy(self.root),
+            7 => ends_asleep(self.root, "asleep-stop"),
+            8 => ends_asleep(self.root, "asleep-sigterm"),
             _ => refused(self.root, "world", TWO, true, 1, [String("--world is for one server")], [String("--world"), String("w")]),
         }
     }
@@ -376,7 +454,7 @@ pub fn main() {
     rules()
     let root = temp_dir()!
     var threads = List<Thread>()
-    for what in 0usize..7 { threads.push(unsafe { Thread.spawn(Checked { root: root.copy(), what: what }) }) }
+    for what in 0usize..10 { threads.push(unsafe { Thread.spawn(Checked { root: root.copy(), what: what }) }) }
     while let t = threads.pop() { t.join() }
     remove_dir_all(root)!
     println("ok")

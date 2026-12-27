@@ -6,8 +6,11 @@ module rig.network_live
 //     calx src/rig/network_live.calx [--server EXE]
 //
 // The network is Calcite's release build, build/calcite unless it's said, in a new folder,
-// build/network_live/, with two flat worlds, `lobby`, its entry, and `survival`, on a free port of
-// 127.0.0.1. Alice joins over TCP as a vanilla client does. Then, typed on the network's console:
+// build/network_live/, with three flat worlds, `lobby`, its entry, `survival` and `arena`, which sleeps
+// once it's been empty for 2 seconds, on a free port of 127.0.0.1. Alice joins over TCP as a vanilla client
+// does. She goes to the arena, which starts for her while she plays on, back to the lobby, and to it again
+// once it's stopped; and once more after `stop arena`, which leaves her where she is. Then, typed on the
+// network's console:
 //
 // - `restart survival`, with her on it, and `restart`, which restarts both: she stays connected and where
 //   she is, and sees no loading screen.
@@ -15,7 +18,8 @@ module rig.network_live
 //   each time, and told why.
 // - `stop`: she's told the server closed, and the network ends with status 0.
 //
-// It prints how long she took to be back on the lobby, and each restart's time. Linux and macOS.
+// It prints how long the arena took to start for her, how long she took to be back on the lobby, and each
+// restart's time. Linux and macOS.
 import java.uuid.{Uuid}
 import chat.language.{Language}
 import protocol.chat.{ServerboundChatCommand}
@@ -53,6 +57,10 @@ const PLAN: str = #"
     [servers.lobby]
 
     [servers.survival]
+
+    [servers.arena]
+    deep-sleep = true
+    deep-sleep-after-seconds = 2
     "#
 
 fn ms_since(t: Instant) -> u64 {
@@ -70,6 +78,17 @@ fn said() -> String {
 // The network's program, a copy in its folder, so that its processes are told from any other's.
 fn program() -> String {
     return "{absolute(String(FOLDER))!}/calcite"
+}
+
+// The process of the server `id`, or its supervisor's for want of one, or none where it has neither.
+fn process(id: str) -> i32? {
+    let ps = Command.new(String("ps")).args([String("-axo"), String("pid=,command=")]).output()!
+    var found: i32? = none
+    for line in String.from_utf8(ps.stdout)!.lines() {
+        if not line.contains("--member {id} ") or not line.contains(program()) { continue }
+        if found == none or line.contains("--gated") { found = i32.parse(line.trim().split(" ")[0]) }
+    }
+    return found
 }
 
 struct Live {
@@ -199,13 +218,7 @@ impl Live {
 
     // The process of the server `id`: the last its supervisor said it has.
     fn pid(self, id: str) -> i32 {
-        let ps = Command.new(String("ps")).args([String("-axo"), String("pid=,command=")]).output()!
-        var found: i32? = none
-        for line in String.from_utf8(ps.stdout)!.lines() {
-            if not line.contains("--gated") or not line.contains("--member {id} ") or not line.contains(program()) { continue }
-            found = i32.parse(line.trim().split(" ")[0])
-        }
-        return found ?? self.fail_with("{id} has no process")
+        return process(id) ?? self.fail_with("{id} has no process")
     }
 }
 
@@ -233,6 +246,35 @@ pub fn main() {
         if ms_since(began) > WAIT_MS or live.closed { live.fail_with(String("she didn't join")) }
         live.turn()
     }
+    live.is_on("lobby")
+
+    live.until_said("Every server is up but arena, asleep till a player goes there")
+    for n in 1usize..3 {
+        if process("arena") != none { live.fail_with(String("the arena, asleep, has a process")) }
+        let had = live.resets
+        live.run(String("server arena"))
+        live.until_told(String("arena is starting"))
+        if live.resets != had { live.fail_with(String("she didn't play on while the arena started")) }
+        let asked = unsafe { Instant.now() }
+        while live.resets == had or live.state != State.Play {
+            if ms_since(asked) > WAIT_MS or live.closed { live.fail_with(String("she didn't get to the arena")) }
+            live.turn()
+        }
+        println("  on the arena after {ms_since(asked)} ms, which was asleep")
+        live.is_on("arena")
+        // It stays up while she's on it, for longer than it does with nobody.
+        let there = unsafe { Instant.now() }
+        while ms_since(there) < 3000 { live.turn() }
+        if said().split("arena has stopped").len() > n { live.fail_with(String("the arena stopped with her on it")) }
+        live.goes_to("lobby")
+        let left = unsafe { Instant.now() }
+        live.until_said("arena has stopped, as nobody was on it", n)
+        println("  the arena stopped {ms_since(left)} ms after she left")
+    }
+    live.typed("stop arena")
+    live.until_said("arena stays stopped, whoever goes there")
+    live.run(String("server arena"))
+    live.until_told(String("multiplayer.status.cannot_connect"))
     live.is_on("lobby")
     live.goes_to("survival")
 

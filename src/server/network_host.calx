@@ -9,11 +9,14 @@
 ///   say, and every problem is said. Then what the file says of a server is written to its
 ///   `server.properties` and `calcite.properties`, each setting on its line and nothing else touched.
 ///   Its game rules and how it ticks go on its command line.
+/// - **One with `deep-sleep`** (`server.sleep`) has no process while nobody's on it, not even a
+///   supervisor's: the gate is there already, and it's started as a player goes to it. Only the entry
+///   starts with the network all the same, as the server list shows what it says.
 /// - **The EULA** is agreed to once, in the `eula.txt` beside `network.toml`.
 /// - **The console** has every server's lines, each after `[ID]`. What's typed is for the network, `help`
 ///   says what there is, until `use ID` has it go to a server.
-/// - **It ends** once every server has. SIGTERM, SIGINT and SIGHUP stop them all, and so does this
-///   process's own end, however it comes.
+/// - **It ends** once every server has, but for one that's asleep. SIGTERM, SIGINT and SIGHUP stop them
+///   all, and so does this process's own end, however it comes.
 module server.network_host
 
 import java.date.{to_string, zone_name}
@@ -27,7 +30,8 @@ import server.network_file.{NETWORK_FILE, NETWORK_ITSELF, NetworkPlan, Planned, 
 import server.options.{parse, split}
 import server.properties.{boolean, int}
 import server.proxy.{Member, Proxy, Said}
-import server.restart.{GATE_PAGES, GATE_PARTS, GATE_SENDS}
+import server.restart.{GATE_PAGES, GATE_PARTS, GATE_SENDS, SUPERVISOR_SLEEP}
+import server.sleep.{Slept, slept_of}
 import server.supervisor.{NETWORKED, supervisor_locale}
 import world.game_rule_map.{rule_is_number}
 import std.env.{os}
@@ -111,6 +115,8 @@ pub struct Folder {
     pub path: String
     pub properties: String
     pub calcite: String
+    /// Whether its calcite.properties has it sleep while nobody's on it.
+    pub sleeps: bool = false
 }
 
 // The text of the file at `path`, empty where there's none.
@@ -169,7 +175,7 @@ pub fn folders_of(plan: NetworkPlan, base: String) -> List<Folder> ! String {
                 },
             }
         }
-        let folder = Folder { path: path.copy(), properties: texts[0].copy(), calcite: texts[1].copy() }
+        var folder = Folder { path: path.copy(), properties: texts[0].copy(), calcite: texts[1].copy() }
         if let ok(p) = Properties.parse(folder.properties) {
             var takes = List<(String, i32, bool)>()
             if boolean(p, "enable-rcon", false) { takes.push((String("rcon.port"), int(p, "rcon.port", 25575), true)) }
@@ -190,7 +196,7 @@ pub fn folders_of(plan: NetworkPlan, base: String) -> List<Folder> ! String {
             let at = "{path}/calcite.properties"
             if c.record_inputs { wrong.push("{at}: record-inputs can't be on in a network") }
             if c.velocity_forwarding { wrong.push("{at}: velocity-forwarding can't be on in a network, which needs no proxy") }
-            if c.deep_sleep { wrong.push("{at}: deep-sleep can't be on in a network yet") }
+            folder.sleeps = c.deep_sleep
             if c.auto_update == "apply" { wrong.push("{at}: auto-update can't be apply in a network, whose servers share one program") }
         }
         out.push(folder)
@@ -221,6 +227,8 @@ enum Doing {
     Starting
     Up
     Down
+    // Stopped till a player goes to it (`deep-sleep`).
+    Asleep
 }
 
 // A server of the network: its supervisor's process, and the channel between them.
@@ -231,6 +239,9 @@ struct Hosted {
     channel: Conn? = none
     said: List<u8> = List<u8>()
     doing: Doing = Doing.Down
+    // Whether it stops while nobody's on it (`deep-sleep`), and what it said as it last did.
+    sleeps: bool = false
+    slept: Slept? = none
     // The server's process, which a restart changes, or 0 till it's said.
     pid: u32 = 0
 }
@@ -305,8 +316,30 @@ impl Host {
         self.gate.rejoin_message = config.crash_message_rejoin.copy()
     }
 
+    // The IDs of the servers that are asleep.
+    fn asleep(self) -> List<String> {
+        var out = List<String>()
+        for s in self.servers {
+            if s.doing == Doing.Asleep { out.push(s.plan.id.copy()) }
+        }
+        return out
+    }
+
+    // Starts the servers that are asleep and somebody's going to.
+    fn wake(mut self) {
+        if self.stopping { return }
+        for i in 0..self.servers.len() {
+            if self.servers[i].doing != Doing.Asleep or not self.gate.joining(i) { continue }
+            let id = self.servers[i].plan.id.copy()
+            self.say(Level.Info, "A player is going to {id}, so it starts")
+            self.start(i)
+        }
+    }
+
     // Starts the server `i`'s supervisor, which starts it.
     fn start(mut self, i: usize) {
+        self.servers[i].doing = Doing.Down
+        self.servers[i].slept = none
         let id = self.servers[i].plan.id.copy()
         let (channel, theirs) = match self.net.pair() {
             ok(p) => p,
@@ -324,6 +357,8 @@ impl Host {
         if not setup.rules.is_empty() { arguments.extend([String("--member-rules"), rules_line(setup.rules)]) }
         if let rate = setup.tick_rate { arguments.extend([String("--member-tick-rate"), "{rate}"]) }
         if setup.idle ?? false { arguments.push(String("--member-idle")) }
+        // What starts it again is this process, and not its supervisor.
+        if self.servers[i].sleeps { arguments.push(String(SUPERVISOR_SLEEP)) }
         arguments.extend(self.arguments.copy())
         let command = Command.new(self.program.copy()).dir(self.servers[i].folder.copy()).args(arguments).pass(theirs)
         var failed = String()
@@ -374,10 +409,12 @@ impl Host {
             self.gate.server_up(i)
             self.say(Level.Info, "{id} is up")
             var all = true
-            for s in self.servers { all = all and s.doing == Doing.Up }
+            for s in self.servers { all = all and (s.doing == Doing.Up or s.doing == Doing.Asleep) }
             if all and not self.told_up {
                 self.told_up = true
-                let ready = "Every server is up. Players join on port {self.gate.port} and arrive on {self.plan.entry}"
+                let off = self.asleep()
+                let how = if off.is_empty() { String("Every server is up") } else { "Every server is up but {off.join(", ")}, asleep till a player goes there" }
+                let ready = "{how}. Players join on port {self.gate.port} and arrive on {self.plan.entry}"
                 self.say(Level.Info, ready)
             }
         } else if line == "died" {
@@ -387,6 +424,11 @@ impl Host {
             self.gate_words()
             self.gate.server_died(i)
             if ran { self.say(Level.Warn, "{id} crashed. The other servers go on") }
+        } else if line == "sleeping" {
+            // Nobody's on it: it saves and stops.
+            self.gate.server_dozing(i)
+        } else if line.starts_with("asleep ") {
+            self.servers[i].slept = slept_of(line[7..].copy())
         } else if line.starts_with("gate ") {
             self.gate.heard(line[5..], i)
         } else if line.starts_with("pid ") {
@@ -426,12 +468,16 @@ impl Host {
             let id = self.servers[i].plan.id.copy()
             while let line = c.read_line(200) { println("[{id}] {line}") }
         }
-        self.servers[i].doing = Doing.Down
-        // Its players, if any, go to the entry.
-        self.gate.server_gone(i)
         let id = self.servers[i].plan.id.copy()
         let code = u8.try_from(status.code ?? 1) ?? 1
-        if self.stopping or code == 0 {
+        let slept: Slept? = if self.stopping { none } else { self.servers[i].slept.take() }
+        self.servers[i].doing = if slept == none { Doing.Down } else { Doing.Asleep }
+        // The players of one that hasn't just gone to sleep, if any, go to the entry.
+        if slept == none { self.gate.server_gone(i) }
+        if let s = slept {
+            self.gate.server_asleep(s.status.copy(), i)
+            self.say(Level.Info, "{id} has stopped, as nobody was on it. It starts again when a player goes there")
+        } else if self.stopping or code == 0 {
             if code > self.code { self.code = code }
             self.say(Level.Info, "{id} has stopped")
         } else {
@@ -442,7 +488,7 @@ impl Host {
             self.talking = none
             if not self.stopping { self.say(Level.Info, "What you type goes to the network again") }
         }
-        if i == self.gate.entry and not self.stopping and self.running() {
+        if i == self.gate.entry and not self.stopping and self.servers[i].doing == Doing.Down and self.goes_on() {
             self.say(Level.Warn, "Nobody can join until {id}, the entry, is up again")
         }
     }
@@ -453,6 +499,11 @@ impl Host {
             if s.child != none { return true }
         }
         return false
+    }
+
+    // Whether there's something to stay for: a server that runs, or one that will.
+    fn goes_on(self) -> bool {
+        return self.running() or (not self.stopping and not self.asleep().is_empty())
     }
 
     // Writes `line` to the server `i`'s console.
@@ -549,6 +600,7 @@ impl Host {
                     Doing.Starting => "starting",
                     Doing.Up => "up",
                     Doing.Down => "stopped",
+                    Doing.Asleep => "asleep",
                 }
                 each.push("{s.plan.id} ({how})")
             }
@@ -556,7 +608,14 @@ impl Host {
         } else if first == "stop" and words.len() == 1 {
             self.stop_all()
         } else if first == "stop" and of != none {
-            self.type_to(of ?? 0, String("stop"))
+            let i = of ?? 0
+            if self.servers[i].doing == Doing.Asleep {
+                self.servers[i].doing = Doing.Down
+                self.gate.server_gone(i)
+                self.say(Level.Info, "{words[1]} stays stopped, whoever goes there. `start {words[1]}` starts it")
+            } else {
+                self.type_to(i, String("stop"))
+            }
         } else if first == "restart" and (of != none or words.len() == 1) {
             // Its players stay on it, as with its own `restart`. One that's stopped is started.
             if let i = of {
@@ -622,6 +681,7 @@ impl Host {
         }
         self.restart_next()
         self.gate.tick()
+        self.wake()
         for i in 0..self.servers.len() {
             let lines = self.gate.members[i].lines.copy()
             self.gate.members[i].lines.clear()
@@ -720,17 +780,28 @@ pub fn host_network(program: String, all: List<String>) -> never {
         let s = plan.servers[i].copy()
         members.push(Member { id: s.id.copy() })
         if s.id == plan.entry { host.gate.entry = i }
-        host.servers.push(Hosted { plan: s, folder: folders[i].path.copy() })
+        host.servers.push(Hosted { plan: s, folder: folders[i].path.copy(), sleeps: folders[i].sleeps })
     }
     host.gate.members = members
     host.gate_words()
     if is_file(String("server.properties")) {
         host.say(Level.Info, "The server in this folder itself isn't one of the network's. To make it one, move its files to {SERVERS}/ID/ and add [servers.ID]")
     }
-    let ids = host.all(false).join(", ")
-    host.say(Level.Info, "Starting {ids}")
-    for i in 0..host.servers.len() { host.start(i) }
-    while host.running() { host.turn() }
+    // The entry starts in any case: what it says of itself is what the server list shows.
+    var first = List<usize>()
+    var ids = List<String>()
+    for i in 0..host.servers.len() {
+        if host.servers[i].sleeps and i != host.gate.entry {
+            host.servers[i].doing = Doing.Asleep
+            host.gate.server_asleep(none, i)
+        } else {
+            first.push(i)
+            ids.push(host.servers[i].plan.id.copy())
+        }
+    }
+    host.say(Level.Info, "Starting {ids.join(", ")}")
+    for i in first { host.start(i) }
+    while host.goes_on() { host.turn() }
     _ = host.net.drain(2000)
     host.say(Level.Info, String("Every server has stopped"))
     exit(host.code)

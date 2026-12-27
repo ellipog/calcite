@@ -10,9 +10,10 @@ description: Progetto di una rete di server Calcite dietro una sola porta, dichi
 - il file `network.toml` ([sezione 3](#3-il-file)), con i profili decisi da chi lo scrive ([sezione 6](#6-profili)). Lo prova `src/test/network_file.calx`;
 - il processo che avvia tutti i server e ne tiene la porta e la console ([sezione 4](#4-i-processi)). Lo prova `src/test/network_host.calx`;
 - il cambio di server ([sezione 5](#5-il-cambio-di-server)) e il comando `/server`. Li prova `src/test/server_switch.calx`;
-- il ritorno su `entry` di chi viene tolto da un altro server ([sezione 5](#chi-viene-tolto-da-un-server)). Lo provano `src/test/server_switch.calx` e, col programma vero, `src/rig/network_live.calx`.
+- il ritorno su `entry` di chi viene tolto da un altro server ([sezione 5](#chi-viene-tolto-da-un-server)). Lo provano `src/test/server_switch.calx` e, col programma vero, `src/rig/network_live.calx`;
+- lo spegnimento dei server vuoti, che ripartono quando ci va qualcuno ([sezione 4](#server-che-dormono)). Lo provano `src/test/network_host.calx`, `src/test/server_switch.calx` e `src/rig/network_live.calx`.
 
-Mancano la sala d'attesa, le code, `sleep`, i modelli e le modifiche a rete accesa. I messaggi della rete sono solo in inglese.
+Mancano la sala d'attesa, le code, i modelli e le modifiche a rete accesa. I messaggi della rete sono solo in inglese.
 
 ## 1. Obiettivo
 
@@ -80,7 +81,8 @@ max-players = 100
 difficulty = "hard"
 rules = { keep_inventory = true }
 settings = { level-seed = "42" }
-calcite = { deep-sleep = false }
+deep-sleep = true
+deep-sleep-after-seconds = 300
 ```
 
 Per le fasi dopo:
@@ -88,7 +90,6 @@ Per le fasi dopo:
 ```toml
 [servers.survival]
 queue = true
-sleep = true
 
 [templates.arena]
 from = "templates/arena"
@@ -116,8 +117,10 @@ max = 500
 | `idle` | `true` tiene fermo il mondo, come `/tick freeze`: niente mob, crescita, tempo o meteo. I giocatori si muovono, parlano e usano i comandi |
 | `tick-rate` | Quanti tick al secondo, da 1 a 10000. Senza, 20 |
 | `max-players`, `view-distance`, `simulation-distance`, `gamemode`, `difficulty`, `motd` | Le voci di `server.properties` che si usano di più, senza scrivere `settings` |
+| `deep-sleep` | `true` spegne il server quando è vuoto e lo riaccende quando ci va qualcuno ([sezione 4](#server-che-dormono)). Senza, `false` |
+| `deep-sleep-after-seconds` | Dopo quanti secondi vuoto si spegne, da 1 in su. Senza, 60 |
 | `settings` | Tutte le altre voci di `server.properties` |
-| `calcite` | Voci di `calcite.properties` |
+| `calcite` | Tutte le altre voci di `calcite.properties` |
 | `rules` | Game rule, coi nomi di vanilla |
 
 Un server ha in più:
@@ -127,13 +130,12 @@ Un server ha in più:
 | `name` | l'id | Il nome che vedono i giocatori in `/server` |
 | `profile` | nessuno | Il profilo da cui parte ([sezione 6](#6-profili)) |
 | `queue` (da fare) | `false` | Se è pieno, mette in coda invece di rifiutare |
-| `sleep` (da fare) | `false` | Si spegne quando è vuoto e riparte quando arriva qualcuno |
 
 ### Regole
 
 1. **Ordine di precedenza:** `defaults`, poi il profilo, poi il server. Vince l'ultimo, voce per voce.
 2. **Il file vince solo su ciò che dichiara.** Le voci dichiarate si scrivono nei file del server prima di avviarlo. Le altre non si toccano. Togliere una voce da `network.toml` lascia nel file del server l'ultimo valore scritto. Regole, `idle` e `tick-rate` si applicano a ogni avvio del server, non dopo un riavvio a caldo.
-3. **Alcune voci sono della rete** e in un server sono un errore: `server-port`, `server-ip`, `online-mode`, `velocity-forwarding`, `velocity-secret`, `crash-guard`, `crash-keep-players`, `record-inputs`. Per ora anche `deep-sleep` e `auto-update=apply` accesi.
+3. **Alcune voci sono della rete** e in un server sono un errore: `server-port`, `server-ip`, `online-mode`, `velocity-forwarding`, `velocity-secret`, `crash-guard`, `crash-keep-players`, `record-inputs`. Per ora anche `auto-update=apply`.
 4. **Gli id** hanno da 1 a 32 caratteri tra `a-z`, `0-9`, `_` e `-`. Diventano nomi di cartella, quindi non si accetta altro.
 5. **Togliere un server dal file non cancella mai la sua cartella.**
 6. **Il file si controlla tutto prima di toccare qualcosa.** Si dicono tutti gli errori insieme, ognuno con la voce che lo contiene. All'avvio la rete non parte, a rete accesa resta com'era. Un valore che il server leggerebbe in un altro modo è un errore: `difficulty = "brutal"` non diventa `easy` di nascosto.
@@ -165,12 +167,23 @@ Ogni riga di un server comincia con il suo id: `[survival] ...`. Quello che si s
 | `use survival` | Da qui in poi ciò che si scrive va a `survival` |
 | `use network` | Si torna alla rete |
 | `servers` | Elenca i server e come stanno |
-| `start survival`, `stop survival` | Avvia o ferma un server solo. Chi è su un server che si ferma va su `entry` |
+| `start survival`, `stop survival` | Avvia o ferma un server solo. Chi è su un server che si ferma va su `entry`. Uno fermato così non riparte da solo, nemmeno con `deep-sleep` |
 | `restart survival` | Riavvia un server a caldo, come il suo `restart`: chi ci gioca resta dov'è. Se è fermo, lo avvia |
-| `restart` | Riavvia tutti i server accesi, uno alla volta: mentre si riavvia, un server occupa memoria per due |
+| `restart` | Riavvia tutti i server accesi, non quelli che dormono, uno alla volta: mentre si riavvia, un server occupa memoria per due |
 | `stop` | Ferma tutti |
 
 `restart` non rilegge `network.toml`: per ora le modifiche al file valgono quando si riavvia tutta la rete.
+
+### Server che dormono
+
+`deep-sleep` è quello di un server da solo (`docs/hosting.md`): dopo `deep-sleep-after-seconds` senza nessuno il server salva e il suo processo finisce. Nella rete cambia chi lo riaccende. Non resta un supervisore per ogni server spento: il gate della rete è già acceso e fa da portiere per tutti.
+
+1. **All'avvio** un server con `deep-sleep` resta spento finché non serve. `entry` parte sempre, perché la lista dei server mostra ciò che dice lei. Poi, se ha `deep-sleep`, si spegne anche lei, e il gate mostra l'ultima cosa che ha detto.
+2. **Si spegne** con le condizioni di sempre: nessuno dentro o in arrivo e niente in corso, come la generazione del mondo. RCON, query, management server e pagine web dei plugin accesi lo tengono sveglio, e lo dice nel suo log.
+3. **Si riaccende** quando qualcuno fa `/server survival`, quando qualcuno entra o viene rimandato su `entry`, e con `start survival`. Guardare la lista dei server non sveglia nessuno.
+4. **Chi va su un server che dorme** legge che si sta avviando e intanto gioca dov'è. Se nel frattempo sceglie un altro server, va lì. Se dopo 60 secondi il server non è pronto, resta dov'è e legge che non si raggiunge.
+5. **Se non riparte**, per esempio perché il mondo non si carica, resta fermo finché non si scrive `start survival`.
+6. **La rete resta accesa** anche quando dormono tutti.
 
 Il gate resta su un thread solo, come oggi. La misura di D1812 è circa lo 0,12% di un core per giocatore. Va rifatta con più server (sezione 9).
 
@@ -194,9 +207,9 @@ Riusa ciò che il gate fa dopo un crash (D1813): rimette il client in configuraz
 | Server | Gate | `MOVE`, id di destinazione | Record sulla connessione del giocatore |
 | Server | Gate | `LET_GO`, col motivo se il server non vuole più il giocatore | Record sulla connessione del giocatore |
 | Server | Gate | `WAIT`: login riuscito, ma il server è pieno (fase 2, da fare) | Record sulla connessione del giocatore |
-| Gate | Server | `admit`, `release`, `refused` | Canale del supervisore |
+| Gate | Server | `admit`, `release`, `refused`, e `waking` se il server scelto si sta avviando | Canale del supervisore |
 | Server | Gate | `gate admitted`, `gate full`, `gate denied` | Canale del supervisore |
-| Supervisore | Rete | `up`, `died`, e le righe `gate`, `pages` e `pid` del server | Canale tra i due processi |
+| Supervisore | Rete | `up`, `died`, `sleeping` quando il server va a dormire, `asleep` con lo stato per la lista quando dorme, e le righe `gate`, `pages` e `pid` del server | Canale tra i due processi |
 | Rete | Supervisore | `tell`, una riga per il server, e `stop` | Canale tra i due processi |
 
 Il `Resume` di chi cambia server ha il formato 2, e il server lo fa entrare come chi fa il login. Quello di chi rientra dopo un crash resta nel formato 1, che anche un server più vecchio sa leggere. Quello di chi viene tolto da un server ha il formato 3: in fondo ci sono l'id di quel server e il motivo.
@@ -221,7 +234,8 @@ Si esce dalla rete solo così:
 | Caso | Cosa succede |
 | --- | --- |
 | `survival` non esiste, è giù, rifiuta o non risponde entro 10 secondi | Il giocatore resta in `lobby` e legge il motivo |
-| `survival` crasha prima del passo 6 | Come sopra |
+| `survival` dorme | Si avvia. Il giocatore legge che sta partendo e gioca in `lobby` finché è pronto, 60 secondi al massimo |
+| `survival` crasha prima del passo 6 | Il giocatore resta in `lobby` e legge il motivo |
 | `survival` crasha dopo il passo 6 | Il gate tiene il giocatore e lo offre a `entry` |
 | `survival` crasha con lui dentro | Va su `entry`. Se anche `entry` è giù, aspetta il primo dei due che torna |
 | `survival` non lo prende dopo tre offerte, una ogni 5 secondi | Come sopra |
@@ -353,9 +367,9 @@ Un'isola nel vuoto dove aspettare sarebbe un secondo tipo di attesa: gli stessi 
 
 | Fase | Contenuto | È finita quando |
 | --- | --- | --- |
-| 1 | `network.toml`, membri fissi, `/server`, profili | Due server, si passa dall'uno all'altro, un crash non tocca l'altro |
+| 1 | `network.toml`, membri fissi, `/server`, profili, `deep-sleep` | Due server, si passa dall'uno all'altro, un crash non tocca l'altro |
 | 2 | Sala d'attesa e code | Con tutto pieno si aspetta e si entra in ordine |
-| 3 | `network apply`, `server create` da modelli, `sleep` | Si cambia la rete senza fermarla |
+| 3 | `network apply`, `server create` da modelli | Si cambia la rete senza fermarla |
 | 4 | Limiti dei profili, chat e lista giocatori comuni, API per i plugin | Una lobby si configura senza plugin |
 | 5 | Server su altre macchine | Il transfer con cookie firmato porta un giocatore su un altro indirizzo |
 
