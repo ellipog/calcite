@@ -52,6 +52,8 @@ permissions = "ranks"
 
 La fijación de una dimensión tiene preferencia sobre la fijación `*`. Una fijación que nombra un plugin sin reclamación se registra en el log y se ignora.
 
+Una reclamación de `"worldgen"` que ya reemplazó parte de los chunks de un mundo sigue por delante de otra con mayor prioridad. Solo una fijación cambia eso. Consulta [Generación de mundos](worldgen.md).
+
 ## Llamadas {#calls}
 
 | Llamada | Devuelve | Falla con |

@@ -52,6 +52,8 @@ permissions = "ranks"
 
 Eine Zuordnung für eine konkrete Dimension hat Vorrang vor der Zuordnung für `*`. Nennt die Zuordnung ein Plugin ohne passende Registrierung, protokolliert der Server das und ignoriert sie.
 
+Eine `"worldgen"`-Registrierung, die schon einen Teil der Chunks einer Welt ersetzt hat, gilt weiter, auch wenn eine andere eine höhere Priorität hat. Nur eine Zuordnung ändert das. Siehe [Weltgenerierung](worldgen.md).
+
 ## Aufrufe {#calls}
 
 | Aufruf | Rückgabewert und Wirkung | Mögliche Fehler |

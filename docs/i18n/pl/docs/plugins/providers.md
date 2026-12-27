@@ -52,6 +52,8 @@ permissions = "ranks"
 
 Przypisanie do konkretnego wymiaru ma pierwszeństwo przed przypisaniem do `*`. Jeśli wskazana wtyczka nie zarejestrowała się do obsługi danego celu, serwer odnotuje to w dzienniku i zignoruje przypisanie.
 
+Rejestracja `"worldgen"`, która zastąpiła już część chunków świata, ma pierwszeństwo przed rejestracją o wyższym priorytecie. Zmienia to tylko przypisanie w `plugins/overrides.toml`. Zobacz [Generowanie świata](worldgen.md).
+
 ## Wywołania {#calls}
 
 | Wywołanie | Zwracana wartość | Błędy |

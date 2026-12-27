@@ -54,6 +54,8 @@ Kilka wątków roboczych wywołuje dostawcę jednocześnie, więc nie może on p
 
 Gdy serwer wyłączy wtyczkę, w wymiarach, które generuje, nie powstają nowe chunki, dopóki serwer nie uruchomi się ponownie z działającą wtyczką. Nie zastępuje jej ani następny zarejestrowany dostawca, ani domyślny generator gry, bo ich chunki nie pasowałyby do reszty świata. Zapisane już chunki nadal się wczytują.
 
+Świat zapisuje w pliku `data/calcite/generators.dat` w swoim folderze, które wtyczki generują każdy z jego wymiarów, w jakich wersjach i w jakiej kolejności. Serwer zapisuje ten plik przed wygenerowaniem pierwszego chunka i porównuje go przy każdym uruchomieniu. Ostrzega, gdy wtyczki brakuje, generuje mniej niż wcześniej, ma inną wersję lub działa w innej kolejności, bo nowe chunki mogą wtedy nie pasować do zapisanych. Wtyczka nowa dla świata zostaje dodana. Jeśli miałaby zastąpić taką, która wygenerowała już część świata, dalej działa stara, bez względu na priorytety. Aby je zamienić, przypnij nową w `plugins/overrides.toml`. Gdy plik jest uszkodzony, serwer nie uruchomi się, dopóki nie przywrócisz kopii albo go nie usuniesz. Świat, w którym nie generuje żadna wtyczka, nie ma takiego pliku.
+
 Z poradnika [Mapy światów i generatorów](../guide/maps.md) dowiesz się, jak bez uruchamiania serwera narysować mapę wygenerowanego terenu i sprawdzić, czy generator za każdym razem tworzy takie same chunki.
 
 ## W działającej wtyczce {#in-the-running-plugin}

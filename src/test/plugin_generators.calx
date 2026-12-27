@@ -1,0 +1,374 @@
+/// Which plugins generate a world, kept in its folder and compared at each start of a real server
+/// (CAL-3447): a world no plugin generates in keeps nothing; a new one's pins are there before its
+/// chunks; an unchanged one says nothing and isn't written again; a second plugin that would replace
+/// the first doesn't take over, and a replay goes the same way; another version, one that's gone and
+/// the one that takes its place are told of, and that one goes on in turn; a damaged file stops the
+/// start and stays as it is; a dimension opened while its plugin is disabled isn't pinned to the next
+/// one, and one that's deleted keeps no pins; and a save that fails as one opens doesn't make a replay
+/// differ.
+module test.plugin_generators
+
+import calcite.{main as server_main}
+import plugin.bundle.{native_ext}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, list, make_dir_all, read, remove_dir_all, remove_file, temp_dir, walk, write, write_text}
+import std.path.{join}
+import std.process.{Child, Command, Stdio, current_exe, exit}
+import storage.generators.{PinPart, generators_path, load_generators}
+import test.support.plugin_fixture.{build_plugin}
+import test.support.server_console.{Console, clear_folder, give_program, give_settings, give_vanilla}
+
+const PREBUILT: str = "CALCITE_GENERATORS_FIXTURES"
+const PUBLISH: str = "CALCITE_BUILD_GENERATORS_FIXTURES"
+
+const EVERYWHERE: str = "minecraft:overworld, minecraft:the_nether, minecraft:the_end"
+
+// Four layers of BLOCK at the bottom of the Overworld.
+const CODE: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, PROVIDER_MODE_REPLACE, PROVIDER_WORLDGEN}
+import std.bytes.{set_u32_le}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    return abi.provider_claim(ctx, PROVIDER_WORLDGEN, "TARGET", PROVIDER_MODE_REPLACE, PRIORITY, mut claim)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, _target: u64, _len: u32) -> i32 {
+    if kind != CALL_KIND_PROVIDER { return 0 }
+    var block = 0u32
+    let found = abi.block_state_resolve(ctx, "minecraft:BLOCK", mut block)
+    if found < 0 { return found }
+    var section = List<u8>()
+    let read = abi.worldgen_section_read(ctx, -4, mut section)
+    if read < 0 { return read }
+    for i in 0usize..1024 { set_u32_le(mut section, i * 4, block) }
+    return abi.worldgen_section_write(ctx, -4, section)
+}
+"#
+
+// What `far` starts each call with.
+const FAILS: str = #"
+    var input = List<u8>()
+    let got = abi.worldgen_stage(ctx, mut input)
+    if got < 0 { return got }
+    if StageInfo.read(input, 0).chunk_x >= 64 { return -1 }
+    var block = 0u32
+"#
+
+const MAKER: str = #"
+import calcite.{GlobalCtx, STATUS_PENDING, World}
+import calcite.attrs.{Owner, command, plugin, session}
+import calcite.kit.{Text, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "maker", api: "1.20")
+pub struct Maker {
+    make: Make
+    drop: Drop
+    opened: Opened
+}
+
+@session(per: Owner.Global)
+pub struct Opened {
+    pub world: u64 = 0
+}
+
+/// Makes the world `w`.
+@command("make")
+pub fn make(ctx: GlobalCtx) -> Text ! Text {
+    let settings = "\{dimension_type:'minecraft:overworld',generator:'minecraft:overworld',seed:5L\}"
+    let world = try ctx.world_create("maker:w", to_bytes(parse_snbt(settings)!))
+    try (Opened { world: world.raw }).put(ctx)
+    return Text.plain("made")
+}
+
+/// Deletes it, asked again till it's gone.
+@command("drop")
+pub fn drop(ctx: GlobalCtx) -> Text ! Text {
+    let opened = try Opened.of(ctx)
+    if let err(e) = ctx.world_delete(World { raw: opened.world }) {
+        return Text.plain(if e.code == STATUS_PENDING { "deleting it" } else { "not yet {e.code}" })
+    }
+    return Text.plain("deleted it")
+}
+"#
+
+fn code(target: str, priority: i32, block: str) -> String {
+    return CODE.replace("TARGET", target).replace("PRIORITY", "{priority}").replace("BLOCK", block)
+}
+
+fn started(exe: String, startup: String) -> Child {
+    let command = Command.new(exe).args(["--port", "0"]).dir(startup).env("CALCITE_CI_ROLE", "server")
+    return command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()!
+}
+
+fn settings(startup: String, recording: bool = false) {
+    give_settings(startup, "crash-guard=false\ntrusted-plugins=islands,rival,third,late,far,low,maker\nrecord-inputs={recording}\n")
+}
+
+// Starts the server, runs `first` where there is one, has it load the chunk at `x`, 0 of `world`, checks
+// what's at its bottom, and stops it. What it said of generators.
+fn session(exe: String, startup: String, x: i32, block: str, world: str = "minecraft:overworld", first: str = "") -> List<String> {
+    var console = Console { server: started(exe, startup) }
+    console.hear(0, "Done (")
+    if first != "" {
+        console.enter(String(first))
+        console.hear(0, "made")
+    }
+    var passed = false
+    for _ in 0..480 {
+        let from = console.lines.len()
+        // The world may still be opening.
+        console.enter("execute in {world} run forceload add {x} 0")
+        console.enter("execute in {world} if block {x} -61 0 minecraft:{block}")
+        while not console.heard(from, "Test ") and not console.heard(from, "not loaded") and not console.heard(from, "Unknown dimension") and not console.heard(from, "without its blocks") {
+            let line = console.server.read_line(120000) else console.give_up("no answer about {x}")
+            console.lines.push(line)
+        }
+        if console.heard(from, "Test passed") {
+            passed = true
+            break
+        }
+        if let line = console.server.read_line(250) { console.lines.push(line) }
+    }
+    if not passed { console.give_up("the chunk at {x} never had {block}") }
+    console.stop()
+    let parts: List<str> = ["generates part of each new chunk", "generated part of the chunks", "now generates part of the chunks", "now run in another order", "conflict (minecraft:the_nether)"]
+    return console.lines.filter(|line| parts.any(|part| line.contains(part)))
+}
+
+fn told(lines: List<String>, expected: List<String>) {
+    assert(lines.len() == expected.len(), "said {lines.len()} lines, not {expected.len()}:\n{lines.join("\n")}")
+    for part in expected {
+        assert(lines.any(|line| line.contains(part.copy())), "never said: {part}\n{lines.join("\n")}")
+    }
+}
+
+// The Overworld's pins, each as its plugin and version.
+fn pinned(world: String, opened: str = "") -> List<String> {
+    let all = load_generators(world)! ?? panic("nothing is kept of what generates the world")
+    let named = all.map(|one| one.dimension.copy()).join(" ")
+    assert(named == "minecraft:overworld minecraft:the_nether minecraft:the_end{opened}", "what's pinned is {named}")
+    for pin in all[0].pins {
+        let PinPart.Stage(stage) = pin.kind else panic("a feature type is pinned")
+        assert(stage == 2 and not pin.wrap, "{pin.plugin} is pinned to stage {stage}")
+    }
+    return all[0].pins.map(|pin| "{pin.plugin} {pin.version}")
+}
+
+fn version(startup: String, id: str, given: str) {
+    write_text(join(startup.copy(), "plugins/{id}.toml"), "id = \"{id}\"\nversion = \"{given}\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")!
+}
+
+fn replayed(exe: String, startup: String) -> String {
+    let logs = list(join(startup.copy(), "recordings"))!
+    assert(logs.len() == 1, "{logs.len()} recordings")
+    let replay = Command.new(exe).args(["--replay", "recordings/{logs[0]}"]).dir(startup).env("CALCITE_CI_ROLE", "server").output()!
+    let said = "{replay.text()}{replay.error_text()}"
+    assert(replay.status.success() and said.contains(" 0 different"), "the recording doesn't replay the same:\n{said}")
+    return said
+}
+
+// `far` generates every dimension, and fails from the chunk at 64 on. `low` would come after it.
+fn disabled(exe: String, startup: String, fixtures: String) {
+    let ext = native_ext()
+    let world = join(startup.copy(), "world")
+    for id in ["far", "low"] {
+        copy_file(fixtures, startup, "{id}.{ext}")
+        version(startup, id, "1.0.0")
+    }
+    var console = Console { server: started(exe, startup) }
+    console.hear(0, "Done (")
+    console.enter("forceload add 1600 0")
+    console.hear(0, "No new chunks are generated in minecraft:overworld, minecraft:the_nether, minecraft:the_end, because far")
+    let from = console.lines.len()
+    console.enter("maker:make")
+    console.hear(from, "No new chunks are generated in maker:w, because far")
+    console.enter("forceload remove all")
+    console.stop()
+    assert(not console.heard(0, "low 1.0.0 generates"), "low took over from a disabled plugin")
+    assert(pinned(world) == ["far 1.0.0"], "{pinned(world)}")
+    told(session(exe, startup, 0, "diamond_block", "maker:w", "maker:make"), [String("far 1.0.0 generates part of each new chunk in maker:w from now on.")])
+    assert(pinned(world, " maker:w") == ["far 1.0.0"], "{pinned(world, " maker:w")}")
+    var last = Console { server: started(exe, startup) }
+    last.hear(0, "Done (")
+    last.enter("maker:make")
+    last.hear(0, "made")
+    for _ in 0..240 {
+        last.enter("maker:drop")
+        for _ in 0..4 { if let line = last.server.read_line(250) { last.lines.push(line) } }
+        if last.heard(0, "deleted it") { break }
+    }
+    if not last.heard(0, "deleted it") { last.give_up("the world wasn't deleted") }
+    last.stop()
+    assert(pinned(world) == ["far 1.0.0"], "a deleted world is still pinned")
+    for id in ["far", "low"] {
+        remove_file(join(startup.copy(), "plugins/{id}.{ext}"))!
+        remove_file(join(startup.copy(), "plugins/{id}.toml"))!
+    }
+}
+
+// The save fails as `maker` opens its world, here for a folder where the file goes.
+fn unsaved(exe: String, startup: String) {
+    let file = generators_path(join(startup.copy(), "world"))
+    var console = Console { server: started(exe, startup) }
+    console.hear(0, "Done (")
+    remove_file(file)!
+    make_dir_all(file)!
+    console.enter("maker:make")
+    console.hear(0, "Which plugins generate the world couldn't be saved to data/calcite/generators.dat")
+    console.hear(0, "made")
+    console.stop()
+    _ = replayed(exe, startup)
+}
+
+fn run(fixtures: String) {
+    let startup = temp_dir()!
+    give_vanilla(startup)
+    settings(startup)
+    let exe = give_program(startup, variable("CALCITE_TEST_SERVER") ?? current_exe())
+    let world = join(startup.copy(), "world")
+    let file = generators_path(world)
+
+    // No plugin generates it: nothing's said, and there's no file.
+    told(session(exe, startup, 0, "grass_block"), [])
+    assert(not exists(file), "a world no plugin generates in has a file of them")
+    clear_folder(world)
+
+    make_dir_all(join(startup.copy(), "plugins"))!
+    let ext = native_ext()
+    copy_file(fixtures, startup, "islands.{ext}")
+    version(startup, "islands", "1.0.0")
+    // Where it can't be saved, here for a file where its folder goes, the server doesn't start.
+    make_dir_all(join(world.copy(), "data"))!
+    write_text(join(world.copy(), "data/calcite"), "in the way")!
+    var stuck = Console { server: started(exe, startup) }
+    _ = stuck.end()
+    if stuck.heard(0, "Done (") or not stuck.heard(0, "Which plugins generate the world couldn't be saved to data/calcite/generators.dat") { stuck.give_up("a file that can't be saved didn't stop the start") }
+    for there in walk(world.copy())! { assert(not there.path.ends_with(".mca"), "chunks were saved without it: {there.path}") }
+    clear_folder(world)
+    told(session(exe, startup, 0, "diamond_block"), ["islands 1.0.0 generates part of each new chunk in {EVERYWHERE} from now on."])
+    assert(pinned(world) == ["islands 1.0.0"], "{pinned(world)}")
+
+    // The same again: nothing's said or written. What a crash between the write and the move leaves
+    // beside it doesn't count.
+    let kept = read(file)!
+    let beside = "{file}-1234.tmp"
+    write(beside, kept[..kept.len() / 2].copy())!
+    told(session(exe, startup, 1600, "diamond_block"), [])
+    assert(read(file)! == kept, "the file was written again")
+    remove_file(beside)!
+
+    // Another plugin claims the dimension with a higher priority. The first goes on, and in a replay.
+    copy_file(fixtures, startup, "rival.{ext}")
+    version(startup, "rival", "3.1.0")
+    settings(startup, true)
+    told(session(exe, startup, 3200, "diamond_block"), [])
+    assert(read(file)! == kept, "a plugin that generates nothing is pinned")
+    let said = replayed(exe, startup)
+    assert(said.contains("using islands instead of rival"), "the replay doesn't go on with the first plugin:\n{said}")
+    settings(startup)
+
+    version(startup, "islands", "2.0.0")
+    told(session(exe, startup, 4800, "diamond_block"), ["islands generated part of the chunks in {EVERYWHERE} with version 1.0.0, and is now version 2.0.0."])
+    assert(pinned(world) == ["islands 2.0.0"], "{pinned(world)}")
+
+    // A dimension opened while the server runs is pinned as it opens.
+    copy_file(fixtures, startup, "maker.{ext}")
+    copy_file(fixtures, startup, String("maker.toml"))
+    told(session(exe, startup, 0, "diamond_block", "maker:w", "maker:make"), [String("islands 2.0.0 generates part of each new chunk in maker:w from now on.")])
+    assert(pinned(world, " maker:w") == ["islands 2.0.0"], "{pinned(world, " maker:w")}")
+    // One that claims the stage everywhere doesn't take over either, and the start says who goes on in a
+    // dimension that neither of them names. `w` isn't flat like the rest, where no stage claim runs.
+    copy_file(fixtures, startup, "late.{ext}")
+    version(startup, "late", "1.0.0")
+    told(session(exe, startup, 1600, "diamond_block", "maker:w", "maker:make"), ["World generation conflict (minecraft:the_nether): using islands instead of late."])
+    assert(pinned(world, " maker:w") == ["islands 2.0.0"], "{pinned(world, " maker:w")}")
+    remove_file(join(startup.copy(), "plugins/late.{ext}"))!
+    remove_file(join(startup.copy(), "plugins/late.toml"))!
+    remove_file(join(startup.copy(), "plugins/maker.{ext}"))!
+    remove_file(join(startup.copy(), "plugins/maker.toml"))!
+
+    // It's gone, and the other takes its place in the Overworld, which is said once. Where nothing
+    // does, each start says it.
+    remove_file(join(startup.copy(), "plugins/islands.{ext}"))!
+    remove_file(join(startup.copy(), "plugins/islands.toml"))!
+    let gone = String("islands 2.0.0 generated part of the chunks in minecraft:the_nether, minecraft:the_end, and now it doesn't")
+    told(session(exe, startup, 6400, "gold_block"), [gone.copy(), String("rival now generates part of the chunks in minecraft:overworld in place of islands 2.0.0."), String("rival 3.1.0 generates part of each new chunk in minecraft:overworld from now on.")])
+    assert(pinned(world, " maker:w") == ["rival 3.1.0"], "{pinned(world, " maker:w")}")
+    // Then that one goes on before a third with a higher priority, and before the first if it's back.
+    copy_file(fixtures, startup, "third.{ext}")
+    version(startup, "third", "1.0.0")
+    told(session(exe, startup, 8000, "gold_block"), [gone])
+    assert(pinned(world, " maker:w") == ["rival 3.1.0"], "{pinned(world, " maker:w")}")
+    copy_file(fixtures, startup, "islands.{ext}")
+    version(startup, "islands", "2.0.0")
+    told(session(exe, startup, 9600, "gold_block"), [])
+    for id in ["third", "rival"] {
+        remove_file(join(startup.copy(), "plugins/{id}.{ext}"))!
+        remove_file(join(startup.copy(), "plugins/{id}.toml"))!
+    }
+
+    // A damaged file stops the start, and stays.
+    let cut = read(file)![..40].copy()
+    write(file, cut.copy())!
+    var console = Console { server: started(exe, startup) }
+    _ = console.end()
+    if console.heard(0, "Done (") or not console.heard(0, "which says which plugins generate it, can't be used") { console.give_up("a damaged file didn't stop the start") }
+    assert(read(file)! == cut, "the damaged file was changed")
+
+    copy_file(fixtures, startup, "maker.{ext}")
+    copy_file(fixtures, startup, String("maker.toml"))
+    settings(startup, true)
+    clear_folder(world)
+    clear_folder(join(startup.copy(), "recordings"))
+    unsaved(exe, startup)
+    settings(startup)
+    remove_file(join(startup.copy(), "plugins/islands.{ext}"))!
+    remove_file(join(startup.copy(), "plugins/islands.toml"))!
+    clear_folder(world)
+    disabled(exe, startup, fixtures)
+    clear_folder(startup)
+}
+
+fn copy_file(fixtures: String, startup: String, name: String) {
+    write(join(startup, "plugins/{name}"), read(join(fixtures, name.copy()))!)!
+}
+
+pub fn main() {
+    if variable("CALCITE_CI_ROLE") == some(String("server")) {
+        if let err(e) = server_main() {
+            eprintln(e)
+            exit(1)
+        }
+        return
+    }
+    if let root = variable(PREBUILT) {
+        run(join(root, "plugins"))
+        println("ok")
+        return
+    }
+    let made = temp_dir()!
+    // The second names the dimension, which comes before a claim on all of them too.
+    assert(build_plugin(made.copy(), "islands", code("*", 0, "diamond_block"), "\"providers\""), "building the fixtures needs calx")
+    assert(build_plugin(made.copy(), "rival", code("minecraft:overworld", 10, "gold_block"), "\"providers\""), "building the fixtures needs calx")
+    assert(build_plugin(made.copy(), "third", code("minecraft:overworld", 20, "emerald_block"), "\"providers\""), "building the fixtures needs calx")
+    let staged = code("*", 20, "emerald_block").replace("abi.provider_claim(ctx, PROVIDER_WORLDGEN, ", "abi.worldgen_claim(ctx, ").replace("20, mut claim", "20, 4, mut claim").replace(", PROVIDER_WORLDGEN\}", "\}")
+    assert(build_plugin(made.copy(), "late", staged, "\"providers\""), "building the fixtures needs calx")
+    let failing = code("*", 0, "diamond_block").replace("import std.bytes", "import calcite.\{StageInfo\}\nimport std.bytes").replace("    var block = 0u32", FAILS)
+    assert(build_plugin(made.copy(), "far", failing, "\"providers\""), "building the fixtures needs calx")
+    assert(build_plugin(made.copy(), "low", code("*", -5, "gold_block"), "\"providers\""), "building the fixtures needs calx")
+    assert(build_plugin(made.copy(), "maker", String(MAKER), "\"commands\", \"world_write\", \"whole_world\", \"dynamic_worlds\", \"persistence\"", api: "1.20"), "building the fixtures needs calx")
+    let plugins = join(made.copy(), "plugins")
+    if let root = variable(PUBLISH) {
+        make_dir_all(root.copy())!
+        copy_dir_all(plugins, join(root, "plugins"))!
+    } else {
+        run(plugins)
+    }
+    remove_dir_all(made)!
+    println("ok")
+}
