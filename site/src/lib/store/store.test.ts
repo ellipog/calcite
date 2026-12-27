@@ -606,7 +606,7 @@ test('the store has one list of projects and one of creators, without counts', (
 		assert.match(nav, /^<nav class="tabs"/);
 		assert.match(nav, new RegExp(`<a(?=[^>]*aria-current="page")(?=[^>]*href="${active}")[^>]*>`));
 		assert.equal(nav.match(/aria-current/g)?.length, 1);
-		assert.match(nav, />Plugins<\/a>.*>Creators<\/a>/);
+		assert.match(nav, />Plugins <\/a>.*>Creators <\/a>/);
 		assert.doesNotMatch(nav, /Mod ports/i);
 		assert.doesNotMatch(nav, /<small|target="_blank"/);
 		// a page inside a list marks the list, not itself
@@ -640,7 +640,7 @@ test('the browse page has every project, and the type filter narrows it to plugi
 	assert.equal(cards(all).length, projects.length);
 	assert.equal(cards(all).filter((c) => c.includes('<span class="port-tag">Mod port</span>')).length, ports.length);
 	for (const p of projects) assert.ok(all.includes(`href="/plugins/${p.id}"`), p.id);
-	assert.match(all, new RegExp(`<legend>Type</legend><button type="button" aria-pressed="false"><span>Plugins</span><span class="n">${projects.length - ports.length}</span></button><button type="button" aria-pressed="false"><span>Mod ports</span><span class="n">${ports.length}</span>`));
+	assert.match(all, new RegExp(`<legend>Type</legend> <button type="button" aria-pressed="false"><span>Plugins</span> <span class="n">${projects.length - ports.length}</span> </button><button type="button" aria-pressed="false"><span>Mod ports</span> <span class="n">${ports.length}</span>`));
 	assert.ok(all.includes('class="campaign strip"') && !all.includes('class="chip"'));
 
 	const only = render('ports');

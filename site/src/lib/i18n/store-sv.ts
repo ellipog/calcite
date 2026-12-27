@@ -36,7 +36,7 @@ export const STORE_SV: StoreDict = {
 		noSavedPorts: 'Inga sparade porterade moddar',
 		browseAll: 'Visa alla',
 	},
-	card: { downloads: 'Nedladdningar', save: 'Spara', saved: 'Sparad', unsave: 'Ta bort från sparade', saveNamed: 'Spara {name}', more: '+{n} till', less: 'Visa färre' },
+	card: { downloads: 'Nedladdningar', updated: 'Uppdaterad {when}', save: 'Spara', saved: 'Sparad', unsave: 'Ta bort från sparade', saveNamed: 'Spara {name}', more: '+{n} till', less: 'Visa färre' },
 	clients: { vanilla: 'Vanilla-klient' },
 	port: { tag: 'Porterad modd', unofficial: 'Inofficiell', confirmed: 'Bekräftat officiell' },
 	byline: 'Pluginer och porterade moddar från {name}.',

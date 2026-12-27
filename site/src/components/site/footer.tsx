@@ -35,45 +35,45 @@ export function SiteFooter({ locale = DEFAULT_LOCALE }: { locale?: Locale }) {
 						<Mark size={40} />
 					</Link>
 					<div className="grid min-w-0 justify-items-start gap-3">
-						<p className="max-w-[34ch] text-[15px] leading-normal">{d.footer.blurb}</p>
+						<p className="max-w-[34ch] text-[15px] leading-normal">{d.footer.blurb}</p>{' '}
 						<LangSwitcher />
 					</div>
-				</div>
+				</div>{' '}
 				<div className="grid grid-cols-2 gap-10">
 					<nav aria-label={d.footer.theSite}>
-						<p className="label mb-3">{d.footer.theSite}</p>
+						<p className="label mb-3">{d.footer.theSite}</p>{' '}
 						<ul className="grid gap-2 text-[15px]">
 							{nav.map((n) => (
 								<li key={n.href}>
 									<Link href={n.href} className="link">
 										{n.label}
-									</Link>
+									</Link>{' '}
 								</li>
 							))}
 						</ul>
-					</nav>
+					</nav>{' '}
 					<nav aria-label={d.footer.elsewhere}>
-						<p className="label mb-3">{d.footer.elsewhere}</p>
+						<p className="label mb-3">{d.footer.elsewhere}</p>{' '}
 						<ul className="grid gap-2 text-[15px]">
 							{out.map((n) => (
 								<li key={n.href}>
 									<a href={n.href} className="link">
 										{n.label}
-									</a>
+									</a>{' '}
 								</li>
 							))}
 						</ul>
 					</nav>
 				</div>
 			</div>
-			<Ground />
+			<Ground />{' '}
 			<div className="rule-t">
 				<div className="wrap flex flex-wrap items-center justify-between gap-x-8 gap-y-2 py-6 font-mono text-xs leading-[1.6]">
 					<a href={SITE.studio} className="inline-flex items-center gap-2">
 						<AaenMark size={16} />
 						<span className="link">{d.footer.aaenCredit}</span>
-					</a>
-					<p>{d.footer.licenseLine}</p>
+					</a>{' '}
+					<p>{d.footer.licenseLine}</p>{' '}
 					<p>{d.site.notMojang}</p>
 				</div>
 			</div>

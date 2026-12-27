@@ -36,7 +36,7 @@ export const STORE_NB: StoreDict = {
 		noSavedPorts: 'Ingen lagrede porterte mods',
 		browseAll: 'Vis alle',
 	},
-	card: { downloads: 'Nedlastinger', save: 'Lagre', saved: 'Lagret', unsave: 'Fjern fra lagrede', saveNamed: 'Lagre {name}', more: '+{n} til', less: 'Vis færre' },
+	card: { downloads: 'Nedlastinger', updated: 'Oppdatert {when}', save: 'Lagre', saved: 'Lagret', unsave: 'Fjern fra lagrede', saveNamed: 'Lagre {name}', more: '+{n} til', less: 'Vis færre' },
 	clients: { vanilla: 'Vanilla-klient' },
 	port: { tag: 'Portert mod', unofficial: 'Uoffisiell', confirmed: 'Bekreftet offisiell' },
 	byline: 'Plugins og porterte mods fra {name}.',

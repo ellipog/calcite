@@ -36,7 +36,7 @@ export interface StoreDict {
 		noSavedPorts: string;
 		browseAll: string;
 	};
-	card: { downloads: string; save: string; saved: string; unsave: string; saveNamed: string; more: string; less: string };
+	card: { downloads: string; updated: string; save: string; saved: string; unsave: string; saveNamed: string; more: string; less: string };
 	clients: { vanilla: string };
 	port: { tag: string; unofficial: string; confirmed: string };
 	/** A creator's description when their profile has no bio. */
@@ -427,7 +427,7 @@ export const STORE_EN: StoreDict = {
 		noSavedPorts: 'No saved mod ports',
 		browseAll: 'Browse all',
 	},
-	card: { downloads: 'Downloads', save: 'Save', saved: 'Saved', unsave: 'Remove from saved', saveNamed: 'Save {name}', more: '+{n} more', less: 'Less' },
+	card: { downloads: 'Downloads', updated: 'Updated {when}', save: 'Save', saved: 'Saved', unsave: 'Remove from saved', saveNamed: 'Save {name}', more: '+{n} more', less: 'Less' },
 	clients: { vanilla: 'Vanilla client' },
 	port: { tag: 'Mod port', unofficial: 'Unofficial', confirmed: 'Confirmed official' },
 	byline: 'Plugins and mod ports by {name}.',
