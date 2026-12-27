@@ -6,7 +6,8 @@
 # MINECRAFT_VERSION: `latest` (the newest nightly from main) or a Minecraft version Calcite has
 # builds for, such as 26.3, which installs the newest build for that version. The versions come
 # from the release list on calcitemc.com, so a new one needs no egg change.
-# CALCITE_BUILD: `latest`, or a release tag such as nightly-2026-12-13, which is installed in
+# CALCITE_BUILD: `latest`, `release` for the newest stable release, or one release: a tag such as
+# nightly-2026-12-13, or a stable release's number such as 1.0.0. All but `latest` are installed in
 # place of what MINECRAFT_VERSION picks.
 # CALCITE_CPU: `auto`, `standard` or `legacy`, for the x86-64 archive.
 #
@@ -88,6 +89,31 @@ valid_tag() {
 # What `latest` may resolve to: a nightly from main, nightly-YYYY-MM-DD or nightly-YYYY-MM-DD.N.
 nightly_tag() {
     [[ "$1" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}(\.[0-9]+)?$ ]]
+}
+
+# A stable release's tag, such as v1.0.0.
+stable_tag() {
+    [[ "$1" =~ ^v[0-9]{1,4}(\.[0-9]{1,4}){2}$ ]]
+}
+
+# The newest stable release's tag, or nothing: the first one in the release list on calcitemc.com,
+# or else the one GitHub has as the latest, as the list goes without them when the site gets no
+# answer from GitHub. `none` is that the list has none, and GitHub names none. As for
+# `latest`, a list that doesn't parse as a whole counts as no list, and the tag is checked whole.
+newest_stable() {
+    local t latest
+    t=$(curl -fsSL --retry 3 --max-time 30 "$RELEASES" |
+        jq -rs 'if length == 1 and (.[0].lines | type) == "array" then .[0] else error end
+            | .releases[0].tag // "none"
+            | if type == "string" and test("\\A(none|v[0-9]{1,4}(\\.[0-9]{1,4}){2})\\z") then . else error end' \
+            2> /dev/null) || t=""
+    if ! stable_tag "$t"; then
+        latest=$(curl -fsSL --retry 3 --max-time 30 "$REPO/releases/latest/download/nightly.json" |
+            jq -rs 'if length == 1 then .[0].tag else empty end
+                | select(type == "string" and test("\\Av[0-9]{1,4}(\\.[0-9]{1,4}){2}\\z"))' 2> /dev/null) || latest=""
+        t=${latest:-$t}
+    fi
+    printf '%s\n' "$t"
 }
 
 # A Minecraft version as Calcite's releases name one, such as 26.3 or 1.21.11.
@@ -203,7 +229,14 @@ esac
 
 if [ "$BUILD" != latest ]; then
     TAG="$BUILD"
-    valid_tag "$TAG" || fail "CALCITE_BUILD is \"$TAG\", which is not a release tag. Use latest or a tag from $REPO/releases, such as nightly-2026-12-13."
+    if [ "$BUILD" = release ]; then
+        TAG=$(newest_stable)
+        [ "$TAG" != none ] || fail "Calcite has no stable release yet. Use latest for the newest nightly."
+        stable_tag "$TAG" || fail "could not find the newest stable Calcite release."
+    elif stable_tag "v$BUILD"; then
+        TAG="v$BUILD"
+    fi
+    valid_tag "$TAG" || fail "CALCITE_BUILD is \"$TAG\", which is not a release tag. Use latest, release, or a tag from $REPO/releases, such as nightly-2026-12-13."
     if [ "$VERSION" != latest ]; then
         echo "CALCITE_BUILD is $TAG, so it is installed and the Minecraft version ($VERSION) is not used."
     fi
@@ -241,6 +274,13 @@ else
     echo "Minecraft $VERSION: the newest build is $TAG"
 fi
 
+if stable_tag "$TAG"; then
+    have=$(head -n 1 "$SERVER/.calcite-build" 2> /dev/null) || have=""
+    if nightly_tag "$have"; then
+        echo "This server has $have. $TAG may be older, and may not read everything that one saved. Back up the world before you start it."
+    fi
+fi
+
 echo "Installing Calcite $TAG ($ASSET)"
 
 WORK=$(mktemp -d)
@@ -248,7 +288,7 @@ URL="$REPO/releases/download/$TAG"
 
 code=$(curl -sSL --retry 3 --max-time 60 -o "$WORK/SHA256SUMS" -w '%{http_code}' "$URL/SHA256SUMS" || true)
 if [ "$code" = 404 ]; then
-    fail "there is no Calcite release named $TAG. Use latest or a tag from $REPO/releases (nightlies are kept for 30 days)."
+    fail "there is no Calcite release named $TAG. Use latest, release, or a tag from $REPO/releases (nightlies are kept for 30 days)."
 elif [ "$code" != 200 ]; then
     fail "could not download $URL/SHA256SUMS (HTTP $code)."
 fi

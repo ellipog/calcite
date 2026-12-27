@@ -213,10 +213,11 @@ pub struct Wisps {
 @entity("wisps:wisp", on_physics: "wisp_move", on_hurt: "wisp_hurt")
 pub struct Wisp {
     pub template: String = "minecraft:interaction"
-    pub width: f32 = 1.0f32
-    pub height: f32 = 1.0f32
-    pub eye_height: f32 = 0.85f32
+    pub width: f32 = 0.0f32
+    pub height: f32 = 0.0f32
+    pub eye_height: f32 = 0.0f32
     pub summonable: bool = true
+    pub data: String = #"[{name: 'width', index: 8, serializer: 3, codec: 'float', default: 1.0f}, {name: 'height', index: 9, serializer: 3, codec: 'float', default: 1.0f}]"#
 }
 
 fn wisp_move(_ctx: RegionCtx, call: EntityPhysicsCall) -> Vec3? ! AbiError {
@@ -342,7 +343,5 @@ The server never makes such a recipe in a furnace or stonecutter. It makes it in
 The server keeps each answer and asks again only for another grid, after `/reload`, or once the live instance has started anew, so an answer can depend only on the input. The calls come with no player, and a plugin that fails makes nothing. `live_craft` passes over these recipes for grids the server hasn't asked about yet.
 
 Blocks and entities that keep state in memory and act every tick are in [Live instances](live-instance.md).
-
-
 
 Reference: [registry](api/registry.md).

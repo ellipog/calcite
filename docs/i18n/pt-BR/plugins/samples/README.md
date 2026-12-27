@@ -1,11 +1,11 @@
 ---
 title: Addons de exemplo
-description: Homes, Filtro de chat, Pedidos de teletransporte, Coração de zumbi e Supply drop compilam com o SDK de plugins.
+description: Homes, Filtro de chat, Pedidos de teletransporte, Coração de zumbi, Supply drop e Keeper compilam com o SDK de plugins.
 ---
 
 # Addons de exemplo
 
-Estes cinco plugins compilam como bibliotecas nativas ou como WebAssembly com o SDK de plugins. O Calcite testa as duas versões em um servidor de testes. A [API de host para plugins](../api/HOST_API.md) e os guias dela explicam os atributos e as chamadas que eles usam.
+Estes seis plugins compilam como bibliotecas nativas ou como WebAssembly com o SDK de plugins. O Calcite testa as duas versões em um servidor de testes. A [API de host para plugins](../api/HOST_API.md) e os guias dela explicam os atributos e as chamadas que eles usam.
 
 | Addon | O que testa | Arquivo |
 | --- | --- | --- |
@@ -14,6 +14,7 @@ Estes cinco plugins compilam como bibliotecas nativas ou como WebAssembly com o 
 | Coração de zumbi (drop customizado de mob) | Eventos de entidade e de loot, criação de um item | [`zombieheart/zombieheart.calx`](../../../../../plugins/samples/zombieheart/zombieheart.calx) |
 | Pedidos de teletransporte (teletransporte entre regiões) | Mensagens entre instâncias de região, passagem de um jogador para outra região | [`tpa/tpa.calx`](../../../../../plugins/samples/tpa/tpa.calx) |
 | Supply drop (evento temporizado no mundo) | Agendador, a instância global, broadcast para todas as regiões | [`supplydrop/supplydrop.calx`](../../../../../plugins/samples/supplydrop/supplydrop.calx) |
+| Keeper (proteção, registro e edição) | Áreas protegidas, histórico de alterações, edições do mundo em fila e como desfazê-las | [`keeper/keeper.calx`](../../../../../plugins/samples/keeper/keeper.calx) |
 
 Por padrão, um plugin recebe as capacidades que o manifesto dele solicita. Onde um exemplo abaixo precisa de uma concessão, isso só vale com `require-trusted-plugins=true`. Veja [Capacidades e orçamentos](../../docs/plugins/capabilities-and-budgets.md).
 
@@ -31,11 +32,21 @@ Coração de zumbi adiciona um item comestível, feito de corante vermelho, ao s
 
 Supply drop coloca baús com saque perto de jogadores conectados e remove os que expiram sem serem abertos. Em `supplydrop/`, execute `calx build --plugin supplydrop.calx` ou `calx build --target wasm32 supplydrop.calx`. [Empacote o binário](../../docs/plugins/packaging.md) com [`supplydrop.toml`](../../../../../plugins/samples/supplydrop/supplydrop.toml) como `plugin.toml`. Inclua a pasta `data/` fornecida em um pacote nativo ou copie-a para `plugins/supplydrop/data/` para qualquer uma das duas versões. Com `require-trusted-plugins=true`, a pasta `data/` do próprio pacote só é carregada se o plugin estiver em `trusted-plugins`. Configure `every` e `lifetime` em ticks, `min_players`, `radius` em blocos e `loot` em `plugins/supplydrop/config.toml`. Se a coluna escolhida não estiver disponível, a entrega tenta a coluna do jogador. Uma caixa expirada espera até haver um jogador em uma região que possa alterá-la.
 
+## Keeper {#keeper}
+
+O Keeper protege uma área configurada com `world_guards_set`. Com `world_changes_watch` e `world_changes_read`, grava no log do servidor cada alteração de bloco nesse mundo, incluindo o conteúdo de contêineres e entidades de bloco. Ele coloca na fila uma edição de um bloco com `world_edit`. O comando `/keeper undo` usa os registros de reversão para desfazer a edição. Em `keeper/`, execute `calx build --plugin keeper.calx` ou `calx build --target wasm32 keeper.calx`, instale o binário ao lado de [`keeper.toml`](../../../../../plugins/samples/keeper/keeper.toml) e defina a área em `plugins/keeper/config.toml`. Com `require-trusted-plugins=true`, conceda `action_audit` e `world_write` em `[plugins.keeper]` no arquivo `plugins/capabilities.toml`. Os comandos usam `keeper.admin`. Consulte [`keeper/README.md`](../../../../../plugins/samples/keeper/README.md) para ver a área, a linha de log e as ações que a proteção permite ou bloqueia.
+
 ## Pack links {#pack-links}
 
 O Pack links publica pacotes de recursos e dá aos jogadores links para baixá-los. `/pack` lista os pacotes, e um clique baixa o pacote no navegador. O comando usa `packlink.use`.
 
 Compile [`packlink.calx`](../../../../../plugins/samples/packlink/packlink.calx) em `packlink/` com `calx build --plugin packlink.calx` ou `calx build --target wasm32 packlink.calx`. Instale o binário ao lado de [`packlink.toml`](../../../../../plugins/samples/packlink/packlink.toml). Coloque zips prontos, ou pastas com um `pack.mcmeta`, em `plugins/packlink/files/`, e escreva os nomes em `plugins/packlink/config.toml`, por exemplo `packs = ["blocks.zip", "sounds"]`. Os jogadores baixam pela própria porta do jogo. Veja [Pacotes de recursos](../../docs/plugins/resource-packs.md).
+
+## Web link {#web-link}
+
+O Web link coloca as páginas de um programa desta máquina no endereço pelo qual os jogadores entram e dá a eles um link. `/web` mostra o link, e um clique o abre no navegador. O comando usa `weblink.use`.
+
+Compile [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx) em `weblink/` com `calx build --plugin weblink.calx` ou `calx build --target wasm32 weblink.calx`. Instale o binário ao lado de [`weblink.toml`](../../../../../plugins/samples/weblink/weblink.toml). Em `plugins/weblink/config.toml`, defina `path`, por exemplo `"/"`, e o endereço do programa em `address`, por exemplo `"127.0.0.1:8000"`. Com `require-trusted-plugins=true`, é preciso conceder `web` a ele. Veja [Páginas web](../../docs/plugins/web-pages.md).
 
 ## Demonstração para clientes com mods {#modded-client-showcase}
 

@@ -1,11 +1,11 @@
 ---
 title: 示例扩展
-description: 家园传送、聊天过滤器、传送请求、僵尸之心和空投补给均可用插件 SDK 构建。
+description: 家园传送、聊天过滤器、传送请求、僵尸之心、空投补给和 Keeper 均可用插件 SDK 构建。
 ---
 
 # 示例扩展
 
-这五个插件可以用插件 SDK 构建为原生库或 WebAssembly。Calcite 会在测试服务器上测试两种构建。[插件宿主 API](../api/HOST_API.md) 及其指南介绍了它们使用的属性和调用。
+这六个插件可以用插件 SDK 构建为原生库或 WebAssembly。Calcite 会在测试服务器上测试两种构建。[插件宿主 API](../api/HOST_API.md) 及其指南介绍了它们使用的属性和调用。
 
 | 扩展 | 重点验证 | 文件 |
 | --- | --- | --- |
@@ -14,6 +14,7 @@ description: 家园传送、聊天过滤器、传送请求、僵尸之心和空�
 | 僵尸之心 (自定义生物掉落) | 实体与战利品事件、创建自定义物品 | [`zombieheart/zombieheart.calx`](../../../../../plugins/samples/zombieheart/zombieheart.calx) |
 | 传送请求 (跨区域传送) | 区域实例间消息传递、跨区域移交玩家 | [`tpa/tpa.calx`](../../../../../plugins/samples/tpa/tpa.calx) |
 | 空投补给 (定时世界事件) | 调度器、全局实例、向所有区域广播 | [`supplydrop/supplydrop.calx`](../../../../../plugins/samples/supplydrop/supplydrop.calx) |
+| Keeper（保护、记录和编辑） | 区域保护、变更日志、世界编辑任务的排队与撤销 | [`keeper/keeper.calx`](../../../../../plugins/samples/keeper/keeper.calx) |
 
 默认情况下，插件会获得其清单申请的能力。下文提到示例需要授予时，仅指设为 `require-trusted-plugins=true` 的情况。见[能力与预算](../../docs/plugins/capabilities-and-budgets.md)。
 
@@ -31,11 +32,21 @@ description: 家园传送、聊天过滤器、传送请求、僵尸之心和空�
 
 空投补给在在线玩家附近放置战利品箱，移除到期仍未打开的箱子。在 `supplydrop/` 中运行 `calx build --plugin supplydrop.calx` 或 `calx build --target wasm32 supplydrop.calx`。将 [`supplydrop.toml`](../../../../../plugins/samples/supplydrop/supplydrop.toml) 作为 `plugin.toml`，与[构建结果一起打包](../../docs/plugins/packaging.md)。将附带的 `data/` 目录放入原生包，或复制到 `plugins/supplydrop/data/` 供任一运行时使用。设为 `require-trusted-plugins=true` 时，只有插件列在 `trusted-plugins` 中，才会加载包自带的 `data/`。在 `plugins/supplydrop/config.toml` 中设置以刻为单位的 `every` 和 `lifetime`、`min_players`、以方块为单位的 `radius`，以及 `loot`。如果选定的列不可用，空投会改用玩家所在的列。过期的箱子会等到有玩家位于可以编辑它的区域时再移除。
 
+## Keeper {#keeper}
+
+Keeper 使用 `world_guards_set` 保护一个预先配置的长方体区域，并通过 `world_changes_watch` 和 `world_changes_read` 将该世界的每次方块变更写入服务器日志，包括容器和方块实体的内容。它使用 `world_edit` 将单个方块的编辑操作加入队列，`/keeper undo` 则根据撤销记录还原该方块。在 `keeper/` 下运行 `calx build --plugin keeper.calx` 或 `calx build --target wasm32 keeper.calx`，将二进制文件安装到 [`keeper.toml`](../../../../../plugins/samples/keeper/keeper.toml) 所在的目录，然后在 `plugins/keeper/config.toml` 中设置保护区域。启用 `require-trusted-plugins=true` 时，需要在 `plugins/capabilities.toml` 的 `[plugins.keeper]` 下授予 `action_audit` 和 `world_write`。命令使用 `keeper.admin` 权限。有关保护区域、日志行以及保护规则允许和拒绝的操作，请参阅 [`keeper/README.md`](../../../../../plugins/samples/keeper/README.md)。
+
 ## Pack links {#pack-links}
 
 Pack links 发布资源包并向玩家提供下载链接。`/pack` 列出资源包，点击即可在浏览器中下载。该命令使用 `packlink.use`。
 
 在 `packlink/` 中使用 `calx build --plugin packlink.calx` 或 `calx build --target wasm32 packlink.calx` 构建 [`packlink.calx`](../../../../../plugins/samples/packlink/packlink.calx)，并将二进制文件放在 [`packlink.toml`](../../../../../plugins/samples/packlink/packlink.toml) 旁边。将已打包好的 zip 或包含 `pack.mcmeta` 的目录放入 `plugins/packlink/files/`，并在 `plugins/packlink/config.toml` 中写明名称，例如 `packs = ["blocks.zip", "sounds"]`。玩家从游戏自身的端口下载。参见[资源包](../../docs/plugins/resource-packs.md)。
+
+## Web link {#web-link}
+
+Web link 把本机上某个程序的网页放到玩家加入服务器所用的地址上，并向玩家提供链接。`/web` 显示该链接，点击即可在浏览器中打开。该命令使用 `weblink.use`。
+
+在 `weblink/` 中使用 `calx build --plugin weblink.calx` 或 `calx build --target wasm32 weblink.calx` 构建 [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx)，并将二进制文件放在 [`weblink.toml`](../../../../../plugins/samples/weblink/weblink.toml) 旁边。在 `plugins/weblink/config.toml` 中设置 `path`（例如 `"/"`）和程序的 `address`（例如 `"127.0.0.1:8000"`）。设为 `require-trusted-plugins=true` 时，需要授予它 `web`。参见[网页](../../docs/plugins/web-pages.md)。
 
 ## 模组客户端示例 {#modded-client-showcase}
 

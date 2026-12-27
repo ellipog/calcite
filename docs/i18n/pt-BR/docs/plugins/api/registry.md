@@ -73,7 +73,7 @@ Codifica receitas ativas para clientes modificados. Inclui receitas compatíveis
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 427 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | vinculada à versão do protocolo |
+| 431 | 1.37 | global, region, net, server, live | `modded_clients` | `raw_packets` | vinculada à versão do protocolo |
 
 ```c
 int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
@@ -82,7 +82,7 @@ int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, s
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `serializers` | `str` | IDs com namespace dos serializadores compatíveis com o cliente, separados por espaços. Limite de 32 KiB. |
-| `offset` | `u64` | Primeiro byte a ler. Cada chamada retorna até 1 MiB. Avance pelo número de bytes recebidos até o resultado ficar vazio, mantendo os demais argumentos e a tabela de receitas. |
+| `offset` | `u64` | Primeiro byte a ler. Cada chamada retorna até 1 MiB. Avance pelo número de bytes recebidos até o resultado ficar vazio, mantendo os demais argumentos. Leia tudo em um único callback, pois as receitas podem mudar entre um e outro. |
 
 Resultado: `bytes`. A quantidade de grupos como VarInt. Cada grupo contém o ID do serializador, a quantidade de receitas como VarInt e, para cada receita, seu ID e o corpo do codec de rede vanilla.
 
@@ -92,7 +92,7 @@ Codifica receitas ativas para clientes modificados. Inclui receitas compatíveis
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 429 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | vinculada à versão do protocolo |
+| 433 | 1.37 | global, region, net, server, live | `modded_clients` | `raw_packets` | vinculada à versão do protocolo |
 
 ```c
 int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
@@ -100,6 +100,6 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `offset` | `u64` | Primeiro byte a ler. Cada chamada retorna até 1 MiB. Avance pelo número de bytes recebidos até o resultado ficar vazio, mantendo os demais argumentos e a tabela de receitas. |
+| `offset` | `u64` | Primeiro byte a ler. Cada chamada retorna até 1 MiB. Avance pelo número de bytes recebidos até o resultado ficar vazio, mantendo os demais argumentos. Leia tudo em um único callback, pois as receitas podem mudar entre um e outro. |
 
 Resultado: `bytes`. Quantidade de tipos e seus IDs de registro em VarInt, seguidos da quantidade de receitas em VarInt. Cada receita contém seu identificador, o ID do serializador em VarInt e o corpo do codec de rede vanilla.

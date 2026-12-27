@@ -14,6 +14,7 @@ import {
 	dailyRate,
 	dates,
 	METRICS,
+	ownUploads,
 	PERIODS,
 	points,
 	rate,
@@ -25,7 +26,7 @@ import {
 	type Metric,
 	type Period,
 } from '@/lib/store/analytics';
-import { utc } from '@/lib/store/admin';
+import { formatTimestamp } from '@/lib/store/admin';
 import { number } from '@/lib/store/format';
 import { labelOf } from '@/lib/store/studio';
 import { SOURCES, type Source } from '@/lib/store/visits';
@@ -61,7 +62,7 @@ export function Performance() {
 			live = false;
 		};
 	}, [fail]);
-	const list = useMemo(() => (uploads ?? []).filter((u) => !project || u.id === project), [uploads, project]);
+	const list = useMemo(() => ownUploads(uploads ?? [], project), [uploads, project]);
 	const days = useMemo(() => (rows ?? []).filter((r) => !project || r.id === project), [rows, project]);
 	const series = useMemo(() => {
 		const n = 2 * period;
@@ -217,7 +218,7 @@ export function Performance() {
 												{s.releaseStates[state]}
 											</small>
 										)}
-										<small className="when">{utc(intl, u.published_at ?? 0)}</small>
+										<small className="when">{formatTimestamp(intl, u.published_at ?? 0)}</small>
 									</li>
 								);
 							})}

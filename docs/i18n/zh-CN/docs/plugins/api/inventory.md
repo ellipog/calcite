@@ -280,11 +280,11 @@ int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inve
 
 ## crafting_transfer
 
-在游戏阶段的自定义负载处理器中调用，将物品原子地移入玩家当前打开的原版工作台。只使用九个输入槽和主物品栏的 36 个槽。仅在完整摆放成功后更新物品栏并重新计算合成结果。若指定本插件的应答通道，则在应答末尾附加一个字节，成功为 1，拒绝为 0。
+在游戏阶段的自定义负载处理器中调用，将物品原子地移入玩家当前打开的原版工作台。只使用九个输入槽和主物品栏的 36 个槽。仅在完整摆放成功后更新物品栏并重新计算合成结果。若指定本插件的应答通道，则在应答末尾附加一个字节，成功为 1，拒绝为 0。移动之前会先触发 `recipe_book_place`，取消该事件即拒绝此次移动。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 428 | 1.27 | net | `world_write` | `modded_clients` | 不绑定协议版本 |
+| 432 | 1.37 | net | `world_write` | `modded_clients` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);

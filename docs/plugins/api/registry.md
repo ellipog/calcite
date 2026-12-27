@@ -50,7 +50,7 @@ Result: `u32`. The block's first state ID. The rest follow in mixed-radix order.
 
 ## recipe_register
 
-Register a recipe during load. Use the `minecraft:` prefix with `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` or `smithing_trim`. Data packs take precedence. Changes require a server restart. Limits are 256 recipes per plugin and 1024 total. For shaped, shapeless and transmutation recipes, set `player_only` to true to skip automatic crafting and dye mixing. Check player permissions in `craft_item`. The default is false. For a trim, supply a named `pattern` instead of `result`. The server skips recipes with missing patterns.
+Register a recipe during load. Use the `minecraft:` prefix with `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` or `smithing_trim`. Data packs take precedence. Changes require a server restart. Limits are 256 recipes per plugin and 1024 total. For shaped, shapeless and transmutation recipes, set `player_only` to true to skip automatic crafting and dye mixing. Check player permissions in `craft_item`. The default is false. For a trim, supply a named `pattern` instead of `result`. The server skips recipes with missing patterns. Register the custom recipe and its calcite:example example through recipe_register after the serializer. Custom serializer recipes from data packs keep only their type, so examples must be declared through this API.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -73,7 +73,7 @@ Encodes recipes from the active table for modded clients. It includes recipes fr
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 427 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | protocol-pinned |
+| 431 | 1.37 | global, region, net, server, live | `modded_clients` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
@@ -82,7 +82,7 @@ int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, s
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `serializers` | `str` | Space-separated namespaced IDs of client-supported serializers, up to 32 KiB. |
-| `offset` | `u64` | First byte to read. Each call returns up to 1 MiB. Advance by the returned length until empty, keeping the same other arguments and recipe table. |
+| `offset` | `u64` | First byte to read. Each call returns up to 1 MiB. Advance by the returned length until empty, keeping the other arguments the same. Read it all in one callback, as recipes can change in between. |
 
 Result: `bytes`. Group count as a VarInt. Each group contains a serializer identifier and a VarInt recipe count, then each recipe's identifier and vanilla stream codec body.
 
@@ -92,7 +92,7 @@ Encodes the active recipes as vanilla recipe holders, including the recipe types
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 429 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | protocol-pinned |
+| 433 | 1.37 | global, region, net, server, live | `modded_clients` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
@@ -100,6 +100,6 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `offset` | `u64` | First byte to read. Each call returns up to 1 MiB. Advance by the returned length until empty, keeping the same other arguments and recipe table. |
+| `offset` | `u64` | First byte to read. Each call returns up to 1 MiB. Advance by the returned length until empty, keeping the other arguments the same. Read it all in one callback, as recipes can change in between. |
 
 Result: `bytes`. A VarInt count of recipe types followed by their VarInt registry IDs, then a VarInt count of recipe holders followed by each holder's identifier, VarInt serializer registry ID, and vanilla stream codec body.

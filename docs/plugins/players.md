@@ -7,6 +7,8 @@ description: Finding players, reading where they are, and messaging, teleporting
 
 A plugin names a player with a `Player` handle. Handlers get one from the event (`e.player("player")`), and `server_players`, `player_by_name` and `player_by_uuid` look players up. A handle stands for one session: once the player leaves, `player_online` says no and the other calls fail with `stale_handle`.
 
+A player on the death screen is still online. Their inventory, food, XP and advancements can be read, but calls that change these or use the player's entity fail with `stale_handle` until they respawn. Older versions of Calcite refuse the reads too.
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -42,7 +44,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 The plugin requests `events`, `player_admin` and `world_write` in `plugin.toml`, which are granted on request.
 
-Changes are queued and applied in order when the handler returns. Later reads in the same call already see most of them, so `player_game_mode` returns the new mode right after `player_set_game_mode`. The exceptions, such as experience, prefixes and skins, are noted below.
+Changes are queued and applied in order when the handler returns. Later reads in the same call already see most of them, so `player_game_mode` returns the new mode right after `player_set_game_mode`. The exceptions, such as experience, prefixes, suffixes and skins, are noted below.
 
 ## Regions
 
@@ -92,7 +94,7 @@ A handle for a player who is offline but has been seen before works only with `p
 | `player_show_experience(player, level, progress)` | Shows another level and bar in that player's client alone, such as a countdown. Their experience doesn't change. It stays until their real experience is next sent. Show what `player_experience` reads to put it back. | `bad_argument` for a negative level or a progress outside 0 to 1. |
 | `player_merchant_reset(player)` | Draws new offers for the villager whose trading menu the player has open, as vanilla draws a villager's first offers for its profession and level, and shows them to the player with their prices. Applied once the call returns, if the menu is still open. Needs `world_write`. Which villagers may be reset is up to the plugin: read `player_merchant` first. | `not_found` when no trading menu is open. `bad_argument` for a wandering trader's. |
 | `player_set_abilities(player, abilities)` | Changes the abilities and sends them to the client. Needs `player_admin`. | `bad_argument` for flags above 15, flying without may fly, or a speed outside 0 to 1. |
-| `player_kick(player, reason)` | Disconnects the player with a reason. | `unsupported`. |
+| `player_kick(player, reason)` | Disconnects the player with a reason, as `/kick` does. The disconnect is queued: once the handler or callback that made the call returns, `"player_kick"` fires as it does for `/kick`, and a cancel keeps the player here. The caller sees the outcome in its own `"player_kick"` handler. Needs `player_admin`. | `bad_argument` or `bad_layout` for a reason that isn't an NBT text component. `denied` in a `"player_kick"` or `"player_transfer"` handler. `stale_handle` for a player who is leaving. |
 | `player_transfer(player, server, port)` | Sends the player to another server, as `/transfer` does. The send is queued: once the handler or callback that made the call returns, `"player_transfer"` fires as it does for `/transfer`, and a cancel drops the send. The caller sees the outcome in its own `"player_transfer"` handler. Needs `player_admin`. | `bad_argument` for an empty `server` or one over 32767 bytes, or a port outside 1 to 65535. `denied` in a `"player_transfer"` handler. `stale_handle` for a player who is leaving. |
 | `player_connection(player)` | The player's connection, for [custom payloads and raw packets](raw-packets.md). In `player_login` and `configuration_start` handlers, also the player the event is about, who isn't online yet. | `stale_handle` for a player who isn't online or is leaving. |
 | `connection_player(connection)` | The reverse, on the network thread: the player on the connection the current call is about, such as who sent a custom payload. | `wrong_phase` outside a net call, or before the connection is in play. |
@@ -100,8 +102,6 @@ A handle for a player who is offline but has been seen before works only with `p
 `calcite.experience` does the sums. `spendable(xp)` gives the points a player can spend, `to_reach(level)` the points it takes to reach a level, `needed(level)` the points from a level to the next, and `from_points(points)` the `ExperienceStatus` they make. `spend(ctx, player, points)` takes the points only if the player can afford them, and says whether it did. Call it once per player in a call, as it doesn't see changes still waiting. `drop_points(ctx, world, at, points)` drops orbs worth that much.
 
 A teleport fires `"player_teleport"` with its `cause`: a command, an ender pearl, a chorus fruit, a portal or a plugin.
-
-Not in the host yet: `player_kick`. It returns `unsupported`.
 
 ## Player bans
 
@@ -156,10 +156,55 @@ These work in a region or the global instance, on any online player.
 | `player_set_prefix(player, prefix)` | Shows markup before the player's name in chat, in the tab list and in a label above their head, until cleared with `""`. It changes neither teams nor signed chat. Needs `virtual`. | `bad_argument` over 256 bytes. `stale_handle`. |
 | `player_set_prefix_layer(player, prefix)` | The same for a temporary prefix such as `[AFK]`, kept apart from the base prefix. The newest layer goes before older ones and the base prefix. Updating a layer keeps its place, and `""` clears only this plugin's. Layers go when the player disconnects or the plugin unloads or reloads. Needs `virtual`. | `bad_argument` over 256 bytes. `stale_handle`. |
 | `player_prefix(player)` | The prefix plugins give the player, layers included, as an NBT text component. Teams and changes still queued aren't in it. | `stale_handle`. |
+| `player_set_suffix(player, suffix)` | Shows markup after the player's name in chat and in the tab list, after what their team adds. The label above the head is a line of its own over the name, so there it follows the prefix. It changes neither teams nor signed chat. One plugin's suffix shows at a time: the last to set one replaces another plugin's, and `""` clears only this plugin's. Needs `virtual`. | `bad_argument` over 256 bytes, or with a control character such as a line break. `stale_handle`. |
+| `player_suffix(player)` | The suffix plugins gave the player, as an NBT text component. Teams and changes still queued aren't in it. | `stale_handle`. |
 | `player_set_op_level(player, level)` | Gives the player an operator level from 0 to 4 until it's cleared, they disconnect or the plugin unloads. `ops.json` isn't changed. Needs `session_op`. | `bad_argument` outside 0 to 4. `stale_handle`. |
 | `player_clear_op_level(player)` | Removes the plugin's operator level, back to the player's saved one. Needs `session_op`. | `stale_handle`. |
 
 `session_op` is granted when the manifest asks for it, unless the operator denies it. With `require-trusted-plugins=true` it needs a `grant` in `plugins/capabilities.toml`, even for a plugin in `trusted-plugins`. See [capabilities](capabilities-and-budgets.md#capabilities).
+
+A prefix and a suffix last until they're cleared, the player leaves or the plugin is disabled, and stay over a reload of the plugin. A hot restart ends them too, and `"player_join"` doesn't fire after one. So set both when a player joins, on `"hot_restart_adopt"` and whenever their rank changes. Setting what's already there sends nothing.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.attrs.{Access, on, permission, plugin}
+import calcite.kit.{Event, has_permission}
+
+@plugin(id: "badges", name: "Badges", version: "0.1.0", api: "1.26")
+pub struct Badges {
+    staff: Staff
+    member: Member
+    join: Join
+    back: Back
+}
+
+@permission("badges.staff", default: Access.Op)
+pub struct Staff {}
+
+@permission("badges.member", default: Access.Everyone)
+pub struct Member {}
+
+// `[Staff] Steve *` in chat and the tab list. Call it again when a rank changes.
+fn show(ctx: RegionCtx, player: Player) ! AbiError {
+    let staff = try has_permission(ctx, player, "badges.staff")
+    let member = try has_permission(ctx, player, "badges.member")
+    try ctx.player_set_prefix(player, if staff { "<red>[Staff]</red> " } else { "" })
+    try ctx.player_set_suffix(player, if member { " <gold>*</gold>" } else { "" })
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+
+// A hot restart brought them along without a join.
+@on("hot_restart_adopt")
+pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+```
 
 ## Titles, food and books
 

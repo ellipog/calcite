@@ -1,13 +1,77 @@
 ---
-title: Mundos y vanilla
-description: Paridad con vanilla, diferencias intencionadas y migración de mundos.
+title: Pasar de vanilla o Paper a Calcite
+description: Lleva tu mundo de Minecraft desde un servidor vanilla o Paper y de vuelta, mira qué usar en lugar de los plugins de Paper y cómo se compara Calcite con vanilla.
 ---
 
-# Mundos y vanilla
+# Pasar de vanilla o Paper a Calcite
 
-Calcite busca hacer lo mismo que vanilla, bit por bit, en todo aquello que un jugador, una granja o un datapack pueda notar. Las excepciones son los errores y exploits de vanilla, que corrige y documenta.
+Calcite lee y escribe el formato de mundo de vanilla: archivos de región, `level.dat`, datos de los jugadores y el resto. Por eso un mundo puede pasar de un servidor vanilla o Paper a Calcite y volver.
+
+## Mover un mundo {#moving-a-world}
+
+### A Calcite {#to-calcite}
+
+1. Detén el servidor antiguo y copia toda su carpeta en un lugar seguro.
+2. [Instala Calcite](start.md) en una carpeta nueva, inícialo una vez y detenlo.
+3. Borra el mundo nuevo, `world` en la carpeta de Calcite, y copia el antiguo en su lugar. Si tiene otro nombre, pon ese nombre en `level-name`, en `server.properties`.
+4. Para conservar los ajustes y las listas de jugadores, copia también `server.properties`, `ops.json`, `whitelist.json`, `banned-players.json` y `banned-ips.json`.
+5. Inicia Calcite.
+
+Si instalaste como root en Linux, o usas Docker, los archivos copiados tienen que pertenecer al usuario con el que se ejecuta el servidor: `calcite` con el instalador, y uid 1000 en la [imagen de Docker](docker.md#data).
+
+Desde Paper:
+
+- Los plugins de Bukkit, Spigot y Paper no funcionan en Calcite, que tampoco lee sus datos ni los ajustes propios de Paper. Mira [qué usar en su lugar](#plugins-to-use-instead-of-papers).
+- Un mundo de Paper 26.4.1 se abre tal cual. Paper guarda la semilla, las reglas del juego, el clima, la hora, el comerciante ambulante y las funciones programadas en la carpeta de cada dimensión, y Calcite usa los del Overworld para todo el mundo. Los archivos de Paper se quedan como están.
+- Paper anterior a la 26.1 guarda el Nether y el End fuera de la carpeta del mundo. Antes de que Calcite abra el mundo por primera vez, copia `world_nether/DIM-1` y `world_the_end/DIM1` dentro de la carpeta del mundo, como `DIM-1` y `DIM1`. Sin ellos, Calcite crea un Nether y un End nuevos.
+- Si Calcite ya ha abierto un mundo así y nadie ha entrado en su Nether ni en su End nuevos, detenlo y copia las carpetas `region`, `entities` y `poi`, las que haya, de `world_nether/DIM-1` a `world/dimensions/minecraft/the_nether` y de `world_the_end/DIM1` a `world/dimensions/minecraft/the_end`. Así no se traspasan los chunks con carga forzada ni los bordes del mundo.
+
+### De vuelta a vanilla o Paper {#back-to-vanilla-or-paper}
+
+1. Detén Calcite con `stop`. Si se cerró por un fallo, inícialo otra vez y luego detenlo, porque al arrancar devuelve al mundo los últimos momentos antes del fallo.
+2. Copia toda su carpeta en un lugar seguro.
+3. Copia la carpeta del mundo en el otro servidor, en lugar del mundo que haya. Ese servidor tiene que usar la misma versión de Minecraft que Calcite o una más nueva.
+
+Los bloques que añadieron los plugins de Calcite desaparecen allí.
+
+Un mundo que vino de Paper 26.4.1 sigue allí con las reglas de juego, la hora, el tiempo atmosférico y las funciones programadas que Paper guardó por última vez. Lo que se haya cambiado de eso en Calcite no se traspasa.
+
+### Mundos más antiguos {#older-worlds}
+
+Calcite actualiza un mundo de una versión anterior igual que vanilla, con las correcciones de datos de vanilla de 1.9 en adelante; como vanilla, lee cualquier mundo más antiguo como si fuera de 1.9. Un mundo que sigue en el formato McRegion, de antes de 1.2, no se abre. Una vez actualizado, un mundo ya no se abre en la versión antigua.
+
+## Plugins para usar en lugar de los de Paper {#plugins-to-use-instead-of-papers}
+
+Los plugins de Bukkit, Spigot y Paper no funcionan en Calcite. Los de la tabla hacen el mismo trabajo, o parte de él. Instala uno con `/plugin install` y el nombre de la tabla, y luego ejecuta `/restart` ([Instalar plugins](installing-plugins.md)).
+
+| En Paper | En Calcite | Qué hace |
+| --- | --- | --- |
+| Chunky | Integrado: [`/pregen`](../pregen.md) | Genera chunks antes de que lleguen los jugadores, con los subcomandos de Chunky |
+| spark | Integrado: [`/profile`](profiling.md) | Muestra qué consume el tiempo cuando el servidor tiene lag |
+| Anti-xray de Paper, Orebfuscator | Integrado: [`hide-ores`](configuration.md#anti-xray) | Oculta los minerales y cofres a los jugadores hasta que pueden verlos |
+| EssentialsX | [`calcentials`](https://calcitemc.com/es/plugins/calcentials) | Casas, warps, spawn, `/back`, solicitudes de teletransporte, correo, dinero, kits, cárceles, silenciar y AFK |
+| WorldEdit | [`caledit`](https://calcitemc.com/es/plugins/caledit) | Selecciona, coloca, reemplaza, copia, pega y deshace, con pinceles y los archivos `.schem` de WorldEdit. Los comandos llevan una sola barra: `/set`, no `//set` |
+| ViaVersion, ViaBackwards | [`refract`](https://calcitemc.com/es/plugins/refract) | Permite entrar a jugadores con Java Edition 1.8 y posteriores |
+| Geyser, Floodgate | [`bedrock`](https://calcitemc.com/es/plugins/bedrock), [`bedrock_identity`](https://calcitemc.com/es/plugins/bedrock_identity) | Permite entrar a jugadores de Bedrock. El servidor necesita Java 21 para ello, en Windows o Linux con un procesador x86-64. Es una versión preliminar y necesita `hot-restart=false` en `calcite.properties` |
+| dynmap, BlueMap, squaremap | [`atlas`](https://calcitemc.com/es/plugins/atlas) | Un mapa del mundo con los jugadores, en un navegador del propio ordenador del servidor |
+| dynmap, BlueMap, squaremap | [`sunstone`](https://calcitemc.com/es/plugins/sunstone) | Un mapa 3D en el navegador, en la dirección por la que entran los jugadores. Necesita Calcite 1.2 |
+| AuctionHouse, QuickShop | [`mercato`](https://calcitemc.com/es/plugins/mercato) | Subastas, tiendas de cofre e intercambios entre jugadores |
+| PlaceholderAPI | [`placeholderapi`](https://calcitemc.com/es/plugins/placeholderapi) | Marcadores como `%player_name%` para los plugins de Calcite. Las expansiones hechas para Paper no funcionan |
+| SkinsRestorer | [`calskins`](https://calcitemc.com/es/plugins/calskins) | Cambia las skins de los jugadores |
+| Plugins que guardan en una tumba los objetos de quien muere | [`universal_graves`](https://calcitemc.com/es/plugins/universal_graves) | Guarda los objetos y la XP en una tumba donde murió el jugador |
+| GriefPrevention | [`chunkclaim`](https://calcitemc.com/es/plugins/chunkclaim) | Permite a los jugadores reclamar chunks para que otros no puedan construir allí. Solo Windows |
+| DecentHolograms, FancyHolograms | [`fancyholograms`](https://calcitemc.com/es/plugins/fancyholograms) | Textos, objetos y bloques flotantes. Solo Windows |
+| Citizens, FancyNpcs | [`fancynpcs`](https://calcitemc.com/es/plugins/fancynpcs) | Personajes que están en el mundo y ejecutan comandos al hacer clic en ellos. Solo Windows |
+| InvSee++ | [`invseeplusplus`](https://calcitemc.com/es/plugins/invseeplusplus) | Abre el inventario y el cofre de Ender de otro jugador. Solo Windows |
+| TAB, MiniMOTD | [`tabmotd`](https://calcitemc.com/es/plugins/tabmotd) | Texto encima y debajo de la lista de jugadores, y el texto del servidor en la lista de servidores. Solo Windows |
+
+La tienda no tiene ningún plugin para grupos de permisos (como LuckPerms), regiones protegidas (WorldGuard), un registro de cambios de bloques que se puedan revertir (CoreProtect) ni más mundos (Multiverse).
+
+[Software para servidores de Minecraft](https://calcitemc.com/es/minecraft-server-software) compara Calcite con Paper y otros servidores.
 
 ## Cómo se verifica {#how-its-checked}
+
+Calcite busca hacer lo mismo que vanilla, bit por bit, en todo aquello que un jugador, una granja o un datapack pueda notar. Las excepciones son los errores y exploits de vanilla, que corrige y documenta.
 
 Un banco de pruebas oráculo ejecuta las mismas entradas sobre el código del servidor vanilla y sobre el de Calcite, y compara los resultados bit por bit: los flotantes como bits sin procesar, así que un resultado casi igual cuenta como fallo. Los resultados de vanilla se graban una vez y sus hashes se guardan en el repositorio, y Calcite se evalúa contra ellos en cada cambio. El banco cubre, entre otras cosas:
 
@@ -18,14 +82,6 @@ Un banco de pruebas oráculo ejecuta las mismas entradas sobre el código del se
 - **Determinismo (lockstep).** Una sesión grabada en varios hilos, reproducida en uno solo, produce los mismos paquetes y las mismas líneas de registro.
 
 Cómo funciona el banco de pruebas y cómo ejecutarlo se describe en [su README](../../../../../rig/README.md).
-
-## Mover un mundo {#moving-a-world}
-
-Los mundos van y vuelven sin problemas: Calcite lee y escribe el formato de vanilla, sus archivos de región, `level.dat`, los datos de los jugadores y el resto, así que un mundo puede pasar de vanilla a Calcite y volver. Conserva una copia de seguridad de todos modos: Calcite es una versión preliminar.
-
-Un mundo de Paper 26.4.1 se abre tal cual. Paper guarda la semilla, las reglas del juego, el clima, la hora, el comerciante ambulante y las funciones programadas en la carpeta de cada dimensión, y Calcite usa los del Overworld para todo el mundo. Los archivos de Paper se quedan como están.
-
-Calcite actualiza un mundo de una versión anterior igual que vanilla, con las correcciones de datos de vanilla de 1.9 en adelante; como vanilla, lee cualquier mundo más antiguo como si fuera de 1.9. Un mundo que sigue en el formato McRegion, de antes de 1.2, no se abre.
 
 ## Datapacks {#data-packs}
 

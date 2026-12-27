@@ -2,12 +2,14 @@
 #
 #     irm https://calcitemc.com/install.ps1 | iex
 #
-# It downloads the newest nightly from github.com/ellipog/calcite, checks its SHA-256, unpacks it
-# into %USERPROFILE%\calcite, asks a few questions (the server's name, who may join, Minecraft's
-# EULA), puts a shortcut on the desktop and starts the server. No administrator rights are needed.
+# It downloads the newest nightly from github.com/ellipog/calcite, or with -Release the newest
+# stable release, checks its SHA-256, unpacks it into %USERPROFILE%\calcite, asks a few questions
+# (the build, the server's name, who may join, Minecraft's EULA), puts a shortcut on the desktop and
+# starts the server. No administrator rights are needed.
 #
-# Run it again to update the program. The world, the settings, the player lists and the plugins
-# are never replaced.
+# Run it again to update the program. A server on a stable release gets the next one, and one on a
+# nightly the newest nightly. The world, the settings, the player lists and the plugins are never
+# replaced.
 #
 # The same file is setup.ps1 in the Windows archives, where start.cmd runs it with -FirstStart to
 # ask the questions before a new server's first start, and uninstall.cmd runs it with
@@ -15,12 +17,15 @@
 #
 # With options:
 #
+#     & ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
 #     & ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Dir D:\server -Set max-players=8
 #
 # This form works on every PC. Windows doesn't run a downloaded .ps1 file until that's allowed.
 #
 #   -Dir DIR         The folder to install in
-#   -Build TAG       A release such as nightly-2026-12-21, in place of the newest
+#   -Nightly         The newest nightly, which is what a new server gets without -Release
+#   -Release         The newest stable release
+#   -Build TAG       One build, such as nightly-2026-12-21 or 1.0.0, in place of the newest
 #   -Cpu KIND        auto, standard or legacy (for x86-64 processors without AVX2)
 #   -Set KEY=VALUE   server.properties settings for a new server, with commas between
 #   -CalciteSet KEY=VALUE  The same for calcite.properties
@@ -35,6 +40,8 @@
 param(
     [string]$Dir,
     [string]$Build,
+    [switch]$Release,
+    [switch]$Nightly,
     [ValidateSet('auto', 'standard', 'legacy')][string]$Cpu = 'auto',
     [string[]]$Set = @(),
     [string[]]$CalciteSet = @(),
@@ -62,11 +69,14 @@ param(
     # Where the release list and the downloads come from. Set these for a mirror or a test.
     $releases = if ($env:CALCITE_RELEASES) { $env:CALCITE_RELEASES } else { 'https://calcitemc.com/api/releases.json' }
     $downloads = if ($env:CALCITE_DOWNLOADS) { $env:CALCITE_DOWNLOADS } else { "$repo/releases/download" }
+    $latest = if ($env:CALCITE_LATEST) { $env:CALCITE_LATEST } else { "$repo/releases/latest/download/nightly.json" }
     $profiles = if ($env:CALCITE_PROFILES) { $env:CALCITE_PROFILES } else { 'https://api.mojang.com/users/profiles/minecraft' }
     $eulaLink = 'https://aka.ms/MinecraftEULA'
     $docs = 'https://calcitemc.com/docs'
-    # What an install puts in the server's folder. Only these are ever replaced or removed.
-    $program = 'calcite.exe', 'calcite.pdb', 'wasmtime.dll', 'start.cmd', 'uninstall.cmd', 'setup.ps1', 'LICENSE', 'NOTICE', 'README.txt', 'THIRD_PARTY.txt'
+    # What an install puts in the server's folder. Only these are ever replaced or removed. The last
+    # has the tag of the build that's installed, which the server keeps up to date.
+    $program = 'calcite.exe', 'calcite.pdb', 'wasmtime.dll', 'start.cmd', 'uninstall.cmd', 'setup.ps1', 'LICENSE', 'NOTICE', 'README.txt', 'THIRD_PARTY.txt', '.calcite-build'
+    $tagPattern = '\A((nightly|\d{1,4}(\.\d{1,4}){1,2})-\d{4}-\d{2}-\d{2}(\.\d+)?|nightly-\d{1,4}(\.\d{1,4}){1,2}|v\d{1,4}(\.\d{1,4}){2})\z'
     # What `update` leaves beside the program.
     $updates = 'calcite.prev.exe', 'calcite.new.exe', 'calcite.exe.kept', 'calcite.exe.swapping', 'calcite.exe.update-undone',
         'wasmtime.dll.prev', 'wasmtime.dll.new', 'wasmtime.dll.kept', 'wasmtime.dll.prev-none', 'calcite.pdb.prev', 'calcite.pdb.new',
@@ -190,8 +200,8 @@ param(
     }
 
     # Asks for the first settings and writes them and the player lists, each only where there's
-    # no such file yet.
-    function New-Setting($folder, [bool]$ask) {
+    # no such file yet. $stable says that the server is a stable release.
+    function New-Setting($folder, [bool]$ask, [bool]$stable) {
         $file = Join-Path $folder 'server.properties'
         if (Test-Path -LiteralPath $file) { return }
         $settings = ConvertFrom-Setting '-Set' $Set
@@ -218,7 +228,7 @@ param(
                 } else { & $put 'white-list' 'false' }
             }
             if (-not $calcite.Contains('auto-update') -and -not (Test-Path -LiteralPath (Join-Path $folder 'calcite.properties')) -and
-                (Read-YesNo 'Put new builds for the same Minecraft version in by themselves, while nobody is online? Nightly builds can have bugs' $false)) {
+                (Read-YesNo "Put new builds for the same Minecraft version in by themselves, while nobody is online?$(if (-not $stable) { ' Nightly builds can have bugs' })" $false)) {
                 $calcite['auto-update'] = 'apply'
                 $calcite['auto-update-when'] = 'empty'
             }
@@ -377,7 +387,9 @@ param(
         # A service, a panel or a script has nobody to ask: the server then starts as vanilla does.
         if ([Console]::IsInputRedirected) { return 0 }
         Write-Host 'Welcome to Calcite, a server for Minecraft: Java Edition.' -ForegroundColor White
-        New-Setting $folder $true
+        # The archive's own notes start with "Calcite 1.0.0 for" or "Calcite nightly for".
+        $stable = [bool](Select-String -LiteralPath (Join-Path $folder 'README.txt') -Pattern '\ACalcite \d' -Quiet -ErrorAction SilentlyContinue)
+        New-Setting $folder $true $stable
         if (-not (Confirm-Eula $folder $true)) {
             Write-Host "The server can't run without that. Start it again if you change your mind."
             return $declined
@@ -386,8 +398,107 @@ param(
         return 0
     }
 
-    function Get-Newest {
-        try { $tag = @((Invoke-RestMethod -UseBasicParsing -TimeoutSec 30 $releases).lines)[0].tag } catch { $tag = '' }
+    # The release list on calcitemc.com, or nothing if it didn't come.
+    function Get-List {
+        try { return Invoke-RestMethod -UseBasicParsing -TimeoutSec 30 $releases } catch { return $null }
+    }
+
+    # The newest stable release, or nothing when there's none: the first one in the release list, or
+    # else the one GitHub has as the latest, as the list goes without them when the site gets no
+    # answer from GitHub.
+    function Get-NewestRelease($list) {
+        $stable = '\Av\d{1,4}(\.\d{1,4}){2}\z'
+        $tag = if ($list -and $list.releases) { @($list.releases)[0].tag } else { '' }
+        if ("$tag" -notmatch $stable) {
+            try { $tag = (Invoke-RestMethod -UseBasicParsing -TimeoutSec 30 $latest).tag } catch { }
+        }
+        if ("$tag" -match $stable) { return "$tag" }
+        return ''
+    }
+
+    # When main was last taken into a build, as YYYYMMDDHHMMSS, or nothing. Builds from before that
+    # was written down came from main itself. It's read as text: PowerShell 7 makes dates of these.
+    function Get-MainTime($tag) {
+        try { $text = (New-Object Net.WebClient).DownloadString("$downloads/$tag/nightly.json") } catch { return '' }
+        foreach ($key in 'base', 'committed') {
+            if ($text -match "`"$key`":\s*`"(\d{4}-\d{2}-\d{2}T[\d:]{8})Z`"") { return $Matches[1] -replace '\D' }
+        }
+        return ''
+    }
+
+    # For the stable release $tag: when the server has a build, $have, that's newer, or may be, the
+    # older one may not read everything that one saved. It asks then, or says so if someone named the
+    # build or its kind, or else stops.
+    function Confirm-Older($tag, $have, [bool]$ask, [bool]$asked) {
+        if (-not $have -or $tag -notlike 'v*') { return }
+        $than = 'is older than'
+        if ($have -like 'v*') {
+            if ([version]$tag.Substring(1) -ge [version]$have.Substring(1)) { return }
+        } else {
+            $ours = Get-MainTime $have
+            $theirs = Get-MainTime $tag
+            if (-not $ours) {
+                # Nightlies are deleted after 30 days. It's from no later than the day in its name.
+                $than = 'may be older than'
+                if ($have -match '-(\d{4})-(\d{2})-(\d{2})(\.\d+)?\z') { $ours = $Matches[1] + $Matches[2] + $Matches[3] + '235959' }
+            }
+            if (-not $theirs) { $than = 'may be older than' }
+            if ($ours -and $theirs -and [long]$ours -le [long]$theirs) { return }
+        }
+        $older = "Calcite $($tag.Substring(1)) $than $($have -replace '\Av'), which this server runs, and may not read everything it saved."
+        if ($ask) {
+            if (-not (Read-YesNo "$older Install it anyway? Back up the world first" $false)) { throw 'nothing was changed. For the newest nightly, use -Nightly.' }
+        } elseif ($asked) { Write-Host $older }
+        else { throw "$older Nothing was changed. Wait for the next stable release, or use -Release to install this one anyway." }
+    }
+
+    # Which build to install in $folder. -Build, -Release and -Nightly say so. Otherwise a server
+    # goes on with the kind its settings name, or that it has now, and a new one is asked about.
+    function Get-Build($folder, [bool]$ask) {
+        if ($Release -and $Nightly) { throw 'pick one of -Release and -Nightly.' }
+        $have = ''
+        if (Test-Path -LiteralPath (Join-Path $folder 'calcite.exe')) {
+            $have = "$(Get-Content -LiteralPath (Join-Path $folder '.calcite-build') -TotalCount 1 -ErrorAction SilentlyContinue)"
+            if ($have -notmatch $tagPattern) { $have = '' }
+        }
+        if ($Build) {
+            # 1.0.0 is as good as v1.0.0.
+            $tag = if ("v$Build" -match $tagPattern) { "v$Build" } else { $Build }
+            if ($tag -notmatch $tagPattern) { throw "`"$tag`" isn't a release. They're listed at $repo/releases." }
+            Confirm-Older $tag $have $ask $true
+            return $tag
+        }
+        $follows = ''
+        # The last line counts, as it does for the server.
+        $line = Select-String -LiteralPath (Join-Path $folder 'calcite.properties') -Pattern '^\s*update-channel\s*[=:\s]\s*(\S*)\s*$' -CaseSensitive -ErrorAction SilentlyContinue | Select-Object -Last 1
+        if ($line -and $line.Matches[0].Groups[1].Value -cin 'release', 'nightly') { $follows = $line.Matches[0].Groups[1].Value }
+        $list = Get-List
+        $asked = $Release -or $Nightly
+        $channel = 'nightly'
+        if ($asked) {
+            if ($Release) { $channel = 'release' }
+            if ($follows -and $follows -ne $channel) {
+                Write-Host "update-channel=$follows in $(Join-Path $folder 'calcite.properties') is what the server's own updates go by. To change that too, type in its window: update channel $channel"
+            }
+        } elseif ($follows) { $channel = $follows }
+        elseif (Test-Path -LiteralPath (Join-Path $folder 'calcite.exe')) { if ($have -like 'v*') { $channel = 'release' } }
+        elseif ($ask) {
+            $stable = Get-NewestRelease $list
+            # Until there's a stable release there's nothing to pick.
+            if ($stable -and (Read-Choice "Which builds should it run? A nightly comes out every day, with everything new. A stable one, now $($stable.Substring(1)), comes out about once a week, after a time with only fixes" 'nightly' ('nightly', 'stable')) -eq 'stable') { $channel = 'release' }
+        }
+        if ($channel -ne 'release') { return Get-Newest $list }
+        $tag = Get-NewestRelease $list
+        if (-not $tag) {
+            if (-not $list) { throw "could not find the newest stable release. Check this PC's internet connection." }
+            throw "there's no stable release yet. For the newest nightly, use -Nightly."
+        }
+        Confirm-Older $tag $have $ask $asked
+        return $tag
+    }
+
+    function Get-Newest($list) {
+        $tag = if ($list) { @($list.lines)[0].tag } else { '' }
         if ("$tag" -match '\Anightly-\d{4}-\d{2}-\d{2}(\.\d+)?\z') { return "$tag" }
         try {
             $feed = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 "$repo/releases.atom").Content
@@ -538,18 +649,19 @@ param(
         if (Test-Running $folder) { throw 'the server is running. Type stop in its window first, then run this again.' }
 
         $asset = Get-Archive
-        $tag = if ($Build) { $Build } else { Get-Newest }
-        if ($tag -notmatch '\A((nightly|\d{1,4}(\.\d{1,4}){1,2})-\d{4}-\d{2}-\d{2}(\.\d+)?|nightly-\d{1,4}(\.\d{1,4}){1,2})\z') { throw "`"$tag`" isn't a release. They're listed at $repo/releases." }
+        $tag = Get-Build $folder $ask
+        # A stable release is known by its number.
+        $called = $tag -replace '\Av'
         $work = Join-Path ([IO.Path]::GetTempPath()) ('calcite-' + [guid]::NewGuid().ToString('N'))
         [void](New-Item -ItemType Directory $work)
         try {
-            Write-Host "Downloading Calcite $tag ($asset)..."
+            Write-Host "Downloading Calcite $called ($asset)..."
             $sums = Join-Path $work 'SHA256SUMS'
             $zip = Join-Path $work $asset
             try {
                 Invoke-WebRequest -UseBasicParsing "$downloads/$tag/SHA256SUMS" -OutFile $sums
                 Invoke-WebRequest -UseBasicParsing "$downloads/$tag/$asset" -OutFile $zip
-            } catch { throw "could not download $tag. Nightlies are kept for 30 days: $repo/releases ($($_.Exception.Message))" }
+            } catch { throw "could not download $called. Nightlies are kept for 30 days: $repo/releases ($($_.Exception.Message))" }
             $line = @(Get-Content -LiteralPath $sums | Where-Object { $_ -cmatch "\A([0-9a-f]{64})  $([regex]::Escape($asset))\z" })
             if ($line.Count -ne 1) { throw "$tag's checksums don't list $asset." }
             if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $line[0].Substring(0, 64)) { throw "$asset doesn't match its checksum, so nothing was installed. Try again, and report it if it goes on." }
@@ -571,6 +683,7 @@ param(
             } finally { $archive.Dispose() }
             $exe = Join-Path $new 'calcite.exe'
             if (-not (Test-Path -LiteralPath $exe)) { throw "$asset has no server in it." }
+            Save-Text (Join-Path $new '.calcite-build') @($tag)
             # Run once before anything is replaced: a processor or a Windows it isn't for shows here.
             $try = Start-Process $exe '--help' -WorkingDirectory $work -WindowStyle Hidden -PassThru
             [void]$try.Handle
@@ -601,10 +714,10 @@ param(
             Remove-Item -Force -LiteralPath (Join-Path $folder 'calcite.pdb.new') -ErrorAction SilentlyContinue
             # The new ones are in place by now, so an old one something still holds on to is no failure.
             try { Remove-Item -Recurse -Force -LiteralPath $old } catch { Write-Host "Couldn't delete the previous program. It's in $old, which you can delete." }
-            Write-Done "Installed Calcite $tag in $folder"
+            Write-Done "Installed Calcite $called in $folder"
         } finally { Remove-Item -Recurse -Force -LiteralPath $work -ErrorAction SilentlyContinue }
 
-        New-Setting $folder $ask
+        New-Setting $folder $ask ($tag -like 'v*')
         $agreed = Confirm-Eula $folder $ask
         if (-not $NoShortcut) {
             Set-Shortcut $folder $false
@@ -624,7 +737,7 @@ param(
         }
         Write-Host ''
         Write-Host "=== Your server is $(if ($started) { 'running' } else { 'installed' }) ===" -ForegroundColor Green
-        Write-Host "  Build      Calcite $tag"
+        Write-Host "  Build      Calcite $called"
         Write-Host "  Folder     $folder"
         Write-Host "  Port       $(Get-Port $folder)"
         if ($started) { Write-Host '  You can close this window. The server has its own, and stops when you close that one.' }

@@ -73,7 +73,7 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 427 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | 绑定协议版本 |
+| 431 | 1.37 | global, region, net, server, live | `modded_clients` | `raw_packets` | 绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
@@ -82,7 +82,7 @@ int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, s
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `serializers` | `str` | 客户端支持的序列化器 ID，带命名空间，以空格分隔，最多 32 KiB。 |
-| `offset` | `u64` | 起始字节位置。每次调用最多返回 1 MiB。保持其他参数和配方表不变，按返回的字节数前进，直到结果为空。 |
+| `offset` | `u64` | 起始字节位置。每次调用最多返回 1 MiB。保持其他参数不变，按返回的字节数前进，直到结果为空。请在同一次回调中读完，因为配方可能在两次回调之间改变。 |
 
 结果： `bytes`. 以 VarInt 表示的组数。每组包含序列化器 ID 和一个表示配方数的 VarInt，随后是每条配方的 ID 及其原版网络编解码器数据。
 
@@ -92,7 +92,7 @@ int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, s
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 429 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | 绑定协议版本 |
+| 433 | 1.37 | global, region, net, server, live | `modded_clients` | `raw_packets` | 绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
@@ -100,6 +100,6 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `offset` | `u64` | 起始字节位置。每次调用最多返回 1 MiB。保持其他参数和配方表不变，按返回的字节数前进，直到结果为空。 |
+| `offset` | `u64` | 起始字节位置。每次调用最多返回 1 MiB。保持其他参数不变，按返回的字节数前进，直到结果为空。请在同一次回调中读完，因为配方可能在两次回调之间改变。 |
 
 结果： `bytes`. 先写入 VarInt 类型数量和各类型的 VarInt 注册表 ID，再写入 VarInt 配方数量。每条配方包含标识符、VarInt 序列化器注册表 ID 和原版网络编解码器数据。

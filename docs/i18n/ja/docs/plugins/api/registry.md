@@ -73,7 +73,7 @@ MOD クライアント向けに有効なレシピをエンコードします。�
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 427 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | プロトコルバージョンに依存 |
+| 431 | 1.37 | global, region, net, server, live | `modded_clients` | `raw_packets` | プロトコルバージョンに依存 |
 
 ```c
 int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
@@ -82,7 +82,7 @@ int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, s
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `serializers` | `str` | クライアントが対応するシリアライザーの名前空間付き ID を空白で区切ったもの。上限は 32 KiB。 |
-| `offset` | `u64` | 読み出す先頭バイトの位置。各呼び出しは最大 1 MiB を返します。他の引数とレシピ表を固定し、空になるまで受信バイト数だけ進めます。 |
+| `offset` | `u64` | 読み出す先頭バイトの位置。各呼び出しは最大 1 MiB を返します。他の引数を固定し、空になるまで受信バイト数だけ進めます。レシピは途中で変わることがあるため、1 回のコールバック内ですべて読み出してください。 |
 
 結果: `bytes`. グループ数の VarInt。各グループにはシリアライザーの識別子、レシピ数の VarInt、各レシピの識別子とバニラの通信コーデック本体が続きます。
 
@@ -92,7 +92,7 @@ MOD クライアント向けに有効なレシピをエンコードします。�
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 429 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | プロトコルバージョンに依存 |
+| 433 | 1.37 | global, region, net, server, live | `modded_clients` | `raw_packets` | プロトコルバージョンに依存 |
 
 ```c
 int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
@@ -100,6 +100,6 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `offset` | `u64` | 読み出す先頭バイトの位置。各呼び出しは最大 1 MiB を返します。他の引数とレシピ表を固定し、空になるまで受信バイト数だけ進めます。 |
+| `offset` | `u64` | 読み出す先頭バイトの位置。各呼び出しは最大 1 MiB を返します。他の引数を固定し、空になるまで受信バイト数だけ進めます。レシピは途中で変わることがあるため、1 回のコールバック内ですべて読み出してください。 |
 
 結果: `bytes`. 種類数と種類のレジストリ ID を VarInt で書き、レシピ数の VarInt が続きます。各レシピには識別子、シリアライザーのレジストリ ID の VarInt、バニラの通信コーデック本体が含まれます。

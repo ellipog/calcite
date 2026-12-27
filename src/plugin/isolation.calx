@@ -97,10 +97,18 @@ pub const BACKSTOP_MIN_NS: u64 = 50000000
 pub const BACKSTOP_BUDGETS: u64 = 4
 pub const NATIVE_ROUTED_WALL_MIN_NS: u64 = 250000000
 const TICK_RESERVE_NS: u64 = 25000000
+/// The part of a tick period that plugins have in every tick, also in one that starts late: a server
+/// that can't keep up has nothing left in any of them, and no plugin would ever run (D2721).
+const TICK_SHARE: u64 = 10
 
+/// When tick calls stop in a tick that has `remaining` nanoseconds left of its `period`.
 pub fn tick_cutoff_ns(period: u64, remaining: u64) -> u64 {
+    return unsafe { cx_clock_ns() } + tick_room_ns(period, remaining)
+}
+
+fn tick_room_ns(period: u64, remaining: u64) -> u64 {
     let reserve = period.min(2 * TICK_RESERVE_NS) / 2
-    return unsafe { cx_clock_ns() } + remaining.saturating_sub(reserve)
+    return remaining.saturating_sub(reserve).max(period / TICK_SHARE)
 }
 
 /// Whether the clock a `sense` call's stop time running ahead is read on, `Guard.ahead_until_ns`,
@@ -880,6 +888,10 @@ pub struct Guard {
     /// The least time on the clock, in nanoseconds, after which a call is over whatever its CPU time,
     /// however small its budget is: a storage call's, which waits for the disk (CAL-3188).
     pub least_wall_ns: u64 = 0
+    /// When true, a budget or fuel overrun returns a `Fault` without counting toward auto-disable,
+    /// fault totals, or crash reports: used for multi-item storage batches that fall back to
+    /// single-record calls with normal fault accounting.
+    pub soft_budget: bool = false
     pub native_timing: NativeTiming? = none
     pub native_poll_stop_for_test: u64 = 0
     pub native_entry_stop_for_test: i64 = -1
@@ -2614,6 +2626,10 @@ impl Guard {
 
     // Counts a fault in `handler`, disables the plugin past its limit, and queues its report.
     fn fault(mut self, handler: String, kind: FaultKind, why: own String, micros: u64, p: Panic?) -> Fault {
+        if self.soft_budget and (kind == FaultKind.OverBudget or kind == FaultKind.OutOfFuel) {
+            let message = if let about = self.about { "{why}, {about.text()}" } else { why }
+            return Fault { plugin: self.id.copy(), handler: handler.copy(), kind: kind, message: message, micros: micros, report: none, count: 0, limit: self.window.limit, disabled: false, deferred: false }
+        }
         self.faults += 1
         let message = if let about = self.about { "{why}, {about.text()}" } else { why }
         if kind == FaultKind.OverBudget or kind == FaultKind.OutOfFuel {
@@ -3570,4 +3586,17 @@ fn write_report_in(dir: String, data: FaultReport) -> String? {
             err(_) => path,
         })
     }
+}
+
+@test
+fn plugins_have_a_share_of_every_tick() {
+    let ms: u64 = 1000000
+    // What's left but for the reserve, and a tenth of the period where that's less: just before the
+    // reserve, in it, and in a tick that begins after its end.
+    assert(tick_room_ns(50 * ms, 50 * ms) == 25 * ms and tick_room_ns(50 * ms, 40 * ms) == 15 * ms)
+    for left in [27u64, 25, 3, 0] { assert(tick_room_ns(50 * ms, left * ms) == 5 * ms, "{left} ms left") }
+    // At 100 ticks a second the reserve is half a tick, and the share a tenth all the same.
+    assert(tick_room_ns(10 * ms, 10 * ms) == 5 * ms and tick_room_ns(10 * ms, 0) == ms)
+    let now = unsafe { cx_clock_ns() }
+    assert(tick_cutoff_ns(50 * ms, 0) >= now + 5 * ms)
 }

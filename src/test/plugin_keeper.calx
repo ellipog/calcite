@@ -1,0 +1,229 @@
+/// Build the checked-in Keeper package and drive both runtimes over loopback: the guarded box
+/// refuses a break inside it and allows one outside, `/keeper demo` queues a world edit whose
+/// change the log attributes to keeper, and `/keeper undo` restores what it replaced.
+module test.plugin_keeper
+
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat, ServerboundPlayerAction}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, read, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, which}
+import std.time.{Instant}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{fixture_runtimes, published, run_child}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+const SAMPLE: str = "plugins/samples/keeper"
+
+fn build(dir: String, runtime: str) {
+    let calx = variable("CALX") ?? which("calx") else panic("Keeper needs calx")
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    write(join(plugins.copy(), "keeper.toml"), read("{SAMPLE}/keeper.toml")!)!
+    let wasm = runtime == "wasm"
+    let ext = if wasm { "wasm" } else { native_ext() }
+    var args: List<String> = if wasm { ["build", "--target", "wasm32"] } else { ["build", "--plugin"] }
+    args.extend(["keeper.calx", "-o", join(plugins, "keeper.{ext}")])
+    let built = Command.new(calx.copy()).args(args).dir(String(SAMPLE)).env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").output()!
+    assert(built.status.success(), "{built.text()}{built.error_text()}")
+}
+
+fn configure(dir: String, world: str, y: i32) {
+    let config = join(join(dir.copy(), "plugins"), "keeper")
+    make_dir_all(config.copy())!
+    write_text(join(config, "config.toml"), "world = \"{world}\"\nmin_x = 0\nmin_y = {y}\nmin_z = -2\nmax_x = 4\nmax_y = {y + 3}\nmax_z = 2\nmessage = \"This place is kept.\"\n")!
+}
+
+fn start(dir: String, wasm: bool) -> Rig {
+    let plugins = join(dir.copy(), "plugins")
+    configure(dir, "minecraft:overworld", -60)
+    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy() }
+    settings.budgets.tick_ms = 5000
+    if wasm {
+        settings.wasm = some(WasmConfig { allow_download: variable("CI") != none })
+    } else {
+        settings.trusted = ["keeper"]
+    }
+    var host = PluginHost.start(settings, [])
+    let startup = host.take_notices()
+    let runtime = if wasm { "wasm" } else { "native" }
+    assert(host.load_order == [String("keeper")] and host.plugins[0].runtime == runtime, "{runtime}: {startup}")
+    let net = Net.new()!
+    var server = open_server_on(load_vanilla_data(), Link.live(net), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+fn expect(rig: mut Rig, c: usize, text: str) -> String {
+    let packets = rig.clients[c].command_packets.take()!
+    rig.clients[c].command_packets = some([])
+    var seen = List<String>()
+    for (kind, body) in packets {
+        if kind != "system_chat" { continue }
+        var r = Reader.new(body.copy())
+        let json = ClientboundSystemChat.read(mut r)!.content.to_json()
+        if json.contains(text) { return json }
+        seen.push(json)
+    }
+    let notices = if let d = mut rig.server.driver.value { d.host.take_notices() } else { [] }
+    panic("missing {text}: {seen}; {notices}")
+}
+
+fn command(rig: mut Rig, c: usize, line: String, reply: str) {
+    rig.clients[c].command_packets = some([])
+    rig.send(c, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    rig.tick_n(3)
+    _ = expect(mut rig, c, reply)
+}
+
+fn holds(rig: mut Rig, x: i32, y: i32, z: i32, block: str) {
+    let got = answer(mut rig, "execute if block {x} {y} {z} {block}")
+    assert(got.contains("Test passed"), "{x},{y},{z} {block}: {got}")
+}
+
+fn log_lines(rig: mut Rig) -> List<String> {
+    var lines = List<String>()
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
+            if let Notice.Faulted(f) = n { panic("fault {f.plugin} {f.handler}: {f.message}") }
+        }
+    }
+    return lines
+}
+
+/// Waits for a log line, keeping every line drained along the way in `seen`: the demo edit's
+/// change and its done line are logged in the same poll, so discarding the lines that do not
+/// match the first wait would lose the second one.
+fn wait_log(rig: mut Rig, seen: mut List<String>, want: str) -> String {
+    for _ in 0..300 {
+        for line in log_lines(mut rig) { seen.push(line.copy()) }
+        for i in 0..seen.len() {
+            if seen[i].contains(want) { return seen[i].copy() }
+        }
+        rig.tick()
+    }
+    panic("no log line with {want}")
+}
+
+fn dig(rig: mut Rig, who: usize, x: i32, y: i32, z: i32) {
+    rig.send(who, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: x, y: y, z: z }, direction: 1u8, sequence: 5 }, State.Play))
+    rig.tick_n(2)
+}
+
+fn exercise(dir: String, wasm: bool) {
+    var rig = start(dir, wasm)
+    let steve = rig.join("Steve")
+    rig.console("op Steve")
+    rig.console("gamemode creative Steve")
+    rig.console("setblock 0 -60 -2 air")
+    rig.console("setblock 2 -60 2 minecraft:dirt")
+    rig.console("setblock 20 -60 2 minecraft:dirt")
+    rig.tick_n(45)
+    command(mut rig, steve, "keeper", "Box:")
+    command(mut rig, steve, "keeper bogus", "Use /keeper")
+
+    rig.console("tp Steve 2.5 -60 0.5")
+    rig.accept_pending(steve)
+    dig(mut rig, steve, 2, -60, 2)
+    holds(mut rig, 2, -60, 2, "dirt")
+
+    rig.console("tp Steve 20.5 -60 0.5")
+    rig.accept_pending(steve)
+    dig(mut rig, steve, 20, -60, 2)
+    holds(mut rig, 20, -60, 2, "air")
+
+    command(mut rig, steve, "keeper demo", "Queued edit")
+    var seen = List<String>()
+    let done = wait_log(mut rig, mut seen, "keeper edit")
+    assert(done.contains("done:"), done)
+    holds(mut rig, 0, -60, -2, "gold_block")
+    let change = wait_log(mut rig, mut seen, "plugin keeper")
+    assert(change.contains("cause 2"), change)
+
+    command(mut rig, steve, "keeper undo", "Undoing edit")
+    rig.tick_n(30)
+    holds(mut rig, 0, -60, -2, "air")
+    command(mut rig, steve, "keeper undo", "No keeper edit to undo.")
+
+    // More at once than a call may log.
+    rig.console("fill 30 -60 0 39 -58 9 minecraft:stone")
+    var logged = Set<String>()
+    var count = 0
+    for _ in 0..200 {
+        for line in log_lines(mut rig) {
+            if line.contains("keeper change") and line.contains("cause 3") {
+                logged.insert(line.split(" ")[3].copy())
+                count += 1
+            }
+        }
+        rig.tick()
+    }
+    assert(logged.len() == 300 and count == 300, "logged {logged.len()} of 300 changes in {count} lines")
+
+    // Another world in the config takes the box down in the first.
+    rig.console("execute in minecraft:the_nether run forceload add 0 -2")
+    configure(dir, "minecraft:the_nether", 70)
+    // Reload prepares the plugin on another thread. The next poll installs the new box.
+    let reply = answer(mut rig, "plugin reload keeper")
+    assert(reply.contains("ready to reload"), "reload keeper: {reply}")
+    let began = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(began) < 60.0, "Keeper reload timed out")
+        rig.tick()
+        rig.wait_step()
+    }
+    _ = wait_log(mut rig, mut seen, "keeper: guarding minecraft:the_nether")
+    rig.tick()
+    rig.console("tp Steve 2.5 -60 0.5")
+    rig.accept_pending(steve)
+    dig(mut rig, steve, 2, -60, 2)
+    holds(mut rig, 2, -60, 2, "air")
+    // The new world's changes are logged instead. The console runs the command too.
+    seen.clear()
+    rig.console("keeper demo")
+    _ = wait_log(mut rig, mut seen, "keeper edit")
+    _ = wait_log(mut rig, mut seen, "keeper change")
+    let nether = answer(mut rig, "execute in minecraft:the_nether if block 0 70 -2 minecraft:gold_block")
+    assert(nether.contains("Test passed"), "the demo in the other world: {nether}")
+
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_KEEPER_NATIVE_DIR") {
+        exercise(dir, false)
+        return
+    }
+    if let dir = variable("CALCITE_KEEPER_WASM_DIR") {
+        exercise(dir, true)
+        return
+    }
+    let prebuilt = variable("CALCITE_KEEPER_FIXTURES")
+    let publish = "CALCITE_BUILD_KEEPER_FIXTURES"
+    let runtimes = fixture_runtimes(prebuilt, publish, ["keeper"])
+    assert(variable("CI") == none or runtimes.len() == 2, "CI needs both Keeper runtimes")
+    for runtime in runtimes {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root.copy(), String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            build(dir, runtime)
+        }
+        if published(dir, publish, runtime) { continue }
+        run_child("plugin_keeper", if runtime == "wasm" { "CALCITE_KEEPER_WASM_DIR" } else { "CALCITE_KEEPER_NATIVE_DIR" }, dir)
+        println("keeper-{runtime} ok")
+    }
+    println("ok")
+}

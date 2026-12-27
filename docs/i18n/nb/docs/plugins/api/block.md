@@ -274,7 +274,7 @@ Resultat: `u32`. Blokktilstandens ID ved kjøring.
 
 ## blocks_transform
 
-Speil en boks med blokktilstander, og roter den deretter. Posisjoner og tilstander følger strukturplasseringen i vanilla. Blokkene til en plugin roteres slik definisjonene deres sier, eller blir som de er. Ingen blokker leses eller skrives. Bufferen inneholder verken data for blokkentiteter eller entiteter. Gir `wrong_phase` uten regionens aktive register og `bad_argument` for en ugyldig boks, bufferlengde, tilstands-ID, speiling eller rotasjon.
+Speilvender et område med blokktilstander og roterer det deretter. Posisjoner og tilstander følger reglene for plassering av strukturer i vanilla, som ikke har noe opp ned. Når den snus, bytter en tilstand topp og bunn, gulv og tak, og opp og ned der blokken har begge, og andre forblir som de er. Blokkene til en plugin roteres slik definisjonene deres sier, eller blir som de er. Ingen blokker leses eller skrives. Bufferen inneholder verken data om blokkentiteter eller entiteter. Gir `wrong_phase` hvis regionens aktive register er utilgjengelig og `bad_argument` ved ugyldig område, bufferlengde, tilstands-ID, speilvending eller rotasjon.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -291,7 +291,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 | `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | Speilvendingen som utføres først. |
 | `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | Rotasjonen etter speilvendingen. |
 
-Resultat: `bytes`. Samme format for `blocks_write`, fra det nye hjørnet med lavest koordinater. En kvart omdreining bytter lengdene langs X og Z. Y er uendret.
+Resultat: `bytes`. Samme format for `blocks_write`, fra det nye hjørnet med lavest koordinater. En kvart omdreining bytter lengdene langs X og Z. Lengden i Y er uendret.
 
 ## break_blocks_as_player
 
@@ -332,11 +332,11 @@ int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offs
 | `ticket` | `i64` | ID-en fra `break_blocks_as_player`. |
 | `offset` | `i32` | Startindeks regnet fra null. Negative verdier eller verdier over `count` gir `bad_argument`. Siden er tom ved eller forbi slutten av de ferdige resultatene. |
 
-Resultat: `bytes`. En navnløs NBT-forbindelse med `origin:Long`, `count:Int`, `offset:Int` og `results:List<Compound>`. Hver post har `pos:IntArray`, `op:Long` og `reason:String`. I tillegg til årsakene fra `player_break_result` brukes `blocked` når en overordnet blokk mislyktes, og `tool_reserve` for å bevare minste holdbarhet.
+Resultat: `bytes`. En navnløs NBT-compound med `origin:Long`, `count:Int`, `offset:Int` og `results:List<Compound>`. Hver post har `pos:IntArray`, `op:Long` og `reason:String`. I tillegg til årsakene fra `player_break_result` brukes `blocked` når en overordnet blokk mislyktes, og `tool_reserve` for å bevare minste holdbarhet.
 
 ## block_decay_leaves
 
-Ber om et naturlig tikk for løv med persistent=false og avstand 7. Samme sjekker, budsjett og rekkefølge som block_set. En vellykket forespørsel legges i kø. Endret tilstand, andre blokker, støttet eller permanent løv og beskyttede posisjoner hoppes over ved utføring. Vanlige tikkregler og gjenstandsslipp gjelder.
+Ber om en naturlig tick for løv med persistent=false og avstand 7. Samme sjekker, budsjett og rekkefølge som `block_set`. En vellykket forespørsel legges i kø. Endret tilstand, andre blokker, støttet eller permanent løv og beskyttede posisjoner hoppes over ved utføring. Vanlige tick-regler gjelder, og items droppes som vanlig.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

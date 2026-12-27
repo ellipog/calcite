@@ -280,11 +280,11 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## crafting_transfer
 
-Mueve los objetos del cliente a la mesa de trabajo abierta en una transacción atómica. Se llama desde un manejador de cargas en juego. Solo utiliza los nueve espacios de entrada y los 36 del inventario principal. Un traslado completo actualiza ambos inventarios y el resultado. Si se indica un canal de respuesta del plugin, la respuesta añade 1 si se aplicó o 0 si se rechazó.
+Mueve los objetos del cliente a la mesa de trabajo abierta en una transacción atómica. Se llama desde un manejador de cargas en juego. Solo utiliza los nueve espacios de entrada y los 36 del inventario principal. Un traslado completo actualiza ambos inventarios y el resultado. Si se indica un canal de respuesta del plugin, la respuesta añade 1 si se aplicó o 0 si se rechazó. Antes llega `recipe_book_place`, y cancelarlo rechaza la transferencia.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 428 | 1.27 | net | `world_write` | `modded_clients` | independiente de la versión del protocolo |
+| 432 | 1.37 | net | `world_write` | `modded_clients` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);

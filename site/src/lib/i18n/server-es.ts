@@ -30,7 +30,7 @@ export const SERVER_ES: ServerDict = {
 		},
 		download: {
 			title: 'Descargar',
-			description: 'Compilaciones nightly para Windows, Linux y macOS.',
+			description: 'Calcite para Windows, Linux y macOS.',
 		},
 		profile: {
 			title: 'Perfilador',
@@ -98,7 +98,7 @@ export const SERVER_ES: ServerDict = {
 		whatWorksToday: 'Qué funciona hoy',
 		setup: 'Configurar un servidor',
 		start: 'Guía de instalación',
-		warning: 'Solo hay versiones de desarrollo. Haz una copia de seguridad de tu mundo antes de abrirlo.',
+		warning: 'Haz una copia de seguridad de tu mundo antes de abrirlo.',
 		worlds: { title: 'Migrar un mundo vanilla', text: 'Usa una copia de la carpeta del mundo. Los datapacks, la whitelist y server.properties no necesitan conversión.' },
 		cores: { title: 'Uso de varios núcleos', text: 'La generación, la iluminación y el guardado se reparten entre hilos. También la aparición de mobs, el crecimiento y el clima si los jugadores están lejos entre sí. Las entidades siguen en un solo hilo.' },
 		plugins: { title: 'Plugins', text: 'Calcite carga plugins nativos de Calx y plugins WebAssembly, no de Bukkit. Prueba un comando de jugador con una comprobación de permisos.' },
@@ -130,7 +130,7 @@ export const SERVER_ES: ServerDict = {
 			statLostLabel: 'Máximo progreso perdido',
 			statLostNote: 'en cualquier fallo; {offRolled} guardando como vanilla',
 			statDupLabel: 'Ítems perdidos o duplicados',
-			statDupNote: '{offDuplicated} duplicados guardando como vanilla',
+			statDupNote: '{low} a {high} de {total} duplicados guardando como vanilla',
 		},
 		performance: {
 			title: 'Generación de mundos',
@@ -245,7 +245,7 @@ export const SERVER_ES: ServerDict = {
 			title: 'Iluminación',
 			p1: 'El banco de pruebas ejecuta su sonda de luz en vanilla y en Calcite 15 veces tras calentar, sobre tres cargas de trabajo, verificando que ambos motores den a cada bloque el mismo nivel de luz de 0 a 15. Coincidieron en todas.',
 			p2Before: 'Cómo comprueba el banco el resto de vanilla, bloque por bloque y paquete por paquete, está en ',
-			p2Link: 'Mundos y vanilla',
+			p2Link: 'Pasar de vanilla o Paper a Calcite',
 			p2After: '.',
 			p3: 'La luz de un mundo plano es solo luz del cielo capa a capa, así que hay poco trabajo en ambos. En terreno real es donde se nota la diferencia.',
 			figTitle: 'Milisegundos para iluminar, mediana de 15',
@@ -300,7 +300,7 @@ export const SERVER_ES: ServerDict = {
 	},
 	download: {
 		title: 'Descargar',
-		devBefore: 'Compilación nightly. Haz una copia de seguridad de tu mundo antes de abrirlo.',
+		devBefore: 'Haz una copia de seguridad de tu mundo antes de abrirlo.',
 		devLink: 'Qué funciona hoy',
 		licenseTitle: 'Licencia',
 		licenseLead: 'Calcite es código abierto bajo la Licencia MIT. Cualquiera puede ejecutarlo u ofrecerlo, incluidos servidores comerciales y empresas de hosting. Cada archivo incluye LICENSE y NOTICE.',

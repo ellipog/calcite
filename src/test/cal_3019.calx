@@ -2,11 +2,13 @@
 /// journal and with a write-ahead log. Its copy must be whole, with every statement the plugin was
 /// told is done before the backup began, and go back in at a rollback. It must also get by a
 /// transaction that stays open, another program's writes, an unload, a server that stops, and a
-/// database SQLite can't read, and leave the locks on the database as they were.
+/// database SQLite can't read, and leave the locks on the database as they were. Its tries at a
+/// database another program has locked may hardly hold up the plugins' statements (CAL-3336).
 module test.cal_3019
 
 import plugin.async_io.{AsyncIo, IoQueue, MemoryTape}
-import plugin.db_copy.{CopyAsk, CopyAsks, DATABASE}
+import plugin.db_copy.{Copier, CopyAsk, CopyAsks, CopyEnd, DATABASE}
+import plugin.local_sql.{Database as PluginDatabase}
 import server.commands.{PluginAsk}
 import server.i18n.{Locale}
 import server.plugin_set.{PluginPaths, Removed, check_snapshot, mark_restore, remove, restore_at_boot, rollback_point, snapshot}
@@ -610,8 +612,45 @@ fn deleted(open: bool) {
     println("ok deleted, {if open { "in a transaction" } else { "then unloaded" }}")
 }
 
-// Another program keeps a plugin's database locked for as long as another plugin's statements take. The copy
-// waits for it, and they don't.
+// Another program keeps a plugin's database locked. The thread that makes the copy also runs all plugins'
+// statements, so a try doesn't wait for the lock, and one that has to is followed by a long rest. It counts
+// the tries that waited, as how long one takes depends on the machine.
+fn hardly_held_up() {
+    let root = temp_dir()!
+    let file = join(root, DATABASE)
+    let db = Database.open(file)!
+    db.execute_script("CREATE TABLE t(n); BEGIN EXCLUSIVE")!
+    var dbs = Map<String, PluginDatabase>()
+    var copies = Copier {}
+    let done = Receiver<CopyEnd>()
+    copies.add(file, join(root, "copy.sqlite"), done.sender())
+    check(not copies.turn(mut dbs), String("the copy went on though the database is locked"))
+    let first = copies.tries_for_test()
+    check(first.all == 1 and first.waited == 0, "{first.waited} of {first.all} tries waited for the lock at first")
+    check(dbs[file].waits, String("the plugin's own statements don't wait for a lock after a try"))
+    // After 2 seconds it's also tried in one go, which waits for the lock.
+    while copies.tries_for_test().waited == 0 {
+        check(not copies.turn(mut dbs), String("the copy was made though the database is locked"))
+        unsafe { sleep(1000000) }
+    }
+    let after = copies.tries_for_test()
+    check(after.waited == 1 and after.all > 1, "{after.waited} of {after.all} tries waited for the lock")
+    // SQLite waited for 0.1 s at least, and it rests for four times as long. Half of that is for a clock
+    // that's coarse.
+    check(after.rest >= 200000000, "it rests for {after.rest} ns after a try in one go")
+    db.execute_script("COMMIT")!
+    db.close()!
+    while not copies.idle() { if not copies.turn(mut dbs) { unsafe { sleep(1000000) } } }
+    var ended = done
+    let end = ended.next()
+    check(match end { some(CopyEnd.Made) => true, _ => false }, String("the copy isn't made once the lock is gone"))
+    if let open = dbs.remove(file) { open.close() }
+    remove_dir_all(root)!
+    println("ok hardly held up")
+}
+
+// Another program keeps a plugin's database locked while another plugin's statements run. They all go through,
+// and the copy is made after it. It gives up after 10 seconds, so they're few enough for a slow machine.
 fn locked() {
     var s = server("delete", 1)
     s.say("CREATE TABLE t(n)", 0, "other")
@@ -623,15 +662,10 @@ fn locked() {
     let thread = unsafe { Thread.spawn(Backup { paths: s.paths.copy(), dest: dest.copy(), done: done.sender() }) }
     let under = Under { dest: dest.copy(), thread: thread, heard: done }
     while not exists("{dest}.part/plugins/homes/{DATABASE}") { s.tick(false) }
-    let from = unsafe { Instant.now() }
-    for _ in 0..200 { s.say("SELECT n FROM t", 0, "other") }
-    while s.others < 201 { s.tick(false) }
-    let took = seconds(from)
+    for _ in 0..20 { s.say("SELECT n FROM t", 0, "other") }
+    while s.others < 21 { s.tick(false) }
     db.execute_script("COMMIT")!
     db.close()!
-    // If the copy waited for the lock before each of them, it would be 20 seconds, and 8 on Windows if it
-    // only tried.
-    check(took < 5.0, "200 of another plugin's statements took {took} s")
     let said = s.over(under, false)
     check(said == "ok", "{said}")
     _ = rows_in(join(dest, "plugins/homes"))
@@ -812,6 +846,7 @@ pub fn main() {
         deleted(false)
         deleted(true)
     }
+    hardly_held_up()
     locked()
     stopped()
     as_files()

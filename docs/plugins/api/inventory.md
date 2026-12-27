@@ -280,11 +280,11 @@ Returns 0 on success.
 
 ## crafting_transfer
 
-Queues an atomic transfer of the current client's items into its open vanilla crafting table. Call from a play custom payload handler. Only the nine input slots and 36 main inventory slots participate. Only successful complete placements change the inventories. The server recomputes the result and sends the menu changes. When a reply channel is supplied, the server appends a byte to the reply prefix, 1 if committed or 0 if refused. An empty channel requests no reply.
+Queues an atomic transfer of the current client's items into its open vanilla crafting table. Call from a play custom payload handler. Only the nine input slots and 36 main inventory slots participate. Only successful complete placements change the inventories. The server recomputes the result and sends the menu changes. When a reply channel is supplied, the server appends a byte to the reply prefix, 1 if committed or 0 if refused. An empty channel requests no reply. `recipe_book_place` comes first, and cancelling it refuses the transfer.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 428 | 1.27 | net | `world_write` | `modded_clients` | version-resilient |
+| 432 | 1.37 | net | `world_write` | `modded_clients` | version-resilient |
 
 ```c
 int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);

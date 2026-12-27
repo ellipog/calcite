@@ -1,4 +1,9 @@
-# Förgenerera chunkar
+---
+title: Så förgenererar du chunkar
+description: Förgenerera chunkarna i en Minecraft-värld med /pregen innan spelarna utforskar den, så att de slipper vänta på ny terräng. Underkommandona är desamma som i modden Chunky.
+---
+
+# Så förgenererar du chunkar
 
 Calcite kan generera chunkarna i ett område i förväg, som modden Chunky gör, så att spelare som utforskar där aldrig behöver vänta på världsgenereringen. Det är inbyggt, så det finns inget att installera. Kommandot är `/pregen`, med Chunkys underkommandon, så de fungerar likadant. Bara konsolen och operatörer på nivå 4 kan använda det, eftersom det kan hålla alla generatortrådar upptagna i timmar.
 
@@ -55,9 +60,11 @@ Uppgifter överlever omstarter och krascher. Hur långt var och en har kommit sp
 
 Spelarna går först. Medan en spelares chunkar läses in i dimensionen, när spelaren ansluter eller reser in i ny terräng, startar en uppgift inga nya chunkar, och förloppsraden säger `viker för spelarna`. Den fortsätter när spelarens chunkar är på plats. På vår testdator hade en riktig klient som anslöt med renderingsavstånd 32 fått 90 % av sina chunkar efter 2,8 s utan förgenerering, och efter 3,5 till 3,7 s med en förgenerering igång.
 
-En förgenererad chunk är samma chunk som en spelare som gick dit skulle ha genererat.
+En förgenererad chunk är den chunk som en spelare som gick dit skulle ha genererat, bortsett från detaljer som malm och klumpar av granit. De beror på i vilken ordning chunkarna genereras, som i vanilla, och kan skilja sig där två förgenereringar möts eller där en startades om.
 
 På vår testdator, med 32 trådar, förgenereras Övervärlden i en ny värld med ungefär 2 000 chunkar per sekund: en radie på 2 000 block, 62 500 chunkar, tar 31 sekunder, och servern använder högst 764 MB. Det går lika snabbt som Calcite genererar chunkar, så det går snabbare med fler kärnor. `chunk-workers` i calcite.properties anger hur många trådar som genererar chunkar.
+
+[Kalkylatorn för förgenerering](https://calcitemc.com/sv/pregeneration-calculator) visar antal chunkar, tid och diskutrymme för en radie eller världsgräns.
 
 ## Med ett grafikkort {#with-a-graphics-card}
 

@@ -30,7 +30,7 @@ export const SERVER_NB: ServerDict = {
 		},
 		download: {
 			title: 'Last ned',
-			description: 'Nightly-versjoner for Windows, Linux og macOS.',
+			description: 'Calcite for Windows, Linux og macOS.',
 		},
 		profile: {
 			title: 'Profiler',
@@ -98,7 +98,7 @@ export const SERVER_NB: ServerDict = {
 		whatWorksToday: 'Hva som virker i dag',
 		setup: 'Sett opp en server',
 		start: 'Installasjonsguide',
-		warning: 'Bare nightly-versjoner foreløpig. Ta sikkerhetskopi av verdenen før du åpner den.',
+		warning: 'Ta sikkerhetskopi av verdenen før du åpner den.',
 		worlds: { title: 'Flytt en vanilla-verden', text: 'Bruk en kopi av verdensmappen. Datapackene, hvitelisten og server.properties virker som de er, uten konvertering.' },
 		cores: { title: 'Flere tråder', text: 'Verdensgenerering, lysberegning og lagring kjører på egne arbeidstråder. Det gjør også spawning, vekst og vær når spillerne er langt fra hverandre. Entitetene går på én tråd.' },
 		plugins: { title: 'Støtte for plugins', text: 'Calcite laster native Calx-plugins og WebAssembly-plugins, ikke Bukkit-plugins. Prøv en spillerkommando med en tilgangssjekk.' },
@@ -130,7 +130,7 @@ export const SERVER_NB: ServerDict = {
 			statLostLabel: 'Mest spilletid tapt',
 			statLostNote: 'mot {offRolled} når serveren lagrer slik vanilla gjør',
 			statDupLabel: 'Items tapt eller duplisert',
-			statDupNote: 'når serveren lagrer slik vanilla gjør, ble {offDuplicated} items duplisert',
+			statDupNote: 'når serveren lagrer slik vanilla gjør, ble {low} til {high} av {total} items duplisert',
 		},
 		performance: {
 			title: 'Verdensgenerering',
@@ -245,7 +245,7 @@ export const SERVER_NB: ServerDict = {
 			title: 'Lys',
 			p1: 'Riggen kjører lysmålingen sin på vanillas server og på Calcite, 15 ganger på hver etter oppvarming, med tre ulike arbeidslaster. Den sjekker at de to motorene gir hver blokk samme lysnivå, fra 0 til 15. Det gjorde de i hver eneste kjøring.',
 			p2Before: 'Hvordan riggen sjekker resten av vanilla, blokk for blokk og pakke for pakke, står i ',
-			p2Link: 'Verdener og vanilla',
+			p2Link: 'Flytt fra vanilla eller Paper',
 			p2After: '.',
 			p3: 'Lyset i en flat verden kommer fra himmelen, ett nivå om gangen, så det er lite arbeid uansett. Det er i terreng forskjellen viser seg.',
 			figTitle: 'Millisekunder for å beregne lys, median av 15',
@@ -300,7 +300,7 @@ export const SERVER_NB: ServerDict = {
 	},
 	download: {
 		title: 'Last ned',
-		devBefore: 'Nightly-versjon. Ta sikkerhetskopi av verdenen før du åpner den.',
+		devBefore: 'Ta sikkerhetskopi av verdenen før du åpner den.',
 		devLink: 'Hva som virker i dag',
 		licenseTitle: 'Lisens',
 		licenseLead: 'Calcite er åpen kildekode under MIT-lisensen. Alle kan kjøre eller tilby den, også kommersielle servere og hostingselskaper. Hvert arkiv inneholder LICENSE og NOTICE.',

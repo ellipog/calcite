@@ -54,6 +54,41 @@ test('fallback metadata verifies its listed assets, but not other targets', asyn
 	assert.deepEqual((await index.json()).lines.map((line: { tag: string }) => line.tag), ['nightly-26.3']);
 });
 
+test('each archive address serves its own kind of build', async () => {
+	const release = (tag_name: string, day: string) => ({
+		tag_name,
+		prerelease: !tag_name.startsWith('v'),
+		published_at: `2026-12-${day}T00:00:00Z`,
+		assets: [{ name: 'nightly.json' }],
+	});
+	let listed: object[] | null = [release('nightly-2026-12-30', '30'), release('v1.0.1', '29'), release('nightly-2026-12-28', '28'), release('v1.1.0', '27'), release('v1.0.0', '26')];
+	let served = '';
+	globalThis.fetch = async (input) => {
+		const url = String(input);
+		if (url.startsWith('https://api.github.com/')) return listed ? Response.json(listed) : new Response(null, { status: 503 });
+		if (url.endsWith('/releases/latest/download/nightly.json')) return Response.json({ tag: 'v1.1.0' });
+		served = url.split('/').slice(-2).join('/');
+		return new Response('archive');
+	};
+	const get = async (...path: string[]) => {
+		served = '';
+		const r = await archive(new Request('https://calcitemc.com/'), { params: Promise.resolve({ path: [...path, file] }) });
+		return r.status === 200 ? served : r.status;
+	};
+
+	assert.equal(await get(), `nightly-2026-12-30/${file}`);
+	assert.equal(await get('latest'), `nightly-2026-12-30/${file}`);
+	assert.equal(await get('nightly'), `nightly-2026-12-30/${file}`);
+	assert.equal(await get('release'), `v1.1.0/${file}`);
+	assert.equal(await get('v1.0.0'), `v1.0.0/${file}`);
+	for (const tag of ['v1.0', 'v1.0.0-rc1', 'v01.0.0', 'release-1.0']) assert.equal(await get(tag), 404, tag);
+	listed = null;
+	assert.equal(await get('release'), `v1.1.0/${file}`);
+	listed = [release('nightly-2026-12-24', '24')];
+	assert.equal(await get('release'), 404);
+	assert.equal(await get(), `nightly-2026-12-24/${file}`);
+});
+
 test('an empty GitHub catalog confirms there is no release', async () => {
 	globalThis.fetch = async (input) => {
 		assert.match(String(input), /^https:\/\/api\.github\.com\//);

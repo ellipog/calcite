@@ -73,7 +73,7 @@ Codifica las recetas activas para clientes modificados. Incluye recetas compatib
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 427 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | ligada a la versión del protocolo |
+| 431 | 1.37 | global, region, net, server, live | `modded_clients` | `raw_packets` | ligada a la versión del protocolo |
 
 ```c
 int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
@@ -82,7 +82,7 @@ int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, s
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `serializers` | `str` | Identificadores con espacio de nombres de los serializadores que admite el cliente, separados por espacios. Límite de 32 KiB. |
-| `offset` | `u64` | Primer byte que se lee. Cada llamada devuelve hasta 1 MiB. Avanza por la longitud recibida hasta obtener un resultado vacío, sin cambiar los demás argumentos ni la tabla de recetas. |
+| `offset` | `u64` | Primer byte que se lee. Cada llamada devuelve hasta 1 MiB. Avanza por la longitud recibida hasta obtener un resultado vacío, sin cambiar los demás argumentos. Léelo todo en una sola llamada del plugin, ya que las recetas pueden cambiar entre una y otra. |
 
 Resultado: `bytes`. Número de grupos como VarInt. Cada grupo contiene un identificador de serializador, un VarInt con el número de recetas y, para cada receta, su identificador y el cuerpo del códec de red vanilla.
 
@@ -92,7 +92,7 @@ Codifica las recetas activas para clientes modificados. Incluye recetas compatib
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 429 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | ligada a la versión del protocolo |
+| 433 | 1.37 | global, region, net, server, live | `modded_clients` | `raw_packets` | ligada a la versión del protocolo |
 
 ```c
 int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
@@ -100,6 +100,6 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `offset` | `u64` | Primer byte que se lee. Cada llamada devuelve hasta 1 MiB. Avanza por la longitud recibida hasta obtener un resultado vacío, sin cambiar los demás argumentos ni la tabla de recetas. |
+| `offset` | `u64` | Primer byte que se lee. Cada llamada devuelve hasta 1 MiB. Avanza por la longitud recibida hasta obtener un resultado vacío, sin cambiar los demás argumentos. Léelo todo en una sola llamada del plugin, ya que las recetas pueden cambiar entre una y otra. |
 
 Resultado: `bytes`. Cantidad de tipos e identificadores numéricos de tipo en VarInt, seguidos de la cantidad de recetas en VarInt. Cada receta contiene su identificador, el identificador numérico de su serializador en VarInt y el cuerpo del códec vanilla.

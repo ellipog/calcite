@@ -6,6 +6,11 @@
 /// 2 by 2 chunks are loaded, one after the other. The server stops there, or not, and then the 4 by 2
 /// east of them are. In the end each block must be as in the world of a server that never stopped.
 ///
+/// A server that starts again reads the half-made chunks back, and which of them arrive together
+/// changes from one run to the next. Trees and plants of chunks beside each other depend on which was
+/// decorated first, so a world that differs only near chunks that went in another order is made again
+/// (CAL-3345).
+///
 /// - `stopped`: with a provider that takes every save.
 /// - `refused`: with one that refuses every save till after the stop, so they're in the rescue journal,
 ///   and the next start gives them to it.
@@ -13,6 +18,7 @@
 module test.cal_2890
 
 import server.link.{Link}
+import server.log.{Entry}
 import std.fs.{copy_dir_all, is_dir, remove_dir_all}
 import std.net.{Net}
 import std.time.{Instant}
@@ -28,6 +34,14 @@ import world.states.{StateCodec}
 const FIRST: i32 = 2
 const LAST: i32 = 6
 const DEEP: i32 = 2
+// How many times a world is made that differs with its chunks decorated in another order.
+const TRIES: usize = 8
+
+// A world's blocks, `blocks`, and the chunks its servers decorated, in that order.
+struct World {
+    blocks: List<List<u32>>
+    order: List<ChunkPos>
+}
 
 fn check(good: bool, what: String) {
     if not good {
@@ -35,22 +49,28 @@ fn check(good: bool, what: String) {
     }
 }
 
-fn opened(v: Vanilla, folder: String, provider: Provider, id: WorldId) -> Rig {
-    return open_kept(v, folder, MemoryFactory { provider: provider.copy(), by_section: false }, id)
+fn opened(v: Vanilla, folder: String, provider: Provider, id: WorldId, decorated: Receiver<ChunkPos>) -> Rig {
+    var rig = open_kept(v, folder, MemoryFactory { provider: provider.copy(), by_section: false }, id)
+    rig.server.tell_decorated_for_test(0, decorated.sender())
+    return rig
 }
 
-/// A server whose Overworld is kept by the provider that `factory` makes, as it keeps a plugin's world.
-pub fn open_kept<F: InstanceFactory + Send>(v: Vanilla, folder: String, factory: own F, id: WorldId) -> Rig {
+/// A server whose dimension `d`, the Overworld if it isn't given, is kept by the provider that `factory`
+/// makes, as it keeps a plugin's world.
+pub fn open_kept<F: InstanceFactory + Send>(v: Vanilla, folder: String, factory: own F, id: WorldId, d: usize = 0) -> Rig {
     let net = Net.new()!
     new_world(folder)
     var owners = StoreOwners.new()
     let source = LiveJournal.new("world", id.to_string())
-    let stores = owners.open_pinned("{folder}/world", id, "minecraft:overworld", factory, source)!
+    var stores = owners.open_pinned("{folder}/world", id, v.world.dims[d].id.to_string(), factory, source)!
+    // First, as whether it takes chunks by section is known only then.
+    var lines = List<Entry>()
+    check(stores.open_provider(mut lines) == none and lines.is_empty(), "the provider doesn't open: {lines}")
     let checkpoint = stores.shared_checkpoint() ?? panic("cal_2890: the provider's store has no checkpoint")
-    var server = open_server_in(v, Link.live(net), "{folder}/dims", false, true, none, none, -1, false, some(stores), none)
+    var server = open_server_in(v, Link.live(net), "{folder}/dims", false, true, none, none, -1, false, some(stores), none, d)
     server.open_saving(PlayerFiles { folder: "{folder}/world/players/data" }, "{folder}/world")
     server.open_journal(JournalSetup { folder: "{folder}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("2890"), started_ms: 1, prefix: String("journal") }, 20)
-    server.share_provider_for_test(0, checkpoint)
+    server.share_provider_for_test(d, checkpoint)
     var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
     rig.console(String("tick freeze"))
     return rig
@@ -130,7 +150,8 @@ pub fn kept(provider: Provider) -> (usize, usize) {
 
 enum End { Never, Stops, Refused, Unloads }
 
-fn made(v: Vanilla, end: End, what: str) -> List<List<u32>> {
+fn made(v: Vanilla, end: End, what: str) -> World {
+    var decorated = Receiver<ChunkPos>()
     var folder = "{WORLDS}/cal2890-{what}"
     let again = "{folder}-again"
     for old in [folder.copy(), again.copy()] {
@@ -138,7 +159,7 @@ fn made(v: Vanilla, end: End, what: str) -> List<List<u32>> {
     }
     let provider = Provider.new()
     let id = WorldId.mint()
-    var rig = opened(v, folder, provider, id)
+    var rig = opened(v, folder, provider, id, decorated)
     if end == End.Refused { provider.refuse(["save"]) }
     load(mut rig, 0, FIRST)
     if end != End.Never {
@@ -157,20 +178,72 @@ fn made(v: Vanilla, end: End, what: str) -> List<List<u32>> {
         }
         let (half, whole) = kept(provider)
         check(half > whole and whole >= usize.wrap(FIRST * DEEP), "{what}: the provider has {half} half-made chunks and {whole} finished ones")
-        rig = opened(v, folder, provider, id)
+        rig = opened(v, folder, provider, id, decorated)
         load(mut rig, 0, FIRST)
     }
     load(mut rig, FIRST, LAST)
     let found = blocks(rig)
     stop(mut rig, what)
+    var order = List<ChunkPos>()
+    while let pos = decorated.next() { order.push(pos) }
+    check(order.len() >= usize.wrap(LAST * DEEP), "{what}: only {order.len()} chunks were decorated")
     for old in ["{WORLDS}/cal2890-{what}", again.copy()] {
         if is_dir(old) { remove_dir_all(old)! }
     }
-    return found
+    return World { blocks: found, order: order }
 }
 
-// Checks that `got` is `want`, naming the first chunk that isn't and what's most often another block.
-fn same(states: StateCodec, want: List<List<u32>>, got: List<List<u32>>, what: str) {
+fn near(a: ChunkPos, b: ChunkPos) -> bool {
+    return (a.x - b.x).abs() <= 2 and (a.z - b.z).abs() <= 2
+}
+
+// The chunks that `got` decorated in another order than `want` with one near enough to change each
+// other's blocks.
+fn swapped(want: List<ChunkPos>, got: List<ChunkPos>) -> Set<ChunkPos> {
+    var out = Set<ChunkPos>()
+    var place = Map<ChunkPos, usize>()
+    for i in 0..want.len() {
+        if not place.contains(want[i]) { place.insert(want[i], i) }
+    }
+    var seen = Set<ChunkPos>()
+    var before = List<ChunkPos>()
+    for pos in got {
+        let mine = place.get(pos) else continue
+        if seen.contains(pos) { continue }
+        seen.insert(pos)
+        for old in before {
+            if near(old, pos) and place[old] > mine {
+                out.insert(old)
+                out.insert(pos)
+            }
+        }
+        before.push(pos)
+    }
+    return out
+}
+
+// Checks that the world is `want` when its first server ends with `end`.
+fn compare(v: Vanilla, states: StateCodec, want: World, end: End, what: str) {
+    for _ in 0..TRIES {
+        let got = made(v, end, what)
+        let (chunks, differs) = difference(states, want.blocks, got.blocks) else {
+            println("ok {what}")
+            return
+        }
+        let moved = swapped(want.order, got.order)
+        for pos in chunks {
+            var by_order = false
+            for other in moved { by_order = by_order or near(pos, other) }
+            check(by_order, "{what}: {differs}, and none near {pos.x} {pos.z} was decorated in another order")
+        }
+        println("{what}: decorated in another order, so the world is made again: {differs}")
+    }
+    panic("cal_2890: {what}: other blocks {TRIES} times, each with the chunks decorated in another order")
+}
+
+// The chunks where `got` isn't `want`, with how many blocks differ and what's most often another block.
+fn difference(states: StateCodec, want: List<List<u32>>, got: List<List<u32>>) -> (List<ChunkPos>, String)? {
+    var places = List<ChunkPos>()
     var kinds = Map<String, usize>()
     var chunks = List<String>()
     for c in 0..want.len() {
@@ -182,14 +255,18 @@ fn same(states: StateCodec, want: List<List<u32>>, got: List<List<u32>>, what: s
             let before = kinds.get(kind) ?? 0
             kinds.insert(kind, before + 1)
         }
-        if here > 0 { chunks.push("{here} in {c / usize.wrap(DEEP)} {c % usize.wrap(DEEP)}") }
+        if here > 0 {
+            let pos = ChunkPos { x: i32.wrap(c) / DEEP, z: i32.wrap(c) % DEEP }
+            chunks.push("{here} in {pos.x} {pos.z}")
+            places.push(pos)
+        }
     }
-    if chunks.is_empty() { return }
+    if chunks.is_empty() { return none }
     var most = List<(usize, String)>()
     for (kind, count) in kinds { most.push((count, kind.copy())) }
     most.sort()
     let (count, kind) = most[most.len() - 1].copy()
-    panic("cal_2890: {what}: other blocks than without it: {chunks}; {count} times {kind}")
+    return some((places, "other blocks than without it: {chunks}; {count} times {kind}"))
 }
 
 pub fn main() {
@@ -197,11 +274,8 @@ pub fn main() {
     let g = v.world.dims[0].gen.copy() ?? panic("the Overworld isn't generated")
     let states = StateCodec.new(g.blocks.copy())
     let whole = made(v, End.Never, "never")
-    same(states, whole, made(v, End.Stops, "stopped"), "stopped")
-    println("ok stopped")
-    same(states, whole, made(v, End.Refused, "refused"), "refused")
-    println("ok refused")
-    same(states, whole, made(v, End.Unloads, "unloaded"), "unloaded")
-    println("ok unloaded")
+    compare(v, states, whole, End.Stops, "stopped")
+    compare(v, states, whole, End.Refused, "refused")
+    compare(v, states, whole, End.Unloads, "unloaded")
     println("ok")
 }

@@ -73,7 +73,7 @@ Koder aktive oppskrifter for moddede klienter. Tar med støttede datapakkeoppskr
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 427 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | bundet til protokollversjonen |
+| 431 | 1.37 | global, region, net, server, live | `modded_clients` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
@@ -82,7 +82,7 @@ int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, s
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `serializers` | `str` | Navneroms-ID-er til serializerne klienten støtter, atskilt med mellomrom. Høyst 32 KiB. |
-| `offset` | `u64` | Første byte som leses. Hvert kall gir opptil 1 MiB. Gå frem med antall mottatte byte til resultatet er tomt, med samme øvrige argumenter og oppskriftstabell. |
+| `offset` | `u64` | Første byte som leses. Hvert kall gir opptil 1 MiB. Gå frem med antall mottatte byte til resultatet er tomt, med de samme øvrige argumentene. Les alt i ett og samme tilbakekall, siden oppskriftene kan endre seg mellom to. |
 
 Resultat: `bytes`. Antall grupper som VarInt. Hver gruppe har en serializer-ID, antall oppskrifter som VarInt og deretter hver oppskrifts ID og vanilla-nettverkskodekens data.
 
@@ -92,7 +92,7 @@ Koder aktive oppskrifter for moddede klienter. Tar med støttede datapakkeoppskr
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 429 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | bundet til protokollversjonen |
+| 433 | 1.37 | global, region, net, server, live | `modded_clients` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
@@ -100,6 +100,6 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
-| `offset` | `u64` | Første byte som leses. Hvert kall gir opptil 1 MiB. Gå frem med antall mottatte byte til resultatet er tomt, med samme øvrige argumenter og oppskriftstabell. |
+| `offset` | `u64` | Første byte som leses. Hvert kall gir opptil 1 MiB. Gå frem med antall mottatte byte til resultatet er tomt, med de samme øvrige argumentene. Les alt i ett og samme tilbakekall, siden oppskriftene kan endre seg mellom to. |
 
 Resultat: `bytes`. Antall typer og type-ID-er som VarInt, så antall oppskrifter som VarInt. Hver oppskrift har identifikator, serializerens register-ID som VarInt og data etter vanillas kodek.

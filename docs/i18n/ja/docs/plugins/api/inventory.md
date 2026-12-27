@@ -280,11 +280,11 @@ int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inve
 
 ## crafting_transfer
 
-プレイ中のカスタムペイロードハンドラーから呼び出し、開いている作業台へのアイテム移動を予約します。9 個の入力枠とメインインベントリの 36 枠だけを使い、完全な配置ができる場合だけ両方を更新して結果を再計算します。プラグインの応答チャンネルを指定すると、応答の末尾に成功なら 1、失敗なら 0 を付けます。
+プレイ中のカスタムペイロードハンドラーから呼び出し、開いている作業台へのアイテム移動を予約します。9 個の入力枠とメインインベントリの 36 枠だけを使い、完全な配置ができる場合だけ両方を更新して結果を再計算します。プラグインの応答チャンネルを指定すると、応答の末尾に成功なら 1、失敗なら 0 を付けます。先に `recipe_book_place` が届き、それをキャンセルすると転送は拒否されます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 428 | 1.27 | net | `world_write` | `modded_clients` | プロトコルバージョンに非依存 |
+| 432 | 1.37 | net | `world_write` | `modded_clients` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);

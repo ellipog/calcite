@@ -280,11 +280,11 @@ Returnerar 0 vid framgång.
 
 ## crafting_transfer
 
-Köar en atomär flytt till spelarens öppna arbetsbänk från en anpassad spelnyttolast. Endast de nio indatarutorna och de 36 huvudplatserna i spelarens förråd används. En fullständig placering uppdaterar förråden och beräknar om resultatet. Om en svarskanal som ägs av pluginen anges, avslutas svaret med 1 vid framgång eller 0 vid avslag.
+Köar en atomär flytt till spelarens öppna arbetsbänk från en anpassad spelnyttolast. Endast de nio indatarutorna och de 36 huvudplatserna i spelarens förråd används. En fullständig placering uppdaterar förråden och beräknar om resultatet. Om en svarskanal som ägs av pluginen anges, avslutas svaret med 1 vid framgång eller 0 vid avslag. `recipe_book_place` kommer först, och avbryts den nekas flytten.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 428 | 1.27 | net | `world_write` | `modded_clients` | versionstålig |
+| 432 | 1.37 | net | `world_write` | `modded_clients` | versionstålig |
 
 ```c
 int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);

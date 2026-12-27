@@ -158,6 +158,12 @@ export function buildWasmtimeVersion(build: ReleaseBuild): string | undefined {
 	if (match && match[0] === meta.wasmtime_version && match.slice(1).every((n) => Number(n) <= 65535)) return meta.wasmtime_version;
 }
 
+// A stable release of Calcite, such as 1.0.0.
+export interface Release extends ReleaseBuild {
+	version: string;
+	nightly: Nightly;
+}
+
 export interface VersionLine {
 	version: string;
 	tag: string;
@@ -324,10 +330,11 @@ export function startCommand(target: BuildTarget, archive = target.file, folder 
 	return `tar -xzf ${archive}\ncd ${folder}\n./calcite`;
 }
 
-/** The one-line installer for a system (site/install), or null where there isn't one. */
-export function installCommand(target: BuildTarget): string | null {
-	if (target.os === 'windows') return 'irm https://calcitemc.com/install.ps1 | iex';
-	if (target.os === 'linux') return 'curl -fsSL https://calcitemc.com/install.sh | sh';
+/** The one-line installer for a system (site/install), or null where there isn't one. It takes the
+ *  newest nightly, or with `stable` the newest stable release. */
+export function installCommand(target: BuildTarget, stable = false): string | null {
+	if (target.os === 'windows') return stable ? '& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release' : 'irm https://calcitemc.com/install.ps1 | iex';
+	if (target.os === 'linux') return `curl -fsSL https://calcitemc.com/install.sh | sh${stable ? ' -s -- --release' : ''}`;
 	return null;
 }
 

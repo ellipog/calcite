@@ -263,7 +263,7 @@ export const SERVER_EN: ServerDict = {
 		},
 		download: {
 			title: 'Download',
-			description: 'Nightly builds for Windows, Linux, and macOS.',
+			description: 'Calcite for Windows, Linux and macOS.',
 		},
 		profile: {
 			title: 'Profiler',
@@ -331,7 +331,7 @@ export const SERVER_EN: ServerDict = {
 		whatWorksToday: 'What works today',
 		setup: 'Configure a server',
 		start: 'Installation guide',
-		warning: 'Nightly builds only. Back up your world before opening it.',
+		warning: 'Back up your world before opening it.',
 		worlds: { title: 'Moving a vanilla world', text: 'Use a copy of your world folder. Your data packs, whitelist and server.properties work without conversion.' },
 		cores: { title: 'Multithreading', text: 'World generation, lighting and saves run on worker threads. So do spawning, growth and weather where players are far apart. Entities tick on one thread.' },
 		plugins: { title: 'Plugin support', text: 'Calcite loads native Calx and WebAssembly plugins, not Bukkit plugins. Try a player command with a permission check.' },
@@ -363,7 +363,7 @@ export const SERVER_EN: ServerDict = {
 			statLostLabel: 'Most play lost',
 			statLostNote: 'compared with {offRolled} using vanilla’s save schedule',
 			statDupLabel: 'Items lost or duplicated',
-			statDupNote: 'with vanilla’s save schedule, {offDuplicated} items were duplicated',
+			statDupNote: 'with vanilla’s save schedule, {low} to {high} of {total} items were duplicated',
 		},
 		performance: {
 			title: 'World generation',
@@ -478,7 +478,7 @@ export const SERVER_EN: ServerDict = {
 			title: 'Light',
 			p1: "The rig runs its light probe on vanilla's server and on Calcite, 15 times each after a warm-up, on three workloads, and checks that the two engines give every block the same light level, from 0 to 15. They did in every run.",
 			p2Before: 'How the rig checks the rest of vanilla, block for block and packet for packet, is in ',
-			p2Link: 'Worlds and vanilla',
+			p2Link: 'Moving from vanilla or Paper',
 			p2After: '.',
 			p3: "A flat world's light is the sky's, one level at a time, so there's little work either way. Terrain is where the difference shows.",
 			figTitle: 'Milliseconds to light, median of 15',
@@ -533,7 +533,7 @@ export const SERVER_EN: ServerDict = {
 	},
 	download: {
 		title: 'Download',
-		devBefore: 'Nightly build. Back up your world before opening it.',
+		devBefore: 'Back up your world before opening it.',
 		devLink: 'What works today',
 		licenseTitle: 'License',
 		licenseLead: 'Calcite is open source under the MIT License. Anyone can run or offer it, commercial servers and hosting companies included. Each archive has LICENSE and NOTICE in it.',
