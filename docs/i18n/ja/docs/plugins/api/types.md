@@ -89,6 +89,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `none` | 0 | 反転しない。 |
 | `left_right` | 1 | Z 軸の向きを反転し、北と南を入れ替えます。 |
 | `front_back` | 2 | X 軸の向きを反転し、東と西を入れ替えます。 |
+| `upside_down` | 4 | Y 軸の向きを反転し、上下逆にできるブロックをひっくり返します。 |
+| `upside_down_left_right` | 5 | Y 軸と Z 軸の向きを反転します。`upside_down` と `left_right` を合わせたものです。 |
+| `upside_down_front_back` | 6 | Y 軸と X 軸の向きを反転します。`upside_down` と `front_back` を合わせたものです。 |
 
 ### BlockRotation
 

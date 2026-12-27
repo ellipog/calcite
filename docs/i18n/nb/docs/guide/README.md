@@ -1,6 +1,6 @@
 ---
 title: Kjøre Calcite
-description: Oppsett, konfigurasjon, forhåndsgenerering, proxyer, konsoll og profilering.
+description: Veiledninger for å kjøre en Minecraft-server med Calcite. Oppsett, venner, flytting fra vanilla eller Paper, Docker, Pterodactyl, lag, plugins og innstillinger.
 ---
 
 # Kjøre Calcite
@@ -21,16 +21,18 @@ På Linux og macOS holder spillerne seg tilkoblet mens serveren starter på nytt
 ## Sider {#pages}
 
 1. [Kom i gang](start.md)
-2. [Spill med venner](friends.md)
-3. [Konfigurasjon](configuration.md)
-4. [Omstarter, krasj og hosting](../hosting.md)
-5. [Docker og serverpaneler](docker.md)
-6. [Forhåndsgenerering av chunker](../pregen.md)
-7. [Bak en proxy](proxies.md)
-8. [Konsollen](console.md)
-9. [Installere plugins](installing-plugins.md)
-10. [Opptak og avspilling](recording.md)
-11. [Verdener og vanilla](vanilla.md)
-12. [Kart over verdener og generatorer](maps.md)
-13. [Profilering](profiling.md)
-14. [Din første native Calx-plugin](../plugins/first-plugin.md)
+2. [Minecraft-server for venner](friends.md)
+3. [Flytt fra vanilla eller Paper](vanilla.md)
+4. [Konfigurasjon](configuration.md)
+5. [Omstarter, krasj og hosting](../hosting.md)
+6. [Minecraft-server i Docker](docker.md)
+7. [Egg for Pterodactyl og Pelican](pterodactyl.md)
+8. [Slik fikser du lag på serveren](lag.md)
+9. [Profilering av lag på serveren](profiling.md)
+10. [Slik forhåndsgenererer du chunker](../pregen.md)
+11. [Bak en proxy](proxies.md)
+12. [Konsollen](console.md)
+13. [Installere plugins](installing-plugins.md)
+14. [Opptak og avspilling](recording.md)
+15. [Kart over verdener og generatorer](maps.md)
+16. [Din første native Calx-plugin](../plugins/first-plugin.md)

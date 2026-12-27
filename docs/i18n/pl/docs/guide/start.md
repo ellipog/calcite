@@ -33,7 +33,7 @@ curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
 
 Wybierz stabilne wydanie, jeśli od najnowszych funkcji wolisz wersję, która od pewnego czasu dostaje tylko poprawki. W sekcji [Nocne i stabilne wydania](#nightlies-and-stable-releases) przeczytasz, jak później zmienić ten wybór.
 
-Instalator pobierze wydanie dla twojego procesora i sprawdzi jego sumę kontrolną SHA-256. Zapyta o folder instalacji, wybór między nocnymi a stabilnymi wydaniami, nazwę serwera i twoją nazwę gracza w Minecrafcie. Wskażesz też, kto może dołączyć do serwera i czy akceptujesz umowę licencyjną Minecrafta (EULA). Naciśnij Enter, żeby przyjąć proponowaną odpowiedź. Jeśli zdecydujesz się przejść do dodatkowych ustawień, możesz też wybrać tryb gry, poziom trudności, typ i ziarno świata, limit graczy, zasięg widzenia oraz port. Jeśli inny serwer zajmuje już port 25565, instalator zaproponuje kolejny wolny port. Na koniec wyświetli adres serwera albo wyjaśni, dlaczego nie udało się go uruchomić. Za pasek u dołu okna serwera odpowiada ustawienie [`console-dashboard`](console.md#the-dashboard). W poradniku [Gra ze znajomymi](friends.md) znajdziesz instrukcje dla osób, które chcą dołączyć do serwera.
+Instalator pobierze wydanie dla twojego procesora i sprawdzi jego sumę kontrolną SHA-256. Zapyta o folder instalacji, wybór między nocnymi a stabilnymi wydaniami, nazwę serwera i twoją nazwę gracza w Minecrafcie. Wskażesz też, kto może dołączyć do serwera i czy akceptujesz umowę licencyjną Minecrafta (EULA). Naciśnij Enter, żeby przyjąć proponowaną odpowiedź. Jeśli zdecydujesz się przejść do dodatkowych ustawień, możesz też wybrać tryb gry, poziom trudności, typ i ziarno świata, limit graczy, zasięg widzenia oraz port. Jeśli inny serwer zajmuje już port 25565, instalator zaproponuje kolejny wolny port. Na koniec wyświetli adres serwera albo wyjaśni, dlaczego nie udało się go uruchomić. Za pasek u dołu okna serwera odpowiada ustawienie [`console-dashboard`](console.md#the-dashboard). W poradniku [Serwer Minecraft dla znajomych](friends.md) znajdziesz instrukcje dla osób, które chcą dołączyć do serwera.
 
 - W systemie Windows instalator umieszcza serwer w folderze `calcite` w twoim katalogu użytkownika. Tworzy też skróty na pulpicie i w menu Start. Nie potrzebujesz uprawnień administratora.
 - W Linuksie serwer trafia do folderu `~/calcite`. Dzięki systemd może działać w tle i uruchamiać się razem z systemem. Za pomocą `~/calcite/manage` możesz uruchamiać i zatrzymywać serwer, śledzić dziennik i wykonywać polecenia konsoli. Jeśli uruchomisz instalator jako root, utworzy on dla serwera osobne konto `calcite` i usługę systemową, a pliki umieści w `/opt/calcite`. Do zarządzania serwerem służy wtedy polecenie `sudo /usr/local/bin/calcite`.
@@ -205,7 +205,7 @@ Domyślnie biała lista jest wyłączona (`white-list=false`), więc każdy moż
 
 Polecenia konsoli od razu zapisują zmiany na listach. Jeśli edytujesz `whitelist.json` ręcznie, wykonaj potem `whitelist reload` lub uruchom serwer ponownie. Operatorów wpisujesz tak samo do pliku `ops.json`, podając dodatkowo poziom uprawnień w polu `level`. Polecenie `pregen` wymaga uprawnień poziomu 4 lub dostępu do konsoli.
 
-Z poradnika [Gra ze znajomymi](friends.md) dowiesz się, jak połączyć się z serwerem z innego komputera w domu i jak udostępnić go znajomym przez internet.
+Z poradnika [Serwer Minecraft dla znajomych](friends.md) dowiesz się, jak połączyć się z serwerem z innego komputera w domu i jak udostępnić go znajomym przez internet.
 
 ## Dołączanie do serwera {#join}
 
@@ -215,7 +215,7 @@ Aby zatrzymać serwer, wpisz `stop` w konsoli lub naciśnij Ctrl+C. Tak samo dzi
 
 ## Docker {#docker}
 
-Calcite ma własny obraz `ghcr.io/ellipog/calcite` oraz szablony (eggs) dla paneli Pterodactyl i Pelican. Szczegóły znajdziesz w poradniku [Docker i panele hostingowe](docker.md). Możesz też samodzielnie przygotować obraz na innej bazie.
+Calcite ma własny obraz `ghcr.io/ellipog/calcite` oraz szablony (eggs) dla paneli Pterodactyl i Pelican. Szczegóły znajdziesz w poradnikach [Serwer Minecraft w Dockerze](docker.md) i [Szablon (egg) dla paneli Pterodactyl i Pelican](pterodactyl.md). Możesz też samodzielnie przygotować obraz na innej bazie.
 
 Do minimalnego obrazu musisz dodać libcurl i certyfikaty CA. Poniższy plik `Dockerfile` pozwala uruchomić najnowsze nocne wydanie z plikami serwera w `/data` lub najnowsze stabilne, jeśli przed nazwą pliku dodasz `release/`. Skrypt wybiera archiwum `calcite-linux-x64.tar.gz` lub `calcite-linux-arm64.tar.gz` na podstawie wartości `TARGETARCH` przekazanej przez Dockera. Dzięki temu ten sam plik działa na x86-64 i ARM64.
 
@@ -243,6 +243,8 @@ Przy pierwszym uruchomieniu serwer zatrzyma się i poprosi o akceptację umowy E
 ## Co dalej {#next}
 
 - [Konfiguracja](configuration.md) wyjaśnia, co i jak możesz ustawić.
-- [Wstępne generowanie chunków](../pregen.md) pokazuje, jak wygenerować chunki, zanim dotrą do nich gracze.
+- [Jak wstępnie wygenerować chunki](../pregen.md) pokazuje, jak wygenerować chunki, zanim dotrą do nich gracze.
 - [Serwer za proxy](proxies.md) opisuje, jak uruchomić Calcite za serwerem Velocity.
-- W poradniku [Docker i panele hostingowe](docker.md) znajdziesz informacje o obrazie Calcite, Docker Compose oraz panelach Pterodactyl i Pelican.
+- [Przejście z serwera vanilla lub Paper](vanilla.md): jak przenieść świat, który już masz.
+- [Serwer Minecraft w Dockerze](docker.md): obraz, Docker Compose i ustawienia.
+- [Szablon (egg) dla paneli Pterodactyl i Pelican](pterodactyl.md): jak uruchomić serwer w panelu hostingowym.

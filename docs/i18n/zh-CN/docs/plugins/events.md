@@ -122,7 +122,7 @@ pub fn delay(ctx: GlobalCtx, player: u64, home: own String) -> i32? ! AbiError {
 }
 ```
 
-另一个插件用 `@on` 加上事件所属的插件和事件名来订阅，并依赖该插件，使其先加载。事件不存在时加载失败；带上 `optional: true` 时，则改为不注册该处理函数。
+另一个插件用 `@on` 加上事件所属的插件和事件名来订阅，并依赖该插件，使其先加载。事件不存在时加载失败；带上 `optional: true` 时，则改为不注册该处理函数。对于旧版服务器没有的内置事件也是如此。
 
 ```calx
 import calcite.{AbiError, GlobalCtx}
@@ -155,7 +155,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
-| `event_subscribe` | 在加载时以某个优先级订阅事件。`@on` 会调用它。 | 事件[需要某项能力](#events-that-need-another-capability)而插件没有该能力时返回 `missing_capability`，在同一优先级第二次订阅时返回 `conflict`，订阅插件自己的事件返回 `denied`，没有任何插件定义过的插件事件返回 `not_found`，此服务器没有的内置事件返回 `unsupported`，优先级超过 `Observe` 返回 `bad_argument`，加载之后调用返回 `wrong_phase`。 |
+| `event_subscribe` | 在加载时以某个优先级订阅事件。`@on` 会调用它。 | 事件[需要某项能力](#events-that-need-another-capability)而插件没有该能力时返回 `missing_capability`，在同一优先级第二次订阅时返回 `conflict`，订阅插件自己的事件返回 `denied`，没有任何插件定义过的插件事件返回 `not_found`，此服务器没有的内置事件或优先级超过 `Observe` 返回 `bad_argument`，加载之后调用返回 `wrong_phase`。 |
 | `event_cancel` | 取消或撤销取消当前事件。 | 在 `Observe` 处理函数中、对无法取消的事件调用，或试图撤回对 `"player_break_check"` 或 `"block_break_check"` 的否决时返回 `denied`，在事件处理函数之外返回 `wrong_phase`。 |
 | `event_levels` | 随时指定插件在六个级别中的哪些级别接收它订阅的内置事件。 | 级别不存在或事件是插件自定义的，返回 `bad_argument`。插件未订阅的事件返回 `not_found`。 |
 | `event_cancelled` | 当前事件到目前为止是否已被取消。 | 在事件处理函数之外返回 `wrong_phase`。 |

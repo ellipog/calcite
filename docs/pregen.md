@@ -1,6 +1,11 @@
-# Pregenerating chunks
+---
+title: How to pregenerate chunks
+description: Pregenerate the chunks of a Minecraft world with /pregen before players explore it, so they don't wait for new terrain. It has the Chunky mod's subcommands.
+---
 
-Calcite can generate the chunks of an area ahead of time, as the Chunky mod does, so players exploring there never wait on world generation. It's built in: there's nothing to install. The command is `/pregen`, with Chunky's subcommands, so they carry over. Only the console and operators at level 4 can use it, as it can keep every generator thread busy for hours.
+# How to pregenerate chunks
+
+Calcite can pregenerate the chunks of a Minecraft world, as the Chunky mod does, so players exploring there never wait on world generation. It's built in: there's nothing to install. The command is `/pregen`, with Chunky's subcommands, so they carry over. Only the console and operators at level 4 can use it, as it can keep every generator thread busy for hours.
 
 ## Quick start
 

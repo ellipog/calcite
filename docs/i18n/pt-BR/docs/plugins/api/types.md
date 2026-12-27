@@ -89,6 +89,9 @@ A direção em que a seleção de blocos será espelhada antes da rotação.
 | `none` | 0 | Não espelha a seleção. |
 | `left_right` | 1 | Inverte o eixo Z, trocando norte e sul. |
 | `front_back` | 2 | Inverte o eixo X, trocando leste e oeste. |
+| `upside_down` | 4 | Inverte o eixo Y, virando cada bloco que pode ficar de cabeça para baixo. |
+| `upside_down_left_right` | 5 | Inverte Y e Z, como `upside_down` e `left_right` juntos. |
+| `upside_down_front_back` | 6 | Inverte Y e X, como `upside_down` e `front_back` juntos. |
 
 ### BlockRotation
 

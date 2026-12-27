@@ -57,7 +57,7 @@ curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
 
 Ein Server kann später [zwischen beiden wechseln](https://calcitemc.com/de/docs/start#nightlies-and-stable-releases).
 
-Wie andere deinem Server beitreten, erfährst du unter [Mit Freunden spielen](de/docs/guide/friends.md). Wenn du den Server von Hand einrichten möchtest, folge den Schritten unten.
+Wie andere deinem Server beitreten, erfährst du unter [Minecraft-Server für Freunde](de/docs/guide/friends.md). Wenn du den Server von Hand einrichten möchtest, folge den Schritten unten.
 
 Mit `eula=true` in diesen Befehlen stimmst du der [Minecraft-EULA](https://aka.ms/MinecraftEULA) zu.
 
@@ -178,7 +178,7 @@ Das [Testsystem](../../rig/README.md) gibt Vanilla und Calcite dieselben Eingabe
 
 ## Dokumentation
 
-**Server betreiben**: [Erste Schritte](de/docs/guide/start.md) · [Mit Freunden spielen](de/docs/guide/friends.md) · [Konfiguration](de/docs/guide/configuration.md) · [Docker und Hosting-Panels](de/docs/guide/docker.md) · [Neustarts, Abstürze und Hosting](de/docs/hosting.md) · [Chunks vorgenerieren](de/docs/pregen.md) · [Betrieb hinter einem Proxy](de/docs/guide/proxies.md) · [Konsole](de/docs/guide/console.md) · [Profiling](de/docs/guide/profiling.md) · [Aufzeichnung und Wiedergabe](de/docs/guide/recording.md) · [Welten und Vanilla](de/docs/guide/vanilla.md) · [Karten von Welten und Generatoren](de/docs/guide/maps.md)
+**Server betreiben**: [Erste Schritte](de/docs/guide/start.md) · [Minecraft-Server für Freunde](de/docs/guide/friends.md) · [Umzug von Vanilla oder Paper](de/docs/guide/vanilla.md) · [Konfiguration](de/docs/guide/configuration.md) · [Minecraft-Server in Docker](de/docs/guide/docker.md) · [Egg für Pterodactyl und Pelican](de/docs/guide/pterodactyl.md) · [Neustarts, Abstürze und Hosting](de/docs/hosting.md) · [Server-Lags beheben](de/docs/guide/lag.md) · [Server-Lags mit dem Profiler untersuchen](de/docs/guide/profiling.md) · [Chunks vorgenerieren](de/docs/pregen.md) · [Betrieb hinter einem Proxy](de/docs/guide/proxies.md) · [Konsole](de/docs/guide/console.md) · [Aufzeichnung und Wiedergabe](de/docs/guide/recording.md) · [Karten von Welten und Generatoren](de/docs/guide/maps.md)
 
 **Plugins schreiben** (auf Englisch): [Dein erstes Plugin](de/docs/plugins/first-plugin.md) · [Plugin-API mit allen Anleitungen](../../plugins/api/HOST_API.md) · [API-Referenz](de/docs/plugins/api/README.md) · [Paketierung](de/docs/plugins/packaging.md) · [WebAssembly](de/docs/plugins/wasm.md) · [Tests](de/docs/plugins/testing.md) · [Beispiele](../../plugins/samples/README.md)
 

@@ -1,9 +1,11 @@
 ---
-title: Docker 与托管面板
-description: Calcite 的 Docker 镜像、Docker Compose、Pterodactyl 与 Pelican 的 egg，以及它们的限制。
+title: 用 Docker 运行 Minecraft 服务器
+description: 用 Calcite 的镜像在 Docker 或 Docker Compose 中运行 Minecraft 服务器。包括设置、数据、更新、控制台、CPU 限制，以及面板 egg 的变量。
 ---
 
-# Docker 与托管面板
+# 用 Docker 运行 Minecraft 服务器
+
+Calcite 的 Docker 镜像在一个容器中运行 Minecraft: Java Edition 服务器。使用 Pterodactyl 或 Pelican 时，请先看 [egg 的指南](pterodactyl.md)。
 
 ## Docker {#docker}
 
@@ -154,7 +156,7 @@ docker compose down
 - Pterodactyl：[`docker/eggs/pterodactyl/egg-calcite.json`](https://raw.githubusercontent.com/ellipog/calcite/main/docker/eggs/pterodactyl/egg-calcite.json)
 - Pelican：[`docker/eggs/pelican/egg-calcite.json`](https://raw.githubusercontent.com/ellipog/calcite/main/docker/eggs/pelican/egg-calcite.json)
 
-在面板的管理区导入（Pterodactyl：Nests、Import Egg；Pelican：Eggs、Import），然后用它创建服务器。服务器运行在 `ghcr.io/ellipog/calcite-runtime:bookworm` 中，安装时从 GitHub Releases 下载 Calcite。
+[Pterodactyl 与 Pelican 的 egg](pterodactyl.md) 逐步说明如何导入并用它创建服务器。服务器运行在 `ghcr.io/ellipog/calcite-runtime:bookworm` 中，安装时从 GitHub Releases 下载 Calcite。
 
 1.0 之前导入的 egg 不认识稳定版，用 `CALCITE_BUILD=release` 安装会失败。请先导入新的 egg 覆盖它。
 

@@ -122,7 +122,7 @@ pub fn delay(ctx: GlobalCtx, player: u64, home: own String) -> i32? ! AbiError {
 }
 ```
 
-Otro plugin se suscribe con `@on` y el plugin y el nombre del evento, y depende de ese plugin para que cargue antes. La carga falla si el evento no está; con `optional: true`, en cambio, el manejador se deja fuera.
+Otro plugin se suscribe con `@on` y el plugin y el nombre del evento, y depende de ese plugin para que cargue antes. La carga falla si el evento no está; con `optional: true`, en cambio, el manejador se deja fuera. Lo mismo vale para un evento integrado que un servidor más antiguo no tiene.
 
 ```calx
 import calcite.{AbiError, GlobalCtx}
@@ -155,7 +155,7 @@ Los atributos hacen estas llamadas; un plugin sin el SDK las hace por su cuenta.
 
 | Llamada | Devuelve | Falla con |
 | --- | --- | --- |
-| `event_subscribe` | Suscribe a un evento con una prioridad, al cargar. `@on` la llama. | `missing_capability` para un evento que [necesita otra capacidad](#events-that-need-another-capability) que el plugin no tiene, `conflict` para una segunda suscripción con la misma prioridad, `denied` para un evento del propio plugin, `not_found` para un evento de plugin que nadie ha definido, `unsupported` para un evento integrado que este servidor no tiene, `bad_argument` para una prioridad posterior a `Observe`, `wrong_phase` después de la carga. |
+| `event_subscribe` | Suscribe a un evento con una prioridad, al cargar. `@on` la llama. | `missing_capability` para un evento que [necesita otra capacidad](#events-that-need-another-capability) que el plugin no tiene, `conflict` para una segunda suscripción con la misma prioridad, `denied` para un evento del propio plugin, `not_found` para un evento de plugin que nadie ha definido, `bad_argument` para un evento integrado que este servidor no tiene o una prioridad posterior a `Observe`, `wrong_phase` después de la carga. |
 | `event_cancel` | Cancela el evento actual o anula su cancelación. | `denied` en un manejador `Observe`, si el evento no se puede cancelar o al intentar retirar el veto de un `"player_break_check"` o `"block_break_check"`, `wrong_phase` fuera de un manejador de eventos. |
 | `event_levels` | Indica en cuáles de seis niveles oye el plugin un evento integrado al que está suscrito, en cualquier momento. | `bad_argument` para un nivel que no existe o un evento propio de un plugin. `not_found` para un evento al que el plugin no está suscrito. |
 | `event_cancelled` | Si el evento actual está cancelado hasta el momento. | `wrong_phase` fuera de un manejador de eventos. |

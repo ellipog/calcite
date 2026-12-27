@@ -274,7 +274,7 @@ Resultat: `u32`. Blokktilstandens ID ved kjøring.
 
 ## blocks_transform
 
-Speil en boks med blokktilstander, og roter den deretter. Posisjoner og tilstander følger strukturplasseringen i vanilla. Blokkene til en plugin roteres slik definisjonene deres sier, eller blir som de er. Ingen blokker leses eller skrives. Bufferen inneholder verken data for blokkentiteter eller entiteter. Gir `wrong_phase` uten regionens aktive register og `bad_argument` for en ugyldig boks, bufferlengde, tilstands-ID, speiling eller rotasjon.
+Speilvender et område med blokktilstander og roterer det deretter. Posisjoner og tilstander følger reglene for plassering av strukturer i vanilla, som ikke har noe opp ned. Når den snus, bytter en tilstand topp og bunn, gulv og tak, og opp og ned der blokken har begge, og andre forblir som de er. Blokkene til en plugin roteres slik definisjonene deres sier, eller blir som de er. Ingen blokker leses eller skrives. Bufferen inneholder verken data om blokkentiteter eller entiteter. Gir `wrong_phase` hvis regionens aktive register er utilgjengelig og `bad_argument` ved ugyldig område, bufferlengde, tilstands-ID, speilvending eller rotasjon.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -291,7 +291,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 | `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | Speilvendingen som utføres først. |
 | `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | Rotasjonen etter speilvendingen. |
 
-Resultat: `bytes`. Samme format for `blocks_write`, fra det nye hjørnet med lavest koordinater. En kvart omdreining bytter lengdene langs X og Z. Y er uendret.
+Resultat: `bytes`. Samme format for `blocks_write`, fra det nye hjørnet med lavest koordinater. En kvart omdreining bytter lengdene langs X og Z. Lengden i Y er uendret.
 
 ## break_blocks_as_player
 

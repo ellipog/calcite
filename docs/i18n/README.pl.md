@@ -57,7 +57,7 @@ curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
 
 Później możesz [przełączyć serwer między nimi](https://calcitemc.com/pl/docs/start#nightlies-and-stable-releases).
 
-W poradniku [Gra ze znajomymi](pl/docs/guide/friends.md) znajdziesz instrukcje dołączania do serwera. Jeśli wolisz zainstalować serwer ręcznie, wykonaj poniższe kroki.
+W poradniku [Serwer Minecraft dla znajomych](pl/docs/guide/friends.md) znajdziesz instrukcje dołączania do serwera. Jeśli wolisz zainstalować serwer ręcznie, wykonaj poniższe kroki.
 
 Ustawiając `eula=true` w tych poleceniach, akceptujesz [umowę licencyjną Minecrafta](https://aka.ms/MinecraftEULA).
 
@@ -178,7 +178,7 @@ Calcite ma działać tak samo jak Vanilla wszędzie tam, gdzie różnica byłaby
 
 ## Dokumentacja
 
-**Prowadzenie serwera** · [Pierwsze kroki](pl/docs/guide/start.md) · [Gra ze znajomymi](pl/docs/guide/friends.md) · [Konfiguracja](pl/docs/guide/configuration.md) · [Docker i panele hostingowe](pl/docs/guide/docker.md) · [Restarty, awarie i hosting](pl/docs/hosting.md) · [Generowanie chunków z wyprzedzeniem](pl/docs/pregen.md) · [Serwer za proxy](pl/docs/guide/proxies.md) · [Konsola](pl/docs/guide/console.md) · [Profilowanie](pl/docs/guide/profiling.md) · [Nagrywanie i odtwarzanie](pl/docs/guide/recording.md) · [Światy i Vanilla](pl/docs/guide/vanilla.md) · [Mapy światów i generatorów](pl/docs/guide/maps.md)
+**Prowadzenie serwera** · [Pierwsze kroki](pl/docs/guide/start.md) · [Serwer Minecraft dla znajomych](pl/docs/guide/friends.md) · [Przejście z serwera vanilla lub Paper](pl/docs/guide/vanilla.md) · [Konfiguracja](pl/docs/guide/configuration.md) · [Serwer Minecraft w Dockerze](pl/docs/guide/docker.md) · [Szablon (egg) dla paneli Pterodactyl i Pelican](pl/docs/guide/pterodactyl.md) · [Restarty, awarie i hosting](pl/docs/hosting.md) · [Jak naprawić lagi na serwerze](pl/docs/guide/lag.md) · [Profilowanie lagów na serwerze](pl/docs/guide/profiling.md) · [Jak wstępnie wygenerować chunki](pl/docs/pregen.md) · [Serwer za proxy](pl/docs/guide/proxies.md) · [Konsola](pl/docs/guide/console.md) · [Nagrywanie i odtwarzanie](pl/docs/guide/recording.md) · [Mapy światów i generatorów](pl/docs/guide/maps.md)
 
 **Tworzenie wtyczek** · [Twoja pierwsza wtyczka](pl/docs/plugins/first-plugin.md) · [API wtyczek i wszystkie poradniki](pl/plugins/api/HOST_API.md) · [Dokumentacja API](pl/docs/plugins/api/README.md) · [Pakowanie wtyczek](pl/docs/plugins/packaging.md) · [WebAssembly](pl/docs/plugins/wasm.md) · [Testowanie](pl/docs/plugins/testing.md) · [Przykłady](pl/plugins/samples/README.md)
 

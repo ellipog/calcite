@@ -38,7 +38,7 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 ## 何时运行 {#when-it-runs}
 
-原生提供者必须由服务器从源码构建，需要设置 `compile-source-plugins=true`，并将 ID 列在 `trusted-source-plugins` 而非 `trusted-plugins` 中。预编译的原生库不能生成地形。WASM 提供者不需要这两项设置。录制会保存已提交的地形结果；回放读取这些结果，不调用提供者。
+原生库可以生成地形，由你构建或由服务器构建都行。预编译的原生库的要求与其他预编译原生库相同：在 `require-trusted-plugins=true` 时，其 ID 须列在 `trusted-plugins` 中。要让服务器从源码构建，请设置 `compile-source-plugins=true`，并将 ID 列在 `trusted-source-plugins` 中。WASM 提供者不需要这些设置。在 Calcite 1.0 和 1.1 上，预编译的原生库不能生成地形。录制会保存已提交的地形结果；回放读取这些结果，不调用提供者。
 
 没有该功能时，`provider_claim` 以 `unsupported` 失败，插件无法加载。无论有没有该功能，`@override` 都会在插件加载时声明，因此可选的提供者需要自己注册。一种做法是把提供者放进单独的插件。另一种做法保留一个插件：手写一个 `Part`，让它的 `part_target` 只在 `has_feature(FEATURE_WORLDGEN)` 为真时调用生成的提供者的 `part_target`，并把 `part_call` 转发给它。
 
@@ -101,7 +101,7 @@ pub fn pillar(ctx: WorldgenCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiErro
 
 可用的调用是 `worldgen_random_next`、`worldgen_height`、`worldgen_blocks_read` 和 `worldgen_blocks_write`。它们只在这些调用中有效：在区块阶段中以 `wrong_phase` 失败，区块阶段的调用在这里也一样。随机数就是原版会给该特征的随机数，因此在它之后放置的内容取决于它取用了多少。相同的输入要取用相同的数量。多个区块会同时放置特征，各在自己的线程上，因此不要在调用之间保留状态。
 
-`trusted-plugins` 中预编译的原生库可以添加特征类型，但不能生成地形：它有 `feature_types` 功能，但没有 `worldgen`。服务器会同时从多个线程调用它，因此其代码必须能应对这种情况。如果插件被禁用，则由下一个拥有该类型的插件放置其特征；没有这样的插件时，什么也不会放置。
+预编译的原生库也可以添加特征类型。服务器会同时从多个线程调用它，因此其代码必须能应对这种情况。如果插件被禁用，则由下一个拥有该类型的插件放置其特征；没有这样的插件时，什么也不会放置。
 
 重放录制内容时会再次调用插件。
 
