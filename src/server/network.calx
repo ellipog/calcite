@@ -334,6 +334,7 @@ import std.net.{Conn, Event, Net, NetError, Address, Ip, Waker, close_socket}
 import std.process.{Command, current_exe, memory as process_memory, memory_limit as process_memory_limit, processors as process_processors}
 import std.pool.{Pool, workers}
 import std.env.{arch, args as program_args, os, variable}
+import std.text.utf8.{decode_lossy}
 import std.thread
 import std.thread.{Task as ThreadTask}
 import std.panic.{Panic, isolate, isolate_owned, isolate_unsafe}
@@ -1144,6 +1145,7 @@ struct Connection {
     registry_configuring: bool = false
     registry_join_waiting: bool = false
     waits: Box<Waits>? = none
+    call_hold: CallHold = CallHold()
     pending_plugin_pack: PluginPackUpdate? = none
     debug_info: ClientDebugInfo = ClientDebugInfo()
     // In play: the player in the world.
@@ -6239,6 +6241,34 @@ fn player_event(key: own String, value: i64, more: List<(str, i64)> = []) -> Lis
     var out = List<u8>()
     Tag.Compound(fields).write_any(mut out)!
     return out
+}
+
+/// A packet that waits until the plugin's call under way is over, as `send_shown` takes it (D3007): its
+/// bytes and the state they're of, and what `send_bytes_as` found out about it.
+struct HeldSend {
+    packet: List<u8>
+    state: State
+    // A frame a plugin's translator made for the client, `write_wire_frame`'s.
+    is_wire: bool = false
+    translated: bool = false
+    plugins_own: bool = false
+    unreplayed: bool = false
+    client_ids: bool = false
+    replay_check: bool = true
+    source: u8 = 0
+    display_blocks: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
+    display_evicted: DisplayKey? = none
+}
+
+/// What a connection is to be sent once the plugin's call under way is over (D3007).
+struct CallHold {
+    sends: List<HeldSend> = List<HeldSend>()
+    // While they go, so what they bring with them goes right behind each.
+    letting_go: bool = false
+    // How it closes after them, where it was closed meanwhile: whether it lingers for its client.
+    closes: bool? = none
+    // How many chat messages plugins dropped of them, whose places those after them take.
+    chats_dropped: i32 = 0
 }
 
 /// What plugins have a connection wait for, and what they asked its client (CAL-2839). A plugin is its place
@@ -13714,6 +13744,11 @@ pub struct Network {
     // the plugins to be told of once it's over: the world, the place, and whether they're new
     // (CAL-2839).
     loading_for_plugin: bool = false
+    // The connections that hold packets until the plugin's call under way is over, how many packets
+    // were held so far, and how often it was asked whether a call is under way (D3007).
+    call_holds: List<Conn> = List<Conn>()
+    pub calls_held: u64 = 0
+    pub calls_asked: u64 = 0
     // The worlds plugins made whose spawn is still being found.
     finding_spawns: List<usize> = List<usize>()
     // Why the entity that's added next comes, in the words of `entity_coming`, and why the one being
@@ -37979,7 +38014,9 @@ impl Network {
             return
         }
         self.drop_deferred_auth(mut con)
-        self.notify_translator_closed(mut con)
+        let waits = self.close_waits(mut con, false)
+        if con.closing { return }
+        if not waits { self.notify_translator_closed(mut con) }
         if con.phase == Phase.Play {
             con.mining_origin = none
             self.settle_player_batches(plugin_player(con), none, "offline")
@@ -37987,6 +38024,7 @@ impl Network {
         con.closing = true
         // No client closes the other end.
         if con.made != none { con.gone = true }
+        if waits { return }
         con.out.end()
         self.list(mut con)
     }
@@ -37999,12 +38037,15 @@ impl Network {
             return
         }
         self.drop_deferred_auth(mut con)
-        self.notify_translator_closed(mut con)
+        let waits = self.close_waits(mut con, true)
+        if con.closing { return }
+        if not waits { self.notify_translator_closed(mut con) }
         if con.phase == Phase.Play {
             con.mining_origin = none
             self.settle_player_batches(plugin_player(con), none, "offline")
         }
         con.closing = true
+        if waits { return }
         con.out.end_lingering()
         self.list(mut con)
     }
@@ -41680,6 +41721,8 @@ impl Network {
     }
 
     pub fn install_plugins(mut self, host: own PluginHost) {
+        // What waits is for the plugins there were (D3007).
+        self.send_all_held()
         self.hooks = host.hooks
         self.commands = none
         if self.plugin_commands != none {
@@ -58659,6 +58702,12 @@ impl Network {
     fn write_wire_frame(mut self, con: mut Connection, raw: own List<u8>) {
         if self.dry != none or con.gone or con.closing { return }
         self.drain_fast_send(mut con)
+        if self.waits_for_call(mut con, false) {
+            let state = con.outbound
+            self.hold(mut con, HeldSend { packet: raw, state: state, is_wire: true })
+            return
+        }
+        if con.gone or con.closing { return }
         if self.mining_clock != 0 and con.outbound == State.Play and mining_packet(leading_varint(raw)) {
             self.invalidate_mining(mut con)
         }
@@ -187695,7 +187744,6 @@ impl Network {
             return
         }
         var display_evicted: DisplayKey? = none
-        var reset_holder: String? = none
         if con.outbound == State.Play {
             let pid = leading_varint(packet)
             if not virtual_view {
@@ -187866,11 +187914,133 @@ impl Network {
                 },
             }
         }
+        let client_ids = not translated and (mapped(con.hooks, self.net_hooks) or filter_metadata(self.packet_items, sent_now.0, sent_now.1))
+        // In the middle of a plugin's call none can be called, so what one wants to see waits till
+        // that's over, and what comes after it for the connection waits behind it (D3007).
+        if self.net_hooks.out_version != 0 or con.hooks.translator != none {
+            let is_wanted = not unreplayed and (translator_sees(con) or (not translated and not plugins_own and self.hooked_now(mut con, sent_now.1) and not (self.world.settings.rig_gate and is_marker(shown))))
+            if self.waits_for_call(mut con, is_wanted) {
+                let source = self.presentation_source
+                self.hold(mut con, HeldSend { packet: shown, state: sent_now.0, translated: translated, plugins_own: plugins_own, unreplayed: unreplayed, client_ids: client_ids, replay_check: replay_check, source: source, display_blocks: display_blocks, display_evicted: display_evicted })
+                return
+            }
+            // One of those that waited may have had it closed.
+            if con.gone or con.closing { return }
+        }
+        self.send_shown(mut con, shown, translated, plugins_own, unreplayed, client_ids, replay_check, display_blocks, display_evicted)
+    }
+
+    // Whether what's sent to `con` next waits: a plugin's call is under way, and a plugin wants it,
+    // `is_wanted`, or something waits already, which it goes behind. Where the call is over, what
+    // waited goes first (D3007).
+    fn waits_for_call(mut self, con: mut Connection, is_wanted: bool) -> bool {
+        let is_behind = not con.call_hold.sends.is_empty()
+        if con.call_hold.letting_go or not (is_wanted or is_behind) { return false }
+        if self.amid_plugin_call() { return true }
+        if is_behind { self.send_held(mut con) }
+        return false
+    }
+
+    fn hold(mut self, con: mut Connection, send: own HeldSend) {
+        self.calls_held += 1
+        con.call_hold.sends.push(send)
+        if not self.call_holds.contains(con.conn) { self.call_holds.push(con.conn) }
+        self.list(mut con)
+    }
+
+    // Whether the server does something in the middle of a plugin's call, or of a turn that has the
+    // plugins lent to it, so none can be called for a packet.
+    fn amid_plugin_call(mut self) -> bool {
+        self.calls_asked += 1
+        if self.loading_for_plugin or self.driver_away.value != none or not self.goal_turn.is_empty() { return true }
+        return if let d = self.driver.value { d.host.is_calling() or d.host.stepped_out() } else { false }
+    }
+
+    // Whether closing `con` waits for what it's to be sent first, once the plugin's call under way is
+    // over. Where none is, that goes now (D3007).
+    fn close_waits(mut self, con: mut Connection, lingers: bool) -> bool {
+        if con.call_hold.sends.is_empty() or con.gone or not self.waits_for_call(mut con, false) { return false }
+        con.call_hold.closes = some(lingers)
+        return true
+    }
+
+    // Sends what waited for `con` until a plugin's call was over, each through the plugins now, and
+    // closes it after that where it was closed meanwhile. What waits behind a packet a plugin
+    // closes it over isn't sent (D3007).
+    fn send_held(mut self, con: mut Connection) {
+        if con.call_hold.letting_go or con.call_hold.sends.is_empty() { return }
+        // From its end, so each is moved out, not copied.
+        con.call_hold.sends.reverse()
+        let closes = con.call_hold.closes.take()
+        if closes != none { con.closing = false }
+        con.call_hold.letting_go = true
+        con.call_hold.chats_dropped = 0
+        let source = self.presentation_source
+        let was_unreplayed = self.unreplayed
+        while let h = con.call_hold.sends.pop() {
+            if con.gone or con.closing { break }
+            let now = con.outbound
+            con.outbound = h.state
+            if h.is_wire {
+                self.write_wire_frame(mut con, h.packet)
+            } else {
+                self.presentation_source = h.source
+                self.unreplayed = h.unreplayed
+                let packet = if con.call_hold.chats_dropped != 0 and h.state == State.Play and leading_varint(h.packet) == ClientboundPlayerChat.id(State.Play) {
+                    chat_moved_up(h.packet, con.call_hold.chats_dropped)
+                } else {
+                    h.packet
+                }
+                self.send_shown(mut con, packet, h.translated, h.plugins_own, h.unreplayed, h.client_ids, h.replay_check, h.display_blocks, h.display_evicted)
+            }
+            if con.outbound == h.state { con.outbound = now }
+        }
+        self.presentation_source = source
+        self.unreplayed = was_unreplayed
+        con.call_hold.sends.clear()
+        con.call_hold.letting_go = false
+        let lingers = closes else return
+        if con.closing { return }
+        self.notify_translator_closed(mut con)
+        con.closing = true
+        if lingers { con.out.end_lingering() } else { con.out.end() }
+        self.list(mut con)
+    }
+
+    // Sends what waits for every connection, where no plugin's call is under way (D3007).
+    fn send_all_held(mut self) {
+        if self.call_holds.is_empty() or self.amid_plugin_call() { return }
+        // What a plugin does as it's called for one of them can have others wait. Those that never
+        // end go with the next flush.
+        var out = List<Conn>()
+        for _ in 0..16 {
+            if self.call_holds.is_empty() { break }
+            let waiting = self.call_holds.copy()
+            self.call_holds.clear()
+            for c in waiting {
+                let slot = c.slot()
+                if slot < self.connections.len() and self.connections[slot] == none {
+                    out.push(c)
+                    continue
+                }
+                if not self.owns(c) { continue }
+                var con = self.take_conn(slot) else continue
+                self.send_held(mut con)
+                self.put_conn(slot, con)
+            }
+        }
+        for c in out { if not self.call_holds.contains(c) { self.call_holds.push(c) } }
+    }
+
+    // `send_bytes_as` from the plugins' turn on: what `shown` holds goes by those that intercept it,
+    // then to the client, with what comes along with it.
+    fn send_shown(mut self, con: mut Connection, shown: own List<u8>, translated: bool, plugins_own: bool, unreplayed: bool, client_ids: bool, replay_check: bool, display_blocks: own List<(i32, i32, i32)>, display_evicted: DisplayKey?) {
+        let sent_now = (con.outbound, leading_varint(shown))
+        var reset_holder: String? = none
         // The plugins' interceptions of what the server sends, after the fake blocks and before
         // the client's own IDs: every packet but a plugin's own, and what a replay doesn't send,
         // the rig's tick ends and syncs and what's `unreplayed`. A packet already `translated`
         // is a chunk no interception was on for. With none, one test (CAL-2072).
-        let client_ids = not translated and (mapped(con.hooks, self.net_hooks) or filter_metadata(self.packet_items, sent_now.0, sent_now.1))
         let untouched: List<u8>? = none
         let (hooked, unhooked) = if self.net_hooks.out_version == 0 or translated or plugins_own or unreplayed or not self.hooked_now(mut con, sent_now.1) or (self.world.settings.rig_gate and is_marker(shown)) {
             (shown, untouched)
@@ -187882,6 +188052,7 @@ impl Network {
                     if sent_now == (State.Play, ClientboundPlayerChat.id(State.Play)) {
                         con.player.next_chat_index -= 1
                         con.carried.chat_dropped = true
+                        if con.call_hold.letting_go { con.call_hold.chats_dropped += 1 }
                     }
                     // What the plugins sent goes in its place, after any frame ops.
                     if not con.hooks.frame_ops.is_empty() {
@@ -188832,6 +189003,7 @@ impl Network {
     // were first listed, as vanilla sends each packet as it's made between ticks, and a tick's
     // end goes by `flush_by_joining`.
     fn flush(mut self) {
+        self.send_all_held()
         // What the plugins changed of the fake blocks players see, first (CAL-2074).
         self.apply_virtual_ops()
         // What of the effects of what they ride changed while they were out, for those back in
@@ -188908,6 +189080,7 @@ impl Network {
     // state; pure inline `raw_buf` connections stay listed in `to_flush` for tick-end
     // `flush_by_joining`, avoiding a duplicate mid-tick socket flush via `read_arrived`'s pump.
     fn flush_non_raw(mut self) {
+        self.send_all_held()
         self.apply_virtual_ops()
         if not self.rider_pending.is_empty() {
             for slot in 0..self.connections.len() {
@@ -189003,6 +189176,7 @@ impl Network {
     // player's tick moves it, goes in a write of its own at the tick's end (CAL-302).
     fn flush_one_batched(mut self, con: mut Connection, flush_net: bool) {
         self.drain_fast_send(mut con)
+        if not self.call_holds.is_empty() { _ = self.waits_for_call(mut con, false) }
         if not con.listed {
             return
         }
@@ -189020,6 +189194,7 @@ impl Network {
     // `tickChildren` resumes each player's flushing in `playerList`'s order, so the clients
     // that answer it are heard in that order (CAL-287). The rest follow as they were listed.
     fn flush_by_joining(mut self) {
+        self.send_all_held()
         self.apply_virtual_ops()
         if self.to_flush.is_empty() {
             self.link.flush()
@@ -198287,8 +198462,25 @@ fn hooked_out(hooks: NetHooks, con: Connection, pid: i32) -> bool {
     if hooks.out_version == 0 {
         return false
     }
+    // What waits for a plugin's call to be over goes first (D3007).
+    if not con.call_hold.sends.is_empty() {
+        return true
+    }
     let state = out_state(con) else return false
     return hooks.sends_hooked(con.hooks, state, pid)
+}
+
+// Whether a plugin translates what `con` is sent now, past the login.
+fn translator_sees(con: Connection) -> bool {
+    return con.hooks.translator != none and (con.outbound == State.Play or con.outbound == State.Configuration)
+}
+
+// The chat message `packet` with its place among those its client gets `by` before the one it has.
+fn chat_moved_up(packet: List<u8>, by: i32) -> List<u8> {
+    var r = Reader.new(packet.copy())
+    let ok(id) = r.varint() else return packet.copy()
+    let ok(place) = r.varint() else return packet.copy()
+    return with_chat_index(id, place - by, r.rest())
 }
 
 // The `ProtocolState` of what `con` is sent now, as the plugins' clientbound interceptions name
@@ -202018,6 +202210,158 @@ fn dropped_chat_counts_for_nothing() {
     server.player_chat(mut viewer, message, chat)
     assert(viewer.player.next_chat_index == 6 and viewer.player.last_seen.tracked_count() == pending + 1)
     assert(viewer.player.signatures.find(signature) == 0)
+}
+
+// A plugin that drops a message with "drop" in it, answers one with "ask" and closes the connection over one
+// with "bar".
+struct Doorman {}
+
+impl NetPlugins for Doorman {
+    fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
+        var out = NetActions()
+        let text = decode_lossy(input, 0, input.len())
+        if text.contains("drop") { _ = out.cancel() }
+        if text.contains("bar") { out.frame_ops.push(FrameOp.Disconnect([])) }
+        if text.contains("ask") {
+            let answer = encode_play_with(ClientboundSetHealth { health: 9.0f32, food: 9, saturation: 9.0f32 }, none)
+            _ = out.send_packet(PROTOCOL_STATE_PLAY, u32.wrap(leading_varint(answer)), answer[1..].copy())
+        }
+        return out
+    }
+}
+
+fn with_doorman(server: mut Network) {
+    var hooks = NetHooks()
+    var n = 0u32
+    for id in [ClientboundSystemChat.id(State.Play), ClientboundPlayerChat.id(State.Play)] {
+        assert(hooks.register_intercept(1, AbiHandle.make(HANDLE_SUBSCRIPTION, n, 1), PROTOCOL_STATE_PLAY, DIRECTION_CLIENTBOUND, u32.wrap(id), PRIORITY_NORMAL) == STATUS_OK)
+        n += 1
+    }
+    hooks.plugins = Doorman {}
+    hooks.freeze()
+    server.net_hooks = hooks
+}
+
+fn a_health(of: i32) -> List<u8> {
+    return encode_play_with(ClientboundSetHealth { health: f32.nearest(of), food: 1, saturation: 1.0f32 }, none)
+}
+
+// What the client was sent, once it was sent `count` packets or its connection was closed: the health in
+// one that's about that, else what it says or its kind.
+fn told_client(server: mut Network, net: Net, client: Conn, count: usize) -> List<String> {
+    server.flush()
+    var got = List<u8>()
+    var events = List<Event>()
+    var is_over = false
+    for _ in 0..200 {
+        var said = List<String>()
+        var r = Reader.new(got.copy())
+        while r.left() > 0 {
+            let ok(len) = r.varint() else break
+            let ok(packet) = r.bytes(usize.wrap(len)) else break
+            var p = Reader.new(packet.copy())
+            let id = p.varint()!
+            if id == ClientboundSetHealth.id(State.Play) {
+                said.push("{i32.saturate(ClientboundSetHealth.read(mut p)!.health)}")
+            } else if id == ClientboundPlayerChat.id(State.Play) {
+                let chat = ClientboundPlayerChat.read(mut p)!
+                said.push("{chat.global_index} {chat.body.content}")
+            } else if id == ClientboundSystemChat.id(State.Play) {
+                said.push(ClientboundSystemChat.read(mut p)!.content.get_string(server.lang))
+            } else {
+                said.push(clientbound_name(State.Play, id))
+            }
+        }
+        if is_over { said.push(String("closed")) }
+        if said.len() >= count or is_over { return said }
+        net.poll(20, mut events)
+        for e in events {
+            if e == Event.Received(client) { _ = net.read(client, mut got) }
+            if e == Event.Closed(client) { is_over = true }
+        }
+    }
+    panic("the client is still to be sent something")
+}
+
+// What a plugin wants to see that's sent in the middle of a plugin's call waits until that's over, and so does
+// all that comes after it, whichever way it's sent. Then it goes in the order it was sent (D3007).
+@test
+fn packets_wait_for_a_plugins_call() {
+    let net = Net.new()!
+    let (network, slot, client) = ticking_pair(net)
+    var server = network
+    with_doorman(mut server)
+    var con = server.take_conn(slot)!
+    con.profile = some(GameProfile { id: Uuid.new(1, 2), name: "Alex", properties: [] })
+    con.player.next_chat_index = 5
+    let chat = ChatTypeBound { chat_type: server.world.chat, name: Component.literal("Steve"), target_name: none }
+    server.loading_for_plugin = true
+    server.send_bytes(mut con, a_health(1))
+    assert(server.calls_held == 0, "one that nobody wants waits for nothing")
+    server.system_message(mut con, Component.literal("ask"))
+    server.send_bytes(mut con, a_health(2))
+    server.send_shared(mut con, Shared(a_health(3)))
+    for words in ["one", "drop", "two"] { server.player_chat(mut con, ChatMessage.unsigned(Uuid.new(3, 4), words, 1234), chat) }
+    server.system_message(mut con, Component.literal("drop"))
+    server.put_conn(slot, con)
+    server.send_bytes_slot(slot, a_health(4))
+    var fan = server.fanout_of(a_health(5))
+    server.send_fanout_slot(slot, mut fan, a_health(5))
+    server.send_to_seen([2], a_health(6))
+    assert(server.calls_held == 10, "{server.calls_held} packets wait")
+    let meanwhile = told_client(mut server, net, client, 1)
+    assert(meanwhile == ["1"], "what the client is sent during the call: {meanwhile}")
+
+    server.loading_for_plugin = false
+    let after = told_client(mut server, net, client, 9)
+    assert(after == ["ask", "9", "2", "3", "5 one", "6 two", "4", "5", "6"], "what it's sent after the call: {after}")
+    let ended = server.take_conn(slot)!
+    assert(ended.player.next_chat_index == 7 and ended.call_hold.sends.is_empty() and server.call_holds.is_empty())
+}
+
+// What's sent next goes behind what waited, with no flush between them. A connection closed during the call
+// gets what it was sent before that, and one a plugin closes over a packet gets nothing that waits behind it.
+@test
+fn closing_waits_for_a_plugins_call() {
+    for (first, during, want) in [("one", true, "1, one, 2, closed"), ("one", false, "1, one, 2, 3, closed"), ("bar", true, "1, disconnect, closed")] {
+        let net = Net.new()!
+        let (network, slot, client) = ticking_pair(net)
+        var server = network
+        with_doorman(mut server)
+        var con = server.take_conn(slot)!
+        server.send_bytes(mut con, a_health(1))
+        server.loading_for_plugin = true
+        server.system_message(mut con, Component.literal(first))
+        server.send_bytes(mut con, a_health(2))
+        if during {
+            server.close(mut con)
+            assert(con.closing)
+        }
+        server.send_bytes(mut con, a_health(3))
+        server.loading_for_plugin = false
+        if not during { server.close(mut con) }
+        server.put_conn(slot, con)
+        let got = told_client(mut server, net, client, 9).join(", ")
+        assert(got == want, "{first}, {during}: {got}")
+    }
+}
+
+// Where no plugin wants a packet, none waits, and nobody asks whether a call is under way.
+@test
+fn nothing_waits_that_nobody_wants() {
+    let net = Net.new()!
+    let (network, slot, client) = ticking_pair(net)
+    var server = network
+    server.loading_for_plugin = true
+    var con = server.take_conn(slot)!
+    server.system_message(mut con, Component.literal("one"))
+    server.send_shared(mut con, Shared(a_health(3)))
+    server.put_conn(slot, con)
+    server.send_bytes_slot(slot, a_health(4))
+    server.send_to_seen([2], a_health(6))
+    let got = told_client(mut server, net, client, 4)
+    assert(got == ["one", "3", "4", "6"], "{got}")
+    assert(server.calls_held == 0 and server.calls_asked == 0, "{server.calls_held} waited, and it was asked {server.calls_asked} times")
 }
 
 // A prefix from one plugin and a suffix from another: what a disabled one set goes, and the other's stays.
