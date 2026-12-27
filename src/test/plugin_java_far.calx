@@ -1,0 +1,182 @@
+/// A converted plugin that asks for the biome, the climate and the light of places whose chunks aren't loaded, on a live
+/// server (CAL-2839), as one that sends players to a random place does. None of it loads a chunk or waits for one to be
+/// made, and each place answers as it does once its chunk is there. A biome that a plugin set is the chunk's, so without
+/// it the world's own answers. Also in a world whose biomes are a plugin's own.
+module test.plugin_java_far
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.java_class.{jar_of}
+import test.support.java_lines.{class_text}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+/// How many places each world is asked about.
+const PLACES: i32 = 24
+
+const START: str = #"
+known class probe/Striped org/bukkit/generator/BiomeProvider
+known probe/Striped.<init>()V
+command open
+  World far = new WorldCreator("far").seed(2839L).createWorld()
+  log "far", far.getName()
+  World own = new WorldCreator("own").seed(2839L).biomeProvider(new Striped()).createWorld()
+  log "own", own.getName()
+command set
+  World w = Bukkit.getWorld("far") as World
+  w.setBiome(16008, 63, 16008, Biome.MUSHROOM_FIELDS)
+  log "set", w.getBiome(16008, 63, 16008).getKey()
+  w.save()
+command drop
+  World w = Bukkit.getWorld("far") as World
+  log "dropped", w.unloadChunk(1000, 1000, true), w.isChunkLoaded(1000, 1000)
+command let_go
+  (Bukkit.getWorld("far") as World).removePluginChunkTickets(this)
+  (Bukkit.getWorld("own") as World).removePluginChunkTickets(this)
+command dropped
+  World w = Bukkit.getWorld("far") as World
+  log "own", w.isChunkLoaded(1000, 1000), w.getBiome(16008, 63, 16008).getKey(), w.isChunkLoaded(1000, 1000)
+  w.getChunkAt(1000, 1000)
+  log "kept", w.isChunkLoaded(1000, 1000), w.getBiome(16008, 63, 16008).getKey()
+"#
+
+/// Desert and forest in turn, a cell of four blocks each.
+const STRIPED: str = #"
+class probe/Striped extends org/bukkit/generator/BiomeProvider
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/generator/BiomeProvider.<init> ()V
+return
+end
+method getBiome (Lorg/bukkit/generator/WorldInfo;III)Lorg/bukkit/block/Biome; public
+iload_2
+iload 4
+iadd
+iconst_4
+iand
+ifne forest
+getstatic org/bukkit/block/Biome.DESERT Lorg/bukkit/block/Biome;
+areturn
+label forest
+getstatic org/bukkit/block/Biome.FOREST Lorg/bukkit/block/Biome;
+areturn
+end
+method getBiomes (Lorg/bukkit/generator/WorldInfo;)Ljava/util/List; public
+iconst_2
+anewarray java/lang/Object
+dup
+iconst_0
+getstatic org/bukkit/block/Biome.DESERT Lorg/bukkit/block/Biome;
+aastore
+dup
+iconst_1
+getstatic org/bukkit/block/Biome.FOREST Lorg/bukkit/block/Biome;
+aastore
+invokestatic java/util/Arrays.asList ([Ljava/lang/Object;)Ljava/util/List;
+areturn
+end
+endclass
+"#
+
+/// The first two are next to an edge, where the block has the biome of the cell beside its own.
+fn place(n: i32) -> (i32, i32) { return if n < 2 { (5600 + n, 6892) } else { (4001 + n * 149, 6002 + n * 83) } }
+
+/// The commands that ask about each place in `world`, that load its chunk and that ask for its light.
+fn asking(world: str) -> String {
+    var ask: List<String> = ["command ask_{world}", "  World w = Bukkit.getWorld(\"{world}\") as World"]
+    var bring: List<String> = ["command bring_{world}", "  World w = Bukkit.getWorld(\"{world}\") as World"]
+    var light: List<String> = ["command light_{world}", "  World w = Bukkit.getWorld(\"{world}\") as World"]
+    var there: List<String> = ["command there_{world}", "  World w = Bukkit.getWorld(\"{world}\") as World"]
+    for n in 0..PLACES {
+        let (x, z) = place(n)
+        ask.push("  log \"at {n}\", w.getBiome({x}, 63, {z}).getKey(), w.getBlockAt({x}, 63, {z}).getBiome().getKey(), w.getComputedBiome({x}, 63, {z}).getKey(), w.getBiome({x}, {z}).getKey(), w.getBiome({x}, 0, {z}).getKey(), w.getTemperature({x}, 63, {z}), w.getHumidity({x}, 63, {z}), w.getBlockAt({x}, 63, {z}).getTemperature(), w.vanillaBiomeProvider().getBiome(w, {x}, 63, {z}).getKey()")
+        bring.push("  w.addPluginChunkTicket({x >> 4}, {z >> 4}, this)")
+        light.push("  log \"light\", w.getBlockAt({x}, 63, {z}).getLightLevel(), w.getBlockAt({x}, 63, {z}).getLightFromSky(), w.getBlockAt({x}, 63, {z}).getLightFromBlocks()")
+        there.push("  log \"there\", w.isChunkLoaded({x >> 4}, {z >> 4})")
+    }
+    return "{ask.join("\n")}\n{bring.join("\n")}\n{light.join("\n")}\n{there.join("\n")}\n"
+}
+
+fn said(s: mut Server, command: String) -> List<String> {
+    s.listen()
+    s.log.clear()
+    s.rig.console(command)
+    s.rig.tick_n(1)
+    s.listen()
+    return s.log.map(|l| l[(l.find("] ") ?? 0) + 2..].copy())
+}
+
+/// Asks about the places in a world before and after their chunks are loaded.
+fn compare(s: mut Server, world: str) {
+    let lights = said(mut s, "light_{world}")
+    s.want(lights.len() == usize.wrap(PLACES) and lights.all(|l| l == "light 15 15 0"), "{world}: the light of places far away: {lights}")
+    let began = unsafe { Instant.now() }
+    let before = said(mut s, "ask_{world}")
+    let asking_took = unsafe { Instant.now() }.nanos_since(began)
+    s.rig.tick_n(3)
+    let there = said(mut s, "there_{world}")
+    s.want(there.len() == usize.wrap(PLACES) and there.all(|l| l == "there false"), "{world}: asking loaded chunks: {there}")
+    let start = unsafe { Instant.now() }
+    _ = said(mut s, "bring_{world}")
+    // Where a plugin makes the biomes, its chunks come over a few ticks.
+    for _ in 0..200 {
+        if said(mut s, "there_{world}").all(|l| l == "there true") { break }
+    }
+    let bringing_took = unsafe { Instant.now() }.nanos_since(start)
+    let after = said(mut s, "ask_{world}")
+    s.want(before.len() == usize.wrap(PLACES) and before == after, "{world}: far away\n  {before.join("\n  ")}\nand loaded\n  {after.join("\n  ")}")
+    s.want(asking_took < bringing_took, "{world}: asking took {asking_took} and loading {bringing_took}")
+    var beside = 0
+    for line in before {
+        let words = line.split(" ")
+        if words.len() != 11 {
+            s.want(false, "{world}: {line}")
+            continue
+        }
+        s.want(words[2] == words[3] and words[2] == words[4], "{world}: three ways to the same biome: {line}")
+        s.want(words[5] == words[6], "{world}: a column's biome is the one at 0: {line}")
+        s.want(words[7] == words[9], "{world}: a block's temperature: {line}")
+        if words[2] != words[10] { beside += 1 }
+    }
+    // Near an edge a block has the biome of one of the cells around it.
+    s.want(beside > 0, "{world}: none of the places is near an edge")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    make_dir_all(join(dir.copy(), "plugins"))!
+    let jar = join(dir.copy(), "far.jar")
+    write(jar.copy(), jar_of("{class_text("Far", "{START}\n{asking("far")}{asking("own")}")}{STRIPED}"))!
+    let report = convert(calx, [jar], join(dir.copy(), "plugins/far.calcite"))
+    assert(not report.contains("aren't there"), report)
+
+    var s = Server.start(dir.copy(), worlds: true, saves: true)
+    s.rig.tick_n(2)
+    let opened = said(mut s, String("open"))
+    s.want(opened.contains("far far") and opened.contains("own own"), "the worlds: {opened}")
+    s.rig.tick_n(5)
+    compare(mut s, "far")
+    compare(mut s, "own")
+
+    let set = said(mut s, String("set"))
+    s.want(set == ["set minecraft:mushroom_fields"], "a biome that's set: {set}")
+    s.rig.tick_n(5)
+    let dropped = said(mut s, String("drop"))
+    s.rig.tick_n(60)
+    let kept = said(mut s, String("dropped"))
+    s.want(kept.len() == 2 and kept[0].starts_with("own false ") and kept[0].ends_with(" false") and not kept[0].contains("mushroom") and kept[1] == "kept true minecraft:mushroom_fields", "one that's set and saved: {dropped}, {kept}")
+
+    // The chunks around those that are kept come from the plugin too, and the server can't end before them.
+    _ = said(mut s, String("let_go"))
+    s.rig.tick_n(100)
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
