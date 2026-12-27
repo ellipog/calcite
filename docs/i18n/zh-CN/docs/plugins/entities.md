@@ -133,9 +133,10 @@ pub struct Brute {
 | `mob` 中的键 | 含义 |
 | --- | --- |
 | `base` | 作为基础的生物：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow` 或 `minecraft:pig`。 |
-| `attributes` | 各属性的基础值（默认与基础生物相同）。生物生成时生命值是满的。`minecraft:scale` 改变它的大小，原版客户端也会照此显示。基础生物没有的属性或超出范围的值会被拒绝。 |
+| `attributes` | 各属性的基础值（默认与基础生物相同）。生物生成时生命值是满的。`minecraft:scale` 改变它的大小，原版客户端也会照此显示。基础生物和 `goals` 中的 goal 都不提供的属性，或超出范围的值会被拒绝。 |
 | `experience` | 玩家杀死它时掉落的经验，最多 1,000,000（默认与基础生物相同）。 |
 | `name` | 客户端没有该类型的译名时显示的名称。 |
+| `goals` | 它的行为：`'base'`（默认）、`'none'` 或 [goal 列表](#goals-of-its-own)。 |
 
 除 `mob` 外，这样的类型还可以有 `callbacks`（仅限 `interact`）、`category`、`summonable`，以及与基础生物相同的 `template`、`width`、`height` 和 `eye_height`。使用其他键注册时（包括在 `mob` 中），返回 `bad_argument`。
 
@@ -151,6 +152,41 @@ pub struct Brute {
 接受它的 ID 的调用和声明，以及它的 `interact` 回调，自 API 1.36 起可用。
 
 属性随每只生物一起保存，因此修改定义只影响之后生成的生物。
+
+### 自己的 goal {#goals-of-its-own}
+
+`goals` 可以列出原版的 goal。这样该生物只有列出的这些，没有基础生物的任何 goal：
+
+```calx
+@entity("brutes:bull")
+pub struct Bull {
+    pub mob: String = #"{base:'minecraft:cow',goals:[
+        {goal:'FloatGoal',priority:0},
+        {goal:'MeleeAttackGoal',priority:1,speed:1.5d},
+        {goal:'WaterAvoidingRandomStrollGoal',priority:5},
+        {goal:'HurtByTargetGoal',priority:1},
+        {goal:'NearestAttackableTargetGoal',priority:2}
+    ]}"#
+}
+```
+
+每个 goal 都有 0 到 1,000 的 `priority`（数值小的优先），以及下列键：
+
+| goal | 键及默认值 |
+| --- | --- |
+| `FloatGoal`、`RandomLookAroundGoal` | 无。没有 `FloatGoal` 的生物会下沉。 |
+| `WaterAvoidingRandomStrollGoal` | `speed` 1；`chance` 0.001，走向任意位置而不是陆地位置的概率 |
+| `LookAtPlayerGoal` | `distance` 8；`chance` 0.02 |
+| `PanicGoal` | `speed` 1.25 |
+| `MeleeAttackGoal` | `speed` 1；`follow_unseen` false。它会给生物 `minecraft:attack_damage`，基础生物没有时为 2。 |
+| `AvoidEntityGoal` | `target` `minecraft:player`；`distance` 6；`speed` 1；`near_speed` 1.2，7 格以内的速度 |
+| `TemptGoal` | `items`，原版生物会跟随或食用的物品标签，例如 `#minecraft:wolf_food`（默认是牛或猪的食物）；`speed` 1.2。它会给生物 `minecraft:tempt_range`，基础生物没有时为 10。 |
+| `BreedGoal` | `speed` 1。仅限以牛或猪为基础。 |
+| `FollowParentGoal` | `speed` 1.1。仅限以牛或猪为基础。 |
+| `HurtByTargetGoal` | `alert` false，同类是否会一起参与 |
+| `NearestAttackableTargetGoal` | `target` `minecraft:player`；`interval` 10；`must_see` true |
+
+`target` 是 `minecraft:player` 或某种原版生物，绝不包括该生物自己的类型。速度是其移动速度的倍数，最大为 3。这些 goal 运行时不会调用你的插件，`goal_add`、`goal_remove` 和 `goal_move` 可以与它们一起使用，名称以此处为准。`goals` 自 API 1.37 起可用。
 
 ### 插件未加载时 {#while-the-plugin-isnt-loaded}
 

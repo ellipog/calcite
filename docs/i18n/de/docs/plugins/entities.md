@@ -133,9 +133,10 @@ pub struct Brute {
 | Schlüssel in `mob` | Bedeutung |
 | --- | --- |
 | `base` | Der Mob, auf dem er aufbaut: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow` oder `minecraft:pig`. |
-| `attributes` | Grundwerte je Attribut (Standard sind die der Basis). Ein Mob beginnt mit voller Gesundheit. `minecraft:scale` gibt ihm eine andere Größe, die auch Vanilla-Clients anzeigen. Ein Attribut, das die Basis nicht hat, oder ein Wert außerhalb seines Bereichs wird abgelehnt. |
+| `attributes` | Grundwerte je Attribut (Standard sind die der Basis). Ein Mob beginnt mit voller Gesundheit. `minecraft:scale` gibt ihm eine andere Größe, die auch Vanilla-Clients anzeigen. Ein Attribut, das weder die Basis noch ein Ziel aus `goals` mitbringt, oder ein Wert außerhalb seines Bereichs wird abgelehnt. |
 | `experience` | Die Erfahrung, wenn ein Spieler ihn tötet, höchstens 1.000.000 (Standard ist die der Basis). |
 | `name` | Sein Name, wenn ein Client keine Übersetzung für den Typ hat. |
+| `goals` | Was er tut: `'base'` (Standard), `'none'` oder eine [Liste von KI-Zielen](#goals-of-its-own). |
 
 Neben `mob` sind für einen solchen Typ `callbacks` (nur `interact`), `category`, `summonable` und dieselben Werte wie bei der Basis für `template`, `width`, `height` und `eye_height` zulässig. Mit einem anderen Schlüssel, auch innerhalb von `mob`, gibt die Registrierung `bad_argument` zurück.
 
@@ -151,6 +152,41 @@ Neben `mob` sind für einen solchen Typ `callbacks` (nur `interact`), `category`
 Aufrufe und Registrierungen mit seiner ID sowie sein `interact`-Callback sind ab API 1.36 verfügbar.
 
 Attribute werden mit jedem Mob gespeichert, eine geänderte Definition gilt also nur für später erzeugte.
+
+### Eigene KI-Ziele {#goals-of-its-own}
+
+`goals` kann KI-Ziele aus Vanilla auflisten. Der Mob hat dann diese und keines seiner Basis:
+
+```calx
+@entity("brutes:bull")
+pub struct Bull {
+    pub mob: String = #"{base:'minecraft:cow',goals:[
+        {goal:'FloatGoal',priority:0},
+        {goal:'MeleeAttackGoal',priority:1,speed:1.5d},
+        {goal:'WaterAvoidingRandomStrollGoal',priority:5},
+        {goal:'HurtByTargetGoal',priority:1},
+        {goal:'NearestAttackableTargetGoal',priority:2}
+    ]}"#
+}
+```
+
+Jedes hat eine `priority` von 0 bis 1.000, wobei die niedrigste zuerst kommt, und diese Schlüssel:
+
+| KI-Ziel | Schlüssel und Standardwerte |
+| --- | --- |
+| `FloatGoal`, `RandomLookAroundGoal` | Keine. Ohne `FloatGoal` sinkt der Mob. |
+| `WaterAvoidingRandomStrollGoal` | `speed` 1; `chance` 0.001, wie oft er zu einem beliebigen Ort statt zu einem an Land geht |
+| `LookAtPlayerGoal` | `distance` 8; `chance` 0.02 |
+| `PanicGoal` | `speed` 1.25 |
+| `MeleeAttackGoal` | `speed` 1; `follow_unseen` false. Es gibt dem Mob `minecraft:attack_damage`, 2, wenn die Basis keins hat. |
+| `AvoidEntityGoal` | `target` `minecraft:player`; `distance` 6; `speed` 1; `near_speed` 1.2, das Tempo innerhalb von 7 Blöcken |
+| `TemptGoal` | `items`, ein Tag mit dem, was Vanilla-Mobs verfolgen oder fressen, etwa `#minecraft:wolf_food` (Standard ist das Futter von Kuh oder Schwein); `speed` 1.2. Es gibt dem Mob `minecraft:tempt_range`, 10, wenn die Basis keins hat. |
+| `BreedGoal` | `speed` 1. Nur auf Kuh oder Schwein. |
+| `FollowParentGoal` | `speed` 1.1. Nur auf Kuh oder Schwein. |
+| `HurtByTargetGoal` | `alert` false, ob andere seiner Art mitmachen |
+| `NearestAttackableTargetGoal` | `target` `minecraft:player`; `interval` 10; `must_see` true |
+
+`target` ist `minecraft:player` oder einer der Vanilla-Mobs und schließt nie den eigenen Typ ein. Die Tempowerte werden mit seinem Bewegungstempo multipliziert und betragen höchstens 3. Die KI-Ziele laufen ohne Aufruf deines Plugins, und `goal_add`, `goal_remove` und `goal_move` wirken zusätzlich, mit den Namen von hier. `goals` ist ab API 1.37 verfügbar.
 
 ### Wenn das Plugin nicht geladen ist {#while-the-plugin-isnt-loaded}
 

@@ -133,9 +133,10 @@ pub struct Brute {
 | Key in `mob` | What it is |
 | --- | --- |
 | `base` | The mob it's made on: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow` or `minecraft:pig`. |
-| `attributes` | Base values by attribute (default the base's). A mob starts at its full health. `minecraft:scale` gives it another size, which vanilla clients draw. An attribute the base doesn't have or a value out of its range is refused. |
+| `attributes` | Base values by attribute (default the base's). A mob starts at its full health. `minecraft:scale` gives it another size, which vanilla clients draw. An attribute that neither the base nor a goal in `goals` gives it, or a value out of its range, is refused. |
 | `experience` | What a player's kill gives, up to 1,000,000 (default the base's). |
 | `name` | What it's called where a client has no translation for the type. |
+| `goals` | What it does: `'base'` (default), `'none'` or a [list of goals](#goals-of-its-own). |
 
 Beside `mob`, such a type takes `callbacks` (only `interact`), `category`, `summonable`, and the base's own `template`, `width`, `height` and `eye_height`. Registering it with another key, in `mob` too, returns `bad_argument`.
 
@@ -151,6 +152,41 @@ Beside `mob`, such a type takes `callbacks` (only `interact`), `category`, `summ
 Calls and claims that take its ID, and its `interact` callback, came in API 1.36.
 
 An attribute is saved with each mob, so a changed definition reaches only those made after it.
+
+### Goals of its own
+
+`goals` can list vanilla's goals. The mob then has those and none of its base's:
+
+```calx
+@entity("brutes:bull")
+pub struct Bull {
+    pub mob: String = #"{base:'minecraft:cow',goals:[
+        {goal:'FloatGoal',priority:0},
+        {goal:'MeleeAttackGoal',priority:1,speed:1.5d},
+        {goal:'WaterAvoidingRandomStrollGoal',priority:5},
+        {goal:'HurtByTargetGoal',priority:1},
+        {goal:'NearestAttackableTargetGoal',priority:2}
+    ]}"#
+}
+```
+
+Each takes a `priority` from 0 to 1,000, lowest first, and these keys:
+
+| Goal | Keys and their defaults |
+| --- | --- |
+| `FloatGoal`, `RandomLookAroundGoal` | None. Without `FloatGoal` the mob sinks. |
+| `WaterAvoidingRandomStrollGoal` | `speed` 1; `chance` 0.001, how often it walks to any place instead of one on land |
+| `LookAtPlayerGoal` | `distance` 8; `chance` 0.02 |
+| `PanicGoal` | `speed` 1.25 |
+| `MeleeAttackGoal` | `speed` 1; `follow_unseen` false. It gives the mob `minecraft:attack_damage`, 2 where the base has none. |
+| `AvoidEntityGoal` | `target` `minecraft:player`; `distance` 6; `speed` 1; `near_speed` 1.2, its speed within 7 blocks |
+| `TemptGoal` | `items`, a tag of what vanilla's mobs follow or eat, such as `#minecraft:wolf_food` (default what the cow or pig eats); `speed` 1.2. It gives the mob `minecraft:tempt_range`, 10 where the base has none. |
+| `BreedGoal` | `speed` 1. Only on a cow or a pig. |
+| `FollowParentGoal` | `speed` 1.1. Only on a cow or a pig. |
+| `HurtByTargetGoal` | `alert` false, whether others of its kind join in |
+| `NearestAttackableTargetGoal` | `target` `minecraft:player`; `interval` 10; `must_see` true |
+
+`target` is `minecraft:player` or one of vanilla's mobs, and never takes in the mob's own type. Speeds multiply its movement speed, by 3 at most. The goals run without a call to your plugin, and `goal_add`, `goal_remove` and `goal_move` work beside them, by the names here. `goals` came in API 1.37.
 
 ### While the plugin isn't loaded
 

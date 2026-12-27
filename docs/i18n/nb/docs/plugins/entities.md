@@ -133,9 +133,10 @@ pub struct Brute {
 | Nøkkel i `mob` | Hva den er |
 | --- | --- |
 | `base` | Mobben den bygger på: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow` eller `minecraft:pig`. |
-| `attributes` | Grunnverdier for hvert attributt (standard er de samme som i basen). En mob starter med full helse. `minecraft:scale` gir den en annen størrelse, som vanilla-klienter også viser. Et attributt basen ikke har, eller en verdi utenfor området, blir avvist. |
+| `attributes` | Grunnverdier for hvert attributt (standard er de samme som i basen). En mob starter med full helse. `minecraft:scale` gir den en annen størrelse, som vanilla-klienter også viser. Et attributt som verken basen eller et mål i `goals` gir den, eller en verdi utenfor området, blir avvist. |
 | `experience` | Erfaringen den gir når en spiller dreper den, opptil 1 000 000 (standard er det samme som basen). |
 | `name` | Hva den heter når klienten ikke har noen oversettelse av typen. |
+| `goals` | Hva den gjør: `'base'` (standard), `'none'` eller en [liste med mål](#goals-of-its-own). |
 
 Ved siden av `mob` kan en slik type ha `callbacks` (bare `interact`), `category`, `summonable` og de samme verdiene som basen for `template`, `width`, `height` og `eye_height`. Registrering med en annen nøkkel, også inne i `mob`, gir `bad_argument`.
 
@@ -151,6 +152,41 @@ Ved siden av `mob` kan en slik type ha `callbacks` (bare `interact`), `category`
 Kall og registreringer som tar ID-en dens, og `interact`-callbacken kom med API 1.36.
 
 Attributter lagres med hver mob, så en endret definisjon gjelder bare for dem som lages etterpå.
+
+### Egne mål {#goals-of-its-own}
+
+`goals` kan liste vanilla-mål. Da har mobben dem, og ingen av basens:
+
+```calx
+@entity("brutes:bull")
+pub struct Bull {
+    pub mob: String = #"{base:'minecraft:cow',goals:[
+        {goal:'FloatGoal',priority:0},
+        {goal:'MeleeAttackGoal',priority:1,speed:1.5d},
+        {goal:'WaterAvoidingRandomStrollGoal',priority:5},
+        {goal:'HurtByTargetGoal',priority:1},
+        {goal:'NearestAttackableTargetGoal',priority:2}
+    ]}"#
+}
+```
+
+Hvert mål har en `priority` fra 0 til 1000, der den laveste går først, og disse nøklene:
+
+| Mål | Nøkler og standardverdier |
+| --- | --- |
+| `FloatGoal`, `RandomLookAroundGoal` | Ingen. Uten `FloatGoal` synker mobben. |
+| `WaterAvoidingRandomStrollGoal` | `speed` 1; `chance` 0.001, hvor ofte den går til et hvilket som helst sted i stedet for ett på land |
+| `LookAtPlayerGoal` | `distance` 8; `chance` 0.02 |
+| `PanicGoal` | `speed` 1.25 |
+| `MeleeAttackGoal` | `speed` 1; `follow_unseen` false. Det gir mobben `minecraft:attack_damage`, 2 når basen ikke har det. |
+| `AvoidEntityGoal` | `target` `minecraft:player`; `distance` 6; `speed` 1; `near_speed` 1.2, farten innenfor 7 blokker |
+| `TemptGoal` | `items`, en tagg med det vanilla-mobber følger eller spiser, for eksempel `#minecraft:wolf_food` (standard er det kua eller grisen spiser); `speed` 1.2. Det gir mobben `minecraft:tempt_range`, 10 når basen ikke har det. |
+| `BreedGoal` | `speed` 1. Bare på en ku eller en gris. |
+| `FollowParentGoal` | `speed` 1.1. Bare på en ku eller en gris. |
+| `HurtByTargetGoal` | `alert` false, om andre av samme slag blir med |
+| `NearestAttackableTargetGoal` | `target` `minecraft:player`; `interval` 10; `must_see` true |
+
+`target` er `minecraft:player` eller en av vanilla-mobbene, og gjelder aldri mobbens egen type. Fartene ganges med bevegelsesfarten og er høyst 3. Målene kjører uten kall til pluginen din, og `goal_add`, `goal_remove` og `goal_move` virker ved siden av dem, med navnene her. `goals` kom med API 1.37.
 
 ### Mens pluginen ikke er lastet inn {#while-the-plugin-isnt-loaded}
 
