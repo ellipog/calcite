@@ -1,9 +1,10 @@
 /// Which plugins generate a world, kept in its folder and compared at each start of a real server
 /// (CAL-3447): a world no plugin generates in keeps nothing; a new one's pins are there before its
 /// chunks; an unchanged one says nothing and isn't written again; a second plugin that would replace
-/// the first doesn't take over, and a replay goes the same way; another version, one that's gone and
-/// the one that takes its place are told of, and that one goes on in turn; a damaged file stops the
-/// start and stays as it is; a dimension opened while its plugin is disabled isn't pinned to the next
+/// the first doesn't take over, and a replay goes the same way; a version that doesn't go on from the
+/// one before, a plugin that's gone and an override for another stop the start, or keep only that world
+/// closed where it's opened while the server runs (CAL-3448); an owner can have what's kept cleared, and
+/// then another goes on in turn; a damaged file stops the start and stays as it is till then; a dimension opened while its plugin is disabled isn't pinned to the next
 /// one, and one that's deleted keeps no pins; and a save that fails as one opens doesn't make a replay
 /// differ.
 module test.plugin_generators
@@ -136,7 +137,7 @@ fn session(exe: String, startup: String, x: i32, block: str, world: str = "minec
     }
     if not passed { console.give_up("the chunk at {x} never had {block}") }
     console.stop()
-    let parts: List<str> = ["generates part of each new chunk", "generated part of the chunks", "now generates part of the chunks", "now run in another order", "conflict (minecraft:the_nether)"]
+    let parts: List<str> = ["was cleared, as asked", "generates part of each new chunk", "generated part of the chunks", "now generates part of the chunks", "now run in another order", "conflict (minecraft:the_nether)"]
     return console.lines.filter(|line| parts.any(|part| line.contains(part)))
 }
 
@@ -147,11 +148,23 @@ fn told(lines: List<String>, expected: List<String>) {
     }
 }
 
+// The server says each of `parts` and how to go on, and doesn't start or change a file.
+fn refused(exe: String, startup: String, parts: List<String>) {
+    let world = join(startup.copy(), "world")
+    let kept = read(generators_path(world))!
+    var console = Console { server: started(exe, startup) }
+    _ = console.end()
+    if console.heard(0, "Done (") { console.give_up("the server started") }
+    for part in parts { if not console.lines.any(|line| line.contains(part.copy())) { console.give_up("never said: {part}") } }
+    if not console.heard(0, "put an empty file named data/calcite/clear-generators in the world's folder") { console.give_up("never said how to go on") }
+    assert(read(generators_path(world))! == kept, "a refused start changed the file")
+}
+
 // The Overworld's pins, each as its plugin and version.
-fn pinned(world: String, opened: str = "") -> List<String> {
+fn pinned(world: String, opened: str = "", first: str = "minecraft:overworld minecraft:the_nether minecraft:the_end") -> List<String> {
     let all = load_generators(world)! ?? panic("nothing is kept of what generates the world")
     let named = all.map(|one| one.dimension.copy()).join(" ")
-    assert(named == "minecraft:overworld minecraft:the_nether minecraft:the_end{opened}", "what's pinned is {named}")
+    assert(named == "{first}{opened}", "what's pinned is {named}")
     for pin in all[0].pins {
         let PinPart.Stage(stage) = pin.kind else panic("a feature type is pinned")
         assert(stage == 2 and not pin.wrap, "{pin.plugin} is pinned to stage {stage}")
@@ -159,8 +172,9 @@ fn pinned(world: String, opened: str = "") -> List<String> {
     return all[0].pins.map(|pin| "{pin.plugin} {pin.version}")
 }
 
-fn version(startup: String, id: str, given: str) {
-    write_text(join(startup.copy(), "plugins/{id}.toml"), "id = \"{id}\"\nversion = \"{given}\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")!
+fn version(startup: String, id: str, given: str, continues: str = "") {
+    let range = if continues == "" { String() } else { "[worldgen]\ncontinues = \"{continues}\"\n" }
+    write_text(join(startup.copy(), "plugins/{id}.toml"), "id = \"{id}\"\nversion = \"{given}\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n{range}")!
 }
 
 fn replayed(exe: String, startup: String) -> String {
@@ -272,8 +286,13 @@ fn run(fixtures: String) {
     assert(said.contains("using islands instead of rival"), "the replay doesn't go on with the first plugin:\n{said}")
     settings(startup)
 
+    // Another version only goes on where it says so.
     version(startup, "islands", "2.0.0")
-    told(session(exe, startup, 4800, "diamond_block"), ["islands generated part of the chunks in {EVERYWHERE} with version 1.0.0, and is now version 2.0.0."])
+    refused(exe, startup, ["islands generated part of the chunks in {EVERYWHERE} with version 1.0.0. It's now version 2.0.0, which doesn't say"])
+    version(startup, "islands", "2.0.0", ">=1.5, <2")
+    refused(exe, startup, [String("It's now version 2.0.0, which doesn't say")])
+    version(startup, "islands", "2.0.0", ">=1.0, <2")
+    told(session(exe, startup, 4800, "diamond_block"), ["islands generated part of the chunks in {EVERYWHERE} with version 1.0.0, and goes on with them as version 2.0.0."])
     assert(pinned(world) == ["islands 2.0.0"], "{pinned(world)}")
 
     // A dimension opened while the server runs is pinned as it opens.
@@ -287,38 +306,66 @@ fn run(fixtures: String) {
     version(startup, "late", "1.0.0")
     told(session(exe, startup, 1600, "diamond_block", "maker:w", "maker:make"), ["World generation conflict (minecraft:the_nether): using islands instead of late."])
     assert(pinned(world, " maker:w") == ["islands 2.0.0"], "{pinned(world, " maker:w")}")
+    // With an override for the other there, that world stays closed, and the server runs.
+    let overrides = join(startup.copy(), "plugins/overrides.toml")
+    write_text(overrides, "[worldgen]\n\"maker:w\" = \"late\"\n")!
+    let before = read(file)!
+    var closed = Console { server: started(exe, startup) }
+    closed.hear(0, "Done (")
+    closed.enter("maker:make")
+    closed.hear(0, "Could not open world maker:w: islands 2.0.0 generated part of the chunks in maker:w, and now it doesn't")
+    let from = closed.lines.len()
+    closed.enter("execute in minecraft:overworld run forceload add 20800 0")
+    closed.hear(from, "force loaded")
+    closed.stop()
+    assert(read(file)! == before, "a world that stays closed changed the file")
+    remove_file(overrides)!
     remove_file(join(startup.copy(), "plugins/late.{ext}"))!
     remove_file(join(startup.copy(), "plugins/late.toml"))!
     remove_file(join(startup.copy(), "plugins/maker.{ext}"))!
     remove_file(join(startup.copy(), "plugins/maker.toml"))!
 
-    // It's gone, and the other takes its place in the Overworld, which is said once. Where nothing
-    // does, each start says it.
+    // An override for another counts as gone where that one goes on.
+    write_text(overrides, "[worldgen]\n\"minecraft:overworld\" = \"rival\"\n")!
+    refused(exe, startup, [String("islands 2.0.0 generated part of the chunks in minecraft:overworld, and now it doesn't")])
+    remove_file(overrides)!
+
+    // It's gone. The other can't take its place, nor can none, till the owner has what's kept cleared.
     remove_file(join(startup.copy(), "plugins/islands.{ext}"))!
     remove_file(join(startup.copy(), "plugins/islands.toml"))!
-    let gone = String("islands 2.0.0 generated part of the chunks in minecraft:the_nether, minecraft:the_end, and now it doesn't")
-    told(session(exe, startup, 6400, "gold_block"), [gone.copy(), String("rival now generates part of the chunks in minecraft:overworld in place of islands 2.0.0."), String("rival 3.1.0 generates part of each new chunk in minecraft:overworld from now on.")])
-    assert(pinned(world, " maker:w") == ["rival 3.1.0"], "{pinned(world, " maker:w")}")
+    refused(exe, startup, ["islands 2.0.0 generated part of the chunks in {EVERYWHERE}, and now it doesn't"])
+    let old = read(file)!
+    let asks = join(world.copy(), "data/calcite/clear-generators")
+    write(asks, [])!
+    let cleared = session(exe, startup, 6400, "gold_block")
+    told(cleared, [String("was cleared, as asked"), String("rival 3.1.0 generates part of each new chunk in minecraft:overworld from now on.")])
+    assert(pinned(world, first: "minecraft:overworld") == ["rival 3.1.0"], "{pinned(world, first: "minecraft:overworld")}")
+    assert(not exists(asks), "the next start would clear it again")
+    let aside = list(join(world.copy(), "data/calcite"))!.filter(|name| name.starts_with("generators-"))
+    assert(aside.len() == 1 and read(join(world.copy(), "data/calcite/{aside[0]}"))! == old, "the old one isn't kept: {aside.join(" ")}")
     // Then that one goes on before a third with a higher priority, and before the first if it's back.
     copy_file(fixtures, startup, "third.{ext}")
     version(startup, "third", "1.0.0")
-    told(session(exe, startup, 8000, "gold_block"), [gone])
-    assert(pinned(world, " maker:w") == ["rival 3.1.0"], "{pinned(world, " maker:w")}")
+    told(session(exe, startup, 8000, "gold_block"), [])
     copy_file(fixtures, startup, "islands.{ext}")
     version(startup, "islands", "2.0.0")
-    told(session(exe, startup, 9600, "gold_block"), [])
+    told(session(exe, startup, 9600, "gold_block"), [String("islands 2.0.0 generates part of each new chunk in minecraft:the_nether, minecraft:the_end from now on.")])
+    assert(pinned(world) == ["rival 3.1.0"], "{pinned(world)}")
     for id in ["third", "rival"] {
         remove_file(join(startup.copy(), "plugins/{id}.{ext}"))!
         remove_file(join(startup.copy(), "plugins/{id}.toml"))!
     }
 
-    // A damaged file stops the start, and stays.
+    // A damaged file stops the start, and stays till its owner has it cleared.
     let cut = read(file)![..40].copy()
     write(file, cut.copy())!
     var console = Console { server: started(exe, startup) }
     _ = console.end()
     if console.heard(0, "Done (") or not console.heard(0, "which says which plugins generate it, can't be used") { console.give_up("a damaged file didn't stop the start") }
     assert(read(file)! == cut, "the damaged file was changed")
+    write(join(world.copy(), "data/calcite/clear-generators.txt"), [])!
+    told(session(exe, startup, 11200, "diamond_block"), [String("was cleared, as asked"), "islands 2.0.0 generates part of each new chunk in {EVERYWHERE} from now on."])
+    assert(pinned(world) == ["islands 2.0.0"], "{pinned(world)}")
 
     copy_file(fixtures, startup, "maker.{ext}")
     copy_file(fixtures, startup, String("maker.toml"))
