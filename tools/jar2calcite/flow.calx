@@ -6,7 +6,7 @@ import tools.jar2calcite.classfile.{ACC_ENUM, Annotation, ClassFile, Element, Me
 import tools.jar2calcite.ir.{CallKind, Kind, Op, Stmt, Val, kind_of, val_kind}
 import tools.jar2calcite.loaders.{shown_class}
 import tools.jar2calcite.made_names.{made_names}
-import tools.jar2calcite.program.{Program}
+import tools.jar2calcite.program.{GRAPH, Program}
 
 // Which classes and texts get to where the plugin reflects. A plugin asks for a class or a method by
 // a name that's often a constant, but not where it asks: it goes through a helper's parameters, a
@@ -103,6 +103,9 @@ impl Full {
 }
 
 pub enum Taken: u8 { Same = 0, Objects = 1, Above = 2, AboveObjects = 3 }
+
+/// What ClassGraph is asked for the classes under another with.
+const GRAPH_ASKS: [str; 4] = ["getSubclasses", "getClassesImplementing", "getAllClassesImplementing", "getSubinterfaces"]
 
 /// The most texts a place has before it's any text, which plugins with many libraries get to: which ones
 /// come before the limit is luck. Then the most that a changed or a joined one can be, and how long one
@@ -468,6 +471,8 @@ pub struct Flow {
     /// way. Then what each of those that look for such classes finds, what they look for, and which classes each file
     /// names.
     walkers: Set<usize> = Set()
+    /// The places with a class, or with its name, whose subclasses ClassGraph is asked for.
+    graphed: List<usize> = []
     walked: SortedMap<String, Walked> = SortedMap()
     wanted_from_jars: List<Wanted> = []
     names_of: List<Set<String>> = []
@@ -1572,6 +1577,10 @@ impl Flow {
             return
         }
         let ok(sig) = signature(m.desc) else return
+        // What has ClassGraph look counts as going over the jar, as only that says what it looks for.
+        if m.name.starts_with("scan") and m.owner.ends_with("{GRAPH}ClassGraph") and not p.files[self.file].name.contains(GRAPH) {
+            self.walkers.insert(self.file)
+        }
         // Nothing to follow goes in or comes out of it.
         if p.is_plugin(m.owner) and holds(sig.result) == Holds.Nothing and not sig.params.any(|t| holds(t) != Holds.Nothing) {
             return
@@ -2123,6 +2132,9 @@ impl Flow {
         if (m.owner.starts_with("java/util/zip/") or m.owner.starts_with("java/util/jar/")) and (m.name == "entries" or m.name == "stream" or m.name == "getNextEntry" or m.name == "getNextJarEntry") {
             self.walkers.insert(self.file)
         }
+        if GRAPH_ASKS.any(|n| m.name == n) and m.owner.ends_with("{GRAPH}ScanResult") and not p.files[self.file].name.contains(GRAPH) {
+            if let at = second { self.graphed.push(at) }
+        }
         if (m.name == "loadClass" or m.name == "findClass") and m.desc.starts_with("(Ljava/lang/String;") and m.desc.ends_with(")Ljava/lang/Class;") {
             if not p.is_plugin(m.owner) {
                 self.asks_name(second, to, where_at, false)
@@ -2475,6 +2487,9 @@ impl Flow {
         // Finding a class sets it up, whatever's done with it.
         for (n, _) in self.asked_at {
             waiting.push((n, FOR_TEXTS))
+        }
+        for n in self.graphed {
+            waiting.push((n, FOR_CLASSES | FOR_TEXTS))
         }
         // What goes over a jar can be given the package to look for, by code that got it from somewhere else.
         if not self.walkers.is_empty() {
@@ -3411,6 +3426,9 @@ impl Flow {
         for (id, marks) in self.walked[who].marked.copy() {
             if marks.any(|of| p.named.contains(of)) and not self.walked[who].classes.contains(id) { out.push(id) }
         }
+        for id in self.under_graphed(p, self.walked[who].loader) {
+            if not self.walked[who].classes.contains(id) and not out.contains(id) { out.push(id) }
+        }
         self.walked[who].classes.extend(out.copy())
         if self.walked[who].packages.len() == before {
             return out
@@ -3424,6 +3442,31 @@ impl Flow {
             }
         }
         self.walked[who].classes.extend(out.copy())
+        return out
+    }
+
+    // The plugin's classes under those that ClassGraph is asked for the subclasses of.
+    fn under_graphed(self, p: Program, loader: i32) -> List<i32> {
+        var ups: List<i32> = []
+        for n in self.graphed {
+            for v in self.expanded(n) {
+                let up = match v {
+                    Class(c) => some(c),
+                    Text(name) => p.class_ids.get(name.replace(".", "/")),
+                    _ => none,
+                }
+                if let c = up {
+                    if not ups.contains(c) { ups.push(c) }
+                }
+            }
+        }
+        var out: List<i32> = []
+        if ups.is_empty() { return out }
+        for k in 0..p.files.len() {
+            if p.is_librarys(k) or p.loader_of(k) != loader { continue }
+            let id = p.class_ids.get(p.files[k].name) else continue
+            if ups.any(|up| up != id and p.is_a(id, up)) { out.push(id) }
+        }
         return out
     }
 
@@ -3471,7 +3514,7 @@ impl Flow {
         var heads: List<String> = []
         for w in self.walkers {
             let walks = outermost(p.files[w].name)
-            let is_one = walks == asks or package_of(walks) == package_of(asks) or self.names_of[w].contains(asks) or self.names_of[file].contains(walks)
+            let is_one = walks == asks or package_of(walks) == package_of(asks) or self.names_of[w].contains(asks) or self.names_of[file].contains(walks) or (asks.contains(GRAPH) and has_it_look(self.names_of[w]))
             if is_one or self.names_of.any(|n| n.contains(asks) and n.contains(walks)) {
                 both.extend([asks.copy(), walks])
                 continue
@@ -3844,6 +3887,14 @@ fn classes_named(f: ClassFile) -> Set<String> {
         out.insert(outermost(name))
     }
     return out
+}
+
+// Whether a class file that names these has ClassGraph look for classes.
+fn has_it_look(named: Set<String>) -> bool {
+    for n in named {
+        if n.ends_with("{GRAPH}ClassGraph") { return true }
+    }
+    return false
 }
 
 // The package a text can be, `my.plugin.commands` or `my/plugin/commands/`, as Java has it. One without

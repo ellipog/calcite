@@ -378,6 +378,7 @@ Byte Buddy's calls are in the library (D2935), so ProtocolLib can make the few c
 | Byte Buddy can extend any class there is. | It can extend and implement those that the converter finds in the plugin's code, as it follows what's given to `subclass` and `implement`. For another, `load` throws and names the class. | Every call in a plugin asking whether its object is of a made class, which costs all of them. |
 | Of several methods that a call could go to, `MethodDelegation` picks one by their parameters. | The object or class has to have one that takes part, or it throws when the method is called. | Byte Buddy's rules for which one is closer, held against recordings of it. |
 | `getBytes` and `saveIn` give the class file, `redefine` and `rebase` change a class, and ASM writes one by hand. | They aren't there. | An interpreter for Java's bytecode in the plugin, which isn't planned. |
+| A library that reads the class files in a plugin's jar, as ClassGraph and Reflections do, finds all that Java wrote into them. | It finds each class with what it extends, its interfaces and its annotations. It finds no fields and no methods, so none by those. | The converter writing down the members of every class in such a plugin. |
 
 ## Numbers
 
