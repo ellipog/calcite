@@ -71,6 +71,10 @@ continues = ">=1.4, <2"
 
 Bez tego światy wygenerowane przez starą wersję nie uruchomią się z nową, a `/plugin update` i `/update --plugins` pominą ją, jeśli jakiś świat w folderze serwera potrzebuje starej. Powrót do starszej wersji też liczy się jako zmiana: po `/plugin rollback` starsza wersja musi wymieniać nowszą albo trzeba wyczyścić listę.
 
+Jeśli wtyczka ma ustawienia, które zmieniają jej chunki, niech świat je zachowa. Podczas wczytywania zaproponuj je przez `worldgen_config_offer(dimension, config)`, do 64 KiB we własnym formacie, dla każdego wymiaru, który wtyczka generuje, albo z `*` dla tych, których nie wymieniasz. W każdym wywołaniu generowania świata odczytaj je przez `worldgen_config()`. Świat zachowuje w tym samym pliku konfigurację, z którą wtyczka po raz pierwszy generuje wymiar. Łącznie dla wszystkich wymiarów i wtyczek zachowuje do 8 MiB, a świat otwierany podczas pracy serwera pozostaje zamknięty, jeśli jego konfiguracja przekroczyłaby ten limit.
+
+Jeśli ktoś później zmieni ustawienia wtyczki, świat dalej używa tych, które ma, aby nowe chunki pasowały, a dziennik informuje o tym przy każdym uruchomieniu. Wyczyszczenie listy, jak opisano wyżej, sprawia, że świat przyjmuje nowe. Serwer porównuje bajty, więc dla tych samych ustawień proponuj te same bajty. Nowa wersja wtyczki dostaje konfigurację zaproponowaną przez starą, więc wymieniaj wersję w `continues` tylko wtedy, gdy potrafisz odczytać jej konfigurację.
+
 Z poradnika [Mapy światów i generatorów](../guide/maps.md) dowiesz się, jak bez uruchamiania serwera narysować mapę wygenerowanego terenu i sprawdzić, czy generator za każdym razem tworzy takie same chunki.
 
 ## Pamięć podręczna wątku roboczego {#worker-cache}
@@ -118,6 +122,7 @@ Te funkcje są dostępne tylko w `WorldgenCtx`. Wywołane przez ABI z innego zak
 | `worldgen_stage()` | Struktura `StageInfo` zawierająca uchwyt świata, typ wymiaru, współrzędne `chunk_x` i `chunk_z`, wartości `min_y` i `height` świata oraz bieżący etap `stage`. | |
 | `worldgen_seed()` | Ziarno typu `u64` wyliczone na podstawie ziarna świata, identyfikatora wtyczki, chunka i etapu. Jest takie samo przy każdym generowaniu danego chunka. | |
 | `worldgen_raw_seed()` | Oryginalne ziarno świata (`i64`). Wbudowane wymiary gry mają wspólne ziarno. Światy dynamiczne używają ziarna przekazanego do `world_create`. | |
+| `worldgen_config()` | Konfiguracja wtyczki dla generowanego świata: zachowana przez świat albo z `worldgen_config_offer`. | Pusta, jeśli nie ma żadnej. |
 | `worldgen_section_read(section_y)` | Struktura `ChunkSection` zawierająca 4096 identyfikatorów stanów bloków indeksowanych według wzoru `(y * 16 + z) * 16 + x`, 64 identyfikatory biomów i liczbę bloków innych niż powietrze. Indeks sekcji `section_y` to współrzędna Y bloku podzielona przez 16. | `bad_argument`, jeśli sekcja leży poza światem. |
 | `worldgen_section_write(section_y, section)` | Nic. Host ponownie oblicza `non_air`. | `bad_argument`, jeśli sekcja leży poza światem lub identyfikator stanu albo biomu jest nieznany. `bad_layout`, jeśli `states` lub `biomes` ma niewłaściwą długość albo `reserved` jest różne od 0. |
 | `worldgen_heightmap_write(heightmap, heights)` | Nic. | Dla każdej z 256 kolumn podaj wysokość pierwszego wolnego miejsca. Zapisz te wysokości jako wartości `i32` w porządku little-endian, w kolejności `z * 16 + x`. Dozwolony zakres wynosi od `min_y` do `min_y + height` włącznie. |
