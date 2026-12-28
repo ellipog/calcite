@@ -50,7 +50,7 @@ module server.level
 
 import world.environment.{Reading as EnvReading, find as find_attribute}
 import registry.codecs.{environment_attributes}
-import world.hopper_reach.{HopperWorld, Shearable, Wearer}
+import world.hopper_reach.{CartSlots, HopperWorld, Shearable, Wearer}
 import json.tree.{Json, Member}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Accounter, HIDDEN, Tag, calcite_mark}
@@ -4396,7 +4396,7 @@ pub struct Level {
     cart_output_on: ((i32, i32, i32), List<CartOutput>)? = none
     /// The loot comparators' reads on detector rails made of minecarts, by their IDs, for its
     /// server to give them, `take_carts_unpacked` (CAL-789).
-    pub carts_unpacked: List<(i32, List<Tag?>)> = List<(i32, List<Tag?>)>()
+    pub carts_unpacked: List<(i32, CartSlots)> = List<(i32, CartSlots)>()
     /// What hoppers reach of its entities as its block entities tick, its server's to give it and
     /// take back (CAL-277).
     pub hopper_world: HopperWorld? = none
@@ -7087,13 +7087,14 @@ impl Level {
     }
 
     /// Starts or stops keeping what changes, numbered from `from` where it starts.
-    pub fn watch_changes(mut self, on: bool, data: bool, items: bool, placed: bool, from: i64) {
+    pub fn watch_changes(mut self, on: bool, data: bool, items: bool, placed: bool, held: bool, from: i64) {
         self.settle_changes()
         // Hoppers moving items together say nothing of each one.
         if on and data and not self.changes.data { self.flush_hoppers() }
         self.changes.watch(on, from)
         self.changes.items = on and items
         self.changes.placed = on and placed
+        self.changes.held = on and held
         self.changes.data = on and data
         self.follow_causes()
     }
@@ -7103,7 +7104,7 @@ impl Level {
     pub fn begin_cause(mut self, cause: own ChangeCause) -> ChangeCause? {
         if not self.causing { return none }
         self.settle_changes()
-        if self.changes.items { self.lay_drops() }
+        if self.changes.follows_drops() { self.lay_drops() }
         let was = self.changes.cause.copy()
         self.changes.cause = cause
         return some(was)
@@ -7112,7 +7113,7 @@ impl Level {
     pub fn end_cause(mut self, was: own ChangeCause?) {
         if let cause = was {
             self.settle_changes()
-            if self.changes.items { self.lay_drops() }
+            if self.changes.follows_drops() { self.lay_drops() }
             self.changes.cause = cause
         }
     }
@@ -7126,9 +7127,9 @@ impl Level {
     }
 
     /// What was behind each of what waits in `dropped`, for `drop_cause`; empty where nobody
-    /// watches items.
+    /// watches what it is.
     pub fn take_drop_causes(mut self) -> List<(usize, ChangeCause)> {
-        if not self.changes.items { return [] }
+        if not self.changes.follows_drops() { return [] }
         self.lay_drops()
         let out = self.drop_causes.copy()
         self.drop_causes.clear()
@@ -7154,7 +7155,9 @@ impl Level {
         let taken = by == CAUSE_COMMAND or by == CAUSE_PLUGIN
         for n in notes {
             var note = n.copy()
-            let unlaid = note.cause.kind == CAUSE_OTHER or (taken and note.cause.kind == CAUSE_PORTAL)
+            // A block entity that made a comparator read a cart may have only a source position.
+            let unnamed = note.cause.kind == CAUSE_OTHER and (note.held == none or note.cause.from == none)
+            let unlaid = unnamed or (taken and note.cause.kind == CAUSE_PORTAL)
             if unlaid and (note.what == CHANGE_ITEM_GONE or note.what >= CHANGE_ENTITY_PUT) { note.cause = self.changes.cause.copy() }
             self.changes.record_item(note, self.game_time)
         }
@@ -16806,7 +16809,7 @@ impl Level {
 
     /// The loot comparators' reads on detector rails made of minecarts since this was last asked,
     /// by their IDs, for its server to fill them with (CAL-789).
-    pub fn take_carts_unpacked(mut self) -> List<(i32, List<Tag?>)> {
+    pub fn take_carts_unpacked(mut self) -> List<(i32, CartSlots)> {
         let out = self.carts_unpacked.copy()
         self.carts_unpacked.clear()
         return out
@@ -17770,7 +17773,6 @@ impl Level {
                 }
             }
         }
-        self.ticking_entities = true
         if not self.hopper_sleep.is_empty() {
             if self.ticking.len() != self.hopper_sleep_ticking_len {
                 self.clear_hopper_sleep()
@@ -17779,7 +17781,7 @@ impl Level {
             }
         }
         if not self.hopper_cool_until.is_empty() {
-            if not runs or self.columns.hopper_batch != none or self.ticking.len() != self.hopper_cool_ticking_len {
+            if not runs or self.game_time != self.be_ticked_time + 1 or self.columns.hopper_batch != none or self.ticking.len() != self.hopper_cool_ticking_len {
                 self.flush_all_hopper_cooldowns()
             } else {
                 self.wake_due_hopper_cooldowns()
@@ -17792,6 +17794,7 @@ impl Level {
         self.current_ticker_pos = 0
         self.removed_tickers.clear()
         self.tickers_run = runs
+        self.ticking_entities = true
         self.hopper_resume = none
         self.holder_passed = none
         self.last_hopper_end = 0
@@ -17862,19 +17865,22 @@ impl Level {
         }
     }
 
+    // The level clock advances before block entities tick. An eager save
+    // in between still sees the last cooldown the hopper reached. During
+    // the walk, the cursor tells us whether this hopper has had its turn.
+    fn hopper_last_tick(self, at: usize?) -> i64 {
+        if not self.ticking_entities or not self.tickers_run {
+            return if self.be_ticked_time >= 0 { self.be_ticked_time } else { self.game_time }
+        }
+        if let i = at {
+            if i < self.current_ticker_pos { return self.game_time }
+        }
+        return self.game_time - 1
+    }
+
     fn hopper_cool_remaining(self, p: i64, raw: i64) -> i32 {
         let wake = if raw < 0 { -raw } else { raw }
-        var rem = wake - self.game_time
-        if self.ticking_entities {
-            if let ci = self.hopper_cool_idx.get(p) {
-                if ci >= self.current_ticker_pos {
-                    rem += 1
-                }
-            } else {
-                rem += 1
-            }
-        }
-        return i32.wrap(rem.max(0))
+        return i32.wrap((wake - self.hopper_last_tick(self.hopper_cool_idx.get(p))).max(0))
     }
 
     fn sleep_hopper_cooldown(mut self, pos: BlockPos, idx: usize, wake: i64) {
@@ -17903,19 +17909,8 @@ impl Level {
         let wake = if raw < 0 { -raw } else { raw }
         let ci = self.hopper_cool_idx.remove(p)
         self.active_tickers_valid = false
-        var rem = wake - self.game_time
-        var ticked_at = self.game_time
-        if self.ticking_entities {
-            if let hi = ci {
-                if hi >= self.current_ticker_pos {
-                    rem += 1
-                    ticked_at = self.game_time - 1
-                }
-            } else {
-                rem += 1
-                ticked_at = self.game_time - 1
-            }
-        }
+        let ticked_at = self.hopper_last_tick(ci)
+        let rem = wake - ticked_at
         let pos = BlockPos.unpack(p)
         let k = pos.chunk().pack()
         var changed = false
@@ -17944,46 +17939,17 @@ impl Level {
         }
         let bucket = self.hopper_cool_buckets[b].copy()
         self.hopper_cool_buckets[b].clear()
-        var woke_any = false
-        var terrain_changed = false
         for p in bucket {
             if let raw = self.hopper_cool_until.get(p) {
                 let wake = if raw < 0 { -raw } else { raw }
                 if wake <= self.game_time {
-                    _ = self.hopper_cool_until.remove(p)
-                    _ = self.hopper_cool_idx.remove(p)
-                    if raw < 0 {
-                        let pos = BlockPos.unpack(p)
-                        let k = pos.chunk().pack()
-                        var changed = false
-                        if let chunk = mut self.columns.block_entities.find(k) {
-                            if let Tag.Compound(fields) = mut chunk.find(pos) {
-                                fields["TransferCooldown"] = Tag.Int(1)
-                                changed = true
-                            }
-                        }
-                        if changed {
-                            self.mark_terrain_dirty(k)
-                            terrain_changed = true
-                        }
-                    }
-                    let ticked_at = self.game_time - 1
-                    if let h = mut self.hoppers {
-                        h.ticked.insert(p, ticked_at)
-                    } else {
-                        self.woken_hopper_times.push((p, ticked_at))
-                    }
-                    woke_any = true
+                    // A command can still see the last tick of cooldown until
+                    // this hopper's turn, even if its stored tag held zero.
+                    self.flush_hopper_cooldown(p)
                 } else {
                     self.hopper_cool_buckets[b].push(p)
                 }
             }
-        }
-        if woke_any {
-            if not terrain_changed {
-                self.mark_terrain_global()
-            }
-            self.active_tickers_valid = false
         }
     }
 
@@ -18589,15 +18555,7 @@ impl Level {
         self.hopper_sleep.remove(p)
         let h_idx = self.hopper_sleep_idx.remove(p)
         self.active_tickers_valid = false
-        let ticked_at = if self.ticking_entities {
-            if let hi = h_idx {
-                if hi < self.current_ticker_pos { self.game_time } else { self.game_time - 1 }
-            } else {
-                self.game_time - 1
-            }
-        } else {
-            self.game_time
-        }
+        let ticked_at = self.hopper_last_tick(h_idx)
         if let h = mut self.hoppers {
             h.ticked.insert(p, ticked_at)
         } else {
@@ -19290,7 +19248,7 @@ impl Level {
     fn cause_of_ticker(mut self, ticker: i32, at: BlockPos) {
         let kind = if ticker == HOPPER_TICKER { CAUSE_HOPPER } else if ticker == PISTON_TICKER { CAUSE_PISTON } else if ticker == CATALYST_TICKER { CAUSE_SPREAD } else { CAUSE_OTHER }
         self.settle_changes()
-        if self.changes.items { self.lay_drops() }
+        if self.changes.follows_drops() { self.lay_drops() }
         self.changes.cause = ChangeCause { kind: kind, from: some((at.x, at.y, at.z)), about: self.what_at(at.x, at.y, at.z) }
     }
 
@@ -37894,7 +37852,7 @@ impl BlockLevel for Level {
             }
             self.cart_output_on = some((at, kept))
         }
-        if let hw = self.hopper_world.take() {
+        if let hw = self.take_hopper_world() {
             var kept = hw
             for i in 0..kept.boxes.len() {
                 if kept.boxes[i].id == id {
@@ -37903,11 +37861,13 @@ impl BlockLevel for Level {
                     kept.boxes[i].loot_table = none
                     kept.boxes[i].unpacked = true
                     kept.boxes[i].changed = true
+                    kept.stepped(i)
                 }
             }
             self.hopper_world = some(kept)
         }
-        self.carts_unpacked.push((id, slots))
+        let cause = if self.changes.held { some(self.changes.cause.copy()) } else { none }
+        self.carts_unpacked.push((id, CartSlots { items: slots, cause: cause }))
     }
 
     fn put_crafted(mut self, f: Facts, x: i32, y: i32, z: i32, side: i32, cx: i32, cy: i32, cz: i32, stack: Tag) -> (bool, Tag?) ! Thrown {
@@ -39453,7 +39413,10 @@ impl BlockLevel for Level {
     }
 
     fn take_hopper_world(mut self) -> HopperWorld? {
-        return self.hopper_world.take()
+        if not self.changes.held { return self.hopper_world.take() }
+        var w = self.hopper_world.take() else return none
+        w.cause = self.changes.cause.copy()
+        return some(w)
     }
 
     fn has_hopper_entities(self, x: i32, y: i32, z: i32) -> bool {

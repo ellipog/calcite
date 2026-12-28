@@ -150,6 +150,26 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 
 Ergebnis: [`enum:EventFlag`](types.md#eventflag). Die Bits von `EventFlag`.
 
+## event_subscribe_filtered
+
+Abonniert ein Ereignis für die Entitäten, die ein Filter zulässt. Für alle anderen wird der Handler des Plugins nicht aufgerufen. Das funktioniert bei `entity_death`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit` und `portal_use`. Andere Ereignisse ergeben `bad_argument`. Bei `projectile_hit` prüft der Filter das Projektil, nicht das getroffene Ziel. Ein Plugin kann ein Ereignis mit jeder Priorität nur einmal abonnieren, mit oder ohne Filter. Ein zweites Mal ergibt `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 439 | 1.43 | global, nur in der Ladephase | `events` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `event` | `event` | Die ID des Ereignisses. |
+| `priority` | [`enum:Priority`](types.md#priority) | Wann der Handler läuft. |
+| `filter` | [`handle:filter`](README.md#handles) | Ein Filter dieses Plugins. |
+
+Ergebnis: [`handle:subscription`](README.md#handles). Das Abonnement.
+
 ## event_levels
 
 Legt fest, auf welchen der sechs Stufen von `EventLevel` das Plugin ein abonniertes eingebautes Ereignis erhält, anstelle der Prioritäten von `event_subscribe`. Es gilt nach dem Aufruf, auch im laufenden Betrieb. Bei einer leeren Menge wird das Plugin für das Ereignis nicht aufgerufen. Innerhalb einer Stufe laufen die Handler in der Reihenfolge ihrer Anmeldung. `early`, `normal` und `late` sind die von `Priority`, und `observe` kommt nach allen sechs. Jeder Aufruf sagt, für welche Stufen er gilt: Sein Ziel ist die ID des Ereignisses plus die Menge mal 2^40. Aufeinanderfolgende Stufen, zwischen denen niemand sonst zuhört, kommen in einem Aufruf. Ein `@on`-Handler des Ereignisses wird für jeden davon aufgerufen.

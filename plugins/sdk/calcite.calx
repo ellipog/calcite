@@ -328,6 +328,8 @@ pub const HANDLE_PROVIDER: u32 = 15
 pub const HANDLE_COMMAND: u32 = 16
 /// The `rpc_method` handle kind. A method registered on the management server's JSON-RPC API.
 pub const HANDLE_RPC_METHOD: u32 = 17
+/// The `filter` handle kind. Which entities a plugin wants, made as it loads.
+pub const HANDLE_FILTER: u32 = 18
 
 /// `LogLevel.trace`: Detail for tracing a problem.
 pub const LOG_LEVEL_TRACE: u32 = 0
@@ -3147,6 +3149,13 @@ pub struct Command {
 /// A method registered on the management server's JSON-RPC API. A `rpc_method` handle, which can be
 /// stored and sent.
 pub struct RpcMethod {
+    /// The handle's bits.
+    pub raw: u64
+}
+
+/// Which entities a plugin wants, made as it loads. A `filter` handle, valid only in the invocation
+/// that gave it.
+pub struct Filter {
     /// The handle's bits.
     pub raw: u64
 }
@@ -11422,6 +11431,33 @@ fn do_world_guards_read(token: u64, world: World, from: i64) -> List<u8> ! AbiEr
     return out
 }
 
+fn do_entity_filter(token: u64, spec: List<u8>) -> Filter ! AbiError {
+    var out: u64 = 0
+    let status = abi.entity_filter(token, spec, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return Filter { raw: out }
+}
+
+fn do_event_subscribe_filtered(token: u64, event: u32, priority: u32, filter: Filter) -> Subscription ! AbiError {
+    var out: u64 = 0
+    let status = abi.event_subscribe_filtered(token, event, priority, filter.raw, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return Subscription { raw: out }
+}
+
+fn do_entity_matches(token: u64, entity: Entity, filter: Filter) -> bool ! AbiError {
+    var out = false
+    let status = abi.entity_matches(token, entity.raw, filter.raw, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
 fn do_command_add(token: u64, spec: List<u8>) -> Command ! AbiError {
     var out: u64 = 0
     let status = abi.command_add(token, spec, mut out)
@@ -13731,7 +13767,8 @@ impl RegionCtx {
     /// a plugin starts watching a world none was watching. A number from an earlier log gives a
     /// page from the oldest change kept and 9,223,372,036,854,775,807 missed, as nobody counted
     /// what changed in between. Returns `not_found` for a world this plugin doesn't watch yet and
-    /// `wrong_phase` in a call that can't read the world.
+    /// `wrong_phase` in a call that can't read the world. A page also has the kinds of change only
+    /// another plugin asked for, and later servers may add kinds, so skip those you don't know.
     pub fn world_changes_read(self, world: World, from: i64, most: i32) -> List<u8> ! AbiError {
         return try do_world_changes_read(self.token, world, from, most)
     }
@@ -14135,6 +14172,24 @@ impl RegionCtx {
     /// and names with their namespace. A plugin with none there reads a set of no boxes.
     pub fn world_guards_read(self, world: World, from: i64) -> List<u8> ! AbiError {
         return try do_world_guards_read(self.token, world, from)
+    }
+
+    /// Makes a filter for entities while the plugin loads, or finds the one it made then from the
+    /// same `spec`. An entity passes when it meets every key given. `types` is a list of entity
+    /// type IDs, any of which will do. `type_tag` is an entity type tag, without its `#`.
+    /// `category` is a mob category, such as `monster`, `creature` or `misc`. Without keys every
+    /// entity passes. IDs without a namespace are vanilla's. A type or tag the server doesn't have
+    /// matches nothing, and is logged once. Tags are read again after `/reload`. Returns
+    /// `bad_argument` for a key or category it doesn't know, `budget_exceeded` past 64 filters in
+    /// one plugin, and after load `not_found` for a filter the plugin never made. Another plugin's
+    /// filter is `stale_handle`.
+    pub fn entity_filter(self, spec: List<u8>) -> Filter ! AbiError {
+        return try do_entity_filter(self.token, spec)
+    }
+
+    /// Whether an entity, a player or not, passes a filter.
+    pub fn entity_matches(self, entity: Entity, filter: Filter) -> bool ! AbiError {
+        return try do_entity_matches(self.token, entity, filter)
     }
 
     /// Runs a command as a player, with what they may do, at the barrier. It's as if they had typed
@@ -15586,7 +15641,8 @@ impl GlobalCtx {
     /// a plugin starts watching a world none was watching. A number from an earlier log gives a
     /// page from the oldest change kept and 9,223,372,036,854,775,807 missed, as nobody counted
     /// what changed in between. Returns `not_found` for a world this plugin doesn't watch yet and
-    /// `wrong_phase` in a call that can't read the world.
+    /// `wrong_phase` in a call that can't read the world. A page also has the kinds of change only
+    /// another plugin asked for, and later servers may add kinds, so skip those you don't know.
     pub fn world_changes_read(self, world: World, from: i64, most: i32) -> List<u8> ! AbiError {
         return try do_world_changes_read(self.token, world, from, most)
     }
@@ -15907,6 +15963,29 @@ impl GlobalCtx {
     /// and names with their namespace. A plugin with none there reads a set of no boxes.
     pub fn world_guards_read(self, world: World, from: i64) -> List<u8> ! AbiError {
         return try do_world_guards_read(self.token, world, from)
+    }
+
+    /// Makes a filter for entities while the plugin loads, or finds the one it made then from the
+    /// same `spec`. An entity passes when it meets every key given. `types` is a list of entity
+    /// type IDs, any of which will do. `type_tag` is an entity type tag, without its `#`.
+    /// `category` is a mob category, such as `monster`, `creature` or `misc`. Without keys every
+    /// entity passes. IDs without a namespace are vanilla's. A type or tag the server doesn't have
+    /// matches nothing, and is logged once. Tags are read again after `/reload`. Returns
+    /// `bad_argument` for a key or category it doesn't know, `budget_exceeded` past 64 filters in
+    /// one plugin, and after load `not_found` for a filter the plugin never made. Another plugin's
+    /// filter is `stale_handle`.
+    pub fn entity_filter(self, spec: List<u8>) -> Filter ! AbiError {
+        return try do_entity_filter(self.token, spec)
+    }
+
+    /// Subscribes the plugin to an event for the entities a filter takes, so its handler isn't
+    /// called for the others. It works for `entity_death`, `player_attack_entity`,
+    /// `player_interact_entity`, `effect_apply`, `projectile_hit` and `portal_use`, and returns
+    /// `bad_argument` for other events. For `projectile_hit` the filter looks at the projectile,
+    /// not at what it hits. A plugin can subscribe to an event once at each priority, with a filter
+    /// or without: a second time returns `conflict`.
+    pub fn event_subscribe_filtered(self, event: u32, priority: u32, filter: Filter) -> Subscription ! AbiError {
+        return try do_event_subscribe_filtered(self.token, event, priority, filter)
     }
 
     /// Registers a command, as `command_register` does, once the plugin has loaded. Players have it
@@ -19636,7 +19715,8 @@ impl ServerCtx {
     /// a plugin starts watching a world none was watching. A number from an earlier log gives a
     /// page from the oldest change kept and 9,223,372,036,854,775,807 missed, as nobody counted
     /// what changed in between. Returns `not_found` for a world this plugin doesn't watch yet and
-    /// `wrong_phase` in a call that can't read the world.
+    /// `wrong_phase` in a call that can't read the world. A page also has the kinds of change only
+    /// another plugin asked for, and later servers may add kinds, so skip those you don't know.
     pub fn world_changes_read(self, world: World, from: i64, most: i32) -> List<u8> ! AbiError {
         return try do_world_changes_read(self.token, world, from, most)
     }
@@ -20078,6 +20158,24 @@ impl ServerCtx {
     /// and names with their namespace. A plugin with none there reads a set of no boxes.
     pub fn world_guards_read(self, world: World, from: i64) -> List<u8> ! AbiError {
         return try do_world_guards_read(self.token, world, from)
+    }
+
+    /// Makes a filter for entities while the plugin loads, or finds the one it made then from the
+    /// same `spec`. An entity passes when it meets every key given. `types` is a list of entity
+    /// type IDs, any of which will do. `type_tag` is an entity type tag, without its `#`.
+    /// `category` is a mob category, such as `monster`, `creature` or `misc`. Without keys every
+    /// entity passes. IDs without a namespace are vanilla's. A type or tag the server doesn't have
+    /// matches nothing, and is logged once. Tags are read again after `/reload`. Returns
+    /// `bad_argument` for a key or category it doesn't know, `budget_exceeded` past 64 filters in
+    /// one plugin, and after load `not_found` for a filter the plugin never made. Another plugin's
+    /// filter is `stale_handle`.
+    pub fn entity_filter(self, spec: List<u8>) -> Filter ! AbiError {
+        return try do_entity_filter(self.token, spec)
+    }
+
+    /// Whether an entity, a player or not, passes a filter.
+    pub fn entity_matches(self, entity: Entity, filter: Filter) -> bool ! AbiError {
+        return try do_entity_matches(self.token, entity, filter)
     }
 
     /// Registers a command, as `command_register` does, once the plugin has loaded. Players have it
@@ -22499,7 +22597,8 @@ impl LiveCtx {
     /// a plugin starts watching a world none was watching. A number from an earlier log gives a
     /// page from the oldest change kept and 9,223,372,036,854,775,807 missed, as nobody counted
     /// what changed in between. Returns `not_found` for a world this plugin doesn't watch yet and
-    /// `wrong_phase` in a call that can't read the world.
+    /// `wrong_phase` in a call that can't read the world. A page also has the kinds of change only
+    /// another plugin asked for, and later servers may add kinds, so skip those you don't know.
     pub fn world_changes_read(self, world: World, from: i64, most: i32) -> List<u8> ! AbiError {
         return try do_world_changes_read(self.token, world, from, most)
     }
@@ -23646,6 +23745,24 @@ impl LiveCtx {
     /// and names with their namespace. A plugin with none there reads a set of no boxes.
     pub fn world_guards_read(self, world: World, from: i64) -> List<u8> ! AbiError {
         return try do_world_guards_read(self.token, world, from)
+    }
+
+    /// Makes a filter for entities while the plugin loads, or finds the one it made then from the
+    /// same `spec`. An entity passes when it meets every key given. `types` is a list of entity
+    /// type IDs, any of which will do. `type_tag` is an entity type tag, without its `#`.
+    /// `category` is a mob category, such as `monster`, `creature` or `misc`. Without keys every
+    /// entity passes. IDs without a namespace are vanilla's. A type or tag the server doesn't have
+    /// matches nothing, and is logged once. Tags are read again after `/reload`. Returns
+    /// `bad_argument` for a key or category it doesn't know, `budget_exceeded` past 64 filters in
+    /// one plugin, and after load `not_found` for a filter the plugin never made. Another plugin's
+    /// filter is `stale_handle`.
+    pub fn entity_filter(self, spec: List<u8>) -> Filter ! AbiError {
+        return try do_entity_filter(self.token, spec)
+    }
+
+    /// Whether an entity, a player or not, passes a filter.
+    pub fn entity_matches(self, entity: Entity, filter: Filter) -> bool ! AbiError {
+        return try do_entity_matches(self.token, entity, filter)
     }
 
     /// Registers a command, as `command_register` does, once the plugin has loaded. Players have it

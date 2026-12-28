@@ -150,6 +150,26 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 
 Resultado: [`enum:EventFlag`](types.md#eventflag). Los bits de `EventFlag`.
 
+## event_subscribe_filtered
+
+Suscribe el plugin a un evento para las entidades que acepta un filtro, de modo que su manejador no se llama para las demás. Funciona con `entity_death`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit` y `portal_use`, y devuelve `bad_argument` para otros eventos. Con `projectile_hit`, el filtro mira el proyectil, no aquello en lo que impacta. Un plugin puede suscribirse a un evento una vez por prioridad, con filtro o sin él: la segunda devuelve `conflict`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 439 | 1.43 | global, solo durante la carga | `events` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `event` | `event` | El ID del evento. |
+| `priority` | [`enum:Priority`](types.md#priority) | Cuándo se ejecuta el manejador. |
+| `filter` | [`handle:filter`](README.md#handles) | El filtro, uno de este plugin. |
+
+Resultado: [`handle:subscription`](README.md#handles). La suscripción.
+
 ## event_levels
 
 Indica en cuáles de los seis niveles de `EventLevel` oye el plugin un evento integrado al que está suscrito, en lugar de las prioridades de `event_subscribe`. Vale desde que termina la llamada, también con el servidor en marcha, y con un conjunto vacío no se llama al plugin para ese evento. Dentro de un nivel, los manejadores van en el orden en que llegaron. `early`, `normal` y `late` son los mismos que en `Priority`, y `observe` va después de los seis. Cada llamada dice para qué niveles es: su destino es el ID del evento más el conjunto por 2^40. Los niveles seguidos sin nadie más que escuche entre ellos llegan en una sola llamada. Un manejador `@on` del evento se llama para cada una de ellas.

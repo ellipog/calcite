@@ -4,7 +4,8 @@
 /// the disk, and after a crash. Others have an entity in a chunk nobody asked for, which the server asks for
 /// itself (CAL-2914), and the pregens' cases one in a chunk made after it came there (CAL-2913). `changes` has
 /// one change while an empty server's paused, which no later batch would take to the disk (CAL-3512), and
-/// `lowered` just before a shorter `pause-when-empty-seconds` pauses it (CAL-3520).
+/// `lowered` just before a shorter `pause-when-empty-seconds` pauses it (CAL-3520). `called-off` has one in a
+/// pause that a hot restart's preparation hands over before the restart is called off (CAL-3530).
 module test.cal_1902_late
 
 import java.uuid.{Uuid}
@@ -612,6 +613,44 @@ fn lowered_pause(v: Vanilla) {
     println("ok lowered-pause")
 }
 
+// A cow's renamed while an empty server's paused. A hot restart's preparation hands its chunk over, and then
+// the restart's called off. The preparation doesn't wait for the journal's next batch, which a paused server
+// doesn't make by itself, and a crash once the server idles again finds the name (CAL-3530).
+fn called_off_in_a_pause(v: Vanilla) {
+    var c = start(v, String("called-off"), true)
+    c.rig.server.set_pause_when_empty(1)
+    c.rig.tick_n(30)
+    c.till_idle("before the restart")
+    let time = answer(mut c.rig, String("time query gametime"))
+    let told = answer(mut c.rig, String("data merge entity @e[tag=came,limit=1] \{CustomName:\"prepared\"\}"))
+    assert(told.contains("Modified"), "the name: {told}")
+    c.rig.server.preflush_finish_queuing()
+    assert(c.rig.server.preflush_lighting_done(), "there's light to wait for, with no chunk changed")
+    var probes = c.rig.server.preflush_io_probes()
+    assert(not probes.is_empty(), "nothing was asked")
+    // No tick comes meanwhile, so an answer that waited for a batch wouldn't either.
+    let since = unsafe { Instant.now() }
+    while let (d, asked) = probes.pop() {
+        var probe = asked
+        var said = probe.next()
+        while said == none {
+            assert(unsafe { Instant.now() }.secs_since(since) < 30.0, "the preparation waits in level {d}")
+            c.rig.wait_step()
+            said = probe.next()
+        }
+        assert(said == some(true), "a save failed or a chunk's still held in level {d}")
+    }
+    c.rig.server.preflush_clear()
+    c.till_idle("after the restart was called off")
+    c.entities_written()
+    let found = c.after_crash(pruned: true)
+    once(found.copy(), [PIG, COW], "with a restart called off")
+    assert(found.split("\"prepared\"").len() == 2, "a crash after a restart was called off loses the name")
+    assert(answer(mut c.rig, String("time query gametime")) == time, "the server wasn't paused all along")
+    c.stop()
+    println("ok called-off")
+}
+
 // A cow's teleported into a chunk nobody asked for while an empty server is paused, and `/reload` saves the
 // players, with a batch of the journal first (CAL-3193).
 fn reloads_in_a_pause(v: Vanilla) {
@@ -1029,7 +1068,7 @@ pub fn main() {
     v.world.settings.entities_wait_ns = 5000000
     // Not an argument: CI's suite is one program, whose arguments are the names of the tests it runs.
     let only = variable("CALCITE_CAL1902_CASE") ?? String()
-    assert(only.is_empty() or ["unloads", "saves", "moves", "teleports", "dismounts", "pauses", "changes", "lowered", "leaves", "stops", "restarts", "regions", "pregens", "replays"].any(|name| only == name), "there's no case {only}")
+    assert(only.is_empty() or ["unloads", "saves", "moves", "teleports", "dismounts", "pauses", "changes", "lowered", "called-off", "leaves", "stops", "restarts", "regions", "pregens", "replays"].any(|name| only == name), "there's no case {only}")
     if only.is_empty() or only == "unloads" { unloads(v) }
     if only.is_empty() or only == "saves" { saves(v) }
     if only.is_empty() or only == "moves" {
@@ -1054,6 +1093,7 @@ pub fn main() {
     }
     if only.is_empty() or only == "changes" { changes_in_a_pause(v) }
     if only.is_empty() or only == "lowered" { lowered_pause(v) }
+    if only.is_empty() or only == "called-off" { called_off_in_a_pause(v) }
     if only.is_empty() or only == "leaves" { leaves(v) }
     if only.is_empty() or only == "stops" {
         stops(v, false)

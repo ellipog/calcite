@@ -1195,6 +1195,22 @@ fn many_requests_at_once_take_turns() {
     rig.end()
 }
 
+// A client sends two requests in a row on one connection, for pages under two routes, and each
+// goes to the program its own route names: a connection kept for one route isn't taken for the
+// other's.
+fn pipelined_routes_keep_their_own_programs() {
+    var rig = Rig.new(Way.Listener)
+    let second = rig.program.listen("127.0.0.1", 0)!
+    if let p = mut rig.pages { p.tell(table([to(rig.program_port, "/a/"), to(second, "/b/")])) }
+    _ = rig.ask("GET /a/1 HTTP/1.1\r\nHost: a\r\n\r\nGET /b/2 HTTP/1.1\r\nHost: a\r\n\r\n")
+    rig.heard(1, "\r\n\r\n")
+    rig.reply(0, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na")
+    rig.heard(2, "\r\n\r\n")
+    assert(rig.asked.len() == 2, "{rig.asked.len()} requests reached programs")
+    assert(rig.asked[1].conn != rig.asked[0].conn, "the request for /b/ went to the program of /a/")
+    rig.end()
+}
+
 // A body may take its time, but not for ever: it holds one of the program's connections.
 fn an_upload_has_to_get_on() {
     var rig = Rig.new(Way.Listener)
@@ -1213,6 +1229,27 @@ fn an_upload_has_to_get_on() {
     let said = rig.got(crawls)
     assert(said.starts_with("HTTP/1.1 408 "), said)
     assert(not rig.clients[steady].closed and rig.clients[steady].got.is_empty(), "one that gets on is given up: {rig.told([steady])}")
+    rig.end()
+}
+
+// The program has all of its time to answer once it has the whole body, however long that took to come.
+fn a_long_upload_leaves_the_program_its_time() {
+    var rig = Rig.new(Way.Listener)
+    let long = rig.ask("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 240000\r\n\r\n")
+    rig.heard(1, "\r\n\r\n")
+    for _ in 0..30 {
+        rig.now += 5 * SECOND
+        rig.send(long, "x".repeat(8000))
+        rig.settle()
+        assert(not rig.clients[long].closed and rig.clients[long].got.is_empty(), "an upload that gets on is given up: {rig.told([long])}")
+    }
+    rig.now += 119 * SECOND
+    rig.settle()
+    assert(not rig.clients[long].closed and rig.clients[long].got.is_empty(), "the program has too little time after an upload: {rig.told([long])}")
+    rig.now += 2 * SECOND
+    rig.settle()
+    let said = rig.got(long)
+    assert(said.starts_with("HTTP/1.1 504 Gateway Timeout\r\n"), said)
     rig.end()
 }
 
@@ -1860,6 +1897,44 @@ fn whatever_takes_too_long_is_given_up() {
     rig.end()
 }
 
+// Bytes the client sends ahead don't put off the limits on the program starting, continuing or
+// keeping its answer going.
+fn sending_ahead_does_not_put_off_the_answer_limit() {
+    var rig = Rig.new(Way.Listener)
+    let waits = rig.ask(String(GET))
+    rig.heard(1, "\r\n\r\n")
+    rig.now += 119 * SECOND
+    rig.send(waits, "G")
+    rig.settle()
+    rig.now += 2 * SECOND
+    rig.settle()
+    let said = rig.got(waits)
+    assert(said.starts_with("HTTP/1.1 504 Gateway Timeout\r\n"), said)
+
+    // The same of an answer that started and stopped, and of a stream that went quiet.
+    rig.send(waits, String(GET))
+    rig.heard(2, "\r\n\r\n")
+    rig.reply(1, "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nhalf")
+    rig.until(waits, "half")
+    rig.now += 119 * SECOND
+    rig.send(waits, "G")
+    rig.settle()
+    rig.now += 2 * SECOND
+    rig.settle()
+    rig.closes(waits)
+    let stream = rig.ask(String(GET))
+    rig.heard(3, "\r\n\r\n")
+    rig.reply(2, String(STREAM))
+    rig.until(stream, "open")
+    rig.now += 3500 * SECOND
+    rig.send(stream, "G")
+    rig.settle()
+    rig.now += 101 * SECOND
+    rig.settle()
+    rig.closes(stream)
+    rig.end()
+}
+
 fn an_address_has_so_many_connections() {
     var rig = Rig.new(Way.Listener)
     let there = rig.program_port
@@ -2397,11 +2472,14 @@ pub fn main() {
         a_bug_ends_no_more_than_it_must(way)
         match way {
             Way.Listener => {
+                pipelined_routes_keep_their_own_programs()
                 a_request_it_hangs_up_on_is_nobody_elses_trouble()
                 a_program_that_hangs_up_is_asked_so_often()
                 many_requests_at_once_take_turns()
                 an_upload_has_to_get_on()
+                a_long_upload_leaves_the_program_its_time()
                 whatever_takes_too_long_is_given_up()
+                sending_ahead_does_not_put_off_the_answer_limit()
                 an_address_has_so_many_connections()
                 an_address_has_so_many_downloads_here_too()
                 so_many_connections_and_no_more()

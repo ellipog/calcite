@@ -448,6 +448,15 @@ fn lay_out(ctx: RegionCtx) ! AbiError {
 
 Po wywołaniu `watch_changes` serwer rejestruje każdą kolejną zmianę bloku w świecie. Rejestruje też zmiany slotów pojemników i danych bytów blokowych, chyba że parametr `data` ma wartość „fałsz”. Każdy wpis podaje przyczynę zmiany oraz, jeśli serwer zna te informacje, gracza lub byt, wtyczkę i blok, które ją wywołały. Dla polecenia wpis wskazuje gracza, który je wykonał. Generowanie świata nie jest rejestrowane. Jeśli włączysz `items`, serwer będzie też śledził losy każdego przedmiotu leżącego w świecie, od wyrzucenia lub wypadnięcia po podniesienie, połączenie z innym stosem lub zniknięcie. Każdy wpis zawiera UUID z `ItemIds.of`. Serwer przypisuje graczowi przedmioty, które ten wyrzucił, a także te, które wypadły z wydobytego przez niego bloku lub z moba zabitego przez niego w walce wręcz. Tylko wyrzucony przedmiot ma pole `thrower` w `ItemIds`. Wskazuje ono gracza lub moba, który go wyrzucił. Jeśli jako przyczynę wskazano gracza, ale pole `thrower` wskazuje kogoś innego, przedmiot wyrzucił za sprawą tego gracza mob, np. otuszek lub miedziany golem. Przejście przez portal jest rejestrowane jako zniknięcie przedmiotu w jednym świecie i utworzenie go w drugim. Oba wpisy mają przyczynę `CAUSE_PORTAL`, a informacja o tym, kto wyrzucił przedmiot, zostaje zachowana. Jeśli przedmiot przeniesiono do drugiego świata za pomocą polecenia lub wtyczki, serwer podaje jako przyczynę to polecenie lub tę wtyczkę. Po włączeniu `entities` serwer rejestruje też umieszczanie i znikanie ramek na przedmioty, obrazów, stojaków na zbroję, łodzi, wagoników i kryształów Endu wraz z danymi potrzebnymi do ich odtworzenia.
 
+Od wersji 1.42 API parametr `held` włącza też rejestrowanie każdej zmiany slotu w ramce na przedmiot, stojaku na zbroję, łodzi ze skrzynią, wagoniku ze skrzynią lub lejem oraz skrzyni Endu gracza. Taką zmianę odczytasz za pomocą `HeldChange.of`. Zawiera ona UUID bytu lub właściciela skrzyni Endu, slot, stos przed zmianą i po niej oraz obrót przedmiotu w ramce. Parametr `held` włącza również `entities`, ponieważ byt umieszczony lub utracony wraz z przedmiotami daje jedną zmianę z całą zawartością w danych. Wczytanie lub wyładowanie chunka niczego nie zmienia. Gdy stos przechodzi między bytem a blokiem lub leżącym przedmiotem, zmiana bytu może nastąpić po tej drugiej. Zmiana skrzyni Endu ma pozycję jej właściciela w świecie, w którym się on znajduje. Serwer nie rejestruje zawartości osłów i innych zwierząt ze skrzyniami ani tego, co noszą moby. Starszy serwer odrzuca `held`, zwracając `bad_argument`.
+
+Zanim przywrócisz taki stos, sprawdź, czy slot nadal zawiera to, co pozostawiła w nim zmiana, ponieważ żadne z poniższych wywołań tego nie robi.
+
+- W ramce na przedmiot użyj `entity_nbt_merge` z polami `Item` i `ItemRotation`. Wartość `minecraft:air` w `Item` opróżnia ramkę.
+- W łodzi ze skrzynią lub wagoniku użyj `entity_nbt_merge` z polem `Items`, które zastępuje całą listę. Pobierz listę za pomocą `entity_nbt_read` i zmień w niej odpowiedni slot.
+- Jeśli byt już nie istnieje, użyj `Edit.add_entity` z danymi jego zmiany `CHANGE_ENTITY_GONE`, które zawierają wszystko, co przechowywał.
+- W skrzyni Endu, gdy jej właściciel jest online, użyj `item replace entity <name> enderchest.<slot> with <item>` przez `command_run_console`.
+
 Pobieraj strony za pomocą `read_changes`. Zapisz każdą stronę, zanim odczytasz następną od pozycji `next`, bo ten odczyt pozwala serwerowi usunąć wcześniejsze wpisy. Wartość `missed` różna od 0 oznacza, że wtyczka czytała zbyt wolno i tyle zmian przepadło. Wyjątkiem jest `MISSED_UNKNOWN`, które oznacza użycie numeru z poprzedniego dziennika i nie określa liczby utraconych zmian.
 
 Każdy świat ma własny dziennik z własną numeracją. Serwer nie zapisuje go na dysku. Nowy dziennik powstaje przy każdym uruchomieniu serwera, w tym przy restarcie na gorąco, po ponownym wczytaniu świata oraz gdy wtyczka zaczyna obserwować świat, którego w danej chwili nie obserwuje żadna inna wtyczka. Jeśli podasz `next` z poprzedniego dziennika, otrzymasz stronę od najstarszej zachowanej zmiany z polem `missed` ustawionym na `MISSED_UNKNOWN`, nawet jeśli wtyczka zdążyła wszystko odczytać. Przeładowanie wtyczki nie rozpoczyna nowego dziennika. W `on_unload` nie można odczytać dziennika, a podczas obsługi `"server_stopping"` mogą to zrobić tylko wtyczki z uprawnieniem `whole_world`. Jeśli zależy ci na zachowaniu wszystkich zmian, podczas obsługi `"tick_end"` czytaj do końca dziennika i przy każdej stronie zapisz, czy pole `waiting` miało wartość 0. Po restarcie dowiesz się dzięki temu, czy wtyczka nadążała z odczytem. Serwer nie zachowuje dla żadnej wtyczki zmian, które zaszły po jej ostatnim odczycie, gdy gracze opuszczali grę, a serwer kończył pracę.
@@ -512,6 +521,45 @@ fn list(ctx: RegionCtx) ! AbiError {
     for change in page.changes {
         let cause = page.causes[change.cause].copy()
         try ctx.log(LOG_LEVEL_INFO, "{change.pos.x} {change.pos.y} {change.pos.z}: cause {cause.kind}")
+    }
+}
+```
+
+Ta wtyczka pokazuje, kto i co zabrał z łodzi ze skrzyniami, wagoników, ramek, stojaków i skrzyń Endu.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{HeldChange, read_changes, watch_changes}
+
+@plugin(id: "carts")
+pub struct Carts {
+    watch: Watch
+    held: Held
+}
+
+@command("cartwatch")
+pub fn watch(ctx: RegionCtx) ! Text {
+    match start(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn start(ctx: RegionCtx) ! AbiError {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), held: true)
+}
+
+@command("carts")
+pub fn held(ctx: RegionCtx) ! Text {
+    match list(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn list(ctx: RegionCtx) ! AbiError {
+    let page = try read_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), most: 100)
+    for change in page.changes {
+        let was = HeldChange.of(change) else continue
+        if was.before.is_empty() { continue }
+        let who = page.causes[change.cause].actor else continue
+        try ctx.log(LOG_LEVEL_INFO, "{who.most} {who.least} changed slot {was.slot} of a {was.entity}")
     }
 }
 ```

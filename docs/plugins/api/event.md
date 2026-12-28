@@ -150,6 +150,26 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 
 Result: [`enum:EventFlag`](types.md#eventflag). The `EventFlag` bits.
 
+## event_subscribe_filtered
+
+Subscribes the plugin to an event for the entities a filter takes, so its handler isn't called for the others. It works for `entity_death`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit` and `portal_use`, and returns `bad_argument` for other events. For `projectile_hit` the filter looks at the projectile, not at what it hits. A plugin can subscribe to an event once at each priority, with a filter or without: a second time returns `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 439 | 1.43 | global, load phase only | `events` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `event` | `event` | The event's ID. |
+| `priority` | [`enum:Priority`](types.md#priority) | When the handler runs. |
+| `filter` | [`handle:filter`](README.md#handles) | The filter, one of this plugin's. |
+
+Result: [`handle:subscription`](README.md#handles). The subscription.
+
 ## event_levels
 
 Says at which of the six levels of `EventLevel` the plugin hears a built-in event it's subscribed to, in place of the priorities of `event_subscribe`. It counts once the call is over, also while the server runs, and with an empty set the plugin isn't called for the event. Within a level, handlers go in the order they came. `early`, `normal` and `late` are those of `Priority`, and `observe` comes after all six. Each call says which levels it's for: its target is the event's ID plus the set times 2^40. Levels in a row with nobody else listening in between come in one call. An `@on` handler of the event is called for each of those.

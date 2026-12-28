@@ -180,6 +180,7 @@ extern "C" {
 #define CALCITE_V1_HANDLE_PROVIDER 15u
 #define CALCITE_V1_HANDLE_COMMAND 16u
 #define CALCITE_V1_HANDLE_RPC_METHOD 17u
+#define CALCITE_V1_HANDLE_FILTER 18u
 
 #define CALCITE_V1_LOG_LEVEL_TRACE 0u
 #define CALCITE_V1_LOG_LEVEL_DEBUG 1u
@@ -2645,7 +2646,10 @@ typedef struct CalciteHostV1 {
     int32_t (*block_info)(void* host, uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
     int32_t (*block_shape)(void* host, uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_guards_read)(void* host, uint64_t ctx, uint64_t world, int64_t from, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_438[63];
+    int32_t (*entity_filter)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+    int32_t (*event_subscribe_filtered)(void* host, uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
+    int32_t (*entity_matches)(void* host, uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
+    void* reserved_441[60];
     int32_t (*command_add)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*command_remove)(void* host, uint64_t ctx, uint64_t command);
     int32_t (*player_run_command)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -3990,7 +3994,8 @@ CALCITE_V1_IMPORT("world_changes_watch") int32_t calcite_v1_world_changes_watch(
  * watching a world none was watching. A number from an earlier log gives a page from the oldest
  * change kept and 9,223,372,036,854,775,807 missed, as nobody counted what changed in between.
  * Returns `not_found` for a world this plugin doesn't watch yet and `wrong_phase` in a call that
- * can't read the world. (ID 259)
+ * can't read the world. A page also has the kinds of change only another plugin asked for, and
+ * later servers may add kinds, so skip those you don't know. (ID 259)
  */
 CALCITE_V1_IMPORT("world_changes_read") int32_t calcite_v1_world_changes_read(uint64_t ctx, uint64_t world, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
 /* Replaces the boxes of a world this plugin guards. The server refuses what a box denies by
@@ -4893,6 +4898,26 @@ CALCITE_V1_IMPORT("block_shape") int32_t calcite_v1_block_shape(uint64_t ctx, ui
  * namespace. A plugin with none there reads a set of no boxes. (ID 437)
  */
 CALCITE_V1_IMPORT("world_guards_read") int32_t calcite_v1_world_guards_read(uint64_t ctx, uint64_t world, int64_t from, uint8_t* out_ptr, size_t out_cap);
+/* Makes a filter for entities while the plugin loads, or finds the one it made then from the same
+ * `spec`. An entity passes when it meets every key given. `types` is a list of entity type IDs,
+ * any of which will do. `type_tag` is an entity type tag, without its `#`. `category` is a mob
+ * category, such as `monster`, `creature` or `misc`. Without keys every entity passes. IDs without
+ * a namespace are vanilla's. A type or tag the server doesn't have matches nothing, and is logged
+ * once. Tags are read again after `/reload`. Returns `bad_argument` for a key or category it
+ * doesn't know, `budget_exceeded` past 64 filters in one plugin, and after load `not_found` for a
+ * filter the plugin never made. Another plugin's filter is `stale_handle`. (ID 438)
+ */
+CALCITE_V1_IMPORT("entity_filter") int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+/* Subscribes the plugin to an event for the entities a filter takes, so its handler isn't called
+ * for the others. It works for `entity_death`, `player_attack_entity`, `player_interact_entity`,
+ * `effect_apply`, `projectile_hit` and `portal_use`, and returns `bad_argument` for other events.
+ * For `projectile_hit` the filter looks at the projectile, not at what it hits. A plugin can
+ * subscribe to an event once at each priority, with a filter or without: a second time returns
+ * `conflict`. (ID 439)
+ */
+CALCITE_V1_IMPORT("event_subscribe_filtered") int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
+/* Whether an entity, a player or not, passes a filter. (ID 440) */
+CALCITE_V1_IMPORT("entity_matches") int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
 /* Registers a command, as `command_register` does, once the plugin has loaded. Players have it in
  * the commands they're sent next, by the next tick. If the call faults, it isn't registered. A
  * plugin can have 4096 commands. (ID 501)

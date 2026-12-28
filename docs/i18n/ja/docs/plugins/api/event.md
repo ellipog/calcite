@@ -150,6 +150,26 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 
 結果: [`enum:EventFlag`](types.md#eventflag). `EventFlag` のビット。
 
+## event_subscribe_filtered
+
+フィルターを通るエンティティについてだけイベントを購読します。それ以外ではハンドラーは呼ばれません。`entity_death`、`player_attack_entity`、`player_interact_entity`、`effect_apply`、`projectile_hit`、`portal_use` で使え、ほかのイベントでは `bad_argument` を返します。`projectile_hit` では、フィルターは当たる相手ではなく飛翔体を見ます。フィルターの有無にかかわらず、プラグインは同じイベントを優先度ごとに 1 回だけ購読でき、2 回目は `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 439 | 1.43 | global, ロード時のみ | `events` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `event` | `event` | イベントの ID。 |
+| `priority` | [`enum:Priority`](types.md#priority) | ハンドラーを実行する順番。 |
+| `filter` | [`handle:filter`](README.md#handles) | フィルター。このプラグインのもの。 |
+
+結果: [`handle:subscription`](README.md#handles). 購読。
+
 ## event_levels
 
 プラグインが購読している組み込みイベントを、`event_subscribe` の優先度の代わりに、`EventLevel` の 6 つの段階のうちどれで受け取るかを指定します。呼び出しが終わった時点から有効で、サーバーの実行中にも変更できます。空の集合にすると、そのイベントではプラグインが呼び出されません。同じ段階では、登録された順に呼び出されます。`early`、`normal`、`late` は `Priority` のものと同じで、`observe` は 6 つすべての後です。各呼び出しは、どの段階のものかを示します。ターゲットは、イベントの ID に集合の 2^40 倍を足したものです。間にほかのリスナーがいない連続した段階は、1 回の呼び出しにまとめられます。そのイベントの `@on` ハンドラーは、呼び出しのたびに実行されます。

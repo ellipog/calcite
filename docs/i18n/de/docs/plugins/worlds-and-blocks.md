@@ -448,6 +448,15 @@ fn lay_out(ctx: RegionCtx) ! AbiError {
 
 `watch_changes` protokolliert ab diesem Zeitpunkt jede Blockänderung in der Welt. Solange `data` nicht falsch ist, erfasst die Funktion auch Änderungen an Behälterplätzen und Blockentitätsdaten. Jeder Eintrag nennt die Ursache und, soweit bekannt, den verantwortlichen Spieler oder die Entität, das Plugin und den auslösenden Block. Bei Befehlen steht dort der Spieler, der den Befehl ausgeführt hat. Die Weltgenerierung wird nicht protokolliert. Mit `items` verfolgst du anhand der UUID aus `ItemIds.of` auch, wann Gegenstände in die Welt gelangen, aufgesammelt werden, mit anderen Stapeln verschmelzen oder verloren gehen. Wirft ein Spieler etwas weg, baut einen Block ab oder tötet einen Mob im Nahkampf, gilt er als Ursache für die jeweiligen Drops. Nur geworfene Gegenstände haben einen `thrower` in ihren `ItemIds`. Das ist der Spieler oder Mob, der sie geworfen hat. Ist ein Spieler die Ursache, aber nicht der `thrower`, hat ein Mob seinetwegen den Gegenstand geworfen, etwa ein Hilfsgeist oder ein Kupfergolem. Beim Durchqueren eines Portals verzeichnet das Protokoll in der einen Welt einen Verlust und in der anderen einen neuen Gegenstand, jeweils mit `CAUSE_PORTAL`. Der Werfer bleibt erhalten. Bei einem Weltwechsel durch einen Befehl oder ein Plugin gilt dieser Befehl bzw. dieses Plugin als Ursache. Mit `entities` erfasst du außerdem das Platzieren und Entfernen von Rahmen, Gemälden, Rüstungsständern, Booten, Loren und Endkristallen samt den Daten für die Wiederherstellung.
 
+Mit `held` (ab API 1.42) erfasst du außerdem jeden geänderten Slot in Rahmen, Rüstungsständern, Truhenbooten, Güterloren, Trichterloren und der Endertruhe eines Spielers. Eine solche Änderung liest du mit `HeldChange.of` aus. Du erhältst die UUID der Entität oder des Besitzers der Endertruhe, den Slot, den Stapel davor und danach und die Drehung des Gegenstands in einem Rahmen. `held` schaltet auch `entities` ein, denn wenn ein solches Objekt mit Gegenständen darin platziert wird oder verloren geht, entsteht nur eine einzige Änderung, deren Daten den gesamten Inhalt enthalten. Das Laden und Entladen eines Chunks gilt nicht als Änderung. Wandert ein Stapel zwischen einer Entität und einem Block oder einem fallengelassenen Gegenstand, kann die Änderung der Entität nach der anderen kommen. Die Änderung einer Endertruhe steht am Ort ihres Besitzers in dessen aktueller Welt. Esel und andere Tiere mit Truhen sowie die Ausrüstung von Mobs werden nicht erfasst. Ein älterer Server lehnt `held` mit `bad_argument` ab.
+
+Prüfe vor dem Zurücklegen eines solchen Stapels, ob der Slot noch enthält, was die Änderung darin hinterlassen hat. Keiner der folgenden Aufrufe prüft das für dich.
+
+- Rahmen: `entity_nbt_merge` mit `Item` und `ItemRotation`. Mit `minecraft:air` als `Item` leerst du ihn.
+- Truhenboot oder Lore: `entity_nbt_merge` mit `Items`. Das ersetzt die ganze Liste. Lies sie mit `entity_nbt_read` und ändere darin den Slot.
+- Nicht mehr vorhandenes Objekt: `Edit.add_entity` mit den Daten aus seinem `CHANGE_ENTITY_GONE`, die den gesamten Inhalt enthalten.
+- Endertruhe, solange ihr Besitzer online ist: `item replace entity <name> enderchest.<slot> with <item>`, ausgeführt mit `command_run_console`.
+
 Lies das Protokoll mit `read_changes` seitenweise. Speichere jede Seite, bevor du ab ihrem `next` weiterliest, denn danach darf der Server frühere Einträge verwerfen. Ist `missed` ungleich 0, hat das Plugin zu langsam gelesen und entsprechend viele Änderungen verpasst. Der Sonderwert `MISSED_UNKNOWN` steht für eine Nummer aus einem früheren Protokoll und gibt keine Anzahl an.
 
 Jede Welt hat ein eigenes, fortlaufend nummeriertes Protokoll, das der Server nicht speichert. Ein neues Protokoll beginnt bei jedem Serverstart einschließlich eines Hot-Restarts, beim erneuten Laden der Welt und wenn ein Plugin eine zuvor von keinem Plugin beobachtete Welt überwacht. Mit einem `next` aus einem früheren Protokoll erhältst du eine Seite ab der ältesten noch verfügbaren Änderung. Dabei steht `missed` auf `MISSED_UNKNOWN`, selbst wenn das Plugin zuvor alles gelesen hatte. Ein Neuladen des Plugins beginnt kein neues Protokoll. In `on_unload` kannst du das Protokoll nicht lesen, in `"server_stopping"` nur mit `whole_world`. Soll möglichst nichts verloren gehen, lies in `"tick_end"` bis zum Ende und speichere zu jeder Seite, ob `waiting` den Wert 0 hatte. So erkennst du nach einem Neustart, ob dein Plugin im Rückstand war. Änderungen nach dem letzten Lesen, während die Spieler den Server verlassen und der Server herunterfährt, bleiben für kein Plugin erhalten.
@@ -512,6 +521,45 @@ fn list(ctx: RegionCtx) ! AbiError {
     for change in page.changes {
         let cause = page.causes[change.cause].copy()
         try ctx.log(LOG_LEVEL_INFO, "{change.pos.x} {change.pos.y} {change.pos.z}: cause {cause.kind}")
+    }
+}
+```
+
+Dieses Beispiel zeigt, wer was aus Truhenbooten, Loren, Rahmen, Rüstungsständern und Endertruhen genommen hat:
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{HeldChange, read_changes, watch_changes}
+
+@plugin(id: "carts")
+pub struct Carts {
+    watch: Watch
+    held: Held
+}
+
+@command("cartwatch")
+pub fn watch(ctx: RegionCtx) ! Text {
+    match start(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn start(ctx: RegionCtx) ! AbiError {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), held: true)
+}
+
+@command("carts")
+pub fn held(ctx: RegionCtx) ! Text {
+    match list(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn list(ctx: RegionCtx) ! AbiError {
+    let page = try read_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), most: 100)
+    for change in page.changes {
+        let was = HeldChange.of(change) else continue
+        if was.before.is_empty() { continue }
+        let who = page.causes[change.cause].actor else continue
+        try ctx.log(LOG_LEVEL_INFO, "{who.most} {who.least} changed slot {was.slot} of a {was.entity}")
     }
 }
 ```

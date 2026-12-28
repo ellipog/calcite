@@ -150,6 +150,26 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 
 结果： [`enum:EventFlag`](types.md#eventflag). `EventFlag` 位。
 
+## event_subscribe_filtered
+
+只针对通过过滤器的实体订阅事件，其他实体不会调用处理器。适用于 `entity_death`、`player_attack_entity`、`player_interact_entity`、`effect_apply`、`projectile_hit` 和 `portal_use`，其他事件返回 `bad_argument`。对于 `projectile_hit`，筛选器查看的是弹射物，而不是它击中的东西。无论是否带过滤器，插件在每个优先级只能订阅同一事件一次，第二次返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 439 | 1.43 | global, 仅加载阶段 | `events` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `event` | `event` | 事件 ID。 |
+| `priority` | [`enum:Priority`](types.md#priority) | 处理器何时运行。 |
+| `filter` | [`handle:filter`](README.md#handles) | 过滤器，必须是本插件的。 |
+
+结果： [`handle:subscription`](README.md#handles). 订阅。
+
 ## event_levels
 
 指定插件在 `EventLevel` 的六个级别中的哪些级别接收它订阅的内置事件，取代 `event_subscribe` 的优先级。从本次调用结束起生效，服务器运行期间也可以更改；传入空集合时，该事件不会调用此插件。同一级别内按登记的先后顺序调用。`early`、`normal` 和 `late` 与 `Priority` 中的相同，`observe` 在这六个级别之后。每次调用都会说明对应哪些级别：目标为事件 ID 加上级别集合乘以 2^40。相邻的级别之间如果没有其他监听者，会合并为一次调用。该事件的 `@on` 处理程序每次都会被调用。

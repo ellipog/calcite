@@ -149,6 +149,36 @@ Funkcje obsługi działają w zakresie, w którym wtyczka wywołała zdarzenie. 
 
 Przeładowanie wtyczki w trakcie pracy serwera zachowuje identyfikator zdarzenia i jego subskrybentów. Nowa wersja może dodawać pola. Jeśli jednak usuwa pole, zmienia jego typ lub zasady zapisu, serwer odrzuci przeładowanie.
 
+## Filtry bytów {#entity-filters}
+
+Niektóre zdarzenia dotyczą bytów, a wtyczkę często interesuje tylko kilka ich typów. Wskaż je atrybutem `@entity_filter` na pustej strukturze i podaj jej nazwę jako `filter` w `@on`. Funkcja obsługi uruchamia się wtedy tylko dla bytów spełniających warunki, a pozostałe nic nie kosztują wtyczki.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{entity_filter, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "ledger", name: "Ledger", version: "0.1.0", api: "1.43")
+pub struct Ledger {
+    livestock: Livestock
+    lost: Lost
+}
+
+@entity_filter(types: "cow, sheep, pig")
+pub struct Livestock {}
+
+@on("entity_death", filter: "Livestock")
+pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
+    let animal = e.entity("entity") else return
+    let at = try ctx.entity_snapshot(animal)
+    try ctx.log(LOG_LEVEL_INFO, "livestock died at {at.x} {at.y} {at.z}")
+}
+```
+
+Byt musi spełniać każdy podany warunek. Argument `types` to jeden lub więcej identyfikatorów typów bytów, z których wystarczy dowolny. Argument `type_tag` to tag typów bytów bez znaku `#`. Argument `category` to kategoria mobów, np. `monster` lub `creature`. Kategoria `misc` obejmuje to, co nie pojawia się samo, np. przedmioty, łodzie, osadników i graczy. Identyfikatory bez przestrzeni nazw dotyczą wersji Vanilla. Możesz też podać własne typy bytów wtyczki. Typ lub tag, którego serwer nie ma, do niczego nie pasuje i trafia do dziennika. Po `/reload` serwer ponownie odczytuje tagi. `Livestock.has(ctx, entity)` sprawdza pojedynczy byt w dowolnym wywołaniu regionalnym.
+
+Parametr `filter` działa dla `"entity_death"`, `"player_attack_entity"`, `"player_interact_entity"`, `"effect_apply"`, `"projectile_hit"` i `"portal_use"`. W przypadku `"projectile_hit"` filtr dotyczy pocisku, a nie tego, w co pocisk trafia. Funkcja obsługi z filtrem musi być w danej wtyczce jedyną dla swojego zdarzenia i priorytetu, więc drugiej nadaj inny priorytet. Wtyczka może utworzyć do 64 filtrów.
+
 ## Wywołania API {#calls}
 
 Gdy korzystasz z atrybutów, SDK wykonuje poniższe wywołania za ciebie. Jeśli piszesz wtyczkę bez SDK, wykonaj je samodzielnie.
@@ -156,6 +186,7 @@ Gdy korzystasz z atrybutów, SDK wykonuje poniższe wywołania za ciebie. Jeśli
 | Wywołanie | Działanie lub wartość zwracana | Błędy |
 | --- | --- | --- |
 | `event_subscribe` | Podczas ładowania wtyczki subskrybuje zdarzenie z podanym priorytetem. Wywołuje je `@on`. | `missing_capability`, gdy wtyczce brakuje [dodatkowego uprawnienia](#events-that-need-another-capability) wymaganego przez zdarzenie. `conflict` przy ponownej subskrypcji z tym samym priorytetem. `denied` dla własnego zdarzenia wtyczki. `not_found`, gdy żadna wtyczka nie zdefiniowała takiego zdarzenia. `bad_argument` dla wbudowanego zdarzenia, którego ten serwer nie obsługuje, lub priorytetu wykraczającego poza `Observe`. `wrong_phase` po zakończeniu ładowania. |
+| `event_subscribe_filtered` | Podczas ładowania wtyczki subskrybuje zdarzenie dla bytów spełniających warunki [filtra](#entity-filters). Wywołuje je `@on`, gdy podasz `filter`. | Jak w `event_subscribe`, a także `bad_argument` dla zdarzenia, które nie przyjmuje filtra, oraz `bad_handle` lub `stale_handle` dla filtra, który nie należy do wtyczki. |
 | `event_cancel` | Anuluje bieżące zdarzenie lub cofa anulowanie. | `denied` w funkcji z priorytetem `Observe`, przy zdarzeniu, którego nie można anulować, lub przy próbie cofnięcia sprzeciwu w `"player_break_check"` albo `"block_break_check"`. `wrong_phase` poza funkcją obsługi zdarzenia. |
 | `event_levels` | W dowolnej chwili określa, na którym z sześciu poziomów wtyczka słyszy subskrybowane zdarzenie wbudowane. | `bad_argument` dla nieistniejącego poziomu lub własnego zdarzenia wtyczki. `not_found` dla zdarzenia, którego wtyczka nie subskrybuje. |
 | `event_cancelled` | Informuje, czy bieżące zdarzenie jest w tej chwili anulowane. | `wrong_phase` poza funkcją obsługi zdarzenia. |
