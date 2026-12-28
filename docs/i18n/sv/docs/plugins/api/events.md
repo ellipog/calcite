@@ -1312,3 +1312,38 @@ En spelare vänsterklickade på ett block: spelaren börjar gräva i det, eller 
 | `face` | [`enum:Face`](types.md#face) | nej | Sidan som klickades. |
 | `state` | `u32` | nej | Dess blocktillstånds-id vid körning. |
 | `item` | `item` | nej | Föremålet i huvudhanden, utelämnat om den är tom. Valfritt. |
+
+## projectile_prepare
+
+Utlöses en gång innan en spelare laddar ett armborst, skjuter en salva, kastar ett föremål, kastar ut fiskelinan, skickar i väg ett enderöga eller använder en raket. Avbryt för att behålla ammunition, laddning och hållbarhet. Laddning och avfyrning är separata handlingar. Att veva in linan och använda Riptide utlöser inte händelsen. Om frågan hoppas över nekas också användningen. Ett enderöga frågar innan sökningen efter ett fäste börjar.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 86 | 1.59 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som använder föremålet. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som används. |
+| `item` | `item` | nej | Hela stapeln i handen före användning, inklusive alla laddade projektiler. |
+| `ammo` | `item` | nej | Den valda ammunitionsstapeln före uttag eller den första laddade projektilen när ett armborst avfyras. Utelämnas utan separat ammunition. Valfritt. |
+| `phase` | [`enum:ProjectilePhase`](types.md#projectilephase) | nej | Om spelaren laddar eller skjuter. |
+| `power` | `f32` | nej | Bågens skottstyrka från 0,1 till 1. Saknas för andra föremål. Valfritt. |
+
+## projectile_fired
+
+Utlöses en gång per spelarprojektil som världen godkänner, även kastade treuddar, raketer som avfyras för hand och enderögon. Uteblir om avfyrningen avbryts eller projektilen nekas inträde i världen. Körs före de förtrollningar som verkar när projektilen skapas. Meddelandet kan utebli om spelarens budget tar slut eller händelsen är för stor. Räkna inte ammunition med hjälp av meddelandena.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 87 | 1.59 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som använder föremålet. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som används. |
+| `item` | `item` | nej | Hela stapeln i handen före användning, inklusive alla laddade projektiler. |
+| `ammo` | `item` | nej | Exakt den pil eller raket som vapnet avfyrade. Utelämnas utan separat ammunition. Valfritt. |
+| `projectile` | [`handle:entity`](README.md#handles) | nej | Den godkända projektilen. Känn igen den på det här handtaget i `projectile_hit`. |
+| `shot` | `i64` | nej | Ett positivt skottnummer för spelarens aktuella anslutning. Alla projektiler i en salva har samma nummer. |
+| `index` | `i32` | nej | Platsen i salvan räknat från 0, alltid 0 för ett enskilt skott. Avbrutna, nekade eller överhoppade projektiler lämnar luckor. |

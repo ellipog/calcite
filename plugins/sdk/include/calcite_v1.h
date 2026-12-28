@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 58u
-#define CALCITE_V1_ABI_VERSION 0x1003au
+#define CALCITE_V1_ABI_MINOR 59u
+#define CALCITE_V1_ABI_VERSION 0x1003bu
 #define CALCITE_V1_FN_COUNT 447u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -684,6 +684,8 @@ extern "C" {
 #define CALCITE_V1_SOUND_CATEGORY_AMBIENT 8u
 #define CALCITE_V1_SOUND_CATEGORY_VOICE 9u
 #define CALCITE_V1_SOUND_CATEGORY_UI 10u
+#define CALCITE_V1_PROJECTILE_PHASE_LOAD 0u
+#define CALCITE_V1_PROJECTILE_PHASE_LAUNCH 1u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -771,6 +773,8 @@ extern "C" {
 #define CALCITE_V1_EVENT_PROJECTILE_LAUNCH 83u
 #define CALCITE_V1_EVENT_RECIPE_BOOK_PLACE 84u
 #define CALCITE_V1_EVENT_PLAYER_ATTACK_BLOCK 85u
+#define CALCITE_V1_EVENT_PROJECTILE_PREPARE 86u
+#define CALCITE_V1_EVENT_PROJECTILE_FIRED 87u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2649,7 +2653,9 @@ CALCITE_V1_IMPORT("inventory_size") int32_t calcite_v1_inventory_size(uint64_t c
 CALCITE_V1_IMPORT("inventory_get") int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
 /* Puts an item stack in a slot. Returns `denied` for a read-only snapshot, such as
  * `inventory_click`'s, and `conflict` for a player's inventory after `player_grant_items` or
- * `player_item_transaction` in the same call. (ID 70)
+ * `player_item_transaction` in the same call. Also returns `conflict` for the player's inventory
+ * in `projectile_prepare`, `projectile_launch`, `projectile_fired` and
+ * `player_advancement_awarded`, including services and custom events they call. (ID 70)
  */
 CALCITE_V1_IMPORT("inventory_set") int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
 /* Queues a chest, anvil, or hopper screen without a backing block. Clicks emit `inventory_click`

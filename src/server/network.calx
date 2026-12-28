@@ -81,6 +81,7 @@ import std.plugin.{Stop}
 import plugin.mining_views.{CAUSE_DIG, CAUSE_EDIT, CAUSE_NEAR, CAUSE_RAY, CAUSE_REFRESH, VisibilityLease, VisibilitySnapshot, PresentationCause, MiningViews, RepairTally, Presentation, VIEW_ABORT, VIEW_MINED, VIEW_START, VIEW_STOP}
 import server.mining_samples.{sparse_samples}
 import plugin.abi_v1.{CAP_WORLD_WRITE, CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN, CAP_MINING_OBSERVER, CAP_VISIBILITY_CONTROL, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
+import plugin.abi_v1.{EVENT_PROJECTILE_FIRED, EVENT_PROJECTILE_PREPARE, PROJECTILE_PHASE_LAUNCH, PROJECTILE_PHASE_LOAD}
 import plugin.abi_v1.{EVENT_PLAYER_ADVANCEMENT_AWARDED, EVENT_PROJECTILE_LAUNCH}
 import plugin.abi_v1.{EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_RESUME}
@@ -998,6 +999,7 @@ struct Connection {
     // Whether the world had no saved data of theirs as they joined.
     newcomer: bool = false
     pending_wear: List<PendingWear> = []
+    projectile_shot: i64 = 0
     // Outlives a respawn, which resets the player's window counter.
     virtual_state: i32 = 0
     // Local only. A plugin callback can open enough menus to reuse the wire ID.
@@ -43982,6 +43984,43 @@ impl Network {
 
     fn entity_region_event(mut self, d: usize, event: u32, fields: own JavaHashMap<String, Tag>, entity: EntitySnapshot, client: u64 = 0) -> EventOutcome {
         return self.located_region_event(d, event, fields, i32.saturate(entity.x.floor()), i32.saturate(entity.z.floor()), some(entity), client)
+    }
+
+    // Ask about the whole use before taking anything. A crossbow draws ammo on
+    // a different use from the one that fires it. Stop a refused draw here so
+    // holding the button doesn't ask again on every tick.
+    fn prepare_projectile(mut self, con: mut Connection, hand: i32, item: Tag, ammo: Tag, phase: u32 = PROJECTILE_PHASE_LAUNCH, power: f32? = none) -> bool {
+        if self.dry != none or not self.plugins_listen(EVENT_PROJECTILE_PREPARE) { return true }
+        var fields = shot_fields(hand, item, ammo)
+        fields.insert(String("phase"), Tag.Int(i32.wrap(phase)))
+        if let draw = power { fields.insert(String("power"), Tag.Float(draw)) }
+        let outcome = self.client_player_event(mut con, EVENT_PROJECTILE_PREPARE, fields)
+        if not outcome.cancelled { return true }
+        if using_item(con) and used_hand(con) == hand { self.stop_using(mut con) }
+        self.use_ends = true
+        self.take_back_use(mut con, item)
+        self.send_unlisted_hand(mut con, hand)
+        return false
+    }
+
+    // A volley has one number even when the first launch is cancelled. Its
+    // indices are the original positions, including any gaps.
+    fn next_shot(self, con: mut Connection) -> i64 {
+        if not self.hooks.has(EVENT_PROJECTILE_FIRED) { return 0 }
+        con.projectile_shot = if con.projectile_shot == i64.MAX { 1 } else { con.projectile_shot + 1 }
+        return con.projectile_shot
+    }
+
+    // Report only bodies the level accepted, before any spawn enchantment
+    // can move or remove them.
+    fn projectile_fired(mut self, con: mut Connection, d: usize, id: i32, hand: i32, item: Tag, ammo: Tag, volley: i64 = 0, index: i32 = 0) {
+        if self.dry != none or not self.plugins_listen(EVENT_PROJECTILE_FIRED) or not self.entity_there(d, id) { return }
+        var fields = shot_fields(hand, item, ammo)
+        let shot = if volley == 0 { self.next_shot(mut con) } else { volley }
+        fields.insert(String("shot"), Tag.Long(shot))
+        fields.insert(String("index"), Tag.Int(index))
+        fields.insert(String("projectile"), Tag.Long(i64.wrap(mob_handle(id))))
+        _ = self.client_player_event(mut con, EVENT_PROJECTILE_FIRED, fields)
     }
 
     // Ask once per player shot, before adding the body. The same add functions also
@@ -111537,7 +111576,8 @@ impl Network {
             self.location_trigger(mut con, "minecraft:item_used_on_block", x, y, z, true, some(used))
             return true
         }
-        self.use_ends = con.hooks.use_once and fails_on_blocks(used, p.kind_of(item_id)) and self.may_go_on(con, d, f, used, x, y, z)
+        // A rejected rocket already ended this click.
+        self.use_ends = self.use_ends or (con.hooks.use_once and fails_on_blocks(used, p.kind_of(item_id)) and self.may_go_on(con, d, f, used, x, y, z))
         return false
     }
 
@@ -160443,6 +160483,7 @@ impl Network {
     // used, `consume`, what's left in their hand and their inventory sent them,
     // `sendAllDataToRemote`.
     fn throw_potion(mut self, con: mut Connection, hand: i32, held: Tag, lingering: bool) {
+        if not self.prepare_projectile(mut con, hand, held, Tag.End) { return }
         let d = con.player.dim
         let (x, y, z) = (con.player.x, con.player.y, con.player.z)
         var random = self.levels[d].lend_level_random()
@@ -160463,6 +160504,7 @@ impl Network {
             self.thrower = some((owner, con.player.entity_id))
             self.add_thrown(d, thrown)
             self.thrower = none
+            self.projectile_fired(mut con, d, id, hand, held, Tag.End)
             if not con.player.removed {
                 self.item_sees(d, id, mut con)
             }
@@ -160502,6 +160544,8 @@ impl Network {
                 return
             }
         }
+        // Ask before other players can see the use or the search reads any starts.
+        if not self.prepare_projectile(mut con, hand, held, Tag.End) { return }
         self.start_using(mut con, hand, 0)
         if self.structures_on {
             let (bx, by, bz) = (i32.saturate(con.player.x.floor()), i32.saturate(con.player.y.floor()), i32.saturate(con.player.z.floor()))
@@ -161469,6 +161513,7 @@ impl Network {
         if self.next_damage_breaks(held.copy()) or (riptide <= 0.0f32 and not self.can_drop(held)) {
             return
         }
+        if riptide <= 0.0f32 and not self.prepare_projectile(mut con, hand, held, Tag.End) { return }
         let sound = self.trident_sound(held.copy())
         con.player.stats.award(String("minecraft:used"), String("minecraft:trident"), 1)
         self.wear_unbroken(mut con, if hand == 1 { 1usize } else { 0usize }, 1)
@@ -161509,6 +161554,7 @@ impl Network {
         self.thrower = some((owner, con.player.entity_id))
         self.add_arrow(d, a)
         self.thrower = none
+        self.projectile_fired(mut con, d, id, hand, held, Tag.End)
         if not con.player.removed {
             self.item_sees(d, id, mut con)
         }
@@ -161566,8 +161612,9 @@ impl Network {
     // `projectile_for`, an arrow or a firework rocket in a hand, its sounds not yet played, which
     // the level keeps, they charge it for 72000 ticks; else nothing.
     fn use_crossbow(mut self, con: mut Connection, hand: i32, held: Tag) {
-        if crossbow_charged(held.copy()) {
-            self.crossbow_fires(mut con, hand, held)
+        let charged = charged_of(held.copy())
+        if not charged.is_empty() {
+            self.crossbow_fires(mut con, hand, held, charged)
             self.use_ends = true
             if not using_item(con) {
                 self.send_inventory(mut con)
@@ -161634,6 +161681,8 @@ impl Network {
                 return
             }
         }
+        let hand = used_hand(con)
+        if not self.prepare_projectile(mut con, hand, held, projectile, phase: PROJECTILE_PHASE_LOAD) { return }
         let drawn = self.draw_ammo(mut con, held.copy(), slot, projectile)
         if drawn.is_empty() {
             return
@@ -161643,7 +161692,6 @@ impl Network {
             loaded.push(uncounted(p))
         }
         let charged = with_component(held, "minecraft:charged_projectiles", Tag.List(loaded))
-        let hand = used_hand(con)
         set_held(mut con, hand, some(charged.copy()))
         con.player.use_item = some(charged)
         let end = charging.end else return
@@ -161667,9 +161715,8 @@ impl Network {
     // `shot_crossbow` of it and their `ITEM_USED`. A firework rocket is shot as an arrow is, but
     // made as `createProjectile` makes one, `crossbow_rocket`, and wears the crossbow by 3,
     // `getDurabilityUse`; a spectral arrow is one, `make_spectral` (CAL-214).
-    fn crossbow_fires(mut self, con: mut Connection, hand: i32, weapon: Tag) {
+    fn crossbow_fires(mut self, con: mut Connection, hand: i32, weapon: Tag, charged: List<Tag>) {
         let d = con.player.dim
-        let charged = charged_of(weapon.copy())
         let unloaded = without_component(weapon.copy(), "minecraft:charged_projectiles")
         if not self.can_drop(unloaded) {
             for p in charged {
@@ -161678,10 +161725,8 @@ impl Network {
                 }
             }
         }
+        if self.hooks.has(EVENT_PROJECTILE_PREPARE) and not self.prepare_projectile(mut con, hand, weapon, whole_stack(charged[0].copy())) { return }
         set_held(mut con, hand, some(unloaded))
-        if charged.is_empty() {
-            return
-        }
         let profile = con.profile.copy() else return
         let owner = (profile.id.most, profile.id.least)
         var rocket = false
@@ -161710,6 +161755,7 @@ impl Network {
         var direction = 1.0f32
         var index = 0
         var crossbow = start.copy()
+        let volley = self.next_shot(mut con)
         for kept in charged {
             let i = index
             index += 1
@@ -161725,7 +161771,7 @@ impl Network {
             let turn = Quatf.angle_axis(f64(angle * 0.017453292f32), ux, uy, uz)
             let shot = turn.transform(Vec3f { x: f32.nearest(vx), y: f32.nearest(vy), z: f32.nearest(vz) })
             if name == "minecraft:firework_rocket" {
-                self.crossbow_rocket(mut con, owner, crossbow, p.copy(), (f64(shot.x), f64(shot.y), f64(shot.z)), power, i)
+                self.crossbow_rocket(mut con, owner, hand, weapon, p.copy(), (f64(shot.x), f64(shot.y), f64(shot.z)), power, volley, i)
                 self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, 3)
                 let now = held_in(con, hand) else break
                 if count_of(now.copy()) <= 0 {
@@ -161757,6 +161803,7 @@ impl Network {
                 self.thrower = some((owner, con.player.entity_id))
                 self.add_arrow(d, a)
                 self.thrower = none
+                self.projectile_fired(mut con, d, id, hand, weapon, item, volley, i)
                 if not con.player.removed {
                     self.item_sees(d, id, mut con)
                 }
@@ -161803,7 +161850,7 @@ impl Network {
     // `shootProjectile`, its crossbow's shot heard, the `index`th; then added and seen,
     // `spawnProjectile`, a rocket having no weapon its enchantments would act from as it's
     // spawned.
-    fn crossbow_rocket(mut self, con: mut Connection, owner: (i64, i64), crossbow: Tag, stack: Tag, shot: (f64, f64, f64), power: f32, index: i32) {
+    fn crossbow_rocket(mut self, con: mut Connection, owner: (i64, i64), hand: i32, crossbow: Tag, stack: Tag, shot: (f64, f64, f64), power: f32, volley: i64, index: i32) {
         let d = con.player.dim
         let (flight, explosions) = self.rocket_facts(stack.copy())
         let id = self.take_entity_id()
@@ -161818,6 +161865,7 @@ impl Network {
             self.thrower = some((owner, con.player.entity_id))
             self.add_thrown(d, r)
             self.thrower = none
+            self.projectile_fired(mut con, d, id, hand, crossbow, stack, volley, index)
             if not con.player.removed {
                 self.item_sees(d, id, mut con)
             }
@@ -161904,6 +161952,7 @@ impl Network {
         if f64(pow) < 0.1 {
             return
         }
+        if not self.prepare_projectile(mut con, hand, bow, projectile, power: some(pow)) { return }
         let d = con.player.dim
         let drawn = self.draw_ammo(mut con, bow.copy(), slot, projectile)
         if not drawn.is_empty() {
@@ -161972,6 +162021,7 @@ impl Network {
         var direction = 1.0f32
         var index = 0
         var bow = weapon.copy()
+        let volley = self.next_shot(mut con)
         for p in drawn {
             let i = index
             index += 1
@@ -162003,6 +162053,7 @@ impl Network {
                 self.thrower = some((owner, con.player.entity_id))
                 self.add_arrow(d, a)
                 self.thrower = none
+                self.projectile_fired(mut con, d, id, hand, weapon, item, volley, i)
                 if not con.player.removed {
                     self.item_sees(d, id, mut con)
                 }
@@ -162765,6 +162816,7 @@ impl Network {
         let d = con.player.dim
         let profile = con.profile.copy() else return false
         let owner = (profile.id.most, profile.id.least)
+        if not self.prepare_projectile(mut con, hand, held, Tag.End) { return false }
         let (flight, explosions) = self.rocket_facts(held.copy())
         let id = self.take_entity_id()
         let seed = self.entity_seed(id)
@@ -162775,6 +162827,7 @@ impl Network {
         self.thrower = some((owner, con.player.entity_id))
         self.add_thrown(d, rocket)
         self.thrower = none
+        self.projectile_fired(mut con, d, id, hand, held, Tag.End)
         if not con.player.removed {
             self.item_sees(d, id, mut con)
         }
@@ -162833,6 +162886,7 @@ impl Network {
             self.use_swung = true
             return
         }
+        if not self.prepare_projectile(mut con, hand, held, Tag.End) { return }
         var random = self.levels[d].lend_level_random()
         let pitch = 0.4f32 / (random.next_float() * 0.4f32 + 0.8f32)
         self.levels[d].give_back_level_random(random)
@@ -162853,6 +162907,7 @@ impl Network {
             self.add_thrown(d, hook)
             self.thrower = none
             con.player.fishing = some(id)
+            self.projectile_fired(mut con, d, id, hand, held, Tag.End)
             if not con.player.removed {
                 self.item_sees(d, id, mut con)
             }
@@ -163373,6 +163428,7 @@ impl Network {
         let d = con.player.dim
         let profile = con.profile.copy() else return
         let owner = (profile.id.most, profile.id.least)
+        if not self.prepare_projectile(mut con, hand, held, Tag.End) { return }
         let pose = con.player.entity_data.number(POSE_ID)
         let mine = box_in(con.player, pose, con.player.x, con.player.y, con.player.z)
         var es = self.take_entities(d)
@@ -163405,6 +163461,7 @@ impl Network {
         self.thrower = some((owner, con.player.entity_id))
         self.add_thrown(d, rocket)
         self.thrower = none
+        self.projectile_fired(mut con, d, id, hand, held, Tag.End)
         if not con.player.removed {
             self.item_sees(d, id, mut con)
         }
@@ -163637,6 +163694,7 @@ impl Network {
         eye.signal_to(f64(px), f64(py), f64(pz))
         self.post_by_player_at(mut con, "minecraft:projectile_shoot", (x, y + half, z))
         self.add_eye(d, eye)
+        self.projectile_fired(mut con, d, id, hand, held, Tag.End)
         if self.action_tracked(d, id) {
             self.record_player_action(mut con, "projectile_release", target: id, item: stack_item(some(held.copy())))
         }
@@ -163700,6 +163758,7 @@ impl Network {
     // (CAL-493); its `ITEM_USED`; and one of it used, its cooldown of a second begun,
     // `use_one_instantly` (CAL-495).
     fn throw_pearl(mut self, con: mut Connection, hand: i32, held: Tag) {
+        if not self.prepare_projectile(mut con, hand, held, Tag.End) { return }
         let d = con.player.dim
         let (x, y, z) = (con.player.x, con.player.y, con.player.z)
         var random = self.levels[d].lend_level_random()
@@ -163720,6 +163779,7 @@ impl Network {
             self.thrower = some((owner, con.player.entity_id))
             self.add_thrown(d, pearl)
             self.thrower = none
+            self.projectile_fired(mut con, d, id, hand, held, Tag.End)
             if not con.player.removed {
                 self.item_sees(d, id, mut con)
             }
@@ -163738,6 +163798,7 @@ impl Network {
     // enchantments on it do as it's spawned, `projectile_spawned_by` (CAL-493); its `ITEM_USED`;
     // and one of it used, `use_one_instantly` (CAL-495).
     fn throw_snowball(mut self, con: mut Connection, hand: i32, held: Tag) {
+        if not self.prepare_projectile(mut con, hand, held, Tag.End) { return }
         let d = con.player.dim
         let (x, y, z) = (con.player.x, con.player.y, con.player.z)
         var random = self.levels[d].lend_level_random()
@@ -163756,6 +163817,7 @@ impl Network {
             self.thrower = some((owner, con.player.entity_id))
             self.add_thrown(d, ball)
             self.thrower = none
+            self.projectile_fired(mut con, d, id, hand, held, Tag.End)
             if not con.player.removed {
                 self.item_sees(d, id, mut con)
             }
@@ -163769,6 +163831,7 @@ impl Network {
     // `IceBallItem.use` (26.4, CAL-1505): `entity.ice_ball.throw` (`SoundSource.PLAYERS`),
     // speed 1.5, uncertainty 1.0, `ITEM_USED`, consume 1.
     fn throw_ice_ball(mut self, con: mut Connection, hand: i32, held: Tag) {
+        if not self.prepare_projectile(mut con, hand, held, Tag.End) { return }
         let d = con.player.dim
         let (x, y, z) = (con.player.x, con.player.y, con.player.z)
         var random = self.levels[d].lend_level_random()
@@ -163787,6 +163850,7 @@ impl Network {
             self.thrower = some((owner, con.player.entity_id))
             self.add_thrown(d, ball)
             self.thrower = none
+            self.projectile_fired(mut con, d, id, hand, held, Tag.End)
             if not con.player.removed {
                 self.item_sees(d, id, mut con)
             }
@@ -163803,6 +163867,7 @@ impl Network {
     // tick; what enchantments on it do as it's spawned, `projectile_spawned_by` (CAL-493); its
     // `ITEM_USED`; and, unless they're in creative, one of it used.
     fn throw_egg(mut self, con: mut Connection, hand: i32, held: Tag) {
+        if not self.prepare_projectile(mut con, hand, held, Tag.End) { return }
         let d = con.player.dim
         let (x, y, z) = (con.player.x, con.player.y, con.player.z)
         var random = self.levels[d].lend_level_random()
@@ -163821,6 +163886,7 @@ impl Network {
             self.thrower = some((owner, con.player.entity_id))
             self.add_thrown(d, egg)
             self.thrower = none
+            self.projectile_fired(mut con, d, id, hand, held, Tag.End)
             if not con.player.removed {
                 self.item_sees(d, id, mut con)
             }
@@ -163885,6 +163951,7 @@ impl Network {
     // enchantments on it do as it's spawned, `projectile_spawned_by` (CAL-493); its
     // `ITEM_USED`; and, unless they're in creative, one of it used.
     fn throw_xp_bottle(mut self, con: mut Connection, hand: i32, held: Tag) {
+        if not self.prepare_projectile(mut con, hand, held, Tag.End) { return }
         let d = con.player.dim
         let (x, y, z) = (con.player.x, con.player.y, con.player.z)
         var random = self.levels[d].lend_level_random()
@@ -163903,6 +163970,7 @@ impl Network {
             self.thrower = some((owner, con.player.entity_id))
             self.add_thrown(d, bottle)
             self.thrower = none
+            self.projectile_fired(mut con, d, id, hand, held, Tag.End)
             if not con.player.removed {
                 self.item_sees(d, id, mut con)
             }
@@ -163945,6 +164013,7 @@ impl Network {
     // level's random; its `ITEM_USED`; and one of it used, its cooldown of half a second begun,
     // `use_one_instantly` (CAL-495).
     fn throw_wind_charge(mut self, con: mut Connection, hand: i32, held: Tag) {
+        if not self.prepare_projectile(mut con, hand, held, Tag.End) { return }
         let d = con.player.dim
         let (x, y, z) = (con.player.x, con.player.y, con.player.z)
         let profile = con.profile.copy() else return
@@ -163958,6 +164027,7 @@ impl Network {
             self.thrower = some((owner, con.player.entity_id))
             self.add_fireball(d, charge)
             self.thrower = none
+            self.projectile_fired(mut con, d, id, hand, held, Tag.End)
             if not con.player.removed {
                 self.item_sees(d, id, mut con)
             }
@@ -165418,6 +165488,7 @@ impl Network {
             self.player_kinetic(mut con, held.copy(), kinetic_of(tag), remaining)
         } else if stack_item(some(held.copy())) == "minecraft:crossbow" {
             self.crossbow_use_tick(mut con, held.copy(), remaining)
+            if not using_item(con) { return }
         } else if is_bundle(stack_item(some(held.copy()))) {
             self.bundle_use_tick(mut con, held.copy(), remaining)
         } else if stack_item(some(held.copy())) == "minecraft:brush" {
@@ -175113,7 +175184,7 @@ fn update_options(data: mut EntityData, information: ClientInformation) {
 // of their slot. An advancement can finish in the same step, and a launch can happen while an
 // item is being used. In each case wait for the step to end before applying handler writes.
 fn defers_writes(event: u32) -> bool {
-    return event == EVENT_EFFECT_APPLY or event == EVENT_ENTITY_DAMAGE or event == EVENT_ENTITY_HEAL or event == EVENT_PLAYER_EXPERIENCE_GAIN or event == EVENT_PLAYER_ADVANCEMENT_AWARDED or event == EVENT_PROJECTILE_LAUNCH
+    return event == EVENT_EFFECT_APPLY or event == EVENT_ENTITY_DAMAGE or event == EVENT_ENTITY_HEAL or event == EVENT_PLAYER_EXPERIENCE_GAIN or event == EVENT_PLAYER_ADVANCEMENT_AWARDED or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_PROJECTILE_PREPARE or event == EVENT_PROJECTILE_FIRED
 }
 
 // `owners` with one region for those of `chunks` of the dimension `d` that none owns: that of the
@@ -175128,8 +175199,16 @@ fn lent_chunks(owners: own Shared<Owners>?, d: usize, chunks: List<(i32, i32)>) 
     return some(Shared(with))
 }
 
+fn shot_fields(hand: i32, item: Tag, ammo: Tag) -> JavaHashMap<String, Tag> {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("hand"), Tag.Int(hand))
+    fields.insert(String("item"), item.copy())
+    if ammo != Tag.End { fields.insert(String("ammo"), ammo.copy()) }
+    return fields
+}
+
 fn missed_player_event(event: u32) -> EventOutcome {
-    let transfer = event == EVENT_ITEM_PICKUP or event == EVENT_ITEM_DROP or event == EVENT_CRAFT_ITEM or event == EVENT_PROJECTILE_LAUNCH
+    let transfer = event == EVENT_ITEM_PICKUP or event == EVENT_ITEM_DROP or event == EVENT_CRAFT_ITEM or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_PROJECTILE_PREPARE
     return EventOutcome { cancelled: transfer, skipped: transfer }
 }
 
