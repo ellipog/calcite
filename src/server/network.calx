@@ -10425,6 +10425,21 @@ struct WorldAsks {
     texts: List<(String, Tag)>
 }
 
+/// Per-dimension, per-selector cached setup for `Test.Predicate` so `world_loot`, `shared_env`,
+/// `WorldAsks`, `players_looted`, scores, storages, and clocks are built once per selector call
+/// instead of once per candidate entity.
+struct PreparedSelectorPred {
+    found: bool
+    shared: Shared<Loot>? = none
+    env: Shared<Env>? = none
+    reads: WorldAsks = WorldAsks { asks: Asks(), stores: [], attributes: [], texts: [] }
+    players: List<(i32, LootEntity)> = []
+    scores_given: bool = false
+    scores: List<(String, String, i32)> = []
+    storages: List<(String, Tag)> = []
+    clocks: List<(String, i64)> = []
+}
+
 struct CondReqs {
     asks: Asks
     entities_needed: bool
@@ -144418,14 +144433,16 @@ impl Network {
                     let es = self.take_entities(d)
                     // A display being read or gone entity is found though it isn't in its level (CAL-515, CAL-29).
                     if let p = es.list.picking(id) ?? self.pending_of(id) {
-                        if self.entity_selects(d, es, s, p, x, y, z) {
+                        var preds = Map<String, PreparedSelectorPred>()
+                        if self.entity_selects(d, es, s, p, x, y, z, mut preds) {
                             out.push(Picked.Entity(d, id))
                         }
                     }
                     self.put_entities(d, es)
                 } else if let p = self.pending_of(id) {
                     let empty = LevelEntities()
-                    if self.entity_selects(d, empty, s, p, x, y, z) {
+                    var preds = Map<String, PreparedSelectorPred>()
+                    if self.entity_selects(d, empty, s, p, x, y, z, mut preds) {
                         out.push(Picked.Entity(d, id))
                     }
                 }
@@ -144482,6 +144499,7 @@ impl Network {
             }
             if self.selects_by_data(d, s) { self.live_data_selected(d, s, x, y, z) }
             let es = self.take_entities(d)
+            var preds = Map<String, PreparedSelectorPred>()
             let boxed = s.area() != none
             let ids = match s.area() {
                 some((x0, y0, z0, x1, y1, z1)) => es.list.in_box_order(Aabb { min_x: x0 + x, min_y: y0 + y, min_z: z0 + z, max_x: x1 + x, max_y: y1 + y, max_z: z1 + z }),
@@ -144511,7 +144529,7 @@ impl Network {
                             continue
                         }
                     }
-                    if self.entity_selects(d, es, s, p, x, y, z) {
+                    if self.entity_selects(d, es, s, p, x, y, z, mut preds) {
                         out.push(Picked.Entity(d, id))
                         if out.len() >= limit {
                             break
@@ -144522,7 +144540,7 @@ impl Network {
                     if boxed {
                         for part in es.list.parts_of_dragon(id) {
                             let pp = es.list.picking(part) else continue
-                            if self.entity_selects(d, es, s, pp, x, y, z) {
+                            if self.entity_selects(d, es, s, pp, x, y, z, mut preds) {
                                 out.push(Picked.Entity(d, part))
                                 if out.len() >= limit {
                                     break
@@ -144893,24 +144911,28 @@ impl Network {
     // tag's; its tags; its turn; its data holding what's given, `NbtPredicate`, as
     // `compareNbt` compares, lists partly, its data as `saveWithoutId` writes it,
     // `entity_tag_to_compare`. A player's game mode, advancements and level it hasn't.
-    fn entity_selects(mut self, dim: usize, es: LevelEntities, s: Selector, p: Picking, x: f64, y: f64, z: f64) -> bool {
+    fn entity_selects(mut self, dim: usize, es: LevelEntities, s: Selector, p: Picking, x: f64, y: f64, z: f64, preds: mut Map<String, PreparedSelectorPred>) -> bool {
         for t in s.tests {
             let passes = match t {
                 Test.Predicate(id, inverted) => {
                     // With what the predicate asks of it, the players about it but their vehicles
                     // (CAL-494).
-                    let asks = self.asks_in_level(dim, Tag.Str(id.to_string()))
-                    let players = if asks.related { self.players_looted(dim, asks) } else { List<(i32, LootEntity)>() }
-                    var this = if es.list.place(p.id) != none { es.list.loot_entity_asked(p.id, asks, 2, players) } else { LootEntity { kind: p.kind.copy() } }
-                    if es.list.place(p.id) == none {
-                        if let (pid, held) = self.pending_loot {
-                            if pid == p.id {
-                                this = held.copy()
+                    let id_str = id.to_string()
+                    self.ensure_selector_predicate(dim, id_str.copy(), mut preds)
+                    if not preds[id_str].found {
+                        false
+                    } else {
+                        var this = if es.list.place(p.id) != none { es.list.loot_entity_asked(p.id, preds[id_str].reads.asks, 2, preds[id_str].players) } else { LootEntity { kind: p.kind.copy() } }
+                        if es.list.place(p.id) == none {
+                            if let (pid, held) = self.pending_loot {
+                                if pid == p.id {
+                                    this = held.copy()
+                                }
                             }
                         }
+                        this = self.with_teams(this)
+                        self.selector_predicate_prepared(dim, id_str, inverted, some(this), (p.x, p.y, p.z), preds[id_str])
                     }
-                    this = self.with_teams(this)
-                    self.selector_predicate(dim, id, inverted, some(this), (p.x, p.y, p.z))
                 },
                 Test.Alive => p.alive,
                 Test.Name(n, inverted) => (self.plain_name_in(es, p) == n) != inverted,
@@ -151336,6 +151358,99 @@ impl Network {
         let asks = self.asks_in_level(d, Tag.Str(id.to_string()))
         let this = self.loot_entity_asked(Picked.Player(slot), asks)
         return self.selector_predicate(d, id, inverted, this, at)
+    }
+
+    // Prepares and caches the selector-invariant predicate context (world loot, env, `WorldAsks`,
+    // `players_looted`, scores, storages, and clocks) for `id_str` in dimension `d`. Mirrors the
+    // world-level portion of `give_asked`.
+    fn ensure_selector_predicate(mut self, d: usize, id_str: own String, preds: mut Map<String, PreparedSelectorPred>) {
+        if preds.contains(id_str) {
+            return
+        }
+        let shared = self.levels[d].world_loot() else {
+            preds.insert(id_str, PreparedSelectorPred { found: false })
+            return
+        }
+        if not shared.value.has_predicate(id_str.copy()) {
+            preds.insert(id_str, PreparedSelectorPred { found: false })
+            return
+        }
+        let env = self.levels[d].shared_env() else {
+            preds.insert(id_str, PreparedSelectorPred { found: false })
+            return
+        }
+        let reads = Network.world_asks(shared.value, Tag.Str(id_str.copy()))
+        let players = if reads.asks.related { self.players_looted(d, reads.asks) } else { List<(i32, LootEntity)>() }
+        var scores = List<(String, String, i32)>()
+        if reads.asks.scores {
+            for (holder, held) in self.world.scoreboard.scores {
+                for (objective, s) in held {
+                    scores.push((holder.copy(), objective.copy(), s.value))
+                }
+            }
+        }
+        var storages = List<(String, Tag)>()
+        for written in reads.stores {
+            let sid = match Identifier.parse(written.copy()) {
+                ok(i) => i,
+                err(_) => continue,
+            }
+            self.ready_storage(sid.namespace.copy())
+            storages.push((written.copy(), self.world.storage.get(sid)))
+        }
+        let clocks = self.clock_totals(d)
+        let scores_given = reads.asks.scores
+        preds.insert(id_str, PreparedSelectorPred {
+            found: true,
+            shared: some(shared),
+            env: some(env),
+            reads: reads,
+            players: players,
+            scores_given: scores_given,
+            scores: scores,
+            storages: storages,
+            clocks: clocks,
+        })
+    }
+
+    // Runs a prepared selector predicate for one candidate entity `this` at `at`, filling only the
+    // per-entity fields (`asked_again`, origin-dependent attributes, resolved texts) and drawing
+    // from the level's random. Mirrors `selector_predicate` + `give_asked`.
+    fn selector_predicate_prepared(mut self, d: usize, id_str: String, inverted: bool, this: own LootEntity?, at: (f64, f64, f64), prep: PreparedSelectorPred) -> bool {
+        let shared = prep.shared else return false
+        let env = prep.env else return false
+        let Env { facts: f, .. } = env.value
+        var params = LootParams {
+            origin: some(at),
+            this_entity: true,
+            this: this,
+            scores_given: prep.scores_given,
+            scores: prep.scores.copy(),
+            storages: prep.storages.copy(),
+            clocks: prep.clocks.copy(),
+        }
+        if entities_asked(prep.reads.asks) {
+            params.this = self.asked_again(d, params.this.copy(), prep.reads.asks)
+        }
+        let (x, y, z) = at
+        for name in prep.reads.attributes {
+            if let v = self.attribute_where(d, name, x, y, z) {
+                params.attributes.push(v)
+            }
+        }
+        for (target, text) in prep.reads.texts {
+            let e = looted_entity(params, target.copy()) else continue
+            let resolved = self.resolve_for_looted(d, e, text.copy())
+            params.resolved_texts.push((target.copy(), text.copy(), resolved))
+        }
+        var missing = List<String>()
+        var random = self.levels[d].lend_level_random()
+        let holds = condition_holds(shared.value, f, self.levels[d], mut random, Tag.Str(id_str.copy()), params, mut missing)
+        self.levels[d].give_back_level_random(random)
+        for m in missing {
+            self.levels[d].unimplemented(m)
+        }
+        return holds != inverted
     }
 
     // `predicate`'s test of what's `this`, at `at` in the level `d` (CAL-165), as
