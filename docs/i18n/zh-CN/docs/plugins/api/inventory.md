@@ -48,7 +48,7 @@ int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 ## inventory_set
 
-将物品堆放入槽位。对只读快照（例如 `inventory_click` 的快照）返回 `denied`；同一次调用中已调用过 `player_grant_items` 时，对玩家的物品栏返回 `conflict`。
+将物品堆放入槽位。对只读快照（例如 `inventory_click` 的快照）返回 `denied`；同一次调用中已调用过 `player_grant_items` 时，对玩家的物品栏返回 `conflict`。在 `projectile_prepare`、`projectile_launch`、`projectile_fired` 和 `player_advancement_awarded` 中对该玩家的物品栏操作也会返回 `conflict`，包括这些事件调用的服务和自定义事件。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

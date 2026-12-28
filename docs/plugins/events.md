@@ -491,10 +491,10 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 | `"piston_committed"` | no | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | no | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | no | `entity`, `world`, `pos`, `state`, `dropped` |
-| `"projectile_fired"` | no | `player`, `hand`, `weapon`, `ammo`?, `projectile` |
+| `"projectile_fired"` | no | `player`, `hand`, `item`, `ammo`?, `projectile`, `shot`, `index` |
 | `"projectile_hit"` | yes | `projectile`, `entity`?, `pos`? |
 | `"projectile_launch"` | yes | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`* |
-| `"projectile_prepare"` | yes | `player`, `hand`, `weapon`, `ammo`?, `loading` |
+| `"projectile_prepare"` | yes | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | yes | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | yes | `entity`, `target`*? |
 | `"portal_use"` | yes | `entity`, `from`, `to` |
@@ -534,11 +534,13 @@ For a saved player track, give `progression.Track` a stable key and increasing c
 
 `"projectile_hit"` fires when an arrow, trident, thrown item, fireball, wind charge, shulker bullet, llama spit, fishing hook or firework rocket meets an entity or a block, before anything comes of it. `entity` is what it met, which can be a player, and for an ender dragon the dragon, whichever part is hit. Otherwise `pos` is the block. Cancelling a hit on an entity lets the projectile fly on past that entity for good. Cancelling a hit on a block leaves the block alone. A thrown item, fireball, bullet or spit is then gone without its effect, an arrow, trident or hook still stops there, and a rocket flies on. An arrow that meets several entities fires the event for each. A hook lying on a block, or a rocket pressed against one, fires it every tick. The world border doesn't fire it. What a handler changes in the world changes after the hit.
 
-Cancel `"projectile_prepare"` to stop the whole volley before it spends ammo or durability. A crossbow asks twice, first with `loading` true before taking ammo, then with it false before emptying the weapon. Cancelling the second use leaves it loaded. Reeling in and Riptide skip this event.
+Cancel `"projectile_prepare"` to stop the whole volley before the player spends ammo or durability. If the server skips a subscribed preparation check, it refuses the use too. For a crossbow, `phase` is `load` before the player takes ammo and `launch` before firing. Cancel `launch` to keep the crossbow loaded. Other items use only `launch`. Only bows report `power`, from 0.1 to 1. An eye of ender asks before the stronghold search, even if none is found. Reeling in and Riptide skip this event.
 
-`"projectile_fired"` reports each projectile the world accepts, before spawn enchantments. Match `projectile` in `"projectile_hit"`. Both new events also cover thrown tridents, rockets used by hand and eyes of ender. They only cover player uses. A cancelled launch has no matching shot.
+`"projectile_fired"` reports each projectile the world accepts, before spawn enchantments. Match `projectile` in `"projectile_hit"`. Both events cover player uses only, including thrown tridents, rockets used by hand and eyes of ender.
 
-Both events give the firing `hand` and the full `weapon` stack before use, including custom data and the entire crossbow load. For a throw, this is the item in hand. When present, `ammo` is the selected stack before drawing, the first loaded projectile before firing a crossbow, or the exact arrow or rocket that flew. Use `Filter.Weapon` for the held item and `Filter.Stack` for the separate ammo. In either callback, `inventory_set` on the player returns `STATUS_CONFLICT`.
+All projectiles in a volley share a positive `shot` number on the player’s current connection. `index` starts at 0 for each volley and is 0 for a single shot. Cancelled or rejected projectiles leave gaps. If the player’s budget runs out or the event is too large, a notification can be skipped. Don’t use these notifications to count ammunition.
+
+Both events give the firing `hand` and the full `item` stack before use, including custom data and the entire crossbow load. For a throw, this is the item in hand. When present, `ammo` is the selected stack before drawing, the first loaded projectile before firing a crossbow, or the exact arrow or rocket that flew. Use `Filter.Weapon` for the held item and `Filter.Stack` for the separate ammo. In either callback, `inventory_set` on the player returns `STATUS_CONFLICT`. This also applies to services and custom events called by either handler.
 
 `"projectile_launch"` fires before a player launches an arrow, crossbow rocket, thrown potion, ender pearl, snowball, ice ball, egg, experience bottle, wind charge or fishing hook. You can cancel each shot separately. Cancelling prevents the projectile from spawning and skips enchantment effects that run on spawn. The item use still counts, including item consumption and weapon wear.
 

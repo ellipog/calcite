@@ -48,7 +48,7 @@ Wynik: `bytes`. Stos przedmiotów w formacie NBT. Dla pustego slotu wynik jest p
 
 ## inventory_set
 
-Umieszcza stos przedmiotów w slocie. Zwraca `denied` dla migawki tylko do odczytu, np. ze zdarzenia `inventory_click`, oraz `conflict` dla ekwipunku gracza po użyciu `player_grant_items` w tym samym wywołaniu.
+Umieszcza stos przedmiotów w slocie. Zwraca `denied` dla migawki tylko do odczytu, np. ze zdarzenia `inventory_click`, oraz `conflict` dla ekwipunku gracza po użyciu `player_grant_items` w tym samym wywołaniu. Zwraca też `conflict` dla ekwipunku gracza w `projectile_prepare`, `projectile_launch`, `projectile_fired` i `player_advancement_awarded`, również w wywoływanych przez nie usługach i własnych zdarzeniach.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

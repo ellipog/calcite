@@ -491,10 +491,10 @@ En `"block_break"` kan inte avbrytas när framstegsbelöningarna som den utlöse
 | `"piston_committed"` | nej | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | nej | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | nej | `entity`, `world`, `pos`, `state`, `dropped` |
-| `"projectile_fired"` | nej | `player`, `hand`, `weapon`, `ammo`?, `projectile` |
+| `"projectile_fired"` | nej | `player`, `hand`, `item`, `ammo`?, `projectile`, `shot`, `index` |
 | `"projectile_hit"` | ja | `projectile`, `entity`?, `pos`? |
 | `"projectile_launch"` | ja | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`* |
-| `"projectile_prepare"` | ja | `player`, `hand`, `weapon`, `ammo`?, `loading` |
+| `"projectile_prepare"` | ja | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | ja | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | ja | `entity`, `target`*? |
 | `"portal_use"` | ja | `entity`, `from`, `to` |
@@ -534,11 +534,13 @@ Ge `progression.Track` en stabil nyckel och stigande kumulativa trösklar för s
 
 `"projectile_hit"` utlöses när en pil, en treudd, ett kastat föremål, ett eldklot, en vindladdning, ett shulkerskott, lamaspott, ett flöte eller en fyrverkeriraket träffar en entitet eller ett block, innan träffen får någon verkan. `entity` är det som träffades och kan vara en spelare. För enderdraken är det själva draken, oavsett vilken del som träffas. Annars är `pos` blocket. Om du avbryter en träff på en entitet flyger projektilen vidare och träffar inte den entiteten igen. Om du avbryter en träff på ett block lämnas blocket som det är. Ett kastat föremål, ett eldklot, ett shulkerskott eller spott försvinner då utan verkan, en pil, treudd eller ett flöte stannar ändå där, och en raket flyger vidare. En pil som träffar flera entiteter utlöser händelsen för var och en. Ett flöte som ligger på ett block, eller en raket som trycks mot ett, utlöser den varje tick. Världsgränsen utlöser den inte. Det en hanterare ändrar i världen ändras efter träffen.
 
-Avbryt `"projectile_prepare"` för att stoppa hela salvan innan ammunition eller hållbarhet förbrukas. Ett armborst frågar två gånger, först med `loading` satt till sant innan ammunitionen tas och sedan till falskt innan vapnet töms. Om du avbryter den andra användningen förblir armborstet laddat. Att veva in linan och använda Riptide utlöser inte händelsen.
+Avbryt `"projectile_prepare"` för att stoppa hela salvan innan ammunition eller hållbarhet förbrukas. Om servern hoppar över en kontroll som ett tillägg prenumererar på nekas användningen också. För ett armborst är `phase` lika med `load` innan ammunitionen tas och `launch` innan skottet avfyras. Övriga projektiler använder `launch`. Avbryter du `launch` förblir armborstet laddat. Endast bågar anger skottstyrkan i `power`, från 0,1 till 1. Ett enderöga frågar innan sökningen efter ett fäste börjar, även när inget hittas. Att veva in linan och använda Riptide utlöser inte händelsen.
 
-`"projectile_fired"` rapporterar varje projektil som världen godkänner innan förtrollningarna vid skapandet får effekt. Jämför `projectile` i `"projectile_hit"`. De båda nya händelserna omfattar även kastade treuddar, raketer som avfyras för hand och enderögon. De gäller bara spelares handlingar. En avbruten avfyrning ger ingen skottrapport.
+`"projectile_fired"` rapporterar varje projektil som världen godkänner innan förtrollningarna vid skapandet får effekt. Jämför `projectile` i `"projectile_hit"`. Båda händelserna gäller bara spelares handlingar, även kastade treuddar, raketer som avfyras för hand och enderögon.
 
-Båda händelserna anger handen i `hand` och hela stapeln före användning i `weapon`, inklusive egna data och hela armborstets laddning. Vid ett kast är det föremålet i handen. När `ammo` finns med innehåller fältet den valda stapeln före uttag, den första laddade projektilen innan armborstet avfyras eller just den pil eller raket som avfyrades. Använd `Filter.Weapon` för föremålet i handen och `Filter.Stack` för den separata ammunitionen. I båda återanropen ger `inventory_set` på spelaren `STATUS_CONFLICT`.
+Alla projektiler i en salva har samma positiva nummer `shot` på spelarens aktuella anslutning. `index` börjar på 0, även vid enstaka skott. Avbrutna och nekade projektiler lämnar luckor. Meddelandet kan utebli om spelarens budget tar slut eller händelsen är för stor. Räkna inte ammunition med hjälp av meddelandena.
+
+Båda händelserna anger handen i `hand` och hela stapeln före användning i `item`, inklusive egna data och hela armborstets laddning. Vid ett kast är det föremålet i handen. När `ammo` finns med innehåller fältet den valda stapeln före uttag, den första laddade projektilen innan armborstet avfyras eller just den pil eller raket som avfyrades. Använd `Filter.Weapon` för föremålet i handen och `Filter.Stack` för den separata ammunitionen. I båda återanropen ger `inventory_set` på spelaren `STATUS_CONFLICT`. Det gäller även tjänster och anpassade händelser som någon av de båda hanterarna anropar.
 
 `"projectile_launch"` utlöses innan en spelare skjuter en pil, avfyrar en raket med armborst, kastar en dryck, en enderpärla, en snöboll, en isboll, ett ägg, en erfarenhetsflaska eller en vindladdning, eller kastar ut en fiskekrok. Du kan avbryta varje skott för sig. Då skapas ingen projektil i världen och förtrollningseffekterna som annars skulle aktiveras då uteblir. Användningen räknas fortfarande, inklusive förbrukning av föremålet och slitage på vapnet.
 

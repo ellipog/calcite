@@ -81,7 +81,7 @@ import std.plugin.{Stop}
 import plugin.mining_views.{CAUSE_DIG, CAUSE_EDIT, CAUSE_NEAR, CAUSE_RAY, CAUSE_REFRESH, VisibilityLease, VisibilitySnapshot, PresentationCause, MiningViews, RepairTally, Presentation, VIEW_ABORT, VIEW_MINED, VIEW_START, VIEW_STOP}
 import server.mining_samples.{sparse_samples}
 import plugin.abi_v1.{CAP_WORLD_WRITE, CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN, CAP_MINING_OBSERVER, CAP_VISIBILITY_CONTROL, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
-import plugin.abi_v1.{EVENT_PROJECTILE_FIRED, EVENT_PROJECTILE_PREPARE}
+import plugin.abi_v1.{EVENT_PROJECTILE_FIRED, EVENT_PROJECTILE_PREPARE, PROJECTILE_PHASE_LAUNCH, PROJECTILE_PHASE_LOAD}
 import plugin.abi_v1.{EVENT_PLAYER_ADVANCEMENT_AWARDED, EVENT_PROJECTILE_LAUNCH}
 import plugin.abi_v1.{EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_RESUME}
@@ -993,6 +993,7 @@ struct Connection {
     // Whether the world had no saved data of theirs as they joined.
     newcomer: bool = false
     pending_wear: List<PendingWear> = []
+    projectile_shot: i64 = 0
     // Outlives a respawn, which resets the player's window counter.
     virtual_state: i32 = 0
     // Local only. A plugin callback can open enough menus to reuse the wire ID.
@@ -43322,24 +43323,36 @@ impl Network {
     // Ask about the whole use before taking anything. A crossbow draws ammo on
     // a different use from the one that fires it. Stop a refused draw here so
     // holding the button doesn't ask again on every tick.
-    fn prepare_projectile(mut self, con: mut Connection, hand: i32, weapon: Tag, ammo: Tag, loading: bool = false) -> bool {
+    fn prepare_projectile(mut self, con: mut Connection, hand: i32, item: Tag, ammo: Tag, phase: u32 = PROJECTILE_PHASE_LAUNCH, power: f32? = none) -> bool {
         if self.dry != none or not self.plugins_listen(EVENT_PROJECTILE_PREPARE) { return true }
-        var fields = shot_fields(hand, weapon, ammo)
-        fields.insert(String("loading"), Tag.Byte(if loading { 1 } else { 0 }))
+        var fields = shot_fields(hand, item, ammo)
+        fields.insert(String("phase"), Tag.Int(i32.wrap(phase)))
+        if let draw = power { fields.insert(String("power"), Tag.Float(draw)) }
         let outcome = self.client_player_event(mut con, EVENT_PROJECTILE_PREPARE, fields)
         if not outcome.cancelled { return true }
         if using_item(con) and used_hand(con) == hand { self.stop_using(mut con) }
         self.use_ends = true
-        self.take_back_use(mut con, weapon)
+        self.take_back_use(mut con, item)
         self.send_unlisted_hand(mut con, hand)
         return false
     }
 
+    // A volley has one number even when the first launch is cancelled. Its
+    // indices are the original positions, including any gaps.
+    fn next_shot(self, con: mut Connection) -> i64 {
+        if not self.hooks.has(EVENT_PROJECTILE_FIRED) { return 0 }
+        con.projectile_shot = if con.projectile_shot == i64.MAX { 1 } else { con.projectile_shot + 1 }
+        return con.projectile_shot
+    }
+
     // Report only bodies the level accepted, before any spawn enchantment
-    // can move or remove them. The original stack identifies the entire volley.
-    fn projectile_fired(mut self, con: mut Connection, d: usize, id: i32, hand: i32, weapon: Tag, ammo: Tag) {
+    // can move or remove them.
+    fn projectile_fired(mut self, con: mut Connection, d: usize, id: i32, hand: i32, item: Tag, ammo: Tag, volley: i64 = 0, index: i32 = 0) {
         if self.dry != none or not self.plugins_listen(EVENT_PROJECTILE_FIRED) or not self.entity_there(d, id) { return }
-        var fields = shot_fields(hand, weapon, ammo)
+        var fields = shot_fields(hand, item, ammo)
+        let shot = if volley == 0 { self.next_shot(mut con) } else { volley }
+        fields.insert(String("shot"), Tag.Long(shot))
+        fields.insert(String("index"), Tag.Int(index))
         fields.insert(String("projectile"), Tag.Long(i64.wrap(mob_handle(id))))
         _ = self.client_player_event(mut con, EVENT_PROJECTILE_FIRED, fields)
     }
@@ -159031,6 +159044,8 @@ impl Network {
                 return
             }
         }
+        // Ask before other players can see the use or the search reads any starts.
+        if not self.prepare_projectile(mut con, hand, held, Tag.End) { return }
         self.start_using(mut con, hand, 0)
         if self.structures_on {
             let (bx, by, bz) = (i32.saturate(con.player.x.floor()), i32.saturate(con.player.y.floor()), i32.saturate(con.player.z.floor()))
@@ -159052,7 +159067,6 @@ impl Network {
                 self.logs.push(Entry.warn(p.copy()))
             }
             if let (px, py, pz) = found.at {
-                if not self.prepare_projectile(mut con, hand, held, Tag.End) { return }
                 self.throw_eye(mut con, hand, held.copy(), px, py, pz)
             }
         }
@@ -160100,7 +160114,6 @@ impl Network {
     fn use_crossbow(mut self, con: mut Connection, hand: i32, held: Tag) {
         let charged = charged_of(held.copy())
         if not charged.is_empty() {
-            if self.hooks.has(EVENT_PROJECTILE_PREPARE) and not self.prepare_projectile(mut con, hand, held, whole_stack(charged[0].copy())) { return }
             self.crossbow_fires(mut con, hand, held, charged)
             self.use_ends = true
             if not using_item(con) {
@@ -160169,7 +160182,7 @@ impl Network {
             }
         }
         let hand = used_hand(con)
-        if not self.prepare_projectile(mut con, hand, held, projectile, loading: true) { return }
+        if not self.prepare_projectile(mut con, hand, held, projectile, phase: PROJECTILE_PHASE_LOAD) { return }
         let drawn = self.draw_ammo(mut con, held.copy(), slot, projectile)
         if drawn.is_empty() {
             return
@@ -160212,6 +160225,7 @@ impl Network {
                 }
             }
         }
+        if self.hooks.has(EVENT_PROJECTILE_PREPARE) and not self.prepare_projectile(mut con, hand, weapon, whole_stack(charged[0].copy())) { return }
         set_held(mut con, hand, some(unloaded))
         let profile = con.profile.copy() else return
         let owner = (profile.id.most, profile.id.least)
@@ -160241,6 +160255,7 @@ impl Network {
         var direction = 1.0f32
         var index = 0
         var crossbow = start.copy()
+        let volley = self.next_shot(mut con)
         for kept in charged {
             let i = index
             index += 1
@@ -160256,7 +160271,7 @@ impl Network {
             let turn = Quatf.angle_axis(f64(angle * 0.017453292f32), ux, uy, uz)
             let shot = turn.transform(Vec3f { x: f32.nearest(vx), y: f32.nearest(vy), z: f32.nearest(vz) })
             if name == "minecraft:firework_rocket" {
-                self.crossbow_rocket(mut con, owner, hand, weapon, p.copy(), (f64(shot.x), f64(shot.y), f64(shot.z)), power, i)
+                self.crossbow_rocket(mut con, owner, hand, weapon, p.copy(), (f64(shot.x), f64(shot.y), f64(shot.z)), power, volley, i)
                 self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, 3)
                 let now = held_in(con, hand) else break
                 if count_of(now.copy()) <= 0 {
@@ -160288,7 +160303,7 @@ impl Network {
                 self.thrower = some((owner, con.player.entity_id))
                 self.add_arrow(d, a)
                 self.thrower = none
-                self.projectile_fired(mut con, d, id, hand, weapon, item)
+                self.projectile_fired(mut con, d, id, hand, weapon, item, volley, i)
                 if not con.player.removed {
                     self.item_sees(d, id, mut con)
                 }
@@ -160335,7 +160350,7 @@ impl Network {
     // `shootProjectile`, its crossbow's shot heard, the `index`th; then added and seen,
     // `spawnProjectile`, a rocket having no weapon its enchantments would act from as it's
     // spawned.
-    fn crossbow_rocket(mut self, con: mut Connection, owner: (i64, i64), hand: i32, crossbow: Tag, stack: Tag, shot: (f64, f64, f64), power: f32, index: i32) {
+    fn crossbow_rocket(mut self, con: mut Connection, owner: (i64, i64), hand: i32, crossbow: Tag, stack: Tag, shot: (f64, f64, f64), power: f32, volley: i64, index: i32) {
         let d = con.player.dim
         let (flight, explosions) = self.rocket_facts(stack.copy())
         let id = self.take_entity_id()
@@ -160350,7 +160365,7 @@ impl Network {
             self.thrower = some((owner, con.player.entity_id))
             self.add_thrown(d, r)
             self.thrower = none
-            self.projectile_fired(mut con, d, id, hand, crossbow, stack)
+            self.projectile_fired(mut con, d, id, hand, crossbow, stack, volley, index)
             if not con.player.removed {
                 self.item_sees(d, id, mut con)
             }
@@ -160437,7 +160452,7 @@ impl Network {
         if f64(pow) < 0.1 {
             return
         }
-        if not self.prepare_projectile(mut con, hand, bow, projectile) { return }
+        if not self.prepare_projectile(mut con, hand, bow, projectile, power: some(pow)) { return }
         let d = con.player.dim
         let drawn = self.draw_ammo(mut con, bow.copy(), slot, projectile)
         if not drawn.is_empty() {
@@ -160506,6 +160521,7 @@ impl Network {
         var direction = 1.0f32
         var index = 0
         var bow = weapon.copy()
+        let volley = self.next_shot(mut con)
         for p in drawn {
             let i = index
             index += 1
@@ -160537,7 +160553,7 @@ impl Network {
                 self.thrower = some((owner, con.player.entity_id))
                 self.add_arrow(d, a)
                 self.thrower = none
-                self.projectile_fired(mut con, d, id, hand, weapon, item)
+                self.projectile_fired(mut con, d, id, hand, weapon, item, volley, i)
                 if not con.player.removed {
                     self.item_sees(d, id, mut con)
                 }
@@ -173553,10 +173569,10 @@ fn lent_chunks(owners: own Shared<Owners>?, d: usize, chunks: List<(i32, i32)>) 
     return some(Shared(with))
 }
 
-fn shot_fields(hand: i32, weapon: Tag, ammo: Tag) -> JavaHashMap<String, Tag> {
+fn shot_fields(hand: i32, item: Tag, ammo: Tag) -> JavaHashMap<String, Tag> {
     var fields = JavaHashMap<String, Tag>()
     fields.insert(String("hand"), Tag.Int(hand))
-    fields.insert(String("weapon"), weapon.copy())
+    fields.insert(String("item"), item.copy())
     if ammo != Tag.End { fields.insert(String("ammo"), ammo.copy()) }
     return fields
 }

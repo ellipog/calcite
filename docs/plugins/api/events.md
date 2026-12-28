@@ -1314,7 +1314,7 @@ A player left-clicked a block: they start to dig it, or break it at once in crea
 
 ## projectile_prepare
 
-Once before a player loads a crossbow or fires a volley, throws an item, casts a fishing rod, launches an eye of ender or uses a rocket. Cancel to keep the ammunition, charge and durability. Loading and firing are separate uses. Reeling in and Riptide skip this event.
+Once before a player loads a crossbow or fires a volley, throws an item, casts a fishing rod, uses an eye of ender or uses a rocket. Cancel to keep the ammunition, charge and durability. A skipped question refuses the use too. Loading and firing are separate uses. An eye asks before searching for a stronghold. Reeling in and Riptide skip this event.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -1324,13 +1324,14 @@ Once before a player loads a crossbow or fires a volley, throws an item, casts a
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player using the item. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
-| `weapon` | `item` | no | The full held stack before use, including all loaded projectiles. |
+| `item` | `item` | no | The full held stack before use, including all loaded projectiles. |
 | `ammo` | `item` | no | The selected ammunition stack before drawing, or the first loaded projectile when firing a crossbow. Absent without separate ammunition. Optional. |
-| `loading` | `bool` | no | True only when loading a crossbow. |
+| `phase` | [`enum:ProjectilePhase`](types.md#projectilephase) | no | Whether the player is loading or launching. |
+| `power` | `f32` | no | The bow's draw power from 0.1 to 1. Absent for other items. Optional. |
 
 ## projectile_fired
 
-Once per player projectile the level accepts, including thrown tridents, hand-used rockets and eyes of ender. A cancelled launch or rejected spawn has no event. Runs before spawn enchantments.
+Once per player projectile the level accepts, including thrown tridents, hand-used rockets and eyes of ender. A cancelled launch or rejected spawn has no event. Runs before spawn enchantments. A spent player budget or an oversized event can skip it. Do not count ammunition with it.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -1340,6 +1341,8 @@ Once per player projectile the level accepts, including thrown tridents, hand-us
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player using the item. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
-| `weapon` | `item` | no | The full held stack before use, including all loaded projectiles. |
+| `item` | `item` | no | The full held stack before use, including all loaded projectiles. |
 | `ammo` | `item` | no | The exact arrow or rocket fired from the weapon. Absent without separate ammunition. Optional. |
 | `projectile` | [`handle:entity`](README.md#handles) | no | The accepted projectile. Match this handle in `projectile_hit`. |
+| `shot` | `i64` | no | A positive number for this shot on this player's connection. All projectiles of one volley share it. |
+| `index` | `i32` | no | Zero-based position in the volley, 0 for a single shot. Cancelled, rejected or skipped projectiles leave gaps. |

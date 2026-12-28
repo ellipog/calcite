@@ -1314,7 +1314,7 @@ Ein Spieler hat einen Block mit links angeklickt. Er beginnt ihn abzubauen oder 
 
 ## projectile_prepare
 
-Einmal vor dem Laden einer Armbrust, dem Abfeuern einer Salve, einem Wurf, dem Auswerfen der Angel, dem Einsatz eines Enderauges oder dem Start einer Rakete durch einen Spieler. Beim Abbruch bleiben Munition, Ladung und Haltbarkeit erhalten. Laden und Schießen sind getrennte Vorgänge. Beim Einholen der Angel und bei Sog entfällt das Ereignis.
+Einmal vor dem Laden einer Armbrust, dem Abfeuern einer Salve, einem Wurf, dem Auswerfen der Angel, dem Einsatz eines Enderauges oder dem Start einer Rakete durch einen Spieler. Beim Abbruch bleiben Munition, Ladung und Haltbarkeit erhalten. Laden und Schießen sind getrennte Vorgänge. Beim Einholen der Angel und bei Sog entfällt das Ereignis. Überspringt der Server die Abfrage, verweigert er die Benutzung ebenfalls. Ein Enderauge fragt vor der Suche nach einer Festung.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1324,13 +1324,14 @@ Einmal vor dem Laden einer Armbrust, dem Abfeuern einer Salve, einem Wurf, dem A
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der den Gegenstand benutzt. |
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
-| `weapon` | `item` | nein | Der vollständige Stapel in der Hand vor der Benutzung, einschließlich aller geladenen Geschosse. |
+| `item` | `item` | nein | Der vollständige Stapel in der Hand vor der Benutzung, einschließlich aller geladenen Geschosse. |
 | `ammo` | `item` | nein | Der ausgewählte Munitionsstapel vor der Entnahme oder beim Abfeuern einer Armbrust das erste geladene Geschoss. Fehlt ohne separate Munition. Optional. |
-| `loading` | `bool` | nein | Nur beim Laden einer Armbrust wahr. |
+| `phase` | [`enum:ProjectilePhase`](types.md#projectilephase) | nein | Ob der Spieler lädt oder schießt. |
+| `power` | `f32` | nein | Schussstärke des Bogens von 0,1 bis 1. Fehlt bei anderen Gegenständen. Optional. |
 
 ## projectile_fired
 
-Einmal pro Spielergeschoss, das die Welt annimmt, einschließlich geworfener Dreizacke, von Hand gestarteter Raketen und Enderaugen. Ein abgebrochener Abschuss oder abgelehnter Spawn löst kein Ereignis aus. Läuft vor den Verzauberungen beim Spawn.
+Einmal pro Spielergeschoss, das die Welt annimmt, einschließlich geworfener Dreizacke, von Hand gestarteter Raketen und Enderaugen. Ein abgebrochener Abschuss oder abgelehnter Spawn löst kein Ereignis aus. Läuft vor den Verzauberungen beim Spawn. Ist das Budget des Spielers erschöpft oder das Ereignis zu groß, kann die Meldung ausbleiben. Zähle damit keine Munition.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1340,6 +1341,8 @@ Einmal pro Spielergeschoss, das die Welt annimmt, einschließlich geworfener Dre
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der den Gegenstand benutzt. |
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
-| `weapon` | `item` | nein | Der vollständige Stapel in der Hand vor der Benutzung, einschließlich aller geladenen Geschosse. |
+| `item` | `item` | nein | Der vollständige Stapel in der Hand vor der Benutzung, einschließlich aller geladenen Geschosse. |
 | `ammo` | `item` | nein | Der tatsächlich abgefeuerte Pfeil oder die Rakete aus der Waffe. Fehlt ohne separate Munition. Optional. |
 | `projectile` | [`handle:entity`](README.md#handles) | nein | Das angenommene Geschoss. Über dieses Handle lässt es sich in `projectile_hit` wiedererkennen. |
+| `shot` | `i64` | nein | Positive Schussnummer für diese Verbindung des Spielers. Alle Geschosse einer Salve haben dieselbe Nummer. |
+| `index` | `i32` | nein | Position in der Salve ab 0, bei einem Einzelschuss 0. Abgebrochene, abgelehnte oder übersprungene Geschosse hinterlassen Lücken. |

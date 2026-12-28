@@ -1314,7 +1314,7 @@ Um jogador clicou com o botão esquerdo em um bloco: começa a cavá-lo, ou o qu
 
 ## projectile_prepare
 
-Disparado uma vez antes que o jogador carregue uma besta, dispare uma salva, arremesse um item, lance o anzol, lance um olho do End ou use um foguete. Cancelar preserva a munição, a carga e a durabilidade. Carregar e disparar são usos separados. Recolher a linha e usar Correnteza não disparam o evento.
+Disparado uma vez antes que o jogador carregue uma besta, dispare uma salva, arremesse um item, lance o anzol, lance um olho do End ou use um foguete. Cancelar preserva a munição, a carga e a durabilidade. Carregar e disparar são usos separados. Recolher a linha e usar Correnteza não disparam o evento. Pular a consulta também impede o uso. O olho do End faz a consulta antes de buscar uma fortaleza.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1324,13 +1324,14 @@ Disparado uma vez antes que o jogador carregue uma besta, dispare uma salva, arr
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador que usa o item. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
-| `weapon` | `item` | não | A pilha completa na mão antes do uso, com todos os projéteis carregados. |
+| `item` | `item` | não | A pilha completa na mão antes do uso, com todos os projéteis carregados. |
 | `ammo` | `item` | não | A pilha de munição escolhida antes da retirada ou o primeiro projétil carregado ao disparar uma besta. Ausente quando não há munição separada. Opcional. |
-| `loading` | `bool` | não | Verdadeiro apenas ao carregar uma besta. |
+| `phase` | [`enum:ProjectilePhase`](types.md#projectilephase) | não | Indica se o jogador está carregando ou disparando. |
+| `power` | `f32` | não | Força do disparo do arco, de 0,1 a 1. Ausente para outros itens. Opcional. |
 
 ## projectile_fired
 
-Disparado uma vez por projétil de jogador aceito pelo mundo, incluindo tridentes arremessados, foguetes lançados à mão e olhos do End. Não ocorre se o lançamento for cancelado ou a geração for recusada. Executado antes dos encantamentos de geração.
+Disparado uma vez por projétil de jogador aceito pelo mundo, incluindo tridentes arremessados, foguetes lançados à mão e olhos do End. Não ocorre se o lançamento for cancelado ou a geração for recusada. Executado antes dos encantamentos de geração. O servidor pode pular a notificação se o orçamento do jogador acabar ou se o evento for grande demais. Não use essas notificações para contar munição.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1340,6 +1341,8 @@ Disparado uma vez por projétil de jogador aceito pelo mundo, incluindo tridente
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador que usa o item. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
-| `weapon` | `item` | não | A pilha completa na mão antes do uso, com todos os projéteis carregados. |
+| `item` | `item` | não | A pilha completa na mão antes do uso, com todos os projéteis carregados. |
 | `ammo` | `item` | não | A flecha ou o foguete que a arma realmente disparou. Ausente quando não há munição separada. Opcional. |
 | `projectile` | [`handle:entity`](README.md#handles) | não | O projétil aceito. Use este identificador para reconhecê-lo em `projectile_hit`. |
+| `shot` | `i64` | não | Número positivo do disparo na conexão atual do jogador. Todos os projéteis de uma salva têm o mesmo número. |
+| `index` | `i32` | não | Posição na salva a partir de 0. Vale 0 para um disparo único. Projéteis cancelados, recusados ou ignorados deixam lacunas. |

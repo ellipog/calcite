@@ -491,10 +491,10 @@ Schließe das Menü mit `inventory_close_virtual(player, view)`. Verwirf die Ans
 | `"piston_committed"` | Nein | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | Nein | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | Nein | `entity`, `world`, `pos`, `state`, `dropped` |
-| `"projectile_fired"` | Nein | `player`, `hand`, `weapon`, `ammo`?, `projectile` |
+| `"projectile_fired"` | Nein | `player`, `hand`, `item`, `ammo`?, `projectile`, `shot`, `index` |
 | `"projectile_launch"` | Ja | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`* |
 | `"projectile_hit"` | Ja | `projectile`, `entity`?, `pos`? |
-| `"projectile_prepare"` | Ja | `player`, `hand`, `weapon`, `ammo`?, `loading` |
+| `"projectile_prepare"` | Ja | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | Ja | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | Ja | `entity`, `target`*? |
 | `"portal_use"` | Ja | `entity`, `from`, `to` |
@@ -534,11 +534,13 @@ Auch eine Entität, die ein Handler erzeugt, löst das Ereignis aus. Was Handler
 
 `"projectile_hit"` tritt vor der Trefferwirkung auf, wenn ein Pfeil, Dreizack, geworfener Gegenstand, Feuerball, eine Windkugel, ein Shulker-Geschoss, Lamaspucke, ein Angelhaken oder eine Feuerwerksrakete eine Entität oder einen Block trifft. `entity` bezeichnet die getroffene Entität, auch einen Spieler. Beim Enderdrachen ist es unabhängig vom getroffenen Körperteil der Drache selbst. Bei Blocktreffern steht die Position in `pos`. Brichst du einen Entitätstreffer ab, fliegt das Projektil weiter und kann diese Entität nicht mehr treffen. Bei einem abgebrochenen Blocktreffer bleibt der Block unberührt. Geworfene Gegenstände, Feuerbälle, Shulker-Geschosse und Spucke verschwinden wirkungslos. Pfeile, Dreizacke und Haken bleiben dort stehen, Raketen fliegen weiter. Trifft ein Pfeil mehrere Entitäten, tritt das Ereignis für jede einzeln auf. Bei einem aufliegenden Haken oder einer gegen einen Block gedrückten Rakete tritt es jeden Tick auf. Die Weltgrenze löst es nicht aus. Weltänderungen des Handlers greifen nach dem Treffer.
 
-Brich `"projectile_prepare"` ab, um die gesamte Salve zu verhindern, bevor Munition oder Haltbarkeit verbraucht werden. Bei einer Armbrust wird zweimal gefragt. Vor der Munitionsentnahme ist `loading` wahr, vor dem Entladen falsch. Brichst du die zweite Benutzung ab, bleibt die Armbrust geladen. Beim Einholen der Angel und bei Sog entfällt das Ereignis.
+Brich `"projectile_prepare"` ab, um die gesamte Salve zu stoppen, bevor der Spieler Munition oder Haltbarkeit verbraucht. Überspringt der Server eine abonnierte Prüfung, verweigert er die Benutzung ebenfalls. Bei einer Armbrust ist `phase` vor der Munitionsentnahme `load` und vor dem Schuss `launch`. Alle anderen Geschosse verwenden `launch`. Brichst du `launch` ab, bleibt die Armbrust geladen. Nur Bögen melden mit `power` die Schussstärke von 0,1 bis 1. Ein Enderauge fragt vor der Suche nach einer Festung, auch wenn die Suche erfolglos bleibt. Beim Einholen der Angel und bei Sog entfällt das Ereignis.
 
-`"projectile_fired"` meldet jedes von der Welt angenommene Geschoss vor den Verzauberungen beim Spawn. Vergleiche `projectile` in `"projectile_hit"`. Beide neuen Ereignisse gelten auch für geworfene Dreizacke, von Hand gestartete Raketen und Enderaugen. Sie gelten nur für Spieleraktionen. Ein abgebrochener Abschuss erzeugt keine Schussmeldung.
+`"projectile_fired"` meldet jedes von der Welt angenommene Geschoss vor den Verzauberungen beim Spawn. Vergleiche `projectile` in `"projectile_hit"`. Beide Ereignisse gelten nur für Spieleraktionen, auch für geworfene Dreizacke, von Hand gestartete Raketen und Enderaugen.
 
-Beide Ereignisse liefern die verwendete `hand` und den vollständigen Stapel `weapon` vor der Benutzung, einschließlich eigener Daten und der gesamten Armbrustladung. Bei einem Wurf ist das der Gegenstand in der Hand. Falls vorhanden, ist `ammo` der ausgewählte Stapel vor der Entnahme, das erste geladene Geschoss vor dem Abfeuern einer Armbrust oder der tatsächlich abgefeuerte Pfeil bzw. die Rakete. Verwende `Filter.Weapon` für den gehaltenen Gegenstand und `Filter.Stack` für die separate Munition. In beiden Rückrufen liefert `inventory_set` für den Spieler `STATUS_CONFLICT`.
+Alle Geschosse einer Salve tragen dieselbe positive Nummer `shot` für die aktuelle Verbindung des Spielers. `index` beginnt bei 0, auch bei einem Einzelschuss. Abgebrochene oder abgelehnte Geschosse hinterlassen Lücken. Ist das Budget des Spielers erschöpft oder das Ereignis zu groß, kann die Meldung ausbleiben. Zähle damit keine Munition.
+
+Beide Ereignisse liefern die verwendete `hand` und den vollständigen Stapel `item` vor der Benutzung, einschließlich eigener Daten und der gesamten Armbrustladung. Bei einem Wurf ist das der Gegenstand in der Hand. Falls vorhanden, ist `ammo` der ausgewählte Stapel vor der Entnahme, das erste geladene Geschoss vor dem Abfeuern einer Armbrust oder der tatsächlich abgefeuerte Pfeil bzw. die Rakete. Verwende `Filter.Weapon` für den gehaltenen Gegenstand und `Filter.Stack` für die separate Munition. In beiden Rückrufen liefert `inventory_set` für den Spieler `STATUS_CONFLICT`. Das gilt auch für Dienste und eigene Ereignisse, die einer der beiden Handler aufruft.
 
 `"projectile_launch"` tritt auf, bevor ein Spieler einen Pfeil, eine Armbrustrakete, einen Wurftrank, eine Enderperle, einen Schneeball, eine Eiskugel, ein Ei, ein Erfahrungsfläschchen, eine Windkugel oder einen Angelhaken abschießt oder wirft. Du kannst jeden Schuss einzeln abbrechen. Dann spawnt das Projektil nicht, und Verzauberungen, die beim Spawnen wirken, entfallen. Der Gegenstand gilt trotzdem als benutzt, samt Verbrauch und Abnutzung der Waffe.
 

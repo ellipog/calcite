@@ -1314,7 +1314,7 @@ Gracz kliknął blok lewym przyciskiem myszy. Zaczyna go kopać albo niszczy go 
 
 ## projectile_prepare
 
-Wywoływane raz przed załadowaniem kuszy, oddaniem salwy, rzutem przedmiotem, zarzuceniem wędki, rzuceniem oka Endera lub użyciem rakiety przez gracza. Anulowanie zachowuje amunicję, ładunek i wytrzymałość. Ładowanie i strzał to osobne czynności. Zwijanie żyłki i użycie Torpedy nie wywołują zdarzenia.
+Wywoływane raz przed załadowaniem kuszy, oddaniem salwy, rzutem przedmiotem, zarzuceniem wędki, rzuceniem oka Endera lub użyciem rakiety przez gracza. Anulowanie zachowuje amunicję, ładunek i wytrzymałość. Ładowanie i strzał to osobne czynności. Zwijanie żyłki i użycie Torpedy nie wywołują zdarzenia. Pominięcie pytania także blokuje użycie. Oko Endera pyta przed rozpoczęciem szukania twierdzy.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
@@ -1324,13 +1324,14 @@ Wywoływane raz przed załadowaniem kuszy, oddaniem salwy, rzutem przedmiotem, z
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz używający przedmiotu. |
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Użyta ręka. |
-| `weapon` | `item` | nie | Cały stos w ręce przed użyciem, wraz ze wszystkimi załadowanymi pociskami. |
+| `item` | `item` | nie | Cały stos w ręce przed użyciem, wraz ze wszystkimi załadowanymi pociskami. |
 | `ammo` | `item` | nie | Wybrany stos amunicji przed pobraniem lub pierwszy załadowany pocisk przy strzale z kuszy. Pole pomijane bez osobnej amunicji. Opcjonalne. |
-| `loading` | `bool` | nie | Prawda tylko przy ładowaniu kuszy. |
+| `phase` | [`enum:ProjectilePhase`](types.md#projectilephase) | nie | Czy gracz ładuje broń, czy strzela. |
+| `power` | `f32` | nie | Siła strzału z łuku od 0,1 do 1. Brak dla innych przedmiotów. Opcjonalne. |
 
 ## projectile_fired
 
-Wywoływane raz na każdy pocisk gracza przyjęty przez świat, w tym rzucone trójzęby, rakiety odpalone ręcznie i oczy Endera. Anulowany strzał i odmowa utworzenia pocisku nie wywołują zdarzenia. Następuje przed efektami zaklęć przy tworzeniu pocisku.
+Wywoływane raz na każdy pocisk gracza przyjęty przez świat, w tym rzucone trójzęby, rakiety odpalone ręcznie i oczy Endera. Anulowany strzał i odmowa utworzenia pocisku nie wywołują zdarzenia. Następuje przed efektami zaklęć przy tworzeniu pocisku. Gdy gracz wyczerpie budżet lub zdarzenie jest zbyt duże, serwer może pominąć powiadomienie. Nie licz w ten sposób amunicji.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
@@ -1340,6 +1341,8 @@ Wywoływane raz na każdy pocisk gracza przyjęty przez świat, w tym rzucone tr
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz używający przedmiotu. |
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Użyta ręka. |
-| `weapon` | `item` | nie | Cały stos w ręce przed użyciem, wraz ze wszystkimi załadowanymi pociskami. |
+| `item` | `item` | nie | Cały stos w ręce przed użyciem, wraz ze wszystkimi załadowanymi pociskami. |
 | `ammo` | `item` | nie | Dokładna strzała lub rakieta wystrzelona z broni. Pole pomijane bez osobnej amunicji. Opcjonalne. |
 | `projectile` | [`handle:entity`](README.md#handles) | nie | Przyjęty pocisk. Użyj tego uchwytu do rozpoznania go w `projectile_hit`. |
+| `shot` | `i64` | nie | Dodatni numer strzału w ramach bieżącego połączenia gracza. Wszystkie pociski w salwie mają ten sam numer. |
+| `index` | `i32` | nie | Pozycja w salwie liczona od 0, zawsze 0 dla pojedynczego strzału. Anulowane, odrzucone lub pominięte pociski pozostawiają luki. |

@@ -17,10 +17,10 @@ import world.digging.{RELEASE_USE_ITEM}
 import world.pos.{BlockPos}
 
 const SLINGER: str = #"
-import calcite.{AbiError, Entity, EVENT_FLAG_CANCELLABLE, HAND_MAIN, HAND_OFF, LOG_LEVEL_INFO, RegionCtx, RegistryEntry, STATUS_CONFLICT, STATUS_BAD_ARGUMENT, STATUS_DENIED, Vec3}
+import calcite.{AbiError, Entity, EVENT_FLAG_CANCELLABLE, HAND_MAIN, HAND_OFF, LOG_LEVEL_INFO, PROJECTILE_PHASE_LAUNCH, PROJECTILE_PHASE_LOAD, RegionCtx, RegistryEntry, STATUS_CONFLICT, STATUS_BAD_ARGUMENT, STATUS_DENIED, Vec3}
 import calcite.item_triggers.{Filter, Trigger, first_trigger}
 import calcite.items.{ItemEdit, edit_item}
-import calcite.attrs.{Priority, on, plugin}
+import calcite.attrs.{Priority, event, on, plugin}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
 
@@ -30,7 +30,40 @@ pub struct Slinger {
     launch: Launch
     watch: Watch
     spawn: Spawn
-    fired: Fired
+    reported: Reported
+    refill: Refill
+    awarded: Awarded
+}
+
+@event("refill")
+pub struct Refill {
+    pub who: i64 = 0
+}
+
+// The other plugin tries the very same write through two routes. A skipped
+// subscriber would leave the custom event uncancelled.
+fn nested(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    let service = try ctx.service_lookup("quiver", "refill", "1")
+    var input = List<u8>()
+    var shift: u64 = 0
+    while shift < 64 {
+        input.push(u8.wrap(player.raw >> shift))
+        shift += 8
+    }
+    let answer = try ctx.service_call(service, 0, input)
+    assert(answer == [1u8])
+    let request = Refill { who: i64.wrap(player.raw) }
+    let reply = try request.fire(ctx)
+    assert(reply.cancelled)
+}
+
+@on("player_advancement_awarded")
+pub fn awarded(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.String(name) = e.fields["advancement"] else fail AbiError { code: -1 }
+    if name != "minecraft:story/mine_stone" { return }
+    try nested(ctx, e)
+    try ctx.log(LOG_LEVEL_INFO, "reward protected")
 }
 
 fn locked(ctx: RegionCtx, e: Event) ! AbiError {
@@ -43,9 +76,9 @@ fn locked(ctx: RegionCtx, e: Event) ! AbiError {
 
 fn source(ctx: RegionCtx, e: Event) -> ItemEdit ! AbiError {
     try locked(ctx, e)
-    let err(fixed) = ctx.event_set_field("weapon", to_bytes(e.fields["weapon"])) else fail AbiError { code: -1 }
+    let err(fixed) = ctx.event_set_field("item", to_bytes(e.fields["item"])) else fail AbiError { code: -1 }
     assert(fixed.code == STATUS_DENIED)
-    let weapon = try edit_item(ctx, to_bytes(e.fields["weapon"]))
+    let weapon = try edit_item(ctx, to_bytes(e.fields["item"]))
     let id = weapon.item_id()
     let hand = if id == "minecraft:ender_pearl" { HAND_OFF } else { HAND_MAIN }
     var filters = [Filter.Weapon(id.copy()), Filter.Hand(hand)].to_list()
@@ -57,8 +90,8 @@ fn source(ctx: RegionCtx, e: Event) -> ItemEdit ! AbiError {
             assert(mark == 37 and ammo.item_id() == "minecraft:arrow")
             assert(ammo.amount() == if e.fields.contains("projectile") { 1 } else { 3 })
         }
-        if id == "minecraft:crossbow" and e.get<bool>("loading") != some(true) {
-            let Tag.Compound(stack) = e.fields["weapon"] else fail AbiError { code: -1 }
+        if id == "minecraft:crossbow" and e.get<u32>("phase") != some(PROJECTILE_PHASE_LOAD) {
+            let Tag.Compound(stack) = e.fields["item"] else fail AbiError { code: -1 }
             let Tag.Compound(patch) = stack["components"] else fail AbiError { code: -1 }
             let Tag.List(load) = patch["minecraft:charged_projectiles"] else fail AbiError { code: -1 }
             assert(not load.is_empty())
@@ -75,8 +108,23 @@ fn source(ctx: RegionCtx, e: Event) -> ItemEdit ! AbiError {
 pub fn prepare(ctx: RegionCtx, e: Event) ! AbiError {
     assert((try ctx.event_flags()) & EVENT_FLAG_CANCELLABLE != 0)
     let weapon = try source(ctx, e)
-    let loading = e.get<bool>("loading") else fail AbiError { code: -1 }
-    if loading { try ctx.log(LOG_LEVEL_INFO, "loading") }
+    let phase = e.get<u32>("phase") else fail AbiError { code: -1 }
+    if phase == PROJECTILE_PHASE_LOAD {
+        assert(weapon.item_id() == "minecraft:crossbow")
+        try ctx.log(LOG_LEVEL_INFO, "loading")
+    } else {
+        assert(phase == PROJECTILE_PHASE_LAUNCH)
+    }
+    if weapon.item_id() == "minecraft:bow" {
+        let power = e.get<f32>("power") else fail AbiError { code: -1 }
+        assert(power >= 0.1f32 and power <= 1.0f32)
+    } else {
+        assert(not e.fields.contains("power"))
+    }
+    if weapon.item_id() == "minecraft:snowball" {
+        try nested(ctx, e)
+        try ctx.log(LOG_LEVEL_INFO, "prepare protected")
+    }
     if let Tag.String(mode) = try weapon.data_tag(ctx, "mode") {
         if mode == "keep" {
             try Event.cancel(ctx, true)
@@ -96,7 +144,7 @@ pub fn spawn(ctx: RegionCtx, e: Event) ! AbiError {
 }
 
 @on("projectile_fired")
-pub fn fired(ctx: RegionCtx, e: Event) ! AbiError {
+pub fn reported(ctx: RegionCtx, e: Event) ! AbiError {
     assert((try ctx.event_flags()) & EVENT_FLAG_CANCELLABLE == 0)
     let err(denied) = Event.cancel(ctx, true) else fail AbiError { code: -1 }
     assert(denied.code == STATUS_DENIED)
@@ -104,13 +152,22 @@ pub fn fired(ctx: RegionCtx, e: Event) ! AbiError {
     let raw = e.get<u64>("projectile") else fail AbiError { code: -1 }
     assert((try ctx.entity_snapshot(Entity { raw: raw })).entity == raw)
     let id = weapon.item_id()
+    let shot = e.get<i64>("shot") else fail AbiError { code: -1 }
+    let index = e.get<i32>("index") else fail AbiError { code: -1 }
+    assert(shot > 0)
+    if id != "minecraft:crossbow" { assert(index == 0) }
     if id == "minecraft:trident" {
+        try nested(ctx, e)
         let Tag.String(mode) = try weapon.data_tag(ctx, "mode") else fail AbiError { code: -1 }
         assert(mode == "loyal")
         try ctx.log(LOG_LEVEL_INFO, "trident {raw}")
     } else {
         let ammo = if let tag = e.fields.find("ammo") { (try edit_item(ctx, to_bytes(tag))).item_id() } else { String("-") }
-        try ctx.log(LOG_LEVEL_INFO, "fired {id} {ammo}")
+        if id == "minecraft:crossbow" {
+            try ctx.log(LOG_LEVEL_INFO, "fired {id} {ammo} {shot} {index}")
+        } else {
+            try ctx.log(LOG_LEVEL_INFO, "fired {id} {ammo}")
+        }
     }
 }
 
@@ -130,6 +187,7 @@ pub fn launch(ctx: RegionCtx, e: Event) ! AbiError {
     }
     let Tag.String(item) = e.fields["item"] else fail AbiError { code: -1 }
     if item == "minecraft:snowball" {
+        try nested(ctx, e)
         try Event.cancel(ctx, true)
     } else if item == "minecraft:arrow" {
         // Of a crossbow's three arrows, the one to the south.
@@ -156,6 +214,38 @@ pub fn watch(ctx: RegionCtx, e: Event) ! AbiError {
     let vel = e.get<Vec3>("velocity") else fail AbiError { code: -1 }
     if item == "minecraft:egg" { assert(vel.x == 0.0 and vel.y == 1.5 and vel.z == 0.0) }
     try ctx.log(LOG_LEVEL_INFO, "{try ctx.player_name(player)} {item} {try ctx.event_cancelled()}")
+}
+"#
+
+const QUIVER: str = #"
+import calcite.{AbiError, Player, RegionCtx, STATUS_CONFLICT}
+import calcite.attrs.{export_service, on, plugin}
+import calcite.kit.{Event, u64_le}
+
+@plugin(id: "quiver", api: "1.45")
+pub struct Quiver {
+    restore: Restore
+    return_ammo: ReturnAmmo
+}
+
+fn blocked(ctx: RegionCtx, player: Player) ! AbiError {
+    let bag = try ctx.player_inventory(player)
+    let stack = try ctx.inventory_get(bag, 0)
+    let err(conflict) = ctx.inventory_set(bag, 0, stack) else fail AbiError { code: -1 }
+    assert(conflict.code == STATUS_CONFLICT)
+}
+
+@export_service("refill", version: "1.0.0")
+pub fn restore(ctx: RegionCtx, input: List<u8>) -> List<u8> ! AbiError {
+    try blocked(ctx, Player { raw: u64_le(input) })
+    return [1u8]
+}
+
+@on("slinger:refill")
+pub fn return_ammo(ctx: RegionCtx, e: Event) ! AbiError {
+    let who = e.get<i64>("who") else fail AbiError { code: -1 }
+    try blocked(ctx, Player { raw: u64.wrap(who) })
+    try Event.cancel(ctx, true)
 }
 "#
 
@@ -213,6 +303,15 @@ fn before_costs(rig: mut Rig, steve: usize, trace: mut List<String>) {
     assert(reset, "the client still predicts a pearl cooldown")
     rig.clients[steve].play_bytes = none
     rig.console("item replace entity Steve weapon.offhand with minecraft:air")
+
+    // Ask before the stronghold search, even on this flat world without a target.
+    rig.console(#"item replace entity Steve weapon.mainhand with minecraft:ender_eye[minecraft:custom_data={"slinger:mode":"keep"}]"#)
+    rig.tick()
+    rig.send(steve, use_item(20, -90.0f32, 0.0f32))
+    rig.tick_n(2)
+    expect(mut rig, mut trace, "keep minecraft:ender_eye")
+    passes(mut rig, "if items entity Steve weapon.mainhand minecraft:ender_eye")
+    passes(mut rig, "unless entity @e[type=eye_of_ender]")
 
     // Refusing a charge must stop the use. Keeping the button down must not
     // ask again each tick or load on release.
@@ -289,6 +388,9 @@ fn scene(rig: mut Rig) -> List<String> {
     rig.tick_n(64)
     expect(mut rig, mut trace, "")
 
+    rig.console("advancement grant Steve only minecraft:story/mine_stone")
+    rig.tick()
+    expect(mut rig, mut trace, "reward protected")
     before_costs(mut rig, steve, mut trace)
 
     // A cancelled snowball never launches, but the throw stands: one snowball is spent.
@@ -296,9 +398,7 @@ fn scene(rig: mut Rig) -> List<String> {
     rig.tick()
     rig.send(steve, use_item(1, -90.0f32, 0.0f32))
     rig.tick_n(12)
-    let thrown = heard(mut rig)
-    assert(thrown.len() == 1 and thrown[0] == "Steve minecraft:snowball true", "cancelled snowball: {thrown}")
-    trace.extend(thrown)
+    expect(mut rig, mut trace, "prepare protected, Steve minecraft:snowball true")
     passes(mut rig, "unless entity @e[type=snowball]")
     let left = answer(mut rig, "clear Steve minecraft:snowball 0")
     assert(left.contains(" 3 "), "the cancelled throw spent no snowball: {left}")
@@ -337,7 +437,11 @@ fn scene(rig: mut Rig) -> List<String> {
     rig.tick_n(2)
     rig.send(steve, use_item(5, -90.0f32, 0.0f32))
     rig.tick_n(2)
-    expect(mut rig, mut trace, "Steve minecraft:firework_rocket false, fired minecraft:crossbow minecraft:firework_rocket")
+    let rocket = heard(mut rig)
+    assert(rocket.len() == 2 and rocket[0] == "Steve minecraft:firework_rocket false", "rocket: {rocket}")
+    let previous = i64.parse(rocket[1].split(" ")[3])!
+    assert(rocket[1] == "fired minecraft:crossbow minecraft:firework_rocket {previous} 0")
+    trace.extend(rocket)
     passes(mut rig, "if entity @e[type=firework_rocket]")
     rig.console("kill @e[type=firework_rocket]")
 
@@ -347,8 +451,17 @@ fn scene(rig: mut Rig) -> List<String> {
     rig.send(steve, use_item(10, -90.0f32, 0.0f32))
     rig.tick_n(2)
     let three = heard(mut rig)
-    assert(three.len() == 5 and three.filter(|l| l == "fired minecraft:crossbow minecraft:arrow").len() == 2, "accepted multishot: {three}")
-    assert(three.filter(|l| l == "Steve minecraft:arrow true").len() == 1 and three.filter(|l| l == "Steve minecraft:arrow false").len() == 2, "multishot: {three}")
+    assert(three.len() == 5 and three.filter(|l| l == "Steve minecraft:arrow true").len() == 1 and three.filter(|l| l == "Steve minecraft:arrow false").len() == 2, "multishot: {three}")
+    var index = -1
+    var volley = 0i64
+    for line in three {
+        if line.starts_with("Steve ") {
+            index += 1
+        } else {
+            if volley == 0 { volley = i64.parse(line.split(" ")[3])! }
+            assert(volley > previous and line == "fired minecraft:crossbow minecraft:arrow {volley} {index}", "volley: {three}")
+        }
+    }
     trace.extend(three)
     passes(mut rig, "if items entity Steve weapon.mainhand minecraft:crossbow[minecraft:damage=3]")
     rig.console("scoreboard objectives add shots dummy")
@@ -395,7 +508,7 @@ fn wasm_built(dir: String) -> bool {
 }
 
 fn record(dir: String) {
-    let (started, _) = recorded_with_data(dir.copy(), ["slinger"], join(dir.copy(), "world"), wasm_built(dir))
+    let (started, _) = recorded_with_data(dir.copy(), ["slinger", "quiver"], join(dir.copy(), "world"), wasm_built(dir))
     var rig = started
     let trace = scene(mut rig)
     write_text(join(dir.copy(), "launches"), trace.join("\n"))!
@@ -408,7 +521,7 @@ fn record(dir: String) {
 fn replay(dir: String) {
     let workers = case_workers()
     set_workers(workers)
-    var server = replayed_with_data(dir.copy(), ["slinger"], join(dir.copy(), "world-{workers}"), wasm_built(dir))
+    var server = replayed_with_data(dir.copy(), ["slinger", "quiver"], join(dir.copy(), "world-{workers}"), wasm_built(dir))
     let report = server.replay_all()
     assert(report.same() and report.compared > 0, report.to_string())
     let d = mut server.driver.value else panic("no plugins")
@@ -428,12 +541,15 @@ pub fn main() {
     }
     let prebuilt = variable("CALCITE_LAUNCH_FIXTURES")
     let publish = "CALCITE_BUILD_LAUNCH_FIXTURES"
-    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["slinger"]) {
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["slinger", "quiver"]) {
         let dir = temp_dir()!
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "slinger", String(SLINGER), "\"events\", \"world_write\"", runtime == "wasm", "1.45"), "building slinger needs calx")
+            let caps = "\"events\", \"world_write\", \"messaging\""
+            assert(build_plugin(dir.copy(), "slinger", String(SLINGER), caps, runtime == "wasm", "1.45"), "building slinger needs calx")
+            assert(build_plugin(dir.copy(), "quiver", String(QUIVER), caps, runtime == "wasm", "1.45"), "building quiver needs calx")
+            write_text(join(dir.copy(), "plugins/quiver.toml"), "id = \"quiver\"\nversion = \"1.0.0\"\napi_version = \"1.45\"\ncapabilities = [{caps}]\n[dependencies]\nslinger = \">=1.0.0\"\n")!
         }
         if published(dir.copy(), publish, runtime) { continue }
         run_child("plugin_projectile_launch", "CALCITE_LAUNCH_RECORD", dir.copy(), true)
