@@ -1032,6 +1032,15 @@ Volymreglaget en klient spelar ett ljud under.
 | `voice` | 9 | Röster och tal. |
 | `ui` | 10 | Gränssnittet. |
 
+### ProjectilePhase
+
+Vad spelaren ska göra med föremålet.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `load` | 0 | Ladda ett armborst. |
+| `launch` | 1 | Avfyra en salva eller skicka i väg en enskild projektil. |
+
 ## Layouter {#layouts}
 
 Layouter är fasta little-endian-poster, likadana i C, Calx och WASM. Förskjutningar och storlekar anges i byte.

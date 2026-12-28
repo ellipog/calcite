@@ -71,6 +71,10 @@ continues = ">=1.4, <2"
 
 如果没有写明，由旧版本生成的世界就无法用新版本启动；只要服务端文件夹中有世界需要旧版本，`/plugin update` 和 `/update --plugins` 就会跳过它。退回旧版本也算更改：在 `/plugin rollback` 之后，旧版本必须写明新版本，否则需要清除列表。
 
+如果插件有会改变区块的设置，请让世界保存这些设置。加载时，用 `worldgen_config_offer(dimension, config)` 为它生成的每个维度提供设置，格式自定，最多 64 KiB；未列出的维度用 `*` 表示。在每次世界生成调用中，用 `worldgen_config()` 读取。世界会把插件首次生成某个维度时使用的配置保存在同一个文件中。所有维度和插件合计最多保存 8 MiB；如果服务端运行时打开的世界会因其配置超出此上限，该世界将保持关闭。
+
+如果之后有人更改了插件的设置，该世界仍使用已保存的设置，使新区块保持一致，并在每次启动时写入日志。按上文所述清除列表后，世界会改用新设置。服务端比较的是字节，因此相同的设置应提供相同的字节。插件的新版本会得到旧版本提供的配置，因此只有在能读取某个版本的配置时，才在 `continues` 中写明该版本。
+
 [世界与生成器的地图](../guide/maps.md)介绍如何在不启动服务端的情况下绘制生成器的地形，以及如何检查它每次是否生成相同的区块。
 
 ## 工作线程缓存 {#worker-cache}
@@ -118,6 +122,7 @@ pub fn pillar(ctx: WorldgenCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiErro
 | `worldgen_stage()` | 一个 `StageInfo`：世界的句柄、维度类型、`chunk_x`、`chunk_z`、世界的 `min_y` 和 `height`，以及 `stage`。 | |
 | `worldgen_seed()` | 一个 `u64` 种子，由世界种子、插件 ID、区块和阶段生成，每次生成该区块时都相同。 | |
 | `worldgen_raw_seed()` | 原始世界种子（`i64`）。原版各维度共享此种子；动态世界使用 `world_create` 指定的种子。 | |
+| `worldgen_config()` | 插件用于当前所生成世界的配置：世界保存的配置，或通过 `worldgen_config_offer` 提供的配置。 | 如果没有则为空。 |
 | `worldgen_section_read(section_y)` | 一个 `ChunkSection`：按索引 `(y * 16 + z) * 16 + x` 排列的 4096 个方块状态 ID、64 个生物群系 ID，以及非空气方块数。`section_y` 是区块段的索引，即方块 Y 除以 16。 | 区块段超出世界范围时返回 `bad_argument`。 |
 | `worldgen_section_write(section_y, section)` | 无。宿主会重新计算 `non_air`。 | 区块段超出世界范围，或方块状态 ID、生物群系 ID 未知时返回 `bad_argument`。`states` 或 `biomes` 长度错误，或 `reserved` 不为 0 时返回 `bad_layout`。 |
 | `worldgen_heightmap_write(heightmap, heights)` | 无。 | 按 `z * 16 + x` 排列的 256 个小端序 `i32` 高度，表示第一个空闲方块，范围为 `min_y` 到 `min_y + height`，含两端。 |

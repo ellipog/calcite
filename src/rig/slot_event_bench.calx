@@ -1,0 +1,112 @@
+/// Times `player_slot_change` events (handled by `slot_event_with_inventory`) as 10, 50, 100, or
+/// 200 players switch hotbar slots each tick with an idle plugin listener.
+module rig.slot_event_bench
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import protocol.play.{ServerboundClientTickEnd, ServerboundSetCarriedItem}
+import protocol.state.{State}
+import resources.identifier.{Identifier}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.time.{Instant}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin}
+import world.pos.{BlockPos}
+
+const IDLE_PLUGIN: str = #"
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "slotter", api: "1.20")
+pub struct Slotter { on_slot: OnSlot }
+
+@on("player_slot_change")
+pub fn on_slot(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    _ = (ctx, p)
+}
+"#
+
+fn calls_of(rig: Rig) -> u64 {
+    var calls: u64 = 0
+    if let d = rig.server.driver.value {
+        for p in d.host.plugins { calls += p.stats.value.total().calls }
+    }
+    return calls
+}
+
+fn run_case(vanilla_in: Vanilla, with_plugin: bool, players: usize, rounds: usize) {
+    var vanilla = vanilla_in.copy()
+    vanilla.world.settings.command_spam_threshold_seconds = 0
+    vanilla.world.settings.max_players = 1000
+    let dir = temp_dir()!
+    let net = Net.new()!
+    let world = join(dir.copy(), "world")
+    var host: PluginHost? = none
+    if with_plugin {
+        assert(build_plugin(dir.copy(), "slotter", IDLE_PLUGIN, "\"events\"", false, "1.20"), "building the plugin needs calx")
+        var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ["slotter"] }
+        settings.budgets.tick_ms = 5000
+        var made = PluginHost.start(settings, [])
+        for n in made.take_notices() {
+            if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+        }
+        assert(made.plugins.len() == 1)
+        made.bind_registries(vanilla.registries.copy())
+        host = some(made)
+    }
+    let files = PlayerFiles { folder: "{world}/players/data" }
+    var srv = open_server(vanilla, net, RsaKey.generate(1024), world.copy(), true)
+    make_dir_all(files.folder.copy())!
+    srv.set_spawn(Spawn { dimension: Identifier.parse("overworld")!, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files.copy()))
+    srv.open_saving(files, world.copy())
+    if let h = host.take() { srv.install_plugins(h) }
+    let port = srv.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    for i in 0..players {
+        assert(rig.join("Slot{i}") == i and not rig.clients[i].closed)
+        let x = f64.nearest(i % 16) * 2.0 + 0.5
+        let z = f64.nearest(i / 16) * 2.0 + 0.5
+        rig.console("tp Slot{i} {x} -60 {z}")
+        rig.tick()
+        rig.accept_pending(i)
+    }
+    rig.tick_n(10)
+    let loaded = calls_of(rig)
+    var taken = List<f64>()
+    for round in 0..rounds + 5 {
+        let s: i16 = if round % 2 == 0 { 1i16 } else { 0i16 }
+        for i in 0..players {
+            rig.clients[i].send(rig.net, packet(ServerboundClientTickEnd {}, State.Play))
+            rig.clients[i].send(rig.net, packet(ServerboundSetCarriedItem { slot: s }, State.Play))
+        }
+        let began = unsafe { Instant.now() }
+        rig.settle()
+        rig.tick_step()
+        let us = unsafe { Instant.now() }.secs_since(began) * 1000000.0
+        if round >= 5 { taken.push(us / f64.nearest(players)) }
+        rig.settle()
+    }
+    let calls = calls_of(rig) - loaded
+    if with_plugin { assert(calls == u64(players * (rounds + 5)), "expected {players * (rounds + 5)} calls, got {calls}") }
+    taken.sort_by(|a, b| a.total_cmp(b))
+    println("bench plugin={with_plugin} players={players} median_us_per_event={taken[taken.len() / 2]} calls={calls}")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    match remove_dir_all(dir) { ok => {}, err(_) => {} }
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    for n in [10usize, 50usize, 100usize, 200usize] {
+        run_case(v, true, n, 40)
+    }
+}

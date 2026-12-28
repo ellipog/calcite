@@ -5,7 +5,7 @@ description: プラグインの読み込み時にブロック、アイテム、�
 
 # レジストリ
 
-プラグインは読み込み中、ワールドが読み込まれる前に、ゲームのレジストリにエントリを追加します：ステート付きのブロック、アイテム、エンティティの種類などです。レジストリは追加のみです。カスタムエントリの数値 ID はそのレジストリのすべてのバニラのエントリの後に来るため、バニラの ID は動きません。また、セーブはエントリを名前空間付き ID で記録するため、プラグインの更新で番号が変わっても、ワールドはカスタムのブロックやアイテムを失いません。プラグインの読み込みが終わると、レジストリは固定されます。ただし、サーバー管理者が `plugin-reload-registry-policy=reconfigure` を設定していれば、[ライブリロード](reloading.md)でレシピ以外のエントリを追加できます。
+プラグインは読み込み中、ワールドが読み込まれる前に、ゲームのレジストリにエントリを追加します：ステート付きのブロック、アイテム、エンティティの種類などです。新しいエントリはレジストリの末尾に追加されます。カスタムエントリの数値 ID はそのレジストリのすべてのバニラのエントリの後に来るため、バニラの ID は動きません。また、セーブはエントリを名前空間付き ID で記録するため、プラグインの更新で番号が変わっても、ワールドはカスタムのブロックやアイテムを失いません。プラグインの読み込みが終わると、レジストリは固定されます。ただし、サーバー管理者が `plugin-reload-registry-policy=reconfigure` を設定していれば、[ライブリロード](reloading.md)で以下に示す一部のエントリを追加または更新できます。
 
 ## 例 {#example}
 
@@ -35,7 +35,7 @@ pub struct LampItem {
 | --- | --- |
 | `@block(id, template:)` | `template`（既定は `minecraft:stone`）と同じように動作するブロック。各フィールドがそのプロパティになります：`bool` の値は `false` と `true`、整数の値はその型に収まり、`i32` 内から始まるなら 2,147,483,647 を超えない `@range(min, max)` から、`String` の値は小文字、数字、`_` で書いた `@values("a", "b")` から取ります。各フィールドの既定値はリテラルで、それらがデフォルトのステートになります。1 つのブロックのステートは最大 65,536 個です。 |
 | `@item(id, base:)` | フィールドとその既定値を定義のキーとするアイテム：`max_stack`（`i32`）、`components`（コンパウンドの SNBT を書いた `String`。例：`#"{'minecraft:rarity': 'rare'}"#`）、`block`、`base`、`crafting_remainder`（`String`）、`creative`、`swings`、`breaks_blocks`（`bool`）、`use_duration`（`i32`）、`callbacks`（リテラルの `List<String>`）。`base` はフィールドの代わりに引数でも指定できます。ほかの名前や型のフィールド、または 1 から 99 の範囲外の `max_stack` や ID ではない `block` や `base` のようにサーバーが受け付けない値があると、ビルドに失敗します。 |
-| `@entity(id)` | 同じようにして作るエンティティの種類。キーは `template`、`display`（`String`）、`width`、`height`、`eye_height`（`f32`）、`category`（`String`）、`tracking_range`、`update_interval`（`i32`）、`fire_immune`、`summonable`、`sync_velocity`、`no_gravity`、`no_physics`、`saved`、`solo_rider`、`attached`、`pickable`、`ignore_rider_moves`（`bool`）、`pick_item`（`String`）、`held`（3 個の数値のリストの SNBT を書いた `String`）、`data`（スロットのコンパウンドのリストの SNBT を書いた `String`）、`callbacks`（`List<String>`）。`data` のスロットの `codec` と、その `default` が合っているかどうかは、サーバーがプラグインを読み込むときに確かめます。 |
+| `@entity(id)` | 同じようにして作るエンティティの種類。キーは `template`、`display`（`String`）、`width`、`height`、`eye_height`（`f32`）、`category`（`String`）、`tracking_range`、`update_interval`（`i32`）、`fire_immune`、`summonable`、`sync_velocity`、`no_gravity`、`no_physics`、`saved`、`solo_rider`、`attached`、`pickable`、`ignore_rider_moves`（`bool`）、`pick_item`（`String`）、`held`（3 個の数値のリストの SNBT を書いた `String`）、`mob`（コンパウンドの SNBT を書いた `String`）、`data`（スロットのコンパウンドのリストの SNBT を書いた `String`）、`callbacks`（`List<String>`）。`data` のスロットの `codec` と、その `default` が合っているかどうかは、サーバーがプラグインを読み込むときに確かめます。 |
 
 ブロックの `resistance` や一部のステートでのレッドストーン信号など、フィールドでは指定できないキーは、専用のパーツで `registry_register` と `block_states_register` を使って登録します。同じランプを、石と同じ爆発耐性にし、点灯時に強さ 15 のレッドストーン信号を出すようにしたものです：
 
@@ -95,7 +95,7 @@ grant = ["registries"]
 | `REGISTRY_ITEM` | `max_stack`（1 から 99、既定値 64）、`components`（スタックが別の指定をしない限りすべてのスタックが持つデータコンポーネント）、`block`（プラグインが使用を引き受けないときに設置するブロック。そのブロックの `template` の規則に従い、ハーフブロックは 2 段になり、階段は向きを変え、塀はつながり、ドアには上半分が付きます）、`base`（バニラのクライアントに代わりに見せるバニラのアイテム）、`creative`（クリエイティブのプレイヤーが作れるかどうか、既定値 true）、`use_duration`（1 回の使用が続くティック数、1 以上、既定値はコンポーネントのもの）、`crafting_remainder`（クラフト、醸造、燃料で 1 個ごとに残るアイテム）、`swings`（false なら、持っているプレイヤーの腕は動きません）、`breaks_blocks`（false なら、プレイヤーがメインハンドに持っていてもブロックを壊しません）、`callbacks`（`use_tick`、`finish`、`release`、`stacked_on`、`stacked_on_me`、`dispense` のリスト）。 |
 | `REGISTRY_DATA_COMPONENT_TYPE` | `codec`、`persistent`、`synced`、`predicate`（コマンドやパックのために付属するアイテム述語。`id` は `minecraft:data_component_predicate_type` での名前、`field` は渡された値と比べるコーデックのレコードのフィールド、`default` はこのコンポーネントのないスタックでのそのフィールドの値）。 |
 | `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`（置かれうるブロック）、`ticks`、`sync`（変更をチャンクのプレイヤーに送るかどうか）。 |
-| `REGISTRY_ENTITY_TYPE` | `template`, カスタムの種類を知らないクライアントに表示するバニラの種類; `width` と `height`（どちらも有限で 0 以上。バニラの `marker` のように 0×0 も可）、`eye_height`、`category`、`tracking_range`（チャンク単位）と `update_interval`（ティック単位）、`fire_immune`、`summonable`、`sync_velocity`（動きが変わるたびに送るかどうか、既定値 true）、`no_gravity`、`no_physics`（プラグインが動かすときブロックを通り抜けるかどうか）、`held`（`[x, y, z]`、乗っている相手がこのエンティティを支える位置を足元から測ったもの）、`saved`（乗っているものも含めてチャンクと一緒に保存するかどうか、既定値 true）、`solo_rider`（一人で乗っているプレイヤーが退出するとき、チャンクに残さずウマのように連れていくかどうか、既定値 true）、`attached`（絵画のようにブロックに掛かっているかどうか。ピストン、シュルカーなど、動かしたり押したりするものは、動かす代わりに `minecraft:generic_kill` で `hurt` を呼び出します。ブロックを壊さない爆発や、水中のものによる爆発は届きません。既定値 false）、`pickable`（矢などの飛び道具、釣り針、槍がボックスに当たり、ダメージを与えるときに `hurt` を呼び出すかどうか。既定値 false）、`ignore_rider_moves`（乗っているプレイヤーのクライアントが伝えてくるこのエンティティの位置を無視するかどうか。位置はプラグインが決め、動きは各クライアントが自分で計算する乗り物のためのものです。指定しないと、1 ブロックを超えてずれた位置はログに記録され、正しい位置が送り返されます。指定すると、サーバー側と違う位置は、放置によるキックの判定でプレイヤーが何かをしたとみなされるだけです。既定値 false）、`pick_item`（マウスの中ボタンでピックしたプレイヤーが受け取るアイテム）、`data`（独自の同期データスロット）。 |
+| `REGISTRY_ENTITY_TYPE` | `mob`、[モブにするキー](entities.md#mobs)； `template`, カスタムの種類を知らないクライアントに表示するバニラの種類; `width` と `height`（どちらも有限で 0 以上。バニラの `marker` のように 0×0 も可）、`eye_height`、`category`、`tracking_range`（チャンク単位）と `update_interval`（ティック単位）、`fire_immune`、`summonable`、`sync_velocity`（動きが変わるたびに送るかどうか、既定値 true）、`no_gravity`、`no_physics`（プラグインが動かすときブロックを通り抜けるかどうか）、`held`（`[x, y, z]`、乗っている相手がこのエンティティを支える位置を足元から測ったもの）、`saved`（乗っているものも含めてチャンクと一緒に保存するかどうか、既定値 true）、`solo_rider`（一人で乗っているプレイヤーが退出するとき、チャンクに残さずウマのように連れていくかどうか、既定値 true）、`attached`（絵画のようにブロックに掛かっているかどうか。ピストン、シュルカーなど、動かしたり押したりするものは、動かす代わりに `minecraft:generic_kill` で `hurt` を呼び出します。ブロックを壊さない爆発や、水中のものによる爆発は届きません。既定値 false）、`pickable`（矢などの飛び道具、釣り針、槍がボックスに当たり、ダメージを与えるときに `hurt` を呼び出すかどうか。既定値 false）、`ignore_rider_moves`（乗っているプレイヤーのクライアントが伝えてくるこのエンティティの位置を無視するかどうか。位置はプラグインが決め、動きは各クライアントが自分で計算する乗り物のためのものです。指定しないと、1 ブロックを超えてずれた位置はログに記録され、正しい位置が送り返されます。指定すると、サーバー側と違う位置は、放置によるキックの判定でプレイヤーが何かをしたとみなされるだけです。既定値 false）、`pick_item`（マウスの中ボタンでピックしたプレイヤーが受け取るアイテム）、`data`（独自の同期データスロット）。 |
 | `REGISTRY_FLUID` | `block`（液体ブロック。その `level` プロパティが量を表し、水源は 0、1 から 7 は順に少なく、8 は落下中です。このプロパティがなければ流れません）、`bucket`（バケツのアイテム。プレイヤーとディスペンサーが空にしたり満たしたりします）、`tick_rate`（1 段ごとのティック数、既定値 5）、`spread`（平地で流れる距離、1 から 8、既定値 4。バニラの規則には 4 から 6 の距離がないので、3 になります。水は 7）、`slope_distance`（下り口を探す距離、1 から 8、既定値 4）、`source_conversion`（2 つの水源が 3 つ目を作るかどうか、既定値 true）、`turns_lava`（隣の溶岩源と流れる溶岩がそれぞれ変わる 2 つのブロックステート。例：`minecraft:oak_log[axis=x]`）、`physics`（中にいるものの動き方。`none` は空気中と同じ（既定値）、`water` は水中のように泳ぎ、浮き、溺れます。`lava` は浅い溶岩のように遅くなりますが燃えず、アイテムは沈みます）、`fall_distance`（中で動くたびに残る落下距離の割合、0 から 1。既定値は `water` で 0、`lava` で 0.5、`none` で 1）。ほかの液体がこの液体の場所に流れ込むのは、水や溶岩と同じく、そのブロックがブロックタグ `minecraft:washed_away_by_fluids` に入っているときだけです。タグにはプラグインのデータパックが追加します。液体は、全プラグイン合わせて 29 種類まで登録できます。 |
 | `REGISTRY_MENU` | `slots`、`screen`。 |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`、`codec`。 |
@@ -105,7 +105,7 @@ grant = ["registries"]
 | `REGISTRY_MOB_EFFECT` | `category`（`beneficial`、`harmful`、`neutral` のいずれか）、`color`（`0xRRGGBB`）、`instant`。 |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`（クライアントの `map_decorations` アトラスにあるスプライト、既定値は自分の ID）、`show_on_item_frame`（額縁の中の地図にも描くかどうか、既定値 false）、`track_count`（256 個の装飾の上限に数えるかどうか。超えると地図は旗を受け付けません。既定値 false）。この種類の印は [`live_map_mark`](live-instance.md#marks-on-maps) で地図に付けます。この種類を持たないクライアントには送られません。 |
 
-エントリにないキーは既定値になり、ホストが知らないキーは保持されます。ブロックとエンティティの種類は `callbacks` も受け取ります。これはプラグインが代わりに処理するメソッドで、下で説明します。バイオーム、エンチャント、ダメージの種類など、ほかのすべてのレジストリは、定義を渡されたとおりに保持します。これはエントリのデータパックの内容で、ホストは確認しません。
+エントリにないキーは既定値になり、ホストが知らないキーは保持されます。ブロックとエンティティの種類は `callbacks` も受け取ります。これはプラグインが代わりに処理するメソッドで、下で説明します。バイオームとダメージの種類の定義はそのまま保持されます。[エンチャント](#enchantments)はデータパックと同じコーデックで検証されます。
 
 ### 回転するブロック {#blocks-that-turn}
 
@@ -124,6 +124,58 @@ grant = ["registries"]
 ```
 
 長さの違うリストや、ブロックのステートにない数値を含むリストは `bad_argument` で拒否されます。定義に `properties` があれば `registry_register` が、なければ `block_states_register` が拒否します。ステートを与えられないブロックは回転しません。
+
+## エンチャント {#enchantments}
+
+`registries` 権限で、読み込み時に `Enchantment` を登録するか、データパックのフィールドを NBT にして `registry_register(REGISTRY_ENCHANTMENT, ...)` に渡します。サーバーは `effects` のうち対応するバニラの効果を実行します。独自のステータス効果を付与するには、プラグインのハンドラーを使います。この例ではさらに `events` と `world_write` を使い、相手にダメージが入らなくても攻撃を試みるたびにレベルごとに経験値を 1 ポイント与えます。
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchantments.{Enchantment, level_on}
+import calcite.kit.{Event, Part}
+
+@plugin(id: "runes", api: "1.42")
+pub struct Runes {
+    start: Start
+    study: Study
+}
+
+pub struct Start {}
+
+impl Part for Start {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let edge = Enchantment {
+            id: "runes:edge",
+            title: "Edge",
+            supported: ["#minecraft:swords"],
+            slots: ["mainhand"],
+            max_level: 3,
+            exclusive: ["minecraft:sharpness"],
+        }
+        _ = try edge.register(ctx)
+    }
+}
+
+@on("player_attack_entity")
+pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let slot = try ctx.player_selected_slot(player)
+    let held = try ctx.inventory_get(try ctx.player_inventory(player), slot)
+    let level = try level_on(ctx, held, "runes:edge")
+    if level > 0 { try ctx.player_give_experience(player, level) }
+}
+```
+
+剣を持って `/enchant @s runes:edge 2` を試してください。`level_on` は有効なレベルを、`stored_in` は保存されたレベルを読み、`book` はエンチャントの本を作ります。`Levels.of` は `ItemEdit` に合うコンポーネントを選びます。`Levels.set` の 0 は削除、1～255 は通常の上限や競合を無視したレベル指定です。スタックを作る前に `Levels.put` を呼びます。
+
+バニラクライアントには設定時に項目が届きます。エンチャントテーブルに出すにはデータパックで ID を `#minecraft:in_enchanting_table` に追加します。再起動後も同じ ID を使ってください。パック内の ID と重複すると読み込みが止まります。再読み込み時にエンチャントを削除することもできません。
+
+エンチャントは、プラグインが後から登録するアイテム、ブロック、エンティティの種類、サウンド、ステータス効果を参照できます。サーバーはバニラクライアントに送るコピーから、そのクライアントが読み取れない効果を除きます。パックを読み込んでも参照先が見つからない場合、Calcite は警告を出し、該当部分をスキップします。API 1.56 以降で定義に誤りがあり `bad_argument` が返ったら、`last_error` を確認してください。1.0 を含む以前のバージョン向けのプラグインでは、引き続き 0 バイトのデータや任意のコンパウンドを渡せます。Calcite は読み取れるフィールドを残し、残りには既定値を使い、該当する定義ごとに 1 回警告します。
+
+起動時にプラグインやパックがない場合、既知のアイテムは有効なカスタムレベルをスタックのルートの `calcite:inactive_enchantments` に `custom_data` とは別に保持します。定義の復帰後に、保存済みアイテムを読み込むかプラグインの保管庫からスタックを戻すと、通常のコーデックがレベルを復元します。コンポーネントの明示的な削除が最優先です。それ以外では、同じ ID の保存済みレベルより現在のレベルが優先されます。
+
+API 1.56 以降では `ItemEdit` と `inventory_set` でスタックをコピーするときにこのフィールドを引き継げます。新しいスタックには含まれません。古い API のプラグインには、インベントリの読み取り時やイベントのアイテムフィールドでこの情報が表示されません。同じ呼び出しの中でスタックを読み、対応する編集結果を同じスロットに書き戻す場合、Calcite はレベルを保持できることがあります。別のスロットにコピーすると失われる場合があります。アイテムの種類を削除したり古いサーバーに戻したりする前にバックアップしてください。
 
 ## コールバック {#callbacks}
 
@@ -253,6 +305,10 @@ fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
 
 アイテムの `base` は空気以外のバニラのアイテムで、すべてのクライアントにはそのアイテムのスタックがベースのスタックとして送られます：ベースのコンポーネントの上にアイテム自身のコンポーネントを重ね、`custom_data` の `"calcite:item"` にアイテムの ID を入れたものです。そのためスタックはアイテムの名前、スタック数、その他のコンポーネントを持ち、見た目はベースのものになります。自身の `item_name` を持たないアイテムの名前は翻訳キー `item.<namespace>.<path>` で、リソースパックがこれを与えられます。与えられなければ、各単語の先頭を大文字にしたパスになります：`lamps:lamp` は `Lamp` です。レシピ、レシピ本、`repairable` のようにアイテムを並べるコンポーネントでは、アイテムを示すところでベースを示します。アイテムタグにはそのアイテムは含まれず、統計も送られません。
 
+**登録済みアイテムの編集。** `reconfigure` を有効にすると、登録したプラグインは `on_load` でアイテムを再宣言し、`swings` と `breaks_blocks` のフラグを変更できます。また、次の `minecraft` のデフォルトコンポーネント（`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`）を追加、変更、削除したり、`use_cooldown` の時間を変更したりできます。クールダウングループは固定です。ベース、スタックの上限、コールバック、プラグインデータなど、ほかのすべてのフィールドは元のままにします。
+
+既存のスタックには新しいデフォルト値が適用されます。ただし、スタック自体で上書きまたは削除したコンポーネントはそのままです。たとえば `item_model` を変えると、プレイヤーが手にしている杖のモデルも変わりますが、独自のモデルを持つ杖には影響しません。デフォルト値が無効な場合やワーカーの切り替えが失敗した場合は、以前の定義が引き続き使われます。
+
 サーバーは、プラグインが `modded_clients` 権限を持たない限り `base` のないアイテムを拒否します。そのアイテムを追加する Mod を持つクライアントしか表示できないからです。
 
 `components` で `enchantable` になっているアイテムには、`base` に付けられるエンチャントを付けられます。エンチャントテーブルと金床、`/enchant`、戦利品のどれでも同じです。`base: "minecraft:mace"` と `enchantable: {value: 15}` なら、`minecraft:density` は付けられますが `minecraft:sharpness` は付けられません。ベースに付けられるものをデータパックが変えると、アイテムでも同じように変わります。剣の見た目をしたメニューのボタンのように `enchantable` のないアイテムには、ベースを理由に付けられるものはありません。`supported_items` がアイテムやそのアイテムを含むタグを挙げているエンチャントは、ベースが何であっても付けられます。メイスのスマッシュ攻撃ができるのは `minecraft:mace` だけなので、それを強化する重撃は、メイスの見た目をしているだけのアイテムでは効果がありません。なぎ払い攻撃ができるのはアイテムタグ `minecraft:swords` に含まれるアイテムだけなので、範囲ダメージ増加もそうしたアイテムでしか効きません。
@@ -322,7 +378,9 @@ impl Part for Recipes {
 
 どの種類も `minecraft:` で始まります。クラフトの種類では、`"player_only": true` を指定するとプレイヤー専用のレシピになり、クラフターはそのレシピを使いません。誰がクラフトするかによってレシピを変えるには、[`"craft_item"`](events.md#blocks-items-and-inventories) で確認します。クラフトグリッド以外の材料はバニラのアイテムです。完成品には、すでに登録済みで `base` を持つ、プラグイン自身のアイテムも使えます。
 
-同じ名前のデータパックのレシピがあれば、そちらが優先されます。レシピの変更や追加にはサーバーの再起動が必要で、ライブリロードは拒否されます。
+同じ名前のデータパックのレシピがあれば、そちらが優先されます。既定では、プラグインのリロード時に同じレシピを宣言する必要があります。
+
+`plugin-reload-registry-policy=reconfigure` の場合は、`on_load` ですべてのレシピを宣言します。変更するレシピには同じ名前を使い、追加するレシピには新しい名前を付けます。削除するレシピは宣言から外します。リロードに成功すると、プラグインの順序は変わらず、レシピ本と開いているクラフト画面の出力プレビューが更新されます。サーバーがリロードを拒否した場合は、元のレシピが引き続き使われます。
 
 読み取れない定義、8192 バイトを超える定義、256 バイトを超える名前、別の名前空間の名前は `bad_argument`、使用済みの名前は `conflict`、プラグインのレシピが 256 個、または全プラグインの合計が 1024 個を超えると `budget_exceeded`、読み込み後は `wrong_phase` で失敗します。
 

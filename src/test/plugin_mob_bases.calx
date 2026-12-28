@@ -1,0 +1,411 @@
+/// Checks a plugin's mobs made on a sheep, a chicken, a wolf, a creeper, an enderman and an iron golem,
+/// and mobs with sounds of their own (CAL-3393, D2733), on a live server, natively and on Wasmtime.
+/// Each does what vanilla's does, tick for tick, on a server where some are the plugin's beside one
+/// where none is: they fight, flee, breed, explode, teleport, are shorn and lay eggs. Loaded from a save
+/// they are of their own type still. A sound of its own is sent for a hurt, a death, a step and what a
+/// mob says, by its name where the client has it from a resource pack, or not at all.
+module test.plugin_mob_bases
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundSound}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import registry.builtin.{builtin_entries, builtin_names}
+import server.i18n.{Locale}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, current_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+
+const ID: str = "zoo"
+const KINDS: [str; 6] = ["sheep", "chicken", "wolf", "creeper", "enderman", "iron_golem"]
+
+const ZOO: str = ##"
+import calcite.{AbiError, BlockPos, GlobalCtx, REGISTRY_ENTITY_TYPE, STATUS_BAD_ARGUMENT}
+import calcite.attrs.{command, entity, plugin}
+import calcite.kit.{Part, Text, to_bytes}
+import calcite.world_tools.{CAUSE_CREEPER, Guard, mask_of, set_guards}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "zoo", name: "Zoo", version: "1.0.0", api: "1.20")
+pub struct Zoo {
+    sheep: Sheep
+    chicken: Chicken
+    wolf: Wolf
+    creeper: Creeper
+    enderman: Enderman
+    golem: Golem
+    howler: Howler
+    mute: Mute
+    hound: Hound
+    fence: Fence
+    wrong: Wrong
+}
+
+@entity("zoo:sheep")
+pub struct Sheep {
+    pub mob: String = #"{base:'minecraft:sheep'}"#
+}
+
+@entity("zoo:chicken")
+pub struct Chicken {
+    pub mob: String = #"{base:'minecraft:chicken'}"#
+}
+
+@entity("zoo:wolf")
+pub struct Wolf {
+    pub mob: String = #"{base:'minecraft:wolf'}"#
+}
+
+@entity("zoo:creeper")
+pub struct Creeper {
+    pub mob: String = #"{base:'minecraft:creeper'}"#
+}
+
+@entity("zoo:enderman")
+pub struct Enderman {
+    pub mob: String = #"{base:'minecraft:enderman'}"#
+}
+
+@entity("zoo:iron_golem")
+pub struct Golem {
+    pub mob: String = #"{base:'minecraft:iron_golem'}"#
+}
+
+@entity("zoo:howler")
+pub struct Howler {
+    pub mob: String = #"{base:'minecraft:wolf',sounds:{ambient:'zoo:howl',ambient_interval:0,hurt:'minecraft:entity.cow.hurt',death:'zoo:last.howl',step:'zoo:paw'},goals:[{goal:'TemptGoal',priority:1}]}"#
+}
+
+@entity("zoo:mute")
+pub struct Mute {
+    pub mob: String = #"{base:'minecraft:cow',sounds:{ambient:'none',ambient_interval:0,hurt:'none',death:'none',step:'none'},goals:[{goal:'TemptGoal',priority:1}]}"#
+}
+
+@entity("zoo:hound")
+pub struct Hound {
+    pub mob: String = #"{base:'minecraft:wolf',attributes:{'minecraft:max_health':100.0d},goals:[{goal:'BreedGoal',priority:1},{goal:'FollowParentGoal',priority:2}]}"#
+}
+
+fn fenced(ctx: GlobalCtx) ! AbiError {
+    try set_guards(ctx, try ctx.world_by_name("minecraft:overworld"), [Guard { min: BlockPos { x: 0, y: -60, z: 0 }, max: BlockPos { x: 15, y: -60, z: 15 }, deny: mask_of([CAUSE_CREEPER]) }])
+}
+
+// Creepers break nothing on the ground from the next tick.
+@command("fence")
+pub fn fence(ctx: GlobalCtx) -> Text { return Text.plain(match fenced(ctx) { ok => String("fenced."), err(e) => "refused {e.code}." }) }
+
+pub struct Wrong {}
+
+impl Part for Wrong {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        for sounds in ["'none'", "\{bark:'none'\}", "\{hurt:'minecraft:entity.cow.hurtt'\}", "\{hurt:'Not an ID'\}", "\{hurt:1\}", "\{ambient_interval:-1\}", "\{ambient_interval:1.5d\}"] {
+            try refused(ctx, "\{mob:\{base:'minecraft:cow',sounds:{sounds}\}\}")
+        }
+        // A creeper's hits do nothing, and a golem doesn't breed.
+        try refused(ctx, String(#"{mob:{base:'minecraft:creeper',goals:[{goal:'MeleeAttackGoal',priority:1}]}}"#))
+        try refused(ctx, String(#"{mob:{base:'minecraft:iron_golem',goals:[{goal:'BreedGoal',priority:1}]}}"#))
+    }
+}
+
+fn refused(ctx: GlobalCtx, text: String) ! AbiError {
+    let ok(definition) = parse_snbt(text) else panic("{text} doesn't read")
+    match ctx.registry_register(REGISTRY_ENTITY_TYPE, String("wrong"), to_bytes(definition)) {
+        ok(_) => panic("took {text}"),
+        err(e) => if e.code != STATUS_BAD_ARGUMENT { fail e },
+    }
+}
+"##
+
+fn check(okay: bool, reason: String) {
+    if not okay { panic(reason) }
+}
+
+fn wasmtime() -> bool {
+    var notes = List<String>()
+    return match locate(none, true, join(current_dir()!, "cache"), mut notes) {
+        ok(_) => true,
+        err(_) => {
+            if variable("CI") != none { panic("missing Wasmtime") }
+            false
+        },
+    }
+}
+
+// A host for a copy of the plugin in `dir` of its own, `name`, as a native library binds to one host
+// in a process.
+fn host_for(dir: String, name: String, wasm: bool) -> PluginHost {
+    let plugins = join(dir.copy(), "plugins-{name}")
+    copy_dir_all(join(dir.copy(), "plugins"), plugins.copy())!
+    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"), universe: join(dir, "universe-{name}"), trusted: [String(ID)] }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.before_packs(settings)
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+// A server with the plugin in the world `world`, new or, `kept`, as it was.
+fn started(dir: String, name: String, wasm: bool, world: String, kept: bool = false) -> Rig {
+    let (vanilla, host) = load_vanilla_data_for(host_for(dir.copy(), name, wasm))
+    let net = Net.new()!
+    var server = open_server_on(vanilla, Link.live(net), join(dir, "world-{world}"), not kept)
+    server.seed_entities_from(7919)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule mob_griefing false", "time set noon", "weather clear", "difficulty normal", "forceload add 0 0"] { rig.console(String(c)) }
+    rig.tick_n(20)
+    return rig
+}
+
+fn mobs(rig: mut Rig) -> List<String> {
+    return rig.server.mob_snapshot_for_test(0)
+}
+
+fn count(rig: mut Rig, s: String) -> i32 {
+    let said = answer(mut rig, "execute if entity {s}")
+    let colon = said.find("Count: ") else return 0
+    return i32.parse(said[colon + 7..].trim().copy()) ?? panic("{s}: {said}")
+}
+
+fn both(a: mut Rig, b: mut Rig, command: str) {
+    a.console(String(command))
+    b.console(String(command))
+}
+
+// The same tick for tick on `a`, where some are the plugin's, as on `b`.
+fn alike(a: mut Rig, b: mut Rig, ticks: i32, scene: str) {
+    for t in 0..ticks {
+        a.tick()
+        b.tick()
+        let (ours, theirs) = (mobs(mut a), mobs(mut b))
+        for k in 0..ours.len().min(theirs.len()) { check(ours[k] == theirs[k], "{scene}, tick {t}: {ours[k]}, beside vanilla's {theirs[k]}") }
+        check(ours.len() == theirs.len(), "{scene}, tick {t}: {ours.len()} mobs, beside vanilla's {theirs.len()}")
+        let (own_items, their_items) = (a.server.entity_turns(0).len(), b.server.entity_turns(0).len())
+        check(own_items == their_items, "{scene}, tick {t}: {own_items} entities, beside vanilla's {their_items}")
+    }
+}
+
+// `kind` at `x`, `z`, the plugin's on `a` where `ours`.
+fn place(a: mut Rig, b: mut Rig, kind: str, x: i32, z: i32, ours: bool = true, more: str = "") {
+    a.console("summon {if ours { "zoo:" } else { "" }}{kind} {x}.5 -60 {z}.5 \{PersistenceRequired:1b{more}\}")
+    b.console("summon {kind} {x}.5 -60 {z}.5 \{PersistenceRequired:1b{more}\}")
+}
+
+fn cleared(a: mut Rig, b: mut Rig) {
+    for _ in 0..2 {
+        both(mut a, mut b, "kill @e[type=!player]")
+        a.tick_n(25)
+        b.tick_n(25)
+    }
+}
+
+fn beside_vanilla(dir: String, wasm: bool) {
+    var a = started(dir.copy(), String("ours"), wasm, String("ours"))
+    var b = started(dir.copy(), String("twin"), wasm, String("twin"))
+
+    // Wolves hunt sheep, endermen and golems fight, and a hurt wolf calls its pack.
+    for k in 0..4 {
+        let odd = k % 2 == 1
+        place(mut a, mut b, "wolf", k * 3 + 2, 2, odd)
+        place(mut a, mut b, "sheep", k * 3 + 2, 6, not odd)
+        place(mut a, mut b, "enderman", k * 3 + 2, 10, odd)
+    }
+    place(mut a, mut b, "iron_golem", 8, 13)
+    for (kind, x) in [("zombie", 13), ("skeleton", 3)] { place(mut a, mut b, kind, x, 14, false) }
+    both(mut a, mut b, "damage @e[type=zombie,limit=1] 0.5 minecraft:mob_attack by @e[type=skeleton,limit=1]")
+    both(mut a, mut b, "damage @e[x=2,y=-61,z=2,dx=1,dy=2,dz=1,limit=1] 1 minecraft:mob_attack by @e[type=zombie,limit=1]")
+    both(mut a, mut b, "damage @e[x=8,y=-61,z=10,dx=1,dy=2,dz=1,limit=1] 1 minecraft:mob_attack by @e[type=zombie,limit=1]")
+    alike(mut a, mut b, 300, "a fight")
+    check(count(mut a, String("@e[type=zoo:enderman]")) > 0 and count(mut b, String("@e[type=zoo:enderman]")) == 0, "the plugin's endermen")
+    cleared(mut a, mut b)
+
+    // Rain and an arrow have an enderman teleport; a charged creeper explodes, and one that's lit.
+    place(mut a, mut b, "enderman", 8, 8)
+    both(mut a, mut b, "weather rain")
+    alike(mut a, mut b, 60, "an enderman in the rain")
+    both(mut a, mut b, "weather clear")
+    cleared(mut a, mut b)
+    place(mut a, mut b, "creeper", 4, 4, true, ",powered:1b,ignited:1b")
+    place(mut a, mut b, "iron_golem", 9, 4)
+    place(mut a, mut b, "creeper", 13, 13)
+    place(mut a, mut b, "cat", 11, 13, false)
+    alike(mut a, mut b, 80, "creepers")
+    check(count(mut a, String("@e[type=zoo:creeper]")) == 1, "the lit creeper is still there")
+    cleared(mut a, mut b)
+
+    // A creeper that breaks a bees' nest lets the bees out.
+    both(mut a, mut b, "gamerule mob_griefing true")
+    both(mut a, mut b, "setblock 8 -60 8 bee_nest\{bees:[\{entity_data:\{id:\"minecraft:bee\"\},min_ticks_in_hive:600,ticks_in_hive:0\}]\}")
+    place(mut a, mut b, "creeper", 8, 9, true, ",ignited:1b")
+    alike(mut a, mut b, 50, "a creeper by a nest")
+    check(count(mut b, String("@e[type=bee]")) == 1, "no bee came out")
+    // A guard against creepers holds against the plugin's too.
+    cleared(mut a, mut b)
+    both(mut a, mut b, "setblock 8 -60 8 dirt")
+    for said in [answer(mut a, "fence"), answer(mut b, "fence")] { check(said.contains("fenced"), "no fence: {said}") }
+    alike(mut a, mut b, 2, "a fence")
+    place(mut a, mut b, "creeper", 8, 9, true, ",ignited:1b")
+    alike(mut a, mut b, 50, "a creeper by a fence")
+    let (ours, theirs) = (answer(mut a, "execute if block 8 -60 8 dirt"), answer(mut b, "execute if block 8 -60 8 dirt"))
+    check(ours.contains("passed") and theirs.contains("passed"), "a creeper broke what's guarded: {ours}, vanilla's: {theirs}")
+    check(count(mut a, String("@e[type=zoo:creeper]")) == 0, "the creeper by the fence is still there")
+    both(mut a, mut b, "gamerule mob_griefing false")
+    both(mut a, mut b, "fill 0 -61 0 15 -61 15 grass_block")
+    both(mut a, mut b, "fill 0 -62 0 15 -63 15 dirt")
+    cleared(mut a, mut b)
+
+    // Sheep and chickens breed their own type, a young one follows, a hen lays, and a sheep's shorn.
+    for x in [3, 5] { place(mut a, mut b, "sheep", x, 3, true, ",InLove:600") }
+    for x in [10, 12] { place(mut a, mut b, "chicken", x, 10, true, ",InLove:600") }
+    place(mut a, mut b, "chicken", 14, 2, true, ",EggLayTime:5")
+    both(mut a, mut b, "setblock 3 -60 12 dispenser[facing=east]\{Items:[\{Slot:0b,id:\"minecraft:shears\",count:1\}]\}")
+    place(mut a, mut b, "sheep", 4, 12, true, ",NoAI:1b")
+    both(mut a, mut b, "setblock 2 -60 12 redstone_block")
+    alike(mut a, mut b, 200, "a farm")
+    for (kind, now) in [("sheep", 4), ("chicken", 4)] {
+        let bred = count(mut a, "@e[type=zoo:{kind}]")
+        check(bred == now, "{bred} of zoo:{kind}, not {now}")
+    }
+    for item in ["egg", "white_wool"] {
+        let there = count(mut a, "@e[type=item,nbt=\{Item:\{id:\"minecraft:{item}\"\}\}]")
+        check(there > 0, "no {item}")
+    }
+    cleared(mut a, mut b)
+    stopped(mut b)
+
+    // A wolf's type's own health stays, wild, tame and born tame, and its young follow.
+    a.console("summon zoo:hound 2.5 -60 2.5 \{PersistenceRequired:1b,Tags:[\"wild\"]\}")
+    for z in [6, 8] { a.console("summon zoo:hound 2.5 -60 {z}.5 \{PersistenceRequired:1b,InLove:600,Owner:[I;1,2,3,4],Tags:[\"old\"]\}") }
+    a.tick_n(120)
+    check(count(mut a, String("@e[type=zoo:hound]")) == 4, "the hounds: {mobs(mut a)}")
+    for tag in ["tag=wild", "tag=old", "tag=!wild,tag=!old"] {
+        let health = answer(mut a, "data get entity @e[type=zoo:hound,{tag},limit=1] Health")
+        check(health.contains("100.0f"), "a hound, {tag}: {health}")
+    }
+    a.console("kill @e[type=zoo:hound,tag=!wild]")
+    a.console("summon zoo:hound 9.5 -60 2.5 \{PersistenceRequired:1b,Age:-24000,Tags:[\"pup\"]\}")
+    a.tick_n(100)
+    check(count(mut a, String("@e[tag=wild,x=2.5,y=-60,z=2.5,distance=..1]")) == 1 and count(mut a, String("@e[tag=pup,x=2.5,y=-60,z=2.5,distance=..5]")) == 1, "the pup: {mobs(mut a)}")
+    a.console("kill @e[type=zoo:hound,tag=pup]")
+    a.tick_n(25)
+
+    // From a save each is of its own type.
+    a.console("summon zoo:howler 14.5 -60 14.5 \{NoAI:1b,PersistenceRequired:1b\}")
+    for k in 0..KINDS.len() { a.console("summon zoo:{KINDS[k]} {k * 2 + 2}.5 -60 8.5 \{NoAI:1b,PersistenceRequired:1b\}") }
+    a.tick_n(3)
+    let before = mobs(mut a)
+    stopped(mut a)
+    var again = started(dir, String("again"), wasm, String("ours"), true)
+    check(mobs(mut again).len() == before.len(), "saved {before.join("\n")}\nloaded {mobs(mut again).join("\n")}")
+    for kind in KINDS { check(count(mut again, "@e[type=zoo:{kind}]") == 1, "zoo:{kind} from a save") }
+    let health = answer(mut again, "data get entity @e[type=zoo:hound,limit=1] Health")
+    check(health.contains("100.0f"), "a hound from a save: {health}")
+    let steve = again.join(String("Steve"))
+    again.clients[steve].play_bytes = some([])
+    again.console("tp Steve 12.5 -60 12.5")
+    again.tick_n(80)
+    let said = heard(mut again, steve)
+    check(said.any(|s| s == "zoo:howl"), "a howler from a save: {said}")
+    stopped(mut again)
+}
+
+// The names of the sounds `at` was sent since its bytes were last cleared.
+fn heard(rig: mut Rig, at: usize) -> List<String> {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let registry = builtin_names().position(|n| n == "sound_event")!
+    let sounds = builtin_entries(registry)
+    var out = List<String>()
+    if let sent = rig.clients[at].play_bytes {
+        for (packet_id, body) in sent {
+            if names[usize.wrap(packet_id)] != "sound" { continue }
+            var r = Reader.new(body.copy())
+            let ok(p) = ClientboundSound.read(mut r) else panic("a sound that doesn't read")
+            out.push(if p.sound.id > 0 { sounds[usize.wrap(p.sound.id - 1)].copy() } else { p.sound.name.copy() })
+        }
+    }
+    rig.clients[at].play_bytes = some([])
+    return out
+}
+
+fn sounds_of_their_own(dir: String, wasm: bool) {
+    var rig = started(dir, String("sounds"), wasm, String("sounds"))
+    let steve = rig.join(String("Steve"))
+    rig.console("gamemode creative Steve")
+    rig.console("tp Steve 12.5 -60 8.5")
+    rig.tick_n(3)
+    rig.accept_pending(steve)
+    for (kind, food) in [("howler", "beef"), ("mute", "wheat")] {
+        rig.console("item replace entity Steve weapon.mainhand with {food}")
+        rig.clients[steve].play_bytes = some([])
+        rig.console("summon zoo:{kind} 3.5 -60 8.5 \{PersistenceRequired:1b\}")
+        rig.tick_n(100)
+        check(count(mut rig, "@e[type=zoo:{kind},x=3.5,y=-60,z=8.5,distance=..3]") == 0, "a {kind} didn't walk")
+        rig.console("damage @e[type=zoo:{kind},limit=1] 1")
+        rig.tick_n(15)
+        rig.console("damage @e[type=zoo:{kind},limit=1] 1000")
+        rig.tick_n(3)
+        let said = heard(mut rig, steve).filter(|s| s.starts_with("zoo:") or s.starts_with("entity.wolf") or s.starts_with("entity.cow") or s.starts_with("block."))
+        if kind == "mute" {
+            check(said.is_empty(), "a mute one: {said}")
+            continue
+        }
+        for sound in ["zoo:howl", "entity.cow.hurt", "zoo:last.howl", "zoo:paw"] { check(said.any(|s| s == sound), "no {sound}: {said}") }
+        check(not said.any(|s| s.starts_with("entity.wolf") or s.starts_with("block.")), "a howler's sounds: {said}")
+    }
+    check(not rig.clients[steve].closed, "Steve left")
+    stopped(mut rig)
+}
+
+fn exercise(dir: String, runtime: String) {
+    let wasm = runtime == "wasm"
+    if wasm and not wasmtime() {
+        println("no Wasmtime, skipping it")
+        return
+    }
+    sounds_of_their_own(dir.copy(), wasm)
+    beside_vanilla(dir, wasm)
+    println("{runtime}: a plugin's mobs on six more bases, and their sounds")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_MOB_BASES_DIR") {
+        exercise(dir, variable("CALCITE_MOB_BASES_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_MOB_BASES_FIXTURES")
+    let publish = "CALCITE_BUILD_MOB_BASES_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            check(build_plugin(dir.copy(), ID, String(ZOO), "\"commands\", \"registries\", \"world_write\"", runtime == "wasm", "1.20"), "building the plugin needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+            remove_dir_all(dir)!
+            continue
+        }
+        // Native libraries stay mapped till the process that loaded them exits, which on Windows
+        // keeps their files.
+        let child = Command.new(current_exe()).arg("plugin_mob_bases").env("CALCITE_MOB_BASES_DIR", dir.copy()).env("CALCITE_MOB_BASES_RUNTIME", String(runtime)).output()!
+        check(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+        print(child.text())
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

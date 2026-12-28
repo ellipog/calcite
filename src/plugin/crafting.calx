@@ -532,13 +532,15 @@ fn potion_effect(value: Json) -> bool {
     return timed
 }
 
-/// Indexed by name as well as in declaration order. Reload can only re-declare
-/// the identical entries, so a live menu never switches out its recipe.
+/// Indexed by name as well as in declaration order. A replacement declares
+/// its whole list in a private registration before any menu sees the change.
 pub struct DeclaredRecipes {
     pub entries: List<(Identifier, List<u8>)> = List<(Identifier, List<u8>)>()
     by_name: Map<String, (u32, usize)> = Map<String, (u32, usize)>()
     counts: Map<u32, usize> = Map<u32, usize>()
     seen: Set<String> = Set<String>()
+    replacing: u32? = none
+    pending: List<(Identifier, List<u8>)> = List<(Identifier, List<u8>)>()
 }
 
 @test
@@ -557,6 +559,62 @@ fn custom_crafting_declarations_keep_validated_examples_and_matcher_ids() {
     let other = definition.replace("minecraft:diamond", "minecraft:emerald")
     assert(book.add(reader, 1, String("example"), String("custom"), other, true) == STATUS_WRONG_PHASE)
     assert(book.add(reader, 1, String("example"), String("custom"), definition, true) == STATUS_OK)
+}
+
+@test
+fn replacing_recipes_keeps_other_owners_and_load_order() {
+    let reader = RecipeReader.new()
+    let first = String(#"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:feather"],"result":"minecraft:diamond"}"#)
+    let changed = first.replace("minecraft:diamond", "minecraft:emerald")
+    var book = DeclaredRecipes()
+    for plugin in 0u32..3u32 {
+        assert(book.add(reader, plugin, "plugin{plugin}", "one", first, false) == STATUS_OK)
+    }
+    let original = book.entries.copy()
+    book.replace(1)
+    assert(book.add(reader, 1, "plugin0", "one", changed, true) == STATUS_CONFLICT)
+    assert(book.add(reader, 1, "plugin1", "invalid", "bad", true) == STATUS_BAD_ARGUMENT)
+    assert(book.add(reader, 1, "plugin1", "one", changed, true) == STATUS_OK)
+    assert(book.add(reader, 1, "plugin1", "plugin1:one", first, true) == STATUS_CONFLICT)
+    assert(book.add(reader, 1, "plugin1", "two", first, true) == STATUS_OK)
+    assert(book.entries == original and book.complete(1))
+    book.finish()
+    assert(book.entries.len() == 4 and book.entries[0] == original[0] and book.entries[3] == original[2])
+    assert(book.entries[1].1 != original[1].1 and book.entries[2].0.to_string() == "plugin1:two")
+    assert(not book.complete(1))
+    assert(book.add(reader, 1, "plugin1", "two", first, true) == STATUS_OK)
+    assert(book.add(reader, 1, "plugin1", "one", changed, true) == STATUS_OK)
+    assert(book.complete(1))
+    book.finish()
+    book.replace(1)
+    book.finish()
+    assert(not book.owns(1) and book.entries.len() == 2)
+    book.replace(1)
+    assert(book.add(reader, 1, "plugin1", "one", first, true) == STATUS_OK)
+    book.finish()
+    assert(book.entries == original)
+}
+
+@test
+fn replacing_recipes_counts_the_new_list_once() {
+    let reader = RecipeReader.new()
+    let definition = String(#"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:feather"],"result":"minecraft:diamond"}"#)
+    var book = DeclaredRecipes()
+    for plugin in 0u32..4u32 {
+        for i in 0..256 {
+            book.push(plugin, Identifier.parse("plugin{plugin}:old{i}")!, [])
+        }
+    }
+    book.replace(4)
+    assert(book.add(reader, 4, "plugin4", "new", definition, true) == STATUS_BUDGET_EXCEEDED)
+    book.finish()
+    book.replace(2)
+    for i in 0..256 {
+        assert(book.add(reader, 2, "plugin2", "new{i}", definition, true) == STATUS_OK)
+    }
+    assert(book.add(reader, 2, "plugin2", "extra", definition, true) == STATUS_BUDGET_EXCEEDED)
+    book.finish()
+    assert(book.entries.len() == 1024 and book.entries[512].0.to_string() == "plugin2:new0")
 }
 
 @test
@@ -584,11 +642,43 @@ impl DeclaredRecipes {
     }
 
     pub fn complete(self, plugin: u32) -> bool {
-        return self.seen.len() == (self.counts.get(plugin) ?? 0)
+        return self.replacing == some(plugin) or self.seen.len() == (self.counts.get(plugin) ?? 0)
+    }
+
+    pub fn replace(mut self, plugin: u32) {
+        self.replacing = some(plugin)
+    }
+
+    fn push(mut self, plugin: u32, id: own Identifier, data: own List<u8>) {
+        self.by_name.insert(id.to_string(), (plugin, self.entries.len()))
+        let total = self.counts.get(plugin) ?? 0
+        self.counts.insert(plugin, total + 1)
+        self.entries.push((id, data))
     }
 
     pub fn finish(mut self) {
         self.seen.clear()
+        let owner = self.replacing.take() else return
+        if self.pending.is_empty() and not self.owns(owner) { return }
+        // Plugin indices follow load order. Keep the same precedence even if
+        // a plugin with no previous recipes starts declaring them.
+        var next = DeclaredRecipes()
+        var inserted = false
+        for (id, data) in self.entries {
+            let (other, _) = self.by_name.get(id.to_string())!
+            if not inserted and other >= owner {
+                for (key, value) in self.pending { next.push(owner, key.copy(), value.copy()) }
+                inserted = true
+            }
+            if other != owner { next.push(other, id.copy(), data.copy()) }
+        }
+        if not inserted {
+            for (key, value) in self.pending { next.push(owner, key.copy(), value.copy()) }
+        }
+        self.pending.clear()
+        self.entries = next.entries
+        self.by_name = next.by_name
+        self.counts = next.counts
     }
 
     pub fn add(mut self, reader: RecipeReader, plugin: u32, namespace: String, name: String, definition: String, checking: bool) -> i32 {
@@ -597,6 +687,18 @@ impl DeclaredRecipes {
         let ok(id) = Identifier.parse(full) else return STATUS_BAD_ARGUMENT
         if id.namespace != namespace or reserved_namespace(id.namespace.copy()) or id.path.is_empty() { return STATUS_BAD_ARGUMENT }
         let key = id.to_string()
+        if self.replacing == some(plugin) {
+            if self.seen.contains(key) { return STATUS_CONFLICT }
+            if let (owner, _) = self.by_name.get(key) {
+                if owner != plugin { return STATUS_CONFLICT }
+            }
+            let others = self.entries.len() - (self.counts.get(plugin) ?? 0)
+            if self.pending.len() >= 256 or others + self.pending.len() >= 1024 { return STATUS_BUDGET_EXCEEDED }
+            let data = reader.read(definition) else return STATUS_BAD_ARGUMENT
+            self.seen.insert(key)
+            self.pending.push((id, data))
+            return STATUS_OK
+        }
         if checking {
             let (owner, i) = self.by_name.get(key) else return STATUS_WRONG_PHASE
             if owner != plugin or self.seen.contains(key) { return STATUS_CONFLICT }
@@ -609,9 +711,7 @@ impl DeclaredRecipes {
         let total = self.counts.get(plugin) ?? 0
         if total >= 256 or self.entries.len() >= 1024 { return STATUS_BUDGET_EXCEEDED }
         let data = reader.read(definition) else return STATUS_BAD_ARGUMENT
-        self.by_name.insert(key, (plugin, self.entries.len()))
-        self.counts.insert(plugin, total + 1)
-        self.entries.push((id, data))
+        self.push(plugin, id, data)
         return STATUS_OK
     }
 }

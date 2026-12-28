@@ -32,7 +32,7 @@ import server.functions.{FunctionFiles}
 import server.properties.{ServerProperties}
 import server.log.{Entry}
 import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE}
-import plugin.registries.{PluginRegistries}
+import plugin.registries.{Def as PluginDef, PluginRegistries}
 import storage.chunk.{ChunkFormat}
 import storage.region.{Compression}
 import storage.symlinks.{AllowList}
@@ -50,7 +50,7 @@ import world.flat.{FlatBlocks, FlatWorld, MIN_Y, SECTIONS}
 import world.damage.{DamageRules, DamageTypes, damage_tag_names}
 import world.goals.{Temptations, tempt_tags}
 import world.modes.{Difficulty, GameType}
-import world.natural.{MobSettings, Mobs, Natural, Spawner, StructureSpawns, creature_chances, int_provider_of, spawners_of, structure_spawns_counted}
+import world.natural.{MobSettings, Mobs, Natural, OwnSpawn, Spawner, StructureSpawns, creature_chances, int_provider_of, spawners_of, structure_spawns_counted}
 import world.precipitation.{Precipitation}
 import world.random_sequences.{RandomSequences}
 import world.random_ticks.{BlockRandom, RandomTicks}
@@ -67,6 +67,7 @@ import world.variants.{MobFacts, Selector, SoundSet, SoundVariant, Sounds, Varia
 import world.spawners.{SpawnRules, Spawners, TraderData}
 import world.spawn.{spawn_in}
 import world.pos.{BlockPos}
+import world.plugin_types.{PluginTypes}
 import world.collision.{CollisionStates}
 import world.stopwatches.{Stopwatches}
 import world.weather.{Weather, WeatherLevels}
@@ -474,6 +475,8 @@ pub struct WorldState {
     /// fresh where it saved none (CAL-170).
     pub game_rules: GameRuleMap = GameRuleMap()
     pub stopwatches: Stopwatches = Stopwatches()
+    /// The entity types plugins have had in the world (D2726).
+    pub plugin_types: PluginTypes = PluginTypes()
     pub raids: List<Raids> = List<Raids>()
     pub guards: List<List<(String, GuardSet)>> = []
     /// The seeds of the raids it makes, from the first level's random's seed (CAL-167).
@@ -595,6 +598,8 @@ pub struct World {
     /// `Stopwatches` (CAL-170).
     pub game_rules: GameRuleMap = GameRuleMap()
     pub stopwatches: Stopwatches = Stopwatches()
+    /// The entity types plugins have had in the world, `plugin_entities.dat`'s (D2726).
+    pub plugin_types: PluginTypes = PluginTypes()
     /// The seeds of the raids it makes, as the rig's agent seeds vanilla's (CAL-167).
     pub raid_seeds: RaidSeeds = RaidSeeds()
     /// Whether players' moves are checked, the game rule `player_movement_check`, and whether a
@@ -874,8 +879,38 @@ impl World {
         return true
     }
 
+    // Where plugins' mob types spawn by themselves, in the order of the types' numbers, with the
+    // biomes and tags of `regs` (CAL-3394).
+    fn own_spawns(self, regs: Registries) -> List<OwnSpawn> {
+        var out = List<OwnSpawn>()
+        let r = self.custom_entities else return out
+        let at = regs.find(String("worldgen/biome")) else return out
+        for e in r.value.custom(REGISTRY_ENTITY_TYPE) {
+            let PluginDef.Entity(def) = e.def else continue
+            let m = def.mob else continue
+            for s in m.spawns {
+                var biomes = List<bool>()
+                for i in 0..regs.synced[at].full.len() {
+                    let name = regs.synced[at].network_name(i) ?? String()
+                    biomes.push(s.biomes.contains(name))
+                }
+                for named in s.biomes {
+                    if not named.starts_with("#") { continue }
+                    let ok(tag) = Identifier.parse(named[1..].copy()) else continue
+                    for id in regs.synced[at].tag_ids(tag) {
+                        if usize.wrap(id) < biomes.len() { biomes[usize.wrap(id)] = true }
+                    }
+                }
+                let count = if s.min == s.max { IntProvider.Constant(s.min) } else { IntProvider.Uniform { min: s.min, max: s.max } }
+                out.push(OwnSpawn { kind: i32.wrap(e.id), base: m.base, category: m.category, count: count, weight: s.weight, biomes: biomes })
+            }
+        }
+        return out
+    }
+
     pub fn extend_mob_settings(mut self) {
         if let source = self.natural_source.copy() {
+            let by_plugins = if let regs = self.registries { self.own_spawns(regs.value) } else { List<OwnSpawn>() }
             let shared_biomes = source.biomes.copy()
             for d in self.mobs.len()..self.dims.len() {
                 let type_id = self.dims[d].type_id
@@ -900,6 +935,7 @@ impl World {
                 self.mob_serials += settings.serials
                 var mobs = Mobs { by_biome: by_biome, fixed: List<MobSettings>(), entity_types: source.entity_types.copy(), attributes: shared_biomes.copy(), reduced_water: source.reduced_water.copy(), surface_slimes: source.surface_slimes.copy(), frequent_drowned: source.frequent_drowned.copy(), polar_alternate: source.polar_alternate.copy(), tropical_anywhere: source.tropical_anywhere.copy(), cold_variants_underground: source.cold_variants_underground.copy(), structures: source.structures.copy(), fortress: source.fortress.copy(), creature_base: settings.creature_base, creature_chance: settings.creature_chance.copy() }
                 mobs.settle_costs()
+                mobs.add_own(by_plugins, mut self.mob_serials)
                 self.mobs.push(mobs)
             }
         }
@@ -920,12 +956,20 @@ impl World {
         self.mob_types.clear()
     }
 
+    /// Takes in the entity types plugins register now, for the world to know them by when their
+    /// plugin isn't here (D2726).
+    pub fn learn_plugin_types(mut self) {
+        let r = self.custom_entities.copy() else return
+        self.plugin_types.learn(r.value.custom(REGISTRY_ENTITY_TYPE).map(|e| e.name.copy()))
+    }
+
     pub fn install_registry_tables(mut self, tables: RegistryGenTables, source: own NaturalSource?) {
         self.release_natural_idle()
         self.registries = some(tables.registries.copy())
         self.natural_source = source
         self.custom_blocks = some(tables.custom.copy())
         self.custom_entities = if tables.custom.value.custom_count(REGISTRY_ENTITY_TYPE) > 0 { some(tables.custom.copy()) } else { none }
+        self.learn_plugin_types()
         for d in mut self.dims {
             if let gen = d.gen.take() {
                 d.gen = some(gen.registry_tables(tables))
@@ -958,7 +1002,9 @@ impl World {
         // whose water ambients are fewer, whose slimes spawn on the surface, whose drowned are
         // more frequent, whose polar bears spawn on ice and whose tropical fish at any height,
         // and the structures cats spawn in. What spawns in each biome is its attributes', which
-        // don't reload.
+        // don't reload, and what plugins' types name it for, by a tag too.
+        let by_plugins = self.own_spawns(registries)
+        for d in 0..self.mobs.len() { self.mobs[d].renew_own(by_plugins, mut self.mob_serials) }
         match natural_source(registries, n.facts.table) {
             ok(some(fresh)) => {
                 for d in 0..self.mobs.len() {
@@ -2174,7 +2220,8 @@ pub fn entity_tag_names(registries: Registries, tag: str) -> List<String> {
     var names = List<String>()
     let at = registries.find_builtin(String("entity_type")) else return names
     for id in registries.builtin[at].tag_values(String(tag)) {
-        names.push(registries.builtin[at].entries[usize.wrap(id)].to_string())
+        // A plugin's type is past the registry's own.
+        if let name = registries.builtin[at].name_of(usize.wrap(id)) { names.push(name) }
     }
     return names
 }
