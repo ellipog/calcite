@@ -62,7 +62,7 @@ import world.loot.{Asks, LootEntity, LootParams}
 import world.lodestone.{with_component}
 import world.modes.{Difficulty}
 import world.dragon.{CHARGING_PLAYER, HOLDING_PATTERN, STRAFE_PLAYER}
-import world.goals.{DoorGoal, Flock, Goal}
+import world.goals.{DoorGoal, Flock, Goal, TURTLE_LAY_EGG}
 import world.mob.{COD, held_owner, with_component as mob_with_component, without_component, MobOrder, WANDERING_TRADER, AXOLOTL, Hatch, HOGLIN, TURTLE, PANDA, DOLPHIN, BREEZE, FROG, CREAKING, PARROT, brain_targeted, BABY_START_AGE, GHAST, POLAR_BEAR, ZOMBIFIED_PIGLIN, PIGLIN, COPPER_GOLEM, ZOGLIN, PIGLIN_BRUTE, CAMEL, CAMEL_HUSK, CAT, FOX, CHICKEN, COW, CREEPER, DONKEY, DROWNED, ENDER_DRAGON, HAPPY_GHAST, HUSK, RAVAGER, STRIDER, WARDEN, SHULKER, ZOMBIE_NAUTILUS, ENDERMAN, HORSE, MONSTER_OWN, Making, Mob, MobLight, OWN, Occasion, PIG, SHEEP, SKELETON, SLIME, SPIDER, SpawnGroup, Unmade, VINDICATOR, WITCH, VILLAGER, ZOMBIE, ZOMBIE_HORSE, ZOMBIE_VILLAGER, type_name, brain_read, BLAZE, MAGMA_CUBE, ALLAY, BAT, BEE, PHANTOM, VEX, PILLAGER, OwnSlot, WOLF, ARMADILLO, GOAT, INTERACT_PASS, INTERACT_SERVER, INTERACT_SUCCESS, IRON_GOLEM, SULFUR_CUBE, TADPOLE, SQUID, SNIFFER, goat_horn_of, OMINOUS_LAYERS, is_ominous_banner, ominous_banner, kept_stack_item, raiders_tagged}
 import world.leash.{Held, Leash}
 import world.be_components.{no_lock}
@@ -143,8 +143,8 @@ fn registry(index: usize, name: str) -> Registry {
     return r
 }
 
-// The block facts, their only tag `causes_suffocation`, of stone, glass and farmland, which the
-// wall test reads (D425).
+// The block facts, their tags `causes_suffocation` of stone, glass and farmland, which the
+// wall test reads (D425), and `sand` of sand, which a turtle looks for.
 fn facts() -> Facts {
     var blocks = registry(5, "block")
     var held = List<i32>()
@@ -152,6 +152,7 @@ fn facts() -> Facts {
         held.push(blocks.id(full(String(name))) ?? panic("no {name}"))
     }
     blocks.tags.push(RegistryTag { name: full(String("causes_suffocation")), values: held })
+    blocks.tags.push(RegistryTag { name: full(String("minecraft:sand")), values: [blocks.id(full(String("sand"))) ?? panic("no sand")] })
     return match Facts.new(blocks, with_fluid_tags(registry(2, "fluid")), BlockStates.new([1], [1], 1)) {
         ok(f) => f,
         err(e) => panic("the block facts: {e}"),
@@ -956,6 +957,82 @@ fn laying(s: Setup) {
     let left = store.mob(7).egg_time
     check(left >= 6000 - (200 - due) and left < 12000, "a chicken's egg time wasn't drawn again")
     println("laying: it falls slowly and lays when its time's up")
+}
+
+// A silent turtle lays its egg without the laying sound or a draw from the level's random,
+// `TurtleLayEggGoal.tick` (CAL-201): a loud one hears the sound at its drawn pitch; both place the
+// egg above the sand and settle their flags.
+fn turtle_laying(s: Setup) {
+    let sand_state = f_state(s.f, "minecraft:sand")
+    let w = World { stone: sand_state }
+    let players: List<Follower> = [Follower { id: 1, x: 10.5, y: 1.0, z: 0.5, eyes: 1.62f32, spectator: false, dead: false }]
+    var fresh = TapedRandom.new(9)
+    let first_float = fresh.next_float()
+    var sound_counts = List<i32>()
+    var pitches = List<f32>()
+    for silent in [false, true] {
+        var store = Entities.new()
+        store.level_random = some(TapedRandom.new(9))
+        var t = animal(s, TURTLE, "turtle", 7, 155)
+        t.living.snap_to(0.5, 1.0, 0.5, 0.0f32, 0.0f32)
+        t.turtle.home = (0, 0, 0)
+        t.turtle.lay_counter = 201
+        t.living.data.set(OWN, Value.Bool(true))
+        t.living.data.set(OWN + 1, Value.Bool(true))
+        if silent {
+            t.living.data.set(SILENT, Value.Bool(true))
+        }
+        var lay_goal: usize? = none
+        let entries = t.live_goals().debug_entries()
+        for i in 0..entries.len() {
+            let (_, _, held) = entries[i].copy()
+            if let g = held {
+                if let Goal.Turtle(tg) = g {
+                    if tg.kind == TURTLE_LAY_EGG {
+                        lay_goal = some(i)
+                    }
+                }
+            }
+        }
+        let at = lay_goal ?? panic("a turtle with no laying goal")
+        let (_, _, held) = entries[at].copy()
+        let g = held ?? panic("the laying goal is empty")
+        t.set_goal_for_test(at, g, true)
+        store.add_mob(t)
+        store.begin_tick()
+        var sounds = List<EntitySound>()
+        while store.tick_next(u64.MAX, s.f, s.m, s.t, s.lf, Sizes {}, w, -64, false, players, mut sounds) {}
+        store.end_tick()
+        var laid = false
+        for shown in store.take_shown() {
+            if let Shown.Placed((x, y, z, _)) = shown {
+                if x == 0 and y == 1 and z == 0 {
+                    laid = true
+                }
+            }
+        }
+        check(laid, "a turtle didn't place its egg above the sand")
+        let after = store.mob(7)
+        check(not after.living.data.flag(OWN) and not after.living.data.flag(OWN + 1) and after.in_love == 599 and after.turtle.lay_counter == 0, "a turtle's laying didn't settle")
+        var count = 0
+        for e in sounds {
+            if e.sound == "entity.turtle.lay_egg" {
+                count += 1
+                pitches.push(e.pitch)
+            }
+        }
+        sound_counts.push(count)
+        var lr = store.level_random ?? panic("a turtle's level has no random")
+        let next = lr.next_float()
+        if silent {
+            check(next == first_float, "a silent turtle drew from the level's random")
+        } else {
+            check(next != first_float, "a loud turtle didn't draw from the level's random")
+        }
+    }
+    check(sound_counts == [1, 0], "a silent turtle's laying sound wasn't skipped")
+    check(pitches.len() == 1 and pitches[0] == 0.9f32 + first_float * 0.2f32, "a turtle's laying pitch isn't vanilla's")
+    println("turtle laying: a silent turtle lays its egg without a sound or a level draw")
 }
 
 // Each mob's wings over air, `isFlapping` (CAL-505): a bee's off the ground every 2nd tick, an
@@ -4872,6 +4949,7 @@ pub fn main() {
     farm_saving(s)
     variant_context(s)
     laying(s)
+    turtle_laying(s)
     wings(s)
     vex_hit_stops_goals(s)
     wrapped_vex_waits(s)
