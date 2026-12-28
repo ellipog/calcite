@@ -105,7 +105,7 @@ grant = ["registries"]
 | `REGISTRY_MOB_EFFECT` | `category`（`beneficial`、`harmful`、`neutral` のいずれか）、`color`（`0xRRGGBB`）、`instant`。 |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`（クライアントの `map_decorations` アトラスにあるスプライト、既定値は自分の ID）、`show_on_item_frame`（額縁の中の地図にも描くかどうか、既定値 false）、`track_count`（256 個の装飾の上限に数えるかどうか。超えると地図は旗を受け付けません。既定値 false）。この種類の印は [`live_map_mark`](live-instance.md#marks-on-maps) で地図に付けます。この種類を持たないクライアントには送られません。 |
 
-エントリにないキーは既定値になり、ホストが知らないキーは保持されます。ブロックとエンティティの種類は `callbacks` も受け取ります。これはプラグインが代わりに処理するメソッドで、下で説明します。バイオーム、エンチャント、ダメージの種類など、ほかのすべてのレジストリは、定義を渡されたとおりに保持します。これはエントリのデータパックの内容で、ホストは確認しません。
+エントリにないキーは既定値になり、ホストが知らないキーは保持されます。ブロックとエンティティの種類は `callbacks` も受け取ります。これはプラグインが代わりに処理するメソッドで、下で説明します。バイオームとダメージの種類の定義はそのまま保持されます。[エンチャント](#enchantments)はデータパックと同じコーデックで検証されます。
 
 ### 回転するブロック {#blocks-that-turn}
 
@@ -124,6 +124,58 @@ grant = ["registries"]
 ```
 
 長さの違うリストや、ブロックのステートにない数値を含むリストは `bad_argument` で拒否されます。定義に `properties` があれば `registry_register` が、なければ `block_states_register` が拒否します。ステートを与えられないブロックは回転しません。
+
+## エンチャント {#enchantments}
+
+`registries` 権限で、読み込み時に `Enchantment` を登録するか、データパックのフィールドを NBT にして `registry_register(REGISTRY_ENCHANTMENT, ...)` に渡します。サーバーは `effects` のうち対応するバニラの効果を実行します。独自のステータス効果を付与するには、プラグインのハンドラーを使います。この例ではさらに `events` と `world_write` を使い、相手にダメージが入らなくても攻撃を試みるたびにレベルごとに経験値を 1 ポイント与えます。
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchantments.{Enchantment, level_on}
+import calcite.kit.{Event, Part}
+
+@plugin(id: "runes", api: "1.42")
+pub struct Runes {
+    start: Start
+    study: Study
+}
+
+pub struct Start {}
+
+impl Part for Start {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let edge = Enchantment {
+            id: "runes:edge",
+            title: "Edge",
+            supported: ["#minecraft:swords"],
+            slots: ["mainhand"],
+            max_level: 3,
+            exclusive: ["minecraft:sharpness"],
+        }
+        _ = try edge.register(ctx)
+    }
+}
+
+@on("player_attack_entity")
+pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let slot = try ctx.player_selected_slot(player)
+    let held = try ctx.inventory_get(try ctx.player_inventory(player), slot)
+    let level = try level_on(ctx, held, "runes:edge")
+    if level > 0 { try ctx.player_give_experience(player, level) }
+}
+```
+
+剣を持って `/enchant @s runes:edge 2` を試してください。`level_on` は有効なレベルを、`stored_in` は保存されたレベルを読み、`book` はエンチャントの本を作ります。`Levels.of` は `ItemEdit` に合うコンポーネントを選びます。`Levels.set` の 0 は削除、1～255 は通常の上限や競合を無視したレベル指定です。スタックを作る前に `Levels.put` を呼びます。
+
+バニラクライアントには設定時に項目が届きます。エンチャントテーブルに出すにはデータパックで ID を `#minecraft:in_enchanting_table` に追加します。再起動後も同じ ID を使ってください。パック内の ID と重複すると読み込みが止まります。再読み込み時にエンチャントを削除することもできません。
+
+エンチャントは、プラグインが後から登録するアイテム、ブロック、エンティティの種類、サウンド、ステータス効果を参照できます。サーバーはバニラクライアントに送るコピーから、そのクライアントが読み取れない効果を除きます。パックを読み込んでも参照先が見つからない場合、Calcite は警告を出し、該当部分をスキップします。API 1.56 以降で定義に誤りがあり `bad_argument` が返ったら、`last_error` を確認してください。1.0 を含む以前のバージョン向けのプラグインでは、引き続き 0 バイトのデータや任意のコンパウンドを渡せます。Calcite は読み取れるフィールドを残し、残りには既定値を使い、該当する定義ごとに 1 回警告します。
+
+起動時にプラグインやパックがない場合、既知のアイテムは有効なカスタムレベルをスタックのルートの `calcite:inactive_enchantments` に `custom_data` とは別に保持します。定義の復帰後に、保存済みアイテムを読み込むかプラグインの保管庫からスタックを戻すと、通常のコーデックがレベルを復元します。コンポーネントの明示的な削除が最優先です。それ以外では、同じ ID の保存済みレベルより現在のレベルが優先されます。
+
+API 1.56 以降では `ItemEdit` と `inventory_set` でスタックをコピーするときにこのフィールドを引き継げます。新しいスタックには含まれません。古い API のプラグインには、インベントリの読み取り時やイベントのアイテムフィールドでこの情報が表示されません。同じ呼び出しの中でスタックを読み、対応する編集結果を同じスロットに書き戻す場合、Calcite はレベルを保持できることがあります。別のスロットにコピーすると失われる場合があります。アイテムの種類を削除したり古いサーバーに戻したりする前にバックアップしてください。
 
 ## コールバック {#callbacks}
 

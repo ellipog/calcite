@@ -105,7 +105,7 @@ Estas chamadas só funcionam na instância global enquanto o plugin carrega. `re
 | `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` ou `neutral`; `color`, `0xRRGGBB`; `instant`. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`, o sprite dele no atlas `map_decorations` do cliente (padrão: o próprio ID); `show_on_item_frame`, se ele é desenhado em um mapa numa moldura (padrão false); `track_count`, se ele conta para as 256 decorações acima das quais um mapa não aceita mais estandartes (padrão false). As marcas dele são colocadas nos mapas com [`live_map_mark`](live-instance.md#marks-on-maps). Um cliente sem ele não as recebe. |
 
-As chaves que uma entrada não tem ficam com o padrão, e as chaves que o host não conhece são mantidas. Blocos e tipos de entidade também aceitam `callbacks`, os métodos que o plugin trata por eles, abaixo. Todos os outros registros, como biomas, encantamentos e tipos de dano, mantêm a definição como foi dada, que é o conteúdo de data pack da entrada; o host não a verifica.
+As chaves que uma entrada não tem ficam com o padrão, e as chaves que o host não conhece são mantidas. Blocos e tipos de entidade também aceitam `callbacks`, os métodos que o plugin trata por eles, abaixo. Biomas e tipos de dano mantêm a definição recebida. O host verifica os [encantamentos](#enchantments) com o mesmo codec de um data pack.
 
 ### Blocos que giram {#blocks-that-turn}
 
@@ -124,6 +124,58 @@ Cada uma é um array de inteiros com um número para cada estado do bloco, na or
 ```
 
 Uma lista de outro tamanho, ou com um número que não é um dos estados do bloco, é recusada com `bad_argument`: por `registry_register` onde a definição tem as `properties`, e senão por `block_states_register`. Um bloco que nunca recebe estados não gira.
+
+## Encantamentos {#enchantments}
+
+Com `registries`, registre um `Enchantment` no carregamento ou passe os campos do data pack em NBT para `registry_register(REGISTRY_ENCHANTMENT, ...)`. O servidor executa os efeitos vanilla compatíveis de `effects`. Use um manipulador do plugin para aplicar um efeito de status personalizado. Neste exemplo, o plugin também usa `events` e `world_write` para conceder um ponto de experiência por nível em cada tentativa de ataque, mesmo que o alvo não sofra dano.
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchantments.{Enchantment, level_on}
+import calcite.kit.{Event, Part}
+
+@plugin(id: "runes", api: "1.42")
+pub struct Runes {
+    start: Start
+    study: Study
+}
+
+pub struct Start {}
+
+impl Part for Start {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let edge = Enchantment {
+            id: "runes:edge",
+            title: "Edge",
+            supported: ["#minecraft:swords"],
+            slots: ["mainhand"],
+            max_level: 3,
+            exclusive: ["minecraft:sharpness"],
+        }
+        _ = try edge.register(ctx)
+    }
+}
+
+@on("player_attack_entity")
+pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let slot = try ctx.player_selected_slot(player)
+    let held = try ctx.inventory_get(try ctx.player_inventory(player), slot)
+    let level = try level_on(ctx, held, "runes:edge")
+    if level > 0 { try ctx.player_give_experience(player, level) }
+}
+```
+
+Teste `/enchant @s runes:edge 2` com uma espada na mão. `level_on` lê os níveis ativos, `stored_in` lê os armazenados e `book` cria um livro encantado. `Levels.of` escolhe o componente de um `ItemEdit`. Em `Levels.set`, 0 remove o encantamento e de 1 a 255 define o nível sem verificar os limites normais nem os conflitos. Use `Levels.put` antes de montar a pilha.
+
+O cliente vanilla recebe a entrada na configuração. Inclua o ID em `#minecraft:in_enchanting_table` num data pack para oferecer o encantamento na mesa. Mantenha o mesmo ID ao reiniciar. Um ID duplicado em um pacote impede o carregamento, e uma recarga não pode remover um encantamento.
+
+Um encantamento pode mencionar itens, blocos, tipos de entidade, sons e efeitos de status que um plugin ainda vai registrar. O servidor omite da cópia enviada ao cliente vanilla os efeitos que ele não consegue ler. Se uma referência continuar sem destino após o carregamento dos pacotes, o Calcite emite um aviso e ignora a parte afetada. A partir da API 1.56, consulte `last_error` após `bad_argument` para identificar erros na definição. Plugins anteriores, inclusive os da versão 1.0, ainda podem enviar zero bytes ou qualquer composto NBT. O Calcite mantém os campos legíveis, usa valores padrão para os demais e emite um aviso por definição afetada.
+
+Se faltar o plugin ou o pacote na inicialização, um item conhecido mantém os níveis personalizados válidos em `calcite:inactive_enchantments`, na raiz da pilha, separado de `custom_data`. Quando a definição volta, o codec normal restaura os níveis ao ler o item salvo ou ao receber a pilha de volta do cofre de um plugin. A remoção explícita do componente tem prioridade. Caso contrário, o nível atual prevalece sobre o nível salvo com o mesmo ID.
+
+A partir da API 1.56, `ItemEdit` e `inventory_set` podem preservar o campo ao copiar uma pilha. Uma pilha nova não inclui esse campo. Para versões anteriores da API, o Calcite oculta o campo nas leituras do inventário e nos campos de item dos eventos. Ele pode manter os níveis se o plugin ler a pilha e gravar uma edição compatível no mesmo espaço durante a mesma chamada. Copiar para outro espaço pode perder os níveis. Faça um backup antes de remover tipos de item ou voltar a um servidor mais antigo.
 
 ## Callbacks {#callbacks}
 

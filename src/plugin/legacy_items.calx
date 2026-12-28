@@ -1,0 +1,175 @@
+/// The SDK's original ItemEdit rejects unknown keys on a stack. Hide inactive
+/// levels in older plugins' views, keeping the server's copy for edits in place.
+module plugin.legacy_items
+
+import nbt.tag.{Tag}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK_COMMITTED, EVENT_BREW, EVENT_BREW_START, EVENT_CRAFT_ITEM, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_ITEM_WEAR, PLUGIN_EVENT_BASE, event_field}
+import plugin.text.{component_tag}
+import registry.pending_enchantments.{INACTIVE}
+
+// Walk typed stacks only. In particular never interpret a map in custom_data,
+// an entity's NBT, or a field in a plugin-defined event as one of our items.
+pub fn older_stack(stack: mut Tag) -> bool {
+    let Tag.Compound(root) = mut stack else return false
+    var changed = root.remove(INACTIVE) != none
+    if not root.contains("components") { return changed }
+    let Tag.Compound(parts) = mut root["components"] else return changed
+    for key in ["minecraft:use_remainder", "minecraft:charged_projectiles", "minecraft:bundle_contents", "minecraft:container"] {
+        if not parts.contains(key) { continue }
+        if older_contents(key, mut parts[key]) { changed = true }
+    }
+    return changed
+}
+
+fn older_contents(key: str, value: mut Tag) -> bool {
+    if key == "minecraft:use_remainder" { return older_stack(mut value) }
+    let Tag.List(entries) = mut value else return false
+    var changed = false
+    for i in 0..entries.len() {
+        if key == "minecraft:container" {
+            if let Tag.Compound(slot) = mut entries[i] {
+                if slot.contains("item") and older_stack(mut slot["item"]) { changed = true }
+            }
+        } else if older_stack(mut entries[i]) { changed = true }
+    }
+    return changed
+}
+
+fn count(fields: JavaHashMap<String, Tag>) -> i32 {
+    if let Tag.Int(n) = fields.find("count") { return n }
+    return 1
+}
+
+// The same slot within the same call. Don't apply a hidden enchantment to a
+// different item, extra items or a replacement for that enchantment map.
+pub fn keep_levels(before: Tag, after: mut Tag) {
+    let Tag.Compound(old) = before else return
+    let Tag.Compound(now) = mut after else return
+    let Tag.Str(id) = old.find("id") else return
+    {
+        let Tag.Str(next) = now.find("id") else return
+        if id != next or count(now) > count(old) { return }
+    }
+    if not now.contains(INACTIVE) {
+        if let Tag.Compound(groups) = old.find(INACTIVE) {
+            var kept = JavaHashMap<String, Tag>()
+            for (key, value) in groups {
+                if let Tag.Compound(patch) = now.find("components") {
+                    if patch.contains("!{key}") { continue }
+                    if let proposed = patch.find(key) {
+                        let Tag.Compound(was) = old.find("components") else continue
+                        let prior = was.find(key) else continue
+                        if not proposed.java_equals(prior) { continue }
+                    }
+                }
+                kept.insert(key.copy(), value.copy())
+            }
+            if not kept.is_empty() { now.insert(String(INACTIVE), Tag.Compound(kept)) }
+        }
+    }
+    let Tag.Compound(from) = old.find("components") else return
+    if not now.contains("components") { return }
+    let Tag.Compound(to) = mut now["components"] else return
+    for key in ["minecraft:use_remainder", "minecraft:charged_projectiles", "minecraft:bundle_contents", "minecraft:container"] {
+        let previous = from.find(key) else continue
+        if not to.contains(key) { continue }
+        // Only restore a nested collection whose visible value is unchanged.
+        // The guest may have rearranged or replaced its contents.
+        var view = previous.copy()
+        if older_contents(key, mut view) and view.java_equals(to[key]) { to.insert(String(key), previous.copy()) }
+    }
+}
+
+// Only the named columns of these records contain stacks. Other fields can
+// hold arbitrary data supplied by a player or a plugin.
+fn older_rows(value: mut Tag, key: str) -> bool {
+    let Tag.List(rows) = mut value else return false
+    var changed = false
+    for i in 0..rows.len() {
+        if let Tag.Compound(row) = mut rows[i] {
+            if row.contains(key) and older_stack(mut row[key]) { changed = true }
+        }
+    }
+    return changed
+}
+
+// The schema identifies single stacks and lists. The sparse grids and
+// equipment maps have NBT fields keyed by slot.
+fn items_in(event: u32, name: String, value: mut Tag) -> bool {
+    let field = event_field(event, name) else return false
+    if field.ty == "item" { return older_stack(mut value) }
+    var changed = false
+    if field.ty == "list:item" {
+        if let Tag.List(rows) = mut value {
+            for i in 0..rows.len() {
+                if older_stack(mut rows[i]) { changed = true }
+            }
+        }
+    } else if event == EVENT_PLAYER_ITEM_WEAR and name == "changes" {
+        return older_rows(mut value, "item")
+    } else if name == "record" and (event == EVENT_ITEM_PICKUP_COMMITTED or event == EVENT_BLOCK_BREAK_COMMITTED) {
+        if let Tag.Compound(record) = mut value {
+            if event == EVENT_ITEM_PICKUP_COMMITTED {
+                if record.contains("stack") and older_stack(mut record["stack"]) { changed = true }
+                if record.contains("slots") {
+                    if older_rows(mut record["slots"], "before") { changed = true }
+                    if older_rows(mut record["slots"], "after") { changed = true }
+                }
+            } else if record.contains("spills") { changed = older_rows(mut record["spills"], "stack") }
+        }
+    } else if ((event == EVENT_CRAFT_ITEM or event == EVENT_PLAYER_CRAFTED) and name == "grid") or
+        (event == EVENT_PLAYER_EQUIPMENT_CHANGED and (name == "before" or name == "after")) or
+        ((event == EVENT_BREW or event == EVENT_BREW_START) and (name == "bottles" or name == "results")) {
+        if let Tag.Compound(slots) = mut value {
+            var keys = List<String>()
+            for (key, _) in slots { keys.push(key.copy()) }
+            for key in keys {
+                if older_stack(mut slots[key]) { changed = true }
+            }
+        }
+    }
+    return changed
+}
+
+pub fn older_event(event: u32, input: List<u8>, spill: Shared<Tag>?) -> List<u8>? {
+    if event >= PLUGIN_EVENT_BASE or input.len() < INACTIVE.len() { return none }
+    // The root key is written in ASCII. Most events, including almost all
+    // item events, need no second read of the frame.
+    var at = 2usize
+    while at + INACTIVE.len() <= input.len() {
+        if input[at - 2] == 0 and usize(input[at - 1]) == INACTIVE.len() {
+            var i = 0usize
+            while i < INACTIVE.len() and input[at + i] == INACTIVE.byte_at(i) { i += 1 }
+            if i == INACTIVE.len() { break }
+        }
+        at += 1
+    }
+    if at + INACTIVE.len() > input.len() { return none }
+    var tag = if let large = spill { large.value.copy() } else {
+        let ok(parsed) = component_tag(input) else return none
+        parsed
+    }
+    {
+        let Tag.Compound(fields) = mut tag else return none
+        var changed = false
+        var keys = List<String>()
+        for (key, _) in fields { keys.push(key.copy()) }
+        for key in keys {
+            if items_in(event, key, mut fields[key]) { changed = true }
+        }
+        if not changed { return none }
+    }
+    var bytes = List<u8>()
+    if let err(_) = tag.write_any(mut bytes) { return none }
+    return some(bytes)
+}
+
+pub fn keep_in_field(before: Tag, after: mut Tag) {
+    if let Tag.List(old) = before {
+        let Tag.List(rows) = mut after else return
+        if old.len() != rows.len() { return }
+        for i in 0..rows.len() { keep_levels(old[i], mut rows[i]) }
+    } else {
+        keep_levels(before, mut after)
+    }
+}
