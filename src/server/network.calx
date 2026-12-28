@@ -12046,6 +12046,8 @@ pub struct Network {
     fn_run_plans: OpenHashMap<u64, usize> = OpenHashMap<u64, usize>()
     /// Count of `/scoreboard players` commands entering the no-feedback fake-player fast path.
     pub scoreboard_fast_hits: u64 = 0
+    /// Count of sources evaluated via the batched `execute_predicate_step` fast path.
+    pub exec_pred_fast_hits: u64 = 0
     source_lists: List<List<Source>> = List<List<Source>>()
     sums: List<(bool, i32)> = List<(bool, i32)>()
     // The world's functions, read at the first tick, and their IDs and tags, by their places in
@@ -139667,6 +139669,11 @@ impl Network {
             }
             self.quota -= 1
             let forked = modifiers & FORKED != 0
+            if let ExecuteStep.Test(expected, Condition.Predicate(p)) = plan_ref.value.steps[i] {
+                let kept = self.execute_predicate_step(original, sources, expected, p, forked) else return
+                sources = kept
+                continue
+            }
             var next = List<Source>()
             for s in sources {
                 match self.execute_step(s, plan_ref.value.steps[i]) {
@@ -140625,14 +140632,181 @@ impl Network {
         return self.loot_entity_asked(who, reads.asks, false)
     }
 
+    // Evaluates `ExecuteStep.Test(expected, Condition.Predicate(p))` across `sources`, reusing
+    // per-dimension `WorldAsks`, `LentWorld` scores, storages, clocks, and `players_looted` across
+    // consecutive sources in the same dimension.
+    fn execute_predicate_step(mut self, original: Source, sources: List<Source>, expected: bool, p: Tag, forked: bool) -> List<Source>? {
+        var next = List<Source>()
+        if sources.is_empty() {
+            return some(next)
+        }
+        var cur_d: usize? = none
+        var cur_loot: Shared<Loot>? = none
+        var cur_env: Shared<Env>? = none
+        var cur_reads: WorldAsks? = none
+        var params = LootParams()
+        var players = List<(i32, LootEntity)>()
+        var missing = List<String>()
+        for s in sources {
+            let d = s.dim
+            if cur_d != some(d) {
+                cur_d = none
+                let shared = self.levels[d].world_loot() else {
+                    let f = Failure.alone(Component.literal(cmd_cant_test_predicates_no_loot(self.active_cmd_locale)))
+                    if not forked {
+                        self.trace_error(f)
+                        self.command_failed(s, f)
+                        return none
+                    }
+                    continue
+                }
+                let env = self.levels[d].shared_env() else {
+                    let f = Failure.alone(Component.literal(cmd_cant_test_predicates_no_blocks(self.active_cmd_locale)))
+                    if not forked {
+                        self.trace_error(f)
+                        self.command_failed(s, f)
+                        return none
+                    }
+                    continue
+                }
+                let reads = Network.world_asks(shared.value, p)
+                params = LootParams()
+                if not reads.asks.data {
+                    if reads.asks.scores {
+                        params.scores_given = true
+                        params.world = some(self.lent_world())
+                    }
+                    for written in reads.stores {
+                        let id = match Identifier.parse(written.copy()) {
+                            ok(i) => i,
+                            err(_) => continue,
+                        }
+                        self.ready_storage(id.namespace.copy())
+                        params.storages.push((written.copy(), self.world.storage.get(id)))
+                    }
+                    params.clocks = self.clock_totals(d)
+                    players = if reads.asks.related { self.players_looted(d, reads.asks) } else { List<(i32, LootEntity)>() }
+                } else {
+                    players.clear()
+                }
+                cur_reads = some(reads)
+                cur_loot = some(shared)
+                cur_env = some(env)
+                cur_d = some(d)
+            }
+            let reads = cur_reads else continue
+            self.exec_pred_fast_hits += 1
+            params.origin = some((s.x, s.y, s.z))
+            if let picked = source_picked(s) {
+                if reads.asks.data {
+                    params.this = self.loot_entity_asked(picked, reads.asks)
+                } else {
+                    params.this = self.loot_entity_asked_with(picked, reads.asks, d, players)
+                }
+                params.this_entity = true
+            } else {
+                params.this = none
+                params.this_entity = false
+            }
+            // When `asks.data` is true, `live_data_asked` may invoke a plugin save callback that
+            // mutates scores, storages, clocks, or entities, so refresh world state after reading
+            // the entity (matching `command_params` order).
+            if reads.asks.data {
+                if reads.asks.scores {
+                    params.scores_given = true
+                    params.world = some(self.lent_world())
+                }
+                params.storages.clear()
+                for written in reads.stores {
+                    let id = match Identifier.parse(written.copy()) {
+                        ok(i) => i,
+                        err(_) => continue,
+                    }
+                    self.ready_storage(id.namespace.copy())
+                    params.storages.push((written.copy(), self.world.storage.get(id)))
+                }
+                params.clocks = self.clock_totals(d)
+            }
+            if not reads.attributes.is_empty() {
+                params.attributes.clear()
+                for name in reads.attributes {
+                    if let v = self.attribute_where(d, name, s.x, s.y, s.z) {
+                        params.attributes.push(v)
+                    }
+                }
+            }
+            if not reads.texts.is_empty() {
+                params.resolved_texts.clear()
+                for (target, text) in reads.texts {
+                    let e = looted_entity(params, target.copy()) else continue
+                    let resolved = self.resolve_for_looted(d, e, text.copy())
+                    params.resolved_texts.push((target.copy(), text.copy(), resolved))
+                }
+            }
+            missing.clear()
+            let shared = cur_loot.copy()!
+            let env = cur_env.copy()!
+            let Env { facts: f, .. } = env.value
+            var random = self.levels[d].lend_level_random()
+            let holds = condition_holds(shared.value, f, self.levels[d], mut random, p, params, mut missing)
+            self.levels[d].give_back_level_random(random)
+            if not missing.is_empty() {
+                for m in missing {
+                    self.levels[d].unimplemented(m)
+                }
+            }
+            let add: usize = if holds == expected { 1 } else { 0 }
+            if i64.wrap(next.len() + add) >= i64(self.fork_limit) {
+                let limit = Failure.alone(Component.translatable_args(String("command.forkLimit"), [Argument.Number(Tag.Int(self.fork_limit))]))
+                self.trace_error(limit)
+                if not forked {
+                    self.command_failed(original, limit)
+                }
+                return none
+            }
+            if add == 1 {
+                next.push(s)
+            }
+        }
+        return some(next)
+    }
+
     // The loot parameters a command gives, `COMMAND`'s (D570): where the source is, `ORIGIN`, and
     // its entity, where it has one, `THIS_ENTITY`, a player or another (CAL-494); with what `t`,
     // the condition or modifier, asks of them and of the world.
     fn command_params(mut self, s: Source, t: Tag) -> LootParams {
         var params = LootParams { origin: some((s.x, s.y, s.z)) }
-        self.source_as_this(s, mut params, t)
-        if let shared = self.levels[s.dim].world_loot() {
-            self.give_context(s.dim, shared.value, t, mut params)
+        let shared = self.levels[s.dim].world_loot() else {
+            self.source_as_this(s, mut params, t)
+            return params
+        }
+        let reads = Network.world_asks(shared.value, t)
+        if let picked = source_picked(s) {
+            params.this = self.loot_entity_asked(picked, reads.asks)
+            params.this_entity = true
+        }
+        if reads.asks.scores {
+            params.scores_given = true
+            params.world = some(self.lent_world())
+        }
+        for written in reads.stores {
+            let id = match Identifier.parse(written.copy()) {
+                ok(i) => i,
+                err(_) => continue,
+            }
+            self.ready_storage(id.namespace.copy())
+            params.storages.push((written.copy(), self.world.storage.get(id)))
+        }
+        for name in reads.attributes {
+            if let v = self.attribute_where(s.dim, name, s.x, s.y, s.z) {
+                params.attributes.push(v)
+            }
+        }
+        params.clocks = self.clock_totals(s.dim)
+        for (target, text) in reads.texts {
+            let e = looted_entity(params, target.copy()) else continue
+            let resolved = self.resolve_for_looted(s.dim, e, text.copy())
+            params.resolved_texts.push((target.copy(), text.copy(), resolved))
         }
         return params
     }
@@ -145390,6 +145564,13 @@ impl Network {
                 let d = con.player.dim
                 let id = con.player.entity_id
                 let rides = con.player.vehicle
+                if asks.looking {
+                    if let e = me {
+                        var out = e
+                        out.looking_at = some(self.looked_at(con))
+                        me = some(out)
+                    }
+                }
                 self.put_conn(slot, con)
                 if let e = me {
                     me = some(self.player_asked(slot, e, asks))
@@ -145418,6 +145599,30 @@ impl Network {
                 let e = es.list.loot_entity_asked(id, asks, 2, players)
                 self.put_entities(d, es)
                 return some(if teams { self.with_teams(e) } else { e })
+            },
+        }
+    }
+
+    // Like `loot_entity_asked`, reusing a pre-built `players_looted` snapshot for `Picked.Entity`
+    // in `cached_dim` (falling back to `loot_entity_asked` if the entity is in another dimension).
+    fn loot_entity_asked_with(mut self, who: Picked, asks: Asks, cached_dim: usize, players: List<(i32, LootEntity)>) -> LootEntity? {
+        match who {
+            Picked.Player(_) => return self.loot_entity_asked(who, asks),
+            Picked.Entity(d, id) => {
+                if d != cached_dim {
+                    return self.loot_entity_asked(who, asks)
+                }
+                if d >= self.entities.len() or self.entities[d] == none {
+                    return none
+                }
+                if asks.data { self.live_data_asked(d, id) }
+                if not asks.slots.is_empty() {
+                    self.ready_inventory_of(d, id)
+                }
+                let es = self.take_entities(d)
+                let e = es.list.loot_entity_asked(id, asks, 2, players)
+                self.put_entities(d, es)
+                return some(self.with_teams(e))
             },
         }
     }

@@ -1,0 +1,124 @@
+/// Focused coverage for batched `/execute if predicate` and single-pass `command_params`.
+module test.exec_pred_fast
+
+import pack.repository.{Setup as PackSetup}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, stopped}
+import world.modes.{Difficulty, GameType}
+
+const MCMETA: str = #"{"pack":{"description":"exec-pred-fast","min_format":129,"max_format":129}}"#
+
+const PRED_PROPS: str = #"{"type":"minecraft:entity_properties","entity":"this","predicate":{"minecraft:entity_type":"minecraft:cow","flags":{"is_on_fire":false}}}"#
+const PRED_SCORE: str = #"{"type":"minecraft:entity_scores","entity":"this","scores":{"s":{"min":5}}}"#
+const PRED_PLAYER: str = #"{"type":"minecraft:entity_properties","entity":"this","predicate":{"minecraft:entity_type":"minecraft:player"}}"#
+const PRED_LOOKING: str = #"{"type":"minecraft:entity_properties","entity":"this","predicate":{"minecraft:type_specific/player":{"looking_at":{"minecraft:entity_type":"minecraft:armor_stand"}}}}"#
+const PRED_CHANCE: str = #"{"type":"minecraft:random_chance","chance":1.0}"#
+
+fn check_score(rig: mut Rig, holder: str, want: i32) {
+    let reply = answer(mut rig, "execute if score {holder} res matches {want}")
+    assert(reply.contains("Test passed"), "expected {holder} res == {want}: {reply}")
+}
+
+pub fn main() {
+    let base = load_vanilla_data()
+    let dir = temp_dir()!
+    let packs = join(dir.copy(), "packs")
+    let pred_dir = join(packs.copy(), "ep/data/ep/predicate")
+    let fn_dir = join(packs.copy(), "ep/data/ep/function")
+    make_dir_all(pred_dir.copy())!
+    make_dir_all(fn_dir.copy())!
+    write_text(join(packs.copy(), "ep/pack.mcmeta"), MCMETA)!
+    write_text(join(pred_dir.copy(), "props.json"), PRED_PROPS)!
+    write_text(join(pred_dir.copy(), "scored.json"), PRED_SCORE)!
+    write_text(join(pred_dir.copy(), "is_player.json"), PRED_PLAYER)!
+    write_text(join(pred_dir.copy(), "looks_cow.json"), PRED_LOOKING)!
+    write_text(join(pred_dir.copy(), "always.json"), PRED_CHANCE)!
+
+    var body = String()
+    for line in [
+        "scoreboard players set #props_if res 0\n",
+        "execute as @e[tag=t] if predicate ep:props run scoreboard players add #props_if res 1\n",
+        "scoreboard players set #props_unless res 0\n",
+        "execute as @e[tag=t] unless predicate ep:props run scoreboard players add #props_unless res 1\n",
+        "scoreboard players set #score_if res 0\n",
+        "execute as @e[tag=t] if predicate ep:scored run scoreboard players add #score_if res 1\n",
+        "scoreboard players set #player_if res 0\n",
+        "execute as @a if predicate ep:is_player run scoreboard players add #player_if res 1\n",
+        "scoreboard players set #chance_if res 0\n",
+        "execute if predicate ep:always run scoreboard players add #chance_if res 1\n",
+        // Same-tick score mutation inside a single function (no tick in between).
+        "scoreboard players set @e[tag=lo] s 10\n",
+        "scoreboard players set #score_same_tick res 0\n",
+        "execute as @e[tag=t] if predicate ep:scored run scoreboard players add #score_same_tick res 1\n",
+        // Cross-dimension `execute in` while entities remain in Overworld.
+        "scoreboard players set #nether_props res 0\n",
+        "execute as @e[tag=t] in minecraft:the_nether if predicate ep:props run scoreboard players add #nether_props res 1\n",
+    ] {
+        body.push_str(line)
+    }
+    write_text(join(fn_dir.copy(), "check.mcfunction"), body)!
+
+    var v = base.copy()
+    v.world.packs_setup = some(PackSetup { datapacks: packs, make: false, safe: false, init: true, features: VANILLA_FEATURES, config: DataPacks { enabled: [String("vanilla")], disabled: [] } })
+    v.world.allow = some(AllowList.nothing())
+    let (made, _) = one_player(v, RsaKey.generate(1024), String("exec-pred-fast"), String("P0"), true)
+    var rig = made
+    var data = LevelData.new_world(String("ep"), GameType.Creative, Difficulty.Normal, false, DataPacks { enabled: [String("vanilla")], disabled: [] }, VANILLA_FEATURES)
+    data.time = i64(rig.game_time())
+    rig.server.set_level(some(data), String("ep"), String("calcite"))
+    rig.server.find_packs_at_start()
+    rig.console(String("reload"))
+    rig.tick()
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("scoreboard objectives add res dummy"))
+    rig.console(String("scoreboard objectives add s dummy"))
+    // 4 cows (3 with s >= 5, 1 with s = 2) + 2 pigs (not cows, 1 with s = 7).
+    rig.console(String("summon minecraft:cow 1 -60 1 \{NoAI:1b,Tags:[\"t\",\"hi\"]\}"))
+    rig.console(String("summon minecraft:cow 2 -60 1 \{NoAI:1b,Tags:[\"t\",\"hi\"]\}"))
+    rig.console(String("summon minecraft:cow 3 -60 1 \{NoAI:1b,Tags:[\"t\",\"hi\"]\}"))
+    rig.console(String("summon minecraft:cow 4 -60 1 \{NoAI:1b,Tags:[\"t\",\"lo\"]\}"))
+    rig.console(String("summon minecraft:pig 5 -60 1 \{NoAI:1b,Tags:[\"t\",\"hi\"]\}"))
+    rig.console(String("summon minecraft:pig 6 -60 1 \{NoAI:1b,Tags:[\"t\",\"lo\"]\}"))
+    rig.tick()
+    rig.console(String("scoreboard players set @e[tag=hi] s 7"))
+    rig.console(String("scoreboard players set @e[tag=lo] s 2"))
+    rig.tick()
+
+    // Verify batched execute_predicate_step ran for all 6+6+6+1+1+6+6 = 32 evaluations.
+    let hits_before = rig.server.exec_pred_fast_hits
+    let run_reply = answer(mut rig, "function ep:check")
+    assert(run_reply.contains("Running function"), "function failed: {run_reply}")
+    let hits_delta = rig.server.exec_pred_fast_hits - hits_before
+    assert(hits_delta == 32, "expected 32 batched predicate evaluations, got {hits_delta}")
+
+    check_score(mut rig, "#props_if", 4)
+    check_score(mut rig, "#props_unless", 2)
+    check_score(mut rig, "#score_if", 4)
+    check_score(mut rig, "#score_same_tick", 6)
+    check_score(mut rig, "#nether_props", 4)
+    check_score(mut rig, "#player_if", 1)
+    check_score(mut rig, "#chance_if", 1)
+
+    // Player `looking_at` predicate (both as a step and as a terminal test).
+    // P0 spawns at (0.5, -60, 0.5) facing +z; summon a 1.975-tall armor stand at (0.5, -60, 2.5)
+    // so P0's horizontal eye ray (y = -58.38) intersects it directly.
+    rig.console(String("summon minecraft:armor_stand 0.5 -60 2.5 \{NoGravity:1b\}"))
+    rig.tick()
+    rig.console(String("scoreboard players set #look_step res 0"))
+    rig.console(String("execute as @a if predicate ep:looks_cow run scoreboard players add #look_step res 1"))
+    check_score(mut rig, "#look_step", 1)
+    let look_term = answer(mut rig, "execute as @a if predicate ep:looks_cow")
+    assert(look_term.contains("Test passed"), "terminal looking_at predicate failed: {look_term}")
+
+    // Terminal `execute if predicate` (goes through `execute_test` -> `predicate_holds` -> `command_params`).
+    let single_ok = answer(mut rig, "execute if predicate ep:always")
+    assert(single_ok.contains("Test passed"), "single predicate failed: {single_ok}")
+
+    stopped(mut rig)
+    remove_dir_all(dir)!
+    println("ok")
+}
