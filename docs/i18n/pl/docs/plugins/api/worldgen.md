@@ -298,3 +298,36 @@ int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr
 | `blocks` | `bytes` | Jeden wiersz na blok. Najpierw współrzędne X, Y i Z typu `i32` w formacie little-endian, następnie stan typu `u32`. |
 
 W razie powodzenia zwraca 0.
+
+## worldgen_config_offer
+
+Proponuje konfigurację tej wtyczki dla wymiaru, który wtyczka generuje. Świat zachowuje konfigurację, z którą wtyczka po raz pierwszy wygeneruje część tego wymiaru, i używa jej dalej bez względu na późniejsze propozycje. Wywołaj tę funkcję dla każdego wymiaru albo podaj `*` dla tych, których nie wymieniasz. Druga propozycja dla tego samego wymiaru zastępuje pierwszą. Pusta konfiguracja nie jest zachowywana.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.46 | global, tylko w fazie wczytywania | brak | `worldgen` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_worldgen_config_offer(uint64_t ctx, const uint8_t* dimension_ptr, size_t dimension_len, const uint8_t* config_ptr, size_t config_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `dimension` | `str` | Identyfikator wymiaru. Pusta wartość lub `*` oznacza wszystkie wymiary bez własnej propozycji. |
+| `config` | `bytes` | Do 64 KiB w dowolnym formacie, z tymi samymi bajtami dla tych samych ustawień. Większa zwraca `bad_argument`. |
+
+Wynik: `bytes`. Konfiguracja, którą świat zachowuje dla tego wymiaru, albo zaproponowana, jeśli nie ma żadnej. Dla `*` zawsze jest to zaproponowana, bo każdy wymiar może mieć inną.
+
+## worldgen_config
+
+Konfiguracja tej wtyczki dla generowanego świata: zachowana przez świat albo, jeśli nie ma żadnej, zaproponowana przez `worldgen_config_offer`. Odczytuj ją w każdym wywołaniu generowania świata, zamiast przechowywać ją od wczytania, bo każdy wymiar może mieć inną.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.46 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Wynik: `bytes`. Konfiguracja, pusta, jeśli nie ma żadnej.

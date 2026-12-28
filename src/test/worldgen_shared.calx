@@ -5,10 +5,89 @@
 /// terrain as those recorded for one chunk alone.
 module test.worldgen_shared
 
+import nbt.tag.{Tag}
 import std.thread.{Task}
-import test.support.refs_saved.{load_overworld}
+import test.support.refs_saved.{OverworldEnv, load_overworld}
+import world.biome_palette.{BiomeContainer}
+import world.chunk.{OCEAN_FLOOR_WG, WORLD_SURFACE_WG}
+import worldgen.biome_manager.{CachedChunkBiomes, obfuscate_seed}
 import worldgen.blending.{Blender}
-import worldgen.generator.{Job, Made, TerrainJob, Worker}
+import worldgen.generator.{Job, Made, Parked, TerrainJob, Worker, decorated_chunk, parked_data}
+
+// The palettes read by the surface and carvers are also the ones kept by
+// the region. Keep that region alive across a second fill on the same worker.
+fn mixed_quarts(a: i32, b: i32) -> List<Shared<List<i32>>> {
+    var around = List<Shared<List<i32>>>()
+    for _ in 0..9 {
+        var quarts = List<i32>()
+        for i in 0..1536 {
+            quarts.push(if (i & 3) < 2 { a } else { b })
+        }
+        around.push(Shared(quarts))
+    }
+    return around
+}
+
+fn kept_terrain(w: mut Worker, env: OverworldEnv) {
+    let plains = env.setup.biomes.id_named(String("minecraft:plains"))!
+    let desert = env.setup.biomes.id_named(String("minecraft:desert"))!
+    let around = mixed_quarts(plains, desert)
+    let expected = CachedChunkBiomes.upscale_chunk(1, -1, env.setup.min_y, env.setup.height, around, obfuscate_seed(env.setup.seed), env.setup.table.biome_count())!
+    let center = around[4].value.copy()
+    let first = match w.run(Job.Terrain(TerrainJob { x: 1, z: -1, beard: none, biomes: around })) {
+        Made.Terrain(_, _, rc, _) => rc,
+        _ => panic("no terrain"),
+    }
+    let states = first.filled.states.copy()
+    assert(not states.is_empty() and states.len() < 384usize * 256usize)
+    assert(expected.len() == 24usize and expected[0].bits() != 0)
+    assert(first.upscaled_biomes.len() == expected.len())
+    match w.run(Job.Terrain(TerrainJob { x: 2, z: -1, beard: none, biomes: mixed_quarts(desert, plains) })) {
+        Made.Terrain(_, _, other, _) => {
+            assert(other.upscaled_biomes.len() == expected.len())
+            assert(other.upscaled_biomes[0].get(8, 8, 4) != expected[0].get(8, 8, 4))
+        },
+        _ => panic("no second terrain"),
+    }
+    assert(first.filled.states == states)
+    for i in 0..expected.len() {
+        let before = expected[i].pack_preserving()
+        let after = first.upscaled_biomes[i].pack_preserving()
+        assert(before.palette == after.palette and before.data == after.data, "biomes changed in section {i}")
+    }
+
+    // A saved view borrows the palettes. A decorated chunk can take them.
+    // Check both state widths, a partial list and provider quarts.
+    let control = Parked { x: 1, z: -1, made: first, biomes: center, structures: Tag.Compound(JavaHashMap<String, Tag>()), decorated: false }
+    for wide in [false, true] {
+        var sample = control.copy()
+        let registry = env.setup.table.biome_count()
+        var mixed = BiomeContainer.new(1u32, registry)
+        mixed.set_at(4095usize, 2u32)
+        sample.made.upscaled_biomes = [BiomeContainer.new(3u32, registry), mixed.copy()]
+        for q in 128usize..192usize { sample.biomes[q] = 4 }
+        var provider = sample.biomes.copy()
+        provider[127] = 5
+        sample.made.filled.provider_biomes = some(Shared(provider))
+        if wide {
+            let initial = sample.made.filled.state_at(0)
+            sample.made.filled.set_state(0, 70000u32)
+            sample.made.filled.set_state(0, initial)
+        }
+        assert(sample.made.filled.is_wide() == wide)
+        let snapshot = parked_data(env.format, env.setup.table, sample)
+        assert(sample.made.upscaled_biomes[1] == mixed)
+        let (chunk, _) = decorated_chunk(env.setup.table, sample)
+        assert(chunk.section_biomes(0).get_at(0) == 3u32)
+        assert(chunk.section_biomes(1) == mixed)
+        assert(chunk.section_biomes(2).get_at(4095usize) == 4u32)
+        assert(snapshot.sections[1].biomes! == mixed)
+        assert(snapshot.provider_biomes!.value[1].get(3, 3, 3) == 5u32)
+        assert(chunk.provider_biomes!.value[1].get(3, 3, 3) == 5u32)
+        assert(chunk.heights(WORLD_SURFACE_WG) == control.made.filled.world_surface)
+        assert(chunk.heights(OCEAN_FLOOR_WG) == control.made.filled.ocean_floor)
+    }
+}
 
 fn hash_states(states: List<u16>) -> u64 {
     var h: u64 = 14695981039346656037u64
@@ -125,5 +204,7 @@ pub fn main() {
     let copy_check = shared.value.copy()
     let origin1 = copy_check.origin()!
     assert(origin1 == origin0, "worker copy origin diverged from baseline")
+    var owner = shared.value.copy()
+    kept_terrain(mut owner, env)
     println("ok")
 }

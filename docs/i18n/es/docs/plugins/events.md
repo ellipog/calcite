@@ -321,7 +321,7 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 
 El cliente puede enviar `"player_use_item"` con cualquiera de las manos, incluso después de una interacción sin efecto con un bloque o una entidad. No significa que se apuntara al aire. Comprueba `hand`, `item` y `sneaking`. Para una acción propia, marca `handled` como true. Ajusta `cooldown_ticks` (0 a 72000), con o sin `handled`, para iniciar una recarga en el grupo normal de la pila. Empieza con el uso y reemplaza la recarga propia del objeto. La cancelación tiene prioridad y no inicia la recarga. Con la mano vacía, en modo espectador o con una pila que ya está en recarga no hay evento. Las [habilidades de objetos](inventories.md#item-abilities) del SDK hacen estas comprobaciones.
 
-Desde la versión 1.45, un manejador con `world_write` puede usar `after_use` para gastar una carga al encargarse del uso. Conserva el ID del objeto y `use_cooldown` y no aumentes la cantidad. Un compuesto vacío deja la mano vacía. Una secuencia de bytes vacía retira la propuesta. `handled` debe valer true cuando termine ese mismo manejador. `Observe` ve la propuesta antes de que el servidor compruebe la mano. Si se cancela el uso o cambia el contenido de la mano, se descartan la modificación y el enfriamiento. Si el manejador teletransporta al jugador, se gasta la carga igualmente.
+Desde la versión 1.57, un manejador con `world_write` puede usar `after_use` para gastar una carga al encargarse del uso. Conserva el ID del objeto y `use_cooldown` y no aumentes la cantidad. Un compuesto vacío deja la mano vacía. Una secuencia de bytes vacía retira la propuesta. `handled` debe valer true cuando termine ese mismo manejador. `Observe` ve la propuesta antes de que el servidor compruebe la mano. Si se cancela el uso o cambia el contenido de la mano, se descartan la modificación y el enfriamiento. Si el manejador teletransporta al jugador, se gasta la carga igualmente.
 
 `"player_swing"` observa la petición de un cliente de mover el brazo antes de que la procese el servidor. Informa de la mano principal, su objeto si lo hay y el estado de agacharse del servidor. No se puede cancelar. `"player_slot_change"` puede rechazar el cambio a otra ranura de la barra rápida: el servidor reenvía la anterior sin interrumpir el uso del objeto. Las ranuras van de 0 a 8.
 
@@ -408,6 +408,14 @@ La API 1.5 añade `"world_restore_result"`, el resultado de una llamada a `world
 Usa `"player_break_check"` para proteger un bloque antes de que se elimine, incluso si un plugin pidió la rotura. El primer golpe ya puede haber activado un efecto del bloque. Un manejador puede consultar, registrar o cancelar. Los manejadores posteriores no pueden anular un veto.
 
 Un observador solo necesita `events`. Un manejador con derecho a veto también necesita `protect_mining`. Si el manejador falla, el servidor rechaza la rotura. Si el plugin se desactiva por fallos repetidos, la minería queda bloqueada hasta que se repare o retire el plugin y se reinicie el servidor.
+
+Desde la API 1.47, un plugin que no protege nada puede dejar que se siga minando sin su manejador cuando queda desactivado, con `required: false`:
+
+```calx
+@on("player_break_check", required: false)
+```
+
+Mientras el plugin está en marcha, una llamada que falla sigue denegando esa rotura. El valor por defecto es `true`, y un plugin que protege bloques debería mantenerlo. Si un plugin tiene dos manejadores con la misma prioridad, ambos necesitan `required: false`. En un servidor anterior a la API 1.47, sin el manejador se sigue sin poder minar. Sin los atributos del SDK, llama a `event_set_required` durante la carga.
 
 Para comprobar la acción, usa el UUID del jugador y una regla local. Puedes leer datos o la configuración del plugin. Aquí no se permite llamar a `permission_check`, funciones de inventario ni otros servicios.
 
