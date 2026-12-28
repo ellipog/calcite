@@ -1301,7 +1301,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## live_container
 
-El contenedor del bloque de una posición, como un cofre, con las dos mitades si es doble. Da `not_found` si no hay ninguno.
+El contenedor del bloque de una posición, como un cofre, con las dos mitades si es doble. Da `not_found` si no hay ninguno. También sirve para un bloque de otro plugin cuya definición tiene `container` y `container_shared`: responde la instancia de ese plugin, igual que a una tolva. Da el número de ranuras. Da `not_found` para un contenedor del propio plugin y para el de otro mientras este plugin responde a una llamada así. Llegar a los contenedores de otro plugin está disponible desde la API de plugin 1.64; quien llame y admita servidores anteriores debe comprobar primero que `abi_version()` sea al menos `0x10040` (1.64).
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Resultado: `bytes`. Por cada ranura con una pila, su número y la longitud de la
 
 ## live_container_set
 
-Cambia una ranura de un contenedor y avisa a lo que lo observa. `conflict` si otro plugin lo protege, o protege cualquiera de las mitades de un cofre doble.
+Cambia una ranura de un contenedor y avisa a lo que lo observa. `conflict` si otro plugin lo protege, o protege cualquiera de las mitades de un cofre doble. También da `not_found` si el plugin dueño del contenedor no pudo recibir la pila, aunque puede haberla guardado antes de fallar.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

@@ -296,7 +296,7 @@ import server.i18n.{log_damaged_item_receipts, log_large_workstation_event, log_
 import plugin.abi_v1.{CALL_KIND_LIVE, CtxToken, HostV1, Invocation, LIVE_CALL_ATTACK_BLOCK, LIVE_CALL_ATTACK_ENTITY, LIVE_CALL_BLOCK_FIT, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_CHUNK_UNLOAD, LIVE_CALL_CHUNK_WATCH, LIVE_CALL_ITEM_USE, LIVE_CALL_ITEM_USE_ON, LIVE_CALL_LEVEL_TICK, LIVE_CALL_PROJECTILE_HIT, LIVE_CALL_SAVE, LIVE_CALL_START, LIVE_CALL_STOP, LIVE_CALL_TICK_END, LIVE_CALL_USE_BLOCK, LIVE_CALL_USE_ENTITY, LIVE_SIGNAL_ANALOG, LIVE_SIGNAL_BEST, LIVE_SIGNAL_DIRECT_FROM, LIVE_SIGNAL_DIRECT_TO, LIVE_SIGNAL_FROM, LIVE_UPDATE_CLIENTS, LIVE_UPDATE_COMPARATORS, LIVE_UPDATE_INDIRECT, LIVE_UPDATE_NEIGHBORS, LIVE_UPDATE_NEIGHBORS_EXCEPT, LIVE_UPDATE_ONE, LIVE_UPDATE_SHAPES, LivePortalExit, REGISTRY_ITEM, SCOPE_LIVE, STATUS_BAD_ARGUMENT, STATUS_INTERNAL, STATUS_NOT_FOUND}
 import plugin.callbacks.{delay_of, handled as answered_handled}
 import plugin.stats.{SLOT_CALLBACK, SLOT_OTHER}
-import world.callbacks.{BLOCK_DATA, BLOCK_FIT, HolderAsk, HolderUse, ITEM_DISPENSE, ITEM_DISPENSED}
+import world.callbacks.{BLOCK_DATA, BLOCK_FIT, BLOCK_HOLDS, BLOCK_SHARED, HolderAsk, HolderUse, ITEM_DISPENSE, ITEM_DISPENSED}
 import world.menu.{count_of as held_count, same_held_components}
 import plugin.abi_v1.{BLOCK_PLACE_FLAG_SKIP_SIDE_EFFECTS, BlockBreakCall, BlockEntityCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, BLOCK_CALLBACK_TICK, CALL_KIND_CALLBACK, EntityCollideCall, EntityHurtCall, EntityInteractCall, EntityPhysicsCall, EntityTickCall, ItemClickCall, ItemDispenseCall, ItemUseCall, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE}
 import world.callbacks.{BLOCK_BEFORE_BREAK, BLOCK_BREAK, BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_FALL_ON, BLOCK_NEIGHBOR, BLOCK_OPEN, BLOCK_PICK, BLOCK_PLACE, BLOCK_PROJECTILE, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_TICK, BLOCK_RANDOM_TICK, BLOCK_USE, BODY_CALLBACKS, BlockAsk, BodyAsk, DropAsk, ENTITY_COLLIDE, ENTITY_HURT, ENTITY_INTERACT, ENTITY_PHYSICS, ENTITY_TICK, EntityAsk, ITEM_FINISH, ITEM_RELEASE, ITEM_STACKED_ON, ITEM_STACKED_ON_ME, ITEM_USE_TICK}
@@ -22242,9 +22242,7 @@ impl Network {
         self.dispatch_world_opens()
         self.record_starts()
         self.management_turn()
-        if cutoff != 0 {
-            if let d = mut self.driver.value { d.host.leave_tick() }
-        }
+        if let d = mut self.driver.value { d.host.leave_tick() }
         self.profiler.lap(STEP_AFTER_TICK)
     }
 
@@ -42827,9 +42825,9 @@ impl Network {
 
     // Steps out of the live call under way, where one is, so the plugins but its own can be asked
     // about something as if it weren't, till `step_back` (CAL-2676).
-    fn step_out(mut self) -> bool {
+    fn step_out(mut self, accounted: bool = false, owner: u32? = none) -> bool {
         if self.driver.value != none { return false }
-        let out = if let d = mut self.driver_away.value { d.host.step_out() } else { false }
+        let out = if let d = mut self.driver_away.value { d.host.step_out(accounted, owner) } else { false }
         if out { self.swap_driver() }
         return out
     }
@@ -182111,6 +182109,7 @@ impl Network {
             d.host.bindings.conn_snapshots = some(conn_snaps)
             d.host.new_tick()
             _ = d.host.dispatch_event(event, SCOPE_GLOBAL, input)
+            d.host.leave_tick()
             if whole != none { drawn = unbind_whole(mut d.host) }
             d.host.bindings.conn_snapshots = none
             d.host.bindings.profiles = none
@@ -189461,6 +189460,22 @@ fn ray_forget(con: mut Connection) {
     con.player.ray_gen = 0
 }
 
+// The side of a container reached through none, as `live_container_may` has it.
+const NO_SIDE: u32 = 6
+
+// What a live instance's call wants of another plugin's container, and what that one's said.
+enum OthersAsk {
+    Read
+    May(u32, Tag, bool)
+    Set(u32, Tag?)
+}
+
+enum OthersSaid {
+    Slots(List<(u32, Tag?)>)
+    May(bool)
+    Done
+}
+
 // The server lent to a plugin's live instance while one call of it runs (CAL-2676): the network at
 // `at`, whose driver is out of its box until the call ends, so nothing it does calls a plugin; the
 // plugin's number; the custom registries, which say whose callbacks `live_event` takes; and a
@@ -191846,21 +191861,23 @@ impl Network {
         return some(out)
     }
 
-    // Whether `stack` may go into the slot `slot`, or where `take` be taken from it.
-    fn holder_may(mut self, plugin: u32, head: List<u8>, slot: u32, stack: Tag, take: bool) -> bool {
+    // Whether `stack` may go into the slot `slot`, or where `take` be taken from it; none where
+    // the plugin failed or doesn't answer.
+    fn holder_may(mut self, plugin: u32, head: List<u8>, slot: u32, stack: Tag, take: bool) -> bool? {
         var input = head.copy()
         put_u32_le(mut input, slot)
         put_u32_le(mut input, if take { 1 } else { 0 })
         if let items = self.items { put_stack(items, some(stack.copy()), mut input) }
-        let answer = self.live_call(plugin, CALL_KIND_LIVE, u64(LIVE_CALL_CONTAINER_MAY), input) else return false
-        return answered_handled(answer)
+        let answer = self.live_call(plugin, CALL_KIND_LIVE, u64(LIVE_CALL_CONTAINER_MAY), input) else return none
+        return some(answered_handled(answer))
     }
 
-    fn holder_set(mut self, plugin: u32, head: List<u8>, slot: u32, stack: Tag?) {
+    // Whether the plugin's call to set the slot `slot` went through.
+    fn holder_set(mut self, plugin: u32, head: List<u8>, slot: u32, stack: Tag?) -> bool {
         var input = head.copy()
         put_u32_le(mut input, slot)
         if let items = self.items { put_stack(items, stack, mut input) }
-        _ = self.live_call(plugin, CALL_KIND_LIVE, u64(LIVE_CALL_CONTAINER_SET), input)
+        return self.live_call(plugin, CALL_KIND_LIVE, u64(LIVE_CALL_CONTAINER_SET), input) != none
     }
 
     // Which slots `stack` may go into, all asked about at once, or none where the plugin answers
@@ -191911,9 +191928,9 @@ impl Network {
                 asked = true
                 open_to = self.holder_fits(plugin, head, given)
             }
-            let may = if let there = open_to { there.contains(slot) } else { self.holder_may(plugin, head, slot, given, false) }
+            let may = if let there = open_to { there.contains(slot) } else { self.holder_may(plugin, head, slot, given, false) ?? false }
             if not may { continue }
-            self.holder_set(plugin, head, slot, with_count(given, held_count(here) + count))
+            _ = self.holder_set(plugin, head, slot, with_count(given, held_count(here) + count))
             left = with_count(given, had - count)
             asked = false
         }
@@ -192005,8 +192022,8 @@ impl Network {
                 }
             }
             let k = into else continue
-            if not self.holder_may(plugin, head, slot, stack, true) { continue }
-            self.holder_set(plugin, head, slot, with_count(stack, count_of(stack) - 1))
+            if not (self.holder_may(plugin, head, slot, stack, true) ?? false) { continue }
+            _ = self.holder_set(plugin, head, slot, with_count(stack, count_of(stack) - 1))
             return some((k, with_count(stack, held_count(mine[k]) + 1)))
         }
         return none
@@ -193173,8 +193190,92 @@ impl Network {
     fn on_live_container(mut self, world: AbiHandle, x: i32, y: i32, z: i32) -> i32 {
         let d = self.live_world(world.raw) else return STATUS_STALE_HANDLE
         self.give_env(d)
-        let n = self.levels[d].reached_size_at(x, y, z) else return STATUS_NOT_FOUND
-        return i32.wrap(n)
+        if let n = self.levels[d].reached_size_at(x, y, z) { return i32.wrap(n) }
+        let slots = self.others_read(d, x, y, z, NO_SIDE) else return STATUS_NOT_FOUND
+        var most: u32 = 0
+        for (slot, _) in slots { if slot >= most and slot < 0x7FFF_FFFF { most = slot + 1 } }
+        return i32.wrap(most)
+    }
+
+    // What's in the slots that `side` reaches, `NO_SIDE` for all, of the container of another plugin
+    // at x, y, z, as its live instance answers a hopper.
+    fn others_read(mut self, d: usize, x: i32, y: i32, z: i32, side: u32) -> List<(u32, Tag?)>? {
+        return match self.others_ask(d, x, y, z, side, OthersAsk.Read) {
+            some(OthersSaid.Slots(slots)) => some(slots),
+            _ => none,
+        }
+    }
+
+    // Asks the live instance whose container is at x, y, z, in the middle of another's call, what
+    // `ask` says; none where there's no container of another plugin's, or its instance isn't up or is
+    // itself in the middle of a call. A call it makes to a third plugin's container finds none, so
+    // containers that look into one another come to an end.
+    fn others_ask(mut self, d: usize, x: i32, y: i32, z: i32, side: u32, ask: OthersAsk) -> OthersSaid? {
+        let state = self.levels[d].read_block(x, y, z) else return none
+        let custom = self.live_custom.copy() else return none
+        let (plugin, _, callbacks) = custom.value.caller(REGISTRY_BLOCK, state) else return none
+        if callbacks & (BLOCK_HOLDS | BLOCK_SHARED) != (BLOCK_HOLDS | BLOCK_SHARED) or plugin == self.live_plugin or not self.live_on.contains(plugin) or not self.step_out(true, some(plugin)) { return none }
+        var head = List<u8>()
+        head.reserve(28)
+        put_u64_le(mut head, self.plugin_world_handle(d))
+        put_u32_le(mut head, u32.wrap(x))
+        put_u32_le(mut head, u32.wrap(y))
+        put_u32_le(mut head, u32.wrap(z))
+        put_u32_le(mut head, state)
+        put_u32_le(mut head, side)
+        // What's the call's around it alone, as `live_call` leaves it for the next one.
+        let (caller, name, told, data) = (self.live_plugin, self.live_name.copy(), self.live_told.copy(), self.live_data.take())
+        let (acting, stack_only, block_only, following) = (self.live_acting, self.live_stack_only, self.live_block_only, self.live_following)
+        let due = self.live_chunks_due.copy()
+        self.live_told.clear()
+        self.live_chunks_due.clear()
+        self.live_acting = false
+        self.live_stack_only = false
+        self.live_block_only = false
+        // What it sets off waits for the end of the call around it.
+        self.live_following = true
+        let at = unsafe { u64(addr_of(mut self).addr()) }
+        var said: OthersSaid? = none
+        var broke: Panic? = none
+        match unsafe {
+            isolate_unsafe(|| {
+                var net = network_at(at)
+                let out = match ask {
+                    OthersAsk.Read => if let slots = net.value.holder_read(plugin, head) { some(OthersSaid.Slots(slots)) } else { none },
+                    OthersAsk.May(slot, stack, take) => match net.value.holder_may(plugin, head, slot, stack, take) {
+                        some(may) => some(OthersSaid.May(may)),
+                        none => none,
+                    },
+                    OthersAsk.Set(slot, stack) => if net.value.holder_set(plugin, head, slot, stack) { some(OthersSaid.Done) } else { none },
+                }
+                _ = net.into_ptr()
+                out
+            })
+        } {
+            ok(answer) => said = answer,
+            err(p) => broke = some(p),
+        }
+        self.live_custom = some(custom)
+        self.live_plugin = caller
+        self.live_name = name
+        self.live_told = told
+        self.live_data = data
+        self.live_acting = acting
+        self.live_stack_only = stack_only
+        self.live_block_only = block_only
+        self.live_following = following
+        var late = due.copy()
+        late.extend(self.live_chunks_due)
+        self.live_chunks_due = late
+        for i in 0..self.levels.len() { self.levels[i].in_call = true }
+        // A panic in the inner call left the driver where its own call swapped it; put it back first.
+        if self.driver.value == none and self.driver_away.value != none { self.swap_driver() }
+        self.step_back()
+        // It's reported as the call around it ends.
+        if let p = broke {
+            if let dr = mut self.driver_away.value { dr.host.asked_panics.push(p) }
+        }
+        return said
     }
 
     fn on_live_container_read(mut self, world: AbiHandle, x: i32, y: i32, z: i32, out: mut List<u8>) -> i32 {
@@ -193183,7 +193284,16 @@ impl Network {
         let lent = self.live_loot_due(d, x, y, z)
         let found = self.levels[d].reached_slots_at(x, y, z)
         self.live_loot_done(d, lent)
-        let slots = found else return STATUS_NOT_FOUND
+        let slots = found else {
+            let theirs = self.others_read(d, x, y, z, NO_SIDE) else return STATUS_NOT_FOUND
+            let items = self.items else return STATUS_UNSUPPORTED
+            for (slot, stack) in theirs {
+                if stack == none { continue }
+                put_u32_le(mut out, slot)
+                put_sized_stack(items, stack, mut out)
+            }
+            return STATUS_OK
+        }
         let items = self.items else return STATUS_UNSUPPORTED
         for n in 0..slots.len() {
             if slots[n] == none { continue }
@@ -193204,7 +193314,10 @@ impl Network {
         let took = self.levels[d].set_reached_slot_at(x, y, z, usize(slot), given)
         self.live_changed(d, lent)
         let done = took else {
-            return if self.levels[d].reached_size_at(x, y, z) == none { STATUS_NOT_FOUND } else { STATUS_BAD_ARGUMENT }
+            if self.levels[d].reached_size_at(x, y, z) != none { return STATUS_BAD_ARGUMENT }
+            let theirs = self.others_read(d, x, y, z, NO_SIDE) else return STATUS_NOT_FOUND
+            if not theirs.any(|s| s.0 == slot) { return STATUS_BAD_ARGUMENT }
+            return if self.others_ask(d, x, y, z, NO_SIDE, OthersAsk.Set(slot, given)) == none { STATUS_NOT_FOUND } else { STATUS_OK }
         }
         return if done { STATUS_OK } else { STATUS_BAD_ARGUMENT }
     }
@@ -193213,7 +193326,11 @@ impl Network {
         let d = self.live_world(world.raw) else return STATUS_STALE_HANDLE
         if side > 5 { return STATUS_BAD_ARGUMENT }
         self.give_env(d)
-        let slots = self.levels[d].reached_side_at(x, y, z, i32.wrap(side)) else return STATUS_NOT_FOUND
+        let slots = self.levels[d].reached_side_at(x, y, z, i32.wrap(side)) else {
+            let theirs = self.others_read(d, x, y, z, side) else return STATUS_NOT_FOUND
+            for (slot, _) in theirs { put_u32_le(mut out, slot) }
+            return STATUS_OK
+        }
         for n in slots { put_u32_le(mut out, u32.wrap(n)) }
         return STATUS_OK
     }
@@ -193229,7 +193346,12 @@ impl Network {
         let lent = self.live_loot_due(d, x, y, z)
         let may = self.levels[d].reached_may_at(x, y, z, usize(slot), held, if side == 6 { none } else { some(i32.wrap(side)) }, take)
         self.live_loot_done(d, lent)
-        let answer = may else return STATUS_NOT_FOUND
+        let answer = may else {
+            return match self.others_ask(d, x, y, z, side, OthersAsk.May(slot, held, take)) {
+                some(OthersSaid.May(theirs)) => if theirs { 1 } else { 0 },
+                _ => STATUS_NOT_FOUND,
+            }
+        }
         return if answer { 1 } else { 0 }
     }
 
