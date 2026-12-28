@@ -7,7 +7,7 @@ description: Så fungerar plugin-API:et i Calcite, med anropskonvention, version
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-Version 1.50, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Version 1.54, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når det genom värdtabellen som lämnas till `calcite_v1_bind`; WASM-pluginer importerar samma funktioner från modulen `calcite_v1`. Argument är bara vanliga C- och WASM-värden: heltal, flyttal, 64-bitarshandtag, en kontexttoken och par av pekare och längd in i pluginens eget minne.
 
@@ -49,7 +49,7 @@ Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når
 | [Uppgifter](task.md) | Fördröjda och upprepade uppgifter som följer sin ägare mellan regioner. |
 | [Meddelanden](message.md) | Meddelanden mellan en plugins instanser och till andra pluginer, levererade vid barriären i en fast ordning (D16, D50). |
 | [Tjänster](service.md) | Typade tjänster som en plugin exporterar och andra anropar, native eller WASM. |
-| [Egna register](registry.md) | Egna registerposter som bara kan läggas till, registrerade vid laddningen, innan världen läses in. |
+| [Egna register](registry.md) | Ett insticksprogram registrerar poster när det läses in. Nya ID:n läggs sist i de synkroniserade registren. Se `registry_register` och `recipe_register` för reglerna vid omladdning. |
 | [Leverantörsfunktioner](provider.md) | Anspråk på spelsystem för att omsluta eller ersätta dem, och anrop av nästa leverantör eller vanillas. |
 | [Världsgenerering](worldgen.md) | Ett chunkstegs sektioner, höjdkartor, entiteter och blockentiteter, i en kontext för världsgenerering. |
 | [Virtuella objekt](virtual.md) | Objekt som bara finns i paket och visas för utvalda spelare. |

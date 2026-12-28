@@ -1278,7 +1278,7 @@ int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 444 | 1.50 | region, server, live | `world_write` | `raw_packets` | プロトコルバージョンに依存 |
+| 444 | 1.54 | region, server, live | `world_write` | `raw_packets` | プロトコルバージョンに依存 |
 
 ```c
 int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);

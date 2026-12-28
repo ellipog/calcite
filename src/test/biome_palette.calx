@@ -348,6 +348,77 @@ fn test_append_biome_to_loaded_chunk() {
     check_eq_u32(chunk.section_biomes(1).registry_size(), 256, "untouched section stays at the old size")
 }
 
+// What packing has to give for `values`, worked out one by one: each biome's place is when it first comes up.
+fn packed_by_hand(values: List<u32>) -> Packed {
+    var palette = List<u32>()
+    var ids = List<u32>()
+    for v in values {
+        let at = palette.position(|p| p == v) ?? palette.len()
+        if at == palette.len() { palette.push(v) }
+        ids.push(u32.wrap(at))
+    }
+    if palette.len() == 1 { return Packed { palette: palette, data: none } }
+    var bits = 1
+    while (1usize << bits) < palette.len() { bits += 1 }
+    return Packed { palette: palette, data: some(longs_of(bits, ids)) }
+}
+
+fn longs_of(bits: i32, ids: List<u32>) -> List<i64> {
+    let per = usize.wrap(64 / bits)
+    var out: List<i64> = [0i64; expected_longs(bits)]
+    for i in 0usize..ids.len() { out[i / per] |= i64(ids[i]) << (i32.wrap(i % per) * bits) }
+    return out
+}
+
+fn values_of(c: BiomeContainer) -> List<u32> {
+    var out = List<u32>()
+    for i in 0usize..BIOME_ENTRIES { out.push(c.get_at(i)) }
+    return out
+}
+
+// A section read from the disk packs to what its biomes come to, however its palette was written: as this
+// server packs one, or in another order, with entries twice, with some that no block has, or with bits set
+// that no index uses.
+fn test_read_sections_pack_the_same() {
+    var seed: u32 = 77
+    for round in 0u32..240 {
+        let kinds = 1u32 + round % 20
+        let stretch = [1usize, 7, 16, 64, 700, 4096][usize(round / 20) % 6]
+        var ids = List<u32>()
+        var v: u32 = 0
+        for i in 0usize..BIOME_ENTRIES {
+            if i % stretch == 0 {
+                seed = seed * 1664525 + 1013904223
+                v = (seed >> 16) % kinds
+            }
+            ids.push(v)
+        }
+        // As written elsewhere: `v * 3 % 67` in no order of use, and with `round` even two entries alike.
+        var palette = List<u32>()
+        for k in 0u32..kinds { palette.push(if round % 2 == 0 and k == kinds - 1 { 0u32 } else { k * 3 % 67 }) }
+        var bits = 1
+        while (1usize << bits) < palette.len() { bits += 1 }
+        var longs = longs_of(bits, ids)
+        if round % 3 == 0 and 64 % bits != 0 { longs[0] |= i64.MIN }
+        let read = match BiomeContainer.unpack(67, Packed { palette: palette, data: if kinds == 1 { none } else { some(longs) } }) {
+            ok(c) => c,
+            err(e) => panic("round {round} didn't unpack: {e}"),
+        }
+        let once = read.pack()
+        check(once == packed_by_hand(values_of(read)), "round {round}: read from elsewhere, packs to something else")
+        var again = match BiomeContainer.unpack(67, once.copy()) {
+            ok(c) => c,
+            err(e) => panic("round {round} didn't unpack again: {e}"),
+        }
+        check(again.pack() == once, "round {round}: read as packed, packs to something else")
+        // And once a biome of it changed.
+        again.set(3, i32.wrap(round % 16), 5, 61)
+        check(again.pack() == packed_by_hand(values_of(again)), "round {round}: changed, packs to something else")
+        again.set(0, 0, 0, 62)
+        check(again.pack() == packed_by_hand(values_of(again)), "round {round}: its first biome changed, packs to something else")
+    }
+}
+
 pub fn main() {
     // A 5-bit palette has 32 entries at most. The 65th used to probe a full hash table forever.
     var malformed: List<u8> = [5, 65]
@@ -363,5 +434,6 @@ pub fn main() {
     test_packed_limits()
     test_chunk_per_block_fillbiome_and_noise_biomes()
     test_append_biome_to_loaded_chunk()
+    test_read_sections_pack_the_same()
     println("ok")
 }

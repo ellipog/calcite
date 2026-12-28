@@ -7,11 +7,11 @@ description: Legg til pluginens egne blokker, items, oppskrifter og andre oppfø
 
 Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
 
-Legge til egne registeroppføringer ved innlasting, før verdenen lastes. Eksisterende oppføringer kan ikke endres.
+En plugin registrerer oppføringer når den lastes inn. Nye ID-er legges til sist i de synkroniserte registrene. Se `registry_register` og `recipe_register` for reglene ved ny innlasting.
 
 ## registry_register
 
-Legger til en registeroppføring før verdenen lastes. Registeret tillater bare nye oppføringer. De lagres med ID og navnerom, så verdenene beholder dem når plugins oppdateres.
+Registrerer en oppføring når pluginen lastes inn. Verdenen lagrer ID-en med navnerom. Med `reconfigure` kan samme plugin deklarere et item på nytt med kompatible endringer i standardverdiene, `swings` eller `breaks_blocks` og beholde handlet.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

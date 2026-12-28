@@ -145,7 +145,7 @@ An order is dropped if the mob doesn't think in its next turn, as with `NoAI`, o
 
 ## Custom entity types
 
-An entity type a plugin [registers](registries.md) is spawned by `entity_spawn`, and by `/summon` where it's `summonable`. Its entity has a position, a rotation, tags and the rest every entity has, at the type's size, which can be 0 by 0. It stays where it is unless the type has a [`physics` callback](registries.md#callbacks), which moves it each tick. Saved, it keeps every key the server doesn't read, such as the plugin's own. A saved one whose plugin isn't loaded is dropped as its chunk loads, as vanilla drops an entity of a type it doesn't know.
+An entity type a plugin [registers](registries.md) is spawned by `entity_spawn`, and by `/summon` where it's `summonable`. Its entity has a position, a rotation, tags and the rest every entity has, at the type's size, which can be 0 by 0. It stays where it is unless the type has a [`physics` callback](registries.md#callbacks), which moves it each tick. Saved, it keeps every key the server doesn't read, such as the plugin's own.
 
 A client that knows the custom type through its [remap](raw-packets.md#registry-remapping) receives that type. Other clients see the vanilla `template` in `add_entity`, or no entity if it is omitted. Without `modded_clients`, `width`, `height` and `eye_height` must equal the template's, or registration returns `bad_argument`. A custom `data` slot within the template's layout must use the same serializer at that index; slots beyond the template are not sent to vanilla clients. Saves keep the custom type ID.
 
@@ -171,20 +171,112 @@ pub struct Brute {
 
 | Key in `mob` | What it is |
 | --- | --- |
-| `base` | The mob it's made on: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow` or `minecraft:pig`. |
-| `attributes` | Base values by attribute (default the base's). A mob starts at its full health. `minecraft:scale` gives it another size, which vanilla clients draw. An attribute the base doesn't have or a value out of its range is refused. |
+| `base` | The mob it's made on: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig`, or since API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` or `minecraft:iron_golem`. |
+| `attributes` | Base values by attribute (default the base's). A mob starts at its full health. `minecraft:scale` gives it another size, which vanilla clients draw. An attribute that neither the base nor a goal in `goals` gives it, or a value out of its range, is refused. |
 | `experience` | What a player's kill gives, up to 1,000,000 (default the base's). |
 | `name` | What it's called where a client has no translation for the type. |
+| `goals` | What it does: `'base'` (default), `'none'` or a [list of goals](#goals-of-its-own). |
+| `sounds` | What it sounds like: `ambient`, `hurt`, `death` and `step`, each a sound's ID or `'none'` (default the base's), and `ambient_interval`, how many ticks it's quiet at least after an ambient sound. An ID that isn't `minecraft:` is heard by players whose resource pack has it. Since API 1.51. |
+| `spawns` | Where it [spawns by itself](#spawning-by-itself) (default nowhere). Since API 1.53. |
 
-Beside `mob`, such a type takes `category`, `summonable`, and the base's own `template`, `width`, `height` and `eye_height`. Registering it with another key, in `mob` too, returns `bad_argument`.
+Beside `mob`, such a type takes `callbacks` (only `interact`), `category`, `summonable`, and the base's own `template`, `width`, `height` and `eye_height`. Registering it with another key, in `mob` too, returns `bad_argument`.
 
 - **What it's taken for:** its base. An iron golem attacks one made on a zombie, and a villager that one kills can turn into a zombie villager. It's in every entity type tag its base is in, and a data pack can add it to more.
 - **Selectors and predicates** go by its own type: `@e[type=zombie]` doesn't find one made on a zombie.
+- **Goals, paths and AI:** [`goal_add`, `goal_remove`, `goal_move`](providers.md#mob-goals), [`path_malus_set`](providers.md#path-costs) and claims on `"mob_ai"`, `"pathfinding"` and `"combat"` take its ID, but `"physics"` claims don't. The type has to be registered first, so list its part before theirs in your plugin. What's changed for the base doesn't change it.
+- **When a player uses it,** it does what its base does, unless its [`interact` callback](registries.md#callbacks) handles the use. One click can call it for the main hand and then for the off hand, so check `hand`.
 - **Drops** come from the loot table `<namespace>:entities/<path>` where the plugin's or the world's data pack has it, else from its base's.
 - **It stays what it is.** Water, powder snow and lightning don't turn it into another mob, it calls no reinforcements and rides no other mob as it spawns. It breeds only with its own type.
-- **Mob caps** count it in its `category` (default the base's). It doesn't spawn by itself.
+- **Mob caps** count it in its `category` (default the base's). It spawns by itself only where [`spawns`](#spawning-by-itself) says so.
 - **Clients** are shown the base, unless they know the type through their remap.
 
+Calls and claims that take its ID, and its `interact` callback, came in API 1.49.
+
 An attribute is saved with each mob, so a changed definition reaches only those made after it.
+
+### Goals of its own
+
+`goals` can list vanilla's goals. The mob then has those and none of its base's:
+
+```calx
+@entity("brutes:bull")
+pub struct Bull {
+    pub mob: String = #"{base:'minecraft:cow',goals:[
+        {goal:'FloatGoal',priority:0},
+        {goal:'MeleeAttackGoal',priority:1,speed:1.5d},
+        {goal:'WaterAvoidingRandomStrollGoal',priority:5},
+        {goal:'HurtByTargetGoal',priority:1},
+        {goal:'NearestAttackableTargetGoal',priority:2}
+    ]}"#
+}
+```
+
+Each takes a `priority` from 0 to 1,000, lowest first, and these keys:
+
+| Goal | Keys and their defaults |
+| --- | --- |
+| `FloatGoal`, `RandomLookAroundGoal` | None. Without `FloatGoal` the mob sinks. |
+| `WaterAvoidingRandomStrollGoal` | `speed` 1; `chance` 0.001, how often it walks to any place instead of one on land |
+| `LookAtPlayerGoal` | `distance` 8; `chance` 0.02 |
+| `PanicGoal` | `speed` 1.25 |
+| `MeleeAttackGoal` | `speed` 1; `follow_unseen` false. It gives the mob `minecraft:attack_damage`, 2 where the base has none. Not on a creeper, whose hits do nothing. |
+| `AvoidEntityGoal` | `target` `minecraft:player`; `distance` 6; `speed` 1; `near_speed` 1.2, its speed within 7 blocks |
+| `TemptGoal` | `items`, a tag of what vanilla's mobs follow or eat, such as `#minecraft:wolf_food` (default what the base eats, if it's an animal); `speed` 1.2. It gives the mob `minecraft:tempt_range`, 10 where the base has none. |
+| `BreedGoal` | `speed` 1. Only on a cow, pig, sheep, chicken or wolf. |
+| `FollowParentGoal` | `speed` 1.1. Only on a cow, pig, sheep, chicken or wolf. |
+| `HurtByTargetGoal` | `alert` false, whether others of its kind join in |
+| `NearestAttackableTargetGoal` | `target` `minecraft:player`; `interval` 10; `must_see` true |
+
+`target` is `minecraft:player` or one of vanilla's mobs, and never takes in the mob's own type. Speeds multiply its movement speed, by 3 at most. The goals run without a call to your plugin, and `goal_add`, `goal_remove` and `goal_move` work beside them, by the names here. `goals` came in API 1.50.
+
+The limits: `distance` is 1 to 64, `interval` 0 to 1,200 ticks and `chance` 0 to 1, and a type lists at most 32 goals. A type that goes past one isn't registered: `bad_argument`.
+
+### Spawning by itself
+
+`spawns` lists the biomes where the mob comes by itself, as vanilla's mobs do:
+
+```calx
+@entity("brutes:boar")
+pub struct Boar {
+    pub mob: String = #"{base:'minecraft:pig',spawns:[
+        {biomes:'#minecraft:is_forest',weight:10,min:2,max:4},
+        {biomes:['minecraft:plains','minecraft:meadow'],weight:3}
+    ]}"#
+}
+```
+
+| Key | What it is |
+| --- | --- |
+| `biomes` | A biome, a biome tag with `#` in front, or a list of them. One the world doesn't have is skipped. |
+| `weight` | How often it's picked among the mobs of its `category` there, from 1 to 10,000. Vanilla's pig has 10 in the plains. |
+| `min`, `max` | How many come in a pack, from 1 to 64 (default 1, and for `max` the same as `min`). Outside new chunks a pack stops at the most the base comes in, 4 for most. |
+
+- **Light, ground and room** are its base's: one made on a zombie needs the dark, one made on a cow needs grass and light. Its `scale` isn't counted.
+- **Its `category`** decides how often it's tried. A `monster` can come every tick, while a `creature` comes in new chunks and then every 400 ticks. Nothing in `misc`, an iron golem's, spawns by itself, so a type made on one needs another `category`. Where that's another than its base's, it also decides who stays: a `creature` is kept, and any other goes away when no player is near.
+- **Structures** with mobs of their own, such as a Nether fortress, get only those.
+
+A type lists at most 32 entries. One with a value that's out of range, or that isn't `summonable`, isn't registered: `bad_argument`. `spawns` came in API 1.53.
+
+### Spawn eggs and spawners
+
+Spawn eggs, spawners and trial spawners take the ID of your plugin's `summonable` types as they take a vanilla type's, from Calcite 1.2. One that isn't `summonable` doesn't come.
+
+```
+/give @s pig_spawn_egg[entity_data={id:"brutes:brute"}]
+/setblock ~ ~ ~ spawner{SpawnData:{entity:{id:"brutes:brute"}}}
+```
+
+- **A mob** comes where its base would: one made on a zombie needs the dark at a spawner, and its egg does nothing in peaceful. Any other type only needs room for its size.
+- **`MaxNearbyEntities`** counts entities of its own type, not of its base.
+- **The middle mouse button** gives a creative player the base's egg with the mob's own ID.
+- **Vanilla clients** are sent the base or the `template`, or `minecraft:marker` without one. An egg then has the type's ID in `custom_data` as `"calcite:entity"`, which is the server's, so don't set it.
+- **Without your plugin,** a spawner keeps the type and waits, while an egg loses it and is a plain one from then on.
+
+### While the plugin isn't loaded
+
+If your plugin isn't loaded, for whatever reason, the saved entities of its types stay in the world's save. They aren't in the world: players don't see them, selectors don't find them and mob caps don't count them. They come back when the plugin does, with everything they had.
+
+- **Riders:** what rides such an entity comes back on it. If the entity itself rode something else, it comes back beside it.
+- **Changed types:** each entity becomes what your plugin registers under its ID by then. A mob keeps its saved health and attributes, and a plain entity keeps all its keys. Entities of an ID you no longer register stay in the save.
 
 Reference: [entity](api/entity.md).

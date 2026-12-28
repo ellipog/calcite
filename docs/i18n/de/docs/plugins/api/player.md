@@ -1278,7 +1278,7 @@ Reserviert spätere Handelsangebote und sendet eine Vorschau, solange das Menü 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 444 | 1.50 | region, server, live | `world_write` | `raw_packets` | protokollgebunden |
+| 444 | 1.54 | region, server, live | `world_write` | `raw_packets` | protokollgebunden |
 
 ```c
 int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);

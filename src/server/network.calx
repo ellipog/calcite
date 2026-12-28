@@ -279,7 +279,7 @@ import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_replay_plugin, log_rescue_anew, log_rescue_prune_resumed, log_rescue_prune_waiting, log_rescue_stays, plugin_pack_source, replay_plugin_trust, restart_stores}
 import server.i18n.{Searcher}
 import server.search_wait.{SearchLog}
-import server.i18n.{anti_xray_layers, log_craft_not_stack, log_entities_unread, log_queue_too_deep, log_sets_too_deep, log_spawns_too_deep, mspt_anti_xray}
+import server.i18n.{anti_xray_layers, log_craft_not_stack, log_entities_unread, log_queue_too_deep, log_sets_too_deep, log_spawns_too_deep, log_type_missing, mspt_anti_xray}
 import server.i18n.{log_pack_registry_unfit, log_pack_registry_unread}
 import server.saved_guards.{read_saved_guards}
 import server.i18n.{log_plugin_asset_conflict, log_plugin_assets_behind_velocity, log_plugin_resource_pack, log_plugin_web, log_restart_unclaimed, log_world_delete_failed, log_world_rollback_failed, log_world_snapshot_failed, plugin_invalid_provider_starts}
@@ -496,6 +496,7 @@ import world.villager_brain.{ALL_ACQUIRABLE_JOBS}
 import world.portal.{Heights, PortalSite, Rect, exit_target, free_position, largest_rectangle, largest_rectangle_reading, portal_site, portal_site_reading, relative_position, spiral}
 import world.path_finder.{Node as PathNode}
 import world.plugin_mobs.{PluginMob, PluginMobs, plugin_key}
+import world.plugin_types.{plugin_types_id}
 import world.pos.{BlockPos, ChunkPos}
 import world.change_log.{CHANGE_ENTITY_PUT, CHANGE_ITEM_MADE, CHANGE_ITEM_TAKEN, ChangeCause, HeldView, ItemNote, held_changes, same_tag as same_data, slot_stack, slots_held, tag_bytes, whole_tag_bytes, with_slots}
 import world.edits.{COPY_BIOMES, COPY_ENTITIES, Copying, EDIT_ANY, EDIT_BYTES, EDIT_DONE, EDIT_RUNNING, EDIT_STOPPED, EditJob, EditRow, MAX_EDIT_RATE, MAX_UNDO_ROW, ROW_ADD, ROW_BIOME, ROW_BLOCK, ROW_BOX, ROW_LINE, ROW_MIX, ROW_REMOVE, ROW_SET, ROW_SLOTS, ROW_TURN, SlotEdit, Turn, put_slot, row_at, slots_in}
@@ -8450,12 +8451,25 @@ fn stood(e: own ReadEntity) -> ReadEntity {
     }
 }
 
+// Whether the saved entity `tag`, or anything that rides it, has the UUID `uuid`.
+fn carries_uuid(tag: Tag, uuid: (i64, i64)) -> bool {
+    var left: List<Tag> = [tag.copy()]
+    while let one = left.pop() {
+        let Tag.Compound(m) = one else continue
+        if uuid_of(m, "UUID") == some(uuid) { return true }
+        if let Tag.List(riders) = m.find("Passengers") { left.extend(riders.copy()) }
+    }
+    return false
+}
+
 // Which of `entities` were kept as they were, as `3 minecraft:tnt, 1 minecraft:cow`; empty for none.
-fn kinds_kept(entities: List<ReadEntity>) -> String {
+// Those of `missing`, whose plugins aren't here, are told of by themselves.
+fn kinds_kept(entities: List<ReadEntity>, missing: List<String>) -> String {
     var counts = LinkedMap<String, i32>()
     for e in entities {
         let ReadEntity.Kept(Tag.Compound(tag)) = e else continue
         let Tag.Str(id) = tag.find("id") else continue
+        if missing.contains(id) { continue }
         counts.insert(id.copy(), (counts.get(id) ?? 0) + 1)
     }
     var out = List<String>()
@@ -8816,6 +8830,16 @@ impl MobMaking {
         return Entities.new()
     }
 
+    // The plugin's mob type of the ID `kind`, none where it's no plugin's.
+    fn plugin_mob(self, kind: u32) -> Shared<PluginMob>? {
+        if let facts = self.spawn_facts {
+            let lf = facts.value.living else return none
+            return lf.value.plugin_mobs.find(kind)
+        }
+        let lf = self.lf else return none
+        return lf.plugin_mobs.find(kind)
+    }
+
     // Where `mob`'s made in the biome `biome`, `Mob.spawning_at`, with the level's moon and no
     // structures.
     fn spawning_in(self, mob: mut Mob, biome: i32) {
@@ -8865,6 +8889,13 @@ impl MobMaker for MobMaking {
             if t == type_id {
                 species = some(s)
             }
+        }
+        if species == none {
+            // A plugin's mob type, made as its base is and not on peaceful where that isn't
+            // (CAL-3394).
+            let o = self.plugin_mob(u32.wrap(type_id)) else return none
+            if self.peaceful and type_facts()[usize(o.value.base)].flags & PEACEFUL == 0 { return none }
+            species = some(o.value.species)
         }
         let kind = species else return none
         if let facts = self.spawn_facts {
@@ -12057,6 +12088,9 @@ pub struct Network {
     // While a joining player's saved vehicle is read, the UUIDs of its entities read so far, each
     // added as it's read, `addWithUUID`, `spawn_saved_vehicle`; none otherwise (CAL-510).
     vehicle_seen: List<(i64, i64)>? = none
+    // Whether what a chunk or a joining player's vehicle saved is being read, so that entities whose
+    // plugin isn't here stay saved (D2726); they're dropped otherwise.
+    keeping: bool = false
     // Whether a plugin's entity that was read since couldn't be, as its plugin is gone (CAL-3408).
     plugin_entity_gone: bool = false
     // The piglins to tell of what hurt one of them, `broadcastAngerTarget` and
@@ -15536,6 +15570,9 @@ impl Network {
             // which only a new world takes; its difficulty as `forceDifficulty` set it.
             self.world.settings.hardcore = data.difficulty.hardcore
             self.world.settings.difficulty = data.difficulty.difficulty
+            if let d = self.world.dimension_of(overworld()) {
+                if self.world.dims[d].flat { self.levels[d].flat_blending_allowed = data.start_flat() }
+            }
             if not data.brands.contains(brand) {
                 data.brands.push(brand)
             }
@@ -15550,7 +15587,7 @@ impl Network {
     /// as `applyInitialSettings` sets it up, each level's random is seeded, and each level that
     /// can have weather has its rain and thunder as `prepareWeather` sets them.
     pub fn set_world_state(mut self, state: own WorldState) {
-        let WorldState { weather: weather, clocks: clocks, borders: given_borders, dimension_settings: dimension_settings, advance_time: advance_time, advance_weather: weather_on, pause_when_empty: pause_when_empty, max_world_size: max_world_size, max_chained: max_chained, water_source_conversion: water_converts, lava_source_conversion: lava_converts, seeds: given_seeds, spawn_rules: spawn_rules, random_tick_speed: random_tick_speed, fire_spread_radius: fire_spread_radius, max_snow: max_snow, natural_regeneration: natural_regeneration, cramming: cramming, sleeping_percentage: sleeping_percentage, max_block_modifications: max_block_modifications, trader: trader, trader_seed: trader_seed, tickets: given_tickets, sequences: sequences, block_drops: block_drops, mob_griefing: mob_griefing, mob_drops: mob_drops, entity_drops: entity_drops, damage_rules: damage_rules, movement_check: movement_check, allow_flight: allow_flight, portal_delay: portal_delay, portal_creative_delay: portal_creative_delay, nether_portals: nether_portals, pearls_vanish: pearls_vanish, global_sounds: global_sounds, keep_inventory: keep_inventory, show_death_messages: show_death_messages, show_advancement_messages: show_advancement_messages, pvp: pvp, locator_bar: locator_bar, universal_anger: universal_anger, forgive_dead_players: forgive_dead_players, projectiles_can_break_blocks: projectiles_can_break_blocks, explosions: explosion_rules, scoreboard: scoreboard, scheduled: scheduled, boss_bars: boss_bars, fights: given_fights, game_rules: game_rules, stopwatches: stopwatches, guards: given_guards, raids: given_raids, raid_seeds: raid_seeds } = state
+        let WorldState { weather: weather, clocks: clocks, borders: given_borders, dimension_settings: dimension_settings, advance_time: advance_time, advance_weather: weather_on, pause_when_empty: pause_when_empty, max_world_size: max_world_size, max_chained: max_chained, water_source_conversion: water_converts, lava_source_conversion: lava_converts, seeds: given_seeds, spawn_rules: spawn_rules, random_tick_speed: random_tick_speed, fire_spread_radius: fire_spread_radius, max_snow: max_snow, natural_regeneration: natural_regeneration, cramming: cramming, sleeping_percentage: sleeping_percentage, max_block_modifications: max_block_modifications, trader: trader, trader_seed: trader_seed, tickets: given_tickets, sequences: sequences, block_drops: block_drops, mob_griefing: mob_griefing, mob_drops: mob_drops, entity_drops: entity_drops, damage_rules: damage_rules, movement_check: movement_check, allow_flight: allow_flight, portal_delay: portal_delay, portal_creative_delay: portal_creative_delay, nether_portals: nether_portals, pearls_vanish: pearls_vanish, global_sounds: global_sounds, keep_inventory: keep_inventory, show_death_messages: show_death_messages, show_advancement_messages: show_advancement_messages, pvp: pvp, locator_bar: locator_bar, universal_anger: universal_anger, forgive_dead_players: forgive_dead_players, projectiles_can_break_blocks: projectiles_can_break_blocks, explosions: explosion_rules, scoreboard: scoreboard, scheduled: scheduled, boss_bars: boss_bars, fights: given_fights, game_rules: game_rules, stopwatches: stopwatches, plugin_types: plugin_types, guards: given_guards, raids: given_raids, raid_seeds: raid_seeds } = state
         var borders = given_borders
         var seeds = given_seeds
         var fights = given_fights
@@ -15560,6 +15597,8 @@ impl Network {
         self.world.clocks = clocks
         self.world.game_rules = game_rules
         self.world.stopwatches = stopwatches
+        self.world.plugin_types = plugin_types
+        self.world.learn_plugin_types()
         self.world.raid_seeds = raid_seeds
         self.world.advance_time = advance_time
         self.world.advance_weather = weather_on
@@ -16740,6 +16779,17 @@ impl Network {
         if not self.world.stopwatches.begun() {
             self.world.stopwatches.begin(millis(now))
         }
+        if self.world.plugin_types.dirty { self.save_plugin_types() }
+    }
+
+    // Saves the entity types plugins have had here at once, not with the world: a chunk with an
+    // entity of a new one may be saved before the world is, and the server may end in between.
+    fn save_plugin_types(mut self) {
+        if let saving = mut self.saving {
+            saving.tick = u64.wrap(self.world.game_time)
+            saving.save(Save.Data(plugin_types_id(), self.world.plugin_types.pack()))
+            self.world.plugin_types.dirty = false
+        }
     }
 
     // `Stopwatches.currentTime`, `Util.getMillis`: the caller's monotonic clock as it last handed
@@ -17903,7 +17953,10 @@ impl Network {
             }
             _ = self.quarantine.release(id)
             var lines = List<Entry>()
+            // One whose plugin isn't here stays saved (D2726).
+            self.keeping = true
             let all = self.entities_with_riders(d, tag, mut lines)
+            self.keeping = false
             let why = self.spawning_for(none)
             self.add_group(d, all, true)
             self.spawn_why = why
@@ -19879,6 +19932,9 @@ impl Network {
         }
         if self.world.stopwatches.needs_save() {
             out.push(Save.Data(stopwatches_id(), self.world.stopwatches.pack(self.stopwatch_now())))
+        }
+        if self.world.plugin_types.dirty {
+            out.push(Save.Data(plugin_types_id(), self.world.plugin_types.pack()))
         }
         for d in 0..self.world.dims.len() {
             // A closed world may be deleted, or open again as another level.
@@ -22880,7 +22936,7 @@ impl Network {
             }
         } else if sub == DEBUG_GOAL_SELECTORS {
             var goals = List<DebugGoal>()
-            for (priority, running, name) in debug_goals(m.species, m.live_goals()) {
+            for (priority, running, name) in debug_goals(m.goals_species(), m.live_goals()) {
                 goals.push(DebugGoal { priority: priority, running: running, name: name.copy() })
             }
             out = some(DebugValue.Goals(goals))
@@ -32672,6 +32728,31 @@ impl Network {
         }
     }
 
+    pub fn mobs_for_test(self, d: usize) -> Mobs {
+        return self.world.mobs[d].copy()
+    }
+
+    /// The biomes' names, in the order of `Mobs.by_biome`.
+    pub fn biome_names_for_test(self) -> List<String> {
+        var out = List<String>()
+        let r = self.world.registries else return out
+        let at = r.value.find(String("worldgen/biome")) else return out
+        for i in 0..r.value.synced[at].full.len() { out.push(r.value.synced[at].network_name(i) ?? String()) }
+        return out
+    }
+
+    /// The number of the mob type `name` a plugin registers.
+    pub fn plugin_mob_for_test(self, name: str) -> i32 {
+        let (id, _) = self.plugin_mob_named(String(name)) else panic("no {name}")
+        return i32.wrap(id)
+    }
+
+    /// `mobs` as what spawns by itself in the level `d` from now on.
+    pub fn lend_mobs_for_test(mut self, d: usize, mobs: own Mobs) {
+        self.world.mobs[d] = mobs
+        self.spawn_mobs_shared.clear()
+    }
+
     pub fn entity_type_for_test(mut self, name: str) -> i32 {
         return self.entity_type(name)
     }
@@ -40396,7 +40477,7 @@ impl Network {
             var types = Map<u32, [List<(usize, u64)>; 2]>()
             if let driver = self.driver.value {
                 for (target, find, price) in driver.host.pathfinding_chains() {
-                    let kind = self.entity_type_id(target) else continue
+                    let kind = self.claimed_type(target) else continue
                     var first = List<(usize, u64)>()
                     var second = List<(usize, u64)>()
                     for (slot, handle) in find { first.push((slot, handle.raw)) }
@@ -40420,8 +40501,8 @@ impl Network {
         if let driver = self.driver.value {
             if driver.host.has_mob_ai() {
                 for (target, chain, replaced) in driver.host.mob_ai_chains() {
-                    let s = species_named(target) else continue
-                    claimed.push((s, claims_of(chain, replaced)))
+                    let key = self.mob_key_named(target) else continue
+                    claimed.push((key, claims_of(chain, replaced)))
                 }
             }
         }
@@ -41499,11 +41580,14 @@ impl Network {
                 }
             }
         }
-        // The old mobs field only names built-in entity types, even on a list shared with types.
+        // The old mobs field only names entity types, a plugin's too (CAL-2193), even on a list shared
+        // with types.
         var mobs = Map<String, i32>()
         if let at = entities {
             for name in given.value.named(mobs: true) {
-                if let id = registries.value.builtin[at].id_named(name) { mobs.insert(name.copy(), id) }
+                if let id = registries.value.builtin[at].id_named(name) { mobs.insert(name.copy(), id) } else if let r = self.world.custom_entities {
+                    if let e = r.value.named(REGISTRY_ENTITY_TYPE, name) { mobs.insert(name.copy(), i32.wrap(e.id)) }
+                }
             }
         }
         var guards = given.value.copy()
@@ -41930,7 +42014,7 @@ impl Network {
                     chains.every = layers
                     asks.any = mask
                 }
-            } else if let kind = self.entity_type_id(target) {
+            } else if let kind = self.claimed_type(target) {
                 typed.push((kind, layers, mask))
             }
         }
@@ -44555,6 +44639,8 @@ impl Network {
         var dim = dimension
         let key = dim.id.to_string()
         var level = Level.new(self.world.settings.server_view(), self.world.settings.simulation_distance)
+        // A separately opened store or template has no flat neighbour history of its own.
+        level.flat_blending_allowed = false
         level.brain_edits = self.brain_table.copy()
         level.set_player_loads(usize.wrap(self.world.settings.player_chunk_loads))
         level.hold_light_steps(self.world.settings.rig_gate)
@@ -44831,6 +44917,12 @@ impl Network {
         let light = LightStates.with_table(some(table.copy()))
         var world = self.world.copy()
         world.install_registry_tables(tables.value, try natural_source(registries.value, table))
+        // Recipe displays keep the bytes of vanilla item views. Prepare them with the
+        // candidate defaults too, leaving the published book alone if a fence fails.
+        if custom.value.edited_items() and world.recipes != none {
+            var ignored = List<Entry>()
+            world.recipes = some(self.build_recipes(registries.value, mut ignored))
+        }
         var contexts = List<ChunkContext>()
         for d in 0..self.levels.len() {
             let old = self.levels[d].chunks_saved_with() ?? world.dims[d].context.copy() else fail "dimension {d} has no chunk context"
@@ -44872,10 +44964,15 @@ impl Network {
         self.placing = none
         self.ready_loot = none
         self.refresh_station_loot()
+        // A batch may have updated item defaults before its last plugin added entries.
+        // Use the final tables for every level and any modded recipe stream.
+        self.forget_crafts()
+        self.bind_plugin_recipes()
         let facts = self.world.natural!.facts.with_hooked_neighbours(self.rule_hooked.copy())
         let block_entities = self.world.block_entity_registries()
         for level in mut self.levels {
             level.custom_block_entities = block_entities.copy()
+            if level.recipes != none { level.recipes = self.world.recipes.copy() }
             level.retagged(facts)
             level.climate = self.world.climate.copy()
             level.clear_packets()
@@ -45020,6 +45117,13 @@ impl Network {
         self.send_active_effects(mut con)
         self.send_post_effects(mut con)
         self.send_inventory(mut con)
+        // The new Play listener starts with no cooldowns. Keep the player's original end
+        // ticks, even if their item's next use now has a different duration.
+        let remaining = con.player.cooldowns.copy()
+        for cooldown in remaining.entries {
+            let ticks = cooldown.end - remaining.ticks
+            if ticks > 0 { self.cooldown_told(mut con, cooldown.group, ticks) }
+        }
         con.player.status.sent_xp = -1
         con.player.status.sent_health = -1.0f32
         con.player.status.sent_food = -1
@@ -49768,8 +49872,10 @@ impl Network {
             self.reading_at = self.reading_child(Step.Field(String("Entity")))
         }
         self.vehicle_seen = some(List<(i64, i64)>())
+        self.keeping = true
         self.plugin_entity_gone = false
         let group = self.entities_with_riders(d, entity, mut lines)
+        self.keeping = false
         let seat_gone = self.plugin_entity_gone
         self.vehicle_seen = none
         self.reading_at = vehicle_at
@@ -49786,6 +49892,7 @@ impl Network {
         if group.is_empty() {
             return
         }
+        self.keep_missing(d, group)
         if read_id(group[0]) == none {
             // An unsimulated root vehicle cannot attach the player, matching
             // `ServerPlayer.loadAndSpawnParentVehicle`'s discard when `!this.isPassenger()` (CAL-1434).
@@ -49814,6 +49921,15 @@ impl Network {
         }
         if con.player.vehicle == none {
             self.logs.push(Entry.warn(String("Couldn't reattach entity to player")))
+            // Where they sat on one whose plugin isn't here, what carried that stays, with all else on
+            // it (D2726).
+            if let u = attach {
+                for one in group {
+                    if let ReadEntity.Kept(tag) = one {
+                        if carries_uuid(tag, u) { return }
+                    }
+                }
+            }
             // Where a plugin's entity among them can't be read, the rest stay without it (CAL-3408).
             if seat_gone { return }
             var after = self.take_entities(d)
@@ -49827,6 +49943,36 @@ impl Network {
             }
             self.put_entities(d, after)
         }
+    }
+
+    // Those of `group`, what a joining player saved they rode, whose plugin isn't here, kept with
+    // their chunk from now on, as the player's own file loses them (D2726). One that's kept there
+    // already, as a hot restart's player saved it in both, isn't kept twice.
+    fn keep_missing(mut self, d: usize, group: List<ReadEntity>) {
+        for one in group {
+            let ReadEntity.Kept(Tag.Compound(m)) = one else continue
+            if self.missing_type(m) == none { continue }
+            let uuid = uuid_of(m, "UUID")
+            let es = self.take_entities(d)
+            var there = false
+            for (_, tag) in es.kept {
+                let Tag.Compound(other) = tag else continue
+                if uuid != none and uuid_of(other, "UUID") == uuid { there = true }
+            }
+            self.put_entities(d, es)
+            if not there { self.add_read(d, one, loaded: true) }
+        }
+    }
+
+    // The type of the entity `tag` saves, where a plugin has had it in this world and none that's
+    // here registers it (D2726).
+    fn missing_type(self, tag: JavaHashMap<String, Tag>) -> String? {
+        let Tag.Str(id) = tag.find("id") else return none
+        if not self.world.plugin_types.has(id) { return none }
+        if let r = self.world.custom_entities {
+            if r.value.named(REGISTRY_ENTITY_TYPE, id) != none { return none }
+        }
+        return some(id.copy())
     }
 
     // The serial of the player of the UUID `owner` in the world, `Player.serial`, 0 for none or
@@ -73334,7 +73480,9 @@ impl Network {
                     match Identifier.read_codec(s.copy()) {
                         ok(id) => {
                             full = id.to_string()
-                            if not self.entity_type_known(full.copy()) {
+                            // One of a plugin's that isn't `summonable` is a type too (CAL-2193).
+                            let of_plugin = self.plugin_mob_named(full.copy()) != none or self.custom_type(full.copy()) != none
+                            if not of_plugin and not self.entity_type_known(full.copy()) {
                                 wrong = "Unknown registry key in ResourceKey[minecraft:root / minecraft:entity_type]: {full}"
                             }
                         },
@@ -73614,17 +73762,18 @@ impl Network {
         // nothing, `EntityType.by` (CAL-503).
         let ok(entity_id) = Identifier.read_codec(given) else return none
         let name = entity_id.to_string()
-        if not self.entity_type_known(name.copy()) {
+        if not self.spawns_named(name.copy()) {
             return none
         }
-        let species = species_named(name.copy()) else {
+        let species = self.mob_species(name.copy()) else {
             return self.trial_spawn_entity(d, f, x, y, z, spawn, entity, name, range, ominous)
         }
         if not self.items_ready() or not self.living_ready(d) or not self.mob_facts_ready() {
             return none
         }
         let custom = custom_rules_of(spawn)
-        let type_id = self.entity_type_of(name.copy())
+        let rules_of = self.made_like(name.copy())
+        let type_id = self.entity_type_of(rules_of)
         let n = self.world.natural.take() else return none
         var random = self.levels[d].lend_random()
         let (sx, sy, sz) = spawner_place(entity, mut random, x, y, z, range)
@@ -73649,7 +73798,8 @@ impl Network {
         }
         let (bx, by, bz) = (mth_floor(sx), mth_floor(sy), mth_floor(sz))
         let players = self.level_players(d)
-        let place = self.spawn_place(d, players, List<i32>())
+        var place = self.spawn_place(d, players, List<i32>())
+        place.guarded_as = self.guarded_as(name.copy())
         let ruled = match spawner_rules(n, self.world.mobs[d], place, mut self.levels[d], type_id, bx, by, bz, mut random, true) {
             ok(r) => r,
             err(thrown) => {
@@ -73817,14 +73967,15 @@ impl Network {
             return none
         }
         let custom = custom_rules_of(spawn)
-        let type_id = self.entity_type_of(name.copy())
+        let type_id = self.unplaced_type(name.copy())
         let n = self.world.natural.take() else return none
         var random = self.levels[d].lend_random()
         let (sx, sy, sz) = spawner_place(entity, mut random, x, y, z, range)
         self.levels[d].give_back_random(random)
         // `noCollision`, whose entities with hard collision, boats and shulkers, count as a
         // mob's do (CAL-747).
-        var allowed = spawn_box_free(n, self.levels[d], spawn_box(n, type_id, sx, sy, sz)) and self.no_hard_box(d, spawn_box(n, type_id, sx, sy, sz))
+        let room = self.custom_box(name.copy(), sx, sy, sz) ?? spawn_box(n, type_id, sx, sy, sz)
+        var allowed = spawn_box_free(n, self.levels[d], room) and self.no_hard_box(d, room)
         if allowed {
             if self.movement == none {
                 self.movement = some(MovementStates.new(f))
@@ -73839,7 +73990,8 @@ impl Network {
         if allowed {
             if let (block, sky) = custom {
                 let players = self.level_players(d)
-                let place = self.spawn_place(d, players, List<i32>())
+                var place = self.spawn_place(d, players, List<i32>())
+                place.guarded_as = self.guarded_as(name.copy())
                 allowed = custom_spawn_ok(n, place, self.levels[d], type_id, block, sky, bx, by, bz)
             }
         }
@@ -75728,17 +75880,20 @@ impl Network {
         // off, `EntityType.by` (CAL-503).
         let ok(entity_id) = Identifier.read_codec(given) else return SPAWN_STOPPED
         let name = entity_id.to_string()
-        if not self.entity_type_known(name.copy()) {
+        if not self.spawns_named(name.copy()) {
             return SPAWN_STOPPED
         }
-        let species = species_named(name.copy()) else {
+        let species = self.mob_species(name.copy()) else {
             return self.spawner_try_entity(d, x, y, z, next, entity, name, spread, most)
         }
+        // Its own kind, which a plugin's mob isn't of its base's.
+        let key = self.mob_key_named(name.copy()) ?? species
         let custom = custom_rules_of(next)
         if not self.items_ready() or not self.living_ready(d) or not self.mob_facts_ready() {
             return SPAWN_MISSING
         }
-        let type_id = self.entity_type_of(name.copy())
+        let rules_of = self.made_like(name.copy())
+        let type_id = self.entity_type_of(rules_of)
         let n = self.world.natural.take() else return SPAWN_MISSING
         var random = self.levels[d].lend_random()
         let (sx, sy, sz) = spawner_place(entity, mut random, x, y, z, spread)
@@ -75749,7 +75904,8 @@ impl Network {
         }
         let (bx, by, bz) = (mth_floor(sx), mth_floor(sy), mth_floor(sz))
         let players = self.level_players(d)
-        let place = self.spawn_place(d, players, List<i32>())
+        var place = self.spawn_place(d, players, List<i32>())
+        place.guarded_as = self.guarded_as(name.copy())
         var ruled: bool? = none
         if let (block, sky) = custom {
             ruled = some(custom_spawn_ok(n, place, self.levels[d], type_id, block, sky, bx, by, bz))
@@ -75820,7 +75976,7 @@ impl Network {
             mob.living.snap_to(sx, sy, sz, turn, pitch)
             let es = self.take_entities(d)
             let about = Aabb { min_x: f64(x - spread), min_y: f64(y - spread), min_z: f64(z - spread), max_x: f64(x + 1 + spread), max_y: f64(y + 1 + spread), max_z: f64(z + 1 + spread) }
-            let near = es.list.mobs_of_kind_in(about, species)
+            let near = es.list.mobs_of_kind_in(about, key)
             self.put_entities(d, es)
             if near < usize.wrap(most) {
                 let yaw = random.next_float() * 360.0f32
@@ -75880,7 +76036,7 @@ impl Network {
                 }
             }
             for m in made {
-                if m.species == species and main < 0 {
+                if m.kind_key() == key and main < 0 {
                     main = m.living.body.id
                 }
                 self.add_mob_for(d, m.copy(), SPAWN_REASON_SPAWNER)
@@ -75932,16 +76088,18 @@ impl Network {
         if not self.items_ready() or not self.living_ready(d) {
             return SPAWN_MISSING
         }
-        let type_id = self.entity_type_of(name.copy())
+        let type_id = self.unplaced_type(name.copy())
         let n = self.world.natural.take() else return SPAWN_MISSING
         var random = self.levels[d].lend_random()
         let (sx, sy, sz) = spawner_place(entity, mut random, x, y, z, spread)
         self.levels[d].give_back_random(random)
-        var allowed = spawn_box_free(n, self.levels[d], spawn_box(n, type_id, sx, sy, sz)) and self.no_hard_box(d, spawn_box(n, type_id, sx, sy, sz))
+        let room = self.custom_box(name.copy(), sx, sy, sz) ?? spawn_box(n, type_id, sx, sy, sz)
+        var allowed = spawn_box_free(n, self.levels[d], room) and self.no_hard_box(d, room)
         if allowed {
             if let (block, sky) = custom {
                 let players = self.level_players(d)
-                let place = self.spawn_place(d, players, List<i32>())
+                var place = self.spawn_place(d, players, List<i32>())
+                place.guarded_as = self.guarded_as(name.copy())
                 allowed = custom_spawn_ok(n, place, self.levels[d], type_id, block, sky, mth_floor(sx), mth_floor(sy), mth_floor(sz))
             }
         }
@@ -82614,7 +82772,8 @@ impl Network {
             if let (_, gone) = self.blast_source { by = gone.kind.copy() }
         }
         if entity < 0 and self.levels[d].guards_typed() { entity = self.entity_number(by) }
-        let kind = match by {
+        // A plugin's creeper's as a creeper's (CAL-3393).
+        let kind = match self.made_like(by.copy()) {
             "minecraft:tnt" => CAUSE_TNT,
             "minecraft:tnt_minecart" => CAUSE_TNT,
             "minecraft:creeper" => CAUSE_CREEPER,
@@ -95143,16 +95302,23 @@ impl Network {
                     }
                 }
                 roots.reverse()
+                self.keeping = true
                 while let root = roots.pop() {
                     self.reading_at = root.reporter
                     entities.extend(linked(self.entities_placed_in(d, root, mut lines)))
                 }
+                self.keeping = false
                 self.reading_at = 0
                 let problems = self.read_problems.take() ?? chunk.problems.copy()
                 if let line = problems.close(entity_logger()) {
                     lines.push(line)
                 }
-                let what = kinds_kept(entities)
+                var missing = List<String>()
+                for e in entities {
+                    let ReadEntity.Kept(Tag.Compound(tag)) = e else continue
+                    if let name = self.missing_type(tag) { if not missing.contains(name) { missing.push(name) } }
+                }
+                let what = kinds_kept(entities, missing)
                 if not what.is_empty() {
                     let world = self.world.dims[d].id.to_string()
                     lines.push(Entry.error(log_entities_unread(Locale.En, pos.x, pos.z, world, what)).calcite(Look.Words(log_entities_unread(self.locale, pos.x, pos.z, world, what))))
@@ -95283,6 +95449,17 @@ impl Network {
             if not of_a_plugin(bare) { return (none, []) }
             self.plugin_entity_gone = true
             return (none, riders.filter(|r| if let Tag.Compound(m) = r { m.contains("Pos") } else { false }))
+        }
+        if let ReadEntity.Kept(_) = root {
+            if let name = self.missing_type(bare) {
+                // It stays saved with what rides it, all out of the world, and takes no IDs (D2726).
+                let whole = Tag.Compound(original ?? bare)
+                if not self.keeping { return (none, []) }
+                if self.world.plugin_types.first_told(name) {
+                    lines.push(Entry.warn(log_type_missing(Locale.En, name)).calcite(Look.Words(log_type_missing(self.locale, name))))
+                }
+                return (some(ReadEntity.Kept(whole)), [])
+            }
         }
         // Where a joining player's saved vehicle is read, one whose UUID is loaded already, or
         // was read before it there, isn't added, `addWithUUID`, so what rides it isn't read,
@@ -95539,6 +95716,11 @@ impl Network {
         // Unknown types and `minecraft:player` (`createNothing`) are skipped by `EntityType.create`
         // without allocating an ID or loading passengers (CAL-1434).
         let plugin_mob = self.plugin_mob_named(type_id.copy()) != none
+        // One whose plugin isn't here stays saved, where it's read from a chunk or with a player, and
+        // `entity_placed` sees to it (D2726).
+        if self.keeping and self.missing_type(tag) != none {
+            return some(ReadEntity.Kept(Tag.Compound(tag)))
+        }
         if type_id == "minecraft:player" or (not plugin_mob and not self.entity_type_known(type_id.copy())) {
             if type_id != "minecraft:player" {
                 let wrong = "Unknown registry key in ResourceKey[minecraft:root / minecraft:entity_type]: {type_id}"
@@ -97309,10 +97491,14 @@ impl Network {
     // plugin registers it, or it's no mob.
     fn plugin_mob_named(self, name: String) -> (u32, MobDef)? {
         let r = self.world.custom_entities else return none
-        let e = r.value.named(REGISTRY_ENTITY_TYPE, name) else return none
-        let PluginDef.Entity(def) = e.def else return none
-        let mob = def.mob else return none
-        return some((e.id, mob.copy()))
+        return r.value.mob_named(name)
+    }
+
+    // The ID of the entity type `name` a claim names, vanilla's or a plugin's mob's (CAL-3391).
+    fn claimed_type(self, name: String) -> u32? {
+        if let id = self.entity_type_id(name.copy()) { return some(id) }
+        let (id, _) = self.plugin_mob_named(name) else return none
+        return some(id)
     }
 
     // The species of the mob type `name`, vanilla's or a plugin's.
@@ -97327,6 +97513,36 @@ impl Network {
         if let s = species_named(name.copy()) { return some(s) }
         let (kind, _) = self.plugin_mob_named(name) else return none
         return some(plugin_key(kind))
+    }
+
+    // Whether a spawn egg, a spawner or a trial spawner that names the type `name` spawns it: any
+    // of vanilla's, and a plugin's that's `summonable` (CAL-2193).
+    fn spawns_named(mut self, name: String) -> bool {
+        return self.entity_type_known(name.copy()) or self.plugin_summonable(name)
+    }
+
+    // The type guards know a plugin's entity of the type `name` by, and whether it's a monster's;
+    // none for vanilla's (CAL-2193).
+    fn guarded_as(self, name: String) -> (i32, bool)? {
+        if name.starts_with("minecraft:") { return none }
+        let r = self.world.custom_entities else return none
+        let e = r.value.named(REGISTRY_ENTITY_TYPE, name) else return none
+        let PluginDef.Entity(def) = e.def else return none
+        return some((i32.wrap(e.id), def.category == category_names()[usize.wrap(MONSTER)]))
+    }
+
+    // The type whose category and spawn rules go for the type `name`, which is no mob's: its own, or
+    // for a plugin's a marker's, which has none (CAL-2193).
+    fn unplaced_type(mut self, name: String) -> i32 {
+        let of_plugin = self.custom_type(name.copy()) != none
+        return self.entity_type_of(if of_plugin { String("minecraft:marker") } else { name.copy() })
+    }
+
+    // The box of a plugin's entity of the type `name` at x, y, z, none for any other type (CAL-2193).
+    fn custom_box(self, name: String, x: f64, y: f64, z: f64) -> Aabb? {
+        let (_, _, facts) = self.custom_type(name) else return none
+        let half = f64(facts.width / 2.0f32)
+        return some(Aabb { min_x: x - half, min_y: y, min_z: z - half, max_x: x + half, max_y: y + f64(facts.height), max_z: z + half })
     }
 
     // The type `name`, or a plugin's mob's base, whose rules it's made by.
@@ -116346,9 +116562,20 @@ impl Network {
         } else if kind == "minecraft:end_crystal" or kind == "minecraft:armor_stand" or kind == "minecraft:painting" or kind.ends_with("_boat") or kind.ends_with("_raft") or kind.ends_with("minecart") {
             stack = some(item_stack(kind.copy()))
         } else if mob or kind == "minecraft:ender_dragon" {
-            let egg = "{kind}_spawn_egg"
-            if items.builtin_id("item", egg.copy()) != none {
+            // A plugin's own egg for its mob, by its name, or its base's, which then names it, as no
+            // egg does by itself (CAL-2193).
+            let own_egg = "{kind}_spawn_egg"
+            let has_own = items.builtin_id("item", own_egg.copy()) != none
+            let egg = if has_own { own_egg } else { "{self.made_like(kind.copy())}_spawn_egg" }
+            if has_own or items.builtin_id("item", egg.copy()) != none {
                 stack = some(item_stack(egg))
+            }
+            if not has_own and self.plugin_mob_named(kind.copy()) != none {
+                if let plain = stack.take() {
+                    var data = JavaHashMap<String, Tag>()
+                    data.insert(String("id"), Tag.Str(kind.copy()))
+                    stack = some(set_stack_component(items, plain, String("minecraft:entity_data"), Tag.Compound(data)))
+                }
             }
         } else if kind == "minecraft:cushion" {
             // `Cushion.getPickResult`: a cushion of its colour (CAL-469).
@@ -120113,8 +120340,9 @@ impl Network {
             kind = es.list.blast_kind(id) ?? (es.list.ridden_kind(id) ?? String())
             self.put_entities(d, es)
         }
+        let like = self.made_like(kind)
         for k in ["minecraft:tnt", "minecraft:creeper", "minecraft:wither_skull", "minecraft:wither", "minecraft:tnt_minecart"] {
-            if kind == k {
+            if like == k {
                 return true
             }
         }
@@ -128263,6 +128491,18 @@ impl Network {
             self.send_inventory(mut con)
             return true
         }
+        // The `interact` of a plugin's mob before all its base does, which only runs where its plugin
+        // didn't handle it (CAL-3391). The client has done what its base does by itself, so where
+        // that isn't done its inventory is sent again.
+        if let (kind, callbacks) = self.entities[d]!.value!.list.mob_callbacks(p.entity_id) {
+            if callbacks & ENTITY_INTERACT != 0 {
+                let handled = self.entity_interact_callback(mut con, d, p.entity_id, kind, hand, secondary, p.rest)
+                if handled or con.player.awaiting or con.player.dim != d or not player_alive(con) or not self.entity_interact_in_reach(con, d, p.entity_id) {
+                    self.send_inventory(mut con)
+                    return true
+                }
+            }
+        }
         var es = self.take_entities(d)
         var mob = es.list.lend_mob(p.entity_id) else {
             if let knot = es.list.lend_knot(p.entity_id) {
@@ -128392,7 +128632,7 @@ impl Network {
                     }
                 }
             }
-            if species_named(egg_type) == some(mob.species) and mob.plugin == none {
+            if self.mob_key_named(egg_type.copy()) == some(mob.kind_key()) and self.spawns_named(egg_type) {
                 // The rabbits the biome at its block gives, which a rabbit's baby's variant may
                 // be drawn by, and its level's random, which that and a frog's draw from (CAL-1205).
                 var rabbits = 0
@@ -149705,6 +149945,14 @@ impl Network {
         self.apply_virtual_ops()
     }
 
+    /// How many path costs plugins set for the mob `id` of the level `d` (CAL-3391).
+    pub fn mob_pins_for_test(mut self, d: usize, id: i32) -> usize {
+        let es = self.take_entities(d)
+        let count = es.list.mob(id).live_navigation().pins.len()
+        self.put_entities(d, es)
+        return count
+    }
+
     /// The mob `id` of the level `d`: its goals and target goals, whole, and whether it walks a path
     /// (CAL-1853).
     pub fn mob_goals_for_test(mut self, d: usize, id: i32) -> (GoalSelector, GoalSelector, bool) {
@@ -149799,7 +150047,7 @@ impl Network {
                 for i in 0..entries.len() {
                     let (_, _, held) = entries[i]
                     if let goal = held {
-                        if at == none and edit_name(m.species, goal) == name { at = some(i) }
+                        if at == none and edit_name(m.goals_species(), goal) == name { at = some(i) }
                     }
                 }
             }
@@ -161294,7 +161542,7 @@ impl Network {
     fn spawn_from_item(mut self, d: usize, f: Facts, name: String, held: Tag, x: i32, y: i32, z: i32, move_down: bool, moved_up: bool, bucket: bool, con: mut Connection) -> bool {
         // A type that isn't a mob, `other_from_item`, its `entity_data` taken whatever it's of
         // where the player's an operator, `isOp` (CAL-528), seen by them too.
-        if not bucket and species_named(name.copy()) == none {
+        if not bucket and self.mob_species(name.copy()) == none {
             let op = self.con_is_op(con)
             let (spawned, id) = self.other_from_item(d, f, name, held, x, y, z, move_down, moved_up, op)
             if let seen = id {
@@ -161336,7 +161584,7 @@ impl Network {
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
         // A type that isn't a mob, by no one, `other_from_item` (CAL-528).
-        if not bucket and species_named(name.copy()) == none {
+        if not bucket and self.mob_species(name.copy()) == none {
             _ = self.other_from_item(d, f, name, held, x, y, z, move_down, false, false)
             self.send_level_events(d)
             return
@@ -161368,7 +161616,8 @@ impl Network {
             self.levels[d].unimplemented(String("A mob spawned from an item without its facts"))
             return none
         }
-        let entity = self.entity_type_of(name.copy())
+        let of_plugin = self.plugin_mob_named(name.copy())
+        let entity = if let (own_type, _) = of_plugin { i32.wrap(own_type) } else { self.entity_type_of(name.copy()) }
         // Its difficulty's looked up below, where it is by then.
         let unknown = LocalDifficulty { base: self.difficulty_in(d), effective: 0.0f32 }
         var o = Occasion { monsters: self.enemies_in(d), ominous_layers: self.ominous_layers(), local: unknown, halloween: self.is_halloween(), natural: false, bucket: bucket, game_time: self.levels[d].game_time }
@@ -161377,6 +161626,7 @@ impl Network {
         maker.seeds = self.lend_seeds()
         maker.lf = self.living_facts.take()
         maker.facts = self.mob_facts.take()
+        if let (_, mob_def) = of_plugin { maker.kinds.push((entity, mob_def.species)) }
         let made = maker.make(entity, f64(x) + 0.5, f64(y) + 1.0, f64(z) + 0.5)
         if let m = made {
             var mob = m
@@ -161526,10 +161776,10 @@ impl Network {
     // `addFreshEntityWithPassengers`, one Calcite keeps but doesn't run kept. Whether it was made,
     // and its ID where it's one the level runs.
     fn other_from_item(mut self, d: usize, f: Facts, name: String, held: Tag, x: i32, y: i32, z: i32, move_down: bool, moved_up: bool, op: bool) -> (bool, i32?) {
-        if name == "minecraft:player" or not self.entity_type_known(name.copy()) {
+        if name == "minecraft:player" or not self.spawns_named(name.copy()) {
             return (false, none)
         }
-        let type_id = self.entity_type_of(name.copy())
+        let type_id = self.unplaced_type(name.copy())
         let all = type_facts()
         let tf = all[usize.wrap(type_id)]
         if self.difficulty_in(d) == Difficulty.Peaceful and tf.flags & PEACEFUL == 0 {
@@ -161539,7 +161789,8 @@ impl Network {
         var y_off = 0.0
         if move_down {
             let hw = f64(tf.half_width)
-            let body = Aabb { min_x: cx - hw, min_y: f64(y) + 1.0, min_z: cz - hw, max_x: cx + hw, max_y: f64(y) + 1.0 + f64(tf.height), max_z: cz + hw }
+            let of_type = Aabb { min_x: cx - hw, min_y: f64(y) + 1.0, min_z: cz - hw, max_x: cx + hw, max_y: f64(y) + 1.0 + f64(tf.height), max_z: cz + hw }
+            let body = self.custom_box(name.copy(), cx, f64(y) + 1.0, cz) ?? of_type
             y_off = self.egg_y_offset(d, f, x, y, z, moved_up, body)
         }
         var random = self.levels[d].lend_random()
@@ -161658,7 +161909,7 @@ impl Network {
             return false
         }
         let Tag.Str(kind) = egg["id"] else return false
-        if not made_on_named(self.difficulty_in(d), kind.copy()) {
+        if not self.spawns_named(kind.copy()) or not made_on_named(self.difficulty_in(d), self.made_like(kind.copy())) {
             return false
         }
         let shared = self.levels[d].shared_env() else return false
@@ -162618,6 +162869,7 @@ impl Network {
             return false
         }
         let Tag.Str(kind) = data["id"] else return false
+        if not self.spawns_named(kind.copy()) { return false }
         if not self.spawn_from_item(d, f, kind, held.copy(), x, y, z, move_down, moved_up, false, mut con) {
             return false
         }
@@ -176981,7 +177233,8 @@ fn plugin_mobs_of(r: PluginRegistries) -> PluginMobs {
     for e in r.custom(REGISTRY_ENTITY_TYPE) {
         let PluginDef.Entity(def) = e.def else continue
         let m = def.mob else continue
-        all.push(PluginMob { kind: e.id, name: e.name.copy(), species: m.species, base: u32.wrap(m.base), attributes: m.attributes.copy(), experience: m.experience, label: m.label.copy(), category: m.category })
+        let leaves: bool? = if m.spawns.is_empty() or m.category == type_facts()[usize.wrap(m.base)].category { none } else { some(m.category != CREATURE and m.category != MISC) }
+        all.push(PluginMob { kind: e.id, name: e.name.copy(), species: m.species, base: u32.wrap(m.base), attributes: m.attributes.copy(), experience: m.experience, label: m.label.copy(), category: m.category, callbacks: def.callbacks, goals: m.goals.copy(), sounds: m.sounds.copy(), leaves: leaves })
     }
     return PluginMobs.of(all)
 }

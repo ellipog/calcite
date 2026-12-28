@@ -7,7 +7,7 @@ description: Zasady działania API wtyczek Calcite, w tym konwencja wywołań, w
 
 Wygenerowano za pomocą tools/gen_plugin_abi.calx na podstawie plugins/api/v1/calcite_v1.toml. Nie edytuj.
 
-Wersja 1.50 na podstawie [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Opis projektu znajduje się w [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Wersja 1.54 na podstawie [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Opis projektu znajduje się w [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Stabilny, płaski interfejs ABI między Calcite a wtyczkami. Wtyczki natywne korzystają z niego przez tablicę funkcji hosta przekazaną do `calcite_v1_bind`. Wtyczki WASM importują te same funkcje z modułu `calcite_v1`. Argumentami są wyłącznie proste wartości języka C i WASM: liczby całkowite i zmiennoprzecinkowe, 64-bitowe uchwyty, token kontekstu oraz pary złożone ze wskaźnika do pamięci własnej wtyczki i długości danych.
 
@@ -49,7 +49,7 @@ Stabilny, płaski interfejs ABI między Calcite a wtyczkami. Wtyczki natywne kor
 | [Zadania](task.md) | Zadania opóźnione i cykliczne, które podążają za właścicielem między regionami. |
 | [Wiadomości](message.md) | Wiadomości przesyłane między instancjami wtyczki oraz do innych wtyczek, dostarczane w ustalonej kolejności na barierze synchronizacji (D16, D50). |
 | [Usługi](service.md) | Usługi o określonych typach, które jedna wtyczka eksportuje, a inne wywołują. Działają zarówno we wtyczkach natywnych, jak i WASM. |
-| [Własne rejestry](registry.md) | Własne wpisy rejestrów, które można jedynie dopisywać podczas ładowania wtyczki, przed wczytaniem świata. |
+| [Własne rejestry](registry.md) | Wtyczka rejestruje wpisy podczas ładowania. Nowe identyfikatory trafiają na koniec synchronizowanych rejestrów. Zasady ponownego ładowania opisano przy `registry_register` i `recipe_register`. |
 | [Funkcje dostawców](provider.md) | Zgłaszanie obsługi mechanizmów gry w celu ich opakowania lub zastąpienia oraz wywoływanie następnego dostawcy lub standardowego dostawcy gry. |
 | [Generowanie świata](worldgen.md) | Sekcje, mapy wysokości, byty i byty blokowe dostępne na danym etapie generowania chunka w kontekście generowania świata. |
 | [Obiekty wirtualne](virtual.md) | Obiekty widoczne dla wybranych graczy wyłącznie za pośrednictwem pakietów. |
