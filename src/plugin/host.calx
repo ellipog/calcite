@@ -102,6 +102,7 @@ import server.counters.{IdBlock, Seeds}
 import server.regions.{Owners}
 import server.users.{Profiles}
 import server.world_opens.{OpenRequest, WorldOpens}
+import storage.generators.{CONFIG_MAX}
 import storage.unsynced.{Unsynced}
 import storage.world_templates.{DELETE, ROLLBACK, SNAPSHOT, template_name}
 import std.bytes.{i32_le, put_u32_le, u32_le, u64_le}
@@ -145,6 +146,10 @@ const EFFECT_OVERHEAD: usize = 256
 /// What a call of a plugin with the `live` capability can use in their place. Its live calls
 /// change the world at once, and it may register a whole mod's blocks and items as it loads.
 pub const LIVE_EFFECT_BYTES: usize = 512 * 1048576
+
+/// How far above a handler's priority bit in `Registration.events` is the bit that says breaks go
+/// on without it once its plugin is disabled (CAL-3444).
+pub const SPARED_SHIFT: u32 = 8
 
 /// The most edits one call queues, for which the loader sets numbers aside.
 pub const MAX_CALL_EDITS: usize = 256
@@ -279,6 +284,8 @@ pub struct Registration {
     pub storage: Map<String, StorageClaim> = Map<String, StorageClaim>()
     pub worldgen: Map<String, Claim> = Map<String, Claim>()
     pub worldgen_stages: List<StageClaim> = []
+    /// The config it offered for each dimension, `*` for those it didn't name (CAL-3449).
+    pub worldgen_configs: Map<String, List<u8>> = Map<String, List<u8>>()
     /// The feature types it adds, by ID (CAL-2676).
     pub features: Map<String, Claim> = Map<String, Claim>()
     /// The mob types whose AI it replaces, by entity type ID (CAL-1568).
@@ -2063,6 +2070,10 @@ pub struct Bindings {
     pub anvil_worlds: bool = false
     pub generation: Shared<Generation>? = none
     pub worldgen_raw_seed: i64? = none
+    /// The plugin's config for the dimension a worldgen call is for (CAL-3449).
+    pub worldgen_config: Shared<List<u8>>? = none
+    /// While the plugin loads, the config the world keeps for each dimension it generated part of.
+    pub worldgen_kept: Shared<Map<String, List<u8>>>? = none
     pub worldgen: WorldgenCall? = none
     /// The address of the `Site` a call that places a feature has, 0 for any other call.
     pub feature_site: u64 = 0
@@ -3161,8 +3172,9 @@ pub fn reserved_only(addr: u64) -> usize? {
     return reserved
 }
 
-// Swaps the values of `a` and `b` where they are, copying nothing they hold.
-fn swap_bindings(a: mut Bindings, b: mut Bindings) {
+// Swaps the values of `a` and `b` where they are, copying nothing they hold. It does so word by word,
+// so `T` has to be some whole words long, as anything with a list in it is.
+fn swap_values<T>(a: mut T, b: mut T) {
     unsafe {
         let from = addr_of(mut a)
         let words = (from.add(1).addr() - from.addr()) / 8
@@ -3184,9 +3196,9 @@ pub fn collect_effects(addr: u64, keep: bool) -> Effects {
     var s = unsafe { state_at(addr) }
     var result = Effects()
     if s.value.effects != 0 {
-        let e = s.value.changes()
+        var e = s.value.changes()
         s.value.effects = 0
-        if keep { result = e.value.copy() }
+        if keep { swap_values(mut result, mut e.value) }
         else { result.reload_registration_rejected = e.value.reload_registration_rejected }
     }
     if keep { result.reserved = s.value.effect_most - s.value.effect_left }
@@ -6931,6 +6943,33 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
+    fn worldgen_config(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let config = if let b = s.value.bindings { b.worldgen_config.copy() } else { none }
+        unsafe { _ = s.into_ptr() }
+        let held = config else return STATUS_WRONG_PHASE
+        out = held.value.copy()
+        return STATUS_OK
+    }
+
+    fn worldgen_config_offer(mut self, ctx: CtxToken, dimension: String, config: List<u8>, out: mut List<u8>) -> i32 {
+        let key = if dimension.is_empty() { String("*") } else { dimension.copy() }
+        if not valid_target(key) or config.len() > CONFIG_MAX { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        if not ctx.in_load() or s.value.bindings == none {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        if not s.value.reserve(key.len() + config.len()) { return exhausted(s) }
+        out = config.copy()
+        if let all = s.value.bindings!.worldgen_kept {
+            if let kept = all.value.find(key) { out = kept.copy() }
+        }
+        var e = s.value.registration()
+        if let reg = mut e.value.load { reg.worldgen_configs.insert(key, config.copy()) }
+        return leave(s, e, STATUS_OK)
+    }
+
     fn worldgen_density(mut self, ctx: CtxToken, function: AbiHandle, x: i32, y: i32, z: i32, out: mut f64) -> i32 {
         let gen = self.generation() else return STATUS_WRONG_PHASE
         let name = self.entry_name(function, REGISTRY_DENSITY_FUNCTION) else return STATUS_BAD_HANDLE
@@ -9022,6 +9061,30 @@ impl HostV1 for CoreHost {
         if not filter.is(HANDLE_FILTER) { return STATUS_BAD_HANDLE }
         if not filterable(event) { return STATUS_BAD_ARGUMENT }
         return self.subscribe(ctx, event, priority, some(filter), mut out)
+    }
+
+    fn event_set_required(mut self, ctx: CtxToken, event: u32, priority: u32, required: bool) -> i32 {
+        _ = ctx
+        if event != EVENT_PLAYER_BREAK_CHECK { return STATUS_UNSUPPORTED }
+        // An observer never stops a break.
+        if priority >= PRIORITY_OBSERVE { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        if s.value.bindings == none {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        var e = s.value.registration()
+        let status = if let reg = mut e.value.load {
+            let mask = reg.events.get(event) ?? 0
+            let spared = 1u32 << (priority + SPARED_SHIFT)
+            if mask & (1u32 << priority) == 0 {
+                STATUS_NOT_FOUND
+            } else {
+                reg.events.insert(event, if required { mask & ~spared } else { mask | spared })
+                STATUS_OK
+            }
+        } else { panic("no load") }
+        return leave(s, e, status)
     }
 
     fn event_cancel(mut self, ctx: CtxToken, cancelled: bool) -> i32 {
@@ -11123,21 +11186,21 @@ impl HostBox {
     /// calls it reads nothing of it meanwhile (CAL-2676).
     pub fn lend(mut self, bindings: mut Bindings, epoch: u64) -> u64 {
         if self.state.value.bindings == none { self.state.value.bindings = some(Bindings.empty(none)) }
-        if let there = mut self.state.value.bindings { swap_bindings(mut there, mut bindings) }
+        if let there = mut self.state.value.bindings { swap_values(mut there, mut bindings) }
         self.state.value.reload_epoch = epoch
         return self.ctx.value.state
     }
 
     /// Ends the invocation `lend` began, and gives `bindings` back.
     pub fn end_lent(mut self, bindings: mut Bindings) {
-        if let there = mut self.state.value.bindings { swap_bindings(mut there, mut bindings) }
+        if let there = mut self.state.value.bindings { swap_values(mut there, mut bindings) }
         self.state.value.end_lent()
     }
 
     /// Swaps what `lend` lent with `bindings`, which has what was here before it, in the middle of the
     /// invocation: called twice, it's as it was (CAL-2676).
     pub fn swap_lent(mut self, bindings: mut Bindings) {
-        if let there = mut self.state.value.bindings { swap_bindings(mut there, mut bindings) }
+        if let there = mut self.state.value.bindings { swap_values(mut there, mut bindings) }
     }
 
     /// Has what's left of the invocation under way read `rows` and `rules`.

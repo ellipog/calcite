@@ -73,7 +73,7 @@ import storage.regions.{ChunkRead, StartsScan, encode_tag, read_root_cut, unpack
 import storage.section_delta.{MAX_SECTION_PAYLOAD, SectionState, read_section_state, validate_section_snapshot, validate_zstd_frame}
 import storage.store.{MUTATE_BATCH_BYTES, MUTATE_BATCH_MAX, RecordKind, RecordSaver, RecordStore, StoreId, WriteFailures, take_late}
 import world.biome_palette.{BiomeContainer}
-import world.block_entity_updates.{pos_from_tag, saved_block_entities, saved_block_entities_in}
+import world.block_entity_updates.{pos_from_tag}
 import world.vibrations.{Carried as VibCarried}
 import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, TickBits, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.collision.{CollisionStates}
@@ -1070,10 +1070,17 @@ pub struct Whole {
     pub handed: u64 = 0
     /// Optional shared base block-entity map and lightweight per-tick patches materialized on the
     /// saver/journal worker threads instead of blocking the main tick thread.
-    pub be_base: Shared<OpenHashMap<BlockPos, Tag>>? = none
+    pub be_base: Shared<SharedBlockEntities>? = none
     pub be_vib_patches: List<VibrationPatch> = List<VibrationPatch>()
     pub be_hopper_cd: List<(BlockPos, i32)> = List<(BlockPos, i32)>()
     pub be_order: List<BlockPos>? = none
+}
+
+/// Immutable per-chunk block entity snapshot preserving the source `OpenHashMap` iteration order
+/// alongside O(1) position lookups.
+pub struct SharedBlockEntities {
+    pub entries: OpenHashMap<BlockPos, Shared<Tag>> = OpenHashMap<BlockPos, Shared<Tag>>()
+    pub order: List<BlockPos> = List<BlockPos>()
 }
 
 /// A chunk's save, and how its level's chunks are saved.
@@ -1126,12 +1133,6 @@ impl Whole {
 
     fn resolved_block_entities(self) -> List<Tag> {
         let base = self.be_base else return List<Tag>()
-        if self.be_vib_patches.is_empty() and self.be_hopper_cd.is_empty() {
-            if let o = self.be_order {
-                return saved_block_entities_in(base.value, o.copy())
-            }
-            return saved_block_entities(base.value)
-        }
         var vib_map = OpenHashMap<BlockPos, VibrationPatch>()
         for vp in self.be_vib_patches {
             vib_map.insert(vp.pos, vp.copy())
@@ -1141,20 +1142,20 @@ impl Whole {
             cd_map.insert(pos, cd)
         }
         var out = List<Tag>()
-        out.reserve(base.value.len())
+        out.reserve(base.value.order.len())
         if let o = self.be_order {
             var seen_pos = JavaHashSet<BlockPos>()
             for pos in o {
-                if seen_pos.contains(pos) or not base.value.contains(pos) {
+                if seen_pos.contains(pos) or not base.value.entries.contains(pos) {
                     continue
                 }
                 seen_pos.insert(pos)
-                if let tag = apply_whole_be_patches(pos, base.value[pos], vib_map, cd_map) {
+                if let tag = apply_whole_be_patches(pos, base.value.entries[pos].value, vib_map, cd_map) {
                     out.push(tag)
                 }
             }
             var rest_pos = OpenHashMap<BlockPos, bool>()
-            for (pos, _) in base.value {
+            for pos in base.value.order {
                 if not seen_pos.contains(pos) {
                     rest_pos.insert(pos, true)
                 }
@@ -1164,18 +1165,18 @@ impl Whole {
                 places.insert(pos, true)
             }
             for (pos, _) in places {
-                if let tag = apply_whole_be_patches(pos, base.value[pos], vib_map, cd_map) {
+                if let tag = apply_whole_be_patches(pos, base.value.entries[pos].value, vib_map, cd_map) {
                     out.push(tag)
                 }
             }
             return out
         }
         var places = JavaHashMap<BlockPos, bool>()
-        for (pos, _) in base.value {
+        for pos in base.value.order {
             places.insert(pos, true)
         }
         for (pos, _) in places {
-            if let tag = apply_whole_be_patches(pos, base.value[pos], vib_map, cd_map) {
+            if let tag = apply_whole_be_patches(pos, base.value.entries[pos].value, vib_map, cd_map) {
                 out.push(tag)
             }
         }

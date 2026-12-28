@@ -78,7 +78,7 @@ import plugin.abi_v1.{Location, Uuid as PluginUuid, Vec3}
 import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
 import plugin.host.{BanChange, CallAside, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, WorldChange, WorldRow}
 import plugin.restore.{RestoreRequest}
-import plugin.host.{Fare, MAX_CALL_EDITS}
+import plugin.host.{Fare, MAX_CALL_EDITS, SPARED_SHIFT}
 import world.edits.{EditJob, JOB_BYTES}
 import world.guards.{GuardBox, GuardSet, Guards}
 import world.goal_names.{edit_name}
@@ -146,7 +146,7 @@ import std.plugin.{Stop, memory}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 import std.toml
-import storage.generators.{GeneratorPin, PinPart, PinProblem, PinnedDimension, compare_pins, pin_problems}
+import storage.generators.{CONFIGS_MAX, GeneratorPin, PinPart, PinProblem, PinnedDimension, compare_pins, pin_problems}
 import storage.pin.{Pin, pin_first, pin_read}
 import world.chunk.{BlockStates, Chunk}
 
@@ -476,6 +476,8 @@ pub enum Notice {
     GeneratorUnfit(String, String, String, List<String>)
     /// It generates part of these dimensions' chunks from now on: its ID and version.
     GeneratorAdded(String, String, List<String>)
+    /// It offers another config than the one these dimensions keep, which goes on: its ID (CAL-3449).
+    GeneratorConfigKept(String, List<String>)
     /// The plugins that generate these dimensions' chunks run in another order than before.
     GeneratorsReordered(List<String>)
     /// The yes of a permissions provider without `session_op` to one of Minecraft's commands didn't count, as
@@ -563,6 +565,10 @@ pub struct Plugin {
     worldgen: bool = false
     // The feature types it adds (CAL-2676).
     features: Map<String, Claim> = Map<String, Claim>()
+    // The config it offered for each dimension, `*` for those it didn't name (CAL-3449).
+    configs: Map<String, List<u8>> = Map<String, List<u8>>()
+    // The one a worldgen call was last given, which the next with the same shares.
+    shared_config: Shared<List<u8>>? = none
     // Whether it claimed a mob type's AI (CAL-1568).
     mob_ai: bool = false
     // Whether it claimed combat for a type (CAL-2186).
@@ -1795,7 +1801,7 @@ impl Plugin {
             limit: i32.wrap(self.guard.fault_limit()), seconds: settings.fault_window_seconds, reports: self.guard.reports.copy(),
             reports_out: self.guard.reports_out.copy(),
             deadline_watch: self.guard.deadline_watch.copy(),
-            vanilla: b.vanilla, items: b.items, states: b.states, block_book: b.block_book, custom: b.custom, worlds: b.worlds, plugin: b.plugin, info: info, seed: seed, targets: targets,
+            vanilla: b.vanilla, items: b.items, states: b.states, block_book: b.block_book, custom: b.custom, worlds: b.worlds, config: b.worldgen_config, plugin: b.plugin, info: info, seed: seed, targets: targets,
         })
     }
 
@@ -1857,6 +1863,7 @@ pub struct TerrainSlot {
     block_book: BlockBook? = none
     custom: Shared<PluginRegistries>
     worlds: Shared<List<(u64, String)>>?
+    config: Shared<List<u8>>?
     plugin: u32
     info: StageInfo
     seed: i64
@@ -1982,6 +1989,7 @@ impl TerrainSlot {
             bindings.custom = self.custom.copy()
         }
         bindings.worlds = self.worlds.copy()
+        bindings.worldgen_config = self.config.copy()
         bindings.plugin = self.plugin
         return TerrainWorker { account: self.account.copy(), claim: self.claim, info: self.info, seed: self.seed, bindings: bindings, density: density.copy(), runner: self.runner.copy(), guard: guard, host: host, table: words }
     }
@@ -2009,6 +2017,7 @@ impl TerrainWorker {
         }
         var bindings = Bindings.empty(none)
         bindings.terrain_lifecycle = true
+        bindings.worldgen_config = self.bindings.worldgen_config.copy()
         let state = self.host.attach(bindings)
         let len = u32.wrap(input.len())
         let token = self.host.begin_worker(SCOPE_WORLDGEN, input, serial).raw
@@ -4344,7 +4353,7 @@ pub struct PluginHost {
     // The address of that call's `ServiceFrame`, 0 where it has none: whose services and plugin events
     // it's in now.
     living_frame: u64 = 0
-    // Whether that call was lent `bindings` themselves, as `invoke_live` lends them.
+    // Whether that call was lent `bindings` themselves, as `invoke_lent` lends them.
     living_lent: bool = false
     // While they do: what's that call's alone, the client it's charged to and the fuel it had left.
     aside: List<(CallAside, u64, i64)> = []
@@ -4398,9 +4407,11 @@ pub struct PluginHost {
     deadline_watch: Shared<DeadlineWatch>? = none
 }
 
-// Observe-only handlers cannot stop a break, including when they fail.
+// Whether breaks stop with a plugin subscribed at `mask`, once it's disabled. Observe-only
+// handlers cannot stop a break, including when they fail, and a plugin can say of its others that
+// breaks go on without them (CAL-3444).
 fn mining_guard(mask: u32) -> bool {
-    return mask & ((1u32 << PRIORITY_OBSERVE) - 1) != 0
+    return mask & ~(mask >> SPARED_SHIFT) & ((1u32 << PRIORITY_OBSERVE) - 1) != 0
 }
 
 fn mining_check(event: u32) -> bool {
@@ -4957,8 +4968,10 @@ impl PluginHost {
         }
         let token = self.begin_service_call(id, SCOPE_GLOBAL, true, [])
         self.bindings.local_identity_allowed = p.trusted and not self.settings.local_identity_provider.is_empty() and p.manifest.id == self.settings.local_identity_provider
+        self.bindings.worldgen_kept = some(Shared(self.kept_configs(id)))
         var out = invoke(mut p, mut self.runtimes, self.bindings, String("on_load"), SLOT_LOAD, Entry.Load, SCOPE_GLOBAL, true, Budget.Load, 0, 0, [])
         self.bindings.local_identity_allowed = false
+        self.bindings.worldgen_kept = none
         self.end_service_call(token, mut out)
         p.load_micros = out.micros
         self.drain_logs(mut p)
@@ -4985,6 +4998,7 @@ impl PluginHost {
                 p.event_filters = registration.event_filters.copy()
                 if not p.filters.is_empty() { self.filters_new = true }
                 p.features = registration.features.copy()
+                p.configs = registration.worldgen_configs.copy()
                 p.worldgen = not registration.worldgen.is_empty() or not registration.worldgen_stages.is_empty() or not p.features.is_empty()
                 if not registration.worldgen.is_empty() {
                     self.generation_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.worldgen.copy() })
@@ -5171,8 +5185,65 @@ impl PluginHost {
         return if text.is_empty() { "{self.plugins[i].manifest.version}" } else { text }
     }
 
+    // The config the world keeps for the plugin `id`, by dimension (CAL-3449).
+    fn kept_configs(self, id: String) -> Map<String, List<u8>> {
+        var out = Map<String, List<u8>>()
+        for one in self.settings.generators {
+            for pin in one.pins {
+                if pin.plugin != id or pin.config.is_empty() { continue }
+                out.insert(one.dimension.copy(), pin.config.copy())
+                break
+            }
+        }
+        return out
+    }
+
+    // What the plugin offered for the dimension `key`, none where it offered nothing.
+    fn offered_config(self, i: usize, key: String) -> List<u8>? {
+        if let config = self.plugins[i].configs.find(key) { return some(config.copy()) }
+        if let config = self.plugins[i].configs.find("*") { return some(config.copy()) }
+        return none
+    }
+
+    // The config the plugin generates the dimension `key` with: what the world keeps, or else what the
+    // plugin offered.
+    fn config_of(self, i: usize, key: String) -> List<u8> {
+        for one in self.settings.generators {
+            if one.dimension != key { continue }
+            for pin in one.pins {
+                if pin.plugin == self.plugins[i].manifest.id and not pin.config.is_empty() { return pin.config.copy() }
+            }
+        }
+        return self.offered_config(i, key) ?? []
+    }
+
+    /// Whether the dimension `key` can't open, as what it would keep of its plugins' config goes over
+    /// what the world keeps in all.
+    pub fn config_overflows(self, key: String) -> bool {
+        var had = 0usize
+        var total = 0usize
+        for one in self.settings.generators {
+            for pin in one.pins { if one.dimension == key { had += pin.config.len() } else { total += pin.config.len() } }
+        }
+        var needs = 0usize
+        for pin in self.makers(key) { needs += pin.config.len() }
+        return needs > had and total + needs > CONFIGS_MAX
+    }
+
+    // The same for the dimension with the handle `world`, as a worldgen call reads it.
+    fn config_in(mut self, i: usize, world: u64) -> Shared<List<u8>>? {
+        var config = List<u8>()
+        for (handle, key) in self.dimensions {
+            if handle == world { config = self.config_of(i, key.copy()) }
+        }
+        if let last = self.plugins[i].shared_config { if last.value == config { return some(last.copy()) } }
+        self.plugins[i].shared_config = some(Shared(config))
+        return self.plugins[i].shared_config.copy()
+    }
+
     // What makes part of each new chunk of the dimension `key`, in the order they run: for each stage,
-    // then for each feature type, by the same choice as `terrain_hook` and `feature_hook`.
+    // then for each feature type, by the same choice as `terrain_hook` and `feature_hook`. A plugin's
+    // first has its config.
     fn makers(self, key: String) -> List<GeneratorPin> {
         var out = List<GeneratorPin>()
         let enabled = self.worldgen_enabled()
@@ -5207,6 +5278,9 @@ impl PluginHost {
             if chain.is_empty() { continue }
             let i = chain[0].0
             out.push(GeneratorPin { plugin: self.plugins[i].manifest.id.copy(), version: self.version_of(i), target: kind.copy(), kind: PinPart.Feature(kind.copy()) })
+        }
+        for (i, p) in self.plugins.enumerate() {
+            if let at = out.position(|pin| pin.plugin == p.manifest.id) { out[at].config = self.config_of(i, key.copy()) }
         }
         return out
     }
@@ -5255,6 +5329,7 @@ impl PluginHost {
         var changed = List<(String, String, String, List<String>)>()
         var added = List<(String, String, List<String>)>()
         var reordered = List<String>()
+        var held = List<(String, List<String>)>()
         var save = false
         for key in keys {
             // Nothing's generated there, or won't be once it opens, as a plugin that would is disabled.
@@ -5277,6 +5352,11 @@ impl PluginHost {
                 if let i = added.position(|a| a.0 == id) { added[i].2.push(key.copy()) } else { added.push((id.copy(), version.copy(), [key.copy()])) }
             }
             if found.reordered { reordered.push(key.copy()) }
+            for (i, p) in self.plugins.enumerate() {
+                let offer = self.offered_config(i, key.copy()) else continue
+                if not now.any(|pin| pin.plugin == p.manifest.id and not pin.config.is_empty() and pin.config != offer) { continue }
+                if let h = held.position(|one| one.0 == p.manifest.id) { held[h].1.push(key.copy()) } else { held.push((p.manifest.id.copy(), [key.copy()])) }
+            }
             if not found.save { continue }
             save = true
             if let i = at { self.settings.generators[i].pins = found.pins.copy() } else { self.settings.generators.push(PinnedDimension { dimension: key.copy(), pins: found.pins.copy() }) }
@@ -5286,6 +5366,7 @@ impl PluginHost {
         for (id, was, version, dims) in changed { self.notices.push(Notice.GeneratorChanged(id.copy(), was.copy(), version.copy(), dims.copy())) }
         for (id, version, dims) in added { self.notices.push(Notice.GeneratorAdded(id.copy(), version.copy(), dims.copy())) }
         if not reordered.is_empty() { self.notices.push(Notice.GeneratorsReordered(reordered)) }
+        for (id, dims) in held { self.notices.push(Notice.GeneratorConfigKept(id.copy(), dims.copy())) }
         if save {
             self.keep_makers()
             _ = self.generation_policy.resolve()
@@ -6125,8 +6206,10 @@ impl PluginHost {
         input.extend(args)
         let handler = if stage == WORLDGEN_LOCATE { String("worldgen.locate_structure") } else { String("worldgen.spawn_position") }
         self.bindings.worldgen_raw_seed = some(seed)
+        self.bindings.worldgen_config = self.config_in(i, world)
         let out = self.call(i, handler, SCOPE_WORLDGEN, Budget.Worldgen, CALL_KIND_PROVIDER, claim.raw, input, slot: SLOT_WORLDGEN)
         self.bindings.worldgen_raw_seed = none
+        self.bindings.worldgen_config = none
         return some(out)
     }
 
@@ -6361,6 +6444,7 @@ impl PluginHost {
         b.custom = self.bindings.custom.copy()
         b.plugin = claim.index()
         b.worlds = some(Shared(self.dimensions.copy()))
+        b.worldgen_config = self.config_in(i, info.world)
         var slot = self.plugins[i].terrain_plan(self.settings, b, info, seed, claim) else return none
         slot.ops = ops
         if self.plugins[i].pool == none {
@@ -6532,6 +6616,7 @@ impl PluginHost {
         b.custom = self.bindings.custom.copy()
         b.plugin = claim.index()
         b.worlds = some(Shared(self.dimensions.copy()))
+        b.worldgen_config = self.config_in(i, info.world)
         return self.plugins[i].reserve_terrain(self.settings, b, info, seed, claim)
     }
 
@@ -6553,8 +6638,10 @@ impl PluginHost {
         let previous = self.bindings.worlds.take()
         self.bindings.worlds = worlds
         self.bindings.generation = some(gen.copy())
+        self.bindings.worldgen_config = self.config_in(i, info.world)
         let out = self.call(i, String("worldgen.stage"), SCOPE_WORLDGEN, Budget.Worldgen, CALL_KIND_PROVIDER, claim.raw, input, slot: SLOT_WORLDGEN)
         self.bindings.generation = none
+        self.bindings.worldgen_config = none
         self.bindings.worlds = previous
         if out.code() < 0 { return out.code() }
         if out.fault != none { return STATUS_BUDGET_EXCEEDED }
@@ -7431,9 +7518,14 @@ impl PluginHost {
             if scope == SCOPE_LIVE and not self.bindings.lent and self.plugins[i].keeps_live(scope, kind) {
                 if let Backend.Native(_) = self.plugins[i].backend {
                     self.living_lent = true
-                    let out = invoke_live(mut self.plugins[i], mut self.bindings, handler, slot, budget, kind, subject, input, faults)
+                    let out = invoke_lent(mut self.plugins[i], mut self.bindings, handler, slot, scope, budget, kind, subject, input, faults)
                     self.living_lent = false
                     return out
+                }
+            }
+            if scope == SCOPE_NET and kind == CALL_KIND_FRAME and self.bindings.net.connection_heap and not self.bindings.lent {
+                if let Backend.Native(_) = self.plugins[i].backend {
+                    return invoke_lent(mut self.plugins[i], mut self.bindings, handler, slot, scope, budget, kind, subject, input, faults)
                 }
             }
             return invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input, faults)
@@ -7630,6 +7722,8 @@ impl PluginHost {
                 let (plugin, mask) = self.events[at][i]
                 if let wanted = only { if wanted != plugin { continue } }
                 if mask & bit == 0 { continue }
+                // Its plugin is disabled, and it said breaks go on without it (CAL-3444).
+                if mining_check(event) and not self.plugins[plugin].enabled and not mining_guard(mask & (bit | (bit << SPARED_SHIFT))) { continue }
                 // A tick ends once for the whole server, not once for each region (CAL-2839).
                 if event == EVENT_TICK_END and scope == SCOPE_REGION and self.plugins[plugin].whole() { continue }
                 if let n = notice {
@@ -7643,7 +7737,7 @@ impl PluginHost {
                     let kind = self.event_kind(event, entity, current) else continue
                     if not kinds.has(kind) { continue }
                 }
-                let target = if mask == bit { u64(event) } else { u64(event) | ((u64(priority) + 1) << 32) }
+                let target = if mask & ((1u32 << SPARED_SHIFT) - 1) == bit { u64(event) } else { u64(event) | ((u64(priority) + 1) << 32) }
                 let observe = priority == PRIORITY_OBSERVE
                 var call_input = current.copy()
                 var snapshot: (AbiHandle, Shared<List<Tag?>>)? = none
@@ -10402,11 +10496,12 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
     return out
 }
 
-// `invoke` for a call of a native plugin's live instance with the server lent to it, which reaches
-// no other plugin: it's lent the loader's own `bindings`, as the server makes such a call for
-// nearly every block entity in each tick, and a copy of them costs more than most of those calls
-// (CAL-2676).
-fn invoke_live(p: mut Plugin, bindings: mut Bindings, handler: String, slot: usize, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool) -> Outcome {
+// `invoke` for a call of a native plugin that reaches no other plugin: it's lent the loader's own
+// `bindings`, as a copy of them costs more than most of these calls. One is a call of its live instance
+// with the server lent to it, which the server makes for nearly every block entity in each tick
+// (CAL-2676). The other is a frame of a translated connection with a heap of its own, which comes for
+// every packet of every such player.
+fn invoke_lent(p: mut Plugin, bindings: mut Bindings, handler: String, slot: usize, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool) -> Outcome {
     let nest = bindings.nest
     let outer = clock_ns(nest)
     set_clock(nest, 0)
@@ -10416,11 +10511,13 @@ fn invoke_live(p: mut Plugin, bindings: mut Bindings, handler: String, slot: usi
     let draws = bindings.draws
     let epoch = p.reload_epoch
     let out = if let Backend.Native(lib) = mut p.backend {
+        let live = scope == SCOPE_LIVE
+        let root = if live { LIVE_ROOT } else { bindings.net.connection }
         let state = lib.lend(mut bindings, epoch)
-        let token = lib.begin(SCOPE_LIVE, false, input).raw
+        let token = lib.begin(scope, false, input).raw
         let n = u32.wrap(input.len())
         let at = lib.call_entry()
-        let frame = if lib.frame_root != 0 { some(FrameCall { connection: LIVE_ROOT, setter: lib.frame_root, entry: at, token: token, kind: kind, target: subject, len: n, invoke: run_call, live: true }) } else { none }
+        let frame = if lib.frame_root != 0 { some(FrameCall { connection: root, setter: lib.frame_root, entry: at, token: token, kind: kind, target: subject, len: n, invoke: run_call, live: live }) } else { none }
         let ended = p.guard.run(handler, budget, statuses_fault, || run_call(at, token, kind, subject, n), state, frame: frame, service_clock: clock)
         lib.end_lent(mut bindings)
         ended
