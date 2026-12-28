@@ -3,18 +3,119 @@
 /// log and a replay goes the same way without them.
 module server.agent_tools
 
+import plugin.stats.{PluginRow, slot_name}
 import protocol.ids.{game_version}
 import server.agent_mcp.{AgentAnswer, AgentCall, from_player}
+import server.profiler.{DimSnapshot, MsptStats, PluginShare, SpikeEntry, phase_id}
 import server.rpc.{Admin, Setting, Value}
 import std.json.{Json, parse}
 
+/// What the tools read of a server beside what its management server does.
+pub interface AgentView {
+    fn agent_ticks(self) -> AgentTicks
+    fn agent_memory(self) -> AgentMemory
+    fn agent_plugins(self) -> List<PluginRow>
+}
+
+/// How the server's ticks have gone.
+pub struct AgentTicks {
+    /// The ticks a second it aims for, and whether `/tick freeze` holds it.
+    pub target: f64
+    pub frozen: bool
+    /// Over so many seconds each: the ticks a second, none before there are enough, and their times.
+    pub windows: List<(u64, f64?, MsptStats)>
+    /// What each phase took over the last `phase_ticks` ticks, `PHASE_*`.
+    pub phases: List<u64>
+    pub phase_ticks: usize
+    /// What plugins took over the last minute.
+    pub plugins: PluginShare
+    /// The slow ticks that are kept, the newest first, and how many there have been.
+    pub spikes: List<SpikeEntry>
+    pub total_spikes: u64
+}
+
+/// What the server holds.
+pub struct AgentMemory {
+    /// The process's bytes and the most it may have, 0 where the system can't say.
+    pub used: u64
+    pub limit: u64
+    pub dimensions: List<DimSnapshot>
+}
+
+// The most slow ticks and the most of a plugin's handlers that are listed.
+const SPIKES_SHOWN: usize = 10
+const HANDLERS_SHOWN: usize = 5
+
 /// Runs `call` against `server`. `server.agent_mcp` has checked that the agent may.
-pub fn run_agent_call<A: Admin>(server: A, call: AgentCall) -> AgentAnswer {
+pub fn run_agent_call<A: Admin + AgentView>(server: A, call: AgentCall) -> AgentAnswer {
     return match call.tool {
         "server_status" => AgentAnswer.Data(status(server)),
         "list_players" => AgentAnswer.Data(players(server)),
+        "tick_times" => AgentAnswer.Data(ticks_json(server.agent_ticks())),
+        "server_memory" => AgentAnswer.Data(memory_json(server.agent_memory())),
+        "list_plugins" => AgentAnswer.Data(plugins_json(server.agent_plugins())),
         _ => AgentAnswer.Failed("There's no tool {call.tool}"),
     }
+}
+
+// Nanoseconds as JSON's milliseconds, to the microsecond.
+fn ms(ns: u64) -> String {
+    let us = ns / 1000
+    let rest = "{us % 1000}"
+    return "{us / 1000}.{"0".repeat(3 - rest.len())}{rest}"
+}
+
+fn ticks_json(t: AgentTicks) -> Json {
+    var windows: List<Json> = []
+    for (seconds, tps, m) in t.windows {
+        let rate = if let r = tps { "{f64.nearest(i64.saturate(r * 100.0)) / 100.0}" } else { String("null") }
+        windows.push(parse(#"{"seconds":#{seconds},"ticks":#{m.count},"ticks_per_second":#{rate},"mean_ms":#{ms(m.mean_ns)},"median_ms":#{ms(m.p50_ns)},"p95_ms":#{ms(m.p95_ns)},"p99_ms":#{ms(m.p99_ns)},"max_ms":#{ms(m.max_ns)}}"#)!)
+    }
+    let over = u64(t.phase_ticks.max(1))
+    var phases: List<(String, u64)> = []
+    for i in 0..t.phases.len() { phases.push((String(phase_id(i)), t.phases[i] / over)) }
+    phases.sort_by(|a, b| b.1.cmp(a.1))
+    var parts: List<Json> = []
+    for (id, ns) in phases { parts.push(parse(#"{"part":"#{id}","ms_per_tick":#{ms(ns)}}"#)!) }
+    var spikes: List<Json> = []
+    for s in t.spikes {
+        if spikes.len() >= SPIKES_SHOWN { break }
+        let plugin = if s.plugin.is_empty() { String("null") } else { #"{"id":#{Json.Str(s.plugin.copy())},"ms":#{ms(s.plugin_top_ns)},"longest_call":#{Json.Str(s.handler.copy())},"longest_call_ms":#{ms(s.handler_ns)}}"# }
+        spikes.push(parse(#"{"tick":#{s.tick},"at_unix_ms":#{s.at_ms},"ms":#{ms(s.total_ns)},"slowest_part":#{Json.Str(s.dominant.copy())},"slowest_plugin":#{plugin}}"#)!)
+    }
+    return parse(#"{"target_ticks_per_second":#{t.target},"frozen":#{t.frozen},"windows":#{Json.Array(windows)},"parts_over_ticks":#{t.phase_ticks},"parts":#{Json.Array(parts)},"plugins_ms_per_tick":#{ms(t.plugins.per_tick())},"slow_ticks_ever":#{t.total_spikes},"slow_ticks":#{Json.Array(spikes)}}"#)!
+}
+
+fn memory_json(m: AgentMemory) -> Json {
+    var dims: List<Json> = []
+    for d in m.dimensions {
+        dims.push(parse(#"{"dimension":#{Json.Str(d.id.copy())},"loaded_chunks":#{d.loaded_chunks},"ticking_chunks":#{d.ticking_chunks},"entities":#{d.entities},"block_entities":#{d.block_entities},"waiting_block_ticks":#{d.pending_block_ticks},"waiting_fluid_ticks":#{d.pending_fluid_ticks}}"#)!)
+    }
+    let used = if m.used > 0 { "{m.used}" } else { String("null") }
+    let limit = if m.limit > 0 { "{m.limit}" } else { String("null") }
+    return parse(#"{"used_bytes":#{used},"limit_bytes":#{limit},"dimensions":#{Json.Array(dims)}}"#)!
+}
+
+fn plugins_json(given: List<PluginRow>) -> Json {
+    var rows = given.copy()
+    rows.sort_by(|a, b| b.recent_ns.cmp(a.recent_ns))
+    var out: List<Json> = []
+    for r in rows {
+        var slots: List<(usize, u64)> = []
+        for i in 0..r.handlers.len() {
+            if r.handlers[i].calls > 0 { slots.push((i, r.handlers[i].self_ns)) }
+        }
+        slots.sort_by(|a, b| b.1.cmp(a.1))
+        var handlers: List<Json> = []
+        for (i, _) in slots {
+            if handlers.len() >= HANDLERS_SHOWN { break }
+            let h = r.handlers[i]
+            handlers.push(parse(#"{"handler":"#{slot_name(i)}","calls":#{h.calls},"total_ms":#{ms(h.self_ns)},"max_ms":#{ms(h.max_ns)}}"#)!)
+        }
+        let all = r.total()
+        out.push(parse(#"{"id":#{Json.Str(r.id.copy())},"version":#{Json.Str(r.version.copy())},"runtime":#{Json.Str(r.runtime.copy())},"enabled":#{r.enabled},"ms_per_tick":#{ms(r.recent_ns)},"calls":#{all.calls},"total_ms":#{ms(all.self_ns)},"over_budget":#{all.budget_hits + r.stage_hits},"faults":#{all.faults + r.stage_faults},"worldgen_ms":#{ms(r.stage_ns)},"most_memory_bytes":#{r.heap},"slowest_handlers":#{Json.Array(handlers)}}"#)!)
+    }
+    return parse(#"{"plugins":#{Json.Array(out)}}"#)!
 }
 
 fn status<A: Admin>(server: A) -> Json {
