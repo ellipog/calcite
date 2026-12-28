@@ -195,13 +195,15 @@ test('the browser downloads a language after a click, and then translates each t
 	assert.equal(stateOf('en', 'pl'), undefined, 'no Translator API');
 	world.Translator = {
 		availability: async (p: { targetLanguage: string }) => (p.targetLanguage === 'ja' ? 'unavailable' : has),
-		create: async (o: { sourceLanguage: string; targetLanguage: string; monitor: (m: EventTarget) => void }) => {
+		create: async (o: { sourceLanguage: string; targetLanguage: string; monitor?: (m: EventTarget) => void }) => {
 			asked.push(`${o.sourceLanguage}>${o.targetLanguage}`);
 			if (fails) throw new Error('offline');
-			const m = new EventTarget();
-			o.monitor(m);
-			progress = (loaded) => m.dispatchEvent(Object.assign(new Event('downloadprogress'), { loaded }));
-			progress(0.5);
+			if (o.monitor) {
+				const m = new EventTarget();
+				o.monitor(m);
+				progress = (loaded) => m.dispatchEvent(Object.assign(new Event('downloadprogress'), { loaded }));
+				progress(0.5);
+			}
 			return {
 				translate: async (t: string) => {
 					said.push(t);
@@ -234,7 +236,7 @@ test('the browser downloads a language after a click, and then translates each t
 		progress(1);
 		assert.deepEqual(stateOf('en', 'nb'), { is: 'ready' }, 'late progress changes nothing');
 		await Promise.all([look('en', 'nb'), start('en', 'nb')]);
-		assert.equal(asked.length, 2, 'a language that’s ready isn’t made again');
+		assert.equal(asked.length, 3, 'a language that’s ready is only made again after a text failed');
 		await pick('en');
 		await pick('sv');
 		assert.deepEqual(stateOf('en', 'sv'), { is: 'ready' }, 'picking a language is the click');
@@ -280,6 +282,48 @@ test('the browser downloads a language after a click, and then translates each t
 		}
 	} finally {
 		stop();
+		delete world.Translator;
+	}
+});
+
+test('a translator that a second download has ended is replaced once, without a click', async () => {
+	const world = globalThis as { Translator?: unknown };
+	const made: string[] = [];
+	let downloads = 0;
+	const { setTimeout: later, clearTimeout: never } = globalThis;
+	const waiting = new Set<unknown>();
+	globalThis.setTimeout = (() => (waiting.add(waiting.size + 1), waiting.size)) as unknown as typeof setTimeout;
+	globalThis.clearTimeout = ((id: unknown) => void waiting.delete(id)) as typeof clearTimeout;
+	world.Translator = {
+		availability: async () => 'downloadable',
+		create: async (o: { sourceLanguage: string; targetLanguage: string }) => {
+			const pair = `${o.sourceLanguage}>${o.targetLanguage}`;
+			// As Chromium does: a language it hasn't got yet ends every translator made before it.
+			if (!made.includes(pair)) downloads++;
+			made.push(pair);
+			const at = downloads;
+			return {
+				translate: async (t: string) => {
+					if (at !== downloads) throw new Error('Other generic failures occurred.');
+					return `${o.targetLanguage}:${t}`;
+				},
+			};
+		},
+	};
+	try {
+		await look('en', 'zh');
+		await start('en', 'zh');
+		const translate = translateTo('zh');
+		assert.equal(await translate('One', 'en'), 'zh:One');
+		await look('ja', 'zh');
+		await start('ja', 'zh');
+		assert.deepEqual(await Promise.all(['Two', 'Three'].map((t) => translate(t, 'en'))), ['zh:Two', 'zh:Three']);
+		assert.deepEqual(made, ['en>zh', 'ja>zh', 'en>zh'], 'two texts share the new translator');
+		assert.equal(await translate('Four', 'ja'), 'zh:Four', 'and the other one still works');
+		assert.equal(waiting.size, 0, 'no time limit is left that would end the new one');
+	} finally {
+		globalThis.setTimeout = later;
+		globalThis.clearTimeout = never;
 		delete world.Translator;
 	}
 });

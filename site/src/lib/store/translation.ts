@@ -305,6 +305,30 @@ export async function pick(to: Locale): Promise<void> {
 	if (stateOf('en', to)?.is === 'ask') await start('en', to);
 }
 
+const renewals = new WeakMap<Translator, Promise<Translator>>();
+
+/** A new translator for one that has stopped working, made once however many texts it failed.
+ *  Chromium ends the translators a page already has when it downloads another language. */
+function renew(old: Translator, from: Locale, to: Locale): Promise<Translator> {
+	const before = renewals.get(old);
+	if (before) return before;
+	const next = (async () => {
+		// The signal ends the translator too, so it must not go off once there is one.
+		const stop = new AbortController();
+		const stalled = setTimeout(() => stop.abort(), STALLED);
+		try {
+			const made = await api()!.create({ ...pairOf(from, to), signal: stop.signal });
+			translators.set(keyOf(from, to), made);
+			return made;
+		} finally {
+			clearTimeout(stalled);
+		}
+	})();
+	renewals.set(old, next);
+	next.catch(() => renewals.delete(old));
+	return next;
+}
+
 /** Translates to `to` with what the browser has ready, each text once for as long as the page is open. */
 export const translateTo =
 	(to: Locale): Translate =>
@@ -315,11 +339,14 @@ export const translateTo =
 		const id = `${key}\n${text}`;
 		const known = answers.get(id);
 		if (known) return known;
-		const answer = translator.translate(text).catch((error) => {
-			// The page keeps its originals and offers a retry. Never cache a failed answer.
-			answers.delete(id);
-			throw error;
-		});
+		const answer = translator
+			.translate(text)
+			.catch(async () => (await renew(translator, from, to)).translate(text))
+			.catch((error) => {
+				// The page keeps its originals and offers a retry. Never cache a failed answer.
+				answers.delete(id);
+				throw error;
+			});
 		answers.set(id, answer);
 		return answer;
 	};
