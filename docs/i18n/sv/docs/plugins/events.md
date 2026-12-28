@@ -355,9 +355,9 @@ Den utlöses efter att föremål med Curse of Vanishing är borta och innan någ
 | `"player_crafted"` | nej | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
 | `"anvil_prepare"` | ja | `player`, `pos`?, `first`, `second`?, `name`, `result`*?, `cost`*, `materials`*, `limit`*, `uncapped`?, `uncapped_cost`? |
 | `"grindstone_prepare"` | ja | `player`, `pos`?, `first`?, `second`?, `result`*?, `xp_min`*, `xp_max`* |
-| `"smithing_prepare"` | ja | `player`, `pos`?, `recipe`, `template`?, `base`, `addition`?, `result`*, `template_cost`*, `addition_cost`* |
+| `"smithing_prepare"` | ja | `player`, `pos`?, `recipe`?, `template`?, `base`, `addition`?, `result`*?, `template_cost`*, `addition_cost`* |
 | `"enchanting_prepare"` | ja | `player`, `pos`?, `item`, `enchantable`, `shelves`, `lapis`, `seed`, `offers`* |
-| `"enchanting_apply"` | ja | `player`, `pos`?, `button`, `item`*, `enchantments`*, `hint`?, `hint_level`?, `cost`, `levels`*, `lapis`* |
+| `"enchanting_apply"` | ja | `player`, `pos`?, `button`, `item`*, `enchantments`*, `clue`?, `clue_level`?, `required_level`, `levels`*, `lapis`* |
 | `"player_item_wear"` | nej | `player`, `changes` |
 
 `"player_break_check"`, `"block_break"` och `"player_mined"` innehåller `input_flags` när klienten har rapporterat sin rörelsestyrning. Värdet är det senaste som den rapporterade, läst i den tick då blocket går sönder (inklusive sekundära brytningar): framåt 1, bakåt 2, vänster 4, höger 8, hoppa 16, smyga 32, springa 64. Odefinierade högre bitar nollställs.
@@ -462,7 +462,7 @@ Med start nästa tick anropar du `poll_breaks(ctx, ticket, offset)` i en region 
 
 `"anvil_prepare"` utlöses när någon av staplarna i ett städ eller namnet som skrivs där ändras, så länge något finns på den första platsen. När ett namn skrivs utlöses den en gång per tangent. `result` är det vanilla gör, och saknas när det inte gör något. `cost` är nivåerna det kostar, `materials` hur många av den andra stapeln det använder och `limit` kostnaden där det blir för dyrt. En hanterare kan ändra alla fyra, och kan sätta ett `result` där vanilla inte har något. Det den sista hanteraren lämnar efter sig är det menyn visar, det spelaren får genom att ta resultatet och vad det kostar, hur spelaren än tar det. En `cost` på 0 gör det gratis. Den första stapeln går alltid åt helt. Där vanilla inte gör något börjar `materials` som hela den andra stapeln. Avbryts den finns inget att ta.
 
-Vanilla håller varje förtrollning till sin högsta nivå. När det gör skillnad är `uncapped` föremålet utan de gränserna och `uncapped_cost` vad det skulle kosta. `AnvilWork` i `calcite.enchanting` läser händelsen och sätter dess fält, och dess `lift_caps` väljer det föremålet. Den här pluginen tillåter nivåer över den högsta för dubbla kostnaden, upp till 60:
+När vanilla begränsar nivån på en förtrollning anger `uncapped` och `uncapped_cost` föremålet utan gränsen och vad det skulle kosta. `uncapped_cost` kan vara högre än 32767. Metoden `lift_caps` på `AnvilWork` i `calcite.enchanting` väljer det föremålet och begränsar `cost` till 32767. Det här exemplet fördubblar priset och sätter det högsta pris som kan betalas till 60 nivåer.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -480,7 +480,7 @@ pub fn anvil(ctx: RegionCtx, e: Event) ! AbiError {
     var work = try AnvilWork.read(e)
     try work.set_limit(ctx, 61)
     if try work.lift_caps(ctx) {
-        let cost = work.cost() * 2
+        let cost = (work.cost() * 2).min(32767)
         try work.set_cost(ctx, cost)
     }
 }
@@ -488,17 +488,19 @@ pub fn anvil(ctx: RegionCtx, e: Event) ! AbiError {
 
 Från 40 nivåer skriver klienten ”För dyrt!” i stället för kostnaden, oavsett vad `limit` är, utom i kreativt läge. Plugins kan inte ändra den texten. En spelare med tillräckligt många nivåer kan ändå ta resultatet, så ett som kostar 40 eller mer får en grå rad med kostnaden sist i sitt verktygstips, bara medan det ligger i menyn. Om texten inte duger får du hålla kostnaden under 40.
 
-`"grindstone_prepare"` utlöses när någon av staplarna i en slipsten ändras, så länge minst en finns där. `xp_min` och `xp_max` är den minsta och största erfarenheten den släpper, och mängden dras mellan dem när resultatet tas. Sätt båda till samma tal för en exakt mängd, eller till 0 för ingen. Båda staplarna går alltid åt helt. `GrindstoneWork` i `calcite.enchanting` läser den här.
+`"grindstone_prepare"` utlöses när någon av staplarna i en slipsten ändras, så länge minst en finns där. `xp_min` och `xp_max` är den minsta och största erfarenheten den släpper, och mängden dras mellan dem när resultatet tas. Sätt båda till samma tal för en exakt mängd, eller till 0 för ingen. Båda staplarna går alltid åt helt. `GrindstoneWork` i `calcite.enchanting` läser den här. Båda platserna tar som i vanilla bara emot föremål som kan slitas eller har förtrollningar.
 
-I båda menyerna räknar klienten själv ut vanillas resultat och visar det tills den får veta något annat. Om en plugin har ändrat resultatet tar ett klick innan dess ingenting. Om ett ändrat resultat inte får plats helt i inventariet släpper spelaren resten. En hanterare som misslyckas förlorar sina ändringar. Om spelarens andel av ticken inte ger tid åt en hanterare finns inget att ta förrän den har körts under en senare tick. När en plugin laddas om, eller servern stänger av den, frågas det igen för varje öppen meny. Virtuella menyer utlöser ingen av händelserna.
+Klienten beräknar själv resultatet från vanilla. Ett klick som skickas innan ett ändrat resultat kommer fram tar ingenting. Om bara en del av stapeln får plats vid Skift-klick släpper spelaren resten endast när en plugin har ändrat själva resultatet eller antalet. En prisändring i sig behåller beteendet från vanilla. En hanterare som misslyckas förlorar sina ändringar. Om det saknas tid att starta den väntar menyn till en senare tick innan den visar ett resultat. När en plugin laddas om eller stängs av uppdateras öppna menyer. Virtuella menyer utlöser inte dessa händelser.
 
-`"smithing_prepare"` utlöses när ett smidesrecept matchar och ger ett föremål. `SmithingWork` i `calcite.enchanting` visar receptets ID och alla tre ingredienserna. Ändra `result`, sätt `template_cost` eller `addition_cost` mellan noll och antalet på platsen eller avbryt. Varje uttag förbrukar ett grundföremål och de bestämda mängderna. Med en lyssnare tar Skift-klick ett resultat och nästa behöver ett nytt beslut. Klienten har ingen etikett för ändrade materialkostnader.
+`"smithing_prepare"` utlöses för närvarande bara när ett smidesrecept matchar och ger ett föremål. Både `recipe` och `result` kan saknas. Med `SmithingWork` i `calcite.enchanting` kan en hanterare ersätta resultatet eller ta bort det med `clear_result(ctx)`. Sätt `template_cost` och `addition_cost` mellan noll och antalet på respektive plats. Varje uttag förbrukar ett grundföremål och de bestämda mängderna. Med en lyssnare tar Skift-klick ett resultat och nästa behöver ett nytt beslut. Klienten har ingen etikett för ändrade materialkostnader.
 
-`"enchanting_prepare"` utlöses när föremålet eller lapis lazulin i ett förtrollningsbord ändras, så länge det ligger ett föremål där. `offers` har alla tre erbjudandena. Vart och ett har nivån det kräver (`cost`), allt det ger (`enchantments`) och den enda förtrollning som spelaren får se (`clue` och `clue_level`). Det den sista hanteraren lämnar efter sig är det bordet visar och det varje knapp ger. Ett föremål som vanilla inte förtrollar har `enchantable` satt till false och inga erbjudanden, men en hanterare kan göra några till det. Avbryts den finns inga kvar.
+På ett städ, en slipsten eller ett smidesbord kan samma stora stapel förekomma flera gånger i händelsen som förbereder resultatet. De här tre händelserna har extra utrymme för kopiorna. Om händelsen ändå blir för stor hoppar servern över hanterarna, loggar en varning och använder resultatet och kostnaderna från vanilla. Servern loggar varningen en gång per händelsetyp.
+
+`"enchanting_prepare"` utlöses när föremålet eller lapis lazulin i ett förtrollningsbord ändras, så länge det ligger ett föremål där. `offers` har alla tre erbjudandena. Vart och ett har nivån det kräver (`required_level`), allt det ger (`enchantments`) och den enda förtrollning som spelaren får se (`clue` och `clue_level`). Det den sista hanteraren lämnar efter sig är det bordet visar och det varje knapp ger. Ett föremål som vanilla inte förtrollar har `enchantable` satt till false och inga erbjudanden, men en hanterare kan göra några till det. Avbryts den finns inga kvar. Klienten skickar knappens nummer. Om erbjudandena ändras medan knapptryckningen är på väg använder servern det nya erbjudandet på den knappen.
 
 Ledtråden är alltid något som erbjudandet ger. Om en hanterare ändrar `enchantments` och låter ledtråden vara flyttar servern den. En hanterare kan ändå visa en annan förtrollning med flit, eller sätta `clue` till en tom sträng för att inte visa någon. Då visar klienten inget verktygstips för erbjudandet. Klienten kontrollerar också själv att spelaren har 1, 2 eller 3 nivåer och lika mycket lapis lazuli, så ett erbjudande går inte att trycka på med mindre.
 
-`"enchanting_apply"` utlöses när en spelare trycker på ett erbjudande som spelaren har råd med, innan något händer. En hanterare kan ändra föremålet, vilka `enchantments` det får och hur mycket `levels` och `lapis` det tar. Har spelaren mindre än så händer ingenting. Avbryts den tas ingenting och fröet behålls, så samma erbjudanden finns kvar. `TableOffers` och `TableEnchant` i `calcite.enchanting` läser de här två. Den här pluginen lägger Lagning till det sista erbjudandet när minst 30 bokhyllor når bordet, och då tar det erbjudandet 5 nivåer i stället för 3:
+`"enchanting_apply"` utlöses när spelaren väljer ett erbjudande som spelaren har råd med. `required_level` anger nivån som krävs för att välja det. `clue` och `clue_level` anger förtrollningen som visas, om det finns någon. En hanterare kan ändra föremålet, vilka `enchantments` det får, hur många nivåer som faktiskt dras (`levels`) och hur mycket lapis lazuli som används (`lapis`). Servern kontrollerar spelaren, den öppna menyn och betalningen igen innan något dras. Ett avbrott eller en misslyckad kontroll stoppar förtrollningen. `TableOffers` och `TableEnchant` i `calcite.enchanting` läser de två händelserna. Den här pluginen lägger Lagning till det sista erbjudandet när minst 30 bokhyllor når bordet och tar 5 nivåer för det erbjudandet.
 
 ```calx
 import calcite.{AbiError, RegionCtx}

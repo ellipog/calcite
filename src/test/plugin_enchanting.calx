@@ -16,9 +16,10 @@ import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers}
 import std.time.{Instant}
-import protocol.play.{ServerboundSetCarriedItem}
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundSetCarriedItem}
 import protocol.state.{State}
-import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, packet, stopped}
+import protocol.wire.{Writer}
+import test.support.hostile.{Rig, answer, load_vanilla_data, named, open_server_on, packet, stopped}
 import test.support.menu_client.{MenuClient}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_server, run_child, run_child_on}
 import world.menu.{ENCHANTMENT_MENU, QUICK_MOVE}
@@ -26,7 +27,7 @@ import world.pos.{BlockPos}
 
 // Does what its rule says, a word for each change, and tells what it saw. An empty rule only looks.
 const SCRIBE: str = #"
-import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, Player, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND}
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, Player, REGISTRY_DAMAGE_TYPE, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND}
 import calcite.attrs.{Owner, Priority, command, on, plugin, session}
 import calcite.enchanting.{Clue, Offer, TableEnchant, TableOffers}
 import calcite.items.{ItemEdit, new_item}
@@ -67,7 +68,7 @@ fn described(offer: Offer) -> String {
         Clue.Hidden => String("hidden"),
         Clue.Shown(id, level) => "{id[10..]} {level}",
     }
-    return "{offer.cost} {clue} = {listed(offer.enchantments)}"
+    return "{offer.required_level} {clue} = {listed(offer.enchantments)}"
 }
 
 fn number(text: String) -> i32 { return i32.parse(text)! }
@@ -129,13 +130,13 @@ pub fn offers(ctx: RegionCtx, e: Event) ! AbiError {
         match key {
             "who" => try ctx.log(LOG_LEVEL_INFO, "scribe {table.player.raw}"),
             "offer" => try table.set_offer(ctx, number(parts[0].copy()), Offer.new(number(parts[1].copy()), levels(parts[2].copy()))),
-            "give" | "add" | "cost" | "clue" | "hide" | "any" => {
+            "give" | "add" | "required_level" | "clue" | "hide" | "any" => {
                 let n = number(parts[0].copy())
                 var offer = try table.offer(n)
                 match key {
                     "give" => offer.enchantments = levels(parts[1].copy()),
                     "add" => { for (id, level) in levels(parts[1].copy()) { offer.enchant(id.copy(), level) } },
-                    "cost" => offer.cost = number(parts[1].copy()),
+                    "required_level" => offer.required_level = number(parts[1].copy()),
                     "clue" => { for (id, level) in levels(parts[1].copy()) { offer.clue = Clue.Shown(id.copy(), level) } },
                     "hide" => offer.clue = Clue.Hidden,
                     _ => offer.clue = Clue.Any,
@@ -152,24 +153,25 @@ pub fn offers(ctx: RegionCtx, e: Event) ! AbiError {
                 for field in ["item", "enchantable", "shelves", "lapis", "seed", "player", "pos", "nothing"] { refused(ctx, field, Tag.Int(1), if field == "nothing" { STATUS_NOT_FOUND } else { STATUS_DENIED }) }
                 let nothing = row([])
                 let sharp = row([("minecraft:sharpness", Tag.Int(1))])
-                let good = row([("cost", Tag.Int(1)), ("enchantments", sharp.copy())])
+                let good = row([("required_level", Tag.Int(1)), ("enchantments", sharp.copy())])
                 refused(ctx, "offers", Tag.Int(1), STATUS_BAD_ARGUMENT)
                 refused(ctx, "offers", Tag.List([]), STATUS_BAD_ARGUMENT)
                 refused(ctx, "offers", Tag.List([good.copy(), good.copy()]), STATUS_BAD_ARGUMENT)
                 refused(ctx, "offers", Tag.List([good.copy(), good.copy(), good.copy(), good.copy()]), STATUS_BAD_ARGUMENT)
                 for bad in [
-                    nothing.copy(), row([("cost", Tag.Int(1))]), row([("enchantments", nothing.copy())]),
-                    row([("cost", Tag.Int(-1)), ("enchantments", nothing.copy())]), row([("cost", Tag.Int(32768)), ("enchantments", nothing.copy())]),
-                    row([("cost", Tag.Long(1)), ("enchantments", nothing.copy())]), row([("cost", Tag.Int(1)), ("enchantments", Tag.Int(1))]),
-                    row([("cost", Tag.Int(1)), ("enchantments", row([("sharpness", Tag.Int(0))]))]), row([("cost", Tag.Int(1)), ("enchantments", row([("sharpness", Tag.Int(256))]))]),
-                    row([("cost", Tag.Int(1)), ("enchantments", row([("sharpness", Tag.Byte(1))]))]), row([("cost", Tag.Int(1)), ("enchantments", row([("Not An ID", Tag.Int(1))]))]),
-                    row([("cost", Tag.Int(1)), ("enchantments", row([("sharpness", Tag.Int(1)), ("minecraft:sharpness", Tag.Int(1))]))]),
-                    row([("cost", Tag.Int(1)), ("enchantments", sharp.copy()), ("clue", Tag.String("sharpness"))]), row([("cost", Tag.Int(1)), ("enchantments", sharp.copy()), ("clue", Tag.Int(1))]),
-                    row([("cost", Tag.Int(1)), ("enchantments", sharp.copy()), ("clue", Tag.String("sharpness")), ("clue_level", Tag.Int(0))]), row([("cost", Tag.Int(1)), ("enchantments", sharp.copy()), ("more", Tag.Int(1))]),
+                    nothing.copy(), row([("required_level", Tag.Int(1))]), row([("enchantments", nothing.copy())]),
+                    row([("cost", Tag.Int(1)), ("enchantments", sharp.copy())]),
+                    row([("required_level", Tag.Int(-1)), ("enchantments", nothing.copy())]), row([("required_level", Tag.Int(32768)), ("enchantments", nothing.copy())]),
+                    row([("required_level", Tag.Long(1)), ("enchantments", nothing.copy())]), row([("required_level", Tag.Int(1)), ("enchantments", Tag.Int(1))]),
+                    row([("required_level", Tag.Int(1)), ("enchantments", row([("sharpness", Tag.Int(0))]))]), row([("required_level", Tag.Int(1)), ("enchantments", row([("sharpness", Tag.Int(256))]))]),
+                    row([("required_level", Tag.Int(1)), ("enchantments", row([("sharpness", Tag.Byte(1))]))]), row([("required_level", Tag.Int(1)), ("enchantments", row([("Not An ID", Tag.Int(1))]))]),
+                    row([("required_level", Tag.Int(1)), ("enchantments", row([("sharpness", Tag.Int(1)), ("minecraft:sharpness", Tag.Int(1))]))]),
+                    row([("required_level", Tag.Int(1)), ("enchantments", sharp.copy()), ("clue", Tag.String("sharpness"))]), row([("required_level", Tag.Int(1)), ("enchantments", sharp.copy()), ("clue", Tag.Int(1))]),
+                    row([("required_level", Tag.Int(1)), ("enchantments", sharp.copy()), ("clue", Tag.String("sharpness")), ("clue_level", Tag.Int(0))]), row([("required_level", Tag.Int(1)), ("enchantments", sharp.copy()), ("more", Tag.Int(1))]),
                 ] { refused(ctx, "offers", Tag.List([good.copy(), good.copy(), bad.copy()]), STATUS_BAD_ARGUMENT) }
                 for bad in [
-                    row([("cost", Tag.Int(1)), ("enchantments", row([("minecraft:nothing", Tag.Int(1))]))]),
-                    row([("cost", Tag.Int(1)), ("enchantments", sharp.copy()), ("clue", Tag.String("nothing")), ("clue_level", Tag.Int(1))]),
+                    row([("required_level", Tag.Int(1)), ("enchantments", row([("minecraft:nothing", Tag.Int(1))]))]),
+                    row([("required_level", Tag.Int(1)), ("enchantments", sharp.copy()), ("clue", Tag.String("nothing")), ("clue_level", Tag.Int(1))]),
                 ] { refused(ctx, "offers", Tag.List([bad.copy(), good.copy(), good.copy()]), STATUS_NOT_FOUND) }
                 for n in [-1, 3] {
                     let err(wrong) = table.set_offer(ctx, n, Offer.new(0, [])) else panic("took offer {n}")
@@ -191,7 +193,7 @@ pub fn enchant(ctx: RegionCtx, e: Event) ! AbiError {
     let pos = work.pos else panic("no table")
     let item = try work.item(ctx)
     let clue = if let (id, level) = work.clue { "{id[10..]} {level}" } else { String("-") }
-    try ctx.log(LOG_LEVEL_INFO, "scribe {who} {pos.x}, {item.amount()} {item.item_id()[10..]}, {work.button}: {work.cost} {clue} = {listed(work.enchantments())} for {work.levels()} and {work.lapis()}")
+    try ctx.log(LOG_LEVEL_INFO, "scribe {who} {pos.x}, {item.amount()} {item.item_id()[10..]}, {work.button}: {work.required_level} {clue} = {listed(work.enchantments())} for {work.levels()} and {work.lapis()}")
     for word in rule.split_whitespace() {
         let (key, value) = word.split_once("=") ?? (word.copy(), String())
         let parts = value.split(",")
@@ -206,10 +208,17 @@ pub fn enchant(ctx: RegionCtx, e: Event) ! AbiError {
             "stop" => try TableEnchant.refuse(ctx),
             "trip" => fail AbiError { code: STATUS_CONFLICT },
             "exit" => try leave(ctx, work.player),
+            "away" => {
+                var to = try ctx.player_location(work.player)
+                to.x += 12.0
+                try ctx.player_teleport(work.player, to)
+            },
+            "kill" => try ctx.entity_damage(try ctx.player_entity(work.player), 100.0f32, try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "minecraft:generic_kill"), none),
             "mode" => try ctx.player_set_game_mode(work.player, u32.wrap(number(value.copy()))),
             "reseed" => try ctx.player_set_enchantment_seed(work.player, number(value.copy())),
             "wrong" => {
-                for field in ["button", "hint", "hint_level", "cost", "player", "pos", "nothing"] { refused(ctx, field, Tag.Int(1), if field == "nothing" { STATUS_NOT_FOUND } else { STATUS_DENIED }) }
+                for field in ["button", "clue", "clue_level", "required_level", "player", "pos"] { refused(ctx, field, Tag.Int(1), STATUS_DENIED) }
+                for field in ["hint", "hint_level", "cost", "nothing"] { refused(ctx, field, Tag.Int(1), STATUS_NOT_FOUND) }
                 for field in ["levels", "lapis"] { for bad in [Tag.Int(-1), Tag.Long(1), Tag.End] { refused(ctx, field, bad, STATUS_BAD_ARGUMENT) } }
                 for bad in [Tag.Int(1), row([("sharpness", Tag.Int(0))]), row([("sharpness", Tag.Int(256))]), row([("sharpness", Tag.String("1"))])] { refused(ctx, "enchantments", bad, STATUS_BAD_ARGUMENT) }
                 refused(ctx, "enchantments", row([("minecraft:nothing", Tag.Int(1))]), STATUS_NOT_FOUND)
@@ -425,9 +434,9 @@ fn offered(b: mut Bench, rig: mut Rig) {
 
     // A clue goes along with what's given, unless it's changed itself.
     for (rule, clue, gives) in [
-        ("give=2,looting*3", "looting 3", "looting 3"), ("give=2,looting*3 cost=0,9", "looting 3", "looting 3"),
-        ("give=2,looting*3 clue=2,mending*1", "mending 1", "looting 3"), ("give=2,looting*3 clue=2,mending*1 cost=2,12", "mending 1", "looting 3"),
-        ("give=2,looting*3 hide=2", "-", "looting 3"), ("give=2,looting*3 hide=2 cost=2,12 cost=0,3", "-", "looting 3"), ("give=2,looting*3 hide=2 any=2", "looting 3", "looting 3"),
+        ("give=2,looting*3", "looting 3", "looting 3"), ("give=2,looting*3 required_level=0,9", "looting 3", "looting 3"),
+        ("give=2,looting*3 clue=2,mending*1", "mending 1", "looting 3"), ("give=2,looting*3 clue=2,mending*1 required_level=2,12", "mending 1", "looting 3"),
+        ("give=2,looting*3 hide=2", "-", "looting 3"), ("give=2,looting*3 hide=2 required_level=2,12 required_level=0,3", "-", "looting 3"), ("give=2,looting*3 hide=2 any=2", "looting 3", "looting 3"),
         ("give=2,looting*3 give=2,looting*7", "looting 7", "looting 7"), ("give=2,looting*3+mending*1 add=2,looting*0", "mending 1", "mending 1"),
     ] {
         b.rule(mut rig, "scribe", rule)
@@ -438,7 +447,7 @@ fn offered(b: mut Bench, rig: mut Rig) {
     }
     // As it does where a second plugin changes what the first gave.
     b.rule(mut rig, "scribe", "give=2,looting*3")
-    for (rule, clue) in [("give=2,looting*8", "looting 8"), ("give=2,mending*1", "mending 1"), ("cost=2,3", "looting 3")] {
+    for (rule, clue) in [("give=2,looting*8", "looting 8"), ("give=2,mending*1", "mending 1"), ("required_level=2,3", "looting 3")] {
         b.rule(mut rig, "reader", rule)
         b.work(mut rig, "diamond_sword", 5, 60)
         assert(b.c.offers()[2].ends_with(" {clue}"), "{rule}: {b.c.offers().join(" | ")}")
@@ -567,7 +576,7 @@ fn enchanted(b: mut Bench, rig: mut Rig) {
 
     // The second plugin sees what the first left and has the last word.
     b.rule(mut rig, "scribe", "put=mending*1 take=4,4 offer=0,5,sharpness*10")
-    b.rule(mut rig, "reader", "with=looting*3 cost=0,6")
+    b.rule(mut rig, "reader", "with=looting*3 required_level=0,6")
     b.work(mut rig, "diamond_sword", 5, 60)
     assert(b.c.offers()[0] == "6 sharpness 10", "two plugins: {b.c.offers()[0]}")
     b.press(mut rig, 0, "looting 3 + mending 1", 4, 4, "two plugins")
@@ -607,6 +616,54 @@ fn enchanted(b: mut Bench, rig: mut Rig) {
     b.trace.extend(heard(mut rig))
     b.rule(mut rig, "scribe", "quiet")
     b.rule(mut rig, "reader", "quiet")
+}
+
+// A valid button can stop being valid in the handler, even without a change of menu.
+fn interrupted(b: mut Bench, rig: mut Rig) {
+    b.rule(mut rig, "scribe", "away")
+    b.work(mut rig, "diamond_sword", 5, 60)
+    let seed = b.seed(mut rig)
+    b.c.force(mut rig, 2)
+    rig.tick_n(3)
+    rig.accept_pending(b.c.at)
+    assert(answer(mut rig, "data get entity Steve Pos[0]").contains("12.5"), "the handler did not move Steve")
+    b.c.close(mut rig)
+    assert(b.seed(mut rig) == seed and b.c.level == 60, "moving away spent the seed or levels")
+    assert(answer(mut rig, "clear Steve lapis_lazuli 0").contains("5"), "moving away spent lapis")
+    let bag = answer(mut rig, "data get entity Steve Inventory")
+    assert(bag.contains("diamond_sword") and not bag.contains("minecraft:enchantments"), "after moving away: {bag}")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(b.c.at)
+    rig.tick_n(2)
+
+    rig.console("gamerule keep_inventory true")
+    rig.console("kill @e[type=item]")
+    b.rule(mut rig, "scribe", "kill")
+    b.work(mut rig, "diamond_sword", 5, 60)
+    rig.clients[b.c.at].listening = true
+    rig.clients[b.c.at].heard = []
+    b.c.force(mut rig, 2)
+    rig.tick_n(3)
+    rig.clients[b.c.at].listening = false
+    assert(rig.clients[b.c.at].heard.contains("player_combat_kill"), "the handler did not kill Steve")
+    rig.send(b.c.at, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.tick()
+    rig.accept_pending(b.c.at)
+    rig.send(b.c.at, named("player_loaded", Writer.new()))
+    rig.tick_n(2)
+    let left = number(answer(mut rig, "data get entity Steve XpLevel"))
+    assert(left == 60, "killed at the table with 60 levels, kept {left}")
+    // The inputs drop where Steve died, even when he keeps his own inventory.
+    let sword = answer(mut rig, #"data get entity @e[type=item,nbt={Item:{id:"minecraft:diamond_sword"}},limit=1] Item"#)
+    assert(sword.contains("diamond_sword") and not sword.contains("minecraft:enchantments"), "after respawning: {sword}")
+    let lapis = answer(mut rig, #"execute if entity @e[type=item,nbt={Item:{id:"minecraft:lapis_lazuli",count:5}}]"#)
+    assert(lapis.contains("passed"), "dying at the table spent lapis: {lapis}")
+    rig.console("kill @e[type=item]")
+    rig.console("gamerule keep_inventory false")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(b.c.at)
+    rig.tick_n(2)
+    b.rule(mut rig, "scribe", "quiet")
 }
 
 // A seed set is the player's, and their open table's on the next tick. It's asked about once more
@@ -955,6 +1012,7 @@ fn scene(rig: mut Rig, dir: String) -> List<String> {
     offered(mut b, mut rig)
     enchanted(mut b, mut rig)
     seeds(mut b, mut rig)
+    interrupted(mut b, mut rig)
     disabled(mut b, mut rig)
     return b.trace
 }

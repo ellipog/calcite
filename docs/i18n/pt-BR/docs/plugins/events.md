@@ -355,9 +355,9 @@ O evento dispara depois que os itens com Maldição do Desaparecimento somem e a
 | `"player_crafted"` | não | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
 | `"anvil_prepare"` | sim | `player`, `pos`?, `first`, `second`?, `name`, `result`*?, `cost`*, `materials`*, `limit`*, `uncapped`?, `uncapped_cost`? |
 | `"grindstone_prepare"` | sim | `player`, `pos`?, `first`?, `second`?, `result`*?, `xp_min`*, `xp_max`* |
-| `"smithing_prepare"` | sim | `player`, `pos`?, `recipe`, `template`?, `base`, `addition`?, `result`*, `template_cost`*, `addition_cost`* |
+| `"smithing_prepare"` | sim | `player`, `pos`?, `recipe`?, `template`?, `base`, `addition`?, `result`*?, `template_cost`*, `addition_cost`* |
 | `"enchanting_prepare"` | sim | `player`, `pos`?, `item`, `enchantable`, `shelves`, `lapis`, `seed`, `offers`* |
-| `"enchanting_apply"` | sim | `player`, `pos`?, `button`, `item`*, `enchantments`*, `hint`?, `hint_level`?, `cost`, `levels`*, `lapis`* |
+| `"enchanting_apply"` | sim | `player`, `pos`?, `button`, `item`*, `enchantments`*, `clue`?, `clue_level`?, `required_level`, `levels`*, `lapis`* |
 | `"player_item_wear"` | não | `player`, `changes` |
 
 `"player_break_check"`, `"block_break"` e `"player_mined"` incluem `input_flags` quando o cliente já informou seus controles de movimento. São os últimos que ele informou, lidos no tick em que o bloco quebra (incluindo quebras secundárias): frente 1, trás 2, esquerda 4, direita 8, pular 16, agachar 32, correr 64. Bits superiores não definidos são zerados.
@@ -462,7 +462,7 @@ A partir do próximo tick, chame `poll_breaks(ctx, ticket, offset)` em uma regi�
 
 `"anvil_prepare"` é disparado quando uma das pilhas de uma bigorna ou o nome digitado nela muda, desde que haja algo no primeiro espaço. Ao digitar um nome, é disparado uma vez por tecla. `result` é o que o jogo base produz, e falta quando não produz nada. `cost` são os níveis, `materials` quantos itens da segunda pilha são usados e `limit` o custo a partir do qual é caro demais. Um manipulador pode mudar os quatro, e pode definir um `result` onde o jogo base não tem nenhum. O que o último manipulador deixa é o que o menu mostra, o que se ganha ao pegar o resultado e quanto custa, seja como for que o jogador o pegue. Com um `cost` de 0, é de graça. A primeira pilha é sempre usada inteira. Onde o jogo base não produz nada, `materials` começa como a segunda pilha inteira. Se for cancelado, não há nada para pegar.
 
-O jogo base limita cada encantamento ao seu nível máximo. Quando isso faz diferença, `uncapped` é o item sem esses limites e `uncapped_cost` quanto ele custaria. `AnvilWork`, de `calcite.enchanting`, lê o evento e define seus campos, e seu `lift_caps` adota esse item. Este plugin permite níveis acima do máximo pelo dobro do custo, até 60:
+Quando o jogo base limita o nível de um encantamento, `uncapped` e `uncapped_cost` indicam o item sem esse limite e quanto ele custaria. `uncapped_cost` pode passar de 32767. O método `lift_caps` de `AnvilWork` em `calcite.enchanting` escolhe esse item e limita `cost` a 32767. Este exemplo dobra o preço e fixa em 60 níveis o valor máximo que se pode pagar.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -480,7 +480,7 @@ pub fn anvil(ctx: RegionCtx, e: Event) ! AbiError {
     var work = try AnvilWork.read(e)
     try work.set_limit(ctx, 61)
     if try work.lift_caps(ctx) {
-        let cost = work.cost() * 2
+        let cost = (work.cost() * 2).min(32767)
         try work.set_cost(ctx, cost)
     }
 }
@@ -488,17 +488,19 @@ pub fn anvil(ctx: RegionCtx, e: Event) ! AbiError {
 
 A partir de 40 níveis, o cliente escreve "Muito caro!" no lugar do custo, seja qual for o `limit`, exceto no criativo. Plugins não podem mudar esse texto. Um jogador com níveis suficientes ainda pode pegar o resultado, então um que custe 40 ou mais ganha uma linha cinza com o custo no fim da sua descrição, só enquanto está no menu. Se esse texto não servir, mantenha o custo abaixo de 40.
 
-`"grindstone_prepare"` é disparado quando uma das pilhas de um rebolo muda, desde que haja alguma. `xp_min` e `xp_max` são a menor e a maior experiência que ele solta, e a quantidade é sorteada entre as duas quando o resultado é pego. Defina as duas com o mesmo número para uma quantidade exata, ou com 0 para nenhuma. As duas pilhas são sempre usadas inteiras. `GrindstoneWork`, de `calcite.enchanting`, lê este evento.
+`"grindstone_prepare"` é disparado quando uma das pilhas de um rebolo muda, desde que haja alguma. `xp_min` e `xp_max` são a menor e a maior experiência que ele solta, e a quantidade é sorteada entre as duas quando o resultado é pego. Defina as duas com o mesmo número para uma quantidade exata, ou com 0 para nenhuma. As duas pilhas são sempre usadas inteiras. `GrindstoneWork`, de `calcite.enchanting`, lê este evento. Os dois espaços de entrada continuam aceitando apenas os itens que o jogo base permite, ou seja, itens que podem sofrer desgaste ou que têm encantamentos.
 
-Nos dois menus, o cliente calcula sozinho o resultado do jogo base e o mostra até saber de outro. Se um plugin mudou o resultado, um clique feito antes disso não pega nada. Se um resultado mudado não couber inteiro no inventário, o jogador larga o resto. Um manipulador que falha perde suas mudanças. Se a parte do tick do jogador não deixar tempo para um manipulador, não há nada para pegar até que ele rode em um tick posterior. Quando um plugin é recarregado, ou o servidor o desativa, a pergunta é feita de novo para cada menu aberto. Menus virtuais não disparam nenhum dos dois eventos.
+O cliente calcula o resultado do jogo base. Um clique enviado antes de receber um resultado alterado não retira nada. Se apenas parte da pilha couber ao clicar com Shift, o jogador larga o restante somente se um plugin tiver alterado o item resultante ou a quantidade. Mudar só o preço preserva o comportamento do jogo base. Se um manipulador falhar, suas alterações serão descartadas. Se não houver tempo para iniciá-lo, o menu aguarda um tick posterior para oferecer o resultado. Recarregar ou desativar plugins atualiza os menus abertos. Menus virtuais não disparam esses eventos.
 
-`"smithing_prepare"` é disparado quando uma receita de ferraria corresponde às entradas e produz um item. `SmithingWork` de `calcite.enchanting` fornece o ID da receita e as três entradas. Altere `result`, ajuste `template_cost` ou `addition_cost` de zero à quantidade no espaço ou cancele o resultado. Cada retirada consome um item base e as quantidades combinadas. Com um ouvinte, o clique com Shift retira um resultado e o próximo exige outra decisão. O cliente não exibe um rótulo para custos personalizados.
+Atualmente, `"smithing_prepare"` só é disparado quando uma receita de ferraria corresponde às entradas e produz um item. Os campos `recipe` e `result` são opcionais. Com `SmithingWork` de `calcite.enchanting`, o manipulador pode substituir o resultado ou removê-lo com `clear_result(ctx)`. Ajuste `template_cost` e `addition_cost` de zero à quantidade no espaço correspondente. Cada retirada consome um item base e as quantidades combinadas. Com um ouvinte, o clique com Shift retira um resultado e o próximo exige outra decisão. O cliente não exibe um rótulo para custos personalizados.
 
-`"enchanting_prepare"` é disparado quando o item ou o lápis-lazúli de uma mesa de encantamentos muda, desde que haja um item. `offers` traz as três ofertas. Cada uma tem o nível que pede (`cost`), tudo o que dá (`enchantments`) e o único encantamento mostrado ao jogador (`clue` e `clue_level`). O que o último manipulador deixa é o que a mesa mostra e o que cada botão dá. Um item que o jogo base não encanta tem `enchantable` em false e nenhuma oferta, mas um manipulador pode criar ofertas para ele. Se for cancelado, não resta nenhuma.
+Na bigorna, no rebolo e na bancada de ferraria, uma mesma pilha grande pode aparecer várias vezes no evento de preparação. Esses três eventos têm espaço extra para as cópias. Se o evento ainda for grande demais, o servidor pula os manipuladores, registra um aviso e usa o resultado e os custos do jogo base. O servidor registra o aviso uma vez por tipo de evento.
+
+`"enchanting_prepare"` é disparado quando o item ou o lápis-lazúli de uma mesa de encantamentos muda, desde que haja um item. `offers` traz as três ofertas. Cada uma tem o nível que pede (`required_level`), tudo o que dá (`enchantments`) e o único encantamento mostrado ao jogador (`clue` e `clue_level`). O que o último manipulador deixa é o que a mesa mostra e o que cada botão dá. Um item que o jogo base não encanta tem `enchantable` em false e nenhuma oferta, mas um manipulador pode criar ofertas para ele. Se for cancelado, não resta nenhuma. O cliente envia o número do botão. Se as ofertas mudarem enquanto o clique estiver a caminho, o servidor usa a nova oferta daquele botão.
 
 A dica é sempre algo que a oferta dá. Se um manipulador muda `enchantments` e não mexe na dica, o servidor a troca. Um manipulador ainda pode mostrar outro encantamento de propósito, ou deixar `clue` como uma string vazia para não mostrar nenhum. Nesse caso, o cliente não mostra a descrição daquela oferta. O cliente também confere por conta própria se o jogador tem 1, 2 ou 3 níveis e a mesma quantidade de lápis-lazúli, então uma oferta não pode ser clicada com menos.
 
-`"enchanting_apply"` é disparado quando um jogador clica em uma oferta que pode pagar, antes de qualquer coisa acontecer. Um manipulador pode mudar o item, os `enchantments` que ele recebe, e os `levels` e o `lapis` que são gastos. Se o jogador tiver menos do que isso, nada acontece. Se for cancelado, nada é gasto e a semente é mantida, então as mesmas ofertas continuam lá. `TableOffers` e `TableEnchant`, de `calcite.enchanting`, leem esses dois. Este plugin adiciona Remendo à última oferta quando pelo menos 30 estantes alcançam a mesa, e essa oferta passa a gastar 5 níveis em vez de 3:
+`"enchanting_apply"` é disparado quando o jogador escolhe uma oferta que pode pagar. `required_level` indica o nível necessário para escolhê-la. `clue` e `clue_level` indicam o encantamento exibido, se houver. O manipulador pode alterar o item, os `enchantments`, os níveis efetivamente cobrados (`levels`) e o lápis-lazúli consumido (`lapis`). Antes da cobrança, o servidor verifica novamente o jogador, o menu aberto e as condições de pagamento. O cancelamento ou uma falha na verificação impede o encantamento. `TableOffers` e `TableEnchant` de `calcite.enchanting` leem os dois eventos. Este plugin adiciona Remendo à última oferta quando pelo menos 30 estantes alcançam a mesa e cobra 5 níveis por essa oferta.
 
 ```calx
 import calcite.{AbiError, RegionCtx}

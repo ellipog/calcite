@@ -355,9 +355,9 @@ Zu diesem Zeitpunkt sind Gegenstände mit dem Fluch des Verschwindens bereits ve
 | `"player_crafted"` | Nein | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
 | `"anvil_prepare"` | Ja | `player`, `pos`?, `first`, `second`?, `name`, `result`*?, `cost`*, `materials`*, `limit`*, `uncapped`?, `uncapped_cost`? |
 | `"grindstone_prepare"` | Ja | `player`, `pos`?, `first`?, `second`?, `result`*?, `xp_min`*, `xp_max`* |
-| `"smithing_prepare"` | Ja | `player`, `pos`?, `recipe`, `template`?, `base`, `addition`?, `result`*, `template_cost`*, `addition_cost`* |
+| `"smithing_prepare"` | Ja | `player`, `pos`?, `recipe`?, `template`?, `base`, `addition`?, `result`*?, `template_cost`*, `addition_cost`* |
 | `"enchanting_prepare"` | Ja | `player`, `pos`?, `item`, `enchantable`, `shelves`, `lapis`, `seed`, `offers`* |
-| `"enchanting_apply"` | Ja | `player`, `pos`?, `button`, `item`*, `enchantments`*, `hint`?, `hint_level`?, `cost`, `levels`*, `lapis`* |
+| `"enchanting_apply"` | Ja | `player`, `pos`?, `button`, `item`*, `enchantments`*, `clue`?, `clue_level`?, `required_level`, `levels`*, `lapis`* |
 | `"player_item_wear"` | Nein | `player`, `changes` |
 
 `"player_break_check"`, `"block_break"` und `"player_mined"` enthalten `input_flags`, sobald der Client seine Bewegungseingaben gemeldet hat. Es gelten die zuletzt gemeldeten Eingaben im Tick des Abbaus, auch bei Folgeblöcken. Die Bitwerte sind 1 für vorwärts, 2 für rückwärts, 4 für links, 8 für rechts, 16 für Springen, 32 für Schleichen und 64 für Sprinten. Undefinierte höhere Bits setzt der Server auf null.
@@ -462,7 +462,7 @@ Rufe ab dem nächsten Tick regional oder global `poll_breaks(ctx, ticket, offset
 
 `"anvil_prepare"` wird ausgelöst, wenn sich eine Eingabe am Amboss ändert und das erste Feld einen Gegenstand enthält. Der Client sendet den Namen bei jedem Tastendruck. Ein Handler kann `result` ändern oder auch für sonst ungültige Eingaben setzen. Er kann den Preis in Stufen (`cost`), die verbrauchte Menge des zweiten Stapels (`materials`) und die Kostengrenze (`limit`) ändern. Der erste Stapel wird vollständig verbraucht. Ohne normales Ergebnis umfasst `materials` zunächst den ganzen zweiten Stapel. Bei `cost` 0 ist die Arbeit kostenlos. Ein Abbruch lässt das Ergebnisfeld leer.
 
-Begrenzt das Spiel eine Verzauberung, enthalten `uncapped` und `uncapped_cost` den alternativen Gegenstand und seinen Preis. `AnvilWork` aus `calcite.enchanting` übernimmt beides mit `lift_caps`. Dieses Plugin erlaubt höhere Verzauberungsstufen zum doppelten Preis bis zu 60 Stufen.
+Begrenzt das Spiel eine Verzauberung, enthalten `uncapped` und `uncapped_cost` den alternativen Gegenstand und seinen Preis. `uncapped_cost` kann über 32767 liegen. Die Methode `lift_caps` von `AnvilWork` in `calcite.enchanting` übernimmt den Gegenstand und begrenzt `cost` auf 32767. Dieses Beispiel verdoppelt den Preis und lässt höchstens 60 Stufen zu.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -480,7 +480,7 @@ pub fn anvil(ctx: RegionCtx, e: Event) ! AbiError {
     var work = try AnvilWork.read(e)
     try work.set_limit(ctx, 61)
     if try work.lift_caps(ctx) {
-        let cost = work.cost() * 2
+        let cost = (work.cost() * 2).min(32767)
         try work.set_cost(ctx, cost)
     }
 }
@@ -488,17 +488,19 @@ pub fn anvil(ctx: RegionCtx, e: Event) ! AbiError {
 
 Außer im Kreativmodus zeigt der Client ab 40 Stufen „Zu teuer!“ an. Er erlaubt die Entnahme dennoch, wenn der Server sie zulässt. Der Preis steht dann in einer grauen Zeile im Hinweistext der Vorschau. Beim Entnehmen verschwindet die Zeile.
 
-`"grindstone_prepare"` wird ausgelöst, wenn sich eine Eingabe am Schleifstein ändert und mindestens ein Feld belegt ist. Mit `GrindstoneWork` aus `calcite.enchanting` kann ein Handler das Ergebnis und den Erfahrungsbereich festlegen. Bei der Entnahme wählt der Server einen Betrag zwischen `xp_min` und `xp_max` und verbraucht beide Stapel. Gleiche Werte geben einen festen Betrag, zweimal 0 gibt keine Erfahrung.
+`"grindstone_prepare"` wird ausgelöst, wenn sich eine Eingabe am Schleifstein ändert und mindestens ein Feld belegt ist. Mit `GrindstoneWork` aus `calcite.enchanting` kann ein Handler das Ergebnis und den Erfahrungsbereich festlegen. Bei der Entnahme wählt der Server einen Betrag zwischen `xp_min` und `xp_max` und verbraucht beide Stapel. Gleiche Werte geben einen festen Betrag, zweimal 0 gibt keine Erfahrung. Beide Eingabefelder nehmen wie im Grundspiel nur Gegenstände an, die sich abnutzen können oder verzaubert sind.
 
-Der Client berechnet zunächst das normale Ergebnis. Ein Klick vor Erhalt eines geänderten Ergebnisses entnimmt nichts. Passt beim Umschaltklick nur ein Teil ins Inventar, lässt der Spieler den Rest fallen. Fehlgeschlagene Handler verlieren ihre Änderungen. Fehlt die Zeit für einen Handler, wartet das Menü bis zu einem späteren Tick. Neu geladene oder deaktivierte Plugins aktualisieren offene Menüs. Virtuelle Menüs lösen diese Ereignisse nicht aus.
+Der Client berechnet zunächst das normale Ergebnis. Ein Klick vor Erhalt eines geänderten Ergebnisses entnimmt nichts. Passt bei einem Umschaltklick nur ein Teil des Stapels ins Inventar, lässt der Spieler den Rest nur dann fallen, wenn ein Plugin den Gegenstand oder seine Anzahl geändert hat. Eine reine Preisänderung behält das Verhalten des Grundspiels bei. Fehlgeschlagene Handler verlieren ihre Änderungen. Fehlt die Zeit für einen Handler, bietet das Menü erst in einem späteren Tick ein Ergebnis an. Neu geladene oder deaktivierte Plugins aktualisieren offene Menüs. Virtuelle Menüs lösen diese Ereignisse nicht aus.
 
-`"smithing_prepare"` wird ausgelöst, wenn ein passendes Schmiederezept einen Gegenstand ergibt. `SmithingWork` aus `calcite.enchanting` liefert die Rezept-ID und alle drei Eingaben. Handler können `result` ändern, `template_cost` oder `addition_cost` zwischen null und der jeweiligen Stapelgröße setzen oder abbrechen. Jede Entnahme verbraucht einen Basisgegenstand und die vereinbarten Mengen. Mit einem Listener entnimmt ein Umschaltklick ein Ergebnis. Das nächste erfordert eine neue Entscheidung. Der Client zeigt abweichende Materialkosten nicht gesondert an.
+`"smithing_prepare"` wird derzeit nur ausgelöst, wenn ein passendes Schmiederezept einen Gegenstand ergibt. `recipe` und `result` sind optional. Mit `SmithingWork` aus `calcite.enchanting` kann ein Handler das Ergebnis ersetzen oder mit `clear_result(ctx)` entfernen. `template_cost` und `addition_cost` können zwischen null und der jeweiligen Stapelgröße liegen. Jede Entnahme verbraucht einen Basisgegenstand und die vereinbarten Mengen. Mit einem Listener entnimmt ein Umschaltklick ein Ergebnis. Das nächste erfordert eine neue Entscheidung. Der Client zeigt abweichende Materialkosten nicht gesondert an.
 
-`"enchanting_prepare"` wird ausgelöst, wenn sich der Gegenstand oder der Lapislazuli am Zaubertisch ändert und das Gegenstandsfeld belegt ist. Die drei Einträge in `offers` enthalten die erforderliche Stufe (`cost`), alle gewährten Verzauberungen (`enchantments`) und den sichtbaren Hinweis (`clue` und `clue_level`). Die Angebote des letzten Handlers bestimmen Anzeige und Wirkung der Schaltflächen. Handler können auch für Gegenstände mit `enchantable` gleich false Angebote erstellen. Ein Abbruch löscht alle Angebote.
+Bei Amboss, Schleifstein und Schmiedetisch kann derselbe große Stapel im Ereignis zur Vorbereitung mehrfach vorkommen. Für diese Kopien haben die drei Ereignisse mehr Platz. Ist das Ereignis trotzdem zu groß, überspringt der Server die Handler, protokolliert eine Warnung und verwendet Ergebnis und Kosten des Grundspiels. Der Server protokolliert die Warnung einmal je Ereignistyp.
+
+`"enchanting_prepare"` wird ausgelöst, wenn sich der Gegenstand oder der Lapislazuli am Zaubertisch ändert und das Gegenstandsfeld belegt ist. Die drei Einträge in `offers` enthalten die erforderliche Stufe (`required_level`), alle gewährten Verzauberungen (`enchantments`) und den sichtbaren Hinweis (`clue` und `clue_level`). Die Angebote des letzten Handlers bestimmen Anzeige und Wirkung der Schaltflächen. Handler können auch für Gegenstände mit `enchantable` gleich false Angebote erstellen. Ein Abbruch löscht alle Angebote. Der Client sendet die Nummer der Schaltfläche. Ändern sich die Angebote, während der Tastendruck unterwegs ist, verwendet der Server das neue Angebot an dieser Stelle.
 
 Ändert ein Handler nur die Verzauberungen, wählt der Server einen Hinweis aus dem neuen Angebot. Ein Handler kann auch einen anderen Hinweis setzen oder mit einem leeren `clue` den Hinweistext ausblenden. Der Client verlangt je nach Schaltfläche 1, 2 oder 3 Stufen und ebenso viel Lapislazuli.
 
-`"enchanting_apply"` wird ausgelöst, wenn der Spieler ein bezahlbares Angebot auswählt. Ein Handler kann `hint` und `hint_level` lesen und vor der Abbuchung den Gegenstand, `enchantments`, `levels` und `lapis` ändern. Bei Abbruch oder fehlenden Mitteln bleiben Gegenstand und Vorräte unverändert. `TableOffers` und `TableEnchant` aus `calcite.enchanting` lesen diese Ereignisse. Dieses Plugin ergänzt das letzte Angebot bei mindestens 30 wirksamen Bücherregalen um Reparatur und berechnet 5 Stufen.
+`"enchanting_apply"` wird ausgelöst, wenn der Spieler ein bezahlbares Angebot auswählt. `required_level` gibt die nötige Stufe an, `clue` und `clue_level` die angezeigte Verzauberung, falls vorhanden. Ein Handler kann den Gegenstand, `enchantments`, die tatsächlich abgezogenen Stufen `levels` und den verbrauchten Lapislazuli `lapis` ändern. Der Server prüft Spieler, offenes Menü und Kosten vor dem Abbuchen erneut. Bei Abbruch oder fehlgeschlagener Prüfung entfällt die Verzauberung. `TableOffers` und `TableEnchant` aus `calcite.enchanting` lesen diese Ereignisse. Dieses Plugin ergänzt das letzte Angebot bei mindestens 30 wirksamen Bücherregalen um Reparatur und berechnet 5 Stufen.
 
 ```calx
 import calcite.{AbiError, RegionCtx}

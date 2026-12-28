@@ -355,9 +355,9 @@ Se dispara después de que desaparezcan los objetos con maldición de desaparici
 | `"player_crafted"` | no | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
 | `"anvil_prepare"` | sí | `player`, `pos`?, `first`, `second`?, `name`, `result`*?, `cost`*, `materials`*, `limit`*, `uncapped`?, `uncapped_cost`? |
 | `"grindstone_prepare"` | sí | `player`, `pos`?, `first`?, `second`?, `result`*?, `xp_min`*, `xp_max`* |
-| `"smithing_prepare"` | sí | `player`, `pos`?, `recipe`, `template`?, `base`, `addition`?, `result`*, `template_cost`*, `addition_cost`* |
+| `"smithing_prepare"` | sí | `player`, `pos`?, `recipe`?, `template`?, `base`, `addition`?, `result`*?, `template_cost`*, `addition_cost`* |
 | `"enchanting_prepare"` | sí | `player`, `pos`?, `item`, `enchantable`, `shelves`, `lapis`, `seed`, `offers`* |
-| `"enchanting_apply"` | sí | `player`, `pos`?, `button`, `item`*, `enchantments`*, `hint`?, `hint_level`?, `cost`, `levels`*, `lapis`* |
+| `"enchanting_apply"` | sí | `player`, `pos`?, `button`, `item`*, `enchantments`*, `clue`?, `clue_level`?, `required_level`, `levels`*, `lapis`* |
 | `"player_item_wear"` | no | `player`, `changes` |
 
 `"player_break_check"`, `"block_break"` y `"player_mined"` incluyen `input_flags` cuando el cliente ha comunicado sus controles de movimiento. Son los últimos que comunicó, leídos en el tick en que se rompe el bloque (incluidas las roturas secundarias): adelante 1, atrás 2, izquierda 4, derecha 8, saltar 16, agacharse 32, esprintar 64. Los bits superiores no definidos se ponen a cero.
@@ -462,7 +462,7 @@ A partir del siguiente tick, llama a `poll_breaks(ctx, ticket, offset)` en una r
 
 `"anvil_prepare"` se dispara cuando cambia una de las pilas de un yunque o el nombre escrito en él, siempre que haya algo en la primera ranura. Al escribir un nombre se dispara una vez por tecla. `result` es lo que hace vanilla, y falta cuando no hace nada. `cost` son sus niveles, `materials` cuántas unidades de la segunda pila usa y `limit` el coste a partir del cual es demasiado caro. Un manejador puede cambiar los cuatro, y puede asignar un `result` donde vanilla no tiene ninguno. Lo que deja el último manejador es lo que muestra el menú, lo que se obtiene al recoger el resultado y lo que cuesta, lo recoja como lo recoja el jugador. Con un `cost` de 0 es gratis. La primera pila siempre se gasta entera. Donde vanilla no hace nada, `materials` empieza como toda la segunda pila. Al cancelarlo no queda nada que recoger.
 
-Vanilla limita cada encantamiento a su nivel máximo. Cuando eso cambia algo, `uncapped` es el objeto sin esos límites y `uncapped_cost` lo que costaría. `AnvilWork`, de `calcite.enchanting`, lee el evento y asigna sus campos, y su `lift_caps` toma ese objeto. Este plugin permite niveles por encima del máximo por el doble del coste, hasta 60:
+Si el juego limita el nivel de un encantamiento, `uncapped` y `uncapped_cost` indican el objeto sin ese límite y su precio. `uncapped_cost` puede superar 32767. El método `lift_caps` de `AnvilWork` en `calcite.enchanting` elige ese objeto y limita `cost` a 32767. Este ejemplo duplica el precio y fija el máximo que se puede pagar en 60 niveles.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -480,7 +480,7 @@ pub fn anvil(ctx: RegionCtx, e: Event) ! AbiError {
     var work = try AnvilWork.read(e)
     try work.set_limit(ctx, 61)
     if try work.lift_caps(ctx) {
-        let cost = work.cost() * 2
+        let cost = (work.cost() * 2).min(32767)
         try work.set_cost(ctx, cost)
     }
 }
@@ -488,17 +488,19 @@ pub fn anvil(ctx: RegionCtx, e: Event) ! AbiError {
 
 A partir de 40 niveles, el cliente escribe «¡Demasiado caro!» en lugar del coste, sea cual sea `limit`, salvo en creativo. Los plugins no pueden cambiar ese texto. Un jugador con niveles suficientes puede recoger el resultado de todos modos, así que uno que cueste 40 o más lleva una línea gris con su coste al final de su descripción, solo mientras está en el menú. Si ese texto no te sirve, mantén el coste por debajo de 40.
 
-`"grindstone_prepare"` se dispara cuando cambia una de las pilas de una afiladora, siempre que haya alguna. `xp_min` y `xp_max` son la experiencia mínima y máxima que suelta, y la cantidad se sortea entre ambas al recoger el resultado. Pon el mismo número en las dos para una cantidad exacta, o 0 para ninguna. Ambas pilas se gastan siempre enteras. `GrindstoneWork`, de `calcite.enchanting`, lee este evento.
+`"grindstone_prepare"` se dispara cuando cambia una de las pilas de una afiladora, siempre que haya alguna. `xp_min` y `xp_max` son la experiencia mínima y máxima que suelta, y la cantidad se sortea entre ambas al recoger el resultado. Pon el mismo número en las dos para una cantidad exacta, o 0 para ninguna. Ambas pilas se gastan siempre enteras. `GrindstoneWork`, de `calcite.enchanting`, lee este evento. Las dos ranuras de entrada solo admiten los objetos que acepta el juego base, es decir, los que pueden desgastarse o tienen encantamientos.
 
-En ambos menús el cliente calcula por su cuenta el resultado de vanilla y lo muestra hasta que se le dice otra cosa. Si un plugin cambió el resultado, un clic hecho antes de eso no recoge nada. Si un resultado cambiado no cabe entero en el inventario, el jugador suelta el resto. Un manejador que falla pierde sus cambios. Si la parte del tick del jugador no deja tiempo para un manejador, no hay nada que recoger hasta que se ejecute en un tick posterior. Cuando se recarga un plugin, o el servidor lo desactiva, se vuelve a preguntar por cada menú abierto. Los menús virtuales no disparan ninguno de los dos eventos.
+El cliente calcula el resultado del juego base. Un clic enviado antes de recibir un resultado modificado no recoge nada. Si al hacer Mayús y clic solo cabe parte de la pila, el jugador suelta el resto únicamente cuando un plugin ha cambiado el objeto de salida o la cantidad. Un cambio de precio por sí solo conserva el comportamiento del juego base. Si un manejador falla, pierde sus cambios. Si no tiene tiempo para empezar, el menú espera a otro tick para ofrecer un resultado. Recargar o desactivar plugins actualiza los menús abiertos. Los menús virtuales no disparan estos eventos.
 
-`"smithing_prepare"` se dispara cuando una receta de herrería coincide y produce un objeto. `SmithingWork` de `calcite.enchanting` expone el ID de la receta y las tres entradas. Se puede cambiar `result`, ajustar `template_cost` o `addition_cost` entre cero y la cantidad de la casilla o cancelar el resultado. Cada retirada consume un objeto base y las cantidades acordadas. Con un manejador, Mayús y clic retira un resultado y el siguiente requiere una nueva decisión. El cliente no muestra una etiqueta para los costes personalizados.
+`"smithing_prepare"` solo se dispara por ahora si una receta de herrería coincide y produce un objeto. `recipe` y `result` son opcionales. Con `SmithingWork` de `calcite.enchanting`, el manejador puede reemplazar el resultado o borrarlo con `clear_result(ctx)`. Ajusta `template_cost` y `addition_cost` entre cero y la cantidad de cada ranura. Cada retirada consume un objeto base y las cantidades acordadas. Con un manejador, Mayús y clic retira un resultado y el siguiente requiere otra decisión. El cliente no muestra una etiqueta para los costes personalizados.
 
-`"enchanting_prepare"` se dispara cuando cambia el objeto o el lapislázuli de una mesa de encantamientos, siempre que haya un objeto. `offers` contiene las tres ofertas. Cada una tiene el nivel que pide (`cost`), todo lo que da (`enchantments`) y el único encantamiento que se muestra al jugador (`clue` y `clue_level`). Lo que deja el último manejador es lo que muestra la mesa y lo que da cada botón. Un objeto que vanilla no encanta tiene `enchantable` en false y ninguna oferta, pero un manejador puede crearlas. Al cancelarlo no queda ninguna.
+En el yunque, la afiladora y la mesa de herrería puede aparecer varias veces la misma pila grande en el evento de preparación. Estos tres eventos tienen más espacio para esas copias. Si el evento sigue siendo demasiado grande, el servidor omite los manejadores, registra una advertencia y usa el resultado y los costes del juego base. El servidor registra la advertencia una vez por tipo de evento.
+
+`"enchanting_prepare"` se dispara cuando cambia el objeto o el lapislázuli de una mesa de encantamientos, siempre que haya un objeto. `offers` contiene las tres ofertas. Cada una tiene el nivel que pide (`required_level`), todo lo que da (`enchantments`) y el único encantamiento que se muestra al jugador (`clue` y `clue_level`). Lo que deja el último manejador es lo que muestra la mesa y lo que da cada botón. Un objeto que vanilla no encanta tiene `enchantable` en false y ninguna oferta, pero un manejador puede crearlas. Al cancelarlo no queda ninguna. El cliente envía el número del botón. Si cambian las ofertas mientras la pulsación está en camino, el servidor usa la nueva oferta de ese botón.
 
 La pista siempre es algo que la oferta da. Si un manejador cambia `enchantments` y no toca la pista, el servidor la cambia. Un manejador puede mostrar otro encantamiento a propósito, o dejar `clue` como una cadena vacía para no mostrar ninguno. El cliente no muestra entonces ninguna descripción de esa oferta. El cliente también comprueba por su cuenta que el jugador tenga 1, 2 o 3 niveles y otro tanto de lapislázuli, así que una oferta no se puede pulsar con menos.
 
-`"enchanting_apply"` se dispara cuando un jugador pulsa una oferta que puede pagar, antes de que ocurra nada. Un manejador puede cambiar el objeto, los `enchantments` que recibe, y los `levels` y el `lapis` que gasta. Si el jugador tiene menos de lo que gasta, no ocurre nada. Al cancelarlo no se gasta nada y la semilla se conserva, así que las mismas ofertas siguen ahí. `TableOffers` y `TableEnchant`, de `calcite.enchanting`, leen estos dos eventos. Este plugin añade Reparación a la última oferta cuando al menos 30 librerías alcanzan la mesa, y esa oferta gasta entonces 5 niveles en lugar de 3:
+`"enchanting_apply"` se dispara cuando el jugador elige una oferta que puede pagar. `required_level` indica el nivel necesario para seleccionarla y `clue` y `clue_level` indican el encantamiento mostrado, si lo hay. El manejador puede cambiar el objeto, los `enchantments`, los niveles que se cobran (`levels`) y el lapislázuli que se consume (`lapis`). El servidor vuelve a comprobar el jugador, el menú abierto y el pago antes de gastar nada. Si se cancela o falla una comprobación, no se aplica el encantamiento. `TableOffers` y `TableEnchant` de `calcite.enchanting` leen ambos eventos. Este plugin añade Reparación a la última oferta si al menos 30 librerías llegan a la mesa y cobra 5 niveles por esa oferta.
 
 ```calx
 import calcite.{AbiError, RegionCtx}

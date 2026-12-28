@@ -355,9 +355,9 @@ Zdarzenie występuje po zniknięciu przedmiotów z Klątwą znikania, zanim coko
 | `"player_crafted"` | Nie | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
 | `"anvil_prepare"` | Tak | `player`, `pos`?, `first`, `second`?, `name`, `result`*?, `cost`*, `materials`*, `limit`*, `uncapped`?, `uncapped_cost`? |
 | `"grindstone_prepare"` | Tak | `player`, `pos`?, `first`?, `second`?, `result`*?, `xp_min`*, `xp_max`* |
-| `"smithing_prepare"` | Tak | `player`, `pos`?, `recipe`, `template`?, `base`, `addition`?, `result`*, `template_cost`*, `addition_cost`* |
+| `"smithing_prepare"` | Tak | `player`, `pos`?, `recipe`?, `template`?, `base`, `addition`?, `result`*?, `template_cost`*, `addition_cost`* |
 | `"enchanting_prepare"` | Tak | `player`, `pos`?, `item`, `enchantable`, `shelves`, `lapis`, `seed`, `offers`* |
-| `"enchanting_apply"` | Tak | `player`, `pos`?, `button`, `item`*, `enchantments`*, `hint`?, `hint_level`?, `cost`, `levels`*, `lapis`* |
+| `"enchanting_apply"` | Tak | `player`, `pos`?, `button`, `item`*, `enchantments`*, `clue`?, `clue_level`?, `required_level`, `levels`*, `lapis`* |
 | `"player_item_wear"` | Nie | `player`, `changes` |
 
 Zdarzenia `"player_break_check"`, `"block_break"` i `"player_mined"` zawierają `input_flags`, jeśli klient zgłosił stan klawiszy ruchu. Serwer odczytuje ostatni zgłoszony stan w ticku, w którym blok zostaje zniszczony. Dotyczy to również kolejnych bloków niszczonych w ramach tej samej serii. Wartości bitów to 1 dla ruchu do przodu, 2 do tyłu, 4 w lewo, 8 w prawo, 16 dla skoku, 32 dla skradania się i 64 dla sprintu. Serwer zeruje niezdefiniowane starsze bity.
@@ -462,7 +462,7 @@ Gdy z dowolnego powodu zmieni się poziom gracza, serwer wywoła `"player_level_
 
 `"anvil_prepare"` zachodzi, gdy zmienia się zawartość kowadła lub wpisana nazwa, a pierwsze pole zawiera przedmiot. Klient wysyła nazwę po każdym naciśnięciu klawisza. Procedura może zmienić `result` lub podać wynik dla składników, które zwykle go nie dają. Może także ustawić cenę w poziomach (`cost`), liczbę przedmiotów zużywanych z drugiego stosu (`materials`) i próg zbyt wysokiej ceny (`limit`). Pierwszy stos jest zużywany w całości. Przy braku zwykłego wyniku `materials` początkowo obejmuje cały drugi stos. Koszt `cost` równy 0 pozwala na darmowy odbiór. Anulowanie usuwa wynik.
 
-Gdy gra ogranicza poziom zaklęcia, `uncapped` i `uncapped_cost` zawierają alternatywny przedmiot i jego cenę. `AnvilWork` z `calcite.enchanting` stosuje obie wartości za pomocą `lift_caps`. Ta wtyczka dopuszcza wyższe poziomy zaklęć za podwójną cenę, maksymalnie 60 poziomów.
+Gdy gra ogranicza poziom zaklęcia, `uncapped` i `uncapped_cost` zawierają przedmiot bez tego ograniczenia i jego cenę. `uncapped_cost` może przekroczyć 32767. Metoda `lift_caps` typu `AnvilWork` z `calcite.enchanting` wybiera ten przedmiot i ogranicza `cost` do 32767. W tym przykładzie cena jest podwojona, a maksymalny koszt możliwy do opłacenia wynosi 60 poziomów.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -480,7 +480,7 @@ pub fn anvil(ctx: RegionCtx, e: Event) ! AbiError {
     var work = try AnvilWork.read(e)
     try work.set_limit(ctx, 61)
     if try work.lift_caps(ctx) {
-        let cost = work.cost() * 2
+        let cost = (work.cost() * 2).min(32767)
         try work.set_cost(ctx, cost)
     }
 }
@@ -488,17 +488,19 @@ pub fn anvil(ctx: RegionCtx, e: Event) ! AbiError {
 
 Poza trybem kreatywnym klient wyświetla „Zbyt drogie!” od 40 poziomów. Odbiór pozostaje możliwy, gdy zezwala na niego serwer. W podpowiedzi podglądu pojawia się wtedy szary wiersz z ceną. Po odbiorze wiersz znika.
 
-`"grindstone_prepare"` zachodzi, gdy zmienia się zawartość kamienia szlifierskiego i co najmniej jedno pole jest zajęte. `GrindstoneWork` z `calcite.enchanting` pozwala ustawić wynik i zakres doświadczenia. Przy odbiorze serwer losuje wartość między `xp_min` i `xp_max` i zużywa oba stosy. Równe wartości dają stałą liczbę punktów, a dwa zera wyłączają nagrodę.
+`"grindstone_prepare"` zachodzi, gdy zmienia się zawartość kamienia szlifierskiego i co najmniej jedno pole jest zajęte. `GrindstoneWork` z `calcite.enchanting` pozwala ustawić wynik i zakres doświadczenia. Przy odbiorze serwer losuje wartość między `xp_min` i `xp_max` i zużywa oba stosy. Równe wartości dają stałą liczbę punktów, a dwa zera wyłączają nagrodę. Oba pola wejściowe nadal przyjmują tylko przedmioty dozwolone przez grę, czyli takie, które mogą się zużywać lub mają zaklęcia.
 
-Klient przewiduje zwykły wynik. Kliknięcie wysłane przed otrzymaniem zmienionego wyniku nic nie pobiera. Gdy po kliknięciu z Shiftem mieści się tylko część zmienionego wyniku, gracz upuszcza resztę. Błąd procedury wycofuje jej zmiany. Jeśli zabraknie czasu na jej rozpoczęcie, menu czeka do późniejszego taktu. Przeładowanie lub wyłączenie wtyczek odświeża otwarte menu. Menu wirtualne pomijają te zdarzenia.
+Klient przewiduje zwykły wynik. Kliknięcie wysłane przed otrzymaniem zmienionego wyniku nic nie pobiera. Gdy po kliknięciu z Shiftem mieści się tylko część stosu, gracz upuszcza resztę wyłącznie wtedy, gdy wtyczka zmieniła wynikowy przedmiot lub jego liczbę. Sama zmiana ceny zachowuje zwykłe działanie gry. Błąd procedury wycofuje jej zmiany. Jeśli zabraknie czasu na jej rozpoczęcie, menu czeka z udostępnieniem wyniku do późniejszego taktu. Przeładowanie lub wyłączenie wtyczek odświeża otwarte menu. Menu wirtualne pomijają te zdarzenia.
 
-`"smithing_prepare"` zachodzi, gdy pasująca receptura kowalska daje przedmiot. `SmithingWork` z `calcite.enchanting` udostępnia identyfikator receptury i trzy składniki. Można zmienić `result`, ustawić `template_cost` lub `addition_cost` od zera do liczby w polu albo anulować wynik. Każdy odbiór zużywa jeden przedmiot bazowy i ustalone ilości składników. Przy aktywnej procedurze kliknięcie z Shiftem pobiera jeden wynik. Następny wymaga nowej decyzji. Klient nie wyświetla osobnej etykiety zmienionych kosztów.
+`"smithing_prepare"` zachodzi obecnie tylko wtedy, gdy pasująca receptura kowalska daje przedmiot. Pola `recipe` i `result` są opcjonalne. Za pomocą `SmithingWork` z `calcite.enchanting` można zastąpić wynik lub usunąć go, wywołując `clear_result(ctx)`. Wartości `template_cost` i `addition_cost` można ustawić od zera do liczby przedmiotów w danym polu. Każdy odbiór zużywa jeden przedmiot bazowy i ustalone ilości składników. Przy aktywnej procedurze kliknięcie z Shiftem pobiera jeden wynik. Następny wymaga nowej decyzji. Klient nie wyświetla osobnej etykiety zmienionych kosztów.
 
-`"enchanting_prepare"` zachodzi po zmianie przedmiotu lub lazurytu w stole do zaklinania, gdy pole przedmiotu jest zajęte. Każdy z trzech wpisów `offers` zawiera wymagany poziom (`cost`), wszystkie przyznawane zaklęcia (`enchantments`) oraz wskazówkę (`clue` i `clue_level`). Ostatnia procedura decyduje o treści i działaniu przycisków. Można utworzyć oferty także dla przedmiotów z `enchantable` równym false. Anulowanie usuwa wszystkie oferty.
+W zdarzeniach przygotowania wyniku na kowadle, kamieniu szlifierskim i stole kowalskim ten sam duży stos może wystąpić wielokrotnie. Te trzy zdarzenia mają dodatkowe miejsce na kopie. Jeśli zdarzenie nadal jest zbyt duże, serwer pomija procedury, zapisuje ostrzeżenie w dzienniku i stosuje zwykły wynik i koszty gry. Serwer zapisuje ostrzeżenie raz dla każdego typu zdarzenia.
+
+`"enchanting_prepare"` zachodzi po zmianie przedmiotu lub lazurytu w stole do zaklinania, gdy pole przedmiotu jest zajęte. Każdy z trzech wpisów `offers` zawiera wymagany poziom (`required_level`), wszystkie przyznawane zaklęcia (`enchantments`) oraz wskazówkę (`clue` i `clue_level`). Ostatnia procedura decyduje o treści i działaniu przycisków. Można utworzyć oferty także dla przedmiotów z `enchantable` równym false. Anulowanie usuwa wszystkie oferty. Klient przesyła numer przycisku. Jeżeli oferty zmienią się, zanim kliknięcie dotrze do serwera, serwer zastosuje nową ofertę pod tym przyciskiem.
 
 Po zmianie samych zaklęć serwer dobiera wskazówkę z nowej oferty. Procedura może też jawnie ustawić inną wskazówkę lub ukryć podpowiedź, ustawiając pusty ciąg `clue`. Klient wymaga odpowiednio 1, 2 lub 3 poziomów i tylu samo sztuk lazurytu.
 
-`"enchanting_apply"` zachodzi po wybraniu oferty, na którą gracza stać. Procedura może odczytać `hint` i `hint_level` oraz zmienić przedmiot, `enchantments`, `levels` i `lapis` przed pobraniem opłaty. Anulowanie lub brak zasobów pozostawia przedmiot i zasoby bez zmian. `TableOffers` i `TableEnchant` z `calcite.enchanting` odczytują te zdarzenia. Ta wtyczka dodaje naprawę do ostatniej oferty przy co najmniej 30 biblioteczkach w zasięgu stołu i pobiera 5 poziomów.
+`"enchanting_apply"` zachodzi po wybraniu oferty, na którą gracza stać. `required_level` oznacza poziom potrzebny do jej wybrania, a `clue` i `clue_level` opisują wyświetlane zaklęcie, jeśli jest widoczne. Procedura może zmienić przedmiot, `enchantments`, faktycznie pobieraną liczbę poziomów (`levels`) i ilość zużywanego lazurytu (`lapis`). Przed pobraniem opłaty serwer ponownie sprawdza gracza, otwarte menu i warunki płatności. Anulowanie lub nieudana kontrola wstrzymuje zaklinanie. `TableOffers` i `TableEnchant` z `calcite.enchanting` odczytują te zdarzenia. Ta wtyczka dodaje Naprawę do ostatniej oferty przy co najmniej 30 biblioteczkach w zasięgu stołu i pobiera 5 poziomów.
 
 ```calx
 import calcite.{AbiError, RegionCtx}

@@ -1314,7 +1314,7 @@ A player left-clicked a block: they start to dig it, or break it at once in crea
 
 ## anvil_prepare
 
-An anvil works out what its stacks make, after either of them or the name changed. It doesn't fire with an empty first slot. What the handlers leave is what the menu shows, what taking the result gives and what it costs. Cancelling leaves nothing to take. Taking the result empties the first slot, uses `materials` of the second and `cost` levels, and may damage the anvil. A creative player pays nothing and has no `limit`.
+An anvil works out what its stacks make, after either of them or the name changed. It doesn't fire with an empty first slot. What the handlers leave is what the menu shows, what taking the result gives and what it costs. Cancelling leaves nothing to take. Taking the result empties the first slot, uses `materials` of the second and `cost` levels, and may damage the anvil. A creative player pays nothing and has no `limit`. If the stacks do not fit in the event, the server warns and uses the vanilla result.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -1332,11 +1332,11 @@ An anvil works out what its stacks make, after either of them or the name change
 | `materials` | `i32` | yes | How many of the second stack it uses, at most as many as there are. |
 | `limit` | `i32` | yes | The cost from which it's too expensive, 40 in vanilla, at least 1. Renaming alone never is. The client says "Too Expensive!" from 40 on, whatever this is, but the result can be taken. |
 | `uncapped` | `item` | no | What it would make with no enchantment held to its highest level, left out if that's no different. Optional. |
-| `uncapped_cost` | `i32` | no | What `uncapped` would cost. Optional. |
+| `uncapped_cost` | `i32` | no | What `uncapped` would cost. This can exceed 32767. A handler can set `cost` to at most 32767. Optional. |
 
 ## grindstone_prepare
 
-A grindstone works out what its stacks make, after either of them changed. It doesn't fire with both slots empty. What the handlers leave is what the menu shows and what taking the result gives. Cancelling leaves nothing to take. Taking the result empties both slots.
+A grindstone works out what its stacks make, after either of them changed. It doesn't fire with both slots empty. What the handlers leave is what the menu shows and what taking the result gives. Cancelling leaves nothing to take. Taking the result empties both slots. The slots still accept only items vanilla allows. If the stacks do not fit in the event, the server warns and uses the vanilla result.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -1369,7 +1369,7 @@ An enchanting table works out its three offers, after its item or its lapis lazu
 | `shelves` | `i32` | no | Bookshelves that reach the table, 0 to 32. Vanilla counts at most 15. |
 | `lapis` | `i32` | no | Lapis lazuli in the table. |
 | `seed` | `i32` | no | The seed the offers are made from. |
-| `offers` | `list:nbt` | yes | The three offers from top to bottom, each a compound with `cost`, the level it asks for from 0 to 32767, 0 for no offer; `enchantments`, everything it gives, as levels from 1 to 255 by ID; and `clue` and `clue_level`, the one the player is shown. Without `clue` the server picks one the offer gives, and with an empty one none is shown. The first takes 1 level and 1 lapis lazuli, the second 2 and the third 3. Changing what an offer gives also moves its clue to something it still gives, unless the clue is changed with it. |
+| `offers` | `list:nbt` | yes | The three offers from top to bottom, each a compound with `required_level`, the level it asks for from 0 to 32767, 0 for no offer; `enchantments`, everything it gives, as levels from 1 to 255 by ID; and `clue` and `clue_level`, the one the player is shown. Without `clue` the server picks one the offer gives, and with an empty one none is shown. The first takes 1 level and 1 lapis lazuli, the second 2 and the third 3. Changing what an offer gives also moves its clue to something it still gives, unless the clue is changed with it. |
 
 ## enchanting_apply
 
@@ -1386,15 +1386,15 @@ A player is about to enchant an item at an enchanting table. They have the level
 | `button` | `i32` | no | The offer, 0 to 2 from top to bottom. |
 | `item` | `item` | yes | The item before it's enchanted. Set it to enchant another one in its place. A book becomes an enchanted book afterwards. |
 | `enchantments` | `nbt` | yes | What it's about to get, as levels from 1 to 255 by ID. An enchantment the item has at a higher level stays at that level. An empty compound adds none, but the rest still happens. |
-| `hint` | `str` | no | The enchantment the player was shown, left out for none. Optional. |
-| `hint_level` | `i32` | no | The level of `hint`. Optional. |
-| `cost` | `i32` | no | The level the offer asks for. |
+| `clue` | `str` | no | The enchantment the player was shown, left out for none. Optional. |
+| `clue_level` | `i32` | no | The level of `clue`. Optional. |
+| `required_level` | `i32` | no | The level the offer asks for. |
 | `levels` | `i32` | yes | Levels it takes, 1 to 3 in vanilla, at least 0. A creative player pays them too. If anyone else has fewer, nothing happens. |
 | `lapis` | `i32` | yes | Lapis lazuli it takes, 1 to 3 in vanilla, at least 0. A creative player pays none. If the table holds fewer, nothing happens. |
 
 ## smithing_prepare
 
-A smithing table has a result for its current inputs. Handlers can change the result and how much of the template and addition it uses. Taking it always consumes one base item. Cancelling leaves nothing to take. A fresh result needs a fresh decision, even when the inputs are stacked.
+A smithing table has a result for its current inputs. Handlers can change the result and how much of the template and addition it uses. Taking it always consumes one base item. Cancelling leaves nothing to take. A fresh result needs a fresh decision, even when the inputs are stacked. If the stacks do not fit in the event, the server warns and uses the vanilla result.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -1404,10 +1404,10 @@ A smithing table has a result for its current inputs. Handlers can change the re
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `pos` | `block_pos` | no | The table, left out for one opened without a block. Optional. |
-| `recipe` | `str` | no | The ID of the matched recipe. |
+| `recipe` | `str` | no | The ID of the matched recipe, if any. This event currently fires only for a match. Optional. |
 | `template` | `item` | no | The template stack, left out if empty. Optional. |
 | `base` | `item` | no | The base stack. |
 | `addition` | `item` | no | The addition stack, left out if empty. Optional. |
-| `result` | `item` | yes | The result the player will receive. |
+| `result` | `item` | yes | What taking the result gives, left out for nothing. Set it with empty bytes to clear it. Optional. |
 | `template_cost` | `i32` | yes | How many templates to use, from zero to the number in the slot. |
 | `addition_cost` | `i32` | yes | How many additions to use, from zero to the number in the slot. |

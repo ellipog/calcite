@@ -117,6 +117,7 @@ impl AnvilWork {
     }
 
     /// Lets enchantments go past their highest levels, and says whether that changed anything.
+    /// The uncapped cost can exceed 32767. This sets it to at most 32767.
     pub fn lift_caps(mut self, ctx: RegionCtx) -> bool ! AbiError {
         let whole = self.whole.copy() else return false
         try ctx.event_set_field("result", try item_bytes(whole))
@@ -190,7 +191,8 @@ impl GrindstoneWork {
 pub struct SmithingWork {
     pub player: Player
     pub pos: BlockPos? = none
-    pub recipe: String
+    /// The matched recipe, if any. Today only matches reach the handler.
+    pub recipe: String? = none
     pattern: Tag? = none
     input: Tag? = none
     extra: Tag? = none
@@ -203,8 +205,11 @@ impl SmithingWork {
     /// Reads the current proposal in `smithing_prepare`, including earlier handlers' edits.
     pub fn read(e: Event) -> SmithingWork ! AbiError {
         if e.id != EVENT_SMITHING_PREPARE { fail AbiError { code: STATUS_BAD_ARGUMENT } }
-        let Tag.String(id) = e.fields.find("recipe") else fail AbiError { code: STATUS_BAD_LAYOUT }
-        var work = SmithingWork { player: try who(e), pos: e.get("pos"), recipe: id.copy() }
+        var work = SmithingWork { player: try who(e), pos: e.get("pos") }
+        if let recipe = e.fields.find("recipe") {
+            let Tag.String(id) = recipe else fail AbiError { code: STATUS_BAD_LAYOUT }
+            work.recipe = some(id.copy())
+        }
         work.pattern = kept(e, "template")
         work.input = kept(e, "base")
         work.extra = kept(e, "addition")
@@ -226,11 +231,8 @@ impl SmithingWork {
     /// The addition, if this recipe needs one.
     pub fn addition(self, ctx: RegionCtx) -> ItemEdit? ! AbiError { return try stack(ctx, self.extra.copy()) }
 
-    /// The stack that taking the result will give.
-    pub fn result(self, ctx: RegionCtx) -> ItemEdit ! AbiError {
-        let item = try stack(ctx, self.made.copy()) else fail AbiError { code: STATUS_BAD_LAYOUT }
-        return item
-    }
+    /// The result, or none if a handler cleared it.
+    pub fn result(self, ctx: RegionCtx) -> ItemEdit? ! AbiError { return try stack(ctx, self.made.copy()) }
 
     /// How many templates and additions taking this result will use.
     pub fn costs(self) -> (i32, i32) { return (self.templates, self.additions) }
@@ -240,6 +242,12 @@ impl SmithingWork {
         let bytes = try item.build(ctx)
         try ctx.event_set_field("result", bytes)
         self.made = some(try one_tag(bytes))
+    }
+
+    /// Clears the result. A later handler can still set a new one.
+    pub fn clear_result(mut self, ctx: RegionCtx) ! AbiError {
+        try ctx.event_set_field("result", [])
+        self.made = none
     }
 
     /// Uses this many templates, from zero to the number in the slot.
@@ -306,22 +314,22 @@ pub enum Clue {
 /// One of an enchanting table's three offers.
 pub struct Offer {
     /// The level it asks for. 0 is no offer.
-    pub cost: i32 = 0
+    pub required_level: i32 = 0
     /// Everything it gives, by ID and level.
     pub enchantments: List<(String, i32)> = []
     pub clue: Clue
 }
 
 impl Offer {
-    /// An offer of `enchantments` for a player of level `cost`, with one of them for its clue.
-    pub fn new(cost: i32, enchantments: List<(String, i32)>) -> Offer { return Offer { cost: cost, enchantments: enchantments.copy(), clue: Clue.Any } }
+    /// An offer of `enchantments` for a player of level `required_level`, with one of them for its clue.
+    pub fn new(required_level: i32, enchantments: List<(String, i32)>) -> Offer { return Offer { required_level: required_level, enchantments: enchantments.copy(), clue: Clue.Any } }
 
     /// Gives `id` at `level` too, or at that level where it's given already. 0 takes it out.
     pub fn enchant(mut self, id: String, level: i32) { self.enchantments = with_level(self.enchantments, id, level) }
 
     fn tag(self) -> Tag {
         var out = LinkedMap<String, Tag>()
-        out.insert("cost", Tag.Int(self.cost))
+        out.insert("required_level", Tag.Int(self.required_level))
         out.insert("enchantments", as_levels(self.enchantments))
         match self.clue {
             Clue.Any => {},
@@ -380,9 +388,9 @@ impl TableOffers {
         let Tag.List(rows) = kept(e, "offers") ?? Tag.End else fail AbiError { code: STATUS_BAD_LAYOUT }
         for row in rows {
             let Tag.Compound(m) = row else fail AbiError { code: STATUS_BAD_LAYOUT }
-            let Tag.Int(cost) = m.find("cost") else fail AbiError { code: STATUS_BAD_LAYOUT }
+            let Tag.Int(required_level) = m.find("required_level") else fail AbiError { code: STATUS_BAD_LAYOUT }
             let gives = m.find("enchantments") else fail AbiError { code: STATUS_BAD_LAYOUT }
-            var offer = Offer.new(cost, levels_of(some(gives.copy())))
+            var offer = Offer.new(required_level, levels_of(some(gives.copy())))
             if let Tag.String(id) = m.find("clue") {
                 offer.clue = Clue.Hidden
                 if let Tag.Int(level) = m.find("clue_level") { offer.clue = Clue.Shown(id.copy(), level) }
@@ -430,7 +438,7 @@ pub struct TableEnchant {
     /// The offer, 0 to 2 from top to bottom.
     pub button: i32 = 0
     /// The level the offer asks for.
-    pub cost: i32 = 0
+    pub required_level: i32 = 0
     /// The enchantment and level the player was shown, none for none.
     pub clue: (String, i32)? = none
     stack: Tag? = none
@@ -445,12 +453,12 @@ impl TableEnchant {
         if e.id != EVENT_ENCHANTING_APPLY { fail AbiError { code: STATUS_BAD_ARGUMENT } }
         var out = TableEnchant { player: try who(e), pos: e.get("pos") }
         out.button = try number(e, "button")
-        out.cost = try number(e, "cost")
+        out.required_level = try number(e, "required_level")
         out.takes = try number(e, "levels")
         out.uses = try number(e, "lapis")
         out.stack = kept(e, "item")
         out.puts = levels_of(kept(e, "enchantments"))
-        if let Tag.String(id) = e.fields.find("hint") { out.clue = some((id.copy(), try number(e, "hint_level"))) }
+        if let Tag.String(id) = e.fields.find("clue") { out.clue = some((id.copy(), try number(e, "clue_level"))) }
         return out
     }
 

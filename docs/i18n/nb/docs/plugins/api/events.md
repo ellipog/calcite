@@ -1314,7 +1314,7 @@ En spiller venstreklikket på en blokk: spilleren begynner å grave i den, eller
 
 ## anvil_prepare
 
-En ambolt regner ut hva stablene gir etter at en av dem eller navnet er endret. Den utløses ikke når den første plassen er tom. Det behandlerne etterlater, er det menyen viser, det spilleren får ved å ta resultatet, og det det koster. Avbrytes den, er det ingenting å ta. Å ta resultatet tømmer den første plassen, bruker `materials` av den andre og `cost` nivåer, og kan skade ambolten. En spiller i kreativ modus betaler ingenting og har ingen `limit`.
+En ambolt regner ut hva stablene gir etter at en av dem eller navnet er endret. Den utløses ikke når den første plassen er tom. Det behandlerne etterlater, er det menyen viser, det spilleren får ved å ta resultatet, og det det koster. Avbrytes den, er det ingenting å ta. Å ta resultatet tømmer den første plassen, bruker `materials` av den andre og `cost` nivåer, og kan skade ambolten. En spiller i kreativ modus betaler ingenting og har ingen `limit`. Får ikke stablene plass i hendelsen, logger serveren en advarsel og bruker resultatet fra vanilla.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1332,11 +1332,11 @@ En ambolt regner ut hva stablene gir etter at en av dem eller navnet er endret. 
 | `materials` | `i32` | ja | Hvor mange av den andre stabelen som brukes, høyst så mange som er der. |
 | `limit` | `i32` | ja | Kostnaden der det blir for dyrt, 40 i vanilla og minst 1. Bare å endre navn er aldri for dyrt. Klienten viser «For dyrt!» fra 40 uansett hva dette er, men resultatet kan tas. |
 | `uncapped` | `item` | nei | Det som ville blitt laget uten å holde noen fortryllelse til sitt høyeste nivå. Utelates hvis det ikke er noen forskjell. Valgfritt. |
-| `uncapped_cost` | `i32` | nei | Hva `uncapped` ville kostet. Valgfritt. |
+| `uncapped_cost` | `i32` | nei | Hva `uncapped` ville kostet. Det kan være mer enn 32767. En behandler kan sette `cost` til høyst 32767. Valgfritt. |
 
 ## grindstone_prepare
 
-En slipestein regner ut hva stablene gir etter at en av dem er endret. Den utløses ikke når begge plassene er tomme. Det behandlerne etterlater, er det menyen viser og det spilleren får ved å ta resultatet. Avbrytes den, er det ingenting å ta. Å ta resultatet tømmer begge plassene.
+En slipestein regner ut hva stablene gir etter at en av dem er endret. Den utløses ikke når begge plassene er tomme. Det behandlerne etterlater, er det menyen viser og det spilleren får ved å ta resultatet. Avbrytes den, er det ingenting å ta. Å ta resultatet tømmer begge plassene. Begge plassene tar fortsatt bare imot gjenstander vanilla tillater, altså de som kan slites eller har fortryllelser. Får ikke stablene plass i hendelsen, logger serveren en advarsel og bruker resultatet fra vanilla.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1369,7 +1369,7 @@ Et trolldomsbord regner ut de tre tilbudene sine etter at gjenstanden eller lasu
 | `shelves` | `i32` | nei | Bokhyller som når bordet, fra 0 til 32. Vanilla teller høyst 15. |
 | `lapis` | `i32` | nei | Lasurstein i bordet. |
 | `seed` | `i32` | nei | Frøet tilbudene lages fra. |
-| `offers` | `list:nbt` | ja | De tre tilbudene ovenfra og ned, hvert et compound med `cost`, nivået det krever fra 0 til 32767, der 0 er ingen tilbud, `enchantments`, alt det gir, som nivåer fra 1 til 255 etter ID, og `clue` og `clue_level`, den fortryllelsen spilleren får se. Mangler `clue`, velger serveren en av dem tilbudet gir, og er den tom, vises ingen. Det første tar 1 nivå og 1 lasurstein, det andre 2 og det tredje 3. Endres det et tilbud gir, flyttes hintet til noe det fortsatt gir, med mindre hintet endres samtidig. |
+| `offers` | `list:nbt` | ja | De tre tilbudene ovenfra og ned, hvert et compound med `required_level`, nivået det krever fra 0 til 32767, der 0 er ingen tilbud, `enchantments`, alt det gir, som nivåer fra 1 til 255 etter ID, og `clue` og `clue_level`, den fortryllelsen spilleren får se. Mangler `clue`, velger serveren en av dem tilbudet gir, og er den tom, vises ingen. Det første tar 1 nivå og 1 lasurstein, det andre 2 og det tredje 3. Endres det et tilbud gir, flyttes hintet til noe det fortsatt gir, med mindre hintet endres samtidig. |
 
 ## enchanting_apply
 
@@ -1386,15 +1386,15 @@ En spiller er i ferd med å fortrylle en gjenstand ved et trolldomsbord. Spiller
 | `button` | `i32` | nei | Tilbudet, fra 0 til 2 ovenfra og ned. |
 | `item` | `item` | ja | Gjenstanden før den fortrylles. Sett den for å fortrylle en annen i stedet. En bok blir en fortryllet bok etterpå. |
 | `enchantments` | `nbt` | ja | Det den er i ferd med å få, som nivåer fra 1 til 255 etter ID. En fortryllelse gjenstanden har på et høyere nivå, beholder det nivået. Et tomt compound legger ikke til noen, men resten skjer likevel. |
-| `hint` | `str` | nei | Fortryllelsen spilleren fikk se. Utelates hvis det ikke var noen. Valgfritt. |
-| `hint_level` | `i32` | nei | Nivået til `hint`. Valgfritt. |
-| `cost` | `i32` | nei | Nivået tilbudet krever. |
+| `clue` | `str` | nei | Fortryllelsen spilleren fikk se. Utelates hvis det ikke var noen. Valgfritt. |
+| `clue_level` | `i32` | nei | Nivået til `clue`. Valgfritt. |
+| `required_level` | `i32` | nei | Nivået tilbudet krever. |
 | `levels` | `i32` | ja | Nivåer det tar, 1 til 3 i vanilla og minst 0. En spiller i kreativ modus betaler dem også. Har andre færre, skjer ingenting. |
 | `lapis` | `i32` | ja | Lasurstein det tar, 1 til 3 i vanilla og minst 0. En spiller i kreativ modus betaler ingen. Er det færre i bordet, skjer ingenting. |
 
 ## smithing_prepare
 
-Smibordet har et resultat for det som ligger i plassene. Behandlere kan endre resultatet og hvor mange smimaler og tilleggsvarer som brukes. Det går alltid med én grunngjenstand. Ved avbrudd er det ingenting å hente. Hvert nytt resultat krever en ny avgjørelse, også med stablede varer.
+Smibordet har et resultat for det som ligger i plassene. Behandlere kan endre resultatet og hvor mange smimaler og tilleggsvarer som brukes. Det går alltid med én grunngjenstand. Ved avbrudd er det ingenting å hente. Hvert nytt resultat krever en ny avgjørelse, også med stablede varer. Får ikke stablene plass i hendelsen, logger serveren en advarsel og bruker resultatet fra vanilla.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1404,10 +1404,10 @@ Smibordet har et resultat for det som ligger i plassene. Behandlere kan endre re
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `pos` | `block_pos` | nei | Smibordet, utelatt hvis det ble åpnet uten en blokk. Valgfritt. |
-| `recipe` | `str` | nei | ID-en til oppskriften som passer. |
+| `recipe` | `str` | nei | ID-en til oppskriften som passer, hvis det finnes en. Hendelsen utløses foreløpig bare når en oppskrift passer. Valgfritt. |
 | `template` | `item` | nei | Stabelen med smimaler, utelatt hvis tom. Valgfritt. |
 | `base` | `item` | nei | Stabelen med grunngjenstander. |
 | `addition` | `item` | nei | Stabelen med tilleggsvarer, utelatt hvis tom. Valgfritt. |
-| `result` | `item` | ja | Resultatet spilleren får. |
+| `result` | `item` | ja | Resultatet spilleren får, utelatt hvis det ikke er noe å ta. Sett en tom bytesekvens for å fjerne resultatet. Valgfritt. |
 | `template_cost` | `i32` | ja | Antall smimaler som brukes, fra null til antallet på plassen. |
 | `addition_cost` | `i32` | ja | Antall tilleggsvarer som brukes, fra null til antallet på plassen. |

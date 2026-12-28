@@ -12,7 +12,7 @@ import plugin.loader.{Notice}
 import registry.streams.{Streams}
 import resources.identifier.{Identifier}
 import server.link.{Link}
-import server.log.{Entry}
+import server.log.{Entry, Level}
 import std.env.{variable}
 import std.fs.{copy, copy_dir_all, exists, read, read_text, remove_dir_all, rename, temp_dir, write, write_text}
 import std.net.{Net}
@@ -93,6 +93,13 @@ fn stack(id: str, count: i32) -> Tag {
 pub fn forge(ctx: RegionCtx, e: Event) ! AbiError {
     let rule = (try Rule.of(ctx)).text
     if rule == "quiet" { return }
+    if rule == "books" or rule == "book_price" {
+        if e.fields.contains("result") {
+            if rule == "book_price" { try ctx.event_set_field("cost", to_bytes(Tag.Int(3))) }
+            try ctx.log(LOG_LEVEL_INFO, "smith saw the result")
+        }
+        return
+    }
     var work = try AnvilWork.read(e)
     let who = try ctx.player_name(work.player)
     let pos = work.pos else panic("no anvil")
@@ -155,15 +162,28 @@ pub fn improve(ctx: RegionCtx, e: Event) ! AbiError {
     var work = try SmithingWork.read(e)
     let who = try ctx.player_name(work.player)
     let pos = work.pos else panic("no smithing table")
-    assert(work.recipe.starts_with("minecraft:"))
+    {
+        let recipe = work.recipe else panic("no recipe for a netherite upgrade")
+        assert(recipe.starts_with("minecraft:"))
+    }
     let first = try named(ctx, try work.template(ctx))
     let base = try named(ctx, some(try work.base(ctx)))
     let extra = try named(ctx, try work.addition(ctx))
-    let result = try named(ctx, some(try work.result(ctx)))
+    let result = try named(ctx, try work.result(ctx))
     let (templates, additions) = work.costs()
     try ctx.log(LOG_LEVEL_INFO, "smith {who} {pos.x}: {first} + {base} + {extra} = {result} for {templates} and {additions}")
     if rule == "refuse" {
         try SmithingWork.refuse(ctx)
+    } else if rule == "clear" {
+        try work.clear_result(ctx)
+        assert((try work.result(ctx)) == none)
+        // A proposal without a matching recipe may leave both fields out.
+        var bare = Event { id: e.id, fields: LinkedMap<String, Tag>() }
+        for (name, value) in e.fields {
+            if name != "recipe" and name != "result" { bare.fields.insert(name.copy(), value.copy()) }
+        }
+        let empty = try SmithingWork.read(bare)
+        assert(empty.recipe == none and (try empty.result(ctx)) == none)
     } else if rule == "upgrade" {
         for field in ["player", "pos", "recipe", "template", "base", "addition"] { refused(ctx, field, Tag.Int(1), STATUS_DENIED) }
         for field in ["template_cost", "addition_cost"] {
@@ -273,7 +293,7 @@ impl Bench {
 
     // A new anvil or grindstone opened by a player with nothing but `first` and `second`, then
     // both put in it.
-    fn work(mut self, rig: mut Rig, pos: BlockPos, first: str, second: str, levels: i32) {
+    fn work(mut self, rig: mut Rig, pos: BlockPos, first: String, second: String, levels: i32) {
         let who = rig.clients[self.c.at].name.copy()
         self.c.close(mut rig)
         rig.console("clear {who}")
@@ -283,10 +303,11 @@ impl Bench {
         let anvil = pos.z == ANVIL.z
         rig.console("setblock {pos.x} {pos.y} {pos.z} air")
         rig.console("setblock {pos.x} {pos.y} {pos.z} {if anvil { "anvil" } else { "grindstone[face=floor]" }}")
-        for item in [first, second] { if item != "" { rig.console("give {who} {item}") } }
+        let inputs = [(0, first.copy()), (1, second.copy())]
+        for (_, item) in inputs { if item != "" { rig.console("give {who} {item}") } }
         self.c.open(mut rig, pos, if anvil { ANVIL_MENU } else { GRINDSTONE_MENU }, 3, self.sequence)
         self.sequence += 1
-        for (slot, item) in [(0, first), (1, second)] {
+        for (slot, item) in inputs {
             if item == "" { continue }
             self.c.pick(mut rig, plain(item))
             self.c.settle(mut rig)
@@ -389,7 +410,7 @@ impl Bench {
 }
 
 // An item's ID without its namespace, from what `give` takes, and how many.
-fn plain(item: str) -> String {
+fn plain(item: String) -> String {
     var out = String()
     for ch in item.runes() {
         if ch == '[' or ch == ' ' { break }
@@ -675,6 +696,53 @@ fn number(said: String) -> i32 {
     return i32.parse(words[words.len() - 1])!
 }
 
+// A page just under the written book limit. Each stack fits on its own.
+fn books(n: i32) -> String {
+    let page = "x".repeat(30000)
+    var stacks = List<String>()
+    for slot in 0..n {
+        stacks.push("\{slot:{slot},item:\{id:written_book,count:1,components:\{written_book_content:\{title:'T',author:'A',pages:['{page}']\}\}\}\}")
+    }
+    return "container=[{stacks.join(",")}]"
+}
+
+fn large_anvils(b: mut Bench, rig: mut Rig) {
+    // The shulker and its renamed copy together exceed an ordinary event's limit.
+    b.rule(mut rig, "smith", "books")
+    b.work(mut rig, ANVIL, "shulker_box[{books(18)}]", "", 60)
+    _ = rig.server.take_logs()
+    _ = b.c.typed(mut rig, "Library")
+    b.c.settle(mut rig)
+    b.said(mut rig, String("smith saw the result"))
+    assert(not rig.server.take_logs().any(|line| line.level == Level.Warn and line.message.contains("anvil_prepare")), "the rename fell back to vanilla")
+    assert(b.c.shows(2).contains("Library") and b.c.label() == "Enchantment Cost: 1", "no renamed shulker")
+    b.take(mut rig, QUICK_MOVE, 0, 1, "a shulker of written books")
+    b.same(mut rig, ANVIL, "a shulker of written books")
+
+    // An edit has to fit on the way back too.
+    b.rule(mut rig, "smith", "book_price")
+    b.work(mut rig, ANVIL, "shulker_box[{books(18)}]", "", 60)
+    _ = b.c.typed(mut rig, "Priced")
+    b.c.settle(mut rig)
+    b.said(mut rig, String("smith saw the result"))
+    assert(b.c.shows(2).contains("Priced") and b.c.label() == "Enchantment Cost: 3", "the new price was lost")
+    b.take(mut rig, QUICK_MOVE, 0, 3, "the new price for a shulker of written books")
+    b.same(mut rig, ANVIL, "the new price for a shulker of written books")
+    b.rule(mut rig, "smith", "books")
+
+    // Both swords, the result and its uncapped version exceed even the larger limit.
+    // Skip the handler and leave the player vanilla's sharpness V for five levels.
+    let sword = "diamond_sword[enchantments=\{sharpness:5\},{books(27)}]"
+    _ = rig.server.take_logs()
+    b.work(mut rig, ANVIL, sword, sword, 60)
+    assert(rig.server.take_logs().any(|line| line.level == Level.Warn and line.message.contains("anvil_prepare")), "no warning for four oversized copies")
+    assert(heard(mut rig).is_empty(), "the oversized result reached a plugin")
+    assert(b.c.shows(2).contains("\"minecraft:sharpness\":5") and b.c.label() == "Enchantment Cost: 5", "the vanilla result was lost")
+    b.take(mut rig, QUICK_MOVE, 1, 5, "the vanilla result when the event is too large")
+    b.same(mut rig, ANVIL, "the vanilla result when the event is too large")
+    b.rule(mut rig, "smith", "quiet")
+}
+
 // Real recipe selection, two listeners and a client which predicts vanilla's price.
 fn smithing(b: mut Bench, rig: mut Rig) {
     let pos = BlockPos { x: 2, y: -60, z: -2 }
@@ -683,7 +751,7 @@ fn smithing(b: mut Bench, rig: mut Rig) {
     let recipes = Shared(Recipes.of(vanilla.registries.value, Streams.new(), mut logs))
     rig.console("setblock 2 -60 -2 smithing_table")
     b.rule(mut rig, "guild", "look")
-    for (rule, mode) in [("look", 0), ("refuse", 0), ("upgrade", 0), ("upgrade", QUICK_MOVE), ("upgrade", SWAP)] {
+    for (rule, mode) in [("look", 0), ("refuse", 0), ("clear", 0), ("upgrade", 0), ("upgrade", QUICK_MOVE), ("upgrade", SWAP)] {
         b.c.close(mut rig)
         b.rule(mut rig, "smith", rule)
         rig.console("clear Steve")
@@ -700,9 +768,11 @@ fn smithing(b: mut Bench, rig: mut Rig) {
             b.c.settle(mut rig)
             if slot < 2 { assert(b.c.shows(3) == "-" and heard(mut rig).is_empty(), "incomplete recipe") }
         }
-        if rule == "refuse" {
-            b.trace.extend(heard(mut rig))
-            assert(b.c.shows(3) == "-", "cancelled smithing: {b.c.shows(3)}")
+        if rule == "refuse" or rule == "clear" {
+            if rule == "clear" {
+                b.said(mut rig, String("guild Steve 2: 2 netherite_upgrade_smithing_template + 1 diamond_sword + 4 netherite_ingot = - for 1 and 1"))
+            } else { b.trace.extend(heard(mut rig)) }
+            assert(b.c.shows(3) == "-", "{rule} smithing: {b.c.shows(3)}")
             b.c.click(mut rig, 3, 0, QUICK_MOVE)
             b.c.settle(mut rig)
             assert(b.c.count(0) == 2 and b.c.count(1) == 1 and b.c.count(2) == 4 and b.c.holds() == "-")
@@ -1164,6 +1234,7 @@ fn scene(rig: mut Rig, dir: String) -> List<String> {
     anvils(mut b, mut rig)
     grindstones(mut b, mut rig)
     smithing(mut b, mut rig)
+    large_anvils(mut b, mut rig)
     b.rule(mut rig, "smith", "look")
     as_before(unmodified(mut b, mut rig), "with plugins that look")
     disabled(mut b, mut rig)

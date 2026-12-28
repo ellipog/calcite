@@ -355,9 +355,9 @@ It fires after Curse of Vanishing items are gone and before anything drops. `dro
 | `"player_crafted"` | no | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
 | `"anvil_prepare"` | yes | `player`, `pos`?, `first`, `second`?, `name`, `result`*?, `cost`*, `materials`*, `limit`*, `uncapped`?, `uncapped_cost`? |
 | `"grindstone_prepare"` | yes | `player`, `pos`?, `first`?, `second`?, `result`*?, `xp_min`*, `xp_max`* |
-| `"smithing_prepare"` | yes | `player`, `pos`?, `recipe`, `template`?, `base`, `addition`?, `result`*, `template_cost`*, `addition_cost`* |
+| `"smithing_prepare"` | yes | `player`, `pos`?, `recipe`?, `template`?, `base`, `addition`?, `result`*?, `template_cost`*, `addition_cost`* |
 | `"enchanting_prepare"` | yes | `player`, `pos`?, `item`, `enchantable`, `shelves`, `lapis`, `seed`, `offers`* |
-| `"enchanting_apply"` | yes | `player`, `pos`?, `button`, `item`*, `enchantments`*, `hint`?, `hint_level`?, `cost`, `levels`*, `lapis`* |
+| `"enchanting_apply"` | yes | `player`, `pos`?, `button`, `item`*, `enchantments`*, `clue`?, `clue_level`?, `required_level`, `levels`*, `lapis`* |
 | `"player_item_wear"` | no | `player`, `changes` |
 
 `"player_break_check"`, `"block_break"` and `"player_mined"` include `input_flags` when the client has reported its movement controls. They are the last ones it reported, read on the tick the block breaks (including secondary breaks): forward 1, backward 2, left 4, right 8, jump 16, sneak 32, sprint 64. Undefined higher bits are cleared.
@@ -462,7 +462,7 @@ Starting next tick, call `poll_breaks(ctx, ticket, offset)` in a region or globa
 
 `"anvil_prepare"` fires when an input changes or a player types a name while the first slot holds an item. The client sends a name for each keystroke. A handler can replace `result` or supply one for inputs that vanilla rejects. It can also change the `cost` in levels, the number of `materials` taken from the second stack and the `limit` at which a job becomes too expensive. The first stack is always consumed. When vanilla has no result, `materials` defaults to the entire second stack. Set `cost` to 0 for free work. Cancelling leaves no result.
 
-When vanilla caps an enchantment, `uncapped` and `uncapped_cost` give the alternative item and price. The `AnvilWork` helper in `calcite.enchanting` can apply both with `lift_caps`. This example allows higher enchantment levels at twice the price and raises the maximum payable cost to 60.
+When vanilla caps an enchantment, `uncapped` and `uncapped_cost` give the alternative item and price. `uncapped_cost` can exceed 32767. The `lift_caps` method of `AnvilWork` in `calcite.enchanting` selects that item and limits `cost` to 32767. This example doubles the price and sets the highest payable cost to 60 levels.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -480,7 +480,7 @@ pub fn anvil(ctx: RegionCtx, e: Event) ! AbiError {
     var work = try AnvilWork.read(e)
     try work.set_limit(ctx, 61)
     if try work.lift_caps(ctx) {
-        let cost = work.cost() * 2
+        let cost = (work.cost() * 2).min(32767)
         try work.set_cost(ctx, cost)
     }
 }
@@ -488,17 +488,19 @@ pub fn anvil(ctx: RegionCtx, e: Event) ! AbiError {
 
 The client displays "Too Expensive!" for costs of 40 levels or more outside creative mode. It still permits taking the result when the server allows it. The menu adds a gray line with the price to the preview's tooltip for these results. That line disappears on pickup.
 
-`"grindstone_prepare"` fires when an input changes and at least one slot holds a stack. `GrindstoneWork` in `calcite.enchanting` lets a handler set the result and the experience range. The server draws between `xp_min` and `xp_max` when the player takes the result and consumes both stacks. Set both fields to the same value for an exact award, or both to 0 for none.
+`"grindstone_prepare"` fires when an input changes and at least one slot holds a stack. `GrindstoneWork` in `calcite.enchanting` lets a handler set the result and the experience range. The server draws between `xp_min` and `xp_max` when the player takes the result and consumes both stacks. Set both fields to the same value for an exact award, or both to 0 for none. Both input slots still accept only items that vanilla allows, namely items that can take damage or have enchantments.
 
-The client predicts vanilla results. A click sent before a changed result arrives takes nothing. If only part of a changed result fits on shift-click, the player drops the rest. Failed handlers lose their edits. If a handler runs out of time before it can start, the menu waits for a later tick before offering a result. Reloading or disabling plugins refreshes open menus. Virtual menus skip these events.
+The client predicts vanilla results. A click sent before a changed result arrives takes nothing. If a shift-click moves only part of a stack, the player drops the rest only when a plugin changed the output item or count. A price change alone keeps vanilla behavior. Failed handlers lose their edits. If a handler runs out of time before it can start, the menu waits for a later tick before offering a result. Reloading or disabling plugins refreshes open menus. Virtual menus skip these events.
 
-`"smithing_prepare"` fires when a smithing recipe matches and produces an item. `SmithingWork` in `calcite.enchanting` exposes the recipe ID and all three inputs. Replace the `result`, set `template_cost` or `addition_cost` from zero through the amount in the slot, or cancel the result. Each take consumes one base and the agreed charges. With a listener, a shift-click takes one result and the next recipe needs a fresh decision. The client has no label for custom ingredient costs.
+`"smithing_prepare"` currently fires only when a matching smithing recipe produces an item. Treat `recipe` and `result` as optional. With `SmithingWork` in `calcite.enchanting`, a handler can replace `result` or clear it with `clear_result(ctx)`. Set `template_cost` and `addition_cost` from zero through the amount in the respective slot. Each take consumes one base and the agreed charges. With a listener, a shift-click takes one result and the next requires a fresh decision. The client has no label for custom ingredient costs.
 
-`"enchanting_prepare"` fires when the item or lapis lazuli in an enchanting table changes while the item slot is occupied. Each of the three entries in `offers` contains the required level (`cost`), all granted `enchantments` and a visible hint (`clue` and `clue_level`). The last handler's offers determine what the buttons show and give. Handlers can offer enchantments for items with `enchantable` set to false. Cancelling clears all offers.
+An anvil, grindstone or smithing table may include the same large stack more than once in a preparation event. These three events have extra room for the copies. If the event still exceeds the size limit, the server skips the handlers and uses the vanilla result and costs. The server logs a warning once per event type.
+
+`"enchanting_prepare"` fires when the item or lapis lazuli in an enchanting table changes while the item slot is occupied. Each of the three entries in `offers` contains the required level (`required_level`), all granted `enchantments` and a visible hint (`clue` and `clue_level`). The last handler's offers determine what the buttons show and give. Handlers can offer enchantments for items with `enchantable` set to false. Cancelling clears all offers. The client sends the button number. If the offers change while a press is on its way, the server uses the new offer at that button.
 
 When a handler changes the enchantments and leaves the hint alone, the server selects a hint from the updated offer. The handler can also choose another hint explicitly, or use an empty `clue` to hide the tooltip. The client requires 1, 2 or 3 levels and as much lapis lazuli for the respective buttons.
 
-`"enchanting_apply"` fires when the player selects an affordable offer. The handler can read the displayed `hint` and `hint_level` and change the item, `enchantments`, `levels` and `lapis` before anything is spent. Insufficient resources or cancellation leave the item and costs untouched. `TableOffers` and `TableEnchant` in `calcite.enchanting` read the two events. This plugin adds Mending to the last offer when at least 30 bookshelves reach the table and charges 5 levels for that offer.
+`"enchanting_apply"` fires when the player selects an affordable offer. Read `required_level` for the level needed to select it and `clue` and `clue_level` for the displayed enchantment, if any. A handler can change the item, `enchantments`, the `levels` actually charged and the `lapis` consumed. The server checks the player, the open menu and the payment again before spending anything. Cancellation or a failed check stops the enchantment. `TableOffers` and `TableEnchant` in `calcite.enchanting` read the two events. This plugin adds Mending to the last offer when at least 30 bookshelves reach the table and charges 5 levels for that offer.
 
 ```calx
 import calcite.{AbiError, RegionCtx}

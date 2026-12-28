@@ -1314,7 +1314,7 @@ Um jogador clicou com o botão esquerdo em um bloco: começa a cavá-lo, ou o qu
 
 ## anvil_prepare
 
-Uma bigorna calcula o que suas pilhas produzem depois que uma delas ou o nome muda. Não é disparado com o primeiro espaço vazio. O que os manipuladores deixam é o que o menu mostra, o que se ganha ao pegar o resultado e quanto custa. Se for cancelado, não há nada para pegar. Pegar o resultado esvazia o primeiro espaço, usa `materials` itens do segundo e `cost` níveis, e pode danificar a bigorna. Um jogador no criativo não paga nada e não tem `limit`.
+Uma bigorna calcula o que suas pilhas produzem depois que uma delas ou o nome muda. Não é disparado com o primeiro espaço vazio. O que os manipuladores deixam é o que o menu mostra, o que se ganha ao pegar o resultado e quanto custa. Se for cancelado, não há nada para pegar. Pegar o resultado esvazia o primeiro espaço, usa `materials` itens do segundo e `cost` níveis, e pode danificar a bigorna. Um jogador no criativo não paga nada e não tem `limit`. Se as pilhas não couberem no evento, o servidor registra um aviso e usa o resultado do jogo base.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1332,11 +1332,11 @@ Uma bigorna calcula o que suas pilhas produzem depois que uma delas ou o nome mu
 | `materials` | `i32` | sim | Quantos itens da segunda pilha são usados, no máximo os que houver. |
 | `limit` | `i32` | sim | O custo a partir do qual é caro demais: 40 no jogo base, no mínimo 1. Só mudar o nome nunca é. O cliente mostra "Muito caro!" a partir de 40, seja qual for este valor, mas o resultado pode ser pego. |
 | `uncapped` | `item` | não | O que seria produzido sem limitar nenhum encantamento ao seu nível máximo; omitido se não houver diferença. Opcional. |
-| `uncapped_cost` | `i32` | não | Quanto `uncapped` custaria. Opcional. |
+| `uncapped_cost` | `i32` | não | Quanto `uncapped` custaria. O valor pode passar de 32767. O manipulador pode definir `cost` em no máximo 32767. Opcional. |
 
 ## grindstone_prepare
 
-Um rebolo calcula o que suas pilhas produzem depois que uma delas muda. Não é disparado com os dois espaços vazios. O que os manipuladores deixam é o que o menu mostra e o que se ganha ao pegar o resultado. Se for cancelado, não há nada para pegar. Pegar o resultado esvazia os dois espaços.
+Um rebolo calcula o que suas pilhas produzem depois que uma delas muda. Não é disparado com os dois espaços vazios. O que os manipuladores deixam é o que o menu mostra e o que se ganha ao pegar o resultado. Se for cancelado, não há nada para pegar. Pegar o resultado esvazia os dois espaços. Os dois espaços de entrada continuam aceitando apenas os itens que o jogo base permite, ou seja, itens que podem sofrer desgaste ou que têm encantamentos. Se as pilhas não couberem no evento, o servidor registra um aviso e usa o resultado do jogo base.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1369,7 +1369,7 @@ Uma mesa de encantamentos calcula suas três ofertas depois que seu item ou seu 
 | `shelves` | `i32` | não | Estantes que alcançam a mesa, de 0 a 32. O jogo base conta no máximo 15. |
 | `lapis` | `i32` | não | Lápis-lazúli na mesa. |
 | `seed` | `i32` | não | A semente com que as ofertas são criadas. |
-| `offers` | `list:nbt` | sim | As três ofertas de cima para baixo, cada uma um composto com `cost`, o nível que pede, de 0 a 32767, 0 se não houver oferta; `enchantments`, tudo o que ela dá, como níveis de 1 a 255 por ID; e `clue` e `clue_level`, o que é mostrado ao jogador. Sem `clue`, o servidor escolhe um dos que a oferta dá, e com ele vazio nenhum é mostrado. A primeira usa 1 nível e 1 lápis-lazúli, a segunda 2 e a terceira 3. Mudar o que uma oferta dá também leva a dica para algo que ela ainda dá, a menos que a dica seja mudada junto. |
+| `offers` | `list:nbt` | sim | As três ofertas de cima para baixo, cada uma um composto com `required_level`, o nível que pede, de 0 a 32767, 0 se não houver oferta; `enchantments`, tudo o que ela dá, como níveis de 1 a 255 por ID; e `clue` e `clue_level`, o que é mostrado ao jogador. Sem `clue`, o servidor escolhe um dos que a oferta dá, e com ele vazio nenhum é mostrado. A primeira usa 1 nível e 1 lápis-lazúli, a segunda 2 e a terceira 3. Mudar o que uma oferta dá também leva a dica para algo que ela ainda dá, a menos que a dica seja mudada junto. |
 
 ## enchanting_apply
 
@@ -1386,15 +1386,15 @@ Um jogador está prestes a encantar um item em uma mesa de encantamentos. Ele te
 | `button` | `i32` | não | A oferta, de 0 a 2 de cima para baixo. |
 | `item` | `item` | sim | O item antes de ser encantado. Defina-o para encantar outro no lugar. Um livro vira um livro encantado depois. |
 | `enchantments` | `nbt` | sim | O que ele está prestes a receber, como níveis de 1 a 255 por ID. Um encantamento que o item já tenha em um nível maior fica nesse nível. Um composto vazio não adiciona nenhum, mas o resto acontece mesmo assim. |
-| `hint` | `str` | não | O encantamento mostrado ao jogador; omitido se não houver. Opcional. |
-| `hint_level` | `i32` | não | O nível de `hint`. Opcional. |
-| `cost` | `i32` | não | O nível que a oferta pede. |
+| `clue` | `str` | não | O encantamento mostrado ao jogador; omitido se não houver. Opcional. |
+| `clue_level` | `i32` | não | O nível de `clue`. Opcional. |
+| `required_level` | `i32` | não | O nível que a oferta pede. |
 | `levels` | `i32` | sim | Níveis que gasta, de 1 a 3 no jogo base, no mínimo 0. Um jogador no criativo também os paga. Se outro jogador tiver menos, nada acontece. |
 | `lapis` | `i32` | sim | Lápis-lazúli que gasta, de 1 a 3 no jogo base, no mínimo 0. Um jogador no criativo não paga nenhum. Se a mesa tiver menos, nada acontece. |
 
 ## smithing_prepare
 
-A bancada de ferraria encontrou um resultado para os itens atuais. Os manipuladores podem alterá-lo e definir quantos moldes e adições consumir. Sempre se gasta um item base. Cancelar deixa o espaço do resultado vazio. Cada novo resultado exige uma decisão, mesmo com itens empilhados.
+A bancada de ferraria encontrou um resultado para os itens atuais. Os manipuladores podem alterá-lo e definir quantos moldes e adições consumir. Sempre se gasta um item base. Cancelar deixa o espaço do resultado vazio. Cada novo resultado exige uma decisão, mesmo com itens empilhados. Se as pilhas não couberem no evento, o servidor registra um aviso e usa o resultado do jogo base.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1404,10 +1404,10 @@ A bancada de ferraria encontrou um resultado para os itens atuais. Os manipulado
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `pos` | `block_pos` | não | A bancada, omitida se foi aberta sem um bloco. Opcional. |
-| `recipe` | `str` | não | O ID da receita encontrada. |
+| `recipe` | `str` | não | O ID da receita encontrada, se houver. Atualmente, o evento só é disparado quando há uma receita correspondente. Opcional. |
 | `template` | `item` | não | A pilha de moldes, se houver. Opcional. |
 | `base` | `item` | não | A pilha base. |
 | `addition` | `item` | não | A pilha de adições, se houver. Opcional. |
-| `result` | `item` | sim | O resultado que o jogador receberá. |
+| `result` | `item` | sim | O resultado que o jogador receberá, omitido quando não há resultado. Para removê-lo, defina uma sequência vazia de bytes. Opcional. |
 | `template_cost` | `i32` | sim | Quantos moldes usar, de zero à quantidade no espaço. |
 | `addition_cost` | `i32` | sim | Quantas adições usar, de zero à quantidade no espaço. |
