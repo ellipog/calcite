@@ -62,7 +62,7 @@ curl 'https://calcitemc.com/api/v1/listings?limit=100&after=atlas'
 
 ### Search
 
-A plugin matches when every word is in its name, ID or creator's name. For a port of a mod, the original authors count too. One whose name or ID is exactly your text comes first, then the most downloaded. Without `q` you get the most downloaded plugins.
+A plugin matches when every word is in its name, ID, creator's name, summary or tags. For a port of a mod, the original authors count too. One whose name or ID is exactly your text comes first, then matches in the name, ID or creator, then those found by summary or tags. Within each, the most downloaded come first. Without `q` you get the most downloaded plugins.
 
 A search gives up to 50 plugins, or fewer with `limit`. It has no pages: `more` is `true` when there were others, so use a narrower search. The text can be 200 bytes long.
 
