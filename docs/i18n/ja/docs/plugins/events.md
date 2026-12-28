@@ -149,6 +149,36 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ライブリロードはイベントの ID と購読者を保ちます。新しいバージョンはフィールドを追加できますが、フィールドを削除したり、型や変更可能かどうかを変えたりするバージョンはリロードされません。
 
+## エンティティフィルター {#entity-filters}
+
+エンティティに関するイベントでは、プラグインに必要なのが一部のタイプだけということがよくあります。空の構造体に付けた `@entity_filter` で対象を指定し、`@on` の `filter` にその構造体の名前を渡します。ハンドラーは通ったエンティティについてだけ実行され、それ以外ではプラグインに負担がかかりません。
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{entity_filter, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "ledger", name: "Ledger", version: "0.1.0", api: "1.43")
+pub struct Ledger {
+    livestock: Livestock
+    lost: Lost
+}
+
+@entity_filter(types: "cow, sheep, pig")
+pub struct Livestock {}
+
+@on("entity_death", filter: "Livestock")
+pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
+    let animal = e.entity("entity") else return
+    let at = try ctx.entity_snapshot(animal)
+    try ctx.log(LOG_LEVEL_INFO, "livestock died at {at.x} {at.y} {at.z}")
+}
+```
+
+エンティティは、指定したすべての引数を満たす必要があります。`types` は 1 つ以上のエンティティタイプの ID で、どれか一つに当てはまれば十分です。`type_tag` はエンティティタイプのタグで、`#` は付けません。`category` は `monster` や `creature` などのモブのカテゴリーです。`misc` は、アイテム、ボート、村人、プレイヤーなど、自然にスポーンしないものです。名前空間のない ID はバニラのもので、プラグイン独自のエンティティタイプも使えます。サーバーにないタイプやタグは何にも一致せず、ログに記録されます。タグは `/reload` の後に読み直されます。`Livestock.has(ctx, entity)` を使うと、どのリージョン呼び出しでも一つのエンティティについて調べられます。
+
+`filter` は `"entity_death"`、`"player_attack_entity"`、`"player_interact_entity"`、`"effect_apply"`、`"projectile_hit"`、`"portal_use"` で使えます。`"projectile_hit"` では、当たった相手ではなく飛翔体を見ます。一つのプラグインの中では、フィルター付きのハンドラーがそのイベントと優先度を占有するため、2 つ目には別の優先度を指定してください。1 つのプラグインが作れるフィルターは 64 個までです。
+
 ## 呼び出し {#calls}
 
 これらの呼び出しは属性が行います。SDK を使わないプラグインは自分で呼び出します。
@@ -156,6 +186,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | 呼び出し | 戻り値 | 失敗するステータス |
 | --- | --- | --- |
 | `event_subscribe` | 読み込み時に、ある優先度でイベントを購読します。`@on` がこれを呼び出します。 | [別の権限も必要なイベント](#events-that-need-another-capability)で、プラグインにその権限がなければ `missing_capability`、同じ優先度での 2 回目の購読は `conflict`、プラグイン自身のイベントは `denied`、誰も定義していないプラグインのイベントは `not_found`、このサーバーにない組み込みイベントと `Observe` を超える優先度は `bad_argument`、読み込み後は `wrong_phase`。 |
+| `event_subscribe_filtered` | 読み込み時に、[フィルター](#entity-filters)を通るエンティティについてだけイベントを購読します。`filter` があると `@on` がこれを呼び出します。 | `event_subscribe` と同じ。加えて、フィルターを使えないイベントは `bad_argument`、プラグインのものでないフィルターは `bad_handle` または `stale_handle`。 |
 | `event_cancel` | 現在のイベントをキャンセル、またはキャンセルを取り消します。 | `Observe` ハンドラー内、キャンセルできないイベントの場合、`"player_break_check"` や `"block_break_check"` の拒否を取り消そうとした場合は `denied`、イベントハンドラーの外では `wrong_phase`。 |
 | `event_cancelled` | 現在のイベントがこの時点でキャンセルされているかどうか。 | イベントハンドラーの外では `wrong_phase`。 |
 | `event_flags` | ハンドラーが現在のイベントに対してできることを `EVENT_FLAG_` のビットで返す。キャンセルできるか、フィールドを変更できるか、この時点でキャンセルされているか。 | イベントハンドラーの外では `wrong_phase`。 |
@@ -223,6 +254,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"command_preprocess"` | はい | `player`?, `command`* |
 | `"player_interact_block"` | はい | `player`, `pos`, `face`, `hand`, `item`? |
 | `"player_interact_entity"` | はい | `player`, `entity`, `hand` |
+| `"player_attack_block"` | はい | `player`, `world`, `pos`, `face`, `state`, `item`? |
 | `"player_attack_entity"` | はい | `player`, `entity` |
 | `"player_boxes_changed"` | いいえ | `player`, `world`, `change` |
 | `"player_experience_gain"` | はい | `player`, `amount`*, `reason` |
@@ -258,6 +290,34 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 `"command_preprocess"` は、プレイヤーのコマンドの前に、そのプレイヤーのリージョンで実行されます。コンソールコマンドに対してはグローバルインスタンスでも実行され、その場合 `player` はありません。ハンドラーは `u64` を受け取り、両方を受けます。呼び出しに使うコンテキストはそのトークンから作ります。`player` がある場合は `RegionCtx { token: token }`、ない場合は `GlobalCtx { token: token }` です。キャンセルするとコマンドは実行されません。コンソールの `command` を変更するには `console` 権限が必要です。変更後の内容には、プレイヤーが入力する `/` を付けません。`/` で始まるように変更した `command` は、`//set` のようにその名前のコマンドがプラグインにある場合だけ実行され、なければ実行されません。
 
 ブロック、アイテム、エンティティの操作はクライアントの予算で実行されます。ブロックやエンティティの操作をキャンセルすると通常の処理を行いません。`"player_interact_entity"` ハンドラーでは、クリックされたエンティティを `entity_snapshot` で読み取れます。
+
+`"player_attack_block"` はブロックへの左クリックで、ブロックに何かが起こる前、つまり音符ブロックが鳴る、レッドストーン鉱石が光る、最初のひびが見えるより前に発火します。プレイヤーがブロックを掘り始めるたびに 1 回で、掘っているティックごとではありません。クリエイティブモードでは壊すブロックごとに届きます。ブロックに印を付けたり調べたりする道具や、音符ブロックを鳴らさないために使えます。ブロックを壊させないためには、`"player_break_check"` をキャンセルするか[範囲](worlds-and-blocks.md#protect-log-and-edit-a-world)を使ってください。改造されたクライアントは、始めていない採掘を終わらせることができるためです。クリエイティブモードでは、何も壊さない剣を手に持っているときにも届きます。キャンセルすると採掘は終わります。プレイヤーにはブロックとその中身がもう一度送られ、ほかの誰にもひびは見えません。本人のクライアントはボタンを押している間ひびを描き、サーバーはこれを止められません。ブロックが壊れたとクライアントが判断するとまた掘り始めるので、イベントも再び届きます。スペクテイターと、道具でそのブロックを壊せないアドベンチャーモードのプレイヤーは、`"player_swing"` しか送りません。
+
+同じワールド内でプレイヤーをブロックに手が届かない場所へ移動させると、攻撃は止まります。別のワールドへの移動はクリックの処理後に行われます。攻撃を止めるには、イベントもキャンセルしてください。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Text, str_field}
+import std.nbt.{Tag}
+
+@plugin(id: "wand", name: "Wand", version: "0.1.0", api: "1.41")
+pub struct Wand {
+    corner: Corner
+}
+
+// A golden axe marks blocks and breaks none.
+@on("player_attack_block")
+pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let at = e.get<BlockPos>("pos") else return
+    let Tag.Compound(item) = e.fields.find("item") else return
+    let ok(id) = str_field(item, ["id"]) else return
+    if id != some(String("minecraft:golden_axe")) { return }
+    try Event.cancel(ctx, true)
+    try ctx.player_send(player, try Text.plain("Corner at {at.x} {at.y} {at.z}").component(ctx), true)
+}
+```
 
 クライアントはどちらの手でも `"player_use_item"` を送信できます。ブロックやエンティティへの操作が処理されなかった後にも届くため、空中を狙ったとは限りません。`hand`、`item`、`sneaking` を確認します。独自の動作には `handled` を true にします。アイテムは残ります。`cooldown_ticks`（0～72000）を設定すると、`handled` の有無にかかわらず、アイテムの通常のグループでクールダウンが始まります。使用と同時に始まり、アイテム自身のクールダウンの代わりになります。キャンセルが優先され、その場合はクールダウンが始まりません。素手、観戦中、クールダウン中は発生しません。SDK の[アイテムのアビリティ](inventories.md#item-abilities)はこれらの確認を行います。
 
@@ -585,4 +645,4 @@ API 1.23 では `"world_state_change"` と `"game_rule_change"` が加わりま�
 
 再読み込みが確定すると、`reason` が `reload` の`"plugin_disabled"`、続いて`"plugin_enabled"`が届きます。読み込みや置き換えが拒否された場合、有効化や再読み込みの通知は届きません。障害で無効になった場合、時間または燃料の上限超過は `budget`、パニックやエラーの戻り値は `faults` です。通知は失敗した呼び出しを抜けた後、次のティック、または再読み込みや停止の前に届きます。リスナーの障害による通知は現在の通知が終わるまで待ちます。最終停止は逆順で行い、まだ動作しているリスナーだけに `unload` を通知します。取り消し可能な引き継ぎではアンロードを通知しません。
 
-現在発火するもの：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"entity_remove"`、`"entity_spawn"`、`"entity_target"`、`"explosion"`、`"falling_block_land"`、`"game_rule_change"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_hit"`、`"projectile_launch"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。サーバーはほかのイベントをまだ発火しません。
+現在発火するもの：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"entity_remove"`、`"entity_spawn"`、`"entity_target"`、`"explosion"`、`"falling_block_land"`、`"game_rule_change"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_block"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_hit"`、`"projectile_launch"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。サーバーはほかのイベントをまだ発火しません。

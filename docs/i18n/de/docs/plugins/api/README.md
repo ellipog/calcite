@@ -129,6 +129,7 @@ Ein Handle ist ein `u64`. Bits 0 bis 31 enthalten den Slotindex, Bits 32 bis 55 
 | `provider` | 15 | ja | Die Übernahme eines Spielsystems. |
 | `command` | 16 | ja | Ein registrierter Befehl. |
 | `rpc_method` | 17 | ja | Eine in der JSON-RPC-API des Verwaltungsservers registrierte Methode. |
+| `filter` | 18 | nein | Welche Entitäten ein Plugin berücksichtigen will. Der Filter entsteht beim Laden des Plugins. |
 
 ## Funktionsmerkmale {#features}
 
@@ -199,9 +200,9 @@ Importiert eine `plugin.wasm` eine dieser `calcite_v1`-Funktionen, muss sie die 
 
 | Berechtigung | Importe |
 | --- | --- |
-| `events` | `event_subscribe`, `event_lookup` |
+| `events` | `event_subscribe`, `event_lookup`, `event_subscribe_filtered` |
 | `commands` | `command_register` |
-| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `player_move_by`, `crafting_transfer` |
+| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `player_move_by`, `crafting_transfer`, `world_guards_read` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |

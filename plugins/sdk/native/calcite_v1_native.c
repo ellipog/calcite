@@ -3536,4 +3536,36 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
     return t->block_shape(t->host, ctx, state, kind, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_world_guards_read(uint64_t ctx, uint64_t world, int64_t from, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 437u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_guards_read) + sizeof(t->world_guards_read) || t->world_guards_read == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_guards_read(t->host, ctx, world, from, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 438u || (size_t)t->struct_size < offsetof(CalciteHostV1, entity_filter) + sizeof(t->entity_filter) || t->entity_filter == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->entity_filter(t->host, ctx, spec_ptr, spec_len, out);
+}
+
+int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 439u || (size_t)t->struct_size < offsetof(CalciteHostV1, event_subscribe_filtered) + sizeof(t->event_subscribe_filtered) || t->event_subscribe_filtered == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->event_subscribe_filtered(t->host, ctx, event, priority, filter, out);
+}
+
+int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 440u || (size_t)t->struct_size < offsetof(CalciteHostV1, entity_matches) + sizeof(t->entity_matches) || t->entity_matches == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->entity_matches(t->host, ctx, entity, filter, out);
+}
+
 #endif

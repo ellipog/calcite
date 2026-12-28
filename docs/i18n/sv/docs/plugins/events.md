@@ -149,6 +149,36 @@ Hanterare körs i utlösarens omfång, och bara de vars kontext passar det: `Reg
 
 En live-omladdning behåller en händelses id och prenumeranter. Den nya versionen kan lägga till fält, men en som tar bort ett fält eller ändrar dess typ eller om det är föränderligt laddas inte om.
 
+## Entitetsfilter {#entity-filters}
+
+Vissa händelser handlar om entiteter, och ofta bryr sig en plugin bara om några få typer. `@entity_filter` på en tom struct säger vilka, och `@on` tar structens namn som sitt `filter`. Hanteraren körs då för de entiteter som går igenom, och de andra kostar inte pluginen något.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{entity_filter, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "ledger", name: "Ledger", version: "0.1.0", api: "1.43")
+pub struct Ledger {
+    livestock: Livestock
+    lost: Lost
+}
+
+@entity_filter(types: "cow, sheep, pig")
+pub struct Livestock {}
+
+@on("entity_death", filter: "Livestock")
+pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
+    let animal = e.entity("entity") else return
+    let at = try ctx.entity_snapshot(animal)
+    try ctx.log(LOG_LEVEL_INFO, "livestock died at {at.x} {at.y} {at.z}")
+}
+```
+
+En entitet måste uppfylla varje argument som anges. `types` är ett eller flera id:n för entitetstyper, där en räcker. `type_tag` är en tagg för entitetstyper, utan `#`. `category` är en mobbkategori, som `monster` eller `creature`; `misc` är det som inte uppstår av sig självt, som föremål, båtar, bybor och spelare. Id:n utan namnrymd är vanillas, och en plugins egna entitetstyper fungerar också. En typ eller tagg som servern inte har matchar ingenting och loggas. Taggar läses om efter `/reload`. `Livestock.has(ctx, entity)` frågar om en entitet i vilket regionanrop som helst.
+
+`filter` fungerar för `"entity_death"`, `"player_attack_entity"`, `"player_interact_entity"`, `"effect_apply"`, `"projectile_hit"` och `"portal_use"`. För `"projectile_hit"` tittar det på projektilen, inte på det den träffar. I en plugin har en hanterare med filter sin händelse och prioritet för sig själv, så ge nästa en annan prioritet. En plugin kan skapa upp till 64 filter.
+
 ## Anrop {#calls}
 
 Attributen gör de här anropen; en plugin utan SDK:n gör dem själv.
@@ -156,6 +186,7 @@ Attributen gör de här anropen; en plugin utan SDK:n gör dem själv.
 | Anrop | Returnerar | Misslyckas med |
 | --- | --- | --- |
 | `event_subscribe` | Prenumererar på en händelse med en prioritet, vid laddningen. `@on` anropar det. | `missing_capability` för en händelse som [kräver en behörighet](#events-that-need-another-capability) som pluginen inte har, `conflict` för en andra prenumeration med samma prioritet, `denied` för pluginens egen händelse, `not_found` för en pluginhändelse som ingen har definierat, `bad_argument` för en inbyggd händelse som den här servern inte har eller en prioritet bortom `Observe`, `wrong_phase` efter laddningen. |
+| `event_subscribe_filtered` | Prenumererar på en händelse för de entiteter som ett [filter](#entity-filters) släpper igenom, vid laddningen. `@on` anropar det när det finns ett `filter`. | Som `event_subscribe`, och `bad_argument` för en händelse som inte tar något filter, `bad_handle` eller `stale_handle` för ett filter som inte är pluginens. |
 | `event_cancel` | Avbryter eller häver avbrottet av den aktuella händelsen. | `denied` i en `Observe`-hanterare, för en händelse som inte kan avbrytas, eller för att ta tillbaka ett veto mot en `"player_break_check"` eller `"block_break_check"`, `wrong_phase` utanför en händelsehanterare. |
 | `event_cancelled` | Om den aktuella händelsen hittills är avbruten. | `wrong_phase` utanför en händelsehanterare. |
 | `event_flags` | Vad hanteraren kan göra med den aktuella händelsen, som `EVENT_FLAG_`-bitar: om den kan avbryta den eller ändra ett fält, och om den hittills är avbruten. | `wrong_phase` utanför en händelsehanterare. |
@@ -223,6 +254,7 @@ En tick utlöser högst 16 `"status_ping"`- och 16 `"pre_auth"`-händelser, så 
 | `"command_preprocess"` | ja | `player`?, `command`* |
 | `"player_interact_block"` | ja | `player`, `pos`, `face`, `hand`, `item`? |
 | `"player_interact_entity"` | ja | `player`, `entity`, `hand` |
+| `"player_attack_block"` | ja | `player`, `world`, `pos`, `face`, `state`, `item`? |
 | `"player_attack_entity"` | ja | `player`, `entity` |
 | `"player_boxes_changed"` | nej | `player`, `world`, `change` |
 | `"player_experience_gain"` | ja | `player`, `amount`*, `reason` |
@@ -258,6 +290,34 @@ För att dölja ett meddelande för vissa spelare sätter du `excluded_recipient
 `"command_preprocess"` körs före en spelares kommando, i hens region. Den körs också i den globala instansen för konsolkommandon, där `player` saknas. Hanteraren tar `u64` och får båda. Skapa kontexten för anropen från den token: `RegionCtx { token: token }` när `player` finns och `GlobalCtx { token: token }` när den saknas. Att avbryta hoppar över kommandot. Att ändra `command` för konsolen kräver behörigheten `console`. Skriv det utan det `/` som en spelare skriver. Ett `command` som ändrats till att börja med `/` körs bara om en plugins kommando har det namnet, till exempel `//set`. Annars hoppas det över.
 
 Block-, föremåls- och entitetsinteraktioner körs på klientens budget. Att avbryta en block- eller entitetsinteraktion hoppar över dess vanliga åtgärd. I en hanterare för `"player_interact_entity"` läser `entity_snapshot` entiteten som spelaren klickade på.
+
+`"player_attack_block"` är ett vänsterklick på ett block, innan något händer med det: innan ett notblock spelar, redstonemalm lyser upp eller den första sprickan syns. Den kommer en gång varje gång en spelare börjar på ett block, inte för varje tick som spelaren gräver, och i kreativt läge för varje block som bryts. Använd den till ett verktyg som markerar eller undersöker block, eller för att hindra ett notblock från att spela. För att hindra att ett block bryts avbryter du `"player_break_check"` eller använder en [box](worlds-and-blocks.md#protect-log-and-edit-a-world), eftersom en ändrad klient kan avsluta ett grävande som den aldrig påbörjade. I kreativt läge kommer den också med ett svärd i handen, som inte bryter något där. Att avbryta avslutar grävandet. Spelaren får tillbaka blocket och det som finns i det, och ingen annan ser någon spricka. Spelarens egen klient ritar sprickor så länge knappen hålls nere, vilket en server inte kan stoppa, och när den tror att blocket är brutet börjar den om, så händelsen kommer igen. En åskådare, eller en spelare i äventyrsläge vars verktyg inte kan bryta blocket, skickar inte mer än en `"player_swing"`.
+
+Om du flyttar spelaren utom räckhåll i samma värld stoppas slaget. En flytt till en annan värld sker först efter klicket. Avbryt även händelsen om du vill stoppa slaget.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Text, str_field}
+import std.nbt.{Tag}
+
+@plugin(id: "wand", name: "Wand", version: "0.1.0", api: "1.41")
+pub struct Wand {
+    corner: Corner
+}
+
+// A golden axe marks blocks and breaks none.
+@on("player_attack_block")
+pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let at = e.get<BlockPos>("pos") else return
+    let Tag.Compound(item) = e.fields.find("item") else return
+    let ok(id) = str_field(item, ["id"]) else return
+    if id != some(String("minecraft:golden_axe")) { return }
+    try Event.cancel(ctx, true)
+    try ctx.player_send(player, try Text.plain("Corner at {at.x} {at.y} {at.z}").component(ctx), true)
+}
+```
 
 En klient kan skicka `"player_use_item"` för endera handen, även efter att en block- eller entitetsinteraktion passerar. Den garanterar inte att spelaren siktade på luft. Kontrollera `hand`, `item` och `sneaking`. För en egen åtgärd sätter du `handled` till true, vilket behåller stacken. Sätt `cooldown_ticks` (0 till 72000), med eller utan `handled`, för att starta en nedkylning för stackens vanliga grupp. Den startar när användningen startar och ersätter föremålets egen nedkylning. Avbrott har företräde och startar ingen nedkylning. En tom hand, en åskådare eller en stack som redan har nedkylning skickar ingen händelse. SDK:ns [föremålsförmågor](inventories.md#item-abilities) gör de här kontrollerna.
 
@@ -585,4 +645,4 @@ En plugin hör `"plugin_enabled"` för andra pluginer som laddats klart efter de
 
 En bekräftad omladdning skickar `"plugin_disabled"` med `reason` satt till `reload`, sedan `"plugin_enabled"`. En nekad laddning eller ersättning ger ingen notifiering om aktivering eller omladdning. När ett fel inaktiverar en plugin hör observatörer `budget` för en gräns för tid eller bränsle och `faults` för en panik eller misslyckad status. Värden levererar dessa utanför det misslyckade anropet, vid nästa tick eller före en omladdning eller avstängning. Ett lyssnarfel väntar tills den aktuella notifieringen är klar. Den slutliga avstängningen körs i omvänd ordning och rapporterar `unload` bara till lyssnare som fortfarande körs. En reversibel överlämning skickar inga urladdningsnotifieringar.
 
-Utlöses i dag: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_remove"`, `"entity_spawn"`, `"entity_target"`, `"explosion"`, `"falling_block_land"`, `"game_rule_change"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_hit"`, `"projectile_launch"`, `"recipe_book_place"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`.
+Utlöses i dag: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_remove"`, `"entity_spawn"`, `"entity_target"`, `"explosion"`, `"falling_block_land"`, `"game_rule_change"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_hit"`, `"projectile_launch"`, `"recipe_book_place"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`.

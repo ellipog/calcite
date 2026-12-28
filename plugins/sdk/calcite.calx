@@ -20,9 +20,9 @@ pub const ABI_VERSION: u32 = 0x1002c
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 437
+pub const FN_COUNT: u32 = 441
 /// How many events the ABI defines.
-pub const EVENT_COUNT: u32 = 85
+pub const EVENT_COUNT: u32 = 86
 /// How many providers the ABI defines.
 pub const PROVIDER_COUNT: u32 = 16
 
@@ -317,6 +317,8 @@ pub const HANDLE_PROVIDER: u32 = 15
 pub const HANDLE_COMMAND: u32 = 16
 /// The `rpc_method` handle kind. A method registered on the management server's JSON-RPC API.
 pub const HANDLE_RPC_METHOD: u32 = 17
+/// The `filter` handle kind. Which entities a plugin wants, made as it loads.
+pub const HANDLE_FILTER: u32 = 18
 
 /// `LogLevel.trace`: Detail for tracing a problem.
 pub const LOG_LEVEL_TRACE: u32 = 0
@@ -1931,6 +1933,15 @@ pub const EVENT_PROJECTILE_LAUNCH: u32 = 83
 /// `inventory_click` comes for it. It comes for a `crafting_transfer` too, when the player has the
 /// items and they make a recipe.
 pub const EVENT_RECIPE_BOOK_PLACE: u32 = 84
+/// The `player_attack_block` event. A player left-clicked a block: they start to dig it, or break
+/// it at once in creative or where it breaks in one hit. Asked before anything happens to it, so
+/// before a note block plays, redstone ore lights up or a tool's hit effects run, and before
+/// `player_break_check`. Cancelling leaves the block as it is and ends the dig, so holding the
+/// button on doesn't break it either; the block and what's in it, such as a sign's text, are sent
+/// to the player again. Not asked for a block out of reach, in spawn protection or past the world
+/// border, for one a protection box keeps them from breaking or one hidden from them, or where
+/// adventure mode doesn't let them break it.
+pub const EVENT_PLAYER_ATTACK_BLOCK: u32 = 85
 
 /// The `worldgen` provider. Chunk generation for a dimension, whole or by stage, on chunk worker
 /// threads. A replacement of one stage leaves the rest to vanilla.
@@ -2390,6 +2401,13 @@ pub struct Command {
 /// A method registered on the management server's JSON-RPC API. A `rpc_method` handle, which can be
 /// stored and sent.
 pub struct RpcMethod {
+    /// The handle's bits.
+    pub raw: u64
+}
+
+/// Which entities a plugin wants, made as it loads. A `filter` handle, valid only in the invocation
+/// that gave it.
+pub struct Filter {
     /// The handle's bits.
     pub raw: u64
 }
@@ -10429,6 +10447,42 @@ fn do_block_shape(token: u64, state: u32, kind: u32) -> List<u8> ! AbiError {
     return out
 }
 
+fn do_world_guards_read(token: u64, world: World, from: i64) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.world_guards_read(token, world.raw, from, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_entity_filter(token: u64, spec: List<u8>) -> Filter ! AbiError {
+    var out: u64 = 0
+    let status = abi.entity_filter(token, spec, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return Filter { raw: out }
+}
+
+fn do_event_subscribe_filtered(token: u64, event: u32, priority: u32, filter: Filter) -> Subscription ! AbiError {
+    var out: u64 = 0
+    let status = abi.event_subscribe_filtered(token, event, priority, filter.raw, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return Subscription { raw: out }
+}
+
+fn do_entity_matches(token: u64, entity: Entity, filter: Filter) -> bool ! AbiError {
+    var out = false
+    let status = abi.entity_matches(token, entity.raw, filter.raw, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
 impl RegionCtx {
     /// The host's ABI version. A plugin built against a later minor version checks features before
     /// using functions added since.
@@ -11601,7 +11655,8 @@ impl RegionCtx {
     /// a plugin starts watching a world none was watching. A number from an earlier log gives a
     /// page from the oldest change kept and 9,223,372,036,854,775,807 missed, as nobody counted
     /// what changed in between. Returns `not_found` for a world this plugin doesn't watch yet and
-    /// `wrong_phase` in a call that can't read the world.
+    /// `wrong_phase` in a call that can't read the world. A page also has the kinds of change only
+    /// another plugin asked for, and later servers may add kinds, so skip those you don't know.
     pub fn world_changes_read(self, world: World, from: i64, most: i32) -> List<u8> ! AbiError {
         return try do_world_changes_read(self.token, world, from, most)
     }
@@ -11639,8 +11694,22 @@ impl RegionCtx {
     /// or in peaceful, and 55 growing hungry, these for members too. Both 2 and 3 cover adding,
     /// moving, hurting and removing entities other than players, and changing their data and items.
     /// An explosion a box refuses also leaves the item frames, paintings, stands, vehicles and
-    /// dropped items in it. Returns `bad_argument` for a malformed box, a message too long to show
-    /// or any other cause.
+    /// dropped items in it. A box with a list of types says all it says about those only, or about
+    /// all but those, and leaves the rest to boxes below it. It may name 4 to 8, about the entity
+    /// that blows up, which a bed or a respawn anchor hasn't got; 20, about the mob; 21, 22, 23 and
+    /// 25, about the block that grows, spreads, dies or melts or what its place turns into; 24,
+    /// about what forms; 33 and 52, about the mob; 35 and 40 to 42, about the entity; 36, about the
+    /// block or entity broken; 37, about the block placed or changed, the entity put up or changed,
+    /// or the item used where it has a part in it, which it hasn't in setting a repeater, picking
+    /// berries or turning what's in an item frame; 38, 39, 43 and 44, about the block, or the
+    /// entity opened; and 49, about the item. A name counts in every registry that has it, one that
+    /// none has is about nothing, and a tag is what it holds after `/reload` too. Boxes with the
+    /// same number are one place for what comes from outside. Returns `bad_argument` for a
+    /// malformed box, a message too long to show or lists longer than they may be, and for any
+    /// other cause, or one that is about no type in a box with a list of types. A message that is a
+    /// text component fails as `player_send` does: with `bad_layout` for bytes that aren't NBT,
+    /// `bad_argument` for one that isn't a component, and `wrong_phase` before the server can read
+    /// one.
     pub fn world_guards_set(self, world: World, boxes: List<u8>) ! AbiError {
         try do_world_guards_set(self.token, world, boxes)
     }
@@ -11981,6 +12050,33 @@ impl RegionCtx {
     /// isn't a state or a `BlockShapeKind`, and `wrong_phase` where `block_info` does.
     pub fn block_shape(self, state: u32, kind: u32) -> List<u8> ! AbiError {
         return try do_block_shape(self.token, state, kind)
+    }
+
+    /// The boxes this plugin guards in a world, such as those it finds there after a restart. It
+    /// gives what holds now, so not what the same call has set, and never another plugin's. Put the
+    /// pages together and `world_guards_set` takes them as they are. The boxes come highest
+    /// priority first and otherwise as they were given, the members of each group by their UUIDs,
+    /// and names with their namespace. A plugin with none there reads a set of no boxes.
+    pub fn world_guards_read(self, world: World, from: i64) -> List<u8> ! AbiError {
+        return try do_world_guards_read(self.token, world, from)
+    }
+
+    /// Makes a filter for entities while the plugin loads, or finds the one it made then from the
+    /// same `spec`. An entity passes when it meets every key given. `types` is a list of entity
+    /// type IDs, any of which will do. `type_tag` is an entity type tag, without its `#`.
+    /// `category` is a mob category, such as `monster`, `creature` or `misc`. Without keys every
+    /// entity passes. IDs without a namespace are vanilla's. A type or tag the server doesn't have
+    /// matches nothing, and is logged once. Tags are read again after `/reload`. Returns
+    /// `bad_argument` for a key or category it doesn't know, `budget_exceeded` past 64 filters in
+    /// one plugin, and after load `not_found` for a filter the plugin never made. Another plugin's
+    /// filter is `stale_handle`.
+    pub fn entity_filter(self, spec: List<u8>) -> Filter ! AbiError {
+        return try do_entity_filter(self.token, spec)
+    }
+
+    /// Whether an entity, a player or not, passes a filter.
+    pub fn entity_matches(self, entity: Entity, filter: Filter) -> bool ! AbiError {
+        return try do_entity_matches(self.token, entity, filter)
     }
 }
 
@@ -12989,7 +13085,8 @@ impl GlobalCtx {
     /// a plugin starts watching a world none was watching. A number from an earlier log gives a
     /// page from the oldest change kept and 9,223,372,036,854,775,807 missed, as nobody counted
     /// what changed in between. Returns `not_found` for a world this plugin doesn't watch yet and
-    /// `wrong_phase` in a call that can't read the world.
+    /// `wrong_phase` in a call that can't read the world. A page also has the kinds of change only
+    /// another plugin asked for, and later servers may add kinds, so skip those you don't know.
     pub fn world_changes_read(self, world: World, from: i64, most: i32) -> List<u8> ! AbiError {
         return try do_world_changes_read(self.token, world, from, most)
     }
@@ -13027,8 +13124,22 @@ impl GlobalCtx {
     /// or in peaceful, and 55 growing hungry, these for members too. Both 2 and 3 cover adding,
     /// moving, hurting and removing entities other than players, and changing their data and items.
     /// An explosion a box refuses also leaves the item frames, paintings, stands, vehicles and
-    /// dropped items in it. Returns `bad_argument` for a malformed box, a message too long to show
-    /// or any other cause.
+    /// dropped items in it. A box with a list of types says all it says about those only, or about
+    /// all but those, and leaves the rest to boxes below it. It may name 4 to 8, about the entity
+    /// that blows up, which a bed or a respawn anchor hasn't got; 20, about the mob; 21, 22, 23 and
+    /// 25, about the block that grows, spreads, dies or melts or what its place turns into; 24,
+    /// about what forms; 33 and 52, about the mob; 35 and 40 to 42, about the entity; 36, about the
+    /// block or entity broken; 37, about the block placed or changed, the entity put up or changed,
+    /// or the item used where it has a part in it, which it hasn't in setting a repeater, picking
+    /// berries or turning what's in an item frame; 38, 39, 43 and 44, about the block, or the
+    /// entity opened; and 49, about the item. A name counts in every registry that has it, one that
+    /// none has is about nothing, and a tag is what it holds after `/reload` too. Boxes with the
+    /// same number are one place for what comes from outside. Returns `bad_argument` for a
+    /// malformed box, a message too long to show or lists longer than they may be, and for any
+    /// other cause, or one that is about no type in a box with a list of types. A message that is a
+    /// text component fails as `player_send` does: with `bad_layout` for bytes that aren't NBT,
+    /// `bad_argument` for one that isn't a component, and `wrong_phase` before the server can read
+    /// one.
     pub fn world_guards_set(self, world: World, boxes: List<u8>) ! AbiError {
         try do_world_guards_set(self.token, world, boxes)
     }
@@ -13286,6 +13397,38 @@ impl GlobalCtx {
     /// isn't a state or a `BlockShapeKind`, and `wrong_phase` where `block_info` does.
     pub fn block_shape(self, state: u32, kind: u32) -> List<u8> ! AbiError {
         return try do_block_shape(self.token, state, kind)
+    }
+
+    /// The boxes this plugin guards in a world, such as those it finds there after a restart. It
+    /// gives what holds now, so not what the same call has set, and never another plugin's. Put the
+    /// pages together and `world_guards_set` takes them as they are. The boxes come highest
+    /// priority first and otherwise as they were given, the members of each group by their UUIDs,
+    /// and names with their namespace. A plugin with none there reads a set of no boxes.
+    pub fn world_guards_read(self, world: World, from: i64) -> List<u8> ! AbiError {
+        return try do_world_guards_read(self.token, world, from)
+    }
+
+    /// Makes a filter for entities while the plugin loads, or finds the one it made then from the
+    /// same `spec`. An entity passes when it meets every key given. `types` is a list of entity
+    /// type IDs, any of which will do. `type_tag` is an entity type tag, without its `#`.
+    /// `category` is a mob category, such as `monster`, `creature` or `misc`. Without keys every
+    /// entity passes. IDs without a namespace are vanilla's. A type or tag the server doesn't have
+    /// matches nothing, and is logged once. Tags are read again after `/reload`. Returns
+    /// `bad_argument` for a key or category it doesn't know, `budget_exceeded` past 64 filters in
+    /// one plugin, and after load `not_found` for a filter the plugin never made. Another plugin's
+    /// filter is `stale_handle`.
+    pub fn entity_filter(self, spec: List<u8>) -> Filter ! AbiError {
+        return try do_entity_filter(self.token, spec)
+    }
+
+    /// Subscribes the plugin to an event for the entities a filter takes, so its handler isn't
+    /// called for the others. It works for `entity_death`, `player_attack_entity`,
+    /// `player_interact_entity`, `effect_apply`, `projectile_hit` and `portal_use`, and returns
+    /// `bad_argument` for other events. For `projectile_hit` the filter looks at the projectile,
+    /// not at what it hits. A plugin can subscribe to an event once at each priority, with a filter
+    /// or without: a second time returns `conflict`.
+    pub fn event_subscribe_filtered(self, event: u32, priority: u32, filter: Filter) -> Subscription ! AbiError {
+        return try do_event_subscribe_filtered(self.token, event, priority, filter)
     }
 }
 
@@ -15820,7 +15963,8 @@ impl ServerCtx {
     /// a plugin starts watching a world none was watching. A number from an earlier log gives a
     /// page from the oldest change kept and 9,223,372,036,854,775,807 missed, as nobody counted
     /// what changed in between. Returns `not_found` for a world this plugin doesn't watch yet and
-    /// `wrong_phase` in a call that can't read the world.
+    /// `wrong_phase` in a call that can't read the world. A page also has the kinds of change only
+    /// another plugin asked for, and later servers may add kinds, so skip those you don't know.
     pub fn world_changes_read(self, world: World, from: i64, most: i32) -> List<u8> ! AbiError {
         return try do_world_changes_read(self.token, world, from, most)
     }
@@ -15858,8 +16002,22 @@ impl ServerCtx {
     /// or in peaceful, and 55 growing hungry, these for members too. Both 2 and 3 cover adding,
     /// moving, hurting and removing entities other than players, and changing their data and items.
     /// An explosion a box refuses also leaves the item frames, paintings, stands, vehicles and
-    /// dropped items in it. Returns `bad_argument` for a malformed box, a message too long to show
-    /// or any other cause.
+    /// dropped items in it. A box with a list of types says all it says about those only, or about
+    /// all but those, and leaves the rest to boxes below it. It may name 4 to 8, about the entity
+    /// that blows up, which a bed or a respawn anchor hasn't got; 20, about the mob; 21, 22, 23 and
+    /// 25, about the block that grows, spreads, dies or melts or what its place turns into; 24,
+    /// about what forms; 33 and 52, about the mob; 35 and 40 to 42, about the entity; 36, about the
+    /// block or entity broken; 37, about the block placed or changed, the entity put up or changed,
+    /// or the item used where it has a part in it, which it hasn't in setting a repeater, picking
+    /// berries or turning what's in an item frame; 38, 39, 43 and 44, about the block, or the
+    /// entity opened; and 49, about the item. A name counts in every registry that has it, one that
+    /// none has is about nothing, and a tag is what it holds after `/reload` too. Boxes with the
+    /// same number are one place for what comes from outside. Returns `bad_argument` for a
+    /// malformed box, a message too long to show or lists longer than they may be, and for any
+    /// other cause, or one that is about no type in a box with a list of types. A message that is a
+    /// text component fails as `player_send` does: with `bad_layout` for bytes that aren't NBT,
+    /// `bad_argument` for one that isn't a component, and `wrong_phase` before the server can read
+    /// one.
     pub fn world_guards_set(self, world: World, boxes: List<u8>) ! AbiError {
         try do_world_guards_set(self.token, world, boxes)
     }
@@ -16238,6 +16396,33 @@ impl ServerCtx {
     /// isn't a state or a `BlockShapeKind`, and `wrong_phase` where `block_info` does.
     pub fn block_shape(self, state: u32, kind: u32) -> List<u8> ! AbiError {
         return try do_block_shape(self.token, state, kind)
+    }
+
+    /// The boxes this plugin guards in a world, such as those it finds there after a restart. It
+    /// gives what holds now, so not what the same call has set, and never another plugin's. Put the
+    /// pages together and `world_guards_set` takes them as they are. The boxes come highest
+    /// priority first and otherwise as they were given, the members of each group by their UUIDs,
+    /// and names with their namespace. A plugin with none there reads a set of no boxes.
+    pub fn world_guards_read(self, world: World, from: i64) -> List<u8> ! AbiError {
+        return try do_world_guards_read(self.token, world, from)
+    }
+
+    /// Makes a filter for entities while the plugin loads, or finds the one it made then from the
+    /// same `spec`. An entity passes when it meets every key given. `types` is a list of entity
+    /// type IDs, any of which will do. `type_tag` is an entity type tag, without its `#`.
+    /// `category` is a mob category, such as `monster`, `creature` or `misc`. Without keys every
+    /// entity passes. IDs without a namespace are vanilla's. A type or tag the server doesn't have
+    /// matches nothing, and is logged once. Tags are read again after `/reload`. Returns
+    /// `bad_argument` for a key or category it doesn't know, `budget_exceeded` past 64 filters in
+    /// one plugin, and after load `not_found` for a filter the plugin never made. Another plugin's
+    /// filter is `stale_handle`.
+    pub fn entity_filter(self, spec: List<u8>) -> Filter ! AbiError {
+        return try do_entity_filter(self.token, spec)
+    }
+
+    /// Whether an entity, a player or not, passes a filter.
+    pub fn entity_matches(self, entity: Entity, filter: Filter) -> bool ! AbiError {
+        return try do_entity_matches(self.token, entity, filter)
     }
 }
 
@@ -17601,7 +17786,8 @@ impl LiveCtx {
     /// a plugin starts watching a world none was watching. A number from an earlier log gives a
     /// page from the oldest change kept and 9,223,372,036,854,775,807 missed, as nobody counted
     /// what changed in between. Returns `not_found` for a world this plugin doesn't watch yet and
-    /// `wrong_phase` in a call that can't read the world.
+    /// `wrong_phase` in a call that can't read the world. A page also has the kinds of change only
+    /// another plugin asked for, and later servers may add kinds, so skip those you don't know.
     pub fn world_changes_read(self, world: World, from: i64, most: i32) -> List<u8> ! AbiError {
         return try do_world_changes_read(self.token, world, from, most)
     }
@@ -17639,8 +17825,22 @@ impl LiveCtx {
     /// or in peaceful, and 55 growing hungry, these for members too. Both 2 and 3 cover adding,
     /// moving, hurting and removing entities other than players, and changing their data and items.
     /// An explosion a box refuses also leaves the item frames, paintings, stands, vehicles and
-    /// dropped items in it. Returns `bad_argument` for a malformed box, a message too long to show
-    /// or any other cause.
+    /// dropped items in it. A box with a list of types says all it says about those only, or about
+    /// all but those, and leaves the rest to boxes below it. It may name 4 to 8, about the entity
+    /// that blows up, which a bed or a respawn anchor hasn't got; 20, about the mob; 21, 22, 23 and
+    /// 25, about the block that grows, spreads, dies or melts or what its place turns into; 24,
+    /// about what forms; 33 and 52, about the mob; 35 and 40 to 42, about the entity; 36, about the
+    /// block or entity broken; 37, about the block placed or changed, the entity put up or changed,
+    /// or the item used where it has a part in it, which it hasn't in setting a repeater, picking
+    /// berries or turning what's in an item frame; 38, 39, 43 and 44, about the block, or the
+    /// entity opened; and 49, about the item. A name counts in every registry that has it, one that
+    /// none has is about nothing, and a tag is what it holds after `/reload` too. Boxes with the
+    /// same number are one place for what comes from outside. Returns `bad_argument` for a
+    /// malformed box, a message too long to show or lists longer than they may be, and for any
+    /// other cause, or one that is about no type in a box with a list of types. A message that is a
+    /// text component fails as `player_send` does: with `bad_layout` for bytes that aren't NBT,
+    /// `bad_argument` for one that isn't a component, and `wrong_phase` before the server can read
+    /// one.
     pub fn world_guards_set(self, world: World, boxes: List<u8>) ! AbiError {
         try do_world_guards_set(self.token, world, boxes)
     }
@@ -18724,5 +18924,32 @@ impl LiveCtx {
     /// isn't a state or a `BlockShapeKind`, and `wrong_phase` where `block_info` does.
     pub fn block_shape(self, state: u32, kind: u32) -> List<u8> ! AbiError {
         return try do_block_shape(self.token, state, kind)
+    }
+
+    /// The boxes this plugin guards in a world, such as those it finds there after a restart. It
+    /// gives what holds now, so not what the same call has set, and never another plugin's. Put the
+    /// pages together and `world_guards_set` takes them as they are. The boxes come highest
+    /// priority first and otherwise as they were given, the members of each group by their UUIDs,
+    /// and names with their namespace. A plugin with none there reads a set of no boxes.
+    pub fn world_guards_read(self, world: World, from: i64) -> List<u8> ! AbiError {
+        return try do_world_guards_read(self.token, world, from)
+    }
+
+    /// Makes a filter for entities while the plugin loads, or finds the one it made then from the
+    /// same `spec`. An entity passes when it meets every key given. `types` is a list of entity
+    /// type IDs, any of which will do. `type_tag` is an entity type tag, without its `#`.
+    /// `category` is a mob category, such as `monster`, `creature` or `misc`. Without keys every
+    /// entity passes. IDs without a namespace are vanilla's. A type or tag the server doesn't have
+    /// matches nothing, and is logged once. Tags are read again after `/reload`. Returns
+    /// `bad_argument` for a key or category it doesn't know, `budget_exceeded` past 64 filters in
+    /// one plugin, and after load `not_found` for a filter the plugin never made. Another plugin's
+    /// filter is `stale_handle`.
+    pub fn entity_filter(self, spec: List<u8>) -> Filter ! AbiError {
+        return try do_entity_filter(self.token, spec)
+    }
+
+    /// Whether an entity, a player or not, passes a filter.
+    pub fn entity_matches(self, entity: Entity, filter: Filter) -> bool ! AbiError {
+        return try do_entity_matches(self.token, entity, filter)
     }
 }

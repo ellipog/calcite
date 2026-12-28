@@ -55,6 +55,8 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 | --- | --- | --- |
 | `entity_snapshot(entity)` | 上記のとおりエンティティを読み取ります。 | `stale_handle`、`out_of_region`。 |
 | `entities_in_box(world, box)` | 参加順のプレイヤーに続き、ID 順のその他のエンティティ。 | 範囲のチャンクが 1 つでもリージョンの外にあれば `out_of_region`。最小と最大が逆の範囲、または 1024 チャンクを超える範囲は `bad_argument`。 |
+| `entity_filter(spec)` | `spec` が求めるもののフィルター。`spec` は `types`、`type_tag`、`category` を持つ NBT コンパウンドで、どれも省略できます。同じ `spec` からは常に同じフィルターが返ります。[`@entity_filter`](events.md#entity-filters) がこれを呼び出します。 | 知らないキーやカテゴリー、型の違う値は `bad_argument`。NBT コンパウンドでないバイト列は `bad_layout`。1 つのプラグインで 64 個を超えると `budget_exceeded`。読み込み後、プラグインが作っていないフィルターは `not_found`。 |
+| `entity_matches(entity, filter)` | プレイヤーを含むエンティティがフィルターを通るかどうか。 | プラグインのものでないフィルターは `bad_handle` または `stale_handle`。`out_of_region`。 |
 | `entity_spawn(world, kind, at, nbt)` | `/summon` と同じように、リージョン内での召喚を予約し、ハンドルを返します。`nbt` は追加データの NBT コンパウンドか、空です。 | 召喚できない種類、または難易度ピースフルでは許可されない種類は `denied`。ワールドの外の位置、または `Passengers` を含む `nbt` は `bad_argument`。`out_of_region`。`mob_ai` の呼び出しの中と、エンティティのティック中に起きた死亡の `"player_death"` ハンドラーの中では `wrong_phase`。 |
 | `entity_remove(entity)` | プレイヤー以外のエンティティを、倒さずアイテムも落とさずに削除します。 | プレイヤーは `denied`。`out_of_region`。 |
 | `entity_teleport(entity, to)` | 同じリージョンのエンティティをテレポートします。リージョンをまたぐプレイヤーの移動はバリアで処理します。 | ワールドの外の位置、または有限でない角度は `bad_argument`。ワールドについては `bad_handle` または `stale_handle`。`"player_teleport"` ハンドラーの中では `denied`。`out_of_region`。 |

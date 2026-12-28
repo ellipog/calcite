@@ -371,3 +371,40 @@ int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 | `uuid` | [`layout:Uuid`](types.md#uuid) | Identyfikator UUID. |
 
 Wynik: [`handle:entity`](README.md#handles). Byt.
+
+## entity_filter
+
+Tworzy filtr bytów podczas ładowania wtyczki lub wyszukuje filtr utworzony wtedy z tego samego `spec`. Byt musi spełniać warunek każdego podanego klucza. `types` to lista ID typów bytów, z których wystarczy dowolny. `type_tag` to tag typów bytów bez znaku `#`. `category` to kategoria mobów, np. `monster`, `creature` lub `misc`. Bez kluczy filtr przepuszcza każdy byt. ID bez przestrzeni nazw dotyczą podstawowej wersji gry. Typ lub tag, którego serwer nie ma, do niczego nie pasuje i jest raz odnotowywany w dzienniku. Tagi są ponownie odczytywane po `/reload`. Funkcja zwraca `bad_argument` dla nieznanego klucza lub kategorii, `budget_exceeded` po przekroczeniu 64 filtrów w jednej wtyczce, a po zakończeniu ładowania `not_found` dla filtra, którego wtyczka nie utworzyła. Filtr innej wtyczki powoduje błąd `stale_handle`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 438 | 1.43 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `spec` | `bytes` | Tag złożony NBT z warunkami filtra. Wszystkie pola `types`, `type_tag` i `category` są opcjonalne. |
+
+Wynik: [`handle:filter`](README.md#handles). Filtr. Ten sam `spec` zawsze daje ten sam filtr.
+
+## entity_matches
+
+Informuje, czy byt, w tym gracz, spełnia warunki filtra.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 440 | 1.43 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt w tym regionie. |
+| `filter` | [`handle:filter`](README.md#handles) | Filtr należący do tej wtyczki. |
+
+Wynik: `bool`. Czy byt spełnia warunki.
