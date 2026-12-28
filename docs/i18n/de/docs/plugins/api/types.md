@@ -1042,6 +1042,15 @@ Welcher Lautstärkeregler des Clients für einen Ton gilt.
 | `voice` | 9 | Stimme und Sprache. |
 | `ui` | 10 | Die Benutzeroberfläche. |
 
+### ProjectilePhase
+
+Was der Spieler mit dem Gegenstand vorhat.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `load` | 0 | Eine Armbrust laden. |
+| `launch` | 1 | Eine Salve oder ein einzelnes Geschoss abfeuern. |
+
 ## Layouts {#layouts}
 
 Layouts sind feste Datensätze in Little-Endian-Reihenfolge, die in C, Calx und WASM identisch sind. Offsets und Größen sind in Byte angegeben.

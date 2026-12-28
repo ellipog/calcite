@@ -248,6 +248,116 @@ fn spawning() {
     println("ok spawning")
 }
 
+// Compare the whole list before it is shuffled. A different order changes which chunk
+// gets each draw even if the set of chunks is the same.
+fn wide_spawning() {
+    for distance in [4, 10] {
+        var level = Level.new(distance, distance)
+        level.add_player(at(-16, -16), 1)
+        level.add_player(at(16, 16), 2)
+        level.add_player(at(64, -64), 3)
+        level.pump()
+        let candidates = level.dm.spawn_candidates()
+        for offset in [-0.25, 0.0, 0.25] {
+            var players = List<(f64, f64)>()
+            for i in 0..64 { players.push((f64(i * 2048 - 65536), 4096.0)) }
+            players.push((-248.0 + offset, -248.0))
+            players.push((264.0, 264.0 + offset))
+            players.push((1032.0, -1016.0))
+            players.push((1032.0, -1016.0))
+            players.push((-1.0e8, 1.0e8))
+            for fallback in [false, true] {
+                if fallback {
+                    players.push((f64.NAN, 0.0))
+                    players.push((1.0e8 + 1.0, -f64.INFINITY))
+                }
+                var expected = List<ChunkPos>()
+                for k in candidates {
+                    let pos = at(i32.wrap(k), i32.wrap(k >> 32))
+                    if not level.sendable(pos) { continue }
+                    for (px, pz) in players {
+                        let dx = f64(pos.x * 16 + 8) - px
+                        let dz = f64(pos.z * 16 + 8) - pz
+                        if dx * dx + dz * dz < 16384.0 {
+                            expected.push(pos)
+                            break
+                        }
+                    }
+                }
+                check(not expected.is_empty() and level.spawning_chunks(players) == expected, "wide spawning chunks or order")
+            }
+        }
+    }
+}
+
+// A shuffle belongs to the caller. Check the next collection against a fresh scan even
+// when only a fraction of a block, the tickets or the ticking state changed.
+fn check_spawn_selection(level: mut Level, players: List<(f64, f64)>) -> usize {
+    var expected = List<ChunkPos>()
+    for k in level.dm.spawn_candidates() {
+        let pos = at(i32.wrap(k), i32.wrap(k >> 32))
+        if not level.sendable(pos) { continue }
+        for (px, pz) in players {
+            let dx = f64(pos.x * 16 + 8) - px
+            let dz = f64(pos.z * 16 + 8) - pz
+            if dx * dx + dz * dz < 16384.0 {
+                expected.push(pos)
+                break
+            }
+        }
+    }
+    var got = level.spawning_chunks(players)
+    check(got == expected, "spawning chunks changed")
+    got.reverse()
+    check(level.spawning_chunks(players) == expected, "caller changed the next spawn order")
+    return expected.len()
+}
+
+// Sixteen disjoint sites leave a partial last word. Three players at the first
+// site stay put when the fourth steps just inside the eastern boundary.
+fn spawning_word_order() {
+    var level = Level.new(10, 10)
+    var players = List<(f64, f64)>()
+    for i in 0..16 {
+        let pos = at(i * 32 - 256, -16)
+        for j in 0..4 {
+            level.add_player(pos, i * 4 + j + 1)
+            players.push((f64(pos.x * 16 + 8), f64(pos.z * 16 + 8)))
+        }
+    }
+    level.pump()
+    check(check_spawn_selection(mut level, players) == 3088, "lost a scattered spawning chunk")
+    players[0] = (-4087.75, -248.0)
+    check(check_spawn_selection(mut level, players) == 3089, "missed a scattered boundary crossing")
+}
+
+fn spawning_changes() {
+    var level = Level.new(10, 10)
+    let west = at(0, 0)
+    let east = at(64, 0)
+    level.add_player(west, 1)
+    level.add_player(east, 2)
+    var players = List<(f64, f64)>()
+    players.push((8.0, 8.0))
+    for _ in 0..31 { players.push((1032.0, 8.0)) }
+    check(check_spawn_selection(mut level, players) == 0, "ticking before the tickets settle")
+    level.pump()
+    check(check_spawn_selection(mut level, players) == 386, "lost a ticking chunk")
+    players[0] = (8.25, 8.0)
+    check(check_spawn_selection(mut level, players) == 387, "missed a step inside the same chunk")
+    level.move_player(west, at(1, 0), 1)
+    level.pump()
+    players[0] = (24.0, 8.0)
+    check(check_spawn_selection(mut level, players) == 386, "missed a chunk crossing")
+    level.remove_player(east, 2)
+    _ = level.natural_spawn_chunk_count()
+    check(check_spawn_selection(mut level, players) == 193, "missed a change to the spawn counter")
+    level.pump()
+    level.add_player(east, 2)
+    level.pump()
+    check(check_spawn_selection(mut level, players) == 386, "missing chunks after a return")
+}
+
 // A world that reads: each chunk the tickets make full is asked for once, and loads as it's
 // handed back; one not asked for, or handed back twice, is a replay gone another way.
 fn reads() {
@@ -1182,6 +1292,54 @@ fn journal_snapshots_budgeted_and_full() {
     println("ok journal_snapshots_budgeted_and_full")
 }
 
+// Compare the serial save before any shared base exists with the bytes after
+// the eager save. Alternate dense and sparse maps and change one as light waits.
+fn dense_eager_bytes() {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), none)
+    let center = at(0, 0)
+    level.add_player(center, 1)
+    level.pump()
+    _ = hand_back(mut level, center, 14)
+    var before = List<List<u8>>()
+    for cx in -2..3 {
+        check(level.set_block(cx * 16, -60, 0, STONE, UPDATE_ALL), "make live")
+        let count = if cx == 0 { 3 } else { 256 }
+        for i in 0..count {
+            let slot = (i * 53) & 255
+            let x = cx * 16 + (slot & 15)
+            let z = slot >> 4
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("id"), Tag.Str(String("minecraft:barrel")))
+            fields.insert(String("x"), Tag.Int(x))
+            fields.insert(String("y"), Tag.Int(-59))
+            fields.insert(String("z"), Tag.Int(z))
+            fields.insert(String("stamp"), Tag.List([Tag.Int(i), Tag.Int(cx)]))
+            level.put_block_entity_tag(x, -59, z, Tag.Compound(fields))
+        }
+        let bytes = level.plugin_chunk_nbt(at(cx, 0)) else panic("missing serial chunk")
+        before.push(bytes)
+    }
+    level.save_eagerly(1000, false)
+    for cx in -2..3 {
+        let pos = at(cx, 0)
+        let bytes = level.plugin_chunk_nbt(pos) else panic("missing shared chunk")
+        check(not level.is_unsaved(pos) and bytes == before[usize.wrap(cx + 2)], "eager save changed bytes or order")
+    }
+    let Tag.Compound(prior) = level.saved_block_entity(16, -59, 0) else panic("missing barrel")
+    var changed = prior.copy()
+    changed.insert(String("stamp"), Tag.Int(123))
+    level.put_block_entity_tag(16, -59, 0, Tag.Compound(changed))
+    let after = level.plugin_chunk_nbt(at(1, 0)) else panic("missing edited chunk")
+    check(after != before[3], "eager copy survived an edit")
+    level.save_eagerly(10999, false)
+    check(level.is_unsaved(at(1, 0)), "early resave")
+    level.save_eagerly(11000, false)
+    check(not level.is_unsaved(at(1, 0)) and level.plugin_chunk_nbt(at(1, 0)) == some(after.copy()), "resave lost edit")
+    println("ok dense_eager_bytes")
+}
+
 // Chunks changed in play are saved (CAL-145): a block set in a flat chunk makes it unsaved, and
 // it's saved at the next eager save, then not again for 10 seconds, so a second block set waits
 // for them; an autosave saves it whatever the time. A chunk no block was set in isn't saved,
@@ -1229,6 +1387,55 @@ fn not_saved_bounded() {
     level.not_saved(pos)
     check(not level.is_unsaved(pos), "not_saved exceeded MAX_ENCODE_RETRIES (3) bound")
     println("ok not_saved_bounded")
+}
+
+// The chunks still cooling keep their place before the next 20. A chunk another save
+// took out of the tail must go to the back when it's changed again.
+fn eager_tail() {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), none)
+    let center = at(0, 0)
+    level.add_player(center, 1)
+    level.pump()
+    _ = hand_back(mut level, center, 14)
+    var order = List<ChunkPos>()
+    for z in -4..4 {
+        for x in -5..6 {
+            order.push(at(x, z))
+        }
+    }
+    for i in 0..2usize {
+        let pos = order[i]
+        check(level.set_block(pos.x * 16 + 4, -60, pos.z * 16 + 5, STONE, UPDATE_ALL), "first change")
+    }
+    level.save_eagerly(1000, false)
+    for pos in order {
+        check(level.set_block(pos.x * 16 + 5, -60, pos.z * 16 + 5, STONE, UPDATE_ALL), "queued change")
+    }
+    level.save_eagerly(1100, false)
+    for i in 0..order.len() {
+        check(level.is_unsaved(order[i]) == (i < 2 or i >= 22), "cooldown or first batch")
+    }
+    level.save_eagerly(11000, false)
+    for i in 0..order.len() {
+        check(level.is_unsaved(order[i]) == (i >= 40), "cooled chunks lost their place")
+    }
+    let taken = order[66]
+    var keys: List<i64> = [taken.pack()]
+    check(level.save_kept_batch(mut keys, 1) == 1, "pre-flush a chunk in the tail")
+    level.save_eagerly(11050, false)
+    check(level.set_block(taken.x * 16 + 6, -60, taken.z * 16 + 5, STONE, UPDATE_ALL), "change after pre-flush")
+    level.save_eagerly(11100, false)
+    for i in 0..order.len() {
+        check(level.is_unsaved(order[i]) == (i == 66 or i >= 81), "a stale queue entry took a slot")
+    }
+    check(level.set_block(6, -60, 5, STONE, UPDATE_ALL), "change a cooling chunk")
+    level.save_eagerly(11150, true)
+    for pos in order {
+        check(not level.is_unsaved(pos), "autosave left a chunk in the queue")
+    }
+    println("ok eager_tail")
 }
 
 // A flat chunk with a block set in it, once saved, is unsaved again where a block set at the
@@ -3825,6 +4032,9 @@ pub fn main() {
     level_ticks()
     block_access()
     spawning()
+    wide_spawning()
+    spawning_changes()
+    spawning_word_order()
     reads()
     promoting_tickets()
     spawn_search_waits_for_mobs()
@@ -3840,6 +4050,7 @@ pub fn main() {
     light_forward_chunks()
     saved_light_kept()
     save_between_light_edits()
+    dense_eager_bytes()
     light_lost_engine()
     light_lost_level()
     far()
@@ -3855,6 +4066,7 @@ pub fn main() {
     rest_store_copied_bytes()
     journal_snapshots_budgeted_and_full()
     rest_marks()
+    eager_tail()
     rest_structures()
     changed_saved()
     not_saved_bounded()

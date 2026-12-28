@@ -66,7 +66,7 @@ El servidor se niega a recargar, y la versión antigua sigue funcionando, cuando
 - el plugin es el proveedor de identidad local en uso, o está traduciendo una conexión activa;
 - los fallos del servidor han puesto el plugin en cuarentena, o un plugin nativo ya se ha recargado 32 veces en esta ejecución;
 - la nueva versión no pasa las comprobaciones de un arranque: su versión de API o de protocolo, su confianza o su compilación;
-- el plugin genera terreno, cambia hooks de red, elimina o sustituye entradas de registros personalizados, o añade entradas con la política predeterminada;
+- el plugin genera terreno, cambia hooks de red o modifica el registro de una forma que no permite la política del operador.
 - a la nueva versión se le conceden otras capacidades o no tiene la misma confianza, indica otra carpeta de datos, o su paquete trae otro paquete de datos;
 - un plugin que depende de él necesita una versión que la nueva no es, y no se recarga después con una nueva versión que la acepte, o la nueva necesita un plugin que no está en marcha en la versión que pide;
 - la nueva versión rompe a un plugin que llama a uno de sus servicios, y ese plugin no se recarga después;
@@ -75,9 +75,11 @@ El servidor se niega a recargar, y la versión antigua sigue funcionando, cuando
 
 Cada negativa que necesita un reinicio dice que se use `/restart`, y cada una que `--cascade` dejaría pasar lo dice.
 
+Con `reconfigure`, `/plugin reload` permite al plugin añadir, cambiar o eliminar sus propias [recetas](registries.md#recipes). Si solo cambian las recetas, los jugadores siguen jugando sin pasar por la configuración del cliente.
+
 La versión antigua ejecuta `on_unload` antes de que la nueva ejecute `on_load`. Si los registros o los servicios exportados no son compatibles, o los procesos de trabajo no pueden cambiar a los registros nuevos, la versión antigua reanuda su ejecución con sus registros y servicios.
 
-El valor predeterminado `plugin-reload-registry-policy=refuse` exige `/restart` para cambiar los registros sincronizados. Con `reconfigure` puedes añadir entradas sin desconectar a los jugadores. Los ID, los rangos de estados de bloques y los identificadores de referencia existentes no cambian. Las eliminaciones, las sustituciones y los cambios en los hooks de red siguen requiriendo `/restart`. No se permiten recargas durante la grabación ni la reproducción.
+El valor predeterminado `plugin-reload-registry-policy=refuse` exige `/restart` para cambiar los registros sincronizados. Con `reconfigure` puedes añadir entradas y hacer [cambios compatibles en los objetos](registries.md#items-on-vanilla-clients) sin desconectar a los jugadores. Los ID, los rangos de estados de bloques y los identificadores de referencia existentes no cambian. Eliminar o sustituir entradas distintas de las recetas del propio plugin, hacer cambios incompatibles o cambiar los hooks de red sigue requiriendo `/restart`. No se permiten recargas durante la grabación ni la reproducción.
 
 ## Bibliotecas nativas {#native-libraries}
 

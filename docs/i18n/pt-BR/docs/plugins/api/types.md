@@ -1042,6 +1042,15 @@ O controle de volume com que o cliente toca um som.
 | `voice` | 9 | Voz e fala. |
 | `ui` | 10 | A interface. |
 
+### ProjectilePhase
+
+O que o jogador está prestes a fazer com o item.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `load` | 0 | Carregar uma besta. |
+| `launch` | 1 | Disparar uma salva ou lançar um único projétil. |
+
 ## Layouts {#layouts}
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.

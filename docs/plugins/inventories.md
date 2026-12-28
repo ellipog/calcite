@@ -50,7 +50,7 @@ A player's inventory has 41 slots: 0 to 8 the hotbar, 9 to 35 the rest, 36 to 39
 | `player_inventory(player)` | The player's inventory. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | The number of slots, 41. | `stale_handle` for a handle from another call or a player who left. `out_of_region`. |
 | `inventory_get(inventory, slot)` | The stack in a slot as NBT, or empty bytes for an empty slot. | `bad_argument` for a slot past 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Puts a stack in a slot, or clears it for empty bytes. Needs `world_write`. | `bad_argument` for a slot past 40, a stack without a string `id`, or components that don't match their codecs. `bad_layout` if `item` isn't NBT. `conflict` after `player_grant_items` in the same call. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Puts a stack in a slot, or clears it for empty bytes. Needs `world_write`. | `bad_argument` for a slot past 40, a stack without a string `id`, or components that don't match their codecs. `bad_layout` if `item` isn't NBT. `conflict` after `player_grant_items` or `player_item_transaction` in the same call. `stale_handle`, `out_of_region`. |
 
 These calls work on other inventories too: the one a `"container_open"` handler gets, which can be changed, the read-only ones `"inventory_click"`, `"virtual_menu"` and `"container_close"` give (`denied` for `inventory_set`), and a [virtual container](#virtual-containers) while the call that opened it runs. Those have their own sizes, so ask `inventory_size`. The snapshots for `reserved_loot` are read-only.
 
@@ -142,6 +142,7 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 - `cooldown_ticks` (0 to 72000) shows vanilla's cooldown on the item, and works only with `"player_use_item"`. A swing can't be cancelled, so claiming one doesn't stop the attack.
+- To spend a charge with the cooldown, set `after_use: some(try item.build(ctx))` on the `Ability` rule you pass to `claim` on `player_use_item`. This proposes an edit. Leave the slot alone until the event ends. Use `after_use: some([])` to empty the hand. Omit it to keep the item.
 - A click on a block can also send a use. `AbilityGate`, kept per player, lets one ability run once a tick at most.
 - Match on the item's ID or a private component, never on its name or lore, which a player can copy.
 
@@ -268,6 +269,68 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 It requests `commands`, `events`, `persistence`, `virtual` and `world_write`. [Events](events.md#blocks-items-and-inventories) has more on the phases, and on how `"inventory_click"` can stop a click first. A second click sent before the client saw the first one's result isn't passed on: the server resends the screen instead. On a reserved take-only menu, a burst of shift-clicks received in one tick can still reach distinct, untouched slots. Each click needs its own approval.
 
 To let players keep items in such a screen, call `inventory_set_virtual_interactive` after `inventory_track_virtual`. For the first two rows of a chest, `put` and `take` are both `(1u64 << 18) - 1`, and every other slot stays a button. Items move there as in a chest, and `"virtual_menu"` comes after each click with the slots as it left them. The items in those slots are the plugin's, so save them at each click. Closing the screen gives players back only what's on the cursor, and `closed` has the slots once more.
+
+## Spending items and giving rewards
+
+With `world_write`, the sender's region command can change inventory slots and give rewards together. For a reward alone, call `reward` without `replace`. In `player_use_item`, only the first handler to set `handled` to true may stage a transaction. It must change the used slot. With `handled` alone the player keeps the item.
+
+This example needs `events` and `world_write`. Sneak and use an amethyst shard to trade one for an apple. A full inventory is an ordinary refusal. Returning `denied` from the handler would count as a plugin fault, so cancel the use and tell the player instead. Cancellation also stops the cooldown.
+
+```calx
+import calcite.{AbiError, RegionCtx, STATUS_DENIED}
+import calcite.attrs.{on, plugin}
+import calcite.item_abilities.{Ability, ability_input}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{edit_item, new_item}
+import calcite.kit.{Event, Text, tell}
+
+@plugin(id: "barter", api: "1.58")
+pub struct Barter {
+    trade: Trade
+}
+
+@on("player_use_item")
+pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = Ability { item: "minecraft:amethyst_shard", sneaking: some(true), cooldown_ticks: 20 }
+    var click = (try ability_input(ctx, e)) else return
+    if not click.matches(rule) { return }
+    var stack = try edit_item(ctx, click.stack.copy())
+    let left = stack.amount() - 1
+    var after = List<u8>()
+    if left > 0 {
+        stack.set_amount(left)
+        after = try stack.build(ctx)
+    }
+    let apple = try new_item("minecraft:apple")
+    var plan = ItemTransaction.new()
+    try plan.replace(click.slot, click.stack.copy(), after)
+    try plan.reward(try apple.build(ctx))
+    let ok(request) = plan.build() else {
+        try tell(ctx, click.player, Text.plain("This stack is too large to trade."))
+        return
+    }
+    let ok(last) = ctx.player_item_sequence(click.player) else {
+        try tell(ctx, click.player, Text.plain("Your trade record is unavailable."))
+        return
+    }
+    if last == 0x7fffffffffffffff { return }
+    if not (try click.claim(ctx, rule)) { return }
+    if let err(problem) = ctx.player_item_transaction(click.player, last + 1, request) {
+        try Event.cancel(ctx, true)
+        if problem.code == STATUS_DENIED {
+            try tell(ctx, click.player, Text.plain("Make room in your inventory for an apple."))
+        } else {
+            try tell(ctx, click.player, Text.plain("Trade unavailable."))
+        }
+    }
+}
+```
+
+`replace` compares the full stack, including count and private components. Empty bytes mean an empty slot. Use each slot once. The 262144-byte request limit counts both `before` and `after`, so one large stack can exceed it. Rewards go to slots 0 to 35 after replacements, even in creative.
+
+Success only stages the plan. A command failure, cancellation or any other write to this player's inventory can still discard it without notice. A teleport alone does not. On a successful use, the cooldown applies to the original item.
+
+Start at `player_item_sequence(player)` plus one. Keep one request outstanding per plugin and player. Check the number in a later call and retry the same request with the same number. The server saves the receipt with the inventory. A crash before saving or a backup restore can roll both back. Vanilla drops the receipts when saving. Plugin data, commands and external payments are separate.
 
 ## Giving a whole kit
 

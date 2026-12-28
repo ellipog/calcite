@@ -1042,6 +1042,15 @@ The volume slider a client plays a sound under.
 | `voice` | 9 | Voice and speech. |
 | `ui` | 10 | The interface. |
 
+### ProjectilePhase
+
+What the player is about to do with the item.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `load` | 0 | Load a crossbow. |
+| `launch` | 1 | Fire a volley or launch a single projectile. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.

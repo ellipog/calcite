@@ -7,7 +7,7 @@ description: So funktioniert die Plugin-API von Calcite. Hier findest du die Auf
 
 Von tools/gen_plugin_abi.calx aus plugins/api/v1/calcite_v1.toml generiert. Nicht bearbeiten.
 
-Version 1.47, basierend auf [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Den Entwurf findest du in [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Version 1.62, basierend auf [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Den Entwurf findest du in [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Die stabile, flache ABI zwischen Calcite und seinen Plugins. Native Plugins greifen über die an `calcite_v1_bind` übergebene Host-Tabelle darauf zu. WASM-Plugins importieren dieselben Funktionen aus dem Modul `calcite_v1`. Als Argumente dienen ausschließlich einfache C- und WASM-Werte: Ganzzahlen, Gleitkommazahlen, 64-Bit-Handles, ein Kontexttoken sowie Paare aus Zeiger und Länge für den eigenen Speicher des Plugins.
 
@@ -49,7 +49,7 @@ Die stabile, flache ABI zwischen Calcite und seinen Plugins. Native Plugins grei
 | [Aufgaben](task.md) | Verzögerte und wiederkehrende Aufgaben, die ihrem Besitzer über Regionsgrenzen hinweg folgen. |
 | [Nachrichten](message.md) | Nachrichten zwischen den Instanzen eines Plugins und an andere Plugins. Die Zustellung erfolgt an der Barriere in fester Reihenfolge (D16, D50). |
 | [Dienste](service.md) | Typisierte Dienste, die ein Plugin exportiert und andere aufrufen, unabhängig davon, ob sie nativ oder als WASM laufen. |
-| [Eigene Registrys](registry.md) | Eigene Registry-Einträge werden beim Laden des Plugins vor dem Laden der Welt ausschließlich angehängt. |
+| [Eigene Registrys](registry.md) | Plugins registrieren ihre Einträge beim Laden. Neue IDs stehen am Ende der synchronisierten Register. Die Regeln für das Neuladen findest du unter `registry_register` und `recipe_register`. |
 | [Provider-Funktionen](provider.md) | Spielsysteme erweitern oder ersetzen und den nächsten Provider oder die Vanilla-Implementierung aufrufen. |
 | [Weltgenerierung](worldgen.md) | Abschnitte, Höhenkarten, Entitäten und Blockentitäten einer Chunk-Generierungsphase im Kontext der Weltgenerierung. |
 | [Virtuelle Objekte](virtual.md) | Rein paketbasierte Objekte für ausgewählte Spieler. |
@@ -203,7 +203,7 @@ Importiert eine `plugin.wasm` eine dieser `calcite_v1`-Funktionen, muss sie die 
 | --- | --- |
 | `events` | `event_subscribe`, `event_lookup`, `event_subscribe_filtered`, `event_set_required` |
 | `commands` | `command_register` |
-| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `player_move_by`, `crafting_transfer`, `world_guards_read` |
+| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `player_move_by`, `crafting_transfer`, `world_guards_read`, `player_merchant_preview`, `player_item_sequence`, `player_item_transaction`, `player_set_enchantment_seed` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |

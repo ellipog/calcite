@@ -193,7 +193,9 @@ Fra RCON krever både `update` og `upgrade` at `restart-into-from-rcon=true` er 
 
 Plugins kan vise virtuelle HUD-elementer til utvalgte spillere uten å endre poengtavlen i verdenen.
 
-Med standardinnstillingen `plugin-reload-registry-policy=refuse` må du bruke `/restart` for å endre synkroniserte registre. Velger du `reconfigure`, kan du legge til oppføringer uten å koble fra spillere. Eksisterende ID-er, intervaller for blokktilstander og håndtak beholdes. Du må fortsatt bruke `/restart` for å fjerne eller erstatte oppføringer eller endre nettverkshooker. Du kan ikke laste inn plugins på nytt under opptak eller avspilling.
+Med standardinnstillingen `plugin-reload-registry-policy=refuse` krever endringer i synkroniserte registre `/restart`. Velg `reconfigure` for å tillate nye oppføringer og [kompatible endringer i items](../plugins/registries.md#items-on-vanilla-clients) uten å koble fra spillere. Eksisterende ID-er, intervaller for blokktilstander og håndtak forblir uendret. Fjerning eller erstatning av andre oppføringer enn pluginens egne oppskrifter, inkompatible endringer og endringer av nettverkskroker krever fortsatt `/restart`. Serveren avviser bytter under opptak og avspilling.
+
+Med `reconfigure` kan en plugin legge til, endre eller fjerne egne [oppskrifter](../plugins/registries.md#recipes) ved `/plugin reload`. Hvis bare oppskriftene endres, kan spillerne fortsette uten at klienten konfigureres på nytt.
 
 Hvis pluginen tilbyr tjenester, sjekker serveren ved [ny innlasting mens serveren kjører](../plugins/reloading.md#services) også om den nye versjonen kan beholde håndtakene som andre plugins bruker.
 

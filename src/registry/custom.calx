@@ -1,0 +1,214 @@
+/// Enchantments defined outside the data packs, as plugins define theirs, read with the codec a
+/// pack's are. Clients are sent the parts they can read from their registries. What's
+/// wrong with one is said by the field it's in, for whoever wrote it.
+module registry.custom
+
+import nbt.tag.{Tag}
+import registry.codec.{Codecs, PluginHolders, Refs}
+import registry.components.{resource_codecs}
+import registry.enchantments.{enchantment}
+import registry.registries.{Registries}
+
+// What every definition must have, in the order it's told of.
+const REQUIRED: [str; 8] = ["description", "supported_items", "weight", "max_level", "min_cost", "max_cost", "anvil_cost", "slots"]
+
+/// An enchantment as its registry keeps it, both in NBT as `writeAnyTag` writes it.
+pub struct ReadEnchantment {
+    /// As clients are sent it.
+    pub contents: List<u8>
+    /// As the server reads it, empty where that's the same.
+    pub full: List<u8>
+}
+
+/// Reads enchantments' definitions against a server's registries.
+pub struct EnchantmentReader {
+    codecs: Codecs
+    codec: usize
+    registries: Registries
+}
+
+impl EnchantmentReader {
+    /// A reader for definitions given before the packs are loaded, against the registries there
+    /// are so far. A tag, pack entry or plugin entry may be declared later.
+    pub fn early(registries: Registries) -> EnchantmentReader {
+        var reader = EnchantmentReader.of(registries)
+        reader.codecs.frozen = false
+        reader.codecs.every_tag = true
+        reader.codecs.plugin_holders = PluginHolders.Pending
+        return reader
+    }
+
+    /// A reader against `registries` in full, which must have all a definition names.
+    pub fn of(registries: Registries) -> EnchantmentReader {
+        var codecs = resource_codecs(registries, none)
+        codecs.nbt = true
+        codecs.frozen = true
+        let codec = enchantment(mut codecs)
+        return EnchantmentReader { codecs: codecs, codec: codec, registries: registries.copy() }
+    }
+
+    /// `definition` read, or what's wrong with it.
+    pub fn read(self, definition: Tag) -> ReadEnchantment ! String {
+        let Tag.Compound(fields) = definition else fail String("it must be a compound")
+        var needs_order = false
+        let contents = match self.encoded(definition, true, mut needs_order) {
+            ok(bytes) => bytes,
+            err(e) => fail self.explained(fields, e),
+        }
+        var full = List<u8>()
+        if needs_order {
+            full = try self.encoded(definition, false, mut needs_order)
+        }
+        return ReadEnchantment { contents: contents, full: full }
+    }
+
+    /// An enchantment's dependencies can go away when packs change. Older plugins could
+    /// also declare an empty compound. In both cases keep the original declaration for
+    /// the next reload and use what the finished registries can read today.
+    pub fn installed(mut self, name: String, definition: Tag, custom_builtins: bool) -> (ReadEnchantment, String?) ! String {
+        let (server, warning) = try self.available(name, definition)
+        var read = server
+        if custom_builtins {
+            // A server-only effect can't be sent by name to a vanilla client. Keep the full
+            // server copy, and omit only the parts the client's registries can't read.
+            self.codecs.plugin_holders = PluginHolders.Vanilla
+            let (wire, _) = try self.available(name, definition)
+            self.codecs.plugin_holders = PluginHolders.Bound
+            if wire.contents != read.contents {
+                if read.full.is_empty() { read.full = read.contents.copy() }
+                read.contents = wire.contents.copy()
+            }
+        }
+        return (read, warning)
+    }
+
+    fn available(self, name: String, definition: Tag) -> (ReadEnchantment, String?) ! String {
+        let message = match self.read(definition) {
+            ok(read) => return (read, none),
+            err(e) => e,
+        }
+        var kept = defaults(name)
+        if let Tag.Compound(fields) = definition {
+            for key in ["description", "supported_items", "primary_items", "weight", "max_level", "min_cost", "max_cost", "anvil_cost", "slots", "exclusive_set"] {
+                if not fields.contains(key) { continue }
+                if self.wrong(key, fields[key]) == none {
+                    kept.insert(String(key), fields[key].copy())
+                } else if key == "slots" or key == "exclusive_set" or key.ends_with("_items") {
+                    var valid = List<Tag>()
+                    if let Tag.List(entries) = fields[key] {
+                        for one in entries {
+                            if self.wrong(key, Tag.List([one.copy()])) == none { valid.push(one.copy()) }
+                        }
+                    }
+                    kept.insert(String(key), Tag.List(valid))
+                }
+            }
+            if fields.contains("effects") {
+                if let Tag.Compound(effects) = fields["effects"] {
+                    var remaining = JavaHashMap<String, Tag>()
+                    for (key, value) in effects {
+                        if self.wrong_effect(key, value) == none {
+                            remaining.insert(key.copy(), value.copy())
+                        } else if let Tag.List(list) = value {
+                            // Keep a good effect next to a missing one. Never strip just a
+                            // condition, which would let its effect run unconditionally.
+                            var valid = List<Tag>()
+                            for one in list {
+                                if self.wrong_effect(key, Tag.List([one.copy()])) == none { valid.push(one.copy()) }
+                            }
+                            if not valid.is_empty() { remaining.insert(key.copy(), Tag.List(valid)) }
+                        }
+                    }
+                    kept.insert("effects", Tag.Compound(remaining))
+                }
+            }
+        }
+        let read = match self.read(Tag.Compound(kept)) {
+            ok(good) => good,
+            err(_) => try self.read(Tag.Compound(defaults(name))),
+        }
+        return (read, some(message))
+    }
+
+    fn encoded(self, definition: Tag, syncing: bool, needs_order: mut bool) -> List<u8> ! String {
+        var refs = Refs.new()
+        refs.syncing = syncing
+        let value = try self.decoded(definition, mut refs)
+        needs_order = refs.needs_order
+        var out = List<u8>()
+        try value.write_any(mut out)
+        return out
+    }
+
+    fn decoded(self, definition: Tag, refs: mut Refs) -> Tag ! String {
+        var got = self.codecs.read(self.codec, definition.to_typed_json(), self.registries, mut refs)
+        if let t = got.thrown.take() { fail t }
+        if let e = got.error.take() { fail e }
+        return got.value.take() ?? Tag.End
+    }
+
+    // Vanilla's codecs say what's wrong with a value and not whose it is, so each field is read
+    // again by itself among good ones, and each effect too. `whole` where none is wrong alone.
+    fn explained(self, fields: JavaHashMap<String, Tag>, whole: String) -> String {
+        var missing = List<str>()
+        for key in REQUIRED {
+            if not fields.contains(key) { missing.push(key) }
+        }
+        if not missing.is_empty() { return "it has no {missing.join(", ")}" }
+        for key in ["description", "supported_items", "primary_items", "weight", "max_level", "min_cost", "max_cost", "anvil_cost", "slots", "exclusive_set"] {
+            if not fields.contains(key) { continue }
+            let e = self.wrong(key, fields[key]) else continue
+            // A set is a tag, a list or one entry, and says all three. The last is what was meant,
+            // as a tag that isn't there says so alone.
+            if key.ends_with("_items") or key == "exclusive_set" {
+                if let at = e.find_last("Second: ") { return "its {key}: {e[at + "Second: ".len()..]}" }
+            }
+            return "its {key}: {e}"
+        }
+        if not fields.contains("effects") { return whole.copy() }
+        let Tag.Compound(effects) = fields["effects"] else return "its effects must be a compound"
+        for (component, value) in effects {
+            let e = self.wrong_effect(component, value) else continue
+            if let Tag.List(each) = value {
+                for i in 0..each.len() {
+                    if let one = self.wrong_effect(component, Tag.List([each[i].copy()])) { return "its effect {component}, number {i + 1}: {one}" }
+                }
+            }
+            return "its effect {component}: {e}"
+        }
+        return whole.copy()
+    }
+
+    fn wrong_effect(self, component: String, value: Tag) -> String? {
+        var alone = JavaHashMap<String, Tag>()
+        alone.insert(component.copy(), value.copy())
+        return self.wrong("effects", Tag.Compound(alone))
+    }
+
+    // What's wrong with `value` as the field `key` of a definition that's good otherwise.
+    fn wrong(self, key: str, value: Tag) -> String? {
+        var fields = defaults(String())
+        fields.insert(String(key), value.copy())
+        var refs = Refs.new()
+        return match self.decoded(Tag.Compound(fields), mut refs) {
+            ok(_) => none,
+            err(e) => some(e),
+        }
+    }
+}
+
+fn defaults(name: String) -> JavaHashMap<String, Tag> {
+    var cost = JavaHashMap<String, Tag>()
+    cost.insert("base", Tag.Int(0))
+    cost.insert("per_level_above_first", Tag.Int(0))
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("description", Tag.Str(name.copy()))
+    fields.insert("supported_items", Tag.List([]))
+    fields.insert("weight", Tag.Int(1))
+    fields.insert("max_level", Tag.Int(1))
+    fields.insert("min_cost", Tag.Compound(cost.copy()))
+    fields.insert("max_cost", Tag.Compound(cost))
+    fields.insert("anvil_cost", Tag.Int(0))
+    fields.insert("slots", Tag.List([]))
+    return fields
+}

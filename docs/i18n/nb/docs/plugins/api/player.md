@@ -1271,3 +1271,59 @@ int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 | `player` | [`handle:player`](README.md#handles) | Pålogget spiller. |
 
 Resultat: `bytes`. Suffikset som en NBT-tekstkomponent, eller en tom tekstkomponent hvis det ikke finnes noe suffiks.
+
+## player_merchant_preview
+
+Reserverer framtidige tilbud og sender en forhåndsvisning hvis menyen til samme landsbyboer fortsatt er åpen og klienten har meldt inn kanalen. Nyttelasten er 0 hvis listen er tom, ellers 1 etterfulgt av tilbudene i vanilla-format. Tilbudene lagres og blir tilgjengelige ved nivåopprykk. Uten `protocol` i `plugin.toml` får du `unsupported`. Tilbudene trekkes der landsbyboeren står ved forhåndsvisningen. Prisene tar ikke hensyn til omdømme eller Landsbyens helt. Ved nullstilling kan utforskerkart fra grunnspillet trekkes på nytt frem til nivået låses opp. Da søker serveren i bakgrunnen fra landsbyboerens nåværende posisjon. Karttilbudene vises når kartene er klare. Hvis serveren ikke finner et mål, prøver den et annet ubrukt tilbud fra samme sett. Bare grunnspillets kartmodifikator med påfølgende forkastingsfilter utsettes. Andre datapakker kan fortsatt søke i samme tikk. Grupper med kart som allerede er laget, beholdes. For store nyttelaster utelates uten feilmelding. Be om ny forhåndsvisning etter nullstilling og nivåopprykk. `not_found` uten åpen meny eller registrert kanal. `bad_argument` for en omreisende handelsmann. `denied` hvis pluginen ikke kan bruke kanalen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 444 | 1.54 | region, server, live | `world_write` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren med den åpne handelsmenyen. |
+| `channel` | `str` | Spillkanalen registrert av pluginen. |
+
+Returnerer 0 når kallet lykkes.
+
+## player_enchantment_seed
+
+Leser frøet et trolldomsbord lager tilbudene til en spiller fra. Det endres hver gang spilleren fortryller. Ventende endringer er utelatt.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 447 | 1.61 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+
+Resultat: `i32`. Seedet.
+
+## player_set_enchantment_seed
+
+Setter frøet et trolldomsbord lager tilbudene til en spiller fra, når kallet lykkes. Et bord spilleren har åpent, lager tilbudene på nytt i neste tick. Samme gjenstand, frø og bokhyller gir alltid de samme tilbudene. Frøet spilleren allerede hadde, endrer ingenting.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 448 | 1.61 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `seed` | `i32` | Frøet. En spiller som er lagret med 0, får et tilfeldig neste gang vedkommende blir med. |
+
+Returnerer 0 når kallet lykkes.

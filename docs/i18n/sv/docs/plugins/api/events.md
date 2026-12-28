@@ -302,10 +302,10 @@ En spelare klickade i en öppen behållare eller sitt inventarium, även i en vi
 | `button` | `i32` | nej | Musknappen eller snabbfältstangenten. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nej | Vad klicket gör. |
 | `carried` | `item` | nej | Stacken på markören, utelämnad om den är tom. Valfritt. |
-| `reserved_view` | `i64` | nej | Vynumret för den reserverade menyn där spelaren bara kan ta ut föremål. Från och med 1.44. Valfritt. |
-| `reserved_by` | `str` | nej | Insticksprogrammet som äger den reserverade vyn. Från och med 1.44. Valfritt. |
-| `loot_prepare` | `bool` | nej | Är `true` vid det andra anropet, som bara ägaren får när de övriga kontrollerna har godkänt klicket. Från och med 1.44. Valfritt. |
-| `loot_approve` | `bool` | ja | Bara ägaren kan godkänna klicket. Ägaren måste ange `true` i båda anropen och kan återkalla godkännandet med `false`. Från och med 1.44. Valfritt. |
+| `reserved_view` | `i64` | nej | Vynumret för den reserverade menyn där spelaren bara kan ta ut föremål. Från och med 1.62. Valfritt. |
+| `reserved_by` | `str` | nej | Insticksprogrammet som äger den reserverade vyn. Från och med 1.62. Valfritt. |
+| `loot_prepare` | `bool` | nej | Är `true` vid det andra anropet, som bara ägaren får när de övriga kontrollerna har godkänt klicket. Från och med 1.62. Valfritt. |
+| `loot_approve` | `bool` | ja | Bara ägaren kan godkänna klicket. Ägaren måste ange `true` i båda anropen och kan återkalla godkännandet med `false`. Från och med 1.62. Valfritt. |
 
 ## container_open
 
@@ -320,9 +320,9 @@ En spelare håller på att öppna en behållare.
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `pos` | `block_pos` | nej | Behållarens block, utelämnat för en behållare utan block, som en entitets. Valfritt. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nej | Behållarens inventarium. |
-| `reserved_by` | `str` | nej | Insticksprogrammet som reserverade den här oöppnade behållaren. Från och med 1.44. Valfritt. |
-| `loot_action` | [`enum:LootAction`](types.md#lootaction) | ja | Bara ägaren kan begära nytt byte eller återuppta en sparad vy. Med `none` drar ägaren tillbaka sin begäran. Från och med 1.44. Valfritt. |
-| `loot_result` | [`enum:LootAction`](types.md#lootaction) | nej | Bara ägaren får resultatet. Vid `resume` är inventariet tomt och vid `roll` innehåller det det nya bytet. Från och med 1.44. Valfritt. |
+| `reserved_by` | `str` | nej | Insticksprogrammet som reserverade den här oöppnade behållaren. Från och med 1.62. Valfritt. |
+| `loot_action` | [`enum:LootAction`](types.md#lootaction) | ja | Bara ägaren kan begära nytt byte eller återuppta en sparad vy. Med `none` drar ägaren tillbaka sin begäran. Från och med 1.62. Valfritt. |
+| `loot_result` | [`enum:LootAction`](types.md#lootaction) | nej | Bara ägaren får resultatet. Vid `resume` är inventariet tomt och vid `roll` innehåller det det nya bytet. Från och med 1.62. Valfritt. |
 
 ## container_close
 
@@ -1042,8 +1042,9 @@ Innan en spelare använder en hållen stack utan en riktad block- eller entitets
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som användes. |
 | `item` | `item` | nej | Den hållna stacken. |
 | `sneaking` | `bool` | nej | Om servern ser spelaren som smygande. |
-| `handled` | `bool` | ja | Sätt true för att ersätta normal användning. Servern behåller föremålet och tillämpar bara den begärda nedkylningen. |
+| `handled` | `bool` | ja | Sätt true för att ersätta normal användning. En begärd nedkylning gäller det ursprungliga föremålet. Föremålet blir kvar i handen om varken `after_use` eller en transaktion ändrar det. |
 | `cooldown_ticks` | `i32` | ja | 1 till 72000 startar en nedkylning på så många tickar för stackens vanliga grupp, oavsett om användningen ersätts. Den startar när användningen startar och ersätter föremålets egen nedkylning. 0 startar ingen, och en normal användning behåller föremålets egen. |
+| `after_use` | `item` | ja | Föreslagen stapel. Kräver `world_write`. En tom sammansatt NBT-tagg tömmer handen. En tom byteföljd drar tillbaka förslaget. Ogiltiga staplar, staplar som inte kan sparas, ökat antal och ändringar av föremålets ID eller gällande `use_cooldown` ger `bad_argument`. Efter en transaktion i samma användning blir svaret `conflict`. Förslaget slopas om `handled` är false när hanteraren återvänder. `Observe` ser förslaget innan det tillämpas. Om användningen avbryts eller innehållet i handen ändras slopas både ändringen och nedkylningen. Valfritt. |
 
 ## player_crafted
 
@@ -1318,3 +1319,201 @@ En spelare vänsterklickade på ett block: spelaren börjar gräva i det, eller 
 | `face` | [`enum:Face`](types.md#face) | nej | Sidan som klickades. |
 | `state` | `u32` | nej | Dess blocktillstånds-id vid körning. |
 | `item` | `item` | nej | Föremålet i huvudhanden, utelämnat om den är tom. Valfritt. |
+
+## projectile_prepare
+
+Utlöses en gång innan en spelare laddar ett armborst, skjuter en salva, kastar ett föremål, kastar ut fiskelinan, skickar i väg ett enderöga eller använder en raket. Avbryt för att behålla ammunition, laddning och hållbarhet. Laddning och avfyrning är separata handlingar. Att veva in linan och använda Riptide utlöser inte händelsen. Om frågan hoppas över nekas också användningen. Ett enderöga frågar innan sökningen efter ett fäste börjar.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 86 | 1.59 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som använder föremålet. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som används. |
+| `item` | `item` | nej | Hela stapeln i handen före användning, inklusive alla laddade projektiler. |
+| `ammo` | `item` | nej | Den valda ammunitionsstapeln före uttag eller den första laddade projektilen när ett armborst avfyras. Utelämnas utan separat ammunition. Valfritt. |
+| `phase` | [`enum:ProjectilePhase`](types.md#projectilephase) | nej | Om spelaren laddar eller skjuter. |
+| `power` | `f32` | nej | Bågens skottstyrka från 0,1 till 1. Saknas för andra föremål. Valfritt. |
+
+## projectile_fired
+
+Utlöses en gång per spelarprojektil som världen godkänner, även kastade treuddar, raketer som avfyras för hand och enderögon. Uteblir om avfyrningen avbryts eller projektilen nekas inträde i världen. Körs före de förtrollningar som verkar när projektilen skapas. Meddelandet kan utebli om spelarens budget tar slut eller händelsen är för stor. Räkna inte ammunition med hjälp av meddelandena.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 87 | 1.59 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som använder föremålet. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som används. |
+| `item` | `item` | nej | Hela stapeln i handen före användning, inklusive alla laddade projektiler. |
+| `ammo` | `item` | nej | Exakt den pil eller raket som vapnet avfyrade. Utelämnas utan separat ammunition. Valfritt. |
+| `projectile` | [`handle:entity`](README.md#handles) | nej | Den godkända projektilen. Känn igen den på det här handtaget i `projectile_hit`. |
+| `shot` | `i64` | nej | Ett positivt skottnummer för spelarens aktuella anslutning. Alla projektiler i en salva har samma nummer. |
+| `index` | `i32` | nej | Platsen i salvan räknat från 0, alltid 0 för ett enskilt skott. Avbrutna, nekade eller överhoppade projektiler lämnar luckor. |
+
+## item_damage
+
+Ett föremål som en spelare använder eller bär är på väg att förlora hållbarhet. Avbryt för att skona föremålet. Handlingen fortsätter.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 88 | 1.60 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `item` | `item` | nej | Stapeln före ändringen. |
+| `slot` | `i32` | nej | Ursprunglig inventarieplats eller -1 för ett föremål på markören eller utanför inventariet. |
+| `amount` | `i32` | ja | Förlust av hållbarhet efter förtrollningar. Ange noll för att undvika förlusten. |
+| `asked` | `i32` | nej | Kostnad i hållbarhet före förtrollningar. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten som använder eller bär föremålet. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där entiteten finns. |
+| `equipment` | `str` | nej | Utrustningsplatsen, till exempel mainhand eller chest. |
+| `left` | `i32` | nej | Återstående hållbarhet före ändringen. |
+| `max` | `i32` | nej | Maximal hållbarhet. |
+| `can_break` | `bool` | nej | Om denna användning kan förstöra föremålet. |
+
+## mob_item_damage
+
+En varelses utrustning är på väg att förlora hållbarhet. Avbryt för att skona föremålet.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 89 | 1.60 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten som använder eller bär föremålet. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där entiteten finns. |
+| `equipment` | `str` | nej | Utrustningsplatsen, till exempel mainhand eller chest. |
+| `item` | `item` | nej | Stapeln före ändringen. |
+| `amount` | `i32` | ja | Förlust av hållbarhet efter förtrollningar. Ange noll för att undvika förlusten. |
+| `asked` | `i32` | nej | Kostnad i hållbarhet före förtrollningar. |
+| `left` | `i32` | nej | Återstående hållbarhet före ändringen. |
+| `max` | `i32` | nej | Maximal hållbarhet. |
+
+## item_mend
+
+Erfarenhet ska reparera ett föremål. Avbryt för att lämna föremålet som det är och ge spelaren den återstående erfarenheten.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 90 | 1.60 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `item` | `item` | nej | Stapeln före ändringen. |
+| `slot` | `i32` | nej | Ursprunglig inventarieplats eller -1 för ett föremål på markören eller utanför inventariet. |
+| `orb` | [`handle:entity`](README.md#handles) | nej | Erfarenhetsklotet. Utelämnas för erfarenhet från gruvdrift. Valfritt. |
+| `points` | `i32` | nej | Erfarenhet som fortfarande är tillgänglig. |
+| `amount` | `i32` | ja | Hållbarhet som ska återställas. Kan överstiga worth upp till skadan på målet. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där entiteten finns. |
+| `equipment` | `str` | nej | Utrustningsplatsen, till exempel mainhand eller chest. |
+| `target` | `i32` | ja | Platsen med föremålet som ska repareras. Ange ett inventarieindex från 0 till 40. |
+| `worth` | `i32` | nej | Hållbarhet som den tillgängliga erfarenheten skulle kunna återställa. |
+| `left` | `i32` | ja | Erfarenhet att behålla, från noll till points. Den vanliga kostnaden avrundas nedåt och kan bli noll. Valfritt. |
+
+## anvil_prepare
+
+Ett städ räknar ut vad dess staplar ger efter att någon av dem eller namnet har ändrats. Den utlöses inte när den första platsen är tom. Det hanterarna lämnar efter sig är det menyn visar, det spelaren får genom att ta resultatet och vad det kostar. Avbryts den finns inget att ta. Att ta resultatet tömmer den första platsen, använder `materials` av den andra och `cost` nivåer, och kan skada städet. En spelare i kreativt läge betalar inget och har ingen `limit`. Om staplarna inte ryms i händelsen loggar servern en varning och använder resultatet från vanilla.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 91 | 1.61 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Städet. Utelämnas om menyn öppnades utan ett block. Valfritt. |
+| `first` | `item` | nej | Stapeln på den första platsen. |
+| `second` | `item` | nej | Stapeln på den andra platsen. Utelämnas om den är tom. Valfritt. |
+| `name` | `str` | nej | Namnet som skrivits, högst 50 tecken, tomt om det inte finns något. Klienten skickar ett för varje tangenttryckning. |
+| `result` | `item` | ja | Det som blir till. Utelämnas om det inte blir något. Det finns med även när det är för dyrt för att erbjudas. Sätt det för att göra något som vanilla inte gör. Valfritt. |
+| `cost` | `i32` | ja | Nivåerna det kostar, 0 till 32767. 0 gör det gratis. |
+| `materials` | `i32` | ja | Hur många av den andra stapeln som används, högst så många som finns. |
+| `limit` | `i32` | ja | Kostnaden där det blir för dyrt, 40 i vanilla och minst 1. Att bara byta namn är aldrig för dyrt. Klienten visar ”För dyrt!” från 40 oavsett vad det här är, men resultatet går att ta. |
+| `uncapped` | `item` | nej | Det som skulle bli till utan att någon förtrollning hålls till sin högsta nivå. Utelämnas om det inte är någon skillnad. Valfritt. |
+| `uncapped_cost` | `i32` | nej | Vad `uncapped` skulle kosta. Det kan vara mer än 32767. En hanterare kan sätta `cost` till högst 32767. Valfritt. |
+
+## grindstone_prepare
+
+En slipsten räknar ut vad dess staplar ger efter att någon av dem har ändrats. Den utlöses inte när båda platserna är tomma. Det hanterarna lämnar efter sig är det menyn visar och det spelaren får genom att ta resultatet. Avbryts den finns inget att ta. Att ta resultatet tömmer båda platserna. Båda platserna tar som i vanilla bara emot föremål som kan slitas eller har förtrollningar. Om staplarna inte ryms i händelsen loggar servern en varning och använder resultatet från vanilla.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 92 | 1.61 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Slipstenen. Utelämnas om menyn öppnades utan ett block. Valfritt. |
+| `first` | `item` | nej | Stapeln på den övre platsen. Utelämnas om den är tom. Valfritt. |
+| `second` | `item` | nej | Stapeln på den nedre platsen. Utelämnas om den är tom. Valfritt. |
+| `result` | `item` | ja | Det som blir till. Utelämnas om det inte blir något. Sätt det för att göra något som vanilla inte gör. Valfritt. |
+| `xp_min` | `i32` | ja | Den minsta erfarenheten den släpper, 0 till 1000000. |
+| `xp_max` | `i32` | ja | Den största erfarenheten den släpper, 0 till 1000000. Mängden dras mellan de två när resultatet tas. Under `xp_min` räknas den som `xp_min`. |
+
+## enchanting_prepare
+
+Ett förtrollningsbord räknar ut sina tre erbjudanden efter att dess föremål eller lapis lazuli har ändrats. Den utlöses för alla föremål, men inte utan något. Det hanterarna lämnar efter sig är det menyn visar och det varje knapp ger. Avbryts den finns inga erbjudanden. Fröet förblir detsamma.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 93 | 1.61 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Bordet. Utelämnas om menyn öppnades utan ett block. Valfritt. |
+| `item` | `item` | nej | Föremålet. |
+| `enchantable` | `bool` | nej | Om vanilla förtrollar föremålet vid ett bord. Vanilla gör inga erbjudanden för annat, men det kan en hanterare. |
+| `shelves` | `i32` | nej | Bokhyllor som når bordet, 0 till 32. Vanilla räknar högst 15. |
+| `lapis` | `i32` | nej | Lapis lazuli i bordet. |
+| `seed` | `i32` | nej | Fröet som erbjudandena görs av. |
+| `offers` | `list:nbt` | ja | De tre erbjudandena uppifrån och ned, vart och ett ett compound med `required_level`, nivån det kräver från 0 till 32767, där 0 är inget erbjudande, `enchantments`, allt det ger, som nivåer från 1 till 255 efter ID, och `clue` och `clue_level`, den förtrollning spelaren får se. Saknas `clue` väljer servern en av dem erbjudandet ger, och är den tom visas ingen. Det första tar 1 nivå och 1 lapis lazuli, det andra 2 och det tredje 3. Ändras det ett erbjudande ger flyttas ledtråden till något det fortfarande ger, om inte ledtråden ändras samtidigt. |
+
+## enchanting_apply
+
+En spelare är på väg att förtrolla ett föremål vid ett förtrollningsbord. Spelaren har nivån och den lapis lazuli som erbjudandet kräver, utom i kreativt läge. Avbryts den tas ingenting, och erbjudandena och fröet är som förut. Den utlöses inte för ett erbjudande som inte ger något.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 94 | 1.61 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Bordet. Utelämnas om menyn öppnades utan ett block. Valfritt. |
+| `button` | `i32` | nej | Erbjudandet, 0 till 2 uppifrån och ned. |
+| `item` | `item` | ja | Föremålet innan det förtrollas. Sätt det för att förtrolla ett annat i stället. En bok blir en förtrollad bok efteråt. |
+| `enchantments` | `nbt` | ja | Det som det är på väg att få, som nivåer från 1 till 255 efter ID. En förtrollning som föremålet har på en högre nivå behåller den nivån. Ett tomt compound lägger inte till någon, men resten händer ändå. |
+| `clue` | `str` | nej | Förtrollningen spelaren fick se. Utelämnas om det inte var någon. Valfritt. |
+| `clue_level` | `i32` | nej | Nivån på `clue`. Valfritt. |
+| `required_level` | `i32` | nej | Nivån erbjudandet kräver. |
+| `levels` | `i32` | ja | Nivåer det tar, 1 till 3 i vanilla och minst 0. En spelare i kreativt läge betalar dem också. Har någon annan färre händer ingenting. |
+| `lapis` | `i32` | ja | Lapis lazuli det tar, 1 till 3 i vanilla och minst 0. En spelare i kreativt läge betalar ingen. Finns det färre i bordet händer ingenting. |
+
+## smithing_prepare
+
+Smidesbordet har ett resultat för de aktuella ingredienserna. Hanterare kan ändra resultatet och hur många smidesmallar och tillsatser som används. Det går alltid åt ett grundföremål. Vid avbrott finns inget att hämta. Varje nytt resultat kräver ett nytt beslut även med staplade föremål. Om staplarna inte ryms i händelsen loggar servern en varning och använder resultatet från vanilla.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 95 | 1.61 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Smidesbordet, utelämnat om det öppnades utan ett block. Valfritt. |
+| `recipe` | `str` | nej | ID för det matchande receptet, om det finns något. Händelsen utlöses för närvarande bara när ett recept matchar. Valfritt. |
+| `template` | `item` | nej | Stapeln med smidesmallar, utelämnad om tom. Valfritt. |
+| `base` | `item` | nej | Stapeln med grundföremål. |
+| `addition` | `item` | nej | Stapeln med tillsatser, utelämnad om tom. Valfritt. |
+| `result` | `item` | ja | Resultatet som spelaren får, utelämnat när inget finns att ta. Ange en tom byteföljd för att ta bort resultatet. Valfritt. |
+| `template_cost` | `i32` | ja | Antalet smidesmallar som används, från noll till antalet på platsen. |
+| `addition_cost` | `i32` | ja | Antalet tillsatser som används, från noll till antalet på platsen. |

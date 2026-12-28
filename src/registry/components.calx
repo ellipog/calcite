@@ -18,7 +18,7 @@ import registry.builtin.{builtin_entries, builtin_names}
 import registry.codec.{Codec, Codecs, Dispatched, Field, FloatRange, HolderCodec, HolderKind, IntRange, Kinds, Many, MapOf, Need, OwnDefaults, Read, Refs, Then, same}
 import registry.codecs.{block_state, bool_codec, by_name, def, dispense_behavior_list, f32_codec, f64_codec, field, fixed_floats, i32_codec, i64_codec, id, inline, int_interval, int_tag, item_stack_template, non_negative_int, not_air, opt, particle, positive_float, positive_int, profile, read_compound_tag, registry_codec, req, rgb_int, sound, string, string_within, style_record, text, text_raw, uuid, vec3, vec3i}
 import registry.craft_answers.{CraftAnswers}
-import registry.item_views.{has_views, make_view, view_of}
+import registry.item_views.{make_view, shown_entity as entity_shown, shows_stacks, view_of}
 import registry.predicates.{block, holder_set, item, predicate_types, snbt_compound}
 import registry.registries.{ItemExtensions, Registries, block_states}
 import registry.registry.{Registry}
@@ -27,6 +27,20 @@ import registry.streams.{Decoded, Streams, WirePart, WireStack, bounded_nbt, fil
 import resources.identifier.{Identifier}
 import world.blocks.{block_properties, property_names, property_starts}
 import world.item_defaults.{block_named_items, item_patches, shared_components}
+
+/// The codecs a server's resources are read with, against `registries`, their messages in `lang`.
+pub fn resource_codecs(registries: Registries, lang: own Language?) -> Codecs {
+    var codecs = Codecs.new()
+    // component_patch builds its dispatch table once, before any resources are read.
+    if let ext = registries.item_extensions {
+        codecs.registries = some(Shared(registries.copy()))
+        codecs.item_defaults = Shared(ext.value.defaults.copy())
+    }
+    codecs.states = block_states(registries)
+    codecs.lang = lang
+    _ = component_patch(mut codecs)
+    return codecs
+}
 
 /// `DataComponentPatch.CODEC`, made in `c`: an object whose keys are component types, each the
 /// component's value, or with `!` before it, `{}`, the component taken away. Written with each
@@ -396,7 +410,7 @@ pub fn item_stack(c: mut Codecs) -> usize {
     let count = int_within(mut c, 1, 99)
     let patch = component_patch(mut c)
     let fields: List<Field> = [
-        req("id", one),
+        Field { name: "id", of: one, need: Need.Required, stack: true },
         Field { name: "count", of: count, need: Need.Always(Tag.Int(1)) },
         def("components", patch, Tag.Compound(JavaHashMap<String, Tag>())),
     ]
@@ -782,6 +796,23 @@ impl ItemCodecs {
         return self.parsed(self.stack_at, t, partial)
     }
 
+    /// A strict stack from a plugin. Preserve checked inactive levels without
+    /// enabling the saved-item reader or accepting unknown active enchantments.
+    pub fn copied_stack(self, t: Tag) -> Tag? {
+        var refs = Refs.new()
+        refs.copied_items = true
+        var got = self.codecs.read(self.stack_at, t.to_typed_json(), self.registries.value, mut refs)
+        if not got.is_ok() { return none }
+        return got.value.take()
+    }
+
+    /// A saved field which requires a complete stack, including any inactive levels.
+    pub fn saved_stack(self, t: Tag) -> Tag? {
+        let (read, problem) = self.stack_reporting(t)
+        if problem != none { return none }
+        return read
+    }
+
     pub fn item_registries(self) -> Shared<Registries> {
         return self.registries.copy()
     }
@@ -845,7 +876,7 @@ impl ItemCodecs {
     /// it as its base (CAL-2079): `(true, the stack)` as `stack` reads it, or `(true, none)` where
     /// the item can't be made in creative or the stack doesn't read. `(false, none)` otherwise.
     pub fn restored_stack(self, stack: Tag) -> (bool, Tag?) {
-        if not has_views(self.registries.value) {
+        if not shows_stacks(self.registries.value) {
             return (false, none)
         }
         let Tag.Compound(m) = stack else return (false, none)
@@ -855,6 +886,21 @@ impl ItemCodecs {
         }
         let f = fields else return (true, none)
         return (true, self.stack(Tag.Compound(f), false))
+    }
+
+    /// The entity `entity` a spawner spawns as a vanilla client is sent it, none where that's as it
+    /// is (CAL-2193).
+    pub fn shown_entity(self, entity: Tag) -> Tag? {
+        return entity_shown(self.registries.value, entity)
+    }
+
+    /// The plugin's entity type `name`, a whole ID, for a dispenser's spawn egg: the vanilla type
+    /// it's made on where it's a mob, and whether naming it is enough to spawn it. None for any
+    /// other name.
+    pub fn spawned_type(self, name: String) -> (String?, bool)? {
+        let all = self.registries.value.spawned else return none
+        let of_plugin = all.value.find(name) else return none
+        return some((if of_plugin.mob { some(of_plugin.shown.copy()) } else { none }, of_plugin.summonable))
     }
 
     /// Whether `name`, a whole ID, is a custom item a vanilla client is shown as its base.
@@ -1003,6 +1049,19 @@ impl ItemCodecs {
     /// reads with, as `TagValueInput` reports it, or none where it reads whole (CAL-844).
     pub fn slotted_reporting(self, t: Tag) -> (Tag?, String?) {
         return self.parsed_reporting(self.slotted_at, t)
+    }
+
+    /// A saved item, with its slot where present. Only the caller loading a save
+    /// reports the names of enchantments the stack had to set aside.
+    pub fn saved_stack_reporting(self, t: Tag, slotted: bool, missing: mut List<String>) -> (Tag?, String?) {
+        let at = if slotted { self.slotted_at } else { self.stack_at }
+        return self.reading(at, t, true, mut missing)
+    }
+
+    /// Equipment and trade offers also contain saved stacks.
+    pub fn saved_field_error(self, key: str, t: Tag, missing: mut List<String>) -> String? {
+        let at = self.codecs.find("entity field {key}") else return none
+        return self.reading(at, t, true, mut missing).1
     }
 
     /// Locate the end of an undelimited component without re-encoding its value.
@@ -1161,6 +1220,15 @@ impl ItemCodecs {
         return self.registries.value.builtin[b].id_named(name)
     }
 
+    /// The ID tags have the entry `name` of the built-in registry `registry` by, a plugin's one too,
+    /// which `builtin_id` doesn't find (CAL-3389).
+    pub fn tagged_builtin_id(self, registry: str, name: String) -> i32? {
+        let b = self.registries.value.find_builtin(String(registry)) else return none
+        if let own_id = self.registries.value.builtin[b].id_named(name) { return some(own_id) }
+        let ok(named) = Identifier.parse(name.copy()) else return none
+        return self.registries.value.builtin[b].tagged_id(named)
+    }
+
     /// Whether the built-in registry `registry` has the tag `name`, a whole ID (CAL-255).
     pub fn has_tag(self, registry: str, name: String) -> bool {
         if self.codecs.every_tag {
@@ -1195,6 +1263,17 @@ impl ItemCodecs {
         return some(self.registries.value.builtin[b].entries[usize.wrap(n)].to_string())
     }
 
+    /// `entity_allowed` for what `entity` may wear: a plugin's mob wears what its base may too
+    /// (CAL-3389).
+    pub fn wearer_allowed(self, allowed: Tag, entity: String) -> bool {
+        if self.entity_allowed(allowed, entity.copy()) { return true }
+        let b = self.registries.value.find_builtin(String("entity_type")) else return false
+        if not self.registries.value.builtin[b].has_plugin_mobs() { return false }
+        let own_id = self.tagged_builtin_id("entity_type", entity) else return false
+        let base = self.registries.value.builtin[b].base_of(own_id) else return false
+        return if let name = self.builtin_name("entity_type", base) { self.entity_allowed(allowed, name) } else { false }
+    }
+
     /// Whether the entity type `entity`, a whole ID, is `allowed`, an `equippable`'s
     /// `allowed_entities` as its codec writes it: an ID, a list of them, or a tag, `#` and its
     /// name, as `HolderSet.contains` finds it.
@@ -1203,7 +1282,7 @@ impl ItemCodecs {
             Tag.Str(s) => {
                 if s.starts_with("#") {
                     let b = self.registries.value.find_builtin(String("entity_type")) else return false
-                    let wanted = self.builtin_id("entity_type", entity) else return false
+                    let wanted = self.tagged_builtin_id("entity_type", entity) else return false
                     let tag = match Identifier.parse(s[1..].copy()) {
                         ok(t) => t,
                         err(_) => return false,
@@ -1244,8 +1323,11 @@ impl ItemCodecs {
                     for v in self.registries.value.builtin[b].tag_ids(tag) {
                         out.push(v)
                     }
-                } else if let entry = self.builtin_id(registry, s.copy()) {
+                } else if let entry = self.tagged_builtin_id(registry, s.copy()) {
                     out.push(entry)
+                    // What holds for a mob's type by what it wears or is fooled by holds for the
+                    // plugins' mobs made on it (CAL-3389).
+                    if let b = self.registries.value.find_builtin(String(registry)) { out.extend(self.registries.value.builtin[b].made_on(entry)) }
                 }
             },
             Tag.List(entries) => {
@@ -1338,9 +1420,8 @@ impl ItemCodecs {
         for tag in self.registries.value.builtin[b].tags {
             if tag.name.is_named(String(name)) {
                 for v in tag.values {
-                    if v >= 0 and usize.wrap(v) < self.registries.value.builtin[b].entries.len() {
-                        out.push(self.registries.value.builtin[b].entries[usize.wrap(v)].to_string())
-                    }
+                    if v < 0 { continue }
+                    if let entry = self.registries.value.builtin[b].name_of(usize.wrap(v)) { out.push(entry) }
                 }
                 return out
             }
@@ -1893,16 +1974,26 @@ impl ItemCodecs {
         return self.registries.value.builtin[b].entries.copy()
     }
 
-    // What `at` reads of `t`, its partial value too, and the message of its error, if any.
-    fn parsed_reporting(self, at: usize, t: Tag) -> (Tag?, String?) {
+    // A saved field, including its partial value and any names that went inactive.
+    // ItemCodecs itself is shared, even with live plugin calls.
+    fn reading(self, at: usize, t: Tag, saved: bool, missing: mut List<String>) -> (Tag?, String?) {
         var refs = Refs.new()
+        refs.saved_items = saved
         var got = self.codecs.read(at, t.to_typed_json(), self.registries.value, mut refs)
+        if got.value != none and not refs.missing_levels.is_empty() { missing.extend(refs.missing_levels) }
         let error = got.error.take()
         return (got.value.take(), error)
     }
 
+    // What the field reads, including its partial value, and the message of its error, if any.
+    fn parsed_reporting(self, at: usize, t: Tag) -> (Tag?, String?) {
+        var ignored = List<String>()
+        return self.reading(at, t, at == self.stack_at or at == self.slotted_at, mut ignored)
+    }
+
     fn parsed(self, at: usize, t: Tag, partial: bool) -> Tag? {
         var refs = Refs.new()
+        refs.saved_items = partial and (at == self.stack_at or at == self.slotted_at or at == self.template_at or at == self.offers_at)
         var got = self.codecs.read(at, t.to_typed_json(), self.registries.value, mut refs)
         if got.error != none and not partial {
             return none

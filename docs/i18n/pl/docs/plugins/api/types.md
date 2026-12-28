@@ -1042,6 +1042,15 @@ Suwak, którym klient reguluje głośność danego dźwięku.
 | `voice` | 9 | Głos i mowa. |
 | `ui` | 10 | Interfejs. |
 
+### ProjectilePhase
+
+Co gracz zamierza zrobić z przedmiotem.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `load` | 0 | Załadować kuszę. |
+| `launch` | 1 | Oddać salwę lub wystrzelić pojedynczy pocisk. |
+
 ## Układy rekordów {#layouts}
 
 Układy określają rekordy o stałej strukturze w formacie little-endian, identyczne w C, Calx i WASM. Przesunięcia i rozmiary są podane w bajtach.

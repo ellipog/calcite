@@ -28,6 +28,7 @@ import protocol.play.{ServerboundClientTickEnd, ServerboundInteract, Serverbound
 import protocol.state.{State}
 import random.legacy.{LegacyRandom}
 import random.source.{RandomSource}
+import random.taped.{TapedRandom}
 import registry.registries.{Registries}
 import resources.identifier.{Identifier}
 import std.crypto.{RsaKey}
@@ -35,19 +36,19 @@ import test.support.hostile.{Vanilla, answer, check_before, load_vanilla_data, o
 import world.attributes.{Wearing}
 import world.block_level.{MovingPiston}
 import world.body.{BodyFacts, EntitySound}
-import world.chunk.{BlockStates}
+import world.chunk.{BlockStates, Chunk, Section, WORLD_SURFACE}
 import world.collision.{Aabb, CollisionBlocks}
 import world.effects.{ActiveEffect}
 import world.entities.{Entities, EntityTicking, StackSizes}
-import world.entity_facts.{MONSTER}
+import world.entity_facts.{AMBIENT, CREATURE, MONSTER, WATER_AMBIENT}
 import world.experience_orb.{Follower}
 import world.inside.{GatewayExit, Gateways, Rain}
 import world.item_entity.{ItemEntity}
 import world.living.{LivingFacts, Shown, Warding}
 import world.loot.{LootParams}
-import world.mob.{CREAKING, IRON_GOLEM, OMINOUS_LAYERS, PILLAGER, WARDEN, Making, Mob, MobLight, ominous_banner}
+import world.mob.{BAT, CREAKING, IRON_GOLEM, MOOSHROOM, OMINOUS_LAYERS, PILLAGER, WARDEN, ZOMBIE, Making, Mob, MobLight, ominous_banner}
 import world.movement.{MovementStates}
-import world.natural.{MobMaker, MobSettings, Mobs, Natural, SpawnChunk, SpawnLevel, SpawnPlace, SpawnRead, SpawnState, Spawner, StartAt, StructureSpawns, spawn_creaking, spawn_for_chunk, spawn_position_ok, summon_golem, summon_warden}
+import world.natural.{MobMaker, MobSettings, Mobs, Natural, SpawnChunk, SpawnLevel, SpawnPlace, SpawnPlayerIndex, SpawnRead, SpawnState, Spawner, StartAt, StructureSpawns, roll_spawn_origins, spawn_creaking, spawn_for_chunk, spawn_for_chunk_span, spawn_position_ok, summon_golem, summon_warden}
 import world.navigation.{NavLevel, SentBlock}
 import world.pistons.{moving_pieces}
 import world.pos.{BlockPos}
@@ -78,6 +79,7 @@ pub fn main() {
     trader_llama_live_leash_holder_blocks_mount(v, rsa)
     natural_live_dynamic_shapes(v)
     natural_spawn_continuation(v)
+    long_spawn_packs(v)
     println("ok")
 }
 
@@ -489,32 +491,100 @@ fn trader_llama_live_leash_holder_blocks_mount(v: Vanilla, rsa: RsaKey) {
 
 // Mock `SpawnLevel` + `CollisionBlocks` for direct dynamic-shape unit testing in `world.natural`.
 struct DynamicSpawnMock {
+    origin: Shared<Chunk>? = none
     states: Map<(i32, i32, i32), u32> = Map<(i32, i32, i32), u32>()
     lid_open: Map<(i32, i32, i32), bool> = Map<(i32, i32, i32), bool>()
     lid_prog: Map<(i32, i32, i32), f32> = Map<(i32, i32, i32), f32>()
     mov_whole: Map<(i32, i32, i32), bool> = Map<(i32, i32, i32), bool>()
     mov_pieces: Map<(i32, i32, i32), List<(u32, f64, f64, f64)>> = Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>()
     air: u32 = 0
+    grass: u32? = none
+    flat: bool = false
+    east_ticks: bool = true
+    defer_bat: bool = false
+    flat_reads: Shared<Receiver<(i32, i32, i32)>>? = none
+}
+
+impl DynamicSpawnMock {
+    fn record_read(self, kind: i32, cx: i32, cz: i32) {
+        if self.flat {
+            if let reads = self.flat_reads {
+                var tx = reads.value.sender()
+                tx.send((kind, cx, cz))
+            }
+        }
+    }
 }
 
 impl SpawnLevel for DynamicSpawnMock {
+    fn spawn_origins(self, chunk_x: i32, chunk_z: i32, min_y: i32, kinds: List<i32>, mask: u32, slot: mut usize, seed: mut i64) -> (i32, i32, i32, bool)? {
+        if chunk_x != 0 or chunk_z != 0 { return none }
+        let origin = self.origin else return none
+        return roll_spawn_origins(origin.value, min_y, kinds, mask, mut slot, mut seed)
+    }
     fn spawn_state(self, x: i32, y: i32, z: i32) -> u32 {
-        return self.states.get((x, y, z)) ?? self.air
+        self.record_read(2, x >> 4, z >> 4)
+        return self.chunk_state(x, y, z)
     }
     fn chunk_state(self, x: i32, y: i32, z: i32) -> u32 {
-        return self.states.get((x, y, z)) ?? self.air
+        return self.states.get((x, y, z)) ?? self.chunk_flat_layer_state(y)
     }
     fn surface(self, kind: i32, x: i32, z: i32) -> i32 {
-        _ = (kind, x, z)
-        return 10
+        _ = kind
+        if x == 16 and z == 8 and self.grass != none {
+            for h in [-58, -59, -60] {
+                if self.states.contains((x, h, z)) { return h + 1 }
+            }
+        }
+        return if self.grass != none { -60 } else { 10 }
     }
-    fn biome(mut self, x: i32, y: i32, z: i32) -> i32 { _ = (x, y, z); return 0 }
+    fn chunk_flat_surface(self, chunk_x: i32, chunk_z: i32) -> i32? {
+        if chunk_x == 1 and chunk_z == 0 and self.surface(WORLD_SURFACE, 16, 8) > -60 { return none }
+        if not self.flat or (chunk_x == 2 and chunk_z == 0 and not self.states.is_empty()) {
+            return none
+        }
+        return some(-60)
+    }
+    fn chunk_flat_layer_state(self, y: i32) -> u32 {
+        return if y < -60 { self.grass ?? self.air } else { self.air }
+    }
+    fn chunk_flat_spawn_info(self, chunk_x: i32, chunk_z: i32, y: i32) -> (bool, u32, i32, i32) {
+        return (self.chunk_flat_surface(chunk_x, chunk_z) == some(y), self.grass ?? self.air, 15, 0)
+    }
+    fn chunk_uniform_biome(self, chunk_x: i32, chunk_z: i32) -> i32 {
+        _ = (chunk_x, chunk_z)
+        return if self.flat { 0 } else { -1 }
+    }
+    fn has_no_structure_refs(self, x: i32, z: i32) -> bool { _ = (x, z); return self.flat }
+    fn has_no_structure_overrides_anywhere(self) -> bool { return self.flat }
+    fn biome(mut self, x: i32, y: i32, z: i32) -> i32 {
+        _ = y
+        self.record_read(0, x >> 4, z >> 4)
+        return 0
+    }
+    fn spawn_biome_pending(self, x: i32, y: i32, z: i32) -> bool {
+        return self.defer_bat and (x, y, z) == (16, -60, 8)
+    }
+    fn spawn_biome_answer(mut self, x: i32, y: i32, z: i32, biome: i32) {
+        assert(self.spawn_biome_pending(x, y, z) and biome == 0)
+        self.defer_bat = false
+    }
     fn noise_biome(self, qx: i32, qy: i32, qz: i32) -> i32 { _ = (qx, qy, qz); return 0 }
-    fn light(self, sky: bool, x: i32, y: i32, z: i32) -> i32 { _ = (sky, x, y, z); return 0 }
-    fn entities_tick(self, chunk_x: i32, chunk_z: i32) -> bool { _ = (chunk_x, chunk_z); return true }
+    fn light(self, sky: bool, x: i32, y: i32, z: i32) -> i32 {
+        _ = (x, z)
+        return if self.grass != none and sky and y >= -60 { 15 } else { 0 }
+    }
+    fn entities_tick(self, chunk_x: i32, chunk_z: i32) -> bool { return self.east_ticks or chunk_x != 1 or chunk_z != 0 }
+    fn ask_noise_biome(self, qx: i32, qz: i32) { self.record_read(0, qx >> 2, qz >> 2) }
+    fn references_read(self, x: i32, z: i32) { self.record_read(1, x >> 4, z >> 4) }
+    fn ask_full_read(self, chunk_x: i32, chunk_z: i32) { self.record_read(2, chunk_x, chunk_z) }
     fn inhabited_at(self, chunk_x: i32, chunk_z: i32) -> i64? { _ = (chunk_x, chunk_z); return some(0) }
     fn players_near(mut self, chunk_x: i32, chunk_z: i32) -> bool { _ = (chunk_x, chunk_z); return true }
-    fn starts_at(mut self, x: i32, y: i32, z: i32) -> List<StartAt> { _ = (x, y, z); return List<StartAt>() }
+    fn starts_at(mut self, x: i32, y: i32, z: i32) -> List<StartAt> {
+        _ = y
+        self.record_read(3, x >> 4, z >> 4)
+        return List<StartAt>()
+    }
     fn spawn_lid_open(self, x: i32, y: i32, z: i32) -> bool { return self.lid_open.get((x, y, z)) ?? false }
     fn spawn_lid_progress(self, x: i32, y: i32, z: i32) -> f32 { return self.lid_prog.get((x, y, z)) ?? 0.0f32 }
     fn spawn_moving_whole(self, x: i32, y: i32, z: i32) -> bool { return self.mov_whole.get((x, y, z)) ?? false }
@@ -528,7 +598,7 @@ impl SpawnLevel for DynamicSpawnMock {
 
 impl CollisionBlocks for DynamicSpawnMock {
     fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
-        return some(self.states.get((x, y, z)) ?? self.air)
+        return some(self.spawn_state(x, y, z))
     }
     fn collision_border(self) -> (f64, f64, f64, f64)? { return none }
 }
@@ -540,6 +610,7 @@ struct SpawnMockMaker {
     species: i32
     next_id: i32 = 1
     structure_context: bool = false
+    calls: Shared<Receiver<(i32, i32, i32)>>? = none
 }
 
 impl MobMaker for SpawnMockMaker {
@@ -547,7 +618,12 @@ impl MobMaker for SpawnMockMaker {
         self.next_id += 1
         return some(Mob.made(self.lf, self.mf, self.species, u32.wrap(type_id), self.next_id, i64(self.next_id), x, y, z))
     }
-    fn spawning_at(self, mob: mut Mob, at: SpawnAt) { _ = (mob.species, at.biome) }
+    fn spawning_at(self, mob: mut Mob, at: SpawnAt) {
+        if let events = self.calls {
+            var tx = events.value.sender()
+            tx.send((4, mob.species, at.biome))
+        }
+    }
     fn reads_structures(self, mob: Mob) -> bool { _ = mob.species; return self.structure_context }
     fn unobstructed(self, b: Aabb) -> bool { _ = b.min_x; return true }
     fn no_entity_collision(self, b: Aabb) -> bool { _ = b.min_x; return true }
@@ -561,6 +637,267 @@ impl Making for SpawnMockMaker {
     fn add_made(mut self, mob: own Mob) { _ = mob.species }
     fn add_passenger(mut self, mob: own Mob) { _ = mob.species }
     fn add_effect(mut self, mob: mut Mob, e: ActiveEffect) { _ = (mob.species, e.duration()) }
+}
+
+// Compare a walk using ordinary block reads against both production paths. A
+// later step may cross the protected radius even when the starting chunk is clear.
+fn check_long_pack(n: Natural, mobs: Mobs, settings: SpawnPlace, terrain: DynamicSpawnMock, maker: SpawnMockMaker, category: i32, seed: i64, expected: List<(i32, i32, i32)>, final_seed: i64, deferred: bool = false) {
+    var place = settings.copy()
+    var level = terrain.copy()
+    var direct = maker.copy()
+    var whole = maker.copy()
+    var resumed = maker.copy()
+    var sr = LegacyRandom.new(seed)
+    var wr = TapedRandom.new(seed)
+    var rr = TapedRandom.new(seed)
+    var ss = SpawnState.new(289, place.players.copy())
+    var ws = SpawnState.new(289, place.players.copy())
+    var rs = SpawnState.new(289, place.players.copy())
+    spawn_for_chunk(n, mobs, place, mut level, mut direct, mut ss, 0, 0, [category], mut sr)!
+    assert(direct.added == expected, "unexpected reference pack for {seed}")
+    if final_seed >= 0 {
+        assert(sr.raw_seed() == final_seed, "unexpected reference seed for {seed}")
+    }
+
+    place.player_index = some(SpawnPlayerIndex.build(place.players))
+    var ordinary = maker.copy()
+    var os = SpawnState.new(289, place.players.copy())
+    var orng = TapedRandom.new(seed)
+    let (lo, hi) = os.local_span_for_chunk(mut level, 0, 0)
+    let local = os.local_eligible_mask_for_span(lo, hi)
+    spawn_for_chunk_span(n, mobs, place, mut level, mut ordinary, mut os, 0, 0, lo, hi, [category], local, mut orng)!
+    assert(ordinary.added == expected and orng.raw_lcg_seed() == some(sr.raw_seed()), "ordinary pack changed for {seed}")
+
+    // The origin chunk of this field has four grass layers. Walk the
+    // same long pack with held origins, then with every draw wrapped.
+    let table = BlockStates.new([1], [1], 1)
+    var ground = Section.new(table, 0)
+    for x in 0..16 {
+        for z in 0..16 {
+            for y in 0..4 { _ = ground.set_block(table, x, y, z, level.grass!) }
+        }
+    }
+    var origin = Chunk.of_with_empty(-64, [some(ground)], [0u32], table)
+    origin.prime_heightmaps(table, [WORLD_SURFACE])
+    level.origin = some(Shared(origin))
+    for taped in [false, true] {
+        var cached = maker.copy()
+        var caps = SpawnState.new(289, place.players.copy())
+        let (first, last) = caps.local_span_for_chunk(mut level, 0, 0)
+        var random = TapedRandom.new(seed)
+        if taped { random.tape(String("overworld")) }
+        let active = caps.local_eligible_mask_for_span(first, last)
+        spawn_for_chunk_span(n, mobs, place, mut level, mut cached, mut caps, 0, 0, first, last, [category], active, mut random)!
+        assert(cached.added == expected and random.given_back().seed == sr.raw_seed(), "held origin changed the pack for {seed}")
+    }
+    level.origin = none
+    level.flat = true
+    whole.calls = level.flat_reads.copy()
+    resumed.calls = level.flat_reads.copy()
+    if place.players.len() > 8 {
+        assert(place.player_index!.chunk_box_clear_24(0, 0, 2), "fixture must start clear of players")
+    }
+    let (a, b) = ws.local_span_for_chunk(mut level, 0, 0)
+    let mask = ws.local_eligible_mask_for_span(a, b)
+    spawn_for_chunk_span(n, mobs, place, mut level, mut whole, mut ws, 0, 0, a, b, [category], mask, mut wr)!
+    level.defer_bat = deferred
+    let (start, end) = rs.local_span_for_chunk(mut level, 0, 0)
+    var turn = SpawnChunk { x: 0, z: 0, start: start, end: end, mask: rs.local_eligible_mask_for_span(start, end), gen: rs.local_cap_gen() }
+    while let ask = turn.advance(n, mobs, place, mut level, mut resumed, mut rs, [category], mut rr)! {
+        let result = ask.resolve(mobs, mut level)
+        turn.resume(result)
+    }
+    assert(not level.defer_bat, "missed the requested biome handoff")
+    assert(whole.next_id == direct.next_id and resumed.next_id == direct.next_id, "maker calls changed for {seed}")
+    assert(whole.added == expected and resumed.added == expected, "flat pack changed spawn positions for {seed}")
+    assert(wr.raw_lcg_seed() == some(sr.raw_seed()), "flat pack changed the random stream for {seed}")
+    assert(rr.raw_lcg_seed() == some(sr.raw_seed()), "split pack changed the random stream for {seed}")
+}
+
+// Fold only consecutive FULL reads of the same chunk. Placement and the
+// height lookup hit that entry without moving it in the four-slot cache.
+fn check_bat_reads(reads: Shared<Receiver<(i32, i32, i32)>>, center: bool, east: bool) {
+    var log = reads.value.share()
+    var actual = List<(i32, i32, i32)>()
+    while let row = log.next() {
+        if row.0 != 2 or actual.is_empty() or actual[actual.len() - 1usize] != row {
+            actual.push(row)
+        }
+    }
+    var expected = List<(i32, i32, i32)>()
+    for _ in 0..2 {
+        for pack in 0..3 {
+            expected.push((0, 0, 0))
+            expected.push((1, 0, 0))
+            expected.push((0, 0, 0))
+            for step in 0..8 {
+                let neighbor = pack == 2 and step == 3
+                if (neighbor and east) or (not neighbor and center) {
+                    let cx = if neighbor { 1 } else { 0 }
+                    expected.push((1, cx, 0))
+                    expected.push((0, cx, 0))
+                    expected.push((2, cx, 0))
+                }
+            }
+        }
+    }
+    assert(actual == expected, "bat chunk request sequence changed")
+}
+
+fn long_spawn_packs(v: Vanilla) {
+    let f = facts_from_registries(v.registries.value)
+    let n = Natural.new(f.copy())!
+    let grass = f.default_state(f.block_named(String("minecraft:grass_block"))!)
+    let level = DynamicSpawnMock { air: f.ids.air_state, grass: some(grass) }
+    var maker = SpawnMockMaker { lf: LivingFacts.new(f), mf: MobFacts.vanilla(1, [0], [0]), species: MOOSHROOM }
+    var place = SpawnPlace {
+        min_y: -64, sea_level: 63, seed: 1, peaceful: false, thundering: false, sky_darken: 0,
+        min_x: -29999984.0, max_x: 29999984.0, min_z: -29999984.0, max_z: 29999984.0,
+        respawn: some((61, -60, 5)), players: [SpawnerPlayer { spectator: false, x: -35.5, y: -60.0, z: 8.5 }],
+        light_test: IntProvider.Uniform { min: 0, max: 7 }, block_light_limit: 0, slime_chances: [],
+    }
+
+    // The third plains bat pack crosses east only on step four, at (16, -60, 8).
+    // A bat was already selected. Its surface check still comes after the
+    // player, respawn and ticking checks. The bat cannot spawn on the surface.
+    let bat = Spawner { type_id: entity_type_id(v.registries.value, "bat"), count: IntProvider.Constant(8), weight: 10 }
+    var bats = Mobs {
+        by_biome: [MobSettings { lists: [none, none, some([bat]), none, none, none, none, none] }],
+        attributes: Shared([Tag.End]), reduced_water: [false], surface_slimes: [false],
+    }
+    // From the west, only the east step can cross the 128-block boundary.
+    // From above that step, all three first picks are too far away. The later
+    // step can still be in range exactly at the boundary.
+    for (px, py, sx, ticking, center, east, roof) in [
+        (40.5001, -60.0, 40, true, true, true, 0),
+        (40.5, -60.0, 40, true, true, false, 0),
+        (40.5001, -60.0, 39, true, true, false, 0),
+        (40.5001, -60.0, 40, false, true, false, 0),
+        (-111.5, -60.0, 40, true, true, true, 0),
+        (-111.625, -60.0, 40, true, true, false, 0),
+        (16.5, 68.0, 40, true, false, true, 0),
+        (16.5, 68.125, 40, true, false, false, 0),
+        // Occupied feet and occupied head both fail before the bat's
+        // light draws. A third block up leaves room and consumes both.
+        (40.5001, -60.0, 40, true, true, true, -60),
+        (40.5001, -60.0, 40, true, true, true, -59),
+        (40.5001, -60.0, 40, true, true, true, -58),
+    ] {
+        var at = place.copy()
+        at.players[0].x = px
+        at.players[0].y = py
+        at.respawn = some((sx, -60, 8))
+        var field_bats = level.copy()
+        field_bats.east_ticks = ticking
+        let reads = Shared(Receiver<(i32, i32, i32)>())
+        field_bats.flat_reads = some(reads.copy())
+        var bat_maker = maker.copy()
+        bat_maker.species = BAT
+        if roof != 0 { field_bats.states.insert((16, roof, 8), grass) }
+        let end_seed = if roof == -58 { 32711781171978i64 } else { 222684219461584i64 }
+        check_long_pack(n, bats, at, field_bats, bat_maker, AMBIENT, 796, [], end_seed)
+        check_bat_reads(reads, center, east)
+    }
+
+    // At the east step the bat fits under the roof. A live moving piston
+    // can block placement before either draw. Partial shapes leave room.
+    var under = place.copy()
+    under.players[0].x = 40.5001
+    under.respawn = some((40, -60, 8))
+    var making = maker.copy()
+    making.species = BAT
+    let piston = f.default_state(f.block_named(String("minecraft:moving_piston"))!)
+    for whole in [false, true] {
+        var field = level.copy()
+        field.states.insert((16, -58, 8), grass)
+        field.states.insert((16, -60, 8), piston)
+        field.mov_whole.insert((16, -60, 8), whole)
+        let reads = Shared(Receiver<(i32, i32, i32)>())
+        field.flat_reads = some(reads.copy())
+        let end_seed = if whole { 222684219461584i64 } else { 32711781171978i64 }
+        check_long_pack(n, bats, under, field, making, AMBIENT, 796, [], end_seed)
+        check_bat_reads(reads, true, true)
+    }
+
+    // Darkness is insufficient on grass. Stone is in bats_spawnable_on.
+    // Delay the east biome in the split walk, including on a successful
+    // placement that then has to resume again for its structure context.
+    // A registry entry alone does not give this field a structure reference.
+    // Were this override applicable it would exclude every ambient mob.
+    bats.structures.insert(String("test:no_bats"), StructureSpawns {
+        id: String("test:no_bats"), adapted: false, cats: false,
+        overrides: [none, none, some((false, List<Spawner>())), none, none, none, none, none],
+    })
+    under.sky_darken = 15
+    var cave = level.copy()
+    cave.states.insert((16, -58, 8), grass)
+    let cave_reads = Shared(Receiver<(i32, i32, i32)>())
+    cave.flat_reads = some(cave_reads.copy())
+    check_long_pack(n, bats, under, cave, making, AMBIENT, 796, [], 32711781171978, true)
+    check_bat_reads(cave_reads, true, true)
+    cave.states.insert((16, -61, 8), f.default_state(f.block_named(String("minecraft:stone"))!))
+    making.structure_context = true
+    check_long_pack(n, bats, under, cave, making, AMBIENT, 796, [(16, -60, 8)], -1, true)
+    var events = List<i32>()
+    var cave_log = cave_reads.value.share()
+    while let row = cave_log.next() {
+        if row.0 >= 3 { events.push(row.0) }
+    }
+    assert(events == [3, 4, 3, 4], "whole and split must each resolve context before one maker callback")
+
+    // Vanilla mushroom fields pick 4 to 8 mooshrooms. The eighth step reaches the
+    // only mycelium. Moving world spawn one block changes squared distance from
+    // 529.25 to 576.25, so precisely the second walk may spawn a mooshroom.
+    let cow = Spawner { type_id: entity_type_id(v.registries.value, "mooshroom"), count: IntProvider.Uniform { min: 4, max: 8 }, weight: 8 }
+    let mushrooms = Mobs {
+        by_biome: [MobSettings { lists: [none, some([cow]), none, none, none, none, none, none] }],
+        attributes: Shared([Tag.End]), reduced_water: [false], surface_slimes: [false],
+    }
+    var field = level.copy()
+    field.states.insert((38, -61, 5), f.default_state(f.block_named(String("minecraft:mycelium"))!))
+    check_long_pack(n, mushrooms, place, field, maker, CREATURE, 245540891777664, [], 13028940206801)
+    place.respawn = some((62, -60, 5))
+    check_long_pack(n, mushrooms, place, field, maker, CREATURE, 245540891777664, [(38, -60, 5)], -1)
+
+    // A pack with custom counts stays in the flat daylight fast path. Even a
+    // failed spawn consumes light rolls, so compare the seed after all three packs.
+    maker.species = ZOMBIE
+    let zombie = entity_type_id(v.registries.value, "zombie")
+    var monsters = Mobs {
+        by_biome: [MobSettings { lists: [some([Spawner { type_id: zombie, count: IntProvider.Constant(8), weight: 8 }]), none, none, none, none, none, none, none] }],
+        attributes: Shared([Tag.End]), reduced_water: [false], surface_slimes: [false],
+    }
+    place.respawn = some((63, -60, 8))
+    check_long_pack(n, monsters, place, level, maker, MONSTER, 154328780356526, [], 106028242903652)
+
+    // A custom WATER_AMBIENT pool picks a zombie. A distance greater than
+    // its pool's 64-block radius does not by itself settle the zombie's 128.
+    // Here every candidate is too far, so only picks and steps consume draws.
+    var high = place.copy()
+    high.respawn = none
+    high.players[0].x = 16.5
+    high.players[0].y = 68.125
+    let mixed = Mobs {
+        by_biome: [MobSettings { lists: [none, none, none, none, none, none, some([Spawner { type_id: zombie, count: IntProvider.Constant(8), weight: 10 }]), none] }],
+        attributes: Shared([Tag.End]), reduced_water: [false], surface_slimes: [false],
+    }
+    check_long_pack(n, mixed, high, level, maker, WATER_AMBIENT, 796, [], 222684219461584)
+
+    // On step 22 the pack first reaches (56, 21), exactly 24 blocks from
+    // the players. Their chunks are outside the origin's five-by-five box.
+    place.respawn = none
+    place.players = []
+    for _ in 0..9 {
+        place.players.push(SpawnerPlayer { spectator: false, x: 80.5, y: -60.0, z: 21.5 })
+    }
+    monsters.by_biome[0].lists[0] = some([Spawner { type_id: zombie, count: IntProvider.Constant(32), weight: 8 }])
+    check_long_pack(n, monsters, place, level, maker, MONSTER, 211490475979408, [], 116062000470922)
+    // A pack of zombies below the farm still has to consume the whole walk.
+    for i in 0usize..place.players.len() { place.players[i].y = 200.0 }
+    for seed in [211490475979408i64, 154328780356526i64] {
+        check_long_pack(n, monsters, place, level, maker, MONSTER, seed, [], -1)
+    }
+    println("ok long_spawn_packs")
 }
 
 fn natural_spawn_continuation(v: Vanilla) {

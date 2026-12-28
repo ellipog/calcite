@@ -48,7 +48,7 @@ Resultat: `bytes`. Föremålsstacken som NBT, tom för en tom plats.
 
 ## inventory_set
 
-Lägger en föremålsstack på en plats. Returnerar `denied` för en skrivskyddad ögonblicksbild, som den i `inventory_click`, och `conflict` för en spelares inventarium efter `player_grant_items` i samma anrop.
+Lägger en föremålsstack på en plats. Returnerar `denied` för en skrivskyddad ögonblicksbild, som den i `inventory_click`, och `conflict` för en spelares inventarium efter `player_grant_items` eller `player_item_transaction` i samma anrop. Ger också `conflict` för spelarens inventarium i `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` och `player_advancement_awarded`, även i tjänster och anpassade händelser som de anropar.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -296,5 +296,43 @@ int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, siz
 | `use_max` | `bool` | Placera så många kompletta uppsättningar som möjligt. |
 | `reply` | `str` | Valfri svarskanal i spelfasen. |
 | `reply_prefix` | `bytes` | Högst 128 byte före resultatet. Tomt utan svarskanal. |
+
+Returnerar 0 vid framgång.
+
+## player_item_sequence
+
+Läs numret på den senaste slutförda föremålstransaktionen för det här insticksprogrammet och spelaren. Kontrollera det i ett senare anrop. Numret sparas med inventariet. Ett skadat kvitto ger bad_layout. När 1024 id:n för insticksprogram redan registrerats får ett nytt id budget_exceeded.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 445 | 1.58 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren vars inventarium anropet har åtkomst till. |
+
+Resultat: `i64`. Noll före den första transaktionen och därefter det senast bekräftade numret.
+
+## player_item_transaction
+
+Förbered byten och belöningar tillsammans i avsändarens regionkommando eller den första hanteraren för player_use_item som sätter handled till true. Andra anrop ger wrong_phase. Om den använda platsen saknas eller är oförändrad, eller om begäran är ogiltig, får du bad_argument. Bara platsbrist ger denied. En inaktuell stapel, fel nummer, en upprepad plats eller en konkurrerande skrivning som after_use ger conflict. Felaktig NBT eller ett skadat kvitto ger bad_layout. Om gränsen för kvitton eller effekter överskrids blir svaret budget_exceeded. Om kommandot misslyckas, användningen avbryts eller någon skriver till inventariet igen kan planen fortfarande förkastas utan besked. Kontrollera player_item_sequence senare.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 446 | 1.58 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren som skickar kommandot eller använder föremålet. |
+| `sequence` | `i64` | Nästa nummer med början på ett. Använd samma nummer vid ett nytt försök. |
+| `request` | `bytes` | En namnlös NBT-sammansättning på högst 262144 byte, inklusive både before och after. Listan changes innehåller 1 till 41 olika platser. Varje rad har en Int med namnet slot och de valfria staplarna before och after. En saknad stapel betyder tom plats. Den valfria listan give lägger till 1 till 36 staplar efter bytena. Ett kommando kan skicka enbart give. |
 
 Returnerar 0 vid framgång.

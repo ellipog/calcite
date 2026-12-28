@@ -1042,6 +1042,15 @@ Volumglidebryteren en klient spiller en lyd under.
 | `voice` | 9 | Stemmer og tale. |
 | `ui` | 10 | Brukergrensesnittet. |
 
+### ProjectilePhase
+
+Hva spilleren skal gjøre med gjenstanden.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `load` | 0 | Lade en armbrøst. |
+| `launch` | 1 | Skyte en salve eller sende av gårde ett prosjektil. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.
