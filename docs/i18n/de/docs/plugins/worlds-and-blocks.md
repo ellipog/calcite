@@ -330,13 +330,112 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## Eine Welt schützen, Änderungen protokollieren und Bereiche bearbeiten {#protect-log-and-edit-a-world}
 
-Seit API 1.11 gibt es eigene Funktionen für den Schutz von Regionen, die Protokollierung von Änderungen und umfangreiche Bearbeitungen. `calcite.world_tools` bietet dafür eine typisierte Schnittstelle. Fordere zum Lesen der Änderungen `action_audit` an, für die übrigen Funktionen `world_write`. Die zugrunde liegenden Aufrufe sind `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end` und `world_copy`.
+Seit API 1.11 gibt es eigene Funktionen für den Schutz von Regionen, die Protokollierung von Änderungen und umfangreiche Bearbeitungen. `calcite.world_tools` bietet dafür eine typisierte Schnittstelle. Fordere zum Lesen der Änderungen `action_audit` an, für die übrigen Funktionen `world_write`. Die zugrunde liegenden Aufrufe sind `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_guards_read`, `world_edit`, `world_edit_read`, `world_edit_end` und `world_copy`.
 
 Mit `set_guards` ersetzt du alle Schutzbereiche deines Plugins in einer Welt. Der Server setzt den Schutz selbst durch, ohne das Plugin aufzurufen. Das gilt für Explosionen, Feuer, Flüssigkeiten, Kolben, Mobs, Wachstum und die weiteren unter [`world_guards_set`](api/world.md#world_guards_set) aufgeführten Ursachen. Mit `deny_from_outside` hältst du Wasser oder Kolben von außen an der Grenze auf, ohne sie im Inneren einzuschränken. Überlappen sich Bereiche, gilt die Regel mit der höchsten Priorität, die die jeweilige Ursache nennt. Der Schutz übersteht ein Neuladen und bleibt auch dann erhalten, wenn der Server das Plugin wegen eines Fehlers deaktiviert. Setze die Bereiche daher nur bei Änderungen neu. Der Server speichert sie mit der Welt, sodass sie nach einem Neustart ab dem ersten Tick gelten. Fehlt ein Plugin, bleiben seine Bereiche bis zu seiner Rückkehr gespeichert. Ist die Datei `data/calcite/guards.dat` im Dimensionsordner beschädigt, greift der Schutz erst wieder, wenn das Plugin die Bereiche erneut festlegt. Der Server nennt die betroffene Welt im Protokoll und bewahrt die Datei als `guards.dat_old` auf.
 
 Dieselben Bereiche können Spielern verbieten, Blöcke abzubauen oder zu setzen, Behälter zu öffnen, Türen zu benutzen, Tiere zu verletzen und weitere Aktionen von `ACT_BREAK` bis `ACT_WARP` auszuführen. `all_player_acts` fasst die üblichen Aktionen zusammen. Mit `members` wählst du aus den an `set_guards` übergebenen Listen diejenige aus, deren Mitglieder diese Aktionen ausführen dürfen. `exempt` enthält Spieler, die von allen Verboten der Bereiche ausgenommen sind. Wer abgewiesen wird, sieht die höchstens 65.535 Bytes lange Nachricht `message`. Mit `corners` begrenzt du die Grundfläche eines Bereichs auf ein Polygon.
 
 Du kannst auch das Betreten (`ACT_ENTER`) und Verlassen (`ACT_LEAVE`), das Wegwerfen und Aufheben von Gegenständen sowie die Verwendung von Enderperlen und Chorusfrüchten verbieten. Mit `all_commanded` erfasst du Änderungen durch Befehle und andere Plugins. Die eigenen Schutzbereiche schränken ein Plugin nie ein. Befehle und Bearbeitungen im Auftrag eines Mitglieds sind erlaubt. Das gilt auch für das Hinzufügen, Ändern und Entfernen von Entitäten, etwa mit `/summon` oder `/kill`. `ACT_ARRIVE` verhindert die Ankunft per Teleportbefehl, beim Beitritt oder beim Respawn. Wer dort dem Spiel beitreten oder respawnen würde, landet stattdessen am Weltspawn. `ACT_HEAL` und `ACT_HUNGER` unterbinden natürliche Heilung und Hunger auch für Mitglieder. Mit `mobs` beschränkst du die Spawnregeln auf bestimmte Entitätstypen. Gibst du dem Bereich ein `tag`, benachrichtigt `"player_boxes_changed"` dein Plugin jedes Mal, wenn ein Spieler den Bereich betritt oder verlässt, unabhängig davon, wie er die Grenze überquert. Um im Einzelfall selbst zu entscheiden, brich `"block_break"`, `"block_place"`, `"player_interact_block"`, `"player_interact_entity"` oder [`"player_attack_entity"`](events.md) ab.
+
+Ab API 1.40 kann ein Schutzbereich auf bestimmte Dinge beschränkt sein. `types` nennt Blöcke, Entitätstypen und Gegenstände oder nach einem `#` deren Tags, auch solche eines Plugins. Alles, was der Bereich festlegt, gilt dann nur dafür oder mit `all_but` für alles andere. Über den Rest entscheiden Bereiche mit niedrigerer Priorität. So kann ein Grundstück das Bauen verbieten und trotzdem allen erlauben, Fackeln aufzustellen. Dafür legst du einen zweiten Bereich darüber, den `Guard.about` aus dem ersten erstellt. Bei Mobs und Explosionen kommt es auf die Entität an, die dahintersteht. Bei Vorgängen der Welt kommt es auf den Block an, der wächst, sich ausbreitet, abstirbt oder schmilzt, oder auf das, was an seiner Stelle entsteht. Womit ein Spieler baut, was er platziert oder verändert, betrifft sowohl den Gegenstand als auch den Block oder die Entität. Es genügt, wenn eines davon in `types` steht. Spielt der Gegenstand keine Rolle, etwa beim Einstellen eines Verstärkers, beim Drehen eines Gegenstands im Rahmen oder beim Sitzen auf einem Kissen, zählt nur der Block oder die Entität. Dasselbe gilt für das Abbauen, Schlagen, Öffnen und Benutzen. Eine leere Liste betrifft nichts. `all_typed` enthält die Ursachen, die ein solcher Bereich nennen darf. Bei einer anderen schlägt `set_guards` mit `bad_argument` fehl. Ein Name, den der Server nicht kennt, betrifft nichts. Tags richten sich nach `/reload`.
+
+Verwende `types`, um eigene Mobs eines Plugins vor Angriffen durch Spieler zu schützen. Wie in 1.0 schützen Bereiche ohne `types` Objekte mit `pickable` über `ACT_BREAK` und `ACT_PLACED_HURT` weiterhin vor direkten Treffern und Projektilen. Tags und Namen wie `:bat` gelten nur in `types`. Die alte Liste `mobs` nimmt weiterhin Entitätstyp-IDs nur für das Spawnen entgegen. Zum Limit von 65.536 Namen pro Aufruf zählen nur Listen, die `types` verwendet. Jede gemeinsam genutzte Liste zählt einmal.
+
+Einige übliche Flags von Regions-Plugins lassen sich so als Schutzbereiche ausdrücken:
+
+| Flag | Ursache | `types` |
+| --- | --- | --- |
+| `enderman-grief` | `CAUSE_MOB` | `minecraft:enderman` |
+| `snowman-trails` | `CAUSE_MOB` | `minecraft:snow_golem` |
+| `snow-fall` | `CAUSE_FREEZE` | `minecraft:snow`, `minecraft:powder_snow_cauldron` |
+| `ice-form` | `CAUSE_FREEZE` | `minecraft:ice` |
+| `leaf-decay` | `CAUSE_DECAY` | `#minecraft:leaves` |
+| `crop-growth` | `CAUSE_GROWTH` | `#minecraft:crops` |
+| `sleep` | `ACT_USE` | `#minecraft:beds` |
+| `lighter` | `ACT_BUILD` | `minecraft:flint_and_steel`, `minecraft:fire_charge` |
+| `item-frame-rotation` | `ACT_BUILD` | `minecraft:item_frame`, `minecraft:glow_item_frame` |
+| `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
+| `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
+
+Der Server prüft einen Bereich für den Block, den ein Spieler abbaut oder platziert, samt dessen anderer Hälfte, aber nicht für das, was dabei mit verschwindet. Schützt ein Bereich Schilder, Fackeln oder Schienen, kann jemand trotzdem den Block darunter oder dahinter abbauen, sodass sie herunterfallen. Schützt er niedriges Gras, Schnee oder Wasser, kann jemand trotzdem hineinbauen. Nenne auch die tragenden Blöcke oder brich `"block_break"` und `"block_place"` ab. Macht ein anderes Plugin in `"block_place"` aus einem Block etwas anderes, folgt keine erneute Prüfung. Einen Creeper anzuzünden ist `ACT_USE_ENTITY` und betrifft den Creeper. `lighter` verhindert das also nicht.
+
+Einen Gegenstand in einen Rahmen zu legen und ihn dort zu drehen, ist dieselbe Aktion. Dasselbe gilt für das Reiten und Füttern eines Mobs. Verhindert ein Bereich das Wachsen von `#minecraft:logs`, entsteht ein Baum ohne Stamm. Nenne den Setzling, um das Wachstum ganz zu verhindern. Hinter der Explosion eines Betts oder Seelenankers steht keine Entität. Nur ein Bereich mit `all_but` oder ohne `types` verhindert sie.
+
+`joined` fasst Bereiche mit derselben Nummer für `deny_from_outside` zu einem Ort zusammen. Wasser, Lava und Kolben gelangen dann von einem in den anderen, aber weiterhin nicht von anderswo hinein. Das ist für Grundstücke aus mehreren Bereichen gedacht. Bereiche eines anderen Plugins mit derselben Nummer bleiben von deinen getrennt.
+
+`message` ist reiner Text. Für Farben, Übersetzungen oder einen Hover-Text übergibst du stattdessen `text` mit einer Komponente, etwa `try Text.parse("<red>This plot is taken").component(ctx)`. Ein `translate` mit `fallback` zeigt jedem Spieler seine eigene Sprache, sofern ein Ressourcenpaket sie enthält. Der Server sendet die Komponente bei jedem abgelehnten Klick erneut. Halte sie daher kurz. Bei einem `text` über 64 KiB schlägt `set_guards` mit `bad_argument` fehl.
+
+`read_guards` liefert die Schutzbereiche dieses Plugins in der Form, die `set_guards` erwartet, beginnend mit der höchsten Priorität. Damit prüfst du, was in einer Welt nach einem Neustart noch vorhanden ist. Auch für ein Plugin, das selbst nichts speichert, ist die Funktion gedacht. Sie liefert den aktuell gültigen Stand, also nicht das, was derselbe Aufruf gerade gesetzt hat. Da sie jedes Mal alle Bereiche liest, rufe sie nicht in jedem Tick auf.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{read_guards, set_guards}
+
+@plugin(id: "signs", name: "Signs", version: "0.1.0", api: "1.40")
+pub struct Signs {
+    sign: Sign
+}
+
+@command("sign")
+pub fn sign(ctx: RegionCtx) -> Text ! Text {
+    let count = match repaint(ctx) { ok(n) => n, err(e) => fail Text.plain("failed {e.code}") }
+    return Text.plain("{count} boxes")
+}
+
+// Puts one message on every box this plugin has in the world.
+fn repaint(ctx: RegionCtx) -> usize ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    var mine = try read_guards(ctx, world)
+    let text = try Text.parse("<red>This plot is taken").component(ctx)
+    for i in 0..mine.guards.len() { mine.guards[i].text = text.copy() }
+    try set_guards(ctx, world, mine.guards, mine.members, mine.exempt)
+    return mine.guards.len()
+}
+```
+
+Schutzbereiche unterscheiden keine Schadensarten. Das kann [`"entity_damage"`](events.md). Brich in diesem Fall stattdessen dieses Ereignis ab. Das folgende Beispiel legt ein Grundstück mit zwei Bereichen und zwei Ausnahmen an:
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{ACT_BUILD, ACT_USE, CAUSE_MOB, Guard, all_fluids, all_player_acts, mask_of, set_guards}
+
+@plugin(id: "plots", name: "Plots", version: "0.1.0", api: "1.40")
+pub struct Plots {
+    plot: Plot
+}
+
+@command("plot")
+pub fn plot(ctx: RegionCtx) ! Text {
+    match lay_out(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn lay_out(ctx: RegionCtx) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let house = Guard {
+        min: BlockPos { x: 0, y: -64, z: 0 },
+        max: BlockPos { x: 31, y: 319, z: 31 },
+        deny: all_player_acts(),
+        deny_from_outside: all_fluids(),
+        message: "This plot is taken",
+        joined: 1,
+    }
+    // Water may run from the house into the garden, but not in from the street.
+    var garden = house.copy()
+    garden.min.x = 32
+    garden.max.x = 47
+    // Anyone may put down torches and beds in the house, and sleep there.
+    var guests = house.about(["minecraft:torch", "#minecraft:beds"], allow: mask_of([ACT_BUILD, ACT_USE]))
+    guests.priority = 1
+    // Endermen leave the garden alone. A snow golem still leaves its trail.
+    let endermen = garden.about(["minecraft:enderman"], deny: mask_of([CAUSE_MOB]))
+    try set_guards(ctx, world, [house, garden, guests, endermen])
+}
+```
 
 `watch_changes` protokolliert ab diesem Zeitpunkt jede Blockänderung in der Welt. Solange `data` nicht falsch ist, erfasst die Funktion auch Änderungen an Behälterplätzen und Blockentitätsdaten. Jeder Eintrag nennt die Ursache und, soweit bekannt, den verantwortlichen Spieler oder die Entität, das Plugin und den auslösenden Block. Bei Befehlen steht dort der Spieler, der den Befehl ausgeführt hat. Die Weltgenerierung wird nicht protokolliert. Mit `items` verfolgst du anhand der UUID aus `ItemIds.of` auch, wann Gegenstände in die Welt gelangen, aufgesammelt werden, mit anderen Stapeln verschmelzen oder verloren gehen. Wirft ein Spieler etwas weg, baut einen Block ab oder tötet einen Mob im Nahkampf, gilt er als Ursache für die jeweiligen Drops. Nur geworfene Gegenstände haben einen `thrower` in ihren `ItemIds`. Das ist der Spieler oder Mob, der sie geworfen hat. Ist ein Spieler die Ursache, aber nicht der `thrower`, hat ein Mob seinetwegen den Gegenstand geworfen, etwa ein Hilfsgeist oder ein Kupfergolem. Beim Durchqueren eines Portals verzeichnet das Protokoll in der einen Welt einen Verlust und in der anderen einen neuen Gegenstand, jeweils mit `CAUSE_PORTAL`. Der Werfer bleibt erhalten. Bei einem Weltwechsel durch einen Befehl oder ein Plugin gilt dieser Befehl bzw. dieses Plugin als Ursache. Mit `entities` erfasst du außerdem das Platzieren und Entfernen von Rahmen, Gemälden, Rüstungsständern, Booten, Loren und Endkristallen samt den Daten für die Wiederherstellung.
 

@@ -3536,4 +3536,12 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
     return t->block_shape(t->host, ctx, state, kind, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_world_guards_read(uint64_t ctx, uint64_t world, int64_t from, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 437u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_guards_read) + sizeof(t->world_guards_read) || t->world_guards_read == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_guards_read(t->host, ctx, world, from, out_ptr, out_cap);
+}
+
 #endif
