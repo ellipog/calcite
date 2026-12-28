@@ -188,7 +188,7 @@ Ved siden av `mob` kan en slik type ha `callbacks` (bare `interact`), `category`
 - **Mobgrensene** teller den i `category` (standard er basens). Den dukker ikke opp av seg selv.
 - **Klienter** ser basen, med mindre de kjenner typen gjennom ID-tilordningen sin.
 
-Kall og registreringer som tar ID-en dens, og `interact`-callbacken kom med API 1.51.
+Kall og registreringer som tar ID-en dens, og `interact`-callbacken kom med API 1.49.
 
 Attributter lagres med hver mob, så en endret definisjon gjelder bare for dem som lages etterpå.
 

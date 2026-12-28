@@ -188,7 +188,7 @@ Utöver `mob` kan en sådan typ ha `callbacks` (enbart `interact`), `category`, 
 - **Mobbgränserna** räknar den i dess `category` (standard är basens). Den dyker inte upp av sig själv.
 - **Klienter** ser basen, om de inte känner till typen genom sin ommappning.
 
-Anrop och anspråk som tar dess ID, och återanropet `interact`, kom med API 1.51.
+Anrop och anspråk som tar dess ID, och återanropet `interact`, kom med API 1.49.
 
 Attribut sparas med varje mobb, så en ändrad definition gäller bara dem som skapas efteråt.
 
