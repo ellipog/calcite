@@ -12,9 +12,10 @@ import nbt.tag.{Tag}
 import protocol.play.{DEBUG_ENTITY_BLOCK_INTERSECTIONS}
 import random.legacy.{LegacyRandom}
 import registry.builtin.{builtin_entries}
-import registry.registries.{Registries}
+import registry.registries.{Registries, builtin_registries}
 import rig.registries.{load_vanilla}
 import server.level.{Level, SPAWN_RADIUS}
+import server.log.{Entry}
 import test.cal_2849.{ask_before, asked, flat_level, flat_level_over, flat_level_under, kinds, make_level, state}
 import world.attributes.{Wearing}
 import world.block_flags.{state_flags}
@@ -29,11 +30,12 @@ import world.entities.{Entities, StackSizes}
 import world.experience_orb.{Follower}
 import world.falling_block.{FallingBlock}
 import world.game_events.{post}
-import world.inside.{Acted, InsideFacts, Movement, inside_told_for}
+import world.inside.{Acted, InsideFacts, Movement, inside_told_by, inside_told_for}
 import world.item_entity.{ItemEntity}
 import world.item_tracker.{Tracker as ItemTracker}
 import world.level_writer.{UPDATE_ALL}
 import world.living.{LivingFacts}
+import world.loot.{Loot}
 import world.mob.{Mob, SLIME}
 import world.movement.{MovementStates}
 import world.pos.{ChunkPos}
@@ -703,6 +705,104 @@ fn asks_in_order(w: World, r: Registries) {
     println("ok asks in order")
 }
 
+// A drop is a quarter of a block wide. Its centre stays in one block
+// while its box can occupy four. Start just before a merge check.
+fn seam_item(x: f64, z: f64) -> ItemEntity {
+    var e = ItemEntity.moving(1, 6201i64, x, -60.0, z, stone(), 0.0, 0.0, 0.0)
+    e.body.first_tick = false
+    e.body.on_ground = true
+    e.body.support = some((i32.saturate(x.floor()), -61, i32.saturate(z.floor())))
+    e.body.last_moves = [Movement { from: (x, -60.0, z), to: (x, -60.0, z) }]
+    e.body.tick_count = 39
+    e.pickup_delay = 3
+    e.age = 5992
+    return e
+}
+
+// The intersections view requests a full tick. Compare the cache before
+// merging and after the second fluid check, including pending tickets.
+fn seam_turn(w: World, level: mut Level, e: mut ItemEntity, seed: i64, whole: bool) -> (String, bool) {
+    level.debug_views.server_enabled[usize.wrap(DEBUG_ENTITY_BLOCK_INTERSECTIONS)] = whole
+    ask_before(level, seed)
+    var sounds = List<EntitySound>()
+    e.tick_moving(w.f, w.m, w.t, w.types, Plain {}, level, -64, false, mut sounds)
+    let quick = e.resting_air_fast
+    let before = "{asked(level)} {e.pickup_delay} {e.merge_due} {e.can_try_merge()}"
+    e.tick_after(w.f, w.t, level, false, mut sounds)
+    let b = e.body.copy()
+    let pos = "{b.x.to_bits()} {b.y.to_bits()} {b.z.to_bits()} {b.vx.to_bits()} {b.vy.to_bits()} {b.vz.to_bits()}"
+    let hit = "{b.on_ground} {b.support} {b.horizontal_collision} {b.vertical_collision} {b.vertical_below} {b.no_physics} {b.stuck}"
+    let after = "{b.in_water} {b.water.to_bits()} {b.needs_sync} {b.removed} {b.random.raw_seed()} {b.tick_count} {sounds.len()}"
+    return ("{before} {pos} {hit} {after} {asked(level)}", quick)
+}
+
+fn seam_pair(w: World, level: mut Level, e: mut ItemEntity, whole: mut ItemEntity, seed: i64) -> bool {
+    let (want, slow) = seam_turn(w, mut level, mut whole, seed, true)
+    let (got, quick) = seam_turn(w, mut level, mut e, seed, false)
+    check(not slow and got == want and e.saved() == whole.saved(), "drop at {whole.body.x}, {whole.body.z}, turn {seed}:\n{got}\nstep by step\n{want}")
+    return quick
+}
+
+fn seam_loaded(e: ItemEntity) -> ItemEntity {
+    let Tag.Compound(saved) = e.saved() else panic("missing drop")
+    var lines = List<Entry>()
+    let back = ItemEntity.loaded(1, 6202i64, saved, some(saved["Item"].copy()), mut lines) else panic("lost drop")
+    check(lines.is_empty(), String("could not read saved drop"))
+    return back
+}
+
+fn item_seams(w: World, r: Registries) {
+    var quick = 0
+    for rains in [false, true] {
+        var level = ticking_level(w.f, r, 6201)
+        level.debug_views.ready()
+        if rains { rain_on(mut level) }
+        for (x, z) in [(4.02, 6.35), (4.02, 6.95), (4.5, 6.95), (-4.02, -6.95), (4.125, 6.5), (4.12499995, 6.5), (0.01, -0.01), (15.99, 16.01)] {
+            var e = seam_item(x, z)
+            var whole = e.copy()
+            for turn in 0..8 {
+                if turn == 4 {
+                    e = seam_loaded(e)
+                    whole = seam_loaded(whole)
+                }
+                if seam_pair(w, mut level, mut e, mut whole, 6200i64 + i64(turn)) { quick += 1 }
+                check(e.pickup_delay == (2 - turn).max(0) and e.age == 5993 + turn and e.body.removed == (turn == 7), "drop clock at {turn}")
+                if turn < 4 { check(e.merge_due == (turn == 0), "merge at {turn}") }
+            }
+        }
+        // Change only the cell under or beside the overhang, between
+        // two turns on which the item would normally stay in place.
+        for (y, name) in [(-60, "stone"), (-60, "water"), (-60, "cobweb"), (-61, "ice"), (-61, "oak_fence")] {
+            var e = seam_item(4.02, 6.35)
+            var whole = e.copy()
+            _ = seam_pair(w, mut level, mut e, mut whole, 6210)
+            let old = level.collision_state(3, y, 6) else panic("missing floor")
+            check(level.set_block(3, y, 6, state(w.f, name), UPDATE_ALL), "missing {name}")
+            for i in 1i64..4 { _ = seam_pair(w, mut level, mut e, mut whole, 6210 + i) }
+            check(level.set_block(3, y, 6, old, UPDATE_ALL), "could not clear {name}")
+        }
+    }
+    // A hopper can collect the part hanging over the edge while the
+    // player's pickup delay still runs. Merely touching its face misses.
+    var level = ticking_level(w.f, r, 6202)
+    level.debug_views.ready()
+    level.loot = some(Shared(Loot.new(Shared(Registries { synced: [], builtin: builtin_registries() }))))
+    for (x, z, taken) in [(4.125, 6, false), (4.02, 9, true)] {
+        var e = seam_item(x, f64(z) + 0.5)
+        var whole = e.copy()
+        _ = seam_pair(w, mut level, mut e, mut whole, 6220)
+        check(level.set_block(3, -61, z, state(w.f, "hopper"), UPDATE_ALL), String("missing collector"))
+        check(e.pickup_delay == 2, String("drop became collectible by a player early"))
+        var drops = Entities.new()
+        drops.add(e)
+        level.game_time += 1
+        level.lend_hopper_world(drops)
+        level.tick_block_entities()
+        check(level.hopper_world_dirty() == taken and (level.block_entity_int(3, -61, z, "TransferCooldown") == some(8)) == taken, "collector at {z}, centre {x}")
+    }
+    println("ok item seams, {quick} quick turns")
+}
+
 // Slimes on the ground of a flat world nobody has built in, near the edges of chunks and in the middle, in the
 // dry and in the rain: where they go, and what the chunk cache holds after each tick. Then very large ones,
 // some beside a chunk that's been built in, and some over water under the ground (CAL-3225).
@@ -809,6 +909,51 @@ fn slimes_in(w: World, level: mut Level, name: str, rounds: i64, sizes: List<i32
     }
     println("slimes, {name}: {quick} quick ticks of {ticks}, {biomes[0]} ask for a biome")
     return (quick, ticks, biomes[0], biomes[1])
+}
+
+// A wall in the same section, outside a mob's walk. The walk still asks
+// for the chunk once, even if no individual blocks need to be visited.
+fn air_beside_wall(w: World, r: Registries) {
+    var level = ticking(flat_level(w.f, r, 3242))
+    let wall_state = state(w.f, "stone")
+    for x in [-9, 7] {
+        for y in -60..=-58 {
+            check(level.set_block(x + 5, y, 7, wall_state, UPDATE_ALL), String("missing wall"))
+        }
+        let moves: List<Movement> = [Movement { from: (f64(x) + 0.95, -60.0, 7.9), to: (f64(x) + 1.1, -60.0, 8.1), asked: some((0.15, 0.0, 0.2)) }]
+        for seed in 0i64..8 {
+            var ran = List<String>()
+            for debug in [true, false] {
+                ask_before(level, seed)
+                level.prime_chunk(x >> 4, 0)
+                let (inside, said) = inside_told_by(w.f, level, moves, 0.9f32, 1.4f32, none, 0.0, debug)
+                check(inside.is_empty() and said.met.is_empty() != debug, String("walk next to a wall"))
+                ran.push(asked(level))
+            }
+            check(ran[0] == ran[1], String("the empty walk changed reads"))
+        }
+        level.clear_reads()
+        level.clear_pending_chunk_tickets()
+        level.prime_chunk(x >> 4, 0)
+        check(level.read_air(x, -60, 7, x + 1, -58, 8), String("the wall ruled out nearby air"))
+        let once = asked(level)
+        level.clear_reads()
+        level.clear_pending_chunk_tickets()
+        _ = level.collision_state(x, -60, 7)
+        check(once == asked(level), String("the box didn't ask for its chunk once"))
+        for (dx, y, z) in [(0, -60, 7), (1, -59, 7), (1, -58, 8)] {
+            check(level.set_block(x + dx, y, z, wall_state, UPDATE_ALL), String("missing obstruction"))
+            level.prime_chunk(x >> 4, 0)
+            level.clear_reads()
+            level.clear_pending_chunk_tickets()
+            let before = asked(level)
+            check(not level.read_air(x, -60, 7, x + 1, -58, 8), String("skipped an occupied cell"))
+            check(before == asked(level), String("a failed check asked for the chunk"))
+            check(level.set_block(x + dx, y, z, 0u32, UPDATE_ALL), String("couldn't clear obstruction"))
+            level.prime_chunk(x >> 4, 0)
+            check(level.read_air(x, -60, 7, x + 1, -58, 8), String("a cleared cell stayed occupied"))
+        }
+    }
 }
 
 // A length from -1.5 to 1.5.
@@ -1095,7 +1240,9 @@ pub fn main() {
     one_by_one(w, r)
     in_the_rain(w, r)
     asks_in_order(w, r)
+    item_seams(w, r)
     inside_in_order(w, r)
+    air_beside_wall(w, r)
     slimes(w, r)
     over_edges(w, r)
     rest_over_edges(w, r)

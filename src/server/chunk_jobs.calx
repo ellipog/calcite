@@ -56,7 +56,7 @@ import server.holding.{HELD_ENTRY, Holding, PASSED, REFUSED, Retry}
 import server.i18n.{CardLine, Locale, ParkEvent, ParkFailure, ParkLine, SearchState, Searcher}
 import server.log.{Entry, Look}
 import server.search_wait.{SearchLog}
-import server.threads.{here, readers_at_once, savers_at_once}
+import server.threads.{MAX_IO_WORKERS_BULK, here, readers_at_once, savers_at_once}
 import server.unstored.{GoneBack, Unstored}
 import std.c.{CLibrary}
 import std.env.{os}
@@ -937,6 +937,15 @@ pub struct SavedChunk {
     /// The chunk, shared, as nothing changes it once it's made: what saves it and what reads it
     /// share it too, and copying a `SavedChunk` doesn't copy it.
     pub chunk: Shared<Chunk>
+    pub flat_template: bool = false
+    /// Bounds of the shared chunk while held in a level. Zero sections means
+    /// they haven't been filled in, since a chunk always has 1 to 254.
+    pub sections_cached: u8 = 0u8
+    pub min_y_cached: i32 = 0
+    pub single_biome_cached: i32 = -2
+    pub ticking_mask_cached: u64 = 0u64
+    /// `chunk`'s `TickBits`, while the level that holds it ticks it (CAL-3062).
+    pub tick_bits: Shared<TickBits>? = none
     /// Which of its sections, from the bottom, its save lists, which its points of interest are
     /// checked against as it's read, `SerializableChunkData.read` (CAL-960); none for one the
     /// generator made.
@@ -993,13 +1002,13 @@ pub struct SavedChunk {
     /// spawns them (D584).
     pub lit_only: bool = false
     pub unspawned: bool = false
-    /// What its upgrade from before 1.13 left to do, `UpgradeData`, done as it starts to tick
-    /// and then let go of, as `postProcessGeneration` does it (CAL-74).
-    pub upgrade: Upgrade? = none
     /// Whether the generator made it again below zero up to `minecraft:spawn` or past it, or it
     /// was saved lit before it was full still to be made again, with `below_zero_retrogen`, so
     /// its mobs aren't spawned, `isUpgrading` (CAL-74, CAL-1149).
     pub upgrading: bool = false
+    /// What its upgrade from before 1.13 left to do, `UpgradeData`, done as it starts to tick
+    /// and then let go of, as `postProcessGeneration` does it (CAL-74).
+    pub upgrade: Upgrade? = none
     /// Where the generator made it, the places of its block entities in the order its
     /// `ProtoChunk`'s map gives them, which the level puts them in the chunk's map in, as the
     /// `LevelChunk` made of it does (CAL-1212).
@@ -1012,11 +1021,6 @@ pub struct SavedChunk {
     /// their UUIDs, each at its place, `named_entities`, till the server takes the chunk in
     /// (CAL-2837).
     pub named: List<Tag?> = List<Tag?>()
-    pub flat_template: bool = false
-    pub single_biome_cached: i32 = -2
-    pub ticking_mask_cached: u64 = 0u64
-    /// `chunk`'s `TickBits`, while the level that holds it ticks it (CAL-3062).
-    pub tick_bits: Shared<TickBits>? = none
 }
 
 /// A chunk read lit before it was full, `loaded`, as one saved: its mobs still to spawn where the
@@ -3128,6 +3132,10 @@ impl Task for IoThread {
         }
     }
 }
+
+// How many of a full save's chunks there are for each saver it starts: one takes about 0.4 ms, and a
+// thread's start less than that many take.
+const SAVES_A_SAVER: usize = 16
 
 const SAVE_POINT_WAIT_NS: u64 = 2000000000
 
@@ -6091,7 +6099,8 @@ fn byte_count(bytes: List<u8>?) -> usize {
 
 // Writes the chunks waiting, then tells the generator's thread which `(key, gen)` pairs are on
 // the disk and which failed: not those whose write failed, when each logs vanilla's `IOWorker`
-// line in `logged`. Anvil's write fails every chunk of it at once, as a region file's write does.
+// line in `logged`. With Anvil that's every chunk of a region file that can't be written, or of the whole
+// write without `sync-chunk-writes`.
 // Each entry carries its save generation so the generator never lets an older flush acknowledge a
 // newer parked save (CAL-1879), and its monotonic IO write generation so an older held write never
 // clears a newer unresolved write failure (CAL-1761).
@@ -12684,6 +12693,10 @@ pub struct ChunkJobs {
     saves: Receiver<Work>
     to_saves: Sender<Work>
     savers: usize = 0
+    // How many of them a full save under way started, `full_save`.
+    full_savers: usize = 0
+    // How many the last full save started, which stays after it.
+    full_started: usize = 0
     save_tables: Shared<SaveTables>? = none
     worker_fence_id: u64 = 0
     stop_savers: usize = 1
@@ -13295,19 +13308,24 @@ impl ChunkJobs {
     /// The biome source's biomes at the quarts `quarts`, by a worker, waited for (CAL-167); -1
     /// for each where there's no generator.
     pub fn noise_biomes(mut self, quarts: List<(i32, i32, i32)>) -> List<i32> {
-        self.start()
-        self.start_gen()
         var none_there = List<i32>()
         for _ in quarts {
             none_there.push(-1)
         }
-        let held = self.to_gen.take() else return none_there
-        var g = held
-        var back = Receiver<List<i32>>()
-        g.send(GenIn.Sample(SampleAsk { quarts: quarts.copy(), reply: back.sender() }))
-        self.to_gen = some(g)
+        var back = self.noise_biomes_later(quarts) else return none_there
         let _rush = self.rush()
         return back.wait() ?? none_there
+    }
+
+    pub fn noise_biomes_later(mut self, quarts: List<(i32, i32, i32)>) -> Receiver<List<i32>>? {
+        self.start()
+        self.start_gen()
+        let held = self.to_gen.take() else return none
+        var g = held
+        let back = Receiver<List<i32>>()
+        g.send(GenIn.Sample(SampleAsk { quarts: quarts.copy(), reply: back.sender() }))
+        self.to_gen = some(g)
+        return some(back)
     }
 
     /// Asks which chunks `region`'s file has.
@@ -13545,6 +13563,46 @@ impl ChunkJobs {
         if self.savers > before {
             self.notify_gen_saver_count()
         }
+    }
+
+    /// A full save is about to hand over `count` chunks and waits till they're on the disk, with the tick
+    /// thread, so the savers may take its processors: as many as a stop has, one for each
+    /// `SAVES_A_SAVER` chunks. It starts `most` at most, the level's share of a save of several, as in
+    /// `FlushSavers`. `full_save_done` ends those again.
+    pub fn full_save(mut self, count: usize, most: usize = MAX_IO_WORKERS_BULK) {
+        self.full_started = 0
+        if self.close_requested { return }
+        let want = self.stop_savers.min((count + SAVES_A_SAVER - 1) / SAVES_A_SAVER)
+        let more = want.saturating_sub(self.savers).min(most)
+        if more == 0 { return }
+        self.start()
+        let tables = self.ensure_save_tables()
+        for _ in 0..more {
+            self.add_saver(tables.copy())
+        }
+        self.full_savers += more
+        self.full_started = more
+        self.notify_gen_saver_count()
+    }
+
+    /// The full save's chunks are on the disk: ends the savers `full_save` started, each after what it was
+    /// handed before, so play has as many as it had.
+    pub fn full_save_done(mut self) {
+        // A fence counts the workers there are, and a close ends them all.
+        if self.full_savers == 0 or self.fence_open or self.close_requested { return }
+        // A generator's thread needs one, as in `retire_when_quiet`.
+        let keep = if self.gen == none and self.to_gen != none { 1usize } else { 0usize }
+        let spare = self.full_savers.min(self.savers.saturating_sub(keep))
+        self.full_savers = 0
+        if spare == 0 { return }
+        self.to_asks.send(Ask.Retire(0, spare))
+        self.savers -= spare
+        self.notify_gen_saver_count()
+    }
+
+    /// How many savers the last full save started, `full_save`.
+    pub fn full_save_started(self) -> usize {
+        return self.full_started
     }
 
     /// How many saver threads have started.
@@ -13807,6 +13865,7 @@ impl ChunkJobs {
         self.to_asks.send(Ask.Retire(readers, savers))
         self.started -= readers
         self.savers -= savers
+        self.full_savers = 0
         // A generator's thread not started is told how many there are as it starts.
         if savers > 0 and gen_started {
             self.notify_gen_saver_count()

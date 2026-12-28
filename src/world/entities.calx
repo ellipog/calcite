@@ -2909,6 +2909,9 @@ pub struct Entities {
     /// Whether plugins hear of hurts or heals this tick, which they're asked about in the middle of a
     /// turn: every mob then ticks on the server's thread. Set with `combat_claims` (CAL-2822).
     pub plugins_hear: bool = false
+    /// A listener for armor wear only needs a callback during a hurt
+    /// on a wolf or horse with body armor.
+    pub hears_body_wear: bool = false
     /// With `--crash-test entity=NAME`, the custom name of an entity that panics as its tick
     /// begins, for the crash rig (CAL-1045).
     pub crash_test: String? = none
@@ -4906,6 +4909,7 @@ impl Entities {
         if a.living.body.portal_process != none {
             return false
         }
+        if self.hears_body_wear and a.living.body_armor_hurts and BODY_SLOT < a.living.equipment.len() and a.living.equipment[BODY_SLOT] != none { return false }
         let has_equip = wears_any(a.living.equipment) or wears_any(a.located_worn)
         if has_equip and (a.species == SULFUR_CUBE or any_worn_enchanted(a.living.equipment, items) or any_worn_enchanted(a.located_worn, items)) {
             return false
@@ -6713,26 +6717,52 @@ impl Entities {
         return w
     }
 
+    // An upper bound only: some carts and boats have no chest, and colliders
+    // include shulkers and happy ghasts. A reader can still see a departed
+    // row after removal from the live indices. Keep its original traversal.
+    fn hopper_candidate_count(self) -> usize? {
+        if self.cut_active or self.running != none or self.at.reader != none or self.shot_cause != none {
+            return none
+        }
+        return some(self.item_ids.len() + self.cart_ids.len() + self.collider_ids.len())
+    }
+
+    fn include_hopper_row(self, row: usize?, bounds: mut Aabb?) {
+        let i = row else return
+        let e = self.stores[self.source(i)].rows[self.offset[i]] else return
+        let entity = e.value else return
+        let box = match entity {
+            Entity.Item(it) => it.body.bounding_box(),
+            Entity.Cart(c) => if c.has_chest() { c.body.bounding_box() } else { return },
+            Entity.Boat(b) => if b.has_chest() { b.body.bounding_box() } else { return },
+            _ => return,
+        }
+        bounds = some((bounds ?? box).minmax(box))
+    }
+
     /// Reject distant fields without first collecting all their ticker positions.
     /// The normal section query still decides visibility and order.
     pub fn hopper_bounds(self, hoppers: usize) -> (bool, Aabb?) {
         if self.len() == 0 or self.chunk_sections.is_empty() {
             return (false, none)
         }
+        var bounds: Aabb? = none
+        if let n = self.hopper_candidate_count() {
+            if n == 0 { return (false, none) }
+            // Keep the old traversal for several targets where narrowing the
+            // positions could change the order of the returned loan.
+            if n == 1 or (self.home.len() < hoppers and n <= self.home.len() / 4) {
+                for id in self.item_ids { self.include_hopper_row(self.at.get(id), mut bounds) }
+                for id in self.cart_ids { self.include_hopper_row(self.at.get(id), mut bounds) }
+                for id in self.collider_ids { self.include_hopper_row(self.at.get(id), mut bounds) }
+                return (bounds != none, bounds)
+            }
+        }
         if self.home.len() >= hoppers {
             return (true, none)
         }
-        var bounds: Aabb? = none
         for row in 0..self.home.len() {
-            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
-            let entity = e.value else continue
-            let box = match entity {
-                Entity.Item(i) => i.body.bounding_box(),
-                Entity.Cart(c) => if c.has_chest() { c.body.bounding_box() } else { continue },
-                Entity.Boat(b) => if b.has_chest() { b.body.bounding_box() } else { continue },
-                _ => continue,
-            }
-            bounds = some((bounds ?? box).minmax(box))
+            self.include_hopper_row(some(row), mut bounds)
         }
         return (bounds != none, bounds)
     }
@@ -6741,27 +6771,29 @@ impl Entities {
     /// minecarts, and chest boats within ±2 blocks of the given ticking hopper/dropper/crafter
     /// `positions` — avoiding O(N^2) scans and deep-copying hundreds of distant item NBT maps.
     pub fn hopper_world_near(self, positions: List<BlockPos>) -> HopperWorld {
-        if positions.len() <= 16 {
-            return self.hopper_world_near_per_position(positions)
+        let candidates = self.hopper_candidate_count()
+        let limit = candidates ?? self.len()
+        if limit == 0 or positions.len() <= 16 {
+            return self.hopper_world_near_per_position(positions, limit)
         }
-        return self.hopper_world_near_swept(positions)
+        return self.hopper_world_near_swept(positions, candidates != none and limit <= 8)
     }
 
     pub fn hopper_world_near_reference(self, positions: List<BlockPos>) -> HopperWorld {
-        return self.hopper_world_near_per_position(positions)
+        return self.hopper_world_near_per_position(positions, self.len())
     }
 
-    fn hopper_world_near_per_position(self, positions: List<BlockPos>) -> HopperWorld {
+    fn hopper_world_near_per_position(self, positions: List<BlockPos>, limit: usize) -> HopperWorld {
         var w = HopperWorld()
         w.noting = self.noting
         w.noting_held = self.noting_held
-        if positions.is_empty() or self.len() == 0 {
+        if positions.is_empty() or limit == 0 {
             return w
         }
         var seen = OpenHashSet<i32>()
         let kinds = 1 | CARTS | BOATS
         for p in positions {
-            if w.items.len() + w.boxes.len() == self.len() {
+            if w.items.len() + w.boxes.len() == limit {
                 break
             }
             let box = Aabb {
@@ -6804,48 +6836,47 @@ impl Entities {
         return w
     }
 
-    fn hopper_world_near_swept(self, positions: List<BlockPos>) -> HopperWorld {
+    fn hopper_world_near_swept(self, positions: List<BlockPos>, sparse: bool) -> HopperWorld {
         var w = HopperWorld()
         w.noting = self.noting
         w.noting_held = self.noting_held
         if positions.is_empty() or self.len() == 0 {
             return w
         }
-        var by_column = OpenHashMap<i64, List<i32>>(positions.len())
+        // For a few targets a direct intersection test costs less than a
+        // column index. Visit the same sections in the same order either way.
+        let capacity = if sparse { 8usize } else { positions.len() }
+        var by_column = OpenHashMap<i64, List<i32>>(capacity)
         var section_keys = OpenHashSet<i64>()
-        var have_previous_range = false
-        var previous_range = (0, 0, 0, 0, 0, 0)
+        // Nearby rows often visit the same few section ranges. An empty
+        // entry has x0 > x1. Only an exact match skips duplicate insertions.
+        var recent = [(1, 0, 0, 0, 0, 0); 16]
         for p in positions {
-            let reach = Aabb {
-                min_x: f64(p.x) - 2.0,
-                min_y: f64(p.y) - 2.0,
-                min_z: f64(p.z) - 2.0,
-                max_x: f64(p.x) + 3.0,
-                max_y: f64(p.y) + 3.0,
-                max_z: f64(p.z) + 3.0,
-            }
-            let column = hopper_column_key(p.x, p.z)
-            if let ys = mut by_column.find(column) {
-                if not ys.contains(p.y) {
-                    ys.push(p.y)
+            if not sparse {
+                let column = hopper_column_key(p.x, p.z)
+                if let ys = mut by_column.find(column) {
+                    if not ys.contains(p.y) {
+                        ys.push(p.y)
+                    }
+                } else {
+                    by_column.insert(column, [p.y])
                 }
-            } else {
-                by_column.insert(column, [p.y])
             }
 
-            let x0 = section(reach.min_x - 2.0)
-            let y0 = section(reach.min_y - 4.0)
-            let z0 = section(reach.min_z - 2.0)
-            let x1 = section(reach.max_x + 2.0)
-            let y1 = section(reach.max_y + 0.0)
-            let z1 = section(reach.max_z + 2.0)
+            // The search box runs from p - 2 to p + 3. The section query
+            // looks another two to either side and four below it.
+            let x0 = (p.x.max(i32.MIN + 4) - 4) >> 4
+            let y0 = (p.y.max(i32.MIN + 6) - 6) >> 4
+            let z0 = (p.z.max(i32.MIN + 4) - 4) >> 4
+            let x1 = (p.x.min(i32.MAX - 5) + 5) >> 4
+            let y1 = (p.y.min(i32.MAX - 3) + 3) >> 4
+            let z1 = (p.z.min(i32.MAX - 5) + 5) >> 4
             let range = (x0, x1, y0, y1, z0, z1)
-            let repeated_range = have_previous_range and range == previous_range
-            previous_range = range
-            have_previous_range = true
-            if repeated_range {
+            let slot = usize.wrap((x0 & 1) | ((x1 & 1) << 1) | ((z0 & 1) << 2) | ((z1 & 1) << 3))
+            if recent[slot] == range {
                 continue
             }
+            recent[slot] = range
             for sx in x0..=x1 {
                 for sz in z0..=z1 {
                     let ck = ChunkPos { x: sx, z: sz }.pack()
@@ -6868,7 +6899,7 @@ impl Entities {
         let has_players = not self.players_in.is_empty()
         let plain_source = self.commanding or (self.at.reader == none and self.shot_cause == none)
         let all_local = self.running == none or self.commanding
-        var seen = OpenHashSet<i32>(positions.len())
+        var seen = OpenHashSet<i32>(capacity)
         for key in section_keys {
             let sec = self.sections.find(key) else continue
             for (id, cached_idx) in sec {
@@ -6878,6 +6909,14 @@ impl Entities {
                 let idx = self.resolve_section_idx(id, cached_idx) else continue
                 if not all_local {
                     if self.nonlocal(idx) {
+                        continue
+                    }
+                }
+                // As in scan_found_section_cached, avoid chasing the cold
+                // row for unrelated mobs that share a target's section.
+                if sparse and self.reads_hot(idx) {
+                    let h = self.hot[idx]
+                    if h.valid and h.entity_id == id and (h.kind_bit & kinds) == 0 {
                         continue
                     }
                 }
@@ -6893,7 +6932,8 @@ impl Entities {
                     continue
                 }
                 let bounds = box_of(e.value!)
-                if not intersects_hopper_reach(bounds, by_column) or seen.contains(id) {
+                let reached = if sparse { intersects_hopper_positions(bounds, positions) } else { intersects_hopper_reach(bounds, by_column) }
+                if not reached or seen.contains(id) {
                     continue
                 }
                 seen.insert(id)
@@ -9415,6 +9455,60 @@ impl Entities {
     }
 
     /// Adds the boat `b`, as `add` adds an item (CAL-315).
+    /// Reads a single top-level saved field of `id` without full NBT serialization when the
+    /// entity type and field are handled directly. Returns `(false, none)` to fall back to `saved_without_id`.
+    pub fn saved_field(self, id: i32, key: String) -> (bool, Tag?) {
+        if not self.at.contains(id) {
+            return (false, none)
+        }
+        let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return (false, none)
+        let ent = slot.value else return (false, none)
+        let (handled, val): (bool, Tag?) = match ent {
+            Entity.Mob(mb) => {
+                let m = mb.value else return (false, none)
+                if m.species == MANNEQUIN {
+                    return (false, none)
+                }
+                if key == "Health" {
+                    (true, some(Tag.Float(m.living.health())))
+                } else if key == "Air" {
+                    (true, some(Tag.Short(i16.wrap(m.living.air()))))
+                } else {
+                    m.living.body.saved_field(key)
+                }
+            },
+            Entity.Stand(sb) => {
+                let a = sb.value else return (false, none)
+                if key == "Health" {
+                    (true, some(Tag.Float(a.living.health())))
+                } else if key == "Air" {
+                    (true, some(Tag.Short(i16.wrap(a.living.air()))))
+                } else {
+                    a.living.body.saved_field(key)
+                }
+            },
+            Entity.Item(e) => e.body.saved_field(key),
+            Entity.Orb(o) => o.body.saved_field(key),
+            _ => (false, none),
+        }
+        if handled and key == "Pos" and val != none {
+            if let v = self.vehicle_of(id) {
+                let across = match self.place(v) {
+                    some((vx, _, vz)) => some((vx, vz)),
+                    none => match self.part_body(v) {
+                        some(part) => some((part.x, part.z)),
+                        none => none,
+                    },
+                }
+                if let (vx, vz) = across {
+                    let (_, py, _) = self.place(id) ?? (0.0, 0.0, 0.0)
+                    return (true, some(Tag.List([Tag.Double(vx), Tag.Double(py), Tag.Double(vz)])))
+                }
+            }
+        }
+        return (handled, val)
+    }
+
     /// What the entity `id` saves as `saveWithoutId` writes it, without its type, which is never put
     /// in, so its compound grows as vanilla's does (CAL-315); none where it isn't here. What rides
     /// something is saved where that is across, at its own height, `Pos` (CAL-1162).
@@ -13941,23 +14035,44 @@ impl Entities {
         return some((x, z, needs))
     }
 
-    /// Fast `(x, z, needs_settle)` lookup using a cached `Entities.hot` index hint.
-    pub fn track_place_hint(self, id: i32, hint: mut usize) -> (f64, f64, bool)? {
-        if self.reads_hot(hint) {
-            let h = self.hot[hint]
-            if h.valid and h.entity_id == id {
-                let needs = not h.removed and (not h.has_sec or h.sec_key != h.pos_sec_key)
-                return some((h.x, h.z, needs))
-            }
+    /// A tracked entity is still exactly at its snapshot and needs no section move.
+    /// As in `reads_hot`, never answer from a live row for a read of the cut. Leave
+    /// every split turn to `track_place_hint`, which also handles absent and stale rows.
+    @inline
+    pub fn track_still_at(self, id: i32, hint: usize, x: f64, z: f64) -> bool {
+        if self.cut_active or self.debug_no_hot_reads or hint >= self.hot.len() {
+            return false
         }
+        let h = self.hot[hint]
+        return h.valid and h.entity_id == id and (h.removed or (h.has_sec and h.sec_key == h.pos_sec_key)) and h.x.to_bits() == x.to_bits() and h.z.to_bits() == z.to_bits()
+    }
+
+    /// Fast `(x, z, needs_settle)` lookup using a cached `Entities.hot` index hint.
+    @inline
+    pub fn track_place_hint(self, id: i32, hint: mut usize) -> (f64, f64, bool)? {
+        let hot = self.reads_hot(hint) and self.hot[hint].valid
+        if hot and self.hot[hint].entity_id == id {
+            let h = self.hot[hint]
+            let needs = not h.removed and (not h.has_sec or h.sec_key != h.pos_sec_key)
+            return some((h.x, h.z, needs))
+        }
+        return self.resolve_track_place(id, mut hint, hot)
+    }
+
+    // A cold row often still has the right index. Resolve the ID every time, but
+    // only write the hint and check another hot row when the index has changed.
+    @noinline
+    fn resolve_track_place(self, id: i32, hint: mut usize, was_hot: bool) -> (f64, f64, bool)? {
         let idx = self.at.get(id) else return none
-        hint = idx
-        if self.reads_hot(idx) {
+        var hot = was_hot
+        if idx != hint {
+            hint = idx
+            hot = self.reads_hot(idx) and self.hot[idx].valid
+        }
+        if hot {
             let h = self.hot[idx]
-            if h.valid {
-                let needs = not h.removed and (not h.has_sec or h.sec_key != h.pos_sec_key)
-                return some((h.x, h.z, needs))
-            }
+            let needs = not h.removed and (not h.has_sec or h.sec_key != h.pos_sec_key)
+            return some((h.x, h.z, needs))
         }
         let e = self.stores[self.source(idx)].rows[self.offset[idx]] else return none
         let (x, y, z, removed) = settled_place(e.value!) else return none
@@ -20390,6 +20505,9 @@ impl Entities {
                     let flags = collider_flags(e.value!)
                     track_collider = flags.0
                     has_hard = flags.1
+                } else {
+                    // A lent boat still has a handle and can return later this tick.
+                    track_collider = true
                 }
             }
             if track_collider {
@@ -40863,6 +40981,16 @@ impl DispenserFronts {
 // Whether `b` meets the box a block wider on each side than the block at x, y, z.
 fn beside(x: i32, y: i32, z: i32, b: Aabb) -> bool {
     return b.intersects(f64(x) - 1.0, f64(y) - 1.0, f64(z) - 1.0, f64(x) + 2.0, f64(y) + 2.0, f64(z) + 2.0)
+}
+
+fn intersects_hopper_positions(bounds: Aabb, positions: List<BlockPos>) -> bool {
+    for p in positions {
+        let (x, y, z) = (f64(p.x), f64(p.y), f64(p.z))
+        if bounds.intersects(x - 2.0, y - 2.0, z - 2.0, x + 3.0, y + 3.0, z + 3.0) {
+            return true
+        }
+    }
+    return false
 }
 
 fn intersects_hopper_reach(bounds: Aabb, by_column: OpenHashMap<i64, List<i32>>) -> bool {

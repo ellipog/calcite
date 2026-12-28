@@ -28,8 +28,10 @@ module world.menu
 import java.fraction.{Fraction, ZERO}
 import nbt.tag.{Tag}
 import protocol.wire.{DecodeError, Reader}
+import registry.codec.{same}
 import registry.components.{CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH, SHULKER_STACK_DEPTH}
 import registry.craft_answers.{CraftAsk}
+import registry.pending_enchantments.{same_inactive}
 import world.strict_stack.{template_created}
 import world.anvil.{Anvil, remove_component}
 import world.enchanting_table.{enchantable}
@@ -202,6 +204,14 @@ pub struct Slots {
     pub broadcast: bool = false
     /// An anvil's menu's name typed, cost and what taking its result takes (CAL-338).
     pub anvil: Anvil = Anvil()
+    /// A grindstone or smithing table whose next result awaits plugins after the click.
+    pub watched: bool = false
+    /// The least and most experience for a grindstone, or none for vanilla.
+    pub ground: (i32, i32)? = none
+    /// Template and addition counts for the current smithing result, or none for vanilla.
+    pub smith_cost: (i32, i32)? = none
+    /// Whether a plugin changed the result or its price.
+    pub settled: bool = false
     /// A loom's menu's patterns to pick from, `selectablePatterns`, by their names; the one picked
     /// is `selected` (CAL-338).
     pub patterns: List<String> = List<String>()
@@ -554,6 +564,9 @@ pub enum Remote {
     Sent(Tag?)
     /// `receive`: the hash of the stack the client says it has.
     Hashed(HashedStack)
+    /// The stack sent is the listener's copy. Keep it as Sent before that
+    /// listener changes. Only slots can do this, never the cursor.
+    Heard
 }
 
 /// What a click or a close does beyond the menu's slots, in the order it happens, for the
@@ -613,6 +626,10 @@ pub enum Effect {
     /// A grindstone's result taken, `onTake` (CAL-338): its experience, before it's halved and
     /// drawn, `getExperienceAmount`, awarded where it is, then level event 1042.
     Ground(i32)
+    /// `Ground` for the least and most experience a plugin gave it.
+    Grounded(i32, i32)
+    /// A watched grindstone or smithing table needs a decision on its next result.
+    PrepareStation
     /// An enchanting table's slots changed, `slotsChanged` (CAL-338): its offers made again from
     /// what's in it, the bookshelves around it and the player's enchantment seed.
     Enchanting
@@ -757,7 +774,8 @@ impl Menu {
         self.invalidate_inv_sync()
         self.remote = List<Remote>()
         for n in 0..self.size {
-            self.remote.push(Remote.Sent(get(s, n)))
+            let remote = self.sent_from(s, n)
+            self.remote.push(remote)
         }
         self.remote_carried = some(Remote.Sent(self.carried.copy()))
         self.synced = true
@@ -770,8 +788,12 @@ impl Menu {
         let Remote.Sent(cursor) = self.remote_carried else return false
         if not same_stack(cursor, self.carried) { return false }
         for n in 0..self.size {
-            let Remote.Sent(stack) = self.remote[n] else return false
-            if not same_stack(stack, get(s, n)) { return false }
+            let matches = match self.remote[n] {
+                Remote.Sent(stack) => same_stack(stack, get(s, n)),
+                Remote.Heard => same_stack(self.last[n], get(s, n)),
+                _ => false,
+            }
+            if not matches { return false }
         }
         return true
     }
@@ -781,8 +803,17 @@ impl Menu {
         self.invalidate_slot_sync(n)
         self.fill_remote()
         if n < self.size {
-            self.remote[n] = Remote.Sent(stack.copy())
+            let remote = self.sent_slot(n, stack)
+            self.remote[n] = remote
         }
+    }
+
+    /// The client may have made something of its own of slot `n`, as an anvil's or a grindstone's
+    /// does whenever its inputs change, so it's sent next whatever it holds.
+    pub fn forget_remote(mut self, n: usize) {
+        self.all_empty_clean = false
+        self.fill_remote()
+        if n < self.size { self.remote[n] = Remote.Unknown }
     }
 
     /// `setRemoteSlotUnsafe`: the client says slot `n` has the stack `h` hashes, where `n` is one.
@@ -813,10 +844,12 @@ impl Menu {
         while self.last.len() < self.size {
             self.last.push(none)
         }
+        let copy_remote = other.remote.len() >= other.size
         for i in 0usize..36 {
+            if not copy_remote { self.keep_sent(9 + i) }
             self.last[9 + i] = if offset + i < other.last.len() { other.last[offset + i].copy() } else { none }
         }
-        if other.remote.len() < other.size {
+        if not copy_remote {
             return
         }
         for i in 0usize..36 {
@@ -883,17 +916,18 @@ impl Menu {
         self.fill_remote()
         for n in 0..self.size {
             let current = get(s, n)
-            let state = knows(self.remote[n], current, items)
+            let state = self.knows(self.remote[n], current, items, some(n))
             if state == NO {
-                self.remote[n] = Remote.Sent(current.copy())
+                let remote = self.sent_slot(n, current)
+                self.remote[n] = remote
                 out.push((i32.wrap(n), current))
             } else if state == LEARNED {
-                self.remote[n] = Remote.Sent(current)
+                self.remote[n] = if self.heard(n, current) { Remote.Heard } else { Remote.Sent(current) }
             }
         }
         let carried = self.carried.copy()
         let state = match self.remote_carried {
-            some(r) => knows(r, carried, items),
+            some(r) => self.knows(r, carried, items),
             none => NO,
         }
         if state == NO {
@@ -909,6 +943,9 @@ impl Menu {
     /// a respawn gets with their new inventory menu (CAL-164).
     pub fn new_listener(mut self) {
         self.invalidate_inv_sync()
+        for n in 0..self.last.len() {
+            self.keep_sent(n)
+        }
         self.last = List<Tag?>()
     }
 
@@ -954,6 +991,7 @@ impl Menu {
             return false
         }
         self.invalidate_slot_sync(n)
+        self.keep_sent(n)
         self.last[n] = current.copy()
         return true
     }
@@ -977,6 +1015,7 @@ impl Menu {
             return false
         }
         return match self.remote[n] {
+            Remote.Heard => true,
             Remote.Sent(s) => same_stack(s, current),
             _ => false,
         }
@@ -994,6 +1033,7 @@ impl Menu {
             return false
         }
         return match self.remote[n] {
+            Remote.Heard => true,
             Remote.Sent(s) => same_saved(s, saved),
             _ => false,
         }
@@ -1030,17 +1070,13 @@ impl Menu {
             return false
         }
         self.fill_remote()
-        let state = knows(self.remote[n], current, items)
-        if state == NO {
+        let state = self.knows(self.remote[n], current, items, some(n))
+        if state != YES {
             self.invalidate_slot_sync(n)
-            self.remote[n] = Remote.Sent(current.copy())
-            return true
+            let remote = self.sent_slot(n, current)
+            self.remote[n] = remote
         }
-        if state == LEARNED {
-            self.invalidate_slot_sync(n)
-            self.remote[n] = Remote.Sent(current.copy())
-        }
-        return false
+        return state == NO
     }
 
     /// `synchronizeCarriedToRemote`: whether the client hasn't got what the cursor carries, so
@@ -1051,7 +1087,7 @@ impl Menu {
         }
         let carried = self.carried.copy()
         let state = match self.remote_carried {
-            some(r) => knows(r, carried, items),
+            some(r) => self.knows(r, carried, items),
             none => NO,
         }
         if state == NO {
@@ -1676,6 +1712,53 @@ impl Menu {
         self.quickcraft_slots = List<usize>()
     }
 
+    // Compare the stacks themselves, including the bits of floating-point
+    // components. A hash or a match by item alone does not make one a copy.
+    fn heard(self, n: usize, stack: Tag?) -> bool {
+        if n >= self.last.len() { return false }
+        let sent = stack else return false
+        let last = self.last[n] else return false
+        return same(last, sent)
+    }
+
+    fn sent_slot(self, n: usize, stack: Tag?) -> Remote {
+        return if self.heard(n, stack) { Remote.Heard } else { Remote.Sent(stack.copy()) }
+    }
+
+    // Read container and inventory stacks in place on a full send. A slot
+    // the listener has already seen usually needs no second copy.
+    fn sent_from(self, s: Slots, n: usize) -> Remote {
+        if s.kind != INVENTORY_MENU and n < s.container.len() {
+            return self.sent_slot(n, s.container[n])
+        }
+        if let at = inventory_slot(s, n) {
+            if at >= 9 and at <= 44 {
+                let i = if at < 36 { at } else { at - 36 }
+                if i < s.inv.items.len() { return self.sent_slot(n, s.inv.items[i]) }
+            }
+        }
+        let stack = get(s, n)
+        return if self.heard(n, stack) { Remote.Heard } else { Remote.Sent(stack) }
+    }
+
+    // Only the listener changes. The client still has the old stack.
+    fn keep_sent(mut self, n: usize) {
+        if n < self.remote.len() and self.remote[n] == Remote.Heard {
+            let previous = self.last[n].take()
+            self.remote[n] = Remote.Sent(previous)
+        }
+    }
+
+    // Only a slot has a listener. The cursor is always kept separately.
+    fn knows(self, remote: Remote, local: Tag?, items: ItemCodecs, slot: usize? = none) -> i32 {
+        return match remote {
+            Remote.Unknown => NO,
+            Remote.Sent(stack) => if same_stack(stack, local) { YES } else { NO },
+            Remote.Heard => if let n = slot { if same_stack(self.last[n], local) { YES } else { NO } } else { NO },
+            Remote.Hashed(h) => if h.matches(local, items) { LEARNED } else { NO },
+        }
+    }
+
     fn fill_remote(mut self) {
         while self.remote.len() < self.size {
             self.remote.push(Remote.Unknown)
@@ -1989,15 +2072,6 @@ fn number(m: JavaHashMap<String, Tag>, name: str, default: i32) -> i32 {
     return m[name].number_int() ?? default
 }
 
-// `RemoteSlot.Synchronized.matches`.
-fn knows(remote: Remote, local: Tag?, items: ItemCodecs) -> i32 {
-    return match remote {
-        Remote.Unknown => NO,
-        Remote.Sent(stack) => if same_stack(stack, local) { YES } else { NO },
-        Remote.Hashed(h) => if h.matches(local, items) { LEARNED } else { NO },
-    }
-}
-
 // `quickMoveStack`, a shift-click on slot `n`, as the menu's kind has it: the stack there, as it
 // was, where some of it moved, else nothing.
 fn quick_move(s: mut Slots, n: usize, items: ItemCodecs, who: Clicker, fx: mut List<Effect>) -> Tag? {
@@ -2275,7 +2349,7 @@ fn stonecutter_quick_move(s: mut Slots, n: usize, items: ItemCodecs, who: Clicke
 // from the inventory's first. Where none moved, nothing's given; what's left is set where it was,
 // nothing by the player, or else `setChanged`; nothing's given where all of it's left, else the
 // slot's `onTake` of what's left, which for the result empties the inputs, so whatever of it
-// didn't fit is gone.
+// didn't fit is gone, unless it's a plugin's, `spare_dropped`.
 fn grindstone_quick_move(s: mut Slots, n: usize, items: ItemCodecs, who: Clicker, fx: mut List<Effect>) -> Tag? {
     let original = get(s, n) else return none
     var stack: Tag? = some(original.copy())
@@ -2307,8 +2381,16 @@ fn grindstone_quick_move(s: mut Slots, n: usize, items: ItemCodecs, who: Clicker
     if count_of(stack) == count_of(some(original.copy())) {
         return none
     }
+    let spare = n == 2 and s.settled
     on_take(mut s, n, items, who, stack.copy(), mut fx)
+    if spare { spare_dropped(stack, mut fx) }
     return some(original)
+}
+
+// What didn't fit of a result a plugin made, dropped by the player as a crafting grid's is, where
+// vanilla would lose it.
+fn spare_dropped(stack: own Tag?, fx: mut List<Effect>) {
+    if let left = stack { fx.push(Effect.Dropped(left, false)) }
 }
 
 // A loom's `slotsChanged` (CAL-338): with a banner and a dye, its patterns from its pattern, the
@@ -2483,10 +2565,9 @@ fn loom_quick_move(s: mut Slots, n: usize, items: ItemCodecs, who: Clicker, fx: 
     return some(original)
 }
 
-// A smithing table's `createResult` (CAL-338): the first smithing recipe its template, base and
-// addition match, used, `setRecipeUsed`, and what it makes in its result, `assemble`, a
-// transform's warned of in `fx` where it isn't valid (CAL-1201); else none used and nothing.
-fn smith_result(s: mut Slots, items: ItemCodecs, fx: mut List<Effect>) {
+/// Selects the first matching smithing recipe and sets the result, or clears both.
+/// Invalid transforms produce a warning in `fx` (CAL-1201).
+pub fn smith_result(s: mut Slots, items: ItemCodecs, fx: mut List<Effect>) {
     let r = s.recipes.copy() else return
     if let k = smithing_find(r.value, get(s, 0), get(s, 1), get(s, 2)) {
         s.used = some(recipe_held(r.value, r.value.smithing[k].at))
@@ -2505,7 +2586,7 @@ fn smith_result(s: mut Slots, items: ItemCodecs, fx: mut List<Effect>) {
 // player's slots; the player's into the inputs where it `fits`, `canMoveIntoInputSlots`, else
 // between the inventory and the hotbar. What's left is set where it was, nothing by the
 // player, or else `setChanged`; nothing's given where all of it's left, else the slot's `onTake`
-// of what's left.
+// of what's left, which is gone from an anvil unless it's a plugin's, `spare_dropped`.
 fn combiner_quick_move(s: mut Slots, n: usize, result: usize, fits: bool, items: ItemCodecs, who: Clicker, fx: mut List<Effect>) -> Tag? {
     let original = get(s, n) else return none
     var stack: Tag? = some(original.copy())
@@ -2539,7 +2620,9 @@ fn combiner_quick_move(s: mut Slots, n: usize, result: usize, fits: bool, items:
     if count_of(stack) == count_of(some(original.copy())) {
         return none
     }
+    let spare = n == result and s.settled
     on_take(mut s, n, items, who, stack.copy(), mut fx)
+    if spare { spare_dropped(stack, mut fx) }
     return some(original)
 }
 
@@ -3370,24 +3453,33 @@ fn on_take(s: mut Slots, n: usize, items: ItemCodecs, who: Clicker, carried: Tag
     // A grindstone's result, `onTake`, which doesn't `setChanged` (CAL-338): its experience from
     // what's in its inputs, then both emptied, `setItem`, each making its result again.
     if s.kind == GRINDSTONE_MENU {
-        fx.push(Effect.Ground(grind_experience(get(s, 0), get(s, 1), items)))
+        if let (least, most) = s.ground {
+            fx.push(Effect.Grounded(least, most))
+        } else {
+            fx.push(Effect.Ground(grind_experience(get(s, 0), get(s, 1), items)))
+        }
         set(mut s, 0, none, items, mut fx)
         set(mut s, 1, none, items, mut fx)
         return
     }
     // A smithing table's result, `SmithingMenu.onTake` (CAL-338): its item crafted as many times
     // as were taken, `onCraftedBy`; the recipe used, with the inputs as they are,
-    // `awardUsedRecipes`, and let go; one of each input taken, each making its result again; then
+    // `awardUsedRecipes`, and let go; then the agreed charges or one of each input, then
     // level event 1044.
     if s.kind == SMITHING_MENU {
         fx.push(Effect.Made(item_of(carried.copy()), count_of(carried)))
         if let holding = s.used.take() {
             fx.push(Effect.Crafted(holding, [get(s, 0), get(s, 1), get(s, 2)]))
         }
+        // Setting the first input invalidates the price. Read both charges before changing either.
+        let (templates, additions) = s.smith_cost ?? (1, 1)
         for slot in 0usize..3 {
-            if let here = get(s, slot) {
-                let left = with_count(here.copy(), count_of(some(here)) - 1)
-                set(mut s, slot, left, items, mut fx)
+            let charge = if slot == 0 { templates } else if slot == 2 { additions } else { 1 }
+            if charge > 0 {
+                if let here = get(s, slot) {
+                    let left = with_count(here.copy(), count_of(some(here)) - charge)
+                    set(mut s, slot, left, items, mut fx)
+                }
             }
         }
         fx.push(Effect.Smithed)
@@ -3398,7 +3490,14 @@ fn on_take(s: mut Slots, n: usize, items: ItemCodecs, who: Clicker, carried: Tag
     // levels taken and the anvil maybe damaged, `Effect.Anviled`.
     if s.kind == ANVIL_MENU {
         let cost = s.anvil.cost
-        if s.anvil.repair_count > 0 {
+        if let uses = s.anvil.uses {
+            // As many as a plugin said.
+            if uses > 0 {
+                let addition = get(s, 1)
+                let left = count_of(addition.copy()) - uses
+                set(mut s, 1, if left > 0 { with_count(addition.copy() ?? Tag.End, left) } else { none }, items, mut fx)
+            }
+        } else if s.anvil.repair_count > 0 {
             let addition = get(s, 1)
             if addition != none and count_of(addition.copy()) > s.anvil.repair_count {
                 let left = with_count(addition.copy() ?? Tag.End, count_of(addition) - s.anvil.repair_count)
@@ -3479,9 +3578,12 @@ fn changed(s: mut Slots, n: usize, items: ItemCodecs, fx: mut List<Effect>) {
     // broadcast (CAL-338).
     if s.kind == GRINDSTONE_MENU {
         if n < 2 {
-            let made = grind_result(get(s, 0), get(s, 1), items)
+            s.ground = none
+            s.settled = false
+            let made: Tag? = if s.watched { none } else { grind_result(get(s, 0), get(s, 1), items) }
             put(mut s, 2, made)
             s.broadcast = true
+            if s.watched { fx.push(Effect.PrepareStation) }
         }
         return
     }
@@ -3514,7 +3616,16 @@ fn changed(s: mut Slots, n: usize, items: ItemCodecs, fx: mut List<Effect>) {
     if s.kind == SMITHING_MENU {
         if n < 3 {
             s.broadcast = true
-            smith_result(mut s, items, mut fx)
+            s.smith_cost = none
+            s.settled = false
+            if s.watched {
+                // No second take with the previous price while plugins have yet to see these inputs.
+                s.used = none
+                put(mut s, 3, none)
+                fx.push(Effect.PrepareStation)
+            } else {
+                smith_result(mut s, items, mut fx)
+            }
         }
         return
     }
@@ -3526,10 +3637,17 @@ fn changed(s: mut Slots, n: usize, items: ItemCodecs, fx: mut List<Effect>) {
             s.broadcast = true
             // `AnvilMenu.createResult` clears slot 2 immediately when slot 0 becomes empty,
             // preventing a `PICKUP_ALL` loop that took slot 0 from also taking slot 2 (CAL-1424).
-            if get(s, 0) == none {
+            // So does what a plugin settled as either input changes, since it was for the inputs as
+            // they were, and may use up other than vanilla would.
+            if get(s, 0) == none or s.anvil.settled {
                 put(mut s, 2, none)
                 s.anvil.only_renaming = false
                 s.anvil.cost = 0
+                s.anvil.uses = none
+                s.anvil.free = false
+                s.anvil.over = false
+                s.anvil.settled = false
+                s.settled = false
             }
             fx.push(Effect.Anvil)
         }
@@ -3988,10 +4106,15 @@ fn may_pickup(s: Slots, n: usize, items: ItemCodecs, who: Clicker) -> bool {
     if s.kind == CRAFTER_MENU and n == 45 {
         return false
     }
+    if s.kind == SMITHING_MENU and n == 3 {
+        if let (templates, additions) = s.smith_cost {
+            return get(s, 1) != none and count_of(get(s, 0)) >= templates and count_of(get(s, 2)) >= additions
+        }
+    }
     if s.kind == ANVIL_MENU and n == 2 {
         // `AnvilMenu.mayPickup` (CAL-338): a cost, and the levels for it unless the player has
         // infinite materials.
-        return (who.infinite or who.levels >= s.anvil.cost) and s.anvil.cost > 0
+        return (who.infinite or who.levels >= s.anvil.cost) and (s.anvil.cost > 0 or s.anvil.free)
     }
     if s.kind == MERCHANT_MENU and n == 2 {
         // `MerchantResultSlot.mayPickup` (CAL-160): an offer the payments buy, which they pay
@@ -4226,6 +4349,7 @@ pub fn same_held_components(sa: Tag, sb: Tag) -> bool {
     if not same_held_item(sa, sb) {
         return false
     }
+    if not same_inactive(sa, sb) { return false }
     if let Tag.Compound(ma) = sa {
         if let ca = ma.find("components") {
             if let Tag.Compound(mb) = sb {

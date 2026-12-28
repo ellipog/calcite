@@ -1,0 +1,164 @@
+/// A world that a storage provider keeps is opened again without waiting for the disk (D2757), and still
+/// nothing of it is written before its `level.dat`.
+///
+/// - `waits_for_the_level`: the provider opens and a read is answered while `level.dat` isn't written. A save
+///   isn't in the journal or with the provider till it is. Then both have it.
+/// - `a_start_given_up`: it ends at once though its `level.dat` was never written.
+/// - `a_journal_that_cannot_start`: the start goes on, and the log says once which folder can't be made and
+///   why. The first save is kept and given to the provider once the journal can be written.
+module test.provider_start
+
+import nbt.snbt.{parse}
+import server.log.{Entry, Level}
+import std.fs.{make_dir_all, read, remove_dir_all, remove_file, temp_dir, write}
+import std.thread.{Task, sleep}
+import std.time.{Instant}
+import storage.pin.{pin_first}
+import storage.region.{Compression, encode}
+import storage.rescue.{LiveJournal, LiveProviderJournal, journal_files}
+import storage.store.{DimensionStores, RecordKind, RecordStore, StoreId, StoreOwners}
+import storage.world.{FirstLevel}
+import test.storage_refused.{MemoryFactory, Provider, at, nbt_of, new_world, setup_of}
+
+const PREFIX: str = "entities-provider-minecraft_overworld"
+const PATIENT_NS: u64 = 10000000000
+
+fn check(holds: bool, what: String) {
+    if not holds { panic("provider_start: {what}") }
+}
+
+struct Started {
+    case: String
+    provider: Provider
+    source: LiveJournal
+    id: StoreId
+    stores: DimensionStores
+    owners: StoreOwners
+    level: FirstLevel
+}
+
+fn started(case: String) -> Started {
+    new_world(case)
+    let folder = "{case}/world"
+    let pin = pin_first(folder.copy(), "test-store", 1)!
+    let id = StoreId { world: pin.world.to_string(), dimension: String("minecraft:overworld") }
+    let source = LiveJournal.new("world", id.world)
+    let level = FirstLevel.new(folder.copy(), parse("\{marker:7\}")!)
+    let journal = LiveProviderJournal.open_after(setup_of(case, PREFIX, true), folder.copy(), id.dimension, source.copy(), level.written())!
+    let provider = Provider.new()
+    var owners = StoreOwners.new()
+    owners.set_retries_for_test(1 << 20, 20000000)
+    var stores = owners.open_pinned(folder, pin.world, id.dimension, MemoryFactory { provider: provider.copy(), by_section: false }, journal)!
+    var lines = List<Entry>()
+    check(stores.open_provider(mut lines) == none and lines.is_empty(), "the provider doesn't open before level.dat is written: {lines}")
+    stores.write_after(level)
+    return Started { case: case.copy(), provider: provider, source: source, id: id, stores: stores, owners: owners, level: level }
+}
+
+// Saves a record on a thread of its own, as the threads that write a kind do.
+struct Saver {
+    store: RecordStore
+    to: Sender<(RecordStore, bool)>
+}
+
+impl Task for Saver {
+    fn run(own self) {
+        var store = self.store
+        var to = self.to
+        var lines = List<Entry>()
+        let good = store.write([(at(2), some(encode(nbt_of(at(2), "test:first"), Compression.Deflate)))], 1, mut lines).all_written()
+        to.send((store, good))
+    }
+}
+
+fn journals(case: String) -> usize { return journal_files("{case}/rescue", String(PREFIX)).len() }
+
+fn waits_for_the_level(dir: String) {
+    var s = started("{dir}/waits")
+    var store = s.stores.take(RecordKind.Entities)!
+    var lines = List<Entry>()
+    let before = read("{s.case}/world/level.dat")!
+    check(store.read(at(1), mut lines)! == none, "a read before level.dat is written")
+    _ = s.provider.calls()
+    let saved = Receiver<(RecordStore, bool)>()
+    let began = unsafe { Instant.now() }
+    _ = unsafe { Thread.spawn(Saver { store: store, to: saved.sender() }) }
+    var back = saved
+    // The save asks what the provider has of the record, and only then comes to the journal.
+    var calls = List<String>()
+    while calls.is_empty() {
+        check(unsafe { Instant.now() }.nanos_since(began) < PATIENT_NS, "the save never came to the provider's thread")
+        unsafe { sleep(1000000) }
+        calls = s.provider.calls()
+    }
+    unsafe { sleep(150000000) }
+    calls.extend(s.provider.calls())
+    check(back.next() == none and calls == ["read 2"] and s.provider.has(RecordKind.Entities, 2) == none, "a save got to the provider before level.dat was written: {calls}")
+    check(journals(s.case) == 0 and read("{s.case}/world/level.dat")! == before, "the journal was started before level.dat was written")
+    s.level.write(mut lines)
+    check(lines.is_empty() and read("{s.case}/world/level.dat")! != before, "level.dat: {lines}")
+    let (again, good) = back.wait()!
+    var after = again
+    check(good and journals(s.case) == 1, "the save failed once level.dat was written")
+    check(s.provider.has(RecordKind.Entities, 2) == some(nbt_of(at(2), "test:first")), "the provider doesn't have the save")
+    check(after.close() == none and s.stores.drain_rest().is_empty(), "the store didn't close")
+}
+
+// A start that's given up lets go of `level.dat` unwritten, then of the stores, and waits for neither: `serve`
+// declares them in that order. No save was made, so the provider has none.
+fn a_start_given_up(dir: String) {
+    let s = started("{dir}/given-up")
+    let provider = s.provider.copy()
+    let began = unsafe { Instant.now() }
+    let_go(s.level)
+    var stores = s.stores
+    check(stores.drain_rest().is_empty(), "the store of a start that's given up didn't close")
+    check(unsafe { Instant.now() }.nanos_since(began) < 5000000000, "a start that's given up waits for its level.dat")
+    check(provider.has(RecordKind.Entities, 1) == none, "the provider has a save nobody made")
+}
+
+fn let_go(level: own FirstLevel) {
+    _ = level.written()
+}
+
+fn a_journal_that_cannot_start(dir: String) {
+    var s = started("{dir}/blocked")
+    var store = s.stores.take(RecordKind.Entities)!
+    var lines = List<Entry>()
+    // A file where the journal's folder goes.
+    write("{s.case}/rescue", [1])!
+    s.level.write(mut lines)
+    check(lines.is_empty(), "level.dat: {lines}")
+    check(store.write([(at(1), some(encode(nbt_of(at(1), "test:first"), Compression.Deflate)))], 1, mut lines).all_written(), "a save the journal can't have yet failed")
+    check(store.read(at(1), mut lines)! != none, "a save that's kept isn't read")
+    check(s.source.snapshot(s.id.copy())!.is_empty(), "the journal has a save though it can't be written")
+    var checkpoint = s.stores.checkpoint()!
+    checkpoint.retry(PATIENT_NS, mut lines)
+    lines.extend(store.untold())
+    check(not lines.is_empty(), "the log says nothing of the save")
+    let why = match make_dir_all("{s.case}/rescue") {
+        ok => panic("provider_start: the journal's folder can be made"),
+        err(e) => "{e}",
+    }
+    let said = s.stores.journal_lines()
+    check(said.len() == 1 and said[0].level == Level.Error and said[0].message.contains("{s.case}/rescue: {why}"), "the log doesn't say that {s.case}/rescue can't be made as {why}: {said}")
+    check(s.stores.untold().is_empty(), "the log says it again")
+    remove_file("{s.case}/rescue")!
+    for _ in 0..200 {
+        checkpoint.retry(PATIENT_NS, mut lines)
+        if s.provider.has(RecordKind.Entities, 1) != none { break }
+        unsafe { sleep(20000000) }
+    }
+    check(s.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "test:first")), "the provider doesn't have the save once the journal can be written: {lines}")
+    check(store.close() == none and s.stores.drain_rest().is_empty(), "the store didn't close")
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    make_dir_all(dir.copy())!
+    waits_for_the_level(dir)
+    a_start_given_up(dir)
+    a_journal_that_cannot_start(dir)
+    remove_dir_all(dir)!
+    println("ok")
+}
