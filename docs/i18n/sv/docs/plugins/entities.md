@@ -288,7 +288,7 @@ Och de här ändrar bara vad spelarens klient visar, tills servern nästa gång 
 | `stop_sound` | Stoppar ljud. | `sound` och `category`. |
 | `game_event` | En spelhändelse, som regn. | `event` och `param`. |
 
-`world_act` har två som gör något: `explode`, med `at`, `power`, upp till 128, `fire`, `breaks`, 0 för att lämna blocken i fred, och `source`. Utan `source` släpper varje block som förstörs något. Med en avgör spelreglerna för TNT eller för mobbar, och explosionen skadar den inte om inte `hurts_source` är 1. Den andra, `save`, sparar alla världar som `save-all flush` gör, och filerna är färdigskrivna när anropet är klart.
+`world_act` har två som gör något: `explode`, med `at`, `power`, upp till 128, `fire`, `breaks`, 0 för att lämna blocken i fred, och `source`. Utan `source` släpper varje block som förstörs något. Med en avgör spelreglerna för TNT eller för mobbar, och explosionen skadar den inte om inte `hurts_source` är 1. Den andra, `save`, sparar alla världar som `save-all flush` gör, och filerna är färdigskrivna när anropet är klart. `forget_uuid`, med `name` för en värld som inte är öppen, tar bort det UUID som Paper sparade i dess mapp. Det kräver också `whole_world`.
 
 ### Uppslag {#looks}
 

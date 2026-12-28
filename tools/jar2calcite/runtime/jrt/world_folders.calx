@@ -5,12 +5,14 @@ import jrt.game.{all_plugins}
 import jrt.jobs.{is_server_thread}
 import jrt.outside.{FileInfo}
 import jrt.vm.{PLUGIN_NAME, Vm}
-import jrt.world_notes.{WorldCopy, unfinished}
+import jrt.world_notes.{UUID_FILE, WorldCopy, unfinished}
 
 // The folders of the server's worlds, for plugins that delete, copy and move them, as Paper lets them.
 // Here the server deletes a closed world, and copies one, as a whole. So a file that's deleted or copied is
 // only noted, and looks as it would on Paper, and once a plugin has deleted the folder itself, or copied the
 // last file, the server does it. A plugin that never gets that far has changed nothing.
+// The file with the UUID is the one it can delete alone, or leave out of a copy, as Paper opens no copy that has
+// the UUID of an open world. The server's told of that once the plugin is done.
 
 pub const HALF: str = "a converted plugin can only delete, copy or move a world's folder as a whole"
 const NO_WORLDS: str = "only a plugin that opens or closes worlds itself can delete, copy or move one"
@@ -122,10 +124,26 @@ fn begin(vm: mut Vm) {
     vm.world_notes.touch(tick, is_main)
 }
 
-fn settle(vm: mut Vm) {
+/// What's noted comes to nothing once its time is over, but for the worlds whose UUID alone went.
+pub fn settle(vm: mut Vm) {
     if not vm.world_notes.any() or counts(vm) { return }
+    for root in vm.world_notes.only_uuid_gone() { drop_uuid(mut vm, root) }
+    if not vm.world_notes.any() { return }
     let folders = vm.world_notes.drop_all()
     vm.host.log("WARN", unfinished(folders))
+}
+
+// Has the server delete the file with the UUID of the world in `root`.
+fn drop_uuid(vm: mut Vm, root: String) {
+    vm.world_notes.forget(root)
+    let able = vm.world_files else return
+    let id = id_of_folder(vm, root) else return
+    let why = match (able.forget_uuid)(mut vm, id) {
+        Done => return,
+        NotNow => String("the server is in the middle of other work with worlds"),
+        Refused(said) => said,
+    }
+    vm.host.log("WARN", "{root}{UUID_FILE} wasn't deleted: {why}")
 }
 
 fn refuse(vm: mut Vm, why: own String) -> bool {
@@ -186,6 +204,12 @@ pub fn world_copy(vm: mut Vm, from: String, to: String) -> bool {
     let target = to[..to.len() - rest.len()].copy()
     let source_id = id_of_folder(vm, source) else return false
     let id = id_of_folder(vm, target) else return refuse(mut vm, HALF)
+    let is_its_uuid = rest == UUID_FILE and if let whose = vm.world_notes.without_uuid.find(target) { whose == source } else { false }
+    if is_its_uuid and vm.world_notes.gone.contains(to) {
+        // The server has copied it with the others.
+        vm.world_notes.gone.remove(to)
+        return true
+    }
     if vm.host.file_info(target) != none or is_loaded(vm, id) { return refuse(mut vm, "there's a world in {target}") }
     let over = world_file_info(vm, above(to)) else return refuse(mut vm, "there's no folder {above(to)}")
     if not over.is_folder { return refuse(mut vm, "{above(to)} is a file") }
@@ -196,7 +220,7 @@ pub fn world_copy(vm: mut Vm, from: String, to: String) -> bool {
     let n = vm.world_notes.copies.position(|c| c.to == target) else return false
     if vm.world_notes.copies[n].from != source { return refuse(mut vm, HALF) }
     vm.world_notes.made.insert(to.copy(), if there.is_folder { -1 } else { there.size })
-    if there.is_folder { return true }
+    if there.is_folder or rest == UUID_FILE { return true }
     vm.world_notes.copies[n].left.remove(rest)
     if not vm.world_notes.copies[n].left.is_empty() { return true }
     return clone(mut vm, source_id, id, target)
@@ -222,9 +246,17 @@ pub fn world_move_out(vm: mut Vm, from: String, to: String) -> bool {
 fn clone(vm: mut Vm, from: String, to: String, target: String) -> bool {
     let able = vm.world_files else return refuse(mut vm, NO_WORLDS)
     let done = (able.clone)(mut vm, from, to)
+    let source = "{vm.host.level_name()}/dimensions/{from.replace(":", "/")}"
+    let is_left_out = vm.host.file_info("{source}{UUID_FILE}") != none and not vm.world_notes.made.contains("{target}{UUID_FILE}")
     vm.world_notes.forget(target)
     return match done {
-        Done => true,
+        Done => {
+            if is_left_out {
+                vm.world_notes.gone.insert("{target}{UUID_FILE}")
+                vm.world_notes.without_uuid.insert(target.copy(), source)
+            }
+            true
+        },
         NotNow => refuse(mut vm, "the server can't copy a world in the middle of other work with them"),
         Refused(why) => refuse(mut vm, why),
     }
@@ -239,7 +271,7 @@ pub fn world_walked(vm: mut Vm, at: String) {
 // yet, there's no file to copy.
 fn copied_folders(vm: Vm, root: String) -> String? {
     let source = vm.world_notes.walked.copy()
-    if source.is_empty() or source == root or vm.world_notes.copies.any(|c| c.to == root) or not files_of(vm, source).is_empty() { return none }
+    if source.is_empty() or source == root or vm.world_notes.copies.any(|c| c.to == root and not c.left.is_empty()) or not files_of(vm, source).is_empty() { return none }
     let folders = vm.host.list_folder(source) else return none
     for n in folders { if vm.world_notes.made.get("{root}/{n}") != some(-1) { return none } }
     return if folders.is_empty() { none } else { some(source) }
@@ -256,7 +288,7 @@ fn files_of(vm: Vm, root: String) -> Set<String> {
             let i = vm.host.file_info(path) else continue
             if i.is_folder {
                 waiting.push(path)
-            } else if path != "{root}/uid.dat" and path != "{root}/session.lock" {
+            } else if path != "{root}/uid.dat" and path != "{root}/session.lock" and path != "{root}{UUID_FILE}" {
                 files.insert(path[root.len()..].copy())
             }
         }
@@ -272,12 +304,19 @@ pub fn world_opens(vm: mut Vm, id: String) {
     let cut = id.find(":") else return
     let root = "{vm.host.level_name()}/dimensions/{id[..cut]}/{id[cut + 1..]}"
     if not vm.world_notes.is_of(root) { return }
+    if vm.world_notes.only_uuid_gone().contains(root) {
+        drop_uuid(mut vm, root)
+        return
+    }
     let empty = copied_folders(vm, root)
     var is_half = vm.world_notes.copies.any(|c| c.to == root and not c.left.is_empty())
     for path in vm.world_notes.gone { if path.starts_with("{root}/") { is_half = true } }
     if let source = empty {
         if let from = id_of_folder(vm, source) {
-            if clone(mut vm, from, id, root) { return }
+            if clone(mut vm, from, id, root) {
+                if vm.world_notes.only_uuid_gone().contains(root) { drop_uuid(mut vm, root) }
+                return
+            }
             let why = vm.world_notes.why.copy()
             vm.host.log("WARN", "The world {from} wasn't copied to {id}: {why}")
         }
