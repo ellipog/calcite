@@ -171,11 +171,12 @@ pub struct Brute {
 
 | Key in `mob` | What it is |
 | --- | --- |
-| `base` | The mob it's made on: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow` or `minecraft:pig`. |
+| `base` | The mob it's made on: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig`, or since API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` or `minecraft:iron_golem`. |
 | `attributes` | Base values by attribute (default the base's). A mob starts at its full health. `minecraft:scale` gives it another size, which vanilla clients draw. An attribute that neither the base nor a goal in `goals` gives it, or a value out of its range, is refused. |
 | `experience` | What a player's kill gives, up to 1,000,000 (default the base's). |
 | `name` | What it's called where a client has no translation for the type. |
 | `goals` | What it does: `'base'` (default), `'none'` or a [list of goals](#goals-of-its-own). |
+| `sounds` | What it sounds like: `ambient`, `hurt`, `death` and `step`, each a sound's ID or `'none'` (default the base's), and `ambient_interval`, how many ticks it's quiet at least after an ambient sound. An ID that isn't `minecraft:` is heard by players whose resource pack has it. Since API 1.51. |
 
 Beside `mob`, such a type takes `callbacks` (only `interact`), `category`, `summonable`, and the base's own `template`, `width`, `height` and `eye_height`. Registering it with another key, in `mob` too, returns `bad_argument`.
 
@@ -217,11 +218,11 @@ Each takes a `priority` from 0 to 1,000, lowest first, and these keys:
 | `WaterAvoidingRandomStrollGoal` | `speed` 1; `chance` 0.001, how often it walks to any place instead of one on land |
 | `LookAtPlayerGoal` | `distance` 8; `chance` 0.02 |
 | `PanicGoal` | `speed` 1.25 |
-| `MeleeAttackGoal` | `speed` 1; `follow_unseen` false. It gives the mob `minecraft:attack_damage`, 2 where the base has none. |
+| `MeleeAttackGoal` | `speed` 1; `follow_unseen` false. It gives the mob `minecraft:attack_damage`, 2 where the base has none. Not on a creeper, whose hits do nothing. |
 | `AvoidEntityGoal` | `target` `minecraft:player`; `distance` 6; `speed` 1; `near_speed` 1.2, its speed within 7 blocks |
-| `TemptGoal` | `items`, a tag of what vanilla's mobs follow or eat, such as `#minecraft:wolf_food` (default what the cow or pig eats); `speed` 1.2. It gives the mob `minecraft:tempt_range`, 10 where the base has none. |
-| `BreedGoal` | `speed` 1. Only on a cow or a pig. |
-| `FollowParentGoal` | `speed` 1.1. Only on a cow or a pig. |
+| `TemptGoal` | `items`, a tag of what vanilla's mobs follow or eat, such as `#minecraft:wolf_food` (default what the base eats, if it's an animal); `speed` 1.2. It gives the mob `minecraft:tempt_range`, 10 where the base has none. |
+| `BreedGoal` | `speed` 1. Only on a cow, pig, sheep, chicken or wolf. |
+| `FollowParentGoal` | `speed` 1.1. Only on a cow, pig, sheep, chicken or wolf. |
 | `HurtByTargetGoal` | `alert` false, whether others of its kind join in |
 | `NearestAttackableTargetGoal` | `target` `minecraft:player`; `interval` 10; `must_see` true |
 

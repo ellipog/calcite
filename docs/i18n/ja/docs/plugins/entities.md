@@ -171,11 +171,12 @@ pub struct Brute {
 
 | `mob` のキー | 内容 |
 | --- | --- |
-| `base` | もとになるモブ：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow`、`minecraft:pig` のどれか。 |
+| `base` | もとになるモブ：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow`、`minecraft:pig`、API 1.51 以降は `minecraft:sheep`、`minecraft:chicken`、`minecraft:wolf`、`minecraft:creeper`、`minecraft:enderman`、`minecraft:iron_golem` も含むどれか。 |
 | `attributes` | 属性ごとの基本値（既定はもとのモブの値）。モブは体力が満タンの状態で始まります。`minecraft:scale` で大きさが変わり、バニラのクライアントにもその大きさで表示されます。もとのモブにも `goals` のゴールにもない属性や、範囲外の値は拒否されます。 |
 | `experience` | プレイヤーが倒したときの経験値。最大 1,000,000（既定はもとのモブの値）。 |
 | `name` | クライアントにその種類の翻訳がないときの呼び名。 |
 | `goals` | 行動の内容。`'base'`（既定）、`'none'`、または[ゴールのリスト](#goals-of-its-own)。 |
+| `sounds` | 音。`ambient`、`hurt`、`death`、`step` にそれぞれ音の ID か `'none'`（既定はもとのモブの音）、`ambient_interval` に環境音のあと静かにしている最短のティック数を指定します。`minecraft:` 以外の ID は、その音をリソースパックに持つプレイヤーに聞こえます。API 1.51 以降。 |
 
 `mob` のほかに指定できるのは、`callbacks`（`interact` のみ）、`category`、`summonable` と、もとのモブと同じ値の `template`、`width`、`height`、`eye_height` です。ほかのキーがあると（`mob` の中でも）、登録は `bad_argument` を返します。
 
@@ -217,11 +218,11 @@ pub struct Bull {
 | `WaterAvoidingRandomStrollGoal` | `speed` 1、`chance` 0.001、陸上に限らない場所へ歩く確率 |
 | `LookAtPlayerGoal` | `distance` 8、`chance` 0.02 |
 | `PanicGoal` | `speed` 1.25 |
-| `MeleeAttackGoal` | `speed` 1、`follow_unseen` false。モブに `minecraft:attack_damage` が付きます。もとのモブにない場合は 2 です。 |
+| `MeleeAttackGoal` | `speed` 1、`follow_unseen` false。モブに `minecraft:attack_damage` が付きます。もとのモブにない場合は 2 です。クリーパーの攻撃は効果がないため、クリーパーには使えません。 |
 | `AvoidEntityGoal` | `target` `minecraft:player`、`distance` 6、`speed` 1、`near_speed` 1.2、7 ブロック以内での速さ |
-| `TemptGoal` | `items`、バニラのモブがついていく物や食べる物のタグ。例：`#minecraft:wolf_food`（既定はウシまたはブタの食べ物）、`speed` 1.2。モブに `minecraft:tempt_range` が付きます。もとのモブにない場合は 10 です。 |
-| `BreedGoal` | `speed` 1。もとがウシかブタの場合のみ。 |
-| `FollowParentGoal` | `speed` 1.1。もとがウシかブタの場合のみ。 |
+| `TemptGoal` | `items`、バニラのモブがついていく物や食べる物のタグ。例：`#minecraft:wolf_food`（もとが動物なら、既定はその食べ物）、`speed` 1.2。モブに `minecraft:tempt_range` が付きます。もとのモブにない場合は 10 です。 |
+| `BreedGoal` | `speed` 1。もとがウシ、ブタ、ヒツジ、ニワトリ、オオカミの場合のみ。 |
+| `FollowParentGoal` | `speed` 1.1。もとがウシ、ブタ、ヒツジ、ニワトリ、オオカミの場合のみ。 |
 | `HurtByTargetGoal` | `alert` false、同じ種類の仲間が加勢するかどうか |
 | `NearestAttackableTargetGoal` | `target` `minecraft:player`、`interval` 10、`must_see` true |
 

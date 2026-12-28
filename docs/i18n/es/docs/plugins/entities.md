@@ -171,11 +171,12 @@ pub struct Brute {
 
 | Clave en `mob` | Qué es |
 | --- | --- |
-| `base` | La criatura en la que se basa: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow` o `minecraft:pig`. |
+| `base` | La criatura en la que se basa: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` o, desde la API 1.51, `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` o `minecraft:iron_golem`. |
 | `attributes` | Valores base por atributo (por defecto, los de la base). Una criatura empieza con toda su salud. `minecraft:scale` le da otro tamaño, que los clientes de vanilla muestran. Se rechaza un atributo que no tenga la base ni dé una meta de `goals`, o un valor fuera de su rango. |
 | `experience` | Lo que da cuando la mata un jugador, hasta 1.000.000 (por defecto, lo de la base). |
 | `name` | Cómo se llama cuando un cliente no tiene traducción para el tipo. |
 | `goals` | Lo que hace: `'base'` (por defecto), `'none'` o una [lista de metas](#goals-of-its-own). |
+| `sounds` | Cómo suena: `ambient`, `hurt`, `death` y `step`, cada uno el ID de un sonido o `'none'` (por defecto, los de la base), y `ambient_interval`, cuántos ticks calla como mínimo tras un sonido ambiental. Un ID que no sea `minecraft:` lo oyen los jugadores cuyo paquete de recursos lo tenga. Desde la API 1.51. |
 
 Además de `mob`, un tipo así admite `callbacks` (solo `interact`), `category`, `summonable` y los mismos `template`, `width`, `height` y `eye_height` de la base. Registrarlo con otra clave, también dentro de `mob`, devuelve `bad_argument`.
 
@@ -217,11 +218,11 @@ Cada una lleva una `priority` de 0 a 1000, la más baja primero, y estas claves:
 | `WaterAvoidingRandomStrollGoal` | `speed` 1; `chance` 0.001, con qué frecuencia va a cualquier sitio en vez de a uno en tierra |
 | `LookAtPlayerGoal` | `distance` 8; `chance` 0.02 |
 | `PanicGoal` | `speed` 1.25 |
-| `MeleeAttackGoal` | `speed` 1; `follow_unseen` false. Le da `minecraft:attack_damage`, 2 si la base no lo tiene. |
+| `MeleeAttackGoal` | `speed` 1; `follow_unseen` false. Le da `minecraft:attack_damage`, 2 si la base no lo tiene. No sobre un creeper, cuyos golpes no hacen nada. |
 | `AvoidEntityGoal` | `target` `minecraft:player`; `distance` 6; `speed` 1; `near_speed` 1.2, su velocidad a menos de 7 bloques |
-| `TemptGoal` | `items`, una etiqueta de lo que siguen o comen las criaturas de vanilla, como `#minecraft:wolf_food` (por defecto, lo que come la vaca o el cerdo); `speed` 1.2. Le da `minecraft:tempt_range`, 10 si la base no lo tiene. |
-| `BreedGoal` | `speed` 1. Solo sobre una vaca o un cerdo. |
-| `FollowParentGoal` | `speed` 1.1. Solo sobre una vaca o un cerdo. |
+| `TemptGoal` | `items`, una etiqueta de lo que siguen o comen las criaturas de vanilla, como `#minecraft:wolf_food` (por defecto, lo que come la base, si es un animal); `speed` 1.2. Le da `minecraft:tempt_range`, 10 si la base no lo tiene. |
+| `BreedGoal` | `speed` 1. Solo sobre una vaca, un cerdo, una oveja, una gallina o un lobo. |
+| `FollowParentGoal` | `speed` 1.1. Solo sobre una vaca, un cerdo, una oveja, una gallina o un lobo. |
 | `HurtByTargetGoal` | `alert` false, si se suman otras de su clase |
 | `NearestAttackableTargetGoal` | `target` `minecraft:player`; `interval` 10; `must_see` true |
 

@@ -171,11 +171,12 @@ pub struct Brute {
 
 | Nøkkel i `mob` | Hva den er |
 | --- | --- |
-| `base` | Mobben den bygger på: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow` eller `minecraft:pig`. |
+| `base` | Mobben den bygger på: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` eller fra API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` eller `minecraft:iron_golem`. |
 | `attributes` | Grunnverdier for hvert attributt (standard er de samme som i basen). En mob starter med full helse. `minecraft:scale` gir den en annen størrelse, som vanilla-klienter også viser. Et attributt som verken basen eller et mål i `goals` gir den, eller en verdi utenfor området, blir avvist. |
 | `experience` | Erfaringen den gir når en spiller dreper den, opptil 1 000 000 (standard er det samme som basen). |
 | `name` | Hva den heter når klienten ikke har noen oversettelse av typen. |
 | `goals` | Hva den gjør: `'base'` (standard), `'none'` eller en [liste med mål](#goals-of-its-own). |
+| `sounds` | Hvordan den høres ut: `ambient`, `hurt`, `death` og `step`, hver med ID-en til en lyd eller `'none'` (standard er lydene til basen), og `ambient_interval`, hvor mange ticks den minst er stille etter en omgivelseslyd. En ID som ikke er `minecraft:`, høres av spillere som har den i ressurspakken sin. Fra API 1.51. |
 
 Ved siden av `mob` kan en slik type ha `callbacks` (bare `interact`), `category`, `summonable` og de samme verdiene som basen for `template`, `width`, `height` og `eye_height`. Registrering med en annen nøkkel, også inne i `mob`, gir `bad_argument`.
 
@@ -217,11 +218,11 @@ Hvert mål har en `priority` fra 0 til 1000, der den laveste går først, og dis
 | `WaterAvoidingRandomStrollGoal` | `speed` 1; `chance` 0.001, hvor ofte den går til et hvilket som helst sted i stedet for ett på land |
 | `LookAtPlayerGoal` | `distance` 8; `chance` 0.02 |
 | `PanicGoal` | `speed` 1.25 |
-| `MeleeAttackGoal` | `speed` 1; `follow_unseen` false. Det gir mobben `minecraft:attack_damage`, 2 når basen ikke har det. |
+| `MeleeAttackGoal` | `speed` 1; `follow_unseen` false. Det gir mobben `minecraft:attack_damage`, 2 når basen ikke har det. Ikke på en creeper, som ikke gjør skade når den slår. |
 | `AvoidEntityGoal` | `target` `minecraft:player`; `distance` 6; `speed` 1; `near_speed` 1.2, farten innenfor 7 blokker |
-| `TemptGoal` | `items`, en tagg med det vanilla-mobber følger eller spiser, for eksempel `#minecraft:wolf_food` (standard er det kua eller grisen spiser); `speed` 1.2. Det gir mobben `minecraft:tempt_range`, 10 når basen ikke har det. |
-| `BreedGoal` | `speed` 1. Bare på en ku eller en gris. |
-| `FollowParentGoal` | `speed` 1.1. Bare på en ku eller en gris. |
+| `TemptGoal` | `items`, en tagg med det vanilla-mobber følger eller spiser, for eksempel `#minecraft:wolf_food` (standard er det basen spiser, hvis den er et dyr); `speed` 1.2. Det gir mobben `minecraft:tempt_range`, 10 når basen ikke har det. |
+| `BreedGoal` | `speed` 1. Bare på en ku, gris, sau, høne eller ulv. |
+| `FollowParentGoal` | `speed` 1.1. Bare på en ku, gris, sau, høne eller ulv. |
 | `HurtByTargetGoal` | `alert` false, om andre av samme slag blir med |
 | `NearestAttackableTargetGoal` | `target` `minecraft:player`; `interval` 10; `must_see` true |
 
