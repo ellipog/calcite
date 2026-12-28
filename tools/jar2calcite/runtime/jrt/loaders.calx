@@ -13,7 +13,7 @@ import jrt.net.{url_init}
 import jrt.optionals
 import jrt.plugins.{is_enabled}
 import jrt.reflection.{class_called}
-import jrt.sources.{NUMBER, PARENT, held_by, jar_address, jar_path, jars_seen, loader_number, number_of_loader, own_rules}
+import jrt.sources.{NUMBER, PARENT, SERVERS, held_by, jar_address, jar_path, jars_seen, loader_number, number_of_loader, own_rules}
 import jrt.streams.{stream_of_list}
 import jrt.streams_io.{new_input}
 import jrt.jobs.{THREAD_LOADER, current}
@@ -29,12 +29,27 @@ const LOADER_NAME: usize = 1
 const LOADERS: usize = 2
 const CONTEXT: usize = 3
 
+/// The loader of the server's classes. Paper's launcher makes a plain `URLClassLoader` for them, which every thread
+/// has too. Here Java's own above it finds the same.
+fn servers_loader(vm: mut Vm) -> Ref {
+    let system = system_loader(mut vm)
+    let had = vm.peek_r(system, CONTEXT)
+    if had != NULL {
+        return had
+    }
+    let made = vm.new_object(URLCLASS_LOADER)
+    vm.put_r(made, PARENT, system)
+    vm.put_r(system, CONTEXT, made)
+    return made
+}
+
 /// The loader numbered `number`: a plugin's, the one for its libraries, or the server's.
 pub fn loader_numbered(vm: mut Vm, number: i32) -> Ref ! Thrown {
-    let servers = system_loader(mut vm)
+    let above = servers_loader(mut vm)
     if number < 0 {
-        return servers
+        return above
     }
+    let servers = system_loader(mut vm)
     let list = vm.peek_r(servers, LOADERS)
     var all = if list == NULL { List<Ref>() } else { try vm.items(list) }
     let at = usize.wrap(number)
@@ -50,7 +65,7 @@ pub fn loader_numbered(vm: mut Vm, number: i32) -> Ref ! Thrown {
         PLUGIN_CLASS_LOADER
     }
     let made = vm.new_object(class)
-    vm.put_r(made, PARENT, servers)
+    vm.put_r(made, PARENT, above)
     if let h = held {
         // Code of a jar that the plugin hasn't opened, but names a class of.
         let plugin = vm.held[h].plugin
@@ -87,6 +102,9 @@ pub fn stand_for(vm: mut Vm, number: i32, loader: Ref) ! Thrown {
 /// The one that's there for a number, or null.
 pub fn standing_for(vm: mut Vm, number: i32) -> Ref {
     let servers = system_loader(mut vm)
+    if number < 0 {
+        return vm.peek_r(servers, CONTEXT)
+    }
     let list = vm.peek_r(servers, LOADERS)
     if let Items(xs) = vm.objects[list.page()].value[list.slot()].data {
         let at = usize.wrap(number)
@@ -104,15 +122,7 @@ pub fn context_loader(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     if given != NULL {
         return given
     }
-    let servers = system_loader(mut vm)
-    let had = vm.peek_r(servers, CONTEXT)
-    if had != NULL {
-        return had
-    }
-    let made = vm.new_object(URLCLASS_LOADER)
-    vm.put_r(made, PARENT, servers)
-    vm.put_r(servers, CONTEXT, made)
-    return made
+    return servers_loader(mut vm)
 }
 
 /// Which plugins ask a loader for in place of `JavaPlugin.getProvidingPlugin`.
@@ -196,7 +206,7 @@ pub fn loader_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 fn open_jar_of(vm: mut Vm, number: i32, name: String) {
     let h = held_by(vm, number) else return
     let plugin = vm.held[h].plugin
-    for of_plugin in [plugin * 2 + 1, plugin * 2] {
+    for of_plugin in [plugin * 2 + 1, plugin * 2, SERVERS] {
         if standing_for(mut vm, number) == NULL {
             if let parts = vm.loading {
                 _ = (parts.added)(mut vm, of_plugin, name)
@@ -424,9 +434,28 @@ fn content_of(vm: mut Vm, place: Place, name: String) -> List<u8> ! Thrown {
     return vm.file_in(place.source, name) ?? []
 }
 
+// Whether a loader finds the files in the server's jar: its own does, and those above which it is. A plugin's own finds
+// them through the one for its libraries.
+fn sees_servers_files(vm: Vm, loader: Ref) -> bool {
+    if loader == NULL or vm.class_at(loader) == PLATFORM_CLASS_LOADER {
+        return false
+    }
+    if own_rules(vm, loader) != none {
+        return sees_servers_files(vm, vm.peek_r(loader, PARENT))
+    }
+    let number = number_of_loader(vm, loader)
+    return number < 0 or number % 2 != 0 or jars_seen(vm, number).len() > 1
+}
+
 fn stream_of(vm: mut Vm, loader: Ref, name: String) -> Ref ! Thrown {
     let all = places(mut vm, loader, name, false)
     if all.is_empty() {
+        if let give = vm.version_file {
+            if name == "version.json" and sees_servers_files(vm, loader) {
+                let its = give(vm)
+                return new_input(mut vm, its)
+            }
+        }
         return NULL
     }
     let bytes = try content_of(mut vm, all[0], name)
@@ -512,7 +541,7 @@ pub fn loader_resources(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
     return try enumeration(mut vm, all)
 }
 
-/// The system's loader has the server's files, none of which are here.
+/// The system's loader has the server's files, of which only `version.json` is here (`jrt.version_files`).
 //@ java/lang/ClassLoader.getSystemResourceAsStream(Ljava/lang/String;)Ljava/io/InputStream;
 pub fn system_resource_stream(vm: mut Vm, name: Ref) -> Ref ! Thrown {
     let loader = system_loader(mut vm)
