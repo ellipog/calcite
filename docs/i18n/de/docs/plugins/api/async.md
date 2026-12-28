@@ -216,7 +216,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## between_left
 
-Wie lange der `between`-Aufruf noch dauern darf, laut Eingabeprotokoll. Ein Plugin mit mehr Arbeit, als hineinpasst, prüft das zwischen seinen Schritten und fordert dann einen weiteren Aufruf an. Was es darüber hinaus braucht, wird von späteren Aufrufen abgezogen. In einem Tick sagt es, wie lange das Plugin noch mit Arbeit weitermachen darf, die auch bis zur Zeit zwischen den Ticks warten könnte: Alle Plugins zusammen haben dafür 5 ms pro Tick. Vor dem ersten Tick gibt es diese Grenze nicht, und die Antwort ist eine große Zahl.
+Wie lange der `between`-Aufruf noch dauern darf, laut Eingabeprotokoll. Ein Plugin mit mehr Arbeit, als hineinpasst, prüft das zwischen seinen Schritten und fordert dann einen weiteren Aufruf an. Was es darüber hinaus braucht, wird von späteren Aufrufen abgezogen. In einem Tick sagt es, wie lange das Plugin noch mit Arbeit weitermachen darf, die auch bis zur Zeit zwischen den Ticks warten könnte: Alle Plugins zusammen haben dafür 5 ms pro Tick. Vor dem ersten Tick und während das Plugin geladen, neu geladen oder beendet wird, sind es stattdessen bis zu 10 Sekunden. In einem Tick, der schon eine Sekunde dauert, ist es 0.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

@@ -91,7 +91,7 @@ Efter `@io`-funktionerna anropar servern pluginens `@on_between`-funktion, `fn n
 
 ### Arbete som kan vänta {#work-that-can-wait}
 
-En plugin som har mycket att räkna ut kan göra det i steg och titta på `between_left` efter varje. Mellan två tick är det vad som är kvar av turen. I en tick är det vad som är kvar av de 5 ms som alla pluginer tillsammans har för sådant arbete, så det går framåt lite även på en server som inte har någon tid mellan tickarna. Vid 0 sparar pluginen resten till senare och ber om en tur med `between_ask`. Före den första ticken finns ingen gräns, och svaret är ett stort tal.
+En plugin som har mycket att räkna ut kan göra det i steg och titta på `between_left` efter varje. Mellan två tick är det vad som är kvar av turen. I en tick är det vad som är kvar av de 5 ms som alla pluginer tillsammans har för sådant arbete, så det går framåt lite även på en server som inte har någon tid mellan tickarna. Vid 0 sparar pluginen resten till senare och ber om en tur med `between_ask`. Före den första ticken, och medan pluginen laddas, laddas om eller avslutas, är det i stället upp till 10 sekunder. I en tick som har pågått i en sekund är det 0.
 
 ## Inspelning och uppspelning {#recording-and-replay}
 

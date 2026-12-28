@@ -216,7 +216,7 @@ Returnerar 0 vid framgång.
 
 ## between_left
 
-Hur mycket längre `between`-anropet får hålla på, så som det står i indataloggen. En plugin som har mer att göra än vad som får plats tittar på detta mellan sina steg och ber sedan om ett nytt anrop. Det den tar utöver detta dras av från dess senare anrop. I en tick säger det hur länge pluginen får hålla på med arbete som lika gärna kan vänta till tiden mellan tickarna: alla pluginer har tillsammans 5 ms för det i varje tick. Före den första ticken finns ingen sådan gräns, och svaret är ett stort tal.
+Hur mycket längre `between`-anropet får hålla på, så som det står i indataloggen. En plugin som har mer att göra än vad som får plats tittar på detta mellan sina steg och ber sedan om ett nytt anrop. Det den tar utöver detta dras av från dess senare anrop. I en tick säger det hur länge pluginen får hålla på med arbete som lika gärna kan vänta till tiden mellan tickarna: alla pluginer har tillsammans 5 ms för det i varje tick. Före den första ticken, och medan pluginen laddas, laddas om eller avslutas, är det i stället upp till 10 sekunder. I en tick som har pågått i en sekund är det 0.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

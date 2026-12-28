@@ -1,0 +1,330 @@
+/// A converted plugin whose own thread only computes, on a whole server (CAL-2839, D3014). It gets on tick by tick while
+/// the server ticks, also when it never ends. A reload has it finish what it's at, or cuts it off where that takes too
+/// long, and nothing of it is left in the version after. A recording of it replays with 1 and 4 workers.
+/// How threads share their time is `test.plugin_java_busy`'s.
+module test.plugin_java_busy_server
+
+import plugin.loader.{Notice}
+import std.env.{variable}
+import std.fs.{make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.time.{Instant}
+import test.support.hostile.{Rig, stopped}
+import test.support.java_class.{jar_of}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.plugin_fixture.{case_workers, recorded_with_data, replayed_with_data, run_child, run_child_on}
+
+const NAME: str = "plugin_java_busy_server"
+const FINISHES: str = "CALCITE_JAVA_BUSY_FINISHES"
+const ENDLESS: str = "CALCITE_JAVA_BUSY_ENDLESS"
+const RECORD: str = "CALCITE_JAVA_BUSY_RECORD"
+const REPLAY: str = "CALCITE_JAVA_BUSY_REPLAY"
+
+/// `/work N` has a thread make N passes and tell of it, `/spin` has one that never ends, and `/at` says how many
+/// passes that one has made. `WORD` is the version. Its loops could sleep, and so can stop, but never do.
+const BUSY: str = #"
+file plugin.yml
+name: Busy
+version: 1
+main: probe.Busy
+api-version: '1.21'
+commands:
+  work: {}
+  spin: {}
+  at: {}
+endfile
+class probe/Busy extends org/bukkit/plugin/java/JavaPlugin
+version 52
+field me Lprobe/Busy; static
+field passes J static
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V
+aload_0
+putstatic probe/Busy.me Lprobe/Busy;
+return
+end
+method tell (Ljava/lang/String;J)V public static
+getstatic probe/Busy.me Lprobe/Busy;
+invokevirtual probe/Busy.getLogger ()Ljava/util/logging/Logger;
+aload_0
+lload_1
+invokestatic java/lang/String.valueOf (J)Ljava/lang/String;
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+invokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V
+return
+end
+method onEnable ()V public
+ldc text "WORD begins with:
+getstatic probe/Busy.passes J
+invokestatic probe/Busy.tell (Ljava/lang/String;J)V
+return
+end
+method onDisable ()V public
+ldc text "WORD goes with:
+lconst_0
+invokestatic probe/Busy.tell (Ljava/lang/String;J)V
+return
+end
+method work (I)V public static
+throws java/lang/Exception
+iconst_0
+istore_1
+label again
+iload_1
+iload_0
+if_icmpge over
+iload_1
+ifge on
+lconst_1
+invokestatic java/lang/Thread.sleep (J)V
+label on
+iinc 1 1
+goto again
+label over
+ldc text "WORD is done with:
+iload_1
+i2l
+invokestatic probe/Busy.tell (Ljava/lang/String;J)V
+ldc text "WORD is done in the tick:
+invokestatic org/bukkit/Bukkit.getCurrentTick ()I
+i2l
+invokestatic probe/Busy.tell (Ljava/lang/String;J)V
+return
+end
+method spin ()V public static
+throws java/lang/Exception
+label again
+getstatic probe/Busy.passes J
+lconst_1
+ladd
+putstatic probe/Busy.passes J
+getstatic probe/Busy.passes J
+lconst_0
+lcmp
+ifge again
+lconst_1
+invokestatic java/lang/Thread.sleep (J)V
+goto again
+end
+method onCommand (Lorg/bukkit/command/CommandSender;Lorg/bukkit/command/Command;Ljava/lang/String;[Ljava/lang/String;)Z public
+aload_3
+ldc text "at
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifeq starts
+ldc text "WORD is at:
+getstatic probe/Busy.passes J
+invokestatic probe/Busy.tell (Ljava/lang/String;J)V
+iconst_1
+ireturn
+label starts
+aload_3
+ldc text "work
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifeq spins
+new java/lang/Thread
+dup
+aload 4
+iconst_0
+aaload
+invokestatic java/lang/Integer.parseInt (Ljava/lang/String;)I
+lambda java/lang/Runnable.run (I) ()V static probe/Busy.work (I)V ()V
+invokespecial java/lang/Thread.<init> (Ljava/lang/Runnable;)V
+invokevirtual java/lang/Thread.start ()V
+iconst_1
+ireturn
+label spins
+new java/lang/Thread
+dup
+lambda java/lang/Runnable.run () ()V static probe/Busy.spin ()V ()V
+invokespecial java/lang/Thread.<init> (Ljava/lang/Runnable;)V
+invokevirtual java/lang/Thread.start ()V
+iconst_1
+ireturn
+end
+endclass
+"#
+
+// What the plugin logs of `command`, or of nothing, and of `ticks` ticks after it.
+fn said(s: mut Server, command: str, ticks: i32) -> List<String> {
+    s.log.clear()
+    if not command.is_empty() { s.rig.console(String(command)) }
+    s.rig.tick_n(ticks)
+    s.listen()
+    return s.log.filter(|l| l.starts_with("[busy] ")).map(|l| l.trim_prefix("[busy] ").copy())
+}
+
+// How far the endless thread has come.
+fn at(s: mut Server, word: str) -> i64 {
+    let told = said(mut s, "at", 0)
+    s.want(told.len() == 1 and told[0].starts_with("{word} is at:"), "{word}: {told}")
+    return if told.is_empty() { -1 } else { i64.parse(told[0].trim_prefix("{word} is at:")) ?? -1 }
+}
+
+// Puts the version `new` in, and gives what the plugin logs until it's enabled. A wait of the server's for it is `most`
+// seconds at the longest.
+fn reloads(s: mut Server, dir: String, most: f64) -> List<String> {
+    write(join(join(dir.copy(), "plugins"), "busy.calcite"), read(join(dir, "new.calcite"))!)!
+    s.log.clear()
+    s.rig.console("plugin reload busy")
+    let began = unsafe { Instant.now() }
+    var longest = 0.0
+    loop {
+        let tick = unsafe { Instant.now() }
+        s.rig.tick_n(1)
+        longest = longest.max(unsafe { Instant.now() }.secs_since(tick))
+        s.listen()
+        if s.log.any(|l| l.starts_with("[busy] new begins")) { break }
+        assert(unsafe { Instant.now() }.secs_since(began) < 180.0, "the reload took too long: {s.whole}")
+    }
+    s.want(longest < most, "a tick took {longest} s")
+    return s.log.filter(|l| l.starts_with("[busy] ")).map(|l| l.trim_prefix("[busy] ").copy())
+}
+
+// A thread that has some seconds' worth left when the reload comes: the old version finishes it, and then the new one
+// begins, with nothing of it.
+fn finishes(dir: String) {
+    var s = Server.start(dir.copy())
+    let begins = said(mut s, "work 300000000", 5)
+    s.want(begins.is_empty(), "it's not done yet: {begins}")
+    let told = reloads(mut s, dir, 20.0)
+    let mine = told.filter(|l| (l.starts_with("old ") or l.starts_with("new ")) and not l.contains("in the tick"))
+    s.want(mine == ["old goes with:0", "old is done with:300000000", "new begins with:0"], "{told}")
+    let after = said(mut s, "", 20)
+    s.want(after.is_empty(), "nothing of the old one after: {after}")
+    let done = said(mut s, "work 1000", 3)
+    s.want(done.len() == 2 and done[0] == "new is done with:1000", "the new one's own thread: {done}")
+    s.stop()
+    s.all_well()
+}
+
+// A thread that never ends gets on in every tick and holds none up. The reload cuts it off, and the new version is a
+// plugin like any other.
+fn endless(dir: String) {
+    var s = Server.start(dir.copy())
+    _ = said(mut s, "spin", 2)
+    var was = at(mut s, "old")
+    for n in 0..5 {
+        let began = unsafe { Instant.now() }
+        _ = said(mut s, "", 1)
+        let took = unsafe { Instant.now() }.secs_since(began)
+        let now = at(mut s, "old")
+        s.want(now > was, "it gets on in the tick {n}: {was} and {now}")
+        s.want(took < 1.0, "the tick {n} took {took} s")
+        was = now
+    }
+    let told = reloads(mut s, dir, 20.0)
+    s.want(told.contains("old goes with:0") and told.contains("new begins with:0"), "{told}")
+    _ = said(mut s, "", 20)
+    let anew = at(mut s, "new")
+    s.want(anew == 0, "the old thread goes on in the new one: {anew}")
+    _ = said(mut s, "spin", 3)
+    let gained = at(mut s, "new")
+    s.want(gained > 0, "the new one's own thread doesn't get on")
+    s.stop()
+    s.all_well()
+}
+
+fn lines_of(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        match n {
+            Notice.Log(id, _, text) => out.push("{id} {text}"),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn record(dir: String) {
+    let (made, _) = recorded_with_data(dir.copy(), ["busy"], join(dir.copy(), "world"), true)
+    var rig: Rig = made
+    rig.server.server_started()
+    rig.console("spin")
+    rig.console("work 2000000")
+    for _ in 0..40 {
+        rig.tick_n(1)
+        rig.console("at")
+    }
+    // The recording ends here: a replay plays ticks, and not the stop.
+    let inputs = rig.server.take_log()
+    let notices = if let d = mut rig.server.driver.value { d.host.take_notices() } else { panic("no plugins") }
+    let lines = lines_of(notices)
+    assert(lines.any(|l| l.contains("old is done with:2000000")) and lines.filter(|l| l.contains("old is at:")).len() == 40, "{lines}")
+    write_text(join(dir.copy(), "lines"), lines.join("\n"))!
+    write(join(dir, "inputs"), inputs)!
+    stopped(mut rig)
+    if let e = mut rig.server.driver.value { e.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    var server = replayed_with_data(dir.copy(), ["busy"], join(dir.copy(), "world-{workers}"), true)
+    server.server_started()
+    let report = server.replay_all()
+    assert(report.same(), report.to_string())
+    let d = mut server.driver.value else panic("no plugins")
+    let lines = lines_of(d.host.take_notices())
+    let want = read_text(join(dir, "lines"))!!.split("\n").map(|l| l.copy())
+    for (i, l) in lines.enumerate() { assert(i < want.len() and l == want[i], "on {workers} workers, line {i}: {l}, not as recorded") }
+    assert(lines.len() == want.len(), "on {workers} workers: {lines.len()} lines, not {want.len()}")
+    d.host.shutdown()
+}
+
+// A server's folder with the old version in it and the new one beside.
+fn folder(old: String, new: String) -> String {
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    write(join(plugins, "busy.calcite"), read(old)!)!
+    write(join(dir.copy(), "new.calcite"), read(new)!)!
+    return dir
+}
+
+pub fn main() {
+    if let dir = variable(FINISHES) {
+        finishes(dir)
+        return
+    }
+    if let dir = variable(ENDLESS) {
+        endless(dir)
+        return
+    }
+    if let dir = variable(RECORD) {
+        record(dir)
+        return
+    }
+    if let dir = variable(REPLAY) {
+        replay(dir)
+        return
+    }
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let made = temp_dir()!
+    var bundles: List<String> = []
+    for word in ["old", "new"] {
+        let jar = join(made.copy(), "{word}.jar")
+        write(jar, jar_of(String(BUSY).replace("WORD", word)))!
+        let bundle = join(made.copy(), "{word}/busy.calcite")
+        make_dir_all(join(made.copy(), word))!
+        let told = convert(calx.copy(), [jar], bundle.copy())
+        assert(not told.contains("aren't there"), told)
+        bundles.push(bundle)
+    }
+    // Each in a process of its own: the lock on a reload's copies stays with the one that took it, and Windows removes
+    // no file that's open.
+    for key in [FINISHES, ENDLESS] { run_child(NAME, key, folder(bundles[0].copy(), bundles[1].copy())) }
+    let dir = folder(bundles[0].copy(), bundles[1].copy())
+    run_child(NAME, RECORD, dir.copy(), true)
+    for workers in [1usize, 4usize] { run_child_on(NAME, REPLAY, dir.copy(), workers, true) }
+    remove_dir_all(dir)!
+    remove_dir_all(made)!
+    println("ok")
+}

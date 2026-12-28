@@ -81,8 +81,11 @@ pub const STOP_SQL_NS: u64 = 60000000000
 pub const TICK_LATER_NS: u64 = 5000000
 /// How long plugins' threads that only compute may hold a tick up, all plugins together. They go on between ticks.
 const TICK_BUSY_NS: u64 = 5000000
-/// What they're told they have before the first tick: more than any looks at.
-const START_BUSY_NS: u64 = 2000000000000
+/// The same before the first tick, and for one plugin in a call that sets it up or puts it away, if that call may take
+/// half as long again. Nobody plays then, but a thread that never ends has to be left at some point.
+const LOAD_BUSY_NS: u64 = 10000000000
+/// How long a tick has gone on when they've no time in it any more: one that a plugin has held up for so long is late already.
+const LONG_TICK_NS: u64 = 1000000000
 /// How long one of those may of a plugin that's called between two ticks, in a tick or between them (D2960).
 /// Most are done by then. What takes longer waits for the disk, and the plugin hears of it soon after.
 pub const BETWEEN_LATER_NS: u64 = 500000
@@ -1371,6 +1374,10 @@ pub struct DataFolders {
     /// ones before it took.
     busy: (String, Instant, u64)? = none
     busy_ns: u64 = 0
+    /// The plugin that's being set up or put away, since when, and for how long its threads may compute in that call.
+    loads: (String, Instant, u64)? = none
+    /// When this tick began.
+    began: Instant? = none
     // How long each plugin has waited for what it asked outside, in this tick, or in all before the
     // first.
     outside: Map<String, u64> = Map<String, u64>()
@@ -1568,6 +1575,7 @@ impl DataFolders {
         if not self.outside.is_empty() { self.outside.clear() }
         self.busy = none
         self.busy_ns = 0
+        self.began = some(unsafe { Instant.now() })
         if let reads = mut self.reads {
             reads.hand_over()
             reads.clear_late()
@@ -1578,6 +1586,8 @@ impl DataFolders {
     /// started. It ticks before that too, as it waits for its first chunks, but nobody plays yet.
     pub fn begin_start(mut self) {
         self.ticking = false
+        self.busy = none
+        self.busy_ns = 0
         self.used.clear()
         self.outside.clear()
     }
@@ -1622,21 +1632,35 @@ impl DataFolders {
         return most.saturating_sub(unsafe { Instant.now() }.nanos_since(began))
     }
 
+    /// A call begins that sets plugin `id` up or puts it away, and may take `ms` milliseconds.
+    pub fn loading_begins(mut self, id: String, ms: i32) {
+        self.loads = some((id.copy(), unsafe { Instant.now() }, LOAD_BUSY_NS.min(u64.wrap(i64(ms.max(0))) * 1000000 / 3 * 2)))
+    }
+
+    /// It's over.
+    pub fn loading_ends(mut self) { self.loads = none }
+
     /// How much longer the threads of plugin `id` may compute in this tick. All plugins share that time, which counts
-    /// from when one first asks. Before the first tick nobody plays yet, and they may take what they need.
+    /// from when one first asks. In a tick that a plugin has held up for a second there's none.
     pub fn busy_left_ns(mut self, id: String) -> u64 {
-        if not self.ticking { return START_BUSY_NS }
         let now = unsafe { Instant.now() }
+        if let (who, since, most) = self.loads.copy() {
+            if who == id { return most.saturating_sub(now.nanos_since(since)) }
+        }
+        if let since = self.began {
+            if self.ticking and now.nanos_since(since) >= LONG_TICK_NS { return 0 }
+        }
+        let all = if self.ticking { TICK_BUSY_NS } else { LOAD_BUSY_NS }
         if let (who, began, _) = self.busy.copy() {
             if who == id {
                 let took = now.nanos_since(began)
                 self.busy = some((id.copy(), began, took))
-                return TICK_BUSY_NS.saturating_sub(self.busy_ns + took)
+                return all.saturating_sub(self.busy_ns + took)
             }
         }
         if let (_, _, took) = self.busy { self.busy_ns += took }
         self.busy = some((id.copy(), now, 0))
-        return TICK_BUSY_NS.saturating_sub(self.busy_ns)
+        return all.saturating_sub(self.busy_ns)
     }
 
     // How long a call to a database that could go on off the tick may hold the server up.

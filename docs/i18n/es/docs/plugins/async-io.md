@@ -91,7 +91,7 @@ Después de sus funciones `@io`, el servidor llama a la función `@on_between` d
 
 ### Trabajo que puede esperar {#work-that-can-wait}
 
-Un plugin con mucho que calcular puede hacerlo por pasos y mirar `between_left` después de cada uno. Entre dos ticks es lo que queda del turno. En un tick es lo que queda de los 5 ms que todos los plugins juntos tienen para ese trabajo, así que avanza un poco incluso en un servidor sin tiempo entre ticks. Con 0, el plugin deja el resto para más tarde y pide un turno con `between_ask`. Antes del primer tick no hay límite, y la respuesta es un número grande.
+Un plugin con mucho que calcular puede hacerlo por pasos y mirar `between_left` después de cada uno. Entre dos ticks es lo que queda del turno. En un tick es lo que queda de los 5 ms que todos los plugins juntos tienen para ese trabajo, así que avanza un poco incluso en un servidor sin tiempo entre ticks. Con 0, el plugin deja el resto para más tarde y pide un turno con `between_ask`. Antes del primer tick, y mientras el plugin se carga, se recarga o se cierra, son hasta 10 segundos. En un tick que ya dura un segundo es 0.
 
 ## Grabación y reproducción {#recording-and-replay}
 
