@@ -48,7 +48,7 @@ Wynik: `bytes`. Stos przedmiotów w formacie NBT. Dla pustego slotu wynik jest p
 
 ## inventory_set
 
-Umieszcza stos przedmiotów w slocie. Zwraca `denied` dla migawki tylko do odczytu, np. ze zdarzenia `inventory_click`, oraz `conflict` dla ekwipunku gracza po użyciu `player_grant_items` w tym samym wywołaniu.
+Umieszcza stos przedmiotów w slocie. Zwraca `denied` dla migawki tylko do odczytu, np. ze zdarzenia `inventory_click`, oraz `conflict` dla ekwipunku gracza po użyciu `player_grant_items` lub `player_item_transaction` w tym samym wywołaniu.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -296,5 +296,43 @@ int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, siz
 | `use_max` | `bool` | Umieszcza jak najwięcej pełnych zestawów. |
 | `reply` | `str` | Opcjonalny kanał danych w fazie gry zarejestrowany przez tę wtyczkę. |
 | `reply_prefix` | `bytes` | Do 128 bajtów przed bajtem wyniku. Pusty, gdy nie ma kanału odpowiedzi. |
+
+W razie powodzenia zwraca 0.
+
+## player_item_sequence
+
+Odczytuje numer ostatniej zatwierdzonej transakcji przedmiotów tej wtyczki dla gracza. Sprawdź go w późniejszym wywołaniu. Numer zapisuje się razem z ekwipunkiem. Uszkodzony wpis zwraca bad_layout. Po zapisaniu 1024 identyfikatorów wtyczek nowy identyfikator otrzymuje budget_exceeded.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 445 | 1.58 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz, do którego ekwipunku to wywołanie ma dostęp. |
+
+Wynik: `i64`. Zero przed pierwszą transakcją, a potem numer ostatniej zatwierdzonej transakcji.
+
+## player_item_transaction
+
+Przygotowuje jednocześnie zamiany i nagrody w poleceniu regionalnym nadawcy lub w pierwszej funkcji obsługującej player_use_item, która ustawi handled na true. Inne wywołania zwracają wrong_phase. Brak użytego pola, pozostawienie go bez zmian lub nieprawidłowe żądanie skutkuje bad_argument. Tylko brak miejsca zwraca denied. Nieaktualny stos, błędny numer, powtórzone pole lub kolidujący zapis, na przykład after_use, daje conflict. Błędny NBT lub uszkodzony wpis daje bad_layout. Przekroczenie limitu wpisów lub efektów daje budget_exceeded. Niepowodzenie polecenia, anulowanie użycia lub inny zapis w ekwipunku może spowodować odrzucenie planu bez powiadomienia. Sprawdź później player_item_sequence.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 446 | 1.58 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Nadawca polecenia lub gracz używający przedmiotu. |
+| `sequence` | `i64` | Kolejny numer, zaczynając od jednego. Przy ponowieniu użyj tego samego numeru. |
+| `request` | `bytes` | Nienazwany złożony tag NBT o rozmiarze do 262144 bajtów, łącznie z before i after. Lista changes zawiera od 1 do 41 różnych pól. Każdy wpis zawiera liczbę Int o nazwie slot i opcjonalne stosy before i after. Brak stosu oznacza puste pole. Opcjonalna lista give dodaje od 1 do 36 stosów po zamianach. Polecenie może wysłać samo give. |
 
 W razie powodzenia zwraca 0.

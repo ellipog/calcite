@@ -75,9 +75,11 @@ In folgenden Fällen lehnt der Server das Neuladen ab. Die bisherige Version lä
 
 Ist ein Neustart nötig, verweist die Meldung auf `/restart`. Würde `--cascade` das Neuladen ermöglichen, weist sie darauf hin.
 
+Mit `reconfigure` kann ein Plugin bei `/plugin reload` eigene [Rezepte](registries.md#recipes) hinzufügen, ändern oder entfernen. Ändern sich nur Rezepte, spielen die Spieler ohne erneute Clientkonfiguration weiter.
+
 Die alte Version führt `on_unload` aus, bevor die neue `on_load` ausführt. Sind die Registrierungen oder die angebotenen Dienste der neuen Version inkompatibel oder können die Worker nicht auf die neuen Registrys umstellen, läuft die alte Version mit ihren Registrierungen und Diensten weiter.
 
-Mit der Standardeinstellung `plugin-reload-registry-policy=refuse` erfordern Änderungen an synchronisierten Registries einen Neustart mit `/restart`. Mit `reconfigure` kannst du Einträge hinzufügen und [kompatible Änderungen an Gegenständen](registries.md#items-on-vanilla-clients) vornehmen, ohne die Verbindung zu den Spielern zu trennen. Bestehende IDs, Wertebereiche für Blockzustände und Handles bleiben unverändert. Das Entfernen von Einträgen, inkompatible Änderungen und Änderungen an Netzwerk-Hooks erfordern weiterhin `/restart`. Während einer Aufzeichnung oder Wiedergabe lehnt der Server das Neuladen ab.
+Mit der Standardeinstellung `plugin-reload-registry-policy=refuse` erfordern Änderungen an synchronisierten Registries einen Neustart mit `/restart`. Mit `reconfigure` kannst du Einträge hinzufügen und [kompatible Änderungen an Gegenständen](registries.md#items-on-vanilla-clients) vornehmen, ohne die Verbindung zu den Spielern zu trennen. Bestehende IDs, Wertebereiche für Blockzustände und Handles bleiben unverändert. Das Entfernen oder Ersetzen von Einträgen außer den eigenen Rezepten des Plugins, inkompatible Änderungen und Änderungen an Netzwerk-Hooks erfordern weiterhin `/restart`. Während einer Aufzeichnung oder Wiedergabe lehnt der Server das Neuladen ab.
 
 ## Native Bibliotheken {#native-libraries}
 

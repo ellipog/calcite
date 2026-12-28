@@ -48,7 +48,7 @@ int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 ## inventory_set
 
-将物品堆放入槽位。对只读快照（例如 `inventory_click` 的快照）返回 `denied`；同一次调用中已调用过 `player_grant_items` 时，对玩家的物品栏返回 `conflict`。
+将物品堆放入槽位。对只读快照（例如 `inventory_click` 的快照）返回 `denied`；同一次调用中已调用过 `player_grant_items` 或 `player_item_transaction` 时，对玩家的物品栏返回 `conflict`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -296,5 +296,43 @@ int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, siz
 | `use_max` | `bool` | 摆放尽可能多的完整套数。 |
 | `reply` | `str` | 可选的游戏阶段应答通道。 |
 | `reply_prefix` | `bytes` | 结果前最多 128 字节。没有应答通道时留空。 |
+
+成功时返回 0。
+
+## player_item_sequence
+
+读取此插件为该玩家最后提交的物品事务编号。请在之后的调用中确认。编号随物品栏一起保存。回执损坏时返回 bad_layout。已记录 1024 个插件 ID 时，新 ID 会得到 budget_exceeded。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 445 | 1.58 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 本次调用可以访问其物品栏的玩家。 |
+
+结果： `i64`. 首次事务前为零，之后为上次提交的编号。
+
+## player_item_transaction
+
+在发送者的区域命令中，或在首个将 handled 设为 true 的 player_use_item 处理器中，一起暂存物品替换和奖励。其他调用返回 wrong_phase。未指定所用槽位、槽位内容不变或请求无效时返回 bad_argument。只有空间不足时才返回 denied。物品堆已变、编号不符、槽位重复或存在冲突的写入（例如 after_use）时返回 conflict。NBT 格式错误或回执损坏时返回 bad_layout。超出回执或效果上限时返回 budget_exceeded。命令失败、取消使用或其他物品栏写入仍可能导致计划被丢弃，且不会另行通知。请稍后检查 player_item_sequence。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 446 | 1.58 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 命令发送者或使用物品的玩家。 |
+| `sequence` | `i64` | 下一个编号，从一开始。重试时使用相同编号。 |
+| `request` | `bytes` | 未命名的 NBT 复合标签，最多 262144 字节，before 和 after 都计入上限。changes 列表指定 1 到 41 个互不重复的槽位。每行包含 Int 类型的 slot 以及可选的 before 和 after 物品堆。省略物品堆表示空槽。可选的 give 列表在替换后添加 1 到 36 堆物品。命令可以只发送 give。 |
 
 成功时返回 0。

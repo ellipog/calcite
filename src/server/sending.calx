@@ -22,6 +22,7 @@
 /// framed and encrypted as theirs (D196). Compressing is most of what a chunk costs to send.
 module server.sending
 
+import chat.component.{Component}
 import plugin.block_views.{BlockView}
 import protocol.codec.{Encoder, frame_body_into, preframe_plain_into}
 import protocol.compression.{decompress}
@@ -31,7 +32,7 @@ import protocol.state.{State}
 import protocol.wire.{Writer, write_packet}
 import server.client_ids.{viewed_chunk}
 import server.contain.{CODEC_MARKER}
-import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, Enveloped, THRESHOLD, record, threshold_body}
+import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, Enveloped, LET_GO, THRESHOLD, record, threshold_body}
 import server.link.{Link}
 import server.ray_work.{section_solid}
 import server.rays.{MIXED as RAY_MIXED}
@@ -526,6 +527,11 @@ pub struct Compressed {
     pub view: bool = false
 }
 
+/// Why a client the server's done with goes, where nothing says so: vanilla's "Disconnected".
+pub fn unsaid_reason() -> Component {
+    return Component.translatable("multiplayer.disconnect.generic", [])
+}
+
 /// What a connection has queued to send.
 pub struct Outbox {
     // The connection's encoder, or `none` while it's away on a codec thread.
@@ -559,6 +565,12 @@ pub struct Outbox {
     pub panicked: Panic? = none
     // Whether the connection is the gate's, whose bytes go in records (CAL-1041).
     gated: bool = false
+    // Whether its client goes on to another server of the network as it ends.
+    lets_go: bool = false
+    // Why, where the server's done with it, as a component's JSON, and whether it goes even if what's
+    // queued can't be sent.
+    back_why: List<u8> = List<u8>()
+    falls_back: bool = false
 }
 
 impl Outbox {
@@ -729,6 +741,31 @@ impl Outbox {
     /// Closes the connection once everything queued is sent.
     pub fn end(mut self) {
         self.ending = true
+    }
+
+    /// Has the gate told, as the connection ends, that its client goes on to another server of the
+    /// network, rather than that the server closes it.
+    pub fn let_go(mut self) {
+        self.lets_go = true
+    }
+
+    /// Has the gate told, as the connection ends, that its client goes to the network's entry, as the
+    /// server's done with it, for the reason `why`, a component's JSON. Nothing once it's let go.
+    pub fn send_back(mut self, why: own List<u8>) {
+        if self.lets_go { return }
+        self.lets_go = true
+        self.back_why = why
+    }
+
+    /// Has the client go to the network's entry where a panic loses its encoder, rather than be closed.
+    pub fn set_falls_back(mut self, on: bool) {
+        self.falls_back = on
+    }
+
+    // What the gate's told of the client as its encoder is lost.
+    fn lost_record(self) -> List<u8> {
+        if not self.falls_back { return record(CLOSE, [0u8]) }
+        return record(LET_GO, unsaid_reason().to_json().to_bytes())
     }
 
     /// Ends the connection as `end` does, but leaves it open, once everything queued is sent, for
@@ -1904,7 +1941,7 @@ impl Sending {
                     // The gate is told the server closes it, so it doesn't take the close for a
                     // crash (CAL-1041).
                     if out.gated {
-                        link.write(conn, record(CLOSE, [0u8]))
+                        link.write(conn, out.lost_record())
                     }
                     link.close(conn)
                     return
@@ -1941,7 +1978,9 @@ impl Sending {
             out.ended = true
             // The gate is told the server closes it, so it doesn't take the close for a crash
             // (CAL-1041), and whether it waits for the client to close.
-            if out.gated {
+            if out.gated and out.lets_go {
+                link.write(conn, record(LET_GO, out.back_why))
+            } else if out.gated {
                 let linger: List<u8> = [if out.linger { 1u8 } else { 0 }]
                 link.write(conn, record(CLOSE, linger))
             }
@@ -2090,7 +2129,7 @@ pub fn written(e: own Encoded, out: mut Outbox, problems: mut List<String>, link
         // The gate is told the server closes it, so it doesn't take the close for a crash
         // (CAL-1041).
         if out.gated {
-            link.write(e.conn, record(CLOSE, [0u8]))
+            link.write(e.conn, out.lost_record())
         }
         link.close(e.conn)
         return 0
