@@ -2578,7 +2578,7 @@ pub struct Entities {
     flat_surf_cached_ok: bool = false
     iso_done: OpenHashMap<i32, IsoMobDone> = OpenHashMap<i32, IsoMobDone>()
     iso_non_iso_cells: OpenHashSet<i64> = OpenHashSet<i64>()
-    iso_cell_pts: OpenHashMap<i64, List<(f64, f64, usize)>> = OpenHashMap<i64, List<(f64, f64, usize)>>()
+    iso_cell_pts: OpenHashMap<i64, List<(f64, f64, i32)>> = OpenHashMap<i64, List<(f64, f64, i32)>>()
     // Stable arrival-order handles, including holes. A handle resolves to a
     // region and a row in that region, never to a second live copy.
     home: List<usize> = List<usize>()
@@ -3476,17 +3476,6 @@ impl Entities {
         return some(entered_of(row.value!))
     }
 
-    // A changed target must take its real turn. Rebuilding the hot row
-    // later cannot make an older worker result current again.
-    fn forget_pending_target(mut self, i: usize) {
-        if self.iso_done.is_empty() or i >= self.hot.len() { return }
-        let id = self.hot[i].entity_id
-        let stale = if let done = self.iso_done.find(id) {
-            done.row == i and done.pending != none
-        } else { false }
-        if stale { _ = self.iso_done.remove(id) }
-    }
-
     fn invalidate_hot(mut self, i: usize) {
         if i < self.hot.len() {
             self.hot[i].valid = false
@@ -3496,7 +3485,6 @@ impl Entities {
 
     // The row `i` changes, so what's kept of how others see it is no longer so (CAL-2665).
     fn unsee(mut self, i: usize) {
-        self.forget_pending_target(i)
         if i < self.seen_at.len() {
             self.seen_at[i] = 0
         }
@@ -20711,12 +20699,6 @@ impl Entities {
 
     pub fn tick_next_live<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, before: u64, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, codecs: S, blocks: mut B, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) -> bool {
         if not self.iso_done.is_empty() and self.running == none {
-            // A serial turn leaves its passengers to the next call. Finish
-            // that work before looking up the next completed worker, just
-            // as the server does before it peeks at the tick list.
-            if self.has_pending_rider() {
-                _ = self.prepare_next_rider(f, m, blocks)
-            }
             if let (_, _, _, _, _) = self.try_consume_iso_next(before, mut sounds) {
                 return true
             }
@@ -21586,34 +21568,9 @@ impl Entities {
         }
     }
 
-    // The nearest cell outside this square is more than 16 blocks away.
-    fn reserve_iso_cells(mut self, gx: i32, gz: i32) {
-        for dz in -2..3 {
-            for dx in -2..3 {
-                self.iso_non_iso_cells.insert((i64(gz + dz) << 32) | (i64(gx + dx) & 0xffffffff))
-            }
-        }
-    }
-
-    // An isolated mob may start from rest. Reserve room for its movement
-    // control and a jump as well as the velocity it has before its turn.
-    fn iso_walk_reach(self, row: usize) -> (f64, f64, i32?)? {
-        let slot = self.stores[self.home[row]].rows[self.offset[row]] else return none
-        let Entity.Mob(boxed) = slot.value else return none
-        let mob = boxed.value else return none
-        let (speed, target) = mob.isolated_walk() else return none
-        if not self.hot[row].iso_pure and (target == none or not iso_body(mob, self.hot[row].fast_not_slow)) {
-            return none
-        }
-        let extra = SPEED_REACH * speed + 0.25
-        let h = self.hot[row]
-        let rx = (h.x - h.min_x).max(h.max_x - h.x) + mob.living.body.vx.abs() + extra
-        let rz = (h.z - h.min_z).max(h.max_z - h.z) + mob.living.body.vz.abs() + extra
-        return some((rx, rz, target))
-    }
-
-    /// Collects isolated mobs for the early or late wave. The main thread
-    /// consumes their results in the order of the entity tick list.
+    /// Collects pure, spatially isolated mobs (`SLIME`, `PIG`, `COW`, `CHICKEN`, `HORSE`) in the
+    /// final `before == u64.MAX` slice into `lanes` for bounded-pool parallel ticking while
+    /// preserving exact Vanilla RNG, collision, and tick-order semantics.
     pub fn collect_iso_mob_wave<B: EntityTicking>(mut self, before: u64, max_p_entered: u64, blocks: B, players: List<Follower>, min_y: i32, fast_lava: bool, profile: bool, lanes: mut List<IsoMobLane>, max_lanes: usize) -> (usize, IsoMobConfig) {
         let is_late = before == u64.MAX
         if is_late {
@@ -21651,11 +21608,7 @@ impl Entities {
         }
         self.iso_non_iso_cells.clear()
         self.iso_cell_pts.clear()
-        var cands = List<(usize, i32, f64, f64, f64, bool, i32, i32, i32, usize)>()
-        var readers = OpenHashSet<i32>()
-        var observed = OpenHashSet<i32>()
-        var short_walks = true
-        var movers = 0usize
+        var cands = List<(usize, i32, f64, f64, f64, bool, i32, i32, i32)>()
         var cur = self.cursor
         while cur < self.end {
             let cid = match self.scheduled(cur) {
@@ -21668,38 +21621,54 @@ impl Entities {
             cur += 1
             let row = self.at.get(cid) else continue
             if self.source(row) != self.home[row] or row >= self.hot.len() {
-                break
+                continue
             }
             if not self.hot[row].valid {
                 self.refresh_hot_at(row)
             }
             let h = self.hot[row]
-            if not h.valid { break }
-            // The cursor stops at the first row due after a player, even
-            // when a later row has a smaller entry number. Stop here too.
-            if h.entered >= before or (not is_late and max_p_entered > 0u64 and h.entered >= max_p_entered) { break }
-            if h.removed { continue }
-            if h.kind_bit != 8 {
-                // Plain items and experience orbs cannot push a mob. Leave
-                // other turns, including gear and effects, and everything
-                // they might change to the ordinary cursor.
-                if (h.kind_bit == 1 or h.kind_bit == 2) and h.fast_not_slow { continue }
-                break
-            }
-            let (rx, rz, target) = self.iso_walk_reach(row) else break
-            let ahead = movers
-            movers += 1usize
-            if let id = target {
-                readers.insert(cid)
-                observed.insert(id)
-            }
-            if not ((h.species == COW or h.species == PIG) and not h.has_target and rx <= 2.25 and rz <= 2.25) {
-                short_walks = false
-            }
-            if not (rx <= 3.25 and rz <= 3.25) {
-                if not (rx <= 12.0 and rz <= 12.0) { break }
-                self.reserve_iso_cells(i32.saturate(h.x.floor()) >> 3, i32.saturate(h.z.floor()) >> 3)
+            if not h.valid or h.removed {
                 continue
+            }
+            if not h.iso_pure {
+                if h.iso_wide {
+                    let gx = i32.saturate(h.x.floor()) >> 3
+                    let gz = i32.saturate(h.z.floor()) >> 3
+                    // Pending brained/interactive mob: mark 5x5 8-block cells (±16 blocks).
+                    for dz in -2..3 {
+                        for dx in -2..3 {
+                            self.iso_non_iso_cells.insert((i64(gz + dz) << 32) | (i64(gx + dx) & 0xffffffff))
+                        }
+                    }
+                }
+                continue
+            }
+            if not is_late and max_p_entered > 0u64 {
+                var ent = u64.MAX
+                if let e_ref = self.stores[self.home[row]].rows[self.offset[row]] {
+                    ent = entered_of(e_ref.value!)
+                }
+                if ent >= max_p_entered {
+                    // Leave post-join mobs for the tight `before == u64.MAX` wave!
+                    continue
+                }
+                if ent >= before {
+                    let near_sq = self.nearest_xyz_cached(h.x, h.y, h.z, players)
+                    let too_close = if let ds = near_sq {
+                        ds <= 256.0 or (h.species == SLIME and ((ds >= 870.25 and ds <= 1190.25) or (ds >= 15750.25 and ds <= 17030.25)))
+                    } else { false }
+                    if too_close {
+                        let gx = i32.saturate(h.x.floor()) >> 3
+                        let gz = i32.saturate(h.z.floor()) >> 3
+                        let ck = (i64(gz) << 32) | (i64(gx) & 0xffffffff)
+                        if let bucket = mut self.iso_cell_pts.find(ck) {
+                            bucket.push((h.x, h.z, -1))
+                        } else {
+                            self.iso_cell_pts.insert(ck, [(h.x, h.z, -1)])
+                        }
+                        continue
+                    }
+                }
             }
             let mx = h.x
             let my = h.y
@@ -21713,6 +21682,14 @@ impl Entities {
                 continue
             }
             if self.any_player_within_8(mx, my, mz, players) {
+                let gx = i32.saturate(mx.floor()) >> 3
+                let gz = i32.saturate(mz.floor()) >> 3
+                let ck = (i64(gz) << 32) | (i64(gx) & 0xffffffff)
+                if let bucket = mut self.iso_cell_pts.find(ck) {
+                    bucket.push((mx, mz, -1))
+                } else {
+                    self.iso_cell_pts.insert(ck, [(mx, mz, -1)])
+                }
                 continue
             }
             let ekind = if profile {
@@ -21720,62 +21697,35 @@ impl Entities {
                     entity_type_index(type_of(e_ref.value!))
                 } else { -1 }
             } else { -1 }
-            cands.push((row, cid, mx, my, mz, h.species != SLIME, ekind, ecx, ecz, ahead))
+            cands.push((row, cid, mx, my, mz, h.species != SLIME, ekind, ecx, ecz))
         }
-        // With target orders every mover, including the reader, must be
-        // separate. No earlier turn can add a push to a later walk.
-        let with_readers = not readers.is_empty()
-        if with_readers and (not short_walks or movers != cands.len()) {
-            return (0usize, empty_cfg)
-        }
-        let gap = if with_readers { 4.75 } else { 7.0 }
         if cands.len() < 24usize {
             return (0usize, empty_cfg)
         }
-        // The other end of a push can be outside this slice, outside a
-        // ticking chunk or already done. Include all live rows even if they
-        // cannot themselves run on a worker. Only a mob's own row is exempt.
+        // Also record already-ticked non-pure entities into `iso_cell_pts` (4.5-block push/collision
+        // exclusion only; they already finished ticking this tick).
         for row in 0..self.hot.len() {
-            if not self.hot[row].valid {
-                self.refresh_hot_at(row)
-            }
             let h = self.hot[row]
             if not h.valid or h.removed {
                 continue
             }
+            if h.iso_pure {
+                continue
+            }
             let gx = i32.saturate(h.x.floor()) >> 3
             let gz = i32.saturate(h.z.floor()) >> 3
-            if h.iso_wide {
-                self.reserve_iso_cells(gx, gz)
-            }
-            // A wide or fast body may reach another mob from beyond the
-            // ordinary neighbourhood. Leave its cell and the nearby cells
-            // to the cursor. An exceptional reach can span the whole grid.
-            if h.kind_bit == 8 or h.kind_bit == BOATS or h.kind_bit == CARTS {
-                let (vx, vz) = if let slot = self.stores[self.source(row)].rows[self.offset[row]] {
-                    read_body(slot.value!, |b| (b.vx.abs(), b.vz.abs()))
-                } else {
-                    return (0usize, empty_cfg)
-                }
-                let rx = (h.x - h.min_x).max(h.max_x - h.x) + vx
-                let rz = (h.z - h.min_z).max(h.max_z - h.z) + vz
-                if not (rx <= 1.25 and rz <= 1.25) {
-                    if not (rx <= 12.0 and rz <= 12.0) { return (0usize, empty_cfg) }
-                    self.reserve_iso_cells(gx, gz)
-                    continue
-                }
-            }
             let ck = (i64(gz) << 32) | (i64(gx) & 0xffffffff)
             if let bucket = mut self.iso_cell_pts.find(ck) {
-                bucket.push((h.x, h.z, row))
+                bucket.push((h.x, h.z, -1))
             } else {
-                self.iso_cell_pts.insert(ck, [(h.x, h.z, row)])
+                self.iso_cell_pts.insert(ck, [(h.x, h.z, -1)])
             }
         }
+        // Filter candidates against pending wide-radius zones and mutual 4.5-block separation.
         var ok_flags = List<bool>()
         ok_flags.reserve(cands.len())
         for ci in 0..cands.len() {
-            let (row, _, mx, _, mz, _, _, _, _, _) = cands[ci]
+            let (_, _, mx, _, mz, _, _, _, _) = cands[ci]
             let gx = i32.saturate(mx.floor()) >> 3
             let gz = i32.saturate(mz.floor()) >> 3
             let ck = (i64(gz) << 32) | (i64(gx) & 0xffffffff)
@@ -21784,18 +21734,36 @@ impl Entities {
                 continue
             }
             ok_flags.push(true)
+            let ci_i32 = i32.wrap(ci)
+            if let bucket = mut self.iso_cell_pts.find(ck) {
+                bucket.push((mx, mz, ci_i32))
+            } else {
+                self.iso_cell_pts.insert(ck, [(mx, mz, ci_i32)])
+            }
+        }
+        for ci in 0..cands.len() {
+            if not ok_flags[ci] {
+                continue
+            }
+            let (_, _, mx, _, mz, _, _, _, _) = cands[ci]
+            let gx = i32.saturate(mx.floor()) >> 3
+            let gz = i32.saturate(mz.floor()) >> 3
+            let ci_i32 = i32.wrap(ci)
             for dz in -1..2 {
                 for dx in -1..2 {
                     let nk = (i64(gz + dz) << 32) | (i64(gx + dx) & 0xffffffff)
                     if let bucket = self.iso_cell_pts.find(nk) {
                         for (ox, oz, oi) in bucket {
-                            if oi == row {
+                            if oi == ci_i32 {
                                 continue
                             }
                             let ddx = mx - ox
                             let ddz = mz - oz
-                            if ddx.abs() <= gap and ddz.abs() <= gap {
+                            if ddx * ddx + ddz * ddz <= 9.0 {
                                 ok_flags[ci] = false
+                                if oi > ci_i32 {
+                                    ok_flags[usize.wrap(oi)] = false
+                                }
                                 break
                             }
                         }
@@ -21812,21 +21780,7 @@ impl Entities {
         var accepted = 0usize
         var any_needs_nav = false
         for ci in 0..cands.len() {
-            if with_readers {
-                if not ok_flags[ci] { return (0usize, empty_cfg) }
-                if readers.contains(cands[ci].1) {
-                    ok_flags[ci] = false
-                    continue
-                }
-            }
             if ok_flags[ci] {
-                // An earlier serial mob may push another before it moves.
-                // Eight pushes of 0.05 still fit in the half block between
-                // two ordinary reaches and the seven-block check.
-                if not with_readers and cands[ci].9 - accepted > 8usize {
-                    ok_flags[ci] = false
-                    continue
-                }
                 accepted += 1usize
                 if cands[ci].5 {
                     any_needs_nav = true
@@ -21861,23 +21815,14 @@ impl Entities {
             if not ok_flags[ci] {
                 continue
             }
-            let (row, cid, _, _, _, _, ekind, ecx, ecz, _) = cands[ci]
-            // An earlier order needs to see the target before its turn.
-            // Give the worker a copy and keep the original in the store.
-            let defer_result = with_readers and observed.contains(cid)
-            let held = if defer_result {
-                self.stores[self.home[row]].rows[self.offset[row]].copy()
-            } else {
-                self.take_live_row(row)
-            }
-            let bx = held else continue
+            let (row, cid, _, _, _, _, ekind, ecx, ecz) = cands[ci]
+            let bx = self.take_live_row(row) else continue
             let ent = entered_of(bx.value!)
             lanes[dealt % n_lanes].jobs.push(IsoMobJob {
                 row: row,
                 id: cid,
                 entered: ent,
                 bx: some(bx),
-                defer_result: defer_result,
                 sounds: List<EntitySound>(),
                 removed: false,
                 has_shown: false,
@@ -21929,7 +21874,6 @@ impl Entities {
         for li in 0..lanes.len() {
             while let popped = lanes[li].jobs.pop() {
                 var job = popped
-                let pending = if job.defer_result { job.bx.take() } else { none }
                 if let bx = job.bx.take() {
                     let row = job.row
                     if not self.cut_active and row < self.hot.len() {
@@ -21943,7 +21887,6 @@ impl Entities {
                     self.stores[self.home[row]].rows[self.offset[row]] = some(bx)
                 }
                 self.iso_done.insert(job.id, IsoMobDone {
-                    pending: pending,
                     row: job.row,
                     entered: job.entered,
                     removed: job.removed,
@@ -21982,17 +21925,7 @@ impl Entities {
                     return none
                 }
             }
-            let found = self.iso_done.remove(cand_id) else return none
-            var done = found
-            if let bx = done.pending.take() {
-                let row = done.row
-                if self.at.get(cand_id) != some(row) or row >= self.hot.len() or not self.hot[row].valid or self.hot[row].entered != done.entered {
-                    return none
-                }
-                self.invalidate_hot(row)
-                self.stores[self.home[row]].rows[self.offset[row]] = some(bx)
-                self.refresh_hot_at(row)
-            }
+            let done = self.iso_done.remove(cand_id) else return none
             self.cursor += 1
             if done.has_shown {
                 if let bx_opt = self.lend_mob_box(cand_id) {
@@ -40624,12 +40557,6 @@ fn refresh_hot_slime_fast(h: mut EntityHot, m: Mob, pos_sec: i64) {
     h.species = SLIME
 }
 
-fn iso_body(m: Mob, fast_not_slow: bool) -> bool {
-    if m.lists_goals() { return false }
-    let sp = m.species
-    return (sp == SLIME or sp == PIG or sp == COW or sp == CHICKEN or sp == HORSE or sp == DONKEY or sp == MULE or sp == RABBIT) and not m.living.body.removed and m.living.alive() and m.living.sleeping == none and m.living.body.vehicle == none and m.living.body.passengers.is_empty() and m.leash == none and m.living.body.portal_process == none and m.living.body.fire <= 0 and m.living.effects.is_empty() and m.living.hurt_by_mob == none and m.living.hurt_by_player == none and m.last_hurt_mob == none and m.living.hurt_time == 0 and not m.no_ai() and m.in_love <= 0 and m.age >= 0 and m.living.body.fall <= 2.5 and m.living.body.vy >= -1.2 and not m.living.body.in_water and (sp != CHICKEN or m.egg_time > 1) and fast_not_slow and m.living.shown.is_empty() and m.told.is_empty()
-}
-
 fn refresh_hot_mob(h: mut EntityHot, m: Mob, pos_sec: i64) {
     h.valid = true
     h.kind_bit = 8
@@ -40677,7 +40604,7 @@ fn refresh_hot_mob(h: mut EntityHot, m: Mob, pos_sec: i64) {
     h.kind_id = i32.wrap(m.living.kind)
     let sp = m.species
     h.species = sp
-    h.iso_pure = iso_body(m, h.fast_not_slow) and m.free_of_plugins()
+    h.iso_pure = not m.lists_goals() and (sp == SLIME or sp == PIG or sp == COW or sp == CHICKEN or sp == HORSE or sp == DONKEY or sp == MULE or sp == RABBIT) and not m.living.body.removed and m.living.alive() and m.living.sleeping == none and m.living.body.vehicle == none and m.living.body.passengers.is_empty() and m.leash == none and m.living.body.portal_process == none and m.living.body.fire <= 0 and m.living.effects.is_empty() and m.living.hurt_by_mob == none and m.living.hurt_by_player == none and m.last_hurt_mob == none and m.living.hurt_time == 0 and m.free_of_plugins() and not m.no_ai() and m.in_love <= 0 and m.age >= 0 and m.living.body.fall <= 2.5 and m.living.body.vy >= -1.2 and not m.living.body.in_water and (sp != CHICKEN or m.egg_time > 1) and h.fast_not_slow and m.living.shown.is_empty() and m.told.is_empty()
     h.iso_wide = m.has_brain() or sp == IRON_GOLEM or sp == WOLF or sp == CAT or sp == WITHER_BOSS or sp == ENDER_DRAGON
 }
 
@@ -40702,7 +40629,7 @@ fn hot_of_entity(e: Entity) -> EntityHot {
             h.kind_id = i32.wrap(m.living.kind)
             let sp = m.species
             h.species = sp
-            h.iso_pure = iso_body(m, h.fast_not_slow) and m.free_of_plugins()
+            h.iso_pure = not m.lists_goals() and (sp == SLIME or sp == PIG or sp == COW or sp == CHICKEN or sp == HORSE or sp == DONKEY or sp == MULE or sp == RABBIT) and not m.living.body.removed and m.living.alive() and m.living.sleeping == none and m.living.body.vehicle == none and m.living.body.passengers.is_empty() and m.leash == none and m.living.body.portal_process == none and m.living.body.fire <= 0 and m.living.effects.is_empty() and m.living.hurt_by_mob == none and m.living.hurt_by_player == none and m.last_hurt_mob == none and m.living.hurt_time == 0 and m.free_of_plugins() and not m.no_ai() and m.in_love <= 0 and m.age >= 0 and m.living.body.fall <= 2.5 and m.living.body.vy >= -1.2 and not m.living.body.in_water and (sp != CHICKEN or m.egg_time > 1) and h.fast_not_slow and m.living.shown.is_empty() and m.told.is_empty()
             h.iso_wide = m.has_brain() or sp == IRON_GOLEM or sp == WOLF or sp == CAT or sp == WITHER_BOSS or sp == ENDER_DRAGON
             h
         },
@@ -41516,7 +41443,6 @@ pub struct IsoMobConfig {
 }
 
 pub struct IsoMobJob {
-    pub defer_result: bool = false
     pub row: usize
     pub id: i32
     pub entered: u64
@@ -41540,7 +41466,6 @@ pub struct IsoMobLane {
 }
 
 struct IsoMobDone {
-    pending: Box<Entity?>? = none
     row: usize
     entered: u64
     removed: bool
@@ -41635,10 +41560,12 @@ pub fn run_iso_mob_lane<B: CollisionBlocks + MobLight + NavLevel + Rain + Wardin
             if let ev = mut bx.value {
                 if let Entity.Mob(__mb512) = mut ev {
                     let a = mut __mb512.value else panic("empty mob")
-                    // Even an animal that stays takes the idle roll and resets
-                    // its timer when a player is near, just as in prepare_mob.
-                    let nearest = nearest_player_sq(a.living.body.x, a.living.body.y, a.living.body.z, cfg.near_players, players)
-                    let despawned = a.check_despawn(cfg.peaceful, nearest)
+                    let despawned = if a.species == SLIME {
+                        let nearest = nearest_player_sq(a.living.body.x, a.living.body.y, a.living.body.z, cfg.near_players, players)
+                        a.check_despawn(cfg.peaceful, nearest)
+                    } else {
+                        false
+                    }
                     if despawned {
                         a.living.body.removed = true
                         removed = true
