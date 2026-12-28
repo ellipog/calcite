@@ -415,7 +415,7 @@ import world.explosion.{Blown, Calculator, Cause, Explosion, Interaction as Blas
 import world.exempt.{Exempt}
 import world.eye_of_ender.{EyeOfEnder}
 import world.fireball.{BREEZE_WIND_CHARGE, DRAGON_FIREBALL, Fireball, FIREBALL_SPLASH, FireballHit, Homing, LARGE_FIREBALL, SHULKER_BULLET, SMALL_FIREBALL, WIND_CHARGE, WITHER_SKULL, fireball_class, wind_kind}
-import world.thrown.{Doser, PearlHit, RocketBurst, Splash, Splashed, Stuck, ThrownItem, ice_ball_damage, ice_ball_item, rocket_item, shoot_body, shoot_body_from, snowball_item}
+import world.thrown.{Doser, PearlHit, RocketBurst, Splash, Splashed, Stuck, ThrownHit, ThrownItem, ice_ball_damage, ice_ball_item, rocket_item, shoot_body, shoot_body_from, snowball_item}
 import world.falling_block.{FallingBlock}
 import world.boat.{Boat, exact_class, is_boat_kind}
 import world.minecart.{Minecart, fall_taken, is_minecart_kind}
@@ -54808,6 +54808,28 @@ impl Network {
                 let Picked.Entity(_, id) = picked else return refused
                 return if self.plugin_bursts(d, id, plugin) { done } else { refused }
             },
+            // What a projectile does to what it flies into, a fishing hook's pull, reeling one in and a cart of
+            // TNT that blows up (CAL-2839).
+            "hit" => {
+                let Picked.Entity(_, id) = picked else return refused
+                let to = self.handled_in(m, "entity") else return refused
+                return if self.plugin_hits(d, id, to, point_field(m, "at")) { done } else { refused }
+            },
+            "pull" => {
+                let Picked.Entity(_, id) = picked else return refused
+                return if self.plugin_hook_pulls(d, id) { done } else { refused }
+            },
+            "retrieve" => {
+                let Picked.Entity(_, id) = picked else return refused
+                let wear = self.plugin_hook_reeled(d, id, int_or(m, "hand", 0)) else return refused
+                var out = JavaHashMap<String, Tag>()
+                out.insert(String("wear"), Tag.Int(wear))
+                return LiveAnswer.Done(Tag.Compound(out))
+            },
+            "explode" => {
+                let Picked.Entity(_, id) = picked else return refused
+                return if self.plugin_cart_explodes(d, id, float_field(m, "power", 4.0f32)) { done } else { refused }
+            },
             // A villager's bed. A player's is below.
             "sleep" | "wake" => {
                 if let Picked.Entity(_, id) = picked {
@@ -55103,6 +55125,135 @@ impl Network {
         self.levels[d].end_cause(was)
         self.show_outside_tick(d)
         return true
+    }
+
+    // Has the projectile `id` hit `to`, at `at` or where it is, as if it flew into it: plugins are asked first
+    // (CAL-2839). Whether it's one that hits.
+    fn plugin_hits(mut self, d: usize, id: i32, to: Picked, at: (f64, f64, f64)?) -> bool {
+        let target = self.picked_id(to)
+        let is_player = match to { Picked.Player(_) => true, _ => false }
+        let f = self.block_facts(d) else return false
+        var all = self.take_entities(d)
+        let here = all.list.place(id)
+        if here == none or not (all.list.is_arrow(id) or all.list.is_thrown(id) or all.list.is_fireball(id)) {
+            self.put_entities(d, all)
+            return false
+        }
+        let (x, y, z) = at ?? here!
+        all.list.asks_hits = self.plugins_listen(EVENT_PROJECTILE_HIT)
+        if all.list.is_arrow(id) {
+            let left = self.arrow_hits(all, d, id, [ArrowHit { target: target, x: x, y: y, z: z, player: is_player }], none)
+            self.put_entities(d, left)
+            self.show_outside_tick(d)
+            return true
+        }
+        if self.plugins_listen(EVENT_PROJECTILE_HIT) {
+            let (back, lets) = self.hit_let(all, d, id, some(target), none)
+            all = back
+            if not lets {
+                self.put_entities(d, all)
+                return true
+            }
+        }
+        self.put_entities(d, all)
+        let (lf, m, t) = self.lend_moving(f) else return false
+        let players = self.followers(d, lf, f)
+        var sounds: List<EntitySound> = []
+        var es = self.take_entities(d)
+        let hit = ThrownHit { target: target, x: x, y: y, z: z, player: is_player }
+        _ = es.list.projectile_hits(id, hit, f, m, self.levels[d], players, mut sounds)
+        let is_gone = not es.list.contains(id)
+        self.put_entities(d, es)
+        self.living_facts = some(lf)
+        self.movement = some(m)
+        self.item_facts = some(t)
+        _ = self.play_until(d, sounds, 0, sounds.len())
+        self.show_outside_tick(d)
+        if is_gone {
+            let left = self.take_entities(d)
+            let after = self.gone_now(left, d, id)
+            self.put_entities(d, after)
+        }
+        self.send_level_events(d)
+        return true
+    }
+
+    // What the hook `id` has hooked is pulled to whose it is, as when they reel it in (CAL-2839). Whether it has
+    // hooked anything.
+    fn plugin_hook_pulls(mut self, d: usize, id: i32) -> bool {
+        var es = self.take_entities(d)
+        let lent = es.list.lend_thrown(id)
+        var from = (0.0, 0.0, 0.0)
+        var hooked: i32? = none
+        var owner: (i64, i64)? = none
+        if let p = lent {
+            if p.bobber {
+                hooked = p.hooked
+                owner = p.owner
+                from = (p.body.x, p.body.y, p.body.z)
+            }
+            es.list.give_back_thrown(p)
+        }
+        self.put_entities(d, es)
+        let h = hooked else return false
+        let who = owner else return true
+        let slot = self.slot_of_uuid_anywhere(who) else return true
+        var con = self.take_conn(slot) else return true
+        let (x, y, z) = from
+        let by = ((con.player.x - x) * 0.1, (con.player.y - y) * 0.1, (con.player.z - z) * 0.1)
+        self.hook_pull(mut con, d, h, by)
+        self.put_conn(slot, con)
+        return true
+    }
+
+    // The hook `id` reeled in by whose it is with what they have in the hand `hand`, `retrieve` (CAL-2839), which
+    // isn't worn by it: how much it would be, or none where it has nobody.
+    fn plugin_hook_reeled(mut self, d: usize, id: i32, hand: i32) -> i32? {
+        var es = self.take_entities(d)
+        let lent = es.list.lend_thrown(id)
+        var owner: (i64, i64)? = none
+        if let p = lent {
+            if p.bobber { owner = p.owner }
+            es.list.give_back_thrown(p)
+        }
+        self.put_entities(d, es)
+        let who = owner else return none
+        let slot = self.slot_of_uuid_anywhere(who) else return none
+        var con = self.take_conn(slot) else return none
+        var wear: i32? = none
+        if let rod = held_in(con, hand) { wear = some(self.retrieve(mut con, d, id, rod) ?? 0) }
+        self.put_conn(slot, con)
+        return wear
+    }
+
+    // Has the minecart with TNT `id` blow up at once, as strong as `power` (CAL-2839). Whether it's one.
+    fn plugin_cart_explodes(mut self, d: usize, id: i32, power: f32) -> bool {
+        var all = self.take_entities(d)
+        if not all.list.is_tnt_cart(id) {
+            self.put_entities(d, all)
+            return false
+        }
+        if let lent = all.list.lend_cart(id) {
+            var cart = lent
+            cart.tnt_explodes = self.world.explosions.tnt_explodes
+            cart.explode_with(if power.is_finite() { power.max(0.0f32).min(128.0f32) } else { 0.0f32 })
+            let blasts = cart.blasts.copy()
+            cart.blasts.clear()
+            let is_gone = cart.body.removed
+            cart.body.removed = false
+            all.list.give_back_cart(cart)
+            self.put_entities(d, all)
+            for b in blasts { self.tnt_explodes(d, id, b) }
+            if is_gone {
+                let left = self.take_entities(d)
+                let after = self.gone_now(left, d, id)
+                self.put_entities(d, after)
+            }
+            self.show_outside_tick(d)
+            return true
+        }
+        self.put_entities(d, all)
+        return false
     }
 
     // Has the mob `id` do `order` at once, `Mob.follow_now`.
@@ -57970,6 +58121,7 @@ impl Network {
                         "hurt_yaw" => some(Tag.Float(c.player.hurt_yaw)),
                         "floating_ticks" => some(Tag.Int(c.player.floating_ticks.max(c.player.vehicle_floating_ticks))),
                         "riptiding" => some(Tag.Byte(if i32(c.player.entity_data.byte(LIVING_FLAGS)) & 4 != 0 { 1 } else { 0 })),
+                        "sent_chunks" => some(Tag.LongArray(c.player.sender.had())),
                         _ => none,
                     }
                 },
@@ -181265,7 +181417,7 @@ impl Network {
         // Plugins are asked of what they pull in or that it's nothing, with the hook back in its place.
         let asks = live and mine and self.plugins_listen(EVENT_PLAYER_FISH)
         let rod_hand = if held_in(con, 0) == some(rod.copy()) { 0 } else { 1 }
-        if asks and o.can and o.rods and dx * dx + dy * dy + dz * dz <= 1024.0 and (p.hooked != none or p.nibble <= 0) {
+        if asks and o.can and o.rods and p.holds_at(dx * dx + dy * dy + dz * dz) and (p.hooked != none or p.nibble <= 0) {
             var pulled: u64? = none
             if let h = p.hooked { pulled = self.entity_interact_handle(if h == con.player.entity_id { con.player.entity_id } else { h }) }
             let state = if p.hooked != none { "caught_entity" } else if p.body.on_ground { "in_ground" } else { "reel_in" }
@@ -181282,7 +181434,7 @@ impl Network {
         // A stale hook or another player's hook can still have vanilla
         // effects. Do not attribute those outcomes to this player's cast.
         let observe = live and here and mine and self.hooks.has(EVENT_PLAYER_ACTION)
-        if o.can and o.rods and dx * dx + dy * dy + dz * dz <= 1024.0 {
+        if o.can and o.rods and p.holds_at(dx * dx + dy * dy + dz * dz) {
             if let h = p.hooked {
                 // What it hooked pulled a tenth of the way to its owner where it can simulate its
                 // movement here, `pullEntity`: where its level moves it, or a player, as a
@@ -181308,37 +181460,11 @@ impl Network {
                     }
                 }
                 let (px, py, pz) = ((o.x - p.body.x) * 0.1, (o.y - p.body.y) * 0.1, (o.z - p.body.z) * 0.1)
-                let hooked_riders = held_es.list.passengers_of(h)
-                var steers_pigs = false
-                var steers_striders = false
-                var server_steers = false
-                if not hooked_riders.is_empty() {
-                    let first = hooked_riders[0]
-                    if first == con.player.entity_id {
-                        server_steers = con.hooks.server_steers
-                        steers_pigs = stack_item(held_in(con, 0)) == "minecraft:carrot_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:carrot_on_a_stick"
-                        steers_striders = stack_item(held_in(con, 0)) == "minecraft:warped_fungus_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:warped_fungus_on_a_stick"
-                    } else if let s = self.slot_of_entity(first) {
-                        if let cx_cb_128396 = self.connections[s] {
-                            let c = cx_cb_128396.value else panic("empty conn")
-                            server_steers = c.hooks.server_steers
-                            steers_pigs = stack_item(held_in(c, 0)) == "minecraft:carrot_on_a_stick" or stack_item(held_in(c, 1)) == "minecraft:carrot_on_a_stick"
-                            steers_striders = stack_item(held_in(c, 0)) == "minecraft:warped_fungus_on_a_stick" or stack_item(held_in(c, 1)) == "minecraft:warped_fungus_on_a_stick"
-                        }
-                    }
-                }
-                held_es.list.pull_entity(h, px, py, pz, steers_pigs, steers_striders, server_steers)
+                self.put_entities(d, held_es)
+                self.hook_pull(mut con, d, h, (px, py, pz))
+                held_es = self.take_entities(d)
                 let seen = if live and held_es.trackers.contains(id) { held_es.trackers[id].seen_by.copy() } else { List<i32>() }
                 self.put_entities(d, held_es)
-                if h == con.player.entity_id {
-                    hook_pulls(mut con, px, py, pz)
-                } else if let s = self.slot_of_entity(h) {
-                    if let held = self.take_conn(s) {
-                        var c = held
-                        hook_pulls(mut c, px, py, pz)
-                        self.put_conn(s, c)
-                    }
-                }
                 // What it hooked, whatever it is, an item, an armor stand or a boat among them,
                 // else the hook, `getHookedIn() ?? hook` (CAL-755).
                 let bobber = bobber_looted(p)
@@ -181479,6 +181605,43 @@ impl Network {
         // another's (CAL-1363).
         self.settle_hooks(mut con)
         return some(wear)
+    }
+
+    // What a hook has hooked, `h`, pushed by `by`, toward who reels it in, the player `con`, where it can simulate its
+    // movement here (CAL-1369).
+    fn hook_pull(mut self, con: mut Connection, d: usize, h: i32, by: (f64, f64, f64)) {
+        let (px, py, pz) = by
+        var es = self.take_entities(d)
+        let hooked_riders = es.list.passengers_of(h)
+        var steers_pigs = false
+        var steers_striders = false
+        var server_steers = false
+        if not hooked_riders.is_empty() {
+            let first = hooked_riders[0]
+            if first == con.player.entity_id {
+                server_steers = con.hooks.server_steers
+                steers_pigs = stack_item(held_in(con, 0)) == "minecraft:carrot_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:carrot_on_a_stick"
+                steers_striders = stack_item(held_in(con, 0)) == "minecraft:warped_fungus_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:warped_fungus_on_a_stick"
+            } else if let s = self.slot_of_entity(first) {
+                if let cx_cb_128396 = self.connections[s] {
+                    let c = cx_cb_128396.value else panic("empty conn")
+                    server_steers = c.hooks.server_steers
+                    steers_pigs = stack_item(held_in(c, 0)) == "minecraft:carrot_on_a_stick" or stack_item(held_in(c, 1)) == "minecraft:carrot_on_a_stick"
+                    steers_striders = stack_item(held_in(c, 0)) == "minecraft:warped_fungus_on_a_stick" or stack_item(held_in(c, 1)) == "minecraft:warped_fungus_on_a_stick"
+                }
+            }
+        }
+        es.list.pull_entity(h, px, py, pz, steers_pigs, steers_striders, server_steers)
+        self.put_entities(d, es)
+        if h == con.player.entity_id {
+            hook_pulls(mut con, px, py, pz)
+        } else if let s = self.slot_of_entity(h) {
+            if let held = self.take_conn(s) {
+                var c = held
+                hook_pulls(mut c, px, py, pz)
+                self.put_conn(s, c)
+            }
+        }
     }
 
     // `FISHING_ROD_HOOKED` of a hook's owner, as `rod_hooked`: `con`, who reels it in, where
