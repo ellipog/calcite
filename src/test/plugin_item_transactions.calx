@@ -1,0 +1,585 @@
+/// Exact slot changes and rewards through player commands and actual use
+/// packets. Check the receipt, the inventory and the client separately.
+module test.plugin_item_transactions
+
+import nbt.tag.{Tag}
+import plugin.abi_v1.{STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED}
+import plugin.host.{damaged_item_receipts, item_sequence}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import protocol.play.{ClientboundCooldown, ClientboundSystemChat, ServerboundClientTickEnd, ServerboundContainerClose, ServerboundSetCarriedItem, ServerboundUseItem}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import resources.identifier.{Identifier}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.process.{Command, current_exe}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, answer, click_slot, leave_heard, load_vanilla_data, open_server_on, packet, stopped, use_on}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, typed, with_own_items}
+import world.pos.{BlockPos}
+
+const TICKETS: str = #"
+import calcite.{AbiError, GlobalCtx, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_DENIED, STATUS_WRONG_PHASE}
+import calcite.attrs.{Priority, command, on, plugin}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.item_types.{ItemType, register_private_component}
+import calcite.items.{edit_item, new_item}
+import calcite.kit.{Event, Part, Source, Text, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "tickets", api: "1.58")
+pub struct Tickets {
+    content: Content
+    trade: Trade
+    pass_through: PassThrough
+    spend: Spend
+    later: Later
+}
+
+pub struct Content {}
+
+impl Part for Content {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try register_private_component(ctx, "charges", Tag.String("int"))
+        _ = try register_private_component(ctx, "revision", Tag.String("long"))
+        let pass = ItemType { base: "minecraft:paper", max_stack: 1, creative: false }
+        _ = try pass.register(ctx, "pass")
+    }
+}
+
+fn made(ctx: RegionCtx, name: String, count: i32 = 1) -> List<u8> {
+    let item = new_item(name, count)!
+    return item.build(ctx)!
+}
+
+fn ticket(ctx: RegionCtx, charges: i32, revision: i64) -> List<u8> {
+    var pass = new_item("tickets:pass")!
+    pass.set("tickets:charges", Tag.Int(charges))!
+    pass.set("tickets:revision", Tag.Long(revision))!
+    return pass.build(ctx)!
+}
+
+@command("trade")
+pub fn trade(ctx: RegionCtx, src: Source, op: String, number: i64) -> Text ! Text {
+    let p = src.player() else fail Text.plain("players only")
+    let last = ctx.player_item_sequence(p)!
+    if op == "status" { return Text.plain("committed {last}.") }
+    if op == "receipts" { return Text.plain("transaction {last} grant {ctx.player_grant_sequence(p)!}.") }
+    if op == "daily" {
+        let gift = to_bytes(parse_snbt("\{give:[\{id:'minecraft:apple',count:2\}]\}")!)
+        ctx.player_item_transaction(p, number, gift)!
+        return Text.plain("daily reward")
+    }
+    if op == "both" or op == "grant" {
+        var gift = ItemTransaction.new()
+        gift.reward(made(ctx, "apple"))!
+        let data = gift.build()!
+        let grant = to_bytes(parse_snbt("[\{id:'minecraft:stone',count:1\}]")!)
+        let next = ctx.player_grant_sequence(p)! + 1
+        if op == "both" {
+            ctx.player_item_transaction(p, number, data)!
+            let err(e) = ctx.player_grant_items(p, next, grant) else fail Text.plain("also granted")
+            assert(e.code == STATUS_CONFLICT)
+            return Text.plain("transaction only")
+        }
+        ctx.player_grant_items(p, next, grant)!
+        let err(e) = ctx.player_item_transaction(p, number, data) else fail Text.plain("also paid")
+        assert(e.code == STATUS_CONFLICT)
+        return Text.plain("grant only")
+    }
+    let bag = ctx.player_inventory(p)!
+    if op == "setup" {
+        ctx.inventory_set(bag, 0, ticket(ctx, 3, 1))!
+        ctx.inventory_set(bag, 1, made(ctx, "stone"))!
+        return Text.plain("ready")
+    }
+    let held = ctx.inventory_get(bag, 0)!
+    if op == "read" {
+        let pass = edit_item(ctx, held)!
+        let Tag.Int(left) = pass.component(ctx, "tickets:charges")! else fail Text.plain("missing charges")
+        let Tag.Long(rev) = pass.component(ctx, "tickets:revision")! else fail Text.plain("missing revision")
+        let reward = edit_item(ctx, ctx.inventory_get(bag, 1)!)!
+        return Text.plain("{last} charges {left} revision {rev} {reward.item_id()} {reward.amount()}.")
+    }
+    var plan = ItemTransaction.new()
+    let expected = if op == "stale" { ticket(ctx, 3, 2) } else { held.copy() }
+    plan.replace(0, expected, ticket(ctx, 2, 2))!
+    let payment = if op == "count" { made(ctx, "stone", 2) } else { ctx.inventory_get(bag, 1)! }
+    if op == "occupied" {
+        plan.replace(1, [], made(ctx, "paper"))!
+    } else {
+        plan.replace(1, payment, [])!
+    }
+    plan.replace(39, [], made(ctx, "leather_helmet"))!
+    plan.reward(made(ctx, "apple", 2))!
+    if op == "full" { plan.reward(made(ctx, "diamond"))! }
+    if op == "bad" { plan.reward(to_bytes(parse_snbt("\{id:'minecraft:diamond_sword',count:2\}")!))! }
+    let err(dup) = plan.replace(1, held.copy(), []) else fail Text.plain("duplicate slot")
+    assert(dup.code == STATUS_CONFLICT)
+    var data = plan.build()!
+    if op == "trailer" { data.push(0u8) }
+    if op == "duplicate" {
+        data = to_bytes(parse_snbt("\{changes:[\{slot:40,after:\{id:'minecraft:stone'\}\},\{slot:40,after:\{id:'minecraft:paper'\}\}]\}")!)
+    }
+    if op == "edit" { ctx.inventory_set(bag, 0, held)! }
+    let target = if op == "other" { ctx.player_by_name("Alex")! } else { p }
+    if let err(e) = ctx.player_item_transaction(target, number, data.copy()) { return Text.plain("status {e.code}.") }
+    if op == "abort" { fail Text.plain("declined") }
+    if op == "move" {
+        var destination = ctx.player_location(p)!
+        destination.x += 1.0
+        ctx.player_teleport(p, destination)!
+    }
+    let err(again) = ctx.player_item_transaction(p, number, data) else fail Text.plain("twice")
+    let err(edit) = ctx.inventory_set(bag, 1, []) else fail Text.plain("overlap")
+    assert(again.code == STATUS_CONFLICT and edit.code == STATUS_CONFLICT and ctx.player_item_sequence(p)! == last)
+    return Text.plain("staged after {last}.")
+}
+
+@on("player_use_item", priority: Priority.Early)
+pub fn pass_through(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.event_set_field("handled", to_bytes(Tag.Byte(0)))
+}
+
+@on("player_use_item", priority: Priority.Normal)
+pub fn spend(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else fail AbiError { code: -1 }
+    let Tag.Int(hand) = e.fields["hand"] else fail AbiError { code: -1 }
+    let slot = if hand == 0 { try ctx.player_selected_slot(p) } else { 40u32 }
+    let bag = try ctx.player_inventory(p)
+    let held = try ctx.inventory_get(bag, slot)
+    let Tag.Compound(item) = e.fields["item"] else fail AbiError { code: -1 }
+    let Tag.String(id) = item["id"] else fail AbiError { code: -1 }
+    let after = if hand == 0 { made(ctx, "brick") } else { List<u8>() }
+    var plan = ItemTransaction.new()
+    try plan.replace(slot, held.copy(), after)
+    try plan.reward(made(ctx, if id == "minecraft:gold_nugget" { "emerald" } else { "apple" }))
+    let request = try plan.build()
+    let next = (try ctx.player_item_sequence(p)) + 1
+    let err(a) = ctx.player_item_transaction(p, next, request.copy()) else fail AbiError { code: -1 }
+    assert(a.code == STATUS_WRONG_PHASE)
+    try ctx.event_set_field("handled", to_bytes(Tag.Byte(1)))
+    try ctx.event_set_field("cooldown_ticks", to_bytes(Tag.Int(40)))
+    if id == "minecraft:stick" {
+        // Neither a reward on its own nor paying from another slot spends this hand.
+        var gift = ItemTransaction.new()
+        try gift.reward(made(ctx, "apple"))
+        var other = ItemTransaction.new()
+        try other.replace(3, try ctx.inventory_get(bag, 3), [])
+        var same = ItemTransaction.new()
+        try same.replace(slot, held.copy(), held.copy())
+        try same.reward(made(ctx, "apple"))
+        var refund = ItemTransaction.new()
+        try refund.replace(slot, held.copy(), [])
+        try refund.reward(held)
+        for invalid in [gift, other, same, refund] {
+            let err(bad) = ctx.player_item_transaction(p, next, try invalid.build()) else fail AbiError { code: -2 }
+            assert(bad.code == STATUS_BAD_ARGUMENT)
+        }
+        // A proposed edit pays for this use too, so a transaction waits till it's withdrawn.
+        try ctx.event_set_field("after_use", held.copy())
+        let err(both) = ctx.player_item_transaction(p, next, request.copy()) else fail AbiError { code: -3 }
+        assert(both.code == STATUS_CONFLICT)
+        try ctx.event_set_field("after_use", [])
+    }
+    if let err(problem) = ctx.player_item_transaction(p, next, request) {
+        if problem.code != STATUS_DENIED { fail problem }
+        try Event.cancel(ctx, true)
+        try ctx.player_send(p, to_bytes(Tag.String("Bag is full")), false)
+        return
+    }
+    if id == "minecraft:stick" {
+        let err(both) = ctx.event_set_field("after_use", held.copy()) else fail AbiError { code: -4 }
+        assert(both.code == STATUS_CONFLICT)
+        try ctx.event_set_field("after_use", [])
+        var to = try ctx.player_location(p)
+        to.z += 1.0
+        try ctx.player_teleport(p, to)
+    }
+    if id == "minecraft:flint" { try ctx.player_kick(p, to_bytes(Tag.String("Leaving before payment"))) }
+}
+
+@on("player_use_item", priority: Priority.Late)
+pub fn later(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else fail AbiError { code: -1 }
+    let Tag.Compound(item) = e.fields["item"] else fail AbiError { code: -1 }
+    let Tag.String(id) = item["id"] else fail AbiError { code: -1 }
+    if id == "minecraft:gold_nugget" or id == "minecraft:stick" or id == "minecraft:bone" { return }
+    try ctx.event_set_field("handled", to_bytes(Tag.Byte(1)))
+    let next = (try ctx.player_item_sequence(p)) + 1
+    let err(late) = ctx.player_item_transaction(p, next, []) else fail AbiError { code: -1 }
+    assert(late.code == STATUS_WRONG_PHASE)
+    if id == "minecraft:paper" { try Event.cancel(ctx, true) }
+    if id == "minecraft:feather" {
+        // Reassigning another slot to itself still conflicts with the plan.
+        let bag = try ctx.player_inventory(p)
+        try ctx.inventory_set(bag, 3, try ctx.inventory_get(bag, 3))
+    }
+}
+"#
+
+// A separate plugin tries to pay from the same slot. It can return the use
+// to the game, but setting handled again never transfers the first claim.
+const RIVAL: str = #"
+import calcite.{AbiError, RegionCtx, STATUS_CONFLICT, STATUS_WRONG_PHASE}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "rival", api: "1.58")
+pub struct Rival {
+    compete: Compete
+}
+
+@on("player_use_item", priority: Priority.Late)
+pub fn compete(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Compound(item) = e.fields["item"] else return
+    let Tag.String(id) = item["id"] else return
+    if id != "minecraft:stick" and id != "minecraft:bone" { return }
+    let p = e.player("player") else fail AbiError { code: -1 }
+    assert(e.fields["handled"] == Tag.Byte(1) and (try ctx.player_item_sequence(p)) == 0)
+    let slot = try ctx.player_selected_slot(p)
+    let bag = try ctx.player_inventory(p)
+    var plan = ItemTransaction.new()
+    try plan.replace(slot, try ctx.inventory_get(bag, slot), [])
+    try ctx.event_set_field("handled", to_bytes(Tag.Byte(1)))
+    let err(late) = ctx.player_item_transaction(p, 1, try plan.build()) else fail AbiError { code: -1 }
+    assert(late.code == STATUS_WRONG_PHASE)
+    let err(edit) = ctx.event_set_field("after_use", try ctx.inventory_get(bag, slot)) else fail AbiError { code: -2 }
+    assert(edit.code == STATUS_CONFLICT)
+    if id == "minecraft:bone" { try ctx.event_set_field("handled", to_bytes(Tag.Byte(0))) }
+    try ctx.player_send(p, to_bytes(Tag.String("Already claimed")), false)
+}
+"#
+
+const READER: str = #"
+import calcite.{RegionCtx, STATUS_MISSING_CAPABILITY}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "reader", api: "1.58")
+pub struct Reader {
+    inspect: Inspect
+}
+
+@command("inspect")
+pub fn inspect(ctx: RegionCtx, src: Source) -> Text {
+    let p = src.player() else return Text.plain("players only")
+    let err(a) = ctx.player_item_sequence(p) else return Text.plain("receipt leaked")
+    let err(b) = ctx.player_item_transaction(p, 1, []) else return Text.plain("change accepted")
+    assert(a.code == STATUS_MISSING_CAPABILITY and b.code == STATUS_MISSING_CAPABILITY)
+    return Text.plain("both protected")
+}
+"#
+
+fn expect(rig: mut Rig, who: usize, args: String, wanted: String) {
+    let got = typed(mut rig, who, "tickets:trade {args}")
+    assert(got.contains(wanted), "{args}: expected {wanted}, got {got}")
+}
+
+fn check_use(rig: mut Rig, who: usize, hand: i32, seq: i32, item: str, expected: List<(String, i32)>, message: str = "") {
+    let place = if hand == 0 { "hotbar.2" } else { "weapon.offhand" }
+    rig.console("item replace entity Steve {place} with minecraft:{item}")
+    rig.tick()
+    // The rig decodes block_changed_ack only while the client listens.
+    rig.clients[who].listening = true
+    rig.clients[who].play_bytes = some([])
+    rig.send(who, packet(ServerboundUseItem { hand: hand, sequence: seq, y_rot: 0.0f32, x_rot: -20.0f32 }, State.Play))
+    rig.send(who, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick_n(3)
+    rig.clients[who].listening = false
+    assert(rig.clients[who].acks.contains(seq), "{item}: missing use ack {seq}, got {rig.clients[who].acks}")
+    var sent = List<(String, i32)>()
+    var replies = 0
+    for (pid, bytes) in rig.clients[who].play_bytes.copy()! {
+        if pid == ClientboundCooldown.id(State.Play) {
+            var reader = Reader.new(bytes.copy())
+            let msg = ClientboundCooldown.read(mut reader)!
+            sent.push((msg.group.to_string(), msg.duration))
+        }
+        if message != "" and pid == ClientboundSystemChat.id(State.Play) {
+            var reader = Reader.new(bytes.copy())
+            if ClientboundSystemChat.read(mut reader)!.content.to_json().contains(String(message)) { replies += 1 }
+        }
+    }
+    assert(sent == expected, "{item}: cooldowns {sent}, expected {expected}")
+    if message != "" { assert(replies == 1, "{item}: got {replies} replies for {message}") }
+}
+
+fn prepare(rig: mut Rig, steve: usize) {
+    rig.console("gamerule spawn_mobs false")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.tick()
+    rig.accept_pending(steve)
+    expect(mut rig, steve, "setup 0", "ready")
+    for i in 2..36 {
+        let place = if i < 9 { "hotbar.{i}" } else { "inventory.{i - 9}" }
+        rig.console("item replace entity Steve {place} with minecraft:stone 64")
+    }
+    rig.tick()
+    expect(mut rig, steve, "read 0", "0 charges 3 revision 1 minecraft:stone 1.")
+}
+
+fn rejected(rig: mut Rig, steve: usize) {
+    let original = answer(mut rig, "data get entity Steve Inventory")
+    let equipment = answer(mut rig, "data get entity Steve equipment")
+    assert(typed(mut rig, steve, "reader:inspect").contains("both protected"))
+    for bad in ["stale", "count", "duplicate", "edit", "occupied"] {
+        expect(mut rig, steve, "{bad} 1", "status -12.")
+    }
+    expect(mut rig, steve, "other 1", "status -6.")
+    expect(mut rig, steve, "full 1", "status -10.")
+    expect(mut rig, steve, "bad 1", "status -1.")
+    expect(mut rig, steve, "trailer 1", "status -14.")
+    expect(mut rig, steve, "ok 0", "status -1.")
+    expect(mut rig, steve, "ok 2", "status -12.")
+    expect(mut rig, steve, "abort 1", "declined")
+    expect(mut rig, steve, "status 0", "committed 0.")
+    assert(answer(mut rig, "data get entity Steve Inventory") == original, "a rejected plan changed the bag")
+    assert(answer(mut rig, "data get entity Steve equipment") == equipment, "a rejected plan changed equipment")
+    assert(not rig.server.entity_turns(0).any(|row| row.0.kind == "minecraft:item"), "a rejected plan spilled a stack")
+}
+
+fn accepted(rig: mut Rig, steve: usize) {
+    // The command's teleport does not waive payment. The only place for the
+    // apples is the slot that payment frees.
+    expect(mut rig, steve, "move 1", "staged after 0.")
+    rig.accept_pending(steve)
+    rig.tick()
+    assert(rig.clients[steve].at == (1.5, -60.0, 0.5))
+    assert(answer(mut rig, "data get entity Steve equipment").contains("minecraft:leather_helmet"))
+    expect(mut rig, steve, "ok 1", "status -12.")
+    expect(mut rig, steve, "read 0", "1 charges 2 revision 2 minecraft:apple 2.")
+}
+
+fn actions(rig: mut Rig, steve: usize) {
+    rig.send(steve, packet(ServerboundSetCarriedItem { slot: 2i16 }, State.Play))
+    rig.tick_n(2)
+    check_use(mut rig, steve, 0, 1, "paper", [])
+    check_use(mut rig, steve, 0, 2, "feather", [])
+    assert(answer(mut rig, "data get entity Steve Inventory[\{Slot:2b\}]").contains("minecraft:feather"))
+    // More refusals than the plugin fault limit. Every click gets a reply,
+    // without spending the item, starting a timer or disabling the handler.
+    for seq in 3..9 {
+        check_use(mut rig, steve, 0, seq, "gold_nugget", [], "Bag is full")
+        assert(answer(mut rig, "execute if items entity Steve weapon.mainhand minecraft:gold_nugget") == "Test passed. Count: 1")
+    }
+    assert(not rig.server.entity_turns(0).any(|row| row.0.kind == "minecraft:item"), "an overflowing reward spilled")
+    check_use(mut rig, steve, 0, 9, "bone", [], "Already claimed")
+    assert(answer(mut rig, "execute if items entity Steve weapon.mainhand minecraft:bone") == "Test passed. Count: 1")
+    expect(mut rig, steve, "read 0", "1 charges 2 revision 2 minecraft:apple 2.")
+    // Both plugins want this use. Only the first pays, even when the player
+    // teleports, and the old item gets its cooldown exactly once.
+    check_use(mut rig, steve, 0, 10, "stick", [("minecraft:stick", 40)], "Already claimed")
+    rig.accept_pending(steve)
+    rig.tick()
+    assert(rig.clients[steve].at == (1.5, -60.0, 1.5))
+    assert(answer(mut rig, "data get entity Steve Inventory[\{Slot:2b\}]").contains("minecraft:brick"))
+    expect(mut rig, steve, "read 0", "2 charges 2 revision 2 minecraft:apple 3.")
+    rig.console("gamemode creative Steve")
+    rig.tick()
+    check_use(mut rig, steve, 1, 11, "blaze_rod", [("minecraft:blaze_rod", 40)])
+    assert(not answer(mut rig, "data get entity Steve equipment").contains("minecraft:blaze_rod"))
+    expect(mut rig, steve, "read 0", "3 charges 2 revision 2 minecraft:apple 4.")
+    rig.console("gamemode survival Steve")
+    rig.tick()
+}
+
+fn rewards(rig: mut Rig, alex: usize) {
+    // Start empty. A gift alone needs no changes, and a session grant
+    // cannot share a call with it, in either order.
+    expect(mut rig, alex, "both 1", "transaction only")
+    expect(mut rig, alex, "receipts 0", "transaction 1 grant 0.")
+    assert(answer(mut rig, "execute if items entity Alex hotbar.* minecraft:apple") == "Test passed. Count: 1")
+    expect(mut rig, alex, "grant 2", "grant only")
+    expect(mut rig, alex, "receipts 0", "transaction 1 grant 1.")
+    assert(answer(mut rig, "execute if items entity Alex hotbar.* minecraft:stone") == "Test passed. Count: 1")
+
+    // Take a stack onto the cursor in an open chest. Neither the menu nor
+    // the carried stack belongs to the player's 41 transaction slots.
+    rig.console("setblock 2 -60 2 minecraft:chest")
+    rig.console("item replace block 2 -60 2 container.0 with minecraft:diamond 5")
+    rig.tick_n(2)
+    rig.send(alex, use_on(BlockPos { x: 2, y: -60, z: 2 }, 1))
+    rig.tick_n(3)
+    let menu = rig.clients[alex].container
+    assert(menu > 0, "the chest did not open")
+    let take = click_slot(menu, rig.clients[alex].state_id, 0, 0, 0)
+    rig.send(alex, take)
+    rig.tick_n(2)
+    let cursor = String("execute if items entity Alex player.cursor minecraft:diamond")
+    assert(answer(mut rig, cursor.copy()) == "Test passed. Count: 5")
+    expect(mut rig, alex, "daily 2", "daily reward")
+    expect(mut rig, alex, "receipts 0", "transaction 2 grant 1.")
+    assert(answer(mut rig, "execute if items entity Alex hotbar.* minecraft:apple") == "Test passed. Count: 3")
+    assert(rig.clients[alex].container == menu)
+    assert(answer(mut rig, cursor) == "Test passed. Count: 5")
+    let put = click_slot(menu, rig.clients[alex].state_id, 0, 0, 0)
+    rig.send(alex, put)
+    rig.tick_n(2)
+    assert(answer(mut rig, "execute if items block 2 -60 2 container.0 minecraft:diamond") == "Test passed. Count: 5")
+    rig.send(alex, packet(ServerboundContainerClose { container_id: menu }, State.Play))
+    rig.tick_n(2)
+}
+
+fn kicked(rig: mut Rig, alex: usize) {
+    // A queued kick runs before commit. Check both the inventory and
+    // the receipt after the saved player has joined again.
+    rig.console("item replace entity Alex hotbar.2 with minecraft:flint")
+    rig.send(alex, packet(ServerboundSetCarriedItem { slot: 2i16 }, State.Play))
+    rig.tick_n(2)
+    let before = answer(mut rig, "data get entity Alex Inventory")
+    rig.send(alex, packet(ServerboundUseItem { hand: 0, sequence: 2, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    rig.send(alex, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    for _ in 0..100 {
+        if rig.clients[alex].closed { break }
+        rig.wait_step()
+    }
+    assert(rig.clients[alex].closed, "kick did not run")
+    rig.tick_n(2)
+    let back = rig.join("Alex")
+    expect(mut rig, back, "status 0", "committed 2.")
+    assert(answer(mut rig, "data get entity Alex Inventory") == before, "a kick charged the item")
+}
+
+fn exercise(dir: String, runtime: String, phase: String) {
+    let replay = phase == "replay"
+    let record = phase == "record"
+    var settings = Settings { dir: join(dir.copy(), "plugins"), universe: dir.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), replays: replay }
+    settings.budgets.tick_ms = 5000
+    if runtime == "wasm" { settings.wasm = some(WasmConfig { allow_download: true }) }
+    else { settings.trusted = ["tickets", "reader", "rival"] }
+    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.tickets]\ngrant = [\"registries\", \"world_write\", \"player_admin\"]\n[plugins.rival]\ngrant = [\"world_write\"]\n")!
+    var vanilla = load_vanilla_data()
+    vanilla.world.settings.command_spam_threshold_seconds = 0
+    var host = PluginHost.boot(settings, [], some(vanilla.registries.copy()))
+    let startup = host.take_notices()
+    assert(host.plugins.len() == 3 and host.plugins.all(|p| p.runtime == runtime), "{runtime}: {startup}")
+    let net = Net.new()!
+    let link = if replay { Link.replay(read("{dir}/inputs")!)! } else if record { Link.record(net) } else { Link.live(net) }
+    let world = if phase == "rollback" { "{dir}/backup" } else if record or replay { "{dir}/{phase}" } else { "{dir}/world" }
+    var server = open_server_on(with_own_items(vanilla, host), link, world.copy(), false, not replay)
+    if not replay and not record {
+        make_dir_all("{world}/players/data")!
+        let files = PlayerFiles { folder: "{world}/players/data" }
+        server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files.copy()))
+        server.open_saving(files, world.copy())
+    }
+    server.install_plugins(host)
+    server.reseed_levels(0, 2751)
+    if replay {
+        let report = server.replay_all()
+        assert(report.same(), report.to_string())
+        if let d = mut server.driver.value { d.host.shutdown() }
+        return
+    }
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join("Steve")
+    if phase == "restored" {
+        expect(mut rig, steve, "ok 3", "status -12.")
+        expect(mut rig, steve, "read 0", "3 charges 2 revision 2 minecraft:apple 4.")
+    } else if phase == "rollback" {
+        // This is a copy of an older player file, before either hand use.
+        expect(mut rig, steve, "ok 1", "status -12.")
+        expect(mut rig, steve, "read 0", "1 charges 2 revision 2 minecraft:apple 2.")
+    } else if record {
+        prepare(mut rig, steve)
+        accepted(mut rig, steve)
+        actions(mut rig, steve)
+    } else {
+        let alex = rig.join("Alex")
+        rig.console("tp Alex 2.5 -60 0.5")
+        prepare(mut rig, steve)
+        rig.accept_pending(alex)
+        rejected(mut rig, steve)
+        accepted(mut rig, steve)
+        assert(answer(mut rig, "save-all flush").contains("Saved the game"))
+        make_dir_all("{dir}/backup/players")!
+        copy_dir_all("{world}/players/data", "{dir}/backup/players/data")!
+        actions(mut rig, steve)
+        expect(mut rig, alex, "status 0", "committed 0.")
+        _ = leave_heard(mut rig, alex, steve)
+        let back = rig.join("Steve")
+        expect(mut rig, back, "ok 3", "status -12.")
+        expect(mut rig, back, "read 0", "3 charges 2 revision 2 minecraft:apple 4.")
+        rewards(mut rig, alex)
+        kicked(mut rig, alex)
+    }
+    stopped(mut rig)
+    if record {
+        _ = rig.server.take_logs()
+        write("{dir}/inputs", rig.server.take_log())!
+    }
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n { panic("{f.handler}: {f.message}") }
+        }
+        d.host.shutdown()
+    }
+}
+
+fn receipt_limits() {
+    assert(damaged_item_receipts(Tag.Int(0)))
+    var row = JavaHashMap<String, Tag>()
+    row.insert("tickets", Tag.Long(1))
+    assert(not damaged_item_receipts(Tag.Compound(row.copy())))
+    for bad in [Tag.Int(1), Tag.Long(0), Tag.Long(-1)] {
+        row.insert("tickets", bad.copy())
+        assert(damaged_item_receipts(Tag.Compound(row.copy())))
+    }
+    let err(layout) = item_sequence(some(Shared(Tag.Int(0))), "tickets") else panic("accepted damaged receipts")
+    assert(layout == STATUS_BAD_LAYOUT)
+    var entries = JavaHashMap<String, Tag>()
+    entries.insert("old", Tag.Long(0))
+    entries.insert("tickets", Tag.Long(8))
+    for n in 0..1022 { entries.insert("p{n}", Tag.Long(1)) }
+    assert(damaged_item_receipts(Tag.Compound(entries.copy())))
+    let receipts = some(Shared(Tag.Compound(entries)))
+    assert(item_sequence(receipts, "tickets")! == 8)
+    let err(bad) = item_sequence(receipts, "old") else panic("reset a damaged receipt")
+    let err(full) = item_sequence(receipts, "new") else panic("evicted an existing receipt")
+    assert(bad == STATUS_BAD_LAYOUT and full == STATUS_BUDGET_EXCEEDED)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_TRANSACTION_DIR") {
+        set_workers(case_workers())
+        exercise(dir, variable("CALCITE_TRANSACTION_RUNTIME")!, variable("CALCITE_TRANSACTION_PHASE")!)
+        return
+    }
+    receipt_limits()
+    let prebuilt = variable("CALCITE_TRANSACTION_FIXTURES")
+    let publish = "CALCITE_BUILD_TRANSACTION_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["tickets", "reader", "rival"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "tickets", String(TICKETS), "\"commands\", \"events\", \"world_write\", \"registries\", \"player_admin\"", runtime == "wasm", "1.58"), "building tickets needs calx")
+            assert(build_plugin(dir.copy(), "reader", String(READER), "\"commands\"", runtime == "wasm", "1.58"), "building reader needs calx")
+            assert(build_plugin(dir.copy(), "rival", String(RIVAL), "\"events\", \"world_write\"", runtime == "wasm", "1.58"), "building rival needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            for (phase, workers) in [("created", 1), ("restored", 4), ("rollback", 1), ("record", 1), ("replay", 4)] {
+                let child = Command.new(current_exe()).arg("plugin_item_transactions").env("CALCITE_TRANSACTION_DIR", dir.copy()).env("CALCITE_TRANSACTION_RUNTIME", String(runtime)).env("CALCITE_TRANSACTION_PHASE", String(phase)).env("CALCITE_CASE_WORKERS", "{workers}").output()!
+                assert(child.status.success(), "{runtime} {phase} on {workers} workers: {child.text()}{child.error_text()}")
+                println("{runtime} {phase} on {workers} workers")
+            }
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

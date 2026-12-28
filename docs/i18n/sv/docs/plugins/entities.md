@@ -171,14 +171,15 @@ pub struct Brute {
 
 | Nyckel i `mob` | Vad den är |
 | --- | --- |
-| `base` | Mobben den bygger på: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` eller från API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` eller `minecraft:iron_golem`. |
+| `base` | Mobben den bygger på: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` eller från API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` eller `minecraft:iron_golem`. Från API 1.55 även `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` och `minecraft:guardian`. |
 | `attributes` | Grundvärden per attribut (standard är basens). En mobb börjar med full hälsa. `minecraft:scale` ger den en annan storlek, som vanilla-klienter också visar. Ett attribut som varken basen eller ett mål i `goals` ger den, eller ett värde utanför dess intervall, avvisas. |
 | `experience` | Vad den ger när en spelare dödar den, upp till 1 000 000 (standard är basens). |
 | `name` | Vad den heter när en klient saknar översättning för typen. |
 | `goals` | Vad den gör: `'base'` (standard), `'none'` eller en [lista med mål](#goals-of-its-own). |
 | `sounds` | Hur den låter: `ambient`, `hurt`, `death` och `step`, var och en ID:t för ett ljud eller `'none'` (standard är basens), och `ambient_interval`, hur många tick den minst är tyst efter ett omgivningsljud. Ett ID som inte är `minecraft:` hörs av spelare vars resurspaket har det. Från API 1.51. |
+| `spawns` | Var den [spawnar av sig själv](#spawning-by-itself) (standard är ingenstans). Från API 1.53. |
 
-Utöver `mob` kan en sådan typ ha `callbacks` (enbart `interact`), `category`, `summonable` och samma `template`, `width`, `height` och `eye_height` som basen. Att registrera den med en annan nyckel, även inuti `mob`, returnerar `bad_argument`.
+Utöver `mob` kan en sådan typ ha `callbacks` (enbart `interact`), `category`, `summonable`, samma `width`, `height` och `eye_height` som basen samt [`template` och `data`](#what-its-shown-as). Att registrera den med en annan nyckel, även inuti `mob`, returnerar `bad_argument`.
 
 - **Vad den räknas som:** sin bas. En järngolem anfaller en som bygger på en zombie, och en bybo som den dödar kan bli en zombiebybo. Den finns i alla entitetstypstaggar som basen finns i, och ett datapaket kan lägga till den i fler.
 - **Selektorer och predikat** går efter dess egen typ: `@e[type=zombie]` hittar inte en som bygger på en zombie.
@@ -186,8 +187,8 @@ Utöver `mob` kan en sådan typ ha `callbacks` (enbart `interact`), `category`, 
 - **När en spelare använder den** gör den det basen gör, om inte dess [`interact`-återanrop](registries.md#callbacks) hanterar användningen. Ett klick kan anropa det för huvudhanden och sedan för den andra handen, så kontrollera `hand`.
 - **Bytet** kommer från loot-tabellen `<namespace>:entities/<path>` när pluginens eller världens datapaket har den, annars från basens.
 - **Den förblir vad den är.** Vatten, pudersnö och blixtar gör den inte till en annan mobb, den kallar inte på förstärkning och rider inte på en annan mobb när den dyker upp. Den förökar sig bara med sin egen typ.
-- **Mobbgränserna** räknar den i dess `category` (standard är basens). Den dyker inte upp av sig själv.
-- **Klienter** ser basen, om de inte känner till typen genom sin ommappning.
+- **Mobbgränserna** räknar den i dess `category` (standard är basens). Den spawnar av sig själv bara där [`spawns`](#spawning-by-itself) säger det.
+- **Klienter** ser dess [`template`](#what-its-shown-as) (standard är basen), om de inte känner till typen genom sin ommappning.
 
 Anrop och anspråk som tar dess ID, och återanropet `interact`, kom med API 1.49.
 
@@ -229,6 +230,63 @@ Varje mål har en `priority` från 0 till 1 000, där den lägsta går först, o
 `target` är `minecraft:player` eller en av vanilla-mobbarna och gäller aldrig mobbens egen typ. Farterna multipliceras med dess rörelsefart och är högst 3. Målen körs utan anrop till din plugin, och `goal_add`, `goal_remove` och `goal_move` fungerar tillsammans med dem, med namnen här. `goals` kom med API 1.50.
 
 Gränserna: `distance` är 1 till 64, `interval` 0 till 1 200 tick och `chance` 0 till 1, och en typ kan ha högst 32 mål. En typ som går över någon av dem registreras inte: `bad_argument`.
+
+En mobb som bygger på en vex, phantom, ghast, bläckfisk eller lysande bläckfisk rör sig bara med basens egna mål, så dess `goals` är `'base'` eller `'none'`. En som bygger på en delfin eller guardian kan inte ha `FloatGoal`, `WaterAvoidingRandomStrollGoal` eller `PanicGoal`, som är till för mobbar som går.
+
+### Hur klienter ser den {#what-its-shown-as}
+
+En klient som inte känner till typen ser dess `template`: basen eller en annan vanilla-mobb som du anger.
+
+```calx
+@entity("brutes:lurker")
+pub struct Lurker {
+    pub mob: String = #"{base:'minecraft:guardian'}"#
+    pub template: String = "minecraft:zombie"
+}
+```
+
+För servern är den fortfarande sin bas och har basens storlek, så välj en som är ungefär lika stor. Klienten ser namn, hälsa, effekter, eld, utrustning och död, och att den är en unge när båda kan vara det. Den ser inte det som bara basen har, som en vargs halsband eller en guardians stråle. En enderdrake kan inte vara `template`, och inte heller något som inte är en mobb.
+
+`data` ger den egna värden, som bara skickas till klienter som känner till typen. De skrivs som i [exemplet på en vanlig typ](registries.md#callbacks), men deras `index` fortsätter efter basens sista:
+
+| Bas | Första `index` |
+| --- | --- |
+| `minecraft:skeleton`, `minecraft:spider`, `minecraft:iron_golem`, `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex` | 17 |
+| `minecraft:squid`, `minecraft:guardian` | 18 |
+| `minecraft:sheep`, `minecraft:creeper`, `minecraft:enderman`, `minecraft:glow_squid` | 19 |
+| `minecraft:zombie`, `minecraft:cow`, `minecraft:chicken`, `minecraft:dolphin` | 20 |
+| `minecraft:pig` | 21 |
+| `minecraft:wolf` | 25 |
+
+Mobben sparar dem efter namn under `calcite:data` i sin NBT. `entity_nbt_merge` med `{"calcite:data":{"brutes:mood":2}}` ändrar ett av dem. Ett värde som saknas eller inte passar sin codec räknas som standardvärdet. Codecar som behöver serverns register, som `item` och `text`, nekas.
+
+`data` och en annan `template` än basen kom med API 1.55.
+
+### Att spawna av sig själv {#spawning-by-itself}
+
+`spawns` listar de biom där mobben kommer av sig själv, som vanillas mobbar gör:
+
+```calx
+@entity("brutes:boar")
+pub struct Boar {
+    pub mob: String = #"{base:'minecraft:pig',spawns:[
+        {biomes:'#minecraft:is_forest',weight:10,min:2,max:4},
+        {biomes:['minecraft:plains','minecraft:meadow'],weight:3}
+    ]}"#
+}
+```
+
+| Nyckel | Vad den är |
+| --- | --- |
+| `biomes` | Ett biom, en biomtagg med `#` framför eller en lista med sådana. Det som inte finns i världen hoppas över. |
+| `weight` | Hur ofta den väljs bland mobbarna i sin `category` där, från 1 till 10 000. Vanillas gris har 10 på slätterna. |
+| `min`, `max` | Hur många som kommer i en flock, från 1 till 64 (standard är 1, och för `max` samma som `min`). Utanför nya chunkar slutar en flock vid det mesta basen kommer i, oftast 4. |
+
+- **Ljus, mark och plats** är som för basen: en som är gjord på en zombie behöver mörker, och en som är gjord på en ko behöver gräs och ljus. Dess `scale` räknas inte med.
+- **Dess `category`** avgör hur ofta det prövas. Ett `monster` kan komma varje tick, medan en `creature` kommer i nya chunkar och sedan var 400:e tick. Inget i `misc`, järngolemens, spawnar av sig själv, så en typ gjord på den behöver en annan `category`. Är den en annan än basens avgör den också vilka som stannar: en `creature` blir kvar, och alla andra försvinner när ingen spelare är i närheten.
+- **Byggnadsverk** med egna mobbar, till exempel en netherfästning, får bara dem.
+
+En typ har högst 32 poster. En med ett värde utanför sitt område, eller som inte är `summonable`, registreras inte: `bad_argument`. `spawns` kom med API 1.53.
 
 ### Spawnägg och spawners {#spawn-eggs-and-spawners}
 

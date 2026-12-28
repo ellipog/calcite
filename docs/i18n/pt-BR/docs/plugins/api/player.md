@@ -1271,3 +1271,59 @@ int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 | `player` | [`handle:player`](README.md#handles) | O jogador online. |
 
 Resultado: `bytes`. O sufixo como componente de texto NBT, ou um componente vazio quando não houver sufixo.
+
+## player_merchant_preview
+
+Reserva ofertas futuras e envia a prévia se o menu do mesmo aldeão continuar aberto e o cliente tiver anunciado o canal. A carga contém 0 se estiver vazia ou 1 seguido das ofertas no formato do jogo base. As ofertas ficam salvas e são liberadas quando o aldeão sobe de nível. Sem `protocol` em `plugin.toml`, retorna `unsupported`. As ofertas usam a posição do aldeão no momento da prévia e os preços ignoram a reputação e o efeito Herói da vila. Ao reiniciar, os mapas de exploração do jogo base podem ser sorteados novamente até o nível ser desbloqueado. Nesse momento, o servidor busca destinos em segundo plano a partir da posição atual do aldeão. As ofertas aparecem quando os mapas ficam prontos. Se não encontrar um destino, o servidor tenta outra oferta ainda não usada do mesmo conjunto. Só a combinação do modificador de mapa de exploração com o filtro de descarte do jogo base é adiada. Outros formatos de pacotes de dados podem executar a busca durante o tick. Lotes com mapas já criados são mantidos. Cargas grandes demais são ignoradas sem erro. Solicite outra prévia após cada reinício ou subida de nível. `not_found` sem menu aberto ou com canal não registrado. `bad_argument` para o vendedor ambulante. `denied` se o plugin não puder usar o canal.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 444 | 1.54 | region, server, live | `world_write` | `raw_packets` | vinculada à versão do protocolo |
+
+```c
+int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Jogador com o menu de trocas aberto. |
+| `channel` | `str` | Canal de jogo registrado pelo plugin. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## player_enchantment_seed
+
+Lê a semente com que uma mesa de encantamentos cria as ofertas de um jogador. Ela muda a cada vez que ele encanta. Exclui as alterações pendentes.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 447 | 1.61 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+
+Resultado: `i32`. A semente.
+
+## player_set_enchantment_seed
+
+Após uma chamada bem-sucedida, define a semente com que uma mesa de encantamentos cria as ofertas de um jogador. Uma mesa que ele tenha aberta cria as ofertas de novo no próximo tick. O mesmo item, a mesma semente e as mesmas estantes dão sempre as mesmas ofertas. A semente que ele já tinha não muda nada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 448 | 1.61 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `seed` | `i32` | A semente. Um jogador salvo com 0 recebe uma aleatória na próxima vez que entrar. |
+
+Retorna 0 se a operação for bem-sucedida.

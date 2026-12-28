@@ -3150,6 +3150,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         level_name = name
     }
     // What `Main` writes to `level.dat` before the server starts, as it's loaded or made.
+    if gen_settings.overworld_type() == "minecraft:flat" {
+        if let data = mut picked { _ = data.start_flat() }
+    }
     let loaded_data = picked.copy()
     // The difficulty is server.properties', as `forceDifficulty` sets it as the server starts,
     // and a hardcore world's is hard.
@@ -3372,12 +3375,16 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
             force_upgrade_told(dims, options.has("eraseCache"), options.has("recreateRegionFiles"), compression, language, mut out, mut pulse)
         }
     }
+    // The world's stores, opened further on. They're declared before `first_level`, so a start that's given up
+    // lets go of that first: a provider's journal waits for it, and closing its store for the journal (D2757).
+    var store_owners = StoreOwners.new()
+    var stores = List<DimensionStores>()
     // Then `level.dat` is written with what was loaded, as `Main`'s `access.saveDataTag(data)`
     // writes it before `MinecraftServer.spin`, so a new world has one even if its start goes no
     // further, and `level.dat_old` is the copy before it (CAL-1211). A hot restart's program
     // leaves it, as the old server, which just saved it, may yet run on.
     // A world this version saved has nothing to upgrade, so there the saver writes it, and the start goes on
-    // meanwhile. No other file of the world is written before it (CAL-3152, D2670).
+    // meanwhile. No other save goes to the world before it (CAL-3152, D2670, D2757).
     // A new world's seed and generators are written right before it, or a start that then fails, as on a
     // port that's taken, would leave a world that has lost them. If they can't be written, or the start ends
     // between the two, there's no `level.dat`, so the next start makes the world anew (CAL-3119, D2685). As
@@ -3387,7 +3394,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         if let f = folder {
             if let d = loaded_data {
                 let level = FirstLevel.new(f.path.copy(), d.write(unsafe { Timestamp.now() }.unix_ms))
-                if current and pinned == none {
+                if current {
                     first_level = some(level)
                 } else {
                     var save_lines = List<Entry>()
@@ -3473,8 +3480,6 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // folder (CAL-1716). Where one fails to open, or an `--rng-*` argument below doesn't read,
     // those opened are let go as the server returns, before it ends: each kind's lets go of its
     // instance and waits, and the last flushes and closes it (CAL-1867).
-    var store_owners = StoreOwners.new()
-    var stores = List<DimensionStores>()
     if let f = folder {
         let provider_journal_id = if pinned != none { hex(random_bytes(16)) } else { String() }
         let provider_journal_start = if pinned != none { unsafe { Timestamp.now() }.unix_ms } else { 0 }
@@ -3487,7 +3492,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                 let factory = try pinned_factory!.in_dimension(f.path, id.dimension)
                 let provider_setup = JournalSetup { folder: rescue_folder(universe.copy(), rescue_level.copy()), level: rescue_level.copy(), max_bytes: u64.wrap(config.rescue_journal_max_mb) * 1048576, id: provider_journal_id.copy(), started_ms: provider_journal_start, prefix: "{PROVIDER_PREFIX}{hex(id.dimension.to_bytes())}", provider_records: true, locale: server_locale }
                 var lines = List<Entry>()
-                let journal = try LiveProviderJournal.open(provider_setup, f.path, id.dimension, LiveJournal.new(rescue_level, pin.world.to_string()), mut lines)
+                let live = LiveJournal.new(rescue_level, pin.world.to_string())
+                let journal = if let level = first_level {
+                    try LiveProviderJournal.open_after(provider_setup, f.path, id.dimension, live, level.written())
+                } else { try LiveProviderJournal.open(provider_setup, f.path, id.dimension, live, mut lines) }
                 var opened = match store_owners.open_pinned(f.path, pin.world, id.dimension, factory, journal) {
                     ok(s) => s,
                     err(refused) => fail refused.words(Locale.En),
@@ -3495,7 +3503,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                 let why = opened.open_provider(mut lines)
                 for e in lines { main_log(mut out, e) }
                 // By this name, as its reads fail, what's the plugin's own words can be told (CAL-2931).
-                if let issue = why { fail "StorageProviderException: {issue}" }
+                if let issue = why {
+                    // This one isn't among `stores` yet, so it would close before `first_level` is let go of.
+                    first_level = none
+                    fail "StorageProviderException: {issue}"
+                }
+                if let level = first_level { opened.write_after(level) }
                 stores.push(opened)
             } else {
                 var opened = try store_owners.open_anvil(id, f.dimension(d.id), world.settings.sync_chunk_writes)
@@ -4645,6 +4658,7 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
             say(mut out, Level.Warn, log_plugin_web(loc, problem), Look.Plain)
         }
         if let line = network.take_pages_line() { restarter.tell_pages(net, line) }
+        for line in network.take_gate_lines() { restarter.tell_gate(net, line) }
         // Every stop signal that came is taken, so one that comes while the server is stopping
         // waits for nothing and changes nothing: the saves run to their end (CAL-571). SIGUSR2
         // asks for a hot restart, and the holder in the server's place passes its own on

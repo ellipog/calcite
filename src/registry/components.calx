@@ -28,6 +28,20 @@ import resources.identifier.{Identifier}
 import world.blocks.{block_properties, property_names, property_starts}
 import world.item_defaults.{block_named_items, item_patches, shared_components}
 
+/// The codecs a server's resources are read with, against `registries`, their messages in `lang`.
+pub fn resource_codecs(registries: Registries, lang: own Language?) -> Codecs {
+    var codecs = Codecs.new()
+    // component_patch builds its dispatch table once, before any resources are read.
+    if let ext = registries.item_extensions {
+        codecs.registries = some(Shared(registries.copy()))
+        codecs.item_defaults = Shared(ext.value.defaults.copy())
+    }
+    codecs.states = block_states(registries)
+    codecs.lang = lang
+    _ = component_patch(mut codecs)
+    return codecs
+}
+
 /// `DataComponentPatch.CODEC`, made in `c`: an object whose keys are component types, each the
 /// component's value, or with `!` before it, `{}`, the component taken away. Written with each
 /// type's whole ID. It's named `component patch`, so codecs made before it, such as
@@ -396,7 +410,7 @@ pub fn item_stack(c: mut Codecs) -> usize {
     let count = int_within(mut c, 1, 99)
     let patch = component_patch(mut c)
     let fields: List<Field> = [
-        req("id", one),
+        Field { name: "id", of: one, need: Need.Required, stack: true },
         Field { name: "count", of: count, need: Need.Always(Tag.Int(1)) },
         def("components", patch, Tag.Compound(JavaHashMap<String, Tag>())),
     ]
@@ -782,6 +796,23 @@ impl ItemCodecs {
         return self.parsed(self.stack_at, t, partial)
     }
 
+    /// A strict stack from a plugin. Preserve checked inactive levels without
+    /// enabling the saved-item reader or accepting unknown active enchantments.
+    pub fn copied_stack(self, t: Tag) -> Tag? {
+        var refs = Refs.new()
+        refs.copied_items = true
+        var got = self.codecs.read(self.stack_at, t.to_typed_json(), self.registries.value, mut refs)
+        if not got.is_ok() { return none }
+        return got.value.take()
+    }
+
+    /// A saved field which requires a complete stack, including any inactive levels.
+    pub fn saved_stack(self, t: Tag) -> Tag? {
+        let (read, problem) = self.stack_reporting(t)
+        if problem != none { return none }
+        return read
+    }
+
     pub fn item_registries(self) -> Shared<Registries> {
         return self.registries.copy()
     }
@@ -1018,6 +1049,19 @@ impl ItemCodecs {
     /// reads with, as `TagValueInput` reports it, or none where it reads whole (CAL-844).
     pub fn slotted_reporting(self, t: Tag) -> (Tag?, String?) {
         return self.parsed_reporting(self.slotted_at, t)
+    }
+
+    /// A saved item, with its slot where present. Only the caller loading a save
+    /// reports the names of enchantments the stack had to set aside.
+    pub fn saved_stack_reporting(self, t: Tag, slotted: bool, missing: mut List<String>) -> (Tag?, String?) {
+        let at = if slotted { self.slotted_at } else { self.stack_at }
+        return self.reading(at, t, true, mut missing)
+    }
+
+    /// Equipment and trade offers also contain saved stacks.
+    pub fn saved_field_error(self, key: str, t: Tag, missing: mut List<String>) -> String? {
+        let at = self.codecs.find("entity field {key}") else return none
+        return self.reading(at, t, true, mut missing).1
     }
 
     /// Locate the end of an undelimited component without re-encoding its value.
@@ -1930,16 +1974,26 @@ impl ItemCodecs {
         return self.registries.value.builtin[b].entries.copy()
     }
 
-    // What `at` reads of `t`, its partial value too, and the message of its error, if any.
-    fn parsed_reporting(self, at: usize, t: Tag) -> (Tag?, String?) {
+    // A saved field, including its partial value and any names that went inactive.
+    // ItemCodecs itself is shared, even with live plugin calls.
+    fn reading(self, at: usize, t: Tag, saved: bool, missing: mut List<String>) -> (Tag?, String?) {
         var refs = Refs.new()
+        refs.saved_items = saved
         var got = self.codecs.read(at, t.to_typed_json(), self.registries.value, mut refs)
+        if got.value != none and not refs.missing_levels.is_empty() { missing.extend(refs.missing_levels) }
         let error = got.error.take()
         return (got.value.take(), error)
     }
 
+    // What the field reads, including its partial value, and the message of its error, if any.
+    fn parsed_reporting(self, at: usize, t: Tag) -> (Tag?, String?) {
+        var ignored = List<String>()
+        return self.reading(at, t, at == self.stack_at or at == self.slotted_at, mut ignored)
+    }
+
     fn parsed(self, at: usize, t: Tag, partial: bool) -> Tag? {
         var refs = Refs.new()
+        refs.saved_items = partial and (at == self.stack_at or at == self.slotted_at or at == self.template_at or at == self.offers_at)
         var got = self.codecs.read(at, t.to_typed_json(), self.registries.value, mut refs)
         if got.error != none and not partial {
             return none

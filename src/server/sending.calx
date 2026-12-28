@@ -22,6 +22,7 @@
 /// framed and encrypted as theirs (D196). Compressing is most of what a chunk costs to send.
 module server.sending
 
+import chat.component.{Component}
 import plugin.block_views.{BlockView}
 import protocol.codec.{Encoder, frame_body_into, preframe_plain_into}
 import protocol.compression.{decompress}
@@ -31,7 +32,7 @@ import protocol.state.{State}
 import protocol.wire.{Writer, write_packet}
 import server.client_ids.{viewed_chunk}
 import server.contain.{CODEC_MARKER}
-import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, Enveloped, THRESHOLD, record, threshold_body}
+import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, Enveloped, LET_GO, THRESHOLD, record, threshold_body}
 import server.link.{Link}
 import server.ray_work.{section_solid}
 import server.rays.{MIXED as RAY_MIXED}
@@ -55,7 +56,7 @@ pub fn append_raw_bytes(dst: mut List<u8>, src: List<u8>) {
         return
     }
     let cur = dst.len()
-    dst.reserve(cur + n)
+    dst.reserve(n)
     unsafe {
         _ = memcpy(dst.as_mut_ptr().add(cur), src.as_ptr(), n)
         dst.set_len(cur + n)
@@ -84,7 +85,7 @@ pub fn append_fast_raw_slice(dst: mut List<u8>, gated: bool, src: List<u8>, off:
         return
     }
     let cur = dst.len()
-    dst.reserve(cur + n)
+    dst.reserve(n)
     unsafe {
         _ = memcpy(dst.as_mut_ptr().add(cur), src.as_ptr().add(off), n)
         dst.set_len(cur + n)
@@ -526,6 +527,11 @@ pub struct Compressed {
     pub view: bool = false
 }
 
+/// Why a client the server's done with goes, where nothing says so: vanilla's "Disconnected".
+pub fn unsaid_reason() -> Component {
+    return Component.translatable("multiplayer.disconnect.generic", [])
+}
+
 /// What a connection has queued to send.
 pub struct Outbox {
     // The connection's encoder, or `none` while it's away on a codec thread.
@@ -537,6 +543,9 @@ pub struct Outbox {
     // can patch the length and write `raw_buf` directly without copying into `inline_buf`.
     raw_buf: List<u8> = List<u8>()
     raw_gated: bool = false
+    // Count small sends after a burst. Once trimmed, keep whatever the next burst needs.
+    small_sends: u8 = 0
+    before_trim: u32 = 0
     effective_encrypted: bool = false
     effective_threshold: i32 = -1
     // How many bytes of packets the steps hold, and the most one of them has.
@@ -559,6 +568,12 @@ pub struct Outbox {
     pub panicked: Panic? = none
     // Whether the connection is the gate's, whose bytes go in records (CAL-1041).
     gated: bool = false
+    // Whether its client goes on to another server of the network as it ends.
+    lets_go: bool = false
+    // Why, where the server's done with it, as a component's JSON, and whether it goes even if what's
+    // queued can't be sent.
+    back_why: List<u8> = List<u8>()
+    falls_back: bool = false
 }
 
 impl Outbox {
@@ -731,6 +746,31 @@ impl Outbox {
         self.ending = true
     }
 
+    /// Has the gate told, as the connection ends, that its client goes on to another server of the
+    /// network, rather than that the server closes it.
+    pub fn let_go(mut self) {
+        self.lets_go = true
+    }
+
+    /// Has the gate told, as the connection ends, that its client goes to the network's entry, as the
+    /// server's done with it, for the reason `why`, a component's JSON. Nothing once it's let go.
+    pub fn send_back(mut self, why: own List<u8>) {
+        if self.lets_go { return }
+        self.lets_go = true
+        self.back_why = why
+    }
+
+    /// Has the client go to the network's entry where a panic loses its encoder, rather than be closed.
+    pub fn set_falls_back(mut self, on: bool) {
+        self.falls_back = on
+    }
+
+    // What the gate's told of the client as its encoder is lost.
+    fn lost_record(self) -> List<u8> {
+        if not self.falls_back { return record(CLOSE, [0u8]) }
+        return record(LET_GO, unsaid_reason().to_json().to_bytes())
+    }
+
     /// Ends the connection as `end` does, but leaves it open, once everything queued is sent, for
     /// the client to close (`linger`).
     pub fn end_lingering(mut self) {
@@ -810,7 +850,7 @@ impl Outbox {
         let n = framed.len() - start
         if n > 0usize {
             let cur = self.raw_buf.len()
-            self.raw_buf.reserve(cur + n)
+            self.raw_buf.reserve(n)
             unsafe {
                 _ = memcpy(self.raw_buf.as_mut_ptr().add(cur), framed.as_ptr().add(start), n)
                 self.raw_buf.set_len(cur + n)
@@ -831,7 +871,7 @@ impl Outbox {
             self.ensure_raw_header()
             if n > 0usize {
                 let cur = self.raw_buf.len()
-                self.raw_buf.reserve(cur + n)
+                self.raw_buf.reserve(n)
                 unsafe {
                     _ = memcpy(self.raw_buf.as_mut_ptr().add(cur), framed.value.as_ptr(), n)
                     self.raw_buf.set_len(cur + n)
@@ -855,7 +895,7 @@ impl Outbox {
         let n = framed.len()
         if n > 0usize {
             let cur = self.raw_buf.len()
-            self.raw_buf.reserve(cur + n)
+            self.raw_buf.reserve(n)
             unsafe {
                 _ = memcpy(self.raw_buf.as_mut_ptr().add(cur), framed.as_ptr(), n)
                 self.raw_buf.set_len(cur + n)
@@ -882,7 +922,7 @@ impl Outbox {
         let n = framed.len()
         if n > 0usize {
             let cur = self.raw_buf.len()
-            self.raw_buf.reserve(cur + n)
+            self.raw_buf.reserve(n)
             unsafe {
                 _ = memcpy(self.raw_buf.as_mut_ptr().add(cur), framed.as_ptr(), n)
                 self.raw_buf.set_len(cur + n)
@@ -913,11 +953,45 @@ impl Outbox {
 
     fn clear_raw_buf(mut self) {
         self.raw_gated = false
-        if self.raw_buf.capacity() > 131072usize {
-            self.raw_buf = List<u8>()
-        } else {
+        let capacity = self.raw_buf.capacity()
+        if capacity <= 65536usize {
             self.raw_buf.clear()
+            return
         }
+        // Only trim above half the cutoff. Growing past the old size used to release
+        // the buffer. If doubling from a smaller size overshoots even though the batch
+        // still fits the old size, restore that size once.
+        let previous = usize(self.before_trim)
+        if previous != 0 and capacity > previous {
+            self.before_trim = 0u32
+            let fits = self.raw_buf.len() <= previous
+            self.raw_buf = List<u8>()
+            if fits {
+                self.raw_buf.reserve(previous)
+            }
+            return
+        }
+        if capacity > 131072usize {
+            if self.small_sends < 128u8 {
+                self.small_sends = 0u8
+            }
+            self.raw_buf = List<u8>()
+            return
+        }
+        if self.small_sends < 128u8 {
+            if self.raw_buf.len() <= 4096usize {
+                self.small_sends += 1u8
+                if self.small_sends == 128u8 {
+                    self.before_trim = u32.wrap(capacity)
+                    self.raw_buf = List<u8>()
+                    self.raw_buf.reserve(8192)
+                    return
+                }
+            } else {
+                self.small_sends = 0u8
+            }
+        }
+        self.raw_buf.clear()
     }
 
     fn flush_raw_to_steps(mut self) {
@@ -1904,7 +1978,7 @@ impl Sending {
                     // The gate is told the server closes it, so it doesn't take the close for a
                     // crash (CAL-1041).
                     if out.gated {
-                        link.write(conn, record(CLOSE, [0u8]))
+                        link.write(conn, out.lost_record())
                     }
                     link.close(conn)
                     return
@@ -1941,7 +2015,9 @@ impl Sending {
             out.ended = true
             // The gate is told the server closes it, so it doesn't take the close for a crash
             // (CAL-1041), and whether it waits for the client to close.
-            if out.gated {
+            if out.gated and out.lets_go {
+                link.write(conn, record(LET_GO, out.back_why))
+            } else if out.gated {
                 let linger: List<u8> = [if out.linger { 1u8 } else { 0 }]
                 link.write(conn, record(CLOSE, linger))
             }
@@ -2090,7 +2166,7 @@ pub fn written(e: own Encoded, out: mut Outbox, problems: mut List<String>, link
         // The gate is told the server closes it, so it doesn't take the close for a crash
         // (CAL-1041).
         if out.gated {
-            link.write(e.conn, record(CLOSE, [0u8]))
+            link.write(e.conn, out.lost_record())
         }
         link.close(e.conn)
         return 0
@@ -2126,6 +2202,49 @@ fn has_marker(body: List<u8>) -> bool {
 }
 
 @test
+fn fast_frames_only_reserve_the_new_bytes() {
+    let first: List<u8> = [35u8; 36]
+    let next: List<u8> = [3u8, 11u8, 12u8, 13u8]
+    for gated in [false, true] {
+        var bytes = List<u8>()
+        bytes.reserve(64)
+        let capacity = bytes.capacity()
+        append_fast_raw(mut bytes, gated, first)
+        append_fast_raw_slice(mut bytes, gated, [0u8, 3u8, 11u8, 12u8, 13u8], 1, 4)
+        append_raw_bytes(mut bytes, next)
+        var expected: List<u8> = if gated { [0u8, 0u8, 0u8, 0u8, DATA] } else { [] }
+        expected.extend(first)
+        expected.extend(next)
+        expected.extend(next)
+        assert(bytes == expected and bytes.capacity() == capacity)
+    }
+}
+
+// The second frame and the gate header both fit in the buffer already reserved.
+@test
+fn preframed_appends_only_reserve_the_new_bytes() {
+    for path in 0..4 {
+        var out = Outbox.through_gate()
+        out.raw_buf.reserve(64)
+        let capacity = out.raw_buf.capacity()
+        let first: List<u8> = [35u8; 36]
+        let next: List<u8> = [3u8, 11u8, 12u8, 13u8]
+        assert(out.push_preframed_wire(first, -1))
+        let appended = match path {
+            0 => out.push_preframed_wire_slice([0u8, 3u8, 11u8, 12u8, 13u8], 1, -1),
+            1 => out.push_shared_preframed(Shared(next.copy()), -1),
+            2 => out.push_preframed_wire(next, -1),
+            _ => out.push_preframed(next, 3, -1),
+        }
+        var expected: List<u8> = [0u8, 0u8, 0u8, 0u8, DATA]
+        expected.extend(first)
+        expected.extend(next)
+        assert(appended and out.raw_buf == expected)
+        assert(out.raw_buf.capacity() == capacity)
+    }
+}
+
+@test
 fn cached_bodies_use_the_stream_compression() {
     var first = List<u8>()
     for _ in 0..100 { first.push(7u8) }
@@ -2148,6 +2267,45 @@ fn cached_bodies_use_the_stream_compression() {
         assert(problems.is_empty(), "{source} to {carried}: {problems.join(", ")}")
         assert(wire == expected)
     }
+}
+
+@test
+fn a_large_outbox_is_trimmed_at_most_once() {
+    var out = Outbox.through_gate()
+    let chunk: List<u8> = [11u8; 90000]
+    out.compressed(chunk.copy(), -1)
+    let full = out.raw_buf.capacity()
+    assert(full > 65536 and full <= 131072)
+    out.clear_raw_buf()
+    for _ in 0..127 {
+        assert(out.push_plain([1u8]))
+        out.clear_raw_buf()
+    }
+    assert(out.raw_buf.capacity() == full)
+    out.compressed(chunk.copy(), -1)
+    out.clear_raw_buf()
+    for _ in 0..128 {
+        assert(out.push_plain([1u8]))
+        assert(out.raw_gated and out.raw_buf.len() == 7)
+        out.clear_raw_buf()
+    }
+    assert(out.raw_buf.capacity() == 8192 and not out.has_raw() and not out.raw_gated)
+    // A 70 KiB frame plus 10 KiB grows by doubling past 128 KiB after a trim.
+    for _ in 0..2 {
+        out.compressed([2u8; 71680], -1)
+        out.compressed([3u8; 10240], -1)
+        assert(out.raw_payload_len() == 71680 + 3 + 10240 + 2)
+        out.clear_raw_buf()
+        assert(out.raw_buf.capacity() == full)
+    }
+    for _ in 0..256 {
+        assert(out.push_plain([2u8]))
+        out.clear_raw_buf()
+    }
+    assert(out.raw_buf.capacity() == full)
+    out.compressed([4u8; 140000], -1)
+    out.clear_raw_buf()
+    assert(out.raw_buf.capacity() == 0)
 }
 
 @test

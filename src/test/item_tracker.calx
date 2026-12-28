@@ -8,9 +8,10 @@ module test.item_tracker
 
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
+import protocol.wire.{Writer}
 import server.log.{Entry}
 import world.item_entity.{ItemEntity}
-import world.item_tracker.{Tracker, Sent, lp_vec3_bytes, pack_degrees, unpack_degrees}
+import world.item_tracker.{Tracker, Sent, PathStep, lp_vec3_bytes, pack_degrees, path_bytes, path_sync_bytes, unpack_degrees, write_path_sync}
 
 fn check(got: bool, what: str) {
     if not got {
@@ -62,7 +63,83 @@ fn run(tr: mut Tracker, e: mut ItemEntity) -> String {
     return shown(out)
 }
 
+// The steps copied into a full sync outlive both clearing and reusing the
+// tracker's path. A short move instead keeps just the deltas.
+fn living_steps() {
+    for mode in 0..4 {
+        var e = ItemEntity.moving(2, 7, 0.5, 64.0, 0.5, stone(), 0.0, 0.0, 0.0)
+        var tr = Tracker.of_stand(e.body, 0.0f32, none)
+        tr.no_steps = mode == 3
+        tr.take_path([PathStep { x: 1.0, y: 64.0, z: 0.5, ticks: 2 }], 0)
+        e.body.predicted = (0.25, 0.0, 0.0)
+        e.body.x = if mode == 2 { 12.0 } else { 2.0 }
+        e.body.precise = mode == 1 or mode == 3
+        var out = List<Sent>()
+        tr.send_living_changes(mut e.body, false, 0.0f32, mut out)
+        let (left, since) = tr.path()
+        check(since == 0 and e.body.predicted == (0.0, 0.0, 0.0), "step accounting")
+        if mode == 3 {
+            check(left.len() == 1 and left[0].x == 1.0 and shown(out) == "sync(false) dirty", "disabled steps")
+            continue
+        }
+        check(left.is_empty(), "sent steps still pending")
+        e.body.x = 3.0
+        e.body.needs_sync = true
+        var again = List<Sent>()
+        tr.send_living_changes(mut e.body, false, 0.0f32, mut again)
+        if mode == 0 {
+            let Sent.StepsPos(deltas, _, _) = out[0] else panic("missing delta path")
+            check(deltas.len() == 2 and deltas[0].ticks == 2 and deltas[1].ticks == 1 and deltas[0].xa == 3072 and deltas[1].xa == 3072, "predicted deltas")
+        } else {
+            let Sent.StepsSync(path, _, _, _, _, _) = out[0] else panic("missing full path")
+            let end = if mode == 2 { 12.0 } else { 2.0 }
+            check(path.len() == 2 and path[0].x == 1.25 and path[1].x == end and path[0].ticks == 2 and path[1].ticks == 1, "full sync changed after reuse")
+        }
+    }
+}
+
+// PositionPath follows all of the positions with the timing flag. A full sync
+// then adds the three rotations and the ground flag, even for an empty path.
+fn stepped_path_wire() {
+    var path = List<PathStep>()
+    for count in 0..3 {
+        if count > 0 {
+            path.push(PathStep { x: -12.25, y: 70.5, z: 0.75, ticks: count * 128 })
+        }
+        for immediate in [false, true] {
+            var w = Writer.new()
+            w.varint(1)
+            w.varint(count)
+            for step in path {
+                w.f64(step.x)
+                w.f64(step.y)
+                w.f64(step.z)
+                w.varint(step.ticks)
+            }
+            w.bool(immediate)
+            let positions = w.into_bytes()
+            check(positions == path_bytes(path, immediate), "path order")
+            var full = Writer.new()
+            full.raw(positions)
+            full.f32(-8.0f32)
+            full.f32(41.0f32)
+            full.f32(1.5f32)
+            full.bool(true)
+            let body = full.into_bytes()
+            check(body == path_sync_bytes(path, immediate, -8.0f32, 41.0f32, 1.5f32, true), "path sync order")
+            var packet = Writer.new()
+            packet.varint(257)
+            write_path_sync(mut packet, path, immediate, -8.0f32, 41.0f32, 1.5f32, true)
+            var expected: List<u8> = [129, 2]
+            expected.extend(body)
+            check(packet.into_bytes() == expected, "path after packet header")
+        }
+    }
+}
+
 pub fn main() {
+    stepped_path_wire()
+    living_steps()
     var e = ItemEntity.moving(2, 7, 0.5, 64.0, 0.5, stone(), 0.0, 0.2, 0.0)
     var tr = Tracker.new(e.body, e.stack.copy())
     tr.add_viewer(10, 63)

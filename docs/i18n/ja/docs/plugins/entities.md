@@ -171,14 +171,15 @@ pub struct Brute {
 
 | `mob` のキー | 内容 |
 | --- | --- |
-| `base` | もとになるモブ：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow`、`minecraft:pig`、API 1.51 以降は `minecraft:sheep`、`minecraft:chicken`、`minecraft:wolf`、`minecraft:creeper`、`minecraft:enderman`、`minecraft:iron_golem` も含むどれか。 |
+| `base` | もとになるモブ：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow`、`minecraft:pig`、API 1.51 以降は `minecraft:sheep`、`minecraft:chicken`、`minecraft:wolf`、`minecraft:creeper`、`minecraft:enderman`、`minecraft:iron_golem` も含むどれか。API 1.55 以降は `minecraft:blaze`、`minecraft:phantom`、`minecraft:ghast`、`minecraft:vex`、`minecraft:squid`、`minecraft:glow_squid`、`minecraft:dolphin`、`minecraft:guardian` も指定できます。 |
 | `attributes` | 属性ごとの基本値（既定はもとのモブの値）。モブは体力が満タンの状態で始まります。`minecraft:scale` で大きさが変わり、バニラのクライアントにもその大きさで表示されます。もとのモブにも `goals` のゴールにもない属性や、範囲外の値は拒否されます。 |
 | `experience` | プレイヤーが倒したときの経験値。最大 1,000,000（既定はもとのモブの値）。 |
 | `name` | クライアントにその種類の翻訳がないときの呼び名。 |
 | `goals` | 行動の内容。`'base'`（既定）、`'none'`、または[ゴールのリスト](#goals-of-its-own)。 |
 | `sounds` | 音。`ambient`、`hurt`、`death`、`step` にそれぞれ音の ID か `'none'`（既定はもとのモブの音）、`ambient_interval` に環境音のあと静かにしている最短のティック数を指定します。`minecraft:` 以外の ID は、その音をリソースパックに持つプレイヤーに聞こえます。API 1.51 以降。 |
+| `spawns` | [自然に現れる](#spawning-by-itself)場所（既定ではどこにも現れません）。API 1.53 以降。 |
 
-`mob` のほかに指定できるのは、`callbacks`（`interact` のみ）、`category`、`summonable` と、もとのモブと同じ値の `template`、`width`、`height`、`eye_height` です。ほかのキーがあると（`mob` の中でも）、登録は `bad_argument` を返します。
+`mob` のほかに指定できるのは、`callbacks`（`interact` のみ）、`category`、`summonable`、もとのモブと同じ値の `width`、`height`、`eye_height`、そして [`template` と `data`](#what-its-shown-as) です。ほかのキーがあると（`mob` の中でも）、登録は `bad_argument` を返します。
 
 - **何として扱われるか：** もとのモブです。ゾンビをもとにしたモブはアイアンゴーレムに攻撃され、それに倒された村人は村人ゾンビになることがあります。もとのモブが入っているエンティティタイプのタグにはすべて入り、データパックでさらに追加できます。
 - **セレクターと述語**は独自の種類で判断します。`@e[type=zombie]` は、ゾンビをもとにしたモブを選びません。
@@ -186,8 +187,8 @@ pub struct Brute {
 - **プレイヤーが使ったとき**は、[`interact` コールバック](registries.md#callbacks)が処理しない限り、もとのモブと同じ動作をします。1 回のクリックで、メインハンド、続いてオフハンドについて呼ばれることがあるため、`hand` を確認してください。
 - **ドロップ**は、プラグインかワールドのデータパックにルートテーブル `<namespace>:entities/<path>` があればそれを、なければもとのモブのものを使います。
 - **ほかのモブには変わりません。** 水、粉雪、雷で別のモブになることはなく、増援を呼ばず、スポーン時にほかのモブに乗ることもありません。繁殖は同じ種類どうしだけです。
-- **モブの上限**では、その `category`（既定はもとのモブのもの）で数えます。自然にはスポーンしません。
-- **クライアント**には、リマップでその種類を知っている場合を除き、もとのモブとして表示されます。
+- **モブの上限**では、その `category`（既定はもとのモブのもの）で数えられます。自然に現れるのは [`spawns`](#spawning-by-itself) で指定した場所だけです。
+- **クライアント**には、リマップでその種類を知っている場合を除き、[`template`](#what-its-shown-as)（既定はもとのモブ）として表示されます。
 
 この ID を受け取る呼び出しと取得、および `interact` コールバックは API 1.49 で追加されました。
 
@@ -229,6 +230,63 @@ pub struct Bull {
 `target` は `minecraft:player` かバニラのモブで、自分と同じ種類は対象になりません。速さは移動速度に掛ける倍率で、最大 3 です。これらのゴールはプラグインを呼び出さずに動きます。`goal_add`、`goal_remove`、`goal_move` も、ここにある名前で併用できます。`goals` は API 1.50 で追加されました。
 
 制限：`distance` は 1 から 64、`interval` は 0 から 1,200 ティック、`chance` は 0 から 1 で、1 つのタイプに指定できるゴールは最大 32 個です。どれかを超えたタイプは登録されず、`bad_argument` になります。
+
+ヴェックス、ファントム、ガスト、イカ、ヒカリイカをもとにしたモブは、もとのモブのゴールでしか動かないため、`goals` は `'base'` か `'none'` にします。イルカとガーディアンをもとにしたモブには、歩くモブ向けの `FloatGoal`、`WaterAvoidingRandomStrollGoal`、`PanicGoal` を指定できません。
+
+### クライアントでの見え方 {#what-its-shown-as}
+
+その種類を知らないクライアントには `template` が表示されます。もとのモブか、指定した別のバニラのモブです。
+
+```calx
+@entity("brutes:lurker")
+pub struct Lurker {
+    pub mob: String = #"{base:'minecraft:guardian'}"#
+    pub template: String = "minecraft:zombie"
+}
+```
+
+サーバーにとってはもとのモブのままで、大きさも同じなので、同じくらいの大きさのモブを選んでください。クライアントには、名前、体力、効果、炎、装備、死亡が表示され、どちらも子どもになれるモブなら子どもであることも表示されます。オオカミの首輪やガーディアンのビームなど、もとのモブだけにあるものは表示されません。エンダードラゴンと、モブではないものは `template` にできません。
+
+`data` を使うと独自の値を持たせられます。値は、その種類を知っているクライアントだけに送られます。書き方は[通常の種類の例](registries.md#callbacks)と同じですが、`index` はもとのモブの最後の値の次から続けます。
+
+| もとのモブ | 最初の `index` |
+| --- | --- |
+| `minecraft:skeleton`, `minecraft:spider`, `minecraft:iron_golem`, `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex` | 17 |
+| `minecraft:squid`, `minecraft:guardian` | 18 |
+| `minecraft:sheep`, `minecraft:creeper`, `minecraft:enderman`, `minecraft:glow_squid` | 19 |
+| `minecraft:zombie`, `minecraft:cow`, `minecraft:chicken`, `minecraft:dolphin` | 20 |
+| `minecraft:pig` | 21 |
+| `minecraft:wolf` | 25 |
+
+値は、モブの NBT の `calcite:data` に名前ごとに保存されます。`{"calcite:data":{"brutes:mood":2}}` を渡して `entity_nbt_merge` を呼ぶと変更できます。値がないか、コーデックに合わない場合は既定値になります。`item` や `text` のように、サーバーのレジストリが必要なコーデックは使えません。
+
+`data` と、もとのモブ以外の `template` は API 1.55 で追加されました。
+
+### 自然なスポーン {#spawning-by-itself}
+
+`spawns` には、バニラのモブのように自然に現れるバイオームを並べます。
+
+```calx
+@entity("brutes:boar")
+pub struct Boar {
+    pub mob: String = #"{base:'minecraft:pig',spawns:[
+        {biomes:'#minecraft:is_forest',weight:10,min:2,max:4},
+        {biomes:['minecraft:plains','minecraft:meadow'],weight:3}
+    ]}"#
+}
+```
+
+| キー | 内容 |
+| --- | --- |
+| `biomes` | バイオーム、先頭に `#` を付けたバイオームのタグ、またはそれらのリスト。ワールドにないものは飛ばされます。 |
+| `weight` | そこで同じ `category` のモブの中から選ばれる頻度。1 から 10,000 まで。バニラのブタは平原で 10 です。 |
+| `min`、`max` | 一度に現れる群れの数。1 から 64 まで（既定は 1、`max` は `min` と同じ）。新しいチャンク以外では、群れはもとのモブの最大数までで、多くは 4 です。 |
+
+- **明るさ、地面、空間**の条件はもとのモブと同じです。ゾンビをもとにしたモブには暗さが、ウシをもとにしたモブには草と明るさが必要です。モブの `scale` は考慮されません。
+- **`category`** によって試される頻度が決まります。`monster` は毎ティック現れることがあり、`creature` は新しいチャンクと、その後は 400 ティックごとに現れます。アイアンゴーレムの `misc` では何も自然に現れないため、それをもとにしたタイプには別の `category` が必要です。もとのモブと異なる場合は、残るかどうかも決まります。`creature` は残り、それ以外は近くにプレイヤーがいないと消えます。
+- **独自のモブを持つ構造物**、たとえばネザー要塞には、そのモブだけが現れます。
+
+1 つのタイプに指定できるのは 32 項目までです。値が範囲外のタイプや `summonable` でないタイプは登録されず、`bad_argument` になります。`spawns` は API 1.53 で追加されました。
 
 ### スポーンエッグとスポナー {#spawn-eggs-and-spawners}
 

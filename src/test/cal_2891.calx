@@ -26,6 +26,7 @@ import server.i18n.{Locale, log_files_waiting, log_files_written_again, log_resc
 import server.link.{Link}
 import server.log.{Entry}
 import server.saving.{Save, Saving}
+import server.threads.{here}
 import std.env.{os}
 import std.fs.{Kind as FileKind, copy_dir_all, current_dir, is_dir, is_file, list, make_dir_all, metadata, read, read_text, remove_dir_all, remove_file, rename, set_current_dir, set_mode, set_modified, temp_dir, walk, write, write_parts}
 import std.net.{Net}
@@ -1621,6 +1622,82 @@ fn world_without_room(v: Vanilla) {
     remove_dir_all(folder)!
 }
 
+// A flush starts more threads to encode its chunks. One that's given up, as the journal can't be written, ends
+// them too, so play has no more than it had.
+fn a_flush_given_up(v: Vanilla) {
+    let folder = "{WORLDS}/cal2891-given-up"
+    var rig = open_rig(v, folder.copy())
+    rig.console(String("forceload add 0 0 127 127"))
+    for _ in 0..2000 {
+        rig.tick()
+        var full = 0
+        for x in 0..8 { for z in 0..8 { if rig.server.chunk_full_for_test(0, x, z) { full += 1 } } }
+        if full == 64 { break }
+    }
+    check(answer(mut rig, String("save-all flush")).contains("Saved the game"), "a flush in order says no")
+    for fails in [true, false] {
+        for x in 0..8 { for z in 0..8 { rig.console("setblock {x * 16} -50 {z * 16} minecraft:{if fails { "gold_block" } else { "iron_block" }}") } }
+        let before = rig.server.chunk_savers_for_test(0)
+        rig.server.fail_journal_syncs_for_test(if fails { ALL } else { 0 })
+        let said = answer(mut rig, String("save-all flush"))
+        check(said.contains("Saved the game") != fails, "the journal fails {fails}: a flush says {said}")
+        let after = rig.server.chunk_savers_for_test(0)
+        check(after <= before.max(1), "the journal fails {fails}: {after} threads encode chunks after a flush, {before} before it")
+    }
+    stop(mut rig)
+    remove_dir_all(folder)!
+}
+
+// A flush of three levels starts no more threads for them all than a stop does for one. Each has the chunks
+// for eight, so they'd start more than that on any machine if they didn't share. Each level has as many as
+// it had after it, also where it's given up, and the next flush has them all to share again.
+fn levels_share_a_flush(v: Vanilla) {
+    let folder = "{WORLDS}/cal2891-shared-flush"
+    var rig = open_rig(v, folder.copy())
+    let most = here(v.world.settings.chunk_workers).stop_savers()
+    let names = ["overworld", "the_nether", "the_end"]
+    for name in names { rig.console("execute in minecraft:{name} run forceload add 0 0 127 255") }
+    var full = 0
+    for _ in 0..6000 {
+        rig.tick()
+        full = 0
+        for d in 0usize..3 { for x in 0..8 { for z in 0..16 { if rig.server.chunk_full_for_test(d, x, z) { full += 1 } } } }
+        if full == 384 { break }
+    }
+    check(full == 384, "only {full} of 384 chunks are loaded")
+    check(answer(mut rig, String("save-all flush")).contains("Saved the game"), "a flush in order says no")
+    for (round, block) in ["gold_block", "iron_block", "diamond_block"].enumerate() {
+        let fails = round == 1
+        for name in names {
+            for x in 0..8 { for z in 0..16 { rig.console("execute in minecraft:{name} run setblock {x * 16} 50 {z * 16} minecraft:{block}") } }
+        }
+        var before = List<usize>()
+        for d in 0usize..3 { before.push(rig.server.chunk_savers_for_test(d)) }
+        rig.server.fail_journal_syncs_for_test(if fails { ALL } else { 0 })
+        let said = answer(mut rig, String("save-all flush"))
+        check(said.contains("Saved the game") != fails, "round {round}: a flush says {said}")
+        var started = 0usize
+        for d in 0usize..3 {
+            started += rig.server.full_save_started_for_test(d)
+            let after = rig.server.chunk_savers_for_test(d)
+            check(after <= before[d].max(1), "round {round}: {after} threads encode the chunks of level {d} after a flush, {before[d]} before it")
+        }
+        check((started > 0 or most == 1) and started <= most, "round {round}: a flush started {started} threads for three levels, a stop has {most}")
+        if fails { continue }
+        for d in 0usize..3 {
+            var store = RegionStorage.new("{folder}/dim{d}/region", false)
+            var lines = List<Entry>()
+            for x in 0i32..8 { for z in 0i32..16 {
+                let found = store.read(ChunkPos { x: x, z: z }, mut lines)!
+                check("{found}".contains(block), "round {round}: a flush didn't write the chunk {x} {z} of level {d}")
+            } }
+            store.close()!
+        }
+    }
+    stop(mut rig)
+    remove_dir_all(folder)!
+}
+
 // The same chunk and the same player saved again and again while the journal can't be written: only the
 // newest of each waits, in the saver and in the chunk thread.
 fn world_keeps_one_of_each(v: Vanilla) {
@@ -1869,6 +1946,9 @@ pub fn main() {
     println("ok world_goes_on")
     world_without_room(v)
     println("ok world_without_room")
+    a_flush_given_up(v)
+    levels_share_a_flush(v)
+    println("ok levels_share_a_flush")
     world_keeps_one_of_each(v)
     println("ok world_keeps_one_of_each")
     world_player_comes_back(v)
