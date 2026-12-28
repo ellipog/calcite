@@ -7,26 +7,29 @@
 module test.plugin_live_others
 
 import plugin.loader.{Notice}
+import protocol.play.{ServerboundUseItemOn}
+import protocol.state.{State}
 import std.env.{variable}
 import std.fs.{read, read_text, write, write_text}
 import std.path.{join}
 import std.time.{Instant}
-import test.support.hostile.{stopped}
+import test.support.hostile.{Rig, packet, stopped}
 import test.support.live_probe.{guard, hears, joined, lines, probe, probe_settings, recorded_server, replaying_server, server_on, step, went}
 import test.support.plugin_fixture.{live_fixture, run_child}
+import world.pos.{BlockPos}
 import world.guards.{GuardBox}
 import world.world_causes.{CAUSE_PLUGIN, cause_bit}
 
 const ID: str = "probe"
 
-const IMPORTS: str = "AbiError, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_CONTAINER_READ, LIVE_CALL_SAVE, LIVE_CALL_START, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU"
+const IMPORTS: str = "Aabb, AbiError, Entity, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_CONTAINER_READ, LIVE_CALL_SAVE, LIVE_CALL_START, LIVE_ENTITIES_LIVING, LIVE_FIELD_DAMAGE_COOLDOWN, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU"
 
 // Each step reaches the container over the ground at x = 6 + n / 8, as n % 8 says.
 const CODE: str = #"
 struct Probe {
     calls: i32 = 0
     starts: i32 = 0
-    start_no: i32 = 0
+    chunk_limited: bool = false
     start_used: bool = false
     chunk_used: bool = false
     save_used: bool = false
@@ -83,16 +86,18 @@ impl Probe {
                 for _ in 0..5 {
                     match ctx.live_container(world, 14, -60, 6) {
                         ok(n) => if n > 0 { self.start_used = true },
-                        err(_) => self.start_no += 1,
+                        err(_) => {},
                     }
                 }
             }
         } else if what == LIVE_CALL_CHUNK_LOAD {
-            if input.len() >= 8 {
+            if input.len() >= 8 and not self.chunk_used {
                 let world = World { raw: u64(u32_le(input, 0)) | (u64(u32_le(input, 4)) << 32) }
-                match ctx.live_container(world, 6, -60, 6) {
-                    ok(n) => if n > 0 { self.chunk_used = true },
-                    err(_) => {},
+                for _ in 0..4 {
+                    match ctx.live_container(world, 6, -60, 6) {
+                        ok(n) => if n > 0 { self.chunk_used = true },
+                        err(e) => if self.chunk_used and e.name() == "not_found" { self.chunk_limited = true },
+                    }
                 }
             }
         } else if what == LIVE_CALL_SAVE {
@@ -113,7 +118,7 @@ impl Probe {
         let (x, y, z) = (6 + n / 8, -60i32, 6i32)
         let dirt = stack(u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "dirt")).raw), 5, "")
         if n == 5 {
-            say(ctx, "state {self.starts} {self.start_used} {self.chunk_used} {self.save_used} {self.start_no}")
+            say(ctx, "state {self.starts} {self.start_used} {self.chunk_used} {self.save_used} {self.chunk_limited}")
         } else if n == 7 {
             let menu = try ctx.id_resolve(REGISTRY_MENU, "generic_9x1")
             self.window = try ctx.live_menu_open(player, menu, nbt("\{text:'Crate'\}"))
@@ -148,6 +153,12 @@ impl Probe {
             say(ctx, "service {there(ctx, world, 3)}")
         } else if n == 20 {
             say(ctx, "alone {there(ctx, world, 14)}")
+        } else if n == 22 {
+            let near = try ctx.live_entities(world, Aabb { min_x: 20.0, min_y: -60.0, min_z: 6.0, max_x: 21.0, max_y: -59.0, max_z: 7.0 }, LIVE_ENTITIES_LIVING)
+            let cow = Entity { raw: near[0].entity }
+            try ctx.live_entity_set(cow, LIVE_FIELD_DAMAGE_COOLDOWN, 0.0)
+            let did = try ctx.live_entity_hurt(cow, "generic", 1.0f32, none, none)
+            say(ctx, "hurt {did} starts {self.starts}")
         } else if n % 8 == 0 {
             say(ctx, "{try ctx.live_container(world, x, y, z)} slots: {held(try ctx.live_container_read(world, x, y, z))}")
         } else if n % 8 == 1 {
@@ -172,7 +183,7 @@ impl Probe {
 }
 "#
 
-const TWIN_IMPORTS: str = "AbiError, LIVE_CALL_CONTAINER_MAY, LIVE_CALL_CONTAINER_READ, LIVE_CALL_CONTAINER_SET, PROVIDER_FEATURE, PROVIDER_MODE_REPLACE, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE"
+const TWIN_IMPORTS: str = "AbiError, EVENT_ENTITY_DAMAGE, LIVE_CALL_CONTAINER_MAY, LIVE_CALL_CONTAINER_READ, LIVE_CALL_CONTAINER_SET, PRIORITY_NORMAL, PROVIDER_FEATURE, PROVIDER_MODE_REPLACE, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE"
 
 // The other plugin, with 3 slots in its memory for all its vaults. The top reaches the first two, the
 // bottom the last. The one at x = 9 looks into the containers beside it as it's read, the one at
@@ -193,6 +204,7 @@ fn register(ctx: GlobalCtx) ! AbiError {
     _ = try ctx.registry_register(REGISTRY_BLOCK, "closed", nbt("\{template:'minecraft:stone',block_entity:'twin:closed',container:1b\}"))
     // It has workers for new chunks then, which share what counts its faults.
     _ = try ctx.provider_claim(PROVIDER_FEATURE, "twin:pile", PROVIDER_MODE_REPLACE, 0)
+    _ = try ctx.event_subscribe(EVENT_ENTITY_DAMAGE, PRIORITY_NORMAL)
 }
 
 fn looks(ctx: LiveCtx, world: World, x: i32) -> String {
@@ -204,6 +216,14 @@ fn looks(ctx: LiveCtx, world: World, x: i32) -> String {
 
 impl Probe {
     fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what == 2000 {
+            _ = match ctx.data_folder_read("missing") {
+                ok(_) => true,
+                err(_) => false,
+            }
+            say(ctx, "handler waited")
+            return false
+        }
         if what != LIVE_CALL_CONTAINER_READ and what != LIVE_CALL_CONTAINER_MAY and what != LIVE_CALL_CONTAINER_SET { return false }
         let world = World { raw: u64(u32_le(input, 0)) | (u64(u32_le(input, 4)) << 32) }
         let (x, y, z) = (i32.wrap(u32_le(input, 8)), i32.wrap(u32_le(input, 12)), i32.wrap(u32_le(input, 16)))
@@ -291,6 +311,15 @@ fn call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
 
 const SEED: i64 = 2162
 
+fn asks_in_tick(rig: mut Rig, client: usize, first: i32, second: i32) -> List<String> {
+    rig.accept_pending(client)
+    for n in [first, second] {
+        rig.send(client, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: n % 4, y: -61, z: n / 4 % 4 }, direction: n / 16, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: n }, State.Play))
+    }
+    rig.tick_n(1)
+    return lines(mut rig)
+}
+
 fn recorded(dir: String) {
     var rig = recorded_server(dir, ID, ["twin", "helper"], SEED, hold_ms: some(1000), worldgen: true)
     let alex = joined(mut rig, "Alex")
@@ -339,7 +368,7 @@ pub fn main() {
     }
     if variable("CALCITE_LIVE_OTHERS") == none {
         let caps = "\"live\", \"registries\", \"modded_clients\""
-        let built = live_fixture("others", ID, probe(IMPORTS, CODE), caps, [("twin", probe(TWIN_IMPORTS, TWIN), "\"live\", \"registries\", \"modded_clients\", \"providers\", \"messaging\""), ("helper", String(HELPER), "\"messaging\"")], native: true, beside_unsafe: true) else return
+        let built = live_fixture("others", ID, probe(IMPORTS, CODE), caps, [("twin", probe(TWIN_IMPORTS, TWIN), "\"live\", \"registries\", \"modded_clients\", \"providers\", \"messaging\", \"events\", \"data_folder\""), ("helper", String(HELPER), "\"messaging\"")], native: true, beside_unsafe: true, folders: [("twin", String("Twin"))]) else return
         run_child("plugin_live_others", "CALCITE_LIVE_OTHERS_RECORD", built, keep: true)
         run_child("plugin_live_others", "CALCITE_LIVE_OTHERS_REPLAY", built, keep: true)
         run_child("plugin_live_others", "CALCITE_LIVE_OTHERS", built)
@@ -351,7 +380,7 @@ pub fn main() {
     var rig = server_on(settings, ID, ["twin", "helper"])
     var got = List<String>()
     let alex = joined(mut rig, "Alex")
-    for c in ["setblock 3 -60 6 twin:vault", "setblock 5 -60 6 twin:vault", "setblock 6 -60 6 twin:vault", "setblock 7 -60 6 barrel", "setblock 8 -60 6 probe:crate", "setblock 9 -60 6 twin:vault", "setblock 10 -60 6 stone", "setblock 11 -60 6 twin:vault", "setblock 12 -60 6 twin:vault", "setblock 13 -60 6 twin:vault", "setblock 14 -60 6 twin:vault", "setblock 15 -60 6 twin:closed"] { rig.console(String(c)) }
+    for c in ["setblock 3 -60 6 twin:vault", "setblock 5 -60 6 twin:vault", "setblock 6 -60 6 twin:vault", "setblock 7 -60 6 barrel", "setblock 8 -60 6 probe:crate", "setblock 9 -60 6 twin:vault", "setblock 10 -60 6 stone", "setblock 11 -60 6 twin:vault", "setblock 12 -60 6 twin:vault", "setblock 13 -60 6 twin:vault", "setblock 14 -60 6 twin:vault", "setblock 15 -60 6 twin:closed", "summon cow 20.5 -60 6.5 \{NoAI:1b,Silent:1b,Health:20f\}"] { rig.console(String(c)) }
     rig.tick_n(1)
     _ = lines(mut rig)
     for n in [0, 1, 2, 3, 4, 0] { got.push("vault {n} {step(mut rig, alex, n)}") }
@@ -369,7 +398,8 @@ pub fn main() {
     _ = lines(mut rig)
 
     // The caller's START, CHUNK_LOAD and SAVE reach the vault, and its instance stays the one it had.
-    if let d = mut rig.server.driver.value { d.host.stepped_for_test_ns = 400000000 }
+    // Eight asks fit. After five in START, the first CHUNK_LOAD can't make four more.
+    if let d = mut rig.server.driver.value { d.host.stepped_for_test_ns = 125000000 }
     rig.console("plugin reload {ID}")
     var reload_lines = List<String>()
     let reload_began = unsafe { Instant.now() }
@@ -405,6 +435,19 @@ pub fn main() {
     let slow = step(mut rig, alex, 12)
     if let d = mut rig.server.driver.value { d.host.stepped_for_test_ns = 0 }
     got.push("slow fault {slow.any(|l| l.starts_with("fault in live:"))} {slow.join("; ")}")
+
+    // The same caller twice in a tick shares that tick's limit; the next tick starts again.
+    if let d = mut rig.server.driver.value { d.host.stepped_for_test_ns = 400000000 }
+    let same = asks_in_tick(mut rig, alex, 12, 0)
+    if let d = mut rig.server.driver.value { d.host.stepped_for_test_ns = 0 }
+    got.push("same tick {same}")
+    got.push("next tick {step(mut rig, alex, 0)}")
+
+    // A handler's data folder wait longer than the caller's budget isn't the caller's.
+    if let d = mut rig.server.driver.value { d.host.slow_data_folders_for_test(2000000000) }
+    let waited = step(mut rig, alex, 22)
+    if let d = mut rig.server.driver.value { d.host.slow_data_folders_for_test(0) }
+    got.push("waited {waited}")
 
     // Two asks that each fit alone don't both fit once the first has been stepped out.
     if let d = mut rig.server.driver.value {
@@ -481,23 +524,26 @@ pub fn main() {
         "again [3 slots: 2: 1 x7; ]",
         "not set [fault in live: broke as it was set, step 51: not_found]",
         "reload starts 1 start 1",
-        "state [state 1 true true false 2]",
+        "state [state 1 true true false true]",
         "menu open [window 1 starts 1]",
         "opened true",
         "menu use [3 slots: 2: 1 x7; ]",
         "stays true",
-        "saved true [state 1 true true true 2]",
+        "saved true [state 1 true true true true]",
         "hang fault true hang not_found starts 1 quick true",
         "slow fault false slow 3 slots 3 slots 3 slots not_found not_found starts 1",
+        "same tick [slow 3 slots 3 slots 3 slots not_found not_found starts 1, step 0: not_found]",
+        "next tick [3 slots: 2: 1 x7; ]",
+        "waited [handler waited, hurt true starts 1]",
         "combined [combined 3 slots not_found ]",
         "alone [alone not_found]",
         "closed [closed not_found side not_found may not_found read not_found set not_found]",
         "may [fault in live: broke as it may, may broke not_found starts 1]",
         "service [helper ping, owner service ok [1], service 3 slots]",
         "panic [panic not_found starts 1] reported 1",
-        "after panic [state 1 true true true 2]",
+        "after panic [state 1 true true true true]",
         "still [3 slots: 2: 1 x7; ]",
         "guarded [step 3: conflict] [3 slots: 2: 1 x7; ]",
-        "disabled true true break not_found starts 1 [state 1 true true true 2]",
+        "disabled true true break not_found starts 1 [state 1 true true true true]",
     ])
 }

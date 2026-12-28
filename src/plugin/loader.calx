@@ -4379,11 +4379,12 @@ pub struct PluginHost {
     // monotonic clock, how much the shared folder clock had then, and how long the live call
     // alongside its middle has run while stepped out.
     living_away_at: (u64, u64, u64) = (0, 0, 0)
-    living_folder_before: u64 = 0
+    living_folder_before: (u64, u64, u64) = (0, 0, 0)
     living_stepped_ns: u64 = 0
     // How much of that its service clock holds, which leaves out what the machine held back.
     living_credited_ns: u64 = 0
     living_accounted: bool = false
+    living_ticking: bool = false
     /// What panicked as plugins were asked in the middle of a live call, which goes on as if they
     /// hadn't been, for the server to report (CAL-2676).
     pub asked_panics: List<Panic> = []
@@ -6875,7 +6876,7 @@ impl PluginHost {
         // One made while `step_out` is out of another: that one goes on with its own once this ends.
         let apart = scope == SCOPE_LIVE and self.stepped_out()
         if scope == SCOPE_LIVE and not apart {
-            self.living_stepped_ns = 0
+            if not self.living_ticking { self.living_stepped_ns = 0 }
             self.living_credited_ns = 0
         }
         if apart {
@@ -7259,13 +7260,18 @@ impl PluginHost {
                 return false
             }
         }
+        let folder = self.bindings.folder_clock
+        if folder != 0 {
+            self.living_folder_before = (clock_ns(folder), clock_ns(folder + 8), clock_ns(folder + 32))
+        } else {
+            self.living_folder_before = (0, 0, 0)
+        }
         let fuel = unsafe { cx_fuel_left() }
         self.aside.push((self.bindings.put_aside(), self.client, fuel))
         self.living_aside = (self.living, self.living_frame, self.living_lent)
         self.living_accounted = accounted
         if accounted {
             self.living_away_at = (call_begins_ns(), unsafe { cx_clock_thread_cpu_ns() }, unsafe { cx_clock_ns() })
-            self.living_folder_before = clock_ns(self.bindings.folder_clock)
             unsafe { calcite_deadline_pause() }
         }
         if fuel >= 0 { unsafe { cx_fuel_set(-1) } }
@@ -7315,12 +7321,22 @@ impl PluginHost {
                 set_clock(at + 8, clock_ns(at + 8) + wall_ns)
                 set_clock(at + 32, clock_ns(at + 32) + cpu_ns)
             }
-            let waited = clock_ns(self.bindings.folder_clock).saturating_sub(self.living_folder_before)
+            let waited = clock_ns(self.bindings.folder_clock).saturating_sub(self.living_folder_before.0)
             hold_deadlines_times(wall_ns.saturating_sub(waited), raw_ns.saturating_sub(waited))
             unsafe { calcite_deadline_resume() }
             let counted = if self.stepped_for_test_ns != 0 { self.stepped_for_test_ns } else { raw_ns }
             self.living_credited_ns = self.living_credited_ns.saturating_add(wall_ns)
             self.living_stepped_ns = self.living_stepped_ns.saturating_add(counted)
+        } else {
+            let at = self.bindings.service_clock
+            let folder = self.bindings.folder_clock
+            if at != 0 and at != folder and folder != 0 {
+                let (before0, before1, before4) = self.living_folder_before
+                for (off, before) in [(0u64, before0), (8u64, before1), (32u64, before4)] {
+                    let gain = clock_ns(folder + off).saturating_sub(before)
+                    if gain != 0 { set_clock(at + off, clock_ns(at + off) + gain) }
+                }
+            }
         }
         // Also where one made meanwhile panicked in the server before it ended.
         self.living_back()
@@ -8338,6 +8354,8 @@ impl PluginHost {
     /// Starts a new tick for every plugin's tick budget.
     pub fn new_tick(mut self, cutoff_ns: u64 = 0) {
         self.collect_terrain()
+        self.living_stepped_ns = 0
+        self.living_ticking = true
         // The tick's first call reads the CPU clock on the thread the tick runs on (CAL-1967).
         self.call_clock.forget()
         self.permission_tick += 1
@@ -8381,6 +8399,8 @@ impl PluginHost {
     }
 
     pub fn leave_tick(mut self) {
+        self.living_stepped_ns = 0
+        self.living_ticking = false
         for p in mut self.plugins { p.guard.leave_tick() }
     }
 
