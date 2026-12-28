@@ -872,6 +872,12 @@ pub struct EventEntity {
     pub region: u32
     pub world: u64
     pub owned: bool = false
+    // Whether it's a mob, whether one that follows a plugin's orders, which a dragon and a mannequin
+    // don't, and whether its type has an attack to order, `Mob.strikes`.
+    pub mob: bool = false
+    pub follows_orders: bool = false
+    pub walks: bool = false
+    pub strikes: bool = false
 }
 
 pub struct EventCall {
@@ -2130,7 +2136,8 @@ pub struct Bindings {
     pub midway: bool = false
     /// The address of the loader's own service clock, 0 for none, as on a set clock: what the time
     /// of data folder calls and of making the block tables is kept off, for a call no other service
-    /// clock times and for the end of the tick (CAL-2839).
+    /// clock times and for the end of the tick (CAL-2839). A terrain worker's call has its own
+    /// (CAL-3562).
     pub folder_clock: u64 = 0
     /// Whether this is a service's call.
     pub serving: bool = false
@@ -2981,11 +2988,10 @@ impl CoreState {
     }
 
     // What `block_info` and `block_shape` answer from, made here if no call has asked before. The
-    // time that takes is kept off the plugin's budgets, as a data folder call's is, but for a
-    // worldgen call on a worker, which has no clock for it. None for a call without registries, and
-    // for one in a lane that has no tables yet, which runs again in its turn. A replay's run in its
-    // turn makes them: the recording's found them, made by a worldgen stage or a query service,
-    // neither of which a replay runs.
+    // time that takes is kept off the plugin's budgets, as a data folder call's is, a terrain
+    // worker's call's too. None for a call without registries, and for one in a lane that has no tables
+    // yet, which runs again in its turn. A replay's run in its turn makes them: the recording's found
+    // them, made by a worldgen stage or a query service, neither of which a replay runs.
     fn block_tables(mut self, ctx: CtxToken) -> Shared<BlockTables>? {
         if let kept = self.tables { return some(kept.copy()) }
         if not self.has_registries() { return none }
@@ -2998,17 +3004,20 @@ impl CoreState {
                     return none
                 }
             }
-            let wall = unsafe { cx_clock_ns() }
+            let wall = call_begins_ns()
             let cpu = unsafe { cx_clock_thread_cpu_ns() }
             let (states, _) = self.block_states(ctx)
             let made = Shared(BlockTables.new(self.bindings!.vanilla!.value, self.bindings!.custom.value, states))
-            if let kept = book { kept.keep(made) }
+            if let kept = book {
+                kept.dawdle()
+                kept.keep(made)
+            }
             found = some(made)
             let (at, service) = (self.bindings!.folder_clock, self.bindings!.service_clock)
             if at != 0 {
                 var clocks: List<u64> = [at]
                 if service != 0 { clocks.push(service) }
-                off_budget(clocks, unsafe { cx_clock_ns() }.saturating_sub(wall), unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu))
+                off_budget(clocks, call_time_since(wall), unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu))
             }
         }
         self.tables = found.copy()
@@ -3160,8 +3169,9 @@ pub fn reserved_only(addr: u64) -> usize? {
     return reserved
 }
 
-// Swaps the values of `a` and `b` where they are, copying nothing they hold.
-fn swap_bindings(a: mut Bindings, b: mut Bindings) {
+// Swaps the values of `a` and `b` where they are, copying nothing they hold. It does so word by word,
+// so `T` has to be some whole words long, as anything with a list in it is.
+fn swap_values<T>(a: mut T, b: mut T) {
     unsafe {
         let from = addr_of(mut a)
         let words = (from.add(1).addr() - from.addr()) / 8
@@ -3183,9 +3193,9 @@ pub fn collect_effects(addr: u64, keep: bool) -> Effects {
     var s = unsafe { state_at(addr) }
     var result = Effects()
     if s.value.effects != 0 {
-        let e = s.value.changes()
+        var e = s.value.changes()
         s.value.effects = 0
-        if keep { result = e.value.copy() }
+        if keep { swap_values(mut result, mut e.value) }
         else { result.reload_registration_rejected = e.value.reload_registration_rejected }
     }
     if keep { result.reserved = s.value.effect_most - s.value.effect_left }
@@ -4618,6 +4628,47 @@ impl CoreHost {
         unsafe { _ = s.into_ptr() }
         let found = id else fail status
         return (owner, key, some((key, found)))
+    }
+
+    // The entity ID of what an order given outside `mob_ai` names as its target, a mob or a player
+    // in the mob's world even when whole_world lets the call see others.
+    fn ordered_target(self, target: AbiHandle, mob_world: u64) -> i32 ! i32 {
+        let (world, _, player) = try self.region_entity(target)
+        if world != mob_world { fail STATUS_OUT_OF_REGION }
+        if player == 0 {
+            let (entities, _, _) = try self.region_entities()
+            // One this call spawns isn't there yet.
+            if let seen = entities.entity(target.raw, world) {
+                if not seen.mob { fail STATUS_BAD_ARGUMENT }
+            }
+            return i32.wrap(target.index())
+        }
+        let online = self.players_with(target.raw) else fail STATUS_STALE_HANDLE
+        for p in online.value {
+            if p.snapshot.entity == target.raw and p.entity_id >= 0 { return p.entity_id }
+        }
+        fail STATUS_STALE_HANDLE
+    }
+
+    // Check an order outside mob_ai and keep the mob's own world for checking its target.
+    fn order_world(self, entity: AbiHandle, attacks: bool, walks: bool = false) -> u64 ! i32 {
+        let (world, _, player) = try self.region_entity(entity)
+        if player != 0 { fail STATUS_UNSUPPORTED }
+        let (entities, _, _) = try self.region_entities()
+        // One this call spawns isn't there yet. Mob.add_order checks it once it is.
+        if let seen = entities.entity(entity.raw, world) {
+            if not seen.follows_orders or (attacks and not seen.strikes) or (walks and not seen.walks) { fail STATUS_UNSUPPORTED }
+        }
+        return world
+    }
+
+    // An order a mob follows as it thinks: the acting mob's in `mob_ai`, or in another region call,
+    // any mob's of the region, queued with the call's other changes.
+    fn order_mob(self, entity: AbiHandle, order: own MobOrder, valid: bool, walks: bool = false) -> i32 {
+        let (mob, _) = self.mob_phase()
+        if mob { return self.order(entity, order, valid, STATUS_DENIED) }
+        if let err(e) = self.order_world(entity, false, walks) { return e }
+        return self.queue_entity(entity, EntityAction.Modify(order), valid)
     }
 
     fn queue_entity(self, entity: AbiHandle, action: own EntityAction, valid: bool, extra: usize = 0) -> i32 {
@@ -8346,19 +8397,28 @@ impl HostV1 for CoreHost {
 
     fn mob_navigate(mut self, ctx: CtxToken, entity: AbiHandle, to: Vec3, speed: f64) -> i32 {
         let valid = in_world(to) and to.y.abs() <= MAX_NAVIGATE_Y and speed.is_finite() and speed >= 0.0 and speed <= MAX_MOB_SPEED
-        return self.order(entity, MobOrder.Navigate(to.x, to.y, to.z, speed), valid, STATUS_DENIED)
+        return self.order_mob(entity, MobOrder.Navigate(to.x, to.y, to.z, speed), valid, walks: true)
     }
 
     fn mob_stop(mut self, ctx: CtxToken, entity: AbiHandle) -> i32 {
-        return self.order(entity, MobOrder.Stop, true, STATUS_DENIED)
+        return self.order_mob(entity, MobOrder.Stop, true)
     }
 
     fn mob_look_at(mut self, ctx: CtxToken, entity: AbiHandle, at: Vec3) -> i32 {
-        return self.order(entity, MobOrder.LookAt(at.x, at.y, at.z), in_world(at), STATUS_DENIED)
+        return self.order_mob(entity, MobOrder.LookAt(at.x, at.y, at.z), in_world(at))
     }
 
     fn mob_set_target(mut self, ctx: CtxToken, entity: AbiHandle, target: AbiHandle) -> i32 {
         var to: i32? = none
+        let (mob, _) = self.mob_phase()
+        if not mob {
+            let world = match self.order_world(entity, false) { ok(w) => w, err(e) => return e }
+            if not target.is_null() {
+                if target.raw == entity.raw { return STATUS_BAD_ARGUMENT }
+                to = some(match self.ordered_target(target, world) { ok(v) => v, err(e) => return e })
+            }
+            return self.queue_entity(entity, EntityAction.Modify(MobOrder.Target(to)), true)
+        }
         if not target.is_null() {
             to = some(match self.order_entity(entity, target, STATUS_DENIED, false) { ok(v) => v, err(e) => return e })
         }
@@ -8366,6 +8426,13 @@ impl HostV1 for CoreHost {
     }
 
     fn mob_attack(mut self, ctx: CtxToken, entity: AbiHandle, target: AbiHandle) -> i32 {
+        let (mob, _) = self.mob_phase()
+        if not mob {
+            let world = match self.order_world(entity, true) { ok(w) => w, err(e) => return e }
+            if target.raw == entity.raw { return STATUS_BAD_ARGUMENT }
+            let id = match self.ordered_target(target, world) { ok(v) => v, err(e) => return e }
+            return self.queue_entity(entity, EntityAction.Modify(MobOrder.Attack(id)), true)
+        }
         // A mob whose type has no attack damage, as a cow's or a horse's, has no attack in
         // vanilla, `Mob.doHurtTarget` reading what it hasn't (CAL-1799).
         if let (call, _, _) = self.mob_call() {
@@ -11065,21 +11132,21 @@ impl HostBox {
     /// calls it reads nothing of it meanwhile (CAL-2676).
     pub fn lend(mut self, bindings: mut Bindings, epoch: u64) -> u64 {
         if self.state.value.bindings == none { self.state.value.bindings = some(Bindings.empty(none)) }
-        if let there = mut self.state.value.bindings { swap_bindings(mut there, mut bindings) }
+        if let there = mut self.state.value.bindings { swap_values(mut there, mut bindings) }
         self.state.value.reload_epoch = epoch
         return self.ctx.value.state
     }
 
     /// Ends the invocation `lend` began, and gives `bindings` back.
     pub fn end_lent(mut self, bindings: mut Bindings) {
-        if let there = mut self.state.value.bindings { swap_bindings(mut there, mut bindings) }
+        if let there = mut self.state.value.bindings { swap_values(mut there, mut bindings) }
         self.state.value.end_lent()
     }
 
     /// Swaps what `lend` lent with `bindings`, which has what was here before it, in the middle of the
     /// invocation: called twice, it's as it was (CAL-2676).
     pub fn swap_lent(mut self, bindings: mut Bindings) {
-        if let there = mut self.state.value.bindings { swap_bindings(mut there, mut bindings) }
+        if let there = mut self.state.value.bindings { swap_values(mut there, mut bindings) }
     }
 
     /// Has what's left of the invocation under way read `rows` and `rules`.

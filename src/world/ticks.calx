@@ -58,12 +58,13 @@ impl ScheduledTick {
 }
 
 // A chunk in the queue of those with ticks due, by its first tick, as `CONTAINER_DRAIN_ORDER`
-// compares them with `INTRA_TICK_DRAIN_ORDER`: its priority, then its order. The chunk comes
-// along, uncompared, so two chunks whose first ticks tie are where Java's queue puts them.
+// compares them with `INTRA_TICK_DRAIN_ORDER`: its priority, then its order. No containers
+// move during a drain. Carry the slot we found when sorting, uncompared so ties
+// stay where Java's queue puts them.
 struct Due {
     priority: i32
     sub: i64
-    chunk: i64
+    slot: usize
 }
 
 impl Order for Due {
@@ -105,6 +106,8 @@ pub struct ChunkTicks {
     // Whether `pending` entries have been inserted into `places`. Deferred until
     // first mutation or `unpack()` so non-ticking chunks don't allocate a hash set.
     places_indexed: bool = true
+    // A large batch read with the chunk may leave a much larger heap than it uses in play.
+    trim_saved: bool = false
     // Per-section 4096-bit bitset for the dominant block kind in this chunk, avoiding
     // millions of `OpenHashSet<Place>` hashes during mass sand/gravel cascades.
     dom_kind: u32 = u32.MAX
@@ -172,6 +175,20 @@ impl ChunkTicks {
             }
         }
         return some(t)
+    }
+
+    // When eight or fewer ticks remain, release the spare capacity once. A copy
+    // keeps the exact heap order, including ties. Later bursts in a busy chunk
+    // can reuse the capacity they grow.
+    fn trim_saved_queue(mut self) {
+        if not self.trim_saved or self.queue.len() > 8usize {
+            return
+        }
+        self.trim_saved = false
+        self.queue = self.queue.copy()
+        if self.queue.is_empty() and self.places.is_empty() {
+            self.places = OpenHashSet<Place>()
+        }
     }
 
     fn dom_has(self, x: i32, y: i32, z: i32) -> bool {
@@ -1005,6 +1022,7 @@ impl LevelTicks {
     fn unpack_firsts(mut self, chunk: i64, game_time: i64, owned: bool, firsts: mut List<ScheduledTick>) {
         let slot = self.ct_slot(chunk) else return
         let saved = self.ct_list[slot].pending.take() else return
+        self.ct_list[slot].trim_saved = saved.len() >= 64usize
         let need_index = not self.ct_list[slot].places_indexed
         self.ct_list[slot].places_indexed = true
         var sub = -i64.wrap(saved.len())
@@ -1124,6 +1142,7 @@ impl LevelTicks {
                 self.ct_list[slot].places.remove(place_of(t.kind, t.x, t.y, t.z))
             }
         }
+        self.ct_list[slot].trim_saved_queue()
         let after = self.ct_list[slot].queue.peek()
         return (after != before, after)
     }
@@ -1327,8 +1346,8 @@ impl LevelTicks {
         // `drainContainers`.
         while run.len() < max {
             let due = queue.pop() else break
-            let k = due.chunk
-            let slot = self.ct_slot(k) else continue
+            let slot = due.slot
+            let k = self.ct_keys[slot]
             let first = self.ct_list[slot].poll() else continue
             run.push(emit(k, first))
             // `drainFromCurrentContainer`: its ticks due, until one comes after the next
@@ -1349,18 +1368,22 @@ impl LevelTicks {
             }
             if let next = self.ct_list[slot].peek() {
                 if next.trigger <= time and run.len() < max {
-                    queue.push(Due { priority: next.priority, sub: next.sub, chunk: k })
+                    queue.push(Due { priority: next.priority, sub: next.sub, slot: slot })
                 } else {
                     self.note_tick_next(k, next)
+                    if next.trigger > time {
+                        self.ct_list[slot].trim_saved_queue()
+                    }
                 }
+            } else {
+                self.ct_list[slot].trim_saved_queue()
             }
         }
         // `rescheduleLeftoverContainers`, in the queue's order.
         for due in queue {
-            if let slot = self.ct_slot(due.chunk) {
-                if let first = self.ct_list[slot].peek() {
-                    self.note_tick_next(due.chunk, first)
-                }
+            if let first = self.ct_list[due.slot].peek() {
+                let k = self.ct_keys[due.slot]
+                self.note_tick_next(k, first)
             }
         }
         return run
@@ -1399,7 +1422,7 @@ impl LevelTicks {
                             self.note_next(k, first.trigger)
                             continue
                         }
-                        goes = some(Due { priority: first.priority, sub: first.sub, chunk: k })
+                        goes = some(Due { priority: first.priority, sub: first.sub, slot: slot })
                     }
                 }
                 let i = self.sort_keys.len()
@@ -1435,7 +1458,7 @@ impl LevelTicks {
                             self.sort_later.push((k, first.trigger))
                         } else if ticking.contains(k) {
                             self.sort_keys.push(k)
-                            self.sort_queued.push(some(Due { priority: first.priority, sub: first.sub, chunk: k }))
+                            self.sort_queued.push(some(Due { priority: first.priority, sub: first.sub, slot: slot }))
                         }
                     } else {
                         self.sort_keys.push(k)

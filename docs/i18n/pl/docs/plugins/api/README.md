@@ -7,7 +7,7 @@ description: Zasady działania API wtyczek Calcite, w tym konwencja wywołań, w
 
 Wygenerowano za pomocą tools/gen_plugin_abi.calx na podstawie plugins/api/v1/calcite_v1.toml. Nie edytuj.
 
-Wersja 1.44 na podstawie [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Opis projektu znajduje się w [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Wersja 1.45 na podstawie [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Opis projektu znajduje się w [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Stabilny, płaski interfejs ABI między Calcite a wtyczkami. Wtyczki natywne korzystają z niego przez tablicę funkcji hosta przekazaną do `calcite_v1_bind`. Wtyczki WASM importują te same funkcje z modułu `calcite_v1`. Argumentami są wyłącznie proste wartości języka C i WASM: liczby całkowite i zmiennoprzecinkowe, 64-bitowe uchwyty, token kontekstu oraz pary złożone ze wskaźnika do pamięci własnej wtyczki i długości danych.
 
@@ -150,6 +150,7 @@ Uchwyt to liczba typu `u64`. Bity od 0 do 31 zawierają indeks slotu, bity od 32
 | `resource_packs` | 12 | 1.8 | Paczki zasobów publikowane przez wtyczkę podczas działania serwera. Gracze pobierają je bezpośrednio z portu serwera lub z adresu podanego przez operatora. |
 | `live` | 14 | 1.22 | Aktywna instancja z pamięcią zachowywaną między wywołaniami wtyczki (z wyjątkiem wywołań dotyczących generowania świata i surowych pakietów) oraz funkcjami bezpośredniego odczytu i zmiany świata. Tylko dla wtyczek natywnych. |
 | `feature_types` | 15 | 1.22 | Własne typy elementów terenu udostępniane przez wtyczkę paczkom danych do generowania świata. Gotowa biblioteka natywna również ma tę możliwość. |
+| `storage_jobs` | 17 | 1.44 | Zadania dla dostawcy `storage_claim`: serwer informuje go, które rekordy wkrótce odczyta, wykonuje w innych wątkach zleconą przez niego pracę i pyta o prace konserwacyjne, gdy nic innego nie ma do zrobienia. Operacje opisuje przewodnik dla dostawców zapisu. |
 | `data_folder` | 13 | 1.20 | Jeden katalog w `plugins/`, w którym wtyczka może bezpośrednio odczytywać i zapisywać dane. Może to być np. katalog, z którego korzystała wcześniej jako wtyczka Java. |
 | `web` | 16 | 1.28 | Strony internetowe na porcie serwera lub na porcie ustawionym przez operatora, obsługiwane przez program na tym komputerze. Host z ustawieniem `plugin-web=false` nie udostępnia tej funkcji. |
 
