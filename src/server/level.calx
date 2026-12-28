@@ -88,6 +88,7 @@ import std.env.{variable}
 import std.fs.{is_file, read as read_file}
 import std.net.{Waker}
 import std.panic.{pop_context, push_context_values}
+import std.pool.{workers}
 import std.time.{Instant}
 import storage.poi.{PoiChunk, PoiFormat, PoiRecord}
 import storage.problems.{Problems, Step}
@@ -216,7 +217,7 @@ import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
 import registry.registries.{Registries}
 import world.variants.{MobFacts}
 import worldgen.end.{delayed_exit, known_exit, place_end_gateway, place_end_island, place_end_podium, read_end_gateway, read_end_podium}
-import worldgen.facts.{BlockSet, EMPTY_FLUID, EXP_BEEHIVE, EXP_LIQUID, EXP_MOVING_PISTON, Facts, LAVA_FLUID, NEIGH_DIODE, NEIGH_HOPPER, NEIGH_WIRE, SIGNAL_COMPARATOR, SIGNAL_FROM_WORLD, TICK_FALLING, VIB_FLAG_OCCLUDES, horizontal, opposite, step_x, step_y, step_z}
+import worldgen.facts.{BlockSet, EMPTY_FLUID, EXP_BEEHIVE, EXP_LIQUID, EXP_MOVING_PISTON, FULL as FULL_FACE, Facts, LAVA_FLUID, NEIGH_DIODE, NEIGH_HOPPER, NEIGH_WIRE, SIGNAL_COMPARATOR, SIGNAL_FROM_WORLD, TICK_FALLING, UP, VIB_FLAG_OCCLUDES, horizontal, opposite, step_x, step_y, step_z}
 import worldgen.generator.{GenSetup, GenTime, PlaceBack, PlaceJob, Placement, RegistryGenTables, TemplatePlacement, TerrainHook, Worker, setup_data}
 import worldgen.terrain_tape.{ReplayTerrain, TerrainTape}
 import worldgen.density.{data_json}
@@ -438,6 +439,15 @@ struct Columns {
     // made of a `DUMMY`, which have a new one, `Data::new`, whose particle isn't sent again
     // (CAL-1017).
     unread: OpenHashSet<i64> = OpenHashSet<i64>()
+}
+
+// Keep the bounds beside the tick mask to avoid following the shared chunk
+// just for those fields. A stand-in has no cached bounds.
+fn saved_bounds(s: SavedChunk) -> (i32, usize) {
+    if s.sections_cached != 0u8 {
+        return (s.min_y_cached, usize(s.sections_cached))
+    }
+    return (s.chunk.value.min_y(), s.chunk.value.section_count())
 }
 
 // `Chunk.scan_random_ticks` of a saved chunk, by its `bits` where it has them.
@@ -1692,6 +1702,7 @@ impl Columns {
             Body.Saved(s) => {
                 var saved = s
                 saved.chunk = stand_in
+                saved.sections_cached = 0u8
                 saved.tick_bits = none
                 self.slots.insert(k, Body.Saved(saved))
             },
@@ -1778,6 +1789,9 @@ impl Columns {
                     }
                 }
                 saved.flat_template = is_flat
+                let sections = saved.chunk.value.section_count()
+                saved.sections_cached = u8.wrap(sections)
+                saved.min_y_cached = saved.chunk.value.min_y()
                 if is_flat {
                     cf_set(mut self.chunk_flags, mut self.grid_flags, self.cf_origin_x, self.cf_origin_z, k, CF_FLAT)
                 } else {
@@ -1810,7 +1824,7 @@ impl Columns {
                 } else {
                     let sb = saved.chunk.value.single_biome()
                     saved.single_biome_cached = sb
-                    saved.ticking_mask_cached = if saved.chunk.value.section_count() <= 64usize { saved.chunk.value.ticking_mask() } else { 0u64 }
+                    saved.ticking_mask_cached = if sections <= 64usize { saved.chunk.value.ticking_mask() } else { 0u64 }
                     if not self.non_flat_biomes and (self.flat_single_biome < 0 or sb != self.flat_single_biome) {
                         self.non_flat_biomes = true
                     }
@@ -1909,6 +1923,7 @@ impl Columns {
                 }
                 if let c = changed {
                     saved.chunk = c.into_shared()
+                    saved.sections_cached = 0u8
                 }
                 return some(Body.Saved(saved))
             },
@@ -2798,6 +2813,55 @@ fn saved_with(table: BlockStates, state: u32, places: List<(i32, i32, i32)>) -> 
     return SavedChunk { chunk: chunk.into_shared(), sources: none, sky: [], block: [], lighted: true }
 }
 
+@test
+fn presence_checks_keep_chunk_reads_and_loading() {
+    let table = BlockStates.new([1], [1], 1)
+    for pos in [ChunkPos { x: 0, z: 0 }, ChunkPos { x: -93, z: 304 }] {
+        var level = Level.new(0, 0)
+        level.opened = true
+        level.set_bounds(0, 64, 0)
+        level.table = some(table.copy())
+        let k = pos.pack()
+        let x = pos.x * 16
+        let z = pos.z * 16
+        let before = level.reads_waiting()
+        level.columns.put(k, Body.Loading)
+        cf_set(mut level.columns.chunk_flags, mut level.columns.grid_flags, level.columns.cf_origin_x, level.columns.cf_origin_z, k, CF_FULL)
+        assert(not level.loaded_at(x, 8, z))
+        assert(not level.peek_loaded(pos.x, pos.z, 8))
+        assert(level.read_cache_held(k, READ_FULL) == HELD_CHUNK)
+        // A remembered full chunk still needs its blocks to be present.
+        level.columns.put(k, Body.Saved(saved_with(table, 1, [(0, 8, 0)])))
+        for live in [false, true] {
+            if live { assert(level.made_live(k)) }
+            for y in [-65, 0, 8, 63, 64, 320] {
+                let present = level.state_here(x, y, z) != none
+                assert(present and level.loaded_at(x + 15, y, z + 15))
+                assert(level.peek_loaded(pos.x, pos.z, y) == present)
+                assert(level.now_at(x, y, z) == present)
+            }
+            if not live {
+                level.columns.put(k, Body.Loading)
+                assert(not level.peek_loaded(pos.x, pos.z, 8))
+                level.columns.put(k, Body.Saved(saved_with(table, 1, [(0, 8, 0)])))
+            }
+        }
+        assert(level.reads_waiting() == before)
+    }
+
+    // The negative cache entry is observed before checking the newly full body.
+    var level = Level.new(0, 0)
+    level.opened = true
+    level.set_bounds(0, 64, 0)
+    let key = pack_chunk(-2, -3)
+    assert(not level.peek_loaded(-2, -3, 4))
+    assert(level.read_cache_held(key, READ_FULL) == HELD_NONE)
+    level.columns.put(key, Body.Saved(saved_with(table, AIR_STATE, [])))
+    cf_set(mut level.columns.chunk_flags, mut level.columns.grid_flags, level.columns.cf_origin_x, level.columns.cf_origin_z, key, CF_FULL)
+    assert(level.loaded_at(-32, 4, -48))
+    assert(not level.peek_loaded(-2, -3, 4) and not level.now_at(-32, 4, -48))
+}
+
 // Lends `level`'s chunk at `k` to `worker` as a wave starts, and gives its `TickBits` on the worker.
 fn lent_bits(level: mut Level, worker: mut Level, k: i64) -> TickBits? {
     var keys = OpenHashSet<i64>()
@@ -2807,6 +2871,308 @@ fn lent_bits(level: mut Level, worker: mut Level, k: i64) -> TickBits? {
     let bits = worker.tick_bits_of(unpacked(k))
     assert(worker.columns.bits_held.contains(k) == (bits != none))
     return bits
+}
+
+@test
+fn a_saved_section_still_finishes_its_rolls() {
+    let table = BlockStates.new([1], [1], 1)
+    let pos = ChunkPos { x: -93, z: 304 }
+    let k = pos.pack()
+    var level = Level.new(0, 0)
+    level.set_bounds(0, 64, 0)
+    level.opened = true
+    let before = level.reads_waiting()
+    var random = BlockRandom { value: 0 }
+    var deferred: DeferredWeatherHit? = none
+    // A missing or loading body cannot spend a draw or ask for a chunk.
+    let missing = level.tick_chunk_random_step(none, none, pos, k, 3, mut random, 2, 1, mut deferred)
+    assert(missing == (2usize, 1, false, false) and random.value == 0)
+    level.columns.put(k, Body.Loading)
+    cf_set(mut level.columns.chunk_flags, mut level.columns.grid_flags, level.columns.cf_origin_x, level.columns.cf_origin_z, k, CF_FULL)
+    let loading = level.tick_chunk_random_step(none, none, pos, k, 3, mut random, 2, 1, mut deferred)
+    assert(loading == missing and random.value == 0)
+    level.columns.put(k, Body.Saved(saved_with(table, AIR_STATE, [])))
+    assert(level.full(pos))
+    let fresh = level.tick_chunk_random_step(none, none, pos, k, 3, mut random, 0, 0, mut deferred)
+    assert(fresh == (4usize, 0, false, false) and random.value == 0)
+    // The first roll could have removed the last ticking block. There
+    // are still two draws to make in that section, even with a zero mask.
+    let resumed = level.tick_chunk_random_step(none, none, pos, k, 3, mut random, 2, 1, mut deferred)
+    assert(resumed == fresh and random.value == -239350404)
+    assert(level.reads_waiting() == before and level.columns.rtick_kind == RTICK_NONE and deferred == none)
+}
+
+@test
+fn a_new_tick_column_does_not_inherit_the_previous_biome_or_light() {
+    let table = BlockStates.new([1], [1], 2)
+    var grass = 1u32
+    while table.flags(grass) & RANDOMLY_TICKING == 0u32 { grass += 1 }
+    let origin = pack_chunk(0, 0)
+    let pos = ChunkPos { x: -71, z: 183 }
+    let k = pos.pack()
+    let x = pos.x * 16 + 3
+    let z = pos.z * 16 + 9
+    for route in 0..3 {
+        let (made, _) = flat_weather_test_level()
+        var level = made
+        level.table = some(table.copy())
+        var chunk = Chunk.new(table, 0, 1, 1)
+        _ = chunk.set_block(table, 3, 5, 9, grass)
+        level.columns.put(k, Body.Saved(SavedChunk { chunk: chunk.into_shared(), sources: none, sky: [], block: [], lighted: true }))
+        for key in [origin, k] {
+            cf_set(mut level.columns.chunk_flags, mut level.columns.grid_flags, level.columns.cf_origin_x, level.columns.cf_origin_z, key, CF_FULL)
+        }
+        if route == 1 { assert(level.made_live(k)) }
+        level.columns.rests.index.insert(k, StructureIndex { references: [(String("minecraft:fortress"), [k])] })
+        level.columns.rests.index_gen += 1
+        level.cache_chunk_for_reads(origin)
+        assert(level.columns.rtick_flat_around and level.columns.rtick_no_refs and level.columns.rtick_single_biome == 0)
+        assert(level.block_biome_loaded(x, 5, z) == 1)
+        if route == 2 {
+            // Promotion is followed by a no-op write, so no change invalidates its new cache.
+            assert(not level.set_block_limited(x, 5, z, grass, 0, 0))
+        } else {
+            assert(level.ticking_chunk_mask(pos) == some((0, 1usize, 1u64)))
+        }
+        assert(level.columns.rtick_key == k and level.columns.rtick_kind == (if route == 0 { RTICK_SAVED } else { RTICK_LIVE }))
+        assert(level.block_biome_loaded(x, 5, z) == 1, "cached the previous column's biome")
+        assert(not level.has_no_structure_refs(x, z), "inherited a shortcut past a structure")
+        assert(not level.columns.rtick_flat_around and not level.columns.rtick_flat_light)
+        assert(level.columns.rtick_cx == pos.x and level.columns.rtick_cz == pos.z)
+    }
+}
+
+@test
+fn saved_bounds_follow_the_column() {
+    let table = BlockStates.new([1], [1], 1)
+    var grass = 1u32
+    while table.flags(grass) & RANDOMLY_TICKING == 0u32 { grass += 1 }
+    let pos = ChunkPos { x: -73, z: 141 }
+    let k = pos.pack()
+    var keys = OpenHashSet<i64>()
+    keys.insert(k)
+    var level = Level.new(0, 0)
+    level.opened = true
+    level.table = some(table.copy())
+    for (bottom, n) in [(-64, 24), (16, 1), (-2032, 254), (-16, 64), (0, 65)] {
+        level.set_bounds(bottom, n * 16, 0)
+        let count = usize.wrap(n)
+        var chunk = Chunk.new(table, bottom, n, 0)
+        _ = chunk.set_block(table, 3, bottom + n * 16 - 1, 9, grass)
+        let mask = if n <= 64 { chunk.ticking_mask() } else { 0u64 }
+        let seed = 3729
+        let expected = if n <= 64 { chunk.advance_random_ticks(0, 0, 3, seed) } else { seed }
+        var saved = SavedChunk { chunk: chunk.into_shared(), sources: none, sky: [], block: [], lighted: true }
+        assert(saved_bounds(saved) == (bottom, count))
+        // Even an incoming body that still carries another chunk's bounds is refreshed.
+        saved.sections_cached = 2u8
+        saved.min_y_cached = 160
+        level.columns.put(k, Body.Saved(saved))
+        assert(level.cache_rtick_chunk(k))
+        assert(level.columns.rtick_kind == RTICK_SAVED and level.columns.rtick_mask == mask)
+        assert(level.columns.rtick_min_y == bottom and level.columns.rtick_sec_count == count)
+        var worker = Level.new(0, 0)
+        level.refresh_weather_loan(mut worker, keys, true)
+        var random = BlockRandom { value: seed }
+        var deferred: DeferredWeatherHit? = none
+        let result = worker.tick_chunk_random_step(none, none, pos, k, 3, mut random, 0, 0, mut deferred)
+        assert(result.3 == (n > 64) and random.value == expected)
+        if n <= 64 {
+            assert(worker.ticking_chunk_mask(pos) == some((bottom, count, mask)))
+        } else {
+            assert(worker.ticking_chunk_mask(pos) == none)
+        }
+        assert(level.made_live(k))
+        if let Body.Saved(held) = level.columns.slots.find(k) {
+            assert(held.sections_cached == 0u8 and saved_bounds(held) == (held.chunk.value.min_y(), 1usize))
+        } else {
+            panic("missing stand-in")
+        }
+        assert(level.cache_rtick_chunk(k))
+        assert(level.columns.rtick_kind == RTICK_LIVE and level.columns.rtick_sec_count == count)
+        let taken = level.columns.take(k) else panic("missing live column")
+        level.columns.put(k, taken)
+        assert(level.cache_rtick_chunk(k))
+        assert(level.columns.rtick_min_y == bottom and level.columns.rtick_sec_count == count)
+        assert(worker.columns.rtick_kind != RTICK_LIVE)
+    }
+}
+
+@test
+fn collision_reads_keep_slots_across_promotion() {
+    let table = BlockStates.new([1], [1], 1)
+    let pos = ChunkPos { x: -27, z: 5 }
+    let k = pos.pack()
+    let x = pos.x * 16 + 15
+    let z = pos.z * 16 + 6
+    var level = Level.new(0, 0)
+    level.set_bounds(0, 64, 0)
+    level.opened = true
+    level.table = some(table.copy())
+    level.columns.put(k, Body.Saved(saved_with(table, 1, [(15, 17, 6)])))
+    cf_set(mut level.columns.chunk_flags, mut level.columns.grid_flags, level.columns.cf_origin_x, level.columns.cf_origin_z, k, CF_FULL)
+    level.cache_chunk_for_reads(k)
+    assert(level.columns.rtick_kind == RTICK_SAVED)
+    // A null hit from a non-loading read cannot satisfy a loading one.
+    assert(level.asked_chunks.get(k, READ_FULL, false, false))
+    assert(level.collision_state(x, 17, z) == some(1u32))
+    assert(level.reads_waiting() == 1usize and level.asked_chunks.pending_at(0) == (k, 33))
+    assert(level.asked_chunks.get(k + 1, READ_FULL, true, false))
+    let held = level.asked_chunks.slots()
+    // Reading the older full slot does not promote it.
+    assert(level.collision_state(x, 16, z) == some(AIR_STATE))
+    assert(level.reads_waiting() == 1usize)
+    for i in 0usize..12usize { assert(level.asked_chunks.slots()[i] == held[i]) }
+
+    // A hit in the whole-world cache cannot satisfy the first read
+    // by this region. Conversely, a second local hit queues no ticket
+    // even after clearing the whole-world cache.
+    level.asked_chunks.taken()
+    level.reconcile_read_owners(0, Shared(Owners.whole(7)), [7u32])
+    assert(level.collision_state(x, 17, z) == some(1u32))
+    assert(level.read_slots()[12] == k)
+    assert(level.reads_waiting() == 1usize and level.asked_chunks.pending_at(0) == (k, 33))
+    for i in 0usize..12usize { assert(level.asked_chunks.slots()[i] == held[i]) }
+    level.asked_chunks.taken()
+    level.asked_chunks.clear()
+    assert(level.collision_state(x, 17, z) == some(1u32))
+    assert(level.reads_waiting() == 0usize)
+    level.use_whole_reads()
+
+    assert(level.made_live(k))
+    level.cache_chunk_for_reads(k)
+    assert(level.columns.rtick_kind == RTICK_LIVE)
+    level.asked_chunks.clear()
+    let clear = level.asked_chunks.slots()
+    level.peeking = true
+    assert(level.collision_state(x, 17, z) == some(1u32))
+    level.peeking = false
+    level.post_center = some(k)
+    assert(level.collision_state(x, 17, z) == some(1u32))
+    level.post_center = none
+    for i in 0usize..12usize { assert(level.asked_chunks.slots()[i] == clear[i]) }
+    assert(level.collision_state(x, 17, z) == some(1u32))
+    assert(level.asked_chunks.slots()[0] == k)
+    let idx = level.columns.rtick_live_idx
+    assert(level.columns.live_chunks[idx].set_block(table, 15, 17, 6, AIR_STATE) == some(1u32))
+    level.columns.refresh_rtick_live_no_hopper(k, idx)
+    assert(level.columns.read_ok and level.columns.read_key == k)
+    assert(level.collision_state(x, 17, z) == some(AIR_STATE))
+}
+
+@test
+fn only_cache_a_full_column_for_reads() {
+    let table = BlockStates.new([1], [1], 1)
+    var grass = 1u32
+    while table.flags(grass) & RANDOMLY_TICKING == 0u32 { grass += 1 }
+    for pos in [ChunkPos { x: -61, z: 17 }, ChunkPos { x: 710, z: -380 }] {
+        let k = pos.pack()
+        var level = Level.new(0, 0)
+        level.set_bounds(0, 64, 0)
+        level.table = some(table.copy())
+        level.columns.put(k, Body.Saved(saved_with(table, grass, [(3, 1, 4)])))
+        let (x, z) = (pos.x * 16, pos.z * 16)
+        let before = level.reads_waiting()
+        assert(not level.full(pos))
+        assert(not level.box_air(x, 0, z, x + 1, 2, z + 1))
+        level.cache_chunk_for_reads(k)
+        assert(level.columns.rtick_kind == RTICK_NONE)
+        level.opened = true
+        level.cache_chunk_for_reads(k)
+        assert(level.columns.rtick_kind == RTICK_NONE)
+        cf_set(mut level.columns.chunk_flags, mut level.columns.grid_flags, level.columns.cf_origin_x, level.columns.cf_origin_z, k, CF_FULL)
+        assert(level.full(pos))
+        level.cache_chunk_for_reads(k)
+        assert(level.columns.rtick_kind == RTICK_SAVED and level.columns.rtick_key == k)
+        // The row with the grass rules out the whole-row test, but the
+        // cached saved section still tells which cells are air.
+        assert(level.box_air(x, 0, z, x + 1, 2, z + 1))
+        assert(not level.box_air(x + 2, 0, z + 3, x + 3, 2, z + 4))
+        // A miss must leave the previous cache in place.
+        level.cache_chunk_for_reads(k + 1)
+        assert(level.columns.rtick_kind == RTICK_SAVED and level.columns.rtick_key == k)
+        assert(level.made_live(k))
+        level.columns.invalidate_rtick()
+        cf_clear(mut level.columns.chunk_flags, mut level.columns.grid_flags, level.columns.cf_origin_x, level.columns.cf_origin_z, k, CF_FULL)
+        assert(not level.full(pos))
+        level.cache_chunk_for_reads(k)
+        assert(level.columns.rtick_kind == RTICK_NONE)
+        // The read cache, like full_k, can still identify the held live chunk.
+        level.columns.read_key = k
+        level.columns.read_idx = level.columns.live_idx.get(k)!
+        level.columns.read_ok = true
+        assert(level.full(pos))
+        assert(level.box_air(x, 0, z, x + 1, 2, z + 1))
+        assert(not level.box_air(x + 2, 0, z + 3, x + 3, 2, z + 4))
+        level.cache_chunk_for_reads(k)
+        assert(level.columns.rtick_kind == RTICK_LIVE and level.columns.rtick_key == k)
+        assert(level.columns.rtick_block(3, 1, 4) == grass)
+        assert(level.box_air(x, 0, z, x + 1, 2, z + 1))
+        assert(not level.box_air(x + 2, 0, z + 3, x + 3, 2, z + 4))
+        level.columns.read_ok = false
+        assert(level.box_air(x, 0, z, x + 1, 2, z + 1))
+        assert(not level.box_air(x + 2, 0, z + 3, x + 3, 2, z + 4))
+        level.columns.read_ok = true
+        _ = level.columns.take(k)
+        level.columns.put(k, Body.Loading)
+        cf_set(mut level.columns.chunk_flags, mut level.columns.grid_flags, level.columns.cf_origin_x, level.columns.cf_origin_z, k, CF_FULL)
+        level.cache_chunk_for_reads(k)
+        assert(level.columns.rtick_kind == RTICK_NONE and level.reads_waiting() == before)
+    }
+}
+
+@test
+fn block_ticking_rows_follow_live_chunks_and_keep_table_order() {
+    var level = Level.new(0, 0)
+    level.dm.update_simulation_distance(16)
+    for site in 0..4 {
+        level.dm.add_player(ChunkPos { x: site * 96 - 144, z: 97 - site * 48 }.pack(), site + 1)
+    }
+    _ = level.dm.run_all_updates()
+    let keys = level.dm.entity_ticking_chunks()
+    assert(keys.len() >= 4096usize)
+    var expected = List<ChunkPos>()
+    for i in 0..keys.len() {
+        if i % 5usize != 0usize {
+            level.ticking.insert(keys[i])
+            expected.push(unpacked(keys[i]))
+        }
+    }
+    let table = BlockStates.new([1], [1], 1)
+    let a = expected[0].pack()
+    let b = expected[expected.len() - 1].pack()
+    level.columns.put_live(a, Chunk.new(table, -64, 4, 0))
+    level.columns.put_live(b, Chunk.new(table, -64, 1, 0))
+    let held = level.block_ticking_chunks_shared()
+    assert(held.value == expected and level.block_ticking_rows.len() == expected.len())
+    for i in 0..expected.len() {
+        let k = expected[i].pack()
+        let want = level.columns.live_idx.get(k)
+        assert(level.tick_live_row(k, i + 1usize) == want)
+    }
+    // Removing the first row moves the last into it. A subsequent reload also
+    // leaves a valid row number for the wrong key in the retained list.
+    _ = level.columns.remove_live(a)
+    assert(level.tick_live_row(a, 1) == none)
+    var grass = 1u32
+    while table.flags(grass) & RANDOMLY_TICKING == 0u32 { grass += 1 }
+    var replacement = Chunk.new(table, -64, 2, 0)
+    _ = replacement.set_block(table, 1, -37, 2, grass)
+    let next = replacement.advance_random_ticks(0, 0, 3, 21)
+    level.columns.put_live(a, replacement)
+    assert(level.tick_live_row(b, expected.len()) == some(0usize))
+    let before = level.reads_waiting()
+    var random = BlockRandom { value: 21 }
+    var deferred: DeferredWeatherHit? = none
+    let got = level.tick_chunk_random_step(none, none, unpacked(a), a, 3, mut random, 0, 0, mut deferred, true, 1)
+    assert(got == (2usize, 0, false, false) and random.value == next and deferred == none)
+    assert(level.reads_waiting() == before and level.tick_live_row(a, 1) == some(1usize))
+    level.ticking.clear()
+    level.ticking.insert(b)
+    level.block_ticking_dirty = true
+    assert(level.block_ticking_chunks() == [unpacked(b)] and held.value == expected)
+    assert(level.tick_live_row(b, expected.len()) == some(0usize))
+    assert(level.tick_live_row(a, 0) == some(1usize))
 }
 
 @test
@@ -4126,6 +4492,9 @@ pub struct Level {
     // Cached `block_ticking_chunks` list, in exact `DistanceManager.entity_ticking_chunks` order,
     // rebuilt only when `dm.entity_ticking_gen()` or `ticking` membership changes (CAL-898).
     block_ticking_cache: Shared<List<ChunkPos>> = Shared(List<ChunkPos>())
+    // A live row by position in the last list. A hint only: earlier ticks can unload
+    // a chunk, move another into its row or turn a saved chunk into a live one.
+    block_ticking_rows: List<u32> = List<u32>()
     block_ticking_dm_gen: u64 = 0
     block_ticking_dirty: bool = true
     block_ticking_gen: u64 = 1
@@ -11856,6 +12225,21 @@ impl Level {
         return out
     }
 
+    // The whole pass numbers chunks from one. A resumed step or a different list may
+    // find a stale hint. Check the key even after re-entering the same chunk.
+    fn tick_live_row(mut self, k: i64, number: usize) -> usize? {
+        if number == 0usize or number > self.block_ticking_rows.len() {
+            return self.columns.live_idx.get(k)
+        }
+        let row = usize(self.block_ticking_rows[number - 1usize])
+        if row < self.columns.live_keys.len() and self.columns.live_keys[row] == k {
+            return some(row)
+        }
+        let found = self.columns.live_idx.get(k) else return none
+        self.block_ticking_rows[number - 1usize] = u32.wrap(found)
+        return some(found)
+    }
+
     // Rebuilds `block_ticking_cache` in `DistanceManager.entity_ticking_chunks` order only when
     // simulation levels or `ticking` membership changed (CAL-898).
     fn refresh_block_ticking(mut self) {
@@ -11865,12 +12249,42 @@ impl Level {
         }
         var out = List<ChunkPos>()
         let n = self.dm.entity_ticking_chunk_count()
-        for i in 0..n {
-            let k = self.dm.entity_ticking_at(i)
-            if self.ticking.contains(k) {
-                out.push(unpacked(k))
+        var rows = List<u32>()
+        if n >= 4096usize and unsafe { workers() } > 1usize {
+            // A worker only reads the two maps. Omit MAX and keep the rest in table
+            // order, including chunks with no live row, which get MAX - 1.
+            rows = [u32.MAX; n]
+            parallel for i in 0usize..n {
+                let k = self.dm.entity_ticking_at(i)
+                if self.ticking.contains(k) {
+                    let limit = usize(u32.MAX - 1u32)
+                    let row = self.columns.live_idx.get(k) ?? limit
+                    rows[i] = u32.wrap(row.min(limit))
+                }
+            }
+            out.reserve(n.min(self.ticking.len()))
+            for i in 0..n {
+                let row = rows[i]
+                if row != u32.MAX {
+                    rows[out.len()] = row
+                    out.push(unpacked(self.dm.entity_ticking_at(i)))
+                }
+            }
+            rows.truncate(out.len())
+            if self.columns.live_chunks.is_empty() or out.len() < 256usize or out.len() < n / 4usize { rows = List<u32>() }
+        } else {
+            for i in 0..n {
+                let k = self.dm.entity_ticking_at(i)
+                if self.ticking.contains(k) {
+                    out.push(unpacked(k))
+                }
+            }
+            // The first pass fills these as it goes, without a separate lookup.
+            if out.len() >= 256usize and out.len() >= n / 4usize and not self.columns.live_chunks.is_empty() {
+                rows = [u32.MAX; out.len()]
             }
         }
+        self.block_ticking_rows = rows
         self.block_ticking_cache = Shared(out)
         self.block_ticking_dm_gen = dm_gen
         self.block_ticking_dirty = false
@@ -11973,6 +12387,18 @@ impl Level {
         return self.dm.in_entity_ticking_range(pos.pack())
     }
 
+    // A mask lookup or a write sometimes installs just the block data. None of
+    // the previous column's biome, lighting or neighbor shortcuts apply then.
+    fn move_tick_cache(mut self, k: i64) {
+        self.columns.rtick_key = k
+        self.columns.rtick_cx = i32.wrap(k)
+        self.columns.rtick_cz = i32.wrap(k >> 32)
+        self.columns.rtick_single_biome = -1
+        self.columns.rtick_flat_around = false
+        self.columns.rtick_flat_light = false
+        self.columns.rtick_no_refs = self.columns.rests.index.is_empty() or (self.struct_override_gen == self.columns.rests.index_gen and not self.struct_override_any) or not self.columns.rests.index.contains(k)
+    }
+
     /// The bottom `y` of the section at `index`, from the bottom, of the chunk at `pos`, and
     /// whether it has a block or fluid that ticks at random as it is now, `isRandomlyTicking`;
     /// none past its top, or where the chunk isn't full (D318). `ServerLevel.tickChunk` asks each
@@ -12002,7 +12428,7 @@ impl Level {
                 let min_y = self.columns.live_chunks[idx].min_y()
                 let mask = self.columns.live_chunks[idx].ticking_mask()
                 if mask != 0u64 {
-                    self.columns.rtick_key = k
+                    self.move_tick_cache(k)
                     self.columns.rtick_kind = RTICK_LIVE
                     self.columns.rtick_live_idx = idx
                     self.columns.rtick_saved = none
@@ -12023,9 +12449,10 @@ impl Level {
         if let slot_body = self.columns.slots.find(k) {
             match slot_body {
                 Body.Saved(s) => {
-                    n = s.chunk.value.section_count()
+                    let bounds = saved_bounds(s)
+                    n = bounds.1
                     if n <= 64usize {
-                        min_y = s.chunk.value.min_y()
+                        min_y = bounds.0
                         mask = s.chunk.value.ticking_mask()
                         if mask == 0u64 {
                             return some((min_y, n, 0u64))
@@ -12058,7 +12485,7 @@ impl Level {
         if found_kind == RTICK_NONE {
             return none
         }
-        self.columns.rtick_key = k
+        self.move_tick_cache(k)
         self.columns.rtick_kind = found_kind
         self.columns.rtick_saved = found_saved
         self.columns.rtick_saved_bits = found_bits
@@ -12681,20 +13108,22 @@ impl Level {
         if self.terrain != none {
             return
         }
-        if self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k {
-            return
-        }
-        if self.full_k(k) {
-            _ = self.cache_rtick_chunk(k)
-        }
+        _ = self.cache_rtick_chunk(k, true)
     }
 
-    // Populates the 1-entry center-chunk cache for the full chunk at `k`.
-    fn cache_rtick_chunk(mut self, k: i64) -> bool {
+    // Populates the 1-entry center-chunk cache. A caller that doesn't
+    // already have a full chunk checks it against the same flags.
+    fn cache_rtick_chunk(mut self, k: i64, check_full: bool = false) -> bool {
         if self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k {
             return true
         }
+        if check_full and not self.opened and not self.full_k(k) {
+            return false
+        }
         let cf = self.columns.cf_get(k)
+        if check_full and self.opened and (cf & CF_FULL) == 0u8 and not (self.columns.read_ok and self.columns.read_key == k) {
+            return false
+        }
         if (cf & CF_LIVE) != 0u8 {
             if let idx = self.columns.live_idx_get(k) {
                 let min_y = self.columns.live_chunks[idx].min_y()
@@ -12741,8 +13170,9 @@ impl Level {
                         sbiome = self.columns.flat_single_biome
                         found_kind = RTICK_FLAT
                     } else {
-                        min_y = s.chunk.value.min_y()
-                        n = s.chunk.value.section_count()
+                        let bounds = saved_bounds(s)
+                        min_y = bounds.0
+                        n = bounds.1
                         if n <= 64usize {
                             mask = s.ticking_mask_cached
                         }
@@ -13254,16 +13684,16 @@ impl Level {
     /// - `needs_flush == true`: an active tick produced drops, events, or a portal spawn that
     ///   the caller must flush before resuming at `(next_sec, next_roll)`.
     /// - `needs_flush == false`: chunk random ticks are finished.
-    pub fn tick_chunk_random_step(mut self, ticks: RandomTicks?, env: Shared<Env>?, pos: ChunkPos, k: i64, speed: i32, block_random: mut BlockRandom, start_sec: usize, start_roll: i32, deferred: mut DeferredWeatherHit?, known_full: bool = false) -> (usize, i32, bool, bool) {
+    pub fn tick_chunk_random_step(mut self, ticks: RandomTicks?, env: Shared<Env>?, pos: ChunkPos, k: i64, speed: i32, block_random: mut BlockRandom, start_sec: usize, start_roll: i32, deferred: mut DeferredWeatherHit?, known_full: bool = false, number: usize = 0) -> (usize, i32, bool, bool) {
         var rt_framed = false
-        let out = self.tick_chunk_random_step_in(ticks, env, pos, k, speed, mut block_random, start_sec, start_roll, mut deferred, known_full, mut rt_framed)
+        let out = self.tick_chunk_random_step_in(ticks, env, pos, k, speed, mut block_random, start_sec, start_roll, mut deferred, known_full, mut rt_framed, number)
         if rt_framed {
             pop_context()
         }
         return out
     }
 
-    fn tick_chunk_random_step_in(mut self, ticks: RandomTicks?, env: Shared<Env>?, pos: ChunkPos, k: i64, speed: i32, block_random: mut BlockRandom, start_sec: usize, start_roll: i32, deferred: mut DeferredWeatherHit?, known_full: bool, rt_framed: mut bool) -> (usize, i32, bool, bool) {
+    fn tick_chunk_random_step_in(mut self, ticks: RandomTicks?, env: Shared<Env>?, pos: ChunkPos, k: i64, speed: i32, block_random: mut BlockRandom, start_sec: usize, start_roll: i32, deferred: mut DeferredWeatherHit?, known_full: bool, rt_framed: mut bool, number: usize) -> (usize, i32, bool, bool) {
         let min_x = pos.x * 16
         let min_z = pos.z * 16
         var cur_sec = start_sec
@@ -13365,7 +13795,7 @@ impl Level {
                 }
             }
             if not found and not self.columns.live_chunks.is_empty() {
-                if let idx = self.columns.live_idx.get(k) {
+                if let idx = self.tick_live_row(k, number) {
                     sec_count = self.columns.live_chunks[idx].section_count()
                     if sec_count > 64usize {
                         return (0usize, 0, false, true)
@@ -13449,11 +13879,16 @@ impl Level {
                                 hit_flat_slot = true
                                 hit_mask = s.ticking_mask_cached
                             } else {
-                                sec_count = s.chunk.value.section_count()
+                                let bounds = saved_bounds(s)
+                                sec_count = bounds.1
                                 if sec_count > 64usize {
                                     return (0usize, 0, false, true)
                                 }
-                                min_y = s.chunk.value.min_y()
+                                let initial = cur_sec == 0usize and cur_roll == 0 and s.sections_cached != 0u8 and not s.flat_template
+                                if initial and s.ticking_mask_cached == 0u64 {
+                                    return (sec_count, 0, false, false)
+                                }
+                                min_y = bounds.0
                                 found = true
                                 hit_kind = RTICK_SAVED
                                 if let shared = env {
@@ -16732,6 +17167,7 @@ impl Level {
             return
         }
         self.release_spawn_terrain()
+        self.block_ticking_rows = List<u32>()
         self.columns.slots = OpenHashMap<i64, Body>()
         self.columns.bits_held = OpenHashSet<i64>()
         if self.columns.live_chunks.is_empty() {
@@ -20546,6 +20982,18 @@ impl Level {
         }
     }
 
+    // A settled wire can still lose its support. With no hooks, the
+    // usual neighbour step does nothing after checking a sturdy floor
+    // and finding the wire's power unchanged. Read the floor from the
+    // same held column. Let moving shapes take their normal turn.
+    fn settled_wire(self, f: Facts, column: usize, x: i32, y: i32, z: i32) -> bool {
+        if not self.wire_stable_hit(x, y, z) or self.neighbour_hooks or self.has_power_rule() or self.debug_views.neighbors { return false }
+        if y <= self.min_section * 16 or not in_valid_across(x, z) or f.neighbour_kind(f.ids.redstone_wire) != NEIGH_WIRE { return false }
+        let below = self.columns.live_chunks[column].block(x & 15, y - 1, z & 15)
+        if below >= STATE_COUNT or f.lidded(below) or f.block(below) == f.ids.moving_piston or f.has_offset_collision(below) { return false }
+        return f.sturdy(below, UP, FULL_FACE)
+    }
+
     // `runNext` of the update `u`, at `top` of the stack: whether it has more to run.
     fn run_next<F: FnMut(Level)>(mut self, top: usize, u: Update, some_env: Shared<Env>?, notify: F) -> bool {
         match u {
@@ -20623,21 +21071,26 @@ impl Level {
                                 self.state_or_report(f, nx, ny, nz)
                             }
                             if let s = s_opt {
-                                if self.rule_claims.on or not f.is_plain_neighbour(f.block(s)) {
-                                    self.update_stack[top] = Update.Multi { x: x, y: y, z: z, source: source, origin: origin, skip: skip, next: after, o: o }
-                                    if not same_chunk {
-                                        self.prime_read_cache(nx, nz)
+                                if not self.rule_claims.on {
+                                    let block = f.block(s)
+                                    if f.is_plain_neighbour(block) or (block == f.ids.redstone_wire and same_chunk and s < STATE_COUNT and self.settled_wire(f, li, nx, ny, nz)) {
+                                        cur = after
+                                        continue
                                     }
-                                    if not self.neighbour_hooks and s < STATE_COUNT {
-                                        match on_neighbour_changed(shared.value, mut self, s, nx, ny, nz, source, BlockPos { x: x, y: y, z: z }, false, none, notify) {
-                                            ok => {},
-                                            err(t) => self.report(t.message),
-                                        }
-                                    } else {
-                                        self.neighbour_update_with(shared.value, s, nx, ny, nz, source, if let pos = origin { BlockPos.unpack(pos) } else { BlockPos { x: x, y: y, z: z } }, false, none, notify)
-                                    }
-                                    return after < 6
                                 }
+                                self.update_stack[top] = Update.Multi { x: x, y: y, z: z, source: source, origin: origin, skip: skip, next: after, o: o }
+                                if not same_chunk {
+                                    self.prime_read_cache(nx, nz)
+                                }
+                                if not self.neighbour_hooks and s < STATE_COUNT {
+                                    match on_neighbour_changed(shared.value, mut self, s, nx, ny, nz, source, BlockPos { x: x, y: y, z: z }, false, none, notify) {
+                                        ok => {},
+                                        err(t) => self.report(t.message),
+                                    }
+                                } else {
+                                    self.neighbour_update_with(shared.value, s, nx, ny, nz, source, if let pos = origin { BlockPos.unpack(pos) } else { BlockPos { x: x, y: y, z: z } }, false, none, notify)
+                                }
+                                return after < 6
                             }
                             cur = after
                         }
@@ -38926,7 +39379,10 @@ impl BlockLevel for Level {
         let li = if rtick_live { self.columns.rtick_live_idx } else { self.columns.read_idx }
         var most = 0
         var wire_most = 0
-        var above_checked = false
+        // A conducting floor asks for direct power on all six faces.
+        // Keep its four sides for the wires down a step, in direction order.
+        var floor = [0u32; 4]
+        var have_floor = false
         var above_conducts = false
         for d in 0..6 {
             let nx = lx + step_x(d)
@@ -38943,6 +39399,7 @@ impl BlockLevel for Level {
                 return none
             }
             let cond = f.redstone_conductor(ns)
+            if d == 1 { above_conducts = cond }
             if cond {
                 if f.lidded(ns) {
                     return none
@@ -38955,6 +39412,7 @@ impl BlockLevel for Level {
                             return none
                         }
                         let s2 = self.columns.live_chunks[li].block(n2x, ny + step_y(d2), n2z)
+                        if d == 0 and d2 >= 2 { floor[usize.wrap(d2 - 2)] = s2 }
                         let st = f.strong_signal(s2, d2)
                         if st == 0 or st == SIGNAL_FROM_WORLD {
                             continue
@@ -38970,6 +39428,7 @@ impl BlockLevel for Level {
                             return none
                         }
                     }
+                    if d == 0 { have_floor = true }
                 }
             }
             if given >= 15 {
@@ -38984,16 +39443,6 @@ impl BlockLevel for Level {
                     wire_most = wp
                 }
                 if cond {
-                    if not above_checked {
-                        above_checked = true
-                        let above = self.columns.live_chunks[li].block(lx, y + 1, lz)
-                        if f.redstone_conductor(above) {
-                            if f.lidded(above) {
-                                return none
-                            }
-                            above_conducts = true
-                        }
-                    }
                     if not above_conducts {
                         let up_p = f.wire_power(self.columns.live_chunks[li].block(nx, y + 1, nz))
                         if up_p > wire_most {
@@ -39001,7 +39450,8 @@ impl BlockLevel for Level {
                         }
                     }
                 } else {
-                    let dn_p = f.wire_power(self.columns.live_chunks[li].block(nx, y - 1, nz))
+                    let below = if have_floor { floor[usize.wrap(d - 2)] } else { self.columns.live_chunks[li].block(nx, y - 1, nz) }
+                    let dn_p = f.wire_power(below)
                     if dn_p > wire_most {
                         wire_most = dn_p
                     }
@@ -40080,7 +40530,7 @@ impl Level {
                 let min_y = self.columns.live_chunks[li].min_y()
                 let n = self.columns.live_chunks[li].section_count()
                 let mask = if n <= 64usize { self.columns.live_chunks[li].ticking_mask() } else { 0u64 }
-                self.columns.rtick_key = k
+                self.move_tick_cache(k)
                 self.columns.rtick_kind = RTICK_LIVE
                 self.columns.rtick_live_idx = li
                 self.columns.rtick_saved = none
@@ -40367,14 +40817,14 @@ impl BlockAccess for Level {
         if not in_valid_across(x, z) {
             return facts.ids.void_air_state
         }
-        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        let k = pack_chunk(x >> 4, z >> 4)
         if self.columns.rtick_kind == RTICK_LIVE {
             if self.columns.rtick_key == k and self.post_center == none and self.region == none and not self.peeking and self.read_cache_hit(k, READ_FULL, true) {
-                return self.columns.live_chunks[self.columns.rtick_live_idx].block(x & 15, y, z & 15)
+                return self.columns.live_chunks[self.columns.rtick_live_idx].world_block(x, y, z)
             }
         }
         if self.columns.read_ok and self.columns.read_key == k and self.post_center == none and self.region == none and not self.peeking and self.terrain == none and self.read_cache_hit(k, READ_FULL, true) {
-            return self.columns.live_chunks[self.columns.read_idx].block(x & 15, y, z & 15)
+            return self.columns.live_chunks[self.columns.read_idx].world_block(x, y, z)
         }
         let s = self.collision_state(x, y, z) else fail Thrown { exception: "Unimplemented", message: "Reading a block where its chunk isn't full" }
         return s
@@ -41066,28 +41516,24 @@ impl CollisionBlocks for Level {
         let cx = x >> 4
         let cz = z >> 4
         let k = pack_chunk(cx, cz)
-        if self.post_center == none and self.terrain == none and self.region == none and self.columns.read_ok and self.columns.read_key == k {
-            if y >= self.min_section * 16 and y < (self.min_section + self.sections) * 16 {
-                if not self.peeking and self.sections != 0 and not self.read_cache_hit(k, READ_FULL, true) {
-                    if in_valid_across(x, z) {
-                        self.read_cache_miss(k, READ_FULL, true, true)
+        if self.post_center == none and self.terrain == none and self.region == none {
+            // Prefer the held live column even when the random tick also has this key.
+            let held = self.columns.read_ok and self.columns.read_key == k
+            if held or (self.columns.rtick_key == k and (self.columns.rtick_kind == RTICK_LIVE or self.columns.rtick_kind == RTICK_SAVED)) {
+                if y >= self.min_section * 16 and y < (self.min_section + self.sections) * 16 {
+                    if not self.peeking and self.sections != 0 {
+                        let hit = if self.region_reads == none { self.asked_chunks.hit(k, READ_FULL, true) } else { self.read_cache_hit(k, READ_FULL, true) }
+                        if not hit and in_valid_across(x, z) {
+                            self.read_cache_miss(k, READ_FULL, true, true)
+                        }
                     }
-                }
-                return some(self.columns.live_chunks[self.columns.read_idx].block(x & 15, y, z & 15))
-            }
-        }
-        if self.post_center == none and self.terrain == none and self.region == none and self.columns.rtick_key == k and (self.columns.rtick_kind == RTICK_LIVE or self.columns.rtick_kind == RTICK_SAVED) {
-            if y >= self.min_section * 16 and y < (self.min_section + self.sections) * 16 {
-                if not self.peeking and self.sections != 0 and not self.read_cache_hit(k, READ_FULL, true) {
-                    if in_valid_across(x, z) {
-                        self.read_cache_miss(k, READ_FULL, true, true)
+                    if held or self.columns.rtick_kind == RTICK_LIVE {
+                        let idx = if held { self.columns.read_idx } else { self.columns.rtick_live_idx }
+                        return some(self.columns.live_chunks[idx].world_block(x, y, z))
                     }
-                }
-                if self.columns.rtick_kind == RTICK_LIVE {
-                    return some(self.columns.live_chunks[self.columns.rtick_live_idx].block(x & 15, y, z & 15))
-                }
-                if let sc = self.columns.rtick_saved {
-                    return some(sc.value.block(x & 15, y, z & 15))
+                    if let sc = self.columns.rtick_saved {
+                        return some(sc.value.world_block(x, y, z))
+                    }
                 }
             }
         }
@@ -41150,6 +41596,18 @@ impl CollisionBlocks for Level {
         if self.terrain == none and self.in_height(y) {
             if (self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k) or (self.columns.read_ok and self.columns.read_key == k) {
                 return true
+            }
+            // A full holder can still be loading. Only return early
+            // when its blocks are available to state_here_k.
+            if self.opened and self.region == none and self.post_center == none {
+                let cf = self.columns.cf_get(k)
+                if (cf & CF_FULL) != 0u8 {
+                    if (cf & CF_LIVE) != 0u8 and self.columns.live_idx_get(k) != none { return true }
+                    if (cf & CF_FLAT) != 0u8 and self.columns.flat_uniform_blocks { return true }
+                    if let slot = self.columns.slots.find(k) {
+                        if let Body.Saved(_) = slot { return true }
+                    }
+                }
             }
         }
         return self.state_here_k(cx, cz, k, x, y, z) != none
