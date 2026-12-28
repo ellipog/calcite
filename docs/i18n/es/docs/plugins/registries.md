@@ -107,6 +107,8 @@ Estas llamadas solo funcionan en la instancia global mientras se carga el plugin
 
 Las claves que una entrada no tiene toman su valor predeterminado, y las que el host no conoce se conservan. Los bloques y los tipos de entidad también aceptan `callbacks`, los métodos que su plugin maneja por ellos, más abajo. Todos los demás registros, como los biomas, los encantamientos y los tipos de daño, guardan la definición tal como se da, que es el contenido de la entrada en el paquete de datos; el host no la comprueba.
 
+Un bloque cuya definición tiene `container` solo es accesible para la instancia live de otro plugin cuando la definición tiene también `container_shared: 1b`; sin ella esas llamadas dan `not_found` y la instancia del bloque no se consulta, mientras las tolvas, los soltadores y los fabricadores siguen llegando a él.
+
 ### Bloques que giran {#blocks-that-turn}
 
 Una estructura que se coloca girada o reflejada, con `/place`, un bloque estructural, un bloque rompecabezas o la generación del mundo, y `blocks_transform` giran y reflejan los estados de los bloques de vanilla. El bloque de un plugin se queda como está, salvo que su definición diga en cuál de sus estados se convierte cada uno:

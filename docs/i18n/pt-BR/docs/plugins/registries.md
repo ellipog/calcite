@@ -107,6 +107,8 @@ Estas chamadas só funcionam na instância global enquanto o plugin carrega. `re
 
 As chaves que uma entrada não tem ficam com o padrão, e as chaves que o host não conhece são mantidas. Blocos e tipos de entidade também aceitam `callbacks`, os métodos que o plugin trata por eles, abaixo. Todos os outros registros, como biomas, encantamentos e tipos de dano, mantêm a definição como foi dada, que é o conteúdo de data pack da entrada; o host não a verifica.
 
+Um bloco cuja definição tem `container` também só é alcançável pela instância live de outro plugin quando a definição tem `container_shared: 1b`; sem isso, essas chamadas dão `not_found` e a instância do bloco não é consultada, enquanto funis, liberadores e fabricadores continuam alcançando-o.
+
 ### Blocos que giram {#blocks-that-turn}
 
 Uma estrutura colocada girada ou espelhada, por `/place`, um bloco de estrutura, um bloco de encaixe ou a geração do mundo, e `blocks_transform` giram e espelham os estados dos blocos do vanilla. O bloco de um plugin fica como está, a menos que a definição dele diga em qual dos seus estados cada um se transforma:

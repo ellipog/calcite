@@ -107,6 +107,8 @@ Disse kallene fungerer bare i den globale instansen mens pluginen lastes inn. `r
 
 Utelatte nøkler får standardverdier, og ukjente nøkler beholdes. Blokker og entitetstyper godtar også `callbacks` med metodene pluginen håndterer for dem, som beskrevet nedenfor. Alle andre registre, blant annet biomer, enchantments og skadetyper, beholder definisjonen uendret som oppføringens innhold i en datapack. Hosten kontrollerer den ikke.
 
+En blokk hvis definisjon har `container`, er også bare tilgjengelig for en annen plugins live-instans når definisjonen har `container_shared: 1b`; uten den gir kallene `not_found` og blokkens instans blir ikke spurt, mens hoppere, droppere og craftere fortsatt når den.
+
 ### Blokker som snur seg {#blocks-that-turn}
 
 En struktur som plasseres snudd eller speilet av `/place`, en strukturblokk, en jigsaw eller verdensgenereringen, og `blocks_transform`, snur og speiler tilstandene til vanilla-blokker. Blokken til en plugin blir som den er, med mindre definisjonen sier hvilken av tilstandene hver tilstand blir til:

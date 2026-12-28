@@ -52,6 +52,7 @@ import plugin.services.{Delivery, Finder, Firing, Follows, MAX_BEHIND, MAX_BEHIN
 import plugin.callbacks.{answer_ok}
 import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_CALLBACK, SLOT_COMMAND, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
 import plugin.text.{component_bytes}
+import plugin.thread_clock.{call_begins_ns, call_time_since}
 import plugin.storage.{DiskFiles, Owner, SessionRecord, Store}
 import plugin.storage_instance.{StorageFactory, StorageRunner}
 import server.saving.{Save, Saving}
@@ -88,7 +89,7 @@ import world.mob.{species_named}
 import world.paths.{PathTable}
 import world.states.{StateCodec}
 import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, FrameAbout, FrameCall, Guard, LIVE_ROOT, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop, HELD_UP_NS, HOLD_START_NS, HOLD_TICK_MS}
-import plugin.data_folder.{TICK_WAIT_NS}
+import plugin.data_folder.{TICK_WAIT_NS, hold_deadlines_times}
 import plugin.db_copy.{CopyAsk, CopyEnd}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate, unfollowed_at}
 import protocol.wire.{DecodeError, Reader, Writer}
@@ -195,6 +196,9 @@ pub struct Settings {
     /// `tick_wait_ns` of the same.
     pub hold_start_ns: u64 = HOLD_START_NS
     pub tick_wait_ns: u64 = TICK_WAIT_NS
+    /// Seconds without a tick before the server watchdog ends it, 0 for none: `crash-hang-seconds`
+    /// or `max-tick-time`, as `plugin.isolation.hang_limit` gives it.
+    pub hang_seconds: i32 = 0
     /// `plugin-fault-limit` and `plugin-fault-window-seconds`.
     pub fault_limit: i32 = 5
     pub fault_window_seconds: i32 = 60
@@ -2322,6 +2326,12 @@ extern "C" fn cx_fuel_left() -> i64
 // from there (calx_rt.h).
 extern "C" fn cx_fuel_set(fuel: i64)
 
+// The calling thread's CPU time, as `plugin.thread_clock` reads it.
+extern "C" fn cx_clock_thread_cpu_ns() -> u64
+extern "C" fn cx_clock_ns() -> u64
+extern "C" fn calcite_deadline_pause()
+extern "C" fn calcite_deadline_resume()
+
 // A synchronous loan of the plugin slots, not of the host. Dispatch never resizes the list.
 struct PluginSlots {
     base: u64
@@ -4327,6 +4337,9 @@ pub struct PluginHost {
     /// time, which a test sets in the past to stop each before it starts (CAL-2551); 0 for their
     /// plugin's. A replay's stop by their fuel alone either way.
     pub ahead_until_for_test: u64 = 0
+    /// Tests only: how much each accounted `step_out` adds to the admission accumulator, not the
+    /// time it credits or deadlines it moves.
+    pub stepped_for_test_ns: u64 = 0
     runtimes: List<dyn Runtime> = List<dyn Runtime>()
     notices: List<Notice> = List<Notice>()
     deferred: List<Work> = List<Work>()
@@ -4361,6 +4374,13 @@ pub struct PluginHost {
     // middle of, and the plugins it's in the middle of meanwhile.
     living_aside: (usize?, u64, bool) = (none, 0, false)
     living_around: List<usize> = []
+    // When an accounted `step_out` stepped out, on its clock, the thread's CPU clock and the raw
+    // monotonic clock, how much the shared folder clock had then, and how long the live call
+    // alongside its middle has run while stepped out.
+    living_away_at: (u64, u64, u64) = (0, 0, 0)
+    living_folder_before: u64 = 0
+    living_stepped_ns: u64 = 0
+    living_accounted: bool = false
     /// What panicked as plugins were asked in the middle of a live call, which goes on as if they
     /// hadn't been, for the server to report (CAL-2676).
     pub asked_panics: List<Panic> = []
@@ -6758,6 +6778,10 @@ impl PluginHost {
         if self.calling or i >= self.plugins.len() or not self.calls_run(i) {
             return Outcome { status: none, fault: none, micros: 0 }
         }
+        if self.ask_panics_for_test and self.stepped_out() {
+            self.ask_panics_for_test = false
+            panic("a test has this fail")
+        }
         // A plugin granted `whole_world` has these calls in the server scope, whichever region or
         // phase they're made in (CAL-2839). A region's call keeps what the region gives it, such as
         // the player it's for.
@@ -6839,9 +6863,17 @@ impl PluginHost {
         // that may hold a tick up (CAL-2676).
         let holds = self.plugins[i].guard.budgets.holds and budget != Budget.Load and budget != Budget.Worldgen and budget != Budget.Live
         let since = if holds { some(self.held_stamp()) } else { none }
+        var live_clock: [u64; 5] = [0; 5]
+        let previous_clock = self.bindings.service_clock
+        if scope == SCOPE_LIVE {
+            self.bindings.service_clock = unsafe { u64(live_clock.as_mut_ptr().addr()) }
+        }
         self.calling = true
         // One made while `step_out` is out of another: that one goes on with its own once this ends.
         let apart = scope == SCOPE_LIVE and self.stepped_out()
+        if scope == SCOPE_LIVE and not apart {
+            self.living_stepped_ns = 0
+        }
         if apart {
             self.living_around = self.living_all()
             self.living_frame = 0
@@ -6849,6 +6881,7 @@ impl PluginHost {
         }
         if scope == SCOPE_LIVE { self.living = some(i) }
         var out = self.invoke_call(i, handler, if slot == SLOT_BY_KIND { slot_of(kind, subject) } else { slot }, scope, budget, kind, subject, input)
+        if scope == SCOPE_LIVE { self.bindings.service_clock = previous_clock }
         self.calling = false
         if scope == SCOPE_LIVE { self.living = none }
         if apart { self.living_back() }
@@ -7024,7 +7057,10 @@ impl PluginHost {
     /// too; none where it keeps none, or its calls don't run, or not in this tick (CAL-2676).
     pub fn live_epoch(self, i: u32) -> u64? {
         let p = usize(i)
-        if not self.keeps_one(i) or not self.plugins[p].guard.takes_live() { return none }
+        if p >= self.plugins.len() or self.plugins[p].granted & (1u64 << CAP_LIVE) == 0 or not self.plugins[p].enabled { return none }
+        if let pool = self.plugins[p].pool { if pool.account.disabled() { return none } }
+        // A call stepped out of doesn't reach the plugin, but its memory is still the one it holds.
+        if not self.plugins[p].guard.takes_live() { return none }
         return some((self.plugins[p].reload_epoch << 32) | u64(self.plugins[p].guard.live_number()))
     }
 
@@ -7194,14 +7230,40 @@ impl PluginHost {
     /// Steps out of the live instance's call under way, so other plugins' handlers can be called as if
     /// it weren't, all but those of the plugins it's in the middle of, till `step_back`; false where
     /// there's none to step out of. What runs till then has its own fuel, and must be contained, so
-    /// that `step_back` comes whatever becomes of it (CAL-2676).
-    pub fn step_out(mut self) -> bool {
+    /// that `step_back` comes whatever becomes of it (CAL-2676). `accounted` is for another plugin's
+    /// container, whose owner `owner` is: its time is kept off the caller and its choices taped.
+    pub fn step_out(mut self, accounted: bool = false, owner: u32? = none) -> bool {
         if not self.calling or not self.aside.is_empty() { return false }
         let i = self.living else return false
         self.swap_living(i)
+        if accounted {
+            let other = usize(owner ?? panic("a container without its owner"))
+            // A loop of container calls, or several slow owners, still fits under the live budget
+            // and, where the watchdog is on, its limit less a second.
+            var allow = self.living_stepped_ns < u64.wrap(self.plugins[i].guard.budgets.live_ms) * 1000000
+            if allow and self.settings.hang_seconds > 0 {
+                let room = u64.wrap(self.settings.hang_seconds) * 1000000000 - 1000000000
+                // All that was kept off the caller so far: other plugins' time, and its waits for
+                // files and chunks.
+                let kept_off = self.living_stepped_ns.max(clock_ns(self.bindings.service_clock))
+                let caller_wall = self.plugins[i].guard.live_wall_ns(self.plugins[i].guard.starts_live)
+                let owner_wall = self.plugins[other].guard.live_wall_ns(false)
+                allow = kept_off.saturating_add(caller_wall).saturating_add(owner_wall) <= room
+            }
+            if not gate(self.bindings.clocks, allow) {
+                self.swap_living(i)
+                return false
+            }
+        }
         let fuel = unsafe { cx_fuel_left() }
         self.aside.push((self.bindings.put_aside(), self.client, fuel))
         self.living_aside = (self.living, self.living_frame, self.living_lent)
+        self.living_accounted = accounted
+        if accounted {
+            self.living_away_at = (call_begins_ns(), unsafe { cx_clock_thread_cpu_ns() }, unsafe { cx_clock_ns() })
+            self.living_folder_before = clock_ns(self.bindings.folder_clock)
+            unsafe { calcite_deadline_pause() }
+        }
         if fuel >= 0 { unsafe { cx_fuel_set(-1) } }
         self.client = 0
         self.calling = false
@@ -7226,9 +7288,35 @@ impl PluginHost {
     /// taken off its fuel.
     pub fn step_back(mut self) {
         let (held, client, fuel) = self.aside.pop() else return
+        let accounted = self.living_accounted
+        self.living_accounted = false
+        var wall_ns = 0u64
+        var cpu_ns = 0u64
+        var raw_ns = 0u64
+        if accounted {
+            let (began, cpu_began, raw_began) = self.living_away_at
+            wall_ns = call_time_since(began)
+            raw_ns = unsafe { cx_clock_ns() }.saturating_sub(raw_began)
+            cpu_ns = unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu_began)
+        }
         self.calling = true
         self.client = client
         self.bindings.take_back(held)
+        if accounted {
+            // The caller's own clocks get all the time; the shared folder clock already got any wait
+            // in the owner's data folder calls, and gets none of its ordinary run time.
+            let at = self.bindings.service_clock
+            if at != 0 {
+                set_clock(at, clock_ns(at) + wall_ns)
+                set_clock(at + 8, clock_ns(at + 8) + wall_ns)
+                set_clock(at + 32, clock_ns(at + 32) + cpu_ns)
+            }
+            let waited = clock_ns(self.bindings.folder_clock).saturating_sub(self.living_folder_before)
+            hold_deadlines_times(wall_ns.saturating_sub(waited), raw_ns.saturating_sub(waited))
+            unsafe { calcite_deadline_resume() }
+            let counted = if self.stepped_for_test_ns != 0 { self.stepped_for_test_ns } else { raw_ns }
+            self.living_stepped_ns = self.living_stepped_ns.saturating_add(counted)
+        }
         // Also where one made meanwhile panicked in the server before it ended.
         self.living_back()
         let i = self.living ?? panic("no live call to go on with")

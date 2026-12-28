@@ -4058,17 +4058,19 @@ CALCITE_V1_IMPORT("live_menu_number") int32_t calcite_v1_live_menu_number(uint64
 /* Closes the plugin's menu a player has open, without the live call `menu_close`. (ID 363) */
 CALCITE_V1_IMPORT("live_menu_close") int32_t calcite_v1_live_menu_close(uint64_t ctx, uint64_t player);
 /* The container of the block at a position, such as a chest, with both halves of a double one, or
- * another plugin's block whose definition has `container`, which that plugin's live instance
- * answers for as it does a hopper. Gives the number of slots, or `not_found` where there's none,
- * for a container of the plugin's own, and for another plugin's while this one answers such a call
- * itself. (ID 364)
+ * another plugin's block whose definition has `container` and `container_shared`, which that
+ * plugin's live instance answers for as it does a hopper. Gives the number of slots, or
+ * `not_found` where there's none, for a container of the plugin's own, and for another plugin's
+ * while this one answers such a call itself. Reaching another plugin's containers is from plugin
+ * API 1.52; a caller that supports older servers should check first that `abi_version()` is at
+ * least `0x10034` (1.52). (ID 364)
  */
 CALCITE_V1_IMPORT("live_container") int32_t calcite_v1_live_container(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
 /* What's in a container's slots. (ID 365) */
 CALCITE_V1_IMPORT("live_container_read") int32_t calcite_v1_live_container_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
 /* Sets a slot of a container, and tells what watches it. `conflict` where another plugin guards
  * it, or either half of a double chest. `not_found` too where the plugin whose container it is
- * failed to take the stack. (ID 366)
+ * failed to take the stack, though it may already have stored it first. (ID 366)
  */
 CALCITE_V1_IMPORT("live_container_set") int32_t calcite_v1_live_container_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
 /* The slots of a container that can be reached from a side. (ID 367) */

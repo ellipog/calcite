@@ -107,6 +107,8 @@ Funkcja `id_resolve` wyszukuje po nazwie zarówno wpisy dodane przez wtyczki, ja
 
 Jeśli we wpisie brakuje klucza, obowiązuje jego wartość domyślna. Host zachowuje też klucze, których nie rozpoznaje. Dla bloków i typów bytów możesz dodatkowo podać `callbacks`, czyli opisaną poniżej listę metod obsługiwanych przez wtyczkę. W pozostałych rejestrach, na przykład biomów, zaklęć i typów obrażeń, definicja ma taką samą zawartość jak wpis w paczce danych. Host zachowuje ją bez zmian i nie sprawdza jej poprawności.
 
+Blok, którego definicja ma `container`, jest też osiągalny dla instancji live innej wtyczki tylko wtedy, gdy definicja ma `container_shared: 1b`; bez tego te wywołania zwracają `not_found`, a instancja bloku nie jest pytana, choć leje, podajniki i wytwarzacze nadal do niego docierają.
+
 ### Obracanie i odbijanie bloków {#blocks-that-turn}
 
 Gdy polecenie `/place`, blok struktur, blok układanki lub generator świata umieszcza obróconą albo odbitą lustrzanie strukturę, odpowiednio zmieniają się stany standardowych bloków. Tak samo działa `blocks_transform`. Blok wtyczki pozostaje bez zmian, chyba że w jego definicji określisz, w jaki stan ma przejść każdy z jego stanów.
