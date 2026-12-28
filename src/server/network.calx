@@ -2811,7 +2811,9 @@ struct LentLevel {
 }
 
 struct NavigationNotice {
-    entities: LevelEntities
+    // Lend the existing level slot for the write. A block notification needs
+    // its mobs in place, and the network takes back the same slot at the end.
+    entities: Box<LevelEntities?>
     // The living facts taken from the network for the write, given back at its end, or the
     // kept ones shared when the caller already holds them, so neither copies the tables.
     living: LivingFacts? = none
@@ -2829,6 +2831,11 @@ fn write_mob_wake_bed(level: mut Level, rows: mut Entities, active: mut Mob, cac
     level.leave_bed_with_active(at.x, at.y, at.z, destroy_straw, lf, m, mut rows, mut cache, mut active)
 }
 
+fn renavigate_notice(slot: mut LevelEntities?, lf: LivingFacts, f: Facts, m: MovementStates, level: Level, min_y: i32) -> bool {
+    let es = mut slot else panic("empty es")
+    return es.list.renavigate_changed(lf, f, m, level, min_y)
+}
+
 fn notify_navigation(addr: u64, level: Level) {
     let cell: [u64; 1] = [addr]
     var notice = unsafe { cell.as_ptr().cast<*NavigationNotice>().read().to_box() }
@@ -2838,9 +2845,9 @@ fn notify_navigation(addr: u64, level: Level) {
         let kept = notice.value.kept.copy()
         var changed = false
         if let lf = living {
-            changed = notice.value.entities.list.renavigate_changed(lf, shared.value.facts, notice.value.movement, level, min_y)
+            changed = renavigate_notice(mut notice.value.entities.value, lf, shared.value.facts, notice.value.movement, level, min_y)
         } else if let k = kept {
-            changed = notice.value.entities.list.renavigate_changed(k.value, shared.value.facts, notice.value.movement, level, min_y)
+            changed = renavigate_notice(mut notice.value.entities.value, k.value, shared.value.facts, notice.value.movement, level, min_y)
         }
         notice.value.living = living
         if changed {
@@ -3137,11 +3144,16 @@ fn entities_address(es: LevelEntities) -> u64 {
     return unsafe { u64(addr_of(es).addr()) }
 }
 
+fn notice_slot_address(slot: Box<LevelEntities?>) -> u64 {
+    let es = slot.value else panic("empty es")
+    return entities_address(es)
+}
+
 // Where the entities are that the `NavigationNotice` at `addr` has, for `level_entities_at`.
 fn notice_entities(addr: u64) -> u64 {
     let cell: [u64; 1] = [addr]
     let notice = unsafe { cell.as_ptr().cast<*NavigationNotice>().read().to_box() }
-    let at = entities_address(notice.value.entities)
+    let at = notice_slot_address(notice.value.entities)
     unsafe { _ = notice.into_ptr() }
     return at
 }
@@ -65293,7 +65305,7 @@ impl Network {
             Shown.RaidHurt(shown) => return self.shown_raid_hurt(es, d, id, shown),
             Shown.RaidJoin(shown) => return self.shown_raid_join(es, d, id, shown),
             Shown.RaidLeader(shown) => return self.shown_raid_leader(es, d, id, shown),
-            Shown.Died(death) => return self.shown_died(es, d, id, death),
+            Shown.Died(death) => return self.shown_died(es, d, id, death.value),
             Shown.StandBroken(b) => return self.shown_stand_broken(es, d, b),
             Shown.Spilled(s) => return self.shown_spilled(es, d, s),
             Shown.Survived(s) => return self.shown_survived(es, d, s),
@@ -68309,13 +68321,14 @@ impl Network {
         let lf = self.living_facts.copy() ?? (if let kept = self.kept_living_facts { some(kept.value.copy()) } else { none })
         if let living = lf {
             if let movement = self.movement.copy() {
-                var notice = NavigationNotice { entities: es, living: some(living), movement: movement, min_y: self.world.dims[d].min_y }
+                var notice = NavigationNotice { entities: Box(some(es)), living: some(living), movement: movement, min_y: self.world.dims[d].min_y }
                 let addr = unsafe { u64(addr_of(mut notice).addr()) }
                 self.levels[d].navigation_notice = some((addr, notify_navigation))
                 let placed = self.levels[d].leave_block(carried, x, y, z, clear, by)
                 self.levels[d].navigation_notice = none
                 let NavigationNotice { entities: entities, .. } = notice
-                return (entities, placed)
+                var held = entities
+                return (held.value.take()!, placed)
             }
         }
         return (es, self.levels[d].leave_block(carried, x, y, z, clear, by))
@@ -75008,7 +75021,7 @@ impl Network {
             mob.living.set_health(lf, 0.0f32)
             for n in 0..mob.living.shown.len() {
                 if let Shown.Died(death) = mob.living.shown[n] {
-                    var dead = death.copy()
+                    var dead = death.value.copy()
                     dead.attacker = attacker.copy()
                     dead.direct_attacker = if source.direct == source.cause { attacker.copy() } else { dealt_by.copy() }
                     dead.direct = source.direct == source.cause
@@ -80162,7 +80175,7 @@ impl Network {
                     if let Shown.Died(death) = w {
                         // What shot it, or hit it, and what dealt the hit, to its loot,
                         // `dropFromLootTable` (CAL-207).
-                        var dead = death.copy()
+                        var dead = death.value.copy()
                         dead.attacker = attacker.copy()
                         dead.direct_attacker = projectile.copy() ?? attacker.copy()
                         dead.direct = projectile == none
@@ -88278,7 +88291,9 @@ impl Network {
         }
         let movement = self.movement.take()!
         let min_y = self.world.dims[d].min_y
-        scope.push(NavigationNotice { entities: self.take_es_raw(d)!, living: living, kept: kept, movement: movement, min_y: min_y })
+        let entities = self.entities[d].take()!
+        if entities.value == none { panic("empty es") }
+        scope.push(NavigationNotice { entities: entities, living: living, kept: kept, movement: movement, min_y: min_y })
         let addr = unsafe { u64(scope.as_ptr().addr()) }
         self.levels[d].navigation_notice = some((addr, notify_navigation))
         return scope
@@ -88289,7 +88304,7 @@ impl Network {
         let notice = held.pop() else return 0
         self.levels[d].navigation_notice = none
         let NavigationNotice { entities: entities, living: living, movement: movement, recomputed: recomputed, .. } = notice
-        self.entities[d] = some(Box(some(entities)))
+        self.entities[d] = some(entities)
         self.movement = some(movement)
         if living != none {
             self.living_facts = living
@@ -181801,6 +181816,43 @@ fn check_worker_panic_on_wake() {
 fn ticking_server(net: Net) -> (Network, usize) {
     let (server, slot, _) = ticking_pair(net)
     return (server, slot)
+}
+
+@test
+fn navigation_lends_the_level_slot_once() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    assert(server.living_ready(0))
+    let shared = server.levels[0].shared_env()!
+    server.movement = some(MovementStates.new(shared.value.facts))
+    assert(server.begin_block_navigation(0).is_empty())
+    let mob = Mob.made(server.living_facts!, MobFacts.vanilla(0, [], []), ZOMBIE, 0, 3, 91, 8.0, 64.0, 8.0)
+    var rows = server.take_entities(0)
+    rows.list.add_mob(mob)
+    server.put_entities(0, rows)
+    for kept in [false, true] {
+        let prior = server.entities_from(0)
+        assert(prior != 0 and server.levels[0].navigation_notice == none)
+        let live = if kept { server.living_facts.take() } else { none }
+        let scope = server.begin_block_navigation(0)
+        assert(scope.len() == 1 and server.entities[0] == none)
+        assert(server.entities_from(0) == prior and server.movement == none and server.living_facts == none)
+        let nested = server.begin_block_navigation(0)
+        assert(nested.is_empty() and server.end_block_navigation(0, nested) == 0)
+        assert(server.entities_from(0) == prior)
+        let (at, notify) = server.levels[0].navigation_notice!
+        notify(at, server.levels[0])
+        assert(server.end_block_navigation(0, scope) == 0)
+        assert(server.entities_from(0) == prior and server.levels[0].navigation_notice == none)
+        assert(server.movement != none and server.mob_ids_for_test(0) == [3])
+        if kept {
+            assert(server.living_facts == none and live != none)
+            server.living_facts = live
+        }
+        assert(server.living_facts != none)
+    }
+    end_server(server)
 }
 
 // `ticking_server`, with its player's client.

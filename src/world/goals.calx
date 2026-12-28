@@ -1597,6 +1597,9 @@ pub struct Wrapped {
     /// Whether a goal of a lower priority number may take its controls, `isInterruptable`, all
     /// but a fox's pounce (CAL-201).
     pub interruptable: bool = true
+    // Which quick test its canUse has. Check this beside the flags without
+    // following the goal's box, which is still absent while lent out.
+    start_kind: u8 = 0u8
     /// The priority its type added it at, where a plugin moved it, `FLAG_MOVED` (CAL-1853).
     pub registered: i32 = 0
     pub pin0: i32 = -1
@@ -1614,12 +1617,15 @@ const KIND_TEMPT: u32 = 8
 const KIND_DEFEND: u32 = 16
 const KIND_MELEE: u32 = 32
 const KIND_PLUGIN: u32 = 64
-const KIND_PINNED_PREY: u32 = 128
+const KIND_FOLLOW_PARENT: u32 = 128
+const KIND_PINNED_PREY: u32 = 256
+const START_KINDS: u32 = KIND_PANIC | KIND_BREED | KIND_FOLLOW_PARENT
 
 fn goal_kind_bit(g: Goal) -> u32 {
     return match g {
         Goal.Panic(_) => KIND_PANIC,
         Goal.Breed(_) => KIND_BREED,
+        Goal.FollowParent(_) => KIND_FOLLOW_PARENT,
         Goal.Ranged(_) => KIND_RANGED | KIND_PINNED_PREY,
         Goal.Tempt(_) => KIND_TEMPT,
         Goal.Defend(_) => KIND_DEFEND,
@@ -1681,6 +1687,9 @@ pub struct GoalSelector {
     every_tick_mask: u64 = 0u64
     running_mask: u64 = 0u64
     pinned_mask: u64 = 0u64
+    // A slot that held a BreedGoal may keep its bit until a removal rebuilds the masks.
+    // `breeds` still checks its kind and whether its goal is lent out.
+    maybe_breed_mask: u64 = 0u64
     edits: Shared<GoalEdits>? = none
     // Whether `removeAllGoals` took all its goals out and its type hasn't added them again since,
     // so plugins' edits coming add none of their goals (CAL-1853).
@@ -1971,8 +1980,8 @@ impl GoalSelector {
         if self.maybe_kinds & KIND_BREED == 0 {
             return false
         }
-        // Only those that run, by their bits, and any past them.
-        var left = self.running_mask
+        // Only running candidates in the mask, then any goals past it.
+        var left = self.running_mask & self.maybe_breed_mask
         while left != 0u64 {
             if self.breeds(usize.wrap(left.trailing_zeros())) {
                 return true
@@ -2006,11 +2015,7 @@ impl GoalSelector {
     }
 
     fn breeds(self, i: usize) -> bool {
-        let b = self.entries[i].goal else return false
-        if let Goal.Breed(_) = b.value {
-            return true
-        }
-        return false
+        return u32(self.entries[i].start_kind) == KIND_BREED and self.entries[i].goal != none
     }
 
     /// Whether its `TemptGoal` runs, `isRunning`, a cat's, which begs for food then (CAL-201), and a
@@ -2198,6 +2203,7 @@ impl GoalSelector {
         var et: u64 = 0u64
         var rn: u64 = 0u64
         var pn: u64 = 0u64
+        var breeds: u64 = 0u64
         let n = self.entries.len().min(64usize)
         for i in 0..n {
             let bit = 1u64 << u64(i)
@@ -2206,6 +2212,9 @@ impl GoalSelector {
             }
             if self.entries[i].running {
                 rn |= bit
+            }
+            if u32(self.entries[i].start_kind) == KIND_BREED {
+                breeds |= bit
             }
             var p0 = -1
             var p1 = -1
@@ -2223,7 +2232,15 @@ impl GoalSelector {
         self.every_tick_mask = et
         self.running_mask = rn
         self.pinned_mask = pn
+        self.maybe_breed_mask = breeds
         self.plain_slime_cache = 0u8
+    }
+
+    fn remember_kind(mut self, i: usize, kb: u32) {
+        self.maybe_kinds |= kb
+        if kb & KIND_BREED != 0 and i < 64 {
+            self.maybe_breed_mask |= 1u64 << u64(i)
+        }
     }
 
     /// `addGoal`, its flags and whether it ticks every tick, `requiresUpdateEveryTick`, as its
@@ -2231,13 +2248,14 @@ impl GoalSelector {
     pub fn add(mut self, priority: i32, flags: u32, every_tick: bool, goal: own Goal) {
         self.plain_slime_cache = 0u8
         let kb = goal_kind_bit(goal)
-        self.maybe_kinds |= kb
+        let idx = self.entries.len()
+        self.remember_kind(idx, kb)
+        let start_kind = u8.wrap(kb & START_KINDS)
         // What plugins change of its type's goals, for a type they change only (CAL-1853).
         if self.edits != none {
-            self.add_edited(priority, flags, every_tick, goal)
+            self.add_edited(priority, flags, every_tick, start_kind, goal)
             return
         }
-        let idx = self.entries.len()
         let (p0, p1) = if kb & KIND_PINNED_PREY != 0 { goal_pinned_ids(goal) } else { (-1, -1) }
         if idx < 64 {
             let bit = 1u64 << u64(idx)
@@ -2248,12 +2266,12 @@ impl GoalSelector {
                 self.pinned_mask |= bit
             }
         }
-        self.entries.push(Wrapped { priority: priority, flags: flags, every_tick: every_tick, pin0: p0, pin1: p1, goal: some(Box<Goal>(goal)) })
+        self.entries.push(Wrapped { priority: priority, flags: flags, every_tick: every_tick, start_kind: start_kind, pin0: p0, pin1: p1, goal: some(Box<Goal>(goal)) })
     }
 
     // `add` of a goal of a type plugins change (CAL-1853): one they take out kept in its place
     // never to start, one they move added at its new priority in its place.
-    fn add_edited(mut self, priority: i32, flags: u32, every_tick: bool, goal: own Goal) {
+    fn add_edited(mut self, priority: i32, flags: u32, every_tick: bool, start_kind: u8, goal: own Goal) {
         let (removed, moved) = edit_of(self.edits, goal, priority)
         let idx = self.entries.len()
         let (p0, p1) = goal_pinned_ids(goal)
@@ -2266,7 +2284,7 @@ impl GoalSelector {
                 self.pinned_mask |= bit
             }
         }
-        var w = Wrapped { priority: priority, flags: flags, every_tick: every_tick, pin0: p0, pin1: p1, goal: some(Box<Goal>(goal)) }
+        var w = Wrapped { priority: priority, flags: flags, every_tick: every_tick, start_kind: start_kind, pin0: p0, pin1: p1, goal: some(Box<Goal>(goal)) }
         if removed {
             w.flags |= FLAG_REMOVED
             self.disabled |= FLAG_REMOVED
@@ -2306,6 +2324,19 @@ impl GoalSelector {
             self.entries.push(Wrapped { priority: a.priority, flags: a.flags, every_tick: a.every_tick, goal: some(Box<Goal>(Goal.Plugin(a.goal))) })
         }
         return not added.is_empty()
+    }
+
+    /// A rabbit can raid carrots as it runs or search for them up to
+    /// sixteen blocks away when its next start is due.
+    pub fn may_raid_garden(self, full: bool) -> bool {
+        for e in self.entries {
+            if let b = e.goal {
+                if let Goal.RaidGarden(g) = b.value {
+                    if e.running or (full and g.next_start <= 0) { return true }
+                }
+            }
+        }
+        return false
     }
 
     /// Whether a plugin's goal is among its goals.
@@ -2527,6 +2558,24 @@ impl GoalSelector {
         return out
     }
 
+    /// First running goal at or after `from`, only one that ticks every tick on a partial turn.
+    /// The caller asks again after each goal, which may have changed the selector.
+    pub fn next_running(self, from: usize, full: bool) -> usize? {
+        if from < 64 {
+            let running = if full { self.running_mask } else { self.running_mask & self.every_tick_mask }
+            let left = running >> u64(from)
+            if left != 0u64 {
+                return some(from + usize.wrap(left.trailing_zeros()))
+            }
+        }
+        for i in from.max(64usize)..self.entries.len() {
+            if self.entries[i].running and (full or self.entries[i].every_tick) {
+                return some(i)
+            }
+        }
+        return none
+    }
+
     pub fn running(self, i: usize) -> bool {
         if i < 64 {
             return (self.running_mask & (1u64 << u64(i))) != 0u64
@@ -2639,6 +2688,11 @@ impl GoalSelector {
     /// or by a goal of a greater priority number that may be interrupted, running or not,
     /// `canBeReplacedBy`.
     pub fn replaceable(self, i: usize) -> bool {
+        // If all four sign bits are set, no control is held. A stopped goal may still
+        // hold one until `unlock_stopped`, so the running mask alone cannot tell us.
+        if i < self.entries.len() and (self.move_holder & self.look_holder & self.jump_holder & self.target_holder) < 0 {
+            return true
+        }
         let flags = self.entries[i].flags
         if flags & 15u32 == 0 {
             return true
@@ -2720,6 +2774,18 @@ impl GoalSelector {
         }
     }
 
+    /// Necessary conditions for `canUse` that can fail without lending out the goal.
+    /// A panda's breeding check also starts with BreedGoal. All panic causes, including
+    /// a polar bear's, need a bit shared with the last damage's tags.
+    pub fn start_possible(self, i: usize, age: i32, in_love: i32, damage_tags: u32) -> bool {
+        let kind = u32(self.entries[i].start_kind)
+        if kind == 0 or self.entries[i].goal == none { return true }
+        if kind == KIND_FOLLOW_PARENT { return age < 0 }
+        if kind == KIND_BREED { return in_love > 0 }
+        if kind == KIND_PANIC { return damage_tags != 0u32 }
+        return true
+    }
+
     pub fn take_box(mut self, i: usize) -> Box<Goal>? {
         if i < 64 {
             self.pinned_mask &= ~(1u64 << u64(i))
@@ -2731,7 +2797,7 @@ impl GoalSelector {
 
     pub fn put_box(mut self, i: usize, b: own Box<Goal>) {
         let kb = goal_kind_bit(b.value)
-        self.maybe_kinds |= kb
+        self.remember_kind(i, kb)
         let (p0, p1) = if kb & KIND_PINNED_PREY != 0 { goal_pinned_ids(b.value) } else { (-1, -1) }
         self.entries[i].pin0 = p0
         self.entries[i].pin1 = p1
@@ -2743,6 +2809,7 @@ impl GoalSelector {
                 self.pinned_mask &= ~bit
             }
         }
+        self.entries[i].start_kind = u8.wrap(kb & START_KINDS)
         self.entries[i].goal = some(b)
         self.plain_slime_cache = 0u8
     }
@@ -2909,6 +2976,7 @@ impl GoalSelector {
         self.every_tick_mask = 0u64
         self.running_mask = 0u64
         self.pinned_mask = 0u64
+        self.maybe_breed_mask = 0u64
         self.emptied = true
         self.plain_slime_cache = 0u8
     }
@@ -2972,7 +3040,7 @@ impl GoalSelector {
 
     pub fn put(mut self, i: usize, g: own Goal) {
         let kb = goal_kind_bit(g)
-        self.maybe_kinds |= kb
+        self.remember_kind(i, kb)
         let (p0, p1) = if kb & KIND_PINNED_PREY != 0 { goal_pinned_ids(g) } else { (-1, -1) }
         self.entries[i].pin0 = p0
         self.entries[i].pin1 = p1
@@ -2984,6 +3052,7 @@ impl GoalSelector {
                 self.pinned_mask &= ~bit
             }
         }
+        self.entries[i].start_kind = u8.wrap(kb & START_KINDS)
         self.entries[i].goal = some(Box<Goal>(g))
         self.plain_slime_cache = 0u8
     }
