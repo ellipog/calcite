@@ -298,3 +298,36 @@ int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr
 | `blocks` | `bytes` | ブロックごとに 1 行。X、Y、Z をリトルエンディアンの `i32` で、続いて状態を `u32` で表します。 |
 
 成功時は 0 を返します。
+
+## worldgen_config_offer
+
+プラグインが生成するディメンションの設定を提示します。ワールドは、プラグインがそのディメンションの一部を初めて生成したときの設定を保存し、後から何が提示されてもその設定を使い続けます。ディメンションごとに呼び出すか、名前を挙げないディメンションには `*` を指定します。同じディメンションに再び提示すると、前の提示を置き換えます。空の設定は保存されません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.46 | global, ロード時のみ | なし | `worldgen` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_config_offer(uint64_t ctx, const uint8_t* dimension_ptr, size_t dimension_len, const uint8_t* config_ptr, size_t config_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `dimension` | `str` | ディメンションの識別子。空または `*` は、個別に提示していないすべてのディメンションを表します。 |
+| `config` | `bytes` | 形式を問わず最大 64 KiB。同じ設定なら同じバイト列にしてください。これより大きいと `bad_argument` を返します。 |
+
+結果: `bytes`. ワールドがそのディメンションに保存している設定。保存していなければ提示した設定です。ディメンションごとに保存内容が異なる場合があるため、`*` では常に提示した設定です。
+
+## worldgen_config
+
+生成中のワールドに使う、このプラグインの設定です。ワールドが保存している設定か、保存していなければ `worldgen_config_offer` で提示した設定です。ディメンションごとに異なる場合があるため、読み込み時の値を保持せず、ワールド生成の呼び出しごとに読み取ってください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.46 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. 設定。なければ空です。

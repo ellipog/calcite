@@ -298,3 +298,36 @@ int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr
 | `blocks` | `bytes` | En rad per blokk: X, Y og Z som `i32` i little-endian-format, og deretter tilstanden som en `u32`. |
 
 Returnerer 0 når kallet lykkes.
+
+## worldgen_config_offer
+
+Tilbyr pluginens konfigurasjon for en dimensjon den genererer i. Verdenen beholder konfigurasjonen pluginen først genererer en del av dimensjonen med, og fortsetter med den uansett hva som tilbys senere. Kall funksjonen for hver dimensjon, eller med `*` for dem du ikke navngir. Et nytt tilbud for samme dimensjon erstatter det første. En tom konfigurasjon blir ikke beholdt.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.46 | global, bare i innlastingsfasen | ingen | `worldgen` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_worldgen_config_offer(uint64_t ctx, const uint8_t* dimension_ptr, size_t dimension_len, const uint8_t* config_ptr, size_t config_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `dimension` | `str` | Dimensjons-ID, eller tomt eller `*` for alle dimensjoner uten et eget tilbud. |
+| `config` | `bytes` | Opptil 64 KiB i valgfritt format, med de samme bytene for de samme innstillingene. En større gir `bad_argument`. |
+
+Resultat: `bytes`. Konfigurasjonen verdenen beholder for dimensjonen, eller den som ble tilbudt hvis den ikke har noen. For `*` er det alltid den som ble tilbudt, siden hver dimensjon kan ha sin egen.
+
+## worldgen_config
+
+Pluginens konfigurasjon for verdenen som genereres: den verdenen beholder, eller den som ble tilbudt med `worldgen_config_offer` hvis den ikke har noen. Les den i hvert kall for verdensgenerering i stedet for å ta vare på den fra innlastingen, siden hver dimensjon kan ha sin egen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.46 | worldgen | ingen | `worldgen` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. Konfigurasjonen, tom hvis det ikke finnes noen.
