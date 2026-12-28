@@ -224,7 +224,7 @@ Resultado: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Um instantâneo 
 
 ## mob_navigate
 
-Ordena a um mob que caminhe a um ponto como em `moveTo`. A navegação encontra o caminho e o move. Em `act` de `mob_ai`, e em `start`, `stop` e `tick` de um objetivo, só aceita o mob que está agindo, e retorna `denied` para outro. Em `sense`, `can_use` e `can_continue` retorna `wrong_phase`. Servidores a partir da 1.27 também a aceitam em outras chamadas de região, para qualquer mob da região, que a cumpre uma vez, na próxima vez que pensa. Ali, o que não é um mob, um dragão do End ou um manequim retorna `unsupported`, assim como um mob que não segue caminhos: um slime, cubo de magma, cubo de enxofre, ghast, ghast feliz, phantom, vex, morcego, lula, lula brilhante ou shulker. Servidores anteriores retornam `denied`.
+Ordena a um mob que caminhe a um ponto como em `moveTo`. A navegação encontra o caminho e o move. Em `act` de `mob_ai`, e em `start`, `stop` e `tick` de um objetivo, só aceita o mob que está agindo, e retorna `denied` para outro. Em `sense`, `can_use` e `can_continue` retorna `wrong_phase`. Servidores a partir da 1.45 também a aceitam em outras chamadas de região, para qualquer mob da região, que a cumpre uma vez, na próxima vez que pensa. Ali, o que não é um mob, um dragão do End ou um manequim retorna `unsupported`, assim como um mob que não segue caminhos: um slime, cubo de magma, cubo de enxofre, ghast, ghast feliz, phantom, vex, morcego, lula, lula brilhante ou shulker. Servidores anteriores retornam `denied`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -244,7 +244,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## mob_stop
 
-Ordena a um mob que abandone seu caminho. Em `act` de `mob_ai`, e em `start`, `stop` e `tick` de um objetivo, só aceita o mob que está agindo, e retorna `denied` para outro. Em `sense`, `can_use` e `can_continue` retorna `wrong_phase`. Servidores a partir da 1.27 também a aceitam em outras chamadas de região, para qualquer mob da região, que a cumpre uma vez, na próxima vez que pensa. Ali, o que não é um mob, um dragão do End ou um manequim retorna `unsupported`. Servidores anteriores retornam `denied`.
+Ordena a um mob que abandone seu caminho. Em `act` de `mob_ai`, e em `start`, `stop` e `tick` de um objetivo, só aceita o mob que está agindo, e retorna `denied` para outro. Em `sense`, `can_use` e `can_continue` retorna `wrong_phase`. Servidores a partir da 1.45 também a aceitam em outras chamadas de região, para qualquer mob da região, que a cumpre uma vez, na próxima vez que pensa. Ali, o que não é um mob, um dragão do End ou um manequim retorna `unsupported`. Servidores anteriores retornam `denied`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -262,7 +262,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## mob_look_at
 
-Ordena a um mob que vire a cabeça para um ponto à velocidade normal. Em `act` de `mob_ai`, e em `start`, `stop` e `tick` de um objetivo, só aceita o mob que está agindo, e retorna `denied` para outro. Em `sense`, `can_use` e `can_continue` retorna `wrong_phase`. Servidores a partir da 1.27 também a aceitam em outras chamadas de região, para qualquer mob da região, que a cumpre uma vez, na próxima vez que pensa. Ali, o que não é um mob, um dragão do End ou um manequim retorna `unsupported`. Servidores anteriores retornam `denied`.
+Ordena a um mob que vire a cabeça para um ponto à velocidade normal. Em `act` de `mob_ai`, e em `start`, `stop` e `tick` de um objetivo, só aceita o mob que está agindo, e retorna `denied` para outro. Em `sense`, `can_use` e `can_continue` retorna `wrong_phase`. Servidores a partir da 1.45 também a aceitam em outras chamadas de região, para qualquer mob da região, que a cumpre uma vez, na próxima vez que pensa. Ali, o que não é um mob, um dragão do End ou um manequim retorna `unsupported`. Servidores anteriores retornam `denied`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -281,7 +281,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## mob_set_target
 
-Ordena a um mob que escolha ou largue um alvo como em um objetivo de seleção. Se não puder atacá-lo, fica sem alvo: uma entidade morta, um jogador no Criativo ou Espectador, um ghast, um alvo que um golem de ferro não atacaria ou o dono de um mob domesticado. Mobs com dono só escolhem o que um lobo domesticado escolheria para o dono: não o próprio dono, creeper, ghast, lobo domesticado do mesmo dono, outro animal ou cavalo domesticado, nem jogador que seu dono não possa ferir. Se o dono estiver offline, não escolhem jogadores. Um alvo proibido retorna `ok` e deixa o mob sem alvo. Se ordenar a um creeper que escolha uma cabra, ele mantém o alvo anterior, como no jogo base. Em `act` de `mob_ai`, e em `start`, `stop` e `tick` de um objetivo, só aceita o mob que está agindo, e retorna `denied` para outro. Em `sense`, `can_use` e `can_continue` retorna `wrong_phase`. Servidores a partir da 1.27 também a aceitam em outras chamadas de região, para qualquer mob da região, que a cumpre uma vez, na próxima vez que pensa. Ali, o que não é um mob, um dragão do End ou um manequim retorna `unsupported`. Servidores anteriores retornam `denied`.
+Ordena a um mob que escolha ou largue um alvo como em um objetivo de seleção. Se não puder atacá-lo, fica sem alvo: uma entidade morta, um jogador no Criativo ou Espectador, um ghast, um alvo que um golem de ferro não atacaria ou o dono de um mob domesticado. Mobs com dono só escolhem o que um lobo domesticado escolheria para o dono: não o próprio dono, creeper, ghast, lobo domesticado do mesmo dono, outro animal ou cavalo domesticado, nem jogador que seu dono não possa ferir. Se o dono estiver offline, não escolhem jogadores. Um alvo proibido retorna `ok` e deixa o mob sem alvo. Se ordenar a um creeper que escolha uma cabra, ele mantém o alvo anterior, como no jogo base. Em `act` de `mob_ai`, e em `start`, `stop` e `tick` de um objetivo, só aceita o mob que está agindo, e retorna `denied` para outro. Em `sense`, `can_use` e `can_continue` retorna `wrong_phase`. Servidores a partir da 1.45 também a aceitam em outras chamadas de região, para qualquer mob da região, que a cumpre uma vez, na próxima vez que pensa. Ali, o que não é um mob, um dragão do End ou um manequim retorna `unsupported`. Servidores anteriores retornam `denied`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -300,7 +300,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## mob_attack
 
-Ordena a um mob que acerte uma entidade como em um objetivo corpo a corpo. Quando pensa, se ela estiver ao alcance e à vista, golpeia e aplica o dano de seu ataque. Se `mob_set_target` não a aceitaria, como uma entidade morta ou um jogador no Criativo, ou se ela estiver fora de alcance ou de vista, não acerta e retorna `ok`. O plugin precisa controlar o intervalo entre golpes. Um mob com dono só acerta o que `mob_set_target` aceitaria. O dano de um lobo domesticado cujo tipo um plugin reivindica não conta para o dono. Um mob com dano de ataque mas sem golpe corpo a corpo no jogo base, como guardião, evocador, ilusionista, bruxa, Wither, papagaio ou coelho, aplica esse dano. Um slime ou cubo de magma acerta pelo tamanho; o creeper tenta mas não causa dano. Retorna `unsupported` para tipos sem dano de ataque, como vacas e cavalos, e para slimes minúsculos, que não ferem. Em `act` de `mob_ai`, e em `start`, `stop` e `tick` de um objetivo, só aceita o mob que está agindo, e retorna `denied` para outro. Em `sense`, `can_use` e `can_continue` retorna `wrong_phase`. Servidores a partir da 1.27 também a aceitam em outras chamadas de região, para qualquer mob da região, que a cumpre uma vez, na próxima vez que pensa. Ali, o que não é um mob, um dragão do End ou um manequim retorna `unsupported`. Servidores anteriores retornam `denied`.
+Ordena a um mob que acerte uma entidade como em um objetivo corpo a corpo. Quando pensa, se ela estiver ao alcance e à vista, golpeia e aplica o dano de seu ataque. Se `mob_set_target` não a aceitaria, como uma entidade morta ou um jogador no Criativo, ou se ela estiver fora de alcance ou de vista, não acerta e retorna `ok`. O plugin precisa controlar o intervalo entre golpes. Um mob com dono só acerta o que `mob_set_target` aceitaria. O dano de um lobo domesticado cujo tipo um plugin reivindica não conta para o dono. Um mob com dano de ataque mas sem golpe corpo a corpo no jogo base, como guardião, evocador, ilusionista, bruxa, Wither, papagaio ou coelho, aplica esse dano. Um slime ou cubo de magma acerta pelo tamanho; o creeper tenta mas não causa dano. Retorna `unsupported` para tipos sem dano de ataque, como vacas e cavalos, e para slimes minúsculos, que não ferem. Em `act` de `mob_ai`, e em `start`, `stop` e `tick` de um objetivo, só aceita o mob que está agindo, e retorna `denied` para outro. Em `sense`, `can_use` e `can_continue` retorna `wrong_phase`. Servidores a partir da 1.45 também a aceitam em outras chamadas de região, para qualquer mob da região, que a cumpre uma vez, na próxima vez que pensa. Ali, o que não é um mob, um dragão do End ou um manequim retorna `unsupported`. Servidores anteriores retornam `denied`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -371,3 +371,40 @@ int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 | `uuid` | [`layout:Uuid`](types.md#uuid) | O UUID. |
 
 Resultado: [`handle:entity`](README.md#handles). A entidade.
+
+## entity_filter
+
+Cria um filtro de entidades durante o carregamento do plugin, ou encontra o que ele criou então com o mesmo `spec`. Uma entidade passa quando atende a todas as chaves dadas. `types` é uma lista de IDs de tipos de entidade, dos quais basta um. `type_tag` é uma tag de tipos de entidade, sem o `#`. `category` é uma categoria de criaturas, como `monster`, `creature` ou `misc`. Sem chaves, todas passam. IDs sem namespace são os do vanilla. Um tipo ou uma tag que o servidor não tem não corresponde a nada e é registrado no log uma vez. As tags são lidas de novo depois de `/reload`. Retorna `bad_argument` para uma chave ou categoria desconhecida, `budget_exceeded` acima de 64 filtros em um plugin e, depois do carregamento, `not_found` para um filtro que o plugin nunca criou. O filtro de outro plugin dá `stale_handle`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 438 | 1.43 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `spec` | `bytes` | Um composto NBT com o que procurar: `types`, `type_tag` e `category`, todos opcionais. |
+
+Resultado: [`handle:filter`](README.md#handles). O filtro. O mesmo `spec` sempre dá o mesmo.
+
+## entity_matches
+
+Se uma entidade, jogador ou não, passa em um filtro.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 440 | 1.43 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, nesta região. |
+| `filter` | [`handle:filter`](README.md#handles) | O filtro, um dos deste plugin. |
+
+Resultado: `bool`. Se ela passa.

@@ -21,19 +21,19 @@ På Linux, i en terminal:
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-Da får du den nyeste nightlyen. Vil du ha den nyeste stabile utgivelsen, legger du til `-Release` på Windows eller `--release` på Linux:
+Da får du den nyeste nightlyen. Vil du ha den nyeste stabile utgivelsen, bruker du den første av disse kommandoene på Windows eller den andre på Linux:
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+irm https://calcitemc.com/install-stable.ps1 | iex
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
 ```
 
 En stabil utgivelse er for deg som heller vil ha en versjon som bare har fått feilrettinger en stund, enn de nyeste funksjonene. [Nightlyer og stabile utgivelser](#nightlies-and-stable-releases) forklarer hvordan du bytter senere.
 
-Installasjonsprogrammet laster ned versjonen for prosessoren din, kontrollerer SHA-256-summen og spør om mappen, om du vil ha nightlyer eller stabile utgivelser, serverens navn, Minecraft-navnet ditt, hvem som får koble til, og om du godtar Minecrafts EULA. Enter beholder det foreslåtte svaret, og vil du endre mer, spør den også om spillmodus, vanskelighetsgrad, verdenstype, seed, spillergrense, synsavstand og port. Bruker en annen server allerede port 25565, foreslår den neste ledige. Til slutt viser den adressen du kobler til med, eller sier hvorfor serveren ikke kunne starte. Linjen nederst i serverens vindu kommer fra [`console-dashboard`](console.md#the-dashboard). [Spill med venner](friends.md) forklarer hvordan andre når serveren. Spørsmålene er på engelsk.
+Installasjonsprogrammet laster ned versjonen for prosessoren din, kontrollerer SHA-256-summen og spør om mappen, om du vil ha nightlyer eller stabile utgivelser, serverens navn, Minecraft-navnet ditt, hvem som får koble til, og om du godtar Minecrafts EULA. Enter beholder det foreslåtte svaret, og vil du endre mer, spør den også om spillmodus, vanskelighetsgrad, verdenstype, seed, spillergrense, synsavstand og port. Bruker en annen server allerede port 25565, foreslår den neste ledige. Til slutt viser den adressen du kobler til med, eller sier hvorfor serveren ikke kunne starte. Linjen nederst i serverens vindu kommer fra [`console-dashboard`](console.md#the-dashboard). [Minecraft-server for venner](friends.md) forklarer hvordan andre når serveren. Spørsmålene er på engelsk.
 
 - På Windows havner serveren i `calcite` i brukermappen din, med en snarvei på skrivebordet og i Start-menyen. Den trenger ikke administratorrettigheter.
 - På Linux havner den i `~/calcite`, og den kan kjøre i bakgrunnen med systemd og starte sammen med maskinen. `~/calcite/manage` starter og stopper den, følger loggen og kjører konsollkommandoer. Som root får serveren sin egen bruker, `calcite`, og en systemtjeneste med filene i `/opt/calcite`, og kommandoen er `sudo /usr/local/bin/calcite`.
@@ -62,6 +62,10 @@ Begge spør så om verdenen, innstillingene og pluginene også skal slettes, og 
 
 - **En nightly** bygges hver natt av den nyeste commiten på `main` som besto testene, så den har de nyeste funksjonene og feilrettingene. Den får navn etter datoen, for eksempel `nightly-2026-12-24`, og beholdes i 30 dager.
 - **En stabil utgivelse** har et versjonsnummer, for eksempel Calcite 1.0.0. Versjoner som begynner med de samme to tallene, som 1.0.1, legger bare til feilrettinger.
+
+En ny stabil utgivelse kommer på lørdager. Den skilles ut fra `main` en uke før og får bare feilrettinger den uken. En versjon som 1.0.1 kommer imellom bare ved krasj, tapte data eller et sikkerhetshull, og bare for den nyeste stabile utgivelsen.
+
+En ny Minecraft-versjon får først en nightly, som regel i løpet av noen timer. Den stabile utgivelsen kommer noen dager senere, uansett ukedag: når Calcite stemmer med den nye versjonen, gamle verdener oppgraderes uten problemer, og folk har kjørt nightlyen i to–tre dager uten krasj eller tapte verdener. Den siste stabile utgivelsen for den gamle Minecraft-versjonen kan fortsatt lastes ned, men får ikke flere oppdateringer.
 
 På en nightly henter `update` og automatiske oppdateringer nyere nightlyer, og på en stabil utgivelse nyere stabile utgivelser. Vil du flytte en server fra nightlyer til stabile utgivelser, tar du sikkerhetskopi av verdenen og skriver dette i konsollen, eller i spillet som operatør på nivå 4:
 
@@ -201,7 +205,7 @@ Hvitelisten er av som standard (`white-list=false`), så hvem som helst kan kobl
 
 Konsollkommandoene lagrer listene med en gang. Redigerer du `whitelist.json` for hånd, kjører du `whitelist reload` eller starter serveren på nytt. Operatører legges inn i `ops.json` på samme måte, med et `level`. `pregen` krever nivå 4, eller konsollen.
 
-[Spill med venner](friends.md) tar for seg andre datamaskiner hjemme og venner over internett.
+[Minecraft-server for venner](friends.md) tar for seg andre datamaskiner hjemme og venner over internett.
 
 ## Koble til {#join}
 
@@ -211,7 +215,7 @@ For å stoppe serveren skriver du `stop` i konsollen, eller trykker Ctrl+C. SIGT
 
 ## Docker {#docker}
 
-Calcite har sitt eget Docker-image, `ghcr.io/ellipog/calcite`, og egg for Pterodactyl og Pelican. Se [Docker og serverpaneler](docker.md). Slik bygger du ditt eget image med et annet grunnlag:
+Calcite har sitt eget Docker-image, `ghcr.io/ellipog/calcite`, og egg for Pterodactyl og Pelican. Se [Minecraft-server i Docker](docker.md) og [Egg for Pterodactyl og Pelican](pterodactyl.md). Slik bygger du ditt eget image med et annet grunnlag:
 
 Et minimalt image må få lagt til libcurl og CA-sertifikatene. Denne `Dockerfile` kjører den nyeste nightlyen med filene i `/data`, eller den nyeste stabile utgivelsen hvis du setter `release/` foran filnavnet. Den velger `calcite-linux-x64.tar.gz` eller `calcite-linux-arm64.tar.gz` ut fra Dockers `TARGETARCH`, så den samme filen kan bygges både på x86-64 og ARM64:
 
@@ -239,6 +243,8 @@ Første oppstart stopper ved EULA-en, som på alle systemer: Skriv `eula=true` i
 ## Videre {#next}
 
 - [Konfigurasjon](configuration.md): hva du kan stille inn, og hvordan.
-- [Forhåndsgenerering av chunker](../pregen.md): lag chunkene i en verden før noen går dit.
+- [Slik forhåndsgenererer du chunker](../pregen.md): lag chunkene i en verden før noen går dit.
 - [Bak en proxy](proxies.md): kjør Calcite bak Velocity.
-- [Docker og serverpaneler](docker.md) – imaget, Docker Compose, Pterodactyl og Pelican.
+- [Flytt fra vanilla eller Paper](vanilla.md): ta med en verden du har fra før.
+- [Minecraft-server i Docker](docker.md): imaget, Docker Compose og innstillinger.
+- [Egg for Pterodactyl og Pelican](pterodactyl.md): kjør serveren på et serverpanel.

@@ -237,6 +237,6 @@ Um reinício a quente leva cada objeto, exceto os diálogos, com o handle dele e
 
 Um jogador que sai não vê nada ao voltar. Mostre os objetos a ele de novo.
 
-Uma tela de contêiner sem bloco por trás é `inventory_open_virtual`, em [Inventários](inventories.md). `player_set_prefix`, em [Jogadores](players.md), também usa a capacidade `virtual`.
+Uma tela de contêiner sem bloco por trás é `inventory_open_virtual`, em [Inventários](inventories.md). `player_set_prefix` e `player_set_suffix`, em [Jogadores](players.md), também usam a capacidade `virtual`.
 
 Referência (em inglês): [virtual](../../../../../docs/plugins/api/virtual.md).

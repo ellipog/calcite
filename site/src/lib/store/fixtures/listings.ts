@@ -4,14 +4,13 @@
 import type { ApiListing, Image, Shelf } from '../listing';
 import { INDEX } from './index';
 
-const TOP = { en: 'Top this month', zh: '本月热门', ja: '今月のトップ', es: 'Lo más descargado del mes', pt: 'Mais baixados do mês', nb: 'Mest lastet ned denne måneden', sv: 'Mest nedladdade den här månaden' };
-const PICKS = { en: 'Elliot’s picks', zh: 'Elliot 精选', ja: 'Elliot のおすすめ', es: 'Selección de Elliot', pt: 'Escolhas do Elliot', nb: 'Elliots favoritter', sv: 'Elliots favoriter' };
+const TOP = { en: 'Top this month', zh: '本月热门', ja: '今月のトップ', es: 'Lo más descargado del mes', pt: 'Mais baixados do mês', nb: 'Mest lastet ned denne måneden', sv: 'Mest nedladdade den här månaden', de: 'Top-Downloads des Monats', pl: 'Najczęściej pobierane w tym miesiącu' };
+const PICKS = { en: 'Elliot’s picks', zh: 'Elliot 精选', ja: 'Elliot のおすすめ', es: 'Selección de Elliot', pt: 'Escolhas do Elliot', nb: 'Elliots favoritter', sv: 'Elliots favoriter', de: 'Elliots Empfehlungen', pl: 'Elliot poleca' };
 
 export const SHELVES: Shelf[] = [
-	{ id: 'plugins-top', tab: 'plugins', title: TOP, ranked: true, items: ['whalefall', 'pillowferry', 'snailpress', 'puddleswap', 'cloudcustoms'] },
-	{ id: 'plugins-picks', tab: 'plugins', title: PICKS, ranked: false, items: ['snailpress', 'cloudcustoms', 'benchgossip', 'pulseplum', 'hedgejury'] },
-	{ id: 'ports-top', tab: 'ports', title: TOP, ranked: true, items: ['frostfolio', 'napline', 'brothclock', 'sparetuesday'] },
-	{ id: 'ports-picks', tab: 'ports', title: PICKS, ranked: false, items: ['brothclock', 'frostfolio', 'sparetuesday'] },
+	{ title: TOP, ranked: true, items: ['whalefall', 'frostfolio', 'pillowferry', 'napline', 'snailpress', 'puddleswap'] },
+	{ title: PICKS, ranked: false, items: ['snailpress', 'brothclock', 'cloudcustoms', 'benchgossip', 'pulseplum', 'hedgejury'] },
+	{ title: { en: 'Small and quiet' }, ranked: false, items: ['cloudcustoms', 'puddleswap'] },
 ];
 
 /** When the index was signed: what the listings are as of. */

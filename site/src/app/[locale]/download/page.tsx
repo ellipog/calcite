@@ -2,16 +2,19 @@ import type { Metadata } from 'next';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { DownloadSections } from '@/components/site/download-sections';
+import { ToolLinks } from '@/components/site/tools/tool-page';
 import { Disclosure } from '@/components/ui/feedback';
 import { DATA } from '@/lib/data';
 import { DEFAULT_RELEASE_LINE } from '@/lib/downloads';
 import { t } from '@/lib/i18n/client-en';
 import { INTL_LOCALE, isLocale, localePath } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
+import { getVersionsDict } from '@/lib/i18n/versions';
 import { JsonLd, trail } from '@/lib/ld';
 import { meta } from '@/lib/meta';
-import { fetchReleaseCatalog, fetchReleases } from '@/lib/releases';
+import { fetchMinecraftVersions, fetchReleaseCatalog, fetchReleases } from '@/lib/releases';
 import { SITE } from '@/lib/site';
+import { versionPath } from '@/lib/versions';
 
 export const revalidate = 300;
 
@@ -32,7 +35,7 @@ export default async function Download({ params }: { params: Promise<{ locale: s
 	const day = (iso: string) =>
 		iso ? new Date(iso).toLocaleDateString(locale === 'en' ? 'en-GB' : INTL_LOCALE[locale], { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }) : '';
 
-	const [lines, releases] = await Promise.all([fetchReleaseCatalog(day), fetchReleases(day)]);
+	const [lines, releases, pages] = await Promise.all([fetchReleaseCatalog(day), fetchReleases(day), fetchMinecraftVersions()]);
 	return (
 		<>
 			<JsonLd things={[trail([[sd.pages.download.title, '/download']], locale)]} />
@@ -49,6 +52,12 @@ export default async function Download({ params }: { params: Promise<{ locale: s
 					<Link href={lp('/docs/start')} className="link">
 						{dl.gettingStarted}
 					</Link>
+					{pages?.versions.map(({ version }) => (
+						<Link key={version} href={lp(versionPath(version))} className="link">
+							{t(getVersionsDict(locale).title, { version })}
+						</Link>
+					))}
+					<ToolLinks locale={locale} />
 					<a href={`${SITE.blob}LICENSE`} className="link">
 						{dl.mitLicense}
 					</a>

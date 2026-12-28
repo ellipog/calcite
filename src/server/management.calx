@@ -149,6 +149,25 @@ enum Mode {
     Hixie
 }
 
+// Where a chunked request body stands.
+enum ChunkPhase {
+    Size
+    Data
+    End
+    Trailers
+}
+
+// A chunked request whose head has been read, while its body is decoded and dropped.
+struct Chunked {
+    head: Head
+    phase: ChunkPhase
+    left: usize
+    total: usize
+    trailers: usize
+    // Whether 413 or 417 already answered it, so the body is only drained.
+    refused: bool
+}
+
 // A connection.
 struct Client {
     conn: Conn
@@ -164,6 +183,8 @@ struct Client {
     skip: usize
     // Whether 100 Continue was sent for the request whose body is being read.
     continued: bool = false
+    // A chunked request whose body is being taken, after its head was read.
+    chunks: Chunked? = none
     // Whether what comes is dropped: after a request that couldn't be read, as Netty's decoder
     // drops what follows, or once the connection's closing.
     dropping: bool
@@ -505,6 +526,9 @@ impl Serving {
             self.clients[i].skip -= dropped
             return true
         }
+        if self.clients[i].chunks != none {
+            return self.chunked_body(i)
+        }
         // CRLFs before a request are skipped by read_head; drop them as they come so a client
         // can't grow the buffer without bound with them.
         var lead: usize = 0
@@ -517,6 +541,7 @@ impl Serving {
         }
         let bytes = self.clients[i].buf[..n].copy()
         let head = read_head(bytes) else return false
+        let chunked = head.has_token("transfer-encoding", "chunked")
         // In 26.4, `AuthenticationHandler` runs before `HttpObjectAggregator`, so unauthenticated
         // requests are rejected immediately without waiting for or aggregating the body.
         var used = head.used
@@ -536,7 +561,11 @@ impl Serving {
                 if head.http_11() {
                     if expect.to_lower_root() != "100-continue" {
                         self.consume(i, used)
-                        self.clients[i].skip = head.content_length ?? 0
+                        if chunked {
+                            self.clients[i].chunks = some(Chunked { head: head, phase: ChunkPhase.Size, left: 0, total: 0, trailers: 0, refused: true })
+                        } else {
+                            self.clients[i].skip = head.content_length ?? 0
+                        }
                         self.net.write(self.clients[i].conn, String("HTTP/1.1 417 Expectation Failed\r\ncontent-length: 0\r\n\r\n").to_bytes())
                         return true
                     }
@@ -564,12 +593,153 @@ impl Serving {
         if head.invalid {
             self.clients[i].dropping = true
         }
+        if not head.invalid and chunked {
+            self.clients[i].chunks = some(Chunked { head: head, phase: ChunkPhase.Size, left: 0, total: 0, trailers: 0, refused: false })
+            return true
+        }
         self.handle(i, head)
         // Netty's decoder drops what follows a request it couldn't read, but for what it answers.
         if head.invalid and self.clients[i].mode == Mode.Http {
             self.clients[i].buf = []
         }
         return true
+    }
+
+    // One step of a chunked request body, as Netty's decoder and `HttpObjectAggregator` take it:
+    // the bytes are dropped, more than 65536 answer 413 once, and the handler runs after the last
+    // chunk's trailers. Whether it took or finished a step.
+    fn chunked_body(mut self, i: usize) -> bool {
+        let n = self.readable(i)
+        let c = self.clients[i].chunks.take() else return false
+        var state = c
+        match state.phase {
+            ChunkPhase.Size => {
+                if n == 0 {
+                    self.clients[i].chunks = some(state)
+                    return false
+                }
+                var lf: usize? = none
+                for k in 0..n {
+                    if self.clients[i].buf[k] == 10 {
+                        lf = some(k)
+                        break
+                    }
+                }
+                let end = lf else {
+                    if n > MAX_INITIAL_LINE + 1 {
+                        self.close(i)
+                        return true
+                    }
+                    self.clients[i].chunks = some(state)
+                    return false
+                }
+                if end == 0 or self.clients[i].buf[end - 1] != 13 or end - 1 > MAX_INITIAL_LINE {
+                    self.close(i)
+                    return true
+                }
+                let size = chunk_size_line(self.clients[i].buf[..end - 1].copy()) else {
+                    self.close(i)
+                    return true
+                }
+                self.consume(i, end + 1)
+                if size == 0 {
+                    state.phase = ChunkPhase.Trailers
+                    state.trailers = 0
+                } else {
+                    state.phase = ChunkPhase.Data
+                    state.left = size
+                }
+                self.clients[i].chunks = some(state)
+                return true
+            },
+            ChunkPhase.Data => {
+                if n == 0 {
+                    self.clients[i].chunks = some(state)
+                    return false
+                }
+                let take = n.min(state.left)
+                if take > 0 {
+                    if not state.refused and state.total + take > MAX {
+                        state.refused = true
+                        self.net.write(self.clients[i].conn, String("HTTP/1.1 413 Request Entity Too Large\r\ncontent-length: 0\r\n\r\n").to_bytes())
+                    }
+                    state.total += take
+                    state.left -= take
+                    self.consume(i, take)
+                    if state.left == 0 {
+                        state.phase = ChunkPhase.End
+                    }
+                }
+                self.clients[i].chunks = some(state)
+                return true
+            },
+            ChunkPhase.End => {
+                if n < 2 {
+                    self.clients[i].chunks = some(state)
+                    return false
+                }
+                if self.clients[i].buf[0] != 13 or self.clients[i].buf[1] != 10 {
+                    self.close(i)
+                    return true
+                }
+                self.consume(i, 2)
+                state.phase = ChunkPhase.Size
+                self.clients[i].chunks = some(state)
+                return true
+            },
+            ChunkPhase.Trailers => {
+                if n == 0 {
+                    self.clients[i].chunks = some(state)
+                    return false
+                }
+                var lf: usize? = none
+                for k in 0..n {
+                    if self.clients[i].buf[k] == 10 {
+                        lf = some(k)
+                        break
+                    }
+                }
+                let end = lf else {
+                    if n > MAX_HEADER + 1 {
+                        self.close(i)
+                        return true
+                    }
+                    self.clients[i].chunks = some(state)
+                    return false
+                }
+                if end == 0 or self.clients[i].buf[end - 1] != 13 {
+                    self.close(i)
+                    return true
+                }
+                let line_len = end - 1
+                if state.trailers + line_len > MAX_HEADER {
+                    self.close(i)
+                    return true
+                }
+                state.trailers += line_len
+                if line_len > 0 {
+                    let line = decode_lossy(self.clients[i].buf[..line_len].copy(), 0, line_len)
+                    let (name, value) = line.split_once(":") else {
+                        self.close(i)
+                        return true
+                    }
+                    if not valid_header_name(name.copy()) or not valid_header_value(value.trim()) {
+                        self.close(i)
+                        return true
+                    }
+                }
+                self.consume(i, end + 1)
+                if line_len == 0 {
+                    self.clients[i].chunks = none
+                    if not state.refused {
+                        self.handle(i, state.head)
+                    }
+                } else {
+                    self.clients[i].chunks = some(state)
+                }
+                return true
+            },
+        }
     }
 
     // A request, through `AuthenticationHandler` then the handshake.
@@ -855,7 +1025,7 @@ impl Serving {
                 if (b & 0x80) == 0 {
                     break
                 }
-                if at >= MAX_HIXIE_LENGTH_DIGITS {
+                if at > MAX_HIXIE_LENGTH_DIGITS {
                     self.bye(i)
                     return true
                 }
@@ -1273,7 +1443,156 @@ pub fn read_head(bytes: List<u8>) -> Head? {
             }
         }
     }
+    // `HttpObjectDecoder.readHeaders` for Transfer-Encoding: only HTTP/1.1, the last coding
+    // chunked and only once, and never beside a Content-Length.
+    var encodings = List<String>()
+    for (k, v) in head.headers {
+        if k.to_lower_root() == "transfer-encoding" {
+            encodings.push(v.copy())
+        }
+    }
+    if not encodings.is_empty() {
+        if head.version.to_lower_root() != "http/1.1" {
+            head.invalid = true
+        }
+        var count = 0usize
+        var last_chunked = false
+        var any = false
+        for value in encodings {
+            for part in value.split(",") {
+                let token = part.trim()
+                if token.is_empty() {
+                    continue
+                }
+                any = true
+                last_chunked = token.to_lower_root() == "chunked"
+                if last_chunked {
+                    count += 1
+                }
+            }
+        }
+        if not any or not last_chunked or count != 1 {
+            head.invalid = true
+        }
+        if head.content_length != none {
+            head.invalid = true
+        }
+    }
     return some(head)
+}
+
+// A chunk-size line's bytes without CRLF, as Netty reads it: hex digits up to a signed int,
+// then optional BWS and RFC 9112 chunk extensions (a token name, optionally `= token` or a
+// quoted-string). None where the line can't be read that way.
+fn chunk_size_line(bytes: List<u8>) -> usize? {
+    var at: usize = 0
+    var size: u64 = 0
+    while at < bytes.len() {
+        let b = bytes[at]
+        var digit: u64 = 0
+        if b >= 48 and b <= 57 {
+            digit = u64(b - 48)
+        } else if b >= 65 and b <= 70 {
+            digit = u64(b - 65 + 10)
+        } else if b >= 97 and b <= 102 {
+            digit = u64(b - 97 + 10)
+        } else {
+            break
+        }
+        size = size * 16 + digit
+        if size > 2147483647 {
+            return none
+        }
+        at += 1
+    }
+    if at == 0 {
+        return none
+    }
+    var spaced = false
+    while at < bytes.len() and (bytes[at] == 32 or bytes[at] == 9) {
+        at += 1
+        spaced = true
+    }
+    if at == bytes.len() {
+        return if spaced { none } else { some(usize.wrap(size)) }
+    }
+    if bytes[at] != 59 {
+        return none
+    }
+    loop {
+        if bytes[at] != 59 {
+            return none
+        }
+        at += 1
+        while at < bytes.len() and (bytes[at] == 32 or bytes[at] == 9) {
+            at += 1
+        }
+        let name_start = at
+        while at < bytes.len() and token_unit(bytes[at]) {
+            at += 1
+        }
+        if at == name_start {
+            return none
+        }
+        while at < bytes.len() and (bytes[at] == 32 or bytes[at] == 9) {
+            at += 1
+        }
+        if at < bytes.len() and bytes[at] == 61 {
+            at += 1
+            while at < bytes.len() and (bytes[at] == 32 or bytes[at] == 9) {
+                at += 1
+            }
+            if at >= bytes.len() {
+                return none
+            }
+            if bytes[at] == 34 {
+                at += 1
+                var closed = false
+                while at < bytes.len() {
+                    let b = bytes[at]
+                    if b == 34 {
+                        at += 1
+                        closed = true
+                        break
+                    }
+                    if b == 92 {
+                        at += 1
+                        if at >= bytes.len() {
+                            return none
+                        }
+                        let e = bytes[at]
+                        if (e < 32 and e != 9) or e == 127 {
+                            return none
+                        }
+                        at += 1
+                        continue
+                    }
+                    if (b < 32 and b != 9) or b == 127 {
+                        return none
+                    }
+                    at += 1
+                }
+                if not closed {
+                    return none
+                }
+            } else {
+                let val_start = at
+                while at < bytes.len() and token_unit(bytes[at]) {
+                    at += 1
+                }
+                if at == val_start {
+                    return none
+                }
+            }
+            while at < bytes.len() and (bytes[at] == 32 or bytes[at] == 9) {
+                at += 1
+            }
+        }
+        if at == bytes.len() {
+            break
+        }
+    }
+    return some(usize.wrap(size))
 }
 
 // `HttpHeaderValidationUtil.validateToken`: an RFC 7230 `tchar`, which every header name's byte is.

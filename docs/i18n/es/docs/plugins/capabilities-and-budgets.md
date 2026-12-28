@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Por defecto (`require-trusted-plugins=false`), cualquier capacidad conocida indicada en `plugin.toml` se concede salvo que aparezca en `deny` en `plugins/capabilities.toml`. Cuando un plugin recibe automáticamente capacidades elevadas (fuera de las 9 básicas y sin concesión explícita), Calcite las registra al arrancar.
 
-Configura `require-trusted-plugins=true` en `calcite.properties` para el modo estricto. En modo estricto, 9 de las 32 capacidades se conceden solo con pedirlas, y las otras 23 requieren que el operador las conceda en `plugins/capabilities.toml`, donde `deny` revoca una capacidad:
+Configura `require-trusted-plugins=true` en `calcite.properties` para el modo estricto. En modo estricto, 9 de las 33 capacidades se conceden solo con pedirlas, y las otras 24 requieren que el operador las conceda en `plugins/capabilities.toml`, donde `deny` revoca una capacidad:
 
 ```toml
 [plugins.notes]
@@ -49,7 +49,7 @@ Un plugin que pide una capacidad que no se le concede se carga igualmente. La co
 
 Cuando las llamadas de un plugin en un tick han gastado su presupuesto de tick, sus llamadas siguientes en ese tick se omiten, sin fallo. Los mensajes y las tareas que se ejecutan una vez no se pierden: [esperan al tick siguiente](tasks-and-messages.md#messages).
 
-El plazo del tick del servidor es independiente del presupuesto del plugin. No se aplica a un comando dado en la consola o por RCON, que se ejecuta incluso en un tick retrasado. Si el plazo interrumpe una llamada antes de que el plugin agote su presupuesto, el servidor descarta los efectos pendientes de la llamada. La interrupción no cuenta como fallo ni desactiva el plugin, y la reproducción detiene la llamada en el punto registrado.
+El plazo del tick del servidor es independiente del presupuesto del plugin. No se aplica a un comando dado en la consola o por RCON, que se ejecuta incluso en un tick retrasado. Si el plazo interrumpe una llamada antes de que el plugin agote su presupuesto, el servidor descarta los efectos pendientes de la llamada. La interrupción no cuenta como fallo ni desactiva el plugin, y la reproducción detiene la llamada en el punto registrado. En un servidor que no da abasto, los plugins siguen teniendo la primera décima parte de cada tick, 5 ms a 20 ticks por segundo. El plazo no se aplica a un manejador de un evento que puede cancelar, al que se llama también en un tick retrasado, pero sí a uno `Observe`. El presupuesto del propio plugin sigue contando: una vez gastado, sus manejadores se omiten y lo que habrían podido cancelar ocurre, salvo que lo haya causado un paquete de un jugador.
 
 El operador fija los valores por defecto con `plugin-tick-budget-ms` (de 1 a 1000) y `plugin-worldgen-budget-ms` (de 1 a 60000) en `calcite.properties`, y los de un plugin en `plugins/capabilities.toml`, donde `tick-budget-ms` llega hasta 60000 y `worldgen-budget-ms` hasta 600000:
 
@@ -87,6 +87,8 @@ La llamada a un plugin de almacenamiento por el mundo que guarda tiene al menos 
 
 - **Nativo.** Cada llamada se ejecuta en un heap propio del plugin que admite hasta el límite y se vacía cuando la llamada vuelve. Una llamada que lo llena entra en pánico, lo que es un fallo. Lo que un plugin conserva entre llamadas vive en el host, como sus [datos y configuración](data-and-config.md), y en los handles de registro que fija en `on_load`. Un plugin con la capacidad `live` tiene además una [instancia live](live-instance.md), cuya memoria no se vacía.
 - **WebAssembly.** El límite se aplica a la memoria lineal de cada instancia, que se conserva entre llamadas y nunca se reduce. Las llamadas del plugin comparten una instancia, y un plugin de terreno tiene hasta 16 más para sus etapas de generación del mundo. El módulo no puede ampliar su memoria por encima del límite: un plugin en Calx entra en pánico, lo que es un fallo.
+
+Un plugin nativo escrito en otro lenguaje, como C o Rust, no tiene ninguno de estos límites. Sus llamadas se ejecutan en la memoria del propio servidor: no se cuenta combustible, no hay tope de memoria y lo que una llamada reserva no se libera cuando vuelve o falla. Una llamada que supera su presupuesto sí se detiene en la siguiente función del host a la que llama, pero deja como estaba lo que tenía abierto o bloqueado. Si no llama a ninguna, se ejecuta hasta el final, así que un bucle sin fin retiene el servidor hasta que `crash-hang-seconds` lo reinicia. Instala un plugin así solo si confías en su autor, o compílalo para WebAssembly, donde los límites valen para cualquier lenguaje.
 
 ## Fallos {#faults}
 

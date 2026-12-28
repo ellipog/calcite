@@ -9,7 +9,7 @@ Calcite er en server for Minecraft: Java Edition 26.4.1, skrevet fra bunnen av i
 
 [Last ned](https://calcitemc.com/nb/download) · [Dokumentasjon](https://calcitemc.com/nb/docs) · [Plugins](https://calcitemc.com/nb/plugins) · [Discord](https://calcitemc.com/discord)
 
-[English](../../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · Norsk · [Svenska](README.sv.md)
+[English](../../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · Norsk · [Svenska](README.sv.md) · [Deutsch](README.de.md) · [Polski](README.pl.md)
 
 ## Dette virker
 
@@ -45,19 +45,19 @@ På Linux:
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-Installasjonsprogrammet bruker nightlyer hvis du ikke velger stabile utgivelser. En nightly bygges hver natt av de nyeste endringene. En stabil utgivelse er for deg som heller vil ha en versjon som bare har fått feilrettinger en stund, enn de nyeste funksjonene. Du velger den med `-Release` på Windows og `--release` på Linux:
+Installasjonsprogrammet bruker nightlyer hvis du ikke velger stabile utgivelser. En nightly bygges hver natt av de nyeste endringene. En stabil utgivelse er for deg som heller vil ha en versjon som bare har fått feilrettinger en stund, enn de nyeste funksjonene. Installer den med den første av disse kommandoene på Windows eller den andre på Linux:
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+irm https://calcitemc.com/install-stable.ps1 | iex
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
 ```
 
 Du kan [bytte mellom de to](https://calcitemc.com/nb/docs/start#nightlies-and-stable-releases) senere.
 
-[Spill med venner](nb/docs/guide/friends.md) forklarer hvordan andre kobler til. Stegene under gjør det samme for hånd.
+[Minecraft-server for venner](nb/docs/guide/friends.md) forklarer hvordan andre kobler til. Stegene under gjør det samme for hånd.
 
 `eula=true` i disse kommandoene betyr at du godtar [Minecrafts EULA](https://aka.ms/MinecraftEULA) (lisensavtalen).
 
@@ -178,7 +178,7 @@ Calcite skal gjøre det samme som vanilla overalt der en spiller, en farm eller 
 
 ## Dokumentasjon
 
-**Kjør en server:** [Kom i gang](nb/docs/guide/start.md) · [Spill med venner](nb/docs/guide/friends.md) · [Innstillinger](nb/docs/guide/configuration.md) · [Docker og serverpaneler](nb/docs/guide/docker.md) · [Omstart, krasj og drift](nb/docs/hosting.md) · [Forhåndsgenerere chunker](nb/docs/pregen.md) · [Bak en proxy](nb/docs/guide/proxies.md) · [Konsollen](nb/docs/guide/console.md) · [Profilering](nb/docs/guide/profiling.md) · [Opptak og avspilling](nb/docs/guide/recording.md) · [Verdener og vanilla](nb/docs/guide/vanilla.md) · [Kart over verdener og generatorer](nb/docs/guide/maps.md)
+**Kjør en server:** [Kom i gang](nb/docs/guide/start.md) · [Minecraft-server for venner](nb/docs/guide/friends.md) · [Flytt fra vanilla eller Paper](nb/docs/guide/vanilla.md) · [Innstillinger](nb/docs/guide/configuration.md) · [Minecraft-server i Docker](nb/docs/guide/docker.md) · [Egg for Pterodactyl og Pelican](nb/docs/guide/pterodactyl.md) · [Omstart, krasj og drift](nb/docs/hosting.md) · [Slik fikser du lag på serveren](nb/docs/guide/lag.md) · [Profilering av lag på serveren](nb/docs/guide/profiling.md) · [Slik forhåndsgenererer du chunker](nb/docs/pregen.md) · [Bak en proxy](nb/docs/guide/proxies.md) · [Konsollen](nb/docs/guide/console.md) · [Opptak og avspilling](nb/docs/guide/recording.md) · [Kart over verdener og generatorer](nb/docs/guide/maps.md)
 
 **Skriv plugins:** [Din første plugin](nb/docs/plugins/first-plugin.md) · [Plugin-API-et, med alle guidene](nb/plugins/api/HOST_API.md) · [API-referanse](nb/docs/plugins/api/README.md) · [Pakking](nb/docs/plugins/packaging.md) · [WebAssembly](nb/docs/plugins/wasm.md) · [Testing](nb/docs/plugins/testing.md) · [Eksempler](nb/plugins/samples/README.md)
 

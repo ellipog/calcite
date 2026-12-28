@@ -13,6 +13,8 @@ El archivo de vanilla, leído igual que lo lee vanilla: en UTF-8, o ISO-8859-1 s
 
 Al iniciar, el servidor vuelve a escribir el archivo igual que vanilla, de modo que un servidor nuevo recibe todos los ajustes de vanilla con el valor predeterminado de vanilla. La única excepción es `white-list`, que es `true` en el de vanilla y `false` en el de Calcite ([por qué](../../../../../rig/differences/properties-whitelist-default.md)). Las claves que vanilla no lee se conservan tal cual.
 
+El [generador de server.properties](https://calcitemc.com/es/server-properties-generator) crea el archivo para un servidor nuevo, y el [editor de MOTD](https://calcitemc.com/es/minecraft-motd-editor) crea la línea `motd` y el icono.
+
 Qué hace cada ajuste:
 
 | Ajuste | Qué hace |
@@ -146,14 +148,14 @@ Para desactivarlo, pon `parallel-regions=false` en `calcite.properties` y reinic
 
 ## Idioma {#language}
 
-Los comandos propios de Calcite, los avisos en el juego (mensajes de reinicio y fallo en la barra rápida, motivos de reconexión y actualización, progreso de pregeneración) y la consola y registros propios de Calcite están disponibles en inglés (`en`), chino simplificado (`zh`), japonés (`ja`), español (`es`), portugués de Brasil (`pt`), noruego bokmål (`nb`) y sueco (`sv`).
+Los comandos propios de Calcite, los avisos en el juego (mensajes de reinicio y fallo en la barra rápida, motivos de reconexión y actualización, progreso de pregeneración) y la consola y registros propios de Calcite están disponibles en inglés (`en`), chino simplificado (`zh`), japonés (`ja`), español (`es`), portugués de Brasil (`pt`), noruego bokmål (`nb`), sueco (`sv`), alemán (`de`) y polaco (`pl`).
 
 Por defecto `calcite.properties` usa `language=auto`:
 
 - En el juego, cada jugador recibe los mensajes de Calcite en el idioma de su cliente de Minecraft (con respaldo en inglés para idiomas aún no traducidos).
 - Las terminales interactivas detectan la configuración regional del sistema (`LC_ALL`, `LC_MESSAGES`, `LANG`); las tuberías, los paneles de alojamiento y `logs/latest.log` conservan la compatibilidad con vanilla.
-- Configurar `language=es`, `zh`, `ja`, `pt`, `nb`, `sv` o `en` (o etiquetas como `es-ES`, `pt-BR`, `nb-NO` y `sv-SE`) fija el idioma del servidor.
-- Los operadores y la consola pueden cambiar de idioma en vivo con `/language [auto|en|zh|ja|es|pt|nb|sv]`.
+- Configurar `language=es`, `zh`, `ja`, `pt`, `nb`, `sv`, `de`, `pl` o `en` (o etiquetas como `es-ES`, `pt-BR`, `nb-NO` y `sv-SE`) fija el idioma del servidor.
+- Los operadores y la consola pueden cambiar de idioma en vivo con `/language [auto|en|zh|ja|es|pt|nb|sv|de|pl]`.
 - Cualquier mensaje de reinicio o fallo personalizado en `calcite.properties` se respeta tal cual sin traducirse.
 
 ## Heartbeat {#heartbeat}
@@ -164,7 +166,7 @@ Para contar servidores Calcite activos sin recopilar métricas, el servidor env�
 {"id":"123e4567-e89b-42d3-a456-426614174000"}
 ```
 
-No se envía nada más: sin datos de sistema o hardware, sin recuento ni nombres de jugadores, sin nombre de mundo, MOTD ni puerto. El receptor desactiva los registros de acceso HTTP, elimina las cabeceras de IP reenviadas y solo guarda `(id, last_seen)` para contar servidores únicos activos en una ventana de 90 minutos.
+No se envía nada más: sin datos de sistema o hardware, sin recuento ni nombres de jugadores, sin nombre de mundo, MOTD ni puerto. El receptor desactiva los registros de acceso HTTP, elimina las cabeceras de IP reenviadas y solo guarda `(id, last_seen)` para contar servidores únicos activos en una ventana de 90 minutos. También guarda el máximo de cada día. La [página de inicio](https://calcitemc.com/es) muestra ambos números.
 
 Se ejecuta en un hilo en segundo plano con tiempos de espera cortos, falla en silencio sin conexión y no se ejecuta en sesiones `--replay` ni del test rig. Para desactivarlo, configura `heartbeat=false` en `calcite.properties`.
 
@@ -273,6 +275,24 @@ Calcite guarda en `cache/plugins/packs/` una copia de cada paquete que sirve el 
 - **Ancho de banda:** Las descargas comparten la conexión del servidor con el juego. Entre todas reciben como máximo 80 MiB por segundo, y puede haber hasta 256 a la vez. Este es el límite que protege al servidor. El límite por dirección solo evita que un cliente ocupe todos los puestos.
 - **Reinicios:** Con `crash-keep-players` activado, una descarga continúa durante un reinicio en caliente. Sin él se corta, y el jugador tiene que empezarla de nuevo.
 - **Acceso:** El puerto del juego envía los paquetes por HTTP sin cifrar, y cualquiera que tenga la dirección de un paquete puede descargarlo.
+
+### Páginas web de plugins {#plugin-web-pages}
+
+Los plugins con la capacidad `web` pueden tener páginas web, como un mapa, en la dirección con la que entran los jugadores: `http://play.example.com:25565`. Las páginas están en el propio puerto del juego, así que no hay que abrir ningún otro. Si creas plugins, consulta [Páginas web](../plugins/web-pages.md).
+
+| Ajuste | Por defecto | Qué define |
+| --- | --- | --- |
+| `plugin-web` | `true` | Si los plugins pueden tener páginas web |
+| `plugin-web-url` | vacío | Dónde encuentran las páginas los navegadores, para cuando no pueden usar la dirección con la que entran los jugadores. Los enlaces que dan los plugins empiezan por ella. Si tiene una ruta, lo que reenvíe las solicitudes debe quitarla |
+| `plugin-web-bind` | vacío | Dirección y puerto propios para las páginas, como `0.0.0.0:8100`. Si está vacío, están en el puerto del juego. Si solo esta máquina llega a esa dirección, configura también `plugin-web-url` |
+| `plugin-web-connections-per-address` | `32` | Cuántas conexiones a las páginas puede tener a la vez una misma IP pública. `0` significa sin límite |
+
+- **HTTPS:** Las páginas se envían por HTTP sin cifrar, así que cualquiera que esté en el camino puede leerlas, incluidos los inicios de sesión. Para tener HTTPS, pon delante un servidor web como Caddy o nginx. Haz que reenvíe las solicitudes al puerto del juego o a `plugin-web-bind` sin cambiar la cabecera `Host`, y pon su dirección `https://` en `plugin-web-url`. Entonces todas las visitas parecen venir del servidor web.
+- **Velocity:** Los navegadores no llegan a las páginas a través del proxy. Pon en `plugin-web-url` una dirección que llegue directamente a este servidor, o un servidor web que le reenvíe las solicitudes.
+- **Seguridad:** Un plugin con `web` elige un programa de esta máquina al que podrán llegar las visitas. Con `require-trusted-plugins=true`, solo la reciben los plugins de `trusted-plugins` y los que tú autorices.
+- **Carga:** Las páginas tienen su propio hilo, así que las visitas no ralentizan el juego, pero comparten el ancho de banda del servidor. Entre todas tienen como máximo 1000 conexiones y 64 MiB de memoria para lo que espera a enviarse. En Linux y macOS, cada conexión usa dos descriptores de archivo. Calcite sube su propio límite para ellos, pero caben menos conexiones si `ulimit -Hn` es inferior a 2512.
+- **Reinicios:** Con `crash-keep-players` activado, las páginas siguen en pie tras un fallo y un reinicio en caliente en Linux y macOS. Sin él, las páginas abiertas se cortan y los navegadores tienen que volver a conectarse.
+- **Windows:** Las páginas del puerto del juego pueden tener que esperar a un tick largo. Con `plugin-web-bind`, no.
 
 ### El directorio de plugins {#the-plugin-directory}
 

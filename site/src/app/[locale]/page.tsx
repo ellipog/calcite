@@ -3,6 +3,7 @@ import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { Flyover } from '@/components/flyover';
 import { Bitmap } from '@/components/mark';
+import { ActiveServers } from '@/components/site/active-servers';
 import { Compatibility } from '@/components/site/compatibility';
 import { GenSteps } from '@/components/site/gen-steps';
 import { Band, SectionHead, Stats, type Stat } from '@/components/site/parts';
@@ -50,7 +51,7 @@ function Uptime({ locale }: { locale: Locale }) {
 		{ label: d.statCrashLabel, value: sec(panic.back[0]), note: t(d.statCrashNote, { runs: C.runs, worst: sec(panic.back[1]) }) },
 		{ label: d.statLostLabel, value: sec(C.rolled), note: t(d.statLostNote, { offRolled: sec(C.offRolled) }) },
 	];
-	if (C.noneLost) items.push({ label: d.statDupLabel, value: '0', note: t(d.statDupNote, { offDuplicated: C.offDuplicated }) });
+	if (C.noneLost) items.push({ label: d.statDupLabel, value: '0', note: t(d.statDupNote, C.offDuplicated) });
 	return (
 		<Band id="more">
 			<SectionHead
@@ -110,6 +111,7 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
 					<a className="hover:underline" key={id} href={`#${id}`}>{label} <span aria-hidden>↓</span></a>
 				))}
 			</nav>
+			<ActiveServers locale={locale} />
 			<Compatibility index={index} title={h.whatWorksToday} notes={h.preRelease}>
 				<div>
 					{guides.map(({ icon, path, label }) => (

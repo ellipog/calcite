@@ -351,7 +351,7 @@ En spiller tar resultatet av en craftingoppskrift.
 
 ## entity_spawn
 
-En entitet skal spawne. Avbryter du, spawner den ikke. Serveren utløser ikke denne hendelsen ennå.
+En entitet er på vei inn i en verden, uansett hva den kommer av. Avbryter du, kommer den ikke. Den er ikke der ennå: Bare hendelsens handlere kan lese den, og det de ber om, gjøres når den er på plass. Det som kommer tilbake med en lagret chunk eller en spiller, det som går gjennom en portal, og spillere utløser den ikke.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -364,7 +364,7 @@ En entitet skal spawne. Avbryter du, spawner den ikke. Serveren utløser ikke de
 
 ## entity_remove
 
-En entitet ble fjernet fordi den ble drept, forkastet eller despawnet. Serveren utløser ikke denne hendelsen ennå.
+En entitet er borte for godt: drept, forkastet eller despawnet. Hendelsen utløses etter mobenes turer i ticken, og bare handlerne kan fortsatt lese entiteten, slik den var da den forsvant. Det som lastes ut med chunken eller spilleren sin, det som går gjennom en portal, og spillere utløser den ikke.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -373,7 +373,7 @@ En entitet ble fjernet fordi den ble drept, forkastet eller despawnet. Serveren 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
-| `reason` | `str` | nei | Vanillas grunn til fjerning, for eksempel `killed` eller `discarded`. |
+| `reason` | `str` | nei | Vanillas grunn til fjerning: `killed`, også ved `/kill`, eller `discarded` for alt annet. |
 
 ## entity_damage
 
@@ -484,7 +484,7 @@ En eksplosjon skal ødelegge blokker og skade entiteter. Avbrytes den, stoppes a
 
 ## entity_target
 
-En mob velger et nytt mål. Serveren utløser ikke denne hendelsen ennå.
+En mob velger et nytt mål.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1248,3 +1248,66 @@ En spillregel har fått en ny verdi. Leveres ved neste plugin-barriere, i rekkef
 | `cause` | [`enum:StateCause`](types.md#statecause) | nei | Hva som endret den, det siste der det var flere. |
 | `before` | `str` | nei | Verdien før: `true`, `false` eller et heltall. |
 | `after` | `str` | nei | Verdien nå. |
+
+## player_advancement_awarded
+
+Hendelsen forteller hvilket kriterium som gjorde at spilleren fullførte et advancement. Den utløses før belønninger og kunngjøringer, som kan bli forsinket. Hvis advancementet trekkes tilbake og spilleren fullfører det på nytt, kommer et nytt varsel. Å gi samme kriterium to ganger har ingen effekt. Hendelsen utløses ikke hvis spilleren fullfører advancementet under et livekall fra en plugin, heller ikke når kriteriet gis med `live_player_grant`.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 82 | 1.27 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som fullførte advancementet. |
+| `advancement` | `str` | nei | Register-ID-en til advancementet, for eksempel `minecraft:story/root`. |
+| `criterion` | `str` | nei | Kriteriet som fullførte advancementet da spilleren fikk det. |
+
+## projectile_launch
+
+Hendelsen utløses før en spiller skyter en pil, avfyrer en rakett med armbrøst, kaster en trylledrikk, en enderperle, en snøball, en isball, et egg, en erfaringsflaske eller en vindladning, eller kaster ut en fiskekrok. Hvert skudd kan avbrytes for seg. Da opprettes ikke prosjektilet, og fortryllelsene som ellers ville blitt aktivert når det opprettes, uteblir. Bruken av gjenstanden teller fortsatt, med vanlig forbruk og slitasje på våpenet. Bare `velocity` kan endres. Det finnes ikke noe øyeblikksbilde for `projectile` før entiteten kommer inn i verdenen. En fiskekrok har ikke `item`. Å kaste en trefork utløser ikke hendelsen, og både inventaret og prosjektilet fungerer som vanlig. Hendelsen utløses heller ikke av skudd fra mobber eller dispensere, raketter som brukes for hånd, eller entiteter som tilkalles, overføres eller lastes inn.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 83 | 1.27 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som skyter ut prosjektilet. |
+| `projectile` | [`handle:entity`](README.md#handles) | nei | Prosjektilet som skal skytes ut. Det får tildelt et handle før det kommer inn i verdenen. |
+| `shooter` | [`handle:entity`](README.md#handles) | nei | Entitetshandlet for spilleren som skyter ut prosjektilet. |
+| `item` | `str` | nei | Register-ID-en til gjenstanden som brukes som prosjektil, eller stabelen prosjektilet ble laget fra, for eksempel `minecraft:arrow`. Utelates for fiskekroker. Valgfritt. |
+| `pos` | `vec3` | nei | Startposisjonen i blokker. |
+| `velocity` | `vec3` | ja | Starthastigheten i blokker per tick. Hver endret komponent må være et endelig tall fra og med -10 til og med 10. |
+
+## recipe_book_place
+
+En spiller valgte en oppskrift i oppskriftsboken, så serveren skal til å flytte gjenstandene deres til craftingrutenettet eller ovnen de har åpen. Den kommer også når de har for få gjenstander og bare ville sett hva som mangler. Avbrytes den, flyttes ingenting. Det kommer ingen `inventory_click` for dette. Den kommer også for `crafting_transfer`, når spilleren har gjenstandene og de gir en oppskrift.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 84 | 1.30 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nei | Det åpne inventaret. |
+| `recipe` | `str` | nei | Oppskriftens ID. |
+| `all` | `bool` | nei | Om de ba om så mange som får plass, med shift-klikk. |
+
+## player_attack_block
+
+En spiller venstreklikket på en blokk: spilleren begynner å grave i den, eller bryter den med en gang i kreativ modus eller når den ryker av ett slag. Det spørres før noe skjer med blokken, altså før en noteblokk spiller, redstone-malm lyser opp eller slageffektene til et verktøy kjører, og før `player_break_check`. Avbrytes den, blir blokken som den er, og gravingen avsluttes, så den brytes heller ikke av å holde knappen inne. Blokken og det som er i den, som teksten på et skilt, sendes til spilleren på nytt. Det spørres ikke for en blokk utenfor rekkevidde, i spawnbeskyttelsen eller utenfor verdensgrensen, for en som en beskyttelsesboks hindrer spilleren i å bryte, eller som er skjult for spilleren, eller når eventyrmodus ikke lar spilleren bryte den.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 85 | 1.41 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen spilleren er i. |
+| `pos` | `block_pos` | nei | Blokken. |
+| `face` | [`enum:Face`](types.md#face) | nei | Siden spilleren klikket på. |
+| `state` | `u32` | nei | Blokktilstandens kjøretids-ID. |
+| `item` | `item` | nei | Itemet i hovedhånden, utelatt hvis den er tom. Valgfritt. |

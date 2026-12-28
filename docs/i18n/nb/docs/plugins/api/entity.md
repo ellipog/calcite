@@ -224,7 +224,7 @@ Resultat: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Ett øyeblikksbil
 
 ## mob_navigate
 
-Ber en mob om å gå til et punkt. Som med `moveTo` for et mål finner navigasjonen veien og flytter moben. I `act` for `mob_ai`, og i `start`, `stop` og `tick` for et mål, gjelder det bare den aktive moben, og en annen gir `denied`. I `sense`, `can_use` og `can_continue` gir det `wrong_phase`. Verter fra 1.27 tar det også i andre regionkall, for enhver mob i regionen. Den følger det én gang, neste gang den tenker. Der gir noe som ikke er en mob, en enderdrage eller en mannequin `unsupported`, og det gjør også en mob som ikke følger stier: en slime, magmakube, svovelkube, ghast, glad ghast, fantom, vex, flaggermus, blekksprut, selvlysende blekksprut eller shulker. Tidligere verter gir `denied`.
+Ber en mob om å gå til et punkt. Som med `moveTo` for et mål finner navigasjonen veien og flytter moben. I `act` for `mob_ai`, og i `start`, `stop` og `tick` for et mål, gjelder det bare den aktive moben, og en annen gir `denied`. I `sense`, `can_use` og `can_continue` gir det `wrong_phase`. Verter fra 1.45 tar det også i andre regionkall, for enhver mob i regionen. Den følger det én gang, neste gang den tenker. Der gir noe som ikke er en mob, en enderdrage eller en mannequin `unsupported`, og det gjør også en mob som ikke følger stier: en slime, magmakube, svovelkube, ghast, glad ghast, fantom, vex, flaggermus, blekksprut, selvlysende blekksprut eller shulker. Tidligere verter gir `denied`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -244,7 +244,7 @@ Returnerer 0 når kallet lykkes.
 
 ## mob_stop
 
-Ber en mob om å forkaste ruten sin. I `act` for `mob_ai`, og i `start`, `stop` og `tick` for et mål, gjelder det bare den aktive moben, og en annen gir `denied`. I `sense`, `can_use` og `can_continue` gir det `wrong_phase`. Verter fra 1.27 tar det også i andre regionkall, for enhver mob i regionen. Den følger det én gang, neste gang den tenker. Der gir noe som ikke er en mob, en enderdrage eller en mannequin `unsupported`. Tidligere verter gir `denied`.
+Ber en mob om å forkaste ruten sin. I `act` for `mob_ai`, og i `start`, `stop` og `tick` for et mål, gjelder det bare den aktive moben, og en annen gir `denied`. I `sense`, `can_use` og `can_continue` gir det `wrong_phase`. Verter fra 1.45 tar det også i andre regionkall, for enhver mob i regionen. Den følger det én gang, neste gang den tenker. Der gir noe som ikke er en mob, en enderdrage eller en mannequin `unsupported`. Tidligere verter gir `denied`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -262,7 +262,7 @@ Returnerer 0 når kallet lykkes.
 
 ## mob_look_at
 
-Ber en mob om å snu hodet mot et punkt i vanlig tempo. I `act` for `mob_ai`, og i `start`, `stop` og `tick` for et mål, gjelder det bare den aktive moben, og en annen gir `denied`. I `sense`, `can_use` og `can_continue` gir det `wrong_phase`. Verter fra 1.27 tar det også i andre regionkall, for enhver mob i regionen. Den følger det én gang, neste gang den tenker. Der gir noe som ikke er en mob, en enderdrage eller en mannequin `unsupported`. Tidligere verter gir `denied`.
+Ber en mob om å snu hodet mot et punkt i vanlig tempo. I `act` for `mob_ai`, og i `start`, `stop` og `tick` for et mål, gjelder det bare den aktive moben, og en annen gir `denied`. I `sense`, `can_use` og `can_continue` gir det `wrong_phase`. Verter fra 1.45 tar det også i andre regionkall, for enhver mob i regionen. Den følger det én gang, neste gang den tenker. Der gir noe som ikke er en mob, en enderdrage eller en mannequin `unsupported`. Tidligere verter gir `denied`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -281,7 +281,7 @@ Returnerer 0 når kallet lykkes.
 
 ## mob_set_target
 
-Ber en mob om å velge et angrepsmål, som ved vanlig målvalg, eller gi slipp på det nåværende målet. Velger du noe moben ikke kan angripe, mister den målet. Det gjelder døde entiteter, spillere i creative eller spectator, ghaster, mål en jerngolem ikke angriper, og eieren av en tam mob. En mob med eier velger bare det en tam ulv ville valgt for eieren sin. Den velger verken eieren, en creeper, en ghast, en tam ulv med samme eier, andre tamme dyr eller hester, eller en spiller eieren ikke kan skade. Når eieren er frakoblet, velger den ingen spillere. Et utillatt mål gir likevel `ok` og lar moben stå uten mål. En creeper som får en geit som mål, beholder det gamle målet som i vanilla. I `act` for `mob_ai`, og i `start`, `stop` og `tick` for et mål, gjelder det bare den aktive moben, og en annen gir `denied`. I `sense`, `can_use` og `can_continue` gir det `wrong_phase`. Verter fra 1.27 tar det også i andre regionkall, for enhver mob i regionen. Den følger det én gang, neste gang den tenker. Der gir noe som ikke er en mob, en enderdrage eller en mannequin `unsupported`. Tidligere verter gir `denied`.
+Ber en mob om å velge et angrepsmål, som ved vanlig målvalg, eller gi slipp på det nåværende målet. Velger du noe moben ikke kan angripe, mister den målet. Det gjelder døde entiteter, spillere i creative eller spectator, ghaster, mål en jerngolem ikke angriper, og eieren av en tam mob. En mob med eier velger bare det en tam ulv ville valgt for eieren sin. Den velger verken eieren, en creeper, en ghast, en tam ulv med samme eier, andre tamme dyr eller hester, eller en spiller eieren ikke kan skade. Når eieren er frakoblet, velger den ingen spillere. Et utillatt mål gir likevel `ok` og lar moben stå uten mål. En creeper som får en geit som mål, beholder det gamle målet som i vanilla. I `act` for `mob_ai`, og i `start`, `stop` og `tick` for et mål, gjelder det bare den aktive moben, og en annen gir `denied`. I `sense`, `can_use` og `can_continue` gir det `wrong_phase`. Verter fra 1.45 tar det også i andre regionkall, for enhver mob i regionen. Den følger det én gang, neste gang den tenker. Der gir noe som ikke er en mob, en enderdrage eller en mannequin `unsupported`. Tidligere verter gir `denied`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -300,7 +300,7 @@ Returnerer 0 når kallet lykkes.
 
 ## mob_attack
 
-Ber en mob om å slå en entitet slik et nærkampmål gjør. Når det er mobens tur, slår den hvis entiteten er innenfor rekkevidde og synsfelt. Entiteter som `mob_set_target` ville avvist, som døde entiteter og spillere i creative, treffes ikke. Det samme gjelder entiteter utenfor rekkevidde eller synsfelt. Kallet gir likevel `ok`. Pluginen må selv sette ventetiden mellom slag. En mob med eier treffer bare mål som `mob_set_target` ville tillatt. Hvis en plugin har reservert typen til en tam ulv, krediteres ikke eieren for skaden. Mobs med angrepsskade uten nærkampangrep i vanilla, som guardian, evoker, illusioner, heks, wither, papegøye og kanin, slår med angrepsskaden sin. Slime og magmakube gjør skade etter størrelse. En creeper slår uten å gjøre skade. Mobs uten angrepsskade, som kyr og hester, og bittesmå slimer som ikke kan skade noe, gir `unsupported`. I `act` for `mob_ai`, og i `start`, `stop` og `tick` for et mål, gjelder det bare den aktive moben, og en annen gir `denied`. I `sense`, `can_use` og `can_continue` gir det `wrong_phase`. Verter fra 1.27 tar det også i andre regionkall, for enhver mob i regionen. Den følger det én gang, neste gang den tenker. Der gir noe som ikke er en mob, en enderdrage eller en mannequin `unsupported`. Tidligere verter gir `denied`.
+Ber en mob om å slå en entitet slik et nærkampmål gjør. Når det er mobens tur, slår den hvis entiteten er innenfor rekkevidde og synsfelt. Entiteter som `mob_set_target` ville avvist, som døde entiteter og spillere i creative, treffes ikke. Det samme gjelder entiteter utenfor rekkevidde eller synsfelt. Kallet gir likevel `ok`. Pluginen må selv sette ventetiden mellom slag. En mob med eier treffer bare mål som `mob_set_target` ville tillatt. Hvis en plugin har reservert typen til en tam ulv, krediteres ikke eieren for skaden. Mobs med angrepsskade uten nærkampangrep i vanilla, som guardian, evoker, illusioner, heks, wither, papegøye og kanin, slår med angrepsskaden sin. Slime og magmakube gjør skade etter størrelse. En creeper slår uten å gjøre skade. Mobs uten angrepsskade, som kyr og hester, og bittesmå slimer som ikke kan skade noe, gir `unsupported`. I `act` for `mob_ai`, og i `start`, `stop` og `tick` for et mål, gjelder det bare den aktive moben, og en annen gir `denied`. I `sense`, `can_use` og `can_continue` gir det `wrong_phase`. Verter fra 1.45 tar det også i andre regionkall, for enhver mob i regionen. Den følger det én gang, neste gang den tenker. Der gir noe som ikke er en mob, en enderdrage eller en mannequin `unsupported`. Tidligere verter gir `denied`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -371,3 +371,40 @@ int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 | `uuid` | [`layout:Uuid`](types.md#uuid) | UUID-en. |
 
 Resultat: [`handle:entity`](README.md#handles). Entiteten.
+
+## entity_filter
+
+Lager et filter for entiteter mens pluginen lastes inn, eller finner det den laget da med samme `spec`. En entitet slipper gjennom når den oppfyller alle nøklene som er gitt. `types` er en liste med ID-er for entitetstyper, der én holder. `type_tag` er en tagg for entitetstyper, uten `#`. `category` er en mob-kategori, for eksempel `monster`, `creature` eller `misc`. Uten nøkler slipper alle gjennom. ID-er uten navnerom er vanillas. En type eller tagg serveren ikke har, treffer ingenting og logges én gang. Tagger leses på nytt etter `/reload`. Returnerer `bad_argument` for en ukjent nøkkel eller kategori, `budget_exceeded` ved mer enn 64 filtre i én plugin, og etter innlasting `not_found` for et filter pluginen aldri laget. Filteret til en annen plugin gir `stale_handle`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 438 | 1.43 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `spec` | `bytes` | En sammensatt NBT-tagg med det som skal finnes: `types`, `type_tag` og `category`, alle valgfrie. |
+
+Resultat: [`handle:filter`](README.md#handles). Filteret. Samme `spec` gir alltid det samme.
+
+## entity_matches
+
+Om en entitet, spiller eller ikke, slipper gjennom et filter.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 440 | 1.43 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i denne regionen. |
+| `filter` | [`handle:filter`](README.md#handles) | Filteret, et av pluginens egne. |
+
+Resultat: `bool`. Om den slipper gjennom.

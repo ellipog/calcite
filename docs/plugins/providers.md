@@ -52,6 +52,8 @@ permissions = "ranks"
 
 A pin for a dimension beats the `*` pin. A pin naming a plugin that has no claim is logged and ignored.
 
+A `"worldgen"` claim that already replaced part of a world's chunks goes on before one with a higher priority. If a pin picks another one there, the server doesn't start until the world's list of generators is cleared. See [World generation](worldgen.md).
+
 ## Calls
 
 | Call | Returns | Fails with |

@@ -13,6 +13,8 @@ Vanilla's file, read as vanilla reads it: UTF-8, or ISO-8859-1 if it isn't, with
 
 As the server starts, it writes the file back as vanilla does, so a new server gets one with every setting vanilla has, at vanilla's default. The one exception is `white-list`, which is `true` in vanilla's and `false` in Calcite's ([why](../../rig/differences/properties-whitelist-default.md)). Keys vanilla doesn't read are kept as they are.
 
+The [server.properties generator](https://calcitemc.com/server-properties-generator) makes the file for a new server, and the [MOTD editor](https://calcitemc.com/minecraft-motd-editor) makes the `motd` line and the icon.
+
 What each setting does:
 
 | Setting | What it does |
@@ -146,14 +148,14 @@ To turn it off, set `parallel-regions=false` in `calcite.properties` and restart
 
 ## Language
 
-Calcite's own commands, in-game notices (restart and crash hotbar messages, rejoin and upgrade reasons, pregen updates), and Calcite-styled console UI and server logs are available in English (`en`), Simplified Chinese (`zh`), Japanese (`ja`), Spanish (`es`), Brazilian Portuguese (`pt`), Norwegian Bokmål (`nb`), and Swedish (`sv`).
+Calcite's own commands, in-game notices (restart and crash hotbar messages, rejoin and upgrade reasons, pregen updates), and Calcite-styled console UI and server logs are available in English (`en`), Simplified Chinese (`zh`), Japanese (`ja`), Spanish (`es`), Brazilian Portuguese (`pt`), Norwegian Bokmål (`nb`), Swedish (`sv`), German (`de`), and Polish (`pl`).
 
 By default `language=auto` in `calcite.properties`:
 
 - Each player in game sees Calcite messages in their Minecraft client's language, falling back to English if Calcite doesn't have it yet.
 - Interactive terminals detect the system locale (`LC_ALL`, `LC_MESSAGES`, `LANG`); pipes, hosting panels, and `logs/latest.log` stay vanilla-compatible.
-- Setting `language=zh`, `ja`, `es`, `pt`, `nb`, `sv`, or `en` (or tags like `zh-CN`, `pt-BR`, `nb-NO` and `sv-SE`) sets the server language explicitly.
-- Operators and the console can switch language live with `/language [auto|en|zh|ja|es|pt|nb|sv]`.
+- Setting `language=zh`, `ja`, `es`, `pt`, `nb`, `sv`, `de`, `pl`, or `en` (or tags like `zh-CN`, `pt-BR`, `nb-NO` and `sv-SE`) sets the server language explicitly.
+- Operators and the console can switch language live with `/language [auto|en|zh|ja|es|pt|nb|sv|de|pl]`.
 - Any custom restart or crash message edited in `calcite.properties` is kept verbatim instead of being localized.
 
 ## Heartbeat
@@ -164,7 +166,7 @@ To count active Calcite servers without collecting metrics, a server sends one s
 {"id":"123e4567-e89b-42d3-a456-426614174000"}
 ```
 
-Nothing else is sent: no OS or hardware info, no player count or names, no world name, no MOTD, and no port or address. The receiver disables HTTP access logging, strips forwarded IP headers, and stores only `(id, last_seen)` to count unique servers active within a 90-minute window.
+Nothing else is sent: no OS or hardware info, no player count or names, no world name, no MOTD, and no port or address. The receiver disables HTTP access logging, strips forwarded IP headers, and stores only `(id, last_seen)` to count unique servers active within a 90-minute window. It also keeps the highest count of each day. The [homepage](https://calcitemc.com/) shows both numbers.
 
 The heartbeat runs on a background thread with short timeouts, fails silently when offline, and never runs during `--replay` or test rig sessions. To disable it, set `heartbeat=false` in `calcite.properties`.
 
@@ -273,6 +275,24 @@ Calcite keeps a copy of each pack that the game's port serves, in `cache/plugins
 - **Bandwidth:** Downloads share the server's connection with the game. All of them together get at most 80 MiB per second, and at most 256 run at once. This is the limit that protects the server. The one per address only keeps one client from taking every place.
 - **Restarts:** With `crash-keep-players` on, a download goes on through a hot restart. Without it the download is cut, and the player has to start it again.
 - **Access:** The game's port sends packs over plain HTTP, and anyone who has a pack's address can download it.
+
+### Plugin web pages
+
+Plugins with the `web` capability can have web pages, such as a map, at the address players join by: `http://play.example.com:25565`. The pages are on the game's own port, so there's no other port to open. For plugin authors, see [Web pages](../plugins/web-pages.md).
+
+| Setting | Default | What it sets |
+| --- | --- | --- |
+| `plugin-web` | `true` | Whether plugins can have web pages |
+| `plugin-web-url` | empty | Where browsers find the pages, for when they can't use the address players join by. The links plugins give start with it. If it has a path, whatever passes the requests on has to take the path off |
+| `plugin-web-bind` | empty | An address and port of its own for the pages, such as `0.0.0.0:8100`. While this is empty, they're on the game's port. If only this machine reaches the address, set `plugin-web-url` too |
+| `plugin-web-connections-per-address` | `32` | How many connections one public IP address can have to the pages at once. `0` means no limit |
+
+- **HTTPS:** The pages come over plain HTTP, so anyone on the way can read them, sign-ins included. For HTTPS, put a web server such as Caddy or nginx in front. Have it pass requests on to the game's port or to `plugin-web-bind`, with the `Host` header unchanged, and set `plugin-web-url` to its `https://` address. All visitors then seem to come from the web server.
+- **Velocity:** Browsers can't reach the pages through the proxy. Set `plugin-web-url` to an address that reaches this server directly, or a web server that passes requests on to it.
+- **Safety:** A plugin with `web` picks a program on this machine that visitors can then reach. With `require-trusted-plugins=true`, only plugins in `trusted-plugins` and those you grant it to get it.
+- **Load:** The pages have a thread of their own, so visitors don't slow the game down, but they share the server's bandwidth. All pages together have at most 1,000 connections and 64 MiB of memory for what waits to be sent. On Linux and macOS each connection takes two file descriptors. Calcite raises its own limit for them, but there's room for fewer connections where `ulimit -Hn` is below 2,512.
+- **Restarts:** With `crash-keep-players` on, the pages stay up through a crash and a hot restart, on Linux and macOS. Without it, open pages are cut, and browsers have to connect again.
+- **Windows:** Pages on the game's port can be held up by a tick that takes long. With `plugin-web-bind` they aren't.
 
 ### The plugin directory
 

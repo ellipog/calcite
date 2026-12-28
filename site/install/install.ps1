@@ -1,15 +1,19 @@
 # Installs a Calcite server on Windows:
 #
 #     irm https://calcitemc.com/install.ps1 | iex
+#     irm https://calcitemc.com/install-stable.ps1 | iex
 #
-# It downloads the newest nightly from github.com/ellipog/calcite, or with -Release the newest
-# stable release, checks its SHA-256, unpacks it into %USERPROFILE%\calcite, asks a few questions
-# (the build, the server's name, who may join, Minecraft's EULA), puts a shortcut on the desktop and
+# The first gets the newest nightly from github.com/ellipog/calcite, or with -Release the newest
+# stable release. The second gets the newest stable release, or with -Nightly the newest nightly.
+# Both are this file, with another $defaultChannel (site/src/lib/install.ts).
+#
+# It checks the download's SHA-256, unpacks it into %USERPROFILE%\calcite, asks a few questions (the
+# build, the server's name, who may join, Minecraft's EULA), puts a shortcut on the desktop and
 # starts the server. No administrator rights are needed.
 #
-# Run it again to update the program. A server on a stable release gets the next one, and one on a
-# nightly the newest nightly. The world, the settings, the player lists and the plugins are never
-# replaced.
+# Run the first again to update the program. A server on a stable release gets the next one, and
+# one on a nightly the newest nightly. The world, the settings, the player lists and the plugins
+# are never replaced.
 #
 # The same file is setup.ps1 in the Windows archives, where start.cmd runs it with -FirstStart to
 # ask the questions before a new server's first start, and uninstall.cmd runs it with
@@ -23,8 +27,8 @@
 # This form works on every PC. Windows doesn't run a downloaded .ps1 file until that's allowed.
 #
 #   -Dir DIR         The folder to install in
-#   -Nightly         The newest nightly, which is what a new server gets without -Release
-#   -Release         The newest stable release
+#   -Nightly         The newest nightly, which is what a new server gets from install.ps1
+#   -Release         The newest stable release, which is what install-stable.ps1 gets
 #   -Build TAG       One build, such as nightly-2026-12-21 or 1.0.0, in place of the newest
 #   -Cpu KIND        auto, standard or legacy (for x86-64 processors without AVX2)
 #   -Set KEY=VALUE   server.properties settings for a new server, with commas between
@@ -64,6 +68,10 @@ param(
     $ProgressPreference = 'SilentlyContinue'
     # Windows PowerShell 5.1 may not offer TLS 1.2 by itself, which GitHub requires.
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+    # What to install when no option says. The site serves this as release in install-stable.ps1.
+    $defaultChannel = ''
+    if ($defaultChannel -eq 'release' -and -not $Nightly) { $Release = $true }
 
     $repo = 'https://github.com/ellipog/calcite'
     # Where the release list and the downloads come from. Set these for a mirror or a test.

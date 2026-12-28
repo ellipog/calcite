@@ -11,7 +11,7 @@ description: Hitta, installera, uppdatera, ta bort och återställ pluginer med 
 
 | Kommando | Vad det gör |
 | --- | --- |
-| `/plugin list` eller `/plugin` | Listar de installerade pluginerna: deras versioner, vilka som har en uppdatering, vilka butiken har dragit tillbaka och vad som väntar på en omstart |
+| `/plugin list` eller `/plugin` | Listar de installerade pluginerna: deras versioner, vilka som har en uppdatering, vilka som inte längre finns i butiken och vad som väntar på en omstart |
 | `/plugin browse [<page>]` | Listar pluginerna i butiken |
 | `/plugin search <words>` | Söker i butiken. Skriv `--page 2` sist för nästa sida |
 | `/plugin info <id>` | Visar en plugins utvecklare och versioner, vad den fungerar med, vad den behöver och vad den ber om |
@@ -61,6 +61,8 @@ Före varje installation, uppdatering och borttagning kopierar servern `plugins/
 `/plugin rollback confirm` lägger tillbaka båda mapparna som de var före den senaste ändringen, så data som pluginerna har sparat sedan dess går också tillbaka. Det som låg där sparas i `backups/plugins-replaced-<time>/`. Bara den senaste ändringen kan ångras så här. `/update rollback` gör samma sak om det senaste du gjorde var att ändra pluginer, och låter Calcites version vara. Om du bara har uppdaterat Calcite sedan dess lägger den tillbaka Calcite och låter pluginerna vara.
 
 Om en plugin inte läses in efter en omstart startar servern utan den, och loggen säger varför. Använd `/plugin rollback` för att få tillbaka den gamla versionen.
+
+Om en plugin genererar en del av din värld startar servern inte utan den, eller med en version som inte fortsätter från den gamla. Loggen säger hur du går vidare. Se [Världsgenerering](../plugins/worldgen.md).
 
 Servern raderar inte gamla säkerhetskopior.
 

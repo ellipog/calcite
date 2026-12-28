@@ -13,12 +13,13 @@ module server.entity_io
 
 import nbt.tag.{Tag}
 import server.chunk_jobs.{io_thread, pending_read}
+import server.holding.{HELD_ENTRY, Holding, PASSED, REFUSED, Retry}
 import server.log.{Entry}
 import server.unstored.{GoneBack, Unstored}
 import std.net.{Waker}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
-import storage.entities.{EntityChunk}
+import storage.entities.{EntityChunk, write_entities}
 import storage.region.{Compression, External, Stored}
 import storage.regions.{ChunkRead, encode_tag, encode_tag_cached, unpack_root}
 import storage.rescue.{Journal, JournalSetup, spatial_key}
@@ -78,6 +79,15 @@ pub enum Ask {
     /// The saver's atomic rescue-journal batch `seq` failed to write or sync; do not advance
     /// `durable`, and resolve any waiting `FlushAt` probes <= `seq` with `false` (CAL-1761).
     Failed(u64)
+    /// Has every chunk already permitted by `EntityGate` written, in its own log first where that can be:
+    /// what's permitted is in the saver's journal, which the world is about to be saved past (CAL-2984).
+    WriteAllowed(Sender<bool>)
+    /// Asks how much it holds to write (CAL-2984).
+    Held(Sender<Holding>)
+    /// Has it let go of so many bytes of what waits, the longest held first: there's no room for more.
+    LetGo(u64)
+    /// The world is saved past the rescue journal: from which second on a chunk's time has to be.
+    PastFrom(i32)
     /// The rescue journal's writes handed before the base of the full save numbered as given let
     /// go of: they're on the disk (CAL-1976).
     Prune(u64)
@@ -434,6 +444,13 @@ impl PendingEntityWrites {
         return go
     }
 
+    /// Has what the disk refused go again (CAL-2984).
+    fn retry(mut self) {
+        for i in 0..self.list.len() {
+            if self.list[i].need == REFUSED { self.list[i].need = 0 }
+        }
+    }
+
     fn rebuild_index(mut self) {
         self.at.clear()
         self.since = none
@@ -474,6 +491,16 @@ pub struct EntityIoState {
     gated: bool = false
     durable: u64 = 0
     gate_failed_from: u64 = 0
+    // Whether the world is saved past the rescue journal, so what the disk refuses is kept, and when it's
+    // tried again (CAL-2984).
+    past: bool = false
+    // Whether what the disk refuses is kept: past the journal, till the files are closed, as then each
+    // save is written or has failed.
+    keeps: bool = false
+    // The second that journal was marked: a chunk saved since has no earlier time, or it would count as
+    // older than what the journal has, should the clock be set back. A stop's saves among them.
+    past_from: i32 = 0
+    retry: Retry = Retry {}
     failed_writes: Set<i64> = Set<i64>()
     sync_failed: bool = false
     wal_failed: bool = false
@@ -748,7 +775,7 @@ impl EntityIoState {
             let pos = batch[i].0
             _ = self.pending_encoded.remove(chunk_key(pos.x, pos.z))
         }
-        write_out(mut self.storage, mut batch, mut self.done, self.waker, mut self.failed_writes, self.deterministic_saves)
+        write_out(mut self.storage, mut batch, mut self.done, self.waker, mut self.failed_writes, self.deterministic_saves, self.past_from)
         return true
     }
 
@@ -997,6 +1024,27 @@ impl EntityIoState {
         return true
     }
 
+    // Writes all that the saver's journal has, whether or not the thread's own log can be written. What that
+    // log can't take goes on being held, as it has to be in there should the journal go on, and so does what
+    // the disk refuses, as nothing else would write it once the world is saved past the journal (CAL-2984).
+    fn write_allowed(mut self) {
+        while self.flush_one_pending_region() {}
+        if not self.writes.has_ready(self.gated, self.durable) { return }
+        let journaled = self.journal_pending()
+        var batch = self.writes.take_ready_all(self.gated, self.durable)
+        var logged = List<Entry>()
+        let refused = self.store_batch(batch, mut logged).0
+        batch.reverse()
+        while let w = batch.pop() {
+            let key = chunk_key(w.pos.x, w.pos.z)
+            let fails = refused.contains(key)
+            if fails { self.failed_writes.insert(key) } else { self.failed_writes.remove(key) }
+            if fails or not journaled { self.writes.list.push(w) }
+        }
+        self.writes.rebuild_index()
+        self.tell(logged)
+    }
+
     // On close, drain held gated writes even if the rescue journal fails. Keep the failure
     // status for the remaining writes and outstanding probes.
     fn write_all_on_close(mut self) -> bool {
@@ -1034,18 +1082,103 @@ impl EntityIoState {
     }
 
     fn flush_batch(mut self, batch: own List<PendingEntityWrite>) {
+        if self.keeps {
+            self.write_past(batch)
+            return
+        }
+        var encoded = self.encoded(batch)
+        write_out(mut self.storage, mut encoded, mut self.done, self.waker, mut self.failed_writes, self.deterministic_saves, self.past_from, times_of(batch))
+    }
+
+    // The chunks of `batch` as their file has them.
+    fn encoded(mut self, batch: List<PendingEntityWrite>) -> List<(ChunkPos, List<u8>?)> {
         var encoded = List<(ChunkPos, List<u8>?)>()
         encoded.reserve(batch.len())
-        var times = List<(ChunkPos, Instant)>()
+        // Clearing a chunk that never was in its file leaves no time there, and a start would then put back
+        // the entities the journal has, so past that journal it's written as one with none.
+        let clears = not self.past or not self.decode_entities or not self.storage.is_anvil()
         for w in batch {
-            if let at = w.taken { times.push((w.pos, at)) }
+            let empty: Tag? = if clears { none } else { write_entities(w.pos, some(List<Tag>())) }
             let bytes: List<u8>? = match w.tag {
                 some(t) => some(encode_tag_cached(t, self.compression, mut self.nbt_buf, mut self.comp_buf)),
-                none => none,
+                none => if let t = empty { some(encode_tag_cached(t, self.compression, mut self.nbt_buf, mut self.comp_buf)) } else { none },
             }
             encoded.push((w.pos, bytes))
         }
-        write_out(mut self.storage, mut encoded, mut self.done, self.waker, mut self.failed_writes, self.deterministic_saves, times)
+        return encoded
+    }
+
+    // Writes `batch`: the chunks the disk refuses, and why it did the last of them.
+    fn store_batch(mut self, batch: List<PendingEntityWrite>, logged: mut List<Entry>) -> (Set<i64>, String) {
+        let second = if self.deterministic_saves { 0 } else { i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000).max(self.past_from) }
+        let encoded = self.encoded(batch)
+        let result = self.storage.write(encoded, second, mut logged, times_of(batch))
+        var refused = Set<i64>()
+        var last = String()
+        for (pos, why) in result.failed {
+            refused.insert(chunk_key(pos.x, pos.z))
+            last = "{why}"
+        }
+        return (refused, last)
+    }
+
+    // Writes `batch` once the world is saved past the rescue journal, which then has nothing of it: what the
+    // disk refuses goes on being held, and is tried again (CAL-2984).
+    fn write_past(mut self, batch: own List<PendingEntityWrite>) {
+        var logged = List<Entry>()
+        let (refused, why) = self.store_batch(batch, mut logged)
+        if not refused.is_empty() { self.retry.refused(self.now_ns(), why) }
+        // Another chunk that's written says nothing of those that were refused.
+        if refused.is_empty() and batch.any(|w| self.failed_writes.contains(chunk_key(w.pos.x, w.pos.z))) { self.retry.worked() }
+        let now = self.now_ns()
+        var left = batch
+        left.reverse()
+        while let w = left.pop() {
+            let key = chunk_key(w.pos.x, w.pos.z)
+            if refused.contains(key) {
+                self.failed_writes.insert(key)
+                self.writes.put_gated(w.pos, w.tag, w.tick, now, REFUSED, w.gen, w.taken)
+            } else {
+                self.failed_writes.remove(key)
+            }
+        }
+        self.tell(logged)
+    }
+
+    // What it holds to write, as `Holding` counts it.
+    fn holding(self) -> Holding {
+        var out = Holding { why: self.retry.why.copy() }
+        for w in self.writes.list {
+            out.bytes += HELD_ENTRY + if let tag = w.tag { tag_size(tag) } else { 0 }
+            if w.need == REFUSED { out.refused += 1 }
+        }
+        return out
+    }
+
+    // Lets go of so many `bytes` of what waits, the longest held first, as there's no room for more: each
+    // is a save that failed. That a chunk has no entities left is kept, as it takes no room and the server
+    // wouldn't say it again.
+    fn let_go(mut self, bytes: u64) {
+        let why = if self.retry.why.is_empty() { String("the rescue journal can't be written") } else { self.retry.why.copy() }
+        var logged = List<Entry>()
+        var taken: u64 = 0
+        var kept = List<PendingEntityWrite>()
+        var all = self.writes.take_all()
+        all.reverse()
+        while let w = all.pop() {
+            let size = if let tag = w.tag { HELD_ENTRY + tag_size(tag) } else { 0 }
+            if size == 0 or taken >= bytes or not self.gated or w.need <= self.durable {
+                kept.push(w)
+                continue
+            }
+            taken += size
+            self.failed_writes.insert(chunk_key(w.pos.x, w.pos.z))
+            logged.push(Entry.error("Failed to store entity chunk [{w.pos.x}, {w.pos.z}]: {why}"))
+            logged.push(Entry.error("Failed to save chunk {w.pos.x},{w.pos.z}").with_thrown("java.io.IOException: {why}"))
+        }
+        self.writes.list = kept
+        self.writes.rebuild_index()
+        self.tell(logged)
     }
 
     fn sync_instance(mut self) {
@@ -1477,6 +1610,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
     s.tell_lost()
     if not s.sealed {
         s.drain_asks(mut asks)
+        if s.retry.take_due(s.now_ns()) { s.writes.retry() }
         if let ask = s.finishing.take() {
             s.dirty_mem = true
             s.finish_step(ask)
@@ -1570,7 +1704,12 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             if not wait_for_ask {
                 return false
             }
-            if s.dirty_mem {
+            let due: u64? = if s.sealed { none } else { s.retry.left(s.now_ns()) }
+            if let left = due {
+                got = unsafe { asks.wait_for(left) }
+                // None before then: nobody is left to ask.
+                if got == none { return (s.retry.left(s.now_ns()) ?? 0) == 0 }
+            } else if s.dirty_mem {
                 got = unsafe { asks.wait_for(IDLE_TRIM_NANOS) }
                 if got == none {
                     s.dirty_mem = false
@@ -1812,8 +1951,34 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             s.gated = true
             s.durable = 0
             s.gate_failed_from = 0
+            s.past = false
+            s.keeps = false
+            // What was handed over before that has no record in the journal to wait for.
+            for i in 0..s.writes.list.len() { s.writes.list[i].need = 0 }
+        },
+        Ask.Held(to) => {
+            var reply = to
+            reply.send(s.holding())
+        },
+        Ask.LetGo(bytes) => s.let_go(bytes),
+        Ask.PastFrom(second) => s.past_from = s.past_from.max(second),
+        Ask.WriteAllowed(to) => {
+            s.write_allowed()
+            var reply = to
+            reply.send(true)
         },
         Ask.Durable(seq) => {
+            // Its own log is part of the journal that the world is saved past.
+            if seq == PASSED {
+                s.past = true
+                s.keeps = true
+                if let j = s.wal.take() {
+                    var log = j
+                    log.close()
+                }
+                s.wal_failed = false
+                s.wal_failed_at = none
+            }
             // Batches that failed before are in it too (CAL-2891).
             s.gate_failed_from = 0
             s.durable = s.durable.max(seq)
@@ -1886,6 +2051,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             }
         },
         Ask.Close => {
+            s.keeps = false
             let wrote = s.write_all_on_close()
             let good = s.finish_syncing() and wrote and s.base_good()
             while let (need, _, wto) = s.waiting_flushes.pop() {
@@ -1912,6 +2078,27 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
         },
     }
     return true
+}
+
+// About how many bytes `tag` takes in memory.
+fn tag_size(tag: Tag) -> u64 {
+    return 32 + match tag {
+        Tag.Str(s) => u64(s.len()),
+        Tag.ByteArray(all) => u64(all.len()),
+        Tag.IntArray(all) => u64(all.len()) * 4,
+        Tag.LongArray(all) => u64(all.len()) * 8,
+        Tag.List(all) => {
+            var size: u64 = 0
+            for each in all { size += tag_size(each) }
+            size
+        },
+        Tag.Compound(all) => {
+            var size: u64 = 0
+            for (name, each) in all { size += 48 + u64(name.len()) + tag_size(each) }
+            size
+        },
+        _ => 0,
+    }
 }
 
 struct EntityIoThread {
@@ -1992,10 +2179,19 @@ fn has_records(t: Tag) -> bool {
     return false
 }
 
+// When each save in `batch` was taken, where the store is told.
+fn times_of(batch: List<PendingEntityWrite>) -> List<(ChunkPos, Instant)> {
+    var times = List<(ChunkPos, Instant)>()
+    for w in batch {
+        if let at = w.taken { times.push((w.pos, at)) }
+    }
+    return times
+}
+
 // Writes the chunks held, each that fails logging vanilla's `Failed to store entity chunk` line.
-fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, done: mut Sender<EntityDone>, waker: Waker, failed_writes: mut Set<i64>, deterministic_saves: bool, times: List<(ChunkPos, Instant)> = []) {
+fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, done: mut Sender<EntityDone>, waker: Waker, failed_writes: mut Set<i64>, deterministic_saves: bool, from: i32, times: List<(ChunkPos, Instant)> = []) {
     var logged = List<Entry>()
-    let now = if deterministic_saves { 0 } else { i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000) }
+    let now = if deterministic_saves { 0 } else { i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000).max(from) }
     // Each that failed then reported, `reportChunkSaveFailure` (CAL-505): Anvil's write fails
     // every chunk of it at once, as a region file's write does.
     let result = storage.write(writes, now, mut logged, times)
@@ -2102,6 +2298,44 @@ impl EntityGate {
     /// it is answered no.
     pub fn failed(mut self, seq: u64) {
         self.notice(seq, true)
+    }
+
+    /// Asks the thread to write what the journal lets it, whether or not its own log can be written, saying
+    /// once it has: none where it hasn't started, with nothing written.
+    pub fn write_allowed(mut self) -> Receiver<bool>? {
+        if not self.has_started() { return none }
+        let reply = Receiver<bool>()
+        self.to.send(Ask.WriteAllowed(reply.sender()))
+        return some(reply)
+    }
+
+    /// Asks the thread how much it holds to write: none where it hasn't started.
+    pub fn holding(mut self) -> Receiver<Holding>? {
+        if not self.has_started() { return none }
+        let reply = Receiver<Holding>()
+        self.to.send(Ask.Held(reply.sender()))
+        return some(reply)
+    }
+
+    /// The world is saved past the journal, and nothing saved from now on may have a time before `second`.
+    pub fn past_from(mut self, second: i32) {
+        self.to.send(Ask.PastFrom(second))
+    }
+
+    /// Has the thread let go of `bytes` of the saves that wait, the longest held first.
+    pub fn let_go(mut self, bytes: u64) {
+        self.to.send(Ask.LetGo(bytes))
+    }
+
+    fn has_started(mut self) -> bool {
+        let held = self.before_start.take() else return true
+        var pending = held
+        var put = pending.sender()
+        let state = pending.wait()!
+        let started = state.started
+        put.send(state)
+        if not started { self.before_start = some(pending) }
+        return started
     }
 
     fn notice(mut self, seq: u64, failed: bool) {
@@ -2393,6 +2627,12 @@ impl EntityJobs {
         let came = self.gone_back.take()
         if let to = self.gone_back.ask() { self.to_asks.send(Ask.Again(to)) }
         return came
+    }
+
+    /// The world was saved past the rescue journal before this was opened, and no chunk may have a time
+    /// before `second` (CAL-2984).
+    pub fn past_from(mut self, second: i32) {
+        self.to_asks.send(Ask.PastFrom(second))
     }
 
     /// Holds entity writes until the saver reports the matching atomic journal batch durable,

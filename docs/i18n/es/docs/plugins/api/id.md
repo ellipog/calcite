@@ -48,7 +48,7 @@ Resultado: `str`. El ID con espacio de nombres.
 
 ## id_in_tag
 
-Si una entrada de registro está en una etiqueta, tal como la definen ahora los paquetes de datos. Por ahora solo para bloques en una llamada del proveedor `feature`: `unsupported` para todo lo demás. En una llamada live, `live_tag` tiene lo que hay en una etiqueta.
+Comprueba si una entrada del registro pertenece a una etiqueta según la definición actual de los paquetes de datos. Los registros sin tabla de etiquetas aquí (tablas de botín y dimensiones) devuelven `unsupported`; una etiqueta que el registro no tiene devuelve `not_found`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

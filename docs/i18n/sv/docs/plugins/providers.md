@@ -52,6 +52,8 @@ permissions = "ranks"
 
 En låsning för en dimension slår `*`-låsningen. En låsning som namnger en plugin som inte har något anspråk loggas och ignoreras.
 
+Ett `"worldgen"`-anspråk som redan har ersatt en del av en världs chunkar går före ett med högre prioritet. Om en låsning väljer en annan där startar servern inte förrän världens lista över generatorer har rensats. Se [Världsgenerering](worldgen.md).
+
 ## Anrop {#calls}
 
 | Anrop | Returnerar | Misslyckas med |

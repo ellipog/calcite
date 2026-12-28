@@ -13,6 +13,8 @@ Vanillas fil, lest slik vanilla leser den: UTF-8, eller ISO-8859-1 hvis den ikke
 
 Når serveren starter, skriver den filen tilbake slik vanilla gjør. En ny server får dermed en fil med alle innstillingene vanilla har, med vanillas standardverdier. Det eneste unntaket er `white-list`, som er `true` i vanilla og `false` i Calcite ([hvorfor](../../../../../rig/differences/properties-whitelist-default.md)). Nøkler som vanilla ikke leser, blir stående som de er.
 
+[Generatoren for server.properties](https://calcitemc.com/nb/server-properties-generator) lager filen til en ny server, og [MOTD-editoren](https://calcitemc.com/nb/minecraft-motd-editor) lager `motd`-linjen og ikonet.
+
 Dette gjør hver innstilling:
 
 | Innstilling | Hva den gjør |
@@ -146,14 +148,14 @@ Vil du slå det av, setter du `parallel-regions=false` i `calcite.properties` og
 
 ## Språk {#language}
 
-Calcites egne kommandoer, varsler i spillet (meldinger om omstart og krasj over hotbaren, beskjeden spillere får når de må koble til på nytt eller ved en oppgradering, fremdrift for forhåndsgenerering) og Calcites egen konsollvisning og serverlogger finnes på engelsk (`en`), forenklet kinesisk (`zh`), japansk (`ja`), spansk (`es`), brasiliansk portugisisk (`pt`), norsk bokmål (`nb`) og svensk (`sv`).
+Calcites egne kommandoer, varsler i spillet (meldinger om omstart og krasj over hotbaren, beskjeden spillere får når de må koble til på nytt eller ved en oppgradering, fremdrift for forhåndsgenerering) og Calcites egen konsollvisning og serverlogger finnes på engelsk (`en`), forenklet kinesisk (`zh`), japansk (`ja`), spansk (`es`), brasiliansk portugisisk (`pt`), norsk bokmål (`nb`), svensk (`sv`), tysk (`de`) og polsk (`pl`).
 
 Som standard står `language=auto` i `calcite.properties`:
 
 - Hver spiller i spillet ser Calcite-meldingene på språket til Minecraft-klienten sin, og på engelsk hvis Calcite ikke har det språket ennå. En klient på nynorsk (`nn_no`) får norsk bokmål.
 - Interaktive terminaler finner språket til systemet (`LC_ALL`, `LC_MESSAGES`, `LANG`). Pipes, hostingpaneler og `logs/latest.log` forblir kompatible med vanilla.
-- Du kan velge språk for serveren ved å sette `language` til `zh`, `ja`, `es`, `pt`, `nb`, `sv` eller `en`. Du kan også bruke språkkoder som `zh-CN`, `pt-BR`, `nb-NO` og `sv-SE`.
-- Operatører og konsollen kan bytte språk mens serveren kjører, med `/language [auto|en|zh|ja|es|pt|nb|sv]`.
+- Du kan velge språk for serveren ved å sette `language` til `zh`, `ja`, `es`, `pt`, `nb`, `sv`, `de`, `pl` eller `en`. Du kan også bruke språkkoder som `zh-CN`, `pt-BR`, `nb-NO` og `sv-SE`.
+- Operatører og konsollen kan bytte språk mens serveren kjører, med `/language [auto|en|zh|ja|es|pt|nb|sv|de|pl]`.
 - Egne meldinger om omstart eller krasj som du har skrevet i `calcite.properties`, vises ordrett og blir ikke oversatt.
 
 ## Heartbeat {#heartbeat}
@@ -164,7 +166,7 @@ For å telle aktive Calcite-servere uten å samle inn måledata sender en server
 {"id":"123e4567-e89b-42d3-a456-426614174000"}
 ```
 
-Ingenting annet sendes: ingen informasjon om operativsystem eller maskinvare, verken antall spillere eller navnene deres, ikke verdensnavnet, ikke MOTD og verken port eller adresse. Mottakeren slår av logging av HTTP-tilgang, fjerner videresendte IP-headere og lagrer bare `(id, last_seen)` for å telle unike servere som har vært aktive i løpet av et vindu på 90 minutter.
+Ingenting annet sendes: ingen informasjon om operativsystem eller maskinvare, verken antall spillere eller navnene deres, ikke verdensnavnet, ikke MOTD og verken port eller adresse. Mottakeren slår av logging av HTTP-tilgang, fjerner videresendte IP-headere og lagrer bare `(id, last_seen)` for å telle unike servere som har vært aktive i løpet av et vindu på 90 minutter. Den lagrer også det høyeste antallet for hver dag. [Forsiden](https://calcitemc.com/nb) viser begge tallene.
 
 Heartbeat-en kjører på en bakgrunnstråd med korte tidsavbrudd, gir ingen feilmelding når serveren er offline, og kjører aldri under `--replay` eller økter i testriggen. Vil du slå den av, setter du `heartbeat=false` i `calcite.properties`.
 
@@ -273,6 +275,24 @@ Calcite har en kopi av hver pakke som deles fra porten til spillet, i `cache/plu
 - **Båndbredde:** Nedlastingene deler serverens tilkobling med spillet. Til sammen får de høyst 80 MiB i sekundet, og høyst 256 kan pågå samtidig. Det er denne grensen som beskytter serveren. Grensen per adresse hindrer bare at én klient tar alle plassene.
 - **Omstart:** Når `crash-keep-players` er på, fortsetter en nedlasting gjennom en hot restart. Ellers blir den brutt, og spilleren må starte den på nytt.
 - **Tilgang:** Porten til spillet sender pakkene over HTTP uten kryptering, og alle som har adressen til en pakke, kan laste den ned.
+
+### Nettsider fra plugins {#plugin-web-pages}
+
+Plugins med rettigheten `web` kan ha nettsider, for eksempel et kart, på adressen spillerne kobler til: `http://play.example.com:25565`. Sidene er på porten til spillet, så du trenger ikke å åpne noen annen port. Lager du plugins, se [Nettsider](../plugins/web-pages.md).
+
+| Innstilling | Standard | Hva den styrer |
+| --- | --- | --- |
+| `plugin-web` | `true` | Om plugins kan ha nettsider |
+| `plugin-web-url` | tom | Hvor nettlesere finner sidene. Bruk den når de ikke kan bruke adressen spillerne kobler til med. Lenkene plugins gir, starter med den. Har den en sti, må det som sender forespørslene videre, ta bort stien |
+| `plugin-web-bind` | tom | En egen adresse og port for sidene, for eksempel `0.0.0.0:8100`. Er den tom, er sidene på porten til spillet. Når bare denne maskinen adressen, må du sette `plugin-web-url` også |
+| `plugin-web-connections-per-address` | `32` | Hvor mange tilkoblinger én offentlig IP-adresse kan ha til sidene samtidig. `0` betyr ingen grense |
+
+- **HTTPS:** Sidene sendes over HTTP uten kryptering, så alle på veien kan lese dem, innlogginger også. Vil du ha HTTPS, setter du en webserver som Caddy eller nginx foran. La den sende forespørslene videre til porten til spillet eller til `plugin-web-bind`, med `Host`-headeren uendret, og sett `plugin-web-url` til `https://`-adressen dens. Da ser det ut som om alle besøkende kommer fra webserveren.
+- **Velocity:** Nettlesere kan ikke nå sidene gjennom proxyen. Sett `plugin-web-url` til en adresse som går rett til denne serveren, eller til en webserver som sender forespørslene videre til den.
+- **Sikkerhet:** En plugin med `web` velger et program på denne maskinen som besøkende da kan nå. Med `require-trusted-plugins=true` får bare plugins i `trusted-plugins`, og de du gir rettigheten til, lov til det.
+- **Belastning:** Sidene har sin egen tråd, så besøkende gjør ikke spillet tregere, men de deler båndbredden til serveren. Alle sidene har til sammen høyst 1000 tilkoblinger og 64 MiB minne til det som venter på å bli sendt. På Linux og macOS bruker hver tilkobling to fildeskriptorer. Calcite hever sin egen grense for dem, men det er plass til færre tilkoblinger der `ulimit -Hn` er under 2512.
+- **Omstart:** Når `crash-keep-players` er på, holder sidene seg oppe gjennom et krasj og en hot restart på Linux og macOS. Ellers blir åpne sider brutt, og nettleserne må koble til på nytt.
+- **Windows:** Sider på porten til spillet kan måtte vente på en tick som tar lang tid. Med `plugin-web-bind` slipper de det.
 
 ### Pluginkatalogen {#the-plugin-directory}
 

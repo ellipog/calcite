@@ -9,7 +9,7 @@ Calcite は、[Calx](https://calxlang.com) でゼロから書かれた Minecraft
 
 [ダウンロード](https://calcitemc.com/ja/download) · [ドキュメント](https://calcitemc.com/ja/docs) · [プラグイン](https://calcitemc.com/ja/plugins) · [Discord](https://calcitemc.com/discord)
 
-[English](../../README.md) · [简体中文](README.zh-CN.md) · 日本語 · [Español](README.es.md) · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md)
+[English](../../README.md) · [简体中文](README.zh-CN.md) · 日本語 · [Español](README.es.md) · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md) · [Deutsch](README.de.md) · [Polski](README.pl.md)
 
 ## できること
 
@@ -45,19 +45,19 @@ Linux：
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-安定版を選ばない限り、インストーラーはナイトリーを使います。ナイトリーは毎晩、最新の変更からビルドされます。最新の機能よりも、しばらく修正だけを重ねてきたビルドを使いたい場合は、安定版が向いています。Windows では `-Release`、Linux では `--release` で選びます。
+安定版を選ばない限り、インストーラーはナイトリーを使います。ナイトリーは毎晩、最新の変更からビルドされます。最新の機能よりも、しばらく修正だけを重ねてきたビルドを使いたい場合は、安定版が向いています。Windows では次の 1 つ目、Linux では 2 つ目のコマンドでインストールします。
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+irm https://calcitemc.com/install-stable.ps1 | iex
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
 ```
 
 あとから[切り替える](https://calcitemc.com/ja/docs/start#nightlies-and-stable-releases)こともできます。
 
-ほかの人が参加する方法は[フレンドと遊ぶ](ja/docs/guide/friends.md)で説明しています。手動で行う手順は以下のとおりです。
+ほかの人が参加する方法は[フレンドと遊ぶマイクラサーバーの立て方](ja/docs/guide/friends.md)で説明しています。手動で行う手順は以下のとおりです。
 
 以下のコマンドの `eula=true` は、[Minecraft の EULA](https://aka.ms/MinecraftEULA) に同意することを意味します。
 
@@ -178,7 +178,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## ドキュメント
 
-**サーバーを動かす：** [はじめに](ja/docs/guide/start.md) · [フレンドと遊ぶ](ja/docs/guide/friends.md) · [設定](ja/docs/guide/configuration.md) · [Docker とホスティングパネル](ja/docs/guide/docker.md) · [再起動・クラッシュ・ホスティング](ja/docs/hosting.md) · [チャンクの事前生成](ja/docs/pregen.md) · [プロキシの背後での運用](ja/docs/guide/proxies.md) · [コンソール](ja/docs/guide/console.md) · [プロファイリング](ja/docs/guide/profiling.md) · [録画とリプレイ](ja/docs/guide/recording.md) · [ワールドとバニラ互換性](ja/docs/guide/vanilla.md) · [ワールドとジェネレーターの地図](ja/docs/guide/maps.md)
+**サーバーを動かす：** [はじめに](ja/docs/guide/start.md) · [フレンドと遊ぶマイクラサーバーの立て方](ja/docs/guide/friends.md) · [バニラや Paper からの移行](ja/docs/guide/vanilla.md) · [設定](ja/docs/guide/configuration.md) · [Docker で Minecraft サーバーを動かす](ja/docs/guide/docker.md) · [Pterodactyl と Pelican の egg](ja/docs/guide/pterodactyl.md) · [再起動・クラッシュ・ホスティング](ja/docs/hosting.md) · [サーバーのラグを直す方法](ja/docs/guide/lag.md) · [サーバーのラグを調べる](ja/docs/guide/profiling.md) · [チャンクを事前生成する方法](ja/docs/pregen.md) · [プロキシの背後での運用](ja/docs/guide/proxies.md) · [コンソール](ja/docs/guide/console.md) · [録画とリプレイ](ja/docs/guide/recording.md) · [ワールドとジェネレーターの地図](ja/docs/guide/maps.md)
 
 **プラグインを書く：** [初めてのプラグイン](ja/docs/plugins/first-plugin.md) · [プラグイン API（全ガイド）](ja/plugins/api/HOST_API.md) · [API リファレンス](ja/docs/plugins/api/README.md) · [パッケージ化](ja/docs/plugins/packaging.md) · [WebAssembly](ja/docs/plugins/wasm.md) · [テスト](ja/docs/plugins/testing.md) · [サンプル](ja/plugins/samples/README.md)
 

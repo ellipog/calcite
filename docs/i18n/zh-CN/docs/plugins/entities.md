@@ -55,6 +55,8 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 | --- | --- | --- |
 | `entity_snapshot(entity)` | 读取实体，如上所述。 | `stale_handle`、`out_of_region`。 |
 | `entities_in_box(world, box)` | 玩家按加入顺序排列，其余实体按 ID 排列。 | 方框中有任何区块在区域之外时返回 `out_of_region`。方框的最小角和最大角颠倒，或超过 1024 个区块时返回 `bad_argument`。 |
+| `entity_filter(spec)` | 返回 `spec` 所要求内容的过滤器。`spec` 是包含 `types`、`type_tag` 和 `category` 的 NBT 复合标签，均可省略。相同的 `spec` 总是得到同一个过滤器。[`@entity_filter`](events.md#entity-filters) 会调用它。 | 未知的键或类别、类型错误的值返回 `bad_argument`。字节不是 NBT 复合标签时返回 `bad_layout`。一个插件超过 64 个过滤器返回 `budget_exceeded`。加载之后，插件从未创建过的过滤器返回 `not_found`。 |
+| `entity_matches(entity, filter)` | 实体（无论是否为玩家）是否通过过滤器。 | 过滤器不属于本插件时返回 `bad_handle` 或 `stale_handle`。`out_of_region`。 |
 | `entity_spawn(world, kind, at, nbt)` | 将本区域内的召唤加入队列，与 `/summon` 相同，并返回句柄。`nbt` 是包含额外数据的 NBT 复合标签，也可以为空。 | 类型不能召唤，或和平难度不允许该类型时返回 `denied`。位置在世界之外，或 `nbt` 带有 `Passengers` 时返回 `bad_argument`。`out_of_region`。在 `mob_ai` 调用中返回 `wrong_phase`；死亡发生在实体刻更新期间时，在 `"player_death"` 处理函数中也返回 `wrong_phase`。 |
 | `entity_remove(entity)` | 移除非玩家实体，不杀死实体，也不掉落物品。 | 对玩家返回 `denied`。`out_of_region`。 |
 | `entity_teleport(entity, to)` | 传送本区域内的实体。玩家跨区域传送在屏障处交接。 | 位置在世界之外，或角度不是有限值时返回 `bad_argument`。世界句柄有问题时返回 `bad_handle` 或 `stale_handle`。在 `"player_teleport"` 处理函数中返回 `denied`。`out_of_region`。 |
@@ -106,14 +108,14 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## 给生物的命令 {#mob-orders}
 
-插件不必替换生物的 AI，也能告诉它做什么。在事件、任务和命令中，`mob_navigate`、`mob_stop`、`mob_look_at`、`mob_set_target` 和 `mob_attack` 可用于区域内的任何生物，需要 `providers` 能力和 1.27 及以后的宿主。下面的插件会让铁傀儡追击攻击其他玩家的玩家：
+插件不必替换生物的 AI，也能告诉它做什么。在事件、任务和命令中，`mob_navigate`、`mob_stop`、`mob_look_at`、`mob_set_target` 和 `mob_attack` 可用于区域内的任何生物，需要 `providers` 能力和 1.45 及以后的宿主。下面的插件会让铁傀儡追击攻击其他玩家的玩家：
 
 ```calx
 import calcite.{AbiError, BlockBox, Entity, RegionCtx, RegistryEntry, World}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event}
 
-@plugin(id: "golemguard", name: "Golem guard", version: "0.1.0", api: "1.27")
+@plugin(id: "golemguard", name: "Golem guard", version: "0.1.0", api: "1.45")
 pub struct GolemGuard {
     attacked: Attacked
 }

@@ -7,6 +7,8 @@ description: 查找玩家、读取玩家所在的位置，以及向玩家发送�
 
 插件用 `Player` 句柄指代玩家。处理函数从事件中获取句柄（`e.player("player")`），`server_players`、`player_by_name` 和 `player_by_uuid` 可以查找玩家。一个句柄代表一次会话：玩家离开后，`player_online` 返回否，其他调用以 `stale_handle` 失败。
 
+处于死亡界面的玩家仍然在线。其物品栏、饥饿值、经验和进度可以读取，但在玩家重生之前，更改这些内容或使用玩家实体的调用会以 `stale_handle` 失败。较旧版本的 Calcite 也会拒绝读取。
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -42,7 +44,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 插件在 `plugin.toml` 中申请 `events`、`player_admin` 和 `world_write` 能力，这些能力在申请后即授予。
 
-更改会排入队列，在处理函数返回时按顺序应用。同一调用中之后的读取已能看到其中大多数更改，因此在 `player_set_game_mode` 之后，`player_game_mode` 立即返回新模式。经验、前缀和皮肤等例外在下文注明。
+更改会排入队列，在处理函数返回时按顺序应用。同一调用中之后的读取已能看到其中大多数更改，因此在 `player_set_game_mode` 之后，`player_game_mode` 立即返回新模式。经验、前缀、后缀和皮肤等例外在下文注明。
 
 ## 区域 {#regions}
 
@@ -92,7 +94,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_show_experience(player, level, progress)` | 仅在该玩家的客户端显示另一个等级和经验条，例如倒计时。其经验不变。显示会保留到下次发送真实经验为止。显示 `player_experience` 读取的值即可恢复。 | 等级为负或进度不在 0 到 1 之间时返回 `bad_argument`。 |
 | `player_merchant_reset(player)` | 为玩家打开了交易界面的村民重新生成交易，方式与原版按职业和等级生成村民的首批交易相同，并连同价格显示给玩家。在调用返回时应用，前提是界面仍然打开。需要 `world_write`。哪些村民可以重置由插件决定：先读取 `player_merchant`。 | 没有打开交易界面时返回 `not_found`。流浪商人的返回 `bad_argument`。 |
 | `player_set_abilities(player, abilities)` | 更改玩家能力并发送给客户端。需要 `player_admin`。 | flags 大于 15、不可飞行却在飞行，或速度不在 0 到 1 之间时返回 `bad_argument`。 |
-| `player_kick(player, reason)` | 以某个原因断开玩家的连接。 | `unsupported`。 |
+| `player_kick(player, reason)` | 像 `/kick` 一样，附带原因断开玩家。断开操作会排队：发出调用的处理器或回调返回后，`player_kick` 会像 `/kick` 一样触发，取消则会让玩家留在这里。调用方可以在自己的 `player_kick` 处理器中看到结果。 | 如果原因不是 NBT 文本组件，则为 `bad_argument` 或 `bad_layout`；在 `"player_kick"` 或 `"player_transfer"` 处理器中为 `denied`；玩家正在离开时为 `stale_handle`。需要 `player_admin`。 |
 | `player_transfer(player, server, port)` | 将玩家发送到另一台服务器，与 `/transfer` 相同。发送会排队：发起调用的处理器或回调返回后，`"player_transfer"` 会像 `/transfer` 时一样触发，被取消则不发送。调用方在自己的 `"player_transfer"` 处理器中看到结果。需要 `player_admin`。 | `server` 为空或超过 32767 字节，或端口不在 1 到 65535 之间时返回 `bad_argument`。在 `"player_transfer"` 处理器中返回 `denied`。正在离开的玩家返回 `stale_handle`。 |
 | `player_connection(player)` | 玩家的连接，用于[自定义负载和原始数据包](raw-packets.md)。在 `player_login` 和 `configuration_start` 处理器中，也适用于事件所涉及的、尚未在线的玩家。 | 玩家不在线或正在离开时返回 `stale_handle`。 |
 | `connection_player(connection)` | 反向查找，在网络线程上使用：返回当前调用所针对的连接上的玩家，例如自定义负载的发送者。 | 在网络调用之外，或连接进入游戏之前返回 `wrong_phase`。 |
@@ -100,8 +102,6 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 `calcite.experience` 负责换算。`spendable(xp)` 返回玩家可花费的点数，`to_reach(level)` 返回达到某等级所需的点数，`needed(level)` 返回从某等级到下一级所需的点数，`from_points(points)` 返回这些点数对应的 `ExperienceStatus`。`spend(ctx, player, points)` 仅在玩家付得起时扣除点数，并返回是否已扣除。它看不到尚未提交的更改，因此每次调用中对每位玩家只使用一次。`drop_points(ctx, world, at, points)` 会掉落等值的经验球。
 
 传送会触发 `"player_teleport"`，并带有其 `cause`：命令、末影珍珠、紫颂果、传送门或插件。
-
-宿主尚未实现：`player_kick`。它返回 `unsupported`。
 
 ## 玩家封禁 {#player-bans}
 
@@ -156,10 +156,55 @@ pub fn tempban(ctx: GlobalCtx, who: Player, minutes: i32) -> Text ! Text {
 | `player_set_prefix(player, prefix)` | 在聊天、玩家列表和玩家头顶的标签中，于玩家名称前显示标记，直到用 `""` 清除。它既不改变队伍，也不改变签名聊天。需要 `virtual`。 | 超过 256 字节时返回 `bad_argument`。`stale_handle`。 |
 | `player_set_prefix_layer(player, prefix)` | 作用相同，用于 `[AFK]` 等临时前缀，与基础前缀分开保存。最新的层放在旧层和基础前缀之前。更新某一层时保留其位置，传入 `""` 只清除本插件的层。玩家断开连接，或插件卸载或重载时，层会消失。需要 `virtual`。 | 超过 256 字节时返回 `bad_argument`。`stale_handle`。 |
 | `player_prefix(player)` | 插件给玩家设置的前缀（包括各层），以 NBT 文本组件表示。不包括队伍和仍在排队的更改。 | `stale_handle`。 |
+| `player_set_suffix(player, suffix)` | 在聊天和玩家列表中，将标记文本显示在玩家名字之后，位于其队伍添加的内容之后。头顶标签是名字上方独立的一行，因此在那里它紧跟在前缀之后。它既不更改队伍，也不更改已签名的聊天。同一时间只显示一个插件的后缀：最后设置的会替换其他插件的，而 `""` 只清除本插件的后缀。需要 `virtual`。 | 超过 256 字节，或含有换行符等控制字符时返回 `bad_argument`。`stale_handle`。 |
+| `player_suffix(player)` | 插件给玩家设置的后缀，为 NBT 文本组件。不包含队伍的内容和仍在队列中的更改。 | `stale_handle`。 |
 | `player_set_op_level(player, level)` | 授予玩家 0 到 4 的管理员等级，直到该等级被清除、玩家断开连接或插件卸载。不修改 `ops.json`。需要 `session_op`。 | 不在 0 到 4 之间时返回 `bad_argument`。`stale_handle`。 |
 | `player_clear_op_level(player)` | 移除插件设置的管理员等级，恢复为玩家保存的等级。需要 `session_op`。 | `stale_handle`。 |
 
 `session_op` 在清单申请后即授予，除非管理员拒绝。设为 `require-trusted-plugins=true` 时，它需要在 `plugins/capabilities.toml` 中用 `grant` 授予，`trusted-plugins` 中的插件也不例外。见[能力](capabilities-and-budgets.md#capabilities)。
+
+前缀和后缀会一直保留，直到被清除、玩家离开或插件被禁用，插件重新加载后仍然保留。热重启也会使它们消失，而且之后不会触发 `"player_join"`。因此，请在玩家加入时、在 `"hot_restart_adopt"` 中以及每次玩家等级变化时设置这两项。设置与现有内容相同的值不会发送任何东西。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.attrs.{Access, on, permission, plugin}
+import calcite.kit.{Event, has_permission}
+
+@plugin(id: "badges", name: "Badges", version: "0.1.0", api: "1.26")
+pub struct Badges {
+    staff: Staff
+    member: Member
+    join: Join
+    back: Back
+}
+
+@permission("badges.staff", default: Access.Op)
+pub struct Staff {}
+
+@permission("badges.member", default: Access.Everyone)
+pub struct Member {}
+
+// `[Staff] Steve *` in chat and the tab list. Call it again when a rank changes.
+fn show(ctx: RegionCtx, player: Player) ! AbiError {
+    let staff = try has_permission(ctx, player, "badges.staff")
+    let member = try has_permission(ctx, player, "badges.member")
+    try ctx.player_set_prefix(player, if staff { "<red>[Staff]</red> " } else { "" })
+    try ctx.player_set_suffix(player, if member { " <gold>*</gold>" } else { "" })
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+
+// A hot restart brought them along without a join.
+@on("hot_restart_adopt")
+pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+```
 
 ## 标题、饥饿值与成书 {#titles-food-and-books}
 

@@ -122,7 +122,7 @@ pub fn delay(ctx: GlobalCtx, player: u64, home: own String) -> i32? ! AbiError {
 }
 ```
 
-Another plugin subscribes with `@on` and the event's plugin and name, and depends on that plugin so it loads first. The load fails if the event isn't there; with `optional: true` the handler is left out instead.
+Another plugin subscribes with `@on` and the event's plugin and name, and depends on that plugin so it loads first. The load fails if the event isn't there; with `optional: true` the handler is left out instead. The same goes for a built-in event that an older server doesn't have.
 
 ```calx
 import calcite.{AbiError, GlobalCtx}
@@ -149,13 +149,44 @@ Handlers run in the firer's scope, and only those whose context fits it: `Region
 
 A live reload keeps an event's ID and subscribers. The new version may add fields, but one that drops a field or changes its type or whether it's mutable isn't reloaded.
 
+## Entity filters
+
+Some events are about entities, and a plugin often cares about a few types only. `@entity_filter` on an empty struct says which, and `@on` takes the struct's name as its `filter`. The handler then runs for the entities that pass, and the others cost the plugin nothing.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{entity_filter, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "ledger", name: "Ledger", version: "0.1.0", api: "1.43")
+pub struct Ledger {
+    livestock: Livestock
+    lost: Lost
+}
+
+@entity_filter(types: "cow, sheep, pig")
+pub struct Livestock {}
+
+@on("entity_death", filter: "Livestock")
+pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
+    let animal = e.entity("entity") else return
+    let at = try ctx.entity_snapshot(animal)
+    try ctx.log(LOG_LEVEL_INFO, "livestock died at {at.x} {at.y} {at.z}")
+}
+```
+
+An entity has to meet each argument given. `types` is one or more entity type IDs, any of which will do. `type_tag` is an entity type tag, without its `#`. `category` is a mob category, such as `monster` or `creature`; `misc` is for what doesn't spawn by itself, such as items, boats, villagers and players. IDs without a namespace are vanilla's, and a plugin's own entity types work too. A type or tag the server doesn't have matches nothing, and is logged. Tags are read again after `/reload`. `Livestock.has(ctx, entity)` asks about one entity in any region call.
+
+`filter` works for `"entity_death"`, `"player_attack_entity"`, `"player_interact_entity"`, `"effect_apply"`, `"projectile_hit"` and `"portal_use"`. For `"projectile_hit"` it looks at the projectile, not at what it hits. In a plugin, a handler with a filter has its event and priority to itself, so give a second one another priority. A plugin can make up to 64 filters.
+
 ## Calls
 
 The attributes make these calls; a plugin without the SDK makes them itself.
 
 | Call | Returns | Fails with |
 | --- | --- | --- |
-| `event_subscribe` | Subscribes to an event at a priority, at load. `@on` calls it. | `missing_capability` for an event that [needs one](#events-that-need-another-capability) the plugin doesn't have, `conflict` for a second subscription at the same priority, `denied` for the plugin's own event, `not_found` for a plugin event nobody defined, `unsupported` for a built-in event this server doesn't have, `bad_argument` for a priority past `Observe`, `wrong_phase` after the load. |
+| `event_subscribe` | Subscribes to an event at a priority, at load. `@on` calls it. | `missing_capability` for an event that [needs one](#events-that-need-another-capability) the plugin doesn't have, `conflict` for a second subscription at the same priority, `denied` for the plugin's own event, `not_found` for a plugin event nobody defined, `bad_argument` for a built-in event this server doesn't have or a priority past `Observe`, `wrong_phase` after the load. |
+| `event_subscribe_filtered` | Subscribes to an event for the entities a [filter](#entity-filters) takes, at load. `@on` calls it for a `filter`. | As `event_subscribe`, and `bad_argument` for an event that takes no filter, `bad_handle` or `stale_handle` for a filter that isn't the plugin's. |
 | `event_cancel` | Cancels or uncancels the current event. | `denied` in an `Observe` handler, for an event that can't be cancelled, or to take back a veto of a `"player_break_check"` or `"block_break_check"`, `wrong_phase` outside an event handler. |
 | `event_cancelled` | Whether the current event is cancelled so far. | `wrong_phase` outside an event handler. |
 | `event_flags` | What the handler can do about the current event, as `EVENT_FLAG_` bits: whether it can cancel it or change a field, and whether it's cancelled so far. | `wrong_phase` outside an event handler. |
@@ -223,10 +254,12 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"command_preprocess"` | yes | `player`?, `command`* |
 | `"player_interact_block"` | yes | `player`, `pos`, `face`, `hand`, `item`? |
 | `"player_interact_entity"` | yes | `player`, `entity`, `hand` |
+| `"player_attack_block"` | yes | `player`, `world`, `pos`, `face`, `state`, `item`? |
 | `"player_attack_entity"` | yes | `player`, `entity` |
 | `"player_boxes_changed"` | no | `player`, `world`, `change` |
 | `"player_experience_gain"` | yes | `player`, `amount`*, `reason` |
 | `"player_level_change"` | no | `player`, `old_level`, `new_level` |
+| `"player_advancement_awarded"` | no | `player`, `advancement`, `criterion` |
 | `"player_use_item"` | yes | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
 | `"player_swing"` | no | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | yes | `player`, `old_slot`, `new_slot` |
@@ -236,11 +269,13 @@ A player a hot restart carried over gets `"hot_restart_adopt"` in place of `"pla
 
 Each `"player_join"`, `"player_kick"`, `"player_quit"`, `"player_transfer"` and `"hot_restart_adopt"` handler gets its own full tick budget. It is charged only to that player and is not skipped when the player's share is spent. A handler that exceeds its own limit can still fault the plugin.
 
-`"player_kick"` fires once per online target of `/kick` before disconnection. Cancelling keeps that player online and excludes them from the command result. An edited `reason` appears both on the disconnect screen and in command feedback. Bans, protocol errors, management disconnects and lost connections do not fire this event.
+`"player_kick"` fires once per online target of `/kick` before disconnection, and before a plugin's `player_kick` disconnects its player. Cancelling keeps that player online and excludes them from the command result; where a plugin queued the kick, the cancel drops the disconnect. An edited `reason` appears both on the disconnect screen and in command feedback. Bans, protocol errors, management disconnects and lost connections do not fire this event.
 
 `"player_quit"` fires when a player leaves. Changes a handler makes to that player, such as to their inventory or health, may or may not be saved, so don't count on them. Keep what must last in the plugin's own data.
 
 `"player_transfer"` fires before `/transfer` or a plugin's `player_transfer` call sends a player to another server. Cancelling it keeps the player here, and `/transfer` doesn't count them. A handler can change `host` and `port`; an empty host, or a port outside 1 to 65535, keeps the one before. A hot restart's own transfers don't fire it.
+
+In `net` scope, `player_kick` queues the request. The server fires the event after the callback returns and the connection is back in its slot. A kick handler can cancel the kick and call `player_transfer` to send the player elsewhere. Both handlers deny `player_kick`. Only the transfer handler denies `player_transfer`.
 
 `"player_move"` fires for each move packet that changes where the player is or which way they face, once the server has taken the move, and before `"player_move_block"`, which doesn't fire if it's cancelled. `to_yaw` and `to_pitch` are as the server keeps them, the yaw from -180 to 180 and the pitch from -90 to 90. Moves while riding or asleep, or while the server waits for a teleport's answer, don't fire it.
 
@@ -255,6 +290,34 @@ To hide a message from some players, set `excluded_recipients` to a list of play
 `"command_preprocess"` runs before a player's command, in their region. It also runs in the global instance for console commands, where `player` is missing. Its handler takes `u64` and gets both. Make the context for its calls from that token: `RegionCtx { token: token }` where `player` is there, and `GlobalCtx { token: token }` where it's missing. Cancelling skips the command. Changing `command` for the console needs the `console` capability. Write it without the `/` a player types. A `command` changed to start with a `/` runs only if a plugin's command has that name, such as `//set`. Otherwise it's skipped.
 
 Block, item and entity interactions run on the client's budget. Cancelling a block or entity interaction skips its normal action. In a `"player_interact_entity"` handler, `entity_snapshot` reads the entity that was clicked.
+
+`"player_attack_block"` is a left click on a block, before anything happens to it: before a note block plays, redstone ore lights up or the first crack shows. It comes once each time a player starts on a block, not for every tick they dig, and in creative for each block they break. Use it for a tool that marks or inspects blocks, or to keep a note block from playing. To keep a block from being broken, cancel `"player_break_check"` or use a [box](worlds-and-blocks.md#protect-log-and-edit-a-world), as a changed client can finish a dig it never started. In creative it also comes with a sword in hand, which breaks nothing there. Cancelling ends the dig. The player gets the block and what's in it back, and nobody else sees a crack. Their own client draws cracks for as long as they hold the button, which a server can't stop, and when it thinks the block is broken it starts again, so the event comes again. A spectator, or a player in adventure mode whose tool can't break the block, sends no more than a `"player_swing"`.
+
+Moving the player out of reach in the same world stops the hit. A move to another world takes effect after the click. Cancel the event as well if you want to stop the hit.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Text, str_field}
+import std.nbt.{Tag}
+
+@plugin(id: "wand", name: "Wand", version: "0.1.0", api: "1.41")
+pub struct Wand {
+    corner: Corner
+}
+
+// A golden axe marks blocks and breaks none.
+@on("player_attack_block")
+pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let at = e.get<BlockPos>("pos") else return
+    let Tag.Compound(item) = e.fields.find("item") else return
+    let ok(id) = str_field(item, ["id"]) else return
+    if id != some(String("minecraft:golden_axe")) { return }
+    try Event.cancel(ctx, true)
+    try ctx.player_send(player, try Text.plain("Corner at {at.x} {at.y} {at.z}").component(ctx), true)
+}
+```
 
 A client can send `"player_use_item"` for either hand, including after a block or entity interaction passes. It does not guarantee the player aimed at air. Check `hand`, `item` and `sneaking`. For a custom action set `handled` to true, which keeps the stack. Set `cooldown_ticks` (0 to 72000), with or without `handled`, to start a cooldown for the stack's normal group. It starts with the use and replaces the item's own cooldown. Cancellation takes priority and starts no cooldown. An empty hand, a spectator or a stack already on cooldown sends no event. The SDK's [item abilities](inventories.md#item-abilities) do these checks.
 
@@ -284,6 +347,7 @@ It fires after Curse of Vanishing items are gone and before anything drops. `dro
 | `"world_restore_result"` | no | `request`, `world`, `record` |
 | `"item_consumed"` | yes | `player`, `item` |
 | `"inventory_click"` | yes | `player`, `inventory`, `slot`, `button`, `action`, `carried`? |
+| `"recipe_book_place"` | yes | `player`, `inventory`, `recipe`, `all` |
 | `"virtual_menu"` | no | `uuid`, `view`, `key`, `phase`, `size`, `player`?, `slot`?, `button`?, `action`?, `carried`?, `inventory`? |
 | `"container_open"` | yes | `player`, `pos`?, `inventory` |
 | `"container_close"` | no | `player`, `inventory` |
@@ -373,13 +437,15 @@ Submit 1 to 1024 distinct `BreakTarget` entries with a position `pos` and exact 
 
 The server can queue 4096 batch targets in total. An invalid list queues nothing. A valid list can take several ticks and succeed only in part. The original 200-tick window, loaded chunks, region, reach, tool and protection checks still apply to each target.
 
-Batch slots are shared across plugins. Each player can queue up to 2048 targets at once. The server rotates through players one block at a time and keeps each player's tickets in order. Multiple tickets give no extra turns. If the queue is full, wait before submitting a smaller list. A rejected submission returns `budget_exceeded` without a ticket. Waiting does not extend the original deadline.
+Batch slots are shared across plugins. Each player can queue up to 2048 targets at once. The server rotates through players one block at a time and keeps each player's tickets in order. Multiple tickets give no extra turns. If the queue is full, wait before submitting a smaller list. A rejected submission returns `budget_exceeded` without a ticket. Waiting does not extend the original deadline. A player's batches also wait while that player digs another block, and end if the player breaks one directly. Single requests do not wait.
 
 The server handles up to 32 requested breaks per tick across all players, including up to 16 single requests. Split larger jobs across tickets. Parent indices are local to a ticket, so wait for a confirmed `mined` result before continuing a branch on another ticket. Submitting more work does not restart the 200-tick window. Plugins choose which neighbors to include.
 
 Starting next tick, call `poll_breaks(ctx, ticket, offset)` in a region or globally, or read `break_batch_result` directly. Start `offset` at zero. Each page has up to 64 settled `results` in submission order. Count only `mined` as success, but advance by `results.len()` including failures. On an empty page, keep the same offset and wait until the next tick. Stop when `complete()` is true, meaning the page ends at `count`, the total number submitted. Tickets belong to the plugin instance and expire 200 ticks after completion. A reload or an expired ticket can give `not_found`. Never retry a break just because its result is missing.
 
 `"inventory_click"` runs on the client's budget. Cancelling it resends the menu and cursor without applying the click. Its inventory is a read-only snapshot in menu slot order, valid only in that handler. `slot` is -999 for a click outside the window, and `carried` is the stack on the cursor, missing when there is none.
+
+`"recipe_book_place"` runs before the recipe book moves a player's items into the crafting grid or furnace they have open, which `"inventory_click"` doesn't hear of. Cancelling it moves nothing. It comes even where the player has too few items, as the book then only shows what's missing. `all` is true for a shift-click, which asks for as many as fit. `inventory` has the slots of the open menu, as in `"inventory_click"`. A plugin that keeps a player's items in place needs both events. It also runs before a plugin's `crafting_transfer` moves anything, with the recipe the items would make.
 
 `"player_attack_entity"` fires before a player's own hit on any entity they can reach, including players, item frames, armor stands and vehicles. It doesn't fire for projectiles.
 
@@ -388,6 +454,10 @@ Starting next tick, call `poll_breaks(ctx, ticket, offset)` in a region or globa
 `"player_experience_gain"` fires when a player picks up an orb (`reason` is `orb`) or gets the experience of a harvest with `instant_xp` (`mining`), after Mending takes its share. Set `amount` to a whole number of at least 0, such as twice as much for a booster. Cancelling gives nothing, but the orb is still used up. Changes a handler asks for apply after the current step. Experience from commands, advancements and plugins doesn't fire it, so a handler can give experience without being called again.
 
 `"player_level_change"` fires when a player's level changes for any reason, at the next plugin barrier. Several changes in between arrive as one, from `old_level` to `new_level`, so levels can be skipped. Dying and losing the levels fires it on respawn. Joining doesn't fire it.
+
+`"player_advancement_awarded"` fires when a criterion completes an advancement, before rewards and announcements, which may be delayed. `advancement` is the registry ID and `criterion` names the final criterion. Revoking and completing the advancement again fires the event again. Duplicate grants and completions during live plugin calls, including `live_player_grant`, do not fire it.
+
+The usual client budgets apply. If a budget runs out, a handler can miss the notification. During this event, `inventory_set` on the event player’s inventory returns `STATUS_CONFLICT`. Schedule inventory changes for after the action.
 
 API 1.4 can update buttons without reopening the screen. Subscribe to `"virtual_menu"` with `events` and `virtual`. In the callback that calls `inventory_open_virtual`, call `inventory_track_virtual(inventory, key)` once. Save the returned `view` with the player's UUID. Different players may use the same `key`.
 
@@ -422,15 +492,24 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 | `"player_equipment_changed"` | no | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | no | `entity`, `world`, `pos`, `state`, `dropped` |
 | `"projectile_hit"` | yes | `projectile`, `entity`?, `pos`? |
+| `"projectile_launch"` | yes | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`* |
 | `"explosion"` | yes | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | yes | `entity`, `target`*? |
 | `"portal_use"` | yes | `entity`, `from`, `to` |
 
-`"entity_spawn"`, `"entity_remove"` and `"entity_target"` load but never fire yet.
+At the next plugin barrier, `"entity_target"` compares the target before the first change in a mob’s turn with its current target. No event fires if they match. Cancellation restores the old target if still available, otherwise clears it. It cannot undo an attack the mob already made.
 
 `"entity_damage"` fires when a player or a mob is about to be hurt. It isn't immune to the hit, and its shield, armor and damage cooldown have done nothing yet. Cancel it and the hit never came: no damage, push, sound or cooldown. `amount` is what the hit deals before a shield and armor. `knockback` is the push that comes with the damage, 0.4 or 0, without the extra push of a sprint, an enchantment or an explosion. Set either to a finite number, at least 0. A hit the cooldown ignores doesn't fire it, so standing in lava doesn't fire it every tick, and for a stronger hit during the cooldown `amount` is only what's past the last hit. The hits after are measured against the hit as it came, whatever a handler made of it. Damage a plugin deals with `entity_damage` fires it too, and so does what a [live instance](live-instance.md) hurts, except for the live instance's own plugin. `/kill` and the void fire it too, so a handler that cancels every hit stops those as well. `attacker` is the entity that caused the hit, such as the archer for an arrow, and handlers can read it. An arrow nobody shot is its own `attacker`. It's left out when nothing caused the hit or when what did is gone. Where a plugin claims `invulnerability`, a hit on a player fires it during the cooldown as well, as the claim decides later. Armor stands, boats, minecarts, hanging entities, end crystals, items and custom entities don't fire it. A custom entity has a [`hurt` callback](registries.md) of its own. To change armor, shields or the cooldown, claim the [`"combat"` provider](providers.md#combat).
 
 `"entity_death"` fires when a mob dies. `killer` is the player who hurt it in the last 100 ticks, and `weapon` what they held as it died. `source`, `attacker` and `direct` read as in `"player_death"`. Changing `drops` and `xp` changes what falls. The server may send its own death message, such as the one a pet's owner gets, before or after this event, so don't count on the order. A player's death fires `"player_death"` instead.
+
+`"entity_spawn"` fires before an entity comes into a world, whatever brings it: a mob, a drop, an arrow, a boat, a falling block or lightning. `reason` is a [`SpawnReason`](api/types.md#spawnreason). The entity isn't there yet: only the event's handlers can read it, with `entity_snapshot`, and `entities_in_box` doesn't find it. They can change it as they can any other, which is done once it's there. For a falling block, TNT, a golem or a wither, `entities_in_box` returns `unsupported`. A mount and its rider each fire one. It doesn't fire for players, for what comes back with a saved chunk or with a player, or for what goes through a portal. Nor does it fire during a call of a [live instance](live-instance.md) or for a chunk that a plugin's call loads.
+
+Cancel it and the entity doesn't come. What brought it isn't given back: an egg, a boat or an arrow is used up, the parents have bred, a spawner waits its usual time, and a drop or its experience is lost. To change drops, use `"item_drop"` and the `drops` of `"block_break"` and `"entity_death"`. What the entity would have been made of stays: a mob about to turn into another stays as it is and starts its wait over, and the blocks of a falling block, TNT, a golem or a wither stay where they are. `/summon` fails. `unstable` TNT that a player breaks is gone either way, a piglin still drops what it carries, and a refused raider counts as beaten.
+
+An entity a handler spawns fires the event too. What handlers of any event ask for because of that one waits for the next tick, which does at most 256 such spawns in each world, so handlers that spawn something for every spawn don't hold up a tick. After 16 in a row, or with 4,096 waiting, the rest is skipped and logged. What happens on its own in a later tick counts anew, such as sand that falls, and so does what an `"entity_remove"` handler spawns, so limit those yourself.
+
+`"entity_remove"` fires once an entity is gone for good. `reason` is `killed` where it was killed, `/kill` included, and `discarded` for all else, such as a mob that despawned, an item that was picked up or a mob that turned into another. It fires after the mobs' turns in that tick, and only its handlers can still read the entity, as it was when it went. It doesn't fire for players, for what's unloaded with its chunk or its player, or for what goes through a portal.
 
 `"explosion"` fires before an explosion breaks blocks and hurts entities. Take blocks out of `blocks` to spare them; any you add are ignored. Changing `power` works the blocks out again, and `blocks` is then ignored. Cancelling stops all of it, its sound included. `cause` is numbered as in [`world_guards_set`](api/world.md#world_guards_set), which keeps explosions off a place without a call.
 
@@ -452,6 +531,12 @@ For a saved player track, give `progression.Track` a stable key and increasing c
 `"entity_heal"` runs when a hurt player or mob is about to heal. `reason` is `eating` for food, saturation and what a player gives a mob, such as an iron golem's ingot, `peaceful` for the Peaceful difficulty, `regen` for Regeneration and for a mob that heals by itself, such as a wither, an allay, a horse or a happy ghast, `magic` for instant health, or `wither` when a wither skull they shot kills something. Set `amount` to a finite number of health points, at least 0. Health still stops at the maximum. Cancelling stops only the healing: the drink or food is still used up and natural healing still costs saturation or food. Changes a handler asks for apply after the current step. A plugin's own `entity_heal` call and players and mobs at full health don't fire it. Armor stands and an ender dragon healed by its crystals don't fire it either.
 
 `"projectile_hit"` fires when an arrow, trident, thrown item, fireball, wind charge, shulker bullet, llama spit, fishing hook or firework rocket meets an entity or a block, before anything comes of it. `entity` is what it met, which can be a player, and for an ender dragon the dragon, whichever part is hit. Otherwise `pos` is the block. Cancelling a hit on an entity lets the projectile fly on past that entity for good. Cancelling a hit on a block leaves the block alone. A thrown item, fireball, bullet or spit is then gone without its effect, an arrow, trident or hook still stops there, and a rocket flies on. An arrow that meets several entities fires the event for each. A hook lying on a block, or a rocket pressed against one, fires it every tick. The world border doesn't fire it. What a handler changes in the world changes after the hit.
+
+`"projectile_launch"` fires before a player launches an arrow, crossbow rocket, thrown potion, ender pearl, snowball, ice ball, egg, experience bottle, wind charge or fishing hook. You can cancel each shot separately. Cancelling prevents the projectile from spawning and skips enchantment effects that run on spawn. The item use still counts, including item consumption and weapon wear.
+
+`shooter` is the player’s entity handle. The `projectile` handle has no snapshot until the entity enters the world. A fishing hook has no `item`. Only `velocity` can change, in blocks per tick, each part from -10 to 10. Thrown tridents, eyes of ender, mob shots, dispensers, rockets used by hand, summons, transfers and loads do not fire this event.
+
+The usual client budgets apply. If a budget runs out and a handler that could cancel the shot is skipped, the server can block the launch. The item use still counts. During this event, `inventory_set` on the event player’s inventory returns `STATUS_CONFLICT`. Schedule inventory changes for after the action.
 
 `"portal_use"` runs once when a player or another entity is about to go through a Nether portal, end portal or end gateway, or a player clicks one as a spectator. It fires before the way out is built, so cancelling leaves no new portal, End platform or gateway exit. A cancelled player who walked in has to step out of the portal and wait 10 ticks before trying again. Other entities have to stay out for 300 ticks, boats, minecarts and mobs a player rides for 10, and projectiles for 2. What rides an entity goes along without an event of its own, players too. To send the player elsewhere, cancel and call `player_teleport`, which ends the trip. For another entity, cancel and call `entity_teleport`. Use `"player_teleport"` with cause `portal` when you need the exact exit. The end credits and trips the `allow_entering_nether_using_portals` game rule blocks don't fire it.
 
@@ -550,7 +635,7 @@ After the world phase and before the barrier, `"tick_end"` runs once per active 
 
 `"server_started"` fires once after startup completes. `"server_stopping"` fires before plugins unload and before the final save on stop or transfer shutdown. A hot handoff does not fire `"server_stopping"` during its reversible freeze. `"player_quit"` does not fire for players who are online when the server stops, with or without a transfer, so save what you keep for them in `"server_stopping"` or `on_unload` too. Both events use the global instance, and each handler has the 5 seconds `on_load` has. `game_port` is the port Java clients connect to, and is there only when the server uses its local identity provider and knows the port.
 
-`"chunk_load"` fires when a region-owned chunk first becomes full. `generated` is true for fresh terrain and false for a chunk read from disk. `"chunk_unload"` fires before the server drops a previously full chunk during play, not when it only loses full status or when the server shuts down. Both handlers receive `world` and `chunk`, can inspect the chunk during the callback, and run on its region's tick budget. Unclaimed (`GLOBAL`) chunks do not fire either event. With no listeners, chunk processing is unchanged; recordings replay the callbacks in order.
+`"chunk_load"` fires when a region-owned chunk first becomes full. `generated` is true for fresh terrain and false for a chunk read from disk. `"chunk_unload"` fires before the server drops a previously full chunk during play, not when it only loses full status or when the server shuts down. Both handlers receive `world` and `chunk`, can inspect the chunk during the callback, and run on its region's tick budget. Unclaimed (`GLOBAL`) chunks do not fire either event. With no listeners, chunk processing is unchanged; recordings replay the callbacks in order. Player lookups work in both, but most other calls on a player fail with `out_of_region`, also for one standing in the chunk's region.
 
 Chunks loaded before the first ownership layout, including saved force-loads, do not fire `chunk_load`. The event's `chunk` handle is valid only during its callback; handles returned by `chunk_at` remain valid across calls. During `chunk_unload`, the departing chunk can be inspected, but writes to it return `not_found`.
 
@@ -560,4 +645,4 @@ A plugin hears `"plugin_enabled"` for other plugins that finish loading after it
 
 A committed reload sends `"plugin_disabled"` with `reason` set to `reload`, then `"plugin_enabled"`. A refused load or replacement produces no enable or reload notification. When a failure disables a plugin, observers hear `budget` for a time or fuel limit and `faults` for a panic or failed status. The host delivers these outside the failed call, at the next tick or before a reload or shutdown. A listener failure waits until the current notification finishes. Final shutdown runs in reverse order and reports `unload` only to listeners still running. A reversible handoff sends no unload notifications.
 
-Fired today: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"explosion"`, `"falling_block_land"`, `"game_rule_change"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_hit"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`. The server doesn't fire the other events yet.
+Fired today: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_remove"`, `"entity_spawn"`, `"entity_target"`, `"explosion"`, `"falling_block_land"`, `"game_rule_change"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_hit"`, `"projectile_launch"`, `"recipe_book_place"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`.

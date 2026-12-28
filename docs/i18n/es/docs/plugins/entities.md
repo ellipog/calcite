@@ -55,6 +55,8 @@ Todas las llamadas que reciben una entidad también pueden fallar con `stale_han
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Lee la entidad, como se indica arriba. | `stale_handle`, `out_of_region`. |
 | `entities_in_box(world, box)` | Jugadores por orden de conexión, seguidos de las demás entidades por ID. | `out_of_region` si algún chunk de la caja está fuera de la región. `bad_argument` para una caja con los extremos invertidos o de más de 1024 chunks. |
+| `entity_filter(spec)` | El filtro para lo que pide `spec`, un compuesto NBT con `types`, `type_tag` y `category`, todos opcionales. El mismo `spec` siempre da el mismo filtro. [`@entity_filter`](events.md#entity-filters) la llama. | `bad_argument` para una clave o categoría desconocida o un valor de otro tipo. `bad_layout` para bytes que no son un compuesto NBT. `budget_exceeded` a partir de 64 filtros en un plugin. `not_found` después de la carga para un filtro que el plugin no creó. |
+| `entity_matches(entity, filter)` | Si una entidad, sea o no un jugador, pasa un filtro. | `bad_handle` o `stale_handle` para un filtro que no es del plugin. `out_of_region`. |
 | `entity_spawn(world, kind, at, nbt)` | Encola una aparición en esta región, como hace `/summon`, y devuelve su handle. `nbt` es un compuesto NBT con datos adicionales, o vacío. | `denied` para un tipo que no se puede invocar, o uno que la dificultad pacífica no permite. `bad_argument` para una posición fuera del mundo o un `nbt` con `Passengers`. `out_of_region`. `wrong_phase` en una llamada `mob_ai`, y en un manejador de `"player_death"` cuando la muerte ocurre durante el tick de las entidades. |
 | `entity_remove(entity)` | Elimina una entidad que no sea un jugador sin matarla ni soltar objetos. | `denied` para un jugador. `out_of_region`. |
 | `entity_teleport(entity, to)` | Teletransporta una entidad local. Si un jugador sale de la región, el traslado pasa por la barrera. | `bad_argument` para una posición fuera del mundo o un ángulo que no es finito. `bad_handle` o `stale_handle` para el mundo. `denied` en un manejador de `"player_teleport"`. `out_of_region`. |
@@ -106,14 +108,14 @@ Necesita `events` y `world_write`. Cerca del borde de una región, la caja puede
 
 ## Órdenes a mobs {#mob-orders}
 
-Un plugin puede decirle a un mob qué hacer sin reemplazar su IA. `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` y `mob_attack` funcionan con cualquier mob de la región desde eventos, tareas y comandos, con la capacidad `providers`, en servidores desde 1.27. Este plugin manda a los gólems de hierro contra un jugador que ataca a otro:
+Un plugin puede decirle a un mob qué hacer sin reemplazar su IA. `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` y `mob_attack` funcionan con cualquier mob de la región desde eventos, tareas y comandos, con la capacidad `providers`, en servidores desde 1.45. Este plugin manda a los gólems de hierro contra un jugador que ataca a otro:
 
 ```calx
 import calcite.{AbiError, BlockBox, Entity, RegionCtx, RegistryEntry, World}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event}
 
-@plugin(id: "golemguard", name: "Golem guard", version: "0.1.0", api: "1.27")
+@plugin(id: "golemguard", name: "Golem guard", version: "0.1.0", api: "1.45")
 pub struct GolemGuard {
     attacked: Attacked
 }

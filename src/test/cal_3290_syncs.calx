@@ -1,0 +1,415 @@
+/// Checks a recovery from the rescue journal that syncs each region file once, as it's closed (CAL-3290).
+///
+/// - `lost`: a power cut before that leaves any part of a region file as it was: all of it, its header, half of its
+///   header, or its chunks. The next start puts all of the journal back all the same, with every other chunk as it
+///   was. There are large chunks in files of their own, and entity chunks written where others were. The same goes
+///   for a cut in a start that goes on with another, which writes chunks where others were too.
+/// - `shared`: with a chunk of the journal and one it doesn't have in the same place from before the crash, a start
+///   that goes on with another puts back the one and leaves the other.
+/// - `stale`: a chunk whose newest record is too large, and whose place shows an old chunk with a later time since the
+///   power cut, goes back as the start before had it.
+/// - `refused`: a region file that can't be synced, closed last or long before, keeps the journal. The world is as it
+///   was, or the attempt stays for the next start, which puts it all back. Only on Linux.
+module test.cal_3290_syncs
+
+import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+import server.i18n.{Locale}
+import server.log.{Entry}
+import std.env.{os}
+import std.c.{CLibrary}
+import std.fs.{copy_dir_all, exists, list, make_dir_all, read, real_path, remove_dir_all, temp_dir, write}
+import storage.check.{Checked, RegionKind, check_region}
+import storage.region.{Compression, index_of}
+import storage.regions.{KEPT, RegionStorage, encode_tag}
+import storage.rescue.{Journal, JournalSetup, Recovery, RecoveryStores, StoreFor, journal_files, recover_through, spatial_key}
+import storage.store.{RecordKind}
+import storage.world.{gzipped}
+import world.pos.{ChunkPos}
+
+const REGION: str = "dimensions/minecraft/overworld/region"
+const ENTITIES: str = "dimensions/minecraft/overworld/entities"
+const POI: str = "dimensions/minecraft/overworld/poi"
+// More than fits in 255 sectors, so it's in a file of its own.
+const LARGE: usize = 1100000
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries { m.insert(String(k), v.copy()) }
+    return Tag.Compound(m)
+}
+
+// The record of the chunk, or with `entities` the entity chunk, at `pos` with the number `n`, and `size` bytes that
+// don't get smaller.
+fn record(pos: ChunkPos, n: i32, size: usize, entities: bool, time: i64 = 200) -> List<u8> {
+    let pad: List<i8> = [i8.wrap(n); size]
+    let spot: List<i32> = [pos.x, pos.z]
+    let place = if entities { ("Position", Tag.IntArray(spot)) } else { ("xPos", Tag.Int(pos.x)) }
+    // Only points of interest need the sections.
+    let sections = ("Sections", compound([]))
+    let rest = if entities { ("Entities", Tag.List([])) } else { ("zPos", Tag.Int(pos.z)) }
+    return encode_tag(compound([place, rest, sections, ("LastUpdate", Tag.Long(time)), ("DataVersion", Tag.Int(DATA_VERSION)), ("n", Tag.Int(n)), ("pad", Tag.ByteArray(pad))]), Compression.Stored)
+}
+
+fn save(folder: String, chunks: List<(ChunkPos, List<u8>?)>) {
+    var store = RegionStorage.new(folder, false)
+    var lines = List<Entry>()
+    store.write(chunks, 100, mut lines)!
+    store.close()!
+}
+
+// The number at `pos` in the region files of `folder`, none where there's nothing.
+fn number_at(folder: String, pos: ChunkPos) -> i32? {
+    var store = RegionStorage.new(folder, false)
+    var lines = List<Entry>()
+    let found = store.read(pos, mut lines)!
+    store.close()!
+    let t = found else return none
+    let Tag.Compound(m) = t else panic("cal_3290_syncs: {pos} isn't a compound")
+    let Tag.Int(n) = m["n"] else panic("cal_3290_syncs: {pos} has no number")
+    return some(n)
+}
+
+// What the world has at a place after the recovery.
+struct Due {
+    folder: String
+    pos: ChunkPos
+    n: i32?
+}
+
+// The world in `case` as it was saved, and a journal of `records`, then of `later`.
+fn set_up(case: String, records: List<(String, List<u8>)>, later: List<(String, List<u8>)> = []) {
+    write("{case}/world/level.dat", gzipped(compound([("Data", compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION))]))])))!
+    var lines = List<Entry>()
+    let setup = JournalSetup { folder: "{case}/rescue", level: String("world"), max_bytes: 1000000000, id: String("0011"), started_ms: 5, prefix: String("journal"), merge_from: 0 }
+    var j = Journal.open(setup, "{case}/world", mut lines)
+    var entries = List<(String, u64, List<u8>)>()
+    for (key, bytes) in records { entries.push((key.copy(), 20, bytes.copy())) }
+    j.add(20, entries, mut lines)
+    for (key, bytes) in later { j.add(40, [(key.copy(), 40, bytes.copy())], mut lines) }
+    j.close()
+    assert(lines.is_empty(), "cal_3290_syncs: {case}: the journal logged {lines}")
+}
+
+// A start's stores: the world's own region files. It tries once. Before each change it copies the case into `to`, if
+// there's one, by the change's number. With `refuses`, the end of a region file's path, that file can't be synced from
+// the moment it isn't as `was` any more.
+struct Start {
+    case: String
+    to: String? = none
+    steps: i32 = 0
+    refuses: String? = none
+    was: List<u8> = List<u8>()
+    refused: bool = false
+}
+
+impl RecoveryStores for Start {
+    fn store(mut self, folder: String, kind: RecordKind) -> StoreFor ! String { return StoreFor.Anvil }
+
+    fn before_change(mut self) {
+        self.steps += 1
+        if let to = self.to { copy_dir_all(self.case.copy(), "{to}/{self.steps}")! }
+        self.moved_on()
+    }
+
+    fn moved_on(mut self) {
+        let rel = self.refuses.copy() else return
+        if self.refused or read("{self.case}/world/{rel}")! == self.was { return }
+        self.refused = refuse_syncs("{self.case}/world/{rel}")
+    }
+
+    fn patience(self, held: bool) -> u64 { return 0 }
+
+    fn tell(mut self, line: Entry) {}
+
+    fn finish(mut self, lines: mut List<Entry>) -> String? { return none }
+}
+
+// Has the open file at `place` be `/proc/self/comm` from now on, which takes writes and can't be synced, as a disk
+// that loses them. Whether it was open.
+fn refuse_syncs(place: String) -> bool {
+    let whole = real_path(place)!
+    var path = "/proc/self/comm".to_bytes()
+    path.push(0)
+    var put = false
+    unsafe {
+        let libc = CLibrary.open("libc.so.6")!
+        let open = libc.symbol("open").to_fn<extern "C" fn(*const u8, i32, u32) -> i32>()
+        let dup2 = libc.symbol("dup2").to_fn<extern "C" fn(i32, i32) -> i32>()
+        let close = libc.symbol("close").to_fn<extern "C" fn(i32) -> i32>()
+        let new = open(path.as_ptr(), 2, 0)
+        assert(new >= 0, "cal_3290_syncs: /proc/self/comm wasn't opened")
+        for fd in 3..1024 {
+            if fd == new { continue }
+            if let ok(target) = real_path("/proc/self/fd/{fd}") {
+                if target == whole {
+                    assert(dup2(new, fd) == fd, "cal_3290_syncs: {place} didn't give way")
+                    put = true
+                }
+            }
+        }
+        assert(close(new) == 0, "cal_3290_syncs: /proc/self/comm wasn't closed")
+        libc.close()
+    }
+    return put
+}
+
+fn start(stores: mut Start, lines: mut List<Entry>) -> Recovery {
+    let case = stores.case.copy()
+    return recover_through("{case}/rescue", "{case}/world", String("world"), String("world"), String("2026-12-26_20-00-00"), some(String("crash.txt")), Locale.En, mut stores, mut lines)
+}
+
+fn kind_of(folder: String) -> RegionKind {
+    if folder == POI { return RegionKind.Poi }
+    return if folder == ENTITIES { RegionKind.Entities } else { RegionKind.Blocks }
+}
+
+// Whether the world in `case` has all of `due`, in region files with nothing wrong in them.
+fn check_world(case: String, due: List<Due>, files: List<(String, String)>, what: String) {
+    for d in due {
+        let n = number_at("{case}/world/{d.folder}", d.pos)
+        assert(n == d.n, "cal_3290_syncs: {what}: {d.folder} has {n} at {d.pos}, not {d.n}")
+    }
+    var checked = Checked.new()
+    for (folder, name) in files { check_region("{case}/world/{folder}/{name}", "{folder}/{name}", kind_of(folder), mut checked) }
+    assert(checked.clean(), "cal_3290_syncs: {what}: {checked.lines()}")
+}
+
+// Whether `case` has an attempt that was begun, and its journal where it was.
+fn begun(case: String) -> bool {
+    let marked = list("{case}/rescue")!.any(|n| n.starts_with("recovering-") and not n.ends_with(".part"))
+    return marked and journal_files("{case}/rescue", String("journal")).len() == 1
+}
+
+// A copy of `case`, in `dir`, as a start leaves it that's cut off once its attempt is begun and before it changes the
+// region file `rel`.
+fn begun_at(dir: String, case: String, rel: String) -> String {
+    let was = read("{case}/world/{rel}")!
+    copy_dir_all(case, "{dir}/whole")!
+    var whole = Start { case: "{dir}/whole", to: some("{dir}/begun") }
+    var lines = List<Entry>()
+    _ = start(mut whole, mut lines)
+    var cut = String()
+    for i in 1..whole.steps + 1 {
+        let name = "{dir}/begun/{i}"
+        if begun(name) and read("{name}/world/{rel}")! == was { cut = name }
+    }
+    assert(not cut.is_empty(), "cal_3290_syncs: {dir}: no cut was begun and has nothing written: {lines}")
+    return cut
+}
+
+// Where the header of the region file `bytes` has the chunk at `x`, in the file's bytes.
+fn place_in(bytes: List<u8>, x: usize) -> usize {
+    return ((usize(bytes[x * 4]) << 16) | (usize(bytes[x * 4 + 1]) << 8) | usize(bytes[x * 4 + 2])) * 4096
+}
+
+fn shared(dir: String) {
+    let case = "{dir}/case"
+    var records = List<(String, List<u8>)>()
+    var due = List<Due>()
+    for folder in [REGION, ENTITIES, POI] {
+        make_dir_all("{case}/world/{folder}")!
+        var saved = List<(ChunkPos, List<u8>?)>()
+        for x in 0..6 {
+            let pos = ChunkPos { x: x, z: 0 }
+            saved.push((pos, some(record(pos, x, 3000, folder == ENTITIES))))
+            if x == 5 {
+                due.push(Due { folder: String(folder), pos: pos, n: some(5) })
+                continue
+            }
+            // Entity chunk 1 is cleared.
+            let gone = folder == ENTITIES and x == 1
+            records.push((spatial_key(String(folder), pos), if gone { List<u8>() } else { record(pos, 100 + x, 3000, folder == ENTITIES) }))
+            due.push(Due { folder: String(folder), pos: pos, n: if gone { none } else { some(100 + x) } })
+        }
+        save("{case}/world/{folder}", saved)
+        // Chunks 0 and 1 are where 5 is, which the journal doesn't have.
+        let file = "{case}/world/{folder}/r.0.0.mca"
+        var bytes = read(file.copy())!
+        for i in 0..8usize { bytes[i] = bytes[20 + i % 4] }
+        write(file, bytes)!
+    }
+    set_up(case, records)
+    let cut = begun_at(dir, case, "{REGION}/r.0.0.mca")
+    let files: List<(String, String)> = [(String(REGION), String("r.0.0.mca")), (String(ENTITIES), String("r.0.0.mca")), (String(POI), String("r.0.0.mca"))]
+    // Those of the other folders may be written by then, so they're as they were too.
+    for (folder, name) in files { write("{cut}/world/{folder}/{name}", read("{case}/world/{folder}/{name}")!)! }
+    var stores = Start { case: cut.copy() }
+    var lines = List<Entry>()
+    let Recovery.Done(_) = start(mut stores, mut lines) else panic("cal_3290_syncs: shared: {lines}")
+    check_world(cut, due, files, String("shared"))
+}
+
+fn stale(dir: String) {
+    let case = "{dir}/case"
+    make_dir_all("{case}/world/{REGION}")!
+    let pos = ChunkPos { x: 0, z: 0 }
+    save("{case}/world/{REGION}", [(pos, some(record(pos, 1, 3000, false, 100)))])
+    let key = spatial_key(String(REGION), pos)
+    // More than the 32 MiB that are read of a chunk.
+    let pad: List<i8> = [1i8; 33600000]
+    let too_large = encode_tag(compound([("xPos", Tag.Int(0)), ("zPos", Tag.Int(0)), ("LastUpdate", Tag.Long(300)), ("DataVersion", Tag.Int(DATA_VERSION)), ("n", Tag.Int(3)), ("pad", Tag.ByteArray(pad))]), Compression.Deflate)
+    set_up(case, [(key.copy(), record(pos, 2, 3000, false))], [(key, too_large)])
+    let rel = "{REGION}/r.0.0.mca"
+    let cut = begun_at(dir, case, rel)
+    let old = record(pos, 77, 3000, false, 900)
+    var bytes = read("{cut}/world/{rel}")!
+    let from = place_in(bytes, 0)
+    for i in 0..old.len() { bytes[from + i] = old[i] }
+    write("{cut}/world/{rel}", bytes)!
+    var stores = Start { case: cut.copy() }
+    var lines = List<Entry>()
+    let Recovery.Done(_) = start(mut stores, mut lines) else panic("cal_3290_syncs: stale: {lines}")
+    check_world(cut, [Due { folder: String(REGION), pos: pos, n: some(2) }], [(String(REGION), String("r.0.0.mca"))], String("stale"))
+}
+
+// `new`, a region file, as a power cut leaves it that loses `loss` of what was written since it was `old`.
+fn cut_short(old: List<u8>, new: List<u8>, loss: usize) -> List<u8> {
+    var out = new.copy()
+    let (from, to) = match loss {
+        0 => return old.copy(),
+        1 => (0usize, 8192usize),
+        2 => (0usize, 2048usize),
+        3 => (2048usize, 4096usize),
+        _ => (8192usize, new.len()),
+    }
+    for i in from..to { out[i] = if i < old.len() { old[i] } else { 0 } }
+    if loss == 5 { out.truncate(old.len().max(8192)) }
+    return out
+}
+
+// With `twice`, it's the start that goes on with the first that's cut off, and no chunk is large.
+fn lost(dir: String, twice: bool) {
+    let case = "{dir}/case"
+    for folder in [REGION, ENTITIES] { make_dir_all("{case}/world/{folder}")! }
+    var due = List<Due>()
+    var records = List<(String, List<u8>)>()
+    var saved = List<(ChunkPos, List<u8>?)>()
+    var saved_entities = List<(ChunkPos, List<u8>?)>()
+    // Some in each half of the header, more than its first sector of the disk has. Every third entity chunk is cleared,
+    // after which others are written where it was.
+    for i in 0..24 {
+        let pos = ChunkPos { x: i, z: if i % 2 == 0 { 0 } else { 20 } }
+        let large_before = not twice and (i == 4 or i == 5)
+        let large_after = not twice and (i == 5 or i == 6)
+        saved.push((pos, some(record(pos, i, if large_before { LARGE } else { 3000 + usize.wrap(i % 3) * 4096 }, false))))
+        saved_entities.push((pos, some(record(pos, i, 3000 + usize.wrap(i % 3) * 4096, true))))
+        // The last ones aren't in the journal.
+        if i >= 21 {
+            due.push(Due { folder: String(REGION), pos: pos, n: some(i) })
+            due.push(Due { folder: String(ENTITIES), pos: pos, n: some(i) })
+            continue
+        }
+        records.push((spatial_key(String(REGION), pos), record(pos, 100 + i, if large_after { LARGE } else { 3000 + usize.wrap(i % 4) * 4096 }, false)))
+        due.push(Due { folder: String(REGION), pos: pos, n: some(100 + i) })
+        let gone = i % 3 == 1
+        records.push((spatial_key(String(ENTITIES), pos), if gone { List<u8>() } else { record(pos, 100 + i, 3000 + usize.wrap(i % 4) * 4096, true) }))
+        due.push(Due { folder: String(ENTITIES), pos: pos, n: if gone { none } else { some(100 + i) } })
+    }
+    // And one that only the journal has, in a region file that isn't there.
+    let far = ChunkPos { x: 40, z: 0 }
+    records.push((spatial_key(String(REGION), far), record(far, 140, 3000, false)))
+    due.push(Due { folder: String(REGION), pos: far, n: some(140) })
+    save("{case}/world/{REGION}", saved)
+    save("{case}/world/{ENTITIES}", saved_entities)
+    set_up(case, records)
+    let files: List<(String, String)> = [(String(REGION), String("r.0.0.mca")), (String(REGION), String("r.1.0.mca")), (String(ENTITIES), String("r.0.0.mca"))]
+    var old = List<List<u8>>()
+    for (folder, name) in files {
+        let file = "{case}/world/{folder}/{name}"
+        old.push(if exists(file.copy()) { read(file)! } else { List<u8>() })
+    }
+    var lines = List<Entry>()
+    if twice {
+        let from = begun_at("{dir}/first", case, "{REGION}/r.0.0.mca")
+        remove_dir_all(case.copy())!
+        copy_dir_all(from, case.copy())!
+    }
+    var first = Start { case: case.copy(), to: some("{dir}/cut") }
+    let Recovery.Done(_) = start(mut first, mut lines) else panic("cal_3290_syncs: lost: {lines}")
+    check_world(case, due, files, String("not cut off"))
+    var new = List<List<u8>>()
+    for (folder, name) in files { new.push(read("{case}/world/{folder}/{name}")!) }
+    // Cut off once all was written, with the journal still there.
+    var cut = String()
+    for i in 1..first.steps + 1 {
+        let name = "{dir}/cut/{i}"
+        if not begun(name) or not exists("{name}/world/{REGION}/r.1.0.mca") { continue }
+        var all = true
+        for f in 0..files.len() { all = all and read("{name}/world/{files[f].0}/{files[f].1}")! == new[f] }
+        if all { cut = name }
+    }
+    assert(not cut.is_empty(), "cal_3290_syncs: lost: no cut has it all written")
+    // What a power cut leaves as it was in each region file.
+    let losses: List<str> = ["all of it", "its header", "the first half of its header", "the second half of its header", "its chunks", "its chunks and its new end"]
+    for loss in 0..losses.len() {
+        let what = "without {losses[loss]}"
+        let next = "{dir}/{loss}"
+        copy_dir_all(cut.copy(), next.copy())!
+        for f in 0..files.len() { write("{next}/world/{files[f].0}/{files[f].1}", cut_short(old[f], new[f], loss))! }
+        var stores = Start { case: next.copy() }
+        lines.clear()
+        let Recovery.Done(_) = start(mut stores, mut lines) else panic("cal_3290_syncs: {what}: {lines}")
+        check_world(next, due, files, what)
+        assert(not begun(next), "cal_3290_syncs: {what}: the attempt is still there")
+    }
+}
+
+// The first region file of a journal with a chunk in each of `regions` can't be synced: in the first start, and in one
+// that goes on with one cut off before it wrote a chunk.
+fn refused(dir: String, regions: usize) {
+    let case = "{dir}/case"
+    make_dir_all("{case}/world/{REGION}")!
+    var saved = List<(ChunkPos, List<u8>?)>()
+    var records = List<(String, List<u8>)>()
+    var due = List<Due>()
+    for i in 0..regions {
+        let pos = ChunkPos { x: i32.wrap(i) * 32, z: 0 }
+        saved.push((pos, some(record(pos, 1, 3000, false))))
+        records.push((spatial_key(String(REGION), pos), record(pos, 2, 3000, false)))
+        due.push(Due { folder: String(REGION), pos: pos, n: some(2) })
+    }
+    save("{case}/world/{REGION}", saved)
+    set_up(case, records)
+    let rel = "{REGION}/r.0.0.mca"
+    let was = read("{case}/world/{rel}")!
+    let cut = begun_at(dir, case, rel)
+    var lines = List<Entry>()
+
+    for goes_on in [false, true] {
+        let what = "{regions} region files, {if goes_on { "going on" } else { "the first start" }}"
+        let at = if goes_on { cut.copy() } else { case.copy() }
+        var stores = Start { case: at.copy(), refuses: some(rel.copy()), was: was.copy() }
+        lines.clear()
+        let r = start(mut stores, mut lines)
+        assert(stores.refused, "cal_3290_syncs: {what}: the file was never open, so this shows nothing")
+        let Recovery.Retry(why) = r else panic("cal_3290_syncs: {what}: it counts as recovered: {lines}")
+        assert(not why.is_empty() and journal_files("{at}/rescue", String("journal")).len() == 1, "cal_3290_syncs: {what}: the journal is gone: {why}")
+        assert(begun(at) == goes_on, "cal_3290_syncs: {what}: the attempt is {if goes_on { "gone" } else { "still there" }}: {why}")
+        if not goes_on {
+            for d in due {
+                let n = number_at("{at}/world/{d.folder}", d.pos)
+                assert(n == some(1), "cal_3290_syncs: {what}: {d.pos} has {n}, not what it had")
+            }
+        }
+        var next = Start { case: at.copy() }
+        lines.clear()
+        let Recovery.Done(_) = start(mut next, mut lines) else panic("cal_3290_syncs: {what}: the next start: {lines}")
+        check_world(at, due, [(String(REGION), String("r.0.0.mca"))], what)
+    }
+}
+
+pub fn main() {
+    assert(index_of(ChunkPos { x: 0, z: 20 }) * 4 >= 2048, "cal_3290_syncs: both chunks are in one half of the header")
+    let dir = temp_dir()!
+    lost("{dir}/lost", false)
+    lost("{dir}/lost-twice", true)
+    shared("{dir}/shared")
+    stale("{dir}/stale")
+    if os() == "linux" {
+        refused("{dir}/last", 1)
+        refused("{dir}/early", KEPT + 6)
+    }
+    remove_dir_all(dir)!
+    println("ok")
+}

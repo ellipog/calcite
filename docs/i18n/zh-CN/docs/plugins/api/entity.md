@@ -224,7 +224,7 @@ int32_t calcite_v1_entities_in_box(uint64_t ctx, uint64_t world, const uint8_t* 
 
 ## mob_navigate
 
-让生物像目标的 `moveTo` 一样走向指定点，由导航寻路并移动。在 `mob_ai` 的 `act` 以及目标的 `start`、`stop`、`tick` 中，只能用于当前行动的生物，对其他生物返回 `denied`。在 `sense`、`can_use`、`can_continue` 中返回 `wrong_phase`。1.27 及以后的宿主也允许在其他区域调用中使用，可用于区域内的任何生物；生物下一次思考时执行一次。在这种情况下，不是生物的实体、末影龙和人体模型返回 `unsupported`，不沿路径移动的生物也是如此：史莱姆、岩浆怪、硫磺立方体、恶魂、快乐恶魂、幻翼、恼鬼、蝙蝠、鱿鱼、发光鱿鱼和潜影贝。更早的宿主返回 `denied`。
+让生物像目标的 `moveTo` 一样走向指定点，由导航寻路并移动。在 `mob_ai` 的 `act` 以及目标的 `start`、`stop`、`tick` 中，只能用于当前行动的生物，对其他生物返回 `denied`。在 `sense`、`can_use`、`can_continue` 中返回 `wrong_phase`。1.45 及以后的宿主也允许在其他区域调用中使用，可用于区域内的任何生物；生物下一次思考时执行一次。在这种情况下，不是生物的实体、末影龙和人体模型返回 `unsupported`，不沿路径移动的生物也是如此：史莱姆、岩浆怪、硫磺立方体、恶魂、快乐恶魂、幻翼、恼鬼、蝙蝠、鱿鱼、发光鱿鱼和潜影贝。更早的宿主返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -244,7 +244,7 @@ int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to
 
 ## mob_stop
 
-让生物放弃路径。在 `mob_ai` 的 `act` 以及目标的 `start`、`stop`、`tick` 中，只能用于当前行动的生物，对其他生物返回 `denied`。在 `sense`、`can_use`、`can_continue` 中返回 `wrong_phase`。1.27 及以后的宿主也允许在其他区域调用中使用，可用于区域内的任何生物；生物下一次思考时执行一次。在这种情况下，不是生物的实体、末影龙和人体模型返回 `unsupported`。更早的宿主返回 `denied`。
+让生物放弃路径。在 `mob_ai` 的 `act` 以及目标的 `start`、`stop`、`tick` 中，只能用于当前行动的生物，对其他生物返回 `denied`。在 `sense`、`can_use`、`can_continue` 中返回 `wrong_phase`。1.45 及以后的宿主也允许在其他区域调用中使用，可用于区域内的任何生物；生物下一次思考时执行一次。在这种情况下，不是生物的实体、末影龙和人体模型返回 `unsupported`。更早的宿主返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -262,7 +262,7 @@ int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity);
 
 ## mob_look_at
 
-让生物以正常速度转头朝向指定点。在 `mob_ai` 的 `act` 以及目标的 `start`、`stop`、`tick` 中，只能用于当前行动的生物，对其他生物返回 `denied`。在 `sense`、`can_use`、`can_continue` 中返回 `wrong_phase`。1.27 及以后的宿主也允许在其他区域调用中使用，可用于区域内的任何生物；生物下一次思考时执行一次。在这种情况下，不是生物的实体、末影龙和人体模型返回 `unsupported`。更早的宿主返回 `denied`。
+让生物以正常速度转头朝向指定点。在 `mob_ai` 的 `act` 以及目标的 `start`、`stop`、`tick` 中，只能用于当前行动的生物，对其他生物返回 `denied`。在 `sense`、`can_use`、`can_continue` 中返回 `wrong_phase`。1.45 及以后的宿主也允许在其他区域调用中使用，可用于区域内的任何生物；生物下一次思考时执行一次。在这种情况下，不是生物的实体、末影龙和人体模型返回 `unsupported`。更早的宿主返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -281,7 +281,7 @@ int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_
 
 ## mob_set_target
 
-命令生物像攻击目标选择器一样锁定或放弃目标。不可攻击的目标会使生物失去目标，例如死亡实体、创造或旁观模式玩家、恶魂、铁傀儡不会攻击的实体，以及驯养生物的主人。有主人的生物只能选择驯服狼为主人会选择的对象：不会选择主人、苦力怕、恶魂、同一主人的驯服狼、其他驯养动物或驯服的马、主人无法伤害的玩家；主人离线时不选择任何玩家。不能选择的目标仍返回 `ok`，但不留下目标。与原版一样，令苦力怕锁定山羊时会保留原目标。在 `mob_ai` 的 `act` 以及目标的 `start`、`stop`、`tick` 中，只能用于当前行动的生物，对其他生物返回 `denied`。在 `sense`、`can_use`、`can_continue` 中返回 `wrong_phase`。1.27 及以后的宿主也允许在其他区域调用中使用，可用于区域内的任何生物；生物下一次思考时执行一次。在这种情况下，不是生物的实体、末影龙和人体模型返回 `unsupported`。更早的宿主返回 `denied`。
+命令生物像攻击目标选择器一样锁定或放弃目标。不可攻击的目标会使生物失去目标，例如死亡实体、创造或旁观模式玩家、恶魂、铁傀儡不会攻击的实体，以及驯养生物的主人。有主人的生物只能选择驯服狼为主人会选择的对象：不会选择主人、苦力怕、恶魂、同一主人的驯服狼、其他驯养动物或驯服的马、主人无法伤害的玩家；主人离线时不选择任何玩家。不能选择的目标仍返回 `ok`，但不留下目标。与原版一样，令苦力怕锁定山羊时会保留原目标。在 `mob_ai` 的 `act` 以及目标的 `start`、`stop`、`tick` 中，只能用于当前行动的生物，对其他生物返回 `denied`。在 `sense`、`can_use`、`can_continue` 中返回 `wrong_phase`。1.45 及以后的宿主也允许在其他区域调用中使用，可用于区域内的任何生物；生物下一次思考时执行一次。在这种情况下，不是生物的实体、末影龙和人体模型返回 `unsupported`。更早的宿主返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -300,7 +300,7 @@ int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target
 
 ## mob_attack
 
-让生物像执行近战目标一样攻击实体。生物思考时，若实体在攻击范围且看得见，就挥击并造成伤害。`mob_set_target` 不会选中的实体（如已死亡的实体或创造模式玩家）以及超出攻击范围或视野的实体不会被击中，但仍返回 `ok`。没有自动控制攻击间隔，插件须设置冷却。有主人的生物只能攻击 `mob_set_target` 允许选中的目标；类型被插件声明接管的驯服狼造成伤害不会给其主人记功。原版中有攻击伤害但无近战攻击的生物（如守卫者、唤魔者、幻术师、女巫、凋灵、鹦鹉、兔子）造成其攻击伤害，史莱姆和岩浆怪按体型造成伤害；苦力怕挥击但不造成伤害。没有攻击伤害的类型（如牛和马）及不伤人的极小史莱姆返回 `unsupported`。在 `mob_ai` 的 `act` 以及目标的 `start`、`stop`、`tick` 中，只能用于当前行动的生物，对其他生物返回 `denied`。在 `sense`、`can_use`、`can_continue` 中返回 `wrong_phase`。1.27 及以后的宿主也允许在其他区域调用中使用，可用于区域内的任何生物；生物下一次思考时执行一次。在这种情况下，不是生物的实体、末影龙和人体模型返回 `unsupported`。更早的宿主返回 `denied`。
+让生物像执行近战目标一样攻击实体。生物思考时，若实体在攻击范围且看得见，就挥击并造成伤害。`mob_set_target` 不会选中的实体（如已死亡的实体或创造模式玩家）以及超出攻击范围或视野的实体不会被击中，但仍返回 `ok`。没有自动控制攻击间隔，插件须设置冷却。有主人的生物只能攻击 `mob_set_target` 允许选中的目标；类型被插件声明接管的驯服狼造成伤害不会给其主人记功。原版中有攻击伤害但无近战攻击的生物（如守卫者、唤魔者、幻术师、女巫、凋灵、鹦鹉、兔子）造成其攻击伤害，史莱姆和岩浆怪按体型造成伤害；苦力怕挥击但不造成伤害。没有攻击伤害的类型（如牛和马）及不伤人的极小史莱姆返回 `unsupported`。在 `mob_ai` 的 `act` 以及目标的 `start`、`stop`、`tick` 中，只能用于当前行动的生物，对其他生物返回 `denied`。在 `sense`、`can_use`、`can_continue` 中返回 `wrong_phase`。1.45 及以后的宿主也允许在其他区域调用中使用，可用于区域内的任何生物；生物下一次思考时执行一次。在这种情况下，不是生物的实体、末影龙和人体模型返回 `unsupported`。更早的宿主返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -371,3 +371,40 @@ int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 | `uuid` | [`layout:Uuid`](types.md#uuid) | UUID。 |
 
 结果： [`handle:entity`](README.md#handles). 实体。
+
+## entity_filter
+
+在插件加载时创建实体过滤器，或找到当时用相同 `spec` 创建的过滤器。实体满足给出的每个键才能通过。`types` 是实体类型 ID 的列表，符合其中任意一个即可。`type_tag` 是实体类型标签，不带 `#`。`category` 是生物类别，例如 `monster`、`creature` 或 `misc`。没有键时，所有实体都能通过。不带命名空间的 ID 属于原版。服务器没有的类型或标签不匹配任何实体，并记录一次日志。`/reload` 之后会重新读取标签。未知的键或类别返回 `bad_argument`，一个插件超过 64 个过滤器返回 `budget_exceeded`，加载之后查找插件从未创建过的过滤器返回 `not_found`。其他插件的过滤器返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 438 | 1.43 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `spec` | `bytes` | 描述查找内容的 NBT 复合标签：`types`、`type_tag` 和 `category`，均可省略。 |
+
+结果： [`handle:filter`](README.md#handles). 过滤器。相同的 `spec` 总是得到同一个。
+
+## entity_matches
+
+实体（无论是否为玩家）是否通过过滤器。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 440 | 1.43 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 实体，必须在此区域内。 |
+| `filter` | [`handle:filter`](README.md#handles) | 过滤器，必须是本插件的。 |
+
+结果： `bool`. 是否通过。

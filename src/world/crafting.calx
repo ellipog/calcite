@@ -12,10 +12,13 @@
 /// its components against its item's defaults with `items`.
 module world.crafting
 
-import nbt.tag.{HIDDEN, Tag, is_calcite_mark}
+import nbt.tag.{HIDDEN, Tag, calcite_mark, is_calcite_mark}
 import registry.components.{ItemCodecs}
 import registry.craft_answers.{CraftAnswer, CraftAsk}
+import world.adventure_marks.{kept_numbers, kept_tag}
+import world.anvil.{remove_component}
 import world.equal.{same_patch}
+import world.grindstone.{set_component}
 import world.strict_stack.{template_made}
 import world.recipes.{Crafting, Recipes}
 
@@ -255,11 +258,17 @@ pub fn made_by(recipes: Recipes, i: usize, input: Input, items: ItemCodecs, warn
 /// its first recipe's `getRemainingItems`, `remaining_by`; or, where none matches, the grid's
 /// own stacks, `copyAllInputItems`, which hands back the very stacks, not copies, so what's taken
 /// from a slot is taken from what's left in it too (CAL-1304). Whether it's the grid's own.
-/// Something made what's taken, so a plugin's recipe whose answer was let go by now is it
-/// (CAL-2676).
-pub fn remaining(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List<String>) -> (List<Tag?>, bool) {
+/// Something made what's taken, so where a plugin's recipe has no answer any more, it's `used`, the
+/// recipe the result slot says made it (CAL-3166), or else the plugin's (CAL-2676).
+pub fn remaining(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List<String>, used: String? = none) -> (List<Tag?>, bool) {
     let seen = look(recipes, input, items, mut warned)
-    let i = seen.at ?? seen.unknown else return (input.items.copy(), true)
+    var known = seen.at
+    if seen.unknown != none {
+        for i in 0..recipes.crafting.len() {
+            if known == none and some(recipes.all[recipes.crafting[i].at].id.to_string()) == used { known = some(i) }
+        }
+    }
+    let i = known ?? seen.unknown else return (input.items.copy(), true)
     return (remaining_by(recipes, i, input, items), false)
 }
 
@@ -560,8 +569,8 @@ pub fn resolved(given: Tag, item: String) -> Tag {
 /// `TransmuteRecipe.createWithOriginalComponents`, `ItemStackTemplate.apply(count, patch)`:
 /// `count` of the template `template`'s item with `input`'s patch, then the template's
 /// components over it, `applyComponents`, nothing where that isn't valid, warned of in `warned`
-/// (CAL-1201). The input's adventure predicates, which `transmuteCopy` shares, where the
-/// template sets neither (CAL-764).
+/// (CAL-1201). The input's adventure predicates, which `transmuteCopy` shares, except those
+/// the template sets or removes (CAL-764).
 pub fn with_original(template: Tag, count: i32, input: Tag?, items: ItemCodecs, warned: mut List<String>) -> Tag? {
     let components = field(template, "components")
     var patch = patch_of(input)
@@ -571,14 +580,20 @@ pub fn with_original(template: Tag, count: i32, input: Tag?, items: ItemCodecs, 
     if not given.contains(HIDDEN) or not is_calcite_mark(given[HIDDEN]) {
         return transmuted_stack
     }
+    var mark = given[HIDDEN].copy()
     if let Tag.Compound(set) = components {
-        if set.contains("minecraft:can_break") or set.contains("minecraft:can_place_on") or set.contains("can_break") or set.contains("can_place_on") {
-            return transmuted_stack
+        // Each predicate has its own last block. Replacing one leaves the other's alone.
+        let breaks = set.contains("minecraft:can_break") or set.contains("can_break") or set.contains("!minecraft:can_break") or set.contains("!can_break")
+        let places = set.contains("minecraft:can_place_on") or set.contains("can_place_on") or set.contains("!minecraft:can_place_on") or set.contains("!can_place_on")
+        if breaks or places {
+            let (old_breaks, old_places) = kept_numbers(mark)
+            let left = kept_tag(if breaks { none } else { old_breaks }, if places { none } else { old_places }) else return transmuted_stack
+            mark = calcite_mark(left)
         }
     }
     let Tag.Compound(m) = transmuted_stack.copy() ?? Tag.End else return transmuted_stack
     var out = m.copy()
-    out.insert(String(HIDDEN), given[HIDDEN].copy())
+    out.insert(String(HIDDEN), mark)
     return some(Tag.Compound(out))
 }
 
@@ -905,10 +920,8 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs, warned: mu
             return none
         }
         let current = items.component(target.copy() ?? Tag.End, String("minecraft:dyed_color"))
-        var patch = patch_of(target)
-        apply(mut patch, field(given, "components"))
-        put(mut patch, "minecraft:dyed_color", Tag.Int(mixed_dyes(current, colors)))
-        return made(given, result_count_of(given), patch, items, mut warned)
+        let dyed = with_original(given, result_count_of(given), target, items, mut warned) else return none
+        return some(set_component(dyed, "minecraft:dyed_color", Tag.Int(mixed_dyes(current, colors)), items))
     }
     if kind == "minecraft:crafting_imbue" {
         var patch = components_of(given)
@@ -969,10 +982,8 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs, warned: mu
         let Tag.Compound(m) = content else return none
         var copied = m.copy()
         copied.insert(String("generation"), Tag.Int((int_of(field(content, "generation")) ?? 0) + 1))
-        var patch = patch_of(some(book))
-        apply(mut patch, field(given, "components"))
-        put(mut patch, "minecraft:written_book_content", Tag.Compound(copied))
-        return made(given, result_count_of(given) + count - 1, patch, items, mut warned)
+        let clone = with_original(given, result_count_of(given) + count - 1, some(book), items, mut warned) else return none
+        return some(set_component(clone, "minecraft:written_book_content", Tag.Compound(copied), items))
     }
     if kind == "minecraft:crafting_special_firework_rocket" {
         var fuel: i32 = 0
@@ -1041,13 +1052,9 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs, warned: mu
         if target == none or colors.is_empty() {
             return none
         }
-        var patch = patch_of(target)
-        apply(mut patch, field(given, "components"))
         // `update` reads the explosion the result has once the template's components are over
-        // the target's, `getOrDefault` (CAL-711). It's made, and checked, once, as
-        // `createWithOriginalComponents` makes it; the fade put on after is none `validateStrict`
-        // reads (CAL-1201).
-        let faded = made(given, result_count_of(given), patch.copy(), items, mut warned) else return none
+        // the target's, `getOrDefault` (CAL-711).
+        let faded = with_original(given, result_count_of(given), target, items, mut warned) else return none
         let current = items.component(faded, String("minecraft:firework_explosion"))
         var explosion = match current {
             some(Tag.Compound(m)) => m.copy(),
@@ -1058,24 +1065,16 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs, warned: mu
             },
         }
         explosion.insert(String("fade_colors"), Tag.List(colors))
-        put(mut patch, "minecraft:firework_explosion", Tag.Compound(explosion))
-        return made_plain(result_item(given), result_count_of(given), patch, items)
+        return some(set_component(faded, "minecraft:firework_explosion", Tag.Compound(explosion), items))
     }
     if kind == "minecraft:crafting_special_mapextending" {
         // `MapExtendingRecipe.assemble` (CAL-338): its result, the map's own item where it names
         // none, `resolve`, with the map's components, then `SCALE` to make as it's taken.
         let map = filled_map_in(input) else return none
         let template = resolved(given, item_of(some(map.copy())))
-        var patch = patch_of(some(map))
-        apply(mut patch, field(given, "components"))
+        let stack = with_original(template, result_count_of(given), some(map), items, mut warned) else return none
         // Put on after the stack's read, as the component's transient and has no codec to read.
-        let stack = made(template.copy(), result_count_of(given), patch, items, mut warned) else return none
-        let Tag.Compound(m) = stack else return none
-        var out = m.copy()
-        var with = components_of(stack)
-        with.insert(String("minecraft:map_post_processing"), Tag.Str(String("scale")))
-        out.insert(String("components"), Tag.Compound(with))
-        return some(Tag.Compound(out))
+        return some(set_component(stack, "minecraft:map_post_processing", Tag.Str(String("scale")), items))
     }
     if kind == "minecraft:crafting_special_bannerduplicate" {
         for stack in input.items {
@@ -1104,17 +1103,12 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs, warned: mu
                 target = stack.copy()
             }
         }
-        var patch = patch_of(target)
-        apply(mut patch, field(given, "components"))
-        match layers {
-            some(l) => put(mut patch, "minecraft:banner_patterns", l),
-            none => {
-                _ = patch.remove(String("minecraft:banner_patterns"))
-                patch.insert(String("!minecraft:banner_patterns"), Tag.Compound(JavaHashMap<String, Tag>()))
-            },
+        let shield = with_original(given, result_count_of(given), target, items, mut warned) else return none
+        let patterned = match layers {
+            some(l) => set_component(shield, "minecraft:banner_patterns", l, items),
+            none => remove_component(shield, "minecraft:banner_patterns", items),
         }
-        put(mut patch, "minecraft:base_color", Tag.Str(color))
-        return made(given, result_count_of(given), patch, items, mut warned)
+        return some(set_component(patterned, "minecraft:base_color", Tag.Str(color), items))
     }
     if kind == "minecraft:crafting_special_repairitem" {
         let (first, second) = repaired(input, items) else return none
