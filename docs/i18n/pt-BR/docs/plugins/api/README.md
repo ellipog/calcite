@@ -7,7 +7,7 @@ description: Como funciona a API de plugins do Calcite, com a convenção de cha
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Versão 1.47, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versão 1.53, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a tabela do host recebida em `calcite_v1_bind`; plugins WASM importam as mesmas funções do módulo `calcite_v1`. Os argumentos são valores simples de C e WASM: inteiros, valores de ponto flutuante, identificadores de 64 bits, um token de contexto e pares de ponteiro e comprimento na memória do próprio plugin.
 
@@ -49,7 +49,7 @@ A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a ta
 | [Tarefas](task.md) | Tarefas agendadas e recorrentes que acompanham o dono entre regiões. |
 | [Mensagens](message.md) | Mensagens entre instâncias do mesmo plugin e para outros plugins, entregues na barreira em ordem fixa (D16, D50). |
 | [Serviços](service.md) | Serviços tipados que um plugin exporta e outros chamam, sejam eles nativos ou WASM. |
-| [Registros personalizados](registry.md) | Entradas personalizadas de registro que só podem ser acrescentadas, registradas ao carregar o plugin, antes de carregar o mundo. |
+| [Registros personalizados](registry.md) | Os plugins registram suas entradas ao carregar. Os novos IDs ficam no fim dos registros sincronizados. Consulte as regras de recarga em `registry_register` e `recipe_register`. |
 | [Funções de provedores](provider.md) | Reivindicação de sistemas de jogo para envolvê-los ou substituí-los e chamada ao próximo provedor ou ao jogo base. |
 | [Geração de mundos](worldgen.md) | Seções, mapas de altura, entidades e entidades de bloco de uma etapa do chunk em um contexto de geração. |
 | [Objetos virtuais](virtual.md) | Objetos representados apenas por pacotes e exibidos a jogadores selecionados. |

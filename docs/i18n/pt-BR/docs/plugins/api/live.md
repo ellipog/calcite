@@ -1301,7 +1301,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## live_container
 
-O contêiner do bloco de uma posição, como um baú, com as duas metades se for duplo. Dá `not_found` se não há nenhum. Também vale para um bloco de outro plugin cuja definição tem `container` e `container_shared`: a instância desse plugin responde, como responde a um funil. Dá o número de slots. Dá `not_found` para um contêiner do próprio plugin e para o de outro enquanto este plugin responde a uma chamada dessas. Alcançar contêineres de outro plugin está disponível a partir da API de plugin 1.52; quem chama e oferece suporte a servidores mais antigos deve verificar antes se `abi_version()` é pelo menos `0x10034` (1.52).
+O contêiner do bloco de uma posição, como um baú, com as duas metades se for duplo. Dá `not_found` se não há nenhum. Também vale para um bloco de outro plugin cuja definição tem `container` e `container_shared`: a instância desse plugin responde, como responde a um funil. Dá o número de slots. Dá `not_found` para um contêiner do próprio plugin e para o de outro enquanto este plugin responde a uma chamada dessas. Alcançar contêineres de outro plugin está disponível a partir da API de plugin 1.54; quem chama e oferece suporte a servidores mais antigos deve verificar antes se `abi_version()` é pelo menos `0x10036` (1.54).
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

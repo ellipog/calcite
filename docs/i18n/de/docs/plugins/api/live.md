@@ -1301,7 +1301,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_container
 
-Der Container an einer Blockposition, etwa eine Truhe. Bei Doppeltruhen umfasst er beide Hälften. Fehlt ein Container, lautet das Ergebnis `not_found`. Das gilt auch für Blöcke anderer Plugins mit `container` und `container_shared` in der Definition: Deren Instanz antwortet wie bei einem Trichter. Liefert die Anzahl der Slots. Für Container des eigenen Plugins und, solange dieses Plugin selbst einen solchen Aufruf beantwortet, auch für die anderer Plugins ist das Ergebnis `not_found`. Der Zugriff auf die Behälter eines anderen Plugins ist ab Plugin-API 1.52 möglich; ein Aufrufer, der ältere Server unterstützt, sollte zuerst prüfen, dass `abi_version()` mindestens `0x10034` (1.52) ist.
+Der Container an einer Blockposition, etwa eine Truhe. Bei Doppeltruhen umfasst er beide Hälften. Fehlt ein Container, lautet das Ergebnis `not_found`. Das gilt auch für Blöcke anderer Plugins mit `container` und `container_shared` in der Definition: Deren Instanz antwortet wie bei einem Trichter. Liefert die Anzahl der Slots. Für Container des eigenen Plugins und, solange dieses Plugin selbst einen solchen Aufruf beantwortet, auch für die anderer Plugins ist das Ergebnis `not_found`. Der Zugriff auf die Behälter eines anderen Plugins ist ab Plugin-API 1.54 möglich; ein Aufrufer, der ältere Server unterstützt, sollte zuerst prüfen, dass `abi_version()` mindestens `0x10036` (1.54) ist.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

@@ -38,16 +38,19 @@ import registry.builtin.{builtin_entries, builtin_names}
 import registry.components.{bind_item_views}
 import registry.item_views.{CUSTOM_DATA, MARKER, has_marker}
 import registry.names.{Names}
-import registry.registries.{ItemExtensions, Registries, builtin_registries}
+import registry.registries.{ItemExtensions, Registries, SpawnedType, builtin_registries}
 import resources.identifier.{Identifier}
 import std.bytes.{put_u32_le}
-import world.attributes.{attribute_id, attribute_id_str}
+import world.attributes.{Attributes, attribute_id, attribute_id_str}
 import world.biome_palette.{BIOME_MAX_BITS, ceil_log2}
-import world.callbacks.{BLOCK_CALLBACK_NAMES, BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_HOLDS, BLOCK_SHARED, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, ITEM_DISPENSE, BLOCK_USE, ITEM_CALLBACK_NAMES}
+import world.callbacks.{BLOCK_CALLBACK_NAMES, BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_HOLDS, BLOCK_SHARED, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, ENTITY_INTERACT, ITEM_DISPENSE, BLOCK_USE, ITEM_CALLBACK_NAMES}
 import world.blocks.{STATE_COUNT, first_states}
 import world.chunk.{BlockStates, OCEAN_FLOOR}
 import world.effects.{SPEED, effect_id}
-import world.entity_facts.{entity_template as vanilla_entity_template}
+import world.entity_facts.{FIRE_IMMUNE, TypeFacts, attribute_max, attribute_min, category_names, entity_template as vanilla_entity_template, types as vanilla_types}
+import world.mob.{CHICKEN, COW, CREEPER, PIG, SHEEP, WOLF, species_named}
+import world.goals.{TEMPT_CHICKEN, TEMPT_COW, TEMPT_PIG, TEMPT_SHEEP, TEMPT_WOLF_FOOD, tempt_tags}
+import world.plugin_mobs.{LISTED_AVOID, LISTED_BREED, LISTED_FLOAT, LISTED_FOLLOW_PARENT, LISTED_HURT_BY, LISTED_LOOK_AROUND, LISTED_LOOK_AT, LISTED_MELEE, LISTED_NEAREST, LISTED_PANIC, LISTED_STROLL, LISTED_TEMPT, ListedGoal, OwnSounds, plugin_key}
 import world.state_shapes.{StateRow}
 import world.pos.{BlockPos}
 import world.states.{ExtraBlock, StateCodec, counts_past_i32}
@@ -272,7 +275,42 @@ pub struct EntityDef {
     pub pick_item: String? = none
     pub data: List<DataSlot> = List<DataSlot>()
     pub callbacks: u32 = 0
+    /// What makes it a mob made on one of vanilla's (CAL-3389), none where it's a plain entity.
+    pub mob: MobDef? = none
 }
+
+/// What an entity type's `mob` says (CAL-3389, D2715): `base`, the mob of vanilla's it's made on, by
+/// its species and its type's ID; `attributes`, base values by attribute; `experience`, what it gives
+/// as it dies; and `name`, what it's called where a client has no translation of its type's.
+pub struct MobDef {
+    pub species: i32
+    pub base: i32
+    pub category: i32
+    pub attributes: List<(u32, f64)> = List<(u32, f64)>()
+    pub experience: i32? = none
+    pub label: String? = none
+    /// The goals it lists instead of its base's (CAL-3392).
+    pub goals: List<ListedGoal>? = none
+    pub sounds: OwnSounds = OwnSounds()
+    /// Where it spawns by itself, nowhere where it doesn't say (CAL-3394).
+    pub spawns: List<MobSpawn> = List<MobSpawn>()
+}
+
+/// An entry of a mob type's `spawns` (CAL-3394, D2737): the biomes and, with a `#`, the biome tags
+/// it's in, its weight among what spawns there, and how many come in a pack.
+pub struct MobSpawn {
+    pub biomes: List<String>
+    pub weight: i32
+    pub min: i32
+    pub max: i32
+}
+
+// What an entity type that's a mob may say beside `mob`: its size only as its base's, and nothing a
+// mob doesn't go by yet.
+const MOB_TYPE_KEYS: [str; 8] = ["mob", "template", "width", "height", "eye_height", "category", "summonable", "callbacks"]
+
+/// The mobs of vanilla's a plugin's can be made on.
+pub const MOB_BASES: [str; 11] = ["minecraft:zombie", "minecraft:skeleton", "minecraft:spider", "minecraft:cow", "minecraft:pig", "minecraft:sheep", "minecraft:chicken", "minecraft:wolf", "minecraft:creeper", "minecraft:enderman", "minecraft:iron_golem"]
 
 /// One of a custom entity's `SynchedEntityData` slots: its name, its index in the entity's data,
 /// the `EntityDataSerializers` ID its client reads it with, its value's shape and its default.
@@ -763,8 +801,10 @@ pub struct PluginRegistries {
     reload_entries: Set<(u32, u32)>? = none
     reload_states: Set<u32> = Set<u32>()
     reload_counts: List<u32> = List<u32>()
-    // Whether a custom item's defaults may widen a mob's reach mid-tick, `far_defaults`, set as
-    // it's added, as no entry is changed or taken out but by a restart (CAL-2588).
+    // Existing item slots to rebind when the candidate is installed. Cleared at the next check.
+    reloaded_items: List<usize> = List<usize>()
+    // Whether an item's defaults may widen a mob's reach mid-tick (CAL-2588). A reload may
+    // change presentation and simple actions, never components that affect reach.
     far_items: bool = false
     // The callbacks any custom item has, a bit each, so nothing's looked up where none has one.
     item_callbacks: u32 = 0
@@ -816,18 +856,28 @@ impl PluginRegistries {
         return Shared(bound)
     }
 
-    /// `installed` with the plugin's synchronized entries appended, then any new items and
-    /// components, with item default components checked after both are in place.
+    pub fn edited_items(self) -> bool {
+        return not self.reloaded_items.is_empty()
+    }
+
+    /// Append the plugin's synchronized entries, then bind new items and components and
+    /// recheck the defaults of edited items against the candidate registries.
     pub fn append_items(self, installed: Shared<Registries>, previous: PluginRegistries) -> Shared<Registries> ! String {
         let synced = try self.append_synced(installed)
         let items = previous.custom_count(REGISTRY_ITEM)
         let components = previous.custom_count(REGISTRY_DATA_COMPONENT_TYPE)
         var r = synced.value.copy()
         self.bind_tags(mut r)
-        if items == self.custom_count(REGISTRY_ITEM) and components == self.custom_count(REGISTRY_DATA_COMPONENT_TYPE) and previous.custom_count(REGISTRY_BLOCK) == self.custom_count(REGISTRY_BLOCK) and previous.custom_count(REGISTRY_RECIPE_SERIALIZER) == self.custom_count(REGISTRY_RECIPE_SERIALIZER) {
+        if not self.edited_items() and items == self.custom_count(REGISTRY_ITEM) and components == self.custom_count(REGISTRY_DATA_COMPONENT_TYPE) and previous.custom_count(REGISTRY_BLOCK) == self.custom_count(REGISTRY_BLOCK) and previous.custom_count(REGISTRY_RECIPE_SERIALIZER) == self.custom_count(REGISTRY_RECIPE_SERIALIZER) {
             return Shared(r)
         }
-        let extensions = if let previous_extensions = r.item_extensions { previous_extensions.value.copy() } else { ItemExtensions() }
+        var extensions = if let previous_extensions = r.item_extensions { previous_extensions.value.copy() } else { ItemExtensions() }
+        for index in self.reloaded_items {
+            let e = self.entries[usize(REGISTRY_ITEM)][index].copy()
+            let Def.Item(item) = e.def else fail "missing item definition for {e.name}"
+            // Build from scratch. Merging into the installed view would keep deleted defaults.
+            extensions.defaults.insert(e.name.copy(), item_defaults(item))
+        }
         try self.extend_items(mut r, extensions, items, components)
         let bound = try bind_item_views(r)
         return Shared(bound)
@@ -841,7 +891,36 @@ impl PluginRegistries {
             if group != 0 or key == REGISTRY_ITEM or key == REGISTRY_DATA_COMPONENT_TYPE or self.custom_count(key) == 0 { continue }
             let at = r.find_builtin(name) else continue
             r.builtin[at].bind_plugin_entries(self.entries[usize(key)].map(|e| e.name.copy()))
+            if key == REGISTRY_ENTITY_TYPE {
+                var mobs = List<(i32, i32)>()
+                var spawned = Map<String, SpawnedType>()
+                for e in self.custom(key) {
+                    if let Def.Entity(def) = e.def {
+                        if let m = def.mob { mobs.push((i32.wrap(e.id), m.base)) }
+                        // One no vanilla client is shown is a marker to them, which shows nothing.
+                        var shown = String("minecraft:marker")
+                        let mob = def.mob != none
+                        if let m = def.mob {
+                            shown = r.builtin[at].entries[usize.wrap(m.base)].to_string()
+                        } else if let (template, _) = def.template {
+                            shown = r.builtin[at].entries[usize.wrap(template)].to_string()
+                        }
+                        spawned.insert(e.name.copy(), SpawnedType { shown: shown, mob: mob, summonable: def.summonable })
+                    }
+                }
+                r.builtin[at].share_tags(mobs)
+                r.spawned = some(Shared(spawned))
+            }
         }
+    }
+
+    /// Whether the built-in registries' tags name entries of the plugins' (`bind_tags`), which the
+    /// boot cache, made for any plugins or none, has no part of (CAL-3389).
+    pub fn has_tagged(self) -> bool {
+        for key in 0..REGISTRY_COUNT {
+            if self.custom_count(key) != 0 and registry_name(key).1 == 0 { return true }
+        }
+        return false
     }
 
     pub fn has_synced(self) -> bool {
@@ -939,30 +1018,7 @@ impl PluginRegistries {
                 r.builtin[at].add(id, none)
                 match e.def {
                     Def.Item(item) => {
-                        var defaults = match item.components {
-                            some(Tag.Compound(m)) => m.copy(),
-                            _ => JavaHashMap<String, Tag>(),
-                        }
-                        defaults.insert(String("minecraft:max_stack_size"), Tag.Int(item.max_stack))
-                        // Every vanilla item has these. Nothing can be enchanted or put in an
-                        // anvil without the first. The anvil and the grindstone write the second
-                        // on what they make, and without it as a default a cleaned stack wouldn't
-                        // join a new one. A dispenser drops nothing without the third.
-                        if not defaults.contains("minecraft:enchantments") {
-                            defaults.insert(String("minecraft:enchantments"), Tag.Compound(JavaHashMap<String, Tag>()))
-                        }
-                        if not defaults.contains("minecraft:repair_cost") {
-                            defaults.insert(String("minecraft:repair_cost"), Tag.Int(0))
-                        }
-                        if not defaults.contains("minecraft:dispense_behavior") {
-                            defaults.insert(String("minecraft:dispense_behavior"), Tag.Str(String("minecraft:default")))
-                        }
-                        // `Item.Properties.durability` gives a damage of 0 along with the maximum,
-                        // for an item that doesn't stack. Only what has both wears.
-                        if item.max_stack == 1 and defaults.contains("minecraft:max_damage") and not defaults.contains("minecraft:damage") {
-                            defaults.insert(String("minecraft:damage"), Tag.Int(0))
-                        }
-                        ext.defaults.insert(e.name.copy(), Tag.Compound(defaults))
+                        ext.defaults.insert(e.name.copy(), item_defaults(item))
                         if let base = item.base {
                             ext.bases.insert(e.name.copy(), base.copy())
                             if not item.creative {
@@ -1111,6 +1167,7 @@ impl PluginRegistries {
     }
 
     pub fn check_reload(mut self, append: bool = false) {
+        self.reloaded_items.clear()
         self.reload_entries = some(Set<(u32, u32)>())
         if append {
             for key in 0..REGISTRY_COUNT {
@@ -1138,21 +1195,21 @@ impl PluginRegistries {
     }
 
     pub fn finish_reload(mut self) -> bool {
-        var added = false
+        var changed = self.edited_items()
         if not self.reload_counts.is_empty() {
             for key in 0..REGISTRY_COUNT {
-                if self.custom_count(key) != self.reload_counts[usize(key)] { added = true }
+                if self.custom_count(key) != self.reload_counts[usize(key)] { changed = true }
             }
         }
         self.crafting.finish()
         self.reload_entries = none
         self.reload_states.clear()
         self.reload_counts.clear()
-        if added {
+        if changed {
             self.frozen = false
             self.freeze()
         }
-        return added
+        return changed
     }
 
     // A reload declares against the frozen IDs, without rebuilding or renumbering any entry.
@@ -1332,12 +1389,20 @@ impl PluginRegistries {
     /// A name in `minecraft` or `calcite`, or one of `vanilla`'s entries, is refused: world loading
     /// and lookups by name take each name to be one entry.
     pub fn register_budgeted(mut self, plugin: u32, namespace: String, registry: u32, name: String, definition: List<u8>, left: mut usize, vanilla: Shared<Registries>?, modded: bool = true) -> (i32, AbiHandle) {
+        var replacing: u32? = none
         if self.frozen or self.reload_entries != none {
             if self.reload_entries != none {
                 let full = if name.find(":") == none { "{namespace}:{name}" } else { name.copy() }
                 if let h = self.redeclare(plugin, registry, full, definition) { return (STATUS_OK, h) }
-                if self.reload_counts.is_empty() or self.resolve(registry, full) != none {
+                if self.reload_counts.is_empty() {
                     return self.failed(STATUS_WRONG_PHASE, String("custom entries are added while plugins load"))
+                }
+                if let id = self.resolve(registry, full) {
+                    let seen = if let rows = self.reload_entries { rows.contains((registry, id)) } else { true }
+                    if registry != REGISTRY_ITEM or self.appended(registry, id) or self.entry(registry, id)!.plugin != plugin or seen {
+                        return self.failed(STATUS_WRONG_PHASE, String("a reload must declare its own entries exactly once"))
+                    }
+                    replacing = some(id)
                 }
             } else {
                 return self.failed(STATUS_WRONG_PHASE, String("custom entries are added while plugins load"))
@@ -1362,11 +1427,11 @@ impl PluginRegistries {
             return self.failed(STATUS_BAD_ARGUMENT, "registry entry ID exceeds {MAX_STRING} characters")
         }
         if let v = vanilla {
-            if vanilla_has(v.value, registry, key.copy()) {
+            if replacing == none and vanilla_has(v.value, registry, key.copy()) {
                 return self.failed(STATUS_BAD_ARGUMENT, "{key} is vanilla's entry of {registry_name(registry).0}")
             }
         }
-        if self.by_name[usize(registry)].contains(key) {
+        if replacing == none and self.by_name[usize(registry)].contains(key) {
             return self.failed(STATUS_CONFLICT, "{key} is already registered")
         }
         let tag = match read_definition(definition) {
@@ -1380,6 +1445,12 @@ impl PluginRegistries {
         if let Def.Item(i) = def {
             if i.base == none and not modded {
                 return self.failed(STATUS_BAD_ARGUMENT, "{key} has no base, the vanilla item a vanilla client is shown in its place, which only a plugin with modded_clients can leave out")
+            }
+        }
+        if let runtime = replacing {
+            let old = self.entries[usize(registry)][usize(runtime - self.base(registry))].copy()
+            if fixed_item_fields(old.definition) != fixed_item_fields(tag) {
+                return self.failed(STATUS_WRONG_PHASE, "{key}'s item definition changes fields that require a restart")
             }
         }
         if registry == REGISTRY_FLUID and self.entries[usize(registry)].len() >= MAX_FLUIDS {
@@ -1414,6 +1485,13 @@ impl PluginRegistries {
                 self.far_items = true
             }
             self.item_callbacks |= i.callbacks
+        }
+        if let runtime = replacing {
+            let index = usize(runtime - self.base(registry))
+            self.entries[usize(registry)][index] = Entry { registry: registry, name: key.copy(), id: runtime, plugin: plugin, definition: tag, def: def }
+            self.reloaded_items.push(index)
+            if let seen = mut self.reload_entries { seen.insert((registry, runtime)) }
+            return (STATUS_OK, entry_handle(registry, runtime))
         }
         let index = u32.wrap(self.entries[usize(registry)].len())
         let runtime = self.bases[usize(registry)] + index
@@ -1494,6 +1572,35 @@ impl PluginRegistries {
     pub fn named(self, registry: u32, name: String) -> Entry? {
         let id = self.resolve(registry, name) else return none
         return self.entry(registry, id)
+    }
+
+    /// The mob type `name` a plugin registered (CAL-3389), its ID and what it says; none where none
+    /// did, or it's no mob.
+    pub fn mob_named(self, name: String) -> (u32, MobDef)? {
+        let e = self.named(REGISTRY_ENTITY_TYPE, name) else return none
+        let Def.Entity(def) = e.def else return none
+        let mob = def.mob else return none
+        return some((e.id, mob.copy()))
+    }
+
+    /// `mob_named` as the plugin numbered `plugin` loads. Where it's `reloading`, its own types from
+    /// before are only there once it has registered them again, as at a start.
+    pub fn mob_declared(self, name: String, plugin: u32, reloading: bool) -> MobDef? {
+        let (id, mob) = self.mob_named(name) else return none
+        if not reloading or self.appended(REGISTRY_ENTITY_TYPE, id) { return some(mob) }
+        let e = self.entry(REGISTRY_ENTITY_TYPE, id) else return none
+        if e.plugin != plugin { return some(mob) }
+        let seen = self.reload_entries else return none
+        return if seen.contains((REGISTRY_ENTITY_TYPE, id)) { some(mob) } else { none }
+    }
+
+    /// What lists by a mob's kind have the mob type `name` by, vanilla's or a plugin's,
+    /// `Mob.kind_key`, and the species its goals are named by, `Mob.goals_species`; none where it's no
+    /// mob's.
+    pub fn mob_key(self, name: String) -> (i32, i32)? {
+        if let species = species_named(name.copy()) { return some((species, species)) }
+        let (id, mob) = self.mob_named(name) else return none
+        return some((plugin_key(id), if mob.goals == none { mob.species } else { -1 }))
     }
 
     /// Whether `name` is a custom entry of the registry, as saves are read: an item, entity or
@@ -2213,6 +2320,7 @@ fn typed_bytes(def: Def) -> usize {
             for slot in en.data {
                 bytes += text_bytes(slot.name) + codec_bytes(slot.codec) + tag_bytes(slot.default)
             }
+            if let m = en.mob { bytes += 16 * m.attributes.capacity() + optional_bytes(m.label) }
             return bytes
         },
         Def.Fluid(f) => {
@@ -2238,7 +2346,7 @@ pub const ITEM_KEYS: [str; 10] = ["max_stack", "components", "block", "base", "c
 
 /// The keys `read_def` reads in an entity type's definition, which the SDK's `@entity` takes as
 /// fields, checked against both as `ITEM_KEYS` is.
-pub const ENTITY_KEYS: [str; 22] = ["template", "width", "height", "eye_height", "category", "tracking_range", "update_interval", "fire_immune", "summonable", "sync_velocity", "no_gravity", "no_physics", "held", "saved", "solo_rider", "attached", "pickable", "ignore_rider_moves", "pick_item", "data", "callbacks", "display"]
+pub const ENTITY_KEYS: [str; 23] = ["template", "width", "height", "eye_height", "category", "tracking_range", "update_interval", "fire_immune", "summonable", "sync_velocity", "no_gravity", "no_physics", "held", "saved", "solo_rider", "attached", "pickable", "ignore_rider_moves", "pick_item", "data", "callbacks", "display", "mob"]
 
 /// The names an entity type's `callbacks` takes, each the bit of its place. The SDK's `@entity`
 /// checks `callbacks` against the same list, as test.plugin_sdk_content checks.
@@ -2395,9 +2503,27 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
         return Def.BlockEntity(be)
     } else if registry == REGISTRY_ENTITY_TYPE {
         var en = EntityDef()
+        // A mob is its base in all it doesn't say itself.
+        var base_name = String()
+        var eyes: f32? = none
+        if m.contains("mob") {
+            base_name = try mob_base(m["mob"])
+            for (key, _) in m {
+                if not MOB_TYPE_KEYS.any(|k| key == k) { fail "a mob takes no {key} yet" }
+            }
+            let (id, facts) = try vanilla_type(base_name)
+            if let (width, height, eye_height, _) = vanilla_entity_template(id) {
+                en.width = width
+                en.height = height
+                eyes = some(eye_height)
+            }
+            en.category = category_names()[usize.wrap(facts.category)].copy()
+            en.tracking_range = facts.tracking_range
+            en.fire_immune = facts.flags & FIRE_IMMUNE != 0
+        }
         en.width = try float_or(m, "width", en.width)
         en.height = try float_or(m, "height", en.height)
-        en.eye_height = try float_or(m, "eye_height", en.height * 0.85f32)
+        en.eye_height = try float_or(m, "eye_height", eyes ?? (en.height * 0.85f32))
         // Vanilla builds every type's size from finite literals, 0 by 0 for `marker`,
         // `interaction`, `lightning_bolt` and the three displays, so 0 is taken. Negatives, NaN
         // and infinity, which would turn every box the entity has inside out or NaN, are refused.
@@ -2423,7 +2549,11 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
         en.ignore_rider_moves = try bool_or(m, "ignore_rider_moves", en.ignore_rider_moves)
         en.pick_item = try opt_id(m, "pick_item")
         en.data = try read_slots(m)
-        if let template = (try opt_id(m, "template")) {
+        let given = try opt_id(m, "template")
+        if not base_name.is_empty() {
+            if (given ?? base_name.copy()) != base_name { fail "a mob's template is its base, {base_name}" }
+            en.template = some(try entity_template(en, base_name, false))
+        } else if let template = given {
             en.template = some(try entity_template(en, template, modded))
         }
         en.display = try opt_id(m, "display")
@@ -2435,6 +2565,13 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
             callbacks.push(name)
         }
         en.callbacks = try flags_of(m, "callbacks", callbacks)
+        if not base_name.is_empty() {
+            // The rest are a mob's own code's to do.
+            if en.callbacks & ~ENTITY_INTERACT != 0 { fail "a mob's callbacks are interact alone" }
+            let made = try read_mob(m["mob"], base_name, en.category)
+            if not made.spawns.is_empty() and not en.summonable { fail "a mob that isn't summonable has no spawns" }
+            en.mob = some(made)
+        }
         return Def.Entity(en)
     } else if registry == REGISTRY_FLUID {
         var f = FluidDef()
@@ -3170,6 +3307,256 @@ fn read_held(m: JavaHashMap<String, Tag>) -> (f64, f64, f64) ! String {
     return (v[0], v[1], v[2])
 }
 
+// The type `mob` is made on, one of `MOB_BASES`.
+fn mob_base(mob: Tag) -> String ! String {
+    let Tag.Compound(m) = mob else fail "mob isn't a compound"
+    let base = (try opt_id(m, "base")) else fail "a mob names its base"
+    if not MOB_BASES.any(|b| base == b) { fail "a mob can't be made on {base} yet" }
+    return base
+}
+
+// The ID and the facts of vanilla's entity type `name`.
+fn vanilla_type(name: String) -> (usize, TypeFacts) ! String {
+    let registry = builtin_names().position(|n| n == "entity_type") else fail "no vanilla entity types"
+    let id = builtin_entries(registry).position(|n| "minecraft:{n}" == name) else fail "{name} isn't a vanilla entity type"
+    return (id, vanilla_types()[id])
+}
+
+// The keys `mob` may have, and the most experience it may give, which drops in some 400 orbs.
+const MOB_KEYS: [str; 7] = ["base", "attributes", "experience", "name", "goals", "sounds", "spawns"]
+const SPAWN_KEYS: [str; 4] = ["biomes", "weight", "min", "max"]
+// The most of each: entries of `spawns`, biomes and tags in one, its weight, and mobs in a pack. The
+// weights of a biome are added up in 32 bits, and vanilla's are at most some 100.
+const MOST_SPAWNS: usize = 32
+const MOST_BIOMES: usize = 256
+const MOST_WEIGHT: i32 = 10_000
+const MOST_PACK: i32 = 64
+const SOUND_KEYS: [str; 5] = ["ambient", "hurt", "death", "step", "ambient_interval"]
+const MOST_EXPERIENCE: i32 = 1_000_000
+
+// The goals a mob type may list (CAL-3392), by their classes' names, with their `LISTED_` kinds and
+// what each may say beside `goal` and `priority`.
+const LISTED_GOALS: [(str, i32, str); 12] = [
+    ("FloatGoal", LISTED_FLOAT, ""),
+    ("WaterAvoidingRandomStrollGoal", LISTED_STROLL, "speed chance"),
+    ("LookAtPlayerGoal", LISTED_LOOK_AT, "distance chance"),
+    ("RandomLookAroundGoal", LISTED_LOOK_AROUND, ""),
+    ("PanicGoal", LISTED_PANIC, "speed"),
+    ("MeleeAttackGoal", LISTED_MELEE, "speed follow_unseen"),
+    ("AvoidEntityGoal", LISTED_AVOID, "target distance speed near_speed"),
+    ("TemptGoal", LISTED_TEMPT, "items speed"),
+    ("BreedGoal", LISTED_BREED, "speed"),
+    ("FollowParentGoal", LISTED_FOLLOW_PARENT, "speed"),
+    ("HurtByTargetGoal", LISTED_HURT_BY, "alert"),
+    ("NearestAttackableTargetGoal", LISTED_NEAREST, "target interval must_see")
+]
+
+// The most goals a type lists, which leaves room for its plugins' own among the 64 a mob's masks tell
+// apart.
+const MOST_GOALS: usize = 32
+
+// The most a listed goal multiplies its mob's speed by: with the ground's friction, up to 1.33 more,
+// it stays within `SPEED_REACH` in `world.entities`, by which mobs far apart have their turns side by
+// side.
+const MOST_GOAL_SPEED: f64 = 3.0
+
+// The number `m[key]` from `least` to `most`, `fallback` where it isn't given.
+fn number_in(m: JavaHashMap<String, Tag>, key: str, fallback: f64, least: f64, most: f64) -> f64 ! String {
+    if not m.contains(key) { return fallback }
+    let v = m[key].number_double() else fail "{key} isn't a number"
+    // Not NaN either.
+    if not (v >= least and v <= most) { fail "{key} isn't from {least} to {most}" }
+    return v
+}
+
+// The whole number `m[key]` from `least` to `most`, `fallback` where it isn't given.
+fn whole_in(m: JavaHashMap<String, Tag>, key: str, fallback: i32, least: i32, most: i32) -> i32 ! String {
+    let v = try number_in(m, key, f64(fallback), f64(least), f64(most))
+    if v != v.floor() { fail "{key} isn't a whole number" }
+    return i32.saturate(v)
+}
+
+// The species of the mob a goal's `target` names, -1 for players, which it is where it's left out.
+fn goal_target(m: JavaHashMap<String, Tag>) -> i32 ! String {
+    let name = (try opt_id(m, "target")) else return -1
+    if name == "minecraft:player" { return -1 }
+    // A ghast is no mob's target, `Mob.canAttackType`, and the dragon and a mannequin are no mobs.
+    if name == "minecraft:ghast" or name == "minecraft:ender_dragon" or name == "minecraft:mannequin" { fail "a goal can't have {name} for a target" }
+    let species = species_named(name) else fail "{name} isn't one of vanilla's mobs"
+    return species
+}
+
+// The set of items a `TemptGoal` follows, its tag's, the food of a mob of the species `species` where
+// it's left out.
+fn goal_items(m: JavaHashMap<String, Tag>, base: String, species: i32) -> u64 ! String {
+    if not m.contains("items") {
+        if species == COW { return TEMPT_COW }
+        if species == PIG { return TEMPT_PIG }
+        if species == SHEEP { return TEMPT_SHEEP }
+        if species == CHICKEN { return TEMPT_CHICKEN }
+        if species == WOLF { return TEMPT_WOLF_FOOD }
+        fail "a TemptGoal on {base} names its items"
+    }
+    let tag = try str_key(m, "items")
+    let at = tempt_tags().position(|t| not t.is_empty() and "#minecraft:{t}" == tag) else fail "{tag} isn't a tag of what vanilla's mobs follow or eat"
+    return 1u64 << u64(at)
+}
+
+// The goals `mob` lists for a type made on `base`, of the species `species`; none for its base's.
+fn read_goals(m: JavaHashMap<String, Tag>, base: String, species: i32) -> List<ListedGoal>? ! String {
+    if not m.contains("goals") { return none }
+    if let Tag.Str(word) = m["goals"] {
+        if word == "base" { return none }
+        if word == "none" { return some([]) }
+        fail "goals is base, none or a list, not {word}"
+    }
+    let Tag.List(items) = m["goals"] else fail "goals is base, none or a list"
+    if items.len() > MOST_GOALS { fail "a mob lists at most {MOST_GOALS} goals" }
+    var out = List<ListedGoal>()
+    for item in items {
+        let Tag.Compound(g) = item else fail "a goal isn't a compound"
+        let name = try str_key(g, "goal")
+        let known = LISTED_GOALS.find(|l| l.0 == name) else fail "{name} isn't a goal a mob can list"
+        let (_, kind, takes) = known
+        for (key, _) in g {
+            if key != "goal" and key != "priority" and not takes.split(" ").any(|k| k == key) { fail "{name} has no key {key}" }
+        }
+        if (kind == LISTED_BREED or kind == LISTED_FOLLOW_PARENT) and not [COW, PIG, SHEEP, CHICKEN, WOLF].any(|s| s == species) { fail "a mob made on {base} can't have {name}, as it doesn't breed" }
+        if kind == LISTED_MELEE and species == CREEPER { fail "a mob made on {base} can't have {name}, as its hits do nothing" }
+        if not g.contains("priority") { fail "{name} has no priority" }
+        let speed = if kind == LISTED_PANIC { 1.25 } else if kind == LISTED_TEMPT { 1.2 } else if kind == LISTED_FOLLOW_PARENT { 1.1 } else { 1.0 }
+        out.push(ListedGoal {
+            goal: kind,
+            priority: try whole_in(g, "priority", 0, 0, 1000),
+            speed: try number_in(g, "speed", speed, 0.0, MOST_GOAL_SPEED),
+            near_speed: try number_in(g, "near_speed", 1.2, 0.0, MOST_GOAL_SPEED),
+            distance: f32.nearest(try number_in(g, "distance", if kind == LISTED_AVOID { 6.0 } else { 8.0 }, 1.0, 64.0)),
+            chance: f32.nearest(try number_in(g, "chance", if kind == LISTED_STROLL { f64(0.001f32) } else { f64(0.02f32) }, 0.0, 1.0)),
+            interval: try whole_in(g, "interval", 10, 0, 1200),
+            target: try goal_target(g),
+            items: if kind == LISTED_TEMPT { try goal_items(g, base, species) } else { 0 },
+            follow_unseen: try bool_or(g, "follow_unseen", false),
+            alert: try bool_or(g, "alert", false),
+            must_see: try bool_or(g, "must_see", true),
+        })
+    }
+    return some(out)
+}
+
+// The sound `sounds` has for `key` (CAL-3393): empty for `none`, one of vanilla's as `sound_event` has
+// it, or another namespace's in full, which a client has from a resource pack.
+fn own_sound(m: JavaHashMap<String, Tag>, key: str) -> String? ! String {
+    if not m.contains(key) { return none }
+    let given = try str_key(m, key)
+    if given == "none" { return some(String()) }
+    let ok(id) = Identifier.parse(given) else fail "{given} isn't a sound's ID"
+    let name = id.to_string()
+    // A client leaves on a longer one.
+    if name.len() > usize.wrap(MAX_STRING) { fail "{key}'s ID is too long" }
+    if not name.starts_with("minecraft:") { return some(name) }
+    let path = name[10..].copy()
+    let registry = builtin_names().position(|n| n == "sound_event") else fail "no vanilla sounds"
+    if not builtin_entries(registry).any(|e| e == path) { fail "{name} isn't one of vanilla's sounds" }
+    return some(path)
+}
+
+// What `mob` sounds like where it says so.
+fn read_sounds(m: JavaHashMap<String, Tag>) -> OwnSounds ! String {
+    if not m.contains("sounds") { return OwnSounds() }
+    let Tag.Compound(s) = m["sounds"] else fail "sounds isn't a compound"
+    for (key, _) in s {
+        if not SOUND_KEYS.any(|k| k == key) { fail "sounds has no key {key}" }
+    }
+    return OwnSounds {
+        ambient: try own_sound(s, "ambient"),
+        hurt: try own_sound(s, "hurt"),
+        death: try own_sound(s, "death"),
+        step: try own_sound(s, "step"),
+        ambient_interval: if s.contains("ambient_interval") { some(try whole_in(s, "ambient_interval", 0, 0, 72000)) } else { none },
+    }
+}
+
+// The biome or, with a `#`, the biome tag `given`, its whole ID.
+fn biome_or_tag(given: String) -> String ! String {
+    let tag = given.starts_with("#")
+    let ok(id) = Identifier.parse(if tag { given[1..].copy() } else { given.copy() }) else fail "{given} isn't a biome's ID or a biome tag"
+    return if tag { "#{id.to_string()}" } else { id.to_string() }
+}
+
+// Where a mob of the category `category` spawns by itself (CAL-3394).
+fn read_spawns(m: JavaHashMap<String, Tag>, category: String) -> List<MobSpawn> ! String {
+    var out = List<MobSpawn>()
+    if not m.contains("spawns") { return out }
+    let Tag.List(items) = m["spawns"] else fail "spawns isn't a list"
+    if items.is_empty() { return out }
+    if items.len() > MOST_SPAWNS { fail "a mob has at most {MOST_SPAWNS} spawns" }
+    if category == "misc" { fail "nothing of the category misc spawns by itself, so a mob with spawns has another" }
+    for item in items {
+        let Tag.Compound(s) = item else fail "one of spawns isn't a compound"
+        for (key, _) in s {
+            if not SPAWN_KEYS.any(|k| k == key) { fail "spawns has no key {key}" }
+        }
+        var biomes = List<String>()
+        if not s.contains("biomes") { fail "one of spawns names no biomes" }
+        if let Tag.List(listed) = s["biomes"] {
+            for b in listed {
+                let Tag.Str(name) = b else fail "biomes lists something that isn't an ID"
+                biomes.push(try biome_or_tag(name))
+            }
+        } else {
+            biomes.push(try biome_or_tag(try str_key(s, "biomes")))
+        }
+        if biomes.is_empty() or biomes.len() > MOST_BIOMES { fail "biomes lists from 1 to {MOST_BIOMES}" }
+        if not s.contains("weight") { fail "one of spawns has no weight" }
+        let min = try whole_in(s, "min", 1, 1, MOST_PACK)
+        out.push(MobSpawn { biomes: biomes, weight: try whole_in(s, "weight", 0, 1, MOST_WEIGHT), min: min, max: try whole_in(s, "max", min, min, MOST_PACK) })
+    }
+    return out
+}
+
+// What `mob`, made on `base`, has of its own, of the category `category`.
+fn read_mob(mob: Tag, base: String, category: String) -> MobDef ! String {
+    let Tag.Compound(m) = mob else fail "mob isn't a compound"
+    for (key, _) in m {
+        if not MOB_KEYS.any(|k| k == key) { fail "mob has no key {key}" }
+    }
+    let (id, _) = try vanilla_type(base)
+    let species = species_named(base) else fail "a mob can't be made on {base} yet"
+    let place = category_names().position(|n| n == category) else fail "{category} isn't a mob category"
+    var out = MobDef { species: species, base: i32.wrap(id), category: i32.wrap(place), goals: try read_goals(m, base, species), sounds: try read_sounds(m), spawns: try read_spawns(m, category) }
+    let has = Attributes.of_type(u32.wrap(id))
+    // What its goals ask for and its base hasn't, at the attributes' own defaults (CAL-3392).
+    var added = List<(u32, f64)>()
+    for (kind, name, value) in [(LISTED_MELEE, "attack_damage", 2.0), (LISTED_TEMPT, "tempt_range", 10.0)] {
+        let a = attribute_id(String(name)) else continue
+        if let listed = out.goals { if listed.any(|g| g.goal == kind) and not has.has(a) { added.push((a, value)) } }
+    }
+    if m.contains("attributes") {
+        let Tag.Compound(given) = m["attributes"] else fail "attributes isn't a compound"
+        for (name, value) in given {
+            let a = attribute_id(name.copy()) else fail "{name} isn't an attribute"
+            if not has.has(a) and not added.any(|e| e.0 == a) { fail "{base} has no attribute {name}" }
+            let v = value.number_double() else fail "{name} isn't a number"
+            // Not NaN either, which no range has.
+            if not (v >= attribute_min(a) and v <= attribute_max(a)) { fail "{name} isn't from {attribute_min(a)} to {attribute_max(a)}" }
+            if out.attributes.any(|set| set.0 == a) { fail "{name} is given twice" }
+            out.attributes.push((a, v))
+        }
+    }
+    for (a, value) in added {
+        if not out.attributes.any(|set| set.0 == a) { out.attributes.push((a, value)) }
+    }
+    // In the attributes' order, as a map has none.
+    out.attributes.sort_by(|x, y| x.0.cmp(y.0))
+    if m.contains("experience") {
+        let given = try int_or(m, "experience", 0)
+        if given < 0 or given > MOST_EXPERIENCE { fail "experience is from 0 to {MOST_EXPERIENCE}" }
+        out.experience = some(given)
+    }
+    if m.contains("name") { out.label = some(try str_key(m, "name")) }
+    return out
+}
+
 fn read_slots(m: JavaHashMap<String, Tag>) -> List<DataSlot> ! String {
     var out = List<DataSlot>()
     if not m.contains("data") {
@@ -3395,6 +3782,65 @@ fn vanilla_item(id: String) -> bool {
     }
     let at = builtin_names().position(|n| n == "item") else return false
     return builtin_entries(at).contains(id[10..].copy())
+}
+
+fn item_defaults(item: ItemDef) -> Tag {
+    var defaults = match item.components {
+        some(Tag.Compound(m)) => m.copy(),
+        _ => JavaHashMap<String, Tag>(),
+    }
+    defaults.insert(String("minecraft:max_stack_size"), Tag.Int(item.max_stack))
+    // Every vanilla item has these. Nothing can be enchanted or put in an
+    // anvil without the first. The anvil and the grindstone write the second
+    // on what they make, and without it as a default a cleaned stack wouldn't
+    // join a new one. A dispenser drops nothing without the third.
+    if not defaults.contains("minecraft:enchantments") {
+        defaults.insert(String("minecraft:enchantments"), Tag.Compound(JavaHashMap<String, Tag>()))
+    }
+    if not defaults.contains("minecraft:repair_cost") {
+        defaults.insert(String("minecraft:repair_cost"), Tag.Int(0))
+    }
+    if not defaults.contains("minecraft:dispense_behavior") {
+        defaults.insert(String("minecraft:dispense_behavior"), Tag.Str(String("minecraft:default")))
+    }
+    // `Item.Properties.durability` gives a damage of 0 along with the maximum,
+    // for an item that doesn't stack. Only what has both wears.
+    if item.max_stack == 1 and defaults.contains("minecraft:max_damage") and not defaults.contains("minecraft:damage") {
+        defaults.insert(String("minecraft:damage"), Tag.Int(0))
+    }
+    return Tag.Compound(defaults)
+}
+
+// Compare everything except a short list of replaceable defaults. This keeps the base,
+// stack limits, equipment, callbacks, stored contents and plugin data stable. Unknown
+// fields are fixed too, so adding a new item property doesn't silently make it editable.
+fn fixed_item_fields(definition: Tag) -> Tag {
+    let Tag.Compound(fields) = definition else return definition.copy()
+    var fixed = JavaHashMap<String, Tag>()
+    for (key, value) in fields {
+        if key == "swings" or key == "breaks_blocks" { continue }
+        if key != "components" {
+            fixed.insert(key.copy(), value.copy())
+            continue
+        }
+        let Tag.Compound(parts) = value else return definition.copy()
+        var kept = JavaHashMap<String, Tag>()
+        for (part, v) in parts {
+            let name = whole_id(part.copy())
+            if name == "minecraft:custom_name" or name == "minecraft:item_name" or name == "minecraft:lore" or name == "minecraft:rarity" { continue }
+            if name == "minecraft:item_model" or name == "minecraft:custom_model_data" or name == "minecraft:dyed_color" or name == "minecraft:enchantment_glint_override" { continue }
+            if name == "minecraft:tooltip_display" or name == "minecraft:tooltip_style" or name == "minecraft:tool" or name == "minecraft:weapon" { continue }
+            if name == "minecraft:use_cooldown" {
+                // A use in progress must still check the same cooldown group.
+                let Tag.Compound(cooldown) = v else return definition.copy()
+                if let group = cooldown.find("cooldown_group") { kept.insert(name, group.copy()) }
+                continue
+            }
+            kept.insert(part.copy(), v.copy())
+        }
+        if not kept.is_empty() { fixed.insert(key.copy(), Tag.Compound(kept)) }
+    }
+    return Tag.Compound(fixed)
 }
 
 // Whether the custom item `i`'s default components may widen a mob's reach in an entity's turn

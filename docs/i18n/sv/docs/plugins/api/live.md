@@ -1301,7 +1301,7 @@ Returnerar 0 vid framgång.
 
 ## live_container
 
-Behållaren i blocket på en position, till exempel en kista, med båda halvorna av en dubbel. Ger `not_found` när det inte finns någon. Gäller även ett block från en annan plugin vars definition har `container` och `container_shared`: den pluginens instans svarar, precis som den svarar en hopper. Ger antalet platser. Ger `not_found` för en av pluginens egna behållare, och för en annan plugins medan den här själv svarar på ett sådant anrop. Att nå en annan plugins behållare finns från plugin-API 1.52; en anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10034` (1.52).
+Behållaren i blocket på en position, till exempel en kista, med båda halvorna av en dubbel. Ger `not_found` när det inte finns någon. Gäller även ett block från en annan plugin vars definition har `container` och `container_shared`: den pluginens instans svarar, precis som den svarar en hopper. Ger antalet platser. Ger `not_found` för en av pluginens egna behållare, och för en annan plugins medan den här själv svarar på ett sådant anrop. Att nå en annan plugins behållare finns från plugin-API 1.54; en anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10036` (1.54).
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 47u
-#define CALCITE_V1_ABI_VERSION 0x1002fu
+#define CALCITE_V1_ABI_MINOR 53u
+#define CALCITE_V1_ABI_VERSION 0x10035u
 #define CALCITE_V1_FN_COUNT 444u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -2759,8 +2759,9 @@ CALCITE_V1_IMPORT("service_lookup") int32_t calcite_v1_service_lookup(uint64_t c
  * stands only if the caller's own call succeeds. (ID 96)
  */
 CALCITE_V1_IMPORT("service_call") int32_t calcite_v1_service_call(uint64_t ctx, uint64_t service, uint32_t function, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
-/* Adds an entry to a registry before the world loads. Entries are append-only and saved by
- * namespaced ID, so worlds keep them across plugin updates. (ID 97)
+/* Registers an entry when the plugin loads. Worlds save its namespaced ID. With `reconfigure`, the
+ * same plugin may redeclare an item with compatible changes to its defaults, `swings` or
+ * `breaks_blocks` and keep the handle. (ID 97)
  */
 CALCITE_V1_IMPORT("registry_register") int32_t calcite_v1_registry_register(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len, uint64_t* out);
 /* Gives a custom block its properties, which make its contiguous block-state IDs, with each
@@ -3431,13 +3432,15 @@ CALCITE_V1_IMPORT("async_udp_listen") int32_t calcite_v1_async_udp_listen(uint64
 /* Register a recipe during load. Use the `minecraft:` prefix with `crafting_shaped`,
  * `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`,
  * `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` or `smithing_trim`. Data
- * packs take precedence. Changes require a server restart. Limits are 256 recipes per plugin and
- * 1024 total. For shaped, shapeless and transmutation recipes, set `player_only` to true to skip
- * automatic crafting and dye mixing. Check player permissions in `craft_item`. The default is
- * false. For a trim, supply a named `pattern` instead of `result`. The server skips recipes with
- * missing patterns. Register the custom recipe and its calcite:example example through
- * recipe_register after the serializer. Custom serializer recipes from data packs keep only their
- * type, so examples must be declared through this API. (ID 233)
+ * packs take precedence. Changes require a restart by default. With
+ * `plugin-reload-registry-policy=reconfigure`, a successful reload replaces this plugin's entire
+ * recipe list. Omitted recipes are removed. Limits are 256 recipes per plugin and 1024 total. For
+ * shaped, shapeless and transmutation recipes, set `player_only` to true to skip automatic
+ * crafting and dye mixing. Check player permissions in `craft_item`. The default is false. For a
+ * trim, supply a named `pattern` instead of `result`. The server skips recipes with missing
+ * patterns. Register the custom recipe and its calcite:example example through recipe_register
+ * after the serializer. Custom serializer recipes from data packs keep only their type, so
+ * examples must be declared through this API. (ID 233)
  */
 CALCITE_V1_IMPORT("recipe_register") int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);
 /* Reads the visible textures property of an online player at the last snapshot. Queued changes are
@@ -4062,8 +4065,8 @@ CALCITE_V1_IMPORT("live_menu_close") int32_t calcite_v1_live_menu_close(uint64_t
  * plugin's live instance answers for as it does a hopper. Gives the number of slots, or
  * `not_found` where there's none, for a container of the plugin's own, and for another plugin's
  * while this one answers such a call itself. Reaching another plugin's containers is from plugin
- * API 1.52; a caller that supports older servers should check first that `abi_version()` is at
- * least `0x10034` (1.52). (ID 364)
+ * API 1.54; a caller that supports older servers should check first that `abi_version()` is at
+ * least `0x10036` (1.54). (ID 364)
  */
 CALCITE_V1_IMPORT("live_container") int32_t calcite_v1_live_container(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
 /* What's in a container's slots. (ID 365) */

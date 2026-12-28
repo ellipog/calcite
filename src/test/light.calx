@@ -3,11 +3,12 @@
 /// light engines (rig/README.md).
 module test.light
 
+import protocol.play.{LightData, LightLayer}
 import world.block_flags.{LIGHT_DAMPENING_SHIFT, LIGHT_EMISSION_SHIFT}
 import world.blocks.{STATE_COUNT}
 import world.chunk.{BlockStates, Chunk}
 import world.flat.{flat_light}
-import world.light.{Layer, Light, LightChunks, LightStates, SkySources, light_sources, section_node}
+import world.light.{CompactLayer, CompactLight, Layer, Light, LightChunks, LightStates, SkySources, light_sources, section_node}
 import world.light_faces.{FACE_BITS, FACE_SHAPES, face_occludes, state_faces}
 import world.state_shapes.{StateRow}
 
@@ -272,6 +273,17 @@ fn glow() {
     let data = light.light_data(0, 0)
     bytes_are(data.block_mask, [6], "the block mask")
     bytes_are(data.empty_block_mask, [1], "the empty block mask")
+    // Taking another view must leave a frozen layer in place. A later
+    // light update must detach while both old views are still readable.
+    let first = light.compact_light_data(0, 0)
+    let second = light.compact_light_data(0, 0)
+    assert(first.to_wire() == data and second.to_wire() == data)
+    world.put(0, -60, 0, GLOWSTONE)
+    world.fill_sources(0, 0)
+    light_glowstone(world, mut light)
+    let changed = light.light_data(0, 0)
+    assert(changed != data and light.compact_light_data(0, 0).to_wire() == changed)
+    assert(first.to_wire() == data and second.to_wire() == data)
     println("ok glow")
 }
 
@@ -348,6 +360,10 @@ fn spread_after_saved_light_decrease() {
     let source_and_air: usize = (8 * 256 + 8 * 16) / 2
     saved[source_and_air] = u8.wrap((2 << 4) | 15)
     light.queue_section_data(false, 1, 1, 1, some(Layer.of(saved)))
+    let queued = light.light_data(1, 1)
+    let view = light.compact_light_data(1, 1)
+    light.let_go_of_bytes()
+    assert(queued.block.len() == 1 and light.light_data(1, 1) == queued)
     light.update_section_status(0, 0, 0, false)
     _ = light.run(world.states, world)
     light.propagate_light_sources(world.states, world, 1, 1)
@@ -356,6 +372,7 @@ fn spread_after_saved_light_decrease() {
     _ = light.run(world.states, world)
     check(i64(light.value(false, 16, 24, 24)), 15, "the boundary source")
     check(i64(light.value(false, 15, 24, 24)), 14, "across the section boundary")
+    assert(view.to_wire() == queued)
     println("ok spread_after_saved_light_decrease")
 }
 
@@ -690,7 +707,130 @@ fn layer_slicing_and_repeat_first() {
     }
     let dense_layer = Layer.of(dense.copy())
     bytes_are(dense_layer.bytes(), dense, "dense bytes")
+    // Move the two uniform slices through every height. Each of the
+    // fourteen stored slices has a different value at each boundary.
+    for dark in 0usize..16usize {
+        let bright = (dark + 7usize) & 15usize
+        var bytes: List<u8> = [0x35u8; 2048]
+        for y in 0usize..16usize {
+            for i in 0usize..128usize {
+                bytes[(y << 7) + i] = if y == dark { 0u8 } else if y == bright { 255u8 } else { u8.wrap(y * 13usize + i * 11usize) }
+            }
+        }
+        let layer = Layer.of(bytes.copy())
+        for i in 0..4096 {
+            assert(layer.get(i) == (i32(bytes[usize.wrap(i >> 1)]) >> ((i & 1) * 4)) & 15)
+        }
+        var changed = layer.copy()
+        changed.set(i32.wrap(dark << 8), 9)
+        changed.set(i32.wrap((bright << 8) + 255usize), 3)
+        bytes_are(layer.bytes(), bytes, "shared mixed light slices")
+        bytes[dark << 7] = 9u8
+        bytes[(bright << 7) + 127usize] = 0x3Fu8
+        bytes_are(changed.bytes(), bytes, "detached mixed light slices")
+    }
     println("ok layer_slicing_and_repeat_first")
+}
+
+fn repeated_light_rows() {
+    var bytes: List<u8> = [0u8; 2048]
+    for y in 0usize..14usize {
+        for i in 16usize..128usize {
+            bytes[(y << 7) + i] = u8.wrap((i * 3usize + (y & 1usize)) & 255usize)
+        }
+    }
+    for i in 1920usize..2048usize { bytes[i] = 255u8 }
+    let wire = LightData { sky_mask: [1], block_mask: [], empty_sky_mask: [], empty_block_mask: [1], sky: [LightLayer { data: bytes.copy() }], block: [] }
+    let compact = CompactLight.of(wire.copy())
+    if let CompactLayer.Sliced(s) = compact.sky[0] {
+        assert(s.value.data.len() == 256usize)
+        assert(s.value.zero_mask == 0x4000u16 and s.value.full_mask == 0x8000u16)
+        for i in 0usize..2048usize { assert(s.value.byte_at(i) == bytes[i]) }
+    } else {
+        panic("expected repeated row pairs")
+    }
+    assert(compact.to_wire() == wire)
+    let layer = Layer.of(bytes.copy())
+    assert(layer.any_light() and not layer.is_empty())
+    for i in 0..4096 {
+        assert(layer.get(i) == (i32(bytes[usize.wrap(i >> 1)]) >> ((i & 1) * 4)) & 15)
+    }
+    var first: List<u8> = [0u8; 2048]
+    for i in 0usize..2048usize { first[i] = bytes[i & 127usize] }
+    bytes_are(layer.repeat_first().bytes(), first, "paired bottom slice")
+
+    // The first write materializes private bytes without changing the shared layer.
+    var edited = layer.copy()
+    edited.set(0, 7)
+    edited.set(1, 11)
+    edited.set(4095, 2)
+    var want = bytes.copy()
+    want[0] = 0xB7u8
+    want[2047] = 0x2Fu8
+    bytes_are(edited.bytes(), want, "edited light pairs")
+    bytes_are(layer.bytes(), bytes, "old light pairs")
+
+    // These slices differ. Keep all fourteen, even though the first edge repeats.
+    for i in 0usize..112usize {
+        if i & 7usize != 0usize { bytes[i << 4] = u8.wrap(i) }
+    }
+    let fallback = CompactLight.of(LightData { sky_mask: [], block_mask: [1], empty_sky_mask: [], empty_block_mask: [], sky: [], block: [LightLayer { data: bytes.copy() }] })
+    if let CompactLayer.Sliced(s) = fallback.block[0] {
+        assert(s.value.data.len() == 1792usize)
+    } else {
+        panic("expected mixed slices")
+    }
+    bytes_are(fallback.to_wire().block[0].data, bytes, "distinct light pairs")
+
+    // A difference in the last word rules out repetition. An initial
+    // dark slice shifts the first mixed slice up by one.
+    var run: List<u8> = [0u8; 2048]
+    for y in 1usize..6usize {
+        for i in 0usize..128usize {
+            run[(y << 7) + i] = u8.wrap(i + (y & 1usize))
+        }
+    }
+    bytes_are(Layer.of(run.copy()).bytes(), run, "odd number of slices")
+    run[(6usize << 7) - 1usize] = 11u8
+    bytes_are(Layer.of(run.copy()).bytes(), run, "last word differs")
+}
+
+// Each edit reaches the next section across all three axes. Hold the old packets
+// over the next edit and compare the in-memory, saved and handed layers after drains.
+fn fresh_light_across_drains(dial: bool) {
+    var world = flat_world(-1, 1)
+    var light = Light.new(MIN_Y, SECTIONS * 16, true)
+    if dial { light.enable_dial_queue() }
+    light_all(world, mut light, -1, 1, true)
+    let k = key(0, 0)
+    for turn in 0..4 {
+        let state = if (turn & 1) == 0 { GLOWSTONE } else { AIR }
+        let old_wire = light.light_data(0, 0)
+        let old_view = light.compact_light_data(0, 0)
+        let old = world.chunks[k].block(15, -49, 15)
+        world.put(15, -49, 15, state)
+        var sources = world.sources[k].copy()
+        _ = light.block_set(world.states, world.chunks[k], mut sources, 0, 0, 15, -49, 15, old, state, false)
+        world.sources[k] = sources
+        if turn == 2 { light.let_go_of_bytes() }
+        assert(light.has_block_checks())
+        _ = light.run(world.states, world)
+        assert(not light.has_block_checks())
+        let sent = light.light_data(0, 0)
+        let saved = light.saved_data(1, 0)
+        let handed = light.handoff_data(0, 1)
+        light.drain_hot()
+        if turn == 1 { light.let_go_of_bytes() }
+        assert(old_view.to_wire() == old_wire)
+        assert(light.light_data(0, 0) == sent)
+        assert(light.saved_data(1, 0) == saved)
+        assert(light.handoff_data(0, 1) == handed)
+        check(i64(light.value(false, 16, -49, 15)), if state == GLOWSTONE { 14 } else { 0 }, "across chunk")
+        check(i64(light.value(false, 15, -48, 15)), if state == GLOWSTONE { 14 } else { 0 }, "above chunk section")
+        check(i64(light.value(false, 15, -49, 16)), if state == GLOWSTONE { 14 } else { 0 }, "across z edge")
+        check(i64(light.value(false, 16, -48, 16)), if state == GLOWSTONE { 12 } else { 0 }, "diagonal section")
+        check(i64(light.value(true, 15, -49, 15)), if state == GLOWSTONE { 0 } else { 15 }, "sky at source")
+    }
 }
 
 fn hot_ring_eviction() {
@@ -773,6 +913,9 @@ pub fn main() {
     noting_and_column_helpers()
     affected_order()
     layer_slicing_and_repeat_first()
+    repeated_light_rows()
     hot_ring_eviction()
+    fresh_light_across_drains(false)
+    fresh_light_across_drains(true)
     println("ok")
 }
