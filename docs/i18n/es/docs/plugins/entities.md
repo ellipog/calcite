@@ -171,13 +171,13 @@ pub struct Brute {
 
 | Clave en `mob` | Qué es |
 | --- | --- |
-| `base` | La criatura en la que se basa: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` o, desde la API 1.53, `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` o `minecraft:iron_golem`. |
+| `base` | La criatura en la que se basa: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` o, desde la API 1.51, `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` o `minecraft:iron_golem`. |
 | `attributes` | Valores base por atributo (por defecto, los de la base). Una criatura empieza con toda su salud. `minecraft:scale` le da otro tamaño, que los clientes de vanilla muestran. Se rechaza un atributo que no tenga la base ni dé una meta de `goals`, o un valor fuera de su rango. |
 | `experience` | Lo que da cuando la mata un jugador, hasta 1.000.000 (por defecto, lo de la base). |
 | `name` | Cómo se llama cuando un cliente no tiene traducción para el tipo. |
 | `goals` | Lo que hace: `'base'` (por defecto), `'none'` o una [lista de metas](#goals-of-its-own). |
-| `sounds` | Cómo suena: `ambient`, `hurt`, `death` y `step`, cada uno el ID de un sonido o `'none'` (por defecto, los de la base), y `ambient_interval`, cuántos ticks calla como mínimo tras un sonido ambiental. Un ID que no sea `minecraft:` lo oyen los jugadores cuyo paquete de recursos lo tenga. Desde la API 1.53. |
-| `spawns` | Dónde [aparece por sí sola](#spawning-by-itself) (por defecto, en ningún sitio). Desde la API 1.54. |
+| `sounds` | Cómo suena: `ambient`, `hurt`, `death` y `step`, cada uno el ID de un sonido o `'none'` (por defecto, los de la base), y `ambient_interval`, cuántos ticks calla como mínimo tras un sonido ambiental. Un ID que no sea `minecraft:` lo oyen los jugadores cuyo paquete de recursos lo tenga. Desde la API 1.51. |
+| `spawns` | Dónde [aparece por sí sola](#spawning-by-itself) (por defecto, en ningún sitio). Desde la API 1.52. |
 
 Además de `mob`, un tipo así admite `callbacks` (solo `interact`), `category`, `summonable` y los mismos `template`, `width`, `height` y `eye_height` de la base. Registrarlo con otra clave, también dentro de `mob`, devuelve `bad_argument`.
 
@@ -190,7 +190,7 @@ Además de `mob`, un tipo así admite `callbacks` (solo `interact`), `category`,
 - **Los límites de criaturas** la cuentan en su `category` (por defecto, la de la base). Solo aparece por sí sola donde lo dice [`spawns`](#spawning-by-itself).
 - **Los clientes** ven la base, salvo que conozcan el tipo por su remapeo.
 
-Las llamadas y reclamaciones que aceptan su ID y su callback `interact` llegaron con la API 1.51.
+Las llamadas y reclamaciones que aceptan su ID y su callback `interact` llegaron con la API 1.49.
 
 Los atributos se guardan con cada criatura, así que una definición cambiada solo afecta a las que se crean después.
 
@@ -227,7 +227,7 @@ Cada una lleva una `priority` de 0 a 1000, la más baja primero, y estas claves:
 | `HurtByTargetGoal` | `alert` false, si se suman otras de su clase |
 | `NearestAttackableTargetGoal` | `target` `minecraft:player`; `interval` 10; `must_see` true |
 
-`target` es `minecraft:player` o una de las criaturas de vanilla, y nunca incluye el propio tipo. Las velocidades multiplican su velocidad de movimiento, por 3 como máximo. Las metas funcionan sin llamar a tu plugin, y `goal_add`, `goal_remove` y `goal_move` actúan junto a ellas, con los nombres de aquí. `goals` llegó con la API 1.52.
+`target` es `minecraft:player` o una de las criaturas de vanilla, y nunca incluye el propio tipo. Las velocidades multiplican su velocidad de movimiento, por 3 como máximo. Las metas funcionan sin llamar a tu plugin, y `goal_add`, `goal_remove` y `goal_move` actúan junto a ellas, con los nombres de aquí. `goals` llegó con la API 1.50.
 
 Los límites: `distance` va de 1 a 64, `interval` de 0 a 1200 ticks y `chance` de 0 a 1, y un tipo lista 32 metas como máximo. Un tipo que se pasa de alguno no se registra: `bad_argument`.
 
@@ -255,7 +255,7 @@ pub struct Boar {
 - **Su `category`** decide cada cuánto se intenta. Un `monster` puede aparecer en cualquier tick, mientras que un `creature` aparece en los chunks nuevos y después cada 400 ticks. Nada de `misc`, la del gólem de hierro, aparece por sí solo, así que un tipo hecho sobre él necesita otra `category`. Si no es la de su base, también decide si se queda: un `creature` permanece y cualquier otra desaparece cuando no hay ningún jugador cerca.
 - **Las estructuras** con criaturas propias, como una fortaleza del Nether, solo reciben esas.
 
-Un tipo enumera 32 entradas como máximo. Si un valor está fuera de su rango o el tipo no es `summonable`, no se registra: `bad_argument`. `spawns` llegó con la API 1.54.
+Un tipo enumera 32 entradas como máximo. Si un valor está fuera de su rango o el tipo no es `summonable`, no se registra: `bad_argument`. `spawns` llegó con la API 1.52.
 
 ### Huevos generadores y generadores {#spawn-eggs-and-spawners}
 
