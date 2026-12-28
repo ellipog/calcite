@@ -225,7 +225,7 @@ Każdy ma `priority` od 0 do 1000 (najniższy idzie pierwszy) oraz te klucze:
 | `HurtByTargetGoal` | `alert` false, czy dołączają inne moby tego rodzaju |
 | `NearestAttackableTargetGoal` | `target` `minecraft:player`; `interval` 10; `must_see` true |
 
-`target` to `minecraft:player` lub jeden z mobów z vanilla i nigdy nie obejmuje własnego typu moba. Prędkości mnożą jego szybkość ruchu, najwyżej przez 3. Cele działają bez wywoływania wtyczki, a `goal_add`, `goal_remove` i `goal_move` działają obok nich, z nazwami podanymi tutaj. `goals` jest dostępne od API 1.37.
+`target` to `minecraft:player` lub jeden z mobów z vanilla i nigdy nie obejmuje własnego typu moba. Prędkości mnożą jego szybkość ruchu, najwyżej przez 3. Cele działają bez wywoływania wtyczki, a `goal_add`, `goal_remove` i `goal_move` działają obok nich, z nazwami podanymi tutaj. `goals` jest dostępne od API 1.52.
 
 Ograniczenia: `distance` wynosi od 1 do 64, `interval` od 0 do 1200 ticków, a `chance` od 0 do 1. Typ może mieć najwyżej 32 cele. Typ, który przekracza któreś z nich, nie zostanie zarejestrowany: `bad_argument`.
 
