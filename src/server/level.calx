@@ -141,6 +141,7 @@ import world.precipitation.{Precipitation}
 import world.push_ups.{PushUps}
 import world.random_ticks.{BlockRandom, RandomTicks, TickPlace, lava_idle}
 import server.terrain_loan.{BlockChange, TerrainLoan}
+import server.threads.{MAX_IO_WORKERS_BULK}
 import world.rails.{CartLoot, CartOutput, detector_read}
 import world.analog_output.{container_id_matches, container_signal_of, slots_signal}
 import world.sources.{arrow_press, arrows_press, button_bounds, plate_entered, rail_entered, rod_struck, sculk_activate, tripwire_entered}
@@ -24659,18 +24660,23 @@ impl Level {
     /// `flush: true` (CAL-1418): saves every unsaved chunk (not only eager ones), flushes all
     /// dirty points of interest (`poiManager.flushAll`), drains pending unloads
     /// (`processUnloads(() -> true)`), and waits for chunks pending light in `self.saving` so
-    /// `sync_saves` writes them all to disk before returning.
-    pub fn save_all_flush(mut self) {
-        self.save_all_flush_with(false, |_here: u64, _pos: ChunkPos| {})
+    /// `sync_saves` writes them all to disk before returning. It starts `most` savers more for that at
+    /// most, as `ChunkJobs.full_save` does.
+    pub fn save_all_flush(mut self, most: usize = MAX_IO_WORKERS_BULK) {
+        self.save_all_flush_with(most, false, |_here: u64, _pos: ChunkPos| {})
     }
 
-    pub fn save_all_flush_with<F: FnMut(u64, ChunkPos)>(mut self, listening: bool, notice: F) {
+    pub fn save_all_flush_with<F: FnMut(u64, ChunkPos)>(mut self, most: usize, listening: bool, notice: F) {
         self.eager_join()
         if self.opened {
             self.wait_light_saves(true)
             var keys = List<i64>()
             for k in self.unsaved {
                 keys.push(k)
+            }
+            // Those of a world saved by way of the rescue journal aren't encoded there, but for half-made ones.
+            if not self.chunks_checkpointed {
+                if let jobs = mut self.jobs { jobs.full_save(keys.len(), most) }
             }
             for k in keys {
                 if not self.unsaved.contains(k) {
@@ -25182,6 +25188,23 @@ impl Level {
         _ = self.sync_saves_checked()
     }
 
+    /// How many chunks `save_all_flush` would have its savers encode now, by which the levels of a flush
+    /// share the savers it starts.
+    pub fn full_save_chunks(self) -> usize {
+        return if self.opened and not self.chunks_checkpointed { self.unsaved.len() } else { 0 }
+    }
+
+    /// How many savers the last `save_all_flush` started.
+    pub fn full_save_started(self) -> usize {
+        return if let jobs = self.jobs { jobs.full_save_started() } else { 0 }
+    }
+
+    /// Ends the savers that `save_all_flush` started, for a save that's given up before `sync_saves`, which
+    /// ends them otherwise.
+    pub fn full_save_given_up(mut self) {
+        if let jobs = mut self.jobs { jobs.full_save_done() }
+    }
+
     pub fn sync_saves_checked(mut self) -> bool {
         var durable = true
         let began = self.tick_waits.start()
@@ -25191,6 +25214,7 @@ impl Level {
                 var reply = r
                 durable = reply.wait() ?? false
             }
+            jobs.full_save_done()
             self.jobs = some(jobs)
         }
         if let held = self.poi_jobs.take() {
@@ -25237,6 +25261,9 @@ impl Level {
         jobs.keep_lost_for_test(most)
         self.jobs = some(jobs)
     }
+
+    /// For a test: how many threads encode the chunks it saves.
+    pub fn chunk_savers_for_test(self) -> usize { return if let jobs = self.jobs { jobs.saver_count() } else { 0 } }
 
     /// For a test: what the chunk IO thread holds right now, if it's started (CAL-2891).
     pub fn chunk_io_for_test(mut self) -> IoDiag? {
