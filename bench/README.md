@@ -287,6 +287,9 @@ The world came out the same on each, after each of the 340 ticks, with 35,469 bo
 
 ## Other benchmarks
 
+To compare how far chunks tick while both players see the same terrain, follow
+[Two stationary clients at view distance 32](simulation-distance.md).
+
 These print their results, or write them where they're told. None is recorded in `results/`. Each one's header, or `--help`, has its options.
 
 | Benchmark | What it times |
