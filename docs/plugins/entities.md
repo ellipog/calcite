@@ -177,6 +177,7 @@ pub struct Brute {
 | `name` | What it's called where a client has no translation for the type. |
 | `goals` | What it does: `'base'` (default), `'none'` or a [list of goals](#goals-of-its-own). |
 | `sounds` | What it sounds like: `ambient`, `hurt`, `death` and `step`, each a sound's ID or `'none'` (default the base's), and `ambient_interval`, how many ticks it's quiet at least after an ambient sound. An ID that isn't `minecraft:` is heard by players whose resource pack has it. Since API 1.51. |
+| `spawns` | Where it [spawns by itself](#spawning-by-itself) (default nowhere). Since API 1.53. |
 
 Beside `mob`, such a type takes `callbacks` (only `interact`), `category`, `summonable`, and the base's own `template`, `width`, `height` and `eye_height`. Registering it with another key, in `mob` too, returns `bad_argument`.
 
@@ -186,7 +187,7 @@ Beside `mob`, such a type takes `callbacks` (only `interact`), `category`, `summ
 - **When a player uses it,** it does what its base does, unless its [`interact` callback](registries.md#callbacks) handles the use. One click can call it for the main hand and then for the off hand, so check `hand`.
 - **Drops** come from the loot table `<namespace>:entities/<path>` where the plugin's or the world's data pack has it, else from its base's.
 - **It stays what it is.** Water, powder snow and lightning don't turn it into another mob, it calls no reinforcements and rides no other mob as it spawns. It breeds only with its own type.
-- **Mob caps** count it in its `category` (default the base's). It doesn't spawn by itself.
+- **Mob caps** count it in its `category` (default the base's). It spawns by itself only where [`spawns`](#spawning-by-itself) says so.
 - **Clients** are shown the base, unless they know the type through their remap.
 
 Calls and claims that take its ID, and its `interact` callback, came in API 1.49.
@@ -229,6 +230,47 @@ Each takes a `priority` from 0 to 1,000, lowest first, and these keys:
 `target` is `minecraft:player` or one of vanilla's mobs, and never takes in the mob's own type. Speeds multiply its movement speed, by 3 at most. The goals run without a call to your plugin, and `goal_add`, `goal_remove` and `goal_move` work beside them, by the names here. `goals` came in API 1.50.
 
 The limits: `distance` is 1 to 64, `interval` 0 to 1,200 ticks and `chance` 0 to 1, and a type lists at most 32 goals. A type that goes past one isn't registered: `bad_argument`.
+
+### Spawning by itself
+
+`spawns` lists the biomes where the mob comes by itself, as vanilla's mobs do:
+
+```calx
+@entity("brutes:boar")
+pub struct Boar {
+    pub mob: String = #"{base:'minecraft:pig',spawns:[
+        {biomes:'#minecraft:is_forest',weight:10,min:2,max:4},
+        {biomes:['minecraft:plains','minecraft:meadow'],weight:3}
+    ]}"#
+}
+```
+
+| Key | What it is |
+| --- | --- |
+| `biomes` | A biome, a biome tag with `#` in front, or a list of them. One the world doesn't have is skipped. |
+| `weight` | How often it's picked among the mobs of its `category` there, from 1 to 10,000. Vanilla's pig has 10 in the plains. |
+| `min`, `max` | How many come in a pack, from 1 to 64 (default 1, and for `max` the same as `min`). Outside new chunks a pack stops at the most the base comes in, 4 for most. |
+
+- **Light, ground and room** are its base's: one made on a zombie needs the dark, one made on a cow needs grass and light. Its `scale` isn't counted.
+- **Its `category`** decides how often it's tried. A `monster` can come every tick, while a `creature` comes in new chunks and then every 400 ticks. Nothing in `misc`, an iron golem's, spawns by itself, so a type made on one needs another `category`. Where that's another than its base's, it also decides who stays: a `creature` is kept, and any other goes away when no player is near.
+- **Structures** with mobs of their own, such as a Nether fortress, get only those.
+
+A type lists at most 32 entries. One with a value that's out of range, or that isn't `summonable`, isn't registered: `bad_argument`. `spawns` came in API 1.53.
+
+### Spawn eggs and spawners
+
+Spawn eggs, spawners and trial spawners take the ID of your plugin's `summonable` types as they take a vanilla type's, from Calcite 1.2. One that isn't `summonable` doesn't come.
+
+```
+/give @s pig_spawn_egg[entity_data={id:"brutes:brute"}]
+/setblock ~ ~ ~ spawner{SpawnData:{entity:{id:"brutes:brute"}}}
+```
+
+- **A mob** comes where its base would: one made on a zombie needs the dark at a spawner, and its egg does nothing in peaceful. Any other type only needs room for its size.
+- **`MaxNearbyEntities`** counts entities of its own type, not of its base.
+- **The middle mouse button** gives a creative player the base's egg with the mob's own ID.
+- **Vanilla clients** are sent the base or the `template`, or `minecraft:marker` without one. An egg then has the type's ID in `custom_data` as `"calcite:entity"`, which is the server's, so don't set it.
+- **Without your plugin,** a spawner keeps the type and waits, while an egg loses it and is a plain one from then on.
 
 ### While the plugin isn't loaded
 

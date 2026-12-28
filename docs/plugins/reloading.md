@@ -75,9 +75,11 @@ The server refuses a reload, and the old version runs on, where:
 
 Each refusal that needs a restart says to use `/restart`, and each that `--cascade` would let through says so.
 
+With `reconfigure`, `/plugin reload` lets a plugin add, change or remove its own [recipes](registries.md#recipes). If only recipes change, players stay in play without going through client configuration.
+
 The old version runs `on_unload` before the replacement runs `on_load`. If the replacement's registrations or service exports are incompatible, or the workers cannot switch to the new registries, the old version resumes with its registrations and services.
 
-The default `plugin-reload-registry-policy=refuse` requires `/restart` for changes to synced registries. Set `reconfigure` to allow additions and [compatible item edits](registries.md#items-on-vanilla-clients) without disconnecting players. Existing IDs, block-state ranges and handles stay the same. Removing an entry, making an incompatible change or changing network hooks still requires `/restart`. Reloads are refused while recording or replaying.
+The default `plugin-reload-registry-policy=refuse` requires `/restart` for changes to synced registries. Set `reconfigure` to allow additions and [compatible item edits](registries.md#items-on-vanilla-clients) without disconnecting players. Existing IDs, block-state ranges and handles stay the same. Removing or replacing an entry other than a plugin's own recipe, making an incompatible change or changing network hooks still requires `/restart`. Reloads are refused while recording or replaying.
 
 ## Native libraries
 

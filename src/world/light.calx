@@ -12,6 +12,8 @@ module world.light
 
 import std.hint.{unlikely}
 
+extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+
 const LIGHT_DELTAS: [i32; 6] = [-256, 256, -16, 16, -1, 1]
 const LIGHT_CROSS_DELTAS: [i32; 6] = [3840, -3840, 240, -240, 15, -15]
 
@@ -1592,23 +1594,18 @@ fn state_at<C: LightChunks>(chunks: C, node: i64) -> u32 {
     return chunks.light_state(node_x(node), node_y(node), node_z(node)) ?? BEDROCK
 }
 
-fn popcount16(v: u16) -> usize {
-    var x = u32(v)
-    x = x - ((x >> 1) & 0x5555u32)
-    x = (x & 0x3333u32) + ((x >> 2) & 0x3333u32)
-    x = (x + (x >> 4)) & 0x0F0Fu32
-    return usize((x + (x >> 8)) & 0x1Fu32)
-}
-
-/// Y-sliced compact 2048-byte light layer: each of the 16 Y-slices (128 bytes) that is all 0x00 or
-/// all 0xFF takes 0 bytes; only mixed Y-slices are stored contiguously in `data`.
+/// A 2048-byte light layer. All-dark and all-bright Y slices need no bytes.
+/// Keep mixed slices in order. If a run repeats the same two slices, keep
+/// just the first pair.
 pub struct SlicedLight {
     pub zero_mask: u16
     pub full_mask: u16
+    repeat_pair: bool = false
     pub data: List<u8>
 }
 
 impl SlicedLight {
+    @inline
     pub fn byte_at(self, byte_idx: usize) -> u8 {
         let y = byte_idx >> 7
         let bit = u16.wrap(1u32 << y)
@@ -1620,12 +1617,13 @@ impl SlicedLight {
         }
         let mixed_mask = ~(self.zero_mask | self.full_mask)
         let below = mixed_mask & (bit - 1u16)
-        let slot = popcount16(below)
+        let at = usize.wrap(below.count_ones())
+        let slot = if self.repeat_pair { at & 1usize } else { at }
         return self.data[(slot << 7) | (byte_idx & 127usize)]
     }
 
     pub fn expand(self) -> List<u8> {
-        let mixed = popcount16(~(self.zero_mask | self.full_mask))
+        let mixed = if self.repeat_pair { 2usize } else { usize.wrap((~(self.zero_mask | self.full_mask)).count_ones()) }
         if self.data.len() != (mixed << 7) {
             panic("invalid SlicedLight data length: {self.data.len()} != {mixed << 7}")
         }
@@ -1633,10 +1631,9 @@ impl SlicedLight {
         out.reserve(2048usize)
         unsafe {
             out.set_len(2048usize)
-            let dst = out.as_mut_ptr().cast<u64>()
-            let has_data = not self.data.is_empty()
-            let src_ptr = if has_data { self.data.as_ptr().cast<u64>() } else { 0usize.to_ptr<u64>() }
-            var src_w = 0usize
+            let bytes = out.as_mut_ptr()
+            let dst = bytes.cast<u64>()
+            var mixed_byte = 0usize
             for y in 0usize..16usize {
                 let base = y << 4
                 let bit = u16.wrap(1u32 << y)
@@ -1649,10 +1646,9 @@ impl SlicedLight {
                         dst.add(base + i).write(0xFFFFFFFFFFFFFFFFu64)
                     }
                 } else {
-                    for i in 0usize..16usize {
-                        dst.add(base + i).write(src_ptr.add(src_w + i).read())
-                    }
-                    src_w += 16usize
+                    _ = memcpy(bytes.add(y << 7), self.data.as_ptr().add(mixed_byte), 128usize)
+                    mixed_byte += 128usize
+                    if self.repeat_pair { mixed_byte &= 255usize }
                 }
             }
         }
@@ -1672,6 +1668,23 @@ impl SlicedLight {
     }
 }
 
+// The caller supplies one complete 128-byte Y slice. Check the middle first
+// to reject a flat edge with a noisy interior. Fold all words together so
+// a uniform slice needs no branch for each matching word.
+@inline
+unsafe fn light_slice_matches(p: *const u64, value: u64) -> bool {
+    unsafe {
+        if p.add(8usize).read() != value {
+            return false
+        }
+        var diff = 0u64
+        for i in 0usize..16usize {
+            diff |= p.add(i).read() ^ value
+        }
+        return diff == 0u64
+    }
+}
+
 fn try_slice_light(data: List<u8>) -> SlicedLight? {
     if data.len() != 2048usize {
         return none
@@ -1685,14 +1698,7 @@ fn try_slice_light(data: List<u8>) -> SlicedLight? {
             let base = y << 4
             let first = q.add(base).read()
             if first == 0u64 or first == 0xFFFFFFFFFFFFFFFFu64 {
-                var same = true
-                for i in 1usize..16usize {
-                    if q.add(base + i).read() != first {
-                        same = false
-                        break
-                    }
-                }
-                if same {
+                if light_slice_matches(q.add(base), first) {
                     let bit = u16.wrap(1u32 << y)
                     if first == 0u64 {
                         zero_mask |= bit
@@ -1708,28 +1714,47 @@ fn try_slice_light(data: List<u8>) -> SlicedLight? {
     if mixed > 14usize {
         return none
     }
-    var out = List<u8>()
-    if mixed > 0usize {
-        let out_len = mixed << 7
-        out.reserve(out_len)
-        unsafe {
-            out.set_len(out_len)
-            let src = data.as_ptr().cast<u64>()
-            let dst = out.as_mut_ptr().cast<u64>()
-            var dst_w = 0usize
-            for y in 0usize..16usize {
-                let bit = u16.wrap(1u32 << y)
-                if ((zero_mask | full_mask) & bit) == 0u16 {
-                    let base = y << 4
-                    for i in 0usize..16usize {
-                        dst.add(dst_w + i).write(src.add(base + i).read())
+    // A single run of mixed slices can repeat in layers with straight walls.
+    // Check the entire run, two slices apart, before keeping only the first pair.
+    let mask = ~(zero_mask | full_mask)
+    var repeat_pair = false
+    if mixed >= 4usize {
+        let first = usize.wrap(mask.trailing_zeros())
+        if (u32(mask) >> first) == (1u32 << mixed) - 1u32 {
+            unsafe {
+                let src = data.as_ptr().cast<u64>().add(first << 4)
+                let end = mixed << 4
+                // Rule out different ends before comparing up to 192 words.
+                if src.read() == src.add(32usize).read() and src.add(end - 1usize).read() == src.add(end - 33usize).read() {
+                    var diff = 0u64
+                    for i in 32usize..end {
+                        diff |= src.add(i).read() ^ src.add(i - 32usize).read()
                     }
-                    dst_w += 16usize
+                    repeat_pair = diff == 0u64
                 }
             }
         }
     }
-    return some(SlicedLight { zero_mask: zero_mask, full_mask: full_mask, data: out })
+    var out = List<u8>()
+    if mixed > 0usize {
+        let out_len = if repeat_pair { 256usize } else { mixed << 7 }
+        out.reserve(out_len)
+        unsafe {
+            out.set_len(out_len)
+            let src = data.as_ptr()
+            let dst = out.as_mut_ptr()
+            var written = 0usize
+            for y in 0usize..16usize {
+                let bit = u16.wrap(1u32 << y)
+                if ((zero_mask | full_mask) & bit) == 0u16 {
+                    _ = memcpy(dst.add(written), src.add(y << 7), 128usize)
+                    written += 128usize
+                    if written == out_len { break }
+                }
+            }
+        }
+    }
+    return some(SlicedLight { zero_mask: zero_mask, full_mask: full_mask, repeat_pair: repeat_pair, data: out })
 }
 
 /// Compact representation of a section's 2048-byte light layer shared zero-copy between
@@ -1771,8 +1796,8 @@ fn uniform_light_byte(data: List<u8>) -> u8? {
         let b = p.read()
         let b64 = u64(b) * 0x0101010101010101u64
         let q = p.cast<u64>()
-        for i in 0..256usize {
-            if q.add(i).read() != b64 {
+        for y in 0usize..16usize {
+            if not light_slice_matches(q.add(y << 4), b64) {
                 return none
             }
         }
@@ -1987,20 +2012,7 @@ impl Layer {
                 if d.len() == 2048 {
                     let b = d[0]
                     if b == (b & 15) * 17 {
-                        var all = true
-                        let b64 = u64(b) * 0x0101010101010101u64
-                        unsafe {
-                            let q = d.as_ptr().cast<u64>()
-                            for i in 0..256usize {
-                                if q.add(i).read() != b64 {
-                                    all = false
-                                    break
-                                }
-                            }
-                        }
-                        if all {
-                            uniform_byte = some(b)
-                        }
+                        uniform_byte = uniform_light_byte(d)
                     }
                     if uniform_byte == none {
                         sliced = try_slice_light(d)
@@ -2393,6 +2405,11 @@ impl Storage {
     }
 
     fn layer_to_compact(mut self, slot: usize) -> CompactLayer {
+        // Uniform and already shared layers can be handed out in place.
+        // Only owned bytes need to move out of the slot and freeze.
+        if not self.layers[slot].is_owned() {
+            return self.layers[slot].as_compact_view()
+        }
         self.layers.push(Layer.filled(0))
         let layer = self.layers.swap_remove(slot)
         let (next, out) = layer.into_compact()

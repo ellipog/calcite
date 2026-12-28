@@ -177,6 +177,7 @@ pub struct Brute {
 | `name` | Hva den heter når klienten ikke har noen oversettelse av typen. |
 | `goals` | Hva den gjør: `'base'` (standard), `'none'` eller en [liste med mål](#goals-of-its-own). |
 | `sounds` | Hvordan den høres ut: `ambient`, `hurt`, `death` og `step`, hver med ID-en til en lyd eller `'none'` (standard er lydene til basen), og `ambient_interval`, hvor mange ticks den minst er stille etter en omgivelseslyd. En ID som ikke er `minecraft:`, høres av spillere som har den i ressurspakken sin. Fra API 1.51. |
+| `spawns` | Hvor den [spawner av seg selv](#spawning-by-itself) (standard er ingen steder). Fra API 1.53. |
 
 Ved siden av `mob` kan en slik type ha `callbacks` (bare `interact`), `category`, `summonable` og de samme verdiene som basen for `template`, `width`, `height` og `eye_height`. Registrering med en annen nøkkel, også inne i `mob`, gir `bad_argument`.
 
@@ -186,7 +187,7 @@ Ved siden av `mob` kan en slik type ha `callbacks` (bare `interact`), `category`
 - **Når en spiller bruker den,** gjør den det basen gjør, med mindre [`interact`-callbacken](registries.md#callbacks) dens håndterer bruken. Ett klikk kan kalle den for hovedhånden og så for den andre hånden, så sjekk `hand`.
 - **Loot** kommer fra loot-tabellen `<namespace>:entities/<path>` når datapakken til pluginen eller verdenen har den, ellers fra basens.
 - **Den forblir det den er.** Vann, puddersnø og lyn gjør den ikke om til en annen mob, den tilkaller ikke forsterkninger, og den rir ikke på en annen mob når den dukker opp. Den formerer seg bare med sin egen type.
-- **Mobgrensene** teller den i `category` (standard er basens). Den dukker ikke opp av seg selv.
+- **Mobgrensene** teller den i sin `category` (standard er den samme som basen). Den spawner bare av seg selv der [`spawns`](#spawning-by-itself) sier det.
 - **Klienter** ser basen, med mindre de kjenner typen gjennom ID-tilordningen sin.
 
 Kall og registreringer som tar ID-en dens, og `interact`-callbacken kom med API 1.49.
@@ -229,6 +230,47 @@ Hvert mål har en `priority` fra 0 til 1000, der den laveste går først, og dis
 `target` er `minecraft:player` eller en av vanilla-mobbene, og gjelder aldri mobbens egen type. Fartene ganges med bevegelsesfarten og er høyst 3. Målene kjører uten kall til pluginen din, og `goal_add`, `goal_remove` og `goal_move` virker ved siden av dem, med navnene her. `goals` kom med API 1.50.
 
 Grensene: `distance` er 1 til 64, `interval` 0 til 1200 ticks og `chance` 0 til 1, og en type kan ha høyst 32 mål. En type som går over en av dem, blir ikke registrert: `bad_argument`.
+
+### Å spawne av seg selv {#spawning-by-itself}
+
+`spawns` lister biomene der mobben kommer av seg selv, slik mobbene i vanilla gjør:
+
+```calx
+@entity("brutes:boar")
+pub struct Boar {
+    pub mob: String = #"{base:'minecraft:pig',spawns:[
+        {biomes:'#minecraft:is_forest',weight:10,min:2,max:4},
+        {biomes:['minecraft:plains','minecraft:meadow'],weight:3}
+    ]}"#
+}
+```
+
+| Nøkkel | Hva den er |
+| --- | --- |
+| `biomes` | Et biom, en biomtagg med `#` foran, eller en liste med slike. Det som ikke finnes i verdenen, hoppes over. |
+| `weight` | Hvor ofte den blir valgt blant mobbene i sin `category` der, fra 1 til 10 000. Grisen i vanilla har 10 på slettene. |
+| `min`, `max` | Hvor mange som kommer i en flokk, fra 1 til 64 (standard er 1, og for `max` det samme som `min`). Utenfor nye chunker stopper en flokk ved det meste basen kommer i, som oftest 4. |
+
+- **Lys, underlag og plass** er som for basen: En som er laget på en zombie, trenger mørke, og en som er laget på en ku, trenger gress og lys. Dens `scale` regnes ikke med.
+- **Dens `category`** avgjør hvor ofte det blir prøvd. Et `monster` kan komme hvert tick, mens en `creature` kommer i nye chunker og deretter hvert 400. tick. Ingenting i `misc`, som jerngolemen er i, spawner av seg selv, så en type laget på den trenger en annen `category`. Er den en annen enn basens, avgjør den også hvem som blir: En `creature` blir værende, og alle andre forsvinner når ingen spiller er i nærheten.
+- **Byggverk** med egne mobber, for eksempel en netherfestning, får bare dem.
+
+En type har høyst 32 oppføringer. En med en verdi utenfor området, eller som ikke er `summonable`, blir ikke registrert: `bad_argument`. `spawns` kom med API 1.53.
+
+### Spawnegg og spawnere {#spawn-eggs-and-spawners}
+
+Spawnegg, spawnere og prøvelsesspawnere tar ID-en til de `summonable` typene i pluginen din slik de tar en vanilla-type, fra Calcite 1.2. En type som ikke er `summonable`, kommer ikke.
+
+```
+/give @s pig_spawn_egg[entity_data={id:"brutes:brute"}]
+/setblock ~ ~ ~ spawner{SpawnData:{entity:{id:"brutes:brute"}}}
+```
+
+- **En mob** kommer der basen ville kommet: En som er laget på en zombie, trenger mørke ved en spawner, og egget gjør ingenting på fredelig. Alle andre typer trenger bare plass til størrelsen sin.
+- **`MaxNearbyEntities`** teller entiteter av dens egen type, ikke av basens.
+- **Den midterste museknappen** gir en spiller i kreativ modus egget til basen med mobens egen ID.
+- **Vanilla-klienter** får basen eller `template`, eller `minecraft:marker` uten noen av dem. Et egg har da ID-en til typen i `custom_data` som `"calcite:entity"`. Den nøkkelen er serverens, så ikke sett den selv.
+- **Uten pluginen din** beholder en spawner typen og venter, mens et egg mister den og er et vanlig egg fra da av.
 
 ### Mens pluginen ikke er lastet inn {#while-the-plugin-isnt-loaded}
 
