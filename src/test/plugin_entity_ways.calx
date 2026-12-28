@@ -1,11 +1,12 @@
 /// Checks what a plugin can say of a mob for clients and of how it jumps (CAL-2839), on a live server, natively
 /// and on Wasmtime: a value of its data as clients have it, the type they take it for, and a jump as its kind does it.
-/// And that clients hear of a falling block again once a plugin has made it another block, and only then.
+/// And that clients hear of a falling block again once a plugin has made it another block, and only then; and what it
+/// has a projectile, a hook and a cart with TNT do.
 module test.plugin_entity_ways
 
 import protocol.chat.{ServerboundChatCommand}
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundAddEntity, ClientboundSystemChat}
+import protocol.play.{ClientboundAddEntity, ClientboundSystemChat, ServerboundUseItem}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
 import registry.builtin.{builtin_entries}
@@ -21,8 +22,8 @@ const ENTITY_TYPES: usize = 7
 const WAYS: str = #"
 import calcite.{BlockBox, Entity, REGISTRY_ENTITY_TYPE, ServerCtx, World}
 import calcite.attrs.{command, plugin}
-import calcite.kit.{Greedy, Source, Text, to_bytes}
-import std.nbt.{parse_snbt}
+import calcite.kit.{Greedy, Source, Text, from_bytes, to_bytes}
+import std.nbt.{Tag, parse_snbt}
 
 @plugin(id: "ways", api: "1.60")
 pub struct Ways {
@@ -35,18 +36,50 @@ pub fn act(ctx: ServerCtx, src: Source, kind: String, what: String, with: Greedy
     let me = src.player() else fail Text.plain("players only")
     let ok(given) = parse_snbt(with.text) else fail Text.plain("that isn't SNBT.")
     let at = try ctx.player_location(me)
-    let wanted = (try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:{kind}")).raw
     let (x, z) = (i32.saturate(at.x.floor()), i32.saturate(at.z.floor()))
-    for s in try ctx.entities_in_box(World { raw: at.world }, BlockBox { min_x: x - 8, min_y: -64, min_z: z - 8, max_x: x + 8, max_y: 200, max_z: z + 8 }) {
-        if s.kind != wanted { continue }
-        return match ctx.entity_act(Entity { raw: s.entity }, what, to_bytes(given)) {
-            ok(_) => Text.plain("done."),
-            err(e) => Text.plain("refused {e.name()}."),
+    let near = try ctx.entities_in_box(World { raw: at.world }, BlockBox { min_x: x - 8, min_y: -64, min_z: z - 8, max_x: x + 8, max_y: 200, max_z: z + 8 })
+    // Another beside them is `other`, by its kind.
+    var asked = given.copy()
+    if let Tag.Compound(m) = given {
+        if let Tag.String(other) = given.get("other") ?? Tag.End {
+            let kinds = (try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:{other}")).raw
+            let found = near.find(|s| s.kind == kinds) else fail Text.plain("no {other}")
+            var fields = m.copy()
+            _ = fields.remove("other")
+            fields.insert("entity", Tag.Long(i64.wrap(found.entity)))
+            asked = Tag.Compound(fields)
         }
     }
-    fail Text.plain("no {kind}")
+    var on = if kind == "me" { some((try ctx.player_entity(me)).raw) } else { none }
+    if on == none {
+        let wanted = (try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:{kind}")).raw
+        if let s = near.find(|s| s.kind == wanted) { on = some(s.entity) }
+    }
+    let raw = on else fail Text.plain("no {kind}")
+    return match ctx.entity_act(Entity { raw: raw }, what, to_bytes(asked)) {
+        ok(said) => {
+            // Where they are is the chunk that matters of all they've been sent.
+            let answer = try from_bytes(said)
+            let all = if let LongArray(keys) = answer.get("sent_chunks") ?? Tag.End { keys.copy() } else { [] }
+            if all.is_empty() { return Text.plain("done. {answer.get("wear")?.as_int() ?? -1}") }
+            Text.plain("done. {all.contains((i64(z >> 4) << 32) | (i64(x >> 4) & 0xffffffff))} {all.contains(100000)}")
+        },
+        err(e) => Text.plain("refused {e.name()}."),
+    }
 }
 "#
+
+/// What the plugin answers to `line`.
+fn answered(all: List<(String, List<u8>)>) -> String {
+    var said = String()
+    for (name, body) in all {
+        if name != "system_chat" { continue }
+        var r = Reader.new(body.copy())
+        let chat = ClientboundSystemChat.read(mut r)!
+        said = chat.content.to_json()
+    }
+    return said
+}
 
 /// What the player at `at` gets in the ticks after `line`, by name.
 fn got(rig: mut Rig, at: usize, line: String) -> List<(String, List<u8>)> {
@@ -57,13 +90,7 @@ fn got(rig: mut Rig, at: usize, line: String) -> List<(String, List<u8>)> {
     rig.tick_n(25)
     let sent: List<(i32, List<u8>)> = rig.clients[at].play_bytes.take() ?? []
     let all = sent.map(|p| (names[usize.wrap(p.0)].copy(), p.1.copy()))
-    var said = String()
-    for (name, body) in all {
-        if name != "system_chat" { continue }
-        var r = Reader.new(body.copy())
-        let chat = ClientboundSystemChat.read(mut r)!
-        said = chat.content.to_json()
-    }
+    let said = answered(all)
     assert(said.contains("done."), "{line}: {said}")
     return all
 }
@@ -152,6 +179,72 @@ fn falls_as_another(rig: mut Rig, steve: usize) {
     rig.tick_n(2)
 }
 
+fn asked(rig: mut Rig, line: String) -> String {
+    rig.server.rcon(line)
+    return "{rig.server.rcon_reply()}"
+}
+
+fn is_there(rig: mut Rig, kind: str) -> bool {
+    return asked(mut rig, "execute if entity @e[type={kind}]").contains("passed")
+}
+
+/// Projectiles that a plugin has hit something, a hook's pull and its reeling in, a cart it blows up, and the
+/// chunks a player has.
+fn hits_and_pulls(rig: mut Rig, steve: usize, is_wasm: bool) {
+    let sent = answered(got(mut rig, steve, String("ways:act me get_state \{of:['sent_chunks']\}")))
+    // A native plugin's acts wait for its call to end, and a look isn't theirs to have there.
+    if is_wasm { assert(sent.contains("done. true false"), "they have the chunk they're in: {sent}") }
+
+    // An arrow that hangs in the air hurts what it's told it hit, and is gone.
+    rig.console("execute at Steve run summon minecraft:armor_stand ~5 ~ ~5")
+    rig.console("execute at Steve run summon minecraft:pig ~4 ~ ~-4 \{NoAI:1b,PersistenceRequired:1b\}")
+    for (kind, extra) in [("arrow", "damage:3.0d,Motion:[1.0d,0.0d,0.0d],"), ("small_fireball", ""), ("snowball", "")] {
+        rig.console("data merge entity @e[type=pig,limit=1] \{Health:10f,Fire:0s\}")
+        // Nothing that hurt it a moment ago keeps it from this.
+        rig.tick_n(12)
+        rig.console("execute at Steve run summon minecraft:{kind} ~2 ~8 ~ \{{extra}NoGravity:1b\}")
+        let all = got(mut rig, steve, "ways:act {kind} hit \{other:'pig'\}")
+        assert(not is_there(mut rig, kind), "the {kind} is gone")
+        assert(all.any(|p| p.0 == "damage_event" or p.0 == "hurt_animation"), "the {kind} hurts it")
+        let left = asked(mut rig, String("data get entity @e[type=pig,limit=1] Health"))
+        assert(left.contains("10.0f") == (kind == "snowball"), "after the {kind}: {left}")
+    }
+    rig.console("kill @e[type=pig]")
+
+    // A hook takes hold of what it's told it hit, pulls it nearer, and comes in without wearing the rod.
+    rig.console("item replace entity Steve weapon.mainhand with fishing_rod")
+    rig.console("tp Steve ~ ~ ~ 0 0")
+    rig.tick_n(3)
+    let cast = packet(ServerboundUseItem { hand: 0, sequence: 9, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play)
+    rig.send(steve, cast.copy())
+    rig.tick_n(3)
+    assert(is_there(mut rig, "fishing_bobber"), "the line is out")
+    _ = got(mut rig, steve, String("ways:act fishing_bobber hit \{other:'armor_stand'\}"))
+    let far = "execute at Steve if entity @e[type=armor_stand,distance=6..]"
+    assert(asked(mut rig, String(far)).contains("passed"), "it hasn't moved yet")
+    _ = got(mut rig, steve, String("ways:act fishing_bobber pull \{\}"))
+    assert(not asked(mut rig, String(far)).contains("passed"), "it's pulled nearer")
+    let wear = answered(got(mut rig, steve, String("ways:act fishing_bobber retrieve \{hand:0\}")))
+    if is_wasm { assert(wear.contains("done. 5"), "what hooking an entity wears: {wear}") }
+    assert(not is_there(mut rig, "fishing_bobber"), "the line is in")
+    assert(asked(mut rig, String("data get entity Steve SelectedItem")).contains("fishing_rod") and not asked(mut rig, String("data get entity Steve SelectedItem")).contains("damage"), "the rod is as it was")
+
+    // One that may only be so far off lets go where it's further.
+    rig.send(steve, cast)
+    rig.tick_n(10)
+    assert(is_there(mut rig, "fishing_bobber"), "the line is out again")
+    _ = got(mut rig, steve, String("ways:act fishing_bobber state \{most_distance:0.5f\}"))
+    assert(not is_there(mut rig, "fishing_bobber"), "it's too far off")
+
+    // A cart with TNT is gone in a blast of the power a plugin says.
+    rig.console("execute at Steve run summon minecraft:tnt_minecart ~3 ~20 ~ \{NoGravity:1b\}")
+    rig.tick_n(2)
+    let blast = got(mut rig, steve, String("ways:act tnt_minecart explode \{power:2.0f\}"))
+    assert(blast.any(|p| p.0 == "explode") and not is_there(mut rig, "tnt_minecart"), "it blew up")
+    rig.console("kill @e[type=armor_stand]")
+    rig.tick_n(2)
+}
+
 fn rising(rig: mut Rig) -> bool {
     rig.server.rcon("execute if entity @e[type=cow,tag=high]")
     let reply = "{rig.server.rcon_reply()}"
@@ -184,6 +277,7 @@ fn exercise(dir: String, runtime: String) {
     assert(second.contains("zombie") and not second.contains("pig"), "Bo is told of {second}")
 
     falls_as_another(mut rig, steve)
+    hits_and_pulls(mut rig, steve, runtime == "wasm")
 
     // It jumps, whether or not it wanted to.
     let block = "execute at @e[type=cow] if block ~ ~-0.1 ~ minecraft:air run tag @e[type=cow] add high"

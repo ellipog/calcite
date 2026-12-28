@@ -197,6 +197,10 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `shoot` | 撃ったり投げたりするモブに、次の番で誰かへ撃たせます。 | `entity` と、弓を引く強さの `power`。省くと 1。 |
 | `blink` | エンダーマンをテレポートさせます。`moved` を返します。 | 誰かの近くへ行かせる `entity`。省くと 32 ブロック以内のどこか。 |
 | `burst` | 投げられたポーションやウィンドチャージを、その場ではじけさせます。その後それは消えます。 | |
+| `hit` | 矢、投げられたもの、火の玉、釣り針を、飛んで当たったときと同じようにエンティティへ当てます。 | `entity` と、当たる位置の `at`（3 つの数）。省くと飛び道具のある位置。 |
+| `pull` | 釣り針に掛かったものを、投げた人の方へ引き寄せます。何も掛かっていなければ拒否されます。 | |
+| `retrieve` | 釣り針を投げた人に、それを引き上げさせます。釣り竿がどれだけ傷むはずかを `wear` で返しますが、竿は傷みません。 | 釣り竿を持つ手の `hand`。0 が利き手、1 が反対の手で、省くと 0。 |
+| `explode` | TNT 付きトロッコをすぐに爆発させます。 | 爆発の強さの `power`。省くと 4。 |
 | `sleep`, `wake` | 村人をベッドに寝かせるか、起こします。`slept` か `woken` を返します。 | `pos`、ベッドのブロック。 |
 | `drink` | ウィッチにポーションを飲ませます。 | `item`。 |
 | `swallow`, `ignite_cube` | 硫黄キューブにアイテムを飲み込ませるか、持っているブロックに火をつけます。`did` を返します。 | `item`、または `soon`。1 なら導火線が短くなります。 |
@@ -335,7 +339,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 | 対象 | 語 |
 | --- | --- |
-| プレイヤー | `ticks` はここにいる時間。`exp_ticks` は再び経験値を拾えるまでの時間。`affects_spawning` を 0 にすると、その人のためには何もスポーンしません。`flying_fall_damage` を 1 にすると、飛べる人も落下でダメージを受けます（プラグインが設定するまでは -1）。`floating_ticks` は空中に浮いている時間で、長いと切断されます。`full_regen_every` は満腹の人が回復する間隔のティック数で、通常は 10。`regen_every` は満腹に少し足りない人の間隔で、通常は 80。`starve_every` は空腹で次にダメージを受けるまでの間隔で、通常は 80。`hurt_yaw` は最後に受けた攻撃の来た向きで、向いていた方向からの角度です。読み取り専用は、`view_distance` で設定した値の `view_chunks` と、`simulation_distance` で設定した値の `simulation_chunks`。 |
+| プレイヤー | `ticks` はここにいる時間。`exp_ticks` は再び経験値を拾えるまでの時間。`affects_spawning` を 0 にすると、その人のためには何もスポーンしません。`flying_fall_damage` を 1 にすると、飛べる人も落下でダメージを受けます（プラグインが設定するまでは -1）。`floating_ticks` は空中に浮いている時間で、長いと切断されます。`full_regen_every` は満腹の人が回復する間隔のティック数で、通常は 10。`regen_every` は満腹に少し足りない人の間隔で、通常は 80。`starve_every` は空腹で次にダメージを受けるまでの間隔で、通常は 80。`hurt_yaw` は最後に受けた攻撃の来た向きで、向いていた方向からの角度です。読み取り専用は、`view_distance` で設定した値の `view_chunks` と、`simulation_distance` で設定した値の `simulation_chunks`。 同じく読み取り専用の `sent_chunks` は、クライアントが持っているチャンクで、それぞれ `z << 32 | (x & 0xffffffff)` です。 |
 | プレイヤー、モブ、防具立て | `most_air` は息を止めていられるティック数。`collides` を 0 にすると他のものに押されず、飛び道具も通り抜けます。`most_no_damage_ticks` は攻撃を受けた後の `no_damage_ticks` の開始値で、通常は 20。`pose_locked` と `freeze_locked` を 1 にすると、姿勢や凍り具合がそのまま保たれます。`stays_invisible` を 1 にすると、`invisible` で透明にした後、エフェクトやゲームモードに関係なく透明のままになります。変更専用は、姿勢の番号の `stance`。`exempt` は `collides` が逆になる相手の UUID のリスト。読み取り専用は、いま使える装備スロットを足し合わせた `slots`: メインハンド 1、オフハンド 2、足 4、脚 8、胴 16、頭 32、体 64、鞍 128。 |
 | プレイヤー以外のすべて | `ticks` は存在している時間。`saved` を 0 にするとワールドの保存に含まれません。`no_physics` を 1 にするとブロックを通り抜けます。`incendiary` は爆発が火を残すかどうかで、プラグインが設定するまで省かれます。`blast_power` は火の玉やウィザーの頭蓋骨の爆発の強さで、プラグインが設定するまで省かれます。`shot_from` は撃ち出したディスペンサーの位置で、3 つの値の int array です。 `size` は幅と高さの 2 つの float で、大きさを決める何かが変わるまで有効です。空のリストで通常の大きさに戻ります。読み取り専用: `controller` は操縦している相手、`can_be_shot` は飛び道具が当たるかどうか、`lets_through` はそれでも火の玉が通り抜けるかどうか。`ticks_itself` を 0 にするとサーバーは tick せず、プラグインが変えるまでそのままです。`step_height` は上れる段差の高さで、生き物では代わりに属性が決めます。 `friction` を 0 にすると空気や地面で減速せず、1 にすると必ず減速し、-1 で種類ごとの動きになります。アイテムは水平方向の速さだけを保ち、トロッコには効きません。 `needs_sync`は1にすると、このティックのうちに動きをクライアントへ伝えます。参照のみ：`was_at`は最後のティックが始まったときにいた場所（double 3つ）、`collided`はそのときぶつかったものの合計で、壁が1、上か下にあるものが2、地面が4です。 |
 | モブ | 読み取り専用: `seats` は向きを変える前の乗り手の位置で、1 人につき 3 つの double のリストです。`moves_to` はまっすぐ向かう先と速さで、4 つの double です。空のリストで止まります。`operation` は 0 なら待機、1 なら移動中、2 なら横歩き、3 ならブロックへのジャンプ中です。`behaviors` は頭脳にすることがあるかどうかで、0 ですべて取り除きます。変更専用: `behaving` は 0 で頭脳がしていることを終わらせ、次に考えるときにまた始めます。`path_next` は今の道で次に向かうノードです。`strafes` は前と横に動く量で 2 つの float、`jumps` は 1 でジャンプさせます。読み取り専用: `moves` と `looks` はまっすぐ向かっているか、どこかを見ているか、`looks_to` は見ている先です。 |
@@ -388,7 +392,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | ブロック、アイテム、テキストのディスプレイ | `start_interpolation` は動き始めるまでの tick 数で、保存されません。読み取り専用です。変えるにはデータの `start_interpolation` を使います。 |
 | トロッコ | `damage` は壊れるまでの進み具合。`max_speed` は 1 ティックあたりのブロック数。`slows_empty` は誰も乗っていないときに減速するかどうか。`in_air` と `derailed` は、空中とレールの外で毎ティック速度に掛けられる 3 つの double。 |
 | ボート | 読み取り専用は `status`: 0 水上、1 水中、2 流れる水の中、3 陸上、4 空中。 |
-| 釣り針 | `hooked` は掛かった相手。`wait_ticks` は魚が来るまで、`bite_ticks` は食いつくまでの時間。`least_wait`、`most_wait`、`least_bite`、`most_bite` はそれらを決める範囲。`least_angle` と `most_angle` は魚が来る方向。`lures`、`sky`、`rain` を 0 にすると、入れ食い、空が覆われていること、雨が待ち時間に影響しません。読み取り専用は、0 飛行中、1 掛かった、2 浮いているの `hook_state` と、`bites`、`open_water`、投げた人の UUID の `angler`。 |
+| 釣り針 | `hooked` は掛かった相手。`wait_ticks` は魚が来るまで、`bite_ticks` は食いつくまでの時間。`least_wait`、`most_wait`、`least_bite`、`most_bite` はそれらを決める範囲。`least_angle` と `most_angle` は魚が来る方向。`lures`、`sky`、`rain` を 0 にすると、入れ食い、空が覆われていること、雨が待ち時間に影響しません。読み取り専用は、0 飛行中、1 掛かった、2 浮いているの `hook_state` と、`bites`、`open_water`、投げた人の UUID の `angler`。 `most_distance` は投げた人から何ブロックまで離れられるかで、通常は 32。 |
 | ロケット花火 | 引っ張る相手 `attached`。 |
 | 雷 | `visual_only`。`flashes` は残りの回数、`bolt_ticks` は今回が続く時間、`cause` は呼び寄せたプレイヤー。 |
 | エンダーアイ | `eye_ticks` は飛んでいる時間。`drops_item` はアイテムとして落ちるかどうか。`target_at` は飛ぶ先を表す 3 つの double。 |

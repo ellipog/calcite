@@ -197,6 +197,10 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `shoot` | 让会射击或投掷的生物在它的下一回合向某个对象出手。 | `entity`，以及拉弓的力度 `power`，省略时为 1。 |
 | `blink` | 让末影人传送。返回 `moved`。 | `entity`，传送到某个对象附近；省略则为 32 格以内的任意位置。 |
 | `burst` | 让投掷出的药水或风弹在原地迸裂，之后它就消失了。 | |
+| `hit` | 让箭、投掷物、火球或浮漂击中一个实体，如同它飞撞上去一样。 | `entity`，以及击中的位置 `at`（三个数字），省略时为弹射物所在的位置。 |
+| `pull` | 把浮漂钩住的东西拉向抛竿的人。没有钩住东西时会被拒绝。 | |
+| `retrieve` | 让抛竿的人收回浮漂。以 `wear` 回答这会让钓鱼竿磨损多少，但鱼竿不会因此磨损。 | `hand`，拿着鱼竿的手，0 为主手，1 为副手，省略时为 0。 |
+| `explode` | 让 TNT 矿车立即爆炸。 | `power`，爆炸的强度，省略时为 4。 |
 | `sleep`, `wake` | 让村民躺到床上，或起床。返回 `slept` 或 `woken`。 | `pos`，床的方块。 |
 | `drink` | 让女巫喝下药水。 | `item`。 |
 | `swallow`, `ignite_cube` | 让硫磺怪吞下物品，或点燃它带着的方块。返回 `did`。 | `item`，或 `soon`，1 表示短引信。 |
@@ -335,7 +339,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 | 适用于 | 词 |
 | --- | --- |
-| 玩家 | `ticks`，玩家在此的时间。`exp_ticks`，多久之后才能再次捡起经验。`affects_spawning`，设为 0 时不会因他们而生成任何东西。`flying_fall_damage`，设为 1 时即使能飞行也会受到摔落伤害，插件设置之前为 -1。`floating_ticks`，在空中悬停的时间，过久会被断开。`full_regen_every`，饱食时两次恢复之间的刻数，通常为 10；`regen_every`，未完全饱食时的间隔，通常为 80；`starve_every`，饥饿再次造成伤害之前的刻数，通常为 80。`hurt_yaw`，最近一次受击来自哪个方向，以偏离其面向的角度表示。只读：`view_chunks`，由 `view_distance` 设置的值；以及 `simulation_chunks`，由 `simulation_distance` 设置的值。 |
+| 玩家 | `ticks`，玩家在此的时间。`exp_ticks`，多久之后才能再次捡起经验。`affects_spawning`，设为 0 时不会因他们而生成任何东西。`flying_fall_damage`，设为 1 时即使能飞行也会受到摔落伤害，插件设置之前为 -1。`floating_ticks`，在空中悬停的时间，过久会被断开。`full_regen_every`，饱食时两次恢复之间的刻数，通常为 10；`regen_every`，未完全饱食时的间隔，通常为 80；`starve_every`，饥饿再次造成伤害之前的刻数，通常为 80。`hurt_yaw`，最近一次受击来自哪个方向，以偏离其面向的角度表示。只读：`view_chunks`，由 `view_distance` 设置的值；以及 `simulation_chunks`，由 `simulation_distance` 设置的值。 `sent_chunks` 同样只读，是其客户端拥有的区块，每个表示为 `z << 32 | (x & 0xffffffff)`。 |
 | 玩家、生物、盔甲架 | `most_air`，它能屏息多少游戏刻。`collides`，为 0 时其他实体不会推动它，弹射物也会穿过它。`most_no_damage_ticks`，受击后 `no_damage_ticks` 的起始值，通常为 20。`pose_locked` 和 `freeze_locked`，为 1 时保持它的姿势或冰冻程度不变。`stays_invisible`，在用 `invisible` 使其隐形后，为 1 时无论效果和游戏模式如何都保持隐形。只写：`stance`，姿势的编号。`exempt`，对其 `collides` 相反的实体的 UUID 列表。只读：`slots`，它现在能使用的装备槽位之和：主手 1、副手 2、脚 4、腿 8、胸 16、头 32、身体 64、鞍 128。 |
 | 除玩家外的所有实体 | `ticks`，它存在的时间。`saved`，为 0 时不随世界保存。`no_physics`，为 1 时可穿过方块。`incendiary`，它的爆炸是否留下火，在插件设置之前不出现。`blast_power`，火球或凋灵之首的爆炸有多强，在插件设置之前不出现。`shot_from`，射出它的发射器的位置，三个数的 int array。 `size`，它的宽和高，两个 float，在决定其大小的东西改变之前有效；空列表恢复平常的大小。只能查看：`controller`，谁在驾驭它；`can_be_shot`，弹射物能否击中它；`lets_through`，火球是否仍会穿过它。`ticks_itself`，为 0 时服务器不会对它执行刻，它会保持原样，直到插件更改它。`step_height`，它一步能上多高，而活物的则由属性决定。 `friction`，为 0 时空气和地面都不会使它减速，为 1 时总会减速，为 -1 时按其种类而定。物品只保持水平速度，矿车不受其影响。`needs_sync`，设为1则在本刻内告知客户端它如何移动。只能查看：`was_at`，它上一刻开始时所在的位置，三个double；`collided`，它当时撞到了什么，相加：墙为1，上方或下方的东西为2，地面为4。 |
 | 生物 | 只能查看：`seats`，骑乘者在它转身之前所在的位置，每个是三个 double 的列表。`moves_to`，它沿直线去的地方和速度，四个 double，空列表则停下。`operation`，0 为等待，1 为正在前往，2 为横向移动，3 为跳上方块。`behaviors`，它的大脑是否有事可做，0 则全部去掉。只能更改：`behaving`，0 结束它的大脑正在做的事，下次思考时重新开始；`path_next`，它接下来走向所在路径的哪个节点；`strafes`，向前和向侧面走多少，两个 float；`jumps`，1 让它跳。只能查看：`moves` 和 `looks`，它是否正沿直线前进、是否看向某处；`looks_to`，看向哪里。 |
@@ -388,7 +392,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 方块、物品和文本展示实体 | `start_interpolation`，开始移动前的刻数，不会保存。只能读取：要更改它，请使用数据中的 `start_interpolation`。 |
 | 矿车 | `damage`，离损坏有多近。`max_speed`，以方块每游戏刻计。`slows_empty`，无人乘坐时是否减速。`in_air` 和 `derailed`，三个 double，在空中和脱离铁轨时每游戏刻与速度相乘。 |
 | 船 | 只读：`status`：0 在水面，1 在水下，2 在流动的水下，3 在陆地，4 在空中。 |
-| 浮漂 | `hooked`，它钩住了谁。`wait_ticks`，鱼到来前的时间；`bite_ticks`，咬钩前的时间。`least_wait`、`most_wait`、`least_bite` 和 `most_bite`，它们的取值范围。`least_angle` 和 `most_angle`，鱼来的方向。`lures`、`sky` 和 `rain`，为 0 时不计饵钓、天空被遮挡和下雨对等待时间的影响。只读：`hook_state`，0 飞行中，1 已钩住，2 浮动；以及 `bites` 和 `open_water`，还有 `angler`，抛出它的人的 UUID。 |
+| 浮漂 | `hooked`，它钩住了谁。`wait_ticks`，鱼到来前的时间；`bite_ticks`，咬钩前的时间。`least_wait`、`most_wait`、`least_bite` 和 `most_bite`，它们的取值范围。`least_angle` 和 `most_angle`，鱼来的方向。`lures`、`sky` 和 `rain`，为 0 时不计饵钓、天空被遮挡和下雨对等待时间的影响。只读：`hook_state`，0 飞行中，1 已钩住，2 浮动；以及 `bites` 和 `open_water`，还有 `angler`，抛出它的人的 UUID。 `most_distance`，它离抛竿的人最远可以有多少格，通常为 32。 |
 | 烟花火箭 | `attached`，它拉着谁。 |
 | 闪电 | `visual_only`；`flashes`，剩余次数；`bolt_ticks`，这一次持续多久；`cause`，召来它的玩家。 |
 | 末影之眼 | `eye_ticks`，它飞行的时间。`drops_item`，是否掉落为物品。`target_at`，三个 double，它飞往的位置。 |
