@@ -362,7 +362,9 @@ Hendelsen utløses etter at items med Curse of Vanishing er borte og før noe sl
 
 `"item_damage"` utløses rett før et av spillerens items mister holdbarhet. `"mob_item_damage"` gjør det samme for en mob. `asked` er den opprinnelige kostnaden og `amount` det som gjenstår etter fortryllelser. Hendelsen utløses ikke i kreativ modus, for et uknuselig item eller hvis kostnaden blir null. Avbryt eller sett `amount` til null for å skåne itemet. Handlingen fortsetter. Med Multiskudd har hvert prosjektil sin egen kostnad. En kastet trefork beholder minst ett poeng selv om en plugin øker kostnaden.
 
-`slot` bruker nummereringen til `inventory_get` (0–40) eller -1 utenfor inventaret. `equipment` angir utstyrsplassen. Under `item_damage` og `item_mend` gir `inventory_set` på spillerens inventar `STATUS_CONFLICT`. Bruk feltene i hendelsen. Dette eksemplet sparer det siste poenget i en stabel der `heirloom:keep` har heltallsverdien 1 i `minecraft:custom_data`.
+Dispensere og kopien av våpenet som prosjektilet har med seg, utløser ikke disse hendelsene. Under et live-kall fra en plugin utløses verken de to slitasjehendelsene eller `item_mend`. Selv med `whole_world` kan ingen laste inn en manglende chunk under disse tre hendelsene.
+
+`slot` bruker nummereringen til `inventory_get` (0–40) eller -1 for itemet på markøren og alt annet utenfor inventaret. `equipment` angir utstyrsplassen. Under `item_damage` og `item_mend` gir `inventory_set` på spillerens inventar foreløpig `STATUS_CONFLICT`. Bruk feltene i hendelsen. Dette eksemplet sparer det siste poenget i en stabel der `heirloom:keep` har heltallsverdien 1 i `minecraft:custom_data`.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -389,6 +391,8 @@ pub fn spare(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 `"item_mend"` utløses for hver reparasjon som betales med erfaring. Ved erfaring fra gruvedrift mangler `orb`. Avbryt for å gi spilleren resten av `points`. Sett `target` til en annen plass i inventaret for å reparere et annet skadet item. Er plassen tom eller itemet uskadet, får spilleren alle poengene. Serveren begrenser `amount` til skaden på målet. Sett `left` fra null til `points` for å endre den vanlige kostnaden. Erfaring som er igjen, kan reparere et annet item. Kjeden stopper når en endring gjør reparasjonen gratis, eller etter den 64. hendelsen.
+
+`send_to` endrer målet, men `Mend.amount()` viser fortsatt reparasjonen av det opprinnelige itemet til du angir et beløp. Som standard bruker serveren hele `worth` på det nye itemet, begrenset av skaden på det. En angitt `amount` kan reparere mer enn erfaringen dekker. Kostnaden rundes ned, så en reparasjon som koster under ett poeng, er gratis.
 
 Denne pluginen gir tilbake halve kostnaden, avrundet nedover, når `tinker:discount` har heltallsverdien 1 i stabelen.
 

@@ -362,7 +362,9 @@ Zdarzenia `"player_break_check"`, `"block_break"` i `"player_mined"` zawierają 
 
 Zdarzenie `"item_damage"` występuje tuż przed utratą wytrzymałości przedmiotu gracza, a `"mob_item_damage"` dotyczy przedmiotu stworzenia. `asked` podaje pierwotny koszt, a `amount` koszt po uwzględnieniu zaklęć. Zdarzenie nie występuje w trybie kreatywnym, dla niezniszczalnego przedmiotu ani przy koszcie zmniejszonym do zera. Anuluj zdarzenie lub ustaw `amount` na zero, aby oszczędzić przedmiot. Czynność nadal dochodzi do skutku. Przy Wielostrzałach każdy pocisk ma osobny koszt. Rzucony trójząb zachowuje przynajmniej jeden punkt, nawet gdy wtyczka podniesie koszt.
 
-`slot` stosuje numerację `inventory_get` (0–40) lub ma wartość -1 poza ekwipunkiem. `equipment` wskazuje miejsce wyposażenia. Podczas `item_damage` i `item_mend` wywołanie `inventory_set` dla ekwipunku gracza zwraca `STATUS_CONFLICT`. Użyj pól zdarzenia. Ten przykład chroni ostatni punkt stosu, gdy `heirloom:keep` w `minecraft:custom_data` ma wartość całkowitą 1.
+Dozowniki i kopia broni przechowywana przez pocisk nie wywołują tych zdarzeń. W trakcie wywołania wtyczki w trybie live nie występuje żadne z dwóch zdarzeń zużycia ani `item_mend`. Podczas tych trzech zdarzeń nawet wtyczka z `whole_world` nie może wczytać brakującego chunka.
+
+`slot` stosuje numerację `inventory_get` (0–40) lub ma wartość -1 dla przedmiotu na kursorze i każdego innego poza ekwipunkiem. `equipment` wskazuje miejsce wyposażenia. Podczas `item_damage` i `item_mend` wywołanie `inventory_set` dla ekwipunku gracza zwraca obecnie `STATUS_CONFLICT`. Użyj pól zdarzenia. Ten przykład chroni ostatni punkt stosu, gdy `heirloom:keep` w `minecraft:custom_data` ma wartość całkowitą 1.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -389,6 +391,8 @@ pub fn spare(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Zdarzenie `"item_mend"` występuje przy każdej naprawie opłacanej doświadczeniem. Przy doświadczeniu z wydobycia brakuje pola `orb`. Anulowanie przekazuje graczowi pozostałe `points`. Ustaw `target` na inne miejsce w ekwipunku, aby naprawić inny uszkodzony przedmiot. Gdy miejsce jest puste lub przedmiot jest nieuszkodzony, gracz otrzymuje wszystkie punkty. Serwer ogranicza `amount` do wielkości uszkodzenia. Ustaw `left` od zera do `points`, aby zmienić zwykły koszt. Pozostałe doświadczenie może naprawić kolejny przedmiot. Seria kończy się, gdy zmiana zapewnia darmową naprawę lub po 64. zdarzeniu.
+
+`send_to` zmienia cel, ale do czasu ustawienia wartości `Mend.amount()` nadal podaje wielkość naprawy pierwotnego przedmiotu. Domyślnie serwer wykorzystuje całe `worth` do naprawy nowego przedmiotu, do wysokości jego uszkodzenia. Ustawienie `amount` pozwala naprawić więcej, niż pokrywa doświadczenie. Koszt jest zaokrąglany w dół, więc naprawa za mniej niż jeden punkt jest darmowa.
 
 Ta wtyczka zwraca połowę kosztu w zaokrągleniu w dół, gdy `tinker:discount` w stosie ma wartość całkowitą 1.
 

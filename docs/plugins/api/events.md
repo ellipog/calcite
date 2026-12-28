@@ -1324,7 +1324,7 @@ An item a player uses or wears is about to lose durability. Cancel to spare the 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `item` | `item` | no | The stack before the change. |
-| `slot` | `i32` | no | The original inventory slot, or -1 outside the inventory. |
+| `slot` | `i32` | no | The original inventory slot, or -1 for the cursor or an item outside the inventory. |
 | `amount` | `i32` | yes | Durability lost after enchantments. Set to zero to prevent the loss. |
 | `asked` | `i32` | no | Durability cost before enchantments. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity using or wearing the item. |
@@ -1365,12 +1365,12 @@ Experience is about to repair an item. Cancel to leave it alone and give the pla
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `item` | `item` | no | The stack before the change. |
-| `slot` | `i32` | no | The original inventory slot, or -1 outside the inventory. |
+| `slot` | `i32` | no | The original inventory slot, or -1 for the cursor or an item outside the inventory. |
 | `orb` | [`handle:entity`](README.md#handles) | no | The experience orb. Absent for mining experience. Optional. |
 | `points` | `i32` | no | Experience still available. |
-| `amount` | `i32` | yes | Durability to restore, up to the damage on the target. |
+| `amount` | `i32` | yes | Durability to restore. Can exceed worth, up to the damage on the target. |
 | `world` | [`handle:world`](README.md#handles) | no | The world of the entity. |
 | `equipment` | `str` | no | The equipment slot, such as mainhand or chest. |
 | `target` | `i32` | yes | The slot to repair. Set to an inventory index from 0 to 40. |
 | `worth` | `i32` | no | Durability the available experience could restore. |
-| `left` | `i32` | yes | Experience to keep, from zero to points. Omit for the usual cost. Optional. |
+| `left` | `i32` | yes | Experience to keep, from zero to points. The usual cost rounds down and can be zero. Optional. |

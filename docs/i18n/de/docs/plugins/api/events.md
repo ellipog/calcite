@@ -1324,7 +1324,7 @@ Ein Gegenstand, den ein Spieler benutzt oder trägt, verliert gleich Haltbarkeit
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `item` | `item` | nein | Der Stapel vor der Änderung. |
-| `slot` | `i32` | nein | Der ursprüngliche Inventarplatz oder -1 außerhalb des Inventars. |
+| `slot` | `i32` | nein | Der ursprüngliche Inventarplatz oder -1 für einen Gegenstand am Mauszeiger oder außerhalb des Inventars. |
 | `amount` | `i32` | ja | Verlust an Haltbarkeit nach Verzauberungen. Bei null entfällt der Verlust. |
 | `asked` | `i32` | nein | Kosten an Haltbarkeit vor Verzauberungen. |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Das Wesen, das den Gegenstand benutzt oder trägt. |
@@ -1365,12 +1365,12 @@ Erfahrung soll einen Gegenstand reparieren. Bei einem Abbruch bleibt der Gegenst
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `item` | `item` | nein | Der Stapel vor der Änderung. |
-| `slot` | `i32` | nein | Der ursprüngliche Inventarplatz oder -1 außerhalb des Inventars. |
+| `slot` | `i32` | nein | Der ursprüngliche Inventarplatz oder -1 für einen Gegenstand am Mauszeiger oder außerhalb des Inventars. |
 | `orb` | [`handle:entity`](README.md#handles) | nein | Die Erfahrungskugel. Entfällt bei Erfahrung aus dem Blockabbau. Optional. |
 | `points` | `i32` | nein | Noch verfügbare Erfahrung. |
-| `amount` | `i32` | ja | Wiederherzustellende Haltbarkeit, höchstens der Schaden am Ziel. |
+| `amount` | `i32` | ja | Wiederherzustellende Haltbarkeit. Darf worth übersteigen, höchstens bis zum Schaden am Ziel. |
 | `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Wesens. |
 | `equipment` | `str` | nein | Der Ausrüstungsplatz, etwa mainhand oder chest. |
 | `target` | `i32` | ja | Der Platz für die Reparatur. Ein Inventarindex von 0 bis 40 ist zulässig. |
 | `worth` | `i32` | nein | Haltbarkeit, die sich mit der verfügbaren Erfahrung wiederherstellen ließe. |
-| `left` | `i32` | ja | Verbleibende Erfahrung, von null bis points. Für die üblichen Kosten weglassen. Optional. |
+| `left` | `i32` | ja | Verbleibende Erfahrung von null bis points. Die üblichen Kosten werden abgerundet und können null sein. Optional. |

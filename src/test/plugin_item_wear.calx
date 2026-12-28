@@ -4,6 +4,7 @@
 module test.plugin_item_wear
 
 import nbt.tag.{Tag}
+import plugin.bundle.{native_ext}
 import plugin.host.{frame_event}
 import plugin.loader.{Notice}
 import plugin.net_hooks.{MAX_PAYLOAD}
@@ -13,7 +14,7 @@ import protocol.state.{State}
 import server.i18n.{Locale}
 import server.link.{Link}
 import std.env.{variable}
-import std.fs.{copy_dir_all, exists, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.fs.{copy_dir_all, exists, make_dir_all, read_text, remove_dir_all, rename, temp_dir, write, write_text}
 import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers}
@@ -103,6 +104,49 @@ pub fn worn(ctx: RegionCtx, e: Event) ! AbiError {
         let Tag.Int(left) = row["left"] else continue
         try ctx.log(LOG_LEVEL_INFO, "slot {slot} has {left} left")
     }
+}
+"#
+
+// A server-scope handler can see the attacker even during a Thorns hit. It can't
+// load a missing chunk while equipment is lent out or an orb is being spent.
+const WATCH: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, STATUS_UNSUPPORTED, ServerCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "watch", api: "1.45")
+pub struct Watch {
+    player: PlayerWear
+    mob: MobWear
+    repair: Repair
+}
+
+fn inspect(ctx: ServerCtx, what: str) ! AbiError {
+    let count = (try ctx.server_players()).len()
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let loads = match ctx.chunk_load(world, 400, 400) {
+        ok(there) => "{there}",
+        err(e) => if e.code == STATUS_UNSUPPORTED { String("unsupported") } else { "{e.code}" },
+    }
+    try ctx.log(LOG_LEVEL_INFO, "{what} sees {count}, loads {loads}")
+}
+
+@on("item_damage")
+pub fn player_wear(ctx: ServerCtx, e: Event) ! AbiError {
+    _ = e
+    try inspect(ctx, "player")
+}
+
+@on("mob_item_damage")
+pub fn mob_wear(ctx: ServerCtx, e: Event) ! AbiError {
+    _ = e
+    try inspect(ctx, "mob")
+}
+
+@on("item_mend")
+pub fn repair(ctx: ServerCtx, e: Event) ! AbiError {
+    _ = e
+    try inspect(ctx, "repair")
 }
 "#
 
@@ -504,6 +548,36 @@ fn replay(dir: String) {
     d.host.shutdown()
 }
 
+fn whole(dir: String) {
+    set_workers(case_workers())
+    let wasm = exists(join(dir.copy(), "plugins/watch.wasm"))
+    let loads = if wasm { "false" } else { "unsupported" }
+    let (vanilla, host) = load_vanilla_data_for(plugin_host(dir.copy(), [String("watch")], wasm: wasm))
+    assert(host.whole_world(), "watch wasn't granted whole_world")
+    let net = Net.new()!
+    var server = open_server_on(vanilla, Link.live(net), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    prepared(mut rig)
+    // The sword wears and Thorns wears the zombie's chestplate during the same attack.
+    rig.console("summon minecraft:zombie 0.5 -60 2.5 \{NoAI:1b,Silent:1b,equipment:\{chest:\{id:\"minecraft:diamond_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":10\}\}\}\}\}")
+    given(mut rig, "weapon.mainhand", "minecraft:iron_sword[minecraft:damage=20,minecraft:enchantments=\{\"minecraft:mending\":1\}]")
+    rig.tick_n(20)
+    _ = heard(mut rig)
+    let zombie = only_mob(rig)
+    rig.send(0, packet(ServerboundAttack { entity_id: zombie }, State.Play))
+    rig.tick_n(2)
+    let hit = heard(mut rig)
+    assert(hit.len() == 2 and hit.contains("mob sees 1, loads {loads}") and hit.contains("player sees 1, loads {loads}"), "the attack: {hit}")
+    rig.console("summon minecraft:experience_orb 0.5 -60 0.5 \{Value:3s\}")
+    rig.tick_n(6)
+    let repaired = heard(mut rig)
+    assert(repaired.join("; ") == "repair sees 1, loads {loads}", "the repair: {repaired}")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
 // A player and a mob far apart, each worn in its own region.
 fn split(dir: String) {
     set_workers(case_workers())
@@ -543,6 +617,10 @@ fn split(dir: String) {
 }
 
 pub fn main() {
+    if let dir = variable("CALCITE_ITEM_WEAR_WHOLE") {
+        whole(dir)
+        return
+    }
     for (key, case) in [("RECORD", 0), ("REPLAY", 1), ("SPLIT", 2)] {
         let dir = variable("CALCITE_ITEM_WEAR_{key}") else continue
         match case {
@@ -556,7 +634,7 @@ pub fn main() {
     frame_limit()
     let prebuilt = variable("CALCITE_ITEM_WEAR_FIXTURES")
     let publish = "CALCITE_BUILD_ITEM_WEAR_FIXTURES"
-    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["gear", "heirloom"]) {
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["gear", "heirloom", "watch"]) {
         let dir = temp_dir()!
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
@@ -564,8 +642,17 @@ pub fn main() {
             for (id, code) in [("gear", String(GEAR)), ("heirloom", guide("heirloom"))] {
                 assert(build_plugin(dir.copy(), id, code.copy(), "\"events\", \"registries\", \"world_write\"", runtime == "wasm", "1.45"), "building {id} needs calx")
             }
+            assert(build_plugin(dir.copy(), "watch", String(WATCH), "\"events\", \"world_write\", \"whole_world\"", runtime == "wasm", "1.45"), "building watch needs calx")
         }
         if published(dir.copy(), publish, runtime) { continue }
+        // Keep the whole-world plugin out of the replay and split tests.
+        let watch = temp_dir()!
+        make_dir_all(join(watch.copy(), "plugins"))!
+        let ext = if runtime == "wasm" { "wasm" } else { native_ext() }
+        for path in [String("plugins/watch.toml"), "plugins/watch.{ext}"] {
+            rename(join(dir.copy(), path.copy()), join(watch.copy(), path.copy()))!
+        }
+        run_child("plugin_item_wear", "CALCITE_ITEM_WEAR_WHOLE", watch)
         run_child("plugin_item_wear", "CALCITE_ITEM_WEAR_RECORD", dir.copy(), true)
         for workers in [1usize, 4usize] {
             run_child_on("plugin_item_wear", "CALCITE_ITEM_WEAR_REPLAY", dir.copy(), workers, true)

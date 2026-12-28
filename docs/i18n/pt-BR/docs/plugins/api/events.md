@@ -1324,7 +1324,7 @@ Um item que o jogador usa ou veste está prestes a perder durabilidade. Cancelar
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `item` | `item` | não | A pilha antes da alteração. |
-| `slot` | `i32` | não | O espaço original do inventário, ou -1 fora dele. |
+| `slot` | `i32` | não | Espaço original do inventário ou -1 para um item no cursor ou fora do inventário. |
 | `amount` | `i32` | sim | Durabilidade perdida após os encantamentos. Use zero para evitar a perda. |
 | `asked` | `i32` | não | Custo de durabilidade antes dos encantamentos. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade que usa ou veste o item. |
@@ -1365,12 +1365,12 @@ A experiência vai reparar um item. Cancelar deixa o item como está e dá ao jo
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `item` | `item` | não | A pilha antes da alteração. |
-| `slot` | `i32` | não | O espaço original do inventário, ou -1 fora dele. |
+| `slot` | `i32` | não | Espaço original do inventário ou -1 para um item no cursor ou fora do inventário. |
 | `orb` | [`handle:entity`](README.md#handles) | não | A esfera de experiência. Omitida para experiência de mineração. Opcional. |
 | `points` | `i32` | não | Experiência ainda disponível. |
-| `amount` | `i32` | sim | Durabilidade a recuperar, até o limite do dano no item de destino. |
+| `amount` | `i32` | sim | Durabilidade a restaurar. Pode passar de worth até o limite do dano no destino. |
 | `world` | [`handle:world`](README.md#handles) | não | O mundo da entidade. |
 | `equipment` | `str` | não | O espaço de equipamento, como mainhand ou chest. |
 | `target` | `i32` | sim | O espaço a reparar. Aceita um índice do inventário de 0 a 40. |
 | `worth` | `i32` | não | Durabilidade que a experiência disponível poderia recuperar. |
-| `left` | `i32` | sim | Experiência a conservar, de zero a points. Omita para aplicar o custo normal. Opcional. |
+| `left` | `i32` | sim | Experiência a manter, de zero a points. O custo normal é arredondado para baixo e pode ser zero. Opcional. |

@@ -1324,7 +1324,7 @@ Et item en spiller bruker eller har på seg, er i ferd med å miste holdbarhet. 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `item` | `item` | nei | Stabelen før endringen. |
-| `slot` | `i32` | nei | Den opprinnelige plassen i inventaret, eller -1 utenfor inventaret. |
+| `slot` | `i32` | nei | Den opprinnelige inventarplassen eller -1 for et item på markøren eller utenfor inventaret. |
 | `amount` | `i32` | ja | Tap av holdbarhet etter fortryllelser. Sett til null for å unngå tapet. |
 | `asked` | `i32` | nei | Kostnaden i holdbarhet før fortryllelser. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten som bruker eller har på seg itemet. |
@@ -1365,12 +1365,12 @@ Erfaring skal reparere et item. Avbryt for å la det være og gi spilleren reste
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `item` | `item` | nei | Stabelen før endringen. |
-| `slot` | `i32` | nei | Den opprinnelige plassen i inventaret, eller -1 utenfor inventaret. |
+| `slot` | `i32` | nei | Den opprinnelige inventarplassen eller -1 for et item på markøren eller utenfor inventaret. |
 | `orb` | [`handle:entity`](README.md#handles) | nei | Erfaringskulen. Utelatt ved erfaring fra gruvedrift. Valgfritt. |
 | `points` | `i32` | nei | Hvor mye erfaring som er igjen. |
-| `amount` | `i32` | ja | Hvor mye holdbarhet som skal gjenopprettes, begrenset til skaden på målet. |
+| `amount` | `i32` | ja | Holdbarheten som gjenopprettes. Kan overstige worth opp til skaden på målet. |
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen entiteten er i. |
 | `equipment` | `str` | nei | Utstyrsplassen, for eksempel mainhand eller chest. |
 | `target` | `i32` | ja | Plassen med itemet som skal repareres. Sett til en indeks fra 0 til 40 i inventaret. |
 | `worth` | `i32` | nei | Hvor mye holdbarhet den tilgjengelige erfaringen kan gjenopprette. |
-| `left` | `i32` | ja | Erfaring som skal være igjen, fra null til points. Utelat for vanlig kostnad. Valgfritt. |
+| `left` | `i32` | ja | Erfaring som beholdes, fra null til points. Den vanlige kostnaden rundes ned og kan bli null. Valgfritt. |

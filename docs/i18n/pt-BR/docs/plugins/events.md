@@ -362,7 +362,9 @@ O evento dispara depois que os itens com Maldição do Desaparecimento somem e a
 
 `"item_damage"` dispara logo antes de um item do jogador perder durabilidade. `"mob_item_damage"` faz o mesmo para uma criatura. `asked` indica o custo original e `amount` o que resta após os encantamentos. O evento não dispara no modo criativo, para um item inquebrável ou quando o custo cai a zero. Cancele ou defina `amount` como zero para poupar o item. A ação continua. Com Multidisparo, cada projétil tem seu próprio custo. Um tridente arremessado mantém pelo menos um ponto mesmo quando um plugin aumenta o custo.
 
-`slot` segue a numeração de `inventory_get` (0–40) e vale -1 fora do inventário. `equipment` identifica o espaço de equipamento. Durante `item_damage` e `item_mend`, `inventory_set` retorna `STATUS_CONFLICT` para o inventário do jogador. Use os campos do evento. Este exemplo protege o último ponto de uma pilha quando `heirloom:keep` tem o valor inteiro 1 em `minecraft:custom_data`.
+Ejetores e a cópia da arma que o projétil carrega não disparam esses eventos. Durante uma chamada ao vivo de um plugin, nenhum dos dois eventos de desgaste nem `item_mend` dispara. Mesmo com `whole_world`, o plugin não pode carregar um chunk ausente durante esses três eventos.
+
+`slot` segue a numeração de `inventory_get` (0–40) e vale -1 para o item no cursor e qualquer outro fora do inventário. `equipment` identifica o espaço de equipamento. Durante `item_damage` e `item_mend`, `inventory_set` por enquanto retorna `STATUS_CONFLICT` para o inventário do jogador. Use os campos do evento. Este exemplo protege o último ponto de uma pilha quando `heirloom:keep` tem o valor inteiro 1 em `minecraft:custom_data`.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -389,6 +391,8 @@ pub fn spare(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 `"item_mend"` dispara a cada reparo pago com experiência. O campo `orb` é omitido na mineração. Ao cancelar, o jogador recebe os `points` restantes. Defina `target` como outro espaço do inventário para reparar outro item danificado. Se o espaço estiver vazio ou o item intacto, o jogador recebe todos os pontos. O servidor limita `amount` ao dano no item de destino. Para mudar o custo normal, defina `left` entre zero e `points`. A experiência que sobrar pode reparar outro item. A sequência termina quando uma alteração torna o reparo gratuito ou no 64º evento.
+
+`send_to` muda o destino, mas `Mend.amount()` continua indicando o reparo do item original até você definir uma quantidade. Por padrão, o servidor aplica todo o valor de `worth` ao novo item, até o limite do dano. Definir `amount` permite reparar mais do que a experiência cobre. O custo é arredondado para baixo, e um reparo que custa menos de um ponto sai de graça.
 
 Este plugin devolve metade do custo, arredondada para baixo, quando `tinker:discount` tem o valor inteiro 1 na pilha.
 

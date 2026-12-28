@@ -1324,7 +1324,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `item` | `item` | 否 | 更改前的物品堆叠。 |
-| `slot` | `i32` | 否 | 原物品栏槽位。物品栏以外为 -1。 |
+| `slot` | `i32` | 否 | 原物品栏槽位。光标上的物品和其他物品栏外的物品为 -1。 |
 | `amount` | `i32` | 是 | 附魔生效后的耐久度损耗。设为零可避免损耗。 |
 | `asked` | `i32` | 否 | 附魔生效前的耐久度消耗。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 使用或穿戴该物品的实体。 |
@@ -1365,12 +1365,12 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `item` | `item` | 否 | 更改前的物品堆叠。 |
-| `slot` | `i32` | 否 | 原物品栏槽位。物品栏以外为 -1。 |
+| `slot` | `i32` | 否 | 原物品栏槽位。光标上的物品和其他物品栏外的物品为 -1。 |
 | `orb` | [`handle:entity`](README.md#handles) | 否 | 经验球。采矿经验没有此字段。 可选。 |
 | `points` | `i32` | 否 | 剩余的可用经验。 |
-| `amount` | `i32` | 是 | 要恢复的耐久度，最多为目标缺失的耐久度。 |
+| `amount` | `i32` | 是 | 要恢复的耐久度。可以超过 worth，但不能超过目标缺失的耐久度。 |
 | `world` | [`handle:world`](README.md#handles) | 否 | 实体所在的世界。 |
 | `equipment` | `str` | 否 | 装备槽位，例如 mainhand 或 chest。 |
 | `target` | `i32` | 是 | 要修补的槽位。可设为 0 到 40 的物品栏索引。 |
 | `worth` | `i32` | 否 | 可用经验能恢复的耐久度。 |
-| `left` | `i32` | 是 | 要保留的经验，范围为零到 points。省略时使用通常的消耗量。 可选。 |
+| `left` | `i32` | 是 | 保留的经验，范围为零到 points。默认消耗向下取整，可以为零。 可选。 |

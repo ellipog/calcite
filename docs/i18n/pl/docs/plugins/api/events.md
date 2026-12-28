@@ -1324,7 +1324,7 @@ Przedmiot używany lub noszony przez gracza zaraz straci wytrzymałość. Anulow
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `item` | `item` | nie | Stos przed zmianą. |
-| `slot` | `i32` | nie | Pierwotne miejsce w ekwipunku lub -1 poza nim. |
+| `slot` | `i32` | nie | Pierwotne miejsce w ekwipunku lub -1 dla przedmiotu na kursorze albo poza ekwipunkiem. |
 | `amount` | `i32` | tak | Ubytek wytrzymałości po uwzględnieniu zaklęć. Ustaw zero, aby mu zapobiec. |
 | `asked` | `i32` | nie | Koszt wytrzymałości przed uwzględnieniem zaklęć. |
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt używający lub noszący przedmiot. |
@@ -1365,12 +1365,12 @@ Doświadczenie ma naprawić przedmiot. Anulowanie pozostawia go bez zmian i prze
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `item` | `item` | nie | Stos przed zmianą. |
-| `slot` | `i32` | nie | Pierwotne miejsce w ekwipunku lub -1 poza nim. |
+| `slot` | `i32` | nie | Pierwotne miejsce w ekwipunku lub -1 dla przedmiotu na kursorze albo poza ekwipunkiem. |
 | `orb` | [`handle:entity`](README.md#handles) | nie | Kula doświadczenia. Pole pomijane przy doświadczeniu z wydobycia. Opcjonalne. |
 | `points` | `i32` | nie | Liczba dostępnych punktów doświadczenia. |
-| `amount` | `i32` | tak | Liczba przywracanych punktów wytrzymałości, najwyżej tyle, ile brakuje przedmiotowi. |
+| `amount` | `i32` | tak | Przywracana wytrzymałość. Może przekroczyć worth do wysokości uszkodzenia przedmiotu. |
 | `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się byt. |
 | `equipment` | `str` | nie | Miejsce wyposażenia, na przykład mainhand lub chest. |
 | `target` | `i32` | tak | Miejsce przedmiotu do naprawy. Ustaw indeks w ekwipunku od 0 do 40. |
 | `worth` | `i32` | nie | Liczba punktów wytrzymałości, które można przywrócić dostępnym doświadczeniem. |
-| `left` | `i32` | tak | Doświadczenie do zachowania, od zera do points. Pomiń, aby zastosować zwykły koszt. Opcjonalne. |
+| `left` | `i32` | tak | Zachowane doświadczenie od zera do points. Zwykły koszt jest zaokrąglany w dół i może wynosić zero. Opcjonalne. |

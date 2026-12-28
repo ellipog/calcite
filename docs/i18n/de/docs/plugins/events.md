@@ -362,7 +362,9 @@ Zu diesem Zeitpunkt sind Gegenstände mit dem Fluch des Verschwindens bereits ve
 
 `"item_damage"` wird unmittelbar vor dem Verlust von Haltbarkeit an einem Gegenstand eines Spielers ausgelöst, `"mob_item_damage"` bei einem Wesen. `asked` gibt die ursprünglichen Kosten an, `amount` den Verlust nach Verzauberungen. Im Kreativmodus, bei einem unzerstörbaren Gegenstand oder bei Kosten von null entfällt das Ereignis. Ein Abbruch oder `amount` gleich null schont den Gegenstand. Die Aktion findet trotzdem statt. Bei Mehrfachschuss kostet jedes Geschoss einzeln Haltbarkeit. Ein geworfener Dreizack behält selbst bei höheren Kosten durch ein Plugin mindestens einen Punkt.
 
-`slot` folgt der Nummerierung von `inventory_get` (0–40) und ist außerhalb des Inventars -1. `equipment` nennt den Ausrüstungsplatz. Bei `item_damage` und `item_mend` liefert `inventory_set` für das Inventar des Spielers `STATUS_CONFLICT`. Nutze die Ereignisfelder. Dieses Beispiel schützt den letzten Punkt eines Stapels, wenn `heirloom:keep` in `minecraft:custom_data` den ganzzahligen Wert 1 hat.
+Werfer und die Waffenkopie eines Geschosses lösen diese Ereignisse nicht aus. Während eines Live-Aufrufs eines Plugins treten weder die beiden Verschleißereignisse noch `item_mend` auf. Auch mit `whole_world` kann ein Handler bei diesen drei Ereignissen keinen fehlenden Chunk laden.
+
+`slot` folgt der Nummerierung von `inventory_get` (0–40) und ist für den Gegenstand am Mauszeiger und alles außerhalb des Inventars -1. `equipment` nennt den Ausrüstungsplatz. Bei `item_damage` und `item_mend` liefert `inventory_set` für das Inventar des Spielers derzeit `STATUS_CONFLICT`. Nutze die Ereignisfelder. Dieses Beispiel schützt den letzten Punkt eines Stapels, wenn `heirloom:keep` in `minecraft:custom_data` den ganzzahligen Wert 1 hat.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -389,6 +391,8 @@ pub fn spare(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 `"item_mend"` wird bei jeder mit Erfahrung bezahlten Reparatur ausgelöst. Bei Erfahrung aus dem Blockabbau fehlt `orb`. Ein Abbruch gibt dem Spieler die übrigen `points`. Setze `target` auf einen anderen Inventarplatz, um dort einen beschädigten Gegenstand zu reparieren. Ist der Platz leer oder der Gegenstand unbeschädigt, erhält der Spieler alle Punkte. Der Server begrenzt `amount` auf den Schaden am Ziel. Mit `left` von null bis `points` änderst du die üblichen Kosten. Übrige Erfahrung kann weitere Gegenstände reparieren. Eine kostenlose Änderung oder das 64. Ereignis beendet die Folge.
+
+`send_to` ändert das Ziel. Bis du einen Betrag angibst, zeigt `Mend.amount()` weiter die Reparatur des ursprünglichen Gegenstands an. Der Server verwendet für das neue Ziel normalerweise den gesamten `worth`, höchstens aber dessen Schaden. Ein festgelegter Wert für `amount` kann mehr reparieren, als die Erfahrung bezahlt. Die Kosten werden abgerundet. Unter einem Punkt ist die Reparatur kostenlos.
 
 Dieses Plugin erstattet die Hälfte der Kosten, abgerundet, wenn `tinker:discount` im Stapel den ganzzahligen Wert 1 hat.
 

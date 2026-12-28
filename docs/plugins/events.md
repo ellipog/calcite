@@ -362,7 +362,9 @@ It fires after Curse of Vanishing items are gone and before anything drops. `dro
 
 `"item_damage"` fires just before a player’s item loses durability. `"mob_item_damage"` does the same for a mob. `asked` is the original cost and `amount` is what remains after enchantments. No event fires for creative use, an unbreakable item or a cost reduced to zero. Cancel or set `amount` to zero to spare the item. The action still happens. Each projectile in Multishot has its own cost. A thrown trident keeps at least one point even if a plugin increases the cost.
 
-`slot` uses `inventory_get` numbering (0–40) or -1 outside the inventory. `equipment` names the equipment slot. During `item_damage` and `item_mend`, `inventory_set` on the player’s inventory returns `STATUS_CONFLICT`. Use the event fields instead. This example saves the last point on a stack marked with `heirloom:keep` set to the integer 1 in `minecraft:custom_data`.
+Dispensers and a projectile’s own copy of its weapon don’t trigger these events. Neither wear event nor `item_mend` fires during a plugin’s live call. Even a `whole_world` handler can’t load a missing chunk during these three events.
+
+`slot` uses `inventory_get` numbering (0–40) or -1 for the cursor and anything else outside the inventory. `equipment` names the equipment slot. During `item_damage` and `item_mend`, `inventory_set` on the player’s inventory currently returns `STATUS_CONFLICT`. Use the event fields instead. This example saves the last point on a stack marked with `heirloom:keep` set to the integer 1 in `minecraft:custom_data`.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -389,6 +391,8 @@ pub fn spare(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 `"item_mend"` fires for each repair paid for with experience. `orb` is absent for mining. Cancel to give the remaining `points` to the player. Set `target` to another inventory slot to repair a different damaged item. An empty or undamaged target leaves all points to the player. The server caps `amount` at the damage on the target. Set `left` from zero to `points` to override the normal cost. Unspent experience can mend another item. A free edit ends the chain, as does the 64th event.
+
+`send_to` changes the target, but `Mend.amount()` still reports the original item’s repair until you set an amount. By default the server uses the full `worth` on the new item, up to its damage. An explicit `amount` can repair more than the experience pays for. The cost rounds down, so a repair costing less than one point is free.
 
 This plugin refunds half the cost, rounded down, on a stack marked with `tinker:discount` set to the integer 1.
 

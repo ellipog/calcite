@@ -1324,7 +1324,7 @@ Ett föremål som en spelare använder eller bär är på väg att förlora hål
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `item` | `item` | nej | Stapeln före ändringen. |
-| `slot` | `i32` | nej | Den ursprungliga platsen i inventariet eller -1 utanför inventariet. |
+| `slot` | `i32` | nej | Ursprunglig inventarieplats eller -1 för ett föremål på markören eller utanför inventariet. |
 | `amount` | `i32` | ja | Förlust av hållbarhet efter förtrollningar. Ange noll för att undvika förlusten. |
 | `asked` | `i32` | nej | Kostnad i hållbarhet före förtrollningar. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten som använder eller bär föremålet. |
@@ -1365,12 +1365,12 @@ Erfarenhet ska reparera ett föremål. Avbryt för att lämna föremålet som de
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `item` | `item` | nej | Stapeln före ändringen. |
-| `slot` | `i32` | nej | Den ursprungliga platsen i inventariet eller -1 utanför inventariet. |
+| `slot` | `i32` | nej | Ursprunglig inventarieplats eller -1 för ett föremål på markören eller utanför inventariet. |
 | `orb` | [`handle:entity`](README.md#handles) | nej | Erfarenhetsklotet. Utelämnas för erfarenhet från gruvdrift. Valfritt. |
 | `points` | `i32` | nej | Erfarenhet som fortfarande är tillgänglig. |
-| `amount` | `i32` | ja | Hållbarhet att återställa, högst lika mycket som skadan på målet. |
+| `amount` | `i32` | ja | Hållbarhet som ska återställas. Kan överstiga worth upp till skadan på målet. |
 | `world` | [`handle:world`](README.md#handles) | nej | Världen där entiteten finns. |
 | `equipment` | `str` | nej | Utrustningsplatsen, till exempel mainhand eller chest. |
 | `target` | `i32` | ja | Platsen med föremålet som ska repareras. Ange ett inventarieindex från 0 till 40. |
 | `worth` | `i32` | nej | Hållbarhet som den tillgängliga erfarenheten skulle kunna återställa. |
-| `left` | `i32` | ja | Erfarenhet att spara, från noll till points. Utelämna för den vanliga kostnaden. Valfritt. |
+| `left` | `i32` | ja | Erfarenhet att behålla, från noll till points. Den vanliga kostnaden avrundas nedåt och kan bli noll. Valfritt. |

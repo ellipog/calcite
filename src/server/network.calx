@@ -3931,7 +3931,9 @@ fn hurt_left(outcome: EventOutcome, amount: f32, push: f64) -> (f32, f64)? {
 // caused a hit. What they ask for waits in the plugin host till the turn ends, `end_goal_turn`.
 fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: u64, victim: Victim, event: u32, fields: own JavaHashMap<String, Tag>, by: u64 = 0) -> EventOutcome? {
     let world = frame.worlds.value[d].0
-    if world == 0 { return none }
+    // A live call lends this turn for hurts and heals only. Another listener for one
+    // of those mustn't cause a second plugin to be asked about armor in that call.
+    if world == 0 or (turn.live and event == EVENT_MOB_ITEM_DAMAGE) { return none }
     let ok(input) = frame_event(fields) else return missed_durability(event)
     if not turn.live { return turn_asked(mut turn, frame, d, here, mob, victim, event, input, by) }
     let out = if let dr = mut turn.driver.value { dr.host.heard_outside(event) and dr.host.step_out() } else { false }
@@ -42858,9 +42860,9 @@ impl Network {
         var entities = self.lend_region_entities(worlds.copy(), snapshot.copy(), world)
         if let s = striker { entities.striker = some((lent_event_entity(s.seen, s.owned, player_dim, self.plugin_world_handle(player_dim), snapshot.copy()), player_dim, s.at)) }
         let draws: EntityDraws? = if defers_writes(event) and event != EVENT_ENTITY_DAMAGE and self.ticking_entities { none } else { some(self.lend_draws()) }
-        // No chunk can load in the middle of an entity's tick, or while what hit the player is out of its
-        // level's list.
-        let busy = (event == EVENT_ENTITY_DAMAGE and (self.ticking_entities or striker != none)) or self.driver_out()
+        // A hit can have a mob out of its level even outside its tick. Keep chunks in place
+        // through wear and repairs too, until the action has spent its durability or experience.
+        let busy = event == EVENT_ITEM_DAMAGE or event == EVENT_ITEM_MEND or (event == EVENT_ENTITY_DAMAGE and (self.ticking_entities or striker != none)) or self.driver_out()
         var drawn: EntityDraws? = none
         self.lend_players()
         var outcome = missed_player_event(event)
@@ -43502,8 +43504,12 @@ impl Network {
             } else {
                 none
             }
+            // A mob wearing its gear is lent out of its level, even after its turn.
+            let busy = driver.host.bindings.in_level
+            if event == EVENT_MOB_ITEM_DAMAGE { driver.host.bindings.in_level = true }
             let asked = driver.host.asked_so_far()
             outcome = driver.host.dispatch_fields(event, SCOPE_REGION, input, target)
+            driver.host.bindings.in_level = busy
             if event == EVENT_ENTITY_SPAWN { driver.host.chain_asked(asked) }
             driver.host.clear_region()
             driver.host.bindings.region_entities = none
@@ -78436,7 +78442,7 @@ impl Network {
                 for p in found {
                     if p.affected == "damaging_entity" {
                         if let Attacked.ItemDamage(by) = p.what.copy() {
-                            self.wear_lent(d, mut mob.living, at, truncated(by))
+                            self.wear_lent_with(mut con, d, mut mob.living, at, truncated(by))
                             continue
                         }
                         let dealt = direct else continue
@@ -84406,7 +84412,10 @@ impl Network {
 
     fn wear_living_by_with(mut self, seen: List<i32>, d: usize, living: mut Living, slot: usize, base: i32?, change: i32, items: ItemCodecs, cracks: bool, con: mut Connection) {
         let id = living.body.id
-        if let ev = self.wear_living_step(d, mut living, slot, base, change, items, cracks) {
+        let lent = base != none and self.asks_wear(change, EVENT_MOB_ITEM_DAMAGE) and self.lend_player(con)
+        let lost = self.wear_living_step(d, mut living, slot, base, change, items, cracks)
+        self.take_lent(mut con, lent)
+        if let ev = lost {
             self.send_to_seen_with(seen, encode_play(ClientboundEntityEvent { entity_id: id, event: ev }), mut con)
         }
     }
@@ -84429,7 +84438,7 @@ impl Network {
 
     fn player_wear_asked(mut self, con: mut Connection, at: usize?, ask: WearAsk) -> i32 {
         let entity = player_handle(mut con.player, mut self.plugin_entities)
-        if entity == 0 or not self.lend_player(con) { return 0 }
+        if entity == 0 or not self.lend_player(con) { return ask.change }
         var fields = ask.fields(entity, self.plugin_world_handle(con.player.dim))
         fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
         let menu = at ?? 0
@@ -104882,7 +104891,7 @@ impl Network {
                 }
                 if let Attacked.ItemDamage(by) = p.what.copy() {
                     if self.holds_weapon(mob, held, epoch) {
-                        self.wear_lent(d, mut mob.living, 0, truncated(by))
+                        self.wear_lent_with(mut con, d, mut mob.living, 0, truncated(by))
                     }
                     continue
                 }
@@ -105526,7 +105535,7 @@ impl Network {
         let most = durability_component(codecs, stack, "minecraft:max_damage")
         let mended = with_damage(stack, damage - repair, codecs)
         let at = worn ?? equipment_names().len()
-        let after_mended = if repair > 0 and at <= 5 and self.dry == none and self.plugins_listen(EVENT_PLAYER_ITEM_WEAR) { some(mended.copy()) } else { none }
+        let after_mended = if repair > 0 and slot <= 45 and self.dry == none and self.plugins_listen(EVENT_PLAYER_ITEM_WEAR) { some(mended.copy()) } else { none }
         if at == 0 {
             // Mending changes the watched stack in place. Preserve its original
             // authority only if every pre-repair component and the hand still match.
@@ -105568,7 +105577,7 @@ impl Network {
     // of experience, all of which would repair `worth`: none where it's left alone and the experience is
     // theirs. A handler can redirect it to another damaged item.
     fn mend_asked(mut self, con: mut Connection, at: usize, stack: Tag, mend: Mended, amount: i32, worth: i32, orb: i32) -> Mended? {
-        if not self.lend_player(con) { return none }
+        if con.player.removed or not self.lend_player(con) { return some(mend) }
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
         fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(con.player.dim))))
@@ -122989,7 +122998,7 @@ impl Network {
     // entity itself, lent out, `post_attack` stops at for its caller to do (CAL-598).
     fn worn_post_attack(mut self, con: mut Connection, d: usize, living: mut Living, this: LootEntity, slot: usize, p: PostAttack, missing: mut List<String>) {
         if let Attacked.ItemDamage(by) = p.what.copy() {
-            self.wear_lent(d, mut living, slot, truncated(by))
+            self.wear_lent_with(mut con, d, mut living, slot, truncated(by))
             return
         }
         if p.affected == "victim" {
@@ -156531,17 +156540,38 @@ impl Network {
         self.living_facts = some(lf)
     }
 
+    // A post-attack effect such as Thorns can wear the mob's gear while its opponent is
+    // out of the connections. Put the player back for the question, as for body armor.
+    fn wear_lent_with(mut self, con: mut Connection, d: usize, living: mut Living, slot: usize, amount: i32) {
+        let lent = self.asks_wear(amount, EVENT_MOB_ITEM_DAMAGE) and self.lend_player(con)
+        let lost = self.wear_lent_step(d, mut living, slot, amount)
+        self.take_lent(mut con, lent)
+        if let (seen, ev) = lost {
+            self.send_to_seen(seen, encode_play(ClientboundEntityEvent { entity_id: living.body.id, event: ev }))
+        }
+    }
+
     // `ChangeItemDamage.apply` to what the living entity `living` of the level `d`, lent out of its
-    // entities, which are in it, has in `slot` (CAL-493): `hurtAndBreak` with no player,
-    // `wear_living`, shown to those who see it.
+    // entities, which are in it, has in `slot` (CAL-493): `hurtAndBreak` with no player.
     fn wear_lent(mut self, d: usize, living: mut Living, slot: usize, amount: i32) {
-        let items = self.items.take() else return
+        if let (seen, ev) = self.wear_lent_step(d, mut living, slot, amount) {
+            self.send_to_seen(seen, encode_play(ClientboundEntityEvent { entity_id: living.body.id, event: ev }))
+        }
+    }
+
+    // Send a break after taking the player back, with or without a listener.
+    fn wear_lent_step(mut self, d: usize, living: mut Living, slot: usize, amount: i32) -> (List<i32>, i8)? {
+        let stack = living.equipment[slot].copy() else return none
+        let items = self.items.take() else return none
+        let change = self.durability_in(d, stack, amount, items, false)
+        let lost = self.wear_living_step(d, mut living, slot, some(amount), change, items, true)
+        self.items = some(items)
+        let ev = lost else return none
         let es = self.take_entities(d)
         let id = living.body.id
         let seen = if es.trackers.contains(id) { es.trackers[id].seen_by.copy() } else { List<i32>() }
         self.put_entities(d, es)
-        self.wear_living(seen, d, mut living, slot, amount, items)
-        self.items = some(items)
+        return some((seen, ev))
     }
 
     // `DamageEntity.apply` to the player `con` of what the mob `mob` owns (CAL-493): its damage

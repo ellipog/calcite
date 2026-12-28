@@ -5,7 +5,7 @@ module test.plugin_mending
 
 import plugin.loader.{Notice}
 import plugin.notices.{why}
-import protocol.play.{ServerboundPlayerAction}
+import protocol.play.{ServerboundAttack, ServerboundPlayerAction, ServerboundSetCarriedItem}
 import protocol.state.{State}
 import server.i18n.{Locale}
 import server.link.{Link}
@@ -25,7 +25,7 @@ const MENDER: str = #"
 import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, STATUS_CONFLICT}
 import calcite.attrs.{on, plugin}
 import calcite.durability.{Mend}
-import calcite.kit.{Event, to_bytes}
+import calcite.kit.{Event, compound, to_bytes}
 import std.nbt.{Tag}
 
 @plugin(id: "mender", api: "1.45")
@@ -51,8 +51,13 @@ pub fn collect(ctx: RegionCtx, e: Event) ! AbiError {
 
 @on("player_item_wear")
 pub fn net_loss(ctx: RegionCtx, e: Event) ! AbiError {
-    _ = e
-    try ctx.log(LOG_LEVEL_INFO, "unexpected net loss")
+    let Tag.List(changes) = e.fields.find("changes") else fail AbiError { code: -1 }
+    for change in changes {
+        let ok(row) = compound(change) else fail AbiError { code: -1 }
+        let Tag.Int(slot) = row["slot"] else fail AbiError { code: -1 }
+        let Tag.Int(left) = row["left"] else fail AbiError { code: -1 }
+        try ctx.log(LOG_LEVEL_INFO, "slot {slot} has {left} left")
+    }
 }
 
 fn tried(ctx: RegionCtx, name: str, value: List<u8>) -> String {
@@ -93,6 +98,11 @@ pub fn mending(ctx: RegionCtx, e: Event) ! AbiError {
         },
         "send" => try mend.send_to(ctx, 40),
         "carried" => try mend.send_to(ctx, 20),
+        "previous" => {
+            try mend.send_to(ctx, 0)
+            assert(mend.amount() == amount and mend.inventory_slot() == 0)
+            try mend.set_amount(ctx, 1)
+        },
         "little" => {
             try mend.send_to(ctx, 40)
             try mend.set_amount(ctx, 3)
@@ -325,6 +335,40 @@ fn mining(rig: mut Rig, trace: mut List<String>) {
     rig.console("gamerule block_drops false")
 }
 
+// Wear the axe, switch tools and earn XP before the wear report goes out.
+// The axe is only carried by the time the plugin sends the repair to it.
+fn switched(rig: mut Rig, trace: mut List<String>) {
+    rig.console("clear Steve")
+    rig.console("gamerule block_drops true")
+    rig.console("setblock 0 -60 2 minecraft:diamond_ore")
+    rig.console("summon minecraft:cow 2.5 -60 0.5 \{NoAI:1b,Silent:1b\}")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:iron_axe[minecraft:damage=5]")
+    rig.console(#"item replace entity Steve hotbar.1 with minecraft:diamond_pickaxe[minecraft:custom_data={"mender:mode":"previous"},minecraft:damage=5,minecraft:enchantments={"minecraft:mending":1}]"#)
+    // The new tool's attribute modifiers apply on the following tick.
+    rig.console("attribute Steve minecraft:block_break_speed base set 1024")
+    rig.tick_n(24)
+    let ids = rig.server.mob_ids_for_test(0)
+    assert(ids.len() == 1, "{ids}")
+    let before = total(mut rig, "Steve")
+    let pos = BlockPos { x: 0, y: -60, z: 2 }
+    rig.send(0, packet(ServerboundAttack { entity_id: ids[0] }, State.Play))
+    rig.send(0, packet(ServerboundSetCarriedItem { slot: 1i16 }, State.Play))
+    rig.send(0, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: pos, direction: 2u8, sequence: 2 }, State.Play))
+    rig.tick_n(3)
+    assert(holds(mut rig, String("block 0 -60 2 minecraft:air")), "the second ore did not break")
+    let got = heard(mut rig)
+    assert(got.contains(String("mended carried by 1")) and got.contains(String("slot 36 has 244 left")) and got.contains(String("slot 37 has 1555 left")), "{got}")
+    trace.extend(got)
+    worn_by(mut rig, "hotbar.0", "iron_axe", 6)
+    worn_by(mut rig, "hotbar.1", "diamond_pickaxe", 6)
+    let gained = total(mut rig, "Steve") - before
+    assert(gained >= 3 and gained <= 7 and got.contains("mainhand 1 diamond_pickaxe 6 of {gained * 2} for {gained}, {gained - 3} left"), "one point of repair should round down to zero XP: {gained}, {got}")
+    rig.console("attribute Steve minecraft:block_break_speed base set 1")
+    rig.console("gamerule block_drops false")
+    rig.send(0, packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+    rig.tick()
+}
+
 fn prepared(rig: mut Rig) {
     _ = rig.join("Steve")
     rig.console("op Steve")
@@ -348,6 +392,7 @@ fn scene(rig: mut Rig) -> List<String> {
     sent(mut rig, mut trace)
     many(mut rig, mut trace)
     mining(mut rig, mut trace)
+    switched(mut rig, mut trace)
     // The guide halves the cost each time for a marked sword.
     rig.console("clear Steve")
     rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_sword[minecraft:custom_data=\{\"tinker:discount\":1\},minecraft:damage=100,minecraft:enchantments=\{\"minecraft:mending\":1\}]")
