@@ -14,7 +14,7 @@ import jrt.outside.{Uuid}
 import jrt.paper_permissions.{all_there, effective_itself, papers}
 import jrt.permissible_base.{clear as forget, init}
 import jrt.permissions.{OPERATOR, attach_for_itself, attach_itself, attach_one_for_itself, attach_one_itself, attachments_on, detach_itself, has_itself, has_object_itself, is_object_set_itself, is_set_itself, put_attachment, recalculate_itself, remove_it}
-import jrt.players.{everyone, player_ref, uuid_of}
+import jrt.players.{everyone, is_here, player_ref, uuid_of}
 import jrt.vm.{PermissionAsk, Vm}
 
 // What plugins get to by reflection, or by a class of their own that extends `PermissibleBase`. A player's
@@ -26,7 +26,8 @@ import jrt.vm.{PermissionAsk, Vm}
 // the plugin's permissible says of each permission it could ask about, as soon as that's there and whenever the
 // plugin has the player's commands updated, which one does once something changed. What it says can also change
 // with the time, with where somebody is or with whether they're an operator, so it's told again as the last two
-// change, what a typed command needs is looked at right before it runs, and one player is looked at again each second.
+// change, what a typed command needs is looked at right before it runs, and one player is looked at again each second,
+// a few of their permissions each tick.
 // Other plugins are told the same, and what they ask besides comes to `answer_for` (D2927).
 
 /// The list a plugin that asked for the field `attachments` has, and what was in it then.
@@ -37,7 +38,7 @@ const SAID: usize = 4
 /// Its second number: whether it's a player's own, which says what the player has.
 const IS_PLAYERS: usize = 1
 
-/// How many ticks go between looking at one player and the next.
+/// How many ticks looking at one player takes, and the next one is looked at after that.
 const TICKS: i64 = 20
 
 /// The most permissions the server takes of one player, and how many others ask about are remembered.
@@ -244,6 +245,16 @@ const PLACE_OF: usize = 0
 const TOLD_OF: usize = 1
 /// A table of the permissions other plugins asked about.
 const ASKED: usize = 6
+
+// The player who's being looked at, and the permissions that are asked about, each on a line of its own. Its second
+// number is where in that text it goes on, and the third how many are asked about in a tick.
+const LOOKED_AT: usize = 7
+const TO_ASK: usize = 8
+const GOES_ON: usize = 1
+const EACH_TICK: usize = 2
+
+/// What's before a permission of another plugin's, of which only what's set counts.
+const OF_OTHERS: str = "?"
 
 fn table_of(vm: mut Vm, which: usize) -> Ref {
     let o = vm.single(PERMISSIBLES)
@@ -500,8 +511,12 @@ pub fn other_level(vm: mut Vm, e: Happening) {
 
 fn tell_safely(vm: mut Vm, player: Ref) {
     if let err(e) = tell(mut vm, player) {
-        log_thrown(mut vm, "ERROR", "Could not tell the server what permissions a player has", e)
+        say_untold(mut vm, e)
     }
+}
+
+fn say_untold(vm: mut Vm, e: Thrown) {
+    log_thrown(mut vm, "ERROR", "Could not tell the server what permissions a player has", e)
 }
 
 // Whether what the server was told of the permissions a line needs isn't so any more. A command that's nobody's
@@ -704,21 +719,127 @@ fn changed(vm: mut Vm, permission: Ref, is_new: bool) ! Thrown {
     }
 }
 
+// A plugin can take long to say what somebody may do, and there are over a hundred to ask about. So each tick only
+// has its share of them. As soon as one isn't as the server was told, all of them are asked about at once.
 fn look_again(vm: mut Vm) {
     // What a login couldn't say yet.
     vm.host.tell_owed()
     let holder = vm.single(PERMISSIBLES)
     let tick = vm.peek_l(holder, 0) + 1
     vm.put_l(holder, 0, tick)
-    if tick % TICKS != 0 {
+    if tick % TICKS == 0 {
+        vm.put_r(holder, LOOKED_AT, NULL)
+        let here = everyone(mut vm)
+        if here.is_empty() {
+            return
+        }
+        let player = here[usize.wrap(tick / TICKS) % here.len()]
+        if found(mut vm, PLACE_OF, player) == NULL {
+            return
+        }
+        if stands_in(mut vm, player) == NULL {
+            tell_safely(mut vm, player)
+            return
+        }
+        vm.put_r(holder, LOOKED_AT, player)
+        if let err(e) = begin_to_look(mut vm, holder) {
+            say_untold(mut vm, e)
+            vm.put_r(holder, LOOKED_AT, NULL)
+        }
+    }
+    let player = vm.peek_r(holder, LOOKED_AT)
+    if player == NULL {
         return
     }
-    let here = everyone(mut vm)
-    if here.is_empty() {
-        return
+    match has_changed(mut vm, holder, player) {
+        ok(false) => {},
+        ok(true) => {
+            vm.put_r(holder, LOOKED_AT, NULL)
+            tell_safely(mut vm, player)
+        },
+        err(e) => {
+            vm.put_r(holder, LOOKED_AT, NULL)
+            say_untold(mut vm, e)
+        },
     }
-    let player = here[usize.wrap(tick / TICKS) % here.len()]
-    if found(mut vm, PLACE_OF, player) != NULL {
-        tell_safely(mut vm, player)
+}
+
+// Notes all there is to ask about, as `tell` does.
+fn begin_to_look(vm: mut Vm, holder: Ref) ! Thrown {
+    var names: List<String> = []
+    var seen = Set<String>()
+    for name in try all_names(mut vm) {
+        if names.len() < MOST_TOLD and not seen.contains(name.copy()) {
+            seen.insert(name.copy())
+            names.push(name.copy())
+        }
     }
+    for name in try others(mut vm) {
+        if names.len() < MOST_TOLD and not seen.contains(name.copy()) {
+            seen.insert(name.copy())
+            names.push("{OF_OTHERS}{name}")
+        }
+    }
+    let text = vm.new_text(names.join("\n"))
+    vm.put_r(holder, TO_ASK, text)
+    vm.put_l(holder, GOES_ON, 0)
+    vm.put_l(holder, EACH_TICK, (i64.wrap(names.len()) + TICKS - 1) / TICKS)
+}
+
+// Whether one of the next permissions isn't what the server was told.
+fn has_changed(vm: mut Vm, holder: Ref, player: Ref) -> bool ! Thrown {
+    let it = stands_in(mut vm, player)
+    let text = found(mut vm, TOLD_OF, player)
+    if it == NULL or not (try is_here(vm, player)) {
+        vm.put_r(holder, LOOKED_AT, NULL)
+        return false
+    }
+    if text == NULL {
+        return true
+    }
+    let all = try vm.text(vm.peek_r(holder, TO_ASK))
+    let from = usize.wrap(vm.peek_l(holder, GOES_ON))
+    if from >= all.len() {
+        return false
+    }
+    let told = " {try vm.text(text)} "
+    var left = vm.peek_l(holder, EACH_TICK)
+    var at = from
+    var now: List<String> = []
+    while at < all.len() and left > 0 {
+        let end = if let n = all[at..].find("\n") { at + n } else { all.len() }
+        now.push(all[at..end].copy())
+        at = end + 1
+        left -= 1
+    }
+    vm.put_l(holder, GOES_ON, i64.wrap(at))
+    // They were told in the order they're asked about, so the next one is right after the last.
+    var near: usize = 0
+    for line in now {
+        let name = line.trim_prefix(OF_OTHERS).copy()
+        if name.len() < line.len() {
+            let of_it = try opinion(mut vm, it, name)
+            let is_told = if let has_it = of_it { told.contains(" {signed(name, has_it)} ") } else { not told.contains(" +{name} ") and not told.contains(" -{name} ") }
+            if not is_told {
+                return true
+            }
+            continue
+        }
+        let node = vm.new_text(name.copy())
+        let has_it = (try (vm.hooks.perm_has)(mut vm, it, node)) != 0
+        let word = " {signed(name, has_it)} "
+        if told[near..].starts_with(word) {
+            near += word.len() - 1
+        } else if let found_at = told.find(word) {
+            near = found_at + word.len() - 1
+        } else {
+            return true
+        }
+    }
+    return false
+}
+
+// A permission as it's in the text of those the server was told of.
+fn signed(name: String, has_it: bool) -> String {
+    return "{if has_it { "+" } else { "-" }}{name}"
 }
