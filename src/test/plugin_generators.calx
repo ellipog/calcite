@@ -9,8 +9,10 @@
 /// and isn't tried again after a crash; a wrapper that's gone stops the start too; an owner can have what's kept cleared, and
 /// then another goes on in turn; a damaged file stops the start and stays as it is till then; a dimension opened while its plugin is disabled isn't pinned to the next
 /// one, and one that's deleted keeps no pins; a save that fails as one opens doesn't make a replay
-/// differ; the terrain and surface stages run in superflat and debug worlds too (CAL-3481); and a
-/// snapshot keeps what generated its world, which a rollback has back or is refused for (CAL-3486).
+/// differ; the terrain and surface stages run in superflat and debug worlds too (CAL-3481); a snapshot
+/// keeps what generated its world, which a rollback has back or is refused for (CAL-3486); and each
+/// dimension goes on with the config its plugin first made it with, whatever the plugin offers later,
+/// till its owner has that cleared (CAL-3449).
 module test.plugin_generators
 
 import calcite.{main as server_main}
@@ -20,7 +22,7 @@ import std.fs.{copy_dir_all, exists, list, make_dir_all, read, read_text, remove
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Child, Command, Stdio, current_exe, exit}
-import storage.generators.{GeneratorPin, PinPart, PinnedDimension, generators_path, load_generators, save_generators}
+import storage.generators.{CONFIGS_MAX, CONFIG_MAX, GeneratorPin, PinPart, PinnedDimension, generators_path, load_generators, save_generators}
 import test.support.plugin_fixture.{build_plugin}
 import test.support.server_console.{Console, clear_folder, give_program, give_settings, give_vanilla}
 
@@ -92,6 +94,25 @@ fn call(ctx: u64, kind: u32, target: u64, _len: u32) -> i32 {
     }
     return abi.worldgen_section_write(ctx, -4, section)
 }
+"#
+
+// What `picky` offers as it loads: one config for the Overworld, and another for the rest.
+const OFFERS: str = #"
+fn load(ctx: u64) -> i32 {
+    var kept = List<u8>()
+    for (dimension, block) in [("minecraft:overworld", "BLOCK"), ("*", "emerald_block")] {
+        let offered = abi.worldgen_config_offer(ctx, dimension, String(block).to_bytes(), mut kept)
+        if offered < 0 { return offered }
+        _ = abi.log(ctx, LOG_LEVEL_INFO, "picky has {String.from_utf8(kept.copy())!} for {dimension}")
+    }
+"#
+
+// And the block it puts, by the config of the world the call is for.
+const CHOSEN: str = #"
+    var config = List<u8>()
+    let given = abi.worldgen_config(ctx, mut config)
+    if given < 0 { return given }
+    let found = abi.block_state_resolve(ctx, "minecraft:{String.from_utf8(config)!}", mut block)
 "#
 
 // What `far` starts each call with.
@@ -169,7 +190,7 @@ fn started(exe: String, startup: String, port: u16 = 0, more: List<String> = [])
 }
 
 fn settings(startup: String, recording: bool = false) {
-    give_settings(startup, "crash-guard=false\ntrusted-plugins=islands,rival,third,late,far,low,maker,around,skin\nrecord-inputs={recording}\n")
+    give_settings(startup, "crash-guard=false\ntrusted-plugins=islands,rival,third,late,far,low,maker,around,skin,picky\nrecord-inputs={recording}\n")
 }
 
 // Starts the server, runs `first` where there is one, has it load the chunk at `x`, 0 of `world`, checks
@@ -183,7 +204,7 @@ fn session(exe: String, startup: String, x: i32, block: str, world: str = "minec
     }
     look(mut console, x, block, world, y)
     console.stop()
-    let parts: List<str> = ["was cleared, as asked", "generates part of each new chunk", "generated part of the chunks", "now generates part of the chunks", "now run in another order", "conflict (minecraft:the_nether)"]
+    let parts: List<str> = ["was cleared, as asked", "generates part of each new chunk", "generated part of the chunks", "now generates part of the chunks", "now run in another order", "conflict (minecraft:the_nether)", "picky has"]
     return console.lines.filter(|line| parts.any(|part| line.contains(part)))
 }
 
@@ -542,6 +563,85 @@ fn layered(exe: String, startup: String, fixtures: String) {
     drop(startup, "late")
 }
 
+// The config that each dimension in `world` keeps, with how many of its pins have one.
+fn configs(world: String) -> String {
+    let all = load_generators(world)! ?? panic("nothing is kept of what generates the world")
+    return all.map(|one| "{one.dimension} {one.pins.map(|pin| String.from_utf8(pin.config.copy())!).join("+")}").join(", ")
+}
+
+// `picky` puts the block its config names. `bold` is the same plugin with another config for the
+// Overworld, and `blank` with an empty one.
+fn configured(exe: String, startup: String, fixtures: String) {
+    let ext = native_ext()
+    let world = join(startup.copy(), "world")
+    let library = join(startup.copy(), "plugins/picky.{ext}")
+    let elsewhere = String("picky has emerald_block for *")
+    let made = "minecraft:the_nether emerald_block, minecraft:the_end emerald_block"
+    copy_file(fixtures, startup, "maker.{ext}")
+    copy_file(fixtures, startup, String("maker.toml"))
+    copy_file(fixtures, startup, "picky.{ext}")
+    version(startup, "picky", "1.0.0")
+    told(session(exe, startup, 0, "diamond_block"), [String("picky has diamond_block for minecraft:overworld"), elsewhere.copy(), "picky 1.0.0 generates part of each new chunk in {EVERYWHERE} from now on."])
+    assert(configs(world) == "minecraft:overworld diamond_block, {made}", configs(world))
+    let kept = read(generators_path(world))!
+
+    // It's told of the kept one as it loads, in a replay too, and only the Overworld's differs.
+    write(library, read(join(fixtures.copy(), "bold.{ext}"))!)!
+    settings(startup, true)
+    clear_folder(join(startup.copy(), "recordings"))
+    let differs = String("picky has other settings now than the ones minecraft:overworld was generated with. The world keeps the old ones")
+    told(session(exe, startup, 1600, "diamond_block"), [String("picky has diamond_block for minecraft:overworld"), elsewhere.copy(), differs.copy()])
+    assert(read(generators_path(world))! == kept, "the kept config changed")
+    let said = replayed(exe, startup)
+    assert(said.contains(differs), "the replay has the other config:\n{said}")
+    settings(startup)
+
+    // A world opened while the server runs keeps the one for all the rest.
+    told(session(exe, startup, 0, "emerald_block", "maker:w", "maker:make"), [String("picky has diamond_block for minecraft:overworld"), elsewhere.copy(), differs.copy(), String("picky 1.0.0 generates part of each new chunk in maker:w from now on.")])
+    assert(configs(world) == "minecraft:overworld diamond_block, {made}, maker:w emerald_block", configs(world))
+
+    // A rollback brings back the config that was kept as the snapshot was made.
+    var first = with_world(exe, startup)
+    until(mut first, "maker:snap", "kept a snapshot")
+    first.stop()
+    var other = load_generators(world)!!
+    other[3].pins[0].config = String("gold_block").to_bytes()
+    save_generators(world, other)!
+    var second = with_world(exe, startup)
+    look(mut second, 1600, "gold_block", "maker:w")
+    until(mut second, "maker:back", "put the snapshot back")
+    let from = second.lines.len()
+    second.enter("maker:make")
+    second.hear(from, "made")
+    look(mut second, 1600, "emerald_block", "maker:w")
+    second.stop()
+    assert(configs(world) == "minecraft:overworld diamond_block, {made}, maker:w emerald_block", configs(world))
+
+    write(join(world.copy(), "data/calcite/clear-generators"), [])!
+    told(session(exe, startup, 3200, "gold_block"), [String("was cleared, as asked"), String("picky has gold_block for minecraft:overworld"), elsewhere.copy(), "picky 1.0.0 generates part of each new chunk in {EVERYWHERE} from now on."])
+    assert(configs(world) == "minecraft:overworld gold_block, {made}", configs(world))
+    write(library, read(join(fixtures.copy(), "blank.{ext}"))!)!
+    told(session(exe, startup, 4800, "gold_block"), [String("picky has gold_block for minecraft:overworld"), elsewhere, differs])
+
+    // A world whose config is one too many stays closed, and the server runs.
+    var full = load_generators(world)!!
+    for n in 0..CONFIGS_MAX / CONFIG_MAX {
+        full.push(PinnedDimension { dimension: "maker:other{n}", pins: [GeneratorPin { plugin: String("picky"), version: String("1.0.0"), target: String("*"), kind: PinPart.Stage(2), config: [7u8; CONFIG_MAX] }] })
+    }
+    save_generators(world, full)!
+    let before = read(generators_path(world))!
+    var closed = Console { server: started(exe, startup) }
+    closed.hear(0, "Done (")
+    closed.enter("maker:make")
+    closed.hear(0, "Could not open world maker:w: the settings that plugins generate worlds with are over 8 MiB")
+    closed.stop()
+    assert(read(generators_path(world))! == before, "a world that stays closed changed the file")
+    for name in ["maker", "picky"] {
+        remove_file(join(startup.copy(), "plugins/{name}.{ext}"))!
+        remove_file(join(startup.copy(), "plugins/{name}.toml"))!
+    }
+}
+
 // The save fails as `maker` opens its world, here for a folder where the file goes.
 fn unsaved(exe: String, startup: String) {
     let file = generators_path(join(startup.copy(), "world"))
@@ -709,6 +809,8 @@ fn run(fixtures: String) {
     remove_file(join(startup.copy(), "plugins/maker.{ext}"))!
     remove_file(join(startup.copy(), "plugins/maker.toml"))!
     clear_folder(world)
+    configured(exe, startup, fixtures)
+    clear_folder(world)
     unwrapped(exe, startup, fixtures)
     layered(exe, startup, fixtures)
     clear_folder(startup)
@@ -745,6 +847,10 @@ pub fn main() {
     let failing = code("*", 0, "diamond_block").replace("import std.bytes", "import calcite.\{StageInfo\}\nimport std.bytes").replace("    var block = 0u32", FAILS)
     assert(build_plugin(made.copy(), "far", failing, "\"providers\""), "building the fixtures needs calx")
     assert(build_plugin(made.copy(), "low", code("*", -5, "gold_block"), "\"providers\""), "building the fixtures needs calx")
+    for (id, block) in [("picky", "diamond_block"), ("bold", "gold_block"), ("blank", "")] {
+        let choosing = String(CODE).replace("fn load(ctx: u64) -> i32 \{\n", "{OFFERS}\n").replace("    let found = abi.block_state_resolve(ctx, \"minecraft:BLOCK\", mut block)\n", "{CHOSEN}\n").replace("TARGET", "*").replace("PRIORITY,", "0,").replace("BLOCK", block).replace("PROVIDER_MODE_REPLACE, PROVIDER_WORLDGEN", "LOG_LEVEL_INFO, PROVIDER_MODE_REPLACE, PROVIDER_WORLDGEN")
+        assert(build_plugin(made.copy(), id, choosing, "\"providers\"", api: "1.46"), "building the fixtures needs calx")
+    }
     assert(build_plugin(made.copy(), "maker", String(MAKER), "\"commands\", \"world_write\", \"whole_world\", \"dynamic_worlds\", \"persistence\"", api: "1.20"), "building the fixtures needs calx")
     let plugins = join(made.copy(), "plugins")
     if let root = variable(PUBLISH) {

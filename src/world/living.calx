@@ -39,7 +39,7 @@ import server.log.{Entry}
 import std.java.math.{atan2 as java_atan2, cos as java_cos, pow}
 import world.arrow.{ArrowAttack, ArrowHit, BlockStruck}
 import world.attributes.{ADD_VALUE, Attributes, Modifier, Wearing, attribute_id, equip, operation_names, slot_names, unworn}
-import world.callbacks.{BLOCK_FALL_ON, BLOCK_STEP_ON, BODY_CALLBACKS}
+import world.callbacks.{BLOCK_FALL_ON, BLOCK_LAND, BLOCK_STEP_ON, BODY_CALLBACKS}
 import world.event_source.{EventSource}
 import registry.components.{ItemCodecs}
 import world.block_facts.{block_sound_set_keys, fall_sound_names, place_sound_pitches, place_sound_volumes, small_stack_items, small_stack_sizes, step_sound_names}
@@ -49,7 +49,7 @@ import world.uuids.{uuid_of, uuid_tag}
 import java.uuid.{Uuid as JavaUuid}
 import world.vibrations.{post_chunk_reads}
 import world.cloud.{Dose}
-import world.collision.{Aabb, CollisionBlocks, counted_ground, counted_in, sturdy_block}
+import world.collision.{Aabb, CollisionBlocks, EnvBox, EnvRead, EnvStamp, counted_ground, counted_in, sturdy_block}
 import world.living_view.{LivingView}
 import world.combat.{CombatEntry, CombatTracker, OTHER_CLIMBABLE_FALL, WATER_FALL}
 import world.consume_effects.{ConsumeEffect, ConsumeSound, death_effects}
@@ -65,6 +65,7 @@ import world.refs.{EntityRefs}
 import world.sulfur.{Archetype}
 import world.infested.{Infested}
 import world.inside.{Acted, CLEAR_FREEZE, Collector, EXTINGUISH, BlockEffect, bubble_open_above, FIRE_IGNITE, FREEZE, GatewayMove, Gateways, Inside, InsideFacts, LAVA_IGNITE, Movement, PortalProcess, Rain, Told, Touched, Travel, fluid_effects, inside_told, touch_block_with}
+import world.plugin_mobs.{PluginMobs}
 import world.pos.{BlockPos}
 import world.lightning.{BoltDue}
 import world.omen_spawner.{OmenDue}
@@ -1469,6 +1470,8 @@ pub struct LivingFacts {
     /// What plugins change of pathfinding, whose maluses each mob made from now on takes and
     /// whose block types are in `paths` (CAL-2138).
     pub path_edits: PathTable = PathTable()
+    /// The mob types plugins registered, which each mob of theirs is made by (CAL-3389).
+    pub plugin_mobs: PluginMobs = PluginMobs()
     /// The sulfur cube archetypes, `sulfur_cube_archetype`'s, in its order (CAL-402).
     pub archetypes: List<Archetype>
     /// `#knocks_back_players_even_with_zero_damage` (26.4): items whose zero-damage hits still
@@ -2093,6 +2096,12 @@ pub struct Living {
     cached_jump_strength: f64 = 0.0
     cached_max_health: f32 = 0.0f32
     cached_waypoint_tx_on: bool = false
+    eye_env: EnvBox = EnvBox()
+    rest_stamp: EnvStamp = EnvStamp()
+    rest_pos: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    rest_size: (f32, f32) = (-1.0f32, -1.0f32)
+    rest_sup: (i32, i32, i32) = (0, 0, 0)
+    rest_step_skip: bool = false
     pub data: EntityData
     /// Its turns as its tick began, `yRotO` and `xRotO`, and its head's and body's, now and then.
     pub y_rot_o: f32 = 0.0f32
@@ -3959,7 +3968,10 @@ impl Living {
     // `Entity.playSound`: `sound` where it is, unless it's silent or the optional sound is empty.
     pub fn play(self, sounds: mut List<EntitySound>, sound: own String, volume: f32, pitch: f32) {
         if not self.silent() and not sound.is_empty() {
-            sounds.push(EntitySound { sound: sound, x: self.body.x, y: self.body.y, z: self.body.z, volume: volume, pitch: pitch, source: self.body.sound_source })
+            // One of another namespace, a plugin's mob's or a data pack's variant's, goes by its name,
+            // as no client has an ID of it (CAL-3393).
+            let written = sound.contains(":") and not sound.starts_with("minecraft:")
+            sounds.push(EntitySound { sound: sound, x: self.body.x, y: self.body.y, z: self.body.z, volume: volume, pitch: pitch, source: self.body.sound_source, written: written })
         }
     }
 
@@ -4166,6 +4178,22 @@ impl Living {
         return in_wall_at(f, m, lf, blocks, self.body.x, self.body.y, self.body.z, self.body.width, self.body.eyes)
     }
 
+    pub fn in_wall_cached<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, lf: LivingFacts, blocks: B) -> bool {
+        if self.sleeping != none or self.body.no_physics { return false }
+        let b = eye_box(self.body.x, self.body.y, self.body.z, self.body.width, self.body.eyes)
+        let (bx0, by0, bz0, bx1, by1, bz1) = (floor(b.min_x), floor(b.min_y), floor(b.min_z), floor(b.max_x), floor(b.max_y), floor(b.max_z))
+        if self.eye_env.stamp.edits != 0u64 and self.eye_env.x0 == bx0 and self.eye_env.y0 == by0 and self.eye_env.z0 == bz0 and self.eye_env.x1 == bx1 and self.eye_env.y1 == by1 and self.eye_env.z1 == bz1 {
+            let nwg = blocks.env_hit(bx0, by0, bz0, bx1, by1, bz1, self.eye_env.stamp, EnvRead.Blocks)
+            if nwg != 0u64 { self.eye_env.stamp.edits = nwg; return false }
+        }
+        let (in_wall, clear) = wall_contact(f, m, lf, blocks, b)
+        if clear {
+            let stamp = blocks.env_save(bx0, bz0, bx1, bz1)
+            if stamp.edits != 0u64 { self.eye_env = EnvBox { stamp: stamp, x0: bx0, y0: by0, z0: bz0, x1: bx1, y1: by1, z1: bz1 } }
+        }
+        return in_wall
+    }
+
     /// `LivingEntity.baseTick`'s air, alive (D424): with its eyes in water but for a bubble
     /// column there, running out where it can't breathe in water, by its type,
     /// `can_breathe_under_water`, or its effects, `breathing`, at -20 given back as 0 with event
@@ -4187,6 +4215,12 @@ impl Living {
             self.floats_ridden = list.contains(self.kind)
         }
         self.tags_synced_gen = lf.tag_gen
+    }
+
+    /// `sync_tags` for one whose own defaults were set since it last ran.
+    pub fn resync_tags(mut self, lf: LivingFacts) {
+        self.tags_synced_gen = 0
+        self.sync_tags(lf)
     }
 
     pub fn breathe<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, lf: LivingFacts, breathing: bool, refills: bool, heard: usize) -> bool {
@@ -4789,6 +4823,7 @@ impl Living {
 
     pub fn ai_rest_with<B: CollisionBlocks, const ROUTED: usize>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, fast_lava: bool, effective: bool, sounds: mut List<EntitySound>) {
         self.fall_hurt = none
+        self.rest_step_skip = false
         if self.jumping {
             self.jump(lf, f, m, t, blocks, sounds.len())
         } else {
@@ -4817,7 +4852,16 @@ impl Living {
     /// What it's inside follows, `inside_blocks` (D434).
     pub fn step_on_block_fast<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, t: BodyFacts, blocks: B) -> Stepped {
         if not self.body.affected_by_blocks() or not self.body.on_ground {
+            self.rest_step_skip = false
             return Stepped.Nothing
+        }
+        if self.rest_step_skip {
+            self.rest_step_skip = false
+            // a block edit can change the step effect between travel and stepOn
+            let (sx, sy, sz) = self.rest_sup
+            if (self.body.x, self.body.y, self.body.z) == self.rest_pos and self.body.support == some(self.rest_sup) and blocks.env_hit(sx, sy, sz, sx, sy, sz, self.rest_stamp, EnvRead.Step) != 0u64 {
+                return Stepped.Nothing
+            }
         }
         let (x, y, z) = self.body.on_pos(f, t, blocks, 0.2f32)
         let state = blocks.collision_state(x, y, z) ?? 0
@@ -5402,12 +5446,76 @@ impl Living {
         self.body.vz = vz * f64(0.99f32)
     }
 
+    // a plugin can let this body through its support without editing the block
+    fn can_rest_on_block(self) -> bool {
+        if not self.body.on_ground or self.body.vx != 0.0 or self.body.vz != 0.0 or self.jumping { return false }
+        if self.xxa != 0.0f32 or self.yya != 0.0f32 or self.zza != 0.0f32 { return false }
+        if not (self.body.vy < 0.0 and self.body.vy * self.body.vy >= 1.0e-7) { return false }
+        if self.body.through != none or self.body.skip_a != none or self.body.skip_b != none or self.body.noclip >= 0 { return false }
+        if self.body.no_physics or self.body.snaps_to_block or self.body.own_box != none or self.body.sunk != 0.0 { return false }
+        if self.body.stuck != (0.0, 0.0, 0.0) or not self.body.others.is_empty() { return false }
+        if self.body.player or not self.body.owned or self.body.removed or self.body.vehicle != none { return false }
+        if self.discards_friction or self.has_effect(LEVITATION) or self.has_effect(SLOW_FALLING) or self.body.was_in_powder_snow { return false }
+        if not (self.body.width > 0.0f32 and self.body.height > 0.0f32) or self.move_dist > self.next_step { return false }
+        if self.body.shift or self.body.bounciness != 0.0 or self.body.bounced_on != none { return false }
+        return not self.climber or (i32(self.data.byte(CLIMBER_FLAGS)) & 1 == 0)
+    }
+
     // `travelInAir`: on the ground, as slippery as the block below it, `computeModifiedFriction`
     // by its friction modifier, it walks as fast as that lets it, then moves, up 0.2 a tick where it
     // climbs into a wall or jumps; levitating, a fifth of the way to 0.05 a level up a tick, else
     // it falls as its gravity says with slow falling, `getEffectiveGravity` (D515); and it's slowed
     // by the air and that block.
     fn travel_in_air<B: CollisionBlocks, const ROUTED: usize>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, fast_lava: bool, sounds: mut List<EntitySound>) {
+        if ROUTED != 2 and self.can_rest_on_block() {
+            let (x, y, z) = (self.body.x, self.body.y, self.body.z)
+            let by = i32.saturate(y.floor())
+            let hw = f64(self.body.width / 2.0f32)
+            let border_ok = match blocks.collision_border() {
+                some((bw, bn, be, bs)) => x - hw - 2.0 > bw and x + hw + 2.0 < be and z - hw - 2.0 > bn and z + hw + 2.0 < bs,
+                none => true,
+            }
+            if y == f64(by) and border_ok {
+                let (cx0, cx1) = (i32.saturate((x - hw - 1.0e-7).floor()) - 1, i32.saturate((x + hw + 1.0e-7).floor()) + 1)
+                let (cz0, cz1) = (i32.saturate((z - hw - 1.0e-7).floor()) - 1, i32.saturate((z + hw + 1.0e-7).floor()) + 1)
+                let uy = by - 1
+                var sup = self.rest_sup
+                var hit = false
+                if self.rest_stamp.edits != 0u64 and self.rest_pos == (x, y, z) and self.rest_size == (self.body.width, self.body.height) and self.body.support == some(sup) {
+                    let nwg = blocks.env_hit(cx0, uy, cz0, cx1, by, cz1, self.rest_stamp, EnvRead.Blocks)
+                    if nwg != 0u64 { self.rest_stamp.edits = nwg; hit = true }
+                }
+                if not hit and blocks.env_hit(cx0, uy, cz0, cx1, by, cz1, EnvStamp(), EnvRead.ProbeSupport) != 0u64 {
+                    let (ux, uz) = (i32.saturate(x.floor()), i32.saturate(z.floor()))
+                    let (fx, fz) = (f64(ux), f64(uz))
+                    // a teleport can leave the old support's friction read outstanding.
+                    // near a block edge, let supporting_at settle equal rounded distances.
+                    let centered = (x - (fx + 0.5)).abs() < 0.5 - 1.0e-7 and (z - (fz + 0.5)).abs() < 0.5 - 1.0e-7
+                    if self.body.support == some((ux, uy, uz)) and centered and hw >= 1.0e-7 {
+                        if let st = blocks.collision_state(ux, uy, uz) {
+                            let blk = usize(f.block(st))
+                            let step_none = blk >= lf.step_kinds.value.len() or lf.step_kinds.value[blk] == STEP_NONE
+                            if m.is_unit_no_face(st) and not f.is_air(st) and not f.calls_back(st, BLOCK_LAND) and not f.calls_back(st, BLOCK_STEP_ON) and not lf.climbable_state(f, st) and m.bounce(f.block(st)) == 0.0f32 and step_none and not climbable_read(lf, f, blocks, blocks.collision_state(ux, by, uz) ?? 0u32, ux, by, uz) {
+                                let stamp = blocks.env_save(cx0, cz0, cx1, cz1)
+                                if stamp.edits != 0u64 {
+                                    sup = (ux, uy, uz)
+                                    self.rest_stamp = stamp; self.rest_pos = (x, y, z); self.rest_size = (self.body.width, self.body.height); self.rest_sup = sup
+                                    hit = true
+                                }
+                            }
+                        }
+                    }
+                }
+                if hit {
+                    self.body.slow_falling = false; self.body.horizontal_collision = false; self.body.vertical_collision = true; self.body.vertical_below = true; self.body.on_ground = true; self.body.support = some(sup); self.body.no_blocks = false
+                    let drag = if self.cached_attrs_ver == self.attributes.version() { self.cached_air_drag_mod } else { f32.nearest(self.attributes.value(lf.air_drag_modifier)) }
+                    let up = modified_friction(if self.omni_air { 0.91f32 } else { 0.98f32 }, drag)
+                    self.body.vx = 0.0; self.body.vy = (0.0 - self.body.effective_gravity()) * f64(up); self.body.vz = 0.0
+                    self.rest_step_skip = true
+                    return
+                }
+            }
+        }
         let friction = if self.body.on_ground {
             let (px, py, pz) = self.body.on_pos(f, t, blocks, 0.500001f32)
             let fmod = if self.cached_attrs_ver == self.attributes.version() { self.cached_friction_mod } else { f32.nearest(self.attributes.value(lf.friction_modifier)) }
@@ -5788,7 +5896,10 @@ impl Living {
             return
         }
         let (ex, ey, ez) = self.body.on_pos(f, t, blocks, 0.2f32)
-        let effect = blocks.collision_state(ex, ey, ez) ?? 0
+        // only a landing with fall distance uses the state. preserve the chunk
+        // request and let fall_checks handle striders and mobs that ignore falls.
+        let no_landing = not self.body.on_ground or (self.body.fall == 0.0 and move_dy >= 0.0)
+        let effect = if no_landing and blocks.asks_nothing(ex, ez, ex, ez) { 0u32 } else { blocks.collision_state(ex, ey, ez) ?? 0 }
         let went = Moved { mx: 0.0, my: move_dy, mz: 0.0, pos_dy: move_dy, x_hit: false, z_hit: false, vertically: move_dy.abs() > 0.0, effect: (ex, ey, ez), effect_state: effect }
         self.fall_checks(lf, f, m, blocks, went, mut sounds)
     }
@@ -7924,9 +8035,19 @@ pub fn webs_about<B: CollisionBlocks>(f: Facts, blocks: B, random: mut LegacyRan
 /// with `AND`. A shulker box suffocates only with its lid closed, `NOT_CLOSED_SHULKER` (D440). A
 /// block whose chunk isn't loaded full suffocates nothing.
 pub fn in_wall_at<B: CollisionBlocks>(f: Facts, m: MovementStates, lf: LivingFacts, blocks: B, x: f64, y: f64, z: f64, width: f32, eyes: f32) -> bool {
+    let (in_wall, _) = wall_contact(f, m, lf, blocks, eye_box(x, y, z, width, eyes))
+    return in_wall
+}
+
+fn eye_box(x: f64, y: f64, z: f64, width: f32, eyes: f32) -> Aabb {
     let half = f64(width * 0.8f32) / 2.0
     let eye = y + f64(eyes)
-    let b = Aabb { min_x: x - half, min_y: eye - 1.0e-6 / 2.0, min_z: z - half, max_x: x + half, max_y: eye + 1.0e-6 / 2.0, max_z: z + half }
+    return Aabb { min_x: x - half, min_y: eye - 1.0e-6 / 2.0, min_z: z - half, max_x: x + half, max_y: eye + 1.0e-6 / 2.0, max_z: z + half }
+}
+
+// only a box with no suffocating states stays clear as the eyes move within it
+fn wall_contact<B: CollisionBlocks>(f: Facts, m: MovementStates, lf: LivingFacts, blocks: B, b: Aabb) -> (bool, bool) {
+    var clear = true
     let mover = Mover.empty()
     for by in floor(b.min_y)..=floor(b.max_y) {
         for bz in floor(b.min_z)..=floor(b.max_z) {
@@ -7935,18 +8056,19 @@ pub fn in_wall_at<B: CollisionBlocks>(f: Facts, m: MovementStates, lf: LivingFac
                 if state == 0 or not f.suffocating(state, lf.suffocation) {
                     continue
                 }
+                clear = false
                 if f.lidded(state) and blocks.shulker_open(bx, by, bz) {
                     continue
                 }
                 for s in m.state_boxes(f, state, bx, by, bz, mover) {
                     if meets(moved(s, f64(bx), f64(by), f64(bz)), b) {
-                        return true
+                        return (true, false)
                     }
                 }
             }
         }
     }
-    return false
+    return (false, clear)
 }
 
 /// `onClimbable`'s look at the block at x, y, z, a player's as well as a living entity's

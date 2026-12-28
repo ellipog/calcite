@@ -66,13 +66,14 @@ import std.memory.{Global}
 import std.panic.{Panic, isolate, isolate_owned}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
+import std.zstd
 import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, LoadCache, PackedRest, Retrogen, SaveCache, SaveTables, StructureIndex, Upgrade, join_chunk_sections, this_version}
 import storage.region.{Compression, External, ReadError, Stored, encode, encode_cached_level, unpack_cut_into}
 import storage.regions.{ChunkRead, StartsScan, encode_tag, read_root_cut, unpack_root}
-import storage.section_delta.{MAX_SECTION_PAYLOAD, SectionState, read_section_state}
+import storage.section_delta.{MAX_SECTION_PAYLOAD, SectionState, read_section_state, validate_section_snapshot, validate_zstd_frame}
 import storage.store.{MUTATE_BATCH_BYTES, MUTATE_BATCH_MAX, RecordKind, RecordSaver, RecordStore, StoreId, WriteFailures, take_late}
 import world.biome_palette.{BiomeContainer}
-import world.block_entity_updates.{pos_from_tag, saved_block_entities, saved_block_entities_in}
+import world.block_entity_updates.{pos_from_tag}
 import world.vibrations.{Carried as VibCarried}
 import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, TickBits, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.collision.{CollisionStates}
@@ -1069,10 +1070,17 @@ pub struct Whole {
     pub handed: u64 = 0
     /// Optional shared base block-entity map and lightweight per-tick patches materialized on the
     /// saver/journal worker threads instead of blocking the main tick thread.
-    pub be_base: Shared<OpenHashMap<BlockPos, Tag>>? = none
+    pub be_base: Shared<SharedBlockEntities>? = none
     pub be_vib_patches: List<VibrationPatch> = List<VibrationPatch>()
     pub be_hopper_cd: List<(BlockPos, i32)> = List<(BlockPos, i32)>()
     pub be_order: List<BlockPos>? = none
+}
+
+/// Immutable per-chunk block entity snapshot preserving the source `OpenHashMap` iteration order
+/// alongside O(1) position lookups.
+pub struct SharedBlockEntities {
+    pub entries: OpenHashMap<BlockPos, Shared<Tag>> = OpenHashMap<BlockPos, Shared<Tag>>()
+    pub order: List<BlockPos> = List<BlockPos>()
 }
 
 /// A chunk's save, and how its level's chunks are saved.
@@ -1125,12 +1133,6 @@ impl Whole {
 
     fn resolved_block_entities(self) -> List<Tag> {
         let base = self.be_base else return List<Tag>()
-        if self.be_vib_patches.is_empty() and self.be_hopper_cd.is_empty() {
-            if let o = self.be_order {
-                return saved_block_entities_in(base.value, o.copy())
-            }
-            return saved_block_entities(base.value)
-        }
         var vib_map = OpenHashMap<BlockPos, VibrationPatch>()
         for vp in self.be_vib_patches {
             vib_map.insert(vp.pos, vp.copy())
@@ -1140,20 +1142,20 @@ impl Whole {
             cd_map.insert(pos, cd)
         }
         var out = List<Tag>()
-        out.reserve(base.value.len())
+        out.reserve(base.value.order.len())
         if let o = self.be_order {
             var seen_pos = JavaHashSet<BlockPos>()
             for pos in o {
-                if seen_pos.contains(pos) or not base.value.contains(pos) {
+                if seen_pos.contains(pos) or not base.value.entries.contains(pos) {
                     continue
                 }
                 seen_pos.insert(pos)
-                if let tag = apply_whole_be_patches(pos, base.value[pos], vib_map, cd_map) {
+                if let tag = apply_whole_be_patches(pos, base.value.entries[pos].value, vib_map, cd_map) {
                     out.push(tag)
                 }
             }
             var rest_pos = OpenHashMap<BlockPos, bool>()
-            for (pos, _) in base.value {
+            for pos in base.value.order {
                 if not seen_pos.contains(pos) {
                     rest_pos.insert(pos, true)
                 }
@@ -1163,18 +1165,18 @@ impl Whole {
                 places.insert(pos, true)
             }
             for (pos, _) in places {
-                if let tag = apply_whole_be_patches(pos, base.value[pos], vib_map, cd_map) {
+                if let tag = apply_whole_be_patches(pos, base.value.entries[pos].value, vib_map, cd_map) {
                     out.push(tag)
                 }
             }
             return out
         }
         var places = JavaHashMap<BlockPos, bool>()
-        for (pos, _) in base.value {
+        for pos in base.value.order {
             places.insert(pos, true)
         }
         for (pos, _) in places {
-            if let tag = apply_whole_be_patches(pos, base.value[pos], vib_map, cd_map) {
+            if let tag = apply_whole_be_patches(pos, base.value.entries[pos].value, vib_map, cd_map) {
                 out.push(tag)
             }
         }
@@ -1855,6 +1857,7 @@ fn prepare_stored_cached(pos: ChunkPos, stored: Stored, context: ChunkContext, l
         }
     }
     var chunk = Chunk.of_with_empty(context.min_section * 16, sections, empty_biomes, context.table)
+    chunk.flat_noise = data.flat_noise
     var to_prime: List<i32> = [WORLD_SURFACE, OCEAN_FLOOR, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES]
     for kind in [WORLD_SURFACE_WG, WORLD_SURFACE, OCEAN_FLOOR_WG, OCEAN_FLOOR, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES] {
         let saved = data.heightmaps[usize.wrap(kind)].take() else continue
@@ -3392,13 +3395,13 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             s.update_save_pressure()
         },
         Ask.Bulk(active) => {
-            s.bulk = active
             if not active {
                 s.recent_full_keys.clear()
                 if not s.closed and not s.sealed and s.writes.ready_len() > 0 {
                     s.write_ready()
                 }
             }
+            s.bulk = active
         },
         Ask.Save(pos, whole, light) => {
             // The level hands its own saves of finished chunks over as `Ask.Unstored` where those are
@@ -4838,7 +4841,15 @@ impl IoState {
         }
         return match held {
             some(bytes) if self.storage.takes_sections() => {
-                match read_section_state(bytes.copy()) {
+                let raw = if zstd.is_zstd(bytes) {
+                    match zstd.decompress(bytes, u64(MAX_SECTION_PAYLOAD)) {
+                        ok(d) => d,
+                        err(_) => return some(ChunkRead.Failed(ReadError.provider(String("corrupt compressed section snapshot")))),
+                    }
+                } else {
+                    bytes.copy()
+                }
+                match read_section_state(raw) {
                     ok(state) => some(ChunkRead.Stored(pending_read(encode(join_chunk_sections(state), Compression.Stored)))),
                     err(why) => some(ChunkRead.Failed(ReadError.provider(why))),
                 }
@@ -5242,7 +5253,7 @@ impl IoState {
             }
         }
         var logged = List<Entry>()
-        let (ok_keys, failed_keys) = write_out_result(mut self.storage, outgoing, ordered_gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes, mut logged, self.deterministic_saves, self.past_from, times)
+        let (ok_keys, failed_keys) = write_out_result(mut self.storage, outgoing, ordered_gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes, mut logged, self.deterministic_saves, self.past_from, times, self.bulk)
         self.tell(logged)
         self.note_written(ok_keys, failed_keys)
     }
@@ -5257,7 +5268,7 @@ impl IoState {
         for (pos, _) in batch {
             if let when = self.write_times.get(chunk_key(pos.x, pos.z)) { times.push((pos, when)) }
         }
-        let result = self.storage.write(batch, now, mut logged, times)
+        let result = self.storage.write(batch, now, mut logged, times, self.bulk)
         var refused = Set<i64>()
         for (pos, why) in result.failed {
             refused.insert(chunk_key(pos.x, pos.z))
@@ -6084,14 +6095,14 @@ fn byte_count(bytes: List<u8>?) -> usize {
 // Each entry carries its save generation so the generator never lets an older flush acknowledge a
 // newer parked save (CAL-1879), and its monotonic IO write generation so an older held write never
 // clears a newer unresolved write failure (CAL-1761).
-fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>, logged: mut List<Entry>, deterministic_saves: bool = false, from: i32 = 0, times: List<(ChunkPos, Instant)> = []) -> (List<(i64, u64)>, List<i64>) {
+fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>, logged: mut List<Entry>, deterministic_saves: bool = false, from: i32 = 0, times: List<(ChunkPos, Instant)> = [], pregen: bool = false) -> (List<(i64, u64)>, List<i64>) {
     let now = if deterministic_saves { 0 } else { i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000).max(from) }
     var places = List<ChunkPos>()
     places.reserve(writes.len())
     for i in 0..writes.len() {
         places.push(writes[i].0)
     }
-    let result = storage.write_owned(writes, now, mut logged, times)
+    let result = storage.write_owned(writes, now, mut logged, times, pregen)
     return tell_written(mut storage, places, gens, io_gens, result, mut gen, report, mut failed_writes, mut logged, false)
 }
 
@@ -6191,6 +6202,7 @@ struct ChunkWorker {
     // Whether it encodes saves, not reads, for its name.
     saver: bool
     section_saves: bool = false
+    zstd_section_saves: bool = false
     save_tables: Shared<SaveTables>? = none
 }
 
@@ -6266,7 +6278,7 @@ impl Task for ChunkWorker {
                     }
                 },
                 Work.Save(pos, n, whole, light, deflate_level) => {
-                    let bytes = match isolate_owned(SaveJob { context: shared.copy(), pos: pos, whole: whole, light: light, cache: save_cache, section_saves: self.section_saves, deflate_level: deflate_level }, saved_job) {
+                    let bytes = match isolate_owned(SaveJob { context: shared.copy(), pos: pos, whole: whole, light: light, cache: save_cache, section_saves: self.section_saves, zstd_sections: self.zstd_section_saves, deflate_level: deflate_level }, saved_job) {
                         ok((b, returned)) => {
                             save_cache = returned
                             if b == none {
@@ -6283,7 +6295,7 @@ impl Task for ChunkWorker {
                     to_io.send(Ask.Saved(pos, n, 0, bytes))
                 },
                 Work.Park(pos, n, gen, parked) => {
-                    let bytes = match isolate_owned(ParkJob { context: shared.copy(), pos: pos, parked: parked, cache: save_cache, section_saves: self.section_saves }, parked_job) {
+                    let bytes = match isolate_owned(ParkJob { context: shared.copy(), pos: pos, parked: parked, cache: save_cache, section_saves: self.section_saves, zstd_sections: self.zstd_section_saves }, parked_job) {
                         ok((b, returned)) => {
                             save_cache = returned
                             b
@@ -6296,7 +6308,7 @@ impl Task for ChunkWorker {
                     to_io.send(Ask.Saved(pos, n, gen, bytes))
                 },
                 Work.ParkStarts(pos, n, gen, structures) => {
-                    let bytes = match isolate_owned(ParkStartsJob { context: shared.copy(), pos: pos, structures: structures, cache: save_cache, section_saves: self.section_saves }, park_starts_job) {
+                    let bytes = match isolate_owned(ParkStartsJob { context: shared.copy(), pos: pos, structures: structures, cache: save_cache, section_saves: self.section_saves, zstd_sections: self.zstd_section_saves }, park_starts_job) {
                         ok((b, returned)) => {
                             save_cache = returned
                             b
@@ -6309,14 +6321,14 @@ impl Task for ChunkWorker {
                     to_io.send(Ask.Saved(pos, n, gen, bytes))
                 },
                 Work.PatchStarts(pos, n, read, pieces) => {
-                    let bytes = match isolate_owned(PatchStartsJob { context: shared.copy(), pos: pos, read: read, pieces: pieces, section_saves: self.section_saves }, patch_starts_job) {
+                    let bytes = match isolate_owned(PatchStartsJob { context: shared.copy(), pos: pos, read: read, pieces: pieces, section_saves: self.section_saves, zstd_sections: self.zstd_section_saves }, patch_starts_job) {
                         ok(b) => b,
                         err(_) => none,
                     }
                     to_io.send(Ask.Saved(pos, n, 0, bytes))
                 },
                 Work.ParkLate(pos, n, gen, read, parked) => {
-                    let bytes = match isolate_owned(ParkLateJob { context: shared.copy(), pos: pos, read: read, parked: parked, cache: save_cache, section_saves: self.section_saves }, park_late_job) {
+                    let bytes = match isolate_owned(ParkLateJob { context: shared.copy(), pos: pos, read: read, parked: parked, cache: save_cache, section_saves: self.section_saves, zstd_sections: self.zstd_section_saves }, park_late_job) {
                         ok((b, returned)) => {
                             save_cache = returned
                             b
@@ -6329,7 +6341,7 @@ impl Task for ChunkWorker {
                     to_io.send(Ask.Saved(pos, n, gen, bytes))
                 },
                 Work.ParkBiomes(pos, n, gen, biomes, structures) => {
-                    let bytes = match isolate_owned(ParkBiomesJob { context: shared.copy(), pos: pos, biomes: biomes, structures: structures, cache: save_cache, section_saves: self.section_saves }, park_biomes_job) {
+                    let bytes = match isolate_owned(ParkBiomesJob { context: shared.copy(), pos: pos, biomes: biomes, structures: structures, cache: save_cache, section_saves: self.section_saves, zstd_sections: self.zstd_section_saves }, park_biomes_job) {
                         ok((b, returned)) => {
                             save_cache = returned
                             b
@@ -6807,11 +6819,12 @@ struct SaveJob {
     light: Shared<LightData>?
     cache: SaveCache
     section_saves: bool = false
+    zstd_sections: bool = false
     deflate_level: u32? = none
 }
 
 fn saved_job(job: own SaveJob) -> (List<u8>?, SaveCache) {
-    let SaveJob { context: shared, pos: pos, whole: whole, light: light, cache: given, section_saves: sections, deflate_level: deflate_level } = job
+    let SaveJob { context: shared, pos: pos, whole: whole, light: light, cache: given, section_saves: sections, zstd_sections: zstd_sections, deflate_level: deflate_level } = job
     var cache = given
     encode_test(shared.value, pos)
     let data = if whole.part_way == none {
@@ -6819,7 +6832,7 @@ fn saved_job(job: own SaveJob) -> (List<u8>?, SaveCache) {
     } else {
         saved_data(shared.value, pos, whole.chunk.value, whole.unpacked_rest(), light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), whole.init_only, whole.below_zero.copy())
     }
-    let bytes = encode_save(shared.value, data, mut cache, sections, deflate_level)
+    let bytes = encode_save(shared.value, data, mut cache, sections, deflate_level, zstd_sections)
     return (bytes, cache)
 }
 
@@ -6830,13 +6843,14 @@ struct ParkJob {
     parked: Shared<Parked>
     cache: SaveCache
     section_saves: bool = false
+    zstd_sections: bool = false
 }
 
 fn parked_job(job: own ParkJob) -> (List<u8>?, SaveCache) {
-    let ParkJob { context: shared, pos: pos, parked: parked, cache: given, section_saves: sections } = job
+    let ParkJob { context: shared, pos: pos, parked: parked, cache: given, section_saves: sections, zstd_sections: zstd_sections } = job
     var cache = given
     encode_test(shared.value, pos)
-    let bytes = encode_save(shared.value, parked_data(shared.value.format, shared.value.table, parked.value), mut cache, sections)
+    let bytes = encode_save(shared.value, parked_data(shared.value.format, shared.value.table, parked.value), mut cache, sections, none, zstd_sections)
     return (bytes, cache)
 }
 
@@ -6849,6 +6863,7 @@ struct ParkLateJob {
     parked: Shared<Parked>
     cache: SaveCache
     section_saves: bool = false
+    zstd_sections: bool = false
 }
 
 // The save `read` with the chunk as the generator has it since put over it, `late_data`, encoded
@@ -6856,7 +6871,7 @@ struct ParkLateJob {
 // it parks one; and one saved lit or full, as whatever made it so saved it, is as it was, as
 // nothing's decorated into those. None where a provider couldn't read it, so it's tried again.
 fn park_late_job(job: own ParkLateJob) -> (List<u8>?, SaveCache) {
-    let ParkLateJob { context: shared, pos: pos, read: read, parked: parked, cache: given, section_saves: sections } = job
+    let ParkLateJob { context: shared, pos: pos, read: read, parked: parked, cache: given, section_saves: sections, zstd_sections: zstd_sections } = job
     var cache = given
     encode_test(shared.value, pos)
     var before: ChunkData? = none
@@ -6866,7 +6881,7 @@ fn park_late_job(job: own ParkLateJob) -> (List<u8>?, SaveCache) {
             match saved {
                 Saved.Full => {
                     let root = saved_root(pos, stored) else return (none, cache)
-                    return (encoded_root(shared.value, root, sections), cache)
+                    return (encoded_root(shared.value, root, sections, zstd_sections), cache)
                 },
                 Saved.Decorated(d) => before = some(d),
                 Saved.Terrain(d) => before = some(d),
@@ -6879,7 +6894,7 @@ fn park_late_job(job: own ParkLateJob) -> (List<u8>?, SaveCache) {
     let format = shared.value.format.copy()
     let table = shared.value.table.copy()
     let data = if let b = before { late_data(format, table, parked.value, b) } else { parked_data(format, table, parked.value) }
-    let bytes = encode_save(shared.value, data, mut cache, sections)
+    let bytes = encode_save(shared.value, data, mut cache, sections, none, zstd_sections)
     return (bytes, cache)
 }
 
@@ -6889,12 +6904,13 @@ struct ParkStartsJob {
     structures: Shared<Tag>
     cache: SaveCache
     section_saves: bool = false
+    zstd_sections: bool = false
 }
 
 fn park_starts_job(job: own ParkStartsJob) -> (List<u8>?, SaveCache) {
-    let ParkStartsJob { context: shared, pos: pos, structures: structures, cache: given, section_saves: sections } = job
+    let ParkStartsJob { context: shared, pos: pos, structures: structures, cache: given, section_saves: sections, zstd_sections: zstd_sections } = job
     var cache = given
-    let bytes = encode_save(shared.value, started_data(shared.value.format, shared.value.table, pos.x, pos.z, shared.value.min_section, shared.value.sections, structures.value), mut cache, sections)
+    let bytes = encode_save(shared.value, started_data(shared.value.format, shared.value.table, pos.x, pos.z, shared.value.min_section, shared.value.sections, structures.value), mut cache, sections, none, zstd_sections)
     return (bytes, cache)
 }
 
@@ -6904,6 +6920,7 @@ struct PatchStartsJob {
     read: ChunkRead
     pieces: Shared<List<StartPatch>>
     section_saves: bool = false
+    zstd_sections: bool = false
 }
 
 // The save `read`, full or part-way, with `pieces` put in its starts, encoded as it's written;
@@ -6912,7 +6929,7 @@ struct PatchStartsJob {
 // snapshot, as a save's are, each in its slot by its `Y`: one with no `Y`, or below the lowest
 // slot, has none, so the save's left as it is.
 fn patch_starts_job(job: own PatchStartsJob) -> List<u8>? {
-    let PatchStartsJob { context: shared, pos: pos, read: read, pieces: pieces, section_saves: sections } = job
+    let PatchStartsJob { context: shared, pos: pos, read: read, pieces: pieces, section_saves: sections, zstd_sections: zstd_sections } = job
     let ChunkRead.Stored(stored) = read else return none
     let root = saved_root(pos, stored) else return none
     if not root.contains("structures") {
@@ -6924,7 +6941,7 @@ fn patch_starts_job(job: own PatchStartsJob) -> List<u8>? {
     }
     var out = root
     out.insert(String("structures"), patched)
-    return encoded_root(shared.value, out, sections)
+    return encoded_root(shared.value, out, sections, zstd_sections)
 }
 
 // The root of `stored`, a chunk's save, none where it can't be read or isn't a compound.
@@ -6941,7 +6958,7 @@ fn saved_root(pos: ChunkPos, stored: Stored) -> JavaHashMap<String, Tag>? {
 
 // `root`, a chunk's save, encoded as it's written, or where it saves by `sections`, as a snapshot
 // of them; none where a section of it has no slot.
-fn encoded_root(context: ChunkContext, root: own JavaHashMap<String, Tag>, sections: bool) -> List<u8>? {
+fn encoded_root(context: ChunkContext, root: own JavaHashMap<String, Tag>, sections: bool, zstd_sections: bool = false) -> List<u8>? {
     if not sections {
         var payload = List<u8>()
         Tag.Compound(root).write_unnamed(mut payload)
@@ -6981,7 +6998,16 @@ fn encoded_root(context: ChunkContext, root: own JavaHashMap<String, Tag>, secti
         state.metadata.insert(name.copy(), entry)
     }
     return match state.encode_snapshot() {
-        ok(b) => some(b),
+        ok(b) => {
+            if zstd_sections {
+                match validate_section_snapshot(b) {
+                    ok(1u64) => some(zstd.compress(b, 1, false)),
+                    _ => none,
+                }
+            } else {
+                some(b)
+            }
+        },
         err(_) => none,
     }
 }
@@ -7005,12 +7031,13 @@ struct ParkBiomesJob {
     structures: Shared<Tag>
     cache: SaveCache
     section_saves: bool = false
+    zstd_sections: bool = false
 }
 
 fn park_biomes_job(job: own ParkBiomesJob) -> (List<u8>?, SaveCache) {
-    let ParkBiomesJob { context: shared, pos: pos, biomes: biomes, structures: structures, cache: given, section_saves: sections } = job
+    let ParkBiomesJob { context: shared, pos: pos, biomes: biomes, structures: structures, cache: given, section_saves: sections, zstd_sections: zstd_sections } = job
     var cache = given
-    let bytes = encode_save(shared.value, biomes_data(shared.value.format, shared.value.table, pos.x, pos.z, shared.value.min_section, shared.value.sections, biomes.value, structures.value), mut cache, sections)
+    let bytes = encode_save(shared.value, biomes_data(shared.value.format, shared.value.table, pos.x, pos.z, shared.value.min_section, shared.value.sections, biomes.value, structures.value), mut cache, sections, none, zstd_sections)
     return (bytes, cache)
 }
 
@@ -7334,7 +7361,7 @@ fn saved_data(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own Chun
     return data
 }
 
-fn encode_save(context: ChunkContext, data: own ChunkData, cache: mut SaveCache, sections: bool, deflate_level: u32? = none) -> List<u8>? {
+fn encode_save(context: ChunkContext, data: own ChunkData, cache: mut SaveCache, sections: bool, deflate_level: u32? = none, zstd_sections: bool = false) -> List<u8>? {
     if not sections { return encoded_cached(context, data, mut cache, deflate_level) }
     var payload = cache.take_payload()
     var meta = cache.take_encoded()
@@ -7346,6 +7373,19 @@ fn encode_save(context: ChunkContext, data: own ChunkData, cache: mut SaveCache,
     if failed or payload.len() > MAX_SECTION_PAYLOAD {
         cache.put_payload(payload)
         return none
+    }
+    if zstd_sections {
+        let valid = match validate_section_snapshot(payload) {
+            ok(1u64) => true,
+            _ => false,
+        }
+        if not valid {
+            cache.put_payload(payload)
+            return none
+        }
+        let compressed = zstd.compress(payload, 1, false)
+        cache.put_payload(payload)
+        return some(compressed)
     }
     return some(payload)
 }
@@ -12624,6 +12664,7 @@ pub struct ChunkJobs {
     // The region files, until the IO thread takes them, and what wakes the poll.
     storage: RecordStore?
     section_saves: bool = false
+    zstd_section_saves: bool = false
     gate_notify: List<Sender<bool>> = List<Sender<bool>>()
     waker: Waker
     // What the generator's made from, until its thread takes it, and the queue to that thread:
@@ -12928,6 +12969,7 @@ impl ChunkJobs {
         return ChunkJobs {
             context: context,
             section_saves: store.takes_sections(),
+            zstd_section_saves: store.takes_zstd_sections(),
             storage: some(store),
             waker: waker,
             gen: shared_gen,
@@ -13219,9 +13261,9 @@ impl ChunkJobs {
     /// Has the chunks of `keys` made first while the server's thread waits for some of them, and those
     /// of `needed`, which its wait needs whole, read first; neither, once it's over.
     pub fn prioritize_chunk_wait(mut self, keys: own List<i64>, needed: own List<i64>) {
-        if self.started > 0 or self.to_gen != none {
-            self.to_asks.send(Ask.ChunkWait(needed))
-        }
+        // A flat world's first wait can come before its first reader.
+        // Queue both the priority and its reset with the reads they cover.
+        self.to_asks.send(Ask.ChunkWait(needed))
         let held = self.to_gen.take() else return
         var g = held
         g.send(GenIn.ChunkWait(keys))
@@ -13533,7 +13575,7 @@ impl ChunkJobs {
 
     // Starts another saver.
     fn add_saver(mut self, tables: own Shared<SaveTables>) {
-        _ = unsafe { Thread.spawn(ChunkWorker { context: self.context_shared(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker, saver: true, section_saves: self.section_saves, save_tables: some(tables) }) }
+        _ = unsafe { Thread.spawn(ChunkWorker { context: self.context_shared(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker, saver: true, section_saves: self.section_saves, zstd_section_saves: self.zstd_section_saves, save_tables: some(tables) }) }
         self.savers += 1
     }
 
@@ -13595,8 +13637,11 @@ impl ChunkJobs {
     }
 
     /// Has the IO thread hand what it's to write to `taker`, the rescue journal's saver, as the store
-    /// has only what the journal has (CAL-2890).
+    /// has only what the journal has (CAL-2890). Dynamic worlds routed through the shared saver
+    /// journal write decoded entries, so disable saver-side Zstd pre-compression to avoid a redundant
+    /// compress/decompress round trip.
     pub fn hand_to_saver<T: TakesChunks + Send>(mut self, taker: own T) {
+        self.zstd_section_saves = false
         self.to_asks.send(Ask.HandOver(some(ToSaver.of(taker))))
         self.saver_tie = some(SaverTie { to_asks: self.to_asks.copy() })
     }
@@ -16987,6 +17032,16 @@ pub fn check_waited_reads_go_first(region_dir: String, context: ChunkContext, wa
 /// For `cal_3270`: of the chunks a wait has made first, only those it needs whole are read first.
 pub fn check_wait_asks_for_needed(region_dir: String, context: own ChunkContext, waker: Waker) {
     var jobs = ChunkJobs.new(region_dir, context, none, waker, 1, false)
+    // A first flat wait, another inside it, then both restored before IO starts.
+    var flat = List<i64>()
+    for x in -2..3 {
+        for z in -2..3 { flat.push(chunk_key(x, z)) }
+    }
+    let waits: List<List<i64>> = [flat.copy(), [chunk_key(10, 10)], flat, []]
+    for need in waits { jobs.prioritize_chunk_wait(need.copy(), need.copy()) }
+    for need in waits {
+        assert(match jobs.asks.next() { some(Ask.ChunkWait(k)) => k == need, _ => false }, "a wait or its reset was lost before the first read")
+    }
     jobs.to_gen = some(jobs.gen_inbox.sender())
     jobs.prioritize_chunk_wait([1, 2, 3], [2])
     assert(match jobs.asks.next() { some(Ask.ChunkWait(k)) => k == [2], _ => false }, "the files' thread wasn't told the one that's needed")
@@ -17155,4 +17210,83 @@ fn order_made(gen: mut Receiver<GenIn>) -> String {
         }
     }
     return seen.join(", ")
+}
+
+struct DiscardChunks {}
+
+impl TakesChunks for DiscardChunks {
+    fn take_chunks(mut self, chunks: own List<HandedChunk>, now: bool) {}
+}
+
+/// For a test: verifies `encode_save`, `patch_starts_job` (`encoded_root`), `IoState.pending_stored`,
+/// and `ChunkJobs.hand_to_saver` with a Zstd-capable section store.
+pub fn check_zstd_section_jobs(context: ChunkContext, storage: own RecordStore, storage2: own RecordStore, waker: Waker) {
+    let pos = ChunkPos { x: 2, z: 3 }
+    var cache = SaveCache.new()
+    let d1 = started_data(context.format, context.table, pos.x, pos.z, context.min_section, context.sections, Tag.Compound(JavaHashMap<String, Tag>()))
+    let plain = encode_save(context, d1, mut cache, true, none, false) else panic("encode_save plain section snapshot failed")
+    let d2 = started_data(context.format, context.table, pos.x, pos.z, context.min_section, context.sections, Tag.Compound(JavaHashMap<String, Tag>()))
+    let compressed = encode_save(context, d2, mut cache, true, none, true) else panic("encode_save zstd section snapshot failed")
+    assert(zstd.is_zstd(compressed), "encode_save zstd output did not start with Zstd magic")
+    assert(validate_zstd_frame(compressed) == none, "encode_save zstd frame failed structural validation")
+    let dec = zstd.decompress(compressed.copy(), u64(MAX_SECTION_PAYLOAD))!
+    assert(dec == plain, "encode_save zstd output did not round-trip to plain section snapshot")
+
+    // `encoded_root` via `patch_starts_job` with `zstd_sections = true`.
+    var root_payload = List<u8>()
+    late_root(pos, "minecraft:full").write_unnamed(mut root_payload)
+    let read = ChunkRead.Stored(pending_read(encode(root_payload, Compression.Stored)))
+    let patched_plain = patch_starts_job(PatchStartsJob { context: Shared(context.copy()), pos: pos, read: read.copy(), pieces: Shared([late_corridor(1, pos)]), section_saves: true, zstd_sections: false }) else panic("patch_starts_job plain failed")
+    let patched_zstd = patch_starts_job(PatchStartsJob { context: Shared(context.copy()), pos: pos, read: read, pieces: Shared([late_corridor(1, pos)]), section_saves: true, zstd_sections: true }) else panic("patch_starts_job zstd failed")
+    assert(zstd.is_zstd(patched_zstd) and validate_zstd_frame(patched_zstd) == none, "patch_starts_job zstd frame invalid")
+    assert(zstd.decompress(patched_zstd, u64(MAX_SECTION_PAYLOAD))! == patched_plain, "patch_starts_job zstd round-trip mismatch")
+
+    // `IoState.pending_stored` must transparently decompress a pending Zstd snapshot, and
+    // `Ask.Bulk(true)` / `Ask.Bulk(false)` through `step_io` must carry the pregen flag to the store.
+    var io_asks = Receiver<Ask>()
+    var to_io = io_asks.sender()
+    let work_rx = Receiver<Work>()
+    let saves_rx = Receiver<Work>()
+    let done_rx = Receiver<Done>()
+    let gen_rx = Receiver<GenIn>()
+    var io = IoState { storage: storage, report: none, work: work_rx.sender(), saves: saves_rx.sender(), done: done_rx.sender(), gen: gen_rx.sender(), waker: waker, began: unsafe { Instant.now() } }
+    io.write(pos, some(compressed.copy()))
+    let pending = io.pending_stored(pos) else panic("pending_stored returned none for Zstd write")
+    let ChunkRead.Stored(stored) = pending else panic("pending_stored failed on Zstd write")
+    var lines = List<Entry>()
+    let Tag.Compound(root) = unpack_root(pos, stored, mut lines)! ?? panic("pending_stored root empty") else panic("pending_stored root not compound")
+    assert(root["xPos"] == Tag.Int(pos.x) and root["zPos"] == Tag.Int(pos.z), "pending_stored unpacked wrong chunk coords")
+    // First flush writes rev 1 (first save -> mode 2).
+    io.write_ready()
+
+    // Now toggle `Ask.Bulk(true)` through `step_io` and re-save a modified Zstd snapshot: must reach
+    // the store with `pregen = true` (mode 2).
+    to_io.send(Ask.Bulk(true))
+    while step_io(mut io, mut io_asks, false) {}
+    assert(io.bulk, "Ask.Bulk(true) did not set IoState.bulk")
+    var d3 = started_data(context.format, context.table, pos.x, pos.z, context.min_section, context.sections, Tag.Compound(JavaHashMap<String, Tag>()))
+    d3.inhabited_time = 42
+    let z3 = encode_save(context, d3, mut cache, true, none, true) else panic("encode_save z3 failed")
+    io.write(pos, some(z3))
+    io.write_ready()
+
+    // Now toggle `Ask.Bulk(false)` through `step_io` and re-save again: must reach the store with
+    // `pregen = false` (mode 0 delta).
+    to_io.send(Ask.Bulk(false))
+    while step_io(mut io, mut io_asks, false) {}
+    assert(not io.bulk, "Ask.Bulk(false) did not clear IoState.bulk")
+    var d4 = started_data(context.format, context.table, pos.x, pos.z, context.min_section, context.sections, Tag.Compound(JavaHashMap<String, Tag>()))
+    d4.inhabited_time = 99
+    let z4 = encode_save(context, d4, mut cache, true, none, true) else panic("encode_save z4 failed")
+    io.write(pos, some(z4))
+    io.write_ready()
+    _ = io.storage.close()
+
+    // `ChunkJobs.hand_to_saver` must disable Zstd pre-compression so dynamic worlds do not
+    // wastefully compress and decompress on the saver thread.
+    var jobs = ChunkJobs.with_store(storage2, context.copy(), none, waker, 1)
+    assert(jobs.zstd_section_saves, "ChunkJobs did not enable zstd_section_saves for zstd store")
+    jobs.hand_to_saver(DiscardChunks {})
+    assert(not jobs.zstd_section_saves, "ChunkJobs.hand_to_saver did not disable zstd_section_saves")
+    if let s = mut jobs.storage { _ = s.close() }
 }

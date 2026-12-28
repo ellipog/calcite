@@ -234,6 +234,16 @@ pub struct Slots {
     pub throw_amount: i32 = 0
 }
 
+// A plugin can provide a recipe in on_load or match one from a data pack.
+// A second player with the same grid may already have the matcher answer.
+fn plugin_craft(recipes: Recipes, id: String) -> bool {
+    if recipes.declared.contains(id) { return true }
+    if not recipes.asks { return false }
+    let at = recipes.find(id) else return false
+    let i = crafting_index(recipes, at) else return false
+    return recipes.crafting[i].asked != none
+}
+
 impl Slots {
     /// Recompute a copied grid when the recipe table changes. Commit it only
     /// when this returns the effects to send. Vanilla previews normally survive
@@ -249,7 +259,7 @@ impl Slots {
         var involved = false
         if before != none {
             if let old = prior {
-                involved = was.declared.contains(old.id) or now.value.declared.contains(old.id)
+                involved = plugin_craft(was, old.id) or plugin_craft(now.value, old.id)
             }
             // A command can recompute the inventory result without updating
             // the menu's remembered recipe. Check the old input in that case.
@@ -257,7 +267,7 @@ impl Slots {
                 var ignored = List<String>()
                 if let i = find_crafting(was, input, items, mut ignored) {
                     let key = was.all[was.crafting[i].at].id.to_string()
-                    involved = was.declared.contains(key) or now.value.declared.contains(key)
+                    involved = plugin_craft(was, key) or plugin_craft(now.value, key)
                 }
             }
         }
@@ -274,9 +284,15 @@ impl Slots {
             }
         }
         craft_with(mut self, hint, items, mut fx)
+        // The plugin has yet to answer. A previously empty result and no
+        // remembered recipe don't mean this grid still makes nothing.
+        if now.value.asks and fx.any(|e| match e {
+            Effect.Unknown(_) => true,
+            _ => false,
+        }) { return some(fx) }
         if before == get(self, 0) and prior == self.used { return none }
         if let refreshed = self.used {
-            involved = involved or now.value.declared.contains(refreshed.id) or was.declared.contains(refreshed.id)
+            involved = involved or plugin_craft(now.value, refreshed.id) or plugin_craft(was, refreshed.id)
         }
         if not involved { return none }
         return some(fx)
@@ -677,9 +693,54 @@ pub struct Menu {
     /// as it ends, `mark_picks` (CAL-748).
     carried_pick: (i32, Tag)? = none
     all_empty_clean: bool = false
+    synced_inv_rev: u64 = 0
+    synced_slot_revs: List<u64> = List<u64>()
 }
 
 impl Menu {
+    fn invalidate_inv_sync(mut self) {
+        self.all_empty_clean = false
+        self.synced_inv_rev = 0
+        self.synced_slot_revs.clear()
+    }
+
+    fn invalidate_slot_sync(mut self, n: usize) {
+        self.all_empty_clean = false
+        self.synced_inv_rev = 0
+        if n < self.synced_slot_revs.len() {
+            self.synced_slot_revs[n] = 0
+        }
+    }
+
+    pub fn inv_unchanged(self, rev: u64) -> bool {
+        if rev == 0 or self.synced_inv_rev != rev or self.suppressed or not self.synced {
+            return false
+        }
+        return match self.remote_carried {
+            some(Remote.Sent(s)) => same_stack(s, self.carried),
+            _ => false,
+        }
+    }
+
+    pub fn mark_inv_synced(mut self, rev: u64) {
+        if rev != 0 and not self.suppressed and self.synced {
+            self.synced_inv_rev = rev
+        }
+    }
+
+    pub fn slot_unchanged(self, n: usize, rev: u64) -> bool {
+        return rev != 0 and not self.suppressed and self.synced and n < self.synced_slot_revs.len() and self.synced_slot_revs[n] == rev
+    }
+
+    pub fn mark_slot_synced(mut self, n: usize, rev: u64) {
+        if rev == 0 or self.suppressed or not self.synced or n >= self.size {
+            return
+        }
+        while self.synced_slot_revs.len() < self.size {
+            self.synced_slot_revs.push(0u64)
+        }
+        self.synced_slot_revs[n] = rev
+    }
     /// A container's menu of `size` slots, the container's and the player's 36, with nothing
     /// carried and nothing sent (CAL-144).
     pub fn of(size: usize) -> Menu {
@@ -694,7 +755,7 @@ impl Menu {
     /// `sendAllDataToRemote`, as far as the client goes: it's sent every slot of `s` and what
     /// the cursor carries, which the server takes as the client's.
     pub fn sent_all(mut self, s: Slots) {
-        self.all_empty_clean = false
+        self.invalidate_inv_sync()
         self.remote = List<Remote>()
         for n in 0..self.size {
             self.remote.push(Remote.Sent(get(s, n)))
@@ -718,7 +779,7 @@ impl Menu {
 
     /// `setRemoteSlot`: the client has `stack` in slot `n`, as the server sent it or put it.
     pub fn set_remote(mut self, n: usize, stack: Tag?) {
-        self.all_empty_clean = false
+        self.invalidate_slot_sync(n)
         self.fill_remote()
         if n < self.size {
             self.remote[n] = Remote.Sent(stack.copy())
@@ -727,7 +788,11 @@ impl Menu {
 
     /// `setRemoteSlotUnsafe`: the client says slot `n` has the stack `h` hashes, where `n` is one.
     pub fn receive(mut self, n: i32, h: HashedStack) {
-        self.all_empty_clean = false
+        if n >= 0 {
+            self.invalidate_slot_sync(usize.wrap(n))
+        } else {
+            self.invalidate_inv_sync()
+        }
         self.fill_remote()
         if n >= 0 and usize.wrap(n) < self.size {
             self.remote[usize.wrap(n)] = Remote.Hashed(h.copy())
@@ -740,7 +805,7 @@ impl Menu {
     /// listeners last saw in each, `lastSlots`, so what changed while it was open isn't heard
     /// again (CAL-1354), and what the server knows of the client's, where it's been sent them.
     pub fn transfer_from(mut self, other: Menu, first: usize) {
-        self.all_empty_clean = false
+        self.invalidate_inv_sync()
         self.fill_remote()
         if other.size < first + 36 {
             return
@@ -768,11 +833,13 @@ impl Menu {
     /// `suppressRemoteUpdates`.
     pub fn suppress(mut self) {
         self.suppressed = true
+        self.synced_inv_rev = 0
     }
 
     /// `resumeRemoteUpdates`.
     pub fn resume(mut self) {
         self.suppressed = false
+        self.synced_inv_rev = 0
     }
 
     /// Whether remote updates are suppressed, `suppressRemoteUpdates` (CAL-1424).
@@ -813,7 +880,7 @@ impl Menu {
         if self.suppressed or not self.synced {
             return out
         }
-        self.all_empty_clean = false
+        self.invalidate_inv_sync()
         self.fill_remote()
         for n in 0..self.size {
             let current = get(s, n)
@@ -842,7 +909,7 @@ impl Menu {
     /// A new listener, as a new menu's, `lastSlots` nothing in each slot, as a player made again by
     /// a respawn gets with their new inventory menu (CAL-164).
     pub fn new_listener(mut self) {
-        self.all_empty_clean = false
+        self.invalidate_inv_sync()
         self.last = List<Tag?>()
     }
 
@@ -887,7 +954,7 @@ impl Menu {
         if n >= self.size or same_stack(self.last[n], current) {
             return false
         }
-        self.all_empty_clean = false
+        self.invalidate_slot_sync(n)
         self.last[n] = current.copy()
         return true
     }
@@ -966,12 +1033,12 @@ impl Menu {
         self.fill_remote()
         let state = knows(self.remote[n], current, items)
         if state == NO {
-            self.all_empty_clean = false
+            self.invalidate_slot_sync(n)
             self.remote[n] = Remote.Sent(current.copy())
             return true
         }
         if state == LEARNED {
-            self.all_empty_clean = false
+            self.invalidate_slot_sync(n)
             self.remote[n] = Remote.Sent(current.copy())
         }
         return false
@@ -3972,7 +4039,7 @@ fn equippable_by(stack: Tag, worn: str, entity: String, items: ItemCodecs) -> bo
     if not e.contains("allowed_entities") {
         return true
     }
-    return items.entity_allowed(e["allowed_entities"], entity)
+    return items.wearer_allowed(e["allowed_entities"], entity)
 }
 
 // `getEquipmentSlotForItem` for a player: its `equippable`'s slot, else the main hand.
