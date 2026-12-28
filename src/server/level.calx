@@ -50,7 +50,7 @@ module server.level
 
 import world.environment.{Reading as EnvReading, find as find_attribute}
 import registry.codecs.{environment_attributes}
-import world.hopper_reach.{HopperWorld, Shearable, Wearer}
+import world.hopper_reach.{CartSlots, HopperWorld, Shearable, Wearer}
 import json.tree.{Json, Member}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Accounter, HIDDEN, Tag, calcite_mark}
@@ -211,7 +211,7 @@ import worldgen.blending.{OldChunk}
 import worldgen.secret.{Keyed}
 import worldgen.predicates.{PredAccess, Readers}
 import worldgen.biome_manager.{corner}
-import worldgen.block_entities.{components_loaded, fresh_of, front_across, kept_next_spawn, loaded_reporting_with, spawn_data_reads, spawns_alone, test_instance_reads, wide_spawner_counts}
+import worldgen.block_entities.{components_loaded, fresh_of, front_across, kept_next_spawn, loaded_reporting_with, plugins_own, spawn_data_reads, spawns_alone, test_instance_reads, wide_spawner_counts}
 import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
 import registry.registries.{Registries}
 import world.variants.{MobFacts}
@@ -1961,6 +1961,26 @@ impl Columns {
             batch.apply(pos, mut out)
         }
         return out
+    }
+
+    // `current_tag` without its `Items`, where `leaves_items` takes its type.
+    fn current_tag_without_items(self, pos: BlockPos, saved: Tag) -> Tag {
+        if let batch = self.hopper_batch {
+            if batch.roles.contains(pos) {
+                return self.current_tag(pos, saved)
+            }
+        }
+        let Tag.Compound(m) = saved else return saved.copy()
+        if not m.contains("Items") or not leaves_items(kind_of(saved) ?? String()) {
+            return saved.copy()
+        }
+        var out = JavaHashMap<String, Tag>()
+        for (key, value) in m {
+            if key != "Items" {
+                out.insert(key.copy(), value.copy())
+            }
+        }
+        return Tag.Compound(out)
     }
 
     // Fold the live clock and transfer count back into the tag map before
@@ -4335,7 +4355,7 @@ pub struct Level {
     cart_output_on: ((i32, i32, i32), List<CartOutput>)? = none
     /// The loot comparators' reads on detector rails made of minecarts, by their IDs, for its
     /// server to give them, `take_carts_unpacked` (CAL-789).
-    pub carts_unpacked: List<(i32, List<Tag?>)> = List<(i32, List<Tag?>)>()
+    pub carts_unpacked: List<(i32, CartSlots)> = List<(i32, CartSlots)>()
     /// What hoppers reach of its entities as its block entities tick, its server's to give it and
     /// take back (CAL-277).
     pub hopper_world: HopperWorld? = none
@@ -6898,13 +6918,14 @@ impl Level {
     }
 
     /// Starts or stops keeping what changes, numbered from `from` where it starts.
-    pub fn watch_changes(mut self, on: bool, data: bool, items: bool, placed: bool, from: i64) {
+    pub fn watch_changes(mut self, on: bool, data: bool, items: bool, placed: bool, held: bool, from: i64) {
         self.settle_changes()
         // Hoppers moving items together say nothing of each one.
         if on and data and not self.changes.data { self.flush_hoppers() }
         self.changes.watch(on, from)
         self.changes.items = on and items
         self.changes.placed = on and placed
+        self.changes.held = on and held
         self.changes.data = on and data
         self.causing = self.changes.on or self.guards != none
     }
@@ -6914,7 +6935,7 @@ impl Level {
     pub fn begin_cause(mut self, cause: own ChangeCause) -> ChangeCause? {
         if not self.causing { return none }
         self.settle_changes()
-        if self.changes.items { self.lay_drops() }
+        if self.changes.follows_drops() { self.lay_drops() }
         let was = self.changes.cause.copy()
         self.changes.cause = cause
         return some(was)
@@ -6923,7 +6944,7 @@ impl Level {
     pub fn end_cause(mut self, was: own ChangeCause?) {
         if let cause = was {
             self.settle_changes()
-            if self.changes.items { self.lay_drops() }
+            if self.changes.follows_drops() { self.lay_drops() }
             self.changes.cause = cause
         }
     }
@@ -6937,9 +6958,9 @@ impl Level {
     }
 
     /// What was behind each of what waits in `dropped`, for `drop_cause`; empty where nobody
-    /// watches items.
+    /// watches what it is.
     pub fn take_drop_causes(mut self) -> List<(usize, ChangeCause)> {
-        if not self.changes.items { return [] }
+        if not self.changes.follows_drops() { return [] }
         self.lay_drops()
         let out = self.drop_causes.copy()
         self.drop_causes.clear()
@@ -6965,7 +6986,9 @@ impl Level {
         let taken = by == CAUSE_COMMAND or by == CAUSE_PLUGIN
         for n in notes {
             var note = n.copy()
-            let unlaid = note.cause.kind == CAUSE_OTHER or (taken and note.cause.kind == CAUSE_PORTAL)
+            // A block entity that made a comparator read a cart may have only a source position.
+            let unnamed = note.cause.kind == CAUSE_OTHER and (note.held == none or note.cause.from == none)
+            let unlaid = unnamed or (taken and note.cause.kind == CAUSE_PORTAL)
             if unlaid and (note.what == CHANGE_ITEM_GONE or note.what >= CHANGE_ENTITY_PUT) { note.cause = self.changes.cause.copy() }
             self.changes.record_item(note, self.game_time)
         }
@@ -16580,7 +16603,7 @@ impl Level {
 
     /// The loot comparators' reads on detector rails made of minecarts since this was last asked,
     /// by their IDs, for its server to fill them with (CAL-789).
-    pub fn take_carts_unpacked(mut self) -> List<(i32, List<Tag?>)> {
+    pub fn take_carts_unpacked(mut self) -> List<(i32, CartSlots)> {
         let out = self.carts_unpacked.copy()
         self.carts_unpacked.clear()
         return out
@@ -18999,7 +19022,7 @@ impl Level {
     fn cause_of_ticker(mut self, ticker: i32, at: BlockPos) {
         let kind = if ticker == HOPPER_TICKER { CAUSE_HOPPER } else if ticker == PISTON_TICKER { CAUSE_PISTON } else if ticker == CATALYST_TICKER { CAUSE_SPREAD } else { CAUSE_OTHER }
         self.settle_changes()
-        if self.changes.items { self.lay_drops() }
+        if self.changes.follows_drops() { self.lay_drops() }
         self.changes.cause = ChangeCause { kind: kind, from: some((at.x, at.y, at.z)), about: self.what_at(at.x, at.y, at.z) }
     }
 
@@ -22200,14 +22223,44 @@ impl Level {
     }
 
     // Live block entities of chunk `k` for a runtime placement `RegionChunk` (CAL-1461), so
-    // `update_edges` reads live `OutputSignal` and other block entity state.
+    // `update_edges` reads live `OutputSignal` and other block entity state. A container of vanilla's
+    // may come without its `Items`: nothing a placement does reads them, and what it writes back is added to
+    // the level's own data key by key, so one that isn't there takes nothing away. Only a loot table does.
     fn live_region_block_entities(self, k: i64) -> List<BlockEntity> {
         var out = List<BlockEntity>()
         var seen = OpenHashSet<BlockPos>()
-        for (pos, tag) in self.block_entities_of(k) {
-            seen.insert(pos)
-            if let be = live_block_entity(pos, tag) {
-                out.push(be)
+        let has_vib = self.live_vib_chunks.contains(k)
+        if let entries = self.columns.block_entities.find(k) {
+            for (pos, saved) in entries {
+                seen.insert(pos)
+                if not has_vib {
+                    if let Tag.Compound(m) = saved {
+                        if let be = bare_block_entity(pos, m) {
+                            out.push(be)
+                            continue
+                        }
+                    }
+                }
+                var cur = self.columns.current_tag_without_items(pos, saved)
+                self.with_hopper_wait(pos, mut cur)
+                if has_vib {
+                    self.with_heard(pos, mut cur)
+                }
+                if let be = live_block_entity(pos, cur) {
+                    out.push(be)
+                }
+            }
+        } else {
+            for saved in self.columns.rests.block_entities_without_items(k, leaves_items) {
+                let pos = place_of(saved) else continue
+                seen.insert(pos)
+                var cur = saved.copy()
+                if has_vib {
+                    self.with_heard(pos, mut cur)
+                }
+                if let be = live_block_entity(pos, cur) {
+                    out.push(be)
+                }
             }
         }
         if let pending = self.columns.pending.find(k) {
@@ -22242,19 +22295,9 @@ impl Level {
         if self.columns.block_entities.contains(k) {
             for (pos, t) in self.columns.block_entities[k] {
                 var cur = self.columns.current_tag(pos, t)
-                if not self.hopper_cool_until.is_empty() {
-                    if let wake = self.hopper_cool_until.get(pos.pack()) {
-                        if let Tag.Compound(fields) = mut cur {
-                            fields["TransferCooldown"] = Tag.Int(self.hopper_cool_remaining(pos.pack(), wake))
-                        }
-                    }
-                }
+                self.with_hopper_wait(pos, mut cur)
                 if has_vib {
-                    if let lv = self.live_vib.find(pos.pack()) {
-                        if lv.dirty_listener or lv.dirty_freq {
-                            self.apply_vibration_live(lv, mut cur)
-                        }
-                    }
+                    self.with_heard(pos, mut cur)
                 }
                 out.push((pos, cur))
             }
@@ -22264,16 +22307,34 @@ impl Level {
             if let pos = place_of(t) {
                 var cur = t.copy()
                 if has_vib {
-                    if let lv = self.live_vib.find(pos.pack()) {
-                        if lv.dirty_listener or lv.dirty_freq {
-                            self.apply_vibration_live(lv, mut cur)
-                        }
-                    }
+                    self.with_heard(pos, mut cur)
                 }
                 out.push((pos, cur))
             }
         }
         return out
+    }
+
+    // Puts the ticks left of the hopper at `pos` in `cur`, its data, where the level keeps when they
+    // end in place of counting them down.
+    fn with_hopper_wait(self, pos: BlockPos, cur: mut Tag) {
+        if self.hopper_cool_until.is_empty() {
+            return
+        }
+        if let wake = self.hopper_cool_until.get(pos.pack()) {
+            if let Tag.Compound(fields) = mut cur {
+                fields["TransferCooldown"] = Tag.Int(self.hopper_cool_remaining(pos.pack(), wake))
+            }
+        }
+    }
+
+    // Puts what the sculk block at `pos` has heard since it was saved in `cur`, its data.
+    fn with_heard(self, pos: BlockPos, cur: mut Tag) {
+        if let lv = self.live_vib.find(pos.pack()) {
+            if lv.dirty_listener or lv.dirty_freq {
+                self.apply_vibration_live(lv, mut cur)
+            }
+        }
     }
 
     // The block entity the chunk at `k` holds at `pos`, as it saves, if it has one: in its map
@@ -37202,7 +37263,7 @@ impl BlockLevel for Level {
             }
             self.cart_output_on = some((at, kept))
         }
-        if let hw = self.hopper_world.take() {
+        if let hw = self.take_hopper_world() {
             var kept = hw
             for i in 0..kept.boxes.len() {
                 if kept.boxes[i].id == id {
@@ -37211,11 +37272,13 @@ impl BlockLevel for Level {
                     kept.boxes[i].loot_table = none
                     kept.boxes[i].unpacked = true
                     kept.boxes[i].changed = true
+                    kept.stepped(i)
                 }
             }
             self.hopper_world = some(kept)
         }
-        self.carts_unpacked.push((id, slots))
+        let cause = if self.changes.held { some(self.changes.cause.copy()) } else { none }
+        self.carts_unpacked.push((id, CartSlots { items: slots, cause: cause }))
     }
 
     fn put_crafted(mut self, f: Facts, x: i32, y: i32, z: i32, side: i32, cx: i32, cy: i32, cz: i32, stack: Tag) -> (bool, Tag?) ! Thrown {
@@ -38748,7 +38811,10 @@ impl BlockLevel for Level {
     }
 
     fn take_hopper_world(mut self) -> HopperWorld? {
-        return self.hopper_world.take()
+        if not self.changes.held { return self.hopper_world.take() }
+        var w = self.hopper_world.take() else return none
+        w.cause = self.changes.cause.copy()
+        return some(w)
     }
 
     fn has_hopper_entities(self, x: i32, y: i32, z: i32) -> bool {
@@ -43158,22 +43224,48 @@ impl RandomSource for Level {
     }
 }
 
+// Whether a block entity of the type `kind` is given to a placement without its `Items`: one of
+// vanilla's. A plugin's own keeps all it was given.
+fn leaves_items(kind: String) -> bool {
+    return not plugins_own(kind)
+}
+
+// A block entity with nothing but its type, its place, no components and maybe a container's items,
+// as most chests are, as `live_block_entity` gives it, but with no tag made: a placement asks no more of it
+// than its type until it gives it data, which makes its tag. None for any other.
+fn bare_block_entity(pos: BlockPos, m: JavaHashMap<String, Tag>) -> BlockEntity? {
+    for (key, value) in m {
+        if key == "components" {
+            let Tag.Compound(components) = value else continue
+            if not components.is_empty() {
+                return none
+            }
+        } else if not (key == "id" or key == "x" or key == "y" or key == "z" or key == "Items" or key == "keepPacked") {
+            return none
+        }
+    }
+    let Tag.Str(kind) = m.find("id") else return none
+    if kind.is_empty() or kind == "DUMMY" or (m.contains("Items") and not leaves_items(kind)) {
+        return none
+    }
+    return some(BlockEntity { x: pos.x, y: pos.y, z: pos.z, tag: Tag.End, real: true, kind: kind.copy() })
+}
+
 fn live_block_entity(pos: BlockPos, tag: Tag) -> BlockEntity? {
     let Tag.Compound(m) = tag else return none
+    if let be = bare_block_entity(pos, m) {
+        return some(be)
+    }
     var kind = String()
-    if m.contains("id") {
-        if let Tag.Str(s) = m["id"] {
-            kind = s.copy()
-        }
+    if let Tag.Str(s) = m.find("id") {
+        kind = s.copy()
     }
     if kind.is_empty() or kind == "DUMMY" {
         return none
     }
     var components = JavaHashMap<String, Tag>()
-    if m.contains("components") {
-        if let Tag.Compound(c) = m["components"] {
-            components = c.copy()
-        }
+    if let Tag.Compound(c) = m.find("components") {
+        components = c.copy()
     }
     var fields = m.copy()
     for key in ["id", "x", "y", "z", "components", "keepPacked"] {
@@ -46590,6 +46682,104 @@ fn kinds_are_as_the_block_entities_read_whole() {
             assert(lent == want and lent == kinds_in(columns.block_entities_of(k)), "{count} in chunk {k}, as a worker reads it")
         }
     }
+}
+
+// What a placement is given of a block entity is what reading it whole gives but a container's items,
+// from a chunk's own map and from its rest: each kind of one alone, then all in their order.
+@test
+fn a_placement_is_given_block_entities_but_for_their_items() {
+    let items = "Items:[\{Slot:0b,id:\"minecraft:stone\",count:5\}]"
+    let cases: List<String> = [
+        "\{id:\"minecraft:chest\",{items}\}",
+        "\{id:\"minecraft:chest\",{items},components:\{\},keepPacked:0b\}",
+        "\{id:\"minecraft:chest\",{items},components:\{\"minecraft:custom_data\":\{a:1\}\}\}",
+        "\{id:\"minecraft:chest\",{items},CustomName:\"Box\"\}",
+        "\{id:\"minecraft:chest\",{items},\"näme\":1\}",
+        "\{id:\"minecraft:hopper\",{items},TransferCooldown:4\}",
+        "\{id:\"minecraft:chest\"\}",
+        "\{id:\"minecraft:comparator\",OutputSignal:7\}",
+        "\{id:\"minecraft:jukebox\",RecordItem:\{id:\"minecraft:music_disc_cat\",count:1\},ticks_since_song_started:3L\}",
+        "\{id:\"minecraft:test_block\",powered:1b\}",
+        "\{id:\"minecraft:beehive\",bees:[\{ticks_in_hive:1\}]\}",
+        "\{id:\"plugin:crate\",{items}\}",
+        "\{id:\"DUMMY\"\}",
+        "\{{items}\}",
+    ]
+    var saved = List<Tag>()
+    for i in 0..cases.len() {
+        let read = parse_compound(cases[i])!
+        let Tag.Compound(given) = read else panic("case {i} isn't a compound")
+        var tags = given.copy()
+        tags.insert(String("x"), Tag.Int(i32.wrap(i) % 16))
+        tags.insert(String("y"), Tag.Int(60))
+        tags.insert(String("z"), Tag.Int(i32.wrap(i) / 16))
+        saved.push(Tag.Compound(tags))
+    }
+    var sets = List<List<Tag>>()
+    for t in saved { sets.push([t.copy()]) }
+    sets.push(saved.copy())
+    for n in 0..sets.len() {
+        var level = Level.new(0, 0)
+        level.columns.rests.put(0, PackedRest.of(ChunkRest.empty(24)).with_block_entities(sets[n]))
+        for held in [false, true] {
+            if held { assert(level.columns.ensure_block_entities(0), "set {n} isn't read") }
+            given_but_for_items(level, "set {n}")
+        }
+    }
+    // A hopper counting down in the level alone, then moving items with others.
+    var level = Level.new(0, 0)
+    level.columns.rests.put(0, PackedRest.of(ChunkRest.empty(24)).with_block_entities([saved[5].copy()]))
+    assert(level.columns.ensure_block_entities(0), "the hopper isn't read")
+    let pos = BlockPos { x: 5, y: 60, z: 0 }
+    level.hopper_cool_until.insert(pos.pack(), 7)
+    given_but_for_items(level, String("a hopper that waits"))
+    level.hopper_cool_until.clear()
+    var batch = HopperBatch { cooldown: 3, moved: 2 }
+    batch.roles.insert(pos, -1)
+    level.columns.hopper_batch = some(batch)
+    given_but_for_items(level, String("a hopper in a batch"))
+    // A sensor that's heard something since it was saved, from its chunk's rest and from the map.
+    let sensor = parse_compound(String("\{id:\"minecraft:sculk_sensor\",x:5,y:60,z:0,last_vibration_frequency:1\}"))!
+    var heard = Level.new(0, 0)
+    heard.columns.rests.put(0, PackedRest.of(ChunkRest.empty(24)).with_block_entities([sensor]))
+    heard.live_vib.insert(pos.pack(), VibrationLive { pos: pos, chunk_k: 0, kind: 0, last_freq: 9, dirty_freq: true })
+    heard.live_vib_chunks.insert(0, [pos.pack()])
+    for held in [false, true] {
+        if held { assert(heard.columns.ensure_block_entities(0), "the sensor isn't read") }
+        given_but_for_items(heard, String("a sensor that's heard something"))
+        let got = heard.live_region_block_entities(0)
+        assert(tag_number(got[0].fields, "last_vibration_frequency") == 9, "the sensor's last heard isn't given")
+    }
+}
+
+// `live_region_block_entities` of the chunk at 0, 0 of `level` against its block entities read whole,
+// each taken apart here: its type, its components, the rest of its data but its items, and its tag,
+// which what reads signals reads as it is, or none where there's nothing in it to read.
+fn given_but_for_items(level: Level, what: String) {
+    let got = level.live_region_block_entities(0)
+    var n: usize = 0
+    for (pos, tag) in level.block_entities_of(0) {
+        let Tag.Compound(source) = tag else continue
+        let Tag.Str(kind) = source.find("id") else continue
+        if kind == "DUMMY" { continue }
+        assert(n < got.len(), "{what}: {got.len()}, and no {kind}")
+        let given = got[n].copy()
+        n += 1
+        assert(given.x == pos.x and given.y == pos.y and given.z == pos.z and given.real, "{what}: a {kind} isn't where it was")
+        assert(given.kind == kind, "{what}: {given.kind}, not {kind}")
+        var left = source.copy()
+        // One moving items comes whole, and so does a plugin's.
+        if kind != "plugin:crate" and level.columns.hopper_batch == none { _ = left.remove("Items") }
+        var components = JavaHashMap<String, Tag>()
+        if let Tag.Compound(c) = left.find("components") { components = c.copy() }
+        var fields = left.copy()
+        for key in ["id", "x", "y", "z", "components", "keepPacked"] { _ = fields.remove(key) }
+        assert(given.fields == fields, "{what}: the data of a {kind} differs")
+        assert(given.components == components, "{what}: the components of a {kind} differ")
+        let bare = fields.is_empty() and components.is_empty()
+        assert(given.tag == (if bare { Tag.End } else { Tag.Compound(left) }), "{what}: the tag of a {kind} differs")
+    }
+    assert(n == got.len(), "{what}: {got.len()}, not {n}")
 }
 
 // Whether the tick of a block for `cause` changes the block itself, so it's asked of before it runs.

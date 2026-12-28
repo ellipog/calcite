@@ -1,0 +1,93 @@
+/// Times a macro function: 200 calls of one of 20 lines in a command, with four sets of arguments in
+/// turn, against the same calls of a plain one. Run from the repository's root on the data read from
+/// the server jar at oracle/jars/.
+///
+/// calx --release src/rig/macro_bench.calx
+module rig.macro_bench
+
+import pack.repository.{Setup as PackSetup}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.time.{Instant}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+import world.modes.{Difficulty, GameType}
+
+const MCMETA: str = #"{"pack":{"description":"bench","min_format":129,"max_format":129}}"#
+
+fn median(values: List<i64>) -> i64 {
+    var sorted = values.copy()
+    sorted.sort()
+    return sorted[sorted.len() / 2]
+}
+
+fn begin(base: Vanilla, dir: String) -> Rig {
+    let packs = join(dir.copy(), "packs")
+    let functions = join(packs.copy(), "bench/data/bench/function")
+    make_dir_all(functions.copy())!
+    write_text(join(packs.copy(), "bench/pack.mcmeta"), MCMETA)!
+    var plain = String()
+    var filled = String()
+    for i in 0..20 {
+        plain.push_str("execute if score #a bench matches {i} run scoreboard players set #b bench 1\n")
+        filled.push_str("$execute if score #a bench matches {i} run scoreboard players set #$(name) bench $(value)\n")
+    }
+    write_text(join(functions.copy(), "plain.mcfunction"), plain)!
+    write_text(join(functions.copy(), "filled.mcfunction"), filled)!
+    var many_plain = String()
+    var many_filled = String()
+    for i in 0..200 {
+        many_plain.push_str("function bench:plain\n")
+        many_filled.push_str("function bench:filled \{name:\"n{i % 4}\",value:1\}\n")
+    }
+    write_text(join(functions.copy(), "many_plain.mcfunction"), many_plain)!
+    write_text(join(functions, "many_filled.mcfunction"), many_filled)!
+    var v = base.copy()
+    v.world.packs_setup = some(PackSetup { datapacks: packs, make: false, safe: false, init: true, features: VANILLA_FEATURES, config: DataPacks { enabled: [String("vanilla")], disabled: [] } })
+    v.world.allow = some(AllowList.nothing())
+    let (made, _) = one_player(v, RsaKey.generate(1024), String("command-bench"), String("P0"), true)
+    var rig = made
+    var data = LevelData.new_world(String("bench"), GameType.Creative, Difficulty.Normal, false, DataPacks { enabled: [String("vanilla")], disabled: [] }, VANILLA_FEATURES)
+    data.time = i64(rig.game_time())
+    rig.server.set_level(some(data), String("bench"), String("calcite"))
+    rig.server.find_packs_at_start()
+    for c in ["reload", "datapack enable \"file/bench\"", "gamerule spawn_mobs false", "gamerule max_command_sequence_length 10000000", "scoreboard objectives add bench dummy", "scoreboard players set #a bench 100", "forceload add -64 -64 63 63"] {
+        rig.console(String(c))
+    }
+    for _ in 0..40 { rig.tick() }
+    _ = rig.server.take_logs()
+    _ = answer(mut rig, "datapack enable \"file/bench\"")
+    for e in rig.server.take_logs() { eprintln("LOG {e.message}") }
+    return rig
+}
+
+// How long the server takes over `command`, in microseconds.
+fn took(rig: mut Rig, command: String) -> i64 {
+    let began = unsafe { Instant.now() }
+    rig.server.rcon(command)
+    let us = i64.wrap(unsafe { Instant.now() }.nanos_since(began)) / 1000
+    _ = rig.server.rcon_reply()
+    rig.settle()
+    return us
+}
+
+fn over(dir: String, given: own Rig) {
+    var rig = given
+    stopped(mut rig)
+    match remove_dir_all(dir) { ok => {}, err(_) => {} }
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let dir = temp_dir()!
+    var rig = begin(v, dir.copy())
+    for name in ["many_plain", "many_filled"] {
+        var times = List<i64>()
+        for _ in 0..15 { times.push(took(mut rig, "function bench:{name}")) }
+        println("bench {name} calls=200 lines=20 p50_us={median(times)}")
+    }
+    println("check {answer(mut rig, "function bench:many_filled")}")
+    over(dir, rig)
+}
