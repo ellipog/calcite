@@ -8141,6 +8141,8 @@ struct GenState {
     auxiliary_out: usize = 0
     registry_fence: GenRegistryFence? = none
     live_terrain: bool = false
+    // Whether the server's thread makes the terrain, `one_by_one`.
+    one_by_one: bool = false
     worker_cache: bool = false
     // What its workers leave the tick thread room by, as `GenWorker.room`.
     room: CpuRoom? = none
@@ -8822,7 +8824,10 @@ impl Task for GenThread {
         var s = GenState { sched: none, to_tasks: none, to_io: to_io, workers: count.max(1), cpus: cpus, init_tx: some(init_tx), began: unsafe { Instant.now() }, stage_file: stage_file, stage_nanos: [0, 0, 0, 0, 0, 0], record_looks: record_looks, tell_decorated: tell_decorated, context: some(context) }
         s.room = room
         s.live_terrain = setup.value.terrain_hook != none
-        if let hook = setup.value.terrain_hook { s.worker_cache = hook.value.worker_cache() }
+        if let hook = setup.value.terrain_hook {
+            s.worker_cache = hook.value.worker_cache()
+            s.one_by_one = hook.value.one_by_one()
+        }
         // One setup, shared with what's made from it, not a copy each (CAL-1798).
         var saved_setup = setup
         let saved_templates: Sender<TemplateAsk>? = if let st = shared_templates { some(st.share()) } else { none }
@@ -10241,8 +10246,8 @@ impl GenOut {
             // workers.
             let urgent_gen = s.spawn_wanted or s.spawn != none or s.join_urgent or not s.locates.is_empty() or not s.protos.is_empty() or not s.protos_now.is_empty()
             let gen_cap = if bulk and not s.live_terrain { bulk_gen_cap(s.cpus, s.workers, s.save_pressured) } else { s.workers }
-            let batch = if (s.save_pressured and not bulk) or not s.urgent_wants.is_empty() { 1usize } else if not bulk and sched.proto_count() >= 384usize { 1usize } else if sched.ready() > gen_cap * 2 { if bulk and s.workers > 1 { 8usize } else { TERRAIN_BATCH } } else { 1usize }
-            let task_cap = if bulk { gen_cap * 2 } else if s.save_pressured and s.join_urgent { 1usize.max(s.workers / 2) } else { s.workers * 2 }
+            let batch = if s.one_by_one or (s.save_pressured and not bulk) or not s.urgent_wants.is_empty() { 1usize } else if not bulk and sched.proto_count() >= 384usize { 1usize } else if sched.ready() > gen_cap * 2 { if bulk and s.workers > 1 { 8usize } else { TERRAIN_BATCH } } else { 1usize }
+            let task_cap = if s.one_by_one { s.workers } else if bulk { gen_cap * 2 } else if s.save_pressured and s.join_urgent { 1usize.max(s.workers / 2) } else { s.workers * 2 }
             let save_throttled = s.save_pressured and not bulk and not urgent_gen
             while s.tasks_out < task_cap and not s.renew_due and not s.stopping and not s.closing and not s.paused and not resting and (not save_throttled or not s.urgent_wants.is_empty()) and s.withdrawals.is_empty() {
                 let next_job = sched.next(urgent_only: save_throttled) else break
@@ -12374,6 +12379,7 @@ struct TerrainRecorder {
 
 impl TerrainProvider for TerrainRecorder {
     fn leaves_out(self) -> u32 { return self.inner.value.leaves_out() }
+    fn one_by_one(self) -> bool { return self.inner.value.one_by_one() }
     fn hold(self, still: bool) { self.inner.value.hold(still) }
     fn worker_cache(self) -> bool { return self.inner.value.worker_cache() }
     fn claims_starts(self) -> bool { return self.inner.value.claims_starts() }
