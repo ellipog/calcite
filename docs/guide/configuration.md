@@ -301,6 +301,8 @@ A plugin made from a Java plugin for Paper has `follows = "paper"` in its `plugi
 | The damage of a thrown trident with a `damage` of its own saved | 8, before enchantments | What's saved, before enchantments |
 | Who gets the rights when `/op` names somebody who hasn't joined yet, on a server that checks no accounts | Whoever has that name in small letters | Whoever has the name as it's typed |
 | Where others hear a block being placed | At the new block | At the block that was clicked |
+| The UUID of a new world that such a plugin makes | Always the same for a world of that name | A random one, kept in the world's folder |
+| A copy of an open world's folder that still has that world's UUID | A plugin can open it | It isn't opened, and the console says why |
 
 Everything else stays as in the game, and so does all of it on a server without such a plugin. To keep these as in the game too, set `follow-paper=false` in `calcite.properties`. The default is `true`. A converted plugin that counts on one of them may then work differently than on Paper.
 

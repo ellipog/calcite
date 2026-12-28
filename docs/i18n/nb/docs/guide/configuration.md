@@ -301,6 +301,8 @@ En plugin laget av en Java-plugin for Paper har `follows = "paper"` i sin `plugi
 | Skaden fra en kastet trefork som har lagret en egen `damage` | 8, før fortryllelser | Det som er lagret, før fortryllelser |
 | Hvem som får rettighetene når `/op` nevner noen som ikke har vært inne ennå, på en server som ikke sjekker kontoer | Den som har navnet med små bokstaver | Den som har navnet slik det er skrevet |
 | Hvor andre hører at en blokk plasseres | Ved den nye blokken | Ved blokken som ble klikket på |
+| UUID-en til en ny verden som en slik plugin lager | Alltid den samme for en verden med det navnet | En tilfeldig, som lagres i verdenens mappe |
+| En kopi av mappen til en åpen verden som fortsatt har den verdenens UUID | En plugin kan åpne den | Den åpnes ikke, og konsollen sier hvorfor |
 
 Alt annet er som i spillet, og på en server uten en slik plugin er dette det også. Sett `follow-paper=false` i `calcite.properties` for å beholde også dette som i spillet. Standard er `true`. En konvertert plugin som regner med noe av dette, kan da oppføre seg annerledes enn på Paper.
 

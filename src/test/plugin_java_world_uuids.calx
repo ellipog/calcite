@@ -1,11 +1,13 @@
 /// A world that comes from Paper, with a converted plugin and one of Calcite's own beside it (CAL-2839). The converted
 /// one knows each world by the UUID Paper gave it, whichever way it asks, and finds the home it saved there by that UUID.
 /// The other gets what it got before. It's the same after a restart, and a file that can't be read is told of once.
+/// A world the converted one makes anew keeps its UUID where Paper does, and a copy isn't opened beside the world it's of.
 module test.plugin_java_world_uuids
 
 import java.uuid.{Uuid}
 import nbt.tag.{Tag}
-import std.fs.{make_dir_all, remove_dir_all, temp_dir, write, write_text}
+import plugin.paper_worlds.{metadata_file, uuid_in}
+import std.fs.{copy_dir_all, is_file, make_dir_all, remove_dir_all, remove_file, temp_dir, write, write_text}
 import std.path.{join}
 import std.zlib.{Format, compress}
 import test.support.java_lines.{plugin_jar}
@@ -39,6 +41,21 @@ command ids
     log "entity", w.getName(), stand.getWorld().getUID(), stand.getLocation().getWorld().getUID(), stand.getChunk().getWorld().getUID()
     stand.remove()
   end
+command fresh
+  World w = new WorldCreator("fresh").createWorld()
+  log "fresh", w.getUID()
+command shut
+  log "shut", getServer().unloadWorld("fresh", true)
+command copy
+  World w = new WorldCreator("copy").createWorld()
+  log "copy", Objects.isNull(w), Objects.isNull(Bukkit.getWorld("copy"))
+command copied
+  log "copied", Bukkit.getWorld("copy").getUID(), Bukkit.getWorld(Bukkit.getWorld("copy").getUID()).getName()
+command alone
+  log "alone", getServer().unloadWorld("copy", false), getServer().unloadWorld("spare", true)
+command drop
+  File f = new File(getServer().getWorldContainer(), "world/dimensions/minecraft/copy/data/paper/metadata.dat")
+  log "drop", f.exists(), f.delete(), f.exists()
 command home
   YamlConfiguration c = YamlConfiguration.loadConfiguration(new File(getDataFolder(), "homes.yml"))
   Player p = sender as Player
@@ -71,8 +88,8 @@ pub fn ids(ctx: ServerCtx, _src: Source) -> Text ! Text {
 
 // Paper's file for the world in `folder`, with `id`.
 fn put_metadata(dir: String, name: str, id: str) {
-    let folder = join(dir, "world/dimensions/minecraft/{name}/data/paper")
-    make_dir_all(folder.copy())!
+    let at = join(dir, "world/dimensions/minecraft/{name}/data/paper")
+    make_dir_all(at.copy())!
     var data = JavaHashMap<String, Tag>()
     data.insert("uuid", Tag.IntArray(Uuid.parse(id)!.ints()))
     var root = JavaHashMap<String, Tag>()
@@ -80,12 +97,21 @@ fn put_metadata(dir: String, name: str, id: str) {
     root.insert("data", Tag.Compound(data))
     var raw = List<u8>()
     Tag.Compound(root).write_unnamed(mut raw)
-    write(join(folder, "metadata.dat"), compress(raw, Format.Gzip, 6))!
+    write(join(at, "metadata.dat"), compress(raw, Format.Gzip, 6))!
 }
 
 fn said(s: mut Server, at: usize, line: str) -> List<String> {
     s.log.clear()
     _ = s.run(at, line)
+    s.rig.tick_n(3)
+    s.listen()
+    return s.log.copy()
+}
+
+// The same from the console: a player who stands in the air for so long is kicked.
+fn typed(s: mut Server, line: str) -> List<String> {
+    s.log.clear()
+    s.rig.console(line)
     s.rig.tick_n(3)
     s.listen()
     return s.log.copy()
@@ -134,6 +160,68 @@ fn once(dir: String) -> List<(String, String)> {
     return beside
 }
 
+fn folder(dir: String, name: str) -> String { return join(dir, "world/dimensions/minecraft/{name}") }
+
+// The UUID in Paper's file for a world, as text, empty where there's no file.
+fn written(dir: String, name: str) -> String {
+    return if let id = uuid_in(metadata_file(folder(dir, name)))! { id.to_string() } else { String() }
+}
+
+// The UUID of the world `fresh`, which the plugin makes.
+fn fresh(s: mut Server) -> String {
+    let all = typed(mut s, "fresh")
+    let line = all.find(|l| l.starts_with("[homes] fresh ")) ?? panic("no world: {all}")
+    s.want(all.contains("[homes] init {line.trim_prefix("[homes] ")}"), "it has it in `WorldInitEvent`: {all}")
+    return line.trim_prefix("[homes] fresh ").copy()
+}
+
+// What a converted plugin makes and copies.
+fn copies(dir: String) {
+    var s = Server.start(dir, plugins: 2, worlds: true, saves: true)
+    if let d = mut s.rig.server.driver.value { d.host.limit_waits(120000000000) }
+    s.rig.tick_n(2)
+    let first = fresh(mut s)
+    s.want(written(dir, "fresh") == first, "it's written at once: {written(dir, "fresh")}, not {first}")
+    // Made anew it's another, and opened again it's the same.
+    let shut_said = typed(mut s, "shut")
+    s.want(shut_said == ["[homes] shut true"], "it closes")
+    let same = fresh(mut s)
+    s.want(same == first, "opened again it's {same}, not {first}")
+    _ = typed(mut s, "shut")
+    remove_dir_all(folder(dir, "fresh"))!
+    let second = fresh(mut s)
+    s.want(second != first and written(dir, "fresh") == second, "made anew: {second}, after {first}")
+    // One that's there without the file has what it had before there was one, and gets none.
+    _ = typed(mut s, "shut")
+    remove_file(metadata_file(folder(dir, "fresh")))!
+    let third = fresh(mut s)
+    s.want(third != second and third != first and not is_file(metadata_file(folder(dir, "fresh"))), "without the file: {third}, after {second}")
+
+    // A copy by hand, with the file.
+    copy_dir_all(folder(dir, "spare"), folder(dir, "copy"))!
+    _ = s.rig.server.take_logs()
+    let copy_said = typed(mut s, "copy")
+    s.want(copy_said == ["[homes] copy true true"], "a copy of an open world isn't opened")
+    let lines = s.rig.server.take_logs().map(|e| e.message.copy()).filter(|m| m.contains("minecraft:copy"))
+    s.want(lines.len() == 1 and lines[0].contains("a copy of minecraft:spare"), "the log says why: {lines}")
+    let drop_said = typed(mut s, "drop")
+    s.want(drop_said == ["[homes] drop true true false"], "the plugin deletes the file alone")
+    s.want(not is_file(metadata_file(folder(dir, "copy"))) and is_file(metadata_file(folder(dir, "spare"))), "it's gone from the disk, and only there")
+    let then_said = typed(mut s, "copy")
+    s.want(then_said.contains("[homes] copy false false"), "then it's opened: {then_said}")
+    let copied = typed(mut s, "copied")
+    s.want(copied.len() == 1 and copied[0].ends_with(" copy") and not copied[0].contains(SPARE), "with a UUID of its own: {copied}")
+    // Alone it opens with the file, as the world it's a copy of.
+    let alone_said = typed(mut s, "alone")
+    s.want(alone_said == ["[homes] alone true true"], "both close")
+    put_metadata(dir, "copy", SPARE)
+    _ = typed(mut s, "copy")
+    let alone = typed(mut s, "copied")
+    s.want(alone == ["[homes] copied {SPARE} copy"], "a copy alone: {alone}")
+    s.stop()
+    s.all_well()
+}
+
 pub fn main() {
     let calx = test_calx() ?? String()
     if calx.is_empty() or not has_wasm_ld() {
@@ -165,6 +253,7 @@ pub fn main() {
     let first = once(dir)
     let second = once(dir)
     assert(first == second, "after a restart, Calcite's own plugin gets the same: {first} and {second}")
+    copies(dir)
     remove_dir_all(dir)!
     println("ok")
 }

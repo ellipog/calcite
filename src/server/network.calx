@@ -102,7 +102,7 @@ import plugin.abi_v1.{EVENT_ADVANCEMENT_CRITERION, EVENT_ADVANCEMENT_DONE, EVENT
 import plugin.loader.{AheadAsk, EventHold, EventOutcome}
 import plugin.escape.{escaped as escape_log_text}
 import plugin.packs.{Pack as PublishedPack}
-import plugin.paper_worlds.{metadata_file}
+import plugin.paper_worlds.{drop_uuid, keep_uuid, metadata_file, uuid_in}
 import plugin.resource_assets.{Assets, Pack as PluginPackZip, merge as merge_plugin_assets}
 import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_DATAPACK_RELOAD, EVENT_RESTART_HANDOFF}
@@ -367,7 +367,7 @@ import std.path.{parent_dir}
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{FirstLevel, file_date, join as join_path, read_compressed, write_compressed}
 import storage.world_gen.{WorldGenSettings, stem_type, world_gen_id}
-import server.i18n.{log_older_world_brought, log_older_world_brings, log_older_world_fallback, log_older_world_kind, log_older_world_no_level, log_older_world_rules, log_older_world_unused, log_world_folder_slow, rule_everywhere}
+import server.i18n.{log_world_is_copy, log_older_world_brought, log_older_world_brings, log_older_world_fallback, log_older_world_kind, log_older_world_no_level, log_older_world_rules, log_older_world_unused, log_world_folder_slow, rule_everywhere}
 import server.watchdog.{Watch as WatchdogNote}
 import storage.older_worlds.{clear_older, OlderKind, bring_in, is_noted, look_beside, note_older, older_beside, rules_kept, stage_older}
 import storage.world_templates.{FolderProblem, clone_world as clone_world_folder, look_to_clone, look_to_remove, move_world_out, remove_world as remove_world_folder, replace_settings, stage_new, write_settings}
@@ -42842,6 +42842,19 @@ impl Network {
                 }
             }
         }
+        let temporary = Network.asks_temporary(settings)
+        // As on Paper, for a plugin made for it: a copy isn't opened beside the world it's a copy of, and a
+        // new world gets a UUID of its own, kept where Paper keeps it.
+        let as_paper = b.follows_paper and self.follows_paper() and not temporary
+        if as_paper {
+            if let other = self.open_with_uuid_of(name) {
+                let file = "data/paper/metadata.dat"
+                self.logs.push(Entry.warn(log_world_is_copy(self.locale, name.to_string(), other.copy(), file)))
+                why.push_str("it has the same UUID as {other}, which is open")
+                fail STATUS_CONFLICT
+            }
+        }
+        let gets_uuid = as_paper and not self.has_folder(name)
         let plan = plan_of(wanted, by)
         if plan != none and self.terrain_desk == none { self.terrain_desk = some(TerrainDesk.new()) }
         let comes_back = self.own_closed_at(name) != none
@@ -42858,7 +42871,6 @@ impl Network {
         }
         // Nobody comes to a world that's deleted when it closes, and a chunk that waits for the plugin itself
         // can't come while the call waits.
-        let temporary = Network.asks_temporary(settings)
         let finds_spawn = not temporary and self.kept_settings(name) == none and not (comes_back and self.has_folder(name)) and if let p = plan { p.made == 0 } else { true }
         let asked = if let given = plan { some((given.made, given.without)) } else { none }
         // One that was there before keeps the rules it has.
@@ -42870,6 +42882,11 @@ impl Network {
                 why.push_str(problem)
                 fail STATUS_IO_ERROR
             },
+        }
+        if gets_uuid {
+            if let root = self.dynamic_root.copy() {
+                if let err(problem) = keep_uuid(join_path(root, "dimensions/{name.namespace}/{name.path}"), Uuid.random()) { self.logs.push(Entry.error("Could not keep the UUID of world {name.to_string()}: {problem}")) }
+            }
         }
         let rules = self.rule_window
         self.close_rules()
@@ -42984,6 +43001,23 @@ impl Network {
             }
         }
         if not differing.is_empty() { self.logs.push(Entry.warn(log_older_world_rules(self.locale, name.to_string(), differing.join(", "), join_path(place, "data/minecraft/game_rules.dat")))) }
+    }
+
+    // The open world with the UUID that Paper left in the folder of `name`, none where it left none there.
+    fn open_with_uuid_of(mut self, name: Identifier) -> String? {
+        let root = self.dynamic_root.copy() else return none
+        let ok(found) = uuid_in(metadata_file(join_path(root, Network.named_folder(name)))) else return none
+        let id = found else return none
+        for d in 0..self.world.dims.len() {
+            if self.world.dims[d].inactive { continue }
+            let handle = self.plugin_world_handle(d)
+            if let driver = mut self.driver.value { if driver.host.paper_world_uuid(handle) == some(id) { return some(self.world.dims[d].id.to_string()) } }
+        }
+        return none
+    }
+
+    fn named_folder(name: Identifier) -> String {
+        return "dimensions/{name.namespace}/{name.path}"
     }
 
     // The file with the settings of the world `name`, where it was made before.
@@ -43172,6 +43206,8 @@ impl Network {
             if let driver = mut self.driver.value { driver.host.bindings.world_opens = some(Shared(state)) }
             if not self.temporary_worlds.contains(d) {
                 let closed = self.world.dims[d].id.to_string()
+                // Its folder and its files can change by hand till it's opened again.
+                if let driver = mut self.driver.value { driver.host.forget_world_uuid(closed.copy()) }
                 self.tell_closed(world.raw, closed, by.copy())
             }
         }
@@ -56878,6 +56914,26 @@ impl Network {
                 if not self.all_home() { return LiveAnswer.Refused(STATUS_WRONG_PHASE, "in the middle of something") }
                 if not self.save_all(true, true) { return LiveAnswer.Refused(STATUS_IO_ERROR, "the save failed") }
                 return LiveAnswer.Done(Tag.Byte(1))
+            },
+            // Deletes what Paper keeps as the UUID of a closed world, so it gets another as it opens (CAL-2839).
+            "forget_uuid" => {
+                let ok(name) = Identifier.parse(text_field(m, "name") ?? String()) else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no such name")
+                // `worlds_may_change` says no in any act. This one only changes the folder of a closed world.
+                if self.link.recording() or self.link.replaying() { return LiveAnswer.Refused(STATUS_UNSUPPORTED, "not with recorded input") }
+                var why = String()
+                let taken = self.world_name_taken(name, mut why)
+                if taken != STATUS_OK { return LiveAnswer.Refused(taken, why) }
+                let root = self.dynamic_root.copy() else return LiveAnswer.Refused(STATUS_UNSUPPORTED, "no folder")
+                if let err(problem) = look_to_remove(root.copy(), name.namespace.copy(), name.path.copy()) {
+                    let status = Network.folder_problem(problem, mut why)
+                    return LiveAnswer.Refused(status, why)
+                }
+                let went = match drop_uuid(join_path(root, Network.named_folder(name))) {
+                    ok(was_there) => was_there,
+                    err(problem) => return LiveAnswer.Refused(STATUS_IO_ERROR, problem),
+                }
+                if let driver = mut self.driver.value { driver.host.forget_world_uuid(name.to_string()) }
+                return LiveAnswer.Done(Tag.Byte(if went { 1 } else { 0 }))
             },
             _ => return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no act {what}"),
         }

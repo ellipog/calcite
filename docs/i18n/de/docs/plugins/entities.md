@@ -281,7 +281,7 @@ Und diese ändern nur, was der Client eines Spielers zeigt, bis der Server das n
 | `stop_sound` | Stoppt Geräusche. | `sound` und `category`. |
 | `game_event` | Ein Spielereignis, etwa Regen. | `event` und `param`. |
 
-`world_act` hat zwei, die etwas tun. `explode` nimmt `at`, `power`, bis 128, `fire`, `breaks`, 0, um Blöcke in Ruhe zu lassen, und `source`. Ohne `source` lässt jeder zerstörte Block seine Drops fallen. Mit einer entscheiden die Spielregeln für TNT oder für Mobs. Die andere, `save`, speichert jede Welt wie `save-all flush`, und bei der Rückkehr des Aufrufs sind die Dateien vollständig.
+`world_act` hat zwei, die etwas tun. `explode` nimmt `at`, `power`, bis 128, `fire`, `breaks`, 0, um Blöcke in Ruhe zu lassen, und `source`. Ohne `source` lässt jeder zerstörte Block seine Drops fallen. Mit einer entscheiden die Spielregeln für TNT oder für Mobs. Die andere, `save`, speichert jede Welt wie `save-all flush`, und bei der Rückkehr des Aufrufs sind die Dateien vollständig. `forget_uuid`, mit dem `name` einer Welt, die nicht offen ist, entfernt die UUID, die Paper in ihrem Ordner gespeichert hat. Dafür ist auch `whole_world` nötig.
 
 ### Abfragen {#looks}
 

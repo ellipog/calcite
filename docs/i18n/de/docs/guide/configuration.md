@@ -301,6 +301,8 @@ Ein Plugin, das aus einem Java-Plugin für Paper entstanden ist, hat `follows = 
 | Der Schaden eines geworfenen Dreizacks, der einen eigenen Wert `damage` gespeichert hat | 8, vor Verzauberungen | Der gespeicherte Wert, vor Verzauberungen |
 | Wer die Rechte bekommt, wenn `/op` jemanden nennt, der noch nie da war, auf einem Server ohne Kontoprüfung | Wer diesen Namen in Kleinbuchstaben hat | Wer den Namen genau so geschrieben hat |
 | Wo andere hören, dass ein Block platziert wird | Beim neuen Block | Beim angeklickten Block |
+| Die UUID einer neuen Welt, die ein solches Plugin anlegt | Für eine Welt dieses Namens immer dieselbe | Eine zufällige, die im Ordner der Welt gespeichert wird |
+| Eine Kopie des Ordners einer offenen Welt, die noch deren UUID hat | Ein Plugin kann sie öffnen | Sie wird nicht geöffnet, und die Konsole nennt den Grund |
 
 Alles andere bleibt wie im Spiel, und auf einem Server ohne ein solches Plugin auch das hier. Soll auch das mit einem solchen Plugin wie im Spiel bleiben, setze `follow-paper=false` in `calcite.properties`. Standard ist `true`. Ein konvertiertes Plugin, das sich auf etwas davon verlässt, kann dann anders funktionieren als auf Paper.
 

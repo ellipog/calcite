@@ -301,6 +301,8 @@ Wtyczka powstała z wtyczki Javy dla Paper ma w `plugin.toml` wpis `follows = "p
 | Obrażenia rzuconego trójzębu z zapisaną własną wartością `damage` | 8, przed zaklęciami | Zapisana wartość, przed zaklęciami |
 | Kto dostaje uprawnienia, gdy `/op` wskazuje kogoś, kto jeszcze nie dołączył, na serwerze bez sprawdzania kont | Osoba o tej nazwie zapisanej małymi literami | Osoba o nazwie zapisanej dokładnie tak, jak ją wpisano |
 | Gdzie inni słyszą stawianie bloku | Przy nowym bloku | Przy klikniętym bloku |
+| UUID nowego świata tworzonego przez taką wtyczkę | Zawsze ten sam dla świata o tej nazwie | Losowy, zapisany w folderze świata |
+| Kopia folderu otwartego świata, która wciąż ma UUID tego świata | Wtyczka może ją otworzyć | Nie zostaje otwarta, a konsola podaje powód |
 
 Wszystko inne pozostaje takie jak w grze, a na serwerze bez takiej wtyczki dotyczy to też powyższych rzeczy. Aby i one pozostały takie jak w grze, ustaw `follow-paper=false` w `calcite.properties`. Wartość domyślna to `true`. Przekonwertowana wtyczka, która na którejś z nich polega, może wtedy działać inaczej niż w Paper.
 
