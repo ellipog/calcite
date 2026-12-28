@@ -329,6 +329,60 @@ pub struct Member {
     pub sees: List<usize>
     /// The libraries it asks for that can't be in it, as `GROUP:NAME`.
     pub refused: List<String> = []
+    /// The classes a Paper server has for it that aren't here.
+    pub missed: Missed = Missed()
+}
+
+/// Classes that Paper would have for a plugin, of libraries that aren't here.
+pub struct Missed {
+    /// Whether there are some whose names nobody knows.
+    pub is_unknown: bool = false
+    // Their names without the package, as the plugin can move those.
+    names: Set<String> = Set()
+    // Parts of the packages' names of those that weren't looked into.
+    parts: List<String> = []
+}
+
+impl Missed {
+    pub fn add(mut self, name: String) {
+        self.names.insert(last_part(name))
+    }
+
+    pub fn add_part(mut self, part: String) {
+        self.parts.push(part.to_lower_root())
+    }
+
+    /// Adds a library that none of the repositories it's asked of has, so a Paper server hardly gets it either. If that
+    /// has it all the same, its packages have parts of the library's name.
+    pub fn add_unlikely(mut self, library: String) {
+        for part in library.replace(":", ".").replace("-", ".").replace("_", ".").split(".") {
+            if part.len() > 3 { self.add_part(part) }
+        }
+    }
+
+    /// Whether a class called `name` may be one of them.
+    pub fn may_have(self, name: String) -> bool {
+        return self.is_unknown or self.names.contains(last_part(name)) or self.parts.any(|p| name.to_lower_root().contains(p))
+    }
+}
+
+fn last_part(name: String) -> String {
+    return if let at = name.find_last("/") { name[at + 1..].copy() } else { name.copy() }
+}
+
+@test
+fn knows_what_is_missed() {
+    var m = Missed()
+    assert(not m.may_have("net/milkbowl/vault/economy/Economy"), "nothing is missed")
+    // A plugin that moved the library still has it by its last name.
+    m.add("redis/clients/jedis/Jedis")
+    assert(m.may_have("my/libs/jedis/Jedis") and not m.may_have("my/libs/jedis/JedisPool"), "a class by its name")
+    m.add_part("com/mysql/")
+    assert(m.may_have("com/mysql/cj/jdbc/Driver"), "a package")
+    m.add_unlikely("dev.dejvokep:boosted-yaml:1.3")
+    assert(m.may_have("my/libs/boostedyaml/YamlDocument") and m.may_have("dev/dejvokep/X") and not m.may_have("net/milkbowl/vault/economy/Economy"), "one that no repository has")
+    m.is_unknown = true
+    assert(m.may_have("net/milkbowl/vault/economy/Economy"), "one that couldn't be got")
 }
 
 // A service that one of Paper's libraries provides.
@@ -399,6 +453,8 @@ pub struct World {
     pub licensed_away: Map<String, String> = Map()
     /// The libraries it would download whose classes nobody knows here, as they couldn't be got.
     pub not_got: List<String> = []
+    /// The classes Paper would have for each plugin that aren't here.
+    pub missed: List<Missed> = []
     /// The libraries packed into the plugins' own jars whose licences say how those can be passed on, with the licence.
     pub packed_in: List<(String, String)> = []
     /// What each library needs that a plugin can ask libby about, as `jrt/libby.calx` reads it, or none if none can.
@@ -505,6 +561,7 @@ impl World {
         self.count = all.len()
         var held: List<Loader> = []
         for (n, m) in all.enumerate() {
+            self.missed.push(m.missed.copy())
             var libraries: List<usize> = []
             for l in m.libraries {
                 libraries.push(self.libraries.len())
@@ -729,6 +786,50 @@ impl World {
             return none
         }
         return some(try self.called(loader, name))
+    }
+
+    /// The plugins that have a class called `name` in their own jars, for code from the loader `loader` that finds none
+    /// nearer: an empty list where nobody has one, and none where that isn't sure or it's there all the same.
+    pub fn only_with(self, loader: i32, name: String) -> List<usize>? {
+        let plain = shown_class(name)
+        if loader < 0 or self.in_calx.contains(plain) or self.may_be_papers(plain) or self.is_withheld(plain) or self.licensed_away.contains(plain) {
+            return none
+        }
+        let from = usize.wrap(loader)
+        let own_one = if from < self.count * 2 { from / 2 } else { self.loaders[from].whose }
+        var others: List<usize> = []
+        if let homes = self.homes.find(plain) {
+            for h in homes {
+                let plugin = if h < self.count * 2 { h / 2 } else { self.loaders[h].whose }
+                if plugin == own_one {
+                    return none
+                }
+                // Another's libraries aren't for anybody else, but it can add the jars it opens to its own.
+                if h >= self.count * 2 {
+                    return none
+                }
+                if h % 2 == 0 {
+                    others.push(plugin)
+                }
+            }
+        }
+        // One that isn't in any jar here can be in what another plugin would add to its own.
+        let is_unsure = if others.is_empty() { self.missed.any(|m| m.may_have(plain)) } else { self.missed[own_one].may_have(plain) }
+        return if is_unsure { none } else { some(others) }
+    }
+
+    /// What's right above the class called `name` in the jar of the plugin that the loader `loader` is of, or nothing
+    /// if it isn't in there.
+    pub fn above_own(self, loader: i32, name: String) -> List<String> {
+        if loader < 0 or self.may_be_papers(name) {
+            return []
+        }
+        let from = usize.wrap(loader)
+        let its_jar = if from < self.count * 2 { from / 2 * 2 } else { self.loaders[from].whose * 2 }
+        let at = self.own_places.get("{its_jar} {name}") else return []
+        var out: List<String> = [self.loaders[its_jar].classes[at].super_name.copy()]
+        out.extend(self.loaders[its_jar].classes[at].interfaces.copy())
+        return out.filter(|n| not n.is_empty())
     }
 
     /// Whether a plugin or one of its own libraries has a class called `name`.

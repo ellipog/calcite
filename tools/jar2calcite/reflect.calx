@@ -1,6 +1,6 @@
 module tools.jar2calcite.reflect
 
-import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_ENUM, ACC_INTERFACE, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC, Annotation, Element, names_in, signature}
+import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_ENUM, ACC_INTERFACE, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC, Annotation, ClassFile, Element, names_in, signature}
 import tools.jar2calcite.flow.{Asks, Flow, GSON, Names, Site, Value, follow, has_variable, is_token}
 import tools.jar2calcite.library.{Lib}
 import tools.jar2calcite.loaders.{World, shown_class, shown_text}
@@ -189,8 +189,105 @@ fn with_reflection(start: own Program, server: Names) -> Program ! String {
         _ = names.look_in_vanilla()
     }
     p.set_nowhere(unknown.filter(|n| names.lacks(n)))
+    note_lacking(mut p, mut names)
     sort_out(mut p, names)
     return p
+}
+
+// Notes, for the classes that something can ask for what they have, the types in that which nobody has or only another
+// plugin. Java throws for all of a class's fields where it can't find the type of one, and so for its methods and its
+// constructors.
+fn note_lacking(p: mut Program, names: mut Names) {
+    let listener = p.class_ids.get("org/bukkit/event/Listener") ?? -1
+    var all = Set<i32>()
+    for (i, c) in p.classes.enumerate() {
+        let Plugin(_) = c.origin else continue
+        let class = i32.wrap(i)
+        let listens = listener >= 0 and c.above.contains(listener)
+        if listens or p.reflected.kept.contains(class) or not p.reflected.sought.is_empty() {
+            all.insert(class)
+        }
+        if listens {
+            for up in c.above { all.insert(up) }
+        }
+    }
+    var known = Map<String, List<(String, String)>>()
+    for (i, c) in p.classes.enumerate() {
+        let Plugin(k) = c.origin else continue
+        if not all.contains(i32.wrap(i)) {
+            continue
+        }
+        let loader = p.sources[k].loader
+        var lines: List<String> = []
+        for (kind, is_public, types) in types_had(p.files[k]) {
+            for name in types {
+                let key = "{loader} {name}"
+                if not known.contains(key) {
+                    var seen: List<String> = []
+                    known.insert(key.copy(), lost_with(p, mut names, loader, name, mut seen))
+                }
+                for (lost, who) in known[key] {
+                    let line = "{kind} {if is_public { "+" } else { "-" }} {lost} {who}"
+                    if not lines.contains(line) { lines.push(line) }
+                }
+            }
+        }
+        if not lines.is_empty() {
+            p.lacking.insert(i32.wrap(i), lines.join("\n"))
+        }
+    }
+}
+
+// The types in each thing a class has, in Java's order: a method's parameters, what it gives and what it throws.
+fn types_had(f: ClassFile) -> List<(str, bool, List<String>)> {
+    var out: List<(str, bool, List<String>)> = []
+    for x in f.fields {
+        out.push(("f", x.flags & ACC_PUBLIC != 0, names_in(x.desc)))
+    }
+    for m in f.methods {
+        if m.name == "<clinit>" {
+            continue
+        }
+        var types = names_in(m.desc)
+        types.extend(m.throws.copy())
+        out.push((if m.name == "<init>" { "c" } else { "m" }, m.flags & ACC_PUBLIC != 0, types))
+    }
+    if let parts = f.components {
+        for c in parts { out.push(("r", true, names_in(c.desc))) }
+    }
+    return out
+}
+
+// The classes that may not be there of those Java looks up with one: itself, or what's above it if it's of the plugin's
+// own jar, each with who has it.
+fn lost_with(p: Program, names: mut Names, loader: i32, name: String, seen: mut List<String>) -> List<(String, String)> {
+    let plain = shown_class(name)
+    if seen.contains(plain) {
+        return []
+    }
+    seen.push(plain.copy())
+    if let who = who_has(p, mut names, loader, plain) {
+        return [(plain, who)]
+    }
+    var out: List<(String, String)> = []
+    for up in p.world.above_own(loader, plain) {
+        out.extend(lost_with(p, mut names, loader, up, mut seen))
+    }
+    return out
+}
+
+// The plugins that have the class, by their numbers, or `-` for nobody. None if Paper has it, or may.
+fn who_has(p: Program, names: mut Names, loader: i32, name: String) -> String? {
+    let plain = shown_class(name)
+    if plain.starts_with("java/") or plain.starts_with("calx:") or p.lib.by_name.contains(plain) or names.has(plain) {
+        return none
+    }
+    let others = p.world.only_with(loader, plain) else return none
+    if not others.is_empty() {
+        return some(others.map(|n| "{n}").join(","))
+    }
+    if plain.starts_with("net/minecraft/") { _ = names.look_in_vanilla() }
+    return if names.lacks(plain) { some("-") } else { none }
 }
 
 // How much is kept, which only grows.
