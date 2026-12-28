@@ -120,6 +120,8 @@ Native Plugins und WASM-Plugins können `player_join` oder das globale Ereignis 
 
 ## Über MCP veröffentlichen {#publish-through-mcp}
 
+[API des Plugin-Stores](store-api.md) zeigt, wie du einen Agenten verbindest, aus GitHub Actions veröffentlichst und den Store ausliest.
+
 Melde dich im Plugin-Verzeichnis an und erstelle einen Creator-Schlüssel. HTTP-Clients senden ihn als Bearer-Token an `POST /mcp`. Für stdio kompilierst du den Agenten mit `calx build src/directory/agent.calx -o build/directory-agent`. Übergib ihm die vollständige MCP-URL sowie absolute Pfade zur Schlüsseldatei und zu einem eigenen, vertrauenswürdigen Paketverzeichnis. Verwende außer bei lokalen Loopback-Verbindungen immer HTTPS.
 
 Erstelle mit `create_project` einen privaten Entwurf. Lies vor dem Bearbeiten oder Hochladen mit `get_project` die aktuelle Revision aus. Verwende `upload_release` für ein Base64-kodiertes Archiv oder bei stdio `upload_file` mit einem `.calcite`-Dateinamen ohne Pfadangabe. Über MCP kannst du Archive bis 50 MiB (52.428.800 Byte) übertragen. Lade größere Archive in Creator Studio hoch. Der Entwurf reserviert weder die Plugin-ID noch ändert er den signierten Verzeichniseintrag.

@@ -133,3 +133,4 @@ Sidorna beskriver ABI 1.61. Värden implementerar inte varje funktion och utlös
 23. [Omladdning](../../docs/plugins/reloading.md)
 24. [Behörigheter och budgetar](../../docs/plugins/capabilities-and-budgets.md)
 25. [Testa en plugin](../../docs/plugins/testing.md)
+26. [API för pluginbutiken](../../docs/plugins/store-api.md)

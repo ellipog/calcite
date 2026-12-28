@@ -120,6 +120,8 @@ Native plugins og WASM-plugins kan bruke `player_join` eller den globale `tick_s
 
 ## Publiser via MCP {#publish-through-mcp}
 
+[API for pluginbutikken](store-api.md) viser hvordan du kobler til en agent, publiserer fra GitHub Actions og leser butikken.
+
 Logg inn i katalogen og opprett en utviklernøkkel. HTTP-klienter sender den som et bearer-token til `POST /mcp`. For stdio bygger du agenten med `calx build src/directory/agent.calx -o build/directory-agent`. Oppgi hele MCP-adressen, den absolutte stien til nøkkelfilen og den absolutte stien til en egen klarert mappe for pakker. Bruk HTTPS med mindre du kobler til via lokal loopback.
 
 Opprett et privat utkast med `create_project`. Hent gjeldende revisjon med `get_project` før du redigerer eller laster opp. Bruk `upload_release` med et base64-kodet arkiv, eller `upload_file` med bare filnavnet til en `.calcite`-fil hvis du bruker stdio. Et arkiv som sendes via MCP, kan være på opptil 50 MiB (52 428 800 byte). Større arkiver laster du opp i Creator Studio. Utkastet reserverer ikke plugin-ID-en og endrer ikke den signerte oppføringen.

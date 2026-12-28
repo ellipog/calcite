@@ -133,3 +133,4 @@ Calcite 1.0 以降、プラグイン API は追加されるだけなので、1.0
 23. [ライブリロード](../../docs/plugins/reloading.md)
 24. [権限と予算](../../docs/plugins/capabilities-and-budgets.md)
 25. [プラグインのテスト](../../docs/plugins/testing.md)
+26. [プラグインストア API](../../docs/plugins/store-api.md)

@@ -120,6 +120,8 @@ Native and WASM plugins can use `player_join` or global `tick_start`. Changes fr
 
 ## Publish through MCP
 
+[Plugin store API](store-api.md) shows how to connect an agent, publish from GitHub Actions and read the store.
+
 Issue a creator key from a signed-in directory account. HTTP clients send it as a bearer token to `POST /mcp`. For stdio, build the agent with `calx build src/directory/agent.calx -o build/directory-agent`. Give it the full MCP URL, an absolute key-file path and an absolute path to a dedicated, trusted bundle directory. Use HTTPS except on local loopback.
 
 Create a private draft with `create_project`. Read the current revision with `get_project` before editing or uploading. Use `upload_release` with a base64 archive, or `upload_file` in stdio with a `.calcite` basename. An archive sent over MCP can be at most 50 MiB (52,428,800 bytes). Upload a larger one in Creator Studio. The draft does not reserve the plugin ID or change its signed listing.

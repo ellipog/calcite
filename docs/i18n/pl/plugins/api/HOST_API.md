@@ -133,3 +133,4 @@ Te strony opisują ABI w wersji 1.61. Host nie obsługuje jeszcze wszystkich fun
 23. [Ponowne wczytywanie wtyczek](../../docs/plugins/reloading.md)
 24. [Uprawnienia wtyczek i budżety czasu](../../docs/plugins/capabilities-and-budgets.md)
 25. [Testowanie wtyczki](../../docs/plugins/testing.md)
+26. [API sklepu z wtyczkami](../../docs/plugins/store-api.md)
