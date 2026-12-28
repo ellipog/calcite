@@ -28,6 +28,7 @@ module world.menu
 import java.fraction.{Fraction, ZERO}
 import nbt.tag.{Tag}
 import protocol.wire.{DecodeError, Reader}
+import registry.codec.{same}
 import registry.components.{CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH, SHULKER_STACK_DEPTH}
 import registry.craft_answers.{CraftAsk}
 import world.strict_stack.{template_created}
@@ -554,6 +555,9 @@ pub enum Remote {
     Sent(Tag?)
     /// `receive`: the hash of the stack the client says it has.
     Hashed(HashedStack)
+    /// The stack sent is the listener's copy. Keep it as Sent before that
+    /// listener changes. Only slots can do this, never the cursor.
+    Heard
 }
 
 /// What a click or a close does beyond the menu's slots, in the order it happens, for the
@@ -757,7 +761,8 @@ impl Menu {
         self.invalidate_inv_sync()
         self.remote = List<Remote>()
         for n in 0..self.size {
-            self.remote.push(Remote.Sent(get(s, n)))
+            let remote = self.sent_from(s, n)
+            self.remote.push(remote)
         }
         self.remote_carried = some(Remote.Sent(self.carried.copy()))
         self.synced = true
@@ -770,8 +775,12 @@ impl Menu {
         let Remote.Sent(cursor) = self.remote_carried else return false
         if not same_stack(cursor, self.carried) { return false }
         for n in 0..self.size {
-            let Remote.Sent(stack) = self.remote[n] else return false
-            if not same_stack(stack, get(s, n)) { return false }
+            let matches = match self.remote[n] {
+                Remote.Sent(stack) => same_stack(stack, get(s, n)),
+                Remote.Heard => same_stack(self.last[n], get(s, n)),
+                _ => false,
+            }
+            if not matches { return false }
         }
         return true
     }
@@ -781,7 +790,8 @@ impl Menu {
         self.invalidate_slot_sync(n)
         self.fill_remote()
         if n < self.size {
-            self.remote[n] = Remote.Sent(stack.copy())
+            let remote = self.sent_slot(n, stack)
+            self.remote[n] = remote
         }
     }
 
@@ -813,10 +823,12 @@ impl Menu {
         while self.last.len() < self.size {
             self.last.push(none)
         }
+        let copy_remote = other.remote.len() >= other.size
         for i in 0usize..36 {
+            if not copy_remote { self.keep_sent(9 + i) }
             self.last[9 + i] = if offset + i < other.last.len() { other.last[offset + i].copy() } else { none }
         }
-        if other.remote.len() < other.size {
+        if not copy_remote {
             return
         }
         for i in 0usize..36 {
@@ -883,17 +895,18 @@ impl Menu {
         self.fill_remote()
         for n in 0..self.size {
             let current = get(s, n)
-            let state = knows(self.remote[n], current, items)
+            let state = self.knows(self.remote[n], current, items, some(n))
             if state == NO {
-                self.remote[n] = Remote.Sent(current.copy())
+                let remote = self.sent_slot(n, current)
+                self.remote[n] = remote
                 out.push((i32.wrap(n), current))
             } else if state == LEARNED {
-                self.remote[n] = Remote.Sent(current)
+                self.remote[n] = if self.heard(n, current) { Remote.Heard } else { Remote.Sent(current) }
             }
         }
         let carried = self.carried.copy()
         let state = match self.remote_carried {
-            some(r) => knows(r, carried, items),
+            some(r) => self.knows(r, carried, items),
             none => NO,
         }
         if state == NO {
@@ -909,6 +922,9 @@ impl Menu {
     /// a respawn gets with their new inventory menu (CAL-164).
     pub fn new_listener(mut self) {
         self.invalidate_inv_sync()
+        for n in 0..self.last.len() {
+            self.keep_sent(n)
+        }
         self.last = List<Tag?>()
     }
 
@@ -954,6 +970,7 @@ impl Menu {
             return false
         }
         self.invalidate_slot_sync(n)
+        self.keep_sent(n)
         self.last[n] = current.copy()
         return true
     }
@@ -977,6 +994,7 @@ impl Menu {
             return false
         }
         return match self.remote[n] {
+            Remote.Heard => true,
             Remote.Sent(s) => same_stack(s, current),
             _ => false,
         }
@@ -994,6 +1012,7 @@ impl Menu {
             return false
         }
         return match self.remote[n] {
+            Remote.Heard => true,
             Remote.Sent(s) => same_saved(s, saved),
             _ => false,
         }
@@ -1030,17 +1049,13 @@ impl Menu {
             return false
         }
         self.fill_remote()
-        let state = knows(self.remote[n], current, items)
-        if state == NO {
+        let state = self.knows(self.remote[n], current, items, some(n))
+        if state != YES {
             self.invalidate_slot_sync(n)
-            self.remote[n] = Remote.Sent(current.copy())
-            return true
+            let remote = self.sent_slot(n, current)
+            self.remote[n] = remote
         }
-        if state == LEARNED {
-            self.invalidate_slot_sync(n)
-            self.remote[n] = Remote.Sent(current.copy())
-        }
-        return false
+        return state == NO
     }
 
     /// `synchronizeCarriedToRemote`: whether the client hasn't got what the cursor carries, so
@@ -1051,7 +1066,7 @@ impl Menu {
         }
         let carried = self.carried.copy()
         let state = match self.remote_carried {
-            some(r) => knows(r, carried, items),
+            some(r) => self.knows(r, carried, items),
             none => NO,
         }
         if state == NO {
@@ -1676,6 +1691,53 @@ impl Menu {
         self.quickcraft_slots = List<usize>()
     }
 
+    // Compare the stacks themselves, including the bits of floating-point
+    // components. A hash or a match by item alone does not make one a copy.
+    fn heard(self, n: usize, stack: Tag?) -> bool {
+        if n >= self.last.len() { return false }
+        let sent = stack else return false
+        let last = self.last[n] else return false
+        return same(last, sent)
+    }
+
+    fn sent_slot(self, n: usize, stack: Tag?) -> Remote {
+        return if self.heard(n, stack) { Remote.Heard } else { Remote.Sent(stack.copy()) }
+    }
+
+    // Read container and inventory stacks in place on a full send. A slot
+    // the listener has already seen usually needs no second copy.
+    fn sent_from(self, s: Slots, n: usize) -> Remote {
+        if s.kind != INVENTORY_MENU and n < s.container.len() {
+            return self.sent_slot(n, s.container[n])
+        }
+        if let at = inventory_slot(s, n) {
+            if at >= 9 and at <= 44 {
+                let i = if at < 36 { at } else { at - 36 }
+                if i < s.inv.items.len() { return self.sent_slot(n, s.inv.items[i]) }
+            }
+        }
+        let stack = get(s, n)
+        return if self.heard(n, stack) { Remote.Heard } else { Remote.Sent(stack) }
+    }
+
+    // Only the listener changes. The client still has the old stack.
+    fn keep_sent(mut self, n: usize) {
+        if n < self.remote.len() and self.remote[n] == Remote.Heard {
+            let previous = self.last[n].take()
+            self.remote[n] = Remote.Sent(previous)
+        }
+    }
+
+    // Only a slot has a listener. The cursor is always kept separately.
+    fn knows(self, remote: Remote, local: Tag?, items: ItemCodecs, slot: usize? = none) -> i32 {
+        return match remote {
+            Remote.Unknown => NO,
+            Remote.Sent(stack) => if same_stack(stack, local) { YES } else { NO },
+            Remote.Heard => if let n = slot { if same_stack(self.last[n], local) { YES } else { NO } } else { NO },
+            Remote.Hashed(h) => if h.matches(local, items) { LEARNED } else { NO },
+        }
+    }
+
     fn fill_remote(mut self) {
         while self.remote.len() < self.size {
             self.remote.push(Remote.Unknown)
@@ -1987,15 +2049,6 @@ fn number(m: JavaHashMap<String, Tag>, name: str, default: i32) -> i32 {
         return default
     }
     return m[name].number_int() ?? default
-}
-
-// `RemoteSlot.Synchronized.matches`.
-fn knows(remote: Remote, local: Tag?, items: ItemCodecs) -> i32 {
-    return match remote {
-        Remote.Unknown => NO,
-        Remote.Sent(stack) => if same_stack(stack, local) { YES } else { NO },
-        Remote.Hashed(h) => if h.matches(local, items) { LEARNED } else { NO },
-    }
 }
 
 // `quickMoveStack`, a shift-click on slot `n`, as the menu's kind has it: the stack there, as it
