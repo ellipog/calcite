@@ -119,14 +119,14 @@ import plugin.isolation.{Clocked, tick_cutoff_ns}
 import plugin.stats.{NO_PLUGIN, PluginRow, PluginTick, SLOT_COMMAND, SLOT_MOB_ACT, SLOT_MOB_GOAL, SLOT_MOB_SENSE, SLOT_RPC, SLOT_SUGGEST, slot_name as plugin_slot_name}
 import plugin.rpc_methods.{RpcMethod, error_data as rpc_error_data}
 import plugin.services.{mix as seed_mix}
-import plugin.virtual.{Spec, VirtualOp, is_fake_id, object_handle}
+import plugin.virtual.{FakeAnimation, FakeEntity, FakePlace, Spec, VirtualOp, is_fake_id, object_handle}
 import plugin.virtual_dialog.{Dialog, action_path, answer_bytes, read_answer, wire_dialog}
 import plugin.abi_v1.{CALL_KIND_DIALOG}
 import protocol.common.{ModListPayload, ServerboundCustomClickAction}
-import plugin.virtual_hud.{HudView}
+import plugin.virtual_hud.{HudView, wire_tag}
 import protocol.play.{ClientboundTabList}
 import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
-import server.fake_entities.{FakeEntities, ShownEntity}
+import server.fake_entities.{FakeEntities, FakeLook, FakeProfile, ShownEntity, is_short_step, steps_between}
 import server.shown_mobs.{ShownMob, as_shown, trimmed_entity, trims}
 import server.type_displays.{Anchor as DisplayAnchor, AnchorKey as DisplayKey, Models as DisplayModels, TypeDisplays}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
@@ -449,6 +449,7 @@ import world.placing.{PlaceFacts, Placement, bucket_stack, can_be_replaced, comp
 import world.anti_xray.{columns_near, look_ahead}
 import world.attributes.{AttributeAction, AttributeOutcome, Attributes, LUCK_ATTR_ID, Modifier, WAYPOINT_RECEIVE_RANGE_ID, WAYPOINT_TRANSMIT_RANGE_ID, attribute_command, Snapshot, attribute_id, attribute_id_str, broken, equip, operation_names, slot_names, sprint, stack_modifiers, unworn, update_player}
 import world.hopper_reach.{Shearable, Wearer}
+import world.mannequin.{ALL_LAYERS}
 import world.entity_data.{ABSORPTION, BLOCK_POS, BYTE, FALLING_START, HANGING_DIRECTION, PARROT_LEFT, PARROT_RIGHT, AIR_SUPPLY, FALL_FLYING, CUSTOM_NAME, ARROW_COUNT, STINGER_COUNT, ITEM_STACK, THROWN_ITEM, LIVING_FLAGS, FALL_FLYING_FLAG, ON_FIRE_FLAG, TICKS_FROZEN, CROUCHING, CROUCHING_FLAG, EntityData, HEALTH, INVISIBLE_FLAG, MAIN_HAND, MODE_CUSTOMISATION, NO_GRAVITY, POSE_ID, EMERGING, SCORE, SHARED_FLAGS, SILENT, SLEEPING, SLEEPING_POS, SPIN_ATTACK, SPRINTING_FLAG, STANDING, SWIMMING, SWIMMING_FLAG, Value, player_data}
 import world.player_status.{Status, food_step, heal, read_status, regeneration_step, set_health, write_status, xp_needed}
 import world.bone_meal.{BONE_MEAL_USE, Meal, grow_crop, grow_water_plant}
@@ -516,7 +517,7 @@ import plugin.abi_v1.{EVENT_EXPLOSION}
 import plugin.abi_v1.{EVENT_ENTITY_REMOVE, EVENT_ENTITY_SPAWN, SPAWN_REASON_BREEDING, SPAWN_REASON_CHUNK_GENERATION, SPAWN_REASON_COMMAND, SPAWN_REASON_CONVERSION, SPAWN_REASON_NATURAL, SPAWN_REASON_OTHER, SPAWN_REASON_PLUGIN, SPAWN_REASON_SPAWNER, SPAWN_REASON_SPAWN_EGG, SPAWN_REASON_STRUCTURE}
 import world.entities.{EntitySight, GoneTold, bearing_of, sight_of_entity, sight_of_mob, sight_of_stand}
 import world.ticks.{ScheduledTick}
-import world.entity_facts.{CREATURE, MISC, MONSTER, PEACEFUL, category_names, SUMMON, living_types, types as type_facts}
+import world.entity_facts.{CREATURE, MISC, MONSTER, PEACEFUL, category_names, entity_template, SUMMON, living_types, types as type_facts}
 import world.environment.{BiomeEntry, Environment, creaking_active, cloud_alpha, cloud_height, Reading as AttributeReading, Value as AttributeValue, find as find_attribute, can_pillager_patrol_spawn, can_start_raid, eyeblossom_open, snow_golem_melts, baby_villager_activity, bed_rule, bees_stay_in_hive, fast_lava, increased_fire_burnout, monsters_burn, moon_phase, nether_portal_spawns_piglin, piglins_zombify, respawn_anchor_works, sun_angle, straw_bed_rule, surface_slime_spawn_chance, turtle_egg_hatch_chance, cat_waking_up_gift_chance, villager_activity, water_evaporates}
 import world.natural.{Natural, Mobs, spawn_creaking, MobMaker, MobSettings, SpawnCharges, SpawnChunk, SpawnPlace, SpawnPlayerIndex, SpawnRead, cats_spawn_in, SpawnState, spawn_box, spawn_box_free, spawner_mob_ok, spawner_rules, custom_spawn_ok, reinforce, summon_golem, summon_warden, spawn_for_chunk, spawn_for_chunk_span, spawn_patrol, spawn_phantoms, monster_spawn_rules, spawn_position_ok, spawn_for_generation, spawning_categories, spawns_in, category_mask, filter_categories_by_mask}
 import world.natural.{LocalSpawnMask, SpawnChooser, SpawnReadResult, max_per_chunk, spawn_for_chunk_with, spawn_for_chunk_span_with, spawning_categories_with_caps}
@@ -12587,6 +12588,9 @@ pub struct Network {
     // Whether a connection may be shown a plugin's fake entity, so a server where none is looks
     // at none (CAL-2075).
     fake_entities_shown: bool = false
+    // Each fake entity as it was last built from its spec, which all it's shown to share the look
+    // of, by its object's ID, till it's changed or gone.
+    fake_built: Map<u64, ShownEntity> = Map<u64, ShownEntity>()
     dialog_sequence: u64 = 0
     // How far the mobs riding each vehicle of the group being added are seen, by the vehicle's ID,
     // `group_rider_ranges`, counted as it's added before they are (CAL-742). Empty but while one is (CAL-2912).
@@ -40553,11 +40557,11 @@ impl Network {
         let wire = con.fake_entities.display_id(con.player.entity_id) else return none
         var p = PropEntity.new(ITEM_DISPLAY, wire, 0, self.air_state_id())
         p.set_item(item, sent)
-        let entity = ShownEntity { dim: some(con.player.dim), x: x, y: y, z: z, yaw: 0.0f32, pitch: 0.0f32, type_id: self.entity_type("minecraft:item_display"), spawn_data: 0, range: 0, eid: wire, wire: wire, data: p.data.copy(), display: true }
+        let entity = ShownEntity { dim: some(con.player.dim), x: x, y: y, z: z, yaw: 0.0f32, pitch: 0.0f32, type_id: self.entity_type("minecraft:item_display"), spawn_data: 0, range: 0, eid: wire, wire: wire, look: Shared(FakeLook { data: p.data.copy() }), display: true }
         con.fake_entities.spawning = some(wire)
         self.send(mut con, ClientboundAddEntity { entity_id: wire, body: entity.add_body() }, State.Play)
         con.fake_entities.spawning = none
-        if let items = entity.data.pack_non_default() {
+        if let items = entity.look.value.data.pack_non_default() {
             self.send(mut con, ClientboundSetEntityData { entity_id: wire, items: items }, State.Play)
         }
         return some(wire)
@@ -112900,7 +112904,12 @@ impl Network {
     // `component`, `getAttackAnimation` or `getInteractAnimation`: its type's ID, none 0, whack 1
     // and stab 2, and its ticks; `SwingAnimation.DEFAULT`, a whack of 6, where it has none.
     fn swing_animation(mut self, con: Connection, hand: i32, component: str) -> (i32, i32) {
-        let held = held_in(con, hand) else return (1, 6)
+        return self.swing_of(held_in(con, hand), component)
+    }
+
+    // The swing animation of the stack `stack`, as `swing_animation` has it for what a hand holds.
+    fn swing_of(mut self, stack: Tag?, component: str) -> (i32, i32) {
+        let held = stack else return (1, 6)
         if not self.items_ready() {
             return (1, 6)
         }
@@ -173987,7 +173996,10 @@ impl Network {
                         self.show_fake_entity(id, viewers, spec, true)
                     }
                 },
+                VirtualOp.Move(id, to) => self.move_fake_entity(id, to),
+                VirtualOp.Animate(id, does, held) => self.animate_fake_entity(id, does, held),
                 VirtualOp.Gone(id, _) => {
+                    _ = self.fake_built.remove(id)
                     self.change_virtual_dialog(id, none, none, true)
                     self.change_virtual_border(id, none, none, true)
                     self.set_hud(id, none, none, true)
@@ -173999,11 +174011,22 @@ impl Network {
         if not self.fake_entities_shown { return }
         var any = false
         for slot in 0..self.connections.len() {
-            let shows = if let cx_cb_136569 = self.connections[slot] { let c = cx_cb_136569.value else panic("empty conn"); not c.fake_entities.is_empty() } else { false }
-            if not shows { continue }
-            any = true
+            // Checked in its slot, as nearly none has anything to spawn or remove.
+            var turned = List<u64>()
+            if let cx_cb_136569 = mut self.connections[slot] {
+                if let c = mut cx_cb_136569.value {
+                    if c.fake_entities.is_settled() { continue }
+                    any = true
+                    if not in_world(c) or c.player.removed { continue }
+                    turned = fakes_turned(mut c)
+                    let camera_gone = if let wire = c.virtual_camera { not c.fake_entities.spawned_as(wire) } else { false }
+                    if turned.is_empty() and not c.fake_entities.any_left() and not camera_gone { continue }
+                }
+            } else {
+                continue
+            }
             var con = self.take_conn(slot) else continue
-            self.track_fake_entities(mut con)
+            self.turn_fake_entities(mut con, turned)
             self.put_conn(slot, con)
         }
         self.fake_entities_shown = any
@@ -174384,13 +174407,23 @@ impl Network {
             } else if let b = spec.border {
                 con.virtual_borders.insert(id, b)
             } else if spec.entity != none {
-                let shown = self.fake_entity_shown(spec) else continue
+                let shown = self.fake_entity_of(id, spec) else continue
+                if shown.is_player() { con.fake_entities.leave(shown.eid) }
                 con.fake_entities.put(id, shown)
                 self.fake_entities_shown = true
             } else {
                 _ = con.fakes.set(id, self.world_index(spec.world), spec.blocks)
             }
         }
+        // A client from before configuration keeps the profiles of the fake players it was shown,
+        // as one kept in play does.
+        for eid in held { con.fake_entities.leave(eid) }
+        for (_, spec) in stale {
+            if let e = spec.entity {
+                if not e.name.is_empty() { con.fake_entities.leave(e.eid) }
+            }
+        }
+        if not con.fake_entities.is_settled() { self.fake_entities_shown = true }
         if not resend { return }
         var restore_border = not con.virtual_borders.is_empty()
         for (_, spec) in stale {
@@ -174421,7 +174454,8 @@ impl Network {
     // its values as `Entity.load` reads them from its `nbt` onto one of its type, a display's
     // block, item and text read with the level's codecs, as a display's are, but no text
     // resolved; then whether it's invisible and its pose. A type with values of its own but a
-    // display's or interaction's is sent with `Entity`'s, and its client keeps its own defaults.
+    // display's or interaction's is sent with `Entity`'s, and its client keeps its own defaults,
+    // but a player's skin parts, all shown, which that hides by default.
     fn fake_entity_shown(mut self, spec: Spec) -> ShownEntity? {
         let e = spec.entity.copy() else return none
         let kind = prop_kind(e.type_name) ?? MARKER
@@ -174467,50 +174501,171 @@ impl Network {
         }
         p.data.set_flag(SHARED_FLAGS, INVISIBLE_FLAG, e.invisible)
         p.data.set(POSE_ID, Value.Number(e.pose))
+        var profile: FakeProfile? = none
+        if not e.name.is_empty() {
+            var values = player_data()
+            values.set_all(p.data)
+            values.set(MODE_CUSTOMISATION, Value.Byte(i8.wrap(ALL_LAYERS)))
+            p.data = values
+            profile = some(FakeProfile { name: e.name.copy(), skin: e.skin.copy() })
+        }
+        var worn = List<WornSlot>()
+        if not e.equipment.is_empty() and self.items_ready() {
+            for (k, slot) in slot_names().enumerate() {
+                let given = e.equipment.find(slot) else continue
+                let saved = match wire_tag(given) { ok(t) => some(t), err(_) => none }
+                let stack = self.omen_item(saved)
+                if stack != none { worn.push(WornSlot { slot: i32.wrap(k), stack: self.sent_stack(stack) }) }
+            }
+        }
         p.data.clear_dirty()
-        return some(ShownEntity { dim: self.world_index(spec.world), x: e.x, y: e.y, z: e.z, yaw: e.yaw, pitch: e.pitch, type_id: e.type_id, spawn_data: e.data, range: e.range, eid: e.eid, wire: e.eid, data: p.data.copy(), display: p.display(), camera: e.camera })
+        return some(ShownEntity { dim: self.world_index(spec.world), x: e.x, y: e.y, z: e.z, yaw: e.yaw, pitch: e.pitch, type_id: e.type_id, spawn_data: e.data, range: e.range, eid: e.eid, wire: e.eid, look: Shared(FakeLook { data: p.data.copy(), profile: profile, worn: worn }), display: p.display(), camera: e.camera, look_range: e.look_range, eyes: fake_eyes(e) })
+    }
+
+    // Object `id`'s fake entity, `spec`'s, not spawned yet: built once for everyone it's shown to.
+    fn fake_entity_of(mut self, id: u64, spec: Spec) -> ShownEntity? {
+        if let built = self.fake_built.find(id) {
+            var shown = built.copy()
+            shown.dim = self.world_index(spec.world)
+            if let e = spec.entity { shown.move_to(e.place()) }
+            return some(shown)
+        }
+        let shown = self.fake_entity_shown(spec) else return none
+        self.fake_built.insert(id, shown.copy())
+        return some(shown)
     }
 
     // Shows object `id`'s fake entity, `spec`'s, to `viewers`, or, where `shown_only`, what it
-    // is now to those of them it's shown to (CAL-2075). One spawned is removed and spawned again
-    // where its type, world or spawn data changed, and otherwise sent where it is now and those
-    // of its values that changed.
+    // is now to those of them it's shown to (CAL-2075).
     fn show_fake_entity(mut self, id: u64, viewers: List<Uuid>, spec: Spec, shown_only: bool) {
+        if shown_only { _ = self.fake_built.remove(id) }
         var built: ShownEntity? = none
+        var change = FakeChange {}
         for slot in 0..self.connections.len() {
             let sees = if let cx_cb_137018 = self.connections[slot] { let c = cx_cb_137018.value else panic("empty conn"); viewer_of(c, viewers) and (not shown_only or c.fake_entities.has(id)) } else { false }
             if not sees { continue }
-            if built == none { built = self.fake_entity_shown(spec) }
+            if built == none { built = self.fake_entity_of(id, spec) }
             let now = built.copy() else return
-            var con = self.take_conn(slot) else continue
-            var next = now.copy()
-            if let old = con.fake_entities.get(id) {
-                next.wire = old.wire
-                if old.spawned {
-                    if old.type_id != now.type_id or old.dim != now.dim or old.spawn_data != now.spawn_data {
-                        self.send(mut con, ClientboundRemoveEntities { entity_ids: [old.wire] }, State.Play)
-                    } else {
-                        next.spawned = true
-                        if old.x.to_bits() != now.x.to_bits() or old.y.to_bits() != now.y.to_bits() or old.z.to_bits() != now.z.to_bits() or old.yaw.to_bits() != now.yaw.to_bits() or old.pitch.to_bits() != now.pitch.to_bits() {
-                            self.send(mut con, ClientboundEntityPositionSync { entity_id: old.wire, kind: 0, x: now.x, y: now.y, z: now.z, y_rot: now.yaw, x_rot: now.pitch, y_head_rot: now.yaw, on_ground: false }, State.Play)
-                        }
-                        var data = old.data.copy()
-                        data.set_all(now.data)
-                        // A display's interpolation delay is sent with every change, as
-                        // `readAdditionalSaveData` forces it.
-                        if data.is_dirty() and now.display {
-                            data.force(DISPLAY_INTERPOLATION_DELAY, Value.Number(now.data.number(DISPLAY_INTERPOLATION_DELAY)))
-                        }
-                        if let items = data.pack_dirty() {
-                            self.send(mut con, ClientboundSetEntityData { entity_id: old.wire, items: items }, State.Play)
-                        }
-                        next.data = data
-                    }
+            self.set_fake_entity(slot, id, now, mut change)
+        }
+    }
+
+    // Moves and turns object `id`'s fake entity to `to` for everyone it's shown to, in their slots:
+    // the packet's encoded once for all whose clients have it in the same place.
+    fn move_fake_entity(mut self, id: u64, to: FakePlace) {
+        if not self.fake_entities_shown { return }
+        var from: (i32, FakePlace)? = none
+        var packet = List<u8>()
+        var fan: Fanout? = none
+        for slot in 0..self.connections.len() {
+            var was: (i32, FakePlace)? = none
+            if let cx_cb_137030 = mut self.connections[slot] {
+                if let c = mut cx_cb_137030.value { was = c.fake_entities.step(id, to) }
+            }
+            let (wire, place) = was else continue
+            if from != some((wire, place)) {
+                from = some((wire, place))
+                fan = none
+                if let made = fake_step(wire, place, to) {
+                    fan = some(self.fanout_of(made))
+                    packet = made
                 }
             }
+            if let f = mut fan { self.send_fanout_slot(slot, mut f, packet) }
+        }
+    }
+
+    // Has object `id`'s fake entity do `does` once for everyone it's spawned for, swinging the hand
+    // that holds `held` as a real player's.
+    fn animate_fake_entity(mut self, id: u64, does: FakeAnimation, held: PluginTag?) {
+        if not self.fake_entities_shown { return }
+        var stack: Tag? = none
+        if let given = held {
+            if self.items_ready() {
+                let saved = match wire_tag(given) { ok(t) => some(t), err(_) => none }
+                stack = self.omen_item(saved)
+            }
+        }
+        let (kind, duration) = self.swing_of(stack, "minecraft:attack_animation")
+        var made: (i32, List<u8>, Fanout)? = none
+        for slot in 0..self.connections.len() {
+            var known: i32? = none
+            if let cx_cb_137035 = self.connections[slot] {
+                if let c = cx_cb_137035.value { known = c.fake_entities.wire_of(id) }
+            }
+            let wire = known else continue
+            let same = if let m = made { m.0 == wire } else { false }
+            if not same {
+                let packet = match does {
+                    FakeAnimation.SwingMainHand => encode_play(ClientboundSwingAnimation { entity_id: wire, hand: 0, kind: kind, duration: duration }),
+                    FakeAnimation.SwingOffHand => encode_play(ClientboundSwingAnimation { entity_id: wire, hand: 1, kind: kind, duration: duration }),
+                    FakeAnimation.Hurt => encode_play(ClientboundHurtAnimation { entity_id: wire, yaw: 0.0f32 }),
+                }
+                let fan = self.fanout_of(packet)
+                made = some((wire, packet, fan))
+            }
+            if let m = mut made { self.send_fanout_slot(slot, mut m.2, m.1) }
+        }
+    }
+
+    // Has connection `slot` shown object `id`'s fake entity as `now`. One spawned is removed, to be
+    // spawned again, where it must be, and otherwise sent where it is now and those of its values
+    // and slots that changed: the packets `change` has where the last one was sent the same.
+    fn set_fake_entity(mut self, slot: usize, id: u64, now: own ShownEntity, change: mut FakeChange) {
+        let was = if let cx_cb_137040 = self.connections[slot] { let c = cx_cb_137040.value else panic("empty conn"); c.fake_entities.get(id) } else { none }
+        var next = now
+        let old = was else {
+            // Its first may take the connection off a path that sends as if it showed none, which
+            // putting it back does.
+            var con = self.take_conn(slot) else return
             con.fake_entities.put(id, next)
             self.fake_entities_shown = true
             self.put_conn(slot, con)
+            return
+        }
+        next.wire = old.wire
+        next.spawned = old.spawned and not old.respawns_as(next)
+        if next.spawned and is_short_step(old.place(), next.place()) { next.turned_to = old.turned_to }
+        if old.spawned {
+            // Which way each has it turned to its own player is no part of what's sent.
+            var seen = old.copy()
+            seen.turned_to = none
+            let same = if let from = change.from { from == seen } else { false }
+            if not same {
+                change.packets.clear()
+                change.fans.clear()
+                for packet in fake_entity_packets(old, next, self.world.registries) {
+                    change.fans.push(self.fanout_of(packet))
+                    change.packets.push(packet.copy())
+                }
+                change.from = some(seen)
+            }
+            for i in 0..change.packets.len() { self.send_fanout_slot(slot, mut change.fans[i], change.packets[i]) }
+        }
+        if let cx_cb_137050 = mut self.connections[slot] {
+            if let c = mut cx_cb_137050.value { c.fake_entities.put(id, next) }
+        }
+    }
+
+    // Turns each player's fake entities that look at them to where their eyes are now, for them
+    // alone: once a tick, as its end is flushed.
+    fn turn_lookers(mut self) {
+        if not self.fake_entities_shown { return }
+        for slot in 0..self.connections.len() {
+            var turns = List<(i32, i8, i8)>()
+            if let cx_cb_137070 = mut self.connections[slot] {
+                if let c = mut cx_cb_137070.value {
+                    if c.fake_entities.is_empty() or not in_world(c) or c.player.removed { continue }
+                    let eyes = (c.player.x, c.player.y + eyes_of(c.player), c.player.z)
+                    turns = c.fake_entities.look_turns(eyes)
+                }
+            }
+            for (wire, yaw, pitch) in turns {
+                for packet in [encode_play(ClientboundMoveEntityRot { entity_id: wire, on_ground: false, y_rot: yaw, x_rot: pitch }), encode_play(ClientboundRotateHead { entity_id: wire, y_head_rot: yaw })] {
+                    var fan = self.fanout_of(packet)
+                    self.send_fanout_slot(slot, mut fan, packet)
+                }
+            }
         }
     }
 
@@ -174535,24 +174690,15 @@ impl Network {
         }
     }
 
-    // Spawns `con`'s fake entities that came in range, and removes those that went out, as
-    // `ChunkMap.TrackedEntity.updatePlayer` does a real one's (CAL-2075): in the player's world,
-    // in a chunk their client has, and no further across than its range or their view. Only
-    // looked at again once they've moved a block, or their client's chunks or their view changed.
-    fn track_fake_entities(mut self, con: mut Connection) {
-        if not in_world(con) or con.player.removed { return }
-        let d = con.player.dim
-        let bx = i32.saturate(con.player.x.floor())
-        let by = i32.saturate(con.player.y.floor())
-        let bz = i32.saturate(con.player.z.floor())
-        let key = (d, bx, by, bz, con.player.view, con.player.sender.gen)
-        if con.fake_entities.checked == some(key) { return }
+    // Spawns those of `con`'s fake entities `turned` that came in range, and removes those that went
+    // out, as `ChunkMap.TrackedEntity.updatePlayer` does a real one's (CAL-2075): in the player's
+    // world, in a chunk their client has, and no further across than its range or their view.
+    fn turn_fake_entities(mut self, con: mut Connection, turned: List<u64>) {
+        self.take_back_profiles(mut con)
         var removed = List<i32>()
-        for id in con.fake_entities.ids() {
+        for id in turned {
             let s = con.fake_entities.get(id) else continue
-            let (cx, cz) = s.chunk()
-            let near = s.in_range(d, con.player.x, con.player.z, con.player.view) and con.player.sender.has(ChunkPos { x: cx, z: cz })
-            if near and not s.spawned {
+            if not s.spawned {
                 // A falling block's state as this client numbers it, as a real one's.
                 var data = s.spawn_data
                 if s.type_id == self.entity_type("minecraft:falling_block") {
@@ -174566,14 +174712,18 @@ impl Network {
                 }
                 // With a moved ID where a real entity has its own.
                 let t = con.fake_entities.to_spawn(id, con.player.entity_id) else continue
+                if let info = t.player_info() { self.send(mut con, ClientboundPlayerInfoUpdate { info: info }, State.Play) }
                 con.fake_entities.spawning = some(t.wire)
                 self.send(mut con, ClientboundAddEntity { entity_id: t.wire, body: t.add_body_as(data) }, State.Play)
                 con.fake_entities.spawning = none
-                if let items = t.data.pack_non_default() {
+                if let items = t.look.value.data.pack_non_default() {
                     self.send(mut con, ClientboundSetEntityData { entity_id: t.wire, items: items }, State.Play)
                 }
+                if not t.look.value.worn.is_empty() {
+                    self.send(mut con, ClientboundSetEquipment { entity_id: t.wire, slots: WornSlots { slots: t.look.value.worn.copy() } }, State.Play)
+                }
                 con.fake_entities.set_spawned(id, true)
-            } else if not near and s.spawned {
+            } else {
                 removed.push(s.wire)
                 con.fake_entities.set_spawned(id, false)
             }
@@ -174581,8 +174731,17 @@ impl Network {
         self.refresh_virtual_camera(mut con)
         if not removed.is_empty() {
             self.send(mut con, ClientboundRemoveEntities { entity_ids: removed }, State.Play)
+            self.take_back_profiles(mut con)
         }
-        con.fake_entities.checked = some(key)
+    }
+
+    // Has the client of `con` let go the profiles of the fake players no longer spawned on it:
+    // before any is spawned again, as a client keeps the profile it has of a UUID. Not while it's
+    // configuring again.
+    fn take_back_profiles(mut self, con: mut Connection) {
+        if con.outbound != State.Play { return }
+        let left = con.fake_entities.take_left()
+        if not left.is_empty() { self.send(mut con, ClientboundPlayerInfoRemove { profile_ids: left }, State.Play) }
     }
 
     // The index among the server's worlds of the world named `name`.
@@ -174877,6 +175036,7 @@ impl Network {
     // that answer it are heard in that order (CAL-287). The rest follow as they were listed.
     fn flush_by_joining(mut self) {
         self.apply_virtual_ops()
+        self.turn_lookers()
         if self.to_flush.is_empty() {
             self.link.flush()
             return
@@ -184191,6 +184351,68 @@ fn decode_disconnect_reason(reason_bytes: List<u8>) -> Component {
         }
     }
     return Component.translatable("multiplayer.disconnect.generic", [])
+}
+
+// How far the eyes of the fake entity `e` are above its feet: a player's in its pose, and any other
+// type's as its `EntityType` has them.
+fn fake_eyes(e: FakeEntity) -> f64 {
+    if e.type_name == "minecraft:player" { return scaled_eye_height(e.pose, 1.0f32) }
+    let (_, _, eyes, _) = entity_template(usize.wrap(e.type_id)) else return 0.0
+    return f64(eyes)
+}
+
+// The last change to a fake entity sent to a client: what it was there, and the packets that made it
+// what it is, which every other client that had it so is sent too.
+struct FakeChange {
+    from: ShownEntity? = none
+    packets: List<List<u8>> = []
+    fans: List<Fanout> = []
+}
+
+// The packet that moves the fake entity a client knows as `wire` from `from` to `to`: a real entity's
+// step where it's short and turns nothing, and none where the client has it there.
+fn fake_step(wire: i32, from: FakePlace, to: FakePlace) -> List<u8>? {
+    if is_short_step(from, to) {
+        if let (dx, dy, dz) = steps_between(from, to) {
+            if dx == 0i16 and dy == 0i16 and dz == 0i16 { return none }
+            return some(encode_play(ClientboundMoveEntityPos { entity_id: wire, properties: 0, dx: dx, dy: dy, dz: dz }))
+        }
+    }
+    return some(encode_play(ClientboundEntityPositionSync { entity_id: wire, kind: 0, x: to.x, y: to.y, z: to.z, y_rot: to.yaw, x_rot: to.pitch, y_head_rot: to.yaw, on_ground: false }))
+}
+
+// The packets that make the fake entity a client has as `old`, spawned, what it's now, `now`: its
+// removal where it must be spawned again, and otherwise where it is now and those of its values and
+// slots that changed.
+fn fake_entity_packets(old: ShownEntity, now: ShownEntity, registries: Shared<Registries>?) -> List<List<u8>> {
+    if not now.spawned { return [encode_play(ClientboundRemoveEntities { entity_ids: [old.wire] })] }
+    var out = List<List<u8>>()
+    if let step = fake_step(old.wire, old.place(), now.place()) { out.push(step) }
+    if old.look == now.look { return out }
+    var data = old.look.value.data.copy()
+    data.set_all(now.look.value.data)
+    // A display's interpolation delay is sent with every change, as `readAdditionalSaveData`
+    // forces it.
+    if data.is_dirty() and now.display {
+        data.force(DISPLAY_INTERPOLATION_DELAY, Value.Number(now.look.value.data.number(DISPLAY_INTERPOLATION_DELAY)))
+    }
+    if let items = data.pack_dirty() {
+        out.push(encode_play_with(ClientboundSetEntityData { entity_id: old.wire, items: items }, registries))
+    }
+    let changed = now.look.value.worn_since(old.look.value)
+    if not changed.is_empty() {
+        out.push(encode_play_with(ClientboundSetEquipment { entity_id: old.wire, slots: WornSlots { slots: changed } }, registries))
+    }
+    return out
+}
+
+// The fake entities of `con` to spawn or to remove where its player is now. All are looked at again
+// only once they've moved a block, or their client's chunks or their view changed.
+fn fakes_turned(con: mut Connection) -> List<u64> {
+    let x = con.player.x
+    let z = con.player.z
+    let key = (con.player.dim, i32.saturate(x.floor()), i32.saturate(con.player.y.floor()), i32.saturate(z.floor()), con.player.view, con.player.sender.gen)
+    return con.fake_entities.turned(key, x, z, con.player.sender)
 }
 
 // Whether `con` is the connection of one of `viewers`.
