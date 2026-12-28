@@ -3984,6 +3984,8 @@ pub struct Level {
     // went, how many each has waiting, and the reads of them that wait for those saves.
     saving: Deque<(i64, Whole)> = Deque<(i64, Whole)>()
     saves_waiting: OpenHashMap<i64, u32> = OpenHashMap<i64, u32>()
+    // A finished read saved as it arrived, ahead of an older decoration still waiting for light.
+    finished_before_light: OpenHashSet<i64> = OpenHashSet<i64>()
     light_save_sent: u64 = 0
     light_save_done: u64 = 0
     preflush_light_target: u64 = 0
@@ -27258,6 +27260,7 @@ impl Level {
                     let r = rest else return
                     var jobs = self.jobs.take() else return
                     let part = part_way != none or init_only
+                    if not part and self.saves_waiting.contains(k) { self.finished_before_light.insert(k) }
                     jobs.save_chunk(unpacked(k), Whole { chunk: chunk, rest: r, spawn_due: due, upgrade: upgrade_left, light_on: false, part_way: part_way, init_only: init_only, below_zero: below_zero, handed: handed }, light, part)
                     // Decorated and no further, its save is what's saved of it (CAL-901).
                     if part {
@@ -28028,6 +28031,14 @@ impl Level {
         self.drop_to_tick(k)
         _ = self.full_ranks.remove(k)
         _ = self.wave_reach.remove(k)
+        // After unload another decoration can change this chunk. Retrying a copy kept here
+        // for a restart would write the old blocks over that change. Give the generator the
+        // final save's receipt instead. A save waiting for light will send it as it leaves.
+        if not self.preflushed.is_empty() and self.preflushed.contains(k) and self.init_bodies.contains(k) {
+            self.preflushed.remove(k)
+            _ = self.preflush_unloaded.remove(k)
+            if not self.saves_waiting.contains(k) { self.unsaved.insert(k) }
+        }
         // Held decorated and no further, it's so no more (CAL-901).
         self.full_back.remove(k)
         self.init_bodies.remove(k)
@@ -28055,7 +28066,10 @@ impl Level {
             self.tell_full(k, false)
         }
         if self.reading.chunks.contains(k) {
-            if self.opened and not self.far.contains(k) and not self.dropping.contains(k) {
+            // A read waiting for light hasn't been sent. Dropping it now
+            // could withdraw an earlier read of the finished chunk instead.
+            let parked = self.saves_waiting.contains(k) and self.parked.contains(k)
+            if self.opened and not parked and not self.far.contains(k) and not self.dropping.contains(k) {
                 self.dropping.insert(k)
                 self.asks.push(Ask.Drop(unpacked(k)))
             }
@@ -28314,11 +28328,20 @@ impl Level {
         return not again.is_empty()
     }
 
+    // A full read can return after its holder went, while light still has the old decoration.
+    // Keep the full save and its own light. Count the old answers and release reads as usual.
+    fn overtaken(mut self, k: i64, whole: Whole, left: u32) -> bool {
+        if self.finished_before_light.is_empty() or not self.finished_before_light.contains(k) { return false }
+        if left <= 1 { self.finished_before_light.remove(k) }
+        return whole.half_made()
+    }
+
     // Hands the chunk at `k` to the savers with `light`, its light on where `on`, and the reads of
     // it that waited for its saves to the IO thread once it has none left waiting.
     fn save_now(mut self, k: i64, whole: own Whole, light: own LightData?, on: bool) {
         let left = self.saves_waiting.get(k) ?? 0
-        if let held = self.jobs.take() {
+        let target: ChunkJobs? = if self.overtaken(k, whole, left) { none } else { self.jobs.take() }
+        if let held = target {
             var jobs = held
             var w = whole
             w.light_on = on
@@ -28353,6 +28376,12 @@ impl Level {
             } else {
                 still.push(p)
             }
+        }
+        // Put one drop after all the reads for this key. A new holder or
+        // a far read may have arrived while light finished.
+        if still.len() != self.parked.len() and self.opened and self.reading.chunks.contains(k) and not self.held(k) and not self.far.contains(k) and not self.dropping.contains(k) {
+            self.dropping.insert(k)
+            self.asks.push(Ask.Drop(unpacked(k)))
         }
         self.parked = still
     }
@@ -32163,6 +32192,94 @@ fn reads_ahead_go_with_the_rest_once_a_player_sees_them() {
     level.pump()
     let again = whole_asks(mut level)
     assert(again.is_empty(), "asked for again: {again}")
+}
+
+@test
+fn unloading_a_decoration_during_preflush_leaves_the_retry_to_the_generator() {
+    let pos = ChunkPos { x: -4, z: 3 }
+    let k = pos.pack()
+    let table = BlockStates.new([0, 1, 1], [0, 1, 1], 1)
+    for waiting in [false, true] {
+        var level = Level.new(0, 0)
+        level.opened = true
+        level.lighting = true
+        level.set_bounds(0, 16, 0)
+        var chunk = Chunk.new(table, 0, 1, 0)
+        _ = chunk.set_block(table, 0, 0, 0, 1)
+        let first = SavedChunk { chunk: chunk.into_shared(), sources: none, sky: [], block: [], lighted: false, whole: true, fresh: true, rest: some(PackedRest.of(ChunkRest.empty(1))), init_only: true, handed: 1 }
+        level.hold_decorated_for_test(pos, first)
+        level.marked_unsaved(k)
+        var keys: List<i64> = [k]
+        assert(level.save_kept_batch(mut keys, 1) == 1)
+        assert(level.preflushed.contains(k) and not level.unsaved.contains(k))
+        if not waiting {
+            let (_, held) = level.saving.pop_first()!
+            level.save_now(k, held, none, false)
+        }
+        level.unloaded(k)
+        assert(not level.preflushed.contains(k) and not level.preflush_unloaded.contains(k))
+        assert(level.saves_waiting.get(k) == some(1))
+        let (_, last) = level.saving.pop_first()!
+        assert(last.handed == 1 and last.chunk.value.block(0, 0, 0) == 1)
+        level.save_now(k, last, none, false)
+        // Another decoration can now park block 2. A failed probe must not submit block 1 again.
+        level.clear_preflushed()
+        level.save_all_kept()
+        assert(level.saving.is_empty() and not level.saves_waiting.contains(k))
+        assert(not level.preflush_unloaded.contains(k))
+    }
+}
+
+@test
+fn a_finished_read_overtakes_only_the_older_decorations() {
+    let k = ChunkPos { x: 1, z: 3 }.pack()
+    let table = BlockStates.new([0, 1, 1], [0, 1, 1], 1)
+    var level = Level.new(0, 0)
+    var old = Chunk.new(table, 0, 1, 0)
+    _ = old.set_block(table, 0, 0, 0, 1)
+    let partial = Whole { chunk: old.into_shared(), rest: PackedRest.of(ChunkRest.empty(1)), init_only: true, handed: 1 }
+    var fresh = Chunk.new(table, 0, 1, 0)
+    _ = fresh.set_block(table, 0, 0, 0, 2)
+    let full = Whole { chunk: fresh.into_shared(), rest: PackedRest.of(ChunkRest.empty(1)) }
+    level.finished_before_light.insert(k)
+    var block = full.chunk.value.block(0, 0, 0)
+    assert(not level.overtaken(k, full, 3) and not level.overtaken(k + 1, partial, 1))
+    for left in [2u32, 1u32] {
+        if not level.overtaken(k, partial, left) { block = partial.chunk.value.block(0, 0, 0) }
+    }
+    assert(block == 2 and level.finished_before_light.is_empty())
+    assert(not level.overtaken(k, partial, 1), "the next handover lost its save")
+}
+
+@test
+fn a_read_waiting_for_light_is_dropped_only_after_it_is_sent() {
+    let pos = ChunkPos { x: -4, z: 3 }
+    let k = pos.pack()
+    let table = BlockStates.new([0, 1, 1], [0, 1, 1], 1)
+    for returned in [false, true] {
+        var level = Level.new(0, 0)
+        level.opened = true
+        level.set_bounds(0, 16, 0)
+        level.reading.chunks.insert(k)
+        level.saves_waiting.insert(k, 2)
+        level.asked.insert(k, 1)
+        level.ask(k)
+        level.ask(k)
+        level.unloaded(k)
+        assert(not level.dropping.contains(k) and level.parked.len() == 2)
+        level.asks.clear()
+        if returned { level.reading.chunks.remove(k) }
+        for _ in 0..2 {
+            let old = Chunk.new(table, 0, 1, 0)
+            let partial = Whole { chunk: old.into_shared(), rest: PackedRest.of(ChunkRest.empty(1)), init_only: true, handed: 1 }
+            level.save_now(k, partial, none, false)
+        }
+        assert(level.dropping.contains(k) != returned and level.parked.is_empty())
+        if not returned { assert(level.asks.pop()! == Ask.Drop(pos)) }
+        assert(level.asks.pop()! == Ask.Chunk(pos))
+        assert(level.asks.pop()! == Ask.Chunk(pos))
+        assert(level.asks.is_empty())
+    }
 }
 
 @test

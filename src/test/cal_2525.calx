@@ -9,12 +9,12 @@ import server.log.{Entry}
 import std.fs.{is_file, remove_dir_all, temp_dir, write}
 import std.zlib.{Format, compress_into as zlib_compress}
 import storage.region.{Compression, RegionFile, empty_stream, encode, file_name}
-import test.support.refs_saved.{OverworldEnv, blocks_hash, load_overworld, written_and_read}
+import test.support.refs_saved.{blocks_hash, load_overworld}
 import world.pos.{ChunkPos}
 import worldgen.generator.{BLOCK_SHIFT, Made, Parked, Worker, parked_data, started_data}
 import worldgen.pieces.{Start}
 import worldgen.references.{StartMap, chunk_key, create_references}
-import worldgen.scheduler.{Saved, Scheduler, StoredParked, StoredTerrain, scheduler_for}
+import worldgen.scheduler.{Saved, Scheduler, scheduler_for}
 
 fn put_u32_be(out: mut List<u8>, v: u32) {
     out.push(u8.wrap(v >> 24))
@@ -121,111 +121,6 @@ fn drive_scheduler(s: mut Scheduler, w: mut Worker, saved: Map<i64, Saved>, star
     return hashes
 }
 
-fn same_held_chunk(a: Parked, b: Parked) {
-    assert(a.x == b.x and a.z == b.z and a.decorated == b.decorated and a.biomes == b.biomes)
-    assert(a.made.filled.min_y == b.made.filled.min_y and a.made.filled.height == b.made.filled.height)
-    assert(a.made.filled.states == b.made.filled.states and a.made.filled.wide_states == b.made.filled.wide_states)
-    assert(a.made.filled.world_surface == b.made.filled.world_surface and a.made.filled.ocean_floor == b.made.filled.ocean_floor)
-    assert(a.made.finals == b.made.finals and a.made.non_air == b.made.non_air and a.made.filled.marked == b.made.filled.marked)
-    assert(a.made.upscaled_biomes == b.made.upscaled_biomes)
-    assert(a.made.map_log == b.made.map_log and a.made.pending_log == b.made.pending_log)
-    assert(a.made.block_ticks == b.made.block_ticks and a.made.fluid_ticks == b.made.fluid_ticks)
-    assert(a.made.entities == b.made.entities and a.made.block_entities == b.made.block_entities)
-    assert(a.made.saved_status == b.made.saved_status and a.made.non_air_mask == b.made.non_air_mask)
-}
-
-// After a cold discard, a read must see a new level save just as it would
-// after replacing the scheduler. Mark a solid block below the surface so a
-// stale in-memory copy cannot accidentally match the control.
-fn test_saved_cold(env: OverworldEnv, w: mut Worker, slots: List<StoredParked>, known: Map<i64, List<Start>>) {
-    var bare: StoredParked? = none
-    for p in slots {
-        let k = chunk_key(p.x, p.z)
-        if known.contains(k) and known[k].is_empty() {
-            bare = some(p.copy())
-            break
-        }
-    }
-    let slot = bare else panic("no held decoration without a start")
-    let pos = ChunkPos { x: slot.x, z: slot.z }
-    let key = pos.pack()
-    var seen = Map<i64, List<Start>>()
-    var disk = Map<i64, Saved>()
-    // Reuse the same terrain as a placeholder. At a real structure origin its
-    // starts must remain available to nearby biome-only saves. No neighboring
-    // undecorated terrain or active ticket masks the guard in this fixture.
-    let structures = w.structures()
-    var origin: i64? = none
-    for (k, starts) in known {
-        for start in starts {
-            if structures.structure_ids.contains(start.id) and not start.pieces.is_empty() {
-                origin = some(k)
-                break
-            }
-        }
-        if origin != none { break }
-    }
-    let at = origin else panic("no indexed start near the origin")
-    var guarded = scheduler_for(env.zip.copy(), env.setup.copy())!
-    guarded.by_asking = true
-    var occupied = slot.copy()
-    occupied.x = i32.wrap(at)
-    occupied.z = i32.wrap(at >> 32)
-    let (ox, oz) = (occupied.x, occupied.z)
-    guarded.restore_held_slot(occupied)
-    _ = drive_scheduler(mut guarded, mut w, disk, mut seen)
-    guarded.unwant_decorated(ox, oz)
-    assert(guarded.is_decorated(ox, oz) and guarded.proto_count() == 1)
-    assert(seen.contains(at) and not seen[at].is_empty())
-    assert(not guarded.release_decoration(ox, oz), "released a non-empty structure origin")
-    assert(guarded.snapshot_of(ox, oz) != none and guarded.starts_tag(ox, oz, false) != none)
-
-    var live = scheduler_for(env.zip.copy(), env.setup.copy())!
-    live.by_asking = true
-    live.restore_held_slot(slot.copy())
-    assert(not live.release_decoration(pos.x, pos.z))
-    _ = drive_scheduler(mut live, mut w, disk, mut seen)
-    assert(live.is_decorated(pos.x, pos.z))
-    assert(not live.release_decoration(pos.x, pos.z), "still wanted decorated")
-    live.ticket_level(pos.x, pos.z, 34)
-    live.unwant_decorated(pos.x, pos.z)
-    assert(not live.release_decoration(pos.x, pos.z), "still has a ticket")
-    live.ticket_level(pos.x, pos.z, 35)
-    live.scripted = true
-    assert(not live.release_decoration(pos.x, pos.z), "scripted order")
-    live.scripted = false
-    live.want_decorated(pos.x, pos.z, false)
-    var saved = live.snapshot_of(pos.x, pos.z)!
-    let marker = if saved.made.filled.state_at(0) == 1u32 { 2u32 } else { 1u32 }
-    saved.made.filled.set_state(0, marker)
-    var data = parked_data(env.format, env.setup.table, saved)
-    data.status = env.format.init_light_status()
-    live.unwant_decorated(pos.x, pos.z)
-    assert(live.release_decoration(pos.x, pos.z))
-    var resumed = live
-    assert(resumed.snapshot_of(pos.x, pos.z) == none)
-    assert(not resumed.is_decorated(pos.x, pos.z))
-    assert(not resumed.release_decoration(pos.x, pos.z), "released twice")
-
-    var before = scheduler_for(env.zip.copy(), env.setup.copy())!
-    before.by_asking = true
-    before.restore_held_slot(slot.copy())
-    _ = drive_scheduler(mut before, mut w, disk, mut seen)
-    before.unwant_decorated(pos.x, pos.z)
-    assert(before.parked().len() == 1)
-    var renewed = before.renewed()
-    disk.insert(key, Saved.Decorated(written_and_read(env.format, data)))
-    renewed.want_decorated(pos.x, pos.z, true)
-    resumed.want_decorated(pos.x, pos.z, true)
-    _ = drive_scheduler(mut renewed, mut w, disk, mut seen)
-    _ = drive_scheduler(mut resumed, mut w, disk, mut seen)
-    let expected = renewed.take_snapshot()!
-    let actual = resumed.take_snapshot()!
-    assert(actual.made.filled.state_at(0) == marker, "old decoration reused after release")
-    same_held_chunk(actual, expected)
-    assert(resumed.take_snapshot() == none and renewed.take_snapshot() == none)
-}
-
 fn test_restore_held_and_evict_cold() {
     let env = load_overworld()
     var w = Worker.new(env.zip.copy(), env.setup.copy())!
@@ -237,15 +132,8 @@ fn test_restore_held_and_evict_cold() {
     }
     var raw_starts = Map<i64, List<Start>>()
     _ = drive_scheduler(mut s1, mut w, Map<i64, Saved>(), mut raw_starts)
-    var snapshots = Map<i64, Parked>()
-    while let p = s1.take_snapshot() {
-        let key = chunk_key(p.x, p.z)
-        same_held_chunk(p, s1.snapshot_of(p.x, p.z)!)
-        snapshots.insert(key, p)
-    }
-    assert(snapshots.len() == 3usize)
-    var parked = s1.parked_slots()
-    var held = List<StoredParked>()
+    var parked = s1.parked()
+    var held = List<Parked>()
     var saved_disk = Map<i64, Saved>()
     let saved_biomes = s1.parked_biomes()
     for (bx, bz, _, _) in saved_biomes {
@@ -255,65 +143,20 @@ fn test_restore_held_and_evict_cold() {
     for (sx, sz, st) in saved_starts {
         _ = started_data(env.format, env.setup.table, sx, sz, -4, 24, st)
     }
-    while let slot = parked.pop() {
-        let k = chunk_key(slot.x, slot.z)
-        if slot.decorated and (k == chunk_key(0, 0) or k == chunk_key(0, 1) or k == chunk_key(1, 0)) {
-            same_held_chunk(snapshots[k], slot.copy().into_parked())
-            held.push(slot)
+    while let p = parked.pop() {
+        let k = chunk_key(p.x, p.z)
+        if p.decorated and (k == chunk_key(0, 0) or k == chunk_key(0, 1) or k == chunk_key(1, 0)) {
+            held.push(p)
         } else {
-            let p = slot.into_parked()
             let d = parked_data(env.format, env.setup.table, p)
             saved_disk.insert(k, if p.decorated { Saved.Decorated(d) } else { Saved.Terrain(d) })
         }
     }
     assert(held.len() == 3usize, "expected 3 held decorated chunks")
 
-    test_saved_cold(env, mut w, held, raw_starts)
-    let control = held[0].copy().into_parked()
-    var imposter_sample = control.made.copy()
-    imposter_sample.imposter = true
-    imposter_sample.filled.set_state(0, 65535u32)
-    let want = imposter_sample.filled.states.copy()
-    let kept = StoredTerrain.keep(imposter_sample, true)
-    let imposter_snapshot = kept.copy().into_chunk()
-    var resumed = kept.into_chunk()
-    assert(imposter_snapshot.filled.states == want and resumed.filled.states == want)
-    resumed.filled.set_state(0, 70000u32)
-    let imposter_wide = StoredTerrain.keep(resumed, true).into_chunk()
-    assert(imposter_wide.filled.state_at(0) == 70000u32 and imposter_snapshot.filled.state_at(0) == 65535u32)
-    assert(imposter_wide.non_air == imposter_snapshot.non_air and imposter_wide.filled.marked == imposter_snapshot.filled.marked)
-
-    // Another renewal may happen before a held terrain is activated.
-    // Both the waiting slot and the next generation must keep the rows.
-    var waiting = scheduler_for(env.zip.copy(), env.setup.copy())!
-    waiting.restore_held_slot(held[0].copy())
-    same_held_chunk(control, waiting.snapshot_of(control.x, control.z)!)
-    var again = waiting.parked_slots()
-    assert(again.len() == 1usize)
-    same_held_chunk(control, again.pop()!.into_parked())
-
-    // Dense terrain stays ready through the first restoration. After a
-    // renewal with no intervening decoration, a poll may compact one slot.
-    var first = waiting.renewed()
-    first.restore_held(control.copy())
-    var seen = Map<i64, List<Start>>()
-    _ = drive_scheduler(mut first, mut w, saved_disk, mut seen)
-    assert(first.take_snapshot() == none)
-    var once = first.parked_slots()
-    assert(once.len() == 1usize)
-    var second = first.renewed()
-    second.restore_held_slot(once.pop()!)
-    _ = drive_scheduler(mut second, mut w, saved_disk, mut seen)
-    assert(second.take_snapshot() == none)
-    var twice = second.parked_slots()
-    assert(twice.len() == 1usize)
-    same_held_chunk(control, twice.pop()!.into_parked())
-
     var s2 = s1.renewed()
     while let p = held.pop() {
-        let (x, z) = (p.x, p.z)
-        s2.restore_held_slot(p)
-        same_held_chunk(snapshots[chunk_key(x, z)], s2.snapshot_of(x, z)!)
+        s2.restore_held(p)
     }
     for (x, z) in [(0, 0), (0, 1), (1, 0)] {
         s2.want(x, z)
