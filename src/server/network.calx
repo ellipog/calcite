@@ -10658,6 +10658,45 @@ pub struct PlayerHot {
     entered: u64 = 0
 }
 
+// A sender's view can follow a camera, and spectators receive changes too. Use sender
+// centers here, separately from the positions mobs use for targeting.
+struct BroadcastViews {
+    by_x: List<(i32, usize)> = []
+    reach: i32 = 0
+}
+
+impl BroadcastViews {
+    fn build(hot: List<PlayerHot>, slots: List<usize>, all_hot: bool) -> BroadcastViews {
+        var views = BroadcastViews()
+        if not all_hot or slots.len() <= 8 { return views }
+        views.by_x.reserve(slots.len())
+        for i in slots {
+            views.by_x.push((hot[i].sender_cx, i))
+            views.reach = views.reach.max(hot[i].sender_view + 2)
+        }
+        views.by_x.sort_by_key(|pair| pair.0)
+        if views.by_x[views.by_x.len() - 1].0 - views.by_x[0].0 <= views.reach { views.by_x.clear() }
+        return views
+    }
+
+    // Leave the full list alone without an index. Only sends need connection order.
+    fn select(self, x: i32, slots: mut List<usize>, sending: bool = false) {
+        if self.by_x.is_empty() { return }
+        slots.clear()
+        var lo = 0usize
+        var hi = self.by_x.len()
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            if self.by_x[mid].0 < x - self.reach { lo = mid + 1 } else { hi = mid }
+        }
+        while lo < self.by_x.len() and self.by_x[lo].0 <= x + self.reach {
+            slots.push(self.by_x[lo].1)
+            lo += 1
+        }
+        if sending { slots.sort() }
+    }
+}
+
 // A trusted local login that failed only the whitelist check. Never add it
 // to the user cache, which would let other commands resolve the new name.
 struct LocalRequest {
@@ -30500,13 +30539,16 @@ impl Network {
             return
         }
         let order = self.levels[d].take_broadcast_order()
+        let views = BroadcastViews.build(self.player_hot, hot_slots, all_hot)
+        var players = hot_slots.copy()
         var light_watched = OpenHashSet<i64>()
         if has_lights {
             for pos in self.levels[d].sendable_light_chunks() {
                 if all_hot and (pos.x < min_cx or pos.x > max_cx or pos.z < min_cz or pos.z > max_cz) {
                     continue
                 }
-                for i in hot_slots {
+                views.select(pos.x, mut players)
+                for i in players {
                     if i < n_hot {
                         let ph = self.player_hot[i]
                         if ph.valid and ph.sender_all_sent {
@@ -30543,7 +30585,8 @@ impl Network {
                 if all_hot and (pos.x < min_cx or pos.x > max_cx or pos.z < min_cz or pos.z > max_cz) {
                     continue
                 }
-                for i in hot_slots {
+                views.select(pos.x, mut players)
+                for i in players {
                     if i < n_hot {
                         let ph = self.player_hot[i]
                         if ph.valid and ph.sender_all_sent {
@@ -30573,7 +30616,8 @@ impl Network {
         var held_watched = OpenHashSet<i64>()
         if has_held and not hot_slots.is_empty() {
             for pos in self.levels[d].held_change_chunks() {
-                for i in hot_slots {
+                views.select(pos.x, mut players)
+                for i in players {
                     if let cx_cb = self.connections[i] {
                         if let c = cx_cb.value {
                             if self.chunk_tracked(c, pos) {
@@ -30589,7 +30633,6 @@ impl Network {
         if lights.is_empty() and changes.is_empty() and held.is_empty() {
             return
         }
-        let players = hot_slots
         var light_slots = List<LightChanges?>()
         var light_of = OpenHashMap<i64, usize>()
         while let lc = lights.pop() {
@@ -30607,6 +30650,7 @@ impl Network {
             changes_of[k].push(i)
         }
         for k in order {
+            views.select(forced_chunk(k).x, mut players, true)
             if let idx = light_of.get(k) {
                 if let lc = light_slots[idx].take() {
                     self.broadcast_light_change(lc, players)
@@ -30619,11 +30663,12 @@ impl Network {
             }
         }
         for i in 0usize..held.len() {
+            views.select(held[i].chunk.x, mut players, true)
             self.broadcast_block_change(held[i], players)
         }
         if self.levels[d].has_disguised() {
             let cells = self.levels[d].take_disguised()
-            self.owe_disguised(d, cells, players)
+            self.owe_disguised(d, cells, hot_slots)
         }
     }
 
@@ -184008,6 +184053,48 @@ fn replay_keeps_block_updates_from_an_empty_dimension() {
         assert(not server.levels[1].sendable(pos))
         server.levels[1].block_updated_from_air(32, 38, -31)
         assert(server.levels[1].has_held_changes() == retained, "recording and replay must both retain unwatched block updates")
+    }
+}
+
+@test
+fn broadcast_blocks_reaches_the_same_players_as_a_full_walk() {
+    let net = Net.new()!
+    let pos = ChunkPos { x: -17, z: 3 }
+    for (cold, held) in [(false, false), (true, false), (false, true), (true, true)] {
+        var server = network_for_test(Link.record(net))
+        if held {
+            server.levels[0].make_weather_ready_for_test(pos, true)
+        } else {
+            server.levels[0] = Level.new(4, 4)
+            server.levels[0].add_player(pos, 1)
+            server.levels[0].pump()
+        }
+        server.levels[0].track_broadcasts = true
+        var expected = List<usize>()
+        for (i, offset) in [200, 3, -15, 0, 9, -200, -2, 14, -13, 1, 0, -3, 0, 13].enumerate() {
+            server.take_connection(Conn.from_id(u32.wrap(i)), none, Outbox.new(), 0)
+            var con = server.take_conn(i)!
+            con.phase = Phase.Play
+            con.outbound = State.Play
+            con.player.entity_id = i32.wrap(i) + 1
+            con.player.dim = if i == 10 { 1 } else { 0 }
+            if i == 3 { con.player.mode = GameType.Spectator }
+            con.player.sender.move_to(ChunkPos { x: pos.x + offset, z: pos.z }, if i == 4 { 2 } else { 12 })
+            con.player.sender.mark_all()
+            if con.player.dim == 0 and server.chunk_tracked(con, pos) { expected.push(i) }
+            server.put_conn(i, con)
+        }
+        if cold { server.clear_player_hot(3) }
+        assert(not expected.is_empty() and expected.len() < server.connections.len())
+        server.levels[0].block_updated_from_air(pos.x * 16, 38, pos.z * 16)
+        assert(server.levels[0].has_held_changes() == held and server.levels[0].has_broadcast_chunks() != held)
+        server.broadcast_blocks(0)
+        var sent = List<usize>()
+        for i in 0..server.connections.len() {
+            if server.connections[i]!.value!.out.waiting() { sent.push(i) }
+        }
+        assert(sent == expected, "cold={cold}, held={held}: sent to {sent}, expected {expected}")
+        end_server(server)
     }
 }
 

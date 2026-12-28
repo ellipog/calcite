@@ -3216,6 +3216,67 @@ pub struct Looker {
     pub side: Allegiance = Allegiance()
 }
 
+/// Non-spectators in X order for distance checks and goals. Goals still visit candidates
+/// in level order so ties and the order of line-of-sight checks stay the same.
+pub struct PlayerOrder {
+    pub rows: List<(f64, f64, f64, usize)> = []
+    visibility: f64 = 1.0
+    tempts: u64 = 0
+}
+
+impl PlayerOrder {
+    pub fn build(players: List<Follower>) -> PlayerOrder {
+        var order = PlayerOrder()
+        order.rows.reserve(players.len())
+        for (i, p) in players.enumerate() {
+            if p.spectator { continue }
+            order.rows.push((p.x, p.y, p.z, i))
+            order.tempts |= p.tempts
+            // A mask can extend detection past the normal range. Follower.visibility caps it at ten.
+            if p.masks.any(|m| m.visibility > 1.0f32) or p.armor_cover > 1.0f32 { order.visibility = 10.0 }
+        }
+        order.rows.sort_by(|a, b| a.0.total_cmp(b.0))
+        return order
+    }
+
+    pub fn first(self, x: f64, reach: f64 = 0.0) -> usize {
+        var lo = 0usize
+        var hi = self.rows.len()
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            if x - self.rows[mid].0 > reach { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+}
+
+pub struct PlayerChoices {
+    pub count: usize
+    slots: List<usize> = []
+}
+
+impl PlayerChoices {
+    pub fn at(self, i: usize) -> usize { return if self.slots.is_empty() { i } else { self.slots[i] } }
+}
+
+pub fn player_choices(order: Shared<PlayerOrder>?, count: usize, x: f64, range: f64, tempting: u64 = 0) -> PlayerChoices {
+    let sorted = order else return PlayerChoices { count: count }
+    if tempting != 0 and sorted.value.tempts & tempting == 0 { return PlayerChoices { count: 0 } }
+    let reach = (range * sorted.value.visibility).max(2.0)
+    let first = sorted.value.first(x, reach)
+    // If most players are nearby, walking the original list beats sorting them back into order.
+    let middle = first + count / 2
+    if middle < sorted.value.rows.len() and sorted.value.rows[middle].0 - x <= reach { return PlayerChoices { count: count } }
+    var slots = List<usize>()
+    var i = first
+    while i < sorted.value.rows.len() and sorted.value.rows[i].0 - x <= reach {
+        slots.push(sorted.value.rows[i].3)
+        i += 1
+    }
+    slots.sort()
+    return PlayerChoices { count: slots.len(), slots: slots }
+}
+
 /// `getNearestPlayer(TargetingConditions, mob, x, y, z)` with `forNonCombat().range(range)`, from
 /// the mob's x and z and `from_y`, its eyes' for `LookAtPlayerGoal` and its feet's for
 /// `TemptGoal`: of `players`, in the level's order, those seen by anyone, alive and not spectating,
@@ -3224,33 +3285,39 @@ pub struct Looker {
 /// where `sight`, in its sight, as `sensing` remembers it for the tick; the nearest, the first of
 /// those as near.
 pub fn nearest_player<B: CollisionBlocks>(m: MovementStates, f: Facts, blocks: B, sensing: mut Sensing, who: Looker, players: List<Follower>, range: f64, from_y: f64, sight: bool, tempting: u64) -> i32? {
+    return nearest_player_in(m, f, blocks, mut sensing, who, players, range, from_y, sight, tempting, none)
+}
+
+pub fn nearest_player_in<B: CollisionBlocks>(m: MovementStates, f: Facts, blocks: B, sensing: mut Sensing, who: Looker, players: List<Follower>, range: f64, from_y: f64, sight: bool, tempting: u64, order: Shared<PlayerOrder>?) -> i32? {
     var best = -1.0
     var found: i32? = none
-    for p in players {
-        if p.id == who.id or p.spectator or p.dead {
+    let choices = player_choices(order, players.len(), who.x, range, tempting)
+    for i in 0..choices.count {
+        let pi = choices.at(i)
+        if players[pi].id == who.id or players[pi].spectator or players[pi].dead {
             continue
         }
-        if tempting != 0u64 and p.tempts & tempting == 0u64 {
+        if tempting != 0u64 and players[pi].tempts & tempting == 0u64 {
             continue
         }
-        let visibility = p.visibility(who.kind)
+        let visibility = players[pi].visibility(who.kind)
         let seen_within = if range * visibility > 2.0 { range * visibility } else { 2.0 }
-        let fx = who.x - p.x
-        let fy = who.y - p.y
-        let fz = who.z - p.z
+        let fx = who.x - players[pi].x
+        let fy = who.y - players[pi].y
+        let fz = who.z - players[pi].z
         if fx * fx + fy * fy + fz * fz > seen_within * seen_within {
             continue
         }
-        if sight and not sees_player(m, f, blocks, mut sensing, who, p) {
+        if sight and not sees_player(m, f, blocks, mut sensing, who, players[pi]) {
             continue
         }
-        let ex = p.x - who.x
-        let ey = p.y - from_y
-        let ez = p.z - who.z
+        let ex = players[pi].x - who.x
+        let ey = players[pi].y - from_y
+        let ez = players[pi].z - who.z
         let d = ex * ex + ey * ey + ez * ez
         if best == -1.0 or d < best {
             best = d
-            found = some(p.id)
+            found = some(players[pi].id)
         }
     }
     return found
@@ -3324,40 +3391,46 @@ pub fn nearest_enemy<B: CollisionBlocks>(m: MovementStates, f: Facts, blocks: B,
 /// `TargetingConditions.forCombat().range(range)`: as `nearest_enemy` has them, but none where
 /// it's `peaceful`, `canAttack`, and the nearest from its feet.
 pub fn nearest_avoided<B: CollisionBlocks>(m: MovementStates, f: Facts, blocks: B, sensing: mut Sensing, who: Looker, players: List<Follower>, range: f64, near: Aabb, peaceful: bool, fox_trust: ((i64, i64)?, (i64, i64)?)? = none) -> i32? {
+    return nearest_avoided_in(m, f, blocks, mut sensing, who, players, range, near, peaceful, fox_trust, none)
+}
+
+pub fn nearest_avoided_in<B: CollisionBlocks>(m: MovementStates, f: Facts, blocks: B, sensing: mut Sensing, who: Looker, players: List<Follower>, range: f64, near: Aabb, peaceful: bool, fox_trust: ((i64, i64)?, (i64, i64)?)?, order: Shared<PlayerOrder>?) -> i32? {
     if peaceful {
         return none
     }
     var best = -1.0
     var found: i32? = none
-    for p in players {
-        if p.id == who.id or p.spectator or p.dead or not p.enemy or who.side.allied(p.side) {
+    let choices = player_choices(order, players.len(), who.x, range)
+    for i in 0..choices.count {
+        let pi = choices.at(i)
+        if players[pi].id == who.id or players[pi].spectator or players[pi].dead or not players[pi].enemy or who.side.allied(players[pi].side) {
             continue
         }
         if let (first, second) = fox_trust {
-            if p.discrete or (p.uuid != none and (p.uuid == first or p.uuid == second)) {
+            if players[pi].discrete or (players[pi].uuid != none and (players[pi].uuid == first or players[pi].uuid == second)) {
                 continue
             }
         }
         let half = 0.3
-        let b = p.bounds ?? Aabb { min_x: p.x - half, min_y: p.y, min_z: p.z - half, max_x: p.x + half, max_y: p.y + f64(p.height), max_z: p.z + half }
+        let b = players[pi].bounds ?? Aabb { min_x: players[pi].x - half, min_y: players[pi].y, min_z: players[pi].z - half, max_x: players[pi].x + half, max_y: players[pi].y + f64(players[pi].height), max_z: players[pi].z + half }
         if not b.intersects(near.min_x, near.min_y, near.min_z, near.max_x, near.max_y, near.max_z) {
             continue
         }
-        let visibility = p.visibility(who.kind)
+        let visibility = players[pi].visibility(who.kind)
         let seen_within = if range * visibility > 2.0 { range * visibility } else { 2.0 }
-        let fx = who.x - p.x
-        let fy = who.y - p.y
-        let fz = who.z - p.z
+        let fx = who.x - players[pi].x
+        let fy = who.y - players[pi].y
+        let fz = who.z - players[pi].z
         let d = fx * fx + fy * fy + fz * fz
         if d > seen_within * seen_within {
             continue
         }
-        if not sees_player(m, f, blocks, mut sensing, who, p) {
+        if not sees_player(m, f, blocks, mut sensing, who, players[pi]) {
             continue
         }
         if best == -1.0 or d < best {
             best = d
-            found = some(p.id)
+            found = some(players[pi].id)
         }
     }
     return found
