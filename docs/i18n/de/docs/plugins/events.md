@@ -607,7 +607,7 @@ Schließe das Menü mit `inventory_close_virtual(player, view)`. Verwirf die Ans
 | `"projectile_fired"` | Nein | `player`, `hand`, `item`, `ammo`?, `projectile`, `shot`, `index` |
 | `"projectile_hit"` | Ja | `projectile`, `entity`?, `pos`?, `face`? |
 | `"projectile_launch"` | Ja | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`* |
-| `"projectile_hit"` | Ja | `projectile`, `entity`?, `pos`? |
+| `"projectile_prepare"` | Ja | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | Ja | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`?, `fire`*?, `gone`? |
 | `"explosion_blocks"` | Ja | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`?, `gone`? |
 | `"entity_target"` | Ja | `entity`, `target`*? |
