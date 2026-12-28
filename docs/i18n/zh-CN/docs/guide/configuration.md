@@ -193,7 +193,9 @@ Legacy x86-64-v2 构建（见[下载每夜构建](start.md#download-a-nightly)�
 
 插件可以向选定的玩家显示虚拟界面，而不更改世界记分板。
 
-默认设置 `plugin-reload-registry-policy=refuse` 要求使用 `/restart` 才能应用同步注册表的变更。设为 `reconfigure` 后，可以在不让玩家断线的情况下追加条目或对物品进行[兼容的修改](../plugins/registries.md#items-on-vanilla-clients)。现有 ID、方块状态范围和句柄保持不变。删除条目、进行不兼容的修改或更改网络钩子仍需 `/restart`。录制或回放期间不允许重载。
+默认设置 `plugin-reload-registry-policy=refuse` 要求使用 `/restart` 才能应用同步注册表的变更。设为 `reconfigure` 后，可以在不让玩家断线的情况下追加条目或对物品进行[兼容的修改](../plugins/registries.md#items-on-vanilla-clients)。现有 ID、方块状态范围和句柄保持不变。删除或替换插件自身配方以外的条目、进行不兼容的修改或更改网络钩子仍需 `/restart`。录制或回放期间不允许重载。
+
+使用 `reconfigure` 时，插件可以在执行 `/plugin reload` 时新增、修改或移除自己的[配方](../plugins/registries.md#recipes)。如果只有配方发生变化，玩家可继续游戏，客户端无需重新配置。
 
 [在线重载](../plugins/reloading.md#services)导出服务的插件时，服务器还会检查新版本能否保留调用方正在使用的句柄。
 
