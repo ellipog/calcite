@@ -230,6 +230,21 @@ pub struct Bull {
 
 限制：`distance` 为 1 到 64，`interval` 为 0 到 1,200 刻，`chance` 为 0 到 1，一个类型最多列出 32 个 goal。超出任何一项的类型都不会被注册，返回 `bad_argument`。
 
+### 刷怪蛋和刷怪笼 {#spawn-eggs-and-spawners}
+
+从 Calcite 1.2 起，刷怪蛋、刷怪笼和试炼刷怪笼可以使用插件中 `summonable` 类型的 ID，与原版类型相同。不是 `summonable` 的类型不会出现。
+
+```
+/give @s pig_spawn_egg[entity_data={id:"brutes:brute"}]
+/setblock ~ ~ ~ spawner{SpawnData:{entity:{id:"brutes:brute"}}}
+```
+
+- **生物**出现的条件与基础生物相同：以僵尸为基础的生物在刷怪笼处需要黑暗，在和平难度下它的刷怪蛋不起作用。其他类型只需要能容纳其大小的空间。
+- **`MaxNearbyEntities`** 计算的是它自己类型的实体，而不是基础生物的。
+- **鼠标中键**会给创造模式玩家基础生物的刷怪蛋，其中带有该生物自己的 ID。
+- **原版客户端**收到的是基础生物或 `template`，两者都没有时是 `minecraft:marker`。此时刷怪蛋的 `custom_data` 中以 `"calcite:entity"` 保存该类型的 ID。这个键属于服务器，请不要自行设置。
+- **没有你的插件时**，刷怪笼会保留该类型并等待，刷怪蛋则会失去它，此后就是普通的刷怪蛋。
+
 ### 插件未加载时 {#while-the-plugin-isnt-loaded}
 
 无论出于什么原因，只要你的插件没有加载，其类型的已保存实体就会留在世界存档中。它们不在世界里：玩家看不到，选择器找不到，生物上限也不会计入。插件恢复后，它们会带着原有的一切回来。

@@ -230,6 +230,21 @@ Each takes a `priority` from 0 to 1,000, lowest first, and these keys:
 
 The limits: `distance` is 1 to 64, `interval` 0 to 1,200 ticks and `chance` 0 to 1, and a type lists at most 32 goals. A type that goes past one isn't registered: `bad_argument`.
 
+### Spawn eggs and spawners
+
+Spawn eggs, spawners and trial spawners take the ID of your plugin's `summonable` types as they take a vanilla type's, from Calcite 1.2. One that isn't `summonable` doesn't come.
+
+```
+/give @s pig_spawn_egg[entity_data={id:"brutes:brute"}]
+/setblock ~ ~ ~ spawner{SpawnData:{entity:{id:"brutes:brute"}}}
+```
+
+- **A mob** comes where its base would: one made on a zombie needs the dark at a spawner, and its egg does nothing in peaceful. Any other type only needs room for its size.
+- **`MaxNearbyEntities`** counts entities of its own type, not of its base.
+- **The middle mouse button** gives a creative player the base's egg with the mob's own ID.
+- **Vanilla clients** are sent the base or the `template`, or `minecraft:marker` without one. An egg then has the type's ID in `custom_data` as `"calcite:entity"`, which is the server's, so don't set it.
+- **Without your plugin,** a spawner keeps the type and waits, while an egg loses it and is a plain one from then on.
+
 ### While the plugin isn't loaded
 
 If your plugin isn't loaded, for whatever reason, the saved entities of its types stay in the world's save. They aren't in the world: players don't see them, selectors don't find them and mob caps don't count them. They come back when the plugin does, with everything they had.

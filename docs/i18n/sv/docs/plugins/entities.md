@@ -230,6 +230,21 @@ Varje mål har en `priority` från 0 till 1 000, där den lägsta går först, o
 
 Gränserna: `distance` är 1 till 64, `interval` 0 till 1 200 tick och `chance` 0 till 1, och en typ kan ha högst 32 mål. En typ som går över någon av dem registreras inte: `bad_argument`.
 
+### Spawnägg och spawners {#spawn-eggs-and-spawners}
+
+Spawnägg, spawners och prövningsspawners tar ID:t för din plugins `summonable`-typer som de tar en vanillatyps, från Calcite 1.2. En som inte är `summonable` kommer inte.
+
+```
+/give @s pig_spawn_egg[entity_data={id:"brutes:brute"}]
+/setblock ~ ~ ~ spawner{SpawnData:{entity:{id:"brutes:brute"}}}
+```
+
+- **En mobb** kommer där dess bas skulle: en som är gjord på en zombie behöver mörker vid en spawner, och dess ägg gör ingenting på fredligt. Alla andra typer behöver bara plats för sin storlek.
+- **`MaxNearbyEntities`** räknar entiteter av dess egen typ, inte av basens.
+- **Den mittersta musknappen** ger en spelare i kreativt läge basens ägg med mobbens eget ID.
+- **Vanillaklienter** får basen eller `template`, eller `minecraft:marker` utan någon av dem. Ett ägg har då typens ID i `custom_data` som `"calcite:entity"`. Den nyckeln är serverns, så sätt den inte själv.
+- **Utan din plugin** behåller en spawner typen och väntar, medan ett ägg förlorar den och är ett vanligt ägg från och med då.
+
 ### Medan pluginen inte är laddad {#while-the-plugin-isnt-loaded}
 
 Om din plugin inte är laddad, oavsett varför, ligger de sparade entiteterna av dess typer kvar i världens sparfiler. De finns inte i världen: spelarna ser dem inte, selektorer hittar dem inte och mobbgränserna räknar dem inte. De kommer tillbaka när pluginen gör det, med allt de hade.
