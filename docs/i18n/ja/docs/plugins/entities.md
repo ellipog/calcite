@@ -189,7 +189,7 @@ pub struct Brute {
 - **モブの上限**では、その `category`（既定はもとのモブのもの）で数えます。自然にはスポーンしません。
 - **クライアント**には、リマップでその種類を知っている場合を除き、もとのモブとして表示されます。
 
-この ID を受け取る呼び出しと取得、および `interact` コールバックは API 1.51 で追加されました。
+この ID を受け取る呼び出しと取得、および `interact` コールバックは API 1.49 で追加されました。
 
 属性はモブごとに保存されるため、定義を変えても影響するのはそのあとに作られたモブだけです。
 
@@ -226,7 +226,7 @@ pub struct Bull {
 | `HurtByTargetGoal` | `alert` false、同じ種類の仲間が加勢するかどうか |
 | `NearestAttackableTargetGoal` | `target` `minecraft:player`、`interval` 10、`must_see` true |
 
-`target` は `minecraft:player` かバニラのモブで、自分と同じ種類は対象になりません。速さは移動速度に掛ける倍率で、最大 3 です。これらのゴールはプラグインを呼び出さずに動きます。`goal_add`、`goal_remove`、`goal_move` も、ここにある名前で併用できます。`goals` は API 1.52 で追加されました。
+`target` は `minecraft:player` かバニラのモブで、自分と同じ種類は対象になりません。速さは移動速度に掛ける倍率で、最大 3 です。これらのゴールはプラグインを呼び出さずに動きます。`goal_add`、`goal_remove`、`goal_move` も、ここにある名前で併用できます。`goals` は API 1.50 で追加されました。
 
 制限：`distance` は 1 から 64、`interval` は 0 から 1,200 ティック、`chance` は 0 から 1 で、1 つのタイプに指定できるゴールは最大 32 個です。どれかを超えたタイプは登録されず、`bad_argument` になります。
 

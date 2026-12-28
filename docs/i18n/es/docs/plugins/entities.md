@@ -189,7 +189,7 @@ Además de `mob`, un tipo así admite `callbacks` (solo `interact`), `category`,
 - **Los límites de criaturas** la cuentan en su `category` (por defecto, la de la base). No aparece por sí sola.
 - **Los clientes** ven la base, salvo que conozcan el tipo por su remapeo.
 
-Las llamadas y reclamaciones que aceptan su ID y su callback `interact` llegaron con la API 1.51.
+Las llamadas y reclamaciones que aceptan su ID y su callback `interact` llegaron con la API 1.49.
 
 Los atributos se guardan con cada criatura, así que una definición cambiada solo afecta a las que se crean después.
 
@@ -226,7 +226,7 @@ Cada una lleva una `priority` de 0 a 1000, la más baja primero, y estas claves:
 | `HurtByTargetGoal` | `alert` false, si se suman otras de su clase |
 | `NearestAttackableTargetGoal` | `target` `minecraft:player`; `interval` 10; `must_see` true |
 
-`target` es `minecraft:player` o una de las criaturas de vanilla, y nunca incluye el propio tipo. Las velocidades multiplican su velocidad de movimiento, por 3 como máximo. Las metas funcionan sin llamar a tu plugin, y `goal_add`, `goal_remove` y `goal_move` actúan junto a ellas, con los nombres de aquí. `goals` llegó con la API 1.52.
+`target` es `minecraft:player` o una de las criaturas de vanilla, y nunca incluye el propio tipo. Las velocidades multiplican su velocidad de movimiento, por 3 como máximo. Las metas funcionan sin llamar a tu plugin, y `goal_add`, `goal_remove` y `goal_move` actúan junto a ellas, con los nombres de aquí. `goals` llegó con la API 1.50.
 
 Los límites: `distance` va de 1 a 64, `interval` de 0 a 1200 ticks y `chance` de 0 a 1, y un tipo lista 32 metas como máximo. Un tipo que se pasa de alguno no se registra: `bad_argument`.
 
