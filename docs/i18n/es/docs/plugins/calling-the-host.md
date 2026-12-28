@@ -77,7 +77,7 @@ Los registros se identifican con constantes `REGISTRY_*`. Un handle de `id_resol
 | --- | --- | --- |
 | `id_resolve` | Un handle para un ID con espacio de nombres, como `minecraft:stone`, en un registro. | `not_found` |
 | `id_name` | El ID con espacio de nombres de un handle. | `bad_handle` |
-| `id_in_tag` | Si una entrada está en una etiqueta, tal como la definen los paquetes de datos en ese momento. | `unsupported`, salvo para un bloque en una llamada del [proveedor `"feature"`](worldgen.md#feature-types). |
+| `id_in_tag` | Si una entrada está en una etiqueta, tal como la definen los paquetes de datos en ese momento. En un [callback de `"feature"`](worldgen.md#feature-types) solo se consultan bloques en la instantánea del registro del lugar de colocación. Si falta la etiqueta, devuelve `0`. | `bad_handle` para una entrada no válida y `wrong_phase` durante la carga. En el callback, `unsupported` para entradas que no sean bloques. Fuera de él, `unsupported` para `loot_table` y `dimension`, `bad_argument` para un ID de etiqueta no válido y `not_found` para una etiqueta desconocida. |
 | `block_state_resolve` | El ID en tiempo de ejecución de un estado de bloque escrito como lo escriben los comandos, como `minecraft:oak_stairs[facing=east]`. Las propiedades que se omiten toman su valor por defecto. | `not_found` si el bloque no existe. `bad_argument` si el texto no se puede leer. `wrong_phase` durante la carga para un bloque personalizado cuyos estados aún no se han dado. |
 | `block_state_name` | Un estado de bloque escrito con todas sus propiedades, como `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` después del último estado. |
 | `text_parse` | Un componente de texto, como NBT, a partir de marcado como `<green>Hi <bold>{name}`. `kit.Text.parse` lo envuelve. | `unsupported` en los hilos de trabajo de worldgen. |
@@ -115,7 +115,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 }
 ```
 
-Una llamada ve sus propios cambios al momento: los jugadores y entidades donde los movió, los bloques que puso, las entidades que creó o eliminó, y los objetos, modos de juego, habilidades, comida y experiencia que fijó. El daño, la curación, los efectos, los datos de entidades de bloque y los mapas de altura se ven en llamadas posteriores. El host aplica los cambios cuando la llamada vuelve, si terminó bien, y mueve a los jugadores al final del tick, tras cargar los chunks a los que llegan.
+Una llamada ve sus propios cambios al momento: los jugadores y entidades donde los movió, los bloques que puso, las entidades que creó o eliminó, y los objetos, modos de juego, habilidades, comida y experiencia que fijó. El daño, la curación, los efectos, los datos de entidades de bloque y los mapas de altura se ven en llamadas posteriores. En una llamada `whole_world`, en cambio, las consultas de altura cuentan los bloques puestos antes. El host aplica los cambios cuando la llamada vuelve, si terminó bien, y mueve a los jugadores al final del tick, tras cargar los chunks a los que llegan.
 
 | Llamada | Devuelve | Falla con |
 | --- | --- | --- |

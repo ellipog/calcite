@@ -107,6 +107,20 @@ An admin verifies a creator with Verify on the creator's page, or with the admin
 
 Store admin's MCP tab issues admin keys for `POST /mcp` on the site's hostname: at most three per admin, each shown once and valid for 30 days. A key works only while its account is in STORE_ADMINS, and the directory log records every admin MCP call. Revoke a key there, or end the account's sessions to revoke all of them.
 
+`verify_creator` and `unverify_creator` take the creator's GitHub account number, or the login they last signed in to the store with. A GitHub login can be renamed and then taken by somebody else, so check the account number and login in the answer. A login that several accounts signed in with is refused: use the account number, which `find_plugins` gives.
+
+An admin key can do what its admin can in Store admin, except make, list or revoke admin keys: those are made on the MCP tab alone. Its tools review releases and media, set the featured shelves, verify creators and manage webhooks. They also read what the store keeps about an upload (`get_upload`), a plugin (`get_plugin`) and a creator (`get_creator`). Each tool tells the AI's app whether it only reads, and whether what it does can't be undone.
+
+`force_handover` moves a plugin to another account without its owner's agreement, because the account was lost (`account_lost`), was compromised (`account_compromised`) or acted in bad faith (`bad_faith`). It takes the current owner's account number, and is refused with `changed` when somebody else owns the plugin. Check the account number and login of both accounts in the answer: an account that never signed in to the store has no login there. Another hand-over moves the plugin back, but not what this one removed: its CI repositories, and its images and trailers waiting for review.
+
+`add_webhook` and `rotate_webhook_secret` give the webhook's secret once, in their answer, so it ends up in the AI's conversation. Use the Webhooks tab when it shouldn't.
+
+## Featured shelves
+
+The Featured page in Store admin sets the shelves and the event on the store's front page. A shelf takes plugins and mod ports together. It needs one title, and its translations are optional.
+
+Over MCP, `find_plugins` finds published plugins by name, creator or ID, `get_featured` reads what's set, and `set_featured` replaces all of it. `set_featured` takes the `set_at` that `get_featured` gave, and is refused with `changed` when somebody has set the shelves since. Read them again before trying once more. The Featured page is refused in the same way: use Refresh, which drops what isn't saved.
+
 ## CI uploads
 
 The directory takes uploads from the `publish-plugin.yml` workflow only once `.env` has all three of these, followed by a deploy:

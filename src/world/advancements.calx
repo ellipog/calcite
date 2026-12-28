@@ -1137,6 +1137,10 @@ pub struct PlayerAdvancements {
     roots: JavaHashSet<Identifier> = JavaHashSet<Identifier>()
     first: bool = true
     listeners: Shared<JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<List<u8>>>>>>? = none
+    // The criteria listened for by the triggers whose listeners have changed since `using_default`
+    // ended, the player's own and not in `listeners`, so each change is made in place rather than
+    // to a copy of every listener of its trigger.
+    opened: JavaHashMap<String, JavaHashMap<Listener, Shared<List<u8>>>> = JavaHashMap<String, JavaHashMap<Listener, Shared<List<u8>>>>()
     using_default: bool = false
     /// The triggers with so few criteria left for the player as they were loaded that vanilla's map
     /// of them is smaller, so in another order. For those `listeners` has the player's own map,
@@ -1149,6 +1153,8 @@ pub struct PlayerAdvancements {
     muted_state: List<u8> = List<u8>()
     muted_counts: OpenHashMap<usize, usize> = OpenHashMap<usize, usize>()
     muted_gen: u64 = 1u64
+    // How many times a criterion's been listened for again, as only that adds a listener.
+    listen_gen: u64 = 0u64
 }
 
 impl PlayerAdvancements {
@@ -1544,23 +1550,31 @@ impl PlayerAdvancements {
     }
 
     fn listen(mut self, a: Advancements, i: usize, c: Criterion) {
+        self.listen_gen += 1u64
         if self.using_default {
             self.materialize_listeners()
         }
         let key = Listener { at: i, id: identifier(a.all[i].id), criterion: c.name.copy() }
-        var outer = if let cur = self.listeners {
-            cur.value.copy()
-        } else {
-            JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<List<u8>>>>>()
-        }
-        var map = if let existing = outer.remove(c.trigger) {
-            existing.value.copy()
-        } else {
-            JavaHashMap<Listener, Shared<List<u8>>>()
-        }
+        var map = self.open_trigger(c.trigger) ?? JavaHashMap<Listener, Shared<List<u8>>>()
         map.insert(key, criterion_conditions_nbt(c))
-        outer.insert(c.trigger.copy(), Shared(map))
+        self.opened.insert(c.trigger.copy(), map)
+    }
+
+    // The player's own listeners of `trigger`, taken out for the caller to change and put back in
+    // `opened`: copied from `listeners` the first time only, bins and order as they were. None
+    // where nothing's listened for.
+    fn open_trigger(mut self, trigger: String) -> JavaHashMap<Listener, Shared<List<u8>>>? {
+        if let map = self.opened.remove(trigger) {
+            return some(map)
+        }
+        let cur = self.listeners.copy() else return none
+        if not cur.value.contains(trigger) {
+            return none
+        }
+        var outer = cur.value.copy()
+        let found = outer.remove(trigger) else return none
         self.listeners = some(Shared(outer))
+        return some(found.value.copy())
     }
 
     fn unlisten(mut self, a: Advancements, i: usize, c: Criterion) {
@@ -1592,28 +1606,23 @@ impl PlayerAdvancements {
             }
             return
         }
-        let cur = self.listeners.copy() else return
-        if not cur.value.contains(c.trigger) {
-            return
-        }
-        let key = Listener { at: i, id: identifier(a.all[i].id), criterion: c.name.copy() }
-        if not cur.value[c.trigger].value.contains(key) {
-            return
-        }
-        var outer = cur.value.copy()
-        let found = outer.remove(c.trigger) else return
-        var map = found.value.copy()
-        _ = map.remove(key)
+        var map = self.open_trigger(c.trigger) else return
+        _ = map.remove(Listener { at: i, id: identifier(a.all[i].id), criterion: c.name.copy() })
         if not map.is_empty() {
-            outer.insert(c.trigger.copy(), Shared(map))
+            self.opened.insert(c.trigger.copy(), map)
         }
-        self.listeners = some(Shared(outer))
     }
 
     /// The criteria listened for with the trigger `trigger`, a whole ID, each with its
     /// conditions, in the order vanilla's `HashMap` goes over them.
     pub fn listening(self, trigger: String) -> List<(Listener, Tag)> {
         var out = List<(Listener, Tag)>()
+        if let mine = self.opened.find(trigger) {
+            for (k, v) in mine {
+                out.push((k.copy(), decode_conditions_nbt(v.value)))
+            }
+            return out
+        }
         let cur = self.listeners else return out
         if not cur.value.contains(trigger) {
             return out
@@ -1698,8 +1707,26 @@ impl PlayerAdvancements {
         return out
     }
 
+    /// Changed whenever a listener's added: while it's the same, they've only been taken away.
+    pub fn listen_version(self) -> u64 {
+        return self.listen_gen
+    }
+
+    /// Whether `key`, a criterion of `trigger`, is among those `listening` gives.
+    pub fn still_listening(self, trigger: str, key: Listener) -> bool {
+        if let mine = self.opened.find(trigger) {
+            return mine.contains(key)
+        }
+        let cur = self.listeners else return false
+        let mine = cur.value.find(trigger) else return false
+        return mine.value.contains(key) and not self.muted.contains(key)
+    }
+
     /// Whether the player started with any criterion of `trigger`, obtained since or not.
     pub fn listens_for(self, trigger: str) -> bool {
+        if self.opened.contains(trigger) {
+            return true
+        }
         let cur = self.listeners else return false
         return cur.value.contains(trigger)
     }
@@ -1707,6 +1734,12 @@ impl PlayerAdvancements {
     /// Keep the compact conditions intact for callers that already decoded them.
     pub fn listening_encoded(self, trigger: String) -> List<(Listener, Shared<List<u8>>)> {
         var out = List<(Listener, Shared<List<u8>>)>()
+        if let mine = self.opened.find(trigger) {
+            for (k, v) in mine {
+                out.push((k.copy(), v.copy()))
+            }
+            return out
+        }
         let cur = self.listeners else return out
         if not cur.value.contains(trigger) {
             return out
@@ -1725,12 +1758,19 @@ impl PlayerAdvancements {
     /// Decode to shared tags, sharing one empty compound for empty conditions.
     pub fn listening_shared(self, trigger: String) -> List<(Listener, Shared<Tag>)> {
         var out = List<(Listener, Shared<Tag>)>()
+        let empty = Shared(Tag.Compound(JavaHashMap<String, Tag>()))
+        if let mine = self.opened.find(trigger) {
+            for (k, v) in mine {
+                let tag = if v.value.is_empty() { empty.copy() } else { Shared(decode_conditions_nbt(v.value)) }
+                out.push((k.copy(), tag))
+            }
+            return out
+        }
         let cur = self.listeners else return out
         if not cur.value.contains(trigger) {
             return out
         }
         let has_muted = not self.muted.is_empty()
-        let empty = Shared(Tag.Compound(JavaHashMap<String, Tag>()))
         out.reserve(cur.value[trigger].value.len())
         for (k, v) in cur.value[trigger].value {
             if has_muted and self.muted.contains(k) {
@@ -1748,6 +1788,15 @@ impl PlayerAdvancements {
     /// so (CAL-227).
     pub fn listening_kept<A>(self, trigger: String, keep: fn(Tag, A) -> bool, arg: A) -> List<(Listener, Tag)> {
         var out = List<(Listener, Tag)>()
+        if let mine = self.opened.find(trigger) {
+            for (k, v) in mine {
+                let tag = decode_conditions_nbt(v.value)
+                if keep(tag, arg) {
+                    out.push((k.copy(), tag))
+                }
+            }
+            return out
+        }
         let cur = self.listeners else return out
         if not cur.value.contains(trigger) {
             return out

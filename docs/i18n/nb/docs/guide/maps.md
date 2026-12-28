@@ -52,7 +52,7 @@ Det tegner alt som er lagret av Oververdenen, sett ovenfra med nord øverst. Alt
 ./calcite --render-generator my_generator --seed 5 --area -512,-512,511,511
 ```
 
-Pluginen kopieres før den lastes, så ingenting i mappen dens endres. En plugin uten WebAssembly bygges fra kildekoden. Da trengs Calx, og SDK-en der pluginens `calx.toml` sier, ved siden av mappen dens eller i `plugins/sdk`. Koden i pluginen kjører deretter på maskinen din uten sandkasse, så bruk bare en du stoler på. Som på en server kan ikke et ferdigbygd native bibliotek generere terreng: se [Verdensgenerering](../plugins/worldgen.md#when-it-runs).
+Pluginen kopieres før den lastes, så ingenting i mappen dens endres. En plugin uten WebAssembly bygges fra kildekoden. Da trengs Calx, og SDK-en der pluginens `calx.toml` sier, ved siden av mappen dens eller i `plugins/sdk`. Koden i pluginen kjører deretter på maskinen din uten sandkasse, så bruk bare en du stoler på. Det samme gjelder en `.calcite`-fil med et native bibliotek og uten WebAssembly, som kjører det biblioteket.
 
 Chunkene lages slik `/pregen` lager dem, i en midlertidig mappe som fjernes etterpå. Spillets data hentes fra `cache` i mappen du står i, der en server legger dem. Er de ikke der, betyr `eula=true` i `eula.txt` at du godtar [Minecrafts EULA](https://aka.ms/MinecraftEULA), og da lastes de ned.
 
@@ -135,7 +135,7 @@ Alene gir det et isometrisk bilde med hele området i. Disse valgene hører til:
 | `--structures` | Tegner en boks rundt hver struktur og en rundt hver av delene. | Ingen bokser |
 | `--structure ID` | Viser én struktur og ingenting rundt den. | Hele området |
 
-- **Hver blokk har én farge,** den samme som på et kart, lysere på toppen enn på sidene. Det er ingen teksturer, lys eller skygger, og ingen mobber eller andre entiteter.
+- **Hver blokk har én farge,** den samme som på et kart, lysere på toppen enn på sidene. Det er ingen teksturer, lys eller skygger, og ingen mobs eller andre entiteter.
 - **Vann, glass, is og slim er gjennomsiktige,** like mye der de er tykke som der de er tynne.
 - **Vil du se hva som er i bakken,** tar du av toppen med `--y`, for eksempel `--y -64,30`.
 - **Vil du nærmere,** tegner du først med `--fov`. Da skrives det ut hvor kameraet står, og `--from` tar et sted videre derfra.

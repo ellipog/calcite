@@ -37,19 +37,22 @@ The site is then at http://localhost:3000. Under `next dev` it also serves two i
 |---|---|
 | `/` | `src/app/[locale]/page.tsx`, with numbers from `src/lib/data.ts`, the hot restart and crash measurements and the comparison with vanilla from `docs/hosting.md`'s tables, the compatibility search over the guide, the differences in `rig/differences/` and the protocol bot's scenarios in `src/rig/session.calx` (`compatibilityIndex()` in `src/lib/repo.ts`), the count of cases for each step of world generation from `cases/<probe>/*.json`, and the `/sethome` handler in `src/components/site/plugin-preview.tsx`, copied from `src/test/plugin_sdk.calx` |
 | `/benchmarks` | `src/lib/data.ts` |
+| `/minecraft-server-software` | `src/lib/i18n/compare.ts` and its translations, with the speeds from `src/lib/data.ts`. What it says about the other servers is looked up by hand, on the day in `CHECKED` |
 | `/docs` and `/docs/*` | `docs/guide/README.md` and the pages it lists, then `plugins/api/HOST_API.md` and the plugin guide pages it lists, then the plugin ABI reference in `docs/plugins/api/`, in the order its `README.md` lists them |
 | `/docs/plugins` | The plugins overview, in the docs frame: sections of `plugins/api/HOST_API.md` and `plugins/samples/README.md`, and the samples' code |
 | `/profile` and `/profile/*` | The profiler's viewer, `src/components/profile/`, and the profiles servers upload to `/api/profiles` |
 | `/plugins` and `/plugins/*` | The plugin directory's `/api/v1` routes: the plugins and mod ports, the creators, the Studio and the Admin pages, from `src/components/store/` |
 | `/download` | GitHub Releases (`src/lib/releases.ts`) and each build's `nightly.json`, which `.github/workflows/nightly.yml` publishes beside the archives, read at most every 5 minutes; shows dated nightlies (last 30 days) with changelogs plus maintenance builds for older Minecraft versions. Its setup is `src/components/site/setup/` and `src/lib/setup/`, with Calcite's own defaults from `src/server/config.calx` by way of `src/lib/data.ts` |
+| `/minecraft/<version>` | A page for each Minecraft version from 26.4.1 on that has a build, made from the same releases as `/download` ([Minecraft versions](#minecraft-versions)) |
+| `/minecraft-motd-editor`, `/server-properties-generator` and `/pregeneration-calculator` | The tools for people who run a server, any server: `src/components/site/tools/`, with their texts in `src/lib/i18n/tools.ts` and its translations. The first two are the parts of the download page's setup |
 
 ### Languages
 
-Every public page is in seven languages: English at its plain address, and `zh`, `ja`, `es`, `pt`, `nb` and `sv` under a prefix, such as `/ja/docs`. `next.config.ts` serves the plain addresses from `src/app/[locale]/` as `en`. The site's own text is in `src/lib/i18n/`: `server-*.ts` for what the server draws, `client-*.ts` for what runs in the browser, `store-*.ts` for the Store, and `profile.ts`, `profile-charts.ts` and `settings-docs.ts` with every language in one file. The `-en` files declare the types the others follow, so a key added there has to be added in every language. A docs page is read from its translation in `docs/i18n/` where there is one, and from the English file where there isn't.
+Every public page is in nine languages: English at its plain address, and `zh`, `ja`, `es`, `pt`, `nb`, `sv`, `de` and `pl` under a prefix, such as `/ja/docs`. `next.config.ts` serves the plain addresses from `src/app/[locale]/` as `en`. The site's own text is in `src/lib/i18n/`: `server-*.ts` for what the server draws, `client-*.ts` for what runs in the browser, `store-*.ts` for the Store, and `profile.ts`, `profile-charts.ts` and `settings-docs.ts` with every language in one file. The `-en` files declare the types the others follow, so a key added there has to be added in every language. A docs page is read from its translation in `docs/i18n/` where there is one, and from the English file where there isn't.
 
 ### Benchmark numbers
 
-`scripts/data.ts` writes `src/lib/data.ts` from `bench/results/*.json` (Linux 3-pass worldgen runs in `terralith-linux.json`, `others-linux.json`, `worldgen-linux.json`, `pumpkin-worldgen-linux.json` and `others-worldgen-linux.json`, plus the real-client flights in `client-linux.json` or `client-windows.json`) and from the light table in `bench/README.md`. If that table moves or changes shape the script stops with an error saying so, rather than build a page with wrong numbers. `src/lib/data.ts` is committed, so the site builds without running it, but `bun run build` always runs it first.
+`scripts/data.ts` writes `src/lib/data.ts` from `bench/results/*.json` (Linux 3-pass worldgen runs in `terralith-linux.json`, `others-linux.json`, `worldgen-linux.json`, `pumpkin-worldgen-linux.json` and `others-worldgen-linux.json`, plus the real-client flights in `client-linux.json` or `client-windows.json`, and the disk space a pregenerated chunk takes in `pregen-disk-linux.json`) and from the light table in `bench/README.md`. If that table moves or changes shape the script stops with an error saying so, rather than build a page with wrong numbers. `src/lib/data.ts` is committed, so the site builds without running it, but `bun run build` always runs it first.
 
 A newly recorded run (`calx bench/worldgen.calx --record`, `calx bench/client.calx --record`, etc.) shows on the site with the next build.
 
@@ -86,6 +89,18 @@ Beside the steps, sticky on a wide screen, the server is drawn as the game's ser
 The download is the real release archive with the files added, put together in the browser by `src/lib/setup/archive.ts`. GitHub's release downloads send no CORS headers either, so `/download/archive/[...path]` (`src/app/download/archive/[...path]/route.ts`) passes the archives through (resolving `/download/archive/<file>` to the latest dated nightly), and nothing the setup sets is sent to it. The zip's entries are copied as they're compressed, renamed from `calcite/` to the server's folder, and the files are stored after them with a new central directory. The tar.gz is unzipped with the browser's `DecompressionStream`, its headers renamed and their checksums made again, the files appended as ustar entries and the whole zipped again with `CompressionStream`. The executable's mode stays as it was. "Download settings only" zips the files alone, for a server that's already set up.
 
 "Copy a link to this setup" puts what differs from vanilla's defaults in the address's fragment, which a browser never sends to a server, as base64url JSON; the icon stays out, being too big for an address. Opening such a link fills the setup in and scrolls to it, each value checked against its type and range as it's read.
+
+The MOTD editor and the `server.properties` generator are made of the same parts: `appearance.tsx` for the MOTD and the icon, and `options.tsx` for the settings. Everything in those two files is vanilla's. Calcite's own settings, the login throttle and the dashboard, are only in `setup.tsx`, and `files()` without Calcite's defaults leaves `calcite.properties` out. The generator opens and copies the same links as the setup, so it can hand its settings to the download page.
+
+The pregeneration calculator counts chunks as `/pregen` does (`src/lib/pregen.ts`) and takes its speeds from `DATA.worldgen` and its disk space from `DATA.pregenDisk`.
+
+### Minecraft versions
+
+`src/lib/versions.ts` makes a page for every Minecraft version from 26.4.1 on that a nightly or a stable release on GitHub is for. The first build of a new version brings its page, in every language, its sitemap entry and its link on `/download` within about five minutes, without a deploy. The pages are drawn on each visit, since the versions aren't known when the site is built. `fetchMinecraftVersions()` in `src/lib/releases.ts` finds them, and the pages' texts are in `src/lib/i18n/versions.ts`.
+
+What changed in Calcite for a version and what's missing can go in `docs/versions/<version>.md`, with its translations in `docs/i18n/`. Each second-level heading becomes a section of the page. Without the file the page leaves those sections out. The file alone doesn't make a page.
+
+An older version's page says which version is newest and links to it. Its nightlies are deleted after 30 days, and it stays while its last stable release is among the 120 newest builds on GitHub. After that its address leads to the newest version's page. When GitHub doesn't answer, only the page of the version in `DEFAULT_RELEASE_LINE` can be drawn, without its builds, and the others give an error instead of a 404.
 
 ### The home page's world
 
@@ -216,4 +231,4 @@ The Store deployment uses `STORE_BUILD=public` to include the Store without the 
 
 Until `STORE_INDEXABLE=1` is set and deployed, Store pages say `noindex, nofollow` and the sitemap leaves the Store out. Creator Studio and the admin pages stay `noindex` either way.
 
-Outside the Store, pages are static except `/download`, which is regenerated in the background when it's more than 5 minutes old, and `/profile/[id]`, which is drawn on each visit.
+Outside the Store, pages are static except `/download`, which is regenerated in the background when it's more than 5 minutes old, and `/minecraft/[version]` and `/profile/[id]`, which are drawn on each visit.

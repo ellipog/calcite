@@ -274,7 +274,7 @@ int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t
 
 ## blocks_transform
 
-ブロック状態の直方体を反転し、次に回転します。位置と状態はバニラの構造物の配置に従います。プラグインのブロックは定義のとおりに回転するか、そのままです。ブロックの読み書きは行いません。バッファーにはブロックエンティティのデータもエンティティも含みません。リージョンの有効なレジストリがなければ `wrong_phase` を、直方体、バッファーの長さ、状態 ID、反転、回転が無効なら `bad_argument` を返します。
+直方体の範囲のブロック状態を反転してから回転します。位置と状態にはバニラの構造物配置と同じ規則を使いますが、バニラに上下逆はありません。ひっくり返すと、上と下、床と天井、上向きと下向きの両方があるブロックの状態は入れ替わり、ほかはそのままです。プラグインのブロックは定義のとおりに回転するか、そのままです。ワールドのブロックの読み書きは行いません。バッファにはブロックエンティティのデータもエンティティも含まれません。リージョンの有効なレジストリを利用できない場合は `wrong_phase`、範囲、バッファ長、状態 ID、反転または回転が不正な場合は `bad_argument` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -291,7 +291,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 | `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | 最初に適用する反転。 |
 | `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | 反転後に適用する回転。 |
 
-結果: `bytes`. 変換後の各座標が最小の角を起点とする `blocks_write` と同じ形式です。90° 回すと X と Z の長さが入れ替わります。Y は変わりません。
+結果: `bytes`. 変換後の各座標が最小の角を起点とする `blocks_write` と同じ形式です。90° 回すと X と Z の長さが入れ替わります。Y の長さは変わりません。
 
 ## break_blocks_as_player
 
@@ -353,3 +353,40 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 | `state` | `u32` | 実行時のブロック状態 ID。 |
 
 成功時は 0 を返します。
+
+## block_info
+
+バニラまたはプラグインのブロック状態がどのようなものかを取得します。ブロック、硬さ、光、液体、燃えやすさなどです。ワールドは不要で、同じ状態への答えはサーバーの稼働中ずっと同じです。状態でない数値には `bad_argument`、カスタムブロックがまだそろっていないロード中と、ストレージ呼び出しおよびワールド生成プロバイダーの `init` と `shutdown` では `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 435 | 1.39 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `state` | `u32` | 実行時のブロック状態 ID。 |
+
+結果: [`layout:BlockInfo`](types.md#blockinfo). その状態の情報。
+
+## block_shape
+
+ブロック状態の形を構成するボックスを取得します。特定のエンティティは想定せず、位置によるずれも加える前の形です。ワールドでは異なることがあります。花、竹、鍾乳石などは中心から少しずれ、足場と粉雪は調べる相手によって、開いたシュルカーボックスと移動中のピストンはブロックエンティティによって変わります。状態や `BlockShapeKind` でない数値には `bad_argument`、`block_info` が `wrong_phase` を返す場面では同じく `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 436 | 1.39 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `state` | `u32` | 実行時のブロック状態 ID。 |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | どの形か。 |
+
+結果: `bytes`. ボックスごとに 48 バイト。最小の角の X、Y、Z、続いて最大の角の X、Y、Z を、ブロックの最小の角からのブロック単位で、リトルエンディアンの `f64` で表します。形が空なら何も返しません。フェンスの当たり判定のように、ボックスがブロックの外に出ることもあります。
