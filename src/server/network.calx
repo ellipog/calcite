@@ -407,8 +407,8 @@ import world.mob.{MobOrder, OMINOUS_LAYERS, raiders_tagged, ominous_patterns, bo
 import world.sulfur.{Archetype, matching as sulfur_matching}
 import world.variants.{MobFacts, SpawnAt}
 import world.loot.{Attacked, context_float_exact, context_int_exact, provider_storages, provider_attributes, contents_can_grow, ItemKey, Burst, Located, LocatedEntry, Loot, LootEntity, LootParams, PostAttack, condition_holds, disk_blocks, disk_holds, distance_holds, doubles_match, doubles_match_sqr, enchanted_amount, equipment_drop_chance, item_entity_value, mob_experience as enchanted_experience, float_sample, ints_hold, inventory_may_hold, item_holds, item_may_hold, item_test_holds, place_holds, location_entries, located_entries_of, location_holds, piercing_entries, post_attack_until, hit_block_until, EffectCursor, random_sequence, state_holds, tick_entries, tick_holds, trade_sequence, weapon_effects, looted_entity, texts_to_resolve, spawned_until}
+import world.item_tracker.{DeltaStep, PathStep, TNT_TRACKING_RANGE, Tracker, Sent, cart_steps_bytes, delta_bytes, delta_rot_bytes, lp_vec3, lp_vec3_bytes, path_sync_bytes, section_of, steps_properties, write_delta}
 import world.light_again.{LightAgain, add_light}
-import world.item_tracker.{PathStep, TNT_TRACKING_RANGE, Tracker, Sent, cart_steps_bytes, delta_bytes, delta_rot_bytes, lp_vec3, lp_vec3_bytes, path_sync_bytes, section_of, steps_properties}
 import world.clip.{border_shape}
 import world.movement.{AXIS_Y, MovementStates, Mover, WHO_PLAYER, collide_along, collide_with, lit_campfire, meets, swept as swept_box}
 import world.path_ahead.{PathAhead, PathAsk, find_ahead, parse_paths_ahead}
@@ -27354,6 +27354,8 @@ impl Network {
                                 if tr.section_changed or ticking {
                                     tr.apply_predicted(pred_x, pred_y, pred_z)
                                     tr.send_living_state(px, py, pz, vx, vy, vz, yr, xr, yhr, og, false, ff, veh, List<i32>(), mut out)
+                                    // fast_player already checked both the player's data and attributes
+                                    if fast_ent_ok and not out.is_empty() { omit_empty_metadata(mut out) }
                                     tr.section_changed = false
                                     did_sync = true
                                     if not out.is_empty() and not tr.seen_by.is_empty() {
@@ -27409,7 +27411,7 @@ impl Network {
                             if let es_bx = es_opt {
                                 if let es = es_bx.value {
                                     if let tr = es.trackers.find(id) {
-                                        if fast_ent_ok and has_player_viewers and tr.seen_slots.len() == tr.seen_by.len() {
+                                        if not p_fast_bits and fast_ent_ok and has_player_viewers and tr.seen_slots.len() == tr.seen_by.len() {
                                             var has_vel = false
                                             for s in out {
                                                 if let Sent.Velocity(_, _, _) = s {
@@ -27547,6 +27549,10 @@ impl Network {
                         if not idle {
                             if id_handled {
                                 handled = true
+                                // the tracker has packed its data and taken its synced attributes by now
+                                if fast_ent_ok and not out.is_empty() and pk == none and at.is_empty() {
+                                    omit_empty_metadata(mut out)
+                                }
                                 packed_dirty = pk
                                 attrs_dirty = at
                                 if has_players and not out.is_empty() and not tr.seen_by.is_empty() {
@@ -27591,7 +27597,7 @@ impl Network {
                         if let es_bx = es_opt {
                             if let es = es_bx.value {
                                 if let tr = es.trackers.find(id) {
-                                    if fast_ent_ok and tr.seen_slots.len() == tr.seen_by.len() {
+                                    if not e_fast_bits and fast_ent_ok and tr.seen_slots.len() == tr.seen_by.len() {
                                         let (last_pid, ret_pkt) = try_preframe_sent_list(id, out, fast_threshold, fast_pkt_buf, mut fast_f_buf)
                                         fast_pkt_buf = ret_pkt
                                         if last_pid >= 0 and not fast_f_buf.is_empty() {
@@ -179455,6 +179461,15 @@ fn write_motion(w: mut Writer, id: i32, x: f64, y: f64, z: f64) -> i32 {
     return pid
 }
 
+// Sent.Dirty marks where metadata and attributes belong, even when neither has a packet
+// only remove an empty marker so actual changes still force an ordered flush and normal send
+fn omit_empty_metadata(out: mut List<Sent>) {
+    out.retain(|s| match s {
+        Sent.Dirty => false,
+        _ => true,
+    })
+}
+
 fn try_preframe_sent_list(id: i32, out: List<Sent>, threshold: i32, pkt_buf: own List<u8>, f: mut List<u8>) -> (i32, List<u8>) {
     f.clear()
     var last_pid: i32 = -1
@@ -179471,6 +179486,23 @@ fn try_preframe_sent_list(id: i32, out: List<Sent>, threshold: i32, pkt_buf: own
             Sent.PosRot(a, b, c, yr, xr, ground) => {
                 pid = ClientboundMoveEntityPosRot.id(State.Play)
                 write_packet(ClientboundMoveEntityPosRot { entity_id: id, properties: if ground { 1 } else { 0 }, dx: a, dy: b, dz: c, y_rot: yr, x_rot: xr }, State.Play, mut w)
+            },
+            // the variable part is @rest, so it can go straight into the reusable packet writer
+            Sent.StepsPos(steps, immediate, ground) => {
+                pid = ClientboundMoveEntitySteps.id(State.Play)
+                write_packet(ClientboundMoveEntitySteps { entity_id: id, properties: steps_properties(steps.len(), ground), steps: [] }, State.Play, mut w)
+                write_delta(mut w, steps, immediate)
+            },
+            Sent.StepsPosRot(steps, immediate, yr, xr, ground) => {
+                pid = ClientboundMoveEntityStepsRot.id(State.Play)
+                write_packet(ClientboundMoveEntityStepsRot { entity_id: id, properties: steps_properties(steps.len(), ground), body: [] }, State.Play, mut w)
+                write_delta(mut w, steps, immediate)
+                w.i8(yr)
+                w.i8(xr)
+            },
+            Sent.StepsSync(path, immediate, yr, xr, yhr, ground) => {
+                pid = ClientboundEntityPathSync.id(State.Play)
+                write_packet(ClientboundEntityPathSync { entity_id: id, body: path_sync_bytes(path, immediate, yr, xr, yhr, ground) }, State.Play, mut w)
             },
             Sent.Rot(yr, xr, ground) => {
                 pid = ClientboundMoveEntityRot.id(State.Play)
@@ -181024,6 +181056,40 @@ fn encrypted_server(net: Net, behind: bool) -> (Network, usize, CipherClient) {
 // An entity's event, which each of the fan-out's paths sends as it is, numbered by its entity.
 fn numbered_event(n: i32) -> List<u8> {
     return encode_play(ClientboundEntityEvent { entity_id: n, event: 3 })
+}
+
+@test
+fn stepped_updates_match_the_regular_sender() {
+    let net = Net.new()!
+    var server = network_for_test(Link.live(net))
+    let delta = DeltaStep { ticks: 2, xa: -4096, ya: 0, za: 17 }
+    let positions = [
+        Sent.StepsPos([delta, DeltaStep { ticks: 1, xa: 21, ya: -9, za: 0 }], true, false),
+        Sent.StepsPosRot([delta], false, -100, 91, true),
+        Sent.StepsSync([PathStep { x: 0.5, y: 66.0, z: 8.5, ticks: 3 }], true, 10.0f32, 0.0f32, -40.0f32, false),
+    ]
+    var frames = List<u8>()
+    for pos in positions {
+        var updates: List<Sent> = [Sent.Motion(0.1, 0.0, -0.5), pos.copy(), Sent.Dirty, Sent.Head(-45)]
+        // a real metadata update must keep its place between the move and head turn
+        let (dirty, _) = try_preframe_sent_list(257, updates, 256, [], mut frames)
+        assert(dirty < 0)
+        var expected = List<u8>()
+        for s in updates {
+            if let Sent.Dirty = s { continue }
+            expected.extend(preframe_plain(server.sent_packet(257, s), 256)!)
+        }
+        omit_empty_metadata(mut updates)
+        let (always_compressed, scratch) = try_preframe_sent_list(257, updates, 0, [], mut frames)
+        assert(always_compressed < 0)
+        // even after a short packet, one at the threshold leaves the whole list to the regular sender
+        let threshold = i32.wrap(server.sent_packet(257, pos).len())
+        let (compressed, buf) = try_preframe_sent_list(257, [Sent.Head(0), pos.copy()], threshold, scratch, mut frames)
+        assert(compressed < 0)
+        let (last, _) = try_preframe_sent_list(257, updates, 256, buf, mut frames)
+        assert(last == ClientboundRotateHead.id(State.Play) and frames == expected)
+    }
+    end_server(server)
 }
 
 // CAL-1873: an encrypted player, as every one that joins an online-mode server is, is sent what
