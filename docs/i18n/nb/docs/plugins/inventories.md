@@ -50,7 +50,7 @@ Inventaret har 41 plasser. 0 til 8 er hotbaren, 9 til 35 er resten av hovedinven
 | `player_inventory(player)` | Spillerens inventar. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | Antall plasser, 41. | `stale_handle` for et handle fra et annet kall eller en spiller som har logget ut. `out_of_region`. |
 | `inventory_get(inventory, slot)` | Stabelen på plassen som NBT, eller en tom bytesekvens hvis plassen er tom. | `bad_argument` for en plass etter 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Legger en stabel på plassen eller tømmer den ved en tom bytesekvens. Krever `world_write`. | `bad_argument` for en plass etter 40, en stabel uten `id` som streng eller komponenter som ikke passer med kodekene. `bad_layout` hvis `item` ikke er NBT. `conflict` etter `player_grant_items` i samme kall. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Legger en stabel på plassen eller tømmer den ved en tom bytesekvens. Krever `world_write`. | `bad_argument` for en plass etter 40, en stabel uten `id` som streng eller komponenter som ikke passer med kodekene. `bad_layout` hvis `item` ikke er NBT. `conflict` etter `player_grant_items` eller `player_item_transaction` i samme kall. `stale_handle`, `out_of_region`. |
 
 Disse kallene virker også på andre inventarer. Inventaret en håndterer for `"container_open"` får, kan endres. De fra `"inventory_click"`, `"virtual_menu"` og `"container_close"` er skrivebeskyttet, så `inventory_set` gir `denied`. En [virtuell beholder](#virtual-containers) kan brukes så lenge kallet som åpnet den, kjører. Alle disse har egne størrelser, så sjekk med `inventory_size`.
 
@@ -268,6 +268,31 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 Den ber om `commands`, `events`, `persistence`, `virtual` og `world_write`. På siden [Hendelser](events.md#blocks-items-and-inventories) kan du lese mer om fasene og om hvordan `"inventory_click"` kan stoppe et klikk først. Et nytt klikk som ble sendt før klienten så resultatet av det første, går ikke videre til pluginen. Serveren sender i stedet vinduet på nytt.
 
 Skal spillere kunne legge items i et slikt vindu, kaller du `inventory_set_virtual_interactive` etter `inventory_track_virtual`. For de to øverste radene i en kiste er både `put` og `take` `(1u64 << 18) - 1`, og alle andre plasser er fortsatt knapper. Items flyttes der som i en kiste, og `"virtual_menu"` kommer etter hvert klikk med plassene slik klikket etterlot dem. Det som ligger i de plassene, er pluginens, så lagre det ved hvert klikk. Når vinduet lukkes, får spillerne bare tilbake det markøren holder, og `closed` har plassene en gang til.
+
+## Bruke gjenstander og gi belønninger {#spending-items-and-giving-rewards}
+
+Med `world_write` kan en regionkommando fra spilleren bruke én ladning og gi en belønning samtidig. Eksemplet bruker `spend` fra amuletten ovenfor. I `player_use_item` må den første behandleren som setter `handled` til true, endre plassen som ble brukt. En bedt ventetid gjelder da den opprinnelige gjenstanden.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{new_item}
+
+fn exchange(ctx: RegionCtx, player: Player, slot: u32, sequence: i64) ! AbiError {
+    let bag = try ctx.player_inventory(player)
+    let before = try ctx.inventory_get(bag, slot)
+    let after = (try spend(ctx, before.copy())) else return
+    let reward = try new_item("apple")
+    var plan = ItemTransaction.new()
+    try plan.replace(slot, before, after)
+    try plan.reward(try reward.build(ctx))
+    try ctx.player_item_transaction(player, sequence, try plan.build())
+}
+```
+
+`replace` sammenligner hele stabelen, også antall og private komponenter. Tomme byte på hver side betyr tom plass. Hver plass kan angis én gang. Belønninger legges på plassene 0 til 35 etter alle utskiftingene. En utdatert stabel eller et feil nummer gir `conflict`. Hvis ikke alt får plass, gir kallet `denied` og ingenting endres. En feilmelding som svar, avbrutt bruk eller endringer i inventaret i mellomtiden forkaster planen.
+
+Start med `player_item_sequence(player)` pluss én. Ha bare én uavklart forespørsel per programtillegg og spiller. Prøv på nytt med samme nummer og kontroller det i et senere kall. Nummeret lagres sammen med inventaret. Et krasj før lagring eller gjenoppretting av en eldre spillerfil kan tilbakestille begge deler. Oppføringer i programtillegget, kommandoer og eksterne betalinger er atskilt.
 
 ## Gi et helt utstyrssett {#giving-a-whole-kit}
 

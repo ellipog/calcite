@@ -50,7 +50,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_inventory(player)` | 玩家的物品栏。 | `out_of_region`、`stale_handle`。 |
 | `inventory_size(inventory)` | 槽位数，即 41。 | 句柄来自其他调用或玩家已离开时返回 `stale_handle`。`out_of_region`。 |
 | `inventory_get(inventory, slot)` | 槽位中的堆叠，格式为 NBT；空槽位为空字节。 | 槽位超过 40 时返回 `bad_argument`。`stale_handle`、`out_of_region`。 |
-| `inventory_set(inventory, slot, item)` | 将堆叠放入槽位，传入空字节时清空该槽位。需要 `world_write`。 | 槽位超过 40、堆叠没有字符串类型的 `id`，或组件与其编解码器不匹配时返回 `bad_argument`。`item` 不是 NBT 时返回 `bad_layout`。在同一调用中 `player_grant_items` 之后返回 `conflict`。`stale_handle`、`out_of_region`。 |
+| `inventory_set(inventory, slot, item)` | 将堆叠放入槽位，传入空字节时清空该槽位。需要 `world_write`。 | 槽位超过 40、堆叠没有字符串类型的 `id`，或组件与其编解码器不匹配时返回 `bad_argument`。`item` 不是 NBT 时返回 `bad_layout`。在同一调用中 `player_grant_items` 或 `player_item_transaction` 之后返回 `conflict`。`stale_handle`、`out_of_region`。 |
 
 这些调用也适用于其他物品栏：`"container_open"` 处理函数得到的物品栏，可以更改；`"inventory_click"`、`"virtual_menu"` 和 `"container_close"` 给出的只读物品栏（`inventory_set` 返回 `denied`）；以及[虚拟容器](#virtual-containers)，仅在打开它的调用运行期间有效。它们的大小各不相同，请用 `inventory_size` 查询。
 
@@ -268,6 +268,31 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 它申请 `commands`、`events`、`persistence`、`virtual` 和 `world_write`。[事件](events.md#blocks-items-and-inventories)进一步说明了各个阶段，以及 `"inventory_click"` 如何先一步阻止点击。如果客户端在看到第一次点击的结果之前又发送了第二次点击，第二次点击不会传给插件：服务器会改为重新发送界面。
 
 要让玩家在这样的界面中存放物品，请在 `inventory_track_virtual` 之后调用 `inventory_set_virtual_interactive`。对于箱子的前两行，`put` 和 `take` 都是 `(1u64 << 18) - 1`，其余槽位仍是按钮。物品在其中的移动方式与箱子相同，每次点击后都会触发 `"virtual_menu"`，并带有点击后的槽位。这些槽位中的物品属于插件，因此请在每次点击时保存。关闭界面只会把光标上的物品还给玩家，`closed` 会再次给出这些槽位。
+
+## 消耗物品并发放奖励 {#spending-items-and-giving-rewards}
+
+有了 `world_write`，玩家的区域命令可以同时消耗一次充能并发放奖励。本例使用上文护符示例中的 `spend`。在 `player_use_item` 中，第一个将 `handled` 设为 true 的处理程序必须改变所用槽位的内容。请求的冷却时间会应用于原物品。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{new_item}
+
+fn exchange(ctx: RegionCtx, player: Player, slot: u32, sequence: i64) ! AbiError {
+    let bag = try ctx.player_inventory(player)
+    let before = try ctx.inventory_get(bag, slot)
+    let after = (try spend(ctx, before.copy())) else return
+    let reward = try new_item("apple")
+    var plan = ItemTransaction.new()
+    try plan.replace(slot, before, after)
+    try plan.reward(try reward.build(ctx))
+    try ctx.player_item_transaction(player, sequence, try plan.build())
+}
+```
+
+`replace` 会比较整个物品堆，包括数量和私有组件。替换前后都用空字节序列表示空槽位。每个槽位只能出现一次。所有替换完成后，奖励放入 0 到 35 号槽位。物品堆或编号过期时返回 `conflict`。只要有一件物品放不下，调用就会返回 `denied`，且不会做任何更改。如果命令返回错误、使用被取消或物品栏在此期间发生变化，计划就会被丢弃。
+
+从 `player_item_sequence(player)` 加一开始。每个插件对每位玩家只保留一个待确认的请求。重试时使用相同编号，并在后续调用中确认。编号和物品栏一起保存。保存前发生崩溃或恢复旧的玩家文件都可能让两者同时回滚。插件记录、命令和外部付款单独处理。
 
 ## 发放完整礼包 {#giving-a-whole-kit}
 

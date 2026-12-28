@@ -50,7 +50,7 @@ A player's inventory has 41 slots: 0 to 8 the hotbar, 9 to 35 the rest, 36 to 39
 | `player_inventory(player)` | The player's inventory. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | The number of slots, 41. | `stale_handle` for a handle from another call or a player who left. `out_of_region`. |
 | `inventory_get(inventory, slot)` | The stack in a slot as NBT, or empty bytes for an empty slot. | `bad_argument` for a slot past 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Puts a stack in a slot, or clears it for empty bytes. Needs `world_write`. | `bad_argument` for a slot past 40, a stack without a string `id`, or components that don't match their codecs. `bad_layout` if `item` isn't NBT. `conflict` after `player_grant_items` in the same call. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Puts a stack in a slot, or clears it for empty bytes. Needs `world_write`. | `bad_argument` for a slot past 40, a stack without a string `id`, or components that don't match their codecs. `bad_layout` if `item` isn't NBT. `conflict` after `player_grant_items` or `player_item_transaction` in the same call. `stale_handle`, `out_of_region`. |
 
 These calls work on other inventories too: the one a `"container_open"` handler gets, which can be changed, the read-only ones `"inventory_click"`, `"virtual_menu"` and `"container_close"` give (`denied` for `inventory_set`), and a [virtual container](#virtual-containers) while the call that opened it runs. Those have their own sizes, so ask `inventory_size`.
 
@@ -268,6 +268,31 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 It requests `commands`, `events`, `persistence`, `virtual` and `world_write`. [Events](events.md#blocks-items-and-inventories) has more on the phases, and on how `"inventory_click"` can stop a click first. A second click sent before the client saw the first one's result isn't passed on: the server resends the screen instead.
 
 To let players keep items in such a screen, call `inventory_set_virtual_interactive` after `inventory_track_virtual`. For the first two rows of a chest, `put` and `take` are both `(1u64 << 18) - 1`, and every other slot stays a button. Items move there as in a chest, and `"virtual_menu"` comes after each click with the slots as it left them. The items in those slots are the plugin's, so save them at each click. Closing the screen gives players back only what's on the cursor, and `closed` has the slots once more.
+
+## Spending items and giving rewards
+
+With `world_write`, a player's region command can spend a charge and give a reward together. This example uses `spend` from the charm above. In `player_use_item`, be the first handler to set `handled` to true and change the used slot. A requested cooldown then applies to the original item.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{new_item}
+
+fn exchange(ctx: RegionCtx, player: Player, slot: u32, sequence: i64) ! AbiError {
+    let bag = try ctx.player_inventory(player)
+    let before = try ctx.inventory_get(bag, slot)
+    let after = (try spend(ctx, before.copy())) else return
+    let reward = try new_item("apple")
+    var plan = ItemTransaction.new()
+    try plan.replace(slot, before, after)
+    try plan.reward(try reward.build(ctx))
+    try ctx.player_item_transaction(player, sequence, try plan.build())
+}
+```
+
+`replace` compares the whole stack, including count and private components. Empty bytes mean an empty slot on either side. Each slot can appear once. Rewards go into slots 0 to 35 after all replacements. A stale stack or number gives `conflict`. If anything fails to fit, the call gives `denied` and nothing changes. A failure reply, cancelled use or intervening inventory edit discards the plan.
+
+Start at `player_item_sequence(player)` plus one. Keep one request outstanding per plugin and player. Retry with the same number and check it in a later call. The number is saved with the inventory. A crash before a save or restoring an old player file can roll both back. Plugin records, commands and external payments are separate.
 
 ## Giving a whole kit
 

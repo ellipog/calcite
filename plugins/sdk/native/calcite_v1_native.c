@@ -3568,4 +3568,20 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
     return t->entity_matches(t->host, ctx, entity, filter, out);
 }
 
+int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 441u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_item_sequence) + sizeof(t->player_item_sequence) || t->player_item_sequence == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_item_sequence(t->host, ctx, player, out);
+}
+
+int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 442u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_item_transaction) + sizeof(t->player_item_transaction) || t->player_item_transaction == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_item_transaction(t->host, ctx, player, sequence, request_ptr, request_len);
+}
+
 #endif

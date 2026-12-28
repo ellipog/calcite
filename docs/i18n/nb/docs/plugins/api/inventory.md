@@ -48,7 +48,7 @@ Resultat: `bytes`. Itemstabelen som NBT, eller tomt for en ledig plass.
 
 ## inventory_set
 
-Legger en itemstabel på en plass. Gir `denied` for et skrivebeskyttet øyeblikksbilde, for eksempel det fra `inventory_click`, og `conflict` for inventaret til en spiller etter `player_grant_items` i samme kall.
+Legger en itemstabel på en plass. Gir `denied` for et skrivebeskyttet øyeblikksbilde, for eksempel det fra `inventory_click`, og `conflict` for inventaret til en spiller etter `player_grant_items` eller `player_item_transaction` i samme kall.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -296,5 +296,43 @@ int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, siz
 | `use_max` | `bool` | Legg inn flest mulige komplette sett. |
 | `reply` | `str` | Valgfri svarkanal i spillfasen. |
 | `reply_prefix` | `bytes` | Opptil 128 byte før resultatet. Tomt uten svarkanal. |
+
+Returnerer 0 når kallet lykkes.
+
+## player_item_sequence
+
+Les nummeret på den siste gjenstandstransaksjonen programtillegget fullførte for spilleren. Kontroller det i et senere kall. Nummeret lagres og gjenopprettes sammen med spillerens inventar.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.45 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren som kallet har tilgang til inventaret til. |
+
+Resultat: `i64`. Null før første transaksjon, deretter det siste fullførte nummeret.
+
+## player_item_transaction
+
+Klargjør utskifting av stabler som stemmer nøyaktig, og belønninger i én operasjon. Dette kan gjøres i avsenderens regionkommando eller av den første behandleren av player_use_item som setter handled til true. Ved bruk må innholdet i hånden som ble brukt, endres. En utdatert stabel eller et feil nummer gir conflict. For lite plass gir denied. En mislykket kommando, avbrutt bruk eller endret inventar forkaster planen. Kontroller resultatet senere med player_item_sequence.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.45 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren som sendte kommandoen eller bruker gjenstanden. |
+| `sequence` | `i64` | Neste nummer fra og med én. Bruk samme nummer ved nytt forsøk. |
+| `request` | `bytes` | Én navnløs NBT-sammensetning på opptil 262144 byte. Listen changes har 1 til 41 ulike plasser. Hver rad har en Int kalt slot og valgfrie stabler kalt before og after. En manglende stabel betyr tom plass. Den valgfrie listen give legger 1 til 36 stabler i inventaret etter utskiftingene. |
 
 Returnerer 0 når kallet lykkes.

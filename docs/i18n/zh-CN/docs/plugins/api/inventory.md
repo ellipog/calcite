@@ -48,7 +48,7 @@ int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 ## inventory_set
 
-将物品堆放入槽位。对只读快照（例如 `inventory_click` 的快照）返回 `denied`；同一次调用中已调用过 `player_grant_items` 时，对玩家的物品栏返回 `conflict`。
+将物品堆放入槽位。对只读快照（例如 `inventory_click` 的快照）返回 `denied`；同一次调用中已调用过 `player_grant_items` 或 `player_item_transaction` 时，对玩家的物品栏返回 `conflict`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -296,5 +296,43 @@ int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, siz
 | `use_max` | `bool` | 摆放尽可能多的完整套数。 |
 | `reply` | `str` | 可选的游戏阶段应答通道。 |
 | `reply_prefix` | `bytes` | 结果前最多 128 字节。没有应答通道时留空。 |
+
+成功时返回 0。
+
+## player_item_sequence
+
+读取此插件为该玩家最后一次提交的物品事务编号。请在后续调用中确认。编号与玩家物品栏一起保存和恢复。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.45 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 本次调用可以访问其物品栏的玩家。 |
+
+结果： `i64`. 首次事务前为零，之后为上次提交的编号。
+
+## player_item_transaction
+
+将完全匹配的物品堆替换和奖励一起暂存。仅限发送者的区域命令或第一个将 handled 设为 true 的 player_use_item 处理程序调用。使用物品时必须改变所用手中的物品。物品堆或编号过期时返回 conflict，空间不足时返回 denied。命令失败、使用被取消或物品栏发生变化时，计划会被丢弃。请稍后用 player_item_sequence 确认。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.45 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 命令发送者或使用物品的玩家。 |
+| `sequence` | `i64` | 下一个编号，从一开始。重试时使用相同编号。 |
+| `request` | `bytes` | 一个最多 262144 字节的未命名 NBT 复合标签。changes 列表包含 1 到 41 个不同的槽位。每项都有 Int 类型的 slot 和可选的物品堆 before、after。缺省表示空槽位。替换后，可选的 give 列表向背包添加 1 到 36 组物品。 |
 
 成功时返回 0。

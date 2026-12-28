@@ -48,7 +48,7 @@ Ergebnis: `bytes`. Der Gegenstandsstapel als NBT oder ein leerer Wert bei leerem
 
 ## inventory_set
 
-Legt einen Gegenstandsstapel in einen Slot. Gibt `denied` bei einer schreibgeschützten Momentaufnahme wie `inventory_click` zurück und `conflict` beim Zugriff auf ein Spielerinventar nach `player_grant_items` im selben Aufruf.
+Legt einen Gegenstandsstapel in einen Slot. Gibt `denied` bei einer schreibgeschützten Momentaufnahme wie `inventory_click` zurück und `conflict` beim Zugriff auf ein Spielerinventar nach `player_grant_items` oder `player_item_transaction` im selben Aufruf.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -296,5 +296,43 @@ int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, siz
 | `use_max` | `bool` | Legt so viele vollständige Sätze wie möglich hinein. |
 | `reply` | `str` | Ein optionaler Kanal für Nutzdaten im Spiel, den dieses Plugin registriert hat. |
 | `reply_prefix` | `bytes` | Bis zu 128 Bytes vor dem Ergebnisbyte. Leer, wenn es keinen Antwortkanal gibt. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_item_sequence
+
+Liest die Nummer der letzten abgeschlossenen Gegenstandstransaktion dieses Plugins für den Spieler. Prüfe sie in einem späteren Aufruf. Die Nummer wird mit dem Inventar gespeichert und wiederhergestellt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.45 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler, auf dessen Inventar der Aufruf zugreifen darf. |
+
+Ergebnis: `i64`. Null vor der ersten Transaktion, danach die Nummer der letzten abgeschlossenen Transaktion.
+
+## player_item_transaction
+
+Merkt das Ersetzen genau passender Slots und die Belohnungen gemeinsam vor. Das darf der Regionsbefehl des Absenders oder der erste Handler von player_use_item, der handled auf true setzt. Eine Benutzung muss den Inhalt der benutzten Hand ändern. Ein veralteter Stapel oder eine falsche Nummer ergibt conflict, Platzmangel ergibt denied. Ein fehlgeschlagener Befehl, eine abgebrochene Benutzung oder ein geändertes Inventar verwirft den Plan. Prüfe das Ergebnis später mit player_item_sequence.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.45 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Absender des Befehls oder der Spieler, der den Gegenstand benutzt. |
+| `sequence` | `i64` | Die nächste Nummer, beginnend mit eins. Verwende bei einem erneuten Versuch dieselbe Nummer. |
+| `request` | `bytes` | Ein unbenannter NBT-Compound mit höchstens 262144 Bytes. Die Liste changes nennt 1 bis 41 verschiedene Slots. Jeder Eintrag hat einen Int namens slot und die optionalen Stapel before und after. Fehlt ein Stapel, ist der Slot leer. Die optionale Liste give fügt nach dem Ersetzen 1 bis 36 Stapel ins Inventar ein. |
 
 Gibt bei Erfolg 0 zurück.

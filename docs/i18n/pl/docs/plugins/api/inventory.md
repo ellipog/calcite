@@ -48,7 +48,7 @@ Wynik: `bytes`. Stos przedmiotów w formacie NBT. Dla pustego slotu wynik jest p
 
 ## inventory_set
 
-Umieszcza stos przedmiotów w slocie. Zwraca `denied` dla migawki tylko do odczytu, np. ze zdarzenia `inventory_click`, oraz `conflict` dla ekwipunku gracza po użyciu `player_grant_items` w tym samym wywołaniu.
+Umieszcza stos przedmiotów w slocie. Zwraca `denied` dla migawki tylko do odczytu, np. ze zdarzenia `inventory_click`, oraz `conflict` dla ekwipunku gracza po użyciu `player_grant_items` lub `player_item_transaction` w tym samym wywołaniu.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -296,5 +296,43 @@ int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, siz
 | `use_max` | `bool` | Umieszcza jak najwięcej pełnych zestawów. |
 | `reply` | `str` | Opcjonalny kanał danych w fazie gry zarejestrowany przez tę wtyczkę. |
 | `reply_prefix` | `bytes` | Do 128 bajtów przed bajtem wyniku. Pusty, gdy nie ma kanału odpowiedzi. |
+
+W razie powodzenia zwraca 0.
+
+## player_item_sequence
+
+Odczytuje numer ostatniej transakcji przedmiotów zatwierdzonej przez tę wtyczkę dla gracza. Sprawdź go w późniejszym wywołaniu. Numer jest zapisywany i przywracany razem z ekwipunkiem gracza.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.45 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz, do którego ekwipunku to wywołanie ma dostęp. |
+
+Wynik: `i64`. Zero przed pierwszą transakcją, a potem numer ostatniej zatwierdzonej transakcji.
+
+## player_item_transaction
+
+Przygotowuje razem wymianę dokładnie pasujących stosów i nagrody. Może to zrobić polecenie regionalne nadawcy lub pierwsza procedura obsługi player_use_item, która ustawi handled na true. Użycie musi zmienić zawartość użytej ręki. Nieaktualny stos lub błędny numer zwraca conflict. Brak miejsca zwraca denied. Błąd polecenia, anulowanie użycia lub zmiana ekwipunku powoduje odrzucenie planu. Potwierdź wynik później za pomocą player_item_sequence.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.45 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Nadawca polecenia lub gracz używający przedmiotu. |
+| `sequence` | `i64` | Kolejny numer, zaczynając od jednego. Przy ponowieniu użyj tego samego numeru. |
+| `request` | `bytes` | Jeden nienazwany złożony tag NBT o rozmiarze do 262144 bajtów. Lista changes obejmuje od 1 do 41 różnych pól. Każdy wpis zawiera slot typu Int i opcjonalne stosy before oraz after. Brak stosu oznacza puste pole. Opcjonalna lista give dodaje po wymianie od 1 do 36 stosów do ekwipunku. |
 
 W razie powodzenia zwraca 0.

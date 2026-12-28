@@ -48,7 +48,7 @@ Resultado: `bytes`. La pila de objetos como NBT, vacía si la ranura está vací
 
 ## inventory_set
 
-Coloca una pila de objetos en una ranura. Devuelve `denied` para una instantánea de solo lectura, como la de `inventory_click`, y `conflict` para el inventario de un jugador después de `player_grant_items` en la misma llamada.
+Coloca una pila de objetos en una ranura. Devuelve `denied` para una instantánea de solo lectura, como la de `inventory_click`, y `conflict` para el inventario de un jugador después de `player_grant_items` o `player_item_transaction` en la misma llamada.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -296,5 +296,43 @@ int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, siz
 | `use_max` | `bool` | Coloca el mayor número posible de conjuntos completos. |
 | `reply` | `str` | Canal de juego opcional para la respuesta. |
 | `reply_prefix` | `bytes` | Hasta 128 bytes antes del resultado. Vacío si no hay canal. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_item_sequence
+
+Lee el número de la última transacción de objetos que este plugin confirmó para el jugador. Consúltalo en una llamada posterior. El número se guarda y se restaura con el inventario del jugador.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.45 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador cuyo inventario es accesible desde esta llamada. |
+
+Resultado: `i64`. Cero antes de la primera transacción y después el último número confirmado.
+
+## player_item_transaction
+
+Prepara en una sola operación los reemplazos de pilas que coincidan exactamente y las recompensas. Puede hacerlo el comando de región del remitente o el primer manejador de player_use_item que ponga handled en true. El uso debe cambiar el contenido de la mano usada. Una pila o un número desactualizado devuelve conflict. Si falta espacio, devuelve denied. Si el comando falla, el uso se cancela o el inventario cambia, se descarta el plan. Confirma el resultado después con player_item_sequence.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.45 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El remitente del comando o el jugador que usa el objeto. |
+| `sequence` | `i64` | El siguiente número, empezando por uno. Usa el mismo número al reintentar. |
+| `request` | `bytes` | Un compuesto NBT sin nombre de hasta 262144 bytes. La lista changes contiene entre 1 y 41 ranuras distintas. Cada entrada tiene un Int llamado slot y las pilas opcionales before y after. Una pila ausente indica una ranura vacía. La lista opcional give añade entre 1 y 36 pilas al inventario tras los reemplazos. |
 
 Devuelve 0 si la operación se completa correctamente.

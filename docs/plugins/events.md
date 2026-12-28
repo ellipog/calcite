@@ -319,7 +319,7 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-A client can send `"player_use_item"` for either hand, including after a block or entity interaction passes. It does not guarantee the player aimed at air. Check `hand`, `item` and `sneaking`. For a custom action set `handled` to true, which keeps the stack. Set `cooldown_ticks` (0 to 72000), with or without `handled`, to start a cooldown for the stack's normal group. It starts with the use and replaces the item's own cooldown. Cancellation takes priority and starts no cooldown. An empty hand, a spectator or a stack already on cooldown sends no event. The SDK's [item abilities](inventories.md#item-abilities) do these checks.
+A client can send `"player_use_item"` for either hand, including after a block or entity interaction passes. It does not guarantee the player aimed at air. Check `hand`, `item` and `sneaking`. For a custom action set `handled` to true. Set `cooldown_ticks` (0 to 72000), with or without `handled`, to start a cooldown for the stack's normal group. It starts with the use and replaces the item's own cooldown. Cancellation takes priority and starts no cooldown. An empty hand, a spectator or a stack already on cooldown sends no event. The SDK's [item abilities](inventories.md#item-abilities) do these checks.
 
 `"player_swing"` sees a client swing request before the server handles it. It reports the main hand, its item if held, and the server's sneak state. It can't be cancelled. `"player_slot_change"` can reject a different hotbar slot; the server resends the old slot and keeps any item use running. Slots are 0 to 8.
 

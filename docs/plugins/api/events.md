@@ -1035,7 +1035,7 @@ Before a player uses a held stack outside a targeted block or entity interaction
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
 | `item` | `item` | no | The held stack. |
 | `sneaking` | `bool` | no | Whether the server sees the player sneaking. |
-| `handled` | `bool` | yes | Set true to replace normal use. The server keeps the item and applies only the requested cooldown. |
+| `handled` | `bool` | yes | Set true to replace normal use. Any requested cooldown applies to the original item. |
 | `cooldown_ticks` | `i32` | yes | 1 to 72000 to start a cooldown of that many ticks for the stack's normal group, handled or not. It starts with the use and replaces the item's own cooldown. 0 starts none, and a normal use keeps the item's own. |
 
 ## player_crafted

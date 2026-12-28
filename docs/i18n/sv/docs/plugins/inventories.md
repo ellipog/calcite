@@ -50,7 +50,7 @@ En spelares inventarium har 41 platser: 0 till 8 snabbfältet, 9 till 35 resten,
 | `player_inventory(player)` | Spelarens inventarium. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | Antalet platser, 41. | `stale_handle` för ett handtag från ett annat anrop eller en spelare som har lämnat. `out_of_region`. |
 | `inventory_get(inventory, slot)` | Stacken på en plats som NBT, eller tomma bytes för en tom plats. | `bad_argument` för en plats efter 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Lägger en stack på en plats, eller tömmer den för tomma bytes. Kräver `world_write`. | `bad_argument` för en plats efter 40, en stack utan ett `id` som sträng, eller komponenter som inte matchar sina codecs. `bad_layout` om `item` inte är NBT. `conflict` efter `player_grant_items` i samma anrop. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Lägger en stack på en plats, eller tömmer den för tomma bytes. Kräver `world_write`. | `bad_argument` för en plats efter 40, en stack utan ett `id` som sträng, eller komponenter som inte matchar sina codecs. `bad_layout` om `item` inte är NBT. `conflict` efter `player_grant_items` eller `player_item_transaction` i samma anrop. `stale_handle`, `out_of_region`. |
 
 De här anropen fungerar också på andra inventarier: det som en `"container_open"`-hanterare får, som går att ändra, de skrivskyddade som `"inventory_click"`, `"virtual_menu"` och `"container_close"` ger (`denied` för `inventory_set`), och en [virtuell behållare](#virtual-containers) medan anropet som öppnade den körs. De har egna storlekar, så fråga `inventory_size`.
 
@@ -268,6 +268,31 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 Den begär `commands`, `events`, `persistence`, `virtual` och `world_write`. [Händelser](events.md#blocks-items-and-inventories) har mer om faserna, och om hur `"inventory_click"` kan stoppa ett klick först. Ett andra klick som skickas innan klienten har sett resultatet av det första förs inte vidare: servern skickar om skärmen i stället.
 
 För att spelare ska kunna lägga föremål i en sådan skärm anropar du `inventory_set_virtual_interactive` efter `inventory_track_virtual`. För de två första raderna i en kista är både `put` och `take` `(1u64 << 18) - 1`, och alla andra platser förblir knappar. Föremål flyttas där som i en kista, och `"virtual_menu"` kommer efter varje klick med platserna som klicket lämnade dem. Föremålen i de platserna är pluginens, så spara dem vid varje klick. När skärmen stängs får spelarna bara tillbaka det markören håller, och `closed` har platserna en gång till.
+
+## Förbruka föremål och ge belöningar {#spending-items-and-giving-rewards}
+
+Med `world_write` kan ett regionkommando från spelaren förbruka en laddning och ge en belöning samtidigt. Exemplet använder `spend` från amuletten ovan. I `player_use_item` måste den första hanteraren som sätter `handled` till true ändra innehållet på den använda platsen. En begärd nedkylning gäller då det ursprungliga föremålet.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{new_item}
+
+fn exchange(ctx: RegionCtx, player: Player, slot: u32, sequence: i64) ! AbiError {
+    let bag = try ctx.player_inventory(player)
+    let before = try ctx.inventory_get(bag, slot)
+    let after = (try spend(ctx, before.copy())) else return
+    let reward = try new_item("apple")
+    var plan = ItemTransaction.new()
+    try plan.replace(slot, before, after)
+    try plan.reward(try reward.build(ctx))
+    try ctx.player_item_transaction(player, sequence, try plan.build())
+}
+```
+
+`replace` jämför hela stapeln, inklusive antal och privata komponenter. En tom byteföljd på endera sidan betyder en tom plats. Varje plats får förekomma en gång. Belöningarna läggs på platserna 0 till 35 efter alla byten. En inaktuell stapel eller ett felaktigt nummer ger `conflict`. Om allt inte får plats ger anropet `denied` och ingenting ändras. Ett felsvar, avbruten användning eller en ändring av inventariet under tiden gör att planen förkastas.
+
+Börja med `player_item_sequence(player)` plus ett. Ha bara en utestående begäran per insticksprogram och spelare. Försök igen med samma nummer och kontrollera det i ett senare anrop. Numret sparas tillsammans med inventariet. En krasch före en sparning eller återställning av en äldre spelarfil kan återställa båda. Insticksprogrammets poster, kommandon och externa betalningar hanteras separat.
 
 ## Ge ett helt paket {#giving-a-whole-kit}
 

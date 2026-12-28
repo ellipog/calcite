@@ -50,7 +50,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_inventory(player)` | プレイヤーのインベントリ。 | `out_of_region`、`stale_handle`。 |
 | `inventory_size(inventory)` | スロット数（41）。 | ほかの呼び出しのハンドル、または退出したプレイヤーのハンドルは `stale_handle`。`out_of_region`。 |
 | `inventory_get(inventory, slot)` | スロットのスタックの NBT。空のスロットでは空のバイト列。 | 40 を超えるスロットは `bad_argument`。`stale_handle`、`out_of_region`。 |
-| `inventory_set(inventory, slot, item)` | スロットにスタックを入れます。空のバイト列ではスロットを空にします。`world_write` が必要です。 | 40 を超えるスロット、文字列の `id` がないスタック、コーデックに合わないコンポーネントは `bad_argument`。`item` が NBT でなければ `bad_layout`。同じ呼び出しで `player_grant_items` を呼んだ後は `conflict`。`stale_handle`、`out_of_region`。 |
+| `inventory_set(inventory, slot, item)` | スロットにスタックを入れます。空のバイト列ではスロットを空にします。`world_write` が必要です。 | 40 を超えるスロット、文字列の `id` がないスタック、コーデックに合わないコンポーネントは `bad_argument`。`item` が NBT でなければ `bad_layout`。同じ呼び出しで `player_grant_items` または `player_item_transaction` を呼んだ後は `conflict`。`stale_handle`、`out_of_region`。 |
 
 これらの呼び出しは、ほかのインベントリにも使えます：`"container_open"` のハンドラーが受け取る変更可能なインベントリ、`"inventory_click"`、`"virtual_menu"`、`"container_close"` が渡す読み取り専用のインベントリ（`inventory_set` は `denied`）、そして[仮想コンテナ](#virtual-containers)（それを開いた呼び出しの実行中）です。サイズはそれぞれ異なるので、`inventory_size` で調べてください。
 
@@ -268,6 +268,31 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 このプラグインは `commands`、`events`、`persistence`、`virtual`、`world_write` を要求します。フェーズの詳細と、`"inventory_click"` で先にクリックを止める方法は、[イベント](events.md#blocks-items-and-inventories)で説明しています。1 回目のクリックの結果がクライアントに届く前に送られた 2 回目のクリックは、プラグインに渡されません：サーバーは代わりに画面を再送します。
 
 このような画面にプレイヤーがアイテムを入れられるようにするには、`inventory_track_virtual` の後に `inventory_set_virtual_interactive` を呼び出します。チェストの上 2 行なら `put` も `take` も `(1u64 << 18) - 1` で、ほかのスロットはボタンのままです。アイテムはチェストと同じように動き、クリックのたびに、その結果のスロットとともに `"virtual_menu"` が届きます。これらのスロットのアイテムはプラグインのものなので、クリックのたびに保存してください。画面を閉じたときプレイヤーに戻るのはカーソル上のものだけで、`closed` にはもう一度スロットの内容が入ります。
+
+## アイテムを消費して報酬を渡す {#spending-items-and-giving-rewards}
+
+`world_write` があれば、プレイヤーのリージョンコマンドでチャージを 1 回分消費し、同時に報酬を渡せます。この例では上のお守りの `spend` を使います。`player_use_item` では最初に `handled` を true にするハンドラーで、使用したスロットを変更してください。要求したクールダウンは元のアイテムに適用されます。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{new_item}
+
+fn exchange(ctx: RegionCtx, player: Player, slot: u32, sequence: i64) ! AbiError {
+    let bag = try ctx.player_inventory(player)
+    let before = try ctx.inventory_get(bag, slot)
+    let after = (try spend(ctx, before.copy())) else return
+    let reward = try new_item("apple")
+    var plan = ItemTransaction.new()
+    try plan.replace(slot, before, after)
+    try plan.reward(try reward.build(ctx))
+    try ctx.player_item_transaction(player, sequence, try plan.build())
+}
+```
+
+`replace` は個数や非公開コンポーネントを含めてスタック全体を比較します。変更の前後とも空のバイト列は空のスロットを表します。各スロットを指定できるのは 1 回だけです。すべての置換後に報酬がスロット 0～35 に入ります。スタックか番号が古いと `conflict` になります。全部入らなければ `denied` が返り、何も変更されません。エラー応答、使用のキャンセル、途中でのインベントリ変更があると計画は破棄されます。
+
+`player_item_sequence(player)` に 1 を足した番号から始めます。プラグインとプレイヤーの組ごとに未確定の要求は 1 件に限ります。再試行では同じ番号を使い、後の呼び出しで確認します。番号はインベントリと一緒に保存されます。保存前のクラッシュや古いプレイヤーファイルの復元で両方が以前の状態に戻ることがあります。プラグインの記録、コマンド、外部の支払いは別々に処理されます。
 
 ## キットをまとめて渡す {#giving-a-whole-kit}
 

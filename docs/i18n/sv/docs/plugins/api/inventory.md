@@ -48,7 +48,7 @@ Resultat: `bytes`. Föremålsstacken som NBT, tom för en tom plats.
 
 ## inventory_set
 
-Lägger en föremålsstack på en plats. Returnerar `denied` för en skrivskyddad ögonblicksbild, som den i `inventory_click`, och `conflict` för en spelares inventarium efter `player_grant_items` i samma anrop.
+Lägger en föremålsstack på en plats. Returnerar `denied` för en skrivskyddad ögonblicksbild, som den i `inventory_click`, och `conflict` för en spelares inventarium efter `player_grant_items` eller `player_item_transaction` i samma anrop.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -296,5 +296,43 @@ int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, siz
 | `use_max` | `bool` | Placera så många kompletta uppsättningar som möjligt. |
 | `reply` | `str` | Valfri svarskanal i spelfasen. |
 | `reply_prefix` | `bytes` | Högst 128 byte före resultatet. Tomt utan svarskanal. |
+
+Returnerar 0 vid framgång.
+
+## player_item_sequence
+
+Läs numret på den senaste föremålstransaktionen som det här insticksprogrammet slutförde för spelaren. Kontrollera det i ett senare anrop. Numret sparas och återställs tillsammans med spelarens inventarium.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.45 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren vars inventarium anropet har åtkomst till. |
+
+Resultat: `i64`. Noll före den första transaktionen och därefter det senast bekräftade numret.
+
+## player_item_transaction
+
+Förbered byte av exakt matchande staplar och belöningar i samma åtgärd. Det kan göras i avsändarens regionkommando eller av den första hanteraren för player_use_item som sätter handled till true. Vid användning måste innehållet i handen som användes ändras. En inaktuell stapel eller ett felaktigt nummer ger conflict. För lite utrymme ger denied. Ett misslyckat kommando, avbruten användning eller ändrat inventarium gör att planen förkastas. Kontrollera resultatet senare med player_item_sequence.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.45 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren som skickar kommandot eller använder föremålet. |
+| `sequence` | `i64` | Nästa nummer med början på ett. Använd samma nummer vid ett nytt försök. |
+| `request` | `bytes` | En namnlös NBT-sammansättning på högst 262144 byte. Listan changes innehåller 1 till 41 olika platser. Varje rad har en Int som heter slot och valfria staplar som heter before och after. Saknas en stapel är platsen tom. Den valfria listan give lägger till 1 till 36 staplar i inventariet efter bytena. |
 
 Returnerar 0 vid framgång.

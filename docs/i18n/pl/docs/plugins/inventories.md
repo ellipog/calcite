@@ -50,7 +50,7 @@ Ekwipunek gracza ma 41 slotów. Sloty od 0 do 8 tworzą pasek szybkiego dostępu
 | `player_inventory(player)` | Ekwipunek gracza. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | Liczba slotów w ekwipunku gracza, czyli 41. | `stale_handle`, jeśli uchwyt pochodzi z innego wywołania lub gracz opuścił serwer. `out_of_region`. |
 | `inventory_get(inventory, slot)` | Stos ze wskazanego slotu w formacie NBT lub pusty ciąg bajtów, jeśli slot jest pusty. | `bad_argument` dla numeru slotu powyżej 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Umieszcza stos w slocie lub opróżnia slot, jeśli przekażesz pusty ciąg bajtów. Wymaga `world_write`. | `bad_argument`, jeśli numer slotu przekracza 40, stos nie ma pola tekstowego `id` lub komponenty są niezgodne ze swoimi kodekami. `bad_layout`, jeśli `item` nie jest w formacie NBT. `conflict` po użyciu `player_grant_items` w tym samym wywołaniu. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Umieszcza stos w slocie lub opróżnia slot, jeśli przekażesz pusty ciąg bajtów. Wymaga `world_write`. | `bad_argument`, jeśli numer slotu przekracza 40, stos nie ma pola tekstowego `id` lub komponenty są niezgodne ze swoimi kodekami. `bad_layout`, jeśli `item` nie jest w formacie NBT. `conflict` po użyciu `player_grant_items` lub `player_item_transaction` w tym samym wywołaniu. `stale_handle`, `out_of_region`. |
 
 Te funkcje działają też na innych ekwipunkach. Ekwipunek przekazany podczas obsługi `"container_open"` możesz zmieniać. Ekwipunki ze zdarzeń `"inventory_click"`, `"virtual_menu"` i `"container_close"` są tylko do odczytu (błąd `denied` przy próbie użycia `inventory_set`). Z [wirtualnego pojemnika](#virtual-containers) możesz korzystać do końca wywołania, w którym został otwarty. Każdy z tych ekwipunków może mieć inny rozmiar, więc sprawdź go za pomocą `inventory_size`.
 
@@ -268,6 +268,31 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 Wtyczka prosi o uprawnienia `commands`, `events`, `persistence`, `virtual` i `world_write`. W rozdziale [Zdarzenia](events.md#blocks-items-and-inventories) znajdziesz opis poszczególnych faz i dowiesz się, jak wcześniej przechwycić kliknięcie za pomocą `"inventory_click"`. Jeśli klient wyśle drugie kliknięcie, zanim otrzyma wynik pierwszego, serwer pominie drugie kliknięcie i ponownie wyśle zawartość ekranu.
 
 Aby gracze mogli przechowywać przedmioty w takim menu, wywołaj `inventory_set_virtual_interactive` po `inventory_track_virtual`. Jeśli chcesz udostępnić dwa pierwsze rzędy skrzyni, ustaw zarówno `put`, jak i `take` na `(1u64 << 18) - 1`. Pozostałe sloty nadal będą działać jak przyciski. W udostępnionych slotach gracz przenosi przedmioty tak jak w skrzyni. Po każdym kliknięciu wtyczka otrzymuje zdarzenie `"virtual_menu"` z aktualną zawartością slotów. Za te przedmioty odpowiada wtyczka, więc zapisuj je po każdym kliknięciu. Po zamknięciu ekranu gracz odzyskuje tylko to, co trzymał pod kursorem. W fazie `closed` wtyczka ponownie otrzymuje zawartość slotów.
+
+## Zużywanie przedmiotów i przyznawanie nagród {#spending-items-and-giving-rewards}
+
+Dzięki `world_write` polecenie regionalne gracza może jednocześnie zużyć ładunek i przyznać nagrodę. W przykładzie użyto funkcji `spend` z przykładu amuletu powyżej. W `player_use_item` pierwsza procedura, która ustawi `handled` na true, musi zmienić zawartość użytego pola. Żądany czas odnowienia dotyczy wtedy pierwotnego przedmiotu.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{new_item}
+
+fn exchange(ctx: RegionCtx, player: Player, slot: u32, sequence: i64) ! AbiError {
+    let bag = try ctx.player_inventory(player)
+    let before = try ctx.inventory_get(bag, slot)
+    let after = (try spend(ctx, before.copy())) else return
+    let reward = try new_item("apple")
+    var plan = ItemTransaction.new()
+    try plan.replace(slot, before, after)
+    try plan.reward(try reward.build(ctx))
+    try ctx.player_item_transaction(player, sequence, try plan.build())
+}
+```
+
+`replace` porównuje cały stos, w tym liczbę sztuk i prywatne komponenty. Pusty ciąg bajtów po obu stronach oznacza puste pole. Każde pole może wystąpić tylko raz. Po wszystkich wymianach nagrody trafiają do pól od 0 do 35. Nieaktualny stos lub błędny numer zwraca `conflict`. Gdy brakuje miejsca, wywołanie zwraca `denied` i nic się nie zmienia. Odpowiedź o błędzie, anulowanie użycia lub zmiana ekwipunku w międzyczasie powoduje odrzucenie planu.
+
+Zacznij od `player_item_sequence(player)` plus jeden. Dla każdej pary wtyczka i gracz pozostaw najwyżej jedno oczekujące żądanie. Ponów próbę z tym samym numerem i sprawdź go w późniejszym wywołaniu. Numer jest zapisywany razem z ekwipunkiem. Awaria przed zapisem lub przywrócenie starego pliku gracza może cofnąć oba elementy. Rekordy wtyczki, polecenia i płatności zewnętrzne są niezależne.
 
 ## Przekazywanie całego zestawu {#giving-a-whole-kit}
 

@@ -78,7 +78,7 @@ import plugin.abi_v1.{Location, Uuid as PluginUuid, Vec3}
 import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
 import plugin.host.{BanChange, CallAside, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, WorldChange, WorldRow}
 import plugin.restore.{RestoreRequest}
-import plugin.host.{Fare, MAX_CALL_EDITS}
+import plugin.host.{Fare, InventoryGrant, MAX_CALL_EDITS}
 import world.edits.{EditJob, JOB_BYTES}
 import world.guards.{GuardBox, GuardSet, Guards}
 import world.goal_names.{edit_name}
@@ -3441,6 +3441,11 @@ fn permission_override(dir: String) -> String? ! String {
 /// What an event's handlers made of it: whether it ends cancelled, and its fields as the last
 /// handler left them, where any handler changed one.
 pub struct EventOutcome {
+    // Only a claimed player_use_item can stage a transaction. Keep it private
+    // until the remaining handlers have had their chance to cancel the use.
+    pub item_plan: (usize, Box<InventoryGrant>)? = none
+    // The used slot and its exact contents after the transaction committed.
+    pub item_change: (u32, Tag?)? = none
     pub cancelled: bool = false
     pub fields: JavaHashMap<String, Tag>? = none
     // The fields a handler set or left out, in the order first changed.
@@ -7609,6 +7614,7 @@ impl PluginHost {
         if event == EVENT_VIRTUAL_MENU and only == none { return EventOutcome { skipped: true } }
         let at = usize(event)
         var current = input.copy()
+        var item_claimed = false
         var frame = original
         var contents = inventory.copy()
         // An event fired for what a client sent runs on the budget for clients, and what the
@@ -7672,6 +7678,9 @@ impl PluginHost {
                     }
                 }
                 self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe and notice == none, global: scope == SCOPE_GLOBAL, break_frame: frame.copy(), fixed: fixed.copy(), inventory: snapshot, inventory_writable: live_inventory and not observe, entity: entity })
+                if item_claimed or outcome.item_plan != none {
+                    if let call = mut self.bindings.event { call.item_claimed = true }
+                }
                 // One that can cancel it is asked however late the tick is, or what it would refuse
                 // happens (CAL-3388, D2716).
                 let refuses = info.cancellable and cancellable and not observe
@@ -7691,6 +7700,11 @@ impl PluginHost {
                 if let f = out.fault { if f.disabled { outcome.disabled = true } }
                 if scope == SCOPE_NET and out.fault == none { outcome.actions.push((plugin, out.effects.actions.copy())) }
                 outcome.cancelled = out.effects.cancelled ?? outcome.cancelled
+                if event == EVENT_PLAYER_USE_ITEM and out.fault == none and out.status != none and out.code() >= 0 {
+                    if let plan = out.effects.grant {
+                        outcome.item_plan = some((plugin, Box(plan.copy())))
+                    }
+                }
                 if unjudged and mining_check(event) { outcome.cancelled = true }
                 if not out.effects.container_slots.is_empty() and out.fault == none and out.code() >= 0 {
                     var shown = contents!.value.copy()
@@ -7702,6 +7716,11 @@ impl PluginHost {
                 }
                 if out.effects.event_input.is_empty() { continue }
                 current = out.effects.event_input.copy()
+                // Explicitly leaving handled false does not claim the click.
+                if event == EVENT_PLAYER_USE_ITEM and not item_claimed and out.effects.touched.contains("handled") {
+                    let values = compound_of(current)
+                    item_claimed = values.contains("handled") and values["handled"] == Tag.Byte(1)
+                }
                 frame = out.effects.break_frame.copy()
                 for name in out.effects.touched {
                     if not outcome.touched.contains(name) { outcome.touched.push(name.copy()) }
