@@ -3432,13 +3432,15 @@ CALCITE_V1_IMPORT("async_udp_listen") int32_t calcite_v1_async_udp_listen(uint64
 /* Register a recipe during load. Use the `minecraft:` prefix with `crafting_shaped`,
  * `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`,
  * `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` or `smithing_trim`. Data
- * packs take precedence. Changes require a server restart. Limits are 256 recipes per plugin and
- * 1024 total. For shaped, shapeless and transmutation recipes, set `player_only` to true to skip
- * automatic crafting and dye mixing. Check player permissions in `craft_item`. The default is
- * false. For a trim, supply a named `pattern` instead of `result`. The server skips recipes with
- * missing patterns. Register the custom recipe and its calcite:example example through
- * recipe_register after the serializer. Custom serializer recipes from data packs keep only their
- * type, so examples must be declared through this API. (ID 233)
+ * packs take precedence. Changes require a restart by default. With
+ * `plugin-reload-registry-policy=reconfigure`, a successful reload replaces this plugin's entire
+ * recipe list. Omitted recipes are removed. Limits are 256 recipes per plugin and 1024 total. For
+ * shaped, shapeless and transmutation recipes, set `player_only` to true to skip automatic
+ * crafting and dye mixing. Check player permissions in `craft_item`. The default is false. For a
+ * trim, supply a named `pattern` instead of `result`. The server skips recipes with missing
+ * patterns. Register the custom recipe and its calcite:example example through recipe_register
+ * after the serializer. Custom serializer recipes from data packs keep only their type, so
+ * examples must be declared through this API. (ID 233)
  */
 CALCITE_V1_IMPORT("recipe_register") int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);
 /* Reads the visible textures property of an online player at the last snapshot. Queued changes are

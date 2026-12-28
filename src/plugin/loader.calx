@@ -63,7 +63,7 @@ import plugin.host.{AheadCall, AheadRun, BlockWrite, Effects, EntityOrder, MAX_S
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, CAP_MODERATION, PROVIDER_MOB_AI}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
-import plugin.abi_v1.{CALL_KIND_LIVE, CAP_LIVE, FEATURE_LIVE, LIVE_CALL_START}
+import plugin.abi_v1.{CALL_KIND_LIVE, CAP_LIVE, CAP_MODDED_CLIENTS, FEATURE_LIVE, LIVE_CALL_START, REGISTRY_RECIPE_SERIALIZER}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_WORLD_WRITE, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{EVENT_GAME_RULE_CHANGE, EVENT_WORLD_STATE_CHANGE}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
@@ -4271,8 +4271,8 @@ pub struct PluginHost {
     // What that was when the hang guard last heard from the server, till the next tick starts.
     held_heard: u64? = none
     held_up: SortedMap<String, HeldUp> = SortedMap<String, HeldUp>()
-    // The plugins granted `whole_world` that a reload put in place, by ID, with the version each
-    // replaced, till their `on_reload` is called (CAL-2839).
+    // The plugins waiting for the server to lend the world or bind the recipe
+    // stream before on_reload, by ID and the version each replaced (CAL-2839).
     entering: List<(String, String)> = []
     /// The moves calls in the server scope asked for since the last barrier, which makes them.
     pub waiting_moves: List<PlayerChange> = []
@@ -4319,6 +4319,8 @@ pub struct PluginHost {
     /// Plugin IDs in the order they loaded.
     pub load_order: List<String> = List<String>()
     pub assets_changed: bool = false
+    pub recipes_changed: bool = false
+    pub reloaded_serializers: Set<String> = Set<String>()
     /// Whether `sense_ahead` runs `sense` calls ahead on the workers, which a test turns off to
     /// have each run in its turn (CAL-1801).
     pub runs_ahead: bool = true
@@ -11180,6 +11182,11 @@ impl PluginHost {
         var registration = out.effects.load.take()
         if problem == none {
             let owner = u32.wrap(i)
+            // Dropping the last recipe can leave on_load with no registrations.
+            // Still check every other part of the original contract.
+            if registration == none and checking.append_reload and checking.custom.value.crafting.owns(owner) {
+                registration = some(checking.registration())
+            }
             if self.bindings.auth_owner == some(owner) {
                 let reclaimed = if let reg = registration { reg.auth_claimed } else { false }
                 if not reclaimed { problem = some(Problem.ReloadRegistries) }
@@ -11208,15 +11215,24 @@ impl PluginHost {
 
         if problem == none {
             if let reg = mut registration {
-                if reg.custom.finish_reload() {
+                let changed = reg.custom.finish_reload()
+                let recipes = checking.append_reload and reg.custom.crafting.entries != self.bindings.custom.value.crafting.entries
+                if changed {
                     let custom = Shared(reg.custom.copy())
                     match registries.install(custom, self.bindings.custom.value) {
                         ok(terrain) => {
                             bind_terrain(mut self.bindings, terrain.value)
+                            self.bindings.recipe_wire = none
                             self.bindings.prepare_text()
                         },
                         err(why) => problem = some(why),
                     }
+                } else if recipes {
+                    self.bindings.custom = Shared(reg.custom.copy())
+                }
+                if recipes and problem == none {
+                    self.recipes_changed = true
+                    self.bindings.recipe_wire = none
                 }
             }
         }
@@ -11246,6 +11262,11 @@ impl PluginHost {
         }
 
         // The new version took over.
+        // A live crafting answer can change even if the example the client
+        // sees stayed the same. Only the successful owner can change it.
+        for serializer in self.bindings.custom.value.custom(REGISTRY_RECIPE_SERIALIZER) {
+            if serializer.plugin == u32.wrap(i) { self.reloaded_serializers.insert(serializer.name.copy()) }
+        }
         // A late region event may still have a trip waiting for the next drain.
         // It must not inherit the replacement plugin's authority to spend XP.
         self.player_changes.retain(|entry| entry.0 != i or not paid_travel(entry.1))
@@ -11368,8 +11389,9 @@ impl PluginHost {
         // The old version is only gone now, after the replacement committed.
         self.queue_change(i, PluginChange.Reload)
         self.queue_change(i, PluginChange.Enabled)
-        // One whose calls reach the whole world waits for the server to lend it (CAL-2839).
-        if self.plugins[i].whole() {
+        // A later plugin in the batch can change a recipe or the defaults of
+        // the item it makes. Even global readers need the final stream.
+        if self.plugins[i].whole() or (checking.append_reload and self.plugins[i].granted & (1u64 << CAP_MODDED_CLIENTS) != 0) {
             self.entering.push((id, from))
         } else {
             _ = self.call(i, String("on_reload"), SCOPE_GLOBAL, Budget.Load, CALL_KIND_RELOAD, 0, from.to_bytes())
@@ -11377,13 +11399,13 @@ impl PluginHost {
         return true
     }
 
-    /// Whether a plugin granted `whole_world` was put in place and hasn't had its `on_reload`.
+    /// Whether a replacement is waiting for its `on_reload`.
     pub fn has_entering(self) -> bool {
         return not self.entering.is_empty()
     }
 
-    /// Calls `on_reload` of the plugins granted `whole_world` that a reload put in place, with the
-    /// server's worlds and players lent (CAL-2839).
+    /// Calls `on_reload` once the recipe stream is ready and the server's
+    /// worlds and players are lent to those granted `whole_world` (CAL-2839).
     pub fn enter_reloaded(mut self) {
         let waiting = self.entering.copy()
         self.entering.clear()

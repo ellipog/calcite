@@ -75,9 +75,11 @@ pub fn reloaded(ctx: GlobalCtx, previous: String) ! AbiError {
 
 每个需要重启的拒绝都会提示使用 `/restart`，每个用 `--cascade` 就能通过的拒绝也会说明。
 
+使用 `reconfigure` 时，插件可以在执行 `/plugin reload` 时新增、修改或移除自己的[配方](registries.md#recipes)。如果只有配方发生变化，玩家可继续游戏，客户端无需重新配置。
+
 旧版本先执行 `on_unload`，新版本再执行 `on_load`。如果新版本的注册项或导出的服务不兼容，或工作线程无法切换到新注册表，旧版本将恢复运行，保留原有的注册项和服务。
 
-默认设置 `plugin-reload-registry-policy=refuse` 要求使用 `/restart` 才能应用同步注册表的变更。设为 `reconfigure` 后，可以在不让玩家断线的情况下追加条目或对物品进行[兼容的修改](registries.md#items-on-vanilla-clients)。现有 ID、方块状态范围和句柄保持不变。删除条目、进行不兼容的修改或更改网络钩子仍需 `/restart`。录制或回放期间不允许重载。
+默认设置 `plugin-reload-registry-policy=refuse` 要求使用 `/restart` 才能应用同步注册表的变更。设为 `reconfigure` 后，可以在不让玩家断线的情况下追加条目或对物品进行[兼容的修改](registries.md#items-on-vanilla-clients)。现有 ID、方块状态范围和句柄保持不变。删除或替换插件自身配方以外的条目、进行不兼容的修改或更改网络钩子仍需 `/restart`。录制或回放期间不允许重载。
 
 ## 原生库 {#native-libraries}
 
