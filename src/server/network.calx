@@ -68,7 +68,7 @@ import plugin.abi_v1.{EVENT_PLAYER_EXPERIENCE_GAIN, EVENT_PLAYER_LEVEL_CHANGE}
 import plugin.abi_v1.{EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANTING_PREPARE, EVENT_GRINDSTONE_PREPARE, EVENT_SMITHING_PREPARE, event_info}
 import plugin.abi_v1.{AbiHandle, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_NORMAL, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN}
-import plugin.net_hooks.{AskedChunk, ConnHooks, FrameOp, FrameResult, HandshakeInfo, InterceptStep, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
+import plugin.net_hooks.{AskedChunk, ConnHooks, FrameOp, FrameResult, HandshakeInfo, InterceptStep, NetActions, NetHooks, NetPlugins, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
 import plugin.loader.{Driver, Entry as PluginEntry, Notice as PluginNotice, PluginHost, Problem as PluginProblem, ReloadAsked, ReloadRegistries, Runtime, Settings as PluginSettings}
 import plugin.bundle.{Artifact}
 import plugin.block_info.{BlockBook}
@@ -141583,10 +141583,8 @@ impl Network {
                     slots = try self.players_selected(source, s)
                 }
                 var viewers = List<BarViewer>()
-                var names = List<Component>()
                 for slot in slots {
                     if let v = self.viewer_at(slot) {
-                        names.push(self.player_name(v.profile))
                         viewers.push(v)
                     }
                 }
@@ -141597,6 +141595,11 @@ impl Network {
                 let message = if shown_to == 0 {
                     Component.translatable(String("commands.bossbar.set.players.success.none"), [bar.display_name()])
                 } else {
+                    // Only a successful selection needs display names, in target order.
+                    var names = List<Component>()
+                    for v in viewers {
+                        names.push(self.player_name(v.profile))
+                    }
                     Component.translatable_args(String("commands.bossbar.set.players.success.some"), [Argument.Text(bar.display_name()), Argument.Number(Tag.Int(i32.wrap(slots.len()))), Argument.Text(format_list(names))])
                 }
                 self.world.boss_bars.put(bar, true)
@@ -141665,9 +141668,21 @@ impl Network {
     // as their connection's `send` sends it (D606).
     fn send_boss(mut self, sent: List<BossSent>) {
         for s in sent {
-            let slot = self.slot_of(s.to) else continue
+            let slot = self.slot_of_entity(s.to) else continue
+            let event = ClientboundBossEvent { bar: s.id, operation: s.operation.copy() }
+            // Send in place, keeping the per-client bar list, translation and packet hooks.
+            // A writer failure belongs to send itself, before the queued packet path.
+            if not self.unreplayed and not self.plugin_bytes and self.presentation_source == 0 {
+                let packet = encode_play_with(event, self.world.registries)
+                if unwritable(packet) == none {
+                    self.send_bytes_slot(slot, packet)
+                    // Match put_conn so the next framed send sees the pending flush.
+                    self.sync_fast_send_slot(slot)
+                    continue
+                }
+            }
             var other = self.take_conn(slot) else continue
-            self.send(mut other, ClientboundBossEvent { bar: s.id, operation: s.operation.copy() }, State.Play)
+            self.send(mut other, event, State.Play)
             self.put_conn(slot, other)
         }
     }
@@ -185856,6 +185871,54 @@ fn encrypted_server(net: Net, behind: bool) -> (Network, usize, CipherClient) {
 // An entity's event, which each of the fan-out's paths sends as it is, numbered by its entity.
 fn numbered_event(n: i32) -> List<u8> {
     return encode_play(ClientboundEntityEvent { entity_id: n, event: 3 })
+}
+
+struct ReplaceBossProgress {
+    bar: Uuid
+}
+
+impl NetPlugins for ReplaceBossProgress {
+    fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
+        var w = Writer.new()
+        w.uuid(self.bar)
+        BossOperation.Progress(0.75f32).write(mut w)
+        return NetActions { replacement: some(w.into_bytes()) }
+    }
+}
+
+@test
+fn boss_packets_keep_order_hooks_and_restart_state() {
+    let net = Net.new()!
+    let (network, slot, reader) = encrypted_server(net, true)
+    var server = network
+    var client = reader
+    let id = Uuid.new(1, 2)
+    let add = BossOperation.Add(BossShown { name: Component.literal("Round"), progress: 0.5f32, color: 6, overlay: 0, flags: 0 })
+    // An earlier framed packet must reach the client before the in-place send.
+    server.send_to_seen([2], numbered_event(1))
+    server.send_boss([BossSent { to: 2, id: id, operation: add.copy() }])
+    assert(server.connections[slot]!.value!.carried.bars == [id])
+    server.send_to_seen([2], numbered_event(2))
+    assert(server.to_flush.len() == 1)
+    // A hook installed between packets must see the next send.
+    var hooks = NetHooks()
+    hooks.plugins = ReplaceBossProgress { bar: id }
+    assert(hooks.register_intercept(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PROTOCOL_STATE_PLAY, DIRECTION_CLIENTBOUND, u32.wrap(ClientboundBossEvent.id(State.Play)), PRIORITY_NORMAL) == 0)
+    server.set_net_hooks(hooks)
+    server.send_boss([BossSent { to: 2, id: id, operation: BossOperation.Progress(0.25f32) }])
+    server.set_net_hooks(NetHooks())
+    server.send_boss([BossSent { to: 2, id: id, operation: BossOperation.Remove }])
+    assert(server.connections[slot]!.value!.carried.bars.is_empty())
+    server.flush()
+    client.read(mut server, 5)
+    assert(client.got == [
+        numbered_event(1),
+        encode_play(ClientboundBossEvent { bar: id, operation: add }),
+        numbered_event(2),
+        encode_play(ClientboundBossEvent { bar: id, operation: BossOperation.Progress(0.75f32) }),
+        encode_play(ClientboundBossEvent { bar: id, operation: BossOperation.Remove }),
+    ])
+    end_server(server)
 }
 
 @test
