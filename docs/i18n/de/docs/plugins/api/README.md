@@ -49,7 +49,7 @@ Die stabile, flache ABI zwischen Calcite und seinen Plugins. Native Plugins grei
 | [Aufgaben](task.md) | Verzögerte und wiederkehrende Aufgaben, die ihrem Besitzer über Regionsgrenzen hinweg folgen. |
 | [Nachrichten](message.md) | Nachrichten zwischen den Instanzen eines Plugins und an andere Plugins. Die Zustellung erfolgt an der Barriere in fester Reihenfolge (D16, D50). |
 | [Dienste](service.md) | Typisierte Dienste, die ein Plugin exportiert und andere aufrufen, unabhängig davon, ob sie nativ oder als WASM laufen. |
-| [Eigene Registrys](registry.md) | Eigene Registry-Einträge werden beim Laden des Plugins vor dem Laden der Welt ausschließlich angehängt. |
+| [Eigene Registrys](registry.md) | Plugins registrieren ihre Einträge beim Laden. Neue IDs stehen am Ende der synchronisierten Register. Die Regeln für das Neuladen findest du unter `registry_register` und `recipe_register`. |
 | [Provider-Funktionen](provider.md) | Spielsysteme erweitern oder ersetzen und den nächsten Provider oder die Vanilla-Implementierung aufrufen. |
 | [Weltgenerierung](worldgen.md) | Abschnitte, Höhenkarten, Entitäten und Blockentitäten einer Chunk-Generierungsphase im Kontext der Weltgenerierung. |
 | [Virtuelle Objekte](virtual.md) | Rein paketbasierte Objekte für ausgewählte Spieler. |

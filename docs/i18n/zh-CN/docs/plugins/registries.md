@@ -5,7 +5,7 @@ description: 在插件加载时添加方块、物品、实体类型、配方和�
 
 # 注册表
 
-插件在加载时（世界加载之前）向游戏的注册表添加条目：带有状态的方块、物品、实体类型等。注册表只能追加。自定义条目的数字 ID 排在其注册表中所有原版条目之后，因此原版 ID 都不会移动；存档按命名空间 ID 记录条目，因此插件更新后即使编号不同，世界也会保留其自定义方块和物品。插件加载完成后，注册表即被冻结，但如果管理员设置了 `plugin-reload-registry-policy=reconfigure`，[热重载](reloading.md)仍可添加配方以外的条目。
+插件在加载时（世界加载之前）向游戏的注册表添加条目：带有状态的方块、物品、实体类型等。新条目只能追加到注册表末尾。自定义条目的数字 ID 排在其注册表中所有原版条目之后，因此原版 ID 都不会移动；存档按命名空间 ID 记录条目，因此插件更新后即使编号不同，世界也会保留其自定义方块和物品。插件加载完成后，注册表即被冻结，但如果管理员设置了 `plugin-reload-registry-policy=reconfigure`，[热重载](reloading.md)仍可按下文所述添加或更新部分条目。
 
 ## 示例 {#example}
 
@@ -252,6 +252,10 @@ fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
 ### 原版客户端上的物品 {#items-on-vanilla-clients}
 
 物品的 `base` 是除空气以外的原版物品，每个客户端收到的该物品的堆叠都是其基础物品的堆叠：物品自己的组件叠加在基础物品的组件之上，并在 `custom_data` 中把 `"calcite:item"` 设为物品的 ID。因此堆叠带有该物品的名称、最大堆叠数量和其他组件，外观则是基础物品的外观。没有自己 `item_name` 的物品以翻译键 `item.<namespace>.<path>` 命名，资源包可以提供该翻译；否则使用各单词首字母大写的路径：`lamps:lamp` 显示为 `Lamp`。配方、配方书以及列出物品的组件（如 `repairable`）在本应给出该物品的地方给出基础物品。物品标签不包含该物品，其统计信息也不会发送。
+
+**编辑已注册的物品。** 启用 `reconfigure` 后，原插件可以在 `on_load` 中重新声明物品并更改 `swings` 和 `breaks_blocks` 标志。还可以添加、更改或移除以下 `minecraft` 默认组件（`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`），以及更改 `use_cooldown` 的时长。冷却组必须保持不变。其余所有字段都必须与原来一致，包括基础物品、堆叠上限、回调和插件数据。
+
+已有物品堆会使用新的默认值，但物品堆自身覆盖或移除的组件除外。例如，更改 `item_model` 会更新玩家手中已有的魔杖，但不会影响自带模型的魔杖。如果默认值无效或工作线程切换失败，旧定义会继续生效。
 
 除非插件拥有 `modded_clients` 权限，服务器会拒绝没有 `base` 的物品，因为只有装有添加该物品的模组的客户端才能显示它。
 

@@ -790,8 +790,10 @@ pub struct PluginRegistries {
     reload_entries: Set<(u32, u32)>? = none
     reload_states: Set<u32> = Set<u32>()
     reload_counts: List<u32> = List<u32>()
-    // Whether a custom item's defaults may widen a mob's reach mid-tick, `far_defaults`, set as
-    // it's added, as no entry is changed or taken out but by a restart (CAL-2588).
+    // Existing item slots to rebind when the candidate is installed. Cleared at the next check.
+    reloaded_items: List<usize> = List<usize>()
+    // Whether an item's defaults may widen a mob's reach mid-tick (CAL-2588). A reload may
+    // change presentation and simple actions, never components that affect reach.
     far_items: bool = false
     // The callbacks any custom item has, a bit each, so nothing's looked up where none has one.
     item_callbacks: u32 = 0
@@ -843,18 +845,28 @@ impl PluginRegistries {
         return Shared(bound)
     }
 
-    /// `installed` with the plugin's synchronized entries appended, then any new items and
-    /// components, with item default components checked after both are in place.
+    pub fn edited_items(self) -> bool {
+        return not self.reloaded_items.is_empty()
+    }
+
+    /// Append the plugin's synchronized entries, then bind new items and components and
+    /// recheck the defaults of edited items against the candidate registries.
     pub fn append_items(self, installed: Shared<Registries>, previous: PluginRegistries) -> Shared<Registries> ! String {
         let synced = try self.append_synced(installed)
         let items = previous.custom_count(REGISTRY_ITEM)
         let components = previous.custom_count(REGISTRY_DATA_COMPONENT_TYPE)
         var r = synced.value.copy()
         self.bind_tags(mut r)
-        if items == self.custom_count(REGISTRY_ITEM) and components == self.custom_count(REGISTRY_DATA_COMPONENT_TYPE) and previous.custom_count(REGISTRY_BLOCK) == self.custom_count(REGISTRY_BLOCK) and previous.custom_count(REGISTRY_RECIPE_SERIALIZER) == self.custom_count(REGISTRY_RECIPE_SERIALIZER) {
+        if not self.edited_items() and items == self.custom_count(REGISTRY_ITEM) and components == self.custom_count(REGISTRY_DATA_COMPONENT_TYPE) and previous.custom_count(REGISTRY_BLOCK) == self.custom_count(REGISTRY_BLOCK) and previous.custom_count(REGISTRY_RECIPE_SERIALIZER) == self.custom_count(REGISTRY_RECIPE_SERIALIZER) {
             return Shared(r)
         }
-        let extensions = if let previous_extensions = r.item_extensions { previous_extensions.value.copy() } else { ItemExtensions() }
+        var extensions = if let previous_extensions = r.item_extensions { previous_extensions.value.copy() } else { ItemExtensions() }
+        for index in self.reloaded_items {
+            let e = self.entries[usize(REGISTRY_ITEM)][index].copy()
+            let Def.Item(item) = e.def else fail "missing item definition for {e.name}"
+            // Build from scratch. Merging into the installed view would keep deleted defaults.
+            extensions.defaults.insert(e.name.copy(), item_defaults(item))
+        }
         try self.extend_items(mut r, extensions, items, components)
         let bound = try bind_item_views(r)
         return Shared(bound)
@@ -995,30 +1007,7 @@ impl PluginRegistries {
                 r.builtin[at].add(id, none)
                 match e.def {
                     Def.Item(item) => {
-                        var defaults = match item.components {
-                            some(Tag.Compound(m)) => m.copy(),
-                            _ => JavaHashMap<String, Tag>(),
-                        }
-                        defaults.insert(String("minecraft:max_stack_size"), Tag.Int(item.max_stack))
-                        // Every vanilla item has these. Nothing can be enchanted or put in an
-                        // anvil without the first. The anvil and the grindstone write the second
-                        // on what they make, and without it as a default a cleaned stack wouldn't
-                        // join a new one. A dispenser drops nothing without the third.
-                        if not defaults.contains("minecraft:enchantments") {
-                            defaults.insert(String("minecraft:enchantments"), Tag.Compound(JavaHashMap<String, Tag>()))
-                        }
-                        if not defaults.contains("minecraft:repair_cost") {
-                            defaults.insert(String("minecraft:repair_cost"), Tag.Int(0))
-                        }
-                        if not defaults.contains("minecraft:dispense_behavior") {
-                            defaults.insert(String("minecraft:dispense_behavior"), Tag.Str(String("minecraft:default")))
-                        }
-                        // `Item.Properties.durability` gives a damage of 0 along with the maximum,
-                        // for an item that doesn't stack. Only what has both wears.
-                        if item.max_stack == 1 and defaults.contains("minecraft:max_damage") and not defaults.contains("minecraft:damage") {
-                            defaults.insert(String("minecraft:damage"), Tag.Int(0))
-                        }
-                        ext.defaults.insert(e.name.copy(), Tag.Compound(defaults))
+                        ext.defaults.insert(e.name.copy(), item_defaults(item))
                         if let base = item.base {
                             ext.bases.insert(e.name.copy(), base.copy())
                             if not item.creative {
@@ -1167,6 +1156,7 @@ impl PluginRegistries {
     }
 
     pub fn check_reload(mut self, append: bool = false) {
+        self.reloaded_items.clear()
         self.reload_entries = some(Set<(u32, u32)>())
         if append {
             for key in 0..REGISTRY_COUNT {
@@ -1194,21 +1184,21 @@ impl PluginRegistries {
     }
 
     pub fn finish_reload(mut self) -> bool {
-        var added = false
+        var changed = self.edited_items()
         if not self.reload_counts.is_empty() {
             for key in 0..REGISTRY_COUNT {
-                if self.custom_count(key) != self.reload_counts[usize(key)] { added = true }
+                if self.custom_count(key) != self.reload_counts[usize(key)] { changed = true }
             }
         }
         self.crafting.finish()
         self.reload_entries = none
         self.reload_states.clear()
         self.reload_counts.clear()
-        if added {
+        if changed {
             self.frozen = false
             self.freeze()
         }
-        return added
+        return changed
     }
 
     // A reload declares against the frozen IDs, without rebuilding or renumbering any entry.
@@ -1388,12 +1378,20 @@ impl PluginRegistries {
     /// A name in `minecraft` or `calcite`, or one of `vanilla`'s entries, is refused: world loading
     /// and lookups by name take each name to be one entry.
     pub fn register_budgeted(mut self, plugin: u32, namespace: String, registry: u32, name: String, definition: List<u8>, left: mut usize, vanilla: Shared<Registries>?, modded: bool = true) -> (i32, AbiHandle) {
+        var replacing: u32? = none
         if self.frozen or self.reload_entries != none {
             if self.reload_entries != none {
                 let full = if name.find(":") == none { "{namespace}:{name}" } else { name.copy() }
                 if let h = self.redeclare(plugin, registry, full, definition) { return (STATUS_OK, h) }
-                if self.reload_counts.is_empty() or self.resolve(registry, full) != none {
+                if self.reload_counts.is_empty() {
                     return self.failed(STATUS_WRONG_PHASE, String("custom entries are added while plugins load"))
+                }
+                if let id = self.resolve(registry, full) {
+                    let seen = if let rows = self.reload_entries { rows.contains((registry, id)) } else { true }
+                    if registry != REGISTRY_ITEM or self.appended(registry, id) or self.entry(registry, id)!.plugin != plugin or seen {
+                        return self.failed(STATUS_WRONG_PHASE, String("a reload must declare its own entries exactly once"))
+                    }
+                    replacing = some(id)
                 }
             } else {
                 return self.failed(STATUS_WRONG_PHASE, String("custom entries are added while plugins load"))
@@ -1418,11 +1416,11 @@ impl PluginRegistries {
             return self.failed(STATUS_BAD_ARGUMENT, "registry entry ID exceeds {MAX_STRING} characters")
         }
         if let v = vanilla {
-            if vanilla_has(v.value, registry, key.copy()) {
+            if replacing == none and vanilla_has(v.value, registry, key.copy()) {
                 return self.failed(STATUS_BAD_ARGUMENT, "{key} is vanilla's entry of {registry_name(registry).0}")
             }
         }
-        if self.by_name[usize(registry)].contains(key) {
+        if replacing == none and self.by_name[usize(registry)].contains(key) {
             return self.failed(STATUS_CONFLICT, "{key} is already registered")
         }
         let tag = match read_definition(definition) {
@@ -1436,6 +1434,12 @@ impl PluginRegistries {
         if let Def.Item(i) = def {
             if i.base == none and not modded {
                 return self.failed(STATUS_BAD_ARGUMENT, "{key} has no base, the vanilla item a vanilla client is shown in its place, which only a plugin with modded_clients can leave out")
+            }
+        }
+        if let runtime = replacing {
+            let old = self.entries[usize(registry)][usize(runtime - self.base(registry))].copy()
+            if fixed_item_fields(old.definition) != fixed_item_fields(tag) {
+                return self.failed(STATUS_WRONG_PHASE, "{key}'s item definition changes fields that require a restart")
             }
         }
         if registry == REGISTRY_FLUID and self.entries[usize(registry)].len() >= MAX_FLUIDS {
@@ -1470,6 +1474,13 @@ impl PluginRegistries {
                 self.far_items = true
             }
             self.item_callbacks |= i.callbacks
+        }
+        if let runtime = replacing {
+            let index = usize(runtime - self.base(registry))
+            self.entries[usize(registry)][index] = Entry { registry: registry, name: key.copy(), id: runtime, plugin: plugin, definition: tag, def: def }
+            self.reloaded_items.push(index)
+            if let seen = mut self.reload_entries { seen.insert((registry, runtime)) }
+            return (STATUS_OK, entry_handle(registry, runtime))
         }
         let index = u32.wrap(self.entries[usize(registry)].len())
         let runtime = self.bases[usize(registry)] + index
@@ -3709,6 +3720,65 @@ fn vanilla_item(id: String) -> bool {
     }
     let at = builtin_names().position(|n| n == "item") else return false
     return builtin_entries(at).contains(id[10..].copy())
+}
+
+fn item_defaults(item: ItemDef) -> Tag {
+    var defaults = match item.components {
+        some(Tag.Compound(m)) => m.copy(),
+        _ => JavaHashMap<String, Tag>(),
+    }
+    defaults.insert(String("minecraft:max_stack_size"), Tag.Int(item.max_stack))
+    // Every vanilla item has these. Nothing can be enchanted or put in an
+    // anvil without the first. The anvil and the grindstone write the second
+    // on what they make, and without it as a default a cleaned stack wouldn't
+    // join a new one. A dispenser drops nothing without the third.
+    if not defaults.contains("minecraft:enchantments") {
+        defaults.insert(String("minecraft:enchantments"), Tag.Compound(JavaHashMap<String, Tag>()))
+    }
+    if not defaults.contains("minecraft:repair_cost") {
+        defaults.insert(String("minecraft:repair_cost"), Tag.Int(0))
+    }
+    if not defaults.contains("minecraft:dispense_behavior") {
+        defaults.insert(String("minecraft:dispense_behavior"), Tag.Str(String("minecraft:default")))
+    }
+    // `Item.Properties.durability` gives a damage of 0 along with the maximum,
+    // for an item that doesn't stack. Only what has both wears.
+    if item.max_stack == 1 and defaults.contains("minecraft:max_damage") and not defaults.contains("minecraft:damage") {
+        defaults.insert(String("minecraft:damage"), Tag.Int(0))
+    }
+    return Tag.Compound(defaults)
+}
+
+// Compare everything except a short list of replaceable defaults. This keeps the base,
+// stack limits, equipment, callbacks, stored contents and plugin data stable. Unknown
+// fields are fixed too, so adding a new item property doesn't silently make it editable.
+fn fixed_item_fields(definition: Tag) -> Tag {
+    let Tag.Compound(fields) = definition else return definition.copy()
+    var fixed = JavaHashMap<String, Tag>()
+    for (key, value) in fields {
+        if key == "swings" or key == "breaks_blocks" { continue }
+        if key != "components" {
+            fixed.insert(key.copy(), value.copy())
+            continue
+        }
+        let Tag.Compound(parts) = value else return definition.copy()
+        var kept = JavaHashMap<String, Tag>()
+        for (part, v) in parts {
+            let name = whole_id(part.copy())
+            if name == "minecraft:custom_name" or name == "minecraft:item_name" or name == "minecraft:lore" or name == "minecraft:rarity" { continue }
+            if name == "minecraft:item_model" or name == "minecraft:custom_model_data" or name == "minecraft:dyed_color" or name == "minecraft:enchantment_glint_override" { continue }
+            if name == "minecraft:tooltip_display" or name == "minecraft:tooltip_style" or name == "minecraft:tool" or name == "minecraft:weapon" { continue }
+            if name == "minecraft:use_cooldown" {
+                // A use in progress must still check the same cooldown group.
+                let Tag.Compound(cooldown) = v else return definition.copy()
+                if let group = cooldown.find("cooldown_group") { kept.insert(name, group.copy()) }
+                continue
+            }
+            kept.insert(part.copy(), v.copy())
+        }
+        if not kept.is_empty() { fixed.insert(key.copy(), Tag.Compound(kept)) }
+    }
+    return Tag.Compound(fixed)
 }
 
 // Whether the custom item `i`'s default components may widen a mob's reach in an entity's turn

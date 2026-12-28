@@ -49,7 +49,7 @@ Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (
 | [Oppgaver](task.md) | Forsinkede og gjentakende oppgaver som følger eieren på tvers av regioner. |
 | [Meldinger](message.md) | Meldinger mellom instanser av samme plugin og til andre plugins. De leveres i fast rekkefølge ved barrieren (D16, D50). |
 | [Tjenester](service.md) | Typede tjenester som én plugin eksporterer og andre kaller, både native og WASM. |
-| [Egendefinerte registre](registry.md) | Legge til egne registeroppføringer ved innlasting, før verdenen lastes. Eksisterende oppføringer kan ikke endres. |
+| [Egendefinerte registre](registry.md) | En plugin registrerer oppføringer når den lastes inn. Nye ID-er legges til sist i de synkroniserte registrene. Se `registry_register` og `recipe_register` for reglene ved ny innlasting. |
 | [Leverandørfunksjoner](provider.md) | Overtakelse av spillsystemer for å pakke dem inn eller erstatte dem, og kall til neste leverandør eller vanillas egen. |
 | [Verdensgenerering](worldgen.md) | Seksjoner, høydekart, entiteter og blokkentiteter for ett trinn i genereringen av en chunk, i en worldgen-kontekst. |
 | [Virtuelle objekter](virtual.md) | Objekter som bare finnes som pakker og vises til utvalgte spillere. |
