@@ -171,12 +171,12 @@ pub struct Brute {
 
 | Klucz w `mob` | Znaczenie |
 | --- | --- |
-| `base` | Mob, na którym się opiera: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` lub od API 1.53 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` albo `minecraft:iron_golem`. |
+| `base` | Mob, na którym się opiera: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` lub od API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` albo `minecraft:iron_golem`. |
 | `attributes` | Wartości bazowe atrybutów (domyślnie takie jak u moba bazowego). Mob zaczyna z pełnym zdrowiem. `minecraft:scale` nadaje mu inny rozmiar, który widzą też klienci bez modyfikacji. Serwer odrzuca atrybut, którego nie ma mob bazowy ani nie daje cel z `goals`, oraz wartość spoza zakresu. |
 | `experience` | Doświadczenie za zabicie go przez gracza, najwyżej 1 000 000 (domyślnie takie jak u moba bazowego). |
 | `name` | Jego nazwa, gdy klient nie ma tłumaczenia dla tego typu. |
 | `goals` | Co robi: `'base'` (domyślnie), `'none'` lub [lista celów](#goals-of-its-own). |
-| `sounds` | Jak brzmi: `ambient`, `hurt`, `death` i `step`, każdy to ID dźwięku lub `'none'` (domyślnie takie jak u moba bazowego), oraz `ambient_interval`, ile ticków co najmniej milczy po dźwięku otoczenia. ID spoza `minecraft:` słyszą gracze, których paczka zasobów je zawiera. Od API 1.53. |
+| `sounds` | Jak brzmi: `ambient`, `hurt`, `death` i `step`, każdy to ID dźwięku lub `'none'` (domyślnie takie jak u moba bazowego), oraz `ambient_interval`, ile ticków co najmniej milczy po dźwięku otoczenia. ID spoza `minecraft:` słyszą gracze, których paczka zasobów je zawiera. Od API 1.51. |
 
 Oprócz `mob` taki typ może mieć `callbacks` (tylko `interact`), `category`, `summonable` oraz te same wartości `template`, `width`, `height` i `eye_height` co mob bazowy. Rejestracja z innym kluczem, także wewnątrz `mob`, zwraca `bad_argument`.
 
@@ -189,7 +189,7 @@ Oprócz `mob` taki typ może mieć `callbacks` (tylko `interact`), `category`, `
 - **Limity mobów** liczą go w jego `category` (domyślnie takiej jak u moba bazowego). Nie pojawia się samoczynnie.
 - **Klienci** widzą moba bazowego, chyba że znają ten typ dzięki mapowaniu rejestrów.
 
-Wywołania i rejestracje przyjmujące jego ID oraz funkcja zwrotna `interact` są dostępne od API 1.51.
+Wywołania i rejestracje przyjmujące jego ID oraz funkcja zwrotna `interact` są dostępne od API 1.49.
 
 Atrybuty są zapisywane z każdym mobem, więc zmieniona definicja dotyczy tylko mobów utworzonych później.
 
@@ -226,7 +226,7 @@ Każdy ma `priority` od 0 do 1000 (najniższy idzie pierwszy) oraz te klucze:
 | `HurtByTargetGoal` | `alert` false, czy dołączają inne moby tego rodzaju |
 | `NearestAttackableTargetGoal` | `target` `minecraft:player`; `interval` 10; `must_see` true |
 
-`target` to `minecraft:player` lub jeden z mobów z vanilla i nigdy nie obejmuje własnego typu moba. Prędkości mnożą jego szybkość ruchu, najwyżej przez 3. Cele działają bez wywoływania wtyczki, a `goal_add`, `goal_remove` i `goal_move` działają obok nich, z nazwami podanymi tutaj. `goals` jest dostępne od API 1.52.
+`target` to `minecraft:player` lub jeden z mobów z vanilla i nigdy nie obejmuje własnego typu moba. Prędkości mnożą jego szybkość ruchu, najwyżej przez 3. Cele działają bez wywoływania wtyczki, a `goal_add`, `goal_remove` i `goal_move` działają obok nich, z nazwami podanymi tutaj. `goals` jest dostępne od API 1.50.
 
 Ograniczenia: `distance` wynosi od 1 do 64, `interval` od 0 do 1200 ticków, a `chance` od 0 do 1. Typ może mieć najwyżej 32 cele. Typ, który przekracza któreś z nich, nie zostanie zarejestrowany: `bad_argument`.
 
