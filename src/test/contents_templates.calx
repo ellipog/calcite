@@ -12,6 +12,7 @@ module test.contents_templates
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
 import random.taped.{TapedRandom}
+import registry.pending_enchantments.{INACTIVE}
 import rig.registries.{load_vanilla}
 import server.level.{Level}
 import world.chunk.{BlockStates}
@@ -77,6 +78,8 @@ pub fn main() {
     modified(f, level, loot)
     slot_sources(f, level, loot)
     item_contents(loot)
+    inactive_modifiers(f, level, loot)
+    inactive_contents(f, level, loot)
     println("ok")
 }
 
@@ -171,4 +174,83 @@ fn item_contents(loot: Loot) {
     warned.clear()
     let weighed = loot.mutable_contents(heavy, String("minecraft:bundle_contents"), mut warned)
     check("{weighed.items.len()} {warned.len()}", String("0 0"), "a bundle whose weight is an error")
+}
+
+// An item from a save while the pack that provided its enchantment is missing.
+fn has_level(stack: Tag?) -> bool {
+    let value = stack else return false
+    let Tag.Compound(m) = value else return false
+    let waiting = m.find(INACTIVE) else return false
+    return waiting.java_equals(tag(#"{"minecraft:enchantments":{"test:edge":2}}"#))
+}
+
+fn inactive_modifiers(f: Facts, level: Level, loot: Loot) {
+    let sword = loot.items.saved_stack(tag(#"{id:"minecraft:diamond_sword",components:{"minecraft:enchantments":{"test:edge":2}}}"#))!
+    assert(has_level(some(sword.copy())))
+    var random = TapedRandom.new(0)
+    var missing = List<String>()
+    let damage = tag(#"{type:"minecraft:set_damage",damage:0.5f}"#)
+    let worn = modify_stack(loot, f, level, mut random, LootParams(), damage, some(sword.copy()), mut missing)
+    assert(has_level(worn))
+    let damage_now = loot.items.component(worn!, "minecraft:damage")!
+    assert((damage_now.number_int() ?? 0) > 0)
+    let change = tag(#"{type:"minecraft:set_item",item:"minecraft:netherite_sword"}"#)
+    let upgraded = modify_stack(loot, f, level, mut random, LootParams(), change, worn, mut missing)
+    assert(has_level(upgraded) and upgraded!.to_snbt().contains("netherite_sword"))
+    // Replacing the whole component deliberately discards the old map. A rejected edit cannot.
+    for patch in [#"{"minecraft:enchantments":{}}"#, #"{"!minecraft:enchantments":{}}"#] {
+        let edit = parse("\{type:'minecraft:set_components',components:{patch}\}")!
+        let cleared = modify_stack(loot, f, level, mut random, LootParams(), edit, worn, mut missing)
+        assert(cleared != none and not has_level(cleared))
+    }
+    let bad = tag(#"{type:"minecraft:set_components",components:{"!minecraft:enchantments":{},"minecraft:max_stack_size":2}}"#)
+    assert(has_level(modify_stack(loot, f, level, mut random, LootParams(), bad, worn, mut missing)))
+    // Loot taken from a slot or a dynamic drop must copy the level, too.
+    let hand: List<Tag?> = [some(sword.copy())]
+    let worn_slots: List<(String, List<Tag?>)> = [(String("weapon.mainhand"), hand.copy())]
+    let params = LootParams { this_entity: true, this: some(LootEntity { kind: String("minecraft:zombie"), slots: some(worn_slots) }), dynamic: [(String("minecraft:contents"), hand)] }
+    for entry in [
+        #"{type:"minecraft:slots",slot_source:{type:"minecraft:slot_range",source:"this",slots:"weapon.mainhand"}}"#,
+        #"{type:"minecraft:dynamic",name:"minecraft:contents"}"#,
+    ] {
+        let table = parse("\{pools:[\{rolls:1,entries:[{entry}]\}]\}")!
+        let dropped = roll_given(loot, f, level, mut random, params, table, none, mut missing)
+        assert(dropped.len() == 1 and has_level(dropped[0]), "{entry}: {dropped}")
+    }
+    assert(missing.is_empty(), "{missing}")
+}
+
+// Both a loot modifier and an /item slot edit rebuild the contents, with different bundle merges.
+// Only one of two otherwise identical books has the saved level. They must stay apart.
+fn inactive_contents(f: Facts, level: Level, loot: Loot) {
+    let book = #"{id:"minecraft:book",count:2,"calcite:inactive_enchantments":{"minecraft:enchantments":{"test:edge":2}}}"#
+    let plain = #"{id:"minecraft:book",count:2}"#
+    var random = TapedRandom.new(0)
+    var missing = List<String>()
+    for (id, name, held) in [
+        ("shulker_box", "minecraft:container", "[\{slot:0,item:{book}\},\{slot:1,item:{plain}\}]"),
+        ("bundle", "minecraft:bundle_contents", "[{book},{plain}]"),
+    ] {
+        let original = parse("\{id:'minecraft:{id}',count:1,components:\{'{name}':{held}\}\}")!
+        let modifier = parse("\{type:'minecraft:modify_contents',component:'{name}',modifier:\{type:'minecraft:set_count',count:1\}\}")!
+        let changed = modify_stack(loot, f, level, mut random, LootParams(), modifier, some(original.copy()), mut missing)
+        let nested = loot.contents_items(changed, String(name))
+        assert(nested.len() == 2 and has_level(nested[0]) != has_level(nested[1]), "{name}: {nested}")
+        for s in nested { assert(s!.to_snbt().contains("count:1")) }
+        // Rebuild the slot containing the plain book without changing the other one.
+        var slots = loot.mutable_contents(some(original.copy()), String(name), mut missing)
+        assert(loot.contents_set(mut slots, 1, some(tag(#"{id:"minecraft:book",count:1}"#)))!)
+        let written = loot.with_mutable_contents(some(original.copy()), mut slots)!
+        let after = loot.contents_items(written, String(name))
+        assert(after.len() == 2 and has_level(after[0]) and not has_level(after[1]), "{name}: {after}")
+        // The component is hashed as the client sees it, without the server's saved field.
+        let visible = loot.items.stack(written!, false)!
+        let on_server = loot.items.component(written!, String(name))!
+        let on_client = loot.items.component(visible, String(name))!
+        assert(on_server != on_client)
+        assert(loot.items.component_hash(String(name), on_server) == loot.items.component_hash(String(name), on_client))
+    }
+    let data = tag(#"{"calcite:inactive_enchantments":"a custom value"}"#)
+    assert(loot.items.component_hash("minecraft:custom_data", data) != loot.items.component_hash("minecraft:custom_data", tag(#"{}"#)))
+    assert(missing.is_empty(), "{missing}")
 }

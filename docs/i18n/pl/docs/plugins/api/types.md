@@ -1093,6 +1093,15 @@ Co zakończyło `async_wait`.
 | `limit` | 2 | Nic nie nadeszło w czasie, jaki przeznacza na to serwer. |
 | `nothing` | 3 | Nie trwa żadna operacja wtyczki, więc nic nie może nadejść. |
 
+### ProjectilePhase
+
+Co gracz zamierza zrobić z przedmiotem.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `load` | 0 | Załadować kuszę. |
+| `launch` | 1 | Oddać salwę lub wystrzelić pojedynczy pocisk. |
+
 ## Układy rekordów {#layouts}
 
 Układy określają rekordy o stałej strukturze w formacie little-endian, identyczne w C, Calx i WASM. Przesunięcia i rozmiary są podane w bajtach.

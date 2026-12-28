@@ -105,6 +105,48 @@ pub enum Saved {
 }
 
 @test
+fn cold_chunks_wait_once_in_the_order_of_their_first_stage() {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var sched = Scheduler.new(structures, List<RingSearch>())
+    let start = chunk_key(1, 0)
+    let both = chunk_key(2, 0)
+    let biome = chunk_key(-1, 0)
+    let seed = chunk_key(1, -2)
+    let near = chunk_key(-1, -1)
+    for k in [both, start, near] {
+        sched.starts.chunks.insert(k, Shared(List<Start>()))
+    }
+    for k in [biome, both, near] {
+        sched.biomes.insert(k, Shared(List<i32>()))
+    }
+    var hot = Map<i64, u32>()
+    hot.insert(chunk_key(-1, -1), 1u32)
+    // Just enough saved looks to put the seed-only chunk in the third group.
+    for x in 0..2047 {
+        hot.insert(chunk_key(x >> 4, 1), 1u32)
+        sched.seeds.insert(chunk_key(x, 16), SAVED_NOTHING)
+    }
+    sched.seeds.insert(seed, SAVED_NOTHING)
+    sched.seeds.insert(both, SAVED_NOTHING)
+    let empty = Map<i64, bool>()
+    let active = OpenHashSet<i64>()
+    assert(sched.evict_cold(hot, 4, empty, empty, active, empty, 0).count == 0 and sched.evict_queue_empty())
+    assert(sched.evict_cold(hot, 4, empty, empty, active, empty, 1).count == 1)
+    assert(not sched.starts.chunks.contains(start) and sched.evict_queue.len() == 3)
+    // The next chunk went hot since the refill. Keep it and move on to the last biome.
+    hot.insert(chunk_key(0, 0), 1u32)
+    assert(sched.evict_cold(hot, 4, empty, empty, active, empty, 1).count == 1)
+    assert(not sched.biomes.contains(biome) and sched.evict_queue.len() == 1)
+    assert(sched.evict_cold(hot, 4, empty, empty, active, empty, 1).count == 1)
+    assert(not sched.seeds.contains(seed) and sched.evict_queue_empty())
+    assert(sched.biomes.contains(near) and sched.starts.chunks.contains(near))
+    _ = hot.remove(chunk_key(0, 0))
+    assert(sched.evict_cold(hot, 4, empty, empty, active, empty, 1).count == 1)
+    assert(not sched.biomes.contains(both) and not sched.starts.chunks.contains(both) and not sched.seeds.contains(both))
+    assert(sched.evict_queue_empty())
+}
+
+@test
 fn chunk_wait_prioritizes_prerequisites_without_adding_wants() {
     let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
     var sched = Scheduler.new(structures, List<RingSearch>())
@@ -485,6 +527,10 @@ const REFS_FINISHING: u8 = 3
 const OFFSET: i64 = 1 << 27
 const MASK: i64 = (1 << 28) - 1
 
+fn outside_hot_cells(k: i64, hot_cells: Map<i64, u32>, shift: i32) -> bool {
+    return not hot_cells.contains(chunk_key(i32.wrap(k) >> shift, i32.wrap(k >> 32) >> shift))
+}
+
 // A node's ID: its kind, and its chunk or block.
 fn node(kind: i64, x: i32, z: i32) -> i64 {
     return (kind << 56) | (((i64(x) + OFFSET) & MASK) << 28) | ((i64(z) + OFFSET) & MASK)
@@ -626,7 +672,6 @@ pub struct Scheduler {
     undec_protos: OpenHashSet<i64> = OpenHashSet<i64>()
     undec_cells: OpenHashMap<i64, u32> = OpenHashMap<i64, u32>()
     evict_queue: Deque<i64> = Deque<i64>()
-    evict_in_queue: OpenHashSet<i64> = OpenHashSet<i64>()
     done_prune_queue: Deque<i64> = Deque<i64>()
     /// Region keys (`chunk_key(rx, rz)`) known completely empty on disk and untouched in memory,
     /// populated when look recording is off so `needs(BIOMES)` skips allocating 484 `PEEK` nodes.
@@ -1774,7 +1819,6 @@ impl Scheduler {
         var checks: usize = 0
         while out.count < budget and checks < max_checks {
             let k = self.evict_queue.pop_first() else break
-            self.evict_in_queue.remove(k)
             checks += 1
             self.evict_one(k, hot_cells, shift, init_held, init_saved, active, full_unwritten, mut out)
         }
@@ -1863,10 +1907,12 @@ impl Scheduler {
         return pruned
     }
 
+    // Refill only an empty queue. The maps stay put while we collect the keys, so the
+    // first map with each chunk can supply it once. Starts and biomes share one sort.
     fn refill_evict_queue(mut self, hot_cells: Map<i64, u32>, shift: i32) {
         var pkeys = List<i64>()
         for (k, _) in self.protos {
-            if not self.evict_in_queue.contains(k) and not hot_cells.contains(chunk_key(i32.wrap(k) >> shift, i32.wrap(k >> 32) >> shift)) {
+            if outside_hot_cells(k, hot_cells, shift) {
                 pkeys.push(k)
             }
         }
@@ -1874,17 +1920,16 @@ impl Scheduler {
             pkeys.sort()
         }
         for k in pkeys {
-            self.evict_in_queue.insert(k)
             self.evict_queue.push_last(k)
         }
         var bkeys = List<i64>()
         for (k, _) in self.biomes {
-            if not self.evict_in_queue.contains(k) and not hot_cells.contains(chunk_key(i32.wrap(k) >> shift, i32.wrap(k >> 32) >> shift)) {
+            if outside_hot_cells(k, hot_cells, shift) and not self.protos.contains(k) {
                 bkeys.push(k)
             }
         }
         for (k, _) in self.starts.chunks {
-            if not self.evict_in_queue.contains(k) and not hot_cells.contains(chunk_key(i32.wrap(k) >> shift, i32.wrap(k >> 32) >> shift)) {
+            if outside_hot_cells(k, hot_cells, shift) and not self.biomes.contains(k) and not self.protos.contains(k) {
                 bkeys.push(k)
             }
         }
@@ -1892,15 +1937,12 @@ impl Scheduler {
             bkeys.sort()
         }
         for k in bkeys {
-            if not self.evict_in_queue.contains(k) {
-                self.evict_in_queue.insert(k)
-                self.evict_queue.push_last(k)
-            }
+            self.evict_queue.push_last(k)
         }
         if self.seeds.len() > self.protos.len() + 2048usize or self.nodes.len() > 4096usize {
             var skeys = List<i64>()
             for (k, _) in self.seeds {
-                if not self.evict_in_queue.contains(k) and not hot_cells.contains(chunk_key(i32.wrap(k) >> shift, i32.wrap(k >> 32) >> shift)) {
+                if outside_hot_cells(k, hot_cells, shift) and not self.biomes.contains(k) and not self.starts.chunks.contains(k) and not self.protos.contains(k) {
                     skeys.push(k)
                 }
             }
@@ -1908,10 +1950,7 @@ impl Scheduler {
                 skeys.sort()
             }
             for k in skeys {
-                if not self.evict_in_queue.contains(k) {
-                    self.evict_in_queue.insert(k)
-                    self.evict_queue.push_last(k)
-                }
+                self.evict_queue.push_last(k)
             }
         }
     }

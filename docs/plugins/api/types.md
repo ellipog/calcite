@@ -1093,6 +1093,15 @@ What ended an `async_wait`.
 | `limit` | 2 | Nothing came in the time the server has for it. |
 | `nothing` | 3 | No operation of the plugin's is under way, so nothing can come. |
 
+### ProjectilePhase
+
+What the player is about to do with the item.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `load` | 0 | Load a crossbow. |
+| `launch` | 1 | Fire a volley or launch a single projectile. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.

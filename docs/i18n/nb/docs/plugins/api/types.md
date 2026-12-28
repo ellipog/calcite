@@ -1093,6 +1093,15 @@ Hva som avsluttet en `async_wait`.
 | `limit` | 2 | Ingenting kom i løpet av tiden serveren har til det. |
 | `nothing` | 3 | Ingen av pluginens operasjoner pågår, så ingenting kan komme. |
 
+### ProjectilePhase
+
+Hva spilleren skal gjøre med gjenstanden.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `load` | 0 | Lade en armbrøst. |
+| `launch` | 1 | Skyte en salve eller sende av gårde ett prosjektil. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.

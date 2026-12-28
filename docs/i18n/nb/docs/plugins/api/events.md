@@ -1136,8 +1136,9 @@ Før en spiller bruker et item uten å sikte handlingen mot en blokk eller en en
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden spilleren brukte. |
 | `item` | `item` | nei | Stabelen. |
 | `sneaking` | `bool` | nei | Om serveren oppfatter at spilleren sniker. |
-| `handled` | `bool` | ja | Sett true for å erstatte vanlig bruk. Serveren beholder itemet og bruker bare den angitte ventetiden. |
+| `handled` | `bool` | ja | Sett true for å erstatte vanlig bruk. En eventuell ventetid som angis, gjelder den opprinnelige gjenstanden. Gjenstanden blir værende i hånden med mindre `after_use` eller en transaksjon endrer den. |
 | `cooldown_ticks` | `i32` | ja | 1 til 72000 starter en ventetid på så mange tick for itemets vanlige gruppe, enten bruken erstattes eller ikke. Den starter når bruken starter, og erstatter itemets egen ventetid. 0 starter ingen, og vanlig bruk beholder itemets egen. |
+| `after_use` | `item` | ja | Foreslått stabel. Krever `world_write`. En tom sammensatt NBT-verdi tømmer hånden. En tom bytesekvens trekker forslaget tilbake. Ugyldige stabler, stabler som ikke kan lagres, økt antall og endringer i gjenstandens ID eller gjeldende `use_cooldown` gir `bad_argument`. Etter en transaksjon i samme bruk får du `conflict`. Forslaget forkastes hvis `handled` er false når behandleren returnerer. `Observe` ser forslaget før det trer i kraft. Hvis bruken avbrytes eller innholdet i hånden endres, faller både endringen og nedkjølingen bort. Valgfritt. |
 | `block` | `block_pos` | nei | Blokken innen rekkevidde som vedkommende ser på, bak en eventuell entitet. Siden 1.60. Valgfritt. |
 | `face` | [`enum:Face`](types.md#face) | nei | Siden av den som vedkommende ser på. Siden 1.60. Valgfritt. |
 | `at` | `vec3` | nei | Hvor på den vedkommende ser, som et sted i verdenen. Siden 1.60. Valgfritt. |
@@ -1418,6 +1419,41 @@ En spiller venstreklikket på en blokk: spilleren begynner å grave i den, eller
 | `face` | [`enum:Face`](types.md#face) | nei | Siden spilleren klikket på. |
 | `state` | `u32` | nei | Blokktilstandens kjøretids-ID. |
 | `item` | `item` | nei | Itemet i hovedhånden, utelatt hvis den er tom. Valgfritt. |
+
+## projectile_prepare
+
+Utløses én gang før en spiller lader en armbrøst, skyter en salve, kaster en gjenstand, kaster ut fiskesnøret, sender ut et enderøye eller bruker en rakett. Avbryt for å beholde ammunisjon, ladning og holdbarhet. Lading og avfyring er separate handlinger. Å sveive inn snøret og å bruke Riptide utløser ikke hendelsen. Hoppes spørsmålet over, avvises bruken også. Et enderøye spør før det leter etter en festning.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 86 | 1.59 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som bruker gjenstanden. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som brukes. |
+| `item` | `item` | nei | Hele stabelen i hånden før bruk, inkludert alle ladde prosjektiler. |
+| `ammo` | `item` | nei | Den valgte ammunisjonsstabelen før uttak, eller det første ladde prosjektilet når en armbrøst avfyres. Utelates uten egen ammunisjon. Valgfritt. |
+| `phase` | [`enum:ProjectilePhase`](types.md#projectilephase) | nei | Om spilleren lader eller skyter. |
+| `power` | `f32` | nei | Buens skuddstyrke fra 0,1 til 1. Mangler for andre gjenstander. Valgfritt. |
+
+## projectile_fired
+
+Utløses én gang per spillerprosjektil som verden godtar, også kastede treforker, håndavfyrte raketter og enderøyne. Utløses ikke hvis avfyringen avbrytes eller opprettelsen avvises. Kjøres før fortryllelsene som virker ved opprettelsen. Meldingen kan utebli hvis spillerens budsjett er brukt opp eller hendelsen er for stor. Ikke bruk meldingene til å telle ammunisjon.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 87 | 1.59 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som bruker gjenstanden. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som brukes. |
+| `item` | `item` | nei | Hele stabelen i hånden før bruk, inkludert alle ladde prosjektiler. |
+| `ammo` | `item` | nei | Nøyaktig den pilen eller raketten som våpenet avfyrte. Utelates uten egen ammunisjon. Valgfritt. |
+| `projectile` | [`handle:entity`](README.md#handles) | nei | Det godtatte prosjektilet. Bruk dette håndtaket til å kjenne det igjen i `projectile_hit`. |
+| `shot` | `i64` | nei | Et positivt skuddnummer på denne forbindelsen til spilleren. Alle prosjektilene i én salve har samme nummer. |
+| `index` | `i32` | nei | Plassen i salven regnet fra 0, alltid 0 ved enkeltskudd. Det blir hull i rekken ved avbrutte, avviste eller utelatte prosjektiler. |
 
 ## entity_change_block
 

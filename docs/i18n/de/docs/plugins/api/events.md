@@ -1136,8 +1136,9 @@ Ein Spieler will den Stapel in seiner Hand verwenden, ohne gezielt mit einem Blo
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
 | `item` | `item` | nein | Der gehaltene Stapel. |
 | `sneaking` | `bool` | nein | Ob der Spieler aus Sicht des Servers schleicht. |
-| `handled` | `bool` | ja | Setze den Wert auf true, um die normale Verwendung zu ersetzen. Der Gegenstand bleibt erhalten und der Server wendet nur die angeforderte Abklingzeit an. |
+| `handled` | `bool` | ja | Setze den Wert auf true, um die normale Verwendung zu ersetzen. Eine angeforderte Abklingzeit gilt für den ursprünglichen Gegenstand. Er bleibt in der Hand, wenn ihn weder `after_use` noch eine Transaktion ändert. |
 | `cooldown_ticks` | `i32` | ja | Ein Wert von 1 bis 72000 legt die Abklingzeit in Ticks für die normale Gruppe des Stapels fest, unabhängig davon, ob das Plugin die Verwendung übernimmt. Sie beginnt mit der Verwendung und ersetzt die eigene Abklingzeit des Gegenstands. Bei 0 startet keine Ersatzabklingzeit. Bei normaler Verwendung gilt dann die eigene Abklingzeit des Gegenstands. |
+| `after_use` | `item` | ja | Vorgeschlagener Stapel, erfordert `world_write`. Ein leeres Compound leert die Hand. Eine leere Bytefolge zieht den Vorschlag zurück. Ungültige oder nicht speicherbare Stapel, eine höhere Anzahl und Änderungen an der Gegenstands-ID oder am wirksamen `use_cooldown` ergeben `bad_argument`. Nach einer Transaktion in derselben Verwendung folgt `conflict`. Ist `handled` bei der Rückkehr des Handlers false, verfällt der Vorschlag. `Observe` sieht den Vorschlag vor der Anwendung. Bei Abbruch oder Wechsel des Stapels in der Hand entfallen Änderung und Abklingzeit. Optional. |
 | `block` | `block_pos` | nein | Der angeblickte Block in Reichweite, auch hinter einer Entität. Seit 1.60. Optional. |
 | `face` | [`enum:Face`](types.md#face) | nein | Die Seite davon, die er anblickt. Seit 1.60. Optional. |
 | `at` | `vec3` | nein | Die angeblickte Stelle darauf als Position in der Welt. Seit 1.60. Optional. |
@@ -1418,6 +1419,41 @@ Ein Spieler hat einen Block mit links angeklickt. Er beginnt ihn abzubauen oder 
 | `face` | [`enum:Face`](types.md#face) | nein | Die angeklickte Seite. |
 | `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands. |
 | `item` | `item` | nein | Der Gegenstand in der Haupthand. Entfällt bei leerer Hand. Optional. |
+
+## projectile_prepare
+
+Einmal vor dem Laden einer Armbrust, dem Abfeuern einer Salve, einem Wurf, dem Auswerfen der Angel, dem Einsatz eines Enderauges oder dem Start einer Rakete durch einen Spieler. Beim Abbruch bleiben Munition, Ladung und Haltbarkeit erhalten. Laden und Schießen sind getrennte Vorgänge. Beim Einholen der Angel und bei Sog entfällt das Ereignis. Überspringt der Server die Abfrage, verweigert er die Benutzung ebenfalls. Ein Enderauge fragt vor der Suche nach einer Festung.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 86 | 1.59 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der den Gegenstand benutzt. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
+| `item` | `item` | nein | Der vollständige Stapel in der Hand vor der Benutzung, einschließlich aller geladenen Geschosse. |
+| `ammo` | `item` | nein | Der ausgewählte Munitionsstapel vor der Entnahme oder beim Abfeuern einer Armbrust das erste geladene Geschoss. Fehlt ohne separate Munition. Optional. |
+| `phase` | [`enum:ProjectilePhase`](types.md#projectilephase) | nein | Ob der Spieler lädt oder schießt. |
+| `power` | `f32` | nein | Schussstärke des Bogens von 0,1 bis 1. Fehlt bei anderen Gegenständen. Optional. |
+
+## projectile_fired
+
+Einmal pro Spielergeschoss, das die Welt annimmt, einschließlich geworfener Dreizacke, von Hand gestarteter Raketen und Enderaugen. Ein abgebrochener Abschuss oder abgelehnter Spawn löst kein Ereignis aus. Läuft vor den Verzauberungen beim Spawn. Ist das Budget des Spielers erschöpft oder das Ereignis zu groß, kann die Meldung ausbleiben. Zähle damit keine Munition.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 87 | 1.59 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der den Gegenstand benutzt. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
+| `item` | `item` | nein | Der vollständige Stapel in der Hand vor der Benutzung, einschließlich aller geladenen Geschosse. |
+| `ammo` | `item` | nein | Der tatsächlich abgefeuerte Pfeil oder die Rakete aus der Waffe. Fehlt ohne separate Munition. Optional. |
+| `projectile` | [`handle:entity`](README.md#handles) | nein | Das angenommene Geschoss. Über dieses Handle lässt es sich in `projectile_hit` wiedererkennen. |
+| `shot` | `i64` | nein | Positive Schussnummer für diese Verbindung des Spielers. Alle Geschosse einer Salve haben dieselbe Nummer. |
+| `index` | `i32` | nein | Position in der Salve ab 0, bei einem Einzelschuss 0. Abgebrochene, abgelehnte oder übersprungene Geschosse hinterlassen Lücken. |
 
 ## entity_change_block
 

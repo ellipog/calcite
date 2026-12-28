@@ -1093,6 +1093,15 @@ Was ein `async_wait` beendet hat.
 | `limit` | 2 | In der Zeit, die der Server dafür vorsieht, ist nichts eingetroffen. |
 | `nothing` | 3 | Es läuft keine Operation des Plugins, also kann nichts eintreffen. |
 
+### ProjectilePhase
+
+Was der Spieler mit dem Gegenstand vorhat.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `load` | 0 | Eine Armbrust laden. |
+| `launch` | 1 | Eine Salve oder ein einzelnes Geschoss abfeuern. |
+
 ## Layouts {#layouts}
 
 Layouts sind feste Datensätze in Little-Endian-Reihenfolge, die in C, Calx und WASM identisch sind. Offsets und Größen sind in Byte angegeben.

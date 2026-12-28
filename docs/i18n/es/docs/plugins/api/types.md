@@ -1093,6 +1093,15 @@ Qué puso fin a un `async_wait`.
 | `limit` | 2 | No llegó nada en el tiempo que el servidor tiene para ello. |
 | `nothing` | 3 | El plugin no tiene ninguna operación en curso, así que no puede llegar nada. |
 
+### ProjectilePhase
+
+Qué va a hacer el jugador con el objeto.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `load` | 0 | Cargar una ballesta. |
+| `launch` | 1 | Disparar una salva o lanzar un solo proyectil. |
+
 ## Disposiciones {#layouts}
 
 Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.

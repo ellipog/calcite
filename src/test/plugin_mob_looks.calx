@@ -1,0 +1,457 @@
+/// Checks what a plugin's mobs are shown as (CAL-3395) on a live server, natively and on Wasmtime: to a
+/// client without its type a mob is its `template`, and nothing it's sent of one is what that type
+/// hasn't, for every base; a client with the type gets all its base has and the mob's own data, as it
+/// comes, as it changes and from a save.
+module test.plugin_mob_looks
+
+import nbt.tag.{Accounter}
+import plugin.abi_v1.{REGISTRY_ENTITY_TYPE}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.registries.{MOB_BASES}
+import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundSetEntityData}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import registry.builtin.{builtin_entries, builtin_names}
+import server.i18n.{Locale}
+import server.link.{Link}
+import std.bytes.{put_u32_le}
+import std.env.{variable}
+import std.fs.{copy_dir_all, current_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.entity_facts.{entity_template}
+
+const ID: str = "guise"
+// What Alex's client has the plugin's types as.
+const LURKER: u32 = 7001
+const MARKED: u32 = 7002
+// What each of `MOB_BASES` is shown as to a client without its type.
+const SHOWN: [str; 19] = ["pig", "creeper", "zombie_villager", "goat", "zombie", "bee", "enderman", "sheep", "villager", "guardian", "ravager", "sniffer", "warden", "slime", "allay", "shulker", "dolphin", "cow", "wither"]
+
+const GUISE: str = ##"
+import calcite.{AbiError, GlobalCtx, REGISTRY_ENTITY_TYPE, STATUS_BAD_ARGUMENT}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "guise", name: "Guise", version: "1.0.0", api: "1.20")
+pub struct Guise {
+    looks: Looks
+}
+
+pub struct Looks {}
+
+const BASES: [str; 19] = ["zombie", "skeleton", "spider", "cow", "pig", "sheep", "chicken", "wolf", "creeper", "enderman", "iron_golem", "blaze", "phantom", "ghast", "vex", "squid", "glow_squid", "dolphin", "guardian"]
+const SHOWN: [str; 19] = ["pig", "creeper", "zombie_villager", "goat", "zombie", "bee", "enderman", "sheep", "villager", "guardian", "ravager", "sniffer", "warden", "slime", "allay", "shulker", "dolphin", "cow", "wither"]
+
+impl Part for Looks {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        var types: List<(str, String)> = [
+            ("lurker", String(#"mob:{base:'guardian'},template:'zombie'"#)),
+            ("marked", String(#"mob:{base:'zombie'},data:[{name:'guise:mood',index:20,serializer:1,codec:'varint',default:3},{name:'guise:lit',index:21,serializer:8,codec:'bool',default:0b}]"#)),
+        ]
+        for i in 0..BASES.len() { types.push((BASES[i], "mob:\{base:'{BASES[i]}'\},template:'{SHOWN[i]}'")) }
+        for (name, rest) in types {
+            let ok(definition) = parse_snbt("\{{rest}\}") else panic("{rest} doesn't read")
+            if let err(e) = ctx.registry_register(REGISTRY_ENTITY_TYPE, String(name), to_bytes(definition)) { panic("{name}: {e.code} {try ctx.last_error()}") }
+        }
+        for rest in [
+            #"mob:{base:'pig'},template:'armor_stand'"#,
+            #"mob:{base:'pig'},template:'player'"#,
+            #"mob:{base:'pig'},template:'mannequin'"#,
+            #"mob:{base:'pig'},template:'ender_dragon'"#,
+            #"mob:{base:'pig'},template:'item'"#,
+            #"mob:{base:'pig'},template:'no_such'"#,
+            #"mob:{base:'pig'},template:'guise:lurker'"#,
+            #"mob:{base:'zombie'},data:[{name:'guise:a',index:21,serializer:1,codec:'varint',default:3}]"#,
+            #"mob:{base:'zombie'},data:[{name:'guise:a',index:16,serializer:8,codec:'bool',default:0b}]"#,
+            #"mob:{base:'zombie'},data:[{name:'guise:a',index:20,serializer:7,codec:'item',default:{}}]"#,
+            #"mob:{base:'zombie'},data:[{name:'guise:a',index:20,serializer:1,codec:'varint',default:'b'}]"#,
+            #"mob:{base:'vex',goals:[{goal:'LookAtPlayerGoal',priority:1}]}"#,
+            #"mob:{base:'squid',goals:[{goal:'FloatGoal',priority:1}]}"#,
+            #"mob:{base:'dolphin',goals:[{goal:'FloatGoal',priority:1}]}"#,
+            #"mob:{base:'guardian',goals:[{goal:'WaterAvoidingRandomStrollGoal',priority:1}]}"#,
+        ] {
+            let ok(definition) = parse_snbt("\{{rest}\}") else panic("{rest} doesn't read")
+            match ctx.registry_register(REGISTRY_ENTITY_TYPE, String("wrong"), to_bytes(definition)) {
+                ok(_) => panic("a type took {rest}"),
+                err(e) => if e.code != STATUS_BAD_ARGUMENT { fail e },
+            }
+        }
+    }
+}
+"##
+
+fn check(okay: bool, reason: String) {
+    if not okay { panic(reason) }
+}
+
+fn wasmtime() -> bool {
+    var notes = List<String>()
+    return match locate(none, true, join(current_dir()!, "cache"), mut notes) {
+        ok(_) => true,
+        err(_) => {
+            if variable("CI") != none { panic("missing Wasmtime") }
+            false
+        },
+    }
+}
+
+// A host for a copy of the plugin in `dir` of its own, `name`, as a native library binds to one host
+// in a process.
+fn host_for(dir: String, name: String, wasm: bool, replays: bool = false) -> PluginHost {
+    let plugins = join(dir.copy(), "plugins-{name}")
+    copy_dir_all(join(dir.copy(), "plugins"), plugins.copy())!
+    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"), universe: join(dir, "universe-{name}"), trusted: [String(ID)], replays: replays }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.before_packs(settings)
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+// A server with the plugin in the world `world`, new or, `kept`, as it was.
+fn started(dir: String, name: String, wasm: bool, world: String, kept: bool = false, record: bool = false, compression: i32 = -1) -> Rig {
+    let (vanilla, host) = load_vanilla_data_for(host_for(dir.copy(), name, wasm))
+    let net = Net.new()!
+    var server = open_server_on(vanilla, if record { Link.record(net) } else { Link.live(net) }, join(dir, "world-{world}"), not kept, compression: compression)
+    server.seed_entities_from(7919)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule mob_griefing false", "time set noon", "weather clear", "difficulty normal", "forceload add 0 0"] { rig.console(String(c)) }
+    rig.tick_n(20)
+    return rig
+}
+
+// A value of an entity's, by its place, its serializer and its bytes.
+struct Sent {
+    entity: i32
+    place: usize
+    serializer: i32
+    value: List<u8>
+}
+
+fn type_named(name: str) -> i32 {
+    let at = builtin_names().position(|n| n == "entity_type")!
+    return i32.wrap(builtin_entries(at).position(|n| n == name) ?? panic("no {name}"))
+}
+
+// Past a value of `serializer`, as vanilla's codecs read it.
+fn past(r: mut Reader, serializer: i32) {
+    if serializer == 0 or serializer == 8 {
+        _ = r.u8()!
+    } else if serializer == 3 {
+        _ = r.bytes(4)!
+    } else if serializer == 2 {
+        _ = r.varlong()!
+    } else if serializer == 7 or serializer == 16 {
+        // A dropped item's stack or a cloud's particle, its last.
+        let rest = r.left() - 1
+        _ = r.bytes(rest)!
+    } else if serializer == 6 {
+        if r.bool()! { _ = r.nbt(Accounter.unlimited())! }
+    } else if serializer == 11 or serializer == 13 {
+        check(not r.bool()!, "a place or an owner here has nothing in it")
+    } else if serializer == 17 {
+        let at = builtin_names().position(|n| n == "particle_type")!
+        for _ in 0..r.varint()! {
+            if builtin_entries(at)[usize.wrap(r.varint()!)] == "entity_effect" { _ = r.bytes(4)! }
+        }
+    } else {
+        _ = r.varint()!
+    }
+}
+
+// All `client` was sent since last asked: the type each entity came as added to `types`, every value,
+// and the entity events, by entity.
+fn sent(rig: mut Rig, client: usize, types: mut Map<i32, i32>) -> (List<Sent>, List<(i32, i32)>) {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[client].play_bytes.copy() ?? panic("nothing kept")
+    rig.clients[client].play_bytes = some([])
+    var values = List<Sent>()
+    var events = List<(i32, i32)>()
+    for (packet_id, body) in raw {
+        var r = Reader.new(body.copy())
+        match names[usize.wrap(packet_id)] {
+            "add_entity" => {
+                let id = r.varint()!
+                _ = r.uuid()!
+                types.insert(id, r.varint()!)
+            },
+            "login" => types.insert(r.i32()!, type_named("player")),
+            "entity_event" => {
+                let id = r.i32()!
+                events.push((id, i32(i8.wrap(r.u8()!))))
+            },
+            "set_entity_data" => {
+                let update = ClientboundSetEntityData.read(mut r)!
+                var s = Reader.new(update.items.copy())
+                var any = false
+                loop {
+                    let place = s.u8()!
+                    if place == 255u8 { break }
+                    any = true
+                    let serializer = s.varint()!
+                    let from = s.position()
+                    past(mut s, serializer)
+                    values.push(Sent { entity: update.entity_id, place: usize(place), serializer: serializer, value: update.items[from..s.position()].copy() })
+                }
+                check(any and s.left() == 0, "{update.items} for a {types.get(update.entity_id)}, which has none or more after them")
+            },
+            _ => {},
+        }
+    }
+    return (values, events)
+}
+
+// Each value is one its entity's type has there.
+fn fits(values: List<Sent>, types: Map<i32, i32>) {
+    for v in values {
+        let kind = types.find(v.entity) else panic("values of {v.entity}, which never came")
+        let (_, _, _, theirs) = entity_template(usize.wrap(kind)) else panic("a vanilla client was sent the type {kind}")
+        check(v.place < theirs.len() and theirs[v.place] == v.serializer, "the value {v.place} of the type {kind} was sent as {v.serializer}")
+    }
+}
+
+fn joined(rig: mut Rig, name: str) -> usize {
+    let at = rig.configure(String(name))
+    rig.clients[at].play_bytes = some([])
+    if name == "Alex" { mapped(mut rig) }
+    rig.finish_join(at)
+    for c in ["effect give {name} resistance infinite 4 true", "tp {name} 8.5 -60 8.5"] { rig.console(c) }
+    rig.tick_n(3)
+    rig.accept_pending(at)
+    rig.tick_n(40)
+    return at
+}
+
+fn mapped(rig: mut Rig) {
+    var map = List<u8>()
+    for (name, id) in [("guise:lurker", LURKER), ("guise:marked", MARKED)] {
+        put_u32_le(mut map, rig.server.driver.value!.host.bindings.custom.value.resolve(REGISTRY_ENTITY_TYPE, String(name)) ?? panic("no {name}"))
+        put_u32_le(mut map, id)
+    }
+    check(rig.server.remap_entity_types(String("Alex"), map) == 0, "Alex's map of entity types")
+}
+
+fn of_kind(types: Map<i32, i32>, kind: i32) -> i32 {
+    var n = 0
+    for (_, k) in types { if k == kind { n += 1 } }
+    return n
+}
+
+fn only(types: Map<i32, i32>, kind: i32) -> i32 {
+    for (id, k) in types { if k == kind { return id } }
+    panic("nothing came as {kind}")
+}
+
+fn own_data(rig: mut Rig, steve: usize, alex: usize, his: mut Map<i32, i32>) {
+    var hers = Map<i32, i32>()
+    rig.console(#"summon guise:marked 6.5 -60 6.5 {NoAI:1b,PersistenceRequired:1b,"calcite:data":{"guise:mood":300,other:1b}}"#)
+    rig.tick_n(3)
+    let (plain, _) = sent(mut rig, steve, mut his)
+    let (whole, _) = sent(mut rig, alex, mut hers)
+    let id = only(hers, i32.wrap(MARKED))
+    check(his.get(id) == some(type_named("zombie")), "Steve's shown {his.get(id)}")
+    check(whole.any(|v| v.entity == id and v.place == 20 and v.serializer == 1 and v.value == [172u8, 2u8]), "Alex wasn't sent its mood")
+    check(not whole.any(|v| v.entity == id and v.place > 20), "Alex was sent what's as it starts")
+    check(plain.any(|v| v.entity == id) and not plain.any(|v| v.entity == id and v.place > 19), "Steve was sent its own values, or none")
+    fits(plain, his)
+    // Both change with a value of its base's.
+    rig.console(#"data merge entity @e[type=guise:marked,limit=1] {IsBaby:1b,"calcite:data":{"guise:lit":1b,"guise:mood":2}}"#)
+    rig.tick_n(3)
+    let (less, _) = sent(mut rig, steve, mut his)
+    let (more, _) = sent(mut rig, alex, mut hers)
+    check(less.any(|v| v.entity == id and v.place == 16 and v.value == [1u8]) and not less.any(|v| v.entity == id and v.place > 19), "Steve's of the change")
+    check(more.any(|v| v.entity == id and v.place == 16) and more.any(|v| v.entity == id and v.place == 20 and v.value == [2u8]) and more.any(|v| v.entity == id and v.place == 21 and v.value == [1u8]), "Alex's of the change")
+    // One its shape hasn't is its default, and one alone reaches only Alex.
+    rig.console(#"data modify entity @e[type=guise:marked,limit=1] "calcite:data"."guise:mood" set value "sad""#)
+    rig.tick_n(3)
+    check(not sent(mut rig, steve, mut his).0.any(|v| v.entity == id), "Steve was told of a value of its own")
+    check(sent(mut rig, alex, mut hers).0.any(|v| v.entity == id and v.place == 20 and v.value == [3u8]), "Alex wasn't told of the default")
+    rig.console(#"data modify entity @e[type=guise:marked,limit=1] "calcite:data"."guise:mood" set value 41"#)
+    let read = answer(mut rig, #"data get entity @e[type=guise:marked,limit=1] "calcite:data""#)
+    check(read.contains("41") and read.contains("other"), "its data reads {read}")
+}
+
+fn shown(dir: String, wasm: bool) {
+    var rig = started(dir.copy(), String("shown"), wasm, String("shown"))
+    let steve = joined(mut rig, "Steve")
+    let alex = joined(mut rig, "Alex")
+    var (his, hers) = (Map<i32, i32>(), Map<i32, i32>())
+    _ = sent(mut rig, steve, mut his)
+    _ = sent(mut rig, alex, mut hers)
+    own_data(mut rig, steve, alex, mut his)
+    rig.console("tp @e[type=guise:marked] 1.5 -60 1.5")
+    rig.tick_n(3)
+
+    // A guardian shoots: one shown as a zombie has no such event on a client, which would leave on it.
+    rig.console("time set midnight")
+    rig.console("fill 0 -63 12 12 -61 24 water")
+    rig.console("tp @a 6.5 -62 14.5")
+    rig.tick_n(3)
+    for c in [steve, alex] { rig.accept_pending(c) }
+    rig.console("summon guise:lurker 6.5 -62 21.5 \{PersistenceRequired:1b\}")
+    var (shot, told) = (false, false)
+    for _ in 0..200 {
+        rig.tick()
+        let (values, events) = sent(mut rig, steve, mut his)
+        fits(values, his)
+        let (_, theirs) = sent(mut rig, alex, mut hers)
+        for (_, e) in theirs { shot = shot or e == 21 }
+        for (_, e) in events { told = told or e == 21 }
+    }
+    check(his.get(only(hers, i32.wrap(LURKER))) == some(type_named("zombie")), "Steve's lurker isn't a zombie")
+    check(shot and not told, "Alex was told of a shot: {shot}, Steve: {told}")
+    stopped(mut rig)
+    from_save(dir, wasm)
+}
+
+// One of each base, grown and, where it can be, a baby, hunting, hurt, burning, named and killed, where
+// every client is vanilla's, so what they're sent goes the quickest way.
+fn each_base(dir: String, wasm: bool) {
+    var rig = started(dir, String("bases"), wasm, String("bases"), compression: 256)
+    let steve = joined(mut rig, "Steve")
+    rig.console("time set midnight")
+    var his = Map<i32, i32>()
+    var babies = 0
+    for i in 0..MOB_BASES.len() {
+        let base = MOB_BASES[i][10..]
+        _ = sent(mut rig, steve, mut his)
+        rig.console("summon guise:{base} 12.5 -59 10.5 \{PersistenceRequired:1b\}")
+        rig.console("summon guise:{base} 4.5 -59 10.5 \{PersistenceRequired:1b,IsBaby:1b,Age:-20000\}")
+        rig.tick_n(2)
+        let kind = type_named(SHOWN[i])
+        let had = of_kind(his, kind)
+        let (first, _) = sent(mut rig, steve, mut his)
+        fits(first, his)
+        check(of_kind(his, kind) >= had + 2, "{base} came as {SHOWN[i]} {of_kind(his, kind) - had} times")
+        for v in first { if v.place == 16 and v.serializer == 8 and v.value == [1u8] and his.get(v.entity) == some(kind) { babies += 1 } }
+        rig.tick_n(60)
+        rig.console("damage @e[type=guise:{base},limit=1,sort=nearest] 1 minecraft:player_attack by Steve")
+        rig.console("effect give @e[type=guise:{base}] glowing 5")
+        rig.console("data merge entity @e[type=guise:{base},limit=1] \{Fire:100s,HasVisualFire:1b,NoGravity:1b,Silent:1b,CustomName:\{text:'Rex',color:'red'\}\}")
+        rig.tick_n(60)
+        rig.console("kill @e[type=guise:{base}]")
+        rig.tick_n(25)
+        let (rest, events) = sent(mut rig, steve, mut his)
+        fits(rest, his)
+        check(rest.any(|v| his.get(v.entity) == some(kind)) and (base == "creeper" or events.any(|e| e.1 == 3 and his.get(e.0) == some(kind))), "{base}'s changes or death never came")
+    }
+    check(babies >= 5, "only {babies} babies shown as one")
+    stopped(mut rig)
+}
+
+fn from_save(dir: String, wasm: bool) {
+    var again = started(dir, String("again"), wasm, String("shown"), true)
+    let read = answer(mut again, #"data get entity @e[type=guise:marked,limit=1] "calcite:data"."guise:mood""#)
+    check(read.contains("41"), "from a save its mood is {read}")
+    let back = joined(mut again, "Alex")
+    var seen = Map<i32, i32>()
+    let (loaded, _) = sent(mut again, back, mut seen)
+    let id = only(seen, i32.wrap(MARKED))
+    check(loaded.any(|v| v.entity == id and v.place == 20 and v.value == [41u8]), "Alex's of one from a save")
+    // What was saved stays with one whose type has none of its own now.
+    again.console(#"data merge entity @e[type=guise:lurker,limit=1] {"calcite:data":{"guise:mood":77}}"#)
+    let kept = answer(mut again, #"data get entity @e[type=guise:lurker,limit=1] "calcite:data"."guise:mood""#)
+    check(kept.contains("77"), "one without its own values reads {kept}")
+    stopped(mut again)
+}
+
+// One of each base by two players far apart, whose regions run side by side, played back on one worker and
+// on four.
+fn by_region(dir: String, runtime: String, split: bool) {
+    let wasm = runtime == "wasm"
+    let name = if split { "split" } else { "regions" }
+    var rig = started(dir.copy(), String(name), wasm, String(name), record: true)
+    check(rig.server.use_parallel_regions(true), "parallel-regions didn't turn on")
+    if split { rig.server.split_entities_for_test() }
+    _ = rig.join(String("Steve"))
+    _ = rig.join(String("Alex"))
+    for c in ["effect give @a resistance infinite 4 true", "tp Steve 8.5 -60 8.5", "tp Alex 1032.5 -60 8.5", "time set midnight"] { rig.console(String(c)) }
+    rig.tick_n(3)
+    for k in 0usize..2 { rig.accept_pending(k) }
+    rig.tick_n(40)
+    for i in 0..MOB_BASES.len() {
+        for x in [0, 1024] { rig.console("summon guise:{MOB_BASES[i][10..]} {x + i32.wrap(i % 5) * 4}.5 -58 {i / 5 * 4}.5") }
+    }
+    rig.console("summon guise:marked 12.5 -60 14.5 \{\"calcite:data\":\{\"guise:mood\":9\}\}")
+    rig.tick_n(150)
+    rig.console("data merge entity @e[type=guise:marked,limit=1] \{\"calcite:data\":\{\"guise:mood\":12\}\}")
+    rig.tick_n(150)
+    let ended = rig.server.mob_snapshot_for_test(0)
+    _ = rig.server.take_logs()
+    let tape = rig.server.take_log()
+    stopped(mut rig)
+    let original = unsafe { workers() }
+    for threads in [1usize, 4usize] {
+        set_workers(threads)
+        let (vanilla, host) = load_vanilla_data_for(host_for(dir.copy(), "{name}-{threads}", wasm, true))
+        var replay = open_server_on(vanilla, Link.replay(tape.copy())!, join(dir.copy(), "world-{name}-{threads}"), true, false)
+        check(replay.use_parallel_regions(true), "parallel-regions didn't turn on")
+        if split { replay.split_entities_for_test() }
+        replay.seed_entities_from(7919)
+        replay.install_plugins(host)
+        _ = replay.take_logs()
+        let report = replay.replay_all()
+        check(report.same() and report.compared > 1000, "{runtime} on {threads} workers: {report.to_string()}")
+        check(replay.mob_snapshot_for_test(0) == ended, "{runtime} on {threads} workers: the mobs differ")
+        if let d = mut replay.driver.value { d.host.shutdown() }
+        println("{runtime}: {name} on {threads} workers: {report.to_string()}")
+    }
+    set_workers(original)
+}
+
+fn exercise(dir: String, runtime: String) {
+    let wasm = runtime == "wasm"
+    if wasm and not wasmtime() {
+        println("no Wasmtime, skipping it")
+        return
+    }
+    shown(dir.copy(), wasm)
+    each_base(dir.copy(), wasm)
+    for split in [false, true] { by_region(dir.copy(), runtime.copy(), split) }
+    println("{runtime}: a plugin's mobs are shown as they may be")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_MOB_LOOKS_DIR") {
+        exercise(dir, variable("CALCITE_MOB_LOOKS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_MOB_LOOKS_FIXTURES")
+    let publish = "CALCITE_BUILD_MOB_LOOKS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            check(build_plugin(dir.copy(), ID, String(GUISE), "\"registries\"", runtime == "wasm", "1.20"), "building the plugin needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+            remove_dir_all(dir)!
+            continue
+        }
+        // Native libraries stay mapped till the process that loaded them exits, which on Windows
+        // keeps their files.
+        let child = Command.new(current_exe()).arg("plugin_mob_looks").env("CALCITE_MOB_LOOKS_DIR", dir.copy()).env("CALCITE_MOB_LOOKS_RUNTIME", String(runtime)).output()!
+        check(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+        print(child.text())
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

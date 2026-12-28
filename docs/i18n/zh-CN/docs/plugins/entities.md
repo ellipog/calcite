@@ -464,7 +464,7 @@ pub struct Brute {
 
 | `mob` 中的键 | 含义 |
 | --- | --- |
-| `base` | 作为基础的生物：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow`、`minecraft:pig`，从 API 1.51 起还有 `minecraft:sheep`、`minecraft:chicken`、`minecraft:wolf`、`minecraft:creeper`、`minecraft:enderman` 或 `minecraft:iron_golem`。 |
+| `base` | 作为基础的生物：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow`、`minecraft:pig`，从 API 1.51 起还有 `minecraft:sheep`、`minecraft:chicken`、`minecraft:wolf`、`minecraft:creeper`、`minecraft:enderman` 或 `minecraft:iron_golem`。从 API 1.55 起还有 `minecraft:blaze`、`minecraft:phantom`、`minecraft:ghast`、`minecraft:vex`、`minecraft:squid`、`minecraft:glow_squid`、`minecraft:dolphin`和 `minecraft:guardian`。 |
 | `attributes` | 各属性的基础值（默认与基础生物相同）。生物生成时生命值是满的。`minecraft:scale` 改变它的大小，原版客户端也会照此显示。基础生物和 `goals` 中的 goal 都不提供的属性，或超出范围的值会被拒绝。 |
 | `experience` | 玩家杀死它时掉落的经验，最多 1,000,000（默认与基础生物相同）。 |
 | `name` | 客户端没有该类型的译名时显示的名称。 |
@@ -472,7 +472,7 @@ pub struct Brute {
 | `sounds` | 它的声音：`ambient`、`hurt`、`death` 和 `step`，各为一个声音的 ID 或 `'none'`（默认与基础生物相同），以及 `ambient_interval`，即发出环境声后至少安静多少刻。不属于 `minecraft:` 的 ID，只有资源包中含有该声音的玩家才能听到。自 API 1.51 起可用。 |
 | `spawns` | 它[自然生成](#spawning-by-itself)的地点（默认不自然生成）。自 API 1.53 起可用。 |
 
-除 `mob` 外，这样的类型还可以有 `callbacks`（仅限 `interact`）、`category`、`summonable`，以及与基础生物相同的 `template`、`width`、`height` 和 `eye_height`。使用其他键注册时（包括在 `mob` 中），返回 `bad_argument`。
+除 `mob` 外，这样的类型还可以有 `callbacks`（仅限 `interact`）、`category`、`summonable`，与基础生物相同的 `width`、`height` 和 `eye_height`，以及 [`template` 和 `data`](#what-its-shown-as)。使用其他键注册时（包括在 `mob` 中），返回 `bad_argument`。
 
 - **它被当作什么：** 基础生物。铁傀儡会攻击以僵尸为基础的生物，被这种生物杀死的村民可能变成僵尸村民。它属于基础生物所在的每个实体类型标签，数据包还可以把它加入更多标签。
 - **选择器和谓词**按它自己的类型判断：`@e[type=zombie]` 不会选中以僵尸为基础的生物。
@@ -481,7 +481,7 @@ pub struct Brute {
 - **掉落物**来自战利品表 `<namespace>:entities/<path>`（如果插件或世界的数据包中有），否则来自基础生物的战利品表。
 - **它不会变成别的生物。** 水、细雪和闪电都不会把它变成其他生物，它不会召来增援，生成时也不会骑乘其他生物。它只与同类型的生物繁殖。
 - **生物上限**按其 `category`（默认与基础生物相同）计算它。它只在 [`spawns`](#spawning-by-itself) 指定的地方自然生成。
-- **客户端**看到的是基础生物，除非通过重映射认识该类型。
+- **客户端**看到的是它的 [`template`](#what-its-shown-as)（默认是基础生物），除非通过重映射认识该类型。
 
 接受它的 ID 的调用和声明，以及它的 `interact` 回调，自 API 1.49 起可用。
 
@@ -523,6 +523,37 @@ pub struct Bull {
 `target` 是 `minecraft:player` 或某种原版生物，绝不包括该生物自己的类型。速度是其移动速度的倍数，最大为 3。这些 goal 运行时不会调用你的插件，`goal_add`、`goal_remove` 和 `goal_move` 可以与它们一起使用，名称以此处为准。`goals` 自 API 1.50 起可用。
 
 限制：`distance` 为 1 到 64，`interval` 为 0 到 1,200 刻，`chance` 为 0 到 1，一个类型最多列出 32 个 goal。超出任何一项的类型都不会被注册，返回 `bad_argument`。
+
+以恼鬼、幻翼、恶魂、鱿鱼或发光鱿鱼为基础的生物只靠基础生物自己的 goal 移动，因此它的 `goals` 只能是 `'base'` 或 `'none'`。以海豚或守卫者为基础的生物不能列出 `FloatGoal`、`WaterAvoidingRandomStrollGoal` 或 `PanicGoal`，这些用于会行走的生物。
+
+### 客户端看到的样子 {#what-its-shown-as}
+
+不认识该类型的客户端看到的是它的 `template`：基础生物，或你指定的另一种原版生物。
+
+```calx
+@entity("brutes:lurker")
+pub struct Lurker {
+    pub mob: String = #"{base:'minecraft:guardian'}"#
+    pub template: String = "minecraft:zombie"
+}
+```
+
+对服务器来说它仍是基础生物，大小也与基础生物相同，因此请选择大小相近的生物。客户端能看到它的名字、生命值、效果、火焰、装备和死亡；如果两者都可以是幼体，也能看到它是幼体。只有基础生物才有的东西，例如狼的项圈或守卫者的光束，客户端看不到。末影龙以及不是生物的实体不能作为 `template`。
+
+`data` 为它提供自己的值，只发送给认识该类型的客户端。写法与[普通类型的示例](registries.md#callbacks)相同，但 `index` 要接在基础生物的最后一个之后：
+
+| 基础生物 | 第一个 `index` |
+| --- | --- |
+| `minecraft:skeleton`, `minecraft:spider`, `minecraft:iron_golem`, `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex` | 17 |
+| `minecraft:squid`, `minecraft:guardian` | 18 |
+| `minecraft:sheep`, `minecraft:creeper`, `minecraft:enderman`, `minecraft:glow_squid` | 19 |
+| `minecraft:zombie`, `minecraft:cow`, `minecraft:chicken`, `minecraft:dolphin` | 20 |
+| `minecraft:pig` | 21 |
+| `minecraft:wolf` | 25 |
+
+这些值按名称保存在该生物 NBT 的 `calcite:data` 中。用 `{"calcite:data":{"brutes:mood":2}}` 调用 `entity_nbt_merge` 可以修改其中一个。缺少的值或不符合其编解码器的值按默认值处理。需要服务器注册表的编解码器（例如 `item` 和 `text`）会被拒绝。
+
+`data` 和不同于基础生物的 `template` 自 API 1.55 起可用。
 
 ### 自然生成 {#spawning-by-itself}
 

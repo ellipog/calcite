@@ -1093,6 +1093,15 @@ O que encerrou um `async_wait`.
 | `limit` | 2 | Nada chegou no tempo que o servidor tem para isso. |
 | `nothing` | 3 | O plugin não tem nenhuma operação em andamento, então nada pode chegar. |
 
+### ProjectilePhase
+
+O que o jogador está prestes a fazer com o item.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `load` | 0 | Carregar uma besta. |
+| `launch` | 1 | Disparar uma salva ou lançar um único projétil. |
+
 ## Layouts {#layouts}
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.

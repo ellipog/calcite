@@ -217,7 +217,7 @@ import worldgen.blending.{OldChunk}
 import worldgen.secret.{Keyed}
 import worldgen.predicates.{PredAccess, Readers}
 import worldgen.biome_manager.{CachedChunkBiomes, corner}
-import worldgen.block_entities.{components_loaded, fresh_of, front_across, kept_next_spawn, loaded_reporting_with, plugins_own, spawn_data_reads, spawns_alone, test_instance_reads, wide_spawner_counts}
+import worldgen.block_entities.{components_loaded, fresh_of, front_across, kept_next_spawn, loaded_reporting_with, loaded_saved_with, plugins_own, spawn_data_reads, spawns_alone, test_instance_reads, wide_spawner_counts}
 import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
 import registry.registries.{Registries}
 import world.variants.{MobFacts}
@@ -2690,6 +2690,48 @@ fn weather_loan_refreshes_changed_and_removed_columns() {
 }
 
 @test
+fn weather_loan_keeps_level_edits_and_view_writes_after_a_split() {
+    var level = Level.new(0, 0)
+    var worker = Level.new(0, 0)
+    level.set_bounds(0, 16, 0)
+    let table = BlockStates.new([1], [1], 1)
+    level.table = some(table.copy())
+    var keys = OpenHashSet<i64>()
+    for x in -8..8 {
+        for z in -8..8 {
+            let pos = ChunkPos { x: x, z: z }
+            level.make_weather_ready_for_test(pos, true)
+            keys.insert(pos.pack())
+        }
+    }
+    let a = ChunkPos { x: -1, z: -1 }.pack()
+    let b = ChunkPos { x: 2, z: -3 }.pack()
+    let alias = ChunkPos { x: 63, z: 63 }.pack()
+    level.make_weather_ready_for_test(unpacked(alias), true)
+    keys.insert(alias)
+    for k in [a, b] { level.columns.put_live(k, Chunk.new(table, 0, 1, 0)) }
+    level.track_weather_chunks()
+    level.refresh_weather_loan(mut worker, keys, true)
+
+    // An edit to the level, a local write, and a removal sharing the first edit's bit.
+    level.set_section_block(a, -16, 0, -16, 1)
+    _ = worker.columns.live_chunks[worker.columns.live_idx[b]].set_block(table, 0, 0, 0, 1)
+    worker.note_weather_written(b)
+    _ = level.take_column_body(alias)
+    level.forget_weather_chunk(alias)
+    level.refresh_weather_loan(mut worker, keys, false)
+    assert(worker.columns.live_chunks[worker.columns.live_idx[a]].block(0, 0, 0) == 1)
+    assert(worker.columns.live_chunks[worker.columns.live_idx[b]].block(0, 0, 0) == 0)
+    assert(not worker.columns.slots.contains(alias) and worker.weather_written_keys.is_empty())
+
+    // Lose the edit to a log rollover. The full scan must still restore the view.
+    level.set_section_block(a, -16, 0, -16, 0)
+    for _ in 0..513 { level.mark_weather_chunk(b) }
+    level.refresh_weather_loan(mut worker, keys, false)
+    assert(worker.columns.live_chunks[worker.columns.live_idx[a]].block(0, 0, 0) == 0)
+}
+
+@test
 fn weather_loan_scans_saved_column_instead_of_flat_template() {
     var level = Level.new(0, 0)
     var worker = Level.new(0, 0)
@@ -3696,6 +3738,7 @@ pub struct Level {
     weather_readiness: WeatherReadiness? = none
     weather_readiness_limit: usize = 0
     weather_loan_revisions: OpenHashMap<i64, (u64, bool)> = OpenHashMap<i64, (u64, bool)>()
+    weather_loan_sequence: u64 = 0
     weather_sequence: u64 = 0
     weather_dirty_log: List<(u64, i64)> = List<(u64, i64)>()
     weather_dirty_floor: u64 = 0u64
@@ -4122,6 +4165,7 @@ pub struct Level {
     adventure_base: i64 = -(1i64 << 40)
     adventure_made: i64 = 0
     lines: List<Entry> = List<Entry>()
+    missing_enchantments: List<String> = []
     /// The templates the server holds by ID, `StructureTemplateManager`'s `structureRepository`
     /// where a structure block saved one, `getOrCreate`, which every level has (CAL-415).
     pub templates: Map<String, Shared<Template>> = Map<String, Shared<Template>>()
@@ -5608,8 +5652,37 @@ impl Level {
         }
     }
 
+    // When the same keys come back, only the level's edits since the last full refresh
+    // and the view's own writes can need another copy. The log holds one key per sequence
+    // after its floor. If it rolled over, or many keys changed, check them all as usual.
+    fn refresh_recent_weather(mut self, worker: mut Level, keys: OpenHashSet<i64>, seen: u64) -> bool {
+        if keys.len() < 128usize or seen == 0u64 or seen < self.weather_dirty_floor or seen > self.weather_sequence { return false }
+        let count = self.weather_sequence - seen
+        if count > u64(self.weather_dirty_log.len()) or usize.wrap(count) + worker.weather_written_keys.len() > keys.len() / 2usize { return false }
+        if count == 0u64 and worker.weather_written_keys.is_empty() { return true }
+        // Keep the view's order. Two chunks with matching low bits only cost an extra
+        // revision check. Use the full key for the check and copy.
+        var changed: [u64; 64] = [0u64; 64]
+        let first = self.weather_dirty_log.len() - usize.wrap(count)
+        for i in first..self.weather_dirty_log.len() {
+            let k = self.weather_dirty_log[i].1
+            changed[usize.wrap((k >> 32) & 63)] |= 1u64 << u64.wrap(k & 63)
+        }
+        for k in worker.weather_written_keys {
+            changed[usize.wrap((k >> 32) & 63)] |= 1u64 << u64.wrap(k & 63)
+        }
+        for k in keys {
+            if (changed[usize.wrap((k >> 32) & 63)] & (1u64 << u64.wrap(k & 63))) != 0u64 {
+                self.refresh_weather_loan_column(mut worker, k)
+            }
+        }
+        return true
+    }
+
     pub fn refresh_weather_loan(mut self, worker: mut Level, keys: OpenHashSet<i64>, membership_changed: bool) {
         self.sync_weather_worker_config(mut worker)
+        let seen = worker.weather_loan_sequence
+        worker.weather_loan_sequence = self.weather_sequence
         if worker.weather_loan_revisions.is_empty() {
             worker.columns.cf_origin_x = self.columns.cf_origin_x
             worker.columns.cf_origin_z = self.columns.cf_origin_z
@@ -5622,6 +5695,9 @@ impl Level {
                 _ = worker.weather_loan_revisions.remove(k)
                 worker.remove_weather_loan_column(k)
             }
+        } else if self.refresh_recent_weather(mut worker, keys, seen) {
+            worker.weather_written_keys.clear()
+            return
         }
         for k in keys {
             self.refresh_weather_loan_column(mut worker, k)
@@ -6531,12 +6607,13 @@ impl Level {
         }
     }
 
-    // What `k`'s snapshot is now that what it holds may have changed, `old` what it was.
-    fn content_chunk_terrain(mut self, k: i64, old: Shared<ChunkTerrain>?) -> TerrainEdit {
+    // What `k`'s snapshot is now that what it holds may have changed, `old` the bucket before the edits.
+    // Only a removal needs to ask whether the chunk had a snapshot.
+    fn content_chunk_terrain(mut self, k: i64, old: TerrainBucket) -> TerrainEdit {
         if let ct = self.build_chunk_terrain(k) {
             return TerrainEdit.Made(ct)
         }
-        if old == none {
+        if not old.chunks.contains(k) {
             return TerrainEdit.Kept
         }
         return TerrainEdit.Gone
@@ -6546,24 +6623,24 @@ impl Level {
     // level moves only whether it's full and whether its biomes are read, so what else `old`
     // holds stands, unless its body, set chunk or light came or went, when it's made again
     // (CAL-2560).
-    fn level_chunk_terrain(mut self, k: i64, old: Shared<ChunkTerrain>?) -> TerrainEdit {
+    fn level_chunk_terrain(mut self, k: i64, old: TerrainBucket) -> TerrainEdit {
         let kind = self.body_kind(k)
         let live = self.columns.live_idx.contains(k)
         let lit = self.light_data.contains(k)
         let cf_flat = self.columns.cf_get(k) & CF_FLAT_SYNC_MASK
-        let o = old else {
+        let o = old.chunks.find(k) else {
             if kind != 0u8 or live or lit or cf_flat != 0u8 {
-                return self.content_chunk_terrain(k, none)
+                return self.content_chunk_terrain(k, old)
             }
             let (is_full, is_biomes) = self.terrain_flags(k, false)
             if is_full or is_biomes {
-                return self.content_chunk_terrain(k, none)
+                return self.content_chunk_terrain(k, old)
             }
             if self.spawn_audit_laps { self.spawn_audit_n[12] += 1 }
             return TerrainEdit.Kept
         }
         if slot_view_kind(o.value.slot) != kind or (o.value.live != none) != live or (o.value.light != none) != lit or o.value.cf_flat != cf_flat {
-            return self.content_chunk_terrain(k, some(o.copy()))
+            return self.content_chunk_terrain(k, old)
         }
         let (is_full, is_biomes) = self.terrain_flags(k, kind != 0u8)
         if self.spawn_audit_laps { self.spawn_audit_n[12] += 1 }
@@ -6622,9 +6699,8 @@ impl Level {
                 var next = OpenHashMap<i64, Shared<ChunkTerrain>>()
                 var copied = false
                 for (k, content) in keys {
-                    let was = if let ct = buckets[bi].value.chunks.find(k) { some(ct.copy()) } else { none }
                     let built = if laps { some(unsafe { Instant.now() }) } else { none }
-                    let edit = if content { self.content_chunk_terrain(k, was) } else { self.level_chunk_terrain(k, was) }
+                    let edit = if content { self.content_chunk_terrain(k, buckets[bi].value) } else { self.level_chunk_terrain(k, buckets[bi].value) }
                     if let t = built { self.spawn_audit_ns[6] += unsafe { Instant.now() }.nanos_since(t) }
                     let kept = match edit {
                         TerrainEdit.Kept => true,
@@ -6744,9 +6820,12 @@ impl Level {
             _ = self.columns.shared_be_entries.remove(k)
         }
         var buckets = List<Shared<TerrainBucket>>()
-        for m in raw {
-            buckets.push(Shared(TerrainBucket { chunks: m.copy() }))
+        // Move the maps into the snapshot. Popping takes them in reverse bucket order.
+        buckets.reserve(raw.len())
+        while let m = raw.pop() {
+            buckets.push(Shared(TerrainBucket { chunks: m }))
         }
+        buckets.reverse()
         self.columns.terrain_dirty.clear()
         self.columns.terrain_level.clear()
         self.columns.terrain_dirty_last_ok = false
@@ -9678,6 +9757,14 @@ impl Level {
     pub fn take_lines(mut self) -> List<Entry> {
         let out = self.lines.copy()
         self.lines.clear()
+        return out
+    }
+
+    /// Names kept on saved block entities for the server to report once across all levels.
+    pub fn take_missing_enchantments(mut self) -> List<String> {
+        if self.missing_enchantments.is_empty() { return [] }
+        let out = self.missing_enchantments.copy()
+        self.missing_enchantments.clear()
         return out
     }
 
@@ -22772,12 +22859,13 @@ impl Level {
         let state = self.own_state(k, pos.x, pos.y, pos.z) ?? f.ids.air_state
         var lines = List<Entry>()
         var missing = List<String>()
+        var ignored = List<String>()
         let ids = if self.block_entity_ids.is_empty() { block_entity_ids() } else { self.block_entity_ids.copy() }
         if let t = self.terrain {
             let raw = t.value.columns.pending_tag(k, pos) else return none
-            return self.promoted(f, ids, raw, pos, state, mut lines, mut missing)
+            return self.promoted(f, ids, raw, pos, state, mut lines, mut missing, mut ignored)
         }
-        return self.promoted(f, ids, self.columns.pending[k][pos], pos, state, mut lines, mut missing)
+        return self.promoted(f, ids, self.columns.pending[k][pos], pos, state, mut lines, mut missing, mut ignored)
     }
 
     // Whether a block entity waits at `pos` in the chunk at `k` to be promoted (CAL-913).
@@ -22942,7 +23030,8 @@ impl Level {
         }
         var lines = List<Entry>()
         var missing = List<String>()
-        let promoted = self.promoted(f, self.block_entity_ids, t, pos, state, mut lines, mut missing)
+        var enchantments = List<String>()
+        let promoted = self.promoted(f, self.block_entity_ids, t, pos, state, mut lines, mut missing, mut enchantments)
         for e in lines {
             self.lines.push(e.copy())
         }
@@ -22950,6 +23039,7 @@ impl Level {
             self.report(m)
         }
         let made = promoted else return
+        if not enchantments.is_empty() { self.missing_enchantments.extend(enchantments) }
         self.own_block_entities(k)
         self.columns.set_held_hopper(k, pos, is_hopper_tag(made))
         let made_listener = listens(made)
@@ -30852,6 +30942,7 @@ impl Level {
         var kept = List<Tag>()
         var changed = false
         var lines = List<Entry>()
+        var enchantments = List<String>()
         let at = unpacked(k)
         let (cx, cz) = (at.x, at.z)
         for read in all {
@@ -30871,7 +30962,7 @@ impl Level {
             if made != none and kind_of(t) == made {
                 self.note_listener_read(pos, t)
                 self.note_spawner_read(pos, t)
-                let normal = self.loaded_from_disk(f, t.copy(), state, pos, mut lines)
+                let normal = self.loaded_from_disk(f, t.copy(), state, pos, mut lines, mut enchantments)
                 changed = changed or normal != t
                 kept.push(normal)
                 continue
@@ -30880,7 +30971,7 @@ impl Level {
                 some((loaded, rewritten)) => {
                     self.note_listener_read(pos, loaded)
                     self.note_spawner_read(pos, loaded)
-                    let normal = self.loaded_from_disk(f, loaded.copy(), state, pos, mut lines)
+                    let normal = self.loaded_from_disk(f, loaded.copy(), state, pos, mut lines, mut enchantments)
                     changed = changed or rewritten or normal != loaded
                     kept.push(normal)
                 },
@@ -30890,6 +30981,7 @@ impl Level {
         for e in lines {
             self.lines.push(e.copy())
         }
+        if not enchantments.is_empty() { self.missing_enchantments.extend(enchantments) }
         if not changed {
             return waiting
         }
@@ -31016,10 +31108,10 @@ impl Level {
     // `loadStatic`'s, none where it can't make one, loaded by its type as `loaded_from_disk` has
     // it (CAL-869). What vanilla logs goes in `lines`; a fresh one Calcite can't make yet is kept
     // as it was saved, and named in `missing`.
-    fn promoted(self, f: Facts, ids: OpenHashMap<String, i32>, t: Tag, pos: BlockPos, state: u32, lines: mut List<Entry>, missing: mut List<String>) -> Tag? {
+    fn promoted(self, f: Facts, ids: OpenHashMap<String, i32>, t: Tag, pos: BlockPos, state: u32, lines: mut List<Entry>, missing: mut List<String>, enchantments: mut List<String>) -> Tag? {
         let made = f.state_entity_kind(state)
         if made != none and kind_of(t) == made {
-            return some(self.loaded_from_disk(f, t.copy(), state, pos, mut lines))
+            return some(self.loaded_from_disk(f, t.copy(), state, pos, mut lines, mut enchantments))
         }
         if is_dummy(t) {
             let state_text = f.codec.java_text(state)
@@ -31041,7 +31133,7 @@ impl Level {
             return some(made_block_entity(kind, data, pos))
         }
         let (loaded, _) = load_static(t, pos, f.codec.java_text(state), made, ids, true, mut lines) else return none
-        return some(self.loaded_from_disk(f, loaded.copy(), state, pos, mut lines))
+        return some(self.loaded_from_disk(f, loaded.copy(), state, pos, mut lines, mut enchantments))
     }
 
     // A block entity a chunk read from the disk saved, `saved`, whose block is `state`, as it
@@ -31052,20 +31144,22 @@ impl Level {
     // its codecs, or a jigsaw whose block's facing isn't known, is kept as saved (CAL-952).
     // What its `TagValueInput` reported, the block entity at `pos`, is logged as `loadStatic`'s
     // `ScopedCollector` logs it, under the block entity's `problemPath` (CAL-851).
-    fn loaded_from_disk(self, f: Facts, saved: own Tag, state: u32, pos: BlockPos, lines: mut List<Entry>) -> Tag {
+    fn loaded_from_disk(self, f: Facts, saved: own Tag, state: u32, pos: BlockPos, lines: mut List<Entry>, enchantments: mut List<String>) -> Tag {
         let items = self.shared_items.copy() else return saved
         let kind = kind_of(saved.copy()) else return saved
         if self.custom_block_entity_id(kind.copy()) != none { return saved }
         let Tag.Compound(before) = saved else return saved
         var problems = List<String>()
         let trial_loot = self.loot.copy()
-        var after = match loaded_reporting_with(kind.copy(), before.copy(), some(items.copy()), front_across(f.codec, state), |id: String| match trial_loot {
+        var names = List<String>()
+        var after = match loaded_saved_with(kind.copy(), before.copy(), some(items.copy()), front_across(f.codec, state), |id: String| match trial_loot {
             some(l) => l.value.trial_spawner(id) != none,
             none => true,
-        }, mut problems) {
+        }, mut problems, mut names) {
             ok(a) => a,
             err(_) => return Tag.Compound(before),
         }
+        if not names.is_empty() { enchantments.extend(names) }
         // `BlockEntity.loadWithComponents` decodes `components` via `DataComponentMap.CODEC`
         // (`DataComponentType.VALUE_MAP_CODEC`), reporting errors and dropping malformed entries
         // (CAL-1424).
@@ -34168,6 +34262,50 @@ fn a_villager_read_as_the_server_stops_has_a_biome() {
     assert(level.full_k(k) and not level.columns.slots.contains(k), "the chunk wasn't let go of")
     assert(level.noise_biome(1, 1, 1) == -1)
     _ = level.attribute_biome_sourced(true, 8, 8, 8)
+}
+
+// Keep a reader of the old terrain while another wave changes several entries of one bucket.
+@test
+fn mob_terrain_keeps_the_old_bucket_through_updates() {
+    var level = Level.new(0, 0)
+    level.opened = true
+    level.set_bounds(0, 16, 0)
+    level.check_terrain = true
+    level.spawn_audit_laps = true
+    var keys = List<i64>()
+    for x in 0..2048 {
+        let k = ChunkPos { x: x, z: 0 }.pack()
+        if terrain_bucket_of(k) == 0 {
+            keys.push(k)
+            if keys.len() == 4 { break }
+        }
+    }
+    assert(keys.len() == 4)
+    let removed = keys[0]
+    let changed = keys[1]
+    let added = keys[2]
+    let absent = keys[3]
+    level.init_bodies.insert(removed)
+    level.init_bodies.insert(changed)
+    let old = level.mob_terrain(none)
+
+    level.init_bodies.remove(removed)
+    level.mark_terrain_dirty(removed)
+    level.mark_terrain_level(removed)
+    level.init_bodies.remove(changed)
+    level.full_chunks.insert(changed)
+    level.mark_terrain_level(changed)
+    level.init_bodies.insert(added)
+    level.mark_terrain_dirty(added)
+    level.mark_terrain_dirty(absent)
+    let copied = level.spawn_audit_n[1]
+    let made = level.mob_terrain(some(old.copy()))
+    assert(level.spawn_audit_n[1] == copied + 2)
+    assert(old.value.columns.is_biomes(removed) and made.value.columns.chunk(removed) == none)
+    assert(old.value.columns.is_biomes(changed) and not old.value.columns.is_full(changed))
+    assert(made.value.columns.is_full(changed) and not made.value.columns.is_biomes(changed))
+    assert(old.value.columns.chunk(added) == none and made.value.columns.is_biomes(added))
+    assert(old.value.columns.chunk(absent) == none and made.value.columns.chunk(absent) == none)
 }
 
 // CAL-2560: a chunk marked only as its holder's level changed has just its flags found again,

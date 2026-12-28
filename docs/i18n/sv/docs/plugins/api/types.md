@@ -1093,6 +1093,15 @@ Vad som avslutade en `async_wait`.
 | `limit` | 2 | Inget kom under tiden som servern har för det. |
 | `nothing` | 3 | Ingen av pluginens åtgärder pågår, så inget kan komma. |
 
+### ProjectilePhase
+
+Vad spelaren ska göra med föremålet.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `load` | 0 | Ladda ett armborst. |
+| `launch` | 1 | Avfyra en salva eller skicka i väg en enskild projektil. |
+
 ## Layouter {#layouts}
 
 Layouter är fasta little-endian-poster, likadana i C, Calx och WASM. Förskjutningar och storlekar anges i byte.

@@ -3600,6 +3600,22 @@ int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const 
     return t->player_merchant_preview(t->host, ctx, player, channel_ptr, channel_len);
 }
 
+int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 445u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_item_sequence) + sizeof(t->player_item_sequence) || t->player_item_sequence == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_item_sequence(t->host, ctx, player, out);
+}
+
+int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 446u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_item_transaction) + sizeof(t->player_item_transaction) || t->player_item_transaction == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_item_transaction(t->host, ctx, player, sequence, request_ptr, request_len);
+}
+
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 501u || (size_t)t->struct_size < offsetof(CalciteHostV1, command_add) + sizeof(t->command_add) || t->command_add == NULL) {
