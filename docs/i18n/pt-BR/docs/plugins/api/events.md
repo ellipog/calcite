@@ -484,7 +484,7 @@ Uma explosão está prestes a quebrar blocos e ferir entidades. Cancelar impede 
 
 ## entity_target
 
-Uma criatura está escolhendo um novo alvo. O servidor ainda não dispara este evento.
+Uma criatura está escolhendo um novo alvo.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1282,7 +1282,7 @@ Este evento ocorre antes que um jogador lance uma flecha, um foguete com uma bes
 
 ## recipe_book_place
 
-Um jogador escolheu uma receita no livro de receitas, então o servidor está prestes a mover os itens dele para a grade de fabricação ou a fornalha aberta. Chega mesmo quando ele tem itens de menos e só veria o que falta. Cancelar não move nada. Nenhum `inventory_click` chega por isso.
+Um jogador escolheu uma receita no livro de receitas, então o servidor está prestes a mover os itens dele para a grade de fabricação ou a fornalha aberta. Chega mesmo quando ele tem itens de menos e só veria o que falta. Cancelar não move nada. Nenhum `inventory_click` chega por isso. Também chega com `crafting_transfer`, quando o jogador tem os itens e eles formam uma receita.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1294,3 +1294,20 @@ Um jogador escolheu uma receita no livro de receitas, então o servidor está pr
 | `inventory` | [`handle:inventory`](README.md#handles) | não | O inventário aberto. |
 | `recipe` | `str` | não | O ID da receita. |
 | `all` | `bool` | não | Se pediu tantos quanto couberem, com shift-clique. |
+
+## player_attack_block
+
+Um jogador clicou com o botão esquerdo em um bloco: começa a cavá-lo, ou o quebra na hora no modo criativo ou quando ele quebra com um golpe. É consultado antes que algo aconteça com ele, ou seja, antes que um bloco musical toque, um minério de redstone acenda ou os efeitos de golpe de uma ferramenta rodem, e antes de `player_break_check`. Cancelar deixa o bloco como está e encerra a escavação, então manter o botão pressionado também não o quebra; o bloco e o que há nele, como o texto de uma placa, são enviados de novo ao jogador. Não é consultado para um bloco fora de alcance, na proteção do spawn ou além da borda do mundo, para um que uma caixa de proteção impede o jogador de quebrar ou que está oculto para ele, nem quando o modo aventura não o deixa quebrá-lo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 85 | 1.41 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que o jogador está. |
+| `pos` | `block_pos` | não | O bloco. |
+| `face` | [`enum:Face`](types.md#face) | não | A face do bloco em que se clicou. |
+| `state` | `u32` | não | Seu ID de estado de bloco em tempo de execução. |
+| `item` | `item` | não | O item na mão principal, omitido se vazia. Opcional. |

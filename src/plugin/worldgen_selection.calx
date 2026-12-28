@@ -60,8 +60,37 @@ pub struct Choice {
     pub ops: u32 = 0
 }
 
+/// The plugins that replaced what a stage makes of a dimension or a feature type in chunks the world
+/// has, so another's claim doesn't take over from one by its priority (CAL-3447).
+pub struct Kept {
+    stages: Map<u32, Map<String, String>> = Map<u32, Map<String, String>>()
+}
+
+impl Kept {
+    /// Keeps the plugin `id` for `stage` of `key`.
+    pub fn keep(mut self, stage: u32, key: String, id: String) {
+        if not self.stages.contains(stage) { self.stages.insert(stage, Map<String, String>()) }
+        if let keys = mut self.stages.find(stage) { keys.insert(key.copy(), id.copy()) }
+    }
+
+    fn plugin(self, stage: u32, key: String) -> String? {
+        let keys = self.stages.find(stage) else return none
+        let id = keys.find(key) else return none
+        return some(id.copy())
+    }
+
+    fn keys(self, stage: u32) -> List<String> {
+        var out = List<String>()
+        if let keys = self.stages.find(stage) { for (key, _) in keys { out.push(key.copy()) } }
+        return out
+    }
+}
+
 pub struct Selection {
     pub claims: List<Claimant> = []
+    pub kept: Shared<Kept>? = none
+    // The stage whose claims these are, which `kept` goes by.
+    pub stage: u32 = WORLDGEN_STAGE_TERRAIN
     pins: Map<String, String> = Map<String, String>()
     winners: Map<String, AbiHandle> = Map<String, AbiHandle>()
     // The loader index of each winner.
@@ -80,7 +109,7 @@ impl Selection {
         return 0
     }
     pub fn for_stage(self, stage: u32, claims: List<(usize, String, StageClaim)>) -> Selection {
-        var out = Selection { pins: self.pins.copy() }
+        var out = Selection { kept: self.kept.copy(), stage: stage, pins: self.pins.copy() }
         if stage == WORLDGEN_STAGE_TERRAIN { out.claims = self.claims.copy() }
         for (index, id, entry) in claims {
             if entry.stages & (1u32 << stage) == 0 { continue }
@@ -114,6 +143,27 @@ impl Selection {
             }
         }
         return none
+    }
+
+    fn kept_for(self, key: String) -> String? {
+        let kept = self.kept else return none
+        return kept.value.plugin(self.stage, key)
+    }
+
+    /// The target of the claim the plugin with the loader index `index` has on `key`, and whether it
+    /// wraps it.
+    pub fn claimed(self, index: usize, key: String) -> (String, bool)? {
+        for c in self.claims {
+            if c.index != index { continue }
+            if let claim = c.targets.get(key) { return some((key.copy(), claim.wrap)) }
+            if let claim = c.targets.get("*") { return some((String("*"), claim.wrap)) }
+        }
+        return none
+    }
+
+    /// The loader index of the claim the last `resolve` gave `key`, none where it gave it none.
+    pub fn maker(self, key: String) -> usize? {
+        return self.winner_index.get(key.copy()) ?? self.winner_index.get("*")
     }
 
     /// Each target the last `resolve` gave a winner, in name order, with the winner's loader
@@ -203,8 +253,8 @@ impl Selection {
     // they're claims on `key` itself (CAL-2186). They're the plugins' own claims on `key` that
     // cover the op, else, where there are none, their `*` claims that do, a plugin's claim on
     // `key` taking the place of its `*` claim. The one that replaces it is the one pinned for
-    // `key`, else, among `*` claims, the one pinned for `*`, else the highest priority, the first
-    // loaded.
+    // `key`, else, among `*` claims, the one pinned for `*`, else the one `kept` for it, whichever
+    // of the two it claims, else the highest priority, the first loaded.
     fn replacing(self, key: String, op: u32, enabled: Set<usize>) -> (List<(i32, usize, AbiHandle, String)>, usize?, bool) {
         var typed = List<(i32, usize, AbiHandle, String)>()
         var starred = List<(i32, usize, AbiHandle, String)>()
@@ -219,7 +269,12 @@ impl Selection {
                 starred.push((claim.priority, c.index, claim.handle, c.id.copy()))
             }
         }
-        let on_key = not typed.is_empty()
+        let kept = self.kept_for(key)
+        var on_key = not typed.is_empty()
+        if let id = kept {
+            let named = if let pin = self.pins.find(key) { typed.any(|c| c.3 == pin) } else { false }
+            if on_key and not named and not typed.any(|c| c.3 == id) and starred.any(|c| c.3 == id) { on_key = false }
+        }
         let found = if on_key { typed } else { starred }
         var chosen: usize? = none
         var priority = 0
@@ -227,6 +282,11 @@ impl Selection {
             if chosen == none or found[i].0 > priority {
                 chosen = some(i)
                 priority = found[i].0
+            }
+        }
+        if let id = kept {
+            for i in 0..found.len() {
+                if found[i].3 == id { chosen = some(i) }
             }
         }
         if not on_key {
@@ -268,7 +328,7 @@ impl Selection {
     /// Where more than one plugin's claims could replace one of `keys` for an op whose bit
     /// `ops` sets, among the plugins `enabled`, which replaces it and which don't (CAL-2186):
     /// once for each different outcome, and for a type with no claim of its own that replaces it,
-    /// not at all, as `*`'s outcome says it.
+    /// not at all, as `*`'s outcome says it, unless what's kept for it makes its own another.
     pub fn op_conflicts(self, keys: List<String>, ops: u32, enabled: Set<usize>) -> List<Choice> {
         var out = List<Choice>()
         for key in keys {
@@ -276,10 +336,25 @@ impl Selection {
                 if (ops >> op) & 1 == 0 { continue }
                 let (found, chosen, on_key) = self.replacing(key.copy(), op, enabled)
                 let i = chosen else continue
-                if found.len() < 2 or (key != "*" and not on_key) { continue }
                 var others = List<String>()
-                for j in 0..found.len() {
-                    if j != i { others.push(found[j].3.copy()) }
+                if key != "*" and not on_key {
+                    if self.kept_for(key) == none { continue }
+                    var typed = false
+                    for c in self.claims {
+                        if c.index == found[i].1 or not enabled.contains(c.index) { continue }
+                        let claim = c.targets.get(key) ?? c.targets.get("*") else continue
+                        if claim.wrap or (claim.ops >> op) & 1 == 0 { continue }
+                        typed = typed or c.targets.contains(key)
+                        others.push(c.id.copy())
+                    }
+                    let (every, usual, _) = self.replacing("*", op, enabled)
+                    let same = if let u = usual { every[u].1 == found[i].1 } else { false }
+                    if others.is_empty() or (same and not typed) { continue }
+                } else {
+                    if found.len() < 2 { continue }
+                    for j in 0..found.len() {
+                        if j != i { others.push(found[j].3.copy()) }
+                    }
                 }
                 var seen = false
                 for c in mut out {
@@ -334,6 +409,8 @@ impl Selection {
             for (key, _) in c.targets { targets.insert(key.copy()) }
         }
         for (key, _) in self.pins { targets.insert(key.copy()) }
+        let claimed = targets.copy()
+        if let k = self.kept { for key in k.value.keys(self.stage) { targets.insert(key.copy()) } }
         var ordered = List<String>()
         for key in targets { ordered.push(key.copy()) }
         ordered.sort()
@@ -344,6 +421,8 @@ impl Selection {
             var priority = 0
             var pinned: usize? = none
             var fallback: usize? = none
+            let kept = self.kept_for(key)
+            var keeps: usize? = none
             var ids = List<String>()
             for i in 0..self.claims.len() {
                 let claim = self.claims[i].claim(key) else continue
@@ -353,14 +432,16 @@ impl Selection {
                 }
                 let id = self.claims[i].id.copy()
                 if self.pins.contains(key) and self.pins[key] == id { pinned = some(i) }
+                if let was = kept { if was == id { keeps = some(i) } }
                 if self.claims[i].targets.contains("*") and self.pins.contains("*") and self.pins["*"] == id { fallback = some(i) }
                 ids.push(id)
             }
             if self.pins.contains(key) and pinned == none { valid = false }
-            let winner = pinned ?? fallback ?? best else continue
+            let winner = pinned ?? fallback ?? keeps ?? best else continue
             self.winners.insert(key.copy(), self.claims[winner].claim(key)!.handle)
             self.winner_index.insert(key.copy(), self.claims[winner].index)
-            if ids.len() > 1 {
+            // One nobody claims by itself goes by what's said of `*`, unless it's kept from that.
+            if ids.len() > 1 and (claimed.contains(key) or some(winner) != best) {
                 let name = self.claims[winner].id.copy()
                 var others = List<String>()
                 for id in ids { if id != name { others.push(id.copy()) } }

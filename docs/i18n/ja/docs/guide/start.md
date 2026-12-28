@@ -21,19 +21,19 @@ Linux では、ターミナルで次を実行します。
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-これで最新のナイトリーが入ります。最新の安定版を使うには、Windows では `-Release`、Linux では `--release` を付けます。
+これで最新のナイトリーが入ります。最新の安定版を使うには、Windows では次の 1 つ目、Linux では 2 つ目のコマンドを実行します。
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+irm https://calcitemc.com/install-stable.ps1 | iex
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
 ```
 
 最新の機能よりも、しばらく修正だけを重ねてきたビルドを使いたい場合は、安定版が向いています。あとから切り替える方法は[ナイトリーと安定版](#nightlies-and-stable-releases)を参照してください。
 
-インストーラーは、お使いのプロセッサ向けのビルドをダウンロードして SHA-256 を検証し、インストール先のフォルダー、ナイトリーと安定版のどちらを使うか、サーバー名、あなたの Minecraft 名、参加を許可する相手、Minecraft の EULA に同意するかを質問します。Enter を押すと提案された値をそのまま使います。さらに設定を変更する場合は、ゲームモード、難易度、ワールドタイプ、シード値、最大人数、描画距離、ポートも選べます。ポート 25565 が別のサーバーに使われている場合は、次の空きポートを提案します。最後に参加用のアドレスが表示され、サーバーを起動できなかった場合はその理由が表示されます。サーバーのウィンドウ下部のバーは [`console-dashboard`](console.md#the-dashboard) で設定します。ほかの人が接続する方法は[フレンドと遊ぶ](friends.md)を参照してください。質問は英語で表示されます。
+インストーラーは、お使いのプロセッサ向けのビルドをダウンロードして SHA-256 を検証し、インストール先のフォルダー、ナイトリーと安定版のどちらを使うか、サーバー名、あなたの Minecraft 名、参加を許可する相手、Minecraft の EULA に同意するかを質問します。Enter を押すと提案された値をそのまま使います。さらに設定を変更する場合は、ゲームモード、難易度、ワールドタイプ、シード値、最大人数、描画距離、ポートも選べます。ポート 25565 が別のサーバーに使われている場合は、次の空きポートを提案します。最後に参加用のアドレスが表示され、サーバーを起動できなかった場合はその理由が表示されます。サーバーのウィンドウ下部のバーは [`console-dashboard`](console.md#the-dashboard) で設定します。ほかの人が接続する方法は[フレンドと遊ぶマイクラサーバーの立て方](friends.md)を参照してください。質問は英語で表示されます。
 
 - Windows では、ユーザーフォルダ内の `calcite` にサーバーが置かれ、デスクトップとスタートメニューにショートカットが作られます。管理者権限は不要です。
 - Linux では `~/calcite` に置かれ、systemd でバックグラウンド動作させたり、マシンと同時に起動させたりできます。`~/calcite/manage` で起動と停止、ログの表示、コンソールコマンドの実行ができます。root で実行した場合は、専用ユーザー `calcite` とシステムサービスが作られ、ファイルは `/opt/calcite` に置かれます。コマンドは `sudo /usr/local/bin/calcite` です。
@@ -205,7 +205,7 @@ Windows では、`calcite.exe` を直接実行せず、アーカイブに含ま�
 
 コンソールコマンドは即座にリストへ保存されます。`whitelist.json` を手動で編集した場合は `whitelist reload` を実行するかサーバーを再起動してください。OP は同様に `level` を指定して `ops.json` に記載します。`pregen` にはレベル 4 またはコンソールからの実行が必要です。
 
-家庭内のほかのコンピューターやインターネット越しのフレンドについては、[フレンドと遊ぶ](friends.md)を参照してください。
+家庭内のほかのコンピューターやインターネット越しのフレンドについては、[フレンドと遊ぶマイクラサーバーの立て方](friends.md)を参照してください。
 
 ## 参加する {#join}
 
@@ -215,7 +215,7 @@ Minecraft で「マルチプレイ」→「サーバーを追加」を開き、`
 
 ## Docker {#docker}
 
-Calcite には公式イメージ `ghcr.io/ellipog/calcite` と、Pterodactyl・Pelican 用の egg があります。[Docker とホスティングパネル](docker.md)を参照してください。別のベースイメージで自分でビルドする場合は次のとおりです。
+Calcite には公式イメージ `ghcr.io/ellipog/calcite` と、Pterodactyl・Pelican 用の egg があります。[Docker で Minecraft サーバーを動かす](docker.md)と[Pterodactyl と Pelican の egg](pterodactyl.md)を参照してください。別のベースイメージで自分でビルドする場合は次のとおりです。
 
 最小イメージには libcurl と CA 証明書を追加する必要があります。以下の `Dockerfile` は `/data` にファイルを置いて最新のナイトリーを実行し（ファイル名の前に `release/` を付けると最新の安定版になります）、Docker の `TARGETARCH` に応じて `calcite-linux-x64.tar.gz` または `calcite-linux-arm64.tar.gz` を選ぶため、同じファイルで x86-64 と ARM64 の両方をビルドできます。
 
@@ -243,6 +243,8 @@ docker run -d --name calcite -p 25565:25565 -v "$PWD/data:/data" --stop-timeout 
 ## 次のステップ {#next}
 
 - [設定](configuration.md)：変更できる項目と設定方法
-- [チャンクの事前生成](../pregen.md)：プレイヤーが訪れる前にワールドのチャンクを生成しておく
+- [チャンクを事前生成する方法](../pregen.md)：プレイヤーが訪れる前にワールドのチャンクを生成しておく
 - [プロキシの背後での運用](proxies.md)：Velocity の背後で実行する
-- [Docker とホスティングパネル](docker.md)：Docker イメージ、Docker Compose、Pterodactyl と Pelican
+- [バニラや Paper からの移行](vanilla.md)：すでにあるワールドを移す
+- [Docker で Minecraft サーバーを動かす](docker.md)：イメージ、Docker Compose、設定
+- [Pterodactyl と Pelican の egg](pterodactyl.md)：ホスティングパネルで動かす

@@ -5,6 +5,7 @@
 
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { formatTimestamp } from '@/lib/store/admin';
+import { ownUploads } from '@/lib/store/analytics';
 import { AGENT_BUILD, creatorKeys, issueCreatorKey, KEYS_MAX, MCP_TOOLS, mcpUrl, revokeCreatorKey, type CreatorKey } from '@/lib/store/publishing';
 import { labelOf, uploadBundle } from '@/lib/store/studio';
 import { useStore } from '../context';
@@ -99,7 +100,7 @@ export function Publishing() {
 	const origin = useSyncExternalStore(noChange, () => window.location.origin, () => '');
 	const [keys, setKeys] = useState<CreatorKey[] | null>(null);
 	const [issued, setIssued] = useState<{ key: CreatorKey; token: string } | null>(null);
-	const recent = [...(uploads ?? [])].sort((a, b) => b.staged_at - a.staged_at).slice(0, 12);
+	const recent = [...ownUploads(uploads ?? [])].sort((a, b) => b.staged_at - a.staged_at).slice(0, 12);
 
 	useEffect(() => {
 		let live = true;

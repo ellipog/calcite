@@ -1,6 +1,6 @@
 ---
 title: Kjøre Calcite
-description: Oppsett, konfigurasjon, forhåndsgenerering, proxyer, konsoll og profilering.
+description: Veiledninger for å kjøre en Minecraft-server med Calcite. Oppsett, venner, flytting fra vanilla eller Paper, Docker, Pterodactyl, lag, plugins og innstillinger.
 ---
 
 # Kjøre Calcite
@@ -21,16 +21,25 @@ På Linux og macOS holder spillerne seg tilkoblet mens serveren starter på nytt
 ## Sider {#pages}
 
 1. [Kom i gang](start.md)
-2. [Spill med venner](friends.md)
-3. [Konfigurasjon](configuration.md)
-4. [Omstarter, krasj og hosting](../hosting.md)
-5. [Docker og serverpaneler](docker.md)
-6. [Forhåndsgenerering av chunker](../pregen.md)
-7. [Bak en proxy](proxies.md)
-8. [Konsollen](console.md)
-9. [Installere plugins](installing-plugins.md)
-10. [Opptak og avspilling](recording.md)
-11. [Verdener og vanilla](vanilla.md)
-12. [Kart over verdener og generatorer](maps.md)
-13. [Profilering](profiling.md)
-14. [Din første native Calx-plugin](../plugins/first-plugin.md)
+2. [Minecraft-server for venner](friends.md)
+3. [Flytt fra vanilla eller Paper](vanilla.md)
+4. [Konfigurasjon](configuration.md)
+5. [Hvor mye RAM trenger en Minecraft-server?](server-ram.md)
+6. [Omstarter, krasj og hosting](../hosting.md)
+7. [Slik starter du en Minecraft-server på nytt uten å kicke spillerne](restart-without-kicking.md)
+8. [Minecraft-server i Docker](docker.md)
+9. [Egg for Pterodactyl og Pelican](pterodactyl.md)
+10. [Slik fikser du lag på serveren](lag.md)
+11. [Profilering av lag på serveren](profiling.md)
+12. [Slik forhåndsgenererer du chunker](../pregen.md)
+13. [Bak en proxy](proxies.md)
+14. [Slik lar du eldre Minecraft-versjoner koble til serveren din](older-versions.md)
+15. [Slik stopper du x-ray på en Minecraft-server](stop-xray.md)
+16. [Konsollen](console.md)
+17. [Installere plugins](installing-plugins.md)
+18. [Slik kjører du en Create-server med plugins](create-server.md)
+19. [Slik bruker du Distant Horizons på en server](distant-horizons.md)
+20. [Opptak og avspilling](recording.md)
+21. [Kart over verdener og generatorer](maps.md)
+22. [Slik lager du en Minecraft-plugin uten Java](plugin-without-java.md)
+23. [Din første native Calx-plugin](../plugins/first-plugin.md)

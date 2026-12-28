@@ -313,7 +313,8 @@ impl ChunkTracker {
         if not only_decreased {
             // Vanilla's `getComputedLevel` with the source as the known parent, so the source
             // isn't read again: only the neighbours are.
-            found = self.clamp(from_neighbours(chunk, SOURCE_CHUNK, self.clamp(level), levels))
+            var window = NeighbourLevels()
+            found = self.clamp(from_neighbours(chunk, SOURCE_CHUNK, self.clamp(level), levels, mut window, 12))
         }
         self.check_edge(chunk, level, level_to, stored, only_decreased, found)
     }
@@ -481,6 +482,7 @@ impl ChunkTracker {
         if only_decreased and level >= self.level_count - 2 {
             return
         }
+        var window = NeighbourLevels()
         let x = i32.wrap(node)
         let z = i32.wrap(node >> 32)
         for dx in -1..2 {
@@ -488,7 +490,7 @@ impl ChunkTracker {
             for dz in -1..2 {
                 let neighbour = (i64(z + dz) << 32) | nx
                 if neighbour != node {
-                    self.check_neighbour(node, neighbour, level, only_decreased, levels, sources)
+                    self.check_neighbour(node, neighbour, level, only_decreased, levels, sources, mut window, 12 + dx * 5 + dz)
                 }
             }
         }
@@ -497,7 +499,7 @@ impl ChunkTracker {
     // Vanilla's `checkNeighbor`: `from` is at `level`. If its level only went down, `to` may
     // go down with it. If it went up, `to` is worked out again only if its level came from `from`.
     // `from` is a chunk, never the source, so the edge gives `to` one more than `level`.
-    fn check_neighbour<S, L: ChunkLevels + LevelSources<S>>(mut self, from: i64, to: i64, level: i32, only_decreased: bool, levels: L, sources: S) {
+    fn check_neighbour<S, L: ChunkLevels + LevelSources<S>>(mut self, from: i64, to: i64, level: i32, only_decreased: bool, levels: L, sources: S, window: mut NeighbourLevels, slot: i32) {
         let stored = self.stored(to)
         let from_level = self.clamp(level + 1)
         if only_decreased {
@@ -507,18 +509,40 @@ impl ChunkTracker {
             return
         }
         let settled = stored == SETTLED
-        let old = if settled { self.clamp(levels.level(to)) } else { stored }
+        let old = if settled { self.clamp(window.read(levels, to, slot)) } else { stored }
         if from_level != old or to == SOURCE_CHUNK {
             return
         }
-        let level_to = if settled { old } else { levels.level(to) }
+        let level_to = if settled { old } else { window.read(levels, to, slot) }
         let top = self.level_count - 1
-        var found = from_neighbours(to, from, top, levels)
+        var found = from_neighbours(to, from, top, levels, mut window, slot)
         if found > 0 {
             found = found.min(levels.source_level(sources, to))
         }
         let clamped = self.clamp(found)
         self.check_edge(to, top, level_to, stored, false, clamped)
+    }
+}
+
+// Recomputing the neighbours of a raised level can read the same
+// chunk several times. Those reads are all within two steps of the centre.
+// Only the queue changes during this walk. Discard the window before the
+// next set_level, even if the next node is in the same neighbourhood.
+struct NeighbourLevels {
+    seen: u32 = 0
+    values: [i32; 25] = [0; 25]
+}
+
+impl NeighbourLevels {
+    @inline
+    fn read<L: ChunkLevels>(mut self, levels: L, chunk: i64, slot: i32) -> i32 {
+        let bit = 1u32 << slot
+        let i = usize.wrap(slot)
+        if self.seen & bit == 0 {
+            self.values[i] = levels.level(chunk)
+            self.seen |= bit
+        }
+        return self.values[i]
     }
 }
 
@@ -528,7 +552,7 @@ impl ChunkTracker {
 // source is `parent`. It stops at 0, and the level is clamped to 0 after, so the least of
 // them is the same whenever the source is read, and it's read only if the neighbours don't
 // give 0.
-fn from_neighbours<L: ChunkLevels>(node: i64, parent: i64, known: i32, levels: L) -> i32 {
+fn from_neighbours<L: ChunkLevels>(node: i64, parent: i64, known: i32, levels: L, window: mut NeighbourLevels, slot: i32) -> i32 {
     var lowest = known
     let x = i32.wrap(node)
     let z = i32.wrap(node >> 32)
@@ -537,7 +561,8 @@ fn from_neighbours<L: ChunkLevels>(node: i64, parent: i64, known: i32, levels: L
         for dz in -1..2 {
             let neighbour = (i64(z + dz) << 32) | nx
             if neighbour != node and neighbour != SOURCE_CHUNK and neighbour != parent {
-                lowest = lowest.min(levels.level(neighbour) + 1)
+                let n = if parent == SOURCE_CHUNK { levels.level(neighbour) } else { window.read(levels, neighbour, slot + dx * 5 + dz) }
+                lowest = lowest.min(n + 1)
                 if lowest <= 0 {
                     return lowest
                 }

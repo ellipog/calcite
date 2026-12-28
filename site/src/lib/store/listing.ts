@@ -95,24 +95,20 @@ export interface Listing {
 	/** The plugin's own license as an SPDX expression. A port's is in its port table. */
 	license?: string;
 	description?: string;
+	/** The languages of the texts above that aren't in the reader's. */
+	from?: Partial<Record<'summary' | 'description', Locale>>;
+	/** The summary as its creator wrote it, where the page shows a translation the browser made. */
+	original?: string;
 	commands?: string[];
 	trailer?: string;
 }
 
-// Earlier directory entries have no Norwegian, Swedish, German or Polish title. Preserve that when editing them.
-type OptionalTitleLocale = 'nb' | 'sv' | 'de' | 'pl';
-type FeaturedTitle = Record<Exclude<Locale, OptionalTitleLocale>, string> & Partial<Record<OptionalTitleLocale, string>>;
-
-/** Whether a featured title may leave out `locale`, as catalogs from before it was added do. */
-export function optionalTitle(locale: Locale): locale is OptionalTitleLocale {
-	return locale === 'nb' || locale === 'sv' || locale === 'de' || locale === 'pl';
-}
+/** A featured title: the one every language falls back to, and any translations of it. */
+export type FeaturedTitle = { en: string } & Partial<Record<Locale, string>>;
 
 /** A featured list an admin sets: the shape the directory service's
  *  /api/v1/featured sends and /api/v1/admin/featured takes. */
 export interface Shelf {
-	id: string;
-	tab: 'plugins' | 'ports';
 	title: FeaturedTitle;
 	/** Approval IDs, in order. */
 	items: string[];
@@ -123,7 +119,6 @@ export interface Shelf {
 /** An event an admin sets beside the shelves, as /api/v1/featured sends it: its first and last
  *  UTC days, its art, and its entries, which the store tags with its title. */
 export interface StoreEvent {
-	tab: 'plugins' | 'ports';
 	title: FeaturedTitle;
 	starts: string;
 	ends: string;
@@ -217,21 +212,17 @@ export function apiListingOf(v: unknown): ApiListing | null {
 }
 
 function titleOf(value: unknown): FeaturedTitle | null {
-	if (!isObject(value)) return null;
-	const entries = LOCALES.filter((l) => !optionalTitle(l) || value[l] !== undefined);
-	if (!entries.every((l) => typeof value[l] === 'string')) return null;
-	return Object.fromEntries(entries.map((l) => [l, value[l]])) as FeaturedTitle;
+	const en = isObject(value) && text(value.en);
+	if (!isObject(value) || !en) return null;
+	return { en, ...Object.fromEntries(LOCALES.flatMap((l) => (l !== 'en' && text(value[l]) ? [[l, value[l]]] : []))) };
 }
 
 /** A shelf from the service, or null when it is malformed. */
 export function shelfOf(v: unknown): Shelf | null {
 	if (!isObject(v) || !Array.isArray(v.items)) return null;
-	const id = text(v.id);
 	const title = titleOf(v.title);
-	if (!id || (v.tab !== 'plugins' && v.tab !== 'ports') || !title) return null;
+	if (!title) return null;
 	return {
-		id,
-		tab: v.tab,
 		title,
 		items: v.items.filter((i): i is string => typeof i === 'string'),
 		ranked: v.ranked === true,
@@ -249,10 +240,9 @@ export function eventOf(v: unknown): StoreEvent | null {
 	const title = titleOf(v.title);
 	const starts = text(v.starts) ?? '';
 	const ends = text(v.ends) ?? '';
-	if ((v.tab !== 'plugins' && v.tab !== 'ports') || (v.placement !== 'feature' && v.placement !== 'strip')) return null;
+	if (v.placement !== 'feature' && v.placement !== 'strip') return null;
 	if (!isDay(starts) || !isDay(ends) || ends < starts || !title) return null;
 	return {
-		tab: v.tab,
 		title,
 		starts,
 		ends,
@@ -262,19 +252,72 @@ export function eventOf(v: unknown): StoreEvent | null {
 	};
 }
 
+// Words that are common in one language, for telling which one a text is in.
+const COMMON = {
+	en: 'the and of to a an in is are for with on your you that it its by from or as be this can not at when without into each',
+	es: 'el la los las de del y en un una con para por que se tu tus su sus al es sin cuando cada desde o sobre',
+	pt: 'o os a as de da do das dos e em um uma com para por que se seu sua ao é sem não quando cada no na nos nas ou',
+	nb: 'og i på til av en et ett som er med for du din ditt dine deg den det de kan ikke å når fra eller uten hver ved',
+	sv: 'och i på till av en ett som är med för du din ditt dina dig den det de kan inte att när från eller utan varje vid',
+	de: 'der die das und in ein eine einen mit für von zu den dem ist sind auf du dein deine nicht wenn im aus oder ohne jeder bei',
+	pl: 'i w we na z ze do się nie jest są dla przez oraz że od po twój kiedy gdy lub jak to bez każdy a o',
+};
+type Lettered = keyof typeof COMMON;
+const COMMON_WORDS = (Object.keys(COMMON) as Lettered[]).map((l) => [l, new Set(COMMON[l].split(' '))] as const);
+
+/** The language of a text that doesn't say, leaving out its code and addresses: Chinese or Japanese
+ *  when it has more of their characters than words in other scripts, else the one it has clearly
+ *  the most common words of, else English. */
+export function sourceOf(text: string): Locale {
+	const said = text.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`|https?:\/\/[\x21-\x7e]+/g, ' ');
+	const characters = said.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu)?.length ?? 0;
+	const words = said.toLowerCase().match(/[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}]+/gu) ?? [];
+	if (characters > words.length) return /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(said) ? 'ja' : 'zh';
+	const [first, second] = COMMON_WORDS.map(([locale, common]) => ({ locale, n: words.filter((w) => common.has(w)).length })).sort((x, y) => y.n - x.n);
+	return first.n > second.n + 1 ? first.locale : 'en';
+}
+
+/** The language of a text for a reader who has another, or undefined when it's in theirs or has no words. */
+export function foreign(text: string, locale: Locale): Locale | undefined {
+	const from = sourceOf(text);
+	return from !== locale && /\p{L}/u.test(text) ? from : undefined;
+}
+
+/** A creator's text, and the language it's in when that isn't the reader's. */
+export interface Written {
+	text: string;
+	from?: Locale;
+}
+
+/** A field for a reader of `locale`: its translation, else the default when that's in their
+ *  language, else the creator's English one, else the default. */
+export function localized(l: ApiListing, field: 'name' | 'summary', locale: Locale): Written;
+export function localized(l: ApiListing, field: 'description', locale: Locale): Written | null;
+export function localized(l: ApiListing, field: 'name' | 'summary' | 'description', locale: Locale): Written | null {
+	const own = l.translations?.[locale]?.[field];
+	if (own) return { text: own };
+	const given = field === 'description' ? l.description : l.entry[field];
+	const en = l.translations?.en?.[field];
+	if (en && (!given || sourceOf(given) !== locale)) return { text: en, from: 'en' };
+	if (given === null) return null;
+	const from = foreign(given, locale);
+	return { text: given, ...(from ? { from } : {}) };
+}
+
 const linkOf = (v: unknown) => httpsUrl(text(v)) ?? undefined;
 
 /** What a project's page shows from its newest release. */
 export function listingOf(l: ApiListing, locale: Locale = 'en'): Listing {
 	const e = l.entry;
-	const translation = l.translations?.[locale];
-	const description = translation?.description ?? l.description;
+	const summary = localized(l, 'summary', locale);
+	const description = localized(l, 'description', locale);
+	const from = { ...(summary.from ? { summary: summary.from } : {}), ...(description?.from ? { description: description.from } : {}) };
 	const links = isObject(e.links) ? e.links : {};
 	const tags = Array.isArray(e.tags) ? e.tags.filter((t): t is string => typeof t === 'string') : [];
 	return {
 		id: l.id,
 		directory: {
-			summary: translation?.summary ?? e.summary,
+			summary: summary.text,
 			category: CATEGORIES.some((c) => c.id === e.category) ? e.category : 'other',
 			...(tags.length ? { tags } : {}),
 			...(linkOf(links.homepage) ? { homepage: linkOf(links.homepage) } : {}),
@@ -286,7 +329,8 @@ export function listingOf(l: ApiListing, locale: Locale = 'en'): Listing {
 		gallery: l.gallery,
 		...(l.video ? { video: l.video } : {}),
 		...(e.license ? { license: e.license } : {}),
-		...(description ? { description } : {}),
+		...(description?.text ? { description: description.text } : {}),
+		...(from.summary || from.description ? { from } : {}),
 		...(l.commands.length ? { commands: l.commands } : {}),
 		...(l.trailer ? { trailer: l.trailer } : {}),
 	};

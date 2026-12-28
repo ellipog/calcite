@@ -55,6 +55,8 @@ Todas las llamadas que reciben una entidad también pueden fallar con `stale_han
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Lee la entidad, como se indica arriba. | `stale_handle`, `out_of_region`. |
 | `entities_in_box(world, box)` | Jugadores por orden de conexión, seguidos de las demás entidades por ID. | `out_of_region` si algún chunk de la caja está fuera de la región. `bad_argument` para una caja con los extremos invertidos o de más de 1024 chunks. |
+| `entity_filter(spec)` | El filtro para lo que pide `spec`, un compuesto NBT con `types`, `type_tag` y `category`, todos opcionales. El mismo `spec` siempre da el mismo filtro. [`@entity_filter`](events.md#entity-filters) la llama. | `bad_argument` para una clave o categoría desconocida o un valor de otro tipo. `bad_layout` para bytes que no son un compuesto NBT. `budget_exceeded` a partir de 64 filtros en un plugin. `not_found` después de la carga para un filtro que el plugin no creó. |
+| `entity_matches(entity, filter)` | Si una entidad, sea o no un jugador, pasa un filtro. | `bad_handle` o `stale_handle` para un filtro que no es del plugin. `out_of_region`. |
 | `entity_spawn(world, kind, at, nbt)` | Encola una aparición en esta región, como hace `/summon`, y devuelve su handle. `nbt` es un compuesto NBT con datos adicionales, o vacío. | `denied` para un tipo que no se puede invocar, o uno que la dificultad pacífica no permite. `bad_argument` para una posición fuera del mundo o un `nbt` con `Passengers`. `out_of_region`. `wrong_phase` en una llamada `mob_ai`, y en un manejador de `"player_death"` cuando la muerte ocurre durante el tick de las entidades. |
 | `entity_remove(entity)` | Elimina una entidad que no sea un jugador sin matarla ni soltar objetos. | `denied` para un jugador. `out_of_region`. |
 | `entity_teleport(entity, to)` | Teletransporta una entidad local. Si un jugador sale de la región, el traslado pasa por la barrera. | `bad_argument` para una posición fuera del mundo o un ángulo que no es finito. `bad_handle` o `stale_handle` para el mundo. `denied` en un manejador de `"player_teleport"`. `out_of_region`. |
@@ -104,6 +106,43 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Necesita `events` y `world_write`. Cerca del borde de una región, la caja puede pasarse de ella, y entonces `entities_in_box` falla con `out_of_region`.
 
+## Órdenes a mobs {#mob-orders}
+
+Un plugin puede decirle a un mob qué hacer sin reemplazar su IA. `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` y `mob_attack` funcionan con cualquier mob de la región desde eventos, tareas y comandos, con la capacidad `providers`, en servidores desde 1.45. Este plugin manda a los gólems de hierro contra un jugador que ataca a otro:
+
+```calx
+import calcite.{AbiError, BlockBox, Entity, RegionCtx, RegistryEntry, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "golemguard", name: "Golem guard", version: "0.1.0", api: "1.45")
+pub struct GolemGuard {
+    attacked: Attacked
+}
+
+const PLAYER: u32 = 128
+
+// Iron golems within 16 blocks go after a player who hits another player. Ones a player built don't.
+@on("player_attack_entity")
+pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let hit = e.get<i64>("entity") else return
+    let victim = try ctx.entity_snapshot(Entity { raw: u64.wrap(hit) })
+    if victim.flags & PLAYER == 0 { return }
+    let world = World { raw: (try ctx.player_location(player)).world }
+    let (x, y, z) = (i32.saturate(victim.x), i32.saturate(victim.y), i32.saturate(victim.z))
+    let box = BlockBox { min_x: x - 16, min_y: y - 16, min_z: z - 16, max_x: x + 16, max_y: y + 16, max_z: z + 16 }
+    for near in try ctx.entities_in_box(world, box) {
+        if near.flags & PLAYER != 0 or try ctx.id_name(RegistryEntry { raw: near.kind }) != "minecraft:iron_golem" { continue }
+        try ctx.mob_set_target(Entity { raw: near.entity }, some(try ctx.player_entity(player)))
+    }
+}
+```
+
+El mob cumple una orden una vez, la próxima vez que piensa. Sus propias metas o su Brain siguen ejecutándose y pueden cambiar después su ruta o su objetivo, así que repite la orden para que la mantenga. Cuenta la última orden de cada tipo. Si un [proveedor `"mob_ai"`](providers.md#mob-ai) reemplaza o envuelve el tipo, lo que ordena su `act` va antes que una orden del mismo tipo dada aquí.
+
+Una orden se descarta si el mob no piensa en su siguiente turno, como con `NoAI`, o si su chunk no procesa entidades. Espera mientras `/tick freeze` está activo. Lo que no es un mob devuelve `unsupported`, igual que un dragón del End y un maniquí. Un mob de otra región devuelve `out_of_region`. Los objetivos que toma un mob y lo que puede golpear `mob_attack` son los mismos que en la [IA de mobs](providers.md#mob-ai).
+
 ## Tipos de entidad personalizados {#custom-entity-types}
 
 Un tipo de entidad que un plugin [registra](registries.md) se genera con `entity_spawn`, y con `/summon` cuando es `summonable`. Su entidad tiene una posición, una rotación, etiquetas y lo demás que tiene toda entidad, con el tamaño del tipo, que puede ser 0 por 0. Se queda donde está salvo que el tipo tenga un [callback `physics`](registries.md#callbacks), que la mueve en cada tick. Al guardarse, conserva cada clave que el servidor no lee, como las del propio plugin.
@@ -128,7 +167,7 @@ pub struct Brute {
 }
 ```
 
-`/summon brutes:brute` crea una, y `entity_spawn` también. `mob` es de la API 1.35. Un servidor anterior carga el plugin igualmente, pero ignora `mob` y crea una entidad normal. Si eso no le sirve a tu plugin, comprueba al cargar que `ctx.abi_version()` sea al menos `0x10023`, que es 1.35.
+`/summon brutes:brute` crea una, y `entity_spawn` también. `mob` es de la API 1.48. Un servidor anterior carga el plugin igualmente, pero ignora `mob` y crea una entidad normal. Si eso no le sirve a tu plugin, comprueba al cargar que `ctx.abi_version()` sea al menos `0x10030`, que es 1.48.
 
 | Clave en `mob` | Qué es |
 | --- | --- |
@@ -149,7 +188,7 @@ Además de `mob`, un tipo así admite `callbacks` (solo `interact`), `category`,
 - **Los límites de criaturas** la cuentan en su `category` (por defecto, la de la base). No aparece por sí sola.
 - **Los clientes** ven la base, salvo que conozcan el tipo por su remapeo.
 
-Las llamadas y reclamaciones que aceptan su ID y su callback `interact` llegaron con la API 1.36.
+Las llamadas y reclamaciones que aceptan su ID y su callback `interact` llegaron con la API 1.51.
 
 Los atributos se guardan con cada criatura, así que una definición cambiada solo afecta a las que se crean después.
 

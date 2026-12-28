@@ -6,9 +6,11 @@
 /// Lightning doesn't turn one made on a pig into a piglin, and on peaceful it's refused as its base
 /// is. A server with one that says nothing of its own is, beside a twin with a zombie in its place,
 /// the same in every entity's place, ID and UUID, tick for tick. A recording of them fighting
-/// plays back the same on one worker and on four.
+/// plays back the same on one worker and on four. A server that starts from the boot cache of one
+/// without the plugin has the plugin's mobs in their bases' tags too, and leaves the cache as it was.
 module test.plugin_mobs
 
+import calcite.{main as server_main}
 import nbt.tag.{Tag}
 import pack.repository.{Setup as PackSetup}
 import plugin.abi_v1.{REGISTRY_ENTITY_TYPE, STATUS_DENIED}
@@ -26,17 +28,18 @@ import server.link.{Link}
 import server.log.{Entry}
 import server.network.{Network}
 import std.env.{variable}
-import std.fs.{copy_dir_all, current_dir, make_dir_all, remove_dir_all, temp_dir, write, write_text}
+import std.fs.{copy_dir_all, current_dir, is_file, make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
 import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers, workers}
-import std.process.{Command, current_exe}
+import std.process.{Command, Stdio, current_exe, exit}
 import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
 import storage.region.{RegionFile}
 import storage.regions.{read_root}
 import storage.symlinks.{AllowList}
 import test.support.hostile.{Rig, answer, load_vanilla_data, load_vanilla_data_for, open_server_on, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import test.support.server_console.{Console, give_settings, give_vanilla}
 import world.entity_facts.{AMBIENT, MONSTER}
 import world.modes.{Difficulty, GameType}
 import world.pos.{ChunkPos}
@@ -659,12 +662,49 @@ fn fight(dir: String, runtime: String, split: bool) {
     set_workers(original)
 }
 
+// A real server in `startup`, ready for commands.
+fn server_at(startup: String) -> Console {
+    let exe = variable("CALCITE_TEST_SERVER") ?? current_exe()
+    let command = Command.new(exe).args(["--port", "0"]).dir(startup).env("CALCITE_CI_ROLE", "server")
+    var console = Console { server: command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()! }
+    console.hear(0, "Done (")
+    return console
+}
+
+// A server without the plugin leaves its boot cache, then one with it starts beside that.
+fn from_the_cache(dir: String) {
+    let startup = join(dir.copy(), "startup")
+    give_vanilla(startup.copy())
+    give_settings(startup.copy(), String("crash-guard=false\nlanguage=en\n"))
+    let cache = join(startup.copy(), "cache/boot.bin")
+    var without = server_at(startup.copy())
+    without.stop()
+    check(is_file(cache.copy()), String("the first start left no boot cache"))
+    let kept = read(cache.copy())!
+    copy_dir_all(join(dir, "plugins"), join(startup.copy(), "plugins"))!
+    var with = server_at(startup)
+    with.enter(String("forceload add 0 0"))
+    with.place(String("0 100 0"))
+    with.enter(String("summon brutes:plain 0 101 0"))
+    let from = with.lines.len()
+    with.enter(String("execute if entity @e[type=brutes:plain]"))
+    with.hear(from, "Test ")
+    with.enter(String("execute if entity @e[type=#minecraft:undead]"))
+    with.enter(String("seed"))
+    with.hear(from, "Seed: [")
+    let passed = with.lines[from..].filter(|line| line.contains("Test passed")).len()
+    if passed != 2 { with.give_up("the plugin's zombie isn't there, or isn't undead") }
+    with.stop()
+    check(read(cache)! == kept, String("the start with the plugin changed the boot cache"))
+}
+
 fn exercise(dir: String, runtime: String) {
     let wasm = runtime == "wasm"
     if wasm and not wasmtime() {
         println("no Wasmtime, skipping it")
         return
     }
+    if not wasm { from_the_cache(dir.copy()) }
     shown_and_found(dir.copy(), wasm)
     beside_vanilla(dir.copy(), wasm)
     capped(dir.copy(), wasm)
@@ -675,6 +715,13 @@ fn exercise(dir: String, runtime: String) {
 }
 
 pub fn main() {
+    if variable("CALCITE_CI_ROLE") == some(String("server")) {
+        if let err(e) = server_main() {
+            eprintln(e)
+            exit(1)
+        }
+        return
+    }
     if let dir = variable("CALCITE_MOBS_DIR") {
         exercise(dir, variable("CALCITE_MOBS_RUNTIME") ?? String("native"))
         return

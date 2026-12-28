@@ -13,6 +13,8 @@ Vanilla's file, read as vanilla reads it: UTF-8, or ISO-8859-1 if it isn't, with
 
 As the server starts, it writes the file back as vanilla does, so a new server gets one with every setting vanilla has, at vanilla's default. The one exception is `white-list`, which is `true` in vanilla's and `false` in Calcite's ([why](../../rig/differences/properties-whitelist-default.md)). Keys vanilla doesn't read are kept as they are.
 
+The [server.properties generator](https://calcitemc.com/server-properties-generator) makes the file for a new server, and the [MOTD editor](https://calcitemc.com/minecraft-motd-editor) makes the `motd` line and the icon.
+
 What each setting does:
 
 | Setting | What it does |
@@ -164,7 +166,7 @@ To count active Calcite servers without collecting metrics, a server sends one s
 {"id":"123e4567-e89b-42d3-a456-426614174000"}
 ```
 
-Nothing else is sent: no OS or hardware info, no player count or names, no world name, no MOTD, and no port or address. The receiver disables HTTP access logging, strips forwarded IP headers, and stores only `(id, last_seen)` to count unique servers active within a 90-minute window.
+Nothing else is sent: no OS or hardware info, no player count or names, no world name, no MOTD, and no port or address. The receiver disables HTTP access logging, strips forwarded IP headers, and stores only `(id, last_seen)` to count unique servers active within a 90-minute window. It also keeps the highest count of each day. The [homepage](https://calcitemc.com/) shows both numbers.
 
 The heartbeat runs on a background thread with short timeouts, fails silently when offline, and never runs during `--replay` or test rig sessions. To disable it, set `heartbeat=false` in `calcite.properties`.
 

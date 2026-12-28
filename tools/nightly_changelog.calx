@@ -9,7 +9,7 @@ module tools.nightly_changelog
 //         [--json-out PATH] [--markdown-out PATH] [--offline]
 
 import std.cli.{cli}
-import std.fs.{make_dir_all, read_text, write_text}
+import std.fs.{make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
 import std.json.{Json, parse}
 import std.path
 import std.process.{Command, Output, output_all}
@@ -43,11 +43,13 @@ fn run_git(dir: String, args: List<String>) -> (i32, String) {
     return (code, text)
 }
 
-fn is_ancestor(dir: String, base: String, head: String) -> bool {
+// Whether `head` has what's new since `base`: they share history. `base` needn't be an ancestor, as
+// 1.1.0 comes from another branch than 1.0.1.
+fn shares_history(dir: String, base: String, head: String) -> bool {
     if base.is_empty() {
         return false
     }
-    let (code, _) = run_git(dir, [String("merge-base"), String("--is-ancestor"), base.copy(), head.copy()])
+    let (code, _) = run_git(dir, [String("merge-base"), base.copy(), head.copy()])
     return code == 0
 }
 
@@ -195,7 +197,7 @@ fn changelog_entry(sha: own String, subject: String, title: own String, category
 }
 
 fn collect_commits(dir: String, base: String, head: String, max_commits: i64) -> (List<CommitEntry>, bool) {
-    let has_base = is_ancestor(dir.copy(), base.copy(), head.copy())
+    let has_base = shares_history(dir.copy(), base.copy(), head.copy())
     let limit = if max_commits > 0 { max_commits } else { 100 }
     var args: List<String> = [
         String("log"),
@@ -235,6 +237,7 @@ fn sdk_attributes() -> List<str> {
         "command",
         "config",
         "entity",
+        "entity_filter",
         "event",
         "every",
         "export_fn",
@@ -2178,6 +2181,38 @@ fn parses_log_and_renders_markdown() {
     assert(empty == "### Changes since [`t`](https://github.com/ellipog/calcite/releases/tag/t)\n\nNo repository commits since the previous build (rebuilt with updated toolchain or manual trigger).\n", empty)
 }
 
+fn git_in(dir: String, args: List<str>) -> String {
+    var all: List<String> = [String("-c"), String("user.name=Test"), String("-c"), String("user.email=test@example.com"), String("-c"), String("commit.gpgsign=false")]
+    for a in args {
+        all.push(String(a))
+    }
+    let (code, out) = run_git(dir, all)
+    assert(code == 0, "git {args}: {code}")
+    return out.trim()
+}
+
+// 1.0.1 is a fix on its own branch, and 1.1.0 comes from where main went on.
+@test
+fn counts_from_a_release_on_another_branch() {
+    let dir = temp_dir()!
+    _ = git_in(dir.copy(), ["init", "-q", "-b", "main"])
+    _ = git_in(dir.copy(), ["commit", "-q", "--allow-empty", "-m", "In both"])
+    _ = git_in(dir.copy(), ["checkout", "-q", "-b", "old"])
+    _ = git_in(dir.copy(), ["commit", "-q", "--allow-empty", "-m", "Only in the old release"])
+    let base = git_in(dir.copy(), ["rev-parse", "HEAD"])
+    _ = git_in(dir.copy(), ["checkout", "-q", "main"])
+    _ = git_in(dir.copy(), ["commit", "-q", "--allow-empty", "-m", "New one"])
+    _ = git_in(dir.copy(), ["commit", "-q", "--allow-empty", "-m", "New two"])
+    let head = git_in(dir.copy(), ["rev-parse", "HEAD"])
+    let (entries, has_base) = collect_commits(dir.copy(), base, head.copy(), 100)
+    // Without the release before, or one that git doesn't know, it's the newest commits.
+    let (all, known) = collect_commits(dir.copy(), String("0123456789012345678901234567890123456789"), head, 100)
+    remove_dir_all(dir)!
+    assert(has_base, "the releases share history")
+    assert(entries.len() == 2 and entries[0].title == "New two" and entries[1].title == "New one", "{entries.len()} entries")
+    assert(not known and all.len() == 3, "{all.len()} entries without a base")
+}
+
 @test
 fn packages_compatibility_note_in_release_range() {
     let raw = "@@CALCITE_COMMIT@@11111112222222\tQueue contained panic reports (CAL-1943, CAL-1897) (#25)\nsrc/server/contain.calx\n"
@@ -2277,6 +2312,7 @@ fn wraps_what_the_host_mentions() {
 
 @test
 fn wraps_other_sdk_attributes_with_arguments() {
+    wraps("Select mobs with @entity_filter", "Select mobs with `@entity_filter`")
     wraps("@on and @every run on the tick", "`@on` and `@every` run on the tick")
     wraps("Handle dialog replies with @on_dialog", "Handle dialog replies with `@on_dialog`")
     // The host links `#306` or a commit in an argument list, so it stays outside the span.

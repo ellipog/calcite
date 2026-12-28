@@ -141,6 +141,8 @@ Te operacje są bezpieczne przy domyślnym ustawieniu `rescue-journal=true`. Prz
 
 W tym celu serwer poza tickiem zapisuje dziennik od nowa z pominięciem danego świata. Na komputerze użytym do pomiarów zajęło to do ćwierć sekundy dla dziennika o rozmiarze 32 MiB i około sekundy dla 256 MiB. Po przekroczeniu tego progu serwer domyślnie scala pliki dziennika. Dla 500 MiB, czyli niemal maksymalnego rozmiaru dziennika, zapis trwał od dwóch do trzech sekund. Przy dużym obciążeniu procesora i dysku może potrwać kilka razy dłużej. Jeśli w tym czasie zamkniesz inny świat lub wywołasz dla niego jedną z tych funkcji, tick zaczeka na zakończenie zapisu. Gdy chcesz wyczyścić kilka światów, poczekaj na zakończenie każdej operacji, zanim rozpoczniesz następną.
 
+Migawka przechowuje też informację, które wtyczki wygenerowały świat, i po przywróceniu to one generują go dalej. Jeśli któraś już nie pasuje, na przykład jej brakuje lub jej wersja nie kontynuuje starej, `world_rollback` zwraca `conflict` i pozostawia świat otwarty. Przyczynę znajdziesz w dzienniku. Zobacz [Generowanie świata](worldgen.md#when-it-runs).
+
 Usuwanie i przywracanie świata nie wpływa na [rekordy zapisane przez wtyczkę](data-and-config.md). Rekordy świata i jego chunków są przechowywane pod nazwą świata, więc nowy świat o tej samej nazwie je odziedziczy. Usuń zbędne dane przed usunięciem świata lub po otwarciu nowego.
 
 ### Zapis światów {#storage}
@@ -221,6 +223,38 @@ Przy zapisie podajesz flagi [`BlockUpdate`](api/types.md#blockupdate), tak jak w
 | `block_entity_nbt_merge(world, pos, nbt)` | Scala podane dane NBT z danymi bytu blokowego, tak jak `/data merge block`, i wysyła wynik do klientów. | `out_of_region`. `not_found`, jeśli nie ma tam bytu blokowego. `bad_layout`, jeśli bajty nie tworzą pojedynczego tagu NBT, i `bad_argument`, jeśli nie jest to tag złożony. `denied` bez uprawnienia `console` w przypadku bloków, których dane w standardowym Minecrafcie mogą zmieniać tylko operatorzy. Należą do nich bloki poleceń, pulpity, tabliczki, wiszące tabliczki, generatory potworów i generatory prób. `budget_exceeded` po przekroczeniu 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Ustawia tabelę łupów i ziarno dla wczytanego bloku pojemnika w tym regionie, tak jak `/data merge block`. Łupy pozostają do wylosowania. Funkcja wymaga uprawnienia `world_write`. Aby w tym samym wywołaniu przypisać łupy nowo postawionemu pojemnikowi, dodaj tę operację do kolejki po `block_set`. Wartość zero oznacza użycie standardowego źródła losowości. | `bad_argument` dla nieprawidłowego identyfikatora tabeli lub bloku, który nie przechowuje tabeli łupów. |
 
+## Właściwości bloku {#what-a-block-is-like}
+
+Poniższe funkcje opisują stan bloku niezależnie od miejsca, w którym się znajduje. Dotyczy to zarówno bloków z wersji Vanilla, jak i bloków wtyczek. Funkcje są dostępne od wersji 1.39 API, nie wymagają świata ani dodatkowych uprawnień i działają w każdym zakresie po załadowaniu wtyczek. Zwracają `wrong_phase` tylko w wywołaniu zapisu świata, w `init` i `shutdown` dostawcy generowania świata oraz podczas obsługi [zdarzeń rejestrujących działania](events.md#blocks-items-and-inventories).
+
+| Wywołanie | Wynik | Błędy |
+| --- | --- | --- |
+| `block_info(state)` | Struktura [`BlockInfo`](api/types.md#blockinfo) opisująca blok, jego twardość i odporność na wybuchy, światło emitowane i pochłaniane, płyn i byt blokowy, palność, ściany dające oparcie, reakcję na tłok, przedmiot, którym stawia się blok, śliskość, kolor na mapie i bity `BLOCK_FLAG_`, które wskazują m.in., czy blok jest stały, można go zastąpić, spada lub wymaga narzędzia. | `bad_argument` dla liczby, która nie jest stanem. `wrong_phase` podczas ładowania. |
+| `block_shape(state, kind)` | Prostopadłościany tworzące kształt kolizji dla `BLOCK_SHAPE_KIND_COLLISION` lub obrys, na który wskazuje gracz, dla `BLOCK_SHAPE_KIND_OUTLINE`. Każdy zajmuje 48 bajtów. Dla pustego kształtu wynik jest pusty. | Jak wyżej, a także `bad_argument` dla innego rodzaju kształtu. |
+
+Moduł `calcite.blocks` ułatwia odczytywanie wyników. Funkcje `breakable`, `burns`, `waterlogged`, `pushable`, `has(info, flags)` i `sturdy(info, face)` przyjmują `BlockInfo`. Funkcje `collision(ctx, state)` i `outline(ctx, state)` zwracają listę struktur `ShapeBox`, a `top(boxes)` podaje, jak wysoko sięgają.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.blocks.{breakable, collision, top}
+
+fn drills(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    let state = try ctx.block_get(world, pos)
+    let info = try ctx.block_info(state)
+    return breakable(info) and info.hardness <= 1.5f32
+}
+
+// How high someone stands on the block there, none for one they'd fall through.
+fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError {
+    let high = top(try collision(ctx, try ctx.block_get(world, pos))) else return none
+    return some(f64(pos.y) + high)
+}
+```
+
+Funkcja zwraca kształt samego bloku, bez uwzględniania otoczenia. W świecie kwiaty, bambus, spiczasty naciek i kilka innych bloków stoją nieco poza środkiem, a kształt shulkerowych skrzyń, bloków przesuwanych przez tłok, rusztowania i sypkiego śniegu zależy od ich zawartości lub od tego, kto o niego pyta.
+
+Przy pierwszym z tych wywołań serwer jednorazowo oblicza dane wszystkich stanów. Ten czas nie obciąża budżetu wtyczki na tick.
+
 ## Kiedy serwer ustawia bloki {#when-blocks-are-set}
 
 Serwer nie ustawia bloków w trakcie wywołania. Host na bieżąco sprawdza każdą zgłoszoną zmianę i zachowuje ją do końca wywołania. Ustawia bloki tylko wtedy, gdy wywołanie się powiedzie. Jeśli funkcja zwróci błąd, wystąpi błąd wykonania lub zabraknie czasu, serwer odrzuca wszystkie zmiany z tego wywołania. Nadal zastosuje zmiany zgłoszone przez wcześniejsze udane wywołanie w tym samym kroku.
@@ -296,7 +330,7 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## Ochrona świata, rejestrowanie zmian i edycja terenu {#protect-log-and-edit-a-world}
 
-Od wersji 1.11 API osobne funkcje służą do ochrony regionów, rejestrowania zmian i edycji dużych obszarów. Moduł `calcite.world_tools` udostępnia typy ułatwiające korzystanie z tych funkcji. Do odczytu zmian poproś o uprawnienie `action_audit`, a do pozostałych operacji o `world_write`. Bezpośrednio w API masz do dyspozycji funkcje `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end` i `world_copy`.
+Od wersji 1.11 API osobne funkcje służą do ochrony regionów, rejestrowania zmian i edycji dużych obszarów. Moduł `calcite.world_tools` udostępnia typy ułatwiające korzystanie z tych funkcji. Do odczytu zmian poproś o uprawnienie `action_audit`, a do pozostałych operacji o `world_write`. Bezpośrednio w API masz do dyspozycji funkcje `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_guards_read`, `world_edit`, `world_edit_read`, `world_edit_end` i `world_copy`.
 
 Funkcja `set_guards` zastępuje wszystkie obszary chronione przez tę wtyczkę w danym świecie. Serwer sam egzekwuje ochronę bez wywoływania wtyczki. Obejmuje ona wybuchy, ogień, płyny, tłoki, moby, wzrost roślin i pozostałe przyczyny zmian wymienione w opisie [`world_guards_set`](api/world.md#world_guards_set). Użyj `deny_from_outside`, aby zatrzymać na granicy wodę lub tłok działający z zewnątrz, a wewnątrz obszaru pozwolić im działać normalnie. Tam, gdzie obszary się pokrywają, obowiązuje reguła o najwyższym priorytecie spośród tych, które dotyczą danej przyczyny. Ochrona działa nadal po przeładowaniu wtyczki, a nawet po jej wyłączeniu z powodu błędu. Dlatego ustawiaj obszary ponownie tylko wtedy, gdy się zmienią. Serwer zapisuje je razem ze światem, więc po ponownym uruchomieniu obowiązują już od pierwszego ticka. Jeśli brakuje wtyczki, jej obszary pozostają zapisane do czasu jej powrotu. Gdy plik `data/calcite/guards.dat` w katalogu wymiaru jest uszkodzony, ochrona nie działa, dopóki wtyczka ponownie nie ustawi obszarów. Serwer zapisuje wtedy w dzienniku nazwę świata i zachowuje uszkodzony plik pod nazwą `guards.dat_old`.
 
@@ -304,15 +338,123 @@ Na tych samych obszarach można zabronić graczom niszczenia i stawiania bloków
 
 Możesz też zabronić wchodzenia na obszar (`ACT_ENTER`) i wychodzenia z niego (`ACT_LEAVE`), wyrzucania i podnoszenia przedmiotów oraz używania pereł Endu i owoców refrenusu. Flaga `all_commanded` pozwala zablokować zmiany wprowadzane przez polecenia i inne wtyczki. Własne obszary ochrony nigdy nie blokują wtyczki. Serwer zezwala też na polecenia i edycje wykonywane w imieniu członka danej grupy. Dotyczy to również dodawania, zmieniania i usuwania bytów, np. poleceniami `/summon` i `/kill`. Flaga `ACT_ARRIVE` blokuje pojawienie się na obszarze w wyniku teleportacji poleceniem, dołączenia do gry lub odrodzenia. Gracz, który miałby tam dołączyć do gry lub się odrodzić, trafia do punktu odrodzenia świata. Flagi `ACT_HEAL` i `ACT_HUNGER` wyłączają naturalną regenerację zdrowia i głód również dla członków grupy. Jeśli ustawisz pole `mobs`, reguły pojawiania się mobów obejmą tylko wskazane typy bytów. Gdy nadasz obszarowi `tag`, zdarzenie `"player_boxes_changed"` powiadomi wtyczkę o każdym wejściu gracza na obszar i wyjściu z niego, niezależnie od sposobu przekroczenia granicy. Jeśli chcesz samodzielnie rozstrzygać poszczególne przypadki, anuluj zdarzenie `"block_break"`, `"block_place"`, `"player_interact_block"`, `"player_interact_entity"` lub [`"player_attack_entity"`](events.md).
 
+Od wersji 1.40 API obszar może dotyczyć tylko wybranych rzeczy. Pole `types` zawiera nazwy bloków, typów bytów i przedmiotów lub ich tagi poprzedzone znakiem `#`, w tym pochodzące z wtyczek. Wszystkie reguły obszaru dotyczą wtedy tylko tych pozycji, a z `all_but` wszystkich pozostałych. O reszcie decydują obszary o niższym priorytecie. Dzięki temu na działce z zakazem budowania możesz pozwolić każdemu stawiać pochodnie. Wystarczy drugi obszar w tym samym miejscu, który `Guard.about` tworzy na podstawie pierwszego. Przy działaniu moba lub wybuchu liczy się byt, który je wywołał. Przy zmianach zachodzących w świecie liczy się blok, który rośnie, rozprzestrzenia się, obumiera lub topnieje, albo to, w co zmienia się dane miejsce. Gdy gracz buduje, umieszcza coś lub zmienia, liczy się przedmiot oraz blok lub byt i wystarczy, że jedno z nich jest w `types`. Jeśli przedmiot nie ma znaczenia, np. przy ustawianiu przekaźnika, obracaniu zawartości ramki lub siadaniu na poduszce, liczy się tylko blok lub byt. Tak samo jest przy niszczeniu, uderzaniu, otwieraniu i używaniu. Pusta lista nie dotyczy niczego. Funkcja `all_typed` zwraca przyczyny, które można podać w takim obszarze. Dla innej `set_guards` zwraca `bad_argument`. Nazwa, której serwer nie zna, nie dotyczy niczego, a zawartość tagu aktualizuje się po `/reload`.
+
+Aby chronić moby wtyczki przed atakami graczy, użyj `types`. Tak jak w wersji 1.0 obszary bez `types` nadal chronią obiekty z cechą `pickable` przed bezpośrednimi uderzeniami i pociskami za pomocą `ACT_BREAK` i `ACT_PLACED_HURT`. Tagi i nazwy takie jak `:bat` działają tylko w `types`. Starsza lista `mobs` nadal przyjmuje identyfikatory typów bytów i dotyczy wyłącznie pojawiania się mobów. Do limitu 65 536 nazw na wywołanie liczą się tylko listy używane przez `types`, a każda wspólna lista liczy się raz.
+
+Poniższa tabela pokazuje, jak odtworzyć niektóre flagi typowe dla wtyczek chroniących regiony.
+
+| Flaga | Przyczyna | `types` |
+| --- | --- | --- |
+| `enderman-grief` | `CAUSE_MOB` | `minecraft:enderman` |
+| `snowman-trails` | `CAUSE_MOB` | `minecraft:snow_golem` |
+| `snow-fall` | `CAUSE_FREEZE` | `minecraft:snow`, `minecraft:powder_snow_cauldron` |
+| `ice-form` | `CAUSE_FREEZE` | `minecraft:ice` |
+| `leaf-decay` | `CAUSE_DECAY` | `#minecraft:leaves` |
+| `crop-growth` | `CAUSE_GROWTH` | `#minecraft:crops` |
+| `sleep` | `ACT_USE` | `#minecraft:beds` |
+| `lighter` | `ACT_BUILD` | `minecraft:flint_and_steel`, `minecraft:fire_charge` |
+| `item-frame-rotation` | `ACT_BUILD` | `minecraft:item_frame`, `minecraft:glow_item_frame` |
+| `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
+| `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
+
+Serwer sprawdza w obszarze blok, który gracz niszczy lub stawia, wraz z jego drugą połową, ale nie to, co znika razem z nim. Obszar chroniący tabliczki, pochodnie lub tory pozwala wykopać blok, na którym się znajdują, przez co odpadną. Obszar chroniący niską trawę, śnieg lub wodę pozwala postawić blok w ich miejscu. Podaj więc również to, na czym stoją, lub anuluj `"block_break"` i `"block_place"`. Serwer nie sprawdza ponownie bloku, który inna wtyczka zmieniła podczas obsługi `"block_place"`. Podpalenie creepera to `ACT_USE_ENTITY` dotyczące creepera, więc `lighter` go nie zablokuje.
+
+Włożenie przedmiotu do ramki i jego obrócenie to ta sama czynność, podobnie jak dosiadanie moba i karmienie go. Obszar, który nie pozwala rosnąć `#minecraft:logs`, pozostawi drzewo bez pnia, więc aby całkowicie zatrzymać wzrost, podaj sadzonkę. Za wybuchem łóżka lub kotwicy odrodzenia nie stoi żaden byt, więc zatrzyma go tylko obszar z `all_but` lub bez `types`.
+
+Pole `joined` łączy obszary o tym samym numerze w jedno miejsce na potrzeby `deny_from_outside`. Woda, lawa i tłoki mogą działać między nimi, ale nadal nie z innych miejsc. Przydaje się to na działkach złożonych z kilku obszarów. Obszary innej wtyczki o tym samym numerze pozostają oddzielone od twoich.
+
+Pole `message` zawiera zwykły tekst. Jeśli potrzebujesz kolorów, tłumaczeń lub tekstu po najechaniu kursorem, przekaż w `text` komponent, np. `try Text.parse("<red>This plot is taken").component(ctx)`. Komponent `translate` z polem `fallback` pokazuje każdemu graczowi tekst w jego języku, jeśli zawiera go paczka zasobów. Serwer wysyła komunikat przy każdym odrzuconym kliknięciu, więc niech będzie krótki. Jeśli `text` przekracza 64 KiB, `set_guards` zwraca `bad_argument`.
+
+Funkcja `read_guards` zwraca obszary tej wtyczki w postaci przyjmowanej przez `set_guards`, zaczynając od najwyższego priorytetu. Pozwala sprawdzić, jakie obszary świat zachował po ponownym uruchomieniu. Przydaje się też wtyczce, która sama ich nie przechowuje. Zwraca obszary obowiązujące w danej chwili, więc nie uwzględnia tych ustawionych w tym samym wywołaniu. Za każdym razem odczytuje wszystkie obszary, dlatego nie wywołuj jej w każdym ticku.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{read_guards, set_guards}
+
+@plugin(id: "signs", name: "Signs", version: "0.1.0", api: "1.40")
+pub struct Signs {
+    sign: Sign
+}
+
+@command("sign")
+pub fn sign(ctx: RegionCtx) -> Text ! Text {
+    let count = match repaint(ctx) { ok(n) => n, err(e) => fail Text.plain("failed {e.code}") }
+    return Text.plain("{count} boxes")
+}
+
+// Puts one message on every box this plugin has in the world.
+fn repaint(ctx: RegionCtx) -> usize ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    var mine = try read_guards(ctx, world)
+    let text = try Text.parse("<red>This plot is taken").component(ctx)
+    for i in 0..mine.guards.len() { mine.guards[i].text = text.copy() }
+    try set_guards(ctx, world, mine.guards, mine.members, mine.exempt)
+    return mine.guards.len()
+}
+```
+
+Obszary nie rozróżniają rodzajów obrażeń. Robi to [`"entity_damage"`](events.md), więc w takim przypadku anuluj to zdarzenie. Poniższy przykład wyznacza działkę złożoną z dwóch obszarów i dwóch wyjątków.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{ACT_BUILD, ACT_USE, CAUSE_MOB, Guard, all_fluids, all_player_acts, mask_of, set_guards}
+
+@plugin(id: "plots", name: "Plots", version: "0.1.0", api: "1.40")
+pub struct Plots {
+    plot: Plot
+}
+
+@command("plot")
+pub fn plot(ctx: RegionCtx) ! Text {
+    match lay_out(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn lay_out(ctx: RegionCtx) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let house = Guard {
+        min: BlockPos { x: 0, y: -64, z: 0 },
+        max: BlockPos { x: 31, y: 319, z: 31 },
+        deny: all_player_acts(),
+        deny_from_outside: all_fluids(),
+        message: "This plot is taken",
+        joined: 1,
+    }
+    // Water may run from the house into the garden, but not in from the street.
+    var garden = house.copy()
+    garden.min.x = 32
+    garden.max.x = 47
+    // Anyone may put down torches and beds in the house, and sleep there.
+    var guests = house.about(["minecraft:torch", "#minecraft:beds"], allow: mask_of([ACT_BUILD, ACT_USE]))
+    guests.priority = 1
+    // Endermen leave the garden alone. A snow golem still leaves its trail.
+    let endermen = garden.about(["minecraft:enderman"], deny: mask_of([CAUSE_MOB]))
+    try set_guards(ctx, world, [house, garden, guests, endermen])
+}
+```
+
 Po wywołaniu `watch_changes` serwer rejestruje każdą kolejną zmianę bloku w świecie. Rejestruje też zmiany slotów pojemników i danych bytów blokowych, chyba że parametr `data` ma wartość „fałsz”. Każdy wpis podaje przyczynę zmiany oraz, jeśli serwer zna te informacje, gracza lub byt, wtyczkę i blok, które ją wywołały. Dla polecenia wpis wskazuje gracza, który je wykonał. Generowanie świata nie jest rejestrowane. Jeśli włączysz `items`, serwer będzie też śledził losy każdego przedmiotu leżącego w świecie, od wyrzucenia lub wypadnięcia po podniesienie, połączenie z innym stosem lub zniknięcie. Każdy wpis zawiera UUID z `ItemIds.of`. Serwer przypisuje graczowi przedmioty, które ten wyrzucił, a także te, które wypadły z wydobytego przez niego bloku lub z moba zabitego przez niego w walce wręcz. Tylko wyrzucony przedmiot ma pole `thrower` w `ItemIds`. Wskazuje ono gracza lub moba, który go wyrzucił. Jeśli jako przyczynę wskazano gracza, ale pole `thrower` wskazuje kogoś innego, przedmiot wyrzucił za sprawą tego gracza mob, np. otuszek lub miedziany golem. Przejście przez portal jest rejestrowane jako zniknięcie przedmiotu w jednym świecie i utworzenie go w drugim. Oba wpisy mają przyczynę `CAUSE_PORTAL`, a informacja o tym, kto wyrzucił przedmiot, zostaje zachowana. Jeśli przedmiot przeniesiono do drugiego świata za pomocą polecenia lub wtyczki, serwer podaje jako przyczynę to polecenie lub tę wtyczkę. Po włączeniu `entities` serwer rejestruje też umieszczanie i znikanie ramek na przedmioty, obrazów, stojaków na zbroję, łodzi, wagoników i kryształów Endu wraz z danymi potrzebnymi do ich odtworzenia.
+
+Od wersji 1.42 API parametr `held` włącza też rejestrowanie każdej zmiany slotu w ramce na przedmiot, stojaku na zbroję, łodzi ze skrzynią, wagoniku ze skrzynią lub lejem oraz skrzyni Endu gracza. Taką zmianę odczytasz za pomocą `HeldChange.of`. Zawiera ona UUID bytu lub właściciela skrzyni Endu, slot, stos przed zmianą i po niej oraz obrót przedmiotu w ramce. Parametr `held` włącza również `entities`, ponieważ byt umieszczony lub utracony wraz z przedmiotami daje jedną zmianę z całą zawartością w danych. Wczytanie lub wyładowanie chunka niczego nie zmienia. Gdy stos przechodzi między bytem a blokiem lub leżącym przedmiotem, zmiana bytu może nastąpić po tej drugiej. Zmiana skrzyni Endu ma pozycję jej właściciela w świecie, w którym się on znajduje. Serwer nie rejestruje zawartości osłów i innych zwierząt ze skrzyniami ani tego, co noszą moby. Starszy serwer odrzuca `held`, zwracając `bad_argument`.
+
+Zanim przywrócisz taki stos, sprawdź, czy slot nadal zawiera to, co pozostawiła w nim zmiana, ponieważ żadne z poniższych wywołań tego nie robi.
+
+- W ramce na przedmiot użyj `entity_nbt_merge` z polami `Item` i `ItemRotation`. Wartość `minecraft:air` w `Item` opróżnia ramkę.
+- W łodzi ze skrzynią lub wagoniku użyj `entity_nbt_merge` z polem `Items`, które zastępuje całą listę. Pobierz listę za pomocą `entity_nbt_read` i zmień w niej odpowiedni slot.
+- Jeśli byt już nie istnieje, użyj `Edit.add_entity` z danymi jego zmiany `CHANGE_ENTITY_GONE`, które zawierają wszystko, co przechowywał.
+- W skrzyni Endu, gdy jej właściciel jest online, użyj `item replace entity <name> enderchest.<slot> with <item>` przez `command_run_console`.
 
 Pobieraj strony za pomocą `read_changes`. Zapisz każdą stronę, zanim odczytasz następną od pozycji `next`, bo ten odczyt pozwala serwerowi usunąć wcześniejsze wpisy. Wartość `missed` różna od 0 oznacza, że wtyczka czytała zbyt wolno i tyle zmian przepadło. Wyjątkiem jest `MISSED_UNKNOWN`, które oznacza użycie numeru z poprzedniego dziennika i nie określa liczby utraconych zmian.
 
 Każdy świat ma własny dziennik z własną numeracją. Serwer nie zapisuje go na dysku. Nowy dziennik powstaje przy każdym uruchomieniu serwera, w tym przy restarcie na gorąco, po ponownym wczytaniu świata oraz gdy wtyczka zaczyna obserwować świat, którego w danej chwili nie obserwuje żadna inna wtyczka. Jeśli podasz `next` z poprzedniego dziennika, otrzymasz stronę od najstarszej zachowanej zmiany z polem `missed` ustawionym na `MISSED_UNKNOWN`, nawet jeśli wtyczka zdążyła wszystko odczytać. Przeładowanie wtyczki nie rozpoczyna nowego dziennika. W `on_unload` nie można odczytać dziennika, a podczas obsługi `"server_stopping"` mogą to zrobić tylko wtyczki z uprawnieniem `whole_world`. Jeśli zależy ci na zachowaniu wszystkich zmian, podczas obsługi `"tick_end"` czytaj do końca dziennika i przy każdej stronie zapisz, czy pole `waiting` miało wartość 0. Po restarcie dowiesz się dzięki temu, czy wtyczka nadążała z odczytem. Serwer nie zachowuje dla żadnej wtyczki zmian, które zaszły po jej ostatnim odczycie, gdy gracze opuszczali grę, a serwer kończył pracę.
 
-Obiekt `Edit` gromadzi bloki, a metoda `queue` rozkłada ich ustawianie na kolejne ticki i wczytuje potrzebne chunki. Każdy blok ustawiaj tylko raz, ponieważ serwer wykonuje części dużej edycji równolegle. Funkcja `read_edit` zwraca postęp operacji, a po jej zakończeniu również wiersze potrzebne do jej cofnięcia. Funkcja `queue_rows` stosuje te wiersze, pomijając bloki, które od tego czasu się zmieniły. Zatrzymanie serwera przerywa edycję bez możliwości jej wznowienia. Obszary chronione przez inną wtyczkę mogą zablokować zmianę niektórych bloków. Serwer liczy je jako konflikty. Dzięki `set_line` i `fill` każdy rząd bloków biegnący na wschód może zajmować tyle miejsca co pojedynczy blok. Funkcja `set_biome` ustawia biomy, a `add_entity` i `remove_entity` dodają i usuwają byty. Wszystkie te zmiany można cofnąć.
+Obiekt `Edit` gromadzi bloki, a metoda `queue` rozkłada ich ustawianie na kolejne ticki i wczytuje potrzebne chunki. Każdy blok ustawiaj tylko raz, ponieważ serwer wykonuje części dużej edycji równolegle. Funkcja `read_edit` zwraca postęp operacji, a po jej zakończeniu również wiersze potrzebne do jej cofnięcia. Funkcja `queue_rows` stosuje te wiersze, pomijając bloki, które od tego czasu się zmieniły. Jeśli edycja ustawiła niektóre bloki dwukrotnie, a wiersze do jej cofnięcia zajmują więcej niż jedną stronę, dodawaj każdą stronę do kolejki dopiero po zakończeniu edycji z poprzedniej. W przeciwnym razie część tych bloków pozostanie bez zmian. Zatrzymanie serwera przerywa edycję bez możliwości jej wznowienia. Blok chroniony przez obszar innej wtyczki liczy się jako konflikt. Od wersji 1.31 API pole `refused` podaje liczbę takich konfliktów tylko przy `stream: true`, a w pozostałych przypadkach ma wartość zero. Dzięki `set_line` i `fill` każdy rząd bloków biegnący na wschód może zajmować tyle miejsca co pojedynczy blok. Funkcja `set_biome` ustawia biomy, a `add_entity` i `remove_entity` dodają i usuwają byty. Wszystkie te zmiany można cofnąć. Jeśli edycja z możliwością cofnięcia nie może zapisać danych NBT bytu blokowego, pozostawia blok na miejscu i dolicza błąd do `failed`. Tylko przy `stream: true` pomija też blok lub byt i dolicza błąd, gdy wiersz cofania wraz z 64-bajtowym nagłówkiem strony przekroczyłby 1 MiB. Wiersze cofania nie obejmują tego, co zniszczy się obok edytowanych bloków, np. pochodni na usuniętej ścianie lub drugiej połowy drzwi. Aby takie elementy pozostały bez zmian, przekaż `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE`.
 
-Funkcja `copy_area` kopiuje prostopadłościenny obszar o wielkości do 268 435 456 bloków, niezależnie od odległości. Kopiuje również dane bytów blokowych, a na żądanie także biomy i byty. Po zakończeniu operacji odczytaj wiersze za pomocą `read_edit`, a następnie wklej każdą stronę za pomocą `paste` z dowolnym przesunięciem. Jeśli chcesz najpierw obrócić lub przefiltrować dane, przejdź po wierszach za pomocą `rows_in`. Podczas edycji lub kopiowania w danym świecie obrazy i ramki na przedmioty nie odpadają nawet wtedy, gdy brakuje ściany, więc możesz je wkleić przed ścianą. Kopie, edycje i wiersze służące do cofania zmian jednej wtyczki mogą łącznie zajmować w danym świecie do 64 MiB. Gdy zabraknie miejsca, bieżąca operacja zatrzymuje się ze stanem `EDIT_STOPPED`. Sprawdzenie ochrony zajmuje znacznie mniej niż mikrosekundę niezależnie od liczby obszarów. Obserwowanie świata nieznacznie zwiększa koszt każdej zmiany bloku. W świecie, którego nie obserwuje żadna wtyczka, serwer niczego nie rejestruje.
+Funkcja `copy_area` kopiuje prostopadłościenny obszar o wielkości do 268 435 456 bloków, niezależnie od odległości. Kopiuje również dane bytów blokowych, a na żądanie także biomy i byty. Po zakończeniu operacji odczytaj wiersze za pomocą `read_edit`, a następnie wklej każdą stronę za pomocą `paste` z dowolnym przesunięciem. Jeśli chcesz najpierw obrócić lub przefiltrować dane, przejdź po wierszach za pomocą `rows_in`. Podczas edycji lub kopiowania w danym świecie obrazy i ramki na przedmioty nie odpadają nawet wtedy, gdy brakuje ściany, więc możesz je wkleić przed ścianą. Kopie, edycje i wiersze służące do cofania zmian jednej wtyczki mogą łącznie zajmować w danym świecie do 64 MiB. Gdy zabraknie miejsca, bieżąca operacja zatrzymuje się ze stanem `EDIT_STOPPED`. Przy `stream: true` kopiowanie zatrzymuje się przed wierszem, który wraz z 64-bajtowym nagłówkiem strony przekroczyłby 1 MiB. Sprawdzenie ochrony zajmuje znacznie mniej niż mikrosekundę niezależnie od liczby obszarów. Obserwowanie świata nieznacznie zwiększa koszt każdej zmiany bloku. W świecie, którego nie obserwuje żadna wtyczka, serwer niczego nie rejestruje.
 
 Aby przywrócić obszar do stanu z chwili wygenerowania, otwórz tymczasowy świat za pomocą `world_like`. Funkcja ta ustawia pole `like` w opisanych wyżej ustawieniach. Skopiuj z tymczasowego świata ten sam obszar za pomocą `copy_area`. Wklej wiersze do właściwego świata bez przesunięcia, po czym usuń tymczasowy świat za pomocą `world_delete`. Ta operacja wymaga uprawnienia `dynamic_worlds`.
 
@@ -374,6 +516,329 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+Ta wtyczka pokazuje, kto i co zabrał z łodzi ze skrzyniami, wagoników, ramek, stojaków i skrzyń Endu.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{HeldChange, read_changes, watch_changes}
+
+@plugin(id: "carts")
+pub struct Carts {
+    watch: Watch
+    held: Held
+}
+
+@command("cartwatch")
+pub fn watch(ctx: RegionCtx) ! Text {
+    match start(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn start(ctx: RegionCtx) ! AbiError {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), held: true)
+}
+
+@command("carts")
+pub fn held(ctx: RegionCtx) ! Text {
+    match list(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn list(ctx: RegionCtx) ! AbiError {
+    let page = try read_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), most: 100)
+    for change in page.changes {
+        let was = HeldChange.of(change) else continue
+        if was.before.is_empty() { continue }
+        let who = page.causes[change.cause].actor else continue
+        try ctx.log(LOG_LEVEL_INFO, "{who.most} {who.least} changed slot {was.slot} of a {was.entity}")
+    }
+}
+```
+
+### Przywracanie przedmiotów do pojemnika {#put-items-back-into-a-container}
+
+Metoda `Edit.set_slot`, dostępna od wersji 1.33 API, ustawia jeden slot pojemnika niezależnie od odległości i nie zmienia pozostałych. W `expect` podaj to, co powinno się wtedy znajdować w slocie, lub `none`, jeśli zawartość nie ma znaczenia. Slot, którego ktoś w międzyczasie użył, pozostaje bez zmian i liczy się jako konflikt. Metoda `undo_slot` robi to na podstawie zmiany odczytanej przez `read_changes`. Przywraca poprzednią zawartość slotu, tekst tabliczki lub płytę w szafie grającej, jeśli nadal znajduje się tam to, co je zastąpiło.
+
+- Stos podaj jako dane NBT bez slotu, w takiej postaci jak w zarejestrowanej zmianie. Puste dane oznaczają brak przedmiotu.
+- Sloty mają numery bytu blokowego, więc każda połowa podwójnej skrzyni ma sloty od 0 do 26.
+- Serwer odczytuje i zapisuje całą zawartość pojemnika, nawet gdy zmieniasz jeden slot. Dlatego każdy wiersz liczy się do `rate` jako jeden blok za każdy slot i jeden za każde 8 bajtów danych pojemnika. Tak samo liczy się skopiowanie lub ustawienie całego bloku z danymi albo bytu. Skrzynia pełna wypełnionych shulkerowych skrzyń może liczyć się jako ponad 10 000 bloków.
+- Sam blok pozostaje bez zmian. Wyjątkiem są rzeźbiona biblioteczka, szafa grająca i pulpit, których stan pokazuje, czy coś się w nich znajduje.
+- Jeśli łupy w pojemniku nie zostały jeszcze wylosowane, wszystkie jego sloty są konfliktami. Przedmiot, którego serwer nie może odczytać, slot nieistniejący w pojemniku i tabela łupów liczą się do `failed`, a dotychczasowa zawartość pozostaje. Skrzynię, której łupy już wylosowano, można więc ponownie opróżnić, ale nie można cofnąć losowania.
+- Otwarte menu pokazuje nowy stos w tym samym ticku. Gracz, który wcześniej zabrał stos, zachowuje go, a edycja napotyka wtedy konflikt, więc nic się nie powiela.
+- Wiersze potrzebne do cofnięcia takiej edycji odczytujesz i dodajesz do kolejki tak jak przy każdej innej.
+
+Aby sprawdzić zmiany przed ich cofnięciem, wywołaj `row.slots()` dla każdego wiersza z `rows_in`. Każdy `SlotEdit` podaje numer slotu, stos do przywrócenia i oczekiwaną zawartość. Slot `-1` zawiera pozostałe dane encji bloku. Pusty `stack` opróżnia slot. W polu `expect` wartość `none` dopuszcza dowolną zawartość, a `some([])` wymaga pustego slotu. Wiersze innych typów zwracają pustą listę.
+
+Polecenie `/guard_chests` włącza rejestrowanie, a `/give_back` cofa późniejsze przeniesienia. Slot, który zmienił się kilka razy, jest ustawiany tylko raz, ponieważ części dużej edycji działają równolegle.
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{CHANGE_DATA, CHANGE_SLOT, Change, Edit, read_changes, watch_changes}
+
+@plugin(id: "give_back", name: "Give back", version: "0.1.0")
+pub struct GiveBack {
+    use_it: UseIt
+    guard_chests: GuardChests
+    give_back: GiveBackCommand
+}
+
+@permission("give_back.use", default: Access.Op, level: 2)
+pub struct UseIt {}
+
+@command("guard_chests", requires: "give_back.use")
+pub fn guard_chests(ctx: GlobalCtx) -> Text ! Text {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")))
+    return Text.plain("Logging.")
+}
+
+@command("give_back", requires: "give_back.use")
+pub fn give_back_command(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    // What each slot held before the first of its changes and after the last.
+    var slots = LinkedMap<String, Change>()
+    var from = 0i64
+    loop {
+        // Reading on lets the server forget the page before.
+        let page = try read_changes(ctx, world, from: from)
+        if page.changes.is_empty() { break }
+        for change in page.changes {
+            // Not what this command put back earlier, or it would take that out again.
+            if page.causes[change.cause].plugin == "give_back" { continue }
+            if change.kind != CHANGE_SLOT and change.kind != CHANGE_DATA { continue }
+            let key = "{change.pos.x} {change.pos.y} {change.pos.z} {change.slot}"
+            var whole = change.copy()
+            if let first = slots.find(key) { whole.before = first.before.copy() }
+            slots.insert(key, whole)
+        }
+        from = page.next
+    }
+    var edit = Edit.new()
+    for (_, change) in slots { _ = try edit.undo_slot(change) }
+    if edit.len() > 0 { _ = try edit.queue(ctx, world) }
+    return Text.plain("Putting back {edit.len()} changes.")
+}
+```
+
+Wtyczka prosi o uprawnienia `action_audit`, `commands`, `permissions` i `world_write`.
+
+### Wklejanie kopii odbitej lub obróconej {#paste-a-copy-mirrored-or-turned}
+
+Od wersji 1.34 API możesz przekazać do `paste` parametr `turn`, a serwer sam rozmieści wiersze. Najpierw wykona odbicie, potem obrót wokół bloku `about`, a na końcu przesunięcie o `by`. Wtyczka przekazuje każdą stronę w takiej postaci, w jakiej ją odczytała, niezależnie od zawartości.
+
+- Pola `mirror` i `rotation` przyjmują te same wartości co [`blocks_transform`](#mirror-and-rotate-a-selection), w tym `BLOCK_MIRROR_UPSIDE_DOWN`, a bloki obracają się tak samo jak tam. Skrzynie zachowują przedmioty, a tabliczki tekst.
+- Ramki na przedmioty i obrazy obracają się wraz ze ścianą, a pozostałe byty wraz ze swoimi pasażerami. Przy odwróceniu do góry nogami te pozostałe byty zachowują pionową pozycję i tę samą wysokość wewnątrz bloku.
+- Odwołania do innych miejsc zapisane w danych, np. `hive_pos` pszczoły lub `exit_portal` bramy Endu, zachowują pierwotne współrzędne.
+- `Turn {}` tylko przesuwa wiersze. Działa to szybciej niż `paste` bez tego parametru, ponieważ wtedy wtyczka sama przechodzi po każdym wierszu.
+- Metoda `Turn.place` podaje, gdzie trafi dany blok. Dzięki niej wyznaczysz narożniki obszaru, który zajmie wklejona kopia.
+- Biomy są zapisane w komórkach o boku 4 bloków. Pasują dokładnie, gdy narożnik obróconej komórki trafia w narożnik innej. W przeciwnym razie biom trafia do komórki, w której znajdzie się ten narożnik.
+- Metoda `Edit.turn` działa tak samo na wiersze dodane do `Edit` po jej wywołaniu. Oczekiwany stan jest porównywany w podanej postaci, bez obracania.
+- Jeśli edycja umieściłaby jakiś blok powyżej lub poniżej świata, serwer odrzuca ją w całości, zwracając `bad_argument`.
+
+Polecenie `/copy_house` kopiuje obszar, a `/paste_house` wstawia go z obrotem o 90° tak, aby jego narożnik znalazł się we wskazanym miejscu.
+
+```calx
+import calcite.{BLOCK_ROTATION_CLOCKWISE_90, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, permission, plugin, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Turn, copy_area, paste, read_edit}
+
+@plugin(id: "house", name: "House", version: "0.1.0")
+pub struct House {
+    use_it: UseHouse
+    copied: Copied
+    copy_house: CopyHouse
+    paste_house: PasteHouse
+}
+
+@permission("house.use", default: Access.Op, level: 2)
+pub struct UseHouse {}
+
+@session(per: Owner.Global)
+pub struct Copied {
+    pub number: i64 = 0
+}
+
+@command("copy_house", requires: "house.use")
+pub fn copy_house(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = try copy_area(ctx, world, BlockPos { x: 0, y: 64, z: 0 }, BlockPos { x: 15, y: 79, z: 15 }, entities: true)
+    try (Copied { number: number }).put(ctx)
+    return Text.plain("Copying.")
+}
+
+@command("paste_house", requires: "house.use")
+pub fn paste_house(ctx: GlobalCtx, x: i32, y: i32, z: i32) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = (try Copied.of(ctx)).number
+    if (try read_edit(ctx, world, number)).phase != EDIT_DONE { return Text.plain("Copy it first, and wait until that's done.") }
+    let turn = Turn { rotation: BLOCK_ROTATION_CLOCKWISE_90, about: BlockPos { x: 0, y: 64, z: 0 } }
+    // The corner of the house then is where its south-west one goes.
+    let corner = turn.place(BlockPos { x: 0, y: 64, z: 15 })
+    var next = 0i64
+    loop {
+        let page = try read_edit(ctx, world, number, next, 65536)
+        if page.undo.is_empty() { break }
+        _ = try paste(ctx, world, page.undo, BlockPos { x: x - corner.x, y: y - corner.y, z: z - corner.z }, turn: some(turn))
+        next = page.next
+    }
+    return Text.plain("Pasting.")
+}
+```
+
+Wtyczka prosi o uprawnienia `commands`, `permissions`, `persistence` i `world_write`.
+
+### Zastępowanie i mieszanie bloków na dużym obszarze {#replace-and-mix-blocks-in-a-large-area}
+
+Metoda `Edit.fill_box`, dostępna od wersji 1.32 API, tworzy jeden wiersz edycji niezależnie od wielkości obszaru. Wtyczka wykonuje więc tyle samo pracy przy dziesięciu blokach co przy dziesięciu milionach. Metoda `states` wskazuje bloki, które można zastąpić, a `mix` bloki, które mają się tam znaleźć. Serwer wybiera jeden z nich osobno dla każdego miejsca.
+
+- Metoda `states` przyjmuje zakresy identyfikatorów stanów. Funkcja `states_of` zwraca zakres dla danego bloku niezależnie od jego ustawienia. Z `except: true` zestaw obejmuje wszystkie stany oprócz podanych.
+- Bloki spoza zestawu pozostają bez zmian i nie są konfliktami, ale liczą się do `rate`. Limit wynosi 65 536 bloków na tick łącznie dla wszystkich edycji w świecie. Obszar 100 × 100 × 100 bloków zajmuje więc co najmniej 16 ticków.
+- Metoda `mix` przyjmuje stany wraz z ich wagami. Ta sama mieszanka i to samo ziarno dają w danym miejscu zawsze ten sam blok, więc obszar możesz wypełniać po części lub ponownie.
+- Wyniki `states` i `mix` działają tylko w obiekcie `Edit`, na którym wywołano te metody, dla bloków, rzędów i obszarów dodanych później. Jedna edycja może zawierać najwyżej 64 zestawy i 64 mieszanki.
+- Jeden wiersz może obejmować najwyżej 268 435 456 bloków. Większy obszar metoda `fill_box` dzieli na części.
+- Dane do cofnięcia mieszanki zajmują około 24 bajtów na blok, więc przy ponad 2,8 miliona bloków osiągną limit 64 MiB. Dodaj wtedy edycję do kolejki z `stream: true` i odczytuj wiersze w trakcie jej działania, jak pokazano poniżej, albo użyj `undo: false`.
+
+Polecenie `/weather_walls` zamienia kamień na danym obszarze w mieszankę, która wygląda na starą, i pozostawia resztę bez zmian.
+
+```calx
+import calcite.{BlockPos, GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{Edit, states_of}
+
+@plugin(id: "weathering", name: "Weathering", version: "0.1.0")
+pub struct Weathering {
+    use_it: UseWeathering
+    weather: WeatherWalls
+}
+
+@permission("weathering.use", default: Access.Op, level: 2)
+pub struct UseWeathering {}
+
+@command("weather_walls", requires: "weathering.use")
+pub fn weather_walls(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let whole = try ctx.block_state_resolve(String("minecraft:stone_bricks"))
+    let cracked = try ctx.block_state_resolve(String("minecraft:cracked_stone_bricks"))
+    let mossy = try ctx.block_state_resolve(String("minecraft:mossy_stone_bricks"))
+    var edit = Edit.new()
+    let stone = try edit.states([try states_of(ctx, String("minecraft:stone")), try states_of(ctx, String("minecraft:stone_bricks"))])
+    let old = try edit.mix([(whole, 6), (cracked, 3), (mossy, 1)], seed: 42)
+    edit.fill_box(BlockPos { x: 0, y: 60, z: 0 }, BlockPos { x: 199, y: 99, z: 199 }, old, expect: some(stone))
+    _ = try edit.queue(ctx, world, rate: 16384)
+    return Text.plain("Weathering {edit.len()} blocks.")
+}
+```
+
+Wtyczka prosi o uprawnienia `commands`, `permissions` i `world_write`.
+
+### Cofanie edycji po awarii {#keep-an-edits-undo-through-a-crash}
+
+Jeśli odczytujesz wiersze dopiero po zakończeniu edycji, a serwer wcześniej się zatrzyma lub ulegnie awarii, wiersze przepadną, a zmienione już bloki pozostaną. Od wersji 1.31 API możesz dodać edycję do kolejki z `stream: true`. Funkcja `read_edit` zwraca wtedy wiersze już w trakcie edycji. Odczytuj je w każdym ticku i w tym samym wywołaniu zapisuj każdą stronę za pomocą `save_rows`. Bloki zmieniają się przed uruchomieniem `@every` i `tick_start`, a dziennik ratunkowy zapisuje bloki i rekordy z danego ticka razem. Dlatego po nagłym przerwaniu pracy serwera odzyskasz albo jedno i drugie, albo żadne z nich. Zwykłe zatrzymanie serwera również zapisuje oba rodzaje danych.
+
+- Wiersze przekazywane na bieżąco mają kolejność, w jakiej zmieniały się bloki. Cofanie zacznij od ostatniej strony. Odwróć każdą stronę za pomocą `last_first` i dodaj ją do kolejki dopiero po zakończeniu poprzedniej edycji.
+- Odczyt od pozycji `next` informuje serwer, że masz już wcześniejsze wiersze, więc serwer je usuwa. Zwalnia to zajmowaną przez nie część limitu 64 MiB, dzięki czemu dane do cofnięcia edycji mogą mieć dowolny rozmiar. Wiersze, z którymi edycja trafiła do kolejki, liczą się do limitu, dopóki nie zostaną wykonane. Odczyt od pozycji wcześniejszej niż pierwszy zachowany wiersz nie zwraca żadnych wierszy, a `next` wskazuje wtedy pierwszy z zachowanych.
+- Wiersze, których wtyczka nie zapisała, przepadają przy zatrzymaniu lub awarii serwera. To samo dotyczy wierszy z ostatniego ticka, jeśli wywołanie wtyczki w tym ticku się nie powiodło, zostało pominięte lub zostało przerwane, bo [skończył się jego czas](capabilities-and-budgets.md). Jeśli nikt nie odczytuje wierszy, edycja zatrzymuje się po osiągnięciu 64 MiB jak każda inna. Zatrzymuje się też po wyłączeniu wtyczki.
+- Odczyt i zapis strony zużywają czas wtyczki, czyli 10 ms na tick, chyba że właściciel serwera przyzna jej więcej. Wtyczka, która przekroczy ten czas pięć razy w ciągu minuty, zostaje wyłączona, a jej edycje z `stream: true` zatrzymują się w miejscu, do którego dotarły. Każdy blok różniący się od sąsiednich zajmuje osobny wiersz, więc przy takiej edycji ustaw `rate` na najwyżej 8 192.
+- Edycja z `stream: true` czeka, gdy serwer jest wstrzymany z powodu braku graczy, ponieważ nie działa wtedy żadna wtyczka.
+- Kolejność obu zapisów gwarantuje dziennik ratunkowy, który jest domyślnie włączony. Przy `rescue-journal=false` po awarii mogą pozostać zmienione bloki bez odpowiadających im wierszy.
+- Wszystkie rekordy świata znajdują się w jednym pliku, który serwer zapisuje od nowa po każdej zmianie. Jeśli wiersze zajmują więcej niż kilka MiB, zapisuj każdą stronę także do [pliku](async-io.md), po jednej naraz. Funkcję `forget_rows` wywołuj dopiero wtedy, gdy `@io` potwierdzi zapis, nigdy wcześniej.
+
+Numer edycji jest ważny tylko do zatrzymania serwera. Przechowuj go w rekordzie `@session`, a dane potrzebne do cofnięcia edycji w rekordach zapisywanych na dysku.
+
+Polecenie `/pave` układa podłogę i zachowuje to, co było w jej miejscu, a `/unpave` przywraca poprzedni stan, również po awarii w trakcie `/pave`.
+
+```calx
+import calcite.{AbiError, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, every, permission, plugin, save, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Edit, forget_rows, last_first, queue_rows, read_edit, save_rows, saved_rows}
+
+@plugin(id: "paver", name: "Paver", version: "0.1.0")
+pub struct Paver {
+    use_paver: UsePaver
+    kept: Kept
+    work: Work
+    pave: Pave
+    unpave: Unpave
+    go_on: GoOn
+}
+
+@permission("paver.use", default: Access.Op, level: 2)
+pub struct UsePaver {}
+
+// How many pages undo the floor.
+@save(per: Owner.Global)
+pub struct Kept {
+    pub pages: i32 = 0
+}
+
+// The edit that's running, and the next of its rows to keep.
+@session(per: Owner.Global)
+pub struct Work {
+    pub edit: i64 = 0
+    pub next: i64 = 0
+    pub undoing: bool = false
+}
+
+@command("pave", requires: "paver.use")
+pub fn pave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).undoing or (try Work.of(ctx)).edit != 0 or (try Kept.of(ctx)).pages > 0 { fail Text.plain("Use /unpave first.") }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let stone = try ctx.block_state_resolve(String("minecraft:smooth_stone"))
+    var floor = Edit.new()
+    floor.fill(BlockPos { x: 0, y: 80, z: 0 }, BlockPos { x: 255, y: 80, z: 255 }, stone)
+    let numbers = try floor.queue(ctx, world, rate: 2048, stream: true)
+    try (Work { edit: numbers[0] }).put(ctx)
+    return Text.plain("Paving.")
+}
+
+@command("unpave", requires: "paver.use")
+pub fn unpave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).edit != 0 { fail Text.plain("Wait until it's done.") }
+    try (Work { undoing: true }).put(ctx)
+    return Text.plain("Putting it back.")
+}
+
+@every(ticks: 1)
+pub fn go_on(ctx: GlobalCtx) ! AbiError {
+    var work = try Work.of(ctx)
+    var kept = try Kept.of(ctx)
+    if work.edit == 0 and not work.undoing { return }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    if work.undoing {
+        if work.edit != 0 and (try read_edit(ctx, world, work.edit)).phase < EDIT_DONE { return }
+        if work.edit != 0 {
+            kept.pages -= 1
+            try forget_rows(ctx, world, "floor {kept.pages}")
+            try kept.put(ctx)
+        }
+        work.edit = 0
+        if kept.pages == 0 {
+            work.undoing = false
+        } else {
+            let rows = try saved_rows(ctx, world, "floor {kept.pages - 1}")
+            work.edit = try queue_rows(ctx, world, try last_first(rows))
+        }
+    } else {
+        let page = try read_edit(ctx, world, work.edit, work.next, 65536)
+        if not page.undo.is_empty() {
+            try save_rows(ctx, world, "floor {kept.pages}", page.undo)
+            kept.pages += 1
+            try kept.put(ctx)
+            work.next = page.next
+        } else if page.phase >= EDIT_DONE {
+            work.edit = 0
+        }
+    }
+    try work.put(ctx)
+}
+```
+
+Wtyczka prosi o uprawnienia `commands`, `permissions`, `persistence` i `world_write`.
+
 ## Chunki {#chunks}
 
 | Wywołanie | Działanie | Błędy |
@@ -390,6 +855,7 @@ Dostęp do danych bytów blokowych i chunków wymaga zwykłego wywołania region
 Funkcja `blocks_transform(box, states, mirror, rotation)` przyjmuje bajty zwrócone przez `blocks_read` dla danego obszaru, wykonuje odbicie lustrzane, a potem obrót i zwraca bajty gotowe do przekazania do `blocks_write`. Schody, drzwi i podobne bloki obracają się wraz z całym obszarem, tak jak w strukturach standardowego Minecrafta. Sama funkcja nie zmienia żadnych bloków. Dane nie zawierają bytów blokowych ani innych bytów, więc skopiowana skrzynia będzie pusta.
 
 - Parametr `mirror` przyjmuje wartość `BLOCK_MIRROR_NONE`, `BLOCK_MIRROR_LEFT_RIGHT` lub `BLOCK_MIRROR_FRONT_BACK`, a `rotation` wartość `BLOCK_ROTATION_NONE`, `BLOCK_ROTATION_CLOCKWISE_90`, `BLOCK_ROTATION_CLOCKWISE_180` lub `BLOCK_ROTATION_COUNTERCLOCKWISE_90`.
+- `BLOCK_MIRROR_UPSIDE_DOWN` odwraca obszar do góry nogami, a `BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT` i `BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK` dodatkowo wykonują odbicie w poziomie. Wraz z obszarem odwracają się płyty, schody, klapy, drzwi i wysokie rośliny, nacieki, dzwony, latarnie, wytwarzacze, bloki konstrukcyjne, przyciski, dźwignie i kamienie szlifierskie oraz wszystko, co jest skierowane w górę lub w dół. To samo dotyczy górnych i dolnych ścian bloków grzybów, łodyg refrenusu i bloków takich jak świecący porost. Blok bez takiego stanu, np. tory, pnącza, pochodnia lub lej, zachowuje swój stan. Jeśli blok nie może pozostać w nowym miejscu, a zapisujesz go z aktualizacjami bloków, zniszczy się jak zwykle. Te trzy wartości są dostępne od wersji 1.34 API. Starszy serwer zwraca dla nich `bad_argument`.
 - Liczą się tylko wymiary obszaru `box`. Może on zawierać do 4096 bloków. Obrót o 90° zamienia miejscami wymiary wzdłuż osi X i Z, więc w obszarze docelowym również musisz je zamienić.
 - Funkcja zwraca `bad_argument` dla nieprawidłowego obszaru, liczby bajtów, stanu bloku, odbicia lub obrotu, a `wrong_phase` poza wywołaniem regionalnym.
 

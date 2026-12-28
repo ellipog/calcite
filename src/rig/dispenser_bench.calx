@@ -1,0 +1,108 @@
+/// Times a server's ticks with dispensers on observer clocks and a crowd of mobs far from them, run
+/// from the repository's root on the data read from the server jar at oracle/jars/.
+module rig.dispenser_bench
+
+import std.crypto.{RsaKey}
+import std.env.{args}
+import std.fs.{remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, new_server, stopped}
+
+const TICKS: i64 = 400
+
+fn case(v: Vanilla, rsa: RsaKey, clocks: i64, mobs: i64) {
+    let dir = temp_dir()!
+    let net = Net.new()!
+    let server = new_server(v, net, rsa, join(dir.copy(), "world"))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 6000", "forceload add -80 -80 79 79"] {
+        rig.console(String(c))
+    }
+    for _ in 0..30 { rig.tick() }
+    // Cows held still, 27 blocks and more from the clocks.
+    for i in 0..mobs {
+        let x = i % 100 - 50
+        let z = 32 + i / 100
+        rig.console_fast("summon cow {x} -60 {z} \{NoAI:1b\}")
+    }
+    // Two observers that watch each other, the back of one at the dispenser.
+    for i in 0..clocks {
+        let z = -40 + i * 3
+        rig.console_fast("setblock -1 -60 {z} dispenser[facing=west]")
+        rig.console_fast("setblock 0 -60 {z} observer[facing=east]")
+        rig.console_fast("setblock 1 -60 {z} observer[facing=west]")
+    }
+    for _ in 0..40 { rig.tick() }
+    // The clocks have a period of 4 ticks, so the ticks that dispense are one of these four.
+    var times: List<List<i64>> = [[], [], [], []]
+    for i in 0..TICKS {
+        rig.now += 50000000
+        let began = unsafe { Instant.now() }
+        rig.server.tick(rig.now)
+        times[usize.wrap(i % 4)].push(i64.wrap(unsafe { Instant.now() }.nanos_since(began)))
+    }
+    var medians = List<i64>()
+    for phase in 0usize..4 {
+        times[phase].sort()
+        medians.push(times[phase][times[phase].len() / 2] / 1000)
+    }
+    println("bench clocks={clocks} mobs={mobs} phase_p50_us={medians}")
+    stopped(mut rig)
+    match remove_dir_all(dir) { ok => {}, err(_) => {} }
+}
+
+// Times the tick that 500 full droppers fire in, all on one signal.
+fn volley(v: Vanilla, rsa: RsaKey, mobs: i64) {
+    let dir = temp_dir()!
+    let net = Net.new()!
+    let server = new_server(v, net, rsa, join(dir.copy(), "world"))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 6000", "forceload add -80 -80 79 79"] {
+        rig.console(String(c))
+    }
+    for _ in 0..30 { rig.tick() }
+    for i in 0..mobs {
+        rig.console_fast("summon cow {i % 100 - 50} -60 {32 + i / 100} \{NoAI:1b\}")
+    }
+    rig.console(String("fill -50 -60 -40 -1 -60 -31 dropper[facing=up]\{Items:[\{Slot:0b,id:\"minecraft:stone\",count:64\}]\}"))
+    for _ in 0..40 { rig.tick() }
+    var fired = List<i64>()
+    for _ in 0..15 {
+        rig.console_fast(String("fill -50 -61 -40 -1 -61 -31 redstone_block"))
+        var most = 0i64
+        for _ in 0..8 {
+            rig.now += 50000000
+            let began = unsafe { Instant.now() }
+            rig.server.tick(rig.now)
+            most = most.max(i64.wrap(unsafe { Instant.now() }.nanos_since(began)))
+        }
+        fired.push(most / 1000)
+        rig.console_fast(String("fill -50 -61 -40 -1 -61 -31 stone"))
+        rig.console_fast(String("kill @e[type=item]"))
+        for _ in 0..8 { rig.tick() }
+    }
+    fired.sort()
+    println("bench volley droppers=500 mobs={mobs} p50_us={fired[fired.len() / 2]} least_us={fired[0]}")
+    stopped(mut rig)
+    match remove_dir_all(dir) { ok => {}, err(_) => {} }
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    // With `volley`, only the full droppers.
+    if not args().contains(String("volley")) {
+        for mobs in [0i64, 1000, 5000] {
+            for clocks in [0i64, 1, 16] {
+                case(v, rsa, clocks, mobs)
+            }
+        }
+    }
+    for mobs in [0i64, 1000, 5000] {
+        volley(v, rsa, mobs)
+    }
+}

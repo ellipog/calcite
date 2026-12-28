@@ -301,7 +301,7 @@ export const CLIENT_ZH: ClientDict = {
 			motdPlaceholder2: '可选的第二行',
 			motdHint: '已输入 {n} 个字符：约可显示 45 个字符',
 			coloursAndFormats: '颜色与格式代码',
-			coloursHelp: '输入 & 加代码可改变后续文本样式，效果如上方预览所示。点击按钮即可插入到最近编辑的行。颜色代码会重置之前的格式，&r 会重置颜色与格式。',
+			coloursHelp: '输入 & 加代码可改变后续文本样式。点击按钮即可插入到最近编辑的行。颜色代码会重置之前的格式，&r 会重置颜色与格式。',
 			colours: {
 				'0': '黑色',
 				'1': '深蓝',

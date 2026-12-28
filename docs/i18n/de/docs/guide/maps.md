@@ -52,7 +52,7 @@ Für `PLUGIN` kannst du Folgendes angeben:
 ./calcite --render-generator my_generator --seed 5 --area -512,-512,511,511
 ```
 
-Calcite kopiert das Plugin vor dem Laden. So bleibt sein Ordner unverändert. Fehlt die WebAssembly-Version, baut Calcite das Plugin aus dem Quellcode. Dafür brauchst du Calx und das SDK. Das SDK muss an dem in der `calx.toml` des Plugins angegebenen Ort, neben dem Plugin-Ordner oder in `plugins/sdk` liegen. Der Plugin-Code läuft dann auf deinem Rechner ohne Sandbox. Gib daher nur Plugins an, denen du vertraust. Wie auf einem Server kann eine vorkompilierte native Bibliothek kein Gelände erzeugen. Mehr dazu unter [Weltgenerierung](../plugins/worldgen.md#when-it-runs).
+Calcite kopiert das Plugin vor dem Laden. So bleibt sein Ordner unverändert. Fehlt die WebAssembly-Version, baut Calcite das Plugin aus dem Quellcode. Dafür brauchst du Calx und das SDK. Das SDK muss an dem in der `calx.toml` des Plugins angegebenen Ort, neben dem Plugin-Ordner oder in `plugins/sdk` liegen. Der Plugin-Code läuft dann auf deinem Rechner ohne Sandbox. Gib daher nur Plugins an, denen du vertraust. Das gilt auch für eine `.calcite`-Datei mit nativer Bibliothek und ohne WebAssembly: Dann läuft diese Bibliothek.
 
 Calcite erzeugt die Chunks wie bei `/pregen` in einem temporären Ordner, den es anschließend löscht. Die Spieldaten stammen aus dem Unterordner `cache` des aktuellen Ordners, wo auch der Server sie ablegt. Fehlen sie dort, stimmst du mit `eula=true` in `eula.txt` der [Minecraft-EULA](https://aka.ms/MinecraftEULA) zu und erlaubst so den Download.
 

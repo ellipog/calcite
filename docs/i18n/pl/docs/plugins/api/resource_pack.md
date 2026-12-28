@@ -25,7 +25,7 @@ int32_t calcite_v1_resource_pack_publish(uint64_t ctx, const uint8_t* name_ptr, 
 | --- | --- | --- |
 | `name` | `str` | Nazwa paczki nadana przez wtyczkę. Musi zawierać od 1 do 64 znaków spośród liter od `a` do `z`, cyfr od `0` do `9` oraz znaków `_`, `-` i `.`. W przeciwnym razie funkcja zwraca `bad_argument`. |
 | `source` | [`enum:PackSource`](types.md#packsource) | Źródło, z którego ma powstać paczka. |
-| `data` | `bytes` | Dla `file` i `folder` podaj ścieżkę w kodowaniu UTF-8 względem `plugins/<id>/files/`. Dla `zip` podaj archiwum ZIP, a dla `entries` tag złożony. |
+| `data` | `bytes` | Dla `file` i `folder` podaj ścieżkę w kodowaniu UTF-8 względem `plugins/<id>/files/`, a dla `bundle` względem `assets/`. Dla `zip` podaj archiwum ZIP, a dla `entries` tag złożony. |
 | `file_name` | `str` | Nazwa, pod którą przeglądarka zapisuje paczkę, lub pusty ciąg, aby użyć `<name>.zip`. Znaki inne niż litery ASCII, cyfry, spacje i `._-()+` są zastępowane przez `_`. |
 | `callback` | `u32` | Numer funkcji zwrotnej, który `on_call` wtyczki otrzyma po zakończeniu operacji. Funkcja `async_result` zwraca wtedy bezimienny tag złożony NBT zawierający `ok` i `name`, a następnie `sha1` (String, zapis szesnastkowy małymi literami), `size` (Long) i `path` (String, `/<sha1>.zip`) lub `error`. |
 

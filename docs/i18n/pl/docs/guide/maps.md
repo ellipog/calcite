@@ -52,7 +52,7 @@ W miejsce `PLUGIN` możesz podać jeden z poniższych plików lub folderów.
 ./calcite --render-generator my_generator --seed 5 --area -512,-512,511,511
 ```
 
-Calcite wczytuje kopię wtyczki, więc zawartość jej folderu pozostaje bez zmian. Jeśli wtyczka nie ma wersji WebAssembly, Calcite kompiluje ją z kodu źródłowego. Potrzebujesz do tego kompilatora Calx i pakietu SDK. Pakiet musi się znajdować w miejscu wskazanym w pliku `calx.toml` wtyczki, obok folderu wtyczki lub w `plugins/sdk`. Kod wtyczki działa na twoim komputerze bez izolacji, więc używaj tylko zaufanych wtyczek. Tak jak na serwerze, skompilowana wcześniej biblioteka natywna nie może generować terenu. Więcej na ten temat znajdziesz w rozdziale [Generowanie świata](../plugins/worldgen.md#when-it-runs).
+Calcite wczytuje kopię wtyczki, więc zawartość jej folderu pozostaje bez zmian. Jeśli wtyczka nie ma wersji WebAssembly, Calcite kompiluje ją z kodu źródłowego. Potrzebujesz do tego kompilatora Calx i pakietu SDK. Pakiet musi się znajdować w miejscu wskazanym w pliku `calx.toml` wtyczki, obok folderu wtyczki lub w `plugins/sdk`. Kod wtyczki działa na twoim komputerze bez izolacji, więc używaj tylko zaufanych wtyczek. To samo dotyczy pliku `.calcite` z biblioteką natywną i bez WebAssembly, który uruchamia tę bibliotekę.
 
 Calcite generuje chunki tak samo jak polecenie `/pregen`. Używa do tego folderu tymczasowego, który później usuwa. Danych gry szuka w podfolderze `cache` w bieżącym folderze, gdzie zapisuje je serwer. Jeśli ich tam nie ma, możesz zezwolić na pobranie danych, wpisując `eula=true` w pliku `eula.txt`. W ten sposób akceptujesz [umowę EULA gry Minecraft](https://aka.ms/MinecraftEULA).
 

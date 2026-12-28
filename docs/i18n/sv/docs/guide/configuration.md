@@ -13,6 +13,8 @@ Vanillas fil, läst som vanilla läser den: UTF-8, eller ISO-8859-1 om den inte 
 
 När servern startar skriver den tillbaka filen som vanilla gör, så en ny server får en fil med alla inställningar som vanilla har, med vanillas standardvärden. Det enda undantaget är `white-list`, som är `true` i vanillas och `false` i Calcites ([varför](../../../../../rig/differences/properties-whitelist-default.md)). Nycklar som vanilla inte läser behålls som de är.
 
+[Generatorn för server.properties](https://calcitemc.com/sv/server-properties-generator) gör filen till en ny server, och [MOTD-redigeraren](https://calcitemc.com/sv/minecraft-motd-editor) gör raden `motd` och ikonen.
+
 Vad varje inställning gör:
 
 | Inställning | Vad den gör |
@@ -164,7 +166,7 @@ För att räkna aktiva Calcite-servrar utan att samla in mätvärden skickar en 
 {"id":"123e4567-e89b-42d3-a456-426614174000"}
 ```
 
-Inget annat skickas: ingen information om operativsystem eller hårdvara, inget antal spelare eller namn, inget världsnamn, ingen MOTD, och ingen port eller adress. Mottagaren stänger av HTTP-åtkomstloggning, tar bort vidarebefordrade IP-huvuden och sparar bara `(id, last_seen)` för att räkna unika servrar som varit aktiva inom ett fönster på 90 minuter.
+Inget annat skickas: ingen information om operativsystem eller hårdvara, inget antal spelare eller namn, inget världsnamn, ingen MOTD, och ingen port eller adress. Mottagaren stänger av HTTP-åtkomstloggning, tar bort vidarebefordrade IP-huvuden och sparar bara `(id, last_seen)` för att räkna unika servrar som varit aktiva inom ett fönster på 90 minuter. Den sparar också det högsta antalet för varje dag. [Startsidan](https://calcitemc.com/sv) visar båda siffrorna.
 
 Heartbeat körs på en bakgrundstråd med korta tidsgränser, misslyckas tyst utan nätverk och körs aldrig under `--replay` eller sessioner i testriggen. För att stänga av den, sätt `heartbeat=false` i `calcite.properties`.
 

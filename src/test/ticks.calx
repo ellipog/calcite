@@ -237,6 +237,97 @@ fn next_tick_chunk() {
     check("{future.next_ticks()} {future.count()}", "[] 1")
 }
 
+// A burst read with a chunk and the same heap filled by hand must keep the
+// same order through a partial drain, a clear, new schedules and a second drain.
+fn saved_burst() {
+    let a = chunk(0, 0)
+    let active = all([a])
+    for left in [0, 1, 4, 8, 9] {
+        var from_save = LevelTicks.new()
+        var direct = level_of([a])
+        let ties = if left == 4 { 4 } else if left >= 2 { 2 } else { 0 }
+        let due = 96 - left + ties
+        var saved = List<SavedTick>()
+        for i in 0..96 {
+            let kind = u32.wrap(i % 7 + 1)
+            let delay = if i < due { 0 } else { 1 + i % 3 }
+            let priority = i % 7 - 3
+            saved.push(SavedTick { kind: kind, x: i % 16, y: 64, z: i / 16, delay: delay, priority: priority })
+            _ = direct.schedule(tick(kind, i % 16, i / 16, 100 + i64(delay), priority, i64(i - 96)))
+        }
+        from_save.add_container(a, ChunkTicks.saved(saved))
+        from_save.unpack(a, 100)
+        for i in 0..ties {
+            let t = tick(9, i, 15, 101, 0, 42)
+            _ = from_save.schedule(t)
+            _ = direct.schedule(t)
+        }
+        let cap = usize.wrap(due - 1)
+        assert(from_save.collect_fast(100, cap, active) == direct.collect(100, cap, active))
+        assert(from_save.collect_fast(100, 256, active) == direct.collect(100, 256, active))
+        assert(from_save.count() == usize.wrap(left))
+        assert(from_save.scheduled(a) == direct.scheduled(a))
+        assert(from_save.pack(a, 100) == direct.pack(a, 100))
+        if left == 4 {
+            // Java's heap holds x = [0, 1, 3, 2]. Polling 0 moves 2 to the
+            // root. The tied tail saves in heap order and reloads in that order.
+            let first = from_save.collect_fast(101, 1, active)
+            assert(first == direct.collect(101, 1, active))
+            check(shown(first), "9@0,15")
+            let tail = from_save.pack(a, 101)!
+            check(saved_shown(tail), "9@2,15+0/0 9@1,15+0/0 9@3,15+0/0")
+            let rest = from_save.collect_fast(101, 4, active)
+            assert(rest == direct.collect(101, 4, active))
+            check(shown(rest), "9@2,15 9@3,15 9@1,15")
+            var reloaded = LevelTicks.new()
+            reloaded.add_container(a, ChunkTicks.saved(tail))
+            reloaded.unpack(a, 200)
+            check(shown(reloaded.collect(200, 4, active)), "9@2,15 9@1,15 9@3,15")
+            continue
+        }
+        if left == 9 {
+            let pos = (due % 16, 64, due / 16)
+            from_save.clear_area_in_chunk(a, pos, pos)
+            direct.clear_area_in_chunk(a, pos, pos)
+            assert(from_save.count() == 8usize)
+            assert(from_save.scheduled(a) == direct.scheduled(a))
+        }
+        for i in 0..32 {
+            let t = tick(u32.wrap(i % 7 + 1), i % 16, i / 16, 101, 0, i64(i + 50))
+            _ = from_save.schedule(t)
+            _ = from_save.schedule(t)
+            _ = direct.schedule(t)
+        }
+        assert(from_save.scheduled(a) == direct.scheduled(a))
+        assert(from_save.pack(a, 101) == direct.pack(a, 101))
+        assert(from_save.collect(105, 256, active) == direct.collect(105, 256, active))
+        assert(from_save.count() == 0usize)
+    }
+}
+
+// A container can move when another unloads between drains. Ties are
+// still ordered by the queue, and a relocated tick keeps its own container.
+fn after_an_unload() {
+    let a = chunk(0, 0)
+    let b = chunk(1, 0)
+    let c = chunk(-1024, 0)
+    var level = level_of([a, b, c])
+    _ = level.schedule(tick(1, 16, 0, 1, 0, 0))
+    _ = level.schedule(tick(2, -16384, 0, 1, 0, 1))
+    _ = level.schedule_in_chunk(c, tick(3, 17, 0, 1, 0, 2))
+    _ = level.schedule(tick(4, 18, 0, 1, 0, 3))
+    let active = all([a, b, c])
+    let first = level.collect_fast_with_owner(1, 1, active)
+    assert(first.len() == 1 and first[0].0 == b and first[0].1.kind == 1u32)
+    _ = level.remove_container(a)
+    let later = level.collect_fast_with_owner(1, 4, active)
+    assert(later.len() == 3)
+    assert(later[0].0 == c and later[0].1.kind == 2u32)
+    assert(later[1].0 == c and later[1].1.kind == 3u32)
+    assert(later[2].0 == b and later[2].1.kind == 4u32)
+    assert(level.count() == 0usize)
+}
+
 pub fn main() {
     one_chunk()
     two_chunks()
@@ -244,6 +335,8 @@ pub fn main() {
     limit()
     one_a_block()
     saved_ticks()
+    saved_burst()
+    after_an_unload()
     packed_order()
     distinct_places()
     next_tick_chunk()
