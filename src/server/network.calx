@@ -24543,6 +24543,7 @@ impl Network {
                                 self.make_drops(d)
                                 self.send_level_events(d)
                                 self.tick_due(d, cx, cy, cz)
+                                self.refresh_fire_players(d)
                                 self.make_drops(d)
                                 self.send_level_events(d)
                             },
@@ -24572,6 +24573,7 @@ impl Network {
                     if self.has_live() and self.levels[d].queue.waiting() {
                         self.block_loans_back(d, lends)
                         self.drain_queue(d)
+                        self.refresh_fire_players(d)
                         self.make_drops(d)
                         self.send_level_events(d)
                         self.lend_to_blocks(d, lends, drop_pos, front, crafting)
@@ -24809,7 +24811,7 @@ impl Network {
             self.profiler.part_in(d, STEP_BE_START)
             loop {
                 let navigation = self.begin_block_navigation(d)
-                let resumed = self.levels[d].resume_block_entities()
+                let resumed = resume_with_players(mut self.levels[d], self.connections, d)
                 _ = self.end_block_navigation(d, navigation)
                 let (sx, sy, sz) = resumed else break
                 if self.levels[d].has_structure_reads() {
@@ -33151,7 +33153,15 @@ impl Network {
     // spawns it, as a spawn egg's is, its ambient sound played, then its portal cooldown set and
     // its vehicle's, `setPortalCooldown`.
     fn portal_piglin(mut self, d: usize, x: i32, y: i32, z: i32) {
-        let players = self.levels[d].place.players.copy()
+        // A command block may have moved a player since the block ticks started.
+        // ChunkMap counts non-spectators, including dying players until removal.
+        var players = List<(f64, f64, f64)>()
+        for slot in self.connections {
+            let held = slot else continue
+            let c = held.value else continue
+            if c.player.dim != d or not in_world(c) or c.player.removed or c.player.mode == GameType.Spectator { continue }
+            players.push((c.player.x, c.player.y, c.player.z))
+        }
         if not self.levels[d].close_for_spawning(x >> 4, z >> 4, players) {
             return
         }
@@ -45761,11 +45771,13 @@ impl Network {
                 },
                 WorldChange.Spawning(on) => {
                     self.world.dims[d].spawn_mobs_override = some(on)
+                    self.refresh_tick_spawning()
                     self.world_state_changed(some(STATE_CAUSE_PLUGIN))
                 },
                 WorldChange.Difficulty(id) => {
                     let difficulty = if self.world.settings.hardcore { Difficulty.Hard } else { Difficulty.by_id(id) }
                     self.world.dims[d].difficulty_override = some(difficulty)
+                    self.refresh_tick_spawning()
                     self.world_state_changed(some(STATE_CAUSE_PLUGIN))
                     let locked = self.difficulty_locked()
                     self.broadcast_in(d, encode_play(ClientboundChangeDifficulty { difficulty: difficulty, locked: locked }))
@@ -45790,6 +45802,18 @@ impl Network {
 
     fn spawn_mobs_in(self, d: usize) -> bool {
         return self.world.dims[d].spawn_mobs_override ?? self.world.spawn_rules.mobs
+    }
+
+    // A command block can change these after the level took its tick snapshot.
+    // Portal blocks check them before drawing from the level's random.
+    fn refresh_tick_spawning(mut self) {
+        for d in 0..self.levels.len() {
+            if d >= self.world.dims.len() { break }
+            let monsters = self.enemies_in(d)
+            let difficulty = self.difficulty_in(d).id()
+            self.levels[d].place.monsters = monsters
+            self.levels[d].place.difficulty = difficulty
+        }
     }
 
     fn enemies_in(self, d: usize) -> bool {
@@ -72469,6 +72493,29 @@ impl Network {
         return some(m.copy())
     }
 
+    // Count down an active spawner and return its data when it can try to spawn.
+    fn ready_spawner(mut self, d: usize, x: i32, y: i32, z: i32) -> JavaHashMap<String, Tag>? {
+        var data = self.spawner_ints(d, x, y, z) else return none
+        let range = spawner_number(data, "RequiredPlayerRange", 16)
+        if not spawner_has_player(self.connections, d, BlockPos { x: x, y: y, z: z }, range) or not self.world.game_rules.flag("spawner_blocks_work") {
+            return none
+        }
+        var delay = spawner_number(data, "Delay", 20)
+        // Resetting the delay can also pick the next spawn. Otherwise the
+        // block's data is unchanged. Keep the entity loans for minecarts.
+        if delay == -1 or self.spawner_cart != none {
+            if delay == -1 { self.spawner_delay(d, x, y, z) }
+            let current = self.spawner_ints(d, x, y, z) else return none
+            data = current
+            delay = spawner_number(data, "Delay", 20)
+        }
+        if delay > 0 {
+            self.spawner_keep_delay(d, x, y, z, delay - 1)
+            return none
+        }
+        return some(data)
+    }
+
     // `BaseSpawner.serverTick` of the spawner at x, y, z of the level `d` (CAL-408). It runs where
     // a player alive and not spectating is within its `RequiredPlayerRange`, `isNearPlayer`, and
     // the game rule `spawner_blocks_work` is on. A `Delay` of -1 is put off first, `delay`. Then
@@ -72476,20 +72523,7 @@ impl Network {
     // its next spawn's data, `getOrCreateNextSpawnData`, drawn where it has none, each
     // `spawner_try`; and where one spawned, it's put off again.
     fn spawner_tick(mut self, d: usize, x: i32, y: i32, z: i32) {
-        let saved = self.spawner_ints(d, x, y, z) else return
-        let range = spawner_number(saved, "RequiredPlayerRange", 16)
-        if not self.levels[d].player_within(f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, f64(range)) or not self.world.game_rules.flag("spawner_blocks_work") {
-            return
-        }
-        if spawner_number(saved, "Delay", 20) == -1 {
-            self.spawner_delay(d, x, y, z)
-        }
-        let data = self.spawner_ints(d, x, y, z) else return
-        let delay = spawner_number(data, "Delay", 20)
-        if delay > 0 {
-            self.spawner_keep_delay(d, x, y, z, delay - 1)
-            return
-        }
+        let data = self.ready_spawner(d, x, y, z) else return
         let next = self.spawner_next(d, x, y, z)
         let count = spawner_number(data, "SpawnCount", 4)
         let spread = spawner_number(data, "SpawnRange", 4)
@@ -72512,20 +72546,7 @@ impl Network {
     }
 
     fn spawner_tick_routed(mut self, d: usize, x: i32, y: i32, z: i32, caller: mut SpawningCaller) {
-        let saved = self.spawner_ints(d, x, y, z) else return
-        let range = spawner_number(saved, "RequiredPlayerRange", 16)
-        if not self.levels[d].player_within(f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, f64(range)) or not self.world.game_rules.flag("spawner_blocks_work") {
-            return
-        }
-        if spawner_number(saved, "Delay", 20) == -1 {
-            self.spawner_delay(d, x, y, z)
-        }
-        let data = self.spawner_ints(d, x, y, z) else return
-        let delay = spawner_number(data, "Delay", 20)
-        if delay > 0 {
-            self.spawner_keep_delay(d, x, y, z, delay - 1)
-            return
-        }
+        let data = self.ready_spawner(d, x, y, z) else return
         let next = self.spawner_next(d, x, y, z)
         let selected = self.block_spawn_data(mut caller, x, y, z, next, none) else return
         let count = spawner_number(data, "SpawnCount", 4)
@@ -101258,11 +101279,24 @@ impl Network {
         self.award_all(mut con, matched)
     }
 
+    // Scheduled commands and entity turns can move players before a fire
+    // checks its distance. A dying player still counts until removal.
+    fn refresh_fire_players(mut self, d: usize) {
+        self.levels[d].place.unspectating.clear()
+        for slot in self.connections {
+            let held = slot else continue
+            let c = held.value else continue
+            if c.player.dim != d or not in_world(c) or c.player.removed or c.player.mode == GameType.Spectator { continue }
+            self.levels[d].place.unspectating.push((c.player.x, c.player.y, c.player.z))
+        }
+    }
+
     // `spawnFire` of the lightning bolt `id` in the level `d`, `more` fires about it (CAL-326):
     // none where it's only for show or fire can't spread at its block, `canSpreadFireAround`; else
     // fire at its block, then at each of `more` places about it, drawn from its random, where each
     // is air and fire can stay, each counted as set.
     fn bolt_fire(mut self, es: own LevelEntities, d: usize, due: BoltDue, more: i32) -> LevelEntities {
+        self.refresh_fire_players(d)
         var all = es
         self.refresh_entity_place_from(d, mut all.list)
         let lent = all.list.lend_bolt(due.id) else {
@@ -115623,6 +115657,7 @@ impl Network {
     }
 
     fn broadcast_difficulty(mut self) {
+        self.refresh_tick_spawning()
         let locked = self.difficulty_locked()
         if not self.world.dims.any(|dim| dim.difficulty_override != none and not dim.inactive) {
             let packet = encode_play(ClientboundChangeDifficulty { difficulty: self.world.settings.difficulty, locked: locked })
@@ -145262,8 +145297,10 @@ impl Network {
             }
         } else if name == "spawn_mobs" {
             self.world.spawn_rules.mobs = on
+            self.refresh_tick_spawning()
         } else if name == "spawn_monsters" {
             self.world.spawn_rules.monsters = on
+            self.refresh_tick_spawning()
             self.world.spawn_rules.update_enemies()
         } else if name == "spawn_phantoms" {
             self.world.spawn_rules.phantoms = on
@@ -145279,8 +145316,10 @@ impl Network {
             }
         } else if name == "fire_spread_radius_around_player" {
             self.world.fire_spread_radius = v
+            for d in 0..self.levels.len() { self.levels[d].place.fire_radius = v }
         } else if name == "max_snow_accumulation_height" {
             self.world.max_snow = v
+            for d in 0..self.levels.len() { self.levels[d].place.max_snow = v }
         } else if name == "natural_health_regeneration" {
             self.world.natural_regeneration = on
         } else if name == "max_entity_cramming" {
@@ -172730,6 +172769,107 @@ fn in_world(c: Connection) -> bool {
     return not c.handled and not c.listed_out and (c.phase == Phase.Play or c.registry_configuring) and not c.carried.reconfiguring
 }
 
+// A scheduled command or an entity turn may have moved, killed or removed a
+// player since the block ticks began. Check the connections without making
+// a new list for every block entity that yields.
+fn spawner_has_player(connections: List<Box<Connection?>?>, d: usize, pos: BlockPos, range: i32) -> bool {
+    if range == 0 { return false }
+    let radius2 = f64(range) * f64(range)
+    let x = f64(pos.x) + 0.5
+    let y = f64(pos.y) + 0.5
+    let z = f64(pos.z) + 0.5
+    for slot in connections {
+        let held = slot else continue
+        let c = held.value else continue
+        if c.player.dim != d { continue }
+        // Most players are too far away. Only read their connection state and
+        // health if they can be in range. A negative range has no distance test.
+        if range > 0 {
+            let dx = c.player.x - x
+            let dx2 = dx * dx
+            if dx2 < radius2 and spawner_nearby(c, y, z, dx2, radius2) { return true }
+        } else if spawner_eligible(c) {
+            return true
+        }
+    }
+    return false
+}
+
+@inline
+fn spawner_eligible(c: Connection) -> bool {
+    return in_world(c) and not c.player.removed and c.player.mode != GameType.Spectator and c.player.entity_data.float(HEALTH) > 0.0f32
+}
+
+@inline
+fn spawner_nearby(c: Connection, y: f64, z: f64, dx2: f64, radius2: f64) -> bool {
+    let dy = c.player.y - y
+    let dz = c.player.z - z
+    return dx2 + dy * dy + dz * dz < radius2 and spawner_eligible(c)
+}
+
+// One uninterrupted run of block entities borrows the connections read-only.
+// Only misses continue the run. After two, keep positions and slots in connection
+// order, so distant spawners need not chase each connection's box again.
+struct SpawnerScan {
+    dimension: usize
+    scans: u8 = 0u8
+    slots: List<(f64, f64, f64, usize)> = List<(f64, f64, f64, usize)>()
+}
+
+impl SpawnerScan {
+    fn near(mut self, connections: List<Box<Connection?>?>, pos: BlockPos, range: i32) -> bool {
+        if range <= 0 or connections.len() < 64usize {
+            return spawner_has_player(connections, self.dimension, pos, range)
+        }
+        if self.scans < 2u8 {
+            self.scans += 1u8
+            return spawner_has_player(connections, self.dimension, pos, range)
+        }
+        let radius2 = f64(range) * f64(range)
+        let x = f64(pos.x) + 0.5
+        let y = f64(pos.y) + 0.5
+        let z = f64(pos.z) + 0.5
+        if self.scans == 2u8 {
+            self.scans = 3u8
+            self.slots.reserve(connections.len())
+            for i in 0usize..connections.len() {
+                let held = connections[i] else continue
+                let c = held.value else continue
+                if c.player.dim == self.dimension {
+                    let dx = c.player.x - x
+                    let dx2 = dx * dx
+                    if dx2 < radius2 and spawner_nearby(c, y, z, dx2, radius2) {
+                        // A match ends the borrow, so a partial list is never used.
+                        self.slots.clear()
+                        self.scans = 0u8
+                        return true
+                    }
+                    self.slots.push((c.player.x, c.player.y, c.player.z, i))
+                }
+            }
+            return false
+        }
+        for (px, py, pz, i) in self.slots {
+            let dx = px - x
+            let dx2 = dx * dx
+            if not (dx2 < radius2) { continue }
+            let dy = py - y
+            let dz = pz - z
+            if not (dx2 + dy * dy + dz * dz < radius2) { continue }
+            let held = connections[i] else continue
+            let c = held.value else continue
+            if c.player.dim == self.dimension and spawner_eligible(c) { return true }
+        }
+        return false
+    }
+}
+
+fn resume_with_players(level: mut Level, connections: List<Box<Connection?>?>, d: usize) -> (i32, i32, i32)? {
+    // Any yield can move, replace or remove a player before the next resume.
+    var scan = SpawnerScan { dimension: d }
+    return level.resume_block_entities_with(|_, pos, range| scan.near(connections, pos, range))
+}
+
 // Whether a hot restart can't hand `c` over: what a plugin that translates it knows of it is in
 // this process, and the new one's plugin would start in the middle of its stream, unless it said it
 // can, `TranslateFlag.resume` (D2605); and so with the IDs a plugin gave it stand-ins for (D2530).
@@ -173133,10 +173273,8 @@ fn light_range(rules: JavaHashMap<String, Tag>, key: str) -> (i32, i32) {
 
 // A spawner's saved number `key`, a short as it saves it or any number, else `default` (CAL-408).
 fn spawner_number(data: JavaHashMap<String, Tag>, key: str, default: i32) -> i32 {
-    if not data.contains(key) {
-        return default
-    }
-    return data[key].number_int() ?? default
+    let field = data.find(key) else return default
+    return field.number_int() ?? default
 }
 
 fn swimming(con: Connection) -> bool {
@@ -180424,6 +180562,108 @@ const VIEW_SKIPPED: u8 = 2
 const VIEW_TRANSLATED: u8 = 3
 const VIEW_FAILED: u8 = 4
 
+@test
+fn spawner_range_checks_live_players() {
+    var server = network_for_test(Link.live(Net.new()!))
+    let at = BlockPos { x: -9, y: 64, z: 3 }
+    server.take_connection(Conn.from_id(2), none, Outbox.new(), 0)
+    for (x, y, z, range, want) in [
+        (-8.5, 64.5, 3.5, 0, false),
+        (-3.5, 64.5, 3.5, 5, false),
+        (-5.5, 68.5, 3.5, 5, false),
+        (-5.5, 68.499, 3.5, 5, true),
+        (-8.5, 64.5, -1.5, 5, false),
+        (f64.NAN, 64.5, 3.5, 5, false),
+        (-8.5, f64.NAN, 3.5, 5, false),
+        (-8.5, 64.5, f64.INFINITY, 5, false),
+        (f64.NAN, 64.5, f64.INFINITY, -1, true),
+    ] {
+        var con = server.take_conn(2)!
+        con.phase = Phase.Play
+        con.player = Player { x: x, y: y, z: z, entity_data: player_data() }
+        con.player.entity_data.set(HEALTH, Value.Float(20.0f32))
+        server.put_conn(2, con)
+        assert(spawner_has_player(server.connections, 0, at, range) == want)
+        assert(not spawner_has_player(server.connections, 1, at, range))
+    }
+    // Use the same slot and position as its eligibility changes between checks.
+    for (health, removed, spectator, playing, want) in [
+        (20.0f32, false, false, true, true),
+        (0.0f32, false, false, true, false),
+        (f32.NAN, false, false, true, false),
+        (20.0f32, true, false, true, false),
+        (20.0f32, false, true, true, false),
+        (20.0f32, false, false, false, false),
+        (20.0f32, false, false, true, true),
+    ] {
+        var con = server.take_conn(2)!
+        con.phase = if playing { Phase.Play } else { Phase.Handshake }
+        con.player = Player { x: -8.5, y: 64.5, z: 3.5, removed: removed, mode: if spectator { GameType.Spectator } else { GameType.Creative }, entity_data: player_data() }
+        con.player.entity_data.set(HEALTH, Value.Float(health))
+        server.put_conn(2, con)
+        assert(spawner_has_player(server.connections, 0, at, 1) == want)
+        assert(spawner_has_player(server.connections, 0, at, -1) == want)
+    }
+    end_server(server)
+}
+
+@test
+fn spawner_scan_ends_at_each_yield() {
+    var server = network_for_test(Link.live(Net.new()!))
+    let at = BlockPos { x: -9, y: 64, z: 3 }
+    let far = BlockPos { x: 400, y: 64, z: 3 }
+    server.take_connection(Conn.from_id(2), none, Outbox.new(), 0)
+    var other = server.take_conn(2)!
+    other.phase = Phase.Play
+    other.player = Player { dim: 1, x: -8.5, y: 64.5, z: 3.5, entity_data: player_data() }
+    other.player.entity_data.set(HEALTH, Value.Float(20.0f32))
+    server.put_conn(2, other)
+    var small = SpawnerScan { dimension: 0 }
+    for _ in 0..5 {
+        assert(not small.near(server.connections, at, 5))
+    }
+    assert(small.slots.is_empty())
+
+    // Keep holes and another dimension in the same connection list. The last
+    // slot can change position, dimension and eligibility between resumes.
+    server.take_connection(Conn.from_id(63), none, Outbox.new(), 0)
+    for (x, y, dim, health, spectator, range, want) in [
+        (-8.5, 64.5, 0usize, 20.0f32, false, 5, true),
+        (128.5, 64.5, 0usize, 20.0f32, false, 5, false),
+        (-3.5, 64.5, 0usize, 20.0f32, false, 5, false),
+        (-5.5, 68.5, 0usize, 20.0f32, false, 5, false),
+        (-5.5, 68.499, 0usize, 20.0f32, false, 5, true),
+        (-8.5, 64.5, 1usize, 20.0f32, false, 5, false),
+        (-8.5, 64.5, 0usize, 0.0f32, false, 5, false),
+        (-8.5, 64.5, 0usize, 20.0f32, true, 5, false),
+        (f64.NAN, 64.5, 0usize, 20.0f32, false, 5, false),
+        (f64.NAN, f64.INFINITY, 0usize, 20.0f32, false, -1, true),
+    ] {
+        var con = server.take_conn(63)!
+        con.phase = Phase.Play
+        con.player = Player { dim: dim, x: x, y: y, z: 3.5, mode: if spectator { GameType.Spectator } else { GameType.Survival }, entity_data: player_data() }
+        con.player.entity_data.set(HEALTH, Value.Float(health))
+        server.put_conn(63, con)
+        var scan = SpawnerScan { dimension: 0 }
+        assert(not scan.near(server.connections, far, 5))
+        assert(not scan.near(server.connections, at, 0))
+        assert(not scan.near(server.connections, far, 5))
+        assert(scan.slots.is_empty())
+        assert(not scan.near(server.connections, far, 5))
+        assert(scan.slots.len() == (if dim == 0 { 1usize } else { 0usize }))
+        assert(scan.near(server.connections, at, range) == want)
+        assert(spawner_has_player(server.connections, 0, at, range) == want)
+
+        // A nearer player can end the pass while building the list.
+        var third = SpawnerScan { dimension: 0 }
+        assert(not third.near(server.connections, far, 5))
+        assert(not third.near(server.connections, far, 5))
+        assert(third.near(server.connections, at, range) == want)
+        if want { assert(third.slots.is_empty()) }
+    }
+    end_server(server)
+}
+
 fn network_for_test(link: own Link) -> Network {
     let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: 256, log_ips: true, prevent_proxy_connections: false, velocity_secret: none }
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("test"), 1, none), motd: "test" }
@@ -182965,6 +183205,44 @@ fn check_op_feedback(server: mut Network, slot: usize, expected: bool) {
         let chat = ClientboundSystemChat.read(mut reader)!
         assert(chat.content.to_json().contains(messages[i]))
     }
+}
+
+@test
+fn weather_rules_reach_the_running_tick() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    server.levels[0].place.max_snow = 1
+    server.levels[0].place.fire_radius = -1
+    server.rule_changed(String("max_snow_accumulation_height"), 3, none)
+    server.rule_changed(String("fire_spread_radius_around_player"), 0, none)
+    for d in 0..server.levels.len() {
+        assert(server.levels[d].place.max_snow == 3)
+        assert(server.levels[d].place.fire_radius == 0)
+    }
+    assert(not server.levels[0].fire_spreads_at(8, 64, 8))
+}
+
+@test
+fn fire_tracks_moved_and_dying_players() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    server.rule_changed(String("fire_spread_radius_around_player"), 4, none)
+    server.refresh_fire_players(0)
+    assert(server.levels[0].fire_spreads_at(8, 64, 8))
+    var dying = server.take_conn(slot)!
+    dying.player.x = 14.0
+    dying.player.entity_data.set(HEALTH, Value.Float(0.0f32))
+    server.put_conn(slot, dying)
+    server.refresh_fire_players(0)
+    assert(not server.levels[0].fire_spreads_at(8, 64, 8))
+    assert(server.levels[0].fire_spreads_at(14, 64, 8))
+    var observer = server.take_conn(slot)!
+    observer.player.mode = GameType.Spectator
+    server.put_conn(slot, observer)
+    server.refresh_fire_players(0)
+    assert(not server.levels[0].fire_spreads_at(14, 64, 8))
 }
 
 @test
