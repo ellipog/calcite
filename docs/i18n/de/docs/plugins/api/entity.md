@@ -371,3 +371,40 @@ int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 | `uuid` | [`layout:Uuid`](types.md#uuid) | Die UUID. |
 
 Ergebnis: [`handle:entity`](README.md#handles). Die Entität.
+
+## entity_filter
+
+Erstellt beim Laden des Plugins einen Filter für Entitäten oder findet später den dabei aus demselben `spec` erstellten Filter. Eine Entität entspricht dem Filter, wenn sie alle angegebenen Schlüssel erfüllt. `types` ist eine Liste von Entitätstyp-IDs, von denen eine zutreffen muss. `type_tag` ist ein Entitätstyp-Tag ohne `#`. `category` ist eine Mob-Kategorie wie `monster`, `creature` oder `misc`. Ohne Schlüssel entspricht jede Entität dem Filter. IDs ohne Namensraum gehören zu Vanilla. Ein Typ oder Tag, den der Server nicht kennt, trifft auf nichts zu und wird einmal protokolliert. Nach `/reload` werden die Tags neu eingelesen. Bei einem unbekannten Schlüssel oder einer unbekannten Kategorie lautet das Ergebnis `bad_argument`, bei mehr als 64 Filtern in einem Plugin `budget_exceeded` und nach dem Laden `not_found` für einen Filter, den das Plugin nie erstellt hat. Der Filter eines anderen Plugins ergibt `stale_handle`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 438 | 1.43 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `spec` | `bytes` | Ein NBT-Compound mit den Suchkriterien `types`, `type_tag` und `category`, alle optional. |
+
+Ergebnis: [`handle:filter`](README.md#handles). Der Filter. Dasselbe `spec` ergibt immer denselben.
+
+## entity_matches
+
+Ob eine Entität, auch ein Spieler, einem Filter entspricht.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 440 | 1.43 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität in dieser Region. |
+| `filter` | [`handle:filter`](README.md#handles) | Ein Filter dieses Plugins. |
+
+Ergebnis: `bool`. Ob die Entität dem Filter entspricht.
