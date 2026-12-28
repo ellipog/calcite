@@ -1,10 +1,11 @@
 module tools.jar2calcite.reflect
 
+import std.zstd.{xxh64}
 import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_ENUM, ACC_INTERFACE, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC, Annotation, ClassFile, Element, names_in, signature}
 import tools.jar2calcite.flow.{Asks, Flow, GSON, Names, Site, Value, follow, has_variable, is_token}
 import tools.jar2calcite.library.{Lib}
 import tools.jar2calcite.loaders.{World, shown_class, shown_text}
-import tools.jar2calcite.program.{Program, Reflected, begin, is_library}
+import tools.jar2calcite.program.{Program, Reflected, Told, begin, is_library}
 import tools.jar2calcite.saved.{keep_saved}
 import tools.jar2calcite.versions.{sort_out}
 import tools.jar2calcite.waiting.{is_name_byte}
@@ -191,6 +192,9 @@ fn with_reflection(start: own Program, server: Names) -> Program ! String {
     let library = Shared(library_members(p.lib))
     let of_class = Shared(by_class(library.value))
     let hooked = Shared(hooked_members(p.lib))
+    // The late rounds find little that's new, so what a place led to is kept from one to the next.
+    var done: Map<(u64, u64), List<Told>> = Map()
+    var seen: Map<(u64, u64), List<bool>> = Map()
     for round in 0..MOST_ROUNDS {
         let before = size_of(p.reflected, p)
         p.reflected.notes.clear()
@@ -204,8 +208,10 @@ fn with_reflection(start: own Program, server: Names) -> Program ! String {
         if is_open and names.look_in_vanilla() {
             f = follow(mut p, names)
         }
-        var k = Keeper { flow: f, library: library.copy(), of_class: of_class.copy(), hooked: hooked.copy(), whole: names.whole.copy() }
+        var k = Keeper { flow: f, library: library.copy(), of_class: of_class.copy(), hooked: hooked.copy(), whole: names.whole.copy(), done: done.copy(), seen: seen.copy() }
         k.decide(mut p)
+        done = k.done.copy()
+        seen = k.seen.copy()
         k.note_calls(mut p)
         try p.follow_all()
         if size_of(p.reflected, p) == before {
@@ -457,6 +463,16 @@ struct Keeper {
     /// classes, names or calls can change them.
     whos: Map<List<i32>, Who> = Map()
     found_with: List<usize> = []
+    /// The same for the objects in a field for any, and what the classes were then.
+    whos_in_fields: Map<List<i32>, Who> = Map()
+    fields_with: List<usize> = []
+    /// What the places said that have been looked at, in the rounds before too, by `mark_of`.
+    done: Map<(u64, u64), List<Told>> = Map()
+    /// The classes that `fresh_of` has given, by what for.
+    seen: Map<(u64, u64), List<bool>> = Map()
+    /// `mark_of_texts`' answer, which stays the same for a round, and a number for each class that says little of the others'.
+    texts_mark: u64? = none
+    class_marks: List<(u64, u64)> = []
     /// Whether a library's class is one that's meant, for as long.
     meant: Map<i32, bool> = Map()
     /// Whether a class has a method something looks for by its annotation, by its file. That never changes, but for
@@ -567,6 +583,7 @@ fn keep_bits(p: mut Program, class: i32, bits: i32) {
 fn note(p: mut Program, text: String) {
     let had = p.reflected.notes.get(text) ?? true
     p.reflected.notes.insert(text.copy(), had and p.reflected.in_library)
+    p.reflected.told.push(Told { what: text.copy(), where_at: none })
 }
 
 impl Keeper {
@@ -694,6 +711,26 @@ impl Keeper {
         return out
     }
 
+    // The classes of the objects that a field for any object is given. Many fields are given the same, such as whatever
+    // comes out of the library.
+    fn who_in_field(mut self, p: Program, owner: String, name: String) -> Who {
+        self.look_anew(p)
+        var now = self.found_with.copy()
+        now.push(p.grown)
+        if now != self.fields_with {
+            self.fields_with = now
+            self.whos_in_fields.clear()
+        }
+        let ids = self.flow.ids_in_field(owner, name) else return Who {}
+        if let had = self.whos_in_fields.find(ids) {
+            return had.copy()
+        }
+        let values = self.flow.in_field(owner, name)
+        let out = self.who_of(p, values)
+        self.whos_in_fields.insert(ids, out.copy())
+        return out
+    }
+
     // Whether a class can be meant where any can get: a plugin's own, or one of a library's that the code
     // names as a class, that a name the plugin wrote down is of, that the library in Calx makes for the plugin, or
     // that has something annotated for whoever goes over it.
@@ -728,7 +765,8 @@ impl Keeper {
 
     fn who_of(mut self, p: Program, values: List<Value>) -> Who {
         self.look_anew(p)
-        var seen = Set<i32>()
+        // By the class's number, as there can be tens of thousands at one place.
+        var seen: List<bool> = [false; p.classes.len()]
         // The types whose classes are in already, as one can come from several places.
         var below = Set<i32>()
         var near = Set<i32>()
@@ -747,7 +785,7 @@ impl Keeper {
                         if self.flow.is_said(p, c) { out.sure.insert(c) }
                     } else {
                         out.said.insert(c)
-                        if not seen.contains(c) { out.given.push(c) }
+                        if not seen[usize.wrap(c)] { out.given.push(c) }
                     }
                 },
                 Over(c) => all = above(p, c),
@@ -771,10 +809,10 @@ impl Keeper {
                 _ => {},
             }
             for c in all {
-                if seen.contains(c) {
+                if seen[usize.wrap(c)] {
                     continue
                 }
-                seen.insert(c)
+                seen[usize.wrap(c)] = true
                 if plugin_file(p, c) != none {
                     out.plugins.push(c)
                 } else {
@@ -847,6 +885,158 @@ impl Keeper {
             who.plugins = who.plugins.filter(|c| is_gsons(p, plugin_file(p, c) ?? 0))
             who.left = []
         }
+        p.reflected.told.clear()
+        let mark = self.mark_of(p, s, who) else {
+            self.keep_at(mut p, s, who)
+            return
+        }
+        if let had = self.done.find(mark) {
+            for t in had {
+                if let where_at = t.where_at {
+                    let in_library = p.reflected.in_library
+                    p.miss_by_name(t.what, where_at, in_library)
+                } else {
+                    note(mut p, t.what)
+                }
+            }
+            return
+        }
+        self.keep_at(mut p, s, who)
+        self.done.insert(mark, p.reflected.told.copy())
+    }
+
+    // What tells whether a place leads to the same as one that has been looked at, which then has nothing more to keep:
+    // the place, who and which names get there, and all else that what's kept and said for it depends on. A place that
+    // asks for something newly in here has to have what that's decided by in this too. None for one that's always
+    // looked at: what those keep depends on far more, or on what the others have led to.
+    fn mark_of(mut self, p: Program, s: Site, who: Who) -> (u64, u64)? {
+        let number = match s.asks {
+            Fields => 0,
+            Field => 1,
+            Methods => 2,
+            Method => 3,
+            Constructors => 4,
+            Constructor => 5,
+            New => 6,
+            Components => 7,
+            Allocate => 8,
+            Beans => 9,
+            _ => return none,
+        }
+        var m: List<u8> = []
+        add_text(mut m, s.where_at)
+        // An annotation of a listener's counts once the plugin names it, and more can be made, run and set with more calls.
+        for is_so in [self.can_run, self.can_make, self.can_set, self.flow.has_mappers(), p.reads_jars, names_handler(p), who.is_many] {
+            m.push(if is_so { 1 } else { 0 })
+        }
+        add_numbers(mut m, [number, i32.wrap(s.file)])
+        // In whatever order they are, as all of them have been kept then.
+        self.add_classes(mut m, p, who.plugins)
+        self.add_classes(mut m, p, who.others)
+        self.add_classes(mut m, p, who.kin)
+        self.add_classes(mut m, p, who.left)
+        self.add_classes(mut m, p, who.by_name)
+        self.add_classes(mut m, p, who.within)
+        self.add_classes(mut m, p, who.given)
+        for all in [who.said.copy(), who.sure.copy()] {
+            var one: List<i32> = []
+            for c in all { one.push(c) }
+            self.add_classes(mut m, p, one)
+        }
+        // A note names the library's classes in their order where they're three at most, of which `keep_fields` leaves out
+        // up to `FEW` first.
+        for all in [who.others.copy(), who.kin.copy()] {
+            let named = all.filter(|c| has_a_name(p, c))
+            let unseen = named.filter(|c| not shows_all(p, c) and (s.asks != Asks.Fields or not p.reflected.whole.contains(c)))
+            add_counts(mut m, [named.len(), unseen.len()])
+            for one in [named, unseen] {
+                if one.len() <= 3 + FEW { add_numbers(mut m, one) } else { m.push(1) }
+            }
+        }
+        if s.name != none or s.asks == Asks.Field or s.asks == Asks.Method {
+            let wanted = self.called(s.name)
+            self.add_called(mut m, wanted)
+        }
+        if let counts = self.counts(s.takes) { add_numbers(mut m, counts) } else { m.push(1) }
+        // `keep_compared` looks for the texts of the code.
+        if s.asks == Asks.Methods and self.can_run and who.others.len() <= FEW { add_counts(mut m, [usize.wrap(self.mark_of_texts())]) }
+        if s.asks == Asks.Fields { add_counts(mut m, [p.come_up_count()]) }
+        // `keep_left` keeps what's in the program anyway.
+        if s.asks == Asks.Method and not who.left.is_empty() { add_counts(mut m, [p.functions.len()]) }
+        // Java's modules are shown once they're there.
+        if p.reads_jars { add_counts(mut m, [p.classes.len()]) }
+        if who.is_many and (s.asks == Asks.Methods or s.asks == Asks.Beans) {
+            for home in homes_of_plugins(p) { add_text(mut m, home) }
+            // The properties of a class that the code names are likely to be asked for.
+            if s.asks == Asks.Beans { add_counts(mut m, [p.named.len()]) }
+        }
+        return some((xxh64(m), xxh64(m, 1)))
+    }
+
+    // What tells the names at a place from others. One that isn't known can be any text.
+    fn add_called(mut self, out: mut List<u8>, wanted: Called) {
+        add_counts(mut out, [wanted.names.len(), wanted.ends.len(), if wanted.is_any { usize.wrap(self.mark_of_texts()) } else { 0 }])
+        for name in wanted.names { add_text(mut out, name) }
+        for (first, last) in wanted.ends {
+            add_text(mut out, first)
+            add_text(mut out, last)
+        }
+        out.push(if wanted.is_any { 1 } else { 0 })
+    }
+
+    // The same for some classes, each there once, with how often each has come to be more.
+    fn add_classes(mut self, out: mut List<u8>, p: Program, all: List<i32>) {
+        while self.class_marks.len() < p.classes.len() {
+            var one: List<u8> = []
+            add_counts(mut one, [self.class_marks.len()])
+            self.class_marks.push((xxh64(one), xxh64(one, 1)))
+        }
+        var (a, b) = (0u64, 0u64)
+        var grown: List<(i32, usize)> = []
+        for c in all {
+            let (x, y) = self.class_marks[usize.wrap(c)]
+            a ^= x
+            b ^= y
+            if let n = p.grown_each.get(c) { grown.push((c, n)) }
+        }
+        grown.sort()
+        add_counts(mut out, [all.len(), usize.wrap(a), usize.wrap(b), grown.len()])
+        for (c, n) in grown { add_counts(mut out, [usize.wrap(c), n]) }
+    }
+
+    // Those of the classes that weren't given before for what `what` tells, in this round or an earlier one. For what's
+    // done with each class by itself and is the same every time.
+    fn fresh_of(mut self, what: List<u8>, classes: List<i32>) -> List<i32> {
+        let mark = (xxh64(what), xxh64(what, 1))
+        if not self.seen.contains(mark) { self.seen.insert(mark, []) }
+        var out: List<i32> = []
+        for c in classes {
+            let at = usize.wrap(c)
+            while self.seen[mark].len() <= at { self.seen[mark].push(false) }
+            if not self.seen[mark][at] {
+                self.seen[mark][at] = true
+                out.push(c)
+            }
+        }
+        return out
+    }
+
+    // Tells the texts of the code from those of another round, in whatever order they are.
+    fn mark_of_texts(mut self) -> u64 {
+        if let had = self.texts_mark {
+            return had
+        }
+        var out: u64 = 0
+        for text in self.flow.texts {
+            out ^= xxh64(text.to_bytes())
+        }
+        self.texts_mark = some(out)
+        return out
+    }
+
+    // Keeps what a place asks for of the classes that get there.
+    fn keep_at(mut self, p: mut Program, s: Site, given: Who) {
+        var who = given.copy()
         if s.asks == Asks.Field or s.asks == Asks.Method {
             let wanted = self.called(s.name)
             let sought = if s.asks == Asks.Field { "f" } else { "m" }
@@ -1273,8 +1463,7 @@ impl Keeper {
                 continue
             }
             if x.desc == "Ljava/lang/Object;" {
-                let values = self.flow.in_field(p.files[file].name, x.name)
-                let given = self.who_of(p, values)
+                let given = self.who_in_field(p, p.files[file].name, x.name)
                 for c in given.plugins {
                     self.bind(c, how, where_at)
                 }
@@ -1390,10 +1579,8 @@ impl Keeper {
     // All the fields of the plugin's classes and those above them, and the library's static ones that
     // are asked for by name.
     fn keep_fields(self, p: mut Program, who: Who, wanted: Called?, where_at: String) {
-        for c in who.plugins {
-            for up in above(p, c) {
-                self.keep_own_fields(mut p, up, wanted)
-            }
+        for up in with_above(p, who.plugins) {
+            self.keep_own_fields(mut p, up, wanted)
         }
         let w = wanted else {
             for c in shown_ones(p, who) {
@@ -1465,7 +1652,7 @@ impl Keeper {
     }
 
     // The members of the library's that are called `name`, on these classes or on what they are. Whether there are any.
-    fn keep_known(self, p: mut Program, classes: List<i32>, name: String, counts: List<i32>?, kind: str, bits: i32) -> bool {
+    fn keep_known(self, p: mut Program, classes: mut Over, name: String, counts: List<i32>?, kind: str, bits: i32) -> bool {
         let all = self.library.value.find(name) else return false
         var is_there = false
         for (owner, desc) in all.copy() {
@@ -1473,7 +1660,7 @@ impl Keeper {
                 continue
             }
             let id = p.class_ids.get(owner) else continue
-            if plugin_file(p, id) != none or not classes.any(|c| p.is_a(c, id)) {
+            if plugin_file(p, id) != none or not classes.has(p, id) {
                 continue
             }
             is_there = true
@@ -1490,12 +1677,12 @@ impl Keeper {
     }
 
     // The same of the methods that the library only calls.
-    fn keep_hooked(self, p: mut Program, classes: List<i32>, name: String, counts: List<i32>?, bits: i32) -> bool {
+    fn keep_hooked(self, p: mut Program, classes: mut Over, name: String, counts: List<i32>?, bits: i32) -> bool {
         let all = self.hooked.value.find(name) else return false
         var is_there = false
         for (owner, desc) in all.copy() {
             let id = p.class_ids.get(owner) else continue
-            if not classes.any(|c| p.is_a(c, id)) {
+            if not classes.has(p, id) {
                 continue
             }
             is_there = true
@@ -1512,7 +1699,7 @@ impl Keeper {
     // missing, as the loop only comes to its end. Where it's compared with more names than `MANY`, as by a library that
     // takes any text, only those stay that the fewest have, as `keep_left` does it: its `get` would bring along every
     // class that has one.
-    fn keep_picked(self, p: mut Program, who: Who, names: usize?, kind: str, bits: i32, where_at: String) {
+    fn keep_picked(mut self, p: mut Program, who: Who, names: usize?, kind: str, bits: i32, where_at: String) {
         if names == none {
             return
         }
@@ -1520,18 +1707,25 @@ impl Keeper {
         // is read where it is.
         let owned = if kind != ":" and who.is_many { with_above(p, who.plugins) } else { [] }
         var found: List<(usize, String)> = []
-        for name in self.called(names).names {
-            var count: usize = 0
+        var over = Over { of: who.others.copy() }
+        let wanted = self.called(names)
+        // How many of the plugin's own have each.
+        var theirs: Map<String, usize> = Map()
+        for up in owned {
+            let k = plugin_file(p, up) else continue
+            var here: List<String> = []
+            for m in p.files[k].methods {
+                if wanted.known.contains(m.name) and not here.contains(m.name) { here.push(m.name.copy()) }
+            }
+            for name in here { theirs.insert(name.copy(), (theirs.get(name) ?? 0) + 1) }
+        }
+        for name in wanted.names {
+            var count = theirs.get(name) ?? 0
             for from in [self.library.copy(), self.hooked.copy()] {
                 let all = from.value.find(name) else continue
                 for (owner, desc) in all {
                     let id = p.class_ids.get(owner) else continue
-                    if desc.starts_with(kind) and plugin_file(p, id) == none and who.others.any(|c| p.is_a(c, id)) { count += 1 }
-                }
-            }
-            for up in owned {
-                if let k = plugin_file(p, up) {
-                    if p.files[k].methods.any(|m| m.name == name) { count += 1 }
+                    if desc.starts_with(kind) and plugin_file(p, id) == none and over.has(p, id) { count += 1 }
                 }
             }
             if count > 0 { found.push((count, name.copy())) }
@@ -1546,11 +1740,11 @@ impl Keeper {
                 short.push("{name}, which {count} have")
                 continue
             }
-            _ = self.keep_known(mut p, who.others, name, none, kind, bits)
-            if kind != ":" { _ = self.keep_hooked(mut p, who.others, name, none, bits) }
+            _ = self.keep_known(mut p, mut over, name, none, kind, bits)
+            if kind != ":" { _ = self.keep_hooked(mut p, mut over, name, none, bits) }
             var told = Called { names: [name.copy()] }
             told.known.insert(name.copy())
-            for up in owned {
+            for up in self.fresh_called(p, owned, told, none) {
                 self.keep_called(mut p, up, told, none)
             }
         }
@@ -1584,12 +1778,13 @@ impl Keeper {
         }
         fitting.sort()
         names.extend(fitting)
+        var over = Over { of: who.others.copy() }
         for (n, name) in names.enumerate() {
-            var is_there = self.keep_known(mut p, who.others, name, counts, kind, bits)
+            var is_there = self.keep_known(mut p, mut over, name, counts, kind, bits)
             if n >= wanted.names.len() {
                 continue
             }
-            if kind != ":" and self.keep_hooked(mut p, who.others, name, counts, bits) {
+            if kind != ":" and self.keep_hooked(mut p, mut over, name, counts, bits) {
                 is_there = true
             }
             if kind == ":" and not is_there and who.kin.is_empty() and who.others.len() <= 3 {
@@ -1650,7 +1845,7 @@ impl Keeper {
 
     // Methods.
 
-    fn keep_walked(self, p: mut Program, who: Who, where_at: String) {
+    fn keep_walked(mut self, p: mut Program, who: Who, where_at: String) {
         self.keep_sources(mut p, who.others)
         for c in shown_ones(p, who) {
             self.keep_all_of(mut p, c, "(")
@@ -1659,12 +1854,13 @@ impl Keeper {
         note_walk(mut p, who.others, "methods", where_at)
         // What writes any object to a file goes by its getters, as Jackson does.
         let homes = if who.is_many { homes_of_plugins(p) } else { [] }
-        for c in who.plugins {
-            for up in above(p, c) {
-                let name = name_of(p, up)
-                let which = if not who.is_many { ALL } else if homes.any(|h| is_under(h, name)) { ACCESSORS } else { MARKED }
-                self.keep_own_methods(mut p, up, which)
-            }
+        var what: List<u8> = [3]
+        for home in homes { add_text(mut what, home) }
+        for is_so in [who.is_many, self.can_run, names_handler(p)] { what.push(if is_so { 1 } else { 0 }) }
+        for up in self.fresh_of(what, with_above(p, who.plugins)) {
+            let name = name_of(p, up)
+            let which = if not who.is_many { ALL } else if homes.any(|h| is_under(h, name)) { ACCESSORS } else { MARKED }
+            self.keep_own_methods(mut p, up, which)
         }
         if who.is_many and self.can_run {
             note(mut p, "{dotted(where_at)} goes over the methods of any of {who.plugins.len()} classes. Those with an annotation can be called, with the getters and setters of the plugin's own, and the others only seen")
@@ -1784,17 +1980,18 @@ impl Keeper {
         }
     }
 
-    fn keep_named(self, p: mut Program, who: Who, wanted: Called, counts: List<i32>?, where_at: String) {
-        for up in with_above(p, who.plugins) {
+    fn keep_named(mut self, p: mut Program, who: Who, wanted: Called, counts: List<i32>?, where_at: String) {
+        for up in self.fresh_called(p, with_above(p, who.plugins), wanted, counts) {
             self.keep_called(mut p, up, wanted, counts)
         }
         self.keep_library(mut p, who, wanted, counts, "(", METHODS, where_at)
         // An object of the plugin's can have what the library's classes above it do.
+        var over = Over { of: who.plugins.copy() }
         for name in wanted.names {
             let all = self.library.value.find(name) else continue
             for (owner, desc) in all.copy() {
                 let id = p.class_ids.get(owner) else continue
-                if not desc.starts_with("(") or plugin_file(p, id) != none or not who.plugins.any(|c| p.is_a(c, id)) or not takes_one_of(desc, counts) {
+                if not desc.starts_with("(") or plugin_file(p, id) != none or not over.has(p, id) or not takes_one_of(desc, counts) {
                     continue
                 }
                 keep_bits(mut p, id, METHODS)
@@ -1882,6 +2079,14 @@ impl Keeper {
         } else if bits == CONSTRUCTORS and self.can_make {
             note(mut p, "{dotted(s.where_at)} can be given any class there is. It sees the constructors of {left.len()} of the libraries' that nothing in the code names, and making one with them fails with a NoSuchMethodError that names it")
         }
+    }
+
+    // Those of the classes that `keep_called` hasn't looked at for these names yet.
+    fn fresh_called(mut self, p: Program, classes: List<i32>, wanted: Called, counts: List<i32>?) -> List<i32> {
+        var what: List<u8> = [2, if self.can_run { 1 } else { 0 }, if p.reflected.calls_own { 1 } else { 0 }]
+        self.add_called(mut what, wanted)
+        if let some_of = counts { add_numbers(mut what, some_of) } else { what.push(1) }
+        return self.fresh_of(what, classes)
     }
 
     // The methods of one of the plugin's classes that are called what's wanted.
@@ -2166,6 +2371,61 @@ impl Keeper {
         }
         self.can_make = could
     }
+}
+
+/// What's above some classes, to ask that of many.
+struct Over {
+    of: List<i32>
+    /// Whether each class is, as of when `Program.grown` was this. A class that's new since is above none of them.
+    is_over: List<bool> = []
+    grown: usize? = none
+}
+
+impl Over {
+    // Whether one of the classes is a `class`.
+    fn has(mut self, p: Program, class: i32) -> bool {
+        if self.grown != some(p.grown) {
+            self.grown = some(p.grown)
+            self.is_over = [false; p.classes.len()]
+            for c in self.of {
+                for up in p.classes[usize.wrap(c)].above { self.is_over[usize.wrap(up)] = true }
+            }
+        }
+        let at = usize.wrap(class)
+        return at < self.is_over.len() and self.is_over[at]
+    }
+}
+
+// Whether the plugin's code names `EventHandler`, which then counts as an annotation of its own.
+fn names_handler(p: Program) -> bool {
+    return if let id = p.class_ids.get(EVENT_HANDLER) { p.named.contains(id) } else { false }
+}
+
+// Whether `names_of` gives a class's name.
+fn has_a_name(p: Program, class: i32) -> bool {
+    let i = usize.wrap(class)
+    return not p.classes[i].name.starts_with("[") and p.classes[i].name != "java/lang/Object"
+}
+
+// Numbers, how many there are of them first, and a text with what ends it, so that no two lists of these are the same bytes.
+fn add_numbers(out: mut List<u8>, all: List<i32>) {
+    add_counts(mut out, [all.len()])
+    for n in all {
+        let v = u32.wrap(n)
+        for at in [0u32, 8, 16, 24] { out.push(u8.wrap(v >> at)) }
+    }
+}
+
+fn add_counts(out: mut List<u8>, all: List<usize>) {
+    for n in all {
+        let v = u64(n)
+        for at in [0u32, 8, 16, 24, 32, 40, 48, 56] { out.push(u8.wrap(v >> at)) }
+    }
+}
+
+fn add_text(out: mut List<u8>, text: String) {
+    add_counts(mut out, [text.len()])
+    out.extend(text.to_bytes())
 }
 
 // The classes that the library in Calx makes objects of with a static method of a jar's.
