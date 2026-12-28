@@ -102,3 +102,40 @@ int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);
 | `object` | [`handle:virtual_object`](README.md#handles) | Objektet. |
 
 Returnerar 0 vid framgång.
+
+## pause_dialog_set
+
+Anger dialogen som den här pluginen visar från pausskärmen för spelare som ansluter från och med nu, eller tar bort den. Klienten öppnar den själv, från en knapp med dialogens `external_title` eller med snabbåtgärdstangenten. Finns det andra dialoger där, från datapaket eller andra pluginer, leder en knapp till alla. Ange den i `server_started`, innan någon kan ansluta, och igen efter en direkt omladdning, som tar bort den. Returnerar `bad_argument` för en dialog som vanilla inte kan läsa, och `wrong_phase` medan servern startar, innan världen har sina register.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 446 | 1.52 | global, server, live | `virtual` | `virtual` | versionstålig |
+
+```c
+int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `dialog` | `bytes` | Dialogen, som en namnlös NBT-compound med fälten som en dialog i ett datapaket har, eller tom för ingen. |
+
+Returnerar 0 vid framgång.
+
+## dialog_show
+
+Visar en spelare en dialog så som vanilla har dem, i stället för en som redan är öppen. Pluginen får inte veta vad spelaren klickar på: knapparna gör det som står i dialogen, som att köra ett kommando som spelaren. Använd en `dialog` från `virtual_create` för att få svar. Returnerar `bad_argument` för en dialog som vanilla inte kan läsa.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 447 | 1.52 | region, server, live | `virtual` | `virtual` | versionstålig |
+
+```c
+int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `dialog` | `bytes` | Dialogen, som en namnlös NBT-compound med fälten som en dialog i ett datapaket har. |
+
+Returnerar 0 vid framgång.

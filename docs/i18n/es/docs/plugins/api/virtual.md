@@ -102,3 +102,40 @@ int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);
 | `object` | [`handle:virtual_object`](README.md#handles) | El objeto. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## pause_dialog_set
+
+Fija el diálogo que este plugin muestra desde la pantalla de pausa a los jugadores que entren a partir de ahora, o lo quita. El cliente lo abre por sí solo, con un botón que lleva el `external_title` del diálogo o con su tecla de acciones rápidas. Si hay allí otros diálogos, de paquetes de datos o de otros plugins, un solo botón lleva a todos. Fíjalo en `server_started`, antes de que nadie pueda entrar, y otra vez tras una recarga en vivo, que lo quita. Devuelve `bad_argument` para un diálogo que vanilla no puede leer, y `wrong_phase` mientras el servidor arranca, antes de que el mundo tenga sus registros.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 446 | 1.52 | global, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `dialog` | `bytes` | El diálogo, como un compuesto NBT sin nombre con los campos que tiene un diálogo de un paquete de datos, o vacío para ninguno. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## dialog_show
+
+Muestra a un jugador un diálogo tal como los tiene vanilla, en lugar del que tenga abierto. El plugin no se entera de lo que pulsa: los botones hacen lo que dice el diálogo, como ejecutar un comando en nombre del jugador. Para recibir respuestas, usa un `dialog` de `virtual_create`. Devuelve `bad_argument` para un diálogo que vanilla no puede leer.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 447 | 1.52 | region, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `dialog` | `bytes` | El diálogo, como un compuesto NBT sin nombre con los campos que tiene un diálogo de un paquete de datos. |
+
+Devuelve 0 si la operación se completa correctamente.

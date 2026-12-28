@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### ポーズ画面のダイアログ {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` は、プラグインのダイアログを開くボタンをプレイヤーの Esc の画面に付けます。`dialog_show(player, dialog)` は、ダイアログをその場でプレイヤーに表示します。どちらもデータパックと同じ形のダイアログを NBT で受け取り、`virtual` が必要です。プレイヤーとしてコマンドを実行するなど、ボタンの動作はクライアントが自分で行うため、`@on_dialog` ハンドラーは呼ばれません。
+
+- `pause_dialog_set` は、それ以降に参加するプレイヤーに効きます。誰も参加できないうちに `"server_started"` で呼び出し、ライブリロードで取り消されるため `@on_reload` でも呼び出してください。空を渡しても取り消されます。
+- ボタンの文字はダイアログの `external_title` です。`title` はダイアログの上に表示されます。
+- バニラが読めないダイアログには、どちらも `bad_argument` を返します。サーバーの起動中は、`pause_dialog_set` は `wrong_phase` を返します。
+
+[Servers サンプル](../../plugins/samples/README.md#servers)は両方を使っています。
+
 ## カメラとボーダー {#camera-and-border}
 
 カメラには `world`、`pos`（double 3 個）、任意の `rotation`（ヨーとピッチ、float 2 個）を指定します。同じワールドの送信済みチャンクで、範囲内の場合に有効です。ボーダーには `center`（double 2 個）、`size`（double）、`warning_blocks`、`warning_time`（非負整数、時間は秒）を指定でき、省略時はバニラの既定値を使います。ハンドルが最大のものが優先され、非表示にすると次の表示かゲーム本来の表示に戻ります。実際のボーダーは変わりません。

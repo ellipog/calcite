@@ -14,7 +14,7 @@ import chat.component.{Component}
 import java.uri.{Uri}
 import java.uuid.{Uuid}
 import json.tree.{parse}
-import nbt.tag.{Accounter, read_any}
+import nbt.tag.{Accounter, Tag as NbtTag, read_any}
 import pack.resources.{KnownPack}
 import plugin.registries.{PluginRegistries, REGISTRY_COUNT, registry_name}
 import protocol.common.{ClientboundCustomPayload, ClientboundServerLinks, ClientboundUpdateTags, LinkKind, RegistryTags, ServerLink, TagIds}
@@ -27,7 +27,7 @@ import registry.codecs.{component_partial_of, text_raw}
 import registry.components.{component_patch}
 import registry.item_views.{has_views, shown_item_ids}
 import registry.registries.{Registries, builtin_registries}
-import registry.registry.{Registry}
+import registry.registry.{Registry, Tag}
 import registry.streams.{WirePart, filter_wire, has_filters, write_filtered}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
@@ -77,6 +77,8 @@ pub struct Configuration {
     // know it, by their place.
     started: List<KnownPack?> = List<KnownPack?>()
     custom: Shared<PluginRegistries>? = none
+    // The dialogs plugins have in the pause screen, by their names (`pause_dialog_set`, D2761).
+    pub dialogs: List<(String, NbtTag)> = List<(String, NbtTag)>()
     // Lazily cached compressed frame bodies for `synced` and `full` at a given compression
     // threshold so every joining player reuses one zlib pass per registry/tags packet.
     synced_comp: (i32, List<Shared<List<u8>>?>)? = none
@@ -126,10 +128,10 @@ impl Configuration {
             }
         }
         let offer = packet(ClientboundSelectKnownPacks { packs: known.copy() })
-        let tags = tags_packet(registries)
-        var synced = try registry_packets(registries, packs, true, custom)
+        let tags = packet(update_tags(registries))
+        var synced = try registry_packets(registries, packs, true, custom, [])
         synced.push(tags.copy())
-        var full = try registry_packets(registries, packs, false, custom)
+        var full = try registry_packets(registries, packs, false, custom, [])
         full.push(tags)
         return Configuration { opening: opening, known: known, offer: offer, synced: synced, full: full, codes: [], pack: none, started: packs.copy(), custom: custom }
     }
@@ -146,10 +148,10 @@ impl Configuration {
         if not self.full.is_empty() {
             return self.full.copy()
         }
-        return match registry_packets(registries, self.started, false, self.custom) {
+        return match registry_packets(registries, self.started, false, self.custom, self.dialogs) {
             ok(got) => {
                 var pkts = got
-                pkts.push(tags_packet(registries))
+                pkts.push(self.tags_packet(registries))
                 pkts
             },
             err(_) => List<List<u8>>(),
@@ -173,8 +175,8 @@ impl Configuration {
         if self.accepts(offered) {
             return
         }
-        var synced = try registry_packets(registries, self.offered_packs(offered), true, self.custom)
-        synced.push(tags_packet(registries))
+        var synced = try registry_packets(registries, self.offered_packs(offered), true, self.custom, self.dialogs)
+        synced.push(self.tags_packet(registries))
         self.known = offered.copy()
         self.offer = packet(ClientboundSelectKnownPacks { packs: offered.copy() })
         self.synced = synced
@@ -182,10 +184,10 @@ impl Configuration {
     }
 
     pub fn with_registry_reload(self, registries: Registries, custom: Shared<PluginRegistries>) -> Configuration ! String {
-        let tags = tags_packet(registries)
-        var synced = try registry_packets(registries, self.offered_packs(self.known), true, some(custom.copy()))
+        let tags = self.tags_packet(registries)
+        var synced = try registry_packets(registries, self.offered_packs(self.known), true, some(custom.copy()), self.dialogs)
         synced.push(tags.copy())
-        var full = try registry_packets(registries, self.started, false, some(custom.copy()))
+        var full = try registry_packets(registries, self.started, false, some(custom.copy()), self.dialogs)
         full.push(tags)
         var next = self.copy()
         next.custom = some(custom.copy())
@@ -215,7 +217,7 @@ impl Configuration {
     /// The configuration with `registries`' tags in place of those it had, as those `/reload`
     /// loaded are what a player joining after is sent (D572).
     pub fn retag(mut self, registries: Registries) {
-        let tags = tags_packet(registries)
+        let tags = self.tags_packet(registries)
         if not self.synced.is_empty() {
             let last = self.synced.len() - 1
             self.synced[last] = tags.copy()
@@ -226,6 +228,57 @@ impl Configuration {
         }
         self.synced_comp = none
         self.full_comp = none
+    }
+
+    /// Has clients show `dialogs`, each by its name, from their pause screen and with their quick actions key,
+    /// beside what the data packs have there and in place of those it had: in the registry of dialogs, after
+    /// the packs' own, and in the tags of the two.
+    pub fn set_dialogs(mut self, registries: Registries, dialogs: own List<(String, NbtTag)>) ! String {
+        self.dialogs = dialogs
+        for i in 0..registries.synced.len() {
+            if not registries.synced[i].name.is_named("dialog") or i >= self.synced.len() { continue }
+            self.synced[i] = try registry_packet(registries.synced[i], registries, self.offered_packs(self.known), true, self.custom, self.dialogs)
+        }
+        self.full = List<List<u8>>()
+        self.retag(registries)
+    }
+
+    /// It without plugins' dialogs. A hot restart's new process has none yet as it's asked what its clients
+    /// are told, and those a client has are only shown, so they're no reason to configure it again.
+    pub fn without_dialogs(self, registries: Registries) -> Configuration {
+        var out = self.copy()
+        if self.dialogs.is_empty() { return out }
+        if let err(_) = out.set_dialogs(registries, []) { return self.copy() }
+        return out
+    }
+
+    /// The tags of `registries`, and plugins' dialogs in theirs.
+    pub fn tags_of(self, registries: Registries) -> ClientboundUpdateTags {
+        var out = update_tags(registries)
+        if self.dialogs.is_empty() { return out }
+        for r in registries.synced {
+            if not r.name.is_named("dialog") { continue }
+            var kept = r.copy()
+            var next = i32.wrap(r.entries.len())
+            for (name, _) in self.dialogs {
+                var id = next
+                if let packs = r.id_named(name) { id = packs } else { next += 1 }
+                show_in(mut kept, "pause_screen_additions", id)
+                show_in(mut kept, "quick_actions", id)
+            }
+            // The client has a button for the server's links there only while nothing else is.
+            if self.opening.len() >= 3 {
+                if let links = r.id_named("minecraft:server_links") { show_in(mut kept, "pause_screen_additions", links) }
+            }
+            out.registries.retain(|t| t.registry != r.name)
+            add_tags(kept, mut out.registries)
+        }
+        return out
+    }
+
+    // `update_tags` as configuration's packet.
+    fn tags_packet(self, registries: Registries) -> List<u8> {
+        return packet(self.tags_of(registries))
     }
 
     /// Ensures compressed frame bodies for `synced` (when `known`) or `full` are cached for
@@ -651,74 +704,91 @@ fn registry_part(name: Identifier, registries: Registries) -> WirePart? {
 // client has every known pack, and it's from one, or else with its contents. The packet is
 // written here, so the contents go as the bytes they were kept in, as a `PackedRegistryEntry`'s
 // optional `TAG`.
-fn registry_packets(registries: Registries, packs: List<KnownPack?>, known: bool, custom: Shared<PluginRegistries>?) -> List<List<u8>> ! String {
-    let id = ClientboundRegistryData.id(State.Configuration)
+fn registry_packets(registries: Registries, packs: List<KnownPack?>, known: bool, custom: Shared<PluginRegistries>?, dialogs: List<(String, NbtTag)>) -> List<List<u8>> ! String {
     var out = List<List<u8>>()
-    for r in registries.synced {
-        let part = registry_part(r.name, registries)
-        var w = Writer.new()
-        w.varint(id)
-        r.name.write(mut w)
-        // Plugin IDs follow pack IDs. They never belong to a known pack.
-        var extra = Writer.new()
-        var count = r.entries.len()
-        if let plugins = custom {
-            for key in 0..REGISTRY_COUNT {
-                if plugins.value.custom_count(key) == 0 {
+    for r in registries.synced { out.push(try registry_packet(r, registries, packs, known, custom, dialogs)) }
+    return out
+}
+
+// One registry's, with `dialogs` after the packs' and plugins' where it's theirs.
+fn registry_packet(r: Registry, registries: Registries, packs: List<KnownPack?>, known: bool, custom: Shared<PluginRegistries>?, dialogs: List<(String, NbtTag)>) -> List<u8> ! String {
+    let part = registry_part(r.name, registries)
+    var w = Writer.new()
+    w.varint(ClientboundRegistryData.id(State.Configuration))
+    r.name.write(mut w)
+    // Plugin IDs follow pack IDs. They never belong to a known pack.
+    var extra = Writer.new()
+    var count = r.entries.len()
+    if let plugins = custom {
+        for key in 0..REGISTRY_COUNT {
+            if plugins.value.custom_count(key) == 0 {
+                continue
+            }
+            let (name, group) = registry_name(key)
+            if group == 1 and r.name.is_named(name) {
+                for e in plugins.value.custom(key) {
+                    if r.id_named(e.name) == some(i32.wrap(e.id)) { continue }
+                    extra.string(e.name, MAX_STRING)
+                    extra.bool(true)
+                    if let typed = part {
+                        write_filtered(e.definition, typed, registries, mut extra)
+                    } else {
+                        extra.nbt(e.definition)
+                    }
+                    if let problem = extra.problem() {
+                        fail problem
+                    }
+                    count += 1
+                }
+            }
+        }
+    }
+    if r.name.is_named("dialog") {
+        for (name, dialog) in dialogs {
+            // A data pack that has one of that name has it shown instead.
+            if r.id_named(name) != none { continue }
+            extra.string(name, MAX_STRING)
+            extra.bool(true)
+            if let typed = part {
+                write_filtered(dialog, typed, registries, mut extra)
+            } else {
+                extra.nbt(dialog)
+            }
+            count += 1
+        }
+        if let problem = extra.problem() { fail problem }
+    }
+    w.count(count)
+    for k in 0..r.entries.len() {
+        r.entries[k].write(mut w)
+        let from_known = match r.packs[k] {
+            some(p) => packs[p] != none,
+            none => false,
+        }
+        if known and from_known {
+            w.bool(false)
+        } else {
+            w.bool(true)
+            if let typed = part {
+                var at: usize = 0
+                var acc = Accounter.unlimited()
+                var entry = match read_any(r.contents[k], mut at, mut acc) {
+                    ok(t) => t,
+                    err(e) => fail e.message,
+                }
+                if filter_wire(mut entry, typed, registries) {
+                    w.nbt(entry)
                     continue
                 }
-                let (name, group) = registry_name(key)
-                if group == 1 and r.name.is_named(name) {
-                    for e in plugins.value.custom(key) {
-                        if r.id_named(e.name) == some(i32.wrap(e.id)) { continue }
-                        extra.string(e.name, MAX_STRING)
-                        extra.bool(true)
-                        if let typed = part {
-                            write_filtered(e.definition, typed, registries, mut extra)
-                        } else {
-                            extra.nbt(e.definition)
-                        }
-                        if let problem = extra.problem() {
-                            fail problem
-                        }
-                        count += 1
-                    }
-                }
             }
+            w.raw(r.contents[k])
         }
-        w.count(count)
-        for k in 0..r.entries.len() {
-            r.entries[k].write(mut w)
-            let from_known = match r.packs[k] {
-                some(p) => packs[p] != none,
-                none => false,
-            }
-            if known and from_known {
-                w.bool(false)
-            } else {
-                w.bool(true)
-                if let typed = part {
-                    var at: usize = 0
-                    var acc = Accounter.unlimited()
-                    var entry = match read_any(r.contents[k], mut at, mut acc) {
-                        ok(t) => t,
-                        err(e) => fail e.message,
-                    }
-                    if filter_wire(mut entry, typed, registries) {
-                        w.nbt(entry)
-                        continue
-                    }
-                }
-                w.raw(r.contents[k])
-            }
-        }
-        if let problem = w.problem() {
-            fail problem
-        }
-        w.raw(extra.into_bytes())
-        out.push(w.into_bytes())
     }
-    return out
+    if let problem = w.problem() {
+        fail problem
+    }
+    w.raw(extra.into_bytes())
+    return w.into_bytes()
 }
 
 /// `update_tags`, with every registry's tags, as configuration sends it and `/reload` sends it
@@ -754,9 +824,15 @@ pub fn update_tags(registries: Registries) -> ClientboundUpdateTags {
     return ClientboundUpdateTags { registries: tags }
 }
 
-// `update_tags` as configuration's packet.
-fn tags_packet(registries: Registries) -> List<u8> {
-    return packet(update_tags(registries))
+// Puts the entry `id` in `r`'s tag `name`, unless it's there.
+fn show_in(r: mut Registry, name: str, id: i32) {
+    for t in mut r.tags {
+        if t.name.is_named(name) {
+            if not t.values.contains(id) { t.values.push(id) }
+            return
+        }
+    }
+    r.tags.push(Tag { name: Identifier { namespace: "minecraft", path: String(name) }, values: [id] })
 }
 
 // A registry's tags, unless it has none, as vanilla's `serializeTagsToNetwork` collects them: in

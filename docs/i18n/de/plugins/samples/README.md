@@ -50,9 +50,9 @@ Kompiliere [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx)
 
 ## Servers {#servers}
 
-Servers bringt Spieler von einem Server eines [Netzwerks](../../docs/guide/network.md) zum anderen. `/server` öffnet ein Menü mit allen Servern, `/server <id>` führt direkt dorthin, und das Esc-Menü bekommt eine Schaltfläche, die das Menü öffnet. Die Befehle erfordern `servers.use`.
+Servers bringt Spieler von einem Server eines [Netzwerks](../../docs/guide/network.md) zum anderen. Das Esc-Menü bekommt eine Schaltfläche, die die anderen Server auflistet, `/server` zeigt dieselbe Liste, und `/server <id>` führt direkt zu einem Server. Die Befehle erfordern `servers.use`.
 
-Kompiliere [`servers.calx`](../../../../../plugins/samples/servers/servers.calx) in `servers/` mit `calx build --plugin servers.calx` oder `calx build --target wasm32 servers.calx`. Lege auf jedem Server des Netzwerks die Binärdatei und [`servers.toml`](../../../../../plugins/samples/servers/servers.toml) in `plugins/` ab und kopiere `data/` für die Schaltfläche nach `plugins/servers/data/`. In `plugins/servers/config.toml` gibt `icons` jedem Server einen Gegenstand, etwa `["survival=iron_sword"]`, und `hidden` lässt Server im Menü weg. Mit `require-trusted-plugins=true` braucht es die Freigaben `persistence`, `player_admin`, `virtual` und `world_write`.
+Kompiliere [`servers.calx`](../../../../../plugins/samples/servers/servers.calx) in `servers/` mit `calx build --plugin servers.calx` oder `calx build --target wasm32 servers.calx`. Lege die Binärdatei und [`servers.toml`](../../../../../plugins/samples/servers/servers.toml) in `plugins/` des Netzwerks neben `network.toml` ab: Von dort bekommen sie alle Server. In `plugins/servers/config.toml` legen `button`, `title` und `icon` die Texte und das Symbol daneben fest, `icons` gibt Servern ein Symbol, etwa `["survival=iron_sword"]`, und `hidden` lässt Server in der Liste weg. Mit `require-trusted-plugins=true` braucht es die Freigaben `player_admin` und `virtual`.
 
 ## Beispiel für modifizierte Clients {#modded-client-showcase}
 

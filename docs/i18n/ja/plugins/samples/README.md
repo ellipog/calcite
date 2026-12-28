@@ -50,9 +50,9 @@ Web link は、このマシンのプログラムのページをプレイヤー�
 
 ## Servers {#servers}
 
-Servers は、[ネットワーク](../../docs/guide/network.md)内のサーバーの間でプレイヤーを移動させます。`/server` で全サーバーのメニューが開き、`/server <id>` で直接移動できます。Esc の画面には、メニューを開くボタンが付きます。コマンドには `servers.use` を使います。
+Servers は、[ネットワーク](../../docs/guide/network.md)内のサーバーの間でプレイヤーを移動させます。Esc の画面に、ほかのサーバーの一覧を開くボタンが付きます。`/server` でも同じ一覧が表示され、`/server <id>` で直接移動できます。コマンドには `servers.use` を使います。
 
-`servers/` で [`servers.calx`](../../../../../plugins/samples/servers/servers.calx) を `calx build --plugin servers.calx` または `calx build --target wasm32 servers.calx` でビルドします。ネットワークの各サーバーで、バイナリと [`servers.toml`](../../../../../plugins/samples/servers/servers.toml) を `plugins/` に置き、ボタンのために `data/` を `plugins/servers/data/` にコピーします。`plugins/servers/config.toml` では、`icons` で各サーバーのアイテム（例: `["survival=iron_sword"]`）を、`hidden` でメニューに出さないサーバーを指定します。`require-trusted-plugins=true` の場合は `persistence`、`player_admin`、`virtual`、`world_write` の許可が必要です。
+`servers/` で [`servers.calx`](../../../../../plugins/samples/servers/servers.calx) を `calx build --plugin servers.calx` または `calx build --target wasm32 servers.calx` でビルドします。バイナリと [`servers.toml`](../../../../../plugins/samples/servers/servers.toml) を、`network.toml` と同じ場所にあるネットワークの `plugins/` に置くと、すべてのサーバーに行き渡ります。`plugins/servers/config.toml` では、`button`、`title`、`icon` で文字とその横のアイコンを、`icons` で各サーバーのアイコン（例: `["survival=iron_sword"]`）を、`hidden` で一覧に出さないサーバーを指定します。`require-trusted-plugins=true` の場合は `player_admin` と `virtual` の許可が必要です。
 
 ## MOD クライアントの実例 {#modded-client-showcase}
 

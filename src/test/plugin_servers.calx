@@ -1,30 +1,26 @@
 /// Builds the servers sample and runs it on a lobby behind a gate, with a second server beside it, over real
 /// TCP on 127.0.0.1:
-/// - Its data pack puts a Servers button on the client's pause screen. `/server` opens a menu with each
-///   server but those its config hides, and a click there or `/server survival` moves the player, on the
-///   connection they have. The command completes the servers they could go to.
+/// - The client's pause screen has the sample's list as it joins, with a button for each other server but
+///   those its config hides, their icons and the config's texts. `/server` shows the same list, and
+///   `/server survival` moves the player, on the connection they have. The command completes the servers
+///   they could go to.
+/// - A dialog vanilla can't read is refused, and another plugin's is there beside the sample's. Neither
+///   changes what a hot restart says clients were told.
 /// - A second plugin hears `player_change_server` for each: it takes one player elsewhere, keeps another
 ///   here, and can't send them on itself. A server it makes up is left out.
 /// - A server that isn't in the network, the one they're on, and one that can't take them are told apart.
 module test.plugin_servers
 
-import chat.language.{Language}
-import pack.repository.{Setup, discover}
-import pack.resources.{KnownPack}
-import pack.vanilla.{vanilla_jar}
 import plugin.bundle.{native_ext}
-import plugin.datapacks.{find_packs}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.codec.{Codec}
-import protocol.play.{ClientboundCommandSuggestions, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundOpenScreen, ServerboundCommandSuggestion, ServerboundContainerClick}
+import protocol.common.{ClientboundShowDialog}
+import protocol.play.{ClientboundCommandSuggestions, ServerboundCommandSuggestion}
 import protocol.state.{State}
 import protocol.wire.{Reader}
-import registry.load.{load_registries}
-import server.configuration.{Configuration}
 import server.link.{Link}
-import server.log.{Entry}
 import server.network.{Network}
 import server.proxy.{Member, Proxy, packet_bytes}
 import std.env.{variable}
@@ -33,10 +29,8 @@ import std.net.{Net}
 import std.path.{join}
 import std.process.{Command}
 import std.time.{Instant}
-import storage.level.{DataPacks, VANILLA_FEATURES, feature_ids}
-import storage.symlinks.{AllowList}
 import test.server_switch.{Player, Real, calcite, ms_since}
-import test.support.hostile.{core, load_vanilla_data, open_server_on, with_registries}
+import test.support.hostile.{load_vanilla_data, open_server_on}
 import test.support.plugin_compiler.{test_calx}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes, published, run_child}
 
@@ -47,14 +41,36 @@ const NAMES: [str; 5] = ["The lobby", "Survival world", "The arena", "The vault"
 // Sends whoever goes to the arena to survival, and keeps those who go to the vault here. The maze it
 // changes to a server there isn't, which changes nothing.
 const DOORMAN: str = #"
-import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, RegionCtx}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, log, servers, to_bytes}
 import std.nbt.{Tag}
 
 @plugin(id: "doorman", name: "Doorman", version: "1.0.0")
 pub struct Doorman {
+    started: Started
     leaving: Leaving
+}
+
+// A dialog with one button, or one with none, which vanilla can't read.
+fn rules(whole: bool) -> List<u8> {
+    var fields = LinkedMap<String, Tag>()
+    fields.insert(String("type"), Tag.String(String("minecraft:multi_action")))
+    fields.insert(String("title"), Tag.String(String("House rules")))
+    if whole {
+        var button = LinkedMap<String, Tag>()
+        button.insert(String("label"), Tag.String(String("I see")))
+        fields.insert(String("actions"), Tag.List([Tag.Compound(button)]))
+    }
+    return to_bytes(Tag.Compound(fields))
+}
+
+@on("server_started")
+pub fn started(ctx: GlobalCtx, _e: Event) ! AbiError {
+    let half = if let err(f) = ctx.pause_dialog_set(rules(false)) { f.name() } else { "set" }
+    let bytes = if let err(f) = ctx.pause_dialog_set([1u8, 2, 3]) { f.name() } else { "set" }
+    try ctx.pause_dialog_set(rules(true))
+    try log(ctx, LOG_LEVEL_INFO, "half {half}, bytes {bytes}")
 }
 
 @on("player_change_server")
@@ -68,27 +84,32 @@ pub fn leaving(ctx: RegionCtx, e: Event) ! AbiError {
     try log(ctx, LOG_LEVEL_INFO, "leaving for {to}, {again}, {away}, {all.join(" ")}")
     if to == "vault" { try Event.cancel(ctx, true) }
     if to == "arena" { try ctx.event_set_field("server", to_bytes(Tag.String("survival"))) }
-    if to == "maze" { try ctx.event_set_field("server", to_bytes(Tag.String("nowhere"))) }
+    if to == "maze" {
+        let half = if let err(f) = ctx.dialog_show(p, rules(false)) { f.name() } else { "shown" }
+        try log(ctx, LOG_LEVEL_INFO, "the rules: {half}")
+        try ctx.dialog_show(p, rules(true))
+        try ctx.event_set_field("server", to_bytes(Tag.String("nowhere")))
+    }
 }
 "#
 
 fn build(dir: String, runtime: str) {
     let wasm = runtime == "wasm"
     let ext = if wasm { "wasm" } else { native_ext() }
-    assert(build_plugin(dir.copy(), "doorman", String(DOORMAN), "\"events\", \"player_admin\"", wasm, "1.52"), "the servers sample needs calx")
+    assert(build_plugin(dir.copy(), "doorman", String(DOORMAN), "\"events\", \"player_admin\", \"virtual\"", wasm, "1.52"), "the servers sample needs calx")
     let plugins = join(dir.copy(), "plugins")
     write(join(plugins.copy(), "servers.toml"), read("{SAMPLE}/servers.toml")!)!
-    make_dir_all(join(plugins.copy(), "servers"))!
-    copy_dir_all("{SAMPLE}/data", join(plugins.copy(), "servers/data"))!
     var args: List<String> = if wasm { ["build", "--target", "wasm32"] } else { ["build", "--plugin"] }
     args.extend(["servers.calx", "-o", join(plugins, "servers.{ext}")])
     let built = Command.new(test_calx()!).args(args).dir(String(SAMPLE)).env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").output()!
     assert(built.status.success(), "{built.text()}{built.error_text()}")
 }
 
-// The lobby, with the plugins and the data pack of the sample.
-fn lobby(dir: String, net: Net, gate: Proxy, wasm: bool) -> Network {
-    write_text(join(dir.copy(), "plugins/servers/config.toml"), "icons = [\"survival=iron_sword\", \"arena=no_such_thing\"]\nhidden = [\"vault\"]\n")!
+// The lobby, with the plugins.
+fn lobby(dir: String, net: Net, gate: Proxy, wasm: bool) -> (Network, List<u8>) {
+    make_dir_all(join(dir.copy(), "plugins/servers"))!
+    let icons = "[\"survival=iron_sword\", \"arena=no_such_thing\", \"maze=player:Notch\"]"
+    write_text(join(dir.copy(), "plugins/servers/config.toml"), "icon = \"block/grass_block_side\"\nbutton = \"Change server\"\nicons = {icons}\nhidden = [\"vault\"]\n")!
     var settings = Settings { dir: join(dir.copy(), "plugins"), universe: dir.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports") }
     settings.budgets.tick_ms = 5000
     if wasm {
@@ -99,23 +120,7 @@ fn lobby(dir: String, net: Net, gate: Proxy, wasm: bool) -> Network {
     var host = PluginHost.before_packs(settings)
     let startup = host.take_notices()
     assert(host.load_order.len() == 2, "{startup}")
-    let packs = find_packs(host)
-    assert(packs.packs.len() == 1 and packs.problems.is_empty(), "{packs.problems}")
-    let setup = Setup {
-        datapacks: join(dir.copy(), "datapacks"), make: true, safe: false, init: true, features: 1,
-        config: DataPacks { enabled: ["vanilla"], disabled: [] }, plugins: packs.packs,
-    }
-    var logs = List<Entry>()
-    var allow = AllowList.nothing()
-    let repo = discover(vanilla_jar("oracle/jars/server-26.4.1.jar")!, setup, mut allow, mut logs)
-    let selection = repo.select(setup, mut logs)
-    let resources = repo.open(selection, mut logs)
-    let vanilla = load_vanilla_data()
-    let registries = load_registries(resources, some(vanilla.lang.value.copy()), mut logs) ?? panic("the servers dialog doesn't load: {logs}")
-    // A client has vanilla's pack, and not the plugin's.
-    let known: List<KnownPack?> = [some(core()), none]
-    var v = with_registries(vanilla, registries)
-    v.configuration = Configuration.new("calcite", [], feature_ids(VANILLA_FEATURES), v.registries.value, known)
+    let v = load_vanilla_data()
     host.bind_registries(v.registries.copy())
     var server = open_server_on(v, Link.live(net), join(dir, "world"), true)
     server.install_plugins(host)
@@ -125,7 +130,9 @@ fn lobby(dir: String, net: Net, gate: Proxy, wasm: bool) -> Network {
     for id in IDS { ids.push(String(id)) }
     for name in NAMES { names.push(String(name)) }
     server.set_members(String("lobby"), ids, names, String("lobby"))
-    return server
+    let told = server.handoff_contract()
+    server.server_started()
+    return (server, told)
 }
 
 fn has(bytes: List<u8>, text: str) -> bool {
@@ -160,20 +167,6 @@ fn until_sent(real: mut Real, id: i32, what: str) -> Reader {
         assert(ms_since(began) < 5000, "plugin_servers: {what} never came; Alice was told {real.player.told}; {real.log.join("\n")}")
         real.turn()
     }
-}
-
-// The state the client last saw the menu `menu` in, which a click in it names.
-fn state_of(real: Real, menu: i32) -> i32 {
-    var state = 0i32
-    if let sent = real.player.sent {
-        for body in sent {
-            var r = Reader.new(body.copy())
-            let id = r.varint()!
-            if id != ClientboundContainerSetContent.id(State.Play) and id != ClientboundContainerSetSlot.id(State.Play) { continue }
-            if r.varint()! == menu { state = r.varint()! }
-        }
-    }
-    return state
 }
 
 fn types(real: mut Real, command: str) {
@@ -223,7 +216,7 @@ fn exercise(dir: String, wasm: bool) {
     var gate = Proxy.open(Net.new()!, String("127.0.0.1"), 0)!
     gate.members = [Member { id: "lobby", up: true }, Member { id: "survival", up: true }]
     let net = Net.new()!
-    let first = lobby(dir, net, gate, wasm)
+    let (first, contract) = lobby(dir, net, gate, wasm)
     let conn = net.connect("127.0.0.1", gate.port)!
     var real = Real { gate: gate, net: net, player: Player { conn: conn, codec: Codec.new(), strict: false, sent: some(List<List<u8>>()) } }
     real.servers.push(first)
@@ -235,35 +228,31 @@ fn exercise(dir: String, wasm: bool) {
     }
     // Nobody dies while the test goes on.
     real.servers[0].command(String("difficulty peaceful"))
+    let started = noted(mut real).join("; ")
     real.log_in()
     real.until(1, 0, "Alice logs in")
-    assert(was_sent(real, "servers:servers"), "plugin_servers: the pause screen has no button")
+    check(started, String("half bad_argument, bytes bad_layout; The icon no_such_thing isn't shown: there's no item called no_such_thing"), "what the plugins log as the server starts")
+    // The pause screen's list, which has come with the registries.
+    for (words, there) in [
+        ("servers:pause", true), ("doorman:pause", true), ("House rules", true), ("Change server", true), ("options.online.servers.header", true), ("minecraft:block/grass_block_side", true),
+        ("Survival world", true), ("minecraft:item/iron_sword", true), ("/server survival", true), ("The arena", true), ("/server arena", true), ("Notch", true),
+        ("The lobby", false), ("/server lobby", false), ("The vault", false), ("no_such_thing", false),
+    ] {
+        let seen = was_sent(real, words)
+        assert(seen == there, "plugin_servers: {words} is in the pause screen: {seen}")
+    }
 
-    // No menu opens before she's said she's where she was put.
+    assert(real.servers[0].handoff_contract() == contract, "plugin_servers: a hot restart would configure clients again")
+
+    // The same list by the command, and the rules by the doorman's own call.
     _ = real.until_put("the lobby")
-    for _ in 0..5 { real.turn() }
-    // The menu.
     types(mut real, "server")
-    var opened = until_sent(mut real, ClientboundOpenScreen.id(State.Play), "the menu")
-    let screen = ClientboundOpenScreen.read(mut opened)!
-    check(screen.title.get_string(Language.empty()), String("options.online.servers.header"), "the menu's title")
-    for _ in 0..5 { real.turn() }
-    for (name, there) in [("The lobby", true), ("Survival world", true), ("The arena", true), ("The vault", false)] {
-        let seen = was_sent(real, name)
-        assert(seen == there, "plugin_servers: {name} is in the menu: {seen}")
-    }
-    check(noted(mut real).join("; "), String("There's no item called no_such_thing, the icon of arena"), "what the sample logs of an icon there isn't")
-    // Alice's own server does nothing. Survival, the second, takes her there.
-    for slot in [0i16, 1] {
-        let state = state_of(real, screen.container_id)
-        real.player.send(real.net, packet_bytes(ServerboundContainerClick { container_id: screen.container_id, state_id: state, slot: slot, button: 0, input: 0, rest: [0u8, 0] }, State.Play))
-        for _ in 0..5 { real.turn() }
-    }
-    real.until(0, 1, "a click on survival")
-    let all = "lobby/The lobby/true/true survival/Survival world/false/false arena/The arena/false/false vault/The vault/false/false maze/The maze/false/false"
-    check(comes_back(mut real), "leaving for survival, denied, denied, {all}", "what the doorman's told of a click")
+    _ = until_sent(mut real, ClientboundShowDialog.id(State.Play), "the list")
+    for words in ["Survival world", "/server arena", "minecraft:item/iron_sword"] { assert(was_sent(real, words), "plugin_servers: `/server` shows no {words}") }
+    check(noted(mut real).join("; "), String(), "what's logged of the list by the command")
 
     // The command, and what the doorman makes of it.
+    let all = "lobby/The lobby/true/true survival/Survival world/false/false arena/The arena/false/false vault/The vault/false/false maze/The maze/false/false"
     check(goes(mut real, "server survival"), "leaving for survival, denied, denied, {all}", "what the doorman's told of the command")
     check(goes(mut real, "server arena"), "leaving for arena, denied, denied, {all}", "what the doorman's told of the arena")
     types(mut real, "server vault")
@@ -275,6 +264,11 @@ fn exercise(dir: String, wasm: bool) {
     ] {
         types(mut real, command)
         real.until_told(told)
+        if command == "server maze" {
+            _ = until_sent(mut real, ClientboundShowDialog.id(State.Play), "the doorman's rules")
+            assert(was_sent(real, "House rules"), "plugin_servers: the doorman's dialog isn't its rules")
+            assert(noted(mut real).contains("the rules: bad_argument"), "plugin_servers: half a dialog was shown")
+        }
     }
 
     // Those she could go to, by what she's typed.

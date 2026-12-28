@@ -50,9 +50,9 @@ Bygg [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx) i `we
 
 ## Servers {#servers}
 
-Servers tar spillere fra én server i et [nettverk](../../docs/guide/network.md) til en annen. `/server` åpner en meny med alle serverne, `/server <id>` går rett dit, og Esc-skjermen får en knapp som åpner menyen. Kommandoene bruker `servers.use`.
+Servers tar spillere fra én server i et [nettverk](../../docs/guide/network.md) til en annen. Esc-skjermen får en knapp som viser de andre serverne, `/server` viser den samme listen, og `/server <id>` går rett til en av dem. Kommandoene bruker `servers.use`.
 
-Bygg [`servers.calx`](../../../../../plugins/samples/servers/servers.calx) i `servers/` med `calx build --plugin servers.calx` eller `calx build --target wasm32 servers.calx`. Legg programfilen og [`servers.toml`](../../../../../plugins/samples/servers/servers.toml) i `plugins/` på hver server i nettverket, og kopier `data/` til `plugins/servers/data/` for knappen. I `plugins/servers/config.toml` gir `icons` hver server et item, for eksempel `["survival=iron_sword"]`, og `hidden` utelater servere fra menyen. Med `require-trusted-plugins=true` trenger den tillatelse til `persistence`, `player_admin`, `virtual` og `world_write`.
+Bygg [`servers.calx`](../../../../../plugins/samples/servers/servers.calx) i `servers/` med `calx build --plugin servers.calx` eller `calx build --target wasm32 servers.calx`. Legg programfilen og [`servers.toml`](../../../../../plugins/samples/servers/servers.toml) i `plugins/` til nettverket, ved siden av `network.toml`: Alle serverne får dem derfra. I `plugins/servers/config.toml` angir `button`, `title` og `icon` tekstene og ikonet ved siden av dem, `icons` gir servere et ikon, for eksempel `["survival=iron_sword"]`, og `hidden` utelater servere fra listen. Med `require-trusted-plugins=true` trenger den tillatelse til `player_admin` og `virtual`.
 
 ## Eksempel med moddet klient {#modded-client-showcase}
 

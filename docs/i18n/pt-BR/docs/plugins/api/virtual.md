@@ -102,3 +102,40 @@ int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);
 | `object` | [`handle:virtual_object`](README.md#handles) | O objeto. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## pause_dialog_set
+
+Define o diálogo que este plugin mostra na tela de pausa para jogadores que entrarem a partir de agora, ou o remove. O cliente o abre sozinho, por um botão com o `external_title` do diálogo ou com a tecla de ações rápidas. Se houver outros diálogos ali, de pacotes de dados ou de outros plugins, um só botão leva a todos. Defina-o em `server_started`, antes que alguém possa entrar, e de novo após uma recarga ao vivo, que o remove. Retorna `bad_argument` para um diálogo que o vanilla não consegue ler, e `wrong_phase` enquanto o servidor inicia, antes de o mundo ter seus registros.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 446 | 1.52 | global, server, live | `virtual` | `virtual` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `dialog` | `bytes` | O diálogo, como um composto NBT sem nome com os campos que um diálogo de pacote de dados tem, ou vazio para nenhum. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## dialog_show
+
+Mostra a um jogador um diálogo como os do vanilla, no lugar de qualquer um que esteja aberto. O plugin não fica sabendo o que o jogador clica: os botões fazem o que o diálogo diz, como executar um comando como o jogador. Para receber respostas, use um `dialog` de `virtual_create`. Retorna `bad_argument` para um diálogo que o vanilla não consegue ler.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 447 | 1.52 | region, server, live | `virtual` | `virtual` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `dialog` | `bytes` | O diálogo, como um composto NBT sem nome com os campos que um diálogo de pacote de dados tem. |
+
+Retorna 0 se a operação for bem-sucedida.

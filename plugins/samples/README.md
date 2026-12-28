@@ -50,9 +50,9 @@ Build [`weblink.calx`](weblink/weblink.calx) from `weblink/` with `calx build --
 
 ## Servers
 
-Servers takes players from one server of a [network](../../docs/guide/network.md) to another. `/server` opens a menu with each server, `/server <id>` goes straight there, and the Esc screen gets a button that opens the menu. The commands use `servers.use`.
+Servers takes players from one server of a [network](../../docs/guide/network.md) to another. The Esc screen gets a button that lists the other servers, `/server` shows the same list, and `/server <id>` goes straight to one. The commands use `servers.use`.
 
-Build [`servers.calx`](servers/servers.calx) from `servers/` with `calx build --plugin servers.calx` or `calx build --target wasm32 servers.calx`. On each server of the network, put the binary and [`servers.toml`](servers/servers.toml) in `plugins/`, and copy `data/` to `plugins/servers/data/` for the button. In `plugins/servers/config.toml`, `icons` gives each server an item, such as `["survival=iron_sword"]`, and `hidden` leaves servers out of the menu. With `require-trusted-plugins=true` it needs grants for `persistence`, `player_admin`, `virtual` and `world_write`.
+Build [`servers.calx`](servers/servers.calx) from `servers/` with `calx build --plugin servers.calx` or `calx build --target wasm32 servers.calx`. In the network's `plugins/`, beside `network.toml`, put the binary and [`servers.toml`](servers/servers.toml): every server gets them from there. In `plugins/servers/config.toml`, `button`, `title` and `icon` set the texts and the icon beside them, `icons` gives servers an icon, such as `["survival=iron_sword"]`, and `hidden` leaves servers out of the list. With `require-trusted-plugins=true` it needs grants for `player_admin` and `virtual`.
 
 ## Modded client showcase
 

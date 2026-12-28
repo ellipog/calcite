@@ -8,12 +8,13 @@ import auth.services.{Services}
 import chat.component.{Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
+import nbt.tag.{Tag as NbtTag}
 import pack.resources.{KnownPack}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, STATUS_OK}
 import plugin.registries.{PluginRegistries}
 import protocol.codec.{Codec}
 import protocol.compression.{compress}
-import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ResourcePackAction, ServerboundClientInformation, ServerboundKeepAlive, ServerboundResourcePack}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, LinkKind, ParticleStatus, ResourcePackAction, ServerLink, ServerboundClientInformation, ServerboundKeepAlive, ServerboundResourcePack}
 import protocol.configuration.{ClientboundRegistryData, ClientboundSelectKnownPacks, ServerboundAcceptCodeOfConduct, ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{packet_names}
@@ -599,6 +600,90 @@ fn reoffered() {
     assert(c.offer == offered and c.synced == synced, "the offer and entries offered again")
 }
 
+// A tag of the dialogs in `c`'s tags, or none where they have none of that name.
+fn shown_in(c: Configuration, regs: Registries, name: str) -> String {
+    for r in c.tags_of(regs).registries {
+        if not r.registry.is_named("dialog") { continue }
+        for t in r.tags {
+            if t.name.is_named(name) { return "{t.ids}" }
+        }
+    }
+    return String("none")
+}
+
+fn dialog(title: str) -> NbtTag {
+    var fields = JavaHashMap<String, NbtTag>()
+    fields.insert(String("title"), NbtTag.Str(String(title)))
+    return NbtTag.Compound(fields)
+}
+
+// Plugins' dialogs come after the packs' own, and are in the tags the client's pause screen and quick actions
+// show; and they're there still after what makes them anew.
+fn pause_dialogs() {
+    let mine: List<(String, NbtTag)> = [(String("a:pause"), dialog("A")), (String("b:pause"), dialog("B é"))]
+    var c = plain()
+    check(shown_in(c, registries(), "quick_actions"), "none")
+    let before = c.synced.copy()
+    c.ensure_compressed(true, 1)
+    c.set_dialogs(registries(), mine.copy())!
+    var entries = String()
+    for (name, tag) in mine {
+        var w = Writer.new()
+        w.nbt(tag)
+        entries.push_str("{s(name)}01{hex(w.into_bytes())}")
+    }
+    let now = "{c.synced[1][0]}:{hex(c.synced[1][1..].copy())}"
+    check(now, "7:{s("minecraft:dialog")}02{entries}")
+    assert(c.synced[0] == before[0] and c.synced[2] != before[2] and c.synced.len() == 3, "what else the dialogs change")
+    assert(c.compressed_at(true, 1, 1) == none or c.compressed_at(true, 1, 1)!.value == compress(c.synced[1], 1)!, "the packet as it was, compressed")
+    let sent = c.synced[1].copy()
+    let tags = c.synced[2].copy()
+    let full = c.build_full(registries())
+    assert(full[1] == sent and full[2] == tags, "the dialogs for a client that knows no pack")
+    assert(c.without_dialogs(registries()).synced == before and c.synced[1] == sent, "what a hot restart compares")
+    c.set_dialogs(registries(), [])!
+    assert(c.synced == before, "the dialogs taken away")
+    c.set_dialogs(registries(), mine.copy())!
+    c.retag(registries())
+    assert(c.synced[1] == sent and c.synced[2] == tags, "the dialogs after a reload")
+    c.reoffer(registries(), [])!
+    assert(c.synced[1] == sent and c.synced[2] == tags, "the dialogs with other packs offered")
+    var custom = PluginRegistries.of(registries(), 0)
+    custom.freeze()
+    let next = c.with_registry_reload(registries(), Shared(custom))!
+    assert(next.synced[1] == sent and next.synced[2] == tags and next.full[1] == sent and next.full[2] == tags, "the dialogs with the registries read again")
+    for name in ["pause_screen_additions", "quick_actions"] { check(shown_in(c, registries(), name), "[0, 1]") }
+
+    // A data pack's own dialogs stay where they are, and what it shows there too.
+    var regs = registries()
+    var theirs = Registry.new(id("dialog"), true)
+    theirs.add(id("server_links"), some(0))
+    theirs.add(id("rules"), some(0))
+    theirs.contents = [cat(String("x")), cat(String("y"))]
+    theirs.tags.push(Tag { name: id("pause_screen_additions"), values: [1] })
+    regs.synced[1] = theirs.copy()
+    let packs: List<KnownPack?> = [some(core())]
+    var bare = Configuration.new("calcite", [], [id("vanilla")], regs, packs)
+    bare.set_dialogs(regs, mine.copy())!
+    check("{shown_in(bare, regs, "pause_screen_additions")} {shown_in(bare, regs, "quick_actions")}", "[1, 2, 3] [2, 3]")
+    // And the server's links, which the client has a button for only while there's nothing else.
+    let link = ServerLink { kind: LinkKind.Known(0), link: "https://example.com" }
+    var linked = Configuration.new("calcite", [link], [id("vanilla")], regs, packs)
+    check("{shown_in(linked, regs, "pause_screen_additions")}", "[1]")
+    linked.set_dialogs(regs, mine.copy())!
+    check("{shown_in(linked, regs, "pause_screen_additions")} {shown_in(linked, regs, "quick_actions")}", "[1, 2, 3, 0] [2, 3]")
+    // One of the first's name is a pack's to say.
+    theirs.add(Identifier.parse("a:pause")!, none)
+    theirs.contents.push(cat(String("z")))
+    regs.synced[1] = theirs.copy()
+    var named = Configuration.new("calcite", [], [id("vanilla")], regs, packs)
+    let packed = named.synced[1].copy()
+    named.set_dialogs(regs, [mine[0].copy()])!
+    assert(named.synced[1] == packed, "a pack's own dialog")
+    named.set_dialogs(regs, mine.copy())!
+    check("{shown_in(named, regs, "pause_screen_additions")}", "[1, 2, 3]")
+}
+
 fn reloaded_registries() {
     var regs = registries()
     var damage = Registry.new(id("damage_type"), true)
@@ -851,6 +936,7 @@ pub fn main() {
     tasks()
     rechecked()
     reoffered()
+    pause_dialogs()
     reloaded_registries()
     dropped_full_compression()
     duplicate_login()

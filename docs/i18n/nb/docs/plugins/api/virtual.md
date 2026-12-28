@@ -102,3 +102,40 @@ int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);
 | `object` | [`handle:virtual_object`](README.md#handles) | Objektet. |
 
 Returnerer 0 når kallet lykkes.
+
+## pause_dialog_set
+
+Angir dialogen denne pluginen viser fra pauseskjermen for spillere som blir med fra nå av, eller fjerner den. Klienten åpner den selv, fra en knapp med dialogens `external_title` eller med hurtighandlingstasten. Er det andre dialoger der, fra datapakker eller andre pluginer, fører én knapp til alle. Angi den i `server_started`, før noen kan bli med, og på nytt etter en direkte omlasting, som fjerner den. Returnerer `bad_argument` for en dialog vanilla ikke kan lese, og `wrong_phase` mens serveren starter, før verdenen har registrene sine.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 446 | 1.52 | global, server, live | `virtual` | `virtual` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `dialog` | `bytes` | Dialogen, som et NBT-compound uten navn med feltene en dialog i en datapakke har, eller tom for ingen. |
+
+Returnerer 0 når kallet lykkes.
+
+## dialog_show
+
+Viser en spiller en dialog slik vanilla har dem, i stedet for en som allerede er åpen. Pluginen får ikke vite hva spilleren klikker på: Knappene gjør det dialogen sier, som å kjøre en kommando som spilleren. Bruk en `dialog` fra `virtual_create` for å få svar. Returnerer `bad_argument` for en dialog vanilla ikke kan lese.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 447 | 1.52 | region, server, live | `virtual` | `virtual` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren, i denne regionen. |
+| `dialog` | `bytes` | Dialogen, som et NBT-compound uten navn med feltene en dialog i en datapakke har. |
+
+Returnerer 0 når kallet lykkes.

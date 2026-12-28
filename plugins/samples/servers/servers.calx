@@ -1,59 +1,64 @@
 // Build with `calx build --plugin servers.calx` or `calx build --target wasm32 servers.calx`.
-// It's for the servers of a network, which `network.toml` starts: install it on each of them.
-import calcite.{AbiError, GlobalCtx, LOG_LEVEL_WARN, Player, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, VIRTUAL_MENU_PHASE_CLICK}
-import calcite.attrs.{Owner, config, on, permission, plugin, session}
-import calcite.items.{ItemEdit, new_item}
+// It's for a network, which `network.toml` starts: install it once, in the `plugins` folder beside that.
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_WARN, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND}
+import calcite.attrs.{config, on, on_reload, permission, plugin}
 import calcite.kit.{CommandInput, Event, NetworkServer, Part, Text, arg_spec, arg_text, command_spec, is_command, log, reply, servers, suggest, to_bytes}
+import server_icons.{compound, icon}
 import std.nbt.{Tag}
 
 @plugin(id: "servers", name: "Servers", version: "0.1.0")
 pub struct Servers {
     config: Config
     use_servers: UseServers
-    open_menu: OpenMenu
+    started: Started
+    reloaded: Reloaded
     commands: Commands
-    clicked: Clicked
 }
 
 @config
 pub struct Config {
-    /// The text at the top of the menu. Empty for "Servers" in each player's language.
+    /// The button on the pause screen. Empty for "Servers" in each player's language.
+    pub button: String = ""
+    /// The text at the top of the list. Empty for "Servers" in each player's language.
     pub title: String = ""
-    /// The item each server has in the menu, such as "survival=iron_sword".
+    /// The icon beside both. Empty for none.
+    pub icon: String = ""
+    /// Icons of the servers, such as "survival=iron_sword". An icon is an item such as iron_sword, a block's
+    /// face such as block/grass_block_side, or a player's head such as player:Notch.
     pub icons: List<String> = []
-    /// The item of a server that isn't in `icons`.
-    pub icon: String = "grass_block"
-    /// Servers left out of the menu. `/server` still goes there.
+    /// Servers left out of the list. `/server ID` still goes there.
     pub hidden: List<String> = []
 }
 
 @permission("servers.use")
 pub struct UseServers {}
 
-/// The menu a player has open, and the server in each of its slots.
-@session(per: Owner.Player)
-pub struct OpenMenu {
-    pub number: i64 = 0
-    pub ids: List<String> = []
-}
+// With more buttons than this they go in two columns, so they needn't be scrolled through.
+const ONE_COLUMN: usize = 8
 
-const MENU: i64 = 1
-// A chest's screen has one to six rows.
-const ROW: usize = 9
-const MOST: usize = 54
-
-// A name as the server's owner wrote it, where the client would have it in italics.
-fn upright(text: String) -> Tag {
-    var fields = LinkedMap<String, Tag>()
-    fields.insert(String("text"), Tag.String(text.copy()))
-    fields.insert(String("italic"), Tag.Byte(0))
-    return Tag.Compound(fields)
+fn text(said: String) -> Tag {
+    return compound([("text", Tag.String(said.copy()))])
 }
 
 fn translated(key: str) -> Tag {
-    var fields = LinkedMap<String, Tag>()
-    fields.insert(String("translate"), Tag.String(String(key)))
-    return Tag.Compound(fields)
+    return compound([("translate", Tag.String(String(key)))])
+}
+
+// `said`, or the client's own word for servers where that's empty.
+fn called(said: String) -> Tag {
+    return if said.is_empty() { translated("options.online.servers.header") } else { text(said) }
+}
+
+// `shown` after the icon `name`, where that's one. What's wrong with it goes in `wrong`.
+fn with_icon(ctx: u64, name: String, shown: own Tag, wrong: mut List<String>) -> Tag {
+    if name.is_empty() { return shown }
+    match icon(ctx, name) {
+        ok(picture) => return compound([("text", Tag.String(String())), ("extra", Tag.List([picture, text(String(" ")), shown]))]),
+        err(why) => {
+            wrong.push("The icon {name} isn't shown: {why}")
+            return shown
+        },
+    }
 }
 
 fn icon_of(cfg: Config, id: String) -> String {
@@ -62,57 +67,48 @@ fn icon_of(cfg: Config, id: String) -> String {
             if line[..at].trim() == id { return line[at + 1..].trim().copy() }
         }
     }
-    return cfg.icon.copy()
+    return String()
 }
 
-// The server's item, or a plain one where the config names none there is.
-fn button(ctx: RegionCtx, cfg: Config, s: NetworkServer) -> List<u8> ! AbiError {
-    let icon = icon_of(cfg, s.id)
-    if let ok(item) = new_item(icon) {
-        if let ok(made) = labelled(ctx, item, s) { return made }
-    }
-    try log(ctx, LOG_LEVEL_WARN, "There's no item called {icon}, the icon of {s.id}")
-    return try labelled(ctx, try new_item("minecraft:paper"), s)
-}
-
-fn labelled(ctx: RegionCtx, item: own ItemEdit, s: NetworkServer) -> List<u8> ! AbiError {
-    var out = item
-    try out.set("custom_name", upright(s.name))
-    // The one they're on glints.
-    if s.here { try out.glint(true) }
-    return try out.build(ctx)
-}
-
-fn open(ctx: RegionCtx, p: Player, all: List<NetworkServer>) ! AbiError {
-    let cfg = try Config.get(ctx)
-    var shown = List<NetworkServer>()
+// The list for players on this server: a button for each other one, which runs `/server` as if they'd typed
+// it. None where there's no other to go to.
+fn list(ctx: u64, cfg: Config, all: List<NetworkServer>, wrong: mut List<String>) -> Tag? {
+    var buttons = List<Tag>()
     for s in all {
-        if not cfg.hidden.contains(s.id) and shown.len() < MOST { shown.push(s.copy()) }
+        if s.here or cfg.hidden.contains(s.id) { continue }
+        let runs = compound([("type", Tag.String(String("minecraft:run_command"))), ("command", Tag.String("/server {s.id}"))])
+        let label = with_icon(ctx, icon_of(cfg, s.id), text(s.name), mut wrong)
+        buttons.push(compound([("label", label), ("width", Tag.Int(200)), ("action", runs)]))
     }
-    let rows = ((shown.len() + ROW - 1) / ROW).max(1)
-    let title = if cfg.title.is_empty() { translated("options.online.servers.header") } else { Tag.String(cfg.title.copy()) }
-    let screen = try ctx.inventory_open_virtual(p, try ctx.id_resolve(REGISTRY_MENU, "minecraft:generic_9x{rows}"), to_bytes(title))
-    var ids = List<String>()
-    for i in 0..shown.len() {
-        try ctx.inventory_set(screen, u32.wrap(i), try button(ctx, cfg, shown[i]))
-        ids.push(shown[i].id.copy())
-    }
-    try (OpenMenu { number: try ctx.inventory_track_virtual(screen, MENU), ids: ids }).put(ctx, p)
+    if buttons.is_empty() { return none }
+    let columns = if buttons.len() > ONE_COLUMN { 2i32 } else { 1i32 }
+    return some(compound([
+        ("type", Tag.String(String("minecraft:multi_action"))),
+        ("title", with_icon(ctx, cfg.icon, called(cfg.title), mut wrong)),
+        ("external_title", with_icon(ctx, cfg.icon, called(cfg.button), mut wrong)),
+        ("actions", Tag.List(buttons)),
+        ("columns", Tag.Int(columns)),
+        ("exit_action", compound([("label", translated("gui.back")), ("width", Tag.Int(200))])),
+    ]))
 }
 
-@on("virtual_menu")
-pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
-    let p = e.player("player") else return
-    if e.get<i64>("key") != some(MENU) or e.get<u32>("phase") != some(VIRTUAL_MENU_PHASE_CLICK) { return }
-    let slot = e.get<i32>("slot") ?? -1
-    let menu = try OpenMenu.of(ctx, p)
-    if slot < 0 or usize.wrap(slot) >= menu.ids.len() { return }
-    if let err(problem) = ctx.player_change_server(p, menu.ids[usize.wrap(slot)]) {
-        // The one they're on.
-        if problem.code == STATUS_BAD_ARGUMENT { return }
-        fail problem
+// Puts the list on the pause screen of whoever joins this server from now on.
+fn offer(ctx: GlobalCtx) ! AbiError {
+    var wrong = List<String>()
+    if let dialog = list(ctx.token, try Config.get(ctx), try servers(ctx), mut wrong) {
+        try ctx.pause_dialog_set(to_bytes(dialog))
     }
-    try ctx.inventory_close_virtual(p, menu.number)
+    for why in wrong { try log(ctx, LOG_LEVEL_WARN, why) }
+}
+
+@on("server_started")
+pub fn started(ctx: GlobalCtx, _e: Event) ! AbiError {
+    try offer(ctx)
+}
+
+@on_reload
+pub fn reloaded(ctx: GlobalCtx, _previous: String) ! AbiError {
+    try offer(ctx)
 }
 
 fn run(ctx: RegionCtx, cmd: CommandInput, p: Player) ! Text {
@@ -128,7 +124,10 @@ fn run(ctx: RegionCtx, cmd: CommandInput, p: Player) ! Text {
     if all.is_empty() { fail Text.plain("This server isn't in a network.") }
     let id = (try arg_text(cmd, "id")) ?? String()
     if id.is_empty() {
-        try open(ctx, p, all)
+        // What's wrong with the icons was logged as the server started.
+        var wrong = List<String>()
+        let dialog = list(ctx.token, try Config.get(ctx), all, mut wrong) else fail Text.plain("There's no other server to go to.")
+        try ctx.dialog_show(p, to_bytes(dialog))
         return
     }
     // Where the other server has no place for them, they're told by the server they're on.
@@ -153,8 +152,8 @@ impl Part for Commands {
         let ok(cmd) = CommandInput.read(data) else return none
         let p = cmd.sender.player() else return none
         let ctx = RegionCtx { token: token }
-        if let err(text) = run(ctx, cmd, p) {
-            if let err(e) = reply(ctx, text, true) { return some(e.code) }
+        if let err(why) = run(ctx, cmd, p) {
+            if let err(e) = reply(ctx, why, true) { return some(e.code) }
         }
         return some(0)
     }

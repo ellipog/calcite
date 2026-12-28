@@ -50,9 +50,9 @@ Compile [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx) em
 
 ## Servers {#servers}
 
-O Servers leva jogadores de um servidor de uma [rede](../../docs/guide/network.md) para outro. `/server` abre um menu com todos os servidores, `/server <id>` vai direto a um deles, e a tela do Esc ganha um botão que abre o menu. Os comandos usam `servers.use`.
+O Servers leva jogadores de um servidor de uma [rede](../../docs/guide/network.md) para outro. A tela do Esc ganha um botão que mostra os outros servidores, `/server` mostra a mesma lista, e `/server <id>` vai direto a um deles. Os comandos usam `servers.use`.
 
-Compile [`servers.calx`](../../../../../plugins/samples/servers/servers.calx) em `servers/` com `calx build --plugin servers.calx` ou `calx build --target wasm32 servers.calx`. Em cada servidor da rede, coloque o binário e o [`servers.toml`](../../../../../plugins/samples/servers/servers.toml) em `plugins/` e copie `data/` para `plugins/servers/data/` para ter o botão. Em `plugins/servers/config.toml`, `icons` dá um item a cada servidor, por exemplo `["survival=iron_sword"]`, e `hidden` deixa servidores fora do menu. Com `require-trusted-plugins=true`, ele precisa de permissão para `persistence`, `player_admin`, `virtual` e `world_write`.
+Compile [`servers.calx`](../../../../../plugins/samples/servers/servers.calx) em `servers/` com `calx build --plugin servers.calx` ou `calx build --target wasm32 servers.calx`. Coloque o binário e o [`servers.toml`](../../../../../plugins/samples/servers/servers.toml) no `plugins/` da rede, ao lado do `network.toml`: todos os servidores os recebem dali. Em `plugins/servers/config.toml`, `button`, `title` e `icon` definem os textos e o ícone ao lado deles, `icons` dá um ícone aos servidores, por exemplo `["survival=iron_sword"]`, e `hidden` deixa servidores fora da lista. Com `require-trusted-plugins=true`, ele precisa de permissão para `player_admin` e `virtual`.
 
 ## Demonstração para clientes com mods {#modded-client-showcase}
 

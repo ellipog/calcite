@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### Diálogos na tela de pausa {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` coloca na tela do Esc dos jogadores um botão que abre um diálogo do seu plugin, e `dialog_show(player, dialog)` mostra um a um jogador na hora. As duas recebem o diálogo como ele fica em um pacote de dados, em NBT, e precisam de `virtual`. O cliente faz sozinho o que os botões dizem, como executar um comando como o jogador, então nenhum handler `@on_dialog` é chamado.
+
+- `pause_dialog_set` vale para jogadores que entrarem dali em diante. Chame-a em `"server_started"`, antes que alguém possa entrar, e em `@on_reload`, já que uma recarga ao vivo remove o diálogo. Um valor vazio também o remove.
+- O texto do botão é o `external_title` do diálogo. O `title` fica sobre o diálogo.
+- As duas retornam `bad_argument` para um diálogo que o vanilla não consegue ler. `pause_dialog_set` retorna `wrong_phase` enquanto o servidor inicia.
+
+O [exemplo Servers](../../plugins/samples/README.md#servers) usa as duas.
+
 ## Câmera e borda {#camera-and-border}
 
 A câmera recebe `world`, `pos` (três doubles) e `rotation` (guinada e inclinação, dois floats), opcional. Funciona no mesmo mundo, ao alcance e em um chunk já enviado ao jogador. A borda aceita `center` (dois doubles), `size` (double), `warning_blocks` e `warning_time` (inteiros não negativos, tempo em segundos). Os padrões são os do vanilla. Vence o maior identificador; ao ocultá-lo, volta a próxima visualização ou a do jogo. A borda real não muda.

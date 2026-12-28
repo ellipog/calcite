@@ -50,9 +50,9 @@ Skompiluj [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx) 
 
 ## Servers {#servers}
 
-Wtyczka Servers przenosi graczy między serwerami [sieci](../../docs/guide/network.md). Polecenie `/server` otwiera menu ze wszystkimi serwerami, `/server <id>` przenosi od razu na wybrany, a na ekranie Esc pojawia się przycisk otwierający menu. Polecenia wymagają uprawnienia `servers.use`.
+Wtyczka Servers przenosi graczy między serwerami [sieci](../../docs/guide/network.md). Na ekranie Esc pojawia się przycisk z listą pozostałych serwerów, `/server` pokazuje tę samą listę, a `/server <id>` przenosi od razu na wybrany. Polecenia wymagają uprawnienia `servers.use`.
 
-Skompiluj [`servers.calx`](../../../../../plugins/samples/servers/servers.calx) w katalogu `servers/` poleceniem `calx build --plugin servers.calx` lub `calx build --target wasm32 servers.calx`. Na każdym serwerze sieci umieść plik binarny i [`servers.toml`](../../../../../plugins/samples/servers/servers.toml) w `plugins/`, a dla przycisku skopiuj `data/` do `plugins/servers/data/`. W `plugins/servers/config.toml` ustawienie `icons` przypisuje każdemu serwerowi przedmiot, np. `["survival=iron_sword"]`, a `hidden` pomija serwery w menu. Przy `require-trusted-plugins=true` wtyczka potrzebuje zgody na `persistence`, `player_admin`, `virtual` i `world_write`.
+Skompiluj [`servers.calx`](../../../../../plugins/samples/servers/servers.calx) w katalogu `servers/` poleceniem `calx build --plugin servers.calx` lub `calx build --target wasm32 servers.calx`. Umieść plik binarny i [`servers.toml`](../../../../../plugins/samples/servers/servers.toml) w `plugins/` sieci, obok `network.toml`: stamtąd trafią na wszystkie serwery. W `plugins/servers/config.toml` ustawienia `button`, `title` i `icon` określają teksty i ikonę przy nich, `icons` przypisuje serwerom ikony, np. `["survival=iron_sword"]`, a `hidden` pomija serwery na liście. Przy `require-trusted-plugins=true` wtyczka potrzebuje zgody na `player_admin` i `virtual`.
 
 ## Przykład obsługi klienta z modem {#modded-client-showcase}
 

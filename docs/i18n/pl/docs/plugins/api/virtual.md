@@ -102,3 +102,40 @@ int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);
 | `object` | [`handle:virtual_object`](README.md#handles) | Obiekt. |
 
 W razie powodzenia zwraca 0.
+
+## pause_dialog_set
+
+Ustawia okno dialogowe, które ta wtyczka pokazuje z ekranu pauzy graczom dołączającym od tej chwili, albo je usuwa. Klient otwiera je sam, przyciskiem z tekstem `external_title` okna lub klawiszem szybkich akcji. Jeśli są tam też inne okna, z paczek danych lub innych wtyczek, jeden przycisk prowadzi do wszystkich. Ustaw je w `server_started`, zanim ktokolwiek może dołączyć, i ponownie po przeładowaniu na żywo, które je usuwa. Zwraca `bad_argument` dla okna, którego vanilla nie potrafi odczytać, oraz `wrong_phase` podczas uruchamiania serwera, zanim świat ma swoje rejestry.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 446 | 1.52 | global, server, live | `virtual` | `virtual` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `dialog` | `bytes` | Okno dialogowe jako nienazwany związek NBT z polami, które ma okno w paczce danych, lub puste, jeśli ma nie być żadnego. |
+
+W razie powodzenia zwraca 0.
+
+## dialog_show
+
+Pokazuje graczowi okno dialogowe takie, jakie zna vanilla, w miejsce już otwartego. Wtyczka nie dowiaduje się, co kliknął gracz: przyciski robią to, co zapisano w oknie, na przykład wykonują polecenie jako gracz. Aby otrzymać odpowiedzi, użyj `dialog` z `virtual_create`. Zwraca `bad_argument` dla okna, którego vanilla nie potrafi odczytać.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 447 | 1.52 | region, server, live | `virtual` | `virtual` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+| `dialog` | `bytes` | Okno dialogowe jako nienazwany związek NBT z polami, które ma okno w paczce danych. |
+
+W razie powodzenia zwraca 0.

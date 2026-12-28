@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### 暂停界面中的对话框 {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` 在玩家的 Esc 界面上放置一个按钮，用于打开你的插件的对话框；`dialog_show(player, dialog)` 立即向一名玩家显示对话框。两者都接受与数据包中形式相同的对话框（NBT），并需要 `virtual`。按钮所写的操作由客户端自行执行，例如以玩家身份运行命令，因此不会调用 `@on_dialog` 处理函数。
+
+- `pause_dialog_set` 对此后加入的玩家生效。请在 `"server_started"` 中调用，此时还没有人能加入；实时重载会移除对话框，因此还要在 `@on_reload` 中调用。传入空值也会将其移除。
+- 按钮的文字是对话框的 `external_title`。它的 `title` 显示在对话框上方。
+- 对于原版无法读取的对话框，两者都返回 `bad_argument`。服务器启动期间，`pause_dialog_set` 返回 `wrong_phase`。
+
+[Servers 示例](../../plugins/samples/README.md#servers)同时使用了两者。
+
 ## 相机和边界 {#camera-and-border}
 
 相机接受 `world`、`pos`（三个 double）和可选的 `rotation`（偏航和俯仰，两个 float）。它必须和玩家处于同一世界，位于玩家已加载的区块且在范围内。边界接受 `center`（两个 double）、`size`（double）、`warning_blocks` 和 `warning_time`（非负整数，时间以秒计），未指定时使用原版默认值。使用句柄最大的对象；隐藏后恢复下一层视图或游戏原有视图。真实边界不变。

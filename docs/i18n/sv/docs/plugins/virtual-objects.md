@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### Dialoger på pausskärmen {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` lägger en knapp på spelarnas Esc-skärm som öppnar en dialog från din plugin, och `dialog_show(player, dialog)` visar en spelare en dialog direkt. Båda tar dialogen så som den står i ett datapaket, som NBT, och kräver `virtual`. Klienten gör själv det som knapparna säger, som att köra ett kommando som spelaren, så ingen `@on_dialog`-hanterare anropas.
+
+- `pause_dialog_set` gäller spelare som ansluter från och med då. Anropa den i `"server_started"`, innan någon kan ansluta, och i `@on_reload`, eftersom en direkt omladdning tar bort dialogen. Ett tomt värde tar också bort den.
+- Knappens text är dialogens `external_title`. Dess `title` står ovanför dialogen.
+- Båda returnerar `bad_argument` för en dialog som vanilla inte kan läsa. `pause_dialog_set` returnerar `wrong_phase` medan servern startar.
+
+[Exemplet Servers](../../plugins/samples/README.md#servers) använder båda.
+
 ## Kamera och gräns {#camera-and-border}
 
 Kameran tar `world`, `pos` (tre double) och valfri `rotation` (yaw och pitch, två float). Den fungerar i åskådarens värld, inom räckhåll och i en chunk som redan skickats till åskådaren. Gränsen tar valfria `center` (två double), `size` (double), `warning_blocks` och `warning_time` (icke-negativa heltal, tid i sekunder). Utelämnade fält använder vanillas standardvärden. Det högsta handtaget vinner; att dölja det återställer nästa vy eller spelets egen. Den verkliga gränsen ändras inte.

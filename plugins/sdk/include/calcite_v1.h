@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 52u
 #define CALCITE_V1_ABI_VERSION 0x10034u
-#define CALCITE_V1_FN_COUNT 446u
+#define CALCITE_V1_FN_COUNT 448u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2386,6 +2386,8 @@ typedef struct CalciteHostV1 {
     int32_t (*event_set_required)(void* host, uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
     int32_t (*network_servers)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_change_server)(void* host, uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+    int32_t (*pause_dialog_set)(void* host, uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
+    int32_t (*dialog_show)(void* host, uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4538,6 +4540,21 @@ CALCITE_V1_IMPORT("network_servers") int32_t calcite_v1_network_servers(uint64_t
  * `player_change_server` handler. (ID 445)
  */
 CALCITE_V1_IMPORT("player_change_server") int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+/* Sets the dialog this plugin shows from the pause screen, for players who join from now on, or
+ * takes it away. The client opens it by itself, from a button named by the dialog's
+ * `external_title` or with its quick actions key. With other dialogs there, from data packs or
+ * other plugins, one button leads to them all. Set it in `server_started`, before anyone can join,
+ * and again after a live reload, which takes it away. Returns `bad_argument` for a dialog vanilla
+ * can't read, and `wrong_phase` while the server starts, before the world has its registries. (ID
+ * 446)
+ */
+CALCITE_V1_IMPORT("pause_dialog_set") int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
+/* Shows a player a dialog the way vanilla has them, in place of any they have open. The plugin
+ * hears nothing of what they click: the buttons do what the dialog says, such as run a command as
+ * the player. For answers, use a `dialog` of `virtual_create`. Returns `bad_argument` for a dialog
+ * vanilla can't read. (ID 447)
+ */
+CALCITE_V1_IMPORT("dialog_show") int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

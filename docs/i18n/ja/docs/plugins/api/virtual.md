@@ -102,3 +102,40 @@ int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);
 | `object` | [`handle:virtual_object`](README.md#handles) | オブジェクト。 |
 
 成功時は 0 を返します。
+
+## pause_dialog_set
+
+このプラグインがポーズ画面から表示するダイアログを、これから参加するプレイヤー向けに設定、または取り消します。クライアントは、ダイアログの `external_title` が付いたボタンか、クイックアクションのキーで、自分だけで開きます。データパックやほかのプラグインのダイアログもある場合は、1 つのボタンからすべてに進めます。誰も参加できないうちに `server_started` で設定し、ライブリロードで取り消された後にもう一度設定してください。バニラが読めないダイアログには `bad_argument`、サーバーの起動中でワールドのレジストリがまだないときは `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 446 | 1.52 | global, server, live | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `dialog` | `bytes` | ダイアログ。データパックのダイアログと同じフィールドを持つ、名前のない NBT compound です。空なら、なしにします。 |
+
+成功時は 0 を返します。
+
+## dialog_show
+
+バニラの形式のダイアログをプレイヤーに表示します。すでに開いているものがあれば置き換えます。何がクリックされたかはプラグインに伝わりません。ボタンは、プレイヤーとしてコマンドを実行するなど、ダイアログに書かれたとおりに動きます。答えを受け取るには `virtual_create` の `dialog` を使ってください。バニラが読めないダイアログには `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 447 | 1.52 | region, server, live | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `dialog` | `bytes` | ダイアログ。データパックのダイアログと同じフィールドを持つ、名前のない NBT compound です。 |
+
+成功時は 0 を返します。
