@@ -613,14 +613,17 @@ impl Section {
         }
     }
 
-    // Check the whole palette, even entries an edit has left unused:
-    // map_into reads those too. A custom ID may be past the vanilla
-    // flag table. Keep cell_flags for it and for an opaque palette.
+    // map_into reads even the entries left unused by edits. The registry
+    // bounds every ID in a PalettedContainer. Check direct palettes
+    // separately since a custom state can be outside the flag table.
     @inline
     fn map_cells(self, table: BlockStates, cells: mut CellScratch) -> bool {
+        if let BlockContainer.Sub4(s) = self.block_container {
+            return s.value.try_map_into(table.data.value.cell_flags, mut cells.flags)
+        }
         let limit = table.data.value.cell_flags.len()
         let direct = match self.block_container {
-            BlockContainer.Full(_) => false,
+            BlockContainer.Full(_) => usize(self.block_registry_size) <= limit,
             _ => self.block_container.rows_lack(0, 15, |state| usize(state) >= limit),
         }
         if direct {
@@ -2722,10 +2725,8 @@ impl Chunk {
         return self.scan_remaining(bits, table, i, roll, speed, before, rem, sec_count)
     }
 
-    /// Three rolls per section from the start of the sections in `mask`.
-    /// A saved chunk holds its section count and mask beside its tick bits,
-    /// so a miss needn't read the shared chunk as well.
-    pub fn scan_three_held(self, bits: TickBits, table: BlockStates, sec_count: usize, mask: u64, rv: i32) -> (i32, usize, i32, i32, i32, i32, u32, u32) {
+    // Three rolls per section from the start of the sections in `mask`.
+    fn scan_three_held(self, bits: TickBits, table: BlockStates, sec_count: usize, mask: u64, rv: i32) -> (i32, usize, i32, i32, i32, i32, u32, u32) {
         // Clearing the lowest bit reaches this suffix just before the
         // first out-of-range section. Keep the full mask for packed word
         // offsets and for the fallback on a conservative bit.
@@ -5361,7 +5362,7 @@ fn cell_masks_match_individual_block_flags() {
         var words: List<u64> = [41u64]
         assert(section.cell_groups(table, mut scratch, mut words) == (expected, wet))
         assert(words == conductors)
-        assert(scratch.states.is_empty() == (kind == 0 or kind == 1 or kind == 3))
+        assert(scratch.states.is_empty() == (kind < 4))
         words.clear()
         section.tick_bits(table, expected.ticking, mut scratch, mut words)
         assert(words == ticks)
@@ -5371,6 +5372,41 @@ fn cell_masks_match_individual_block_flags() {
         words.clear()
         section.tick_bits(table, 0u64, mut scratch, mut words)
         assert(words == [0u64; 64].to_list())
+    }
+}
+
+@test
+fn saved_section_flags_follow_the_registry() {
+    let table = BlockStates.new([1], [1], 1)
+    // The first two palettes narrow on load. Larger ones keep their
+    // PalettedContainer, including a global palette past 256 states.
+    for size in [4usize, 8usize, 12usize, 16usize, 24usize, 40usize, 300usize] {
+        for older in [false, true] {
+            let registry = if older { table.len() + 1u32 } else { table.len() }
+            let strategy = Strategy.block_states(registry)
+            var states = PalettedContainer.new(AIR_STATE, strategy)
+            for i in 0usize..4096usize {
+                let id = i % size
+                states.set_at(i, if older and id + 1usize == size { table.len() } else { u32.wrap(id) })
+            }
+            var section = Section.from_counted(strategy, states, BiomeContainer.new(0, 1), 1, 1, 0, 0, 0, 0, 0)
+            var scratch = CellScratch()
+            var words = List<u64>()
+            _ = section.cell_groups(table, mut scratch, mut words)
+            assert(scratch.states.is_empty() != older)
+            for i in 0usize..4096usize {
+                assert(scratch.flags[i] == table.cell_flags(section.block_container.get_index(i)))
+            }
+            if older and size <= 256usize {
+                // Replacing the last occurrence can leave the ID in the palette.
+                var j = size - 1usize
+                while j < 4096usize {
+                    _ = section.block_container.get_and_set(i32.wrap(j & 15), i32.wrap(j >> 8), i32.wrap((j >> 4) & 15), AIR_STATE)
+                    j += size
+                }
+                assert(not section.map_cells(table, mut scratch))
+            }
+        }
     }
 }
 

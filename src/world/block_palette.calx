@@ -8,6 +8,8 @@ import std.palette.{BitStorage, Packed, PalettedContainer, Strategy}
 import world.blocks.{STATE_COUNT}
 import world.swept.{Swept}
 
+extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+
 @inline
 fn spread_1to2(v: u64) -> u64 {
     var x = (v | (v << 16)) & 0x0000FFFF0000FFFFu64
@@ -197,25 +199,37 @@ unsafe fn sub4_map_into(bits: u8, src_words: *const i64, mapped: *const u8, out:
             }
             return
         }
+        // Two palette indices at a time. The low index always comes
+        // first, even on a big-endian host. At most 64 pairs fit.
+        let width = if bits == 2u8 { 2usize } else { 3usize }
+        let mask = (1usize << width) - 1usize
+        var pairs: [u8; 128] = [0u8; 128]
+        for j in 0usize..(1usize << (width * 2usize)) {
+            pairs[j * 2usize] = mapped.read_at(j & mask)
+            pairs[j * 2usize + 1usize] = mapped.read_at(j >> width)
+        }
+        let from = pairs.as_ptr()
         if bits == 2u8 {
             for w in 0usize..128usize {
                 var b = u64.wrap(src_words.read_at(w))
                 let at = w * 32usize
-                for k in 0usize..32usize {
-                    out.write_at(at + k, mapped.read_at(usize.wrap(b & 3u64)))
-                    b >>= 2
+                for k in 0usize..16usize {
+                    _ = memcpy(out.add(at + k * 2usize), from.add(usize.wrap(b & 15u64) * 2usize), 2usize)
+                    b >>= 4
                 }
             }
             return
         }
-        var idx = 0usize
+        // Each complete 3-bit word has ten pairs and a single index.
+        // Their 4,095 bytes leave one last block in word 195.
         for w in 0usize..195usize {
             var b = u64.wrap(src_words.read_at(w))
-            for _ in 0usize..21usize {
-                out.write_at(idx, mapped.read_at(usize.wrap(b & 7u64)))
-                idx += 1usize
-                b >>= 3
+            let at = w * 21usize
+            for k in 0usize..10usize {
+                _ = memcpy(out.add(at + k * 2usize), from.add(usize.wrap(b & 63u64) * 2usize), 2usize)
+                b >>= 6
             }
+            out.write_at(at + 20usize, mapped.read_at(usize.wrap(b & 7u64)))
         }
         out.write_at(4095usize, mapped.read_at(usize.wrap(u64.wrap(src_words.read_at(195usize)) & 7u64)))
     }
@@ -644,15 +658,16 @@ impl Sub4Blocks {
         return out
     }
 
-    // Each block's kind looked up in `table`, over `out`, as `PalettedContainer.map_into` does:
-    // written in place, not pushed, and where every kind the palette names maps the same, that
-    // byte throughout.
-    fn map_into(self, table: List<u8>, out: mut List<u8>) {
+    /// Map the palette entries as they are checked. Leave `out` alone
+    /// and return false if any entry is outside `table`.
+    pub fn try_map_into(self, table: List<u8>, out: mut List<u8>) -> bool {
         var mapped: [u8; 8] = [0u8; 8]
         let n = usize(self.len)
         var same = true
         for j in 0usize..n {
-            mapped[j] = table[usize(self.palette[j])]
+            let id = usize(self.palette[j])
+            if id >= table.len() { return false }
+            mapped[j] = table[id]
             if mapped[j] != mapped[0] {
                 same = false
             }
@@ -671,6 +686,7 @@ impl Sub4Blocks {
             }
             out.set_len(ENTRIES)
         }
+        return true
     }
 
     fn values_into(self, out: mut List<u32>) {
@@ -1930,7 +1946,11 @@ impl BlockContainer {
                     out.set_len(ENTRIES)
                 }
             },
-            BlockContainer.Sub4(s) => s.value.map_into(table, mut out),
+            BlockContainer.Sub4(s) => {
+                if not s.value.try_map_into(table, mut out) {
+                    panic("a block state is outside the mapping table")
+                }
+            },
             BlockContainer.FullPacked(fp) => fp.value.map_into(table, mut out),
             BlockContainer.Full(c) => c.value.map_into(table, mut out),
         }
