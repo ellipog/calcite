@@ -305,7 +305,7 @@ Read this plugin's last committed item transaction number for the player. Check 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 441 | 1.45 | region, server, live | `world_write` | `core` | version-resilient |
+| 445 | 1.58 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -319,11 +319,11 @@ Result: `i64`. Zero before the first transaction, then the last number committed
 
 ## player_item_transaction
 
-Stage replacements and rewards together in the sender's region command or the first player_use_item handler to set handled to true. Other calls return wrong_phase. A missing or unchanged used slot or invalid request returns bad_argument. Only lack of space returns denied. A stale stack, wrong sequence, duplicate slot or competing write returns conflict. Malformed NBT or a damaged receipt returns bad_layout. Receipt and effect limits return budget_exceeded. A failed command, cancelled use or other inventory write can still discard the plan silently. Check player_item_sequence later.
+Stage replacements and rewards together in the sender's region command or the first player_use_item handler to set handled to true. Other calls return wrong_phase. A missing or unchanged used slot or invalid request returns bad_argument. Only lack of space returns denied. A stale stack, wrong sequence, duplicate slot or competing write such as after_use returns conflict. Malformed NBT or a damaged receipt returns bad_layout. Receipt and effect limits return budget_exceeded. A failed command, cancelled use or other inventory write can still discard the plan silently. Check player_item_sequence later.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 442 | 1.45 | region, server, live | `world_write` | `core` | version-resilient |
+| 446 | 1.58 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);

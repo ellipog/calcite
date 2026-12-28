@@ -1108,12 +1108,19 @@ pub fn command(decl: FnDecl, name: String, requires: String = "", aliases: Strin
 /// isn't loaded or defines no such event, the plugin doesn't load, or with `optional`, the handler
 /// isn't subscribed. With `optional`, a built-in event that an older server doesn't have is left out
 /// the same way.
+///
+/// Once a plugin with a `player_break_check` handler is disabled, no player can break a block until
+/// the server restarts. With `required: false`, breaks go on without this handler instead. A plugin
+/// with another handler of it at the same priority that's required stops them still.
 @attribute
-pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal, optional: bool = false, filter: String = "") -> Generated ! String {
+pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal, optional: bool = false, filter: String = "", required: bool = true) -> Generated ! String {
     let scope = try scope_of(decl, "@on")
     if decl.params.len() != 2 or type_name(decl.params[1].ty) != "Event" {
         fail "`@on` goes on `fn {decl.name}(ctx: {scope}, e: Event)`"
     }
+    let judges = name == "player_break_check" and priority != Priority.Observe
+    let misplaced = "`required: false` is for a `player_break_check` handler that can cancel, not `{decl.name}`"
+    if not required and name.contains(":") { fail misplaced }
     let prio = match priority {
         Priority.Early => "PRIORITY_EARLY",
         Priority.Normal => "PRIORITY_NORMAL",
@@ -1127,6 +1134,7 @@ pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal, opti
         return try on_plugin_event(decl, name, scope, String(prio), optional)
     }
     let want = try event_scope(decl, name, scope)
+    if not required and not judges { fail misplaced }
     let part = camel(decl.name)
     let constant = "EVENT_{upper(name)}"
     var g = Gen.new(part)
@@ -1142,10 +1150,8 @@ pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal, opti
     if not want.is_empty() {
         g.use_sdk(want.copy())
     }
-    if optional {
-        g.use_sdk(String("STATUS_BAD_ARGUMENT"))
-        g.use_sdk(String("STATUS_UNSUPPORTED"))
-    }
+    if optional { g.use_sdk(String("STATUS_BAD_ARGUMENT")) }
+    if optional or not required { g.use_sdk(String("STATUS_UNSUPPORTED")) }
     // A server older than the event answers that it's no event of its own.
     let subscribe = if optional {
         "match ctx.event_subscribe({constant}, {prio}) \{\n                    ok(_) => \{\},\n                    err(e) => \{\n                        if e.code == STATUS_BAD_ARGUMENT or e.code == STATUS_UNSUPPORTED \{\n                            return\n                        \}\n                        fail e\n                    \},\n                \}"
@@ -1153,6 +1159,26 @@ pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal, opti
         "_ = try ctx.event_subscribe({constant}, {prio})"
     }
     let in_scope = only_in(want)
+    // Handlers at one priority share a subscription. The mark eight bits up says that each of them is
+    // spared: one that isn't takes it away, and a part that knows nothing of it leaves none.
+    let mark = if required { "" } else { " | (bit << 8)" }
+    let marked = if judges and required { "events.insert({constant}, registered & ~(bit << 8))" } else { String() }
+    let settle = if required {
+        String()
+    } else {
+        #"
+
+            fn part_subscribed(ctx: GlobalCtx, events: Map<u32, u32>) ! AbiError {
+                let registered = events.get(#{constant}) ?? 0
+                let bit = 1u32 << #{prio}
+                if registered & (bit << 8) == 0 { return }
+                // A server older than the call keeps it required.
+                if let err(e) = ctx.event_set_required(#{constant}, #{prio}, false) {
+                    if e.code != STATUS_UNSUPPORTED { fail e }
+                }
+            }
+        "#
+    }
     var out = Generated.new()
     out.require_use(part.copy(), unlisted(decl.name, part, "an `@on` handler", "it never runs"))
     out.add(g.imports())
@@ -1192,11 +1218,13 @@ pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal, opti
                 let registered = events.get(#{constant}) ?? 0
                 let bit = 1u32 << #{prio}
                 if registered & bit != 0 {
+                    #{marked}
                     return
                 }
                 #{subscribe}
-                events.insert(#{constant}, registered | bit)
+                events.insert(#{constant}, registered | bit#{mark})
             }
+            #{settle}
 
             fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
                 let event = u64(#{constant})
@@ -2526,6 +2554,7 @@ fn entity_keys() -> List<(str, str, str)> {
         ("data", "String", "list of compounds"),
         ("callbacks", "List<String>", ""),
         ("display", "String", ""),
+        ("mob", "String", "compound"),
     ]
 }
 
@@ -3471,7 +3500,8 @@ pub fn item(decl: StructDecl, id: String, base: String = "") -> Generated ! Stri
 /// `update_interval`, one of at least 1; `fire_immune`, `summonable`, `sync_velocity`, `no_gravity`,
 /// `no_physics`, `saved`, `solo_rider`, `attached`, `pickable` and `ignore_rider_moves`, `bool`s;
 /// `pick_item`, a `String`;
-/// `held`, a `String` of SNBT for a list of 3 numbers; `data`, a
+/// `held`, a `String` of SNBT for a list of 3 numbers; `mob`, a `String` of SNBT for a compound,
+/// which has it be a mob; `data`, a
 /// `String` of SNBT for a list of synced data slots, each a compound with a `name` string, an
 /// `index` from 0 to 254, a `serializer` of 0 or more, a `codec` and a `default`, no two with one
 /// name or index; and `callbacks`, a `List<String>` literal of `tick`, `physics`, `collide`,
@@ -3664,6 +3694,14 @@ pub fn plugin(decl: StructDecl, id: String, name: String = "", version: String =
             }
             "#)
         calls.push('\n')
+    }
+    for f in decl.fields {
+        loads.push_str(#"
+            if let err(e) = #{f.ty.text}.part_subscribed(ctx, events) {
+                return e.code
+            }
+            "#)
+        loads.push('\n')
     }
     let shown = if name.is_empty() { id.copy() } else { name.copy() }
     var g = Gen.new(decl.name)

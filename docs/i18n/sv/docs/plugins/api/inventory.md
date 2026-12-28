@@ -305,7 +305,7 @@ Läs numret på den senaste slutförda föremålstransaktionen för det här ins
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 441 | 1.45 | region, server, live | `world_write` | `core` | versionstålig |
+| 445 | 1.58 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -319,11 +319,11 @@ Resultat: `i64`. Noll före den första transaktionen och därefter det senast b
 
 ## player_item_transaction
 
-Förbered byten och belöningar tillsammans i avsändarens regionkommando eller den första hanteraren för player_use_item som sätter handled till true. Andra anrop ger wrong_phase. Om den använda platsen saknas eller är oförändrad, eller om begäran är ogiltig, får du bad_argument. Bara platsbrist ger denied. En inaktuell stapel, fel nummer, en upprepad plats eller en konkurrerande skrivning ger conflict. Felaktig NBT eller ett skadat kvitto ger bad_layout. Om gränsen för kvitton eller effekter överskrids blir svaret budget_exceeded. Om kommandot misslyckas, användningen avbryts eller någon skriver till inventariet igen kan planen fortfarande förkastas utan besked. Kontrollera player_item_sequence senare.
+Förbered byten och belöningar tillsammans i avsändarens regionkommando eller den första hanteraren för player_use_item som sätter handled till true. Andra anrop ger wrong_phase. Om den använda platsen saknas eller är oförändrad, eller om begäran är ogiltig, får du bad_argument. Bara platsbrist ger denied. En inaktuell stapel, fel nummer, en upprepad plats eller en konkurrerande skrivning som after_use ger conflict. Felaktig NBT eller ett skadat kvitto ger bad_layout. Om gränsen för kvitton eller effekter överskrids blir svaret budget_exceeded. Om kommandot misslyckas, användningen avbryts eller någon skriver till inventariet igen kan planen fortfarande förkastas utan besked. Kontrollera player_item_sequence senare.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 442 | 1.45 | region, server, live | `world_write` | `core` | versionstålig |
+| 446 | 1.58 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);

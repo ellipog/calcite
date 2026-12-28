@@ -260,7 +260,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"player_experience_gain"` | 是 | `player`、`amount`*、`reason` |
 | `"player_level_change"` | 否 | `player`、`old_level`、`new_level` |
 | `"player_advancement_awarded"` | 否 | `player`、`advancement`、`criterion` |
-| `"player_use_item"` | 是 | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
+| `"player_use_item"` | 是 | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_swing"` | 否 | `player`、`hand`、`item`?、`sneaking` |
 | `"player_slot_change"` | 是 | `player`、`old_slot`、`new_slot` |
 | `"virtual_interact"` | 否 | `player`、`object`、`action`、`hand`?、`hit`?、`secondary`? |
@@ -321,6 +321,7 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 
 客户端可以用任一只手发送 `"player_use_item"`，即使刚才与方块或实体的交互没有生效，因此不一定是对空气使用。检查 `hand`、`item` 和 `sneaking`。要替换原行为，将 `handled` 设为 true。无论是否设置 `handled`，都可以设 `cooldown_ticks`（0 到 72000），为物品的原冷却组开始冷却。冷却从使用开始时计算，并取代物品自身的冷却。取消优先，且不开始冷却。空手、旁观模式或冷却中不会触发此事件。SDK 的[物品技能](inventories.md#item-abilities)会做这些检查。
 
+从 1.57 开始，拥有 `world_write` 权限的处理函数可在接管使用行为时通过 `after_use` 消耗一次充能。物品 ID 和 `use_cooldown` 必须保持不变，数量不得增加。空复合标签会清空手中的物品，空字节序列会撤回提议。提出修改的处理函数返回时，`handled` 必须为 true。`Observe` 看到的是服务器检查手中物品之前的提议。若使用被取消或手中物品发生变化，修改和冷却都不会生效。处理函数传送玩家时仍会消耗充能。
 只设置 `handled` 时，物品会留在玩家手中。要同时消耗物品并发放奖励，请参阅[物品事务](inventories.md#spending-items-and-giving-rewards)。
 
 `"player_swing"` 在服务器处理前报告客户端的挥手请求，给出主手、手中物品（如果有）和服务器记录的潜行状态。它不能取消。`"player_slot_change"` 可以拒绝切换快捷栏槽位，服务器会重发原槽位，且不会中断正在使用的物品。槽位为 0 到 8。
@@ -408,6 +409,14 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 要在移除前保护方块，请使用 `"player_break_check"`。它也适用于插件请求的破坏。最初的敲击可能已经触发了方块效果。处理器可以查询、记录日志或取消。后续处理器不能撤销已有的否决。
 
 观察者只需 `events`。能否决破坏的处理器还需要 `protect_mining`。处理器出错时服务器会阻止此次破坏。如果插件因多次出错而被停用，挖掘将一直被阻止，直到管理员修复或移除插件并重启服务器。
+
+从 API 1.47 起，不承担保护作用的插件可以使用 `required: false`，让挖掘在插件被停用后无需其处理器也能继续：
+
+```calx
+@on("player_break_check", required: false)
+```
+
+插件运行期间，某次调用失败仍会阻止那一次破坏。默认值为 `true`，保护方块的插件应保留默认值。如果插件在同一优先级有两个处理器，两者都需要 `required: false`。在早于 API 1.47 的服务端上，没有该处理器时挖掘仍会停止。不使用 SDK 属性时，请在加载期间调用 `event_set_required`。
 
 检查时请使用玩家的 UUID 和本地规则。可以读取插件数据或配置，但不能在此调用 `permission_check`、物品栏函数或其他服务。
 

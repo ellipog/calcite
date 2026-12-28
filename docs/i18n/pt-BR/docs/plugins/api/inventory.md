@@ -305,7 +305,7 @@ Lê o número da última transação de itens confirmada para este plugin e joga
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 441 | 1.45 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+| 445 | 1.58 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -319,11 +319,11 @@ Resultado: `i64`. Zero antes da primeira transação e depois o último número 
 
 ## player_item_transaction
 
-Prepara substituições e recompensas juntas no comando de região do remetente ou no primeiro manipulador de player_use_item que definir handled como true. Outras chamadas retornam wrong_phase. Se o espaço usado estiver ausente ou inalterado ou o pedido for inválido, retorna bad_argument. Apenas a falta de espaço retorna denied. Uma pilha desatualizada, um número incorreto, um espaço repetido ou uma escrita concorrente resulta em conflict. NBT malformado ou recibo corrompido resulta em bad_layout. Exceder os limites de recibos ou efeitos resulta em budget_exceeded. Se o comando falhar, o uso for cancelado ou houver outra escrita no inventário, o plano ainda poderá ser descartado sem aviso. Consulte player_item_sequence depois.
+Prepara substituições e recompensas juntas no comando de região do remetente ou no primeiro manipulador de player_use_item que definir handled como true. Outras chamadas retornam wrong_phase. Se o espaço usado estiver ausente ou inalterado ou o pedido for inválido, retorna bad_argument. Apenas a falta de espaço retorna denied. Uma pilha desatualizada, um número incorreto, um espaço repetido ou uma escrita concorrente, como after_use, resulta em conflict. NBT malformado ou recibo corrompido resulta em bad_layout. Exceder os limites de recibos ou efeitos resulta em budget_exceeded. Se o comando falhar, o uso for cancelado ou houver outra escrita no inventário, o plano ainda poderá ser descartado sem aviso. Consulte player_item_sequence depois.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 442 | 1.45 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+| 446 | 1.58 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);

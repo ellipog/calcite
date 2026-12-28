@@ -305,7 +305,7 @@ Odczytuje numer ostatniej zatwierdzonej transakcji przedmiotów tej wtyczki dla 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 441 | 1.45 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+| 445 | 1.58 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -319,11 +319,11 @@ Wynik: `i64`. Zero przed pierwszą transakcją, a potem numer ostatniej zatwierd
 
 ## player_item_transaction
 
-Przygotowuje jednocześnie zamiany i nagrody w poleceniu regionalnym nadawcy lub w pierwszej funkcji obsługującej player_use_item, która ustawi handled na true. Inne wywołania zwracają wrong_phase. Brak użytego pola, pozostawienie go bez zmian lub nieprawidłowe żądanie skutkuje bad_argument. Tylko brak miejsca zwraca denied. Nieaktualny stos, błędny numer, powtórzone pole lub kolidujący zapis daje conflict. Błędny NBT lub uszkodzony wpis daje bad_layout. Przekroczenie limitu wpisów lub efektów daje budget_exceeded. Niepowodzenie polecenia, anulowanie użycia lub inny zapis w ekwipunku może spowodować odrzucenie planu bez powiadomienia. Sprawdź później player_item_sequence.
+Przygotowuje jednocześnie zamiany i nagrody w poleceniu regionalnym nadawcy lub w pierwszej funkcji obsługującej player_use_item, która ustawi handled na true. Inne wywołania zwracają wrong_phase. Brak użytego pola, pozostawienie go bez zmian lub nieprawidłowe żądanie skutkuje bad_argument. Tylko brak miejsca zwraca denied. Nieaktualny stos, błędny numer, powtórzone pole lub kolidujący zapis, na przykład after_use, daje conflict. Błędny NBT lub uszkodzony wpis daje bad_layout. Przekroczenie limitu wpisów lub efektów daje budget_exceeded. Niepowodzenie polecenia, anulowanie użycia lub inny zapis w ekwipunku może spowodować odrzucenie planu bez powiadomienia. Sprawdź później player_item_sequence.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 442 | 1.45 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+| 446 | 1.58 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);

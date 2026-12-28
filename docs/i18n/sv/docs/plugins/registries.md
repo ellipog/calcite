@@ -5,7 +5,7 @@ description: Lägga till block, föremål, entitetstyper, recept och andra regis
 
 # Register
 
-En plugin lägger till poster i spelets register medan den laddas, innan världen laddas: block med sina tillstånd, föremål, entitetstyper och resten. Register går bara att lägga till i. En egen posts numeriska id kommer efter varje vanilla-post i dess register, så att inget vanilla-id flyttas, och sparningar namnger poster via id med namnrymd, så att en värld behåller sina egna block och föremål när en pluginuppdatering numrerar dem annorlunda. När pluginerna har laddats fryses registren, förutom att en [live-omladdning](reloading.md) kan lägga till andra poster än recept där operatören har satt `plugin-reload-registry-policy=reconfigure`.
+En plugin lägger till poster i spelets register medan den laddas, innan världen laddas: block med sina tillstånd, föremål, entitetstyper och resten. Nya poster läggs till sist i varje register. En egen posts numeriska id kommer efter varje vanilla-post i dess register, så att inget vanilla-id flyttas, och sparningar namnger poster via id med namnrymd, så att en värld behåller sina egna block och föremål när en pluginuppdatering numrerar dem annorlunda. När pluginerna har laddats fryses registren, förutom att en [live-omladdning](reloading.md) kan lägga till eller uppdatera vissa poster enligt beskrivningen nedan om operatören har satt `plugin-reload-registry-policy=reconfigure`.
 
 ## Exempel {#example}
 
@@ -35,7 +35,7 @@ pub struct LampItem {
 | --- | --- |
 | `@block(id, template:)` | Ett block som beter sig som `template` (standard `minecraft:stone`). Varje fält är en av dess egenskaper: en `bool` har värdena `false` och `true`, ett heltal värdena i `@range(min, max)`, som ryms i dess typ och inte räknar från en `i32` förbi 2 147 483 647, och en `String` värdena i `@values("a", "b")`, skrivna med gemena bokstäver, siffror och `_`. Varje fälts standardvärde är en literal, och standardvärdena är dess standardtillstånd. Ett block har högst 65 536 tillstånd. |
 | `@item(id, base:)` | Ett föremål vars definitionsnycklar är dess fält med sina standardvärden: `max_stack` (`i32`), `components` (en `String` med SNBT för ett compound, som `#"{'minecraft:rarity': 'rare'}"#`), `block`, `base` och `crafting_remainder` (`String`), `creative`, `swings` och `breaks_blocks` (`bool`), `use_duration` (`i32`) och `callbacks` (en `List<String>` med literaler). `base` kan vara argumentet i stället för ett fält. Ett fält med ett annat namn eller en annan typ, eller ett värde som servern nekar, som en `max_stack` utanför 1 till 99 eller en `block` eller `base` som inte är ett id, får bygget att misslyckas. |
-| `@entity(id)` | En entitetstyp, på samma sätt, med `template` och `display` (`String`), `width`, `height` och `eye_height` (`f32`), `category` (`String`), `tracking_range` och `update_interval` (`i32`), `fire_immune`, `summonable`, `sync_velocity`, `no_gravity`, `no_physics`, `saved`, `solo_rider`, `attached`, `pickable` och `ignore_rider_moves` (`bool`), `pick_item` (`String`), `held` (en `String` med SNBT för en lista med 3 tal), `data` (en `String` med SNBT för en lista med plats-compounds) och `callbacks` (`List<String>`). Servern kontrollerar en `data`-plats `codec`, och att dess `default` passar den, när den laddar pluginen. |
+| `@entity(id)` | En entitetstyp, på samma sätt, med `template` och `display` (`String`), `width`, `height` och `eye_height` (`f32`), `category` (`String`), `tracking_range` och `update_interval` (`i32`), `fire_immune`, `summonable`, `sync_velocity`, `no_gravity`, `no_physics`, `saved`, `solo_rider`, `attached`, `pickable` och `ignore_rider_moves` (`bool`), `pick_item` (`String`), `held` (en `String` med SNBT för en lista med 3 tal), `mob` (en `String` med SNBT för en compound), `data` (en `String` med SNBT för en lista med plats-compounds) och `callbacks` (`List<String>`). Servern kontrollerar en `data`-plats `codec`, och att dess `default` passar den, när den laddar pluginen. |
 
 Nycklar som ett fält inte kan ge, som ett blocks `resistance` eller dess redstonesignal i vissa tillstånd, går genom `registry_register` och `block_states_register` i en egen del. Samma lampa, lika sprängtålig som sten och med en redstonesignal på 15 när den lyser:
 
@@ -95,7 +95,7 @@ De här anropen fungerar bara i den globala instansen medan pluginen laddas. `re
 | `REGISTRY_ITEM` | `max_stack`, 1 till 99 (standard 64); `components`, datakomponenterna som varje stack har om den inte säger annat; `block`, blocket som det placerar där dess plugin inte själv tar användningen, enligt reglerna för det blockets `template`: en platta dubblas, trappor vrids, en mur ansluter och en dörr får sin övre halva; `base`, vanilla-föremålet som vanilla-klienter får se i dess ställe; `creative`, om en kreativ spelare kan skapa det (standard true); `use_duration`, hur många tickar en användning av det varar, minst 1 (standard det som dess komponenter säger); `crafting_remainder`, föremålet som ett av det lämnar kvar vid tillverkning, bryggning eller som bränsle; `swings`, false där armen på spelaren som håller det är stilla; `breaks_blocks`, false där en spelare inte bryter något block med det i huvudhanden; `callbacks`, en lista med `use_tick`, `finish`, `release`, `stacked_on`, `stacked_on_me` och `dispense`. |
 | `REGISTRY_DATA_COMPONENT_TYPE` | `codec`, `persistent`, `synced`; `predicate`, ett föremålspredikat som följer med det, för kommandon och paket: `id`, dess namn i `minecraft:data_component_predicate_type`, `field`, fältet i kodekens post som det jämför med värdet det får, och `default`, det fältets värde för en stack utan komponenten. |
 | `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`, blocken som den kan finnas vid; `ticks`; `sync`, om ändringar skickas till chunkens spelare. |
-| `REGISTRY_ENTITY_TYPE` | `template`, vanilla-typen som visas för klienter utan den egna typen; `width` och `height`, var och en ändlig och 0 eller mer (0 gånger 0 som vanillas `marker`), och `eye_height`; `category`; `tracking_range` i chunkar och `update_interval` i tickar; `fire_immune`, `summonable`; `sync_velocity`, om dess rörelse skickas när den ändras (standard true); `no_gravity`; `no_physics`, om den går genom block när dess plugin flyttar den; `held`, `[x, y, z]`, var det som den rider på håller den, från dess fötter; `saved`, om den sparas med sin chunk, även det som rider på den (standard true); `solo_rider`, om en spelare som är ensam på den tar med den när de lämnar, som från en häst, i stället för att lämna den i dess chunk (standard true); `attached`, om den hänger på ett block som en tavla gör: en kolv, en shulker eller något annat som flyttar eller knuffar den anropar dess `hurt` med `minecraft:generic_kill` i stället för att flytta den, och en explosion som lämnar block i fred eller kommer från något i vatten når den inte (standard false); `pickable`, om pilar och andra projektiler, fiskekrokar och spjut träffar den, efter dess box, och anropar dess `hurt` när de gör skada (standard false); `ignore_rider_moves`, om det som klienten för en spelare som rider på den säger om var den är inte har någon verkan, för ett fordon som varje klient flyttar själv medan pluginen bestämmer var det är: utan den loggas en position mer än ett block bort och den rätta skickas tillbaka. Med den räknas en annan position än serverns bara som att spelaren gör något, för tidsgränsen för inaktivitet (standard false); `pick_item`, föremålet som en spelare får som plockar den med mittenknappen på musen; `data`, dess egna synkade dataplatser. |
+| `REGISTRY_ENTITY_TYPE` | `mob`, som [gör den till en mobb](entities.md#mobs); `template`, vanilla-typen som visas för klienter utan den egna typen; `width` och `height`, var och en ändlig och 0 eller mer (0 gånger 0 som vanillas `marker`), och `eye_height`; `category`; `tracking_range` i chunkar och `update_interval` i tickar; `fire_immune`, `summonable`; `sync_velocity`, om dess rörelse skickas när den ändras (standard true); `no_gravity`; `no_physics`, om den går genom block när dess plugin flyttar den; `held`, `[x, y, z]`, var det som den rider på håller den, från dess fötter; `saved`, om den sparas med sin chunk, även det som rider på den (standard true); `solo_rider`, om en spelare som är ensam på den tar med den när de lämnar, som från en häst, i stället för att lämna den i dess chunk (standard true); `attached`, om den hänger på ett block som en tavla gör: en kolv, en shulker eller något annat som flyttar eller knuffar den anropar dess `hurt` med `minecraft:generic_kill` i stället för att flytta den, och en explosion som lämnar block i fred eller kommer från något i vatten når den inte (standard false); `pickable`, om pilar och andra projektiler, fiskekrokar och spjut träffar den, efter dess box, och anropar dess `hurt` när de gör skada (standard false); `ignore_rider_moves`, om det som klienten för en spelare som rider på den säger om var den är inte har någon verkan, för ett fordon som varje klient flyttar själv medan pluginen bestämmer var det är: utan den loggas en position mer än ett block bort och den rätta skickas tillbaka. Med den räknas en annan position än serverns bara som att spelaren gör något, för tidsgränsen för inaktivitet (standard false); `pick_item`, föremålet som en spelare får som plockar den med mittenknappen på musen; `data`, dess egna synkade dataplatser. |
 | `REGISTRY_FLUID` | `block`, dess vätskeblock, vars egenskap `level` säger hur mycket det är av den, 0 för en källa, 1 till 7 allt mindre och 8 för fallande (utan den rinner den inte); `bucket`, dess hink, som spelare och dispensrar tömmer och fyller; `tick_rate`, tickarna mellan dess steg (standard 5); `spread`, hur långt den rinner på plan mark, 1 till 8 (standard 4; av avstånden från 4 till 6 har vanillas regler inget, så de blir 3; vattnets är 7); `slope_distance`, hur långt den letar efter en väg ner, 1 till 8 (standard 4); `source_conversion`, om två källor gör en tredje (standard true); `turns_lava`, två blocktillstånd, som `minecraft:oak_log[axis=x]`, som en lavakälla och rinnande lava bredvid den blir; `physics`, hur det som är i den rör sig: `none`, som i luft (standard), `water`, så att det simmar, flyter och drunknar som i vatten, eller `lava`, så att det bromsas som i grund lava och inte brinner, och föremål sjunker; och `fall_distance`, andelen av ett fall som är kvar efter varje rörelse i den, 0 till 1 (standard 0 för `water`, 0.5 för `lava`, 1 för `none`). En annan vätska rinner bara in på dess plats om dess block är i blocktaggen `minecraft:washed_away_by_fluids`, som vatten och lava är, vilket pluginens datapaket lägger till. Det finns plats för 29 vätskor, alla pluginers tillsammans. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
@@ -105,7 +105,7 @@ De här anropen fungerar bara i den globala instansen medan pluginen laddas. `re
 | `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` eller `neutral`; `color`, `0xRRGGBB`; `instant`. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`, dess sprite i klientens `map_decorations`-atlas (standard dess eget id); `show_on_item_frame`, om den ritas på en karta i en ram (standard false); `track_count`, om den räknas mot de 256 dekorationer som en karta kan ha innan den inte tar emot fler fanor (standard false). Märken av den sätts på kartor med [`live_map_mark`](live-instance.md#marks-on-maps). En klient utan den får dem inte skickade. |
 
-Nycklar som en post inte har får sina standardvärden, och nycklar som värden inte känner till behålls. Block och entitetstyper tar också `callbacks`, metoderna som deras plugin hanterar åt dem, nedan. Varje annat register, som biomer, förtrollningar och skadetyper, behåller definitionen som den angavs, vilket är postens datapaketinnehåll; värden kontrollerar det inte.
+Nycklar som en post inte har får sina standardvärden, och nycklar som värden inte känner till behålls. Block och entitetstyper tar också `callbacks`, metoderna som deras plugin hanterar åt dem, nedan. Biomer och skadetyper behåller definitionen oförändrad. Värden kontrollerar [förtrollningar](#enchantments) med samma kodek som för datapaket.
 
 ### Block som vrids {#blocks-that-turn}
 
@@ -124,6 +124,58 @@ Var och en är en heltalsarray med ett tal för vart och ett av blockets tillst�
 ```
 
 En lista av en annan längd, eller med ett tal som inte är ett av blockets tillstånd, nekas med `bad_argument`: av `registry_register` där definitionen har `properties`, och annars av `block_states_register`. Ett block som aldrig får tillstånd vrids inte.
+
+## Förtrollningar {#enchantments}
+
+Med `registries` kan du registrera en `Enchantment` vid inläsning eller skicka datapaketets fält som NBT till `registry_register(REGISTRY_ENCHANTMENT, ...)`. Servern kör de vanilla-effekter i `effects` som den stöder. Använd en händelsehanterare i pluginen för att ge en egen statuseffekt. Här använder pluginen även `events` och `world_write` för att ge en erfarenhetspoäng per nivå vid varje attackförsök, även när målet inte tar skada.
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchantments.{Enchantment, level_on}
+import calcite.kit.{Event, Part}
+
+@plugin(id: "runes", api: "1.42")
+pub struct Runes {
+    start: Start
+    study: Study
+}
+
+pub struct Start {}
+
+impl Part for Start {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let edge = Enchantment {
+            id: "runes:edge",
+            title: "Edge",
+            supported: ["#minecraft:swords"],
+            slots: ["mainhand"],
+            max_level: 3,
+            exclusive: ["minecraft:sharpness"],
+        }
+        _ = try edge.register(ctx)
+    }
+}
+
+@on("player_attack_entity")
+pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let slot = try ctx.player_selected_slot(player)
+    let held = try ctx.inventory_get(try ctx.player_inventory(player), slot)
+    let level = try level_on(ctx, held, "runes:edge")
+    if level > 0 { try ctx.player_give_experience(player, level) }
+}
+```
+
+Prova `/enchant @s runes:edge 2` med ett svärd i handen. `level_on` läser aktiva nivåer, `stored_in` läser lagrade nivåer och `book` skapar en förtrollad bok. `Levels.of` väljer komponenten för en `ItemEdit`. Med `Levels.set` tar 0 bort förtrollningen och 1 till 255 anger nivån utan kontroll av vanliga gränser och konflikter. Använd `Levels.put` innan du bygger stapeln.
+
+Vanilla-klienter får posten vid konfigurationen. Lägg till dess ID i `#minecraft:in_enchanting_table` i ett datapaket för att erbjuda förtrollningen vid bordet. Behåll samma ID efter omstart. Ett dubblerat ID i ett paket stoppar inläsningen, och en omladdning kan inte ta bort en förtrollning.
+
+En förtrollning kan hänvisa till föremål, block, entitetstyper, ljud och statuseffekter som en plugin registrerar senare. I kopian som skickas till en vanilla-klient utelämnar servern de effekter som klienten inte kan läsa. Om en referens fortfarande saknar mål när paketen har lästs in varnar Calcite och hoppar över den berörda delen. Från API 1.56 kan du kontrollera `last_error` efter `bad_argument` för en ogiltig definition. Äldre pluginer, även de för 1.0, kan fortfarande skicka noll byte eller valfri sammansatt NBT-tagg. Calcite behåller läsbara fält, använder standardvärden för resten och varnar en gång per berörd definition.
+
+Om pluginen eller paketet saknas vid start behåller ett känt föremål giltiga egna nivåer i `calcite:inactive_enchantments` i stapelns rot, separat från `custom_data`. När definitionen är tillbaka återställer den vanliga kodeken nivåerna när det sparade föremålet läses eller när en plugin lämnar tillbaka en stapel från sitt förråd. En uttrycklig borttagning av komponenten har företräde. Annars gäller den aktuella nivån framför en sparad nivå med samma ID.
+
+Från API 1.56 kan `ItemEdit` och `inventory_set` bevara fältet vid kopiering av en stapel. En ny stapel saknar fältet. För äldre API-versioner döljer Calcite fältet vid läsning av inventariet och i händelsernas föremålsfält. Calcite kan behålla nivåerna om pluginen läser stapeln och skriver en motsvarande ändring till samma plats i samma anrop. Vid kopiering till en annan plats kan nivåerna gå förlorade. Säkerhetskopiera innan du tar bort föremålstyper eller byter till en äldre server.
 
 ## Återanrop {#callbacks}
 
@@ -253,6 +305,10 @@ Sätt `display` på en block- eller entitetsdefinition till ett id för en före
 
 Ett föremåls `base` är ett vanilla-föremål som inte är luft, och varje klient får en stack av föremålet skickad som en stack av dess bas: föremålets egna komponenter över basens, med `custom_data` som håller `"calcite:item"` satt till föremålets id. Så stacken har föremålets namn, stackstorlek och andra komponenter, och ser ut som sin bas. Ett föremål utan eget `item_name` namnges av sin översättningsnyckel, `item.<namespace>.<path>`, som ett resurspaket kan ange, och annars av sin sökväg med versal begynnelsebokstav: `lamps:lamp` blir `Lamp`. Recept, receptboken och komponenter som listar föremål, som `repairable`, anger basen där de skulle ange föremålet. Föremålstaggar utelämnar föremålet, och dess statistik skickas inte.
 
+**Redigera ett registrerat föremål.** Med `reconfigure` kan samma plugin deklarera föremålet på nytt i `on_load` med andra värden för `swings` och `breaks_blocks`. Den kan även lägga till, ändra eller ta bort följande standardkomponenter från `minecraft` (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) och ändra varaktigheten för `use_cooldown`. Nedkylningsgruppen är fast. Övriga fält måste vara identiska, inklusive basen, stackgränsen, återanropen och pluginens data.
+
+Befintliga stackar använder de nya standardvärdena, förutom de komponenter som stacken själv har ändrat eller tagit bort. Om du till exempel ändrar `item_model` uppdateras trollstaven som en spelare redan håller i handen, medan en stav med egen modell förblir oförändrad. Vid ogiltiga standardvärden eller ett misslyckat byte i arbetstrådarna gäller den gamla definitionen fortfarande.
+
 Servern nekar ett föremål utan `base` om inte pluginen har behörigheten `modded_clients`, eftersom bara en klient med en mod som lägger till föremålet kan visa det.
 
 Ett föremål vars `components` gör det `enchantable` tar de förtrollningar som dess `base` tar: i förtrollningsbordet och städet, med `/enchant` och från loot. Med `base: "minecraft:mace"` och `enchantable: {value: 15}` tar det `minecraft:density` men inte `minecraft:sharpness`. Ändrar ett datapaket vad basen tar gäller det föremålet också. Ett föremål utan `enchantable`, som en menyknapp som ser ut som ett svärd, tar ingenting för sin bas skull. En förtrollning vars `supported_items` nämner ett föremål, eller en tagg det finns i, kan läggas på det oavsett bas. Bara en `minecraft:mace` kan göra stridsklubbans krossattack, så Density, som förstärker den, gör ingenting på ett föremål som bara ser ut som en. Sweeping Edge fungerar bara på ett föremål i föremålstaggen `minecraft:swords`, eftersom bara de kan göra svepattacker.
@@ -322,7 +378,9 @@ impl Part for Recipes {
 
 Varje typ börjar med `minecraft:`. I tillverkningstyperna lämnar `"player_only": true` receptet åt spelare: tillverkarblock hoppar över det. För att låta ett recept bero på vem som tillverkar det kontrollerar du i [`"craft_item"`](events.md#blocks-items-and-inventories). Ingredienser utanför tillverkningsrutnätet är vanilla-föremål. Ett resultat kan vara ett av pluginens egna föremål om det redan är registrerat och har en `base`.
 
-Ett datapaketsrecept med samma namn vinner. Ett ändrat eller nytt recept kräver en omstart av servern: en live-omladdning nekas.
+Ett recept med samma namn i ett datapaket har företräde. Som standard måste en plugin ange samma recept när den laddas om.
+
+Med `plugin-reload-registry-policy=reconfigure` anger du hela listan i `on_load`. Behåll namnet för att ändra ett recept, välj ett nytt namn för att lägga till ett recept eller utelämna receptet för att ta bort det. Vid en lyckad omladdning behålls pluginernas ordning och servern uppdaterar receptböckerna och förhandsvisningarna i öppna tillverkningsfönster. Om servern nekar omladdningen gäller de gamla recepten fortfarande.
 
 Anropet misslyckas med `bad_argument` för en definition som inte går att läsa eller är över 8192 byte, eller ett namn över 256 byte eller i en annan namnrymd, `conflict` för ett namn som redan används, `budget_exceeded` efter 256 recept för pluginen eller 1024 för alla pluginer, och `wrong_phase` efter laddningen.
 

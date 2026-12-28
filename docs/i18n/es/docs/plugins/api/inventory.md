@@ -305,7 +305,7 @@ Lee el número de la última transacción de objetos confirmada para este plugin
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 441 | 1.45 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+| 445 | 1.58 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -319,11 +319,11 @@ Resultado: `i64`. Cero antes de la primera transacción y después el último n�
 
 ## player_item_transaction
 
-Prepara los reemplazos y las recompensas juntos en un comando de región del remitente o en el primer manejador de player_use_item que ponga handled en true. Otras llamadas devuelven wrong_phase. Si falta la ranura usada, no cambia o la solicitud no es válida, devuelve bad_argument. Solo la falta de espacio devuelve denied. Una pila desactualizada, un número incorrecto, una ranura repetida u otra escritura en conflicto devuelven conflict. Un NBT mal formado o un recibo dañado devuelven bad_layout. Superar los límites de recibos o efectos devuelve budget_exceeded. Si el comando falla, el uso se cancela o se vuelve a escribir en el inventario, el plan puede descartarse sin aviso. Consulta player_item_sequence más tarde.
+Prepara los reemplazos y las recompensas juntos en un comando de región del remitente o en el primer manejador de player_use_item que ponga handled en true. Otras llamadas devuelven wrong_phase. Si falta la ranura usada, no cambia o la solicitud no es válida, devuelve bad_argument. Solo la falta de espacio devuelve denied. Una pila desactualizada, un número incorrecto, una ranura repetida u otra escritura en conflicto, como after_use, devuelven conflict. Un NBT mal formado o un recibo dañado devuelven bad_layout. Superar los límites de recibos o efectos devuelve budget_exceeded. Si el comando falla, el uso se cancela o se vuelve a escribir en el inventario, el plan puede descartarse sin aviso. Consulta player_item_sequence más tarde.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 442 | 1.45 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+| 446 | 1.58 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);

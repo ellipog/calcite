@@ -142,6 +142,7 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 - `cooldown_ticks` (0 till 72000) visar vanillas nedkylning på föremålet, och fungerar bara med `"player_use_item"`. Ett slag går inte att avbryta, så attacken sker även om förmågan tar det.
+- För att förbruka en laddning när nedkylningen börjar anger du `after_use: some(try item.build(ctx))` i `Ability`-regeln du skickar till `claim` vid `player_use_item`. Det föreslår en ändring. Låt platsen vara tills händelsen är klar. Använd `after_use: some([])` för att tömma handen. Utelämna argumentet för att behålla föremålet.
 - Ett klick på ett block kan också skicka en användning. `AbilityGate`, som sparas per spelare, låter en förmåga köras högst en gång per tick.
 - Matcha på föremålets id eller en privat komponent, aldrig på dess namn eller beskrivning, som en spelare kan kopiera.
 
@@ -283,7 +284,7 @@ import calcite.item_transactions.{ItemTransaction}
 import calcite.items.{edit_item, new_item}
 import calcite.kit.{Event, Text, tell}
 
-@plugin(id: "barter", api: "1.45")
+@plugin(id: "barter", api: "1.58")
 pub struct Barter {
     trade: Trade
 }

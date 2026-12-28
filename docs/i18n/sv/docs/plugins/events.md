@@ -260,7 +260,7 @@ En tick utlöser högst 16 `"status_ping"`- och 16 `"pre_auth"`-händelser, så 
 | `"player_experience_gain"` | ja | `player`, `amount`*, `reason` |
 | `"player_level_change"` | nej | `player`, `old_level`, `new_level` |
 | `"player_advancement_awarded"` | nej | `player`, `advancement`, `criterion` |
-| `"player_use_item"` | ja | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
+| `"player_use_item"` | ja | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_swing"` | nej | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | ja | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | nej | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
@@ -321,6 +321,7 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 
 En klient kan skicka `"player_use_item"` för endera handen, även efter att en block- eller entitetsinteraktion passerar. Den garanterar inte att spelaren siktade på luft. Kontrollera `hand`, `item` och `sneaking`. För en egen åtgärd sätter du `handled` till true. Sätt `cooldown_ticks` (0 till 72000), med eller utan `handled`, för att starta en nedkylning för stackens vanliga grupp. Den startar när användningen startar och ersätter föremålets egen nedkylning. Avbrott har företräde och startar ingen nedkylning. En tom hand, en åskådare eller en stack som redan har nedkylning skickar ingen händelse. SDK:ns [föremålsförmågor](inventories.md#item-abilities) gör de här kontrollerna.
 
+Från version 1.57 kan en hanterare med `world_write` använda `after_use` för att förbruka en laddning när den tar över användningen. Behåll föremålets ID och `use_cooldown` och öka inte antalet. En tom sammansatt NBT-tagg tömmer handen. En tom byteföljd drar tillbaka förslaget. `handled` måste vara true när samma hanterare återvänder. `Observe` ser förslaget innan servern kontrollerar handen. Om användningen avbryts eller innehållet i handen ändras slopas både ändringen och nedkylningen. Laddningen förbrukas även om hanteraren teleporterar spelaren.
 Med bara `handled` ligger föremålet kvar i spelarens hand. Se [föremålstransaktioner](inventories.md#spending-items-and-giving-rewards) om du vill förbruka det och ge en belöning samtidigt.
 
 `"player_swing"` ser en klients begäran om svingning innan servern hanterar den. Den rapporterar huvudhanden, dess föremål om ett hålls, och serverns smygtillstånd. Den kan inte avbrytas. `"player_slot_change"` kan avvisa en annan plats i snabbfältet; servern skickar om den gamla platsen och låter en pågående föremålsanvändning fortsätta. Platserna är 0 till 8.
@@ -408,6 +409,14 @@ API 1.5 lägger till `"world_restore_result"`, utfallet av ett `world_restore`-a
 Använd `"player_break_check"` för att skydda ett block före borttagning, även ett brytande som begärts av en plugin. Det första slaget kan redan ha utlöst en blockeffekt. En hanterare kan fråga, logga eller avbryta. När en hanterare har lagt veto mot borttagningen kan en senare hanterare inte ångra det vetot.
 
 En observatör behöver bara `events`. En hanterare som kan lägga veto mot ett brytande behöver också `protect_mining`. Om den hanteraren misslyckas nekar servern brytandet. Om pluginen inaktiveras efter upprepade krascher förblir brytning blockerad tills du åtgärdar eller tar bort pluginen och startar om.
+
+Sedan API 1.47 kan en plugin som inte skyddar något låta brytningen fortsätta utan sin hanterare när den har inaktiverats, med `required: false`:
+
+```calx
+@on("player_break_check", required: false)
+```
+
+Medan pluginen körs nekar ett misslyckat anrop fortfarande det brytandet. Standardvärdet är `true`, och en plugin som skyddar block bör behålla det. Har en plugin två hanterare med samma prioritet behöver båda `required: false`. På en server äldre än API 1.47 stoppas brytningen fortfarande utan hanteraren. Utan SDK:ns attribut anropar du `event_set_required` under laddningen.
 
 Använd spelarens UUID och en lokal regel i kontrollen. Du kan läsa plugindata eller konfiguration, men du kan inte anropa `permission_check`, inventariefunktioner eller andra tjänster här.
 

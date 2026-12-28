@@ -305,7 +305,7 @@ Les nummeret på den siste fullførte gjenstandstransaksjonen for dette programt
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 441 | 1.45 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+| 445 | 1.58 | region, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -319,11 +319,11 @@ Resultat: `i64`. Null før første transaksjon, deretter det siste fullførte nu
 
 ## player_item_transaction
 
-Forbered erstatninger og belønninger sammen i avsenderens regionkommando eller i den første behandleren av player_use_item som setter handled til true. Andre kall gir wrong_phase. Hvis den brukte plassen mangler eller er uendret, eller forespørselen er ugyldig, får du bad_argument. Bare plassmangel gir denied. En utdatert stabel, feil nummer, samme plass flere ganger eller en konkurrerende skriving gir conflict. Ugyldig NBT eller en skadet kvittering gir bad_layout. Overskridelse av grensen for kvitteringer eller effekter gir budget_exceeded. Hvis kommandoen mislykkes, bruken avbrytes eller noen skriver til inventaret igjen, kan planen fortsatt forkastes uten varsel. Sjekk player_item_sequence senere.
+Forbered erstatninger og belønninger sammen i avsenderens regionkommando eller i den første behandleren av player_use_item som setter handled til true. Andre kall gir wrong_phase. Hvis den brukte plassen mangler eller er uendret, eller forespørselen er ugyldig, får du bad_argument. Bare plassmangel gir denied. En utdatert stabel, feil nummer, samme plass flere ganger eller en konkurrerende skriving som after_use gir conflict. Ugyldig NBT eller en skadet kvittering gir bad_layout. Overskridelse av grensen for kvitteringer eller effekter gir budget_exceeded. Hvis kommandoen mislykkes, bruken avbrytes eller noen skriver til inventaret igjen, kan planen fortsatt forkastes uten varsel. Sjekk player_item_sequence senere.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 442 | 1.45 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+| 446 | 1.58 | region, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);

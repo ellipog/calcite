@@ -305,7 +305,7 @@ int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, siz
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 441 | 1.45 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 445 | 1.58 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -319,11 +319,11 @@ int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* 
 
 ## player_item_transaction
 
-送信者のリージョンコマンド、または player_use_item で最初に handled を true にしたハンドラーで、置換と報酬をまとめて予約します。それ以外の呼び出しは wrong_phase です。使用したスロットが指定されていない場合や内容が変わらない場合、不正なリクエストの場合は bad_argument を返します。空き不足の場合だけ denied を返します。古いスタック、番号の不一致、スロットの重複、競合する書き込みは conflict です。NBT の形式や取引記録が壊れていると bad_layout、記録数や効果の上限を超えると budget_exceeded です。予約後もコマンドの失敗、使用のキャンセル、他のインベントリ書き込みで通知なく破棄されることがあります。後で player_item_sequence を確認してください。
+送信者のリージョンコマンド、または player_use_item で最初に handled を true にしたハンドラーで、置換と報酬をまとめて予約します。それ以外の呼び出しは wrong_phase です。使用したスロットが指定されていない場合や内容が変わらない場合、不正なリクエストの場合は bad_argument を返します。空き不足の場合だけ denied を返します。古いスタック、番号の不一致、スロットの重複、after_use など競合する書き込みは conflict です。NBT の形式や取引記録が壊れていると bad_layout、記録数や効果の上限を超えると budget_exceeded です。予約後もコマンドの失敗、使用のキャンセル、他のインベントリ書き込みで通知なく破棄されることがあります。後で player_item_sequence を確認してください。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 442 | 1.45 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 446 | 1.58 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);

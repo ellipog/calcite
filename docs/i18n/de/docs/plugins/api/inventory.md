@@ -305,7 +305,7 @@ Liest die Nummer der letzten abgeschlossenen Gegenstandstransaktion dieses Plugi
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 441 | 1.45 | region, server, live | `world_write` | `core` | versionsunabhängig |
+| 445 | 1.58 | region, server, live | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -319,11 +319,11 @@ Ergebnis: `i64`. Null vor der ersten Transaktion, danach die Nummer der letzten 
 
 ## player_item_transaction
 
-Bereitet das Ersetzen von Stapeln und die Belohnungen zusammen vor. Das darf der Regionsbefehl des Absenders oder der erste Handler von player_use_item, der handled auf true setzt. Andere Aufrufe ergeben wrong_phase. Fehlt der benutzte Slot, bleibt er unverändert oder ist die Anfrage ungültig, folgt bad_argument. Nur Platzmangel ergibt denied. Ein veralteter Stapel, eine falsche Nummer, ein doppelter Slot oder eine konkurrierende Änderung ergibt conflict. Fehlerhaftes NBT oder ein beschädigter Beleg ergibt bad_layout. Bei Überschreitung des Beleg- oder Effektlimits folgt budget_exceeded. Scheitert der Befehl, wird die Verwendung abgebrochen oder schreibt jemand anders ins Inventar, kann der Plan ohne Meldung verfallen. Prüfe später player_item_sequence.
+Bereitet das Ersetzen von Stapeln und die Belohnungen zusammen vor. Das darf der Regionsbefehl des Absenders oder der erste Handler von player_use_item, der handled auf true setzt. Andere Aufrufe ergeben wrong_phase. Fehlt der benutzte Slot, bleibt er unverändert oder ist die Anfrage ungültig, folgt bad_argument. Nur Platzmangel ergibt denied. Ein veralteter Stapel, eine falsche Nummer, ein doppelter Slot oder eine konkurrierende Änderung wie after_use ergibt conflict. Fehlerhaftes NBT oder ein beschädigter Beleg ergibt bad_layout. Bei Überschreitung des Beleg- oder Effektlimits folgt budget_exceeded. Scheitert der Befehl, wird die Verwendung abgebrochen oder schreibt jemand anders ins Inventar, kann der Plan ohne Meldung verfallen. Prüfe später player_item_sequence.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 442 | 1.45 | region, server, live | `world_write` | `core` | versionsunabhängig |
+| 446 | 1.58 | region, server, live | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);

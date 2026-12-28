@@ -260,7 +260,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"player_experience_gain"` | sim | `player`, `amount`*, `reason` |
 | `"player_level_change"` | não | `player`, `old_level`, `new_level` |
 | `"player_advancement_awarded"` | não | `player`, `advancement`, `criterion` |
-| `"player_use_item"` | sim | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
+| `"player_use_item"` | sim | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_swing"` | não | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | sim | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | não | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
@@ -321,6 +321,7 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 
 O cliente pode enviar `"player_use_item"` para qualquer mão, inclusive após uma interação com um bloco ou uma entidade que não teve efeito. Isso não garante que o jogador mirou no ar. Confira `hand`, `item` e `sneaking`. Para uma ação própria, defina `handled` como true. Defina `cooldown_ticks` (0 a 72000), com ou sem `handled`, para iniciar uma recarga no grupo normal da pilha. Ela começa com o uso e substitui a recarga do próprio item. Cancelar tem prioridade e não inicia a recarga. Não há evento com a mão vazia, em modo espectador ou com uma pilha já em recarga. As [habilidades de itens](inventories.md#item-abilities) do SDK fazem essas verificações.
 
+A partir da versão 1.57, um manipulador com `world_write` pode usar `after_use` para gastar uma carga ao assumir o uso do item. Mantenha o ID do item e `use_cooldown` e não aumente a quantidade. Um composto vazio esvazia a mão. Uma sequência de bytes vazia retira a proposta. `handled` deve ser true quando esse mesmo manipulador retornar. `Observe` vê a proposta antes que o servidor confira a mão. Se o uso for cancelado ou o conteúdo da mão mudar, a alteração e a recarga serão descartadas. A carga também é gasta se o manipulador teleportar o jogador.
 Só com `handled`, o item continua na mão do jogador. Para gastá-lo e dar uma recompensa na mesma operação, veja [Transações de itens](inventories.md#spending-items-and-giving-rewards).
 
 `"player_swing"` observa a solicitação de um cliente para balançar o braço antes de o servidor processá-la. Informa a mão principal, seu item quando houver e se o jogador está agachado segundo o servidor. Não pode ser cancelado. `"player_slot_change"` pode rejeitar outro espaço da barra rápida: o servidor reenvia o anterior sem interromper o uso do item. Os espaços vão de 0 a 8.
@@ -408,6 +409,14 @@ A API 1.5 adiciona `"world_restore_result"`, o resultado de uma chamada a `world
 Use `"player_break_check"` para proteger um bloco antes da remoção, inclusive quando um plugin solicita a quebra. O primeiro golpe já pode ter ativado um efeito do bloco. Um manipulador pode consultar, registrar ou cancelar. Os manipuladores seguintes não podem desfazer um veto.
 
 Um observador só precisa de `events`. Um manipulador com poder de veto também precisa de `protect_mining`. Se o manipulador falhar, o servidor rejeita a quebra. Se o plugin for desativado após falhas repetidas, a mineração fica bloqueada até que você corrija ou remova o plugin e reinicie o servidor.
+
+Desde a API 1.47, um plugin que não protege nada pode deixar a mineração continuar sem o manipulador dele quando for desativado, com `required: false`:
+
+```calx
+@on("player_break_check", required: false)
+```
+
+Enquanto o plugin está em execução, uma chamada que falha ainda nega aquela quebra. O padrão é `true`, e um plugin que protege blocos deve mantê-lo. Se um plugin tiver dois manipuladores com a mesma prioridade, ambos precisam de `required: false`. Em um servidor anterior à API 1.47, a mineração continua parada sem o manipulador. Sem os atributos do SDK, chame `event_set_required` durante o carregamento.
 
 Use o UUID do jogador e uma regra local na verificação. É possível ler os dados ou a configuração do plugin. Não é possível chamar `permission_check`, funções de inventário ou outros serviços aqui.
 
