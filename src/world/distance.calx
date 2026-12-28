@@ -321,6 +321,8 @@ struct Simulated {
     entity_ticking_count: usize = 0
     entity_ticking_dirty: bool = false
     entity_ticking_cache: List<i64> = List<i64>()
+    // The chunks a plugin has stand still, whatever their level: they're out of range to tick.
+    paused: OpenHashSet<i64> = OpenHashSet<i64>()
 }
 
 impl Simulated {
@@ -330,11 +332,15 @@ impl Simulated {
         }
         self.entity_ticking_cache.clear()
         for (k, level) in self.chunks {
-            if level <= PLAYER_TICKET_LEVEL {
+            if level <= PLAYER_TICKET_LEVEL and not self.is_paused(k) {
                 self.entity_ticking_cache.push(k)
             }
         }
         self.entity_ticking_dirty = false
+    }
+
+    fn is_paused(self, chunk: i64) -> bool {
+        return not self.paused.is_empty() and self.paused.contains(chunk)
     }
 }
 
@@ -353,10 +359,10 @@ impl ChunkLevels for Simulated {
     fn set_level(mut self, chunk: i64, level: i32) {
         let old = self.chunks.get(chunk)
         let was_ticking = match old {
-            some(v) => v <= PLAYER_TICKET_LEVEL,
+            some(v) => v <= PLAYER_TICKET_LEVEL and not self.is_paused(chunk),
             none => false,
         }
-        let now_ticking = level <= PLAYER_TICKET_LEVEL
+        let now_ticking = level <= PLAYER_TICKET_LEVEL and not self.is_paused(chunk)
         var structure_changed = false
         if level >= NOT_SIMULATED {
             if old != none {
@@ -459,6 +465,29 @@ struct Players {
     at: Map<i64, Set<i32>> = Map<i64, Set<i32>>()
 }
 
+// The player and spawn distances fit in a byte. Give 16 by 16 chunks
+// one tag so players far apart can each read their whole area without
+// going through the ordered table. A zero cell has no cached distance.
+struct PlayerPage {
+    tag: i64 = 0
+    used: usize = 0
+    cells: [u8; 256] = [0u8; 256]
+}
+
+// The low four bits of each coordinate select a cell. Use the next nine
+// for the page, with an odd stride to spread both rows and columns.
+@inline
+fn player_page(chunk: i64) -> usize {
+    let x = (i32.wrap(chunk) >> 4) & 511
+    let z = (i32.wrap(chunk >> 32) >> 4) & 511
+    return usize.wrap((x * 67 + z) & 511)
+}
+
+@inline
+fn player_cell(chunk: i64) -> usize {
+    return usize.wrap(((i32.wrap(chunk) & 15) << 4) | (i32.wrap(chunk >> 32) & 15))
+}
+
 // A `FixedPlayerDistanceChunkTracker`'s levels: a fastutil table with no chunk past
 // `max_distance`, each a player's distance. The player ticket tracker's notes each chunk whose
 // level it sets along with its first previous level, `toUpdateFromLevel`.
@@ -467,30 +496,66 @@ struct PlayerLevels {
     max_distance: i32
     notes: bool
     changed: OpenHashMap<i64, i32> = OpenHashMap<i64, i32>()
-    // The same distances, read without hashing (D261).
-    near: NearLevels = NearLevels()
+    pages: List<PlayerPage> = List<PlayerPage>()
+    cached: usize = 0
+}
+
+impl PlayerLevels {
+    // A page keeps its tag until its last cell goes. A colliding page
+    // can have some distances in the table alone, even after taking over
+    // the slot. Count cells rather than chunks in the page's area.
+    fn cache(mut self, chunk: i64, level: i32) {
+        let keep = level <= self.max_distance
+        if self.pages.is_empty() {
+            if not keep { return }
+            self.pages.reserve(512)
+            for _ in 0..512 {
+                self.pages.push(PlayerPage())
+            }
+        }
+        let at = player_page(chunk)
+        let tag = chunk & ~0xF0000000Fi64
+        if self.pages[at].tag != tag {
+            if not keep or self.pages[at].used != 0 { return }
+            self.pages[at].tag = tag
+        }
+        let cell = player_cell(chunk)
+        if keep {
+            if self.pages[at].cells[cell] == 0u8 {
+                self.pages[at].used += 1
+                self.cached += 1
+            }
+            self.pages[at].cells[cell] = u8.wrap(level + 1)
+        } else if self.pages[at].cells[cell] != 0u8 {
+            self.pages[at].cells[cell] = 0u8
+            self.pages[at].used -= 1
+            self.cached -= 1
+        }
+    }
 }
 
 impl ChunkLevels for PlayerLevels {
     fn level(self, chunk: i64) -> i32 {
-        let near = self.near.get(chunk)
-        if near >= 0 {
-            return near
+        if not self.pages.is_empty() {
+            let at = player_page(chunk)
+            if self.pages[at].tag == (chunk & ~0xF0000000Fi64) {
+                let value = self.pages[at].cells[player_cell(chunk)]
+                if value != 0u8 { return i32(value) - 1 }
+            }
         }
-        if near == NEAR_NONE {
+        if self.cached == self.chunks.len() {
             return self.max_distance + 2
         }
         return self.chunks.get(chunk) ?? (self.max_distance + 2)
     }
 
     fn set_level(mut self, chunk: i64, level: i32) {
+        self.cache(chunk, level)
         let old = if level > self.max_distance {
-            self.near.remove(chunk)
             self.chunks.remove(chunk) ?? (self.max_distance + 2)
         } else {
             let prev = self.chunks.get(chunk) ?? (self.max_distance + 2)
             self.chunks.insert(chunk, level)
-            self.near.set(chunk, level)
             prev
         }
         if self.notes and not self.changed.contains(chunk) {
@@ -1046,12 +1111,52 @@ impl DistanceManager {
 
     /// Whether `chunk`'s entities are in range to tick, `inEntityTickingRange`.
     pub fn in_entity_ticking_range(self, chunk: i64) -> bool {
-        return self.trackers.simulated.level(chunk) <= PLAYER_TICKET_LEVEL
+        return self.in_entity_range(chunk) and not self.is_paused(chunk)
     }
 
     /// Whether `chunk`'s blocks are in range to tick, `inBlockTickingRange`.
     pub fn in_block_ticking_range(self, chunk: i64) -> bool {
+        return self.in_block_range(chunk) and not self.is_paused(chunk)
+    }
+
+    /// `in_entity_ticking_range` as if nothing were paused, for what a pause doesn't stop.
+    pub fn in_entity_range(self, chunk: i64) -> bool {
+        return self.trackers.simulated.level(chunk) <= PLAYER_TICKET_LEVEL
+    }
+
+    /// `in_block_ticking_range` as if nothing were paused, for what a pause doesn't stop.
+    pub fn in_block_range(self, chunk: i64) -> bool {
         return self.trackers.simulated.level(chunk) <= PLAYER_TICKET_LEVEL + 1
+    }
+
+    /// Whether `chunk` stands still, `set_paused`.
+    pub fn is_paused(self, chunk: i64) -> bool {
+        return self.trackers.simulated.is_paused(chunk)
+    }
+
+    /// Has each chunk of `changes` stand still, `true`, or go on, loaded or not: while it's paused
+    /// it's out of range for its blocks and its entities to tick, as one beyond the simulation
+    /// distance is, and its levels and tickets stay as they are. Call it between ticks. Vanilla has
+    /// nothing like it.
+    pub fn set_paused(mut self, changes: List<(i64, bool)>) {
+        var listed = false
+        for (chunk, on) in changes {
+            if self.is_paused(chunk) == on { continue }
+            if on {
+                self.trackers.simulated.paused.insert(chunk)
+            } else {
+                self.trackers.simulated.paused.remove(chunk)
+                // Its ticks that came due meanwhile were put aside, as those of a chunk out of range are.
+                if self.in_block_ticking_range(chunk) { self.trackers.simulated.entered_block_ticking.push(chunk) }
+            }
+            if self.trackers.simulated.level(chunk) > PLAYER_TICKET_LEVEL { continue }
+            if on { self.trackers.simulated.entity_ticking_count -= 1 } else { self.trackers.simulated.entity_ticking_count += 1 }
+            listed = true
+        }
+        if not listed { return }
+        self.trackers.simulated.entity_ticking_dirty = true
+        self.trackers.simulated.refresh_entity_ticking()
+        self.ticking_gen += 1
     }
 
     /// `chunk`'s level from the simulation tracker, if `simulation`, or from the loading tracker,
@@ -1087,6 +1192,21 @@ impl DistanceManager {
         let s = Shared(self.spawn_cand_cache.copy())
         self.spawn_cand_shared = some(s.copy())
         return s
+    }
+
+    /// The settled counter that supplied the last list, without settling any new work.
+    pub fn settled_spawn_candidates(self) -> Shared<List<i64>>? {
+        if self.spawn.has_work() { return none }
+        return self.spawn_cand_shared.copy()
+    }
+
+    /// Every chunk on this list was at most `SPAWN_DISTANCE` from a player. A
+    /// pending update must run before we rely on that again. While the caller
+    /// holds the list, no rebuilt list can have the same address.
+    pub fn same_spawn_candidates(self, held: Shared<List<i64>>) -> bool {
+        if self.spawn.has_work() { return false }
+        let current = self.spawn_cand_shared else return false
+        return unsafe { addr_of(current.value) == addr_of(held.value) }
     }
 
     /// Whether any ticket in use has a timeout or pending shadow ticket.
@@ -1513,14 +1633,16 @@ impl DistanceManager {
         }
         if self.spawn_levels.chunks.is_empty() {
             self.spawn_levels.chunks = OpenHashMap<i64, i32>()
-            self.spawn_levels.near = NearLevels()
+            self.spawn_levels.pages = List<PlayerPage>()
+            self.spawn_levels.cached = 0
         }
         if self.spawn_levels.changed.is_empty() {
             self.spawn_levels.changed = OpenHashMap<i64, i32>()
         }
         if self.player_levels.chunks.is_empty() {
             self.player_levels.chunks = OpenHashMap<i64, i32>()
-            self.player_levels.near = NearLevels()
+            self.player_levels.pages = List<PlayerPage>()
+            self.player_levels.cached = 0
         }
         if self.player_levels.changed.is_empty() {
             self.player_levels.changed = OpenHashMap<i64, i32>()

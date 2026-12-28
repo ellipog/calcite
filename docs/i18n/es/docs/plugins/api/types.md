@@ -597,6 +597,16 @@ Una cara de un bloque.
 | `west` | 4 | -X. |
 | `east` | 5 | +X. |
 
+### LootAction
+
+Qué solicita el plugin que reservó el contenedor cuando un jugador lo abre.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `none` | 0 | Denegar la apertura o retirar una solicitud anterior. |
+| `resume` | 1 | Retomar una vista guardada sin volver a generar el botín. |
+| `roll` | 2 | Generar el botín para este jugador según la tabla. |
+
 ### ClickAction
 
 Lo que hace un clic de inventario, según los tipos de clic del juego original.
@@ -1031,6 +1041,15 @@ El control de volumen con el que el cliente reproduce un sonido.
 | `ambient` | 8 | Ambiente y entorno. |
 | `voice` | 9 | Voz y diálogo. |
 | `ui` | 10 | La interfaz. |
+
+### ProjectilePhase
+
+Qué va a hacer el jugador con el objeto.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `load` | 0 | Cargar una ballesta. |
+| `launch` | 1 | Disparar una salva o lanzar un solo proyectil. |
 
 ## Disposiciones {#layouts}
 

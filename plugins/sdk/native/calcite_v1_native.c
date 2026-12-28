@@ -3592,4 +3592,52 @@ int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t pri
     return t->event_set_required(t->host, ctx, event, priority, required);
 }
 
+int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 444u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_merchant_preview) + sizeof(t->player_merchant_preview) || t->player_merchant_preview == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_merchant_preview(t->host, ctx, player, channel_ptr, channel_len);
+}
+
+int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 445u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_item_sequence) + sizeof(t->player_item_sequence) || t->player_item_sequence == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_item_sequence(t->host, ctx, player, out);
+}
+
+int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 446u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_item_transaction) + sizeof(t->player_item_transaction) || t->player_item_transaction == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_item_transaction(t->host, ctx, player, sequence, request_ptr, request_len);
+}
+
+int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 447u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_enchantment_seed) + sizeof(t->player_enchantment_seed) || t->player_enchantment_seed == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_enchantment_seed(t->host, ctx, player, out);
+}
+
+int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 448u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_set_enchantment_seed) + sizeof(t->player_set_enchantment_seed) || t->player_set_enchantment_seed == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_set_enchantment_seed(t->host, ctx, player, seed);
+}
+
+int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 449u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_chunk_pause) + sizeof(t->live_chunk_pause) || t->live_chunk_pause == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_chunk_pause(t->host, ctx, world, chunk_x, chunk_z, on);
+}
+
 #endif

@@ -125,6 +125,7 @@ import server.pregen.{Task as PregenTask, saved_id as pregen_id, saved_tasks}
 import server.profiler.{STEP_LOOP_END, STEP_SWEEP}
 import server.properties.{ServerProperties, load, new_secret, settled}
 import server.eula.{EULA_LINK, read_eula}
+import server.network_host.{host_network, hosts_network, names_in, rules_in, with_rules}
 import server.open_files.{FEW_FILES, raise_open_files}
 import server.options.{HELP, Options, command_of, live_region_actors, parallel_regions, parse, split}
 import server.query.{Query, QueryInfo}
@@ -637,9 +638,9 @@ fn start_management_with(written: Properties, system_password: String?, game: Ne
 
 // The server icon from server-icon.png, or, where that isn't there, the world's own icon.png in
 // `world_path` (CAL-1128), `icon_file`, if it's a 64 by 64 PNG, as vanilla's `loadStatusIcon`
-// reads it.
-fn status_icon(out: mut Log, world_path: String) -> List<u8>? {
-    let path = icon_file(String("server-icon.png"), join(world_path, String("icon.png"))) else return none
+// reads it. A network's own, `ours`, goes before both.
+fn status_icon(out: mut Log, world_path: String, ours: String?) -> List<u8>? {
+    let path = ours.copy() ?? icon_file(String("server-icon.png"), join(world_path, String("icon.png"))) else return none
     let bytes = match read(path) {
         ok(b) => b,
         err(_) => {
@@ -1394,13 +1395,15 @@ struct Rules {
     map: GameRuleMap = GameRuleMap()
 }
 
-// The game rules, as `Rules` has them, of a world whose feature flags are `features`.
-fn rules_of(paper: mut PaperSettings?, features: u32, link: mut Link, out: mut Log) -> Rules {
+// The game rules, as `Rules` has them, of a world whose feature flags are `features`, those `declared`
+// as they say whatever the world has.
+fn rules_of(paper: mut PaperSettings?, features: u32, link: mut Link, out: mut Log, declared: List<(String, i32)> = []) -> Rules {
     var rules = Rules()
     let minecarts = (features & MINECART_IMPROVEMENTS) != 0
     rules.map = GameRuleMap.fresh(minecarts)
     let (file, anew) = settings_root(mut paper, game_rules_id(), mut link, mut out)
-    let root = file else return rules
+    let given = if declared.is_empty() { file } else { some(with_rules(file, declared)) }
+    let root = given else return rules
     if not root.contains("data") {
         return rules
     }
@@ -1543,7 +1546,7 @@ fn rules_of(paper: mut PaperSettings?, features: u32, link: mut Link, out: mut L
                 rules.lava_source_conversion = d["minecraft:lava_source_conversion"].number_bool() ?? false
             }
             rules.map = GameRuleMap.load(d.copy(), minecarts)
-            if anew { rules.map.dirty = true }
+            if anew or not declared.is_empty() { rules.map.dirty = true }
         },
         other => main_log(mut out, parse_failed(game_rules_id(), "Not a map: {other.to_snbt()}")),
     }
@@ -2042,9 +2045,16 @@ pub fn serve_with_packet_encoders(packet_encoders: usize?) ! String {
         }
         exit(0)
     }
-    // With `crash-guard`, the process started supervises the server, which it starts as a
-    // process of its own and starts again after a crash (CAL-1038). One whose server slept goes on.
+    // One whose server slept goes on with that server, whatever has been put beside it since.
     let back = woken()
+    // A `network.toml` here says which servers there are, and this process starts them all.
+    if back == none and hosts_network(arguments, parts.vanilla) {
+        // It has every player's connection to each.
+        _ = raise_open_files()
+        host_network(program_path(none), args())
+    }
+    // With `crash-guard`, the process started supervises the server, which it starts as a
+    // process of its own and starts again after a crash (CAL-1038).
     if back != none or supervises(arguments) {
         // The supervisor has every player's connection too.
         _ = raise_open_files()
@@ -3375,12 +3385,16 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
             force_upgrade_told(dims, options.has("eraseCache"), options.has("recreateRegionFiles"), compression, language, mut out, mut pulse)
         }
     }
+    // The world's stores, opened further on. They're declared before `first_level`, so a start that's given up
+    // lets go of that first: a provider's journal waits for it, and closing its store for the journal (D2757).
+    var store_owners = StoreOwners.new()
+    var stores = List<DimensionStores>()
     // Then `level.dat` is written with what was loaded, as `Main`'s `access.saveDataTag(data)`
     // writes it before `MinecraftServer.spin`, so a new world has one even if its start goes no
     // further, and `level.dat_old` is the copy before it (CAL-1211). A hot restart's program
     // leaves it, as the old server, which just saved it, may yet run on.
     // A world this version saved has nothing to upgrade, so there the saver writes it, and the start goes on
-    // meanwhile. No other file of the world is written before it (CAL-3152, D2670).
+    // meanwhile. No other save goes to the world before it (CAL-3152, D2670, D2757).
     // A new world's seed and generators are written right before it, or a start that then fails, as on a
     // port that's taken, would leave a world that has lost them. If they can't be written, or the start ends
     // between the two, there's no `level.dat`, so the next start makes the world anew (CAL-3119, D2685). As
@@ -3390,7 +3404,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         if let f = folder {
             if let d = loaded_data {
                 let level = FirstLevel.new(f.path.copy(), d.write(unsafe { Timestamp.now() }.unix_ms))
-                if current and pinned == none {
+                if current {
                     first_level = some(level)
                 } else {
                     var save_lines = List<Entry>()
@@ -3416,7 +3430,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     }
     // The overworld's game rules, `data/minecraft/game_rules.dat`, of which the spawn search
     // reads `respawn_radius`.
-    let rules = rules_of(mut paper, world_features, mut link, mut out)
+    // A server of a network has those its `network.toml` says over them, but where a hot restart hands
+    // them on.
+    let declared = if adoption == none { rules_in(flag(arguments, "--member-rules")) } else { List<(String, i32)>() }
+    let rules = rules_of(mut paper, world_features, mut link, mut out, declared)
     let respawn_radius = rules.respawn_radius
     // The pregen tasks the world kept, `data/calcite/pregen.dat`, which carry on (CAL-71).
     let pregen_tasks = pregen_of(folder, mut link, mut out)
@@ -3476,8 +3493,6 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // folder (CAL-1716). Where one fails to open, or an `--rng-*` argument below doesn't read,
     // those opened are let go as the server returns, before it ends: each kind's lets go of its
     // instance and waits, and the last flushes and closes it (CAL-1867).
-    var store_owners = StoreOwners.new()
-    var stores = List<DimensionStores>()
     if let f = folder {
         let provider_journal_id = if pinned != none { hex(random_bytes(16)) } else { String() }
         let provider_journal_start = if pinned != none { unsafe { Timestamp.now() }.unix_ms } else { 0 }
@@ -3490,7 +3505,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                 let factory = try pinned_factory!.in_dimension(f.path, id.dimension)
                 let provider_setup = JournalSetup { folder: rescue_folder(universe.copy(), rescue_level.copy()), level: rescue_level.copy(), max_bytes: u64.wrap(config.rescue_journal_max_mb) * 1048576, id: provider_journal_id.copy(), started_ms: provider_journal_start, prefix: "{PROVIDER_PREFIX}{hex(id.dimension.to_bytes())}", provider_records: true, locale: server_locale }
                 var lines = List<Entry>()
-                let journal = try LiveProviderJournal.open(provider_setup, f.path, id.dimension, LiveJournal.new(rescue_level, pin.world.to_string()), mut lines)
+                let live = LiveJournal.new(rescue_level, pin.world.to_string())
+                let journal = if let level = first_level {
+                    try LiveProviderJournal.open_after(provider_setup, f.path, id.dimension, live, level.written())
+                } else { try LiveProviderJournal.open(provider_setup, f.path, id.dimension, live, mut lines) }
                 var opened = match store_owners.open_pinned(f.path, pin.world, id.dimension, factory, journal) {
                     ok(s) => s,
                     err(refused) => fail refused.words(Locale.En),
@@ -3498,7 +3516,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                 let why = opened.open_provider(mut lines)
                 for e in lines { main_log(mut out, e) }
                 // By this name, as its reads fail, what's the plugin's own words can be told (CAL-2931).
-                if let issue = why { fail "StorageProviderException: {issue}" }
+                if let issue = why {
+                    // This one isn't among `stores` yet, so it would close before `first_level` is let go of.
+                    first_level = none
+                    fail "StorageProviderException: {issue}"
+                }
+                if let level = first_level { opened.write_after(level) }
                 stores.push(opened)
             } else {
                 var opened = try store_owners.open_anvil(id, f.dimension(d.id), world.settings.sync_chunk_writes)
@@ -3730,6 +3753,13 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         let gate_port = u16.parse(flag(arguments, "--gate-port") ?? String()) ?? port
         restarter.port = gate_port
         network.set_listen_port(gate_port)
+        if let members = flag(arguments, "--network") {
+            network.set_members(flag(arguments, "--member") ?? String(), members.split(","), names_in(flag(arguments, "--network-names")), flag(arguments, "--network-entry") ?? String())
+            // A hot restart's new process is handed how its world ticks.
+            if adoption == none {
+                network.set_ticking(f32.parse(flag(arguments, "--member-tick-rate") ?? String()), arguments.contains("--member-idle"))
+            }
+        }
     } else if adoption == none {
         match network.listen(props.listen_ip(), port) {
             ok(bound) => {
@@ -4042,7 +4072,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         whitelisted: whitelisted,
         made: first_files,
     })
-    let icon = status_icon(mut out, world_path.copy())
+    let icon = status_icon(mut out, world_path.copy(), flag(arguments, "--network-icon"))
     if icon != none {
         network.set_status(status_info(props, icon))
     }
@@ -4237,7 +4267,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         if supervised { return }
         if again == none { say(mut out, Level.Info, log_launch_upgraded(loc, program.copy()), Look.Plain) }
         if next != none { return }
-        let started: String? = if let holder = restarter.holder_id() {
+        let started: String? = if flag(arguments, "--member") != none {
+            // One it started itself would be no part of its network.
+            some(String("its network, which starts it, can't be reached"))
+        } else if let holder = restarter.holder_id() {
             match name_next(holder, program) {
                 ok(_) => none,
                 err(e) => some(e),
@@ -4648,6 +4681,7 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
             say(mut out, Level.Warn, log_plugin_web(loc, problem), Look.Plain)
         }
         if let line = network.take_pages_line() { restarter.tell_pages(net, line) }
+        for line in network.take_gate_lines() { restarter.tell_gate(net, line) }
         // Every stop signal that came is taken, so one that comes while the server is stopping
         // waits for nothing and changes nothing: the saves run to their end (CAL-571). SIGUSR2
         // asks for a hot restart, and the holder in the server's place passes its own on

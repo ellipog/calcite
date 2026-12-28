@@ -597,6 +597,16 @@ En blocksida.
 | `west` | 4 | -X. |
 | `east` | 5 | +X. |
 
+### LootAction
+
+Vad insticksprogrammet som reserverade behållaren begär när en spelare öppnar den.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `none` | 0 | Neka öppningen eller dra tillbaka en tidigare begäran. |
+| `resume` | 1 | Återuppta en sparad vy utan att slumpa fram nytt byte. |
+| `roll` | 2 | Slumpa fram byte ur tabellen åt den här spelaren. |
+
 ### ClickAction
 
 Vad ett klick i ett inventarium gör, som vanillas klicktyper.
@@ -1031,6 +1041,15 @@ Volymreglaget en klient spelar ett ljud under.
 | `ambient` | 8 | Omgivningen. |
 | `voice` | 9 | Röster och tal. |
 | `ui` | 10 | Gränssnittet. |
+
+### ProjectilePhase
+
+Vad spelaren ska göra med föremålet.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `load` | 0 | Ladda ett armborst. |
+| `launch` | 1 | Avfyra en salva eller skicka i väg en enskild projektil. |
 
 ## Layouter {#layouts}
 

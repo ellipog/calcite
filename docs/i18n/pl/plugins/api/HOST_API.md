@@ -87,7 +87,7 @@ capabilities = ["files", "net_http"]
 
 Domyślnie wtyczka otrzymuje wszystkie uprawnienia, o które prosi, z wyjątkiem tych, które operator wymienił w sekcji `deny` w pliku `plugins/capabilities.toml`.
 
-Po ustawieniu `require-trusted-plugins=true` w pliku `calcite.properties` wtyczka otrzymuje na żądanie tylko 9 z 33 uprawnień, w tym `files`. Pozostałe 24, takie jak `providers`, `console` czy `net_http`, operator musi dodatkowo przyznać w pliku `plugins/capabilities.toml`.
+Po ustawieniu `require-trusted-plugins=true` w pliku `calcite.properties` wtyczka otrzymuje na żądanie tylko 9 z 34 uprawnień, w tym `files`. Pozostałe 25, takie jak `providers`, `console` czy `net_http`, operator musi dodatkowo przyznać w pliku `plugins/capabilities.toml`.
 
 ```toml
 [plugins.notes]
@@ -98,13 +98,13 @@ W tym trybie wtyczkom o identyfikatorach z listy `trusted-plugins` nie trzeba os
 
 ## Wersje {#versions}
 
-Obecna wersja ABI to 1.53. Wtyczkę skompilowaną dla `calcite_v1` można wczytać w każdej wersji Calcite, która korzysta z ABI w wersji 1.x. Serwer sprawdza tylko główny numer wersji w polu `api_version`. Sklep z wtyczkami odrzuca jednak wtyczki WASM, które wywołują funkcje wprowadzone później, niż wskazuje ich `api_version`. Podaj więc wersję, w której pojawiła się najnowsza z używanych funkcji. Kolejne wersje podrzędne jedynie dodają funkcje, zdarzenia i dostawców. W dokumentacji API znajdziesz wersję, od której każdy z tych elementów jest dostępny. Na starszym serwerze nowsza funkcja zwraca `unsupported`. Zanim z niej skorzystasz, sprawdź jej dostępność za pomocą `has_feature` lub `abi_version`. Serwer ustala identyfikatory na podstawie nazw podczas wczytywania wtyczki. Dzięki temu, że kompilator nie zapisuje ich na stałe w kodzie, wtyczki działają także po aktualizacji Minecrafta.
+Obecna wersja ABI to 1.64. Wtyczkę skompilowaną dla `calcite_v1` można wczytać w każdej wersji Calcite, która korzysta z ABI w wersji 1.x. Serwer sprawdza tylko główny numer wersji w polu `api_version`. Sklep z wtyczkami odrzuca jednak wtyczki WASM, które wywołują funkcje wprowadzone później, niż wskazuje ich `api_version`. Podaj więc wersję, w której pojawiła się najnowsza z używanych funkcji. Kolejne wersje podrzędne jedynie dodają funkcje, zdarzenia i dostawców. W dokumentacji API znajdziesz wersję, od której każdy z tych elementów jest dostępny. Na starszym serwerze nowsza funkcja zwraca `unsupported`. Zanim z niej skorzystasz, sprawdź jej dostępność za pomocą `has_feature` lub `abi_version`. Serwer ustala identyfikatory na podstawie nazw podczas wczytywania wtyczki. Dzięki temu, że kompilator nie zapisuje ich na stałe w kodzie, wtyczki działają także po aktualizacji Minecrafta.
 
 Od Calcite 1.0 API wtyczek jest już tylko rozszerzane, więc wtyczka stworzona dla 1.0 działa dalej w każdym Calcite 1.x. Wtyczka, która wskazuje wersję Minecrafta w `mc_version` lub numery protokołu w `protocol`, nadal wymaga serwera z tą wersją lub tymi protokołami.
 
 ## Stan implementacji {#status}
 
-Te strony opisują ABI w wersji 1.53. Host nie obsługuje jeszcze wszystkich funkcji i nie wywołuje wszystkich zdarzeń. Funkcja, której jeszcze nie zaimplementowano, zwraca `unsupported`. Na każdej stronie znajdziesz krótką informację o tym, które wywołania, zdarzenia i dostawcy jeszcze nie działają.
+Te strony opisują ABI w wersji 1.64. Host nie obsługuje jeszcze wszystkich funkcji i nie wywołuje wszystkich zdarzeń. Funkcja, której jeszcze nie zaimplementowano, zwraca `unsupported`. Na każdej stronie znajdziesz krótką informację o tym, które wywołania, zdarzenia i dostawcy jeszcze nie działają.
 
 ## Rozdziały poradnika {#pages}
 
@@ -133,3 +133,4 @@ Te strony opisują ABI w wersji 1.53. Host nie obsługuje jeszcze wszystkich fun
 23. [Ponowne wczytywanie wtyczek](../../docs/plugins/reloading.md)
 24. [Uprawnienia wtyczek i budżety czasu](../../docs/plugins/capabilities-and-budgets.md)
 25. [Testowanie wtyczki](../../docs/plugins/testing.md)
+26. [API sklepu z wtyczkami](../../docs/plugins/store-api.md)

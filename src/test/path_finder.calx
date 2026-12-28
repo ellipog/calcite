@@ -127,6 +127,80 @@ fn search(f: Facts, p: PathStates, m: MovementStates, level: Level, mob: own See
     return found
 }
 
+// A floor's node belongs to one search. Reuse the buffers after changing a
+// block, even as the generation wraps. Two targets also share a node hash
+// with a place on the ground, so compare against a search recording each ask.
+fn shared_steps(f: Facts, p: PathStates, m: MovementStates, grass: u32, stone: u32) {
+    var level = Level { set: [], grass: grass }
+    var mob = zombie(0.5, 0.0, 0.5)
+    mob.capture = true
+    var cache = PathTypeCache.new()
+    var random = LegacyRandom.new(0)
+    let first = find_path(p, m, f, level, mut cache, mut random, mob.copy(), -64, [(12, 0, 0)], 32.0f32, 0, 512, 1.0f32) else panic("no open path")
+    var scratch = cache.take_scratch()
+    var saved = 0
+    for slot in scratch.floor_slots {
+        if slot.gen == scratch.gen and slot.walkable != u32.MAX {
+            saved += 1
+        }
+    }
+    check(saved > 8, "no walkable steps kept")
+    scratch.gen = u32.MAX
+    cache.put_scratch(scratch)
+    for y in 0..3 {
+        level.set.push((6, y, 0, stone))
+        cache.invalidate(6, y, 0)
+    }
+    let next = find_path(p, m, f, level, mut cache, mut random, mob.copy(), -64, [(12, 0, 0)], 32.0f32, 0, 512, 1.0f32) else panic("no path after the edit")
+    var fresh = PathTypeCache.new()
+    let direct = find_path(p, m, f, level, mut fresh, mut random, mob.copy(), -64, [(12, 0, 0)], 32.0f32, 0, 512, 1.0f32) else panic("no fresh path")
+    check(next.reached and next != first and next == direct, "a step survived a block change")
+
+    let targets: List<(i32, i32, i32)> = [(12, 0, 0), (3, 256, 0), (8, 256, 0)]
+    var plain = PathTypeCache.new()
+    var kept = PathTypeCache.new()
+    kept.keep_searches()
+    let a = find_path(p, m, f, level, mut plain, mut random, mob.copy(), -64, targets, 32.0f32, 0, 512, 1.0f32) else panic("no path past the shared nodes")
+    let b = find_path(p, m, f, level, mut kept, mut random, mob, -64, targets, 32.0f32, 0, 512, 1.0f32) else panic("no recorded path")
+    kept.let_go()
+    check(a.reached and a == b and plain == kept, "revisiting a shared node changed the search or its reads")
+}
+
+// A synthetic level extends through each edge of a packed position's x and z.
+fn packed_steps(f: Facts, p: PathStates, m: MovementStates, grass: u32) {
+    let level = Level { set: [], grass: grass }
+    for edge in [-33554432, 33554432] {
+        for across in [false, true] {
+            let x = if across { edge - 6 } else { 0 }
+            let z = if across { 0 } else { edge - 6 }
+            let target = if across { (edge + 6, 0, 0) } else { (0, 0, edge + 6) }
+            var mob = zombie(f64(x) + 0.5, 0.0, f64(z) + 0.5)
+            mob.capture = true
+            // The cached node still works with a positive walkable cost.
+            if across { mob.maluses[usize(PATH_WALKABLE)] = 0.125f32 }
+            var plain = PathTypeCache.new()
+            var kept = PathTypeCache.new()
+            kept.keep_searches()
+            var random = LegacyRandom.new(1)
+            let a = find_path(p, m, f, level, mut plain, mut random, mob.copy(), -64, [target], 24.0f32, 0, 128, 1.0f32) else panic("missing packed path")
+            let b = find_path(p, m, f, level, mut kept, mut random, mob, -64, [target], 24.0f32, 0, 128, 1.0f32) else panic("missing recorded packed path")
+            kept.let_go()
+            check(a.reached and a == b and plain == kept, "packed edge changed the path or the cache")
+            let scratch = plain.take_scratch()
+            var saved = 0
+            for slot in scratch.floor_slots {
+                if slot.gen == scratch.gen and slot.walkable != u32.MAX {
+                    let n = usize(slot.walkable)
+                    let coord = if across { scratch.node_x[n] } else { scratch.node_z[n] }
+                    check(coord >= -33554432 and coord < 33554432, "an out-of-range walk node was reused")
+                    saved += 1
+                }
+            }
+            check(saved > 0, "no steps on the in-range side were saved")
+        }
+    }
+}
+
 fn custom_paths(vanilla: Facts, plain: PathStates, grass: u32) {
     let first = vanilla.table.len()
     var plugins = PluginRegistries.of(Registries { synced: [], builtin: builtin_registries() }, first)
@@ -318,6 +392,8 @@ pub fn main() {
     let slab = default_of(f, "minecraft:stone_slab")
     custom_paths(f, p, grass)
     changed_path(f, p, m, grass, stone)
+    shared_steps(f, p, m, grass, stone)
+    packed_steps(f, p, m, grass)
 
     // Floors: grass's top, a bottom slab's half, and air's bottom.
     let floors = Level { set: [(2, 0, 0, slab), (4, 0, 0, AIR_STATE), (4, -1, 0, AIR_STATE)], grass: grass }

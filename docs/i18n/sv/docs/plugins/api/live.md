@@ -249,7 +249,7 @@ Returnerar 0 vid framgång.
 
 ## live_chunk_state
 
-Hur långt en chunk är laddad. Bitar: 1 färdigladdad, 2 dess block tickar, 4 dess entiteter tickar.
+Hur långt en chunk är laddad. Bitar: 1 färdigladdad, 2 dess block tickar, 4 dess entiteter tickar. Bit 8 betyder att någon plugin har pausat den med `live_chunk_pause`, sedan 1.63. Den kan även vara satt för en chunk som inte är laddad, så kontrollera bit 1 för att veta om den är laddad, inte om svaret är 0.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1301,7 +1301,7 @@ Returnerar 0 vid framgång.
 
 ## live_container
 
-Behållaren i blocket på en position, till exempel en kista, med båda halvorna av en dubbel. Ger `not_found` när det inte finns någon. Gäller även ett block från en annan plugin vars definition har `container` och `container_shared`: den pluginens instans svarar, precis som den svarar en hopper. Ger antalet platser. Ger `not_found` för en av pluginens egna behållare, och för en annan plugins medan den här själv svarar på ett sådant anrop. Att nå en annan plugins behållare finns från plugin-API 1.54; en anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10036` (1.54).
+Behållaren i blocket på en position, till exempel en kista, med båda halvorna av en dubbel. Ger `not_found` när det inte finns någon. Gäller även ett block från en annan plugin vars definition har `container` och `container_shared`: den pluginens instans svarar, precis som den svarar en hopper. Ger antalet platser. Ger `not_found` för en av pluginens egna behållare, och för en annan plugins medan den här själv svarar på ett sådant anrop. Att nå en annan plugins behållare finns från plugin-API 1.64; en anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10040` (1.64).
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2385,3 +2385,24 @@ int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t
 | `z` | `i32` | Z. |
 
 Resultat: `u32`. 0 när inget skydd hindrar pluginen från att ändra något i världen, så att den inte behöver fråga om andra positioner före sitt nästa anrop; 1 när något gör det, men inte här; 2 när något gör det här.
+
+## live_chunk_pause
+
+Pausar en chunk, eller låter den fortsätta, från början av världens nästa tick. En pausad chunk är fortfarande inläst, och spelare kan se den, gå i den och ändra den. Men dess entiteter, blockentiteter, schemalagda tickar och slumpmässiga tickar står stilla, som bortom simuleringsavståndet. Inget i den förutom spelare knuffas, varken av det som stöter i det eller av explosioner. Det som rider på eller åker i något fortsätter eller står stilla med det som bär det, men spelare fortsätter alltid och kan kliva av. Inga mobbar dyker upp där, varken naturligt eller som patruller, phantoms, katter, belägringar eller vandrande handlare. Mobbarna som finns där despawnar inte, men räknas fortfarande mot mobbtaken. När den fortsätter har dess schemalagda tickar och trattarnas nedkylning lika lång tid kvar som förut, även om den sparades eller laddades ur under tiden, och en tick som schemalades under pausen väntar hela sin fördröjning. Det fungerar även för en chunk som inte är inläst än. En plugin kan ha upp till 65 536 chunkar i varje värld pausade, inlästa eller inte, och en till ger `budget_exceeded`. En chunk fortsätter när ingen plugin har den pausad. Skydd från `world_guards_set` hindrar inte en paus. Pauser sparas inte. De finns kvar när ett anrop från pluginen misslyckas och när den laddas om, så låt det som den nya versionen kanske inte vill ha pausat fortsätta vid `stop`. De upphör när pluginen inaktiveras eller tas bort.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 449 | 1.63 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `chunk_x` | `i32` | Chunkens X. |
+| `chunk_z` | `i32` | Chunkens Z. |
+| `on` | `bool` | `true` för att pausa den, `false` för att låta den fortsätta. |
+
+Returnerar 0 vid framgång.

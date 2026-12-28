@@ -28,7 +28,8 @@ module plugin.loader
 
 import plugin.filters.{HeldFilter, KindSet, filter_slot, filterable}
 import plugin.host.{MOB_HANDLE_GENERATION}
-import plugin.abi_v1.{EVENT_PROJECTILE_HIT}
+import plugin.abi_v1.{EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_PLAYER_ADVANCEMENT_AWARDED, EVENT_PROJECTILE_FIRED, EVENT_PROJECTILE_HIT, EVENT_PROJECTILE_LAUNCH, EVENT_PROJECTILE_PREPARE}
+import plugin.legacy_items.{older_event}
 import plugin.registries.{entry_of}
 import chat.component.{Component}
 import chat.language.{Language}
@@ -38,8 +39,9 @@ import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
 import plugin.abi_v1.{EVENT_BLOCK_PHYSICS, EVENT_BLOCK_PLACE, EVENT_BREW, EVENT_BREW_START, EVENT_ITEM_CONSUMED, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TELEPORT, EVENT_PLAYER_USE_ITEM, EVENT_REDSTONE_CHANGE}
-import plugin.abi_v1.{EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_ENTITY_REMOVE}
+import plugin.abi_v1.{CAP_RESERVED_LOOT, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_OPEN, EVENT_ENTITY_REMOVE}
 import plugin.abi_v1.{EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED}
+import plugin.abi_v1.{EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANTING_PREPARE, EVENT_GRINDSTONE_PREPARE, EVENT_SMITHING_PREPARE}
 import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_COMMAND_PREPROCESS, EVENT_CONFIGURATION_START, EVENT_CRAFT_ITEM, EVENT_DATAPACK_RELOAD, EVENT_INVENTORY_CLICK, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_CHAT, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_LOGIN, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING}
 import plugin.abi_v1.{EVENT_PRE_AUTH, EVENT_RESOURCE_PACK_STATUS, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_STATUS_PING, EVENT_TICK_END, EVENT_TICK_START, EVENT_VIRTUAL_INTERACT, EVENT_WEATHER_CHANGE}
 import plugin.async_io.{Completion, IoTape, MemoryTape}
@@ -76,10 +78,10 @@ import std.hash.{sha256}
 import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, WASM_STACK, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid, Vec3}
-import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
+import plugin.host.{Bindings, ENCHANTMENT_STACKS_MINOR, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, event_quota, frame_event, log_lines, ordered_players}
 import plugin.host.{BanChange, CallAside, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, WorldChange, WorldRow}
 import plugin.restore.{RestoreRequest}
-import plugin.host.{Fare, MAX_CALL_EDITS, SPARED_SHIFT}
+import plugin.host.{Fare, InventoryGrant, MAX_CALL_EDITS, SPARED_SHIFT}
 import world.edits.{EditJob, JOB_BYTES}
 import world.guards.{GuardBox, GuardSet, Guards}
 import world.goal_names.{edit_name}
@@ -153,6 +155,9 @@ import world.chunk.{BlockStates, Chunk}
 /// A plugin that takes longer than this to get ready and load, in milliseconds, is logged as
 /// slow.
 pub const SLOW_LOAD_MS: u64 = 250
+
+/// How many ticks the clock alone may put off a reserved click or its menu.
+pub const RESERVATION_WAIT_TICKS: i32 = 3
 
 /// What the loader is told.
 pub struct Settings {
@@ -444,6 +449,10 @@ pub enum Notice {
     FluidRulesConflict(String, String, List<String>)
     TradesConflict(String, String, List<String>)
     LootConflict(String, String, List<String>)
+    /// A block and table prefix reserved by two plugins. Neither can open it.
+    LootReservationConflict(String, String, String)
+    /// A reservation owner with no handler that can answer container_open.
+    MissingLootListener(String)
     /// `[block_rules]` in `plugins/overrides.toml` is invalid or names a plugin without that
     /// claim.
     InvalidBlockRulesOverride
@@ -613,6 +622,10 @@ fn whole_kind(kind: u32) -> bool {
 }
 
 impl Plugin {
+    fn reserves_loot(self) -> bool {
+        return self.granted & (1u64 << CAP_RESERVED_LOOT) != 0 and not self.manifest.reserved_loot.is_empty()
+    }
+
     fn wanted_by(self, event: u32, priority: u32) -> KindSet? {
         if self.event_filters.is_empty() { return none }
         let at = self.event_filters.get(filter_slot(event, priority)) else return none
@@ -3459,6 +3472,11 @@ fn permission_override(dir: String) -> String? ! String {
 /// What an event's handlers made of it: whether it ends cancelled, and its fields as the last
 /// handler left them, where any handler changed one.
 pub struct EventOutcome {
+    // Only a claimed player_use_item can stage a transaction. Keep it private
+    // until the remaining handlers have had their chance to cancel the use.
+    pub item_plan: (usize, Box<InventoryGrant>)? = none
+    // A successful use transaction has already changed the used slot.
+    pub item_spent: bool = false
     pub cancelled: bool = false
     pub fields: JavaHashMap<String, Tag>? = none
     // The fields a handler set or left out, in the order first changed.
@@ -3505,12 +3523,17 @@ impl EventOutcome {
         let tag = fields.find(String(name)) else return none
         return some(tag.copy())
     }
+
+    /// Whether a handler that could have changed something was skipped, not one that only looks.
+    pub fn unanswered(self) -> bool {
+        return self.skipped_priorities & ((1u32 << PRIORITY_OBSERVE) - 1) != 0
+    }
 }
 
 // The fields `input` holds, as dispatch gets them: an NBT compound, or none.
-fn compound_of(input: List<u8>) -> JavaHashMap<String, Tag> {
+fn compound_of(input: List<u8>, event: u32 = u32.MAX) -> JavaHashMap<String, Tag> {
     var at: usize = 0
-    var accounter = Accounter.new(2097152, 512)
+    var accounter = Accounter.with_quota(event_quota(event))
     if let ok(Tag.Compound(m)) = read_any(input, mut at, mut accounter) { return m }
     return JavaHashMap<String, Tag>()
 }
@@ -3593,6 +3616,30 @@ fn mail_host(name: str, got: own Sender<u64>) -> PluginHost {
     remove_dir_all(dir)!
     assert(host.plugins.len() == 1 and host.plugins[0].enabled, "the plugin loads")
     return host
+}
+
+@test
+fn only_inventory_listeners_need_to_opt_in() {
+    let rx = Receiver<u64>()
+    var host = mail_host("loot-listeners", rx.sender())
+    _ = host.take_notices()
+    host.plugins[0].manifest.reserved_loot = [(String("minecraft:chest"), String("demo:loot/"))]
+    host.plugins[0].granted |= 1u64 << CAP_RESERVED_LOOT
+    host.subscribe_at(0, EVENT_CONTAINER_OPEN, 1u32 << PRIORITY_OBSERVE)
+    host.reserve_loot()
+    assert(host.take_notices() == [Notice.MissingLootListener("mail")], "an observer can't approve an open")
+    assert(not host.inventory_events_actor_only(EVENT_CONTAINER_OPEN))
+    assert(host.inventory_events_actor_only(EVENT_INVENTORY_CLICK), "an unrelated listener doesn't need to opt in")
+    host.unsubscribe(0)
+    host.subscribe_at(0, EVENT_CONTAINER_OPEN, 1)
+    host.reserve_loot(some(0))
+    assert(host.take_notices().is_empty(), "the owner can now answer")
+    host.plugins[0].manifest.inventory_events_actor_only = true
+    assert(host.inventory_events_actor_only(EVENT_CONTAINER_OPEN))
+    host.plugins[0].manifest.inventory_events_actor_only = false
+    host.plugins[0].enabled = false
+    assert(host.inventory_events_actor_only(EVENT_CONTAINER_OPEN), "disabled listeners don't take part")
+    host.plugins[0].enabled = true
 }
 
 fn letter(channel: u32, size: usize = 0) -> Delivery {
@@ -4194,6 +4241,8 @@ pub struct PluginHost {
     pub virtual_inventory_opens: List<VirtualInventoryOpen> = []
     pub permission_tick: u64 = 0
     pub brew_policy_epoch: u64 = 0
+    /// Whether a plugin's been disabled since the server last made the open menus again.
+    pub menus_stale: bool = false
     pub permission_conflict: Notice? = none
     pub worldgen_conflicts: List<Notice> = []
     generation_policy: Selection = Selection()
@@ -4310,6 +4359,8 @@ pub struct PluginHost {
     // first change not read yet. `protection` counts how often any of it changed, and `protected` has
     // that count as each world's last did.
     pub guards: Map<u64, Shared<Guards>> = Map<u64, Shared<Guards>>()
+    /// Block entity ID, loot table directory and plugin ID, shared across levels.
+    pub loot_rules: Shared<List<(String, String, String)>>? = none
     pub watches: Map<(String, u64), (u32, i64)> = Map<(String, u64), (u32, i64)>()
     protection: u64 = 0
     protected: Map<u64, u64> = Map<u64, u64>()
@@ -4435,11 +4486,16 @@ pub struct PluginHost {
     deadline_watch: Shared<DeadlineWatch>? = none
 }
 
+// Observe-only handlers cannot approve an open or stop a break.
+fn can_edit_event(mask: u32) -> bool {
+    return mask & ((1u32 << PRIORITY_OBSERVE) - 1) != 0
+}
+
 // Whether breaks stop with a plugin subscribed at `mask`, once it's disabled. Observe-only
 // handlers cannot stop a break, including when they fail, and a plugin can say of its others that
 // breaks go on without them (CAL-3444).
 fn mining_guard(mask: u32) -> bool {
-    return mask & ~(mask >> SPARED_SHIFT) & ((1u32 << PRIORITY_OBSERVE) - 1) != 0
+    return can_edit_event(mask & ~(mask >> SPARED_SHIFT))
 }
 
 fn mining_check(event: u32) -> bool {
@@ -4468,6 +4524,8 @@ fn seal_safe_event(event: u32) -> bool {
         EVENT_BLOCK_PLACE | EVENT_PISTON_MOVE | EVENT_BREW | EVENT_BREW_START => true,
         EVENT_ITEM_DROP | EVENT_ITEM_PICKUP | EVENT_ITEM_PICKUP_COMMITTED | EVENT_ITEM_CONSUMED => true,
         EVENT_INVENTORY_CLICK | EVENT_CRAFT_ITEM | EVENT_RECIPE_BOOK_PLACE => true,
+        // Asked for a click or a name typed, or between ticks after a reload.
+        EVENT_ANVIL_PREPARE | EVENT_GRINDSTONE_PREPARE | EVENT_SMITHING_PREPARE | EVENT_ENCHANTING_PREPARE | EVENT_ENCHANTING_APPLY => true,
         EVENT_CHUNK_LOAD | EVENT_CHUNK_UNLOAD => true,
         EVENT_TICK_START | EVENT_TICK_END => true,
         // What went as entities ticked is told once they have (CAL-2896).
@@ -4706,6 +4764,7 @@ impl PluginHost {
         host.select_block_rules()
         host.resolve_trades()
         host.resolve_loot()
+        host.reserve_loot()
         host.deferred.push(Work.PruneCache)
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         host.notices.push(Notice.Summary(host.load_order.len(), refused, took))
@@ -7516,6 +7575,7 @@ impl PluginHost {
         self.stop_watching(gone)
         _ = self.update_batch(i, 0, MineUpdate.Clear)
         self.brew_policy_epoch += 1
+        self.menus_stale = true
         // Its lanes' heaps and stores go with it (CAL-1801).
         self.plugins[i].ahead.clear()
         if self.plugins[i].assets != none { self.assets_changed = true }
@@ -7700,11 +7760,14 @@ impl PluginHost {
 
     /// Deliver a notification after the originating call has returned. The slot snapshot is
     /// read-only and, like other inventory event handles, expires when the handler returns.
-    pub fn dispatch_virtual_menu(mut self, owner: usize, epoch: u64, input: List<u8>, slots: Shared<List<Tag?>>?) -> EventOutcome {
+    pub fn dispatch_virtual_menu(mut self, owner: usize, epoch: u64, input: List<u8>, slots: Shared<List<Tag?>>?, reserved_presentation: bool) -> EventOutcome {
         if self.bindings.event != none or self.bindings.menu_owner != none or self.bindings.service_ctx != 0 or not self.menu_owner_live(owner, epoch) {
             return EventOutcome { skipped: true }
         }
-        return self.dispatch_without_tape(EVENT_VIRTUAL_MENU, SCOPE_REGION, input, none, false, slots, only: some(owner))
+        // An overdue task may have just opened the menu past the tick cutoff.
+        // Let its owner learn the result on the plugin's own remaining budget.
+        var tape = LiveInputs {}
+        return self.dispatch(EVENT_VIRTUAL_MENU, SCOPE_REGION, input, none, false, slots, mut tape, none, only: some(owner), reserved_presentation: reserved_presentation)
     }
 
     /// Whether an enabled plugin subscribes to the built-in event `event`.
@@ -7785,6 +7848,77 @@ impl PluginHost {
         return self.dispatch_without_tape(event, scope, input, none, true, none, entity: entity)
     }
 
+    // Keep a loaded plugin's reservations if a fault disables it. A failed
+    // first load never claimed a container.
+    fn reserve_loot(mut self, reloaded: usize? = none) {
+        var rules = List<(String, String, String)>()
+        let at = usize(EVENT_CONTAINER_OPEN)
+        for (i, p) in self.plugins.enumerate() {
+            if not p.reserves_loot() or not self.load_order.contains(p.manifest.id) { continue }
+            if p.enabled and (reloaded == none or reloaded == some(i)) and
+                (at >= self.events.len() or not self.events[at].any(|e| e.0 == i and can_edit_event(e.1))) {
+                self.notices.push(Notice.MissingLootListener(p.manifest.id.copy()))
+            }
+            // One example per pair of owners. A nested directory conflicts
+            // only in the narrower prefix, whichever plugin loaded first.
+            var warned = Set<String>()
+            for (block, prefix) in p.manifest.reserved_loot {
+                for (kind, path, other) in rules {
+                    if kind != block or other == p.manifest.id or warned.contains(other) { continue }
+                    if let changed = reloaded {
+                        if changed != i and other != self.plugins[changed].manifest.id { continue }
+                    }
+                    if not prefix.starts_with(path) and not path.starts_with(prefix) { continue }
+                    let overlap = if prefix.len() >= path.len() { prefix.copy() } else { path.copy() }
+                    self.notices.push(Notice.LootReservationConflict("{block}={overlap}", other.copy(), p.manifest.id.copy()))
+                    warned.insert(other.copy())
+                }
+                rules.push((block.copy(), prefix.copy(), p.manifest.id.copy()))
+            }
+        }
+        self.loot_rules = if rules.is_empty() { none } else { some(Shared(rules)) }
+    }
+
+    /// A broadcast needs the full player list if any of its enabled listeners needs it.
+    pub fn inventory_events_actor_only(self, event: u32) -> bool {
+        let at = usize(event)
+        if at < self.events.len() {
+            for (i, _) in self.events[at] {
+                if self.plugins[i].enabled and not self.plugins[i].manifest.inventory_events_actor_only { return false }
+            }
+        }
+        return true
+    }
+
+    pub fn reserved_view(self, owner: usize, key: i64) -> bool {
+        if not self.plugins[owner].reserves_loot() { return false }
+        return self.plugins[owner].manifest.reserved_loot_views.is_empty() or self.plugins[owner].manifest.reserved_loot_views.contains(key)
+    }
+
+    pub fn reservation_room(self, owner: usize, elapsed: u64, overdue: bool) -> bool {
+        // Only time spent on this batch counts against its own allowance.
+        let room = elapsed < 12000000 and (not self.plugins[owner].enabled or self.plugins[owner].guard.reservation_room(overdue))
+        return gate(self.bindings.clocks, room)
+    }
+
+    /// A reservation owner has already approved this particular presentation.
+    /// An independent container guard must always get its own decision.
+    pub fn other_open_guards(self, owner: usize) -> bool {
+        let at = usize(EVENT_CONTAINER_OPEN)
+        if at < self.events.len() {
+            for (i, _) in self.events[at] {
+                if i != owner and self.plugins[i].enabled { return true }
+            }
+        }
+        return false
+    }
+
+    /// Only the owner sees private results. A callback never opens a physical window.
+    pub fn dispatch_reserved(mut self, event: u32, input: List<u8>, slots: own Shared<List<Tag?>>, id: String) -> EventOutcome {
+        let plugin = self.find(id) else return EventOutcome()
+        return self.dispatch_without_tape(event, SCOPE_REGION, input, none, true, some(slots), only: some(plugin))
+    }
+
     pub fn dispatch_inventory_event(mut self, event: u32, input: List<u8>, slots: own Shared<List<Tag?>>, live: bool) -> EventOutcome {
         return self.dispatch_without_tape(event, SCOPE_REGION, input, none, true, some(slots), live_inventory: live)
     }
@@ -7827,7 +7961,7 @@ impl PluginHost {
         return self.dispatch(event, scope, input, original, cancellable, inventory, mut tape, none, fixed, cancelled, only, entity, notice, live_inventory, retry)
     }
 
-    fn dispatch<T: IoTape>(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, tape: mut T, chunk: (String, i32, i32)?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none, notice: PluginNotice? = none, live_inventory: bool = false, retry: u32? = none) -> EventOutcome {
+    fn dispatch<T: IoTape>(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, tape: mut T, chunk: (String, i32, i32)?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none, notice: PluginNotice? = none, live_inventory: bool = false, retry: u32? = none, reserved_presentation: bool = false) -> EventOutcome {
         var outcome = EventOutcome { cancelled: cancelled }
         if not self.hooks.has(event) { return outcome }
         let info = event_info(event) else return outcome
@@ -7835,6 +7969,7 @@ impl PluginHost {
         if event == EVENT_VIRTUAL_MENU and only == none { return EventOutcome { skipped: true } }
         let at = usize(event)
         var current = input.copy()
+        var item_claimed = false
         var frame = original
         var contents = inventory.copy()
         // An event fired for what a client sent runs on the budget for clients, and what the
@@ -7846,7 +7981,26 @@ impl PluginHost {
         let once = event == EVENT_SERVER_STARTED or event == EVENT_SERVER_STOPPING
         let load_call = once or (if let n = notice { n.loading } else { false })
         let budget = if load_call { Budget.Load } else if self.client == 0 { Budget.Tick } else if lifecycle { Budget.Packet } else { Budget.Client }
-        let tick_limited = not load_call and event != EVENT_PLAYER_JOIN and event != EVENT_HOT_RESTART_ADOPT
+        let tick_limited = not load_call and not reserved_presentation and event != EVENT_PLAYER_JOIN and event != EVENT_HOT_RESTART_ADOPT
+        // These events have a single editable field, the owner's decision.
+        // An ordinary inventory, a result and the virtual open reporting it
+        // have no decision to edit. Cancellation is independent of approval.
+        let loot_event = event == EVENT_CONTAINER_OPEN or event == EVENT_INVENTORY_CLICK
+        var reserved = false
+        var approver: String? = none
+        var presenter: String? = none
+        if loot_event and self.loot_rules != none {
+            let fields = compound_of(input)
+            if let Tag.Str(owner) = fields.find("reserved_by") {
+                reserved = true
+                if event == EVENT_CONTAINER_OPEN and not fields.contains("pos") {
+                    // Other plugins can veto the menu. Its owner gets virtual_menu instead.
+                    presenter = some(owner.copy())
+                } else if not fields.contains("loot_result") {
+                    approver = some(owner.copy())
+                }
+            }
+        }
         var unjudged = false
         let filters = filterable(event)
         for priority in 0..=PRIORITY_OBSERVE {
@@ -7856,6 +8010,13 @@ impl PluginHost {
                 let (plugin, mask) = self.events[at][i]
                 if let wanted = only { if wanted != plugin { continue } }
                 if mask & bit == 0 { continue }
+                // Disabled plugins still occupy their subscription slots. Only a
+                // live guard can miss the decision below. Ownership survives a
+                // disable and an absent owner cannot grant a reservation.
+                if reserved {
+                    if not self.plugins[plugin].enabled { continue }
+                    if let id = presenter { if self.plugins[plugin].manifest.id == id { continue } }
+                }
                 // Its plugin is disabled, and it said breaks go on without it (CAL-3444).
                 if mining_check(event) and not self.plugins[plugin].enabled and not mining_guard(mask & (bit | (bit << SPARED_SHIFT))) { continue }
                 // A tick ends once for the whole server, not once for each region (CAL-2839).
@@ -7899,18 +8060,39 @@ impl PluginHost {
                         },
                     }
                 }
-                self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe and notice == none, global: scope == SCOPE_GLOBAL, break_frame: frame.copy(), fixed: fixed.copy(), inventory: snapshot, inventory_writable: live_inventory and not observe, entity: entity })
+                // Keep the reservation for the whole call, including its services and custom
+                // events. Their own event (if any) replaces this one while they run.
+                let editable = not loot_event or (if let id = approver { self.plugins[plugin].manifest.id == id } else { false })
+                let kept_player = self.bindings.reserved_player
+                if event == EVENT_PROJECTILE_PREPARE or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_PROJECTILE_FIRED or event == EVENT_PLAYER_ADVANCEMENT_AWARDED or event == EVENT_ITEM_DAMAGE or event == EVENT_ITEM_MEND {
+                    self.bindings.reserved_player = self.bindings.region_player
+                }
+                var full: Shared<List<u8>>? = none
+                if self.plugins[plugin].manifest.api_minor < ENCHANTMENT_STACKS_MINOR {
+                    if let visible = older_event(event, call_input, frame) {
+                        full = some(Shared(call_input))
+                        call_input = visible
+                    }
+                }
+                self.bindings.event = some(EventCall { full_input: full, cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: editable and not observe and notice == none, global: scope == SCOPE_GLOBAL, break_frame: frame.copy(), fixed: fixed.copy(), inventory: snapshot, inventory_writable: live_inventory and not observe, entity: entity })
+                if item_claimed or outcome.item_plan != none {
+                    if let call = mut self.bindings.event {
+                        call.item_claimed = true
+                        call.item_planned = outcome.item_plan != none
+                    }
+                }
                 // One that can cancel it is asked however late the tick is, or what it would refuse
                 // happens (CAL-3388, D2716).
                 let refuses = info.cancellable and cancellable and not observe
                 let out = self.call(plugin, String(info.name), scope, budget, CALL_KIND_EVENT, target, call_input, tick_limited: tick_limited and not refuses)
                 self.bindings.event = none
+                self.bindings.reserved_player = kept_player
                 if chunk != none {
                     if let services = mut self.services { services.value.end_chunk_event() }
                 }
-                if mining_check(event) and not observe and (out.fault != none or out.status == none or out.code() < 0) {
+                if (mining_check(event) or reserved) and not observe and (out.fault != none or out.status == none or out.code() < 0) {
                     unjudged = true
-                    outcome.check_failed = true
+                    if mining_check(event) { outcome.check_failed = true }
                 }
                 if out.status == none and out.fault == none and self.calls_run(plugin) {
                     outcome.skip(plugin, bit)
@@ -7919,7 +8101,12 @@ impl PluginHost {
                 if let f = out.fault { if f.disabled { outcome.disabled = true } }
                 if scope == SCOPE_NET and out.fault == none { outcome.actions.push((plugin, out.effects.actions.copy())) }
                 outcome.cancelled = out.effects.cancelled ?? outcome.cancelled
-                if unjudged and mining_check(event) { outcome.cancelled = true }
+                if event == EVENT_PLAYER_USE_ITEM and out.fault == none and out.status != none and out.code() >= 0 {
+                    if let plan = out.effects.grant {
+                        outcome.item_plan = some((plugin, Box(plan.copy())))
+                    }
+                }
+                if unjudged and (mining_check(event) or reserved) { outcome.cancelled = true }
                 if not out.effects.container_slots.is_empty() and out.fault == none and out.code() >= 0 {
                     var shown = contents!.value.copy()
                     for (slot, stack) in out.effects.container_slots {
@@ -7930,7 +8117,25 @@ impl PluginHost {
                 }
                 if out.effects.event_input.is_empty() { continue }
                 current = out.effects.event_input.copy()
+                // Explicitly leaving handled false does not claim the click.
+                if event == EVENT_PLAYER_USE_ITEM and not item_claimed and out.effects.touched.contains("handled") {
+                    let values = compound_of(current)
+                    item_claimed = values.contains("handled") and values["handled"] == Tag.Byte(1)
+                }
                 frame = out.effects.break_frame.copy()
+                // Do not carry an unclaimed edit into somebody else's use.
+                // The same callback may propose its result before claiming.
+                if event == EVENT_PLAYER_USE_ITEM and (out.effects.touched.contains("after_use") or out.effects.touched.contains("handled")) {
+                    var claim_fields = compound_of(current)
+                    if claim_fields.contains("after_use") and (not claim_fields.contains("handled") or claim_fields["handled"] != Tag.Byte(1)) {
+                        _ = claim_fields.remove("after_use")
+                        current = []
+                        if let err(_) = Tag.Compound(claim_fields).write_any(mut current) {
+                            outcome.cancelled = true
+                            return outcome
+                        }
+                    }
+                }
                 for name in out.effects.touched {
                     if not outcome.touched.contains(name) { outcome.touched.push(name.copy()) }
                     if name == "suggestions" and event == EVENT_TAB_COMPLETE {
@@ -7945,7 +8150,7 @@ impl PluginHost {
             if let kept = frame {
                 if let Tag.Compound(fields) = kept.value { outcome.fields = some(fields.copy()) }
             } else {
-                outcome.fields = some(compound_of(current))
+                outcome.fields = some(compound_of(current, event))
             }
         }
         return outcome
@@ -8382,7 +8587,8 @@ impl PluginHost {
         let window = u64.wrap(self.settings.fault_window_seconds) * 20
         let waits = self.held_ns >= self.settings.hold_start_ns
         for p in mut self.plugins {
-            p.guard.new_tick(cutoff_ns)
+            let reserves = p.reserves_loot()
+            p.guard.new_tick(cutoff_ns, reserves)
             if waits and p.guard.budgets.holds { p.guard.waits = true }
             if let more = p.guard.due_untold(self.permission_tick, window) { self.notices.push(Notice.MoreFaults(p.manifest.id.copy(), more)) }
             if let line = p.guard.due_refusals(self.permission_tick) { self.notices.push(Notice.Log(p.manifest.id.copy(), LOG_LEVEL_WARN, line)) }
@@ -9822,6 +10028,18 @@ impl PluginHost {
     // False where this tick had no time left for the task.
     fn fire_taken(mut self, f: Firing) -> bool {
         let i = self.find(f.plugin) else return true
+        // A one-shot can present an approved roll. Its original due tick
+        // survives put_back, so a run of late ticks cannot keep it waiting
+        // for spare time forever. The plugin's own tick budget still applies.
+        let presentation = f.period == 0 and self.plugins[i].reserves_loot() and
+            (if let Follows.Player(_) = f.follows { true } else { false })
+        var overdue = false
+        if presentation {
+            if let s = self.services {
+                overdue = s.value.task_tick().saturating_sub(f.due) >= i64(RESERVATION_WAIT_TICKS)
+            }
+            if not overdue and not gate(self.bindings.clocks, self.plugins[i].guard.reservation_task_room()) { return false }
+        }
         let bound = match f.follows {
             Follows.Global => true,
             Follows.Player(id) => self.bind_target(id),
@@ -9830,7 +10048,7 @@ impl PluginHost {
         }
         if not bound { return true }
         let scope = if f.follows == Follows.Global { SCOPE_GLOBAL } else { SCOPE_REGION }
-        let out = self.call(i, "task", scope, Budget.Tick, CALL_KIND_TASK, u64(f.callback), f.captures)
+        let out = self.call(i, "task", scope, Budget.Tick, CALL_KIND_TASK, u64(f.callback), f.captures, tick_limited: not overdue)
         self.clear_region()
         return not self.out_of_time(i, out)
     }
@@ -10423,7 +10641,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
     let live = p.keeps_live(scope, kind)
     return match mut p.backend {
         Backend.Native(lib) => {
-            let state = lib.attach(bindings, p.reload_epoch)
+            let state = lib.attach(bindings, p.reload_epoch, p.manifest.api_minor < ENCHANTMENT_STACKS_MINOR)
             let token = lib.begin(scope, load, input.copy()).raw
             let n = u32.wrap(input.len())
             let out = match entry {
@@ -10464,7 +10682,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             let cap_fuel = if not serving or bindings.service_fuel < 0 { 0u64 } else if u64.wrap(bindings.service_fuel) > u64.MAX / wasm.limits.fuel_per_ms { u64.MAX } else { u64.wrap(bindings.service_fuel) * wasm.limits.fuel_per_ms / u64.wrap(FUEL_PER_MS) }
             let cap_ns = if serving { bindings.service_cap_ns } else { 0u64 }
             let capped = not bindings.service_own and ((cap_fuel > 0 and bindings.service_fuel < ms * FUEL_PER_MS) or (cap_ns > 0 and cap_ns < u64.wrap(ms) * 1000000))
-            let state = host.attach(bindings, p.reload_epoch)
+            let state = host.attach(bindings, p.reload_epoch, p.manifest.api_minor < ENCHANTMENT_STACKS_MINOR)
             let ctx = host.begin(scope, load, input)
             var api: (dyn HostV1)? = some(host.wasm_host())
             push_plugin_context(p.manifest.id, handler)
@@ -11507,6 +11725,7 @@ impl PluginHost {
         if let Backend.Native(lib) = mut old.backend { _ = lib.update_batch(0, MineUpdate.Clear) }
         self.retire(old.backend)
         self.plugins.insert(i, fresh)
+        self.reserve_loot(some(i))
         // The events the old version heard and the new one doesn't go as if no plugin heard them,
         // and the ones it adds are heard.
         self.rebuild_hooks()

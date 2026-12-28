@@ -28,7 +28,7 @@ import server.chunk_jobs.{Ask, CLOSE_WRITE_BATCH, ChunkContext, ChunkGate, Chunk
 import server.level.{Level, SETTLED_SAVE_DELAY_MS}
 import server.log.{Entry}
 import server.saving.{Save, Saving}
-import server.threads.{here}
+import server.threads.{FlushSavers, here}
 import std.fs.{exists, make_dir_all, remove_dir_all, temp_dir, write}
 import std.net.{Event, Net}
 import std.path.{join}
@@ -662,6 +662,115 @@ fn test_stop_expands_savers() {
     println("ok stop_expands_savers")
 }
 
+// A full save has as many savers as a stop, up to one for each 16 of its chunks, and play has its one again
+// after: each chunk's newest save is on the disk when `sync_probe` answers, however many encoded them.
+fn test_full_save_takes_more_savers() {
+    let dir = fresh_dir(String("full_savers"))
+    let net = Net.new()!
+    let ctx = test_context()
+    let most = here(1).stop_savers()
+    var jobs = ChunkJobs.new(dir.copy(), ctx.copy(), none, net.waker()!, 1, false)
+    let count = most * 16 + 40
+    for round in 1i64..4 {
+        jobs.full_save(count)
+        check(jobs.saver_count() == most, "round {round}: expected {most} savers in a full save, got {jobs.saver_count()}")
+        for again in 0i64..2 {
+            for i in 0..count {
+                let whole = Whole { chunk: Shared(sample_chunk(ctx.table, 1)), rest: empty_rest(), last_update: round * 100 + again, inhabited: i64.wrap(i) }
+                jobs.save_chunk(ChunkPos { x: i32.wrap(i % 40), z: i32.wrap(i / 40) }, whole, none)
+            }
+        }
+        var reply = jobs.sync_probe() else panic("nothing to wait for")
+        check(reply.wait() == some(true), "round {round}: the full save didn't work")
+        jobs.full_save_done()
+        check(jobs.saver_count() == 0, "round {round}: expected none of the full save's savers after it, got {jobs.saver_count()}")
+        var store = RegionStorage.new(dir.copy(), false)
+        for i in 0..count {
+            let root = read_chunk_nbt(mut store, ChunkPos { x: i32.wrap(i % 40), z: i32.wrap(i / 40) })
+            check(tag_i64(root, "LastUpdate") == round * 100 + 1 and tag_i64(root, "InhabitedTime") == i64.wrap(i), "round {round}: chunk {i} isn't as it was saved last")
+        }
+        store.close()!
+    }
+    // Play goes on with one, and a small save doesn't start more than it has work for.
+    let whole = Whole { chunk: Shared(sample_chunk(ctx.table, 1)), rest: empty_rest(), last_update: 900, inhabited: 1 }
+    jobs.save_chunk(ChunkPos { x: 0, z: 0 }, whole, none)
+    check(jobs.saver_count() == 1, "expected 1 saver in play after full saves, got {jobs.saver_count()}")
+    jobs.full_save(16)
+    check(jobs.saver_count() == 1, "expected no saver more for 16 chunks, got {jobs.saver_count()}")
+    jobs.full_save_done()
+    check(jobs.saver_count() == 1, "expected play's saver to stay, got {jobs.saver_count()}")
+    jobs.close()
+    let started = unsafe { Instant.now() }
+    var events = List<Event>()
+    var closed = false
+    while not closed {
+        check(unsafe { Instant.now() }.nanos_since(started) < POLL_DEADLINE_NS, String("the close after full saves timed out"))
+        for d in jobs.take_done() {
+            if let Done.Closed(_, _) = d { closed = true }
+        }
+        if not closed { net.poll(50, mut events) }
+    }
+    remove_dir_all(dir)!
+    println("ok full_save_takes_more_savers")
+}
+
+// Levels saved in one flush share the savers of one stop, by the chunks each has, and what they started ends
+// with it, so the next flush has as many.
+fn test_levels_share_full_savers() {
+    let dir = fresh_dir(String("shared_savers"))
+    let net = Net.new()!
+    let ctx = test_context()
+    let most = here(1).stop_savers()
+    let counts: List<usize> = [most * 16 + 40, 20, most * 16]
+    var levels = List<ChunkJobs>()
+    for d in 0..counts.len() { levels.push(ChunkJobs.new("{dir}/{d}", ctx.copy(), none, net.waker()!, 1, false)) }
+    for round in 1i64..4 {
+        var savers = FlushSavers { left: most, chunks: counts.sum() }
+        var started = 0usize
+        for d in 0..counts.len() {
+            let before = levels[d].saver_count()
+            levels[d].full_save(counts[d], savers.share(counts[d]))
+            let more = levels[d].full_save_started()
+            check(levels[d].saver_count() == before + more, "round {round}: level {d} has {levels[d].saver_count()} savers, {before} before and {more} started")
+            savers.took(counts[d], more)
+            started += more
+            for i in 0..counts[d] {
+                let whole = Whole { chunk: Shared(sample_chunk(ctx.table, 1)), rest: empty_rest(), last_update: round, inhabited: i64.wrap(i) }
+                levels[d].save_chunk(ChunkPos { x: i32.wrap(i % 40), z: i32.wrap(i / 40) }, whole, none)
+            }
+            check(levels[d].saver_count() > 0, "round {round}: nothing encodes the chunks of level {d}")
+        }
+        check(started == most, "round {round}: {started} savers started for {counts.len()} levels, wanted {most}")
+        for d in 0..counts.len() {
+            var reply = levels[d].sync_probe() else panic("nothing to wait for")
+            check(reply.wait() == some(true), "round {round}: the full save of level {d} didn't work")
+            levels[d].full_save_done()
+            check(levels[d].saver_count() <= 1, "round {round}: level {d} still has {levels[d].saver_count()} savers after the full save")
+            var store = RegionStorage.new("{dir}/{d}", false)
+            for i in 0..counts[d] {
+                let root = read_chunk_nbt(mut store, ChunkPos { x: i32.wrap(i % 40), z: i32.wrap(i / 40) })
+                check(tag_i64(root, "LastUpdate") == round and tag_i64(root, "InhabitedTime") == i64.wrap(i), "round {round}: chunk {i} of level {d} isn't as it was saved")
+            }
+            store.close()!
+        }
+    }
+    let began = unsafe { Instant.now() }
+    var events = List<Event>()
+    for d in 0..counts.len() {
+        levels[d].close()
+        var closed = false
+        while not closed {
+            check(unsafe { Instant.now() }.nanos_since(began) < POLL_DEADLINE_NS, String("the close after a shared full save timed out"))
+            for done in levels[d].take_done() {
+                if let Done.Closed(_, _) = done { closed = true }
+            }
+            if not closed { net.poll(50, mut events) }
+        }
+    }
+    remove_dir_all(dir)!
+    println("ok levels_share_full_savers")
+}
+
 // 4. Real `ChunkJobs` settled saving, post-settled `inhabit`/block-tick/fluid-tick persistence
 //    through shutdown `.mca`, zero queue accumulation when disabled, and unload/reload
 //    generation-token protection (B1 + B3 + B5).
@@ -892,6 +1001,8 @@ pub fn main() {
     test_close_overlap_and_saver_stop_ack()
     test_save_pressure_and_join_progress()
     test_stop_expands_savers()
+    test_full_save_takes_more_savers()
+    test_levels_share_full_savers()
     test_save_settled_persistence_and_queue_bounds()
     test_relocated_tick_dirty_marks_container()
     println("ok")

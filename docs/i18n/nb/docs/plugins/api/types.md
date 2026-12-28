@@ -597,6 +597,16 @@ En side av en blokk.
 | `west` | 4 | -X. |
 | `east` | 5 | +X. |
 
+### LootAction
+
+Hva programtillegget som reserverte beholderen, ber om når en spiller åpner den.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `none` | 0 | Avvis åpningen eller trekk tilbake en tidligere forespørsel. |
+| `resume` | 1 | Fortsett en lagret visning uten å trekke nytt bytte. |
+| `roll` | 2 | Trekk bytte til denne spilleren fra tabellen. |
+
 ### ClickAction
 
 Hva et klikk i inventaret gjør, etter vanillas klikktyper.
@@ -1031,6 +1041,15 @@ Volumglidebryteren en klient spiller en lyd under.
 | `ambient` | 8 | Omgivelser. |
 | `voice` | 9 | Stemmer og tale. |
 | `ui` | 10 | Brukergrensesnittet. |
+
+### ProjectilePhase
+
+Hva spilleren skal gjøre med gjenstanden.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `load` | 0 | Lade en armbrøst. |
+| `launch` | 1 | Skyte en salve eller sende av gårde ett prosjektil. |
 
 ## Minneoppsett {#layouts}
 

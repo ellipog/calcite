@@ -177,15 +177,6 @@ pub struct Tracker {
     // Whether it sends its motion as that changes, `trackDelta`, as all but a player's do.
     pub deltas: bool = true
     pub is_player: bool = false
-    pub see_snap_x: f64 = 0.0
-    pub see_snap_z: f64 = 0.0
-    pub see_anchor_x: f64 = 0.0
-    pub see_anchor_z: f64 = 0.0
-    pub see_snap_ck: i64 = 0
-    pub see_snap_riders: i32 = 0
-    pub see_snap_valid: bool = false
-    pub see_vis_gen: u64 = 0
-    pub see_snap_vis_gen: u64 = 0
     /// A wither's boss bar, by its UUID, which those who saw it are told is gone before it is,
     /// `stopSeenByPlayer` (CAL-401).
     pub bar: (i64, i64)? = none
@@ -235,21 +226,38 @@ pub struct Tracker {
     pub floating: bool = false
     /// An item's or orb's frozen ticks as they were last sent, `DATA_TICKS_FROZEN` (D698).
     pub frozen: i32 = 0
+    /// An item's or orb's air, name, whether that's shown and whether it's silent as they were
+    /// last sent, those that aren't their defaults, packed without their end,
+    /// `trackedDataValues`' (CAL-1128): what its maker had them as at first.
+    pub named: List<u8> = List<u8>()
     /// The section it was in at its last look, `lastSectionPos`.
     pub section: (i32, i32, i32)
     /// Whether `lastSectionPos` changed in `ChunkMap.tick()` before `ChunkMap.sendEntityChanges()` (26.4, CAL-1525).
     pub section_changed: bool = false
-    /// The players that see it, by their entity IDs, `seenBy`.
-    pub seen_by: List<i32> = List<i32>()
     /// O(1) membership mirror of `seen_by`.
     pub seen_set: OpenHashSet<i32> = OpenHashSet<i32>()
+    /// Overflow bitset for connection slots >= 128.
+    seen_bits: List<u64> = List<u64>()
+    // A visibility snapshot walks every tracker. Keep its position, viewer lists,
+    // slot bits and row indices together, next to the ID and range.
+    pub see_snap_x: f64 = 0.0
+    pub see_snap_z: f64 = 0.0
+    pub see_anchor_x: f64 = 0.0
+    pub see_anchor_z: f64 = 0.0
+    pub see_snap_ck: i64 = 0
+    pub see_snap_riders: i32 = 0
+    pub see_snap_valid: bool = false
+    pub see_vis_gen: u64 = 0
+    pub see_snap_vis_gen: u64 = 0
+    /// The players that see it, by their entity IDs, `seenBy`.
+    pub seen_by: List<i32> = List<i32>()
     /// Connection slot indices mirroring `seen_by` for zero-HashMap broadcast dispatch.
     pub seen_slots: List<usize> = List<usize>()
+    /// Which of the first 32 overflow words have any viewers, in the same bit order.
+    pub high_words: u32 = 0u32
     /// Inline bitset for connection slots 0..127 (zero heap chase in `sees_slot`).
     pub seen_bits0: u64 = 0u64
     pub seen_bits1: u64 = 0u64
-    /// Overflow bitset for connection slots >= 128.
-    seen_bits: List<u64> = List<u64>()
     /// Cached dense indices into `Entities.hot` and `TrackSeeState.ents`.
     pub see_hot_idx: usize = 0
     pub see_ent_idx: usize = 0
@@ -259,10 +267,6 @@ pub struct Tracker {
     // `wasRiding`, which has its next move sent whole (D708).
     passengers: List<i32> = List<i32>()
     was_riding: bool = false
-    /// An item's or orb's air, name, whether that's shown and whether it's silent as they were
-    /// last sent, those that aren't their defaults, packed without their end,
-    /// `trackedDataValues`' (CAL-1128): what its maker had them as at first.
-    pub named: List<u8> = List<u8>()
 }
 
 // An item's or orb's data that changed since its tracker last sent it, as `send_changes` is
@@ -282,6 +286,13 @@ impl Tracker {
     /// farther (CAL-705).
     pub fn reach(self) -> i32 {
         return self.range.max(self.riders)
+    }
+
+    /// One bit per nonempty overflow word for the first 32 words. Outside
+    /// this range use the regular membership test.
+    pub fn high_word(slot: usize) -> u32 {
+        if slot < 128usize or slot >= 2176usize { return 0u32 }
+        return 1u32 << u32.wrap((slot >> 6) - 2usize)
     }
 
     pub fn sees_slot(self, slot: usize) -> bool {
@@ -313,6 +324,7 @@ impl Tracker {
                 self.seen_bits.push(0u64)
             }
             self.seen_bits[word] |= 1u64 << (slot & 63)
+            self.high_words |= Tracker.high_word(slot)
         }
     }
 
@@ -333,6 +345,7 @@ impl Tracker {
                         let word = (slot >> 6) - 2usize
                         if word < self.seen_bits.len() {
                             self.seen_bits[word] &= ~(1u64 << (slot & 63))
+                            if self.seen_bits[word] == 0u64 { self.high_words &= ~(Tracker.high_word(slot)) }
                         }
                     }
                 } else {
@@ -340,6 +353,7 @@ impl Tracker {
                     self.seen_bits0 = 0u64
                     self.seen_bits1 = 0u64
                     self.seen_bits.clear()
+                    self.high_words = 0u32
                 }
                 var at = i
                 if ordered {
@@ -367,6 +381,7 @@ impl Tracker {
         self.seen_bits0 = 0u64
         self.seen_bits1 = 0u64
         self.seen_bits.clear()
+        self.high_words = 0u32
         for slot in seen_slots {
             if slot < 64usize {
                 self.seen_bits0 |= 1u64 << slot
@@ -378,6 +393,7 @@ impl Tracker {
                     self.seen_bits.push(0u64)
                 }
                 self.seen_bits[word] |= 1u64 << (slot & 63)
+                self.high_words |= Tracker.high_word(slot)
             }
         }
         self.seen_slots = seen_slots
@@ -1351,6 +1367,11 @@ pub fn delta_rot_bytes(steps: List<DeltaStep>, start_immediately: bool, y_rot: i
 /// steps, each where and its ticks, then `start_immediately` AFTER the steps loop.
 pub fn path_bytes(steps: List<PathStep>, start_immediately: bool = false) -> List<u8> {
     var w = Writer.new()
+    write_path_steps(mut w, steps, start_immediately)
+    return w.into_bytes()
+}
+
+fn write_path_steps(w: mut Writer, steps: List<PathStep>, start_immediately: bool) {
     w.varint(1)
     w.varint(i32.wrap(steps.len()))
     for s in steps {
@@ -1360,19 +1381,23 @@ pub fn path_bytes(steps: List<PathStep>, start_immediately: bool = false) -> Lis
         w.varint(s.ticks)
     }
     w.bool(start_immediately)
-    return w.into_bytes()
 }
 
 /// `ClientboundEntityPositionSyncPacket`'s stepped body: `path_bytes`, then yaw, pitch, head yaw,
 /// and whether it's on the ground.
 pub fn path_sync_bytes(steps: List<PathStep>, start_immediately: bool, y_rot: f32, x_rot: f32, y_head_rot: f32, on_ground: bool) -> List<u8> {
     var w = Writer.new()
-    w.raw(path_bytes(steps, start_immediately))
+    write_path_sync(mut w, steps, start_immediately, y_rot, x_rot, y_head_rot, on_ground)
+    return w.into_bytes()
+}
+
+/// Writes `path_sync_bytes` into the open packet.
+pub fn write_path_sync(w: mut Writer, steps: List<PathStep>, start_immediately: bool, y_rot: f32, x_rot: f32, y_head_rot: f32, on_ground: bool) {
+    write_path_steps(mut w, steps, start_immediately)
     w.f32(y_rot)
     w.f32(x_rot)
     w.f32(y_head_rot)
     w.bool(on_ground)
-    return w.into_bytes()
 }
 
 /// `MinecartStep.STREAM_CODEC`, a list: where, its motion, its yaw and pitch as bytes, its weight

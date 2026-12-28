@@ -249,7 +249,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## live_chunk_state
 
-Hasta qué punto está cargado un chunk. Bits: 1 completamente cargado, 2 sus bloques hacen tick, 4 sus entidades hacen tick.
+Hasta qué punto está cargado un chunk. Bits: 1 completamente cargado, 2 sus bloques hacen tick, 4 sus entidades hacen tick. El bit 8 indica que algún plugin lo pausó con `live_chunk_pause`, desde la 1.63. También puede estar activo en un chunk sin cargar, así que para saber si está cargado mira el bit 1, no si el resultado es 0.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1301,7 +1301,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## live_container
 
-El contenedor del bloque de una posición, como un cofre, con las dos mitades si es doble. Da `not_found` si no hay ninguno. También sirve para un bloque de otro plugin cuya definición tiene `container` y `container_shared`: responde la instancia de ese plugin, igual que a una tolva. Da el número de ranuras. Da `not_found` para un contenedor del propio plugin y para el de otro mientras este plugin responde a una llamada así. Llegar a los contenedores de otro plugin está disponible desde la API de plugin 1.54; quien llame y admita servidores anteriores debe comprobar primero que `abi_version()` sea al menos `0x10036` (1.54).
+El contenedor del bloque de una posición, como un cofre, con las dos mitades si es doble. Da `not_found` si no hay ninguno. También sirve para un bloque de otro plugin cuya definición tiene `container` y `container_shared`: responde la instancia de ese plugin, igual que a una tolva. Da el número de ranuras. Da `not_found` para un contenedor del propio plugin y para el de otro mientras este plugin responde a una llamada así. Llegar a los contenedores de otro plugin está disponible desde la API de plugin 1.64; quien llame y admita servidores anteriores debe comprobar primero que `abi_version()` sea al menos `0x10040` (1.64).
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2385,3 +2385,24 @@ int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t
 | `z` | `i32` | Coordenada Z. |
 
 Resultado: `u32`. 0 si ninguna protección impide al plugin cambiar nada en el mundo, así que no hace falta preguntar por otras posiciones antes de su próxima llamada; 1 si alguna lo impide, pero no aquí; 2 si alguna lo impide aquí.
+
+## live_chunk_pause
+
+Pausa un chunk, o lo reanuda, desde el inicio del siguiente tick del mundo. Un chunk en pausa sigue cargado y los jugadores pueden verlo, recorrerlo y modificarlo, pero sus entidades, entidades de bloque, ticks programados y ticks aleatorios se detienen, como más allá de la distancia de simulación. Nada de lo que hay en él, salvo los jugadores, recibe empujones, ni de lo que choca con ello ni de explosiones. Lo que va montado en algo sigue o se detiene con lo que lo lleva, pero los jugadores siempre siguen y pueden bajarse. No aparecen mobs, ni de forma natural ni como patrullas, phantoms, gatos, asedios o comerciantes ambulantes. Los mobs que ya están en él no desaparecen, pero siguen contando para los límites de mobs. Al reanudarlo, a sus ticks programados y a los enfriamientos de sus tolvas les queda el mismo tiempo que antes, aunque se haya guardado o descargado entretanto, y un tick programado durante la pausa espera su retraso completo. También funciona con un chunk que aún no está cargado. Un plugin puede tener en pausa hasta 65.536 chunks de cada mundo, cargados o no, y uno más da `budget_exceeded`. Un chunk continúa cuando ningún plugin lo tiene en pausa. Las protecciones de `world_guards_set` no impiden una pausa. Las pausas no se guardan. Se mantienen cuando falla una llamada del plugin y cuando se recarga, así que reanuda en `stop` lo que la versión nueva quizá no quiera en pausa. Terminan cuando el plugin se desactiva o se elimina.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 449 | 1.63 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `chunk_x` | `i32` | La coordenada X del chunk. |
+| `chunk_z` | `i32` | La coordenada Z del chunk. |
+| `on` | `bool` | `true` para pausarlo, `false` para reanudarlo. |
+
+Devuelve 0 si la operación se completa correctamente.

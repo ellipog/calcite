@@ -206,7 +206,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"player_mined"`、`"player_break_result"` | `mine_as_player` |
 | `"virtual_menu"` | `virtual` |
 
-默认情况下，服务器会授予清单申请的能力，除非管理员拒绝。设为 `require-trusted-plugins=true` 时，`action_audit`、`protect_mining`、`mining_observer`、`visibility_control`、`mine_as_player` 和 `mine_from_origin` 各自都需要在 `plugins/capabilities.toml` 中用 `grant` 授予，`trusted-plugins` 中的插件也不例外。见[能力](capabilities-and-budgets.md#capabilities)。
+默认情况下，服务器会授予清单申请的能力，除非管理员拒绝。设为 `require-trusted-plugins=true` 时，`action_audit`、`protect_mining`、`mining_observer`、`visibility_control`、`reserved_loot`、`mine_as_player` 和 `mine_from_origin` 各自都需要在 `plugins/capabilities.toml` 中用 `grant` 授予，`trusted-plugins` 中的插件也不例外。见[能力](capabilities-and-budgets.md#capabilities)。
 
 ## 事件 {#events}
 
@@ -260,7 +260,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"player_experience_gain"` | 是 | `player`、`amount`*、`reason` |
 | `"player_level_change"` | 否 | `player`、`old_level`、`new_level` |
 | `"player_advancement_awarded"` | 否 | `player`、`advancement`、`criterion` |
-| `"player_use_item"` | 是 | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
+| `"player_use_item"` | 是 | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_swing"` | 否 | `player`、`hand`、`item`?、`sneaking` |
 | `"player_slot_change"` | 是 | `player`、`old_slot`、`new_slot` |
 | `"virtual_interact"` | 否 | `player`、`object`、`action`、`hand`?、`hit`?、`secondary`? |
@@ -319,7 +319,10 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-客户端可以用任一只手发送 `"player_use_item"`，即使刚才与方块或实体的交互没有生效，因此不一定是对空气使用。检查 `hand`、`item` 和 `sneaking`。要替换原行为，将 `handled` 设为 true，物品会保留。无论是否设置 `handled`，都可以设 `cooldown_ticks`（0 到 72000），为物品的原冷却组开始冷却。冷却从使用开始时计算，并取代物品自身的冷却。取消优先，且不开始冷却。空手、旁观模式或冷却中不会触发此事件。SDK 的[物品技能](inventories.md#item-abilities)会做这些检查。
+客户端可以用任一只手发送 `"player_use_item"`，即使刚才与方块或实体的交互没有生效，因此不一定是对空气使用。检查 `hand`、`item` 和 `sneaking`。要替换原行为，将 `handled` 设为 true。无论是否设置 `handled`，都可以设 `cooldown_ticks`（0 到 72000），为物品的原冷却组开始冷却。冷却从使用开始时计算，并取代物品自身的冷却。取消优先，且不开始冷却。空手、旁观模式或冷却中不会触发此事件。SDK 的[物品技能](inventories.md#item-abilities)会做这些检查。
+
+从 1.57 开始，拥有 `world_write` 权限的处理函数可在接管使用行为时通过 `after_use` 消耗一次充能。物品 ID 和 `use_cooldown` 必须保持不变，数量不得增加。空复合标签会清空手中的物品，空字节序列会撤回提议。提出修改的处理函数返回时，`handled` 必须为 true。`Observe` 看到的是服务器检查手中物品之前的提议。若使用被取消或手中物品发生变化，修改和冷却都不会生效。处理函数传送玩家时仍会消耗充能。
+只设置 `handled` 时，物品会留在玩家手中。要同时消耗物品并发放奖励，请参阅[物品事务](inventories.md#spending-items-and-giving-rewards)。
 
 `"player_swing"` 在服务器处理前报告客户端的挥手请求，给出主手、手中物品（如果有）和服务器记录的潜行状态。它不能取消。`"player_slot_change"` 可以拒绝切换快捷栏槽位，服务器会重发原槽位，且不会中断正在使用的物品。槽位为 0 到 8。
 
@@ -346,16 +349,86 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 | `"item_pickup_committed"` | 否 | `player`、`record` |
 | `"world_restore_result"` | 否 | `request`、`world`、`record` |
 | `"item_consumed"` | 是 | `player`、`item` |
-| `"inventory_click"` | 是 | `player`、`inventory`、`slot`、`button`、`action`、`carried`? |
+| `"inventory_click"` | 是 | `player`、`inventory`、`slot`、`button`、`action`、`carried`?、`reserved_view`?、`reserved_by`?、`loot_prepare`?、`loot_approve`*? |
 | `"recipe_book_place"` | 是 | `player`、`inventory`、`recipe`、`all` |
 | `"virtual_menu"` | 否 | `uuid`、`view`、`key`、`phase`、`size`、`player`?、`slot`?、`button`?、`action`?、`carried`?、`inventory`? |
-| `"container_open"` | 是 | `player`、`pos`?、`inventory` |
+| `"container_open"` | 是 | `player`、`pos`?、`inventory`、`reserved_by`?、`loot_action`*?、`loot_result`? |
 | `"container_close"` | 否 | `player`、`inventory` |
 | `"craft_item"` | 是 | `player`、`recipe`、`result`*、`grid`、`width`、`batch`、`action`、`button` |
 | `"player_crafted"` | 否 | `player`、`recipe`、`result`、`grid`、`width`、`batch`、`batches`、`action`、`button` |
+| `"item_damage"` | 是 | `player`、`item`、`slot`、`amount`*、`asked`、`entity`、`world`、`equipment`、`left`、`max`、`can_break` |
+| `"mob_item_damage"` | 是 | `entity`、`world`、`equipment`、`item`、`amount`*、`asked`、`left`、`max` |
+| `"item_mend"` | 是 | `player`、`item`、`slot`、`orb`?、`points`、`amount`*、`world`、`equipment`、`target`*、`worth`、`left`*? |
+| `"anvil_prepare"` | 是 | `player`、`pos`?、`first`、`second`?、`name`、`result`*?、`cost`*、`materials`*、`limit`*、`uncapped`?、`uncapped_cost`? |
+| `"grindstone_prepare"` | 是 | `player`、`pos`?、`first`?、`second`?、`result`*?、`xp_min`*、`xp_max`* |
+| `"smithing_prepare"` | 是 | `player`、`pos`?、`recipe`?、`template`?、`base`、`addition`?、`result`*?、`template_cost`*、`addition_cost`* |
+| `"enchanting_prepare"` | 是 | `player`、`pos`?、`item`、`enchantable`、`shelves`、`lapis`、`seed`、`offers`* |
+| `"enchanting_apply"` | 是 | `player`、`pos`?、`button`、`item`*、`enchantments`*、`clue`?、`clue_level`?、`required_level`、`levels`*、`lapis`* |
 | `"player_item_wear"` | 否 | `player`、`changes` |
 
 客户端报告过移动输入时，`"player_break_check"`、`"block_break"` 和 `"player_mined"` 会带有 `input_flags`。它是客户端最后一次报告的输入，在方块破坏的那一刻读取（包括次级破坏）：前进 1，后退 2，左移 4，右移 8，跳跃 16，潜行 32，疾跑 64。未定义的高位会清零。
+
+`"item_damage"` 在玩家的物品即将损失耐久度时触发，生物则触发 `"mob_item_damage"`。`asked` 是原始消耗量，`amount` 是附魔生效后的消耗量。创造模式、无法破坏的物品或消耗降至零时均不会触发。取消事件或将 `amount` 设为零即可避免损耗，原动作仍会执行。多重射击会为每个弹射物分别计算消耗。即使插件提高消耗，掷出的三叉戟也会保留至少一点耐久度。
+
+发射器和弹射物自带的武器副本不会触发这些事件。在插件的实时调用期间，两个耐久度损耗事件和 `item_mend` 都不会触发。处理这三个事件时，即使拥有 `whole_world` 权限也不能加载尚未加载的区块。
+
+`slot` 使用 `inventory_get` 的编号（0–40），光标上的物品和其他物品栏外的物品均为 -1。`equipment` 是装备槽位名。在 `item_damage` 和 `item_mend` 期间对该玩家的物品栏调用 `inventory_set` 目前会返回 `STATUS_CONFLICT`。请使用事件字段。下例会为 `minecraft:custom_data` 中 `heirloom:keep` 值为整数 1 的物品堆叠保留最后一点耐久度。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.durability.{ItemWear}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "heirloom", api: "1.60")
+pub struct Heirloom {
+    spare: Spare
+}
+
+@on("item_damage")
+pub fn spare(ctx: RegionCtx, e: Event) ! AbiError {
+    var wear = try ItemWear.read(e)
+    if not wear.breaks() { return }
+    let item = try wear.item(ctx)
+    if let Tag.Int(1) = (try item.data_tag(ctx, "keep")) ?? Tag.End {
+        let last = wear.left - 1
+        try wear.set_amount(ctx, last)
+    }
+}
+```
+
+`"item_mend"` 在每次用经验修补物品时触发。采矿经验没有 `orb` 字段。取消事件会将剩余的 `points` 交给玩家。将 `target` 设为其他物品栏槽位可以修补另一件受损物品。如果槽位为空或物品完好，玩家会获得全部经验。服务器会将 `amount` 限制在目标缺失的耐久度以内。将 `left` 设为零到 `points` 之间的值可以覆盖通常的消耗量。剩余经验可以继续修补其他物品。如果插件将本次修补改为免费，或已触发第 64 次事件，修补就会结束。
+
+`send_to` 更改修补目标后，`Mend.amount()` 仍返回原物品的修补量，直到你主动设置修补量。服务器默认对新物品使用全部 `worth`，上限为该物品缺失的耐久度。显式设置 `amount` 可使修补量超过经验能支付的数值。经验消耗向下取整，因此不足一点时免费修补。
+
+当堆叠中 `tinker:discount` 的值为整数 1 时，此插件会返还一半的消耗量，向下取整。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.durability.{Mend}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "tinker", api: "1.60")
+pub struct Tinker {
+    save: Save
+}
+
+@on("item_mend")
+pub fn save(ctx: RegionCtx, e: Event) ! AbiError {
+    var mend = try Mend.read(e)
+    let item = try mend.item(ctx)
+    if let Tag.Int(1) = (try item.data_tag(ctx, "discount")) ?? Tag.End {
+        let left = mend.left()
+        let refund = (mend.experience - left) / 2
+        try mend.set_left(ctx, left + refund)
+    }
+}
+```
+
+如果有插件监听这三个事件中的某一个，该事件的完整内容（含物品堆叠和其余全部字段）不得超过 1 MiB（1,048,576 字节）。NBT 解码器的内存分配上限为 2 MiB。如果服务器无法编码或重新读取该事件，监听器不会收到任何内容，耐久度变更视为已取消。原动作仍会执行，物品保持原状，剩余经验归玩家所有。如果该事件没有监听器，游戏会按通常方式消耗耐久度或经验。
 
 `"player_item_wear"` 告诉插件玩家的哪些物品在一个游戏刻内损失了耐久。它在玩家的下一个游戏刻触发，此时附魔和同刻修复（如经验修补）已经生效，没有净损失的槽位会被省略。`changes` 是一个列表，每个槽位对应一个复合标签：`slot`（玩家自己的菜单中为 0 到 45，光标为 46）、`item`（该物品在本刻首次耐久变化前的物品堆）、`max` 和 `left`（剩余耐久，损坏时为 0）。下面的插件在工具快要用尽时发出提醒：
 
@@ -463,6 +536,81 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 `"player_level_change"` 在玩家等级因任何原因改变后，于下一次插件屏障处触发。期间的多次变化合并为从 `old_level` 到 `new_level` 的一次变化，因此可能跳过若干等级。死亡失去等级时，在重生时触发。加入服务器不会触发。
 
+只要第一个槽位中有物品，铁砧中的任一物品堆或正在输入的名称改变时，就会触发 `"anvil_prepare"`。输入名称时，每按一次键触发一次。`result` 是原版的产物，没有产物时缺失。`cost` 是所需的经验等级，`materials` 是使用第二个物品堆中的多少个，`limit` 是达到即过于昂贵的花费。处理函数可以修改这四项，也可以在原版没有产物时设置 `result`。无论玩家以何种方式取出，最后一个处理函数留下的内容就是菜单显示的内容、取出产物得到的物品和它的花费。`cost` 为 0 时免费。第一个物品堆总是全部用掉。原版没有产物时，`materials` 的初始值为整个第二个物品堆。取消后没有产物可取。
+
+若原版限制了魔咒等级，`uncapped` 和 `uncapped_cost` 会给出解除限制后的物品及其花费。`uncapped_cost` 可能超过 32767。调用 `calcite.enchanting` 中 `AnvilWork` 的 `lift_caps` 方法可采用该物品，并将 `cost` 限制在 32767 以内。本例将花费加倍，并将可支付的上限设为 60 级。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchanting.{AnvilWork}
+import calcite.kit.{Event}
+
+@plugin(id: "forge", name: "Forge", version: "0.1.0", api: "1.61")
+pub struct Forge {
+    anvil: Anvil
+}
+
+@on("anvil_prepare")
+pub fn anvil(ctx: RegionCtx, e: Event) ! AbiError {
+    var work = try AnvilWork.read(e)
+    try work.set_limit(ctx, 61)
+    if try work.lift_caps(ctx) {
+        let cost = (work.cost() * 2).min(32767)
+        try work.set_cost(ctx, cost)
+    }
+}
+```
+
+从 40 级起，除创造模式外，无论 `limit` 是多少，客户端都会显示“过于昂贵！”而不是花费。插件无法更改这段文字。等级足够的玩家仍然可以取出产物，因此花费达到 40 的产物只要还在菜单中，其提示末尾就会有一行灰色文字显示花费。如果不能接受这段文字，请让花费低于 40。
+
+只要砂轮中至少有一个物品堆，其中任一物品堆改变时就会触发 `"grindstone_prepare"`。`xp_min` 和 `xp_max` 是掉落经验的最小值和最大值，取出产物时在两者之间抽取。把两者设为同一个数可得到确切的数量，设为 0 则不掉落经验。两个物品堆总是全部用掉。`calcite.enchanting` 中的 `GrindstoneWork` 读取此事件。两个输入槽仍然只接受原版允许放入的物品，即会损耗耐久度或带有魔咒的物品。
+
+客户端会预测原版产物。在收到更改后的产物之前发出的点击无法取出物品。按住 Shift 单击时，若物品栏只能容纳堆叠中的一部分，只有插件修改了产物本身或数量时，玩家才会丢出剩余部分。只修改价格时沿用原版行为。处理函数失败时，其修改会被丢弃。若没有时间启动处理函数，菜单会等到之后的游戏刻再提供产物。重新加载或停用插件会刷新已打开的菜单。虚拟菜单不会触发这些事件。
+
+目前只有锻造配方匹配并产生物品时才会触发 `"smithing_prepare"`。`recipe` 和 `result` 都是可选字段。可通过 `calcite.enchanting` 中的 `SmithingWork` 替换产物，也可调用 `clear_result(ctx)` 清空产物。`template_cost` 和 `addition_cost` 的取值范围都是零到对应槽内的数量。每次取出都消耗一个基础物品和指定数量的材料。存在监听器时，按住 Shift 单击只取出一次产物，下一个产物需要重新确认。客户端没有显示自定义材料消耗的标签。
+
+铁砧、砂轮和锻造台的准备事件可能会多次包含同一份数据量较大的物品堆叠。这三个事件为副本预留了额外空间。如果事件仍然过大，服务器会跳过处理函数、记录警告并使用原版产物和花费。服务器对每种事件只记录一次此警告。
+
+只要附魔台中有物品，物品或青金石改变时就会触发 `"enchanting_prepare"`。`offers` 包含全部三个选项。每个选项都有所需等级（`required_level`）、它给出的全部魔咒（`enchantments`），以及向玩家显示的那一个魔咒（`clue` 和 `clue_level`）。最后一个处理函数留下的内容就是附魔台显示的内容和每个按钮给出的魔咒。原版不能附魔的物品的 `enchantable` 为 false，也没有选项，但处理函数可以为它生成选项。取消后没有选项。客户端发送的是按钮编号。如果点击消息在传输途中选项发生了变化，服务器将使用该按钮对应的新选项。
+
+提示始终是该选项会给出的魔咒。如果处理函数更改了 `enchantments` 而没有更改提示，服务器会移动提示。处理函数仍可以有意显示另一个魔咒，或把 `clue` 设为空字符串来不显示魔咒。此时客户端不会为该选项显示任何提示框。客户端也会自行检查玩家是否有 1、2 或 3 级经验以及同样数量的青金石，因此不足时无法点击选项。
+
+玩家选择自己付得起的选项时会触发 `"enchanting_apply"`。`required_level` 表示选择该选项所需的等级。若有显示的魔咒，可读取 `clue` 和 `clue_level`。处理函数可更改物品、赋予的 `enchantments`、实际扣除的等级 `levels` 和消耗的青金石数量 `lapis`。扣费前服务器会重新检查玩家、打开的菜单和支付条件。若事件被取消或检查失败，则不会附魔。`calcite.enchanting` 中的 `TableOffers` 和 `TableEnchant` 可读取这两个事件。本例在至少有 30 个书架能影响附魔台时，为最后一个选项添加经验修补，并让该选项消耗 5 级。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchanting.{TableEnchant, TableOffers}
+import calcite.kit.{Event}
+
+@plugin(id: "arcane", name: "Arcane", version: "0.1.0", api: "1.61")
+pub struct Arcane {
+    offers: Offers
+    enchant: Enchant
+}
+
+@on("enchanting_prepare")
+pub fn offers(ctx: RegionCtx, e: Event) ! AbiError {
+    var table = try TableOffers.read(e)
+    if not table.enchantable or table.shelves < 30 { return }
+    var best = try table.offer(2)
+    best.enchant("minecraft:mending", 1)
+    try table.set_offer(ctx, 2, best)
+}
+
+@on("enchanting_apply")
+pub fn enchant(ctx: RegionCtx, e: Event) ! AbiError {
+    var work = try TableEnchant.read(e)
+    if work.button != 2 { return }
+    for (id, _) in work.enchantments() {
+        if id == "minecraft:mending" { try work.set_levels(ctx, 5) }
+    }
+}
+```
+
+选项由一个种子生成，玩家每次附魔后种子都会改变。`player_enchantment_seed` 读取它，`player_set_enchantment_seed` 设置它，并让打开的附魔台重新生成选项。如果由 `"enchanting_apply"` 的处理函数设置，则保留该种子，不再换新的。处理函数失败时，它的修改会丢失。如果该玩家在本刻的份额不足以运行某个处理函数，则在之后的游戏刻运行它之前附魔台没有选项，点击选项也不会有任何效果。重新加载插件或服务器停用插件时，会为每个打开的附魔台重新触发。
+
 `"player_advancement_awarded"` 在玩家满足某个条件并完成进度时触发，早于奖励发放和公告。奖励和公告可能会延迟。`advancement` 是进度的注册表 ID，`criterion` 是最后满足的条件名。撤销进度后再次完成会再次触发事件。重复授予同一条件，或在 `live_player_grant` 等插件实时调用期间完成进度，都不会触发此事件。
 
 此事件受常规客户端时间预算限制。预算耗尽时，处理程序可能收不到通知。事件处理期间，对事件中玩家的物品栏调用 `inventory_set` 会返回 `STATUS_CONFLICT`。请将物品栏修改安排在操作完成后执行。
@@ -479,7 +627,33 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 `"item_drop"` 在玩家从手中、收纳袋、光标或菜单槽位丢弃物品堆之前触发，创造模式也适用。对于点击操作，只有 `"inventory_click"` 放行后才会触发。取消会保留原处的物品并重新发送菜单。创造模式下新生成的丢弃物被取消时，物品栏不会增加物品。修改 `item` 会改变落到地上的物品堆，原处仍扣除最初要丢弃的数量。死亡掉落和关闭菜单时返还的物品另行处理。如果处理程序重写了来源槽位，即使写入的物品完全相同，服务器也会拒绝本次丢弃操作。点击菜单时，检查范围包括此次点击会写回的所有玩家槽位。
 
-`"container_open"` 在战利品表生成物品后、菜单打开前触发。容器不是方块时（例如运输矿车）没有 `pos`。`inventory` 句柄仅在当前处理函数中有效，可用 `inventory_size` 和 `inventory_get` 读取。对于方块容器、末影箱和带物品栏的载具，如果玩家不是旁观者，非观察型处理函数也可以使用 `inventory_set`。后续处理函数可以看到暂存的写入，但只有菜单成功打开时才会应用这些写入。取消会阻止菜单打开并重新同步玩家的物品栏，但不会撤销战利品生成。
+对于普通容器，`"container_open"` 在战利品表生成物品后、菜单打开前触发。容器不是方块时（例如运输矿车）没有 `pos`。`inventory` 句柄仅在当前处理函数中有效，可用 `inventory_size` 和 `inventory_get` 读取。对于方块容器、末影箱和带物品栏的载具，如果玩家不是旁观者，非观察型处理函数也可以使用 `inventory_set`。后续处理函数可以看到暂存的写入，但只有菜单成功打开时才会应用这些写入。取消会阻止菜单打开并重新同步玩家的物品栏，但不会撤销战利品生成。
+
+**预留战利品（API 1.62）。** 在 `plugin.toml` 顶层申请 `reserved_loot` 能力并列出 1 至 32 条规则。每条规则将方块实体 ID 与以 `/` 结尾的战利品表目录配对。
+
+```toml
+api_version = "1.62"
+capabilities = ["events", "virtual", "world_write", "persistence", "reserved_loot"]
+reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraft:chests/"]
+```
+
+预留仅适用于符合规则且未存放物品的箱子和木桶。漏斗和漏斗矿车无法向其中放入或从中取出物品。大箱子的两半都已加载时，如果仅有一半符合规则，仍按普通共享箱子处理。如果两个插件为同类方块预留的战利品表目录有重叠，或预留容器的插件没有注册能批准打开操作的 `"container_open"` 处理函数，Calcite 会在加载时发出警告。优先级为 `Observe` 的处理函数只能观察，无法批准操作。这两种情况下，受影响的容器都无法打开。
+
+**请保护好方块。** 预留的箱子或木桶被挖掉或炸毁时，不会掉落任何战利品，该方块的战利品表也会随之消失，所有玩家都无法再从中获取战利品。请在允许取消时取消 `"block_break"`。如需在方块被移除前阻止破坏，请申请 `protect_mining` 权限并使用 `"player_break_check"`。处理 `"explosion"` 时，在不更改 `power` 的情况下从 `blocks` 中移除该方块。
+
+从 API 1.62 起，对于预留的方块，`"container_open"` 提供 `pos`，并在 `reserved_by` 中标明预留容器的插件 ID。所有处理函数看到的都是空的只读物品栏。只有预留容器的插件可以设置 `loot_action`。要恢复已保存的视图，请指定 `LOOT_ACTION_RESUME`（1）。要为当前玩家抽取战利品，请指定 `LOOT_ACTION_ROLL`（2）。改回 `LOOT_ACTION_NONE`（0）即可撤回请求。
+
+只有预留容器的插件会收到第二次调用。`loot_action` 和 `loot_result` 都使用 `LootAction` 枚举。第二次调用通过 `loot_result` 告知已批准的操作。恢复视图时，只读物品栏为空。抽取战利品时，其中装有新抽取的物品。方块保留原有的战利品表。请在玩家任务中打开受跟踪的虚拟菜单。预留容器的插件不会收到自己打开的预留菜单的 `"container_open"` 事件。要确认菜单已打开，请等待 `phase` 为 `opened` 的 `"virtual_menu"` 事件。其他插件仍可通过 `"container_open"` 否决打开虚拟菜单。此次调用没有 `pos`，也无需设置 `loot_action`。
+
+默认情况下，该插件跟踪的所有只能取出物品的虚拟菜单（`take` 非零，`put` 为零）都会执行这项检查。要将检查范围限定为传给 `inventory_track_virtual` 的特定键，请在 `plugin.toml` 顶层设置 `reserved_loot_view = 7` 或 `reserved_loot_view = [7, 9]`。可指定 1 至 32 个非负整数键。
+
+从 API 1.62 起，请在这些菜单的 `"inventory_click"` 中检查 `reserved_by` 和 `reserved_view`。只有预留容器的插件可以设置 `loot_approve = true`，且两次调用都必须设置。其他检查通过后，只有该插件会收到带有 `loot_prepare = true` 的第二次调用。此次批准前先记录待处理的取物操作。两次调用中均可在返回前设置 `loot_approve = false` 撤回批准。收到相应的 `"virtual_menu"` 通知后，请先保存实际槽位内容，再允许下次取物。
+
+无论是打开预留容器还是点击菜单，只要有插件否决、缺少批准或任一有否决权的处理函数出错，操作就会中止。
+
+当某个游戏刻负载较高时，Calcite 可能会延后打开已预留容器的操作、相关菜单中的点击操作，以及预留该容器的插件为玩家安排的一次性任务。每个连接的排队操作仍按原顺序执行。
+
+只有当 `container_open`、`inventory_click` 和 `virtual_menu` 处理函数在玩家列表中只看到操作者也能正常工作时，才在 `plugin.toml` 中设置 `inventory_events_actor_only = true`。广播时，只有监听该事件的已启用插件需要开启此选项。
 
 关闭已打开的菜单或切换到其他菜单时，`"container_close"` 触发一次，虚拟菜单也一样。玩家断开连接时，它在 `"player_quit"` 之前触发。只读快照 `inventory` 仅包含关闭时的容器槽位，处理函数返回后即失效。该处理函数不能取消关闭操作，也不能打开虚拟菜单。打开请求遭拒或玩家关闭自己的物品栏时，不会触发此事件。
 
@@ -499,8 +673,10 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"piston_committed"` | 否 | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | 否 | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | 否 | `entity`、`world`、`pos`、`state`、`dropped` |
+| `"projectile_fired"` | 否 | `player`、`hand`、`item`、`ammo`?、`projectile`、`shot`、`index` |
 | `"projectile_hit"` | 是 | `projectile`、`entity`?、`pos`? |
 | `"projectile_launch"` | 是 | `player`、`projectile`、`shooter`、`item`?、`pos`、`velocity`* |
+| `"projectile_prepare"` | 是 | `player`、`hand`、`item`、`ammo`?、`phase`、`power`? |
 | `"explosion"` | 是 | `world`、`center`、`power`*、`blocks`*、`entities`、`cause`?、`source`?、`actor`? |
 | `"entity_target"` | 是 | `entity`、`target`*? |
 | `"portal_use"` | 是 | `entity`、`from`、`to` |
@@ -539,6 +715,14 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 `"entity_heal"` 在受伤的玩家或生物即将恢复生命值时触发。`reason` 的取值：饥饿值、饱和度以及玩家喂给生物的东西（例如给铁傀儡的铁锭）为 `eating`，和平难度为 `peaceful`，生命恢复以及凋灵、悦灵、马、快乐恶魂等自行恢复的生物为 `regen`，瞬间治疗为 `magic`，其发射的凋灵之首杀死目标时为 `wither`。`amount` 须为不小于 0 的有限生命值点数，恢复后仍不会超过上限。取消只会阻止恢复：饮品或食物照样消耗，自然恢复仍会消耗饱和度或饥饿值。处理函数请求的更改会在当前步骤结束后应用。插件自己调用 `entity_heal` 以及玩家和生物满生命值时不会触发。盔甲架和由水晶治疗的末影龙也不会触发。
 
 `"projectile_hit"` 在箭、三叉戟、投掷物、火球、风弹、潜影弹、羊驼唾沫、浮漂或烟花火箭碰到实体或方块时触发，此时命中尚未产生任何效果。`entity` 是被碰到的实体，可能是玩家；对于末影龙，无论碰到哪个部位，都是末影龙本身。否则 `pos` 是被碰到的方块。取消对实体的命中后，弹射物会继续飞行，并且不会再命中该实体。取消对方块的命中后，方块保持原样：投掷物、火球、潜影弹和唾沫会消失而不产生效果，箭、三叉戟和浮漂仍会停在那里，烟花火箭则继续飞行。一支箭碰到多个实体时，每个实体触发一次。停在方块上的浮漂或顶着方块的烟花火箭每刻都会触发。世界边界不会触发。处理函数对世界所做的更改在命中之后生效。
+
+取消 `"projectile_prepare"` 可在消耗弹药或耐久度之前阻止整轮齐射。服务器跳过已订阅的检查时也会拒绝本次使用。弩取用弹药前的 `phase` 为 `load`，发射前为 `launch`。其他投射物只使用 `launch`。取消 `launch` 会保留弩的装填状态。只有弓会提供 `power`，表示 0.1 到 1 之间的拉弓力度。末影之眼在搜索要塞前询问，即使最后没有找到要塞也会触发。收竿和使用激流不会触发此事件。
+
+`"projectile_fired"` 在生成时的附魔效果生效前，逐一报告世界接纳的投射物。可在 `"projectile_hit"` 中匹配 `projectile`。这两个事件只针对玩家的使用操作，也涵盖掷出的三叉戟、手动使用的烟花火箭和末影之眼。
+
+同一轮齐射的所有投射物共享一个正整数编号 `shot`，只在玩家当前连接内有效。`index` 从 0 开始，单发时也为 0。被取消或拒绝的投射物会导致跳号。玩家的预算用尽或事件过大时，服务器可能跳过通知。请勿据此统计弹药。
+
+这两个事件都提供所用的手 `hand` 和使用前手中的完整物品堆叠 `item`，包含自定义数据和弩中所有已装填的投射物。投掷时，后者就是手中的物品。可选的 `ammo` 在取用前表示选中的弹药堆叠，在用弩发射前表示第一枚已装填的投射物，在发射后表示实际射出的箭或烟花火箭。用 `Filter.Weapon` 匹配手中的物品，用 `Filter.Stack` 匹配单独的弹药。在这两个回调中，对该玩家调用 `inventory_set` 都会返回 `STATUS_CONFLICT`。两个处理器调用的服务和自定义事件也受此限制。
 
 `"projectile_launch"` 在玩家射箭、用弩发射烟花火箭、投掷药水、末影珍珠、雪球、冰球、鸡蛋、附魔之瓶或风弹，或抛出浮漂之前触发。每一发都可以单独取消。取消后，投射物不会生成，生成时的附魔效果也不会生效。物品仍算作已使用，物品消耗和武器磨损照常计算。
 
@@ -654,4 +838,4 @@ API 1.23 新增了 `"world_state_change"` 和 `"game_rule_change"`，它们告�
 
 重新加载成功后，先发送 `reason` 为 `reload` 的 `"plugin_disabled"`，再发送 `"plugin_enabled"`。加载或替换被拒绝时，不会发送启用或重新加载通知。插件因故障停用时，超时或燃料耗尽对应 `budget`，发生 panic 或返回错误状态对应 `faults`。通知会在失败的调用返回后，于下一刻或重新加载、关服之前送达。监听器引发的故障通知会等到当前通知结束。最终关服时按加载的逆序卸载插件，只向仍在运行的监听器发送 `unload`。可撤销的交接不会发送卸载通知。
 
-当前已触发：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"entity_remove"`、`"entity_spawn"`、`"entity_target"`、`"explosion"`、`"falling_block_land"`、`"game_rule_change"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_block"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_hit"`、`"projectile_launch"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。服务器尚未触发其他事件。
+当前已触发：`"anvil_prepare"`、`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"enchanting_apply"`、`"enchanting_prepare"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"entity_remove"`、`"entity_spawn"`、`"entity_target"`、`"explosion"`、`"falling_block_land"`、`"game_rule_change"`、`"grindstone_prepare"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_damage"`、`"item_drop"`、`"item_mend"`、`"item_pickup"`、`"item_pickup_committed"`、`"mob_item_damage"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_block"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_fired"`、`"projectile_hit"`、`"projectile_launch"`、`"projectile_prepare"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"smithing_prepare"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。服务器尚未触发其他事件。

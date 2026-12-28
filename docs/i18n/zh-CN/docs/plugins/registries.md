@@ -105,7 +105,7 @@ grant = ["registries"]
 | `REGISTRY_MOB_EFFECT` | `category`，`beneficial`、`harmful` 或 `neutral`；`color`，`0xRRGGBB`；`instant`。 |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`，它在客户端 `map_decorations` 图集中的精灵图（默认是它自己的 ID）；`show_on_item_frame`，是否绘制在物品展示框里的地图上（默认 false）；`track_count`，是否计入 256 个标记的上限，超过后地图不再接受旗帜（默认 false）。用 [`live_map_mark`](live-instance.md#marks-on-maps) 把它的标记放到地图上。没有它的客户端不会收到这些标记。 |
 
-条目没有的键取默认值，宿主不认识的键会被保留。方块和实体类型还接受 `callbacks`，即插件为它们处理的方法，见下文。其他所有注册表（如生物群系、魔咒和伤害类型）按原样保存定义，即该条目的数据包内容；宿主不会检查它。
+条目没有的键取默认值，宿主不认识的键会被保留。方块和实体类型还接受 `callbacks`，即插件为它们处理的方法，见下文。生物群系和伤害类型的定义会原样保留。宿主使用与数据包相同的编解码器检查[魔咒](#enchantments)。
 
 定义中有 `container` 的方块，也只有当定义中还有 `container_shared: 1b` 时，另一个插件的 live 实例才能访问；没有它，这些调用得到 `not_found`，也不会询问该方块的实例，而漏斗、投掷器和合成器仍能访问。
 
@@ -126,6 +126,58 @@ grant = ["registries"]
 ```
 
 长度不同的列表，或含有不属于该方块状态的数字的列表，会以 `bad_argument` 拒绝：定义中有 `properties` 时由 `registry_register` 拒绝，否则由 `block_states_register` 拒绝。从未获得状态的方块不会旋转。
+
+## 魔咒 {#enchantments}
+
+获得 `registries` 权限后，可在加载时注册 `Enchantment`，也可把数据包字段编码为 NBT 并传给 `registry_register(REGISTRY_ENCHANTMENT, ...)`。服务器会执行 `effects` 中支持的原版效果。要施加自定义状态效果，请使用插件的事件处理器。本例还用 `events` 和 `world_write` 在每次尝试攻击时按魔咒等级每级奖励 1 点经验，即使目标没有受到伤害。
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchantments.{Enchantment, level_on}
+import calcite.kit.{Event, Part}
+
+@plugin(id: "runes", api: "1.42")
+pub struct Runes {
+    start: Start
+    study: Study
+}
+
+pub struct Start {}
+
+impl Part for Start {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let edge = Enchantment {
+            id: "runes:edge",
+            title: "Edge",
+            supported: ["#minecraft:swords"],
+            slots: ["mainhand"],
+            max_level: 3,
+            exclusive: ["minecraft:sharpness"],
+        }
+        _ = try edge.register(ctx)
+    }
+}
+
+@on("player_attack_entity")
+pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let slot = try ctx.player_selected_slot(player)
+    let held = try ctx.inventory_get(try ctx.player_inventory(player), slot)
+    let level = try level_on(ctx, held, "runes:edge")
+    if level > 0 { try ctx.player_give_experience(player, level) }
+}
+```
+
+手持剑试试 `/enchant @s runes:edge 2`。`level_on` 读取生效的等级，`stored_in` 读取存储的等级，`book` 创建附魔书。`Levels.of` 为 `ItemEdit` 选择对应组件。`Levels.set` 以 0 移除魔咒，以 1 至 255 直接设置等级，忽略通常的上限和冲突。构建物品堆叠前调用 `Levels.put`。
+
+原版客户端在配置时收到条目。要在附魔台提供此魔咒，请用数据包将其 ID 加入 `#minecraft:in_enchanting_table`。重启后请沿用原 ID。如果数据包中的 ID 与之重复，加载就会停止。重载时也不能移除魔咒。
+
+魔咒可以引用插件稍后才会注册的物品、方块、实体类型、声音和状态效果。服务器会从发给原版客户端的副本中略去客户端无法读取的效果。如果数据包加载后仍找不到引用的内容，Calcite 会发出警告并跳过受影响的部分。从 API 1.56 起，若定义无效并返回 `bad_argument`，请查看 `last_error`。旧版插件（包括使用 1.0 的插件）仍可传入零字节数据或任意 NBT 复合标签。Calcite 会保留能读取的字段，其余字段填入默认值，并为每个受影响的定义发出一次警告。
+
+若启动时缺少插件或数据包，已知物品会把有效的自定义魔咒等级保存在物品堆叠根部的 `calcite:inactive_enchantments` 字段中，与 `custom_data` 分开。定义恢复后，服务器读取已保存的物品或收到插件仓库归还的物品堆叠时，会通过常规编解码器恢复这些等级。显式移除组件的操作优先。若未移除组件，当前等级优先于同一 ID 的已保存等级。
+
+从 API 1.56 起，`ItemEdit` 和 `inventory_set` 可以在复制物品堆叠时保留这个字段。新建的堆叠不含该字段。对于使用旧版 API 的插件，Calcite 会在读取物品栏时和事件的物品字段中隐藏它。若插件在同一次调用中读取堆叠并把匹配的修改写回原槽位，Calcite 可以保留等级。复制到其他槽位可能导致等级丢失。移除物品类型或降级服务器前请备份。
 
 ## 回调 {#callbacks}
 

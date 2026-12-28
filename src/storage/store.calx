@@ -51,7 +51,7 @@ import std.zstd
 import storage.chunk.{join_chunk_sections}
 import storage.held.{Contents, HELD_LIMIT, Held, HeldCount, HeldSaves, Known, PACKED_LIMIT, RETRY_NS, RecordKey, Room, newest_sections, resolved, section_bytes, section_number}
 import storage.region.{Compression, External, ReadError, Stored, empty_stream, encode, unpack}
-import storage.regions.{CLOSE_FAILED, ChunkRead, RegionStorage, unpack_root}
+import storage.regions.{CLOSE_FAILED, ChunkRead, RegionStorage, SyncThreads, unpack_root}
 import storage.section_delta.{MAX_SECTION_PAYLOAD, SectionEntry, SectionState, decode_section_entry, read_section_state, section_revision, validate_section_snapshot, validate_zstd_frame, wire_section_revision}
 import storage.unsynced.{Unsynced}
 import storage.world.{FirstLevel, join}
@@ -539,6 +539,9 @@ pub interface JournalReplay {
     fn snapshot(self, id: StoreId) -> List<JournalWrite> ! String
 
     fn takes_mutations(self) -> bool { return false }
+
+    // Where what the journal's start has for the log comes, if it's started after the store is opened.
+    fn start_lines(self) -> Receiver<Entry>? { return none }
 
     fn sync_sections(mut self, id: StoreId, pos: ChunkPos, entry: SectionEntry) -> JournalWrite ! String {
         fail "the store requires a synced section journal"
@@ -3555,10 +3558,11 @@ impl RecordStore {
 
     /// Writes each of `records`, its position and its bytes from `encode_tag`, or none to delete
     /// it, in order, with `now` their time, in seconds since 1970: those that failed, with why.
-    /// Anvil writes them as `RegionStorage.write` does, and where that fails, every record fails
-    /// with it, as before. A delete of anything but an entity chunk, and an empty save, are refused
-    /// and fail, and nothing is written of them. `times` has when each was taken, by its place, where
-    /// that's known: an instance is given none that's older than what it has (CAL-3281).
+    /// Anvil writes them as `RegionStorage.write_each` does: with `sync-chunk-writes`, those in a region
+    /// file that can't be written fail, and without, every record fails with one. A delete of anything
+    /// but an entity chunk, and an empty save, are refused and fail, and nothing is written of them.
+    /// `times` has when each was taken, by its place, where that's known: an instance is given none
+    /// that's older than what it has (CAL-3281).
     pub fn write(mut self, records: List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>, times: List<(ChunkPos, Instant)> = [], pregen: bool = false) -> WriteFailures {
         var out = WriteFailures()
         if let why = self.after_close() {
@@ -3765,6 +3769,15 @@ impl RecordStore {
         return RevisionRead.Failed(false, String("the store does not expose provider revisions"))
     }
 
+    /// Whether saves in several region files take about as long as in one: each is synced as it's written, all
+    /// at the same time.
+    pub fn syncs_together(self) -> bool {
+        return match self.backend {
+            Backend.Anvil(storage) => storage.syncs_writes(),
+            Backend.Instance(_) => false,
+        }
+    }
+
     /// Forces what's written to the disk, as `RegionStorage.sync_all` does, or has the instance
     /// make its saves durable: none, or why it couldn't.
     pub fn sync(mut self) -> String? {
@@ -3919,14 +3932,7 @@ impl RecordStore {
         let id = self.id.copy()
         match mut self.backend {
             Backend.Anvil(storage) => {
-                match storage.write(records, now, mut lines) {
-                    ok => {},
-                    err(e) => {
-                        for (pos, _) in records {
-                            out.failed.push((pos, "{e}"))
-                        }
-                    },
-                }
+                for (pos, e) in storage.write_each(records, now, mut lines) { out.failed.push((pos, "{e}")) }
             },
             Backend.Instance(link) => {
                 write_instance(mut link, kind, records, id, mut lines, mut out, times)
@@ -3944,14 +3950,7 @@ impl RecordStore {
         match mut self.backend {
             Backend.Anvil(storage) => {
                 var owned_records = records
-                match storage.write_taking(mut owned_records, now, mut lines) {
-                    ok => {},
-                    err(e) => {
-                        for (pos, _) in owned_records {
-                            out.failed.push((pos, "{e}"))
-                        }
-                    },
-                }
+                for (pos, e) in storage.write_taking(mut owned_records, now, mut lines) { out.failed.push((pos, "{e}")) }
             },
             Backend.Instance(link) => {
                 write_instance(mut link, kind, records, id, mut lines, mut out, times)
@@ -4282,6 +4281,7 @@ pub struct DimensionStores {
     chunk: RecordStore?
     entities: RecordStore?
     poi: RecordStore?
+    journal_said: Receiver<Entry>? = none
 }
 
 /// The saver's way to a provider's store, whose records it has the journal for. With
@@ -4566,9 +4566,20 @@ impl DimensionStores {
         return failed
     }
 
-    /// The lines of the calls that stores no IO thread took gave up on, `RecordStore.untold`'s.
-    pub fn untold(mut self) -> List<Entry> {
+    /// What the start of the provider's journal had for the log since this was last asked, as why its file
+    /// can't be made: it may only start once the server runs (D2757).
+    pub fn journal_lines(mut self) -> List<Entry> {
         var lines = List<Entry>()
+        if let said = mut self.journal_said {
+            while let line = said.next() { lines.push(line) }
+        }
+        return lines
+    }
+
+    /// `journal_lines`, and the lines of the calls that stores no IO thread took gave up on,
+    /// `RecordStore.untold`'s.
+    pub fn untold(mut self) -> List<Entry> {
+        var lines = self.journal_lines()
         untold_of(mut self.chunk, mut lines)
         untold_of(mut self.entities, mut lines)
         untold_of(mut self.poi, mut lines)
@@ -4612,6 +4623,8 @@ pub struct StoreOwners {
     held_limit: u64 = HELD_LIMIT
     packed_limit: u64 = PACKED_LIMIT
     retry_ns: u64 = RETRY_NS
+    // What the region files of all its Anvil stores are written and synced on, several at a time.
+    threads: SyncThreads
 }
 
 // A provider world's stores held open: its ID and its folder.
@@ -4643,7 +4656,7 @@ impl StoreOwners {
     pub fn new() -> StoreOwners {
         let released = Receiver<Released>()
         let to_released = released.sender()
-        return StoreOwners { released: released, to_released: to_released }
+        return StoreOwners { released: released, to_released: to_released, threads: SyncThreads.new() }
     }
 
     /// A crash recovery's, whose calls may take longer.
@@ -4684,6 +4697,7 @@ impl StoreOwners {
         for kind in kinds() {
             var store = RecordStore.anvil(id.copy(), kind, join(folder.copy(), String(kind.folder())), sync)
             store.released = some(self.to_released.copy())
+            if let Backend.Anvil(storage) = mut store.backend { storage.share_threads(self.threads.share()) }
             stores.put(kind, store)
         }
         return stores
@@ -4752,9 +4766,10 @@ impl StoreOwners {
         let entity_health = if let live = repair { some(live.health.share()) } else { none }
         let poi_health = if let live = repair { some(live.health.share()) } else { none }
         let takes_mutations = if let live = repair { live.journal.takes_mutations() } else { false }
+        let journal_said = if let live = repair { live.journal.start_lines() } else { none }
         _ = unsafe { Thread.spawn(StoreService { id: id.copy(), owner: owner, instance: instance, asks: asks, released: self.to_released.copy(), faults: service_faults, repair: repair }) }
         // The service tells of each kind's release itself, after it's let go of the instance.
-        var stores = DimensionStores { chunk: none, entities: none, poi: none }
+        var stores = DimensionStores { chunk: none, entities: none, poi: none, journal_said: journal_said }
         stores.put(RecordKind.Chunk, self.instance_store(id, RecordKind.Chunk, to.copy(), chunk_faults, [to_service.copy(), to_entities.copy(), to_poi.copy()], token.share(), chunk_health, takes_mutations))
         stores.put(RecordKind.Entities, self.instance_store(id, RecordKind.Entities, to.copy(), entity_faults, [to_service.copy(), to_chunk.copy(), to_poi.copy()], token.share(), entity_health, takes_mutations))
         stores.put(RecordKind.Poi, self.instance_store(id, RecordKind.Poi, to.copy(), poi_faults, [to_service.copy(), to_chunk.copy(), to_entities.copy()], token.share(), poi_health, takes_mutations))
