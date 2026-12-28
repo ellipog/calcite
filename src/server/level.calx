@@ -6539,12 +6539,13 @@ impl Level {
         }
     }
 
-    // What `k`'s snapshot is now that what it holds may have changed, `old` what it was.
-    fn content_chunk_terrain(mut self, k: i64, old: Shared<ChunkTerrain>?) -> TerrainEdit {
+    // What `k`'s snapshot is now that what it holds may have changed, `old` the bucket before the edits.
+    // Only a removal needs to ask whether the chunk had a snapshot.
+    fn content_chunk_terrain(mut self, k: i64, old: TerrainBucket) -> TerrainEdit {
         if let ct = self.build_chunk_terrain(k) {
             return TerrainEdit.Made(ct)
         }
-        if old == none {
+        if not old.chunks.contains(k) {
             return TerrainEdit.Kept
         }
         return TerrainEdit.Gone
@@ -6554,24 +6555,24 @@ impl Level {
     // level moves only whether it's full and whether its biomes are read, so what else `old`
     // holds stands, unless its body, set chunk or light came or went, when it's made again
     // (CAL-2560).
-    fn level_chunk_terrain(mut self, k: i64, old: Shared<ChunkTerrain>?) -> TerrainEdit {
+    fn level_chunk_terrain(mut self, k: i64, old: TerrainBucket) -> TerrainEdit {
         let kind = self.body_kind(k)
         let live = self.columns.live_idx.contains(k)
         let lit = self.light_data.contains(k)
         let cf_flat = self.columns.cf_get(k) & CF_FLAT_SYNC_MASK
-        let o = old else {
+        let o = old.chunks.find(k) else {
             if kind != 0u8 or live or lit or cf_flat != 0u8 {
-                return self.content_chunk_terrain(k, none)
+                return self.content_chunk_terrain(k, old)
             }
             let (is_full, is_biomes) = self.terrain_flags(k, false)
             if is_full or is_biomes {
-                return self.content_chunk_terrain(k, none)
+                return self.content_chunk_terrain(k, old)
             }
             if self.spawn_audit_laps { self.spawn_audit_n[12] += 1 }
             return TerrainEdit.Kept
         }
         if slot_view_kind(o.value.slot) != kind or (o.value.live != none) != live or (o.value.light != none) != lit or o.value.cf_flat != cf_flat {
-            return self.content_chunk_terrain(k, some(o.copy()))
+            return self.content_chunk_terrain(k, old)
         }
         let (is_full, is_biomes) = self.terrain_flags(k, kind != 0u8)
         if self.spawn_audit_laps { self.spawn_audit_n[12] += 1 }
@@ -6630,9 +6631,8 @@ impl Level {
                 var next = OpenHashMap<i64, Shared<ChunkTerrain>>()
                 var copied = false
                 for (k, content) in keys {
-                    let was = if let ct = buckets[bi].value.chunks.find(k) { some(ct.copy()) } else { none }
                     let built = if laps { some(unsafe { Instant.now() }) } else { none }
-                    let edit = if content { self.content_chunk_terrain(k, was) } else { self.level_chunk_terrain(k, was) }
+                    let edit = if content { self.content_chunk_terrain(k, buckets[bi].value) } else { self.level_chunk_terrain(k, buckets[bi].value) }
                     if let t = built { self.spawn_audit_ns[6] += unsafe { Instant.now() }.nanos_since(t) }
                     let kept = match edit {
                         TerrainEdit.Kept => true,
@@ -6752,9 +6752,12 @@ impl Level {
             _ = self.columns.shared_be_entries.remove(k)
         }
         var buckets = List<Shared<TerrainBucket>>()
-        for m in raw {
-            buckets.push(Shared(TerrainBucket { chunks: m.copy() }))
+        // Move the maps into the snapshot. Popping takes them in reverse bucket order.
+        buckets.reserve(raw.len())
+        while let m = raw.pop() {
+            buckets.push(Shared(TerrainBucket { chunks: m }))
         }
+        buckets.reverse()
         self.columns.terrain_dirty.clear()
         self.columns.terrain_level.clear()
         self.columns.terrain_dirty_last_ok = false
@@ -33652,6 +33655,50 @@ fn a_villager_read_as_the_server_stops_has_a_biome() {
     assert(level.full_k(k) and not level.columns.slots.contains(k), "the chunk wasn't let go of")
     assert(level.noise_biome(1, 1, 1) == -1)
     _ = level.attribute_biome_sourced(true, 8, 8, 8)
+}
+
+// Keep a reader of the old terrain while another wave changes several entries of one bucket.
+@test
+fn mob_terrain_keeps_the_old_bucket_through_updates() {
+    var level = Level.new(0, 0)
+    level.opened = true
+    level.set_bounds(0, 16, 0)
+    level.check_terrain = true
+    level.spawn_audit_laps = true
+    var keys = List<i64>()
+    for x in 0..2048 {
+        let k = ChunkPos { x: x, z: 0 }.pack()
+        if terrain_bucket_of(k) == 0 {
+            keys.push(k)
+            if keys.len() == 4 { break }
+        }
+    }
+    assert(keys.len() == 4)
+    let removed = keys[0]
+    let changed = keys[1]
+    let added = keys[2]
+    let absent = keys[3]
+    level.init_bodies.insert(removed)
+    level.init_bodies.insert(changed)
+    let old = level.mob_terrain(none)
+
+    level.init_bodies.remove(removed)
+    level.mark_terrain_dirty(removed)
+    level.mark_terrain_level(removed)
+    level.init_bodies.remove(changed)
+    level.full_chunks.insert(changed)
+    level.mark_terrain_level(changed)
+    level.init_bodies.insert(added)
+    level.mark_terrain_dirty(added)
+    level.mark_terrain_dirty(absent)
+    let copied = level.spawn_audit_n[1]
+    let made = level.mob_terrain(some(old.copy()))
+    assert(level.spawn_audit_n[1] == copied + 2)
+    assert(old.value.columns.is_biomes(removed) and made.value.columns.chunk(removed) == none)
+    assert(old.value.columns.is_biomes(changed) and not old.value.columns.is_full(changed))
+    assert(made.value.columns.is_full(changed) and not made.value.columns.is_biomes(changed))
+    assert(old.value.columns.chunk(added) == none and made.value.columns.is_biomes(added))
+    assert(old.value.columns.chunk(absent) == none and made.value.columns.chunk(absent) == none)
 }
 
 // CAL-2560: a chunk marked only as its holder's level changed has just its flags found again,
