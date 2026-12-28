@@ -5,11 +5,11 @@ description: How Calcite runs several servers behind one port. Its file, its pro
 
 # How a network of servers works
 
-With a `network.toml` beside it, one `./calcite` runs several servers behind one port. This page says how it works, for whoever changes it. [How a player goes from one server to another](server-moves.md) has the moves, and [D2759](decisions/D2759.md) the choices behind this part.
+With a `network.toml` beside it, one `./calcite` runs several servers behind one port. This page says how it works, for whoever changes it. [The guide](guide/network.md) is for whoever runs one. [How a player goes from one server to another](server-moves.md) has the moves, and [D2759](decisions/D2759.md) the choices behind this part.
 
 Without `network.toml` nothing changes.
 
-No command and no plugin asks for a move yet. Players stay on the entry, or go back to it, until something calls `Network.send_on`.
+Only plugins ask for a move, with `player_change_server` ([D2760](decisions/D2760.md)). Without one, players stay on the entry.
 
 It doesn't cover:
 
@@ -110,12 +110,15 @@ In a world made in adventure mode, vanilla puts a new player at the bottom of th
 | `src/test/network_host.calx` | The process, its console, sleep and restarts, with real supervisors |
 | `src/test/proxy.calx` | Who's taken for a supervisor |
 | `src/test/server_switch.calx` | Going to a server that sleeps, the same account twice, how many players there are |
+| `src/test/plugin_servers.calx` | The list, the send and its event, with the Servers sample |
+| `src/rig/network_live.calx` | The real program with three servers and a client: moves, sleep, restarts, kicks and a crash. Run by hand |
 
 Not measured yet: the gate's processor time with several servers. D1812's measure of the gate, about 0.12% of a core for each player, was with one.
 
 ## Later
 
 - Reading `network.toml` again without stopping the network.
+- Whether each server is up, and how many are on it, in the list plugins get.
 - Servers made from a template while it runs.
 - A queue for a server that's full. Now a player who finds one full stays where they are, and one who finds the entry full is refused, as in vanilla.
 - Limits for a lobby, such as no block changes and fewer commands, as settings.

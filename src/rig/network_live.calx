@@ -1,0 +1,425 @@
+module rig.network_live
+
+// The check of a network with the real program: a player on a server of it that restarts, removes them,
+// stops or crashes.
+//
+//     calx src/rig/network_live.calx [--server EXE]
+//
+// The network is Calcite's release build, build/calcite unless it's said, in a new folder,
+// build/network_live/, with three flat worlds, `lobby`, its entry, `survival` and `arena`, which sleeps
+// once it's been empty for 2 seconds, on a free port of 127.0.0.1. Each has the servers sample
+// (`plugins/samples/servers`), built with the `calx` on PATH, for `/server`. Alice joins over TCP as a
+// vanilla client does. She goes to the arena, which starts for her while she plays on, back to the lobby,
+// and to it again once it's stopped; and once more after `stop arena`, which leaves her where she is. Then,
+// typed on the network's console:
+//
+// - `restart survival`, with her on it, and `restart`, which restarts both: she stays connected and where
+//   she is, and sees no loading screen.
+// - `kick Alice` on survival, `stop survival`, and SIGKILL to survival's process: she's back on the lobby
+//   each time, and told why.
+// - She logs in again while she's on survival: her first connection is closed and told why, and she's on
+//   the lobby.
+// - `stop`: she's told the server closed, and the network ends with status 0.
+//
+// All along, each server gives her client the plugin's button for the Esc screen, and the server list has
+// the network's text and picture, and everyone on it once, whichever server they're on, the entry with
+// nobody on it itself or not.
+//
+// It prints how long the arena took to start for her, how long she took to be back on the lobby, and each
+// restart's time. Linux and macOS.
+import java.uuid.{Uuid}
+import chat.language.{Language}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.codec.{Codec}
+import protocol.common.{ClientboundDisconnect, ClientboundKeepAlive, ServerboundKeepAlive}
+import protocol.configuration.{ClientboundFinishConfiguration, ClientboundRegistryData, ClientboundSelectKnownPacks, ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION}
+import protocol.login.{ClientboundLoginFinished, ClientboundSetupCompression, ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.play.{ClientboundStartConfiguration, ClientboundSystemChat, ServerboundConfigurationAcknowledged}
+import protocol.state.{State}
+import protocol.status.{ClientboundStatusResponse, ServerboundStatusRequest}
+import plugin.bundle.{native_ext}
+import protocol.wire.{Reader}
+import server.proxy.{packet_bytes}
+import std.env.{args}
+import std.fs.{absolute, copy_dir_all, exists, make_dir_all, read, read_text, remove_dir_all, write, write_text}
+import std.net.{Conn, Event, Net}
+import std.process.{Child, Command, Stdio}
+import std.time.{Instant}
+
+const FOLDER: str = "build/network_live"
+const SAMPLE: str = "plugins/samples/servers"
+
+// The longest anything's waited for, in ms.
+const WAIT_MS: u64 = 30000
+
+const PLAN: str = #"
+    entry = "lobby"
+    ip = "127.0.0.1"
+    online-mode = false
+    motd = "The network"
+    icon = "icon.png"
+
+    [defaults]
+    max-players = 10
+    view-distance = 4
+    level-type = "flat"
+    generate-structures = false
+    heartbeat = false
+
+    [servers.lobby]
+    name = "Lobby"
+
+    [servers.survival]
+
+    [servers.arena]
+    deep-sleep = true
+    deep-sleep-after-seconds = 2
+    "#
+
+fn ms_since(t: Instant) -> u64 {
+    return unsafe { Instant.now() }.nanos_since(t) / 1000000
+}
+
+// What the network wrote.
+fn said() -> String {
+    return match read_text("{FOLDER}/out.txt") {
+        ok(some(t)) => t,
+        _ => String(),
+    }
+}
+
+// The network's program, a copy in its folder, so that its processes are told from any other's.
+fn program() -> String {
+    return "{absolute(String(FOLDER))!}/calcite"
+}
+
+// The process of the server `id`, or its supervisor's for want of one, or none where it has neither.
+fn process(id: str) -> i32? {
+    let ps = Command.new(String("ps")).args([String("-axo"), String("pid=,command=")]).output()!
+    var found: i32? = none
+    for line in String.from_utf8(ps.stdout)!.lines() {
+        if not line.contains("--member {id} ") or not line.contains(program()) { continue }
+        if found == none or line.contains("--gated") { found = i32.parse(line.trim().split(" ")[0]) }
+    }
+    return found
+}
+
+struct Live {
+    network: Child
+    net: Net
+    port: u16 = 0
+    conn: Conn? = none
+    codec: Codec
+    state: State = State.Login
+    threshold: i32 = -1
+    // What Alice was told in chat, how many times she was asked back to configuration, and why she was
+    // disconnected.
+    told: List<String> = List<String>()
+    resets: usize = 0
+    // Whether the server she's on gave her client the plugin's button for the Esc screen.
+    button: bool = false
+    why: String = String()
+    closed: bool = false
+}
+
+impl Live {
+    fn fail_with(self, why: String) -> never {
+        self.network.kill_tree()
+        panic("network_live: {why}; Alice was told {self.told}, closed {self.closed} {self.why}\n{said()}")
+    }
+
+    fn typed(self, line: str) {
+        println("> {line}")
+        self.network.write_text("{line}\n")!
+    }
+
+    fn send(mut self, packet: own List<u8>) {
+        let c = self.conn else return
+        self.net.write(c, self.codec.encode(packet)!)
+    }
+
+    fn read(mut self) {
+        let c = self.conn else return
+        _ = self.codec.read_from(self.net, c)
+        while let body = self.codec.next()! {
+            var r = Reader.new(body)
+            let id = r.varint()!
+            let state = self.state
+            if state == State.Login {
+                if id == ClientboundSetupCompression.id(state) {
+                    self.threshold = r.varint()!
+                } else if id == ClientboundLoginFinished.id(state) {
+                    self.send(packet_bytes(ServerboundLoginAcknowledged {}, state))
+                    if self.threshold >= 0 { self.codec.start_compression(self.threshold) }
+                    self.state = State.Configuration
+                }
+            } else if id == ClientboundKeepAlive.id(state) {
+                self.send(packet_bytes(ServerboundKeepAlive { challenge: r.i64()! }, state))
+            } else if id == ClientboundDisconnect.id(state) {
+                self.why = ClientboundDisconnect.read(mut r)!.reason.get_string(Language.empty())
+            } else if state == State.Configuration {
+                if id == ClientboundSelectKnownPacks.id(state) {
+                    self.send(packet_bytes(ServerboundSelectKnownPacks { packs: [] }, state))
+                } else if id == ClientboundRegistryData.id(state) {
+                    let data = ClientboundRegistryData.read(mut r)!
+                    for e in data.entries { self.button = self.button or e.id.to_string() == "servers:servers" }
+                } else if id == ClientboundFinishConfiguration.id(state) {
+                    self.send(packet_bytes(ServerboundFinishConfiguration {}, state))
+                    self.state = State.Play
+                }
+            } else if id == ClientboundSystemChat.id(state) {
+                self.told.push(ClientboundSystemChat.read(mut r)!.content.get_string(Language.empty()))
+            } else if id == ClientboundStartConfiguration.id(state) {
+                self.resets += 1
+                self.button = false
+                self.send(packet_bytes(ServerboundConfigurationAcknowledged {}, state))
+                self.state = State.Configuration
+            }
+        }
+    }
+
+    fn turn(mut self) {
+        var events = List<Event>()
+        self.net.flush()
+        self.net.poll(5, mut events)
+        for e in events {
+            match e {
+                Event.Received(_) => self.read(),
+                Event.Closed(_) => self.closed = true,
+                _ => {},
+            }
+        }
+        self.net.flush()
+    }
+
+    // Waits till the network has said `text` `times` times.
+    fn until_said(mut self, text: str, times: usize = 1) {
+        let began = unsafe { Instant.now() }
+        while said().split(text).len() <= times {
+            if ms_since(began) > WAIT_MS or self.network.try_wait() != none { self.fail_with("it never said {text}, {times} times") }
+            self.turn()
+        }
+    }
+
+    // Waits till Alice is told `want`, in play, which clears what she was told, and says how long it took.
+    fn until_told(mut self, want: String) {
+        let began = unsafe { Instant.now() }
+        loop {
+            var there = false
+            for t in self.told { there = there or t.contains(want) }
+            if there and self.state == State.Play { break }
+            if ms_since(began) > WAIT_MS or self.closed { self.fail_with("she wasn't told {want}") }
+            self.turn()
+        }
+        println("  told `{want}` after {ms_since(began)} ms")
+        self.told.clear()
+    }
+
+    fn run(mut self, command: String) {
+        self.send(packet_bytes(ServerboundChatCommand { command: command.copy() }, State.Play))
+    }
+
+    fn goes_to(mut self, id: str) {
+        let had = self.resets
+        self.run("server {id}")
+        let began = unsafe { Instant.now() }
+        while self.resets == had or self.state != State.Play {
+            if ms_since(began) > WAIT_MS or self.closed { self.fail_with("she didn't get to {id}") }
+            self.turn()
+        }
+        self.is_on(id)
+    }
+
+    // The status of the network, as the server list asks for it.
+    fn status(self) -> String {
+        let net = Net.new()!
+        let c = net.connect("127.0.0.1", self.port)!
+        var codec = Codec.new()
+        net.write(c, codec.encode(packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: self.port, intention: ClientIntent.Status }, State.Handshake))!)
+        net.write(c, codec.encode(packet_bytes(ServerboundStatusRequest {}, State.Status))!)
+        let began = unsafe { Instant.now() }
+        var events = List<Event>()
+        loop {
+            net.flush()
+            net.poll(5, mut events)
+            _ = codec.read_from(net, c)
+            if let body = codec.next()! {
+                var r = Reader.new(body)
+                _ = r.varint()!
+                return ClientboundStatusResponse.read(mut r)!.json
+            }
+            if ms_since(began) > WAIT_MS { self.fail_with(String("no status")) }
+        }
+    }
+
+    // Waits till the server list has `online` players, and all else it's to.
+    fn until_listed(mut self, online: i32) {
+        let began = unsafe { Instant.now() }
+        loop {
+            let json = self.status()
+            if not json.contains("\"description\":\"The network\"") or not json.contains("\"favicon\":\"data:image/png;base64,iVBOR") { self.fail_with("the server list has {json}") }
+            if json.contains("\"max\":30,\"online\":{online}") { break }
+            if ms_since(began) > 5000 { self.fail_with("the server list hasn't {online} players: {json}") }
+            self.turn()
+        }
+        println("  the server list has {online} of 30 after {ms_since(began)} ms")
+    }
+
+    // Logs in, and waits till she's in play.
+    fn joins(mut self) {
+        self.conn = some(self.net.connect("127.0.0.1", self.port)!)
+        self.codec = Codec.new()
+        self.state = State.Login
+        self.threshold = -1
+        let port = self.port
+        self.send(packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: port, intention: ClientIntent.Login }, State.Handshake))
+        self.send(packet_bytes(ServerboundHello { name: "Alice", profile_id: Uuid.new(0, 0) }, State.Login))
+        let began = unsafe { Instant.now() }
+        while self.state != State.Play {
+            if ms_since(began) > WAIT_MS or self.closed { self.fail_with(String("she didn't join")) }
+            self.turn()
+        }
+    }
+
+    fn is_on(mut self, id: str) {
+        self.told.clear()
+        self.run("server {id}")
+        self.until_told("You're already on {id}.")
+        if not self.button { self.fail_with("{id} gave her no button for the Esc screen") }
+    }
+
+    // The process of the server `id`: the last its supervisor said it has.
+    fn pid(self, id: str) -> i32 {
+        return process(id) ?? self.fail_with("{id} has no process")
+    }
+}
+
+// The servers sample, in the plugins of each server.
+fn install() {
+    let built = absolute("{FOLDER}/servers.{native_ext()}")!
+    let made = Command.new(String("calx")).args([String("build"), String("--plugin"), String("servers.calx"), String("-o"), built.copy()]).dir(String(SAMPLE)).output()!
+    if not made.status.success() { panic("network_live: the servers sample doesn't build: {made.error_text()}") }
+    for id in ["lobby", "survival", "arena"] {
+        let plugins = "{FOLDER}/servers/{id}/plugins"
+        make_dir_all("{plugins}/servers")!
+        copy_dir_all("{SAMPLE}/data", "{plugins}/servers/data")!
+        write("{plugins}/servers.toml", read("{SAMPLE}/servers.toml")!)!
+        write("{plugins}/servers.{native_ext()}", read(built.copy())!)!
+    }
+}
+
+pub fn main() {
+    var exe = String("build/calcite")
+    let given = args()
+    for i in 0..given.len() {
+        if given[i] == "--server" and i + 1 < given.len() { exe = given[i + 1].copy() }
+    }
+    if not exists(exe.copy()) { panic("network_live: there's no {exe}: build it, or say where it is with --server") }
+    if exists(String(FOLDER)) { remove_dir_all(String(FOLDER))! }
+    make_dir_all(String(FOLDER))!
+    write_text("{FOLDER}/network.toml", String(PLAN))!
+    write_text("{FOLDER}/eula.txt", "eula=true\n")!
+    write("{FOLDER}/icon.png", [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 64, 0, 0, 0, 64, 8, 6, 0, 0, 0, 0, 0, 0, 0])!
+    _ = Command.new(String("cp")).args([exe, program()]).status()!
+    install()
+    let network = Command.new(program()).args(["--port", "0", "nogui"]).dir(String(FOLDER)).stdin(Stdio.Pipe).stdout(Stdio.File("{FOLDER}/out.txt")).stderr(Stdio.Stdout).own_group().spawn()!
+    var live = Live { network: network, net: Net.new()!, codec: Codec.new() }
+    live.until_said("Every server is up")
+    let port = u16.parse(said().split("join on port ")[1].split(" ")[0]) ?? live.fail_with(String("no port"))
+    live.port = port
+    live.until_listed(0)
+    live.joins()
+    live.is_on("lobby")
+    live.until_listed(1)
+
+    live.until_said("Every server is up but arena, asleep till a player goes there")
+    for n in 1usize..3 {
+        if process("arena") != none { live.fail_with(String("the arena, asleep, has a process")) }
+        let had = live.resets
+        live.run(String("server arena"))
+        live.until_told(String("arena is starting"))
+        if live.resets != had { live.fail_with(String("she didn't play on while the arena started")) }
+        let asked = unsafe { Instant.now() }
+        while live.resets == had or live.state != State.Play {
+            if ms_since(asked) > WAIT_MS or live.closed { live.fail_with(String("she didn't get to the arena")) }
+            live.turn()
+        }
+        println("  on the arena after {ms_since(asked)} ms, which was asleep")
+        live.is_on("arena")
+        // It stays up while she's on it, for longer than it does with nobody.
+        let there = unsafe { Instant.now() }
+        while ms_since(there) < 3000 { live.turn() }
+        if said().split("arena has stopped").len() > n { live.fail_with(String("the arena stopped with her on it")) }
+        live.goes_to("lobby")
+        let left = unsafe { Instant.now() }
+        live.until_said("arena has stopped, as nobody was on it", n)
+        println("  the arena stopped {ms_since(left)} ms after she left")
+    }
+    live.typed("stop arena")
+    live.until_said("arena stays stopped, whoever goes there")
+    live.run(String("server arena"))
+    live.until_told(String("multiplayer.status.cannot_connect"))
+    live.is_on("lobby")
+    live.goes_to("survival")
+
+    let resets = live.resets
+    live.typed("restart survival")
+    live.until_said("survival has restarted, in ")
+    live.is_on("survival")
+    live.typed("restart")
+    live.until_said("survival has restarted, in ", 2)
+    live.until_said("lobby has restarted, in ")
+    live.is_on("survival")
+    if live.resets != resets { live.fail_with(String("a restart gave her a loading screen")) }
+    live.until_listed(1)
+    for line in said().lines() {
+        if line.contains(" has restarted, in ") { println("  {line}") }
+    }
+
+    live.typed("use survival")
+    live.typed("kick Alice")
+    live.typed("use network")
+    live.until_told(String("sent back from survival: multiplayer.disconnect.kicked"))
+    live.is_on("lobby")
+    live.goes_to("survival")
+    live.typed("stop survival")
+    live.until_told(String("sent back from survival: multiplayer.disconnect.server_shutdown"))
+    live.is_on("lobby")
+    live.until_said("survival has stopped")
+    live.typed("start survival")
+    live.until_said("survival is up", 2)
+    live.goes_to("survival")
+    println("> SIGKILL to survival")
+    _ = Command.new(String("kill")).args([String("-9"), "{live.pid("survival")}"]).status()!
+    live.until_told(String("survival stopped working"))
+    live.is_on("lobby")
+    live.until_said("survival is up", 3)
+    live.goes_to("survival")
+
+    // She logs in again on another connection, her first one read by itself.
+    var second = Live { network: live.network, net: Net.new()!, codec: Codec.new(), port: port }
+    second.joins()
+    second.is_on("lobby")
+    let again = unsafe { Instant.now() }
+    while not live.closed {
+        if ms_since(again) > WAIT_MS { live.fail_with(String("her first connection is still there")) }
+        live.turn()
+    }
+    if live.why != "multiplayer.disconnect.duplicate_login" { live.fail_with(String("her first connection wasn't told why it was closed")) }
+    println("  her first connection was closed: {live.why}")
+    second.until_listed(1)
+    second.goes_to("survival")
+    second.typed("stop")
+    live = second
+    let stopped = unsafe { Instant.now() }
+    while not live.closed {
+        if ms_since(stopped) > WAIT_MS { live.fail_with(String("she's still there")) }
+        live.turn()
+    }
+    if live.why != "multiplayer.disconnect.server_shutdown" { live.fail_with(String("she wasn't told the server closed")) }
+    let status = live.network.wait_timeout(WAIT_MS) ?? live.fail_with(String("it never ended"))
+    if status.code != some(0) { live.fail_with("it ended with {status}") }
+    println("ok")
+}
