@@ -385,6 +385,8 @@ A stack is its item's runtime ID as a little-endian `u32`, the count as a little
 
 For hoppers, droppers and crafters to reach the plugin's own block, its definition has `container: 1b` and the instance answers three calls: `container_read` with the byte 1 and the slots the side reaches, `container_may` with whether a stack may go in or out, and `container_set` takes the slot's new stack. Answer `container_fits` too, with the byte 1 and every slot a stack may go into that has room for it: that's one call for all slots in place of a `container_may` for each, and all a hopper over a full container makes.
 
+The live instances of other plugins reach the block through the `live_container` functions as well, and their calls come as a hopper's do, with 6 as the side where they ask through none. An answer can't look into the containers of a third plugin: that gives `not_found`, as does a container of the plugin's own. In `live_container_set`, `not_found` means the stack wasn't put there.
+
 ## Menus
 
 `live_menu_open(player, menu, title)` opens a menu and gives its window number. `menu` is any menu type: vanilla's, such as `generic_9x1` from `REGISTRY_MENU`, works for every client. A type of the plugin's own needs a client with the mod, and is `unsupported` for others. With an empty title the server sends nothing, for a plugin that opens the screen with a payload of its own.

@@ -1301,7 +1301,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_container
 
-Der Container an einer Blockposition, etwa eine Truhe. Bei Doppeltruhen umfasst er beide Hälften. Fehlt ein Container, lautet das Ergebnis `not_found`.
+Der Container an einer Blockposition, etwa eine Truhe. Bei Doppeltruhen umfasst er beide Hälften. Fehlt ein Container, lautet das Ergebnis `not_found`. Das gilt auch für Blöcke anderer Plugins mit `container` in der Definition: Deren Instanz antwortet wie bei einem Trichter. Liefert die Anzahl der Slots. Für Container des eigenen Plugins und, solange dieses Plugin selbst einen solchen Aufruf beantwortet, auch für die anderer Plugins ist das Ergebnis `not_found`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Ergebnis: `bytes`. Für jeden belegten Slot zuerst die Slotnummer und die Länge
 
 ## live_container_set
 
-Setzt den Inhalt eines Containerslots und benachrichtigt alle Beobachter. Schützt ein anderes Plugin den Container oder eine der beiden Hälften einer Doppeltruhe, lautet das Ergebnis `conflict`.
+Setzt den Inhalt eines Containerslots und benachrichtigt alle Beobachter. Schützt ein anderes Plugin den Container oder eine der beiden Hälften einer Doppeltruhe, lautet das Ergebnis `conflict`. Konnte das Plugin, dem der Container gehört, den Stapel nicht annehmen, lautet das Ergebnis `not_found`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

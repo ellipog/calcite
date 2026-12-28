@@ -1301,7 +1301,7 @@ Returns 0 on success.
 
 ## live_container
 
-The container of the block at a position, such as a chest, with both halves of a double one. Gives `not_found` where there's none.
+The container of the block at a position, such as a chest, with both halves of a double one, or another plugin's block whose definition has `container`, which that plugin's live instance answers for as it does a hopper. Gives the number of slots, or `not_found` where there's none, for a container of the plugin's own, and for another plugin's while this one answers such a call itself.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Result: `bytes`. For each slot with a stack its number and the stack's length as
 
 ## live_container_set
 
-Sets a slot of a container, and tells what watches it. `conflict` where another plugin guards it, or either half of a double chest.
+Sets a slot of a container, and tells what watches it. `conflict` where another plugin guards it, or either half of a double chest. `not_found` too where the plugin whose container it is failed to take the stack.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

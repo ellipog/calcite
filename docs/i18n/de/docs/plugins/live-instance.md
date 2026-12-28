@@ -385,6 +385,8 @@ Ein Stapel beginnt mit der Laufzeit-ID des Gegenstands als `u32` und der Anzahl 
 
 Damit Trichter, Spender und Werker auf deinen Block zugreifen können, muss seine Definition `container: 1b` enthalten und die Instanz drei Aufrufe verarbeiten. Antworte auf `container_read` mit dem Byte 1 und den von dieser Seite erreichbaren Slots. Gib bei `container_may` an, ob der Stapel eingelegt oder entnommen werden darf. Bei `container_set` übernimmst du den neuen Stapel des Slots. Antworte auch auf `container_fits` mit dem Byte 1 und allen Slots, in die der Stapel gelegt werden darf und in denen dafür Platz ist. So genügt ein Aufruf für alle Slots anstelle eines eigenen `container_may` pro Slot. Ein Trichter über einem vollen Behälter benötigt nur diesen einen Aufruf.
 
+Auch die Instanzen anderer Plugins erreichen den Block über die `live_container`-Funktionen. Ihre Aufrufe kommen wie die eines Trichters an, mit 6 als Seite, wenn sie über keine Seite zugreifen. Während die Instanz antwortet, kann sie nicht in die Behälter eines dritten Plugins sehen: Das ergibt `not_found`, ebenso wie ein Behälter des eigenen Plugins. Liefert `live_container_set` `not_found`, wurde der Stapel nicht eingelegt.
+
 ## Menüs {#menus}
 
 `live_menu_open(player, menu, title)` öffnet ein Menü und liefert dessen Fensternummer. Für `menu` kannst du jeden Menütyp verwenden. Vanilla-Typen wie `generic_9x1` aus `REGISTRY_MENU` funktionieren auf allen Clients. Eigene Menütypen des Plugins erfordern einen Client mit der Mod. Bei anderen Clients erhältst du `unsupported`. Bei leerem Titel sendet der Server nichts. So kann dein Plugin das Menü mit eigenen Nutzdaten öffnen.

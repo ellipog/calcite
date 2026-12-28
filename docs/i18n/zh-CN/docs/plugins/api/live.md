@@ -1301,7 +1301,7 @@ int32_t calcite_v1_live_menu_close(uint64_t ctx, uint64_t player);
 
 ## live_container
 
-某位置方块的容器，例如箱子，大箱子则包含两半。没有容器时返回 `not_found`。
+某位置方块的容器，例如箱子，大箱子则包含两半。没有容器时返回 `not_found`。也适用于其他插件的、定义中带有 `container` 的方块：由该插件的实例应答，与应答漏斗时相同。给出槽位数量。对本插件自己的容器，以及在本插件自己正应答此类调用时对其他插件的容器，给出 `not_found`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ int32_t calcite_v1_live_container_read(uint64_t ctx, uint64_t world, int32_t x, 
 
 ## live_container_set
 
-设置容器的一个槽位，并通知观察它的对象。容器或大型箱子的任一半受其他插件保护时返回 `conflict`。
+设置容器的一个槽位，并通知观察它的对象。容器或大型箱子的任一半受其他插件保护时返回 `conflict`。容器所属的插件没能接收物品堆时，也给出 `not_found`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

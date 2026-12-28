@@ -1,0 +1,201 @@
+/// Checks that a live instance reaches the containers of another plugin's, in the middle of its own
+/// call: how many slots there are, what's in them and which a side reaches, whether a stack may go in
+/// or out, and setting one, each as the other's live instance answers a hopper (CAL-2676). What that
+/// one changes is there at once, and is its own doing. A place that's guarded stays as it is, a
+/// plugin's own container and one that's asked about from within another's answer give `not_found`, and
+/// one whose plugin fails too, after which the call goes on with its memory.
+module test.plugin_live_others
+
+import std.env.{variable}
+import test.support.hostile.{stopped}
+import test.support.live_probe.{guard, joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+import world.guards.{GuardBox}
+import world.world_causes.{CAUSE_PLUGIN, cause_bit}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "AbiError, LIVE_CALL_CONTAINER_READ, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ITEM"
+
+// Each step reaches the container over the ground at x = 6 + n / 8, as n % 8 says.
+const CODE: str = #"
+struct Probe {
+    calls: i32 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "crate", nbt("\{blocks:['probe:crate']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "crate", nbt("\{template:'minecraft:stone',block_entity:'probe:crate',container:1b\}"))
+}
+
+// Slots' numbers with their stacks.
+fn held(bytes: List<u8>) -> String {
+    var out = String()
+    var at: usize = 0
+    while at < bytes.len() {
+        let size = usize(u32_le(bytes, at + 4))
+        out = "{out}{u32_le(bytes, at)}: {shown(bytes[at + 8..at + 8 + size].copy())}; "
+        at += 8 + size
+    }
+    return out
+}
+
+fn numbers(bytes: List<u8>) -> List<u32> {
+    var out = List<u32>()
+    var at: usize = 0
+    while at < bytes.len() {
+        out.push(u32_le(bytes, at))
+        at += 4
+    }
+    return out
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, _input: List<u8>) -> bool ! AbiError {
+        self.calls += 1
+        if what == LIVE_CALL_CONTAINER_READ { say(ctx, "the crate is read") }
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, _player: Player) ! AbiError {
+        self.calls += 1
+        let (x, y, z) = (6 + n / 8, -60i32, 6i32)
+        let dirt = stack(u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "dirt")).raw), 5, "")
+        if n % 8 == 0 {
+            say(ctx, "{try ctx.live_container(world, x, y, z)} slots: {held(try ctx.live_container_read(world, x, y, z))}")
+        } else if n % 8 == 1 {
+            say(ctx, "down {numbers(try ctx.live_container_side(world, x, y, z, 0))}, up {numbers(try ctx.live_container_side(world, x, y, z, 1))}")
+        } else if n % 8 == 2 {
+            say(ctx, "put 0 {try ctx.live_container_may(world, x, y, z, 0, dirt, 1, false)}, put 2 {try ctx.live_container_may(world, x, y, z, 2, dirt, 6, false)}, take 2 {try ctx.live_container_may(world, x, y, z, 2, dirt, 0, true)}")
+        } else if n % 8 == 3 {
+            try ctx.live_container_set(world, x, y, z, 1, dirt)
+            say(ctx, "then {held(try ctx.live_container_read(world, x, y, z))}{text(try ctx.live_block_entity_read(world, x, y, z))}")
+        } else if n % 8 == 4 {
+            try ctx.live_container_set(world, x, y, z, 9, dirt)
+        } else if n % 8 == 5 {
+            match ctx.live_container_read(world, x, y, z) {
+                ok(bytes) => say(ctx, "holds {held(bytes)}"),
+                err(e) => say(ctx, e.name()),
+            }
+            say(ctx, "goes on {self.calls > 1}, {(try ctx.live_block_get(world, x, y, z)) > 0}")
+        } else if n % 8 == 6 {
+            say(ctx, "world {world.raw}")
+        }
+    }
+}
+"#
+
+const TWIN_IMPORTS: str = "AbiError, LIVE_CALL_CONTAINER_MAY, LIVE_CALL_CONTAINER_READ, LIVE_CALL_CONTAINER_SET, PROVIDER_FEATURE, PROVIDER_MODE_REPLACE, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE"
+
+// The other plugin, with 3 slots in its memory for all its vaults. The top reaches the first two, the
+// bottom the last. The one at x = 9 looks into the containers beside it as it's read, and the one at
+// x = 11 breaks,
+// as the one at x = 12 does once it's set.
+const TWIN: str = #"
+struct Probe {
+    slots: List<List<u8>> = [[], [], [1, 0, 0, 0, 7, 0, 0, 0]]
+    sets: i32 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "vault", nbt("\{blocks:['twin:vault']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "vault", nbt("\{template:'minecraft:stone',block_entity:'twin:vault',container:1b\}"))
+    // It has workers for new chunks then, which share what counts its faults.
+    _ = try ctx.provider_claim(PROVIDER_FEATURE, "twin:pile", PROVIDER_MODE_REPLACE, 0)
+}
+
+fn looks(ctx: LiveCtx, world: World, x: i32) -> String {
+    return match ctx.live_container(world, x, -60, 6) {
+        ok(n) => "{n} slots",
+        err(e) => String(e.name()),
+    }
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what != LIVE_CALL_CONTAINER_READ and what != LIVE_CALL_CONTAINER_MAY and what != LIVE_CALL_CONTAINER_SET { return false }
+        let world = World { raw: u64(u32_le(input, 0)) | (u64(u32_le(input, 4)) << 32) }
+        let (x, y, z) = (i32.wrap(u32_le(input, 8)), i32.wrap(u32_le(input, 12)), i32.wrap(u32_le(input, 16)))
+        let side = u32_le(input, 24)
+        if what == LIVE_CALL_CONTAINER_READ {
+            if x == 11 { panic("broke") }
+            if x == 9 { say(ctx, "sees a crate: {looks(ctx, world, 8)}, a barrel: {looks(ctx, world, 7)}") }
+            let reached: List<u32> = if side == 0 { [2] } else if side == 1 { [0, 1] } else { [0, 1, 2] }
+            var out = List<u8>()
+            out.push(1)
+            for slot in reached {
+                put_u32_le(mut out, slot)
+                put_u32_le(mut out, u32.wrap(self.slots[usize(slot)].len()))
+                out.extend(self.slots[usize(slot)])
+            }
+            _ = abi.invocation_output(ctx.token, out)
+        } else if what == LIVE_CALL_CONTAINER_MAY {
+            let slot = u32_le(input, 28)
+            let take = u32_le(input, 32) == 1
+            say(ctx, "may {if take { "take" } else { "put" }} {slot} side {side} {shown(input[36..].copy())}")
+            return take == (slot == 2)
+        } else {
+            if x == 12 { panic("broke as it was set") }
+            self.slots[usize(u32_le(input, 28))] = input[32..].copy()
+            self.sets += 1
+            try ctx.live_block_entity_write(world, x, y, z, nbt("\{sets:{self.sets}\}"), nbt("\{shows:1b\}"), true)
+            say(ctx, "set {u32_le(input, 28)} side {side}")
+        }
+        return false
+    }
+
+    fn step(mut self, _ctx: LiveCtx, _n: i32, _world: World, _player: Player) ! AbiError {
+        self.sets += 0
+    }
+}
+"#
+
+pub fn main() {
+    if variable("CALCITE_LIVE_OTHERS") == none {
+        let caps = "\"live\", \"registries\", \"modded_clients\""
+        let built = live_fixture("others", ID, probe(IMPORTS, CODE), caps, [("twin", probe(TWIN_IMPORTS, TWIN), "\"live\", \"registries\", \"modded_clients\", \"providers\"")], native: true) else return
+        run_child("plugin_live_others", "CALCITE_LIVE_OTHERS", built)
+        println("ok")
+        return
+    }
+    var rig = probe_server(variable("CALCITE_LIVE_OTHERS")!, ID, worldgen: true, beside: ["twin"])
+    var got = List<String>()
+    let alex = joined(mut rig, "Alex")
+    for c in ["setblock 6 -60 6 twin:vault", "setblock 7 -60 6 barrel", "setblock 8 -60 6 probe:crate", "setblock 9 -60 6 twin:vault", "setblock 10 -60 6 stone", "setblock 11 -60 6 twin:vault", "setblock 12 -60 6 twin:vault"] { rig.console(String(c)) }
+    rig.tick_n(1)
+    _ = lines(mut rig)
+    for n in [0, 1, 2, 3, 4, 0] { got.push("vault {n} {step(mut rig, alex, n)}") }
+    for n in [11, 8] { got.push("barrel {n % 8} {step(mut rig, alex, n)}") }
+    for n in [16, 21] { got.push("own {n % 8} {step(mut rig, alex, n)}") }
+    got.push("looks {step(mut rig, alex, 29)}")
+    got.push("stone {step(mut rig, alex, 37)}")
+    got.push("breaks {step(mut rig, alex, 45)}")
+    rig.tick_n(2)
+    _ = lines(mut rig)
+    got.push("again {step(mut rig, alex, 0)}")
+    let world = u64.parse(step(mut rig, alex, 6)[0].split(" ")[1])!
+    got.push("not set {step(mut rig, alex, 51)}")
+    rig.tick_n(2)
+    _ = lines(mut rig)
+    guard(mut rig, world, "wards", GuardBox { min_x: 6, min_y: -64, min_z: 6, max_x: 6, max_y: 100, max_z: 6, deny: cause_bit(CAUSE_PLUGIN) })
+    got.push("guarded {step(mut rig, alex, 3)} {step(mut rig, alex, 0)}")
+    stopped(mut rig)
+    went(got, [
+        "vault 0 [3 slots: 2: 1 x7; ]",
+        "vault 1 [down [2], up [0, 1]]",
+        "vault 2 [may put 0 side 1 67 x5, may put 2 side 6 67 x5, may take 2 side 0 67 x5, put 0 true, put 2 false, take 2 true]",
+        "vault 3 [set 1 side 6, then 1: 67 x5; 2: 1 x7; \{\"calcite:client\":\{shows:1b\},id:\"twin:vault\",sets:1,x:6,y:-60,z:6\}]",
+        "vault 4 [step 4: bad_argument]",
+        "vault 0 [3 slots: 1: 67 x5; 2: 1 x7; ]",
+        "barrel 3 [then 1: 67 x5; \{Items:[\{Slot:1b,count:5,id:\"minecraft:dirt\"\}],components:\{\},id:\"minecraft:barrel\",x:7,y:-60,z:6\}]",
+        "barrel 0 [27 slots: 1: 67 x5; ]",
+        "own 0 [step 16: not_found]",
+        "own 5 [not_found, goes on true, true]",
+        "looks [sees a crate: not_found, a barrel: 27 slots, holds 1: 67 x5; 2: 1 x7; , goes on true, true]",
+        "stone [not_found, goes on true, true]",
+        "breaks [fault in live: broke, not_found, goes on true, true]",
+        "again [3 slots: 2: 1 x7; ]",
+        "not set [fault in live: broke as it was set, step 51: not_found]",
+        "guarded [step 3: conflict] [3 slots: 2: 1 x7; ]",
+    ])
+}

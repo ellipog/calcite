@@ -1301,7 +1301,7 @@ Returnerer 0 når kallet lykkes.
 
 ## live_container
 
-Beholderen til blokken på en posisjon, for eksempel en kiste, med begge halvdelene av en dobbel. Gir `not_found` når det ikke er noen der.
+Beholderen til blokken på en posisjon, for eksempel en kiste, med begge halvdelene av en dobbel. Gir `not_found` når det ikke er noen der. Gjelder også en blokk fra en annen plugin som har `container` i definisjonen: instansen til den pluginen svarer, slik den svarer en hopper. Gir antall plasser. Gir `not_found` for en av pluginens egne beholdere, og for en annen plugins mens denne selv svarer på et slikt kall.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Resultat: `bytes`. For hver plass med en stabel: nummeret og lengden på stabele
 
 ## live_container_set
 
-Setter en plass i en beholder, og varsler det som følger med på den. `conflict` når en annen plugin verner den, eller en av halvdelene til en dobbel kiste.
+Setter en plass i en beholder, og varsler det som følger med på den. `conflict` når en annen plugin verner den, eller en av halvdelene til en dobbel kiste. Gir også `not_found` når pluginen som eier beholderen, ikke klarte å ta imot stabelen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

@@ -385,6 +385,8 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 
 要让漏斗、投掷器和合成器访问插件自己的方块，其定义要有 `container: 1b`，并且实例要应答三个调用：`container_read` 用字节 1 和该侧面能访问的槽位应答，`container_may` 说明物品堆能否放入或取出，`container_set` 接收该槽位的新物品堆。也请应答 `container_fits`，用字节 1 和所有能放入该物品堆且有空间的槽位：这样所有槽位只需一次调用，而不是每个槽位一次 `container_may`，满容器上方的漏斗也只会发出这一次调用。
 
+其他插件的实例也能通过 `live_container` 系列函数访问该方块，它们的调用与漏斗的调用相同，不经过任何侧面时侧面为 6。应答这些调用时不能再查看第三个插件的容器：那样会得到 `not_found`，查看插件自己的容器也一样。`live_container_set` 返回 `not_found` 时，表示物品堆没有放进去。
+
 ## 菜单 {#menus}
 
 `live_menu_open(player, menu, title)` 打开菜单并返回其窗口编号。`menu` 可以是任何菜单类型：原版的类型，例如 `REGISTRY_MENU` 中的 `generic_9x1`，对所有客户端都有效。插件自己的类型需要装有该模组的客户端，对其他客户端返回 `unsupported`。标题为空时服务器什么也不发送，供用自己的负载打开界面的插件使用。

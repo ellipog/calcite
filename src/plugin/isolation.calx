@@ -440,54 +440,76 @@ struct StageState {
     heap_peak: usize = 0
 }
 
+// A mailbox for the one state: a queue of the language's own is out of reach in the middle of a
+// plugin's call, where another plugin may be asked something and have a fault, as a report's is.
+@handle
+struct StageCell {
+    inbox: u64
+}
+
+impl StageCell {
+    fn take(self) -> Box<StageState> {
+        let cell: [u64; 1] = [unsafe { calcite_report_inbox_take(self.inbox) }]
+        return unsafe { cell.as_ptr().cast<*StageState>().read().to_box() }
+    }
+
+    fn put(self, state: own Box<StageState>) {
+        unsafe { _ = calcite_report_inbox_send(self.inbox, u64(state.into_ptr().addr())) }
+    }
+
+    fn drop(mut self) {
+        _ = self.take()
+        // Both of its ends, as only a report's writer has one of its own.
+        unsafe {
+            calcite_report_inbox_release(self.inbox)
+            calcite_report_inbox_release(self.inbox)
+        }
+    }
+}
+
 /// Exactly one token, held only for accounting, never while calling a plugin.
 /// Sample the common clock under the token, before writing a report. The
 /// window is bounded by the limit; only the owner acts on a latched trip.
 pub struct StageAccount {
-    state: Shared<Receiver<StageState>>
+    state: Shared<StageCell>
     epoch: Instant
 }
 
 impl StageAccount {
-    fn take(self) -> StageState {
-        var rx = self.state.value.share()
-        let hold = rx.sender()
-        let state = rx.wait()!
-        _ = hold
-        return state
+    fn take(self) -> Box<StageState> {
+        return self.state.value.take()
     }
 
-    fn put(self, state: own StageState) {
-        var back = self.state.value.sender()
-        back.send(state)
+    fn put(self, state: own Box<StageState>) {
+        self.state.value.put(state)
     }
 
     pub fn disabled(self) -> bool {
         let state = self.take()
-        let disabled = state.disabled
+        let disabled = state.value.disabled
         self.put(state)
         return disabled
     }
 
     pub fn close(self) {
         var state = self.take()
-        state.disabled = true
+        state.value.disabled = true
         self.put(state)
     }
 
     /// Whether the plugin is disabled, and whether it had a fault within its fault window.
     pub fn standing(self) -> (bool, bool) {
         var state = self.take()
-        state.window.expire(state.fault_time_ns ?? unsafe { Instant.now() }.nanos_since(self.epoch))
-        let standing = (state.disabled, not state.window.times.is_empty())
+        state.value.window.expire(state.value.fault_time_ns ?? unsafe { Instant.now() }.nanos_since(self.epoch))
+        let standing = (state.value.disabled, not state.value.window.times.is_empty())
         self.put(state)
         return standing
     }
 
     pub fn next_invocation(self) -> u64 {
         var state = self.take()
-        state.invocation += 1
-        let id = state.invocation
+        state.value.invocation += 1
+        let id = state.value.invocation
         self.put(state)
         return id
     }
@@ -495,23 +517,23 @@ impl StageAccount {
     /// Control only the shared fault window in tests, never a call's budget.
     pub fn set_fault_time_for_test(self, ns: u64) {
         var state = self.take()
-        state.fault_time_ns = some(ns)
+        state.value.fault_time_ns = some(ns)
         self.put(state)
     }
 
     fn fault(self, worker: bool) -> (usize, bool, bool) {
         var state = self.take()
-        let already = state.tripped
-        if not state.tripped {
-            let now = state.fault_time_ns ?? unsafe { Instant.now() }.nanos_since(self.epoch)
-            let count = state.window.record(now)
-            state.tripped = state.window.trips(count)
+        let already = state.value.tripped
+        if not state.value.tripped {
+            let now = state.value.fault_time_ns ?? unsafe { Instant.now() }.nanos_since(self.epoch)
+            let count = state.value.window.record(now)
+            state.value.tripped = state.value.window.trips(count)
         }
-        let count = state.window.times.len()
+        let count = state.value.window.times.len()
         // Attribute the decision here, before report IO or coordinate sorting.
         // Only the owner may revoke the provider, after all open batches.
-        let trip = not already and state.tripped
-        let defer_notice = trip and not worker and state.batches != 0
+        let trip = not already and state.value.tripped
+        let defer_notice = trip and not worker and state.value.batches != 0
         self.put(state)
         return (count, trip, defer_notice)
     }
@@ -520,15 +542,15 @@ impl StageAccount {
     // (`Guard.unsettled`): the first few in the window do.
     fn reports_unsettled(self) -> bool {
         var state = self.take()
-        let now = state.fault_time_ns ?? unsafe { Instant.now() }.nanos_since(self.epoch)
-        let count = state.unsettled.record(now)
+        let now = state.value.fault_time_ns ?? unsafe { Instant.now() }.nanos_since(self.epoch)
+        let count = state.value.unsettled.record(now)
         self.put(state)
         return count <= FAULTS_LOGGED
     }
 
     fn latch_trip(self) {
         var state = self.take()
-        state.tripped = true
+        state.value.tripped = true
         self.put(state)
     }
 
@@ -544,9 +566,9 @@ impl StageAccount {
     pub fn batch(self, opening: bool) {
         var state = self.take()
         if opening {
-            state.batches += 1
+            state.value.batches += 1
         } else {
-            state.batches -= 1
+            state.value.batches -= 1
         }
         self.put(state)
     }
@@ -556,11 +578,11 @@ impl StageAccount {
     pub fn queue(self, world: u64, joining: bool) {
         var state = self.take()
         if joining {
-            state.waiting.push(world)
+            state.value.waiting.push(world)
         } else {
-            for i in 0..state.waiting.len() {
-                if state.waiting[i] == world {
-                    _ = state.waiting.remove(i)
+            for i in 0..state.value.waiting.len() {
+                if state.value.waiting[i] == world {
+                    _ = state.value.waiting.remove(i)
                     break
                 }
             }
@@ -570,22 +592,22 @@ impl StageAccount {
 
     pub fn draining(self, world: u64) -> bool {
         let state = self.take()
-        let behind = not state.waiting.is_empty() and state.waiting[0] != world
-        let draining = (behind or state.batches != 0 or state.totals.faults != 0 or state.tripped) and not state.disabled
+        let behind = not state.value.waiting.is_empty() and state.value.waiting[0] != world
+        let draining = (behind or state.value.batches != 0 or state.value.totals.faults != 0 or state.value.tripped) and not state.value.disabled
         self.put(state)
         return draining
     }
 
     pub fn heap_unavailable(self) {
         var state = self.take()
-        state.totals.heap_unavailable = true
+        state.value.totals.heap_unavailable = true
         self.put(state)
     }
 
     /// The most a native stage's scratch heap has held at once, of the stages published.
     pub fn heap_peak(self) -> usize {
         let state = self.take()
-        let peak = state.heap_peak
+        let peak = state.value.heap_peak
         self.put(state)
         return peak
     }
@@ -593,34 +615,34 @@ impl StageAccount {
     /// Counts a stage call, with `heap`, the most its scratch heap held, 0 for a WASM stage's.
     pub fn publish(self, out: Outcome, report: own StageReport, heap: usize = 0) {
         var state = self.take()
-        state.heap_peak = state.heap_peak.max(heap)
-        state.totals.calls += 1
-        state.totals.micros += out.micros
-        state.totals.nanos += out.nanos
+        state.value.heap_peak = state.value.heap_peak.max(heap)
+        state.value.totals.calls += 1
+        state.value.totals.micros += out.micros
+        state.value.totals.nanos += out.nanos
         if let f = report.fault {
-            state.totals.faults += 1
-            if f.kind == FaultKind.OutOfFuel or f.kind == FaultKind.OverBudget { state.totals.hits += 1 }
+            state.value.totals.faults += 1
+            if f.kind == FaultKind.OutOfFuel or f.kind == FaultKind.OverBudget { state.value.totals.hits += 1 }
         }
         // Bound retained output between owner polls even during a long spawn search.
         if not report.logs.is_empty() or report.fault != none {
-            var at = state.totals.reports.len()
+            var at = state.value.totals.reports.len()
             while at > 0 {
-                if state.totals.reports[at - 1].precedes(report) { break }
+                if state.value.totals.reports[at - 1].precedes(report) { break }
                 at -= 1
             }
-            state.totals.reports.insert(at, report)
-            if state.totals.reports.len() > MAX_STAGE_REPORTS {
-                var last = state.totals.reports.len() - 1
+            state.value.totals.reports.insert(at, report)
+            if state.value.totals.reports.len() > MAX_STAGE_REPORTS {
+                var last = state.value.totals.reports.len() - 1
                 // Drop logs before faults, highest coordinate first. The one
                 // threshold crossing always keeps its original position.
                 var i = last
-                while i > 0 and state.totals.reports[i].fault != none { i -= 1 }
-                if state.totals.reports[i].fault == none {
+                while i > 0 and state.value.totals.reports[i].fault != none { i -= 1 }
+                if state.value.totals.reports[i].fault == none {
                     last = i
-                } else if state.totals.reports[last].fault!.disabled {
+                } else if state.value.totals.reports[last].fault!.disabled {
                     last -= 1
                 }
-                _ = state.totals.reports.remove(last)
+                _ = state.value.totals.reports.remove(last)
             }
         }
         self.put(state)
@@ -1519,8 +1541,8 @@ impl Guard {
 
     pub fn share_stages(mut self) -> StageAccount {
         if let stages = self.stages { return stages.copy() }
-        let account = StageAccount { state: Shared(Receiver<StageState>()), epoch: self.epoch }
-        account.put(StageState { window: self.window.copy(), unsettled: FaultWindow { limit: self.window.limit, window_ns: self.window.window_ns } })
+        let account = StageAccount { state: Shared(StageCell { inbox: unsafe { calcite_report_inbox_new() } }), epoch: self.epoch }
+        account.put(Box(StageState { window: self.window.copy(), unsettled: FaultWindow { limit: self.window.limit, window_ns: self.window.window_ns } }))
         self.stages = some(account.copy())
         return account
     }
@@ -1529,14 +1551,14 @@ impl Guard {
         let account = self.stages.copy() else return none
         var state = account.take()
         // Neither a tick nor a notice poll defines a batch boundary.
-        if state.batches != 0 and not final_drain and not state.disabled {
+        if state.value.batches != 0 and not final_drain and not state.value.disabled {
             account.put(state)
             return none
         }
-        let totals = state.totals
-        state.totals = StageTotals {}
-        let disable = state.tripped and not state.disabled
-        if disable { state.disabled = true }
+        let totals = state.value.totals.copy()
+        state.value.totals = StageTotals {}
+        let disable = state.value.tripped and not state.value.disabled
+        if disable { state.value.disabled = true }
         account.put(state)
         self.calls += totals.calls
         self.faults += totals.faults

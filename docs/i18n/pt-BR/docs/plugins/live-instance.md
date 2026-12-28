@@ -385,6 +385,8 @@ Uma pilha é o ID de execução do item como `u32` little-endian, a quantidade c
 
 Para que funis, liberadores e fabricadores acessem um bloco do próprio plugin, a definição dele tem `container: 1b` e a instância responde a três chamadas: `container_read` com o byte 1 e os slots que o lado alcança, `container_may` com se uma pilha pode entrar ou sair, e `container_set` recebe a nova pilha do slot. Responda também a `container_fits`, com o byte 1 e cada slot em que uma pilha pode entrar e que tem espaço para ela: é uma chamada para todos os slots no lugar de um `container_may` para cada um, e a única que um funil sobre um contêiner cheio faz.
 
+As instâncias de outros plugins também acessam o bloco com as funções `live_container`. As chamadas delas chegam como as de um funil, com 6 como lado quando não perguntam por nenhum. Enquanto responde, a instância não pode olhar os contêineres de um terceiro plugin: isso dá `not_found`, assim como um contêiner do próprio plugin. Se `live_container_set` der `not_found`, a pilha não foi colocada.
+
 ## Menus {#menus}
 
 `live_menu_open(player, menu, title)` abre um menu e dá o número da janela. `menu` é qualquer tipo de menu: os do vanilla, como `generic_9x1` de `REGISTRY_MENU`, funcionam para todo cliente. Um tipo do próprio plugin precisa de um cliente com o mod, e é `unsupported` para os outros. Com um título vazio o servidor não envia nada, para um plugin que abre a tela com um payload próprio.

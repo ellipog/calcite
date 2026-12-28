@@ -385,6 +385,8 @@ Una pila es el ID de ejecución de su objeto como `u32` little-endian, la cantid
 
 Para que las tolvas, los soltadores y los fabricadores accedan a un bloque del propio plugin, su definición tiene `container: 1b` y la instancia responde a tres llamadas: `container_read` con el byte 1 y las ranuras a las que llega el lado, `container_may` con si una pila puede entrar o salir, y `container_set` recibe la nueva pila de la ranura. Responde también a `container_fits`, con el byte 1 y todas las ranuras en las que puede entrar una pila y que tienen sitio para ella: es una sola llamada para todas las ranuras en vez de un `container_may` por cada una, y la única que hace una tolva sobre un contenedor lleno.
 
+Las instancias de otros plugins también acceden al bloque con las funciones `live_container`. Sus llamadas llegan como las de una tolva, con 6 como lado cuando no preguntan por ninguno. Mientras responde, la instancia no puede mirar en los contenedores de un tercer plugin: eso da `not_found`, igual que un contenedor del propio plugin. Si `live_container_set` da `not_found`, la pila no se ha guardado.
+
 ## Menús {#menus}
 
 `live_menu_open(player, menu, title)` abre un menú y da su número de ventana. `menu` es cualquier tipo de menú: los de vanilla, como `generic_9x1` de `REGISTRY_MENU`, funcionan en todos los clientes. Un tipo del propio plugin necesita un cliente con el mod, y da `unsupported` para los demás. Con un título vacío el servidor no envía nada, para un plugin que abre la pantalla con una carga útil propia.

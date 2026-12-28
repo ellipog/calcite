@@ -385,6 +385,8 @@ Zapis stosu zaczyna się od identyfikatora przedmiotu nadanego w czasie działan
 
 Aby leje, podajniki i wytwarzacze mogły korzystać z bloku wtyczki, dodaj `container: 1b` do jego definicji i obsłuż w instancji trzy wywołania. W odpowiedzi na `container_read` zwróć bajt o wartości 1 i sloty dostępne z danej strony. W odpowiedzi na `container_may` podaj, czy można włożyć lub wyjąć stos. Wywołanie `container_set` przekazuje nowy stos dla danego slotu. Obsłuż też `container_fits`, zwracając bajt o wartości 1 i wszystkie sloty, do których wolno włożyć dany stos i w których jest na niego miejsce. Jedno takie wywołanie dla wszystkich slotów zastępuje osobne wywołania `container_may` dla każdego z nich. To jedyne wywołanie, jakie wykonuje lej nad pełnym pojemnikiem.
 
+Instancje innych wtyczek też mają dostęp do bloku przez funkcje `live_container`. Ich wywołania wyglądają jak wywołania leja, a gdy nie pytają przez żadną stronę, strona ma wartość 6. Podczas odpowiadania instancja nie może zaglądać do pojemników trzeciej wtyczki: wynikiem jest wtedy `not_found`, tak samo jak przy pojemniku należącym do samej wtyczki. Jeśli `live_container_set` zwróci `not_found`, stos nie został włożony.
+
 ## Menu {#menus}
 
 Funkcja `live_menu_open(player, menu, title)` otwiera menu i zwraca numer jego okna. W parametrze `menu` możesz podać dowolny typ menu. Typy z podstawowej wersji gry, na przykład `generic_9x1` z rejestru `REGISTRY_MENU`, działają u każdego klienta. Własny typ wtyczki wymaga klienta z modem. Dla pozostałych klientów funkcja zwraca `unsupported`. Jeśli podasz pusty tytuł, serwer nic nie wyśle. Pozwala to wtyczce otworzyć ekran za pomocą własnego komunikatu.

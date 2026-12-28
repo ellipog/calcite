@@ -385,6 +385,8 @@ En stack är dess föremåls körnings-id som en little-endian `u32`, antalet so
 
 För att trattar, utmatare och tillverkare ska nå pluginens eget block har dess definition `container: 1b` och instansen svarar på tre anrop: `container_read` med byten 1 och platserna som sidan når, `container_may` med om en stack får gå in eller ut, och `container_set` tar emot platsens nya stack. Svara också på `container_fits`, med byten 1 och varje plats som en stack får gå in i och som har rum för den: det är ett anrop för alla platser i stället för ett `container_may` för var och en, och det enda som en tratt över en full behållare gör.
 
+Andra plugins instanser når också blocket med `live_container`-funktionerna. Deras anrop kommer som en tratts, med 6 som sida när de inte frågar genom någon. Medan instansen svarar kan den inte titta i en tredje plugins behållare: det ger `not_found`, och det gör även pluginens egna behållare. Ger `live_container_set` `not_found` lades stacken inte in.
+
 ## Menyer {#menus}
 
 `live_menu_open(player, menu, title)` öppnar en meny och ger dess fönsternummer. `menu` är vilken menytyp som helst: vanillas, som `generic_9x1` från `REGISTRY_MENU`, fungerar för varje klient. En egen typ från pluginen kräver en klient med modden, och är `unsupported` för andra. Med en tom titel skickar servern ingenting, för en plugin som öppnar skärmen med en egen payload.

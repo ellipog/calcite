@@ -4357,6 +4357,10 @@ pub struct PluginHost {
     living_lent: bool = false
     // While they do: what's that call's alone, the client it's charged to and the fuel it had left.
     aside: List<(CallAside, u64, i64)> = []
+    // The three above of the call `step_out` stepped out of, which another live call may run in the
+    // middle of, and the plugins it's in the middle of meanwhile.
+    living_aside: (usize?, u64, bool) = (none, 0, false)
+    living_around: List<usize> = []
     /// What panicked as plugins were asked in the middle of a live call, which goes on as if they
     /// hadn't been, for the server to report (CAL-2676).
     pub asked_panics: List<Panic> = []
@@ -6836,10 +6840,18 @@ impl PluginHost {
         let holds = self.plugins[i].guard.budgets.holds and budget != Budget.Load and budget != Budget.Worldgen and budget != Budget.Live
         let since = if holds { some(self.held_stamp()) } else { none }
         self.calling = true
+        // One made while `step_out` is out of another: that one goes on with its own once this ends.
+        let apart = scope == SCOPE_LIVE and self.stepped_out()
+        if apart {
+            self.living_around = self.living_all()
+            self.living_frame = 0
+            self.living_lent = false
+        }
         if scope == SCOPE_LIVE { self.living = some(i) }
         var out = self.invoke_call(i, handler, if slot == SLOT_BY_KIND { slot_of(kind, subject) } else { slot }, scope, budget, kind, subject, input)
         self.calling = false
         if scope == SCOPE_LIVE { self.living = none }
+        if apart { self.living_back() }
         self.bindings.terrain_requests_open = false
         self.bindings.terrain_held = none
         self.bindings.menu_owner = none
@@ -7152,7 +7164,8 @@ impl PluginHost {
     // service or handler of a plugin event it called, one in another (CAL-2676).
     fn living_all(self) -> List<usize> {
         let i = self.living else return []
-        var all: List<usize> = [i]
+        var all = self.living_around.copy()
+        all.push(i)
         if self.living_frame == 0 { return all }
         let cell: [u64; 1] = [self.living_frame]
         let frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
@@ -7188,6 +7201,7 @@ impl PluginHost {
         self.swap_living(i)
         let fuel = unsafe { cx_fuel_left() }
         self.aside.push((self.bindings.put_aside(), self.client, fuel))
+        self.living_aside = (self.living, self.living_frame, self.living_lent)
         if fuel >= 0 { unsafe { cx_fuel_set(-1) } }
         self.client = 0
         self.calling = false
@@ -7199,6 +7213,15 @@ impl PluginHost {
         return not self.aside.is_empty()
     }
 
+    // The live call `step_out` stepped out of is the one under way again.
+    fn living_back(mut self) {
+        let (living, frame_at, was_lent) = self.living_aside
+        self.living = living
+        self.living_frame = frame_at
+        self.living_lent = was_lent
+        self.living_around = []
+    }
+
     /// Goes on with the call `step_out` stepped out of, which had none of the time of those made since
     /// taken off its fuel.
     pub fn step_back(mut self) {
@@ -7206,6 +7229,8 @@ impl PluginHost {
         self.calling = true
         self.client = client
         self.bindings.take_back(held)
+        // Also where one made meanwhile panicked in the server before it ended.
+        self.living_back()
         let i = self.living ?? panic("no live call to go on with")
         self.swap_living(i)
         if fuel >= 0 { unsafe { cx_fuel_set(fuel) } }

@@ -385,6 +385,8 @@ En stabel er itemets runtime-ID som en `u32` i little-endian, antallet som en `i
 
 For at hoppere, droppere og craftere skal nå pluginens egen blokk, har definisjonen `container: 1b`, og instansen svarer på tre kall: `container_read` med byten 1 og plassene siden når, `container_may` med om en stabel kan inn eller ut, og `container_set` tar imot den nye stabelen for plassen. Svar også på `container_fits`, med byten 1 og alle plassene en stabel kan legges i og som har rom for den: det er ett kall for alle plassene i stedet for en `container_may` for hver, og det eneste kallet en hopper over en full beholder gjør.
 
+Instansene til andre plugins når også blokken med `live_container`-funksjonene. Kallene deres kommer som en hoppers, med 6 som side når de ikke spør gjennom noen. Mens instansen svarer, kan den ikke se i beholderne til en tredje plugin: det gir `not_found`, og det gjør også en av pluginens egne beholdere. Gir `live_container_set` `not_found`, ble stabelen ikke lagt inn.
+
 ## Menyer {#menus}
 
 `live_menu_open(player, menu, title)` åpner en meny og gir vindusnummeret. `menu` er en hvilken som helst menytype: de i vanilla, som `generic_9x1` fra `REGISTRY_MENU`, virker for alle klienter. En egen type fra pluginen krever en klient med moden, og er `unsupported` for andre. Med en tom tittel sender serveren ingenting, for en plugin som åpner skjermen med en egen payload.
