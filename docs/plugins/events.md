@@ -407,6 +407,14 @@ Use `"player_break_check"` to protect a block before removal, including a break 
 
 An observer only needs `events`. A handler that can veto a break also needs `protect_mining`. If that handler fails, the server denies the break. If the plugin is disabled after repeated faults, mining stays blocked until you fix or remove the plugin and restart.
 
+Since API 1.47, a plugin that doesn't protect anything can let mining go on without its handler once it's disabled, with `required: false`:
+
+```calx
+@on("player_break_check", required: false)
+```
+
+While the plugin runs, a call that fails still denies its break. The default is `true`, and a plugin that protects blocks should keep it. If a plugin has two handlers at the same priority, both need `required: false`. On a server older than API 1.47, mining still stops without the handler. Without the SDK's attributes, call `event_set_required` during load.
+
 Use the player's UUID and a local rule in the check. You can read plugin data or configuration, but you cannot call `permission_check`, inventory functions or other services here.
 
 To request another block, declare `events` and `mine_as_player` in an API 1.2 manifest. Subscribe to `"player_mined"` in the region and `"player_break_result"` globally.
