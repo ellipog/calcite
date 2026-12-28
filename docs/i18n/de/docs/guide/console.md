@@ -16,6 +16,8 @@ Mit `console-style` in `calcite.properties` wählst du die Ansicht.
 
 In `logs/latest.log` stehen die Zeilen immer im Vanilla-Format.
 
+`Done (...)! For help` erscheint, sobald Spieler beitreten können. Mit Plugins ist das erst der Fall, wenn sie sich eingerichtet haben. Die angegebene Zeit zählt ab `Preparing level` und schließt die Plugins ein.
+
 In der Calcite-Ansicht erscheint eine Übersicht, sobald der Server bereit ist. Sie ersetzt die Vanilla-Zeilen von `Starting minecraft server version` bis `Done`. Danach beginnt jede Zeile mit der Uhrzeit und einem Symbol. `→` steht für einen Spieler, der dem Server beitritt, `←` für einen Spieler, der ihn verlässt oder abgewiesen wird, `▲` für eine Warnung und `×` für einen Fehler. Darauf folgt die Meldung. Zeilen ohne neue Informationen für dich als Serverbetreiber, etwa `Loading properties`, blendet Calcite aus. Mit `NO_COLOR` schaltest du die Farben aus. Das Layout bleibt erhalten.
 
 ## Das Dashboard {#the-dashboard}

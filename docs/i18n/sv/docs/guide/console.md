@@ -16,6 +16,8 @@ Calcites konsol fungerar som vanillas, så hostingpaneler och wrappers som läse
 
 `logs/latest.log` har alltid vanillas rader.
 
+`Done (...)! For help` kommer när spelare kan ansluta. Med plugins är det efter att de har gjort sig klara. Tiden på raden räknas från `Preparing level`, så den tar med pluginerna.
+
 Calcites utseende börjar med kortet när servern är redo, i stället för vanillas rader från `Starting minecraft server version` till `Done`. Efter det är varje rad tiden, ett tecken för vad som hände och orden: `→` för en spelare som kommer in, `←` för en som går eller avvisas, `▲` för en varning och `×` för ett fel. Rader som inte säger den som kör servern något nytt, som `Loading properties`, visas inte. `NO_COLOR` stänger av färgerna och behåller layouten.
 
 ## Panelen {#the-dashboard}

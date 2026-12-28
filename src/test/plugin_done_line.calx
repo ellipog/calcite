@@ -1,0 +1,78 @@
+/// Checks when a server says `Done` (D3012, CAL-2839): with a plugin once it's through `server_started`, with the time
+/// that took counted and what the plugin said before it, also where the plugin fails there, and without any where vanilla
+/// says it, before everything is saved.
+module test.plugin_done_line
+
+import calcite.{main as server_main}
+import std.env.{variable}
+import std.fs.{copy_dir_all, remove_dir_all, temp_dir}
+import std.path.{join}
+import std.process.{Command, Stdio, current_exe, exit}
+import test.support.plugin_fixture.{live_fixture}
+import test.support.server_console.{Console, clear_folder, give_settings, give_vanilla}
+
+const SLOW: str = #"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+import std.time.{Instant}
+
+@plugin(id: "slow", api: "1.0")
+pub struct Slow {
+    started: Started
+}
+
+@on("server_started")
+pub fn started(ctx: GlobalCtx, _e: Event) ! AbiError {
+    let start = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.nanos_since(start) < 700000000 {}
+    try ctx.log(LOG_LEVEL_INFO, "it's set up")
+    fail AbiError { code: -7 }
+}
+"#
+
+// The seconds in `Done (0.024s)! For help, type "help"`.
+fn seconds_of(line: String) -> f64 {
+    let rest = line.split("Done (")[1].copy()
+    return f64.parse(rest.split("s)")[0]) ?? panic("{line}")
+}
+
+// What a whole server logs up to `Done` and after it, till it has stopped.
+fn started(plugins: String?) -> (List<String>, String, List<String>) {
+    let dir = temp_dir()!
+    give_vanilla(dir)
+    give_settings(dir, "crash-guard=false\n")
+    if let from = plugins { copy_dir_all(from, join(dir, "plugins"))! }
+    let server = Command.new(variable("CALCITE_TEST_SERVER") ?? current_exe()).dir(dir.copy()).env("CALCITE_CI_ROLE", "server")
+    var console = Console { server: server.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()! }
+    console.hear(0, "Done (")
+    console.answers()
+    console.stop()
+    let at = console.lines.position(|l| l.contains("Done ("))!
+    let out = (console.lines[..at].copy(), console.lines[at].copy(), console.lines[at + 1..].copy())
+    assert(not out.2.any(|l| l.contains("Done (")), "it said so twice:\n{console.lines.join("\n")}")
+    clear_folder(dir)
+    return out
+}
+
+pub fn main() {
+    // As in the suite, for a run of this file alone.
+    if variable("CALCITE_CI_ROLE") == some(String("server")) {
+        if let err(e) = server_main() {
+            eprintln(e)
+            exit(1)
+        }
+        return
+    }
+    let built = live_fixture("done", "slow", String(SLOW), "\"events\"", own_unsafe: true) else return
+    let (before, done, after) = started(some(join(built.copy(), "plugins")))
+    assert(before.any(|l| l.contains("it's set up")), "what it said comes first:\n{before.join("\n")}\n{done}")
+    assert(seconds_of(done) >= 0.7, "the plugin's time counts: {done}")
+    assert(not after.any(|l| l.contains("it's set up")), "and it was asked once")
+    remove_dir_all(built)!
+
+    let (first, plain, later) = started(none)
+    assert(not first.any(|l| l.contains("Saving chunks")) and later.any(|l| l.contains("Saving chunks")), "without one it's where vanilla has it:\n{first.join("\n")}\n{plain}\n{later.join("\n")}")
+    println("with: {done}\nwithout: {plain}")
+    println("ok")
+}
