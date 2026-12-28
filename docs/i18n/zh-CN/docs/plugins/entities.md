@@ -171,12 +171,12 @@ pub struct Brute {
 
 | `mob` 中的键 | 含义 |
 | --- | --- |
-| `base` | 作为基础的生物：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow`、`minecraft:pig`，从 API 1.53 起还有 `minecraft:sheep`、`minecraft:chicken`、`minecraft:wolf`、`minecraft:creeper`、`minecraft:enderman` 或 `minecraft:iron_golem`。 |
+| `base` | 作为基础的生物：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow`、`minecraft:pig`，从 API 1.51 起还有 `minecraft:sheep`、`minecraft:chicken`、`minecraft:wolf`、`minecraft:creeper`、`minecraft:enderman` 或 `minecraft:iron_golem`。 |
 | `attributes` | 各属性的基础值（默认与基础生物相同）。生物生成时生命值是满的。`minecraft:scale` 改变它的大小，原版客户端也会照此显示。基础生物和 `goals` 中的 goal 都不提供的属性，或超出范围的值会被拒绝。 |
 | `experience` | 玩家杀死它时掉落的经验，最多 1,000,000（默认与基础生物相同）。 |
 | `name` | 客户端没有该类型的译名时显示的名称。 |
 | `goals` | 它的行为：`'base'`（默认）、`'none'` 或 [goal 列表](#goals-of-its-own)。 |
-| `sounds` | 它的声音：`ambient`、`hurt`、`death` 和 `step`，各为一个声音的 ID 或 `'none'`（默认与基础生物相同），以及 `ambient_interval`，即发出环境声后至少安静多少刻。不属于 `minecraft:` 的 ID，只有资源包中含有该声音的玩家才能听到。自 API 1.53 起可用。 |
+| `sounds` | 它的声音：`ambient`、`hurt`、`death` 和 `step`，各为一个声音的 ID 或 `'none'`（默认与基础生物相同），以及 `ambient_interval`，即发出环境声后至少安静多少刻。不属于 `minecraft:` 的 ID，只有资源包中含有该声音的玩家才能听到。自 API 1.51 起可用。 |
 
 除 `mob` 外，这样的类型还可以有 `callbacks`（仅限 `interact`）、`category`、`summonable`，以及与基础生物相同的 `template`、`width`、`height` 和 `eye_height`。使用其他键注册时（包括在 `mob` 中），返回 `bad_argument`。
 

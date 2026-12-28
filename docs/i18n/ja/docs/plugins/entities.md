@@ -171,12 +171,12 @@ pub struct Brute {
 
 | `mob` のキー | 内容 |
 | --- | --- |
-| `base` | もとになるモブ：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow`、`minecraft:pig`、API 1.53 以降は `minecraft:sheep`、`minecraft:chicken`、`minecraft:wolf`、`minecraft:creeper`、`minecraft:enderman`、`minecraft:iron_golem` も含むどれか。 |
+| `base` | もとになるモブ：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow`、`minecraft:pig`、API 1.51 以降は `minecraft:sheep`、`minecraft:chicken`、`minecraft:wolf`、`minecraft:creeper`、`minecraft:enderman`、`minecraft:iron_golem` も含むどれか。 |
 | `attributes` | 属性ごとの基本値（既定はもとのモブの値）。モブは体力が満タンの状態で始まります。`minecraft:scale` で大きさが変わり、バニラのクライアントにもその大きさで表示されます。もとのモブにも `goals` のゴールにもない属性や、範囲外の値は拒否されます。 |
 | `experience` | プレイヤーが倒したときの経験値。最大 1,000,000（既定はもとのモブの値）。 |
 | `name` | クライアントにその種類の翻訳がないときの呼び名。 |
 | `goals` | 行動の内容。`'base'`（既定）、`'none'`、または[ゴールのリスト](#goals-of-its-own)。 |
-| `sounds` | 音。`ambient`、`hurt`、`death`、`step` にそれぞれ音の ID か `'none'`（既定はもとのモブの音）、`ambient_interval` に環境音のあと静かにしている最短のティック数を指定します。`minecraft:` 以外の ID は、その音をリソースパックに持つプレイヤーに聞こえます。API 1.53 以降。 |
+| `sounds` | 音。`ambient`、`hurt`、`death`、`step` にそれぞれ音の ID か `'none'`（既定はもとのモブの音）、`ambient_interval` に環境音のあと静かにしている最短のティック数を指定します。`minecraft:` 以外の ID は、その音をリソースパックに持つプレイヤーに聞こえます。API 1.51 以降。 |
 
 `mob` のほかに指定できるのは、`callbacks`（`interact` のみ）、`category`、`summonable` と、もとのモブと同じ値の `template`、`width`、`height`、`eye_height` です。ほかのキーがあると（`mob` の中でも）、登録は `bad_argument` を返します。
 

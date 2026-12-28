@@ -171,12 +171,12 @@ pub struct Brute {
 
 | Nøkkel i `mob` | Hva den er |
 | --- | --- |
-| `base` | Mobben den bygger på: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` eller fra API 1.53 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` eller `minecraft:iron_golem`. |
+| `base` | Mobben den bygger på: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` eller fra API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` eller `minecraft:iron_golem`. |
 | `attributes` | Grunnverdier for hvert attributt (standard er de samme som i basen). En mob starter med full helse. `minecraft:scale` gir den en annen størrelse, som vanilla-klienter også viser. Et attributt som verken basen eller et mål i `goals` gir den, eller en verdi utenfor området, blir avvist. |
 | `experience` | Erfaringen den gir når en spiller dreper den, opptil 1 000 000 (standard er det samme som basen). |
 | `name` | Hva den heter når klienten ikke har noen oversettelse av typen. |
 | `goals` | Hva den gjør: `'base'` (standard), `'none'` eller en [liste med mål](#goals-of-its-own). |
-| `sounds` | Hvordan den høres ut: `ambient`, `hurt`, `death` og `step`, hver med ID-en til en lyd eller `'none'` (standard er lydene til basen), og `ambient_interval`, hvor mange ticks den minst er stille etter en omgivelseslyd. En ID som ikke er `minecraft:`, høres av spillere som har den i ressurspakken sin. Fra API 1.53. |
+| `sounds` | Hvordan den høres ut: `ambient`, `hurt`, `death` og `step`, hver med ID-en til en lyd eller `'none'` (standard er lydene til basen), og `ambient_interval`, hvor mange ticks den minst er stille etter en omgivelseslyd. En ID som ikke er `minecraft:`, høres av spillere som har den i ressurspakken sin. Fra API 1.51. |
 
 Ved siden av `mob` kan en slik type ha `callbacks` (bare `interact`), `category`, `summonable` og de samme verdiene som basen for `template`, `width`, `height` og `eye_height`. Registrering med en annen nøkkel, også inne i `mob`, gir `bad_argument`.
 
