@@ -296,6 +296,22 @@ Pluginer med behörigheten `web` kan ha webbsidor, till exempel en karta, på ad
 - **Omstart:** När `crash-keep-players` är på är sidorna uppe genom en krasch och en hot restart på Linux och macOS. Annars bryts öppna sidor, och webbläsarna måste ansluta igen.
 - **Windows:** Sidor på spelets port kan få vänta på ett tick som tar lång tid. Med `plugin-web-bind` slipper de det.
 
+### AI-agenter {#ai-agents}
+
+Med `agent-tools=true` kan AI-agenter som Claude Code och Codex använda servern över MCP, var och en med sin egen nyckel. Det är av som standard.
+
+1. Sätt `agent-tools=true` och starta om. Loggen säger var agenterna ansluter: `http://localhost:25585/mcp`, eller på `management-server-port` om du har satt en.
+2. Skriv `agents add <name> <level>` i konsolen. Nyckeln skrivs till `agents/<name>.key`.
+3. Ge agenten adressen, och nyckeln som bearer-token: `Authorization: Bearer <key>`.
+
+Nivån är `look`, `play` eller `full`. Än så länge finns det bara verktyg för `look`, och dem har alla nivåer: hur det går för servern och vilka som är inne. De ändrar ingenting.
+
+- **Vilka som kan ansluta:** Bara program på den här datorn. För andra sätter du `management-server-host` till en adress de når och `management-server-tls-keystore` till ditt certifikat. Utan TLS kan agenter inte ansluta där.
+- **Med hanteringsservern på:** Agenterna använder dess adress och port. Sätt `management-server-port`, eftersom 0 väljer en ny vid varje start.
+- **Logg:** Det varje agent gör står i `logs/agents/<name>.log`.
+- **Hemligheter:** Agenter ser aldrig lösenord eller nycklar. Text som spelare har skrivit är märkt som deras, så att en agent kan skilja den från din.
+- **Ta bort en:** `agents remove <name>`. Nyckeln slutar fungera direkt.
+
 ### Pluginkatalogen {#the-plugin-directory}
 
 `update --plugins` hämtar en signerad nyckellista och ett index från en pluginkatalog. Den uppdaterar installerade `.calcite`-paket som indexet känner till till nyare godkända versioner, även om serverns körbara fil är aktuell. Den kontrollerar exakt godkänt id, version och SHA-256 innan den installerar. `--force` går inte förbi godkännandet. En installerad version som katalogen har dragit tillbaka sedan dess rapporteras och lämnas kvar. En plugin som körs läses in på nytt direkt där det går, annars körs den gamla versionen till nästa omstart. Servern startar bara om av sig själv när Calcite också uppdateras. Schemalagda uppdateringar installerar aldrig pluginer. [`/plugin`](installing-plugins.md) installerar bara från den officiella katalogen.

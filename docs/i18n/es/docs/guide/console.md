@@ -49,7 +49,7 @@ Dónde difiere Calcite:
 - **`test`** ejecuta pruebas de funciones y pruebas basadas en bloques, los dos tipos de vanilla. Una prueba de cualquier otro tipo falla como una que Calcite todavía no ejecuta.
 - **`version`** termina con una línea sobre la compilación de Calcite: su versión publicada o que es una compilación de desarrollo, su commit y su plataforma.
 
-Los comandos propios de Calcite vienen además de los de vanilla. `gmc` y similares, `flyspeed`, `dimension`, `language`, `tps`, `mspt` y `health` requieren nivel de permisos 2, `profile` nivel 3, y `diag`, `pregen`, `restart`, `update`, `upgrade`, `quarantine` y `plugin` nivel 4:
+Los comandos propios de Calcite vienen además de los de vanilla. `gmc` y similares, `flyspeed`, `dimension`, `language`, `tps`, `mspt` y `health` requieren nivel de permisos 2, `profile` nivel 3, y `diag`, `pregen`, `restart`, `update`, `upgrade`, `quarantine`, `agents` y `plugin` nivel 4:
 
 | Comando | Qué hace |
 | --- | --- |
@@ -65,6 +65,7 @@ Los comandos propios de Calcite vienen además de los de vanilla. `gmc` y simila
 | `update channel [release\|nightly]` | Dice si el servidor sigue las nightlies o las versiones estables, o lo cambia |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | Pasa a una versión más reciente de Minecraft, o lista las que hay ([Actualizaciones y cambios de versión](configuration.md#updates-and-upgrades)) |
 | `quarantine list`, `quarantine release <id>` | Lista lo que hizo fallar el servidor y se mantiene fuera del mundo, o devuelve un elemento ([Cuarentena](../hosting.md#the-crash-report-and-the-quarantine)) |
+| `agents [list]`, `agents add <name> <level>`, `agents remove <name>` | Lista los agentes de IA que pueden usar el servidor, da una clave a uno o se la quita ([Agentes de IA](configuration.md#ai-agents)) |
 | `plugin ...` | Busca, instala, actualiza, elimina y recarga plugins ([Instalar plugins](installing-plugins.md)) |
 | `flyspeed [<speed>]` | Velocidad de vuelo de un jugador como múltiplo de la de vanilla, hasta 1000, para pruebas. Mientras vuela, el límite de distancia antes de considerar un movimiento demasiado rápido aumenta proporcionalmente, para no devolverlo atrás |
 | `dimension <dimension> [<player>]` | Lleva a un jugador a otra dimensión, para pruebas |

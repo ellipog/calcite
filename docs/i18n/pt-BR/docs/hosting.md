@@ -610,7 +610,7 @@ Antes de ativar:
 
 - **O mundo fica parado.** Nada cresce nem se move, como quando o servidor está pausado.
 - **Os plugins também param.** Eles são descarregados quando o servidor dorme e carregados de novo quando ele acorda, então não fazem nada nesse intervalo, e o servidor não procura atualizações. Se um plugin muda o que a lista de servidores mostra, aparece a última resposta que ele deu sem ninguém online.
-- **O RCON, o query e o servidor de gerenciamento precisam estar desativados**, pois nada responderia a eles. Com um deles ativado, o servidor continua acordado e avisa no log.
+- **O RCON, o query, o servidor de gerenciamento e `agent-tools` precisam estar desativados**, pois nada responderia a eles. Com um deles ativado, o servidor continua acordado e avisa no log.
 - **Nenhum plugin pode ter [páginas web](plugins/web-pages.md)**, pois nada responderia por elas. Enquanto algum tiver, o servidor continua acordado e avisa no log. `plugin-web=false` as desativa.
 - **O supervisor precisa segurar as conexões**: Linux ou macOS, com `crash-guard` e `crash-keep-players` ativados e `record-inputs` desativado. Fora disso, o servidor continua acordado e avisa no log.
 - Um comando digitado enquanto o servidor salva para dormir se perde. O `stop` não.
