@@ -113,7 +113,7 @@ A plugin granted [`whole_world`](calling-the-host.md#the-whole-world) can ask fo
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `entity_body(entity)` | What the entity is that its saved data doesn't say, as an NBT compound, below. | `stale_handle`. |
-| `entity_attribute(entity, attribute)` | An attribute as an NBT compound: `base`, `value`, with every modifier, and `modifiers`, each with its `id`, `amount` and `operation`. | `not_found` for one it doesn't have. |
+| `entity_attribute(entity, attribute)` | An attribute as an NBT compound: `base`, `value`, with every modifier, and `modifiers`, each with its `id`, `amount` and `operation`. `made` is 0 while nothing has asked the game for the entity's own one, so clients haven't heard of it. | `not_found` for one it doesn't have. |
 | `world_entities(world)` | An `EntitySnapshot` of every entity loaded in the world: players in join order, then the others in entity ID order. | `stale_handle` for a world that isn't loaded. |
 | `entity_act(entity, act, with)` | Does one of the [acts](#acts) below to the entity. | `bad_argument` for an act there isn't. `denied` for an entity that `set_guards` protects. |
 | `world_act(world, act, with)` | Does one that's about a world. | `bad_argument`. |
@@ -182,7 +182,7 @@ These are for any entity:
 | Act | Does | Takes |
 | --- | --- | --- |
 | `set` | Changes its saved data. | `patch`, a compound that's merged into it, and `remove`, a list of keys that go first, so a key in both is replaced. For a player only what the game keeps apart from items, places and abilities, such as `Health`, `Fire`, `Air`, `Tags` and `data`. With `lasts` 1, what `set` changed of a player stays when they respawn, and so do their walking and flying speed and their portal cooldown. |
-| `attribute` | Changes an attribute. | `attribute`, and one of `base`, a double, `reset`, `add`, a modifier's ID with its `amount` and `operation`, or `remove`, a modifier's ID. A modifier added with `keep` 0 isn't saved. `register` gives the entity one its type hasn't, with the attribute's own default. One it has starts anew. |
+| `attribute` | Changes an attribute. | `attribute`, and one of `base`, a double, `reset`, `add`, a modifier's ID with its `amount` and `operation`, or `remove`, a modifier's ID. A modifier added with `keep` 0 isn't saved. `register` gives the entity one its type hasn't, with the attribute's own default. One it has starts anew. `make` has the game make the entity's own one, unchanged, and tell clients of it. |
 | `hurt` | Deals damage. Answers `hurt` and `dead`. | `amount`, `type`, a damage type, `by`, the attacker, `direct`, what hit it, such as an arrow, and `at`, where it came from. `final` is what's taken in the end, whatever protects it. With `told`, the plugin's own `"entity_damage"` handlers don't run for it. |
 | `kill` | Kills it. | `type`. |
 | `effect`, `remove_effect` | Gives a mob effect, or takes one. Answers `changed`. | `id`, `duration` in ticks, `amplifier` and `flags`, as `entity_add_effect` has them. `remove_effect` without an `id` takes all. With `told`, the other plugins are asked first and can stop it, `"player_effect_give"` for a player and `"effect_apply"` for a mob. |
