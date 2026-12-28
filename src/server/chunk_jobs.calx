@@ -6189,6 +6189,49 @@ fn tell_written(storage: mut RecordStore, places: List<ChunkPos>, gens: List<u64
     return (keys, failed_keys)
 }
 
+// A saver takes the one slot to build the palette tables on its first encode. Other
+// savers can encode immediately with their local cache, then share the published tables.
+// The slot belongs to this registry only. A fence that installs a new context drops it.
+struct SaverTableSlot {
+    tables: Shared<SaveTables>? = none
+}
+
+struct SaverTableSource {
+    held: Receiver<SaverTableSlot>
+    back: Sender<SaverTableSlot>
+}
+
+fn build_save_tables(context: own Shared<ChunkContext>) -> Shared<SaveTables> {
+    return Shared(SaveTables.build(context.value.format))
+}
+
+impl SaverTableSource {
+    fn new() -> SaverTableSource {
+        let held = Receiver<SaverTableSlot>()
+        var back = held.sender()
+        back.send(SaverTableSlot {})
+        return SaverTableSource { held: held, back: back }
+    }
+
+    fn share(self) -> SaverTableSource {
+        return SaverTableSource { held: self.held.share(), back: self.back.share() }
+    }
+
+    fn acquire(mut self, context: Shared<ChunkContext>) -> Shared<SaveTables>? {
+        let slot = self.held.next() else return none
+        let tables = if let ready = slot.tables {
+            ready.copy()
+        } else {
+            // A failed optimization must not strand the save. Leaving the slot empty
+            // keeps all savers on their ordinary per-worker caches for this registry.
+            let ok(built) = isolate_owned(context.copy(), build_save_tables) else return none
+            built
+        }
+        self.back.send(SaverTableSlot { tables: some(tables.copy()) })
+        return some(tables)
+    }
+}
+
 // A chunk worker: it makes each chunk the IO thread read, sends it back, and wakes the poll; one
 // with nothing to use goes to the generator, if the world generates. It works out the block
 // states' light properties with the first chunk it's handed. A chunk to save it encodes with its
@@ -6207,7 +6250,7 @@ struct ChunkWorker {
     saver: bool
     section_saves: bool = false
     zstd_section_saves: bool = false
-    save_tables: Shared<SaveTables>? = none
+    save_tables: SaverTableSource? = none
 }
 
 impl Task for ChunkWorker {
@@ -6227,8 +6270,9 @@ impl Task for ChunkWorker {
         var encodes = Budget.new(Site.ChunkEncode)
         // The context, shared with the jobs isolated with what they own.
         var shared = self.context
-        var save_tables = self.save_tables
-        var save_cache = if let st = save_tables { SaveCache.with_tables(st.copy()) } else { SaveCache.new() }
+        var table_source = self.save_tables
+        var save_tables: Shared<SaveTables>? = none
+        var save_cache = SaveCache.new()
         var load_cache = LoadCache.new()
         var dirty_mem = false
         var ahead = self.ahead
@@ -6260,6 +6304,21 @@ impl Task for ChunkWorker {
                     w = first
                 }
             }
+            if table_source != none {
+                let uses_palette = match w {
+                    Work.Save(_, _, _, _, _) | Work.Park(_, _, _, _) | Work.ParkStarts(_, _, _, _) | Work.ParkBiomes(_, _, _, _, _) | Work.ParkLate(_, _, _, _, _) => true,
+                    _ => false,
+                }
+                if uses_palette {
+                    if let source = mut table_source {
+                        if let built = source.acquire(shared) {
+                            save_cache = SaveCache.with_tables(built)
+                            save_tables = some(built)
+                        }
+                    }
+                    if save_tables != none { table_source = none }
+                }
+            }
             let counted = not self.saver and match w {
                 Work.Fence(_, _) | Work.Retire | Work.Ahead => false,
                 _ => true,
@@ -6274,6 +6333,7 @@ impl Task for ChunkWorker {
                     if let (context, installed) = fence.fenced() {
                         shared = context
                         states = none
+                        table_source = none
                         save_tables = none
                         save_cache = SaveCache.new()
                         load_cache = LoadCache.new()
@@ -6750,6 +6810,18 @@ pub fn whole_of(context: ChunkContext, pos: ChunkPos, stored: Stored) -> WholeCh
 }
 
 pub fn whole_of_cached(context: ChunkContext, pos: ChunkPos, stored: Stored, cache: mut LoadCache) -> WholeChunk? {
+    let data = generation_data(context, pos, stored, mut cache) else return none
+    let eff = data.effective_status(context.format)
+    if data.pos.x != pos.x or data.pos.z != pos.z or not context.format.has_terrain(eff) or not context.format.has_light(eff) {
+        return none
+    }
+    let biomes = chunk_biomes(context.format, data, context.min_section, context.sections)
+    return some(WholeChunk { data: data, biomes: biomes })
+}
+
+// Both a look and a whole chunk read need the saved sections. Decode current chunks
+// directly, falling back to the same inflated bytes for upgrades and damaged streams.
+fn generation_data(context: ChunkContext, pos: ChunkPos, stored: Stored, cache: mut LoadCache) -> ChunkData? {
     var io = List<Entry>()
     var raw = cache.take_inflate()
     var found = false
@@ -6795,12 +6867,7 @@ pub fn whole_of_cached(context: ChunkContext, pos: ChunkPos, stored: Stored, cac
         let d = parsed else return none
         d
     }
-    let eff = data.effective_status(context.format)
-    if data.pos.x != pos.x or data.pos.z != pos.z or not context.format.has_terrain(eff) or not context.format.has_light(eff) {
-        return none
-    }
-    let biomes = chunk_biomes(context.format, data, context.min_section, context.sections)
-    return some(WholeChunk { data: data, biomes: biomes })
+    return some(data)
 }
 
 fn decode_test(context: ChunkContext, pos: ChunkPos) {
@@ -7137,23 +7204,9 @@ fn contained_chunk_report(info: IoReport?, title: str, p: Panic, pos: ChunkPos) 
 /// `minecraft:structure_starts` or after, which the scheduler reads as its own (CAL-271). And,
 /// where it was saved with `blending_data`, what the blender needs of it as an old chunk (CAL-502).
 pub fn saved_of(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Saved, Tag?, OldChunk?, Tag?) {
-    var io = List<Entry>()
-    let saved = match unpack_root(pos, stored, mut io) {
-        ok(some(Tag.Compound(f))) => f,
-        _ => return (Saved.Nothing, none, none, none),
-    }
-    var ignored = List<Entry>()
-    var thrown: String? = none
-    let fields = upgrade(saved, context, mut ignored, mut thrown) else return (Saved.Nothing, none, none, none)
-    if not this_version(fields) {
-        return (Saved.Nothing, none, none, none)
-    }
+    var cache = LoadCache.uncached()
+    let read = generation_data(context, pos, stored, mut cache) else return (Saved.Nothing, none, none, none)
     var lines = List<Entry>()
-    let parsed: ChunkData? = match ChunkData.parse(context.format, context.min_section, context.sections, fields, mut lines) {
-        ok(d) => d,
-        err(_) => return (Saved.Nothing, none, none, none),
-    }
-    let read = parsed else return (Saved.Nothing, none, none, none)
     // Two starts of one structure fail the load, `starts_twice`, and the chunk's made again from
     // nothing (CAL-2595).
     var checks = ElementChecks {}
@@ -12692,7 +12745,7 @@ pub struct ChunkJobs {
     full_savers: usize = 0
     // How many the last full save started, which stays after it.
     full_started: usize = 0
-    save_tables: Shared<SaveTables>? = none
+    save_tables: SaverTableSource? = none
     worker_fence_id: u64 = 0
     stop_savers: usize = 1
     saves_sent: usize = 0
@@ -13351,13 +13404,13 @@ impl ChunkJobs {
         }
     }
 
-    fn ensure_save_tables(mut self) -> Shared<SaveTables> {
+    fn ensure_save_tables(mut self) -> SaverTableSource {
         if let existing = self.save_tables {
-            return existing.copy()
+            return existing.share()
         }
-        let built = Shared(SaveTables.build(self.context.format))
-        self.save_tables = some(built.copy())
-        return built
+        let source = SaverTableSource.new()
+        self.save_tables = some(source.share())
+        return source
     }
 
     fn notify_gen_saver_count(mut self) {
@@ -13552,7 +13605,7 @@ impl ChunkJobs {
         if self.savers < want {
             let tables = self.ensure_save_tables()
             while self.savers < want {
-                self.add_saver(tables.copy())
+                self.add_saver(tables.share())
             }
         }
         if self.savers > before {
@@ -13573,7 +13626,7 @@ impl ChunkJobs {
         self.start()
         let tables = self.ensure_save_tables()
         for _ in 0..more {
-            self.add_saver(tables.copy())
+            self.add_saver(tables.share())
         }
         self.full_savers += more
         self.full_started = more
@@ -13627,7 +13680,7 @@ impl ChunkJobs {
     }
 
     // Starts another saver.
-    fn add_saver(mut self, tables: own Shared<SaveTables>) {
+    fn add_saver(mut self, tables: own SaverTableSource) {
         _ = unsafe { Thread.spawn(ChunkWorker { context: self.context_shared(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker, saver: true, section_saves: self.section_saves, zstd_section_saves: self.zstd_section_saves, save_tables: some(tables) }) }
         self.savers += 1
     }
@@ -13641,7 +13694,7 @@ impl ChunkJobs {
         if savers > 0 {
             let tables = self.ensure_save_tables()
             for _ in 0..savers {
-                self.add_saver(tables.copy())
+                self.add_saver(tables.share())
             }
             self.notify_gen_saver_count()
         }
@@ -15143,6 +15196,36 @@ pub fn check_stale_ack_does_not_clear_newer_park(region_dir: String, context: Ch
 /// Deterministic test for M5: an ordinary (non-panic) encode error on `Work.Save` (damaged empty
 /// biome palette loaded via `ChunkData.parse`) must send `Done.NotSaved(pos)` on `ChunkWorker`.
 pub fn check_ordinary_encode_error_sends_not_saved(context: ChunkContext, waker: Waker) {
+    // Compare both forms of the snapshot while the table slot is busy and once it is shared.
+    {
+        let shared = Shared(context.copy())
+        var source = SaverTableSource.new()
+        var sibling = source.share()
+        // Stand in for an encode in progress. A competing saver never waits for the build.
+        let slot = source.held.next() else panic("missing initial save table slot")
+        assert(slot.tables == none)
+        assert(sibling.acquire(shared) == none)
+        source.back.send(slot)
+        let built = source.acquire(shared) else panic("save tables not built")
+        let adopted = sibling.acquire(shared) else panic("save tables not published")
+        let f = shared.value.format.copy()
+        let table = shared.value.table.copy()
+        let pos = ChunkPos { x: -3, z: 4 }
+        var chunk = Chunk.new(table, -64, 24, f.plains)
+        _ = chunk.set_block(table, 0, 0, 0, 1u32)
+        _ = chunk.set_block(table, 1, 0, 0, f.states.total() - 1u32)
+        var local = SaveCache.new()
+        var cached = SaveCache.with_tables(built)
+        var plain = List<u8>()
+        var warm = List<u8>()
+        ChunkData.generated_for_save(f, pos, chunk, ChunkRest.empty(24)).write_bytes_cached(f, mut plain, mut local)!
+        ChunkData.generated_for_save(f, pos, chunk, ChunkRest.empty(24)).write_bytes_cached(f, mut warm, mut cached)!
+        assert(plain == warm)
+        var second = SaveCache.with_tables(adopted)
+        let a = ChunkData.generated_for_save(f, pos, chunk, ChunkRest.empty(24)).write_sections_cached(f, mut local)!.encode_snapshot()!
+        let b = ChunkData.generated_for_save(f, pos, chunk, ChunkRest.empty(24)).write_sections_cached(f, mut second)!.encode_snapshot()!
+        assert(a == b)
+    }
     let pos = ChunkPos { x: 10, z: 10 }
     var biomes_tag = JavaHashMap<String, Tag>()
     biomes_tag.insert(String("palette"), Tag.List(List<Tag>()))
