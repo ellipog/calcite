@@ -120,35 +120,48 @@ Estos son para un solo servidor:
 
 ## Dejar que los jugadores cambien de servidor {#let-players-change-server}
 
-Un plugin lleva a los jugadores de un servidor a otro. El [ejemplo Servers](../../plugins/samples/README.md#servers) tiene un menú y un comando para ello. Compílalo, ponlo en la carpeta `plugins` de cada servidor con su carpeta `data` y vuelve a iniciar la red:
+Un plugin lleva a los jugadores de un servidor a otro. El [ejemplo Servers](../../plugins/samples/README.md#servers) tiene una lista y un comando para ello. Compílalo, ponlo en una carpeta `plugins` junto a `network.toml` y vuelve a iniciar la red:
 
 ```text
+network.toml
+plugins/
+  servers.toml
+  servers.so
+  servers/
+    config.toml
 servers/
-  lobby/
-    plugins/
-      servers.toml
-      servers.so
-      servers/
-        data/
 ```
 
 En macOS el programa se llama `servers.dylib`.
 
 | Qué hacen los jugadores | Qué pasa |
 | --- | --- |
-| Escribir `/server` | Abre un menú con todos los servidores |
+| Pulsar Esc y elegir **Servidores** | Muestra los demás servidores. Al elegir uno, van allí |
+| Escribir `/server` | Muestra la misma lista |
 | Escribir `/server survival` | Los lleva a `survival` |
-| Pulsar Esc y elegir **Servidores** | Muestra un botón que abre el menú |
 
-Cada servidor tiene los ajustes del plugin en `servers/ID/plugins/servers/config.toml`: el título del menú, un objeto para cada servidor y cuáles omitir. `/server` sigue llevando a esos:
+Sus ajustes van en `plugins/servers/config.toml`:
 
 ```toml
+button = "Cambiar de servidor"
 title = "¿Adónde vas?"
+icon = "compass"
 icons = ["lobby=nether_star", "survival=iron_sword"]
 hidden = ["lobby2"]
 ```
 
+`button` es el texto de la pantalla de Esc, `title` el que va sobre la lista, e `icon` acompaña a los dos. Un icono es un objeto, una cara de un bloque como `block/grass_block_side` o la cabeza de un jugador como `player:Notch`. `hidden` deja servidores fuera de la lista, y `/server` sigue llevando a esos.
+
 Para escribir tu propio plugin, consulta `player_change_server` en [Jugadores](../plugins/players.md).
+
+## Plugins para todos los servidores {#plugins-for-every-server}
+
+Lo que hay en la carpeta `plugins` junto a `network.toml` es para todos los servidores. Calcite lo copia en la carpeta `plugins` de cada servidor cuando se inicia la red.
+
+- **Un plugin para un solo servidor** va en `servers/ID/plugins/`. Un servidor que tiene su propia copia de un plugin conserva esa, con sus ajustes.
+- **Un cambio** en un plugin o en sus ajustes en la carpeta compartida llega a todos los servidores en el siguiente inicio. Si la copia de un servidor también se había cambiado, se conserva junto a la nueva como `config.toml.old`.
+- **Al quitar un plugin** de la carpeta compartida, desaparece de todos los servidores en el siguiente inicio. Lo que guardó se queda.
+- **Lo que guarda un plugin**, como los hogares de los jugadores, es de cada servidor.
 
 ## Configuraciones habituales {#common-setups}
 

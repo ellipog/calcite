@@ -120,35 +120,48 @@ deep-sleep-after-seconds = 300
 
 ## プレイヤーがサーバーを移動できるようにする {#let-players-change-server}
 
-プレイヤーを別のサーバーに移動させるのはプラグインです。[Servers サンプル](../../plugins/samples/README.md#servers)には、そのためのメニューとコマンドがあります。ビルドして、`data` フォルダと一緒に各サーバーの `plugins` フォルダに入れ、ネットワークを起動し直します。
+プレイヤーを別のサーバーに移動させるのはプラグインです。[Servers サンプル](../../plugins/samples/README.md#servers)には、そのための一覧とコマンドがあります。ビルドして、`network.toml` と同じ場所の `plugins` フォルダに入れ、ネットワークを起動し直します。
 
 ```text
+network.toml
+plugins/
+  servers.toml
+  servers.so
+  servers/
+    config.toml
 servers/
-  lobby/
-    plugins/
-      servers.toml
-      servers.so
-      servers/
-        data/
 ```
 
 macOS ではプログラムのファイル名は `servers.dylib` です。
 
 | プレイヤーの操作 | 結果 |
 | --- | --- |
-| `/server` と入力する | すべてのサーバーのメニューが開きます |
+| Esc を押して**サーバー**を選ぶ | ほかのサーバーが表示され、選ぶとそこに移動します |
+| `/server` と入力する | 同じ一覧が表示されます |
 | `/server survival` と入力する | `survival` に移動します |
-| Esc を押して**サーバー**を選ぶ | メニューを開くボタンが表示されます |
 
-プラグインの設定は、サーバーごとに `servers/ID/plugins/servers/config.toml` にあります。メニューのタイトル、各サーバーのアイテム、メニューに出さないサーバーを決められます。出さないサーバーにも `/server` で移動できます。
+設定は `plugins/servers/config.toml` に書きます。
 
 ```toml
+button = "サーバーを移動"
 title = "どこへ行く？"
+icon = "compass"
 icons = ["lobby=nether_star", "survival=iron_sword"]
 hidden = ["lobby2"]
 ```
 
+`button` は Esc の画面に出る文字、`title` は一覧の上の文字で、`icon` はその両方の横に付きます。アイコンには、アイテム、`block/grass_block_side` のようなブロックの面、`player:Notch` のようなプレイヤーの頭を使えます。`hidden` のサーバーは一覧に出ませんが、`/server` では移動できます。
+
 自分でプラグインを作るには、[プレイヤー](../plugins/players.md)の `player_change_server` を参照してください。
+
+## すべてのサーバーで使うプラグイン {#plugins-for-every-server}
+
+`network.toml` と同じ場所の `plugins` フォルダにあるものは、すべてのサーバーで使われます。ネットワークの起動時に、Calcite が各サーバーの `plugins` フォルダにコピーします。
+
+- **1 つのサーバーだけで使うプラグイン**は `servers/ID/plugins/` に入れます。同じプラグインを自分で持っているサーバーは、その設定も含めて自分のものを使い続けます。
+- **共有フォルダでの変更**は、プラグインでも設定でも、次の起動時にすべてのサーバーに反映されます。サーバー側のコピーも変更されていた場合は、新しいものの横に `config.toml.old` として残ります。
+- **プラグインを共有フォルダから取り除く**と、次の起動時にすべてのサーバーからなくなります。保存されたデータは残ります。
+- **プラグインが保存するもの**（プレイヤーのホームなど）は、サーバーごとに別々です。
 
 ## よくある構成 {#common-setups}
 

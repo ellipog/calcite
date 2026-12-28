@@ -39,6 +39,10 @@ It doesn't cover:
 
 `settings` and `calcite` are another way to write the settings of the two files, as a table for each. The mistakes in the file are said in English.
 
+## The plugins
+
+`src/server/network_plugins.calx` copies what's in the `plugins` folder beside `network.toml` to each server's own, before any of them starts ([D2762](decisions/D2762.md)). A server that wakes or restarts later doesn't look there again.
+
 ## The processes
 
 ```text
@@ -110,7 +114,8 @@ In a world made in adventure mode, vanilla puts a new player at the bottom of th
 | `src/test/network_host.calx` | The process, its console, sleep and restarts, with real supervisors |
 | `src/test/proxy.calx` | Who's taken for a supervisor |
 | `src/test/server_switch.calx` | Going to a server that sleeps, the same account twice, how many players there are |
-| `src/test/plugin_servers.calx` | The list, the send and its event, with the Servers sample |
+| `src/test/network_plugins.calx` | The shared plugins in a server's folder, as they change and go |
+| `src/test/plugin_servers.calx` | The list of servers, the send and its event, and the dialog on the pause screen, with the Servers sample |
 | `src/rig/network_live.calx` | The real program with three servers and a client: moves, sleep, restarts, kicks and a crash. Run by hand |
 
 Not measured yet: the gate's processor time with several servers. D1812's measure of the gate, about 0.12% of a core for each player, was with one.

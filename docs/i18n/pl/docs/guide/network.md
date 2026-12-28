@@ -120,35 +120,48 @@ Te ustawienia dotyczą tylko jednego serwera:
 
 ## Jak pozwolić graczom zmieniać serwer {#let-players-change-server}
 
-Graczy przenosi z serwera na serwer wtyczka. [Przykład Servers](../../plugins/samples/README.md#servers) ma do tego menu i polecenie. Skompiluj go, umieść w folderze `plugins` każdego serwera razem z folderem `data` i uruchom sieć ponownie:
+Graczy przenosi z serwera na serwer wtyczka. [Przykład Servers](../../plugins/samples/README.md#servers) ma do tego listę i polecenie. Skompiluj go, umieść w folderze `plugins` obok `network.toml` i uruchom sieć ponownie:
 
 ```text
+network.toml
+plugins/
+  servers.toml
+  servers.so
+  servers/
+    config.toml
 servers/
-  lobby/
-    plugins/
-      servers.toml
-      servers.so
-      servers/
-        data/
 ```
 
 W systemie macOS plik programu nazywa się `servers.dylib`.
 
 | Co robią gracze | Co się dzieje |
 | --- | --- |
-| Wpisują `/server` | Otwiera się menu ze wszystkimi serwerami |
+| Naciskają Esc i wybierają **Serwery** | Pojawiają się pozostałe serwery. Wybór przenosi na dany serwer |
+| Wpisują `/server` | Pojawia się ta sama lista |
 | Wpisują `/server survival` | Przechodzą na `survival` |
-| Naciskają Esc i wybierają **Serwery** | Pojawia się przycisk, który otwiera menu |
 
-Każdy serwer ma ustawienia wtyczki w pliku `servers/ID/plugins/servers/config.toml`: tytuł menu, przedmiot dla każdego serwera i serwery do pominięcia. `/server` nadal na nie przenosi:
+Ustawienia wpisz w pliku `plugins/servers/config.toml`:
 
 ```toml
+button = "Zmień serwer"
 title = "Dokąd?"
+icon = "compass"
 icons = ["lobby=nether_star", "survival=iron_sword"]
 hidden = ["lobby2"]
 ```
 
+`button` to tekst na ekranie Esc, `title` to tekst nad listą, a `icon` pojawia się przy obu. Ikoną może być przedmiot, ściana bloku, np. `block/grass_block_side`, albo głowa gracza, np. `player:Notch`. `hidden` pomija serwery na liście, ale `/server` nadal na nie przenosi.
+
 Jeśli chcesz napisać do tego własną wtyczkę, zobacz `player_change_server` na stronie [Gracze](../plugins/players.md).
+
+## Wtyczki dla wszystkich serwerów {#plugins-for-every-server}
+
+Zawartość folderu `plugins` obok `network.toml` jest dla wszystkich serwerów. Przy starcie sieci Calcite kopiuje ją do folderu `plugins` każdego serwera.
+
+- **Wtyczkę dla jednego serwera** umieść w `servers/ID/plugins/`. Serwer, który ma własną kopię wtyczki, zachowuje ją razem z jej ustawieniami.
+- **Zmiana** wtyczki lub jej ustawień we wspólnym folderze trafia na wszystkie serwery przy następnym starcie. Jeśli kopia na serwerze też była zmieniona, zostaje obok nowej jako `config.toml.old`.
+- **Usunięcie wtyczki** ze wspólnego folderu usuwa ją ze wszystkich serwerów przy następnym starcie. To, co zapisała, zostaje.
+- **To, co zapisuje wtyczka**, na przykład domy graczy, każdy serwer ma osobno.
 
 ## Typowe konfiguracje {#common-setups}
 

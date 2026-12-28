@@ -120,35 +120,48 @@ Estas são de um servidor só:
 
 ## Deixar os jogadores trocarem de servidor {#let-players-change-server}
 
-Um plugin leva os jogadores de um servidor para outro. O [exemplo Servers](../../plugins/samples/README.md#servers) tem um menu e um comando para isso. Compile-o, coloque-o na pasta `plugins` de cada servidor com a pasta `data` dele e inicie a rede de novo:
+Um plugin leva os jogadores de um servidor para outro. O [exemplo Servers](../../plugins/samples/README.md#servers) tem uma lista e um comando para isso. Compile-o, coloque-o em uma pasta `plugins` ao lado do `network.toml` e inicie a rede de novo:
 
 ```text
+network.toml
+plugins/
+  servers.toml
+  servers.so
+  servers/
+    config.toml
 servers/
-  lobby/
-    plugins/
-      servers.toml
-      servers.so
-      servers/
-        data/
 ```
 
 No macOS, o programa se chama `servers.dylib`.
 
 | O que os jogadores fazem | O que acontece |
 | --- | --- |
-| Digitam `/server` | Abre um menu com todos os servidores |
+| Apertam Esc e escolhem **Servidores** | Aparecem os outros servidores. Ao escolher um, vão para ele |
+| Digitam `/server` | Aparece a mesma lista |
 | Digitam `/server survival` | Vão para o `survival` |
-| Apertam Esc e escolhem **Servidores** | Aparece um botão que abre o menu |
 
-Cada servidor tem as configurações do plugin em `servers/ID/plugins/servers/config.toml`: o título do menu, um item para cada servidor e quais deixar de fora. `/server` ainda leva a esses:
+As configurações dele ficam em `plugins/servers/config.toml`:
 
 ```toml
+button = "Trocar de servidor"
 title = "Para onde?"
+icon = "compass"
 icons = ["lobby=nether_star", "survival=iron_sword"]
 hidden = ["lobby2"]
 ```
 
+`button` é o texto na tela do Esc, `title` é o que fica sobre a lista, e `icon` aparece ao lado dos dois. Um ícone é um item, uma face de um bloco como `block/grass_block_side` ou a cabeça de um jogador como `player:Notch`. `hidden` deixa servidores fora da lista, e `/server` ainda leva a esses.
+
 Para escrever seu próprio plugin, veja `player_change_server` em [Jogadores](../plugins/players.md).
+
+## Plugins para todos os servidores {#plugins-for-every-server}
+
+O que está na pasta `plugins` ao lado do `network.toml` vale para todos os servidores. O Calcite copia tudo para a pasta `plugins` de cada servidor quando a rede inicia.
+
+- **Um plugin para um só servidor** vai em `servers/ID/plugins/`. Um servidor que tem a própria cópia de um plugin fica com ela, com as configurações.
+- **Uma mudança** em um plugin ou nas configurações dele na pasta compartilhada chega a todos os servidores no próximo início. Se a cópia de um servidor também tinha sido alterada, ela fica ao lado da nova como `config.toml.old`.
+- **Ao tirar um plugin** da pasta compartilhada, ele sai de todos os servidores no próximo início. O que ele salvou continua lá.
+- **O que um plugin salva**, como as casas dos jogadores, é de cada servidor.
 
 ## Casos comuns {#common-setups}
 

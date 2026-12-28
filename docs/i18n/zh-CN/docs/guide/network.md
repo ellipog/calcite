@@ -120,35 +120,48 @@ deep-sleep-after-seconds = 300
 
 ## 让玩家切换服务器 {#let-players-change-server}
 
-玩家在服务器之间切换由插件完成。[Servers 示例](../../plugins/samples/README.md#servers)为此提供了一个菜单和一条命令。构建后，把它连同它的 `data` 文件夹放进每个服务器的 `plugins` 文件夹，然后重新启动群组服：
+玩家在服务器之间切换由插件完成。[Servers 示例](../../plugins/samples/README.md#servers)为此提供了一个列表和一条命令。构建后，把它放进 `network.toml` 旁边的 `plugins` 文件夹，然后重新启动群组服：
 
 ```text
+network.toml
+plugins/
+  servers.toml
+  servers.so
+  servers/
+    config.toml
 servers/
-  lobby/
-    plugins/
-      servers.toml
-      servers.so
-      servers/
-        data/
 ```
 
 在 macOS 上，程序文件名为 `servers.dylib`。
 
 | 玩家的操作 | 结果 |
 | --- | --- |
-| 输入 `/server` | 打开列出所有服务器的菜单 |
+| 按 Esc 并选择**服务器** | 显示其他服务器，选择一个即可前往 |
+| 输入 `/server` | 显示同一个列表 |
 | 输入 `/server survival` | 前往 `survival` |
-| 按 Esc 并选择**服务器** | 显示一个打开菜单的按钮 |
 
-每个服务器的插件设置都在 `servers/ID/plugins/servers/config.toml` 中：菜单标题、每个服务器对应的物品，以及不在菜单中显示哪些服务器。`/server` 仍然可以前往这些服务器：
+它的设置写在 `plugins/servers/config.toml` 中：
 
 ```toml
+button = "切换服务器"
 title = "去哪里？"
+icon = "compass"
 icons = ["lobby=nether_star", "survival=iron_sword"]
 hidden = ["lobby2"]
 ```
 
+`button` 是 Esc 界面上的文字，`title` 是列表上方的文字，`icon` 显示在两者旁边。图标可以是物品、方块的一个面（例如 `block/grass_block_side`），或玩家的头（例如 `player:Notch`）。`hidden` 中的服务器不会出现在列表中，但 `/server` 仍然可以前往。
+
 想自己编写这样的插件，请参阅[玩家](../plugins/players.md)中的 `player_change_server`。
+
+## 供所有服务器使用的插件 {#plugins-for-every-server}
+
+`network.toml` 旁边的 `plugins` 文件夹中的内容供所有服务器使用。群组服启动时，Calcite 会把它们复制到每个服务器自己的 `plugins` 文件夹。
+
+- **只供一个服务器使用的插件**放在 `servers/ID/plugins/` 中。如果某个服务器有自己的一份插件，它会继续使用自己的那份及其设置。
+- **在共享文件夹中所做的更改**，无论是插件还是它的设置，都会在下次启动时应用到所有服务器。如果某个服务器上的副本也被改过，它会以 `config.toml.old` 的名字保留在新文件旁边。
+- **从共享文件夹中移除插件**后，下次启动时它会从所有服务器中消失。它保存的数据会保留。
+- **插件保存的内容**，例如玩家的家，每个服务器各自独立。
 
 ## 常见配置 {#common-setups}
 

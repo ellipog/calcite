@@ -120,35 +120,48 @@ These are for one server alone:
 
 ## Let players change server
 
-A plugin takes players from one server to another. The [Servers sample](../../plugins/samples/README.md#servers) has a menu and a command for it. Build it and put it in the `plugins` folder of each server, with its `data` folder, then start the network again:
+A plugin takes players from one server to another. The [Servers sample](../../plugins/samples/README.md#servers) has a list and a command for it. Build it, put it in a `plugins` folder beside `network.toml`, and start the network again:
 
 ```text
+network.toml
+plugins/
+  servers.toml
+  servers.so
+  servers/
+    config.toml
 servers/
-  lobby/
-    plugins/
-      servers.toml
-      servers.so
-      servers/
-        data/
 ```
 
 On macOS the program is `servers.dylib`.
 
 | What players do | What happens |
 | --- | --- |
-| Type `/server` | Opens a menu with every server |
+| Press Esc and choose **Servers** | Shows the other servers. Choosing one takes them there |
+| Type `/server` | Shows the same list |
 | Type `/server survival` | Takes them to `survival` |
-| Press Esc and choose **Servers** | Shows a button that opens the menu |
 
-Each server has the plugin's settings in `servers/ID/plugins/servers/config.toml`: the menu's title, an item for each server, and which to leave out. `/server` still goes to those:
+Its settings go in `plugins/servers/config.toml`:
 
 ```toml
+button = "Change server"
 title = "Where to?"
+icon = "compass"
 icons = ["lobby=nether_star", "survival=iron_sword"]
 hidden = ["lobby2"]
 ```
 
+`button` is the text on the Esc screen, `title` the one over the list, and `icon` goes beside both. An icon is an item, a face of a block such as `block/grass_block_side`, or a player's head such as `player:Notch`. `hidden` leaves servers out of the list, and `/server` still goes to those.
+
 To write a plugin of your own for it, see `player_change_server` in [Players](../plugins/players.md).
+
+## Plugins for every server
+
+What's in the `plugins` folder beside `network.toml` is for every server. Calcite copies it to each server's own `plugins` folder as the network starts.
+
+- **A plugin for one server** goes in `servers/ID/plugins/`. A server with its own copy of a plugin keeps that one, and its settings.
+- **A change** to a plugin or to its settings in the shared folder goes to every server at the next start. If a server's copy had been changed too, it's kept beside the new one, as `config.toml.old`.
+- **Taking a plugin out** of the shared folder takes it out of every server at the next start. What it saved stays.
+- **What a plugin saves**, such as players' homes, is each server's own.
 
 ## Common setups
 

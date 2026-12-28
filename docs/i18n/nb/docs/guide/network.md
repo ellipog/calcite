@@ -120,35 +120,48 @@ Disse kan bare stå i en enkelt server:
 
 ## La spillerne bytte server {#let-players-change-server}
 
-En plugin tar spillerne fra én server til en annen. [Eksempelet Servers](../../plugins/samples/README.md#servers) har en meny og en kommando til det. Bygg det, legg det i mappen `plugins` på hver server sammen med mappen `data`, og start nettverket på nytt:
+En plugin tar spillerne fra én server til en annen. [Eksempelet Servers](../../plugins/samples/README.md#servers) har en liste og en kommando til det. Bygg det, legg det i en mappe `plugins` ved siden av `network.toml`, og start nettverket på nytt:
 
 ```text
+network.toml
+plugins/
+  servers.toml
+  servers.so
+  servers/
+    config.toml
 servers/
-  lobby/
-    plugins/
-      servers.toml
-      servers.so
-      servers/
-        data/
 ```
 
 På macOS heter programfilen `servers.dylib`.
 
 | Hva spillerne gjør | Hva som skjer |
 | --- | --- |
-| Skriver `/server` | Åpner en meny med alle serverne |
+| Trykker Esc og velger **Servere** | Viser de andre serverne. Velger de en, kommer de dit |
+| Skriver `/server` | Viser den samme listen |
 | Skriver `/server survival` | Tar dem til `survival` |
-| Trykker Esc og velger **Servere** | Viser en knapp som åpner menyen |
 
-Hver server har innstillingene til pluginen i `servers/ID/plugins/servers/config.toml`: tittelen på menyen, et item for hver server og hvilke som skal utelates. `/server` tar deg fortsatt til dem:
+Innstillingene ligger i `plugins/servers/config.toml`:
 
 ```toml
+button = "Bytt server"
 title = "Hvor vil du?"
+icon = "compass"
 icons = ["lobby=nether_star", "survival=iron_sword"]
 hidden = ["lobby2"]
 ```
 
+`button` er teksten på Esc-skjermen, `title` er den over listen, og `icon` står ved siden av begge. Et ikon er et item, en side av en blokk som `block/grass_block_side`, eller hodet til en spiller som `player:Notch`. `hidden` utelater servere fra listen, og `/server` tar deg fortsatt til dem.
+
 Vil du lage din egen plugin til dette, kan du se `player_change_server` under [Spillere](../plugins/players.md).
+
+## Pluginer for alle serverne {#plugins-for-every-server}
+
+Det som ligger i mappen `plugins` ved siden av `network.toml`, gjelder alle serverne. Calcite kopierer det til hver servers egen `plugins`-mappe når nettverket starter.
+
+- **En plugin for én server** legges i `servers/ID/plugins/`. En server med sin egen kopi av en plugin beholder den, med innstillingene.
+- **En endring** i en plugin eller innstillingene i den felles mappen kommer til alle serverne ved neste start. Var kopien på en server også endret, beholdes den ved siden av den nye som `config.toml.old`.
+- **Tar du en plugin ut** av den felles mappen, forsvinner den fra alle serverne ved neste start. Det den har lagret, blir værende.
+- **Det en plugin lagrer**, som hjemmene til spillerne, har hver server for seg.
 
 ## Vanlige oppsett {#common-setups}
 

@@ -1,0 +1,172 @@
+/// The plugins every server of a network has (D2762): what's in the `plugins` folder beside `network.toml` is
+/// put in each server's own before any of them starts.
+///
+/// - **A file is put there** as it's new or has changed in the network's folder, and not again. What a
+///   server or its plugin makes of its own copy stays till then, and is kept beside the new one, as `.old`.
+/// - **A plugin the server has of its own**, by the name of its file, is left as it is, and its folder too.
+/// - **What's no longer in the network's folder** is taken out again, unless it has changed.
+/// - **A plugin's database** isn't put anywhere: each server has its own.
+module server.network_plugins
+
+import plugin.bundle.{id_from_file, is_native_name}
+import std.bytes.{hex}
+import std.fs.{is_dir, is_file, list, make_dir_all, read, remove_file, rename, write}
+import std.hash.{sha256}
+
+/// The folder's name, beside `network.toml` and in a server's folder.
+pub const PLUGINS: str = "plugins"
+
+// What the network has put in a server's folder: a line for each file, with its SHA-256 and its path. The
+// loader passes over names that start with a dot.
+const NOTE: str = ".network"
+
+// How many folders deep a plugin's files are at most, so that a link to a folder it's in ends.
+const DEEPEST: usize = 16
+
+/// A file of the network's plugins.
+pub struct Given {
+    /// Where it is in the folder, with `/` between names.
+    pub path: String
+    // The plugin it's of, by the name of its file or folder.
+    plugin: String
+    bytes: List<u8>
+    hash: String
+}
+
+fn hash_of(bytes: List<u8>) -> String {
+    return hex(sha256(bytes))
+}
+
+fn contents(path: String) -> List<u8> ! String {
+    return match read(path.copy()) {
+        ok(b) => b,
+        err(e) => fail "{path}: {e}",
+    }
+}
+
+/// The files in the network's folder `dir`, or none where it isn't there.
+pub fn given_in(dir: String) -> List<Given> ! String {
+    var out = List<Given>()
+    if is_dir(dir.copy()) { try gather(dir, String(), 0, mut out) }
+    return out
+}
+
+fn gather(dir: String, inside: String, deep: usize, out: mut List<Given>) ! String {
+    let here = if inside.is_empty() { dir.copy() } else { "{dir}/{inside}" }
+    if deep > DEEPEST { fail "{here}: a plugin's folders can't be this deep" }
+    let names = match list(here.copy()) {
+        ok(n) => n,
+        err(e) => fail "{here}: {e}",
+    }
+    for name in names {
+        // The SDK is put there by Calcite itself.
+        if name.starts_with(".") or name.contains("\n") or (deep == 0 and name == "sdk") { continue }
+        if deep == 1 and name.to_lower_root().starts_with("plugin.sqlite") { continue }
+        let path = if inside.is_empty() { name.copy() } else { "{inside}/{name}" }
+        let full = "{dir}/{path}"
+        if is_dir(full.copy()) {
+            try gather(dir, path, deep + 1, mut out)
+        } else if is_file(full.copy()) {
+            let bytes = try contents(full)
+            let hash = hash_of(bytes)
+            let (first, _) = path.split_once("/") ?? (path.copy(), String())
+            out.push(Given { path: path.copy(), plugin: id_from_file(first), bytes: bytes, hash: hash })
+        }
+    }
+}
+
+// What the note at `path` says was put there: each file's path, and its hash.
+fn noted(path: String) -> SortedMap<String, String> ! String {
+    var out = SortedMap<String, String>()
+    if not is_file(path.copy()) { return out }
+    let text = String.from_utf8(try contents(path)) else return out
+    for line in text.lines() {
+        let (hash, file) = line.split_once(" ") else continue
+        // It's the network's own, but it's in a folder the server's plugins can write to.
+        if file.is_empty() or file.starts_with("/") or file.split("/").contains(String("..")) { continue }
+        out.insert(file.copy(), hash.copy())
+    }
+    return out
+}
+
+// The plugins the server has of its own in `dir`, each by its name with its file's: what the loader reads
+// there that isn't in `had`.
+fn own_in(dir: String, had: SortedMap<String, String>) -> SortedMap<String, String> ! String {
+    var out = SortedMap<String, String>()
+    if not is_dir(dir.copy()) { return out }
+    let names = match list(dir.copy()) {
+        ok(n) => n,
+        err(e) => fail "{dir}: {e}",
+    }
+    for name in names {
+        if name.starts_with(".") { continue }
+        let full = "{dir}/{name}"
+        let mine = if is_dir(full.copy()) {
+            is_file("{full}/plugin.toml") and not had.contains("{name}/plugin.toml")
+        } else {
+            (name.ends_with(".calcite") or name.ends_with(".wasm") or name.ends_with(".toml") or is_native_name(name)) and not had.contains(name)
+        }
+        if mine { out.insert(id_from_file(name), name.copy()) }
+    }
+    return out
+}
+
+// Puts `bytes` at `to` as a new file, never into the one that's there: macOS ends a program that maps a
+// library whose file was written over.
+fn put_file(to: String, bytes: List<u8>) ! String {
+    if let at = to.find_last("/") {
+        if let err(e) = make_dir_all(to[..at].copy()) { fail "{to}: {e}" }
+    }
+    let next = "{to}.new"
+    if let err(e) = write(next.copy(), bytes) { fail "{next}: {e}" }
+    if let err(e) = rename(next.copy(), to.copy()) { fail "{to}: {e}" }
+}
+
+/// Puts the network's plugins `given` in a server's folder `dir`, and gives the files of its own that it
+/// keeps in place of one of them.
+pub fn put_plugins(dir: String, given: List<Given>) -> List<String> ! String {
+    let note = "{dir}/{NOTE}"
+    let had = try noted(note)
+    var kept = List<String>()
+    if given.is_empty() and had.is_empty() { return kept }
+    let theirs = try own_in(dir, had)
+    var now = had.copy()
+    var here = Set<String>()
+    for g in given {
+        here.insert(g.path.copy())
+        if let file = theirs.find(g.plugin) {
+            if not kept.contains(file) { kept.push(file.copy()) }
+            continue
+        }
+        let to = "{dir}/{g.path}"
+        var was = String()
+        if let hash = had.find(g.path) { was = hash.copy() }
+        if is_file(to.copy()) {
+            if was == g.hash { continue }
+            let hash = hash_of(try contents(to))
+            if hash != g.hash {
+                if hash != was {
+                    if let err(e) = rename(to.copy(), "{to}.old") { fail "{to}: {e}" }
+                }
+                try put_file(to, g.bytes)
+            }
+        } else {
+            try put_file(to, g.bytes)
+        }
+        now.insert(g.path.copy(), g.hash.copy())
+    }
+    for (path, hash) in had {
+        if here.contains(path) { continue }
+        let at = "{dir}/{path}"
+        if is_file(at.copy()) and hash_of(try contents(at)) == hash {
+            if let err(e) = remove_file(at.copy()) { fail "{at}: {e}" }
+        }
+        _ = now.remove(path.copy())
+    }
+    if now == had { return kept }
+    var text = String()
+    for (path, hash) in now { text.push_str("{hash} {path}\n") }
+    if let err(e) = make_dir_all(dir.copy()) { fail "{dir}: {e}" }
+    if let err(e) = write(note.copy(), text.to_bytes()) { fail "{note}: {e}" }
+    return kept
+}
