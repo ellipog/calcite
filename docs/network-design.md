@@ -49,7 +49,7 @@ players ──► network (the gate)
 
 Each supervisor is started with `--networked`. Its server gets the rest on its command line: `--member`, `--network`, `--network-names`, `--network-entry`, `--network-icon`, `--member-rules`, `--member-tick-rate` and `--member-idle`.
 
-`restart` restarts the servers one after another, as a server that's restarting takes memory for two. SIGUSR2 does the same, and starts the servers that ended without being told to. [Hosting](hosting.md#several-servers-behind-one-port) has what signals, `update` and `upgrade` do.
+`restart` restarts the servers one after another, as a server that's restarting takes memory for two. SIGUSR2 does the same. Both also start the servers that ended without being told to. One that stops or falls asleep while it waits for its turn stays so, unless it's asked to restart after that. [Hosting](hosting.md#several-servers-behind-one-port) has what signals, `update` and `upgrade` do.
 
 Only its supervisor starts a server. One that has to stop to restart asks its supervisor for that, as it does on its own. It never starts its own replacement, which would be outside the network, on a port of its own and with the world of a server the network believes stopped.
 
@@ -68,7 +68,7 @@ When the network ends, however that comes, the channel closes, and each server s
 
 | From | To | Message |
 | --- | --- | --- |
-| Supervisor | Network | `up`, `died`, `again` as it starts a server that stopped to restart, `sleeping`, `asleep`, and the server's `gate`, `pages` and `pid` lines |
+| Supervisor | Network | `up`, `died`, `stopping`, `again` as it starts a server that stopped to restart, `sleeping`, `asleep`, and the server's `gate`, `pages` and `pid` lines |
 | Network | Supervisor | `tell`, a line for the server, and `stop` |
 | Network | Entry, by `tell` | `crowd`: how many players and places the network has, and some names |
 

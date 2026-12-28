@@ -26,7 +26,7 @@ import java.date.{to_string, zone_name}
 import java.properties.{Properties}
 import nbt.tag.{Tag}
 import server.config.{CalciteConfig, with_setting}
-import server.console.{ConsoleInput, ConsoleReader, StopNote}
+import server.console.{ConsoleInput, ConsoleReader, StopNote, is_stop}
 import server.eula.{EULA_LINK, agreed, read_eula}
 import server.i18n.{NetworkState, log_network_all_stopped, log_network_crashed, log_network_ended, log_network_entry_down, log_network_help, log_network_no_server, log_network_not_restarted, log_network_not_running, log_network_not_started, log_network_not_told, log_network_own_server, log_network_ready, log_network_restarted, log_network_running_already, log_network_slept, log_network_starting, log_network_stays_stopped, log_network_stopped, log_network_typing_back, log_network_typing_here, log_network_typing_to, log_network_up, log_network_waking, network_state}
 import server.log.{Level, Log, Look}
@@ -271,6 +271,9 @@ struct Hosted {
     slept: Slept? = none
     // Whether it ended, or couldn't be started, without being told to.
     failed: bool = false
+    // Whether it's stopping, and whether a restart it was asked for since starts it once it has.
+    leaving: bool = false
+    returns: bool = false
     // The server's process, which a restart changes, or 0 till it's said.
     pid: u32 = 0
     // Since when its supervisor has ended, while its last lines may still come.
@@ -501,6 +504,9 @@ impl Host {
             // It stopped to start again, as for an update that a new process can't take its players over for.
             self.servers[i].doing = Doing.Starting
             self.gate.server_again(i)
+        } else if line == "stopping" {
+            // Told to in the game, say, or as nobody's on it. One told to from here has been seen to.
+            if not self.servers[i].leaving { self.leaves(i) }
         } else if line == "sleeping" {
             // Nobody's on it: it saves and stops.
             self.gate.server_dozing(i)
@@ -510,6 +516,11 @@ impl Host {
             self.gate.heard(line[5..], i)
         } else if line.starts_with("pid ") {
             let pid = u32.parse(line[4..]) ?? 0
+            if pid != self.servers[i].pid {
+                // One that stopped to restart has.
+                self.servers[i].leaving = false
+                self.servers[i].returns = false
+            }
             self.servers[i].pid = pid
             if let (at, had, since) = self.restarting {
                 if at == i and pid != had {
@@ -574,9 +585,21 @@ impl Host {
             self.talking = none
             if not self.stopping { self.say(Level.Info, log_network_typing_back(loc)) }
         }
-        if i == self.gate.entry and not self.stopping and self.servers[i].doing == Doing.Down and self.goes_on() {
+        let returns = self.servers[i].returns and not self.stopping
+        self.servers[i].leaving = false
+        self.servers[i].returns = false
+        if returns {
+            self.start(i)
+        } else if i == self.gate.entry and not self.stopping and self.servers[i].doing == Doing.Down and self.goes_on() {
             self.say(Level.Warn, log_network_entry_down(loc, id.copy()))
         }
+    }
+
+    // The server `i` stops, or is told to: a restart it was asked for before that is off.
+    fn leaves(mut self, i: usize) {
+        self.to_restart.retain(|at| at != i)
+        self.servers[i].leaving = self.servers[i].child != none
+        self.servers[i].returns = false
     }
 
     // Whether any server is.
@@ -596,6 +619,7 @@ impl Host {
     fn type_to(mut self, i: usize, line: String) {
         let loc = self.gate.locale
         let id = self.servers[i].plan.id.copy()
+        if is_stop(line) { self.leaves(i) }
         var failed: String? = none
         if let c = self.servers[i].child {
             if let err(e) = c.write_text("{line}\n") { failed = some("{e}") }
@@ -642,18 +666,24 @@ impl Host {
         self.type_to(i, String("restart"))
     }
 
-    // Has the server `i` restart, where it isn't going to already, or start where it isn't running.
+    // Has the server `i` restart, where it isn't going to already, or start where it isn't running, or
+    // once it has stopped.
     fn restart(mut self, i: usize) {
         if self.stopping { return }
+        if self.servers[i].leaving {
+            self.servers[i].returns = true
+            return
+        }
         let now = if let (at, _, _) = self.restarting { at == i } else { false }
         if not now and not self.to_restart.contains(i) { self.to_restart.push(i) }
     }
 
     // Has every server that runs restart, and starts those that ended without being told to, such as one
-    // that crashed too often. One that was stopped, or that sleeps, stays so.
+    // that crashed too often. One that was stopped, or that sleeps, stays so, and so does one on its way there.
     fn restart_all(mut self) {
         for i in 0..self.servers.len() {
-            if self.servers[i].child != none or self.servers[i].failed { self.restart(i) }
+            let runs = self.servers[i].child != none and not self.servers[i].leaving
+            if runs or self.servers[i].failed { self.restart(i) }
         }
     }
 
@@ -706,6 +736,7 @@ impl Host {
         } else if first == "stop" and of != none {
             let i = of ?? 0
             if self.servers[i].doing == Doing.Asleep {
+                self.leaves(i)
                 self.servers[i].doing = Doing.Down
                 self.gate.server_gone(i)
                 self.say(Level.Info, log_network_stays_stopped(loc, words[1].copy()))
