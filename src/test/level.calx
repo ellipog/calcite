@@ -17,7 +17,7 @@ import protocol.compression.{compress}
 import protocol.ids.{DATA_VERSION}
 import protocol.play.{LightData, LightLayer}
 import nbt.tag.{Tag}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded, Proto, SavedChunk, Whole, check_registry_dependency_drain, journal_bytes, saved_bytes, saved_of, whole_of}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded, Proto, SavedChunk, Whole, check_registry_dependency_drain, journal_bytes, saved_bytes, saved_of, whole_of, whole_of_cached}
 import server.chunks.{Next}
 import server.layout.{Layout, Placed}
 import server.level.{ChunkPacket, FullChange, Level, MOST_FAR_LOADS, SPAWN_RADIUS, light_value, promotion_order}
@@ -29,7 +29,7 @@ import std.fs.{remove_dir_all, temp_dir}
 import std.net.{Event, Net}
 import std.time.{Instant}
 import java.long_set.{LongOpenHashSet}
-import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, PackedRest, RestStore, SavedTick}
+import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, LoadCache, PackedRest, RestStore, SavedTick}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.facts.{Facts}
 import worldgen.generator.{GenSetup, RegistryGenTables}
@@ -725,6 +725,95 @@ fn prepared() {
 fn read_of(bytes: own List<u8>) -> ChunkRead {
     let length = i64.wrap((bytes.len() + 4095) / 4096 * 4096)
     return ChunkRead.Stored(Stored { sectors: bytes, length: length, external: External.None })
+}
+
+// A generator look at a current save must keep the same chunk and structures as
+// reading the tag tree. A broken palette must not leave even the starts behind.
+fn generator_look() {
+    let c = context()
+    let pos = at(2, 1)
+    let starts = String("\{\"minecraft:mineshaft\": \{id: \"INVALID\"\}\}")
+    let refs = String("\{\"minecraft:mineshaft\": [L; 1L, 2L]\}")
+    let root = parse_compound("\{DataVersion: {DATA_VERSION}, status: \"minecraft:features\", xPos: 2, zPos: 1, LastUpdate: 321L, sections: [\{Y: 0b, block_states: \{palette: [\"minecraft:stone\"]\}, biomes: \{palette: [\"minecraft:plains\"]\}, SkyLight: {light()}\}], entities: [\{id: \"minecraft:pig\"\}], structures: \{starts: {starts}, References: {refs}\}\}")!
+    let held = Stored { sectors: encode_tag(root, Compression.Deflate), length: 4096, external: External.None }
+    let (Saved.Decorated(data), got_starts, old, got_refs) = saved_of(c, pos, held) else panic("a generator look lost a decorated chunk")
+    check(got_starts == some(parse_compound(starts)!) and got_refs == some(parse_compound(refs)!) and old == none, "a generator look changed the structures or blending data")
+    let Tag.Compound(fields) = root else panic("not a chunk compound")
+    var lines = List<Entry>()
+    let ok(some(expected)) = ChunkData.parse(c.format, c.min_section, c.sections, fields, mut lines) else panic("the chunk did not parse")
+    var got = List<u8>()
+    var want = List<u8>()
+    data.write_bytes(c.format, mut got)!
+    expected.write_bytes(c.format, mut want)!
+    bytes_are(got, want, String("the chunk read by a generator look"))
+
+    let broken = parse_compound("\{DataVersion: {DATA_VERSION}, status: \"minecraft:features\", xPos: 2, zPos: 1, sections: [\{Y: 0b, block_states: \{palette: [\"minecraft:air\", \"minecraft:stone\"], data: [L; 1L]\}\}], structures: \{starts: {starts}, References: {refs}\}\}")!
+    let bad = Stored { sectors: encode_tag(broken, Compression.Stored), length: 4096, external: External.None }
+    let (Saved.Nothing, no_starts, no_old, no_refs) = saved_of(c, pos, bad) else panic("a generator look accepted short block data")
+    check(no_starts == none and no_old == none and no_refs == none, "a failed generator look kept metadata")
+    generator_read_edges()
+}
+
+// Exercise the decoder shared by a one-shot generator look and a worker that
+// reads whole chunks with a warm cache. Keep those two acceptance rules distinct.
+fn generator_read_edges() {
+    let pos = at(2, -1)
+    let base = context()
+    var c = base.copy()
+    c.min_section = 0
+    c.sections = 1
+    c.table = BlockStates.new([1], [1], 3)
+    c.format.biomes = base.format.biomes.with_more(["test:moor", "test:ice"])
+    var cache = LoadCache.new()
+    let section = "\{Y:0b, block_states:\{palette:[\"minecraft:composter\"]\}, biomes:\{palette:[\"test:moor\"]\}, noise_biomes:\{palette:[\"test:ice\"]\}, BlockLight:{light()}, SkyLight:{light()}\}"
+    let root = parse_compound("\{DataVersion:{DATA_VERSION}, status:\"minecraft:features\", xPos:2, zPos:-1, sections:[{section}], block_ticks:[\{i:\"minecraft:stone\", x:32, y:3, z:-1, t:7, p:-8\}]\}")!
+    var raw = List<u8>()
+    root.write_unnamed(mut raw)
+    check(ChunkData.parse_bytes(c.format, 0, 1, raw, mut cache) != none, "a current generator look missed direct decode")
+    let partial = Stored { sectors: encode_tag(root, Compression.Deflate), length: 4096, external: External.None }
+    check(whole_of_cached(c, pos, partial, mut cache) == none, "an unlit chunk counted as whole")
+    c.sky_light = false
+    let (Saved.Decorated(part), _, _, _) = saved_of(c, pos, partial) else panic("lost the unlit features")
+    let b = part.sections[0].biomes else panic("lost custom biomes")
+    let block = part.sections[0].block_light else panic("lost block light")
+    check(b.get_at(4095) == 1u32 and block[0] == 15i8 and part.sections[0].sky_light == none, "custom biome or light changed without a sky")
+    check(part.block_ticks.len() == 1 and part.block_ticks[0].delay == 7 and part.block_ticks[0].priority == -3, "a generator look changed scheduled ticks")
+
+    // A provider's decoration quarts can differ from both biome palettes.
+    let Tag.Compound(fields) = root else panic("expected a chunk")
+    var supplied = fields
+    supplied.insert("calcite:provider_biomes", Tag.List([parse_compound("\{palette:[\"minecraft:plains\"]\}")!]))
+    let provided = Tag.Compound(supplied)
+    raw.clear()
+    provided.write_unnamed(mut raw)
+    check(ChunkData.parse_bytes(c.format, 0, 1, raw, mut cache) == none, "provider palettes must take the tag reader")
+    let parked = Stored { sectors: encode_tag(provided, Compression.Lz4), length: 4096, external: External.None }
+    let (Saved.Decorated(decoration), _, _, _) = saved_of(c, pos, parked) else panic("provider chunk did not fall back")
+    let quarts = decoration.provider_biomes else panic("lost provider quarts")
+    let noise = decoration.sections[0].noise_biomes else panic("lost noise biomes")
+    check(quarts.value[0].get_at(63) == 0u32 and noise.get_at(63) == 2u32, "provider and noise palettes mixed")
+
+    c.sky_light = true
+    let lit_root = parse_compound("\{DataVersion:{DATA_VERSION}, status:\"minecraft:full\", xPos:2, zPos:-1, sections:[{section}]\}")!
+    let good = Stored { sectors: encode_tag(lit_root, Compression.Deflate), length: 4096, external: External.None }
+    let first = whole_of_cached(c, pos, good, mut cache) else panic("missing whole chunk")
+    check(first.biomes.len() == 64 and first.biomes[63] == 2, "whole chunk must prefer noise biomes")
+    // A gzip trailer error after the root still leaves a readable chunk.
+    var trailer = encode_tag(lit_root, Compression.Gzip)
+    let crc = trailer.len() - 8usize
+    trailer[crc] = trailer[crc] ^ 1u8
+    let cut = Stored { sectors: trailer, length: 4096, external: External.None }
+    let (Saved.Full, _, _, _) = saved_of(c, pos, cut) else panic("a trailer error discarded a complete root")
+
+    let future = parse_compound("\{DataVersion:{DATA_VERSION + 1}, status:\"minecraft:full\", xPos:2, zPos:-1, sections:[{section}]\}")!
+    let dark = parse_compound("\{DataVersion:{DATA_VERSION}, status:\"minecraft:full\", xPos:2, zPos:-1, sections:[\{Y:0b, SkyLight:[B;0b]\}]\}")!
+    for bad in [future, dark] {
+        let damaged = Stored { sectors: encode_tag(bad, Compression.Stored), length: 8192, external: External.None }
+        check(whole_of_cached(c, pos, damaged, mut cache) == none, "a failed read returned a previous whole chunk")
+        let (Saved.Nothing, _, _, _) = saved_of(c, pos, damaged) else panic("accepted a future version or malformed light")
+        let again = whole_of_cached(c, pos, good, mut cache) else panic("a failed read poisoned the cache")
+        check(again.biomes == first.biomes and again.data.sections == first.data.sections, "a warm reload changed the sections")
+    }
 }
 
 // A chunk saved part-way at another position is carried on from where it's asked for, as
@@ -3846,6 +3935,7 @@ pub fn main() {
     far_held()
     far_light()
     prepared()
+    generator_look()
     relocated_part_way()
     saved_lit()
     saved_back()
