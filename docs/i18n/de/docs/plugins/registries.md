@@ -105,7 +105,7 @@ Das Compound `properties` enthält unter `properties` die Wertelisten aller Eige
 | `REGISTRY_MOB_EFFECT` | `category` ist `beneficial`, `harmful` oder `neutral`. `color` verwendet das Format `0xRRGGBB`. Hinzu kommt `instant`. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id` benennt die Grafik im Atlas `map_decorations` des Clients (standardmäßig die eigene ID). `show_on_item_frame` bestimmt die Sichtbarkeit auf Karten in Rahmen (standardmäßig aus). `track_count` bestimmt, ob die Markierung zum Limit von 256 Dekorationen zählt, ab dem die Karte keine weiteren Banner annimmt (standardmäßig aus). Mit [`live_map_mark`](live-instance.md#marks-on-maps) setzt du solche Markierungen auf Karten. Clients, die den Typ nicht kennen, erhalten sie nicht. |
 
-Für fehlende Schlüssel gelten die Standardwerte. Unbekannte Schlüssel bleiben erhalten. Blöcke und Entitätstypen unterstützen außerdem `callbacks` für die vom Plugin implementierten Methoden (siehe unten). Alle übrigen Registries, etwa für Biome, Verzauberungen und Schadensarten, übernehmen die Definition unverändert als Datenpaketinhalt des Eintrags. Der Host prüft sie nicht.
+Für fehlende Schlüssel gelten die Standardwerte. Unbekannte Schlüssel bleiben erhalten. Blöcke und Entitätstypen unterstützen außerdem `callbacks` für die vom Plugin implementierten Methoden (siehe unten). Biome und Schadensarten behalten die übergebene Definition bei. Der Host prüft [Verzauberungen](#enchantments) mit demselben Codec wie ein Datenpaket.
 
 ### Blöcke drehen und spiegeln {#blocks-that-turn}
 
@@ -124,6 +124,54 @@ Jeder Schlüssel enthält ein Ganzzahl-Array mit einer Nummer pro Blockzustand i
 ```
 
 Eine falsche Listenlänge oder ungültige Zustandsnummer führt zu `bad_argument`. Enthält die Definition bereits `properties`, meldet `registry_register` den Fehler, andernfalls `block_states_register`. Ein Block ohne definierte Zustände dreht sich nicht.
+
+## Verzauberungen {#enchantments}
+
+Mit `registries` registrierst du beim Laden ein `Enchantment` oder übergibst die Felder des Datenpakets als NBT an `registry_register(REGISTRY_ENCHANTMENT, ...)`. Der Server führt die `effects` aus. Hier vergibt das Plugin mit `events` und `world_write` außerdem bei jedem Angriffsversuch einen Erfahrungspunkt je Stufe, auch wenn das Ziel keinen Schaden nimmt.
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchantments.{Enchantment, level_on}
+import calcite.kit.{Event, Part}
+
+@plugin(id: "runes", api: "1.42")
+pub struct Runes {
+    start: Start
+    study: Study
+}
+
+pub struct Start {}
+
+impl Part for Start {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let edge = Enchantment {
+            id: "runes:edge",
+            title: "Edge",
+            supported: ["#minecraft:swords"],
+            slots: ["mainhand"],
+            max_level: 3,
+            exclusive: ["minecraft:sharpness"],
+        }
+        _ = try edge.register(ctx)
+    }
+}
+
+@on("player_attack_entity")
+pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let slot = try ctx.player_selected_slot(player)
+    let held = try ctx.inventory_get(try ctx.player_inventory(player), slot)
+    let level = try level_on(ctx, held, "runes:edge")
+    if level > 0 { try ctx.player_give_experience(player, level) }
+}
+```
+
+Probiere mit einem Schwert in der Hand `/enchant @s runes:edge 2` aus. `level_on` liest aktive Stufen, `stored_in` gespeicherte Stufen und `book` erstellt ein verzaubertes Buch. `Levels.of` wählt die Komponente für ein `ItemEdit`. Bei `Levels.set` entfernt 0 die Verzauberung. Werte von 1 bis 255 setzen die Stufe ohne Prüfung der üblichen Grenzen und Konflikte. Rufe vor dem Erstellen des Stapels `Levels.put` auf.
+
+Vanilla-Clients erhalten den Eintrag bei der Konfiguration. Ergänze die ID in einem Datenpaket im Tag `#minecraft:in_enchanting_table`, damit die Verzauberung am Zaubertisch angeboten wird. Prüfe nach `bad_argument` den Text von `last_error`. Fehlende Verweise oder doppelte IDs stoppen das Laden der Pakete. Gegenstände speichern den Namen der Verzauberung. Behalte die ID beim Neustart bei.
+
+Der Server lehnt das Entfernen einer Verzauberung beim Neuladen ab. Fehlt beim Start ein Plugin oder Datenpaket, behält ein bekannter Gegenstand gültige eigene Stufen in `calcite:inactive_enchantments`, getrennt von `custom_data`. Sie wirken wieder, sobald der gespeicherte Gegenstand mit der verfügbaren Definition gelesen wird. `ItemEdit` und `inventory_set` erhalten das Feld beim Kopieren des Stapels. Ein neu erstellter Gegenstand übernimmt es nicht. Erstelle vor dem Entfernen von Gegenstandstypen oder dem Wechsel auf ältere Server eine Sicherung.
 
 ## Callbacks {#callbacks}
 

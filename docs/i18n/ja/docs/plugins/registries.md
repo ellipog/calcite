@@ -105,7 +105,7 @@ grant = ["registries"]
 | `REGISTRY_MOB_EFFECT` | `category`（`beneficial`、`harmful`、`neutral` のいずれか）、`color`（`0xRRGGBB`）、`instant`。 |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`（クライアントの `map_decorations` アトラスにあるスプライト、既定値は自分の ID）、`show_on_item_frame`（額縁の中の地図にも描くかどうか、既定値 false）、`track_count`（256 個の装飾の上限に数えるかどうか。超えると地図は旗を受け付けません。既定値 false）。この種類の印は [`live_map_mark`](live-instance.md#marks-on-maps) で地図に付けます。この種類を持たないクライアントには送られません。 |
 
-エントリにないキーは既定値になり、ホストが知らないキーは保持されます。ブロックとエンティティの種類は `callbacks` も受け取ります。これはプラグインが代わりに処理するメソッドで、下で説明します。バイオーム、エンチャント、ダメージの種類など、ほかのすべてのレジストリは、定義を渡されたとおりに保持します。これはエントリのデータパックの内容で、ホストは確認しません。
+エントリにないキーは既定値になり、ホストが知らないキーは保持されます。ブロックとエンティティの種類は `callbacks` も受け取ります。これはプラグインが代わりに処理するメソッドで、下で説明します。バイオームとダメージの種類の定義はそのまま保持されます。[エンチャント](#enchantments)はデータパックと同じコーデックで検証されます。
 
 ### 回転するブロック {#blocks-that-turn}
 
@@ -124,6 +124,54 @@ grant = ["registries"]
 ```
 
 長さの違うリストや、ブロックのステートにない数値を含むリストは `bad_argument` で拒否されます。定義に `properties` があれば `registry_register` が、なければ `block_states_register` が拒否します。ステートを与えられないブロックは回転しません。
+
+## エンチャント {#enchantments}
+
+`registries` 権限で、読み込み時に `Enchantment` を登録するか、データパックのフィールドを NBT にして `registry_register(REGISTRY_ENCHANTMENT, ...)` に渡します。サーバーが `effects` を実行します。この例ではさらに `events` と `world_write` を使い、相手にダメージが入らなくても攻撃を試みるたびにレベルごとに経験値を 1 ポイント与えます。
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchantments.{Enchantment, level_on}
+import calcite.kit.{Event, Part}
+
+@plugin(id: "runes", api: "1.42")
+pub struct Runes {
+    start: Start
+    study: Study
+}
+
+pub struct Start {}
+
+impl Part for Start {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let edge = Enchantment {
+            id: "runes:edge",
+            title: "Edge",
+            supported: ["#minecraft:swords"],
+            slots: ["mainhand"],
+            max_level: 3,
+            exclusive: ["minecraft:sharpness"],
+        }
+        _ = try edge.register(ctx)
+    }
+}
+
+@on("player_attack_entity")
+pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let slot = try ctx.player_selected_slot(player)
+    let held = try ctx.inventory_get(try ctx.player_inventory(player), slot)
+    let level = try level_on(ctx, held, "runes:edge")
+    if level > 0 { try ctx.player_give_experience(player, level) }
+}
+```
+
+剣を持って `/enchant @s runes:edge 2` を試してください。`level_on` は有効なレベルを、`stored_in` は保存されたレベルを読み、`book` はエンチャントの本を作ります。`Levels.of` は `ItemEdit` に合うコンポーネントを選びます。`Levels.set` の 0 は削除、1～255 は通常の上限や競合を無視したレベル指定です。スタックを作る前に `Levels.put` を呼びます。
+
+バニラクライアントには設定時に項目が届きます。エンチャントテーブルに出すにはデータパックで ID を `#minecraft:in_enchanting_table` に追加します。`bad_argument` が返ったら `last_error` を確認します。参照先が存在しない場合や ID が重複する場合はパックの読み込みが止まります。アイテムには名前が保存されるため、再起動後も同じ ID を使ってください。
+
+エンチャントを削除する再読み込みは拒否されます。起動時にプラグインやパックがない場合、既知のアイテムは有効なカスタムレベルを `custom_data` とは別の `calcite:inactive_enchantments` に保持します。定義を戻して保存済みアイテムを再度読み込むと効果が復活します。`ItemEdit` と `inventory_set` はスタックのコピー時にこのフィールドを保持します。新規作成では引き継がれません。アイテムの種類を削除したり古いサーバーに戻したりする前にバックアップしてください。
 
 ## コールバック {#callbacks}
 

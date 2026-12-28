@@ -105,7 +105,7 @@ grant = ["registries"]
 | `REGISTRY_MOB_EFFECT` | `category`，`beneficial`、`harmful` 或 `neutral`；`color`，`0xRRGGBB`；`instant`。 |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`，它在客户端 `map_decorations` 图集中的精灵图（默认是它自己的 ID）；`show_on_item_frame`，是否绘制在物品展示框里的地图上（默认 false）；`track_count`，是否计入 256 个标记的上限，超过后地图不再接受旗帜（默认 false）。用 [`live_map_mark`](live-instance.md#marks-on-maps) 把它的标记放到地图上。没有它的客户端不会收到这些标记。 |
 
-条目没有的键取默认值，宿主不认识的键会被保留。方块和实体类型还接受 `callbacks`，即插件为它们处理的方法，见下文。其他所有注册表（如生物群系、魔咒和伤害类型）按原样保存定义，即该条目的数据包内容；宿主不会检查它。
+条目没有的键取默认值，宿主不认识的键会被保留。方块和实体类型还接受 `callbacks`，即插件为它们处理的方法，见下文。生物群系和伤害类型的定义会原样保留。宿主使用与数据包相同的编解码器检查[魔咒](#enchantments)。
 
 ### 会旋转的方块 {#blocks-that-turn}
 
@@ -124,6 +124,54 @@ grant = ["registries"]
 ```
 
 长度不同的列表，或含有不属于该方块状态的数字的列表，会以 `bad_argument` 拒绝：定义中有 `properties` 时由 `registry_register` 拒绝，否则由 `block_states_register` 拒绝。从未获得状态的方块不会旋转。
+
+## 魔咒 {#enchantments}
+
+获得 `registries` 权限后，可在加载时注册 `Enchantment`，也可把数据包字段编码为 NBT 并传给 `registry_register(REGISTRY_ENCHANTMENT, ...)`。服务器会执行 `effects`。本例还用 `events` 和 `world_write` 在每次尝试攻击时按魔咒等级每级奖励 1 点经验，即使目标没有受到伤害。
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchantments.{Enchantment, level_on}
+import calcite.kit.{Event, Part}
+
+@plugin(id: "runes", api: "1.42")
+pub struct Runes {
+    start: Start
+    study: Study
+}
+
+pub struct Start {}
+
+impl Part for Start {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let edge = Enchantment {
+            id: "runes:edge",
+            title: "Edge",
+            supported: ["#minecraft:swords"],
+            slots: ["mainhand"],
+            max_level: 3,
+            exclusive: ["minecraft:sharpness"],
+        }
+        _ = try edge.register(ctx)
+    }
+}
+
+@on("player_attack_entity")
+pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let slot = try ctx.player_selected_slot(player)
+    let held = try ctx.inventory_get(try ctx.player_inventory(player), slot)
+    let level = try level_on(ctx, held, "runes:edge")
+    if level > 0 { try ctx.player_give_experience(player, level) }
+}
+```
+
+手持剑试试 `/enchant @s runes:edge 2`。`level_on` 读取生效的等级，`stored_in` 读取存储的等级，`book` 创建附魔书。`Levels.of` 为 `ItemEdit` 选择对应组件。`Levels.set` 以 0 移除魔咒，以 1 至 255 直接设置等级，忽略通常的上限和冲突。构建物品堆叠前调用 `Levels.put`。
+
+原版客户端在配置时收到条目。要在附魔台提供此魔咒，请用数据包将其 ID 加入 `#minecraft:in_enchanting_table`。收到 `bad_argument` 后查看 `last_error`。引用缺失或 ID 重复会导致数据包加载失败。物品按名称保存魔咒，重启后请沿用原 ID。
+
+移除魔咒的重载请求会被拒绝。若启动时缺少插件或数据包，已知物品会把有效的自定义等级保存在独立于 `custom_data` 的 `calcite:inactive_enchantments` 字段中。只有在定义恢复后再次读取已保存的物品，魔咒才会生效。`ItemEdit` 和 `inventory_set` 复制物品堆叠时会保留该字段。全新创建物品会丢弃它。移除物品类型或降级服务器前请备份。
 
 ## 回调 {#callbacks}
 

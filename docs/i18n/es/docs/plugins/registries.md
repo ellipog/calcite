@@ -105,7 +105,7 @@ Estas llamadas solo funcionan en la instancia global mientras se carga el plugin
 | `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` o `neutral`; `color`, `0xRRGGBB`; `instant`. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`, su sprite en el atlas `map_decorations` del cliente (por defecto su propio ID); `show_on_item_frame`, si se dibuja en un mapa puesto en un marco (por defecto false); `track_count`, si cuenta para las 256 decoraciones a partir de las cuales un mapa no acepta más estandartes (por defecto false). Sus marcas se ponen en los mapas con [`live_map_mark`](live-instance.md#marks-on-maps). A un cliente que no lo tiene no se le envían. |
 
-Las claves que una entrada no tiene toman su valor predeterminado, y las que el host no conoce se conservan. Los bloques y los tipos de entidad también aceptan `callbacks`, los métodos que su plugin maneja por ellos, más abajo. Todos los demás registros, como los biomas, los encantamientos y los tipos de daño, guardan la definición tal como se da, que es el contenido de la entrada en el paquete de datos; el host no la comprueba.
+Las claves que una entrada no tiene toman su valor predeterminado, y las que el host no conoce se conservan. Los bloques y los tipos de entidad también aceptan `callbacks`, los métodos que su plugin maneja por ellos, más abajo. Los biomas y tipos de daño conservan la definición tal como se da. El host comprueba los [encantamientos](#enchantments) con el mismo códec que un paquete de datos.
 
 ### Bloques que giran {#blocks-that-turn}
 
@@ -124,6 +124,54 @@ Cada una es un array de enteros con un número por cada estado del bloque, en el
 ```
 
 Una lista de otra longitud, o con un número que no es uno de los estados del bloque, se rechaza con `bad_argument`: en `registry_register` si la definición tiene las `properties`, y si no en `block_states_register`. Un bloque al que nunca se le dan estados no gira.
+
+## Encantamientos {#enchantments}
+
+Con `registries`, registra un `Enchantment` al cargar el plugin o pasa sus campos de paquete de datos en NBT a `registry_register(REGISTRY_ENCHANTMENT, ...)`. El servidor ejecuta sus `effects`. Aquí el plugin también usa `events` y `world_write` para dar un punto de experiencia por nivel en cada intento de ataque, aunque el objetivo no sufra daño.
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchantments.{Enchantment, level_on}
+import calcite.kit.{Event, Part}
+
+@plugin(id: "runes", api: "1.42")
+pub struct Runes {
+    start: Start
+    study: Study
+}
+
+pub struct Start {}
+
+impl Part for Start {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let edge = Enchantment {
+            id: "runes:edge",
+            title: "Edge",
+            supported: ["#minecraft:swords"],
+            slots: ["mainhand"],
+            max_level: 3,
+            exclusive: ["minecraft:sharpness"],
+        }
+        _ = try edge.register(ctx)
+    }
+}
+
+@on("player_attack_entity")
+pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let slot = try ctx.player_selected_slot(player)
+    let held = try ctx.inventory_get(try ctx.player_inventory(player), slot)
+    let level = try level_on(ctx, held, "runes:edge")
+    if level > 0 { try ctx.player_give_experience(player, level) }
+}
+```
+
+Prueba `/enchant @s runes:edge 2` con una espada en la mano. `level_on` lee los niveles activos, `stored_in` los almacenados y `book` crea un libro encantado. `Levels.of` elige el componente de un `ItemEdit`. Con `Levels.set`, 0 elimina el encantamiento y de 1 a 255 fija el nivel sin comprobar los límites normales ni los conflictos. Usa `Levels.put` antes de crear la pila.
+
+Los clientes de vanilla reciben la entrada al configurarse. Añade su ID a `#minecraft:in_enchanting_table` en un paquete de datos para que aparezca en la mesa. Consulta `last_error` tras `bad_argument`. Las referencias ausentes y los ID duplicados impiden cargar los paquetes. Los objetos guardan el nombre del encantamiento. Conserva su ID entre reinicios.
+
+Se rechaza una recarga que quite un encantamiento. Si al arrancar falta un plugin o paquete, un objeto conocido conserva los niveles personalizados válidos en `calcite:inactive_enchantments`, aparte de `custom_data`. No actúan hasta que se vuelva a leer el objeto guardado con la definición disponible. `ItemEdit` e `inventory_set` conservan el campo al copiar la pila. Crear un objeto nuevo lo descarta. Haz una copia de seguridad antes de quitar tipos de objeto o volver a servidores más antiguos.
 
 ## Callbacks {#callbacks}
 

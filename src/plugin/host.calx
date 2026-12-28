@@ -59,7 +59,7 @@ import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFAC
 import plugin.abi_v1.{FEATURE_LIVE, FEATURE_PLUGIN_EVENTS, FN_LIVE_EVENT, FN_HAS_FEATURE, PLUGIN_EVENT_BASE}
 
 import plugin.abi_v1.{DATA_OWNER_ENTITY, DATA_OWNER_PLAYER, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_PLAYER, TASK_OWNER_ENTITY, TASK_OWNER_PLAYER}
-import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
+import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
 import plugin.abi_v1.{EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_PLAYER_EXPERIENCE_GAIN, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.net_hooks.{CraftingTransfer, Declarations, FRAME_DIRECTION_CLOSED, FrameOp, MAX_CONN_STATE, MAX_FRAME_BODY, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable, valid_folder}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
@@ -91,6 +91,7 @@ import worldgen.features.{is_feature_type}
 import plugin.worldgen_selection.{Claim, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_SHUTDOWN, WORLDGEN_STAGE_OPS, WORLDGEN_TARGETS, valid_target}
 import registry.components.{CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs}
 import registry.item_views.{CUSTOM_DATA, has_marker}
+import registry.pending_enchantments.{INACTIVE}
 import registry.registries.{Registries, builtin_registries}
 import registry.streams.{Streams}
 import protocol.play.{Abilities as PlayerAbilities}
@@ -1047,7 +1048,7 @@ fn inventory_grant(player: u64, sequence: i64, payload: List<u8>, selected: u32,
             if n <= 0 { fail STATUS_BAD_ARGUMENT }
         }
         for (key, _) in fields {
-            if key != "id" and key != "count" and key != "components" { fail STATUS_BAD_ARGUMENT }
+            if key != "id" and key != "count" and key != "components" and key != INACTIVE { fail STATUS_BAD_ARGUMENT }
         }
         if let patch = fields.find("components") {
             let Tag.Compound(parts) = patch else fail STATUS_BAD_ARGUMENT
@@ -1169,7 +1170,7 @@ fn read_stack(item: List<u8>, codecs: Shared<ItemCodecs>?) -> (i32, Tag?) {
     if at != item.len() { return (STATUS_BAD_LAYOUT, none) }
     let Tag.Compound(m) = tag else return (STATUS_BAD_ARGUMENT, none)
     let stack = if let c = codecs {
-        let normalized = c.value.stack(tag, false) else return (STATUS_BAD_ARGUMENT, none)
+        let normalized = c.value.copied_stack(tag) else return (STATUS_BAD_ARGUMENT, none)
         normalized
     } else {
         if not m.contains("id") { return (STATUS_BAD_ARGUMENT, none) }
@@ -1605,7 +1606,7 @@ fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
     var drops = List<Tag>()
     for item in items {
         let Tag.Compound(_) = item else fail STATUS_BAD_ARGUMENT
-        let stack = codecs.value.stack(item, false) else fail STATUS_BAD_ARGUMENT
+        let stack = codecs.value.copied_stack(item) else fail STATUS_BAD_ARGUMENT
         if event == EVENT_BLOCK_BREAK and broken(stack, codecs.value) { fail STATUS_BAD_ARGUMENT }
         // A saved item has one more enclosing compound than the event list.
         if not stack.fits_depth(MAX_DEPTH - ENTITY_ITEM_DEPTH) { fail STATUS_BAD_ARGUMENT }
@@ -5421,7 +5422,7 @@ fn state_of(codec: StateCodec, text: String) -> u32? {
 // A restore plan's stack as `ItemStack.CODEC` writes it back, none where it doesn't read whole or
 // wouldn't fit in a dropped item (CAL-2537).
 fn plan_stack(codecs: ItemCodecs, stack: Tag) -> Tag? {
-    let normal = codecs.stack(stack, false) else return none
+    let normal = codecs.copied_stack(stack) else return none
     if not normal.fits_depth(MAX_DEPTH - ENTITY_ITEM_DEPTH) { return none }
     return some(normal)
 }
@@ -8906,7 +8907,15 @@ impl HostV1 for CoreHost {
         var e = s.value.registration()
         let plugin = s.value.bindings!.plugin
         let vanilla = s.value.bindings!.vanilla.copy()
-        let (status, h) = if let reg = mut e.value.load { reg.custom.register_budgeted(plugin, s.value.id, registry, name, definition, mut s.value.effect_left, vanilla, ((self.granted >> u64(CAP_MODDED_CLIENTS)) & 1) != 0) } else { panic("no load") }
+        let (status, h) = if let reg = mut e.value.load {
+            reg.custom.last_error.clear()
+            let made = reg.custom.register_budgeted(plugin, s.value.id, registry, name, definition, mut s.value.effect_left, vanilla, ((self.granted >> u64(CAP_MODDED_CLIENTS)) & 1) != 0)
+            if registry == REGISTRY_ENCHANTMENT and made.0 < 0 and not reg.custom.last_error.is_empty() {
+                s.value.error = "registry_register: {status_name(made.0)}: {reg.custom.last_error}".to_bytes()
+                s.value.said = true
+            }
+            made
+        } else { panic("no load") }
         if status == STATUS_OK {
             out = s.value.bindings!.handle(registry, h.index())
         }

@@ -16,6 +16,7 @@ import hash.ops.{hash_bool, hash_list, hash_map, hash_string, hash_tag}
 import json.gson.{JsonWriter, int_value, long_value}
 import json.tree.{Json, Member}
 import nbt.tag.{Tag, is_hidden, typed_number}
+import registry.pending_enchantments.{INACTIVE, copied_levels, read_saved_levels}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
@@ -143,6 +144,8 @@ pub struct Field {
     pub name: String
     pub of: usize
     pub need: Need
+    /// Marks the first field of an item stack or stack template.
+    pub stack: bool = false
 }
 
 /// Whether a field must be there, and what it is when it isn't.
@@ -380,6 +383,10 @@ impl Read {
 pub struct Refs {
     /// Network entries use compounds even for maps whose iteration order the server keeps.
     pub syncing: bool = false
+    /// Only the world's item reader may recover inactive enchantments.
+    pub saved_items: bool = false
+    /// A plugin can copy validated inactive levels but cannot activate them.
+    pub copied_items: bool = false
     pub needs_order: bool = false
     pub values: List<(usize, Identifier)>
     pub tags: List<(usize, Identifier)>
@@ -475,6 +482,8 @@ pub struct Codecs {
     /// does when it has no data-pack registries: an entry of a registry that isn't there fails
     /// as it's read, rather than keeping its ID for a registry the caller doesn't model.
     pub empty_access: bool = false
+    /// An enchantment may name a plugin's item before that item has been registered.
+    pub items_later: bool = false
     /// The registries the codecs read against, where they're the item codecs', which a text
     /// component's JSON written inside a codec, `flatRestrictedCodec`'s, writes an item's
     /// components and a dialog with, `RegistryOps.withParent(JsonOps.INSTANCE)` (CAL-1152).
@@ -1144,6 +1153,23 @@ impl Codecs {
     // puts them together, and there's a partial value only if every required field has one: an
     // optional field always has one.
     fn read_fields(self, fields: List<Field>, value: Json, members: List<Member>, r: Registries, refs: mut Refs, out: mut JavaHashMap<String, Tag>) -> Read {
+        if refs.copied_items and not fields.is_empty() and fields[0].stack {
+            match copied_levels(members, r) {
+                ok(some(levels)) => out.insert(String(INACTIVE), levels.copy()),
+                ok(none) => {},
+                err(message) => return Read.bad(message),
+            }
+        } else if refs.saved_items and not fields.is_empty() and fields[0].stack {
+            if let (live, pending) = read_saved_levels(members, r) {
+                let Json.Object(ready) = live else return Read.bad(self.not_map(live))
+                if let levels = pending { out.insert(String(INACTIVE), levels.copy()) }
+                return self.read_members(fields, live, ready, r, mut refs, mut out)
+            }
+        }
+        return self.read_members(fields, value, members, r, mut refs, mut out)
+    }
+
+    fn read_members(self, fields: List<Field>, value: Json, members: List<Member>, r: Registries, refs: mut Refs, out: mut JavaHashMap<String, Tag>) -> Read {
         var errors = List<String>()
         var whole = true
         for f in fields {
@@ -1393,7 +1419,11 @@ impl Codecs {
                 return Read.bad("Can't access registry {h.registry}")
             },
         }
-        return known(r.builtin[b], h, key)
+        let found = known(r.builtin[b], h, key)
+        if self.items_later and h.registry == "minecraft:item" and key.namespace != "minecraft" and not found.is_ok() {
+            return Read.ok(Tag.Str(key.to_string()))
+        }
+        return found
     }
 
     // A map whose keys pick their values' codecs, as `DispatchedMapCodec` reads one: each entry

@@ -105,7 +105,7 @@ These calls work only in the global instance while the plugin loads. `recipe_reg
 | `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` or `neutral`; `color`, `0xRRGGBB`; `instant`. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`, its sprite in the client's `map_decorations` atlas (default its own ID); `show_on_item_frame`, whether it's drawn on a map in a frame (default false); `track_count`, whether it counts toward the 256 decorations over which a map takes no more banners (default false). Marks of it are put on maps with [`live_map_mark`](live-instance.md#marks-on-maps). A client without it isn't sent them. |
 
-Keys an entry doesn't have take their defaults, and keys the host doesn't know are kept. Blocks and entity types also take `callbacks`, the methods their plugin handles for them, below. Every other registry, such as biomes, enchantments and damage types, keeps the definition as given, which is the entry's data pack contents; the host doesn't check it.
+Keys an entry doesn't have take their defaults, and keys the host doesn't know are kept. Blocks and entity types also take `callbacks`, the methods their plugin handles for them, below. Biomes and damage types keep the definition as given. The host checks [enchantments](#enchantments) with the same codec as a data pack.
 
 ### Blocks that turn
 
@@ -124,6 +124,54 @@ Each is an int array with one number for each of the block's states, in the orde
 ```
 
 A list of another length, or with a number that isn't one of the block's states, is refused with `bad_argument`: by `registry_register` where the definition has the `properties`, and else by `block_states_register`. A block that's never given states doesn't turn.
+
+## Enchantments
+
+With `registries`, register an `Enchantment` at load time or pass its data pack fields as NBT to `registry_register(REGISTRY_ENCHANTMENT, ...)`. The server runs its `effects`. The plugin can also supply its own behavior. Here `events` and `world_write` let it award one XP point per level on each attack attempt, even if the target takes no damage.
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchantments.{Enchantment, level_on}
+import calcite.kit.{Event, Part}
+
+@plugin(id: "runes", api: "1.42")
+pub struct Runes {
+    start: Start
+    study: Study
+}
+
+pub struct Start {}
+
+impl Part for Start {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let edge = Enchantment {
+            id: "runes:edge",
+            title: "Edge",
+            supported: ["#minecraft:swords"],
+            slots: ["mainhand"],
+            max_level: 3,
+            exclusive: ["minecraft:sharpness"],
+        }
+        _ = try edge.register(ctx)
+    }
+}
+
+@on("player_attack_entity")
+pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let slot = try ctx.player_selected_slot(player)
+    let held = try ctx.inventory_get(try ctx.player_inventory(player), slot)
+    let level = try level_on(ctx, held, "runes:edge")
+    if level > 0 { try ctx.player_give_experience(player, level) }
+}
+```
+
+Try `/enchant @s runes:edge 2` with a sword in hand. `level_on` reads active levels, `stored_in` reads stored levels and `book` makes an enchanted book. `Levels.of` chooses the right component for an `ItemEdit`. With `Levels.set`, zero removes a level and 1 to 255 sets it directly, bypassing ordinary limits and conflicts. Use `Levels.put` before building the stack.
+
+Vanilla clients receive the entry at configuration. Add its ID to `#minecraft:in_enchanting_table` in a data pack to offer it at the table. Check `last_error` after `bad_argument`. Missing references and duplicate pack IDs stop loading when packs are bound. Saved items refer to the enchantment by name. Keep its ID stable across restarts.
+
+A reload that removes an enchantment is refused. If a plugin or pack is missing at startup, a known item keeps valid custom levels in `calcite:inactive_enchantments`, separate from `custom_data`. They have no effect until the saved item is read again with the definition present. `ItemEdit` and `inventory_set` preserve this field when copying a stack. Creating a replacement from scratch discards it. Back up before removing item types or switching to older servers.
 
 ## Callbacks
 

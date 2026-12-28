@@ -105,7 +105,7 @@ Funkcja `id_resolve` wyszukuje po nazwie zarówno wpisy dodane przez wtyczki, ja
 | `REGISTRY_MOB_EFFECT` | `category` o wartości `beneficial`, `harmful` lub `neutral`, `color` w formacie `0xRRGGBB` oraz `instant`. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id` wskazuje grafikę w atlasie `map_decorations` klienta (domyślnie identyfikator samego wpisu). `show_on_item_frame` określa, czy znacznik jest widoczny na mapie w ramce (domyślnie nie). `track_count` określa, czy znacznik wlicza się do limitu 256 dekoracji, po przekroczeniu którego nie można już dodawać sztandarów do mapy (domyślnie nie). Aby umieścić taki znacznik na mapie, użyj [`live_map_mark`](live-instance.md#marks-on-maps). Klient, który nie zna tego typu, nie otrzymuje takich znaczników. |
 
-Jeśli we wpisie brakuje klucza, obowiązuje jego wartość domyślna. Host zachowuje też klucze, których nie rozpoznaje. Dla bloków i typów bytów możesz dodatkowo podać `callbacks`, czyli opisaną poniżej listę metod obsługiwanych przez wtyczkę. W pozostałych rejestrach, na przykład biomów, zaklęć i typów obrażeń, definicja ma taką samą zawartość jak wpis w paczce danych. Host zachowuje ją bez zmian i nie sprawdza jej poprawności.
+Jeśli we wpisie brakuje klucza, obowiązuje jego wartość domyślna. Host zachowuje też klucze, których nie rozpoznaje. Dla bloków i typów bytów możesz dodatkowo podać `callbacks`, czyli opisaną poniżej listę metod obsługiwanych przez wtyczkę. Biomy i typy obrażeń zachowują podaną definicję. Host sprawdza [zaklęcia](#enchantments) tym samym kodekiem co w paczkach danych.
 
 ### Obracanie i odbijanie bloków {#blocks-that-turn}
 
@@ -124,6 +124,54 @@ Każdy z tych kluczy zawiera tablicę liczb całkowitych, po jednej dla każdego
 ```
 
 Lista o niewłaściwej długości lub zawierająca numer, który nie odpowiada żadnemu stanowi bloku, powoduje błąd `bad_argument`. Jeśli definicja zawiera `properties`, błąd zwraca `registry_register`, a w przeciwnym razie `block_states_register`. Blok bez zdefiniowanych stanów się nie obraca.
+
+## Zaklęcia {#enchantments}
+
+Z uprawnieniem `registries` zarejestruj `Enchantment` podczas ładowania lub przekaż pola paczki danych jako NBT do `registry_register(REGISTRY_ENCHANTMENT, ...)`. Serwer wykonuje `effects`. W tym przykładzie wtyczka używa też `events` i `world_write`, aby przy każdej próbie ataku przyznać jeden punkt doświadczenia za poziom, nawet jeśli cel nie odniesie obrażeń.
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchantments.{Enchantment, level_on}
+import calcite.kit.{Event, Part}
+
+@plugin(id: "runes", api: "1.42")
+pub struct Runes {
+    start: Start
+    study: Study
+}
+
+pub struct Start {}
+
+impl Part for Start {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let edge = Enchantment {
+            id: "runes:edge",
+            title: "Edge",
+            supported: ["#minecraft:swords"],
+            slots: ["mainhand"],
+            max_level: 3,
+            exclusive: ["minecraft:sharpness"],
+        }
+        _ = try edge.register(ctx)
+    }
+}
+
+@on("player_attack_entity")
+pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let slot = try ctx.player_selected_slot(player)
+    let held = try ctx.inventory_get(try ctx.player_inventory(player), slot)
+    let level = try level_on(ctx, held, "runes:edge")
+    if level > 0 { try ctx.player_give_experience(player, level) }
+}
+```
+
+Trzymając miecz, wypróbuj `/enchant @s runes:edge 2`. Funkcja `level_on` odczytuje poziomy aktywne, `stored_in` zapisane, a `book` tworzy zaklętą książkę. `Levels.of` wybiera komponent dla `ItemEdit`. W `Levels.set` wartość 0 usuwa zaklęcie, a wartości od 1 do 255 ustawiają poziom bez sprawdzania zwykłych ograniczeń i konfliktów. Wywołaj `Levels.put` przed utworzeniem stosu.
+
+Klient bez modyfikacji dostaje wpis podczas konfiguracji. Dodaj ID do `#minecraft:in_enchanting_table` w paczce danych, aby udostępnić zaklęcie na stole do zaklinania. Po błędzie `bad_argument` sprawdź `last_error`. Brakujące odwołania i powtórzone ID zatrzymują ładowanie paczek. Przedmioty zapisują nazwę zaklęcia. Zachowaj to samo ID po ponownym uruchomieniu.
+
+Serwer odrzuca przeładowanie usuwające zaklęcie. Jeśli przy starcie brakuje wtyczki lub paczki, znany przedmiot zachowuje poprawne poziomy niestandardowych zaklęć w `calcite:inactive_enchantments`, oddzielnie od `custom_data`. Zaczną działać po ponownym wczytaniu zapisanego przedmiotu z dostępną definicją. `ItemEdit` i `inventory_set` zachowują pole podczas kopiowania stosu. Nowy przedmiot go nie przejmuje. Przed usunięciem typu przedmiotu lub powrotem do starszej wersji serwera zrób kopię zapasową.
 
 ## Funkcje zwrotne {#callbacks}
 

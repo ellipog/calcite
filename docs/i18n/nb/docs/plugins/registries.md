@@ -105,7 +105,7 @@ Disse kallene fungerer bare i den globale instansen mens pluginen lastes inn. `r
 | `REGISTRY_MOB_EFFECT` | `category` kan være `beneficial`, `harmful` eller `neutral`. Andre nøkler er `color` i formatet `0xRRGGBB` og `instant`. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id` er spriten i klientens `map_decorations`-atlas (standard er typens egen ID), `show_on_item_frame` avgjør om den tegnes på et kart i en ramme (standard false), og `track_count` avgjør om den teller med mot de 256 dekorasjonene et kart kan ha før det ikke tar imot flere bannere (standard false). Merker av typen settes på kart med [`live_map_mark`](live-instance.md#marks-on-maps). En klient uten typen får dem ikke tilsendt. |
 
-Utelatte nøkler får standardverdier, og ukjente nøkler beholdes. Blokker og entitetstyper godtar også `callbacks` med metodene pluginen håndterer for dem, som beskrevet nedenfor. Alle andre registre, blant annet biomer, enchantments og skadetyper, beholder definisjonen uendret som oppføringens innhold i en datapack. Hosten kontrollerer den ikke.
+Utelatte nøkler får standardverdier, og ukjente nøkler beholdes. Blokker og entitetstyper godtar også `callbacks` med metodene pluginen håndterer for dem, som beskrevet nedenfor. Biomer og skadetyper beholder definisjonen uendret. Hosten sjekker [enchantments](#enchantments) med samme kodek som for en datapack.
 
 ### Blokker som snur seg {#blocks-that-turn}
 
@@ -124,6 +124,54 @@ Hver av dem er en heltallstabell med ett tall for hver av blokkens tilstander, i
 ```
 
 En liste med feil lengde, eller med et tall som ikke er en av blokkens tilstander, avvises med `bad_argument`: av `registry_register` når definisjonen har `properties`, og ellers av `block_states_register`. En blokk som aldri får tilstander, snur seg ikke.
+
+## Enchantments {#enchantments}
+
+Med `registries` registrerer du en `Enchantment` under lasting eller sender feltene fra en datapack som NBT til `registry_register(REGISTRY_ENCHANTMENT, ...)`. Serveren kjører `effects`. Her bruker pluginen også `events` og `world_write` til å gi ett erfaringspoeng per nivå ved hvert angrepsforsøk, selv når målet ikke tar skade.
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchantments.{Enchantment, level_on}
+import calcite.kit.{Event, Part}
+
+@plugin(id: "runes", api: "1.42")
+pub struct Runes {
+    start: Start
+    study: Study
+}
+
+pub struct Start {}
+
+impl Part for Start {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let edge = Enchantment {
+            id: "runes:edge",
+            title: "Edge",
+            supported: ["#minecraft:swords"],
+            slots: ["mainhand"],
+            max_level: 3,
+            exclusive: ["minecraft:sharpness"],
+        }
+        _ = try edge.register(ctx)
+    }
+}
+
+@on("player_attack_entity")
+pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let slot = try ctx.player_selected_slot(player)
+    let held = try ctx.inventory_get(try ctx.player_inventory(player), slot)
+    let level = try level_on(ctx, held, "runes:edge")
+    if level > 0 { try ctx.player_give_experience(player, level) }
+}
+```
+
+Prøv `/enchant @s runes:edge 2` med et sverd i hånden. `level_on` leser aktive nivåer, `stored_in` leser lagrede nivåer og `book` lager en fortryllet bok. `Levels.of` velger komponenten for en `ItemEdit`. Med `Levels.set` fjerner 0 fortryllelsen, mens 1 til 255 angir nivået uten å sjekke vanlige grenser og konflikter. Bruk `Levels.put` før du bygger stabelen.
+
+Vanilla-klienter får oppføringen under konfigurasjonen. Legg ID-en i `#minecraft:in_enchanting_table` i en datapack for å tilby fortryllelsen ved bordet. Sjekk `last_error` etter `bad_argument`. Manglende referanser og dupliserte ID-er stopper lastingen av pakkene. Gjenstander lagrer navnet på fortryllelsen. Behold samme ID etter omstart.
+
+En omlasting som fjerner en fortryllelse, blir avvist. Mangler en plugin eller pakke ved oppstart, beholder en kjent gjenstand gyldige egendefinerte nivåer i `calcite:inactive_enchantments`, atskilt fra `custom_data`. De virker først når gjenstanden leses fra lagringen igjen med definisjonen på plass. `ItemEdit` og `inventory_set` beholder feltet ved kopiering. En helt ny gjenstand får det ikke. Ta sikkerhetskopi før du fjerner gjenstandstyper eller bytter til en eldre server.
 
 ## Callbacks {#callbacks}
 
