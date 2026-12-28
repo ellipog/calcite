@@ -239,27 +239,32 @@ Inscreva-se em `virtual_interact` para receber ataques e usos nas entidades fals
 
 Uma entidade falsa do tipo `player` é um jogador falso, como um lojista. Precisa do Calcite 1.2. Um servidor mais antigo responde com `bad_argument`.
 
+`calcite.kit.FakeEntity` monta a especificação. Para uma atualização, comece com um vazio e passe só o que muda.
+
 ```calx
 import calcite.{AbiError, REGISTRY_ITEM, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
-import calcite.kit.{Source, from_bytes, to_bytes}
-import std.nbt.{Tag}
+import calcite.kit.{FakeEntity, Source}
 
 // Shows the player who ran the command a guard only they see, with their own skin and a sword.
 fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
     let player = src.player() else fail AbiError { code: -1 }
-    var spec = LinkedMap<String, Tag>()
-    spec.insert(String("world"), Tag.String(String("overworld")))
-    spec.insert(String("type"), Tag.String(String("player")))
-    spec.insert(String("pos"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
-    spec.insert(String("name"), Tag.String(String("Guard")))
-    spec.insert(String("skin"), try from_bytes(try ctx.player_skin(player)))
+    var guard = FakeEntity.player("Guard")
+    guard.place(x, y, z, "overworld")
+    guard.look(16)
+    try guard.skin(try ctx.player_skin(player))
     let sword = try ctx.item_make(try ctx.id_resolve(REGISTRY_ITEM, "minecraft:iron_sword"), 1, [])
-    var equipment = LinkedMap<String, Tag>()
-    equipment.insert(String("mainhand"), try from_bytes(sword))
-    spec.insert(String("equipment"), Tag.Compound(equipment))
-    let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, to_bytes(Tag.Compound(spec)))
+    try guard.wear("mainhand", sword)
+    let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, guard.bytes())
     try ctx.virtual_show(o, player)
     return o
+}
+
+// Has the guard step to a place and swing its sword.
+fn strike(ctx: RegionCtx, guard: VirtualObject, x: f64, y: f64, z: f64) ! AbiError {
+    var step = FakeEntity {}
+    step.place(x, y, z)
+    step.animate("swing_main_hand")
+    try ctx.virtual_update(guard, step.bytes())
 }
 ```
 
