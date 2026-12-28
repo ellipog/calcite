@@ -1,0 +1,511 @@
+/// Anvils, grindstones, smithing tables and enchanting tables at work, for handlers of `anvil_prepare`,
+/// `grindstone_prepare`, `smithing_prepare`, `enchanting_prepare` and `enchanting_apply`. Each view reads its event once. What a
+/// handler sets is checked there and then, shown to the player and to the handlers after it, and is
+/// what the menu gives.
+module enchanting
+
+import calcite.{AbiError, BlockPos, EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANTING_PREPARE, EVENT_GRINDSTONE_PREPARE, EVENT_SMITHING_PREPARE, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT}
+import item_nbt.{item_bytes}
+import items.{ItemEdit, edit_item}
+import kit.{Event, one_tag, to_bytes}
+import std.nbt.{Tag}
+
+fn number(e: Event, name: str) -> i32 ! AbiError {
+    let value = e.get<i32>(name) else fail AbiError { code: STATUS_BAD_LAYOUT }
+    return value
+}
+
+fn stack(ctx: RegionCtx, tag: Tag?) -> ItemEdit? ! AbiError {
+    let item = tag else return none
+    return some(try edit_item(ctx, try item_bytes(item)))
+}
+
+fn kept(e: Event, name: str) -> Tag? {
+    let tag = e.fields.find(name) else return none
+    return some(tag.copy())
+}
+
+fn who(e: Event) -> Player ! AbiError {
+    let player = e.player("player") else fail AbiError { code: STATUS_BAD_LAYOUT }
+    return player
+}
+
+/// What an anvil makes of its two stacks and the name typed.
+pub struct AnvilWork {
+    pub player: Player
+    pub pos: BlockPos? = none
+    /// The name typed, empty for none.
+    pub name: String = String()
+    first: Tag? = none
+    second: Tag? = none
+    made: Tag? = none
+    whole: Tag? = none
+    whole_cost: i32 = 0
+    levels: i32 = 0
+    used: i32 = 0
+    most: i32 = 40
+}
+
+impl AnvilWork {
+    /// The work `anvil_prepare` tells of.
+    pub fn read(e: Event) -> AnvilWork ! AbiError {
+        if e.id != EVENT_ANVIL_PREPARE { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        var work = AnvilWork { player: try who(e), pos: e.get("pos") }
+        if let Tag.String(typed) = e.fields.find("name") { work.name = typed.copy() }
+        work.first = kept(e, "first")
+        work.second = kept(e, "second")
+        work.made = kept(e, "result")
+        work.whole = kept(e, "uncapped")
+        if work.whole != none { work.whole_cost = try number(e, "uncapped_cost") }
+        work.levels = try number(e, "cost")
+        work.used = try number(e, "materials")
+        work.most = try number(e, "limit")
+        return work
+    }
+
+    /// The stack in the first slot.
+    pub fn input(self, ctx: RegionCtx) -> ItemEdit ! AbiError {
+        let item = try stack(ctx, self.first.copy()) else fail AbiError { code: STATUS_BAD_LAYOUT }
+        return item
+    }
+
+    /// The stack in the second slot.
+    pub fn addition(self, ctx: RegionCtx) -> ItemEdit? ! AbiError { return try stack(ctx, self.second.copy()) }
+
+    /// What it makes as things stand, at `cost` levels. It isn't offered at `limit` or more.
+    pub fn result(self, ctx: RegionCtx) -> ItemEdit? ! AbiError { return try stack(ctx, self.made.copy()) }
+
+    /// Levels the result costs.
+    pub fn cost(self) -> i32 { return self.levels }
+
+    /// How many of the second stack the result uses.
+    pub fn materials(self) -> i32 { return self.used }
+
+    /// The cost from which it's too expensive.
+    pub fn limit(self) -> i32 { return self.most }
+
+    /// Makes `item` for `cost` levels, 0 for a free one, and `materials` of the second stack. The
+    /// first stack is used up whole.
+    pub fn make(mut self, ctx: RegionCtx, item: ItemEdit, cost: i32, materials: i32) ! AbiError {
+        try self.set_result(ctx, item)
+        try self.set_cost(ctx, cost)
+        try self.set_materials(ctx, materials)
+    }
+
+    /// Makes `item` for what it costs and uses already.
+    pub fn set_result(mut self, ctx: RegionCtx, item: ItemEdit) ! AbiError {
+        let bytes = try item.build(ctx)
+        try ctx.event_set_field("result", bytes)
+        self.made = some(try one_tag(bytes))
+    }
+
+    pub fn set_cost(mut self, ctx: RegionCtx, levels: i32) ! AbiError {
+        try ctx.event_set_field("cost", to_bytes(Tag.Int(levels)))
+        self.levels = levels
+    }
+
+    pub fn set_materials(mut self, ctx: RegionCtx, count: i32) ! AbiError {
+        try ctx.event_set_field("materials", to_bytes(Tag.Int(count)))
+        self.used = count
+    }
+
+    /// Lets it cost up to one level less than `limit`. The player's client still calls 40 and more
+    /// too expensive, though it takes the result: its tooltip says what it costs.
+    pub fn set_limit(mut self, ctx: RegionCtx, limit: i32) ! AbiError {
+        try ctx.event_set_field("limit", to_bytes(Tag.Int(limit)))
+        self.most = limit
+    }
+
+    /// Lets enchantments go past their highest levels, and says whether that changed anything.
+    /// The uncapped cost can exceed 32767. This sets it to at most 32767.
+    pub fn lift_caps(mut self, ctx: RegionCtx) -> bool ! AbiError {
+        let whole = self.whole.copy() else return false
+        try ctx.event_set_field("result", try item_bytes(whole))
+        self.made = some(whole)
+        let cost = self.whole_cost.min(32767)
+        try self.set_cost(ctx, cost)
+        return true
+    }
+
+    /// Makes nothing.
+    pub fn refuse(ctx: RegionCtx) ! AbiError { try Event.cancel(ctx, true) }
+}
+
+/// What a grindstone makes of what's in it.
+pub struct GrindstoneWork {
+    pub player: Player
+    pub pos: BlockPos? = none
+    first: Tag? = none
+    second: Tag? = none
+    made: Tag? = none
+    least: i32 = 0
+    most: i32 = 0
+}
+
+impl GrindstoneWork {
+    /// The work `grindstone_prepare` tells of.
+    pub fn read(e: Event) -> GrindstoneWork ! AbiError {
+        if e.id != EVENT_GRINDSTONE_PREPARE { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        var work = GrindstoneWork { player: try who(e), pos: e.get("pos") }
+        work.first = kept(e, "first")
+        work.second = kept(e, "second")
+        work.made = kept(e, "result")
+        work.least = try number(e, "xp_min")
+        work.most = try number(e, "xp_max")
+        return work
+    }
+
+    /// The stack in the upper slot.
+    pub fn upper(self, ctx: RegionCtx) -> ItemEdit? ! AbiError { return try stack(ctx, self.first.copy()) }
+
+    /// The stack in the lower slot.
+    pub fn lower(self, ctx: RegionCtx) -> ItemEdit? ! AbiError { return try stack(ctx, self.second.copy()) }
+
+    /// What it makes as things stand.
+    pub fn result(self, ctx: RegionCtx) -> ItemEdit? ! AbiError { return try stack(ctx, self.made.copy()) }
+
+    /// The least and most experience taking the result drops.
+    pub fn experience(self) -> (i32, i32) { return (self.least, self.most) }
+
+    /// Makes `item`. Both stacks are used up whole.
+    pub fn set_result(mut self, ctx: RegionCtx, item: ItemEdit) ! AbiError {
+        let bytes = try item.build(ctx)
+        try ctx.event_set_field("result", bytes)
+        self.made = some(try one_tag(bytes))
+    }
+
+    /// Drops from `least` to `most` experience, drawn evenly as the result's taken.
+    pub fn set_experience(mut self, ctx: RegionCtx, least: i32, most: i32) ! AbiError {
+        if least > most { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        try ctx.event_set_field("xp_min", to_bytes(Tag.Int(least)))
+        try ctx.event_set_field("xp_max", to_bytes(Tag.Int(most)))
+        self.least = least
+        self.most = most
+    }
+
+    /// Makes nothing.
+    pub fn refuse(ctx: RegionCtx) ! AbiError { try Event.cancel(ctx, true) }
+}
+
+/// A matching smithing recipe, the stacks it works on and the price for one result.
+pub struct SmithingWork {
+    pub player: Player
+    pub pos: BlockPos? = none
+    /// The matched recipe, if any. Today only matches reach the handler.
+    pub recipe: String? = none
+    pattern: Tag? = none
+    input: Tag? = none
+    extra: Tag? = none
+    made: Tag? = none
+    templates: i32 = 0
+    additions: i32 = 0
+}
+
+impl SmithingWork {
+    /// Reads the current proposal in `smithing_prepare`, including earlier handlers' edits.
+    pub fn read(e: Event) -> SmithingWork ! AbiError {
+        if e.id != EVENT_SMITHING_PREPARE { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        var work = SmithingWork { player: try who(e), pos: e.get("pos") }
+        if let recipe = e.fields.find("recipe") {
+            let Tag.String(id) = recipe else fail AbiError { code: STATUS_BAD_LAYOUT }
+            work.recipe = some(id.copy())
+        }
+        work.pattern = kept(e, "template")
+        work.input = kept(e, "base")
+        work.extra = kept(e, "addition")
+        work.made = kept(e, "result")
+        work.templates = try number(e, "template_cost")
+        work.additions = try number(e, "addition_cost")
+        return work
+    }
+
+    /// The template, if this recipe needs one.
+    pub fn template(self, ctx: RegionCtx) -> ItemEdit? ! AbiError { return try stack(ctx, self.pattern.copy()) }
+
+    /// The base. One is always consumed.
+    pub fn base(self, ctx: RegionCtx) -> ItemEdit ! AbiError {
+        let item = try stack(ctx, self.input.copy()) else fail AbiError { code: STATUS_BAD_LAYOUT }
+        return item
+    }
+
+    /// The addition, if this recipe needs one.
+    pub fn addition(self, ctx: RegionCtx) -> ItemEdit? ! AbiError { return try stack(ctx, self.extra.copy()) }
+
+    /// The result, or none if a handler cleared it.
+    pub fn result(self, ctx: RegionCtx) -> ItemEdit? ! AbiError { return try stack(ctx, self.made.copy()) }
+
+    /// How many templates and additions taking this result will use.
+    pub fn costs(self) -> (i32, i32) { return (self.templates, self.additions) }
+
+    /// Replaces the result.
+    pub fn set_result(mut self, ctx: RegionCtx, item: ItemEdit) ! AbiError {
+        let bytes = try item.build(ctx)
+        try ctx.event_set_field("result", bytes)
+        self.made = some(try one_tag(bytes))
+    }
+
+    /// Clears the result. A later handler can still set a new one.
+    pub fn clear_result(mut self, ctx: RegionCtx) ! AbiError {
+        try ctx.event_set_field("result", [])
+        self.made = none
+    }
+
+    /// Uses this many templates, from zero to the number in the slot.
+    pub fn set_template_cost(mut self, ctx: RegionCtx, count: i32) ! AbiError {
+        try ctx.event_set_field("template_cost", to_bytes(Tag.Int(count)))
+        self.templates = count
+    }
+
+    /// Uses this many additions, from zero to the number in the slot.
+    pub fn set_addition_cost(mut self, ctx: RegionCtx, count: i32) ! AbiError {
+        try ctx.event_set_field("addition_cost", to_bytes(Tag.Int(count)))
+        self.additions = count
+    }
+
+    /// Leaves no result to take.
+    pub fn refuse(ctx: RegionCtx) ! AbiError { try Event.cancel(ctx, true) }
+}
+
+fn levels_of(tag: Tag?) -> List<(String, i32)> {
+    var out = List<(String, i32)>()
+    if let Tag.Compound(levels) = tag {
+        for (id, value) in levels {
+            if let Tag.Int(level) = value { out.push((id.copy(), level)) }
+        }
+    }
+    return out
+}
+
+fn as_levels(list: List<(String, i32)>) -> Tag {
+    var out = LinkedMap<String, Tag>()
+    for (id, level) in list { out.insert(full_id(id), Tag.Int(level)) }
+    return Tag.Compound(out)
+}
+
+fn full_id(id: String) -> String { return if id.contains(":") { id.copy() } else { "minecraft:{id}" } }
+
+// `list` with `id` at `level`, or without it at 0.
+fn with_level(list: List<(String, i32)>, id: String, level: i32) -> List<(String, i32)> {
+    let name = full_id(id)
+    var out = List<(String, i32)>()
+    var found = false
+    for (had, was) in list {
+        if full_id(had) != name {
+            out.push((had.copy(), was))
+        } else if level != 0 {
+            out.push((name.copy(), level))
+            found = true
+        }
+    }
+    if not found and level != 0 { out.push((name, level)) }
+    return out
+}
+
+/// What the player is shown of an offer.
+pub enum Clue {
+    /// One of the enchantments it gives, picked by the server.
+    Any
+    /// Nothing. The client then shows no tooltip for the offer at all.
+    Hidden
+    /// This enchantment at this level, whether it's given or not.
+    Shown(String, i32)
+}
+
+/// One of an enchanting table's three offers.
+pub struct Offer {
+    /// The level it asks for. 0 is no offer.
+    pub required_level: i32 = 0
+    /// Everything it gives, by ID and level.
+    pub enchantments: List<(String, i32)> = []
+    pub clue: Clue
+}
+
+impl Offer {
+    /// An offer of `enchantments` for a player of level `required_level`, with one of them for its clue.
+    pub fn new(required_level: i32, enchantments: List<(String, i32)>) -> Offer { return Offer { required_level: required_level, enchantments: enchantments.copy(), clue: Clue.Any } }
+
+    /// Gives `id` at `level` too, or at that level where it's given already. 0 takes it out.
+    pub fn enchant(mut self, id: String, level: i32) { self.enchantments = with_level(self.enchantments, id, level) }
+
+    fn tag(self) -> Tag {
+        var out = LinkedMap<String, Tag>()
+        out.insert("required_level", Tag.Int(self.required_level))
+        out.insert("enchantments", as_levels(self.enchantments))
+        match self.clue {
+            Clue.Any => {},
+            Clue.Hidden => out.insert("clue", Tag.String(String())),
+            Clue.Shown(id, level) => {
+                out.insert("clue", Tag.String(full_id(id)))
+                out.insert("clue_level", Tag.Int(level))
+            },
+        }
+        return Tag.Compound(out)
+    }
+}
+
+// The level of `id` in `list`, 0 without it.
+fn level_in(list: List<(String, i32)>, id: String) -> i32 {
+    for (had, level) in list { if full_id(had) == full_id(id) { return level } }
+    return 0
+}
+
+// `next` in the place of `was`: a clue left as it was follows what's given where it no longer is.
+fn following(was: Offer, next: Offer) -> Offer {
+    var out = next.copy()
+    let Clue.Shown(id, level) = next.clue else return out
+    let Clue.Shown(old, had) = was.clue else return out
+    let now = level_in(next.enchantments, id)
+    if full_id(id) != full_id(old) or level != had or now == level or level_in(was.enchantments, id) != level { return out }
+    out.clue = if now > 0 { Clue.Shown(id.copy(), now) } else { Clue.Any }
+    return out
+}
+
+/// The offers an enchanting table makes for the item in it.
+pub struct TableOffers {
+    pub player: Player
+    pub pos: BlockPos? = none
+    /// Whether vanilla enchants the item at a table.
+    pub enchantable: bool = false
+    /// Bookshelves that reach the table, of which vanilla counts 15.
+    pub shelves: i32 = 0
+    /// Lapis lazuli in the table.
+    pub lapis: i32 = 0
+    pub seed: i32 = 0
+    stack: Tag? = none
+    rows: List<Offer> = []
+}
+
+impl TableOffers {
+    /// The offers `enchanting_prepare` tells of.
+    pub fn read(e: Event) -> TableOffers ! AbiError {
+        if e.id != EVENT_ENCHANTING_PREPARE { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        let enchantable = e.get<bool>("enchantable") else fail AbiError { code: STATUS_BAD_LAYOUT }
+        var out = TableOffers { player: try who(e), pos: e.get("pos"), enchantable: enchantable }
+        out.shelves = try number(e, "shelves")
+        out.lapis = try number(e, "lapis")
+        out.seed = try number(e, "seed")
+        out.stack = kept(e, "item")
+        let Tag.List(rows) = kept(e, "offers") ?? Tag.End else fail AbiError { code: STATUS_BAD_LAYOUT }
+        for row in rows {
+            let Tag.Compound(m) = row else fail AbiError { code: STATUS_BAD_LAYOUT }
+            let Tag.Int(required_level) = m.find("required_level") else fail AbiError { code: STATUS_BAD_LAYOUT }
+            let gives = m.find("enchantments") else fail AbiError { code: STATUS_BAD_LAYOUT }
+            var offer = Offer.new(required_level, levels_of(some(gives.copy())))
+            if let Tag.String(id) = m.find("clue") {
+                offer.clue = Clue.Hidden
+                if let Tag.Int(level) = m.find("clue_level") { offer.clue = Clue.Shown(id.copy(), level) }
+            }
+            out.rows.push(offer)
+        }
+        if out.rows.len() != 3 { fail AbiError { code: STATUS_BAD_LAYOUT } }
+        return out
+    }
+
+    /// The item in the table.
+    pub fn item(self, ctx: RegionCtx) -> ItemEdit ! AbiError {
+        let item = try stack(ctx, self.stack.copy()) else fail AbiError { code: STATUS_BAD_LAYOUT }
+        return item
+    }
+
+    /// The offer `button`, 0 to 2 from top to bottom.
+    pub fn offer(self, button: i32) -> Offer ! AbiError {
+        if button < 0 or button > 2 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        return self.rows[usize.wrap(button)].copy()
+    }
+
+    /// Puts `offer` in the place of the offer `button`. Changing what an offer gives and leaving its
+    /// clue has the clue follow: it's always something it gives.
+    pub fn set_offer(mut self, ctx: RegionCtx, button: i32, offer: Offer) ! AbiError {
+        if button < 0 or button > 2 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        let next = following(self.rows[usize.wrap(button)], offer)
+        var rows = List<Tag>()
+        for n in 0usize..3 { rows.push(if n == usize.wrap(button) { next.tag() } else { self.rows[n].tag() }) }
+        try ctx.event_set_field("offers", to_bytes(Tag.List(rows)))
+        self.rows[usize.wrap(button)] = next
+    }
+
+    /// Takes the offer `button` away.
+    pub fn remove(mut self, ctx: RegionCtx, button: i32) ! AbiError { try self.set_offer(ctx, button, Offer.new(0, [])) }
+
+    /// Makes no offers.
+    pub fn refuse(ctx: RegionCtx) ! AbiError { try Event.cancel(ctx, true) }
+}
+
+/// An item about to be enchanted at a table.
+pub struct TableEnchant {
+    pub player: Player
+    pub pos: BlockPos? = none
+    /// The offer, 0 to 2 from top to bottom.
+    pub button: i32 = 0
+    /// The level the offer asks for.
+    pub required_level: i32 = 0
+    /// The enchantment and level the player was shown, none for none.
+    pub clue: (String, i32)? = none
+    stack: Tag? = none
+    puts: List<(String, i32)> = []
+    takes: i32 = 0
+    uses: i32 = 0
+}
+
+impl TableEnchant {
+    /// What `enchanting_apply` tells of.
+    pub fn read(e: Event) -> TableEnchant ! AbiError {
+        if e.id != EVENT_ENCHANTING_APPLY { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        var out = TableEnchant { player: try who(e), pos: e.get("pos") }
+        out.button = try number(e, "button")
+        out.required_level = try number(e, "required_level")
+        out.takes = try number(e, "levels")
+        out.uses = try number(e, "lapis")
+        out.stack = kept(e, "item")
+        out.puts = levels_of(kept(e, "enchantments"))
+        if let Tag.String(id) = e.fields.find("clue") { out.clue = some((id.copy(), try number(e, "clue_level"))) }
+        return out
+    }
+
+    /// The item as it is before.
+    pub fn item(self, ctx: RegionCtx) -> ItemEdit ! AbiError {
+        let item = try stack(ctx, self.stack.copy()) else fail AbiError { code: STATUS_BAD_LAYOUT }
+        return item
+    }
+
+    /// Everything put on it, by ID and level.
+    pub fn enchantments(self) -> List<(String, i32)> { return self.puts.copy() }
+
+    /// Levels it takes.
+    pub fn levels(self) -> i32 { return self.takes }
+
+    /// Lapis lazuli it takes.
+    pub fn lapis(self) -> i32 { return self.uses }
+
+    /// Enchants `item` in its place, one item.
+    pub fn set_item(mut self, ctx: RegionCtx, item: ItemEdit) ! AbiError {
+        let bytes = try item.build(ctx)
+        try ctx.event_set_field("item", bytes)
+        self.stack = some(try one_tag(bytes))
+    }
+
+    /// Puts `enchantments` on it and nothing else.
+    pub fn set_enchantments(mut self, ctx: RegionCtx, enchantments: List<(String, i32)>) ! AbiError {
+        try ctx.event_set_field("enchantments", to_bytes(as_levels(enchantments)))
+        self.puts = enchantments.copy()
+    }
+
+    /// Puts `id` on it at `level` too, or at that level where it's put on already. 0 leaves it out.
+    pub fn enchant(mut self, ctx: RegionCtx, id: String, level: i32) ! AbiError {
+        let puts = with_level(self.puts, id, level)
+        try self.set_enchantments(ctx, puts)
+    }
+
+    pub fn set_levels(mut self, ctx: RegionCtx, levels: i32) ! AbiError {
+        try ctx.event_set_field("levels", to_bytes(Tag.Int(levels)))
+        self.takes = levels
+    }
+
+    pub fn set_lapis(mut self, ctx: RegionCtx, count: i32) ! AbiError {
+        try ctx.event_set_field("lapis", to_bytes(Tag.Int(count)))
+        self.uses = count
+    }
+
+    /// Enchants nothing and takes nothing.
+    pub fn refuse(ctx: RegionCtx) ! AbiError { try Event.cancel(ctx, true) }
+}

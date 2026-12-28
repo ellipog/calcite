@@ -1290,3 +1290,40 @@ int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const 
 | `channel` | `str` | プラグインが登録したプレイ用チャンネル。 |
 
 成功時は 0 を返します。
+
+## player_enchantment_seed
+
+エンチャントテーブルがプレイヤーへの候補を作るときに使うシードを読み取ります。エンチャントするたびに変わります。保留中の変更は含みません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 447 | 1.61 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+
+結果: `i32`. シード。
+
+## player_set_enchantment_seed
+
+呼び出しに成功すると、エンチャントテーブルがプレイヤーへの候補を作るときに使うシードを設定します。開いているテーブルは、次のティックで候補を作り直します。アイテム、シード、本棚が同じなら候補は常に同じです。すでに同じシードなら何も変わりません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 448 | 1.61 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `seed` | `i32` | シード。0 で保存されたプレイヤーには、次に参加したときランダムなシードが割り当てられます。 |
+
+成功時は 0 を返します。

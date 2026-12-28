@@ -1,0 +1,446 @@
+/// `network.toml`: the servers behind one port, and how each is set up (`docs/network-design.md`).
+///
+///     entry = "lobby"                 # who takes the players that join
+///     motd = "Our servers"            # what the server list shows, with `icon`, a picture beside this file
+///
+///     [defaults]                      # every server
+///     view-distance = 10
+///
+///     [profiles.calm]                 # any name, for as many servers as like
+///     idle = true
+///     gamemode = "adventure"
+///
+///     [servers.lobby]
+///     profile = "calm"
+///
+///     [servers.survival]
+///     difficulty = "hard"
+///     rules = { keep_inventory = true }
+///
+/// - **What wins.** What `[defaults]` says, then the server's profile over it, then the server itself:
+///   each setting by itself, so a server changes one of its profile's and keeps the rest.
+/// - **A setup**, which all three are, has any setting of server.properties and calcite.properties by its
+///   name, which no two of them share, `rules`, game rules by vanilla's names, `idle` and `tick-rate`. Those
+///   of server.properties can be in a table `settings` too, and those of calcite.properties in `calcite`.
+/// - **Read whole, and checked whole**, before anything's written or started: every problem is said at
+///   once, with where it is.
+module server.network_file
+
+import java.properties.{Properties}
+import server.config.{default_text}
+import server.properties.{settled}
+import std.toml
+import std.toml.{Toml}
+import world.game_rule_map.{rule_enabled, rule_is_number, rule_range}
+
+/// The file's name, in the folder Calcite's started in.
+pub const NETWORK_FILE: str = "network.toml"
+
+/// What the console calls the network itself, so no server is called that.
+pub const NETWORK_ITSELF: str = "network"
+
+/// What a player goes to has at most this many characters in its ID, which is its folder's name.
+const LONGEST_ID: usize = 32
+
+// Those that are the network's: the same for every server, or its own to say.
+const OURS: [(str, str); 3] = [("server-port", "port"), ("server-ip", "ip"), ("online-mode", "online-mode")]
+const OURS_CALCITE: [str; 5] = ["velocity-forwarding", "velocity-secret", "crash-guard", "crash-keep-players", "record-inputs"]
+
+// What server.properties's `rcon.port` and the like start with, which TOML reads as a `port` in a table.
+const DOTTED: [str; 2] = ["rcon", "query"]
+
+// Vanilla writes these another way than they're read, which isn't a mistake in them.
+const REWRITTEN: [str; 2] = ["generator-settings", "level-type"]
+
+/// How fast a server ticks at most, as `tick rate` has it.
+const FASTEST: f64 = 10000.0
+
+/// How a server is set up: what `[defaults]`, a profile or a server says, or all of them together.
+pub struct Setup {
+    /// server.properties's, calcite.properties's and the game rules, true as 1 and false as 0.
+    pub settings: List<(String, String)> = List<(String, String)>()
+    pub calcite: List<(String, String)> = List<(String, String)>()
+    pub rules: List<(String, i32)> = List<(String, i32)>()
+    /// Whether its world stands still, as after `tick freeze`: only players move.
+    pub idle: bool? = none
+    /// How many ticks a second it runs, 20 where it doesn't say.
+    pub tick_rate: f32? = none
+}
+
+/// A server of the network, with all that's said of it put together.
+pub struct Planned {
+    pub id: String
+    /// What players are told it's called.
+    pub name: String
+    pub setup: Setup
+}
+
+/// What the file says.
+pub struct NetworkPlan {
+    /// The ID of the server that takes the players that join.
+    pub entry: String
+    pub ip: String
+    pub port: u16
+    pub online: bool
+    /// The file of the picture the server list shows, where this says one. Its text, `motd`, is the entry's
+    /// by now.
+    pub icon: String? = none
+    /// In the order the file has them.
+    pub servers: List<Planned>
+}
+
+fn put<T>(list: mut List<(String, T)>, key: String, value: own T) {
+    for i in 0..list.len() {
+        if list[i].0 == key {
+            list[i] = (key.copy(), value)
+            return
+        }
+    }
+    list.push((key.copy(), value))
+}
+
+impl Setup {
+    // This one with what `more` says over it.
+    fn with(self, more: Setup) -> Setup {
+        var out = self.copy()
+        for (k, v) in more.settings { put(mut out.settings, k, v.copy()) }
+        for (k, v) in more.calcite { put(mut out.calcite, k, v.copy()) }
+        for (k, v) in more.rules { put(mut out.rules, k, v) }
+        out.idle = more.idle ?? out.idle
+        out.tick_rate = more.tick_rate ?? out.tick_rate
+        return out
+    }
+}
+
+// The file as it's read, with what's wrong with it so far.
+struct Reading {
+    problems: List<String> = List<String>()
+    // server.properties and calcite.properties with every setting at its default.
+    vanilla: Properties
+    calcite: Properties
+}
+
+fn among(names: List<str>, name: String) -> bool {
+    for n in names {
+        if name == String(n) { return true }
+    }
+    return false
+}
+
+// A setting's value as a properties file has it, or none for what one can't have.
+fn text_of(value: Toml) -> String? {
+    return match value {
+        Toml.Str(s) => {
+            some(s.copy())
+        },
+        Toml.Int(n) => some("{n}"),
+        Toml.Float(f) => some("{f}"),
+        Toml.Bool(b) => some("{b}"),
+        _ => none,
+    }
+}
+
+// What a table has, with what's in one of `DOTTED` by the name it has in server.properties.
+fn undotted(from: List<(String, Toml)>) -> List<(String, Toml)> {
+    var out = List<(String, Toml)>()
+    for (k, v) in from {
+        if let Toml.Table(t) = v {
+            if among(DOTTED.to_list(), k) {
+                for (inner, w) in t { out.push(("{k}.{inner}", w.copy())) }
+                continue
+            }
+        }
+        out.push((k.copy(), v.copy()))
+    }
+    return out
+}
+
+impl Reading {
+    fn wrong(mut self, at: String, why: String) {
+        self.problems.push("{at}: {why}")
+    }
+
+    // The table `key` of `from`, empty where there's none.
+    fn table(mut self, from: Toml, key: str, at: String) -> List<(String, Toml)> {
+        var out = List<(String, Toml)>()
+        let found = from.get(key) else return out
+        match found {
+            Toml.Table(t) => {
+                for (k, v) in t { out.push((k.copy(), v.copy())) }
+            },
+            other => self.wrong(at, "it has to be a table, and it's {other.kind()}"),
+        }
+        return out
+    }
+
+    fn text(mut self, from: Toml, key: str, at: String) -> String? {
+        let found = from.get(key) else return none
+        if let Toml.Str(s) = found { return some(s.copy()) }
+        self.wrong("{at}{key}", "it has to be text in quotes, and it's {found.kind()}")
+        return none
+    }
+
+    fn truth(mut self, from: Toml, key: str, at: String) -> bool? {
+        let found = from.get(key) else return none
+        if let Toml.Bool(b) = found { return some(b) }
+        self.wrong("{at}{key}", "it has to be true or false, and it's {found.kind()}")
+        return none
+    }
+
+    // A text players are shown, on one line.
+    fn shown(mut self, from: Toml, key: str, at: String) -> String? {
+        let text = self.text(from, key, at) else return none
+        if text.trim().is_empty() or text.contains("\n") or text.contains("\r") { self.wrong("{at}{key}", "it has to be text on one line, and not empty") }
+        return some(text)
+    }
+
+    // Says which keys of `from` are none of `known`.
+    fn only(mut self, from: Toml, known: List<str>, at: String) {
+        for k in from.keys() {
+            if not among(known, k) { self.wrong("{at}{k}", "there's no such setting here. There are {known.join(", ")}") }
+        }
+    }
+
+    // Says that a setup can't have the key `key`, and where it goes if it's something else's.
+    fn unknown(mut self, key: String, known: List<str>, at: String) {
+        if rule_is_number(key.copy()) != none {
+            self.wrong(at, "it's a game rule. Put it in `rules`")
+        } else {
+            self.wrong(at, "there's no such setting here. There are {known.join(", ")}, and those of server.properties and calcite.properties")
+        }
+    }
+
+    // One of server.properties's.
+    fn vanilla_setting(mut self, out: mut Setup, key: String, value: Toml, at: String) {
+        for (ours, name) in OURS {
+            if key == String(ours) {
+                self.wrong(at, "it's the network's. Say `{name}` at the top of the file")
+                return
+            }
+        }
+        if self.vanilla.get(key) == none {
+            self.wrong(at, "server.properties has no such setting")
+            return
+        }
+        let text = text_of(value) else {
+            self.wrong(at, "it has to be text, a number, true or false, and it's {value.kind()}")
+            return
+        }
+        // Read as the server will read it: what it wouldn't take, it'd put its default for.
+        var p = Properties.new()
+        p.set(key.copy(), text.copy())
+        match settled(p, String()) {
+            ok(read) => {
+                let as_read = read.get(key) ?? String()
+                if as_read != text and not among(REWRITTEN.to_list(), key) {
+                    self.wrong(at, "it can't be {text}: the server would read it as {as_read}")
+                    return
+                }
+            },
+            err(e) => {
+                self.wrong(at, e)
+                return
+            },
+        }
+        put(mut out.settings, key, text)
+    }
+
+    // One of calcite.properties's.
+    fn calcite_setting(mut self, out: mut Setup, key: String, value: Toml, at: String) {
+        if among(OURS_CALCITE.to_list(), key) {
+            self.wrong(at, "a server of a network can't have its own")
+            return
+        }
+        let usual = self.calcite.get(key) else {
+            self.wrong(at, "calcite.properties has no such setting")
+            return
+        }
+        let text = text_of(value) else {
+            self.wrong(at, "it has to be text, a number, true or false, and it's {value.kind()}")
+            return
+        }
+        // What the server couldn't read, it'd take its default for without a word.
+        if (usual == "true" or usual == "false") and key != "hide-ores-decoys" and text != "true" and text != "false" {
+            self.wrong(at, "it has to be true or false, and it's {text}")
+        } else if f64.parse(usual) != none and f64.parse(text) == none {
+            self.wrong(at, "it has to be a number, and it's {text}")
+        } else if key == "deep-sleep-after-seconds" and (i32.parse(text) ?? 0) < 1 {
+            self.wrong(at, "it has to be a whole number of seconds, 1 or more")
+        } else {
+            put(mut out.calcite, key, text)
+        }
+    }
+
+    // A game rule.
+    fn rule(mut self, out: mut Setup, key: String, value: Toml, at: String) {
+        let number = rule_is_number(key.copy()) else {
+            self.wrong(at, "there's no such game rule")
+            return
+        }
+        if not rule_enabled(key.copy(), false) {
+            self.wrong(at, "it's only for worlds with an experiment on. Set it in the game")
+            return
+        }
+        match value {
+            Toml.Bool(b) if not number => put(mut out.rules, key, if b { 1 } else { 0 }),
+            Toml.Int(n) if number => {
+                let (low, high) = rule_range(key.copy()) ?? (0, 0)
+                if n < i64(low) or n > i64(high) {
+                    self.wrong(at, "it has to be from {low} to {high}")
+                    return
+                }
+                put(mut out.rules, key, i32.wrap(n))
+            },
+            other => self.wrong(at, "it has to be {if number { "a whole number" } else { "true or false" }}, and it's {other.kind()}"),
+        }
+    }
+
+    // What the table `from`, at `at`, says of a setup; `more` are the keys it can have besides.
+    fn setup(mut self, from: Toml, at: String, more: List<str>) -> Setup {
+        var out = Setup {}
+        var known: List<str> = more.copy()
+        known.extend(["rules", "idle", "tick-rate", "settings", "calcite"])
+        for (k, v) in undotted(self.table(from, "settings", "{at}settings")) {
+            self.vanilla_setting(mut out, k, v, "{at}settings.{k}")
+        }
+        for (k, v) in self.table(from, "calcite", "{at}calcite") {
+            self.calcite_setting(mut out, k, v, "{at}calcite.{k}")
+        }
+        var all = List<(String, Toml)>()
+        for k in from.keys() {
+            if let v = from.get(k) { all.push((k.copy(), v.copy())) }
+        }
+        for (k, v) in undotted(all) {
+            if among(known, k) { continue }
+            let vanilla = self.vanilla.get(k) != none
+            if not vanilla and self.calcite.get(k) == none {
+                self.unknown(k, known, "{at}{k}")
+                continue
+            }
+            var twice = false
+            for (had, _) in if vanilla { out.settings.copy() } else { out.calcite.copy() } { twice = twice or had == k }
+            if twice {
+                self.wrong("{at}{k}", "it's in `{if vanilla { "settings" } else { "calcite" }}` too. Say it once")
+            } else if vanilla {
+                self.vanilla_setting(mut out, k, v, "{at}{k}")
+            } else {
+                self.calcite_setting(mut out, k, v, "{at}{k}")
+            }
+        }
+        for (k, v) in self.table(from, "rules", "{at}rules") {
+            self.rule(mut out, k, v, "{at}rules.{k}")
+        }
+        out.idle = self.truth(from, "idle", at)
+        if let v = from.get("tick-rate") {
+            let rate = v.as_f64() ?? (if let n = v.as_i64() { f64.nearest(n) } else { 0.0 })
+            if rate >= 1.0 and rate <= FASTEST {
+                out.tick_rate = some(f32.nearest(rate))
+            } else {
+                self.wrong("{at}tick-rate", "it has to be a number from 1 to {i64.saturate(FASTEST)}")
+            }
+        }
+        return out
+    }
+}
+
+/// Whether a server can be called that: it's its folder's name, and what's typed on the console.
+pub fn good_id(id: String) -> bool {
+    if id.is_empty() or id.len() > LONGEST_ID or id == NETWORK_ITSELF { return false }
+    for b in id.to_bytes() {
+        let fine = (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95 or b == 45
+        if not fine { return false }
+    }
+    return true
+}
+
+/// What `text`, a `network.toml`, says, or every problem it has, a line each.
+pub fn read_plan(text: String) -> NetworkPlan ! String {
+    let doc = match toml.parse(text) {
+        ok(d) => d,
+        err(e) => fail "{e}",
+    }
+    let vanilla = match settled(Properties.new(), String()) {
+        ok(p) => p,
+        err(e) => fail e,
+    }
+    let calcite = match Properties.parse(default_text()) {
+        ok(p) => p,
+        err(e) => fail e,
+    }
+    var r = Reading { vanilla: vanilla, calcite: calcite }
+    r.only(doc, ["entry", "ip", "port", "online-mode", "motd", "icon", "defaults", "profiles", "servers"], String())
+    let ip = r.text(doc, "ip", String()) ?? String()
+    let online = r.truth(doc, "online-mode", String()) ?? true
+    var port: u16 = 25565
+    if let v = doc.get("port") {
+        let n = v.as_i64() ?? 0
+        if n >= 1 and n <= 65535 { port = u16.wrap(n) } else { r.wrong("port", "it has to be a number from 1 to 65535") }
+    }
+    let motd = r.text(doc, "motd", String())
+    let icon = r.text(doc, "icon", String())
+    if icon == some(String()) { r.wrong("icon", "it's empty") }
+    let entry = r.text(doc, "entry", String()) ?? String()
+    var defaults = Setup {}
+    if let d = doc.get("defaults") {
+        if let Toml.Table(_) = d {
+            defaults = r.setup(d, "defaults.", [])
+        } else {
+            r.wrong("defaults", "it has to be a table, and it's {d.kind()}")
+        }
+    }
+    var profiles = List<(String, Setup)>()
+    for (name, v) in r.table(doc, "profiles", "profiles") {
+        if let Toml.Table(_) = v {
+            profiles.push((name.copy(), r.setup(v, "profiles.{name}.", [])))
+        } else {
+            r.wrong("profiles.{name}", "it has to be a table, and it's {v.kind()}")
+        }
+    }
+    var servers = List<Planned>()
+    for (id, v) in r.table(doc, "servers", "servers") {
+        let at = "servers.{id}"
+        if not good_id(id) {
+            r.wrong(at, "a server's ID has 1 to {LONGEST_ID} characters among a-z, 0-9, _ and -, and isn't {NETWORK_ITSELF}")
+            continue
+        }
+        if let Toml.Table(_) = v {
+            let own_setup = r.setup(v, "{at}.", ["name", "profile"])
+            var whole = defaults.copy()
+            if let wanted = r.text(v, "profile", "{at}.") {
+                var found = false
+                for (name, setup) in profiles {
+                    if name == wanted {
+                        whole = whole.with(setup)
+                        found = true
+                    }
+                }
+                if not found { r.wrong("{at}.profile", "there's no [profiles.{wanted}]") }
+            }
+            let name = r.shown(v, "name", "{at}.") ?? id.copy()
+            var setup = whole.with(own_setup)
+            // The server list shows the entry's, so the network's is that, whatever its profile says.
+            if id == entry {
+                if let shown = motd.copy() {
+                    for (key, _) in own_setup.settings {
+                        if key == "motd" { r.wrong("{at}.motd", "the network has one too, at the top of the file, and the server list shows one. Say it once") }
+                    }
+                    put(mut setup.settings, String("motd"), shown)
+                }
+            }
+            servers.push(Planned { id: id.copy(), name: name, setup: setup })
+        } else {
+            r.wrong(at, "it has to be a table, and it's {v.kind()}")
+        }
+    }
+    if doc.get("servers") == none or doc.get("servers")!.len() == 0 {
+        r.wrong("servers", "there's no server. Add one, such as [servers.lobby]")
+    } else if doc.get("entry") == none {
+        r.wrong("entry", "it has to say which server takes the players that join")
+    } else if not entry.is_empty() and doc.get("servers")!.get(entry) == none {
+        r.wrong("entry", "there's no [servers.{entry}]")
+    } else if entry.is_empty() {
+        r.wrong("entry", "it's empty")
+    }
+    if not r.problems.is_empty() { fail r.problems.join("\n") }
+    return NetworkPlan { entry: entry, ip: ip, port: port, online: online, icon: icon, servers: servers }
+}

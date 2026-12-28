@@ -563,6 +563,20 @@ Zachowaj ustawienie `restart: unless-stopped` lub `Restart=on-failure`. Proces n
 
 Podobnie jak Java, Calcite podnosi limit otwartych plików do najwyższej wartości dozwolonej przez system. Jeśli nadal wynosi ona mniej niż 4096, przy uruchamianiu serwera w logu pojawi się ostrzeżenie. Podnieś limit za pomocą `LimitNOFILE=` w pliku jednostki systemd lub poleceniem `docker run --ulimit nofile=`.
 
+## Kilka serwerów za jednym portem {#several-servers-behind-one-port}
+
+Jeśli obok leży plik `network.toml`, uruchomiony przez ciebie proces prowadzi kilka serwerów za jednym portem ([Jak działa sieć serwerów](../../../network-design.md), po angielsku). Utrzymuje port i uruchamia dla każdego serwera proces nadzorujący, więc to, co opisuje ta strona, dotyczy każdego z nich osobno. Różnice są takie:
+
+- **SIGUSR2** wysłany do uruchomionego przez ciebie procesu robi to samo co `restart` w jego konsoli: wszystkie działające serwery uruchamiają się ponownie, po kolei. Uruchamia też te, które zakończyły się same, na przykład po zbyt wielu awariach. Serwer, który zatrzymasz, pozostaje zatrzymany, a uśpiony śpi dalej. SIGUSR1 nic nie robi.
+- **SIGTERM, SIGINT i SIGHUP** zatrzymują wszystkie serwery. Proces kończy się, gdy wszystkie się zatrzymają.
+- **Serwer, który ulega awarii zbyt często,** kończy się, a pozostałe działają dalej. `start SERVER`, `restart` lub SIGUSR2 uruchamia go ponownie. Jeśli to serwer wejściowy, dołączający do tego czasu dowiadują się, że serwer jest zamknięty.
+- **Serwer, który musi [najpierw się zatrzymać](#restarts-that-stop-first),** aby się zrestartować, jest ponownie uruchamiany przez swój proces nadzorujący. Jego gracze trafiają na serwer wejściowy. Jeśli to sam serwer wejściowy, dostają prośbę o ponowne dołączenie, a kto dołącza w tym czasie, czeka, aż serwer zacznie działać.
+- **`update`** instaluje nową kompilację dla wszystkich serwerów, bo mają wspólny program, i restartuje serwer, na którym wpiszesz to polecenie. Wpisz je na jednym serwerze, a potem wpisz `restart` w konsoli sieci, aby pozostałe też jej używały. Uruchomiony przez ciebie proces, który utrzymuje port, pozostaje przy starej kompilacji, dopóki nie zatrzymasz sieci i nie uruchomisz jej ponownie.
+- **`upgrade`** także zmienia program dla wszystkich serwerów, ale sprawdza wtyczki i tworzy kopię zapasową świata tylko dla serwera, na którym wpiszesz to polecenie. Najpierw zrób kopię zapasową pozostałych. Potem zatrzymaj sieć i uruchom ją ponownie, aby wszystkie przeszły na nową wersję Minecrafta.
+- **`auto-update=apply`** jest odrzucane w sieci, bo jeden serwer zmieniałby program pozostałym.
+- **Log.** To, co zgłasza sama sieć, na przykład awaria lub restart, trafia do `logs/latest.log` obok `network.toml`. Każdy serwer ma własny log w swoim folderze.
+- **Kod wyjścia** po zatrzymaniu wynosi 0. Jeśli serwery zakończyły się same, jest to kod ostatniego z nich, a jeśli żadnego nie udało się uruchomić, wynosi 1.
+
 ## Przechowywanie świata we wtyczce {#keeping-the-world-in-a-storage-plugin}
 
 Chunki, byty i punkty zainteresowania znajdują się w plikach regionów znanych z vanilla, chyba że przechowuje je wtyczka. Umieść wtyczkę w `plugins/` i przyznaj jej uprawnienia `providers` i `dynamic_worlds` w pliku `plugins/capabilities.toml`. Następnie utwórz z nią nowy świat lub przenieś obecny.

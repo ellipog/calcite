@@ -108,7 +108,7 @@ Calcite 根据服务器的操作系统和 CPU 精确匹配路径。要在同一�
 
 启动服务端。默认情况下，未列入信任列表的包如果带有 `plugin.wasm` 就运行它，否则运行原生库。启用 `require-trusted-plugins=true` 时，若要允许运行原生库，请将清单中的 ID 加入 `trusted-plugins`，或通过 `wasm-plugins` 选择 WASM 构建。`trusted-source-plugins` 只允许在本地以 `--safe-only` 从源码构建。见 [calcite.properties](../guide/configuration.md#plugins)。
 
-原生代码没有沙箱隔离，打开库文件时就可能开始执行。默认情况下，每个插件都会获得它申请的能力，无论是否列入信任列表。设为 `require-trusted-plugins=true` 时，`trusted-plugins` 会授予插件申请的除 `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` 和 `protect_mining` 外的全部能力。它信任的是 ID，而非特定文件。安装任何原生二进制文件之前都要先验证，替换文件时也一样。
+原生代码没有沙箱隔离，打开库文件时就可能开始执行。默认情况下，每个插件都会获得它申请的能力，无论是否列入信任列表。设为 `require-trusted-plugins=true` 时，`trusted-plugins` 会授予插件申请的除 `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`mine_as_player` 和 `protect_mining` 外的全部能力。它信任的是 ID，而非特定文件。安装任何原生二进制文件之前都要先验证，替换文件时也一样。
 
 ## 玩家头衔 {#player-ranks}
 
@@ -119,6 +119,8 @@ Calcite 根据服务器的操作系统和 CPU 精确匹配路径。要在同一�
 - 使用 `player_set_op_level` 须申请 `session_op`。仅有 `player_admin` 不够。设为 `require-trusted-plugins=true` 时，名为 `ranks` 的插件还需要在 `plugins/capabilities.toml` 的 `[plugins.ranks]` 下设置 `grant = ["session_op"]`。`player_set_op_level(player, 0)` 暂停管理员权限。等级 1 到 4 可授予执行命令的权限，某些命令能造成持久更改。调用 `player_clear_op_level(player)`、断开连接或卸载插件时，会恢复 `ops.json` 中的当前等级。临时等级不会保存。
 
 ## 通过 MCP 发布 {#publish-through-mcp}
+
+连接智能体、从 GitHub Actions 发布以及读取商店的方法见[插件商店 API](store-api.md)。
 
 登录目录账号后签发创作者密钥。HTTP 客户端向 `POST /mcp` 发送 Bearer 令牌。若使用 stdio，运行 `calx build src/directory/agent.calx -o build/directory-agent`。提供完整的 MCP URL、密钥文件的绝对路径和专用可信包目录的绝对路径。除本机环回外，请使用 HTTPS。
 

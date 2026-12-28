@@ -8353,14 +8353,24 @@ impl Mob {
             return true
         }
         let d = nearest else return false
-        let stays = self.persistence_required or self.custom_persistence()
         let far = despawn_distance(self.category)
-        if not stays and d > f64(far * far) and self.removed_far_away(d) {
-            return true
-        }
+        let beyond = d > f64(far * far)
+        let idle = self.no_action_time > 600
         let near = f64(NO_DESPAWN_DISTANCE * NO_DESPAWN_DISTANCE)
-        if not stays and self.no_action_time > 600 and self.living.body.random.next_int_below(800) == 0 and d > near and self.removed_far_away(d) {
-            return true
+        // Persistence only affects the far removal and idle roll. A nearby idle
+        // mob still draws its chance before its timer resets.
+        if (beyond or idle) and not self.persistence_required and not self.custom_persistence() {
+            // Vanilla continues after discard(), so even an immediate removal
+            // takes the idle draw from the mob's random.
+            if beyond and self.removed_far_away(d) {
+                if idle {
+                    _ = self.living.body.random.next_int_below(800)
+                }
+                return true
+            }
+            if idle and self.living.body.random.next_int_below(800) == 0 and d > near and self.removed_far_away(d) {
+                return true
+            }
         }
         if d < near {
             self.no_action_time = 0
@@ -8386,14 +8396,14 @@ impl Mob {
         }
         let d = nearest else return 0
         let stays = self.persistence_required or self.custom_persistence()
+        if not stays and self.no_action_time > 600 {
+            return 2
+        }
         let far = despawn_distance(self.category)
         if not stays and d > f64(far * far) and self.removed_far_away(d) {
             return 1
         }
         let near = f64(NO_DESPAWN_DISTANCE * NO_DESPAWN_DISTANCE)
-        if not stays and self.no_action_time > 600 {
-            return 2
-        }
         if d < near and self.no_action_time != 0 {
             return 2
         }
@@ -11572,9 +11582,8 @@ impl Mob {
         // and it skips `serverAiStep` (`LivingEntity.aiStep`, CAL-179, CAL-1459, CAL-1497).
         // One the server moves for its rider, `Follower.server_steers`, is simulated here, so its
         // motion isn't slowed so, and thinks no more than it does on a rider's client.
-        let controller = self.player_controller(players)
-        let controlled = controller != none
-        let thinks = self.living.ai_start_as(immobile, not client_moves(controller)) and not self.no_ai() and self.species != MANNEQUIN and not controlled
+        let (controller, client) = self.steering_player(players)
+        let thinks = self.living.ai_start_as(immobile, not client) and not self.no_ai() and self.species != MANNEQUIN and controller == none
         if thinks {
             self.no_action_time += 1
             if self.monster {
@@ -12003,13 +12012,24 @@ impl Mob {
     /// horse or camel, `AbstractHorse`'s; a saddled pig or strider where they hold its stick; a
     /// saddled nautilus; or a happy ghast in a harness off its still timeout.
     pub fn player_controller(self, players: List<Follower>) -> Follower? {
-        let rider = self.player_rider else return none
-        for p in players {
-            if p.uuid == some(rider) {
-                return if self.player_steers(p.id, p.steers_pigs, p.steers_striders) { some(p.copy()) } else { none }
+        let (controller, _) = self.steering_player(players)
+        let i = controller else return none
+        return some(players[i].copy())
+    }
+
+    // Find the rider in this snapshot and whether their client moves the mob. The tick can
+    // read the rider in place. As before, the first matching UUID decides even if it can't steer.
+    fn steering_player(self, players: List<Follower>) -> (usize?, bool) {
+        let rider = self.player_rider else return (none, false)
+        for i in 0..players.len() {
+            if players[i].uuid == some(rider) {
+                if self.player_steers(players[i].id, players[i].steers_pigs, players[i].steers_striders) {
+                    return (some(i), not players[i].server_steers)
+                }
+                break
             }
         }
-        return none
+        return (none, false)
     }
 
     // The motion the player steering it has as its tick begins, which its swim reads (CAL-420):
@@ -12488,16 +12508,11 @@ impl Mob {
         // digging done, moved for room before it travels (CAL-1136).
         self.settle_growth(f, m, blocks)
         if entered and not self.squid.push_due {
-            let steered = self.player_controller(players)
+            let (steered, client) = self.steering_player(players)
             // The player steering it whose client can't move it, for whom the server does.
-            var carries: Follower? = none
-            if let p = steered {
-                if p.server_steers and self.living.alive() {
-                    carries = some(p.copy())
-                }
-            }
+            let carries: usize? = if steered != none and not client and self.living.alive() { steered } else { none }
             // A mannequin moves where it isn't immovable, `Mannequin.isEffectiveAi` (CAL-485).
-            let moves = not self.no_ai() and not client_moves(steered) and carries == none and not self.immovable()
+            let moves = not self.no_ai() and not client and carries == none and not self.immovable()
             self.swim_wish(players)
             if self.guardian_kind() {
                 // `Guardian.travelInWater` sinks it where it isn't moving and has no target
@@ -12528,26 +12543,27 @@ impl Mob {
                 self.update_fall_flying(items, sounds.len())
             }
             self.living.gliding = self.fall_flying()
-            if let p = carries {
-                self.ride_travel(p, lf, f, m, t, blocks, fast_lava, mut sounds)
+            if let i = carries {
+                self.ride_travel(players[i], lf, f, m, t, blocks, fast_lava, mut sounds)
             } else if moves and blocks.claims_travel(self.living.kind) {
                 self.living.ai_rest_with<B, 2>(lf, f, m, t, blocks, fast_lava, true, mut sounds)
             } else {
                 self.living.ai_rest(lf, f, m, t, blocks, fast_lava, moves, mut sounds)
             }
             if carries == none {
-                if let p = steered {
+                if let i = steered {
                     if self.living.alive() {
-                        self.tick_ridden(p)
+                        self.tick_ridden(players[i])
                     }
                 }
             }
             self.glided(lf, f, m, mut blocks, items, mut sounds, mut rows, mut wake_ctx)
-            self.stepped_on(lf, f, m, t, mut blocks, items, steered, mut sounds, mut rows, mut wake_ctx)
+            let rider = if let i = steered { players[i].uuid } else { none }
+            self.stepped_on(lf, f, m, t, mut blocks, items, rider, mut sounds, mut rows, mut wake_ctx)
             if self.dodge_due or self.teleport_due or self.split_due {
                 self.hurt_teleport(lf, f, m, blocks, mut sounds)
             }
-            self.inside_walk(lf, f, m, t, mut blocks, items, not client_moves(steered), mut sounds, mut rows, mut wake_ctx)
+            self.inside_walk(lf, f, m, t, mut blocks, items, not client, mut sounds, mut rows, mut wake_ctx)
             if self.dodge_due or self.teleport_due or self.split_due {
                 self.hurt_teleport(lf, f, m, blocks, mut sounds)
             }
@@ -26881,6 +26897,13 @@ impl Mob {
         return out
     }
 
+    fn walking_controls(mut self, going: bool) {
+        let reach = self.max_head_y_rot()
+        self.look.tick(mut self.living, going, reach, true)
+        self.living.jumping = self.jump
+        self.jump = false
+    }
+
     // The rest of `serverAiStep`, after its goals and the hit its level dealt there, as vanilla's
     // `doHurtTarget` comes in its goals (CAL-159): its navigation's tick, which sets its move
     // control toward its path's next node; its own step, `customServerAiStep`, an enderman's
@@ -26893,7 +26916,6 @@ impl Mob {
         // it steers (D710).
         self.steer(false)
         let nf = nav_facts(lf, blocks, min_y)
-        let w = self.walker(lf)
         let resuming = self.wither.resuming or self.rode_off or self.live_ai[0].brain_post_hit or match self.live_ai[0].held_brain {
             some(_) => true,
             none => false,
@@ -26901,6 +26923,19 @@ impl Mob {
         // A bee's navigation doesn't tick while it pollinates (CAL-177).
         // Nor a creaking's while it may not move, `CreakingPathNavigation.tick` (CAL-412).
         let paused = (self.species == BEE and self.bee.pollinating) or self.creaking_frozen()
+        // These walkers have no custom step between navigation and
+        // MoveControl. Animal.step only changes the love timer. A rider
+        // may give its next destination to a different move control.
+        let kind = self.species
+        let ordinary = not resuming and self.steering == none and (kind == COW or kind == MOOSHROOM or kind == SHEEP or kind == CHICKEN or kind == PIG or kind == ZOMBIE or kind == HUSK or kind == ZOMBIE_VILLAGER or self.skeletal())
+        if ordinary and self.moves.operation == MOVE_WAIT and self.live_ai[0].navigation.tick_idle_ok() {
+            self.live_ai[0].navigation.tick_idle()
+            self.animal_step()
+            self.living.zza = 0.0f32
+            self.walking_controls(false)
+            return false
+        }
+        let w = self.walker(lf)
         if not resuming and not paused {
             let wanted = self.live_ai[0].navigation.tick(lf, f, nf, m, blocks, mut wake_ctx.cache, mut self.living.body.random, w)
             if let q = wanted {
@@ -26913,6 +26948,15 @@ impl Mob {
                     self.moves.set_wanted(x, y, z, speed)
                 }
             }
+        }
+        if ordinary {
+            self.animal_step()
+            if self.moves.tick(lf, f, nf, m, blocks, mut wake_ctx.cache, mut self.living, w) {
+                self.jump = true
+            }
+            let walking = not self.live_ai[0].navigation.is_done()
+            self.walking_controls(walking)
+            return false
         }
         if self.species == ENDERMAN {
             self.daylight_step(lf, f, m, blocks, min_y, mut sounds)
@@ -28178,13 +28222,20 @@ impl Mob {
         self.tick_running(t, full, 0, lf, f, m, blocks, mut rows, mut wake_ctx, players, min_y, mut sounds)
     }
 
+    fn next_running_goal(self, t: bool, from: usize, full: bool) -> usize? {
+        return if t { self.live_ai[0].targets.next_running(from, full) } else { self.live_ai[0].goals.next_running(from, full) }
+    }
+
     // The goals running of its target goals where `t`, else its goals, from the one at `from`,
     // stopped where they're off or won't go on. Whether one stopped for its level, a door shut,
     // to go on after it, `goals_resume` (CAL-167).
     fn stop_pass<C, B: CollisionBlocks + MobLight + NavLevel>(mut self, t: bool, from: usize, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, rows: mut C, wake_ctx: mut WakeCtx<B, C>, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) -> bool {
         let n = if t { self.live_ai[0].targets.len() } else { self.live_ai[0].goals.len() }
-        for i in from..n {
-            if self.goal_running(t, i) and (self.goal_disabled(t, i) or not self.goal(t, i, GOAL_CONTINUE, lf, f, m, blocks, mut rows, mut wake_ctx, players, min_y, mut sounds)) {
+        var at = from
+        while let i = self.next_running_goal(t, at, true) {
+            if i >= n { break }
+            at = i + 1
+            if self.goal_disabled(t, i) or not self.goal(t, i, GOAL_CONTINUE, lf, f, m, blocks, mut rows, mut wake_ctx, players, min_y, mut sounds) {
                 self.stop_goal(t, i, lf, f, m, blocks, mut rows, mut wake_ctx, players, min_y, mut sounds)
                 if not t and self.goals_stop {
                     self.goals_stop = false
@@ -28238,23 +28289,18 @@ impl Mob {
     // charge that hit (CAL-1062). One that took itself out as it ticked, a skeleton horse's
     // trap, leaves the next where it was (CAL-505).
     fn tick_running<C, B: CollisionBlocks + MobLight + NavLevel>(mut self, t: bool, full: bool, from: usize, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, rows: mut C, wake_ctx: mut WakeCtx<B, C>, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) {
-        var i = from
-        while i < (if t { self.live_ai[0].targets.len() } else { self.live_ai[0].goals.len() }) {
-            let every = if t { self.live_ai[0].targets.every_tick(i) } else { self.live_ai[0].goals.every_tick(i) }
-            if self.goal_running(t, i) and (full or every) {
-                let had = if t { self.live_ai[0].targets.len() } else { self.live_ai[0].goals.len() }
-                _ = self.goal(t, i, GOAL_TICK, lf, f, m, blocks, mut rows, mut wake_ctx, players, min_y, mut sounds)
-                if self.goals_stop {
-                    self.goals_stop = false
-                    self.goals_from = some(if self.goals_past { i + 1 } else { i })
-                    self.goals_past = false
-                    return
-                }
-                if (if t { self.live_ai[0].targets.len() } else { self.live_ai[0].goals.len() }) < had {
-                    continue
-                }
+        var at = from
+        while let i = self.next_running_goal(t, at, full) {
+            let had = if t { self.live_ai[0].targets.len() } else { self.live_ai[0].goals.len() }
+            _ = self.goal(t, i, GOAL_TICK, lf, f, m, blocks, mut rows, mut wake_ctx, players, min_y, mut sounds)
+            if self.goals_stop {
+                self.goals_stop = false
+                self.goals_from = some(if self.goals_past { i + 1 } else { i })
+                self.goals_past = false
+                return
             }
-            i += 1
+            let now = if t { self.live_ai[0].targets.len() } else { self.live_ai[0].goals.len() }
+            at = if now < had { i } else { i + 1 }
         }
     }
 
@@ -28336,6 +28382,9 @@ impl Mob {
         if let p = if t { self.live_ai[0].targets.plugin_of(i) } else { self.live_ai[0].goals.plugin_of(i) } {
             let flags = if t { self.live_ai[0].targets.flags(i) } else { self.live_ai[0].goals.flags(i) }
             return self.plugin_goal(p, flags, call, lf, f, m, blocks, mut wake_ctx.cache, players, min_y, mut sounds)
+        }
+        if not t and call == GOAL_CAN_USE and not self.live_ai[0].goals.start_possible(i, self.age, self.in_love, self.living.last_damage_tags) {
+            return false
         }
         let taken = if t { self.live_ai[0].targets.take_box(i) } else { self.live_ai[0].goals.take_box(i) }
         var bx = taken else return false
@@ -41410,10 +41459,11 @@ impl Mob {
     /// Whether its navigation has a path it hasn't finished, which a block whose shape changes
     /// may make it find again (CAL-157).
     pub fn navigating(self) -> bool {
-        if let fb = self.frozen_ai {
-            return fb.value.navigating
+        // Both kinds of frozen snapshot leave the live AI list empty.
+        if not self.live_ai.is_empty() {
+            return not self.live_ai[0].navigation.is_done()
         }
-        return not self.live_ai[0].navigation.is_done()
+        return self.frozen_ai!.value.navigating
     }
 
     /// Whether a block the level sent again with its shape changed is near enough to it and its
@@ -42354,7 +42404,7 @@ impl Mob {
 
     // What the block it's on does to it, `stepOn`, magma's burn its own hurt (D431); a sculk
     // shrieker's for the player steering it, `steered`.
-    fn stepped_on<C, B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: mut B, items: W, steered: Follower?, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
+    fn stepped_on<C, B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: mut B, items: W, steered: (i64, i64)?, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
         match self.living.step_on_block_fast(lf, f, t, blocks) {
             Stepped.Magma => self.hurt_self(lf, f, m, mut blocks, items, "hot_floor", 1.0f32, mut sounds, mut rows, mut wake_ctx),
             Stepped.Ore(at) => self.living.show(Shown.Lit(at), sounds.len()),
@@ -42369,10 +42419,8 @@ impl Mob {
             Stepped.BrittleIce(at) => self.living.show(Shown.BrittleIce(at), sounds.len()),
             // For the player steering it, its controlling passenger, `tryGetPlayer` (CAL-503).
             Stepped.Shrieker(at) => {
-                if let p = steered {
-                    if let u = p.uuid {
-                        self.living.show(Shown.Shrieked((at, u)), sounds.len())
-                    }
+                if let u = steered {
+                    self.living.show(Shown.Shrieked((at, u)), sounds.len())
                 }
             },
             Stepped.Missing(what) => self.living.show(Shown.Missing(what), sounds.len()),
@@ -42390,7 +42438,8 @@ impl Mob {
         let moves: List<Movement> = [Movement { from: from, to: (self.living.body.x, self.living.body.y, self.living.body.z) }]
         if self.living.body.affected_by_blocks() {
             let steered = self.player_controller(players)
-            self.stepped_on(lf, f, m, t, mut blocks, items, steered, mut sounds, mut rows, mut wake_ctx)
+            let rider = if let p = steered { p.uuid } else { none }
+            self.stepped_on(lf, f, m, t, mut blocks, items, rider, mut sounds, mut rows, mut wake_ctx)
             self.hurt_teleport(lf, f, m, blocks, mut sounds)
             self.inside_walk_along(lf, f, m, t, mut blocks, items, moves, not client_moves(steered), mut sounds, mut rows, mut wake_ctx)
             self.hurt_teleport(lf, f, m, blocks, mut sounds)
@@ -42816,7 +42865,7 @@ impl Mob {
             death.hurt_by_player = self.living.hurt_by_player != none
             death.hurt_by = if death.hurt_by_player { self.living.hurt_by_player } else { self.living.hurt_by_mob }
         }
-        self.living.show(Shown.Died(death), heard)
+        self.living.show(Shown.Died(Box(death)), heard)
         self.lie_dying()
         // `AbstractVillager.die`: `stopTrading()` immediately on death (CAL-1440).
         if self.species == VILLAGER or self.species == WANDERING_TRADER {

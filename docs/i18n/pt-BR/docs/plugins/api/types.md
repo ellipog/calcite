@@ -597,6 +597,16 @@ Uma face de um bloco.
 | `west` | 4 | -X. |
 | `east` | 5 | +X. |
 
+### LootAction
+
+O que o plugin que reservou o recipiente solicita quando um jogador o abre.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `none` | 0 | Negar a abertura ou retirar uma solicitação anterior. |
+| `resume` | 1 | Retomar uma visualização salva sem sortear os itens de novo. |
+| `roll` | 2 | Sortear os itens da tabela de saque para este jogador. |
+
 ### ClickAction
 
 O que um clique no inventário faz, conforme os tipos de clique do vanilla.

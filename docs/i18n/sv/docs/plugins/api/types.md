@@ -597,6 +597,16 @@ En blocksida.
 | `west` | 4 | -X. |
 | `east` | 5 | +X. |
 
+### LootAction
+
+Vad insticksprogrammet som reserverade behållaren begär när en spelare öppnar den.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `none` | 0 | Neka öppningen eller dra tillbaka en tidigare begäran. |
+| `resume` | 1 | Återuppta en sparad vy utan att slumpa fram nytt byte. |
+| `roll` | 2 | Slumpa fram byte ur tabellen åt den här spelaren. |
+
 ### ClickAction
 
 Vad ett klick i ett inventarium gör, som vanillas klicktyper.

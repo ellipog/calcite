@@ -212,6 +212,12 @@ Un `/restart` precalentado entrega el mundo a un proceso nuevo. La instancia ant
 
 No todos los chunks cargados hacen ticks. `live_chunk_state` da bits: 1 cargado por completo, 2 sus bloques hacen ticks, 4 sus entidades hacen ticks. Pregunta por el 2 antes de que una entidad de bloque haga su trabajo, como hace vanilla.
 
+`live_chunk_pause` detiene un chunk, por ejemplo una arena en espera o una parcela en la que no hay nadie. Los jugadores siguen viéndolo, pueden recorrerlo y modificarlo, y bajarse de lo que está detenido debajo de ellos. Sus entidades, entidades de bloque, ticks programados y ticks aleatorios se paran. No aparecen mobs, ni de forma natural ni como patrullas, phantoms, gatos, asedios o comerciantes ambulantes. Los mobs que ya están en él no desaparecen, pero siguen contando para los límites de mobs. Se aplica desde el siguiente tick del mundo y, mientras dura, `live_chunk_state` incluye el bit 8, sea cual sea el plugin que lo pausó. Ese bit puede estar activo en un chunk que no está cargado, así que para saber si lo está mira el bit 1, no si el resultado es 0. Para que nada en él llegue a hacer ticks, pausa el chunk antes de que se cargue.
+
+Nada de lo que hay en un chunk en pausa, salvo los jugadores, recibe empujones, ni de lo que choca con ello ni de explosiones. Un mob conserva su tiempo de invulnerabilidad tras un golpe, así que después de uno, los siguientes de la misma fuerza no hacen nada hasta que el chunk continúa. Un objeto que se suelta allí no se puede recoger hasta entonces. Los clientes siguen moviendo por su cuenta los objetos que caen y las flechas, así que los jugadores pueden verlos seguir volando. Un plugin puede tener en pausa hasta 65.536 chunks de cada mundo, cargados o no. Con uno más, `live_chunk_pause` da `budget_exceeded`.
+
+Cuando un chunk continúa, a sus ticks programados y a sus tolvas les queda el mismo tiempo que antes, así que la redstone conserva su orden y sus intervalos. Lo que se guarda como hora del juego sigue corriendo entretanto, como los enfriamientos de los generadores de desafío y las bóvedas. Las protecciones de otros plugins no impiden una pausa. Las pausas se mantienen cuando una llamada falla y la instancia empieza de nuevo, y también tras una recarga, así que reanuda en `stop` lo que la versión nueva quizá no quiera en pausa. No se guardan, así que ponlas otra vez en `start`.
+
 ### Chunks {#chunks}
 
 `chunk_load` y `chunk_unload` solo llegan para los chunks que tienen entidades de bloque del plugin. En `chunk_load`, lee cada una con `live_block_entity_read`. Vuelve a fijar lo que no se guarda: las señales de `live_signal_set` y las cajas de `live_block_boxes`. En `chunk_unload`, escribe lo que cambió y olvida las entidades de bloque. Durante la llamada, las entidades de bloque todavía se pueden leer y escribir, pero los bloques del chunk ya dan `not_found`.
@@ -291,6 +297,7 @@ Las posiciones son tres `i32` después del handle del mundo. Los mundos vienen c
 | `live_tick_schedule`, `live_fluid_tick` | Programan un tick del bloque o del fluido de un lugar, el de un bloque con 72.000 ticks de antelación como mucho. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | Los datos guardados de una entidad de bloque, y lo que reciben de ella los clientes. |
 | `live_chunk_state`, `live_chunk_watchers` | Hasta qué punto está cargado un chunk, y quién lo ve. |
+| `live_chunk_pause` | Detiene un chunk, o hace que continúe. |
 | `live_drops`, `live_tree` | Lo que soltaría un bloque, y en qué crecería un brote. |
 | `live_block_projectile` | Hace que un bloque de vanilla reaccione a un proyectil. |
 | `live_block_placed` | Hace lo que hace un bloque una vez colocado, como la otra mitad de una cama. Llámala después de `live_block_set`. |

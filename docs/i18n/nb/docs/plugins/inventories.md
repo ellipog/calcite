@@ -52,7 +52,7 @@ Inventaret har 41 plasser. 0 til 8 er hotbaren, 9 til 35 er resten av hovedinven
 | `inventory_get(inventory, slot)` | Stabelen på plassen som NBT, eller en tom bytesekvens hvis plassen er tom. | `bad_argument` for en plass etter 40. `stale_handle`, `out_of_region`. |
 | `inventory_set(inventory, slot, item)` | Legger en stabel på plassen eller tømmer den ved en tom bytesekvens. Krever `world_write`. | `bad_argument` for en plass etter 40, en stabel uten `id` som streng eller komponenter som ikke passer med kodekene. `bad_layout` hvis `item` ikke er NBT. `conflict` etter `player_grant_items` eller `player_item_transaction` i samme kall. `stale_handle`, `out_of_region`. |
 
-Disse kallene virker også på andre inventarer. Inventaret en håndterer for `"container_open"` får, kan endres. De fra `"inventory_click"`, `"virtual_menu"` og `"container_close"` er skrivebeskyttet, så `inventory_set` gir `denied`. En [virtuell beholder](#virtual-containers) kan brukes så lenge kallet som åpnet den, kjører. Alle disse har egne størrelser, så sjekk med `inventory_size`.
+Disse kallene virker også på andre inventarer. Inventaret en håndterer for `"container_open"` får, kan endres. De fra `"inventory_click"`, `"virtual_menu"` og `"container_close"` er skrivebeskyttet, så `inventory_set` gir `denied`. En [virtuell beholder](#virtual-containers) kan brukes så lenge kallet som åpnet den, kjører. Alle disse har egne størrelser, så sjekk med `inventory_size`. Øyeblikksbildene for `reserved_loot` er skrivebeskyttet.
 
 ## Egendefinerte items {#custom-items}
 
@@ -270,7 +270,7 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Den ber om `commands`, `events`, `persistence`, `virtual` og `world_write`. På siden [Hendelser](events.md#blocks-items-and-inventories) kan du lese mer om fasene og om hvordan `"inventory_click"` kan stoppe et klikk først. Et nytt klikk som ble sendt før klienten så resultatet av det første, går ikke videre til pluginen. Serveren sender i stedet vinduet på nytt.
+Den ber om `commands`, `events`, `persistence`, `virtual` og `world_write`. På siden [Hendelser](events.md#blocks-items-and-inventories) kan du lese mer om fasene og om hvordan `"inventory_click"` kan stoppe et klikk først. Et nytt klikk som ble sendt før klienten så resultatet av det første, går ikke videre til pluginen. Serveren sender i stedet vinduet på nytt. I en reservert meny som bare tillater uttak, kan flere skiftklikk mottatt i samme tick nå forskjellige plasser som ennå er uendret. Hvert klikk må godkjennes for seg.
 
 Skal spillere kunne legge items i et slikt vindu, kaller du `inventory_set_virtual_interactive` etter `inventory_track_virtual`. For de to øverste radene i en kiste er både `put` og `take` `(1u64 << 18) - 1`, og alle andre plasser er fortsatt knapper. Items flyttes der som i en kiste, og `"virtual_menu"` kommer etter hvert klikk med plassene slik klikket etterlot dem. Det som ligger i de plassene, er pluginens, så lagre det ved hvert klikk. Når vinduet lukkes, får spillerne bare tilbake det markøren holder, og `closed` har plassene en gang til.
 

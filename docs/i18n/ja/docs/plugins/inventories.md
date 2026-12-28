@@ -52,7 +52,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `inventory_get(inventory, slot)` | スロットのスタックの NBT。空のスロットでは空のバイト列。 | 40 を超えるスロットは `bad_argument`。`stale_handle`、`out_of_region`。 |
 | `inventory_set(inventory, slot, item)` | スロットにスタックを入れます。空のバイト列ではスロットを空にします。`world_write` が必要です。 | 40 を超えるスロット、文字列の `id` がないスタック、コーデックに合わないコンポーネントは `bad_argument`。`item` が NBT でなければ `bad_layout`。同じ呼び出しで `player_grant_items` または `player_item_transaction` を呼んだ後は `conflict`。`stale_handle`、`out_of_region`。 |
 
-これらの呼び出しは、ほかのインベントリにも使えます：`"container_open"` のハンドラーが受け取る変更可能なインベントリ、`"inventory_click"`、`"virtual_menu"`、`"container_close"` が渡す読み取り専用のインベントリ（`inventory_set` は `denied`）、そして[仮想コンテナ](#virtual-containers)（それを開いた呼び出しの実行中）です。サイズはそれぞれ異なるので、`inventory_size` で調べてください。
+これらの呼び出しは、ほかのインベントリにも使えます：`"container_open"` のハンドラーが受け取る変更可能なインベントリ、`"inventory_click"`、`"virtual_menu"`、`"container_close"` が渡す読み取り専用のインベントリ（`inventory_set` は `denied`）、そして[仮想コンテナ](#virtual-containers)（それを開いた呼び出しの実行中）です。サイズはそれぞれ異なるので、`inventory_size` で調べてください。 `reserved_loot` のスナップショットは読み取り専用です。
 
 ## カスタムアイテム {#custom-items}
 
@@ -270,7 +270,7 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-このプラグインは `commands`、`events`、`persistence`、`virtual`、`world_write` を要求します。フェーズの詳細と、`"inventory_click"` で先にクリックを止める方法は、[イベント](events.md#blocks-items-and-inventories)で説明しています。1 回目のクリックの結果がクライアントに届く前に送られた 2 回目のクリックは、プラグインに渡されません：サーバーは代わりに画面を再送します。
+このプラグインは `commands`、`events`、`persistence`、`virtual`、`world_write` を要求します。フェーズの詳細と、`"inventory_click"` で先にクリックを止める方法は、[イベント](events.md#blocks-items-and-inventories)で説明しています。1 回目のクリックの結果がクライアントに届く前に送られた 2 回目のクリックは、プラグインに渡されません：サーバーは代わりに画面を再送します。 取り出し専用の予約済みメニューでは、同じティックで受信した連続の Shift クリックも、まだ変更されていない別々のスロットが対象なら処理できます。クリックごとに承認が必要です。
 
 このような画面にプレイヤーがアイテムを入れられるようにするには、`inventory_track_virtual` の後に `inventory_set_virtual_interactive` を呼び出します。チェストの上 2 行なら `put` も `take` も `(1u64 << 18) - 1` で、ほかのスロットはボタンのままです。アイテムはチェストと同じように動き、クリックのたびに、その結果のスロットとともに `"virtual_menu"` が届きます。これらのスロットのアイテムはプラグインのものなので、クリックのたびに保存してください。画面を閉じたときプレイヤーに戻るのはカーソル上のものだけで、`closed` にはもう一度スロットの内容が入ります。
 

@@ -597,6 +597,16 @@ A block face.
 | `west` | 4 | -X. |
 | `east` | 5 | +X. |
 
+### LootAction
+
+What the reservation owner requests when a player opens a container.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `none` | 0 | Decline the open or withdraw an earlier request. |
+| `resume` | 1 | Resume a saved view without rolling loot. |
+| `roll` | 2 | Roll the loot table for this player. |
+
 ### ClickAction
 
 What an inventory click does, as vanilla's click types.

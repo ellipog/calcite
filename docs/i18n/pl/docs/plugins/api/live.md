@@ -249,7 +249,7 @@ W razie powodzenia zwraca 0.
 
 ## live_chunk_state
 
-Stopień wczytania chunka. Bit 1 oznacza pełne wczytanie, 2 przetwarzanie ticków bloków, a 4 przetwarzanie ticków bytów.
+Stopień wczytania chunka. Bit 1 oznacza pełne wczytanie, 2 przetwarzanie ticków bloków, a 4 przetwarzanie ticków bytów. Bit 8 oznacza, że dowolna wtyczka wstrzymała go przez `live_chunk_pause`, od wersji 1.63. Może być ustawiony także dla niewczytanego chunka, więc aby sprawdzić, czy chunk jest wczytany, użyj bitu 1, a nie porównania wyniku z 0.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2385,3 +2385,24 @@ int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t
 | `z` | `i32` | Z. |
 
 Wynik: `u32`. Wynik 0 oznacza, że nigdzie w tym świecie ochrona nie ogranicza zmian wprowadzanych przez wtyczkę, więc do następnego wywołania wtyczki nie trzeba sprawdzać innych pozycji. Wynik 1 oznacza, że ograniczenia obowiązują gdzie indziej w tym świecie, a 2, że obowiązują na tej pozycji.
+
+## live_chunk_pause
+
+Wstrzymuje chunk albo go wznawia od początku następnego ticku świata. Wstrzymany chunk pozostaje załadowany, a gracze nadal go widzą, mogą po nim chodzić i go zmieniać. Jego byty, byty blokowe, zaplanowane ticki i losowe ticki stoją jednak w miejscu, tak jak poza odległością symulacji. Nic w nim poza graczami nie jest popychane, ani przez zderzenia, ani przez eksplozje. To, co na czymś jedzie, działa dalej albo stoi razem z tym, co je wiezie, ale gracze zawsze działają dalej i mogą zsiąść. Moby nie pojawiają się w nim ani naturalnie, ani jako patrole, fantomy, koty, oblężenia czy wędrowni handlarze. Moby, które już w nim są, nie znikają, ale nadal wliczają się do limitów mobów. Po wznowieniu do zaplanowanych ticków i do końca czasu odnowienia lejów zostaje tyle samo czasu, co przed wstrzymaniem, także wtedy, gdy chunk został w tym czasie zapisany lub zwolniony, a tick zaplanowany podczas wstrzymania odczekuje całe opóźnienie. Działa to także dla chunka, który nie jest jeszcze załadowany. Wtyczka może wstrzymać najwyżej 65,536 chunków w każdym świecie, załadowanych lub nie, a przy kolejnym otrzymuje `budget_exceeded`. Chunk rusza dalej, gdy żadna wtyczka go nie wstrzymuje. Obszary chronione przez `world_guards_set` nie blokują wstrzymania. Wstrzymania nie są zapisywane. Pozostają, gdy zawiedzie wywołanie wtyczki i gdy zostanie ona przeładowana, więc przy `stop` wznów to, czego nowa wersja może już nie chcieć wstrzymywać. Kończą się po wyłączeniu lub usunięciu wtyczki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 449 | 1.63 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `chunk_x` | `i32` | Współrzędna X chunka. |
+| `chunk_z` | `i32` | Współrzędna Z chunka. |
+| `on` | `bool` | `true` wstrzymuje chunk, `false` go wznawia. |
+
+W razie powodzenia zwraca 0.

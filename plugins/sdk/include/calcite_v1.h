@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 60u
-#define CALCITE_V1_ABI_VERSION 0x1003cu
-#define CALCITE_V1_FN_COUNT 447u
+#define CALCITE_V1_ABI_MINOR 63u
+#define CALCITE_V1_ABI_VERSION 0x1003fu
+#define CALCITE_V1_FN_COUNT 450u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -161,6 +161,7 @@ extern "C" {
 #define CALCITE_V1_CAP_HOLD_TICK 30u
 #define CALCITE_V1_CAP_DATA_FOLDER 29u
 #define CALCITE_V1_CAP_WEB 32u
+#define CALCITE_V1_CAP_RESERVED_LOOT 33u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -459,6 +460,9 @@ extern "C" {
 #define CALCITE_V1_FACE_SOUTH 3u
 #define CALCITE_V1_FACE_WEST 4u
 #define CALCITE_V1_FACE_EAST 5u
+#define CALCITE_V1_LOOT_ACTION_NONE 0u
+#define CALCITE_V1_LOOT_ACTION_RESUME 1u
+#define CALCITE_V1_LOOT_ACTION_ROLL 2u
 #define CALCITE_V1_CLICK_ACTION_PICKUP 0u
 #define CALCITE_V1_CLICK_ACTION_QUICK_MOVE 1u
 #define CALCITE_V1_CLICK_ACTION_SWAP 2u
@@ -778,6 +782,11 @@ extern "C" {
 #define CALCITE_V1_EVENT_ITEM_DAMAGE 88u
 #define CALCITE_V1_EVENT_MOB_ITEM_DAMAGE 89u
 #define CALCITE_V1_EVENT_ITEM_MEND 90u
+#define CALCITE_V1_EVENT_ANVIL_PREPARE 91u
+#define CALCITE_V1_EVENT_GRINDSTONE_PREPARE 92u
+#define CALCITE_V1_EVENT_ENCHANTING_PREPARE 93u
+#define CALCITE_V1_EVENT_ENCHANTING_APPLY 94u
+#define CALCITE_V1_EVENT_SMITHING_PREPARE 95u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2393,6 +2402,9 @@ typedef struct CalciteHostV1 {
     int32_t (*player_merchant_preview)(void* host, uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
     int32_t (*player_item_sequence)(void* host, uint64_t ctx, uint64_t player, int64_t* out);
     int32_t (*player_item_transaction)(void* host, uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
+    int32_t (*player_enchantment_seed)(void* host, uint64_t ctx, uint64_t player, int32_t* out);
+    int32_t (*player_set_enchantment_seed)(void* host, uint64_t ctx, uint64_t player, int32_t seed);
+    int32_t (*live_chunk_pause)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3925,8 +3937,9 @@ CALCITE_V1_IMPORT("live_block_entity_read") int32_t calcite_v1_live_block_entity
  * other, vanilla decides. (ID 311)
  */
 CALCITE_V1_IMPORT("live_block_entity_write") int32_t calcite_v1_live_block_entity_write(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* saved_ptr, size_t saved_len, const uint8_t* client_ptr, size_t client_len, uint32_t send);
-/* How far a chunk is loaded. Bits: 1 fully loaded, 2 its blocks tick, 4 its entities tick. (ID
- * 312)
+/* How far a chunk is loaded. Bits: 1 fully loaded, 2 its blocks tick, 4 its entities tick, 8 any
+ * plugin paused it with `live_chunk_pause`, since 1.63. Bit 8 can be set on a chunk that isn't
+ * loaded, so to know whether one is, test bit 1 and not whether the result is 0. (ID 312)
  */
 CALCITE_V1_IMPORT("live_chunk_state") int32_t calcite_v1_live_chunk_state(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
 /* Every open world, the overworld first. (ID 313) */
@@ -4566,6 +4579,31 @@ CALCITE_V1_IMPORT("player_item_sequence") int32_t calcite_v1_player_item_sequenc
  * discard the plan silently. Check player_item_sequence later. (ID 446)
  */
 CALCITE_V1_IMPORT("player_item_transaction") int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
+/* Reads the seed an enchanting table makes a player's offers from. It changes each time they
+ * enchant. Pending changes are excluded. (ID 447)
+ */
+CALCITE_V1_IMPORT("player_enchantment_seed") int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
+/* Sets the seed an enchanting table makes a player's offers from, after a successful call. A table
+ * they have open makes its offers again on the next tick. The same item, seed and bookshelves
+ * always give the same offers. The seed they had already changes nothing. (ID 448)
+ */
+CALCITE_V1_IMPORT("player_set_enchantment_seed") int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);
+/* Pauses a chunk, or resumes it, from the start of the world's next tick. A paused chunk stays
+ * loaded and players still see it, walk in it and change it, but its entities, block entities,
+ * scheduled ticks and random ticks stand still, as beyond the simulation distance. Nothing in it
+ * but players is pushed, by what bumps into it or by an explosion. What rides something goes on or
+ * stands still with what carries it, but players always go on, and can get off. No mobs spawn in
+ * it naturally or as patrols, phantoms, cats, sieges or wandering traders. Its own mobs don't
+ * despawn, but still count towards the mob caps. Once it's resumed, its scheduled ticks and its
+ * hoppers' cooldowns have as long left as they had, also if it was saved or unloaded meanwhile,
+ * and a tick scheduled meanwhile waits its whole delay. It works for a chunk that isn't loaded yet
+ * too. A plugin can have at most 65,536 chunks of a world paused, loaded or not, and one more
+ * returns `budget_exceeded`. A chunk goes on once no plugin has it paused. Guards set with
+ * `world_guards_set` don't stop a pause. Pauses aren't saved. They stay when a call of the plugin
+ * fails and when it's reloaded, so resume at `stop` what the new version may not want paused. They
+ * end when the plugin is disabled or removed. (ID 449)
+ */
+CALCITE_V1_IMPORT("live_chunk_pause") int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
