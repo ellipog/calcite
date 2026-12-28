@@ -260,7 +260,7 @@ import server.sending.{INLINE_BYTES, Outbox, SectionReveal, Sending, UNTRANSLATE
 import server.status.{PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter, apply_mask, chat_mask_tag, plugin_chat_mask}
 import server.play.{environment_with, with_card, World, WorldState, block_states, component_of as text_of, damage_types_of, entity_tag_kinds, entity_tag_names, natural_source, poi_tag_bits, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
-import server.entity_io.{DecodedEntityChunk, EntityDone, EntityJobs, decode_entity_chunk}
+import server.entity_io.{DecodedEntityChunk, EntityDone, EntityIoDiag, EntityJobs, decode_entity_chunk}
 import server.alloc_trim.{BgTrim}
 import server.entity_regions.{EntityRegions, RegionTally}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
@@ -11112,6 +11112,8 @@ pub struct Network {
     journal_staged: LinkedMap<String, LinkedMap<i64, (ChunkPos, ChunkWhole?)>>? = none
     journal_staged_count: usize = 0
     journal_stage_started: u64? = none
+    // Whether saves that a store turned away came back and wait for the next batch (CAL-3472).
+    journal_again: bool = false
     // The autosave whose chunks the chunk and entity threads are to be asked about at the next
     // batch, and once asked, its tick and their answers to come; and whether a clean stop's to
     // remove the journal once everything's written (CAL-1040). Each with the save's number among
@@ -11290,6 +11292,8 @@ pub struct Network {
     // `sendAllPlayerInfoIn` counts them.
     pause_when_empty: i32 = 0
     empty_ticks: i32 = 0
+    // Whether the pause that's on has had a batch of the rescue journal since the last save (CAL-3520).
+    pause_batched: bool = false
     player_info_in: i32 = 0
     fill_unoptimized_for_test: bool = false
     fill_nav_calls_for_test: u32 = 0
@@ -17506,8 +17510,13 @@ impl Network {
             }
         }
         self.save_level()
-        if flush and self.journal_every > 0 {
-            self.journal_now()
+        // The entity chunks wait for the batch after the one the players' save made. A paused server makes
+        // none by itself, and may not even tick, so this save makes it (CAL-3507, CAL-3512).
+        if flush or self.pausing() {
+            if self.journal_every > 0 { self.journal_now() }
+        } else {
+            // Something may pause it before its next tick, or have it paused again (CAL-3520).
+            self.pause_batched = false
         }
         self.journal_base(complete)
         if held { self.release_saves() }
@@ -18250,7 +18259,7 @@ impl Network {
         }
         // Counted only where there is one, as entity chunks saved later wait for the batch after it.
         if saves.is_empty() { return }
-        self.levels[d].batched(batch_seq)
+        _ = self.levels[d].batched(batch_seq)
         self.journal_batches = batch_seq
         if not self.hand_batch(saves, [], batch_seq) { return }
         if let s = mut self.saving {
@@ -18492,20 +18501,30 @@ impl Network {
     }
 
     // While an empty server is paused no batch follows another, so what a world's store turned away is
-    // looked for here, as often, and a batch made only where some came back (CAL-3187).
+    // looked for here, as often, and a batch made only where some came back (CAL-3187), be it as the last
+    // batch was made (CAL-3472).
     fn journal_paused(mut self) {
         if self.journal_every <= 0 or self.halted or self.empty_ticks % self.journal_every != 0 { return }
-        var came = false
         for d in self.all_levels() {
             if not self.shared_provider_dimensions.contains(d) { continue }
-            came = self.levels[d].take_again() or came
+            if self.levels[d].take_again() { self.journal_again = true }
             var es = self.take_entities(d)
-            came = entities_again(mut es) or came
+            if entities_again(mut es) { self.journal_again = true }
             self.put_entities(d, es)
         }
         // One that couldn't have every chunk in this tick goes on in the next.
-        if came or self.journal_stage_started != none { _ = self.journal_snapshot_live() }
+        if self.journal_again or self.journal_stage_started != none { _ = self.journal_snapshot_live() }
     }
+
+    /// Makes a batch now, unless the saver is busy. Whether saves that a store turned away came back as it
+    /// was made, and wait for the next.
+    pub fn batch_for_test(mut self) -> bool {
+        _ = self.journal_snapshot_live()
+        return self.journal_again
+    }
+
+    /// Whether such saves still wait for a batch.
+    pub fn batch_due_for_test(self) -> bool { return self.journal_again }
 
     // One atomic batch for the rescue journal, all as this tick left it (CAL-1039): each player in
     // the world as `save_player_as` saves them, with their statistics and advancements staggered
@@ -18517,6 +18536,7 @@ impl Network {
         let tick = u64.wrap(self.world.game_time)
         let server_tick = self.journal_server_tick
         let dims = self.all_levels()
+        self.journal_again = false
         if drain_all {
             self.drain_all_journal_chunks(dims.copy())
         }
@@ -18570,7 +18590,7 @@ impl Network {
             for (pos, tag) in pois {
                 saves.push(Save.Poi("{folder}/poi", pos, tag.copy()))
             }
-            self.levels[d].batched(batch_seq)
+            if self.levels[d].batched(batch_seq) { self.journal_again = true }
         }
         if drain_all and self.journal_in == 0 {
             self.journal_in = self.journal_every
@@ -18845,7 +18865,7 @@ impl Network {
             if let jobs = mut es.jobs { jobs.batched(batch_seq) }
             cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX)
             // Only now, as the cap lets go of the oldest, and these aren't in a batch yet.
-            _ = entities_again(mut es)
+            if entities_again(mut es) { self.journal_again = true }
         }
         self.put_entities_box_inner(d, es_bx, false)
     }
@@ -19314,6 +19334,8 @@ impl Network {
         if threshold <= 0 or self.empty_ticks <= threshold {
             return false
         }
+        // The next tick makes a batch of the rescue journal, which the last save waits for (CAL-3520).
+        if not self.pause_batched { return false }
         if self.stopping() or self.stop_queued() or self.restart_in_progress() or self.link.replaying() or not self.downloads.is_empty() {
             return false
         }
@@ -22154,14 +22176,16 @@ impl Network {
         // `pauseWhenEmptySeconds() * 20` and `emptyTicks++`, in Java's ints, which wrap.
         let threshold = self.pause_when_empty.wrapping_mul(20)
         if threshold <= 0 {
+            self.pause_batched = false
             return false
         }
-        if self.players_online() == 0 and self.pregens.is_empty() and not self.tick_rate.sprinting() {
+        if self.nobody_here() {
             self.empty_ticks = self.empty_ticks.wrapping_add(1)
         } else {
             self.empty_ticks = 0
         }
         if self.empty_ticks < threshold {
+            self.pause_batched = false
             return false
         }
         if self.empty_ticks == threshold {
@@ -22179,8 +22203,29 @@ impl Network {
             self.trim_alloc_now()
             self.profiler.part(STEP_ALLOC_TRIM)
             self.profiler.add_phase_since(PHASE_PERSISTENCE, save_0)
+        } else if not self.pause_batched {
+            // The time was set to less than the server's been empty for, which pauses it with no autosave, as
+            // in vanilla. What the last save handed over still waits for a batch, and none follows (CAL-3520).
+            // A replay has no journal, but has to read the same (CAL-3074).
+            let batch_0 = self.profiler.clock_ns()
+            self.profiler.parts()
+            self.read_before_pause()
+            self.journal_now()
+            self.profiler.part(STEP_JOURNAL)
+            self.profiler.add_phase_since(PHASE_PERSISTENCE, batch_0)
         }
+        self.pause_batched = true
         return true
+    }
+
+    fn nobody_here(self) -> bool {
+        return self.players_online() == 0 and self.pregens.is_empty() and not self.tick_rate.sprinting()
+    }
+
+    // Whether `paused` is about to say so of this tick.
+    fn pausing(self) -> bool {
+        let threshold = self.pause_when_empty.wrapping_mul(20)
+        return threshold > 0 and self.nobody_here() and self.empty_ticks.wrapping_add(1) >= threshold
     }
 
     /// The levels in the order vanilla's `getAllLevels` has them, `MinecraftServer.levels`, which
@@ -127987,6 +128032,16 @@ impl Network {
         let held = self.entities[d] else return 0
         let es = held.value else return 0
         return es.reading
+    }
+
+    /// For a test: what the entity thread of the level `d` has left to do, once it says so (CAL-3512).
+    pub fn entity_io_for_test(self, d: usize) -> EntityIoDiag? {
+        let held = self.entities[d] else return none
+        let es = held.value else return none
+        let jobs = es.jobs else return none
+        var asks = jobs.flusher() else return none
+        var reply = asks.ask_diag()
+        return reply.wait()
     }
 
     /// Runs production `save_entity_chunks(d)` (for deterministic save-pass unit tests).
