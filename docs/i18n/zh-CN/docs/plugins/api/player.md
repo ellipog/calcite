@@ -1271,3 +1271,22 @@ int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 | `player` | [`handle:player`](README.md#handles) | 在线玩家。 |
 
 结果： `bytes`. 以 NBT 文本组件表示的后缀；没有后缀时为空文本组件。
+
+## player_change_server
+
+通过玩家现有的连接，将其送往群组服中的另一台服务器。请求会进入队列：发出调用的处理程序或回调返回后，触发 `player_change_server`，取消则放弃此次传送。在另一台服务器有位置之前，玩家继续在此处游戏。若没有位置，玩家会留下，并在聊天中得知原因。若服务器不在群组服中，返回 `not_found`；若为此服务器，返回 `bad_argument`；在 `player_transfer` 或 `player_change_server` 的处理程序中返回 `denied`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 445 | 1.52 | region, server, live | `player_admin` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `server` | `str` | 服务器在 `network.toml` 中的 ID。 |
+
+成功时返回 0。

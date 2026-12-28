@@ -96,6 +96,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_set_abilities(player, abilities)` | 更改玩家能力并发送给客户端。需要 `player_admin`。 | flags 大于 15、不可飞行却在飞行，或速度不在 0 到 1 之间时返回 `bad_argument`。 |
 | `player_kick(player, reason)` | 像 `/kick` 一样，附带原因断开玩家。断开操作会排队：发出调用的处理器或回调返回后，`player_kick` 会像 `/kick` 一样触发，取消则会让玩家留在这里。调用方可以在自己的 `player_kick` 处理器中看到结果。 | 如果原因不是 NBT 文本组件，则为 `bad_argument` 或 `bad_layout`；在 `"player_kick"` 或 `"player_transfer"` 处理器中为 `denied`；玩家正在离开时为 `stale_handle`。需要 `player_admin`。 |
 | `player_transfer(player, server, port)` | 将玩家发送到另一台服务器，与 `/transfer` 相同。发送会排队：发起调用的处理器或回调返回后，`"player_transfer"` 会像 `/transfer` 时一样触发，被取消则不发送。调用方在自己的 `"player_transfer"` 处理器中看到结果。需要 `player_admin`。 | `server` 为空或超过 32767 字节，或端口不在 1 到 65535 之间时返回 `bad_argument`。在 `"player_transfer"` 处理器中返回 `denied`。正在离开的玩家返回 `stale_handle`。 |
+| `player_change_server(player, server)` | 按 `network.toml` 中的 ID，通过玩家现有的连接将其送往[群组服](../guide/network.md)中的另一台服务器。发送会排队：发起调用的处理器或回调返回后，会触发 `"player_change_server"`，被取消则不发送。在另一台服务器有位置之前，玩家继续在这里游戏。若没有位置，玩家会留下，并在聊天中得知原因。需要 `player_admin`。 | 服务器不在群组服中时返回 `not_found`。指定此服务器自身时返回 `bad_argument`。在 `"player_change_server"` 或 `"player_transfer"` 处理器中返回 `denied`。正在离开的玩家返回 `stale_handle`。 |
 | `player_connection(player)` | 玩家的连接，用于[自定义负载和原始数据包](raw-packets.md)。在 `player_login` 和 `configuration_start` 处理器中，也适用于事件所涉及的、尚未在线的玩家。 | 玩家不在线或正在离开时返回 `stale_handle`。 |
 | `connection_player(connection)` | 反向查找，在网络线程上使用：返回当前调用所针对的连接上的玩家，例如自定义负载的发送者。 | 在网络调用之外，或连接进入游戏之前返回 `wrong_phase`。 |
 

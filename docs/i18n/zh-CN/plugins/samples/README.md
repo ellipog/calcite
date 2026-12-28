@@ -48,6 +48,12 @@ Web link 把本机上某个程序的网页放到玩家加入服务器所用的�
 
 在 `weblink/` 中使用 `calx build --plugin weblink.calx` 或 `calx build --target wasm32 weblink.calx` 构建 [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx)，并将二进制文件放在 [`weblink.toml`](../../../../../plugins/samples/weblink/weblink.toml) 旁边。在 `plugins/weblink/config.toml` 中设置 `path`（例如 `"/"`）和程序的 `address`（例如 `"127.0.0.1:8000"`）。设为 `require-trusted-plugins=true` 时，需要授予它 `web`。参见[网页](../../docs/plugins/web-pages.md)。
 
+## Servers {#servers}
+
+Servers 让玩家在[群组服](../../docs/guide/network.md)的服务器之间切换。`/server` 打开列出所有服务器的菜单，`/server <id>` 直接前往某个服务器，Esc 界面上还会多出一个打开菜单的按钮。这些命令使用 `servers.use`。
+
+在 `servers/` 中使用 `calx build --plugin servers.calx` 或 `calx build --target wasm32 servers.calx` 构建 [`servers.calx`](../../../../../plugins/samples/servers/servers.calx)。在群组服的每个服务器上，将二进制文件和 [`servers.toml`](../../../../../plugins/samples/servers/servers.toml) 放入 `plugins/`，并将 `data/` 复制到 `plugins/servers/data/` 以显示该按钮。在 `plugins/servers/config.toml` 中，`icons` 为每个服务器指定一个物品，例如 `["survival=iron_sword"]`，`hidden` 指定不在菜单中显示的服务器。设为 `require-trusted-plugins=true` 时，需要授予它 `persistence`、`player_admin`、`virtual` 和 `world_write`。
+
 ## 模组客户端示例 {#modded-client-showcase}
 
 在 `modded_showcase/` 目录用 `calx build --plugin modded_showcase.calx` 或 `calx build --target wasm32 modded_showcase.calx` 构建 [`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/modded_showcase.calx)。将二进制文件放在 [`modded_showcase.toml`](../../../../../plugins/samples/modded_showcase/modded_showcase.toml) 旁。它需要在 `plugins/capabilities.toml` 的 `[plugins.modded_showcase]` 下授予 `registries` 和 `modded_clients`。

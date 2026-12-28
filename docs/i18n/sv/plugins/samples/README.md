@@ -48,6 +48,12 @@ Web link lägger ut sidorna från ett program på den här maskinen på adressen
 
 Bygg [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx) i `weblink/` med `calx build --plugin weblink.calx` eller `calx build --target wasm32 weblink.calx`. Lägg binärfilen bredvid [`weblink.toml`](../../../../../plugins/samples/weblink/weblink.toml). I `plugins/weblink/config.toml` anger du `path`, till exempel `"/"`, och programmets adress i `address`, till exempel `"127.0.0.1:8000"`. Med `require-trusted-plugins=true` måste den få behörigheten `web`. Se [Webbsidor](../../docs/plugins/web-pages.md).
 
+## Servers {#servers}
+
+Servers tar spelare från en server i ett [nätverk](../../docs/guide/network.md) till en annan. `/server` öppnar en meny med alla servrar, `/server <id>` går direkt dit, och Esc-skärmen får en knapp som öppnar menyn. Kommandona använder `servers.use`.
+
+Bygg [`servers.calx`](../../../../../plugins/samples/servers/servers.calx) i `servers/` med `calx build --plugin servers.calx` eller `calx build --target wasm32 servers.calx`. Lägg binärfilen och [`servers.toml`](../../../../../plugins/samples/servers/servers.toml) i `plugins/` på varje server i nätverket, och kopiera `data/` till `plugins/servers/data/` för knappen. I `plugins/servers/config.toml` ger `icons` varje server ett föremål, till exempel `["survival=iron_sword"]`, och `hidden` utelämnar servrar ur menyn. Med `require-trusted-plugins=true` behöver den tillåtelse för `persistence`, `player_admin`, `virtual` och `world_write`.
+
 ## Exempel med moddad klient {#modded-client-showcase}
 
 Bygg [`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/modded_showcase.calx) från `modded_showcase/` med `calx build --plugin modded_showcase.calx` eller `calx build --target wasm32 modded_showcase.calx`. Installera binären bredvid [`modded_showcase.toml`](../../../../../plugins/samples/modded_showcase/modded_showcase.toml). Operatören måste bevilja `registries` och `modded_clients`, under `[plugins.modded_showcase]` i `plugins/capabilities.toml`.

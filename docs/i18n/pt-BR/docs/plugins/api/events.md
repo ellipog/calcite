@@ -1311,3 +1311,16 @@ Um jogador clicou com o botão esquerdo em um bloco: começa a cavá-lo, ou o qu
 | `face` | [`enum:Face`](types.md#face) | não | A face do bloco em que se clicou. |
 | `state` | `u32` | não | Seu ID de estado de bloco em tempo de execução. |
 | `item` | `item` | não | O item na mão principal, omitido se vazia. Opcional. |
+
+## player_change_server
+
+Um jogador vai ser enviado a outro servidor da rede por `player_change_server`. Cancelar faz com que ele fique aqui. Não é disparado quando a rede manda um jogador de volta para o servidor de entrada, por exemplo depois de uma expulsão.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 86 | 1.52 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `server` | `str` | sim | O ID do outro servidor. Se não for outro servidor da rede, mantém o valor anterior. |

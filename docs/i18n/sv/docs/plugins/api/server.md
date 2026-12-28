@@ -185,3 +185,17 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 Resultat: `str`. Namnet, till exempel `world`.
+
+## network_servers
+
+Servrarna i nätverket som den här servern ingår i, den själv inräknad, i samma ordning som i `network.toml`. Tom för en server som inte ingår i ett nätverk.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 444 | 1.52 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En namnlös NBT-lista med compounds, en för varje server: strängarna `id` och `name` samt byten `entry` och `here`, som är 1 för servern som nya spelare kommer till och för den här.

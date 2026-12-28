@@ -1271,3 +1271,22 @@ int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 | `player` | [`handle:player`](README.md#handles) | Gracz online. |
 
 Wynik: `bytes`. Sufiks jako komponent tekstowy NBT lub pusty komponent tekstowy, jeśli nie ma sufiksu.
+
+## player_change_server
+
+Przenosi gracza na inny serwer sieci w ramach istniejącego połączenia. Zlecenie trafia do kolejki. Po zakończeniu funkcji obsługi lub funkcji zwrotnej, która zleciła przeniesienie, wywoływane jest `player_change_server`, a anulowanie odrzuca zlecenie. Gracz gra tutaj dalej, dopóki drugi serwer nie ma dla niego miejsca. Jeśli go nie ma, gracz zostaje i dowiaduje się z czatu dlaczego. Zwraca `not_found` dla serwera spoza sieci, `bad_argument` dla tego serwera i `denied` w funkcji obsługi `player_transfer` lub `player_change_server`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 445 | 1.52 | region, server, live | `player_admin` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+| `server` | `str` | ID serwera w `network.toml`. |
+
+W razie powodzenia zwraca 0.

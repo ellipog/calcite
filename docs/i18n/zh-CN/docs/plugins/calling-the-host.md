@@ -130,5 +130,6 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `player_sound`、`world_sound` | 播放声音，名称写法与 `/playsound` 相同，使用某个 `SOUND_CATEGORY_*` 滑块。在区域作用域中也可用。 | 名称不是 ID 或滑块未知时返回 `bad_argument`。 |
 | `permission_check_default` | 与 `permission_check` 相同，但对没有插件注册的节点使用调用者的默认值。在区域和全局作用域中也可用。 | `stale_handle` |
 | `server_online_mode`、`server_max_players`、`server_level_name` | `online-mode`、`max-players` 和 `level-name`。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
+| `network_servers` | 此服务器所在[群组服](../guide/network.md)的各台服务器（包括其自身），以 NBT 列表给出。SDK 的 `servers(ctx)` 可读取它。不属于群组服的服务器返回空列表。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
 
 签名、作用域和数据布局见参考文档（英文）：[核心](../../../../../docs/plugins/api/core.md)、[服务器、时间与随机数](../../../../../docs/plugins/api/server.md)、[命名空间 ID](../../../../../docs/plugins/api/id.md) 和[文本](../../../../../docs/plugins/api/text.md)。

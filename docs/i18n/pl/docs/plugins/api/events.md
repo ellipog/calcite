@@ -1311,3 +1311,16 @@ Gracz kliknął blok lewym przyciskiem myszy. Zaczyna go kopać albo niszczy go 
 | `face` | [`enum:Face`](types.md#face) | nie | Kliknięta ściana bloku. |
 | `state` | `u32` | nie | ID stanu bloku nadane w czasie działania serwera. |
 | `item` | `item` | nie | Przedmiot w głównej ręce. Pole pomijane, gdy ręka jest pusta. Opcjonalne. |
+
+## player_change_server
+
+Gracz ma zostać przeniesiony na inny serwer sieci za pomocą `player_change_server`. Po anulowaniu pozostaje tutaj. Zdarzenie nie jest wywoływane, gdy sieć odsyła gracza na serwer wejściowy, na przykład po wyrzuceniu.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 86 | 1.52 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `server` | `str` | tak | ID drugiego serwera. Jeśli nie jest to inny serwer sieci, zostaje poprzednia wartość. |

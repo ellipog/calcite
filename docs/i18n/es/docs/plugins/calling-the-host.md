@@ -130,5 +130,6 @@ Una llamada ve sus propios cambios al momento: los jugadores y entidades donde l
 | `player_sound`, `world_sound` | Reproducen un sonido con el nombre que usa `/playsound`, en un control `SOUND_CATEGORY_*`. También en el ámbito de región. | `bad_argument` para un nombre que no es un ID o un control desconocido. |
 | `permission_check_default` | `permission_check`, con el valor por defecto de quien llama para un nodo que ningún plugin registró. También en los ámbitos de región y global. | `stale_handle` |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` y `level-name`. También en los ámbitos de región y global. | `wrong_phase` durante la carga. |
+| `network_servers` | Los servidores de la [red](../guide/network.md) a la que pertenece este, incluido él mismo, como una lista NBT. La lee `servers(ctx)` del SDK. Vacía para un servidor que no está en ninguna. También en los ámbitos de región y global. | `wrong_phase` durante la carga. |
 
 Las firmas, los ámbitos y las disposiciones de datos están en la referencia (en inglés): [Núcleo](../../../../../docs/plugins/api/core.md), [Servidor, tiempo y aleatoriedad](../../../../../docs/plugins/api/server.md), [IDs con espacio de nombres](../../../../../docs/plugins/api/id.md) y [Texto](../../../../../docs/plugins/api/text.md).

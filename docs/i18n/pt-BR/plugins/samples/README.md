@@ -48,6 +48,12 @@ O Web link coloca as páginas de um programa desta máquina no endereço pelo qu
 
 Compile [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx) em `weblink/` com `calx build --plugin weblink.calx` ou `calx build --target wasm32 weblink.calx`. Instale o binário ao lado de [`weblink.toml`](../../../../../plugins/samples/weblink/weblink.toml). Em `plugins/weblink/config.toml`, defina `path`, por exemplo `"/"`, e o endereço do programa em `address`, por exemplo `"127.0.0.1:8000"`. Com `require-trusted-plugins=true`, é preciso conceder `web` a ele. Veja [Páginas web](../../docs/plugins/web-pages.md).
 
+## Servers {#servers}
+
+O Servers leva jogadores de um servidor de uma [rede](../../docs/guide/network.md) para outro. `/server` abre um menu com todos os servidores, `/server <id>` vai direto a um deles, e a tela do Esc ganha um botão que abre o menu. Os comandos usam `servers.use`.
+
+Compile [`servers.calx`](../../../../../plugins/samples/servers/servers.calx) em `servers/` com `calx build --plugin servers.calx` ou `calx build --target wasm32 servers.calx`. Em cada servidor da rede, coloque o binário e o [`servers.toml`](../../../../../plugins/samples/servers/servers.toml) em `plugins/` e copie `data/` para `plugins/servers/data/` para ter o botão. Em `plugins/servers/config.toml`, `icons` dá um item a cada servidor, por exemplo `["survival=iron_sword"]`, e `hidden` deixa servidores fora do menu. Com `require-trusted-plugins=true`, ele precisa de permissão para `persistence`, `player_admin`, `virtual` e `world_write`.
+
 ## Demonstração para clientes com mods {#modded-client-showcase}
 
 Compile [`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/modded_showcase.calx) em `modded_showcase/` com `calx build --plugin modded_showcase.calx` ou `calx build --target wasm32 modded_showcase.calx`. Instale o binário ao lado de [`modded_showcase.toml`](../../../../../plugins/samples/modded_showcase/modded_showcase.toml). Ele precisa de concessões para `registries` e `modded_clients`, em `[plugins.modded_showcase]` no arquivo `plugins/capabilities.toml`.

@@ -1311,3 +1311,16 @@ En spiller venstreklikket på en blokk: spilleren begynner å grave i den, eller
 | `face` | [`enum:Face`](types.md#face) | nei | Siden spilleren klikket på. |
 | `state` | `u32` | nei | Blokktilstandens kjøretids-ID. |
 | `item` | `item` | nei | Itemet i hovedhånden, utelatt hvis den er tom. Valgfritt. |
+
+## player_change_server
+
+En spiller skal sendes til en annen server i nettverket med `player_change_server`. Avbryter du, blir spilleren her. Hendelsen utløses ikke når nettverket sender en spiller tilbake til inngangsserveren, for eksempel etter en utkastelse.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 86 | 1.52 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `server` | `str` | ja | Den andre serverens ID. Er det ikke en annen server i nettverket, beholdes forrige verdi. |

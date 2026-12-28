@@ -1,0 +1,161 @@
+// Build with `calx build --plugin servers.calx` or `calx build --target wasm32 servers.calx`.
+// It's for the servers of a network, which `network.toml` starts: install it on each of them.
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_WARN, Player, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, VIRTUAL_MENU_PHASE_CLICK}
+import calcite.attrs.{Owner, config, on, permission, plugin, session}
+import calcite.items.{ItemEdit, new_item}
+import calcite.kit.{CommandInput, Event, NetworkServer, Part, Text, arg_spec, arg_text, command_spec, is_command, log, reply, servers, suggest, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "servers", name: "Servers", version: "0.1.0")
+pub struct Servers {
+    config: Config
+    use_servers: UseServers
+    open_menu: OpenMenu
+    commands: Commands
+    clicked: Clicked
+}
+
+@config
+pub struct Config {
+    /// The text at the top of the menu. Empty for "Servers" in each player's language.
+    pub title: String = ""
+    /// The item each server has in the menu, such as "survival=iron_sword".
+    pub icons: List<String> = []
+    /// The item of a server that isn't in `icons`.
+    pub icon: String = "grass_block"
+    /// Servers left out of the menu. `/server` still goes there.
+    pub hidden: List<String> = []
+}
+
+@permission("servers.use")
+pub struct UseServers {}
+
+/// The menu a player has open, and the server in each of its slots.
+@session(per: Owner.Player)
+pub struct OpenMenu {
+    pub number: i64 = 0
+    pub ids: List<String> = []
+}
+
+const MENU: i64 = 1
+// A chest's screen has one to six rows.
+const ROW: usize = 9
+const MOST: usize = 54
+
+// A name as the server's owner wrote it, where the client would have it in italics.
+fn upright(text: String) -> Tag {
+    var fields = LinkedMap<String, Tag>()
+    fields.insert(String("text"), Tag.String(text.copy()))
+    fields.insert(String("italic"), Tag.Byte(0))
+    return Tag.Compound(fields)
+}
+
+fn translated(key: str) -> Tag {
+    var fields = LinkedMap<String, Tag>()
+    fields.insert(String("translate"), Tag.String(String(key)))
+    return Tag.Compound(fields)
+}
+
+fn icon_of(cfg: Config, id: String) -> String {
+    for line in cfg.icons {
+        if let at = line.find("=") {
+            if line[..at].trim() == id { return line[at + 1..].trim().copy() }
+        }
+    }
+    return cfg.icon.copy()
+}
+
+// The server's item, or a plain one where the config names none there is.
+fn button(ctx: RegionCtx, cfg: Config, s: NetworkServer) -> List<u8> ! AbiError {
+    let icon = icon_of(cfg, s.id)
+    if let ok(item) = new_item(icon) {
+        if let ok(made) = labelled(ctx, item, s) { return made }
+    }
+    try log(ctx, LOG_LEVEL_WARN, "There's no item called {icon}, the icon of {s.id}")
+    return try labelled(ctx, try new_item("minecraft:paper"), s)
+}
+
+fn labelled(ctx: RegionCtx, item: own ItemEdit, s: NetworkServer) -> List<u8> ! AbiError {
+    var out = item
+    try out.set("custom_name", upright(s.name))
+    // The one they're on glints.
+    if s.here { try out.glint(true) }
+    return try out.build(ctx)
+}
+
+fn open(ctx: RegionCtx, p: Player, all: List<NetworkServer>) ! AbiError {
+    let cfg = try Config.get(ctx)
+    var shown = List<NetworkServer>()
+    for s in all {
+        if not cfg.hidden.contains(s.id) and shown.len() < MOST { shown.push(s.copy()) }
+    }
+    let rows = ((shown.len() + ROW - 1) / ROW).max(1)
+    let title = if cfg.title.is_empty() { translated("options.online.servers.header") } else { Tag.String(cfg.title.copy()) }
+    let screen = try ctx.inventory_open_virtual(p, try ctx.id_resolve(REGISTRY_MENU, "minecraft:generic_9x{rows}"), to_bytes(title))
+    var ids = List<String>()
+    for i in 0..shown.len() {
+        try ctx.inventory_set(screen, u32.wrap(i), try button(ctx, cfg, shown[i]))
+        ids.push(shown[i].id.copy())
+    }
+    try (OpenMenu { number: try ctx.inventory_track_virtual(screen, MENU), ids: ids }).put(ctx, p)
+}
+
+@on("virtual_menu")
+pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    if e.get<i64>("key") != some(MENU) or e.get<u32>("phase") != some(VIRTUAL_MENU_PHASE_CLICK) { return }
+    let slot = e.get<i32>("slot") ?? -1
+    let menu = try OpenMenu.of(ctx, p)
+    if slot < 0 or usize.wrap(slot) >= menu.ids.len() { return }
+    if let err(problem) = ctx.player_change_server(p, menu.ids[usize.wrap(slot)]) {
+        // The one they're on.
+        if problem.code == STATUS_BAD_ARGUMENT { return }
+        fail problem
+    }
+    try ctx.inventory_close_virtual(p, menu.number)
+}
+
+fn run(ctx: RegionCtx, cmd: CommandInput, p: Player) ! Text {
+    let all = try servers(ctx)
+    if let (_, partial) = cmd.suggest {
+        var choices = List<String>()
+        for s in all {
+            if not s.here and s.id.starts_with(partial.to_lower_root()) { choices.push(s.id.copy()) }
+        }
+        try suggest(ctx, choices)
+        return
+    }
+    if all.is_empty() { fail Text.plain("This server isn't in a network.") }
+    let id = (try arg_text(cmd, "id")) ?? String()
+    if id.is_empty() {
+        try open(ctx, p, all)
+        return
+    }
+    // Where the other server has no place for them, they're told by the server they're on.
+    if let err(problem) = ctx.player_change_server(p, id) {
+        if problem.code == STATUS_NOT_FOUND { fail Text.plain("There's no server called {id}.") }
+        if problem.code == STATUS_BAD_ARGUMENT { fail Text.plain("You're already on {id}.") }
+        fail Text.plain("You can't go to {id} now.")
+    }
+}
+
+// Argument.suggest_arg can't ask which servers there are. A Part can.
+pub struct Commands {}
+
+impl Part for Commands {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.command_register(command_spec([String("server")], [arg_spec("id", "word", LinkedMap<String, Tag>(), true)], 0, "servers.use", "region"))
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        _ = target
+        if not is_command(kind) { return none }
+        let ok(cmd) = CommandInput.read(data) else return none
+        let p = cmd.sender.player() else return none
+        let ctx = RegionCtx { token: token }
+        if let err(text) = run(ctx, cmd, p) {
+            if let err(e) = reply(ctx, text, true) { return some(e.code) }
+        }
+        return some(0)
+    }
+}

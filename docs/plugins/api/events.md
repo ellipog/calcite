@@ -1311,3 +1311,16 @@ A player left-clicked a block: they start to dig it, or break it at once in crea
 | `face` | [`enum:Face`](types.md#face) | no | The face clicked. |
 | `state` | `u32` | no | Its runtime block-state ID. |
 | `item` | `item` | no | The item in the main hand, left out if empty. Optional. |
+
+## player_change_server
+
+A player is about to be sent to another server of the network by `player_change_server`. Cancelling keeps them here. It doesn't fire for a player the network sends back to its entry, such as after a kick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 86 | 1.52 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `server` | `str` | yes | The other server's ID. One that isn't another server of the network keeps the one before. |

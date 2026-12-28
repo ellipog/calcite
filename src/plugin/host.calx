@@ -27,7 +27,7 @@ import plugin.mining_views.{VisibilitySnapshot, ViewRow, view_page}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU, VISIBILITY_PROFILE_ORDINARY}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ENTITY_SPAWN, EVENT_ITEM_DROP, EVENT_PLAYER_KICK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_ADVANCEMENT_AWARDED, EVENT_PLAYER_USE_ITEM, EVENT_PROJECTILE_LAUNCH, event_field}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ENTITY_SPAWN, EVENT_ITEM_DROP, EVENT_PLAYER_CHANGE_SERVER, EVENT_PLAYER_KICK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_ADVANCEMENT_AWARDED, EVENT_PLAYER_USE_ITEM, EVENT_PROJECTILE_LAUNCH, event_field}
 import world.effects.{effect_id as gear_effect_id}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
@@ -957,6 +957,8 @@ pub enum PlayerChange {
     Send(u64, List<u8>, bool)
     // Sent to another server's host and port, as `/transfer` sends them (D2336).
     Transfer(u64, String, i32)
+    // Sent to another server of the network, by its ID (D2760).
+    ChangeServer(u64, String)
     // Disconnects the player with an NBT text component reason, as `/kick` does.
     Kick(u64, List<u8>)
     Fx(u64?, u64, Vec3, PacketFx)
@@ -990,6 +992,11 @@ pub enum PacketFx {
 // Whether particles can be sent `count` at once, spread this far, at `speed`.
 fn valid_burst(spread: Vec3, count: i32, speed: f32) -> bool {
     return count >= 0 and speed.is_finite() and speed >= 0.0f32 and f32.nearest(spread.x).is_finite() and f32.nearest(spread.y).is_finite() and f32.nearest(spread.z).is_finite()
+}
+
+// Whether `event` is of a player about to be sent to another server.
+fn sends_away(event: u32) -> bool {
+    return event == EVENT_PLAYER_TRANSFER or event == EVENT_PLAYER_CHANGE_SERVER
 }
 
 /// The longest host name `player_transfer` takes, in bytes: the packet's string limit.
@@ -5945,6 +5952,22 @@ impl HostV1 for CoreHost {
         return if facts.value.online_mode { 1 } else { 0 }
     }
 
+    fn network_servers(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
+        let facts = match self.server_facts() { ok(f) => f, err(e) => return e }
+        var rows = List<Tag>()
+        for n in facts.value.network {
+            var row = JavaHashMap<String, Tag>()
+            row.insert(String("id"), Tag.Str(n.id.copy()))
+            row.insert(String("name"), Tag.Str(n.name.copy()))
+            row.insert(String("entry"), Tag.Byte(if n.entry { 1i8 } else { 0i8 }))
+            row.insert(String("here"), Tag.Byte(if n.here { 1i8 } else { 0i8 }))
+            rows.push(Tag.Compound(row))
+        }
+        out.clear()
+        if let err(_) = Tag.List(rows).write_any(mut out) { return STATUS_INTERNAL }
+        return STATUS_OK
+    }
+
     fn server_max_players(mut self, ctx: CtxToken) -> i32 {
         let facts = match self.server_facts() { ok(f) => f, err(e) => return e }
         return facts.value.max_players.max(0)
@@ -6550,10 +6573,28 @@ impl HostV1 for CoreHost {
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
         if p.departing { return STATUS_STALE_HANDLE }
         let s = unsafe { state_at(self.state) }
-        let inside = if let call = s.value.event() { call.event == EVENT_PLAYER_TRANSFER } else { false }
+        let inside = if let call = s.value.event() { sends_away(call.event) } else { false }
         unsafe { _ = s.into_ptr() }
         if inside { return STATUS_DENIED }
         return self.queue_player(PlayerChange.Transfer(player.raw, server.copy(), i32.wrap(port)), server.len())
+    }
+
+    // Queued as `player_transfer` is, with its own event (D2760).
+    fn player_change_server(mut self, ctx: CtxToken, player: AbiHandle, server: String) -> i32 {
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        let facts = match self.server_facts() { ok(f) => f, err(e) => return e }
+        var there: bool? = none
+        for n in facts.value.network {
+            if n.id == server { there = some(n.here) }
+        }
+        let here = there else return STATUS_NOT_FOUND
+        if here { return STATUS_BAD_ARGUMENT }
+        let s = unsafe { state_at(self.state) }
+        let inside = if let call = s.value.event() { sends_away(call.event) } else { false }
+        unsafe { _ = s.into_ptr() }
+        if inside { return STATUS_DENIED }
+        return self.queue_player(PlayerChange.ChangeServer(player.raw, server.copy()), server.len())
     }
 
     // Queued as the other player changes are: once the call's done, `player_kick` fires as it
@@ -6571,7 +6612,7 @@ impl HostV1 for CoreHost {
             if p.departing { return STATUS_STALE_HANDLE }
         }
         let s = unsafe { state_at(self.state) }
-        let inside = if let call = s.value.event() { call.event == EVENT_PLAYER_TRANSFER or call.event == EVENT_PLAYER_KICK } else { false }
+        let inside = if let call = s.value.event() { sends_away(call.event) or call.event == EVENT_PLAYER_KICK } else { false }
         unsafe { _ = s.into_ptr() }
         if inside { return STATUS_DENIED }
         let (checked, bytes) = match checked_wire(reason, self.message_codecs()) {

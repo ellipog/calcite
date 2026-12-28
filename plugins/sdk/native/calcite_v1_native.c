@@ -3592,4 +3592,20 @@ int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t pri
     return t->event_set_required(t->host, ctx, event, priority, required);
 }
 
+int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 444u || (size_t)t->struct_size < offsetof(CalciteHostV1, network_servers) + sizeof(t->network_servers) || t->network_servers == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->network_servers(t->host, ctx, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 445u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_change_server) + sizeof(t->player_change_server) || t->player_change_server == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_change_server(t->host, ctx, player, server_ptr, server_len);
+}
+
 #endif

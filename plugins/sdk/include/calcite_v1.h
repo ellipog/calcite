@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 51u
-#define CALCITE_V1_ABI_VERSION 0x10033u
-#define CALCITE_V1_FN_COUNT 444u
+#define CALCITE_V1_ABI_MINOR 52u
+#define CALCITE_V1_ABI_VERSION 0x10034u
+#define CALCITE_V1_FN_COUNT 446u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -771,6 +771,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_PROJECTILE_LAUNCH 83u
 #define CALCITE_V1_EVENT_RECIPE_BOOK_PLACE 84u
 #define CALCITE_V1_EVENT_PLAYER_ATTACK_BLOCK 85u
+#define CALCITE_V1_EVENT_PLAYER_CHANGE_SERVER 86u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2383,6 +2384,8 @@ typedef struct CalciteHostV1 {
     int32_t (*worldgen_config_offer)(void* host, uint64_t ctx, const uint8_t* dimension_ptr, size_t dimension_len, const uint8_t* config_ptr, size_t config_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*worldgen_config)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*event_set_required)(void* host, uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+    int32_t (*network_servers)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_change_server)(void* host, uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4523,6 +4526,18 @@ CALCITE_V1_IMPORT("worldgen_config") int32_t calcite_v1_worldgen_config(uint64_t
  * stops a break, and `not_found` if the plugin isn't subscribed at `priority`. (ID 443)
  */
 CALCITE_V1_IMPORT("event_set_required") int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+/* The servers of the network this server is in, itself among them, in the order `network.toml` has
+ * them. Empty for a server that isn't in a network. (ID 444)
+ */
+CALCITE_V1_IMPORT("network_servers") int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Sends a player to another server of the network, on the connection they have. The send is
+ * queued: once the handler or callback that made the call returns, `player_change_server` fires,
+ * and a cancel drops the send. The player plays on here until the other server has a place for
+ * them. If it has none, they stay and are told why in chat. Returns `not_found` for a server that
+ * isn't in the network, `bad_argument` for this one, and `denied` in a `player_transfer` or
+ * `player_change_server` handler. (ID 445)
+ */
+CALCITE_V1_IMPORT("player_change_server") int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

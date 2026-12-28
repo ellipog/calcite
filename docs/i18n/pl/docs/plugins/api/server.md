@@ -185,3 +185,17 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 Wynik: `str`. Nazwa, np. `world`.
+
+## network_servers
+
+Serwery sieci, do której należy ten serwer, łącznie z nim samym, w kolejności z `network.toml`. Puste dla serwera, który nie należy do sieci.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 444 | 1.52 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Wynik: `bytes`. Nienazwana lista NBT złożona z compoundów, po jednym na serwer: ciągi `id` i `name` oraz bajty `entry` i `here`, równe 1 dla serwera, na który trafiają nowi gracze, i dla tego serwera.

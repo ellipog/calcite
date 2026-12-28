@@ -130,5 +130,6 @@ Ein Aufruf sieht seine eigenen Änderungen sofort. Das gilt für verschobene Spi
 | `player_sound`, `world_sound` | Spielt einen Sound mit einem Namen wie bei `/playsound` ab. Die Lautstärke richtet sich nach dem Regler für die jeweilige Kategorie `SOUND_CATEGORY_*`. Auch im regionalen Scope verfügbar. | `bad_argument` bei einer ungültigen Sound-ID oder einem unbekannten Regler. |
 | `permission_check_default` | Wie `permission_check`, verwendet aber für Knoten, die kein Plugin registriert hat, den vom Aufrufer vorgegebenen Standardwert. Auch im regionalen und globalen Scope verfügbar. | `stale_handle` |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` und `level-name`. Auch im regionalen und globalen Scope verfügbar. | `wrong_phase` beim Laden. |
+| `network_servers` | Die Server des [Netzwerks](../guide/network.md), zu dem dieser gehört, er selbst eingeschlossen, als NBT-Liste. `servers(ctx)` aus dem SDK liest sie. Leer für einen Server ohne Netzwerk. Auch im regionalen und globalen Scope verfügbar. | `wrong_phase` beim Laden. |
 
 Signaturen, Geltungsbereiche und Datenlayouts findest du in der Referenz unter [Grundfunktionen](api/core.md), [Server, Zeit und Zufallswerte](api/server.md), [IDs mit Namensraum](api/id.md) und [Text](api/text.md).

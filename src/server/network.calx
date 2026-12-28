@@ -72,7 +72,7 @@ import plugin.bundle.{Artifact}
 import plugin.block_info.{BlockBook}
 import plugin.block_views.{BlockView}
 import plugin.capabilities.{Budgets}
-import plugin.service_host.{Departures, OwnWorld, ServerFacts, Snapshot as PluginSnapshot}
+import plugin.service_host.{Departures, NetworkServer, OwnWorld, ServerFacts, Snapshot as PluginSnapshot}
 import plugin.permissions.{Answer as PermissionAnswer}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.db_copy.{CopyAsk, CopyEnd}
@@ -85,7 +85,7 @@ import plugin.abi_v1.{EVENT_PLAYER_ADVANCEMENT_AWARDED, EVENT_PROJECTILE_LAUNCH}
 import plugin.abi_v1.{EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_RESUME}
 import plugin.restore.{RestoreRequest, as_given, same_stacks, stacks_in}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_BREW_START, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_EFFECT_APPLY, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_ENTITY_HEAL, EVENT_ENTITY_TARGET, EVENT_ITEM_CONSUMED, EVENT_PISTON_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_PORTAL_USE, EVENT_PROJECTILE_HIT, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_BREW_START, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_EFFECT_APPLY, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_ENTITY_HEAL, EVENT_ENTITY_TARGET, EVENT_ITEM_CONSUMED, EVENT_PISTON_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHANGE_SERVER, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_PORTAL_USE, EVENT_PROJECTILE_HIT, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.abi_v1.{EVENT_VIRTUAL_MENU, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_CLOSED, VIRTUAL_MENU_PHASE_REJECTED}
 import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
 import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
@@ -10866,6 +10866,9 @@ pub struct Network {
     members: List<String> = List<String>()
     // What players are told each of those is called, empty for their IDs.
     member_names: List<String> = List<String>()
+    // Which of them this one is, and which new players go to.
+    member: String = String()
+    member_entry: String = String()
     // Whether the clients it's done with go to the network's entry, which it isn't.
     falls_back: bool = false
     pages_stopped: bool = false
@@ -12829,6 +12832,9 @@ impl Network {
         self.falls_back = not entry.is_empty() and entry != here
         self.members = members.copy()
         self.member_names = names.copy()
+        self.member = here.copy()
+        self.member_entry = entry.copy()
+        self.facts_told = none
     }
 
     /// The tick rate a server of a network starts with, 20 for none, and whether its world stands still,
@@ -40282,7 +40288,12 @@ impl Network {
         for d in 0..self.world.dims.len() {
             if not self.world.dims[d].inactive { worlds.push(self.own_world(d)) }
         }
-        let facts = ServerFacts { online_mode: self.settings.online_mode, max_players: self.world.settings.max_players, level_name: self.level_name.copy(), ops: self.access.op_levels(), worlds: worlds }
+        var network = List<NetworkServer>()
+        for i in 0..self.members.len() {
+            let id = self.members[i].copy()
+            network.push(NetworkServer { id: id.copy(), name: if i < self.member_names.len() { self.member_names[i].copy() } else { id.copy() }, entry: id == self.member_entry, here: id == self.member })
+        }
+        let facts = ServerFacts { online_mode: self.settings.online_mode, max_players: self.world.settings.max_players, level_name: self.level_name.copy(), ops: self.access.op_levels(), worlds: worlds, network: network }
         if let d = mut self.driver.value { d.host.know_facts(facts) }
     }
 
@@ -42930,14 +42941,15 @@ impl Network {
                 windowed = true
             }
         }
-        // A queued send fires `player_transfer`, whose handlers' changes are applied in turn, so
-        // it goes once the rest of what queued it is applied, inventories too (D2336). A queued
+        // A queued send fires `player_transfer`, or `player_change_server` in a network, whose
+        // handlers' changes are applied in turn, so it goes once the rest of what queued it is applied, inventories too (D2336). A queued
         // kick's `player_kick` is the same, and disconnecting the player mid-loop would stale
         // the handles the rest of what queued it still holds.
         var sends = List<(usize, PlayerChange)>()
         for (owner, change) in pending {
             let send = match change {
                 PlayerChange.Transfer(_, _, _) => true,
+                PlayerChange.ChangeServer(_, _) => true,
                 PlayerChange.Kick(_, _) => true,
                 _ => false,
             }
@@ -43414,6 +43426,32 @@ impl Network {
         self.send(mut con, ClientboundTransfer { host: to_host, port: to_port }, State.Play)
         self.put_conn(slot, con)
         return true
+    }
+
+    // Sends the player in `slot` to the server of the network called `to`, unless the plugins'
+    // `player_change_server` cancels it; its handlers may say another, and one that isn't another
+    // server of the network keeps the one before (D2760).
+    fn change_server(mut self, slot: usize, to: own String) {
+        let (id, raw) = match self.connections[slot] {
+            some(seat) => {
+                let c = seat.value else panic("empty conn")
+                (player_id(c), plugin_player(c))
+            },
+            none => return,
+        }
+        var going = to
+        if self.plugins_listen(EVENT_PLAYER_CHANGE_SERVER) {
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("player"), Tag.Long(i64.wrap(raw)))
+            fields.insert(String("server"), Tag.Str(going.copy()))
+            let outcome = self.slot_event(slot, EVENT_PLAYER_CHANGE_SERVER, fields, client: raw)
+            if outcome.cancelled { return }
+            if let Tag.Str(other) = outcome.field("server") ?? Tag.End {
+                if other != self.member and self.members.contains(other) { going = other.copy() }
+            }
+        }
+        // One the gate can't move, as a client a plugin translates for.
+        if not self.send_on(id, going) { self.tell_slot(slot, Component.translatable("multiplayer.status.cannot_connect", []).colored("red")) }
     }
 
     // Disconnects the player in `slot` with `reason` and closes their connection, unless the
@@ -47766,6 +47804,11 @@ impl Network {
             PlayerChange.Transfer(raw, host, port) => {
                 let slot = self.plugin_slot(raw) else return
                 _ = self.transfer_player(slot, host.copy(), port)
+            },
+            // `player_change_server`, sent from the player's region (D2760).
+            PlayerChange.ChangeServer(raw, to) => {
+                let slot = self.plugin_slot(raw) else return
+                self.change_server(slot, to.copy())
             },
             // `player_kick`, disconnected from the player's region as `/kick` disconnects them;
             // the reason is the checked wire NBT `player_kick` queued, read back as

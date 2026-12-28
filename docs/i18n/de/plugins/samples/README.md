@@ -48,6 +48,12 @@ Web Link stellt die Seiten eines Programms auf diesem Rechner unter der Adresse 
 
 Kompiliere [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx) in `weblink/` mit `calx build --plugin weblink.calx` oder `calx build --target wasm32 weblink.calx`. Lege die Binärdatei neben [`weblink.toml`](../../../../../plugins/samples/weblink/weblink.toml) ab. Lege in `plugins/weblink/config.toml` den Pfad `path` fest, etwa `"/"`, und mit `address` die Adresse des Programms, etwa `"127.0.0.1:8000"`. Bei `require-trusted-plugins=true` musst du die Berechtigung `web` erteilen. Siehe [Webseiten](../../docs/plugins/web-pages.md).
 
+## Servers {#servers}
+
+Servers bringt Spieler von einem Server eines [Netzwerks](../../docs/guide/network.md) zum anderen. `/server` öffnet ein Menü mit allen Servern, `/server <id>` führt direkt dorthin, und das Esc-Menü bekommt eine Schaltfläche, die das Menü öffnet. Die Befehle erfordern `servers.use`.
+
+Kompiliere [`servers.calx`](../../../../../plugins/samples/servers/servers.calx) in `servers/` mit `calx build --plugin servers.calx` oder `calx build --target wasm32 servers.calx`. Lege auf jedem Server des Netzwerks die Binärdatei und [`servers.toml`](../../../../../plugins/samples/servers/servers.toml) in `plugins/` ab und kopiere `data/` für die Schaltfläche nach `plugins/servers/data/`. In `plugins/servers/config.toml` gibt `icons` jedem Server einen Gegenstand, etwa `["survival=iron_sword"]`, und `hidden` lässt Server im Menü weg. Mit `require-trusted-plugins=true` braucht es die Freigaben `persistence`, `player_admin`, `virtual` und `world_write`.
+
 ## Beispiel für modifizierte Clients {#modded-client-showcase}
 
 Kompiliere [`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/modded_showcase.calx) in `modded_showcase/` mit `calx build --plugin modded_showcase.calx` oder `calx build --target wasm32 modded_showcase.calx`. Lege die Binärdatei neben [`modded_showcase.toml`](../../../../../plugins/samples/modded_showcase/modded_showcase.toml) ab. Erteile die Berechtigungen `registries` und `modded_clients` unter `[plugins.modded_showcase]` in `plugins/capabilities.toml`.

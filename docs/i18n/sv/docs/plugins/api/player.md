@@ -1271,3 +1271,22 @@ int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 | `player` | [`handle:player`](README.md#handles) | Inloggad spelare. |
 
 Resultat: `bytes`. Suffixet som en NBT-textkomponent, eller en tom textkomponent om det inte finns något suffix.
+
+## player_change_server
+
+Skickar en spelare till en annan server i nätverket på anslutningen spelaren redan har. Flytten ställs i kö: när hanteraren eller återanropet som gjorde anropet returnerar utlöses `player_change_server`, och ett avbrott släpper flytten. Spelaren spelar vidare här tills den andra servern har plats. Har den inte det stannar spelaren och får veta varför i chatten. Returnerar `not_found` för en server som inte ingår i nätverket, `bad_argument` för den här servern och `denied` i en hanterare för `player_transfer` eller `player_change_server`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 445 | 1.52 | region, server, live | `player_admin` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `server` | `str` | Serverns ID i `network.toml`. |
+
+Returnerar 0 vid framgång.

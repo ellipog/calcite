@@ -1271,3 +1271,22 @@ int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 | `player` | [`handle:player`](README.md#handles) | Pålogget spiller. |
 
 Resultat: `bytes`. Suffikset som en NBT-tekstkomponent, eller en tom tekstkomponent hvis det ikke finnes noe suffiks.
+
+## player_change_server
+
+Sender en spiller til en annen server i nettverket på forbindelsen spilleren allerede har. Flyttingen legges i kø. Når håndtereren eller callbacken som utførte kallet, returnerer, utløses `player_change_server`, og avbryter du, droppes flyttingen. Spilleren spiller videre her til den andre serveren har plass. Har den ikke det, blir spilleren her og får vite hvorfor i chatten. Returnerer `not_found` for en server som ikke er med i nettverket, `bad_argument` for denne serveren og `denied` i en håndterer for `player_transfer` eller `player_change_server`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 445 | 1.52 | region, server, live | `player_admin` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `server` | `str` | Serverens ID i `network.toml`. |
+
+Returnerer 0 når kallet lykkes.
