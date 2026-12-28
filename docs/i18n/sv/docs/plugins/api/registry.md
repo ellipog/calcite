@@ -7,11 +7,11 @@ description: Lägg till en plugins egna block, föremål, recept och andra poste
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-Egna registerposter som bara kan läggas till, registrerade vid laddningen, innan världen läses in.
+Ett insticksprogram registrerar poster när det läses in. Nya ID:n läggs sist i de synkroniserade registren. Se `registry_register` och `recipe_register` för reglerna vid omladdning.
 
 ## registry_register
 
-Lägger till en post i ett register innan världen läses in. Poster kan bara läggas till och sparas efter id med namnrymd, så världar behåller dem genom uppdateringar av pluginen.
+Registrerar en post när pluginen läses in. Världen sparar dess id med namnrymd. Med `reconfigure` kan samma plugin deklarera ett föremål på nytt med kompatibla ändringar av standardvärdena, `swings` eller `breaks_blocks` och behålla handtaget.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
