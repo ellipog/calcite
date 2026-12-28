@@ -200,8 +200,8 @@ Eine virtuelle Entität kann jeden Typ haben, den der Server an einen Client sen
 | `pose` | String | Nur für virtuelle Entitäten. Name der Pose in Kleinbuchstaben, etwa `"crouching"` oder `"sleeping"`. |
 | `name` | String | Nur für [virtuelle Spieler](#fake-players). Der Name mit 1 bis 16 Zeichen. Für virtuelle Spieler erforderlich. |
 | `skin` | Compound | Nur für [virtuelle Spieler](#fake-players). Der Skin im Format von `player_skin`. Ein leerer Compound steht für den Standardskin, der auch ohne Angabe gilt. |
-| `equipment` | Compound | Nur für virtuelle Entitäten eines lebenden Typs. Die gehaltenen und getragenen Stapel im Format von `item_make`, je Slot: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` und `saddle`. Ein leerer Compound leert den Slot. Benötigt Calcite 1.2. |
-| `look_range` | Int | Nur für virtuelle Entitäten eines lebenden Typs. Bis zu dieser Entfernung in Blöcken, 0 bis 64, schaut die Entität Spieler an. Jeder Spieler sieht, dass sie ihn selbst anschaut. Weiter entfernte Spieler sehen sie in Richtung ihrer `rotation`. Ohne Angabe gilt 0, also nie. Benötigt Calcite 1.2. |
+| `equipment` | Compound | Nur für virtuelle Entitäten eines lebenden Typs. Die gehaltenen und getragenen Stapel im Format von `item_make`, je Slot: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` und `saddle`. Ein leerer Compound leert den Slot. Benötigt API 1.65. |
+| `look_range` | Int | Nur für virtuelle Entitäten eines lebenden Typs. Bis zu dieser Entfernung in Blöcken, 0 bis 64, schaut die Entität Spieler an. Jeder Spieler sieht, dass sie ihn selbst anschaut. Weiter entfernte Spieler sehen sie in Richtung ihrer `rotation`. Ohne Angabe gilt 0, also nie. Benötigt API 1.65. |
 | `lines` | Liste | Nur für Hologramme. Bis zu 256 Zeilen, jeweils als Zeichenkette oder Textkomponente. |
 | `nbt` | Compound | Werte aus der folgenden Liste im Speicherformat der Entität. |
 
@@ -209,7 +209,7 @@ In `nbt` kannst du für alle Typen `CustomName`, `CustomNameVisible`, `Silent`, 
 
 Bei einer Aktualisierung kannst du beliebige dieser Felder angeben. Die übrigen bleiben unverändert. Werte in `nbt` ergänzen die bisherigen Angaben. Änderst du `type`, gilt die Reichweite des neuen Typs, sofern du `range` nicht angibst. Nur die für alle Typen zulässigen `nbt`-Werte bleiben erhalten. Auch `name` und `skin` eines virtuellen Spielers sowie `equipment` und `look_range` entfallen. Bei einer Aktualisierung ändert `equipment` nur die angegebenen Slots. Jeder Spieler sieht über alle Plugins hinweg höchstens 4096 virtuelle Entitäten. Die Felder eines Objekts dürfen einschließlich der Textzeilen und der `nbt`-Werte aller Aktualisierungen höchstens 256 KiB belegen. Jede Zeichenkette darf in Modified UTF-8 höchstens 65535 Byte lang sein. Listen und Compounds dürfen im Übernahmeformat für Hot-Restarts höchstens 512 Ebenen tief verschachtelt sein. Eine Textzeile liegt dabei auf Ebene vier, ein `nbt`-Wert auf Ebene zwei. Für das Limit von 1048576 virtuellen Blöcken pro Ausführung zählen die Felder als ein Block plus ein weiterer pro 16 Byte. Eine Aktualisierung, die nur `pos`, `rotation` oder beides angibt, zählt als ein Block plus ein weiterer pro Spieler, dem die Entität angezeigt wird. Lass die anderen Felder daher weg, wenn du eine Entität bewegst. Die virtuellen Entitäten und Hologramme eines Plugins dürfen zusammen höchstens 32 MiB belegen. Würde das Erstellen oder Aktualisieren diese Grenze überschreiten, erhältst du `denied`.
 
-Eine Aktualisierung kann außerdem `animation` angeben. Eine virtuelle Entität eines lebenden Typs führt sie einmal aus: `swing_main_hand`, `swing_off_hand` oder `hurt`. Die Hand schwingt so, wie es zum gehaltenen Gegenstand gehört. `hurt` spielt keinen Ton ab. Nur Spieler, die die Entität in diesem Moment in Reichweite haben, sehen die Animation, und nichts davon wird gespeichert. Gib sie allein oder zusammen mit `pos` und `rotation` an, zusammen zählt das nicht mehr als eine Bewegung. Benötigt Calcite 1.2.
+Eine Aktualisierung kann außerdem `animation` angeben. Eine virtuelle Entität eines lebenden Typs führt sie einmal aus: `swing_main_hand`, `swing_off_hand` oder `hurt`. Die Hand schwingt so, wie es zum gehaltenen Gegenstand gehört. `hurt` spielt keinen Ton ab. Nur Spieler, die die Entität in diesem Moment in Reichweite haben, sehen die Animation, und nichts davon wird gespeichert. Gib sie allein oder zusammen mit `pos` und `rotation` an, zusammen zählt das nicht mehr als eine Bewegung. Benötigt API 1.65.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -237,7 +237,7 @@ Abonniere `virtual_interact`, um zu erfahren, wenn Spieler die von deinem Plugin
 
 ## Virtuelle Spieler {#fake-players}
 
-Eine virtuelle Entität vom Typ `player` ist ein virtueller Spieler, etwa ein Händler. Dafür brauchst du Calcite 1.2. Ein älterer Server antwortet mit `bad_argument`.
+Eine virtuelle Entität vom Typ `player` ist ein virtueller Spieler, etwa ein Händler. Dafür brauchst du API 1.65. Ein älterer Server antwortet mit `bad_argument`.
 
 `calcite.kit.FakeEntity` baut die Angaben zusammen. Beginne für eine Aktualisierung mit einem leeren und gib nur an, was sich ändert.
 

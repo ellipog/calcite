@@ -216,7 +216,7 @@ Con `require-trusted-plugins=true` se activa el modo estricto: se rechazan las b
 
 Para usar en su lugar el `plugin.wasm` de un plugin, añade su ID a `wasm-plugins` (separados por comas). Así se ejecuta en WASM aunque tenga una versión nativa o no figure en `trusted-plugins`, y un plugin de la lista sin `plugin.wasm` no se carga. `wasm-plugins=*` hace lo mismo con todos los plugins que tengan `plugin.wasm`. Uno que no lo tenga se carga como lo haría sin el ajuste, y la consola lo nombra una vez ("se ejecuta de forma nativa: no tiene una versión WASM para wasm-plugins=*"). Se pueden combinar `*` e IDs: un ID de la lista sin `plugin.wasm` se sigue rechazando.
 
-Un plugin forzado a WASM conserva sus capacidades: con `require-trusted-plugins=true`, uno de confianza sigue recibiendo todas las que pide salvo `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` y `protect_mining`, igual que en nativo, y todas funcionan en WASM. Su paquete `data/` no se carga, porque solo los plugins nativos cargan paquetes `data/` incluidos. Además, se ejecuta de otra manera:
+Un plugin forzado a WASM conserva sus capacidades: con `require-trusted-plugins=true`, uno de confianza sigue recibiendo todas las que pide salvo `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player` y `protect_mining`, igual que en nativo, y todas funcionan en WASM. Su paquete `data/` no se carga, porque solo los plugins nativos cargan paquetes `data/` incluidos. Además, se ejecuta de otra manera:
 
 - `usize` e `isize` tienen 32 bits, no 64.
 - `plugin-heap-mb` limita la memoria de cada una de sus instancias, y no lo que ocupa una sola llamada, y esa memoria se conserva entre llamadas y nunca se reduce. Sus llamadas comparten una instancia, y un plugin de terreno tiene hasta 16 más para sus etapas de generación del mundo.
@@ -247,7 +247,7 @@ heap-mb = 512
 
 Un plugin que exporta servicios se ejecuta en las llamadas de otros plugins, y cualquier plugin puede llamarlo. Cada llamada a un servicio se detiene en su tope, el menor entre el presupuesto de tick del servicio y lo que le queda a quien llama menos 1 ms, y a quien llama se le cobra como mucho eso. Un servicio cuyo tiempo de CPU termina más de 2 ms después de su tope tiene la culpa, no quien lo llama (18 ms para un servicio WebAssembly en Windows), y también uno que tarda en tiempo real más del cuádruple de su tope, y al menos 50 ms. Ese límite en tiempo real cuenta también el tiempo real de los servicios que llama el propio servicio, y nunca es mayor que lo que le queda a quien llama de su propio cuádruple de presupuesto, al que cuenta el tiempo real de los servicios que llamó antes, ni menor que 2 ms después del tope, y a quien llama sin nada de eso se le rechazan las llamadas a servicios. Aun así, el tick espera a que el servicio se detenga: uno WebAssembly se detiene como mucho alrededor de 1 ms después de su tope, o 16 ms en Windows, donde el temporizador del sistema avanza en pasos de 15,6 ms, y uno nativo cuando se le acaba el combustible, más tarde cuanto más lento corre su código para su combustible. Un servicio que da un fallo grave por pasarse aún más de su tope, como uno nativo que duerme, retiene el tick más tiempo cada vez, hasta que sus fallos graves lo desactiven: con los valores por defecto, tras 5 en un minuto.
 
-Abrir una biblioteca nativa precompilada puede ejecutar código antes de que Calcite la inspeccione. Un plugin nativo que no figure en la lista también se ejecuta sin aislamiento. Calcite avisa al cargar una biblioteca nativa no listada y registra las capacidades elevadas concedidas automáticamente cuando `require-trusted-plugins=false`. Añade el ID del plugin a `trusted-plugins` solo si confías en el binario, tanto si viene suelto como en un paquete `.calcite`. En modo estricto (`require-trusted-plugins=true`), los plugins no listados solo reciben las 9 capacidades básicas o lo concedido en `plugins/capabilities.toml`, mientras que los de confianza reciben todas las que solicitan salvo `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` y `protect_mining`, que debes conceder explícitamente en `plugins/capabilities.toml`.
+Abrir una biblioteca nativa precompilada puede ejecutar código antes de que Calcite la inspeccione. Un plugin nativo que no figure en la lista también se ejecuta sin aislamiento. Calcite avisa al cargar una biblioteca nativa no listada y registra las capacidades elevadas concedidas automáticamente cuando `require-trusted-plugins=false`. Añade el ID del plugin a `trusted-plugins` solo si confías en el binario, tanto si viene suelto como en un paquete `.calcite`. En modo estricto (`require-trusted-plugins=true`), los plugins no listados solo reciben las 9 capacidades básicas o lo concedido en `plugins/capabilities.toml`, mientras que los de confianza reciben todas las que solicitan salvo `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player` y `protect_mining`, que debes conceder explícitamente en `plugins/capabilities.toml`.
 
 Durante el desarrollo, añade a `trusted-source-plugins` solo los ID de los plugins cuyo código fuente sea de confianza, separados por comas. Esto permite compilar con `--safe-only` sin conceder permisos adicionales ni autorizar bibliotecas precompiladas. No es un entorno aislado: incluso un módulo auxiliar puede escribir archivos o detener el servidor. Si el código usa `unsafe`, `extern`, C (`[c]`) o dependencias adicionales, requiere `trusted-plugins` en su lugar.
 
@@ -295,6 +295,22 @@ Los plugins con la capacidad `web` pueden tener páginas web, como un mapa, en l
 - **Carga:** Las páginas tienen su propio hilo, así que las visitas no ralentizan el juego, pero comparten el ancho de banda del servidor. Entre todas tienen como máximo 1000 conexiones y 64 MiB de memoria para lo que espera a enviarse. En Linux y macOS, cada conexión usa dos descriptores de archivo. Calcite sube su propio límite para ellos, pero caben menos conexiones si `ulimit -Hn` es inferior a 2512.
 - **Reinicios:** Con `crash-keep-players` activado, las páginas siguen en pie tras un fallo y un reinicio en caliente en Linux y macOS. Sin él, las páginas abiertas se cortan y los navegadores tienen que volver a conectarse.
 - **Windows:** Las páginas del puerto del juego pueden tener que esperar a un tick largo. Con `plugin-web-bind`, no.
+
+### Agentes de IA {#ai-agents}
+
+Con `agent-tools=true`, agentes de IA como Claude Code y Codex pueden usar el servidor por MCP, cada uno con su propia clave. Está desactivado por defecto.
+
+1. Pon `agent-tools=true` y reinicia. El registro indica dónde se conectan los agentes: `http://localhost:25585/mcp`, o en `management-server-port` si has puesto uno.
+2. Escribe `agents add <name> <level>` en la consola. La clave se guarda en `agents/<name>.key`.
+3. Dale al agente la dirección, y la clave como bearer token: `Authorization: Bearer <key>`.
+
+El nivel es `look`, `play` o `full`. De momento solo hay herramientas de `look`, que tienen todos los niveles: cómo va el servidor y quién está conectado. No cambian nada.
+
+- **Quién puede conectarse:** Solo los programas de este equipo. Para otros, pon en `management-server-host` una dirección a la que lleguen y en `management-server-tls-keystore` tu certificado. Sin TLS, los agentes no pueden conectarse ahí.
+- **Con el servidor de gestión activado:** Los agentes usan su dirección y su puerto. Configura `management-server-port`, porque 0 elige uno nuevo en cada arranque.
+- **Registro:** Lo que hace cada agente queda en `logs/agents/<name>.log`.
+- **Secretos:** Los agentes nunca ven contraseñas ni claves. El texto que escribieron los jugadores va marcado como suyo, para que un agente lo distinga del tuyo.
+- **Eliminar uno:** `agents remove <name>`. Su clave deja de funcionar al instante.
 
 ### El directorio de plugins {#the-plugin-directory}
 

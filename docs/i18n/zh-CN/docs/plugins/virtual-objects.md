@@ -200,8 +200,8 @@ fn row_for(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32) -> V
 | `pose` | String | 仅限假实体。姿势，用小写名称表示，如 `"crouching"` 或 `"sleeping"`。 |
 | `name` | String | 仅限[假玩家](#fake-players)。名称，1 到 16 个字符。假玩家必须有名称。 |
 | `skin` | 复合标签 | 仅限[假玩家](#fake-players)。皮肤，格式与 `player_skin` 返回的相同。空复合标签表示默认皮肤，未给出时也是默认皮肤。 |
-| `equipment` | 复合标签 | 仅限生物类型的假实体。它手持和穿戴的物品堆，格式与 `item_make` 返回的相同，按槽位给出：`mainhand`、`offhand`、`head`、`chest`、`legs`、`feet`、`body` 和 `saddle`。空复合标签会清空该槽位。需要 Calcite 1.2。 |
-| `look_range` | Int | 仅限生物类型的假实体。玩家在多少格以内时它会看向该玩家，0 到 64。每个玩家都会看到它在看自己，更远的玩家看到它朝向自身的 `rotation`。不给出时为 0，即从不看向玩家。需要 Calcite 1.2。 |
+| `equipment` | 复合标签 | 仅限生物类型的假实体。它手持和穿戴的物品堆，格式与 `item_make` 返回的相同，按槽位给出：`mainhand`、`offhand`、`head`、`chest`、`legs`、`feet`、`body` 和 `saddle`。空复合标签会清空该槽位。需要 API 1.65。 |
+| `look_range` | Int | 仅限生物类型的假实体。玩家在多少格以内时它会看向该玩家，0 到 64。每个玩家都会看到它在看自己，更远的玩家看到它朝向自身的 `rotation`。不给出时为 0，即从不看向玩家。需要 API 1.65。 |
 | `lines` | 列表 | 仅限全息图。每行是一个字符串或文本组件，最多 256 行。 |
 | `nbt` | 复合标签 | 按实体存档数据中的形式给出的值，取自下面的列表。 |
 
@@ -209,7 +209,7 @@ fn row_for(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32) -> V
 
 更新时可以给出其中任意字段，其余保持不变。`nbt` 中的值会加到之前给出的值上。新的 `type` 会采用该类型的范围，除非给出了 `range`，并且只保留任何类型都能有的 `nbt` 值，假玩家的 `name` 和 `skin` 以及 `equipment` 和 `look_range` 也会被去掉。更新中的 `equipment` 只改变给出的槽位。每个玩家在所有插件的对象中最多看到 4096 个假实体。一个对象的字段，连同其各行和所有更新的 `nbt` 值，最多占 256 KiB，其中每个字符串以 Modified UTF-8 计最多 65535 字节，列表和复合标签按热重启保留的形式最多嵌套 512 层，在这种形式中每行位于 4 层之内，`nbt` 的值位于 2 层之内。它们在一次调用的 1048576 个假方块中计为 1 个，每 16 字节再计 1 个。只给出 `pos`、`rotation` 或两者的更新计为 1 个，每向一名玩家显示再计 1 个，因此移动实体时请省略其他字段。一个插件的假实体和全息图合计最多占 32 MiB，超出的创建或更新返回 `denied`。
 
-更新中还可以给出 `animation`，即生物类型的假实体做一次的动作：`swing_main_hand`、`swing_off_hand` 或 `hurt`。手会按其中物品的方式挥动，`hurt` 不会发出声音。只有当时该实体在其范围内的玩家能看到，并且不会保存任何内容。可以单独给出，也可以与 `pos` 和 `rotation` 一起给出，合起来与只移动时计数相同。需要 Calcite 1.2。
+更新中还可以给出 `animation`，即生物类型的假实体做一次的动作：`swing_main_hand`、`swing_off_hand` 或 `hurt`。手会按其中物品的方式挥动，`hurt` 不会发出声音。只有当时该实体在其范围内的玩家能看到，并且不会保存任何内容。可以单独给出，也可以与 `pos` 和 `rotation` 一起给出，合起来与只移动时计数相同。需要 API 1.65。
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -237,7 +237,7 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 
 ## 假玩家 {#fake-players}
 
-类型为 `player` 的假实体就是假玩家，例如店主。需要 Calcite 1.2，较旧的服务器会返回 `bad_argument`。
+类型为 `player` 的假实体就是假玩家，例如店主。需要 API 1.65，较旧的服务器会返回 `bad_argument`。
 
 `calcite.kit.FakeEntity` 用来构建规格。更新时从一个空的开始，只给出要改变的内容。
 

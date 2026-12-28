@@ -362,7 +362,7 @@ Det serveren kaller en live-instans for, ved siden av kallene alle plugins får.
 | `player_leave` | 22 | En spiller skal til å forlate spillet, og er ikke lagret ennå: spilleren kan fortsatt leses og endres. Inndata: spillerens handle som en `u64` i little-endian-format. |
 | `payload` | 23 | Klienten til en spiller sendte en egendefinert nyttelast på en kanal med pluginens ID som navnerom, enten kanalen er registrert eller ikke. Inndata: spillerens handle som en `u64` i little-endian-format, kanalen med lengden foran som en `u32` i little-endian-format, og deretter dataene i nyttelasten. |
 | `block_entity_data` | 24 | Serveren la NBT i en av pluginens blokkentiteter: `/data`, `/setblock`, `/fill` og `/clone`, en struktur, eller itemet den ble plassert fra. Eller den kom inn i verdenen uten blokkens `place`, med eller uten NBT, siden `strict` i `/setblock`, `/fill`, `/clone` og `/place template` utelater det. Kallet kommer etter blokkens `place` når det finnes et, idet steget som gjorde det, avsluttes. Det en struktur la der, har `calcite:placed`, en byte med verdien 1, også i en generert chunk, til `live_block_entity_write` legger noe annet der. Det `live_block_entity_write` legger der, meldes ikke. Inndata: verdenens handle som en `u64` i little-endian-format, X, Y og Z som `i32` i little-endian-format og blokktilstanden som en `u32` i little-endian-format, og deretter det den inneholder nå, slik `live_block_entity_read` gir det. |
-| `container_read` | 25 | En hopper, hopper-minecart, dropper eller crafter vil legge en stabel i en av pluginens blokker som har `container` i definisjonen, eller ta en ut. Inndata: verdenens handle som en `u64` i little-endian-format, X, Y og Z som `i32` i little-endian-format, blokktilstanden som en `u32` i little-endian-format og siden den nås fra som en `u32` i little-endian-format. Svar med ingenting når det ikke er noen beholder der nå. Ellers svarer du med byten 1, og deretter for hver plass siden når, i rekkefølge, nummeret og lengden på stabelen som `u32` i little-endian-format og så stabelen. |
+| `container_read` | 25 | En hopper, hopper-minecart, dropper eller crafter vil legge en stabel i en av pluginens blokker som har `container` i definisjonen, eller ta en ut. Inndata: verdenens handle som en `u64` i little-endian-format, X, Y og Z som `i32` i little-endian-format, blokktilstanden som en `u32` i little-endian-format og siden den nås fra som en `u32` i little-endian-format. Svar med ingenting når det ikke er noen beholder der nå. Ellers svarer du med byten 1, og deretter for hver plass siden når, i rekkefølge, nummeret og lengden på stabelen som `u32` i little-endian-format og så stabelen. Kommer også når instansen til en annen plugin når blokken med `live_container` og lignende, som krever `container_shared`; oppgir den ingen side, er siden 6, som gjelder alle plasser. |
 | `container_may` | 26 | Om en stabel kan legges i en plass `container_read` ga, `canPlaceItem` og `canPlaceItemThroughFace`, eller tas ut av den, `canTakeItem` og `canTakeItemThroughFace`. Inndata er som for `container_read`, deretter plassen og 1 for å ta eller 0 for å legge inn som `u32` i little-endian-format, og stabelen: den som legges inn, eller hele stabelen i plassen. Svar med byten 1 hvis det er lov, eller 0. En plugin som svarer på `container_fits`, blir bare spurt om dette for en stabel som skal tas. |
 | `container_set` | 27 | En plass `container_read` ga, inneholder nå en annen stabel. Inndata er som for `container_read`, deretter plassen som en `u32` i little-endian-format og stabelen. |
 | `chunk_watch` | 28 | Klienten til en spiller skal til å få en chunk med blokkentiteter fra pluginen: bruk `live_block_entity_write` på det som er endret i dem siden sist, så får klienten det. Inndata: spillerens handle som en `u64` i little-endian-format, og deretter som for `chunk_load`. |
@@ -596,6 +596,16 @@ En side av en blokk.
 | `south` | 3 | +Z. |
 | `west` | 4 | -X. |
 | `east` | 5 | +X. |
+
+### LootAction
+
+Hva programtillegget som reserverte beholderen, ber om når en spiller åpner den.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `none` | 0 | Avvis åpningen eller trekk tilbake en tidligere forespørsel. |
+| `resume` | 1 | Fortsett en lagret visning uten å trekke nytt bytte. |
+| `roll` | 2 | Trekk bytte til denne spilleren fra tabellen. |
 
 ### ClickAction
 
@@ -1031,6 +1041,15 @@ Volumglidebryteren en klient spiller en lyd under.
 | `ambient` | 8 | Omgivelser. |
 | `voice` | 9 | Stemmer og tale. |
 | `ui` | 10 | Brukergrensesnittet. |
+
+### ProjectilePhase
+
+Hva spilleren skal gjøre med gjenstanden.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `load` | 0 | Lade en armbrøst. |
+| `launch` | 1 | Skyte en salve eller sende av gårde ett prosjektil. |
 
 ## Minneoppsett {#layouts}
 

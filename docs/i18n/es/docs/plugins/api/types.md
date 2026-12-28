@@ -362,7 +362,7 @@ Para qué llama el servidor a una instancia live, además de las llamadas que re
 | `player_leave` | 22 | Un jugador está a punto de irse, antes de que se guarde: todavía se puede leer y cambiar. Entrada: su identificador como `u64` little-endian. |
 | `payload` | 23 | El cliente de un jugador envió una carga útil personalizada por un canal cuyo espacio de nombres es el ID del plugin, esté registrado o no. Entrada: el identificador del jugador como `u64` little-endian, el canal precedido de su longitud como `u32` little-endian y luego los datos de la carga útil. |
 | `block_entity_data` | 24 | El servidor puso NBT en una de las entidades de bloque del plugin: `/data`, `/setblock`, `/fill` y `/clone`, una estructura o el objeto con el que se colocó. O bien llegó al mundo sin el `place` de su bloque, con NBT o sin él, ya que `strict` de `/setblock`, `/fill`, `/clone` y `/place template` lo omite. Llega después del `place` del bloque, si lo hay, al terminar el paso que lo hizo. Lo que puso una estructura tiene `calcite:placed`, un byte con valor 1, también en un chunk generado, hasta que `live_block_entity_write` pone otra cosa. De lo que pone `live_block_entity_write` no se avisa. Entrada: el identificador del mundo como `u64` little-endian, X, Y y Z como `i32` little-endian y el estado de bloque como `u32` little-endian, seguidos de lo que contiene ahora, tal como lo da `live_block_entity_read`. |
-| `container_read` | 25 | Una tolva, una vagoneta con tolva, un soltador o un fabricador quiere meter una pila en uno de los bloques del plugin cuya definición tiene `container`, o sacar una. Entrada: el identificador del mundo como `u64` little-endian, X, Y y Z como `i32` little-endian, el estado de bloque como `u32` little-endian y el lado por el que se accede como `u32` little-endian. Responde con nada si ahora no hay contenedor. Si lo hay, con el byte 1 y luego, por cada ranura que alcanza ese lado, en orden, su número y la longitud de su pila como `u32` little-endian y la pila. |
+| `container_read` | 25 | Una tolva, una vagoneta con tolva, un soltador o un fabricador quiere meter una pila en uno de los bloques del plugin cuya definición tiene `container`, o sacar una, o la instancia de otro plugin accede al bloque con `live_container` y similares, lo que exige `container_shared`. Entrada: el identificador del mundo como `u64` little-endian, X, Y y Z como `i32` little-endian, el estado de bloque como `u32` little-endian y el lado por el que se accede como `u32` little-endian. Responde con nada si ahora no hay contenedor. Si lo hay, con el byte 1 y luego, por cada ranura que alcanza ese lado, en orden, su número y la longitud de su pila como `u32` little-endian y la pila. Si no indica ningún lado, el lado es 6, que abarca todas las ranuras. |
 | `container_may` | 26 | Si una pila puede entrar en una ranura que dio `container_read`, `canPlaceItem` y `canPlaceItemThroughFace`, o sacarse de ella, `canTakeItem` y `canTakeItemThroughFace`. La entrada es como en `container_read`, seguida de la ranura y de 1 para sacar o 0 para meter como `u32` little-endian, y la pila: la que se mete, o toda la de la ranura. Responde con el byte 1 si puede, o 0. A un plugin que responde a `container_fits` solo se le pregunta esto por una pila que se saca. |
 | `container_set` | 27 | Una ranura que dio `container_read` contiene ahora otra pila. La entrada es como en `container_read`, seguida de la ranura como `u32` little-endian y la pila. |
 | `chunk_watch` | 28 | El cliente de un jugador está a punto de recibir un chunk con entidades de bloque del plugin: escribe con `live_block_entity_write` lo que haya cambiado en ellas desde entonces y el cliente lo recibirá. Entrada: el identificador del jugador como `u64` little-endian, y luego como en `chunk_load`. |
@@ -596,6 +596,16 @@ Una cara de un bloque.
 | `south` | 3 | +Z. |
 | `west` | 4 | -X. |
 | `east` | 5 | +X. |
+
+### LootAction
+
+Qué solicita el plugin que reservó el contenedor cuando un jugador lo abre.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `none` | 0 | Denegar la apertura o retirar una solicitud anterior. |
+| `resume` | 1 | Retomar una vista guardada sin volver a generar el botín. |
+| `roll` | 2 | Generar el botín para este jugador según la tabla. |
 
 ### ClickAction
 
@@ -1031,6 +1041,15 @@ El control de volumen con el que el cliente reproduce un sonido.
 | `ambient` | 8 | Ambiente y entorno. |
 | `voice` | 9 | Voz y diálogo. |
 | `ui` | 10 | La interfaz. |
+
+### ProjectilePhase
+
+Qué va a hacer el jugador con el objeto.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `load` | 0 | Cargar una ballesta. |
+| `launch` | 1 | Disparar una salva o lanzar un solo proyectil. |
 
 ## Disposiciones {#layouts}
 

@@ -1290,3 +1290,40 @@ int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const 
 | `channel` | `str` | Spillkanalen registrert av pluginen. |
 
 Returnerer 0 når kallet lykkes.
+
+## player_enchantment_seed
+
+Leser frøet et trolldomsbord lager tilbudene til en spiller fra. Det endres hver gang spilleren fortryller. Ventende endringer er utelatt.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 447 | 1.61 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+
+Resultat: `i32`. Seedet.
+
+## player_set_enchantment_seed
+
+Setter frøet et trolldomsbord lager tilbudene til en spiller fra, når kallet lykkes. Et bord spilleren har åpent, lager tilbudene på nytt i neste tick. Samme gjenstand, frø og bokhyller gir alltid de samme tilbudene. Frøet spilleren allerede hadde, endrer ingenting.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 448 | 1.61 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `seed` | `i32` | Frøet. En spiller som er lagret med 0, får et tilfeldig neste gang vedkommende blir med. |
+
+Returnerer 0 når kallet lykkes.

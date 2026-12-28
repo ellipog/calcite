@@ -1290,3 +1290,40 @@ int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const 
 | `channel` | `str` | Vom Plugin registrierter Spielkanal. |
 
 Gibt bei Erfolg 0 zurück.
+
+## player_enchantment_seed
+
+Liest den Startwert für die Angebote am Zaubertisch. Er ändert sich bei jeder Verzauberung. Ausstehende Änderungen sind ausgeschlossen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 447 | 1.61 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+
+Ergebnis: `i32`. Der Startwert.
+
+## player_set_enchantment_seed
+
+Setzt nach erfolgreichem Aufruf den Startwert für die Angebote am Zaubertisch. Ein geöffneter Tisch berechnet seine Angebote im nächsten Tick neu. Gleicher Gegenstand, Startwert und gleiche Bücherregale ergeben dieselben Angebote. Ein unveränderter Wert hat keine Wirkung.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 448 | 1.61 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+| `seed` | `i32` | Der Startwert. Wird ein Spieler mit 0 gespeichert, erhält er beim nächsten Beitritt einen zufälligen Wert. |
+
+Gibt bei Erfolg 0 zurück.

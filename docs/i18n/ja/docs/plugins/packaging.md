@@ -108,7 +108,7 @@ Calcite は、すべてのパスが次の規則に従うパッケージだけを
 
 サーバーを起動します。デフォルトでは、信頼リストにないバンドルは、`plugin.wasm` があればそれを、なければネイティブライブラリを実行します。`require-trusted-plugins=true` の場合は、マニフェスト ID を `trusted-plugins` に追加してネイティブライブラリを許可するか、`wasm-plugins` で WASM ビルドを選びます。`trusted-source-plugins` が許可するのは、ローカルでの `--safe-only` のソースビルドだけです。[calcite.properties](../guide/configuration.md#plugins) を参照してください。
 
-ネイティブコードはサンドボックスなしで動き、ライブラリを開いた時点で実行されることがあります。デフォルトでは、リストにあるかどうかにかかわらず、どのプラグインにも要求した権限が付与されます。`require-trusted-plugins=true` の場合、`trusted-plugins` は `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` と `protect_mining` 以外の要求されたすべての権限を付与します。信頼するのは ID で、特定のファイルではありません。ネイティブバイナリは、差し替えるものも含めて、インストールする前に必ず検証してください。
+ネイティブコードはサンドボックスなしで動き、ライブラリを開いた時点で実行されることがあります。デフォルトでは、リストにあるかどうかにかかわらず、どのプラグインにも要求した権限が付与されます。`require-trusted-plugins=true` の場合、`trusted-plugins` は `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`mine_as_player` と `protect_mining` 以外の要求されたすべての権限を付与します。信頼するのは ID で、特定のファイルではありません。ネイティブバイナリは、差し替えるものも含めて、インストールする前に必ず検証してください。
 
 ## プレイヤーのランク {#player-ranks}
 
@@ -119,6 +119,8 @@ Calcite は、すべてのパスが次の規則に従うパッケージだけを
 - `player_set_op_level` には `session_op` を要求します。`player_admin` だけでは使えません。`require-trusted-plugins=true` の場合、`ranks` という名前のプラグインには、さらに `plugins/capabilities.toml` の `[plugins.ranks]` に `grant = ["session_op"]` が必要です。`player_set_op_level(player, 0)` は管理者権限を一時停止します。レベル 1 から 4 は実際のコマンド権限を与え、永続的な変更を行うコマンドも実行できるようになります。`player_clear_op_level(player)`、切断、アンロードで `ops.json` の現在のレベルに戻ります。一時的なレベルは保存されません。
 
 ## MCP で公開する {#publish-through-mcp}
+
+エージェントの接続、GitHub Actions からの公開、ストアの読み取りについては[プラグインストア API](store-api.md) を参照してください。
 
 ディレクトリにサインインしてクリエイターキーを発行します。HTTP クライアントは `POST /mcp` に Bearer トークンを送ります。stdio を使う場合は `calx build src/directory/agent.calx -o build/directory-agent` でエージェントをビルドし、MCP の完全な URL、キーファイルの絶対パス、専用の信頼できるバンドルディレクトリの絶対パスを指定します。ループバック以外では HTTPS を使います。
 

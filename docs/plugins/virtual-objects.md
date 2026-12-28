@@ -200,8 +200,8 @@ A fake entity object is one entity of any type a client can be sent, except an e
 | `pose` | String | Fake entity only. Its pose, by its name in lowercase, such as `"crouching"` or `"sleeping"`. |
 | `name` | String | [Fake player](#fake-players) only. Its name, 1 to 16 characters. A fake player must have one. |
 | `skin` | Compound | [Fake player](#fake-players) only. Its skin, as `player_skin` gives it. An empty one is the default skin, as is none given. |
-| `equipment` | Compound | Fake entity only, of a living type. The stacks it holds and wears, as `item_make` gives them, by slot: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` and `saddle`. An empty compound empties its slot. Needs Calcite 1.2. |
-| `look_range` | Int | Fake entity only, of a living type. How many blocks off a player may be for it to look at them, 0 to 64. Each player sees it look at themselves, and players further off see it face its `rotation`. 0 if not given, which is never. Needs Calcite 1.2. |
+| `equipment` | Compound | Fake entity only, of a living type. The stacks it holds and wears, as `item_make` gives them, by slot: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` and `saddle`. An empty compound empties its slot. Needs API 1.65. |
+| `look_range` | Int | Fake entity only, of a living type. How many blocks off a player may be for it to look at them, 0 to 64. Each player sees it look at themselves, and players further off see it face its `rotation`. 0 if not given, which is never. Needs API 1.65. |
 | `lines` | List | Hologram only. Each line a string or a text component, at most 256. |
 | `nbt` | Compound | Values as the entity's save data has them, from the list below. |
 
@@ -209,7 +209,7 @@ A fake entity object is one entity of any type a client can be sent, except an e
 
 An update may give any of these fields and keeps the rest. Values in `nbt` are added to those given before. A new `type` takes that type's range unless `range` is given, and keeps only the `nbt` values any type may have, so a fake player's `name` and `skin` go too, and so do `equipment` and `look_range`. An update's `equipment` changes only the slots it gives. Each player sees at most 4096 fake entities across every plugin's objects. An object's fields, with its lines and every update's `nbt` values, take at most 256 KiB, its strings at most 65535 bytes each in Modified UTF-8, and its lists and compounds at most 512 levels deep as a hot restart carries them, where a line sits four levels in and an `nbt` value two. They count toward an invocation's 1048576 fake blocks as one, and one more for each 16 bytes. An update that gives only `pos`, `rotation` or both counts as one, and one more for each player it's shown to, so leave the other fields out when you move an entity. One plugin's fake entities and holograms take at most 32 MiB in all, and a create or update past that is `denied`.
 
-An update may also give `animation`, which a fake entity of a living type does once: `swing_main_hand`, `swing_off_hand` or `hurt`. A hand swings as the item in it does, and `hurt` makes no sound. Only players who have the entity in range at that moment see it, and nothing of it is kept. Give it alone or with `pos` and `rotation`, which together count no more than a move. Needs Calcite 1.2.
+An update may also give `animation`, which a fake entity of a living type does once: `swing_main_hand`, `swing_off_hand` or `hurt`. A hand swings as the item in it does, and `hurt` makes no sound. Only players who have the entity in range at that moment see it, and nothing of it is kept. Give it alone or with `pos` and `rotation`, which together count no more than a move. Needs API 1.65.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -237,7 +237,7 @@ Subscribe to `virtual_interact` to receive attacks and uses on your own spawned 
 
 ## Fake players
 
-A fake entity of type `player` is a fake player, such as a shopkeeper. It needs Calcite 1.2: an older server fails with `bad_argument`.
+A fake entity of type `player` is a fake player, such as a shopkeeper. It needs API 1.65: an older server fails with `bad_argument`.
 
 `calcite.kit.FakeEntity` builds the spec. For an update, start with an empty one and give it only what changes.
 

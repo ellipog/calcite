@@ -274,7 +274,8 @@ pub enum Shown {
     /// event goes to those who see it; a death in its own tick, what its level does of it; and
     /// what Calcite doesn't do yet that it would have, to be said (D424).
     Damaged(i32)
-    Died(Death)
+    // The three loot contexts in a death would otherwise take up space in every event.
+    Died(Box<Death>)
     Missing(String)
     /// A warning vanilla logs as it ticks, `LOGGER.warn`, such as an ender dragon's on a phase
     /// with no one to strafe or charge (CAL-1091).
@@ -460,12 +461,11 @@ pub enum Shown {
     /// `doHurtEquipment`, which its level does where it's worn by hurts, `damageOnHurt`, and not
     /// resistant to the type, `canBeHurtBy` (CAL-487).
     ArmorWore((usize, i32, i32))
-    /// What it wears in a slot worn by so much, a hurt's `doHurtEquipment` as its level worked it
-    /// out in place, `Warding.hurt_wear`, its unbreaking drawn already (CAL-807).
-    ArmorWorn((usize, i32))
-    /// What it wears in a slot worn by so much, `Wolf.actuallyHurt` as its level worked it out in
-    /// place, `Warding.wolf_wear`, its unbreaking drawn already and its cracks to be heard (CAL-1457).
-    WolfWorn((usize, i32))
+    /// Equipment slot, wear after Unbreaking, and the original cost if plugins
+    /// still need to be asked (CAL-807).
+    ArmorWorn((usize, i32, i32?))
+    /// As for ArmorWorn, with crack sounds for wolf armor (CAL-1457).
+    WolfWorn((usize, i32, i32?))
     /// An armor stand's breaking, what its level does of it, `StandBreak` (D441).
     StandBroken(StandBreak)
     /// A mob's swing of a hand, by `InteractionHand`'s ID, with its `SwingAnimation`, its type's ID
@@ -3513,8 +3513,17 @@ impl Living {
                         for m in why {
                             missing.push(m.copy())
                         }
+                        var wear = change
+                        var pending = some(by)
                         self.wolf_armor_broke = broke
-                        self.show(Shown.WolfWorn((BODY_SLOT, change)), heard)
+                        if change > 0 and blocks.hears_of(HEARS_BODY_WEAR) {
+                            if let (left, broken) = blocks.ask_body_wear(self.victim(), stack, by, change) {
+                                wear = left
+                                self.wolf_armor_broke = broken
+                                pending = none
+                            }
+                        }
+                        self.show(Shown.WolfWorn((BODY_SLOT, wear, pending)), heard)
                     },
                     none => {
                         self.wolf_armor_broke = wolf_armor_would_break(stack, by)
@@ -3556,11 +3565,19 @@ impl Living {
                             for m in why {
                                 missing.push(m.copy())
                             }
-                            if change != 0 {
-                                for (a, id) in blocks.breaks_off(stack, change, BODY_SLOT) {
+                            var wear = change
+                            var pending = some(by)
+                            if change > 0 and blocks.hears_of(HEARS_BODY_WEAR) {
+                                if let (left, _) = blocks.ask_body_wear(self.victim(), stack, by, change) {
+                                    wear = left
+                                    pending = none
+                                }
+                            }
+                            if wear != 0 {
+                                for (a, id) in blocks.breaks_off(stack, wear, BODY_SLOT) {
                                     self.attributes.take_off(a, id)
                                 }
-                                self.show(Shown.ArmorWorn((BODY_SLOT, change)), heard)
+                                self.show(Shown.ArmorWorn((BODY_SLOT, wear, pending)), heard)
                             }
                         },
                         none => self.show(Shown.ArmorWore((BODY_SLOT, by, d.kind)), heard),
@@ -3660,14 +3677,14 @@ impl Living {
                     found = some(BodyWear.Hurt((n, kind)))
                 }
             }
-            if let Shown.ArmorWorn((slot, change)) = self.shown[i] {
+            if let Shown.ArmorWorn((slot, change, by)) = self.shown[i] {
                 if slot == BODY_SLOT {
-                    found = some(BodyWear.Worn(change))
+                    found = some(BodyWear.Worn((change, by)))
                 }
             }
-            if let Shown.WolfWorn((slot, change)) = self.shown[i] {
+            if let Shown.WolfWorn((slot, change, by)) = self.shown[i] {
                 if slot == BODY_SLOT {
-                    found = some(BodyWear.WolfWorn(change))
+                    found = some(BodyWear.WolfWorn((change, by)))
                 }
             }
             if found != none {
@@ -3766,10 +3783,11 @@ impl Living {
     /// `AbstractArrow.doKnockback` of it, `strength` six tenths of the arrow's weapon's knockback,
     /// along the arrow's way across, `xd`, `zd`, of the hit `d` (CAL-159): pushed as
     /// `knock_motion` has a projectile's push, `push`, which moves none that can't be pushed, a
-    /// creaking's; with plugins' `combat` `knockback` op's answer in place of vanilla's motion
-    /// where `blocks` has a claim on its type ask it, but for an armor stand's (CAL-2187).
+    /// creaking's, nor any in a paused chunk; with plugins' `combat` `knockback` op's answer in
+    /// place of vanilla's motion where `blocks` has a claim on its type ask it, but for an armor
+    /// stand's (CAL-2187).
     pub fn arrow_pushed<B: Warding>(mut self, lf: LivingFacts, strength: f64, xd: f64, zd: f64, d: Damage, blocks: B) {
-        if self.body.unpushed {
+        if self.body.unpushed or blocks.holds_pushes(self.body.x, self.body.z) {
             return
         }
         let k = Knock { kind: KNOCK_PROJECTILE, strength: strength, resistance: self.attributes.value(lf.knockback_resistance), x: xd, z: zd }
@@ -3899,10 +3917,13 @@ impl Living {
         hp = hp * 0.4f32
         hp = hp.max(-128.0f32).min(128.0f32)
         vp = vp.max(-128.0f32).min(128.0f32)
-        let (kx, _, kz) = normal3(f64(nx), 0.0, f64(nz))
-        self.body.vx = self.body.vx - kx * f64(hp)
-        self.body.vy = self.body.vy + f64(vp) * 1.2
-        self.body.vz = self.body.vz - kz * f64(hp)
+        // In a paused chunk it's only heard. No cooldown keeps its hits apart, and nothing's halved.
+        if not blocks.holds_pushes(self.body.x, self.body.z) {
+            let (kx, _, kz) = normal3(f64(nx), 0.0, f64(nz))
+            self.body.vx = self.body.vx - kx * f64(hp)
+            self.body.vy = self.body.vy + f64(vp) * 1.2
+            self.body.vz = self.body.vz - kz * f64(hp)
+        }
         self.play_consumed(mut sounds, ck.hit_sound, 1.0f32, 1.0f32)
     }
 
@@ -4077,6 +4098,9 @@ impl Living {
         self.body.compute_speed()
         if self.body.portal_cooldown > 0 {
             self.body.portal_cooldown -= 1
+        }
+        if self.body.portal_process == none {
+            return none
         }
         let allowed = self.alive() and self.sleeping == none and not self.dozing and self.uses_portals and self.body.vehicle == none
         return self.body.portal_goes(allowed, self.portal_delay)
@@ -4977,7 +5001,8 @@ impl Living {
         _ = t
         _ = blocks
         let frozen = self.data.number(TICKS_FROZEN)
-        let can = self.can_freeze(lf)
+        // At zero either branch leaves zero. Still clear any old speed penalty below.
+        let can = frozen != 0 and self.can_freeze(lf)
         let thawed = if not can or (not self.body.in_powder_snow and not self.has_effect(FREEZING)) { if frozen - 2 > 0 { frozen - 2 } else { 0 } } else { frozen }
         self.data.set(TICKS_FROZEN, Value.Number(thawed))
         if thawed > 0 {
@@ -8385,9 +8410,11 @@ pub const COMBAT_KNOCKBACK: u32 = 3
 pub const WORKER_COMBAT_OPS: u32 = (1u32 << COMBAT_DAMAGE) | (1u32 << COMBAT_COOLDOWN) | (1u32 << COMBAT_KNOCKBACK)
 
 /// What a level's plugins are asked about in the middle of a living entity's turn, as bits
-/// (CAL-2822): a hurt and a heal. No mob ticks on a worker while there are any.
+/// (CAL-2822). A listener for hurts or heals keeps all mobs on the server thread.
 pub const HEARS_DAMAGE: u32 = 1
 pub const HEARS_HEAL: u32 = 2
+/// Body armor may break before damage reductions or the wolf hurt sound are chosen.
+pub const HEARS_BODY_WEAR: u32 = 4
 
 /// How hard a hurt pushes what it hurts, `dealDefaultKnockback`'s `0.4F` made a double.
 pub const HURT_PUSH: f64 = 0.4000000059604645
@@ -8574,6 +8601,7 @@ pub interface CombatCalls {
     fn knockback(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, k: Knock) -> (f64, f64, f64)?
     fn hurt(self, here: u64, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64) -> (f32, f64)?
     fn heal(self, here: u64, mob: u64, victim: Victim, amount: f32, reason: str) -> f32?
+    fn body_wear(self, here: u64, victim: Victim, stack: Tag, amount: i32, change: i32) -> (i32, bool)?
 }
 
 /// The ops plugins' `combat` claims ask of hurts in a level this tick, by the victim's entity type
@@ -8698,7 +8726,18 @@ pub interface Warding {
     fn combat_knockback(self, victim: Victim, d: Damage, types: DamageTypes, k: Knock) -> (f64, f64, f64)? {
         return none
     }
-    /// Whether plugins are asked about `what`, `HEARS_DAMAGE` or `HEARS_HEAL`, here this tick
+    /// Whether the chunk at `x`, `z` is one a plugin paused, where pushes that add to the motion there
+    /// is would add up till it goes on (D2756); never on a worker's view, whose mobs tick.
+    fn holds_pushes(self, x: f64, z: f64) -> bool {
+        _ = x + z
+        return false
+    }
+    /// The wear after plugins and whether it breaks the last item. None leaves
+    /// the question for the network when it takes the equipment change.
+    fn ask_body_wear(self, victim: Victim, stack: Tag, amount: i32, change: i32) -> (i32, bool)? {
+        return none
+    }
+    /// Whether plugins are asked about the events in `what` here this tick
     /// (CAL-2822).
     fn hears_of(self, what: u32) -> bool {
         return false
@@ -8718,12 +8757,12 @@ pub interface Warding {
 
 /// The wear of a living entity's body armor a hurt showed, `Living.take_body_wear`: so much, as
 /// `hurtAndBreak` wears it; so much as a hurt of the damage type wears it, `doHurtEquipment`; or
-/// so much as a hurt wore it already, its unbreaking drawn (CAL-807).
+/// so much as a hurt wore it already, its unbreaking drawn (CAL-807). The original cost is present until plugins answer.
 pub enum BodyWear {
     Wore(i32)
     Hurt((i32, i32))
-    Worn(i32)
-    WolfWorn(i32)
+    Worn((i32, i32?))
+    WolfWorn((i32, i32?))
 }
 
 fn wolf_armor_would_break(stack: Tag, by: i32) -> bool {
@@ -9031,17 +9070,23 @@ pub fn any_worn_enchanted<W: Wearing>(worn: List<Tag?>, items: W) -> bool {
 pub fn same_worn(a: List<Tag?>, b: List<Tag?>) -> bool {
     let al = a.len()
     let bl = b.len()
-    let n = if al > bl { al } else { bl }
-    for slot in 0..n {
-        let has_a = slot < al and a[slot] != none
-        let has_b = slot < bl and b[slot] != none
-        if not has_a and not has_b {
-            continue
-        }
-        if has_a != has_b {
+    let common = al.min(bl)
+    for slot in 0..common {
+        let has_a = a[slot] != none
+        let has_b = b[slot] != none
+        if has_a != has_b or (has_a and not same_stack(a[slot], b[slot])) {
             return false
         }
-        if not same_stack(a[slot], b[slot]) {
+    }
+    // Slots beyond either list count as empty. In particular, the first snapshot
+    // of an unequipped mob has no slots yet, while its equipment has eight.
+    for slot in common..al {
+        if a[slot] != none {
+            return false
+        }
+    }
+    for slot in common..bl {
+        if b[slot] != none {
             return false
         }
     }

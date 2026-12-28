@@ -48,7 +48,7 @@ Result: `bytes`. The item stack as NBT, empty for an empty slot.
 
 ## inventory_set
 
-Puts an item stack in a slot. Returns `denied` for a read-only snapshot, such as `inventory_click`'s, and `conflict` for a player's inventory after `player_grant_items` or `player_item_transaction` in the same call.
+Puts an item stack in a slot. Returns `denied` for a read-only snapshot, such as `inventory_click`'s, and `conflict` for a player's inventory after `player_grant_items` or `player_item_transaction` in the same call. Also returns `conflict` for the player's inventory in `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` and `player_advancement_awarded`, including services and custom events they call.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

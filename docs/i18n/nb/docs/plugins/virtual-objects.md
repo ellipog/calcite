@@ -200,8 +200,8 @@ En falsk entitet er én entitet av en type klienten kan motta, med unntak av end
 | `pose` | Streng | Bare falske entiteter. Navnet på kroppsstillingen med små bokstaver, for eksempel `"crouching"` eller `"sleeping"`. |
 | `name` | Streng | Bare [falske spillere](#fake-players). Navnet, fra 1 til 16 tegn. En falsk spiller må ha et navn. |
 | `skin` | Sammensatt verdi | Bare [falske spillere](#fake-players). Skinnet i samme form som `player_skin` gir. En tom verdi gir standardskinnet, som også brukes hvis feltet utelates. |
-| `equipment` | Sammensatt verdi | Bare falske entiteter av en levende type. Det entiteten holder og har på seg, i samme form som `item_make` gir, per plass: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` og `saddle`. En tom verdi tømmer plassen. Krever Calcite 1.2. |
-| `look_range` | Heltall | Bare falske entiteter av en levende type. Hvor mange blokker unna en spiller kan være for at entiteten skal se på spilleren, fra 0 til 64. Hver spiller ser at den ser på akkurat dem, og spillere lenger unna ser den vendt etter `rotation`. Standard er 0, altså aldri. Krever Calcite 1.2. |
+| `equipment` | Sammensatt verdi | Bare falske entiteter av en levende type. Det entiteten holder og har på seg, i samme form som `item_make` gir, per plass: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` og `saddle`. En tom verdi tømmer plassen. Krever API 1.65. |
+| `look_range` | Heltall | Bare falske entiteter av en levende type. Hvor mange blokker unna en spiller kan være for at entiteten skal se på spilleren, fra 0 til 64. Hver spiller ser at den ser på akkurat dem, og spillere lenger unna ser den vendt etter `rotation`. Standard er 0, altså aldri. Krever API 1.65. |
 | `lines` | Liste | Bare hologrammer. Opptil 256 linjer med en streng eller tekstkomponent per linje. |
 | `nbt` | Sammensatt verdi | Verdier i samme format som lagringsdataene til entiteten, fra listen nedenfor. |
 
@@ -209,7 +209,7 @@ En falsk entitet er én entitet av en type klienten kan motta, med unntak av end
 
 En oppdatering kan angi alle disse feltene og beholder resten. Verdier i `nbt` legges til de tidligere verdiene. En ny `type` bruker typens rekkevidde med mindre `range` er angitt, og beholder bare `nbt`-verdiene som er felles for alle typer. `name` og `skin` til en falsk spiller fjernes også, og det gjør `equipment` og `look_range` også. I en oppdatering endrer `equipment` bare plassene som er angitt. Hver spiller kan se opptil 4 096 falske entiteter til sammen fra alle plugins. Feltene til et objekt, med linjene og alle `nbt`-verdiene fra oppdateringene, kan bruke opptil 256 KiB. Hver streng kan være opptil 65 535 byte i Modified UTF-8. Lister og sammensatte verdier kan ha opptil 512 nivåer slik de overføres ved hot restart, der en linje ligger fire nivåer inn og en `nbt`-verdi to. Mot grensen på 1 048 576 falske blokker per kjøring teller objektet som én blokk pluss én per 16 byte. En oppdatering som bare gir `pos`, `rotation` eller begge teller som én blokk, pluss én for hver spiller den vises til, så utelat de andre feltene når du flytter en entitet. En plugins falske entiteter og hologrammer kan bruke høyst 32 MiB til sammen. Opprettelse eller oppdatering utover dette gir `denied`.
 
-En oppdatering kan også gi `animation`, som en falsk entitet av en levende type gjør én gang: `swing_main_hand`, `swing_off_hand` eller `hurt`. Hånden svinger slik gjenstanden i den gjør, og `hurt` lager ingen lyd. Bare spillere som har entiteten innen rekkevidde akkurat da, ser det, og ingenting av det lagres. Gi den alene eller sammen med `pos` og `rotation`, som til sammen ikke teller mer enn en flytting. Krever Calcite 1.2.
+En oppdatering kan også gi `animation`, som en falsk entitet av en levende type gjør én gang: `swing_main_hand`, `swing_off_hand` eller `hurt`. Hånden svinger slik gjenstanden i den gjør, og `hurt` lager ingen lyd. Bare spillere som har entiteten innen rekkevidde akkurat da, ser det, og ingenting av det lagres. Gi den alene eller sammen med `pos` og `rotation`, som til sammen ikke teller mer enn en flytting. Krever API 1.65.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -237,7 +237,7 @@ Abonner på `virtual_interact` for å motta angrep og bruk på falske entiteter 
 
 ## Falske spillere {#fake-players}
 
-En falsk entitet av typen `player` er en falsk spiller, for eksempel en butikkeier. Dette krever Calcite 1.2. En eldre server svarer med `bad_argument`.
+En falsk entitet av typen `player` er en falsk spiller, for eksempel en butikkeier. Dette krever API 1.65. En eldre server svarer med `bad_argument`.
 
 `calcite.kit.FakeEntity` bygger spesifikasjonen. Til en oppdatering starter du med en tom og angir bare det som endres.
 

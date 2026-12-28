@@ -200,8 +200,8 @@ Un objeto de entidad falsa es una entidad de cualquier tipo que se pueda enviar 
 | `pose` | String | Solo entidad falsa. Su postura, por su nombre en minúsculas, como `"crouching"` o `"sleeping"`. |
 | `name` | String | Solo [jugador falso](#fake-players). Su nombre, de 1 a 16 caracteres. Un jugador falso debe tener uno. |
 | `skin` | Compuesto | Solo [jugador falso](#fake-players). Su aspecto, tal como lo da `player_skin`. Uno vacío es el aspecto predeterminado, que también se usa si no se da. |
-| `equipment` | Compuesto | Solo entidad falsa, de un tipo vivo. Los stacks que sostiene y lleva puestos, tal como los da `item_make`, por ranura: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` y `saddle`. Un compuesto vacío vacía su ranura. Necesita Calcite 1.2. |
-| `look_range` | Int | Solo entidad falsa, de un tipo vivo. A cuántos bloques puede estar un jugador para que lo mire, de 0 a 64. Cada jugador ve que lo mira a él, y los que están más lejos la ven orientada según su `rotation`. Si no se da es 0, es decir, nunca. Necesita Calcite 1.2. |
+| `equipment` | Compuesto | Solo entidad falsa, de un tipo vivo. Los stacks que sostiene y lleva puestos, tal como los da `item_make`, por ranura: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` y `saddle`. Un compuesto vacío vacía su ranura. Necesita la API 1.65. |
+| `look_range` | Int | Solo entidad falsa, de un tipo vivo. A cuántos bloques puede estar un jugador para que lo mire, de 0 a 64. Cada jugador ve que lo mira a él, y los que están más lejos la ven orientada según su `rotation`. Si no se da es 0, es decir, nunca. Necesita la API 1.65. |
 | `lines` | Lista | Solo holograma. Cada línea es un string o un componente de texto, como mucho 256. |
 | `nbt` | Compuesto | Valores tal como los tienen los datos guardados de la entidad, de la lista de abajo. |
 
@@ -209,7 +209,7 @@ Un objeto de entidad falsa es una entidad de cualquier tipo que se pueda enviar 
 
 Una actualización puede dar cualquiera de estos campos y conserva el resto. Los valores de `nbt` se añaden a los dados antes. Un `type` nuevo toma el alcance de ese tipo salvo que se dé `range`, y conserva solo los valores de `nbt` que puede tener cualquier tipo. También se pierden el `name` y el `skin` de un jugador falso, el `equipment` y el `look_range`. En una actualización, `equipment` cambia solo las ranuras que da. Cada jugador ve como mucho 4096 entidades falsas entre los objetos de todos los plugins. Los campos de un objeto, con sus líneas y los valores de `nbt` de todas sus actualizaciones, ocupan como mucho 256 KiB, sus cadenas como mucho 65535 bytes cada una en Modified UTF-8, y sus listas y compuestos como mucho 512 niveles de profundidad tal como los lleva un reinicio en caliente, donde una línea está cuatro niveles dentro y un valor de `nbt` dos. Cuentan para los 1048576 bloques falsos de una invocación como uno, más uno por cada 16 bytes. Una actualización que solo da `pos`, `rotation` o ambos cuenta como uno, más uno por cada jugador al que se muestra, así que omite los demás campos al mover una entidad. Las entidades falsas y los hologramas de un plugin ocupan como mucho 32 MiB en total, y una creación o actualización que lo pase da `denied`.
 
-Una actualización también puede dar `animation`, que una entidad falsa de un tipo vivo hace una vez: `swing_main_hand`, `swing_off_hand` o `hurt`. La mano se mueve como corresponde al objeto que sostiene, y `hurt` no suena. Solo la ven los jugadores que tienen la entidad dentro del alcance en ese momento, y no se guarda nada de ella. Dala sola o con `pos` y `rotation`, que juntos no cuentan más que un movimiento. Necesita Calcite 1.2.
+Una actualización también puede dar `animation`, que una entidad falsa de un tipo vivo hace una vez: `swing_main_hand`, `swing_off_hand` o `hurt`. La mano se mueve como corresponde al objeto que sostiene, y `hurt` no suena. Solo la ven los jugadores que tienen la entidad dentro del alcance en ese momento, y no se guarda nada de ella. Dala sola o con `pos` y `rotation`, que juntos no cuentan más que un movimiento. Necesita la API 1.65.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -237,7 +237,7 @@ Suscríbete a `virtual_interact` para recibir los ataques y usos sobre tus propi
 
 ## Jugadores falsos {#fake-players}
 
-Una entidad falsa de tipo `player` es un jugador falso, por ejemplo un tendero. Necesita Calcite 1.2. Un servidor más antiguo responde con `bad_argument`.
+Una entidad falsa de tipo `player` es un jugador falso, por ejemplo un tendero. Necesita la API 1.65. Un servidor más antiguo responde con `bad_argument`.
 
 `calcite.kit.FakeEntity` construye la especificación. Para una actualización, empieza con uno vacío y dale solo lo que cambia.
 

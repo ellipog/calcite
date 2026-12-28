@@ -200,8 +200,8 @@ Jeden obiekt reprezentuje jeden wirtualny byt. Może to być dowolny typ bytu, k
 | `pose` | String | Tylko dla wirtualnego bytu. Nazwa pozy zapisana małymi literami, na przykład `"crouching"` lub `"sleeping"`. |
 | `name` | String | Tylko dla [wirtualnego gracza](#fake-players). Nazwa o długości od 1 do 16 znaków. Wirtualny gracz musi ją mieć. |
 | `skin` | Tag złożony | Tylko dla [wirtualnego gracza](#fake-players). Skórka w formacie zwracanym przez `player_skin`. Pusty tag oznacza domyślną skórkę, która obowiązuje też, gdy nie podasz tego pola. |
-| `equipment` | Tag złożony | Tylko dla wirtualnego bytu żywego typu. Trzymane i noszone przedmioty w formacie zwracanym przez `item_make`, według miejsca: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` i `saddle`. Pusty tag opróżnia miejsce. Wymaga Calcite 1.2. |
-| `look_range` | Int | Tylko dla wirtualnego bytu żywego typu. Z ilu bloków byt patrzy na gracza, od 0 do 64. Każdy gracz widzi, że byt patrzy właśnie na niego, a gracze stojący dalej widzą go zwróconego zgodnie z `rotation`. Domyślnie 0, czyli nigdy. Wymaga Calcite 1.2. |
+| `equipment` | Tag złożony | Tylko dla wirtualnego bytu żywego typu. Trzymane i noszone przedmioty w formacie zwracanym przez `item_make`, według miejsca: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` i `saddle`. Pusty tag opróżnia miejsce. Wymaga API 1.65. |
+| `look_range` | Int | Tylko dla wirtualnego bytu żywego typu. Z ilu bloków byt patrzy na gracza, od 0 do 64. Każdy gracz widzi, że byt patrzy właśnie na niego, a gracze stojący dalej widzą go zwróconego zgodnie z `rotation`. Domyślnie 0, czyli nigdy. Wymaga API 1.65. |
 | `lines` | Lista | Tylko dla hologramu. Do 256 wierszy, każdy w postaci ciągu znaków lub komponentu tekstowego. |
 | `nbt` | Tag złożony | Wartości z poniższej listy w formacie używanym do zapisu bytu. |
 
@@ -209,7 +209,7 @@ W `nbt` dla dowolnego typu bytu możesz podać `CustomName`, `CustomNameVisible`
 
 Przy aktualizacji możesz podać dowolne z tych pól. Pozostałe zachowują swoje wartości. Wartości z `nbt` uzupełniają wcześniej podane dane. Po zmianie `type` obowiązuje zasięg nowego typu, chyba że podasz `range`. Z dotychczasowych wartości `nbt` pozostają tylko te dozwolone dla wszystkich typów. Znikają też pola `name` i `skin` wirtualnego gracza oraz `equipment` i `look_range`. Przy aktualizacji `equipment` zmienia tylko podane miejsca. Każdy gracz widzi łącznie do 4096 wirtualnych bytów ze wszystkich wtyczek. Pola obiektu wraz z wierszami tekstu i wartościami `nbt` ze wszystkich aktualizacji mogą zajmować do 256 KiB. Każdy ciąg znaków może mieć do 65 535 bajtów w kodowaniu Modified UTF-8. W formacie używanym przy restarcie na gorąco listy i tagi złożone mogą mieć do 512 poziomów zagnieżdżenia. Wiersz tekstu znajduje się na czwartym poziomie, a wartość `nbt` na drugim. Do limitu 1 048 576 wirtualnych bloków na jedno wykonanie pola wliczają się jako jeden blok plus kolejny za każde 16 bajtów. Aktualizacja podająca tylko `pos`, `rotation` lub oba pola liczy się jako jeden blok i jeszcze jeden na każdego gracza, któremu byt jest pokazywany, więc przy przesuwaniu bytu pomijaj pozostałe pola. Wirtualne byty i hologramy jednej wtyczki mogą zajmować łącznie do 32 MiB. Próba utworzenia lub aktualizacji obiektu, która przekroczyłaby ten limit, zwraca `denied`.
 
-Aktualizacja może też zawierać `animation`, czyli ruch, który wirtualny byt żywego typu wykonuje jeden raz: `swing_main_hand`, `swing_off_hand` lub `hurt`. Ręka wykonuje ruch właściwy dla trzymanego przedmiotu, a `hurt` nie odtwarza dźwięku. Widzą to tylko gracze, którzy mają wtedy byt w zasięgu, i nic z tego nie jest zapamiętywane. Podaj ją samą albo razem z `pos` i `rotation`, co łącznie liczy się tak samo jak samo przesunięcie. Wymaga Calcite 1.2.
+Aktualizacja może też zawierać `animation`, czyli ruch, który wirtualny byt żywego typu wykonuje jeden raz: `swing_main_hand`, `swing_off_hand` lub `hurt`. Ręka wykonuje ruch właściwy dla trzymanego przedmiotu, a `hurt` nie odtwarza dźwięku. Widzą to tylko gracze, którzy mają wtedy byt w zasięgu, i nic z tego nie jest zapamiętywane. Podaj ją samą albo razem z `pos` i `rotation`, co łącznie liczy się tak samo jak samo przesunięcie. Wymaga API 1.65.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -237,7 +237,7 @@ Zasubskrybuj zdarzenie `virtual_interact`, aby otrzymywać informacje o tym, kie
 
 ## Wirtualni gracze {#fake-players}
 
-Wirtualny byt typu `player` to wirtualny gracz, na przykład sprzedawca. Wymaga Calcite 1.2. Starszy serwer zwraca `bad_argument`.
+Wirtualny byt typu `player` to wirtualny gracz, na przykład sprzedawca. Wymaga API 1.65. Starszy serwer zwraca `bad_argument`.
 
 `calcite.kit.FakeEntity` buduje specyfikację. Do aktualizacji zacznij od pustego i podaj tylko to, co się zmienia.
 

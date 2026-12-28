@@ -186,7 +186,7 @@ pub struct Pois {
     /// look at every center.
     fresh: Set<i64> = Set<i64>()
     absorbed: Set<i64> = Set<i64>()
-    ever_near: Set<i64> = Set<i64>()
+    ever_near: VillageHistory = VillageHistory {}
     /// The points whose tickets a mob's behavior took or gave back, or looked at, as it tells
     /// the debug view `pois`, `updatePoi`, in the order it did, for its level to send (CAL-505).
     pub debug_updates: List<BlockPos> = List<BlockPos>()
@@ -432,6 +432,9 @@ impl Pois {
             return
         }
         self.loaded.insert(pos.pack())
+        // Most chunks around a village have no POI file. They are known now,
+        // but a missing file still has to discard any saved order hints.
+        if chunk == none and self.orders.is_empty() { return }
         let upgraded = match chunk {
             some(c) => c.upgraded,
             none => false,
@@ -865,19 +868,12 @@ impl Pois {
         if self.fresh.is_empty() {
             return
         }
-        let fresh = self.fresh.copy()
-        self.fresh.clear()
-        for key in fresh {
+        for key in self.fresh {
             self.absorbed.insert(key)
             let (x, y, z) = unpack_section(key)
-            for dx in -5..6 {
-                for dy in -5..6 {
-                    for dz in -5..6 {
-                        self.ever_near.insert(section_key(x + dx, y + dy, z + dz))
-                    }
-                }
-            }
+            self.ever_near.remember(x, y, z)
         }
+        self.fresh.clear()
     }
 
     /// `sectionsToVillage`, the distances run first: how many sections the section at `x`, `y`,
@@ -885,37 +881,28 @@ impl Pois {
     /// it, as far as 5; past that 6 where it's been within 5 of one, else 7.
     pub fn sections_to_village(mut self, x: i32, y: i32, z: i32) -> i32 {
         self.run_villages()
+        // All active centers have spread by now, so a section outside the history
+        // can't be within five of a live center either.
+        if not self.ever_near.contains(x, y, z) {
+            return 7
+        }
         if self.buckets.is_empty() {
-            return if self.ever_near.contains(section_key(x, y, z)) { 6 } else { 7 }
+            return 6
         }
         var best = 6
         for bx in ((x - 5) >> 4)..(((x + 5) >> 4) + 1) {
             for by in ((y - 5) >> 4)..(((y + 5) >> 4) + 1) {
                 for bz in ((z - 5) >> 4)..(((z + 5) >> 4) + 1) {
                     let bucket = section_key(bx, by, bz)
-                    if not self.buckets.contains(bucket) {
-                        continue
-                    }
-                    for key in self.buckets[bucket] {
+                    let centers = self.buckets.find(bucket) else continue
+                    for key in centers {
                         let (cx, cy, cz) = unpack_section(key)
-                        var d = (cx - x).abs()
-                        if (cy - y).abs() > d {
-                            d = (cy - y).abs()
-                        }
-                        if (cz - z).abs() > d {
-                            d = (cz - z).abs()
-                        }
-                        if d < best {
-                            best = d
-                        }
+                        best = best.min((cx - x).abs().max((cy - y).abs()).max((cz - z).abs()))
                     }
                 }
             }
         }
-        if best <= 5 {
-            return best
-        }
-        return if self.ever_near.contains(section_key(x, y, z)) { 6 } else { 7 }
+        return best
     }
 
     // The villages' centers within `reach` sections of the one at `x`, `y`, `z` each way.
@@ -928,10 +915,8 @@ impl Pois {
             for by in ((y - reach) >> 4)..=((y + reach) >> 4) {
                 for bz in ((z - reach) >> 4)..=((z + reach) >> 4) {
                     let bucket = section_key(bx, by, bz)
-                    if not self.buckets.contains(bucket) {
-                        continue
-                    }
-                    for key in self.buckets[bucket] {
+                    let centers = self.buckets.find(bucket) else continue
+                    for key in centers {
                         let (cx, cy, cz) = unpack_section(key)
                         if (cx - x).abs() <= reach and (cy - y).abs() <= reach and (cz - z).abs() <= reach {
                             out.push((cx, cy, cz))
@@ -948,30 +933,25 @@ impl Pois {
     /// nearer than its own. The centers near any of them are looked up once (CAL-2848).
     pub fn toward_village(mut self, x: i32, y: i32, z: i32) -> (i32, i32, i32)? {
         self.run_villages()
-        let centers = self.centers_near(x, y, z, 7)
-        if centers.is_empty() and self.ever_near.is_empty() {
-            return none
-        }
-        var best = self.sections_to_village(x, y, z)
+        // A center at distance r can be approached to max(0, r - 2).
+        // Within seven this beats every historical section, and improves
+        // on the starting section unless that's already a center.
+        var best = 6
         var to: (i32, i32, i32)? = none
-        for sz in (z - 2)..=(z + 2) {
-            for sy in (y - 2)..=(y + 2) {
-                for sx in (x - 2)..=(x + 2) {
-                    var d = 6
-                    for (cx, cy, cz) in centers {
-                        d = d.min((cx - sx).abs().max((cy - sy).abs()).max((cz - sz).abs()))
-                    }
-                    if d == 6 and best == 7 and not self.ever_near.contains(section_key(sx, sy, sz)) {
-                        d = 7
-                    }
-                    if d < best {
-                        best = d
-                        to = some((sx, sy, sz))
-                    }
-                }
+        for (cx, cy, cz) in self.centers_near(x, y, z, 7) {
+            let r = (cx - x).abs().max((cy - y).abs()).max((cz - z).abs())
+            if r == 0 { return none }
+            let d = (r - 2).max(0)
+            // First point in the intersection of the search cube and
+            // the cube of radius d around this center.
+            let at = ((x - 2).max(cx - d), (y - 2).max(cy - d), (z - 2).max(cz - d))
+            if d < best or (d == best and earlier(at, to)) {
+                best = d
+                to = some(at)
             }
         }
-        return to
+        if to != none { return to }
+        return self.ever_near.toward(x, y, z)
     }
 
     /// Those of the same sections that are a village's center, `sectionsToVillage` 0, in the same
@@ -1002,6 +982,96 @@ impl Pois {
         }
         return self.sections_to_village(pos.x >> 4, pos.y >> 4, pos.z >> 4) <= sections
     }
+}
+
+// SectionPos.cube visits x fastest, then y, then z, regardless of bucket order.
+fn earlier(at: (i32, i32, i32), other: (i32, i32, i32)?) -> bool {
+    let (a, b, c) = other else return true
+    let (x, y, z) = at
+    return z < c or (z == c and (y < b or (y == b and x < a)))
+}
+
+// Each 8 by 8 by 8 cube has one bit per section ever within five of a center.
+// The cubes only grow in number, so their indices stay valid and a map lookup
+// needn't copy all eight words to read one bit.
+struct VillageHistory {
+    index: Map<i64, usize> = Map<i64, usize>()
+    cubes: List<[u64; 8]> = List<[u64; 8]>()
+}
+
+impl VillageHistory {
+    fn contains(self, x: i32, y: i32, z: i32) -> bool {
+        let i = self.index.find(section_key(x & ~7, y & ~7, z & ~7)) else return false
+        let bit = 8 * (y & 7) + (x & 7)
+        return self.cubes[i][usize.wrap(z & 7)] & (1u64 << u64.wrap(bit)) != 0u64
+    }
+
+    fn remember(mut self, x: i32, y: i32, z: i32) {
+        for bx in ((x - 5) >> 3)..=((x + 5) >> 3) {
+            for by in ((y - 5) >> 3)..=((y + 5) >> 3) {
+                let mask = layer_mask(x, y, bx, by, 5)
+                for bz in ((z - 5) >> 3)..=((z + 5) >> 3) {
+                    // Key by the cube's origin to retain section_key's coordinate wrapping.
+                    let k = section_key(bx << 3, by << 3, bz << 3)
+                    let i = match self.index.get(k) {
+                        some(i) => i,
+                        none => {
+                            let next = self.cubes.len()
+                            self.index.insert(k, next)
+                            self.cubes.push([0u64; 8])
+                            next
+                        },
+                    }
+                    let (lo, hi) = covered(z, bz, 5)
+                    for dz in lo..hi {
+                        self.cubes[i][usize.wrap(dz)] |= mask
+                    }
+                }
+            }
+        }
+    }
+
+    // With no center in reach, only a step from 7 to 6 can improve the distance.
+    fn toward(self, x: i32, y: i32, z: i32) -> (i32, i32, i32)? {
+        if self.cubes.is_empty() or self.contains(x, y, z) { return none }
+        var to: (i32, i32, i32)? = none
+        for bz in ((z - 2) >> 3)..=((z + 2) >> 3) {
+            let (lo, hi) = covered(z, bz, 2)
+            for by in ((y - 2) >> 3)..=((y + 2) >> 3) {
+                for bx in ((x - 2) >> 3)..=((x + 2) >> 3) {
+                    let i = self.index.find(section_key(bx << 3, by << 3, bz << 3)) else continue
+                    let mask = layer_mask(x, y, bx, by, 2)
+                    // The lowest set bit is the first section in this cube's
+                    // first nonempty layer. A neighboring cube may beat it.
+                    for dz in lo..hi {
+                        let bits = self.cubes[i][usize.wrap(dz)] & mask
+                        if bits == 0u64 { continue }
+                        let bit = bits.trailing_zeros()
+                        let at = ((bx << 3) + (bit & 7), (by << 3) + (bit >> 3), (bz << 3) + dz)
+                        if earlier(at, to) { to = some(at) }
+                        break
+                    }
+                }
+            }
+            if to != none { return to }
+        }
+        return none
+    }
+}
+
+// The half-open range within cube b covered on one axis.
+fn covered(c: i32, b: i32, reach: i32) -> (i32, i32) {
+    let local = c - (b << 3)
+    return ((local - reach).max(0), (local + reach + 1).min(8))
+}
+
+// Repeat the x bits in each byte, then keep the bytes for the covered y rows.
+fn layer_mask(x: i32, y: i32, bx: i32, by: i32, reach: i32) -> u64 {
+    let (x0, x1) = covered(x, bx, reach)
+    let (y0, y1) = covered(y, by, reach)
+    let row = (1u64 << u64.wrap(x1)) - (1u64 << u64.wrap(x0))
+    let rows = (u64.MAX << u64.wrap(y0 * 8)) & (u64.MAX >> u64.wrap((8 - y1) * 8))
+    return row * 0x0101010101010101u64 & rows
 }
 
 // A section's place from its key, `SectionPos.x`, `y` and `z`.
