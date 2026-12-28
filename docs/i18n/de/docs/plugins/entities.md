@@ -197,6 +197,7 @@ Diese gelten für jede Entität:
 | `shoot` | Lässt einen Mob, der schießt oder wirft, das in seinem nächsten Zug auf jemanden tun. | `entity` und `power`, wie weit ein Bogen gespannt ist, ohne Angabe 1. |
 | `blink` | Lässt einen Enderman teleportieren. Antwortet mit `moved`. | `entity`, um in jemandes Nähe zu kommen, oder nichts für irgendwohin innerhalb von 32 Blöcken. |
 | `burst` | Lässt einen geworfenen Trank zerplatzen oder eine Windkugel bersten, wo sie ist. Danach ist sie weg. | |
+| `arrows` | Legt fest, wie viele Pfeile in einem Mob oder Spieler stecken. Mit `told` werden die anderen Plugins vorher mit `"entity_act"` gefragt. Ohne erfährt kein Plugin davon. | `count` und `told`, 0 oder 1. |
 | `hit` | Lässt einen Pfeil, etwas Geworfenes, einen Feuerball oder einen Angelhaken eine Entity treffen, als wäre er in sie hineingeflogen. | `entity` und `at`, wo sie getroffen wird, drei Zahlen, ohne Angabe dort, wo das Geschoss ist. |
 | `pull` | Zieht, was ein Angelhaken gefangen hat, zu dem hin, der ihn ausgeworfen hat. Wird abgelehnt, wenn er nichts gefangen hat. | |
 | `retrieve` | Lässt den, der einen Angelhaken ausgeworfen hat, ihn einholen. Antwortet mit `wear`, wie sehr das die Angel abnutzen würde, die davon nicht abgenutzt wird. | `hand`, die Hand mit der Angel, 0 Haupthand und 1 Zweithand, ohne Angabe 0. |
@@ -282,12 +283,12 @@ Und diese ändern nur, was der Client eines Spielers zeigt, bis der Server das n
 | `compass` | Einen anderen Ort, auf den Kompasse zeigen. | `pos`, `dimension` und `yaw`. |
 | `show_effect` | Einen Effekt oder mit `gone` keinen. | `entity`, `id`, `amplifier`, `duration` und `flags`. |
 | `show_event`, `show_hurt` | Ein Entitätsereignis oder die Neigung bei Verletzung. | `entity` und `event` oder `yaw`. |
-| `show_sound` | Ein Geräusch, das einer Entität folgt. | `entity`, `sound` mit der ID und wahlweise `category`, nummeriert wie bei `player_sound`, `volume`, `pitch` und `seed`. |
+| `show_sound` | Ein Geräusch, das einer Entität folgt. | `entity`, `sound` mit der ID und wahlweise `category`, nummeriert wie bei `player_sound`, `volume`, `pitch` und `seed`. Mit `at`, drei Zahlen, bleibt es stattdessen an diesem Ort. |
 | `show_equipment` | Was eine Entität hält und trägt. | `entity` und `slots`, ein Compound aus Gegenständen. |
 | `stop_sound` | Stoppt Geräusche. | `sound` und `category`. |
 | `game_event` | Ein Spielereignis, etwa Regen. | `event` und `param`. |
 
-`world_act` hat zwei, die etwas tun. `explode` nimmt `at`, `power`, bis 128, `fire`, `breaks`, 0, um Blöcke in Ruhe zu lassen, und `source`. Ohne `source` lässt jeder zerstörte Block seine Drops fallen. Mit einer entscheiden die Spielregeln für TNT oder für Mobs. Die andere, `save`, speichert jede Welt wie `save-all flush`, und bei der Rückkehr des Aufrufs sind die Dateien vollständig.
+`world_act` hat zwei, die etwas tun. `explode` nimmt `at`, `power`, bis 128, `fire`, `breaks`, 0, um Blöcke in Ruhe zu lassen, und `source`. Ohne `source` lässt jeder zerstörte Block seine Drops fallen. Mit einer entscheiden die Spielregeln für TNT oder für Mobs, und die Explosion verletzt sie nur, wenn `hurts_source` 1 ist. Die andere, `save`, speichert jede Welt wie `save-all flush`, und bei der Rückkehr des Aufrufs sind die Dateien vollständig.
 
 ### Abfragen {#looks}
 

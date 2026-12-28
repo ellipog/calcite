@@ -197,6 +197,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `shoot` | 让会射击或投掷的生物在它的下一回合向某个对象出手。 | `entity`，以及拉弓的力度 `power`，省略时为 1。 |
 | `blink` | 让末影人传送。返回 `moved`。 | `entity`，传送到某个对象附近；省略则为 32 格以内的任意位置。 |
 | `burst` | 让投掷出的药水或风弹在原地迸裂，之后它就消失了。 | |
+| `arrows` | 设置生物或玩家身上插着的箭的数量。有 `told` 时，会先用 `"entity_act"` 询问其他插件；没有时，任何插件都不会得知。 | `count`，以及为 0 或 1 的 `told`。 |
 | `hit` | 让箭、投掷物、火球或浮漂击中一个实体，如同它飞撞上去一样。 | `entity`，以及击中的位置 `at`（三个数字），省略时为弹射物所在的位置。 |
 | `pull` | 把浮漂钩住的东西拉向抛竿的人。没有钩住东西时会被拒绝。 | |
 | `retrieve` | 让抛竿的人收回浮漂。以 `wear` 回答这会让钓鱼竿磨损多少，但鱼竿不会因此磨损。 | `hand`，拿着鱼竿的手，0 为主手，1 为副手，省略时为 0。 |
@@ -282,12 +283,12 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `compass` | 指南针指向的另一个位置。 | `pos`、`dimension` 和 `yaw`。 |
 | `show_effect` | 一个效果，带 `gone` 时则没有效果。 | `entity`、`id`、`amplifier`、`duration` 和 `flags`。 |
 | `show_event`、`show_hurt` | 实体事件，或受伤时的晃动。 | `entity`，以及 `event` 或 `yaw`。 |
-| `show_sound` | 跟随实体的声音。 | `entity`、`sound`（其 ID），以及可选的 `category`（编号与 `player_sound` 相同）、`volume`、`pitch` 和 `seed`。 |
+| `show_sound` | 跟随实体的声音。 | `entity`、`sound`（其 ID），以及可选的 `category`（编号与 `player_sound` 相同）、`volume`、`pitch` 和 `seed`。有 `at`（三个数）时，声音改为留在该位置。 |
 | `show_equipment` | 实体手持和穿戴的物品。 | `entity` 和 `slots`，物品的复合标签。 |
 | `stop_sound` | 停止声音。 | `sound` 和 `category`。 |
 | `game_event` | 游戏事件，例如下雨。 | `event` 和 `param`。 |
 
-`world_act` 有两个执行更改的操作：`explode`，接受 `at`、最大为 128 的 `power`、`fire`、为 0 时不破坏方块的 `breaks`，以及 `source`。没有 `source` 时，被破坏的方块全部掉落；有 `source` 时，由 TNT 或生物的游戏规则决定。另一个 `save` 像 `save-all flush` 一样保存所有世界，调用返回时文件已经写完。
+`world_act` 有两个执行更改的操作：`explode`，接受 `at`、最大为 128 的 `power`、`fire`、为 0 时不破坏方块的 `breaks`，以及 `source`。没有 `source` 时，被破坏的方块全部掉落；有 `source` 时，由 TNT 或生物的游戏规则决定，并且除非 `hurts_source` 为 1，爆炸不会伤害它。另一个 `save` 像 `save-all flush` 一样保存所有世界，调用返回时文件已经写完。
 
 ### 查询 {#looks}
 

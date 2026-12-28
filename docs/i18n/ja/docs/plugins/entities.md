@@ -197,6 +197,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `shoot` | 撃ったり投げたりするモブに、次の番で誰かへ撃たせます。 | `entity` と、弓を引く強さの `power`。省くと 1。 |
 | `blink` | エンダーマンをテレポートさせます。`moved` を返します。 | 誰かの近くへ行かせる `entity`。省くと 32 ブロック以内のどこか。 |
 | `burst` | 投げられたポーションやウィンドチャージを、その場ではじけさせます。その後それは消えます。 | |
+| `arrows` | モブやプレイヤーに刺さっている矢の数を変えます。`told` があれば、先にほかのプラグインに `"entity_act"` でたずねます。なければ、どのプラグインにも知らされません。 | `count` と、0 か 1 の `told`。 |
 | `hit` | 矢、投げられたもの、火の玉、釣り針を、飛んで当たったときと同じようにエンティティへ当てます。 | `entity` と、当たる位置の `at`（3 つの数）。省くと飛び道具のある位置。 |
 | `pull` | 釣り針に掛かったものを、投げた人の方へ引き寄せます。何も掛かっていなければ拒否されます。 | |
 | `retrieve` | 釣り針を投げた人に、それを引き上げさせます。釣り竿がどれだけ傷むはずかを `wear` で返しますが、竿は傷みません。 | 釣り竿を持つ手の `hand`。0 が利き手、1 が反対の手で、省くと 0。 |
@@ -282,12 +283,12 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `compass` | コンパスが指す別の場所。 | `pos`、`dimension`、`yaw`。 |
 | `show_effect` | 効果。`gone` を入れると効果なし。 | `entity`、`id`、`amplifier`、`duration`、`flags`。 |
 | `show_event`、`show_hurt` | エンティティイベント、またはダメージを受けたときの揺れ。 | `entity` と、`event` または `yaw`。 |
-| `show_sound` | エンティティについていくサウンド。 | `entity`、ID の `sound`、任意で `category`（番号は `player_sound` と同じ）、`volume`、`pitch`、`seed`。 |
+| `show_sound` | エンティティについていくサウンド。 | `entity`、ID の `sound`、任意で `category`（番号は `player_sound` と同じ）、`volume`、`pitch`、`seed`。3つの数の `at` があれば、代わりにその場所で鳴ります。 |
 | `show_equipment` | エンティティが持っているものと身に着けているもの。 | `entity` と、アイテムのコンパウンド `slots`。 |
 | `stop_sound` | 音を止めます。 | `sound` と `category`。 |
 | `game_event` | 雨などのゲームイベント。 | `event` と `param`。 |
 
-`world_act` で何かを行うものは `explode` と `save` の2つです。`explode` は `at`、128 までの `power`、`fire`、0 ならブロックを壊さない `breaks`、`source` を受け取ります。`source` がなければ、壊れたブロックはすべてドロップします。あれば、TNT またはモブのゲームルールで決まります。もう1つの `save` は `save-all flush` と同じくすべてのワールドを保存し、呼び出しが終わった時点でファイルは書き終わっています。
+`world_act` で何かを行うものは `explode` と `save` の2つです。`explode` は `at`、128 までの `power`、`fire`、0 ならブロックを壊さない `breaks`、`source` を受け取ります。`source` がなければ、壊れたブロックはすべてドロップします。あれば、TNT またはモブのゲームルールで決まり、`hurts_source` が 1 でない限り `source` は爆発のダメージを受けません。もう1つの `save` は `save-all flush` と同じくすべてのワールドを保存し、呼び出しが終わった時点でファイルは書き終わっています。
 
 ### 参照 {#looks}
 

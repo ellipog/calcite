@@ -197,6 +197,7 @@ These are for any entity:
 | `shoot` | Has a mob that shoots or throws do so at somebody, on its next turn. | `entity`, and `power`, how far a bow is drawn, 1 if left out. |
 | `blink` | Has an enderman teleport. Answers `moved`. | `entity`, to get near somebody, or nothing for anywhere within 32 blocks. |
 | `burst` | Has a thrown potion splash or a wind charge burst where it is, after which it's gone. | |
+| `arrows` | Sets how many arrows stick in a mob or a player. With `told`, the other plugins are asked first with `"entity_act"`. Without it, no plugin hears of it. | `count` and `told`, 0 or 1. |
 | `hit` | Has an arrow, something thrown, a fireball or a fishing hook hit an entity, as if it had flown into it. | `entity`, and `at`, where it's hit, three numbers, where the projectile is if left out. |
 | `pull` | Pulls what a fishing hook has caught toward whoever cast it. Refused if it has caught nothing. | |
 | `retrieve` | Has whoever cast a fishing hook reel it in. Answers `wear`, how much that would wear the rod, which isn't worn by it. | `hand`, the hand with the rod, 0 main and 1 off, 0 if left out. |
@@ -282,12 +283,12 @@ And these only change what a player's client shows, until the server next sends 
 | `compass` | Another place for compasses to point to. | `pos`, `dimension` and `yaw`. |
 | `show_effect` | An effect, or with `gone` none. | `entity`, `id`, `amplifier`, `duration` and `flags`. |
 | `show_event`, `show_hurt` | An entity event, or the tilt of being hurt. | `entity`, and `event` or `yaw`. |
-| `show_sound` | A sound that goes along with an entity. | `entity`, `sound`, its ID, and optionally `category`, as `player_sound` numbers it, `volume`, `pitch` and `seed`. |
+| `show_sound` | A sound that goes along with an entity. | `entity`, `sound`, its ID, and optionally `category`, as `player_sound` numbers it, `volume`, `pitch` and `seed`. With `at`, three numbers, it stays at that place instead. |
 | `show_equipment` | What an entity holds and wears. | `entity` and `slots`, a compound of items. |
 | `stop_sound` | Stops sounds. | `sound` and `category`. |
 | `game_event` | A game event, such as rain. | `event` and `param`. |
 
-`world_act` has two that do something: `explode`, with `at`, `power`, up to 128, `fire`, `breaks`, 0 to leave blocks alone, and `source`. Without a `source` every block it breaks drops. With one, the game rules for TNT or for mobs decide. The other, `save`, saves every world as `save-all flush` does, with the files complete when the call returns.
+`world_act` has two that do something: `explode`, with `at`, `power`, up to 128, `fire`, `breaks`, 0 to leave blocks alone, and `source`. Without a `source` every block it breaks drops. With one, the game rules for TNT or for mobs decide, and the blast doesn't hurt it unless `hurts_source` is 1. The other, `save`, saves every world as `save-all flush` does, with the files complete when the call returns.
 
 ### Looks
 

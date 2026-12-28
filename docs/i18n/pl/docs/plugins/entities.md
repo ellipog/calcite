@@ -197,6 +197,7 @@ Te dotyczą każdego bytu:
 | `shoot` | Sprawia, że mob, który strzela lub rzuca, zrobi to w kogoś w swojej następnej turze. | `entity` i `power`, czyli naciągnięcie łuku, domyślnie 1. |
 | `blink` | Teleportuje endermana. Odpowiada `moved`. | `entity`, aby znalazł się blisko kogoś, lub nic dla dowolnego miejsca w promieniu 32 bloków. |
 | `burst` | Rozbija rzuconą miksturę lub rozrywa ładunek wiatru w jego miejscu, po czym on znika. | |
+| `arrows` | Ustawia, ile strzał tkwi w mobie lub graczu. Z `told` inne pluginy są najpierw pytane przez `"entity_act"`. Bez tego żaden plugin się o tym nie dowiaduje. | `count` i `told`, 0 lub 1. |
 | `hit` | Sprawia, że strzała, coś rzuconego, kula ognia lub haczyk wędki trafia w byt, jakby w niego wleciał. | `entity` i `at`, czyli miejsce trafienia, trzy liczby, domyślnie tam, gdzie jest pocisk. |
 | `pull` | Przyciąga to, co złapał haczyk wędki, do tego, kto go zarzucił. Odrzucane, jeśli nic nie złapał. | |
 | `retrieve` | Sprawia, że ten, kto zarzucił haczyk wędki, go zwija. Odpowiada `wear`, czyli jak bardzo zużyłoby to wędkę, która się przez to nie zużywa. | `hand`, czyli ręka z wędką, 0 główna i 1 druga, domyślnie 0. |
@@ -282,12 +283,12 @@ A te zmieniają tylko to, co pokazuje klient gracza, dopóki serwer nie wyśle n
 | `compass` | Inne miejsce wskazywane przez kompasy. | `pos`, `dimension` i `yaw`. |
 | `show_effect` | Efekt lub, z `gone`, jego brak. | `entity`, `id`, `amplifier`, `duration` i `flags`. |
 | `show_event`, `show_hurt` | Zdarzenie bytu lub przechylenie przy zranieniu. | `entity` oraz `event` lub `yaw`. |
-| `show_sound` | Dźwięk, który podąża za bytem. | `entity`, `sound`, czyli ID, oraz opcjonalnie `category` o numerach jak w `player_sound`, `volume`, `pitch` i `seed`. |
+| `show_sound` | Dźwięk, który podąża za bytem. | `entity`, `sound`, czyli ID, oraz opcjonalnie `category` o numerach jak w `player_sound`, `volume`, `pitch` i `seed`. Z `at`, trzema liczbami, dźwięk zostaje w tym miejscu. |
 | `show_equipment` | Co byt trzyma i nosi. | `entity` i `slots`, czyli złożony tag z przedmiotami. |
 | `stop_sound` | Zatrzymuje dźwięki. | `sound` i `category`. |
 | `game_event` | Zdarzenie gry, np. deszcz. | `event` i `param`. |
 
-`world_act` ma dwie, które coś robią. `explode` przyjmuje `at`, `power`, do 128, `fire`, `breaks`, 0, aby nie ruszać bloków, i `source`. Bez `source` każdy zniszczony blok upuszcza przedmioty. Gdy jest podane, decydują reguły gry dla TNT lub mobów. Druga, `save`, zapisuje każdy świat tak jak `save-all flush`, a po powrocie z wywołania pliki są kompletne.
+`world_act` ma dwie, które coś robią. `explode` przyjmuje `at`, `power`, do 128, `fire`, `breaks`, 0, aby nie ruszać bloków, i `source`. Bez `source` każdy zniszczony blok upuszcza przedmioty. Gdy jest podane, decydują reguły gry dla TNT lub mobów, a wybuch nie rani źródła, chyba że `hurts_source` wynosi 1. Druga, `save`, zapisuje każdy świat tak jak `save-all flush`, a po powrocie z wywołania pliki są kompletne.
 
 ### Odczyty {#looks}
 
