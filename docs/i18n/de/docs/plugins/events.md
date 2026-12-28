@@ -260,7 +260,7 @@ Pro Tick löst der Server höchstens 16 Mal `"status_ping"` und 16 Mal `"pre_aut
 | `"player_advancement_awarded"` | Nein | `player`, `advancement`, `criterion` |
 | `"player_experience_gain"` | Ja | `player`, `amount`*, `reason` |
 | `"player_level_change"` | Nein | `player`, `old_level`, `new_level` |
-| `"player_use_item"` | Ja | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
+| `"player_use_item"` | Ja | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_swing"` | Nein | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | Ja | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | Nein | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
@@ -319,7 +319,9 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Ein Client kann `"player_use_item"` für jede Hand senden, auch wenn eine vorangegangene Block- oder Entitätsinteraktion die Aktion durchgereicht hat. Der Spieler muss also nicht ins Leere gezielt haben. Prüfe `hand`, `item` und `sneaking`. Setze für eine eigene Aktion `handled` auf true, damit der Stapel erhalten bleibt. Mit `cooldown_ticks` (0 bis 72000) startest du unabhängig von `handled` eine Abklingzeit für die übliche Gruppe des Stapels. Sie beginnt bei der Benutzung und ersetzt die eigene Abklingzeit des Gegenstands. Ein Abbruch hat Vorrang und startet keine Abklingzeit. Bei leerer Hand, im Zuschauermodus oder während einer laufenden Abklingzeit des Stapels bleibt das Ereignis aus. Die [Gegenstandsfähigkeiten](inventories.md#item-abilities) des SDK übernehmen diese Prüfungen.
+Ein Client kann `"player_use_item"` für jede Hand senden, auch wenn eine vorangegangene Block- oder Entitätsinteraktion die Aktion durchgereicht hat. Der Spieler muss also nicht ins Leere gezielt haben. Prüfe `hand`, `item` und `sneaking`. Setze für eine eigene Aktion `handled` auf true. Mit `cooldown_ticks` (0 bis 72000) startest du unabhängig von `handled` eine Abklingzeit für die übliche Gruppe des Stapels. Sie beginnt bei der Benutzung und ersetzt die eigene Abklingzeit des Gegenstands. Ein Abbruch hat Vorrang und startet keine Abklingzeit. Bei leerer Hand, im Zuschauermodus oder während einer laufenden Abklingzeit des Stapels bleibt das Ereignis aus. Die [Gegenstandsfähigkeiten](inventories.md#item-abilities) des SDK übernehmen diese Prüfungen.
+
+Seit 1.57 kann ein Handler mit `world_write` über `after_use` eine Ladung verbrauchen, wenn er die Verwendung übernimmt. Behalte Gegenstands-ID und `use_cooldown` bei und erhöhe die Anzahl nicht. Ein leeres Compound leert die Hand. Eine leere Bytefolge zieht den Vorschlag zurück. Bei der Rückkehr dieses Handlers muss `handled` true sein. `Observe` sieht den Vorschlag, bevor der Server die Hand prüft. Bei Abbruch oder Wechsel des Stapels in der Hand entfallen Änderung und Abklingzeit. Auch wenn der Handler den Spieler teleportiert, wird die Ladung verbraucht.
 
 `"player_swing"` meldet die vom Client angeforderte Schlagbewegung vor der Verarbeitung durch den Server. Es enthält die Haupthand, gegebenenfalls den gehaltenen Gegenstand und den serverseitigen Schleichstatus. Du kannst es nicht abbrechen. Mit `"player_slot_change"` kannst du den Wechsel zu einem anderen Platz in der Schnellzugriffsleiste verhindern. Der Server sendet dann den bisherigen Slot erneut und unterbricht die Benutzung des Gegenstands nicht. Die Slots sind von 0 bis 8 nummeriert.
 
@@ -406,6 +408,14 @@ Seit API 1.5 meldet `"world_restore_result"` das Ergebnis eines Aufrufs von `wor
 Schütze einen Block vor dem Abbau mit `"player_break_check"`. Das gilt auch für Anfragen von Plugins. Der erste Schlag kann bereits einen Blockeffekt ausgelöst haben. Ein Handler darf Daten abfragen, protokollieren oder den Abbau abbrechen. Kein späterer Handler kann ein Veto aufheben.
 
 Zum Beobachten genügt `events`. Für ein Veto braucht der Handler zusätzlich `protect_mining`. Schlägt er fehl, verweigert der Server den Abbau. Wird das Plugin nach wiederholten Fehlern deaktiviert, bleibt der Abbau gesperrt, bis du das Plugin reparierst oder entfernst und den Server neu startest.
+
+Seit API 1.47 kann ein Plugin, das nichts schützt, den Abbau auch ohne seinen Handler zulassen, wenn es deaktiviert ist. Dafür gibt es `required: false`:
+
+```calx
+@on("player_break_check", required: false)
+```
+
+Solange das Plugin läuft, verweigert ein fehlgeschlagener Aufruf weiterhin den betreffenden Abbau. Der Standardwert ist `true`, und ein Plugin, das Blöcke schützt, sollte ihn beibehalten. Hat ein Plugin zwei Handler mit derselben Priorität, brauchen beide `required: false`. Auf einem Server vor API 1.47 bleibt der Abbau ohne den Handler gesperrt. Ohne die Attribute des SDK rufst du beim Laden `event_set_required` auf.
 
 Verwende für die Prüfung die UUID des Spielers und eine lokale Regel. Du kannst Plugin-Daten und die Konfiguration lesen. Aufrufe von `permission_check`, Inventarfunktionen und anderen Diensten sind hier ausgeschlossen.
 

@@ -67,6 +67,22 @@ pub struct Spawner {
     /// Which entry it was read from, each read its own, which a count of a `weighted_list` is
     /// told apart by (CAL-1179).
     pub serial: i64 = 0
+    /// The mob type of a plugin's it spawns, by its ID, with that type's category, where it's one of
+    /// `OwnSpawn`'s: `type_id` is then the type it's made on, whose placement, box and rules it goes
+    /// by (CAL-3394). -1 for vanilla's.
+    pub plugin_kind: i32 = -1
+    pub own_category: i32 = 0
+}
+
+/// Where a plugin's mob type `kind`, made on the type `base` and of the category `category`, spawns
+/// by itself (CAL-3394, D2737): whether it does in each biome, by the biome's ID.
+pub struct OwnSpawn {
+    pub kind: i32
+    pub base: i32
+    pub category: i32
+    pub count: IntProvider
+    pub weight: i32
+    pub biomes: List<bool>
 }
 
 impl Spawner {
@@ -74,13 +90,23 @@ impl Spawner {
     /// `weighted_list`, `WeightedListInt`, a class with no `equals` of its own, is the same only
     /// as the same entry read (CAL-1179).
     pub fn same(self, other: Spawner) -> bool {
-        if self.type_id != other.type_id {
+        if self.type_id != other.type_id or self.plugin_kind != other.plugin_kind {
             return false
         }
         if by_identity(self.count) {
             return self.serial == other.serial
         }
         return self.count == other.count
+    }
+
+    /// The type of the mob that's made, a plugin's or `type_id`.
+    fn kind(self) -> i32 {
+        return if self.plugin_kind < 0 { self.type_id } else { self.plugin_kind }
+    }
+
+    // The category of the mob that's made, whose type's facts are `t`, or its base's.
+    fn category_of(self, t: TypeFacts) -> i32 {
+        return if self.plugin_kind < 0 { t.category } else { self.own_category }
     }
 }
 
@@ -143,6 +169,33 @@ pub struct SpawnCost {
 }
 
 impl MobSettings {
+    /// `more`, those of a biome's `OwnSpawn`s, each at the end of its category's list, but where
+    /// it's there already or the list would weigh more than a total holds.
+    fn extend_own(mut self, more: List<Spawner>) {
+        if more.is_empty() { return }
+        for s in more {
+            let c = usize.wrap(s.own_category)
+            var list = self.lists[c].take() ?? List<Spawner>()
+            var weight = i64(s.weight)
+            for had in list { weight += i64(had.weight) }
+            if weight <= 2147483647 and not list.any(|had| had.plugin_kind >= 0 and had.serial == s.serial) { list.push(s.copy()) }
+            self.lists[c] = some(list)
+        }
+        self.totals = totals_of(self.lists)
+        self.empty_mask = empty_mask_of(self.lists)
+        self.empty_mask_valid = true
+    }
+
+    // Without those of plugins' types.
+    fn drop_own(mut self) {
+        for held in mut self.lists {
+            if let list = mut held { list.retain(|s| s.plugin_kind < 0) }
+        }
+        self.totals = totals_of(self.lists)
+        self.empty_mask = empty_mask_of(self.lists)
+        self.empty_mask_valid = true
+    }
+
     /// `MobSpawnSettings.EMPTY`, the attribute's default: no mobs.
     pub fn empty() -> MobSettings {
         var lists = List<List<Spawner>?>()
@@ -2571,6 +2624,9 @@ pub struct Mobs {
     /// Whether some biome's settings in `by_biome` give each type, by its ID, a spawn cost, as
     /// `settle_costs` works it out; none where it isn't, so each biome is looked at.
     pub costed: List<bool>? = none
+    /// What plugins' mob types spawn by themselves in each biome, after the biome's own (CAL-3394);
+    /// empty without any.
+    pub of_plugins: List<List<Spawner>> = List<List<Spawner>>()
 }
 
 impl Mobs {
@@ -2590,11 +2646,41 @@ impl Mobs {
             for layer in layers {
                 now = now.applied(layer.copy(), self.entity_types)
             }
+            // A layer that has a category's mobs in place of the biome's keeps the plugins' too.
+            if made.len() < self.of_plugins.len() { now.extend_own(self.of_plugins[made.len()]) }
             made.push(now)
         }
         self.by_biome = made
         self.timed = layers.copy()
         self.settle_costs()
+    }
+
+    /// Adds what `all`, plugins' mob types, spawn by themselves to each biome's mobs, in their order,
+    /// each numbered from `serials` on, `Spawner.serial` (CAL-3394). Before any layer's over them.
+    pub fn add_own(mut self, all: List<OwnSpawn>, serials: mut i64) {
+        if all.is_empty() { return }
+        for b in 0..self.by_biome.len() {
+            var here = List<Spawner>()
+            for s in all {
+                if b >= s.biomes.len() or not s.biomes[b] { continue }
+                serials += 1
+                here.push(Spawner { type_id: s.base, count: s.count.copy(), weight: s.weight, serial: serials, plugin_kind: s.kind, own_category: s.category })
+            }
+            self.by_biome[b].extend_own(here)
+            self.of_plugins.push(here)
+        }
+    }
+
+    /// `add_own` anew, under a layer too, as `/reload` bound the biomes' tags again.
+    pub fn renew_own(mut self, all: List<OwnSpawn>, serials: mut i64) {
+        if all.is_empty() { return }
+        for settings in mut self.by_biome { settings.drop_own() }
+        self.of_plugins.clear()
+        self.add_own(all, mut serials)
+        for b in 0..self.fixed.len() {
+            self.fixed[b].drop_own()
+            self.fixed[b].extend_own(self.of_plugins[b])
+        }
     }
 
     /// Works out `costed` from `by_biome`, as each is made or changed: none where a cost names no
@@ -3481,6 +3567,9 @@ pub struct SpawnPlace {
     pub ominous_layers: u8 = OMINOUS_LAYERS
     /// What plugins refuse here, which may be mobs spawning; none without any.
     pub guards: Shared<Guards>? = none
+    /// The type guards are asked of instead, and whether it's a monster, where what spawns is a
+    /// plugin's and goes by a vanilla type's rules (CAL-2193).
+    pub guarded_as: (i32, bool)? = none
 }
 
 impl SpawnPlace {
@@ -3488,6 +3577,9 @@ impl SpawnPlace {
     /// the block.
     pub fn guarded(self, x: i32, y: i32, z: i32, monster: bool, mob: i32) -> bool {
         let guards = self.guards else return false
+        if let (own_type, hostile) = self.guarded_as {
+            return guards.value.refuse(ACT_MOB_SPAWN, x, y, z, none, What { entity: own_type }) or (hostile and guards.value.refuse(ACT_MONSTER_SPAWN, x, y, z, none, What { entity: own_type }))
+        }
         return guards.value.refuse(ACT_MOB_SPAWN, x, y, z, none, What { entity: mob }) or (monster and guards.value.refuse(ACT_MONSTER_SPAWN, x, y, z, none, What { entity: mob }))
     }
 
@@ -3551,6 +3643,8 @@ impl SpawnPlace {
 /// there, its target taken up first, added, and the two charged, `charge_reinforcement`, which
 /// its finalizing's chance doesn't touch. Whether one came.
 pub fn reinforce<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T: RandomSource>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: mut M, zombie: mut Mob, target: i32, r: mut T) -> bool ! Thrown {
+    // A plugin's zombie calls none (D2715).
+    if zombie.plugin != none { return false }
     let type_id = i32.wrap(zombie.living.kind)
     let x = i32.saturate(zombie.living.body.x.floor())
     let y = i32.saturate(zombie.living.body.y.floor())
@@ -4823,11 +4917,11 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
             }
             // `extraTest`, `SpawnState.canSpawn`: the spawn potential's change within the type's
             // budget, where it has a spawn cost there (CAL-482).
-            if not state.can_spawn(mut level, mobs, spawner.type_id, px, y, pz) {
+            if not state.can_spawn(mut level, mobs, spawner.kind(), px, y, pz) {
                 continue
             }
-            if place.guarded(px, y, pz, category == MONSTER, spawner.type_id) { continue }
-            var mob = maker.make(spawner.type_id, fx, fy, fz) else return
+            if place.guarded(px, y, pz, category == MONSTER, spawner.kind()) { continue }
+            var mob = maker.make(spawner.kind(), fx, fy, fz) else return
             let turn = r.next_float() * 360.0f32
             mob.living.snap_to(fx, fy, fz, turn, 0.0f32)
             let mob_far = despawn_distance(mob.category)
@@ -4859,7 +4953,7 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
             let full = mob.species == TROPICAL_FISH and not mob.school
             let (mx, my, mz) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
             maker.add(mob)
-            state.after_spawn(mut level, mobs, kind, spawner.type_id, mx, my, mz)
+            state.after_spawn(mut level, mobs, kind, spawner.kind(), mx, my, mz)
             if cluster >= most {
                 return
             }
@@ -5079,11 +5173,11 @@ fn spawn_category_for_position_limited<L: SpawnLevel + CollisionBlocks, M: MobMa
             }
             // `extraTest`, `SpawnState.canSpawn`: the spawn potential's change within the type's
             // budget, where it has a spawn cost there (CAL-482).
-            if not state.can_spawn(mut level, mobs, spawner.type_id, px, y, pz) {
+            if not state.can_spawn(mut level, mobs, spawner.kind(), px, y, pz) {
                 continue
             }
-            if place.guarded(px, y, pz, category == MONSTER, spawner.type_id) { continue }
-            var mob = maker.make(spawner.type_id, fx, fy, fz) else return
+            if place.guarded(px, y, pz, category == MONSTER, spawner.kind()) { continue }
+            var mob = maker.make(spawner.kind(), fx, fy, fz) else return
             let turn = r.next_float() * 360.0f32
             mob.living.snap_to(fx, fy, fz, turn, 0.0f32)
             let mob_far = despawn_distance(mob.category)
@@ -5115,7 +5209,7 @@ fn spawn_category_for_position_limited<L: SpawnLevel + CollisionBlocks, M: MobMa
             let full = mob.species == TROPICAL_FISH and not mob.school
             let (mx, my, mz) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
             maker.add(mob)
-            state.after_spawn_with_cap(mut level, mobs, kind, spawner.type_id, mx, my, mz, cap)
+            state.after_spawn_with_cap(mut level, mobs, kind, spawner.kind(), mx, my, mz, cap)
             if cluster >= most {
                 return
             }
@@ -5891,12 +5985,12 @@ impl SpawnPack {
                     if not try valid_position_for_type(n, mobs, place, mut level, maker, category, spawner, px, y, pz, biome, over, mut r) {
                         continue
                     }
-                    if not state.can_spawn(mut level, mobs, spawner.type_id, px, y, pz) {
+                    if not state.can_spawn(mut level, mobs, spawner.kind(), px, y, pz) {
                         continue
                     }
                     let (fx, fz) = (f64(px) + 0.5, f64(pz) + 0.5)
-                    if place.guarded(px, y, pz, category == MONSTER, spawner.type_id) { continue }
-                    var mob = maker.make(spawner.type_id, fx, f64(y), fz) else return none
+                    if place.guarded(px, y, pz, category == MONSTER, spawner.kind()) { continue }
+                    var mob = maker.make(spawner.kind(), fx, f64(y), fz) else return none
                     let heading = r.next_float() * 360.0f32
                     mob.living.snap_to(fx, f64(y), fz, heading, 0.0f32)
                     if not valid_position_for_mob(n, place, level, maker, mob, px, y, pz, self.distance) {
@@ -5936,7 +6030,7 @@ impl SpawnPack {
                     let full = made.species == TROPICAL_FISH and not made.school
                     let (mx, my, mz) = (made.living.body.x, made.living.body.y, made.living.body.z)
                     maker.add(made)
-                    state.after_spawn(mut level, mobs, kind, self.data!.type_id, mx, my, mz)
+                    state.after_spawn(mut level, mobs, kind, self.data!.kind(), mx, my, mz)
                     if self.cluster >= most {
                         return none
                     }
@@ -6014,7 +6108,9 @@ fn spawn_room<L: SpawnLevel + CollisionBlocks, M: MobMaker>(n: Natural, place: S
     // in its box (CAL-956).
     if mob.species == IRON_GOLEM {
         let (gx, gy, gz) = (i32.saturate(mob.living.body.x.floor()), i32.saturate(mob.living.body.y.floor()), i32.saturate(mob.living.body.z.floor()))
-        return golem_room(n, level, maker, mob, i32.wrap(mob.living.kind), gx, gy, gz)
+        // A plugin's goes by its base's type.
+        let kind = if let o = mob.plugin { o.value.base } else { mob.living.kind }
+        return golem_room(n, level, maker, mob, i32.wrap(kind), gx, gy, gz)
     }
     // A drowned's room is only what blocks building, `Drowned.checkSpawnObstruction` (CAL-175), and
     // a water animal's, `WaterAnimal.checkSpawnObstruction` (CAL-178); so are a guardian's, an
@@ -6397,7 +6493,7 @@ pub fn spawn_for_generation<L: SpawnLevel + CollisionBlocks, M: MobMaker + Makin
                     if not try spawn_rules(n, mobs, place, mut level, spawner.type_id, bx, y, bz, mut region) {
                         continue
                     }
-                    var mob = maker.make(spawner.type_id, fx, f64(y), fz) else return some(spawner.type_id)
+                    var mob = maker.make(spawner.kind(), fx, f64(y), fz) else return some(spawner.type_id)
                     let turn = r.next_float() * 360.0f32
                     mob.living.snap_to(fx, f64(y), fz, turn, 0.0f32)
                     // Its room its species' own, `checkSpawnObstruction`, so a strider's may be in
@@ -6720,12 +6816,13 @@ fn fixed_biome_mobs(mobs: Mobs, biome: i32, category: i32) -> List<Spawner> {
 // `isValidSpawnPostitionForType`, in its order.
 fn valid_position_for_type_fast<L: SpawnLevel + CollisionBlocks, M: MobMaker, T: RandomSource>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: M, category: i32, data: Spawner, x: i32, y: i32, z: i32, d: f64, just_picked: bool, picked_biome: i32, picked_below: u32?, pack_biome: i32, pack_from_biome: bool, player_hint: mut usize, r: mut T) -> bool ! Thrown {
     let t = n.types[usize.wrap(data.type_id)]
-    if t.category == MISC {
+    let made_in = data.category_of(t)
+    if made_in == MISC {
         return false
     }
-    let far = despawn_distance(t.category)
+    let far = despawn_distance(made_in)
     if t.flags & FAR == 0 and d > f64(far * far) {
-        if t.category != category {
+        if made_in != category {
             let exact_d = place.nearest_player_dist(f64(x) + 0.5, f64(y), f64(z) + 0.5, mut player_hint) else return false
             if exact_d > f64(far * far) {
                 return false
@@ -6789,10 +6886,11 @@ fn valid_position_for_type_fast<L: SpawnLevel + CollisionBlocks, M: MobMaker, T:
 
 fn type_can_spawn(data: Spawner, n: Natural, d: f64) -> bool {
     let t = n.types[usize.wrap(data.type_id)]
-    if t.category == MISC {
+    let made_in = data.category_of(t)
+    if made_in == MISC {
         return false
     }
-    let far = despawn_distance(t.category)
+    let far = despawn_distance(made_in)
     if t.flags & FAR == 0 and d > f64(far * far) {
         return false
     }

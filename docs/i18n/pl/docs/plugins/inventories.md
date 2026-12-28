@@ -142,6 +142,7 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 - Parametr `cooldown_ticks` (od 0 do 72000) włącza na przedmiocie standardowy wskaźnik czasu odnowienia. Działa tylko ze zdarzeniem `"player_use_item"`. Zamachu ręką nie można anulować, więc oznaczenie go jako obsłużonego nie powstrzyma ataku.
+- Aby zużyć ładunek wraz z rozpoczęciem odnowienia, ustaw `after_use: some(try item.build(ctx))` w regule `Ability` przekazywanej do `claim` w `player_use_item`. To propozycja zmiany. Nie zmieniaj zawartości tego pola do końca zdarzenia. Użyj `after_use: some([])`, aby opróżnić rękę. Pomiń argument, aby zachować przedmiot.
 - Kliknięcie bloku może też wywołać zdarzenie użycia przedmiotu. Osobna dla każdego gracza struktura `AbilityGate` pozwala uruchomić daną zdolność najwyżej raz na tick.
 - Rozpoznawaj przedmiot po identyfikatorze lub prywatnym komponencie. Nie polegaj na nazwie ani opisie, bo gracz może je skopiować.
 

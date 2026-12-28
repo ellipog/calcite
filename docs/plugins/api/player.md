@@ -1271,3 +1271,22 @@ int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 | `player` | [`handle:player`](README.md#handles) | Online player. |
 
 Result: `bytes`. The suffix as an NBT text component, or an empty text component if there is no suffix.
+
+## player_merchant_preview
+
+Reserves a villager's future trade batches and sends a preview to the player after the callback if the same merchant is still open and the client announced the channel. The payload is a byte, 0 if empty or 1 followed by the vanilla MerchantOffers stream encoding. The reserved batches are saved with the villager and become its real offers on level-up. Requires `protocol` in `plugin.toml` or returns `unsupported`. Offers are drawn at the villager's preview location, before reputation and Hero of the Village discounts. Reset can reroll vanilla explorer maps until their level unlocks. At unlock the server searches in the background from the villager's current position. Map offers appear when ready. If no destination is found, the server tries another unused trade from the same set. Only the vanilla explorer map modifier followed by its discard filter is deferred. Other datapack layouts can still search during the tick. Batches with existing maps stay unchanged. Oversized payloads are silently skipped. Request a fresh preview after each reset or level-up. `not_found` for no open merchant or unregistered channel. `bad_argument` for a wandering trader. `denied` for a channel the plugin cannot use.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 444 | 1.54 | region, server, live | `world_write` | `raw_packets` | protocol-pinned |
+
+```c
+int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player whose villager menu is open. |
+| `channel` | `str` | A play custom payload channel owned by this plugin. |
+
+Returns 0 on success.
