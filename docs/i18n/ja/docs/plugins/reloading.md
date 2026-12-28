@@ -75,9 +75,11 @@ pub fn reloaded(ctx: GlobalCtx, previous: String) ! AbiError {
 
 再起動が必要な断りでは、それぞれ `/restart` を使うよう伝え、`--cascade` で通る断りではそう伝えます。
 
+`reconfigure` では、`/plugin reload` の際にプラグインが自身の[レシピ](registries.md#recipes)を追加、変更、削除できます。変更がレシピだけなら、クライアントの再設定を挟まずにプレイを続けられます。
+
 古いバージョンの `on_unload` が実行された後に、新しいバージョンの `on_load` が実行されます。登録内容やエクスポートしたサービスに互換性がない場合や、ワーカーが新しいレジストリに切り替えられない場合は、古いバージョンが従来の登録内容とサービスで動作を再開します。
 
-既定の `plugin-reload-registry-policy=refuse` では、同期されるレジストリの変更に `/restart` が必要です。`reconfigure` を指定すると、プレイヤーの接続を切らずに項目を追加したり、[互換性を保ったままアイテムを変更](registries.md#items-on-vanilla-clients)したりできます。既存の ID、ブロック状態の範囲、ハンドルは変わりません。項目の削除、互換性のない変更、ネットワークフックの変更には引き続き `/restart` が必要です。記録中や再生中はリロードできません。
+既定の `plugin-reload-registry-policy=refuse` では、同期されるレジストリの変更に `/restart` が必要です。`reconfigure` を指定すると、プレイヤーの接続を切らずに項目を追加したり、[互換性を保ったままアイテムを変更](registries.md#items-on-vanilla-clients)したりできます。既存の ID、ブロック状態の範囲、ハンドルは変わりません。プラグイン自身のレシピ以外の項目の削除や置き換え、互換性のない変更、ネットワークフックの変更には引き続き `/restart` が必要です。記録中や再生中はリロードできません。
 
 ## ネイティブライブラリ {#native-libraries}
 

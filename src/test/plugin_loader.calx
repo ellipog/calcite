@@ -49,7 +49,7 @@ import plugin.service_host.{LiveInputs, Snapshot}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate, pin_for, this_target}
 import world.chunk.{BlockStates, Chunk}
-import plugin.abi_v1.{CAP_WORLD_WRITE, FN_PLAYER_MOVE_BY, FN_PLAYER_TELEPORT, Vec3}
+import plugin.abi_v1.{CAP_WORLD_WRITE, EVENT_PLAYER_USE_ITEM, FN_PLAYER_MOVE_BY, FN_PLAYER_TELEPORT, Vec3}
 import plugin.abi_v1.{CAP_PLAYER_ADMIN, FN_PLAYER_SET_GAME_MODE, STATUS_WRONG_SCOPE}
 import world.modes.{GameType}
 import plugin.host.{Bindings, EFFECT_BYTES, Fare, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, MobCall, MobView, NetCall, NetSubject, OnlinePlayer, PermissionSubject, PlayerChange, PlayerItems, collect_effects, route}
@@ -303,6 +303,7 @@ fn capabilities() {
     player_modes()
     player_messages()
     event_fields()
+    after_use_fields()
     event_entity_snapshot()
     check(capability_names(CAPS_GRANTED).len() == 9, "nine capabilities are granted on request")
     check(parse_trusted(String(" a, b c,,a ")) == [String("a"), String("b"), String("c")], "trusted-plugins")
@@ -1472,6 +1473,39 @@ fn event_entity_snapshot() {
     let later = h.begin(SCOPE_REGION, false, [])
     check(host.entity_snapshot(later, handle, mut observed) == STATUS_UNSUPPORTED, "event snapshot expires after the callback")
     h.end()
+}
+
+fn after_use_fields() {
+    let before = message_nbt(#"{item:{id:"minecraft:brick",count:2},handled:0b,cooldown_ticks:0}"#)
+    let result = message_nbt(#"{id:"minecraft:brick",count:1}"#)
+    for allowed in [false, true] {
+        var bindings = Bindings.empty(none)
+        bindings.prepare_text()
+        bindings.event = some(EventCall { event: EVENT_PLAYER_USE_ITEM, mutable: true, writable: true, cancelled: false })
+        let caps = if allowed { CAPS_GRANTED } else { CAPS_GRANTED & ~(1u64 << u64(CAP_WORLD_WRITE)) }
+        var h = HostBox.new("charges", caps, FEATURES_ALL)
+        let state = h.attach(bindings)
+        let ctx = h.begin(SCOPE_REGION, false, before.copy())
+        var host = h.wasm_host()
+        let status = host.event_set_field(ctx, "after_use", result.copy())
+        let expected = if allowed { STATUS_OK } else { STATUS_MISSING_CAPABILITY }
+        check(status == expected, "only a writer can spend a charge: {status}")
+        var now = List<u8>()
+        _ = host.invocation_input(ctx, mut now)
+        check((now != before) == allowed, "refused charge left the event intact")
+        let empty = message_nbt(#"{}"#)
+        check(host.event_set_field(ctx, "after_use", empty) == expected, "only a writer can empty the hand")
+        check(host.event_set_field(ctx, "after_use", []) == expected, "only a writer can withdraw a proposal")
+        if allowed {
+            let zero = message_nbt(#"{id:"minecraft:brick",count:0}"#)
+            check(host.event_set_field(ctx, "after_use", zero) == STATUS_BAD_ARGUMENT, "an empty hand is a compound with no fields")
+            var restored = List<u8>()
+            _ = host.invocation_input(ctx, mut restored)
+            check(restored == before, "withdrawing the charge restores the original event")
+        }
+        check(collect_effects(state, true).touched.contains("after_use") == allowed, "charge was staged only with permission")
+        h.end()
+    }
 }
 
 fn event_fields() {

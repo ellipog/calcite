@@ -260,7 +260,7 @@ Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así qu
 | `"player_experience_gain"` | sí | `player`, `amount`*, `reason` |
 | `"player_level_change"` | no | `player`, `old_level`, `new_level` |
 | `"player_advancement_awarded"` | no | `player`, `advancement`, `criterion` |
-| `"player_use_item"` | sí | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
+| `"player_use_item"` | sí | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_swing"` | no | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | sí | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | no | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
@@ -319,7 +319,9 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-El cliente puede enviar `"player_use_item"` con cualquiera de las manos, incluso después de una interacción sin efecto con un bloque o una entidad. No significa que se apuntara al aire. Comprueba `hand`, `item` y `sneaking`. Para una acción propia, marca `handled` como true, con lo que se conserva la pila. Ajusta `cooldown_ticks` (0 a 72000), con o sin `handled`, para iniciar una recarga en el grupo normal de la pila. Empieza con el uso y reemplaza la recarga propia del objeto. La cancelación tiene prioridad y no inicia la recarga. Con la mano vacía, en modo espectador o con una pila que ya está en recarga no hay evento. Las [habilidades de objetos](inventories.md#item-abilities) del SDK hacen estas comprobaciones.
+El cliente puede enviar `"player_use_item"` con cualquiera de las manos, incluso después de una interacción sin efecto con un bloque o una entidad. No significa que se apuntara al aire. Comprueba `hand`, `item` y `sneaking`. Para una acción propia, marca `handled` como true. Ajusta `cooldown_ticks` (0 a 72000), con o sin `handled`, para iniciar una recarga en el grupo normal de la pila. Empieza con el uso y reemplaza la recarga propia del objeto. La cancelación tiene prioridad y no inicia la recarga. Con la mano vacía, en modo espectador o con una pila que ya está en recarga no hay evento. Las [habilidades de objetos](inventories.md#item-abilities) del SDK hacen estas comprobaciones.
+
+Desde la versión 1.57, un manejador con `world_write` puede usar `after_use` para gastar una carga al encargarse del uso. Conserva el ID del objeto y `use_cooldown` y no aumentes la cantidad. Un compuesto vacío deja la mano vacía. Una secuencia de bytes vacía retira la propuesta. `handled` debe valer true cuando termine ese mismo manejador. `Observe` ve la propuesta antes de que el servidor compruebe la mano. Si se cancela el uso o cambia el contenido de la mano, se descartan la modificación y el enfriamiento. Si el manejador teletransporta al jugador, se gasta la carga igualmente.
 
 `"player_swing"` observa la petición de un cliente de mover el brazo antes de que la procese el servidor. Informa de la mano principal, su objeto si lo hay y el estado de agacharse del servidor. No se puede cancelar. `"player_slot_change"` puede rechazar el cambio a otra ranura de la barra rápida: el servidor reenvía la anterior sin interrumpir el uso del objeto. Las ranuras van de 0 a 8.
 

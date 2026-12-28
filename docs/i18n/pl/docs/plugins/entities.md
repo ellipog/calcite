@@ -171,14 +171,15 @@ pub struct Brute {
 
 | Klucz w `mob` | Znaczenie |
 | --- | --- |
-| `base` | Mob, na którym się opiera: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` lub od API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` albo `minecraft:iron_golem`. |
+| `base` | Mob, na którym się opiera: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` lub od API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` albo `minecraft:iron_golem`. Od API 1.55 także `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` i `minecraft:guardian`. |
 | `attributes` | Wartości bazowe atrybutów (domyślnie takie jak u moba bazowego). Mob zaczyna z pełnym zdrowiem. `minecraft:scale` nadaje mu inny rozmiar, który widzą też klienci bez modyfikacji. Serwer odrzuca atrybut, którego nie ma mob bazowy ani nie daje cel z `goals`, oraz wartość spoza zakresu. |
 | `experience` | Doświadczenie za zabicie go przez gracza, najwyżej 1 000 000 (domyślnie takie jak u moba bazowego). |
 | `name` | Jego nazwa, gdy klient nie ma tłumaczenia dla tego typu. |
 | `goals` | Co robi: `'base'` (domyślnie), `'none'` lub [lista celów](#goals-of-its-own). |
 | `sounds` | Jak brzmi: `ambient`, `hurt`, `death` i `step`, każdy to ID dźwięku lub `'none'` (domyślnie takie jak u moba bazowego), oraz `ambient_interval`, ile ticków co najmniej milczy po dźwięku otoczenia. ID spoza `minecraft:` słyszą gracze, których paczka zasobów je zawiera. Od API 1.51. |
+| `spawns` | Gdzie [pojawia się sam](#spawning-by-itself) (domyślnie nigdzie). Od API 1.53. |
 
-Oprócz `mob` taki typ może mieć `callbacks` (tylko `interact`), `category`, `summonable` oraz te same wartości `template`, `width`, `height` i `eye_height` co mob bazowy. Rejestracja z innym kluczem, także wewnątrz `mob`, zwraca `bad_argument`.
+Oprócz `mob` taki typ może mieć `callbacks` (tylko `interact`), `category`, `summonable`, te same wartości `width`, `height` i `eye_height` co mob bazowy oraz [`template` i `data`](#what-its-shown-as). Rejestracja z innym kluczem, także wewnątrz `mob`, zwraca `bad_argument`.
 
 - **Za co jest uważany:** za moba bazowego. Żelazny golem atakuje moba opartego na zombie, a osadnik zabity przez takiego moba może zmienić się w osadnika zombie. Należy do każdego tagu typów bytów, do którego należy mob bazowy, a paczka danych może dodać go do kolejnych.
 - **Selektory i predykaty** kierują się jego własnym typem: `@e[type=zombie]` nie znajduje moba opartego na zombie.
@@ -186,8 +187,8 @@ Oprócz `mob` taki typ może mieć `callbacks` (tylko `interact`), `category`, `
 - **Gdy użyje go gracz,** robi to samo co mob bazowy, chyba że interakcję obsłuży jego [funkcja zwrotna `interact`](registries.md#callbacks). Jedno kliknięcie może wywołać ją dla głównej ręki, a potem dla drugiej, więc sprawdzaj `hand`.
 - **Łupy** pochodzą z tabeli łupów `<namespace>:entities/<path>`, jeśli ma ją paczka danych wtyczki lub świata, a w przeciwnym razie z tabeli moba bazowego.
 - **Pozostaje tym, czym jest.** Woda, sypki śnieg i pioruny nie zmieniają go w innego moba, nie wzywa posiłków i nie pojawia się na grzbiecie innego moba. Rozmnaża się tylko z mobami własnego typu.
-- **Limity mobów** liczą go w jego `category` (domyślnie takiej jak u moba bazowego). Nie pojawia się samoczynnie.
-- **Klienci** widzą moba bazowego, chyba że znają ten typ dzięki mapowaniu rejestrów.
+- **Limity mobów** liczą go w jego `category` (domyślnie takiej jak u moba bazowego). Sam pojawia się tylko tam, gdzie wskazuje [`spawns`](#spawning-by-itself).
+- **Klienci** widzą jego [`template`](#what-its-shown-as) (domyślnie moba bazowego), chyba że znają ten typ dzięki mapowaniu rejestrów.
 
 Wywołania i rejestracje przyjmujące jego ID oraz funkcja zwrotna `interact` są dostępne od API 1.49.
 
@@ -229,6 +230,78 @@ Każdy ma `priority` od 0 do 1000 (najniższy idzie pierwszy) oraz te klucze:
 `target` to `minecraft:player` lub jeden z mobów z vanilla i nigdy nie obejmuje własnego typu moba. Prędkości mnożą jego szybkość ruchu, najwyżej przez 3. Cele działają bez wywoływania wtyczki, a `goal_add`, `goal_remove` i `goal_move` działają obok nich, z nazwami podanymi tutaj. `goals` jest dostępne od API 1.50.
 
 Ograniczenia: `distance` wynosi od 1 do 64, `interval` od 0 do 1200 ticków, a `chance` od 0 do 1. Typ może mieć najwyżej 32 cele. Typ, który przekracza któreś z nich, nie zostanie zarejestrowany: `bad_argument`.
+
+Mob oparty na dręczycielu, fantomie, ghaście, kałamarnicy lub świecącej kałamarnicy porusza się tylko dzięki celom moba bazowego, więc jego `goals` to `'base'` albo `'none'`. Mob oparty na delfinie lub strażniku nie może mieć `FloatGoal`, `WaterAvoidingRandomStrollGoal` ani `PanicGoal`, które są dla mobów chodzących.
+
+### Jak widzą go klienci {#what-its-shown-as}
+
+Klient, który nie zna typu, widzi jego `template`: moba bazowego albo innego moba z vanilla, którego podasz.
+
+```calx
+@entity("brutes:lurker")
+pub struct Lurker {
+    pub mob: String = #"{base:'minecraft:guardian'}"#
+    pub template: String = "minecraft:zombie"
+}
+```
+
+Dla serwera to nadal mob bazowy i ma jego rozmiar, więc wybierz moba podobnej wielkości. Klient widzi nazwę, zdrowie, efekty, ogień, ekwipunek i śmierć, a także to, że mob jest młody, jeśli oba mogą takie być. Nie widzi tego, co ma tylko mob bazowy, na przykład obroży wilka lub promienia strażnika. Smok Endu nie może być `template`, podobnie jak nic, co nie jest mobem.
+
+`data` daje mobowi własne wartości, które serwer wysyła tylko klientom znającym typ. Zapisuje się je jak w [przykładzie zwykłego typu](registries.md#callbacks), ale ich `index` jest liczony dalej od ostatniego w mobie bazowym:
+
+| Mob bazowy | Pierwszy `index` |
+| --- | --- |
+| `minecraft:skeleton`, `minecraft:spider`, `minecraft:iron_golem`, `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex` | 17 |
+| `minecraft:squid`, `minecraft:guardian` | 18 |
+| `minecraft:sheep`, `minecraft:creeper`, `minecraft:enderman`, `minecraft:glow_squid` | 19 |
+| `minecraft:zombie`, `minecraft:cow`, `minecraft:chicken`, `minecraft:dolphin` | 20 |
+| `minecraft:pig` | 21 |
+| `minecraft:wolf` | 25 |
+
+Mob zapisuje je według nazw w `calcite:data` w swoich danych NBT. `entity_nbt_merge` z `{"calcite:data":{"brutes:mood":2}}` zmienia jedną z nich. Jeśli wartości brakuje lub nie pasuje do kodeka, obowiązuje domyślna. Kodeki, które potrzebują rejestrów serwera, takie jak `item` i `text`, są odrzucane.
+
+`data` i `template` inny niż mob bazowy są dostępne od API 1.55.
+
+### Samoistne pojawianie się {#spawning-by-itself}
+
+`spawns` wymienia biomy, w których mob pojawia się sam, tak jak moby z vanilli:
+
+```calx
+@entity("brutes:boar")
+pub struct Boar {
+    pub mob: String = #"{base:'minecraft:pig',spawns:[
+        {biomes:'#minecraft:is_forest',weight:10,min:2,max:4},
+        {biomes:['minecraft:plains','minecraft:meadow'],weight:3}
+    ]}"#
+}
+```
+
+| Klucz | Znaczenie |
+| --- | --- |
+| `biomes` | Biom, tag biomów z `#` na początku albo ich lista. To, czego nie ma w świecie, jest pomijane. |
+| `weight` | Jak często jest tam wybierany spośród mobów swojej `category`, od 1 do 10 000. Świnia z vanilli ma na równinach 10. |
+| `min`, `max` | Ile pojawia się w grupie, od 1 do 64 (domyślnie 1, a dla `max` tyle co `min`). Poza nowymi chunkami grupa kończy się na największej liczbie moba bazowego, zwykle 4. |
+
+- **Światło, podłoże i miejsce** są takie jak u moba bazowego: oparty na zombie potrzebuje ciemności, a oparty na krowie trawy i światła. Jego `scale` nie jest brana pod uwagę.
+- **Jego `category`** decyduje, jak często następuje próba. `monster` może pojawić się w każdym ticku, a `creature` w nowych chunkach i potem co 400 ticków. Nic z `misc`, kategorii żelaznego golema, nie pojawia się samo, więc typ oparty na nim potrzebuje innej `category`. Jeśli jest inna niż u moba bazowego, decyduje też o tym, czy zostaje: `creature` zostaje, a każdy inny znika, gdy w pobliżu nie ma gracza.
+- **Struktury** z własnymi mobami, na przykład forteca w Netherze, dostają tylko te moby.
+
+Typ może mieć najwyżej 32 wpisy. Typ z wartością spoza zakresu albo bez flagi `summonable` nie zostanie zarejestrowany: `bad_argument`. `spawns` jest dostępne od API 1.53.
+
+### Jaja przywołujące i spawnery {#spawn-eggs-and-spawners}
+
+Od Calcite 1.2 jaja przywołujące, spawnery i spawnery prób przyjmują ID typów twojej wtyczki z ustawioną flagą `summonable` tak samo jak ID typów z vanilli. Pozostałe typy się nie pojawiają.
+
+```
+/give @s pig_spawn_egg[entity_data={id:"brutes:brute"}]
+/setblock ~ ~ ~ spawner{SpawnData:{entity:{id:"brutes:brute"}}}
+```
+
+- **Mob** pojawia się tam, gdzie pojawiłby się mob bazowy: oparty na zombie potrzebuje przy spawnerze ciemności, a na trybie pokojowym jego jajo nic nie robi. Każdy inny typ potrzebuje tylko miejsca na swój rozmiar.
+- **`MaxNearbyEntities`** liczy byty jego własnego typu, a nie typu bazowego.
+- **Środkowy przycisk myszy** daje graczowi w trybie kreatywnym jajo moba bazowego z własnym ID moba.
+- **Klienci vanilla** otrzymują moba bazowego albo `template`, a gdy nie ma żadnego z nich, `minecraft:marker`. Jajo ma wtedy ID typu w `custom_data` pod kluczem `"calcite:entity"`. Ten klucz należy do serwera, więc nie ustawiaj go.
+- **Bez twojej wtyczki** spawner zachowuje typ i czeka, a jajo traci go i odtąd jest zwykłym jajem.
 
 ### Gdy wtyczka nie jest wczytana {#while-the-plugin-isnt-loaded}
 

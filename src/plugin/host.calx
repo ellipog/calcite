@@ -30,7 +30,7 @@ import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_W
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ENTITY_SPAWN, EVENT_ITEM_DROP, EVENT_PLAYER_KICK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_ADVANCEMENT_AWARDED, EVENT_PLAYER_USE_ITEM, EVENT_PROJECTILE_LAUNCH, event_field}
 import world.effects.{effect_id as gear_effect_id}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
-import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
+import plugin.abi_v1.{CAP_CONSOLE, CAP_WORLD_WRITE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_LIVE, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode, WorldInfo}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_INVOCATION_INPUT, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_LIVE, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
@@ -59,7 +59,7 @@ import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFAC
 import plugin.abi_v1.{FEATURE_LIVE, FEATURE_PLUGIN_EVENTS, FN_LIVE_EVENT, FN_HAS_FEATURE, PLUGIN_EVENT_BASE}
 
 import plugin.abi_v1.{DATA_OWNER_ENTITY, DATA_OWNER_PLAYER, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_PLAYER, TASK_OWNER_ENTITY, TASK_OWNER_PLAYER}
-import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
+import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
 import plugin.abi_v1.{EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_PLAYER_EXPERIENCE_GAIN, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.net_hooks.{CraftingTransfer, Declarations, FRAME_DIRECTION_CLOSED, FrameOp, MAX_CONN_STATE, MAX_FRAME_BODY, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable, valid_folder}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
@@ -89,8 +89,10 @@ import plugin.abi_v1.{FEATURE_FEATURE_TYPES, PROVIDER_FEATURE}
 import worldgen.custom_features.{Site, site_at}
 import worldgen.features.{is_feature_type}
 import plugin.worldgen_selection.{Claim, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_SHUTDOWN, WORLDGEN_STAGE_OPS, WORLDGEN_TARGETS, valid_target}
-import registry.components.{CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs}
+import registry.components.{CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH}
 import registry.item_views.{CUSTOM_DATA, has_marker}
+import registry.pending_enchantments.{INACTIVE}
+import plugin.legacy_items.{keep_in_field, keep_levels, older_event, older_stack}
 import registry.registries.{Registries, builtin_registries}
 import registry.streams.{Streams}
 import protocol.play.{Abilities as PlayerAbilities}
@@ -888,6 +890,8 @@ pub struct EventEntity {
 }
 
 pub struct EventCall {
+    // The full frame when this handler got a view without inactive levels.
+    pub full_input: Shared<List<u8>>? = none
     pub cancelled: bool
     pub writable: bool
     // The event's ID, for its fields, and whether the handler can change them: all but `observe`.
@@ -910,6 +914,10 @@ pub struct EventCall {
 
 // The top bit of an inventory handle's payload is reserved for event snapshots.
 pub const INVENTORY_SERIAL_MASK: u64 = 0x7fffffffffffff
+
+/// The first SDK whose ItemEdit reads inactive levels. Plugins through
+/// 1.55 can still register an empty definition and expect the original stack.
+pub const ENCHANTMENT_STACKS_MINOR: u32 = 56
 
 pub enum PlayerChange {
     Create(String)
@@ -962,6 +970,7 @@ pub enum PlayerChange {
     Fx(u64?, u64, Vec3, PacketFx)
     // New offers for the villager whose trading menu the player has open.
     MerchantReset(u64)
+    MerchantPreview(u64, u64, String)
 }
 
 /// What a paid teleport takes: whole levels, whatever they're worth, or points.
@@ -1060,7 +1069,7 @@ fn inventory_grant(player: u64, sequence: i64, payload: List<u8>, selected: u32,
             if n <= 0 { fail STATUS_BAD_ARGUMENT }
         }
         for (key, _) in fields {
-            if key != "id" and key != "count" and key != "components" { fail STATUS_BAD_ARGUMENT }
+            if key != "id" and key != "count" and key != "components" and key != INACTIVE { fail STATUS_BAD_ARGUMENT }
         }
         if let patch = fields.find("components") {
             let Tag.Compound(parts) = patch else fail STATUS_BAD_ARGUMENT
@@ -1172,31 +1181,39 @@ fn virtual_title(title: List<u8>, codecs: Shared<ItemCodecs>?) -> (Component, us
 // The stack `item` holds, as a plugin passes one: none for no bytes, else a compound in network
 // form that reads as an item stack, with the codecs where the host has them.
 fn read_stack(item: List<u8>, codecs: Shared<ItemCodecs>?) -> (i32, Tag?) {
-    if item.is_empty() { return (STATUS_OK, none) }
+    let (status, stack, _) = read_from_slot(item, codecs, none)
+    return (status, stack)
+}
+
+fn read_from_slot(item: List<u8>, codecs: Shared<ItemCodecs>?, previous: Tag?) -> (i32, Tag?, usize) {
+    if item.is_empty() { return (STATUS_OK, none, 0) }
     var at: usize = 0
     var accounter = Accounter.new(2097152, MAX_DEPTH)
     let tag = match read_any(item, mut at, mut accounter) {
         ok(t) => t,
-        err(_) => return (STATUS_BAD_LAYOUT, none),
+        err(_) => return (STATUS_BAD_LAYOUT, none, 0),
     }
-    if at != item.len() { return (STATUS_BAD_LAYOUT, none) }
-    let Tag.Compound(m) = tag else return (STATUS_BAD_ARGUMENT, none)
-    let stack = if let c = codecs {
-        let normalized = c.value.stack(tag, false) else return (STATUS_BAD_ARGUMENT, none)
+    if at != item.len() { return (STATUS_BAD_LAYOUT, none, 0) }
+    let Tag.Compound(m) = tag else return (STATUS_BAD_ARGUMENT, none, 0)
+    var stack = if let c = codecs {
+        let normalized = c.value.copied_stack(tag) else return (STATUS_BAD_ARGUMENT, none, 0)
         normalized
     } else {
-        if not m.contains("id") { return (STATUS_BAD_ARGUMENT, none) }
-        let Tag.Str(_) = m["id"] else return (STATUS_BAD_ARGUMENT, none)
+        if not m.contains("id") { return (STATUS_BAD_ARGUMENT, none, 0) }
+        let Tag.Str(_) = m["id"] else return (STATUS_BAD_ARGUMENT, none, 0)
         tag.copy()
     }
+    if let old = previous { keep_levels(old, mut stack) }
     // Normalization can expand SNBT. The save adds the player compound and either
     // the Inventory list or the equipment compound around this stack.
     var saved = List<u8>()
-    if let err(_) = stack.write_any(mut saved) { return (STATUS_BAD_ARGUMENT, none) }
+    if let err(_) = stack.write_any(mut saved) { return (STATUS_BAD_ARGUMENT, none, 0) }
     var limit = Accounter.new(9223372036854775807, MAX_DEPTH - 2)
     at = 0
-    if let err(_) = read_any(saved, mut at, mut limit) { return (STATUS_BAD_ARGUMENT, none) }
-    return (STATUS_OK, some(stack))
+    if let err(_) = read_any(saved, mut at, mut limit) { return (STATUS_BAD_ARGUMENT, none, 0) }
+    // A legacy edit can carry considerably more than its visible bytes.
+    let cost = if previous != none { item.len().max(saved.len()) } else { item.len() }
+    return (STATUS_OK, some(stack), cost)
 }
 
 /// What a region or global call sent a connection, by its `connection` handle, which the network
@@ -1618,7 +1635,7 @@ fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
     var drops = List<Tag>()
     for item in items {
         let Tag.Compound(_) = item else fail STATUS_BAD_ARGUMENT
-        let stack = codecs.value.stack(item, false) else fail STATUS_BAD_ARGUMENT
+        let stack = codecs.value.copied_stack(item) else fail STATUS_BAD_ARGUMENT
         if event == EVENT_BLOCK_BREAK and broken(stack, codecs.value) { fail STATUS_BAD_ARGUMENT }
         // A saved item has one more enclosing compound than the event list.
         if not stack.fits_depth(MAX_DEPTH - ENTITY_ITEM_DEPTH) { fail STATUS_BAD_ARGUMENT }
@@ -1631,6 +1648,26 @@ fn checked_result(tag: Tag, bindings: Bindings, depth: i32) -> Tag ! i32 {
     let codecs = bindings.items.copy() ?? bindings.text_codecs.copy() else fail STATUS_WRONG_PHASE
     let stack = try checked_stack(tag, codecs.value)
     if not stack.fits_depth(MAX_DEPTH - depth) or not codecs.value.fits_in_save(stack, depth) { fail STATUS_BAD_ARGUMENT }
+    return stack
+}
+
+// An empty compound spends the last item. Anything left must keep the same
+// kind of item and cooldown in that hand.
+fn use_result(before: Tag, proposed: Tag, bindings: Bindings) -> Tag ! i32 {
+    let Tag.Compound(a) = before else fail STATUS_BAD_LAYOUT
+    if let Tag.Compound(edit) = proposed {
+        if edit.is_empty() { return proposed.copy() }
+    }
+    let stack = try checked_result(proposed, bindings, PLAYER_STACK_DEPTH)
+    if let Tag.Compound(b) = stack {
+        if not a.contains("id") or not b.contains("id") or a["id"] != b["id"] { fail STATUS_BAD_ARGUMENT }
+    } else { fail STATUS_BAD_ARGUMENT }
+    if count_of(some(stack.copy())) > count_of(some(before.copy())) { fail STATUS_BAD_ARGUMENT }
+    let items = bindings.items.copy() ?? bindings.text_codecs.copy() else fail STATUS_WRONG_PHASE
+    let key = String("minecraft:use_cooldown")
+    if items.value.component(before.copy(), key.copy()) != items.value.component(stack.copy(), key) {
+        fail STATUS_BAD_ARGUMENT
+    }
     return stack
 }
 
@@ -1647,7 +1684,9 @@ fn checked_brew(before: Tag, tag: Tag, bindings: Bindings) -> Tag ! i32 {
             results.insert(slot.copy(), previous.copy())
             continue
         }
-        let stack = try checked_result(proposed, bindings, CONTAINER_STACK_DEPTH)
+        var next = proposed.copy()
+        if bindings.legacy_enchantments { keep_levels(previous, mut next) }
+        let stack = try checked_result(next, bindings, CONTAINER_STACK_DEPTH)
         if count_of(some(stack.copy())) != 1 { fail STATUS_BAD_ARGUMENT }
         results.insert(slot.copy(), stack)
     }
@@ -1655,6 +1694,13 @@ fn checked_brew(before: Tag, tag: Tag, bindings: Bindings) -> Tag ! i32 {
 }
 
 fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>, bindings: Bindings) -> (List<u8>, Shared<Tag>?) ! i32 {
+    if let original = call.full_input {
+        return try changed_frame(call, name, value, original.value, bindings)
+    }
+    return try changed_frame(call, name, value, input, bindings)
+}
+
+fn changed_frame(call: EventCall, name: String, value: List<u8>, input: List<u8>, bindings: Bindings) -> (List<u8>, Shared<Tag>?) ! i32 {
     if call.event >= PLUGIN_EVENT_BASE { return (try changed_plugin_event(call, name, value, input), none) }
     let info = event_field(call.event, name) else fail STATUS_NOT_FOUND
     if not info.mutable or not call.mutable or call.fixed.contains(name) { fail STATUS_DENIED }
@@ -1664,7 +1710,9 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
         // A spill repeats stack data for every split. Don't decode that server
         // snapshot with the guest quota, or copy a list we're about to replace.
         let Tag.Compound(m) = original.value else fail STATUS_BAD_LAYOUT
-        let ok(tag) = component_tag(value) else fail STATUS_BAD_LAYOUT
+        let ok(parsed) = component_tag(value) else fail STATUS_BAD_LAYOUT
+        var tag = parsed
+        if call.full_input != none and name == "drops" and m.contains(name) { keep_in_field(m[name], mut tag) }
         if name == "xp" {
             // The only other mutable field is a fixed-width Int. Replacing it
             // cannot grow the frame or its depth. Charge the whole result below.
@@ -1695,7 +1743,11 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
     if value.is_empty() {
         _ = fields.remove(name)
     } else {
-        let ok(tag) = component_tag(value) else fail STATUS_BAD_LAYOUT
+        let ok(parsed) = component_tag(value) else fail STATUS_BAD_LAYOUT
+        var tag = parsed
+        if call.full_input != none and fields.contains(name) and (info.ty == "item" or info.ty == "list:item") {
+            keep_in_field(fields[name], mut tag)
+        }
         if info.ty == "text" {
             fields.insert(name.copy(), try checked_message(tag, bindings.text_codecs))
         } else if (call.event == EVENT_ITEM_DROP and name == "item") or (call.event == EVENT_CRAFT_ITEM and name == "result") {
@@ -1704,6 +1756,9 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
             if fields.contains(name) and tag.java_equals(fields[name]) { return (input.copy(), none) }
             let stack = try checked_result(tag, bindings, ENTITY_ITEM_DEPTH)
             fields.insert(name.copy(), stack)
+        } else if call.event == EVENT_PLAYER_USE_ITEM and name == "after_use" {
+            let result = if let before = fields.find("item") { try use_result(before, tag, bindings) } else { fail STATUS_BAD_LAYOUT }
+            fields.insert(name.copy(), result)
         } else if call.event == EVENT_BREW and name == "results" {
             let results = {
                 let before = fields.find(name) else fail STATUS_BAD_LAYOUT
@@ -2037,6 +2092,8 @@ fn after_orders(orders: List<EntityOrder>, raw: u64, view: own EventEntity?, spa
 }
 
 pub struct Bindings {
+    /// The original SDK rejects an unknown root key on an item stack.
+    pub legacy_enchantments: bool = false
     pub visibility_settings: Shared<List<u8>>? = none
     pub visibility_stats: Shared<List<u8>>? = none
     pub menu_owner: (u32, u64)? = none
@@ -2532,6 +2589,16 @@ impl Bindings {
         self.block_book = some(BlockBook.new())
     }
 
+    pub fn registration(self) -> Registration {
+        var reg = Registration { custom: self.custom.value.copy(), hooks: self.hooks.value.copy(), next_subscription: self.next_subscription, goals: self.goal_edits.value.copy(), brains: self.brain_edits.value.copy(), paths: self.path_edits.value.copy() }
+        if self.check_reload {
+            reg.custom.check_reload(append: self.append_reload)
+            if self.append_reload { reg.custom.crafting.replace(self.plugin) }
+            reg.hooks.check_reload()
+        }
+        return reg
+    }
+
     pub fn commit(mut self, registration: own Registration, keeping_contract: bool = false) {
         if not keeping_contract {
             self.custom = Shared(registration.custom)
@@ -2620,6 +2687,8 @@ pub struct CoreState {
     // serials (which start at one in every host). Only current grants resolve.
     next_inventory: u64 = 0
     inventory_grants: List<(AbiHandle, u64)> = []
+    // Only slots whose inactive levels this invocation actually read.
+    older_reads: List<(u64, u32)> = []
     scratch: Map<u64, List<u8>> = Map<u64, List<u8>>()
     scratch_left: usize = 0
     input: List<u8> = List<u8>()
@@ -2761,6 +2830,7 @@ impl CoreState {
         let token = CtxToken.make(scope, load, self.serial, 0)
         self.live = token.raw
         if not self.inventory_grants.is_empty() { self.inventory_grants.clear() }
+        if not self.older_reads.is_empty() { self.older_reads.clear() }
         // What a live call writes adds up over the whole of it, and a load registers a mod's content.
         self.scratch_left = if wide { LIVE_EFFECT_BYTES } else { EFFECT_BYTES }
         self.effect_most = if wide { LIVE_EFFECT_BYTES } else if load { LOAD_EFFECT_BYTES } else { EFFECT_BYTES }
@@ -2800,6 +2870,7 @@ impl CoreState {
         if self.stage_random != none { self.stage_random = none }
         self.live = 0
         if not self.inventory_grants.is_empty() { self.inventory_grants.clear() }
+        if not self.older_reads.is_empty() { self.older_reads.clear() }
         if not self.scratch.is_empty() { self.scratch.clear() }
         if self.kept_set {
             self.kept.clear()
@@ -2881,12 +2952,7 @@ impl CoreState {
         var e = self.changes()
         if e.value.load == none {
             let b = self.bindings else panic("registration outside plugin dispatch")
-            var reg = Registration { custom: b.custom.value.copy(), hooks: b.hooks.value.copy(), next_subscription: b.next_subscription, goals: b.goal_edits.value.copy(), brains: b.brain_edits.value.copy(), paths: b.path_edits.value.copy() }
-            if b.check_reload {
-                reg.custom.check_reload(append: b.append_reload)
-                reg.hooks.check_reload()
-            }
-            e.value.load = some(reg)
+            e.value.load = some(b.registration())
         }
         return e
     }
@@ -4154,6 +4220,48 @@ impl CoreHost {
         let player = owner else fail STATUS_STALE_HANDLE
         _ = try self.local_player(AbiHandle { raw: player }, to_change)
         return player
+    }
+
+    fn slot_value(self, inventory: AbiHandle, slot: u32) -> Tag? ! i32 {
+        let stack = if let slots = self.inventory_snapshot(inventory) {
+            if usize(slot) >= slots.value.len() { fail STATUS_BAD_ARGUMENT }
+            var item = slots.value[usize(slot)].copy()
+            var s = unsafe { state_at(self.state) }
+            if s.value.effects != 0 {
+                let e = s.value.changes()
+                for (at, value) in e.value.container_slots {
+                    if at == usize(slot) { item = value.copy() }
+                }
+                unsafe { _ = e.into_ptr() }
+            }
+            unsafe { _ = s.into_ptr() }
+            item
+        } else if let (_, size, item) = self.virtual_inventory(inventory, some(slot)) {
+            if usize(slot) >= size { fail STATUS_BAD_ARGUMENT }
+            item
+        } else {
+            let player = try self.inventory_player(inventory)
+            var s = unsafe { state_at(self.state) }
+            let (status, item) = s.value.stack_in(player, slot)
+            unsafe { _ = s.into_ptr() }
+            if status != STATUS_OK { fail status }
+            item
+        }
+        return stack
+    }
+
+    // Match only a slot the guest saw, never another copy with the same ID.
+    // Read its current value so replacing or clearing the slot loses the match.
+    fn copied_slot(self, inventory: AbiHandle, slot: u32, bytes: List<u8>, codecs: Shared<ItemCodecs>?) -> (i32, Tag?, usize) {
+        let s = unsafe { state_at(self.state) }
+        let seen = not s.value.older_reads.is_empty() and s.value.older_reads.contains((inventory.raw, slot))
+        unsafe { _ = s.into_ptr() }
+        if seen and not bytes.is_empty() {
+            if let ok(previous) = self.slot_value(inventory, slot) {
+                return read_from_slot(bytes, codecs, previous)
+            }
+        }
+        return read_from_slot(bytes, codecs, none)
     }
 
     fn inventory_snapshot(self, inventory: AbiHandle) -> Shared<List<Tag?>>? {
@@ -5508,7 +5616,7 @@ fn state_of(codec: StateCodec, text: String) -> u32? {
 // A restore plan's stack as `ItemStack.CODEC` writes it back, none where it doesn't read whole or
 // wouldn't fit in a dropped item (CAL-2537).
 fn plan_stack(codecs: ItemCodecs, stack: Tag) -> Tag? {
-    let normal = codecs.stack(stack, false) else return none
+    let normal = codecs.copied_stack(stack) else return none
     if not normal.fits_depth(MAX_DEPTH - ENTITY_ITEM_DEPTH) { return none }
     return some(normal)
 }
@@ -6097,6 +6205,23 @@ impl HostV1 for CoreHost {
         return self.queue_player(PlayerChange.MerchantReset(p.info.player), 0, some(player))
     }
 
+    fn player_merchant_preview(mut self, ctx: CtxToken, player: AbiHandle, channel: String) -> i32 {
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        let merchant = p.merchant else return STATUS_NOT_FOUND
+        if merchant.flags & 1 == 0 { return STATUS_BAD_ARGUMENT }
+        let s = unsafe { state_at(self.state) }
+        let status = if let b = s.value.bindings {
+            if let registered = b.hooks.value.channel(channel) {
+                if registered.plugin != b.plugin or registered.states & (1u32 << PROTOCOL_STATE_PLAY) == 0 {
+                    STATUS_DENIED
+                } else { STATUS_OK }
+            } else { STATUS_NOT_FOUND }
+        } else { STATUS_WRONG_PHASE }
+        unsafe { _ = s.into_ptr() }
+        if status != STATUS_OK { return status }
+        return self.queue_player(PlayerChange.MerchantPreview(p.info.player, merchant.entity, channel.copy()), channel.len(), some(player))
+    }
+
     fn server_players(mut self, ctx: CtxToken, out: mut List<PlayerInfo>) -> i32 {
         let online = self.directory() else return STATUS_WRONG_PHASE
         for p in online.value { out.push(p.record()) }
@@ -6209,29 +6334,17 @@ impl HostV1 for CoreHost {
     }
 
     fn inventory_get(mut self, ctx: CtxToken, inventory: AbiHandle, slot: u32, out: mut List<u8>) -> i32 {
-        let stack = if let slots = self.inventory_snapshot(inventory) {
-            if usize(slot) >= slots.value.len() { return STATUS_BAD_ARGUMENT }
-            var item = slots.value[usize(slot)].copy()
+        var stack = match self.slot_value(inventory, slot) {
+            ok(v) => v,
+            err(e) => return e,
+        }
+        if let item = mut stack {
             var s = unsafe { state_at(self.state) }
-            if s.value.effects != 0 {
-                let e = s.value.changes()
-                for (at, value) in e.value.container_slots {
-                    if at == usize(slot) { item = value.copy() }
-                }
-                unsafe { _ = e.into_ptr() }
+            let older = if let b = s.value.bindings { b.legacy_enchantments } else { false }
+            if older and older_stack(mut item) and not s.value.older_reads.contains((inventory.raw, slot)) {
+                s.value.older_reads.push((inventory.raw, slot))
             }
             unsafe { _ = s.into_ptr() }
-            item
-        } else if let (_, size, item) = self.virtual_inventory(inventory, some(slot)) {
-            if usize(slot) >= size { return STATUS_BAD_ARGUMENT }
-            item
-        } else {
-            let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
-            var s = unsafe { state_at(self.state) }
-            let (status, item) = s.value.stack_in(player, slot)
-            unsafe { _ = s.into_ptr() }
-            if status != STATUS_OK { return status }
-            item
         }
         out.clear()
         if let t = stack {
@@ -6252,25 +6365,25 @@ impl HostV1 for CoreHost {
             unsafe { _ = state.into_ptr() }
             if not writable { return STATUS_DENIED }
             if usize(slot) >= slots.value.len() { return STATUS_BAD_ARGUMENT }
-            let (read, stack) = read_stack(item, self.item_codecs())
+            let (read, stack, cost) = self.copied_slot(inventory, slot, item, self.item_codecs())
             if read != STATUS_OK { return read }
             var s = unsafe { state_at(self.state) }
-            if not s.value.reserve(item.len() + 8) { return exhausted(s) }
+            if not s.value.reserve(cost + 8) { return exhausted(s) }
             var e = s.value.changes()
             e.value.container_slots.push((usize(slot), stack))
             return leave(s, e, STATUS_OK)
         }
         if let (index, size, _) = self.virtual_inventory(inventory) {
-            let decoded: (i32, Tag?) = if usize(slot) >= size {
-                (STATUS_BAD_ARGUMENT, none)
+            let decoded: (i32, Tag?, usize) = if usize(slot) >= size {
+                (STATUS_BAD_ARGUMENT, none, 0)
             } else {
-                read_stack(item, self.item_codecs())
+                self.copied_slot(inventory, slot, item, self.item_codecs())
             }
-            let (read, stack) = decoded
+            let (read, stack, cost) = decoded
             var s = unsafe { state_at(self.state) }
             var e = s.value.changes()
             var status = read
-            if status == STATUS_OK and not s.value.reserve(item.len()) { status = STATUS_BUDGET_EXCEEDED }
+            if status == STATUS_OK and not s.value.reserve(cost) { status = STATUS_BUDGET_EXCEEDED }
             if status == STATUS_OK {
                 e.value.virtual_inventories[index].slots[usize(slot)] = stack
             } else {
@@ -6282,13 +6395,9 @@ impl HostV1 for CoreHost {
         }
         let player = match self.inventory_player(inventory, true) { ok(p) => p, err(e) => return e }
         if slot >= PLAYER_SLOTS { return STATUS_BAD_ARGUMENT }
+        let (read, stack, cost) = self.copied_slot(inventory, slot, item, self.item_codecs())
+        if read != STATUS_OK { return read }
         var s = unsafe { state_at(self.state) }
-        let codecs = if let b = s.value.bindings { b.items.copy() } else { none }
-        let (read, stack) = read_stack(item, codecs)
-        if read != STATUS_OK {
-            unsafe { _ = s.into_ptr() }
-            return read
-        }
         var e = s.value.changes()
         // Deferred slot writes could otherwise restore the spent projectile or
         // overwrite loot granted just after an advancement completes.
@@ -6299,7 +6408,7 @@ impl HostV1 for CoreHost {
         } else { false }
         let conflict = if let pending = e.value.grant { pending.player == player } else { false }
         if reserved or conflict { return leave(s, e, STATUS_CONFLICT) }
-        if not s.value.reserve(item.len()) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        if not s.value.reserve(cost) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         e.value.inventory.push(InventoryChange { player: player, slot: slot, stack: stack })
         return leave(s, e, STATUS_OK)
     }
@@ -9037,7 +9146,16 @@ impl HostV1 for CoreHost {
         var e = s.value.registration()
         let plugin = s.value.bindings!.plugin
         let vanilla = s.value.bindings!.vanilla.copy()
-        let (status, h) = if let reg = mut e.value.load { reg.custom.register_budgeted(plugin, s.value.id, registry, name, definition, mut s.value.effect_left, vanilla, ((self.granted >> u64(CAP_MODDED_CLIENTS)) & 1) != 0) } else { panic("no load") }
+        let legacy = s.value.bindings!.legacy_enchantments
+        let (status, h) = if let reg = mut e.value.load {
+            reg.custom.last_error.clear()
+            let made = reg.custom.register_budgeted(plugin, s.value.id, registry, name, definition, mut s.value.effect_left, vanilla, ((self.granted >> u64(CAP_MODDED_CLIENTS)) & 1) != 0, legacy)
+            if registry == REGISTRY_ENCHANTMENT and made.0 < 0 and not reg.custom.last_error.is_empty() {
+                s.value.error = "registry_register: {status_name(made.0)}: {reg.custom.last_error}".to_bytes()
+                s.value.said = true
+            }
+            made
+        } else { panic("no load") }
         if status == STATUS_OK {
             out = s.value.bindings!.handle(registry, h.index())
         }
@@ -9178,6 +9296,10 @@ impl HostV1 for CoreHost {
             unsafe { _ = s.into_ptr() }
             return STATUS_WRONG_PHASE
         }
+        if call.event == EVENT_PLAYER_USE_ITEM and field == "after_use" and (self.granted & (1u64 << u64(CAP_WORLD_WRITE))) == 0 {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_MISSING_CAPABILITY
+        }
         if field == "command" and self.console_only(call) {
             unsafe { _ = s.into_ptr() }
             return STATUS_MISSING_CAPABILITY
@@ -9190,10 +9312,14 @@ impl HostV1 for CoreHost {
             },
         }
         if not s.value.reserve(field.len() + value.len().max(framed.len())) { return exhausted(s) }
-        s.value.input = framed.copy()
+        let older = if call.full_input != none { older_event(call.event, framed, frame) } else { none }
         if let b = mut s.value.bindings {
-            if let event = mut b.event { event.break_frame = frame.copy() }
+            if let event = mut b.event {
+                event.break_frame = frame.copy()
+                event.full_input = if older != none { some(Shared(framed.copy())) } else { none }
+            }
         }
+        s.value.input = older ?? framed.copy()
         var e = s.value.changes()
         e.value.event_input = framed
         e.value.break_frame = frame
@@ -11205,8 +11331,9 @@ impl HostBox {
         return none
     }
 
-    pub fn attach(mut self, bindings: Bindings, epoch: u64 = 0) -> u64 {
+    pub fn attach(mut self, bindings: Bindings, epoch: u64 = 0, legacy_enchantments: bool = false) -> u64 {
         self.state.value.bindings = some(bindings.copy())
+        if let b = mut self.state.value.bindings { b.legacy_enchantments = legacy_enchantments }
         self.state.value.reload_epoch = epoch
         return self.ctx.value.state
     }

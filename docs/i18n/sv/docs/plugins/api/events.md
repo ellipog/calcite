@@ -1035,8 +1035,9 @@ Innan en spelare använder en hållen stack utan en riktad block- eller entitets
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som användes. |
 | `item` | `item` | nej | Den hållna stacken. |
 | `sneaking` | `bool` | nej | Om servern ser spelaren som smygande. |
-| `handled` | `bool` | ja | Sätt true för att ersätta normal användning. Servern behåller föremålet och tillämpar bara den begärda nedkylningen. |
+| `handled` | `bool` | ja | Sätt true för att ersätta normal användning. En begärd nedkylning gäller det ursprungliga föremålet. Utan `after_use` blir föremålet kvar i handen. |
 | `cooldown_ticks` | `i32` | ja | 1 till 72000 startar en nedkylning på så många tickar för stackens vanliga grupp, oavsett om användningen ersätts. Den startar när användningen startar och ersätter föremålets egen nedkylning. 0 startar ingen, och en normal användning behåller föremålets egen. |
+| `after_use` | `item` | ja | Föreslagen stapel. Kräver `world_write`. En tom sammansatt NBT-tagg tömmer handen. En tom byteföljd drar tillbaka förslaget. Ogiltiga staplar, staplar som inte kan sparas, ökat antal och ändringar av föremålets ID eller gällande `use_cooldown` ger `bad_argument`. Förslaget slopas om `handled` är false när hanteraren återvänder. `Observe` ser förslaget innan det tillämpas. Om användningen avbryts eller innehållet i handen ändras slopas både ändringen och nedkylningen. Valfritt. |
 
 ## player_crafted
 

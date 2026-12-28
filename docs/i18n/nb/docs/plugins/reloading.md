@@ -75,9 +75,11 @@ I følgende tilfeller avviser serveren byttet og lar den gamle versjonen fortset
 
 Hvis en omstart er nødvendig, ber feilmeldingen deg bruke `/restart`. Hvis `--cascade` ville gjort byttet mulig, står det i meldingen.
 
+Med `reconfigure` kan en plugin legge til, endre eller fjerne egne [oppskrifter](registries.md#recipes) ved `/plugin reload`. Hvis bare oppskriftene endres, kan spillerne fortsette uten at klienten konfigureres på nytt.
+
 Den gamle versjonen kjører `on_unload` før den nye kjører `on_load`. Hvis registreringene eller tjenestene som den nye versjonen eksporterer, er inkompatible, eller arbeidstrådene ikke kan bytte til de nye registrene, fortsetter den gamle versjonen med sine egne registreringer og tjenester.
 
-Med standardinnstillingen `plugin-reload-registry-policy=refuse` krever endringer i synkroniserte registre `/restart`. Velg `reconfigure` for å tillate nye oppføringer og [kompatible endringer i items](registries.md#items-on-vanilla-clients) uten å koble fra spillere. Eksisterende ID-er, intervaller for blokktilstander og håndtak forblir uendret. Fjerning av oppføringer, inkompatible endringer og endringer av nettverkskroker krever fortsatt `/restart`. Serveren avviser bytter under opptak og avspilling.
+Med standardinnstillingen `plugin-reload-registry-policy=refuse` krever endringer i synkroniserte registre `/restart`. Velg `reconfigure` for å tillate nye oppføringer og [kompatible endringer i items](registries.md#items-on-vanilla-clients) uten å koble fra spillere. Eksisterende ID-er, intervaller for blokktilstander og håndtak forblir uendret. Fjerning eller erstatning av andre oppføringer enn pluginens egne oppskrifter, inkompatible endringer og endringer av nettverkskroker krever fortsatt `/restart`. Serveren avviser bytter under opptak og avspilling.
 
 ## Native biblioteker {#native-libraries}
 
