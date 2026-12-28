@@ -22,7 +22,7 @@ export const SERVER_DE: ServerDict = {
 	pages: {
 		benchmarks: {
 			title: 'Benchmarks',
-			description: 'Weltgenerierung im Vergleich zu Pumpkin, Vanilla, Paper und C2ME, Beleuchtung im Vergleich zu Vanilla und ein echter Client beim Beitreten und Fliegen.',
+			description: 'Weltgenerierung in Calcite, SteelMC, Pumpkin, Vanilla, Paper und C2ME im Vergleich. Dazu Beleuchtung, Beitrittszeiten und Flugtests.',
 		},
 		plugins: {
 			title: 'Plugins',
@@ -177,10 +177,21 @@ export const SERVER_DE: ServerDict = {
 	},
 	benchmarks: {
 		title: 'Benchmarks',
-		lead: 'Alle Durchläufe verwendeten Release-Builds auf demselben Rechner mit {os}, {cpu}, {cores} Kernen, {threads} Threads und {memory} GiB RAM.',
+		lead: 'Bis auf den gesonderten Test mit SteelMC liefen alle Release-Builds auf demselben Rechner mit {os}, {cpu}, {cores} Kernen, {threads} Threads und {memory} GiB RAM.',
 		onThisPage: 'Auf dieser Seite',
 		recordedIn: 'Aufgezeichnet in ',
 		atCommit: ' bei Commit {commit}.',
+		steel: {
+			title: 'Calcite und SteelMC',
+			lead: 'Beide Server haben in neuen Welten mit demselben Seed dieselben {chunks} Chunks um den Ursprung angefordert. Auf dem Rechner mit {os} und {cpu} wechselte die Reihenfolge der Server. Die Zeiten sind Mediane aus {passes} Läufen je Einstellung, nur mit der CPU.',
+			server: 'Server',
+			workers: 'Worker',
+			task: 'Generierung',
+			total: 'Start bis Ende',
+			note: 'Die Balken zeigen die Chunks pro Sekunde während der Generierung. Die letzte Spalte enthält auch Start, Speichern und Herunterfahren. Im ersten Test läuft SteelMC 0.17.4 für Minecraft 26.3. Es waren keine Spieler online. SteelMC übersprang einige Kreaturen in Bauwerken.',
+			method: 'Test wiederholen',
+			port: 'Gleiche Minecraft-Version · Entwicklungsversion von SteelMC',
+		},
 		contents: {
 			client: 'Beitreten und Fliegen',
 			worldgen: 'Weltgenerierung',

@@ -22,7 +22,7 @@ export const SERVER_PT: ServerDict = {
 	pages: {
 		benchmarks: {
 			title: 'Benchmarks',
-			description: 'Geração de mundo ao lado de Pumpkin, vanilla, Paper e C2ME, luz ao lado do vanilla, e um cliente real entrando e voando.',
+			description: 'Compare a geração de mundos no Calcite, SteelMC, Pumpkin, vanilla, Paper e C2ME. Veja os testes de iluminação, entrada e voo.',
 		},
 		plugins: {
 			title: 'Plugins',
@@ -156,10 +156,21 @@ export const SERVER_PT: ServerDict = {
 	},
 	benchmarks: {
 		title: 'Benchmarks',
-		lead: 'Todos os testes usaram builds de produção na mesma máquina com {os}: {cpu}, {cores} núcleos, {threads} threads e {memory} GiB de RAM.',
+		lead: 'Com exceção do teste com o SteelMC, todas as medições usaram versões de produção na mesma máquina com {os}, {cpu}, {cores} núcleos, {threads} threads e {memory} GiB de RAM.',
 		onThisPage: 'Nesta página',
 		recordedIn: 'Gravado em ',
 		atCommit: ' no commit {commit}.',
+		steel: {
+			title: 'Calcite e SteelMC',
+			lead: 'Os dois servidores solicitaram os mesmos {chunks} chunks ao redor da origem em mundos novos com a mesma semente. Alternamos a ordem em uma máquina com {os} e {cpu}, usando apenas a CPU. Os tempos são as medianas de {passes} medições por configuração.',
+			server: 'Servidor',
+			workers: 'Threads de trabalho',
+			task: 'Geração',
+			total: 'Tempo total',
+			note: 'As barras mostram os chunks por segundo durante a tarefa. A última coluna inclui a inicialização, o salvamento e o encerramento. O primeiro teste usa o SteelMC 0.17.4 para o Minecraft 26.3. Não havia jogadores conectados. O SteelMC ignorou algumas entidades das estruturas.',
+			method: 'Como repetir o teste',
+			port: 'Mesma versão do Minecraft · versão de desenvolvimento do SteelMC',
+		},
 		contents: {
 			client: 'Entrada e voo',
 			worldgen: 'Geração de mundo',

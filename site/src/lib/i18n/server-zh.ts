@@ -22,7 +22,7 @@ export const SERVER_ZH: ServerDict = {
 	pages: {
 		benchmarks: {
 			title: '基准测试',
-			description: '与 Pumpkin、原版、Paper 和 C2ME 对比世界生成，与原版对比光照，以及真实客户端的进服与飞行。',
+			description: '比较 Calcite、SteelMC、Pumpkin、原版、Paper 和 C2ME 的世界生成速度，查看光照、进服耗时和飞行测试结果。',
 		},
 		plugins: {
 			title: '插件',
@@ -156,10 +156,21 @@ export const SERVER_ZH: ServerDict = {
 	},
 	benchmarks: {
 		title: '基准测试',
-		lead: '所有测试均使用发布版构建，在同一台 {os} 机器上运行：{cpu}，{cores} 核 {threads} 线程，{memory} GiB 内存。',
+		lead: '除了单独进行的 SteelMC 测试，其余测试都用发布版在同一台 {os} 电脑上运行，配备 {cpu}、{cores} 核 {threads} 线程和 {memory} GiB 内存。',
 		onThisPage: '本页目录',
 		recordedIn: '记录于 ',
 		atCommit: '（提交 {commit}）。',
+		steel: {
+			title: 'Calcite 与 SteelMC',
+			lead: '两个服务端使用相同的种子新建世界，请求生成原点周围相同的 {chunks} 个区块。测试在配备 {cpu} 的 {os} 电脑上交替进行，仅使用 CPU。每种设置测试 {passes} 次，耗时取中位数。',
+			server: '服务端',
+			workers: '工作线程',
+			task: '生成耗时',
+			total: '从启动到退出',
+			note: '条形图显示任务期间每秒生成的区块数。最后一列还包括启动、保存和关服的时间。第一组测试使用适用于 Minecraft 26.3 的 SteelMC 0.17.4。测试期间没有玩家在线。SteelMC 跳过了部分结构中的实体。',
+			method: '复现方法',
+			port: '相同的 Minecraft 版本 · SteelMC 开发版',
+		},
 		contents: {
 			client: '进服与飞行',
 			worldgen: '世界生成',

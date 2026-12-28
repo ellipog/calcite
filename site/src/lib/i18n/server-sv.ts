@@ -22,7 +22,7 @@ export const SERVER_SV: ServerDict = {
 	pages: {
 		benchmarks: {
 			title: 'Benchmarks',
-			description: 'Världsgenerering sida vid sida med Pumpkin, vanilla, Paper och C2ME, ljus sida vid sida med vanilla, och en riktig klient som loggar in och flyger.',
+			description: 'Jämför världsgenerering i Calcite, SteelMC, Pumpkin, vanilla, Paper och C2ME. Se tester av ljus, inloggning och flygning.',
 		},
 		plugins: {
 			title: 'Pluginer',
@@ -156,10 +156,21 @@ export const SERVER_SV: ServerDict = {
 	},
 	benchmarks: {
 		title: 'Benchmarks',
-		lead: 'Alla körningar använde release-versioner på samma {os}-dator: {cpu}, {cores} kärnor, {threads} trådar och {memory} GiB RAM.',
+		lead: 'Alla tester utom jämförelsen med SteelMC kördes med utgåveversioner på samma dator med {os}, {cpu}, {cores} kärnor, {threads} trådar och {memory} GiB RAM.',
 		onThisPage: 'På den här sidan',
 		recordedIn: 'Sparat i ',
 		atCommit: ' vid commit {commit}.',
+		steel: {
+			title: 'Calcite och SteelMC',
+			lead: 'Båda servrarna begärde samma {chunks} chunks runt origo i nya världar med samma frö. Vi växlade startordningen på en dator med {os} och {cpu}. Tiderna är medianen av {passes} körningar per inställning, med enbart processorn.',
+			server: 'Server',
+			workers: 'Arbetstrådar',
+			task: 'Generering',
+			total: 'Start till avslut',
+			note: 'Staplarna visar antalet chunks per sekund under själva uppgiften. Sista kolumnen omfattar även start, sparande och avstängning. Det första testet använder SteelMC 0.17.4 för Minecraft 26.3. Inga spelare var anslutna. SteelMC hoppade över vissa entiteter i strukturer.',
+			method: 'Så upprepar du testet',
+			port: 'Samma Minecraft-version · utvecklingsversion av SteelMC',
+		},
 		contents: {
 			client: 'Inloggning och flygning',
 			worldgen: 'Världsgenerering',

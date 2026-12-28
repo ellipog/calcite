@@ -22,7 +22,7 @@ export const SERVER_JA: ServerDict = {
 	pages: {
 		benchmarks: {
 			title: 'ベンチマーク',
-			description: 'Pumpkin・バニラ・Paper・C2ME と並べたワールド生成、バニラと並べたライティング、実クライアントでの参加と飛行のベンチマーク。',
+			description: 'Calcite、SteelMC、Pumpkin、バニラ、Paper、C2ME のワールド生成速度を比較。光源処理、ログイン時間、飛行テストの結果も掲載しています。',
 		},
 		plugins: {
 			title: 'プラグイン',
@@ -156,10 +156,21 @@ export const SERVER_JA: ServerDict = {
 	},
 	benchmarks: {
 		title: 'ベンチマーク',
-		lead: 'すべて同じ {os} マシン（{cpu}、{cores} コア、{threads} スレッド、メモリ {memory} GiB）でリリースビルドを計測しました。',
+		lead: 'SteelMC との比較を除き、すべて同じ {os} マシン（{cpu}、{cores} コア、{threads} スレッド、メモリ {memory} GiB）でリリースビルドを計測しました。',
 		onThisPage: 'このページの内容',
 		recordedIn: '記録ファイル：',
 		atCommit: '（コミット {commit}）。',
+		steel: {
+			title: 'Calcite と SteelMC',
+			lead: '同じシードの新規ワールドで、両サーバーに原点周辺の同じ {chunks} チャンクの生成を指示しました。{cpu} 搭載の {os} マシンで CPU のみを使い、実行順を交互に変えました。時間は設定ごとに {passes} 回計測した中央値です。',
+			server: 'サーバー',
+			workers: 'ワーカー数',
+			task: '生成時間',
+			total: '起動から終了まで',
+			note: '棒グラフは生成中の毎秒のチャンク数を示します。最後の列には起動、保存、停止にかかった時間も含みます。最初のテストには Minecraft 26.3 向けの SteelMC 0.17.4 を使いました。プレイヤーは接続していません。SteelMC は構造物内の一部のエンティティを生成しませんでした。',
+			method: '再現手順',
+			port: '同じバージョンの Minecraft で比較 · SteelMC 開発版',
+		},
 		contents: {
 			client: '参加と飛行',
 			worldgen: 'ワールド生成',

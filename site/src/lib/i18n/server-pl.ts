@@ -22,7 +22,7 @@ export const SERVER_PL: ServerDict = {
 	pages: {
 		benchmarks: {
 			title: 'Testy wydajności',
-			description: 'Porównujemy generowanie świata w Calcite, Pumpkin, Vanilla, Paper i C2ME oraz oświetlenie w Calcite i Vanilla. Sprawdzamy też dołączanie do gry i latanie w prawdziwym kliencie.',
+			description: 'Porównaj generowanie świata w Calcite, SteelMC, Pumpkin, Vanilla, Paper i C2ME. Zobacz wyniki testów oświetlenia, dołączania i latania.',
 		},
 		plugins: {
 			title: 'Wtyczki',
@@ -177,10 +177,21 @@ export const SERVER_PL: ServerDict = {
 	},
 	benchmarks: {
 		title: 'Testy wydajności',
-		lead: 'Wszystkie testy przeprowadziliśmy na wersjach wydaniowych na tym samym komputerze z systemem {os}. Procesor: {cpu}, liczba rdzeni: {cores}, liczba wątków: {threads}, pamięć RAM: {memory} GiB.',
+		lead: 'Poza porównaniem ze SteelMC wszystkie testy przeprowadziliśmy na wersjach wydaniowych na tym samym komputerze z systemem {os}, procesorem {cpu} ({cores} rdzeni, {threads} wątków) i {memory} GiB pamięci RAM.',
 		onThisPage: 'Na tej stronie',
 		recordedIn: 'Wyniki zapisano w ',
 		atCommit: ' dla rewizji {commit}.',
+		steel: {
+			title: 'Calcite i SteelMC',
+			lead: 'Oba serwery dostały zadanie wygenerowania tych samych {chunks} chunków wokół początku układu współrzędnych w nowych światach z tym samym ziarnem. Na komputerze z systemem {os} i procesorem {cpu} zmienialiśmy kolejność uruchamiania serwerów. Czasy to mediany z {passes} prób dla każdego ustawienia, bez użycia GPU.',
+			server: 'Serwer',
+			workers: 'Wątki robocze',
+			task: 'Generowanie',
+			total: 'Łączny czas',
+			note: 'Słupki pokazują liczbę chunków na sekundę w trakcie zadania. Ostatnia kolumna uwzględnia też uruchamianie, zapis i zamykanie. W pierwszym teście użyliśmy SteelMC 0.17.4 dla Minecrafta 26.3. Podczas testów nie było graczy. SteelMC pominął część bytów w strukturach.',
+			method: 'Jak powtórzyć test',
+			port: 'Ta sama wersja Minecrafta · wersja rozwojowa SteelMC',
+		},
 		contents: {
 			client: 'Dołączanie do gry i latanie',
 			worldgen: 'Generowanie świata',

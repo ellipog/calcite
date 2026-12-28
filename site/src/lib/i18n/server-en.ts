@@ -135,6 +135,7 @@ export interface ServerDict {
 		onThisPage: string;
 		recordedIn: string;
 		atCommit: string;
+		steel: { port: string; title: string; lead: string; server: string; workers: string; task: string; total: string; note: string; method: string };
 		contents: { client: string; worldgen: string; light: string; run: string };
 		client: {
 			title: string;
@@ -256,7 +257,7 @@ export const SERVER_EN: ServerDict = {
 	pages: {
 		benchmarks: {
 			title: 'Benchmarks',
-			description: 'World generation beside Pumpkin, vanilla, Paper and C2ME, light beside vanilla, and a real client joining and flying.',
+			description: 'Compare world generation in Calcite, SteelMC, Pumpkin, vanilla, Paper and C2ME. See lighting, join times and flight tests.',
 		},
 		plugins: {
 			title: 'Plugins',
@@ -390,10 +391,21 @@ export const SERVER_EN: ServerDict = {
 	},
 	benchmarks: {
 		title: 'Benchmarks',
-		lead: 'All runs used release builds on the same {os} machine: {cpu}, {cores} cores, {threads} threads and {memory} GiB of RAM.',
+		lead: 'Except for the separate SteelMC test, all runs used release builds on one {os} machine with a {cpu}, {cores} cores, {threads} threads and {memory} GiB of RAM.',
 		onThisPage: 'On this page',
 		recordedIn: 'Recorded in ',
 		atCommit: ' at commit {commit}.',
+		steel: {
+			title: 'Calcite and SteelMC',
+			lead: 'Both servers requested the same {chunks} chunks around the origin in fresh worlds with the same seed. We alternated the order on {os} with a {cpu}. Times are medians of {passes} runs per setting, using the CPU only.',
+			server: 'Server',
+			workers: 'Workers',
+			task: 'Generation',
+			total: 'Start to exit',
+			note: 'The bars show chunks per second during the task. The last column includes startup, saving and shutdown. The first test uses SteelMC 0.17.4 for Minecraft 26.3. No players were connected. SteelMC skipped some structure entities.',
+			method: 'How to repeat this test',
+			port: 'Same Minecraft version · SteelMC development build',
+		},
 		contents: {
 			client: 'Joining and flying',
 			worldgen: 'Worldgen',

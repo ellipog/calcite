@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
+import { BarChart } from '@/components/charts';
 import { FlightChart, LightBars } from '@/components/site/bench-charts';
 import { PageNav } from '@/components/site/page-nav';
 import { PageHead, SectionHead, SPLIT_XL, Stats } from '@/components/site/parts';
@@ -72,11 +73,50 @@ export default async function Benchmarks({ params }: { params: Promise<{ locale:
 		['client', bm.contents.client],
 		['worldgen', bm.contents.worldgen],
 		['planner', getClientDict(locale).tools.plan],
+		['steelmc', 'SteelMC'],
 		['light', bm.contents.light],
 		['run', bm.contents.run],
 	] as const;
 
-	const M = DATA.machine, C = DATA.flight;
+	const M = DATA.machine, C = DATA.flight, S = DATA.steelmc;
+	const comparison = (data: typeof S | typeof DATA.steelmcPort) => {
+		const square = data.rows.map(r => ({ ...r, name: r.server === 'calcite' ? 'Calcite' : 'SteelMC' }));
+		return (
+			<>
+				<div className={cn('grid gap-10', SPLIT_XL)}>
+					<Fig title={bm.worldgen.figCpsTitle} note={bm.worldgen.figScaleNote}>
+						<BarChart
+							nameW={106}
+							rows={square.map(r => {
+								const name = `${r.name} ×${r.workers}`;
+								const label = n0(r.rate);
+								return {
+									name, label, v: r.rate, strong: r.server === 'calcite',
+									aria: `${r.name}, ${r.workers} ${bm.steel.workers}, ${label} ${bm.worldgen.figCpsTitle}`,
+									tip: `${name} · ${label}`,
+								};
+							})}
+						/>
+					</Fig>
+					<div className="min-w-0 overflow-x-auto">
+						<Table
+							className={NUMS}
+							columns={[
+								{ label: bm.steel.server }, { label: bm.steel.workers, num: true },
+								{ label: 'Minecraft', num: true }, { label: bm.steel.task, num: true }, { label: bm.steel.total, num: true },
+							]}
+							rows={square.map(r => [r.name, n0(r.workers), r.minecraft, f2(r.seconds) + ' s', f2(r.total) + ' s'])}
+						/>
+					</div>
+				</div>
+				<p className="mt-5 font-mono text-xs leading-relaxed break-words">
+					{bm.recordedIn}<a href={`${SITE.blob}bench/results/${data.file}`} className="link">{data.file}</a>
+					{' · Calcite '}<a href={`https://github.com/ellipog/calcite/tree/${square[0].commit}`} className="link">{square[0].commit.slice(0, 10)}</a>{' · SteelMC '}
+					<a href={`https://github.com/Steel-Foundation/SteelMC/tree/${square[1].commit}`} className="link">{square[1].commit.slice(0, 10)}</a>
+				</p>
+			</>
+		);
+	};
 	const f25 = C.runs['25'], f100 = C.runs['100'];
 
 	return (
@@ -152,6 +192,23 @@ export default async function Benchmarks({ params }: { params: Promise<{ locale:
 					{/* ---- worldgen (vanilla & data packs) ---- */}
 					<Section>
 						<WorldgenBench copy={bm.worldgen} pregenHref={lp('/docs/pregen')} recordedIn={bm.recordedIn} atCommit={bm.atCommit} />
+					</Section>
+
+					<Section>
+						<SectionHead
+							split
+							id="steelmc"
+							title={bm.steel.title}
+							lead={<p>{tpl(bm.steel.lead, { chunks: n0(S.chunks), passes: S.passes, cpu: S.machine.cpu, os: S.machine.os })}</p>}
+						/>
+						{comparison(S)}
+						<p className="mt-6 max-w-[78ch] leading-relaxed">
+							{bm.steel.note}{' '}
+							<a href={`${SITE.blob}bench/README.md#steelmc`} className="link">{bm.steel.method}</a>
+						</p>
+						<Disclosure className="mt-6" summary={bm.steel.port} big>
+							{comparison(DATA.steelmcPort)}
+						</Disclosure>
 					</Section>
 
 					{/* ---- light ---- */}
