@@ -91,7 +91,7 @@ After its `@io` handlers the server calls the plugin's `@on_between` function, `
 
 ### Work that can wait
 
-A plugin with a lot to work out can do it in steps, and look at `between_left` after each. Between two ticks that's what's left of the turn. In a tick it's what's left of the 5 ms that all plugins together have for such work, so it goes on a little even on a server that has no time between ticks. At 0, keep the rest for later and ask for a turn with `between_ask`. Before the first tick there's no limit, and the answer is a large number.
+A plugin with a lot to work out can do it in steps, and look at `between_left` after each. Between two ticks that's what's left of the turn. In a tick it's what's left of the 5 ms that all plugins together have for such work, so it goes on a little even on a server that has no time between ticks. At 0, keep the rest for later and ask for a turn with `between_ask`. Before the first tick, and while the plugin is loaded, reloaded or put away, it's up to 10 seconds instead. In a tick that has gone on for a second it's 0.
 
 ## Recording and replay
 

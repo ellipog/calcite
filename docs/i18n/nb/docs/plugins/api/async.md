@@ -216,7 +216,7 @@ Returnerer 0 når kallet lykkes.
 
 ## between_left
 
-Hvor mye lenger `between`-kallet kan vare, slik det står i inndataloggen. En plugin med mer å gjøre enn det er plass til, ser på dette mellom stegene sine og ber så om et nytt kall. Det den bruker utover dette, trekkes fra de senere kallene. I et tick sier det hvor lenge pluginen kan fortsette med arbeid som like gjerne kan vente til tiden mellom tickene: alle plugins har til sammen 5 ms til det i hvert tick. Før det første ticket finnes ingen slik grense, og svaret er et stort tall.
+Hvor mye lenger `between`-kallet kan vare, slik det står i inndataloggen. En plugin med mer å gjøre enn det er plass til, ser på dette mellom stegene sine og ber så om et nytt kall. Det den bruker utover dette, trekkes fra de senere kallene. I et tick sier det hvor lenge pluginen kan fortsette med arbeid som like gjerne kan vente til tiden mellom tickene: alle plugins har til sammen 5 ms til det i hvert tick. Før det første ticket, og mens pluginen lastes, lastes på nytt eller avsluttes, er det i stedet opptil 10 sekunder. I et tick som har vart i ett sekund, er det 0.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

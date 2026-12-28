@@ -216,7 +216,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## between_left
 
-Cuánto más puede durar la llamada `between`, tal como consta en el registro de entradas. Un plugin con más trabajo del que cabe mira esto entre sus pasos y luego pide otra llamada. Lo que tarde de más se descuenta de sus llamadas posteriores. En un tick dice cuánto más puede seguir el plugin con trabajo que también podría esperar al tiempo entre ticks: todos los plugins juntos tienen 5 ms para eso en cada tick. Antes del primer tick no hay tal límite, y la respuesta es un número grande.
+Cuánto más puede durar la llamada `between`, tal como consta en el registro de entradas. Un plugin con más trabajo del que cabe mira esto entre sus pasos y luego pide otra llamada. Lo que tarde de más se descuenta de sus llamadas posteriores. En un tick dice cuánto más puede seguir el plugin con trabajo que también podría esperar al tiempo entre ticks: todos los plugins juntos tienen 5 ms para eso en cada tick. Antes del primer tick, y mientras el plugin se carga, se recarga o se cierra, son hasta 10 segundos. En un tick que ya dura un segundo es 0.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

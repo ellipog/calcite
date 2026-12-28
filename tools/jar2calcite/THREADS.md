@@ -86,16 +86,17 @@ The server says how much time there is, 10 ms at most, and the queue looks at th
 
 ### A thread that only computes
 
-On Paper heavy work on a thread of its own doesn't hold a tick up. Here it would, since it's all one thread. So a thread that never waits steps aside too, and goes on later ([D3014](../../docs/decisions/D3014.md)).
+On Paper heavy work on a thread of its own doesn't hold a tick up. Here it would, since it's all one thread. So a thread that never waits steps aside too, and goes on later ([D3014](../../docs/decisions/D3014.md), [D3015](../../docs/decisions/D3015.md)).
 
 A method that can stop counts down as it begins and at each pass of its loops (`vm.tires`). About every 200 microseconds the count is through, and the machine asks the server how much time is left (`between_left`). Once the thread has had its share, the method puts its frame aside as it does for a wait. What it waits for is only its next turn.
 
-- **How long.** Between two ticks it's what's left of the plugin's turn. In a tick it's 5 ms, for the threads of all plugins together. Those of one plugin that compute at the same time share what there is. Each goes on for one round of steps in every tick, with no time left too.
+- **How long.** Between two ticks it's what's left of the plugin's turn. In a tick it's 5 ms, for the threads of all plugins together. Those of one plugin that compute at the same time share what there is. Each goes on for one round of steps in every tick, with no time left too. In a tick that has gone on for a second no time is left.
 - **Who.** Threads and asynchronous tasks. What runs on the server's thread never steps aside, and neither does anything that's pinned.
 - **Locks.** A thread keeps its monitors while it's aside, as on Paper. If something pinned or the server's thread waits for one, or for anything else such a thread may bring, the thread goes on at once and until it's there. A loop in a `synchronized` block of its own method doesn't step aside where no method of the plugin's stops with a monitor (`has_monitors`).
 - **What the library does in one step** stays one: it never steps aside in a function of the library's, only in the plugin's methods. A method the library calls back can, if it can wait there.
 - **A sleep on the server's thread** gives them about as much time as it takes, since on Paper they'd have that beside it.
-- **At the end** of a plugin or the server they go on until they're done or their time is over, as before.
+- **At the end** of a plugin or the server they go on in turns until they're done, for 10 seconds at most. The server says how much of that is left. One that never ends is cut off there, and what the plugin has to do last still gets done. A wait for a thread with a time limit (`join(100)`) lets it compute for about that long.
+- **One that hasn't begun** takes turns with those that compute while something waits without a time limit. Otherwise a thread that never ends would keep it from beginning, and a wait for it would never be over.
 - **Replays.** What `between_left` answers is in the recording, so a thread steps aside in the same places. The steps between two looks go by those answers too.
 
 A loop in a method that can't stop runs to its end, as before. Those are the methods that never get to anything that waits, whatever they call: `pausing.calx` makes only the others able to stop.

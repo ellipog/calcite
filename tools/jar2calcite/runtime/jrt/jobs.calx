@@ -7,7 +7,7 @@ import jrt.throwable.{log_lines, stack_text}
 import jrt.vm.{Began, Stopped, Vm, Want}
 import jrt.outside.{Held}
 import jrt.world_notes.{unfinished}
-import jrt.waits.{EXCHANGE_FRAME, Frame, HASH_FRAME, HashWork, HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult, InParts, Pace, Run, STEPS_TAKE, WAIT_FRAME}
+import jrt.waits.{EXCHANGE_FRAME, Frame, HASH_FRAME, HashWork, HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult, InParts, LONG_TURN, Pace, Run, STEPS_TAKE, WAIT_FRAME}
 
 // A plugin's Java threads, on the one it has. `tools/jar2calcite/THREADS.md` says why it's like this.
 //
@@ -86,6 +86,8 @@ pub const FORK_PLACE: usize = 8
 
 // The most jobs one call of `run_due` runs. The rest wait for the next.
 const MOST_RUNS: i32 = 10000
+/// More time for threads that compute than any tick has, in microseconds: the plugin is being set up or put away.
+const MUCH_LEFT: i64 = 100000
 
 // How many times in one call of `run_due` a thread that waits has what it gave the others begin. One that
 // gives work and waits for it over and over, without an end, has a core of its own on Paper.
@@ -574,7 +576,7 @@ fn run_job(vm: mut Vm, job: Ref) {
     let was_aside = vm.is_aside
     vm.is_aside = false
     let pace = vm.waits.pace
-    vm.waits.pace = Pace { may_rest: thread != NULL and not vm.waits.sees_out, steps: vm.waits.batch, batch: vm.waits.batch }
+    vm.waits.pace = Pace { may_rest: thread != NULL, steps: vm.waits.batch, batch: vm.waits.batch }
     var has_stopped = false
     let runner = vm.job_parts.get(job.id) ?? NULL
     let part_before = vm.turn_to(runner)
@@ -659,7 +661,8 @@ fn hand_on(vm: mut Vm) {
 
 // Runs the first job of another thread that can, while this one waits. False if there's none. The
 // server's jobs can only run while it isn't in the middle of something, and then the ones for its
-// next tick can too. Whether it `pushes` those on that have stepped aside from computing.
+// next tick can too. Whether it `pushes` those on that have stepped aside from computing: they take turns with those
+// that haven't begun, as one that never ends would keep the others from it.
 fn run_other(vm: mut Vm, pushes: bool) -> bool {
     let waits = is_main_thread(mut vm)
     let tick = current_tick(mut vm) + (if waits { 0i64 } else { 1 })
@@ -670,6 +673,8 @@ fn run_other(vm: mut Vm, pushes: bool) -> bool {
     vm.waits.is_awaited = pushes
     var best = NULL
     var first = i64.MAX
+    var is_busy_one = false
+    var fresh = NULL
     for job in jobs(mut vm) {
         let is_due = vm.peek_l(job, DUE) <= (if vm.peek_i(job, IN_TICKS) == 1 { tick } else { now })
         if (waits and vm.peek_r(job, ON) == NULL) or not can_run(mut vm, job, is_due, true) {
@@ -679,10 +684,17 @@ fn run_other(vm: mut Vm, pushes: bool) -> bool {
             if s.turn < first {
                 first = s.turn
                 best = job
+                is_busy_one = s.want.is_busy
             }
-        } else if best == NULL or (first == i64.MAX and vm.peek_i(job, IN_TICKS) == vm.peek_i(best, IN_TICKS) and vm.peek_l(job, DUE) < vm.peek_l(best, DUE)) {
-            best = job
+        } else if fresh == NULL or (vm.peek_i(job, IN_TICKS) == vm.peek_i(fresh, IN_TICKS) and vm.peek_l(job, DUE) < vm.peek_l(fresh, DUE)) {
+            fresh = job
         }
+    }
+    if fresh != NULL and (best == NULL or (is_busy_one and vm.waits.had_busy)) {
+        best = fresh
+        vm.waits.had_busy = false
+    } else if is_busy_one {
+        vm.waits.had_busy = true
     }
     vm.waits.is_awaited = was_awaited
     if best != NULL {
@@ -779,15 +791,20 @@ fn run_another(vm: mut Vm, since: mut Began, pushes: bool) -> bool {
 }
 
 /// Lets the threads go on as the server stops, for `nanos` of the plugin's clock at most. They do all they
-/// can without a wait, and a wait is only seen through while `is_awaited` says there's something to wait for.
+/// can without a wait, and a wait is only seen through while `is_awaited` says there's something to wait for. Those that
+/// compute take turns for as long as the server gives them, and one that never ends is left there.
 pub fn see_out(vm: mut Vm, nanos: i64, is_awaited: fn(mut Vm) -> bool) {
     let ends = vm.now_nanos().saturating_add(nanos)
     var since = vm.began()
     let hidden = vm.pin()
-    let was = vm.waits.sees_out
-    vm.waits.sees_out = true
+    let was = vm.waits.turn_most
+    vm.waits.turn_most = LONG_TURN
     for _ in 0..MOST_RUNS {
-        if run_another(mut vm, mut since, true) {
+        let has_time = not has_busy(vm) or vm.host.busy_left() > 0
+        if has_time {
+            vm.waits.turns += 1
+        }
+        if run_another(mut vm, mut since, has_time) {
             continue
         }
         let next = next_time(mut vm)
@@ -796,7 +813,7 @@ pub fn see_out(vm: mut Vm, nanos: i64, is_awaited: fn(mut Vm) -> bool) {
         }
         vm.waits.ahead = next
     }
-    vm.waits.sees_out = was
+    vm.waits.turn_most = was
     vm.unpin(hidden)
 }
 
@@ -873,6 +890,8 @@ pub fn pause(vm: mut Vm, want: Want) -> bool ! Thrown {
     var since = vm.began()
     // While the server's thread sleeps, those that compute have about that long, as they'd have beside it.
     var turns: i64 = if want.sleeps { ((want.until.min(most) - vm.now_nanos()) / (STEPS_TAKE * 1000)).max(1) } else { 0 }
+    // What's left of the server's time as such a wait runs out, once that's known.
+    var ends_at = -1i64
     loop {
         if not rests {
             if want.breaks and take_interrupt(mut vm) {
@@ -895,8 +914,21 @@ pub fn pause(vm: mut Vm, want: Want) -> bool ! Thrown {
             turns -= 1
             vm.waits.turns += 1
         }
-        // Only a wait for what one of them may have pushes it on for longer.
-        if run_another(mut vm, mut since, not want.sleeps) {
+        // Only a wait for what one of them may have pushes it on for longer. If that has a time limit and the server says
+        // how much time there is, as it does while the plugin is put away, it's for as long as the limit.
+        var pushes = not want.sleeps
+        if pushes and want.until != NEVER and has_busy(vm) {
+            let left = vm.host.busy_left()
+            if ends_at < 0 and left > MUCH_LEFT {
+                ends_at = (left - (want.until - vm.now_nanos()) / 1000).max(1)
+            }
+            pushes = ends_at < 0 or left >= ends_at
+        }
+        let most_before = vm.waits.turn_most
+        vm.waits.turn_most = if want.sleeps or ends_at >= 0 { STEPS_TAKE } else { LONG_TURN }
+        let has_run = run_another(mut vm, mut since, pushes)
+        vm.waits.turn_most = most_before
+        if has_run {
             continue
         }
         if not want.rests and hurry(mut vm) {

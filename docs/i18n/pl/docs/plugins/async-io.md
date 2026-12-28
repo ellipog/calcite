@@ -91,7 +91,7 @@ Po funkcjach obsługi `@io` serwer wywołuje funkcję `@on_between` wtyczki, `fn
 
 ### Praca, która może poczekać {#work-that-can-wait}
 
-Wtyczka, która ma dużo do obliczenia, może robić to krokami i po każdym sprawdzać `between_left`. Między dwoma tickami to czas, który został z tury. W ticku to reszta z 5 ms, które wszystkie wtyczki razem mają na taką pracę, więc posuwa się ona trochę nawet na serwerze, który nie ma czasu między tickami. Przy 0 wtyczka odkłada resztę na później i prosi o turę za pomocą `between_ask`. Przed pierwszym tickiem nie ma limitu, a odpowiedzią jest duża liczba.
+Wtyczka, która ma dużo do obliczenia, może robić to krokami i po każdym sprawdzać `between_left`. Między dwoma tickami to czas, który został z tury. W ticku to reszta z 5 ms, które wszystkie wtyczki razem mają na taką pracę, więc posuwa się ona trochę nawet na serwerze, który nie ma czasu między tickami. Przy 0 wtyczka odkłada resztę na później i prosi o turę za pomocą `between_ask`. Przed pierwszym tickiem oraz podczas ładowania, przeładowywania lub zamykania wtyczki jest to do 10 sekund. W ticku, który trwa już sekundę, jest to 0.
 
 ## Nagrywanie i odtwarzanie {#recording-and-replay}
 

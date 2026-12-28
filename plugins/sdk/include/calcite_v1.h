@@ -5437,8 +5437,8 @@ CALCITE_V1_IMPORT("between_ask") int32_t calcite_v1_between_ask(uint64_t ctx);
  * to do than fits looks at this between its steps, and then asks for another call. What it takes
  * beyond that comes off its later calls. In a tick it says how much longer the plugin may go on
  * with work that could as well wait for the time between ticks: all plugins together have 5 ms for
- * that in each tick. Before the first tick there's no such limit, and the answer is a large
- * number. (ID 631)
+ * that in each tick. Before the first tick, and while the plugin is loaded, reloaded or put away,
+ * it's up to 10 seconds instead. In a tick that has gone on for a second it's 0. (ID 631)
  */
 CALCITE_V1_IMPORT("between_left") int32_t calcite_v1_between_left(uint64_t ctx);
 /* Looks at one argument of a command, for a plugin that reads its commands itself. `read` says how
