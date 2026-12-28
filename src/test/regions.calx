@@ -12,13 +12,19 @@ import server.log.{Entry, Level}
 import std.c.{CLibrary}
 import std.env.{os, variable}
 import std.fs.{FsError, is_dir, is_file, list, make_dir_all, metadata, read_text, real_path, remove_dir_all, temp_dir, write_text}
-import std.process.{Command, current_exe}
+import std.panic.{isolate_owned}
 import std.thread.{Task, sleep}
 import storage.region.{Compression, External, Stored, configured, encode, unpack}
 import storage.regions.{KEPT, RegionStorage, SYNC_THREADS, SyncThreads, encode_tag, read_root, unpack_root}
 import std.lz4.{compress as lz4_compress}
 import std.zlib.{Format, compress}
+import test.support.small_disk.{run_on_small_disk}
 import world.pos.{ChunkPos}
+
+extern "C" {
+    // How many panic traces the runtime has written out, as in `cal_2578`.
+    fn cx_trace_symbolize_count() -> u64
+}
 
 fn check(got: i64, want: i64, what: String) {
     if got != want {
@@ -300,6 +306,77 @@ fn check_no_threads() {
     remove_dir_all(dir)!
 }
 
+fn dive(n: own i64) -> i64 {
+    if n <= 0 { panic("regions trace") }
+    return dive(n - 1) + 1
+}
+
+// Writes several files at the same time from a thread that may run on one processor only, `cpu`.
+struct Pinned {
+    folder: String
+    threads: SyncThreads
+    cpu: usize
+}
+
+impl Task for Pinned {
+    fn run(own self) {
+        unsafe {
+            let libc = CLibrary.open("libc.so.6")!
+            let pin = libc.symbol("sched_setaffinity").to_fn<extern "C" fn(i32, usize, *const u64) -> i32>()
+            var one: List<u64> = [0; 16]
+            one[self.cpu / 64] = 1u64 << (self.cpu % 64)
+            check(i64(pin(0, 128, one.as_ptr())), 0, "a thread kept to processor {self.cpu}")
+        }
+        var lines: List<Entry> = []
+        var storage = RegionStorage.new(self.folder, true)
+        storage.share_threads(self.threads.share())
+        storage.write(one_each(0, 12, 100, 1), 1, mut lines)!
+        storage.close()!
+    }
+}
+
+// The threads may run on every processor the process may, also where the one that starts them is kept to one.
+fn check_all_processors() {
+    if os() != "linux" { return }
+    let all = processors_of("/proc/self/status") else panic("no processors in /proc/self/status")
+    let dir = temp_dir()!
+    none_left("of the storages before")
+    let threads = SyncThreads.new()
+    unsafe { Thread.spawn(Pinned { folder: "{dir}/region", threads: threads.share(), cpu: usize.wrap(first_number(all)) }) }.join()
+    // Each does it as it starts, so give them all time to.
+    var there = 0usize
+    for _ in 0..500 {
+        there = 0
+        for id in list("/proc/self/task")! {
+            if let ok(some(name)) = read_text("/proc/self/task/{id}/comm") {
+                if name.trim() == "Region files" and processors_of("/proc/self/task/{id}/status") == some(all.copy()) { there += 1 }
+            }
+        }
+        if there == SYNC_THREADS { break }
+        unsafe { sleep(10000000) }
+    }
+    check(i64.wrap(there), i64.wrap(SYNC_THREADS), "the threads that may run on all of {all}")
+    remove_dir_all(dir)!
+}
+
+// Which processors the thread that `file`, a `status` in `/proc`, is of may run on, as `0-3,8`.
+fn processors_of(file: String) -> String? {
+    let ok(some(text)) = read_text(file) else return none
+    for line in text.split("\n") {
+        if line.starts_with("Cpus_allowed_list:") { return some(line.trim_prefix("Cpus_allowed_list:").trim()) }
+    }
+    return none
+}
+
+fn first_number(text: String) -> i64 {
+    var n: i64 = 0
+    for b in text.to_bytes() {
+        if b < 48 or b > 57 { break }
+        n = n * 10 + i64(b) - 48
+    }
+    return n
+}
+
 // How many threads this process has that write region files, on Linux.
 fn threads_now() -> i64 {
     var n: i64 = 0
@@ -417,8 +494,15 @@ fn check_copies() {
 }
 
 // Regions that are saved again on a disk with room for only some of them: as many are written together as one by one.
+// Those that fail take what they added off their files again without closing a library, for which the runtime would
+// write out every panic trace nobody has read yet.
 fn on_small_disk(disk: String) {
     var saved = List<i64>()
+    let unread = match isolate_owned(40, dive) {
+        ok(_) => panic("dive returned"),
+        err(p) => p,
+    }
+    let before = unsafe { cx_trace_symbolize_count() }
     for together in [false, true] {
         let folder = "{disk}/{together}"
         var lines: List<Entry> = []
@@ -449,24 +533,19 @@ fn on_small_disk(disk: String) {
     }
     check_bool(saved[0] > 0 and saved[0] < 12, true, "room for some, not {saved[0]}")
     check(saved[1], saved[0], "the regions saved together on an almost full disk")
+    let after = unsafe { cx_trace_symbolize_count() }
+    check(i64.wrap(after - before), 0, "the panic traces written out by writes that failed")
+    // Reading it is what writes it out.
+    check_bool(unread.trace.contains("regions.dive"), true, "the trace names dive: {unread.trace}")
+    check_bool(unsafe { cx_trace_symbolize_count() } > after, true, "the trace was unread till then")
     none_left("of the small disk")
 }
 
 fn full_disk() {
     if os() != "linux" { return }
     let dir = temp_dir()!
-    // In a mount namespace of its own, so nothing is left when it ends. Some systems don't let a user make one.
-    let mount = "mount -t tmpfs -o size=6m tmpfs \"$0\""
-    let tried = match Command.new("unshare").args(["-Urm", "sh", "-c", String(mount), dir.copy()]).output() {
-        ok(o) => o.status.success(),
-        err(_) => false,
-    }
-    if tried {
-        // Named, as a suite's binary holds other tests too.
-        let done = Command.new("unshare").args(["-Urm", "sh", "-c", "{mount} && exec \"$1\" regions", dir.copy(), current_exe()]).env("REGIONS_DISK", dir.copy()).output()!
+    if let done = run_on_small_disk("regions", "6m", dir.copy(), "REGIONS_DISK") {
         if not done.status.success() { panic("on a full disk: {String.from_utf8(done.stderr) ?? String()}") }
-    } else {
-        println("regions: no full disk, as this system lets no user mount one")
     }
     remove_dir_all(dir)!
 }
@@ -483,6 +562,7 @@ pub fn main() {
     check_tried_again(true)
     check_clear_not_synced()
     check_no_threads()
+    check_all_processors()
     check_shared_threads()
     check_first_sync_error(true)
     check_first_sync_error(false)
