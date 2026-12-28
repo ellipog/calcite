@@ -15,7 +15,7 @@ A posição, o movimento, a vida e as flags da entidade. Jogadores podem ser con
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 40 | 1.0 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 40 | 1.0 | region, net, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -172,7 +172,7 @@ O NBT completo da entidade, como exibido por `/data get entity`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 48 | 1.0 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 48 | 1.0 | region, net, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_nbt_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -342,7 +342,7 @@ O mundo em que uma entidade está. Também funciona com a entidade de um jogador
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.20 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 280 | 1.20 | region, net, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out);
@@ -360,7 +360,7 @@ Busca pelo UUID uma entidade carregada de qualquer mundo. O UUID de um jogador o
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.20 | server | nenhuma | `core` | independente da versão do protocolo |
+| 281 | 1.20 | net, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
@@ -378,7 +378,7 @@ O que uma entidade é agora e os dados salvos dela não dizem, inclusive um joga
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 550 | 1.60 | server | nenhuma | `core` | independente da versão do protocolo |
+| 550 | 1.60 | net, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -396,7 +396,7 @@ Um dos atributos de uma entidade, inclusive de um jogador, como um compound NBT:
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 551 | 1.60 | server | nenhuma | `core` | independente da versão do protocolo |
+| 551 | 1.60 | net, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -415,7 +415,7 @@ Retratos de todas as entidades carregadas em um mundo: primeiro os jogadores na 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 552 | 1.60 | server | nenhuma | `core` | independente da versão do protocolo |
+| 552 | 1.60 | net, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -433,7 +433,7 @@ Faz algo com uma entidade, inclusive um jogador, na hora, para que a próxima ch
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 553 | 1.60 | server | `world_write` | `core` | independente da versão do protocolo |
+| 553 | 1.60 | net, server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);

@@ -424,7 +424,7 @@ Gibt die Entität eines lokalen Spielers für `entity_snapshot` zurück. Bei Res
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 144 | 1.0 | region, server, live | keine | `core` | versionsunabhängig |
+| 144 | 1.0 | region, net, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);

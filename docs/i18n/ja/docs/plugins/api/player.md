@@ -424,7 +424,7 @@ int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 144 | 1.0 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 144 | 1.0 | region, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);

@@ -64,7 +64,9 @@ Pluginen ber om `modded_clients` i `plugin.toml`. Med `require-trusted-plugins=t
 
 ## Nettverkets virkeområde {#the-net-scope}
 
-Kall for pakker, konfigurasjonsoppgaver og egendefinerte data kjører i nettverkets virkeområde med en `NetCtx` på nettverkstråden mens den håndterer tilkoblingen. De kjører utenfor alle regioner. Hvis nettverkets virkeområde ikke er oppført i referansen for et kall, feiler det med `wrong_scope`. Dette gjelder blant annet alle kall for verdener, entiteter og inventarer. Spilleroppslag fungerer og bruker spillerne som var pålogget ved starten av ticken.
+Kall for pakker, konfigurasjonsoppgaver og egendefinerte data kjører i nettverkets virkeområde med en `NetCtx` på nettverkstråden mens den håndterer tilkoblingen. De kjører utenfor alle regioner. Hvis nettverkets virkeområde ikke er oppført i referansen for et kall, feiler det med `wrong_scope`. Dette gjelder blant annet alle kall for blokker og inventarer. Spilleroppslag fungerer og bruker spillerne som var pålogget ved starten av ticken.
+
+Et pakkekall fra en plugin med `whole_world` kan også lese entitetene i alle verdener: `entity_by_uuid`, `entity_snapshot`, `entity_world`, `entity_body`, `entity_attribute`, `entity_nbt_read`, `world_entities`, `player_entity`, og `entity_act` med `get_data`, `get_state` eller `get_synced`. For alle andre plugins feiler disse med `wrong_scope`. Kallet leser en entitet slik den er når kallet kjører, men øyeblikksbildet av en spiller er fra starten av ticken. Det kan ikke endre noe. For at alle entiteter skal være på plass da, venter en pakke serveren sender i spilltilstanden, til serveren tømmer tilkoblingene neste gang, i samme tick, hvis en slik plugin har en krok for den. Alt som sendes til tilkoblingen etterpå, venter bak den. Entiteten kan ha endret seg siden pakken ble laget, eller være borte.
 
 I et nettverkskall viser handlet `Connection { raw: 0x0900000000000000 }` til tilkoblingen kallet gjelder. Tilkoblingens eget aktive handle fungerer også. Alle andre tilkoblinger gir `stale_handle`.
 

@@ -424,7 +424,7 @@ int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 144 | 1.0 | region, server, live | 无 | `core` | 不绑定协议版本 |
+| 144 | 1.0 | region, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);

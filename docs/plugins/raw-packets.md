@@ -64,7 +64,9 @@ The plugin requests `modded_clients` in `plugin.toml`. With `require-trusted-plu
 
 ## The net scope
 
-Packet, configuration task and custom payload calls run in the net scope, with a `NetCtx`, on the network thread while it handles the connection. They are outside every region: a call whose reference doesn't list the net scope, such as any world, entity or inventory call, fails with `wrong_scope`. Player lookups work, against the players online at the start of the tick.
+Packet, configuration task and custom payload calls run in the net scope, with a `NetCtx`, on the network thread while it handles the connection. They are outside every region: a call whose reference doesn't list the net scope, such as any call for blocks or inventories, fails with `wrong_scope`. Player lookups work, against the players online at the start of the tick.
+
+A packet call of a plugin granted `whole_world` can also read the entities of every world: `entity_by_uuid`, `entity_snapshot`, `entity_world`, `entity_body`, `entity_attribute`, `entity_nbt_read`, `world_entities`, `player_entity`, and `entity_act` with `get_data`, `get_state` or `get_synced`. For any other plugin these fail with `wrong_scope`. The call reads an entity as it is when the call runs, though a player's snapshot is from the start of the tick, and it can't change anything. So that every entity is in its place then, a packet the server sends in play waits until the server next flushes its connections, in the same tick, if such a plugin intercepts it. Everything sent to the connection after it waits behind it. The entity may have changed since the packet was made, or be gone.
 
 In a net call, the handle `Connection { raw: 0x0900000000000000 }` names the connection the call is for. Its own live handle works too. Any other connection fails with `stale_handle`.
 

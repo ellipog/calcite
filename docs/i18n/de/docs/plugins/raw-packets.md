@@ -64,7 +64,9 @@ Das Plugin fordert in `plugin.toml` die Berechtigung `modded_clients` an. Bei `r
 
 ## Der Netzwerk-Scope {#the-net-scope}
 
-Aufrufe für Pakete, Konfigurationsaufgaben und eigene Nutzdaten laufen mit einem `NetCtx` im Netzwerk-Scope auf dem Netzwerk-Thread, während dieser die Verbindung verarbeitet. Sie gehören keiner Region an. Fehlt der Netzwerk-Scope in der Referenz eines Aufrufs, schlägt dieser mit `wrong_scope` fehl. Das gilt etwa für alle Welt-, Entitäts- und Inventarzugriffe. Spielerabfragen greifen auf den Stand zu Beginn des Ticks zurück.
+Aufrufe für Pakete, Konfigurationsaufgaben und eigene Nutzdaten laufen mit einem `NetCtx` im Netzwerk-Scope auf dem Netzwerk-Thread, während dieser die Verbindung verarbeitet. Sie gehören keiner Region an. Fehlt der Netzwerk-Scope in der Referenz eines Aufrufs, schlägt dieser mit `wrong_scope` fehl. Das gilt etwa für alle Zugriffe auf Blöcke und Inventare. Spielerabfragen greifen auf den Stand zu Beginn des Ticks zurück.
+
+Ein Paketaufruf eines Plugins mit `whole_world` kann außerdem die Entitäten aller Welten lesen: `entity_by_uuid`, `entity_snapshot`, `entity_world`, `entity_body`, `entity_attribute`, `entity_nbt_read`, `player_entity`, `world_entities` sowie `entity_act` mit `get_data`, `get_state` oder `get_synced`. Bei jedem anderen Plugin schlagen diese Aufrufe mit `wrong_scope` fehl. Der Aufruf liest eine Entität so, wie sie zum Zeitpunkt des Aufrufs ist. Nur der Snapshot eines Spielers stammt vom Beginn des Ticks. Ändern kann er nichts. Damit dann jede Entität an ihrem Platz ist, wartet ein Paket, das der Server im Spielzustand sendet und das ein solches Plugin abfängt, bis der Server seine Verbindungen das nächste Mal leert. Das geschieht noch im selben Tick. Alles, was danach an die Verbindung geht, wartet hinter ihm. Die Entität kann sich seit dem Erstellen des Pakets geändert haben oder verschwunden sein.
 
 Bei einem Netzwerkaufruf bezeichnet das Handle `Connection { raw: 0x0900000000000000 }` die Verbindung, für die der Aufruf erfolgt. Ihr aktuelles Handle funktioniert ebenfalls. Jede andere Verbindung führt zu `stale_handle`.
 

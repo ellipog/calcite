@@ -64,7 +64,9 @@ O plugin solicita `modded_clients` em `plugin.toml`. Com `require-trusted-plugin
 
 ## O escopo net {#the-net-scope}
 
-As chamadas de pacote, de tarefa de configuração e de payload personalizado rodam no escopo net, com um `NetCtx`, na thread de rede enquanto ela trata a conexão. Elas ficam fora de todas as regiões: uma chamada cuja referência não lista o escopo net, como qualquer chamada de mundo, entidade ou inventário, falha com `wrong_scope`. As buscas de jogadores funcionam, sobre os jogadores online no início do tick.
+As chamadas de pacote, de tarefa de configuração e de payload personalizado rodam no escopo net, com um `NetCtx`, na thread de rede enquanto ela trata a conexão. Elas ficam fora de todas as regiões: uma chamada cuja referência não lista o escopo net, como qualquer chamada de blocos ou inventário, falha com `wrong_scope`. As buscas de jogadores funcionam, sobre os jogadores online no início do tick.
+
+Uma chamada de pacote de um plugin com `whole_world` também pode ler as entidades de todos os mundos: `entity_by_uuid`, `entity_snapshot`, `entity_world`, `entity_body`, `entity_attribute`, `entity_nbt_read`, `world_entities`, `player_entity`, e `entity_act` com `get_data`, `get_state` ou `get_synced`. Para qualquer outro plugin, elas falham com `wrong_scope`. A chamada lê uma entidade como ela está quando a chamada roda, embora o snapshot de um jogador seja do início do tick, e não pode mudar nada. Para que todas as entidades estejam no lugar nessa hora, um pacote que o servidor envia no estado play espera, se um plugin assim o intercepta, até o servidor descarregar as conexões da próxima vez, no mesmo tick. Tudo o que é enviado depois a essa conexão espera atrás dele. A entidade pode ter mudado desde que o pacote foi criado, ou não existir mais.
 
 Em uma chamada net, o handle `Connection { raw: 0x0900000000000000 }` nomeia a conexão a que a chamada se refere. O próprio handle ativo dela também funciona. Qualquer outra conexão falha com `stale_handle`.
 

@@ -94,7 +94,7 @@ import plugin.abi_v1.{EVENT_VIRTUAL_MENU, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MEN
 import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
 import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
 import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_ARRIVING, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_OP_CHANGE, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_RESPAWNED}
-import plugin.host.{BeforeClosing, LentLive, LiveAnswer, LiveCommand, LiveRun, NowAct, Staged}
+import plugin.host.{BeforeClosing, LentLive, LentPacketWorld, LiveAnswer, LiveCommand, LiveRun, NowAct, Staged}
 import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
 import plugin.abi_v1.{EVENT_GAME_RULE_CHANGE, EVENT_WORLD_STATE_CHANGE, STATE_CAUSE_CLIENT, STATE_CAUSE_COMMAND, STATE_CAUSE_CYCLE, STATE_CAUSE_MANAGEMENT, STATE_CAUSE_PLUGIN, STATE_CAUSE_SLEEP, STATE_CAUSE_TEST, WORLD_FLAG_FIXED_TIME, WORLD_FLAG_HARDCORE, WORLD_FLAG_HAS_CLOCK, WORLD_FLAG_HAS_WEATHER, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WORLD_FLAG_TIME_RUNNING, WORLD_STATE_FIELD_DIFFICULTY, WORLD_STATE_FIELD_PVP, WORLD_STATE_FIELD_SPAWNING, WORLD_STATE_FIELD_TIME, WORLD_STATE_FIELD_TIME_RUNNING, WORLD_STATE_FIELD_WEATHER}
 import plugin.abi_v1.{EVENT_BLOCK_COMMAND, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_DISMOUNT, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
@@ -4721,6 +4721,40 @@ impl LentLive for NowWorld {
     }
 }
 
+// The world for a plugin's call about a packet, which only reads it (D3010). `at` is the network's
+// address, as `ChunkLoads` has it.
+struct PacketWorld {
+    at: u64
+}
+
+impl LentPacketWorld for PacketWorld {
+    fn is_whole(self) -> bool {
+        let network = unsafe { network_at(self.at) }
+        let is_so = network.value.entities_home()
+        unsafe { _ = network.into_ptr() }
+        return is_so
+    }
+
+    fn worlds(self) -> Shared<List<(u64, String)>> {
+        let network = unsafe { network_at(self.at) }
+        let all = Shared(network.value.plugin_worlds())
+        unsafe { _ = network.into_ptr() }
+        return all
+    }
+
+    fn entities(self) -> dyn LentRegionEntities {
+        var network = unsafe { network_at(self.at) }
+        let worlds = Shared(network.value.plugin_worlds())
+        let lent = network.value.lend_region_entities(worlds, none)
+        unsafe { _ = network.into_ptr() }
+        return lent
+    }
+
+    fn now(self) -> dyn LentLive {
+        return NowWorld { at: self.at }
+    }
+}
+
 // What the host is lent for a global call that a plugin granted `whole_world` may hear, where the
 // call site itself lends it less (CAL-2839).
 struct WholeLoan {
@@ -6411,6 +6445,8 @@ struct CallHold {
     closes: bool? = none
     // How many chat messages plugins dropped of them, whose places those after them take.
     chats_dropped: i32 = 0
+    // Whether one of them waits for every entity to be back in its place (D3010).
+    for_world: bool = false
 }
 
 /// What plugins have a connection wait for, and what they asked its client (CAL-2839). A plugin is its place
@@ -13937,6 +13973,8 @@ pub struct Network {
     // The connections that hold packets until the plugin's call under way is over, how many packets
     // were held so far, and how often it was asked whether a call is under way (D3007).
     call_holds: List<Conn> = List<Conn>()
+    // Whether some of those packets wait for the next flush, where every entity is in its place (D3010).
+    world_holds: bool = false
     pub calls_held: u64 = 0
     pub calls_asked: u64 = 0
     // The worlds plugins made whose spawn is still being found.
@@ -29963,7 +30001,7 @@ impl Network {
             }
         }
         var lf_opt = self.living_facts.take()
-        let fast_ent_ok = self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.intercepts_sends() and not self.sending.contain_test and self.world.scoreboard.objectives.is_empty()
+        let fast_ent_ok = self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.sends_seen() and not self.sending.contain_test and self.world.scoreboard.objectives.is_empty()
         let fast_threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
         var fast_valid0 = 0u64
         var fast_valid1 = 0u64
@@ -39680,6 +39718,7 @@ impl Network {
         con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
         let prev_info = self.bind_net_conn(con)
         let prev_client = self.swap_plugins_client(plugin_client(con, state))
+        let is_lent = self.lend_packet_world(con)
         var next = 0usize
         var replaced = false
         var cancelled = false
@@ -39700,6 +39739,7 @@ impl Network {
                 },
             }
         }
+        if is_lent { self.take_packet_world() }
         _ = self.swap_plugins_client(prev_client)
         self.restore_net_conn(prev_info)
         let now = self.handed_at
@@ -60629,7 +60669,7 @@ impl Network {
             // A packet a plugin's interception is on for goes through `send_bytes`, which calls it
             // with the server's packet, never from the copy compressed for every client (CAL-2072).
             let pid = if known { leading_varint(self.configuration.synced[i]) } else { leading_varint(self.configuration.full[i]) }
-            if can_fast and not (self.net_hooks.out_version != 0 and self.hooked_now(mut con, pid)) {
+            if can_fast and not self.hooked_now(mut con, pid) {
                 if let body = self.configuration.compressed_at(known, i, threshold) {
                     self.drain_fast_send(mut con)
                     if not link_live {
@@ -106716,7 +106756,7 @@ impl Network {
         let hooks_active = self.net_hooks.active()
         let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
         let framed = if not global_slow and not self.sending.contain_test { preframe_plain(packet, threshold) } else { none }
-        return Fanout { pid: pid, is_boss: is_boss, is_gate_transition: is_gate_transition, fake_add: spawns_fake_id(pid, packet), global_slow: global_slow, link_live: link_live, hooks_active: hooks_active, intercepting: self.net_hooks.intercepts_sends(), threshold: threshold, framed: framed, compressed: none, shared: none, replay_check: replay_check }
+        return Fanout { pid: pid, is_boss: is_boss, is_gate_transition: is_gate_transition, fake_add: spawns_fake_id(pid, packet), global_slow: global_slow, link_live: link_live, hooks_active: hooks_active, intercepting: self.sends_seen(), threshold: threshold, framed: framed, compressed: none, shared: none, replay_check: replay_check }
     }
 
     fn send_fanout_slot(mut self, slot: usize, fan: mut Fanout, packet: List<u8>) {
@@ -107035,7 +107075,7 @@ impl Network {
         if tr.seen_by.is_empty() {
             return
         }
-        if tr.seen_slots.len() == tr.seen_by.len() and self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.intercepts_sends() and not self.sending.contain_test and self.world.scoreboard.objectives.is_empty() {
+        if tr.seen_slots.len() == tr.seen_by.len() and self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.sends_seen() and not self.sending.contain_test and self.world.scoreboard.objectives.is_empty() {
             let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
             var f = self.fanout_buf.take() ?? List<u8>()
             f.clear()
@@ -107109,7 +107149,7 @@ impl Network {
         if tr.seen_by.is_empty() {
             return
         }
-        if self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.intercepts_sends() and not self.sending.contain_test {
+        if self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.sends_seen() and not self.sending.contain_test {
             let pid = leading_varint(packet)
             if (self.mining_clock == 0 or not mining_packet(pid)) and pid != ClientboundBossEvent.id(State.Play) and pid != ClientboundStartConfiguration.id(State.Play) and unwritable(packet) == none and not filter_metadata(self.packet_items, State.Play, pid) {
                 let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
@@ -107200,7 +107240,7 @@ impl Network {
         if seen.is_empty() {
             return
         }
-        if self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.intercepts_sends() and not self.sending.contain_test {
+        if self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.sends_seen() and not self.sending.contain_test {
             let pid = leading_varint(packet)
             if (self.mining_clock == 0 or not mining_packet(pid)) and pid != ClientboundBossEvent.id(State.Play) and pid != ClientboundStartConfiguration.id(State.Play) and unwritable(packet) == none and not filter_metadata(self.packet_items, State.Play, pid) {
                 let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
@@ -137978,7 +138018,7 @@ impl Network {
                 // they go through `send_bytes` as plain packets, never left to a codec thread to
                 // send nor taken from a copy translated for another client. Asked again for each
                 // chunk, as a call for what was sent before it may have turned one on (CAL-2072).
-                let hooked_chunks = con.hooks.translator != none or (self.net_hooks.out_version != 0 and self.hooked_now(mut con, ClientboundLevelChunkWithLight.id(State.Play)))
+                let hooked_chunks = con.hooks.translator != none or self.hooked_now(mut con, ClientboundLevelChunkWithLight.id(State.Play))
                 let private_chunk = private_chunks or hooked_chunks or faked
                 // A client sent custom blocks as vanilla ones, with no IDs of its own, is sent the
                 // copy the first such client's packet was translated to, while it's kept.
@@ -171609,7 +171649,7 @@ impl Network {
             // Zero-alloc direct wire framing when below compression threshold on plain `fast_play` connections.
             let chat_threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
             let chat_plain_cap = pid_len + 5usize + pass_tail.len()
-            let chat_fast_global = self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.net_hooks.intercepts_sends() and not self.link.recording() and not self.link.replaying() and not self.sending.contain_test and self.world.scoreboard.objectives.is_empty() and not filter_metadata(self.packet_items, State.Play, pid) and (chat_threshold < 0 or chat_plain_cap < usize.wrap(chat_threshold)) and chat_plain_cap + 16usize <= 2048usize
+            let chat_fast_global = self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.sends_seen() and not self.link.recording() and not self.link.replaying() and not self.sending.contain_test and self.world.scoreboard.objectives.is_empty() and not filter_metadata(self.packet_items, State.Play, pid) and (chat_threshold < 0 or chat_plain_cap < usize.wrap(chat_threshold)) and chat_plain_cap + 16usize <= 2048usize
             let fast_len_chat = self.fast_send.len()
             var fast_wire = List<u8>()
             if chat_fast_global {
@@ -189920,9 +189960,10 @@ impl Network {
         let client_ids = not translated and (mapped(con.hooks, self.net_hooks) or filter_metadata(self.packet_items, sent_now.0, sent_now.1))
         // In the middle of a plugin's call none can be called, so what one wants to see waits till
         // that's over, and what comes after it for the connection waits behind it (D3007).
-        if self.net_hooks.out_version != 0 or con.hooks.translator != none {
+        if self.net_hooks.out_version != 0 or con.hooks.translator != none or not con.call_hold.sends.is_empty() {
             let is_wanted = not unreplayed and (translator_sees(con) or (not translated and not plugins_own and self.hooked_now(mut con, sent_now.1) and not (self.world.settings.rig_gate and is_marker(shown))))
-            if self.waits_for_call(mut con, is_wanted) {
+            let for_world = is_wanted and self.world_hears(con, sent_now.1)
+            if self.waits_for_call(mut con, is_wanted, for_world) {
                 let source = self.presentation_source
                 self.hold(mut con, HeldSend { packet: shown, state: sent_now.0, translated: translated, plugins_own: plugins_own, unreplayed: unreplayed, client_ids: client_ids, replay_check: replay_check, source: source, display_blocks: display_blocks, display_evicted: display_evicted })
                 return
@@ -189936,12 +189977,60 @@ impl Network {
     // Whether what's sent to `con` next waits: a plugin's call is under way, and a plugin wants it,
     // `is_wanted`, or something waits already, which it goes behind. Where the call is over, what
     // waited goes first (D3007).
-    fn waits_for_call(mut self, con: mut Connection, is_wanted: bool) -> bool {
+    //
+    // What a plugin granted `whole_world` wants waits for the next flush, `for_world`: its handler may read
+    // entities, and the server sends most of what's about one while that entity or its level's are out of
+    // their place (D3010).
+    fn waits_for_call(mut self, con: mut Connection, is_wanted: bool, for_world: bool = false) -> bool {
         let is_behind = not con.call_hold.sends.is_empty()
         if con.call_hold.letting_go or not (is_wanted or is_behind) { return false }
         if self.amid_plugin_call() { return true }
+        if for_world {
+            con.call_hold.for_world = true
+            self.world_holds = true
+        }
+        if con.call_hold.for_world { return true }
         if is_behind { self.send_held(mut con) }
         return false
+    }
+
+    // Whether a plugin that reads the world as it's called for a packet hears of `pid` going to `con` (D3010).
+    fn world_hears(self, con: Connection, pid: i32) -> bool {
+        if con.outbound != State.Play { return false }
+        let d = self.driver.value else return false
+        if not d.host.whole_world() { return false }
+        return self.net_hooks.who_hears(con.hooks, PROTOCOL_STATE_PLAY, pid).any(|p| d.host.plugins[usize(p)].whole())
+    }
+
+    // Whether what's sent may be a plugin's to see, or go behind what waits for one, so it can't be framed
+    // once for every client (D3010).
+    fn sends_seen(self) -> bool {
+        return self.net_hooks.intercepts_sends() or not self.call_holds.is_empty()
+    }
+
+    // Whether every level's entities are in `entities`.
+    fn entities_home(self) -> bool {
+        for e in self.entities {
+            let held = e else return false
+            if held.value == none { return false }
+        }
+        return true
+    }
+
+    // Lends the packet's calls that follow the world, and says whether it did, for `take_packet_world`
+    // (D3010). `con` is out of its place meanwhile, where what's asked of its player finds it.
+    fn lend_packet_world(mut self, con: Connection) -> bool {
+        let at = unsafe { u64(addr_of(mut self).addr()) }
+        let d = mut self.driver.value else return false
+        if con.outbound != State.Play or not d.host.whole_world() { return false }
+        d.packet_world = some(PacketWorld { at: at })
+        self.out_conns.push(conn_address(con))
+        return true
+    }
+
+    fn take_packet_world(mut self) {
+        _ = self.out_conns.pop()
+        if let d = mut self.driver.value { d.packet_world = none }
     }
 
     fn hold(mut self, con: mut Connection, send: own HeldSend) {
@@ -189962,7 +190051,11 @@ impl Network {
     // Whether closing `con` waits for what it's to be sent first, once the plugin's call under way is
     // over. Where none is, that goes now (D3007).
     fn close_waits(mut self, con: mut Connection, lingers: bool) -> bool {
-        if con.call_hold.sends.is_empty() or con.gone or not self.waits_for_call(mut con, false) { return false }
+        if con.call_hold.sends.is_empty() or con.gone or con.call_hold.letting_go { return false }
+        if not self.amid_plugin_call() {
+            self.send_held(mut con)
+            return false
+        }
         con.call_hold.closes = some(lingers)
         return true
     }
@@ -190002,6 +190095,7 @@ impl Network {
         self.unreplayed = was_unreplayed
         con.call_hold.sends.clear()
         con.call_hold.letting_go = false
+        con.call_hold.for_world = false
         let lingers = closes else return
         if con.closing { return }
         self.notify_translator_closed(mut con)
@@ -190012,7 +190106,8 @@ impl Network {
 
     // Sends what waits for every connection, where no plugin's call is under way (D3007).
     fn send_all_held(mut self) {
-        if self.call_holds.is_empty() or self.amid_plugin_call() { return }
+        if self.call_holds.is_empty() or self.amid_plugin_call() or (self.world_holds and not self.entities_home()) { return }
+        self.world_holds = false
         // What a plugin does as it's called for one of them can have others wait. Those that never
         // end go with the next flush.
         var out = List<Conn>()
@@ -190244,7 +190339,9 @@ impl Network {
         let body = r.rest()
         con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
         let prev_info = self.bind_net_conn(con)
+        let is_lent = self.lend_packet_world(con)
         let kept_opt = self.net_hooks.intercept_out_with(mut self.driver.value, mut con.hooks, state, u32.wrap(pid), body)
+        if is_lent { self.take_packet_world() }
         self.restore_net_conn(prev_info)
         let kept = kept_opt else return none
         if not self.net_hooks.replaced_last() {
@@ -191179,7 +191276,7 @@ impl Network {
     // player's tick moves it, goes in a write of its own at the tick's end (CAL-302).
     fn flush_one_batched(mut self, con: mut Connection, flush_net: bool) {
         self.drain_fast_send(mut con)
-        if not self.call_holds.is_empty() { _ = self.waits_for_call(mut con, false) }
+        if not con.call_hold.sends.is_empty() and not self.amid_plugin_call() and (not con.call_hold.for_world or self.entities_home()) { self.send_held(mut con) }
         if not con.listed {
             return
         }
@@ -200517,17 +200614,17 @@ fn takes_framed(con: Connection) -> bool {
 }
 
 // Whether a plugin's interception on for `con` intercepts the packet `pid` it's sent now, which
-// `send_bytes` runs it on (CAL-2072). With no clientbound interception, one test.
+// `send_bytes` runs it on (CAL-2072). With no clientbound interception, two tests.
 fn hooked_out(hooks: NetHooks, con: Connection, pid: i32) -> bool {
     if con.hooks.translator != none {
         return true
     }
-    if hooks.out_version == 0 {
-        return false
-    }
-    // What waits for a plugin's call to be over goes first (D3007).
+    // What waits for a plugin goes first, also where none intercepts any more (D3007, D3010).
     if not con.call_hold.sends.is_empty() {
         return true
+    }
+    if hooks.out_version == 0 {
+        return false
     }
     let state = out_state(con) else return false
     return hooks.sends_hooked(con.hooks, state, pid)
@@ -200694,7 +200791,7 @@ struct Fanout {
     global_slow: bool
     link_live: bool
     hooks_active: bool
-    // Whether a plugin intercepts packets the server sends, whichever they are.
+    // Whether a plugin intercepts packets the server sends, whichever they are, or some wait for one.
     intercepting: bool
     replay_check: bool
     threshold: i32
@@ -204572,6 +204669,42 @@ fn packets_wait_for_a_plugins_call() {
     assert(after == ["ask", "9", "2", "3", "5 one", "6 two", "4", "5", "6"], "what it's sent after the call: {after}")
     let ended = server.take_conn(slot)!
     assert(ended.player.next_chat_index == 7 and ended.call_hold.sends.is_empty() and server.call_holds.is_empty())
+}
+
+// Where the plugin that wanted what waits stops meanwhile, what's framed once for every client still goes
+// behind it, whichever way it's sent (D3010).
+@test
+fn framed_packets_go_behind_what_waits() {
+    let net = Net.new()!
+    let (network, slot, client) = ticking_pair(net)
+    var server = network
+    with_doorman(mut server)
+    server.loading_for_plugin = true
+    var con = server.take_conn(slot)!
+    var tr = Tracker.of_player(tracked_body(con), 0.0f32, none)
+    tr.add_viewer(2, slot)
+    server.system_message(mut con, Component.literal("one"))
+    server.put_conn(slot, con)
+    server.set_net_hooks(NetHooks())
+    server.sync_fast_send_slot(slot)
+    server.send_to_viewers(tr, a_health(1))
+    server.send_to_viewers_batch(tr, [a_health(2), a_health(3)])
+    server.send_to_seen([2], a_health(4))
+    server.broadcast(a_health(5))
+    let shared = server.take_conn(slot)!
+    var held = shared
+    server.send_shared(mut held, Shared(a_health(6)))
+    server.put_conn(slot, held)
+    assert(server.calls_held == 7, "{server.calls_held} packets wait")
+    server.loading_for_plugin = false
+    let got = told_client(mut server, net, client, 7)
+    assert(got == ["one", "1", "2", "3", "4", "5", "6"], "{got}")
+    assert(server.call_holds.is_empty())
+    // With nothing left that waits, they're framed for all again.
+    server.sync_fast_send_slot(slot)
+    server.send_to_viewers(tr, a_health(7))
+    assert(server.calls_held == 7 and not server.sends_seen(), "one still waits")
+    assert(told_client(mut server, net, client, 1) == ["7"])
 }
 
 // What's sent next goes behind what waited, with no flush between them. A connection closed during the call

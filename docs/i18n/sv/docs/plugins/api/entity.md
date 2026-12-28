@@ -15,7 +15,7 @@ En entitets position, rörelse, hälsa och flaggor. Spelare serveras överallt. 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 40 | 1.0 | region, server, live | ingen | `core` | versionstålig |
+| 40 | 1.0 | region, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -172,7 +172,7 @@ En entitets fullständiga NBT, som `/data get entity` visar den.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 48 | 1.0 | region, server, live | ingen | `core` | versionstålig |
+| 48 | 1.0 | region, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_nbt_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -342,7 +342,7 @@ Världen en entitet är i. Fungerar även för en spelares entitet.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.20 | region, server, live | ingen | `core` | versionstålig |
+| 280 | 1.20 | region, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out);
@@ -360,7 +360,7 @@ En inläst entitet i valfri värld, efter dess UUID. En spelares UUID ger spelar
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.20 | server | ingen | `core` | versionstålig |
+| 281 | 1.20 | net, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
@@ -378,7 +378,7 @@ Vad en entitet är just nu som inte står i dess sparade data, även en spelare,
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 550 | 1.60 | server | ingen | `core` | versionstålig |
+| 550 | 1.60 | net, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -396,7 +396,7 @@ Ett av en entitets attribut, även en spelares, som en NBT-compound: `base`, `va
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 551 | 1.60 | server | ingen | `core` | versionstålig |
+| 551 | 1.60 | net, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -415,7 +415,7 @@ Resultat: `bytes`. NBT-compounden.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 552 | 1.60 | server | ingen | `core` | versionstålig |
+| 552 | 1.60 | net, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -433,7 +433,7 @@ Gör något med en entitet, även en spelare, direkt, så att nästa anrop läse
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 553 | 1.60 | server | `world_write` | `core` | versionstålig |
+| 553 | 1.60 | net, server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);

@@ -64,7 +64,9 @@ fn announced(data: List<u8>, channel: str) -> bool {
 
 ## net 作用域 {#the-net-scope}
 
-数据包、配置任务和自定义负载调用在 net 作用域中运行，使用 `NetCtx`，在网络线程处理连接时运行。它们位于所有区域之外：参考文档中未列出 net 作用域的调用（如任何世界、实体或物品栏调用）会以 `wrong_scope` 失败。玩家查找可用，针对的是游戏刻开始时在线的玩家。
+数据包、配置任务和自定义负载调用在 net 作用域中运行，使用 `NetCtx`，在网络线程处理连接时运行。它们位于所有区域之外：参考文档中未列出 net 作用域的调用（如任何方块或物品栏调用）会以 `wrong_scope` 失败。玩家查找可用，针对的是游戏刻开始时在线的玩家。
+
+获得 `whole_world` 的插件，其数据包调用还可以读取所有世界的实体：`entity_by_uuid`、`entity_snapshot`、`entity_world`、`entity_body`、`entity_attribute`、`entity_nbt_read`、`player_entity`、`world_entities`，以及使用 `get_data`、`get_state` 或 `get_synced` 的 `entity_act`。对其他任何插件，这些调用会以 `wrong_scope` 失败。调用读到的是它运行时实体的状态，但玩家的快照来自游戏刻开始时；调用不能更改任何内容。为了让此时每个实体都在原位，如果这样的插件拦截了服务器在 play 状态下发送的数据包，该数据包会等到服务器在同一游戏刻内下一次刷新连接时才发出，之后发往该连接的所有内容也都排在它后面等待。自数据包创建以来，实体可能已经改变，或已不存在。
 
 在 net 调用中，句柄 `Connection { raw: 0x0900000000000000 }` 指代本次调用所针对的连接。该连接自己的有效句柄也可以使用。其他任何连接都会以 `stale_handle` 失败。
 
