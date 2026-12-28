@@ -69,7 +69,7 @@ Nur die globale Instanz kann `async_udp_listen` und `async_tcp_listen` starten. 
 | `async_cancel(op)` | Bricht einen Vorgang ab oder schließt einen Socket. Später eintreffende Ergebnisse verwirft der Host. Verwende dafür `kit.cancel_io`. | `stale_handle` bei einem abgelaufenen Handle. `not_found` bei einem Vorgang eines anderen Plugins. |
 | `async_wait(timeout_ms)` | Hält den Server auf, bis eine Operation des Plugins ein Ergebnis oder einer seiner Sockets eine Nachricht hat oder die Zeit abgelaufen ist, und sagt, was davon eingetreten ist. `async_result` liest es dann, bis das Plugin erneut wartet oder die nächste Zustellung kommt. `@io` wird dafür nicht aufgerufen. Ein Ergebnis für ein anderes Plugin bleibt bis zur Zustellung liegen. Warten können nur die globale Instanz eines WebAssembly-Plugins, Aufrufe für den ganzen Server und Handler von `"player_login"`. Erfordert [`hold_tick`](capabilities-and-budgets.md#plugins-that-may-be-slow), das die Dauer begrenzt. | `unsupported` in einem nativen Plugin. Abgelaufene Zeit ist kein Fehler: `end` sagt es. |
 | `between_ask()` | Bittet um einen `@on_between`-Aufruf, sobald [zwischen zwei Ticks](#between-two-ticks) Zeit ist. Eine weitere Bitte, bevor er kommt, ändert nichts. | `unsupported` ohne `between_ticks = true` in `plugin.toml`. |
-| `between_left()` | Wie viele Mikrosekunden die Runde zwischen zwei Ticks noch dauern darf. In jedem anderen Aufruf 0. | |
+| `between_left()` | Wie viele Mikrosekunden die Runde zwischen zwei Ticks noch dauern darf. In einem Tick: wie lange das Plugin noch mit [Arbeit, die warten kann](#work-that-can-wait), weitermachen darf. | |
 
 Alle Plugins teilen sich einen Thread für SQL-Anweisungen. Pro Anweisung stehen daher höchstens 500 ms CPU-Zeit und insgesamt 5 Sekunden zur Verfügung. Überschreitet eine Anweisung eines dieser Limits, schlägt sie mit `interrupted` fehl. Sende innerhalb einer Transaktion als Nächstes `ROLLBACK`. Hat SQLite die Transaktion bereits zurückgesetzt, schlägt auch dieser Aufruf fehl, was in diesem Fall harmlos ist.
 
@@ -88,6 +88,10 @@ Nach den `@io`-Handlern ruft der Server die `@on_between`-Funktion des Plugins a
 - Eine Runde, also die `@io`-Handler und `@on_between` zusammen, darf 10 ms dauern. `between_left` sagt, wie viel davon übrig ist. Alle Plugins zusammen haben zwischen zwei Ticks 30 ms. Was eine Runde darüber hinaus braucht, fehlt den nächsten.
 - Zwischen zwei Runden verarbeitet der Server die Pakete der Spieler. Die Welt kann sich seit der letzten also geändert haben. Aufgaben, Datagramme an einen UDP-Listener und eine Verbindung zu einem TCP-Port, an dem keine andere offen ist, kommen weiterhin mit dem Tick.
 - Ein Server, dessen Ticks ihre vollen 50 ms brauchen, hat dazwischen keine Zeit. Ergebnisse kommen dann zu Beginn des nächsten Ticks, wie ohne diesen Schlüssel.
+
+### Arbeit, die warten kann {#work-that-can-wait}
+
+Ein Plugin, das viel zu berechnen hat, kann das in Schritten tun und nach jedem `between_left` prüfen. Zwischen zwei Ticks ist das der Rest der Runde. In einem Tick ist es der Rest der 5 ms, die alle Plugins zusammen für solche Arbeit haben. So geht es auch auf einem Server ein wenig weiter, der zwischen den Ticks keine Zeit hat. Bei 0 hebt das Plugin den Rest für später auf und fordert mit `between_ask` eine Runde an. Vor dem ersten Tick gibt es keine Grenze, und die Antwort ist eine große Zahl.
 
 ## Aufzeichnung und Wiedergabe {#recording-and-replay}
 

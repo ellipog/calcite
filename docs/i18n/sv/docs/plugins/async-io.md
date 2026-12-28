@@ -69,7 +69,7 @@ Bara den globala instansen kan starta `async_udp_listen` och `async_tcp_listen`.
 | `async_cancel(op)` | Avbryter en åtgärd eller stänger en socket. Ett resultat som kommer efteråt kastas. `kit.cancel_io` omsluter det. | `stale_handle` när den är borta. `not_found` för en annan plugins åtgärd. |
 | `async_wait(timeout_ms)` | Håller upp servern tills en av pluginets åtgärder har ett resultat eller en av dess socketar ett meddelande, eller tills tiden är slut, och säger vilken. `async_result` läser det sedan, tills pluginet väntar igen eller till nästa insamling. `@io` anropas inte för det. Ett resultat för ett annat plugin ligger kvar till insamlingen. Bara den globala instansen av ett WebAssembly-plugin, anrop som når hela servern och hanterare av `"player_login"` kan vänta. Kräver [`hold_tick`](capabilities-and-budgets.md#plugins-that-may-be-slow), som begränsar hur länge. | `unsupported` i ett native plugin. Att tiden tar slut är inget fel: `end` säger till. |
 | `between_ask()` | Ber om ett `@on_between`-anrop så snart det finns tid [mellan två tick](#between-two-ticks). Att be igen innan det kommer ändrar ingenting. | `unsupported` utan `between_ticks = true` i `plugin.toml`. |
-| `between_left()` | Hur många mikrosekunder turen mellan två tick fortfarande får ta. 0 i alla andra anrop. | |
+| `between_left()` | Hur många mikrosekunder turen mellan två tick fortfarande får ta. I en tick: hur länge pluginen får hålla på med [arbete som kan vänta](#work-that-can-wait). | |
 
 Alla pluginer delar tråden som kör satserna, så varje sats kan använda 500 ms processortid och ta 5 sekunder totalt. En som går över någon av gränserna misslyckas med `interrupted`. Skicka `ROLLBACK` härnäst om du är i en transaktion. Om SQLite redan har rullat tillbaka den misslyckas det utan att göra skada.
 
@@ -88,6 +88,10 @@ Efter `@io`-funktionerna anropar servern pluginens `@on_between`-funktion, `fn n
 - En tur, alltså `@io`-funktionerna och `@on_between` tillsammans, får ta 10 ms, och `between_left` säger hur mycket som är kvar. Alla pluginer har tillsammans 30 ms mellan två tick. Det som en tur tar för mycket dras av från de nästa.
 - Servern hanterar spelarnas paket mellan två turer, så världen kan ha ändrats sedan sist. Uppgifter, datagram till en UDP-lyssnare och en anslutning till en TCP-port som inte har någon annan öppen kommer fortfarande med ticken.
 - En server vars tick tar alla sina 50 ms har ingen tid mellan dem. Då kommer resultaten i början av nästa tick, som utan nyckeln.
+
+### Arbete som kan vänta {#work-that-can-wait}
+
+En plugin som har mycket att räkna ut kan göra det i steg och titta på `between_left` efter varje. Mellan två tick är det vad som är kvar av turen. I en tick är det vad som är kvar av de 5 ms som alla pluginer tillsammans har för sådant arbete, så det går framåt lite även på en server som inte har någon tid mellan tickarna. Vid 0 sparar pluginen resten till senare och ber om en tur med `between_ask`. Före den första ticken finns ingen gräns, och svaret är ett stort tal.
 
 ## Inspelning och uppspelning {#recording-and-replay}
 

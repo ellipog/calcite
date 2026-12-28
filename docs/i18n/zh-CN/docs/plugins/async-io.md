@@ -69,7 +69,7 @@ pub fn loaded(ctx: GlobalCtx, r: IoResult) ! AbiError {
 | `async_cancel(op)` | 取消一个操作或关闭一个套接字。之后到达的结果会被丢弃。`kit.cancel_io` 对其进行了封装。 | 操作已不存在时返回 `stale_handle`。操作属于其他插件时返回 `not_found`。 |
 | `async_wait(timeout_ms)` | 让服务器停下等待，直到插件的某个操作有了结果、某个套接字收到消息，或时间已到，并说明是哪一种。之后可用 `async_result` 读取，直到插件再次等待或下一次收集。不会为它调用 `@io`。其他插件的结果留到收集时。只有 WebAssembly 插件的全局实例、可触及整个服务器的调用以及 `"player_login"` 的处理函数才能等待。需要 [`hold_tick`](capabilities-and-budgets.md#plugins-that-may-be-slow)，它也限制等待多久。 | 原生插件中返回 `unsupported`。时间用尽不算失败：`end` 会说明。 |
 | `between_ask()` | 请求在[两个游戏刻之间](#between-two-ticks)一有时间就调用 `@on_between`。在调用到来之前再次请求不会有任何变化。 | `plugin.toml` 中没有 `between_ticks = true` 时返回 `unsupported`。 |
-| `between_left()` | 两个游戏刻之间的这一轮还能用多少微秒。在其他任何调用中为 0。 | |
+| `between_left()` | 两个游戏刻之间的这一轮还能用多少微秒。在游戏刻中，表示插件还能用多久来做[可以等待的工作](#work-that-can-wait)。 | |
 
 所有插件共用执行语句的线程，因此每条语句最多可使用 500 毫秒的 CPU 时间，总耗时最多 5 秒。超过任一限制的语句会以 `interrupted` 失败。如果当时在事务中，接下来请发送 `ROLLBACK`。若 SQLite 已经回滚了该事务，这条语句会失败，但没有害处。
 
@@ -88,6 +88,10 @@ pub fn loaded(ctx: GlobalCtx, r: IoResult) ! AbiError {
 - 一轮（`@io` 处理函数加上 `@on_between`）最多可用 10 ms，`between_left` 会说明还剩多少。所有插件在两个游戏刻之间共有 30 ms。一轮超出的时间会从之后的轮次中扣除。
 - 服务器在两轮之间处理玩家的数据包，因此世界可能与上一轮时不同。任务、发给 UDP 监听器的数据报，以及连到没有其他连接的 TCP 端口的连接，仍随游戏刻到来。
 - 如果服务器的游戏刻用满了 50 ms，两刻之间就没有时间。这时结果会在下一个游戏刻开始时到达，与没有此键时相同。
+
+### 可以等待的工作 {#work-that-can-wait}
+
+需要大量计算的插件可以分步进行，并在每一步之后查看 `between_left`。在两个游戏刻之间，它是这一轮剩余的时间。在游戏刻中，它是所有插件每刻共有的 5 ms 中剩余的时间，因此即使服务器在两刻之间没有空闲，工作也能推进一点。为 0 时，把剩下的留到以后，并用 `between_ask` 请求一轮。第一刻之前没有限制，返回一个很大的数。
 
 ## 录制与回放 {#recording-and-replay}
 

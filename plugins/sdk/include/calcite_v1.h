@@ -5435,7 +5435,10 @@ CALCITE_V1_IMPORT("chunks_load") int32_t calcite_v1_chunks_load(uint64_t ctx, ui
 CALCITE_V1_IMPORT("between_ask") int32_t calcite_v1_between_ask(uint64_t ctx);
 /* How much longer the `between` call may go on, as recorded in the input log. A plugin with more
  * to do than fits looks at this between its steps, and then asks for another call. What it takes
- * beyond that comes off its later calls. 0 in any other call. (ID 631)
+ * beyond that comes off its later calls. In a tick it says how much longer the plugin may go on
+ * with work that could as well wait for the time between ticks: all plugins together have 5 ms for
+ * that in each tick. Before the first tick there's no such limit, and the answer is a large
+ * number. (ID 631)
  */
 CALCITE_V1_IMPORT("between_left") int32_t calcite_v1_between_left(uint64_t ctx);
 /* Looks at one argument of a command, for a plugin that reads its commands itself. `read` says how

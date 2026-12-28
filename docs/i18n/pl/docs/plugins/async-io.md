@@ -69,7 +69,7 @@ Tylko instancja globalna może uruchomić `async_udp_listen` i `async_tcp_listen
 | `async_cancel(op)` | Anuluje operację lub zamyka gniazdo. Host odrzuca wyniki, które nadejdą później. W SDK służy do tego funkcja `kit.cancel_io`. | `stale_handle`, jeśli uchwyt wygasł. `not_found`, jeśli operacja należy do innej wtyczki. |
 | `async_wait(timeout_ms)` | Wstrzymuje serwer, dopóki jedna z operacji wtyczki nie ma wyniku, jedno z jej gniazd wiadomości lub nie minie czas, i informuje, co nastąpiło. `async_result` odczytuje to potem, dopóki wtyczka nie zaczeka ponownie lub nie nadejdzie następne zebranie wyników. `@io` nie jest dla niego wywoływane. Wynik dla innej wtyczki czeka na zebranie. Czekać mogą tylko instancja globalna wtyczki WebAssembly, wywołania dla całego serwera i funkcje obsługi `"player_login"`. Wymaga [`hold_tick`](capabilities-and-budgets.md#plugins-that-may-be-slow), które ogranicza czas. | `unsupported` we wtyczce natywnej. Upływ czasu nie jest błędem: informuje o nim `end`. |
 | `between_ask()` | Prosi o wywołanie `@on_between`, gdy tylko znajdzie się czas [między dwoma tickami](#between-two-ticks). Ponowna prośba, zanim nastąpi, niczego nie zmienia. | `unsupported` bez `between_ticks = true` w `plugin.toml`. |
-| `between_left()` | Ile mikrosekund może jeszcze potrwać tura między dwoma tickami. W każdym innym wywołaniu 0. | |
+| `between_left()` | Ile mikrosekund może jeszcze potrwać tura między dwoma tickami. W ticku: jak długo wtyczka może jeszcze wykonywać [pracę, która może poczekać](#work-that-can-wait). | |
 
 Wszystkie wtyczki wykonują instrukcje SQL w jednym wspólnym wątku. Dlatego jedna instrukcja może wykorzystać do 500 ms czasu procesora, a jej wykonanie może trwać łącznie do 5 sekund. Przekroczenie któregokolwiek z tych limitów powoduje błąd `interrupted`. Jeśli trwa transakcja, jako następną instrukcję wyślij `ROLLBACK`. Jeśli SQLite już wycofał transakcję, ta instrukcja również zwróci błąd, ale nie będzie to miało żadnych konsekwencji.
 
@@ -88,6 +88,10 @@ Po funkcjach obsługi `@io` serwer wywołuje funkcję `@on_between` wtyczki, `fn
 - Jedna tura, czyli funkcje obsługi `@io` i `@on_between` razem, może trwać 10 ms, a `between_left` podaje, ile z tego zostało. Wszystkie wtyczki razem mają 30 ms między dwoma tickami. Czas przekroczony przez turę jest odejmowany od następnych.
 - Między dwiema turami serwer obsługuje pakiety graczy, więc świat mógł się zmienić od ostatniej. Zadania, datagramy do gniazda nasłuchującego UDP oraz połączenie z portem TCP, na którym żadne inne nie jest otwarte, nadal przychodzą z tickiem.
 - Serwer, którego ticki zajmują całe 50 ms, nie ma między nimi czasu. Wyniki przychodzą wtedy na początku następnego ticka, tak jak bez tego klucza.
+
+### Praca, która może poczekać {#work-that-can-wait}
+
+Wtyczka, która ma dużo do obliczenia, może robić to krokami i po każdym sprawdzać `between_left`. Między dwoma tickami to czas, który został z tury. W ticku to reszta z 5 ms, które wszystkie wtyczki razem mają na taką pracę, więc posuwa się ona trochę nawet na serwerze, który nie ma czasu między tickami. Przy 0 wtyczka odkłada resztę na później i prosi o turę za pomocą `between_ask`. Przed pierwszym tickiem nie ma limitu, a odpowiedzią jest duża liczba.
 
 ## Nagrywanie i odtwarzanie {#recording-and-replay}
 
