@@ -13,6 +13,8 @@ module storage.region
 import resources.identifier.{Identifier}
 import server.log.{Entry}
 import storage.world.{replace_file, temp_path}
+import std.c.{CLibrary}
+import std.env.{os}
 import std.fs.{File, FsError, is_file, list, metadata, open, read, read_part, remove_file, rename_synced, write, write_parts}
 import std.lz4.{Error as Lz4Error, compress_into as lz4_compress, decompress_into as lz4_decompress}
 import std.path.{parent_dir}
@@ -597,6 +599,8 @@ pub struct RegionFile {
     file: File? = none
     // Whether it's been written since it was opened or a sync of it worked, so closing it syncs it.
     written: bool = false
+    // Whether the last write or clear got as far as the header.
+    pointed: bool = false
     // Each chunk's place, its first sector shifted left by 8 and its sector count, or 0 for
     // none, by `x + z * 32` in the region.
     offsets: List<i32>
@@ -841,26 +845,28 @@ impl RegionFile {
         // Each large chunk's bytes, in a file of their own until the header has its place, and where it
         // goes then. A write that fails before that removes them, where vanilla leaves them: on a full
         // disk they'd take the room that what comes next needs (CAL-2940). From then on they may be the
-        // chunk's only copy.
+        // chunk's only copy. What was written past the file's end goes too, for the same reason.
         var moved: List<(String, String)> = []
-        var pointed = false
-        match self.write_moving(mut pending, now, sync, mut moved, mut pointed, mut lines) {
+        self.pointed = false
+        let size = self.size
+        match self.write_moving(mut pending, now, sync, mut moved, mut lines) {
             ok => {},
             err(e) => {
-                if not pointed {
+                if not self.pointed {
                     for (temporary, _) in moved {
                         match remove_file(temporary) {
                             ok => {},
                             err(_) => {},
                         }
                     }
+                    if self.cut_to(size) { self.size = size }
                 }
                 fail e
             },
         }
     }
 
-    fn write_moving(mut self, pending: mut List<(ChunkPos, List<u8>)>, now: i32, sync: bool, moved: mut List<(String, String)>, pointed: mut bool, lines: mut List<Entry>) ! FsError {
+    fn write_moving(mut self, pending: mut List<(ChunkPos, List<u8>)>, now: i32, sync: bool, moved: mut List<(String, String)>, lines: mut List<Entry>) ! FsError {
         self.ensure_external_files()
         var raw_off = List<u64>()
         var raw_padded = List<usize>()
@@ -1038,7 +1044,7 @@ impl RegionFile {
         if let e = write_err {
             fail e
         }
-        pointed = true
+        self.pointed = true
         try self.write_header(sync)
         for (temporary, external) in moved { try rename_synced(temporary, external) }
         for (ei, at, external) in gone {
@@ -1066,6 +1072,7 @@ impl RegionFile {
         self.ensure_external_files()
         self.offsets[i] = 0
         self.timestamps[i] = now
+        self.pointed = true
         try self.write_header(sync)
         if self.has_external(i) {
             try remove_if_there(self.external_path(pos))
@@ -1086,6 +1093,12 @@ impl RegionFile {
     /// Whether something was written that no sync of the file covers.
     pub fn is_late(self) -> bool {
         return self.written
+    }
+
+    /// Whether the last write or clear got as far as the header. One that failed after that can't be told from
+    /// one that worked by reading the file again: what's there may not be on the disk.
+    pub fn is_pointed(self) -> bool {
+        return self.pointed
     }
 
     /// Pads the file to whole sectors, syncs it and closes it, as vanilla does when it closes one.
@@ -1150,6 +1163,14 @@ impl RegionFile {
             return
         }
         try write_parts(self.path, parts, sync)
+    }
+
+    // Takes what's past the first `size` bytes off the file, where it's longer, and says whether it did. Where
+    // that fails it stays, as nothing points at it.
+    fn cut_to(self, size: i64) -> bool {
+        let file = self.file else return false
+        let ok(now) = file.size() else return false
+        return i64.wrap(now) > size and set_length(file.raw(), size)
     }
 
     fn file_size(self) -> i64 ! FsError {
@@ -1637,4 +1658,26 @@ fn put_int(out: mut List<u8>, v: i32) {
 // custom one, 127 (CAL-1128).
 fn known_version(id: u8) -> bool {
     return Compression.from_id(id) != none or id == 127
+}
+
+// Makes the open file `handle` `size` bytes long, and says whether that worked: `ftruncate`, and on Windows
+// `SetFileInformationByHandle` with `FileEndOfFileInfo`. std.fs can't yet.
+fn set_length(handle: i64, size: i64) -> bool {
+    let name = if os() == "windows" { "kernel32.dll" } else if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" }
+    let lib = match unsafe { CLibrary.open(name) } {
+        ok(l) => l,
+        err(_) => return false,
+    }
+    let worked = unsafe {
+        if os() == "windows" {
+            let end: List<i64> = [size]
+            let f = lib.symbol("SetFileInformationByHandle").to_fn<extern "C" fn(usize, i32, *const i64, u32) -> i32>()
+            f(usize.wrap(handle), 6, end.as_ptr(), 8) != 0
+        } else {
+            let f = lib.symbol("ftruncate").to_fn<extern "C" fn(i32, i64) -> i32>()
+            f(i32.wrap(handle), size) == 0
+        }
+    }
+    unsafe { lib.close() }
+    return worked
 }
