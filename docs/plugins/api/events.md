@@ -484,7 +484,7 @@ An explosion is about to break blocks and hurt entities. Cancelling stops all of
 
 ## entity_target
 
-A mob is choosing a new target. The server doesn't fire this event yet.
+A mob is choosing a new target.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -1282,7 +1282,7 @@ This event runs before a player launches an arrow, crossbow rocket, thrown potio
 
 ## recipe_book_place
 
-A player picked a recipe in the recipe book, so the server is about to move their items into the crafting grid or furnace they have open. It comes even where they have too few items and would only see what's missing. Cancelling moves nothing. No `inventory_click` comes for it.
+A player picked a recipe in the recipe book, so the server is about to move their items into the crafting grid or furnace they have open. It comes even where they have too few items and would only see what's missing. Cancelling moves nothing. No `inventory_click` comes for it. It comes for a `crafting_transfer` too, when the player has the items and they make a recipe.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -1294,3 +1294,20 @@ A player picked a recipe in the recipe book, so the server is about to move thei
 | `inventory` | [`handle:inventory`](README.md#handles) | no | The open inventory. |
 | `recipe` | `str` | no | The recipe's ID. |
 | `all` | `bool` | no | Whether they asked for as many as fit, with a shift-click. |
+
+## player_attack_block
+
+A player left-clicked a block: they start to dig it, or break it at once in creative or where it breaks in one hit. Asked before anything happens to it, so before a note block plays, redstone ore lights up or a tool's hit effects run, and before `player_break_check`. Cancelling leaves the block as it is and ends the dig, so holding the button on doesn't break it either; the block and what's in it, such as a sign's text, are sent to the player again. Not asked for a block out of reach, in spawn protection or past the world border, for one a protection box keeps them from breaking or one hidden from them, or where adventure mode doesn't let them break it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 85 | 1.41 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world they're in. |
+| `pos` | `block_pos` | no | The block. |
+| `face` | [`enum:Face`](types.md#face) | no | The face clicked. |
+| `state` | `u32` | no | Its runtime block-state ID. |
+| `item` | `item` | no | The item in the main hand, left out if empty. Optional. |

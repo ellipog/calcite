@@ -1,15 +1,18 @@
 /// The recipe book filling a grid, told to plugins as `recipe_book_place` before anything moves
 /// (CAL-3331): a plugin refuses it, in the inventory's own grid and in a furnace, and nothing moves;
-/// one it allows is placed as ever; and no `inventory_click` comes for either.
+/// one it allows is placed as ever; and no `inventory_click` comes for either. Another plugin's
+/// `crafting_transfer` asks it the same way, and tells its client whether it was done (CAL-3330).
 module test.plugin_recipe_book
 
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
+import protocol.common.{ServerboundCustomPayload}
 import protocol.play.{ServerboundPlaceRecipe}
 import protocol.ids.{packet_names}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
+import resources.identifier.{Identifier}
 import server.i18n.{Locale}
 import std.crypto.{RsaKey}
 import std.env.{variable}
@@ -52,16 +55,48 @@ pub fn click(ctx: RegionCtx, e: Event) ! AbiError {
 }
 "#
 
+// Moves what its client asks for into the crafting table: whether as many as fit, then the moves.
+const MOVER: str = #"
+import calcite.{AbiError, CALL_KIND_MESSAGE, GlobalCtx, NetCtx, PROTOCOL_STATE_PLAY}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "mover", api: "1.37")
+pub struct Mover {
+    moves: Moves
+}
+
+pub struct Moves {}
+
+impl Part for Moves {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.channel_register(String("mover:move"), 1u32 << PROTOCOL_STATE_PLAY)
+        try ctx.channel_register(String("mover:done"), 1u32 << PROTOCOL_STATE_PLAY)
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        _ = target
+        if kind != CALL_KIND_MESSAGE { return none }
+        let ctx = NetCtx { token: token }
+        if data.is_empty() { return some(-1) }
+        return match ctx.crafting_transfer(data[1..].copy(), data[0] != 0, String("mover:done"), [7u8]) {
+            ok => some(0),
+            err(e) => some(e.code),
+        }
+    }
+}
+"#
+
 fn started(dir: String, runtime: String) -> Rig {
     let vanilla = load_vanilla_data()
-    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("locker")] }
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("locker"), String("mover")] }
     settings.budgets.tick_ms = 5000
     if runtime == "wasm" { settings.wasm = some(WasmConfig { allow_download: true }) }
     var host = PluginHost.start(settings, [])
     for n in host.take_notices() {
         if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
     }
-    assert(host.plugins.len() == 1 and host.plugins[0].runtime == runtime)
+    assert(host.plugins.len() == 2 and host.plugins.all(|p| p.runtime == runtime))
     host.bind_registries(vanilla.registries.copy())
     let net = Net.new()!
     var srv = open_server(vanilla, net, RsaKey.generate(1024), join(dir, "world"), true)
@@ -106,6 +141,28 @@ fn given(rig: mut Rig, at: usize, id: str) -> i32 {
 fn place(rig: mut Rig, at: usize, window: i32, recipe: i32, all: bool) {
     rig.send(at, packet(ServerboundPlaceRecipe { container_id: window, recipe: recipe, use_max: all }, State.Play))
     rig.tick_n(2)
+}
+
+// The client asks the mover for `moves`, as many sets as fit where `all`; whether it was told they
+// were made.
+fn asks(rig: mut Rig, at: usize, all: bool, moves: List<u8>) -> bool {
+    let from = rig.clients[at].play_bytes.copy()!.len()
+    var payload: List<u8> = [if all { 1u8 } else { 0u8 }]
+    payload.extend(moves)
+    rig.send(at, packet(ServerboundCustomPayload { channel: Identifier.parse("mover:move")!, payload: payload }, State.Play))
+    rig.tick_n(2)
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[at].play_bytes.copy()!
+    var told: bool? = none
+    for i in from..raw.len() {
+        let (number, bytes) = raw[i].copy()
+        if names[usize.wrap(number)] != "custom_payload" { continue }
+        var rd = Reader.new(bytes.copy())
+        if rd.string(32767)! != "mover:done" { continue }
+        assert(told == none and rd.left() == 2 and bytes[bytes.len() - 2] == 7, "one answer: {bytes}")
+        told = some(bytes[bytes.len() - 1] == 1)
+    }
+    return told ?? panic("the mover's client got no answer")
 }
 
 fn exercise(dir: String, runtime: String) {
@@ -156,6 +213,33 @@ fn exercise(dir: String, runtime: String) {
     let tabled = logged(mut rig)
     assert(tabled == ["place minecraft:stick all=true size=46", "place minecraft:stick all=false size=46"], "the table's recipes: {tabled}")
 
+    // The same moves from the mover's client, two planks in a column. One that makes nothing isn't
+    // asked about.
+    // The old table gives its planks back.
+    rig.console("setblock 2 -60 0 minecraft:air")
+    rig.tick()
+    rig.console("clear Steve")
+    rig.console("setblock 2 -60 0 minecraft:crafting_table")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:oak_planks 4")
+    rig.tick()
+    rig.send(steve, use_on(BlockPos { x: 2, y: -60, z: 0 }, 1))
+    rig.tick()
+    let again = rig.clients[steve].container
+    assert(again != 0 and again != table, "the second crafting table didn't open")
+    rig.send(steve, packet(ServerboundCustomPayload { channel: Identifier.parse("minecraft:register")!, payload: "mover:done".to_bytes() }, State.Play))
+    rig.tick()
+    _ = logged(mut rig)
+    assert(not asks(mut rig, steve, false, [37, 1, 1, 37, 9, 1]), "planks that make nothing were moved")
+    assert(logged(mut rig).is_empty(), "a transfer that can't be made was asked about")
+    assert(not asks(mut rig, steve, true, [37, 1, 1, 37, 4, 1]), "a refused transfer was made")
+    let held = answer(mut rig, "data get entity Steve Inventory")
+    assert(held.contains("count: 4"), "a refused transfer moved planks: {held}")
+    assert(asks(mut rig, steve, false, [37, 1, 1, 37, 4, 1]), "an allowed transfer wasn't made")
+    let left = answer(mut rig, "data get entity Steve Inventory")
+    assert(left.contains("count: 2") and not left.contains("count: 4"), "an allowed transfer didn't move 2 planks: {left}")
+    let transfers = logged(mut rig)
+    assert(transfers == ["place minecraft:stick all=true size=46", "place minecraft:stick all=false size=46"], "the transfers: {transfers}")
+
     // A furnace's, refused and allowed.
     let glass = given(mut rig, steve, "minecraft:glass")
     rig.console("clear Steve")
@@ -165,7 +249,7 @@ fn exercise(dir: String, runtime: String) {
     rig.send(steve, use_on(BlockPos { x: 2, y: -60, z: 0 }, 1))
     rig.tick()
     let window = rig.clients[steve].container
-    assert(window != 0 and window != table, "the furnace didn't open")
+    assert(window != 0 and window != again, "the furnace didn't open")
     _ = logged(mut rig)
     place(mut rig, steve, window, glass, true)
     let sand = answer(mut rig, "data get block 2 -60 0 Items")
@@ -188,13 +272,14 @@ pub fn main() {
     }
     let prebuilt = variable("CALCITE_RECIPE_BOOK_FIXTURES")
     let publish = "CALCITE_BUILD_RECIPE_BOOK_FIXTURES"
-    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["locker"]) {
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["locker", "mover"]) {
         let dir = temp_dir()!
         let plugins = join(dir.copy(), "plugins")
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
             assert(build_plugin(dir.copy(), "locker", String(LOCKER), "\"events\"", runtime == "wasm", "1.30"), "building locker needs calx")
+            assert(build_plugin(dir.copy(), "mover", String(MOVER), "\"modded_clients\", \"world_write\"", runtime == "wasm", "1.37"), "building mover needs calx")
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!

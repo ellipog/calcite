@@ -1,0 +1,295 @@
+/// A plugin that makes the Overworld's terrain and fails far out, on a running server, natively and on
+/// Wasmtime (CAL-3446): once it's disabled no new chunk is made there, which the log says once, and
+/// what's made already stays, and loads again beside chunks nobody can make. Someone can't teleport to
+/// where nothing is, what's in a portal that leads there stays, a pregeneration run pauses, a search
+/// for a structure ends, a respawn point there counts as gone, and where the world's own spawn is
+/// there, whoever would go to it is sent away. The Nether goes on. A recording of the plugin being
+/// disabled while the server's thread waits for a chunk replays the same.
+module test.plugin_generation_stopped
+
+import plugin.loader.{PluginHost}
+import plugin.wasm.{WasmConfig}
+import protocol.common.{ServerboundClientInformation}
+import protocol.configuration.{ServerboundSelectKnownPacks}
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand}
+import protocol.state.{State}
+import server.i18n.{Locale, unmade_place}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.net.{Net}
+import std.path.{join}
+import test.support.hostile.{Rig, answer, core, information, load_nether, packet, stopped}
+import test.support.live_probe.{all_loaded, joined, plugin_network, probe_settings, server_on}
+import test.support.plugin_fixture.{all_logged, build_plugin, fixture_runtimes, run_child}
+
+const ID: str = "far"
+const PREBUILT: str = "CALCITE_GENERATION_STOPPED_FIXTURES"
+const PUBLISH: str = "CALCITE_BUILD_GENERATION_STOPPED_FIXTURES"
+
+const CODE: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, PROVIDER_MODE_REPLACE, PROVIDER_WORLDGEN, StageInfo}
+import std.bytes.{set_u32_le}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    return abi.provider_claim(ctx, PROVIDER_WORLDGEN, "minecraft:overworld", PROVIDER_MODE_REPLACE, 0, mut claim)
+}
+
+// Four layers of grass blocks, but from chunk 64 on, where it fails.
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, _target: u64, _len: u32) -> i32 {
+    if kind != CALL_KIND_PROVIDER { return 0 }
+    var input = List<u8>()
+    let got = abi.worldgen_stage(ctx, mut input)
+    if got < 0 { return got }
+    if StageInfo.read(input, 0).chunk_x >= 64 { return -1 }
+    var grass = 0u32
+    let found = abi.block_state_resolve(ctx, "minecraft:grass_block", mut grass)
+    if found < 0 { return found }
+    var section = List<u8>()
+    let read = abi.worldgen_section_read(ctx, -4, mut section)
+    if read < 0 { return read }
+    for i in 0usize..1024 { set_u32_le(mut section, i * 4, grass) }
+    return abi.worldgen_section_write(ctx, -4, section)
+}
+"#
+
+fn stops(rig: Rig) -> bool {
+    let d = rig.server.driver.value else panic("no plugins")
+    return d.host.generation_stopped(String("minecraft:overworld"))
+}
+
+// Ticks, at most 1000 times, till a line with `part` is logged.
+fn until(rig: mut Rig, log: mut List<String>, part: str) {
+    for _ in 0..1000 {
+        rig.tick()
+        log.extend(all_logged(mut rig.server))
+        if count(log, part) > 0 { return }
+    }
+    panic("never logged: {part}\n{log.join("\n")}")
+}
+
+// Ticks, at most 1000 times, till the Overworld's chunk at `x`, 0 is full.
+fn full(rig: mut Rig, x: i32) {
+    for _ in 0..1000 {
+        if rig.server.chunk_full_for_test(0, x, 0) { return }
+        rig.tick()
+    }
+    panic("chunk {x} never came")
+}
+
+fn count(log: List<String>, part: str) -> usize { return log.filter(|line| line.contains(part)).len() }
+
+// Records an item going out of the End to the world's spawn, which nobody can make, so the plugin is
+// disabled in the wait for it, inside a tick.
+fn recorded(dir: String) {
+    let net = Net.new()!
+    var link = Link.record(net)
+    var settings = probe_settings(dir.copy(), ID, true, [])
+    settings.wasm = some(WasmConfig { allow_download: true })
+    settings.terrain_inputs = true
+    var host = PluginHost.before_packs_with_inputs(settings, mut link)
+    all_loaded(mut host, ID, [])
+    var server = plugin_network(host, dir.copy(), true, link, true, folder: "recorded")
+    server.server_started()
+    server.reseed_levels(0, 5)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join("Steve")
+    rig.tick_n(20)
+    let there = "execute in minecraft:the_end"
+    rig.console("{there} run forceload add 1280 0")
+    for _ in 0..1000 {
+        if answer(mut rig, "{there} if loaded 1280 49 0").contains("passed") { break }
+        rig.tick()
+    }
+    rig.console(String("setworldspawn 1920 -60 0"))
+    rig.console("{there} run setblock 1280 49 0 minecraft:end_portal")
+    rig.console("{there} run summon item 1280.5 49.5 0.5 \{NoGravity:1b,PickupDelay:32767,Item:\{id:\"minecraft:diamond\",count:7\}\}")
+    for _ in 0..400 {
+        rig.tick()
+        if stops(rig) { break }
+    }
+    assert(stops(rig), "the portal didn't have the plugin disabled")
+    rig.tick_n(40)
+    // What's logged is in the recording once it's taken.
+    _ = all_logged(mut rig.server)
+    let log = rig.server.take_log()
+    stopped(mut rig)
+    write("{dir}/session.log", log)!
+}
+
+fn replayed(dir: String) {
+    var link = Link.replay(read("{dir}/session.log")!)!
+    var settings = probe_settings(dir.copy(), ID, true, [])
+    settings.wasm = some(WasmConfig { allow_download: true })
+    settings.terrain_inputs = true
+    settings.replays = true
+    var host = PluginHost.before_packs_with_inputs(settings, mut link)
+    all_loaded(mut host, ID, [])
+    var server = plugin_network(host, dir.copy(), true, link, true, folder: "replayed", stores: false)
+    server.server_started()
+    server.reseed_levels(0, 5)
+    let report = server.replay_all()
+    assert(report.same() and report.compared > 0, "the recording doesn't replay the same: {report}")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_GENERATION_STOPPED_RECORD") {
+        recorded(dir)
+        return
+    }
+    if let dir = variable("CALCITE_GENERATION_STOPPED_REPLAY") {
+        replayed(dir)
+        return
+    }
+    let dir = variable("CALCITE_GENERATION_STOPPED") else {
+        let prebuilt = variable(PREBUILT)
+        for runtime in fixture_runtimes(prebuilt.copy(), PUBLISH, [ID]) {
+            let made = temp_dir()!
+            let plugins = join(made.copy(), "plugins")
+            if let root = prebuilt {
+                copy_dir_all(join(root, String(runtime)), plugins)!
+            } else {
+                assert(build_plugin(made.copy(), ID, String(CODE), "\"providers\"", wasm: runtime == "wasm"), "building the fixture needs calx")
+                if let root = variable(PUBLISH) {
+                    make_dir_all(root.copy())!
+                    copy_dir_all(plugins, join(root, String(runtime)))!
+                    remove_dir_all(made)!
+                    continue
+                }
+            }
+            run_child("plugin_generation_stopped", "CALCITE_GENERATION_STOPPED_RECORD", made.copy(), keep: true)
+            run_child("plugin_generation_stopped", "CALCITE_GENERATION_STOPPED_REPLAY", made.copy(), keep: true)
+            run_child("plugin_generation_stopped", "CALCITE_GENERATION_STOPPED", made)
+        }
+        println("ok")
+        return
+    }
+    var settings = probe_settings(dir, ID, true, [])
+    settings.wasm = some(WasmConfig { allow_download: true })
+    var rig = server_on(settings, ID, [])
+    let nowhere = unmade_place(Locale.En)
+    var log = List<String>()
+    let steve = joined(mut rig, "Steve")
+    assert(not stops(rig), "it stopped before anything failed")
+    // Chunk 61 is made in full, with those beside it decorated, before anything fails.
+    rig.console(String("forceload add 944 0"))
+    full(mut rig, 61)
+    rig.console(String("forceload remove 944 0"))
+
+    rig.console(String("forceload add 1600 0 1631 31"))
+    until(mut rig, mut log, "No new chunks are generated in minecraft:overworld, because far generates them and is disabled.")
+    assert(stops(rig), "it's said to have stopped and didn't")
+    rig.tick_n(40)
+    log.extend(all_logged(mut rig.server))
+    assert(count(log, "No new chunks are generated") == 1, "told more than once: {log.join("\n")}")
+    assert(not answer(mut rig, String("execute if loaded 1600 0 0")).contains("passed"), "a chunk nobody could make is loaded")
+
+    // Vanilla doesn't step in, and what's there stays.
+    assert(answer(mut rig, String("execute if block 2 -61 3 grass_block")).contains("passed"), "a chunk that was made went")
+    let tp = answer(mut rig, String("tp Steve 3000 -60 3"))
+    assert(tp.contains(nowhere), "tp: {tp}")
+    let back = answer(mut rig, String("tp Steve 3 -60 3"))
+    assert(back.contains("Teleported"), "tp back: {back}")
+    rig.accept_pending(steve)
+
+    rig.console(String("pregen center 3000 0"))
+    rig.console(String("pregen radius 64"))
+    rig.console(String("pregen start"))
+    until(mut rig, mut log, "Paused pregen in minecraft:overworld")
+    rig.console(String("locate structure minecraft:village_plains"))
+    until(mut rig, mut log, "minecraft:village_plains")
+
+    // The chunk of 61 saved in full loads again, though 62 beside it can't be finished.
+    rig.console(String("save-all flush"))
+    for _ in 0..1000 {
+        if not rig.server.chunk_full_for_test(0, 61, 0) { break }
+        rig.tick()
+    }
+    assert(not rig.server.chunk_full_for_test(0, 61, 0), "chunk 61 never unloaded")
+    rig.console(String("forceload add 1024 0"))
+    rig.tick_n(60)
+    assert(not rig.server.chunk_full_for_test(0, 62, 0), "chunk 62 was finished without its neighbour")
+    let saved = answer(mut rig, String("tp Steve 984 -60 8"))
+    assert(saved.contains("Teleported"), "tp to a saved chunk beside one that can't be made: {saved}")
+    rig.accept_pending(steve)
+    rig.tick_n(5)
+    assert(rig.server.chunk_full_for_test(0, 61, 0), "the saved chunk isn't loaded")
+    _ = answer(mut rig, String("tp Steve 3 -60 3"))
+    rig.accept_pending(steve)
+
+    // The Nether has nobody's generator.
+    load_nether(mut rig)
+
+    // An item and a pig in a portal there, whose other end nobody can make, stay in it.
+    let there = "execute in minecraft:the_nether"
+    rig.console("{there} run forceload add 200 0")
+    for _ in 0..1000 {
+        if answer(mut rig, "{there} if loaded 200 100 0").contains("passed") { break }
+        rig.tick()
+    }
+    rig.console("{there} run fill 197 98 -3 204 105 3 air")
+    rig.console("{there} run fill 199 99 0 202 99 0 obsidian")
+    rig.console("{there} run fill 200 100 0 201 102 0 nether_portal[axis=x] strict")
+    rig.console("{there} run summon item 200.5 100.5 0.5 \{NoGravity:1b,PickupDelay:32767,Tags:[\"stays\"],Item:\{id:\"minecraft:diamond\",count:7\}\}")
+    rig.console("{there} run summon pig 201.0 100.0 0.5 \{NoAI:1b,Tags:[\"stays\"]\}")
+    assert(answer(mut rig, String("execute if entity @e[tag=stays]")).contains("Count: 2"), "the item and the pig weren't there")
+    rig.tick_n(40)
+    let left = answer(mut rig, "{there} positioned 200 100 0 if entity @e[tag=stays,distance=..4]")
+    assert(left.contains("Count: 2"), "what was in the portal went: {left}")
+
+    // A respawn point where nothing is: they respawn at the world's.
+    rig.console(String("gamemode survival Steve"))
+    rig.console(String("spawnpoint Steve 3000 -60 3"))
+    rig.console(String("kill Steve"))
+    rig.tick_n(2)
+    rig.send(steve, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    var alive = false
+    for _ in 0..200 {
+        rig.tick()
+        if answer(mut rig, String(#"execute positioned 0 -60 0 if entity @a[name=Steve,distance=..40,nbt={Health:20.0f}]"#)).contains("passed") {
+            alive = true
+            break
+        }
+    }
+    assert(alive, "Steve didn't respawn at the world's spawn")
+    rig.accept_pending(steve)
+
+    // The world's own is there too: they're told and sent away. For 60 ticks nothing hurts them, as
+    // their client may still be loading.
+    rig.tick_n(61)
+    rig.console(String("setworldspawn 3000 -60 3"))
+    rig.console(String("spawnpoint Steve 3000 -60 3"))
+    rig.console(String("kill Steve"))
+    rig.tick_n(2)
+    rig.send(steve, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    var gone = false
+    for _ in 0..200 {
+        rig.tick()
+        if rig.clients[steve].closed {
+            gone = true
+            break
+        }
+    }
+    assert(gone, "Steve waits for a chunk nobody makes")
+    log.extend(all_logged(mut rig.server))
+    assert(count(log, "isn't in Calcite yet") == 0, "something was read where nothing is: {log.join("\n")}")
+
+    // Nor does someone new get in.
+    let alex = rig.begin_configuration(String("Alex"))
+    rig.send(alex, packet(ServerboundClientInformation { information: information() }, State.Configuration))
+    rig.send(alex, packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
+    for _ in 0..200 {
+        if rig.clients[alex].closed { break }
+        rig.tick()
+    }
+    assert(rig.clients[alex].closed, "Alex waits for a chunk nobody makes")
+    // A stopped server ticks no more, so they're let go of first.
+    rig.tick_n(5)
+    assert(rig.server.closing() == 0, "whoever was sent away is still there")
+    stopped(mut rig)
+}

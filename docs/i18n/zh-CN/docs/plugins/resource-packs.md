@@ -53,12 +53,13 @@ pub fn textures(ctx: RegionCtx, src: Source) -> Text ! Text {
 | `PackSource.Folder(path)` | 同一位置下的目录，由 Calcite 打包。名称以点开头的文件和目录不会包含在内 |
 | `PackSource.Zip(bytes)` | 插件内存中已打包好的 zip |
 | `PackSource.Files(files)` | 插件内存中的文件，每个包含其在资源包中的路径和字节内容，由 Calcite 打包 |
+| `PackSource.Bundle(path)` | 随插件附带的成品 zip：`PackSource.Bundle(String("lobby.zip"))` 即其 `.calcite` 文件中的 `assets/lobby.zip`。请直接放在 `assets/` 下：其中文件夹里的内容会提供给所有玩家。需要 Calcite 1.2 |
 
 这项工作在游戏刻之外完成，资源包可供下载后会运行 [`@io`](async-io.md) 回调。此时 `r.pack` 包含其 SHA-1、大小以及地址末尾的路径。如果失败，`r.ok` 为 false，`r.error` 说明原因。无论成功与否，`r.pack_name` 都是资源包的名称。
 
 - 名称由插件自定：1 至 64 个字符，可用 `a` 至 `z`、`0` 至 `9`、`_`、`-` 和 `.`。两个插件可以使用相同的名称。
 - 再次发布同一名称时，新资源包就绪后会替换旧的。如果新的失败，旧的会保留。
-- 单个资源包最大 250 MiB。每个插件最多 128 个资源包，合计 1 GiB。
+- 单个资源包最大 250 MiB (来自插件自身 `assets/` 的为 128 MiB)。每个插件最多 128 个资源包，合计 1 GiB。
 - 浏览器将资源包保存为 `<name>.zip`。如需其他名称，请指定 `file_name`。
 - 插件重载和热重启会保留资源包。普通启动后需要重新发布。
 

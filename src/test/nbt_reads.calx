@@ -1,0 +1,132 @@
+/// Checks string payloads against readUTF and numeric list scans against a full read.
+module test.nbt_reads
+
+import nbt.tag.{Accounter, CompoundScan, Tag, read_any}
+import std.text.mutf8.{decode}
+
+fn string_tag(raw: List<u8>) {
+    let n = raw.len()
+    var bytes: List<u8> = [255, 8, u8.wrap(n >> 8), u8.wrap(n)]
+    bytes.extend(raw)
+    bytes.push(255)
+    var at = 1usize
+    var acc = Accounter.unlimited()
+    match decode(raw, 0, n) {
+        ok(expected) => {
+            let Tag.Str(s) = read_any(bytes, mut at, mut acc)! else panic("not a string")
+            assert(s == expected)
+            assert(acc.used() == 36 + 2 * i64.wrap(expected.utf16_len()))
+        },
+        err(_) => {
+            match read_any(bytes, mut at, mut acc) {
+                ok(_) => panic("accepted malformed string"),
+                err(e) => assert(e.exception == "ReportedNbtException" and not e.eof),
+            }
+            assert(acc.used() == 36)
+        },
+    }
+    assert(at == 4 + n)
+}
+
+// A single key. A failed scan must stop at the same element, even if both limits run out.
+fn scan_list(bytes: List<u8>, quota: i64) {
+    var scan = CompoundScan.open(bytes, quota)!
+    var acc = Accounter.with_quota(quota)
+    var at = 0usize
+    match read_any(bytes, mut at, mut acc) {
+        ok(_) => {
+            let (from, to) = scan.next(bytes)! else panic("missing list")
+            assert(from == 4 and to == 5)
+            assert(scan.position() == bytes.len() - 1)
+            assert(scan.next(bytes)! == none)
+        },
+        err(expected) => {
+            match scan.next(bytes) {
+                ok(_) => panic("scan passed a bad list"),
+                err(e) => {
+                    if expected.eof {
+                        assert(e.eof and e.exception == "EOFException")
+                    } else {
+                        assert(e.exception == expected.exception and e.message == expected.message)
+                    }
+                },
+            }
+        },
+    }
+    assert(scan.position() == at)
+}
+
+// A scan rejects plain zero, unlike a full read, and accepts its two-byte form.
+fn scan_string(raw: List<u8>, accepted: bool) {
+    let n = raw.len()
+    var bytes: List<u8> = [10, 8, 0, 1, 107, u8.wrap(n >> 8), u8.wrap(n)]
+    bytes.extend(raw)
+    bytes.push(0)
+    var scan = CompoundScan.open(bytes, 1000)!
+    match scan.next(bytes) {
+        ok(pair) => {
+            assert(accepted and pair != none)
+            assert(scan.position() == 7 + n)
+            assert(scan.next(bytes)! == none)
+        },
+        err(e) => {
+            assert(not accepted and e.exception == "UTFDataFormatException")
+            assert(scan.position() == 7)
+        },
+    }
+}
+
+pub fn main() {
+    for n in [0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 65535] {
+        var raw = List<u8>()
+        for i in 0usize..n {
+            raw.push(u8.wrap(i % 128))
+        }
+        string_tag(raw)
+    }
+    string_tag([0x61, 0xC0, 0x80, 0xC3, 0xA9, 0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80])
+    string_tag([0x61, 0xF0, 0x9F, 0x98, 0x80])
+    string_tag([0x61, 0x80])
+    string_tag([0x61, 0xC0])
+    // A multibyte character or bad lead in any lane, across a boundary or in the tail.
+    for i in 0usize..34 {
+        var raw: List<u8> = [97u8; 35]
+        raw[i] = 0
+        string_tag(raw)
+        scan_string(raw, false)
+        raw[i] = 0x80
+        string_tag(raw)
+        scan_string(raw, false)
+        raw[i] = 0xC0
+        raw[i + 1] = 0x80
+        string_tag(raw)
+        scan_string(raw, true)
+    }
+    // An empty list, a nested list and a maximum count with no bytes to read.
+    scan_list([10, 9, 0, 1, 108, 4, 0, 0, 0, 0, 0], 150)
+    scan_list([10, 9, 0, 1, 108, 9, 0, 0, 0, 1, 2, 0, 0, 0, 1, 0, 3, 0], 512)
+    scan_list([10, 9, 0, 1, 108, 6, 127, 255, 255, 255], 68719476736i64)
+    for (kind, width) in [(1, 1), (2, 2), (3, 4), (4, 8), (5, 4), (6, 8)] {
+        var bytes: List<u8> = [10, 9, 0, 1, 108, u8.wrap(kind), 0, 0, 0, 3]
+        for i in 0..3 * width {
+            bytes.push(u8.wrap(i))
+        }
+        let end = bytes.len()
+        bytes.push(0)
+        var at = 0usize
+        var acc = Accounter.unlimited()
+        _ = read_any(bytes, mut at, mut acc)!
+        for q in 0..4 {
+            let quota = acc.used() - 36 - i64(q) * (8 + i64(width))
+            scan_list(bytes, quota - 1)
+            scan_list(bytes, quota)
+            scan_list(bytes[..end - 1].copy(), quota - 1)
+        }
+        scan_list(bytes, acc.used() - 1)
+        scan_list(bytes, acc.used())
+        for cut in 10usize..end {
+            scan_list(bytes[..cut].copy(), acc.used())
+        }
+    }
+    println("ok")
+}

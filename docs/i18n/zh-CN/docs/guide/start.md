@@ -21,19 +21,19 @@ irm https://calcitemc.com/install.ps1 | iex
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-这会获取最新的每夜构建。要获取最新的稳定版，请在 Windows 上加上 `-Release`，在 Linux 上加上 `--release`：
+这会获取最新的每夜构建。要获取最新的稳定版，请在 Windows 上使用下面的第一条命令，在 Linux 上使用第二条：
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+irm https://calcitemc.com/install-stable.ps1 | iex
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
 ```
 
 如果比起最新功能，你更想要一个一段时间以来只做过修复的版本，请选择稳定版。之后如何更换见[每夜构建与稳定版](#nightlies-and-stable-releases)。
 
-安装程序会下载适合你处理器的构建，校验 SHA-256，然后询问安装文件夹、使用每夜构建还是稳定版、服务器名称、你的 Minecraft 名称、允许谁加入，以及是否同意 Minecraft 的 EULA。按回车即采用建议的答案；如果选择更改更多设置，还可以设定游戏模式、难度、世界类型、种子、人数上限、视距和端口。如果 25565 端口已被其他服务器占用，它会建议下一个空闲端口。最后会显示用于加入的地址；如果服务器无法启动，则会说明原因。服务器窗口底部的状态栏由 [`console-dashboard`](console.md#the-dashboard) 控制。其他人如何连接见[与好友一起玩](friends.md)。提问为英文。
+安装程序会下载适合你处理器的构建，校验 SHA-256，然后询问安装文件夹、使用每夜构建还是稳定版、服务器名称、你的 Minecraft 名称、允许谁加入，以及是否同意 Minecraft 的 EULA。按回车即采用建议的答案；如果选择更改更多设置，还可以设定游戏模式、难度、世界类型、种子、人数上限、视距和端口。如果 25565 端口已被其他服务器占用，它会建议下一个空闲端口。最后会显示用于加入的地址；如果服务器无法启动，则会说明原因。服务器窗口底部的状态栏由 [`console-dashboard`](console.md#the-dashboard) 控制。其他人如何连接见[开 Minecraft 服务器与好友联机](friends.md)。提问为英文。
 
 - 在 Windows 上，服务端安装在用户文件夹下的 `calcite` 中，并在桌面和“开始”菜单创建快捷方式，不需要管理员权限。
 - 在 Linux 上，服务端安装在 `~/calcite`，可以通过 systemd 在后台运行并随系统启动。`~/calcite/manage` 用于启动和停止、查看日志以及执行控制台命令。以 root 身份安装时，会创建专用用户 `calcite` 和系统服务，文件位于 `/opt/calcite`，命令为 `sudo /usr/local/bin/calcite`。
@@ -205,7 +205,7 @@ cd server
 
 控制台命令会立即保存列表；如果手动编辑了 `whitelist.json`，可执行 `whitelist reload` 或重启服务端生效。管理员名单以同样方式写入 `ops.json` 并附带 `level` 权限等级；使用 `pregen` 命令需要 4 级权限或在控制台中执行。
 
-家中其他电脑以及互联网上的好友如何加入，见[与好友一起玩](friends.md)。
+家中其他电脑以及互联网上的好友如何加入，见[开 Minecraft 服务器与好友联机](friends.md)。
 
 ## 加入服务器 {#join}
 
@@ -215,7 +215,7 @@ cd server
 
 ## Docker {#docker}
 
-Calcite 有官方镜像 `ghcr.io/ellipog/calcite`，以及 Pterodactyl 和 Pelican 的 egg：见 [Docker 与托管面板](docker.md)。如果要基于其他基础镜像自行构建：
+Calcite 有官方镜像 `ghcr.io/ellipog/calcite`，以及 Pterodactyl 和 Pelican 的 egg：见 [用 Docker 运行 Minecraft 服务器](docker.md)和[Pterodactyl 与 Pelican 的 egg](pterodactyl.md)。如果要基于其他基础镜像自行构建：
 
 精简镜像需要额外安装 libcurl 与 CA 证书。以下 `Dockerfile` 会在 `/data` 目录运行最新的每夜构建（在文件名前加上 `release/` 则为最新的稳定版），并根据 Docker 的 `TARGETARCH` 自动选择 `calcite-linux-x64.tar.gz` 或 `calcite-linux-arm64.tar.gz`，同一份文件可同时在 x86-64 与 ARM64 架构下构建：
 
@@ -243,6 +243,8 @@ docker run -d --name calcite -p 25565:25565 -v "$PWD/data:/data" --stop-timeout 
 ## 接下来 {#next}
 
 - [配置](configuration.md)：可调整的配置项及说明。
-- [预生成区块](../pregen.md)：在玩家探索前提前生成世界区块。
+- [如何预生成区块](../pregen.md)：在玩家探索前提前生成世界区块。
 - [在代理后运行](proxies.md)：在 Velocity 代理后运行 Calcite。
-- [Docker 与托管面板](docker.md)：Docker 镜像、Docker Compose、Pterodactyl 与 Pelican。
+- [从原版或 Paper 迁移](vanilla.md)：带上你已有的世界。
+- [用 Docker 运行 Minecraft 服务器](docker.md)：镜像、Docker Compose 与设置。
+- [Pterodactyl 与 Pelican 的 egg](pterodactyl.md)：在托管面板上运行。

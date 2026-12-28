@@ -45,19 +45,19 @@ irm https://calcitemc.com/install.ps1 | iex
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-除非你选择稳定版，否则安装程序会使用每夜构建。每夜构建每晚根据最新的改动生成。如果比起最新功能，你更想要一个一段时间以来只做过修复的版本，请选择稳定版：Windows 上用 `-Release`，Linux 上用 `--release`。
+除非你选择稳定版，否则安装程序会使用每夜构建。每夜构建每晚根据最新的改动生成。如果比起最新功能，你更想要一个一段时间以来只做过修复的版本，请选择稳定版。在 Windows 上使用下面的第一条命令，在 Linux 上使用第二条：
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+irm https://calcitemc.com/install-stable.ps1 | iex
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
 ```
 
 之后也可以[在两者之间切换](https://calcitemc.com/zh/docs/start#nightlies-and-stable-releases)。
 
-其他人如何加入见[与好友一起玩](zh-CN/docs/guide/friends.md)。以下是手动操作的步骤。
+其他人如何加入见[开 Minecraft 服务器与好友联机](zh-CN/docs/guide/friends.md)。以下是手动操作的步骤。
 
 以下命令中的 `eula=true` 表示你同意 [Minecraft 的 EULA](https://aka.ms/MinecraftEULA)。
 
@@ -178,7 +178,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## 文档
 
-**运行服务端：** [快速开始](zh-CN/docs/guide/start.md) · [与好友一起玩](zh-CN/docs/guide/friends.md) · [配置](zh-CN/docs/guide/configuration.md) · [Docker 与托管面板](zh-CN/docs/guide/docker.md) · [重启、崩溃与托管](zh-CN/docs/hosting.md) · [预生成区块](zh-CN/docs/pregen.md) · [在代理后运行](zh-CN/docs/guide/proxies.md) · [控制台](zh-CN/docs/guide/console.md) · [性能分析](zh-CN/docs/guide/profiling.md) · [录制与回放](zh-CN/docs/guide/recording.md) · [世界与原版兼容性](zh-CN/docs/guide/vanilla.md) · [世界与生成器的地图](zh-CN/docs/guide/maps.md)
+**运行服务端：** [快速开始](zh-CN/docs/guide/start.md) · [开 Minecraft 服务器与好友联机](zh-CN/docs/guide/friends.md) · [从原版或 Paper 迁移](zh-CN/docs/guide/vanilla.md) · [配置](zh-CN/docs/guide/configuration.md) · [用 Docker 运行 Minecraft 服务器](zh-CN/docs/guide/docker.md) · [Pterodactyl 与 Pelican 的 egg](zh-CN/docs/guide/pterodactyl.md) · [重启、崩溃与托管](zh-CN/docs/hosting.md) · [如何解决服务器卡顿](zh-CN/docs/guide/lag.md) · [分析服务器卡顿](zh-CN/docs/guide/profiling.md) · [如何预生成区块](zh-CN/docs/pregen.md) · [在代理后运行](zh-CN/docs/guide/proxies.md) · [控制台](zh-CN/docs/guide/console.md) · [录制与回放](zh-CN/docs/guide/recording.md) · [世界与生成器的地图](zh-CN/docs/guide/maps.md)
 
 **编写插件：** [编写第一个插件](zh-CN/docs/plugins/first-plugin.md) · [插件 API（含全部指南）](zh-CN/plugins/api/HOST_API.md) · [API 参考](zh-CN/docs/plugins/api/README.md) · [打包](zh-CN/docs/plugins/packaging.md) · [WebAssembly](zh-CN/docs/plugins/wasm.md) · [测试](zh-CN/docs/plugins/testing.md) · [示例](zh-CN/plugins/samples/README.md)
 

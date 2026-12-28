@@ -1,4 +1,9 @@
-# Wstępne generowanie chunków
+---
+title: Jak wstępnie wygenerować chunki
+description: Wygeneruj chunki świata Minecraft poleceniem /pregen, zanim gracze zaczną go zwiedzać, żeby nie czekali na nowy teren. Podpolecenia są takie same jak w modzie Chunky.
+---
+
+# Jak wstępnie wygenerować chunki
 
 W Calcite możesz z wyprzedzeniem wygenerować chunki na wybranym obszarze, tak jak w modzie Chunky. Dzięki temu gracze, którzy później wyruszą w te okolice, nie będą czekać na wygenerowanie świata. To wbudowana funkcja, więc nie musisz niczego instalować. Polecenie `/pregen` obsługuje te same podpolecenia co Chunky. Może na wiele godzin zająć wszystkie wątki generatora, dlatego możesz go użyć tylko w konsoli lub jako operator z uprawnieniami poziomu 4.
 
@@ -53,11 +58,15 @@ Zadanie utrzymuje w pamięci do 1024 chunków naraz. Gdy na serwerze nikogo nie 
 
 Serwer zachowuje stan zadań po restarcie lub awarii. Calcite zapisuje postęp każdego zadania w pliku `data/calcite/pregen.dat` w folderze świata przy rozpoczęciu, wstrzymaniu, wznowieniu, anulowaniu i zakończeniu zadania. Robi to też co 30 sekund w trakcie pracy oraz przy każdym zapisie świata. Po ponownym uruchomieniu serwer podejmuje pracę od miejsca, w którym ją przerwał. Zadania wstrzymane czekają na wznowienie. Chunki, nad którymi serwer pracował tuż przed zatrzymaniem, generuje ponownie lub wczytuje z dysku.
 
+Jeśli serwer wyłączy wtyczkę, która generuje chunki danego wymiaru, wstrzyma tam zadanie i o tym poinformuje. Napraw wtyczkę, uruchom serwer ponownie i użyj `pregen continue`.
+
 Gracze mają pierwszeństwo. Gdy w danym wymiarze serwer wczytuje chunki dla gracza, który właśnie dołączył lub odkrywa nowy teren, zadanie nie zaczyna generować kolejnych chunków. W komunikacie o postępie pojawia się wtedy `giving way to players`. Zadanie wraca do pracy, gdy tylko serwer wczyta chunki gracza. Na komputerze testowym zmierzyliśmy, ile czasu po dołączeniu do serwera potrzebuje rzeczywisty klient gry na odebranie 90% chunków przy zasięgu widzenia ustawionym na 32 chunki. Bez wstępnego generowania trwało to 2,8 s, a w trakcie generowania od 3,5 do 3,7 s.
 
 Chunk wygenerowany z wyprzedzeniem jest taki sam jak ten, który powstałby, gdyby gracz dotarł tam pieszo, z wyjątkiem szczegółów takich jak rudy i skupiska granitu. Zależą one od kolejności generowania chunków, tak jak w wersji vanilla, i mogą się różnić na styku dwóch zadań wstępnego generowania lub tam, gdzie zadanie uruchomiono ponownie.
 
 Na naszym komputerze testowym z 32 wątkami Calcite generuje nowy świat podstawowy w tempie około 2000 chunków na sekundę. Przy promieniu 2000 bloków wygenerowanie 62 500 chunków zajmuje 31 sekund, a serwer zużywa najwyżej 764 MB pamięci. Wstępne generowanie wykorzystuje pełną wydajność generatora Calcite, więc przy większej liczbie rdzeni działa szybciej. Liczbę wątków generujących chunki ustawisz za pomocą `chunk-workers` w pliku calcite.properties.
+
+[Kalkulator wstępnego generowania](https://calcitemc.com/pl/pregeneration-calculator) podaje liczbę chunków, czas i miejsce na dysku dla promienia lub granicy świata.
 
 ## Generowanie z użyciem karty graficznej {#with-a-graphics-card}
 

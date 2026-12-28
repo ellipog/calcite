@@ -2,17 +2,21 @@
 # Installs a Calcite server on Linux:
 #
 #     curl -fsSL https://calcitemc.com/install.sh | sh
+#     curl -fsSL https://calcitemc.com/install-stable.sh | sh
 #
-# It downloads the newest nightly from github.com/ellipog/calcite, or with --release the newest
-# stable release, checks its SHA-256, asks a few questions (the build, the server's name, who may
-# join, Minecraft's EULA) and can keep the server running in
-# the background with systemd. As a normal user everything goes in ~/calcite. As root it makes a
-# user `calcite` with no login, puts the server in /opt/calcite and runs it as that user. The
-# server's user can write in that folder, so root only ever writes there as that user, and root's
-# command for the service is outside it, in /usr/local/bin.
+# The first gets the newest nightly from github.com/ellipog/calcite, or with --release the newest
+# stable release. The second gets the newest stable release, or with --nightly the newest nightly.
+# Both are this file, with another DEFAULT_CHANNEL (site/src/lib/install.ts).
 #
-# Run it again to update the program. A server on a stable release gets the next one, and one on a
-# nightly the newest nightly. The world, the settings, the player lists and the plugins
+# It checks the download's SHA-256, asks a few questions (the build, the server's name, who may
+# join, Minecraft's EULA) and can keep the server running in the background with systemd. As a
+# normal user everything goes in ~/calcite. As root it makes a user `calcite` with no login, puts
+# the server in /opt/calcite and runs it as that user. The server's user can write in that folder,
+# so root only ever writes there as that user, and root's command for the service is outside it, in
+# /usr/local/bin.
+#
+# Run the first again to update the program. A server on a stable release gets the next one, and
+# one on a nightly the newest nightly. The world, the settings, the player lists and the plugins
 # are never replaced. `manage uninstall` in the server's folder (`calcite uninstall` as root) takes
 # the program and the service away again and leaves those.
 #
@@ -28,8 +32,8 @@ usage() {
 Installs a Calcite server, a Minecraft: Java Edition server.
 
   --dir DIR          The folder to install in (~/calcite, or /opt/calcite as root)
-  --nightly          The newest nightly, which is what a new server gets without --release
-  --release          The newest stable release
+  --nightly          The newest nightly, which is what a new server gets from install.sh
+  --release          The newest stable release, which is what install-stable.sh gets
   --build TAG        One build, such as nightly-2026-12-21 or 1.0.0, in place of the newest
   --cpu KIND         auto, standard or legacy (for x86-64 processors without AVX2)
   --set KEY=VALUE    A server.properties setting for a new server, such as max-players=8.
@@ -65,6 +69,8 @@ PROGRAM="calcite libwasmtime.so LICENSE NOTICE README.txt THIRD_PARTY.txt manage
 
 DIR=""
 BUILD=""
+# What to install when no option says. The site serves this as release in install-stable.sh.
+DEFAULT_CHANNEL=""
 CHANNEL=""   # release or nightly, once known
 RELEASE=""   # the newest stable release's tag, once looked up
 LISTED=""    # whether the release list came, once asked for
@@ -1170,6 +1176,7 @@ run_here() {
 
 main() {
     parse "$@"
+    CHANNEL=${CHANNEL:-$DEFAULT_CHANNEL}
     if $ASK && ! { : < /dev/tty; } 2> /dev/null; then
         fail "there's no terminal to ask questions on. Over ssh, add -t. Or use --yes with the options you want; --help lists them."
     fi

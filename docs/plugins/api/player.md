@@ -195,7 +195,7 @@ Returns 0 on success.
 
 ## player_kick
 
-Disconnects a player with a reason. Not in the host yet: it returns `unsupported`.
+Disconnects a player with a reason, as `/kick` does. The disconnect is queued: once the handler or callback that made the call returns, `player_kick` fires as it does for `/kick`, and a cancel keeps the player here. The caller sees the outcome in its own `player_kick` handler.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

@@ -12,6 +12,7 @@ import { BADGES, mcVersions, TARGETS } from '@/lib/store/directory';
 import { tagLabel } from '@/lib/store/format';
 import type { Shelf, StoreEvent } from '@/lib/store/listing';
 import { FACETS, matches, rank, SORTS, tagsOf, withEvent, type FacetKey, type Filters, type Sort } from '@/lib/store/search';
+import { summarySources, translateSummaries } from '@/lib/store/translation';
 import { Card } from './card';
 import { useStore } from './context';
 import { EventBanner } from './event';
@@ -19,6 +20,7 @@ import { Featured } from './featured';
 import { GridIcon, Icon, ListIcon } from './icons';
 import { Select } from './parts';
 import { LAYOUTS, onBrowseAll, rememberBrowse, useLayout, useSaved } from './prefs';
+import { useTranslated } from './translated';
 import { Gate } from './workspace';
 
 type Chosen = Partial<Record<FacetKey, string>>;
@@ -38,16 +40,15 @@ function Facet({ label, options, value, onPick }: { label: string; options: Opti
 	const shown = fold && !open ? options.filter(([v], i) => i < FOLD || v === value) : options;
 	return (
 		<fieldset className="facet">
-			<legend>{label}</legend>
+			<legend>{label}</legend>{' '}
 			{shown.map(([v, text, n]) => (
 				<button key={v} type="button" aria-pressed={v === value} onClick={() => onPick(v === value ? '' : v)}>
-					<span>{text}</span>
-					<span className="n">{n}</span>
+					<span>{text}</span> <span className="n">{n}</span>{' '}
 				</button>
 			))}
 			{fold && (
 				<button type="button" className="fold" aria-expanded={open} onClick={() => setOpen(!open)}>
-					{open ? d.card.less : fill(d.card.more, { n: options.length - FOLD })}
+					{open ? d.card.less : fill(d.card.more, { n: options.length - FOLD })}{' '}
 				</button>
 			)}
 		</fieldset>
@@ -55,8 +56,10 @@ function Facet({ label, options, value, onPick }: { label: string; options: Opti
 }
 
 /** `tab` is `ports` at the address that opens with the filter on mod ports. */
-export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; projects: Project[]; shelves: Shelf[]; event: StoreEvent | null }) {
+export function Shop({ tab, projects: written, shelves, event }: { tab: Tab; projects: Project[]; shelves: Shelf[]; event: StoreEvent | null }) {
 	const { d, href, locale, categories } = useStore();
+	const sources = summarySources(written);
+	const [listed, translation] = useTranslated(written, sources, translateSummaries);
 	const projects = useMemo(() => (event ? withEvent(listed, event.entries, event.title[locale] ?? event.title.en) : listed), [listed, event, locale]);
 	const [query, setQuery] = useState('');
 	const [sort, setSort] = useState<Sort>('auto');
@@ -212,14 +215,15 @@ export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; proj
 	const typed = type ? projects.filter((p) => p.tab === type) : projects;
 	const noSaved = savedOnly && !typed.some((p) => saved.has(p.id));
 	const narrowed = savedOnly || searching || chips.length > 0;
-	// The type alone keeps the event and the shelves of that type.
+	// The type alone keeps the event and the shelves with entries of that type.
 	const front = !savedOnly && !searching && chips.length === (type ? 1 : 0);
-	const banner = event && (!type || event.tab === type) ? event : null;
+	const entered = event ? typed.filter((p) => event.entries.includes(p.id)).length : 0;
+	const banner = event && (!type || entered > 0) ? event : null;
 	const [one, many] = ports ? [d.search.ports, d.search.portsOf] : [d.search.plugins, d.search.pluginsOf];
 
 	return (
 		<div className="shop" data-layout={layout} ref={root}>
-			<h1 className="sr-only">{d.tabs[type ?? 'plugins']}</h1>
+			<h1 className="sr-only">{d.tabs[type ?? 'plugins']}</h1>{' '}
 			<label className="search">
 				<Icon name="search" size={20} />
 				<input
@@ -236,12 +240,13 @@ export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; proj
 						setJump((n) => n + 1);
 					}}
 				/>
-				<output aria-live="polite">{searching ? fill(list.length === 1 ? d.search.one : d.search.many, { n: list.length }) : ''}</output>
+				<output aria-live="polite">{searching ? fill(list.length === 1 ? d.search.one : d.search.many, { n: list.length }) : ''}</output>{' '}
 				<kbd aria-hidden="true">/</kbd>
-			</label>
-			{front && banner && <EventBanner event={banner} entries={typed.filter((p) => banner.entries.includes(p.id)).length} onTag={onTag} />}
+			</label>{' '}
+			{translation}{' '}
+			{front && banner && <EventBanner event={banner} entries={entered} onTag={onTag} />}{' '}
 			{front && banner?.placement !== 'feature' && (
-				<Featured label={ports ? d.featured.ports : d.featured.plugins} shelves={shelves.filter((s) => !type || s.tab === type)} projects={typed} />
+				<Featured label={ports ? d.featured.ports : d.featured.plugins} shelves={shelves} projects={typed} />
 			)}
 			{projects.length === 0 ? (
 				<Gate as="h2" seed="calcite-plugins" title={ports ? d.browse.noPorts : d.browse.noPlugins}>
@@ -252,15 +257,15 @@ export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; proj
 			) : (
 				<div className="catalog">
 					<div className="tools">
-						<h2>{searching ? d.browse.results : savedOnly ? d.browse.saved : d.browse.heading}</h2>
+						<h2>{searching ? d.browse.results : savedOnly ? d.browse.saved : d.browse.heading}</h2>{' '}
 						<button type="button" className="toggle filters" aria-expanded={expanded} aria-controls="store-filters" onClick={() => setExpanded(!expanded)}>
 							<Icon name="filter" />
 							{d.browse.filters}
-						</button>
+						</button>{' '}
 						<button type="button" className="toggle saved-filter" aria-pressed={savedOnly} onClick={() => setSavedOnly(!savedOnly)}>
 							<Icon name={savedOnly ? 'saved' : 'save'} size={15} />
 							{d.browse.savedToggle}
-						</button>
+						</button>{' '}
 						<Select
 							label={d.browse.sortLabel}
 							value={sort}

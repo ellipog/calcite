@@ -7,7 +7,7 @@ description: Zasady działania API wtyczek Calcite, w tym konwencja wywołań, w
 
 Wygenerowano za pomocą tools/gen_plugin_abi.calx na podstawie plugins/api/v1/calcite_v1.toml. Nie edytuj.
 
-Wersja 1.30 na podstawie [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Opis projektu znajduje się w [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Wersja 1.53 na podstawie [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Opis projektu znajduje się w [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Stabilny, płaski interfejs ABI między Calcite a wtyczkami. Wtyczki natywne korzystają z niego przez tablicę funkcji hosta przekazaną do `calcite_v1_bind`. Wtyczki WASM importują te same funkcje z modułu `calcite_v1`. Argumentami są wyłącznie proste wartości języka C i WASM: liczby całkowite i zmiennoprzecinkowe, 64-bitowe uchwyty, token kontekstu oraz pary złożone ze wskaźnika do pamięci własnej wtyczki i długości danych.
 
@@ -129,6 +129,7 @@ Uchwyt to liczba typu `u64`. Bity od 0 do 31 zawierają indeks slotu, bity od 32
 | `provider` | 15 | tak | Zgłoszenie obsługi mechanizmu gry. |
 | `command` | 16 | tak | Zarejestrowane polecenie. |
 | `rpc_method` | 17 | tak | Metoda zarejestrowana w API JSON-RPC serwera zarządzania. |
+| `filter` | 18 | nie | Filtr określający, które byty interesują wtyczkę, tworzony podczas jej ładowania. |
 
 ## Możliwości {#features}
 
@@ -148,7 +149,8 @@ Uchwyt to liczba typu `u64`. Bity od 0 do 31 zawierają indeks slotu, bity od 32
 | `management_rpc` | 11 | 1.0 | Metody dodawane przez wtyczkę do API JSON-RPC serwera zarządzania. |
 | `resource_packs` | 12 | 1.8 | Paczki zasobów publikowane przez wtyczkę podczas działania serwera. Gracze pobierają je bezpośrednio z portu serwera lub z adresu podanego przez operatora. |
 | `live` | 14 | 1.22 | Aktywna instancja z pamięcią zachowywaną między wywołaniami wtyczki (z wyjątkiem wywołań dotyczących generowania świata i surowych pakietów) oraz funkcjami bezpośredniego odczytu i zmiany świata. Tylko dla wtyczek natywnych. |
-| `feature_types` | 15 | 1.22 | Własne typy elementów terenu udostępniane przez wtyczkę paczkom danych do generowania świata. Biblioteka natywna w `trusted-plugins` również ma tę możliwość, choć nie ma dostępu do `worldgen`. |
+| `feature_types` | 15 | 1.22 | Własne typy elementów terenu udostępniane przez wtyczkę paczkom danych do generowania świata. Gotowa biblioteka natywna również ma tę możliwość. |
+| `storage_jobs` | 17 | 1.44 | Zadania dla dostawcy `storage_claim`: serwer informuje go, które rekordy wkrótce odczyta, wykonuje w innych wątkach zleconą przez niego pracę i pyta o prace konserwacyjne, gdy nic innego nie ma do zrobienia. Operacje opisuje przewodnik dla dostawców zapisu. |
 | `data_folder` | 13 | 1.20 | Jeden katalog w `plugins/`, w którym wtyczka może bezpośrednio odczytywać i zapisywać dane. Może to być np. katalog, z którego korzystała wcześniej jako wtyczka Java. |
 | `web` | 16 | 1.28 | Strony internetowe na porcie serwera lub na porcie ustawionym przez operatora, obsługiwane przez program na tym komputerze. Host z ustawieniem `plugin-web=false` nie udostępnia tej funkcji. |
 
@@ -198,9 +200,9 @@ Jeśli plik `plugin.wasm` importuje jedną z tych funkcji `calcite_v1`, wtyczka 
 
 | Uprawnienie | Importy |
 | --- | --- |
-| `events` | `event_subscribe`, `event_lookup` |
+| `events` | `event_subscribe`, `event_lookup`, `event_subscribe_filtered`, `event_set_required` |
 | `commands` | `command_register` |
-| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `player_move_by` |
+| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `player_move_by`, `crafting_transfer`, `world_guards_read` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
@@ -213,9 +215,9 @@ Jeśli plik `plugin.wasm` importuje jedną z tych funkcji `calcite_v1`, wtyczka 
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |
-| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend`, `connection_resend_chunk` |
+| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend`, `connection_resend_chunk`, `connection_resend_light` |
 | `auth` | `auth_complete` |
-| `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel`, `pack_registry_send` |
+| `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel`, `pack_registry_send`, `recipe_stream`, `recipe_holders_stream` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |
 | `management_rpc` | `rpc_register` |
 | `moderation` | `player_ban_create`, `player_ban_read`, `player_ban_pardon` |

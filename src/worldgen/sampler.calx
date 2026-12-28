@@ -2796,6 +2796,21 @@ fn gradient(tiling: Tiling, c: i32, from: i32, low: i32, high: i32, span: i32, f
     }
 }
 
+@inline
+fn island_size(noise: Noise, tx: i64, tz: i64) -> f32? {
+    if tx * tx + tz * tz > 4096 and noise.get2(f64.nearest(tx), f64.nearest(tz)) < -0.9f32 {
+        return some((f32.nearest(tx).abs() * 3439.0f32 + f32.nearest(tz).abs() * 147.0f32) % 13.0f32 + 9.0f32)
+    }
+    return none
+}
+
+@inline
+fn island_lift(x: i32, z: i32, size: f32) -> f32 {
+    let xd = f32.nearest(x)
+    let zd = f32.nearest(z)
+    return clamp(100.0f32 - f32.nearest(f64(xd * xd + zd * zd).sqrt()) * size, -100.0f32, 80.0f32)
+}
+
 /// `EndIslandFunction.getHeightValue`.
 fn island_height(noise: Noise, section_x: i32, section_z: i32) -> f32 {
     let chunk_x = section_x / 2
@@ -2807,12 +2822,8 @@ fn island_height(noise: Noise, section_x: i32, section_z: i32) -> f32 {
         for zo in -12..13 {
             let tx = i64(chunk_x + xo)
             let tz = i64(chunk_z + zo)
-            if tx * tx + tz * tz > 4096 and noise.get2(f64.nearest(tx), f64.nearest(tz)) < -0.9f32 {
-                let size = (f32.nearest(tx).abs() * 3439.0f32 + f32.nearest(tz).abs() * 147.0f32) % 13.0f32 + 9.0f32
-                let xd = f32.nearest(sub_x - xo * 2)
-                let zd = f32.nearest(sub_z - zo * 2)
-                let nd = clamp(100.0f32 - f32.nearest(f64(xd * xd + zd * zd).sqrt()) * size, -100.0f32, 80.0f32)
-                doffs = doffs.max(nd)
+            if let size = island_size(noise, tx, tz) {
+                doffs = doffs.max(island_lift(sub_x - xo * 2, sub_z - zo * 2, size))
             }
         }
     }
@@ -2821,6 +2832,43 @@ fn island_height(noise: Noise, section_x: i32, section_z: i32) -> f32 {
 
 fn island_value(noise: Noise, x: i32, z: i32) -> f32 {
     return (island_height(noise, x / 8, z / 8) - 8.0f32) / 128.0f32
+}
+
+/// Nearby columns search overlapping 25 by 25 squares. Sample each possible island once,
+/// then use just the islands in each column's square, in the same order as a point lookup.
+fn fill_islands(noise: Noise, out: mut List<f32>, v: Volume) {
+    // Keep the search within 33 by 33, even for sparse grids or coordinates that wrap.
+    let dx = i64(v.size_x - 1) * i64(v.step_x)
+    let dz = i64(v.size_z - 1) * i64(v.step_z)
+    if (v.size_x == 1 and v.size_z == 1) or dx < 0 or dz < 0 or dx > 128 or dz > 128 or i64(v.min_x) + dx > i64(i32.MAX) or i64(v.min_z) + dz > i64(i32.MAX) {
+        for z in 0..v.size_z {
+            for x in 0..v.size_x {
+                set_range(mut out, v.index(x, 0, z), v.size_y, island_value(noise, v.block_x(x), v.block_z(z)))
+            }
+        }
+        return
+    }
+    var islands = List<(i32, i32, f32)>()
+    for tx in v.min_x / 16 - 12..v.max_block_x() / 16 + 13 {
+        for tz in v.min_z / 16 - 12..v.max_block_z() / 16 + 13 {
+            if let size = island_size(noise, i64(tx), i64(tz)) {
+                islands.push((tx, tz, size))
+            }
+        }
+    }
+    for z in 0..v.size_z {
+        let sz = v.block_z(z) / 8
+        for x in 0..v.size_x {
+            let sx = v.block_x(x) / 8
+            var height = -100.0f32
+            for (tx, tz, size) in islands {
+                if (sx / 2 - tx).abs() <= 12 and (sz / 2 - tz).abs() <= 12 {
+                    height = height.max(island_lift(sx - 2 * tx, sz - 2 * tz, size))
+                }
+            }
+            set_range(mut out, v.index(x, 0, z), v.size_y, (height - 8.0f32) / 128.0f32)
+        }
+    }
 }
 
 /// What a spline's coordinates are sampled from: a block, each coordinate sampled once
@@ -4838,15 +4886,7 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
             }
             ctx.put_f32(buf)
         },
-        EndIslands { noise } => {
-            for z in 0..v.size_z {
-                let bz = v.block_z(z)
-                for x in 0..v.size_x {
-                    let bx = v.block_x(x)
-                    set_range(mut out, v.index(x, 0, z), v.size_y, island_value(p.noises[noise], bx, bz))
-                }
-            }
-        },
+        EndIslands { noise } => fill_islands(p.noises[noise], mut out, v),
         Distance { px, py, pz, metric: m } => {
             var i: usize = 0
             for z in 0..v.size_z {

@@ -2,9 +2,10 @@ module storage.world_templates
 
 import nbt.tag.{Tag}
 import std.bytes.{hex}
-import std.fs.{Kind, copy, kind, list, make_dir, open, remove_dir_all, rename_synced, walk, write}
+import std.fs.{Kind, copy, kind, list, make_dir, make_dir_all, open, remove_dir_all, remove_file, rename_synced, temp_dir, walk, write}
 import std.hash.{sha256}
 import std.path.{join, parent_dir}
+import storage.generators.{PinnedDimension, generators_path, load_generators, save_generators}
 import storage.pin.{pin_read}
 import storage.world.{write_compressed}
 
@@ -34,7 +35,7 @@ fn files_from(from: String, to: String, gate: mut Receiver<bool>?) ! String {
     let names = match list(from.copy()) { ok(v) => v, err(e) => fail "{from}: {e}" }
     try directory(to.copy())
     for name in names {
-        if name == "calcite-world.dat" { fail "nested world in {from}" }
+        if name == METADATA { fail "nested world in {from}" }
         let a = join(from.copy(), name.copy())
         let b = join(to.copy(), name)
         match kind(a.copy()) {
@@ -88,12 +89,24 @@ pub fn stage_template(root: String, templates: String, name: String, pause: own 
             _ => fail "{from} is not a directory",
         }
     }
+    // A template can be a copy of a world, but what generated that isn't what generates this one.
+    try drop_list(stage)
     return stage
+}
+
+/// Takes away the list of generators in the folder `folder` of a world, once it's been taken in or
+/// where it isn't that world's.
+pub fn drop_list(folder: String) ! String {
+    let path = generators_path(folder)
+    match kind(path.copy()) {
+        ok(none) => {},
+        _ => if let err(e) = remove_file(path.copy()) { fail "{path}: {e}" },
+    }
 }
 
 // What a new world's folder is called till it's moved in, and what's added to the name of its
 // settings till they are. No world can have a `~` in its name.
-const NEW: str = "~calcite-new"
+pub const NEW: str = "~calcite-new"
 
 /// An empty folder to make the world at `folder` in, for `publish` to move in whole. It's beside it,
 /// as `folder` can be on another disk than `.calcite-world-ops`. Worlds are made one at a time, so
@@ -122,6 +135,7 @@ pub const SNAPSHOT: u8 = 0
 pub const ROLLBACK: u8 = 1
 pub const DELETE: u8 = 2
 const MANAGED_MARKER: str = "calcite-world-managed"
+const METADATA: str = "calcite-world.dat"
 
 fn backup_for(root: String, name: String, slot: str) -> String {
     let key = hex(sha256(name.to_bytes()))
@@ -151,6 +165,25 @@ fn clear_deleted(root: String, name: String) ! String {
     for slot in ["snapshot-previous", "snapshot", "deleted"] { try clear_stage(backup_for(root.copy(), name.copy(), slot)) }
 }
 
+/// The list of what generated the world `name` as its snapshot was taken, or why it can't be read. None
+/// where there's no snapshot, or one from before they had it.
+pub fn snapshot_list(root: String, name: String) -> List<PinnedDimension>? ! String {
+    for slot in ["snapshot", "snapshot-previous"] {
+        let folder = backup_for(root.copy(), name.copy(), slot)
+        if let ok(some(Kind.Dir)) = kind(folder.copy()) { return try list_in(folder) }
+    }
+    return none
+}
+
+/// The list of generators in the folder `folder` of a world or a snapshot, none where it has none, or
+/// why it can't be read, with the file's path.
+pub fn list_in(folder: String) -> List<PinnedDimension>? ! String {
+    return match load_generators(folder) {
+        ok(found) => found,
+        err(why) => fail "{generators_path(folder)}: {why}",
+    }
+}
+
 pub fn recover_world(root: String, name: String, target: String) ! String {
     let work = join(root.copy(), ".calcite-world-ops")
     match kind(work.copy()) {
@@ -165,13 +198,13 @@ pub fn recover_world(root: String, name: String, target: String) ! String {
 
 fn check_managed(folder: String) ! String {
     let ok(some(Kind.Dir)) = kind(folder.copy()) else fail "{folder} is not a directory"
-    let meta = join(folder.copy(), "calcite-world.dat")
+    let meta = join(folder.copy(), METADATA)
     let ok(some(Kind.File)) = kind(meta.copy()) else fail "{meta} is not a regular file"
     if not is_managed(folder.copy()) { fail String("world is not host-managed") }
     let ok(none) = pin_read(folder.copy()) else fail "{folder} is not an unpinned Anvil world"
     let ok(names) = list(folder.copy()) else fail "could not list {folder}"
     for name in names {
-        if name == "calcite-world.dat" or name == MANAGED_MARKER { continue }
+        if name == METADATA or name == MANAGED_MARKER { continue }
         if name != "region" and name != "entities" and name != "poi" and name != "data" {
             fail "unexpected file or a nested world in {folder}: {name}"
         }
@@ -191,6 +224,19 @@ pub fn mark_managed(folder: String) ! String {
     if let err(e) = write(marker, []) { fail "{marker}: {e}" }
 }
 
+/// Whether the dimension in `folder` is a world that a plugin made, or the start of one.
+pub fn is_dynamic(folder: String) -> bool ! String {
+    for name in [METADATA, MANAGED_MARKER] {
+        let path = join(folder.copy(), name)
+        match kind(path.copy()) {
+            ok(none) => {},
+            ok(_) => return true,
+            err(e) => fail "{path} can't be read: {e}",
+        }
+    }
+    return false
+}
+
 pub fn is_managed(folder: String) -> bool {
     let ok(some(Kind.Dir)) = kind(folder.copy()) else return false
     match kind(join(folder, MANAGED_MARKER)) {
@@ -207,7 +253,7 @@ fn copy_world(from: String, to: String, pause: own Receiver<bool>?) ! String {
         let a = join(from.copy(), name.copy())
         let b = join(to.copy(), name.copy())
         if name == MANAGED_MARKER { continue }
-        if name == "calcite-world.dat" {
+        if name == METADATA {
             try copy_file(a, b, mut gate)
         } else {
             try files_from(a, b, mut gate)
@@ -236,7 +282,7 @@ pub fn ready(root: String, namespace: String, path: String, op: u8) -> String ! 
         target = join(target.copy(), parts[i].copy())
         if i + 1 < parts.len() {
             let ok(some(Kind.Dir)) = kind(target.copy()) else fail "{target} is not a directory"
-            let ok(none) = kind(join(target.copy(), "calcite-world.dat")) else fail "nested dynamic world at {target}"
+            let ok(none) = kind(join(target.copy(), METADATA)) else fail "nested dynamic world at {target}"
         }
     }
     let name = "{namespace}:{path}"
@@ -249,7 +295,10 @@ pub fn ready(root: String, namespace: String, path: String, op: u8) -> String ! 
     return target
 }
 
-pub fn lifecycle(root: String, namespace: String, path: String, op: u8, gate: own Receiver<bool>?) ! String {
+/// Does the operation `op` to the world `namespace:path`. `made` is what generates it, which its
+/// snapshot keeps. A rollback puts that list in the world's folder with the rest, so the two change as
+/// one, for the server to take in and `drop_list` (CAL-3486).
+pub fn lifecycle(root: String, namespace: String, path: String, op: u8, gate: own Receiver<bool>?, made: PinnedDimension?) ! String {
     let target = try ready(root.copy(), namespace.copy(), path.copy(), op)
     let name = "{namespace}:{path}"
     let snapshot = backup_for(root.copy(), name.copy(), "snapshot")
@@ -262,10 +311,51 @@ pub fn lifecycle(root: String, namespace: String, path: String, op: u8, gate: ow
     }
     if op == SNAPSHOT {
         try copy_world(target, stage.copy(), gate)
+        // Not one that an earlier rollback left there.
+        if let one = made { try save_generators(stage, [one.copy()]) } else { try drop_list(stage) }
         try replace_world(stage, snapshot, backup_for(root, name, "snapshot-previous"))
     } else {
         assert(op == ROLLBACK)
         try copy_world(snapshot, stage.copy(), gate)
         try replace_world(stage, target, backup_for(root, name, "previous"))
     }
+}
+
+@test
+fn a_templates_list_of_generators_isnt_its_worlds() {
+    let root = temp_dir()!
+    let template = join(root.copy(), "templates/arena")
+    make_dir_all(join(template.copy(), "region"))!
+    save_generators(template.copy(), [PinnedDimension { dimension: String("vault:arena"), pins: [] }])!
+    let stage = stage_template(root.copy(), join(root.copy(), "templates"), "arena", none)!
+    assert(kind(join(stage.copy(), "data"))! == some(Kind.Dir), "the template's data wasn't copied")
+    assert(kind(generators_path(stage))! == none, "the template's list came with it")
+    assert(kind(generators_path(template))! == some(Kind.File), "the template was changed")
+    remove_dir_all(root)!
+}
+
+@test
+fn a_snapshot_has_the_list_it_was_given() {
+    let root = temp_dir()!
+    let folder = join(root.copy(), "dimensions/vault/arena")
+    make_dir_all(join(folder.copy(), "region"))!
+    write(join(folder.copy(), "calcite-world.dat"), [])!
+    mark_managed(folder.copy())!
+    assert(snapshot_list(root.copy(), "vault:arena")! == none)
+    let one = PinnedDimension { dimension: String("vault:arena"), pins: [] }
+    // What a rollback left there, which the server hadn't taken in.
+    save_generators(folder.copy(), [PinnedDimension { dimension: String("vault:old"), pins: [] }])!
+    lifecycle(root.copy(), "vault", "arena", SNAPSHOT, none, some(one))!
+    let all = snapshot_list(root.copy(), "vault:arena")! ?? panic("the snapshot has no list")
+    assert(all[0].dimension == "vault:arena", "the snapshot has another list")
+    drop_list(folder.copy())!
+    lifecycle(root.copy(), "vault", "arena", ROLLBACK, none, none)!
+    assert(list_in(folder.copy())! != none, "a rollback didn't bring the list")
+    write(generators_path(folder), [1, 2, 3])!
+    let err(why) = list_in(folder.copy()) else panic("a damaged list was read")
+    assert(why.contains(generators_path(folder)), "which file is damaged isn't said: {why}")
+    drop_list(folder.copy())!
+    lifecycle(root.copy(), "vault", "arena", SNAPSHOT, none, none)!
+    assert(snapshot_list(root.copy(), "vault:arena")! == none, "a snapshot kept a list it wasn't given")
+    remove_dir_all(root)!
 }

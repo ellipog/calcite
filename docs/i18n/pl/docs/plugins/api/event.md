@@ -149,3 +149,43 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 ```
 
 Wynik: [`enum:EventFlag`](types.md#eventflag). Bity `EventFlag`.
+
+## event_subscribe_filtered
+
+Subskrybuje zdarzenie dla bytów spełniających warunki filtra, więc dla pozostałych funkcja obsługi nie jest wywoływana. Działa dla `entity_death`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit` i `portal_use`, a dla innych zdarzeń zwraca `bad_argument`. W przypadku `projectile_hit` filtr dotyczy pocisku, a nie tego, w co pocisk trafia. Wtyczka może subskrybować zdarzenie raz dla każdego priorytetu, z filtrem lub bez niego. Kolejna próba zwraca `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 439 | 1.43 | global, tylko w fazie wczytywania | `events` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `event` | `event` | ID zdarzenia. |
+| `priority` | [`enum:Priority`](types.md#priority) | Moment uruchomienia funkcji obsługi. |
+| `filter` | [`handle:filter`](README.md#handles) | Filtr należący do tej wtyczki. |
+
+Wynik: [`handle:subscription`](README.md#handles). Subskrypcja.
+
+## event_set_required
+
+Określa, czy po wyłączeniu wtyczki gracze mogą dalej niszczyć bloki bez jej funkcji obsługi `player_break_check` o priorytecie `priority`. Funkcja obsługi jest wymagana, jeśli to wywołanie nie stanowi inaczej: gdy jej wtyczka jest wyłączona, każde zniszczenie bloku jest odrzucane aż do ponownego uruchomienia serwera. Gdy `required` ma wartość false, bloki można niszczyć bez niej. Dopóki wtyczka działa, nieudane wywołanie funkcji obsługi nadal odrzuca dane zniszczenie. Zwraca `unsupported` dla innego zdarzenia, `bad_argument` dla `observe`, które nigdy nie blokuje zniszczenia, oraz `not_found`, jeśli wtyczka nie subskrybuje zdarzenia z priorytetem `priority`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.47 | global, tylko w fazie wczytywania | `events` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `event` | `event` | ID zdarzenia `player_break_check`. |
+| `priority` | [`enum:Priority`](types.md#priority) | Priorytet, z którym zasubskrybowano funkcję obsługi. |
+| `required` | `bool` | Czy bez funkcji obsługi niszczenie bloków jest odrzucane. |
+
+W razie powodzenia zwraca 0.

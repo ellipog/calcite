@@ -149,3 +149,43 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 ```
 
 Resultat: [`enum:EventFlag`](types.md#eventflag). Bitarna i `EventFlag`.
+
+## event_subscribe_filtered
+
+Prenumererar på en händelse för de entiteter som ett filter släpper igenom, så att hanteraren inte anropas för de andra. Det fungerar för `entity_death`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit` och `portal_use`, och ger `bad_argument` för andra händelser. För `projectile_hit` tittar filtret på projektilen, inte på det den träffar. En plugin kan prenumerera på en händelse en gång per prioritet, med eller utan filter. En andra gång returneras `conflict`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 439 | 1.43 | global, bara laddningsfasen | `events` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `event` | `event` | Händelsens id. |
+| `priority` | [`enum:Priority`](types.md#priority) | När hanteraren körs. |
+| `filter` | [`handle:filter`](README.md#handles) | Filtret, ett av pluginens egna. |
+
+Resultat: [`handle:subscription`](README.md#handles). Prenumerationen.
+
+## event_set_required
+
+Om spelare kan fortsätta bryta block utan pluginens `player_break_check`-hanterare med prioriteten `priority` när pluginen har stängts av. En hanterare krävs om inte det här anropet säger något annat: medan pluginen är avstängd nekas varje brytning tills servern startas om. Med `required` false fortsätter brytningarna utan den. Medan pluginen körs nekar ett misslyckat anrop av hanteraren fortfarande den brytningen. Ger `unsupported` för en annan händelse, `bad_argument` för `observe`, som aldrig stoppar en brytning, och `not_found` om pluginen inte prenumererar med `priority`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.47 | global, bara laddningsfasen | `events` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `event` | `event` | Id:t för `player_break_check`. |
+| `priority` | [`enum:Priority`](types.md#priority) | Prioriteten som hanteraren prenumererar med. |
+| `required` | `bool` | Om brytningar nekas utan hanteraren. |
+
+Returnerar 0 vid framgång.

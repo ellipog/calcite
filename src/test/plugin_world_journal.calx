@@ -1,7 +1,8 @@
 /// Checks deleting, rolling back and snapshotting a plugin's world with the rescue journal on,
 /// natively and on Wasmtime: a crash at any step leaves the world whole or gone for good, never half
 /// of it or something older, no other world loses anything the journal holds, and one made again
-/// under the same name starts clean.
+/// under the same name starts clean. In an empty server's pause, none loses an entity that just came into a
+/// chunk of another world (CAL-3556).
 module test.plugin_world_journal
 
 import plugin.abi_v1.{STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_OK, STATUS_PENDING}
@@ -40,6 +41,8 @@ const SNAPSHOT: i32 = 2
 const ROLLBACK: i32 = 3
 const DELETE: i32 = 4
 const TIME: i32 = 5
+// The seconds after which the empty server pauses.
+const PAUSE: i32 = 3
 
 const VAULT: str = #"
 import calcite.{AbiError, GlobalCtx, World}
@@ -217,13 +220,19 @@ fn holds_world(records: LinkedMap<String, (u64, List<u8>)>, name: str) -> bool {
 fn begun(rig: mut Rig, op: i32, fills: bool = false) -> (Receiver<u8>, Sender<bool>) {
     let (steps, go) = rig.server.step_world_lifecycle_for_test()
     var reached = steps
+    var filled = 0
     for turn in 0..200 {
         if fills {
-            rig.console("execute in vault:arena run fill 0 -62 0 159 -62 159 {if turn % 2 == 0 { "stone" } else { "dirt" }}")
-            // On a slow disk the saver may be busy for seconds before it takes more.
+            // On a slow disk the saver may be busy for seconds before it takes more. After 60 ticks of that it
+            // takes every chunk at once, and none is seen to wait, so they're filled whenever it's free
+            // (CAL-3489).
             var waits = 0
             while rig.server.journal_staged_chunks() == 0 {
                 assert(waits < 20000, "no chunk waited for the journal")
+                if not rig.server.saving_busy() {
+                    rig.console("execute in vault:arena run fill 0 -62 0 159 -62 159 {if filled % 2 == 0 { "stone" } else { "dirt" }}")
+                    filled += 1
+                }
                 rig.tick()
                 rig.wait_step()
                 waits += 1
@@ -295,9 +304,11 @@ fn stepped(rig: mut Rig, root: String, op: i32, whole: str, after: str, fills: b
     let before = others(root, "{op}-1")
     let kept = others(root, "{op}-2")
     assert(before.len() > 3 and holds_world(before, "other") and before.len() == kept.len(), "op {op}: {before.len()} records of other worlds, then {kept.len()}")
+    // The saver writes what it still had waiting before it starts the new journal, so a record may
+    // be a newer one there, never an older one.
     for (key, record) in before {
         let held = kept.find(key) else panic("op {op}: {key} is gone")
-        assert(held == record, "op {op}: {key} changed")
+        assert(held == record or held.0 > record.0, "op {op}: {key} changed and is of tick {held.0}, and was of {record.0}")
     }
     for step in 1..5 {
         let found = restarted(root, "{op}-{step}")
@@ -360,7 +371,7 @@ fn folders() {
     make_dir_all("{target}/region")!
     write("{target}/calcite-world.dat", [])!
     mark_managed(target.copy())!
-    lifecycle(root.copy(), "vault", "arena", SNAPSHOT_FOLDER, none)!
+    lifecycle(root.copy(), "vault", "arena", SNAPSHOT_FOLDER, none, none)!
     write("{target}/region/r.0.0.mca", [1u8])!
     // Cut between a rollback's two moves, and then a world inside it opened first.
     rename(target.copy(), "{aside}-previous")!
@@ -375,7 +386,7 @@ fn folders() {
     // Something in place of its snapshot can't be removed.
     remove_dir_all("{aside}-snapshot")!
     write("{aside}-snapshot", [])!
-    lifecycle(root.copy(), "vault", "arena", DELETE_FOLDER, none)!
+    lifecycle(root.copy(), "vault", "arena", DELETE_FOLDER, none, none)!
     assert(not exists(target.copy()) and exists("{aside}-deleted"))
     remove_file("{aside}-snapshot")!
     recover_world(root.copy(), "vault:arena", target)!
@@ -477,16 +488,122 @@ fn run(dir: String) {
     write(join(dir, "run.log"), rig.server.take_log())!
 }
 
-// The run played back from its recording is the same, on however many workers, with no file of the
+// Which cows a start after a kill now would find in the overworld, once the journal's recovered.
+fn cows(rig: mut Rig, root: String, name: String) -> String {
+    for _ in 0..20000 {
+        let left = rig.server.entity_io_for_test(0)!
+        if left.queued == 0 and left.writes == 0 { break }
+        rig.wait_step()
+    }
+    killed(root.copy(), name.copy())
+    let copied = "{root}/killed/{name}"
+    let overworld = "{copied}/world/dimensions/minecraft/overworld"
+    make_dir_all(overworld.copy())!
+    rename("{copied}/world/dim0/entities", "{overworld}/entities")!
+    var lines = List<Entry>()
+    let result = recover("{copied}/rescue", "{copied}/world", "world", "crash", none, mut lines)
+    if let Recovery.Refused(problem) = result { panic("{name}: the journal was refused: {problem}") }
+    let bytes = read("{overworld}/entities/r.0.0.mca")!
+    var out = List<String>()
+    for x in 0..32usize {
+        let stored = stored_in(bytes, x) else continue
+        let there = unpack(ChunkPos { x: i32.wrap(x), z: 0 }, stored, mut lines)! else continue
+        for mark in ["first", "second", "third"] { if has(there, mark) { out.push("{mark} in {x}") } }
+    }
+    return out.join(", ")
+}
+
+// A cow's teleported into a chunk of the overworld that nobody has loaded, on an empty server that's paused, and
+// in the same tick a plugin has its own world copied, rolled back or deleted. That saves the entities of every
+// world, so a crash just after it has the cow too, once (CAL-3556).
+fn paused(dir: String) {
+    let net = Net.new()!
+    let root = join(dir.copy(), "paused")
+    let world = "{root}/world"
+    let rescue = "{root}/rescue"
+    let (vanilla, ready) = load_vanilla_data_for(host_in(dir.copy(), false))
+    var server = open_server_on(vanilla, Link.record(net), world.copy(), true)
+    server.install_plugins(ready)
+    server.set_pause_when_empty(PAUSE)
+    make_dir_all("{root}/players")!
+    make_dir_all(rescue.copy())!
+    server.open_saving(PlayerFiles { folder: "{root}/players" }, world.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join(String("Steve"))
+    rig.console("op Steve")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("forceload add 0 0")
+    write("{world}/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: rescue, level: String("world"), max_bytes: 1 << 30, id: String("w0rld"), started_ms: 0, prefix: String("journal") }, 2)
+    opened(mut rig, 0, "arena")
+    for mark in ["first", "second", "third"] { rig.console("summon cow 8.5 -60 8.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"{mark}\"]\}") }
+    rig.tick_n(10)
+    rig.console("save-all flush")
+    rig.net.close(rig.clients[steve].conn)
+    rig.clients[steve].closed = true
+    while rig.server.players_online() > 0 { rig.tick() }
+    _ = rig.server.take_logs()
+    rig.tick_n(PAUSE * 20 + 20)
+    assert(rig.server.take_logs().any(|e| e.message.contains("pausing")), "the server hasn't paused")
+    var expected = List<String>()
+    for (op, mark, x) in [(SNAPSHOT, "first", 20), (ROLLBACK, "second", 21), (DELETE, "third", 22)] {
+        if op != SNAPSHOT {
+            assert(keep(mut rig, OPEN) == STATUS_OK, "the arena wasn't opened again")
+            for _ in 0..20000 {
+                if keep(mut rig, READY) == STATUS_OK { break }
+                rig.tick()
+                rig.wait_step()
+            }
+            rig.tick_n(5)
+        }
+        rig.settle()
+        let told = answer(mut rig, "tp @e[tag={mark}] {x * 16 + 8} -60 8")
+        assert(told.contains("Teleported"), "op {op}: the teleport said {told}")
+        let said = keep(mut rig, op)
+        assert(said == STATUS_PENDING, "op {op} said {said}")
+        rig.tick()
+        assert(keep(mut rig, READY) != STATUS_OK, "op {op} hasn't begun a tick later")
+        rig.server.await_world_lifecycle_for_test()
+        expected.push("{mark} in {x}")
+        let found = cows(mut rig, root.copy(), "paused-{op}")
+        for want in expected { assert(found.contains(want), "op {op}: a crash in the pause leaves {found}, without {want}") }
+        assert(found.split(" in ").len() == 4, "op {op}: a crash in the pause leaves {found}")
+        rig.tick()
+        let ended = keep(mut rig, op)
+        assert(ended == STATUS_OK, "op {op} ended with {ended}")
+    }
+    rig.server.halt()
+    var waits = 0
+    while rig.server.saves_away() > 0 or rig.server.closing() > 0 {
+        assert(waits < 20000, "the server never stopped")
+        rig.wait_step()
+        rig.server.settle_journal()
+        waits += 1
+    }
+    _ = rig.server.take_logs()
+    write(join(dir, "paused.log"), rig.server.take_log())!
+}
+
+// What the plugin's command says to the console of `op` on the arena.
+fn keep(rig: mut Rig, op: i32) -> i32 {
+    let said = answer(mut rig, "keep {op} 0")
+    let from = said.find("status ") else panic("keep {op} said {said}")
+    let rest = said[from + 7..].copy()
+    return i32.parse(rest[..rest.find(".")!].copy())!
+}
+
+// The runs played back from their recordings are the same, on however many workers, with no file of the
 // world touched.
-fn replay(dir: String) {
+fn replay(dir: String, name: str) {
     set_workers(case_workers())
     let (vanilla, ready) = load_vanilla_data_for(host_in(dir.copy(), true))
-    let world = join(dir.copy(), "replay-{case_workers()}")
-    var server = open_server_on(vanilla, Link.replay(read(join(dir, "run.log"))!)!, world.copy(), true, false)
+    let world = join(dir.copy(), "replay-{name}-{case_workers()}")
+    var server = open_server_on(vanilla, Link.replay(read(join(dir, "{name}.log"))!)!, world.copy(), true, false)
     server.install_plugins(ready)
+    if name == "paused" { server.set_pause_when_empty(PAUSE) }
     let report = server.replay_all()
-    println("{case_workers()} workers: {report.to_string()}")
+    println("{name}, {case_workers()} workers: {report.to_string()}")
     assert(report.same(), report.to_string())
     assert(not is_dir("{world}/dimensions"))
 }
@@ -498,8 +615,16 @@ pub fn main() {
         run(dir)
         return
     }
+    if let dir = variable("CALCITE_WORLD_JOURNAL_PAUSED") {
+        paused(dir)
+        return
+    }
     if let dir = variable("CALCITE_WORLD_JOURNAL_REPLAY") {
-        replay(dir)
+        replay(dir, "run")
+        return
+    }
+    if let dir = variable("CALCITE_WORLD_JOURNAL_REPLAY_PAUSED") {
+        replay(dir, "paused")
         return
     }
     folders()
@@ -514,7 +639,11 @@ pub fn main() {
         }
         if not published(dir.copy(), publish, runtime) {
             run_child("plugin_world_journal", "CALCITE_WORLD_JOURNAL_DIR", dir.copy(), true)
-            for workers in [1usize, 4usize] { run_child_on("plugin_world_journal", "CALCITE_WORLD_JOURNAL_REPLAY", dir.copy(), workers, true) }
+            run_child("plugin_world_journal", "CALCITE_WORLD_JOURNAL_PAUSED", dir.copy(), true)
+            for workers in [1usize, 4usize] {
+                run_child_on("plugin_world_journal", "CALCITE_WORLD_JOURNAL_REPLAY", dir.copy(), workers, true)
+                run_child_on("plugin_world_journal", "CALCITE_WORLD_JOURNAL_REPLAY_PAUSED", dir.copy(), workers, true)
+            }
             remove_dir_all(dir)!
             println("{runtime} deletions and rollbacks checked")
         }

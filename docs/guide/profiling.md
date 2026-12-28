@@ -1,9 +1,11 @@
 ---
-title: Profiling
-description: Built-in server profiler, /tps, /mspt, /health, replay profiling, calcitemc.com/profile, and Linux perf.
+title: Profiling server lag
+description: See what makes a Minecraft server lag with Calcite's built-in profiler. What /tps, /mspt, /health and /profile show, the report in the browser, and Linux perf.
 ---
 
-# Profiling
+# Profiling server lag
+
+To find and fix lag step by step, start with [How to fix server lag](lag.md). This page has every command and what a report holds.
 
 Calcite ships with a built-in profiler, an always-on lag spike recorder, live performance commands, and a web viewer at [calcitemc.com/profile](https://calcitemc.com/profile). It works on Linux, Windows, and macOS with no extra permissions or shell access.
 
