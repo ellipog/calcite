@@ -1,3 +1,5 @@
+import { read } from './repo';
+
 // The fresh square starts at the origin. The Linux suite starts after a warm-up,
 // far from spawn. Mixing either the samples or the medians would change both tests.
 type Server = 'calcite' | 'steelmc';
@@ -88,4 +90,16 @@ export function steelComparison(record: Square) {
 		});
 	});
 	return { chunks, passes, machine: { cpu: machine.cpu, os: machine.os }, rows };
+}
+
+// Only the benchmarks page needs these samples. Read them while building its static pages.
+export function steelBenchmarks() {
+	const file = 'steelmc-worldgen-windows.json', portFile = 'steelmc-26.4.1-worldgen-windows.json';
+	const release: Square = JSON.parse(read(`bench/results/${file}`));
+	const port: Square = JSON.parse(read(`bench/results/${portFile}`));
+	verifySteelPair(release, port);
+	return {
+		release: { file, ...steelComparison(release) },
+		port: { file: portFile, ...steelComparison(port) },
+	};
 }

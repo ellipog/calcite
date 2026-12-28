@@ -3,7 +3,6 @@
 // build runs it first, so a deploy always shows what the repo has recorded.
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { steelComparison, verifySteelPair } from './steelmc';
 import { defaultCalciteProperties } from '../src/lib/calx-text';
 import { SCENARIO_DATA, SESSION_SOURCE, scenarioDetails } from '../src/lib/scenario-source';
 
@@ -16,10 +15,6 @@ const client = read(clientFile), gen = read('worldgen-linux.json'), genOthers = 
 const packs = read('terralith-linux.json'), others = read('others-linux.json');
 
 const disk = read('pregen-disk-linux.json');
-const steelFile = 'steelmc-worldgen-windows.json', portFile = 'steelmc-26.4.1-worldgen-windows.json';
-const steel = read(steelFile), port = read(portFile);
-
-verifySteelPair(steel, port);
 
 const readme = readFileSync('../bench/README.md', 'utf8');
 const lightAt = readme.indexOf('## Light');
@@ -78,8 +73,6 @@ if (light.length < 2) throw new Error('bench/README.md: the light table moved; f
 
 const data = {
 	machine,
-	steelmc: { file: steelFile, ...steelComparison(steel) },
-	steelmcPort: { file: portFile, ...steelComparison(port) },
 	flight: { file: clientFile, commit: short(client.commit), view: client.view, seconds: client.flight_seconds, runs: flights },
 	worldgen: {
 		commit: short(gen.commit),

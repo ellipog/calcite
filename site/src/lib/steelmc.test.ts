@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { steelComparison, verifySteelPair } from './steelmc';
+import { steelBenchmarks, steelComparison, verifySteelPair } from './steelmc';
 
 function square() {
 	const build = { commit: 'a'.repeat(40), minecraft: '26.4.1', binary_sha256: 'b'.repeat(64) };
@@ -68,4 +68,12 @@ test('a separate development run matches the target game and repeats the same wo
 	wrong.servers.steelmc.minecraft = '26.4.1';
 	wrong.servers.calcite.binary_sha256 = 'e'.repeat(64);
 	assert.throws(() => verifySteelPair(release, wrong), /Mismatched/);
+});
+
+test('both published comparisons use the same square and one row per build and worker count', () => {
+	const { release, port } = steelBenchmarks();
+	assert.notEqual(release.file, port.file);
+	assert.equal(release.chunks, port.chunks);
+	assert.deepEqual(release.rows.map(r => [r.server, r.workers]), port.rows.map(r => [r.server, r.workers]));
+	assert.ok(port.rows.every(r => r.minecraft === port.rows[0].minecraft));
 });

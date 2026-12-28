@@ -17,6 +17,7 @@ import { getServerDict } from '@/lib/i18n/server';
 import { JsonLd, trail } from '@/lib/ld';
 import { meta } from '@/lib/meta';
 import { SITE } from '@/lib/site';
+import { steelBenchmarks } from '@/lib/steelmc';
 
 export async function generateMetadata({ params }: { params: Promise<{ locale: string }> }): Promise<Metadata> {
 	const { locale } = await params;
@@ -78,8 +79,9 @@ export default async function Benchmarks({ params }: { params: Promise<{ locale:
 		['run', bm.contents.run],
 	] as const;
 
-	const M = DATA.machine, C = DATA.flight, S = DATA.steelmc;
-	const comparison = (data: typeof S | typeof DATA.steelmcPort) => {
+	const M = DATA.machine, C = DATA.flight;
+	const { release: S, port } = steelBenchmarks();
+	const comparison = (data: typeof S) => {
 		const square = data.rows.map(r => ({ ...r, name: r.server === 'calcite' ? 'Calcite' : 'SteelMC' }));
 		return (
 			<>
@@ -207,7 +209,7 @@ export default async function Benchmarks({ params }: { params: Promise<{ locale:
 							<a href={`${SITE.blob}bench/README.md#steelmc`} className="link">{bm.steel.method}</a>
 						</p>
 						<Disclosure className="mt-6" summary={bm.steel.port} big>
-							{comparison(DATA.steelmcPort)}
+							{comparison(port)}
 						</Disclosure>
 					</Section>
 

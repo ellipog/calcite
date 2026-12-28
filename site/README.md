@@ -36,7 +36,7 @@ The site is then at http://localhost:3000. Under `next dev` it also serves two i
 | Page | Source |
 |---|---|
 | `/` | `src/app/[locale]/page.tsx`, with numbers from `src/lib/data.ts`, the hot restart and crash measurements and the comparison with vanilla from `docs/hosting.md`'s tables, the compatibility search over the guide, the differences in `rig/differences/` and the protocol bot's scenarios in `src/rig/session.calx` (`compatibilityIndex()` in `src/lib/repo.ts`), the count of cases for each step of world generation from `cases/<probe>/*.json`, and the `/sethome` handler in `src/components/site/plugin-preview.tsx`, copied from `src/test/plugin_sdk.calx` |
-| `/benchmarks` | `src/lib/data.ts` |
+| `/benchmarks` | `src/lib/data.ts` and the SteelMC runs read by `src/lib/steelmc.ts` |
 | `/minecraft-server-software` | `src/lib/i18n/compare.ts` and its translations, with the speeds from `src/lib/data.ts`. What it says about the other servers is looked up by hand, on the day in `CHECKED` |
 | `/docs` and `/docs/*` | `docs/guide/README.md` and the pages it lists, then `plugins/api/HOST_API.md` and the plugin guide pages it lists, then the plugin ABI reference in `docs/plugins/api/`, in the order its `README.md` lists them |
 | `/docs/plugins` | The plugins overview, in the docs frame: sections of `plugins/api/HOST_API.md` and `plugins/samples/README.md`, and the samples' code |
@@ -60,7 +60,7 @@ When the browser supports the Translator API for a language pair, it can transla
 
 `scripts/data.ts` writes `src/lib/data.ts` from `bench/results/*.json` (Linux 3-pass worldgen runs in `terralith-linux.json`, `others-linux.json`, `worldgen-linux.json`, `pumpkin-worldgen-linux.json` and `others-worldgen-linux.json`, plus the real-client flights in `client-linux.json` or `client-windows.json`, and the disk space a pregenerated chunk takes in `pregen-disk-linux.json`) and from the light table in `bench/README.md`. If that table moves or changes shape the script stops with an error saying so, rather than build a page with wrong numbers. `src/lib/data.ts` is committed, so the site builds without running it, but `bun run build` always runs it first.
 
-The SteelMC section uses separate paired runs for the release (`steelmc-worldgen-windows.json`) and the development build (`steelmc-26.4.1-worldgen-windows.json`). They stay separate from the warmed Linux curves and the time estimates in the pregeneration calculator. The data step rejects missing passes, duplicate runs and incomplete squares.
+The SteelMC section uses separate paired runs for the release (`steelmc-worldgen-windows.json`) and the development build (`steelmc-26.4.1-worldgen-windows.json`). They stay separate from the warmed Linux curves and the time estimates in the pregeneration calculator. The benchmarks page reads both files from `bench/results` at build time and rejects missing passes, duplicate runs and incomplete squares.
 
 A newly recorded run (`calx bench/worldgen.calx --record`, `calx bench/client.calx --record`, etc.) shows on the site with the next build.
 
