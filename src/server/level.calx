@@ -145,7 +145,7 @@ import world.analog_output.{container_id_matches, container_signal_of, slots_sig
 import world.sources.{arrow_press, arrows_press, button_bounds, plate_entered, rail_entered, rod_struck, sculk_activate, tripwire_entered}
 import world.implicit_components.{data_loads, with_item_components}
 import world.block_entity_updates.{block_entity_class, block_entity_ids, block_entity_infos, block_entity_map, filter_update_fields, in_spawnable_bounds, is_dummy, ordered_block_entity_map, kept_packed, kind_of, load_static, made_block_entity, place_of, pos_from_tag, put_all_waiting, saved_block_entities, saved_block_entities_in, sends_update_packet, slots_dropped, update_tag, with_hit_direction}
-import world.block_entity_ticks.{HeartState, EMERGENCY, empty_hive, BEEHIVE_TICKER, CATALYST_TICKER, VIBRATION_TICKER, POTENT_SULFUR_TICKER, COOKING_TICKER, COOLING_TICKER, CREAKING_HEART_TICKER, BELL_TICKER, CONDUIT_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER, BREWING_TICKER, FURNACE_TICKER, HOPPER_TICKER, GATEWAY_COOLDOWN, NO_TICKER, PISTON_TICKER, add_occupant, playing_song, song_changed_with_notice, stop_song, stop_song_with_notice, tick_block_entity, ticker_of}
+import world.block_entity_ticks.{HeartState, EMERGENCY, empty_hive, BEEHIVE_TICKER, CATALYST_TICKER, CRAFTER_TICKER, VIBRATION_TICKER, POTENT_SULFUR_TICKER, COOKING_TICKER, COOLING_TICKER, CREAKING_HEART_TICKER, BELL_TICKER, CONDUIT_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER, BREWING_TICKER, FURNACE_TICKER, HOPPER_TICKER, GATEWAY_COOLDOWN, NO_TICKER, PISTON_TICKER, add_occupant, playing_song, song_changed_with_notice, stop_song, stop_song_with_notice, tick_block_entity, ticker_of}
 import world.block_level.{BLOCK_BROKEN, BeaconPulse, BeaconState, BlockLevel, ConduitState, DispenseSuccess, brush_stage, MovingPiston, Openers, PendingTool, PistonPush, Released, SHULKER_CLOSED, destroy_block, destroy_block_with_notice, legacy_block, prepare_block_destruction, remove_block, update_output_signal, update_output_signal_with_notice}
 import world.digging.{decrease_eggs, interact_ore, java_int, shrunk, wants_mark, with_damage}
 import world.water_blocks.{brittle_step}
@@ -4720,7 +4720,7 @@ pub struct Level {
     pub quarantined: Set<i64> = Set<i64>()
     bindings: OpenHashMap<i64, TickerBinding> = OpenHashMap<i64, TickerBinding>()
     next_ticker: u64 = 1
-    // Packed positions of verified-idle vibration/catalyst/beehive tickers skipped in O(1) until
+    // Packed positions of verified-idle vibration/catalyst/beehive/crafter tickers skipped in O(1) until
     // mutated (`own_block_entity`, `put_block_entity_tag`, `add_ticker`, `remove_block_entity`,
     // `drop_tickers`, or `set_block_limited`).
     idle_tickers: OpenHashSet<i64> = OpenHashSet<i64>()
@@ -4759,6 +4759,7 @@ pub struct Level {
     pub track_sent: bool = true
     active_tickers: List<usize> = List<usize>()
     active_tickers_valid: bool = false
+    active_skips_crafters: bool = false
     idle_excluded: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     current_ticker_pos: usize = 0
     furnace_cooking_valid: OpenHashMap<i64, i64> = OpenHashMap<i64, i64>()
@@ -18564,8 +18565,8 @@ impl Level {
         return true
     }
 
-    /// Whether trial spawners and vaults rest, `rest_ticker`, and hives tick in place,
-    /// `tick_bees_inside`, or each is ticked in full each tick, only to compare with (CAL-2772).
+    /// Whether trial spawners and vaults rest, hives tick in place and idle crafters sleep,
+    /// or each is ticked in full each tick, only to compare with (CAL-2772).
     pub fn set_quick_tickers(mut self, on: bool) {
         self.quick_tickers = on
         if not on { self.resting.clear() }
@@ -19026,6 +19027,12 @@ impl Level {
         self.changes.cause = ChangeCause { kind: kind, from: some((at.x, at.y, at.z)), about: self.what_at(at.x, at.y, at.z) }
     }
 
+    // Even an idle crafter can be where the server must stop to deliver an event before the
+    // next ticker. Check both when jumping to an active ticker and when walking one at a time.
+    fn can_skip_crafters(self) -> bool {
+        return self.quick_tickers and not self.profile_be and not self.causing and not self.hearing_waits()
+    }
+
     fn resume_tickers(mut self) -> (i32, i32, i32)? {
         self.stopped_for_push = false
         self.stopped_for_drops = false
@@ -19063,6 +19070,7 @@ impl Level {
         let use_active_skip = runs and self.columns.hopper_batch == none and sleeping_total > 0 and sleeping_total * 4 >= self.tickers.len()
         if use_active_skip and not self.active_tickers_valid {
             self.active_tickers.clear()
+            self.active_skips_crafters = false
             self.idle_excluded.clear()
             // Only populate `idle_excluded` when active tickers fit within the incremental cap
             // (<= 1024); otherwise `wake_idle_ticker` invalidates anyway.
@@ -19075,6 +19083,11 @@ impl Level {
                 let tp = self.tickers[idx].packed
                 if (not has_hs or not self.hopper_sleep.contains(tp)) and (not has_hc or not self.hopper_cool_until.contains(tp)) and (not has_vp or not self.vib_parked.contains(tp)) {
                     if has_idle and self.idle_tickers.contains(tp) {
+                        if not self.active_skips_crafters {
+                            if let binding = self.bindings.get(tp) {
+                                self.active_skips_crafters = binding.ticker == CRAFTER_TICKER
+                            }
+                        }
                         if track_idle_excl {
                             self.idle_excluded.insert(tp, idx)
                         }
@@ -19092,7 +19105,7 @@ impl Level {
         // Whether a stop is known to be empty, `stop_is_empty`, as nothing's ticked since.
         var stop_empty = false
         while i < self.tickers.len() {
-            if use_active_skip and self.active_tickers_valid {
+            if use_active_skip and self.active_tickers_valid and (not self.active_skips_crafters or self.can_skip_crafters()) {
                 while active_pos < self.active_tickers.len() and self.active_tickers[active_pos] < i {
                     active_pos += 1
                 }
@@ -19143,7 +19156,7 @@ impl Level {
             if not last_tick_ok or not self.place.in_border(t.pos.x, t.pos.z) or (not self.quarantined.is_empty() and self.quarantined.contains(p)) {
                 continue
             }
-            if not self.idle_tickers.is_empty() and self.idle_tickers.contains(p) {
+            if not self.idle_tickers.is_empty() and self.idle_tickers.contains(p) and (binding.ticker != CRAFTER_TICKER or self.can_skip_crafters()) {
                 self.tickers[cur_idx].first = false
                 self.tickers[cur_idx].logged_invalid = false
                 continue
@@ -37136,6 +37149,18 @@ impl BlockLevel for Level {
 
     fn set_recipe_hint(mut self, x: i32, y: i32, z: i32, id: String) {
         self.recipe_hints.insert(BlockPos { x: x, y: y, z: z }.pack(), id.copy())
+    }
+
+    fn idle_crafter(mut self, x: i32, y: i32, z: i32) {
+        // Starting another craft writes the timer and wakes the ticker.
+        if not self.ticking_entities or not self.can_skip_crafters() { return }
+        self.idle_tickers.insert(BlockPos { x: x, y: y, z: z }.pack())
+        if self.active_tickers_valid and self.active_tickers.len() <= 1024usize {
+            // The end of this walk removes sleepers from a short list.
+            self.active_skips_crafters = true
+        } else {
+            self.active_tickers_valid = false
+        }
     }
 
     fn crafter_asks(mut self, grid: List<Tag?>, state: u32, x: i32, y: i32, z: i32) -> bool {
