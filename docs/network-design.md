@@ -37,7 +37,7 @@ It doesn't cover:
 7. **The EULA** is agreed to once, in the `eula.txt` beside `network.toml`.
 8. **Options of one server's**, such as `--world`, `--universe` and `--pidFile`, are a mistake with a `network.toml`.
 
-`settings` and `calcite` are another way to write the settings of the two files, as a table for each. The mistakes in the file are said in English.
+`settings` and `calcite` are another way to write the settings of the two files, as a table for each. The mistakes in the file are said in the language of the console, which is the entry's `language`. Only why a file isn't TOML is said in English.
 
 ## The processes
 
