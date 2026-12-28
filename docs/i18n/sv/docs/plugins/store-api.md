@@ -62,7 +62,7 @@ curl 'https://calcitemc.com/api/v1/listings?limit=100&after=atlas'
 
 ### Sökning {#search}
 
-En plugin matchar när varje ord finns i dess namn, id eller skaparens namn. För en port av en mod räknas även de ursprungliga skaparna. En plugin vars namn eller id är exakt din text kommer först, sedan de mest nedladdade. Utan `q` får du de mest nedladdade pluginerna.
+En plugin matchar när varje ord finns i dess namn, id, skaparens namn, sammanfattningen eller taggarna. För en port av en mod räknas även de ursprungliga skaparna. En plugin vars namn eller id är exakt din text kommer först, sedan träffar i namn, id eller skapare och sist de som hittades via sammanfattning eller taggar. I varje grupp kommer de mest nedladdade först. Utan `q` får du de mest nedladdade pluginerna.
 
 En sökning ger upp till 50 pluginer, eller färre med `limit`. Den har inga sidor: `more` är `true` när det fanns fler, så gör sökningen snävare. Texten får vara 200 byte lång.
 

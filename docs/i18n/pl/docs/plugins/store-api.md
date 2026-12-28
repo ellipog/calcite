@@ -62,7 +62,7 @@ curl 'https://calcitemc.com/api/v1/listings?limit=100&after=atlas'
 
 ### Wyszukiwanie {#search}
 
-Wtyczka pasuje, gdy każde słowo występuje w jej nazwie, identyfikatorze lub nazwie twórcy. W przypadku portu moda liczą się też jego pierwotni autorzy. Najpierw pojawia się wtyczka, której nazwa lub identyfikator to dokładnie podany tekst, a potem najczęściej pobierane. Bez `q` otrzymasz najczęściej pobierane wtyczki.
+Wtyczka pasuje, gdy każde słowo występuje w jej nazwie, identyfikatorze, nazwie twórcy, podsumowaniu lub tagach. W przypadku portu moda liczą się też jego pierwotni autorzy. Najpierw pojawia się wtyczka, której nazwa lub identyfikator to dokładnie podany tekst, potem trafienia w nazwie, identyfikatorze lub twórcy, a na końcu wtyczki znalezione po podsumowaniu lub tagach. W każdej grupie najpierw są najczęściej pobierane. Bez `q` otrzymasz najczęściej pobierane wtyczki.
 
 Wyszukiwanie zwraca do 50 wtyczek, a z parametrem `limit` mniej. Nie ma stron: `more` ma wartość `true`, gdy było ich więcej, więc zawęź wyszukiwanie. Tekst może mieć 200 bajtów.
 

@@ -62,7 +62,7 @@ curl 'https://calcitemc.com/api/v1/listings?limit=100&after=atlas'
 
 ### Suche {#search}
 
-Ein Plugin passt, wenn jedes Wort in seinem Namen, seiner ID oder dem Namen des Creators vorkommt. Bei der Portierung einer Mod zählen auch die ursprünglichen Autoren. Zuerst kommt ein Plugin, dessen Name oder ID genau deinem Text entspricht, danach die am häufigsten heruntergeladenen. Ohne `q` erhältst du die am häufigsten heruntergeladenen Plugins.
+Ein Plugin passt, wenn jedes Wort in seinem Namen, seiner ID, dem Namen des Creators, der Kurzfassung oder den Tags vorkommt. Bei der Portierung einer Mod zählen auch die ursprünglichen Autoren. Zuerst kommt ein Plugin, dessen Name oder ID genau deinem Text entspricht, dann Treffer in Name, ID oder Creator, zuletzt die über Kurzfassung oder Tags gefundenen. Innerhalb jeder Gruppe stehen die am häufigsten heruntergeladenen vorn. Ohne `q` erhältst du die am häufigsten heruntergeladenen Plugins.
 
 Eine Suche liefert bis zu 50 Plugins, mit `limit` auch weniger. Seiten gibt es nicht: `more` ist `true`, wenn es weitere Treffer gab. Grenze die Suche dann ein. Der Text darf 200 Byte lang sein.
 
