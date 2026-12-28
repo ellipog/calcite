@@ -9,6 +9,7 @@ import jrt.builder.{joiner_length, joiner_to_string}
 import jrt.classes.{ARRAY_LIST, BIT_SET, BYTE_ARRAY, COMPLETABLE_FUTURE, HASH_MAP, LINKED_BLOCKING_QUEUE, OBJECT, OBJECT_ARRAY, OLD_VECTOR, OUT_OF_MEMORY_ERROR, PACKAGE, REFERENCE_QUEUE, SOFT_REFERENCE, STACK_OVERFLOW_ERROR, THREAD, WEAK_HASH_MAP, WEAK_REFERENCE}
 import jrt.futures
 import jrt.hashtables
+import jrt.item_meta
 import jrt.jobs
 import jrt.lists
 import jrt.maps
@@ -20,7 +21,10 @@ import jrt.sets
 import jrt.threads
 import jrt.trees
 import jrt.vectors
+import jrt.slots.{new_item}
+import jrt.stack.{Stack}
 import jrt.vm.{Vm}
+import std.nbt.{Tag, parse_snbt}
 
 const MIB: usize = 1048576
 
@@ -32,6 +36,8 @@ fn main() {
     one_call()
     what_a_loop_keeps()
     loops_in_loops()
+    for_eachs_in_for_eachs()
+    items_with_much()
     stopped_jobs()
     a_job_on_top()
     how_deep_a_job_is()
@@ -63,12 +69,12 @@ fn new_list_of(vm: mut Vm, n: i32) -> Ref ! Thrown {
 // A list, a number and a text in each of 350,000 passes, over a million objects in one call.
 fn one_call() {
     var vm = start()
-    let since = vm.began()
+    var since = vm.began()
     var last = NULL
     var early: usize = 0
     for i in 0..350000 {
-        if vm.is_full() {
-            vm.clean(since, [last])
+        if vm.is_due(since) {
+            vm.clear(mut since, [last])
         }
         if i == 150000 {
             early = vm.used()
@@ -156,6 +162,73 @@ fn loops_in_loops() {
     assert(text_of(mut vm, old)! == "[-1]", "and what's kept")
     assert(most < 160 * MIB, "{most} bytes, and not all it made")
     vm.release(old)
+}
+
+// A plugin's `outer.forEach(x -> { ...; inner.forEach(...); })`: what each pass of the library's own loop makes
+// goes too, though the inner loop has just collected each time.
+fn for_eachs_in_for_eachs() {
+    var vm = start()
+    vm.hooks.accept = does
+    vm.pausable.accept = does
+    let outer = new_list_of(mut vm, 0)!
+    let small = new_list_of(mut vm, 1)!
+    for i in 0..39 {
+        _ = lists.add(mut vm, outer, small)!
+        let word = vm.new_text("{i}")
+        _ = lists.add(mut vm, small, word)!
+    }
+    vm.keep(outer)
+    let before = vm.live_count()
+    let f = vm.new_object(OBJECT)
+    vm.keep(f)
+    lists.for_each(mut vm, outer, f)!
+    let more = vm.live_count() - before
+    assert(more < 8000, "{more} objects are still there of the 40,000 it made")
+}
+
+fn does(vm: mut Vm, f: Ref, x: Ref) ! Thrown {
+    if vm.class_at(x) == ARRAY_LIST {
+        for _ in 0..1000 {
+            _ = try vm.new_bytes(BYTE_ARRAY, 8192)
+        }
+        try lists.for_each(mut vm, x, f)
+        return
+    }
+    _ = try vm.new_bytes(BYTE_ARRAY, 1048576)
+}
+
+// What an item says is as much as all else in it, so a loop that asks for one with a lot on it collects in time.
+fn items_with_much() {
+    var vm = start()
+    var lines: List<Tag> = []
+    for i in 0..60 {
+        lines.push(parse_snbt("\{extra:[\{text:'Line {i}',color:'gray',italic:0b\}],text:''\}")!)
+    }
+    var s = Stack.new("diamond_sword", 1)
+    s.put("lore", Tag.List(lines))
+    let sword = new_item(mut vm, s)
+    vm.keep(sword)
+    let name = vm.new_text("Blade")
+    vm.keep(name)
+    var since = vm.began()
+    for _ in 0..4000 {
+        if vm.is_due(since) {
+            vm.clear(mut since, [])
+        }
+        let meta = item_meta.get_item_meta(mut vm, sword)!
+        item_meta.set_display_name(mut vm, meta, name)!
+    }
+    let left = vm.live_count()
+    assert(vm.collections() > 2 and left < 3000, "{vm.collections()} collections and {left} objects")
+    // Each that only looks shares it, and takes next to nothing.
+    let had = vm.collections()
+    for _ in 0..4000 {
+        if vm.is_due(since) {
+            vm.clear(mut since, [])
+        }
+        _ = item_meta.get_item_meta(mut vm, sword)!
+    }
+    assert(vm.collections() <= had + 1, "{vm.collections() - had} collections for what takes nothing")
 }
 
 // Threads that stop in the middle. Each function below is what the converter writes for a method of
@@ -284,10 +357,11 @@ fn stopped_jobs() {
             all.push(o)
         }
         for n in 0..PASSES + 2 {
+            let had = vm.collections()
             next_tick(mut vm)
             // The first tick is 50 ms after they started.
             assert(vm.stopped.len() == (if n < PASSES - 1 { 3 } else { 0 }), "{vm.stopped.len()} threads wait after tick {n}")
-            assert(not vm.is_full(), "the queue has collected")
+            assert(n >= PASSES - 1 or vm.collections() >= had + 6, "{vm.collections() - had} collections in tick {n}, the threads' and the queue's")
             // A listener's loop, while the threads stand still.
             let since = vm.began()
             let mine = vm.new_text("mine")
@@ -473,7 +547,7 @@ fn many_calls() {
 
 fn large_arrays() {
     var vm = start()
-    let since = vm.began()
+    var since = vm.began()
     var early: usize = 0
     for tick in 0..2000 {
         let xs = vm.new_bytes(BYTE_ARRAY, 262144)!
@@ -485,8 +559,8 @@ fn large_arrays() {
     }
     assert(is_level(vm, early), "an array of 256 KiB a tick: {early} bytes after 200, {vm.used()} after 2,000")
     for i in 0..2000 {
-        if vm.is_full() {
-            vm.clean(since, [])
+        if vm.is_due(since) {
+            vm.clear(mut since, [])
         }
         let xs = vm.new_bytes(BYTE_ARRAY, 262144)!
         assert(vm.load_b(xs, 262143)! == 0, "each starts empty")
@@ -656,11 +730,11 @@ fn what_grows_without_end() {
     vm.keep(f)
     let work = vm.new_object(PACKAGE)
     vm.keep(work)
-    let since = vm.began()
+    var since = vm.began()
     why = none
     while why == none {
-        if vm.is_full() {
-            vm.clean(since, [])
+        if vm.is_due(since) {
+            vm.clear(mut since, [])
         }
         if let err(e) = futures.then_run(mut vm, f, work) {
             why = some(e)

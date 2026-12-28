@@ -13,6 +13,7 @@ import jrt.meta.{Meta}
 import jrt.memory.{end_of_last, end_of_text, zeros}
 import jrt.waits.{Frame, MOST_LOOKS, Waits}
 import jrt.saved.{SavedClass}
+import jrt.stack.{Stack}
 import jrt.null_names.{name_in, place_of}
 import jrt.old_parts.{OldKinds}
 import jrt.outside.{Arriving, Comeback, Completed, FileError, Granted, LineRan, Passing, Uuid, WorldDone}
@@ -2246,8 +2247,6 @@ pub struct Vm {
     counted: u64 = 0
     /// The bytes of what was made up to the last collection.
     made_before: u64 = 0
-    /// What that has to come to for a loop of the library's.
-    full_at: u64 = u64(LOOP_BYTES)
     /// What a collection works with, kept from one to the next. They're large, and the allocator would
     /// leave holes where they were.
     finder: Finder? = some(Finder())
@@ -3030,10 +3029,23 @@ impl Vm {
     // Counts a payload as it's made.
     @inline
     fn count_data(mut self, data: Data) {
+        if let Item(s) = data {
+            self.count_item(s)
+            return
+        }
         let n = data.bytes()
         self.made_bytes += n
         if n > PAGE_BYTES {
             self.has_large(n, data.end())
+        }
+    }
+
+    // An item is many small blocks, so none of the large gaps is for it.
+    fn count_item(mut self, item: Shared<Stack>) {
+        let n = item.value.weight()
+        self.made_bytes += n
+        if n > PAGE_BYTES {
+            self.has_grown(end_of_text(item.value.id), n)
         }
     }
 
@@ -3280,6 +3292,12 @@ impl Vm {
     pub fn new_with(mut self, class: i32, data: own Data) -> Ref {
         self.count_data(data)
         return self.make(class, data)
+    }
+
+    /// Another object for an item that one has already. They share it until either changes, so it takes
+    /// no more memory, and plugins do this for each thing they want to know of one.
+    pub fn new_same(mut self, class: i32, item: own Shared<Stack>) -> Ref {
+        return self.make(class, Data.Item(item))
     }
 
     // An object of a class with no fields.
@@ -4185,7 +4203,7 @@ impl Vm {
     }
 
     // Garbage. Between the server's calls nothing holds a reference in a local, so `tidy` frees every
-    // object nothing reaches. During one, only a loop in a plugin's method does, with `clean`: what
+    // object nothing reaches. During one, only a loop in a plugin's method does, with `clear`: what
     // the methods and the library functions that wait for it hold was there before it began, so it
     // frees only what's newer than that, and what its own locals hold stays. The library's own loops
     // can do the same if each reference they hold and got since they began is in the list they give.
@@ -4234,7 +4252,6 @@ impl Vm {
         self.earlier = none
         self.drop_spares()
         self.collected()
-        self.full_at = self.counted + u64(self.collect_at)
     }
 
     // Starts counting again after a collection.
@@ -4278,17 +4295,11 @@ impl Vm {
         return self.counted + u64(self.made_bytes) > from.full
     }
 
-    /// Whether one of the library's should call `clean`.
-    @inline
-    pub fn is_full(self) -> bool {
-        return self.counted + u64(self.made_bytes) > self.full_at
-    }
-
-    /// `clean`, for a loop with a count of its own. Loops in what it calls collect too, and the count they
-    /// all shared would always have begun again just before this one's next pass.
+    /// `clean` for a loop, the library's own too, which has a count of its own. Loops in what it calls collect
+    /// too, and a count they all shared would always have begun again just before this one's next pass.
     @cold
     pub fn clear(mut self, from: mut Began, held: List<Ref>) {
-        self.clean_from(from, held)
+        self.clean(from, held)
         from.full = self.counted + u64(self.collect_at)
     }
 
@@ -4296,11 +4307,6 @@ impl Vm {
     /// and every older object included. `held` is every reference in that method's locals.
     @cold
     pub fn clean(mut self, from: Began, held: List<Ref>) {
-        self.clean_from(from, held)
-        self.full_at = self.counted + u64(self.collect_at)
-    }
-
-    fn clean_from(mut self, from: Began, held: List<Ref>) {
         self.last_look = (NULL, 0, 0)
         let base = self.after_last
         let since = if from.round == self.round { from } else { base }
