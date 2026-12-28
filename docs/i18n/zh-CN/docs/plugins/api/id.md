@@ -48,7 +48,7 @@ int32_t calcite_v1_id_name(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_
 
 ## id_in_tag
 
-注册表条目是否在某个标签中，以数据包当前的定义为准。目前仅支持 `feature` 提供者调用中的方块，其他情况返回 `unsupported`。在 live 调用中，可用 `live_tag` 获取标签的内容。
+根据当前数据包的定义，判断注册表条目是否属于指定标签。此处没有标签表的注册表（战利品表和维度）返回 `unsupported`；注册表没有该标签时返回 `not_found`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

@@ -21,19 +21,19 @@ På Linux, i en terminal:
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-Då får du den senaste nightlyn. Vill du ha den senaste stabila versionen lägger du till `-Release` på Windows eller `--release` på Linux:
+Då får du den senaste nightlyn. Vill du ha den senaste stabila versionen använder du det första av de här kommandona på Windows eller det andra på Linux:
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+irm https://calcitemc.com/install-stable.ps1 | iex
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
 ```
 
 En stabil version är för dig som hellre vill ha en version som bara har fått rättningar ett tag än de senaste funktionerna. [Nightlyer och stabila versioner](#nightlies-and-stable-releases) förklarar hur du byter senare.
 
-Installationsprogrammet laddar ner versionen för din processor, kontrollerar dess SHA-256 och frågar efter mappen, om du vill ha nightlyer eller stabila versioner, serverns namn, ditt Minecraft-namn, vilka som får ansluta och om du godkänner Minecrafts EULA. Enter behåller det föreslagna svaret, och vill du ändra mer frågar det också efter spelläge, svårighetsgrad, världstyp, seed, spelargräns, synavstånd och port. Om en annan server redan använder port 25565 föreslår det nästa lediga. Till sist visar det adressen att ansluta till, eller säger varför servern inte kunde starta. Raden längst ner i serverns fönster kommer från [`console-dashboard`](console.md#the-dashboard). [Spela med vänner](friends.md) förklarar hur andra når servern. Frågorna är på engelska.
+Installationsprogrammet laddar ner versionen för din processor, kontrollerar dess SHA-256 och frågar efter mappen, om du vill ha nightlyer eller stabila versioner, serverns namn, ditt Minecraft-namn, vilka som får ansluta och om du godkänner Minecrafts EULA. Enter behåller det föreslagna svaret, och vill du ändra mer frågar det också efter spelläge, svårighetsgrad, världstyp, seed, spelargräns, synavstånd och port. Om en annan server redan använder port 25565 föreslår det nästa lediga. Till sist visar det adressen att ansluta till, eller säger varför servern inte kunde starta. Raden längst ner i serverns fönster kommer från [`console-dashboard`](console.md#the-dashboard). [Minecraft-server för vänner](friends.md) förklarar hur andra når servern. Frågorna är på engelska.
 
 - På Windows hamnar servern i `calcite` i din användarmapp, med en genväg på skrivbordet och i Start-menyn. Den behöver inga administratörsrättigheter.
 - På Linux hamnar den i `~/calcite`, och den kan köras i bakgrunden med systemd och starta med datorn. `~/calcite/manage` startar och stoppar den, följer loggen och kör konsolkommandon. Som root får servern en egen användare, `calcite`, och en systemtjänst med filerna i `/opt/calcite`, och kommandot är `sudo /usr/local/bin/calcite`.
@@ -205,7 +205,7 @@ Vitlistan är avstängd som standard (`white-list=false`), så vem som helst kan
 
 Konsolkommandon sparar listorna direkt. Om du redigerar `whitelist.json` för hand, kör `whitelist reload` eller starta om servern. Operatörer läggs i `ops.json` på samma sätt, med en `level`; `pregen` kräver nivå 4, eller konsolen.
 
-[Spela med vänner](friends.md) handlar om andra datorer hemma och vänner över internet.
+[Minecraft-server för vänner](friends.md) handlar om andra datorer hemma och vänner över internet.
 
 ## Anslut {#join}
 
@@ -215,7 +215,7 @@ För att stoppa servern, skriv `stop` i dess konsol eller tryck Ctrl+C. SIGTERM,
 
 ## Docker {#docker}
 
-Calcite har en egen avbildning, `ghcr.io/ellipog/calcite`, och ägg för Pterodactyl och Pelican: se [Docker och hostingpaneler](docker.md). För att bygga en avbildning själv på en annan bas:
+Calcite har en egen avbildning, `ghcr.io/ellipog/calcite`, och ägg för Pterodactyl och Pelican: se [Minecraft-server i Docker](docker.md) och [Ägg för Pterodactyl och Pelican](pterodactyl.md). För att bygga en avbildning själv på en annan bas:
 
 En minimal avbildning behöver libcurl och CA-certifikaten tillagda. Den här `Dockerfile` kör den senaste nightlyn med sina filer i `/data`, eller den senaste stabila versionen om du sätter `release/` före filnamnet, och väljer `calcite-linux-x64.tar.gz` eller `calcite-linux-arm64.tar.gz` utifrån Dockers `TARGETARCH`, så att samma fil kan byggas på både x86-64 och ARM64:
 
@@ -243,6 +243,8 @@ Första starten stoppar vid EULA:n, som på vilket system som helst: sätt `eula
 ## Nästa steg {#next}
 
 - [Inställningar](configuration.md): vad du kan ställa in, och hur.
-- [Förgenerera chunkar](../pregen.md): skapa en världs chunkar innan någon går dit.
+- [Så förgenererar du chunkar](../pregen.md): skapa en världs chunkar innan någon går dit.
 - [Bakom en proxy](proxies.md): kör den bakom Velocity.
-- [Docker och hostingpaneler](docker.md): avbildningen, Docker Compose, Pterodactyl och Pelican.
+- [Flytta från vanilla eller Paper](vanilla.md): ta med en värld du redan har.
+- [Minecraft-server i Docker](docker.md): avbildningen, Docker Compose och inställningar.
+- [Ägg för Pterodactyl och Pelican](pterodactyl.md): kör servern på en hostingpanel.

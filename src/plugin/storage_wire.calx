@@ -6,7 +6,23 @@ import world.pos.{ChunkPos}
 
 pub type Revision = [u8; 16]
 
+// What a store may ask for as it opens, bits of the mask its answer ends with.
 const OPEN_SECTIONS: u32 = 1
+const OPEN_BATCH: u32 = 2
+const OPEN_JOBS: u32 = 4
+
+pub enum BatchMutation {
+    Save(RecordKind, ChunkPos, u64, Revision?, Revision, List<u8>)
+    Delete(RecordKind, ChunkPos, u64, Revision?, Revision)
+    SaveSections(ChunkPos, u64, Revision?, Revision, bool, List<u8>)
+}
+
+pub enum BatchReply {
+    Accepted(Revision)
+    Conflict
+    Corrupt(String)
+    Failed(bool, String)
+}
 
 pub enum StorageRequest {
     Open(Revision, String, u32, u64)
@@ -19,20 +35,36 @@ pub enum StorageRequest {
     Scan(RecordKind)
     ReadSections(ChunkPos)
     SaveSections(ChunkPos, u64, Revision?, Revision, bool, List<u8>)
+    SaveBatch(List<BatchMutation>)
+    /// The records that will be read soon, in that order.
+    Ahead(RecordKind, List<ChunkPos>)
+    /// Asks for a job: one it'll need soon alone, or with `true` upkeep too.
+    Plan(bool)
+    /// Does a job, on any thread, with no store.
+    Work(List<u8>)
+    /// What a job came to, or nothing where it failed.
+    Finish(u64, List<u8>?)
 }
 
 pub enum StorageReply {
     Ok
-    SectionDeltas
+    /// Opened, with whether it takes section deltas, whether it takes batches and whether it has jobs.
+    Offers(bool, bool, bool)
     Found(Revision, List<u8>)
     Absent
     Corrupt(String)
     Failed(bool, String)
     Conflict
     Accepted(Revision)
+    BatchResults(List<BatchReply>)
     Durable(u64)
     Present(List<u64>)
     Regions(List<ChunkPos>)
+    /// A job and its number, which is 0 where there's none, and in how many milliseconds to ask for upkeep again.
+    Planned(u64, u32, List<u8>)
+    Worked(List<u8>)
+    /// The record comes once this job is finished.
+    Later(u64)
 }
 
 fn kind_byte(kind: RecordKind) -> u8 {
@@ -45,9 +77,7 @@ fn kind_byte(kind: RecordKind) -> u8 {
 
 fn put_blob(out: mut List<u8>, bytes: List<u8>) {
     put_u32_le(mut out, u32.wrap(bytes.len()))
-    for byte in bytes {
-        out.push(byte)
-    }
+    out.extend(bytes)
 }
 
 fn put_revision(out: mut List<u8>, revision: Revision) {
@@ -123,6 +153,56 @@ pub fn encode_request(request: StorageRequest) -> List<u8> {
             out.push(if snapshot { 1 } else { 0 })
             put_blob(mut out, sections)
         },
+        StorageRequest.Ahead(kind, chunks) => {
+            put_u32_le(mut out, 11)
+            out.push(kind_byte(kind))
+            put_u32_le(mut out, u32.wrap(chunks.len()))
+            for pos in chunks {
+                put_u32_le(mut out, u32.wrap(pos.x))
+                put_u32_le(mut out, u32.wrap(pos.z))
+            }
+        },
+        StorageRequest.Plan(upkeep) => {
+            put_u32_le(mut out, 12)
+            out.push(if upkeep { 1 } else { 0 })
+        },
+        StorageRequest.Work(job) => {
+            out.reserve(12 + job.len())
+            put_u32_le(mut out, 13)
+            put_blob(mut out, job)
+        },
+        StorageRequest.Finish(id, made) => {
+            let bytes = made.copy() ?? List<u8>()
+            out.reserve(21 + bytes.len())
+            put_u32_le(mut out, 14)
+            put_u64_le(mut out, id)
+            out.push(if made == none { 0 } else { 1 })
+            put_blob(mut out, bytes)
+        },
+        StorageRequest.SaveBatch(items) => {
+            var total = 0usize
+            for item in items {
+                total += match item {
+                    BatchMutation.Save(_, _, _, base, _, nbt) => 39 + (if base != none { 16 } else { 0 }) + nbt.len(),
+                    BatchMutation.Delete(_, _, _, base, _) => 35 + (if base != none { 16 } else { 0 }),
+                    BatchMutation.SaveSections(_, _, base, _, _, sections) => 40 + (if base != none { 16 } else { 0 }) + sections.len(),
+                }
+            }
+            out = begin_save_batch(total, items.len())
+            for item in items {
+                match item {
+                    BatchMutation.Save(kind, pos, sequence, base, next, nbt) => {
+                        push_batch_save(mut out, kind, pos, sequence, base, next, nbt)
+                    },
+                    BatchMutation.Delete(kind, pos, sequence, base, next) => {
+                        push_batch_delete(mut out, kind, pos, sequence, base, next)
+                    },
+                    BatchMutation.SaveSections(pos, sequence, base, next, snapshot, sections) => {
+                        push_batch_save_sections(mut out, pos, sequence, base, next, snapshot, sections)
+                    },
+                }
+            }
+        },
     }
     return out
 }
@@ -149,15 +229,122 @@ fn accepted_revision(bytes: List<u8>, revision: Revision) -> StorageReply? {
     return none
 }
 
+fn expected_batch_revision(item: BatchMutation) -> Revision {
+    return match item {
+        BatchMutation.Save(_, _, _, _, next, _) => next,
+        BatchMutation.Delete(_, _, _, _, next) => next,
+        BatchMutation.SaveSections(_, _, _, next, _, _) => next,
+    }
+}
+
+pub fn begin_save_batch(reserve_bytes: usize, count: usize) -> List<u8> {
+    var out = List<u8>()
+    out.reserve(12 + reserve_bytes)
+    put_u32_le(mut out, 1)
+    put_u32_le(mut out, 10)
+    put_u32_le(mut out, u32.wrap(count))
+    return out
+}
+
+pub fn push_batch_save(out: mut List<u8>, kind: RecordKind, pos: ChunkPos, sequence: u64, base: Revision?, next: Revision, nbt: List<u8>) {
+    out.push(3)
+    put_mutation(mut out, kind, pos, sequence, base, next)
+    put_blob(mut out, nbt)
+}
+
+pub fn push_batch_delete(out: mut List<u8>, kind: RecordKind, pos: ChunkPos, sequence: u64, base: Revision?, next: Revision) {
+    out.push(4)
+    put_mutation(mut out, kind, pos, sequence, base, next)
+}
+
+pub fn push_batch_save_sections(out: mut List<u8>, pos: ChunkPos, sequence: u64, base: Revision?, next: Revision, snapshot: bool, sections: List<u8>) {
+    out.push(9)
+    put_mutation(mut out, RecordKind.Chunk, pos, sequence, base, next)
+    out.push(if snapshot { 1 } else { 0 })
+    put_blob(mut out, sections)
+}
+
+pub fn decode_save_batch_reply(expected: List<Revision>, bytes: List<u8>) -> StorageReply? {
+    if bytes.is_empty() { return none }
+    match bytes[0] {
+        0 => return decode_batch_outcomes(expected, bytes),
+        2 => {
+            let payload = last_blob(bytes, 1) else return none
+            let reason = String.from_utf8(payload) else return none
+            return some(StorageReply.Corrupt(reason))
+        },
+        3 => {
+            if bytes.len() < 2 or bytes[1] > 1 { return none }
+            let payload = last_blob(bytes, 2) else return none
+            let reason = String.from_utf8(payload) else return none
+            return some(StorageReply.Failed(bytes[1] == 0, reason))
+        },
+        _ => return none,
+    }
+}
+
+fn decode_batch_results(items: List<BatchMutation>, bytes: List<u8>) -> StorageReply? {
+    var expected = List<Revision>()
+    expected.reserve(items.len())
+    for item in items { expected.push(expected_batch_revision(item)) }
+    return decode_batch_outcomes(expected, bytes)
+}
+
+fn decode_batch_outcomes(expected: List<Revision>, bytes: List<u8>) -> StorageReply? {
+    if bytes.len() < 5 { return none }
+    let count = usize(u32_le(bytes, 1))
+    if count != expected.len() { return none }
+    var at = 5usize
+    var out = List<BatchReply>()
+    out.reserve(count)
+    for i in 0..count {
+        if at >= bytes.len() { return none }
+        let tag = bytes[at]
+        at += 1
+        match tag {
+            0 => {
+                if bytes.len() - at < 16 { return none }
+                let rev = revision_at(bytes, at)
+                if rev != expected[i] { return none }
+                at += 16
+                out.push(BatchReply.Accepted(rev))
+            },
+            2 => {
+                if bytes.len() - at < 4 { return none }
+                let len = usize(u32_le(bytes, at))
+                at += 4
+                if bytes.len() - at < len { return none }
+                let reason = String.from_utf8(bytes[at..at + len].copy()) else return none
+                at += len
+                out.push(BatchReply.Corrupt(reason))
+            },
+            3 => {
+                if bytes.len() - at < 5 or bytes[at] > 1 { return none }
+                let transient = bytes[at] == 0
+                let len = usize(u32_le(bytes, at + 1))
+                at += 5
+                if bytes.len() - at < len { return none }
+                let reason = String.from_utf8(bytes[at..at + len].copy()) else return none
+                at += len
+                out.push(BatchReply.Failed(transient, reason))
+            },
+            4 => out.push(BatchReply.Conflict),
+            _ => return none,
+        }
+    }
+    if at != bytes.len() { return none }
+    return some(StorageReply.BatchResults(out))
+}
+
 fn decode_ok(request: StorageRequest, bytes: List<u8>) -> StorageReply? {
     match request {
         StorageRequest.Open(_, _, _, _) => {
             if bytes.len() == 1 { return some(StorageReply.Ok) }
             if bytes.len() != 5 { return none }
-            match u32_le(bytes, 1) {
-                0 => return some(StorageReply.Ok),
-                OPEN_SECTIONS => return some(StorageReply.SectionDeltas),
-                _ => {},
+            let mask = u32_le(bytes, 1)
+            if mask == 0 { return some(StorageReply.Ok) }
+            if mask & ~(OPEN_SECTIONS | OPEN_BATCH | OPEN_JOBS) == 0 {
+                return some(StorageReply.Offers(mask & OPEN_SECTIONS != 0, mask & OPEN_BATCH != 0, mask & OPEN_JOBS != 0))
             }
         },
         StorageRequest.Close => {
@@ -169,6 +356,7 @@ fn decode_ok(request: StorageRequest, bytes: List<u8>) -> StorageReply? {
         },
         StorageRequest.Save(_, _, _, _, revision, _) => return accepted_revision(bytes, revision),
         StorageRequest.SaveSections(_, _, _, revision, _, _) => return accepted_revision(bytes, revision),
+        StorageRequest.SaveBatch(items) => return decode_batch_results(items, bytes),
         StorageRequest.Delete(_, _, _, _, revision) => return accepted_revision(bytes, revision),
         StorageRequest.Flush(_) => {
             if bytes.len() == 9 { return some(StorageReply.Durable(u64_le(bytes, 1))) }
@@ -191,6 +379,20 @@ fn decode_ok(request: StorageRequest, bytes: List<u8>) -> StorageReply? {
                 regions.push(ChunkPos { x: i32_le(bytes, at), z: i32_le(bytes, at + 4) })
             }
             return some(StorageReply.Regions(regions))
+        },
+        StorageRequest.Ahead(_, _) | StorageRequest.Finish(_, _) => {
+            if bytes.len() == 1 { return some(StorageReply.Ok) }
+        },
+        StorageRequest.Plan(_) => {
+            let job = last_blob(bytes, 13) else return none
+            let id = u64_le(bytes, 1)
+            // A job is something to work on.
+            if (id == 0) != job.is_empty() { return none }
+            return some(StorageReply.Planned(id, u32_le(bytes, 9), job))
+        },
+        StorageRequest.Work(_) => {
+            let made = last_blob(bytes, 1) else return none
+            return some(StorageReply.Worked(made))
         },
     }
     return none
@@ -226,6 +428,13 @@ pub fn decode_reply(request: StorageRequest, bytes: List<u8>) -> StorageReply? {
                 _ => {},
             }
         },
+        5 => {
+            if bytes.len() != 9 or u64_le(bytes, 1) == 0 { return none }
+            match request {
+                StorageRequest.Read(_, _) | StorageRequest.ReadSections(_) => return some(StorageReply.Later(u64_le(bytes, 1))),
+                _ => {},
+            }
+        },
         _ => {},
     }
     return none
@@ -238,10 +447,68 @@ fn open_can_offer_section_deltas_without_changing_legacy_open() {
     assert(bytes.len() == 41 and u64_le(bytes, 33) == 42)
     assert(decode_reply(open, [0]) == some(StorageReply.Ok))
     assert(decode_reply(open, [0, 0, 0, 0, 0]) == some(StorageReply.Ok))
-    assert(decode_reply(open, [0, 1, 0, 0, 0]) == some(StorageReply.SectionDeltas))
+    assert(decode_reply(open, [0, 1, 0, 0, 0]) == some(StorageReply.Offers(true, false, false)))
+    assert(decode_reply(open, [0, 2, 0, 0, 0]) == some(StorageReply.Offers(false, true, false)))
+    assert(decode_reply(open, [0, 3, 0, 0, 0]) == some(StorageReply.Offers(true, true, false)))
+    assert(decode_reply(open, [0, 4, 0, 0, 0]) == some(StorageReply.Offers(false, false, true)))
+    assert(decode_reply(open, [0, 7, 0, 0, 0]) == some(StorageReply.Offers(true, true, true)))
     assert(decode_reply(open, [0, 1]) == none)
-    assert(decode_reply(open, [0, 3, 0, 0, 0]) == none)
+    assert(decode_reply(open, [0, 8, 0, 0, 0]) == none)
     assert(decode_reply(StorageRequest.Close, [0, 1, 0, 0, 0]) == none)
+}
+
+@test
+fn save_batch_encodes_and_decodes_per_item_outcomes() {
+    let r1: Revision = [1; 16]
+    let r2: Revision = [2; 16]
+    let r3: Revision = [3; 16]
+    let r4: Revision = [4; 16]
+    let items: List<BatchMutation> = [
+        BatchMutation.SaveSections(ChunkPos { x: 1, z: -2 }, 10, none, r1, true, [7, 8]),
+        BatchMutation.Save(RecordKind.Entities, ChunkPos { x: 2, z: 3 }, 11, some(r1), r2, [9]),
+        BatchMutation.Delete(RecordKind.Poi, ChunkPos { x: 4, z: 5 }, 12, some(r2), r3),
+        BatchMutation.Save(RecordKind.Poi, ChunkPos { x: 6, z: 7 }, 13, none, r4, [5]),
+    ]
+    let req = StorageRequest.SaveBatch(items)
+    let wire = encode_request(req)
+    assert(u32_le(wire, 0) == 1 and u32_le(wire, 4) == 10 and u32_le(wire, 8) == 4)
+    var streamed = begin_save_batch(128, 4)
+    push_batch_save_sections(mut streamed, ChunkPos { x: 1, z: -2 }, 10, none, r1, true, [7, 8])
+    push_batch_save(mut streamed, RecordKind.Entities, ChunkPos { x: 2, z: 3 }, 11, some(r1), r2, [9])
+    push_batch_delete(mut streamed, RecordKind.Poi, ChunkPos { x: 4, z: 5 }, 12, some(r2), r3)
+    push_batch_save(mut streamed, RecordKind.Poi, ChunkPos { x: 6, z: 7 }, 13, none, r4, [5])
+    assert(streamed == wire)
+    var reply: List<u8> = [0]
+    put_u32_le(mut reply, 4)
+    reply.push(0)
+    put_revision(mut reply, r1)
+    reply.push(4)
+    reply.push(3)
+    reply.push(0)
+    put_blob(mut reply, "busy".to_bytes())
+    reply.push(2)
+    put_blob(mut reply, "bad".to_bytes())
+    let expected: List<BatchReply> = [
+        BatchReply.Accepted(r1),
+        BatchReply.Conflict,
+        BatchReply.Failed(true, String("busy")),
+        BatchReply.Corrupt(String("bad")),
+    ]
+    assert(decode_reply(req, reply) == some(StorageReply.BatchResults(expected.copy())))
+    assert(decode_save_batch_reply([r1, r2, r3, r4], reply) == some(StorageReply.BatchResults(expected)))
+    // Wrong echoed revision in an Accepted entry is rejected.
+    var bad = reply.copy()
+    bad[6] = 99
+    assert(decode_reply(req, bad) == none)
+    // Wrong item count is rejected.
+    var wrong_count: List<u8> = [0]
+    put_u32_le(mut wrong_count, 3)
+    assert(decode_reply(req, wrong_count) == none)
+    // Top-level Failed still decodes.
+    var failed: List<u8> = [3, 0]
+    put_blob(mut failed, "disk full".to_bytes())
+    assert(decode_reply(req, failed) == some(StorageReply.Failed(true, String("disk full"))))
+    assert(decode_save_batch_reply([r1, r2, r3, r4], failed) == some(StorageReply.Failed(true, String("disk full"))))
 }
 
 @test
@@ -313,4 +580,33 @@ fn mutation_replies_check_the_echoed_revision() {
     assert(accepted == revision)
     ack[1] = 8
     assert(decode_reply(delete, ack) == none)
+}
+
+@test
+fn jobs_go_out_and_come_back_by_their_number() {
+    let ahead = StorageRequest.Ahead(RecordKind.Chunk, [ChunkPos { x: -2, z: 513 }, ChunkPos { x: 0, z: 1 }])
+    assert(encode_request(ahead) == [1, 0, 0, 0, 11, 0, 0, 0, 0, 2, 0, 0, 0, 254, 255, 255, 255, 1, 2, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0])
+    assert(decode_reply(ahead, [0]) == some(StorageReply.Ok))
+    let plan = StorageRequest.Plan(true)
+    assert(encode_request(plan) == [1, 0, 0, 0, 12, 0, 0, 0, 1])
+    var planned: List<u8> = [0]
+    put_u64_le(mut planned, 9)
+    put_u32_le(mut planned, 250)
+    put_blob(mut planned, [42])
+    assert(decode_reply(plan, planned) == some(StorageReply.Planned(9, 250, [42])))
+    // A job with nothing in it, or work with no number, is no answer.
+    planned[1] = 0
+    assert(decode_reply(plan, planned) == none)
+    assert(decode_reply(plan, [0, 0, 0, 0, 0, 0, 0, 0, 0, 250, 0, 0, 0, 0, 0, 0, 0]) == some(StorageReply.Planned(0, 250, [])))
+    assert(decode_reply(plan, [0, 9, 0, 0, 0, 0, 0, 0, 0, 250, 0, 0, 0, 0, 0, 0, 0]) == none)
+    let work = StorageRequest.Work([42, 43])
+    assert(encode_request(work) == [1, 0, 0, 0, 13, 0, 0, 0, 2, 0, 0, 0, 42, 43])
+    assert(decode_reply(work, [0, 1, 0, 0, 0, 7]) == some(StorageReply.Worked([7])))
+    assert(decode_reply(work, [0, 2, 0, 0, 0, 7]) == none)
+    assert(encode_request(StorageRequest.Finish(3, none)) == [1, 0, 0, 0, 14, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    assert(encode_request(StorageRequest.Finish(3, some([7]))) == [1, 0, 0, 0, 14, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 7])
+    let read = StorageRequest.Read(RecordKind.Chunk, ChunkPos { x: 0, z: 0 })
+    assert(decode_reply(read, [5, 3, 0, 0, 0, 0, 0, 0, 0]) == some(StorageReply.Later(3)))
+    assert(decode_reply(read, [5, 0, 0, 0, 0, 0, 0, 0, 0]) == none)
+    assert(decode_reply(plan, [5, 3, 0, 0, 0, 0, 0, 0, 0]) == none)
 }

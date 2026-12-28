@@ -23,7 +23,7 @@ import { STORE_PT } from '@/lib/i18n/store-pt';
 import { STORE_SV } from '@/lib/i18n/store-sv';
 import { STORE_ZH } from '@/lib/i18n/store-zh';
 import { read, ROOT } from '@/lib/repo';
-import { change, csv, daily, dailyActivity, dailyRate, dates, points, rate, split, timesOf, total, viewsOf, type ActivityDay } from './analytics';
+import { change, csv, daily, dailyActivity, dailyRate, dates, ownUploads, points, rate, split, timesOf, total, viewsOf, type ActivityDay } from './analytics';
 import { ApiError } from './admin';
 import { creatorKeys, issueCreatorKey, MCP_TOOLS, mcpUrl, revokeCreatorKey } from './publishing';
 import {
@@ -130,6 +130,7 @@ function upload(over: Partial<Upload> = {}): Upload {
 		taken_down: false,
 		by_creator: false,
 		another_owns: false,
+		own_upload: true,
 		...over,
 	};
 }
@@ -582,21 +583,34 @@ test('a plugin another creator owns shows its releases, but no card, preview or 
 	const pages: typeof import('next/dist/shared/lib/hooks-client-context.shared-runtime') = createRequire(import.meta.url)(
 		'next/dist/server/route-modules/pages/vendored/contexts/hooks-client-context',
 	);
-	const render = (another_owns: boolean, tab: string) => {
-		const [p] = projectsOf([upload({ state: 'approved', published_at: NOW, another_owns })], []);
-		assert.equal(readsMedia(p), !another_owns);
+	const pagesRouter: typeof import('next/dist/shared/lib/app-router-context.shared-runtime') = createRequire(import.meta.url)(
+		'next/dist/server/route-modules/pages/vendored/contexts/app-router-context',
+	);
+	const router = { value: { back() {}, forward() {}, refresh() {}, push() {}, replace() {}, prefetch() {} } as never };
+	const released = (another_owns: boolean) => projectsOf([upload({ state: 'approved', published_at: NOW, another_owns })], [])[0];
+	const render = (p: ReturnType<typeof released>, tab: string) => {
 		const query = { value: new URLSearchParams({ id: p.id, tab }) as never };
 		const page = createElement(StudioContext.Provider, { value: { ...STUDIO, projects: [p] } }, createElement(ProjectStudio));
-		return renderToStaticMarkup(createElement(SearchParamsContext.Provider, query, createElement(pages.SearchParamsContext.Provider, query, page)));
+		const asked = createElement(SearchParamsContext.Provider, query, createElement(pages.SearchParamsContext.Provider, query, page));
+		return renderToStaticMarkup(createElement(AppRouterContext.Provider, router, createElement(pagesRouter.AppRouterContext.Provider, router, asked)));
 	};
 	const s = STORE_EN.studio;
+	assert.ok(!readsMedia(released(true)) && readsMedia(released(false)));
 	for (const tab of ['overview', 'preview', 'media', 'listing']) {
-		const html = render(true, tab);
+		const html = render(released(true), tab);
 		assert.ok(html.includes(s.anotherOwns) && html.includes('>v1.0.0<'), html);
 		for (const owners of ['preview', `>${s.storeCard}<`, `>${s.tabs.media}<`, `>${s.tabs.listing}<`, `>${s.takeOut}<`]) assert.ok(!html.includes(owners), `${tab}: ${owners}`);
 	}
-	const mine = render(false, 'overview');
+	const mine = render(released(false), 'overview');
 	assert.ok(mine.includes(`>${s.storeCard}<`) && mine.includes(`>${s.tabs.preview}<`) && mine.includes('card-preview') && !mine.includes(s.anotherOwns), mine);
+	// With only a draft there's no release to say it, so the draft does.
+	const drafted = (another_owns: boolean) => projectsOf([], [listedDraftOf({ id: 'teacup', name: 'Teacup', kind: 'plugin', revision: 1, updated: NOW, another_owns })!])[0];
+	for (const tab of ['overview', 'listing']) {
+		const html = render(drafted(true), tab);
+		assert.ok(html.includes(s.anotherOwns) && !html.includes(`>${s.tabs.listing}<`) && !html.includes(`>${s.storeCard}<`), `${tab}: ${html}`);
+	}
+	const own = render(drafted(false), 'overview');
+	assert.ok(!own.includes(s.anotherOwns) && own.includes(`>${s.tabs.listing}<`), own);
 });
 
 test("a port's form starts with the publisher as its maintainer", () => {
@@ -681,6 +695,16 @@ test('performance counts by UTC day, beside the period before', () => {
 	assert.deepEqual(timesOf('approvals', list), [NOW]);
 	assert.deepEqual(timesOf('releases', list), [NOW]);
 	assert.deepEqual(dates(2, NOW), ['2026-12-13', '2026-12-14']);
+});
+
+test("performance leaves out what a plugin's owner before a hand-over uploaded", () => {
+	const before = upload({ version: '1.0.0', state: 'approved', decided_at: NOW, published_at: NOW, own_upload: false });
+	const own = upload({ version: '1.1.0', sha256: 'b'.repeat(64), staged_at: NOW - 2 * DAY, state: 'approved', decided_at: NOW - DAY, published_at: NOW - DAY });
+	const other = upload({ id: 'mug', sha256: 'c'.repeat(64) });
+	assert.deepEqual(ownUploads([before, own, other]), [own, other]);
+	assert.deepEqual(ownUploads([before, own, other], 'teacup'), [own]);
+	const counted = (metric: 'uploads' | 'approvals' | 'releases') => timesOf(metric, ownUploads([before, own], 'teacup'));
+	assert.deepEqual([counted('uploads'), counted('approvals'), counted('releases')], [[NOW - 2 * DAY], [NOW - DAY], [NOW - DAY]]);
 });
 
 test('the directory activity counts by UTC day, with conversion as downloads per view', () => {

@@ -13,6 +13,8 @@ Calcite odczytuje ten plik tak samo jak serwer Vanilla. Najpierw próbuje kodowa
 
 Przy uruchomieniu serwer zapisuje plik na nowo, tak jak w wersji Vanilla. Nowy serwer otrzymuje więc plik ze wszystkimi ustawieniami serwera Vanilla i ich wartościami domyślnymi. Jedynym wyjątkiem jest `white-list`. Na serwerze Vanilla ma wartość `true`, a w Calcite `false` ([dlaczego](../../../../../rig/differences/properties-whitelist-default.md)). Klucze, których serwer Vanilla nie odczytuje, pozostają bez zmian.
 
+[Generator server.properties](https://calcitemc.com/pl/server-properties-generator) tworzy plik dla nowego serwera, a [edytor MOTD](https://calcitemc.com/pl/minecraft-motd-editor) wiersz `motd` i ikonę.
+
 Poniższa tabela opisuje poszczególne ustawienia.
 
 | Ustawienie | Działanie |
@@ -164,7 +166,7 @@ Calcite zlicza aktywne serwery bez zbierania danych pomiarowych. W tym celu każ
 {"id":"123e4567-e89b-42d3-a456-426614174000"}
 ```
 
-Serwer nie wysyła niczego więcej. W żądaniu nie ma informacji o systemie operacyjnym ani sprzęcie, liczby ani nazw graczy, nazwy świata, MOTD, portu ani adresu. Odbiorca wyłącza rejestrowanie żądań HTTP, usuwa nagłówki z przekazanymi adresami IP i zapisuje tylko parę `(id, last_seen)`, aby policzyć unikalne serwery aktywne w ciągu ostatnich 90 minut.
+Serwer nie wysyła niczego więcej. W żądaniu nie ma informacji o systemie operacyjnym ani sprzęcie, liczby ani nazw graczy, nazwy świata, MOTD, portu ani adresu. Odbiorca wyłącza rejestrowanie żądań HTTP, usuwa nagłówki z przekazanymi adresami IP i zapisuje tylko parę `(id, last_seen)`, aby policzyć unikalne serwery aktywne w ciągu ostatnich 90 minut. Zapisuje też najwyższą liczbę z każdego dnia. Obie liczby widać na [stronie głównej](https://calcitemc.com/pl).
 
 Wysyłanie sygnału odbywa się w osobnym wątku z krótkimi limitami czasu. Gdy nie ma połączenia z siecią, serwer pomija błąd bez komunikatu. Nigdy nie wysyła sygnału w trybie `--replay` ani podczas pracy w środowisku testowym. Aby wyłączyć tę funkcję, ustaw `heartbeat=false` w `calcite.properties`.
 

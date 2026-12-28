@@ -274,7 +274,7 @@ Ergebnis: `u32`. Die Laufzeit-ID des Blockzustands.
 
 ## blocks_transform
 
-Spiegelt einen Quader aus Blockzuständen und dreht ihn anschließend. Positionen und Zustände folgen den Vanilla-Regeln für das Platzieren von Strukturen. Plugin-Blöcke drehen sich gemäß ihrer Definition oder bleiben unverändert. Der Aufruf liest und schreibt keine Blöcke in der Welt. Der Puffer enthält weder Blockentitätsdaten noch Entitäten. Ohne aktive Registry der Region lautet das Ergebnis `wrong_phase`. Bei ungültigem Quader, ungültiger Pufferlänge, Zustands-ID, Spiegelung oder Drehung lautet es `bad_argument`.
+Spiegelt einen Quader aus Blockzuständen und dreht ihn anschließend. Positionen und Zustände folgen den Vanilla-Regeln für das Platzieren von Strukturen, die kein Umdrehen auf den Kopf kennen. Beim Umdrehen vertauscht ein Zustand oben und unten sowie Boden und Decke, sofern der Block beides kennt. Andere Zustände bleiben unverändert. Plugin-Blöcke drehen sich gemäß ihrer Definition oder bleiben unverändert. Der Aufruf liest und schreibt keine Blöcke in der Welt. Der Puffer enthält weder Blockentitätsdaten noch Entitäten. Ohne aktive Registry der Region lautet das Ergebnis `wrong_phase`. Bei ungültigem Quader, ungültiger Pufferlänge, Zustands-ID, Spiegelung oder Drehung lautet es `bad_argument`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -291,7 +291,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 | `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | Die zuerst anzuwendende Spiegelung. |
 | `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | Die Drehung nach der Spiegelung. |
 
-Ergebnis: `bytes`. Dasselbe Format für `blocks_write`, beginnend an der neuen Ecke mit den kleinsten Koordinaten. Eine Vierteldrehung vertauscht die Ausdehnungen entlang X und Z. Y bleibt gleich.
+Ergebnis: `bytes`. Dasselbe Format für `blocks_write`, beginnend an der neuen Ecke mit den kleinsten Koordinaten. Eine Vierteldrehung vertauscht die Ausdehnungen entlang X und Z. Die Ausdehnung entlang Y bleibt gleich.
 
 ## break_blocks_as_player
 
@@ -353,3 +353,40 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 | `state` | `u32` | Die erwartete Laufzeit-ID des Blockzustands. |
 
 Gibt bei Erfolg 0 zurück.
+
+## block_info
+
+Die Eigenschaften eines Blockzustands von Vanilla oder einem Plugin, darunter Block, Härte, Licht, Flüssigkeit und Brennbarkeit. Der Aufruf braucht keine Welt. Das Ergebnis für einen Zustand bleibt gleich, solange der Server läuft. Für eine Zahl, die kein Zustand ist, lautet das Ergebnis `bad_argument`. Während des Ladens, wenn noch nicht alle eigenen Blöcke vorhanden sind, sowie in einem Speicheraufruf oder in `init` oder `shutdown` eines Providers für die Weltgenerierung lautet es `wrong_phase`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 435 | 1.39 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `state` | `u32` | Die Laufzeit-ID des Blockzustands. |
+
+Ergebnis: [`layout:BlockInfo`](types.md#blockinfo). Die Eigenschaften des Blockzustands.
+
+## block_shape
+
+Die Quader, aus denen die Form eines Blockzustands besteht, ohne Bezug auf eine Entität und vor einer Verschiebung durch seine Position. In der Welt kann die Form abweichen. Blumen, Bambus, spitzer Tropfstein und einige andere Blöcke stehen etwas außerhalb der Mitte. Bei Gerüsten und Pulverschnee hängt sie davon ab, wer sie abfragt, bei einer offenen Shulkerkiste und einem bewegten Kolben von der Blockentität. Für eine Zahl, die kein Zustand oder kein `BlockShapeKind` ist, lautet das Ergebnis `bad_argument`. `wrong_phase` tritt unter denselben Bedingungen wie bei `block_info` auf.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 436 | 1.39 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `state` | `u32` | Die Laufzeit-ID des Blockzustands. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Die gewünschte Form. |
+
+Ergebnis: `bytes`. 48 Byte pro Quader. Auf X, Y und Z der Ecke mit den kleinsten Koordinaten folgen die der Ecke mit den größten als Little-Endian-`f64`-Werte, gemessen in Blöcken ab der kleinsten Ecke des Blocks. Bei einer leeren Form ist das Ergebnis leer. Ein Quader kann über den Block hinausragen, etwa bei der Kollisionsform eines Zauns.

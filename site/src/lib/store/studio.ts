@@ -35,6 +35,8 @@ export interface Upload {
 	by_creator: boolean;
 	/** Whether another account owns its plugin now, as after a hand-over. */
 	another_owns: boolean;
+	/** Whether the publisher uploaded it, rather than the account that owned its plugin before. */
+	own_upload: boolean;
 }
 
 /** What POST /api/v1/uploads answers: the upload staged for review. */
@@ -245,8 +247,8 @@ export interface StudioProject {
 	touched: number;
 }
 
-/** Whether another account owns `p` now: what they uploaded of it is history. */
-export const ownedByAnother = (p: StudioProject) => p.releases.some((u) => u.another_owns);
+/** Whether another account owns `p` now: what they uploaded or drafted of it is history. */
+export const ownedByAnother = (p: StudioProject) => p.releases.some((u) => u.another_owns) || Boolean(p.draft?.another_owns);
 
 /** Whether the signed-in account may read `p`'s media: only its owner may, from its first approval on. */
 export const readsMedia = (p: StudioProject) => p.releases.some((u) => u.state === 'approved') && !ownedByAnother(p);
@@ -331,6 +333,8 @@ export interface Draft {
 	revision: number;
 	/** When it was last saved, in milliseconds. */
 	updated: number;
+	/** Whether another account owns its plugin now. */
+	another_owns: boolean;
 }
 
 /** A draft as the list of them has it, without the texts that can be long. */
@@ -359,6 +363,7 @@ export const emptyDraft = (): Draft => ({
 	permission: '',
 	revision: 0,
 	updated: 0,
+	another_owns: false,
 });
 
 /** A plugin ID: 1 to 64 lowercase letters, digits, `_` and `-`, from a letter. */
@@ -568,6 +573,7 @@ export function listedDraftOf(v: unknown): ListedDraft | null {
 		permission: text(p.permission),
 		revision,
 		updated: positive(p.updated) * 1000,
+		another_owns: p.another_owns === true,
 	};
 }
 

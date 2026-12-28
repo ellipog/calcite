@@ -103,6 +103,7 @@ export const SERVER_DE: ServerDict = {
 		setup: 'Server konfigurieren',
 		start: 'Installationsanleitung',
 		warning: 'Sichere deine Welt, bevor du sie öffnest.',
+		activeServers: { words: { one: 'aktiver Server', other: 'aktive Server' }, caption: 'Höchststand pro Tag' },
 		worlds: {
 			title: 'Eine Vanilla-Welt übernehmen',
 			text: 'Verwende eine Kopie deines Weltordners. Deine Datenpakete, die Whitelist und die server.properties funktionieren ohne Konvertierung.',
@@ -273,7 +274,7 @@ export const SERVER_DE: ServerDict = {
 			title: 'Beleuchtung',
 			p1: 'Das Testsystem misst die Beleuchtung auf dem Vanilla-Server und auf Calcite nach einer Aufwärmphase in drei Szenarien jeweils 15-mal. Es prüft, ob beide Engines jedem Block dieselbe Lichtstufe von 0 bis 15 zuweisen. Das war in jedem Durchlauf der Fall.',
 			p2Before: 'Wie das Testsystem die übrigen Funktionen von Vanilla Block für Block und Paket für Paket prüft, erfährst du unter ',
-			p2Link: 'Welten und Vanilla',
+			p2Link: 'Umzug von Vanilla oder Paper',
 			p2After: '.',
 			p3: 'In einer flachen Welt kommt das Licht Schicht für Schicht vom Himmel. Das macht beiden Engines wenig Arbeit. Erst bei abwechslungsreichem Gelände zeigt sich der Unterschied.',
 			figTitle: 'Beleuchtungszeit in Millisekunden, Median aus 15 Läufen',

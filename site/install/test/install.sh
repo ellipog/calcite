@@ -181,6 +181,22 @@ refused_with "refuses half a number" --dir "$s" --build v1.0
 "$s/manage" uninstall < /dev/null > "$work/log" || bad "uninstalls a release"
 check "takes the build's name with the program" [ ! -e "$s/.calcite-build" ]
 
+# install-stable.sh, made from the same file as site/src/lib/install.ts makes it.
+sed 's/^DEFAULT_CHANNEL=""$/DEFAULT_CHANNEL=release/' "$install" > "$work/install-stable.sh"
+check "the stable script has one other line" [ "$(diff "$install" "$work/install-stable.sh" | grep -c '^>')" = 1 ]
+nightly=$install
+install="$work/install-stable.sh"
+t="$work/from-stable"
+check "the stable script installs without an option" run_with --dir "$t"
+check "the newest stable release" line "$t/.calcite-build" v1.1.0
+check "takes --release too" run_with --dir "$t" --release
+check "takes --nightly" run_with --dir "$t" --nightly
+check "and installs the nightly" line "$t/.calcite-build" nightly-2000-01-02
+check "takes --build" run_with --dir "$t" --build 1.0.0
+check "and installs that build" line "$t/.calcite-build" v1.0.0
+refused_with "still refuses both kinds at once" --dir "$t" --release --nightly
+install=$nightly
+
 # A download that stopped partway runs nothing.
 head -c 15000 "$install" > "$work/partial.sh"
 sh "$work/partial.sh" --yes --dir "$work/none" > "$work/log" 2>&1 || true
@@ -215,6 +231,11 @@ done
 check "Enter is the nightly" line "$work/asked-nightly/.calcite-build" nightly-2000-01-02
 check "and stable the release" line "$work/asked-stable/.calcite-build" v1.1.0
 check "which isn't said to have a nightly's bugs" [ "$(grep -c 'Nightly builds can have bugs' "$work/typed")" = 0 ]
+# Through a pipe, as `curl ... install-stable.sh | sh` runs it.
+answers "$work/piped-stable" '' '' n n n n |
+    CALCITE_RELEASES="file://$work/with-releases.json" script -qec "cat '$work/install-stable.sh' | sh -s -- --no-service" "$work/typed" > "$work/log" 2>&1 || bad "the stable script installs through a pipe"
+check "the stable script installs the release through a pipe" line "$work/piped-stable/.calcite-build" v1.1.0
+check "without asking about builds" [ "$(grep -c 'Which builds should it run' "$work/typed")" = 0 ]
 
 # Another server on Minecraft's port, and one on the port after it.
 if command -v python3 > /dev/null; then

@@ -294,7 +294,7 @@ export const CLIENT_PL: ClientDict = {
 			motdPlaceholder2: 'opcjonalny drugi wiersz',
 			motdHint: 'Liczba liter: {n}. Mieści się około 45.',
 			coloursAndFormats: 'Kolory i formatowanie',
-			coloursHelp: 'Znak & i kod zmieniają następujący po nich tekst, jak na liście powyżej. Wybierz kod, aby dodać go do ostatnio edytowanego wiersza. Kolor kończy wcześniejsze formatowanie, a &r resetuje kolor i formatowanie.',
+			coloursHelp: 'Znak & i kod zmieniają następujący po nich tekst. Wybierz kod, aby dodać go do ostatnio edytowanego wiersza. Kolor kończy wcześniejsze formatowanie, a &r resetuje kolor i formatowanie.',
 			colours: {
 				'0': 'czarny',
 				'1': 'ciemnoniebieski',

@@ -298,3 +298,36 @@ int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr
 | `blocks` | `bytes` | 每个方块一行：X、Y 和 Z（小端序 `i32`），然后是状态（`u32`）。 |
 
 成功时返回 0。
+
+## worldgen_config_offer
+
+为本插件参与生成的维度提供配置。世界会保存插件首次生成该维度部分内容时使用的配置，此后无论提供什么，都继续使用该配置。请为每个维度调用一次，或用 `*` 表示未列出的维度。对同一维度再次提供会替换上一次的配置。空配置不会保存。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.46 | global, 仅加载阶段 | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_config_offer(uint64_t ctx, const uint8_t* dimension_ptr, size_t dimension_len, const uint8_t* config_ptr, size_t config_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `dimension` | `str` | 维度标识符；留空或使用 `*` 表示所有未单独提供配置的维度。 |
+| `config` | `bytes` | 任意格式，最多 64 KiB。相同的设置应使用相同的字节。超过此大小会返回 `bad_argument`。 |
+
+结果： `bytes`. 世界为该维度保存的配置；如果没有保存，则为所提供的配置。对于 `*`，始终为所提供的配置，因为每个维度保存的配置可能不同。
+
+## worldgen_config
+
+本插件用于当前所生成世界的配置：世界保存的配置；如果没有保存，则为通过 `worldgen_config_offer` 提供的配置。每个维度的配置可能不同，因此请在每次世界生成调用中读取，不要保留加载时的值。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.46 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 配置；如果没有则为空。

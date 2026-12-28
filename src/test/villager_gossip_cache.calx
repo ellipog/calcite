@@ -1,0 +1,80 @@
+/// Tests that shared villager gossip snapshots in `Entities.gossip_near` transfer gossip across
+/// multiple neighbors, skip villagers on gossip cooldown, and refresh when a villager's gossip
+/// changes via `/data merge`.
+module test.villager_gossip_cache
+
+import std.crypto.{RsaKey}
+import std.fs.{remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import test.support.hostile.{Rig, load_vanilla_data, new_server, stopped, ticked_answer}
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic(what)
+    }
+}
+
+fn has_gossip_target(rig: mut Rig, tag: str, target_low: i32) -> bool {
+    let out = ticked_answer(mut rig, "data get entity @e[tag={tag},limit=1] Gossips")
+    return out.contains("[I; 0, 0, 0, {target_low}]") or out.contains("[I;0,0,0,{target_low}]")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let dir = temp_dir()!
+    let net = Net.new()!
+    let server = new_server(v, net, RsaKey.generate(1024), join(dir, "world"))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+
+    for c in [
+        "gamerule spawn_mobs false",
+        "gamerule random_tick_speed 0",
+        "gamerule advance_time false",
+        "time set 1000",
+        "forceload add -32 -32 31 31",
+    ] {
+        rig.console(String(c))
+    }
+    for _ in 0..20 { rig.tick() }
+
+    // Box three villagers tightly together so they stay within gossip range.
+    rig.console("fill -1 -60 -1 3 -58 3 glass")
+    rig.console("fill 0 -60 0 2 -59 2 air")
+    // Summon vb first so it ticks before va and pulls va's gossip on the first eligible window,
+    // while vc stands beside them so va's snapshot is shared across multiple neighbors' gossip_near.
+    rig.console("summon villager 1.5 -60 0.5 \{Tags:[\"vb\"],VillagerData:\{profession:\"minecraft:farmer\",level:2,type:\"minecraft:plains\"\}\}")
+    rig.console("summon villager 0.5 -60 1.5 \{Tags:[\"vc\"],VillagerData:\{profession:\"minecraft:farmer\",level:2,type:\"minecraft:plains\"\}\}")
+    rig.console("summon villager 0.5 -60 0.5 \{Tags:[\"va\"],Gossips:[\{Type:\"minor_negative\",Value:120,Target:[I;0,0,0,1]\}],VillagerData:\{profession:\"minecraft:farmer\",level:2,type:\"minecraft:plains\"\}\}")
+
+    // Before game_time 1200 all three are on initial cooldown (last_gossip == 0).
+    for _ in 0..100 { rig.tick() }
+    check(not has_gossip_target(mut rig, "vb", 1), "vb should not gossip before tick 1200")
+    check(not has_gossip_target(mut rig, "vc", 1), "vc should not gossip before tick 1200")
+
+    // Advance past 1200 ticks so gossiping is allowed; at least one of vb/vc hears target 1 from va.
+    for _ in 0..1400 { rig.tick() }
+    let vb_out = ticked_answer(mut rig, "data get entity @e[tag=vb,limit=1] Gossips")
+    let vc_out = ticked_answer(mut rig, "data get entity @e[tag=vc,limit=1] Gossips")
+    check(has_gossip_target(mut rig, "vb", 1) or has_gossip_target(mut rig, "vc", 1), "vb or vc should receive va's gossip: vb={vb_out} vc={vc_out}")
+
+    // Mutate va's gossips via /data merge (bumps gossip_version) and advance until the refreshed
+    // snapshot is shared with vb or vc rather than a stale cached copy.
+    rig.console("data merge entity @e[tag=va,limit=1] \{Gossips:[\{Type:\"minor_negative\",Value:120,Target:[I;0,0,0,2]\}]\}")
+    var heard2 = false
+    for _ in 0..40 {
+        for _ in 0..100 { rig.tick() }
+        if has_gossip_target(mut rig, "vb", 2) or has_gossip_target(mut rig, "vc", 2) {
+            heard2 = true
+            break
+        }
+    }
+    let vb2 = ticked_answer(mut rig, "data get entity @e[tag=vb,limit=1] Gossips")
+    let vc2 = ticked_answer(mut rig, "data get entity @e[tag=vc,limit=1] Gossips")
+    check(heard2, "vb or vc should receive updated gossip after /data merge: vb={vb2} vc={vc2}")
+
+    stopped(mut rig)
+    match remove_dir_all(dir) { ok => {}, err(_) => {} }
+    println("ok")
+}

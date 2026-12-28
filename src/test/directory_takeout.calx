@@ -282,6 +282,39 @@ fn unsigned() {
     remove_dir_all(dir)!
 }
 
+// Whether the store says another account owns the plugin of `who`'s draft of `id`, in the list of
+// drafts and in the draft itself, which agree.
+fn draft_of_anothers(store: DirectoryStore, who: Owner, id: str) -> bool {
+    let alone = store.creator_projects(who, String(id))![0].get(String("another_owns"))
+    let listed = store.creator_project_list(who)!.filter(|d| d.get(String("id")) == some(Json.Str(String(id))))
+    check(listed.len() == 1 and listed[0].get(String("another_owns")) == alone, "the list and the draft of {id} agree")
+    return alone! == Json.Bool(true)
+}
+
+// A store made before the index on the plugin ID gets it when it opens, and reads by it (CAL-3429).
+fn older_index() {
+    let dir = temp_dir()!
+    let alice = account("100")
+    let store = DirectoryStore.open(dir)!
+    let first = staged(store, upload("cups", "1.0.0", "one"), alice)
+    store.close()!
+    let catalog = Database.open("{dir}/catalog.sqlite")!
+    catalog.execute_script("DROP INDEX reviews_by_id;")!
+    let format = catalog.query_one("PRAGMA user_version")!![0].as_int()
+    catalog.close()!
+    let reopened = DirectoryStore.open(dir)!
+    let (rows, more) = reopened.uploads_for(String("cups"), 10)!
+    check(rows.len() == 1 and rows[0].review.sha256 == first.sha256 and not more, "an older store opens with what it had")
+    reopened.close()!
+    let after = Database.open("{dir}/catalog.sqlite")!
+    var plan: List<String> = []
+    for row in after.query("EXPLAIN QUERY PLAN SELECT draft FROM reviews WHERE id='cups' ORDER BY staged_at DESC, sha256 LIMIT 10")! { plan.push(row[3].as_text() ?? String()) }
+    check(plan.len() == 1 and plan[0].contains("USING INDEX reviews_by_id (id=?)"), "one search by the index, and no sort: {plan}")
+    check(after.query_one("PRAGMA user_version")!![0].as_int() == format, "in the same format")
+    after.close()!
+    remove_dir_all(dir)!
+}
+
 // After a hand-over it's the new owner's to take out, with what the old one published.
 fn handed_over() {
     let dir = temp_dir()!
@@ -299,12 +332,23 @@ fn handed_over() {
     check(store.decide_with_feedback(refused_one, Decision.Rejected, false, String("Not this one"), admin(), NOW + 2)!, "one rejected")
     let waiting = staged(store, upload("cups", "1.2.0", "waiting"), alice)
     check(store.creator_releases(bob, String())!.is_empty() and store.uploads_of(bob, none, 10)!.is_empty() and store.creator_release(bob, r.sha256.copy())! == none, "nor listed for them")
-    check(store.creator_releases(alice, String("cups"))!.all(|d| not d.another_owns), "it's alice's")
+    check(store.creator_releases(alice, String("cups"))!.all(|d| not d.another_owns and d.own_upload), "it's alice's")
+    // Each has a draft of it, and one of an ID nobody owns.
+    for who in [alice.copy(), bob.copy()] {
+        for id in ["cups", "plates"] {
+            check(store.create_creator_project(who, String(id), parse(#"{"kind":"plugin","name":"Cups","summary":"Cups"}"#)!)!, "a draft of {id}")
+        }
+        check(not draft_of_anothers(store, who, "plates"), "nobody owns plates")
+    }
+    check(not draft_of_anothers(store, alice, "cups") and draft_of_anothers(store, bob, "cups"), "alice owns what both drafted")
     check(store.accept_handover(String("cups"), bob, signer, NOW + 3)!, "handed over")
+    check(draft_of_anothers(store, alice, "cups") and not draft_of_anothers(store, bob, "cups"), "and now bob does")
     // The new owner sees what's approved of it, and the old one all they uploaded, as another's (CAL-3362).
     for rows in [store.creator_releases(bob, String())!, store.creator_releases(bob, String("cups"))!, store.uploads_of(bob, none, 10)!] {
         check(rows.len() == 1 and rows[0].review.sha256 == r.sha256 and not rows[0].another_owns and rows[0].publisher == alice and rows[0].feedback == none and rows[0].ci == none and rows[0].submission == none, "the new owner's list")
+        check(not rows[0].own_upload, "which bob didn't upload")
     }
+    check(store.uploads_of(alice, none, 10)!.all(|d| d.own_upload), "alice uploaded all of hers")
     let his = store.creator_release(bob, r.sha256.copy())!!
     check(his.submission == none and his.ci == none and his.feedback == none, "nor whole")
     let hers = store.creator_release(alice, r.sha256.copy())!!
@@ -354,11 +398,11 @@ fn tool(port: u16, token: String, args: String, name: str = "take_out_of_store")
     return json_of(send("POST", port, String("/mcp"), headers, body.to_bytes()))
 }
 
-// What `who`'s list of uploads says of `digest`, or none when it isn't there.
-fn another_owns(port: u16, who: List<Header>, digest: String) -> bool? {
+// What `who`'s list of uploads says of `digest` under `key`, or none when it isn't there.
+fn listed_as(port: u16, who: List<Header>, digest: String, key: str) -> Json? {
     let Json.Array(uploads) = json_of(send("GET", port, String("/api/v1/uploads?limit=100"), who.copy(), [])).get(String("uploads"))! else panic("no uploads")
     for u in uploads {
-        if u.get(String("sha256")) == some(Json.Str(digest.copy())) { return some(u.get(String("another_owns")) == some(Json.Bool(true))) }
+        if u.get(String("sha256")) == some(Json.Str(digest.copy())) { return u.get(String(key)) }
     }
     return none
 }
@@ -489,8 +533,9 @@ fn service() {
     let gift = upload("given", "1.0.0", "given")
     check(send("POST", port, String("/api/v1/uploads?notes=Hers&tag=v1"), alice.copy(), gift).status == 202, "with notes and a tag")
     let given = approved(port, boss, alice, gift)
-    check(send("POST", port, String("/api/v1/admin/ids/given/force-handover"), boss.copy(), String(#"{"to":{"provider":"github","account_id":"200"},"reason":"account_lost"}"#).to_bytes()).status == 200, "handed over")
-    check(another_owns(port, alice, given) == some(true) and another_owns(port, bob, given) == some(false), "who owns it, in each one's list")
+    check(send("POST", port, String("/api/v1/admin/ids/given/force-handover"), boss.copy(), String(#"{"from":{"provider":"github","account_id":"100"},"to":{"provider":"github","account_id":"200"},"reason":"account_lost"}"#).to_bytes()).status == 200, "handed over")
+    check(listed_as(port, alice, given, "another_owns") == some(Json.Bool(true)) and listed_as(port, bob, given, "another_owns") == some(Json.Bool(false)), "who owns it, in each one's list")
+    check(listed_as(port, alice, given, "own_upload") == some(Json.Bool(true)) and listed_as(port, bob, given, "own_upload") == some(Json.Bool(false)), "and who uploaded it")
     for who in [alice.copy(), bob.copy()] {
         check(send("GET", port, "/api/v1/uploads/{given}", who.copy(), []).status == 200, "and each reads it by its digest")
     }
@@ -519,6 +564,7 @@ pub fn main() {
     admins()
     halfway()
     older_program()
+    older_index()
     handed_over()
     service()
     unsigned()

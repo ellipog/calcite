@@ -89,6 +89,9 @@ Spiegelung einer Blockauswahl vor der Drehung.
 | `none` | 0 | Auswahl unverändert lassen. |
 | `left_right` | 1 | Z-Achse umkehren und so Norden und Süden vertauschen. |
 | `front_back` | 2 | X-Achse umkehren und so Osten und Westen vertauschen. |
+| `upside_down` | 4 | Y-Achse umkehren und jeden Block umdrehen, der auf dem Kopf stehen kann. |
+| `upside_down_left_right` | 5 | Y- und Z-Achse umkehren, wie `upside_down` und `left_right` zusammen. |
+| `upside_down_front_back` | 6 | Y- und X-Achse umkehren, wie `upside_down` und `front_back` zusammen. |
 
 ### BlockRotation
 
@@ -262,6 +265,7 @@ Woraus `resource_pack_publish` das Ressourcenpaket erstellt.
 | `folder` | 1 | Ein Ordner unter `plugins/<id>/files/`, den Calcite als ZIP-Archiv verpackt. Namen mit führendem Punkt werden ausgelassen. |
 | `zip` | 2 | Die Bytes eines fertigen ZIP-Archivs, die unverändert ausgeliefert werden. |
 | `entries` | 3 | Dateien, die Calcite als ZIP-Archiv verpackt. Ein unbenanntes NBT-Compound ordnet jedem Pfad im Paket, etwa `assets/minecraft/lang/en_us.json`, den Dateiinhalt als Byte-Array zu. |
+| `bundle` | 4 | Ein fertiges ZIP-Archiv im eigenen `assets/`-Ordner des Plugins, das unverändert ausgeliefert wird. Es liegt in der `.calcite`-Datei oder, wenn der Server das Plugin kompiliert, in dessen Ordner. Ein Server vor 1.35 antwortet mit `bad_argument`. |
 
 ### SocketKind
 
@@ -766,6 +770,46 @@ Ursache einer Änderung des Weltzustands oder einer Spielregel. In späteren Ver
 | `client` | 4 | Ein Operator über die Menüs im Spiel. |
 | `management` | 5 | Der Verwaltungsserver. |
 | `test` | 6 | Eine Spieltestumgebung. |
+
+### BlockFlag
+
+Was auf einen Blockzustand zutrifft, als Bits von `BlockInfo.flags`. Prüfe nur die benötigten Bits, da spätere Versionen weitere setzen können. Eine Bitmenge.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `air` | 1 | Luft, Höhlenluft oder Leerenluft. |
+| `solid` | 2 | Fest nach den Regeln des Spiels, vor allem anhand der Größe der Kollisionsform. Eine Stufe ist fest, ein Teppich nicht. |
+| `replaceable` | 4 | Ein dort platzierter Block tritt an seine Stelle, wie bei niedrigem Gras und Wasser. |
+| `liquid` | 8 | Wasser, Lava oder eine Blasensäule. Ein wassergefüllter Block zählt nicht dazu, obwohl er eine `fluid` hat. |
+| `fluid_source` | 16 | Die enthaltene Flüssigkeit ist eine Quelle. |
+| `full_cube` | 32 | Alle sechs Seiten der Kollisionsform entsprechen denen eines Einheitswürfels. |
+| `opaque` | 64 | Ein ganzer Würfel, der verdeckt, was hinter ihm liegt, wie Stein und anders als Glas. |
+| `conductor` | 128 | Redstone-Energie geht durch den Block hindurch. |
+| `needs_tool` | 256 | Der Block lässt nur etwas fallen, wenn er mit dem richtigen Werkzeug abgebaut wird. |
+| `lava_burns` | 512 | Lava in der Nähe kann den Block in Brand setzen. |
+| `random_ticks` | 1024 | Der Block erhält zufällige Ticks, wie Feldfrüchte. |
+| `collides` | 2048 | Etwas kann gegen den Block stoßen, seine Kollisionsform ist also nicht leer. |
+| `falls` | 4096 | Der Block fällt, wenn ihn nichts hält, wie Sand, ein Amboss, ein Gerüst und hängender spitzer Tropfstein. |
+
+### PushReaction
+
+Was ein Kolben mit einem Block macht, für `BlockInfo.push`.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `moves` | 0 | Er schiebt und zieht ihn. |
+| `pushes` | 1 | Er schiebt ihn, zieht ihn aber nie, wie bei glasierter Keramik. |
+| `breaks` | 2 | Er zerstört ihn. |
+| `blocked` | 3 | Er kann ihn nicht bewegen, wie bei Obsidian, Grundgestein, einem ausgefahrenen Kolben und den meisten Blöcken mit Blockentität. |
+
+### BlockShapeKind
+
+Welche Form eines Blocks `block_shape` liefert.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `collision` | 0 | Womit Entitäten kollidieren. Wasser und Lava haben keine solche Form. |
+| `outline` | 1 | Worauf ein Spieler zielt. Diese Form wird um den angesehenen Block gezeichnet. |
 
 ### SoundSource
 
@@ -1731,6 +1775,32 @@ Zeit, Wetter und Einstellungen einer geladenen Welt. 48 Byte, ausgerichtet auf 8
 | `difficulty` | `u32` | 32 | 0 friedlich, 1 leicht, 2 normal, 3 schwer. |
 | `flags` | `u32` | 36 | Bits von `WorldFlag`. |
 | `reserved` | `u32[2]` | 40 | Null. |
+
+### BlockInfo
+
+Die Eigenschaften eines Blockzustands, unabhängig davon, wo er platziert ist. 96 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `block` | `u64` | 0 | Das `registry_entry`-Handle des Blocks. |
+| `block_entity` | `u64` | 8 | Das `registry_entry`-Handle des Typs seiner Blockentität. 0 bei einem Block ohne Blockentität. |
+| `fluid` | `u64` | 16 | Das `registry_entry`-Handle der enthaltenen Flüssigkeit, etwa Wasser in einem wassergefüllten Block. 0 ohne Flüssigkeit. |
+| `state` | `u32` | 24 | Die abgefragte Laufzeit-ID des Blockzustands. |
+| `default_state` | `u32` | 28 | Der Standardzustand des Blocks. |
+| `flags` | `u32` | 32 | `BlockFlag`-Bits. |
+| `push` | `u32` | 36 | Der Wert aus `PushReaction`. |
+| `hardness` | `f32` | 40 | Wie lange der Abbau dauert. 1.5 bei Stein, 0 bei einem sofort abgebauten Block und -1 bei einem Block, der sich nicht abbauen lässt. |
+| `blast_resistance` | `f32` | 44 | Wie gut der Block einer Explosion standhält. 6 bei Stein. |
+| `light` | `u32` | 48 | Das abgegebene Licht von 0 bis 15. |
+| `opacity` | `u32` | 52 | Wie viel Licht der Block vom durchfallenden Licht schluckt, von 0 bis 15. |
+| `fluid_amount` | `u32` | 56 | Die enthaltene Flüssigkeitsmenge. 0 ohne Flüssigkeit, 8 bei einer Quelle oder einer fallenden Flüssigkeit. |
+| `ignite_odds` | `u32` | 60 | Wie leicht benachbartes Feuer auf den Block übergreift. 0 für nie, 5 bei Brettern, 60 bei niedrigem Gras. |
+| `burn_odds` | `u32` | 64 | Wie leicht benachbartes Feuer den Block verbrennt. 0 für nie, 20 bei Brettern. |
+| `sturdy` | `u32` | 68 | Die Seiten, die einen Block tragen, der eine vollständige Fläche braucht, etwa einen Hebel, eine Leiter oder eine Wandfackel. Je Seite ein Bit: 1 unten, 2 oben, 4 Norden, 8 Süden, 16 Westen, 32 Osten. Eine stehende Fackel oder eine Laterne braucht nur die Mitte einer Fläche und kann daher auch auf einem Zaun stehen, der keine dieser Seiten hat. |
+| `item` | `u64` | 72 | Das `registry_entry`-Handle des Gegenstands, der den Block platziert, etwa eine Fackel für eine Wandfackel und Weizenkörner für Weizen. 0 ohne einen solchen Gegenstand, etwa bei Feuer und Wasser. |
+| `slipperiness` | `f32` | 80 | Wie weit etwas auf dem Block rutscht. 0.6 bei den meisten Blöcken, 0.98 bei Eis, 0.989 bei Blaueis. |
+| `map_color` | `u32` | 84 | Die Grundfarbe auf Karten. 0 für keine, 1 für Gras und 12 für Wasser. Eine Karte speichert diesen Wert mal 4 plus die Schattierung von 0 bis 3. |
+| `reserved` | `u32[2]` | 88 | Null. |
 
 ### DataFolderStat
 

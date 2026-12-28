@@ -22,6 +22,7 @@ import nbt.tag.{Accounter, Tag}
 import server.log.{Entry}
 import std.fs.{FsError, Kind, read, read_text, walk}
 import std.path
+import std.thread.{Task, set_name}
 import storage.region.{External, show, stored_in}
 import storage.regions.{unpack_root}
 import storage.saved.{read_tag_bytes}
@@ -278,6 +279,102 @@ pub fn check_region(file: String, rel: String, kind: RegionKind, out: mut Checke
         check_chunk(bytes, i, pos, folder, rel, kind, mut out)
     }
 }
+
+/// A region file to check, as `check_region` takes it.
+pub struct RegionToCheck {
+    pub file: String
+    pub rel: String
+    pub kind: RegionKind
+}
+
+/// Region files checked on threads of their own, several at once. What's found doesn't depend on which is done
+/// first: it's as if `check_region` had read each in their order (CAL-3290).
+pub struct RegionChecks {
+    files: List<RegionToCheck>
+    // How many are given to a thread, and what's found in each that's done.
+    given: usize = 0
+    found: Map<usize, Checked> = Map<usize, Checked>()
+    // Where each thread takes its next file from. With none, each is read by who asks.
+    threads: List<Sender<(usize, RegionToCheck)>> = []
+    done: Receiver<(usize, usize, Checked)>
+}
+
+impl RegionChecks {
+    /// Starts checking `files` on `threads` threads, or with fewer than 2 on the caller's own as it asks for the next.
+    pub fn start(files: List<RegionToCheck>, threads: usize) -> RegionChecks {
+        var out = RegionChecks { files: files.copy(), done: Receiver<(usize, usize, Checked)>() }
+        let several = threads.min(files.len())
+        if several < 2 { return out }
+        for i in 0..several {
+            let asks = Receiver<(usize, RegionToCheck)>()
+            out.threads.push(asks.sender())
+            _ = unsafe { Thread.spawn(RegionChecker { number: i, asks: asks, done: out.done.sender() }) }
+            out.give(i)
+        }
+        return out
+    }
+
+    // Gives the thread `to` the next file, if there's one left.
+    fn give(mut self, to: usize) {
+        if self.given == self.files.len() { return }
+        self.threads[to].send((self.given, self.files[self.given].copy()))
+        self.given += 1
+    }
+
+    /// Waits for one more file to be done: which one, or none once all are.
+    pub fn next(mut self) -> usize? {
+        let at = self.found.len()
+        if at == self.files.len() { return none }
+        if self.threads.is_empty() {
+            var one = Checked.new()
+            let f = self.files[at].copy()
+            check_region(f.file, f.rel, f.kind, mut one)
+            self.found.insert(at, one)
+            return some(at)
+        }
+        let (thread, which, one) = self.done.wait() ?? panic("a thread that checks region files is gone")
+        self.found.insert(which, one)
+        self.give(thread)
+        return some(which)
+    }
+
+    /// Adds what's found in each file to `out`, in their order, and waits for those that aren't done.
+    pub fn finish(own self, out: mut Checked) {
+        var me = self
+        while me.next() != none {}
+        for i in 0..me.files.len() {
+            let one = me.found[i].copy()
+            out.files += one.files
+            out.chunks += one.chunks
+            out.problems.extend(one.problems)
+        }
+    }
+}
+
+// Checks one region file after another, till nobody asks for more.
+struct RegionChecker {
+    number: usize
+    asks: Receiver<(usize, RegionToCheck)>
+    done: Sender<(usize, usize, Checked)>
+}
+
+impl Task for RegionChecker {
+    fn run(own self) {
+        set_name("World check")
+        var me = self
+        while let (which, f) = me.asks.wait() {
+            var one = Checked.new()
+            check_region(f.file, f.rel, f.kind, mut one)
+            me.done.send((me.number, which, one))
+        }
+        release_thread_mem()
+    }
+}
+
+// This thread is over, so what it had for itself goes back. Not `std.memory.trim`, as other threads run (CLX-607).
+fn release_thread_mem() { unsafe { cx_alloc_idle() } }
+
+extern "C" fn cx_alloc_idle()
 
 // Reads the chunk at `index` of the region file `bytes`, with its own file in `folder` if it has one.
 fn check_chunk(bytes: List<u8>, index: usize, pos: ChunkPos, folder: String, rel: String, kind: RegionKind, out: mut Checked) {
