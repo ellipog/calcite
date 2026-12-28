@@ -110,13 +110,13 @@ enum Edit {
     Set(Tag)
     // `remove`: what the last step finds in each parent, taken away.
     Remove
-    // `insert`: the tags put at the index in each list the path finds or makes.
-    Insert(i32, List<Tag>)
+    // `insert`: the index and how many of the source tags a numeric array accepts.
+    Insert(i32, usize)
     // `DataCommands`' `merge`: the compound merged into each compound the path finds or makes.
     Merge(JavaHashMap<String, Tag>)
     // `CopyCustomDataFunction.MergeStrategy.APPEND`: the tags added to the end of each list the
     // path finds or makes, anything else it finds left as it is.
-    Append(List<Tag>)
+    Append
     // `CopyCustomDataFunction.MergeStrategy.MERGE`: each compound merged in turn into each
     // compound the path finds or makes, anything else it finds left as it is.
     MergeEach(List<JavaHashMap<String, Tag>>)
@@ -234,27 +234,38 @@ impl NbtPath {
         if too_deep(value, self.nodes.len()) {
             fail PathFailure.TooDeep
         }
-        return try self.change(mut tag, Edit.Set(value.java_copy()))
+        return try self.change(mut tag, Edit.Set(value.java_copy()), [])
     }
 
     /// `insert`: `values` put at `index`, or from the end where it's below 0, `-1` after the
     /// last, in each list or array the path finds or makes in `tag`, and how many that changed.
     pub fn insert(self, index: i32, tag: mut Tag, values: List<Tag>) -> i32 ! PathFailure {
-        var copies = List<Tag>()
+        // Check the whole batch before making any missing parents. Only lists and
+        // compounds can hold maps whose order changes in vanilla's first copy.
+        var nested = false
+        var numbers = 0usize
         for v in values {
-            let c = v.java_copy()
-            if too_deep(c, self.nodes.len()) {
+            if too_deep(v, self.nodes.len()) {
                 fail PathFailure.TooDeep
             }
-            copies.push(c)
+            match v {
+                Tag.List(_) => nested = true,
+                Tag.Compound(_) => nested = true,
+                // All array types accept the same numeric tags. Count once for the whole path.
+                _ => if v.int_value() != none { numbers += 1 },
+            }
         }
-        return try self.change(mut tag, Edit.Insert(index, copies))
+        let edit = Edit.Insert(index, numbers)
+        if nested {
+            return try self.change(mut tag, edit, values.map(|v| v.java_copy()))
+        }
+        return try self.change(mut tag, edit, values)
     }
 
     /// `DataCommands`' `merge`: `from` merged into each compound the path finds or makes in
     /// `tag`, and how many that changed.
     pub fn merge(self, tag: mut Tag, from: JavaHashMap<String, Tag>) -> i32 ! PathFailure {
-        return try self.change(mut tag, Edit.Merge(from.copy()))
+        return try self.change(mut tag, Edit.Merge(from.copy()), [])
     }
 
     /// `CopyCustomDataFunction.MergeStrategy.APPEND` (CAL-1153): `getOrCreate` with a list, then
@@ -262,19 +273,19 @@ impl NbtPath {
     /// their types, as `ListTag.add` takes any. What isn't a list, an array among them, is
     /// skipped, and nothing's too deep, as vanilla checks no depth here.
     pub fn append_each(self, tag: mut Tag, values: List<Tag>) -> i32 ! PathFailure {
-        return try self.change(mut tag, Edit.Append(values.copy()))
+        return try self.change(mut tag, Edit.Append, values)
     }
 
     /// `CopyCustomDataFunction.MergeStrategy.MERGE` (CAL-1153): `getOrCreate` with a compound,
     /// made even where `from` is empty, then each of `from` merged in turn into each compound
     /// among what it gives, `CompoundTag.merge`. What isn't a compound is skipped.
     pub fn merge_each(self, tag: mut Tag, from: List<JavaHashMap<String, Tag>>) -> i32 ! PathFailure {
-        return try self.change(mut tag, Edit.MergeEach(from.copy()))
+        return try self.change(mut tag, Edit.MergeEach(from.copy()), [])
     }
 
     /// `remove`: what the path finds in `tag` taken away, and how many.
     pub fn remove(self, tag: mut Tag) -> i32 ! PathFailure {
-        return try self.change(mut tag, Edit.Remove)
+        return try self.change(mut tag, Edit.Remove, [])
     }
 
     // `createNotFoundException` for step `i`.
@@ -294,7 +305,8 @@ impl NbtPath {
     // as `getOrCreateParents` makes them, or only found for a removal, then the last step.
     // Vanilla makes every parent, and for an insert or a merge every tag at the end, before it
     // changes any, so where one fails, the rest are still made, though not changed.
-    fn change(self, tag: mut Tag, edit: Edit) -> i32 ! PathFailure {
+    // Insert and append borrow the batch through the walk. Each list takes its own copies.
+    fn change(self, tag: mut Tag, edit: Edit, values: List<Tag>) -> i32 ! PathFailure {
         if self.nodes.is_empty() {
             fail PathFailure.Unexpected(String("Index -1 out of bounds for length 0"))
         }
@@ -302,7 +314,7 @@ impl NbtPath {
         for _ in self.nodes {
             run.found.push(false)
         }
-        self.walk(mut tag, 0, edit, mut run)
+        self.walk(mut tag, 0, edit, values, mut run)
         if let f = run.failure {
             fail f.copy()
         }
@@ -320,7 +332,7 @@ impl NbtPath {
     }
 
     // Step `i` on its parent `t`: the change, at the last step, or on to what it finds.
-    fn walk(self, t: mut Tag, i: usize, edit: Edit, run: mut Run) {
+    fn walk(self, t: mut Tag, i: usize, edit: Edit, values: List<Tag>, run: mut Run) {
         let last = i + 1 == self.nodes.len()
         if last {
             match edit {
@@ -332,10 +344,10 @@ impl NbtPath {
                     run.count += remove_tag(self.nodes[i], mut t)
                     return
                 },
-                Edit.Insert(_, _) => self.each(mut t, i, some(Tag.List(List<Tag>())), edit, mut run),
-                Edit.Append(_) => self.each(mut t, i, some(Tag.List(List<Tag>())), edit, mut run),
-                Edit.Merge(_) => self.each(mut t, i, some(Tag.Compound(JavaHashMap<String, Tag>())), edit, mut run),
-                Edit.MergeEach(_) => self.each(mut t, i, some(Tag.Compound(JavaHashMap<String, Tag>())), edit, mut run),
+                Edit.Insert(_, _) => self.each(mut t, i, some(Tag.List(List<Tag>())), edit, values, mut run),
+                Edit.Append => self.each(mut t, i, some(Tag.List(List<Tag>())), edit, values, mut run),
+                Edit.Merge(_) => self.each(mut t, i, some(Tag.Compound(JavaHashMap<String, Tag>())), edit, values, mut run),
+                Edit.MergeEach(_) => self.each(mut t, i, some(Tag.Compound(JavaHashMap<String, Tag>())), edit, values, mut run),
             }
             return
         }
@@ -343,17 +355,17 @@ impl NbtPath {
             Edit.Remove => none,
             _ => some(preferred_parent(self.nodes[i + 1])),
         }
-        self.each(mut t, i, made, edit, mut run)
+        self.each(mut t, i, made, edit, values, mut run)
     }
 
     // What step `i` finds in `t`, each in place, or, with `made`, makes where it finds nothing,
     // as `getOrCreateTag`: each taken on down the path, or changed if it's at the end.
-    fn each(self, t: mut Tag, i: usize, made: Tag?, edit: Edit, run: mut Run) {
+    fn each(self, t: mut Tag, i: usize, made: Tag?, edit: Edit, values: List<Tag>, run: mut Run) {
         match self.nodes[i] {
             Node.MatchRootObject(pattern) => {
                 if is_compound_tag(t) and matches_nbt(pattern, t, true) {
                     run.found[i] = true
-                    self.down(mut t, i, edit, mut run)
+                    self.down(mut t, i, edit, values, mut run)
                 }
             },
             Node.CompoundChild(name) => {
@@ -363,7 +375,7 @@ impl NbtPath {
                         m.insert(name.copy(), new.copy())
                     }
                     run.found[i] = true
-                    self.down(mut m[name], i, edit, mut run)
+                    self.down(mut m[name], i, edit, values, mut run)
                 }
             },
             Node.MatchObject(name, pattern) => {
@@ -377,7 +389,7 @@ impl NbtPath {
                         return
                     }
                     run.found[i] = true
-                    self.down(mut m[name], i, edit, mut run)
+                    self.down(mut m[name], i, edit, values, mut run)
                 }
             },
             Node.AllElements => {
@@ -388,7 +400,7 @@ impl NbtPath {
                     }
                     run.found[i] = true
                     for k in 0..list.len() {
-                        self.down(mut list[k], i, edit, mut run)
+                        self.down(mut list[k], i, edit, values, mut run)
                     }
                     return
                 }
@@ -401,21 +413,21 @@ impl NbtPath {
                 run.found[i] = true
                 for k in 0..size {
                     var c = array_number(t, k)
-                    self.down(mut c, i, edit, mut run)
+                    self.down(mut c, i, edit, values, mut run)
                 }
             },
             Node.IndexedElement(index) => {
                 if let Tag.List(list) = mut t {
                     let k = index_in(index, list.len()) else return
                     run.found[i] = true
-                    self.down(mut list[k], i, edit, mut run)
+                    self.down(mut list[k], i, edit, values, mut run)
                     return
                 }
                 let size = array_size(t) else return
                 let k = index_in(index, size) else return
                 var c = array_number(t, k)
                 run.found[i] = true
-                self.down(mut c, i, edit, mut run)
+                self.down(mut c, i, edit, values, mut run)
             },
             Node.MatchElement(pattern) => {
                 if let Tag.List(list) = mut t {
@@ -434,7 +446,7 @@ impl NbtPath {
                     }
                     run.found[i] = true
                     for k in hits {
-                        self.down(mut list[k], i, edit, mut run)
+                        self.down(mut list[k], i, edit, values, mut run)
                     }
                 }
             },
@@ -442,17 +454,17 @@ impl NbtPath {
     }
 
     // What step `i` found, `c`: changed if it's the last, else taken on to the next step.
-    fn down(self, c: mut Tag, i: usize, edit: Edit, run: mut Run) {
+    fn down(self, c: mut Tag, i: usize, edit: Edit, values: List<Tag>, run: mut Run) {
         if i + 1 < self.nodes.len() {
-            self.walk(mut c, i + 1, edit, mut run)
+            self.walk(mut c, i + 1, edit, values, mut run)
             return
         }
         if run.failure != none {
             return
         }
         match edit {
-            Edit.Insert(index, values) => {
-                match insert_into(mut c, index, values) {
+            Edit.Insert(index, numbers) => {
+                match insert_into(mut c, index, values, numbers) {
                     ok(changed) => {
                         if changed {
                             run.count += 1
@@ -476,7 +488,7 @@ impl NbtPath {
                     _ => run.failure = some(PathFailure.ExpectedObject(before.copy())),
                 }
             },
-            Edit.Append(values) => {
+            Edit.Append => {
                 if let Tag.List(list) = mut c {
                     for v in values {
                         list.push(v.java_copy())
@@ -762,50 +774,83 @@ fn remove_tag(node: Node, parent: mut Tag) -> i32 {
 
 // The insert of `values` at `index` into the list or array `c`: whether it took any, or why
 // not. What was put before a failure stays, as in vanilla.
-fn insert_into(c: mut Tag, index: i32, values: List<Tag>) -> bool ! PathFailure {
-    var modified = false
-    if let Tag.List(list) = mut c {
-        var at = insert_place(index, list.len())
-        for v in values {
-            if at < 0 or at > i64.wrap(list.len()) {
-                fail PathFailure.InvalidIndex(i32.wrap(at))
+fn insert_into(c: mut Tag, index: i32, values: List<Tag>, numbers: usize) -> bool ! PathFailure {
+    match mut c {
+        Tag.List(list) => {
+            if values.is_empty() {
+                return false
             }
-            list.insert(usize.wrap(at), v.java_copy())
-            at += 1
-            modified = true
-        }
-        return modified
+            let size = list.len()
+            let at = try insert_place(index, size)
+            if values.len() == 1 {
+                list.insert(at, values[0].java_copy())
+                return true
+            }
+            // A list takes every tag, so it only has to grow once.
+            list.reserve(values.len())
+            for v in values {
+                list.push(v.java_copy())
+            }
+            rotate_batch(mut list, at, size)
+            return true
+        },
+        Tag.ByteArray(a) => return try insert_numbers(mut a, index, values, numbers, |v| v.byte_value()),
+        Tag.IntArray(a) => return try insert_numbers(mut a, index, values, numbers, |v| v.int_value()),
+        Tag.LongArray(a) => return try insert_numbers(mut a, index, values, numbers, |v| v.long_value()),
+        _ => {},
     }
-    var size = match array_size(c) {
-        some(n) => n,
-        none => fail PathFailure.ExpectedList(c.copy()),
-    }
-    var at = insert_place(index, size)
-    for v in values {
-        // An array takes only numbers, and doesn't look at the index for anything else.
-        if v.int_value() == none {
-            continue
-        }
-        if at < 0 or at > i64.wrap(size) {
-            fail PathFailure.InvalidIndex(i32.wrap(at))
-        }
-        let k = usize.wrap(at)
-        match mut c {
-            Tag.ByteArray(a) => a.insert(k, v.byte_value() ?? 0),
-            Tag.IntArray(a) => a.insert(k, v.int_value() ?? 0),
-            Tag.LongArray(a) => a.insert(k, v.long_value() ?? 0),
-            _ => panic("expected numeric array"),
-        }
-        size += 1
-        at += 1
-        modified = true
-    }
-    return modified
+    fail PathFailure.ExpectedList(c.copy())
 }
 
-// Where an insert at `index` begins in `size` elements, from the end where it's below 0.
-fn insert_place(index: i32, size: usize) -> i64 {
-    return if index < 0 { i64.wrap(size) + i64(index) + 1 } else { i64(index) }
+// Once an insertion fits, the next one fits too, as the index and size advance together.
+fn insert_place(index: i32, size: usize) -> usize ! PathFailure {
+    let at = if index < 0 { i64.wrap(size) + i64(index) + 1 } else { i64(index) }
+    if at < 0 or at > i64.wrap(size) {
+        fail PathFailure.InvalidIndex(i32.wrap(at))
+    }
+    return usize.wrap(at)
+}
+
+// Direct insertion moves the suffix in one go per number. With short batches
+// this beats rotating a few bytes at a time through a large array.
+const BULK_NUMBERS: usize = 80
+
+fn insert_numbers<T>(items: mut List<T>, index: i32, values: List<Tag>, numbers: usize, convert: Fn(Tag) -> T?) -> bool ! PathFailure {
+    // An array ignores a batch of non-numbers even at a bad index.
+    if numbers == 0 { return false }
+    let size = items.len()
+    var at = try insert_place(index, size)
+    let bulk = at == size or numbers >= BULK_NUMBERS
+    items.reserve(numbers)
+    for v in values {
+        let value = convert(v) else continue
+        if bulk {
+            items.push(value)
+        } else {
+            items.insert(at, value)
+            at += 1
+        }
+    }
+    if bulk { rotate_batch(mut items, at, size) }
+    return true
+}
+
+// Exchange the old suffix and the appended batch, keeping each in order. Swapping the
+// two ends puts the shorter side in its final place. The rest still splits at `size`.
+fn rotate_batch<T>(items: mut List<T>, at: usize, size: usize) {
+    var start = at
+    var end = items.len()
+    while start < size and size < end {
+        let count = (size - start).min(end - size)
+        for i in 0..count {
+            items.swap(start + i, end - count + i)
+        }
+        if count == size - start {
+            end -= count
+        } else {
+            start += count
+        }
+    }
 }
 
 // Whether `node` is `[]`.
