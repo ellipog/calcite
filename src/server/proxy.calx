@@ -46,7 +46,10 @@ import chat.component.{Component}
 import server.config.{CRASH_LOOP_MESSAGE, CRASH_MESSAGE_HELD, CRASH_MESSAGE_REJOIN}
 import server.handoff.{listen_why}
 import server.pack_feed.{Allowance, Body, Fed, Feed, read_file_body, read_part_body}
-import server.i18n.{Locale, crash_held, crash_loop, crash_rejoin, log_proxy_holding, log_proxy_holding_one, log_proxy_resumed, log_proxy_translated}
+import server.address_limit.{origin_key}
+import server.i18n.{Locale, crash_held, crash_loop, crash_rejoin, log_plugin_web, log_proxy_holding, log_proxy_holding_one, log_proxy_resumed, log_proxy_translated, log_web_gave_up, log_web_panicked}
+import server.web_proxy.{Table}
+import server.web_thread.{Pages, Told}
 import std.bytes.{find_byte, from_hex, hex, put_u32_be, set_u32_be, u32_be}
 import std.crypto.{random_bytes}
 import std.net.{Conn, Event, Net, close_socket}
@@ -954,6 +957,16 @@ pub struct Proxy {
     // The clock the feeds go by, and what they may send together.
     began: Instant
     allowance: Allowance = Allowance {}
+    // The plugins' web pages (CAL-2732), as the server `pages_pid` last told of them, and the thread
+    // that serves them, from the first on. It goes on while a server crashes or hands over.
+    table: Table = Table {}
+    pages_pid: u32 = 0
+    pages: Pages? = none
+    /// For the tests: whether pages' clients are passed on through pipes, as where they can't be handed
+    /// over.
+    pub page_pipes: bool = false
+    /// For the tests: how many connections there's room for, where that's to be fewer.
+    pub page_places: usize? = none
 }
 
 /// How long a client offered to a server waits before it's offered again, in ms: a server in a
@@ -1095,6 +1108,10 @@ impl Proxy {
 
     /// Whether `e` was the gate's, handled.
     pub fn handle(mut self, e: Event) -> bool {
+        // A page's client whose connection couldn't be handed over.
+        if let p = mut self.pages {
+            if p.handle(self.net, e) { return true }
+        }
         match e {
             Event.Accepted(c) => {
                 if self.net.peer(c) == none {
@@ -1228,6 +1245,15 @@ impl Proxy {
             self.trim_read_buf()
             return
         }
+        if not self.table.routes.is_empty() and g.replayable and not g.answered and (g.stage == Stage.Waiting or g.stage == Stage.Bound) {
+            // All it has sent: no server has answered it, so what it was given is still here.
+            var first = if g.stage == Stage.Waiting { g.waiting.copy() } else { g.given.copy() }
+            first.extend(self.read_buf.buf)
+            if self.table.takes(first) and self.give_to_pages(g, first) {
+                self.trim_read_buf()
+                return
+            }
+        }
         if (g.stage == Stage.Waiting or g.stage == Stage.Resuming) and g.waiting.len() + self.read_buf.buf.len() > MOST_GIVEN {
             g.waiting = List<u8>()
             g.stage = Stage.Closing
@@ -1274,6 +1300,76 @@ impl Proxy {
         self.gated[slot] = some(g)
         self.trim_read_buf()
         self.look(slot)
+    }
+
+    // Hands the client `g`, who has sent `first`, to the pages' thread, and lets the server forget it.
+    fn give_to_pages(mut self, g: Gated, first: List<u8>) -> bool {
+        let net = self.net
+        let peer = net.peer(g.client) else return false
+        if let p = mut self.pages {
+            if not p.give(net, g.client, peer, origin_key(peer.ip), first.copy()) { return false }
+        } else {
+            return false
+        }
+        if let s = g.server { net.close(s, 0) }
+        return true
+    }
+
+    /// Serves the web pages the server `pid` tells of: `line` is a `web_proxy.Table`, in hex.
+    pub fn tell_pages(mut self, pid: u32, line: String) {
+        let bytes = from_hex(line) else return
+        match Table.decode(bytes) {
+            ok(t) => {
+                self.pages_pid = pid
+                self.table = t
+            },
+            err(_) => return,
+        }
+        if self.pages == none and not self.table.routes.is_empty() {
+            match Pages.start(none, pipes: self.page_pipes, places: self.page_places) {
+                ok(started) => self.pages = some(started),
+                err(e) => self.said.push(Said.Warn(log_plugin_web(self.locale, e))),
+            }
+        }
+        if let p = mut self.pages { p.tell(self.table.copy()) }
+    }
+
+    /// The server is `pid` from now on, whose pages are those it has told of, and no other's.
+    pub fn pages_of(mut self, pid: u32) {
+        if pid == self.pages_pid { return }
+        self.pages_pid = pid
+        self.table = Table {}
+        if let p = mut self.pages { p.tell(Table {}) }
+    }
+
+    fn stop_pages(mut self) {
+        self.table = Table {}
+        if let p = self.pages.take() { p.stop(some(self.net), waits: false) }
+    }
+
+    /// For the tests: how it stands with those whose bytes are passed on here.
+    pub fn page_state(self) -> String {
+        return if let p = self.pages { p.state() } else { String("no pages here") }
+    }
+
+    /// For the tests: the pages' thread, where there's one.
+    pub fn trap_pages(mut self, whole: bool) {
+        if let p = mut self.pages { p.trap(whole) }
+    }
+
+    /// For the tests: whether that was ever started, how many it was handed and hasn't taken in with how
+    /// many it has, and whether it's to do nothing it's told.
+    pub fn pages_run(self) -> bool {
+        return self.pages != none
+    }
+
+    pub fn page_queue(mut self) -> (usize, usize) {
+        if let p = mut self.pages { return p.queue_of() }
+        return (0, 0)
+    }
+
+    pub fn rest_pages(mut self, on: bool) {
+        if let p = mut self.pages { p.rest(on) }
     }
 
     // What the gate answers or watches for in what the client at `slot` sent.
@@ -1615,6 +1711,9 @@ impl Proxy {
     /// The server stopped to sleep (`server.sleep`): it had no players, so none are held, and the
     /// server list is answered with `status` till one's up again, or not at all for none.
     pub fn server_asleep(mut self, status: own String?) {
+        // It stays awake while a plugin has web pages, so these are what's left of a page that's gone. This
+        // process may end its threads to wait.
+        self.stop_pages()
         self.status = status
         self.server_died()
         self.crashed_at = none
@@ -1634,6 +1733,7 @@ impl Proxy {
     }
 
     pub fn server_cold(mut self) {
+        self.stop_pages()
         self.up = false
         self.status = none
         for slot in 0..self.locals.len() {
@@ -1850,6 +1950,17 @@ impl Proxy {
     pub fn tick(mut self) {
         self.send_files()
         self.drop_unread()
+        var told = List<Told>()
+        if let p = mut self.pages {
+            p.step(self.net)
+            while let t = p.next_told() { told.push(t) }
+        }
+        for t in told {
+            self.said.push(Said.Warn(match t {
+                Told.Panicked => log_web_panicked(self.locale),
+                Told.GaveUp => log_web_gave_up(self.locale),
+            }))
+        }
         for slot in 0..self.gated.len() {
             var g = self.gated[slot].take() else continue
             match g.stage {
@@ -2021,7 +2132,7 @@ impl Proxy {
                 if g.feed != none { return true }
             }
         }
-        return false
+        return if let p = self.pages { p.busy } else { false }
     }
 
     // Sends the files on, and closes each connection as its file has gone, or its client's stuck.
@@ -2105,6 +2216,7 @@ impl Proxy {
     /// Forgets every client and server connection, as a parked supervisor's loop takes their
     /// last events. Those closed and still sending stay in `ending` till they're done.
     pub fn forget_all(mut self) {
+        self.stop_pages()
         for i in 0..self.gated.len() {
             var g = self.gated[i].take() else continue
             if let f = g.feed.take() { f.stop() }

@@ -1,0 +1,167 @@
+---
+title: Dane i konfiguracja
+description: Jak używać @save i @session do przechowywania rekordów graczy, bytów, chunków, światów i samej wtyczki oraz odczytywać plik config.toml wtyczki za pomocą @config.
+---
+
+# Dane i konfiguracja
+
+Host przechowuje dane wtyczki w postaci rekordów NBT. Każdy rekord należy do gracza, bytu, chunka, świata lub instancji globalnej wtyczki. Gdy właściciel zmienia region, rekord przenosi się razem z nim. Przy każdym zapisie świata host zapisuje trwałe rekordy obok katalogu świata. Wtyczka natywna zachowuje własny stan między wywołaniami tylko w [instancji live](live-instance.md), więc wszystko, co ma zapamiętać poza nią, umieść w rekordach. Ustawienia wtyczki znajdują się w pliku `plugins/<id>/config.toml`. Host odczytuje ten plik, a wtyczka uzupełnia go wartościami domyślnymi.
+
+## Przykład {#example}
+
+Przy każdym wejściu na serwer gracz widzi powitanie i liczbę swoich dotychczasowych wizyt. Treść powitania pochodzi z konfiguracji.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{Owner, config, on, plugin, save}
+import calcite.kit.{Event, Text, tell}
+
+@plugin(id: "visits", name: "Visits", version: "0.1.0")
+pub struct Visits {
+    config: Config
+    tally: Tally
+    join: Join
+}
+
+@config
+pub struct Config {
+    /// Shown before the number of visits.
+    pub greeting: String = "Welcome back"
+}
+
+@save(per: Owner.Player)
+pub struct Tally {
+    pub visits: i64 = 0
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    var tally = try Tally.of(ctx, player)
+    tally.visits += 1
+    try tally.put(ctx, player)
+    let cfg = try Config.get(ctx)
+    try tell(ctx, player, Text.plain("{cfg.greeting}, visit {tally.visits}"))
+}
+```
+
+Wtyczka prosi o uprawnienia `events` i `persistence` w pliku `plugin.toml`. Oba są przyznawane na żądanie. Przy pierwszym uruchomieniu host tworzy plik `plugins/visits/config.toml` z domyślnym powitaniem.
+
+```toml
+# Shown before the number of visits.
+greeting = "Welcome back"
+```
+
+## Właściciele i czas życia rekordów {#owners-and-lifetimes}
+
+Rekord wyszukujesz według właściciela, czasu życia i nazwy. Właściciela określa para złożona z wartości typu `DataOwner` i klucza.
+
+| Właściciel | Klucz | Z czym jest powiązany rekord |
+| --- | --- | --- |
+| `global` | 0 | Z samą wtyczką. |
+| `player` | Uchwyt gracza | Z identyfikatorem UUID gracza. Rekord jest znów dostępny po powrocie gracza na serwer. |
+| `entity` | Uchwyt bytu | Z identyfikatorem UUID bytu. |
+| `chunk` | Uchwyt chunka | Ze światem i położeniem chunka. Przy podziale i łączeniu regionów rekord przenosi się wraz z chunkiem. |
+| `world` | Uchwyt świata | Z nazwą świata. |
+
+Kluczem dla `entity` może być uchwyt bytu z dowolnego świata, także bytu utworzonego przed chwilą w tym samym wywołaniu. Byt gracza jest traktowany jak sam gracz, a część ciała smoka Endu jak cały smok. Gdy byt ginie, znika na stałe lub zostaje usunięty, serwer usuwa jego trwałe rekordy niezależnie od tego, czy wtyczka jest w tej chwili wczytana. Jeśli świat nie przyjmie bytu utworzonego w trakcie wywołania, serwer usunie jego trwałe rekordy po 30 sekundach. Rekordy pozostają, gdy byt zostaje wyładowany razem z chunkiem lub zmienia wymiar. Gdy papuga siada na ramieniu gracza, serwer usuwa zarówno byt papugi, jak i jego rekordy. Kluczem chunka jest uchwyt uzyskany z funkcji [`chunk_at`](worlds-and-blocks.md#chunks) lub ze zdarzenia dotyczącego chunka.
+
+Czas życia określa wartość typu `Lifetime`.
+
+| Czas życia | Jak długo rekord jest przechowywany |
+| --- | --- |
+| `saved` | Do chwili usunięcia. Przy każdym automatycznym zapisie i przy wyłączaniu serwera host zapisuje rekord obok katalogu świata. Rekord trafia też do dziennika ratunkowego, dzięki czemu po awarii pozostaje spójny ze stanem świata. |
+| `session` | W pamięci do chwili, gdy właściciel rekordu przestanie być dostępny lub serwer zakończy pracę. Zależnie od właściciela rekord znika po wylogowaniu gracza, zniknięciu lub wyładowaniu bytu albo wyładowaniu chunka lub świata. Przy restarcie bez rozłączania graczy rekord przechodzi do nowego procesu. Jeśli rekord powstał dla niewczytanego bytu lub chunka, serwer usuwa go po 30 sekundach, o ile do tego czasu nie wczyta właściciela. |
+
+Serwer przechowuje trwałe rekordy w `plugins-data/<id>/` obok katalogu świata, zawsze poza nim. Dzięki temu pliki świata zachowują format, w jakim zapisuje je serwer Vanilla.
+
+## Kiedy widać zmiany {#when-writes-are-seen}
+
+W tym samym wywołaniu możesz od razu odczytać zapisane przez siebie dane. W danym regionie widzą je też wszystkie kolejne wywołania do końca ticka. Przed barierą synchronizacyjną inny region widzi te zmiany tylko w dwóch przypadkach. Rekord sesji gracza zapisany w wywołaniu dotyczącym tego gracza jest dostępny wraz z jego uchwytem, a zmiany w trwałych rekordach gracza wprowadzone przez jedno z jego poleceń są widoczne przy następnym poleceniu. Na barierze pod koniec ticka serwer stosuje zmiany w kolejności rosnących identyfikatorów regionów. Odtąd widzą je wszystkie regiony i instancja globalna. Obecnie serwer traktuje cały świat jako jeden region. Zmiany wprowadzone przez instancję globalną wchodzą w życie po zakończeniu jej wywołania. Jeśli wywołanie się nie powiedzie, serwer odrzuca wprowadzone w nim zmiany.
+
+## Rekordy z atrybutami @save i @session {#records-with-save-and-session}
+
+Gdy oznaczysz strukturę atrybutem `@save(per: Owner.Player)`, każdy właściciel otrzyma osobny trwały rekord tego typu. Atrybut `@session` tworzy rekord sesji. Parametr `per` przyjmuje jedną z wartości `Owner.Global`, `Owner.Player`, `Owner.Entity`, `Owner.Chunk` lub `Owner.World`. Każde pole musi mieć wartość domyślną, ponieważ przy próbie odczytu rekordu, który jeszcze nie istnieje, otrzymasz pusty rekord.
+
+Struktura otrzymuje trzy metody. W przypadku `Owner.Global` pomiń parametr właściciela.
+
+| Metoda | Działanie |
+| --- | --- |
+| `of(ctx, owner)` | Zwraca rekord. Jeśli rekord jeszcze nie istnieje, zwraca pusty. |
+| `put(ctx, owner)` | Zapisuje rekord. |
+| `clear(ctx, owner)` | Usuwa rekord. |
+
+Te metody korzystają z funkcji SDK `load`, `save` i `forget`. Funkcje te obsługują dowolny typ implementujący `Stored` i przyjmują wartość typu `Per`, np. `load<RegionCtx, Tally>(ctx, Per.Player(player))`. Rekord nosi nazwę swojego typu, więc po zmianie nazwy struktury zaczniesz korzystać z nowego rekordu.
+
+Po zmianie pól zwiększ wartość `version`, np. `@save(per: Owner.Player, version: 2, migrator: "upgrade")`. Przed odczytem rekord zapisany w starszej wersji trafia do funkcji z atrybutem `@migrate`. W tym przykładzie jest to `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String`. Po zmianie nazwy pola możesz nadal odczytywać je pod starą nazwą dzięki `@was("old")`. Jeśli wersja zapisanego rekordu jest nowsza niż obsługiwana przez wtyczkę, odczyt się nie powiedzie. Metoda `of` zapisze przyczynę w dzienniku i zwróci błąd `bad_layout`.
+
+## Dostęp do danych {#data-calls}
+
+Poniższe funkcje działają w regionie i w instancji globalnej. Wymagają uprawnienia `persistence`.
+
+| Wywołanie | Działanie | Błędy |
+| --- | --- | --- |
+| `data_read(owner, key, lifetime, name)` | Zwraca rekord w postaci tagu złożonego NBT lub pusty ciąg bajtów, jeśli rekord nie istnieje. | `bad_argument`, jeśli typ właściciela jest nieznany lub klucz dla `global` jest różny od 0. `bad_handle`, jeśli rodzaj uchwytu podanego jako klucz nie pasuje do rodzaju właściciela. `stale_handle`, jeśli serwer nie rozpoznaje gracza, bytu, chunka lub świata. |
+| `data_write(owner, key, lifetime, name, nbt)` | Zapisuje rekord. | Te same błędy co dla `data_read` oraz `bad_argument`, jeśli nazwa jest pusta lub dłuższa niż 256 bajtów, rekord przekracza 1 MiB albo czas życia jest nieznany. `bad_layout`, jeśli `nbt` nie jest pojedynczym tagiem złożonym NBT lub trwały rekord jest zbyt głęboko zagnieżdżony, by dało się go zapisać. Ten sam błąd wystąpi, jeśli po ponownym zakodowaniu klucz lub ciąg znaków przekroczyłby 65 535 bajtów albo cały rekord przekroczyłby 1 MiB. `io_error`, jeśli plik z trwałymi rekordami właściciela istnieje, ale nie można go odczytać. |
+| `data_remove(owner, key, lifetime, name)` | Usuwa rekord. | Te same błędy co dla `data_read` oraz `bad_argument`, jeśli czas życia jest nieznany. `io_error` w tych samych przypadkach co dla `data_write`. W instancji globalnej próba usunięcia nieistniejącego rekordu zwraca `not_found`. W regionie taka operacja się udaje. |
+
+Funkcje `player_data_read(uuid, name)` i `player_data_write(uuid, name, nbt)` są dostępne tylko w instancji globalnej. Pozwalają odczytywać i zapisywać trwałe rekordy gracza na podstawie jego UUID, nawet gdy gracz jest offline. To te same rekordy, do których masz dostęp przez `Owner.Player` z czasem życia `saved`. Funkcje zwracają takie same błędy jak `data_read` i `data_write`. Odczyt nieistniejącego rekordu zwraca pusty ciąg bajtów. Zapis danych gracza, który nigdy nie dołączył do serwera, nie tworzy profilu ani sesji. Rekordy sesji są dostępne tylko wtedy, gdy gracz jest online.
+
+## Konfiguracja {#config}
+
+Atrybutem `@config` oznaczasz strukturę, której pola odpowiadają ustawieniom wtyczki. Każde pole ma własną wartość domyślną. W pliku nad kluczem każdego ustawienia pojawia się komentarz `///` z odpowiedniego pola. Pola mogą mieć typ `bool`, dowolny typ całkowity albo typ `f32`, `f64`, `String`, `List<String>` lub `List<i64>`. Pole oznaczone atrybutem `@derived` nie trafia do pliku. Jego wartość ustala metoda `derive(mut self)` tej struktury po odczytaniu pozostałych pól.
+
+Podczas wczytywania wtyczki struktura wywołuje `write_default_config`. Za pierwszym razem funkcja zapisuje wartości domyślne w pliku `plugins/<id>/config.toml`. Przy kolejnych wywołaniach dopisuje brakujące klucze, zachowując wartości i komentarze operatora. Metoda `Config.get(ctx)` zwraca konfigurację obowiązującą w bieżącym ticku. Brakujące klucze mają wartości domyślne. Jeśli choć jedna wartość w pliku ma niewłaściwy typ, `get` zapisuje przyczynę w dzienniku i zwraca domyślne wartości wszystkich ustawień. Strukturę implementującą `Configured` możesz też odczytać za pomocą funkcji SDK `config<C, T>(ctx)`.
+
+Host odczytuje plik podczas wczytywania wtyczki i ponownie przy [zmianie jej wersji na działającym serwerze](reloading.md). Potrafi też przygotować ponowne wczytanie samego pliku. Zmiany weszłyby wówczas w życie na barierze synchronizacyjnej, aby wszystkie regiony i instancja globalna korzystały przez cały tick z tej samej konfiguracji. Serwer jeszcze nie uruchamia takiej operacji, więc jeśli nie wczytasz wtyczki ponownie, zmiany w pliku zaczną obowiązywać dopiero po restarcie serwera.
+
+| Wywołanie | Działanie | Błędy |
+| --- | --- | --- |
+| `config_read()` | Zwraca treść pliku `config.toml` obowiązującą w bieżącym ticku. Dostępne w regionie i w instancji globalnej. | |
+| `config_write_default(toml)` | Jeśli plik jeszcze nie istnieje, zapisuje `toml` jako konfigurację. W przeciwnym razie dopisuje tylko te klucze, których brakuje w pliku. Zapis następuje po pomyślnym wczytaniu wtyczki. Z tej funkcji korzysta `@config`. Dostępne tylko w instancji globalnej w fazie wczytywania. | `bad_argument`, jeśli `toml` nie jest poprawnym dokumentem TOML. `io_error`, jeśli nie można odczytać istniejącego pliku. Jeśli pliku nie można zapisać, host odnotowuje to w dzienniku. `wrong_phase` po zakończeniu wczytywania. |
+
+## Katalog danych {#the-data-folder}
+
+Wtyczka przeniesiona z Javy może nadal przechowywać pliki w `plugins/<Name>/` oraz odczytywać je i zapisywać bezpośrednio w trakcie wykonywania kodu. W polu `data_folder` w pliku `plugin.toml` wskaż jeden katalog w `plugins/`. Poniższe funkcje działają w tym katalogu i od razu zwracają wynik, również w `on_load`.
+
+```toml
+id = "sethome"
+version = "1.0.0"
+api_version = "1.0"
+capabilities = ["data_folder"]
+data_folder = "SetHome"
+```
+
+Jeśli piszesz wtyczkę dla Calcite, lepiej skorzystaj z opisanych wyżej rekordów i konfiguracji lub z funkcji [`async_file`](async-io.md), która nie blokuje ticka.
+
+Nazwa musi być zapisana tak samo jak nazwa katalogu i mieć od 1 do 64 znaków. Dozwolone są litery, cyfry oraz znaki `_`, `-` i `.`. Serwer nie wczyta wtyczki, jeśli wskazany katalog należy do innej wtyczki lub zawiera kod źródłowy którejś z wtyczek. Przy tym porównaniu wielkość liter nie ma znaczenia. Jeśli dwie wtyczki wskazują ten sam katalog, serwer nie wczyta żadnej z nich. Usuń jedną albo dodaj dla niej `data_folder` do listy `deny` w pliku `plugins/capabilities.toml`. Przy ustawieniu `require-trusted-plugins=true` operator musi przyznać wtyczce to uprawnienie lub oznaczyć ją jako zaufaną.
+
+| Wywołanie | Działanie |
+| --- | --- |
+| `data_folder_read(path)` | Odczytuje cały plik o rozmiarze do 16 MiB. |
+| `data_folder_write(path, data)` | Tworzy lub zastępuje plik o rozmiarze do 16 MiB. Najpierw zapisuje dane w pliku tymczasowym w tym samym katalogu, a następnie zmienia jego nazwę na docelową. Dzięki temu po awarii serwera pozostaje albo stary, albo nowy plik. |
+| `data_folder_append(path, data)` | Dopisuje dane na końcu pliku lub tworzy plik, jeśli jeszcze go nie ma. |
+| `data_folder_stat(path)` | Zwraca strukturę `DataFolderStat` z informacją, czy to plik, czy katalog, a także z rozmiarem i czasem ostatniej modyfikacji. |
+| `data_folder_list(path)` | Zwraca posortowane nazwy plików i podkatalogów, oddzielone bajtem o wartości zero. |
+| `data_folder_make(path)` | Tworzy katalog wraz z brakującymi katalogami nadrzędnymi. Zwraca 1, jeśli katalog powstał, lub 0, jeśli już istniał. |
+| `data_folder_remove(path)` | Usuwa plik lub pusty katalog. |
+| `data_folder_rename(from, to)` | Przenosi plik lub katalog. Przenoszony plik zastępuje istniejący plik docelowy. |
+
+Funkcje te działają w regionie, w instancji globalnej i w kontekście `NetCtx`. Ścieżkę podajesz względem katalogu danych. Nazwy oddzielasz znakiem `/`. Cała ścieżka może mieć do 512 bajtów. Pusta ścieżka oznacza sam katalog danych w operacjach `stat`, `list` i `make`. Operacje `write`, `append` i `rename` nie tworzą katalogu docelowego pliku. Jeśli wywołanie się nie powiedzie, przyczynę znajdziesz w `last_error`, np. `plugins/SetHome/homes.yml: not found`.
+
+| Stan | Przyczyna |
+| --- | --- |
+| `not_found` | Brakuje pliku lub jednego z katalogów na ścieżce do niego. |
+| `denied` | Ścieżka wychodzi poza katalog danych lub prowadzi przez dowiązanie, system odmawia dostępu, plik jest tylko do odczytu lub ścieżka wskazuje na plik `plugin.toml` w głównym katalogu danych wtyczki. |
+| `io_error` | Inny błąd, np. brak miejsca na dysku, katalog zamiast pliku, niepusty katalog lub plik większy niż 16 MiB. |
+| `budget_exceeded` | W tym ticku wtyczka wykonała już 4096 wywołań lub przesłała 64 MiB danych albo serwer czekał łącznie 15 sekund na pliki i [chunki](calling-the-host.md) wszystkich wtyczek. Limit oczekiwania jest krótszy, jeśli ustawienie `crash-hang-seconds` lub `max-tick-time` odpowiada czasowi poniżej 25 sekund. W `on_load` i `on_unload` limity wynoszą 65 536 wywołań i 1 GiB. Przy uruchamianiu i zatrzymywaniu serwera nie ma limitu czasu. |
+
+Serwer czeka na zakończenie operacji dyskowych tak samo jak Paper, więc wolny dysk wydłuża tick. Czas oczekiwania nie wlicza się do [budżetów wtyczki](capabilities-and-budgets.md#what-a-budget-measures) i nie może spowodować błędu wywołania.
+
+Zapisane dane pozostają nawet wtedy, gdy wywołanie zakończy się później błędem. Podczas [wczytywania nowej wersji wtyczki](reloading.md) oraz w okresie próbnym nowego procesu przy restarcie bez rozłączania graczy serwer przechowuje zmiany w pamięci. Wtyczka widzi je już we własnych wywołaniach, ale na dysk trafiają dopiero po przejęciu pracy przez nową wersję lub nowy proces. Nagranie zawiera wyniki wszystkich wywołań, w tym zawartość plików. Podczas odtwarzania serwer nie odczytuje ani nie zapisuje plików.
+
+Jeśli nazwa katalogu jest taka sama jak identyfikator wtyczki, bez względu na wielkość liter, serwer nie wczytuje paczki danych z `plugins/<id>/data/`.
+
+Serwer przechowuje dane wtyczki oddzielnie od chunków świata. Wtyczka może też sama przechowywać chunki światów utworzonych za pomocą `world_create`. Więcej informacji znajdziesz w rozdziale o [tworzeniu światów](worlds-and-blocks.md#storage) i w [specyfikacji interfejsu dostawcy odpowiedzialnego za przechowywanie świata](../../../../plugins/STORAGE.md).
+
+Zobacz dokumentację API [danych](api/data.md), [konfiguracji](api/config.md) i [katalogu danych](api/data_folder.md).

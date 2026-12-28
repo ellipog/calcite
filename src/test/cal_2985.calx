@@ -10,6 +10,8 @@
 ///   written once the saver says so of the later one.
 /// - `asked_meanwhile`: a chunk that the saver has as its region is first asked about is read once it's
 ///   saved, not taken for one that was never there.
+/// - `refused_past`: a chunk that the saver refuses once the world is saved past the rescue journal is still
+///   read, and is handed over again till it's saved.
 /// - `sealed`: what the thread hands over once a hot restart has closed the journal isn't saved, and its
 ///   store lets go. After a restart that failed the journal, opened again, takes what comes then.
 /// - `server`: a server with such an Overworld, whose generator has half-made chunks, lets go of the
@@ -20,6 +22,7 @@ module test.cal_2985
 import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
 import server.chunk_jobs.{Ask, ChunkGate, Done, HandedChunk, IoGenReader, IoState, PATCH_GEN, TakesChunks, ToSaver, Work, open_io_state, step_io}
+import server.holding.{Holding, PASSED}
 import server.i18n.{Locale, restart_stores}
 import server.link.{Link}
 import server.log.{Entry}
@@ -226,6 +229,63 @@ fn asked_meanwhile() {
     check(world.close() == none, "the store didn't close")
     remove_dir_all(folder)!
     println("ok asked_meanwhile")
+}
+
+// Has the thread step till the saver is handed a chunk, and gives its number.
+fn handed_on(io: mut IoState, inbox: mut Receiver<Ask>, handed: mut Receiver<(List<HandedChunk>, bool)>, what: str) -> u64 {
+    let start = unsafe { Instant.now() }
+    loop {
+        steps(mut io, mut inbox)
+        if let (chunks, _) = handed.next() {
+            if not chunks.is_empty() { return chunks[0].number }
+        }
+        check(unsafe { Instant.now() }.nanos_since(start) < 30000000000, String(what))
+        unsafe { thread.sleep(2000000) }
+    }
+}
+
+fn refused_past() {
+    let folder = "{WORLDS}/cal2985-refused"
+    if is_dir(folder) { remove_dir_all(folder)! }
+    make_dir_all(folder.copy())!
+    let net = Net.new()!
+    let (state, asks, to_asks, looks, encodes, done, reader) = open_io_state(thread_store(folder), net.waker()!)
+    var io = state
+    var inbox = asks
+    var to = to_asks
+    var work = looks
+    var back = done
+    var handed = Receiver<(List<HandedChunk>, bool)>()
+    to.send(Ask.HandOver(some(ToSaver.of(Taker { to: handed.sender() }, direct: true))))
+    to.send(Ask.Gate)
+    to.send(Ask.Durable(PASSED))
+    let pos = ChunkPos { x: 0, z: 0 }
+    to.send(Ask.Write(pos, a_chunk("minecraft:full")))
+    let first = handed_on(mut io, mut inbox, mut handed, "the saver was handed nothing")
+    to.send(Ask.Taken([(pos, first, some(String("no room")))]))
+    var held = Receiver<Holding>()
+    to.send(Ask.Held(held.sender()))
+    to.send(Ask.Peek(pos))
+    steps(mut io, mut inbox)
+    let waiting = held.next() ?? panic("cal_2985: what's held wasn't said")
+    check(waiting.refused == 1 and waiting.why == "no room", "{waiting.refused} refused chunks are held, for {waiting.why}")
+    let Work.Peek(_, stored, _) = work.next() ?? panic("cal_2985: a refused chunk isn't read") else panic("cal_2985: a look read something else")
+    check(stored.sectors == a_chunk("minecraft:full"), "a refused chunk is read as something else")
+    check(handed.next() == none, "a refused chunk is handed over again at once")
+    let second = handed_on(mut io, mut inbox, mut handed, "a refused chunk was never tried again")
+    check(second > first, "the chunk was handed over again as {second}, after {first}")
+    to.send(Ask.Taken([(pos, second, none)]))
+    to.send(Ask.Held(held.sender()))
+    steps(mut io, mut inbox)
+    let after = held.next() ?? panic("cal_2985: what's held wasn't said")
+    check(after.refused == 0 and after.bytes == 0, "{after.refused} chunks and {after.bytes} bytes are held once all is saved")
+    to.send(Ask.Close)
+    steps(mut io, mut inbox)
+    check(io.closed, String("the thread didn't close"))
+    while let d = back.next() { _ = d }
+    _ = (encodes, reader)
+    remove_dir_all(folder)!
+    println("ok refused_past")
 }
 
 fn replaced() {
@@ -509,6 +569,7 @@ pub fn main() {
     chunk_thread()
     replaced()
     asked_meanwhile()
+    refused_past()
     sealed()
     server()
     println("ok")

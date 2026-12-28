@@ -301,7 +301,7 @@ export const CLIENT_SV: ClientDict = {
 			motdPlaceholder2: 'en rad till, om du vill',
 			motdHint: '{n} tecken: ungefär 45 får plats',
 			coloursAndFormats: 'Färger och format',
-			coloursHelp: 'Ett & och en kod ändrar det som kommer efter, som listan ovan visar. Tryck på en för att lägga till den i raden du senast var i. En färg avslutar alla format före den, och &r avslutar båda.',
+			coloursHelp: 'Ett & och en kod ändrar det som kommer efter. Tryck på en för att lägga till den i raden du senast var i. En färg avslutar alla format före den, och &r avslutar båda.',
 			colours: {
 				'0': 'svart',
 				'1': 'mörkblå',

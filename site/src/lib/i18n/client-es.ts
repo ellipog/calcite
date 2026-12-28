@@ -301,7 +301,7 @@ export const CLIENT_ES: ClientDict = {
 			motdPlaceholder2: 'segunda línea, opcional',
 			motdHint: '{n} caracteres: caben unos 45',
 			coloursAndFormats: 'Colores y formatos',
-			coloursHelp: 'Un & seguido de un código cambia lo que viene después, como muestra la vista previa. Pulsa uno para insertarlo en la última línea que editaste. Un color termina los formatos anteriores y &r reinicia ambos.',
+			coloursHelp: 'Un & seguido de un código cambia lo que viene después. Pulsa uno para insertarlo en la última línea que editaste. Un color termina los formatos anteriores y &r reinicia ambos.',
 			colours: {
 				'0': 'negro',
 				'1': 'azul oscuro',

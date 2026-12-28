@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Som standard (`require-trusted-plugins=false`) beviljas varje känd behörighet som listas i `plugin.toml` om den inte står under `deny` i `plugins/capabilities.toml`. När en plugin automatiskt får utökade behörigheter (utöver de 9 grundläggande och inte redan beviljade av operatören) loggar Calcite dem vid start.
 
-Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 32 behörigheterna på begäran, och de övriga 23 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
+Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 33 behörigheterna på begäran, och de övriga 24 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
 
 ```toml
 [plugins.notes]
@@ -49,7 +49,7 @@ En plugin som ber om en behörighet den inte får laddas ändå. Konsolen namnge
 
 När en plugins anrop i en tick har förbrukat dess tickbudget hoppas dess senare anrop i den ticken över, utan krasch. Meddelanden och uppgifter som körs en gång går inte förlorade: de [väntar till nästa tick](tasks-and-messages.md#messages).
 
-Serverns tickdeadline är skild från en plugins budget. Den gäller inte ett kommando som ges i konsolen eller över RCON, som körs även i en sen tick. Om den stoppar ett anrop innan pluginen får slut på budget kastar värden anropets väntande effekter. Stoppet räknas inte som en krasch och inaktiverar inte pluginen, och uppspelning stoppar anropet vid den inspelade punkten.
+Serverns tickdeadline är skild från en plugins budget. Den gäller inte ett kommando som ges i konsolen eller över RCON, som körs även i en sen tick. Om den stoppar ett anrop innan pluginen får slut på budget kastar värden anropets väntande effekter. Stoppet räknas inte som en krasch och inaktiverar inte pluginen, och uppspelning stoppar anropet vid den inspelade punkten. På en server som inte hinner med har plugins ändå den första tiondelen av varje tick, 5 ms vid 20 ticks i sekunden. Deadlinen gäller inte en hanterare av en händelse som den kan avbryta. Den anropas även i en sen tick, men det gör inte en `Observe`-hanterare. Pluginens egen budget räknas fortfarande: när den är slut hoppas hanterarna över, och det de kunde ha avbrutit händer, om inte ett paket från en spelare orsakade det.
 
 Operatören sätter standardvärdena med `plugin-tick-budget-ms` (1 till 1000) och `plugin-worldgen-budget-ms` (1 till 60000) i `calcite.properties`, och en plugins egna i `plugins/capabilities.toml`, där `tick-budget-ms` går upp till 60000 och `worldgen-budget-ms` upp till 600000:
 
@@ -87,6 +87,8 @@ Ett anrop till en lagringsplugin om världen den har får minst 10 sekunder i ve
 
 - **Native.** Varje anrop körs i en egen heap för pluginen som rymmer upp till taket och nollställs när anropet returnerar. Ett anrop som fyller den får panik, vilket är en krasch. Det som en plugin behåller mellan anrop finns i värden, som dess [data och konfiguration](data-and-config.md), och i registreringshandtagen som den sätter i `on_load`. En plugin med behörigheten `live` har också en [liveinstans](live-instance.md), vars minne inte nollställs.
 - **WebAssembly.** Taket gäller varje instans linjära minne, som finns kvar mellan anrop och aldrig krymper. Pluginens anrop delar en instans, och en terrängplugin har upp till 16 till för sina världsgenereringssteg. Modulen kan inte växa sitt minne förbi taket: en Calx-plugin får panik, vilket är en krasch.
+
+En native plugin skriven i ett annat språk, som C eller Rust, har ingen av de här gränserna. Dess anrop körs i serverns eget minne: inget bränsle räknas, det finns inget minnestak och det som ett anrop allokerar frigörs inte när det returnerar eller misslyckas. Ett anrop som överskrider sin budget stoppas fortfarande vid nästa värdfunktion det anropar, men lämnar det som det hade öppnat eller låst som det var. Om det inte anropar någon körs det till sitt slut, så en loop som aldrig tar slut håller upp servern tills `crash-hang-seconds` startar om den. Installera en sådan plugin bara om du litar på den som gjort den, eller bygg den för WebAssembly, där gränserna gäller i alla språk.
 
 ## Krascher {#faults}
 

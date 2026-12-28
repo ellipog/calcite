@@ -275,6 +275,62 @@ public static class Server {
         $console.Type(''); [void]$console.Ended(5000)
         Assert ((Get-Content "$q\.calcite-build") -eq $(if ($pick) { 'v1.1.0' } else { 'nightly-2000-01-02' }) -and $bugs -eq (-not $pick)) "asks which builds to run, and installs the $(if ($pick) { $pick } else { 'nightly' })"
     }
+
+    # ---- install-stable.ps1, made from the same file as site/src/lib/install.ts makes it
+    $nightlyScript = $script
+    $text = [IO.File]::ReadAllText($script)
+    $stableText = $text.Replace("    `$defaultChannel = ''`n", "    `$defaultChannel = 'release'`n")
+    Assert ($stableText.Length -eq $text.Length + 'release'.Length) 'the stable script has one other line'
+    $script = Join-Path $work 'install-stable.ps1'
+    [IO.File]::WriteAllText($script, $stableText)
+    $t = Join-Path $work 'from stable'
+    Assert ((Install -Yes -Dir $t) -eq 0 -and (Get-Content "$t\.calcite-build") -eq 'v1.1.0') 'the stable script installs the newest stable release'
+    Assert ((Install -Yes -Dir $t -Release) -eq 0 -and (Get-Content "$t\.calcite-build") -eq 'v1.1.0') 'takes -Release too'
+    Assert ((Install -Yes -Dir $t -Nightly) -eq 0 -and (Get-Content "$t\.calcite-build") -eq 'nightly-2000-01-02') 'takes -Nightly'
+    Assert ((Install -Yes -Dir $t -Build 1.0.0) -eq 0 -and (Get-Content "$t\.calcite-build") -eq 'v1.0.0') 'takes -Build'
+    Assert ((Install -Yes -Dir $t -Release -Nightly) -eq 1 -and $said -like '*pick one of*') 'still refuses both kinds at once'
+    # As a person pastes it, where Windows runs no script files. It takes no options, so it makes the
+    # shortcuts too, and uninstalling takes them away.
+    $p = Join-Path $work 'piped stable'
+    # PowerShell 7 downloads nothing from file:, so these come over HTTP, as the real ones do.
+    $probe = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback), 0
+    $probe.Start(); $site = "http://localhost:$($probe.LocalEndpoint.Port)/"; $probe.Stop()
+    $web = Start-Job -ArgumentList $site, $work {
+        param($site, $work)
+        $listener = New-Object Net.HttpListener
+        $listener.Prefixes.Add($site)
+        $listener.Start()
+        while ($true) {
+            $c = $listener.GetContext()
+            $file = Join-Path $work $c.Request.Url.LocalPath
+            if (Test-Path -LiteralPath $file -PathType Leaf) {
+                $c.Response.ContentType = if ($file -like '*.json') { 'application/json' } elseif ($file -like '*.zip') { 'application/zip' } else { 'text/plain; charset=utf-8' }
+                $bytes = [IO.File]::ReadAllBytes($file)
+                $c.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+            } else { $c.Response.StatusCode = 404 }
+            $c.Response.Close()
+        }
+    }
+    $url = "${site}install-stable.ps1"
+    $files = $env:CALCITE_DOWNLOADS, $env:CALCITE_RELEASES
+    $env:CALCITE_DOWNLOADS = "${site}releases"
+    $env:CALCITE_RELEASES = "${site}with-releases.json"
+    for ($i = 0; $i -lt 100; $i++) { try { [void](Invoke-WebRequest -UseBasicParsing $url); break } catch { Start-Sleep -Milliseconds 100 } }
+    foreach ($shell in @($powershell) + @(Get-Command pwsh -ErrorAction SilentlyContinue | Select-Object -First 1 | ForEach-Object { $_.Source })) {
+        $console = New-Object HiddenConsole "$env:SystemRoot\System32\cmd.exe /c `"`"$shell`" -NoProfile -ExecutionPolicy Restricted -Command `"irm '$url' | iex`" & set /p x=`"", $work
+        Send-Answers $console @('Which folder', $p, 'called in the server list', '', 'your Minecraft name', '', 'Let only people you list', 'n', 'Put new builds', '', 'Change more settings', '', 'do you agree', 'n')
+        Wait-Screen $console 'calcitemc.com/discord'
+        $asked = $console.Screen() -like '*Which builds should it run*'
+        $console.Type(''); [void]$console.Ended(5000)
+        Assert ((Get-Content "$p\.calcite-build") -eq 'v1.1.0' -and -not $asked) "installs the stable release through irm and iex in $(Split-Path -Leaf $shell), without asking which builds"
+        Assert ((Install -Uninstall -Yes -Dir $p) -eq 0) 'and uninstalls it'
+        Remove-Item -Recurse -Force -LiteralPath $p
+    }
+    # Its listener waits for a request and can't be asked to stop, so its process is ended.
+    Get-CimInstance Win32_Process -Filter "ParentProcessId=$PID and Name='powershell.exe'" | ForEach-Object { Stop-Process -Force -Id $_.ProcessId }
+    [void](Wait-Job $web -Timeout 10); Remove-Job -Force $web
+    $env:CALCITE_DOWNLOADS, $env:CALCITE_RELEASES = $files
+    $script = $nightlyScript
     $env:CALCITE_RELEASES = $without
 
     # ---- as `irm | iex` runs it
