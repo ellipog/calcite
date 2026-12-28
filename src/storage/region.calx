@@ -13,6 +13,8 @@ module storage.region
 import resources.identifier.{Identifier}
 import server.log.{Entry}
 import storage.world.{replace_file, temp_path}
+import std.c.{CLibrary}
+import std.env.{os}
 import std.fs.{File, FsError, is_file, list, metadata, open, read, read_part, remove_file, rename_synced, write, write_parts}
 import std.lz4.{Error as Lz4Error, compress_into as lz4_compress, decompress_into as lz4_decompress}
 import std.path.{parent_dir}
@@ -841,9 +843,10 @@ impl RegionFile {
         // Each large chunk's bytes, in a file of their own until the header has its place, and where it
         // goes then. A write that fails before that removes them, where vanilla leaves them: on a full
         // disk they'd take the room that what comes next needs (CAL-2940). From then on they may be the
-        // chunk's only copy.
+        // chunk's only copy. What was written past the file's end goes too, for the same reason.
         var moved: List<(String, String)> = []
         var pointed = false
+        let size = self.size
         match self.write_moving(mut pending, now, sync, mut moved, mut pointed, mut lines) {
             ok => {},
             err(e) => {
@@ -854,6 +857,7 @@ impl RegionFile {
                             err(_) => {},
                         }
                     }
+                    if self.cut_to(size) { self.size = size }
                 }
                 fail e
             },
@@ -1150,6 +1154,14 @@ impl RegionFile {
             return
         }
         try write_parts(self.path, parts, sync)
+    }
+
+    // Takes what's past the first `size` bytes off the file, where it's longer, and says whether it did. Where
+    // that fails it stays, as nothing points at it.
+    fn cut_to(self, size: i64) -> bool {
+        let file = self.file else return false
+        let ok(now) = file.size() else return false
+        return i64.wrap(now) > size and set_length(file.raw(), size)
     }
 
     fn file_size(self) -> i64 ! FsError {
@@ -1637,4 +1649,26 @@ fn put_int(out: mut List<u8>, v: i32) {
 // custom one, 127 (CAL-1128).
 fn known_version(id: u8) -> bool {
     return Compression.from_id(id) != none or id == 127
+}
+
+// Makes the open file `handle` `size` bytes long, and says whether that worked: `ftruncate`, and on Windows
+// `SetFileInformationByHandle` with `FileEndOfFileInfo`. std.fs can't yet.
+fn set_length(handle: i64, size: i64) -> bool {
+    let name = if os() == "windows" { "kernel32.dll" } else if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" }
+    let lib = match unsafe { CLibrary.open(name) } {
+        ok(l) => l,
+        err(_) => return false,
+    }
+    let worked = unsafe {
+        if os() == "windows" {
+            let end: List<i64> = [size]
+            let f = lib.symbol("SetFileInformationByHandle").to_fn<extern "C" fn(usize, i32, *const i64, u32) -> i32>()
+            f(usize.wrap(handle), 6, end.as_ptr(), 8) != 0
+        } else {
+            let f = lib.symbol("ftruncate").to_fn<extern "C" fn(i32, i64) -> i32>()
+            f(i32.wrap(handle), size) == 0
+        }
+    }
+    unsafe { lib.close() }
+    return worked
 }
