@@ -5,7 +5,7 @@ description: Legg til blokker, items, entitetstyper, oppskrifter og andre regist
 
 # Registre
 
-Når en plugin lastes inn, før verdenen lastes inn, kan den legge til blokker med tilstander, items, entitetstyper og andre oppføringer i spillregistrene. Registrene tillater bare nye oppføringer. Egendefinerte oppføringer får numeriske ID-er etter alle vanilla-oppføringene i samme register, så alle vanilla-ID-er forblir uendret. Verdenen lagrer ID-er med navnerom. Dermed beholder den egendefinerte blokker og items selv om en pluginoppdatering gir dem nye numre. Registrene låses når alle plugins er lastet inn. Unntaket er når en plugin [lastes inn på nytt mens serveren kjører](reloading.md). Da kan den legge til andre oppføringer enn oppskrifter hvis operatøren har satt `plugin-reload-registry-policy=reconfigure`.
+Når en plugin lastes inn, før verdenen lastes inn, kan den legge til blokker med tilstander, items, entitetstyper og andre oppføringer i spillregistrene. Nye oppføringer legges til sist i hvert register. Egendefinerte oppføringer får numeriske ID-er etter alle vanilla-oppføringene i samme register, så alle vanilla-ID-er forblir uendret. Verdenen lagrer ID-er med navnerom. Dermed beholder den egendefinerte blokker og items selv om en pluginoppdatering gir dem nye numre. Registrene låses når alle plugins er lastet inn. Unntaket er når en plugin [lastes inn på nytt mens serveren kjører](reloading.md). Da kan den legge til eller oppdatere enkelte oppføringer som beskrevet nedenfor hvis operatøren har satt `plugin-reload-registry-policy=reconfigure`.
 
 ## Eksempel {#example}
 
@@ -252,6 +252,10 @@ Sett `display` i en blokk- eller entitetsdefinisjon til en ID for en itemmodell,
 ### Items på vanilla-klienter {#items-on-vanilla-clients}
 
 Et items `base` er et annet vanilla-item enn luft. Alle klienter får en stabel av basisitemet med itemets egne komponenter lagt over basiskomponentene. I `custom_data` settes `"calcite:item"` til itemets ID. Stabelen beholder dermed itemets navn, stabelstørrelse og øvrige komponenter, men ser ut som basisitemet. Et item uten eget `item_name` får navn fra oversettelsesnøkkelen `item.<namespace>.<path>`, som en resource pack kan angi. Ellers brukes stien med stor forbokstav i hvert ord, slik at `lamps:lamp` blir `Lamp`. Oppskrifter, oppskriftsboken og komponenter som lister opp items, for eksempel `repairable`, viser basisitemet. Itemet utelates fra itemtagger, og statistikken sendes ikke.
+
+**Redigere et registrert item.** Med `reconfigure` kan samme plugin deklarere et item på nytt i `on_load` med andre verdier for `swings` og `breaks_blocks`. Den kan også legge til, endre eller fjerne disse standardkomponentene fra `minecraft` (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) og endre varigheten av `use_cooldown`. Nedkjølingsgruppen er fast. Alle andre felt må være like, også basen, stabelgrensen, tilbakekallene og pluginens data.
+
+Eksisterende stabler bruker de nye standardverdiene, bortsett fra komponenter stabelen selv overstyrer eller fjerner. Hvis du for eksempel endrer `item_model`, endres også tryllestaven spilleren holder, mens en stav med egen modell er uendret. Ved ugyldige standardverdier eller mislykket bytte i arbeidertrådene blir den gamle definisjonen stående.
 
 Serveren avviser et item uten `base` med mindre pluginen har rettigheten `modded_clients`, siden bare en klient med en mod som legger til itemet, kan vise det.
 

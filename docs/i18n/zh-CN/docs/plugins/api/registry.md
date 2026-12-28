@@ -7,11 +7,11 @@ description: 在世界加载之前添加插件自己的方块、物品、配方�
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-插件加载时注册、只能追加的自定义注册表条目；此时世界尚未加载。
+插件在加载时注册条目。同步注册表中的新 ID 排在已有 ID 之后。重载规则见 `registry_register` 和 `recipe_register`。
 
 ## registry_register
 
-在世界加载前向注册表添加条目。条目只能追加，并按带命名空间的 ID 保存，因此更新插件后世界仍保留这些条目。
+在插件加载时注册条目。世界会保存其命名空间 ID。启用 `reconfigure` 后，同一插件可重新声明物品，对默认值、`swings` 或 `breaks_blocks` 进行兼容的修改，并保留原句柄。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

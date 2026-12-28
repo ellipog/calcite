@@ -193,7 +193,7 @@ Från RCON kräver `update` och `upgrade` `restart-into-from-rcon=true`, men int
 
 Pluginer kan visa virtuella HUD-element för utvalda spelare utan att ändra världens resultattavla.
 
-Standardvärdet `plugin-reload-registry-policy=refuse` kräver `/restart` för ändringar i synkade register. Sätt `reconfigure` för att tillåta tillägg utan att koppla bort spelare. Befintliga id:n, intervall av blocktillstånd och handtag förblir desamma. Borttagningar, ersättningar och ändringar av nätverkskrokar kräver fortfarande `/restart`. Omladdningar avvisas under inspelning och uppspelning.
+Standardvärdet `plugin-reload-registry-policy=refuse` kräver `/restart` för ändringar i synkade register. Sätt `reconfigure` för att tillåta nya poster och [kompatibla ändringar av föremål](../plugins/registries.md#items-on-vanilla-clients) utan att koppla bort spelare. Befintliga id:n, intervall för blocktillstånd och handtag förblir desamma. Att ta bort poster, göra inkompatibla ändringar eller ändra nätverkskrokar kräver fortfarande `/restart`. Omladdningar nekas under inspelning eller uppspelning.
 
 För en plugin som exporterar tjänster kontrollerar en [omladdning under drift](../plugins/reloading.md#services) också om den nya versionen kan behålla de handtag som dess anropare använder.
 

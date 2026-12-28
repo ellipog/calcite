@@ -49,7 +49,7 @@ The stable, flat ABI between Calcite and its plugins. Native plugins reach it th
 | [Tasks](task.md) | Delayed and repeating tasks that follow their owner across regions. |
 | [Messages](message.md) | Messages between a plugin's instances and to other plugins, delivered at the barrier in a fixed order (D16, D50). |
 | [Services](service.md) | Typed services one plugin exports and others call, native or WASM alike. |
-| [Custom registries](registry.md) | Append-only custom registry entries registered at load, before the world loads. |
+| [Custom registries](registry.md) | A plugin registers entries when it loads. New IDs go at the end of the synced registries. See `registry_register` and `recipe_register` for the reload rules. |
 | [Provider functions](provider.md) | Claiming game systems to wrap or replace, and calling the next provider or vanilla's. |
 | [Worldgen](worldgen.md) | A chunk stage's sections, heightmaps, entities and block entities, in a worldgen context. |
 | [Virtual objects](virtual.md) | Packet-only objects shown to chosen players. |

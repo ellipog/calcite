@@ -49,7 +49,7 @@ Stabilny, płaski interfejs ABI między Calcite a wtyczkami. Wtyczki natywne kor
 | [Zadania](task.md) | Zadania opóźnione i cykliczne, które podążają za właścicielem między regionami. |
 | [Wiadomości](message.md) | Wiadomości przesyłane między instancjami wtyczki oraz do innych wtyczek, dostarczane w ustalonej kolejności na barierze synchronizacji (D16, D50). |
 | [Usługi](service.md) | Usługi o określonych typach, które jedna wtyczka eksportuje, a inne wywołują. Działają zarówno we wtyczkach natywnych, jak i WASM. |
-| [Własne rejestry](registry.md) | Własne wpisy rejestrów, które można jedynie dopisywać podczas ładowania wtyczki, przed wczytaniem świata. |
+| [Własne rejestry](registry.md) | Wtyczka rejestruje wpisy podczas ładowania. Nowe identyfikatory trafiają na koniec synchronizowanych rejestrów. Zasady ponownego ładowania opisano przy `registry_register` i `recipe_register`. |
 | [Funkcje dostawców](provider.md) | Zgłaszanie obsługi mechanizmów gry w celu ich opakowania lub zastąpienia oraz wywoływanie następnego dostawcy lub standardowego dostawcy gry. |
 | [Generowanie świata](worldgen.md) | Sekcje, mapy wysokości, byty i byty blokowe dostępne na danym etapie generowania chunka w kontekście generowania świata. |
 | [Obiekty wirtualne](virtual.md) | Obiekty widoczne dla wybranych graczy wyłącznie za pośrednictwem pakietów. |

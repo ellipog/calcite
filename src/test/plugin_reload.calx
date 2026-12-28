@@ -12,8 +12,9 @@
 /// the old one's in place; a recording's replay runs those calls as recorded (CAL-2090).
 module test.plugin_reload
 
+import nbt.tag.{Tag}
 import plugin.host.{HostBox, MineRequest}
-import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, AbiHandle, BlockInfo, BlockPos, EVENT_AUTOSAVE, EVENT_PLAYER_JOIN, EVENT_PLAYER_LOGIN, EVENT_TICK_START, FEATURES_ALL, HANDLE_WORLD, PROTOCOL_STATE_PLAY, REGISTRY_BLOCK, SCOPE_GLOBAL, STATUS_BAD_ARGUMENT, STATUS_OK, STATUS_STALE_HANDLE}
+import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, AbiHandle, BlockInfo, BlockPos, EVENT_AUTOSAVE, EVENT_PLAYER_JOIN, EVENT_PLAYER_LOGIN, EVENT_TICK_START, FEATURES_ALL, HANDLE_WORLD, PROTOCOL_STATE_PLAY, REGISTRY_BLOCK, REGISTRY_ITEM, SCOPE_GLOBAL, STATUS_BAD_ARGUMENT, STATUS_OK, STATUS_STALE_HANDLE}
 import plugin.bundle.{native_ext}
 import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, ReloadRegistries, Settings}
 import plugin.notices.{why}
@@ -23,7 +24,7 @@ import plugin.stats.{SLOT_RELOAD, SLOT_RPC}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.common.{ServerboundCustomPayload}
-import protocol.play.{ClientboundSystemChat}
+import protocol.play.{ClientboundCooldown, ClientboundSystemChat, ServerboundClientTickEnd, ServerboundUseItem}
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer}
 import registry.registries.{Registries}
@@ -50,6 +51,7 @@ import storage.players.{PlayerFiles}
 import storage.region.{External, Stored}
 import storage.regions.{unpack_root}
 import storage.rescue.{JournalSetup, journal_files, read_journal, spatial_key}
+import test.plugin_vanilla_items.{component, field, seen, vanilla_client}
 import test.support.hostile.{Rig, VanillaBoot, answer, load_vanilla_data, open_server, open_server_on, packet, stopped}
 import test.support.plugin_compiler.{has_wasm_ld}
 import test.support.plugin_fixture.{build_plugin, closed, plugin_host, recorded_server}
@@ -77,7 +79,7 @@ impl Part for Idle {}
 "#
 
 const SYNCED: str = #"
-import calcite.{AbiError, GlobalCtx, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, REGISTRY_BLOCK, REGISTRY_DAMAGE_TYPE}
+import calcite.{AbiError, GlobalCtx, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, REGISTRY_BLOCK, REGISTRY_DAMAGE_TYPE, REGISTRY_ITEM}
 import calcite.attrs.{plugin, rpc_method}
 import calcite.kit.{Part}
 import std.nbt.{encode_any, parse_snbt}
@@ -93,6 +95,7 @@ pub struct Synced {}
 impl Part for Synced {
     fn part_load(ctx: GlobalCtx) ! AbiError {
         @DECLARE@
+        @WAND@
     }
 }
 
@@ -118,7 +121,17 @@ fn synced_source(stage: str, version: str, block: str = "[]", channel: str = "1u
         "let b = try ctx.registry_register(REGISTRY_BLOCK, String(\"{key}\"), {block})\n        _ = try ctx.block_states_register(b, [10, 0])\n{added}\n        _ = PROTOCOL_STATE_LOGIN\n        try ctx.channel_register(String(\"keeper:test\"), {channel})"
     }
     let declare = if stage == "synced-added" { registration } else { "_ = REGISTRY_DAMAGE_TYPE\n        _ = encode_any\n        _ = parse_snbt\n        {registration}" }
-    return String(SYNCED).replace("@STAGE@", stage).replace("@VERSION@", version).replace("@DECLARE@", declare)
+    let wand = if stage == "synced-removed" { String("_ = REGISTRY_ITEM") } else {
+        let model = if stage == "synced-added" { "new" } else if stage == "synced-edit" { "middle" } else { "old" }
+        let breaks = if stage == "synced-added" { "false" } else { "true" }
+        let duration = if stage == "synced-added" { "1.0f" } else { "120.0f" }
+        #"
+        var wand = List<u8>()
+        encode_any(parse_snbt(String("\{base:'minecraft:stick',breaks_blocks:#{breaks},components:\{item_model:'keeper:#{model}',consumable:\{consume_seconds:0.0f\},use_cooldown:\{seconds:#{duration}\}\}\}"))!, mut wand)
+        _ = try ctx.registry_register(REGISTRY_ITEM, String("wand"), wand)
+"#
+    }
+    return String(SYNCED).replace("@STAGE@", stage).replace("@VERSION@", version).replace("@DECLARE@", declare).replace("@WAND@", wand)
 }
 
 // The plugin each good version builds from: a count it saves for the server, the version it last
@@ -478,6 +491,7 @@ fn build_stages(work: String, fixtures: String, runtime: str) {
         ("synced-block", synced_source("synced-block", "3.2.0", "[10, 3, 0, 5, 108, 105, 103, 104, 116, 0, 0, 0, 9, 0]"), "3.2.0"),
         ("synced-hook", synced_source("synced-hook", "3.3.0", channel: "(1u32 << PROTOCOL_STATE_PLAY) | (1u32 << PROTOCOL_STATE_LOGIN)"), "3.3.0"),
         ("synced-removed", synced_source("synced-removed", "3.4.0"), "3.4.0"),
+        ("synced-edit", synced_source("synced-edit", "3.4.1"), "3.4.1"),
         ("synced-added", synced_source("synced-added", "3.5.0"), "3.5.0"),
     ]
     for (stage, code, version) in builds {
@@ -562,7 +576,11 @@ fn started(boot: VanillaBoot, dir: String, trusted: own List<String>, wasm: bool
         if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
     }
     let net = Net.new()!
-    let (vanilla, bound) = if bind_registries { boot.for_host(host) } else { (boot.world(), host) }
+    let (vanilla, bound) = if bind_registries {
+        host.bind_registries(boot.registries.copy())
+        let custom = host.bindings.custom.copy()
+        (boot.world_with(custom.value.with_items(boot.registries.copy())!, some(custom.copy())), host)
+    } else { (boot.world(), host) }
     var srv = open_server(vanilla, net, RsaKey.generate(1024), join(dir, "world"), true)
     if let h = handed { srv.continue_counts(h) }
     srv.install_plugins(bound)
@@ -815,6 +833,35 @@ fn loose_reload(boot: VanillaBoot, dir: String, fixtures: String) {
     println("ok loose native reload")
 }
 
+fn check_wand(rig: Rig, id: u32, model: str, breaks: bool) {
+    let custom = rig.server.driver.value!.host.bindings.custom.copy()
+    let entry = custom.value.named(REGISTRY_ITEM, String("keeper:wand"))!
+    let Def.Item(wand) = entry.def else panic("no wand")
+    assert(entry.id == id and wand.breaks_blocks == breaks)
+    assert(field(wand.components!, "minecraft:item_model") == some(Tag.Str(String(model))))
+}
+
+// Read the inventory as a vanilla client. Slot 0 follows the registered default and
+// slot 1 keeps its own model across the same socket's reconfiguration.
+fn shown_wands(rig: Rig, at: usize, model: str) {
+    var client = vanilla_client()
+    let got = seen(mut client, rig, at, 0, "wand reload")
+    // The new duration is only one second. The pending use keeps its original expiry.
+    var durations = List<i32>()
+    for (pid, bytes) in rig.clients[at].play_bytes.copy()! {
+        if pid != ClientboundCooldown.id(State.Play) { continue }
+        var reader = Reader.new(bytes.copy())
+        let notice = ClientboundCooldown.read(mut reader)!
+        if notice.group.to_string() == "keeper:wand" { durations.push(notice.duration) }
+    }
+    assert(durations.len() == 1 and durations[0] > 20 and durations[0] <= 2400, "wand cooldown: {durations}")
+    for (slot, expected) in [(36, model), (37, "keeper:own")] {
+        let wand = got.slots[slot].copy() ?? panic("missing wand in {slot}")
+        assert(field(wand, "id") == some(Tag.Str(String("minecraft:stick"))))
+        assert(component(wand, "minecraft:item_model") == some(Tag.Str(String(expected))), "slot {slot}: {wand.to_snbt()}")
+    }
+}
+
 fn synced_reload(boot: VanillaBoot, dir: String, fixtures: String, runtime: str) {
     let home = join(dir, "synced-{runtime}")
     let plugins = join(home.copy(), "plugins")
@@ -828,10 +875,12 @@ fn synced_reload(boot: VanillaBoot, dir: String, fixtures: String, runtime: str)
     rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 20, id: String("reload"), started_ms: 1, prefix: String("journal") }, 1)
     runs_method(mut rig, "synced-old")
     let block = rig.server.driver.value!.host.bindings.custom.value.resolve(REGISTRY_BLOCK, String("keeper:test"))!
+    let wand = rig.server.driver.value!.host.bindings.custom.value.resolve(REGISTRY_ITEM, String("keeper:wand"))!
+    check_wand(rig, wand, "keeper:old", true)
     put(join(stages.copy(), "synced-same"), plugins.copy(), runtime, mut moved)
     reloaded(reload(mut rig, "plugin reload keeper"), "3.0.0", "3.1.0", runtime)
     runs_method(mut rig, "synced-same")
-    put(join(stages.copy(), "synced-added"), plugins.copy(), runtime, mut moved)
+    put(join(stages.copy(), "synced-edit"), plugins.copy(), runtime, mut moved)
     let default_refused = reload(mut rig, "plugin reload keeper")
     assert(default_refused == [Notice.NotReloaded(String(ID), String("3.1.0"), Problem.ReloadRegistries)], "{default_refused}")
     rig.server.allow_registry_reload(true)
@@ -844,7 +893,7 @@ fn synced_reload(boot: VanillaBoot, dir: String, fixtures: String, runtime: str)
     let b = rig.server.driver.value!.host.bindings.copy()
     assert(b.custom.value.resolve(REGISTRY_BLOCK, String("keeper:test")) == some(block))
     assert(b.hooks.value.channel(String("keeper:test"))!.states == 1u32 << PROTOCOL_STATE_PLAY)
-    put(join(stages, "synced-added"), plugins, runtime, mut moved)
+    put(join(stages.copy(), "synced-added"), plugins.copy(), runtime, mut moved)
     failed_registry_fence(boot, mut rig, join(dir, "failed-registry-fence-{runtime}"))
     assert(reload_notices(mut rig) == [Notice.NotReloaded(String(ID), String("3.1.0"), Problem.ReloadBusy)])
     runs_method(mut rig, "synced-same")
@@ -860,8 +909,16 @@ fn synced_reload(boot: VanillaBoot, dir: String, fixtures: String, runtime: str)
     assert(rig.server.registry_state_count_for_test(0) == before)
     assert(rig.server.driver.value!.host.bindings.custom.value.resolve(REGISTRY_BLOCK, String("keeper:added")) == none)
     runs_method(mut rig, "synced-same")
+    check_wand(rig, wand, "keeper:old", true)
     var resume = release
     resume.send(true)
+    rig.tick()
+    // The only change is an item's model. No new entry triggers the install.
+    put(join(stages.copy(), "synced-edit"), plugins.copy(), runtime, mut moved)
+    reloaded(reload(mut rig, "plugin reload keeper"), "3.1.0", "3.4.1", runtime)
+    check_wand(rig, wand, "keeper:middle", true)
+    assert(rig.server.registry_state_count_for_test(0) == before)
+    put(join(stages, "synced-added"), plugins, runtime, mut moved)
     if let driver = mut rig.server.driver.value {
         let keeper = driver.host.find(String(ID))!
         driver.host.plugins[keeper].assets = some(Shared([(String("assets/keeper/lang/en_us.json"), "\{\}".to_bytes())]))
@@ -882,6 +939,15 @@ fn synced_reload(boot: VanillaBoot, dir: String, fixtures: String, runtime: str)
     rig.finish_join(at)
     assert(rig.clients[at].heard.contains(String("resource_pack_push")), "{rig.clients[at].heard}")
     let stalled = rig.join(String("Bob"))
+    rig.clients[at].play_bytes = some([])
+    rig.console("item replace entity Alex hotbar.0 with keeper:wand 2")
+    rig.console("item replace entity Alex hotbar.1 with keeper:wand[minecraft:item_model='keeper:own']")
+    rig.tick_n(3)
+    rig.send(at, packet(ServerboundUseItem { hand: 0, sequence: 1, y_rot: 0.0f32, x_rot: -20.0f32 }, State.Play))
+    rig.send(at, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick_n(3)
+    shown_wands(rig, at, "keeper:middle")
+    rig.clients[at].play_bytes = none
     _ = answer(mut rig, String("bossbar add keeper:reload \"Reload Session\""))
     _ = answer(mut rig, String("bossbar set keeper:reload players Alex"))
     assert(rig.clients[at].boss == [0] and rig.clients[stalled].boss.is_empty())
@@ -894,7 +960,8 @@ fn synced_reload(boot: VanillaBoot, dir: String, fixtures: String, runtime: str)
     let id = rig.clients[at].id
     rig.clients[at].listening = true
     rig.clients[at].heard.clear()
-    reloaded(reload(mut rig, "plugin reload keeper"), "3.1.0", "3.5.0", runtime)
+    reloaded(reload(mut rig, "plugin reload keeper"), "3.4.1", "3.5.0", runtime)
+    check_wand(rig, wand, "keeper:new", false)
     assert(rig.server.registry_state_count_for_test(0) > before)
     let installed = rig.server.driver.value!.host.bindings.custom.copy()
     assert(installed.value.resolve(REGISTRY_BLOCK, String("keeper:test")) == some(block))
@@ -921,7 +988,10 @@ fn synced_reload(boot: VanillaBoot, dir: String, fixtures: String, runtime: str)
     assert(not packets.is_empty() and packets[0] == "select_known_packs" and packets[packets.len() - 1] == "finish_configuration", "{packets}")
     assert(rig.clients[at].configuration_entries!.contains(String("keeper:added_damage")))
     rig.clients[at].heard.clear()
+    rig.clients[at].play_bytes = some([])
     rig.finish_join(at)
+    shown_wands(rig, at, "keeper:new")
+    rig.clients[at].play_bytes = none
     assert(not rig.clients[at].heard.is_empty() and rig.clients[at].heard[0] == "login", "{rig.clients[at].heard}")
     assert(rig.clients[at].heard.contains(String("resource_pack_pop")), "{rig.clients[at].heard}")
     assert(rig.clients[at].boss == [0] and rig.clients[stalled].boss.is_empty())
