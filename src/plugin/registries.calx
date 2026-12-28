@@ -41,13 +41,14 @@ import registry.names.{Names}
 import registry.registries.{ItemExtensions, Registries, builtin_registries}
 import resources.identifier.{Identifier}
 import std.bytes.{put_u32_le}
-import world.attributes.{attribute_id, attribute_id_str}
+import world.attributes.{Attributes, attribute_id, attribute_id_str}
 import world.biome_palette.{BIOME_MAX_BITS, ceil_log2}
 import world.callbacks.{BLOCK_CALLBACK_NAMES, BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_HOLDS, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, ITEM_DISPENSE, BLOCK_USE, ITEM_CALLBACK_NAMES}
 import world.blocks.{STATE_COUNT, first_states}
 import world.chunk.{BlockStates, OCEAN_FLOOR}
 import world.effects.{SPEED, effect_id}
-import world.entity_facts.{entity_template as vanilla_entity_template}
+import world.entity_facts.{FIRE_IMMUNE, TypeFacts, attribute_max, attribute_min, category_names, entity_template as vanilla_entity_template, types as vanilla_types}
+import world.mob.{species_named}
 import world.state_shapes.{StateRow}
 import world.pos.{BlockPos}
 import world.states.{ExtraBlock, StateCodec, counts_past_i32}
@@ -272,7 +273,28 @@ pub struct EntityDef {
     pub pick_item: String? = none
     pub data: List<DataSlot> = List<DataSlot>()
     pub callbacks: u32 = 0
+    /// What makes it a mob made on one of vanilla's (CAL-3389), none where it's a plain entity.
+    pub mob: MobDef? = none
 }
+
+/// What an entity type's `mob` says (CAL-3389, D2715): `base`, the mob of vanilla's it's made on, by
+/// its species and its type's ID; `attributes`, base values by attribute; `experience`, what it gives
+/// as it dies; and `name`, what it's called where a client has no translation of its type's.
+pub struct MobDef {
+    pub species: i32
+    pub base: i32
+    pub category: i32
+    pub attributes: List<(u32, f64)> = List<(u32, f64)>()
+    pub experience: i32? = none
+    pub label: String? = none
+}
+
+// What an entity type that's a mob may say beside `mob`: its size only as its base's, and nothing a
+// mob doesn't go by yet.
+const MOB_TYPE_KEYS: [str; 7] = ["mob", "template", "width", "height", "eye_height", "category", "summonable"]
+
+/// The mobs of vanilla's a plugin's can be made on.
+pub const MOB_BASES: [str; 5] = ["minecraft:zombie", "minecraft:skeleton", "minecraft:spider", "minecraft:cow", "minecraft:pig"]
 
 /// One of a custom entity's `SynchedEntityData` slots: its name, its index in the entity's data,
 /// the `EntityDataSerializers` ID its client reads it with, its value's shape and its default.
@@ -841,7 +863,25 @@ impl PluginRegistries {
             if group != 0 or key == REGISTRY_ITEM or key == REGISTRY_DATA_COMPONENT_TYPE or self.custom_count(key) == 0 { continue }
             let at = r.find_builtin(name) else continue
             r.builtin[at].bind_plugin_entries(self.entries[usize(key)].map(|e| e.name.copy()))
+            if key == REGISTRY_ENTITY_TYPE {
+                var mobs = List<(i32, i32)>()
+                for e in self.custom(key) {
+                    if let Def.Entity(def) = e.def {
+                        if let m = def.mob { mobs.push((i32.wrap(e.id), m.base)) }
+                    }
+                }
+                r.builtin[at].share_tags(mobs)
+            }
         }
+    }
+
+    /// Whether the built-in registries' tags name entries of the plugins' (`bind_tags`), which the
+    /// boot cache, made for any plugins or none, has no part of (CAL-3389).
+    pub fn has_tagged(self) -> bool {
+        for key in 0..REGISTRY_COUNT {
+            if self.custom_count(key) != 0 and registry_name(key).1 == 0 { return true }
+        }
+        return false
     }
 
     pub fn has_synced(self) -> bool {
@@ -2213,6 +2253,7 @@ fn typed_bytes(def: Def) -> usize {
             for slot in en.data {
                 bytes += text_bytes(slot.name) + codec_bytes(slot.codec) + tag_bytes(slot.default)
             }
+            if let m = en.mob { bytes += 16 * m.attributes.capacity() + optional_bytes(m.label) }
             return bytes
         },
         Def.Fluid(f) => {
@@ -2238,7 +2279,7 @@ pub const ITEM_KEYS: [str; 10] = ["max_stack", "components", "block", "base", "c
 
 /// The keys `read_def` reads in an entity type's definition, which the SDK's `@entity` takes as
 /// fields, checked against both as `ITEM_KEYS` is.
-pub const ENTITY_KEYS: [str; 22] = ["template", "width", "height", "eye_height", "category", "tracking_range", "update_interval", "fire_immune", "summonable", "sync_velocity", "no_gravity", "no_physics", "held", "saved", "solo_rider", "attached", "pickable", "ignore_rider_moves", "pick_item", "data", "callbacks", "display"]
+pub const ENTITY_KEYS: [str; 23] = ["template", "width", "height", "eye_height", "category", "tracking_range", "update_interval", "fire_immune", "summonable", "sync_velocity", "no_gravity", "no_physics", "held", "saved", "solo_rider", "attached", "pickable", "ignore_rider_moves", "pick_item", "data", "callbacks", "display", "mob"]
 
 /// The names an entity type's `callbacks` takes, each the bit of its place. The SDK's `@entity`
 /// checks `callbacks` against the same list, as test.plugin_sdk_content checks.
@@ -2391,9 +2432,27 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
         return Def.BlockEntity(be)
     } else if registry == REGISTRY_ENTITY_TYPE {
         var en = EntityDef()
+        // A mob is its base in all it doesn't say itself.
+        var base_name = String()
+        var eyes: f32? = none
+        if m.contains("mob") {
+            base_name = try mob_base(m["mob"])
+            for (key, _) in m {
+                if not MOB_TYPE_KEYS.any(|k| key == k) { fail "a mob takes no {key} yet" }
+            }
+            let (id, facts) = try vanilla_type(base_name)
+            if let (width, height, eye_height, _) = vanilla_entity_template(id) {
+                en.width = width
+                en.height = height
+                eyes = some(eye_height)
+            }
+            en.category = category_names()[usize.wrap(facts.category)].copy()
+            en.tracking_range = facts.tracking_range
+            en.fire_immune = facts.flags & FIRE_IMMUNE != 0
+        }
         en.width = try float_or(m, "width", en.width)
         en.height = try float_or(m, "height", en.height)
-        en.eye_height = try float_or(m, "eye_height", en.height * 0.85f32)
+        en.eye_height = try float_or(m, "eye_height", eyes ?? (en.height * 0.85f32))
         // Vanilla builds every type's size from finite literals, 0 by 0 for `marker`,
         // `interaction`, `lightning_bolt` and the three displays, so 0 is taken. Negatives, NaN
         // and infinity, which would turn every box the entity has inside out or NaN, are refused.
@@ -2419,7 +2478,11 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
         en.ignore_rider_moves = try bool_or(m, "ignore_rider_moves", en.ignore_rider_moves)
         en.pick_item = try opt_id(m, "pick_item")
         en.data = try read_slots(m)
-        if let template = (try opt_id(m, "template")) {
+        let given = try opt_id(m, "template")
+        if not base_name.is_empty() {
+            if (given ?? base_name.copy()) != base_name { fail "a mob's template is its base, {base_name}" }
+            en.template = some(try entity_template(en, base_name, false))
+        } else if let template = given {
             en.template = some(try entity_template(en, template, modded))
         }
         en.display = try opt_id(m, "display")
@@ -2431,6 +2494,7 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
             callbacks.push(name)
         }
         en.callbacks = try flags_of(m, "callbacks", callbacks)
+        if not base_name.is_empty() { en.mob = some(try read_mob(m["mob"], base_name, en.category)) }
         return Def.Entity(en)
     } else if registry == REGISTRY_FLUID {
         var f = FluidDef()
@@ -3164,6 +3228,59 @@ fn read_held(m: JavaHashMap<String, Tag>) -> (f64, f64, f64) ! String {
         fail "held isn't a list of 3 numbers"
     }
     return (v[0], v[1], v[2])
+}
+
+// The type `mob` is made on, one of `MOB_BASES`.
+fn mob_base(mob: Tag) -> String ! String {
+    let Tag.Compound(m) = mob else fail "mob isn't a compound"
+    let base = (try opt_id(m, "base")) else fail "a mob names its base"
+    if not MOB_BASES.any(|b| base == b) { fail "a mob can't be made on {base} yet" }
+    return base
+}
+
+// The ID and the facts of vanilla's entity type `name`.
+fn vanilla_type(name: String) -> (usize, TypeFacts) ! String {
+    let registry = builtin_names().position(|n| n == "entity_type") else fail "no vanilla entity types"
+    let id = builtin_entries(registry).position(|n| "minecraft:{n}" == name) else fail "{name} isn't a vanilla entity type"
+    return (id, vanilla_types()[id])
+}
+
+// The keys `mob` may have, and the most experience it may give, which drops in some 400 orbs.
+const MOB_KEYS: [str; 4] = ["base", "attributes", "experience", "name"]
+const MOST_EXPERIENCE: i32 = 1_000_000
+
+// What `mob`, made on `base`, has of its own, of the category `category`.
+fn read_mob(mob: Tag, base: String, category: String) -> MobDef ! String {
+    let Tag.Compound(m) = mob else fail "mob isn't a compound"
+    for (key, _) in m {
+        if not MOB_KEYS.any(|k| k == key) { fail "mob has no key {key}" }
+    }
+    let (id, _) = try vanilla_type(base)
+    let species = species_named(base) else fail "a mob can't be made on {base} yet"
+    let place = category_names().position(|n| n == category) else fail "{category} isn't a mob category"
+    var out = MobDef { species: species, base: i32.wrap(id), category: i32.wrap(place) }
+    if m.contains("attributes") {
+        let Tag.Compound(given) = m["attributes"] else fail "attributes isn't a compound"
+        let has = Attributes.of_type(u32.wrap(id))
+        for (name, value) in given {
+            let a = attribute_id(name.copy()) else fail "{name} isn't an attribute"
+            if not has.has(a) { fail "{base} has no attribute {name}" }
+            let v = value.number_double() else fail "{name} isn't a number"
+            // Not NaN either, which no range has.
+            if not (v >= attribute_min(a) and v <= attribute_max(a)) { fail "{name} isn't from {attribute_min(a)} to {attribute_max(a)}" }
+            if out.attributes.any(|set| set.0 == a) { fail "{name} is given twice" }
+            out.attributes.push((a, v))
+        }
+        // In the attributes' order, as a map has none.
+        out.attributes.sort_by(|x, y| x.0.cmp(y.0))
+    }
+    if m.contains("experience") {
+        let given = try int_or(m, "experience", 0)
+        if given < 0 or given > MOST_EXPERIENCE { fail "experience is from 0 to {MOST_EXPERIENCE}" }
+        out.experience = some(given)
+    }
+    if m.contains("name") { out.label = some(try str_key(m, "name")) }
+    return out
 }
 
 fn read_slots(m: JavaHashMap<String, Tag>) -> List<DataSlot> ! String {

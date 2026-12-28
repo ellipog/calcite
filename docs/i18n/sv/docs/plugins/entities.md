@@ -149,4 +149,42 @@ En entitetstyp som en plugin [registrerar](registries.md) spawnas av `entity_spa
 
 En klient som känner till den egna typen genom sin [ommappning](raw-packets.md#registry-remapping) får den typen. Andra klienter ser vanilla-`template` i `add_entity`, eller ingen entitet om den utelämnas. Utan `modded_clients` måste `width`, `height` och `eye_height` vara lika med mallens, annars returnerar registreringen `bad_argument`. En egen `data`-plats inom mallens layout måste använda samma serialiserare på det indexet; platser bortom mallen skickas inte till vanilla-klienter. Sparningar behåller den egna typens id.
 
+### Mobbar {#mobs}
+
+En typ vars definition har nyckeln `mob` är en mobb: en av vanillas, med egen typ, egna värden och eget byte. Den går, slåss, förökar sig, får effekter, bär rustning och sparas som mobben den bygger på.
+
+```calx
+import calcite.attrs.{entity, plugin}
+
+@plugin(id: "brutes", name: "Brutes", version: "0.1.0")
+pub struct Brutes {
+    brute: Brute
+}
+
+@entity("brutes:brute")
+pub struct Brute {
+    pub mob: String = #"{base:'minecraft:zombie',attributes:{'minecraft:max_health':100.0d,'minecraft:scale':1.5d},experience:40,name:'Brute'}"#
+}
+```
+
+`/summon brutes:brute` skapar en, och det gör `entity_spawn` också. `mob` kom med API 1.48. En äldre server laddar ändå pluginen, men bortser från `mob` och skapar en vanlig entitet. Om din plugin inte klarar sig med det kontrollerar du vid laddningen att `ctx.abi_version()` är minst `0x10030`, alltså 1.48.
+
+| Nyckel i `mob` | Vad den är |
+| --- | --- |
+| `base` | Mobben den bygger på: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow` eller `minecraft:pig`. |
+| `attributes` | Grundvärden per attribut (standard är basens). En mobb börjar med full hälsa. `minecraft:scale` ger den en annan storlek, som vanilla-klienter också visar. Ett attribut som basen saknar, eller ett värde utanför dess intervall, avvisas. |
+| `experience` | Vad den ger när en spelare dödar den, upp till 1 000 000 (standard är basens). |
+| `name` | Vad den heter när en klient saknar översättning för typen. |
+
+Utöver `mob` kan en sådan typ ha `category`, `summonable` och samma `template`, `width`, `height` och `eye_height` som basen. Att registrera den med en annan nyckel, även inuti `mob`, returnerar `bad_argument`.
+
+- **Vad den räknas som:** sin bas. En järngolem anfaller en som bygger på en zombie, och en bybo som den dödar kan bli en zombiebybo. Den finns i alla entitetstypstaggar som basen finns i, och ett datapaket kan lägga till den i fler.
+- **Selektorer och predikat** går efter dess egen typ: `@e[type=zombie]` hittar inte en som bygger på en zombie.
+- **Bytet** kommer från loot-tabellen `<namespace>:entities/<path>` när pluginens eller världens datapaket har den, annars från basens.
+- **Den förblir vad den är.** Vatten, pudersnö och blixtar gör den inte till en annan mobb, den kallar inte på förstärkning och rider inte på en annan mobb när den dyker upp. Den förökar sig bara med sin egen typ.
+- **Mobbgränserna** räknar den i dess `category` (standard är basens). Den dyker inte upp av sig själv.
+- **Klienter** ser basen, om de inte känner till typen genom sin ommappning.
+
+Attribut sparas med varje mobb, så en ändrad definition gäller bara dem som skapas efteråt.
+
 Referens: [entity](api/entity.md).

@@ -149,4 +149,42 @@ Gdy wtyczka [zarejestruje](registries.md) własny typ bytu, możesz przywoływa�
 
 Klient, który zna własny typ bytu dzięki [mapowaniu rejestrów](raw-packets.md#registry-remapping), otrzymuje ten typ. Pozostali klienci widzą standardowy typ wskazany przez `template`, który serwer wysyła w pakiecie `add_entity`. Jeśli nie podano szablonu, ci klienci nie widzą bytu. Bez uprawnienia `modded_clients` wartości `width`, `height` i `eye_height` muszą być takie same jak w szablonie, inaczej rejestracja zwróci `bad_argument`. Własne pole `data` na pozycji objętej szablonem musi korzystać z tego samego serializatora co pole szablonu o tym indeksie. Serwer nie wysyła pól spoza szablonu klientom bez modyfikacji. W zapisie pozostaje identyfikator własnego typu.
 
+### Moby {#mobs}
+
+Typ, którego definicja ma klucz `mob`, jest mobem: jednym ze standardowych, ale z własnym typem, własnymi wartościami i własnymi łupami. Chodzi, walczy, rozmnaża się, otrzymuje efekty, nosi zbroję i jest zapisywany tak jak mob, na którym się opiera.
+
+```calx
+import calcite.attrs.{entity, plugin}
+
+@plugin(id: "brutes", name: "Brutes", version: "0.1.0")
+pub struct Brutes {
+    brute: Brute
+}
+
+@entity("brutes:brute")
+pub struct Brute {
+    pub mob: String = #"{base:'minecraft:zombie',attributes:{'minecraft:max_health':100.0d,'minecraft:scale':1.5d},experience:40,name:'Brute'}"#
+}
+```
+
+`/summon brutes:brute` tworzy takiego moba, podobnie jak `entity_spawn`. Klucz `mob` jest dostępny od wersji 1.48 API. Starszy serwer nadal wczyta wtyczkę, ale pominie `mob` i utworzy zwykły byt. Jeśli wtyczka nie może tak działać, sprawdź podczas wczytywania, czy `ctx.abi_version()` wynosi co najmniej `0x10030`, czyli 1.48.
+
+| Klucz w `mob` | Znaczenie |
+| --- | --- |
+| `base` | Mob, na którym się opiera: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow` lub `minecraft:pig`. |
+| `attributes` | Wartości bazowe atrybutów (domyślnie takie jak u moba bazowego). Mob zaczyna z pełnym zdrowiem. `minecraft:scale` nadaje mu inny rozmiar, który widzą też klienci bez modyfikacji. Serwer odrzuca atrybut, którego mob bazowy nie ma, oraz wartość spoza zakresu. |
+| `experience` | Doświadczenie za zabicie go przez gracza, najwyżej 1 000 000 (domyślnie takie jak u moba bazowego). |
+| `name` | Jego nazwa, gdy klient nie ma tłumaczenia dla tego typu. |
+
+Oprócz `mob` taki typ może mieć `category`, `summonable` oraz te same wartości `template`, `width`, `height` i `eye_height` co mob bazowy. Rejestracja z innym kluczem, także wewnątrz `mob`, zwraca `bad_argument`.
+
+- **Za co jest uważany:** za moba bazowego. Żelazny golem atakuje moba opartego na zombie, a osadnik zabity przez takiego moba może zmienić się w osadnika zombie. Należy do każdego tagu typów bytów, do którego należy mob bazowy, a paczka danych może dodać go do kolejnych.
+- **Selektory i predykaty** kierują się jego własnym typem: `@e[type=zombie]` nie znajduje moba opartego na zombie.
+- **Łupy** pochodzą z tabeli łupów `<namespace>:entities/<path>`, jeśli ma ją paczka danych wtyczki lub świata, a w przeciwnym razie z tabeli moba bazowego.
+- **Pozostaje tym, czym jest.** Woda, sypki śnieg i pioruny nie zmieniają go w innego moba, nie wzywa posiłków i nie pojawia się na grzbiecie innego moba. Rozmnaża się tylko z mobami własnego typu.
+- **Limity mobów** liczą go w jego `category` (domyślnie takiej jak u moba bazowego). Nie pojawia się samoczynnie.
+- **Klienci** widzą moba bazowego, chyba że znają ten typ dzięki mapowaniu rejestrów.
+
+Atrybuty są zapisywane z każdym mobem, więc zmieniona definicja dotyczy tylko mobów utworzonych później.
+
 Zobacz też [opis funkcji API dla bytów](api/entity.md).

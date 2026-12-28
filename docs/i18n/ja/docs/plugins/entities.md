@@ -149,4 +149,42 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 
 [リマップ](raw-packets.md#registry-remapping)でカスタムの種類を知っているクライアントには、その種類を送ります。それ以外には `add_entity` でバニラの `template` を送り、省略時はエンティティを送りません。`modded_clients` がなければ `width`、`height`、`eye_height` はテンプレートと一致する必要があり、一致しないと登録は `bad_argument` を返します。テンプレートの範囲内の `data` スロットには同じインデックスのシリアライザーが必要で、範囲外のスロットはバニラのクライアントに送りません。保存時はカスタムの種類の ID を保持します。
 
+### モブ {#mobs}
+
+定義にキー `mob` がある種類はモブになります。バニラのモブのひとつをもとにし、種類、能力値、ドロップは独自のものです。歩き方、戦い方、繁殖、エフェクト、防具、保存のしかたは、もとのモブと同じです。
+
+```calx
+import calcite.attrs.{entity, plugin}
+
+@plugin(id: "brutes", name: "Brutes", version: "0.1.0")
+pub struct Brutes {
+    brute: Brute
+}
+
+@entity("brutes:brute")
+pub struct Brute {
+    pub mob: String = #"{base:'minecraft:zombie',attributes:{'minecraft:max_health':100.0d,'minecraft:scale':1.5d},experience:40,name:'Brute'}"#
+}
+```
+
+`/summon brutes:brute` でも `entity_spawn` でも作れます。`mob` は API 1.48 で追加されました。それより古いサーバーもプラグインを読み込みますが、`mob` を無視し、ただのエンティティを作ります。それで困るプラグインは、読み込み時に `ctx.abi_version()` が `0x10030` (1.48) 以上かどうかを確認してください。
+
+| `mob` のキー | 内容 |
+| --- | --- |
+| `base` | もとになるモブ：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow`、`minecraft:pig` のどれか。 |
+| `attributes` | 属性ごとの基本値（既定はもとのモブの値）。モブは体力が満タンの状態で始まります。`minecraft:scale` で大きさが変わり、バニラのクライアントにもその大きさで表示されます。もとのモブにない属性や、範囲外の値は拒否されます。 |
+| `experience` | プレイヤーが倒したときの経験値。最大 1,000,000（既定はもとのモブの値）。 |
+| `name` | クライアントにその種類の翻訳がないときの呼び名。 |
+
+`mob` のほかに指定できるのは、`category`、`summonable` と、もとのモブと同じ値の `template`、`width`、`height`、`eye_height` です。ほかのキーがあると（`mob` の中でも）、登録は `bad_argument` を返します。
+
+- **何として扱われるか：** もとのモブです。ゾンビをもとにしたモブはアイアンゴーレムに攻撃され、それに倒された村人は村人ゾンビになることがあります。もとのモブが入っているエンティティタイプのタグにはすべて入り、データパックでさらに追加できます。
+- **セレクターと述語**は独自の種類で判断します。`@e[type=zombie]` は、ゾンビをもとにしたモブを選びません。
+- **ドロップ**は、プラグインかワールドのデータパックにルートテーブル `<namespace>:entities/<path>` があればそれを、なければもとのモブのものを使います。
+- **ほかのモブには変わりません。** 水、粉雪、雷で別のモブになることはなく、増援を呼ばず、スポーン時にほかのモブに乗ることもありません。繁殖は同じ種類どうしだけです。
+- **モブの上限**では、その `category`（既定はもとのモブのもの）で数えます。自然にはスポーンしません。
+- **クライアント**には、リマップでその種類を知っている場合を除き、もとのモブとして表示されます。
+
+属性はモブごとに保存されるため、定義を変えても影響するのはそのあとに作られたモブだけです。
+
 リファレンス（英語）：[エンティティ](../../../../../docs/plugins/api/entity.md)。

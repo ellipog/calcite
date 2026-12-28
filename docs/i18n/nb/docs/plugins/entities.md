@@ -149,4 +149,42 @@ En entitetstype som en plugin [registrerer](registries.md), kan spawnes med `ent
 
 En klient som kjenner den egendefinerte typen gjennom [ID-tilordningen](raw-packets.md#registry-remapping) sin, mottar denne typen. Andre klienter ser vanilla-typen angitt som `template` i `add_entity`, eller ingenting hvis den er utelatt. Uten `modded_clients` må `width`, `height` og `eye_height` være lik verdiene i malen, ellers gir registreringen `bad_argument`. Et egendefinert `data`-felt innenfor oppsettet til malen må bruke samme serialisering på den indeksen. Felt utenfor malen sendes ikke til vanilla-klienter. Ved lagring beholdes den egendefinerte type-ID-en.
 
+### Mobber {#mobs}
+
+En type med nøkkelen `mob` i definisjonen er en mob: en av vanilla sine, med egen type, egne verdier og egen loot. Den går, slåss, formerer seg, får effekter, bruker rustning og lagres som mobben den bygger på.
+
+```calx
+import calcite.attrs.{entity, plugin}
+
+@plugin(id: "brutes", name: "Brutes", version: "0.1.0")
+pub struct Brutes {
+    brute: Brute
+}
+
+@entity("brutes:brute")
+pub struct Brute {
+    pub mob: String = #"{base:'minecraft:zombie',attributes:{'minecraft:max_health':100.0d,'minecraft:scale':1.5d},experience:40,name:'Brute'}"#
+}
+```
+
+`/summon brutes:brute` lager en, og det gjør `entity_spawn` også. `mob` kom med API 1.48. En eldre server laster likevel inn pluginen, men overser `mob` og lager en vanlig entitet. Hvis pluginen din ikke klarer seg med det, sjekker du ved innlasting at `ctx.abi_version()` er minst `0x10030`, altså 1.48.
+
+| Nøkkel i `mob` | Hva den er |
+| --- | --- |
+| `base` | Mobben den bygger på: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow` eller `minecraft:pig`. |
+| `attributes` | Grunnverdier for hvert attributt (standard er de samme som i basen). En mob starter med full helse. `minecraft:scale` gir den en annen størrelse, som vanilla-klienter også viser. Et attributt basen ikke har, eller en verdi utenfor området, blir avvist. |
+| `experience` | Erfaringen den gir når en spiller dreper den, opptil 1 000 000 (standard er det samme som basen). |
+| `name` | Hva den heter når klienten ikke har noen oversettelse av typen. |
+
+Ved siden av `mob` kan en slik type ha `category`, `summonable` og de samme verdiene som basen for `template`, `width`, `height` og `eye_height`. Registrering med en annen nøkkel, også inne i `mob`, gir `bad_argument`.
+
+- **Hva den regnes som:** basen. En jerngolem angriper en som bygger på en zombie, og en landsbyboer den dreper, kan bli en zombielandsbyboer. Den er med i alle entitetstype-tagger basen er med i, og en datapakke kan legge den til i flere.
+- **Selektorer og predikater** går etter dens egen type: `@e[type=zombie]` finner ikke en som bygger på en zombie.
+- **Loot** kommer fra loot-tabellen `<namespace>:entities/<path>` når datapakken til pluginen eller verdenen har den, ellers fra basens.
+- **Den forblir det den er.** Vann, puddersnø og lyn gjør den ikke om til en annen mob, den tilkaller ikke forsterkninger, og den rir ikke på en annen mob når den dukker opp. Den formerer seg bare med sin egen type.
+- **Mobgrensene** teller den i `category` (standard er basens). Den dukker ikke opp av seg selv.
+- **Klienter** ser basen, med mindre de kjenner typen gjennom ID-tilordningen sin.
+
+Attributter lagres med hver mob, så en endret definisjon gjelder bare for dem som lages etterpå.
+
 Se referansen for [entiteter](api/entity.md).
