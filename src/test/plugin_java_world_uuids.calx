@@ -1,0 +1,170 @@
+/// A world that comes from Paper, with a converted plugin and one of Calcite's own beside it (CAL-2839). The converted
+/// one knows each world by the UUID Paper gave it, whichever way it asks, and finds the home it saved there by that UUID.
+/// The other gets what it got before. It's the same after a restart, and a file that can't be read is told of once.
+module test.plugin_java_world_uuids
+
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.zlib.{Format, compress}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert, must}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.plugin_fixture.{build_plugin}
+
+const OVERWORLD: str = "7d0c61a2-94b3-4f1e-8a57-2be90d4c6f13"
+const NETHER: str = "0b6f1f0e-52c7-4f0a-9f3c-6a1d8e2b7c45"
+const SPARE: str = "c2a4e9d8-1b37-4c65-a0f2-5e7b9d3c8f16"
+/// What an older Bukkit left in the world's folder, which a plugin that isn't converted goes by.
+const LEFT: str = "3f2b8c1d-7a45-4e09-b6d2-90c1e5a7f348"
+
+const HOMES: str = #"
+enable
+  for World w : Bukkit.getWorlds()
+    log "enable", w.getName(), w.getUID()
+  end
+  World spare = new WorldCreator("spare").createWorld()
+  log "enable", spare.getName(), spare.getUID()
+on WorldInitEvent
+  log "init", e.getWorld().getName(), e.getWorld().getUID()
+command ids
+  for World w : Bukkit.getWorlds()
+    UUID id = w.getUID()
+    log "uid", w.getName(), id
+    log "found", w.getName(), Bukkit.getWorld(id).getName()
+    Location at = new Location(w, 1.5, 100.0, 2.5)
+    log "place", w.getName(), Location.deserialize(at.serialize()).getWorld().getUID()
+    Entity stand = w.spawnEntity(at, EntityType.ARMOR_STAND)
+    log "entity", w.getName(), stand.getWorld().getUID(), stand.getLocation().getWorld().getUID(), stand.getChunk().getWorld().getUID()
+    stand.remove()
+  end
+command home
+  YamlConfiguration c = YamlConfiguration.loadConfiguration(new File(getDataFolder(), "homes.yml"))
+  Player p = sender as Player
+  World w = Bukkit.getWorld(UUID.fromString(c.getString("home.world")))
+  p.teleport(new Location(w, c.getDouble("home.x"), c.getDouble("home.y"), c.getDouble("home.z")))
+  log "home", p.getWorld().getName(), p.getWorld().getUID(), p.getLocation().getX(), p.getLocation().getY()
+"#
+
+const BESIDE: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "beside", api: "1.20")
+pub struct Beside {
+    ids: Ids
+}
+
+@command("beside")
+pub fn ids(ctx: ServerCtx, _src: Source) -> Text ! Text {
+    var out = String()
+    for name in ["overworld", "the_nether", "the_end", "spare"] {
+        let id = try ctx.world_uuid(try ctx.world_by_name("minecraft:{name}"))
+        out = "{out}{name} {id.most} {id.least}\n"
+    }
+    try ctx.log(LOG_LEVEL_INFO, out.trim())
+    return Text.plain("done")
+}
+"#
+
+// Paper's file for the world in `folder`, with `id`.
+fn put_metadata(dir: String, name: str, id: str) {
+    let folder = join(dir, "world/dimensions/minecraft/{name}/data/paper")
+    make_dir_all(folder.copy())!
+    var data = JavaHashMap<String, Tag>()
+    data.insert("uuid", Tag.IntArray(Uuid.parse(id)!.ints()))
+    var root = JavaHashMap<String, Tag>()
+    root.insert("DataVersion", Tag.Int(5141))
+    root.insert("data", Tag.Compound(data))
+    var raw = List<u8>()
+    Tag.Compound(root).write_unnamed(mut raw)
+    write(join(folder, "metadata.dat"), compress(raw, Format.Gzip, 6))!
+}
+
+fn said(s: mut Server, at: usize, line: str) -> List<String> {
+    s.log.clear()
+    _ = s.run(at, line)
+    s.rig.tick_n(3)
+    s.listen()
+    return s.log.copy()
+}
+
+// What Calcite's own plugin gets, each world's name with its UUID.
+fn besides(s: mut Server, at: usize) -> List<(String, String)> {
+    let lines = said(mut s, at, "beside")
+    assert(lines.len() == 1, "the plugin beside it: {lines}")
+    var out = List<(String, String)>()
+    for line in lines[0].trim_prefix("[beside] ").lines() {
+        let words = line.split(" ")
+        out.push((words[0].copy(), Uuid.new(i64.wrap(u64.parse(words[1])!), i64.wrap(u64.parse(words[2])!)).to_string()))
+    }
+    return out
+}
+
+// A start on the world as it lies there, what everybody gets, and the UUID of the world whose file is damaged.
+fn once(dir: String) -> List<(String, String)> {
+    var s = Server.start(dir, plugins: 2, worlds: true, saves: true)
+    if let d = mut s.rig.server.driver.value { d.host.limit_waits(120000000000) }
+    let early = s.log.copy()
+    let ann = s.join("Ann")
+    s.rig.tick_n(2)
+    let beside = besides(mut s, ann)
+    s.want(beside[0].1 == LEFT, "Calcite's own plugin goes by `uid.dat`: {beside[0].1}")
+    for (name, id) in beside {
+        s.want(id != OVERWORLD and id != NETHER and id != SPARE, "Calcite's own plugin got Paper's UUID of {name}")
+    }
+    let end = beside[2].1.copy()
+    let want: List<(str, String)> = [("world", String(OVERWORLD)), ("world_nether", String(NETHER)), ("world_the_end", end), ("spare", String(SPARE))]
+    let asked = said(mut s, ann, "ids")
+    for (name, id) in want {
+        s.want(early.contains("[homes] enable {name} {id}"), "as it's enabled, {name} is {id}: {early}")
+        for line in ["uid {name} {id}", "found {name} {name}", "place {name} {id}", "entity {name} {id} {id} {id}"] {
+            s.want(asked.contains("[homes] {line}"), "no {line} in {asked}")
+        }
+    }
+    s.want(early.contains("[homes] init spare {SPARE}"), "a world that's opened has its UUID in `WorldInitEvent`: {early}")
+    let home = said(mut s, ann, "home")
+    s.want(home == ["[homes] home world_nether {NETHER} 3.5 90.0"], "the home it saved on Paper: {home}")
+    let unread = s.whole.filter(|l| l.starts_with("unread "))
+    s.want(unread.len() == 1 and unread[0].contains("minecraft:the_end") and unread[0].ends_with("the_end/data/paper/metadata.dat"), "the file that can't be read is told of once: {unread}")
+    s.stop()
+    s.all_well()
+    return beside
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let homes = join(dir.copy(), "plugins/Homes")
+    make_dir_all(homes.copy())!
+    let jar = join(dir.copy(), "Homes.jar")
+    write(jar.copy(), plugin_jar("Homes", HOMES))!
+    let told = convert(calx, [jar], join(dir.copy(), "plugins/Homes.calcite"))
+    assert(not told.contains("aren't there"), told)
+    must(told.lines(), "Homes")
+    assert(build_plugin(dir.copy(), "beside", String(BESIDE), "\"commands\"", true, "1.20"), "building beside needs calx")
+    write_text(join(homes, "homes.yml"), "home:\n  world: {NETHER}\n  x: 3.5\n  y: 90.0\n  z: -2.5\n")!
+    put_metadata(dir, "overworld", OVERWORLD)
+    put_metadata(dir, "the_nether", NETHER)
+    put_metadata(dir, "spare", SPARE)
+    put_metadata(dir, "the_end", SPARE)
+    write(join(dir.copy(), "world/dimensions/minecraft/the_end/data/paper/metadata.dat"), [0x1fu8, 0x8b, 8, 0, 0])!
+    var left = List<u8>()
+    let was = Uuid.parse(LEFT)!
+    for half in [was.most, was.least] {
+        for i in 0..8 { left.push(u8.wrap(u64.wrap(half) >> u64.wrap(56 - i * 8))) }
+    }
+    write(join(dir.copy(), "world/uid.dat"), left)!
+
+    let first = once(dir)
+    let second = once(dir)
+    assert(first == second, "after a restart, Calcite's own plugin gets the same: {first} and {second}")
+    remove_dir_all(dir)!
+    println("ok")
+}

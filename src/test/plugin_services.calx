@@ -25,6 +25,8 @@ import plugin.commands.{Call, CommandRegistry, CommandSpec, PlayerFinder, Resync
 import plugin.host.{Bindings, EFFECT_BYTES, HostBox, MobCall, MobView, collect_effects}
 import plugin.net_hooks.{MAX_PAYLOAD}
 import plugin.config.{PluginConfig}
+import plugin.loader.{Notice}
+import plugin.notices.{entries}
 import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, default_allows, valid_node}
 import plugin.registries.{PluginRegistries}
 import plugin.service_host.{Departures, GivenLine, OwnWorld, ServerFacts, ServiceHost, Snapshot, TypedLine, World, field_fits}
@@ -38,13 +40,16 @@ import registry.registries.{Registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.commands.{packet as vanilla_packet}
+import server.i18n.{Locale}
 import server.link.{PlayerFileTape}
+import server.log.{Level, Look}
 import server.saving.{Saving}
 import std.bytes
 import std.fs.{is_file, make_dir_all, read_text, remove_dir_all, remove_file, temp_dir, write as write_bytes, write_text}
 import std.nbt.{Tag, decode_any, encode_any}
 import std.net.{Net}
 import std.path
+import std.zlib.{Format, compress}
 import storage.players.{PlayerFiles}
 
 const STEVE: str = "0b4f7c5e-2c51-4d6e-9a43-3d2a5f1e6b70"
@@ -2672,6 +2677,7 @@ pub fn main() {
     permissions()
     login_guards(dir)
     config(dir.copy())
+    paper_ids(dir)
     text()
     unrouted_fires(dir.copy())
     custom_commands(dir)
@@ -2692,6 +2698,111 @@ pub fn main() {
     through_dispatch(dir.copy())
     remove_dir_all(dir)!
     println("ok")
+}
+
+// What Paper keeps in `data/paper/metadata.dat`, with `uuid` as the world's UUID.
+fn paper_metadata(uuid: NbtTag) -> List<u8> {
+    var data = JavaHashMap<String, NbtTag>()
+    data.insert("uuid", uuid.copy())
+    var root = JavaHashMap<String, NbtTag>()
+    root.insert("DataVersion", NbtTag.Int(5141))
+    root.insert("data", NbtTag.Compound(data))
+    var raw = List<u8>()
+    NbtTag.Compound(root).write_unnamed(mut raw)
+    return compress(raw, Format.Gzip, 6)
+}
+
+// A plugin that follows Paper gets a world's UUID as Paper gave it, and every other plugin gets what it got
+// before (CAL-2839). A file that's damaged, or holds more than such a file can, counts as none and is told of once.
+fn paper_ids(dir: String) {
+    let given = Uuid.parse("7d0c61a2-94b3-4f1e-8a57-2be90d4c6f13")!
+    let left = Uuid.parse("3f2b8c1d-7a45-4e09-b6d2-90c1e5a7f348")!
+    let made = Uuid.name_based("made".to_bytes())
+    let good = paper_metadata(NbtTag.IntArray(given.ints()))
+    var cut = good.copy()
+    cut.truncate(30)
+    var large = List<u8>()
+    for i in 0usize..5000 { large.push(if i < good.len() { good[i] } else { 0u8 }) }
+    var many = List<i32>()
+    for _ in 0..200000 { many.push(0) }
+    var deep = NbtTag.IntArray(given.ints())
+    for _ in 0..100 { deep = NbtTag.List([deep]) }
+    // Each file, and whether it's one that can't be read.
+    let files: List<(String, List<u8>, bool)> = [
+        ("good", good.copy(), false),
+        ("cut", cut, true),
+        ("empty", List<u8>(), true),
+        ("words", "not gzip at all".to_bytes(), true),
+        ("large", large, true),
+        ("bomb", paper_metadata(NbtTag.IntArray(many)), true),
+        ("deep", paper_metadata(deep), true),
+        ("three", paper_metadata(NbtTag.IntArray([1, 2, 3])), true),
+        ("text", paper_metadata(NbtTag.Str("7d0c61a2-94b3-4f1e-8a57-2be90d4c6f13")), true),
+    ]
+    let uid_file = path.join(dir, "uid.dat")
+    write_bytes(uid_file, given_bytes(left))!
+    let bad_uid = path.join(dir, "bad.dat")
+    write_bytes(bad_uid, [1u8, 2, 3])!
+    var worlds = List<OwnWorld>()
+    for (i, (name, held, _)) in files.enumerate() {
+        let at = path.join(dir, "{name}.dat")
+        write_bytes(at.copy(), held)!
+        // Every second one has Bukkit's file too, so both what's next in line and the last are there.
+        worlds.push(OwnWorld { handle: u64(i), name: name.copy(), made: made, file: if i % 2 == 0 { uid_file.copy() } else { String() }, paper: at })
+    }
+    worlds.push(OwnWorld { handle: 90, name: "neither", made: made, file: path.join(dir, "none"), paper: path.join(dir, "none") })
+    worlds.push(OwnWorld { handle: 91, name: "damaged", made: made, file: bad_uid.copy(), paper: path.join(dir, "none") })
+    let facts = Shared(ServerFacts { worlds: worlds })
+    var h = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, false, Snapshot {})
+    h.facts = some(facts.copy())
+    h.player_files = PlayerFileTape { recording: true }
+    var asked = List<Uuid?>()
+    for (i, (name, _, is_bad)) in files.enumerate() {
+        let others = if i % 2 == 0 { left } else { made }
+        let got = h.paper_world_uuid(u64(i))
+        check(got == some(if is_bad { others } else { given }), "{name}: a plugin that follows Paper")
+        check(h.own_world_uuid(u64(i)) == some(others), "{name}: any other plugin")
+        check(h.paper_world_uuid(u64(i)) == got, "{name}: asked again")
+        asked.push(got)
+    }
+    check(h.paper_world_uuid(90) == some(made), "with neither file it's the one made for the world")
+    check(h.own_world_uuid(91) == some(made) and h.unread_uuids.len() == files.len() - 1, "a plugin that doesn't follow Paper has nobody told: {h.unread_uuids.len()}")
+    check(h.paper_world_uuid(91) == some(made) and h.paper_world_uuid(91) == some(made), "a damaged `uid.dat` counts as none")
+    check(h.paper_world_uuid(92) == none, "a world that isn't there")
+    var lines_told = List<String>()
+    for (name, file) in h.unread_uuids { lines_told.push("{name} {file.ends_with(".dat")}") }
+    check(lines_told == ["cut true", "empty true", "words true", "large true", "bomb true", "deep true", "three true", "text true", "damaged true"], "each file that can't be read is told of once: {lines_told}")
+    // Opened again, a world's is read again.
+    write_bytes(path.join(dir, "cut.dat"), good)!
+    h.forget_world_uuid("cut")
+    check(h.paper_world_uuid(1) == some(given) and h.own_world_uuid(1) == some(made), "read again once it's forgotten")
+    let kept = h.player_files.kept.copy()
+    h.stop()
+
+    // The files have changed, and a replay's plugins get what the recording's did.
+    write_bytes(path.join(dir, "good.dat"), [0u8])!
+    var again = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, true, Snapshot {})
+    again.facts = some(facts)
+    again.player_files = PlayerFileTape { replay: some(kept) }
+    for (i, want) in asked.enumerate() {
+        check(again.paper_world_uuid(u64(i)) == want, "a replay's UUID {i} is the recording's")
+        _ = again.own_world_uuid(u64(i))
+    }
+    check(again.player_files.mismatch == none and again.unread_uuids.is_empty(), "it asked for what was recorded")
+    again.stop()
+
+    let lines = entries(Notice.UnreadWorldUuid("minecraft:overworld", "world/uid.dat"), Locale.De, 60)
+    check(lines.len() == 1 and lines[0].level == Level.Warn and lines[0].message.contains("minecraft:overworld in world/uid.dat"), "the line about a file that can't be read")
+    let Look.Words(words) = lines[0].look else panic("the line has no words in the console's language")
+    check(words.contains("world/uid.dat") and words != lines[0].message, "in German: {words}")
+}
+
+fn given_bytes(id: Uuid) -> List<u8> {
+    var out = List<u8>()
+    for half in [id.most, id.least] {
+        for i in 0..8 { out.push(u8.wrap(u64.wrap(half) >> u64.wrap(56 - i * 8))) }
+    }
+    return out
 }
 
 // What's to run as players.

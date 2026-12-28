@@ -23,6 +23,7 @@ Przy przejściu z serwera Paper:
 
 - Wtyczki do serwerów Bukkit, Spigot i Paper nie działają w Calcite. Calcite nie odczytuje też ich danych ani własnych ustawień Paper. Zobacz, [czego użyć zamiast nich](#plugins-to-use-instead-of-papers).
 - Świat z serwera Paper 26.4.1 możesz otworzyć bez żadnych zmian. Paper zapisuje ziarno świata, reguły gry, pogodę, czas, dane wędrownego handlarza i zaplanowane funkcje osobno w folderze każdego wymiaru. Calcite stosuje dane z wymiaru podstawowego do całego świata. Pliki specyficzne dla Paper pozostają bez zmian.
+- Wtyczka [przekonwertowana z Javy](configuration.md#plugins-converted-from-java) odnajdzie dane, które zapisała dla każdego świata, na przykład domy graczy. UUID świata pochodzi z pliku Papera `data/paper/metadata.dat` w folderze wymiaru, więc skopiuj też ten plik.
 - Paper w wersjach starszych niż 26.1 przechowuje Nether i End poza folderem świata. Zanim Calcite po raz pierwszy otworzy świat, skopiuj do jego folderu `world_nether/DIM-1` i `world_the_end/DIM1` jako `DIM-1` i `DIM1`. Bez nich Calcite utworzy nowy Nether i End.
 - Jeśli Calcite otworzył już taki świat, a w nowym Netherze i Endzie nikogo jeszcze nie było, zatrzymaj serwer. Skopiuj istniejące foldery spośród `region`, `entities` i `poi` z `world_nether/DIM-1` do `world/dimensions/minecraft/the_nether` oraz z `world_the_end/DIM1` do `world/dimensions/minecraft/the_end`. W ten sposób nie przeniesiesz chunków wczytanych na stałe ani granic świata.
 

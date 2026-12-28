@@ -23,6 +23,7 @@ Paper から移す場合:
 
 - Bukkit、Spigot、Paper のプラグインは Calcite では動きません。そのデータや Paper 独自の設定も読み込みません。[代わりに使えるもの](#plugins-to-use-instead-of-papers)をご覧ください。
 - Paper 26.4.1 のワールドもそのまま開けます。Paper はシード値、ゲームルール、天候、時刻、行商人、予約された関数をディメンションごとのフォルダに保存しており、Calcite はオーバーワールドのものをワールド全体に使います。Paper のファイルは変更しません。
+- [Java から変換したプラグイン](configuration.md#plugins-converted-from-java)は、ホームなど、ワールドごとに保存したデータを引き続き見つけられます。各ワールドの UUID は、ディメンションのフォルダーにある Paper の `data/paper/metadata.dat` から取得されるため、このファイルも一緒にコピーしてください。
 - 26.1 より前の Paper は、ネザーとエンドをワールドのフォルダの外に置いています。Calcite がそのワールドを初めて開く前に、`world_nether/DIM-1` と `world_the_end/DIM1` をワールドのフォルダの中に `DIM-1` と `DIM1` としてコピーしてください。ない場合、Calcite は新しいネザーとエンドを作ります。
 - Calcite がすでにそのワールドを開いていて、新しいネザーとエンドにまだ誰も入っていない場合は、サーバーを停止し、`region`、`entities`、`poi` のうちあるフォルダを、`world_nether/DIM-1` から `world/dimensions/minecraft/the_nether` へ、`world_the_end/DIM1` から `world/dimensions/minecraft/the_end` へコピーしてください。この方法では、強制読み込みチャンクとワールドボーダーは引き継がれません。
 
