@@ -20047,6 +20047,7 @@ impl Mob {
         let (_, was, _) = self.living.data.villager(OWN + 1)
         if was != profession {
             _ = self.kept.remove(String("Offers"))
+            _ = self.kept.remove(String("calcite:reserved_offers"))
         }
         self.living.data.set(OWN + 1, Value.Villager(kind, profession, level))
         self.refresh_due = true
@@ -42003,6 +42004,9 @@ impl Mob {
             self.gossips.put_all(g)
             self.gossip_version += 1
         }
+        if zv.kept.contains("calcite:reserved_offers") {
+            self.kept.insert(String("calcite:reserved_offers"), zv.kept["calcite:reserved_offers"].copy())
+        }
         if zv.kept.contains("Offers") {
             self.kept.insert(String("Offers"), zv.kept["Offers"].copy())
         }
@@ -42162,6 +42166,9 @@ impl Mob {
         let (kind, profession, level) = v.living.data.villager(OWN + 1)
         self.living.data.set(MONSTER_OWN + 5, Value.Villager(kind, profession, level))
         self.zombie_gossips = some(v.gossips.copied())
+        if v.kept.contains("calcite:reserved_offers") {
+            self.kept.insert(String("calcite:reserved_offers"), v.kept["calcite:reserved_offers"].copy())
+        }
         if v.kept.contains("Offers") {
             self.kept.insert(String("Offers"), v.kept["Offers"].copy())
         }
@@ -44537,7 +44544,7 @@ impl Mob {
     /// villager's its profession's for its level, 1 to 5, as `minecraft:farmer/level_1`,
     /// `VillagerProfession.getTrades`, none for no profession or a nitwit, which have no trades; a
     /// wandering trader's its buying, uncommon and common sets (CAL-319).
-    pub fn trade_sets(self) -> List<String> {
+    pub fn trade_sets(self, level: i32) -> List<String> {
         var out = List<String>()
         if self.species == WANDERING_TRADER {
             for name in ["buying", "uncommon", "common"] {
@@ -44545,13 +44552,71 @@ impl Mob {
             }
             return out
         }
-        let (_, profession, level) = self.living.data.villager(OWN + 1)
+        let (_, profession, _) = self.living.data.villager(OWN + 1)
         let name = builtin_name(26, profession)
         if name == "minecraft:none" or name == "minecraft:nitwit" or level < 1 or level > 5 {
             return out
         }
         out.push("{name}/level_{level}")
         return out
+    }
+
+    /// Reads the reserved offers for a level, including a batch that contains no offers.
+    pub fn reserved_offers(self, level: i32) -> List<Tag>? {
+        if not self.kept.contains("calcite:reserved_offers") { return none }
+        let Tag.Compound(levels) = self.kept["calcite:reserved_offers"] else return none
+        let Tag.Str(profession) = levels.find("profession") else return none
+        if profession != self.merchant_profession() { return none }
+        let key = "{level}"
+        if not levels.contains(key) { return none }
+        let Tag.List(offers) = levels[key] else return none
+        return some(offers.copy())
+    }
+
+    /// A map sale may run a structure search and allocate a map on every draw.
+    pub fn can_redraw_batch(self, level: i32) -> bool {
+        let offers = self.reserved_offers(level) else return false
+        for offer in offers {
+            let Tag.Compound(fields) = offer else continue
+            let sale = fields.find("sell") else continue
+            let item = tag_item_name(sale)
+            if item == "minecraft:filled_map" or item == "minecraft:map" { return false }
+            // Explorer maps have distinct item IDs but share the saved map component.
+            if let Tag.Compound(stack) = sale {
+                if let Tag.Compound(components) = stack.find("components") {
+                    if components.contains("minecraft:map_id") { return false }
+                }
+            }
+        }
+        return true
+    }
+
+    /// Saves a batch separately from the offers in the trading menu.
+    pub fn reserve_offers(mut self, level: i32, offers: own List<Tag>) {
+        var levels = JavaHashMap<String, Tag>()
+        if self.kept.contains("calcite:reserved_offers") {
+            if let Tag.Compound(saved) = self.kept["calcite:reserved_offers"] {
+                if let Tag.Str(profession) = saved.find("profession") {
+                    if profession == self.merchant_profession() { levels = saved.copy() }
+                }
+            }
+        }
+        levels.insert(String("profession"), Tag.Str(self.merchant_profession()))
+        levels.insert("{level}", Tag.List(offers))
+        self.kept.insert(String("calcite:reserved_offers"), Tag.Compound(levels))
+    }
+
+    /// Removes a reservation once it becomes available to trade.
+    pub fn take_reserved_offers(mut self, level: i32) -> List<Tag>? {
+        let offers = self.reserved_offers(level) else return none
+        if let Tag.Compound(saved) = self.kept.remove(String("calcite:reserved_offers"))! {
+            var levels = saved.copy()
+            _ = levels.remove("{level}")
+            if levels.len() > 1 {
+                self.kept.insert(String("calcite:reserved_offers"), Tag.Compound(levels))
+            }
+        }
+        return some(offers)
     }
 
     /// Whether its merchant menu shows its progress and that it restocks, `showProgressBar` and
@@ -45914,7 +45979,7 @@ impl Mob {
         let species = self.species
         let seed = self.seed
         // What it keeps as it was saved, taken again from the tag (D823).
-        for key in ["drop_chances", "DeathLootTable", "DeathLootTableSeed", "LoveCause", "stew_effects", "Owner", "Items", "angry_at", "RaidId", "Offers", "ConversionPlayer", "Inventory", "Johnny", "carriedBlockState"] {
+        for key in ["drop_chances", "DeathLootTable", "DeathLootTableSeed", "LoveCause", "stew_effects", "Owner", "Items", "angry_at", "RaidId", "Offers", "calcite:reserved_offers", "ConversionPlayer", "Inventory", "Johnny", "carriedBlockState"] {
             _ = self.kept.remove(key)
         }
         self.load_slime_size(reader, tag)
@@ -46718,7 +46783,7 @@ impl Mob {
                 self.kept.insert(String("DeathLootTable"), Tag.Str(named.to_string()))
             }
         }
-        for key in ["DeathLootTableSeed", "Items", "angry_at", "RaidId", "Offers", "ConversionPlayer", "Inventory"] {
+        for key in ["DeathLootTableSeed", "Items", "angry_at", "RaidId", "Offers", "calcite:reserved_offers", "ConversionPlayer", "Inventory"] {
             if reader.contains(tag, key) {
                 self.kept.insert(String(key), reader.value(tag, key))
             }
@@ -47427,6 +47492,9 @@ impl Mob {
     // write, `Item must not be minecraft:air`, so the list fails with nothing written
     // (CAL-1234).
     fn put_offers(self, t: mut JavaHashMap<String, Tag>) {
+        if self.kept.contains("calcite:reserved_offers") {
+            t.insert(String("calcite:reserved_offers"), self.kept["calcite:reserved_offers"].copy())
+        }
         if self.kept.contains("Offers") and offers_written(self.kept["Offers"]) {
             t.insert(String("Offers"), offers_saved(self.kept["Offers"]))
         }
