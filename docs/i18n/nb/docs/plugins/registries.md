@@ -5,7 +5,7 @@ description: Legg til blokker, items, entitetstyper, oppskrifter og andre regist
 
 # Registre
 
-Når en plugin lastes inn, før verdenen lastes inn, kan den legge til blokker med tilstander, items, entitetstyper og andre oppføringer i spillregistrene. Registrene tillater bare nye oppføringer. Egendefinerte oppføringer får numeriske ID-er etter alle vanilla-oppføringene i samme register, så alle vanilla-ID-er forblir uendret. Verdenen lagrer ID-er med navnerom. Dermed beholder den egendefinerte blokker og items selv om en pluginoppdatering gir dem nye numre. Registrene låses når alle plugins er lastet inn. Unntaket er når en plugin [lastes inn på nytt mens serveren kjører](reloading.md). Da kan den legge til andre oppføringer enn oppskrifter hvis operatøren har satt `plugin-reload-registry-policy=reconfigure`.
+Når en plugin lastes inn, før verdenen lastes inn, kan den legge til blokker med tilstander, items, entitetstyper og andre oppføringer i spillregistrene. Nye oppføringer legges til sist i hvert register. Egendefinerte oppføringer får numeriske ID-er etter alle vanilla-oppføringene i samme register, så alle vanilla-ID-er forblir uendret. Verdenen lagrer ID-er med navnerom. Dermed beholder den egendefinerte blokker og items selv om en pluginoppdatering gir dem nye numre. Registrene låses når alle plugins er lastet inn. Unntaket er når en plugin [lastes inn på nytt mens serveren kjører](reloading.md). Da kan den legge til eller oppdatere enkelte oppføringer som beskrevet nedenfor hvis operatøren har satt `plugin-reload-registry-policy=reconfigure`.
 
 ## Eksempel {#example}
 
@@ -253,6 +253,10 @@ Sett `display` i en blokk- eller entitetsdefinisjon til en ID for en itemmodell,
 
 Et items `base` er et annet vanilla-item enn luft. Alle klienter får en stabel av basisitemet med itemets egne komponenter lagt over basiskomponentene. I `custom_data` settes `"calcite:item"` til itemets ID. Stabelen beholder dermed itemets navn, stabelstørrelse og øvrige komponenter, men ser ut som basisitemet. Et item uten eget `item_name` får navn fra oversettelsesnøkkelen `item.<namespace>.<path>`, som en resource pack kan angi. Ellers brukes stien med stor forbokstav i hvert ord, slik at `lamps:lamp` blir `Lamp`. Oppskrifter, oppskriftsboken og komponenter som lister opp items, for eksempel `repairable`, viser basisitemet. Itemet utelates fra itemtagger, og statistikken sendes ikke.
 
+**Redigere et registrert item.** Med `reconfigure` kan samme plugin deklarere et item på nytt i `on_load` med andre verdier for `swings` og `breaks_blocks`. Den kan også legge til, endre eller fjerne disse standardkomponentene fra `minecraft` (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) og endre varigheten av `use_cooldown`. Nedkjølingsgruppen er fast. Alle andre felt må være like, også basen, stabelgrensen, tilbakekallene og pluginens data.
+
+Eksisterende stabler bruker de nye standardverdiene, bortsett fra komponenter stabelen selv overstyrer eller fjerner. Hvis du for eksempel endrer `item_model`, endres også tryllestaven spilleren holder, mens en stav med egen modell er uendret. Ved ugyldige standardverdier eller mislykket bytte i arbeidertrådene blir den gamle definisjonen stående.
+
 Serveren avviser et item uten `base` med mindre pluginen har rettigheten `modded_clients`, siden bare en klient med en mod som legger til itemet, kan vise det.
 
 Et item som er `enchantable` i `components`, tar de samme enchantments som basisitemet: i enchantingbordet og ambolten, med `/enchant` og fra loot. Med `base: "minecraft:mace"` og `enchantable: {value: 15}` tar det `minecraft:density`, men ikke `minecraft:sharpness`. Endrer en datapack hva basisitemet tar, gjelder det for itemet også. Et item uten `enchantable`, for eksempel en menyknapp som ser ut som et sverd, tar ingenting på grunn av basisitemet. En enchantment som nevner itemet eller en tag det er i under `supported_items`, kan settes på det uansett basisitem. Bare `minecraft:mace` har stridsklubbens smash-angrep, så Density, som forsterker det, gjør ingenting på et item som bare ser ut som en. Sweeping Edge virker bare på et item i itemtaggen `minecraft:swords`, siden bare de gir sveipeangrep.
@@ -322,7 +326,9 @@ impl Part for Recipes {
 
 Alle typene begynner med `minecraft:`. I crafting-typene gjør `"player_only": true` at bare spillere kan bruke oppskriften, så crafter-blokker hopper over den. Skal det komme an på hvem som bruker oppskriften, sjekker du det i [`"craft_item"`](events.md#blocks-items-and-inventories). I oppskrifter som ikke bruker craftingrutenettet, er ingrediensene vanilla-items. Resultatet kan være et av pluginens egne items hvis det allerede er registrert og har en `base`.
 
-En oppskrift med samme navn i en datapack har forrang. Nye og endrede oppskrifter krever omstart av serveren. Forsøk på å laste dem inn mens serveren kjører, blir avvist.
+En oppskrift med samme navn i en datapack har forrang. Som standard må pluginen oppgi de samme oppskriftene når den lastes inn på nytt.
+
+Med `plugin-reload-registry-policy=reconfigure` oppgir du hele listen i `on_load`. Behold navnet for å endre en oppskrift, bruk et nytt navn for å legge til en oppskrift, eller utelat den for å fjerne den. Ved vellykket innlasting beholdes rekkefølgen på pluginene, og oppskriftsbøkene og forhåndsvisningene i åpne håndverksvinduer oppdateres. Hvis serveren avviser innlastingen, gjelder de gamle oppskriftene fortsatt.
 
 Kallet gir `bad_argument` for en definisjon som ikke kan leses eller er over 8 192 byte, og for et navn som er over 256 byte eller ligger i et annet navnerom. Det gir `conflict` for et navn som allerede er i bruk, `budget_exceeded` ved mer enn 256 oppskrifter for pluginen eller 1 024 for alle plugins til sammen, og `wrong_phase` etter innlasting.
 

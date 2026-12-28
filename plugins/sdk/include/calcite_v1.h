@@ -2653,7 +2653,8 @@ typedef struct CalciteHostV1 {
     int32_t (*worldgen_config_offer)(void* host, uint64_t ctx, const uint8_t* dimension_ptr, size_t dimension_len, const uint8_t* config_ptr, size_t config_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*worldgen_config)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*event_set_required)(void* host, uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
-    void* reserved_444[57];
+    int32_t (*player_merchant_preview)(void* host, uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
+    void* reserved_445[56];
     int32_t (*command_add)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*command_remove)(void* host, uint64_t ctx, uint64_t command);
     int32_t (*player_run_command)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -3175,8 +3176,9 @@ CALCITE_V1_IMPORT("service_lookup") int32_t calcite_v1_service_lookup(uint64_t c
  * stands only if the caller's own call succeeds. (ID 96)
  */
 CALCITE_V1_IMPORT("service_call") int32_t calcite_v1_service_call(uint64_t ctx, uint64_t service, uint32_t function, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
-/* Adds an entry to a registry before the world loads. Entries are append-only and saved by
- * namespaced ID, so worlds keep them across plugin updates. (ID 97)
+/* Registers an entry when the plugin loads. Worlds save its namespaced ID. With `reconfigure`, the
+ * same plugin may redeclare an item with compatible changes to its defaults, `swings` or
+ * `breaks_blocks` and keep the handle. (ID 97)
  */
 CALCITE_V1_IMPORT("registry_register") int32_t calcite_v1_registry_register(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len, uint64_t* out);
 /* Gives a custom block its properties, which make its contiguous block-state IDs, with each
@@ -3863,13 +3865,15 @@ CALCITE_V1_IMPORT("async_udp_listen") int32_t calcite_v1_async_udp_listen(uint64
 /* Register a recipe during load. Use the `minecraft:` prefix with `crafting_shaped`,
  * `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`,
  * `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` or `smithing_trim`. Data
- * packs take precedence. Changes require a server restart. Limits are 256 recipes per plugin and
- * 1024 total. For shaped, shapeless and transmutation recipes, set `player_only` to true to skip
- * automatic crafting and dye mixing. Check player permissions in `craft_item`. The default is
- * false. For a trim, supply a named `pattern` instead of `result`. The server skips recipes with
- * missing patterns. Register the custom recipe and its calcite:example example through
- * recipe_register after the serializer. Custom serializer recipes from data packs keep only their
- * type, so examples must be declared through this API. (ID 233)
+ * packs take precedence. Changes require a restart by default. With
+ * `plugin-reload-registry-policy=reconfigure`, a successful reload replaces this plugin's entire
+ * recipe list. Omitted recipes are removed. Limits are 256 recipes per plugin and 1024 total. For
+ * shaped, shapeless and transmutation recipes, set `player_only` to true to skip automatic
+ * crafting and dye mixing. Check player permissions in `craft_item`. The default is false. For a
+ * trim, supply a named `pattern` instead of `result`. The server skips recipes with missing
+ * patterns. Register the custom recipe and its calcite:example example through recipe_register
+ * after the serializer. Custom serializer recipes from data packs keep only their type, so
+ * examples must be declared through this API. (ID 233)
  */
 CALCITE_V1_IMPORT("recipe_register") int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);
 /* Reads the visible textures property of an online player at the last snapshot. Queued changes are
@@ -4956,6 +4960,21 @@ CALCITE_V1_IMPORT("worldgen_config") int32_t calcite_v1_worldgen_config(uint64_t
  * stops a break, and `not_found` if the plugin isn't subscribed at `priority`. (ID 443)
  */
 CALCITE_V1_IMPORT("event_set_required") int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+/* Reserves a villager's future trade batches and sends a preview to the player after the callback
+ * if the same merchant is still open and the client announced the channel. The payload is a byte,
+ * 0 if empty or 1 followed by the vanilla MerchantOffers stream encoding. The reserved batches are
+ * saved with the villager and become its real offers on level-up. Requires `protocol` in
+ * `plugin.toml` or returns `unsupported`. Offers are drawn at the villager's preview location,
+ * before reputation and Hero of the Village discounts. Reset can reroll vanilla explorer maps
+ * until their level unlocks. At unlock the server searches in the background from the villager's
+ * current position. Map offers appear when ready. If no destination is found, the server tries
+ * another unused trade from the same set. Only the vanilla explorer map modifier followed by its
+ * discard filter is deferred. Other datapack layouts can still search during the tick. Batches
+ * with existing maps stay unchanged. Oversized payloads are silently skipped. Request a fresh
+ * preview after each reset or level-up. `not_found` for no open merchant or unregistered channel.
+ * `bad_argument` for a wandering trader. `denied` for a channel the plugin cannot use. (ID 444)
+ */
+CALCITE_V1_IMPORT("player_merchant_preview") int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
 /* Registers a command, as `command_register` does, once the plugin has loaded. Players have it in
  * the commands they're sent next, by the next tick. If the call faults, it isn't registered. A
  * plugin can have 4096 commands. (ID 501)

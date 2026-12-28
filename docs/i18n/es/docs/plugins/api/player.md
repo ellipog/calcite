@@ -1272,6 +1272,25 @@ int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 
 Resultado: `bytes`. El sufijo como componente de texto NBT, o un componente vacío si no hay sufijo.
 
+## player_merchant_preview
+
+Reserva ofertas futuras y envía la vista previa si sigue abierto el menú del mismo aldeano y el cliente anunció el canal. La carga contiene 0 si está vacía o 1 seguido de las ofertas en formato vanilla. Las ofertas se guardan y se desbloquean al subir de nivel. Sin `protocol` en `plugin.toml` devuelve `unsupported`. Las ofertas se generan en la posición del aldeano al solicitar la vista previa, sin ajustes por reputación ni Héroe de la aldea. Al reiniciar se pueden volver a sortear los mapas de exploración de vanilla hasta que se desbloquee su nivel. Entonces el servidor busca destinos en segundo plano desde la posición actual del aldeano. Las ofertas aparecen cuando los mapas están listos. Si no encuentra destino, el servidor prueba otra oferta sin usar del mismo conjunto. Solo se aplaza el modificador de mapa de exploración seguido del filtro de descarte de vanilla. Otros formatos de paquetes de datos pueden buscar durante el tick. Se conservan los lotes con mapas ya creados. Las cargas demasiado grandes se omiten sin error. Vuelve a solicitar la vista previa tras cada reinicio o subida de nivel. `not_found` sin menú abierto o con un canal sin registrar. `bad_argument` para un comerciante ambulante. `denied` si el plugin no puede usar el canal.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 444 | 1.54 | region, server, live | `world_write` | `raw_packets` | ligada a la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Jugador con el menú de comercio abierto. |
+| `channel` | `str` | Canal de juego registrado por el plugin. |
+
+Devuelve 0 si la operación se completa correctamente.
+
 ## players_known
 
 Todos los que tienen datos guardados en este servidor, conectados o no. Lee los nombres de los archivos, así que es para una lista que alguien ha pedido y no para cada tick. Un jugador que está aquí por primera vez no aparece hasta que se guarda.

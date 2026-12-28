@@ -438,7 +438,7 @@ Uma ordem é descartada se o mob não pensa no próximo turno dele, como com `No
 
 ## Tipos de entidade personalizados {#custom-entity-types}
 
-Um tipo de entidade que um plugin [registra](registries.md) é criado por `entity_spawn`, e por `/summon` quando é `summonable`. A entidade dele tem uma posição, uma rotação, tags e o resto que toda entidade tem, no tamanho do tipo, que pode ser 0 por 0. Ela fica onde está, a menos que o tipo tenha um [callback `physics`](registries.md#callbacks), que a move a cada tick. Ao ser salva, ela mantém cada chave que o servidor não lê, como as do próprio plugin. Uma salva cujo plugin não está carregado é descartada quando o chunk dela carrega, como o vanilla descarta uma entidade de um tipo que não conhece.
+Um tipo de entidade que um plugin [registra](registries.md) é criado por `entity_spawn`, e por `/summon` quando é `summonable`. A entidade dele tem uma posição, uma rotação, tags e o resto que toda entidade tem, no tamanho do tipo, que pode ser 0 por 0. Ela fica onde está, a menos que o tipo tenha um [callback `physics`](registries.md#callbacks), que a move a cada tick. Ao ser salva, ela mantém cada chave que o servidor não lê, como as do próprio plugin.
 
 Um cliente que conhece o tipo personalizado pelo seu [remapeamento](raw-packets.md#registry-remapping) recebe esse tipo. Os demais recebem o `template` do vanilla em `add_entity`, ou não recebem a entidade se ele for omitido. Sem `modded_clients`, `width`, `height` e `eye_height` devem coincidir com os do modelo, ou o registro retorna `bad_argument`. Um slot de `data` dentro do modelo deve usar o mesmo serializador naquele índice; slots além do modelo não são enviados a clientes vanilla. Os salvamentos mantêm o ID do tipo personalizado.
 
@@ -464,20 +464,112 @@ pub struct Brute {
 
 | Chave em `mob` | O que é |
 | --- | --- |
-| `base` | A criatura em que se baseia: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow` ou `minecraft:pig`. |
-| `attributes` | Valores base por atributo (o padrão são os da base). Uma criatura começa com a vida cheia. `minecraft:scale` dá outro tamanho a ela, que os clientes vanilla mostram. Um atributo que a base não tem ou um valor fora do intervalo é recusado. |
+| `base` | A criatura em que se baseia: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` ou, desde a API 1.51, `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` ou `minecraft:iron_golem`. |
+| `attributes` | Valores base por atributo (o padrão são os da base). Uma criatura começa com a vida cheia. `minecraft:scale` dá outro tamanho a ela, que os clientes vanilla mostram. Um atributo que nem a base nem uma meta de `goals` dá a ela, ou um valor fora do intervalo é recusado. |
 | `experience` | O que ela dá ao ser morta por um jogador, até 1.000.000 (o padrão é o da base). |
 | `name` | Como ela se chama quando um cliente não tem tradução para o tipo. |
+| `goals` | O que ela faz: `'base'` (padrão), `'none'` ou uma [lista de metas](#goals-of-its-own). |
+| `sounds` | Como ela soa: `ambient`, `hurt`, `death` e `step`, cada um o ID de um som ou `'none'` (o padrão são os da base), e `ambient_interval`, quantos ticks ela fica em silêncio no mínimo após um som ambiente. Um ID que não seja `minecraft:` é ouvido por jogadores cujo pacote de recursos o tenha. Desde a API 1.51. |
+| `spawns` | Onde ela [surge sozinha](#spawning-by-itself) (por padrão, em lugar nenhum). Desde a API 1.53. |
 
-Além de `mob`, um tipo assim aceita `category`, `summonable` e os mesmos `template`, `width`, `height` e `eye_height` da base. Registrá-lo com outra chave, também dentro de `mob`, retorna `bad_argument`.
+Além de `mob`, um tipo assim aceita `callbacks` (só `interact`), `category`, `summonable` e os mesmos `template`, `width`, `height` e `eye_height` da base. Registrá-lo com outra chave, também dentro de `mob`, retorna `bad_argument`.
 
 - **Pelo que ela é tomada:** pela sua base. Um golem de ferro ataca uma baseada em um zumbi, e um aldeão morto por ela pode virar um aldeão zumbi. Ela está em todas as tags de tipo de entidade em que a base está, e um pacote de dados pode adicioná-la a outras.
 - **Seletores e predicados** usam o tipo dela: `@e[type=zombie]` não encontra uma baseada em um zumbi.
+- **Metas, caminhos e IA:** [`goal_add`, `goal_remove`, `goal_move`](providers.md#mob-goals), [`path_malus_set`](providers.md#path-costs) e reivindicações de `"mob_ai"`, `"pathfinding"` e `"combat"` aceitam o ID dela, mas as de `"physics"` não. O tipo precisa ser registrado antes, então a parte dele vem antes das outras no seu plugin. O que muda na base não muda nela.
+- **Quando um jogador a usa,** ela faz o que a base faz, a menos que o [callback `interact`](registries.md#callbacks) dela trate o uso. Um clique pode chamá-lo para a mão principal e depois para a secundária, então confira `hand`.
 - **Os drops** vêm da tabela de saque `<namespace>:entities/<path>` quando o pacote de dados do plugin ou do mundo a tem; senão, da tabela da base.
 - **Ela continua sendo o que é.** Água, neve fofa e raios não a transformam em outra criatura, ela não chama reforços e não surge montada em outra criatura. Só se reproduz com as do próprio tipo.
-- **Os limites de criaturas** a contam na sua `category` (o padrão é a da base). Ela não surge sozinha.
+- **Os limites de criaturas** a contam na sua `category` (o padrão é a da base). Ela só surge sozinha onde [`spawns`](#spawning-by-itself) diz.
 - **Os clientes** veem a base, a menos que conheçam o tipo pelo remapeamento.
 
+As chamadas e reivindicações que aceitam o ID dela e o callback `interact` chegaram na API 1.49.
+
 Os atributos são salvos com cada criatura, então uma definição alterada só vale para as criadas depois.
+
+### Metas próprias {#goals-of-its-own}
+
+`goals` pode listar metas do vanilla. A criatura passa a ter essas e nenhuma da base:
+
+```calx
+@entity("brutes:bull")
+pub struct Bull {
+    pub mob: String = #"{base:'minecraft:cow',goals:[
+        {goal:'FloatGoal',priority:0},
+        {goal:'MeleeAttackGoal',priority:1,speed:1.5d},
+        {goal:'WaterAvoidingRandomStrollGoal',priority:5},
+        {goal:'HurtByTargetGoal',priority:1},
+        {goal:'NearestAttackableTargetGoal',priority:2}
+    ]}"#
+}
+```
+
+Cada uma leva uma `priority` de 0 a 1.000, a menor primeiro, e estas chaves:
+
+| Meta | Chaves e valores padrão |
+| --- | --- |
+| `FloatGoal`, `RandomLookAroundGoal` | Nenhuma. Sem `FloatGoal` a criatura afunda. |
+| `WaterAvoidingRandomStrollGoal` | `speed` 1; `chance` 0.001, com que frequência ela vai a qualquer lugar em vez de um em terra |
+| `LookAtPlayerGoal` | `distance` 8; `chance` 0.02 |
+| `PanicGoal` | `speed` 1.25 |
+| `MeleeAttackGoal` | `speed` 1; `follow_unseen` false. Dá a ela `minecraft:attack_damage`, 2 se a base não tiver. Não com base em creeper, cujos golpes não fazem nada. |
+| `AvoidEntityGoal` | `target` `minecraft:player`; `distance` 6; `speed` 1; `near_speed` 1.2, a velocidade a menos de 7 blocos |
+| `TemptGoal` | `items`, uma tag do que as criaturas do vanilla seguem ou comem, como `#minecraft:wolf_food` (o padrão é o que a base come, se for um animal); `speed` 1.2. Dá a ela `minecraft:tempt_range`, 10 se a base não tiver. |
+| `BreedGoal` | `speed` 1. Só com base em vaca, porco, ovelha, galinha ou lobo. |
+| `FollowParentGoal` | `speed` 1.1. Só com base em vaca, porco, ovelha, galinha ou lobo. |
+| `HurtByTargetGoal` | `alert` false, se outras do mesmo tipo ajudam |
+| `NearestAttackableTargetGoal` | `target` `minecraft:player`; `interval` 10; `must_see` true |
+
+`target` é `minecraft:player` ou uma das criaturas do vanilla, e nunca inclui o próprio tipo. As velocidades multiplicam a velocidade de movimento dela, por no máximo 3. As metas rodam sem chamar o seu plugin, e `goal_add`, `goal_remove` e `goal_move` funcionam junto com elas, pelos nomes daqui. `goals` chegou na API 1.50.
+
+Os limites: `distance` vai de 1 a 64, `interval` de 0 a 1.200 ticks e `chance` de 0 a 1, e um tipo lista no máximo 32 metas. Um tipo que passa de um deles não é registrado: `bad_argument`.
+
+### Surgimento natural {#spawning-by-itself}
+
+`spawns` lista os biomas onde a criatura surge sozinha, como as do vanilla:
+
+```calx
+@entity("brutes:boar")
+pub struct Boar {
+    pub mob: String = #"{base:'minecraft:pig',spawns:[
+        {biomes:'#minecraft:is_forest',weight:10,min:2,max:4},
+        {biomes:['minecraft:plains','minecraft:meadow'],weight:3}
+    ]}"#
+}
+```
+
+| Chave | O que é |
+| --- | --- |
+| `biomes` | Um bioma, uma tag de biomas com `#` na frente ou uma lista deles. O que não existe no mundo é ignorado. |
+| `weight` | Com que frequência ela é escolhida entre as criaturas da sua `category` ali, de 1 a 10.000. O porco do vanilla tem 10 nas planícies. |
+| `min`, `max` | Quantas surgem em um grupo, de 1 a 64 (o padrão é 1, e para `max` o mesmo que `min`). Fora de chunks novos, um grupo para no máximo da base, 4 na maioria. |
+
+- **Luz, chão e espaço** são os da base: uma feita sobre um zumbi precisa de escuridão, e uma feita sobre uma vaca, de grama e luz. A `scale` dela não é considerada.
+- **A `category` dela** decide com que frequência se tenta. Um `monster` pode surgir a cada tick, enquanto um `creature` surge em chunks novos e depois a cada 400 ticks. Nada em `misc`, a do golem de ferro, surge sozinho, então um tipo feito sobre ele precisa de outra `category`. Se for diferente da categoria da base, também decide se ela fica: um `creature` permanece, e qualquer outra some quando não há jogador por perto.
+- **Estruturas** com criaturas próprias, como uma fortaleza do Nether, recebem só essas.
+
+Um tipo lista no máximo 32 entradas. Um com um valor fora do intervalo, ou que não é `summonable`, não é registrado: `bad_argument`. `spawns` chegou na API 1.53.
+
+### Ovos geradores e geradores {#spawn-eggs-and-spawners}
+
+Ovos geradores, geradores e geradores de desafio aceitam o ID dos tipos `summonable` do seu plugin como aceitam o de um tipo vanilla, a partir do Calcite 1.2. Um que não é `summonable` não aparece.
+
+```
+/give @s pig_spawn_egg[entity_data={id:"brutes:brute"}]
+/setblock ~ ~ ~ spawner{SpawnData:{entity:{id:"brutes:brute"}}}
+```
+
+- **Uma criatura** aparece onde a base apareceria: uma feita sobre um zumbi precisa de escuridão em um gerador, e o ovo dela não faz nada no pacífico. Qualquer outro tipo só precisa de espaço para o seu tamanho.
+- **`MaxNearbyEntities`** conta entidades do próprio tipo, não as da base.
+- **O botão do meio do mouse** dá no criativo o ovo da base com o ID da própria criatura.
+- **Clientes vanilla** recebem a base ou o `template`, ou `minecraft:marker` sem nenhum dos dois. O ovo então tem o ID do tipo em `custom_data`, como `"calcite:entity"`, que é do servidor: não o defina você.
+- **Sem o seu plugin,** um gerador mantém o tipo e espera, enquanto um ovo o perde e passa a ser um comum.
+
+### Enquanto o plugin não está carregado {#while-the-plugin-isnt-loaded}
+
+Se o seu plugin não estiver carregado, seja qual for o motivo, as entidades salvas dos tipos dele continuam no mundo salvo. Elas não ficam no mundo: os jogadores não as veem, os seletores não as encontram e os limites de criaturas não as contam. Elas voltam quando o plugin volta, com tudo o que tinham.
+
+- **Passageiros:** o que monta uma dessas entidades volta montado nela. Se a própria entidade estava montada em outra coisa, ela volta ao lado.
+- **Tipos alterados:** cada entidade vira o que o seu plugin registrar com o ID dela nesse momento. Uma criatura mantém a vida e os atributos salvos, e uma entidade simples mantém todas as chaves. As entidades de um ID que você não registra mais continuam salvas.
 
 Referência (em inglês): [entity](../../../../../docs/plugins/api/entity.md).

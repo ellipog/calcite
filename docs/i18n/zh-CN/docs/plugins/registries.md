@@ -5,7 +5,7 @@ description: 在插件加载时添加方块、物品、实体类型、配方和�
 
 # 注册表
 
-插件在加载时（世界加载之前）向游戏的注册表添加条目：带有状态的方块、物品、实体类型等。注册表只能追加。自定义条目的数字 ID 排在其注册表中所有原版条目之后，因此原版 ID 都不会移动；存档按命名空间 ID 记录条目，因此插件更新后即使编号不同，世界也会保留其自定义方块和物品。插件加载完成后，注册表即被冻结，但如果管理员设置了 `plugin-reload-registry-policy=reconfigure`，[热重载](reloading.md)仍可添加配方以外的条目。
+插件在加载时（世界加载之前）向游戏的注册表添加条目：带有状态的方块、物品、实体类型等。新条目只能追加到注册表末尾。自定义条目的数字 ID 排在其注册表中所有原版条目之后，因此原版 ID 都不会移动；存档按命名空间 ID 记录条目，因此插件更新后即使编号不同，世界也会保留其自定义方块和物品。插件加载完成后，注册表即被冻结，但如果管理员设置了 `plugin-reload-registry-policy=reconfigure`，[热重载](reloading.md)仍可按下文所述添加或更新部分条目。
 
 ## 示例 {#example}
 
@@ -253,6 +253,10 @@ fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
 
 物品的 `base` 是除空气以外的原版物品，每个客户端收到的该物品的堆叠都是其基础物品的堆叠：物品自己的组件叠加在基础物品的组件之上，并在 `custom_data` 中把 `"calcite:item"` 设为物品的 ID。因此堆叠带有该物品的名称、最大堆叠数量和其他组件，外观则是基础物品的外观。没有自己 `item_name` 的物品以翻译键 `item.<namespace>.<path>` 命名，资源包可以提供该翻译；否则使用各单词首字母大写的路径：`lamps:lamp` 显示为 `Lamp`。配方、配方书以及列出物品的组件（如 `repairable`）在本应给出该物品的地方给出基础物品。物品标签不包含该物品，其统计信息也不会发送。
 
+**编辑已注册的物品。** 启用 `reconfigure` 后，原插件可以在 `on_load` 中重新声明物品并更改 `swings` 和 `breaks_blocks` 标志。还可以添加、更改或移除以下 `minecraft` 默认组件（`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`），以及更改 `use_cooldown` 的时长。冷却组必须保持不变。其余所有字段都必须与原来一致，包括基础物品、堆叠上限、回调和插件数据。
+
+已有物品堆会使用新的默认值，但物品堆自身覆盖或移除的组件除外。例如，更改 `item_model` 会更新玩家手中已有的魔杖，但不会影响自带模型的魔杖。如果默认值无效或工作线程切换失败，旧定义会继续生效。
+
 除非插件拥有 `modded_clients` 权限，服务器会拒绝没有 `base` 的物品，因为只有装有添加该物品的模组的客户端才能显示它。
 
 `components` 中带有 `enchantable` 的物品可以附上其 `base` 能附上的附魔：在附魔台和铁砧中、用 `/enchant` 以及来自战利品时都一样。使用 `base: "minecraft:mace"` 和 `enchantable: {value: 15}` 时，它可以附上 `minecraft:density`，但不能附上 `minecraft:sharpness`。数据包改变基础物品能附上的附魔时，该物品也随之改变。没有 `enchantable` 的物品，例如外观像剑的菜单按钮，不会因基础物品而附上任何附魔。如果附魔的 `supported_items` 列出了某个物品或包含它的标签，则无论其基础物品是什么，都可以附在它上面。只有 `minecraft:mace` 能使出重锤的猛击，因此增强猛击的致密在只是外观像重锤的物品上不起作用。只有带物品标签 `minecraft:swords` 的物品才能横扫，所以横扫之刃也只对这些物品有效。
@@ -322,7 +326,9 @@ impl Part for Recipes {
 
 每个类型都以 `minecraft:` 开头。在合成类型中，`"player_only": true` 表示该配方只供玩家使用：合成器会跳过它。要让配方取决于由谁合成，请在 [`"craft_item"`](events.md#blocks-items-and-inventories) 中检查。合成网格以外的材料须为原版物品。产物可以是插件自己的物品，前提是它已经注册并带有 `base`。
 
-数据包中的同名配方优先。更改或新增配方需要重启服务器：热重载会被拒绝。
+数据包中的同名配方优先。默认情况下，插件重载时必须声明与之前相同的配方。
+
+设置 `plugin-reload-registry-policy=reconfigure` 后，请在 `on_load` 中声明完整的配方列表。要修改配方，请保留原名。要新增配方，请使用新名称。要删除配方，请省略该配方。重载成功后，插件顺序保持不变，服务器会更新配方书和已打开的合成界面中的结果预览。如果服务器拒绝重载，原有配方会继续生效。
 
 定义无法读取或超过 8192 字节，或者名称超过 256 字节或位于其他命名空间时，返回 `bad_argument`；名称已被使用时返回 `conflict`；插件的配方超过 256 个，或所有插件的配方合计超过 1024 个时，返回 `budget_exceeded`；加载之后调用返回 `wrong_phase`。
 

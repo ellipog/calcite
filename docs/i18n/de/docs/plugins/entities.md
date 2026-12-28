@@ -438,7 +438,7 @@ Eine Anweisung verfällt, wenn der Mob in seinem nächsten Zug keinen KI-Schritt
 
 ## Eigene Entitätstypen {#custom-entity-types}
 
-Entitäten eines Typs, den dein Plugin [registriert](registries.md), kannst du mit `entity_spawn` erzeugen. Mit `/summon` geht das ebenfalls, wenn für den Typ `summonable` gesetzt ist. Die Entität hat wie jede andere eine Position, eine Ausrichtung, Tags und weitere Eigenschaften. Ihre Größe legt der Typ fest, auch 0 × 0 ist möglich. Sie bleibt an Ort und Stelle, sofern der Typ keinen [`physics`-Callback](registries.md#callbacks) hat, der sie in jedem Tick bewegt. Beim Speichern bleiben alle Schlüssel erhalten, die der Server selbst nicht ausliest, etwa die deines Plugins. Ist das Plugin beim Laden des Chunks nicht geladen, verwirft der Server die gespeicherte Entität. So verfährt auch Vanilla mit unbekannten Entitätstypen.
+Entitäten eines Typs, den dein Plugin [registriert](registries.md), kannst du mit `entity_spawn` erzeugen. Mit `/summon` geht das ebenfalls, wenn für den Typ `summonable` gesetzt ist. Die Entität hat wie jede andere eine Position, eine Ausrichtung, Tags und weitere Eigenschaften. Ihre Größe legt der Typ fest, auch 0 × 0 ist möglich. Sie bleibt an Ort und Stelle, sofern der Typ keinen [`physics`-Callback](registries.md#callbacks) hat, der sie in jedem Tick bewegt. Beim Speichern bleiben alle Schlüssel erhalten, die der Server selbst nicht ausliest, etwa die deines Plugins.
 
 Kennt ein Client den eigenen Typ über seine [Registerzuordnung](raw-packets.md#registry-remapping), erhält er diesen Typ. Andere Clients sehen die Vanilla-Vorlage `template` in `add_entity` oder gar keine Entität, wenn die Vorlage fehlt. Ohne `modded_clients` müssen `width`, `height` und `eye_height` mit der Vorlage übereinstimmen, sonst gibt die Registrierung `bad_argument` zurück. Für einen eigenen `data`-Slot innerhalb der Vorlage musst du denselben Serializer verwenden wie die Vorlage an diesem Index. Zusätzliche Slots außerhalb der Vorlage erhalten Vanilla-Clients nicht. Beim Speichern bleibt die ID des eigenen Typs erhalten.
 
@@ -464,20 +464,112 @@ pub struct Brute {
 
 | Schlüssel in `mob` | Bedeutung |
 | --- | --- |
-| `base` | Der Mob, auf dem er aufbaut: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow` oder `minecraft:pig`. |
-| `attributes` | Grundwerte je Attribut (Standard sind die der Basis). Ein Mob beginnt mit voller Gesundheit. `minecraft:scale` gibt ihm eine andere Größe, die auch Vanilla-Clients anzeigen. Ein Attribut, das die Basis nicht hat, oder ein Wert außerhalb seines Bereichs wird abgelehnt. |
+| `base` | Der Mob, auf dem er aufbaut: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` oder ab API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` oder `minecraft:iron_golem`. |
+| `attributes` | Grundwerte je Attribut (Standard sind die der Basis). Ein Mob beginnt mit voller Gesundheit. `minecraft:scale` gibt ihm eine andere Größe, die auch Vanilla-Clients anzeigen. Ein Attribut, das weder die Basis noch ein Ziel aus `goals` mitbringt, oder ein Wert außerhalb seines Bereichs wird abgelehnt. |
 | `experience` | Die Erfahrung, wenn ein Spieler ihn tötet, höchstens 1.000.000 (Standard ist die der Basis). |
 | `name` | Sein Name, wenn ein Client keine Übersetzung für den Typ hat. |
+| `goals` | Was er tut: `'base'` (Standard), `'none'` oder eine [Liste von KI-Zielen](#goals-of-its-own). |
+| `sounds` | Wie er klingt: `ambient`, `hurt`, `death` und `step`, jeweils die ID eines Geräuschs oder `'none'` (Standard sind die der Basis), und `ambient_interval`, wie viele Ticks er nach einem Umgebungsgeräusch mindestens still ist. Eine ID ohne `minecraft:` hören Spieler, deren Ressourcenpaket sie enthält. Ab API 1.51. |
+| `spawns` | Wo er [von selbst spawnt](#spawning-by-itself) (Standard: nirgends). Ab API 1.53. |
 
-Neben `mob` sind für einen solchen Typ `category`, `summonable` und dieselben Werte wie bei der Basis für `template`, `width`, `height` und `eye_height` zulässig. Mit einem anderen Schlüssel, auch innerhalb von `mob`, gibt die Registrierung `bad_argument` zurück.
+Neben `mob` sind für einen solchen Typ `callbacks` (nur `interact`), `category`, `summonable` und dieselben Werte wie bei der Basis für `template`, `width`, `height` und `eye_height` zulässig. Mit einem anderen Schlüssel, auch innerhalb von `mob`, gibt die Registrierung `bad_argument` zurück.
 
 - **Wofür er gehalten wird:** für seine Basis. Ein Eisengolem greift einen an, der auf einem Zombie aufbaut, und ein Dorfbewohner, den dieser tötet, kann zum Zombiedorfbewohner werden. Er gehört zu jedem Entitätstyp-Tag, zu dem seine Basis gehört, und ein Datenpaket kann ihn weiteren hinzufügen.
 - **Selektoren und Prädikate** richten sich nach seinem eigenen Typ: `@e[type=zombie]` findet keinen, der auf einem Zombie aufbaut.
+- **KI-Ziele, Wege und KI:** [`goal_add`, `goal_remove`, `goal_move`](providers.md#mob-goals), [`path_malus_set`](providers.md#path-costs) und Registrierungen für `"mob_ai"`, `"pathfinding"` und `"combat"` nehmen seine ID an, Registrierungen für `"physics"` nicht. Der Typ muss vorher registriert sein, sein Teil steht im Plugin also vor diesen. Was für die Basis geändert wird, ändert ihn nicht.
+- **Benutzt ihn ein Spieler,** tut er, was seine Basis tut, sofern sein [`interact`-Callback](registries.md#callbacks) das nicht selbst übernimmt. Ein Klick kann ihn für die Haupthand und danach für die Zweithand auslösen, prüfe also `hand`.
 - **Beute** kommt aus der Beutetabelle `<namespace>:entities/<path>`, wenn das Datenpaket des Plugins oder der Welt sie enthält, sonst aus der seiner Basis.
 - **Er bleibt, was er ist.** Wasser, Pulverschnee und Blitze machen keinen anderen Mob aus ihm, er ruft keine Verstärkung und erscheint nicht auf einem anderen Mob reitend. Er vermehrt sich nur mit seinem eigenen Typ.
-- **Mob-Obergrenzen** zählen ihn in seiner `category` (Standard ist die der Basis). Er erscheint nicht von selbst.
+- **Mob-Obergrenzen** zählen ihn in seiner `category` (Standard ist die der Basis). Von selbst spawnt er nur dort, wo [`spawns`](#spawning-by-itself) es angibt.
 - **Clients** sehen die Basis, sofern sie den Typ nicht über ihre Registerzuordnung kennen.
 
+Aufrufe und Registrierungen mit seiner ID sowie sein `interact`-Callback sind ab API 1.49 verfügbar.
+
 Attribute werden mit jedem Mob gespeichert, eine geänderte Definition gilt also nur für später erzeugte.
+
+### Eigene KI-Ziele {#goals-of-its-own}
+
+`goals` kann KI-Ziele aus Vanilla auflisten. Der Mob hat dann diese und keines seiner Basis:
+
+```calx
+@entity("brutes:bull")
+pub struct Bull {
+    pub mob: String = #"{base:'minecraft:cow',goals:[
+        {goal:'FloatGoal',priority:0},
+        {goal:'MeleeAttackGoal',priority:1,speed:1.5d},
+        {goal:'WaterAvoidingRandomStrollGoal',priority:5},
+        {goal:'HurtByTargetGoal',priority:1},
+        {goal:'NearestAttackableTargetGoal',priority:2}
+    ]}"#
+}
+```
+
+Jedes hat eine `priority` von 0 bis 1.000, wobei die niedrigste zuerst kommt, und diese Schlüssel:
+
+| KI-Ziel | Schlüssel und Standardwerte |
+| --- | --- |
+| `FloatGoal`, `RandomLookAroundGoal` | Keine. Ohne `FloatGoal` sinkt der Mob. |
+| `WaterAvoidingRandomStrollGoal` | `speed` 1; `chance` 0.001, wie oft er zu einem beliebigen Ort statt zu einem an Land geht |
+| `LookAtPlayerGoal` | `distance` 8; `chance` 0.02 |
+| `PanicGoal` | `speed` 1.25 |
+| `MeleeAttackGoal` | `speed` 1; `follow_unseen` false. Es gibt dem Mob `minecraft:attack_damage`, 2, wenn die Basis keins hat. Nicht auf einem Creeper, dessen Schläge nichts bewirken. |
+| `AvoidEntityGoal` | `target` `minecraft:player`; `distance` 6; `speed` 1; `near_speed` 1.2, das Tempo innerhalb von 7 Blöcken |
+| `TemptGoal` | `items`, ein Tag mit dem, was Vanilla-Mobs verfolgen oder fressen, etwa `#minecraft:wolf_food` (Standard ist das Futter der Basis, wenn sie ein Tier ist); `speed` 1.2. Es gibt dem Mob `minecraft:tempt_range`, 10, wenn die Basis keins hat. |
+| `BreedGoal` | `speed` 1. Nur auf Kuh, Schwein, Schaf, Huhn oder Wolf. |
+| `FollowParentGoal` | `speed` 1.1. Nur auf Kuh, Schwein, Schaf, Huhn oder Wolf. |
+| `HurtByTargetGoal` | `alert` false, ob andere seiner Art mitmachen |
+| `NearestAttackableTargetGoal` | `target` `minecraft:player`; `interval` 10; `must_see` true |
+
+`target` ist `minecraft:player` oder einer der Vanilla-Mobs und schließt nie den eigenen Typ ein. Die Tempowerte werden mit seinem Bewegungstempo multipliziert und betragen höchstens 3. Die KI-Ziele laufen ohne Aufruf deines Plugins, und `goal_add`, `goal_remove` und `goal_move` wirken zusätzlich, mit den Namen von hier. `goals` ist ab API 1.50 verfügbar.
+
+Die Grenzen: `distance` liegt bei 1 bis 64, `interval` bei 0 bis 1.200 Ticks und `chance` bei 0 bis 1, und ein Typ führt höchstens 32 KI-Ziele auf. Überschreitet ein Typ eine davon, wird er nicht registriert: `bad_argument`.
+
+### Von selbst spawnen {#spawning-by-itself}
+
+`spawns` listet die Biome auf, in denen der Mob wie die Mobs aus Vanilla von selbst erscheint:
+
+```calx
+@entity("brutes:boar")
+pub struct Boar {
+    pub mob: String = #"{base:'minecraft:pig',spawns:[
+        {biomes:'#minecraft:is_forest',weight:10,min:2,max:4},
+        {biomes:['minecraft:plains','minecraft:meadow'],weight:3}
+    ]}"#
+}
+```
+
+| Schlüssel | Bedeutung |
+| --- | --- |
+| `biomes` | Ein Biom, ein Biom-Tag mit `#` davor oder eine Liste davon. Was es in der Welt nicht gibt, wird übergangen. |
+| `weight` | Wie oft er dort unter den Mobs seiner `category` ausgewählt wird, von 1 bis 10.000. Das Schwein aus Vanilla hat in der Ebene 10. |
+| `min`, `max` | Wie viele in einer Gruppe kommen, von 1 bis 64 (Standard ist 1, für `max` derselbe Wert wie `min`). Außerhalb neuer Chunks endet eine Gruppe bei der Höchstzahl der Basis, meist 4. |
+
+- **Licht, Boden und Platz** richten sich nach der Basis: Einer auf Basis eines Zombies braucht Dunkelheit, einer auf Basis einer Kuh Gras und Licht. Seine Skalierung (`scale`) zählt dabei nicht.
+- **Seine `category`** bestimmt, wie oft es versucht wird. Ein `monster` kann in jedem Tick erscheinen, ein `creature` in neuen Chunks und danach alle 400 Ticks. Aus `misc`, der Kategorie des Eisengolems, spawnt nichts von selbst, daher braucht ein Typ auf dessen Basis eine andere `category`. Weicht sie von der der Basis ab, bestimmt sie auch, wer bleibt: Ein `creature` bleibt erhalten, jeder andere verschwindet, wenn kein Spieler in der Nähe ist.
+- **Bauwerke** mit eigenen Mobs, etwa eine Netherfestung, erhalten nur diese.
+
+Ein Typ hat höchstens 32 Einträge. Ist ein Wert außerhalb seines Bereichs oder `summonable` nicht gesetzt, wird der Typ nicht registriert: `bad_argument`. `spawns` ist ab API 1.53 verfügbar.
+
+### Spawn-Eier und Spawner {#spawn-eggs-and-spawners}
+
+Spawn-Eier, Spawner und Prüfungsspawner nehmen ab Calcite 1.2 die ID eines Typs deines Plugins wie die eines Vanilla-Typs an, wenn für ihn `summonable` gesetzt ist. Andere Typen erscheinen nicht.
+
+```
+/give @s pig_spawn_egg[entity_data={id:"brutes:brute"}]
+/setblock ~ ~ ~ spawner{SpawnData:{entity:{id:"brutes:brute"}}}
+```
+
+- **Ein Mob** erscheint dort, wo seine Basis es könnte: Einer auf Basis eines Zombies braucht bei einem Spawner Dunkelheit, und auf „Friedlich“ bewirkt sein Ei nichts. Jeder andere Typ braucht nur Platz für seine Größe.
+- **`MaxNearbyEntities`** zählt Entitäten seines eigenen Typs, nicht die der Basis.
+- **Die mittlere Maustaste** gibt im Kreativmodus das Ei der Basis mit der ID des Mobs.
+- **Vanilla-Clients** erhalten die Basis oder das `template`, ohne beides `minecraft:marker`. Ein Ei enthält dann in `custom_data` unter `"calcite:entity"` die ID des Typs. Der Schlüssel ist dem Server vorbehalten, setze ihn also nicht selbst.
+- **Ohne dein Plugin** behält ein Spawner den Typ und wartet. Ein Ei verliert ihn und bleibt danach ein gewöhnliches.
+
+### Wenn das Plugin nicht geladen ist {#while-the-plugin-isnt-loaded}
+
+Ist dein Plugin aus irgendeinem Grund nicht geladen, bleiben die gespeicherten Entitäten seiner Typen im Speicherstand der Welt. In der Welt selbst sind sie nicht: Spieler sehen sie nicht, Selektoren finden sie nicht und Mob-Obergrenzen zählen sie nicht mit. Sobald das Plugin wieder da ist, kommen sie mit allem zurück, was sie hatten.
+
+- **Reiter:** Was auf einer solchen Entität reitet, kommt auf ihr zurück. Ist die Entität selbst auf etwas anderem geritten, kommt sie daneben zurück.
+- **Geänderte Typen:** Jede Entität wird zu dem, was dein Plugin dann unter ihrer ID registriert. Ein Mob behält seine gespeicherte Gesundheit und seine Attribute, eine einfache Entität alle ihre Schlüssel. Entitäten einer ID, die du nicht mehr registrierst, bleiben im Speicherstand.
 
 Referenz: [entity](api/entity.md).
