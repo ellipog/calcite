@@ -193,7 +193,7 @@ Pelo RCON, `update` e `upgrade` exigem `restart-into-from-rcon=true`; `update ch
 
 Plugins podem exibir elementos virtuais para jogadores selecionados sem alterar o placar do mundo.
 
-O padrão `plugin-reload-registry-policy=refuse` exige `/restart` para alterar os registros sincronizados. Use `reconfigure` para acrescentar entradas e fazer [alterações compatíveis nos itens](../plugins/registries.md#items-on-vanilla-clients) sem desconectar os jogadores. Os IDs, os intervalos de estados de blocos e os identificadores de referência existentes não mudam. Remover ou substituir entradas que não sejam receitas do próprio plugin, fazer alterações incompatíveis ou alterar hooks de rede ainda exige `/restart`. O recarregamento não é permitido durante a gravação ou a reprodução.
+O padrão `plugin-reload-registry-policy=refuse` exige `/restart` para alterar os registros sincronizados. Use `reconfigure` para acrescentar entradas e fazer [alterações compatíveis nos itens](../plugins/registries.md#items-on-vanilla-clients) sem desconectar os jogadores. Os IDs, os intervalos de estados de blocos e os identificadores de referência existentes não mudam. O plugin também pode substituir, desativar ou restaurar seus próprios itens com base do vanilla. Outras alterações em entradas existentes, exceto nas receitas do próprio plugin, e mudanças nos hooks de rede ainda exigem `/restart`. O recarregamento não é permitido durante a gravação ou a reprodução.
 
 Com `reconfigure`, o comando `/plugin reload` permite ao plugin adicionar, alterar ou remover suas próprias [receitas](../plugins/registries.md#recipes). Se apenas as receitas mudarem, os jogadores continuam jogando sem passar por uma nova configuração do cliente.
 

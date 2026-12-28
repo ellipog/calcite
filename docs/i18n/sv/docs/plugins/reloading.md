@@ -79,7 +79,7 @@ Med `reconfigure` kan en plugin lägga till, ändra eller ta bort egna [recept](
 
 Den gamla versionen kör `on_unload` innan ersättningen kör `on_load`. Om ersättningens registreringar eller tjänsteexporter är inkompatibla, eller arbetarna inte kan byta till de nya registren, återupptas den gamla versionen med sina registreringar och tjänster.
 
-Standardvärdet `plugin-reload-registry-policy=refuse` kräver `/restart` för ändringar i synkade register. Sätt `reconfigure` för att tillåta nya poster och [kompatibla ändringar av föremål](registries.md#items-on-vanilla-clients) utan att koppla bort spelare. Befintliga id:n, intervall för blocktillstånd och handtag förblir desamma. Att ta bort eller ersätta andra poster än pluginens egna recept, göra inkompatibla ändringar eller ändra nätverkskrokar kräver fortfarande `/restart`. Omladdningar nekas under inspelning eller uppspelning.
+Standardvärdet `plugin-reload-registry-policy=refuse` kräver `/restart` för ändringar i synkade register. Sätt `reconfigure` för att tillåta nya poster och [kompatibla ändringar av föremål](registries.md#items-on-vanilla-clients) utan att koppla bort spelare. Befintliga id:n, intervall för blocktillstånd och handtag förblir desamma. Pluginen kan också ersätta, inaktivera eller återställa egna föremål som bygger på vanilla-föremål. Övriga ändringar i befintliga poster, med undantag för pluginens egna recept, och ändringar av nätverkskrokar kräver fortfarande `/restart`. Omladdningar nekas under inspelning eller uppspelning.
 
 ## Native bibliotek {#native-libraries}
 

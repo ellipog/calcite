@@ -11,7 +11,7 @@ Los plugins registran sus entradas al cargarse. Los identificadores nuevos se a�
 
 ## registry_register
 
-Registra una entrada al cargar el plugin. Los mundos guardan su ID con espacio de nombres. Con `reconfigure`, el mismo plugin puede volver a declarar un objeto con cambios compatibles en sus valores predeterminados, `swings` o `breaks_blocks` y conservar el identificador de referencia.
+Registra una entrada al cargar el plugin. Los mundos guardan su ID con espacio de nombres. Con `reconfigure`, el mismo plugin puede volver a declarar un objeto con cambios compatibles en sus valores predeterminados, `swings` o `breaks_blocks` y conservar el identificador de referencia. Si el objeto tiene una base de vanilla, usa `reloadable:1b` para sustituir su definición o `{retired:1b}` para reservar su ID para las pilas guardadas.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

@@ -305,9 +305,13 @@ fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
 
 物品的 `base` 是除空气以外的原版物品，每个客户端收到的该物品的堆叠都是其基础物品的堆叠：物品自己的组件叠加在基础物品的组件之上，并在 `custom_data` 中把 `"calcite:item"` 设为物品的 ID。因此堆叠带有该物品的名称、最大堆叠数量和其他组件，外观则是基础物品的外观。没有自己 `item_name` 的物品以翻译键 `item.<namespace>.<path>` 命名，资源包可以提供该翻译；否则使用各单词首字母大写的路径：`lamps:lamp` 显示为 `Lamp`。配方、配方书以及列出物品的组件（如 `repairable`）在本应给出该物品的地方给出基础物品。物品标签不包含该物品，其统计信息也不会发送。
 
-**编辑已注册的物品。** 启用 `reconfigure` 后，原插件可以在 `on_load` 中重新声明物品并更改 `swings` 和 `breaks_blocks` 标志。还可以添加、更改或移除以下 `minecraft` 默认组件（`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`），以及更改 `use_cooldown` 的时长。冷却组必须保持不变。其余所有字段都必须与原来一致，包括基础物品、堆叠上限、回调和插件数据。
+**兼容的修改。** 启用 `reconfigure` 后，原插件可以在 `on_load` 中重新声明物品并更改 `swings` 和 `breaks_blocks` 标志。还可以添加、更改或移除以下 `minecraft` 默认组件（`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`），以及更改 `use_cooldown` 的时长。冷却组必须保持不变。其余所有字段都必须与原来一致，包括基础物品、堆叠上限、回调和插件数据。
 
 已有物品堆会使用新的默认值，但物品堆自身覆盖或移除的组件除外。例如，更改 `item_model` 会更新玩家手中已有的魔杖，但不会影响自带模型的魔杖。如果默认值无效或工作线程切换失败，旧定义会继续生效。
+
+**替换物品。** 启用 `reconfigure` 后，在新定义中将 `ItemType.reloadable` 设为 `true`，或声明 `reloadable:1b`。必须由原插件使用原名称进行声明，且新旧定义都需要以原版物品为基础。基础物品、堆叠上限、组件和回调都可以修改，数字 ID 保持不变。有耐久度的物品须将 `max_stack` 设为 1。降低上限后，已有的超大物品堆会保留到拆分为止。先声明物品，再声明使用它的配方。
+
+**停用物品。** 重载时省略允许重载的物品，或只声明 `{retired:1b}`。名称和 ID 仍会保留。旧物品堆显示为屏障，物品不再触发回调，也无法通过注册表查到。只要存档中还有该物品，每次启动服务器时都要调用 `calcite.item_types.retire_item(ctx, name)`。要恢复这些物品堆，用原名称和 `reloadable:1b` 重新声明即可。
 
 除非插件拥有 `modded_clients` 权限，服务器会拒绝没有 `base` 的物品，因为只有装有添加该物品的模组的客户端才能显示它。
 
