@@ -64,6 +64,7 @@ import random.taped.{TapedRandom}
 import registry.names.{Names}
 import registry.songs.{JukeboxSong, Songs}
 import random.xoroshiro.{mix_stafford13}
+import server.link.{Link, LocateCame, LocateStage}
 import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, ChunkWorkerBarrier, Done, GenDiag, IoDiag, INIT_FINISH, INIT_GONE, INIT_LEFT, INIT_WANT, Loaded, Proto, SavedChunk, SharedBlockEntities, TakesChunks, VibrationPatch, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, whole_of, with_late_rest, with_read_light, with_structures}
 import server.chunks.{Chunks, LightSource, Next}
 import server.cpu_room.{CpuRoom}
@@ -29248,6 +29249,17 @@ impl Level {
                 continue
             }
             if not all and saved >= EAGER_SAVES {
+                // Every eager key is in left, here, in the tail or newly marked in eager_soon.
+                // If each has one place and none joined, there's no stale key to filter out.
+                // Put the shorter prefix back instead of copying the tail every 20 saves.
+                if self.eager_order.len() > left.len() and self.eager_soon.is_empty() and self.eager.len() == left.len() + 1 + self.eager_order.len() {
+                    self.eager_order.push_first(k)
+                    while let earlier = left.pop_last() {
+                        self.eager_order.push_first(earlier)
+                    }
+                    self.eager_next_ready = -1
+                    return
+                }
                 left.push_last(k)
                 min_ready = -1
                 continue
@@ -32383,6 +32395,47 @@ fn whole_asks(level: mut Level) -> List<String> {
     }
     level.asks.clear()
     return out
+}
+
+// On reaching 20, both the waiting prefix and the unvisited tail still
+// belong to the queue. A stale key at the back must disappear before it
+// can be added again. A duplicate must keep its place until then.
+@test
+fn eager_tail_keeps_order_and_skips_stale_entries() {
+    for stale in [false, true] {
+        var level = Level.new(0, 0)
+        level.opened = true
+        level.save_like_vanilla()
+        for i in 0..51 {
+            let k = i64(i)
+            level.columns.slots.insert(k, Body.Flat)
+            level.unsaved.insert(k)
+            level.save_soon(k)
+        }
+        level.next_save.insert(0, 1100)
+        level.next_save.insert(3, 1050)
+        level.eager_join()
+        if stale {
+            level.eager.remove(44)
+            level.eager_order.push_last(50)
+        }
+        level.save_eagerly(1000, false)
+        assert(level.eager_next_ready == -1 and level.eager_order.len() == 31)
+        assert(level.eager_order[0] == 0 and level.eager_order[1] == 3)
+        for i in 2usize..31 {
+            let k = if stale and i >= 24 { (i + 21).min(50usize) } else { i + 20 }
+            assert(level.eager_order[i] == i64.wrap(k))
+        }
+        if stale { level.save_soon(44) }
+        level.save_eagerly(1050, false)
+        assert(level.eager_order[0] == 0 and level.eager_order[1] == 41)
+        assert(not level.unsaved.contains(3) and level.unsaved.contains(0))
+        if stale { assert(level.eager_order[level.eager_order.len() - 1] == 44) }
+        level.save_eagerly(1099, false)
+        assert(level.eager_next_ready == 1100 and level.eager_order.len() == 1)
+        level.save_eagerly(1100, false)
+        assert(level.eager_order.is_empty() and level.eager.is_empty() and level.unsaved.is_empty())
+    }
 }
 
 // Chunks loaded ahead of a player in a portal are asked for in the order they're given in (D2705). As
@@ -36313,6 +36366,103 @@ fn roll_cached_simple_drop(cache: List<SimpleBlockDrop?>, bi: usize, sequences: 
         }
     }
     return 0
+}
+
+// One outstanding terrain request at a time. Neither phase holds a map loan across ticks.
+pub struct TradeMap {
+    ask: ExploreAsk
+    search: Receiver<Nearest>? = none
+    retried: bool = false
+    samples: Receiver<List<i32>>? = none
+    found: Nearest? = none
+    biomes: List<i32> = List<i32>()
+    indices: List<usize> = List<usize>()
+}
+
+impl Level {
+    pub fn start_trade_map(mut self, ask: ExploreAsk, link: mut Link) -> TradeMap? {
+        let wanted = if not ask.listed.is_empty() { Wanted.Many(ask.listed.copy()) } else if ask.destination.starts_with("#") { Wanted.Tag(ask.destination[1..].copy()) } else { Wanted.One(ask.destination.copy()) }
+        if ask.skip {
+            let names = if ask.listed.is_empty() { self.structures_named(ask.destination.copy()) } else { ask.listed.copy() }
+            self.claim_structure_at(ask.x, ask.y, ask.z, names)
+        }
+        let reach = if ask.skip { Reach.Unclaimed(ask.radius, self.referenced_starts()) } else { Reach.Sectors(ask.radius) }
+        let search: Receiver<Nearest>? = if link.replaying() { none } else { self.locate_later(wanted, ask.x, ask.y, ask.z, reach) }
+        let live: LocateCame? = if search != none { some(LocateCame.Late) } else { none }
+        let LocateCame.Late = link.locate_came(LocateStage.TradeStart, live) else return none
+        return some(TradeMap { ask: ask.copy(), search: search })
+    }
+
+    pub fn poll_trade_map(mut self, job: mut TradeMap, link: mut Link) -> Explored? {
+        let miss = Explored { found: false }
+        if job.found == none {
+            var live: LocateCame? = none
+            if let search = mut job.search {
+                if let found = search.next() { live = some(LocateCame.Found(found)) }
+            }
+            let LocateCame.Found(found) = link.locate_came(LocateStage.TradeSearch, live) else return none
+            self.took_located(found.scans)
+            self.explored_reads(found.reads)
+            self.explored_missing(found.missing)
+            for line in found.logged { self.lines.push(line.copy()) }
+            for problem in found.problems { self.lines.push(Entry.warn(problem.copy())) }
+            let (px, _, pz) = found.at else return some(miss)
+            let data = MapData.fresh(f64(px), f64(pz), job.ask.zoom, true, true, String())
+            let step = 1 << data.scale
+            let sx = data.center_x / step - 64
+            let sz = data.center_z / step - 64
+            let sea = self.sea_level()
+            var quarts = List<(i32, i32, i32)>()
+            for row in 0..128 {
+                for column in 0..128 {
+                    let q = corner(self.zoom_seed, (sx + column) * step, sea, (sz + row) * step)
+                    let b = self.noise_biome(q.0, q.1, q.2)
+                    if b < 0 {
+                        job.indices.push(job.biomes.len())
+                        quarts.push(q)
+                    }
+                    job.biomes.push(b)
+                }
+            }
+            job.found = some(found)
+            if not quarts.is_empty() {
+                if not link.replaying() {
+                    if let jobs = mut self.jobs { job.samples = jobs.noise_biomes_later(quarts) }
+                }
+                return none
+            }
+        }
+        if not job.indices.is_empty() {
+            var live: List<i32>? = none
+            if let back = mut job.samples { live = back.next() } else if not link.replaying() { live = some([]) }
+            let got = link.trade_biomes(live) else return none
+            if got.len() != job.indices.len() { return some(miss) }
+            for i in 0..got.len() { job.biomes[job.indices[i]] = got[i] }
+        }
+        let found = job.found.take() else return some(miss)
+        let (px, _, pz) = found.at else return some(miss)
+        if job.ask.skip {
+            if let (cx, cz) = found.chunk {
+                if self.referenced_starts().contains((cx, cz, found.structure.copy())) {
+                    if job.retried { return some(miss) }
+                    var retry = self.start_trade_map(job.ask, mut link) else return some(miss)
+                    retry.retried = true
+                    job = retry
+                    return none
+                }
+                self.claim_start(cx, cz, found.structure.copy())
+            }
+        }
+        let loan = mut self.map_loan else return some(miss)
+        var data = MapData.fresh(f64(px), f64(pz), job.ask.zoom, true, true, loan.dimension.copy())
+        let id = loan.next_id(u64.wrap(BlockPos { x: px, y: 0, z: pz }.pack())) else return some(miss)
+        var watery = List<bool>()
+        for b in job.biomes { watery.push(loan.watery.contains(b)) }
+        data.draw_preview(watery)
+        data.dirty = true
+        loan.maps.set(id, data)
+        return some(Explored { found: true, map: id, x: px, z: pz })
+    }
 }
 
 impl DropLevel for Level {

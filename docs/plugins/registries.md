@@ -171,11 +171,11 @@ Try `/enchant @s runes:edge 2` with a sword in hand. `level_on` reads active lev
 
 Vanilla clients receive the entry at configuration. Add its ID to `#minecraft:in_enchanting_table` in a data pack to offer it at the table. Keep the ID stable across restarts. A duplicate ID in a pack stops loading, and a reload cannot remove an enchantment.
 
-An enchantment can name plugin items, blocks, entity types, sounds and mob effects declared later. The copy sent to a vanilla client omits effects that client cannot read. If a reference is still missing when the packs load, Calcite warns and skips the affected part. From API 1.49, check `last_error` after `bad_argument` for an invalid definition. Older plugins, including those for 1.0, can still supply no bytes or any compound. Calcite keeps the readable fields, supplies defaults for the rest and warns once per affected definition.
+An enchantment can name plugin items, blocks, entity types, sounds and mob effects declared later. The copy sent to a vanilla client omits effects that client cannot read. If a reference is still missing when the packs load, Calcite warns and skips the affected part. From API 1.56, check `last_error` after `bad_argument` for an invalid definition. Older plugins, including those for 1.0, can still supply no bytes or any compound. Calcite keeps the readable fields, supplies defaults for the rest and warns once per affected definition.
 
 If the plugin or pack is missing at startup, a known item keeps valid custom levels in `calcite:inactive_enchantments` at the root of the stack, separate from `custom_data`. When the definition returns, reading the saved item or returning a stack from a plugin vault restores those levels through the normal codec. Removing the component explicitly takes precedence. Otherwise a current level wins over a saved one with the same ID.
 
-From API 1.49, `ItemEdit` and `inventory_set` can carry this field with a copied stack. A fresh stack omits it. For earlier API versions, Calcite hides the field in inventory reads and item event fields. It can preserve the levels when the plugin reads a stack and writes a matching edit to the same slot in the same call. Copying to another slot can lose them. Back up before removing item types or switching to an older server.
+From API 1.56, `ItemEdit` and `inventory_set` can carry this field with a copied stack. A fresh stack omits it. For earlier API versions, Calcite hides the field in inventory reads and item event fields. It can preserve the levels when the plugin reads a stack and writes a matching edit to the same slot in the same call. Copying to another slot can lose them. Back up before removing item types or switching to an older server.
 
 ## Callbacks
 
