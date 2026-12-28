@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 55u
 #define CALCITE_V1_ABI_VERSION 0x10037u
-#define CALCITE_V1_FN_COUNT 444u
+#define CALCITE_V1_FN_COUNT 445u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
