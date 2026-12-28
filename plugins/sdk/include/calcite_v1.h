@@ -3910,8 +3910,9 @@ CALCITE_V1_IMPORT("live_block_entity_read") int32_t calcite_v1_live_block_entity
  * other, vanilla decides. (ID 311)
  */
 CALCITE_V1_IMPORT("live_block_entity_write") int32_t calcite_v1_live_block_entity_write(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* saved_ptr, size_t saved_len, const uint8_t* client_ptr, size_t client_len, uint32_t send);
-/* How far a chunk is loaded. Bits: 1 fully loaded, 2 its blocks tick, 4 its entities tick, 8 a
- * plugin paused it with `live_chunk_pause`, since 1.47. (ID 312)
+/* How far a chunk is loaded. Bits: 1 fully loaded, 2 its blocks tick, 4 its entities tick, 8 any
+ * plugin paused it with `live_chunk_pause`, since 1.47. Bit 8 can be set on a chunk that isn't
+ * loaded, so to know whether one is, test bit 1 and not whether the result is 0. (ID 312)
  */
 CALCITE_V1_IMPORT("live_chunk_state") int32_t calcite_v1_live_chunk_state(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
 /* Every open world, the overworld first. (ID 313) */
@@ -4516,13 +4517,15 @@ CALCITE_V1_IMPORT("worldgen_config_offer") int32_t calcite_v1_worldgen_config_of
 CALCITE_V1_IMPORT("worldgen_config") int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 /* Pauses a chunk, or resumes it, from the start of the world's next tick. A paused chunk stays
  * loaded and players still see it, walk in it and change it, but its entities, block entities,
- * scheduled ticks and random ticks stand still, as beyond the simulation distance. What rides
- * something goes on or stands still with what carries it, but players always go on, and can get
- * off. No mobs spawn in it naturally or as patrols, phantoms, cats, sieges or wandering traders.
- * Its own mobs don't despawn, but still count towards the mob caps. Once it's resumed, its
- * scheduled ticks and its hoppers' cooldowns have as long left as they had, also if it was saved
- * or unloaded meanwhile, and a tick scheduled meanwhile waits its whole delay. It works for a
- * chunk that isn't loaded yet too. A chunk goes on once no plugin has it paused. Guards set with
+ * scheduled ticks and random ticks stand still, as beyond the simulation distance. Nothing in it
+ * is pushed, by what bumps into it or by an explosion. What rides something goes on or stands
+ * still with what carries it, but players always go on, and can get off. No mobs spawn in it
+ * naturally or as patrols, phantoms, cats, sieges or wandering traders. Its own mobs don't
+ * despawn, but still count towards the mob caps. Once it's resumed, its scheduled ticks and its
+ * hoppers' cooldowns have as long left as they had, also if it was saved or unloaded meanwhile,
+ * and a tick scheduled meanwhile waits its whole delay. It works for a chunk that isn't loaded yet
+ * too. A plugin can have at most 65,536 chunks of a world paused, loaded or not, and one more
+ * returns `budget_exceeded`. A chunk goes on once no plugin has it paused. Guards set with
  * `world_guards_set` don't stop a pause. Pauses aren't saved. They stay when a call of the plugin
  * fails and when it's reloaded, so resume at `stop` what the new version may not want paused. They
  * end when the plugin is disabled or removed. (ID 443)

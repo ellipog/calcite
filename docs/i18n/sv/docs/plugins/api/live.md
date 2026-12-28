@@ -249,7 +249,7 @@ Returnerar 0 vid framgång.
 
 ## live_chunk_state
 
-Hur långt en chunk är laddad. Bitar: 1 färdigladdad, 2 dess block tickar, 4 dess entiteter tickar. Bit 8 betyder att en plugin har pausat den med `live_chunk_pause`, sedan 1.47.
+Hur långt en chunk är laddad. Bitar: 1 färdigladdad, 2 dess block tickar, 4 dess entiteter tickar. Bit 8 betyder att någon plugin har pausat den med `live_chunk_pause`, sedan 1.47. Den kan även vara satt för en chunk som inte är laddad, så kontrollera bit 1 för att veta om den är laddad, inte om svaret är 0.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2388,7 +2388,7 @@ Resultat: `u32`. 0 när inget skydd hindrar pluginen från att ändra något i v
 
 ## live_chunk_pause
 
-Pausar en chunk, eller låter den fortsätta, från början av världens nästa tick. En pausad chunk är fortfarande inläst, och spelare kan se den, gå i den och ändra den. Men dess entiteter, blockentiteter, schemalagda tickar och slumpmässiga tickar står stilla, som bortom simuleringsavståndet. Det som rider på eller åker i något fortsätter eller står stilla med det som bär det, men spelare fortsätter alltid och kan kliva av. Inga mobbar dyker upp där, varken naturligt eller som patruller, phantoms, katter, belägringar eller vandrande handlare. Mobbarna som finns där despawnar inte, men räknas fortfarande mot mobbtaken. När den fortsätter har dess schemalagda tickar och trattarnas nedkylning lika lång tid kvar som förut, även om den sparades eller laddades ur under tiden, och en tick som schemalades under pausen väntar hela sin fördröjning. Det fungerar även för en chunk som inte är inläst än. En chunk fortsätter när ingen plugin har den pausad. Skydd från `world_guards_set` hindrar inte en paus. Pauser sparas inte. De finns kvar när ett anrop från pluginen misslyckas och när den laddas om, så låt det som den nya versionen kanske inte vill ha pausat fortsätta vid `stop`. De upphör när pluginen inaktiveras eller tas bort.
+Pausar en chunk, eller låter den fortsätta, från början av världens nästa tick. En pausad chunk är fortfarande inläst, och spelare kan se den, gå i den och ändra den. Men dess entiteter, blockentiteter, schemalagda tickar och slumpmässiga tickar står stilla, som bortom simuleringsavståndet. Inget i den knuffas, varken av det som stöter i det eller av explosioner. Det som rider på eller åker i något fortsätter eller står stilla med det som bär det, men spelare fortsätter alltid och kan kliva av. Inga mobbar dyker upp där, varken naturligt eller som patruller, phantoms, katter, belägringar eller vandrande handlare. Mobbarna som finns där despawnar inte, men räknas fortfarande mot mobbtaken. När den fortsätter har dess schemalagda tickar och trattarnas nedkylning lika lång tid kvar som förut, även om den sparades eller laddades ur under tiden, och en tick som schemalades under pausen väntar hela sin fördröjning. Det fungerar även för en chunk som inte är inläst än. En plugin kan ha upp till 65 536 chunkar i varje värld pausade, inlästa eller inte, och en till ger `budget_exceeded`. En chunk fortsätter när ingen plugin har den pausad. Skydd från `world_guards_set` hindrar inte en paus. Pauser sparas inte. De finns kvar när ett anrop från pluginen misslyckas och när den laddas om, så låt det som den nya versionen kanske inte vill ha pausat fortsätta vid `stop`. De upphör när pluginen inaktiveras eller tas bort.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

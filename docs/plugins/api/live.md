@@ -249,7 +249,7 @@ Returns 0 on success.
 
 ## live_chunk_state
 
-How far a chunk is loaded. Bits: 1 fully loaded, 2 its blocks tick, 4 its entities tick, 8 a plugin paused it with `live_chunk_pause`, since 1.47.
+How far a chunk is loaded. Bits: 1 fully loaded, 2 its blocks tick, 4 its entities tick, 8 any plugin paused it with `live_chunk_pause`, since 1.47. Bit 8 can be set on a chunk that isn't loaded, so to know whether one is, test bit 1 and not whether the result is 0.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2388,7 +2388,7 @@ Result: `u32`. 0 where no guard keeps the plugin from changing anything in the w
 
 ## live_chunk_pause
 
-Pauses a chunk, or resumes it, from the start of the world's next tick. A paused chunk stays loaded and players still see it, walk in it and change it, but its entities, block entities, scheduled ticks and random ticks stand still, as beyond the simulation distance. What rides something goes on or stands still with what carries it, but players always go on, and can get off. No mobs spawn in it naturally or as patrols, phantoms, cats, sieges or wandering traders. Its own mobs don't despawn, but still count towards the mob caps. Once it's resumed, its scheduled ticks and its hoppers' cooldowns have as long left as they had, also if it was saved or unloaded meanwhile, and a tick scheduled meanwhile waits its whole delay. It works for a chunk that isn't loaded yet too. A chunk goes on once no plugin has it paused. Guards set with `world_guards_set` don't stop a pause. Pauses aren't saved. They stay when a call of the plugin fails and when it's reloaded, so resume at `stop` what the new version may not want paused. They end when the plugin is disabled or removed.
+Pauses a chunk, or resumes it, from the start of the world's next tick. A paused chunk stays loaded and players still see it, walk in it and change it, but its entities, block entities, scheduled ticks and random ticks stand still, as beyond the simulation distance. Nothing in it is pushed, by what bumps into it or by an explosion. What rides something goes on or stands still with what carries it, but players always go on, and can get off. No mobs spawn in it naturally or as patrols, phantoms, cats, sieges or wandering traders. Its own mobs don't despawn, but still count towards the mob caps. Once it's resumed, its scheduled ticks and its hoppers' cooldowns have as long left as they had, also if it was saved or unloaded meanwhile, and a tick scheduled meanwhile waits its whole delay. It works for a chunk that isn't loaded yet too. A plugin can have at most 65,536 chunks of a world paused, loaded or not, and one more returns `budget_exceeded`. A chunk goes on once no plugin has it paused. Guards set with `world_guards_set` don't stop a pause. Pauses aren't saved. They stay when a call of the plugin fails and when it's reloaded, so resume at `stop` what the new version may not want paused. They end when the plugin is disabled or removed.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
