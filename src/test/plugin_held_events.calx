@@ -1,0 +1,276 @@
+/// What a plugin with `hold_tick` hears of in a tick that it has held up for long (D3013), natively and on
+/// Wasmtime: all of it, but for what comes again by itself. A join, a broken block, a click, a dropped item, a
+/// hit, a closed inventory and another world are all told, and its repeating task runs, while moves and the
+/// tick's end wait. Once plugins have held the tick up for as long as they may, nothing more starts in it,
+/// what a handler could have refused is refused, and the log says so once a minute. After that all is as before.
+module test.plugin_held_events
+
+import plugin.isolation.{HOLD_ALL_NS}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{entries, why}
+import plugin.wasm.{WasmConfig}
+import protocol.play.{ServerboundClientTickEnd, ServerboundContainerClick, ServerboundContainerClose, ServerboundMovePlayerPos, ServerboundPlayerAction}
+import protocol.state.{State}
+import server.i18n.{Locale}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import test.support.hostile.{Rig, load_vanilla_data, open_server_with_plugins, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, run_child}
+import world.digging.{DROP_ITEM, START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+// Says what it hears of. While there's a block at 1 200 1, the start of each tick takes long.
+const HEARS: str = #"
+import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, ServerCtx}
+import calcite.attrs.{every, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "hears", api: "1.60")
+pub struct Hears {
+    starts: Starts
+    ends: Ends
+    joins: Joins
+    breaks: Breaks
+    clicks: Clicks
+    drops: Drops
+    hits: Hits
+    closes: Closes
+    changes: Changes
+    moves: Moves
+    turns: Turns
+}
+
+fn turn(times: i64) -> i64 {
+    var n: i64 = 1
+    for i in 0i64..times { n = (n * 6364136223846793005 + i) ^ (n >> 7) }
+    return n | 1
+}
+
+fn say(ctx: ServerCtx, what: str) ! AbiError { try ctx.log(LOG_LEVEL_INFO, String(what)) }
+
+@on("tick_start")
+pub fn starts(ctx: ServerCtx, _e: Event) ! AbiError {
+    let w = try ctx.world_by_name("minecraft:overworld")
+    // Its chunk isn't there before someone's near.
+    let state = match ctx.block_get(w, BlockPos { x: 1, y: 200, z: 1 }) {
+        ok(found) => found,
+        err(e) => {
+            try say(ctx, e.name())
+            return
+        },
+    }
+    if try ctx.block_state_name(state) == "minecraft:air" { return }
+    if turn(20000000) != 0 { try say(ctx, "slow") }
+}
+
+@on("tick_end")
+pub fn ends(ctx: ServerCtx, _e: Event) ! AbiError { try say(ctx, "end") }
+
+@on("player_join")
+pub fn joins(ctx: ServerCtx, _e: Event) ! AbiError { try say(ctx, "join") }
+
+@on("block_break")
+pub fn breaks(ctx: ServerCtx, _e: Event) ! AbiError { try say(ctx, "break") }
+
+@on("inventory_click")
+pub fn clicks(ctx: ServerCtx, _e: Event) ! AbiError { try say(ctx, "click") }
+
+@on("item_drop")
+pub fn drops(ctx: ServerCtx, _e: Event) ! AbiError { try say(ctx, "drop") }
+
+@on("entity_damage")
+pub fn hits(ctx: ServerCtx, _e: Event) ! AbiError { try say(ctx, "hit") }
+
+@on("inventory_close")
+pub fn closes(ctx: ServerCtx, _e: Event) ! AbiError { try say(ctx, "close") }
+
+@on("player_change_world")
+pub fn changes(ctx: ServerCtx, _e: Event) ! AbiError { try say(ctx, "world") }
+
+@on("player_move")
+pub fn moves(ctx: ServerCtx, _e: Event) ! AbiError { try say(ctx, "move") }
+
+@every(1)
+pub fn turns(ctx: ServerCtx) ! AbiError { try say(ctx, "turn") }
+"#
+
+const MAY: str = "\"events\", \"world_write\", \"whole_world\", \"hold_tick\""
+// Under what the slow start of a tick takes on any machine.
+const SHORT_NS: u64 = 1000000
+// A plain click, which takes the stack or puts it down.
+const PICKUP: i32 = 0
+
+fn started(dir: String, runtime: String) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("hears")] }
+    settings.hold_start_ns = SHORT_NS
+    settings.wasm = if runtime == "wasm" { some(WasmConfig { allow_download: true }) } else { none }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    var vanilla = load_vanilla_data()
+    vanilla.world.settings.command_spam_threshold_seconds = 0
+    host.bind_registries(vanilla.registries.copy())
+    let net = Net.new()!
+    let srv = open_server_with_plugins(vanilla, net, host, join(dir, "world"))
+    let port = srv.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+}
+
+fn asked(rig: mut Rig, line: str) -> String {
+    rig.server.rcon(String(line))
+    return rig.server.rcon_reply()
+}
+
+struct Heard {
+    lines: List<String> = []
+    unheard: List<(String, u64)> = []
+}
+
+fn heard(rig: mut Rig) -> Heard {
+    var out = Heard {}
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            match n {
+                Notice.Log(_, _, text) => out.lines.push(text.copy()),
+                Notice.Faulted(f) => panic("{f.plugin} {f.handler}: {f.message}"),
+                Notice.Unheard(id, first, more) => {
+                    assert(id == "hears", id)
+                    out.unheard.push((first.copy(), more))
+                },
+                _ => {},
+            }
+        }
+    }
+    return out
+}
+
+fn times(lines: List<String>, what: str) -> usize { return lines.filter(|l| l == what).len() }
+
+fn is_stone(rig: mut Rig) -> bool { return asked(mut rig, "execute if block 10 -60 8 minecraft:stone").contains("passed") }
+
+// A broken block, a dropped item, a click in the inventory, a close and a step, sent in one go, and
+// what the plugin says of them and of a hit.
+fn deeds(rig: mut Rig, at: usize, z: f64) -> Heard {
+    _ = asked(mut rig, "setblock 10 -60 8 minecraft:stone")
+    _ = asked(mut rig, "item replace entity Ann hotbar.0 with minecraft:dirt 9")
+    rig.accept_pending(at)
+    rig.tick_n(2)
+    _ = heard(mut rig)
+    rig.send(at, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 10, y: -60, z: 8 }, direction: 1u8, sequence: 1 }, State.Play))
+    rig.send(at, packet(ServerboundPlayerAction { action: DROP_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    rig.send(at, packet(ServerboundContainerClick { container_id: 0, state_id: 0, slot: 20, button: 0, input: PICKUP, rest: [0, 0] }, State.Play))
+    rig.send(at, packet(ServerboundContainerClose { container_id: 0 }, State.Play))
+    // Last, as a step that's refused sends the player back.
+    rig.send(at, packet(ServerboundMovePlayerPos { x: 8.5, y: -60.0, z: z, flags: 1 }, State.Play))
+    rig.send(at, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick_n(3)
+    return heard(mut rig)
+}
+
+fn exercise(dir: String, runtime: String) {
+    var rig = started(dir, runtime)
+    let ann = rig.join("Ann")
+    for line in ["tp Ann 8.5 -60 8.5", "gamemode survival Ann", "attribute Ann minecraft:block_break_speed base set 1024"] { _ = asked(mut rig, line) }
+    rig.tick_n(3)
+    rig.accept_pending(ann)
+    rig.tick_n(80)
+    _ = heard(mut rig)
+    // In quick ticks it hears of everything. A busy machine may hold any of them back for longer than this
+    // test lets it, so this part has the usual second.
+    if let d = mut rig.server.driver.value { d.host.settings.hold_start_ns = 1000000000 }
+    let quick = deeds(mut rig, ann, 8.6)
+    for what in ["move", "break", "drop", "click", "close", "turn", "end"] { assert(times(quick.lines, what) > 0, "{runtime}: no {what} in quick ticks: {quick.lines}") }
+    assert(not is_stone(mut rig))
+    if let d = mut rig.server.driver.value { d.host.settings.hold_start_ns = SHORT_NS }
+
+    // Now each tick starts with a call that takes longer than plugins may hold it up before what comes again
+    // is left out.
+    _ = asked(mut rig, "setblock 1 200 1 minecraft:gold_block")
+    rig.tick_n(2)
+    let slow = deeds(mut rig, ann, 8.7)
+    assert(times(slow.lines, "slow") >= 3, "each tick is slow: {slow.lines}")
+    for what in ["break", "drop", "click", "close"] { assert(times(slow.lines, what) == times(quick.lines, what), "{runtime}: {what} in slow ticks: {slow.lines}, not as in quick ones: {quick.lines}") }
+    assert(times(slow.lines, "turn") >= 3, "its task runs in each tick: {slow.lines}")
+    assert(times(slow.lines, "move") == 0 and times(slow.lines, "end") == 0, "what comes again waits: {slow.lines}")
+    assert(not is_stone(mut rig), "the block is broken")
+    rig.accept_pending(ann)
+    let bob = rig.join("Bob")
+    let came = heard(mut rig).lines
+    assert(times(came, "join") == 1, "{runtime}: a join after a slow start: {came}")
+    rig.console("gamemode creative Bob")
+    rig.console("damage Ann 1 minecraft:generic")
+    rig.console("execute in minecraft:the_nether run tp Bob 8.5 100 8.5")
+    rig.tick_n(3)
+    rig.accept_pending(bob)
+    rig.tick_n(3)
+    let went = heard(mut rig)
+    assert(times(went.lines, "hit") > 0 and times(went.lines, "world") == 1, "{runtime}: a hit and another world: {went.lines}")
+    assert(slow.unheard.is_empty() and went.unheard.is_empty(), "nothing is missed")
+
+    // Where plugins have held each tick up for as long as they may once it has begun, no more starts.
+    if let d = mut rig.server.driver.value { d.host.settings.hold_all_ns = SHORT_NS * 2 }
+    let over = deeds(mut rig, ann, 8.8)
+    for what in ["move", "break", "drop", "click", "close", "end"] { assert(times(over.lines, what) == 0, "{runtime}: {what} past the end: {over.lines}") }
+    assert(times(over.lines, "slow") >= 3, "each tick has its own time: {over.lines}")
+    assert(is_stone(mut rig), "what the plugin could have refused is refused")
+    var told = over.unheard.copy()
+    for _ in 0..30 {
+        rig.console("damage Ann 0.1 minecraft:generic")
+        rig.tick()
+        told.extend(heard(mut rig).unheard)
+    }
+    assert(told.len() == 1 and told[0].0 == "block_break" and told[0].1 >= 1, "one line for it all: {told}")
+    let shown = entries(Notice.Unheard("hears", told[0].0.copy(), 3), Locale.En, 60)
+    assert(shown[0].message == "Plugin hears didn't get 4 calls, the first of them {told[0].0}: plugins had held the server up in a tick for as long as they may.", shown[0].message)
+
+    // And after that everything's told again.
+    if let d = mut rig.server.driver.value {
+        d.host.settings.hold_all_ns = HOLD_ALL_NS
+        d.host.settings.hold_start_ns = 1000000000
+    }
+    _ = asked(mut rig, "setblock 1 200 1 minecraft:air")
+    rig.tick_n(2)
+    rig.accept_pending(ann)
+    let again = deeds(mut rig, ann, 8.9)
+    for what in ["move", "break", "drop", "click", "close", "turn", "end"] { assert(times(again.lines, what) == times(quick.lines, what), "{runtime}: {what} afterwards: {again.lines}") }
+    // The rest of what never came is said a minute after the first line.
+    rig.tick_n(1200)
+    let later = heard(mut rig).unheard
+    assert(later.len() == 1, "the others are told of later: {later}")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    println("{runtime} hears of all that comes once, after a slow start too")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_HELD_EVENTS_DIR") {
+        exercise(dir, "native")
+        return
+    }
+    let prebuilt = variable("CALCITE_HELD_EVENTS_FIXTURES")
+    let publish = "CALCITE_BUILD_HELD_EVENTS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["hears"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "hears", HEARS, MAY, runtime == "wasm", "1.60"), "building hears needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+            remove_dir_all(dir)!
+        } else if runtime == "native" {
+            // A native plugin's library stays with the process that loaded it.
+            run_child("plugin_held_events", "CALCITE_HELD_EVENTS_DIR", dir)
+        } else {
+            exercise(dir.copy(), String(runtime))
+            remove_dir_all(dir)!
+        }
+    }
+    println("ok")
+}

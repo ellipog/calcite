@@ -147,17 +147,20 @@ pub const HOLD_TICK_MS: i32 = LOAD_BUDGET_MS
 /// How long the loading calls of such plugins may take in a tick, all together, where the server runs with players on
 /// and the hang restart leaves room for it: a reload's `on_unload`, `on_load` and `on_reload` are all in one (D2993).
 pub const HOLD_RELOAD_MS: i32 = 15000
-/// How long such plugins may have held a tick up, all together, before none of them starts another
-/// call in it. A call that has started isn't cut short for what others took.
+/// How long such plugins may have held a tick up, all together, before what comes again by itself waits for the
+/// next one: `loader.comes_again`. A call that has started isn't cut short for what others took.
 pub const HOLD_START_NS: u64 = 1000000000
+/// How long plugins may have held a tick up, all together and on the real clock, before none of those with
+/// `hold_tick` starts another call in it (D3013).
+pub const HOLD_ALL_NS: u64 = 15000000000
 /// How long one has to hold a tick up for the log to say so: a whole tick.
 pub const HELD_UP_NS: u64 = 50000000
 
 /// The seconds without a tick from which the limits above fit under the hang restart as they are. Of
 /// fewer, each gets its share: a fifth for a plugin that may hold the tick up, half as long again on a
-/// busy machine; a twenty-fifth for others like it to have started before; and three fifths for
-/// waiting. That's under the whole. A live instance's `start` has two fifths, as it comes once: a
-/// tick is over the whole only if that runs out and plugins wait as long as they may in it too.
+/// busy machine; and three fifths for what all of them did before it and what any of them waits for, with
+/// a twenty-fifth more for what they did first (D3013). That's under the whole. A live instance's `start` has
+/// two fifths, as it comes once: a tick is over the whole only if that runs out after the rest of that time.
 const HANG_ROOM: i32 = 25
 
 /// How many seconds without a tick end the server, 0 for never: `crash-hang-seconds`, or
@@ -188,6 +191,11 @@ pub fn quiet_reload_ms(max_tick_ms: i64) -> i32 {
 /// `HOLD_START_NS` on such a server.
 pub fn hold_start_ns(hang_seconds: i32) -> u64 {
     return if hang_seconds <= 0 or hang_seconds >= HANG_ROOM { HOLD_START_NS } else { u64.wrap(hang_seconds) * (HOLD_START_NS / u64.wrap(HANG_ROOM)) }
+}
+
+/// `HOLD_ALL_NS` on such a server: three fifths of `hang_seconds`.
+pub fn hold_all_ns(hang_seconds: i32) -> u64 {
+    return if hang_seconds <= 0 or hang_seconds >= HANG_ROOM { HOLD_ALL_NS } else { u64.wrap(hang_seconds) * (HOLD_ALL_NS / u64.wrap(HANG_ROOM)) }
 }
 
 /// `TICK_WAIT_NS` on such a server.
@@ -943,9 +951,14 @@ pub struct Guard {
     input_ns: u64? = none
     // What its calls on the tick budget were charged in this tick.
     tick: SharedCalls = SharedCalls()
-    /// Whether it starts no more calls in this tick, as plugins that may hold it up have held it for
-    /// long enough (CAL-2839).
+    /// Whether what comes again by itself waits for the next tick, as plugins that may hold this one up
+    /// have held it for a while (CAL-2839), and whether its next call is such a one.
     pub waits: bool = false
+    pub again: bool = false
+    /// Whether it starts no more calls in this tick: plugins have held it for as long as they may (D3013),
+    /// or the host puts this one off.
+    pub over: bool = false
+    pub put_off: bool = false
     /// Whether the plugin has been handed a message this tick.
     pub mailed: bool = false
     /// Whether messages of it waited for this tick, as it had no time left for them in the last one.
@@ -1764,6 +1777,7 @@ impl Guard {
     pub fn new_tick(mut self, cutoff_ns: u64 = 0) {
         self.wasm_timing = none
         self.waits = false
+        self.over = false
         self.mailed = false
         self.behind = false
         self.live_spent = false
@@ -1843,6 +1857,10 @@ impl Guard {
                 self.client_open_excluded_cpu = 0
             }
             return start
+        }
+        if self.has_each() {
+            if budget == Budget.Tick { self.tick = SharedCalls() }
+            if budget == Budget.Outbound { self.outbound = SharedCalls() }
         }
         if budget == Budget.Tick { self.tick.begin(self.call_clock, start) }
         if budget == Budget.Outbound { self.outbound.begin(self.call_clock, start) }
@@ -1955,7 +1973,10 @@ impl Guard {
         return self.call_clock.charge(s, ns, read: true, excluded_cpu: excluded_cpu)
     }
 
+    /// Whether its calls have spent less than `percent` of a tick's time. One whose calls each have all of
+    /// that has some left for as long as it starts any.
     pub fn tick_below_percent(self, percent: u64) -> bool {
+        if self.has_each() { return not self.over }
         return self.tick.spent_ns < u64.wrap(self.budgets.tick_ms) * 10000 * percent
     }
 
@@ -1992,13 +2013,20 @@ impl Guard {
         return if self.starts_live { self.budgets.live_start_ms } else { self.budgets.live_ms }
     }
 
+    // Whether each of its calls has a tick's whole time, whatever it did before in the tick, as on Paper: it may
+    // hold the tick up, and its operator gave it no less by name (D3013).
+    fn has_each(self) -> bool {
+        return self.budgets.holds and self.budgets.tick_ms >= self.budgets.hold_ms
+    }
+
     /// The milliseconds a call on `budget` may take now.
     pub fn budget_ms(self, budget: Budget) -> i64 {
-        if self.waits {
-            match budget {
-                Budget.Tick | Budget.Outbound | Budget.Client | Budget.Packet => return 0,
-                _ => {},
-            }
+        match budget {
+            Budget.Tick | Budget.Outbound | Budget.Client | Budget.Packet => {
+                if self.over or self.put_off or (self.waits and self.again) { return 0 }
+                if self.has_each() { return i64(self.budgets.tick_ms) }
+            },
+            _ => {},
         }
         return match budget {
             Budget.Tick => {
@@ -2035,7 +2063,7 @@ impl Guard {
     /// have left of theirs (CAL-1967), and on `Budget.Outbound` what its tick's calls have left
     /// (CAL-2072).
     pub fn backstop_left_ns(self, budget: Budget) -> u64 {
-        if budget != Budget.Tick and budget != Budget.Outbound { return self.wall_ns(budget, self.left_ns(budget)) }
+        if (budget != Budget.Tick and budget != Budget.Outbound) or self.has_each() { return self.wall_ns(budget, self.left_ns(budget)) }
         let all = self.wall_ns(budget, u64.wrap(self.budgets.tick_ms) * 1000000)
         let wall = if budget == Budget.Tick { self.tick.wall_ns } else { self.outbound.wall_ns }
         return if wall >= all { 0 } else { all - wall }
@@ -2065,7 +2093,7 @@ impl Guard {
 
     /// The nanoseconds a call on `budget` may take now.
     pub fn left_ns(self, budget: Budget) -> u64 {
-        if budget == Budget.Tick or budget == Budget.Outbound {
+        if (budget == Budget.Tick or budget == Budget.Outbound) and not self.has_each() {
             let total = u64.wrap(self.budgets.tick_ms) * 1000000
             let spent = if budget == Budget.Tick { self.tick.spent_ns } else { self.outbound.spent_ns }
             return if spent >= total { 0 } else { total - spent }

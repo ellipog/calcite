@@ -48,7 +48,7 @@ import plugin.async_io.{Completion, IoTape, MemoryTape}
 import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
 import plugin.abi_v1.{STATUS_PENDING}
-import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE}
+import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_MOB_MOVE, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, EVENT_VEHICLE_TICK}
 import plugin.service_host.{Broadcast, Departures, GivenLine, LiveInputs, ServerFacts, ServiceHost, ServiceUndo, Snapshot}
 import plugin.services.{Delivery, Finder, Firing, Follows, MAX_BEHIND, MAX_BEHIND_BYTES, MAX_RETAINED, MAX_RETAINED_BYTES, Message, Place, PostSnapshot, Scheduled, Scheduler, SchedulerSnapshot, Target, loading_chunk}
 import plugin.callbacks.{answer_ok}
@@ -92,7 +92,7 @@ import world.brain.{BrainEdit, BrainTable}
 import world.mob.{species_named}
 import world.paths.{PathTable}
 import world.states.{StateCodec}
-import plugin.isolation.{Budget, CLOCK_CELLS, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, FrameAbout, FrameCall, Guard, LIVE_ROOT, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop, HELD_UP_NS, HOLD_RELOAD_MS, HOLD_START_NS, HOLD_TICK_MS}
+import plugin.isolation.{Budget, CLOCK_CELLS, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, FrameAbout, FrameCall, Guard, LIVE_ROOT, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop, HELD_UP_NS, HOLD_ALL_NS, HOLD_RELOAD_MS, HOLD_START_NS, HOLD_TICK_MS}
 import plugin.data_folder.{TICK_WAIT_NS}
 import plugin.db_copy.{CopyAsk, CopyEnd}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate, unfollowed_at}
@@ -205,10 +205,13 @@ pub struct Settings {
     /// How many milliseconds a plugin with `hold_tick` has in a tick, `isolation.hold_tick_ms` of
     /// `crash-hang-seconds` (CAL-2839).
     pub hold_ms: i32 = HOLD_TICK_MS
-    /// How long such plugins may have held a tick up before none of them starts another call in it,
+    /// How long such plugins may have held a tick up before what comes again by itself waits for the next,
     /// and how long a tick may wait for plugins' files and chunks: `isolation.hold_start_ns` and
     /// `tick_wait_ns` of the same.
     pub hold_start_ns: u64 = HOLD_START_NS
+    /// How long plugins may have held it up before none of those with `hold_tick` starts another call in
+    /// it at all: `isolation.hold_all_ns` (D3013).
+    pub hold_all_ns: u64 = HOLD_ALL_NS
     /// How many milliseconds the loading calls of such plugins have in a tick with players on, and with nobody on:
     /// `isolation.hold_reload_ms` and `quiet_reload_ms` (D2993).
     pub reload_ms: i32 = HOLD_RELOAD_MS
@@ -533,6 +536,10 @@ pub enum Notice {
     /// ticks since the last such line, the milliseconds they took in all, and the handler that took
     /// longest with its milliseconds. At most once in ten seconds per plugin.
     HeldTick(String, u64, u64, String, u64)
+    /// Calls of a plugin with `hold_tick` never came, as plugins had held the tick up for as long as they
+    /// may (D3013): its ID, what the first was for, and how many more there were. At most once a minute per
+    /// plugin.
+    Unheard(String, String, u64)
     /// A plugin's TCP port is open, or it may not listen there (D2950).
     Port(PortNote)
     /// A plugin asked for `hold_tick` and wasn't granted it: its ID and its budget in a tick, which
@@ -2420,6 +2427,9 @@ fn service_grace_ns(plugin: Plugin) -> u64 {
     return SERVICE_GRACE_NS
 }
 
+// The real clock, which the time the machine holds the thread back counts on too (calx_rt.h).
+extern "C" fn cx_clock_ns() -> u64
+
 // The fuel the thread's call has left, -1 where it has no budget: in a host function, the calling
 // plugin's (calx_rt.h).
 extern "C" fn cx_fuel_left() -> i64
@@ -3318,6 +3328,35 @@ struct HeldUp {
     longest_ns: u64 = 0
     handler: String = String()
     told: u64? = none
+}
+
+// The calls of such a plugin that never came: what the first was for, how many more there were, and
+// the tick the log last said so in (D3013).
+struct Missed {
+    plugin: String
+    first: String = String()
+    more: u64 = 0
+    told: u64? = none
+}
+
+// Whether the event `event` comes again by itself, and the next one says the same. Only such a one is
+// skipped for a plugin with `hold_tick` once a tick has been held up for a second, as nothing is lost
+// with it (D3013).
+fn comes_again(event: u32) -> bool {
+    return match event {
+        // Who walks on moves again in the next tick, from where they are then. A move that a handler
+        // could have refused is refused, so they come to the same place again.
+        EVENT_PLAYER_MOVE => true,
+        // So does a mob, and every one that moves has one in every tick.
+        EVENT_MOB_MOVE => true,
+        // A client asks again with the next letter, and a list of suggestions changes nothing.
+        EVENT_TAB_COMPLETE => true,
+        // Every tick has them, and they tell only which one it is.
+        EVENT_TICK_START | EVENT_TICK_END => true,
+        // Every boat and minecart has one in every tick, moving or not, which tells only which it is.
+        EVENT_VEHICLE_TICK => true,
+        _ => false,
+    }
 }
 
 // How many times the usual fuel for a millisecond such a plugin has.
@@ -4457,6 +4496,13 @@ pub struct PluginHost {
     // What that was when the hang guard last heard from the server, till the next tick starts.
     held_heard: u64? = none
     held_up: SortedMap<String, HeldUp> = SortedMap<String, HeldUp>()
+    // The same time on the real clock, without what was waited, and what loading calls and live instances
+    // took, each with what it was when the hang guard last heard (D3013).
+    worked_ns: u64 = 0
+    worked_heard: u64? = none
+    beside_ns: u64 = 0
+    beside_heard: u64? = none
+    missed: SortedMap<String, Missed> = SortedMap<String, Missed>()
     // The plugins granted `whole_world` that a reload put in place, by ID, with the version each
     // replaced, till their `on_reload` is called (CAL-2839).
     entering: List<(String, String)> = []
@@ -7127,7 +7173,7 @@ impl PluginHost {
         return shared
     }
 
-    pub fn call(mut self, i: usize, handler: String, fired_in: u32, asked: Budget, kind: u32, subject: u64, input: List<u8>, slot: usize = SLOT_BY_KIND, tick_limited: bool = true) -> Outcome {
+    pub fn call(mut self, i: usize, handler: String, fired_in: u32, asked: Budget, kind: u32, subject: u64, input: List<u8>, slot: usize = SLOT_BY_KIND, tick_limited: bool = true, again: bool = false) -> Outcome {
         // While one plugin's call loads a chunk, what the chunk sets off calls none: what they'd do
         // would be made under that call's hands, and it's vanilla's rules till it returns (CAL-2839).
         if self.calling or i >= self.plugins.len() or not self.calls_run(i) {
@@ -7221,6 +7267,12 @@ impl PluginHost {
         // that may hold a tick up (CAL-2676).
         let holds = self.plugins[i].guard.budgets.holds and budget != Budget.Load and budget != Budget.Worldgen and budget != Budget.Live
         let since = if holds { some(self.held_stamp()) } else { none }
+        let beside = budget == Budget.Live or (budget == Budget.Load and self.running)
+        let real_since = if holds or beside { some(self.real_stamp()) } else { none }
+        if holds {
+            self.plugins[i].guard.again = again or slot == SLOT_SUGGEST or (kind == CALL_KIND_EVENT and comes_again(u32.wrap(subject)))
+            self.plugins[i].guard.over = self.held_for() >= self.settings.hold_all_ns
+        }
         self.calling = true
         if scope == SCOPE_LIVE { self.living = some(i) }
         if budget == Budget.Load {
@@ -7243,6 +7295,8 @@ impl PluginHost {
             let (wall, held) = self.held_since(start, out.nanos)
             self.note_held(i, handler, wall, held)
         }
+        if let start = real_since { self.note_real(start, beside) }
+        if holds and kind != CALL_KIND_TASK and self.plugins[i].guard.over and self.out_of_time(i, out) and not self.plugins[i].guard.again { self.note_missed(id, handler) }
         if not tick_limited { _ = self.plugins[i].guard.swap_tick_cutoff(saved_cutoff) }
         if kind == CALL_KIND_RPC or kind == CALL_KIND_CALLBACK or kind == CALL_KIND_LIVE or (kind == CALL_KIND_PROVIDER and scope == SCOPE_WORLDGEN) {
             out.output = plugin_output(self.plugins[i])
@@ -8912,8 +8966,8 @@ impl PluginHost {
     }
 
     // Notes that a call of `handler` in plugin `i`, which may hold the tick up, took `wall`, its
-    // files included, of which `ns` is its doing. No other such plugin starts a call once they've
-    // taken long enough together (CAL-2839).
+    // files included, of which `ns` is its doing. Once they've taken long enough together, what comes again
+    // by itself waits for the next tick (CAL-2839).
     fn note_held(mut self, i: usize, handler: String, wall: u64, taken: u64) {
         self.held_ns += wall
         // The time between two ticks that it was given is nobody's.
@@ -8934,12 +8988,62 @@ impl PluginHost {
         }
     }
 
+    // The real time now, what the machine holds the thread back for too, and how long this tick has waited.
+    fn real_stamp(self) -> (u64, u64) {
+        let now = if self.call_clock.is_set() { self.call_clock.now() } else { unsafe { cx_clock_ns() } }
+        return (now, if let s = self.services { s.value.folders.waited_so_far() } else { 0 })
+    }
+
+    // Counts a call that began at `start`, without what it waited, which is counted already. `beside` is one
+    // of a live instance's or a loading one.
+    fn note_real(mut self, start: (u64, u64), beside: bool) {
+        let (now, waited) = self.real_stamp()
+        let ns = now.saturating_sub(start.0).saturating_sub(waited.saturating_sub(start.1))
+        if beside { self.beside_ns += ns } else { self.worked_ns += ns }
+        self.say_worked()
+    }
+
+    // Leaves less to wait for in this tick the longer plugins have worked in it.
+    fn say_worked(mut self) {
+        let ns = (self.worked_ns + self.beside_ns).saturating_sub(self.settings.hold_start_ns)
+        if let s = mut self.services { s.value.folders.worked_ns = ns }
+    }
+
+    // How long plugins have held this tick up in all, on the real clock: what they worked and waited.
+    fn held_for(self) -> u64 {
+        return self.worked_ns + self.beside_ns + (if let s = self.services { s.value.folders.waited_so_far() } else { 0 })
+    }
+
+    // Notes that plugin `id` never had a call of `handler` that won't come again.
+    fn note_missed(mut self, id: String, handler: String) {
+        var m = self.missed.remove(id) ?? Missed { plugin: id.copy() }
+        if m.first.is_empty() { m.first = handler.copy() } else { m.more += 1 }
+        self.missed.insert(id.copy(), m)
+    }
+
+    // As a tick starts, says which plugins had calls that never came.
+    fn tell_missed(mut self) {
+        if self.missed.is_empty() { return }
+        var due = List<Notice>()
+        for m in mut self.missed.values() {
+            let recent = if let at = m.told { self.permission_tick.wrapping_sub(at) < 1200 } else { false }
+            if m.first.is_empty() or recent { continue }
+            due.push(Notice.Unheard(m.plugin.copy(), m.first.copy(), m.more))
+            m.first = String()
+            m.more = 0
+            m.told = some(self.permission_tick)
+        }
+        self.notices.extend(due)
+    }
+
     /// Says the hang guard has heard from the server, or is about to with no plugin called before. The
     /// limits on how long plugins may hold it up count from here to the next time, so a command from
     /// RCON between two ticks and the tick after it share them (CAL-2839). Where nobody says so, they
     /// count from tick to tick.
     pub fn tick_heard(mut self) {
         self.held_heard = some(self.held_ns)
+        self.worked_heard = some(self.worked_ns)
+        self.beside_heard = some(self.beside_ns)
         if let s = mut self.services { s.value.folders.heard() }
     }
 
@@ -8968,6 +9072,10 @@ impl PluginHost {
     fn tell_held(mut self) {
         self.loading_ns = 0
         self.held_ns = if let before = self.held_heard.take() { self.held_ns.saturating_sub(before) } else { 0 }
+        self.worked_ns = if let before = self.worked_heard.take() { self.worked_ns.saturating_sub(before) } else { 0 }
+        self.beside_ns = if let before = self.beside_heard.take() { self.beside_ns.saturating_sub(before) } else { 0 }
+        self.say_worked()
+        self.tell_missed()
         if self.held_up.is_empty() { return }
         var due = List<Notice>()
         for h in mut self.held_up.values() {
@@ -10477,10 +10585,9 @@ impl PluginHost {
         // of others, so it's told of its faults.
         let keeps_up = not (self.late_crowded and self.plugins[i].guard.behind)
         let puts_off = keeps_up and self.plugins[i].guard.mailed and not self.plugins[i].guard.waits and not self.plugins[i].guard.tick_below_percent(90)
-        if puts_off { self.plugins[i].guard.waits = true }
-        let out = self.call(i, "message", scope, Budget.Tick, CALL_KIND_MESSAGE, u64(d.message.channel), d.message.payload)
-        // Only what was set here, as the call itself can use up the time for holding the tick.
-        if puts_off { self.plugins[i].guard.waits = false }
+        self.plugins[i].guard.put_off = puts_off
+        let out = self.call(i, "message", scope, Budget.Tick, CALL_KIND_MESSAGE, u64(d.message.channel), d.message.payload, again: true)
+        self.plugins[i].guard.put_off = false
         if out.ran { self.plugins[i].guard.mailed = true }
         self.clear_region()
         if self.out_of_time(i, out) { self.hold(d) }
@@ -10514,7 +10621,8 @@ impl PluginHost {
         let firing = if let s = mut self.services { s.value.take_for_play(task, self.awaiting_play) } else { none }
         let f = firing else return
         if self.fire_taken(f) { return }
-        if let s = mut self.services { s.value.scheduler.put_back(f) }
+        let holds = if let i = self.find(f.plugin) { self.plugins[i].guard.budgets.holds } else { false }
+        if let s = mut self.services { s.value.scheduler.put_back(f, soon: holds) }
     }
 
     // False where this tick had no time left for the task.
@@ -10528,7 +10636,8 @@ impl PluginHost {
         }
         if not bound { return true }
         let scope = if f.follows == Follows.Global { SCOPE_GLOBAL } else { SCOPE_REGION }
-        let out = self.call(i, "task", scope, Budget.Tick, CALL_KIND_TASK, u64(f.callback), f.captures)
+        // One that runs once waits. One that repeats would lose a whole turn, which on Paper it never does.
+        let out = self.call(i, "task", scope, Budget.Tick, CALL_KIND_TASK, u64(f.callback), f.captures, again: f.period == 0)
         self.clear_region()
         return not self.out_of_time(i, out)
     }

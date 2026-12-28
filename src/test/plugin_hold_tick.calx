@@ -10,7 +10,7 @@ module test.plugin_hold_tick
 import plugin.abi_v1.{CAP_HOLD_TICK}
 import plugin.capabilities.{Budgets, DEFAULT_HEAP_MB, HOLD_HEAP_MB, Policy, WASM_STACK, capability_bit}
 import plugin.data_folder.{TICK_WAIT_NS}
-import plugin.isolation.{Budget, FRAME_BACKSTOP_NS, Guard, HOLD_START_NS, HOLD_TICK_MS, backstop_ns, hang_limit, hold_start_ns, hold_tick_ms, tick_wait_ns}
+import plugin.isolation.{Budget, FRAME_BACKSTOP_NS, Guard, HOLD_ALL_NS, HOLD_START_NS, HOLD_TICK_MS, backstop_ns, hang_limit, hold_all_ns, hold_start_ns, hold_tick_ms, tick_wait_ns}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{entries, why}
 import plugin.service_host.{LiveInputs}
@@ -270,8 +270,12 @@ fn exercise(dir: String, runtime: String) {
     let between = typed(mut rig, "slow:spin {millions / 2}")
     assert(between.contains("spun true at true"), between)
     rig.tick()
+    if let d = mut rig.server.driver.value { d.host.settings.hold_all_ns = 1000000 }
     let early = typed(mut rig, "slow:quick")
-    assert(not early.contains("quick at"), "a second call before the hang guard heard: {early}")
+    assert(not early.contains("quick at"), "a second call before the hang guard heard, past what plugins may take in all: {early}")
+    if let d = mut rig.server.driver.value { d.host.settings.hold_all_ns = HOLD_ALL_NS }
+    let second = typed(mut rig, "slow:quick")
+    assert(second.contains("quick at true"), "it has its call all the same before that: {second}")
     rig.server.sweep(rig.now)
     rig.tick()
     let next = typed(mut rig, "slow:quick")
@@ -324,8 +328,12 @@ fn policy() {
     // and what the files of the data folder may take.
     assert(hold_tick_ms(25) == HOLD_TICK_MS and hold_tick_ms(0) == HOLD_TICK_MS and hold_tick_ms(600) == HOLD_TICK_MS and hold_tick_ms(3) == 600)
     assert(hold_start_ns(25) == HOLD_START_NS and hold_start_ns(0) == HOLD_START_NS and tick_wait_ns(25) == TICK_WAIT_NS and tick_wait_ns(0) == TICK_WAIT_NS)
+    assert(hold_all_ns(25) == HOLD_ALL_NS and hold_all_ns(0) == HOLD_ALL_NS and hold_all_ns(600) == HOLD_ALL_NS and hold_all_ns(5) == 3000000000)
     for seconds in 1..=120 {
-        let longest = u64.wrap(hold_tick_ms(seconds)) * 1500000 + hold_start_ns(seconds) + tick_wait_ns(seconds)
+        // The last call starts before the end of what they have in all, and may wait for what's left of that and
+        // the second that isn't taken off it.
+        assert(tick_wait_ns(seconds) <= hold_all_ns(seconds))
+        let longest = u64.wrap(hold_tick_ms(seconds)) * 1500000 + hold_start_ns(seconds) + hold_all_ns(seconds)
         assert(longest * 100 <= u64.wrap(seconds) * 1000000000 * 95, "crash-hang-seconds = {seconds}: plugins may hold the server up for {longest} ns")
     }
     // `max-tick-time` ends the server as well, where that's less, and is in milliseconds.
@@ -373,11 +381,31 @@ fn policy() {
     g.new_tick(1)
     other.new_tick(1)
     assert(g.call_cutoff_ns(Budget.Tick) == 0 and g.call_ms(Budget.Tick) == 5000 and other.call_ms(Budget.Tick) == 0)
-    // Once such plugins have held the tick for long enough, its next call waits for the next one.
+    // Once such plugins have held the tick for a while, its calls for what comes again wait for the next one,
+    // and the others each have all their time, whatever it spent before (D3013).
+    let all_of_them = [Budget.Tick, Budget.Client, Budget.Outbound, Budget.Packet]
     g.waits = true
-    assert(g.call_ms(Budget.Tick) == 0 and g.call_ms(Budget.Client) == 0 and g.call_ms(Budget.Load) == i64(HOLD_TICK_MS))
+    g.again = true
+    for budget in all_of_them { assert(g.call_ms(budget) == 0) }
+    assert(g.call_ms(Budget.Load) == i64(HOLD_TICK_MS))
+    g.again = false
+    for budget in all_of_them {
+        assert(g.settle("held", budget, true, 5000, some(0), none, 3000000000).fault == none)
+        assert(g.call_ms(budget) == 5000 and g.left_ns(budget) == 5000000000, "each call has its own")
+    }
+    // Past what they have in all, none starts.
+    g.over = true
+    for budget in all_of_them { assert(g.call_ms(budget) == 0) }
     g.new_tick(0)
     assert(g.call_ms(Budget.Tick) == 5000)
+    // One whose operator gave it less by name shares that among its calls, as every plugin without `hold_tick` does.
+    for budgets in [named, Budgets {}] {
+        var shares = Guard.new("shares", budgets, 5, 60, native: false)!
+        let ms = i64(budgets.tick_ms)
+        assert(shares.call_ms(Budget.Tick) == ms)
+        assert(shares.settle("shares", Budget.Tick, true, ms, some(0), none, u64.wrap(ms) * 1000000 - 2000000).fault == none)
+        assert(shares.call_ms(Budget.Tick) <= 2, "{ms} ms for all its calls together")
+    }
 }
 
 pub fn main() {
