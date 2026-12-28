@@ -7,7 +7,7 @@ description: Calcite のプラグイン API の仕組み。呼び出し規約、
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-バージョン 1.46。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
+バージョン 1.51。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
 
 Calcite とプラグインの間の安定したフラットな ABI です。ネイティブプラグインは `calcite_v1_bind` に渡されたホストテーブルを使い、WASM プラグインは `calcite_v1` モジュールから同じ関数をインポートします。引数は単純な C と WASM の値に限られます。整数、浮動小数点数、64 ビットハンドル、コンテキストトークン、プラグイン自身のメモリを指すポインターと長さの組です。
 
@@ -49,7 +49,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | [タスク](task.md) | 所有者に追従してリージョン間を移動する遅延タスクと繰り返しタスク。 |
 | [メッセージ](message.md) | 同じプラグインのインスタンス間や別のプラグインに送るメッセージ。バリアで決まった順序で配信します (D16、D50)。 |
 | [サービス](service.md) | あるプラグインがエクスポートし、他のプラグインが呼び出す型付きサービス。ネイティブでも WASM でも使えます。 |
-| [カスタムレジストリ](registry.md) | プラグインのロード時、ワールドのロード前に登録する追記専用のカスタムレジストリエントリー。 |
+| [カスタムレジストリ](registry.md) | プラグインは読み込み時に項目を登録します。同期レジストリの新しい ID は既存の ID の後に続きます。再読み込みの規則は `registry_register` と `recipe_register` を参照してください。 |
 | [プロバイダー関数](provider.md) | ゲームシステムをラップまたは置き換えるクレームと、次のプロバイダーやバニラ実装の呼び出し。 |
 | [ワールド生成](worldgen.md) | ワールド生成コンテキストにおけるチャンク段階のセクション、高さマップ、エンティティ、ブロックエンティティ。 |
 | [仮想オブジェクト](virtual.md) | 指定したプレイヤーにパケットだけで表示するオブジェクト。 |
@@ -200,7 +200,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 
 | 権限 | インポート |
 | --- | --- |
-| `events` | `event_subscribe`, `event_lookup`, `event_subscribe_filtered` |
+| `events` | `event_subscribe`, `event_lookup`, `event_subscribe_filtered`, `event_set_required` |
 | `commands` | `command_register` |
 | `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `player_move_by`, `crafting_transfer`, `world_guards_read` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |

@@ -7,11 +7,11 @@ description: Dodawaj własne bloki, przedmioty, receptury i inne wpisy wtyczki p
 
 Wygenerowano za pomocą tools/gen_plugin_abi.calx na podstawie plugins/api/v1/calcite_v1.toml. Nie edytuj.
 
-Własne wpisy rejestrów, które można jedynie dopisywać podczas ładowania wtyczki, przed wczytaniem świata.
+Wtyczka rejestruje wpisy podczas ładowania. Nowe identyfikatory trafiają na koniec synchronizowanych rejestrów. Zasady ponownego ładowania opisano przy `registry_register` i `recipe_register`.
 
 ## registry_register
 
-Dodaje wpis do rejestru przed wczytaniem świata. Wpisy można tylko dopisywać. Są zapisywane według identyfikatora z przestrzenią nazw, dzięki czemu pozostają w światach po aktualizacji wtyczki.
+Rejestruje wpis podczas wczytywania wtyczki. Świat zapisuje jego identyfikator z przestrzenią nazw. Przy ustawieniu `reconfigure` ta sama wtyczka może ponownie zadeklarować przedmiot ze zgodnymi zmianami wartości domyślnych, `swings` lub `breaks_blocks` i zachować uchwyt.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

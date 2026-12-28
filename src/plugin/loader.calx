@@ -78,13 +78,12 @@ import plugin.abi_v1.{Location, Uuid as PluginUuid, Vec3}
 import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
 import plugin.host.{BanChange, CallAside, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, WorldChange, WorldRow}
 import plugin.restore.{RestoreRequest}
-import plugin.host.{Fare, MAX_CALL_EDITS}
+import plugin.host.{Fare, MAX_CALL_EDITS, SPARED_SHIFT}
 import world.edits.{EditJob, JOB_BYTES}
 import world.guards.{GuardBox, GuardSet, Guards}
 import world.goal_names.{edit_name}
 import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
 import world.brain.{BrainEdit, BrainTable}
-import world.mob.{species_named}
 import world.paths.{PathTable}
 import world.states.{StateCodec}
 import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, FrameAbout, FrameCall, Guard, LIVE_ROOT, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop, HELD_UP_NS, HOLD_START_NS, HOLD_TICK_MS}
@@ -4407,9 +4406,11 @@ pub struct PluginHost {
     deadline_watch: Shared<DeadlineWatch>? = none
 }
 
-// Observe-only handlers cannot stop a break, including when they fail.
+// Whether breaks stop with a plugin subscribed at `mask`, once it's disabled. Observe-only
+// handlers cannot stop a break, including when they fail, and a plugin can say of its others that
+// breaks go on without them (CAL-3444).
 fn mining_guard(mask: u32) -> bool {
-    return mask & ((1u32 << PRIORITY_OBSERVE) - 1) != 0
+    return mask & ~(mask >> SPARED_SHIFT) & ((1u32 << PRIORITY_OBSERVE) - 1) != 0
 }
 
 fn mining_check(event: u32) -> bool {
@@ -5839,11 +5840,11 @@ impl PluginHost {
         for r in self.bindings.goal_edits.value {
             let i = usize(r.plugin)
             if i >= self.plugins.len() or not self.plugins[i].enabled { continue }
-            let species = species_named(r.target) else continue
+            let (key, species) = self.bindings.custom.value.mob_key(r.target) else continue
             if r.targets {
-                put_goal_edit(mut targets, species, r)
+                put_goal_edit(mut targets, key, species, r)
             } else {
-                put_goal_edit(mut goals, species, r)
+                put_goal_edit(mut goals, key, species, r)
             }
         }
         var table = GoalTable()
@@ -5874,9 +5875,9 @@ impl PluginHost {
                 table.blocks.push((r.state, r.path_type))
                 continue
             }
-            let species = species_named(r.target) else continue
-            if not table.maluses.contains(species) { table.maluses.insert(species, List<(u8, f32)>()) }
-            table.maluses[species].push((r.path_type, r.malus))
+            let (key, _) = self.bindings.custom.value.mob_key(r.target) else continue
+            if not table.maluses.contains(key) { table.maluses.insert(key, List<(u8, f32)>()) }
+            table.maluses[key].push((r.path_type, r.malus))
         }
         return table
     }
@@ -7720,6 +7721,8 @@ impl PluginHost {
                 let (plugin, mask) = self.events[at][i]
                 if let wanted = only { if wanted != plugin { continue } }
                 if mask & bit == 0 { continue }
+                // Its plugin is disabled, and it said breaks go on without it (CAL-3444).
+                if mining_check(event) and not self.plugins[plugin].enabled and not mining_guard(mask & (bit | (bit << SPARED_SHIFT))) { continue }
                 // A tick ends once for the whole server, not once for each region (CAL-2839).
                 if event == EVENT_TICK_END and scope == SCOPE_REGION and self.plugins[plugin].whole() { continue }
                 if let n = notice {
@@ -7733,7 +7736,7 @@ impl PluginHost {
                     let kind = self.event_kind(event, entity, current) else continue
                     if not kinds.has(kind) { continue }
                 }
-                let target = if mask == bit { u64(event) } else { u64(event) | ((u64(priority) + 1) << 32) }
+                let target = if mask & ((1u32 << SPARED_SHIFT) - 1) == bit { u64(event) } else { u64(event) | ((u64(priority) + 1) << 32) }
                 let observe = priority == PRIORITY_OBSERVE
                 var call_input = current.copy()
                 var snapshot: (AbiHandle, Shared<List<Tag?>>)? = none
@@ -11696,15 +11699,16 @@ fn every_mob(targets: Map<String, Claim>) -> bool {
     return c.ops & WORKER_COMBAT_OPS & COMBAT_RUNS != 0
 }
 
-// The goal edit `r` of the mob type `species` added to what `edits` holds for that type and
-// selector (CAL-1853).
-fn put_goal_edit(edits: mut Map<i32, GoalEdits>, species: i32, r: GoalEditReg) {
-    if not edits.contains(species) { edits.insert(species, GoalEdits { species: species, namer: edit_name }) }
+// The goal edit `r` of the mob type listed by `key`, `Mob.kind_key`, added to what `edits` holds for
+// that type and selector (CAL-1853). Its goals are named as those of `species`, for a plugin's type
+// its base (CAL-3391).
+fn put_goal_edit(edits: mut Map<i32, GoalEdits>, key: i32, species: i32, r: GoalEditReg) {
+    if not edits.contains(key) { edits.insert(key, GoalEdits { species: species, namer: edit_name }) }
     if r.kind == GOAL_EDIT_REMOVE {
-        edits[species].removals.push(GoalRemoval { name: r.name.copy(), priority: r.priority })
+        edits[key].removals.push(GoalRemoval { name: r.name.copy(), priority: r.priority })
     } else if r.kind == GOAL_EDIT_MOVE {
-        edits[species].moves.push(GoalMove { name: r.name.copy(), priority: r.priority, to: r.to })
+        edits[key].moves.push(GoalMove { name: r.name.copy(), priority: r.priority, to: r.to })
     } else {
-        edits[species].added.push(GoalAdded { goal: PluginGoal { plugin: r.plugin, handle: r.handle }, priority: r.priority, flags: r.flags, every_tick: r.every_tick })
+        edits[key].added.push(GoalAdded { goal: PluginGoal { plugin: r.plugin, handle: r.handle }, priority: r.priority, flags: r.flags, every_tick: r.every_tick })
     }
 }
