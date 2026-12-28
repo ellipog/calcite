@@ -65,6 +65,8 @@ Um programa que aceita uma solicitação e fecha a conexão sem responder está 
 
 O mesmo vale para quem chega quando já há tantas conexões quantas pode haver. Um `EventSource` de uma página desiste de vez ao receber um 503, então faça a página abrir outro depois de alguns segundos.
 
+Se um programa responder com um status fora do intervalo de 100 a 599, o visitante recebe um 502 no lugar.
+
 Os [pacotes de recursos](resource-packs.md) ficam na mesma porta e vêm primeiro. Eles são pedidos pelo SHA-1, então não atrapalham.
 
 ## O que o programa recebe {#what-the-program-gets}
