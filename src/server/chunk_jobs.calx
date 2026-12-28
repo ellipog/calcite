@@ -8301,17 +8301,15 @@ struct LevelReceipt {
 fn level_answer(s: mut GenState, k: i64, gen: u64, stored: bool) -> bool {
     if gen == 0 { return not s.level_receipts.contains(k) }
     if gen == HANDOVER_BIT {
-        // A save made while still held can answer an INIT_LEFT. It
-        // never answers an unload waiting for its own save or a full
-        // chunk finished while the old encode was still out.
-        if s.level_receipts.contains(k) or s.full_unwritten.contains(k) or s.finished.contains(k) { return false }
-        if s.init_held.contains(k) {
-            // These replies have no sequence. A success can belong to
-            // an older write, so remember the refusal until unload.
-            if not stored { s.init_held.insert(k, false) }
-            return true
-        }
-        return s.init_saved.get(k) == some(false)
+        // A held save never answers a full chunk's write.
+        if s.full_unwritten.contains(k) or s.finished.contains(k) { return false }
+        let held = s.init_held.contains(k)
+        // This save can replace a previous unload in the IO queue. Its
+        // receipt may never get an answer. Keep the refusal with the held
+        // copy, since an unnumbered success can belong to an older save.
+        if held and not stored { s.init_held.insert(k, false) }
+        if s.level_receipts.contains(k) { return false }
+        return held or s.init_saved.get(k) == some(false)
     }
     let handed = gen - HANDOVER_BIT
     if let waiting = s.level_receipts.get(k) {
@@ -9067,6 +9065,20 @@ fn a_refused_save_while_held_needs_a_late_write_on_unload() {
             assert(s.late.contains(k) == (what == INIT_LEFT and refused))
             assert(s.parking.contains(k) == (what == INIT_GONE))
         }
+
+        // The level gets the chunk back and replaces the first unload's
+        // pending write. Only the held save gets a reply.
+        var pending = GenState { sched: none, to_tasks: none, to_io: io.sender(), workers: 1, began: unsafe { Instant.now() } }
+        pending.init_held.insert(k, true)
+        pending.handed.insert(k, 1)
+        out.take_in(mut pending, GenIn.InitOnly(pos, INIT_GONE, 1, 0))
+        pending.init_held.insert(k, true)
+        pending.handed.insert(k, 2)
+        out.take_in(mut pending, if refused { GenIn.Written([], [(k, HANDOVER_BIT, ParkFailure.Store("test write failure"))]) } else { GenIn.Written([(k, HANDOVER_BIT)], []) })
+        assert(pending.parking.contains(k) and pending.level_receipts[k].handed == 1)
+        out.take_in(mut pending, GenIn.InitOnly(pos, INIT_LEFT, 2, 0))
+        assert(pending.late.contains(k) == refused)
+        assert(not pending.parking.contains(k) and not pending.level_receipts.contains(k))
     }
 }
 
@@ -9078,6 +9090,7 @@ fn finishing_leaves_the_full_save_in_charge() {
     let io = Receiver<Ask>()
     let done = Receiver<Done>()
     var out = GenOut { done: done.sender(), waker: net.waker()! }
+    let whole = SavedChunk { chunk: Shared(Chunk.new(BlockStates.new([1], [1], 1), 0, 1, 0)), sources: none, sky: [], block: [], lighted: false, whole: true, fresh: true, rest: some(PackedRest.of(ChunkRest.empty(1))) }
     for receipt in [HANDOVER_BIT, handover_gen(1)] {
         for early in [false, true] {
             var s = GenState { sched: none, to_tasks: none, to_io: io.sender(), workers: 1, began: unsafe { Instant.now() }, stage_nanos: [0, 0, 0, 0, 0, 0] }
@@ -9085,8 +9098,7 @@ fn finishing_leaves_the_full_save_in_charge() {
             s.handed.insert(k, 1)
             out.take_in(mut s, GenIn.InitOnly(pos, INIT_GONE, 1, 2))
             if early { out.take_in(mut s, GenIn.Written([(k, receipt)], [])) }
-            let whole = SavedChunk { chunk: Shared(Chunk.new(BlockStates.new([1], [1], 1), 0, 1, 0)), sources: none, sky: [], block: [], lighted: false, whole: true, fresh: true, rest: some(PackedRest.of(ChunkRest.empty(1))) }
-            out.take_in(mut s, GenIn.Finished(0, pos.x, pos.z, whole, 0, List<Entry>()))
+            out.take_in(mut s, GenIn.Finished(0, pos.x, pos.z, whole.copy(), 0, List<Entry>()))
             out.take_in(mut s, GenIn.AskDone(1))
             if not early { out.take_in(mut s, GenIn.Written([(k, receipt)], [])) }
             assert(not s.init_saved.contains(k) and not s.parking.contains(k))
@@ -9095,6 +9107,16 @@ fn finishing_leaves_the_full_save_in_charge() {
             assert(not s.full_unwritten.contains(k) and not s.finished.contains(k))
         }
     }
+
+    // A full chunk handed back to a reader can still need a write.
+    // The spawn search can also keep it after the write has finished.
+    var held = GenState { sched: none, to_tasks: none, to_io: io.sender(), workers: 1, began: unsafe { Instant.now() } }
+    held.init_held.insert(k, true)
+    held.full_unwritten.insert(k, true)
+    assert(not level_answer(mut held, k, HANDOVER_BIT, true))
+    _ = held.full_unwritten.remove(k)
+    held.finished.insert(k, whole)
+    assert(not level_answer(mut held, k, HANDOVER_BIT, true))
 }
 
 @test
