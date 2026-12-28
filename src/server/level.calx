@@ -5490,6 +5490,8 @@ pub struct Level {
     pub changes: ChangeLog = ChangeLog()
     /// The changes plugins refuse here, which a worker's view shares; none without any.
     pub guards: Shared<Guards>? = none
+    /// Ordered block kind, table prefix and plugin ID. No world or player scans.
+    pub loot_rules: Shared<List<(String, String, String)>>? = none
     /// Which of the plugins' guards and watches these are, as the host counts them.
     pub protected_as: u64 = 0
     /// The edits plugins queued.
@@ -5730,6 +5732,7 @@ impl Level {
         // (CAL-2203). The facts above have the claimed blocks hooked.
         v.set_rule_claims(self.rule_claims.copy())
         v.set_guards(self.guards.copy())
+        v.loot_rules = self.loot_rules.copy()
         v.void_air_state = self.void_air_state
         v.place = self.place.copy()
         v.game_time = self.game_time
@@ -6218,6 +6221,7 @@ impl Level {
         worker.terrain_trial_failed = false
         worker.terrain_trial = some((owners, loan))
         worker.set_guards(self.guards.copy())
+        worker.loot_rules = self.loot_rules.copy()
         // Plugins can change a block's callbacks between waves.
         worker.weather_hit_blocks.clear()
     }
@@ -7561,6 +7565,7 @@ impl Level {
         }
         v.value.strict_rules = self.strict_rules
         v.value.set_guards(self.guards.copy())
+        v.value.loot_rules = self.loot_rules.copy()
         // A command between waves can move the border without editing terrain.
         v.value.place.border_min_x = self.place.border_min_x
         v.value.place.border_min_z = self.place.border_min_z
@@ -36992,6 +36997,7 @@ impl MobLight for Level {
         let Env { facts: f, .. } = shared.value
         // The item codecs as the network shares them, since it holds its own while the entities
         // tick (CAL-317).
+        if self.loot_reserved(f, x, y, z) { return none }
         let shared_codecs = self.shared_items.copy() else return none
         let now = self.block_state(x, y, z) else return none
         let state = picked ?? now
@@ -42758,9 +42764,73 @@ impl Level {
     }
 }
 
+impl Level {
+    fn template_owner(self, saved: Tag) -> String? {
+        let rules = self.loot_rules else return none
+        let Tag.Compound(fields) = saved else return none
+        let Tag.Str(kind) = fields.find("id") else return none
+        let Tag.Str(raw) = fields.find("LootTable") else return none
+        // Match the same default namespace and validation as loot_table_of.
+        let ok(id) = Identifier.read_codec(raw.copy()) else return none
+        let table = id.to_string()
+        if let items = fields.find("Items") {
+            let Tag.List(stacks) = items else return none
+            if not stacks.is_empty() { return none }
+        }
+        var owner: String? = none
+        for (block, prefix, plugin) in rules.value {
+            if kind != block or not table.starts_with(prefix) { continue }
+            // Overlapping claims keep the table closed regardless of load order.
+            if let old = owner { if old != plugin { return some(String()) } }
+            owner = some(plugin.copy())
+        }
+        return owner
+    }
+
+    /// A mixed double chest stays ordinary. If the neighbour is not loaded
+    /// we cannot establish that it is mixed, so do not let automation unpack it.
+    pub fn loot_owner(self, f: Facts, x: i32, y: i32, z: i32) -> String? {
+        if self.loot_rules == none or not self.block_entity_has(x, y, z, "LootTable") { return none }
+        let saved = self.block_entity_tag(x, y, z) else return none
+        let owner = self.template_owner(saved) else return none
+        let state = self.block_state(x, y, z) else return some(owner)
+        if f.block_entity_kind(f.block(state)) != some(String("minecraft:chest")) { return some(owner) }
+        let ok(neighbour) = chest_connected_pos(f, state, x, y, z) else return some(owner)
+        let (ox, oy, oz) = neighbour else return some(owner)
+        if not self.is_loaded(ox, oy, oz) { return some(owner) }
+        let ok(parts) = chest_parts(f, self, state, x, y, z, true) else return some(owner)
+        let pair = parts else return some(owner)
+        if pair.len() != 2 { return some(owner) }
+        let other = self.block_entity_tag(ox, oy, oz) else return none
+        let mate = self.template_owner(other) else return none
+        if mate != owner { return some(String()) }
+        return some(owner)
+    }
+}
+
 // What a block's shape and its survival read and change in the level (D324): its blocks, where
 // their chunks are full; its ticks, each due in the delay vanilla gives it; and its light.
 impl BlockAccess for Level {
+    fn loot_reserved(self, f: Facts, x: i32, y: i32, z: i32) -> bool {
+        return self.loot_owner(f, x, y, z) != none
+    }
+
+    fn reserved_template(self, f: Facts, saved: Tag, state: u32, x: i32, y: i32, z: i32) -> bool {
+        if self.template_owner(saved) == none { return false }
+        if f.block_entity_kind(f.block(state)) != some(String("minecraft:chest")) { return true }
+        let ok(neighbour) = chest_connected_pos(f, state, x, y, z) else return true
+        let (ox, oy, oz) = neighbour else return true
+        if not self.is_loaded(ox, oy, oz) { return true }
+        // A stale half next to unrelated storage is not a mixed double.
+        // The source itself may already be gone on this removal path.
+        let mate = self.block_state(ox, oy, oz) else return true
+        if f.block(state) != f.block(mate) or f.get_name(state, "facing") != f.get_name(mate, "facing") { return true }
+        let ok(back) = chest_connected_pos(f, mate, ox, oy, oz) else return true
+        if back != some((x, y, z)) { return true }
+        let other = self.block_entity_tag(ox, oy, oz) else return true
+        return self.template_owner(other) != none
+    }
+
     fn has_power_rule(self) -> bool {
         return self.power_claimed or not self.kept_signals.is_empty()
     }

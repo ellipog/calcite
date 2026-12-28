@@ -302,6 +302,10 @@ Un jugador hizo clic en un contenedor abierto o en su inventario, incluidos los 
 | `button` | `i32` | no | El botón del ratón o la tecla de la barra rápida. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | no | La acción del clic. |
 | `carried` | `item` | no | La pila en el cursor, omitida si está vacía. Opcional. |
+| `reserved_view` | `i64` | no | El número de vista del menú reservado que solo permite retirar objetos. Desde la versión 1.62. Opcional. |
+| `reserved_by` | `str` | no | El plugin propietario de esta vista reservada. Desde la versión 1.62. Opcional. |
+| `loot_prepare` | `bool` | no | Vale `true` en la segunda llamada, que solo recibe el propietario una vez superadas las demás comprobaciones. Desde la versión 1.62. Opcional. |
+| `loot_approve` | `bool` | sí | Solo el propietario puede aprobar el clic. Debe indicar `true` en ambas llamadas y puede retirar la aprobación con `false`. Desde la versión 1.62. Opcional. |
 
 ## container_open
 
@@ -316,6 +320,9 @@ Un jugador está abriendo un contenedor.
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `pos` | `block_pos` | no | El bloque del contenedor. Se omite si no tiene bloque, como el contenedor de una entidad. Opcional. |
 | `inventory` | [`handle:inventory`](README.md#handles) | no | El inventario del contenedor. |
+| `reserved_by` | `str` | no | El plugin que reservó este contenedor aún sin abrir. Desde la versión 1.62. Opcional. |
+| `loot_action` | [`enum:LootAction`](types.md#lootaction) | sí | Solo el propietario puede solicitar botín nuevo o retomar una vista guardada. Con `none` retira la solicitud. Desde la versión 1.62. Opcional. |
+| `loot_result` | [`enum:LootAction`](types.md#lootaction) | no | Solo el propietario recibe el resultado. Con `resume` el inventario está vacío y con `roll` contiene el nuevo botín. Desde la versión 1.62. Opcional. |
 
 ## container_close
 

@@ -206,7 +206,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"player_mined"`、`"player_break_result"` | `mine_as_player` |
 | `"virtual_menu"` | `virtual` |
 
-既定では、サーバー管理者が拒否しない限り、サーバーはマニフェストが要求する権限を付与します。`require-trusted-plugins=true` の場合、`action_audit`、`protect_mining`、`mining_observer`、`visibility_control`、`mine_as_player`、`mine_from_origin` は、`trusted-plugins` にあるプラグインでも、それぞれ `plugins/capabilities.toml` の `grant` が必要です。[権限](capabilities-and-budgets.md#capabilities)を参照してください。
+既定では、サーバー管理者が拒否しない限り、サーバーはマニフェストが要求する権限を付与します。`require-trusted-plugins=true` の場合、`action_audit`、`protect_mining`、`mining_observer`、`visibility_control`、`reserved_loot`、`mine_as_player`、`mine_from_origin` は、`trusted-plugins` にあるプラグインでも、それぞれ `plugins/capabilities.toml` の `grant` が必要です。[権限](capabilities-and-budgets.md#capabilities)を参照してください。
 
 ## イベント {#events}
 
@@ -349,10 +349,10 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 | `"item_pickup_committed"` | いいえ | `player`, `record` |
 | `"world_restore_result"` | いいえ | `request`, `world`, `record` |
 | `"item_consumed"` | はい | `player`, `item` |
-| `"inventory_click"` | はい | `player`, `inventory`, `slot`, `button`, `action`, `carried`? |
+| `"inventory_click"` | はい | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `reserved_view`?, `reserved_by`?, `loot_prepare`?, `loot_approve`*? |
 | `"recipe_book_place"` | はい | `player`, `inventory`, `recipe`, `all` |
 | `"virtual_menu"` | いいえ | `uuid`, `view`, `key`, `phase`, `size`, `player`?, `slot`?, `button`?, `action`?, `carried`?, `inventory`? |
-| `"container_open"` | はい | `player`, `pos`?, `inventory` |
+| `"container_open"` | はい | `player`, `pos`?, `inventory`, `reserved_by`?, `loot_action`*?, `loot_result`? |
 | `"container_close"` | いいえ | `player`, `inventory` |
 | `"craft_item"` | はい | `player`, `recipe`, `result`*, `grid`, `width`, `batch`, `action`, `button` |
 | `"player_crafted"` | いいえ | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
@@ -627,7 +627,33 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 `"item_drop"` は、プレイヤーが手、バンドル、カーソル、メニューのスロットからスタックを捨てる前に発火します。クリエイティブも対象です。クリックの場合は `"inventory_click"` で許可された後に発火します。キャンセルすると元のアイテムを残し、メニューを再送します。クリエイティブで新しく作るアイテムをキャンセルしても、インベントリには何も追加しません。`item` を編集すると地面に落ちるスタックが変わります。元の場所からは当初の個数を取り出します。死亡時のドロップとメニューを閉じたときの返却は別の処理です。ハンドラーが元のスロットに同じアイテムを書き戻した場合も、サーバーは保留中のドロップを取り消します。メニューのクリックでは、処理結果を書き戻すプレイヤーの全スロットが対象です。
 
-`"container_open"` はルートテーブルからアイテムが生成された後、メニューを開く前に発火します。チェスト付きトロッコなど、ブロックでないコンテナでは `pos` はありません。`inventory` ハンドルはそのハンドラー内だけで有効です。`inventory_size` と `inventory_get` で読み取れます。ブロックのコンテナ、エンダーチェスト、インベントリ付きの乗り物では、プレイヤーがスペクテイターでなければ観測専用でないハンドラーは `inventory_set` も使えます。後続のハンドラーは保留中の変更を参照できますが、変更はメニューが開いた場合にだけ適用されます。キャンセルするとメニューは開かず、プレイヤーのインベントリが再同期され、生成済みのアイテムはそのまま残ります。
+通常のコンテナでは、`"container_open"` はルートテーブルからアイテムが生成された後、メニューを開く前に発火します。チェスト付きトロッコなど、ブロックでないコンテナでは `pos` はありません。`inventory` ハンドルはそのハンドラー内だけで有効です。`inventory_size` と `inventory_get` で読み取れます。ブロックのコンテナ、エンダーチェスト、インベントリ付きの乗り物では、プレイヤーがスペクテイターでなければ観測専用でないハンドラーは `inventory_set` も使えます。後続のハンドラーは保留中の変更を参照できますが、変更はメニューが開いた場合にだけ適用されます。キャンセルするとメニューは開かず、プレイヤーのインベントリが再同期され、生成済みのアイテムはそのまま残ります。
+
+**戦利品の予約（API 1.62）。** `plugin.toml` のトップレベルで `reserved_loot` 権限を要求し、ルールを 1～32 件指定します。各ルールにはブロックエンティティ ID と、末尾が `/` のルートテーブルのディレクトリを指定します。
+
+```toml
+api_version = "1.62"
+capabilities = ["events", "virtual", "world_write", "persistence", "reserved_loot"]
+reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraft:chests/"]
+```
+
+ルールに一致し、まだアイテムが入っていないチェストと樽が予約の対象です。ホッパーやホッパー付きトロッコではアイテムを出し入れできません。ラージチェストの両側が読み込まれていて片側だけが一致する場合は、通常どおり共有されます。同じ種類のブロックで複数のプラグインが予約するルートテーブルのディレクトリが重なる場合や、予約したプラグインに開く操作を承認できる `"container_open"` のハンドラーがない場合、Calcite は読み込み時に警告を出します。優先度が `Observe` のハンドラーでは承認できません。どちらの場合も、該当するコンテナは開けません。
+
+**ブロックを保護してください。** 採掘や爆発で予約済みのチェストや樽が壊れると、戦利品は一切ドロップせず、そのブロックのルートテーブルが消え、どのプレイヤーも戦利品を入手できなくなります。`"block_break"` がキャンセル可能な場合はキャンセルします。破壊を事前に拒否するには、`protect_mining` 権限で `"player_break_check"` を使います。`"explosion"` では `power` を変更せず、`blocks` から対象のブロックを除外します。
+
+API 1.62 以降、予約済みのブロックの `"container_open"` には `pos` が含まれ、`reserved_by` に予約したプラグインの ID が入ります。すべてのハンドラーに空の読み取り専用インベントリが渡されます。`loot_action` を設定できるのは予約したプラグインだけです。保存済みのビューを再開するには `LOOT_ACTION_RESUME`（1）、このプレイヤーの戦利品を抽選するには `LOOT_ACTION_ROLL`（2）を指定します。要求を取り下げるには `LOOT_ACTION_NONE`（0）に戻します。
+
+2 回目の呼び出しは予約したプラグインだけに届きます。`loot_action` と `loot_result` はいずれも列挙型 `LootAction` です。2 回目は `loot_result` に承認された操作が入ります。読み取り専用インベントリはビューを再開する場合は空で、抽選した場合は新しい戦利品が入っています。ブロックのルートテーブルは残ります。プレイヤータスクで追跡対象の仮想メニューを開いてください。予約したプラグインには、自分の予約メニューの `"container_open"` は届きません。メニューが開いたことを確認するには、`phase` が `opened` の `"virtual_menu"` を待ってください。ほかのプラグインは仮想メニューを開く操作も `"container_open"` で拒否できます。この呼び出しには `pos` が含まれず、`loot_action` の設定も不要です。
+
+既定では、予約したプラグインが追跡する取り出し専用の仮想メニュー（`take` が 0 以外で `put` が 0）のすべてがチェックの対象です。`inventory_track_virtual` に渡すキーで対象を絞るには、`plugin.toml` のトップレベルで `reserved_loot_view = 7` や `reserved_loot_view = [7, 9]` のように指定します。指定できるキーは 0 以上の整数で、1～32 個です。
+
+API 1.62 以降、これらのメニューの `"inventory_click"` では `reserved_by` と `reserved_view` を確認します。`loot_approve = true` を設定できるのは予約したプラグインだけで、両方の呼び出しで設定する必要があります。ほかのチェックを通過すると、そのプラグインだけに `loot_prepare = true` を含む 2 回目の呼び出しが届きます。承認する前に取り出しが保留中であることを記録します。どちらの呼び出しでも、処理を戻す前に `loot_approve = false` にすれば承認を取り消せます。対応する `"virtual_menu"` 通知で実際のスロットの内容を保存してから次の取り出しを許可します。
+
+予約済みのコンテナを開く際もクリックする際も、拒否された場合、承認がない場合、または拒否権を持ついずれかのハンドラーでエラーが発生した場合は、操作が中止されます。
+
+処理が集中するティックでは、予約済みのコンテナを開く操作やそのメニューでのクリック、予約したプラグインがプレイヤー向けに一度だけ実行するタスクを、Calcite が後のティックに回すことがあります。待機中の操作の順序は接続ごとに保たれます。
+
+`container_open`、`inventory_click`、`virtual_menu` の処理でプレイヤー一覧に操作した本人しかいなくてもよい場合に限り、`plugin.toml` に `inventory_events_actor_only = true` を設定します。一斉配信時にこの設定が必要なのは、そのイベントを購読する有効なプラグインだけです。
 
 `"container_close"` は、仮想メニューを含む開いたメニューを閉じるときや別のメニューに切り替えるときに 1 回発火します。切断時は `"player_quit"` より先に発火します。読み取り専用の `inventory` には閉じる時点のコンテナのスロットだけが含まれ、ハンドラーが終了すると無効になります。このハンドラーでは閉じる操作をキャンセルしたり、仮想メニューを開いたりできません。メニューを開く操作が拒否された場合や、プレイヤー自身のインベントリを閉じた場合は発火しません。
 

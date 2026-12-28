@@ -302,6 +302,10 @@ Gracz kliknął w otwartym pojemniku lub we własnym ekwipunku. Dotyczy to takż
 | `button` | `i32` | nie | Przycisk myszy lub klawisz paska szybkiego dostępu. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nie | Akcja wywołana kliknięciem. |
 | `carried` | `item` | nie | Stos trzymany na kursorze. Pole pomijane, gdy kursor jest pusty. Opcjonalne. |
+| `reserved_view` | `i64` | nie | Numer widoku zarezerwowanego menu, z którego można tylko zabierać przedmioty. Od wersji 1.62. Opcjonalne. |
+| `reserved_by` | `str` | nie | Wtyczka będąca właścicielem zarezerwowanego widoku. Od wersji 1.62. Opcjonalne. |
+| `loot_prepare` | `bool` | nie | Wartość `true` w drugim wywołaniu, które trafia tylko do właściciela po pomyślnym przejściu pozostałych kontroli. Od wersji 1.62. Opcjonalne. |
+| `loot_approve` | `bool` | tak | Tylko właściciel może zatwierdzić kliknięcie. Musi ustawić `true` w obu wywołaniach i może cofnąć zgodę, ustawiając `false`. Od wersji 1.62. Opcjonalne. |
 
 ## container_open
 
@@ -316,6 +320,9 @@ Gracz otwiera pojemnik.
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `pos` | `block_pos` | nie | Blok pojemnika. Pole pomijane dla pojemników bez bloku, np. należących do bytu. Opcjonalne. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nie | Ekwipunek pojemnika. |
+| `reserved_by` | `str` | nie | Wtyczka, która zarezerwowała ten nieotwierany jeszcze pojemnik. Od wersji 1.62. Opcjonalne. |
+| `loot_action` | [`enum:LootAction`](types.md#lootaction) | tak | Tylko właściciel może zażądać losowania lub wznowienia zapisanego widoku. Wartość `none` wycofuje żądanie. Od wersji 1.62. Opcjonalne. |
+| `loot_result` | [`enum:LootAction`](types.md#lootaction) | nie | Tylko właściciel otrzymuje wynik. Dla `resume` ekwipunek jest pusty, a dla `roll` zawiera nowe łupy. Od wersji 1.62. Opcjonalne. |
 
 ## container_close
 

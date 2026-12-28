@@ -206,7 +206,7 @@ Jeder Handler braucht `events`. Für die folgenden Ereignisse ist jeweils eine w
 | `"player_mined"`, `"player_break_result"` | `mine_as_player` |
 | `"virtual_menu"` | `virtual` |
 
-Standardmäßig gewährt der Server die im Manifest angeforderten Berechtigungen, sofern der Betreiber sie nicht verweigert. Bei `require-trusted-plugins=true` brauchen `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `mine_as_player` und `mine_from_origin` jeweils einen ausdrücklichen `grant`-Eintrag in `plugins/capabilities.toml`. Das gilt auch für Plugins in `trusted-plugins`. Siehe [Berechtigungen](capabilities-and-budgets.md#capabilities).
+Standardmäßig gewährt der Server die im Manifest angeforderten Berechtigungen, sofern der Betreiber sie nicht verweigert. Bei `require-trusted-plugins=true` brauchen `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player` und `mine_from_origin` jeweils einen ausdrücklichen `grant`-Eintrag in `plugins/capabilities.toml`. Das gilt auch für Plugins in `trusted-plugins`. Siehe [Berechtigungen](capabilities-and-budgets.md#capabilities).
 
 ## Ereignisse {#events}
 
@@ -349,10 +349,10 @@ Zu diesem Zeitpunkt sind Gegenstände mit dem Fluch des Verschwindens bereits ve
 | `"item_pickup_committed"` | Nein | `player`, `record` |
 | `"world_restore_result"` | Nein | `request`, `world`, `record` |
 | `"item_consumed"` | Ja | `player`, `item` |
-| `"inventory_click"` | Ja | `player`, `inventory`, `slot`, `button`, `action`, `carried`? |
+| `"inventory_click"` | Ja | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `reserved_view`?, `reserved_by`?, `loot_prepare`?, `loot_approve`*? |
 | `"recipe_book_place"` | Ja | `player`, `inventory`, `recipe`, `all` |
 | `"virtual_menu"` | Nein | `uuid`, `view`, `key`, `phase`, `size`, `player`?, `slot`?, `button`?, `action`?, `carried`?, `inventory`? |
-| `"container_open"` | Ja | `player`, `pos`?, `inventory` |
+| `"container_open"` | Ja | `player`, `pos`?, `inventory`, `reserved_by`?, `loot_action`*?, `loot_result`? |
 | `"container_close"` | Nein | `player`, `inventory` |
 | `"craft_item"` | Ja | `player`, `recipe`, `result`*, `grid`, `width`, `batch`, `action`, `button` |
 | `"player_crafted"` | Nein | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
@@ -627,7 +627,33 @@ Schließe das Menü mit `inventory_close_virtual(player, view)`. Verwirf die Ans
 
 `"item_drop"` läuft, bevor ein Spieler einen Stapel aus der Hand, einem Bündel, vom Mauszeiger oder aus einem Menüslot wegwirft, auch im Kreativmodus. Bei Klicks muss zuvor `"inventory_click"` den Klick zulassen. Bei einem Abbruch bleibt die Quelle unverändert und der Server sendet das Menü erneut. Im Kreativmodus entsteht der Gegenstand erst beim Abwurf. Ein Abbruch fügt also nichts zum Inventar hinzu. Mit `item` änderst du, was auf dem Boden landet. Die Quelle verliert weiterhin die ursprüngliche Menge. Beute beim Tod und beim Schließen eines Menüs zurückgegebene Gegenstände werden separat verarbeitet. Überschreibt ein Handler den Quellslot auch nur mit einem identischen Gegenstand, verwirft der Server den veralteten Abwurf. Bei einem Menüklick gilt das für alle Spielerslots, in die der Klick schreiben würde.
 
-`"container_open"` tritt nach der Auswertung einer etwaigen Beutetabelle und vor dem Öffnen des Menüs auf. Bei Behältern ohne Block, etwa einer Güterlore, fehlt `pos`. Das Handle `inventory` gilt nur während des Handlers. Lies das Inventar mit `inventory_size` und `inventory_get` aus. Bei Blockbehältern, Endertruhen und Fahrzeugen mit Inventar dürfen Handler außerhalb der Beobachterphase auch `inventory_set` verwenden, sofern der Spieler kein Zuschauer ist. Spätere Handler sehen die vorgemerkten Änderungen. Wirksam werden sie erst beim erfolgreichen Öffnen. Ein Abbruch verhindert das Öffnen und synchronisiert das Spielerinventar erneut. Bereits erzeugte Beute bleibt erhalten.
+Bei gewöhnlichen Behältern tritt `"container_open"` nach der Auswertung einer etwaigen Beutetabelle und vor dem Öffnen des Menüs auf. Bei Behältern ohne Block, etwa einer Güterlore, fehlt `pos`. Das Handle `inventory` gilt nur während des Handlers. Lies das Inventar mit `inventory_size` und `inventory_get` aus. Bei Blockbehältern, Endertruhen und Fahrzeugen mit Inventar dürfen Handler außerhalb der Beobachterphase auch `inventory_set` verwenden, sofern der Spieler kein Zuschauer ist. Spätere Handler sehen die vorgemerkten Änderungen. Wirksam werden sie erst beim erfolgreichen Öffnen. Ein Abbruch verhindert das Öffnen und synchronisiert das Spielerinventar erneut. Bereits erzeugte Beute bleibt erhalten.
+
+**Beute reservieren (API 1.62).** Fordere auf der obersten Ebene der `plugin.toml` die Berechtigung `reserved_loot` an und gib 1 bis 32 Regeln an. Jede Regel ordnet einer Blockentitäts-ID ein Beutetabellenverzeichnis mit abschließendem `/` zu.
+
+```toml
+api_version = "1.62"
+capabilities = ["events", "virtual", "world_write", "persistence", "reserved_loot"]
+reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraft:chests/"]
+```
+
+Die Reservierung gilt für passende Truhen und Fässer, in denen noch keine Gegenstände liegen. Trichter und Trichterloren können dort weder Gegenstände einlagern noch entnehmen. Sind beide Hälften einer Doppeltruhe geladen und passt nur eine davon, bleibt die Truhe gemeinsam nutzbar. Calcite warnt beim Laden, wenn sich die reservierten Beutetabellenverzeichnisse zweier Plugins für denselben Blocktyp überschneiden oder das zuständige Plugin keinen Handler für `"container_open"` hat, der das Öffnen genehmigen kann. Ein Handler mit der Priorität `Observe` kann nur zusehen. In beiden Fällen bleiben die betroffenen Behälter geschlossen.
+
+**Schütze den Block.** Wird eine reservierte Truhe oder ein reserviertes Fass abgebaut oder gesprengt, fällt keine Beute heraus und die Beutetabelle des Blocks geht für alle verloren. Brich `"block_break"` ab, wenn es möglich ist. Mit `"player_break_check"` und `protect_mining` kannst du den Abbau vorab verhindern. Entferne bei `"explosion"` den Block aus `blocks`, ohne `power` zu ändern.
+
+Seit API 1.62 enthält `"container_open"` bei einem reservierten Block die Position `pos` und in `reserved_by` die ID des zuständigen Plugins. Alle Handler sehen ein leeres, schreibgeschütztes Inventar. Nur das zuständige Plugin darf `loot_action` setzen. Wähle `LOOT_ACTION_RESUME` (1), um eine gespeicherte Ansicht wiederzuverwenden, oder `LOOT_ACTION_ROLL` (2), um die Beute für diesen Spieler auszuwürfeln. Mit `LOOT_ACTION_NONE` (0) ziehst du die Anfrage zurück.
+
+Nur das zuständige Plugin erhält einen zweiten Aufruf. Für `loot_action` und `loot_result` gilt dieselbe Aufzählung `LootAction`. Beim zweiten Aufruf steht die genehmigte Aktion in `loot_result`. Das schreibgeschützte Inventar ist bei einer gespeicherten Ansicht leer, andernfalls enthält es die neue Beute. Der Block behält seine Tabelle. Öffne ein verfolgtes virtuelles Menü in einer Aufgabe für den Spieler. Das zuständige Plugin erhält für sein eigenes reserviertes Menü nie ein `"container_open"`. Warte auf `"virtual_menu"` mit dem Wert `opened` im Feld `phase`, um sicherzugehen, dass sich das Menü geöffnet hat. Andere Plugins können das Öffnen über `"container_open"` weiterhin verhindern. Bei diesem Aufruf fehlt `pos` und es ist kein `loot_action` nötig.
+
+Standardmäßig gilt die Prüfung für alle verfolgten virtuellen Menüs des zuständigen Plugins, die nur Entnahmen zulassen (`take` ungleich null, `put` gleich null). Um sie auf bestimmte Schlüssel zu beschränken, die du an `inventory_track_virtual` übergibst, setze auf der obersten Ebene der `plugin.toml` etwa `reserved_loot_view = 7` oder `reserved_loot_view = [7, 9]`. Zulässig sind 1 bis 32 ganzzahlige Schlüssel ab null.
+
+Prüfe für diese Menüs bei `"inventory_click"` die Felder `reserved_by` und `reserved_view` (ab API 1.62). Nur das zuständige Plugin darf `loot_approve = true` setzen und muss dies bei beiden Aufrufen tun. Sobald die anderen Prüfungen bestanden sind, erhält nur dieses Plugin einen zweiten Aufruf mit `loot_prepare = true`. Vermerke die ausstehende Entnahme vor der Bestätigung. In beiden Aufrufen kannst du die Zustimmung vor der Rückkehr mit `loot_approve = false` zurückziehen. Speichere den tatsächlichen Inhalt der Slots aus der zugehörigen `"virtual_menu"`-Benachrichtigung, bevor du eine weitere Entnahme zulässt.
+
+Sowohl beim Öffnen eines reservierten Behälters als auch beim Klick verhindern ein Veto, eine fehlende Zustimmung oder ein Fehler in einem Handler mit Vetorecht die Aktion.
+
+Bei hoher Last kann Calcite das Öffnen reservierter Behälter, Klicks in den zugehörigen Menüs und einmalige Spieleraufgaben des zuständigen Plugins verschieben. Die Reihenfolge der wartenden Aktionen bleibt pro Verbindung erhalten.
+
+Setze `inventory_events_actor_only = true` in der `plugin.toml` nur, wenn `container_open`, `inventory_click` und `virtual_menu` mit dem handelnden Spieler allein in der Spielerliste auskommen. Bei einer Übertragung an mehrere Plugins müssen nur die aktivierten Plugins zustimmen, die das jeweilige Ereignis abonniert haben.
 
 `"container_close"` tritt einmal auf, wenn ein geöffnetes Menü geschlossen oder ersetzt wird, auch bei virtuellen Menüs. Bei einem Verbindungsabbruch läuft es vor `"player_quit"`. Die schreibgeschützte Momentaufnahme `inventory` enthält nur die Behälterslots zum Zeitpunkt des Schließens. Sie verfällt bei der Rückkehr des Handlers. In diesem Handler kannst du weder das Schließen verhindern noch ein virtuelles Menü öffnen. Ein abgelehnter Öffnungsversuch und das Schließen des eigenen Spielerinventars lösen das Ereignis nicht aus.
 

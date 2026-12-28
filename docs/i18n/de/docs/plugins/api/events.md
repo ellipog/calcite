@@ -302,6 +302,10 @@ Ein Spieler hat in einen geöffneten Behälter oder in sein Inventar geklickt. D
 | `button` | `i32` | nein | Die Maustaste oder Taste der Schnellzugriffsleiste. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nein | Die mit dem Klick ausgeführte Aktion. |
 | `carried` | `item` | nein | Der Stapel am Mauszeiger. Entfällt bei leerem Stapel. Optional. |
+| `reserved_view` | `i64` | nein | Die Ansichtsnummer des reservierten Menüs, das nur Entnahmen zulässt. Seit 1.62. Optional. |
+| `reserved_by` | `str` | nein | Das Plugin, dem die reservierte Ansicht gehört. Seit 1.62. Optional. |
+| `loot_prepare` | `bool` | nein | Beim zweiten Aufruf `true`. Nur der Besitzer erhält diesen Aufruf, sobald die übrigen Prüfungen erfolgreich waren. Seit 1.62. Optional. |
+| `loot_approve` | `bool` | ja | Nur der Besitzer kann den Klick genehmigen. Er muss bei beiden Aufrufen `true` setzen und kann die Genehmigung mit `false` zurücknehmen. Seit 1.62. Optional. |
 
 ## container_open
 
@@ -316,6 +320,9 @@ Ein Spieler öffnet einen Container.
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `pos` | `block_pos` | nein | Der Block des Containers. Bei Containern ohne Block, etwa dem einer Entität, entfällt dieses Feld. Optional. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nein | Das Inventar des Containers. |
+| `reserved_by` | `str` | nein | Das Plugin, das diesen ungeöffneten Behälter reserviert hat. Seit 1.62. Optional. |
+| `loot_action` | [`enum:LootAction`](types.md#lootaction) | ja | Nur der Besitzer kann Beute auswürfeln lassen oder eine gespeicherte Ansicht fortsetzen. Mit `none` nimmt er die Anforderung zurück. Seit 1.62. Optional. |
+| `loot_result` | [`enum:LootAction`](types.md#lootaction) | nein | Nur der Besitzer erhält das Ergebnis. Bei `resume` ist das Inventar leer, bei `roll` enthält es die neue Beute. Seit 1.62. Optional. |
 
 ## container_close
 

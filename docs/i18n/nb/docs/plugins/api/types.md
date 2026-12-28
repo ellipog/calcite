@@ -597,6 +597,16 @@ En side av en blokk.
 | `west` | 4 | -X. |
 | `east` | 5 | +X. |
 
+### LootAction
+
+Hva programtillegget som reserverte beholderen, ber om når en spiller åpner den.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `none` | 0 | Avvis åpningen eller trekk tilbake en tidligere forespørsel. |
+| `resume` | 1 | Fortsett en lagret visning uten å trekke nytt bytte. |
+| `roll` | 2 | Trekk bytte til denne spilleren fra tabellen. |
+
 ### ClickAction
 
 Hva et klikk i inventaret gjør, etter vanillas klikktyper.
