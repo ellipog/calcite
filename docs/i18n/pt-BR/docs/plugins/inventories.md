@@ -50,7 +50,7 @@ O inventário de um jogador tem 41 slots: de 0 a 8 a hotbar, de 9 a 35 o restant
 | `player_inventory(player)` | O inventário do jogador. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | O número de slots, 41. | `stale_handle` para um handle de outra chamada ou de um jogador que saiu. `out_of_region`. |
 | `inventory_get(inventory, slot)` | A pilha em um slot como NBT, ou bytes vazios para um slot vazio. | `bad_argument` para um slot acima de 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Coloca uma pilha em um slot, ou o esvazia com bytes vazios. Exige `world_write`. | `bad_argument` para um slot acima de 40, uma pilha sem um `id` do tipo string, ou componentes que não correspondem aos seus codecs. `bad_layout` se `item` não for NBT. `conflict` depois de `player_grant_items` na mesma chamada. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Coloca uma pilha em um slot, ou o esvazia com bytes vazios. Exige `world_write`. | `bad_argument` para um slot acima de 40, uma pilha sem um `id` do tipo string, ou componentes que não correspondem aos seus codecs. `bad_layout` se `item` não for NBT. `conflict` depois de `player_grant_items` ou `player_item_transaction` na mesma chamada. `stale_handle`, `out_of_region`. |
 
 Essas chamadas também funcionam em outros inventários: o que um handler de `"container_open"` recebe, que pode ser alterado, os somente leitura que `"inventory_click"`, `"virtual_menu"` e `"container_close"` dão (`denied` para `inventory_set`), e um [contêiner virtual](#virtual-containers) enquanto roda a chamada que o abriu. Cada um tem o próprio tamanho, então consulte `inventory_size`.
 
@@ -269,6 +269,68 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 O plugin solicita `commands`, `events`, `persistence`, `virtual` e `world_write`. [Eventos](events.md#blocks-items-and-inventories) explica melhor as fases, e como `"inventory_click"` pode barrar um clique antes. Um segundo clique enviado antes de o cliente ver o resultado do primeiro não é repassado: em vez disso, o servidor reenvia a tela.
 
 Para que os jogadores possam guardar itens em uma tela assim, chame `inventory_set_virtual_interactive` depois de `inventory_track_virtual`. Para as duas primeiras linhas de um baú, `put` e `take` são ambos `(1u64 << 18) - 1`, e os outros slots continuam sendo botões. Os itens se movem como em um baú, e `"virtual_menu"` vem depois de cada clique com os slots como ele os deixou. Os itens nesses slots são do plugin, então salve-os a cada clique. Ao fechar a tela, os jogadores só recebem de volta o que está no cursor, e `closed` traz os slots mais uma vez.
+
+## Gastar itens e dar recompensas {#spending-items-and-giving-rewards}
+
+Com `world_write`, o comando de região do remetente pode alterar espaços do inventário e dar recompensas na mesma operação. Para dar só uma recompensa, chame `reward` sem `replace`. Em `player_use_item`, apenas o primeiro manipulador que definir `handled` como true pode preparar uma transação. Ela precisa alterar o espaço usado. Só com `handled`, o jogador mantém o item.
+
+Este exemplo requer `events` e `world_write`. Agache-se e use um fragmento de ametista para trocá-lo por uma maçã. A falta de espaço é uma recusa normal. Se o manipulador retornar `denied`, isso contará como falha do plugin. Cancele o uso e avise o jogador. O cancelamento também impede o início da recarga.
+
+```calx
+import calcite.{AbiError, RegionCtx, STATUS_DENIED}
+import calcite.attrs.{on, plugin}
+import calcite.item_abilities.{Ability, ability_input}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{edit_item, new_item}
+import calcite.kit.{Event, Text, tell}
+
+@plugin(id: "barter", api: "1.58")
+pub struct Barter {
+    trade: Trade
+}
+
+@on("player_use_item")
+pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = Ability { item: "minecraft:amethyst_shard", sneaking: some(true), cooldown_ticks: 20 }
+    var click = (try ability_input(ctx, e)) else return
+    if not click.matches(rule) { return }
+    var stack = try edit_item(ctx, click.stack.copy())
+    let left = stack.amount() - 1
+    var after = List<u8>()
+    if left > 0 {
+        stack.set_amount(left)
+        after = try stack.build(ctx)
+    }
+    let apple = try new_item("minecraft:apple")
+    var plan = ItemTransaction.new()
+    try plan.replace(click.slot, click.stack.copy(), after)
+    try plan.reward(try apple.build(ctx))
+    let ok(request) = plan.build() else {
+        try tell(ctx, click.player, Text.plain("This stack is too large to trade."))
+        return
+    }
+    let ok(last) = ctx.player_item_sequence(click.player) else {
+        try tell(ctx, click.player, Text.plain("Your trade record is unavailable."))
+        return
+    }
+    if last == 0x7fffffffffffffff { return }
+    if not (try click.claim(ctx, rule)) { return }
+    if let err(problem) = ctx.player_item_transaction(click.player, last + 1, request) {
+        try Event.cancel(ctx, true)
+        if problem.code == STATUS_DENIED {
+            try tell(ctx, click.player, Text.plain("Make room in your inventory for an apple."))
+        } else {
+            try tell(ctx, click.player, Text.plain("Trade unavailable."))
+        }
+    }
+}
+```
+
+`replace` compara a pilha inteira, incluindo a quantidade e os componentes privados. Uma sequência de bytes vazia indica um espaço vazio. Use cada espaço uma única vez. Tanto `before` quanto `after` contam para o limite de 262144 bytes por pedido. Uma só pilha grande pode excedê-lo. As recompensas vão para os espaços 0 a 35 depois das substituições, mesmo no modo criativo.
+
+O sucesso da chamada apenas prepara o plano. Se o comando falhar, o uso for cancelado ou houver qualquer outra escrita no inventário desse jogador, o plano ainda poderá ser descartado sem aviso. Um teleporte por si só não o descarta. Quando o uso é concluído, a recarga vale para o item original.
+
+Comece com `player_item_sequence(player)` mais um. Mantenha apenas um pedido pendente por plugin e jogador. Confira o número em outra chamada e use o mesmo número se repetir o pedido. O servidor salva o recibo com o inventário. Uma falha antes de salvar ou a restauração de um backup pode reverter os dois. O Vanilla descarta os recibos ao salvar. Os dados do plugin, os comandos e os pagamentos externos são independentes.
 
 ## Entregar um kit inteiro {#giving-a-whole-kit}
 

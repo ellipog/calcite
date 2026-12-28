@@ -107,7 +107,7 @@ import plugin.host.{BanAction, BanFrame, WorldChange, WorldRow}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.host.{Fare, PacketFx}
 import plugin.abi_v1.{Vec3 as AbiVec3}
-import plugin.host.{InventoryChange, InventoryGrant, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, VirtualMenu, VirtualMenuOp, player_slot_id}
+import plugin.host.{InventoryChange, InventoryGrant, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, VirtualMenu, VirtualMenuOp, damaged_item_receipts, item_sequence, player_slot_id}
 import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentChunks, LentDirectory, LentPlayers, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, TerrainTicket, WholeReads, mob_handle}
 import plugin.abi_v1.{BlockBox, BlockPos as PluginBlockPos, ChunkSection, BLOCK_UPDATE_CLIENTS}
 import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_SPAWN}
@@ -285,7 +285,7 @@ import server.search_wait.{SearchLog}
 import server.i18n.{anti_xray_layers, log_craft_not_stack, log_entities_unread, log_queue_too_deep, log_sets_too_deep, log_spawns_too_deep, log_type_missing, mspt_anti_xray}
 import server.i18n.{log_pack_registry_unfit, log_pack_registry_unread}
 import server.saved_guards.{read_saved_guards}
-import server.i18n.{log_plugin_asset_conflict, log_plugin_assets_behind_velocity, log_plugin_resource_pack, log_plugin_web, log_restart_unclaimed, log_world_delete_failed, log_world_rollback_failed, log_world_snapshot_failed, plugin_invalid_provider_starts}
+import server.i18n.{log_damaged_item_receipts, log_plugin_asset_conflict, log_plugin_assets_behind_velocity, log_plugin_resource_pack, log_plugin_web, log_restart_unclaimed, log_world_delete_failed, log_world_rollback_failed, log_world_snapshot_failed, plugin_invalid_provider_starts}
 import plugin.abi_v1.{CALL_KIND_LIVE, CtxToken, HostV1, Invocation, LIVE_CALL_ATTACK_BLOCK, LIVE_CALL_ATTACK_ENTITY, LIVE_CALL_BLOCK_FIT, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_CHUNK_UNLOAD, LIVE_CALL_CHUNK_WATCH, LIVE_CALL_ITEM_USE, LIVE_CALL_ITEM_USE_ON, LIVE_CALL_LEVEL_TICK, LIVE_CALL_PROJECTILE_HIT, LIVE_CALL_SAVE, LIVE_CALL_START, LIVE_CALL_STOP, LIVE_CALL_TICK_END, LIVE_CALL_USE_BLOCK, LIVE_CALL_USE_ENTITY, LIVE_SIGNAL_ANALOG, LIVE_SIGNAL_BEST, LIVE_SIGNAL_DIRECT_FROM, LIVE_SIGNAL_DIRECT_TO, LIVE_SIGNAL_FROM, LIVE_UPDATE_CLIENTS, LIVE_UPDATE_COMPARATORS, LIVE_UPDATE_INDIRECT, LIVE_UPDATE_NEIGHBORS, LIVE_UPDATE_NEIGHBORS_EXCEPT, LIVE_UPDATE_ONE, LIVE_UPDATE_SHAPES, LivePortalExit, REGISTRY_ITEM, SCOPE_LIVE, STATUS_BAD_ARGUMENT, STATUS_INTERNAL, STATUS_NOT_FOUND}
 import plugin.callbacks.{delay_of, handled as answered_handled}
 import plugin.stats.{SLOT_CALLBACK, SLOT_OTHER}
@@ -973,9 +973,10 @@ struct PendingWear {
     delta: i32
 }
 
-// Captured only for a live player command. Compare after its other effects
+// Captured for a live player command or a claimed use. Compare after other effects
 // (including nested commands) have run, before changing even a single slot.
 struct GrantAnchor {
+    hand_epoch: u64? = none
     sequence: i64
     epoch: u64
     serial: i64
@@ -1040,6 +1041,8 @@ struct Connection {
     // adopts it, the join run without a word to the client (CAL-909).
     carried: Carried = Carried()
     grant_sequences: Box<Map<String, i64>>? = none
+    // One receipt per plugin ID, saved in the same player data as Inventory.
+    item_receipts: Shared<Tag>? = none
     registry_configuring: bool = false
     registry_join_waiting: bool = false
     pending_plugin_pack: PluginPackUpdate? = none
@@ -2302,6 +2305,7 @@ fn plugin_items(player: u64, inventory: Inventory, selected: i32) -> PlayerItems
 // The inventory of the player `c` as plugins see it, with the menu one has open for them.
 fn seen_items(c: Connection) -> PlayerItems {
     var items = plugin_items(plugin_player(c), c.player.inventory, c.player.selected)
+    items.receipts = c.item_receipts.copy()
     if let open = c.player.container {
         if let view = open.tracked {
             if let top = open.virtual_slots { items.display = some((view, top.copy())) }
@@ -19087,6 +19091,7 @@ impl Network {
             shoulder_right: con.player.shoulder_right.copy(),
             kept_data: con.player.data.copy(),
             pending_returns: pending,
+            item_receipts: con.item_receipts.copy(),
         }
     }
 
@@ -19114,6 +19119,9 @@ impl Network {
         var out = Deque<Save>()
         let p = con.profile else return out
         var tag = self.saved_player(con, p.id)
+        if let receipts = con.item_receipts {
+            tag.insert(String("calcite:item_transactions"), receipts.value.copy())
+        }
         // Disconnect saves before removing the menus. Snapshot only what cannot
         // become an item entity, at the same depth as Inventory and EnderItems.
         var pending = con.player.pending_returns.copy()
@@ -40611,23 +40619,42 @@ impl Network {
         self.drain_between()
     }
 
-    fn grant_anchor(self, owner: usize, id: String, player: u64) -> GrantAnchor? {
+    fn grant_anchor(self, owner: usize, id: String, player: u64, hand_use: bool = false) -> GrantAnchor? {
         let epoch = self.plugin_epoch(owner) else return none
         let slot = self.plugin_slot(player) else return none
         let connection = self.connections[slot] else return none
         let c = connection.value else return none
         if c.phase != Phase.Play or c.registry_configuring or not player_alive(c) { return none }
         let sequence = if let log = c.grant_sequences { log.value.get(id) ?? 0i64 } else { 0i64 }
-        return some(GrantAnchor { sequence: sequence, epoch: epoch, serial: c.player.serial, world: self.plugin_world_handle(c.player.dim), selected: c.player.selected, position: (c.player.x, c.player.y, c.player.z) })
+        let hand = if hand_use { some(c.player.inventory.hand_epoch) } else { none }
+        return some(GrantAnchor { hand_epoch: hand, sequence: sequence, epoch: epoch, serial: c.player.serial, world: self.plugin_world_handle(c.player.dim), selected: c.player.selected, position: (c.player.x, c.player.y, c.player.z) })
     }
 
     fn commit_grant(mut self, owner: usize, id: String, initial: GrantAnchor, plan: InventoryGrant) -> bool {
-        if plan.sequence <= 0 or plan.sequence - 1 != initial.sequence { return false }
-        if self.grant_anchor(owner, id, plan.player) != some(initial) { return false }
+        if plan.sequence <= 0 or (not plan.transaction and plan.sequence - 1 != initial.sequence) { return false }
+        let current = self.grant_anchor(owner, id, plan.player, initial.hand_epoch != none) else return false
+        if plan.transaction {
+            // A command or ability can move its player as part of the purchase.
+            // Keep the player and plugin identities, then recheck the receipt and every slot.
+            // A consume function still has a pending write to the player's hand.
+            if self.consuming or current.epoch != initial.epoch or current.serial != initial.serial or
+                current.hand_epoch != initial.hand_epoch { return false }
+        } else if current != initial { return false }
         let slot = self.plugin_slot(plan.player) else return false
         var c = self.take_conn(slot) else return false
-        for n in 0usize..36 {
-            let live = c.player.inventory.slot(i32.wrap(n), c.player.selected)
+        if plan.transaction {
+            let ok(last) = item_sequence(c.item_receipts, id) else {
+                self.put_conn(slot, c)
+                return false
+            }
+            if plan.sequence - 1 != last {
+                self.put_conn(slot, c)
+                return false
+            }
+        }
+        let size = if plan.transaction { PLAYER_SLOTS } else { 36u32 }
+        for n in 0usize..usize(size) {
+            let live = c.player.inventory.slot(player_slot_id(u32.wrap(n)), c.player.selected)
             let matches = match (live, plan.before.slots[n].copy()) {
                 (none, none) => true,
                 (some(left), some(right)) => left.java_equals(right),
@@ -40642,11 +40669,20 @@ impl Network {
         // synchronizing the client, so a nested retry cannot win twice.
         var mask = 0u64
         for (n, stack) in plan.changes {
-            c.player.inventory.set_slot(i32.wrap(n), c.player.selected, some(stack.copy()))
+            c.player.inventory.set_slot(player_slot_id(u32.wrap(n)), c.player.selected, stack.copy())
             mask |= 1u64 << u64(n)
         }
-        if c.grant_sequences == none { c.grant_sequences = some(Box(Map<String, i64>())) }
-        if let log = mut c.grant_sequences { log.value.insert(id.copy(), plan.sequence) }
+        if plan.transaction {
+            var entries = JavaHashMap<String, Tag>()
+            if let receipts = c.item_receipts {
+                if let Tag.Compound(rows) = receipts.value { entries = rows.copy() }
+            }
+            entries.insert(id.copy(), Tag.Long(plan.sequence))
+            c.item_receipts = some(Shared(Tag.Compound(entries)))
+        } else {
+            if c.grant_sequences == none { c.grant_sequences = some(Box(Map<String, i64>())) }
+            if let log = mut c.grant_sequences { log.value.insert(id.copy(), plan.sequence) }
+        }
         self.sync_inventory_changes(mut c, mask)
         self.put_conn(slot, c)
         return true
@@ -40741,7 +40777,10 @@ impl Network {
                 result = some(CommandResult { replies: out.effects.replies.copy(), output: if suggesting { d.host.output(owner) } else { [] }, unknown: out.code() == i32.wrap(COMMAND_ANSWER_UNKNOWN) })
                 // A command can fail with a text reply even when its ABI call succeeded.
                 if out.effects.grant != none and out.effects.replies.position(|reply| reply.1) == none {
-                    if d.host.inventory_changes.position(|change| change.player == session) != none {
+                    if d.host.inventory_changes.position(|change| change.player == session) != none or
+                        (out.effects.grant!.transaction and (out.code() == i32.wrap(COMMAND_ANSWER_UNKNOWN) or
+                            d.host.kept_inventory.position(|change| change.player == session) != none or
+                            d.host.dosed_inventory.position(|change| change.player == session) != none)) {
                         result = none
                     } else { grant = out.effects.grant.copy() }
                 }
@@ -43473,6 +43512,10 @@ impl Network {
                 } else {
                     d.host.dispatch_fields(event, SCOPE_REGION, input, entity)
                 }
+                if outcome.item_plan != none and (d.host.inventory_changes.position(|c| c.player == raw) != none or
+                    d.host.kept_inventory.position(|c| c.player == raw) != none or d.host.dosed_inventory.position(|c| c.player == raw) != none) {
+                    outcome.cancelled = true
+                }
                 // A staged click writes back the whole player inventory. A hand
                 // drop debits just one slot. Even reassigning the same stack
                 // invalidates that part of the plan. Keep the handler's write.
@@ -43518,6 +43561,17 @@ impl Network {
             }
         }
         self.move_players = prev_move_players
+        var transaction: (usize, String, GrantAnchor, Box<InventoryGrant>)? = none
+        if let (plugin, plan) = outcome.item_plan.take() {
+            let id = self.driver.value!.host.plugins[plugin].manifest.id.copy()
+            if not outcome.cancelled and outcome.field("handled") == some(Tag.Byte(1)) and
+                plan.value.transaction and plan.value.player == raw and drop_slots != 0 {
+                if let initial = self.grant_anchor(plugin, id, raw, true) {
+                    transaction = some((plugin, id, initial, plan))
+                }
+            }
+            if transaction == none { outcome.cancelled = true }
+        }
         // Set as the packet or command it came in ends (CAL-2200, D2372).
         self.give_back_draws(drawn)
         self.queue_plugin_writes()
@@ -43526,6 +43580,10 @@ impl Network {
             self.deferred_effect_writes.menus.extend(effect_menus)
         } else {
             self.apply_player_changes(pending, slots)
+        }
+        if let (plugin, id, initial, plan) = transaction {
+            outcome.item_spent = self.commit_grant(plugin, id, initial, plan.value)
+            if not outcome.item_spent { outcome.cancelled = true }
         }
         return outcome
     }
@@ -49421,6 +49479,16 @@ impl Network {
             err(_) => first,
         }
         con.newcomer = saved_data == none and not self.visited_before(con)
+        con.item_receipts = none
+        if let data = saved_data {
+            if let receipts = data.find("calcite:item_transactions") {
+                // Warn once here, not on every read or attempted payment.
+                if damaged_item_receipts(receipts) {
+                    self.logs.push(Entry.warn(log_damaged_item_receipts(self.locale, escape_log_text(profile.name.copy()))).diagnostic())
+                }
+                con.item_receipts = some(Shared(receipts.copy()))
+            }
+        }
         // They face the way the constructor turned them till `Entity.load` turns them as they
         // were saved, then `snapTo` puts them at the spawn task's place and angle. An angle that
         // isn't finite is discarded and logged each time, so where one was saved they keep the
@@ -159988,6 +160056,8 @@ impl Network {
     }
 
     fn allow_hand_use(mut self, con: mut Connection, hand: i32) -> bool {
+        let player = plugin_player(con)
+        let serial = con.player.serial
         let dim = con.player.dim
         let teleport = con.player.teleport_id
         let mode = con.player.mode
@@ -160006,19 +160076,21 @@ impl Network {
         fields.insert(String("cooldown_ticks"), Tag.Int(0))
         let outcome = self.client_player_event(mut con, EVENT_PLAYER_USE_ITEM, fields, 1u64 << u64.wrap(slot))
         if con.closing or con.gone or not in_world(con) or not player_alive(con) { return false }
-        // A handled use can itself teleport the player or change their mode.
-        // Only normal use still needs the old place and mode. Both need the same hand.
+        // A committed use already checked and spent the original stack. Its timer
+        // still applies if the ability moved the player or left a reward in hand.
+        // Any handled use can itself teleport the player or change their mode. Only
+        // normal use still needs the old place and mode. Both need the same hand.
+        let same_player = plugin_player(con) == player and con.player.serial == serial
         let handled = outcome.field("handled") == some(Tag.Byte(1))
         let unchanged = (handled or (con.player.dim == dim and con.player.teleport_id == teleport and con.player.mode == mode)) and
             con.player.selected == selected and con.player.inventory.bundle_pick(menu_slot) == pick and
             (hand != 0 or con.player.inventory.hand_epoch == epoch) and same_stack(held_in(con, hand), some(stack.copy()))
-        if unchanged and not outcome.cancelled {
-            let current = held_in(con, hand) else return false
-            if not self.held_cooling(con, current.copy()) {
+        if same_player and (outcome.item_spent or unchanged) and not outcome.cancelled {
+            if not self.held_cooling(con, stack.copy()) {
                 var cooled: String? = none
                 if let Tag.Int(ticks) = outcome.field("cooldown_ticks") {
                     if ticks > 0 and ticks <= 72000 {
-                        let group = self.cooldown_group(current)
+                        let group = self.cooldown_group(stack.copy())
                         self.add_cooldown(mut con, group.copy(), ticks)
                         cooled = some(group)
                     }
@@ -160026,8 +160098,10 @@ impl Network {
                 // An edit proposed with the use takes effect only once the
                 // same checks as the timer have passed. Never use its result.
                 if handled {
-                    if let Tag.Compound(after) = outcome.field("after_use") {
-                        set_held(mut con, hand, if after.is_empty() { none } else { some(Tag.Compound(after)) })
+                    if not outcome.item_spent {
+                        if let Tag.Compound(after) = outcome.field("after_use") {
+                            set_held(mut con, hand, if after.is_empty() { none } else { some(Tag.Compound(after)) })
+                        }
                     }
                 } else if menu_identity(con) == menu {
                     con.player.use_cooled = cooled

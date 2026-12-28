@@ -50,7 +50,7 @@ El inventario de un jugador tiene 41 ranuras: de 0 a 8 la barra rápida, de 9 a 
 | `player_inventory(player)` | El inventario del jugador. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | El número de ranuras, 41. | `stale_handle` para un handle de otra llamada o de un jugador que se ha ido. `out_of_region`. |
 | `inventory_get(inventory, slot)` | El stack de una ranura como NBT, o bytes vacíos para una ranura vacía. | `bad_argument` para una ranura por encima de 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Pone un stack en una ranura, o la vacía con bytes vacíos. Requiere `world_write`. | `bad_argument` para una ranura por encima de 40, un stack sin un `id` de tipo cadena o componentes que no coinciden con sus codecs. `bad_layout` si `item` no es NBT. `conflict` después de `player_grant_items` en la misma llamada. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Pone un stack en una ranura, o la vacía con bytes vacíos. Requiere `world_write`. | `bad_argument` para una ranura por encima de 40, un stack sin un `id` de tipo cadena o componentes que no coinciden con sus codecs. `bad_layout` si `item` no es NBT. `conflict` después de `player_grant_items` o `player_item_transaction` en la misma llamada. `stale_handle`, `out_of_region`. |
 
 Estas llamadas también funcionan con otros inventarios: el que recibe un manejador de `"container_open"`, que se puede cambiar; los de solo lectura que dan `"inventory_click"`, `"virtual_menu"` y `"container_close"` (`denied` para `inventory_set`); y un [contenedor virtual](#virtual-containers) mientras se ejecuta la llamada que lo abrió. Tienen sus propios tamaños, así que consulta `inventory_size`.
 
@@ -269,6 +269,68 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 Solicita `commands`, `events`, `persistence`, `virtual` y `world_write`. [Eventos](events.md#blocks-items-and-inventories) explica más sobre las fases y sobre cómo `"inventory_click"` puede detener antes un clic. Un segundo clic enviado antes de que el cliente viera el resultado del primero no se pasa al plugin: en su lugar, el servidor vuelve a enviar la pantalla.
 
 Para que los jugadores puedan guardar objetos en una pantalla así, llama a `inventory_set_virtual_interactive` después de `inventory_track_virtual`. Para las dos primeras filas de un cofre, `put` y `take` son los dos `(1u64 << 18) - 1`, y las demás ranuras siguen siendo botones. Los objetos se mueven como en un cofre, y `"virtual_menu"` llega después de cada clic con las ranuras tal como quedaron. Los objetos de esas ranuras son del plugin, así que guárdalos en cada clic. Al cerrar la pantalla, los jugadores solo recuperan lo que hay en el cursor, y `closed` trae las ranuras una vez más.
+
+## Gastar objetos y dar recompensas {#spending-items-and-giving-rewards}
+
+Con `world_write`, un comando de región del remitente puede cambiar ranuras del inventario y dar recompensas en una sola operación. Para dar solo una recompensa, llama a `reward` sin `replace`. En `player_use_item`, solo el primer manejador que ponga `handled` en true puede preparar una transacción. Debe cambiar la ranura usada. Con `handled` a secas, el jugador conserva el objeto.
+
+Este ejemplo necesita `events` y `world_write`. Agáchate y usa un fragmento de amatista para cambiarlo por una manzana. La falta de espacio es un rechazo normal. Si el manejador devuelve `denied`, se registra como un fallo del plugin. Cancela el uso y avisa al jugador. Así tampoco se inicia la recarga.
+
+```calx
+import calcite.{AbiError, RegionCtx, STATUS_DENIED}
+import calcite.attrs.{on, plugin}
+import calcite.item_abilities.{Ability, ability_input}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{edit_item, new_item}
+import calcite.kit.{Event, Text, tell}
+
+@plugin(id: "barter", api: "1.58")
+pub struct Barter {
+    trade: Trade
+}
+
+@on("player_use_item")
+pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = Ability { item: "minecraft:amethyst_shard", sneaking: some(true), cooldown_ticks: 20 }
+    var click = (try ability_input(ctx, e)) else return
+    if not click.matches(rule) { return }
+    var stack = try edit_item(ctx, click.stack.copy())
+    let left = stack.amount() - 1
+    var after = List<u8>()
+    if left > 0 {
+        stack.set_amount(left)
+        after = try stack.build(ctx)
+    }
+    let apple = try new_item("minecraft:apple")
+    var plan = ItemTransaction.new()
+    try plan.replace(click.slot, click.stack.copy(), after)
+    try plan.reward(try apple.build(ctx))
+    let ok(request) = plan.build() else {
+        try tell(ctx, click.player, Text.plain("This stack is too large to trade."))
+        return
+    }
+    let ok(last) = ctx.player_item_sequence(click.player) else {
+        try tell(ctx, click.player, Text.plain("Your trade record is unavailable."))
+        return
+    }
+    if last == 0x7fffffffffffffff { return }
+    if not (try click.claim(ctx, rule)) { return }
+    if let err(problem) = ctx.player_item_transaction(click.player, last + 1, request) {
+        try Event.cancel(ctx, true)
+        if problem.code == STATUS_DENIED {
+            try tell(ctx, click.player, Text.plain("Make room in your inventory for an apple."))
+        } else {
+            try tell(ctx, click.player, Text.plain("Trade unavailable."))
+        }
+    }
+}
+```
+
+`replace` compara la pila completa, incluidos la cantidad y los componentes privados. Una secuencia de bytes vacía indica una ranura vacía. Usa cada ranura una sola vez. Tanto `before` como `after` cuentan para el límite de 262144 bytes por solicitud, de modo que una sola pila grande puede superarlo. Las recompensas van a las ranuras 0 a 35 tras los reemplazos, incluso en creativo.
+
+El éxito de la llamada solo deja preparado el plan. Si falla el comando, se cancela el uso o hay cualquier otra escritura en el inventario de ese jugador, el plan aún puede descartarse sin aviso. Un teletransporte por sí solo no lo descarta. Si se completa el uso, la recarga se aplica al objeto original.
+
+Empieza con `player_item_sequence(player)` más uno. Mantén una sola solicitud pendiente por plugin y jugador. Comprueba el número en otra llamada y reutilízalo si repites la misma solicitud. El servidor guarda el recibo con el inventario. Un fallo antes de guardar o la restauración de una copia de seguridad puede revertir ambos. Vanilla elimina los recibos al guardar. Los datos del plugin, los comandos y los pagos externos son independientes.
 
 ## Entregar un kit completo {#giving-a-whole-kit}
 

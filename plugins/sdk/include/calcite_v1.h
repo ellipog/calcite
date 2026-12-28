@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 57u
-#define CALCITE_V1_ABI_VERSION 0x10039u
-#define CALCITE_V1_FN_COUNT 445u
+#define CALCITE_V1_ABI_MINOR 58u
+#define CALCITE_V1_ABI_VERSION 0x1003au
+#define CALCITE_V1_FN_COUNT 447u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2384,6 +2384,8 @@ typedef struct CalciteHostV1 {
     int32_t (*worldgen_config)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*event_set_required)(void* host, uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
     int32_t (*player_merchant_preview)(void* host, uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
+    int32_t (*player_item_sequence)(void* host, uint64_t ctx, uint64_t player, int64_t* out);
+    int32_t (*player_item_transaction)(void* host, uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2646,8 +2648,8 @@ CALCITE_V1_IMPORT("inventory_size") int32_t calcite_v1_inventory_size(uint64_t c
 /* The item stack in a slot. (ID 69) */
 CALCITE_V1_IMPORT("inventory_get") int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
 /* Puts an item stack in a slot. Returns `denied` for a read-only snapshot, such as
- * `inventory_click`'s, and `conflict` for a player's inventory after `player_grant_items` in the
- * same call. (ID 70)
+ * `inventory_click`'s, and `conflict` for a player's inventory after `player_grant_items` or
+ * `player_item_transaction` in the same call. (ID 70)
  */
 CALCITE_V1_IMPORT("inventory_set") int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
 /* Queues a chest, anvil, or hopper screen without a backing block. Clicks emit `inventory_click`
@@ -4541,6 +4543,20 @@ CALCITE_V1_IMPORT("event_set_required") int32_t calcite_v1_event_set_required(ui
  * `bad_argument` for a wandering trader. `denied` for a channel the plugin cannot use. (ID 444)
  */
 CALCITE_V1_IMPORT("player_merchant_preview") int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
+/* Read this plugin's last committed item transaction number for the player. Check in a later call.
+ * It is saved with the inventory. A damaged receipt returns bad_layout. With 1024 plugin IDs
+ * already recorded, a new ID gets budget_exceeded. (ID 445)
+ */
+CALCITE_V1_IMPORT("player_item_sequence") int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+/* Stage replacements and rewards together in the sender's region command or the first
+ * player_use_item handler to set handled to true. Other calls return wrong_phase. A missing or
+ * unchanged used slot or invalid request returns bad_argument. Only lack of space returns denied.
+ * A stale stack, wrong sequence, duplicate slot or competing write such as after_use returns
+ * conflict. Malformed NBT or a damaged receipt returns bad_layout. Receipt and effect limits
+ * return budget_exceeded. A failed command, cancelled use or other inventory write can still
+ * discard the plan silently. Check player_item_sequence later. (ID 446)
+ */
+CALCITE_V1_IMPORT("player_item_transaction") int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
