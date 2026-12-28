@@ -1,0 +1,143 @@
+/// `agent-tools` with a real server (CAL-3518): off, nothing listens and `/agents` says how to turn it
+/// on. On, a key from `/agents add` opens the tools, never shows in the console or a log, still works
+/// after a restart, and opens nothing once it's removed. On an address that others can reach, the server
+/// runs on without it.
+module test.agents_live
+
+import calcite.{main as server_main}
+import std.env.{variable}
+import std.fs.{is_dir, read_text, temp_dir, write_text}
+import std.http.{Header, post}
+import std.json.{parse}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, Stdio, current_exe, exit}
+import std.time.{Instant}
+import test.support.server_console.{Console, clear_folder, give_program, give_settings, give_vanilla}
+
+const ON: str = "AI agents with a key can connect at"
+const STATUS: str = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"server_status"}}"#
+
+fn free_port() -> u16 {
+    let n = Net.new()!
+    let port = n.listen("127.0.0.1", 0)!
+    n.free()
+    return port
+}
+
+fn start(startup: String, on: bool, host: str, port: u16) -> Console {
+    give_settings(startup, "agent-tools={on}\ncrash-guard=true\n")
+    let path = join(startup.copy(), "server.properties")
+    write_text(path.copy(), "{read_text(path)!!}management-server-host={host}\nmanagement-server-port={port}\n")!
+    let command = Command.new(give_program(startup, variable("CALCITE_TEST_SERVER") ?? current_exe())).dir(startup.copy()).env("CALCITE_CI_ROLE", "server")
+    var console = Console { server: command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()! }
+    console.hear(0, "Done (")
+    return console
+}
+
+// The status a request with `key` gets, 0 where nothing listens, and its answer.
+fn ask(port: u16, key: String) -> (i32, String) {
+    let headers: List<Header> = [Header { name: "Authorization", value: "Bearer {key}" }, Header { name: "Content-Type", value: "application/json" }]
+    var pending = post("http://127.0.0.1:{port}/mcp", headers, STATUS.to_bytes(), 20000, 1048576, redirects: 0)
+    return match pending.wait() {
+        ok(r) => (i32.wrap(r.status), String.from_utf8(r.body) ?? String()),
+        err(_) => (0, String()),
+    }
+}
+
+// Whether what the servers said so far holds `text`.
+fn said(console: Console, text: String) -> bool {
+    for line in console.lines {
+        if line.contains(text) { return true }
+    }
+    return false
+}
+
+fn asks_for(console: Console, port: u16, key: String, want: i32) {
+    let (status, body) = ask(port, key)
+    if status != want { console.give_up("a request got {status} and not {want}: {body}") }
+    if want == 200 {
+        let ready = parse(body.copy())!.pointer("/result/structuredContent/ready")
+        if ready == none { console.give_up("server_status answered {body}") }
+    }
+}
+
+fn turned_off(startup: String) {
+    let port = free_port()
+    var console = start(startup, false, "localhost", port)
+    asks_for(console, port, "", 0)
+    console.enter("agents add claude look")
+    console.hear(0, "Set agent-tools=true in calcite.properties")
+    if is_dir(join(startup.copy(), "agents")) or console.heard(0, ON) { console.give_up("agents are on") }
+    console.stop()
+}
+
+fn turned_on(startup: String) {
+    let port = free_port()
+    var console = start(startup, true, "localhost", port)
+    console.hear(0, ON)
+    if not said(console, "{ON} http://localhost:{port}/mcp") { console.give_up("the address isn't the one that's set") }
+    console.enter("agents")
+    console.hear(0, "There are no agents")
+    console.enter("agents add claude look")
+    console.hear(0, "Added the agent claude (look). Its key is in agents/claude.key")
+    let key = read_text(join(startup.copy(), "agents/claude.key"))!!.trim().copy()
+    asks_for(console, port, key, 200)
+    asks_for(console, port, "{key}x", 401)
+    let from = console.lines.len()
+    console.enter("agents add claude full")
+    console.hear(from, "There's already an agent named claude")
+    console.enter("agents list")
+    console.hear(from, "claude: look")
+
+    let again = console.lines.len()
+    console.enter("restart")
+    console.hear(again, "Done (")
+    console.hear(again, ON)
+    // On Linux the new server listens a moment after it says it's done.
+    let began = unsafe { Instant.now() }
+    while ask(port, key).0 != 200 {
+        if unsafe { Instant.now() }.secs_since(began) > 60.0 { console.give_up("the key doesn't work after a restart") }
+    }
+    console.enter("agents remove claude")
+    console.hear(again, "Removed the agent claude")
+    // Nothing runs from now on. A request that's let in before the thread that serves agents has heard
+    // of it is refused by the server's own, and then the key is a wrong one.
+    let removed = unsafe { Instant.now() }
+    loop {
+        let (status, body) = ask(port, key)
+        if status == 401 { break }
+        if status != 200 or not body.contains("This agent's key was removed") { console.give_up("a removed key got {status}: {body}") }
+        if unsafe { Instant.now() }.secs_since(removed) > 20.0 { console.give_up("a removed key is still let in") }
+    }
+    console.stop()
+    if said(console, key) { console.give_up("the console shows the key") }
+    for file in ["logs/latest.log", "logs/agents/claude.log", "agents/keys.json"] {
+        if read_text(join(startup.copy(), file))!!.contains(key) { console.give_up("{file} has the key") }
+    }
+}
+
+fn open_to_others(startup: String) {
+    let port = free_port()
+    var console = start(startup, true, "0.0.0.0", port)
+    console.hear(0, "so it needs TLS")
+    asks_for(console, port, "", 0)
+    console.stop()
+}
+
+pub fn main() {
+    if variable("CALCITE_CI_ROLE") == some(String("server")) {
+        if let err(e) = server_main() {
+            eprintln(e)
+            exit(1)
+        }
+        return
+    }
+    let startup = temp_dir()!
+    give_vanilla(startup)
+    turned_off(startup)
+    turned_on(startup)
+    open_to_others(startup)
+    clear_folder(startup)
+    println("ok")
+}

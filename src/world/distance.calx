@@ -321,6 +321,8 @@ struct Simulated {
     entity_ticking_count: usize = 0
     entity_ticking_dirty: bool = false
     entity_ticking_cache: List<i64> = List<i64>()
+    // The chunks a plugin has stand still, whatever their level: they're out of range to tick.
+    paused: OpenHashSet<i64> = OpenHashSet<i64>()
 }
 
 impl Simulated {
@@ -330,11 +332,15 @@ impl Simulated {
         }
         self.entity_ticking_cache.clear()
         for (k, level) in self.chunks {
-            if level <= PLAYER_TICKET_LEVEL {
+            if level <= PLAYER_TICKET_LEVEL and not self.is_paused(k) {
                 self.entity_ticking_cache.push(k)
             }
         }
         self.entity_ticking_dirty = false
+    }
+
+    fn is_paused(self, chunk: i64) -> bool {
+        return not self.paused.is_empty() and self.paused.contains(chunk)
     }
 }
 
@@ -353,10 +359,10 @@ impl ChunkLevels for Simulated {
     fn set_level(mut self, chunk: i64, level: i32) {
         let old = self.chunks.get(chunk)
         let was_ticking = match old {
-            some(v) => v <= PLAYER_TICKET_LEVEL,
+            some(v) => v <= PLAYER_TICKET_LEVEL and not self.is_paused(chunk),
             none => false,
         }
-        let now_ticking = level <= PLAYER_TICKET_LEVEL
+        let now_ticking = level <= PLAYER_TICKET_LEVEL and not self.is_paused(chunk)
         var structure_changed = false
         if level >= NOT_SIMULATED {
             if old != none {
@@ -1105,12 +1111,52 @@ impl DistanceManager {
 
     /// Whether `chunk`'s entities are in range to tick, `inEntityTickingRange`.
     pub fn in_entity_ticking_range(self, chunk: i64) -> bool {
-        return self.trackers.simulated.level(chunk) <= PLAYER_TICKET_LEVEL
+        return self.in_entity_range(chunk) and not self.is_paused(chunk)
     }
 
     /// Whether `chunk`'s blocks are in range to tick, `inBlockTickingRange`.
     pub fn in_block_ticking_range(self, chunk: i64) -> bool {
+        return self.in_block_range(chunk) and not self.is_paused(chunk)
+    }
+
+    /// `in_entity_ticking_range` as if nothing were paused, for what a pause doesn't stop.
+    pub fn in_entity_range(self, chunk: i64) -> bool {
+        return self.trackers.simulated.level(chunk) <= PLAYER_TICKET_LEVEL
+    }
+
+    /// `in_block_ticking_range` as if nothing were paused, for what a pause doesn't stop.
+    pub fn in_block_range(self, chunk: i64) -> bool {
         return self.trackers.simulated.level(chunk) <= PLAYER_TICKET_LEVEL + 1
+    }
+
+    /// Whether `chunk` stands still, `set_paused`.
+    pub fn is_paused(self, chunk: i64) -> bool {
+        return self.trackers.simulated.is_paused(chunk)
+    }
+
+    /// Has each chunk of `changes` stand still, `true`, or go on, loaded or not: while it's paused
+    /// it's out of range for its blocks and its entities to tick, as one beyond the simulation
+    /// distance is, and its levels and tickets stay as they are. Call it between ticks. Vanilla has
+    /// nothing like it.
+    pub fn set_paused(mut self, changes: List<(i64, bool)>) {
+        var listed = false
+        for (chunk, on) in changes {
+            if self.is_paused(chunk) == on { continue }
+            if on {
+                self.trackers.simulated.paused.insert(chunk)
+            } else {
+                self.trackers.simulated.paused.remove(chunk)
+                // Its ticks that came due meanwhile were put aside, as those of a chunk out of range are.
+                if self.in_block_ticking_range(chunk) { self.trackers.simulated.entered_block_ticking.push(chunk) }
+            }
+            if self.trackers.simulated.level(chunk) > PLAYER_TICKET_LEVEL { continue }
+            if on { self.trackers.simulated.entity_ticking_count -= 1 } else { self.trackers.simulated.entity_ticking_count += 1 }
+            listed = true
+        }
+        if not listed { return }
+        self.trackers.simulated.entity_ticking_dirty = true
+        self.trackers.simulated.refresh_entity_ticking()
+        self.ticking_gen += 1
     }
 
     /// `chunk`'s level from the simulation tracker, if `simulation`, or from the loading tracker,

@@ -49,7 +49,7 @@ Onde o Calcite é diferente:
 - **`test`** roda testes de função e testes baseados em blocos, os dois tipos do vanilla. Um teste de qualquer outro tipo falha como um que o Calcite ainda não roda.
 - **`version`** termina com uma linha sobre a build do Calcite: a versão publicada ou que é uma build de desenvolvimento, o commit e a plataforma.
 
-Os comandos próprios do Calcite vêm depois dos do vanilla. `gmc` e os outros atalhos de modo de jogo, `flyspeed`, `dimension`, `language`, `tps`, `mspt` e `health` exigem nível de permissão 2, `profile` exige nível 3, e `diag`, `pregen`, `restart`, `update`, `upgrade`, `quarantine` e `plugin` exigem nível 4:
+Os comandos próprios do Calcite vêm depois dos do vanilla. `gmc` e os outros atalhos de modo de jogo, `flyspeed`, `dimension`, `language`, `tps`, `mspt` e `health` exigem nível de permissão 2, `profile` exige nível 3, e `diag`, `pregen`, `restart`, `update`, `upgrade`, `quarantine`, `agents` e `plugin` exigem nível 4:
 
 | Comando | O que faz |
 | --- | --- |
@@ -65,6 +65,7 @@ Os comandos próprios do Calcite vêm depois dos do vanilla. `gmc` e os outros a
 | `update channel [release\|nightly]` | Diz se o servidor acompanha as nightlies ou as versões estáveis, ou troca isso |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | Passa para uma versão mais nova do Minecraft ou lista as mais novas ([Atualizações e upgrades](configuration.md#updates-and-upgrades)) |
 | `quarantine list`, `quarantine release <id>` | Lista o que derrubou o servidor e fica fora do mundo, ou deixa uma coisa voltar ([Quarentena](../hosting.md#the-crash-report-and-the-quarantine)) |
+| `agents [list]`, `agents add <name> <level>`, `agents remove <name>` | Lista os agentes de IA que podem usar o servidor, dá uma chave a um deles ou a retira ([Agentes de IA](configuration.md#ai-agents)) |
 | `plugin ...` | Encontra, instala, atualiza, remove e recarrega plugins ([Instalar plugins](installing-plugins.md)) |
 | `flyspeed [<speed>]` | A velocidade de voo de um jogador, como múltiplo da do vanilla, até 1,000, para testes. Enquanto ele voa, a distância que um movimento pode percorrer antes de ser considerado rápido demais cresce junto, então um voo rápido não é puxado de volta |
 | `dimension <dimension> [<player>]` | Leva um jogador para outra dimensão, para testes |

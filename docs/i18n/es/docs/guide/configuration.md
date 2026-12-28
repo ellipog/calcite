@@ -296,6 +296,22 @@ Los plugins con la capacidad `web` pueden tener páginas web, como un mapa, en l
 - **Reinicios:** Con `crash-keep-players` activado, las páginas siguen en pie tras un fallo y un reinicio en caliente en Linux y macOS. Sin él, las páginas abiertas se cortan y los navegadores tienen que volver a conectarse.
 - **Windows:** Las páginas del puerto del juego pueden tener que esperar a un tick largo. Con `plugin-web-bind`, no.
 
+### Agentes de IA {#ai-agents}
+
+Con `agent-tools=true`, agentes de IA como Claude Code y Codex pueden usar el servidor por MCP, cada uno con su propia clave. Está desactivado por defecto.
+
+1. Pon `agent-tools=true` y reinicia. El registro indica dónde se conectan los agentes: `http://localhost:25585/mcp`, o en `management-server-port` si has puesto uno.
+2. Escribe `agents add <name> <level>` en la consola. La clave se guarda en `agents/<name>.key`.
+3. Dale al agente la dirección, y la clave como bearer token: `Authorization: Bearer <key>`.
+
+El nivel es `look`, `play` o `full`. De momento solo hay herramientas de `look`, que tienen todos los niveles: cómo va el servidor y quién está conectado. No cambian nada.
+
+- **Quién puede conectarse:** Solo los programas de este equipo. Para otros, pon en `management-server-host` una dirección a la que lleguen y en `management-server-tls-keystore` tu certificado. Sin TLS, los agentes no pueden conectarse ahí.
+- **Con el servidor de gestión activado:** Los agentes usan su dirección y su puerto. Configura `management-server-port`, porque 0 elige uno nuevo en cada arranque.
+- **Registro:** Lo que hace cada agente queda en `logs/agents/<name>.log`.
+- **Secretos:** Los agentes nunca ven contraseñas ni claves. El texto que escribieron los jugadores va marcado como suyo, para que un agente lo distinga del tuyo.
+- **Eliminar uno:** `agents remove <name>`. Su clave deja de funcionar al instante.
+
 ### El directorio de plugins {#the-plugin-directory}
 
 `update --plugins` descarga una lista de claves y un índice firmados de un directorio de plugins. Actualiza los paquetes `.calcite` instalados que figuran en ese índice a versiones posteriores aprobadas, aunque el binario del servidor ya esté al día. Antes de instalar, comprueba el ID, la versión y el SHA-256 exactos que se aprobaron. `--force` no omite la aprobación. Si el directorio retiró después una versión instalada, lo avisa y la deja como está. Un plugin en ejecución se recarga al momento si se puede; si no, su versión anterior sigue hasta el próximo reinicio. El servidor solo se reinicia por sí mismo cuando también se actualiza Calcite. Las actualizaciones programadas no instalan plugins. [`/plugin`](installing-plugins.md) solo instala desde el directorio oficial.

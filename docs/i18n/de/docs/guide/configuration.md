@@ -296,6 +296,22 @@ Plugins mit der Berechtigung `web` können unter der Adresse, über die Spieler 
 - **Neustarts:** Ist `crash-keep-players` aktiviert, bleiben die Seiten unter Linux und macOS bei einem Absturz und einem Hot Restart erreichbar. Andernfalls werden offene Seiten getrennt und Browser müssen sich neu verbinden.
 - **Windows:** Seiten auf dem Spielport können durch einen langen Tick aufgehalten werden. Mit `plugin-web-bind` passiert das nicht.
 
+### KI-Agenten {#ai-agents}
+
+Mit `agent-tools=true` können KI-Agenten wie Claude Code und Codex den Server über MCP nutzen, jeder mit einem eigenen Schlüssel. Standardmäßig ist das aus.
+
+1. Setze `agent-tools=true` und starte neu. Im Log steht, wo sich Agenten verbinden: `http://localhost:25585/mcp` oder auf `management-server-port`, falls du einen Port gesetzt hast.
+2. Gib `agents add <name> <level>` in der Konsole ein. Der Schlüssel wird in `agents/<name>.key` geschrieben.
+3. Gib dem Agenten die Adresse und den Schlüssel als Bearer-Token: `Authorization: Bearer <key>`.
+
+Die Stufe ist `look`, `play` oder `full`. Bisher gibt es nur Werkzeuge für `look`, die jede Stufe hat: wie es dem Server geht und wer online ist. Sie ändern nichts.
+
+- **Wer sich verbinden kann:** Nur Programme auf diesem Rechner. Für andere setzt du `management-server-host` auf eine Adresse, die sie erreichen, und `management-server-tls-keystore` auf dein Zertifikat. Ohne TLS können sich Agenten dort nicht verbinden.
+- **Bei aktivem Verwaltungsserver:** Agenten nutzen dessen Adresse und Port. Setze `management-server-port`, denn 0 wählt bei jedem Start einen neuen.
+- **Log:** Was jeder Agent tut, steht in `logs/agents/<name>.log`.
+- **Geheimnisse:** Agenten sehen nie Passwörter oder Schlüssel. Text von Spielern ist als solcher markiert, damit ein Agent ihn von deinem unterscheiden kann.
+- **Einen entfernen:** `agents remove <name>`. Der Schlüssel funktioniert sofort nicht mehr.
+
 ### Das Plugin-Verzeichnis {#the-plugin-directory}
 
 `update --plugins` ruft eine signierte Schlüsselliste und einen signierten Index aus einem Plugin-Verzeichnis ab. Für installierte `.calcite`-Pakete, die im Index stehen, installiert der Befehl neuere freigegebene Versionen, auch wenn das Serverprogramm bereits aktuell ist. Vor der Installation prüft er, ob ID, Version und SHA-256-Prüfsumme genau mit der Freigabe übereinstimmen. Auch `--force` umgeht diese Prüfung nicht. Hat das Verzeichnis eine installierte Version inzwischen zurückgezogen, meldet der Server das und behält sie bei. Laufende Plugins lädt er nach Möglichkeit im Betrieb neu. Andernfalls läuft die alte Version bis zum nächsten Neustart weiter. Der Server startet nur dann selbstständig neu, wenn auch Calcite ein Update erhält. Geplante Updates installieren nie Plugins. [`/plugin`](installing-plugins.md) installiert Plugins ausschließlich aus dem offiziellen Verzeichnis.

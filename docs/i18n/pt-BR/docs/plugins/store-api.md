@@ -62,7 +62,7 @@ curl 'https://calcitemc.com/api/v1/listings?limit=100&after=atlas'
 
 ### Pesquisa {#search}
 
-Um plugin corresponde quando todas as palavras estão no nome, no ID ou no nome do criador. No port de um mod, os autores originais também contam. Primeiro vem o plugin cujo nome ou ID é exatamente o seu texto, depois os mais baixados. Sem `q`, você recebe os plugins mais baixados.
+Um plugin corresponde quando todas as palavras estão no nome, no ID, no nome do criador, no resumo ou nas tags. No port de um mod, os autores originais também contam. Primeiro vem o plugin cujo nome ou ID é exatamente o seu texto, depois os encontrados pelo nome, ID ou criador e, por último, os encontrados pelo resumo ou pelas tags. Em cada grupo, os mais baixados vêm primeiro. Sem `q`, você recebe os plugins mais baixados.
 
 Uma pesquisa devolve até 50 plugins, ou menos com `limit`. Ela não tem páginas: `more` é `true` quando havia outros, então refine a pesquisa. O texto pode ter 200 bytes.
 

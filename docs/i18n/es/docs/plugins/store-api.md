@@ -62,7 +62,7 @@ curl 'https://calcitemc.com/api/v1/listings?limit=100&after=atlas'
 
 ### Búsqueda {#search}
 
-Un plugin coincide cuando todas las palabras están en su nombre, su ID o el nombre de su creador. En la adaptación de un mod también cuentan los autores originales. Primero sale el plugin cuyo nombre o ID es exactamente tu texto y después los más descargados. Sin `q` obtienes los plugins más descargados.
+Un plugin coincide cuando todas las palabras están en su nombre, su ID, el nombre de su creador, el resumen o las etiquetas. En la adaptación de un mod también cuentan los autores originales. Primero sale el plugin cuyo nombre o ID es exactamente tu texto, después las coincidencias en el nombre, el ID o el creador y al final las encontradas por el resumen o las etiquetas. Dentro de cada grupo van primero los más descargados. Sin `q` obtienes los plugins más descargados.
 
 Una búsqueda devuelve hasta 50 plugins, o menos con `limit`. No tiene páginas: `more` es `true` cuando había más, así que afina la búsqueda. El texto puede ocupar 200 bytes.
 

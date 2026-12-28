@@ -439,6 +439,9 @@ pub struct RegionChunk {
     /// layers `read` queued (CAL-2649).
     pub saved_status: u32 = 0
     pub saved_light: Shared<SavedLight>? = none
+    /// A chunk read for a neighbor keeps its level's times when parked again.
+    pub saved_last_update: i64 = 0
+    pub saved_inhabited_time: i64 = 0
     /// Per-block 16 × 16 × 16 biomes upscaled at `ChunkStatus.BIOMES` via `CachedChunkBiomeResolver`.
     pub upscaled_biomes: List<BiomeContainer> = List<BiomeContainer>()
 }
@@ -1111,18 +1114,36 @@ impl RegionChunk {
     /// the light saved for each section, the one just below the world and the one just above it
     /// too, a later one over an earlier, as `read` queues them for the light engine (CAL-2649).
     pub fn saved(facts: Facts, given: own ChunkData, min_y: i32, height: i32) -> RegionChunk {
+        let last_update = given.last_update
+        let inhabited_time = given.inhabited_time
         let ChunkData { status: saved_status, sections: saved_sections, heightmaps: saved_maps, block_ticks: block_ticks, fluid_ticks: fluid_ticks, post_processing: post, entities: entities, block_entities: block_entities, provider_biomes: provider_biomes, retrogen: retrogen, upgrade: upgrade, .. } = given
         var sections = saved_sections
         var maps = saved_maps
         let count = usize.wrap(height) / 16
         let min_section = min_y >> 4
-        var filled = Filled { min_y: min_y, height: height, states: [u16.wrap(facts.ids.air_state); count * 4096], ocean_floor: [min_y; 256], world_surface: [min_y; 256], marked: [] }
+        // Bound the allocation by the highest section that might have a
+        // block other than plain air. Include duplicates here. The usual
+        // trim in `of` handles superseded entries and unused palette IDs.
+        let air = facts.ids.air_state
+        let plain_air = air <= u32(u16.MAX) and facts.is_air(air)
+        var stored = if plain_air { 0usize } else { count }
+        for section in sections {
+            let i = section.y - min_section
+            if i < 0 or usize.wrap(i) >= count or usize.wrap(i) < stored { continue }
+            if let blocks = section.blocks {
+                if blocks.bits() != 0 or blocks.get_at(0) != air {
+                    stored = usize.wrap(i) + 1usize
+                }
+            }
+        }
+        var filled = Filled { min_y: min_y, height: height, states: [u16.wrap(air); stored * 4096], ocean_floor: [min_y; 256], world_surface: [min_y; 256], marked: [] }
         var placed: List<bool> = [false; count]
         var saved_biomes = List<BiomeContainer?>()
         for _ in 0..count {
             saved_biomes.push(none)
         }
         let light = SavedLight.taken_from(mut sections, min_section, count)
+        var decoded = List<u32>()
         // From the last saved back, so the first found at a height is the one that's kept.
         while let popped = sections.pop() {
             var section = popped
@@ -1136,9 +1157,21 @@ impl RegionChunk {
             let blocks = section.blocks.take() else continue
             placed[usize.wrap(i)] = true
             let base = usize.wrap(i) * 4096
-            for k in 0..4096usize {
-                filled.set_state(base + k, blocks.get_at(k))
+            if blocks.bits() == 0 {
+                // As in the per-block loop, a short palette must fail.
+                let state = blocks.get_at(4095usize)
+                if plain_air and state == air { continue }
+                if state <= u32(u16.MAX) and not filled.is_wide() {
+                    for k in base..base + 4096usize { filled.states[k] = u16.wrap(state) }
+                } else {
+                    for k in base..base + 4096usize { filled.set_state(k, state) }
+                }
+                continue
             }
+            // Decode each storage word once. Reuse the same scratch space for
+            // every mixed section, including those using direct registry IDs.
+            blocks.values_into(mut decoded)
+            restore_saved_states(mut filled, base, decoded)
         }
         var marked = List<List<u16>>()
         for i in 0..count {
@@ -1154,6 +1187,12 @@ impl RegionChunk {
         }
         filled.marked = marked
         var c = RegionChunk.of(facts, filled)
+        // Keep a count for every logical section, including air that can be
+        // read or first written later, just as after trimming in `of`.
+        if stored < count {
+            c.non_air.reserve(count - stored)
+            for _ in stored..count { c.non_air.push(0) }
+        }
         c.saved_status = saved_status
         c.upgrade = upgrade
         if let r = retrogen {
@@ -1162,6 +1201,8 @@ impl RegionChunk {
                 c.below_zero = some(r)
             }
         }
+        c.saved_last_update = last_update
+        c.saved_inhabited_time = inhabited_time
         if let kept = light {
             c.saved_light = some(Shared(kept))
         }
@@ -1184,10 +1225,8 @@ impl RegionChunk {
         if all_biomes {
             var ub = List<BiomeContainer>()
             ub.reserve(count)
-            for sb in saved_biomes {
-                if let b = sb {
-                    ub.push(b.copy())
-                }
+            for i in 0..count {
+                ub.push(saved_biomes[i].take()!)
             }
             c.upscaled_biomes = ub
             c.custom_upscaled_biomes = true
@@ -1267,6 +1306,8 @@ impl RegionChunk {
         }
         self.saved_status = 0
         self.saved_light = none
+        self.saved_last_update = 0
+        self.saved_inhabited_time = 0
         self.imposter = true
     }
 
@@ -2909,6 +2950,39 @@ impl Region {
             self.chunks[c].ensure_be_index()
         }
     }
+}
+
+// Common case: narrow the whole section while checking whether any state
+// uses high bits. On overflow, rewrite it from the intact u32 values so
+// set_state promotes the chunk and preserves all the sections read so far.
+fn restore_saved_states(filled: mut Filled, base: usize, values: List<u32>) {
+    if not filled.is_wide() {
+        var used = 0u32
+        for k in 0..4096usize {
+            let v = values[k]
+            used = used | v
+            filled.states[base + k] = u16.wrap(v)
+        }
+        if used <= u32(u16.MAX) { return }
+    }
+    for k in 0..4096usize { filled.set_state(base + k, values[k]) }
+}
+
+@test
+fn saved_states_promote_on_high_bits() {
+    var f = Filled { min_y: 0, height: 48, states: [9u16; 12288], ocean_floor: [], world_surface: [], marked: [] }
+    var values: List<u32> = [65535u32; 4096]
+    restore_saved_states(mut f, 8192usize, values)
+    assert(not f.is_wide())
+    values[0] = 70001u32
+    values[4095] = 65536u32
+    restore_saved_states(mut f, 4096usize, values)
+    assert(f.is_wide() and f.state_at(4095) == 9u32 and f.state_at(8192) == 65535u32)
+    values[0] = 9u32
+    values[1] = 80000u32
+    restore_saved_states(mut f, 0usize, values)
+    assert(f.state_at(0) == 9u32 and f.state_at(1) == 80000u32)
+    assert(f.state_at(4096) == 70001u32 and f.state_at(8191) == 65536u32 and f.state_at(12287) == 65535u32)
 }
 
 // A heightmap as a save holds it, each column's height from the world's bottom in the fewest

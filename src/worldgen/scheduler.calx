@@ -54,15 +54,16 @@ import world.pos.{ChunkPos}
 import worldgen.beardifier.{Beardifier}
 import worldgen.carried.{Carried}
 import worldgen.blending.{BlendTables, Blender, BlendingData, Border, HEIGHT_CHUNKS, OldChunk, blender_of, calculate, new_sides}
+import worldgen.facts.{EAST}
 import worldgen.generator.{BLOCK_SHIFT, CenterEvent, DecorateJob, FinishJob, GenSetup, GenTime, HEIGHT, Job, MIN_Y, Made, Parked, PlaceBack, PlaceJob, RegistryGenTables, TerrainJob, Worker, blend_tables_of, rank_of, source_of, structure_state, structures_tag}
 import worldgen.interval.{Thrown}
 import worldgen.locate.{Nearest, Reach, SavedLook, Wanted, reads_after}
 import worldgen.jigsaw.{ElementChecks}
-import worldgen.pieces.{LateStarts, Start, StartPatch, load_start, piece_changed, with_late_pieces}
+import worldgen.pieces.{Field, LateStarts, Piece, PieceData, Start, StartPatch, load_start, make_box, orient_box, piece_changed, with_late_pieces}
 import nbt.tag.{Tag}
 import worldgen.references.{ChunkBitset, Refs, StartMap, beardifier_for, chunk_key, create_references, read_back, references_read}
 import worldgen.region.{PoiChange, RegionChunk}
-import worldgen.structures.{RING_REACH, RingSearch, Rings, StructureState, Structures, UNKNOWN_RING}
+import worldgen.structures.{ADAPT_NONE, Config, RING_REACH, RingSearch, Rings, Structure, StructureState, Structures, UNKNOWN_RING}
 import worldgen.template.{Template, TemplateAsk}
 import pack.data.{Data}
 
@@ -162,6 +163,48 @@ fn chunk_wait_prioritizes_prerequisites_without_adding_wants() {
     assert(sched.next_peek() == some((1, 1)), "clearing the wait restores the background order")
     assert(sched.next_peek() == some((50, 50)), "do not dispatch a prioritized prerequisite twice")
     assert(sched.next_peek() == none, "do not emit stale priority entries")
+}
+
+@test
+fn finished_upgrades_release_their_decorated_cells() {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var s = Scheduler.new(structures, List<RingSearch>())
+    s.by_asking = true
+    // Repeated reads of a held decoration count once. A dropped upgrade
+    // resumes handovers until a replacement finish really comes back.
+    for x in [-17i32, -16i32, -15i32] {
+        let k = chunk_key(x, -1)
+        s.nodes.insert(node(DECORATE, x, -1), Node { missing: 0, state: DONE, dependents: [] })
+        s.want_decorated(x, -1, false)
+        s.want_decorated(x, -1, true)
+        assert(s.snapshots_set.contains(k))
+        s.mark_finishing(x, -1)
+        assert(not s.snapshots_set.contains(k) and s.wants_decorated(x, -1))
+        s.hold_decorated(x, -1, true)
+        assert(s.snapshots_set.contains(k) and s.wants_decorated(x, -1))
+        s.mark_finishing(x, -1)
+    }
+    assert(s.init_wanted_cells.get(chunk_key(-2, -1)) == some(1u32))
+    assert(s.init_wanted_cells.get(chunk_key(-1, -1)) == some(2u32))
+    for x in [-16i32, -17i32, -15i32] {
+        let k = chunk_key(x, -1)
+        let n = node(FINISH, x, -1)
+        s.nodes.insert(n, Node { missing: 0, state: RUNNING, dependents: [] })
+        s.mark_active_cell(n, true)
+        s.out += 1
+        assert(s.wants_decorated(x, -1))
+        s.finished_at(x, -1)
+        assert(not s.wants_decorated(x, -1), "finished chunk still pins its decoration")
+        assert(not s.init_finishing.contains(k) and not s.snapshots_set.contains(k) and not s.init_quiet.contains(k))
+        s.unwant_decorated(x, -1)
+        if x != -15 {
+            assert(s.init_wanted_cells.get(chunk_key(-1, -1)) == some(1u32))
+            assert(s.wants_decorated(-15, -1))
+        }
+    }
+    assert(s.init_wanted_cells.is_empty() and s.init_wanted.is_empty())
+    assert(not s.any_init_wanted_in_radius(-17, -1, 9))
+    assert(s.take_snapshot() == none and s.chunk_jobs_out() == 0)
 }
 
 @test
@@ -276,6 +319,77 @@ fn a_waiting_claim_is_held() {
 }
 
 @test
+fn evicting_a_node_without_saved_data_clears_its_terrain() {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var s = Scheduler.new(structures, List<RingSearch>())
+    s.by_asking = true
+    let k = chunk_key(-17, 15)
+    let n = node(TERRAIN, -17, 15)
+    s.nodes.insert(n, Node { missing: 0, state: DONE, dependents: [] })
+    s.terrain_done.insert(k)
+    let cells = Map<i64, u32>()
+    let empty = Map<i64, bool>()
+    let active = OpenHashSet<i64>()
+    var out = Evicted {}
+    s.evict_one(k, cells, 4, empty, empty, active, empty, mut out)
+    assert(out.count == 1 and not s.nodes.contains(n) and s.terrain_done.is_empty())
+    s.evict_one(k, cells, 4, empty, empty, active, empty, mut out)
+    assert(out.count == 1, "a stale entry spent a second eviction")
+}
+
+@test
+fn a_starts_block_waits_for_each_of_its_readers() {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var sched = Scheduler.new(structures, List<RingSearch>())
+    sched.by_asking = true
+    let n = node(STARTS, -2, -1)
+    sched.want_starts(-5, -4)
+    sched.want_starts(-5, -4)
+    sched.want_starts(-8, -1)
+    sched.drop_node(n)
+    assert(sched.requested_starts_tag(-5, -4) == none and sched.nodes[n].starts_readers == 3, "a miss lost a reader")
+    assert(starts_out(mut sched) == [(-2, -1)], "the readers didn't share their starts block")
+    starts_made(mut sched, -5, -4, "minecraft:a")
+    assert(sched.starts_tag(-5, -4, false) != none and sched.starts_tag(-5, -4, true) != none)
+    assert(sched.nodes[n].starts_readers == 3, "a lookup consumed a queued request")
+    let empty = Map<i64, bool>()
+    for left in [2usize, 1usize] {
+        assert(sched.requested_starts_tag(-5, -4) != none)
+        assert(sched.nodes[n].starts_readers == left and not sched.node_removable(n), "a duplicate read unpinned the block")
+        let held = sched.evict_cold(Map<i64, u32>(), 4, empty, empty, OpenHashSet<i64>(), empty, 64)
+        assert(held.count == 0, "a chunk left the block while another read waited")
+    }
+    assert(sched.requested_starts_tag(-8, -1) != none and sched.node_removable(n))
+    let gone = sched.evict_cold(Map<i64, u32>(), 4, empty, empty, OpenHashSet<i64>(), empty, 64)
+    assert(gone.starts.len() == 2 and not sched.nodes.contains(n), "the readers' two chunks weren't parked once each")
+    assert(sched.starts_tag(-5, -4, false) == none and sched.starts_tag(-8, -1, false) == none)
+
+    // A new request after eviction gets a new reader, even at the same coordinates.
+    sched.want_starts(-5, -4)
+    assert(sched.nodes[n].starts_readers == 1 and sched.requested_starts_tag(-5, -4) == none)
+    assert(starts_out(mut sched) == [(-2, -1)])
+    starts_made(mut sched, -5, -4, "minecraft:a")
+    assert(sched.requested_starts_tag(-5, -4) != none and sched.node_removable(n))
+}
+
+@test
+fn a_failed_look_cancels_only_its_blocks_readers() {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var sched = Scheduler.new(structures, List<RingSearch>())
+    sched.want_starts(-5, -4)
+    sched.want_starts(-5, -4)
+    sched.want_starts(-8, -1)
+    sched.want_starts(-4, -4)
+    assert(sched.next_peek() == some((-8, -4)))
+    assert(sched.unavailable_read(-8, -4, false) == [(-2, -1)], "a failed look must fail its whole block once")
+    assert(not sched.nodes.contains(node(STARTS, -2, -1)), "a failed block kept one of its readers")
+    assert(sched.nodes[node(STARTS, -1, -1)].starts_readers == 1)
+    assert(starts_out(mut sched) == [(-1, -1)])
+    starts_made(mut sched, -4, -4, "minecraft:b")
+    assert(sched.requested_starts_tag(-4, -4) != none and sched.node_removable(node(STARTS, -1, -1)))
+}
+
+@test
 fn a_failed_look_lets_go_of_its_blocks_claims() {
     let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
     var sched = Scheduler.new(structures, List<RingSearch>())
@@ -345,6 +459,149 @@ fn a_failed_look_lets_go_of_its_blocks_claims() {
     for (n, info) in wanted.nodes {
         assert(info.state == DONE, "node {kind_of(n)} at {x_of(n)}, {z_of(n)} was left waiting")
     }
+}
+
+fn fortress_reader(both: bool = false) -> Scheduler {
+    // A fortress crossing and three straight bridges from (0, 0) reach into (4, 0).
+    let fortress = Structure { id: String("minecraft:fortress"), kind: String("minecraft:fortress"), biomes: [], step: 0, adaptation: ADAPT_NONE, config: Config.Fortress }
+    var ids = Map<String, usize>()
+    ids.insert(fortress.id.copy(), 0)
+    var s = Scheduler.new(Structures { sets: [], registered: 0, structures: [fortress], structure_ids: ids, ranks: [0] }, [])
+    s.by_asking = true
+    var pieces = List<Piece>()
+    pieces.push(Piece { kind: String("minecraft:nebcr"), bb: make_box(2, 48, 2, EAST, 19, 10, 19), orientation: EAST, gen_depth: 0, data: PieceData.Fields(List<Field>()) })
+    for i in 0..3 {
+        let bb = orient_box(21 + i * 19, 51, 10, -1, -3, 0, 5, 10, 19, EAST)
+        pieces.push(Piece { kind: String("minecraft:nebs"), bb: bb, orientation: EAST, gen_depth: i + 1, data: PieceData.Fields(List<Field>()) })
+    }
+    let start = Start { id: String("minecraft:fortress"), chunk_x: 0, chunk_z: 0, references: 0, pieces: pieces }
+    s.want_starts(0, 0)
+    s.want_starts(4, 0)
+    for (bx, bz) in starts_out(mut s) {
+        var lists = List<List<Start>>()
+        var bridge = start.copy()
+        bridge.chunk_x = bx << BLOCK_SHIFT
+        for i in 0..16 {
+            lists.push(if (bx == 0 or both) and i == 0 { [bridge.copy()] } else { List<Start>() })
+        }
+        s.take(Made.Starts(bx, bz, lists, List<Entry>(), []))
+    }
+    return s
+}
+
+@test
+fn a_biome_waiting_for_its_reader_keeps_its_structure_references() {
+    var s = fortress_reader()
+    let origin = chunk_key(0, 0)
+    let terrain = chunk_key(3, 0)
+    let neighbor = chunk_key(4, 0)
+    assert(s.requested_starts_tag(0, 0) != none)
+    s.terrain_done.insert(terrain)
+    s.seeds.insert(terrain, SAVED_FULL)
+    s.biomes.insert(neighbor, Shared([1i32]))
+    assert(s.made_refs(4, 0)[0].chunks.values() == [origin])
+
+    // The terrain leaves first. Its neighbor's reader still holds the second
+    // block, so the neighbor has to park after the first block goes cold.
+    let cells = Map<i64, u32>()
+    let empty = Map<i64, bool>()
+    let active = OpenHashSet<i64>()
+    var out = Evicted {}
+    s.evict_one(terrain, cells, 4, empty, empty, active, empty, mut out)
+    assert(out.count == 1 and out.biomes.is_empty() and s.terrain_done.contains(terrain))
+    s.evict_one(origin, cells, 4, empty, empty, active, empty, mut out)
+    assert(s.requested_starts_tag(4, 0) != none)
+    s.evict_one(neighbor, cells, 4, empty, empty, active, empty, mut out)
+    assert(not s.terrain_done.contains(terrain), "the parked biome kept its terrain")
+    assert(out.biomes.len() == 1 and out.biomes[0].0 == 4 and out.biomes[0].1 == 0)
+    let Tag.Compound(tag) = out.biomes[0].3.copy() else panic("missing structures")
+    let Tag.Compound(refs) = tag.find("References") else panic("missing structure references")
+    let Tag.LongArray(chunks) = refs.find("minecraft:fortress") else panic("the biome lost the fortress before parking")
+    assert(chunks == [origin])
+    s.evict_one(origin, cells, 4, empty, empty, active, empty, mut out)
+    assert(out.starts.len() == 1 and not s.starts.chunks.contains(origin), "parking the last biome left the fortress pinned")
+}
+
+@test
+fn starts_reaching_each_other_park_together_after_the_last_reader_and_save() {
+    var s = fortress_reader(true)
+    let left = chunk_key(0, 0)
+    let right = chunk_key(4, 0)
+    for x in [0i32, 4i32] {
+        s.terrain_done.insert(chunk_key(x - 1, 0))
+        s.biomes.insert(chunk_key(x, 0), Shared([1i32]))
+    }
+    let expected = s.made_refs(0, 0)[0].chunks.values()
+    assert(expected.len() == 2 and s.made_refs(4, 0)[0].chunks.values() == expected)
+    let cells = Map<i64, u32>()
+    let empty = Map<i64, bool>()
+    let active = OpenHashSet<i64>()
+    var pending = Map<i64, bool>()
+    pending.insert(right, true)
+    var out = Evicted {}
+    assert(s.requested_starts_tag(0, 0) != none)
+    s.evict_one(left, cells, 4, empty, empty, active, empty, mut out, 2)
+    assert(out.count == 0 and s.requested_starts_tag(4, 0) != none, "the other block still had a reader")
+    s.evict_one(left, cells, 4, empty, empty, active, pending, mut out, 2)
+    assert(out.count == 0 and s.starts.chunks.contains(left), "a pending save lost its neighbor")
+    s.evict_one(left, cells, 4, empty, empty, active, empty, mut out, 1)
+    assert(out.count == 0, "one eviction split the pair")
+
+    let gone = s.evict_cold(cells, 4, empty, empty, active, empty, 64)
+    assert(gone.biomes.len() == 2 and not s.starts.chunks.contains(left) and not s.starts.chunks.contains(right))
+    for (_, _, _, tag) in gone.biomes {
+        let Tag.Compound(saved) = tag else panic("missing structures")
+        let Tag.Compound(refs) = saved.find("References") else panic("missing references")
+        let Tag.LongArray(chunks) = refs.find("minecraft:fortress") else panic("missing fortresses")
+        assert(chunks == expected, "one of the parked chunks lost a start or changed reference order")
+    }
+}
+
+@test
+fn restarting_the_scheduler_keeps_the_order_of_held_references() {
+    let id = String("minecraft:fortress")
+    let fortress = Structure { id: id.copy(), kind: id.copy(), biomes: [], step: 0, adaptation: ADAPT_NONE, config: Config.Fortress }
+    var ids = Map<String, usize>()
+    ids.insert(id.copy(), 0)
+    let structures = Structures { sets: [], registered: 0, structures: [fortress], structure_ids: ids, ranks: [0] }
+    var prior = Scheduler.new(structures.copy(), [])
+    var tag = JavaHashMap<String, Tag>()
+    tag.insert(id, Tag.LongArray([3i64, 2i64]))
+    var parked = ChunkBitset()
+    for x in [4i32, 5i32, 8i32, 9i32] { parked.insert(chunk_key(x, 0)) }
+    for x in 4..8 { prior.saved_refs(x, 0, some(Tag.Compound(tag.copy()))) }
+    prior.saved_refs(8, 0, some(Tag.Compound(JavaHashMap<String, Tag>())))
+    prior.refs_saved(4, 0)
+    prior.refs_saved(5, 0)
+    prior.level_refs_handed(chunk_key(9, 0), true, true)
+    var looked = Map<i64, bool>()
+    looked.insert(chunk_key(6, 0), true)
+    let idle = prior.take_idle_refs(parked, looked)!
+    var current = Scheduler.new(structures, [])
+    current.restore_idle_refs(idle)
+    current.refs_saved(5, 0)
+    for x in 4..7 {
+        let refs = current.made_refs(x, 0)
+        let expected: List<i64> = if x == 4 { [3i64, 2i64] } else { [2i64, 3i64] }
+        assert(refs.len() == 1 and refs[0].chunks.values() == expected)
+    }
+    assert(not current.refs_saved_read.contains(chunk_key(7, 0)))
+    let empty = chunk_key(8, 0)
+    assert(current.refs_saved_read.contains(empty) and current.refs_saved_read[empty].is_empty())
+    assert(current.expects_level_refs(chunk_key(9, 0)))
+
+    // A real level write includes the first two reads. Only the third
+    // is still due after unpacking the new array, even if a look repeats.
+    let k = chunk_key(5, 0)
+    current.refs_read[k].handed = 2
+    current.level_refs_handed(k, true)
+    current.refs_saved(5, 0)
+    assert(current.expects_level_refs(k))
+    current.seeds.insert(k, SAVED_DECORATED)
+    current.saved_refs(5, 0, some(Tag.Compound(tag.copy())), true)
+    assert(current.refs_read[k].count == 1 and not current.expects_level_refs(k))
+    current.saved_refs(5, 0, some(Tag.Compound(JavaHashMap<String, Tag>())))
+    assert(current.made_refs(5, 0)[0].chunks.values() == [3i64, 2i64])
 }
 
 @test
@@ -556,7 +813,7 @@ struct Node {
     state: u8
     refs_saved_while_out: bool = false
     dependents: List<i64>
-    starts_requested: bool = false
+    starts_readers: usize = 0
     asked: (u64, u64) = (0, 0)
 }
 
@@ -592,6 +849,25 @@ pub struct Evicted {
 struct ChangedWatch {
     need_finish: bool
     undecorated: List<i64>
+}
+
+// The holder saves that affect the reference order (CAL-1326). When the
+// level saves a decoration, its array already includes the reads up to that
+// handover. Later holder saves must still be applied to the new base.
+struct ReferenceReads {
+    count: i32 = 0
+    handed: i32 = 0
+    // A real handover can include zero holder reads. -1 means no handover.
+    in_save: i32 = -1
+}
+
+/// The part of reference history a fresh scheduler cannot get from disk.
+/// Keep the exact sets, including a known empty set, without retaining the
+/// scheduler's map capacities or the starts and terrain they referred to.
+pub struct IdleReferences {
+    reads: List<(i64, i32, i32)> = []
+    empty: List<i64> = []
+    bases: List<(i64, List<Refs>)> = []
 }
 
 /// What schedules the generator's jobs, with what they've made so far.
@@ -648,7 +924,7 @@ pub struct Scheduler {
     refs: OpenHashMap<i64, List<Refs>>
     // How many times each chunk's references were saved as its holder let it go and are to be
     // read back, `refs_saved` (CAL-1326).
-    refs_read: Map<i64, i32> = Map<i64, i32>()
+    refs_read: Map<i64, ReferenceReads> = Map<i64, ReferenceReads>()
     // Each chunk read past `minecraft:structure_starts`, the references its save keeps, read back
     // as vanilla's read reads them, `saved_refs` (CAL-1334).
     refs_saved_read: Map<i64, List<Refs>> = Map<i64, List<Refs>>()
@@ -1214,6 +1490,11 @@ impl Scheduler {
         if self.centers.contains(k) and not self.centers[k].full {
             self.drop_center(x, z)
         }
+        self.clear_decorated_request(x, z, k)
+        self.drop_node(node(DECORATE, x, z))
+    }
+
+    fn clear_decorated_request(mut self, x: i32, z: i32, k: i64) {
         if self.init_wanted.remove(k) != none {
             self.mark_init_wanted_cell(x, z, false)
         }
@@ -1221,7 +1502,6 @@ impl Scheduler {
         self.init_finishing.remove(k)
         // Lazy tombstone: `take_snapshot()` already skips entries removed from `snapshots_set`.
         self.snapshots_set.remove(k)
-        self.drop_node(node(DECORATE, x, z))
     }
 
     // The chunk at `k`, wanted decorated, is to be handed back as it is now, unless the server has
@@ -1303,6 +1583,13 @@ impl Scheduler {
                 continue
             }
             found = self.snapshot_of(x, z)
+            if let reads = self.refs_read.get(k) {
+                // A decoration already out can return a set older than the
+                // count (CAL-1357). Don't guess which reads made that array.
+                let d = node(DECORATE, x, z)
+                let older = self.refs.contains(k) and self.nodes.contains(d) and self.nodes[d].refs_saved_while_out
+                self.refs_read[k].handed = if older { -1 } else { reads.count }
+            }
             break
         }
         for k in waiting {
@@ -1403,7 +1690,7 @@ impl Scheduler {
             if kind_of(n) == FINISH or kind_of(n) >= CENTER_PEEK or (kind_of(n) == DECORATE and self.init_wanted.contains(chunk_key(x_of(n), z_of(n)))) {
                 roots.push(n)
             }
-            if kind_of(n) == STARTS and self.nodes[n].starts_requested {
+            if kind_of(n) == STARTS and self.nodes[n].starts_readers != 0 {
                 starts.push(n)
             }
             if kind_of(n) == STARTS and self.block_claimed(x_of(n), z_of(n)) {
@@ -1418,7 +1705,7 @@ impl Scheduler {
         }
         var blocks = List<(i32, i32)>()
         for n in starts {
-            self.nodes[n].starts_requested = false
+            self.nodes[n].starts_readers = 0
             blocks.push((x_of(n), z_of(n)))
             self.drop_node(n)
         }
@@ -1449,7 +1736,7 @@ impl Scheduler {
             return
         }
         let state = self.nodes[n].state
-        if state == RUNNING or state == DONE or self.nodes[n].starts_requested or not self.nodes[n].dependents.is_empty() {
+        if state == RUNNING or state == DONE or self.nodes[n].starts_readers != 0 or not self.nodes[n].dependents.is_empty() {
             return
         }
         // A map's claim waits for its block's starts, which nothing else may ask for (CAL-2636).
@@ -1603,7 +1890,19 @@ impl Scheduler {
         // dependent must not strand a synchronous or asynchronous starts read.
         let n = node(STARTS, x >> BLOCK_SHIFT, z >> BLOCK_SHIFT)
         _ = self.need(n)
-        self.nodes[n].starts_requested = true
+        self.nodes[n].starts_readers += 1
+    }
+
+    /// Each proto read waits outside the dependency graph. Keep the whole
+    /// starts block until the last reader gets a tag, including duplicate reads
+    /// of the same chunk. A miss stays on the queue for the next pass.
+    pub fn requested_starts_tag(mut self, x: i32, z: i32) -> Tag? {
+        let tag = self.starts_tag(x, z, true) else return none
+        let n = node(STARTS, x >> BLOCK_SHIFT, z >> BLOCK_SHIFT)
+        if let pending = mut self.nodes.find(n) {
+            if pending.starts_readers != 0 { pending.starts_readers -= 1 }
+        }
+        return some(tag)
     }
 
     /// The starts of the chunk x, z, its `structures` compound as it's saved at
@@ -1820,7 +2119,8 @@ impl Scheduler {
         while out.count < budget and checks < max_checks {
             let k = self.evict_queue.pop_first() else break
             checks += 1
-            self.evict_one(k, hot_cells, shift, init_held, init_saved, active, full_unwritten, mut out)
+            let remaining = budget - out.count
+            self.evict_one(k, hot_cells, shift, init_held, init_saved, active, full_unwritten, mut out, remaining)
         }
         return out
     }
@@ -2003,10 +2303,8 @@ impl Scheduler {
     }
 
     fn node_removable(self, n: i64) -> bool {
-        if not self.nodes.contains(n) {
-            return true
-        }
-        return self.nodes[n].state == DONE and self.nodes[n].dependents.is_empty() and not self.nodes[n].starts_requested
+        let pending = self.nodes.find(n) else return true
+        return pending.state == DONE and pending.dependents.is_empty() and pending.starts_readers == 0
     }
 
     fn terrain_done_around(self, x: i32, z: i32) -> bool {
@@ -2067,7 +2365,10 @@ impl Scheduler {
         self.prune_orphaned_terrain_done(x, z)
     }
 
+    // The terrain node is gone before this pass. Include the center, which
+    // a neighboring biome may still need until it has been parked.
     fn prune_orphaned_terrain_done(mut self, x: i32, z: i32) {
+        if self.terrain_done.is_empty() { return }
         for dz in -1..2 {
             for dx in -1..2 {
                 let nx = x + dx
@@ -2118,7 +2419,8 @@ impl Scheduler {
                 if self.any_active_in_radius(nx, nz, 13) or self.any_init_wanted_in_radius(nx, nz, 9) {
                     continue
                 }
-                if self.starts.non_empty.contains(nk) and self.any_undec_in_radius(nx, nz, 9) {
+                var alone = List<i64>()
+                if self.start_needed(nk, nx, nz, mut alone, 0) {
                     continue
                 }
                 let nbx = nx >> BLOCK_SHIFT
@@ -2133,12 +2435,60 @@ impl Scheduler {
                 self.starts_to_park.remove(nk)
                 self.resolve_changed_saved(nk)
                 self.remove_chunk_data(nk, nx, nz, nbx, nbz)
-                if self.can_leave_terrain_done(nx, nz) {
-                    self.terrain_done.remove(nk)
-                }
                 out.count += 1
             }
         }
+    }
+
+    // A starts read can finish before a neighboring biome is ready to park.
+    // Until it gets its own references, keep each origin that could contribute
+    // one. These are the same adapted bounds and search radius as create_references.
+    // Two starts can reach each other. Collect their chunks for one parking
+    // pass, bounded by the remaining budget. A neighbor parked on its own
+    // has no room for a group. Leave ordinary readers to their own turn.
+    fn start_needed(self, k: i64, x: i32, z: i32, group: mut List<i64>, limit: usize) -> bool {
+        let entries = self.starts.non_empty.find(k) else return false
+        if self.any_undec_in_radius(x, z, 9) { return true }
+        for entry in entries {
+            let min_x = (entry.min_x >> 4).max(x - 8)
+            let min_z = (entry.min_z >> 4).max(z - 8)
+            let max_x = (entry.max_x >> 4).min(x + 8)
+            let max_z = (entry.max_z >> 4).min(z + 8)
+            if min_x > max_x or min_z > max_z { continue }
+            for nz in min_z..=max_z {
+                for nx in min_x..=max_x {
+                    let target = chunk_key(nx, nz)
+                    if target == k or self.refs_saved_read.contains(target) { continue }
+                    // Canceling a finish can drop even cached references.
+                    let needs = if self.protos.contains(target) or self.held_protos.contains(target) {
+                        not self.is_finished_or_full(nx, nz)
+                    } else {
+                        self.by_asking and self.biomes.contains(target) and self.seeds.get(target) == some(SAVED_NOTHING) and not self.is_finished_or_full(nx, nz) and self.terrain_done_around(nx, nz)
+                    }
+                    if not needs or group.contains(target) { continue }
+                    if limit < 2 or not self.starts.non_empty.contains(target) { return true }
+                    if group.is_empty() { group.push(k) }
+                    if group.len() >= limit { return true }
+                    group.push(target)
+                }
+            }
+        }
+        return false
+    }
+
+    fn removable_terrain(self, k: i64, x: i32, z: i32) -> bool {
+        if self.changed.contains(k) or self.claims_has(x, z) {
+            return false
+        }
+        if self.any_active_in_radius(x, z, 13) or self.any_init_wanted_in_radius(x, z, 9) {
+            return false
+        }
+        let bx = x >> BLOCK_SHIFT
+        let bz = z >> BLOCK_SHIFT
+        if not self.node_removable(node(FINISH, x, z)) or not self.node_removable(node(DECORATE, x, z)) or not self.node_removable(node(TERRAIN, x, z)) or not self.node_removable(node(PEEK, x, z)) or not self.node_removable(node(READ, x, z)) or not self.node_removable(node(BIOMES, bx, bz)) or not self.node_removable(node(STARTS, bx, bz)) {
+            return false
+        }
+        return true
     }
 
     fn evict_one(
@@ -2151,52 +2501,64 @@ impl Scheduler {
         active: OpenHashSet<i64>,
         full_unwritten: Map<i64, bool>,
         out: mut Evicted,
+        limit: usize = 1,
     ) {
+        // Check the whole group before changing any of it. Ordinarily
+        // there's just k and no list storage is needed.
+        var group = List<i64>()
+        var i = 0usize
+        loop {
+            let key = if i == 0 { k } else { group[i] }
+            let cx = i32.wrap(key)
+            let cz = i32.wrap(key >> 32)
+            if hot_cells.contains(chunk_key(cx >> shift, cz >> shift)) or self.is_evict_pinned(key, init_held, init_saved, active, full_unwritten) {
+                return
+            }
+            if not self.removable_terrain(key, cx, cz) { return }
+            if self.protos.contains(key) and not self.biomes.contains(key) and self.seeds.get(key) != some(SAVED_FULL) { return }
+            if self.start_needed(key, cx, cz, mut group, limit) { return }
+            i += 1
+            if i >= group.len() { break }
+        }
         let x = i32.wrap(k)
         let z = i32.wrap(k >> 32)
-        if hot_cells.contains(chunk_key(x >> shift, z >> shift)) {
-            return
-        }
-        if self.is_evict_pinned(k, init_held, init_saved, active, full_unwritten) {
-            return
-        }
-        if self.changed.contains(k) or self.claims_has(x, z) {
-            return
-        }
-        if self.any_active_in_radius(x, z, 13) or self.any_init_wanted_in_radius(x, z, 9) {
-            return
-        }
-        // Keep non-empty start origins intact (with their `seeds` and `FINISH` node) while any
-        // undecorated proto within Chebyshev 8 may still read or mutate their pieces.
-        if self.starts.non_empty.contains(k) and self.any_undec_in_radius(x, z, 9) {
-            return
-        }
-        let bx = x >> BLOCK_SHIFT
-        let bz = z >> BLOCK_SHIFT
-        if not self.node_removable(node(FINISH, x, z)) or not self.node_removable(node(DECORATE, x, z)) or not self.node_removable(node(TERRAIN, x, z)) or not self.node_removable(node(PEEK, x, z)) or not self.node_removable(node(READ, x, z)) or not self.node_removable(node(BIOMES, bx, bz)) or not self.node_removable(node(STARTS, bx, bz)) {
-            return
-        }
-        let has_proto = self.protos.contains(k)
-        let has_biome = self.biomes.contains(k)
-        let has_start = self.starts.chunks.contains(k)
-        let has_seed = self.seeds.contains(k)
         let has_node = self.nodes.contains(node(FINISH, x, z)) or self.nodes.contains(node(DECORATE, x, z)) or self.nodes.contains(node(TERRAIN, x, z)) or self.nodes.contains(node(PEEK, x, z)) or self.nodes.contains(node(READ, x, z))
-        if not has_proto and not has_biome and not has_start and not has_seed and not has_node {
+        if not self.protos.contains(k) and not self.biomes.contains(k) and not self.starts.chunks.contains(k) and not self.seeds.contains(k) and not has_node {
             if self.terrain_done.contains(k) and self.can_leave_terrain_done(x, z) {
                 self.terrain_done.remove(k)
             }
             return
         }
+        if not group.is_empty() {
+            // Every tag sees every start, in the same order as a full park.
+            for key in group {
+                self.park_for_eviction(key, i32.wrap(key), i32.wrap(key >> 32), mut out)
+            }
+            for key in group {
+                let cx = i32.wrap(key)
+                let cz = i32.wrap(key >> 32)
+                self.remove_chunk_data(key, cx, cz, cx >> BLOCK_SHIFT, cz >> BLOCK_SHIFT)
+            }
+            out.count += group.len()
+            return
+        }
+        self.park_for_eviction(k, x, z, mut out)
+        if self.terrain_done.contains(k) {
+            self.try_park_biome_neighbors(x, z, hot_cells, shift, init_held, init_saved, active, full_unwritten, mut out)
+        }
+        self.remove_chunk_data(k, x, z, x >> BLOCK_SHIFT, z >> BLOCK_SHIFT)
+        out.count += 1
+    }
+
+    fn park_for_eviction(mut self, k: i64, x: i32, z: i32, out: mut Evicted) {
+        let has_biome = self.biomes.contains(k)
+        let has_start = self.starts.chunks.contains(k)
+        let has_seed = self.seeds.contains(k)
         let seed = self.seeds.get(k) ?? SAVED_NOTHING
-        if has_proto {
-            let made = self.protos.remove(k) else return
+        if self.protos.contains(k) {
+            let made = self.protos.remove(k)!
             if seed != SAVED_FULL {
-                let biomes_copy = if let b = self.biomes.find(k) {
-                    b.value.copy()
-                } else {
-                    self.protos.insert(k, made)
-                    return
-                }
+                let biomes_copy = self.biomes[k].value.copy()
                 self.set_proto_undecorated(k, false)
                 if let kept = Carried.of(made) {
                     self.carried.insert(k, kept)
@@ -2215,17 +2577,8 @@ impl Scheduler {
                 self.set_proto_undecorated(k, false)
                 _ = self.release_refs(x, z)
             }
-            if self.terrain_done.contains(k) {
-                self.try_park_biome_neighbors(x, z, hot_cells, shift, init_held, init_saved, active, full_unwritten, mut out)
-            }
-            self.remove_chunk_data(k, x, z, bx, bz)
-            if self.can_leave_terrain_done(x, z) {
-                self.terrain_done.remove(k)
-            }
-            out.count += 1
             return
         }
-        var parked_any = false
         if self.by_asking and has_biome and has_start and has_seed and seed == SAVED_NOTHING and not self.is_finished_or_full(x, z) and self.terrain_done_around(x, z) {
             let refs = self.made_refs(x, z)
             let tag = structures_tag(self.structures, refs, self.starts.chunks[k].value, x, z)
@@ -2233,22 +2586,13 @@ impl Scheduler {
             self.parked_start_keys.insert(k)
             self.starts_to_park.remove(k)
             self.resolve_changed_saved(k)
-            parked_any = true
-        } else if not parked_any and has_start and has_seed and seed == SAVED_NOTHING and self.starts_to_park.contains(k) and not self.is_finished_or_full(x, z) {
+        } else if has_start and has_seed and seed == SAVED_NOTHING and self.starts_to_park.contains(k) and not self.is_finished_or_full(x, z) {
             let tag = structures_tag(self.structures, List<Refs>(), self.starts.chunks[k].value, x, z)
             out.starts.push((x, z, tag))
             self.parked_start_keys.insert(k)
             self.starts_to_park.remove(k)
             self.resolve_changed_saved(k)
         }
-        if self.terrain_done.contains(k) {
-            self.try_park_biome_neighbors(x, z, hot_cells, shift, init_held, init_saved, active, full_unwritten, mut out)
-        }
-        self.remove_chunk_data(k, x, z, bx, bz)
-        if self.can_leave_terrain_done(x, z) {
-            self.terrain_done.remove(k)
-        }
-        out.count += 1
     }
 
     fn mark_active_cell(mut self, n: i64, add: bool) {
@@ -2362,6 +2706,44 @@ impl Scheduler {
 
     pub fn restore_carried(mut self, carried: own Map<i64, Carried>) {
         self.carried = carried
+    }
+
+    /// Once the last held chunk is gone, the current handover is over. Keep
+    /// only the count of holder reads and how many its level save includes.
+    /// The IO thread reads ordinary saves again. A generator park carries on
+    /// from memory, and a replay gets only the first recorded look (CAL-1334).
+    pub fn take_idle_refs(mut self, parked: ChunkBitset, looked: Map<i64, bool>) -> IdleReferences? {
+        var history = IdleReferences {}
+        for (k, r) in self.refs_read {
+            if r.count > 0 or (r.in_save >= 0 and parked.contains(k)) {
+                history.reads.push((k, r.count, r.in_save))
+            }
+        }
+        var keep = List<i64>()
+        for (k, list) in self.refs_saved_read {
+            if not parked.contains(k) and not looked.contains(k) { continue }
+            if list.is_empty() {
+                history.empty.push(k)
+            } else {
+                keep.push(k)
+            }
+        }
+        for k in keep {
+            history.bases.push((k, self.refs_saved_read.remove(k)!))
+        }
+        if history.reads.is_empty() and history.empty.is_empty() and history.bases.is_empty() { return none }
+        return some(history)
+    }
+
+    /// Before any of the reads that came in while the generator slept.
+    pub fn restore_idle_refs(mut self, history: own IdleReferences) {
+        let IdleReferences { reads: reads, empty: empty, bases: kept } = history
+        for (k, count, included) in reads {
+            self.refs_read.insert(k, ReferenceReads { count: count, in_save: included })
+        }
+        for k in empty { self.refs_saved_read.insert(k, List<Refs>()) }
+        var bases = kept
+        while let (k, list) = bases.pop() { self.refs_saved_read.insert(k, list) }
     }
 
     pub fn refs_read_count(self) -> usize {
@@ -3214,7 +3596,10 @@ impl Scheduler {
     /// of it and kept it says.
     pub fn finished_at(mut self, x: i32, z: i32) {
         let k = chunk_key(x, z)
-        self.init_finishing.remove(k)
+        // A promoted decoration stays wanted while FINISH can still be cancelled.
+        // Once it comes back, the level lets go of its hold too. Leaving the old
+        // request here would keep its whole cell and the neighboring terrain hot.
+        self.clear_decorated_request(x, z, k)
         self.done(node(FINISH, x, z))
         if not self.by_asking and not self.scripted {
             self.done_prune_queue.push_last(k)
@@ -3451,7 +3836,7 @@ impl Scheduler {
         self.refs_due_now(n)
         let dep_len = self.nodes[n].dependents.len()
         if dep_len == 0 {
-            if not self.by_asking and not self.scripted and kind_of(n) == FINISH and not self.nodes[n].starts_requested {
+            if not self.by_asking and not self.scripted and kind_of(n) == FINISH and self.nodes[n].starts_readers == 0 {
                 self.pruned_finished.insert(chunk_key(x_of(n), z_of(n)))
                 _ = self.nodes.remove(n)
             }
@@ -3969,22 +4354,51 @@ impl Scheduler {
     fn made_refs(self, x: i32, z: i32) -> List<Refs> {
         let key = chunk_key(x, z)
         var made = if self.refs_saved_read.contains(key) { self.refs_saved_read[key].copy() } else { create_references(self.structures, self.starts, x, z) }
-        let times = self.refs_read.get(chunk_key(x, z)) ?? 0
+        let times = if let reads = self.refs_read.get(key) { reads.count } else { 0 }
         for _ in 0..times {
             made = read_back(made)
         }
         return made
     }
 
+    /// Whether the level is saving the handover whose read count we know.
+    /// An older handover or a failed save cannot establish a new base.
+    pub fn level_refs_handed(mut self, key: i64, latest: bool, parked: bool = false) {
+        if not self.refs_read.contains(key) and (not latest or (not parked and not self.refs_saved_read.contains(key))) {
+            return
+        }
+        var reads = self.refs_read.get(key) ?? ReferenceReads {}
+        reads.in_save = if latest { reads.handed } else { -1 }
+        if reads.in_save < 0 and reads.count == 0 {
+            _ = self.refs_read.remove(key)
+        } else {
+            self.refs_read.insert(key, reads)
+        }
+    }
+
+    /// A new look after the level saved the decoration it was handed.
+    /// A second answer for the same look must not replace the set again.
+    pub fn expects_level_refs(self, key: i64) -> bool {
+        let reads = self.refs_read.get(key) else return false
+        return reads.in_save >= 0 and not self.seeds.contains(key) and not self.refs.contains(key)
+    }
+
     /// The references the chunk at `x`, `z`'s save keeps, `refs`, where it was saved past
     /// `minecraft:structure_starts` (CAL-1334): vanilla's read sets them, each structure's set made
     /// from the array its save keeps, `unpackStructureReferences`, and its generation doesn't make
     /// them again, so they're its references in place of those made fresh, `references_read`. One
-    /// already known keeps what it had.
-    pub fn saved_refs(mut self, x: i32, z: i32, refs: own Tag?) {
+    /// already known keeps what it had until a new level save is read.
+    pub fn saved_refs(mut self, x: i32, z: i32, refs: own Tag?, level_read: bool = false) {
         let saved = refs else return
         let key = chunk_key(x, z)
-        if self.refs_saved_read.contains(key) or self.refs.contains(key) {
+        if self.refs.contains(key) { return }
+        // The accepted array already includes earlier holder reads. Apply
+        // only those after the handover, even on the second real load.
+        if level_read and self.saved_decorated(x, z) {
+            let reads = self.refs_read.remove(key)!
+            let later = reads.count - reads.in_save
+            if later > 0 { self.refs_read.insert(key, ReferenceReads { count: later }) }
+        } else if self.refs_saved_read.contains(key) {
             return
         }
         self.refs_saved_read.insert(key, references_read(self.structures, saved, x, z))
@@ -4000,7 +4414,9 @@ impl Scheduler {
             return
         }
         let key = chunk_key(x, z)
-        self.refs_read.insert(key, (self.refs_read.get(key) ?? 0) + 1)
+        var reads = self.refs_read.get(key) ?? ReferenceReads {}
+        reads.count += 1
+        self.refs_read.insert(key, reads)
         if let kept = self.refs.remove(key) {
             self.refs.insert(key, read_back(kept))
         }
@@ -4620,7 +5036,7 @@ impl Generator {
     pub fn starts_at(mut self, x: i32, z: i32) -> Tag? {
         self.s.want_starts(x, z)
         loop {
-            if let t = self.s.starts_tag(x, z, true) {
+            if let t = self.s.requested_starts_tag(x, z) {
                 for p in self.s.problems {
                     self.problems.push(p.copy())
                 }

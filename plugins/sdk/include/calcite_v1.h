@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 62u
-#define CALCITE_V1_ABI_VERSION 0x1003eu
-#define CALCITE_V1_FN_COUNT 449u
+#define CALCITE_V1_ABI_MINOR 65u
+#define CALCITE_V1_ABI_VERSION 0x10041u
+#define CALCITE_V1_FN_COUNT 450u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2404,6 +2404,7 @@ typedef struct CalciteHostV1 {
     int32_t (*player_item_transaction)(void* host, uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
     int32_t (*player_enchantment_seed)(void* host, uint64_t ctx, uint64_t player, int32_t* out);
     int32_t (*player_set_enchantment_seed)(void* host, uint64_t ctx, uint64_t player, int32_t seed);
+    int32_t (*live_chunk_pause)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3936,8 +3937,9 @@ CALCITE_V1_IMPORT("live_block_entity_read") int32_t calcite_v1_live_block_entity
  * other, vanilla decides. (ID 311)
  */
 CALCITE_V1_IMPORT("live_block_entity_write") int32_t calcite_v1_live_block_entity_write(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* saved_ptr, size_t saved_len, const uint8_t* client_ptr, size_t client_len, uint32_t send);
-/* How far a chunk is loaded. Bits: 1 fully loaded, 2 its blocks tick, 4 its entities tick. (ID
- * 312)
+/* How far a chunk is loaded. Bits: 1 fully loaded, 2 its blocks tick, 4 its entities tick, 8 any
+ * plugin paused it with `live_chunk_pause`, since 1.63. Bit 8 can be set on a chunk that isn't
+ * loaded, so to know whether one is, test bit 1 and not whether the result is 0. (ID 312)
  */
 CALCITE_V1_IMPORT("live_chunk_state") int32_t calcite_v1_live_chunk_state(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
 /* Every open world, the overworld first. (ID 313) */
@@ -4083,14 +4085,20 @@ CALCITE_V1_IMPORT("live_menu_slot") int32_t calcite_v1_live_menu_slot(uint64_t c
 CALCITE_V1_IMPORT("live_menu_number") int32_t calcite_v1_live_menu_number(uint64_t ctx, uint64_t player, uint32_t index, int32_t value);
 /* Closes the plugin's menu a player has open, without the live call `menu_close`. (ID 363) */
 CALCITE_V1_IMPORT("live_menu_close") int32_t calcite_v1_live_menu_close(uint64_t ctx, uint64_t player);
-/* The container of the block at a position, such as a chest, with both halves of a double one.
- * Gives `not_found` where there's none. (ID 364)
+/* The container of the block at a position, such as a chest, with both halves of a double one, or
+ * another plugin's block whose definition has `container` and `container_shared`, which that
+ * plugin's live instance answers for as it does a hopper. Gives the number of slots, or
+ * `not_found` where there's none, for a container of the plugin's own, and for another plugin's
+ * while this one answers such a call itself. Reaching another plugin's containers is from plugin
+ * API 1.64; a caller that supports older servers should check first that `abi_version()` is at
+ * least `0x10040` (1.64). (ID 364)
  */
 CALCITE_V1_IMPORT("live_container") int32_t calcite_v1_live_container(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
 /* What's in a container's slots. (ID 365) */
 CALCITE_V1_IMPORT("live_container_read") int32_t calcite_v1_live_container_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
 /* Sets a slot of a container, and tells what watches it. `conflict` where another plugin guards
- * it, or either half of a double chest. (ID 366)
+ * it, or either half of a double chest. `not_found` too where the plugin whose container it is
+ * failed to take the stack, though it may already have stored it first. (ID 366)
  */
 CALCITE_V1_IMPORT("live_container_set") int32_t calcite_v1_live_container_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
 /* The slots of a container that can be reached from a side. (ID 367) */
@@ -4586,6 +4594,22 @@ CALCITE_V1_IMPORT("player_enchantment_seed") int32_t calcite_v1_player_enchantme
  * always give the same offers. The seed they had already changes nothing. (ID 448)
  */
 CALCITE_V1_IMPORT("player_set_enchantment_seed") int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);
+/* Pauses a chunk, or resumes it, from the start of the world's next tick. A paused chunk stays
+ * loaded and players still see it, walk in it and change it, but its entities, block entities,
+ * scheduled ticks and random ticks stand still, as beyond the simulation distance. Nothing in it
+ * but players is pushed, by what bumps into it or by an explosion. What rides something goes on or
+ * stands still with what carries it, but players always go on, and can get off. No mobs spawn in
+ * it naturally or as patrols, phantoms, cats, sieges or wandering traders. Its own mobs don't
+ * despawn, but still count towards the mob caps. Once it's resumed, its scheduled ticks and its
+ * hoppers' cooldowns have as long left as they had, also if it was saved or unloaded meanwhile,
+ * and a tick scheduled meanwhile waits its whole delay. It works for a chunk that isn't loaded yet
+ * too. A plugin can have at most 65,536 chunks of a world paused, loaded or not, and one more
+ * returns `budget_exceeded`. A chunk goes on once no plugin has it paused. Guards set with
+ * `world_guards_set` don't stop a pause. Pauses aren't saved. They stay when a call of the plugin
+ * fails and when it's reloaded, so resume at `stop` what the new version may not want paused. They
+ * end when the plugin is disabled or removed. (ID 449)
+ */
+CALCITE_V1_IMPORT("live_chunk_pause") int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
