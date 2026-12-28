@@ -172,9 +172,10 @@ pub struct Brute {
 | Klucz w `mob` | Znaczenie |
 | --- | --- |
 | `base` | Mob, na którym się opiera: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow` lub `minecraft:pig`. |
-| `attributes` | Wartości bazowe atrybutów (domyślnie takie jak u moba bazowego). Mob zaczyna z pełnym zdrowiem. `minecraft:scale` nadaje mu inny rozmiar, który widzą też klienci bez modyfikacji. Serwer odrzuca atrybut, którego mob bazowy nie ma, oraz wartość spoza zakresu. |
+| `attributes` | Wartości bazowe atrybutów (domyślnie takie jak u moba bazowego). Mob zaczyna z pełnym zdrowiem. `minecraft:scale` nadaje mu inny rozmiar, który widzą też klienci bez modyfikacji. Serwer odrzuca atrybut, którego nie ma mob bazowy ani nie daje cel z `goals`, oraz wartość spoza zakresu. |
 | `experience` | Doświadczenie za zabicie go przez gracza, najwyżej 1 000 000 (domyślnie takie jak u moba bazowego). |
 | `name` | Jego nazwa, gdy klient nie ma tłumaczenia dla tego typu. |
+| `goals` | Co robi: `'base'` (domyślnie), `'none'` lub [lista celów](#goals-of-its-own). |
 
 Oprócz `mob` taki typ może mieć `callbacks` (tylko `interact`), `category`, `summonable` oraz te same wartości `template`, `width`, `height` i `eye_height` co mob bazowy. Rejestracja z innym kluczem, także wewnątrz `mob`, zwraca `bad_argument`.
 
@@ -190,6 +191,43 @@ Oprócz `mob` taki typ może mieć `callbacks` (tylko `interact`), `category`, `
 Wywołania i rejestracje przyjmujące jego ID oraz funkcja zwrotna `interact` są dostępne od API 1.49.
 
 Atrybuty są zapisywane z każdym mobem, więc zmieniona definicja dotyczy tylko mobów utworzonych później.
+
+### Własne cele {#goals-of-its-own}
+
+`goals` może wymieniać cele z gry vanilla. Mob ma wtedy tylko je i żadnego z celów moba bazowego:
+
+```calx
+@entity("brutes:bull")
+pub struct Bull {
+    pub mob: String = #"{base:'minecraft:cow',goals:[
+        {goal:'FloatGoal',priority:0},
+        {goal:'MeleeAttackGoal',priority:1,speed:1.5d},
+        {goal:'WaterAvoidingRandomStrollGoal',priority:5},
+        {goal:'HurtByTargetGoal',priority:1},
+        {goal:'NearestAttackableTargetGoal',priority:2}
+    ]}"#
+}
+```
+
+Każdy ma `priority` od 0 do 1000 (najniższy idzie pierwszy) oraz te klucze:
+
+| Cel | Klucze i wartości domyślne |
+| --- | --- |
+| `FloatGoal`, `RandomLookAroundGoal` | Brak. Bez `FloatGoal` mob tonie. |
+| `WaterAvoidingRandomStrollGoal` | `speed` 1; `chance` 0.001, jak często idzie w dowolne miejsce zamiast na ląd |
+| `LookAtPlayerGoal` | `distance` 8; `chance` 0.02 |
+| `PanicGoal` | `speed` 1.25 |
+| `MeleeAttackGoal` | `speed` 1; `follow_unseen` false. Daje mobowi `minecraft:attack_damage`, 2, gdy mob bazowy go nie ma. |
+| `AvoidEntityGoal` | `target` `minecraft:player`; `distance` 6; `speed` 1; `near_speed` 1.2, prędkość w odległości do 7 bloków |
+| `TemptGoal` | `items`, tag z tym, za czym moby z vanilla chodzą lub co jedzą, np. `#minecraft:wolf_food` (domyślnie jedzenie krowy lub świni); `speed` 1.2. Daje mobowi `minecraft:tempt_range`, 10, gdy mob bazowy go nie ma. |
+| `BreedGoal` | `speed` 1. Tylko na krowie lub świni. |
+| `FollowParentGoal` | `speed` 1.1. Tylko na krowie lub świni. |
+| `HurtByTargetGoal` | `alert` false, czy dołączają inne moby tego rodzaju |
+| `NearestAttackableTargetGoal` | `target` `minecraft:player`; `interval` 10; `must_see` true |
+
+`target` to `minecraft:player` lub jeden z mobów z vanilla i nigdy nie obejmuje własnego typu moba. Prędkości mnożą jego szybkość ruchu, najwyżej przez 3. Cele działają bez wywoływania wtyczki, a `goal_add`, `goal_remove` i `goal_move` działają obok nich, z nazwami podanymi tutaj. `goals` jest dostępne od API 1.50.
+
+Ograniczenia: `distance` wynosi od 1 do 64, `interval` od 0 do 1200 ticków, a `chance` od 0 do 1. Typ może mieć najwyżej 32 cele. Typ, który przekracza któreś z nich, nie zostanie zarejestrowany: `bad_argument`.
 
 ### Gdy wtyczka nie jest wczytana {#while-the-plugin-isnt-loaded}
 

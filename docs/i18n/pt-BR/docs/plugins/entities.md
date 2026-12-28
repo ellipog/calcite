@@ -172,9 +172,10 @@ pub struct Brute {
 | Chave em `mob` | O que é |
 | --- | --- |
 | `base` | A criatura em que se baseia: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow` ou `minecraft:pig`. |
-| `attributes` | Valores base por atributo (o padrão são os da base). Uma criatura começa com a vida cheia. `minecraft:scale` dá outro tamanho a ela, que os clientes vanilla mostram. Um atributo que a base não tem ou um valor fora do intervalo é recusado. |
+| `attributes` | Valores base por atributo (o padrão são os da base). Uma criatura começa com a vida cheia. `minecraft:scale` dá outro tamanho a ela, que os clientes vanilla mostram. Um atributo que nem a base nem uma meta de `goals` dá a ela, ou um valor fora do intervalo é recusado. |
 | `experience` | O que ela dá ao ser morta por um jogador, até 1.000.000 (o padrão é o da base). |
 | `name` | Como ela se chama quando um cliente não tem tradução para o tipo. |
+| `goals` | O que ela faz: `'base'` (padrão), `'none'` ou uma [lista de metas](#goals-of-its-own). |
 
 Além de `mob`, um tipo assim aceita `callbacks` (só `interact`), `category`, `summonable` e os mesmos `template`, `width`, `height` e `eye_height` da base. Registrá-lo com outra chave, também dentro de `mob`, retorna `bad_argument`.
 
@@ -190,6 +191,43 @@ Além de `mob`, um tipo assim aceita `callbacks` (só `interact`), `category`, `
 As chamadas e reivindicações que aceitam o ID dela e o callback `interact` chegaram na API 1.49.
 
 Os atributos são salvos com cada criatura, então uma definição alterada só vale para as criadas depois.
+
+### Metas próprias {#goals-of-its-own}
+
+`goals` pode listar metas do vanilla. A criatura passa a ter essas e nenhuma da base:
+
+```calx
+@entity("brutes:bull")
+pub struct Bull {
+    pub mob: String = #"{base:'minecraft:cow',goals:[
+        {goal:'FloatGoal',priority:0},
+        {goal:'MeleeAttackGoal',priority:1,speed:1.5d},
+        {goal:'WaterAvoidingRandomStrollGoal',priority:5},
+        {goal:'HurtByTargetGoal',priority:1},
+        {goal:'NearestAttackableTargetGoal',priority:2}
+    ]}"#
+}
+```
+
+Cada uma leva uma `priority` de 0 a 1.000, a menor primeiro, e estas chaves:
+
+| Meta | Chaves e valores padrão |
+| --- | --- |
+| `FloatGoal`, `RandomLookAroundGoal` | Nenhuma. Sem `FloatGoal` a criatura afunda. |
+| `WaterAvoidingRandomStrollGoal` | `speed` 1; `chance` 0.001, com que frequência ela vai a qualquer lugar em vez de um em terra |
+| `LookAtPlayerGoal` | `distance` 8; `chance` 0.02 |
+| `PanicGoal` | `speed` 1.25 |
+| `MeleeAttackGoal` | `speed` 1; `follow_unseen` false. Dá a ela `minecraft:attack_damage`, 2 se a base não tiver. |
+| `AvoidEntityGoal` | `target` `minecraft:player`; `distance` 6; `speed` 1; `near_speed` 1.2, a velocidade a menos de 7 blocos |
+| `TemptGoal` | `items`, uma tag do que as criaturas do vanilla seguem ou comem, como `#minecraft:wolf_food` (o padrão é o que a vaca ou o porco come); `speed` 1.2. Dá a ela `minecraft:tempt_range`, 10 se a base não tiver. |
+| `BreedGoal` | `speed` 1. Só com base em vaca ou porco. |
+| `FollowParentGoal` | `speed` 1.1. Só com base em vaca ou porco. |
+| `HurtByTargetGoal` | `alert` false, se outras do mesmo tipo ajudam |
+| `NearestAttackableTargetGoal` | `target` `minecraft:player`; `interval` 10; `must_see` true |
+
+`target` é `minecraft:player` ou uma das criaturas do vanilla, e nunca inclui o próprio tipo. As velocidades multiplicam a velocidade de movimento dela, por no máximo 3. As metas rodam sem chamar o seu plugin, e `goal_add`, `goal_remove` e `goal_move` funcionam junto com elas, pelos nomes daqui. `goals` chegou na API 1.50.
+
+Os limites: `distance` vai de 1 a 64, `interval` de 0 a 1.200 ticks e `chance` de 0 a 1, e um tipo lista no máximo 32 metas. Um tipo que passa de um deles não é registrado: `bad_argument`.
 
 ### Enquanto o plugin não está carregado {#while-the-plugin-isnt-loaded}
 
