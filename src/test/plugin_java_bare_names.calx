@@ -1,0 +1,128 @@
+/// A command a converted plugin takes out of the map by its name alone is gone by that, as recorded on Paper 26.4.1
+/// (CAL-2839): whoever runs it hears that there's no such command, clients aren't shown it or offered it, and it still
+/// runs with the plugin's name before it. Once it's put back it's there again.
+module test.plugin_java_bare_names
+
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundCommandSuggestions, ClientboundCommands, NodeKind, ServerboundCommandSuggestion}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const TAKER: str = #"
+enable
+  log "enabled"
+command flyabout
+  log "flies"
+command take
+  log "taken", Bukkit.getCommandMap().getKnownCommands().remove("flyabout").equals(Bukkit.getPluginCommand("taker:flyabout"))
+command give
+  Bukkit.getCommandMap().getKnownCommands().put("flyabout", Bukkit.getPluginCommand("taker:flyabout"))
+  log "given"
+command ask
+  log "asked", Bukkit.dispatchCommand(sender, "flyabout")
+"#
+
+// Which names of the command the player `at` was last shown since they were asked for, or `none` if they weren't
+// shown any commands.
+fn shown(s: mut Server, at: usize) -> List<String>? {
+    var out: List<String>? = none
+    for (name, body) in s.sent(at) {
+        if name != "commands" { continue }
+        var names = List<String>()
+        var r = Reader.new(body.copy())
+        for node in ClientboundCommands.read(mut r)!.nodes {
+            if let NodeKind.Literal(word) = node.kind {
+                if word.ends_with("flyabout") { names.push(word.copy()) }
+            }
+        }
+        names.sort()
+        out = some(names)
+    }
+    return out
+}
+
+// What the plugin logs as the player `at` runs `line`, and whether they hear that there's no such command.
+fn ran(s: mut Server, at: usize, line: str) -> (List<String>, bool) {
+    s.log.clear()
+    let told = s.run(at, String(line))
+    s.listen()
+    var said = List<String>()
+    for l in s.log {
+        if let (_, rest) = l.split_once("] ") { said.push(rest.copy()) }
+    }
+    return (said, told.any(|t| t.contains("command.unknown.command")))
+}
+
+fn offered(s: mut Server, at: usize, line: str) -> List<String> {
+    _ = s.sent(at)
+    s.rig.send(at, packet(ServerboundCommandSuggestion { request: 4, command: String(line) }, State.Play))
+    s.rig.tick_n(2)
+    var out = List<String>()
+    for (name, body) in s.sent(at) {
+        if name != "command_suggestions" { continue }
+        var r = Reader.new(body.copy())
+        for one in ClientboundCommandSuggestions.read(mut r)!.suggestions { out.push(one.text.copy()) }
+    }
+    return out
+}
+
+fn check(s: mut Server, ann: usize, there: bool, what: String) {
+    let (bare, unknown) = ran(mut s, ann, "flyabout")
+    let is_right = if there { bare == [String("flies")] and not unknown } else { bare.is_empty() and unknown }
+    s.want(is_right, "{what}, /flyabout: {bare} {unknown}")
+    let (full, is_lost) = ran(mut s, ann, "taker:flyabout")
+    s.want(full == [String("flies")] and not is_lost, "{what}, /taker:flyabout: {full} {is_lost}")
+    let (asked, _) = ran(mut s, ann, "ask")
+    let answer: List<String> = if there { [String("flies"), String("asked true")] } else { [String("asked false")] }
+    s.want(asked == answer, "{what}, asked for by the plugin: {asked}")
+    let options = offered(mut s, ann, "/flyab")
+    s.want(options.any(|o| o == "flyabout") == there or options.is_empty(), "{what}, offered: {options}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Taker.jar")
+    write(jar, plugin_jar("Taker", TAKER))!
+    let said = convert(calx, [jar], join(plugins, "taker.calcite"))
+    assert(not said.contains("aren't there") and not said.contains("never tells it"), said)
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    s.rig.console("op Ann")
+    s.rig.tick_n(3)
+    let first = shown(mut s, ann)
+    s.want(first == some([String("flyabout"), String("taker:flyabout")]), "Ann is shown {first}")
+    check(mut s, ann, true, String("at first"))
+
+    for (line, there) in [("take", false), ("give", true), ("take", false)] {
+        _ = s.sent(ann)
+        s.rig.send(ann, packet(ServerboundChatCommand { command: String(line) }, State.Play))
+        s.rig.tick_n(5)
+        let now = shown(mut s, ann)
+        let want: List<String> = if there { [String("flyabout"), String("taker:flyabout")] } else { [String("taker:flyabout")] }
+        s.want(now == some(want), "after /{line} Ann is shown {now}")
+        check(mut s, ann, there, "after /{line}")
+    }
+    // Nothing changes, so nobody is told anything.
+    _ = s.sent(ann)
+    s.rig.tick_n(20)
+    let later = shown(mut s, ann)
+    s.want(later == none, "with nothing changed Ann is shown {later}")
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
