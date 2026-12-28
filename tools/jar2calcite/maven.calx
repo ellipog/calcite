@@ -2,13 +2,14 @@ module tools.jar2calcite.maven
 
 import std.bytes.{base64, hex}
 import std.env.{os, variable}
-import std.fs.{is_file, make_dir_all, read, read_text, rename, write, write_text}
+import std.fs.{is_file, make_dir_all, read, read_text, remove_dir_all, rename, temp_dir, write, write_text}
 import std.hash.{md5, sha1, sha256}
 import std.http.{get}
 import std.net.{resolve as addresses_of}
 import std.path
-import std.thread.{sleep}
-import std.url.{Url}
+import std.http.server.{Response, Server}
+import std.thread.{Task, sleep}
+import std.url.{Url, encode}
 import std.xml.{Element, parse as parse_xml}
 
 // Libraries as Java's world shares them: a library has a group, a name and a version, a repository
@@ -43,6 +44,8 @@ const MOST_REQUESTS: usize = 1000
 const MOST_FETCHED: usize = 536870912
 /// How often a repository can send this on to another address.
 const MOST_MOVES: usize = 3
+/// What's said of a computer nothing is asked of.
+const NEAR: str = "is on this computer or its network, and a plugin's libraries never come from there"
 /// How often a repository is asked again that says it has too much to do, and the longest wait before that,
 /// in seconds.
 const MOST_WAITS: u32 = 6
@@ -201,8 +204,8 @@ impl Artifact {
 /// The downloaded libraries, and where more come from.
 pub struct Store {
     pub folder: String
-    /// What stands in for every repository, for tests: a folder laid out as one, with what only another than Maven
-    /// Central has under `from/`. Or nothing.
+    /// What stands in for every repository: a folder laid out as one, or the address of one, with what only another
+    /// than Maven Central has under `from/`, by that one's name. Or nothing.
     instead: String
     /// The POMs read so far.
     poms: Map<String, Element> = Map()
@@ -242,6 +245,12 @@ fn cache_folder() -> String {
         }
     }
     return ""
+}
+
+// Whether `host` is on this computer or its network, as far as its name says.
+fn is_near(host: String) -> bool {
+    let ok(all) = addresses_of(host) else return false
+    return all.any(|ip| not ip.is_public())
 }
 
 /// How long to wait before a repository is asked again, in seconds, where it answered `status` as it has too much
@@ -289,8 +298,12 @@ fn same_host(host: String) -> String {
 
 // The folder in `folder` for what comes from a repository that isn't Maven Central.
 fn from_folder(folder: String, host: String) -> String {
-    let name = String.from_utf8(host.trim_prefix("https://").to_bytes().map(|b| if (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'-' or b == b'.' { b } else { b'_' })) ?? "other"
-    return path.join(path.join(folder, "from"), name)
+    return path.join(path.join(folder, "from"), name_of(host))
+}
+
+// What a repository is called there: its address with `_` for what a file's name can't have.
+fn name_of(host: String) -> String {
+    return String.from_utf8(host.trim_prefix("https://").to_bytes().map(|b| if (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'-' or b == b'.' { b } else { b'_' })) ?? "other"
 }
 
 // The file at `at`, if it's the one it was or the one it should be.
@@ -507,8 +520,9 @@ impl Store {
         return Got { bytes: bytes, host: host.copy(), sum: got }
     }
 
-    // What's at an address a plugin named, in a repository.
-    fn fetched_for_a_plugin(mut self, url: String, most: usize) -> List<u8> ! Error {
+    // What's at an address a plugin named, in a repository. Or at one below the address the owner set themself, which
+    // `is_owners` says: that one can be on their own computer, but not where it sends this on to.
+    fn fetched_for_a_plugin(mut self, url: String, most: usize, is_owners: bool) -> List<u8> ! Error {
         var at = url.copy()
         var moves: usize = 0
         var waits: u32 = 0
@@ -521,16 +535,17 @@ impl Store {
                 ok(u) => u,
                 err(why) => fail "{at} isn't an address: {why}",
             }
-            if to.scheme != "https" {
+            let is_free = is_owners and moves == 0
+            if to.scheme != "https" and not is_free {
                 fail "{at} isn't a https:// address, and a plugin's libraries only come from those"
             }
             // The system's client on Windows can't look at the address itself.
-            let looks_itself = os() != "windows"
-            if not looks_itself {
-                let host = to.host.copy() else fail "{at} names no computer"
+            let looks_itself = os() != "windows" and not is_free
+            let host = to.host.copy() else fail "{at} names no computer"
+            if not looks_itself and not is_free {
                 let all = try addresses_of(host).context("{host}")
                 if all.is_empty() or not all.all(|ip| ip.is_public()) {
-                    fail "{host} is on this computer or its network, and a plugin's libraries never come from there"
+                    fail "{host} {NEAR}"
                 }
             }
             var request = get(at, [], 300000, most.min(MOST_FETCHED - self.fetched_so_far), redirects: 0, connect_timeout_ms: 15000, read_timeout_ms: 30000, public_only: looks_itself)
@@ -559,14 +574,31 @@ impl Store {
                     }
                     return resp.body.copy()
                 },
-                err(e) => fail "it isn't in {self.folder} yet and can't be downloaded: {e} ({at})",
+                err(e) => {
+                    // The client only says that nothing answered.
+                    if looks_itself and is_near(host) {
+                        fail "{host} {NEAR}"
+                    }
+                    fail "it isn't in {self.folder} yet and can't be downloaded: {e} ({at})"
+                },
             }
         }
         fail "{url} sends this on more than {MOST_MOVES} times"
     }
 
-    // What's at `url`, or at `below` in the folder that stands in for `host`.
+    // What's at `url`, or at `below` in what stands in for `host`.
     fn fetched(mut self, url: String, host: String, below: String, most: usize) -> List<u8> ! Error {
+        if self.instead.contains("://") {
+            let base = self.instead.trim_suffix("/").copy()
+            let file = encode(below)
+            if host != CENTRAL {
+                match self.fetched_for_a_plugin("{base}/from/{name_of(host)}/{file}", most, true) {
+                    ok(bytes) => return bytes,
+                    err(e) => if not is_not_there("{e}") { fail e },
+                }
+            }
+            return try self.fetched_for_a_plugin("{base}/{file}", most, true)
+        }
         if not self.instead.is_empty() {
             let its_own = path.join(from_folder(self.instead, host), below)
             let at = if is_file(its_own) { its_own } else { path.join(self.instead, below) }
@@ -576,7 +608,7 @@ impl Store {
             return try read(at)
         }
         if self.is_plugins {
-            return try self.fetched_for_a_plugin(url, most)
+            return try self.fetched_for_a_plugin(url, most, false)
         }
         var waits: u32 = 0
         loop {
@@ -1060,6 +1092,72 @@ fn nothing_is_asked_on_the_users_own_network() {
     var offline = store_at(nowhere).for_downloads([CENTRAL], true)
     let err(why) = offline.own_jar(a, []) else panic("it asks nobody")
     assert("{why}".contains("--no-downloads"), "{why}")
+}
+
+// A repository on this computer, which answers so many requests and says what they asked for.
+struct Mirror {
+    ready: Sender<u16>
+    asked: Sender<String>
+    requests: i32
+}
+
+impl Task for Mirror {
+    fn run(own self) {
+        var server = Server.listen(0)!
+        server.log = false
+        self.ready.send(server.port)
+        for _ in 0..self.requests {
+            let req = server.next(20000) else break
+            self.asked.send(req.path.copy())
+            let answer = if req.path.contains("/sent-on/") {
+                Response.redirect("{server.url()}/mine/org/free/tool/1/tool-1.jar")
+            } else if req.path.contains("/from/") or not req.path.starts_with("/mine/") {
+                Response.error(404)
+            } else if req.path.ends_with(".sha1") {
+                Response.text(hex(sha1([7, 8])))
+            } else {
+                Response.new(200, "application/java-archive", [7, 8])
+            }
+            server.respond(req, answer)
+        }
+        server.shutdown(1000)
+    }
+}
+
+@test
+fn the_owners_own_repository_can_be_on_their_computer() {
+    var ready = Receiver<u16>()
+    var asked = Receiver<String>()
+    let thread = unsafe { Thread.spawn(Mirror { ready: ready.sender(), asked: asked.sender(), requests: 6 }) }
+    let at = "http://127.0.0.1:{ready.wait() ?? panic("it didn't start")}"
+    let folder = temp_dir()!
+    var store = store_at(folder)
+    store.instead = "{at}/mine/"
+    var plugins = store.for_downloads(["https://repo.example.org/releases"], false)
+    let got = plugins.own_jar(artifact("org.free:tool:1")!, [])!
+    assert(got.bytes == [7, 8] and got.host == "https://repo.example.org/releases", got.host)
+    // It's the owner's, so what it answers with counts, but not an address on this computer that it sends this on to.
+    store.instead = "{at}/sent-on"
+    plugins = store.for_downloads([CENTRAL], false)
+    let err(e) = plugins.own_jar(artifact("org.free:other:1+b")!, []) else panic("it went where it was sent")
+    assert("{e}".contains("isn't a https:// address"), "{e}")
+    // And nothing else there may be asked, not even at the same port.
+    store.instead = ""
+    plugins = store.for_downloads(["https{at[4..]}/mine"], false)
+    let err(why) = plugins.own_jar(artifact("org.free:other:1")!, []) else panic("it was asked")
+    assert("{why}".contains(NEAR), "{why}")
+    var last = get("{at}/end", [], 5000, 1000)
+    match last.wait() {
+        ok(r) => assert(r.status == 404, "{r.status}"),
+        err(gone) => panic("it doesn't answer any more: {gone}"),
+    }
+    thread.join()
+    var paths: List<String> = []
+    while let p = asked.next() { paths.push(p) }
+    let tool = "org/free/tool/1/tool-1.jar"
+    let its_own = "/mine/from/repo.example.org_releases/{tool}"
+    assert(paths == [its_own.copy(), "/mine/{tool}", "{its_own}.sha1", "/mine/{tool}.sha1", "/sent-on/org/free/other/1+b/other-1+b.jar", "/end"], paths.join(" "))
+    remove_dir_all(folder)!
 }
 
 @test
