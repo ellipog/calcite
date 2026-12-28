@@ -10860,6 +10860,9 @@ pub struct Network {
     // and those of the location triggers, by the trigger, of the listeners every player starts
     // with. Emptied with the two above, `clear_conditions`.
     inventory_plans: Map<String, Shared<List<(Listener, Shared<List<u8>>)>>> = Map<String, Shared<List<(Listener, Shared<List<u8>>)>>>()
+    // The common trigger definitions only. Per-player eligibility and order
+    // are evaluated at the award, never cached across players.
+    recipe_plan: Shared<UnlockIndex>? = none
     location_plans: Map<String, Shared<List<LocationCriterion>>> = Map<String, Shared<List<LocationCriterion>>>()
     advancement_rewards_cached: (bool, bool)? = none
     biomes_set_cache: List<List<u8>> = List<List<u8>>()
@@ -50997,6 +51000,7 @@ impl Network {
         self.cond_reqs_cache.clear()
         self.simple_trigger_plans.clear()
         self.inventory_plans.clear()
+        self.recipe_plan = none
         self.location_plans.clear()
     }
 
@@ -53185,7 +53189,19 @@ impl Network {
     // condition holds, awarded. Its `recipes` are a holder set, one ID, a list of them or a tag of
     // the packs' recipes, any of which is the recipe, `holder.is` (CAL-214, CAL-497).
     fn recipe_unlocked(mut self, con: mut Connection, id: String) {
-        let matched = self.recipe_listeners(con, id)
+        // Index the listeners everyone starts with once, as for inventory changes.
+        // After a revoke the player's own listeners can differ from that set.
+        let matched = if let entries = con.player.advancements.default_trigger_entries("minecraft:recipe_unlocked") {
+            if self.recipe_plan == none {
+                var all = List<(Listener, Tag)>()
+                for (key, encoded) in entries.value {
+                    all.push((key.copy(), decode_conditions_nbt(encoded.value)))
+                }
+                self.recipe_plan = some(Shared(UnlockIndex.build(all, 0, self.advancement_reloads)))
+            }
+            let plan = self.recipe_plan.copy()!
+            self.indexed_recipe_listeners(con, id, plan.value)
+        } else { self.recipe_listeners(con, id) }
         self.award_all(mut con, matched)
     }
 
@@ -175075,8 +175091,12 @@ struct UnlockIndex {
 
 impl UnlockIndex {
     fn of(advancements: PlayerAdvancements, reloads: u64) -> UnlockIndex {
-        var out = UnlockIndex { version: advancements.listen_version(), reloads: reloads }
-        for (key, conditions) in advancements.listening(String("minecraft:recipe_unlocked")) {
+        return UnlockIndex.build(advancements.listening(String("minecraft:recipe_unlocked")), advancements.listen_version(), reloads)
+    }
+
+    fn build(listeners: List<(Listener, Tag)>, version: u64, reloads: u64) -> UnlockIndex {
+        var out = UnlockIndex { version: version, reloads: reloads }
+        for (key, conditions) in listeners {
             if let Tag.Str(s) = field_of(conditions, "recipes") {
                 if not s.starts_with("#") {
                     // One that isn't an ID holds no recipe, as `held_in_set` has it.
