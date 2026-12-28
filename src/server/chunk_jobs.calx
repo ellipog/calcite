@@ -56,7 +56,7 @@ import server.holding.{HELD_ENTRY, Holding, PASSED, REFUSED, Retry}
 import server.i18n.{CardLine, Locale, ParkEvent, ParkFailure, ParkLine, SearchState, Searcher}
 import server.log.{Entry, Look}
 import server.search_wait.{SearchLog}
-import server.threads.{here, readers_at_once, savers_at_once}
+import server.threads.{MAX_IO_WORKERS_BULK, here, readers_at_once, savers_at_once}
 import server.unstored.{GoneBack, Unstored}
 import std.c.{CLibrary}
 import std.env.{os}
@@ -12649,6 +12649,8 @@ pub struct ChunkJobs {
     savers: usize = 0
     // How many of them a full save under way started, `full_save`.
     full_savers: usize = 0
+    // How many the last full save started, which stays after it.
+    full_started: usize = 0
     save_tables: Shared<SaveTables>? = none
     worker_fence_id: u64 = 0
     stop_savers: usize = 1
@@ -13513,17 +13515,21 @@ impl ChunkJobs {
 
     /// A full save is about to hand over `count` chunks and waits till they're on the disk, with the tick
     /// thread, so the savers may take its processors: as many as a stop has, one for each
-    /// `SAVES_A_SAVER` chunks. `full_save_done` ends those again.
-    pub fn full_save(mut self, count: usize) {
+    /// `SAVES_A_SAVER` chunks. It starts `most` at most, the level's share of a save of several, as in
+    /// `FlushSavers`. `full_save_done` ends those again.
+    pub fn full_save(mut self, count: usize, most: usize = MAX_IO_WORKERS_BULK) {
+        self.full_started = 0
         if self.close_requested { return }
         let want = self.stop_savers.min((count + SAVES_A_SAVER - 1) / SAVES_A_SAVER)
-        if self.savers >= want { return }
+        let more = want.saturating_sub(self.savers).min(most)
+        if more == 0 { return }
         self.start()
         let tables = self.ensure_save_tables()
-        while self.savers < want {
+        for _ in 0..more {
             self.add_saver(tables.copy())
-            self.full_savers += 1
         }
+        self.full_savers += more
+        self.full_started = more
         self.notify_gen_saver_count()
     }
 
@@ -13540,6 +13546,11 @@ impl ChunkJobs {
         self.to_asks.send(Ask.Retire(0, spare))
         self.savers -= spare
         self.notify_gen_saver_count()
+    }
+
+    /// How many savers the last full save started, `full_save`.
+    pub fn full_save_started(self) -> usize {
+        return self.full_started
     }
 
     /// How many saver threads have started.
