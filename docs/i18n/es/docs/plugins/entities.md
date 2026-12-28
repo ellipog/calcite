@@ -197,6 +197,7 @@ Estas son para cualquier entidad:
 | `shoot` | Hace que un mob que dispara o lanza lo haga contra alguien en su próximo turno. | `entity`, y `power`, cuánto se tensa el arco, 1 si se omite. |
 | `blink` | Hace que un enderman se teletransporte. Devuelve `moved`. | `entity`, para quedar cerca de alguien, o nada para cualquier lugar a menos de 32 bloques. |
 | `burst` | Hace que una poción lanzada salpique o que una carga de viento estalle donde está, y después desaparece. | |
+| `arrows` | Fija cuántas flechas tiene clavadas una criatura o un jugador. Con `told`, antes se pregunta a los demás plugins con `"entity_act"`. Sin él, ningún plugin se entera. | `count` y `told`, 0 o 1. |
 | `hit` | Hace que una flecha, algo lanzado, una bola de fuego o un anzuelo golpee a una entidad, como si hubiera volado contra ella. | `entity`, y `at`, dónde la golpea, tres números, donde está el proyectil si se omite. |
 | `pull` | Tira de lo que ha enganchado un anzuelo hacia quien lo lanzó. Se rechaza si no ha enganchado nada. | |
 | `retrieve` | Hace que quien lanzó un anzuelo lo recoja. Responde `wear`, cuánto gastaría eso la caña, que no se gasta por ello. | `hand`, la mano con la caña, 0 principal y 1 secundaria, 0 si se omite. |
@@ -282,12 +283,12 @@ Y estas solo cambian lo que muestra el cliente de un jugador, hasta que el servi
 | `compass` | Otro lugar al que apuntan las brújulas. | `pos`, `dimension` y `yaw`. |
 | `show_effect` | Un efecto, o ninguno con `gone`. | `entity`, `id`, `amplifier`, `duration` y `flags`. |
 | `show_event`, `show_hurt` | Un evento de entidad o la sacudida del daño. | `entity`, y `event` o `yaw`. |
-| `show_sound` | Un sonido que acompaña a una entidad. | `entity`, `sound`, su ID, y si quieres `category`, numerada como en `player_sound`, `volume`, `pitch` y `seed`. |
+| `show_sound` | Un sonido que acompaña a una entidad. | `entity`, `sound`, su ID, y si quieres `category`, numerada como en `player_sound`, `volume`, `pitch` y `seed`. Con `at`, tres números, se queda en ese lugar. |
 | `show_equipment` | Lo que una entidad sostiene y lleva puesto. | `entity` y `slots`, un compuesto de objetos. |
 | `stop_sound` | Detiene sonidos. | `sound` y `category`. |
 | `game_event` | Un evento de juego, como la lluvia. | `event` y `param`. |
 
-`world_act` tiene dos que hacen algo: `explode`, con `at`, `power`, hasta 128, `fire`, `breaks`, 0 para no tocar los bloques, y `source`. Sin `source`, todos los bloques que rompe sueltan algo. Con uno, deciden las reglas del juego de la TNT o de las criaturas. La otra, `save`, guarda todos los mundos como `save-all flush`, y los archivos están completos cuando termina la llamada.
+`world_act` tiene dos que hacen algo: `explode`, con `at`, `power`, hasta 128, `fire`, `breaks`, 0 para no tocar los bloques, y `source`. Sin `source`, todos los bloques que rompe sueltan algo. Con uno, deciden las reglas del juego de la TNT o de las criaturas, y la explosión no le hace daño salvo que `hurts_source` sea 1. La otra, `save`, guarda todos los mundos como `save-all flush`, y los archivos están completos cuando termina la llamada.
 
 ### Consultas {#looks}
 

@@ -197,6 +197,7 @@ De här är för alla entiteter:
 | `shoot` | Får en mob som skjuter eller kastar att göra det mot någon i sin nästa tur. | `entity`, och `power`, hur långt en båge är spänd, 1 om den utelämnas. |
 | `blink` | Får en enderman att teleportera. Svarar med `moved`. | `entity`, för att komma nära någon, eller inget för någonstans inom 32 block. |
 | `burst` | Får en kastad brygd eller en vindladdning att spricka där den är, och sedan är den borta. | |
+| `arrows` | Anger hur många pilar som sitter i en mobb eller spelare. Med `told` tillfrågas de andra pluginen först med `"entity_act"`. Utan får inget plugin veta det. | `count` och `told`, 0 eller 1. |
 | `hit` | Får en pil, något kastat, ett eldklot eller en fiskekrok att träffa en entitet, som om den hade flugit in i den. | `entity`, och `at`, var den träffas, tre tal, där projektilen är om den utelämnas. |
 | `pull` | Drar det en fiskekrok har fångat mot den som kastade ut den. Avvisas om den inte har fångat något. | |
 | `retrieve` | Får den som kastade ut en fiskekrok att dra in den. Svarar med `wear`, hur mycket det skulle slita på spöet, som inte slits av det. | `hand`, handen med spöet, 0 huvudhanden och 1 den andra, 0 om den utelämnas. |
@@ -282,12 +283,12 @@ Och de här ändrar bara vad spelarens klient visar, tills servern nästa gång 
 | `compass` | En annan plats för kompasser att peka mot. | `pos`, `dimension` och `yaw`. |
 | `show_effect` | En effekt, eller med `gone` ingen. | `entity`, `id`, `amplifier`, `duration` och `flags`. |
 | `show_event`, `show_hurt` | En entitetshändelse eller rycket vid skada. | `entity`, och `event` eller `yaw`. |
-| `show_sound` | Ett ljud som följer en entitet. | `entity`, `sound`, dess ID, och om du vill `category`, numrerad som i `player_sound`, `volume`, `pitch` och `seed`. |
+| `show_sound` | Ett ljud som följer en entitet. | `entity`, `sound`, dess ID, och om du vill `category`, numrerad som i `player_sound`, `volume`, `pitch` och `seed`. Med `at`, tre tal, stannar det på den platsen i stället. |
 | `show_equipment` | Vad en entitet håller och har på sig. | `entity` och `slots`, ett compound med föremål. |
 | `stop_sound` | Stoppar ljud. | `sound` och `category`. |
 | `game_event` | En spelhändelse, som regn. | `event` och `param`. |
 
-`world_act` har två som gör något: `explode`, med `at`, `power`, upp till 128, `fire`, `breaks`, 0 för att lämna blocken i fred, och `source`. Utan `source` släpper varje block som förstörs något. Med en avgör spelreglerna för TNT eller för mobbar. Den andra, `save`, sparar alla världar som `save-all flush` gör, och filerna är färdigskrivna när anropet är klart.
+`world_act` har två som gör något: `explode`, med `at`, `power`, upp till 128, `fire`, `breaks`, 0 för att lämna blocken i fred, och `source`. Utan `source` släpper varje block som förstörs något. Med en avgör spelreglerna för TNT eller för mobbar, och explosionen skadar den inte om inte `hurts_source` är 1. Den andra, `save`, sparar alla världar som `save-all flush` gör, och filerna är färdigskrivna när anropet är klart.
 
 ### Uppslag {#looks}
 

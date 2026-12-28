@@ -1,12 +1,13 @@
 /// Checks what a plugin can say of a mob for clients and of how it jumps (CAL-2839), on a live server, natively
 /// and on Wasmtime: a value of its data as clients have it, the type they take it for, and a jump as its kind does it.
 /// And that clients hear of a falling block again once a plugin has made it another block, and only then; and what it
-/// has a projectile, a hook and a cart with TNT do.
+/// has a projectile, a hook and a cart with TNT do. That another plugin hears of the arrows it has stick in
+/// something only where it asks for that, that a sound keeps its seed, and whether a blast hurts what it came from.
 module test.plugin_entity_ways
 
 import protocol.chat.{ServerboundChatCommand}
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundAddEntity, ClientboundSystemChat, ServerboundUseItem}
+import protocol.play.{ClientboundAddEntity, ClientboundSound, ClientboundSystemChat, ServerboundUseItem, ServerboundUseItemOn}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
 import registry.builtin.{builtin_entries}
@@ -16,6 +17,7 @@ import std.path.{join}
 import std.process.{Command, current_exe}
 import test.support.hostile.{Rig, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes, recorded_with_data}
+import world.pos.{BlockPos}
 
 const ENTITY_TYPES: usize = 7
 
@@ -47,8 +49,17 @@ pub fn act(ctx: ServerCtx, src: Source, kind: String, what: String, with: Greedy
             var fields = m.copy()
             _ = fields.remove("other")
             fields.insert("entity", Tag.Long(i64.wrap(found.entity)))
+            if kind == "world" {
+                // Something the world does where the other one is, which it comes from.
+                fields.insert("source", Tag.Long(i64.wrap(found.entity)))
+                fields.insert("at", Tag.List([Tag.Double(found.x), Tag.Double(found.y), Tag.Double(found.z)]))
+            }
             asked = Tag.Compound(fields)
         }
+    }
+    if kind == "world" {
+        _ = try ctx.world_act(World { raw: at.world }, what, to_bytes(asked))
+        return Text.plain("done.")
     }
     var on = if kind == "me" { some((try ctx.player_entity(me)).raw) } else { none }
     if on == none {
@@ -69,6 +80,39 @@ pub fn act(ctx: ServerCtx, src: Source, kind: String, what: String, with: Greedy
 }
 "#
 
+/// One that has twice as many arrows stick in whatever it hears of.
+const HEARS: str = #"
+import calcite.{AbiError, BlockBox, Entity, REGISTRY_ENTITY_TYPE, ServerCtx, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "hears", api: "1.60")
+pub struct Hears {
+    heard: Heard
+    clicked: Clicked
+}
+
+@on("entity_act")
+pub fn heard(ctx: ServerCtx, e: Event) ! AbiError {
+    let act = e.fields.find(String("act")) else return
+    if act.as_str() != some("stick_arrows") { return }
+    try ctx.event_set_field("amount", to_bytes(Tag.Double((e.get<f64>("amount") ?? 0.0) * 2.0)))
+}
+
+// Has the falling block beside whoever clicks a block be another one, in the middle of the click.
+@on("player_interact_block")
+pub fn clicked(ctx: ServerCtx, e: Event) ! AbiError {
+    let at = try ctx.player_location(e.player("player")!)
+    let (x, z) = (i32.saturate(at.x.floor()), i32.saturate(at.z.floor()))
+    let near = try ctx.entities_in_box(World { raw: at.world }, BlockBox { min_x: x - 8, min_y: -64, min_z: z - 8, max_x: x + 8, max_y: 200, max_z: z + 8 })
+    let falling = (try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:falling_block")).raw
+    let one = near.find(|s| s.kind == falling) else return
+    let ok(given) = parse_snbt("\{patch:\{BlockState:\{id:'minecraft:stone'\}\}\}") else return
+    _ = try ctx.entity_act(Entity { raw: one.entity }, "set", to_bytes(given))
+}
+"#
+
 /// What the plugin answers to `line`.
 fn answered(all: List<(String, List<u8>)>) -> String {
     var said = String()
@@ -83,16 +127,21 @@ fn answered(all: List<(String, List<u8>)>) -> String {
 
 /// What the player at `at` gets in the ticks after `line`, by name.
 fn got(rig: mut Rig, at: usize, line: String) -> List<(String, List<u8>)> {
-    let names = packet_names(State.Play, Bound.Clientbound)
-    rig.clients[at].play_bytes = some([])
-    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
-    // A command counts 20 towards the spam kick, which falls one a tick.
-    rig.tick_n(25)
-    let sent: List<(i32, List<u8>)> = rig.clients[at].play_bytes.take() ?? []
-    let all = sent.map(|p| (names[usize.wrap(p.0)].copy(), p.1.copy()))
+    let all = after(mut rig, at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
     let said = answered(all)
     assert(said.contains("done."), "{line}: {said}")
     return all
+}
+
+/// What the player `at` is sent once they've sent `body`.
+fn after(rig: mut Rig, at: usize, body: List<u8>) -> List<(String, List<u8>)> {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    rig.clients[at].play_bytes = some([])
+    rig.send(at, body.copy())
+    // A command counts 20 towards the spam kick, which falls one a tick.
+    rig.tick_n(25)
+    let sent: List<(i32, List<u8>)> = rig.clients[at].play_bytes.take() ?? []
+    return sent.map(|p| (names[usize.wrap(p.0)].copy(), p.1.copy()))
 }
 
 /// Whether clients were told that value 16, a yes or no, is a yes.
@@ -152,19 +201,19 @@ fn falling_among(all: List<(String, List<u8>)>) -> List<i32> {
 
 /// A falling block that hangs in the air, made another block by a plugin.
 fn falls_as_another(rig: mut Rig, steve: usize) {
-    rig.console("execute at Steve run summon minecraft:falling_block ~2 ~6 ~ \{NoGravity:1b,Time:1,BlockState:\{Name:\"minecraft:sand\"\}\}")
+    rig.console("execute at Steve run summon minecraft:falling_block ~2 ~6 ~ \{NoGravity:1b,Time:1,BlockState:\{id:\"minecraft:sand\"\}\}")
     rig.tick_n(5)
-    let made = got(mut rig, steve, String("ways:act falling_block set \{patch:\{BlockState:\{Name:'minecraft:oak_log',Properties:\{axis:'x'\}\}\}\}"))
+    let made = got(mut rig, steve, String("ways:act falling_block set \{patch:\{BlockState:\{id:'minecraft:oak_log',properties:\{axis:'x'\}\}\}\}"))
     let shown = falling_among(made)
     assert(shown.len() == 1, "it's added again once, not {shown.len()} times")
     assert(not made.any(|p| p.0 == "remove_entities"), "nothing is taken away for it")
     // The same block again, and another value of it.
-    for same in ["BlockState:\{Name:'minecraft:oak_log',Properties:\{axis:'x'\}\}", "DropItem:0b"] {
+    for same in ["BlockState:\{id:'minecraft:oak_log',properties:\{axis:'x'\}\}", "DropItem:0b"] {
         assert(falling_among(got(mut rig, steve, "ways:act falling_block set \{patch:\{{same}\}\}")).is_empty(), "{same} changes no block")
     }
-    let turned = falling_among(got(mut rig, steve, String("ways:act falling_block set \{patch:\{BlockState:\{Name:'minecraft:oak_log',Properties:\{axis:'y'\}\}\}\}")))
+    let turned = falling_among(got(mut rig, steve, String("ways:act falling_block set \{patch:\{BlockState:\{id:'minecraft:oak_log',properties:\{axis:'y'\}\}\}\}")))
     assert(turned.len() == 1 and turned[0] != shown[0], "{turned} after {shown}")
-    assert(falling_among(got(mut rig, steve, String("ways:act falling_block set \{remove:['BlockState'],patch:\{BlockState:\{Name:'minecraft:oak_log'\}\}\}"))).is_empty(), "a log stands up by itself")
+    assert(falling_among(got(mut rig, steve, String("ways:act falling_block set \{remove:['BlockState'],patch:\{BlockState:\{id:'minecraft:oak_log'\}\}\}"))).is_empty(), "a log stands up by itself")
 
     // Who comes later is told the same.
     let names = packet_names(State.Play, Bound.Clientbound)
@@ -175,6 +224,14 @@ fn falls_as_another(rig: mut Rig, steve: usize) {
     let sent: List<(i32, List<u8>)> = rig.clients[at].play_bytes.take() ?? []
     let later = falling_among(sent.map(|p| (names[usize.wrap(p.0)].copy(), p.1.copy())))
     assert(later == turned, "Cy is told of {later}, Steve of {turned}")
+
+    // A plugin that changes it while a click is still handled has whoever clicked told as well.
+    let spot = asked(mut rig, String("data get entity Steve Pos"))
+    let (_, list) = spot.split_once("[") else panic("Steve is somewhere: {spot}")
+    let place = list.split(",").map(|n| i32.saturate((f64.parse(n.replace("]", "").replace("d", "").trim()) ?? 0.0).floor()))
+    let click = ServerboundUseItemOn { hand: 0, pos: BlockPos { x: place[0], y: place[1] - 1, z: place[2] + 1 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 5 }
+    let clicked = falling_among(after(mut rig, steve, packet(click, State.Play)))
+    assert(clicked.len() == 1 and clicked[0] != turned[0], "who clicked is told {clicked} after {turned}")
     rig.console("kill @e[type=falling_block]")
     rig.tick_n(2)
 }
@@ -191,9 +248,11 @@ fn is_there(rig: mut Rig, kind: str) -> bool {
 /// Projectiles that a plugin has hit something, a hook's pull and its reeling in, a cart it blows up, and the
 /// chunks a player has.
 fn hits_and_pulls(rig: mut Rig, steve: usize, is_wasm: bool) {
-    let sent = answered(got(mut rig, steve, String("ways:act me get_state \{of:['sent_chunks']\}")))
-    // A native plugin's acts wait for its call to end, and a look isn't theirs to have there.
-    if is_wasm { assert(sent.contains("done. true false"), "they have the chunk they're in: {sent}") }
+    // A native plugin's acts wait for its call to end, so what one says isn't to be had there.
+    if is_wasm {
+        let sent = answered(got(mut rig, steve, String("ways:act me get_state \{of:['sent_chunks']\}")))
+        assert(sent.contains("done. true false"), "they have the chunk they're in: {sent}")
+    }
 
     // An arrow that hangs in the air hurts what it's told it hit, and is gone.
     rig.console("execute at Steve run summon minecraft:armor_stand ~5 ~ ~5")
@@ -213,7 +272,7 @@ fn hits_and_pulls(rig: mut Rig, steve: usize, is_wasm: bool) {
 
     // A hook takes hold of what it's told it hit, pulls it nearer, and comes in without wearing the rod.
     rig.console("item replace entity Steve weapon.mainhand with fishing_rod")
-    rig.console("tp Steve ~ ~ ~ 0 0")
+    rig.console("execute at Steve run tp Steve ~ ~ ~ 0 0")
     rig.tick_n(3)
     let cast = packet(ServerboundUseItem { hand: 0, sequence: 9, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play)
     rig.send(steve, cast.copy())
@@ -223,7 +282,8 @@ fn hits_and_pulls(rig: mut Rig, steve: usize, is_wasm: bool) {
     let far = "execute at Steve if entity @e[type=armor_stand,distance=6..]"
     assert(asked(mut rig, String(far)).contains("passed"), "it hasn't moved yet")
     _ = got(mut rig, steve, String("ways:act fishing_bobber pull \{\}"))
-    assert(not asked(mut rig, String(far)).contains("passed"), "it's pulled nearer")
+    let there = asked(mut rig, String("data get entity @e[type=armor_stand,limit=1] Pos"))
+    assert(not asked(mut rig, String(far)).contains("passed"), "it's pulled nearer: {there}")
     let wear = answered(got(mut rig, steve, String("ways:act fishing_bobber retrieve \{hand:0\}")))
     if is_wasm { assert(wear.contains("done. 5"), "what hooking an entity wears: {wear}") }
     assert(not is_there(mut rig, "fishing_bobber"), "the line is in")
@@ -245,6 +305,53 @@ fn hits_and_pulls(rig: mut Rig, steve: usize, is_wasm: bool) {
     rig.tick_n(2)
 }
 
+/// How many arrows clients were told stick in something, each time they were.
+fn arrows_among(all: List<(String, List<u8>)>) -> List<u8> {
+    var out = List<u8>()
+    for (name, body) in all {
+        if name != "set_entity_data" { continue }
+        for i in 0..body.len() {
+            // Its value 12, a number, and the end.
+            if i + 4 == body.len() and body[i] == 12u8 and body[i + 1] == 1u8 { out.push(body[i + 2]) }
+        }
+    }
+    return out
+}
+
+fn arrows_seeds_and_blasts(rig: mut Rig, steve: usize, is_wasm: bool) {
+    // Another file hears of what a WebAssembly plugin does once its call is over, too late to have a say in it.
+    let times = if is_wasm { 1u8 } else { 2u8 }
+    for (line, sticks) in [("ways:act zombie arrows \{count:3\}", 3u8), ("ways:act zombie arrows \{count:4,told:1\}", 4u8 * times), ("ways:act me arrows \{count:2\}", 2u8), ("ways:act me arrows \{count:3,told:1\}", 3u8 * times)] {
+        let told = arrows_among(got(mut rig, steve, String(line)))
+        assert(told == [sticks], "{line}: {told}")
+    }
+    _ = got(mut rig, steve, String("ways:act zombie arrows \{count:0\}"))
+
+    let played = got(mut rig, steve, String("ways:act me show_sound \{at:[1.0d,2.0d,3.0d],sound:'minecraft:block.anvil.land',seed:77L\}"))
+    var sounds = List<ClientboundSound>()
+    for (name, body) in played {
+        if name != "sound" { continue }
+        var r = Reader.new(body.copy())
+        sounds.push(ClientboundSound.read(mut r)!)
+    }
+    assert(sounds.any(|s| s.seed == 77i64 and (s.x, s.y, s.z) == (8, 16, 24)), "it's played there, with its seed")
+
+    // Two pigs beside each other, one of which a blast comes from.
+    rig.console("execute at Steve run summon minecraft:pig ~6 ~ ~6 \{NoAI:1b,PersistenceRequired:1b\}")
+    rig.console("execute at Steve run summon minecraft:sheep ~7 ~ ~6 \{NoAI:1b,PersistenceRequired:1b\}")
+    for (hurts, left) in [(0, true), (1, false)] {
+        rig.console("data merge entity @e[type=pig,limit=1] \{Health:10f\}")
+        rig.tick_n(12)
+        _ = got(mut rig, steve, "ways:act world explode \{other:'pig',power:1.0f,breaks:0,hurts_source:{hurts}\}")
+        let health = asked(mut rig, String("data get entity @e[type=pig,limit=1] Health"))
+        assert(health.contains("10.0f") == left, "a blast that hurts what it came from, {hurts}: {health}")
+    }
+    assert(not asked(mut rig, String("data get entity @e[type=sheep,limit=1] Health")).contains("8.0f"), "the other one is hurt")
+    rig.console("kill @e[type=pig]")
+    rig.console("kill @e[type=sheep]")
+    rig.tick_n(2)
+}
+
 fn rising(rig: mut Rig) -> bool {
     rig.server.rcon("execute if entity @e[type=cow,tag=high]")
     let reply = "{rig.server.rcon_reply()}"
@@ -252,7 +359,7 @@ fn rising(rig: mut Rig) -> bool {
 }
 
 fn exercise(dir: String, runtime: String) {
-    var (rig, _) = recorded_with_data(dir.copy(), [String("ways")], join(dir, "world"), runtime == "wasm")
+    var (rig, _) = recorded_with_data(dir.copy(), [String("ways"), String("hears")], join(dir, "world"), runtime == "wasm")
     rig.console("gamerule minecraft:spawn_mobs false")
     let steve = rig.join(String("Steve"))
     rig.console("op Steve")
@@ -276,9 +383,6 @@ fn exercise(dir: String, runtime: String) {
     let second = types_for(mut rig, "Bo")
     assert(second.contains("zombie") and not second.contains("pig"), "Bo is told of {second}")
 
-    falls_as_another(mut rig, steve)
-    hits_and_pulls(mut rig, steve, runtime == "wasm")
-
     // It jumps, whether or not it wanted to.
     let block = "execute at @e[type=cow] if block ~ ~-0.1 ~ minecraft:air run tag @e[type=cow] add high"
     rig.console(block)
@@ -289,6 +393,10 @@ fn exercise(dir: String, runtime: String) {
         rig.console(block)
     }
     assert(rising(mut rig), "it's off the ground")
+
+    falls_as_another(mut rig, steve)
+    hits_and_pulls(mut rig, steve, runtime == "wasm")
+    arrows_seeds_and_blasts(mut rig, steve, runtime == "wasm")
     stopped(mut rig)
     println(runtime)
 }
@@ -300,13 +408,14 @@ pub fn main() {
     }
     let prebuilt = variable("CALCITE_ENTITY_WAYS_FIXTURES")
     let publish = "CALCITE_BUILD_ENTITY_WAYS_FIXTURES"
-    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["ways"]) {
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["ways", "hears"]) {
         let dir = temp_dir()!
         let plugins = join(dir.copy(), "plugins")
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
             assert(build_plugin(dir.copy(), "ways", String(WAYS), "\"commands\", \"whole_world\", \"world_write\"", runtime == "wasm", "1.60"), "building ways needs calx")
+            assert(build_plugin(dir.copy(), "hears", String(HEARS), "\"events\", \"whole_world\", \"world_write\"", runtime == "wasm", "1.60"), "building hears needs calx")
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!

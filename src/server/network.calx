@@ -54871,6 +54871,28 @@ impl Network {
                 let Picked.Entity(_, id) = picked else return refused
                 return if self.plugin_bursts(d, id, plugin) { done } else { refused }
             },
+            // How many arrows stick in it. Where it's `told`, the plugins besides the one that asks hear of it first, and
+            // otherwise nobody does (CAL-2839).
+            "arrows" => {
+                let had = self.arrows_in(picked) else return refused
+                var count = int_or(m, "count", 0).max(0)
+                if int_or(m, "told", 0) != 0 {
+                    var fields = JavaHashMap<String, Tag>()
+                    fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+                    fields.insert(String("act"), Tag.Str(String("stick_arrows")))
+                    fields.insert(String("word"), Tag.Str(String()))
+                    fields.insert(String("amount"), Tag.Double(f64(count)))
+                    fields.insert(String("was"), Tag.Double(f64(had)))
+                    if let outcome = self.others_say(picked, d, EVENT_ENTITY_ACT, fields, plugin) {
+                        if outcome.cancelled { return done }
+                        if outcome.changed("amount") {
+                            if let left = outcome.field("amount") { count = i32.saturate(left.number_double() ?? f64(count)).max(0) }
+                        }
+                    }
+                }
+                self.stick_arrows(picked, count)
+                return done
+            },
             // What a projectile does to what it flies into, a fishing hook's pull, reeling one in and a cart of
             // TNT that blows up (CAL-2839).
             "hit" => {
@@ -56173,6 +56195,40 @@ impl Network {
         return some(outcome)
     }
 
+    // How many arrows stick in it, none where none can.
+    fn arrows_in(self, who: Picked) -> i32? {
+        match who {
+            Picked.Entity(d, id) => {
+                if let held = self.entities[d] { if let es = held.value { if es.list.is_mob(id) { return some(es.list.mob(id).living.data.number(ARROW_COUNT)) } } }
+            },
+            Picked.Player(slot) => {
+                if let held = self.connections[slot] { if let con = held.value { return some(con.player.entity_data.number(ARROW_COUNT)) } }
+            },
+        }
+        return none
+    }
+
+    // Has `count` arrows stick in it, which plugins don't hear of at the end of its tick.
+    fn stick_arrows(mut self, who: Picked, count: i32) {
+        match who {
+            Picked.Entity(d, id) => {
+                var es = self.take_entities(d)
+                if let lent = if es.list.is_mob(id) { es.list.lend_mob(id) } else { none } {
+                    var mob = lent
+                    mob.stick_arrows(count)
+                    es.list.give_back_mob(mob)
+                }
+                self.put_entities(d, es)
+            },
+            Picked.Player(slot) => {
+                var con = self.take_conn(slot) else return
+                con.player.entity_data.set(ARROW_COUNT, Value.Number(count))
+                if con.player.known_arrows >= 0 { con.player.known_arrows = count }
+                self.put_conn(slot, con)
+            },
+        }
+    }
+
     // The air it has now, 300 for what has none.
     fn air_of(self, who: Picked) -> i32 {
         match who {
@@ -56748,6 +56804,8 @@ impl Network {
             // A sound that goes along with the entity (CAL-2839).
             "show_sound" => {
                 let name = text_field(m, "sound") ?? String()
+                // One that's `at` a place stays there.
+                let at = point_field(m, "at")
                 if let other = self.shown_id(slot, con, m) {
                     let id = self.sound_id(name)
                     let holder = if id < 0 { SoundHolder { id: 0, name: name.copy() } } else { SoundHolder { id: id + 1 } }
@@ -56762,7 +56820,11 @@ impl Network {
                         self.levels[d].give_back_level_random(random)
                     }
                     if let ok(_) = Identifier.parse(name) {
-                        if volume.is_finite() and pitch.is_finite() {
+                        if let (x, y, z) = at {
+                            if volume.is_finite() and pitch.is_finite() {
+                                self.send(mut con, ClientboundSound { sound: holder, source: int_or(m, "category", 0).max(0).min(10), x: i32.saturate(x * 8.0), y: i32.saturate(y * 8.0), z: i32.saturate(z * 8.0), volume: volume.max(0.0f32), pitch: pitch, seed: seed }, State.Play)
+                            }
+                        } else if volume.is_finite() and pitch.is_finite() {
                             self.send(mut con, ClientboundSoundEntity { sound: holder, source: int_or(m, "category", 0).max(0).min(10), entity: other, volume: volume.max(0.0f32), pitch: pitch, seed: seed }, State.Play)
                         }
                     }
@@ -57551,7 +57613,7 @@ impl Network {
                 let does = if int_or(m, "breaks", 1) == 0 { BlastEffect.Keep } else if let by = source {
                     self.world.explosions.interaction(if self.is_lit_tnt(by) { Cause.Tnt } else { Cause.Mob }, self.world.mob_griefing)
                 } else { BlastEffect.Destroy }
-                let blast = Explosion { x: x, y: y, z: z, radius: power, fire: int_or(m, "fire", 0) != 0, interaction: does, calculator: Calculator.Plain, source: if let by = source { some(self.picked_id(by)) } else { none } }
+                let blast = Explosion { x: x, y: y, z: z, radius: power, fire: int_or(m, "fire", 0) != 0, interaction: does, calculator: Calculator.Plain, source: if let by = source { some(self.picked_id(by)) } else { none }, hurts_source: int_or(m, "hurts_source", 0) != 0 }
                 self.explode(d, blast, dmg, plain_look(), false)
                 return LiveAnswer.Done(Tag.End)
             },
@@ -97167,7 +97229,7 @@ impl Network {
         var ids = es.list.find_every_and_players(Aabb { min_x: e.x - reach, min_y: e.y - reach, min_z: e.z - reach, max_x: e.x + reach, max_y: e.y + reach, max_z: e.z + reach }, -1)
         ids.sort()
         for id in ids {
-            if some(id) == e.source { continue }
+            if some(id) == e.spared() { continue }
             let (x, y, z) = es.list.place(id) else continue
             let (dx, dy, dz) = (x - e.x, y - e.y, z - e.z)
             if dx * dx + dy * dy + dz * dz <= reach * reach { out.push(Tag.Long(i64.wrap(mob_handle(id)))) }
@@ -97461,8 +97523,8 @@ impl Network {
         let guarding = if let c = laid { not self.levels[d].guards_idle(c.kind) } else { false }
         var near = List<NearTnt>()
         var places = List<u32>()
-        let cands = all.list.blast_near(not guarding, mut near, mut places, area, e.source ?? -1, e.x, e.y, e.z, reach, e.affects_blocklike(), e.source_wet, resistance, mut remote)
-        let parts = all.list.parts_reached(area, e.source ?? -1)
+        let cands = all.list.blast_near(not guarding, mut near, mut places, area, e.spared() ?? -1, e.x, e.y, e.z, reach, e.affects_blocklike(), e.source_wet, resistance, mut remote)
+        let parts = all.list.parts_reached(area, e.spared() ?? -1)
         if not remote.is_empty() or parts.any(|r| r.remote_dragon != none) {
             self.observe_mob_gear(d, d, all.list, source.cause)
         }
@@ -97637,7 +97699,7 @@ impl Network {
     fn blasted_player(self, f: Facts, m: MovementStates, d: usize, e: Explosion, slot: usize, area: Aabb, resistance: u32) -> Blasted? {
         let cx_cb_60231 = self.connections[slot] else return none
         let c = cx_cb_60231.value else panic("empty conn")
-        if c.player.mode == GameType.Spectator or not in_world(c) or some(c.player.entity_id) == e.source {
+        if c.player.mode == GameType.Spectator or not in_world(c) or some(c.player.entity_id) == e.spared() {
             return none
         }
         let r = self.player_reach(c, resistance)
