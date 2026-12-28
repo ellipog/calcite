@@ -171,12 +171,12 @@ pub struct Brute {
 
 | Clave en `mob` | Qué es |
 | --- | --- |
-| `base` | La criatura en la que se basa: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` o, desde la API 1.38, `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` o `minecraft:iron_golem`. |
+| `base` | La criatura en la que se basa: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` o, desde la API 1.53, `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` o `minecraft:iron_golem`. |
 | `attributes` | Valores base por atributo (por defecto, los de la base). Una criatura empieza con toda su salud. `minecraft:scale` le da otro tamaño, que los clientes de vanilla muestran. Se rechaza un atributo que no tenga la base ni dé una meta de `goals`, o un valor fuera de su rango. |
 | `experience` | Lo que da cuando la mata un jugador, hasta 1.000.000 (por defecto, lo de la base). |
 | `name` | Cómo se llama cuando un cliente no tiene traducción para el tipo. |
 | `goals` | Lo que hace: `'base'` (por defecto), `'none'` o una [lista de metas](#goals-of-its-own). |
-| `sounds` | Cómo suena: `ambient`, `hurt`, `death` y `step`, cada uno el ID de un sonido o `'none'` (por defecto, los de la base), y `ambient_interval`, cuántos ticks calla como mínimo tras un sonido ambiental. Un ID que no sea `minecraft:` lo oyen los jugadores cuyo paquete de recursos lo tenga. Desde la API 1.38. |
+| `sounds` | Cómo suena: `ambient`, `hurt`, `death` y `step`, cada uno el ID de un sonido o `'none'` (por defecto, los de la base), y `ambient_interval`, cuántos ticks calla como mínimo tras un sonido ambiental. Un ID que no sea `minecraft:` lo oyen los jugadores cuyo paquete de recursos lo tenga. Desde la API 1.53. |
 
 Además de `mob`, un tipo así admite `callbacks` (solo `interact`), `category`, `summonable` y los mismos `template`, `width`, `height` y `eye_height` de la base. Registrarlo con otra clave, también dentro de `mob`, devuelve `bad_argument`.
 

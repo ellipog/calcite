@@ -171,12 +171,12 @@ pub struct Brute {
 
 | Key in `mob` | What it is |
 | --- | --- |
-| `base` | The mob it's made on: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig`, or since API 1.38 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` or `minecraft:iron_golem`. |
+| `base` | The mob it's made on: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig`, or since API 1.53 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` or `minecraft:iron_golem`. |
 | `attributes` | Base values by attribute (default the base's). A mob starts at its full health. `minecraft:scale` gives it another size, which vanilla clients draw. An attribute that neither the base nor a goal in `goals` gives it, or a value out of its range, is refused. |
 | `experience` | What a player's kill gives, up to 1,000,000 (default the base's). |
 | `name` | What it's called where a client has no translation for the type. |
 | `goals` | What it does: `'base'` (default), `'none'` or a [list of goals](#goals-of-its-own). |
-| `sounds` | What it sounds like: `ambient`, `hurt`, `death` and `step`, each a sound's ID or `'none'` (default the base's), and `ambient_interval`, how many ticks it's quiet at least after an ambient sound. An ID that isn't `minecraft:` is heard by players whose resource pack has it. Since API 1.38. |
+| `sounds` | What it sounds like: `ambient`, `hurt`, `death` and `step`, each a sound's ID or `'none'` (default the base's), and `ambient_interval`, how many ticks it's quiet at least after an ambient sound. An ID that isn't `minecraft:` is heard by players whose resource pack has it. Since API 1.53. |
 
 Beside `mob`, such a type takes `callbacks` (only `interact`), `category`, `summonable`, and the base's own `template`, `width`, `height` and `eye_height`. Registering it with another key, in `mob` too, returns `bad_argument`.
 
