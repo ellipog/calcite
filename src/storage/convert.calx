@@ -173,7 +173,7 @@ impl Copier {
                     ok(all) => all,
                     err(why) => {
                         _ = store.close()
-                        fail why
+                        fail "{self.id} {kind.folder()}: {why}"
                     },
                 }
                 if let why = store.close() { fail "{self.id} {kind.folder()}: {why}" }
@@ -223,7 +223,11 @@ impl Copier {
         let pack = if let Side.Anvil(_) = self.to { self.pack } else { Compression.Stored }
         var n = 0u64
         var since = 0usize
-        for (region, places) in try places_of(mut source) {
+        let regions = match places_of(mut source) {
+            ok(all) => all,
+            err(why) => fail "{self.id} {kind.folder()}: {why}",
+        }
+        for (region, places) in regions {
             // Read as if they weren't there, so only the region file can say that they were.
             var ignored = List<Entry>()
             for (pos, why) in source.misplaced(region, mut ignored) { self.left_out(kind, pos, why) }
@@ -232,7 +236,7 @@ impl Copier {
             for i in 0..places.len() {
                 match nbt_at(mut source, places[i]) {
                     ok(some(nbt)) => held.push(Held { pos: places[i], nbt: nbt }),
-                    ok(none) => {},
+                    ok(none) => if source.is_anvil() { fail "{self.id} {kind.folder()} {places[i].x}, {places[i].z}: {GONE}" },
                     err(ReadProblem.Damaged(why)) => self.left_out(kind, places[i], why),
                     err(ReadProblem.Failed(why)) => fail "{self.id} {kind.folder()} {places[i].x}, {places[i].z}: {why}",
                 }
@@ -273,7 +277,11 @@ impl Copier {
     // Reads every record of both and fails at the first that isn't the same.
     fn check(mut self, kind: RecordKind, source: mut RecordStore, target: mut RecordStore) -> u64 ! String {
         var n = 0u64
-        for (_, places) in try places_of(mut source) {
+        let regions = match places_of(mut source) {
+            ok(all) => all,
+            err(why) => fail "{self.id} {kind.folder()}: {why}",
+        }
+        for (_, places) in regions {
             source.ahead(places.copy())
             target.ahead(places.copy())
             let told = n
@@ -292,6 +300,7 @@ impl Copier {
                         continue
                     },
                 }
+                if was == none and source.is_anvil() { fail "{self.id} {kind.folder()} {pos.x}, {pos.z}: {GONE}" }
                 if was != made { fail "{self.id} {kind.folder()} {pos.x}, {pos.z}: the copy isn't the same" }
                 if was != none { n += 1 }
             }
@@ -301,6 +310,9 @@ impl Copier {
         return n
     }
 }
+
+// Why a record that its region file's header had a place for isn't there: only the file can have gone.
+const GONE: str = "its region file is gone"
 
 // Each region a store has records in, with where they are, in an order that's always the same.
 fn places_of(store: mut RecordStore) -> List<(ChunkPos, List<ChunkPos>)> ! String {
@@ -342,7 +354,12 @@ fn nbt_at(store: mut RecordStore, pos: ChunkPos) -> List<u8>? ! ReadProblem {
         ChunkRead.Absent => return none,
         ChunkRead.Failed(e) => fail ReadProblem.Failed("{e.exception}: {e.message}"),
         ChunkRead.Stored(stored) => {
-            if let External.Missing(path) = stored.external { fail ReadProblem.Failed("{path} is missing or inaccessible") }
+            if let External.Missing(path) = stored.external {
+                // A kill between the header's write and the file's leaves this, and the server makes such a
+                // chunk again. A link that leads nowhere, or a file that can't be looked at, may be back.
+                if let ok(none) = file_kind(path.copy()) { fail ReadProblem.Damaged("{path} isn't there") }
+                fail ReadProblem.Failed("{path} is missing or inaccessible")
+            }
             match unpack(pos, stored, mut lines) {
                 ok(some(nbt)) if not nbt.is_empty() => return some(nbt),
                 ok(_) => fail ReadProblem.Damaged(String("its bytes aren't a chunk's")),

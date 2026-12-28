@@ -7,7 +7,7 @@ import plugin.loader.{PluginHost, Settings}
 import plugin.storage_instance.{StorageFactory}
 import server.i18n.{Locale, log_convert_done}
 import server.log.{Entry}
-import std.fs.{exists, is_dir, is_file, make_dir_all, make_link, read, remove_dir_all, remove_file, temp_dir, write, write_text}
+import std.fs.{exists, is_dir, is_file, make_dir_all, make_link, read, remove_dir, remove_dir_all, remove_file, temp_dir, write, write_text}
 import std.path.{join}
 import storage.convert.{ConvertOut, Converted, convert}
 import storage.pin.{Pin, pin_read}
@@ -254,11 +254,12 @@ fn retry_conversion(dir: String, factory: StorageFactory) {
     if let ok = make_link(disk.copy(), box.copy()) {
         let err(link) = move_world(retry, none, some(factory.copy()), mut messages) else panic("cleanup followed a link")
         assert(link.contains("link") and is_file(join(disk, "keep")), link)
-        remove_file(box.copy())!
+        // Windows takes a link to a folder for one.
+        if let err(_) = remove_file(box.copy()) { remove_dir(box.copy())! }
         let dead = join(dim.copy(), "region/r.1.1.mca")
         make_link(join(dir.copy(), "missing"), dead.copy())!
         let err(broken) = move_world(retry, none, some(factory.copy()), mut messages) else panic("a dead region link was skipped")
-        assert(broken.contains("r.1.1.mca") and pin_read(retry.copy())! == none, broken)
+        assert(broken.contains("minecraft:overworld region: r.1.1.mca") and pin_read(retry.copy())! == none, broken)
         remove_file(dead)!
     }
     let region = join(dim.copy(), "region/r.0.0.mca")
@@ -266,8 +267,12 @@ fn retry_conversion(dir: String, factory: StorageFactory) {
     var external = intact.copy()
     external[8196] |= 128
     write(region.copy(), external)!
-    let err(missing) = move_world(retry, none, some(factory.copy()), mut messages) else panic("a missing external file was skipped")
-    assert(missing.contains("c.1.1.mcc") and pin_read(retry.copy())! == none, missing)
+    let beside = join(dim.copy(), "region/c.1.1.mcc")
+    if let ok = make_link(join(dir.copy(), "missing"), beside.copy()) {
+        let err(missing) = move_world(retry, none, some(factory.copy()), mut messages) else panic("a chunk's own file that's a dead link was skipped")
+        assert(missing.contains("c.1.1.mcc") and pin_read(retry.copy())! == none, missing)
+        remove_file(beside)!
+    }
     write(region, intact)!
     // Stop just before the pin changes so we can inspect the shorter marker.
     write_text(marker.copy(), "anvil-new\nplacing")!
@@ -297,6 +302,23 @@ fn retry_conversion(dir: String, factory: StorageFactory) {
     assert(log_convert_done(Locale.En, "anvil", damaged.records, damaged.unreadable, "1 MiB", "0 B", "box").contains("3 damaged records skipped"))
 }
 
+// A chunk whose own file is gone is one the server makes again, so it's left out and the rest moves.
+fn own_file_gone(dir: String, factory: StorageFactory) {
+    let world = join(dir.copy(), "own")
+    let dim = join(world.copy(), "dimensions/minecraft/overworld")
+    make_dir_all(dim.copy())!
+    fill_one(dim, "minecraft:overworld", RecordKind.Chunk, ChunkPos { x: 1, z: 1 })
+    fill_one(dim, "minecraft:overworld", RecordKind.Chunk, ChunkPos { x: 2, z: 1 })
+    let region = join(dim, "region/r.0.0.mca")
+    var bytes = read(region.copy())!
+    bytes[8196] |= 128
+    write(region, bytes)!
+    var messages = Told { lines: [] }
+    let moved = move_world(world, none, some(factory.copy()), mut messages)!
+    assert(moved.records == 1 and moved.unreadable == 1, "{moved.records} moved and {moved.unreadable} left out")
+    assert(messages.lines.filter(|l| l.contains("c.1.1.mcc")).len() == 1, "{messages.lines}")
+}
+
 fn exercise() {
     let dir = temp_dir()!
     assert(build_plugin(dir.copy(), "box", String(BOX), "\"providers\", \"dynamic_worlds\"", api: "1.27"), "the fixture needs calx")
@@ -311,6 +333,7 @@ fn exercise() {
     if let ok(_) = host.new_storage_factory("nobody") { panic("a plugin that isn't there keeps worlds") }
 
     retry_conversion(dir, factory)
+    own_file_gone(dir, factory)
 
     let world = join(dir.copy(), "world")
     let near = join(world.copy(), "dimensions/minecraft/overworld")
