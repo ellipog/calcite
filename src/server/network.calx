@@ -207,7 +207,7 @@ import random.taped.{RecordedRandom, TapedRandom}
 import resources.identifier.{Identifier}
 import protocol.play.{ClientboundDebugBlockValue, ClientboundDebugChunkValue, ClientboundDebugEntityValue, DEBUG_BEES, DEBUG_BEE_HIVES, DEBUG_BRAINS, DEBUG_BREEZES, DEBUG_ENTITY_BLOCK_INTERSECTIONS, DEBUG_ENTITY_PATHS, DEBUG_GAME_EVENT_LISTENERS, DEBUG_GOAL_SELECTORS, DEBUG_NEIGHBOR_UPDATES, DEBUG_POIS, DEBUG_RAIDS, DEBUG_STRUCTURES, DEBUG_SUBSCRIPTION_COUNT, DEBUG_VILLAGE_SECTIONS, DebugBee, DebugBox, DebugGoal, DebugHive, DebugNode, DebugPath, DebugPiece, DebugStructure, DebugUpdate, DebugValue}
 import server.debug_views.{game_event_id, ChunkKey, DebugSent, EntitySource, POI_SYNC, SYNC_COUNT, ValueSource, VILLAGE_SYNC, poi_value}
-import server.access.{Access, Ban, CHECK_WHITELIST, Change as ListChange, NameLookup, Named, Refusal, ban_ip, is_inet_address}
+import server.access.{Access, Ban, CHECK_FULL, CHECK_WHITELIST, Change as ListChange, NameLookup, Named, Refusal, ban_ip, is_inet_address}
 import server.users.{Profiles, UserCache}
 import server.build_info.{BUILD_COMMIT, BUILD_TAG, build_label, current_target, short_commit}
 import server.console.{is_stop}
@@ -224,6 +224,7 @@ import server.fake_blocks.{FakeSpot, FakeView, overlaid}
 import server.configuration.{Configuration, strip_color, update_tags}
 import server.plugin_resource_pack.{Listener as PluginPackListener, Settings as PluginPackSettings, pack_id as plugin_pack_id, url as plugin_pack_url}
 import server.handoff.{HandedClaim, HandedHooks, HandedIntercept, HandedPack, HandedPlayer, HandedServer, needs_configuring}
+import server.i18n.{log_player_back_here, log_player_moved_here, server_lost, server_not_taken, server_sent_back}
 import server.i18n.{cmd_plugin_recording, cmd_plugin_store_checking, local_chat_tag, local_whitelist_request, store_removing}
 import server.commands.{PluginAsk}
 import server.plugin_store.{HostPlugin, PluginState, StoreNames, host_plugin}
@@ -256,7 +257,7 @@ import server.web_http.{Request as PageRequest, Speaks, away_answer, first_targe
 import server.web_proxy.{BUDGET as PAGE_BUDGET, Table as PageTable}
 import server.web_thread.{Pages, Told as PagesTold}
 import server.i18n.{log_web_gave_up, log_web_old_gate, log_web_panicked, web_page_again, web_page_away, web_page_full, web_page_full_title, web_page_title}
-import server.proxy.{CLOSE, DATA, INFO, Offer, PHASE, PROFILE, Records, Resume, TRANSLATED, gate_hello, gate_turns_away, phase_byte, record as gate_record}
+import server.proxy.{CLOSE, DATA, INFO, MOVE, NOT_TAKEN, Offer, PHASE, PROFILE, Records, Resume, TRANSLATED, gate_hello, gate_turns_away, phase_byte, record as gate_record}
 import server.rays.{Eyes as RayEyes, NEVER as RAY_NEVER, RayStats, Reach as RayReach, ReachStats, Reached as RayReached, Watch as RayWatch, section_of as ray_section_of}
 import server.ray_work.{RayDone, RayJob, RayOp, Rays as RayThreads}
 import server.cpu_probe.{cpu_limits, cpu_model, in_container}
@@ -269,7 +270,7 @@ import server.written.{STOP_WAIT_NS, Writing, Written}
 import server.i18n.{cmd_diag_already, cmd_diag_done, cmd_diag_failed, cmd_diag_late, cmd_diag_started, stall_kept, stall_not_kept}
 import server.profile_facts.{BuildFacts, Fact, RunFacts, fact_lines, is_on, live_settings, pack_facts, pool_facts, rule_facts, run_lines}
 import server.threads.{here as thread_plan}
-import server.sending.{INLINE_BYTES, Outbox, SectionReveal, Sending, UNTRANSLATED_CHUNK, append_fast_raw, append_fast_raw_slice, append_raw_bytes, written as write_encoded}
+import server.sending.{INLINE_BYTES, Outbox, SectionReveal, Sending, UNTRANSLATED_CHUNK, append_fast_raw, append_fast_raw_slice, append_raw_bytes, unsaid_reason, written as write_encoded}
 import server.status.{PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter, apply_mask, chat_mask_tag, plugin_chat_mask}
 import server.play.{environment_with, with_card, World, WorldState, block_states, component_of as text_of, damage_types_of, entity_tag_kinds, entity_tag_names, natural_source, poi_tag_bits, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
@@ -309,7 +310,7 @@ import std.c.{CLibrary}
 import std.memory.{Global}
 import std.io.{is_terminal}
 import std.crypto.{RsaKey, RsaPublicKey, X25519Key, compare_digest}
-import std.bytes.{hex as bytes_hex, put_f32_le, put_f64_le, put_u32_le, put_u64_le, u32_le, u64_le}
+import std.bytes.{from_hex, hex as bytes_hex, put_f32_le, put_f64_le, put_u32_le, put_u64_le, u32_le, u64_le}
 import std.hash.{Algorithm, digest}
 import std.net.{Conn, Event, Net, NetError, Address, Ip, Waker, close_socket}
 import std.process.{Command, current_exe, memory as process_memory, memory_limit as process_memory_limit, processors as process_processors}
@@ -1124,6 +1125,12 @@ struct Connection {
     // The gate's ID for its client, where it came through the gate, which offers a client again till
     // the server answers.
     gate_id: u32? = none
+    // Whether it comes from another server of the network and waits for the plugins' `player_login`.
+    arriving: bool = false
+    // The server of the network that was done with it, and why, as `Resume` has them, till they're told.
+    sent_back: (String, String)? = none
+    // Whether it's to leave the network, and not go to its entry, once the server's done with it.
+    for_good: bool = false
     // The check of `Access.refusal_of`, a `CHECK_` bit, that refused the login and that the
     // plugins' `player_login` let the player past, not asked again as they join (D2336).
     waived: u8 = 0
@@ -2242,6 +2249,12 @@ fn adopt_event(host: mut PluginHost, player: OnlinePlayer, how: u32) {
 // dropped.
 fn login_waits(c: Connection) -> bool {
     return c.phase == Phase.Login and c.hooks.own_login() and (c.login == LoginState.PreAuth or c.login == LoginState.Verifying or c.login == LoginState.WaitingForDupe)
+}
+
+// Whether `c` is a player the gate can have go on to another server: in play here, on the gate's
+// connection, and read by no translator.
+fn may_go_on(c: Connection) -> bool {
+    return c.out.is_gated() and c.phase == Phase.Play and c.outbound == State.Play and not c.closing and not c.gone and not c.handled and c.hooks.translator == none
 }
 
 // Whether `c`'s client has nothing to send until the server, a plugin or other players' clients
@@ -10975,6 +10988,16 @@ pub struct Network {
     web_pages: Pages? = none
     pages_told: (u64, u64)? = none
     pages_line: String? = none
+    // The places kept for players coming from another server of the network, each till when, and what
+    // the gate's to be told of those it asked about.
+    seats: List<(Uuid, i64)> = List<(Uuid, i64)>()
+    gate_lines: List<String> = List<String>()
+    // The ID of every server of the network, itself among them. None where there's no network.
+    members: List<String> = List<String>()
+    // What players are told each of those is called, empty for their IDs.
+    member_names: List<String> = List<String>()
+    // Whether the clients it's done with go to the network's entry, which it isn't.
+    falls_back: bool = false
     pages_stopped: bool = false
     gate_pages: bool = false
     old_gate_named: bool = false
@@ -12909,6 +12932,13 @@ impl AdminNotice {
     }
 }
 
+// How long a place is kept for a player who comes from another server of the network, in ms: longer
+// than they take to come, and short enough that one who doesn't soon leaves it to others.
+const SEAT_MS: i64 = 30000
+
+// Till when a place is kept for one who has come, and is in configuration: till they join or go.
+const SEAT_TAKEN: i64 = i64.MAX
+
 impl Network {
     fn world_directory(folder: String) ! String {
         match fs_kind(folder) {
@@ -12929,10 +12959,189 @@ impl Network {
         return self.hot.gate != none
     }
 
+    /// Says which server of a network this is, `here`, and which the network has: its players may go
+    /// from one to another, `send_on`.
+    ///
+    /// `names` are what players are told they're called, in the same order, and none for their IDs.
+    ///
+    /// `entry` is the one whose clients stay on it till they leave: those another is done with go there.
+    pub fn set_members(mut self, here: String, members: List<String>, names: List<String> = [], entry: String = String()) {
+        self.falls_back = not entry.is_empty() and entry != here
+        self.members = members.copy()
+        self.member_names = names.copy()
+    }
+
+    // What players are told the server `id` of the network is called: its name, with its ID where
+    // that's another.
+    fn member_shown(self, id: String) -> String {
+        for i in 0..self.members.len() {
+            if self.members[i] == id and i < self.member_names.len() and self.member_names[i] != id {
+                return "{self.member_names[i]} ({id})"
+            }
+        }
+        return id.copy()
+    }
+
+    // Whether a client the server's done with goes to the network's entry, rather than have its
+    // connection closed: this server isn't that, and the client's in play and can be asked back.
+    fn sends_back(self, con: Connection) -> bool {
+        return self.falls_back and not con.for_good and may_go_on(con)
+    }
+
+    // What a player's told as they arrive, who comes from the server `from`: it was done with them, `why`
+    // being the reason as JSON, never took them, `NOT_TAKEN`, or crashed, where there's none.
+    fn back_message(self, loc: Locale, from: String, why: String) -> Component {
+        let name = self.member_shown(from)
+        if why == NOT_TAKEN { return Component.literal(server_not_taken(loc, name)).colored("red") }
+        if let said = parse_json(why) {
+            if let ok(reason) = Component.from_json(said) {
+                var told = Component.literal(server_sent_back(loc, name))
+                told.extra.push(reason)
+                return told.colored("red")
+            }
+        }
+        return Component.literal(server_lost(loc, name)).colored("red")
+    }
+
+    /// Asks the gate to have the player `player` go on to the server of the network called `to`, and
+    /// whether that could be asked: they play here, through a gate. Till the gate says to let them go
+    /// they play on, and where they can't go they're told why.
+    pub fn send_on(mut self, player: Uuid, to: String) -> bool {
+        for slot in self.in_world_with(player) {
+            var con = self.take_conn(slot) else continue
+            let can = may_go_on(con)
+            if can {
+                con.out.record(MOVE, to.to_bytes())
+                self.list(mut con)
+            }
+            self.put_conn(slot, con)
+            if can { return true }
+        }
+        return false
+    }
+
+    /// What the gate's to be told of the players it asked about, once.
+    pub fn take_gate_lines(mut self) -> List<String> {
+        let out = self.gate_lines.copy()
+        self.gate_lines.clear()
+        return out
+    }
+
+    // How many places are taken where the player `id` would have one: the players', and those kept for
+    // others.
+    fn taken_for(self, id: Uuid) -> usize {
+        return self.players_online() + self.seats_kept(some(id))
+    }
+
+    // How many places are kept for players who are to come, but for `id`.
+    fn seats_kept(self, id: Uuid?) -> usize {
+        var kept: usize = 0
+        for (who, until) in self.seats {
+            if some(who) != id and until > self.clock.unix_ms { kept += 1 }
+        }
+        return kept
+    }
+
+    // The gate asks whether the player whose profile and address these are may come here from another
+    // server of the network: what a login's checked for, `canPlayerLogin`, before they've left. Where
+    // they may, a place is kept for them.
+    fn admit(mut self, ticket: List<u8>, profile: List<u8>, peer: String) {
+        if self.stopping() { return }
+        var r = Reader.new(profile.copy())
+        let id = match GameProfile.read(mut r) {
+            ok(p) => p.id,
+            err(_) => return,
+        }
+        let said = bytes_hex(ticket)
+        let ip = ban_ip(java_address(peer_address(peer)))
+        // A ban that's run out goes as it's looked at, which vanilla's login fails on, and there's no
+        // login here to fail: it's asked again, as they'd log in again.
+        var found: (Component, u8)? = none
+        for _ in 0..3 {
+            match self.access.refusal_of(id, ip, self.taken_for(id), self.world.settings.max_players, self.clock, 0) {
+                some((Refusal.Thrown(_), _)) => continue,
+                some((Refusal.Told(reason), by)) => found = some((reason, by)),
+                none => {},
+            }
+            break
+        }
+        if let (reason, by) = found {
+            self.gate_lines.push(if by == CHECK_FULL { "full {said}" } else { "denied {said} {bytes_hex(reason.to_json().to_bytes())}" })
+            return
+        }
+        let now = self.clock.unix_ms
+        self.seats.retain(|s| s.0 != id and s.1 > now)
+        self.seats.push((id, now + SEAT_MS))
+        self.gate_lines.push("admitted {said}")
+    }
+
+    // The gate says the server `to` has a place for the player, who's let go: their screens closed, so
+    // nothing they held is dropped, then out of the world as one who leaves, saved, and the last the
+    // gate's told of them is that they may go on.
+    fn release(mut self, player: Uuid, to: String) {
+        for slot in self.in_world_with(player) {
+            var con = self.take_conn(slot) else continue
+            if may_go_on(con) {
+                let applying = self.applying_menus
+                self.applying_menus = true
+                self.close_screens_of(mut con)
+                self.applying_menus = applying
+            }
+            // A plugin that heard of a screen closing may have had them kicked.
+            if may_go_on(con) {
+                con.reason = some(Box(Component.literal("Moved to {to}")))
+                con.out.let_go()
+                self.close(mut con)
+                _ = self.lost_with(mut con, false)
+                con.handled = true
+            }
+            self.put_conn(slot, con)
+        }
+        self.flush()
+    }
+
+    // The gate says the player stays here, and why: they're told what the other server gave as its
+    // reason, that it's full, or that there's no reaching it, in vanilla's words, which their client
+    // has in its own language.
+    fn stays(mut self, player: Uuid, why: String, reason: String) {
+        var told = Component.translatable(if why == "full" { "multiplayer.disconnect.server_full" } else { "multiplayer.status.cannot_connect" }, [])
+        if why == "denied" {
+            if let json = from_hex(reason) {
+                if let said = parse_json(String.from_utf8(json) ?? String()) {
+                    if let ok(c) = Component.from_json(said) { told = c }
+                }
+            }
+        }
+        for slot in self.in_world_with(player) {
+            var con = self.take_conn(slot) else continue
+            if not con.closing and not con.gone and con.outbound == State.Play {
+                self.send(mut con, ClientboundSystemChat { content: told.copy().colored("red"), overlay: false }, State.Play)
+            }
+            self.put_conn(slot, con)
+        }
+        self.flush()
+    }
+
     /// A client the gate offers, new or held through a crash, at `now` (CAL-1041, CAL-1042): the
     /// server connects to the gate's local socket for it and says which it is, and the gate
-    /// passes the client on.
+    /// passes the client on. The gate's other lines are of a player who goes from one server of a
+    /// network to another.
     pub fn gate_offer(mut self, offer: own Offer, now: u64) {
+        match offer {
+            Offer.Admit { ticket, profile, peer } => {
+                self.admit(ticket, profile, peer)
+                return
+            },
+            Offer.Release { player, to } => {
+                self.release(player, to)
+                return
+            },
+            Offer.Refused { player, why, reason } => {
+                self.stays(player, why, reason)
+                return
+            },
+            _ => {},
+        }
         let name = self.hot.gate.copy() else return
         let c = match self.link.connect_local(name) {
             ok(c) => c,
@@ -12970,17 +13179,20 @@ impl Network {
                     self.link.close(c)
                 }
             },
+            _ => self.link.close(c),
         }
         self.link.flush()
     }
 
     // A client the gate held through a crash, in configuration, on the connection `c` to the
     // gate (CAL-1042): carried on where the gate left its streams, configured as a login is, and
-    // joined without a word where what was saved of them puts them. False where it can't be.
+    // joined without a word where what was saved of them puts them. False where it can't be. One that
+    // comes from another server of the network is configured the same, and joins as anyone who logs in.
     fn resume_held(mut self, c: Conn, resume: own Resume, now: u64) -> bool {
         let decoder = Decoder.from_handed(resume.decoder.copy()) else return false
         var out = Outbox.from_handed(resume.encoder.copy()) else return false
         out.set_gated(true)
+        out.set_falls_back(self.falls_back)
         var pr = Reader.new(resume.profile.copy())
         let profile = match GameProfile.read(mut pr) {
             ok(p) => p,
@@ -13010,13 +13222,69 @@ impl Network {
         con.hooks.client_protocol = resume.protocol
         con.rejoin.host = ConnectionDetails.from_intent(resume.host.copy(), i32(resume.port)).host
         con.rejoin.port = resume.port
-        // Back where they were, as a hot restart's players come back, with no word to anyone.
-        con.rejoin.carried = true
-        self.logs.push(Entry.info("{profile.name} is carried on through the crash").calcite(Look.Quiet))
-        self.configure(mut con, now)
+        if resume.moved {
+            // Someone here with their UUID goes first, as when they log in (CAL-506): they're out by the
+            // time this one's configured.
+            for other in self.in_world_with(profile.id) {
+                var old = self.take_conn(other) else continue
+                old.for_good = true
+                self.disconnect(mut old, Component.translatable("multiplayer.disconnect.duplicate_login", []))
+                self.close(mut old)
+                self.put_conn(other, old)
+            }
+            con.origin = if let peer = con.peer { origin_key(peer.ip) } else { 0 }
+            // The place kept for them is theirs till they join or go, however long their client takes
+            // over its configuration. One whose place ran out on the way, or who's sent back, has left
+            // the server they were on, so a full one has them too.
+            self.seats.retain(|s| s.0 != profile.id)
+            self.seats.push((profile.id, SEAT_TAKEN))
+            con.waived = CHECK_FULL
+            if resume.from.is_empty() {
+                self.logs.push(Entry.info(log_player_moved_here(self.locale, profile.name.copy())).calcite(Look.Quiet))
+            } else {
+                con.sent_back = some((resume.from.copy(), resume.why.copy()))
+                let told = self.back_message(self.locale, resume.from, resume.why).get_string(self.lang)
+                self.logs.push(Entry.info(log_player_back_here(self.locale, profile.name.copy(), told)).calcite(Look.Quiet))
+            }
+            self.arrive(mut con, now)
+        } else {
+            // Back where they were, as a hot restart's players come back, with no word to anyone.
+            con.rejoin.carried = true
+            self.logs.push(Entry.info("{profile.name} is carried on through the crash").calcite(Look.Quiet))
+            self.configure(mut con, now)
+        }
         self.list(mut con)
         self.put_conn(slot, con)
         return true
+    }
+
+    // Configures a player from another server of the network once the plugins' `player_login` lets them
+    // in, which hasn't been asked of them here. It may have to wait for a later tick's turn.
+    fn arrive(mut self, con: mut Connection, now: u64) {
+        con.arriving = false
+        if self.plugins_listen(EVENT_PLAYER_LOGIN) {
+            match self.player_login(mut con, none) {
+                LoginTurn.Go => {},
+                LoginTurn.Refused(reason) => {
+                    if self.falls_back and con.out.is_gated() {
+                        // They've been sent nothing here yet, so the entry can have them.
+                        con.out.send_back(reason.to_json().to_bytes())
+                        con.reason = some(Box(reason))
+                    } else {
+                        self.disconnect(mut con, reason)
+                    }
+                    self.close(mut con)
+                    return
+                },
+                LoginTurn.Waits => {
+                    con.arriving = true
+                    return
+                },
+                // A plugin closed it, and its client's been told why.
+                LoginTurn.Throttled => return,
+            }
+        }
+        self.configure(mut con, now)
     }
 
     // Queues the gate's records that follow the packet just queued for `con` (CAL-1041): the
@@ -15059,6 +15327,7 @@ impl Network {
                 con.out = outbox
                 // Behind the gate, its stream to it goes on in records (CAL-1041).
                 con.out.set_gated(self.behind_gate())
+                con.out.set_falls_back(self.falls_back)
                 con.codec = decoder
                 con.task = none
                 con.tasks = List<Task>()
@@ -15115,6 +15384,7 @@ impl Network {
             con.out = outbox
             // Behind the gate, its stream to it goes on in records (CAL-1041).
             con.out.set_gated(self.behind_gate())
+            con.out.set_falls_back(self.falls_back)
             con.codec = decoder
             con.listed = false
             if not entered {
@@ -17422,7 +17692,7 @@ impl Network {
     /// Whether nobody's on or joining, and nothing runs that was asked for and takes a while, so the
     /// time till the server sleeps goes on (`server.sleep`). A ping of the server list isn't somebody.
     pub fn empty(self) -> bool {
-        return self.players_online() == 0 and not self.has_active_players() and self.pregens.is_empty() and not self.tick_rate.sprinting() and not self.profiler.active and self.diag == none
+        return self.players_online() == 0 and self.seats_kept(none) == 0 and not self.has_active_players() and self.pregens.is_empty() and not self.tick_rate.sprinting() and not self.profiler.active and self.diag == none
     }
 
     /// Whether an empty server has nothing left under way that a stop would cut short: a command
@@ -18118,6 +18388,8 @@ impl Network {
             if moves { self.tracked_menu_gone(mut con) }
             self.put_conn(i, con)
         }
+        // Those who go to the network's entry needn't wait for the world to be saved.
+        if self.falls_back { self.flush() }
         for slot in 0..self.connections.len() {
             var con = self.take_conn(slot) else continue
             if con.hooks.translator != none and not con.hooks.close_notified {
@@ -35111,10 +35383,7 @@ impl Network {
             return
         }
         self.logs.push(Entry.warn("Player exceeded rate-limit (sent {con.average_received} packets per second)"))
-        let reason = Component.translatable("disconnect.exceeded_packet_rate", [])
-        let state = con.outbound
-        self.send(mut con, ClientboundDisconnect { reason: reason.copy() }, state)
-        con.reason = some(Box(reason))
+        self.tell(mut con, Component.translatable("disconnect.exceeded_packet_rate", []))
         self.close(mut con)
     }
 
@@ -36256,9 +36525,18 @@ impl Network {
             con.mining_origin = none
             self.settle_player_batches(plugin_player(con), none, "offline")
         }
+        self.send_back(mut con)
         con.closing = true
         con.out.end()
         self.list(mut con)
+    }
+
+    // Has the gate told, as the connection ends, that its client goes to the network's entry, and why,
+    // where it does. One let go already goes where it was let go to.
+    fn send_back(self, con: mut Connection) {
+        if not self.sends_back(con) { return }
+        let why = if let r = con.reason { r.value.to_json() } else { unsaid_reason().to_json() }
+        con.out.send_back(why.to_bytes())
     }
 
     // Closes `con` as `close` does, but once its client has closed it, what it sends meanwhile read
@@ -36274,6 +36552,7 @@ impl Network {
             con.mining_origin = none
             self.settle_player_batches(plugin_player(con), none, "offline")
         }
+        self.send_back(mut con)
         con.closing = true
         con.out.end_lingering()
         self.list(mut con)
@@ -37761,9 +38040,10 @@ impl Network {
 
     // `con`'s login waits for a later tick's turn at `player_login` (D2336), in `Verifying`, which
     // the next tick's connections check again in the order the server accepted them, unless one
-    // from its address waits already: then it's refused, as at `pre_auth`.
+    // from its address waits already: then it's refused, as at `pre_auth`. One from another server of
+    // the network has left it, so it waits however many do.
     fn player_login_later(mut self, con: mut Connection) -> LoginTurn {
-        if self.admitting_origins.contains(con.origin) {
+        if con.phase != Phase.Configuration and self.admitting_origins.contains(con.origin) {
             let loc = self.locale
             self.refuse(mut con, Component.literal(login_throttled(loc)))
             return LoginTurn.Throttled
@@ -38426,7 +38706,7 @@ impl Network {
     // closes it, so the next tick's connections find it gone and the login goes on, whether or
     // not its client's still there to close it (CAL-1151).
     fn verify(mut self, con: mut Connection) {
-        let online = self.players_online()
+        let online = if let p = con.profile { self.taken_for(p.id) } else { self.players_online() }
         var refused: Refusal? = none
         var check: u8 = 0
         if let profile = con.profile {
@@ -38722,6 +39002,10 @@ impl Network {
     // one is due, then the current task's tick.
     fn tick_configuration(mut self, con: mut Connection, now: u64) {
         if con.registry_join_waiting { return }
+        if con.arriving {
+            self.arrive(mut con, now)
+            return
+        }
         if not self.keep_alive(mut con, now) {
             return
         }
@@ -49009,7 +49293,7 @@ impl Network {
         // them out as they logged in, and one made since, `/ban`'s, doesn't expire, so here it
         // only ever tells them why. The check the plugins let them past at login isn't asked
         // (D2336).
-        return match self.access.refusal_of(profile.id, con.ban_ip, self.players_online(), self.world.settings.max_players, self.clock, con.waived) {
+        return match self.access.refusal_of(profile.id, con.ban_ip, self.taken_for(profile.id), self.world.settings.max_players, self.clock, con.waived) {
             some((Refusal.Told(reason), _)) => some(reason),
             some((Refusal.Thrown(_), _)) => none,
             none => none,
@@ -49107,6 +49391,8 @@ impl Network {
             found = some(p.copy())
         }
         let profile = found else return true
+        // They have the place that was kept for them.
+        if not self.seats.is_empty() { self.seats.retain(|s| s.0 != profile.id) }
         // A player a hot restart hands over keeps the ID their client knows them by (CAL-909).
         var id = con.carried.entity_id ?? 0
         if con.carried.entity_id == none {
@@ -49575,6 +49861,10 @@ impl Network {
                 let shown = if text == CRASH_MESSAGE_BACK { crash_back(self.player_locale(con)) } else { text }
                 self.send(mut con, ClientboundSystemChat { content: Component.literal(shown), overlay: false }, State.Play)
             }
+        }
+        if let (from, why) = con.sent_back.take() {
+            let told = self.back_message(self.player_locale(con), from, why)
+            self.send(mut con, ClientboundSystemChat { content: told, overlay: false }, State.Play)
         }
         let (px, py, pz) = (con.player.x, con.player.y, con.player.z)
         // Where they are kept from the start, as their first tick, which comes before their
@@ -170812,8 +171102,13 @@ impl Network {
     }
 
     // Sends the reason the connection ends: in the login's disconnect packet as JSON, and
-    // later in the disconnect packet of the state the server sends in, as NBT.
+    // later in the disconnect packet of the state the server sends in, as NBT. One who goes to the
+    // network's entry instead is told there.
     fn tell(mut self, con: mut Connection, reason: own Component) {
+        if self.sends_back(con) {
+            con.reason = some(Box(reason))
+            return
+        }
         if con.phase == Phase.Login {
             self.send(mut con, ClientboundLoginDisconnect { reason_json: reason.to_json() }, State.Login)
         } else {
@@ -170837,6 +171132,10 @@ impl Network {
             return journal_fresh
         }
         self.drop_deferred_auth(mut con)
+        // One who came from another server of the network and goes before they join leaves their place.
+        if con.phase == Phase.Configuration and not self.seats.is_empty() {
+            if let p = con.profile { self.seats.retain(|s| s.0 != p.id or s.1 != SEAT_TAKEN) }
+        }
         if not con.left_said {
             self.lost_said(con)
         }
@@ -180637,26 +180936,30 @@ impl Network {
                 continue
             }
             var con = self.take_conn(slot) else continue
-            if not con.gone {
-                if con.player.sleeping != none {
-                    self.stop_sleep_in_bed(mut con, true, false)
-                }
-                // A normal virtual close keeps the cursor for the next screen.
-                // A physical screen can hide that cursor or a crafting grid.
-                // Neither goes through the restart handoff.
-                // The client goes on in the new process, which wouldn't know a menu still shown there.
-                if (con.player.container != none or con.player.live_menu != none) and con.outbound == State.Play {
-                    self.close_and_tell(mut con)
-                } else {
-                    self.close_menu(mut con)
-                }
-                if con.player.menu.carried != none or con.player.inventory.crafting_mask != 0 {
-                    self.close_inventory(mut con)
-                }
-            }
+            if not con.gone { self.close_screens_of(mut con) }
             self.put_conn(slot, con)
         }
         self.applying_menus = applying
+    }
+
+    // Closes what a player has open, before they go on in another process: a bed, a menu, and what's
+    // on their cursor or in their crafting grid, which goes back to their inventory.
+    fn close_screens_of(mut self, con: mut Connection) {
+        if con.player.sleeping != none {
+            self.stop_sleep_in_bed(mut con, true, false)
+        }
+        // A normal virtual close keeps the cursor for the next screen.
+        // A physical screen can hide that cursor or a crafting grid.
+        // Neither goes through the restart handoff.
+        // The client goes on in the new process, which wouldn't know a menu still shown there.
+        if (con.player.container != none or con.player.live_menu != none) and con.outbound == State.Play {
+            self.close_and_tell(mut con)
+        } else {
+            self.close_menu(mut con)
+        }
+        if con.player.menu.carried != none or con.player.inventory.crafting_mask != 0 {
+            self.close_inventory(mut con)
+        }
     }
 
     /// Sends every player back to the server for a restart whose new process already accepts on
@@ -180852,7 +181155,7 @@ impl Network {
             match con.phase {
                 Phase.Play | Phase.Configuration => {
                     var to: (String, u16)? = none
-                    if refusal == none and has_transfer(con) {
+                    if refusal == none and has_transfer(con) and not self.sends_back(con) {
                         to = match target {
                             some(t) => some((t.0.copy(), t.1)),
                             none => match transfer_host(con.rejoin.host) {
@@ -182450,6 +182753,83 @@ fn a_client_held_through_a_crash_is_carried_on() {
     assert(seen.protocol == PROTOCOL_VERSION and handed == PROTOCOL_VERSION, "protocol {seen.protocol}, handed on as {handed}")
     assert(seen.host == "play.example" and seen.typed_host == "play.example" and seen.port == 25565, "{seen.host} {seen.typed_host} {seen.port}")
     server.put_conn(c.slot(), con)
+    net.free()
+}
+
+// The place kept for a player who comes from another server of the network counts as taken for anyone
+// else who'd come or log in, keeps the server awake, and is anyone's again after `SEAT_MS`, but theirs
+// from when they come till they join or go. One who comes later than that is let in all the same.
+@test
+fn a_place_is_kept_for_one_who_comes() {
+    let net = Net.new()!
+    var server = network_for_test(Link.live(net))
+    server.world.settings.max_players = 1
+    var profiles = List<List<u8>>()
+    for name in ["Alice", "Bob"] {
+        var w = Writer.new()
+        GameProfile.offline(name).write(mut w)
+        profiles.push(w.into_bytes())
+    }
+    let peer = "203.0.113.7 4000"
+    let (alice, bob) = (GameProfile.offline("Alice").id, GameProfile.offline("Bob").id)
+    assert(server.empty())
+    server.admit([1], profiles[0], peer)
+    server.admit([2], profiles[1], peer)
+    // Asked again, as after an answer that was lost, she has the same one place.
+    server.admit([3], profiles[0], peer)
+    let said = server.take_gate_lines()
+    assert(said == ["admitted 01", "full 02", "admitted 03"], "{said}")
+    assert(server.taken_for(alice) == 0 and server.taken_for(bob) == 1 and server.seats.len() == 1 and not server.empty())
+    server.clock = Timestamp { unix_ms: server.clock.unix_ms + SEAT_MS }
+    assert(server.empty())
+    server.admit([4], profiles[1], peer)
+    let after = server.take_gate_lines()
+    assert(after == ["admitted 04"] and server.taken_for(alice) == 1, "{after}")
+    // Alice comes, late, and the place Bob has runs out before he does.
+    let port = net.listen("127.0.0.1", 0)!
+    _ = net.connect("127.0.0.1", port)!
+    let c = next_accepted(net)
+    let moved = Resume { decoder: Decoder.new().handed(), encoder: Encoder.new().handed(), profile: profiles[0].copy(), information: List<u8>(), protocol: PROTOCOL_VERSION, host: String("play.example"), port: 25565, transferred: false, peer: String(peer), moved: true }
+    assert(server.resume_held(c, moved, 0))
+    var con = server.take_conn(c.slot())!
+    assert(server.refused_on_joining(con) == none, "Alice was let go for a place that's Bob's now")
+    server.clock = Timestamp { unix_ms: server.clock.unix_ms + 100 * SEAT_MS }
+    server.admit([5], profiles[1], peer)
+    let full = server.take_gate_lines()
+    assert(full == ["full 05"] and not server.empty(), "{full}")
+    // She goes without having joined.
+    server.lost(mut con)
+    server.admit([6], profiles[1], peer)
+    let free = server.take_gate_lines()
+    assert(free == ["admitted 06"], "{free}")
+    net.free()
+}
+
+// One from another server of the network waits for a later tick's turn at `player_login` however many
+// from its address do, as the server it was on has let it go. One who logs in is refused then.
+@test
+fn one_who_comes_waits_for_player_login() {
+    let net = Net.new()!
+    var server = network_for_test(Link.live(net))
+    let port = net.listen("127.0.0.1", 0)!
+    _ = net.connect("127.0.0.1", port)!
+    let c = next_accepted(net)
+    var profile = Writer.new()
+    GameProfile.offline("Alice").write(mut profile)
+    let moved = Resume { decoder: Decoder.new().handed(), encoder: Encoder.new().handed(), profile: profile.into_bytes(), information: List<u8>(), protocol: PROTOCOL_VERSION, host: String("play.example"), port: 25565, transferred: false, peer: String("203.0.113.7 4000"), moved: true }
+    assert(server.resume_held(c, moved, 0))
+    var con = server.take_conn(c.slot())!
+    server.net_admits = NET_EVENTS_PER_TICK
+    server.admitting_origins.insert(con.origin)
+    for (phase, waits) in [(Phase.Configuration, true), (Phase.Login, false)] {
+        con.phase = phase
+        let turn = match server.player_login(mut con, none) {
+            LoginTurn.Waits => "waits",
+            LoginTurn.Throttled => "refused",
+            _ => "asked",
+        }
+        assert(turn == (if waits { "waits" } else { "refused" }), "in configuration: {waits}, {turn}")
+    }
     net.free()
 }
 
