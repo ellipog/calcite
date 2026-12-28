@@ -66,7 +66,7 @@ O servidor recusa um recarregamento, e a versão antiga continua rodando, quando
 - o plugin é o provedor de identidade local em uso, ou está traduzindo uma conexão ativa;
 - crashes puseram o plugin em quarentena, ou um plugin nativo já foi recarregado 32 vezes nesta execução;
 - a nova versão não passa nas verificações de uma inicialização: a versão de API ou de protocolo, a confiança ou a compilação;
-- o plugin gera terreno, altera hooks de rede, remove ou substitui entradas de registros personalizados que não sejam suas receitas, ou acrescenta entradas com a política padrão;
+- o plugin gera terreno, altera hooks de rede ou faz uma alteração no registro que a política do operador não permite.
 - a nova versão recebe outras capacidades ou não tem a mesma confiança, indica outra pasta de dados, ou o pacote dela traz outro pacote de dados;
 - um plugin que depende dele precisa de uma versão que a nova não é, e não é recarregado depois com uma nova versão que a aceite, ou a nova precisa de um plugin que não está rodando na versão que ela pede;
 - a nova versão quebra um plugin que chama um dos serviços dela, e esse plugin não é recarregado depois;
@@ -79,7 +79,7 @@ Com `reconfigure`, o comando `/plugin reload` permite ao plugin adicionar, alter
 
 A versão antiga executa `on_unload` antes de a nova executar `on_load`. Se os registros ou serviços exportados forem incompatíveis, ou se os processos de trabalho não conseguirem trocar de registros, a versão antiga volta a rodar com seus registros e serviços.
 
-O padrão `plugin-reload-registry-policy=refuse` exige `/restart` para alterar os registros sincronizados. Use `reconfigure` para acrescentar entradas sem desconectar os jogadores. Os IDs, os intervalos de estados de blocos e os identificadores de referência existentes não mudam. Exceto no caso das receitas do próprio plugin, remover ou substituir entradas ainda exige `/restart`. O mesmo vale para alterar hooks de rede. O recarregamento não é permitido durante a gravação ou a reprodução.
+O padrão `plugin-reload-registry-policy=refuse` exige `/restart` para alterar os registros sincronizados. Use `reconfigure` para acrescentar entradas e fazer [alterações compatíveis nos itens](registries.md#items-on-vanilla-clients) sem desconectar os jogadores. Os IDs, os intervalos de estados de blocos e os identificadores de referência existentes não mudam. Remover ou substituir entradas que não sejam receitas do próprio plugin, fazer alterações incompatíveis ou alterar hooks de rede ainda exige `/restart`. O recarregamento não é permitido durante a gravação ou a reprodução.
 
 ## Bibliotecas nativas {#native-libraries}
 

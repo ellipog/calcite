@@ -102,6 +102,7 @@ import server.counters.{IdBlock, Seeds}
 import server.regions.{Owners}
 import server.users.{Profiles}
 import server.world_opens.{OpenRequest, WorldOpens}
+import storage.generators.{CONFIG_MAX}
 import storage.unsynced.{Unsynced}
 import storage.world_templates.{DELETE, ROLLBACK, SNAPSHOT, template_name}
 import std.bytes.{i32_le, put_u32_le, u32_le, u64_le}
@@ -145,6 +146,10 @@ const EFFECT_OVERHEAD: usize = 256
 /// What a call of a plugin with the `live` capability can use in their place. Its live calls
 /// change the world at once, and it may register a whole mod's blocks and items as it loads.
 pub const LIVE_EFFECT_BYTES: usize = 512 * 1048576
+
+/// How far above a handler's priority bit in `Registration.events` is the bit that says breaks go
+/// on without it once its plugin is disabled (CAL-3444).
+pub const SPARED_SHIFT: u32 = 8
 
 /// The most edits one call queues, for which the loader sets numbers aside.
 pub const MAX_CALL_EDITS: usize = 256
@@ -279,6 +284,8 @@ pub struct Registration {
     pub storage: Map<String, StorageClaim> = Map<String, StorageClaim>()
     pub worldgen: Map<String, Claim> = Map<String, Claim>()
     pub worldgen_stages: List<StageClaim> = []
+    /// The config it offered for each dimension, `*` for those it didn't name (CAL-3449).
+    pub worldgen_configs: Map<String, List<u8>> = Map<String, List<u8>>()
     /// The feature types it adds, by ID (CAL-2676).
     pub features: Map<String, Claim> = Map<String, Claim>()
     /// The mob types whose AI it replaces, by entity type ID (CAL-1568).
@@ -872,6 +879,12 @@ pub struct EventEntity {
     pub region: u32
     pub world: u64
     pub owned: bool = false
+    // Whether it's a mob, whether one that follows a plugin's orders, which a dragon and a mannequin
+    // don't, and whether its type has an attack to order, `Mob.strikes`.
+    pub mob: bool = false
+    pub follows_orders: bool = false
+    pub walks: bool = false
+    pub strikes: bool = false
 }
 
 pub struct EventCall {
@@ -2057,6 +2070,10 @@ pub struct Bindings {
     pub anvil_worlds: bool = false
     pub generation: Shared<Generation>? = none
     pub worldgen_raw_seed: i64? = none
+    /// The plugin's config for the dimension a worldgen call is for (CAL-3449).
+    pub worldgen_config: Shared<List<u8>>? = none
+    /// While the plugin loads, the config the world keeps for each dimension it generated part of.
+    pub worldgen_kept: Shared<Map<String, List<u8>>>? = none
     pub worldgen: WorldgenCall? = none
     /// The address of the `Site` a call that places a feature has, 0 for any other call.
     pub feature_site: u64 = 0
@@ -3160,8 +3177,9 @@ pub fn reserved_only(addr: u64) -> usize? {
     return reserved
 }
 
-// Swaps the values of `a` and `b` where they are, copying nothing they hold.
-fn swap_bindings(a: mut Bindings, b: mut Bindings) {
+// Swaps the values of `a` and `b` where they are, copying nothing they hold. It does so word by word,
+// so `T` has to be some whole words long, as anything with a list in it is.
+fn swap_values<T>(a: mut T, b: mut T) {
     unsafe {
         let from = addr_of(mut a)
         let words = (from.add(1).addr() - from.addr()) / 8
@@ -3183,9 +3201,9 @@ pub fn collect_effects(addr: u64, keep: bool) -> Effects {
     var s = unsafe { state_at(addr) }
     var result = Effects()
     if s.value.effects != 0 {
-        let e = s.value.changes()
+        var e = s.value.changes()
         s.value.effects = 0
-        if keep { result = e.value.copy() }
+        if keep { swap_values(mut result, mut e.value) }
         else { result.reload_registration_rejected = e.value.reload_registration_rejected }
     }
     if keep { result.reserved = s.value.effect_most - s.value.effect_left }
@@ -4620,6 +4638,47 @@ impl CoreHost {
         return (owner, key, some((key, found)))
     }
 
+    // The entity ID of what an order given outside `mob_ai` names as its target, a mob or a player
+    // in the mob's world even when whole_world lets the call see others.
+    fn ordered_target(self, target: AbiHandle, mob_world: u64) -> i32 ! i32 {
+        let (world, _, player) = try self.region_entity(target)
+        if world != mob_world { fail STATUS_OUT_OF_REGION }
+        if player == 0 {
+            let (entities, _, _) = try self.region_entities()
+            // One this call spawns isn't there yet.
+            if let seen = entities.entity(target.raw, world) {
+                if not seen.mob { fail STATUS_BAD_ARGUMENT }
+            }
+            return i32.wrap(target.index())
+        }
+        let online = self.players_with(target.raw) else fail STATUS_STALE_HANDLE
+        for p in online.value {
+            if p.snapshot.entity == target.raw and p.entity_id >= 0 { return p.entity_id }
+        }
+        fail STATUS_STALE_HANDLE
+    }
+
+    // Check an order outside mob_ai and keep the mob's own world for checking its target.
+    fn order_world(self, entity: AbiHandle, attacks: bool, walks: bool = false) -> u64 ! i32 {
+        let (world, _, player) = try self.region_entity(entity)
+        if player != 0 { fail STATUS_UNSUPPORTED }
+        let (entities, _, _) = try self.region_entities()
+        // One this call spawns isn't there yet. Mob.add_order checks it once it is.
+        if let seen = entities.entity(entity.raw, world) {
+            if not seen.follows_orders or (attacks and not seen.strikes) or (walks and not seen.walks) { fail STATUS_UNSUPPORTED }
+        }
+        return world
+    }
+
+    // An order a mob follows as it thinks: the acting mob's in `mob_ai`, or in another region call,
+    // any mob's of the region, queued with the call's other changes.
+    fn order_mob(self, entity: AbiHandle, order: own MobOrder, valid: bool, walks: bool = false) -> i32 {
+        let (mob, _) = self.mob_phase()
+        if mob { return self.order(entity, order, valid, STATUS_DENIED) }
+        if let err(e) = self.order_world(entity, false, walks) { return e }
+        return self.queue_entity(entity, EntityAction.Modify(order), valid)
+    }
+
     fn queue_entity(self, entity: AbiHandle, action: own EntityAction, valid: bool, extra: usize = 0) -> i32 {
         let (world, region, player) = match self.region_entity(entity) { ok(v) => v, err(e) => return e }
         if not valid { return STATUS_BAD_ARGUMENT }
@@ -5173,6 +5232,30 @@ impl CoreHost {
         return owners
     }
 
+    // The species of the mob type `target`, for a plugin's its base's (CAL-3391): one registered by a
+    // plugin loaded before, or by this one before now. None where it's no mob's.
+    fn target_species(self, ctx: CtxToken, target: String) -> i32? {
+        if let species = species_named(target.copy()) { return some(species) }
+        var s = unsafe { state_at(self.state) }
+        var found: i32? = none
+        var plugin: u32 = 0
+        var reloading = false
+        if let b = s.value.bindings {
+            plugin = b.plugin
+            reloading = b.check_reload
+            if let mob = b.custom.value.mob_declared(target.copy(), plugin, reloading) { found = some(mob.species) }
+        }
+        if found == none and ctx.in_load() and s.value.effects != 0 {
+            let e = s.value.changes()
+            if let reg = e.value.load {
+                if let mob = reg.custom.mob_declared(target, plugin, reloading) { found = some(mob.species) }
+            }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        return found
+    }
+
     // A goal edit kept with the plugin's load registration, `edit` for its plugin's: of a
     // goal-driven mob type alone, as a `mob_ai` claim is; an addition given a handle, from
     // generation 0x600000, apart from mob AI claims' from 0x400000 and worldgen's from 2.
@@ -5181,7 +5264,7 @@ impl CoreHost {
         if self.features & (1u64 << FEATURE_PROVIDERS) == 0 { return (STATUS_UNSUPPORTED, none_given) }
         if selector != GOAL_SELECTOR_GOALS and selector != GOAL_SELECTOR_TARGETS { return (STATUS_BAD_ARGUMENT, none_given) }
         if not valid_target(edit.target) or edit.target == "*" { return (STATUS_BAD_ARGUMENT, none_given) }
-        let species = species_named(edit.target) else return (STATUS_UNSUPPORTED, none_given)
+        let species = self.target_species(ctx, edit.target) else return (STATUS_UNSUPPORTED, none_given)
         if not goal_driven(species) { return (STATUS_UNSUPPORTED, none_given) }
         var s = unsafe { state_at(self.state) }
         if not ctx.in_load() or s.value.bindings == none {
@@ -5344,6 +5427,10 @@ fn spawn_checked(b: Bindings, world: AbiHandle, kind: AbiHandle, at: Vec3, nbt: 
         let e = b.custom.value.entry(REGISTRY_ENTITY_TYPE, id) else fail STATUS_BAD_HANDLE
         let Def.Entity(def) = e.def else fail STATUS_BAD_HANDLE
         if not def.summonable { fail STATUS_DENIED }
+        // A mob, where its base may be (CAL-3389).
+        if let mob = def.mob {
+            if peaceful and type_facts()[usize.wrap(mob.base)].flags & PEACEFUL == 0 { fail STATUS_DENIED }
+        }
         name = e.name.copy()
     }
     if nbt.is_empty() { return (name, none) }
@@ -6889,6 +6976,33 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
+    fn worldgen_config(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let config = if let b = s.value.bindings { b.worldgen_config.copy() } else { none }
+        unsafe { _ = s.into_ptr() }
+        let held = config else return STATUS_WRONG_PHASE
+        out = held.value.copy()
+        return STATUS_OK
+    }
+
+    fn worldgen_config_offer(mut self, ctx: CtxToken, dimension: String, config: List<u8>, out: mut List<u8>) -> i32 {
+        let key = if dimension.is_empty() { String("*") } else { dimension.copy() }
+        if not valid_target(key) or config.len() > CONFIG_MAX { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        if not ctx.in_load() or s.value.bindings == none {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        if not s.value.reserve(key.len() + config.len()) { return exhausted(s) }
+        out = config.copy()
+        if let all = s.value.bindings!.worldgen_kept {
+            if let kept = all.value.find(key) { out = kept.copy() }
+        }
+        var e = s.value.registration()
+        if let reg = mut e.value.load { reg.worldgen_configs.insert(key, config.copy()) }
+        return leave(s, e, STATUS_OK)
+    }
+
     fn worldgen_density(mut self, ctx: CtxToken, function: AbiHandle, x: i32, y: i32, z: i32, out: mut f64) -> i32 {
         let gen = self.generation() else return STATUS_WRONG_PHASE
         let name = self.entry_name(function, REGISTRY_DENSITY_FUNCTION) else return STATUS_BAD_HANDLE
@@ -7130,18 +7244,19 @@ impl HostV1 for CoreHost {
             if mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP { return STATUS_UNSUPPORTED }
         } else if physics or paths {
             if not valid_target(key) { return STATUS_BAD_ARGUMENT }
-            if species_named(key) == none or (mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP) { return STATUS_UNSUPPORTED }
+            let known = if paths { self.target_species(ctx, key) } else { species_named(key) }
+            if known == none or (mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP) { return STATUS_UNSUPPORTED }
         } else if combat {
             // Every type, players, or one mob type, as the subject of the ops, replaced or wrapped
             // (CAL-2186).
             if not valid_target(key) { return STATUS_BAD_ARGUMENT }
             if mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP { return STATUS_UNSUPPORTED }
-            if key != "*" and key != "minecraft:player" and species_named(key) == none { return STATUS_UNSUPPORTED }
+            if key != "*" and key != "minecraft:player" and self.target_species(ctx, key) == none { return STATUS_UNSUPPORTED }
         } else if mob_ai {
             // One goal-driven mob type, replaced whole (CAL-1568) or wrapped (CAL-1800).
             if not valid_target(key) { return STATUS_BAD_ARGUMENT }
             if (mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP) or key == "*" { return STATUS_UNSUPPORTED }
-            let species = species_named(key) else return STATUS_UNSUPPORTED
+            let species = self.target_species(ctx, key) else return STATUS_UNSUPPORTED
             if not goal_driven(species) and not brain_driven(species) { return STATUS_UNSUPPORTED }
         } else if auth and key == "local:identity" {
             if mode != PROVIDER_MODE_REPLACE { return STATUS_BAD_ARGUMENT }
@@ -7332,7 +7447,7 @@ impl HostV1 for CoreHost {
     fn path_malus_set(mut self, ctx: CtxToken, target: String, path_type: u32, malus: f32) -> i32 {
         if path_type > PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER or not malus.is_finite() or malus < -1.0f32 { return STATUS_BAD_ARGUMENT }
         if not valid_target(target) or target == "*" { return STATUS_BAD_ARGUMENT }
-        let species = species_named(target) else return STATUS_UNSUPPORTED
+        let species = self.target_species(ctx, target) else return STATUS_UNSUPPORTED
         if species == MANNEQUIN or species == ENDER_DRAGON { return STATUS_UNSUPPORTED }
         return self.path_edit(ctx, PathEditReg { plugin: 0, target: target.copy(), path_type: u8.wrap(path_type), malus: malus })
     }
@@ -8346,19 +8461,28 @@ impl HostV1 for CoreHost {
 
     fn mob_navigate(mut self, ctx: CtxToken, entity: AbiHandle, to: Vec3, speed: f64) -> i32 {
         let valid = in_world(to) and to.y.abs() <= MAX_NAVIGATE_Y and speed.is_finite() and speed >= 0.0 and speed <= MAX_MOB_SPEED
-        return self.order(entity, MobOrder.Navigate(to.x, to.y, to.z, speed), valid, STATUS_DENIED)
+        return self.order_mob(entity, MobOrder.Navigate(to.x, to.y, to.z, speed), valid, walks: true)
     }
 
     fn mob_stop(mut self, ctx: CtxToken, entity: AbiHandle) -> i32 {
-        return self.order(entity, MobOrder.Stop, true, STATUS_DENIED)
+        return self.order_mob(entity, MobOrder.Stop, true)
     }
 
     fn mob_look_at(mut self, ctx: CtxToken, entity: AbiHandle, at: Vec3) -> i32 {
-        return self.order(entity, MobOrder.LookAt(at.x, at.y, at.z), in_world(at), STATUS_DENIED)
+        return self.order_mob(entity, MobOrder.LookAt(at.x, at.y, at.z), in_world(at))
     }
 
     fn mob_set_target(mut self, ctx: CtxToken, entity: AbiHandle, target: AbiHandle) -> i32 {
         var to: i32? = none
+        let (mob, _) = self.mob_phase()
+        if not mob {
+            let world = match self.order_world(entity, false) { ok(w) => w, err(e) => return e }
+            if not target.is_null() {
+                if target.raw == entity.raw { return STATUS_BAD_ARGUMENT }
+                to = some(match self.ordered_target(target, world) { ok(v) => v, err(e) => return e })
+            }
+            return self.queue_entity(entity, EntityAction.Modify(MobOrder.Target(to)), true)
+        }
         if not target.is_null() {
             to = some(match self.order_entity(entity, target, STATUS_DENIED, false) { ok(v) => v, err(e) => return e })
         }
@@ -8366,6 +8490,13 @@ impl HostV1 for CoreHost {
     }
 
     fn mob_attack(mut self, ctx: CtxToken, entity: AbiHandle, target: AbiHandle) -> i32 {
+        let (mob, _) = self.mob_phase()
+        if not mob {
+            let world = match self.order_world(entity, true) { ok(w) => w, err(e) => return e }
+            if target.raw == entity.raw { return STATUS_BAD_ARGUMENT }
+            let id = match self.ordered_target(target, world) { ok(v) => v, err(e) => return e }
+            return self.queue_entity(entity, EntityAction.Modify(MobOrder.Attack(id)), true)
+        }
         // A mob whose type has no attack damage, as a cow's or a horse's, has no attack in
         // vanilla, `Mob.doHurtTarget` reading what it hasn't (CAL-1799).
         if let (call, _, _) = self.mob_call() {
@@ -8964,6 +9095,30 @@ impl HostV1 for CoreHost {
         if not filter.is(HANDLE_FILTER) { return STATUS_BAD_HANDLE }
         if not filterable(event) { return STATUS_BAD_ARGUMENT }
         return self.subscribe(ctx, event, priority, some(filter), mut out)
+    }
+
+    fn event_set_required(mut self, ctx: CtxToken, event: u32, priority: u32, required: bool) -> i32 {
+        _ = ctx
+        if event != EVENT_PLAYER_BREAK_CHECK { return STATUS_UNSUPPORTED }
+        // An observer never stops a break.
+        if priority >= PRIORITY_OBSERVE { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        if s.value.bindings == none {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        var e = s.value.registration()
+        let status = if let reg = mut e.value.load {
+            let mask = reg.events.get(event) ?? 0
+            let spared = 1u32 << (priority + SPARED_SHIFT)
+            if mask & (1u32 << priority) == 0 {
+                STATUS_NOT_FOUND
+            } else {
+                reg.events.insert(event, if required { mask & ~spared } else { mask | spared })
+                STATUS_OK
+            }
+        } else { panic("no load") }
+        return leave(s, e, status)
     }
 
     fn event_cancel(mut self, ctx: CtxToken, cancelled: bool) -> i32 {
@@ -11065,21 +11220,21 @@ impl HostBox {
     /// calls it reads nothing of it meanwhile (CAL-2676).
     pub fn lend(mut self, bindings: mut Bindings, epoch: u64) -> u64 {
         if self.state.value.bindings == none { self.state.value.bindings = some(Bindings.empty(none)) }
-        if let there = mut self.state.value.bindings { swap_bindings(mut there, mut bindings) }
+        if let there = mut self.state.value.bindings { swap_values(mut there, mut bindings) }
         self.state.value.reload_epoch = epoch
         return self.ctx.value.state
     }
 
     /// Ends the invocation `lend` began, and gives `bindings` back.
     pub fn end_lent(mut self, bindings: mut Bindings) {
-        if let there = mut self.state.value.bindings { swap_bindings(mut there, mut bindings) }
+        if let there = mut self.state.value.bindings { swap_values(mut there, mut bindings) }
         self.state.value.end_lent()
     }
 
     /// Swaps what `lend` lent with `bindings`, which has what was here before it, in the middle of the
     /// invocation: called twice, it's as it was (CAL-2676).
     pub fn swap_lent(mut self, bindings: mut Bindings) {
-        if let there = mut self.state.value.bindings { swap_bindings(mut there, mut bindings) }
+        if let there = mut self.state.value.bindings { swap_values(mut there, mut bindings) }
     }
 
     /// Has what's left of the invocation under way read `rows` and `rules`.

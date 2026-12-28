@@ -11,7 +11,7 @@ Os plugins registram suas entradas ao carregar. Os novos IDs ficam no fim dos re
 
 ## registry_register
 
-Adiciona uma entrada a um registro antes de carregar o mundo. As entradas só podem ser acrescentadas e são salvas pelo ID com namespace, assim os mundos as mantêm após atualizações de plugins.
+Registra uma entrada ao carregar o plugin. Os mundos salvam o ID com namespace. Com `reconfigure`, o mesmo plugin pode declarar o item novamente com alterações compatíveis nos valores padrão, em `swings` ou em `breaks_blocks` e manter o identificador de referência.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

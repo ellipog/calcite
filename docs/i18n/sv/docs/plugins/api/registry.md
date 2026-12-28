@@ -11,7 +11,7 @@ Ett insticksprogram registrerar poster när det läses in. Nya ID:n läggs sist 
 
 ## registry_register
 
-Lägger till en post i ett register innan världen läses in. Poster kan bara läggas till och sparas efter id med namnrymd, så världar behåller dem genom uppdateringar av pluginen.
+Registrerar en post när pluginen läses in. Världen sparar dess id med namnrymd. Med `reconfigure` kan samma plugin deklarera ett föremål på nytt med kompatibla ändringar av standardvärdena, `swings` eller `breaks_blocks` och behålla handtaget.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

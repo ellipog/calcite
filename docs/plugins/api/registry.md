@@ -11,7 +11,7 @@ A plugin registers entries when it loads. New IDs go at the end of the synced re
 
 ## registry_register
 
-Adds an entry to a registry before the world loads. Entries are append-only and saved by namespaced ID, so worlds keep them across plugin updates.
+Registers an entry when the plugin loads. Worlds save its namespaced ID. With `reconfigure`, the same plugin may redeclare an item with compatible changes to its defaults, `swings` or `breaks_blocks` and keep the handle.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

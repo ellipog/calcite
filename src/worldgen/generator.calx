@@ -1284,11 +1284,11 @@ impl Terrain {
                 }
             }
         }
-        var chunk_biomes = ChunkBiomes { min_y: self.min_y, height: self.height, sections: upscaled.copy() }
+        var chunk_biomes = ChunkBiomes { min_y: self.min_y, height: self.height, sections: upscaled }
         let surface = if let hook = job.hook {
             if job.biomes.len() == 9 and hook.value.claims_chunk_stage(WORLDGEN_STAGE_SURFACE_AND_CARVERS) { some(hook.copy()) } else { none }
         } else { none }
-        let before = if surface != none { some(stage_chunk(self.table, f, upscaled, job.biomes[4].value)) } else { none }
+        let before = if surface != none { some(stage_chunk(self.table, f, chunk_biomes.sections, job.biomes[4].value)) } else { none }
         let (_, noise_height) = clamped(self.shape, self.min_y, self.height)
         if noise_height > 0 {
             let cd_opt: CarvingData? = some(try generate_carving_mask_program(self.functions.value.program, self.mat.value, self.ctx, mut self.biomes, mut self.corners, self.carvers.value, self.seed, x, z, self.min_y, self.height, false))
@@ -1311,7 +1311,7 @@ impl Terrain {
         }
         if let hook = surface {
             let source = before!
-            var result = stage_chunk(self.table, f, upscaled, job.biomes[4].value)
+            var result = stage_chunk(self.table, f, chunk_biomes.sections, job.biomes[4].value)
             var vanilla = true
             match hook.value.replace_chunk_stage(WORLDGEN_STAGE_SURFACE_AND_CARVERS, x, z, self.table, source, mut result, mut vanilla, if let tables = self.registries { some(tables.value.copy()) } else { none }, some(density.copy())) {
                 TerrainResult.Vanilla => {},
@@ -1321,11 +1321,11 @@ impl Terrain {
                     if not vanilla {
                         for i in 0..f.marked.len() { f.marked[i].clear() }
                     }
-                    apply_stage_chunk(mut f, self.table, result, job.biomes[4].value, mut upscaled)
+                    apply_stage_chunk(mut f, self.table, result, job.biomes[4].value, mut chunk_biomes.sections)
                 },
             }
         }
-        return some((f, upscaled, custom_biomes))
+        return some((f, chunk_biomes.sections, custom_biomes))
     }
 
     // Takes what the graphics card worked out of a chunk, where it's come: where its filled blocks
@@ -1402,7 +1402,7 @@ impl Terrain {
         let x = job.x
         let z = job.z
         let upscaled = try CachedChunkBiomes.upscale_chunk(x, z, self.min_y, self.height, job.biomes, self.biomes.seed, self.table.biome_count())
-        var chunk_biomes = ChunkBiomes { min_y: self.min_y, height: self.height, sections: upscaled.copy() }
+        var chunk_biomes = ChunkBiomes { min_y: self.min_y, height: self.height, sections: upscaled }
         var ctx = Context.new(true)
         ctx.beard = job.beard
         let job_blend = job.blend
@@ -1416,7 +1416,7 @@ impl Terrain {
         }
         var f = old
         try retrogen_terrain_program(mut f, self.functions.value.program, self.shape, self.mat.value, self.rules.value, self.table, mut ctx, mut chunk_biomes, mut self.biomes, mut self.corners, self.carvers.value, true, self.seed, x, z)
-        return (f, upscaled)
+        return (f, chunk_biomes.sections)
     }
 }
 
@@ -1432,7 +1432,8 @@ fn all_finite(values: List<f32>) -> bool {
 
 fn stage_chunk(table: BlockStates, f: Filled, upscaled: List<BiomeContainer>, quarts: List<i32>) -> Chunk {
     var lut = List<u8>()
-    let chunk = to_chunk_view(table, f, [], upscaled, quarts, false, mut lut)
+    var view = upscaled.copy()
+    let chunk = to_chunk_view(table, f, [], mut view, quarts, false, mut lut)
     let noise = if let edited = f.provider_biomes { edited.value.copy() } else { quarts.copy() }
     var sections = List<Section>()
     for i in 0..chunk.section_count() {
@@ -1801,9 +1802,10 @@ impl Worker {
         return out
     }
 
-    /// Releases cached carver ellipsoid buffers when this worker switches away from Terrain jobs.
+    /// Releases terrain scratch when this worker switches to auxiliary work.
     pub fn clear_carve_cache(mut self) {
         self.terrain.corners.clear_carve_cache()
+        self.terrain.free_states.clear()
     }
 
     /// The structures, as the starts name them.
@@ -2445,10 +2447,15 @@ impl Worker {
                 },
             }
         }
+        let recycle = not j.imposter and j.hook == none
         return match self.terrain.make(j, self.zip) {
             ok(res) => {
                 let (f, upscaled, custom_biomes) = res else return Made.Unavailable(x, z)
-                var rc = RegionChunk.of(self.g.env.facts, f)
+                var rc = if recycle and not custom_biomes {
+                    RegionChunk.of_recycling(self.g.env.facts, f, mut self.terrain.free_states)
+                } else {
+                    RegionChunk.of(self.g.env.facts, f)
+                }
                 rc.upscaled_biomes = upscaled
                 if custom_biomes {
                     rc.custom_upscaled_biomes = true
@@ -3303,15 +3310,15 @@ pub fn decorated_chunk(table: BlockStates, p: own Parked) -> (Chunk, ChunkRest) 
 }
 
 pub fn decorated_chunk_with_lut(table: BlockStates, p: own Parked, lut: mut List<u8>) -> (Chunk, ChunkRest) {
-    let Parked { x: x, z: z, made: made, biomes: biomes, structures: structures, decorated: _, blending: blending } = p
-    let ws = made.filled.world_surface.copy()
-    let of = made.filled.ocean_floor.copy()
+    let Parked { x: x, z: z, made: given, biomes: biomes, structures: structures, decorated: _, blending: blending } = p
+    var made = given
     var rest = rest_with(made, made.part_way_block_entities(), structures)
     rest.blending = blending
     rest.entities = with_own_uuids(rest.entities, made.saved_entities, x, z)
-    var chunk = to_chunk_with_lut(table, made, biomes, false, mut lut)
-    chunk.hold_heights(WORLD_SURFACE_WG, ws)
-    chunk.hold_heights(OCEAN_FLOOR_WG, of)
+    var chunk = to_chunk_view(table, made.filled, made.non_air, mut made.upscaled_biomes, biomes, false, mut lut)
+    copy_provider_fields(table, made, mut chunk)
+    chunk.hold_heights(WORLD_SURFACE_WG, made.filled.world_surface)
+    chunk.hold_heights(OCEAN_FLOOR_WG, made.filled.ocean_floor)
     return (chunk, rest)
 }
 
@@ -3598,28 +3605,28 @@ pub fn blended_biomes(blend: mut Blender, x: i32, z: i32, min_y: i32, height: i3
 }
 
 fn to_chunk(table: BlockStates, made: RegionChunk, biomes: List<i32>, cache_disk: bool) -> Chunk {
-    var empty_lut = List<u8>()
-    return to_chunk_with_lut(table, made, biomes, cache_disk, mut empty_lut)
+    var lut = List<u8>()
+    // A parked chunk can still take part in decoration. Leave its biomes intact.
+    var view = made.upscaled_biomes.copy()
+    var chunk = to_chunk_view(table, made.filled, made.non_air, mut view, biomes, cache_disk, mut lut)
+    copy_provider_fields(table, made, mut chunk)
+    return chunk
 }
 
-fn to_chunk_with_lut(table: BlockStates, made: RegionChunk, biomes: List<i32>, cache_disk: bool, lut: mut List<u8>) -> Chunk {
-    // Parked and initialize-light chunks can still participate in decoration.
-    // Finish goes straight to the pool and needs only the upscaled biomes.
-    let edited = made.filled.provider_biomes.copy()
-    var chunk = to_chunk_view(table, made.filled, made.non_air, made.upscaled_biomes, biomes, cache_disk, mut lut)
+fn copy_provider_fields(table: BlockStates, made: RegionChunk, chunk: mut Chunk) {
     made.copy_provider_heights(mut chunk)
-    if let quarts = edited {
+    if let quarts = made.filled.provider_biomes {
         var sections = List<PalettedContainer>()
         for i in 0..chunk.section_count() {
             sections.push(noise_biomes_from_quarts(quarts.value, i * 64, table.noise_biome_strategy()))
         }
         chunk.provider_biomes = some(Shared(sections))
     }
-    return chunk
 }
 
-fn to_chunk_with_lut_pool(table: BlockStates, made: own RegionChunk, biomes: List<i32>, cache_disk: bool, lut: mut List<u8>, pool: mut List<List<u16>>) -> Chunk {
-    var chunk = to_chunk_view(table, made.filled, made.non_air, made.upscaled_biomes, biomes, cache_disk, mut lut)
+fn to_chunk_with_lut_pool(table: BlockStates, given: own RegionChunk, biomes: List<i32>, cache_disk: bool, lut: mut List<u8>, pool: mut List<List<u16>>) -> Chunk {
+    var made = given
+    var chunk = to_chunk_view(table, made.filled, made.non_air, mut made.upscaled_biomes, biomes, cache_disk, mut lut)
     made.copy_provider_heights(mut chunk)
     let full_need = usize.wrap(made.filled.height) * 256usize
     if pool.len() < 4usize and made.filled.states.capacity() >= full_need {
@@ -3628,9 +3635,12 @@ fn to_chunk_with_lut_pool(table: BlockStates, made: own RegionChunk, biomes: Lis
     return chunk
 }
 
-fn to_chunk_view(table: BlockStates, f: Filled, non_air: List<i32>, upscaled: List<BiomeContainer>, biomes: List<i32>, cache_disk: bool, lut: mut List<u8>) -> Chunk {
+// The finished or handed-off chunk takes each palette and its storage. Consume
+// from the back in section order, falling back to quarts after a short list.
+fn to_chunk_view(table: BlockStates, f: Filled, non_air: List<i32>, upscaled: mut List<BiomeContainer>, biomes: List<i32>, cache_disk: bool, lut: mut List<u8>) -> Chunk {
+    upscaled.reverse()
     if f.is_wide() {
-        return to_chunk_wide(table, f, upscaled, biomes, cache_disk)
+        return to_chunk_wide(table, f, mut upscaled, biomes, cache_disk)
     }
     // The sections above the last the chunk kept are only air.
     let count = usize.wrap(f.height) / 16
@@ -3654,7 +3664,7 @@ fn to_chunk_view(table: BlockStates, f: Filled, non_air: List<i32>, upscaled: Li
     }
     for s in 0..count {
         let quarts = s * 64
-        let b = if s < upscaled.len() { upscaled[s].copy() } else { biome_container_from_quarts(biomes, quarts, bcount) }
+        let b = upscaled.pop() ?? biome_container_from_quarts(biomes, quarts, bcount)
         if s >= stored {
             if b.bits() == 0 {
                 sections.push(none)
@@ -3777,7 +3787,7 @@ fn to_chunk_view(table: BlockStates, f: Filled, non_air: List<i32>, upscaled: Li
     return chunk
 }
 
-fn to_chunk_wide(table: BlockStates, f: Filled, upscaled: List<BiomeContainer>, biomes: List<i32>, cache_disk: bool) -> Chunk {
+fn to_chunk_wide(table: BlockStates, f: Filled, upscaled: mut List<BiomeContainer>, biomes: List<i32>, cache_disk: bool) -> Chunk {
     let count = usize.wrap(f.height) / 16
     let stored = f.wide_states.len() / 4096
     let strategy = table.block_strategy()
@@ -3788,7 +3798,7 @@ fn to_chunk_wide(table: BlockStates, f: Filled, upscaled: List<BiomeContainer>, 
     var hashes = List<(u64, u64)>()
     var row: List<u32> = [AIR_STATE; 4096]
     for s in 0..count {
-        let b = if s < upscaled.len() { upscaled[s].copy() } else { biome_container_from_quarts(biomes, s * 64, bcount) }
+        let b = upscaled.pop() ?? biome_container_from_quarts(biomes, s * 64, bcount)
         if s >= stored and b.bits() == 0 {
             sections.push(none)
             empty_biomes.push(b.get_at(0))
@@ -3816,7 +3826,7 @@ fn to_chunk_wide(table: BlockStates, f: Filled, upscaled: List<BiomeContainer>, 
     return chunk
 }
 
-// Out-of-line 5..8-bit and global fallback section packer so `to_chunk_with_lut`'s hot 4-bit path
+// Out-of-line 5..8-bit and global fallback section packer so `to_chunk_view`'s hot 4-bit path
 // never allocates or zero-fills the wide palette buffers on every section. Reuses `lut` directly
 // for O(1) zero-hash indexing up to 255 distinct states whenever available.
 fn pack_section_wide(table: BlockStates, states_flat: List<u16>, base: usize, v0: u16, cache_disk: bool, lut: mut List<u8>, b: own BiomeContainer, row: mut List<u32>) -> (Section, Shared<Packed>?) {

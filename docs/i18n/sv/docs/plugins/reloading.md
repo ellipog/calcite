@@ -66,7 +66,7 @@ Servern nekar en omladdning, och den gamla versionen fortsätter att köras, dä
 - pluginen är den lokala identitetsleverantören som används, eller översätter en aktiv anslutning;
 - krascher har satt pluginen i karantän, eller en native plugin har laddats om 32 gånger under den här körningen;
 - den nya versionen inte klarar kontrollerna som en start gör: dess API- eller protokollversion, dess förtroende eller dess bygge;
-- pluginen genererar terräng, ändrar nätverkskrokar, tar bort eller ersätter andra egna registerposter än recept, eller lägger till poster medan standardpolicyn för register används;
+- pluginen genererar terräng, ändrar nätverkskrokar eller gör en registerändring som operatörens policy inte tillåter.
 - den nya versionen får andra behörigheter eller betros annorlunda, anger en annan datamapp, eller så har dess paket ett annat datapaket;
 - en plugin som beror på den behöver en version som den nya inte är, och inte laddas om efter den med en ny version som godtar den, eller den nya behöver en plugin som inte körs i versionen den ber om;
 - den nya versionen bryter en plugin som anropar en av dess tjänster, och den pluginen inte laddas om efter den;
@@ -79,7 +79,7 @@ Med `reconfigure` kan en plugin lägga till, ändra eller ta bort egna [recept](
 
 Den gamla versionen kör `on_unload` innan ersättningen kör `on_load`. Om ersättningens registreringar eller tjänsteexporter är inkompatibla, eller arbetarna inte kan byta till de nya registren, återupptas den gamla versionen med sina registreringar och tjänster.
 
-Standardvärdet `plugin-reload-registry-policy=refuse` kräver `/restart` för ändringar i synkade register. Sätt `reconfigure` för att tillåta tillägg utan att koppla från spelare. Befintliga id:n, intervall för blocktillstånd och handtag förblir desamma. Du behöver fortfarande `/restart` för att ta bort eller ersätta andra poster än pluginens egna recept eller ändra nätverkskrokar. Omladdningar nekas under inspelning eller uppspelning.
+Standardvärdet `plugin-reload-registry-policy=refuse` kräver `/restart` för ändringar i synkade register. Sätt `reconfigure` för att tillåta nya poster och [kompatibla ändringar av föremål](registries.md#items-on-vanilla-clients) utan att koppla bort spelare. Befintliga id:n, intervall för blocktillstånd och handtag förblir desamma. Att ta bort eller ersätta andra poster än pluginens egna recept, göra inkompatibla ändringar eller ändra nätverkskrokar kräver fortfarande `/restart`. Omladdningar nekas under inspelning eller uppspelning.
 
 ## Native bibliotek {#native-libraries}
 

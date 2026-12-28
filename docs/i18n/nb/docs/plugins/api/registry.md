@@ -11,7 +11,7 @@ En plugin registrerer oppføringer når den lastes inn. Nye ID-er legges til sis
 
 ## registry_register
 
-Legger til en registeroppføring før verdenen lastes. Registeret tillater bare nye oppføringer. De lagres med ID og navnerom, så verdenene beholder dem når plugins oppdateres.
+Registrerer en oppføring når pluginen lastes inn. Verdenen lagrer ID-en med navnerom. Med `reconfigure` kan samme plugin deklarere et item på nytt med kompatible endringer i standardverdiene, `swings` eller `breaks_blocks` og beholde handlet.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

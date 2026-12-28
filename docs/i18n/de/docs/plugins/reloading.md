@@ -66,7 +66,7 @@ In folgenden Fällen lehnt der Server das Neuladen ab. Die bisherige Version lä
 - Das Plugin dient als aktiver lokaler Identitätsanbieter oder übersetzt gerade das Protokoll einer bestehenden Verbindung.
 - Das Plugin steht nach Abstürzen unter Quarantäne oder wurde als natives Plugin seit dem Serverstart schon 32-mal neu geladen.
 - Die neue Version besteht die Prüfungen beim Serverstart nicht. Das kann an der API- oder Protokollversion, der Vertrauenseinstufung oder dem Build liegen.
-- Das Plugin erzeugt Gelände, ändert Netzwerk-Hooks, entfernt oder ersetzt eigene Registry-Einträge außer Rezepten oder fügt bei geltender Standardrichtlinie Einträge hinzu.
+- Das Plugin erzeugt Gelände, ändert Netzwerk-Hooks oder nimmt eine Änderung an der Registry vor, die die Richtlinie des Betreibers nicht erlaubt.
 - Die neue Version erhält andere Berechtigungen, hat eine andere Vertrauenseinstufung, gibt ein anderes Datenverzeichnis an oder enthält ein anderes Datenpaket im Bundle.
 - Ein abhängiges Plugin akzeptiert die neue Version nicht und wird anschließend auch nicht auf eine kompatible Version aktualisiert. Oder die neue Version benötigt selbst ein Plugin, das nicht in der geforderten Version läuft.
 - Ein Plugin kann einen Dienst der neuen Version nicht mehr wie bisher aufrufen und wird anschließend nicht neu geladen.
@@ -79,7 +79,7 @@ Mit `reconfigure` kann ein Plugin bei `/plugin reload` eigene [Rezepte](registri
 
 Die alte Version führt `on_unload` aus, bevor die neue `on_load` ausführt. Sind die Registrierungen oder die angebotenen Dienste der neuen Version inkompatibel oder können die Worker nicht auf die neuen Registrys umstellen, läuft die alte Version mit ihren Registrierungen und Diensten weiter.
 
-Mit der Standardeinstellung `plugin-reload-registry-policy=refuse` erfordern Änderungen an synchronisierten Registrys einen Neustart mit `/restart`. Mit `reconfigure` kannst du Einträge hinzufügen, ohne die Verbindung zu den Spielern zu trennen. Bestehende IDs, Wertebereiche für Blockzustände und Handles bleiben unverändert. Zum Entfernen oder Ersetzen von Einträgen außer eigenen Rezepten und für Änderungen an Netzwerk-Hooks brauchst du weiterhin `/restart`. Während einer Aufzeichnung oder Wiedergabe lehnt der Server das Neuladen ab.
+Mit der Standardeinstellung `plugin-reload-registry-policy=refuse` erfordern Änderungen an synchronisierten Registries einen Neustart mit `/restart`. Mit `reconfigure` kannst du Einträge hinzufügen und [kompatible Änderungen an Gegenständen](registries.md#items-on-vanilla-clients) vornehmen, ohne die Verbindung zu den Spielern zu trennen. Bestehende IDs, Wertebereiche für Blockzustände und Handles bleiben unverändert. Das Entfernen oder Ersetzen von Einträgen außer den eigenen Rezepten des Plugins, inkompatible Änderungen und Änderungen an Netzwerk-Hooks erfordern weiterhin `/restart`. Während einer Aufzeichnung oder Wiedergabe lehnt der Server das Neuladen ab.
 
 ## Native Bibliotheken {#native-libraries}
 
