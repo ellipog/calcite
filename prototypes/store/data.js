@@ -127,6 +127,7 @@
 				'<details><summary>Example timetable</summary><pre><code>guests = 3\ndeparture = "midnight"</code></pre></details>',
 			],
 			publisher: P.thimble, license: 'MIT', submission: 'byo_ci', sprite: 'house',
+			coCreators: [P.fern.handle, P.keel.handle],
 			capabilities: ['commands', 'events', 'persistence', 'world_write'],
 			commands: ['/inn name <name>', '/inn departures', '/inn close'],
 			chat: [['cmd', '/inn departures'], ['info', 'Orchard Inn: 2 beds left on the midnight ferry.'], ['ok', 'Your ticket is tucked under the pillow.']],
