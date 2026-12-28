@@ -49,6 +49,7 @@ import plugin.escape.{escaped}
 import plugin.db_copy.{CopyAsk, CopyEnd, EngineCopier, Wanted}
 import plugin.sql_engine.{Engine, SqlAsk, Trouble}
 import plugin.world_reads.{Source, WorldReads, WorldWriters, kept_beside}
+import plugin.thread_clock.{WaitStart, WaitTime}
 import protocol.wire.{DecodeError, Reader, Writer}
 import server.link.{PlayerFileInput, PlayerFileTape}
 import std.fs.{FsError, Kind, append, create_new, disk_usage, kind, list, make_dir, metadata, read_part, real_path, remove_dir, remove_file, rename, set_modified}
@@ -103,29 +104,28 @@ const NEW_FILE: u32 = 0o644
 
 extern "C" fn calcite_deadline_clock_load(at: u64) -> u64
 extern "C" fn calcite_deadline_clock_store(at: u64, ns: u64)
-extern "C" fn calcite_deadline_hold(ns: u64)
+extern "C" fn calcite_deadline_hold(ns: u64, real: u64)
 extern "C" fn cx_clock_ns() -> u64
 extern "C" fn cx_in_plugin() -> i32
 
-/// Keeps `wall_ns` of the clock and `cpu_ns` of the thread's CPU time, just spent in a data folder
-/// call, off the budgets of every plugin call under way, as if the clocks had stood still. `clocks`
-/// are the service clocks those calls are timed on, whose cells `plugin.isolation` lays out: the
-/// time a caller doesn't pay for, the time a service doesn't, and, two on, the CPU time neither
-/// does. The native watchdog's deadlines may have passed meanwhile, and are moved on.
-pub fn off_budget(clocks: List<u64>, wall_ns: u64, cpu_ns: u64) {
+/// Keeps `off`, just spent in a data folder call, off the budgets of every plugin call under way, as if
+/// the clocks had stood still. `clocks` are the service clocks those calls are timed on, whose cells
+/// `plugin.isolation` lays out: the time a caller doesn't pay for, the time a service doesn't, and, two on,
+/// the CPU time neither does. Last is all of it on the real clock, by which a call's end there moves on. The
+/// native watchdog's deadlines may have passed meanwhile, and are moved on.
+pub fn off_budget(clocks: List<u64>, off: WaitTime) {
     for at in clocks {
-        for (cell, ns) in [(at, wall_ns), (at + 8, wall_ns), (at + 32, cpu_ns)] {
+        for (cell, ns) in [(at, off.wall), (at + 8, off.wall), (at + 32, off.cpu), (at + 40, off.real)] {
             unsafe { calcite_deadline_clock_store(cell, calcite_deadline_clock_load(cell) + ns) }
         }
     }
-    unsafe { calcite_deadline_hold(wall_ns) }
+    unsafe { calcite_deadline_hold(off.wall, off.real) }
 }
 
-/// What the service clock at `at` holds by now of what `off_budget` kept off: wall time and the thread's
-/// CPU time.
-pub fn off_so_far(at: u64) -> (u64, u64) {
-    if at == 0 { return (0, 0) }
-    return unsafe { (calcite_deadline_clock_load(at), calcite_deadline_clock_load(at + 32)) }
+/// What the service clock at `at` holds by now of what `off_budget` kept off.
+pub fn off_so_far(at: u64) -> WaitTime {
+    if at == 0 { return WaitTime { wall: 0, cpu: 0, real: 0 } }
+    return unsafe { WaitTime { wall: calcite_deadline_clock_load(at), cpu: calcite_deadline_clock_load(at + 32), real: calcite_deadline_clock_load(at + 40) } }
 }
 
 /// What a plugin asks of its data folder, each path relative to it.
@@ -1362,6 +1362,8 @@ pub struct DataFolders {
     pub tape: PlayerFileTape = PlayerFileTape {}
     /// Tests only: how long the disk takes over each call, in nanoseconds.
     pub slow_ns: u64 = 0
+    /// Tests only: how long the machine holds the thread back in each call, which works till it has, or 0.
+    pub held_ns: u64 = 0
     /// Tests only: what each call is taken to have waited, in place of what the clock says, or 0.
     pub counted_ns: u64 = 0
     /// Tests only: the longest one call to a database may take where nobody waits for a tick, or 0.
@@ -1751,6 +1753,13 @@ impl DataFolders {
         var view = View { root: of.root(self.plugins), named: of.named }
         if self.holding { view.held = some(self.held.remove(plugin.copy()) ?? Held {}) }
         if self.slow_ns != 0 { unsafe { sleep(self.slow_ns) } }
+        if self.held_ns != 0 {
+            let since = WaitStart.now()
+            loop {
+                let so_far = since.passed()
+                if so_far.real.saturating_sub(so_far.wall) >= self.held_ns { break }
+            }
+        }
         let most = if self.untimed_ns != 0 { self.untimed_ns } else if used.stops { STOP_SQL_NS } else { LOAD_SQL_NS }
         let time = if used.untimed { most } else if is_late { MOMENT_NS } else { self.wait_left_ns() }
         let holds: u64? = if here { none } else { some(self.later_ns(plugin)) }
