@@ -2,8 +2,8 @@
 /// back, in batches across regions with clears between, files made only when a chunk is written,
 /// a missing region kept as missing until it's dropped, 256 kept, and roots that aren't
 /// compounds, and the files kept forced to the disk (CAL-1130). Several files written at the same
-/// time: on one set of threads for all the storages that share it, what fails tried again by itself,
-/// also on a disk that's almost full, and no more payloads copied than those being written. Also
+/// time: on one set of threads for all the storages that share it, and none for one that doesn't, what
+/// fails tried again by itself, also on a disk that's almost full, and no more payloads copied than those being written. Also
 /// `storage.region.configured`, vanilla's error for a compression that isn't one.
 module test.regions
 
@@ -88,6 +88,13 @@ fn check_cut(pos: ChunkPos, compression: u8, stream: List<u8>, want: str?, what:
     }
 }
 
+// A storage that writes and syncs several files at the same time, on threads of its own.
+fn threaded(folder: String, sync: bool) -> RegionStorage {
+    var storage = RegionStorage.new(folder, sync)
+    storage.share_threads(SyncThreads.new())
+    return storage
+}
+
 // Region files written and synced at the same time: twenty regions in one save, more than go at once, each with
 // chunks of its own, a clear and one chunk twice. One that can't be written fails the save and says why, once
 // the others are on the disk, and a file that can't be opened leaves those before it written. The files kept
@@ -96,7 +103,7 @@ fn check_regions_together(sync: bool) {
     let dir = temp_dir()!
     let folder = "{dir}/region"
     var lines: List<Entry> = []
-    var storage = RegionStorage.new(folder, sync)
+    var storage = threaded(folder, sync)
     var batch: List<(ChunkPos, List<u8>?)> = []
     for i in 0i32..20 {
         let at = ChunkPos { x: i * 32 + i, z: -i * 32 }
@@ -227,7 +234,7 @@ fn check_tried_again(taking: bool) {
     let dir = temp_dir()!
     let folder = "{dir}/region"
     var lines: List<Entry> = []
-    var storage = RegionStorage.new(folder, true)
+    var storage = threaded(folder, true)
     storage.write(one_each(0, 12, 5000, 1), 1, mut lines)!
     // One that isn't any more while the others are written: every write to it finds the disk full.
     if os() == "linux" { swap(String("/region/r.3.0.mca"), "/dev/full", 2) }
@@ -248,6 +255,22 @@ fn check_tried_again(taking: bool) {
     check(said, 1, "{what}: how often the large chunk is said")
     for name in list(folder)! { check_bool(name.ends_with(".tmp"), false, "{what}: {name} left") }
     storage.close()!
+    remove_dir_all(dir)!
+}
+
+// Storages that share no threads start none, however many regions they write and sync.
+fn check_no_threads() {
+    if os() != "linux" { return }
+    let dir = temp_dir()!
+    none_left("of the storages before")
+    var lines: List<Entry> = []
+    for sync in [false, true] {
+        var storage = RegionStorage.new("{dir}/{sync}", sync)
+        storage.write(one_each(0, 12, 100, 1), 1, mut lines)!
+        storage.sync_all()!
+        check(threads_now(), 0, "sync {sync}: the threads of a storage that was given none")
+        storage.close()!
+    }
     remove_dir_all(dir)!
 }
 
@@ -326,7 +349,7 @@ fn check_first_sync_error(sync: bool) {
     if os() != "linux" { return }
     let dir = temp_dir()!
     var lines: List<Entry> = []
-    var storage = RegionStorage.new("{dir}/region", sync)
+    var storage = threaded("{dir}/region", sync)
     storage.write(one_each(0, 12, 100, 1), 1, mut lines)!
     // Neither can be synced: Linux says 22, `EINVAL`, of the first and 9, `EBADF`, of one opened with `O_PATH`.
     swap(String("/region/r.10.0.mca"), "/proc/self/comm", 2)
@@ -355,7 +378,7 @@ fn check_copies() {
     if os() != "linux" { return }
     let dir = temp_dir()!
     var lines: List<Entry> = []
-    var storage = RegionStorage.new("{dir}/region", true)
+    var storage = threaded("{dir}/region", true)
     let batch = one_each(0, 64, 1000000, 1)
     // Has the most memory used so far start over, where the system lets it.
     if let err(_) = write_text("/proc/self/clear_refs", "5") {}
@@ -373,7 +396,7 @@ fn on_small_disk(disk: String) {
     for together in [false, true] {
         let folder = "{disk}/{together}"
         var lines: List<Entry> = []
-        var storage = RegionStorage.new(folder, true)
+        var storage = threaded(folder, true)
         storage.write(one_each(0, 12, 400000, 1), 1, mut lines)!
         let size = metadata("{folder}/r.0.0.mca")!.size
         let again = one_each(0, 12, 400000, 2)
@@ -400,6 +423,7 @@ fn on_small_disk(disk: String) {
     }
     check_bool(saved[0] > 0 and saved[0] < 12, true, "room for some, not {saved[0]}")
     check(saved[1], saved[0], "the regions saved together on an almost full disk")
+    none_left("of the small disk")
 }
 
 fn full_disk() {
@@ -431,6 +455,7 @@ pub fn main() {
     check_regions_together(false)
     check_tried_again(false)
     check_tried_again(true)
+    check_no_threads()
     check_shared_threads()
     check_first_sync_error(true)
     check_first_sync_error(false)
@@ -587,5 +612,7 @@ pub fn main() {
     check_bool(picked[0].message == "Invalid `region-file-compression` value `gzip` in server.properties. Please use one of: lz4, none, deflate", true, "its words: {picked[0].message}")
 
     remove_dir_all(dir)!
+    // While one runs, the leak check says nothing.
+    none_left("at the end")
     println("ok")
 }
