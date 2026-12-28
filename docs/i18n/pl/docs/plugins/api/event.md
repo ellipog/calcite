@@ -149,3 +149,23 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 ```
 
 Wynik: [`enum:EventFlag`](types.md#eventflag). Bity `EventFlag`.
+
+## event_subscribe_filtered
+
+Subskrybuje zdarzenie dla bytów spełniających warunki filtra, więc dla pozostałych funkcja obsługi nie jest wywoływana. Działa dla `entity_death`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit` i `portal_use`, a dla innych zdarzeń zwraca `bad_argument`. W przypadku `projectile_hit` filtr dotyczy pocisku, a nie tego, w co pocisk trafia. Wtyczka może subskrybować zdarzenie raz dla każdego priorytetu, z filtrem lub bez niego. Kolejna próba zwraca `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 439 | 1.43 | global, tylko w fazie wczytywania | `events` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `event` | `event` | ID zdarzenia. |
+| `priority` | [`enum:Priority`](types.md#priority) | Moment uruchomienia funkcji obsługi. |
+| `filter` | [`handle:filter`](README.md#handles) | Filtr należący do tej wtyczki. |
+
+Wynik: [`handle:subscription`](README.md#handles). Subskrypcja.

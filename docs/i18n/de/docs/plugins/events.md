@@ -149,6 +149,36 @@ Die Handler laufen im Bereich des Auslösers, sofern ihr Kontext dazu passt. In 
 
 Beim Neuladen im laufenden Betrieb bleiben ID und Abonnenten eines Ereignisses erhalten. Die neue Version darf Felder hinzufügen. Entfernt sie ein Feld oder ändert dessen Typ oder Schreibschutz, lehnt der Server das Neuladen ab.
 
+## Entitätsfilter {#entity-filters}
+
+Manche Ereignisse betreffen Entitäten, und oft interessieren ein Plugin nur wenige Typen. Mit `@entity_filter` an einer leeren Struktur gibst du an, welche das sind. `@on` nimmt den Namen der Struktur als `filter` entgegen. Der Handler läuft dann nur für passende Entitäten. Alle anderen verursachen für das Plugin keinen Aufwand.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{entity_filter, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "ledger", name: "Ledger", version: "0.1.0", api: "1.43")
+pub struct Ledger {
+    livestock: Livestock
+    lost: Lost
+}
+
+@entity_filter(types: "cow, sheep, pig")
+pub struct Livestock {}
+
+@on("entity_death", filter: "Livestock")
+pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
+    let animal = e.entity("entity") else return
+    let at = try ctx.entity_snapshot(animal)
+    try ctx.log(LOG_LEVEL_INFO, "livestock died at {at.x} {at.y} {at.z}")
+}
+```
+
+Eine Entität muss alle angegebenen Argumente erfüllen. `types` enthält eine oder mehrere Entitätstyp-IDs, von denen eine zutreffen muss. `type_tag` ist ein Entitätstyp-Tag ohne `#`. `category` ist eine Mob-Kategorie wie `monster` oder `creature`. `misc` umfasst alles, was nicht von selbst spawnt, etwa Gegenstände, Boote, Dorfbewohner und Spieler. IDs ohne Namensraum gehören zu Vanilla. Eigene Entitätstypen eines Plugins funktionieren ebenfalls. Ein Typ oder Tag, den der Server nicht kennt, trifft auf nichts zu und wird protokolliert. Nach `/reload` liest der Server die Tags neu ein. Mit `Livestock.has(ctx, entity)` prüfst du in jedem Regionsaufruf eine einzelne Entität.
+
+`filter` funktioniert bei `"entity_death"`, `"player_attack_entity"`, `"player_interact_entity"`, `"effect_apply"`, `"projectile_hit"` und `"portal_use"`. Bei `"projectile_hit"` prüft er das Projektil, nicht das getroffene Ziel. Innerhalb eines Plugins belegt ein Handler mit Filter sein Ereignis und seine Priorität allein. Gib einem zweiten Handler daher eine andere Priorität. Ein Plugin kann bis zu 64 Filter erstellen.
+
 ## API-Aufrufe {#calls}
 
 Die Attribute lösen die folgenden Aufrufe aus. Ohne SDK musst du sie selbst ausführen.
@@ -156,6 +186,7 @@ Die Attribute lösen die folgenden Aufrufe aus. Ohne SDK musst du sie selbst aus
 | Aufruf | Wirkung oder Rückgabewert | Fehler |
 | --- | --- | --- |
 | `event_subscribe` | Abonniert beim Laden ein Ereignis mit der angegebenen Priorität. Wird von `@on` aufgerufen. | `missing_capability` bei fehlender [zusätzlicher Berechtigung](#events-that-need-another-capability), `conflict` bei erneutem Abonnement mit gleicher Priorität, `denied` bei eigenen Ereignissen, `not_found` bei undefinierten Plugin-Ereignissen, `bad_argument` bei integrierten Ereignissen, die der Server nicht unterstützt, oder einer Priorität nach `Observe`, `wrong_phase` nach Abschluss des Ladevorgangs. |
+| `event_subscribe_filtered` | Abonniert beim Laden ein Ereignis für die Entitäten, die ein [Filter](#entity-filters) zulässt. Wird von `@on` bei Angabe von `filter` aufgerufen. | Wie bei `event_subscribe`, außerdem `bad_argument` bei einem Ereignis, das keinen Filter unterstützt, und `bad_handle` oder `stale_handle` bei einem Filter, der nicht dem Plugin gehört. |
 | `event_cancel` | Bricht das aktuelle Ereignis ab oder hebt den Abbruch auf. | `denied` in einem Handler mit `Observe`, bei nicht abbrechbaren Ereignissen oder beim Versuch, ein Veto bei `"player_break_check"` oder `"block_break_check"` aufzuheben. `wrong_phase` außerhalb eines Ereignishandlers. |
 | `event_cancelled` | Gibt an, ob das aktuelle Ereignis bisher abgebrochen wurde. | `wrong_phase` außerhalb eines Ereignishandlers. |
 | `event_flags` | Die `EVENT_FLAG_`-Bits zeigen an, ob der Handler das Ereignis abbrechen oder ein Feld ändern darf und ob das Ereignis derzeit abgebrochen ist. | `wrong_phase` außerhalb eines Ereignishandlers. |
