@@ -11221,7 +11221,13 @@ pub struct Network {
     // and so sent to none, `broadcastDamageEvent`, its blocking heard there, `onBlocked`, and its
     // infested's silverfish let out there, `onMobHurt`.
     hurt_in: usize? = none
-    plans: List<Plan> = List<Plan>()
+    plans: List<Shared<Plan>> = List<Shared<Plan>>()
+    // Cached immutable plans for non-plugin lines of loaded functions (`f < functions_loaded`),
+    // cleared whenever `functions` is reloaded or compacted.
+    fn_line_plans: List<List<Shared<Plan>?>> = List<List<Shared<Plan>?>>()
+    // Per-queue-run `(f, i) -> plan_index` cache so repeated calls to the same function line in
+    // one queue run share one `self.plans` slot; cleared beside `self.plans.clear()`.
+    fn_run_plans: OpenHashMap<u64, usize> = OpenHashMap<u64, usize>()
     source_lists: List<List<Source>> = List<List<Source>>()
     sums: List<(bool, i32)> = List<(bool, i32)>()
     // The world's functions, read at the first tick, and their IDs and tags, by their places in
@@ -131417,8 +131423,53 @@ impl Network {
             Parsed.Execute(steps, end) => Plan { steps: steps, end: end, signed: signed.copy(), input: input.copy() },
             other => Plan { steps: List<ExecuteStep>(), end: ExecuteEnd.Run(Box(other)), signed: signed.copy(), input: input.copy() },
         }
-        self.plans.push(plan)
+        self.plans.push(Shared(plan))
         return self.plans.len() - 1
+    }
+
+    // Whether `line` ends in a plugin command whose parse context must be bound per-source.
+    fn is_plugin_line(line: Parsed) -> bool {
+        return match line {
+            Parsed.Execute(_, ExecuteEnd.Run(end)) => Network.is_plugin_line(end.value),
+            Parsed.Plugin(_, _, _) => true,
+            _ => false,
+        }
+    }
+
+    // Returns a `self.plans` index for a non-plugin function line `(f, i)`, reusing both the
+    // per-queue-run plan slot and (for loaded functions) the cross-tick `Shared<Plan>`.
+    fn cached_line_plan(mut self, f: usize, i: usize) -> usize {
+        let key = (u64(f) << 32) | u64(i)
+        if let idx = self.fn_run_plans.find(key) {
+            return idx
+        }
+        if f < self.functions_loaded {
+            while self.fn_line_plans.len() <= f {
+                self.fn_line_plans.push(List<Shared<Plan>?>())
+            }
+            while self.fn_line_plans[f].len() <= i {
+                self.fn_line_plans[f].push(none)
+            }
+            if let existing = self.fn_line_plans[f][i].copy() {
+                self.plans.push(existing)
+                let idx = self.plans.len() - 1
+                self.fn_run_plans.insert(key, idx)
+                return idx
+            }
+        }
+        let line = self.functions[f].lines[i].copy()
+        let text = if i < self.functions[f].texts.len() { self.functions[f].texts[i].copy() } else { String() }
+        let made = Shared(match line {
+            Parsed.Execute(steps, end) => Plan { steps: steps, end: end, signed: List<(String, ChatMessage)>(), input: text },
+            other => Plan { steps: List<ExecuteStep>(), end: ExecuteEnd.Run(Box(other)), signed: List<(String, ChatMessage)>(), input: text },
+        })
+        if f < self.functions_loaded {
+            self.fn_line_plans[f][i] = some(made.copy())
+        }
+        self.plans.push(made)
+        let idx = self.plans.len() - 1
+        self.fn_run_plans.insert(key, idx)
+        return idx
     }
 
     // A command read, run as `source`: what it gives, as vanilla's `Command.run` returns it, or
@@ -132277,6 +132328,7 @@ impl Network {
             self.commands = some(set)
         }
         self.functions_loaded = self.functions.len()
+        self.fn_line_plans.clear()
         _ = build_tags(self.world.functions.tags, mut names, mut self.logs)
         self.ticking.clear()
         for v in names.tag_ids(Identifier { namespace: String("minecraft"), path: String("tick") }) {
@@ -132382,6 +132434,7 @@ impl Network {
             self.functions.clear()
         }
         self.functions_loaded = self.functions.len()
+        self.fn_line_plans.clear()
         self.function_names = none
         self.ticking.clear()
         self.read_functions()
@@ -132404,6 +132457,7 @@ impl Network {
         }
         self.functions = kept
         self.functions_loaded = self.functions.len()
+        self.fn_line_plans.clear()
         self.library_base = 0
         for i in 0..self.ticking.len() {
             self.ticking[i] -= base
@@ -134085,6 +134139,9 @@ impl Network {
         self.frames.clear()
         self.callbacks.clear()
         self.plans.clear()
+        if not self.fn_run_plans.is_empty() {
+            self.fn_run_plans.clear()
+        }
         self.source_lists.clear()
         self.sums.clear()
         self.functions_made.clear()
@@ -135851,25 +135908,35 @@ impl Network {
         match e.action {
             Action.Command(s, plan) => {
                 // `BuildContexts.TopLevel`, traced (CAL-363).
-                let at_depth = self.frames[frame].depth
-                let input = self.plans[plan].input.copy()
-                self.trace_command(at_depth, input)
+                if self.tracer != none {
+                    let at_depth = self.frames[frame].depth
+                    let input = self.plans[plan].value.input.copy()
+                    self.trace_command(at_depth, input)
+                }
                 try self.build(s, [s], plan, 0, frame, 0)
             },
             Action.Line(f, i, s) => {
-                var line = self.functions[f].lines[i].copy()
-                let text = if i < self.functions[f].texts.len() { self.functions[f].texts[i].copy() } else { String() }
                 // `BuildContexts.Unbound`, traced (CAL-363).
-                let at_depth = self.frames[frame].depth
-                self.trace_command(at_depth, text.copy())
-                if not self.bind_function_plugin(s, mut line) {
-                    self.quota -= 1
-                    let failed = Failure.alone(Component.translatable("command.failed", []))
-                    self.trace_error(failed)
-                    self.command_failed(s, failed)
+                if self.tracer != none {
+                    let at_depth = self.frames[frame].depth
+                    let text = if i < self.functions[f].texts.len() { self.functions[f].texts[i].copy() } else { String() }
+                    self.trace_command(at_depth, text)
+                }
+                if Network.is_plugin_line(self.functions[f].lines[i]) {
+                    var line = self.functions[f].lines[i].copy()
+                    let text = if i < self.functions[f].texts.len() { self.functions[f].texts[i].copy() } else { String() }
+                    if not self.bind_function_plugin(s, mut line) {
+                        self.quota -= 1
+                        let failed = Failure.alone(Component.translatable("command.failed", []))
+                        self.trace_error(failed)
+                        self.command_failed(s, failed)
+                        return
+                    }
+                    let plan = self.plan_of(line, [], text)
+                    try self.build(s, [s], plan, 0, frame, 0)
                     return
                 }
-                let plan = self.plan_of(line, [], text)
+                let plan = self.cached_line_plan(f, i)
                 try self.build(s, [s], plan, 0, frame, 0)
             },
             Action.Lines(f, i, s) => {
@@ -135973,9 +136040,9 @@ impl Network {
         var modifiers = given_modifiers
         // Each step's copied as it's come to, not all of them each time: a function's line may have
         // many thousands of `return run`s, each of which comes back here (CAL-2735).
-        for i in first..self.plans[plan].steps.len() {
-            let step = self.plans[plan].steps[i].copy()
-            if let ExecuteStep.ReturnRun = step {
+        let plan_ref = self.plans[plan].copy()
+        for i in first..plan_ref.value.steps.len() {
+            if let ExecuteStep.ReturnRun = plan_ref.value.steps[i] {
                 // `ReturnFromCommandCustomModifier`.
                 if sources.is_empty() {
                     if modifiers & RETURNING != 0 {
@@ -135988,22 +136055,22 @@ impl Network {
                 self.queue_next(frame, Action.Steps(original, list, plan, i + 1, modifiers | RETURNING))
                 return
             }
-            if let ExecuteStep.Test(expected, Condition.Function(id, tag)) = step {
+            if let ExecuteStep.Test(expected, Condition.Function(id, tag)) = plan_ref.value.steps[i] {
                 // `ExecuteIfFunctionCustomModifier`, which forks and isn't counted.
                 self.function_condition(original, sources, expected, id.copy(), tag, plan, i + 1, frame, modifiers | FORKED)
                 return
             }
-            if forks(step) {
+            if forks(plan_ref.value.steps[i]) {
                 modifiers = modifiers | FORKED
             }
-            if may_roll(step) {
+            if may_roll(plan_ref.value.steps[i]) {
                 self.settle_lent()
             }
             self.quota -= 1
             let forked = modifiers & FORKED != 0
             var next = List<Source>()
             for s in sources {
-                match self.execute_step(s, step) {
+                match self.execute_step(s, plan_ref.value.steps[i]) {
                     ok(made) => {
                         if i64.wrap(next.len() + made.len()) >= i64(self.fork_limit) {
                             let limit = Failure.alone(Component.translatable_args(String("command.forkLimit"), [Argument.Number(Tag.Int(self.fork_limit))]))
@@ -136105,7 +136172,7 @@ impl Network {
 
     // Whether the plan's end is a custom command executor, `function` or `return` (D567).
     fn custom_end(self, plan: usize) -> bool {
-        match self.plans[plan].end {
+        match self.plans[plan].value.end {
             ExecuteEnd.Run(run) => {
                 return match run.value {
                     Parsed.Function(_, _, _) => true,
@@ -136127,11 +136194,10 @@ impl Network {
         self.quota -= 1
         var result = 0
         var failure: Failure? = none
-        let end = self.plans[plan].end.copy()
-        match end {
+        let plan_ref = self.plans[plan].copy()
+        match plan_ref.value.end {
             ExecuteEnd.Run(run) => {
-                let signed = self.plans[plan].signed.copy()
-                match self.perform(s, run.value.copy(), signed) {
+                match self.perform(s, run.value.copy(), plan_ref.value.signed) {
                     ok(r) => result = r,
                     // `runExecutable` catches only a `CommandSyntaxException`; what else is
                     // thrown goes on up, untold to the callback (CAL-767).
@@ -136151,16 +136217,15 @@ impl Network {
         try self.callback(s.callback, failure == none, result)
         let forked = modifiers & FORKED != 0
         let at_depth = self.queue_depth
-        let input = self.plans[plan].input.copy()
         if let f = failure {
             if forked {
-                self.trace_return(at_depth, input, 0)
+                if self.tracer != none { self.trace_return(at_depth, plan_ref.value.input.copy(), 0) }
             } else {
                 self.trace_error(f)
                 self.command_failed(s, f)
             }
         } else {
-            self.trace_return(at_depth, input, if forked { 1 } else { result })
+            if self.tracer != none { self.trace_return(at_depth, plan_ref.value.input.copy(), if forked { 1 } else { result }) }
         }
     }
 
@@ -136170,8 +136235,8 @@ impl Network {
     // goes on up, `thrown` (CAL-750); `return` telling `s`'s callback and the frame's what it
     // returns, or that it fails, then throwing away the rest of the frame.
     fn run_custom(mut self, s: Source, plan: usize, modifiers: u8, frame: usize) ! Failure {
-        let end = self.plans[plan].end.copy()
-        let ExecuteEnd.Run(run) = end else return
+        let plan_ref = self.plans[plan].copy()
+        let ExecuteEnd.Run(run) = plan_ref.value.end else return
         match run.value {
             Parsed.Function(id, tag, args) => {
                 match self.queue_functions(s, id, tag, args, modifiers, frame) {
