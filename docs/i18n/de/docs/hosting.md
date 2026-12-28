@@ -597,7 +597,7 @@ Beachte vor dem Aktivieren Folgendes.
 - **Die Welt steht still.** Wie bei einem pausierten Server wächst und bewegt sich nichts.
 - **Auch Plugins stoppen.** Beim Einschlafen werden sie entladen und beim Aufwachen wieder geladen. Dazwischen sind sie inaktiv, und der Server sucht nicht nach Updates. Ändert ein Plugin die Anzeige in der Serverliste, erscheint seine letzte Antwort bei leerem Server.
 - **Kein Plugin darf [Webseiten](plugins/web-pages.md) anbieten**, da niemand ihre Anfragen beantworten würde. Solange eines das tut, bleibt der Server wach und vermerkt das im Log. Mit `plugin-web=false` schaltest du sie aus.
-- **RCON, Query und Verwaltungsserver müssen deaktiviert sein**, da niemand ihre Anfragen beantworten würde. Ist eine dieser Funktionen aktiv, bleibt der Server wach und vermerkt das im Log.
+- **RCON, Query, Verwaltungsserver und `agent-tools` müssen deaktiviert sein**, da niemand ihre Anfragen beantworten würde. Ist eine dieser Funktionen aktiv, bleibt der Server wach und vermerkt das im Log.
 - **Der Supervisor muss die Verbindungen offen halten.** Dafür brauchst du Linux oder macOS mit aktiviertem `crash-guard` und `crash-keep-players` sowie deaktiviertem `record-inputs`. Andernfalls bleibt der Server wach und vermerkt das im Log.
 - Ein Befehl, den du während des Speicherns vor dem Einschlafen eingibst, geht verloren. Eine Ausnahme ist `stop`.
 - Während der Suche nach Updates und beim Herunterladen bleibt der Server wach. Ist das Herunterfahren nach 10 Minuten noch nicht abgeschlossen, beendet der Supervisor den Server und startet ihn wie nach einem [Absturz](#when-the-server-crashes) neu. `crash-hang-seconds=0` deaktiviert dieses Zeitlimit.

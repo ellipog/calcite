@@ -296,6 +296,22 @@ Wtyczki z uprawnieniem `web` mogą udostępniać strony internetowe, np. mapę, 
 - **Restarty:** Gdy `crash-keep-players` jest włączone, w systemach Linux i macOS strony działają dalej podczas awarii i restartu na gorąco. W przeciwnym razie otwarte strony tracą połączenie i przeglądarki muszą połączyć się ponownie.
 - **Windows:** Długi tick może wstrzymać strony na porcie gry. Przy użyciu `plugin-web-bind` to się nie zdarza.
 
+### Agenci AI {#ai-agents}
+
+Po ustawieniu `agent-tools=true` agenci AI, tacy jak Claude Code i Codex, mogą korzystać z serwera przez MCP, każdy z własnym kluczem. Domyślnie ta funkcja jest wyłączona.
+
+1. Ustaw `agent-tools=true` i uruchom serwer ponownie. W logu zobaczysz adres dla agentów: `http://localhost:25585/mcp` lub z portem z `management-server-port`, jeśli go ustawisz.
+2. Wpisz w konsoli `agents add <name> <level>`. Klucz zostanie zapisany w pliku `agents/<name>.key`.
+3. Podaj agentowi adres oraz klucz jako bearer token: `Authorization: Bearer <key>`.
+
+Poziom to `look`, `play` lub `full`. Na razie są tylko narzędzia poziomu `look`, dostępne na każdym poziomie: stan serwera i lista graczy online. Niczego nie zmieniają.
+
+- **Kto może się połączyć:** Tylko programy na tym komputerze. Aby dopuścić inne, ustaw `management-server-host` na adres, do którego mają dostęp, a `management-server-tls-keystore` na swój certyfikat. Bez TLS agenci nie połączą się pod tym adresem.
+- **Przy włączonym serwerze zarządzania:** Agenci używają jego adresu i portu. Ustaw `management-server-port`, bo 0 oznacza nowy port przy każdym uruchomieniu.
+- **Log:** Działania każdego agenta są zapisywane w `logs/agents/<name>.log`.
+- **Dane poufne:** Agenci nigdy nie widzą haseł ani kluczy. Tekst napisany przez graczy jest odpowiednio oznaczony, więc agent odróżni go od Twojego.
+- **Usuwanie:** `agents remove <name>`. Klucz natychmiast przestaje działać.
+
 ### Katalog wtyczek {#the-plugin-directory}
 
 Polecenie `update --plugins` pobiera z katalogu wtyczek podpisaną listę kluczy i podpisany indeks. Aktualizuje zainstalowane pakiety `.calcite` ujęte w indeksie do nowszych zatwierdzonych wydań, nawet jeśli sam serwer jest już aktualny. Przed instalacją sprawdza, czy identyfikator, wersja i suma kontrolna SHA-256 dokładnie odpowiadają zatwierdzonemu wydaniu. Nawet `--force` nie pozwala pominąć tej kontroli. Jeśli zainstalowane wydanie zostało w międzyczasie wycofane z katalogu, serwer informuje o tym i pozostawia je na miejscu. Działające wtyczki wczytuje ponownie w trakcie pracy, o ile to możliwe. W przeciwnym razie dotychczasowa wersja działa do następnego restartu. Serwer sam uruchamia się ponownie tylko wtedy, gdy aktualizacja obejmuje również Calcite. Zaplanowane aktualizacje nigdy nie instalują wtyczek. Polecenie [`/plugin`](installing-plugins.md) instaluje wtyczki wyłącznie z oficjalnego katalogu.

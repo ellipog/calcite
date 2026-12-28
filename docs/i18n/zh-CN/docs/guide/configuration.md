@@ -296,6 +296,22 @@ Calcite 在 `cache/plugins/packs/` 中为每个由游戏端口提供的资源包
 - **重启：** 在 Linux 和 macOS 上启用 `crash-keep-players` 时，网页在崩溃和热重启期间保持可用。否则已打开的网页会断开，浏览器需要重新连接。
 - **Windows：** 游戏端口上的网页可能要等待耗时较长的刻。使用 `plugin-web-bind` 则不会。
 
+### AI 智能体 {#ai-agents}
+
+设置 `agent-tools=true` 后，Claude Code、Codex 等 AI 智能体可以通过 MCP 使用服务端，每个智能体都有自己的密钥。该功能默认关闭。
+
+1. 设置 `agent-tools=true` 并重启。日志会给出智能体的连接地址：`http://localhost:25585/mcp`；如果设置了 `management-server-port`，则使用该端口。
+2. 在控制台输入 `agents add <name> <level>`。密钥会写入 `agents/<name>.key`。
+3. 将地址和密钥交给智能体，密钥以 bearer token 的形式发送：`Authorization: Bearer <key>`。
+
+级别为 `look`、`play` 或 `full`。目前只有 `look` 级别的工具，所有级别都能使用：查看服务端状态和在线玩家。这些工具不会改动任何内容。
+
+- **谁可以连接：** 只有本机上的程序。如需让其他计算机连接，请将 `management-server-host` 设为它们能访问的地址，并将 `management-server-tls-keystore` 设为你的证书。没有 TLS 时，智能体无法通过该地址连接。
+- **启用管理服务器时：** 智能体使用管理服务器的地址和端口。请设置 `management-server-port`，因为 0 会在每次启动时另选端口。
+- **日志：** 每个智能体的操作都记录在 `logs/agents/<name>.log` 中。
+- **机密信息：** 智能体看不到任何密码或密钥。玩家写的文字会标明来自玩家，智能体可以将其与你的指示区分开。
+- **移除：** `agents remove <name>`。密钥立即失效。
+
 ### 插件目录 {#the-plugin-directory}
 
 `update --plugins` 会从插件目录获取签名的密钥列表和索引。即使服务端程序已是最新版本，它也会把索引中已知的已安装 `.calcite` 包更新到获批的较新版本。安装前会验证获批的确切 ID、版本和 SHA-256。`--force` 不会绕过审批。如果已安装的版本之后被目录撤下，它会提示并保留该版本不变。正在运行的插件会尽可能立即热重载，否则旧版本会运行到下次重启。只有 Calcite 本身也更新时，服务器才会自动重启。定时更新不会安装插件。[`/plugin`](installing-plugins.md) 只从官方目录安装。

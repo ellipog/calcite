@@ -22,6 +22,9 @@ import java.number.{parse_long}
 import json.tree.{Json}
 import server.log.{Level, Log}
 import protocol.ids.{PROTOCOL_VERSION, game_version}
+import server.agent_mcp.{AgentAnswer, AgentCall, MCP_MAX, MCP_PATH, McpRequest, mcp_answer, read_mcp, speaks}
+import server.agent_secrets.{Secrets}
+import server.agents.{Agent, agent_with, log_agent}
 import server.log.{Entry}
 import server.rpc.{Message, Run, notification, read_text, status_json}
 import std.bytes.{base64}
@@ -29,10 +32,11 @@ import std.crypto.pkcs12.{read_pkcs12}
 import std.env.{variable}
 import std.fs.{is_file, read}
 import std.hash.{sha1}
+import std.json.{Json as Doc, parse as parse_doc}
 import std.net.{Address, Certificate, CertificateError, Conn, Event, Ip, Net, Waker}
 import std.text.utf8.{decode_lossy}
 import std.thread.{Task, set_name as thread_name}
-import std.time.{Instant}
+import std.time.{Instant, Timestamp}
 
 extern "C" fn cx_tls_wipe(p: *const u8, n: usize)
 
@@ -42,6 +46,19 @@ pub struct Job {
     pub conn: u32
     pub client: i32
     pub runs: List<Run>
+    /// A tool an agent asked for, in place of requests (CAL-3518).
+    pub agent: AgentCall? = none
+}
+
+/// What the thread serves agents with, over MCP at `/mcp` (CAL-3518).
+pub struct AgentSide {
+    /// Who may connect, until `ToManagement.Agents` says otherwise.
+    pub agents: List<Agent>
+    pub secrets: Secrets
+    /// The folder of the agents' logs.
+    pub logs: String
+    /// Whether vanilla's management server is on too. Without it, everything but `/mcp` is a 404.
+    pub web: bool
 }
 
 /// What the server's thread tells the management thread.
@@ -56,6 +73,10 @@ pub enum ToManagement {
     Ready
     /// The heartbeat's period in seconds, none at 0, as `scheduleHeartbeat` sets it.
     Heartbeat(i32)
+    /// The agents there are now, after `/agents` changed them.
+    Agents(List<Agent>)
+    /// What the agents' call of this number, `AgentCall.number`, answered.
+    Answered(u64, AgentAnswer)
     /// The server's stopping: every client's connection is closed, `ManagementServer.stop`.
     Stop
 }
@@ -86,6 +107,22 @@ const STOP_DRAIN_NS: u64 = 1000000000
 /// The most management clients that may be connected at once.
 const MAX_CLIENTS: usize = 32
 
+/// How long an agent's connection may wait for its next request, or the rest of one.
+const AGENT_IDLE_NS: u64 = 60000000000
+
+// The most bytes of answers an agent may leave unread and still ask for more.
+const AGENT_UNREAD_MAX: usize = 1048576
+
+// The most calls that wait for the server's thread at once. One stays when its client hangs up, so
+// without a limit they'd pile up while the server starts, saves or has a long tick.
+const AGENT_CALLS: usize = 64
+
+// The most connections agents have at once, so management clients always have some left.
+const AGENT_CLIENTS: usize = 24
+
+// What of a tool's arguments goes in an agent's log.
+const LOGGED_MAX: usize = 4096
+
 /// The thread, `Task`: its `Net`, listening; who may connect, by the secret, and from which
 /// origins where the secret's given as a subprotocol; and its queues.
 pub struct Management {
@@ -103,6 +140,8 @@ pub struct Management {
     pub port: u16
     /// Whether the listener terminates TLS (`wss://`), for Hixie-75's `websocket-location`.
     pub tls: bool = false
+    /// The agents' side of it, none with `agent-tools` off.
+    pub agents: AgentSide? = none
 }
 
 impl Task for Management {
@@ -119,6 +158,9 @@ impl Task for Management {
             threads: self.threads.max(1),
             port: self.port,
             tls: self.tls,
+            agents: self.agents,
+            calls: 0,
+            open: [],
             // The listener took the event loop group's first thread.
             nexts: 1,
             clients: [],
@@ -147,6 +189,8 @@ enum Mode {
     Frames
     // Hixie-75's frames, where a request had no version.
     Hixie
+    // An agent's requests, once one with a key has come.
+    Agent
 }
 
 // Where a chunked request body stands.
@@ -199,6 +243,23 @@ struct Client {
     connected_at: u64 = 0
     // Where a fragmented text message's UTF-8 stands after its frames so far.
     utf8: Utf8State = Utf8State {}
+    // Whether the log says it's open: not for an agent's, whose requests may each have one.
+    said: bool = false
+    // The number of the call an agent waits for on this connection, one of `Serving.open`.
+    asking: u64? = none
+    // Whether an agent's connection closes with its next answer, as its request asked or HTTP/1.0 does.
+    last: bool = false
+    // When an agent's connection last sent something or was answered, on `Serving.start`'s clock.
+    used_at: u64 = 0
+}
+
+// A tool on the server's thread: the request's ID, whose it is, the call's number in the agent's log,
+// and when it was asked for. It outlives a connection that closes before the answer.
+struct Asking {
+    id: Doc
+    agent: String
+    call: u64
+    from: u64
 }
 
 // The bytes still expected of a UTF-8 sequence cut short at a frame's end, and the range of the
@@ -231,6 +292,11 @@ struct Serving {
     stop_deadline: u64
     port: u16
     tls: bool
+    agents: AgentSide?
+    // How many tools agents have asked for, which numbers them in the logs.
+    calls: u64
+    // The calls that aren't answered yet.
+    open: List<Asking>
 }
 
 impl Serving {
@@ -260,8 +326,7 @@ impl Serving {
                     wait = if self.due > poll_now { i64.wrap((self.due - poll_now + 999999) / 1000000) } else { 0 }
                 }
                 for client in self.clients {
-                    if client.mode == Mode.Http and not client.dropping {
-                        let deadline = client.connected_at + HANDSHAKE_TIMEOUT_NS
+                    if let deadline = deadline_of(client) {
                         let left = if deadline > poll_now { i64.wrap((deadline - poll_now + 999999) / 1000000) } else { 0 }
                         if wait < 0 or left < wait {
                             wait = left
@@ -284,8 +349,10 @@ impl Serving {
             let after_now = self.now()
             if not self.stopping {
                 for i in 0..self.clients.len() {
-                    if self.clients[i].mode == Mode.Http and not self.clients[i].dropping and after_now >= self.clients[i].connected_at + HANDSHAKE_TIMEOUT_NS {
-                        self.close(i)
+                    if let deadline = deadline_of(self.clients[i]) {
+                        if after_now >= deadline {
+                            if self.clients[i].mode == Mode.Agent { self.cut(i) } else { self.close(i) }
+                        }
                     }
                 }
                 if self.period > 0 and after_now >= self.due {
@@ -309,7 +376,7 @@ impl Serving {
                         let number = self.clients[i].number
                         let peer = self.clients[i].peer.copy()
                         self.net.close(conn, 0)
-                        self.info(thread, "RPC Connection #{number}: Management connection closed for {peer}")
+                        if self.clients[i].said { self.info(thread, "RPC Connection #{number}: Management connection closed for {peer}") }
                     }
                     self.clients.clear()
                     return
@@ -341,15 +408,25 @@ impl Serving {
         let thread = "Management server IO #{self.nexts % self.threads}"
         self.nexts += 1
         let peer = java_address(self.net.peer(c))
-        let number = self.numbered
-        self.info(thread.copy(), "RPC Connection #{number}: Management connection opened for {peer}")
         self.clients.push(Client { conn: c, number: self.numbered, thread: thread, peer: peer, buf: [], mode: Mode.Http, fresh: 0, skip: 0, dropping: false, pieces: none, binary: false, pending: none, held: [], connected_at: self.now() })
+        // An agent's isn't told apart until its first request is in.
+        let last = self.clients.len() - 1
+        if self.agents == none { self.say_open(last) }
+    }
+
+    // Logs that the connection's open, `Connection.channelActive`, unless it's been said.
+    fn say_open(mut self, i: usize) {
+        if self.clients[i].said { return }
+        self.clients[i].said = true
+        let thread = self.clients[i].thread.copy()
+        let line = "RPC Connection #{self.clients[i].number}: Management connection opened for {self.clients[i].peer}"
+        self.info(thread, line)
     }
 
     fn closed(mut self, c: Conn) {
         let i = self.find(c) else return
         let client = self.clients.remove(i)
-        self.info(client.thread.copy(), "RPC Connection #{client.number}: Management connection closed for {client.peer}")
+        if client.said { self.info(client.thread.copy(), "RPC Connection #{client.number}: Management connection closed for {client.peer}") }
     }
 
     fn received(mut self, c: Conn) {
@@ -360,9 +437,12 @@ impl Serving {
         }
         let before = self.clients[i].buf.len()
         _ = self.net.read(c, mut self.clients[i].buf)
-        if self.clients[i].pending != none {
+        if self.clients[i].mode == Mode.Agent and not self.clients[i].dropping { self.clients[i].used_at = self.now() }
+        if self.clients[i].pending != none or self.clients[i].asking != none {
             if self.clients[i].buf.len() > MAX_BUFFER {
-                if self.clients[i].mode == Mode.Frames {
+                if self.clients[i].mode == Mode.Agent {
+                    self.close(i)
+                } else if self.clients[i].mode == Mode.Frames {
                     self.violation(i, 1009, "Buffered data exceeds {MAX_BUFFER} bytes while a request is pending.")
                 } else {
                     self.bye(i)
@@ -389,6 +469,8 @@ impl Serving {
             ToManagement.Status(text) => self.status = text.copy(),
             ToManagement.Ready => self.ready = true,
             ToManagement.Heartbeat(period) => self.schedule(period),
+            ToManagement.Agents(list) => if let side = mut self.agents { side.agents = list.copy() },
+            ToManagement.Answered(call, answer) => self.answered(call, answer),
             ToManagement.Stop => {
                 // `ManagementServer.stop`: the event loops shut down, which closes each channel
                 // with no close frame.
@@ -399,6 +481,9 @@ impl Serving {
                 // The listener too, so its port is free at once, for a hot restart's new process
                 // while this one waits to see it run (CAL-909, CAL-925).
                 _ = self.net.stop_listening(self.port)
+                let left = self.open.copy()
+                self.open = []
+                for asking in left { self.log_done(asking, some(String("The server stopped before this was answered"))) }
                 for i in 0..self.clients.len() {
                     if not self.clients[i].dropping {
                         if self.clients[i].mode != Mode.Http {
@@ -419,7 +504,7 @@ impl Serving {
     // being answered, as Netty runs a write from another thread after what it's reading.
     fn note(mut self, text: String) {
         for i in 0..self.clients.len() {
-            if self.clients[i].mode == Mode.Http or self.clients[i].dropping {
+            if self.clients[i].mode == Mode.Http or self.clients[i].mode == Mode.Agent or self.clients[i].dropping {
                 continue
             }
             if self.clients[i].pending != none {
@@ -464,11 +549,12 @@ impl Serving {
                 self.clients[i].fresh = 0
                 return
             }
-            if self.clients[i].pending != none {
+            if self.clients[i].pending != none or self.clients[i].asking != none {
                 return
             }
             let took = match self.clients[i].mode {
                 Mode.Http => self.request(i),
+                Mode.Agent => self.request(i),
                 Mode.Frames => self.read_frame(i),
                 Mode.Hixie => self.read_hixie(i),
             }
@@ -500,6 +586,12 @@ impl Serving {
     fn close(mut self, i: usize) {
         self.clients[i].dropping = true
         self.net.close(self.clients[i].conn)
+    }
+
+    // Closes an agent's connection at once, with what it hasn't read of its answers.
+    fn cut(mut self, i: usize) {
+        self.clients[i].dropping = true
+        self.net.abort(self.clients[i].conn)
     }
 
     // Closes an upgraded connection as `WebSocketProtocolHandler.close` does, with `1000 Bye`.
@@ -541,6 +633,13 @@ impl Serving {
         }
         let bytes = self.clients[i].buf[..n].copy()
         let head = read_head(bytes) else return false
+        if self.agents != none {
+            if not head.invalid and head.path() == MCP_PATH { return self.agent_request(i, head) }
+            if self.clients[i].mode == Mode.Agent or not self.serves_web() {
+                return self.agent_refuse(i, "404 Not Found")
+            }
+            self.say_open(i)
+        }
         let chunked = head.has_token("transfer-encoding", "chunked")
         // In 26.4, `AuthenticationHandler` runs before `HttpObjectAggregator`, so unauthenticated
         // requests are rejected immediately without waiting for or aggregating the body.
@@ -601,6 +700,160 @@ impl Serving {
         // Netty's decoder drops what follows a request it couldn't read, but for what it answers.
         if head.invalid and self.clients[i].mode == Mode.Http {
             self.clients[i].buf = []
+        }
+        return true
+    }
+
+    // --- Agents (CAL-3518) ---
+
+    // Whether vanilla's management server is served on this port.
+    fn serves_web(self) -> bool {
+        return if let side = self.agents { side.web } else { true }
+    }
+
+    // Answers an agent's request with `status`, a code and its phrase, and `body`.
+    fn agent_reply(mut self, i: usize, status: str, body: Doc?, more: String = "") {
+        let text = if let b = body { "{b}" } else { String() }
+        let kind = if body == none { "" } else { "content-type: application/json\r\n" }
+        let ends = if self.clients[i].last { "connection: close\r\n" } else { "" }
+        self.net.write(self.clients[i].conn, "HTTP/1.1 {status}\r\n{kind}{ends}cache-control: no-store\r\n{more}content-length: {text.len()}\r\n\r\n{text}".to_bytes())
+        self.clients[i].used_at = self.now()
+        if self.clients[i].last { self.close(i) }
+    }
+
+    // As `agent_reply`, for a request that's refused before its body is read: the connection closes.
+    fn agent_refuse(mut self, i: usize, status: str, more: str = "") -> bool {
+        self.clients[i].last = true
+        self.agent_reply(i, status, none, more)
+        return true
+    }
+
+    // A request to `/mcp` whose head is `head`: whether it took it, which it can't until its body is in.
+    // The key and the origin are checked first, so nobody else's body is ever kept.
+    fn agent_request(mut self, i: usize, head: Head) -> bool {
+        let side = self.agents.copy() else return false
+        let given = head.get("authorization") ?? String()
+        let key = if given.to_lower_root().starts_with("bearer ") { java_trim(given["bearer ".len()..]) } else { String() }
+        let agent = agent_with(side.agents, key) else return self.agent_refuse(i, "401 Unauthorized", "www-authenticate: Bearer\r\n")
+        // A web page in a browser sends its origin, so none can reach the port unless it's allowed.
+        if let origin = head.get("origin") {
+            if origin.is_empty() or not self.origins.contains(origin) { return self.agent_refuse(i, "403 Forbidden") }
+        }
+        // One that asks on without reading its answers would fill the server's memory with them.
+        if self.net.queued(self.clients[i].conn) > AGENT_UNREAD_MAX {
+            // What was just answered hasn't been offered to the system yet.
+            self.net.flush()
+            if self.net.queued(self.clients[i].conn) > AGENT_UNREAD_MAX {
+                self.cut(i)
+                return true
+            }
+        }
+        // There's no stream to open with GET and no session to end with DELETE.
+        if head.method != "POST" { return self.agent_refuse(i, "405 Method Not Allowed", "allow: POST\r\n") }
+        let length = head.content_length else return self.agent_refuse(i, "411 Length Required")
+        if length > MCP_MAX { return self.agent_refuse(i, "413 Content Too Large") }
+        if let version = head.get("mcp-protocol-version") {
+            if not speaks(version) { return self.agent_refuse(i, "400 Bad Request") }
+        }
+        if self.clients[i].mode == Mode.Http {
+            var agents: usize = 0
+            for c in self.clients {
+                if c.mode == Mode.Agent { agents += 1 }
+            }
+            if agents >= AGENT_CLIENTS { return self.agent_refuse(i, "503 Service Unavailable") }
+            self.clients[i].mode = Mode.Agent
+            self.clients[i].used_at = self.now()
+        }
+        if self.readable(i) < head.used + length {
+            if head.http_11() and (head.get("expect") ?? String()).to_lower_root() == "100-continue" and not self.clients[i].continued {
+                self.clients[i].continued = true
+                self.net.write(self.clients[i].conn, String("HTTP/1.1 100 Continue\r\n\r\n").to_bytes())
+            }
+            return false
+        }
+        self.clients[i].continued = false
+        self.clients[i].last = not head.http_11() or head.has_token("connection", "close")
+        let body = self.clients[i].buf[head.used..head.used + length].copy()
+        self.consume(i, head.used + length)
+        match read_mcp(body, agent) {
+            McpRequest.Reply(status, answer) => self.agent_reply(i, if status == 200 { "200 OK" } else if status == 202 { "202 Accepted" } else { "400 Bad Request" }, answer),
+            McpRequest.Refused(id, call, why) => {
+                if let asking = self.log_call(id, call) { self.log_done(asking, some(why.copy())) }
+                self.agent_reply(i, "200 OK", some(mcp_answer(id, AgentAnswer.Failed(why))))
+            },
+            McpRequest.Call(id, call) => {
+                if let asking = self.log_call(id, call) {
+                    if self.open.len() >= AGENT_CALLS {
+                        let why = String("Too many calls are waiting, so nothing was done. Try again later")
+                        self.log_done(asking, some(why.copy()))
+                        self.agent_reply(i, "200 OK", some(mcp_answer(id, AgentAnswer.Failed(why))))
+                        return true
+                    }
+                    var numbered = call
+                    numbered.number = asking.call
+                    self.clients[i].asking = some(asking.call)
+                    self.open.push(asking)
+                    self.jobs.send(Job { conn: self.clients[i].conn.id(), client: self.clients[i].number, runs: [], agent: some(numbered) })
+                    self.game.wake()
+                } else {
+                    self.agent_reply(i, "200 OK", some(mcp_answer(id, AgentAnswer.Failed(String("The agent's log couldn't be written, so nothing was done")))))
+                }
+            },
+        }
+        return true
+    }
+
+    // The call of this number answered by the server's thread, with every secret in the answer hidden.
+    // Its connection may have closed since, and then it's only logged.
+    fn answered(mut self, call: u64, answer: AgentAnswer) {
+        let side = self.agents.copy() else return
+        var at: usize? = none
+        for k in 0..self.open.len() {
+            if self.open[k].call == call { at = some(k) }
+        }
+        let k = at else return
+        let asking = self.open.remove(k)
+        let shown = match answer {
+            AgentAnswer.Data(data) => AgentAnswer.Data(side.secrets.scrub(data)),
+            AgentAnswer.Failed(why) => AgentAnswer.Failed(side.secrets.scrub_text(why)),
+        }
+        var why: String? = none
+        if let AgentAnswer.Failed(w) = shown { why = some(w.copy()) }
+        self.log_done(asking, why)
+        for i in 0..self.clients.len() {
+            if self.clients[i].asking == some(call) {
+                self.clients[i].asking = none
+                if not self.clients[i].dropping { self.agent_reply(i, "200 OK", some(mcp_answer(asking.id, shown))) }
+                self.pump(i)
+                return
+            }
+        }
+    }
+
+    // Writes in the agent's log that it asks for a tool, before the tool runs. None where it can't be
+    // written, and then the tool mustn't run.
+    fn log_call(mut self, id: Doc, call: AgentCall) -> Asking? {
+        self.calls += 1
+        let text = "{call.arguments}"
+        let arguments = if text.len() > LOGGED_MAX { Doc.Str("{text.len()} bytes") } else { call.arguments.copy() }
+        let line = parse_doc(#"{"call":#{self.calls},"tool":#{Doc.Str(call.tool.copy())},"arguments":#{arguments}}"#)!
+        if not self.agent_line(call.agent, line) { return none }
+        return some(Asking { id: id.copy(), agent: call.agent.copy(), call: self.calls, from: self.now() })
+    }
+
+    // Writes in the agent's log how the call went, `why` it failed where it did.
+    fn log_done(mut self, asking: Asking, why: String?) {
+        let ms = (self.now() - asking.from) / 1000000
+        let error = if let w = why { #","error":#{Doc.Str(if w.len() > LOGGED_MAX { "{w.len()} bytes" } else { w.copy() })}"# } else { String() }
+        _ = self.agent_line(asking.agent, parse_doc(#"{"call":#{asking.call},"ok":#{why == none},"ms":#{ms}#{error}}"#)!)
+    }
+
+    // Whether the line could be written.
+    fn agent_line(mut self, agent: String, line: Doc) -> bool {
+        let side = self.agents.copy() else return false
+        if let err(e) = log_agent(side.logs, agent, unsafe { Timestamp.now() }, side.secrets.scrub(line)) {
+            self.log.log("Management", Level.Warn, "An agent's log couldn't be written: {e}")
+            return false
         }
         return true
     }
@@ -1100,6 +1353,19 @@ impl Serving {
     }
 }
 
+// When a connection that's said nothing for too long is closed: one with no handshake after
+// vanilla's 10 seconds, and an agent's between its requests, or while it doesn't read the last of its
+// answers. None for one that may stay.
+fn deadline_of(c: Client) -> u64? {
+    if c.mode == Mode.Agent and c.dropping { return some(c.used_at + AGENT_IDLE_NS) }
+    if c.dropping or c.asking != none { return none }
+    return match c.mode {
+        Mode.Http => some(c.connected_at + HANDSHAKE_TIMEOUT_NS),
+        Mode.Agent => some(c.used_at + AGENT_IDLE_NS),
+        _ => none,
+    }
+}
+
 // Checks `bytes` as the next piece of a message as Netty's `Utf8Validator` checks it, frame by
 // frame: a sequence cut short at this frame's end stands in `state` for the next frame. Where
 // `whole` is true, the message ends here and no sequence may be left incomplete.
@@ -1201,6 +1467,11 @@ pub struct Head {
 }
 
 impl Head {
+    // Its URI without a query.
+    fn path(self) -> String {
+        return if let (before, _) = self.uri.split_once("?") { before.copy() } else { self.uri.copy() }
+    }
+
     /// The first value of the header `name`, in lower case, in any case.
     pub fn get(self, name: str) -> String? {
         for (k, v) in self.headers {

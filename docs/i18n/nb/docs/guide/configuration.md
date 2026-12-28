@@ -296,6 +296,22 @@ Plugins med rettigheten `web` kan ha nettsider, for eksempel et kart, på adress
 - **Omstart:** Når `crash-keep-players` er på, holder sidene seg oppe gjennom et krasj og en hot restart på Linux og macOS. Ellers blir åpne sider brutt, og nettleserne må koble til på nytt.
 - **Windows:** Sider på porten til spillet kan måtte vente på en tick som tar lang tid. Med `plugin-web-bind` slipper de det.
 
+### KI-agenter {#ai-agents}
+
+Med `agent-tools=true` kan KI-agenter som Claude Code og Codex bruke serveren over MCP, hver med sin egen nøkkel. Det er av som standard.
+
+1. Sett `agent-tools=true` og start på nytt. Loggen sier hvor agentene kobler til: `http://localhost:25585/mcp`, eller på `management-server-port` hvis du har satt en.
+2. Skriv `agents add <name> <level>` i konsollen. Nøkkelen skrives til `agents/<name>.key`.
+3. Gi agenten adressen, og nøkkelen som bearer-token: `Authorization: Bearer <key>`.
+
+Nivået er `look`, `play` eller `full`. Foreløpig finnes det bare verktøy for `look`, og dem har alle nivåene: hvordan det går med serveren, og hvem som er på. De endrer ingenting.
+
+- **Hvem som kan koble til:** Bare programmer på denne maskinen. Skal andre slippe til, setter du `management-server-host` til en adresse de når, og `management-server-tls-keystore` til sertifikatet ditt. Uten TLS kan ikke agenter koble til der.
+- **Når administrasjonsserveren er på:** Agentene bruker adressen og porten dens. Sett `management-server-port`, for 0 velger en ny ved hver oppstart.
+- **Logg:** Det hver agent gjør, står i `logs/agents/<name>.log`.
+- **Hemmeligheter:** Agenter ser aldri passord eller nøkler. Tekst som spillere har skrevet, er merket som deres, så en agent kan skille den fra din.
+- **Fjerne en:** `agents remove <name>`. Nøkkelen slutter å virke med en gang.
+
 ### Pluginkatalogen {#the-plugin-directory}
 
 `update --plugins` henter en signert nøkkelliste og en indeks fra en pluginkatalog. Den oppdaterer installerte `.calcite`-pakker som finnes i indeksen til nyere godkjente utgaver, selv om serverprogrammet er oppdatert. Før installasjonen kontrollerer den at ID, versjon og SHA-256 stemmer nøyaktig med det som er godkjent. `--force` omgår ikke kravet om godkjenning. Hvis katalogen har trukket tilbake en installert utgave, får du beskjed, men utgaven blir liggende. En plugin som kjører, lastes inn på nytt med en gang hvis den kan det. Ellers kjører den gamle versjonen til neste omstart. Serveren starter bare på nytt av seg selv når Calcite også er oppdatert. Planlagte oppdateringer installerer aldri plugins. [`/plugin`](installing-plugins.md) installerer bare fra den offisielle katalogen.

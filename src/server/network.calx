@@ -219,7 +219,7 @@ import server.chat.{Chain, ChatMessage, LastSeenValidator, MOST_PENDING, Message
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, GenDiag, IoDiag, Loaded, Proto, SavedChunk, Whole as ChunkWhole}
 import server.contain.{Budget, CODEC_MARKER, PACKET_MARKER, PARSE_MARKER, Site, contained_report}
 import server.chunks.{ChunkSender, Chunks, Next, Spiral, VANILLA_VIEW, chunks_held, column, in_view}
-import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk, ProfileAction, ComputeFrom, TestAction, TestNear, TestPick, DebugAction, ProfileAsk, TickAction, WhitelistAction, SOUND_SOURCES, PostEffectAction, CLONE_MOVE, CLONE_NORMAL, CloneFilter, ADVANCEMENT_EVERYTHING, ADVANCEMENT_FROM, ADVANCEMENT_THROUGH, ADVANCEMENT_UNTIL, BossBarAction, Condition, DamageFrom, DataAction, ForceLoadAction, DataPackAction, PackPlace, ItemAction, ItemFrom, ItemTarget, SlotsGiven, DataHow, DataSource, DataTarget, Destination, ExecuteEnd, ExecuteStep, Facing, Failure, FunctionArgs, ScheduleAction, TimeAction, GAMEMASTERS, NumberFormatGiven, OWNERS, Parsed, PregenCommand, ScoreboardAction, StoreTarget, TeamAction, TeamChange, TitleAction, WaypointAction, BorderAction, LootSource, LootTarget, LootTool, DialogAction, ParticleGiven, StopwatchAction, SAVE_ALL, SAVE_FLUSH, SAVE_OFF, TriggerChange, WeatherKind, failure_context, full_tree_for, registry_resource_names, help_node, parse_in, signable_in, tree, usage}
+import server.commands.{AgentsAsk, RestartAsk, UpdateAsk, UpgradeAsk, ProfileAction, ComputeFrom, TestAction, TestNear, TestPick, DebugAction, ProfileAsk, TickAction, WhitelistAction, SOUND_SOURCES, PostEffectAction, CLONE_MOVE, CLONE_NORMAL, CloneFilter, ADVANCEMENT_EVERYTHING, ADVANCEMENT_FROM, ADVANCEMENT_THROUGH, ADVANCEMENT_UNTIL, BossBarAction, Condition, DamageFrom, DataAction, ForceLoadAction, DataPackAction, PackPlace, ItemAction, ItemFrom, ItemTarget, SlotsGiven, DataHow, DataSource, DataTarget, Destination, ExecuteEnd, ExecuteStep, Facing, Failure, FunctionArgs, ScheduleAction, TimeAction, GAMEMASTERS, NumberFormatGiven, OWNERS, Parsed, PregenCommand, ScoreboardAction, StoreTarget, TeamAction, TeamChange, TitleAction, WaypointAction, BorderAction, LootSource, LootTarget, LootTool, DialogAction, ParticleGiven, StopwatchAction, SAVE_ALL, SAVE_FLUSH, SAVE_OFF, TriggerChange, WeatherKind, failure_context, full_tree_for, registry_resource_names, help_node, parse_in, signable_in, tree, usage}
 import server.command_safety.{FunctionSafety, analyze_functions, analyze_rollback}
 import server.config.{CRASH_MESSAGE_BACK, RESTART_BACK, RESTART_FAILED, RESTART_MISSING, RESTART_REJOIN, RESTART_START}
 import server.client_ids.{client_block_state, client_entity_type, client_explosion, client_falling_body, client_menu_slot, client_offers, client_packet, filter_metadata, mapped, mapped_chunks, plain_chunk, shares_view, view_only}
@@ -279,6 +279,10 @@ import server.status.{PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter, apply_mask, chat_mask_tag, plugin_chat_mask}
 import server.play.{environment_with, with_card, World, WorldState, block_states, component_of as text_of, damage_types_of, entity_tag_kinds, entity_tag_names, natural_source, poi_tag_bits, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
 import server.entity_io.{DecodedEntityChunk, EntityDone, EntityIoDiag, EntityJobs, decode_entity_chunk}
+import server.agent_mcp.{AgentAnswer}
+import server.agent_tools.{run_agent_call}
+import server.agents.{AGENTS_MAX, AgentProblem, Agents}
+import server.i18n.{cmd_agents_added, cmd_agents_bad_name, cmd_agents_disk, cmd_agents_none, cmd_agents_off, cmd_agents_recording, cmd_agents_removed, cmd_agents_taken, cmd_agents_too_many, cmd_agents_unknown}
 import server.alloc_trim.{BgTrim, idle_pool}
 import server.entity_regions.{EntityRegions, RegionTally}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
@@ -12804,6 +12808,12 @@ pub struct Network {
     activity_at: u64? = none
     status_sent: String = String()
     mode_setting: GameType = GameType.Survival
+    // The AI agents that may use the server (CAL-3518), none with `agent-tools` off; why their file
+    // can't be read, where it can't; and what reaches the thread that serves them.
+    agents: Agents? = none
+    agents_broken: String? = none
+    agents_to: Sender<ToManagement>? = none
+    agents_waker: Waker? = none
     see_stamps: Box<SeeStamps>? = none
 }
 
@@ -134141,6 +134151,12 @@ impl Network {
                 }
             },
             // Calcite's own: what crashed the server, kept out of the world (CAL-1045).
+            Parsed.Agents(ask) => {
+                match self.agents_command(source, ask) {
+                    ok(r) => result = r,
+                    err(f) => done = some(f),
+                }
+            },
             Parsed.QuarantineList => {
                 let lines = self.quarantine_lines_in(self.source_locale(source))
                 for line in lines {
@@ -181327,11 +181343,82 @@ impl Network {
         self.tell_management(ToManagement.Ready)
     }
 
-    /// The management server's to close, as `onServerExit` stops it.
+    /// The management server's to close, as `onServerExit` stops it, and the agents' side with it.
     pub fn close_management(mut self) {
+        if self.management == none { self.tell_agents(ToManagement.Stop) }
         self.tell_management(ToManagement.Stop)
         self.management = none
         self.management_waker = none
+        self.agents_to = none
+        self.agents_waker = none
+    }
+
+    // --- AI agents (CAL-3518) ---
+
+    /// `agent-tools` is on: the agents there are, or why their file can't be read.
+    pub fn set_agents(mut self, agents: own Agents?, why: own String?) {
+        self.agents = agents
+        self.agents_broken = why
+    }
+
+    /// What reaches the thread that serves the agents.
+    pub fn reach_agents(mut self, to: own Sender<ToManagement>, waker: Waker) {
+        self.agents_to = some(to)
+        self.agents_waker = some(waker)
+    }
+
+    fn tell_agents(mut self, m: own ToManagement) {
+        let kept = self.agents_to.take() else return
+        var to = kept
+        to.send(m)
+        self.agents_to = some(to)
+        if let w = self.agents_waker { w.wake() }
+    }
+
+    // `/agents`: how many agents there are, or 1 for a change, or why there was none.
+    fn agents_command(mut self, source: Source, ask: AgentsAsk) -> i32 ! Failure {
+        let loc = self.source_locale(source)
+        if self.taped() { fail Failure.alone(Component.literal(cmd_agents_recording(loc))) }
+        if let why = self.agents_broken { fail Failure.alone(Component.literal(cmd_agents_disk(loc, why))) }
+        let held = self.agents.take() else fail Failure.alone(Component.literal(cmd_agents_off(loc)))
+        var agents = held
+        var problem: AgentProblem? = none
+        var named = String()
+        var result = 1
+        match ask {
+            AgentsAsk.List => {
+                result = i32.wrap(agents.list.len())
+                for a in agents.list { self.success(source, Component.literal("{a.name}: {a.level.name()}"), false) }
+                if agents.list.is_empty() { self.success(source, Component.literal(cmd_agents_none(loc)), false) }
+            },
+            AgentsAsk.Add(name, level) => {
+                named = name.copy()
+                match agents.add(name, level, self.clock.unix_ms) {
+                    ok(path) => self.success(source, Component.literal(cmd_agents_added(loc, name, level.name(), path)), true),
+                    err(p) => problem = some(p),
+                }
+            },
+            AgentsAsk.Remove(name) => {
+                named = name.copy()
+                match agents.remove(name) {
+                    ok => self.success(source, Component.literal(cmd_agents_removed(loc, name)), true),
+                    err(p) => problem = some(p),
+                }
+            },
+        }
+        // Told even after a problem: a key can be gone with its file left behind.
+        self.tell_agents(ToManagement.Agents(agents.list.copy()))
+        self.agents = some(agents)
+        if let p = problem {
+            fail Failure.alone(Component.literal(match p {
+                AgentProblem.BadName => cmd_agents_bad_name(loc),
+                AgentProblem.Taken => cmd_agents_taken(loc, named),
+                AgentProblem.Unknown => cmd_agents_unknown(loc, named),
+                AgentProblem.TooMany => cmd_agents_too_many(loc, AGENTS_MAX),
+                AgentProblem.Disk(why) => cmd_agents_disk(loc, why),
+            }))
+        }
+        return result
     }
 
     // A reload or autosave runs inside the current tick. Give its global handlers the
@@ -181507,7 +181594,20 @@ impl Network {
 
     /// Requests a client sent, run on the server's thread as `MinecraftApi.submit` runs them, in
     /// order, with what each answered sent back; a notification any sent goes after.
+    ///
+    /// An agent's tool is answered instead where that's what it is, and isn't recorded, as it only
+    /// reads the server (CAL-3518).
     pub fn rpc_job(mut self, job: own Job) {
+        if let call = job.agent {
+            // The agents' side has stopped and logged it as not answered, so it mustn't run after all.
+            if self.agents_to == none { return }
+            // `/agents remove` may have run since the call was let in.
+            let kept = if let a = self.agents { a.named(call.agent) } else { none }
+            let may = if let a = kept { a.level == call.level and a.digest == call.digest } else { false }
+            let answer: AgentAnswer = if may { run_agent_call(self, call) } else { AgentAnswer.Failed(String("This agent's key was removed")) }
+            self.tell_agents(ToManagement.Answered(call.number, answer))
+            return
+        }
         let answers = self.rpc_answers(job.conn, job.client, job.runs)
         self.tell_management(ToManagement.Done(job.conn, answers))
     }

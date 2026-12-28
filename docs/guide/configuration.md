@@ -296,6 +296,22 @@ Plugins with the `web` capability can have web pages, such as a map, at the addr
 - **Restarts:** With `crash-keep-players` on, the pages stay up through a crash and a hot restart, on Linux and macOS. Without it, open pages are cut, and browsers have to connect again.
 - **Windows:** Pages on the game's port can be held up by a tick that takes long. With `plugin-web-bind` they aren't.
 
+### AI agents
+
+With `agent-tools=true`, AI agents such as Claude Code and Codex can use the server over MCP, each with a key of its own. It's off by default.
+
+1. Set `agent-tools=true` and restart. The log says where agents connect: `http://localhost:25585/mcp`, or on `management-server-port` if you've set one.
+2. Type `agents add <name> <level>` in the console. The key is written to `agents/<name>.key`.
+3. Give the agent the address, and the key as a bearer token: `Authorization: Bearer <key>`.
+
+The level is `look`, `play` or `full`. So far there are only tools for `look`, which every level has: how the server is doing and who's on. They change nothing.
+
+- **Who can connect:** Only programs on this computer. For others, set `management-server-host` to an address they can reach and `management-server-tls-keystore` to your certificate. Without TLS, agents can't connect there.
+- **With the management server on:** Agents use its address and port. Set `management-server-port`, as 0 picks a new one at each start.
+- **Log:** What each agent does is in `logs/agents/<name>.log`.
+- **Secrets:** Agents never see passwords or keys. Text that players wrote is marked as theirs, so an agent can tell it from yours.
+- **Removing one:** `agents remove <name>`. Its key stops working at once.
+
 ### The plugin directory
 
 `update --plugins` fetches a signed key list and index from a plugin directory. It updates installed `.calcite` bundles known to that index to newer approved releases, even if the server binary is current. It verifies the exact approved ID, version, and SHA-256 before installing. `--force` does not bypass approval. An installed release the directory has withdrawn since is reported, and left in place. A plugin that's running is reloaded live where it can be, and otherwise its old version runs until the next restart. The server restarts by itself only when Calcite is updated too. Scheduled updates never install plugins. [`/plugin`](installing-plugins.md) installs only from the official directory.
