@@ -8,7 +8,9 @@
 /// section's key as `SectionPos.asLong` packs it.
 module test.poi
 
+import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
 import random.legacy.{LegacyRandom}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.registries.{Registries}
@@ -72,8 +74,166 @@ fn make_saved_poi_chunk(fmt: PoiFormat, records: List<PoiRecord>) -> Tag {
     return PoiChunk { min_section: -4, sections: sections }.write(fmt)
 }
 
+// A section containing a 9 by 9 floor of barrels changes saved order on its
+// first reload. Vanilla writes the new order even though no tickets changed.
+fn loaded_order(fmt: PoiFormat) {
+    var barrels = List<PoiRecord>()
+    for z in 4..13 {
+        for x in 4..13 {
+            barrels.push(PoiRecord { pos: at(x, 160, z), kind: 5u32, free_tickets: 1 })
+        }
+    }
+    let Tag.Compound(tag) = make_saved_poi_chunk(fmt, barrels) else panic("barrel section")
+    var lines = List<Entry>()
+    let pos = ChunkPos { x: 0, z: 0 }
+    var future = tag.copy()
+    future.insert("DataVersion", Tag.Int(DATA_VERSION + 1))
+    future.insert("extra", Tag.Int(7))
+    var newer = Pois.new(-4, 24)
+    newer.load(pos, some(PoiChunk.read(fmt, -4, 24, future, mut lines)))
+    check("{newer.has_dirty()} {lines.len()}", "false 0", "do not downgrade a newer POI file to reorder records")
+
+    var read = Pois.new(-4, 24)
+    read.load(pos, some(PoiChunk.read(fmt, -4, 24, tag, mut lines)))
+    check("{read.take_dirty_at(pos)}", "true", "save the reloaded order")
+    let chunk = read.chunk(pos)
+    let section = chunk.sections[14].copy() ?? panic("missing barrel section")
+    let after = section.records()
+    check("{after.len()} {places([after[0], after[80]])}", "81 5,160,4 11,160,9 ", "reloaded barrel records")
+
+    // The first block has key zero and always leads the saved list.
+    let a = PoiRecord { pos: at(0, 64, 0), kind: u32.wrap(HOME), free_tickets: 1 }
+    let b = PoiRecord { pos: at(2, 64, 0), kind: u32.wrap(HOME), free_tickets: 1 }
+    let Tag.Compound(same) = make_saved_poi_chunk(fmt, [b, a]) else panic("bed section")
+    let clean = PoiChunk.read(fmt, -4, 24, same, mut lines)
+    var unchanged = Pois.new(-4, 24)
+    unchanged.load(pos, some(clean))
+    check("{unchanged.has_dirty()} {lines.len()}", "false 0", "skip an unchanged section with the zero key")
+}
+
+// The decoder reports an unknown record but still loads the rest of
+// this valid section. Repair it only for a version we can write.
+fn saved_version(fmt: PoiFormat) {
+    let pos = ChunkPos { x: 0, z: 0 }
+    for version in [DATA_VERSION - 1, DATA_VERSION, DATA_VERSION + 1] {
+        let root = parse_compound("\{DataVersion:{version},Sections:\{\"4\":\{Valid:1b,Records:[\{pos:[I;1,64,0],type:\"minecraft:home\"\},\{pos:[I;2,64,0],type:\"test:new_poi\"\}]\}\}\}")!
+        let Tag.Compound(fields) = root else panic("POI compound")
+        var lines = List<Entry>()
+        let loaded = PoiChunk.read(fmt, -4, 24, fields, mut lines)
+        check("{lines.len()}", "1", "report the unknown POI")
+        var read = Pois.new(-4, 24)
+        read.load(pos, some(loaded))
+        let section = read.chunk(pos).sections[8].copy() ?? panic("a known POI was lost")
+        check("{section.records().len()} {section.valid}", "1 true", "keep the known POI")
+        check("{read.take_dirty_at(pos)}", "{version <= DATA_VERSION}", "only rewrite versions we can save")
+    }
+}
+
+// Each position hashes to slot 31 in the section's 32-slot table and bin 2
+// in its type's 16-bin map. Saving reverses these two records. Evicting the
+// chunk within a session must not change which unclaimed site wins a tie.
+fn poi_reload_order() {
+    let fmt = test_poi_format()
+    let chunk = ChunkPos { x: 0, z: 0 }
+    let center = at(0, 68, 6)
+    check(fmt.types.name(5u32), "minecraft:fisherman", "barrel type")
+    var got = String()
+    var want = String()
+    for kind in [HOME, 5] {
+        let a = PoiRecord { pos: at(0, 66, 4), kind: u32.wrap(kind), free_tickets: 1 }
+        let b = PoiRecord { pos: at(0, 70, 8), kind: u32.wrap(kind), free_tickets: 1 }
+        for reverse in [false, true] {
+            let order = if reverse { [b, a] } else { [a, b] }
+            var disk = make_saved_poi_chunk(fmt, [order[0], order[1]])
+            var lines = List<Entry>()
+            var read = Pois.new(-4, 24)
+            let Tag.Compound(first) = disk.copy() else panic("missing first section")
+            read.load(chunk, some(PoiChunk.read(fmt, -4, 24, first, mut lines)))
+            let before = read.nearest(wanting([kind]), center) ?? panic("no site before eviction")
+            // Flush only if the real unload path would have written anything.
+            let dirty = read.take_dirty_at(chunk)
+            if dirty {
+                disk = read.chunk(chunk).write(fmt)
+            }
+            assert(read.unload(chunk) and not read.knows(chunk), "the clean section was not evicted")
+            let Tag.Compound(second) = disk else panic("missing reloaded section")
+            read.load(chunk, some(PoiChunk.read(fmt, -4, 24, second, mut lines)))
+            let after = read.nearest(wanting([kind]), center) ?? panic("no site after eviction")
+            let taken = read.take(wanting([kind]), none, center, 3) ?? panic("no ticket after eviction")
+            assert(lines.is_empty(), "POI reload reported a problem")
+            let initial = order[1].pos
+            assert(before.pos == initial, "the two colliding records did not load in file order")
+            got.push_str("{after.pos.y}/{taken.y} ")
+            want.push_str("{initial.y}/{initial.y} ")
+        }
+    }
+    check(got, want, "nearest site and claimed ticket after POI eviction")
+}
+
+// Exercise stale session hints with an external reorder or a ticket edit.
+// The file is authoritative even where it describes the same two positions.
+fn order_checks(fmt: PoiFormat) {
+    let chunk = ChunkPos { x: 0, z: 0 }
+    let center = at(0, 68, 6)
+    let a = PoiRecord { pos: at(0, 66, 4), kind: u32.wrap(HOME), free_tickets: 1 }
+    let b = PoiRecord { pos: at(0, 70, 8), kind: u32.wrap(HOME), free_tickets: 1 }
+    for mode in 0..4 {
+        let Tag.Compound(original) = make_saved_poi_chunk(fmt, [a, b]) else panic("no original file")
+        var lines = List<Entry>()
+        var read = Pois.new(-4, 24)
+        read.load(chunk, some(PoiChunk.read(fmt, -4, 24, original, mut lines)))
+        assert(read.take_dirty_at(chunk), "the order change was not saved")
+        let saved = read.chunk(chunk).write(fmt)
+        assert(read.unload(chunk), "first unload failed")
+        var disk = saved
+        if mode == 1 {
+            disk = make_saved_poi_chunk(fmt, [a, b])
+        } else if mode == 2 {
+            var taken = b
+            taken.free_tickets = 0
+            disk = make_saved_poi_chunk(fmt, [taken, a])
+        } else if mode == 3 {
+            var changed = b
+            changed.kind = 5u32
+            disk = make_saved_poi_chunk(fmt, [changed, a])
+        }
+        let Tag.Compound(next) = disk else panic("no second file")
+        read.load(chunk, some(PoiChunk.read(fmt, -4, 24, next, mut lines)))
+        let second = read.record_at(b.pos) ?? panic("missing site after reload")
+        assert(lines.is_empty() and read.has_dirty() == (mode != 0), "unexpected rewrite on reload {mode}")
+        assert(second.free_tickets == (if mode == 2 { 0 } else { 1 }), "stale ticket")
+        assert(second.kind == (if mode == 3 { 5u32 } else { b.kind }), "stale type")
+        let near = read.nearest(wanting([HOME]), center) ?? panic("missing bed")
+        assert(near.pos == (if mode < 2 { b.pos } else { a.pos }), "wrong first bed {mode}")
+        if mode == 0 {
+            // A real claim and release must still save and survive a second eviction.
+            assert(read.take(wanting([HOME]), none, center, 3)! == b.pos)
+            assert(read.release(b.pos)!)
+            assert(read.take_dirty_at(chunk))
+            let Tag.Compound(again) = read.chunk(chunk).write(fmt) else panic("no third file")
+            assert(read.unload(chunk))
+            read.load(chunk, some(PoiChunk.read(fmt, -4, 24, again, mut lines)))
+            let last = read.nearest(wanting([HOME]), center) ?? panic("no bed on third load")
+            assert(last.pos == b.pos and not read.has_dirty())
+        }
+    }
+
+    // Duplicate records of the same type keep the first ticket count without
+    // a diagnostic. Normalizing the list is a repair, not an order-only save.
+    let root = parse_compound("\{DataVersion:{DATA_VERSION},Sections:\{\"4\":\{Valid:1b,Records:[\{pos:[I;0,66,4],type:\"minecraft:home\",free_tickets:1\},\{pos:[I;0,66,4],type:\"minecraft:home\"\}]\}\}\}")!
+    let Tag.Compound(duplicate) = root else panic("duplicate POI fixture")
+    var lines = List<Entry>()
+    var read = Pois.new(-4, 24)
+    read.load(chunk, some(PoiChunk.read(fmt, -4, 24, duplicate, mut lines)))
+    let homes = read.in_chunk(wanting([HOME]), chunk, Occupancy.Any)
+    assert(homes.len() == 1 and homes[0].free_tickets == 1)
+    assert(lines.is_empty() and read.take_dirty_at(chunk))
+}
+
 fn on_demand_disk_load() {
     let fmt = test_poi_format()
+    loaded_order(fmt)
+    saved_version(fmt)
     check(fmt.types.name(u32.wrap(LIGHTNING_ROD)), "minecraft:lightning_rod", "saved lightning rod type")
     check(fmt.types.name(u32.wrap(TEST_INSTANCE)), "minecraft:test_instance", "saved test instance type")
     var disk = Map<i64, Tag>()
@@ -565,6 +725,8 @@ pub fn main() {
     check("{bells.sections_to_village(0, 0, 0)}", "7", "a claimed bed a village where `#village` is the bell's alone")
     refreshed_order()
     searches_miss_nothing()
+    poi_reload_order()
+    order_checks(test_poi_format())
     on_demand_disk_load()
     println("ok")
 }

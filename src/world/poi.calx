@@ -14,7 +14,7 @@ module world.poi
 import nbt.tag.{Tag}
 import server.log.{Entry}
 import server.pool_use.{TickWaits, WAIT_READ}
-import storage.poi.{PoiChunk, PoiFormat, PoiRecord, PoiSection}
+import storage.poi.{PoiChunk, PoiFormat, PoiOrderRow, PoiRecord, PoiSection}
 import world.chunk.{Chunk}
 import world.pos.{BlockPos, ChunkPos}
 import worldgen.facts.{Facts}
@@ -139,6 +139,16 @@ pub fn scan(f: Facts, chunk: Chunk, pos: ChunkPos) -> List<Scanned> {
     return out
 }
 
+// Bound this session's order information. Each record costs one 12-byte
+// row. Charge eight extra units per section for the map and its small lists.
+// Keep existing hints when full and skip further order-only writes.
+const ORDER_LIMIT: usize = 65536
+
+struct SavedOrder {
+    cost: usize
+    rows: List<PoiOrderRow> = List<PoiOrderRow>()
+}
+
 /// A level's points of interest.
 pub struct Pois {
     /// The lowest section and how many there are, the level's height.
@@ -160,6 +170,9 @@ pub struct Pois {
     /// `dirtyChunks`, a `LongLinkedOpenHashSet`, keeps them.
     dirty: List<ChunkPos> = List<ChunkPos>()
     dirty_set: Set<i64> = Set<i64>()
+    // A reservation while loaded. Only an evicted section needs the rows.
+    orders: Map<i64, SavedOrder> = Map<i64, SavedOrder>()
+    order_cost: usize = 0
     /// The sections that are a village's centers, `isVillageCenter`, each holding a record of a
     /// `#village` type with a ticket taken; those of them whose sections near have been counted;
     /// and each section that's been within 5 of a center as the distances were run, which
@@ -337,6 +350,13 @@ impl Pois {
         self.empty_read.remove(k)
         for i in 0..self.sections {
             let key = section_key(pos.x, self.min_section + i, pos.z)
+            if not self.orders.is_empty() and self.orders.contains(key) {
+                let rows = match self.stored[key] {
+                    some(s) => s.saved_order(),
+                    none => List<PoiOrderRow>(),
+                }
+                self.orders[key].rows = rows
+            }
             _ = self.stored.remove(key)
         }
         return true
@@ -388,11 +408,17 @@ impl Pois {
         return -1
     }
 
+    fn forget_order(mut self, key: i64) {
+        if self.orders.is_empty() { return }
+        if let saved = self.orders.remove(key) {
+            self.order_cost -= saved.cost
+        }
+    }
+
     /// `unpackChunk`: the chunk at `pos`'s sections as `chunk` holds them, read from its `poi`
     /// file, or none for a chunk with no file, unless they're known already. A chunk is marked
-    /// dirty only when its data version was upgraded, corrupt/clashing entries were repaired, or
-    /// a section is not yet valid (`!section.valid`), so reloading an already-valid evicted chunk
-    /// from `poi/` never triggers redundant disk writes (CAL-593).
+    /// dirty on a version upgrade, a repair, a change in record order or an invalid section.
+    /// Reloading a valid chunk with the same record order needs no write (CAL-593).
     pub fn load(mut self, pos: ChunkPos, chunk: PoiChunk?) {
         self.unavailable.remove(pos.pack())
         if self.loaded.contains(pos.pack()) {
@@ -403,6 +429,12 @@ impl Pois {
             some(c) => c.upgraded,
             none => false,
         }
+        let current = match chunk {
+            some(c) => c.current_file,
+            none => false,
+        }
+        var pending = List<(i64, usize)>()
+        var needed: usize = 0
         for i in 0..self.sections {
             let key = section_key(pos.x, self.min_section + i, pos.z)
             var section: PoiSection? = none
@@ -411,17 +443,46 @@ impl Pois {
                     section = c.sections[usize.wrap(i)].copy()
                 }
             }
+            var reused = false
+            if not self.orders.is_empty() and self.orders.contains(key) {
+                var restored: PoiSection? = none
+                if current {
+                    if let s = section {
+                        restored = s.restore_order(self.orders[key].rows, pos.x, self.min_section + i, pos.z)
+                    }
+                }
+                if let back = restored {
+                    section = some(back)
+                    self.orders[key].rows = List<PoiOrderRow>()
+                    reused = true
+                } else {
+                    self.forget_order(key)
+                }
+            }
             // A section with no data isn't kept: what `stored` hasn't of a chunk `loaded` holds
             // has none (CAL-573).
             if let s = section {
                 if upgraded or not s.valid {
                     self.set_dirty(pos)
+                } else if current and not reused and s.changes_order(pos.x, self.min_section + i, pos.z) {
+                    let cost = s.len() + 8usize
+                    pending.push((key, cost))
+                    needed += cost
                 }
                 self.stored.insert(key, some(s))
                 self.holding.insert(pos.pack())
                 // `onSectionLoad`.
                 self.recheck(key)
             }
+        }
+        // A save writes the whole chunk. Reserve space for every affected
+        // section together so an eviction cannot change a later search.
+        if needed != 0 and self.order_cost + needed <= ORDER_LIMIT {
+            self.order_cost += needed
+            for (key, cost) in pending {
+                self.orders.insert(key, SavedOrder { cost: cost })
+            }
+            self.set_dirty(pos)
         }
     }
 
@@ -445,6 +506,7 @@ impl Pois {
                     continue
                 }
                 var fixed = section
+                self.forget_order(key)
                 fixed.refresh(if s.may { s.points.copy() } else { List<PoiRecord>() })
                 self.stored.insert(key, some(fixed))
                 self.set_dirty(pos)
@@ -552,6 +614,7 @@ impl Pois {
         self.stored.insert(key, some(section))
         self.holding.insert(chunk.pack())
         if added {
+            self.forget_order(key)
             self.set_dirty(chunk)
             self.recheck(key)
         }
@@ -574,6 +637,7 @@ impl Pois {
         let removed = section.remove(pos, mut lines)
         self.stored.insert(key, some(section))
         if removed {
+            self.forget_order(key)
             self.set_dirty(pos.chunk())
             self.recheck(key)
         }
