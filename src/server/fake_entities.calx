@@ -8,9 +8,16 @@
 /// have that ID, as only one whose ID wrapped past 2^31 or a plugin's own packet could, it's
 /// removed and sent again with a moved one, this connection's own, so the real one shows as it
 /// would; and one spawned while a real entity has its ID is spawned with a moved one.
+///
+/// A client makes a player only of one it has the profile of, so a fake player's is sent just
+/// before it, unlisted, and taken back once it's gone, by the fake entity's own UUID, which no
+/// real player has.
 module server.fake_entities
 
+import auth.profile.{ProfileProperty}
+import java.uuid.{Uuid}
 import plugin.virtual.{MOVED_FIRST, MOVED_LAST}
+import protocol.play.{ADD_PLAYER, PlayerEntry, PlayerInfo}
 import protocol.wire.{Writer}
 import world.entity_data.{EntityData}
 import world.item_tracker.{lp_vec3, pack_degrees}
@@ -20,6 +27,17 @@ import world.item_tracker.{lp_vec3, pack_degrees}
 // may be spawned over one. With the at most `MAX_SEEN_ENTITIES` spawned, it keeps most of the
 // moved IDs free.
 const MOST_TAKEN: usize = 4096
+
+/// The UUID of the fake entity with the ID `eid` in the plugins' pool.
+pub fn fake_uuid(eid: i32) -> Uuid {
+    return Uuid.new(0, i64(eid))
+}
+
+/// A fake player's profile: its name and its skin, none for the default one.
+pub struct FakeProfile {
+    pub name: String
+    pub skin: ProfileProperty? = none
+}
 
 /// One fake entity as a connection's shown it.
 pub struct ShownEntity {
@@ -44,9 +62,27 @@ pub struct ShownEntity {
     pub display: bool = false
     pub spawned: bool = false
     pub camera: bool = false
+    /// Its profile where it's a player.
+    pub profile: Shared<FakeProfile>? = none
 }
 
 impl ShownEntity {
+    /// What its client is told of it before its spawn packet where it's a player: its profile
+    /// alone, so it isn't in the tab list.
+    pub fn player_info(self) -> PlayerInfo? {
+        let p = self.profile else return none
+        var properties = List<ProfileProperty>()
+        if let skin = p.value.skin { properties.push(skin.copy()) }
+        return some(PlayerInfo { actions: ADD_PLAYER, entries: [PlayerEntry { id: fake_uuid(self.eid), name: p.value.name.copy(), properties: properties }] })
+    }
+
+    /// Whether `other` has another profile, as a client keeps a player's as it was spawned.
+    pub fn other_profile(self, other: ShownEntity) -> bool {
+        let a = self.profile else return other.profile != none
+        let b = other.profile else return true
+        return a.value != b.value
+    }
+
     /// Its spawn packet's body, `ClientboundAddEntityPacket` after the ID: its UUID, type, where
     /// it is, still, which way it faces, its head as its body, and its data.
     pub fn add_body(self) -> List<u8> {
@@ -57,8 +93,7 @@ impl ShownEntity {
     /// numbers it.
     pub fn add_body_as(self, data: i32) -> List<u8> {
         var w = Writer.new()
-        w.i64(0)
-        w.i64(i64(self.eid))
+        w.uuid(fake_uuid(self.eid))
         w.varint(self.type_id)
         w.f64(self.x)
         w.f64(self.y)
@@ -98,6 +133,8 @@ pub struct FakeEntities {
     // The fake entities' IDs a real entity's spawned with on its client, till it's removed, which
     // none is spawned with: at most `MOST_TAKEN`, so with those spawned some moved ID is free.
     taken: Set<i32> = Set<i32>()
+    // The pool's IDs of the fake players no longer spawned whose profiles its client has still.
+    left: List<i32> = []
     /// The ID a fake entity's being spawned with, whose spawn isn't a real entity's.
     pub spawning: i32? = none
     /// Where the player was, and what their client had, as the objects were last checked: none
@@ -109,6 +146,27 @@ impl FakeEntities {
     /// Whether it shows nothing, as for every connection where no plugin made a fake entity.
     pub fn is_empty(self) -> bool {
         return self.objects.is_empty()
+    }
+
+    /// Whether there's nothing to send of it: no object shown, and no gone player's profile to
+    /// take back.
+    pub fn is_settled(self) -> bool {
+        return self.objects.is_empty() and self.left.is_empty()
+    }
+
+    /// Notes that its client may have the profile of the fake player `eid`, not spawned, as one a
+    /// hot restart carried may.
+    pub fn leave(mut self, eid: i32) {
+        self.left.push(eid)
+    }
+
+    /// The UUIDs of the fake players gone since this was last asked, whose profiles its client is
+    /// to be told to let go.
+    pub fn take_left(mut self) -> List<Uuid> {
+        var out = List<Uuid>()
+        for eid in self.left { out.push(fake_uuid(eid)) }
+        self.left.clear()
+        return out
     }
 
     /// Whether object `id` is shown.
@@ -138,8 +196,11 @@ impl FakeEntities {
 
     /// Keeps object `id` as `shown`, spawned or not.
     pub fn put(mut self, id: u64, shown: own ShownEntity) {
-        let was = if let old = self.objects.find(id) { if old.spawned { some(old.wire) } else { none } } else { none }
-        if let wire = was { _ = self.spawned.remove(wire) }
+        let was = if let old = self.objects.find(id) { if old.spawned { some((old.wire, old.eid, old.profile != none)) } else { none } } else { none }
+        if let (wire, eid, player) = was {
+            _ = self.spawned.remove(wire)
+            if player and not shown.spawned { self.left.push(eid) }
+        }
         if shown.spawned { self.spawned.insert(shown.wire, id) }
         self.objects.insert(id, shown)
         self.checked = none
@@ -150,6 +211,7 @@ impl FakeEntities {
         let old = self.objects.remove(id) else return none
         if not old.spawned { return none }
         _ = self.spawned.remove(old.wire)
+        if old.profile != none { self.left.push(old.eid) }
         return some(old.wire)
     }
 
@@ -169,13 +231,17 @@ impl FakeEntities {
             self.spawned.insert(s.wire, id)
         } else {
             _ = self.spawned.remove(s.wire)
+            if s.profile != none { self.left.push(s.eid) }
         }
     }
 
     /// Every object marked unspawned, as its client let its world go, as with a respawn, and no
     /// ID taken by a real entity.
     pub fn forget_all(mut self) {
-        for s in mut self.objects.values() { s.spawned = false }
+        for s in mut self.objects.values() {
+            if s.spawned and s.profile != none { self.left.push(s.eid) }
+            s.spawned = false
+        }
         self.spawned.clear()
         self.taken.clear()
         self.checked = none
@@ -247,6 +313,7 @@ impl FakeEntities {
         for s in mut self.objects.values() {
             if s.spawned and s.dim == some(dim) and s.chunk() == (cx, cz) {
                 s.spawned = false
+                if s.profile != none { self.left.push(s.eid) }
                 out.push(s.wire)
             }
         }
@@ -263,6 +330,7 @@ impl FakeEntities {
         let s = mut self.objects.find(id) else return none
         s.wire = moved
         s.spawned = false
+        if s.profile != none { self.left.push(s.eid) }
         self.checked = none
         return some(id)
     }

@@ -34,7 +34,7 @@ Ett anrops ändringar träder i kraft när det returnerar, och spelarna får dem
 | Sort | Är |
 | --- | --- |
 | `VIRTUAL_KIND_FAKE_BLOCK` | [Block](#fake-blocks) som visas i stället för de verkliga. |
-| `VIRTUAL_KIND_FAKE_ENTITY` | En [entitet](#fake-entities-and-holograms), visningsentiteter inräknade. |
+| `VIRTUAL_KIND_FAKE_ENTITY` | En [entitet](#fake-entities-and-holograms), visningsentiteter och [falska spelare](#fake-players) inräknade. |
 | `VIRTUAL_KIND_HOLOGRAM` | [Textrader](#fake-entities-and-holograms) som svävar på en position. |
 | `VIRTUAL_KIND_BOSS_BAR` | En [bossmätare](#virtual-hud). |
 | `VIRTUAL_KIND_SCOREBOARD` | En [sidopanel, ett lag eller poäng](#virtual-hud) i tab-listan eller under namn. |
@@ -186,7 +186,7 @@ Bara klienten ser ett falskt block. Servern fortsätter att använda det verklig
 
 ## Falska entiteter och hologram {#fake-entities-and-holograms}
 
-Ett falskt entitetsobjekt är en entitet av vilken typ som helst som en klient kan få skickad, utom en spelare eller en enderdrake. Ett hologram är en textvisning som vänder sig mot den som tittar på den, med sin text gjord av rader.
+Ett falskt entitetsobjekt är en entitet av vilken typ som helst som en klient kan få skickad, utom en enderdrake. Ett hologram är en textvisning som vänder sig mot den som tittar på den, med sin text gjord av rader.
 
 | Fält | Typ | Är |
 | --- | --- | --- |
@@ -198,12 +198,14 @@ Ett falskt entitetsobjekt är en entitet av vilken typ som helst som en klient k
 | `data` | Int | Bara falsk entitet. Spawnpaketets data, som ett fallande blocks tillstånds-id, som varje klient får skickat som den numrerar det tillståndet, som för ett verkligt fallande block. 0 om inget anges. |
 | `invisible` | Byte | Bara falsk entitet. 1 för osynlig, 0 om inte. |
 | `pose` | String | Bara falsk entitet. Dess pose, med sitt namn i gemener, som `"crouching"` eller `"sleeping"`. |
+| `name` | String | Bara [falsk spelare](#fake-players). Dess namn, 1 till 16 tecken. En falsk spelare måste ha ett. |
+| `skin` | Compound | Bara [falsk spelare](#fake-players). Dess skin, som `player_skin` ger det. Ett tomt är standardskinnet, som också används om inget anges. |
 | `lines` | Lista | Bara hologram. Varje rad en sträng eller en textkomponent, högst 256. |
 | `nbt` | Compound | Värden som entitetens sparade data har dem, från listan nedan. |
 
 `nbt` kan ange `CustomName`, `CustomNameVisible`, `Silent`, `NoGravity`, `Glowing` och `TicksFrozen` för alla typer. En block-, föremåls- eller textvisning kan också ange sina visningsfält (`transformation`, `billboard`, `brightness`, `view_range`, `shadow_radius`, `shadow_strength`, `width`, `height`, `glow_color_override`, `interpolation_duration`, `start_interpolation`, `teleport_duration`), och sina egna: `block_state`; `item` och `item_display`; eller `text`, `line_width`, `text_opacity`, `background`, `shadow`, `see_through`, `default_background` och `alignment`. En interaktion kan ange `width`, `height` och `response`. Ett värde läses som entitetens egen inläsning läser det, så ett som den inte kan läsa lämnas med sitt standardvärde. Ett holograms text kommer från dess `lines`, inte `nbt`.
 
-En uppdatering kan ange vilka av dessa fält som helst och behåller resten. Värden i `nbt` läggs till de som angetts tidigare. En ny `type` tar den typens räckvidd om inte `range` anges, och behåller bara de `nbt`-värden som alla typer kan ha. Varje spelare ser högst 4096 falska entiteter över alla pluginers objekt. Ett objekts fält, med dess rader och varje uppdaterings `nbt`-värden, tar högst 256 KiB, dess strängar högst 65535 byte vardera i Modified UTF-8, och dess listor och compounds högst 512 nivåer djupt som en hot restart för dem vidare, där en rad ligger fyra nivåer in och ett `nbt`-värde två. De räknas mot ett anrops 1048576 falska block som ett, och ett till för varje 16 byte. En plugins falska entiteter och hologram tar högst 32 MiB totalt, och ett skapande eller en uppdatering utöver det ger `denied`.
+En uppdatering kan ange vilka av dessa fält som helst och behåller resten. Värden i `nbt` läggs till de som angetts tidigare. En ny `type` tar den typens räckvidd om inte `range` anges, och behåller bara de `nbt`-värden som alla typer kan ha. En falsk spelares `name` och `skin` försvinner också. Varje spelare ser högst 4096 falska entiteter över alla pluginers objekt. Ett objekts fält, med dess rader och varje uppdaterings `nbt`-värden, tar högst 256 KiB, dess strängar högst 65535 byte vardera i Modified UTF-8, och dess listor och compounds högst 512 nivåer djupt som en hot restart för dem vidare, där en rad ligger fyra nivåer in och ett `nbt`-värde två. De räknas mot ett anrops 1048576 falska block som ett, och ett till för varje 16 byte. En plugins falska entiteter och hologram tar högst 32 MiB totalt, och ett skapande eller en uppdatering utöver det ger `denied`.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -223,11 +225,41 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 }
 ```
 
-En spelare får en falsk entitet som hen visas skickad när den är i en chunk som hens klient har, och inte längre bort i sidled än sin räckvidd eller hens renderingsavstånd, vilket som är minst, som för en verklig entitet. Den tas bort när den hamnar utanför det, och skickas igen när den kommer tillbaka. En förflyttning eller en ändring av dess värden skickas som sådan, och ett byte av typ eller värld tar bort den och skickar den igen.
+En spelare får en falsk entitet som hen visas skickad när den är i en chunk som hens klient har, och inte längre bort i sidled än sin räckvidd eller hens renderingsavstånd, vilket som är minst, som för en verklig entitet. Den tas bort när den hamnar utanför det, och skickas igen när den kommer tillbaka. En förflyttning eller en ändring av dess värden skickas som sådan, och ett byte av typ, värld, namn eller skin tar bort den och skickar den igen.
 
 Bara klienten ser en falsk entitet. Den rör sig inte, faller inte och låter inte av sig själv. Dess nätverks-id är negativt, så den tar aldrig eller delar ett med en verklig entitet. Om en plugins råa paket spawnar en verklig entitet med en falsk entitets id på en klient flyttas den falska till ett annat id på den klienten.
 
 Prenumerera på `virtual_interact` för att få attacker och användningar på dina egna spawnade falska entiteter. Händelsen ger spelaren, det virtuella objektets handtag och åtgärden. En användning inkluderar också handen, träffpositionen relativt entiteten och om spelaren höll smyg nedtryckt. De här tre värdena kommer från klienten. Ingen vanilla-åtgärd körs, och klick på en falsk entitet som tagits bort av en pluginomladdning ignoreras.
+
+## Falska spelare {#fake-players}
+
+En falsk entitet av typen `player` är en falsk spelare, till exempel en butiksägare. Det kräver Calcite 1.2. En äldre server svarar med `bad_argument`.
+
+```calx
+import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
+import calcite.kit.{Source, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+// Shows the player who ran the command a guard only they see, with their own skin.
+fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
+    let player = src.player() else fail AbiError { code: -1 }
+    var spec = LinkedMap<String, Tag>()
+    spec.insert(String("world"), Tag.String(String("overworld")))
+    spec.insert(String("type"), Tag.String(String("player")))
+    spec.insert(String("pos"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+    spec.insert(String("name"), Tag.String(String("Guard")))
+    spec.insert(String("skin"), try from_bytes(try ctx.player_skin(player)))
+    let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, to_bytes(Tag.Compound(spec)))
+    try ctx.virtual_show(o, player)
+    return o
+}
+```
+
+Den fungerar som andra falska entiteter, även när någon klickar på den. Den finns inte i tab-listan, och servern räknar den inte som en spelare. Klienten föreslår ändå namnet när någon skriver i chatten.
+
+Texten ovanför huvudet är dess `name`, inte `CustomName`. Vill du färga eller dölja texten, eller lägga till något före eller efter, skapar du ett [lag](#virtual-hud) med namnet i `members` och visar det för samma spelare. En falsk spelare med samma namn som en riktig delar lag med den, så ett prefix eller en färg på den ena syns även på den andra.
+
+Klienten visar bara skin som Mojang har signerat, så ange även `signature`. Utan den visas standardskinnet.
 
 ## Omladdningar och omstarter {#reloads-and-restarts}
 

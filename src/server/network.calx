@@ -123,7 +123,7 @@ import protocol.common.{ModListPayload, ServerboundCustomClickAction}
 import plugin.virtual_hud.{HudView}
 import protocol.play.{ClientboundTabList}
 import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
-import server.fake_entities.{FakeEntities, ShownEntity}
+import server.fake_entities.{FakeEntities, FakeProfile, ShownEntity}
 import server.shown_mobs.{ShownMob, as_shown, trimmed_entity, trims}
 import server.type_displays.{Anchor as DisplayAnchor, AnchorKey as DisplayKey, Models as DisplayModels, TypeDisplays}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
@@ -442,6 +442,7 @@ import world.placing.{PlaceFacts, Placement, bucket_stack, can_be_replaced, comp
 import world.anti_xray.{columns_near, look_ahead}
 import world.attributes.{AttributeAction, AttributeOutcome, Attributes, LUCK_ATTR_ID, Modifier, WAYPOINT_RECEIVE_RANGE_ID, WAYPOINT_TRANSMIT_RANGE_ID, attribute_command, Snapshot, attribute_id, attribute_id_str, broken, equip, operation_names, slot_names, sprint, stack_modifiers, unworn, update_player}
 import world.hopper_reach.{Shearable, Wearer}
+import world.mannequin.{ALL_LAYERS}
 import world.entity_data.{ABSORPTION, BLOCK_POS, BYTE, FALLING_START, HANGING_DIRECTION, PARROT_LEFT, PARROT_RIGHT, AIR_SUPPLY, FALL_FLYING, CUSTOM_NAME, ARROW_COUNT, STINGER_COUNT, ITEM_STACK, THROWN_ITEM, LIVING_FLAGS, FALL_FLYING_FLAG, ON_FIRE_FLAG, TICKS_FROZEN, CROUCHING, CROUCHING_FLAG, EntityData, HEALTH, INVISIBLE_FLAG, MAIN_HAND, MODE_CUSTOMISATION, NO_GRAVITY, POSE_ID, EMERGING, SCORE, SHARED_FLAGS, SILENT, SLEEPING, SLEEPING_POS, SPIN_ATTACK, SPRINTING_FLAG, STANDING, SWIMMING, SWIMMING_FLAG, Value, player_data}
 import world.player_status.{Status, food_step, heal, read_status, regeneration_step, set_health, write_status, xp_needed}
 import world.bone_meal.{BONE_MEAL_USE, Meal, grow_crop, grow_water_plant}
@@ -172091,7 +172092,7 @@ impl Network {
         if not self.fake_entities_shown { return }
         var any = false
         for slot in 0..self.connections.len() {
-            let shows = if let cx_cb_136569 = self.connections[slot] { let c = cx_cb_136569.value else panic("empty conn"); not c.fake_entities.is_empty() } else { false }
+            let shows = if let cx_cb_136569 = self.connections[slot] { let c = cx_cb_136569.value else panic("empty conn"); not c.fake_entities.is_settled() } else { false }
             if not shows { continue }
             any = true
             var con = self.take_conn(slot) else continue
@@ -172477,12 +172478,22 @@ impl Network {
                 con.virtual_borders.insert(id, b)
             } else if spec.entity != none {
                 let shown = self.fake_entity_shown(spec) else continue
+                if shown.profile != none { con.fake_entities.leave(shown.eid) }
                 con.fake_entities.put(id, shown)
                 self.fake_entities_shown = true
             } else {
                 _ = con.fakes.set(id, self.world_index(spec.world), spec.blocks)
             }
         }
+        // A client from before configuration keeps the profiles of the fake players it was shown,
+        // as one kept in play does.
+        for eid in held { con.fake_entities.leave(eid) }
+        for (_, spec) in stale {
+            if let e = spec.entity {
+                if not e.name.is_empty() { con.fake_entities.leave(e.eid) }
+            }
+        }
+        if not con.fake_entities.is_settled() { self.fake_entities_shown = true }
         if not resend { return }
         var restore_border = not con.virtual_borders.is_empty()
         for (_, spec) in stale {
@@ -172513,7 +172524,8 @@ impl Network {
     // its values as `Entity.load` reads them from its `nbt` onto one of its type, a display's
     // block, item and text read with the level's codecs, as a display's are, but no text
     // resolved; then whether it's invisible and its pose. A type with values of its own but a
-    // display's or interaction's is sent with `Entity`'s, and its client keeps its own defaults.
+    // display's or interaction's is sent with `Entity`'s, and its client keeps its own defaults,
+    // but a player's skin parts, all shown, which that hides by default.
     fn fake_entity_shown(mut self, spec: Spec) -> ShownEntity? {
         let e = spec.entity.copy() else return none
         let kind = prop_kind(e.type_name) ?? MARKER
@@ -172559,13 +172571,21 @@ impl Network {
         }
         p.data.set_flag(SHARED_FLAGS, INVISIBLE_FLAG, e.invisible)
         p.data.set(POSE_ID, Value.Number(e.pose))
+        var profile: Shared<FakeProfile>? = none
+        if not e.name.is_empty() {
+            var values = player_data()
+            values.set_all(p.data)
+            values.set(MODE_CUSTOMISATION, Value.Byte(i8.wrap(ALL_LAYERS)))
+            p.data = values
+            profile = some(Shared(FakeProfile { name: e.name.copy(), skin: e.skin.copy() }))
+        }
         p.data.clear_dirty()
-        return some(ShownEntity { dim: self.world_index(spec.world), x: e.x, y: e.y, z: e.z, yaw: e.yaw, pitch: e.pitch, type_id: e.type_id, spawn_data: e.data, range: e.range, eid: e.eid, wire: e.eid, data: p.data.copy(), display: p.display(), camera: e.camera })
+        return some(ShownEntity { dim: self.world_index(spec.world), x: e.x, y: e.y, z: e.z, yaw: e.yaw, pitch: e.pitch, type_id: e.type_id, spawn_data: e.data, range: e.range, eid: e.eid, wire: e.eid, data: p.data.copy(), display: p.display(), camera: e.camera, profile: profile })
     }
 
     // Shows object `id`'s fake entity, `spec`'s, to `viewers`, or, where `shown_only`, what it
     // is now to those of them it's shown to (CAL-2075). One spawned is removed and spawned again
-    // where its type, world or spawn data changed, and otherwise sent where it is now and those
+    // where its type, world, spawn data or profile changed, and otherwise sent where it is now and those
     // of its values that changed.
     fn show_fake_entity(mut self, id: u64, viewers: List<Uuid>, spec: Spec, shown_only: bool) {
         var built: ShownEntity? = none
@@ -172579,7 +172599,7 @@ impl Network {
             if let old = con.fake_entities.get(id) {
                 next.wire = old.wire
                 if old.spawned {
-                    if old.type_id != now.type_id or old.dim != now.dim or old.spawn_data != now.spawn_data {
+                    if old.type_id != now.type_id or old.dim != now.dim or old.spawn_data != now.spawn_data or old.other_profile(now) {
                         self.send(mut con, ClientboundRemoveEntities { entity_ids: [old.wire] }, State.Play)
                     } else {
                         next.spawned = true
@@ -172633,6 +172653,7 @@ impl Network {
     // looked at again once they've moved a block, or their client's chunks or their view changed.
     fn track_fake_entities(mut self, con: mut Connection) {
         if not in_world(con) or con.player.removed { return }
+        self.take_back_profiles(mut con)
         let d = con.player.dim
         let bx = i32.saturate(con.player.x.floor())
         let by = i32.saturate(con.player.y.floor())
@@ -172658,6 +172679,7 @@ impl Network {
                 }
                 // With a moved ID where a real entity has its own.
                 let t = con.fake_entities.to_spawn(id, con.player.entity_id) else continue
+                if let info = t.player_info() { self.send(mut con, ClientboundPlayerInfoUpdate { info: info }, State.Play) }
                 con.fake_entities.spawning = some(t.wire)
                 self.send(mut con, ClientboundAddEntity { entity_id: t.wire, body: t.add_body_as(data) }, State.Play)
                 con.fake_entities.spawning = none
@@ -172673,8 +172695,18 @@ impl Network {
         self.refresh_virtual_camera(mut con)
         if not removed.is_empty() {
             self.send(mut con, ClientboundRemoveEntities { entity_ids: removed }, State.Play)
+            self.take_back_profiles(mut con)
         }
         con.fake_entities.checked = some(key)
+    }
+
+    // Has the client of `con` let go the profiles of the fake players no longer spawned on it:
+    // before any is spawned again, as a client keeps the profile it has of a UUID. Not while it's
+    // configuring again.
+    fn take_back_profiles(mut self, con: mut Connection) {
+        if con.outbound != State.Play { return }
+        let left = con.fake_entities.take_left()
+        if not left.is_empty() { self.send(mut con, ClientboundPlayerInfoRemove { profile_ids: left }, State.Play) }
     }
 
     // The index among the server's worlds of the world named `name`.

@@ -13,10 +13,12 @@
 /// the change that sends its removal.
 module plugin.virtual
 
+import auth.profile.{ProfileProperty}
 import java.uuid.{Uuid}
 import plugin.abi_v1.{AbiHandle, HANDLE_VIRTUAL_OBJECT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM}
 import plugin.storage.{fits_depth, fits_payload}
 import plugin.abi_v1.{VIRTUAL_KIND_CAMERA, VIRTUAL_KIND_DIALOG, VIRTUAL_KIND_WORLD_BORDER}
+import plugin.skins.{texture_property}
 import plugin.virtual_dialog.{Dialog, read_dialog}
 import plugin.virtual_hud.{Hud, hud_kind, read_hud}
 import protocol.play.{ClientboundInitializeBorder}
@@ -151,6 +153,9 @@ pub struct FakeEntity {
     /// Its pose's place in `pose_names`.
     pub pose: i32 = 0
     pub nbt: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
+    /// A player's name, empty for any other type, and its skin, none for the default one.
+    pub name: String = String()
+    pub skin: ProfileProperty? = none
     /// Its network ID, 0 till its create is kept.
     pub eid: i32 = 0
     /// How many bytes it takes as a hot restart carries it, at most `MAX_SPEC`.
@@ -372,12 +377,12 @@ pub fn read_spec_with(kind: u32, bytes: List<u8>, states: u32, before: Spec?, co
 
 /// The entity type `name`, with or without `minecraft:`, as a fake entity may be one: its name
 /// with the namespace, its ID in the built-in registry and its tracking range in blocks. None
-/// for another namespace, a type the server hasn't, a player, whose client needs a tab list
-/// entry first, an ender dragon, whose client numbers its parts with the IDs after its own, which
-/// are other fake entities', and a type no client is ever sent, as a marker.
+/// for another namespace, a type the server hasn't, an ender dragon, whose client numbers its parts
+/// with the IDs after its own, which are other fake entities', and a type no client is ever sent,
+/// as a marker.
 pub fn fake_entity_type(name: String) -> (String, i32, i32)? {
     let short = name.trim_prefix("minecraft:")
-    if short.contains(":") or short == "player" or short == "ender_dragon" { return none }
+    if short.contains(":") or short == "ender_dragon" { return none }
     let names = builtin_names()
     for r in 0..names.len() {
         if names[r] != "entity_type" { continue }
@@ -422,6 +427,22 @@ fn flag_of(t: Tag) -> bool ! i32 {
     return b == 1i8
 }
 
+// A fake player's name, which its client shows above it: 1 to 16 UTF-16 units, as a profile's.
+fn player_name(t: Tag) -> String ! i32 {
+    let Tag.String(name) = t else fail STATUS_BAD_ARGUMENT
+    if name.is_empty() or name.utf16_len() > 16 { fail STATUS_BAD_ARGUMENT }
+    return name.copy()
+}
+
+// A fake player's skin, as `player_skin` gives one: none, the default one, for an empty compound.
+fn player_skin(t: Tag) -> ProfileProperty? ! i32 {
+    let Tag.Compound(m) = t else fail STATUS_BAD_ARGUMENT
+    if m.is_empty() { return none }
+    var bytes = List<u8>()
+    encode_any(t, mut bytes)
+    return some(try texture_property(bytes))
+}
+
 // A hologram's lines as one text display's text: each a string or a text component, with a
 // line break between each and the next.
 fn hologram_text(items: List<Tag>) -> Tag ! i32 {
@@ -457,7 +478,7 @@ fn read_entity_spec(kind: u32, m: LinkedMap<String, Tag>, before: Spec?, carried
     for (key, _) in m {
         if camera and not carried and key != "world" and key != "pos" and key != "rotation" { fail STATUS_BAD_ARGUMENT }
         let common = key == "world" or key == "pos" or key == "rotation" or key == "range" or key == "nbt"
-        let kind_key = if hologram { key == "lines" } else { key == "type" or key == "data" or key == "invisible" or key == "pose" }
+        let kind_key = if hologram { key == "lines" } else { key == "type" or key == "data" or key == "invisible" or key == "pose" or key == "name" or key == "skin" }
         if not common and not kind_key and not (carried and key == "eid") { fail STATUS_BAD_ARGUMENT }
     }
     let first = before == none
@@ -500,6 +521,8 @@ fn read_entity_spec(kind: u32, m: LinkedMap<String, Tag>, before: Spec?, carried
                     if listed(base_keys(), k) { kept.insert(k.copy(), v.copy()) }
                 }
                 e.nbt = kept
+                e.name = String()
+                e.skin = none
             }
         },
         some(_) => fail STATUS_BAD_ARGUMENT,
@@ -554,6 +577,14 @@ fn read_entity_spec(kind: u32, m: LinkedMap<String, Tag>, before: Spec?, carried
         some(_) => fail STATUS_BAD_ARGUMENT,
         none => {},
     }
+    // Only a player has a name and a skin of its own, and none goes without the name.
+    if e.type_name == "minecraft:player" {
+        if let t = tag_at(m, "name") { e.name = try player_name(t) }
+        if let t = tag_at(m, "skin") { e.skin = try player_skin(t) }
+        if e.name.is_empty() { fail STATUS_BAD_ARGUMENT }
+    } else if m.contains(String("name")) or m.contains(String("skin")) {
+        fail STATUS_BAD_ARGUMENT
+    }
     match tag_at(m, "nbt") {
         some(Tag.Compound(given)) => {
             let type_only = type_keys(e.type_name)
@@ -607,6 +638,13 @@ fn entity_tag(e: FakeEntity) -> Tag {
     m.insert(String("invisible"), Tag.Byte(if e.invisible { 1i8 } else { 0i8 }))
     m.insert(String("pose"), Tag.String(String(pose_names()[usize.wrap(e.pose)])))
     m.insert(String("nbt"), Tag.Compound(e.nbt.copy()))
+    if not e.name.is_empty() { m.insert(String("name"), Tag.String(e.name.copy())) }
+    if let skin = e.skin {
+        var given = LinkedMap<String, Tag>()
+        given.insert(String("value"), Tag.String(skin.value.copy()))
+        if let signature = skin.signature { given.insert(String("signature"), Tag.String(signature.copy())) }
+        m.insert(String("skin"), Tag.Compound(given))
+    }
     m.insert(String("eid"), Tag.Int(e.eid))
     return Tag.Compound(m)
 }

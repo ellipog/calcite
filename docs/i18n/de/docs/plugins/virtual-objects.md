@@ -34,7 +34,7 @@ Für die Objekte aller Plugins stehen zusammen 128 MiB zur Verfügung. Ein einze
 | Typ | Beschreibung |
 | --- | --- |
 | `VIRTUAL_KIND_FAKE_BLOCK` | [Blöcke](#fake-blocks), die anstelle der echten Blöcke erscheinen. |
-| `VIRTUAL_KIND_FAKE_ENTITY` | Eine [Entität](#fake-entities-and-holograms), auch eine Anzeigeentität. |
+| `VIRTUAL_KIND_FAKE_ENTITY` | Eine [Entität](#fake-entities-and-holograms), auch eine Anzeigeentität oder ein [virtueller Spieler](#fake-players). |
 | `VIRTUAL_KIND_HOLOGRAM` | [Textzeilen](#fake-entities-and-holograms), die an einer bestimmten Position schweben. |
 | `VIRTUAL_KIND_BOSS_BAR` | Eine [Bossleiste](#virtual-hud). |
 | `VIRTUAL_KIND_SCOREBOARD` | Eine [Seitenleiste, ein Team oder Punktestände](#virtual-hud) in der Spielerliste oder unter den Namen. |
@@ -186,7 +186,7 @@ Nur der Client sieht den virtuellen Block. Der Server geht bei allen Berechnunge
 
 ## Virtuelle Entitäten und Hologramme {#fake-entities-and-holograms}
 
-Eine virtuelle Entität kann jeden Typ haben, den der Server an einen Client senden kann, außer Spieler und Enderdrache. Ein Hologramm ist eine Textanzeige aus einzelnen Zeilen, die sich immer zum jeweiligen Betrachter ausrichtet.
+Eine virtuelle Entität kann jeden Typ haben, den der Server an einen Client senden kann, außer Enderdrache. Ein Hologramm ist eine Textanzeige aus einzelnen Zeilen, die sich immer zum jeweiligen Betrachter ausrichtet.
 
 | Feld | Typ | Beschreibung |
 | --- | --- | --- |
@@ -198,12 +198,14 @@ Eine virtuelle Entität kann jeden Typ haben, den der Server an einen Client sen
 | `data` | Int | Nur für virtuelle Entitäten. Daten des Spawn-Pakets, etwa die Zustands-ID eines fallenden Blocks. Wie bei einem echten fallenden Block erhält jeder Client die ID aus seiner eigenen Nummerierung. Standardwert 0. |
 | `invisible` | Byte | Nur für virtuelle Entitäten. 1 für unsichtbar, 0 für sichtbar. |
 | `pose` | String | Nur für virtuelle Entitäten. Name der Pose in Kleinbuchstaben, etwa `"crouching"` oder `"sleeping"`. |
+| `name` | String | Nur für [virtuelle Spieler](#fake-players). Der Name mit 1 bis 16 Zeichen. Für virtuelle Spieler erforderlich. |
+| `skin` | Compound | Nur für [virtuelle Spieler](#fake-players). Der Skin im Format von `player_skin`. Ein leerer Compound steht für den Standardskin, der auch ohne Angabe gilt. |
 | `lines` | Liste | Nur für Hologramme. Bis zu 256 Zeilen, jeweils als Zeichenkette oder Textkomponente. |
 | `nbt` | Compound | Werte aus der folgenden Liste im Speicherformat der Entität. |
 
 In `nbt` kannst du für alle Typen `CustomName`, `CustomNameVisible`, `Silent`, `NoGravity`, `Glowing` und `TicksFrozen` angeben. Für Block-, Gegenstands- und Textanzeigen stehen zusätzlich die Anzeigefelder (`transformation`, `billboard`, `brightness`, `view_range`, `shadow_radius`, `shadow_strength`, `width`, `height`, `glow_color_override`, `interpolation_duration`, `start_interpolation`, `teleport_duration`) zur Verfügung. Hinzu kommen für Blockanzeigen `block_state`, für Gegenstandsanzeigen `item` und `item_display` und für Textanzeigen `text`, `line_width`, `text_opacity`, `background`, `shadow`, `see_through`, `default_background` und `alignment`. Für Interaktionsentitäten kannst du `width`, `height` und `response` angeben. Der Server liest die Werte genauso ein wie beim Laden der jeweiligen Entität. Kann er einen Wert nicht lesen, bleibt der Standardwert erhalten. Den Text eines Hologramms legt `lines` fest, unabhängig von `nbt`.
 
-Bei einer Aktualisierung kannst du beliebige dieser Felder angeben. Die übrigen bleiben unverändert. Werte in `nbt` ergänzen die bisherigen Angaben. Änderst du `type`, gilt die Reichweite des neuen Typs, sofern du `range` nicht angibst. Nur die für alle Typen zulässigen `nbt`-Werte bleiben erhalten. Jeder Spieler sieht über alle Plugins hinweg höchstens 4096 virtuelle Entitäten. Die Felder eines Objekts dürfen einschließlich der Textzeilen und der `nbt`-Werte aller Aktualisierungen höchstens 256 KiB belegen. Jede Zeichenkette darf in Modified UTF-8 höchstens 65535 Byte lang sein. Listen und Compounds dürfen im Übernahmeformat für Hot-Restarts höchstens 512 Ebenen tief verschachtelt sein. Eine Textzeile liegt dabei auf Ebene vier, ein `nbt`-Wert auf Ebene zwei. Für das Limit von 1048576 virtuellen Blöcken pro Ausführung zählen die Felder als ein Block plus ein weiterer pro 16 Byte. Die virtuellen Entitäten und Hologramme eines Plugins dürfen zusammen höchstens 32 MiB belegen. Würde das Erstellen oder Aktualisieren diese Grenze überschreiten, erhältst du `denied`.
+Bei einer Aktualisierung kannst du beliebige dieser Felder angeben. Die übrigen bleiben unverändert. Werte in `nbt` ergänzen die bisherigen Angaben. Änderst du `type`, gilt die Reichweite des neuen Typs, sofern du `range` nicht angibst. Nur die für alle Typen zulässigen `nbt`-Werte bleiben erhalten. Auch `name` und `skin` eines virtuellen Spielers entfallen. Jeder Spieler sieht über alle Plugins hinweg höchstens 4096 virtuelle Entitäten. Die Felder eines Objekts dürfen einschließlich der Textzeilen und der `nbt`-Werte aller Aktualisierungen höchstens 256 KiB belegen. Jede Zeichenkette darf in Modified UTF-8 höchstens 65535 Byte lang sein. Listen und Compounds dürfen im Übernahmeformat für Hot-Restarts höchstens 512 Ebenen tief verschachtelt sein. Eine Textzeile liegt dabei auf Ebene vier, ein `nbt`-Wert auf Ebene zwei. Für das Limit von 1048576 virtuellen Blöcken pro Ausführung zählen die Felder als ein Block plus ein weiterer pro 16 Byte. Die virtuellen Entitäten und Hologramme eines Plugins dürfen zusammen höchstens 32 MiB belegen. Würde das Erstellen oder Aktualisieren diese Grenze überschreiten, erhältst du `denied`.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -223,11 +225,41 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 }
 ```
 
-Wie bei einer echten Entität erhält der Client eine für ihn eingeblendete virtuelle Entität erst, wenn er ihren Chunk hat und die horizontale Entfernung weder die Reichweite der Entität noch die Sichtweite des Spielers überschreitet. Verlässt die Entität diesen Bereich, wird sie entfernt. Kehrt sie zurück, wird sie erneut gesendet. Bewegungen und Wertänderungen überträgt der Server als solche. Bei einem Wechsel des Typs oder der Welt entfernt er die Entität und sendet sie erneut.
+Wie bei einer echten Entität erhält der Client eine für ihn eingeblendete virtuelle Entität erst, wenn er ihren Chunk hat und die horizontale Entfernung weder die Reichweite der Entität noch die Sichtweite des Spielers überschreitet. Verlässt die Entität diesen Bereich, wird sie entfernt. Kehrt sie zurück, wird sie erneut gesendet. Bewegungen und Wertänderungen überträgt der Server als solche. Ändern sich Typ, Welt, Name oder Skin, entfernt er die Entität und sendet sie erneut.
 
 Nur der Client sieht die virtuelle Entität. Von sich aus bewegt sie sich nicht, fällt nicht und macht keine Geräusche. Ihre Netzwerk-ID ist negativ und damit von den IDs echter Entitäten getrennt. Erzeugt ein Plugin mit einem selbst gesendeten Rohpaket auf einem Client eine echte Entität mit der ID einer virtuellen Entität, erhält die virtuelle Entität auf diesem Client eine andere ID.
 
 Abonniere `virtual_interact`, um zu erfahren, wenn Spieler die von deinem Plugin erzeugten virtuellen Entitäten angreifen oder benutzen. Das Ereignis enthält den Spieler, das Handle des virtuellen Objekts und die Aktion. Bei Benutzung erfährst du außerdem, welche Hand der Spieler verwendet hat, wo er die Entität relativ zu ihrer Position getroffen hat und ob er die Schleichtaste gedrückt hielt. Diese drei Angaben stammen vom Client. Es wird keine Vanilla-Aktion ausgeführt. Klicks auf virtuelle Entitäten, die beim Neuladen eines Plugins entfernt wurden, werden ignoriert.
+
+## Virtuelle Spieler {#fake-players}
+
+Eine virtuelle Entität vom Typ `player` ist ein virtueller Spieler, etwa ein Händler. Dafür brauchst du Calcite 1.2. Ein älterer Server antwortet mit `bad_argument`.
+
+```calx
+import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
+import calcite.kit.{Source, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+// Shows the player who ran the command a guard only they see, with their own skin.
+fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
+    let player = src.player() else fail AbiError { code: -1 }
+    var spec = LinkedMap<String, Tag>()
+    spec.insert(String("world"), Tag.String(String("overworld")))
+    spec.insert(String("type"), Tag.String(String("player")))
+    spec.insert(String("pos"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+    spec.insert(String("name"), Tag.String(String("Guard")))
+    spec.insert(String("skin"), try from_bytes(try ctx.player_skin(player)))
+    let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, to_bytes(Tag.Compound(spec)))
+    try ctx.virtual_show(o, player)
+    return o
+}
+```
+
+Er verhält sich wie jede andere virtuelle Entität, auch bei Klicks. Er steht nicht in der Spielerliste, und der Server zählt ihn nicht als Spieler. Beim Tippen im Chat schlägt der Client den Namen trotzdem vor.
+
+Der Text über dem Kopf ist `name`, nicht `CustomName`. Möchtest du ihn einfärben, ausblenden oder ergänzen, erstelle ein [Team](#virtual-hud) mit dem Namen in `members` und zeige es denselben Spielern an. Ein virtueller Spieler mit demselben Namen wie ein echter teilt sich dessen Team. Präfix und Farbe des einen erscheinen also auch beim anderen.
+
+Clients zeigen nur Skins an, die Mojang signiert hat. Gib deshalb auch die `signature` an. Ohne sie erscheint der Standardskin.
 
 ## Neuladen und Neustarts {#reloads-and-restarts}
 

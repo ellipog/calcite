@@ -5,7 +5,8 @@
 /// packet, the newest object showing where two share a position, and every other packet as it was.
 /// Then fake entities (CAL-2075): their specs read and refused, the pool their network IDs come
 /// from, the limit on those a player is shown, and one connection's view of them, a real entity
-/// sent with a fake one's ID moving the fake one to an ID of its own.
+/// sent with a fake one's ID moving the fake one to an ID of its own; and fake players, each with a
+/// name and a skin, whose profiles a client is told to let go once they're gone.
 module test.virtual_objects
 
 import java.uuid.{Uuid}
@@ -21,14 +22,14 @@ import plugin.virtual_dialog.{Control, Dialog, Input, MAX_INPUTS, MAX_OPTIONS, M
 import protocol.common.{ClientboundShowDialog, DialogHolder}
 import protocol.play.{BlockEntityInfo, ChunkData, ClientboundAddTransientBlock, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundLevelChunkWithLight, ClientboundSectionBlocksUpdate, ClientboundSetTime, Heightmap, LightData, LightLayer}
 import protocol.play.{ClientboundResetScore, ClientboundSetDisplayObjective, ClientboundSetObjective, ClientboundSetScore, ClientboundTabList, ObjectiveBody, ScoreValue}
-import protocol.play.{ClientboundPlayerInfoUpdate, ClientboundSetPlayerTeam, NumberFormat, PlayerEntry, PlayerInfo, TeamBody, TeamParams, UPDATE_LISTED}
+import protocol.play.{ADD_PLAYER, ClientboundPlayerInfoUpdate, ClientboundSetPlayerTeam, NumberFormat, PlayerEntry, PlayerInfo, TeamBody, TeamParams, UPDATE_LISTED}
 import chat.component.{Component}
 import protocol.state.{State}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import protocol.wire.{DecodeError, Reader, Writer}
 import server.fake_blocks.{FakeSpot, FakeView, overlaid}
-import server.fake_entities.{FakeEntities, ShownEntity}
+import server.fake_entities.{FakeEntities, FakeProfile, ShownEntity, fake_uuid}
 import server.i18n.{Locale}
 import server.log.{Level, Look}
 import std.bytes.{put_i32_be}
@@ -46,6 +47,8 @@ import world.pos.{BlockPos}
 const MIN_Y: i32 = -64
 const SECTIONS: i32 = 24
 const STONE: u32 = 1
+// A skin as `player_skin` gives one.
+const SKIN: str = "\{value:\"eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHBzOi8vdGV4dHVyZXMubWluZWNyYWZ0Lm5ldC90ZXh0dXJlL2FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJtZXRhZGF0YSI6eyJtb2RlbCI6InNsaW0ifX19fQ==\",signature:\"AQIDBA==\"\}"
 
 fn check(okay: bool, why: String) {
     if not okay {
@@ -992,6 +995,8 @@ pub fn main() {
     allocator()
     entity_caps()
     entity_view()
+    player_specs()
+    player_view()
     total_cap()
     total_told()
     total_kept()
@@ -1387,6 +1392,106 @@ fn entity_specs() {
     // reads 512 at most.
     check(status(VIRTUAL_KIND_HOLOGRAM, nested_line(508), 100) == 0, "a line that fits 512 levels carried was refused")
     check(status(VIRTUAL_KIND_HOLOGRAM, nested_line(509), 100) == STATUS_BAD_ARGUMENT, "a line too deep to read back carried was made")
+}
+
+// A fake player's spec, with `more` fields.
+fn player_spec(more: String) -> String {
+    return "\{world:\"overworld\",type:\"player\",pos:[0.5d,64.0d,0.5d]{more}\}"
+}
+
+// A fake player has a name, and a skin as `player_skin` gives one, and no other type has either.
+fn player_specs() {
+    let npc = entity_of(read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes(player_spec(",name:\"Shop Keeper\",skin:{SKIN}")), 100, none)!)
+    let skin = npc.skin ?? panic("a fake player's skin wasn't read")
+    check(npc.type_name == "minecraft:player" and npc.name == "Shop Keeper" and npc.range == 512, "a fake player's name or range read wrong: {npc.name} {npc.range}")
+    check(skin.name == "textures" and skin.signature == some(String("AQIDBA==")), "a fake player's skin read wrong")
+    check(entity_of(read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes(player_spec(",name:\"Guard\",skin:\{\}")), 100, none)!).skin == none, "an empty skin isn't the default one")
+    // 16 characters fit, counted as Java does.
+    check(status(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes(player_spec(",name:\"abcdefghijklmnop\"")), 100) == 0, "a name of 16 characters was refused")
+    let refused: List<String> = [
+        "",
+        ",name:\"\"",
+        ",name:7",
+        ",name:\"abcdefghijklmnopq\"",
+        ",name:\"Guard\",skin:\"Steve\"",
+        ",name:\"Guard\",skin:\{value:\"nonsense\"\}",
+        ",name:\"Guard\",skin:\{signature:\"AQIDBA==\"\}",
+        ",skin:{SKIN}",
+    ]
+    for more in refused {
+        check(status(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes(player_spec(more.copy())), 100) == STATUS_BAD_ARGUMENT, "a fake player with {more} isn't a bad argument")
+    }
+    check(status(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes("\{world:\"overworld\",type:\"zombie\",pos:[0.0d,0.0d,0.0d],name:\"Guard\"\}"), 100) == STATUS_BAD_ARGUMENT, "a zombie took a player's name")
+    check(status(VIRTUAL_KIND_HOLOGRAM, spec_bytes("\{world:\"overworld\",pos:[0.0d,0.0d,0.0d],name:\"Guard\"\}"), 100) == STATUS_BAD_ARGUMENT, "a hologram took a player's name")
+    // An update keeps the name and skin it doesn't give; another type has neither, and one that
+    // becomes a player needs a name.
+    let before = read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes(player_spec(",name:\"Guard\",skin:{SKIN}")), 100, none)!
+    let renamed = entity_of(read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes(String("\{name:\"Baker\"\}")), 100, some(before.copy()))!)
+    check(renamed.name == "Baker" and renamed.skin == some(skin.copy()), "a new name lost the skin")
+    let pig = read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes(String("\{type:\"pig\"\}")), 100, some(before.copy()))!
+    check(entity_of(pig).name.is_empty() and entity_of(pig).skin == none, "a pig kept a player's name or skin")
+    check(match read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes(String("\{type:\"player\"\}")), 100, some(pig.copy())) { ok(_) => false, err(e) => e == STATUS_BAD_ARGUMENT }, "a pig became a player with no name")
+    // What a hot restart carries reads back as it was.
+    var carried = before.copy()
+    if let e = mut carried.entity { e.eid = FAKE_FIRST + 3 }
+    var w = Writer.new()
+    write_entity_spec(mut w, carried)
+    var r = Reader.new(w.into_bytes())
+    check(read_carried_entity_spec(mut r)! == carried and r.left() == 0, "a carried fake player doesn't read back")
+}
+
+fn shown_player(eid: i32, name: str, x: f64) -> ShownEntity {
+    var s = shown_zombie(eid, x, 0.0)
+    s.profile = some(Shared(FakeProfile { name: String(name) }))
+    return s
+}
+
+// A client is told of a fake player's profile alone, unlisted, by the UUID it's spawned with, and
+// to let it go once, however the player goes; never of anything else's.
+fn player_view() {
+    let guard = shown_player(FAKE_FIRST, "Guard", 0.0)
+    let info = guard.player_info() ?? panic("a fake player has no profile to send")
+    check(info.actions == ADD_PLAYER and info.entries.len() == 1 and info.entries[0].id == fake_uuid(FAKE_FIRST) and info.entries[0].name == "Guard" and info.entries[0].properties.is_empty(), "a fake player's profile is sent wrong")
+    var body = Reader.new(guard.add_body())
+    check(body.uuid()! == fake_uuid(FAKE_FIRST), "a fake player is spawned with another UUID than its profile's")
+    check(shown_zombie(FAKE_FIRST, 0.0, 0.0).player_info() == none, "a zombie has a profile")
+    check(not guard.other_profile(shown_player(FAKE_FIRST, "Guard", 5.0)) and guard.other_profile(shown_player(FAKE_FIRST, "Baker", 0.0)) and guard.other_profile(shown_zombie(FAKE_FIRST, 0.0, 0.0)) and shown_zombie(FAKE_FIRST, 0.0, 0.0).other_profile(guard), "another profile isn't told apart")
+    let gone: List<Uuid> = [fake_uuid(FAKE_FIRST)]
+    var v = FakeEntities {}
+    v.put(1, guard.copy())
+    v.put(2, shown_zombie(FAKE_FIRST + 1, 0.0, 0.0))
+    check(v.take_left().is_empty() and not v.is_settled(), "a profile was taken back before its player was spawned")
+    v.set_spawned(1, true)
+    v.set_spawned(2, true)
+    check(v.take_left().is_empty(), "a spawned player's profile was taken back")
+    // Moved, it stays spawned and its client keeps the profile.
+    var moved = shown_player(FAKE_FIRST, "Guard", 3.0)
+    moved.spawned = true
+    v.put(1, moved)
+    check(v.take_left().is_empty(), "a moved player's profile was taken back")
+    // Out of range, in a chunk let go, in a world let go, met by a real entity's ID, put again
+    // as another, and no longer shown.
+    v.set_spawned(1, false)
+    check(v.take_left() == gone and v.take_left().is_empty(), "a player out of range left its profile, or it was taken back twice")
+    v.set_spawned(1, true)
+    _ = v.forget_chunk(0, 0, 0)
+    check(v.take_left() == gone, "a chunk let go left a player's profile")
+    v.set_spawned(1, true)
+    v.forget_all()
+    v.forget_all()
+    check(v.take_left() == gone, "a world let go left a player's profile, or it was taken back twice")
+    v.set_spawned(1, true)
+    _ = v.move_off(FAKE_FIRST, 0)
+    check(v.take_left() == gone, "a player moved off its ID left its profile")
+    v.set_spawned(1, true)
+    v.put(1, shown_player(FAKE_FIRST, "Baker", 0.0))
+    check(v.take_left() == gone, "a renamed player left its old profile")
+    v.set_spawned(1, true)
+    _ = v.remove(2)
+    _ = v.remove(1)
+    check(v.is_empty() and not v.is_settled() and v.take_left() == gone and v.is_settled(), "a player no longer shown left its profile")
+    v.leave(FAKE_FIRST)
+    check(not v.is_settled() and v.take_left() == gone, "a profile a hot restart carried wasn't taken back")
 }
 
 // A hologram spec whose one line is `levels` compounds, one in the next.

@@ -34,7 +34,7 @@ As mudanças de uma chamada valem quando ela retorna, e são enviadas aos jogado
 | Tipo | O que é |
 | --- | --- |
 | `VIRTUAL_KIND_FAKE_BLOCK` | [Blocos](#fake-blocks) mostrados no lugar dos reais. |
-| `VIRTUAL_KIND_FAKE_ENTITY` | Uma [entidade](#fake-entities-and-holograms), incluindo entidades de exibição. |
+| `VIRTUAL_KIND_FAKE_ENTITY` | Uma [entidade](#fake-entities-and-holograms), incluindo entidades de exibição e [jogadores falsos](#fake-players). |
 | `VIRTUAL_KIND_HOLOGRAM` | [Linhas de texto](#fake-entities-and-holograms) flutuando numa posição. |
 | `VIRTUAL_KIND_BOSS_BAR` | Uma [barra de chefe](#virtual-hud). |
 | `VIRTUAL_KIND_SCOREBOARD` | Uma [barra lateral, uma equipe ou pontuações](#virtual-hud) na lista de jogadores ou abaixo dos nomes. |
@@ -186,7 +186,7 @@ Só o cliente vê um bloco falso. O servidor continua usando o real para tudo o 
 
 ## Entidades falsas e hologramas {#fake-entities-and-holograms}
 
-Um objeto de entidade falsa é uma entidade de qualquer tipo que possa ser enviado a um cliente, exceto um jogador ou um dragão do End. Um holograma é uma entidade de exibição de texto que se vira para quem olha para ela, com o texto feito de linhas.
+Um objeto de entidade falsa é uma entidade de qualquer tipo que possa ser enviado a um cliente, exceto um dragão do End. Um holograma é uma entidade de exibição de texto que se vira para quem olha para ela, com o texto feito de linhas.
 
 | Campo | Tipo | O que é |
 | --- | --- | --- |
@@ -198,12 +198,14 @@ Um objeto de entidade falsa é uma entidade de qualquer tipo que possa ser envia
 | `data` | Int | Só entidade falsa. O dado do pacote de surgimento, como o ID de estado de um bloco que cai, que cada cliente recebe com o número que esse cliente dá a esse estado, como com um bloco que cai de verdade. 0 se não for dado. |
 | `invisible` | Byte | Só entidade falsa. 1 para invisível, 0 se não. |
 | `pose` | String | Só entidade falsa. A postura, pelo nome em minúsculas, como `"crouching"` ou `"sleeping"`. |
+| `name` | String | Só [jogador falso](#fake-players). O nome, de 1 a 16 caracteres. Um jogador falso precisa ter um. |
+| `skin` | Compound | Só [jogador falso](#fake-players). A skin, como `player_skin` a dá. Uma vazia é a skin padrão, que também vale se nenhuma for dada. |
 | `lines` | Lista | Só holograma. Cada linha é uma string ou um componente de texto, no máximo 256. |
 | `nbt` | Compound | Valores como os dados salvos da entidade os têm, da lista abaixo. |
 
 `nbt` pode dar `CustomName`, `CustomNameVisible`, `Silent`, `NoGravity`, `Glowing` e `TicksFrozen` para qualquer tipo. Uma entidade de exibição de bloco, item ou texto também pode dar os campos de exibição (`transformation`, `billboard`, `brightness`, `view_range`, `shadow_radius`, `shadow_strength`, `width`, `height`, `glow_color_override`, `interpolation_duration`, `start_interpolation`, `teleport_duration`) e os próprios: `block_state`; `item` e `item_display`; ou `text`, `line_width`, `text_opacity`, `background`, `shadow`, `see_through`, `default_background` e `alignment`. Uma interação pode dar `width`, `height` e `response`. Um valor é lido como o próprio carregamento da entidade o lê, então um que ele não consegue ler fica no padrão. O texto de um holograma vem das `lines`, não de `nbt`.
 
-Uma atualização pode trazer qualquer um desses campos e mantém o resto. Os valores em `nbt` são somados aos dados antes. Um `type` novo pega o alcance desse tipo, a menos que `range` seja dado, e mantém só os valores de `nbt` que qualquer tipo pode ter. Cada jogador vê no máximo 4096 entidades falsas somando os objetos de todos os plugins. Os campos de um objeto, com suas linhas e os valores de `nbt` de todas as atualizações, ocupam no máximo 256 KiB, suas strings no máximo 65535 bytes cada em Modified UTF-8, e suas listas e compostos no máximo 512 níveis de profundidade como um reinício a quente os leva, onde uma linha fica quatro níveis dentro e um valor de `nbt` dois. Contam para os 1048576 blocos falsos de uma invocação como um, mais um a cada 16 bytes. As entidades falsas e os hologramas de um plugin ocupam no máximo 32 MiB no total, e uma criação ou atualização que passe disso dá `denied`.
+Uma atualização pode trazer qualquer um desses campos e mantém o resto. Os valores em `nbt` são somados aos dados antes. Um `type` novo pega o alcance desse tipo, a menos que `range` seja dado, e mantém só os valores de `nbt` que qualquer tipo pode ter. O `name` e a `skin` de um jogador falso também se perdem. Cada jogador vê no máximo 4096 entidades falsas somando os objetos de todos os plugins. Os campos de um objeto, com suas linhas e os valores de `nbt` de todas as atualizações, ocupam no máximo 256 KiB, suas strings no máximo 65535 bytes cada em Modified UTF-8, e suas listas e compostos no máximo 512 níveis de profundidade como um reinício a quente os leva, onde uma linha fica quatro níveis dentro e um valor de `nbt` dois. Contam para os 1048576 blocos falsos de uma invocação como um, mais um a cada 16 bytes. As entidades falsas e os hologramas de um plugin ocupam no máximo 32 MiB no total, e uma criação ou atualização que passe disso dá `denied`.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -223,11 +225,41 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 }
 ```
 
-Um jogador recebe uma entidade falsa que lhe é mostrada assim que ela está num chunk que o cliente dele tem, e a uma distância na horizontal não maior que o alcance dela ou a distância de visão dele, o que for menor, como uma entidade real. Ela é removida quando sai disso, e enviada de novo quando volta. Um movimento ou uma mudança nos valores é enviado como tal, e uma mudança de tipo ou de mundo a remove e a envia de novo.
+Um jogador recebe uma entidade falsa que lhe é mostrada assim que ela está num chunk que o cliente dele tem, e a uma distância na horizontal não maior que o alcance dela ou a distância de visão dele, o que for menor, como uma entidade real. Ela é removida quando sai disso, e enviada de novo quando volta. Um movimento ou uma mudança nos valores é enviado como tal, e uma mudança de tipo, mundo, nome ou skin a remove e a envia de novo.
 
 Só o cliente vê uma entidade falsa. Ela não se move, não cai nem faz sons por si mesma. O ID de rede dela é negativo, então ela nunca pega nem divide um com uma entidade real. Se o pacote bruto de um plugin faz surgir num cliente uma entidade real com o ID de uma entidade falsa, a falsa passa para outro ID nesse cliente.
 
 Inscreva-se em `virtual_interact` para receber ataques e usos nas entidades falsas que seu plugin mostrou ao jogador. O evento traz o jogador, o identificador do objeto virtual e a ação. Em um uso, também informa a mão, o ponto atingido em relação à entidade e se o jogador estava segurando a tecla de agachar. Esses três valores vêm do cliente. Nenhuma ação do jogo original é executada, e cliques em entidades falsas removidas ao recarregar um plugin são ignorados.
+
+## Jogadores falsos {#fake-players}
+
+Uma entidade falsa do tipo `player` é um jogador falso, como um lojista. Precisa do Calcite 1.2. Um servidor mais antigo responde com `bad_argument`.
+
+```calx
+import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
+import calcite.kit.{Source, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+// Shows the player who ran the command a guard only they see, with their own skin.
+fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
+    let player = src.player() else fail AbiError { code: -1 }
+    var spec = LinkedMap<String, Tag>()
+    spec.insert(String("world"), Tag.String(String("overworld")))
+    spec.insert(String("type"), Tag.String(String("player")))
+    spec.insert(String("pos"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+    spec.insert(String("name"), Tag.String(String("Guard")))
+    spec.insert(String("skin"), try from_bytes(try ctx.player_skin(player)))
+    let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, to_bytes(Tag.Compound(spec)))
+    try ctx.virtual_show(o, player)
+    return o
+}
+```
+
+Ele funciona como qualquer outra entidade falsa, inclusive nos cliques. Não aparece na lista de jogadores, e o servidor não o conta como jogador. Mesmo assim, o cliente sugere o nome dele ao digitar no chat.
+
+O texto acima da cabeça é o `name`, não `CustomName`. Para colorir, esconder ou completar esse texto, crie uma [equipe](#virtual-hud) com o nome em `members` e mostre-a aos mesmos jogadores. Um jogador falso com o mesmo nome de um real divide a equipe com ele, então o prefixo ou a cor de um aparece também no outro.
+
+Os clientes só mostram uma skin assinada pela Mojang, então informe também a `signature`. Sem ela, mostram a skin padrão.
 
 ## Recargas e reinícios {#reloads-and-restarts}
 
