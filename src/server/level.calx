@@ -210,7 +210,7 @@ import worldgen.access.{BlockAccess, FeatureAccess}
 import worldgen.blending.{OldChunk}
 import worldgen.secret.{Keyed}
 import worldgen.predicates.{PredAccess, Readers}
-import worldgen.biome_manager.{corner}
+import worldgen.biome_manager.{CachedChunkBiomes, corner}
 import worldgen.block_entities.{components_loaded, fresh_of, front_across, kept_next_spawn, loaded_reporting_with, plugins_own, spawn_data_reads, spawns_alone, test_instance_reads, wide_spawner_counts}
 import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
 import registry.registries.{Registries}
@@ -4114,6 +4114,9 @@ pub struct Level {
     // natural spawning, as `keep_light` was last given them; and the light of a flat chunk among
     // flat ones (D317).
     zoom_seed: i64 = 0
+    // Fresh flat bodies whose block biomes differ from the original uniform
+    // noise quarts, until an edit supplies new biomes or the body leaves.
+    flat_zooms: OpenHashSet<i64> = OpenHashSet<i64>()
     kept_light: OpenHashSet<i64> = OpenHashSet<i64>()
     // Block-ticking chunks whose light is kept incrementally while random ticks or startup keep
     // them watched, synced only when `block_ticking_cache` or `kept_ticking_on` changes (CAL-898).
@@ -5353,6 +5356,7 @@ impl Level {
         let tracked = self.tracks_weather_readiness()
         let before = tracked and self.weather_ready_key(k)
         let column = self.columns.take(k)
+        if not self.flat_zooms.is_empty() { self.flat_zooms.remove(k) }
         if tracked { self.note_weather_readiness(k, before) }
         return column
     }
@@ -28333,6 +28337,29 @@ impl Level {
         return true
     }
 
+    // A biome edit mustn't change a neighbour that was already generated when
+    // it next loads. Keep the flat bodies which would otherwise be regenerated.
+    // A block contributes to a noise quart only at 4*q+2, and only the outside
+    // row of quarts can be read by the next chunk.
+    fn keep_flat_neighbours(mut self, pos: ChunkPos, min: (i32, i32, i32), max: (i32, i32, i32)) {
+        if self.makes_terrain or self.columns.flat_single_biome < 0 { return }
+        self.flat_zooms.remove(pos.pack())
+        let x0 = i32.wrap((i64(min.0) + 1) >> 2).max(pos.x * 4)
+        let x1 = i32.wrap((i64(max.0) - 2) >> 2).min(pos.x * 4 + 3)
+        let z0 = i32.wrap((i64(min.2) + 1) >> 2).max(pos.z * 4)
+        let z1 = i32.wrap((i64(max.2) - 2) >> 2).min(pos.z * 4 + 3)
+        if x0 > x1 or z0 > z1 or ((i64(min.1) + 1) >> 2) > ((i64(max.1) - 2) >> 2) { return }
+        for x in ((x0 - 1) >> 2)..=((x1 + 1) >> 2) {
+            for z in ((z0 - 1) >> 2)..=((z1 + 1) >> 2) {
+                if x == pos.x and z == pos.z { continue }
+                let n = ChunkPos { x: x, z: z }.pack()
+                if self.lit.contains(n) and self.flat_body(n) and not self.unsaved.contains(n) and self.made_live(n) {
+                    self.marked_unsaved(n)
+                }
+            }
+        }
+    }
+
     /// The biomes of the full chunk at `pos` set again as `fillbiome` sets them, `fill_biomes`
     /// (CAL-165), the chunk made the level's own; unsaved where any changed, as `markUnsaved`
     /// marks it, and its packet made again either way, as each section's palette is. How many
@@ -28363,6 +28390,7 @@ impl Level {
         if n > 0 {
             self.columns.non_flat_biomes = true
             self.columns.invalidate_rtick()
+            self.keep_flat_neighbours(pos, min, max)
             self.touched(k)
         }
         return n
@@ -28612,6 +28640,8 @@ impl Level {
         let index = self.columns.live_idx[k]
         let count = self.plugin_biome_count()
         self.columns.live_chunks[index].replace_section_biomes(usize.wrap((y - low) >> 4), biomes, count)
+        let (x, z) = (pos.x * 16, pos.z * 16)
+        self.keep_flat_neighbours(pos, (x, y, z), (x + 15, y + 15, z + 15))
         // A flat world's one biome no longer answers for every chunk, as after `fill_biomes`.
         self.columns.non_flat_biomes = true
         self.columns.invalidate_rtick()
@@ -30962,6 +30992,83 @@ impl Level {
         return at <= covered
     }
 
+    // The terrain resolver takes a section's 64 quarts with Z fastest, then Y, then X.
+    // A full neighbour needn't have noise_biomes. Chunk.noise_biome then samples the
+    // centre of each quart from its saved or edited per-block biomes.
+    fn flat_quarts(self, chunk: Chunk) -> List<i32>? {
+        if chunk.single_biome() == self.columns.flat_single_biome { return none }
+        var out = List<i32>()
+        out.reserve(usize.wrap(self.sections) * 64)
+        for s in self.min_section..self.min_section + self.sections {
+            for x in 0..4 {
+                for y in 0..4 {
+                    for z in 0..4 {
+                        out.push(i32.wrap(chunk.noise_biome(x, s * 4 + y, z)))
+                    }
+                }
+            }
+        }
+        return some(out)
+    }
+
+    fn flat_neighbour(self, k: i64) -> List<i32>? {
+        if self.flat_zooms.contains(k) { return none }
+        if let i = self.columns.live_idx.get(k) {
+            return self.flat_quarts(self.columns.live_chunks[i])
+        }
+        let slot = self.columns.slots.find(k) else return none
+        if let Body.Saved(s) = slot { return self.flat_quarts(s.chunk.value) }
+        return none
+    }
+
+    // Only a newly made flat chunk needs its biomes resolved. Wait for light, which
+    // needs all nine columns, so it doesn't matter which read came back first.
+    fn finish_flat_biomes(mut self, k: i64) {
+        let pos = unpacked(k)
+        let base = self.columns.flat_single_biome
+        if base < 0 or self.sections <= 0 or self.flat_around(pos) { return }
+        let count = if let t = self.table { t.biome_count() } else { return }
+        let plain: List<i32> = [base; usize.wrap(self.sections) * 64]
+        let fixed = Shared(plain)
+        var sources = List<Shared<List<i32>>>()
+        var mixed = false
+        for dz in -1..2 {
+            for dx in -1..2 {
+                if dx != 0 or dz != 0 {
+                    let n = ChunkPos { x: pos.x + dx, z: pos.z + dz }.pack()
+                    if let quarts = self.flat_neighbour(n) {
+                        sources.push(Shared(quarts))
+                        mixed = true
+                        continue
+                    }
+                }
+                sources.push(fixed.copy())
+            }
+        }
+        if not mixed { return }
+        let sections = match CachedChunkBiomes.upscale_chunk(pos.x, pos.z, self.min_section * 16, self.sections * 16, sources, self.zoom_seed, count) {
+            ok(b) => b,
+            err(e) => {
+                self.report(e.message)
+                return
+            },
+        }
+        for b in sections {
+            if b.single_biome() != base {
+                if self.made_live(k) {
+                    let i = self.columns.live_idx[k]
+                    self.columns.live_chunks[i].set_flat_biomes(sections, base)
+                    self.flat_zooms.insert(k)
+                    self.columns.invalidate_rtick_at(k)
+                    _ = self.packets.remove(k)
+                    self.mark_terrain_dirty(k)
+                    self.marked_unsaved(k)
+                }
+                return
+            }
+        }
+    }
+
     // Takes in a step of light, as `light_done` does, without settling. A chunk lit before light
     // last lost its engine, `relighting`, keeps its light, packets and saves as they were till the
     // new engine's lit it again, and then isn't taken in as one lit anew (CAL-1050).
@@ -31041,6 +31148,9 @@ impl Level {
                     ss.insert(k)
                 }
                 continue
+            }
+            if self.columns.non_flat_biomes and not self.makes_terrain and self.flat_body(k) and not self.lit.contains(k) {
+                self.finish_flat_biomes(k)
             }
             // Lit now and not as it was saved, as `setLightCorrect` marks it unsaved (D258); and
             // an old one however it was saved, as vanilla's light step marks every chunk it lights,
@@ -32675,6 +32785,118 @@ fn mob_terrain_updates_after_repeated_touch_in_one_tick() {
     level.touched(k)
     let next = level.mob_terrain(some(previous))
     assert(next.value.columns.chunk(k)!.value.live!.value.block(0, 0, 0) == 0)
+}
+
+// The flat farm fixture ends at the edge of the five columns it edits on either
+// axis. A new corner's noise biomes include the saved diagonal's quart centres.
+@test
+fn fresh_flat_corners_use_their_saved_neighbours() {
+    let table = BlockStates.new([1], [1], 2)
+    for (x, z, expected) in [(3, -3, 8), (3, 3, 1), (-3, -3, 0), (-3, 3, 0)] {
+        var level = Level.new(0, 0)
+        level.opened = true
+        level.set_bounds(-64, 16, -5475331690530890745i64)
+        level.ground(FlatChunk.of(Chunk.new(table, -64, 1, 1)))
+        level.table = some(table.copy())
+        let pos = ChunkPos { x: x, z: z }
+        let k = pos.pack()
+        let nx = if x < 0 { -2 } else { 2 }
+        let nz = if z < 0 { -2 } else { 2 }
+        let n = ChunkPos { x: nx, z: nz }.pack()
+        var neighbour = Chunk.new(table, -64, 1, 1)
+        assert(neighbour.fill_biomes(nx, nz, (-32, -64, -32), (47, -57, 47), 0, [true, true]) == 2048)
+        if z < 0 { level.accept(k, Loaded.Generate) }
+        level.accept(n, Loaded.Saved(SavedChunk { chunk: neighbour.into_shared(), sources: none, sky: [], block: [], lighted: true }))
+        if z > 0 { level.accept(k, Loaded.Generate) }
+        level.came_at.insert(k, 2)
+        level.take_in(LightDone { covered: 1, lit: [k] })
+        assert(not level.columns.has_live(k))
+        level.take_in(LightDone { covered: 2, lit: [k] })
+        assert(level.columns.has_live(k) == (expected > 0))
+        assert(level.is_unsaved(pos) == (expected > 0))
+        if expected == 0 { continue }
+        let gone = level.take_column_body(k) else panic("missing corner")
+        let Body.Saved(saved) = gone else panic("corner would be regenerated")
+        assert(saved.chunk.value.single_biome() == -1)
+        var changed = 0
+        for by in -64..-48 {
+            for bz in 0..16 {
+                for bx in 0..16 {
+                    if saved.chunk.value.biome_at(bx, by, bz) == 0 { changed += 1 }
+                }
+            }
+        }
+        assert(changed == expected)
+        if z < 0 {
+            assert(saved.chunk.value.biome_at(0, -60, 15) == 0)
+            assert(saved.chunk.value.biome_at(1, -59, 14) == 0)
+        } else {
+            assert(saved.chunk.value.biome_at(0, -64, 0) == 0)
+        }
+        assert(not level.is_unsaved(ChunkPos { x: nx, z: nz }))
+    }
+}
+
+// A quart centre just inside one new chunk can take the saved neighbour's
+// biome. The next chunk reads the original quart, whichever light came first.
+@test
+fn flat_corners_do_not_feed_their_zoomed_blocks_into_one_another() {
+    let table = BlockStates.new([1], [1], 2)
+    for reverse in [false, true] {
+        var level = Level.new(0, 0)
+        level.opened = true
+        level.set_bounds(-64, 16, -5475331690530890745i64)
+        level.ground(FlatChunk.of(Chunk.new(table, -64, 1, 1)))
+        level.table = some(table.copy())
+        let source = ChunkPos { x: -9, z: -4 }.pack()
+        let west = ChunkPos { x: -10, z: -4 }
+        let a = west.pack()
+        let b = ChunkPos { x: -10, z: -5 }.pack()
+        let neighbour = Chunk.new(table, -64, 1, 0)
+        level.accept(source, Loaded.Saved(SavedChunk { chunk: neighbour.into_shared(), sources: none, sky: [], block: [], lighted: true }))
+        for k in [a, b] {
+            level.accept(k, Loaded.Generate)
+            level.came_at.insert(k, 1)
+        }
+        let order = if reverse { [b, a] } else { [a, b] }
+        for k in order {
+            level.take_in(LightDone { covered: 1, lit: [k] })
+            level.confirm_at(k, FULL)
+        }
+        assert(level.block_biome(-146, -62, -62) == 0)
+        assert(level.block_biome(-146, -61, -65) == 1)
+        assert(level.flat_neighbour(a) == none)
+        assert(level.fill_biomes(west, (-150, -62, -62), (-150, -62, -62), 0, [true, true]) == 1)
+        assert(level.flat_neighbour(a) != none)
+        _ = level.take_column_body(b)
+        assert(not level.flat_zooms.contains(b))
+    }
+}
+
+@test
+fn a_flat_biome_edit_keeps_existing_neighbours_as_they_were() {
+    let table = BlockStates.new([1], [1], 2)
+    var level = Level.new(0, 0)
+    level.opened = true
+    level.set_bounds(-64, 16, -5475331690530890745i64)
+    level.ground(FlatChunk.of(Chunk.new(table, -64, 1, 1)))
+    level.table = some(table.copy())
+    let center = ChunkPos { x: 2, z: 2 }
+    let neighbour = ChunkPos { x: 3, z: 3 }
+    for p in [center, neighbour] {
+        let k = p.pack()
+        level.accept(k, Loaded.Generate)
+        level.lit.insert(k)
+        level.sync_loaded(k)
+        level.confirm_at(k, FULL)
+    }
+    assert(level.fill_biomes(center, (36, -64, 36), (39, -57, 39), 0, [true, true]) == 128)
+    assert(not level.is_unsaved(neighbour))
+    assert(level.fill_biomes(center, (32, -64, 32), (47, -57, 47), 0, [true, true]) == 1920)
+    assert(level.is_unsaved(neighbour))
+    let gone = level.take_column_body(neighbour.pack()) else panic("missing neighbour")
+    let Body.Saved(saved) = gone else panic("neighbour would be regenerated")
+    assert(saved.chunk.value.single_biome() == 1)
 }
 
 // The entities of a village's chunk can be read just after the server, stopping, has handed the chunk over
