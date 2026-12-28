@@ -518,7 +518,7 @@ Para isso, `part_call` precisa passar `CALL_KIND_ASYNC` adiante, e um plugin que
 
 | Limite | |
 | --- | --- |
-| Tempo | 60 segundos para cada chamada, à parte do orçamento de tick do plugin. Isso só para uma chamada que trava. Um tick tem 50 ms para tudo, então mire em poucos. Isso vale para todas as chamadas que têm a memória da instância, eventos e tarefas também, mas não para os serviços dele nem para os handlers de eventos de outros plugins, que têm o [orçamento de tick](capabilities-and-budgets.md#budgets) para cada chamada. `hold_tick` não muda nada nisso, e as chamadas live não contam para os plugins que o têm. |
+| Tempo | 5 segundos para cada chamada, ou um quinto de `crash-hang-seconds` ou `max-tick-time` se for menor, à parte do orçamento de tick do plugin. O `start` tem o dobro. Se o `tick-budget-ms` em `plugins/capabilities.toml` for maior, vale ele. Isso só para uma chamada que trava. Um tick tem 50 ms para tudo, então mire em poucos. Isso vale para todas as chamadas que têm a memória da instância, eventos e tarefas também, mas não para os serviços dele nem para os handlers de eventos de outros plugins, que têm o [orçamento de tick](capabilities-and-budgets.md#budgets) para cada chamada. `hold_tick` não muda nada nisso, e as chamadas live não contam para os plugins que o têm. |
 | Memória | `plugin-heap-mb`, 256 MiB por padrão, ou o `heap-mb` do próprio plugin em `plugins/capabilities.toml`, até 1024. Ela contém tudo o que a instância guarda, enquanto ela roda. |
 | Log | 128 linhas ou 64 KiB em uma chamada. |
 | `live_blocks_read` | 4.096 blocos. |

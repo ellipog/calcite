@@ -46,7 +46,7 @@ Hvis en feil deaktiverer en plugin, gjelder fortsatt reglene for `reserved_loot`
 | En nettverkskrok for en råpakke serveren sender | Pluginens kall for utgående pakker i samme tick deler et eget tick-budsjett uavhengig av andre kall (se [råpakker](raw-packets.md#budget)). |
 | En annen plugin kaller en av [tjenestene](services.md#time), eller pluginen håndterer en [hendelse fra en annen plugin](events.md#a-plugins-own-events) | Hvert kall får et eget tick-budsjett uavhengig av pluginens egne kall i ticken, men høyst tiden som gjenstår for den som kaller, minus 1 ms. |
 | Et `"mob_ai"`-[lag](providers.md#wraps) som får et kall videresendt fra forrige lag | Det som er igjen av pluginens tick-budsjett som for andre kall i ticken, men høyst tiden som gjenstår for den som kaller, minus 1 ms. Tiden belastes ikke den som kaller. |
-| Alle kall til en plugin med en [live-instans](live-instance.md#limits), unntatt kallene i de to radene over, verdensgenerering, rå pakkerammer, `on_load` og `on_unload` | 60 s for hvert kall, utenom tick-budsjettet |
+| Alle kall til en plugin med en [live-instans](live-instance.md#limits), unntatt kallene i de to radene over, verdensgenerering, rå pakkerammer, `on_load` og `on_unload` | 5 s for hvert kall, eller en femtedel av `crash-hang-seconds` eller `max-tick-time` hvis det er mindre, utenom tick-budsjettet. Dobbelt så lenge for instansens `start`. |
 | `on_load`, `on_unload`, `on_reload` og håndtererne for `"server_started"` og `"server_stopping"` | 5 s |
 
 Når en plugin har brukt opp tick-budsjettet, hoppes resten av kallene i samme tick over uten at det teller som en feil. Meldinger og oppgaver som bare kjører én gang, går ikke tapt. De [venter til neste tick](tasks-and-messages.md#messages).

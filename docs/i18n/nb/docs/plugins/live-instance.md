@@ -518,7 +518,7 @@ impl Notes {
 
 | Grense | |
 | --- | --- |
-| Tid | 60 sekunder for hvert kall, uavhengig av pluginens tick-budsjett. Det stopper bare et kall som henger. En tick har 50 ms til alt, så sikt på noen få. Dette gjelder alle kall som har minnet til instansen, også hendelser og oppgaver, men ikke tjenestene og håndtererne av hendelser fra andre plugins, som har [tick-budsjettet](capabilities-and-budgets.md#budgets) for hvert kall. `hold_tick` endrer ikke på det, og live-kall teller ikke med for plugins som har det. |
+| Tid | 5 sekunder for hvert kall, eller en femtedel av `crash-hang-seconds` eller `max-tick-time` hvis det er mindre, uavhengig av pluginens tick-budsjett. `start` har dobbelt så lenge. Hvis `tick-budget-ms` i `plugins/capabilities.toml` er høyere, gjelder den i stedet. Det stopper bare et kall som henger. En tick har 50 ms til alt, så sikt på noen få. Dette gjelder alle kall som har minnet til instansen, også hendelser og oppgaver, men ikke tjenestene og håndtererne av hendelser fra andre plugins, som har [tick-budsjettet](capabilities-and-budgets.md#budgets) for hvert kall. `hold_tick` endrer ikke på det, og live-kall teller ikke med for plugins som har det. |
 | Minne | `plugin-heap-mb`, 256 MiB som standard, eller pluginens egen `heap-mb` i `plugins/capabilities.toml`, opptil 1024. Det rommer alt instansen beholder så lenge den kjører. |
 | Logg | 128 linjer eller 64 KiB i ett kall. |
 | `live_blocks_read` | 4 096 blokker. |
