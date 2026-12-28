@@ -20,7 +20,7 @@ Nothing starts more than one server yet. A server on its own is the gate's only 
 
 1. The server sends the gate a `MOVE` record with the other server's ID.
 2. The gate asks the other server for a place with `admit`, giving the player's profile and address.
-3. That server checks bans, the whitelist and places. If it says yes, it keeps the place for 30 seconds. If it says no, the player stays where they are and is told why.
+3. That server checks bans, the whitelist and places. If it says yes, it keeps the place for 30 seconds, and once the player has come, until they join or go. One who comes later than that gets in even if it's full. If it says no, the player stays where they are and is told why.
 4. The gate tells the first server to let the player go, with `release`. It closes their menus, takes them out of the world, saves them and sends `LET_GO`. From then on the gate ignores what it says of them.
 5. The gate sends `start_configuration`, waits for the client's answer, takes the first server's resource packs off it, and offers the client to the other server.
 6. The other server asks its plugins (`player_login`), configures the client and lets the player in as one who joins.
@@ -31,11 +31,13 @@ Nothing starts more than one server yet. A server on its own is the gate's only 
 | Gate | Server | `admit`, `release`, `refused` | The supervisor's channel |
 | Server | Gate | `gate admitted`, `gate full`, `gate denied` | The supervisor's channel |
 
-A `Resume`, which is what a server gets of a client it's to carry on, has format 1 after a crash, which an older server reads too, 2 for a player who moves, and 3 for one who's sent back, with the server they come from and why.
+A `Resume`, which is what a server gets of a client it's to carry on, has format 1 after a crash, which an older server reads too, 2 for a player who moves, and 3 for one who's sent back, with the server they come from and why: the reason as JSON, nothing for a crash, or `not taken`.
+
+The gate leaves alone an answer to `admit` it doesn't know, so a newer server can have more of them.
 
 ## Being sent back
 
-The entry takes whoever another server is done with, for any reason: a kick, a ban, a stop, a crash. The server sends `LET_GO` with the reason in place of the disconnect packet, and the gate does the rest as for a move. After a crash the gate sends its players to the entry at once if it's up, and otherwise to the first of the two that comes back. The entry takes them even if it's full, but its own bans and whitelist hold.
+The entry takes whoever another server is done with, for any reason: a kick, a ban, a stop, a crash. The server sends `LET_GO` with the reason in place of the disconnect packet, and the gate does the rest as for a move. A reason over 1 MiB is replaced by vanilla's "Disconnected". After a crash the gate sends its players to the entry at once if it's up, and otherwise to the first of the two that comes back. The entry takes them even if it's full, but its own bans and whitelist hold.
 
 A player is disconnected only when they're kicked from the entry, when the gate stops or the entry has stopped for good, or when their client can't be moved.
 
@@ -47,13 +49,13 @@ Here a player on `lobby`, the entry, goes to `survival`.
 | --- | --- |
 | `survival` isn't there, is down, says no, or doesn't answer in 10 seconds | They stay on `lobby` and are told why |
 | `survival` crashes before step 4 | The same |
-| `survival` crashes after step 4 | The gate holds them and offers them to the entry |
-| `survival` doesn't take them in three offers, 5 seconds apart | The same |
+| `survival` crashes after step 4 | The gate holds them and offers them to the entry, which takes them even if it's full and tells them `survival` stopped working |
+| `survival` doesn't take them in three offers, 5 seconds apart | The same, but they're told `survival` couldn't take them |
 | `survival` crashes while it configures them | They're told to join again: a client halfway through configuration can't start it over with another server |
 | A plugin of `survival` turns them away in step 6 | They go back to the entry, with the plugin's reason |
 | `lobby` crashes before step 4 | The move is off. They wait for `lobby`, or go to the entry if that's another server |
 | `lobby` crashes during step 4 | The move goes on. `lobby`'s last save of them counts |
-| `lobby` doesn't let them go | The gate asks three times, then gives up. They stay |
+| `lobby` doesn't let them go | The gate asks three times, then gives up. They stay and are told so |
 | The entry is down too | They wait in configuration until it's back, or are disconnected if it has stopped for good |
 
 ## Security

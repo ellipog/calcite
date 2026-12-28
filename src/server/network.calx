@@ -223,7 +223,7 @@ import server.fake_blocks.{FakeSpot, FakeView, overlaid}
 import server.configuration.{Configuration, strip_color, update_tags}
 import server.plugin_resource_pack.{Listener as PluginPackListener, Settings as PluginPackSettings, pack_id as plugin_pack_id, url as plugin_pack_url}
 import server.handoff.{HandedClaim, HandedHooks, HandedIntercept, HandedPack, HandedPlayer, HandedServer, needs_configuring}
-import server.i18n.{server_lost, server_sent_back}
+import server.i18n.{log_player_back_here, log_player_moved_here, server_lost, server_not_taken, server_sent_back}
 import server.i18n.{cmd_plugin_recording, cmd_plugin_store_checking, local_chat_tag, local_whitelist_request, store_removing}
 import server.commands.{PluginAsk}
 import server.plugin_store.{HostPlugin, PluginState, StoreNames, host_plugin}
@@ -256,7 +256,7 @@ import server.web_http.{Request as PageRequest, Speaks, away_answer, first_targe
 import server.web_proxy.{BUDGET as PAGE_BUDGET, Table as PageTable}
 import server.web_thread.{Pages, Told as PagesTold}
 import server.i18n.{log_web_gave_up, log_web_old_gate, log_web_panicked, web_page_again, web_page_away, web_page_full, web_page_full_title, web_page_title}
-import server.proxy.{CLOSE, DATA, INFO, MOVE, Offer, PHASE, PROFILE, Records, Resume, TRANSLATED, gate_hello, gate_turns_away, phase_byte, record as gate_record}
+import server.proxy.{CLOSE, DATA, INFO, MOVE, NOT_TAKEN, Offer, PHASE, PROFILE, Records, Resume, TRANSLATED, gate_hello, gate_turns_away, phase_byte, record as gate_record}
 import server.rays.{Eyes as RayEyes, NEVER as RAY_NEVER, RayStats, Reach as RayReach, ReachStats, Reached as RayReached, Watch as RayWatch, section_of as ray_section_of}
 import server.ray_work.{RayDone, RayJob, RayOp, Rays as RayThreads}
 import server.cpu_probe.{cpu_limits, cpu_model, in_container}
@@ -12797,6 +12797,9 @@ impl AdminNotice {
 // than they take to come, and short enough that one who doesn't soon leaves it to others.
 const SEAT_MS: i64 = 30000
 
+// Till when a place is kept for one who has come, and is in configuration: till they join or go.
+const SEAT_TAKEN: i64 = i64.MAX
+
 impl Network {
     fn world_directory(folder: String) ! String {
         match fs_kind(folder) {
@@ -12846,10 +12849,11 @@ impl Network {
         return self.falls_back and not con.for_good and may_go_on(con)
     }
 
-    // What a player's told as they arrive, who was on the server `from`, which was done with them, `why`
-    // being the reason as JSON, or crashed, where there's none.
+    // What a player's told as they arrive, who comes from the server `from`: it was done with them, `why`
+    // being the reason as JSON, never took them, `NOT_TAKEN`, or crashed, where there's none.
     fn back_message(self, loc: Locale, from: String, why: String) -> Component {
         let name = self.member_shown(from)
+        if why == NOT_TAKEN { return Component.literal(server_not_taken(loc, name)).colored("red") }
         if let said = parse_json(why) {
             if let ok(reason) = Component.from_json(said) {
                 var told = Component.literal(server_sent_back(loc, name))
@@ -13090,14 +13094,18 @@ impl Network {
                 self.put_conn(other, old)
             }
             con.origin = if let peer = con.peer { origin_key(peer.ip) } else { 0 }
+            // The place kept for them is theirs till they join or go, however long their client takes
+            // over its configuration. One whose place ran out on the way, or who's sent back, has left
+            // the server they were on, so a full one has them too.
+            self.seats.retain(|s| s.0 != profile.id)
+            self.seats.push((profile.id, SEAT_TAKEN))
+            con.waived = CHECK_FULL
             if resume.from.is_empty() {
-                self.logs.push(Entry.info("{profile.name} comes from another server").calcite(Look.Quiet))
+                self.logs.push(Entry.info(log_player_moved_here(self.locale, profile.name.copy())).calcite(Look.Quiet))
             } else {
-                // They've nowhere else to go, so a full server has them too.
-                con.waived = CHECK_FULL
                 con.sent_back = some((resume.from.copy(), resume.why.copy()))
-                let told = self.back_message(Locale.En, resume.from, resume.why).get_string(self.lang)
-                self.logs.push(Entry.info("{profile.name} comes from another server and is told: {told}").calcite(Look.Quiet))
+                let told = self.back_message(self.locale, resume.from, resume.why).get_string(self.lang)
+                self.logs.push(Entry.info(log_player_back_here(self.locale, profile.name.copy(), told)).calcite(Look.Quiet))
             }
             self.arrive(mut con, now)
         } else {
@@ -13133,11 +13141,8 @@ impl Network {
                     con.arriving = true
                     return
                 },
-                LoginTurn.Throttled => {
-                    if self.falls_back and con.out.is_gated() { con.out.send_back(unsaid_reason().to_json().to_bytes()) }
-                    self.close(mut con)
-                    return
-                },
+                // A plugin closed it, and its client's been told why.
+                LoginTurn.Throttled => return,
             }
         }
         self.configure(mut con, now)
@@ -37631,11 +37636,6 @@ impl Network {
 
     // The handshake's refusal of a login, which vanilla sends without logging it.
     fn refuse(mut self, con: mut Connection, reason: Component) {
-        // One from another server of the network is past its login.
-        if con.phase == Phase.Configuration {
-            self.disconnect(mut con, reason.copy())
-            return
-        }
         con.outbound = State.Login
         self.send(mut con, ClientboundLoginDisconnect { reason_json: reason.to_json() }, State.Login)
     }
@@ -37832,9 +37832,10 @@ impl Network {
 
     // `con`'s login waits for a later tick's turn at `player_login` (D2336), in `Verifying`, which
     // the next tick's connections check again in the order the server accepted them, unless one
-    // from its address waits already: then it's refused, as at `pre_auth`.
+    // from its address waits already: then it's refused, as at `pre_auth`. One from another server of
+    // the network has left it, so it waits however many do.
     fn player_login_later(mut self, con: mut Connection) -> LoginTurn {
-        if self.admitting_origins.contains(con.origin) {
+        if con.phase != Phase.Configuration and self.admitting_origins.contains(con.origin) {
             let loc = self.locale
             self.refuse(mut con, Component.literal(login_throttled(loc)))
             return LoginTurn.Throttled
@@ -170314,6 +170315,10 @@ impl Network {
             return journal_fresh
         }
         self.drop_deferred_auth(mut con)
+        // One who came from another server of the network and goes before they join leaves their place.
+        if con.phase == Phase.Configuration and not self.seats.is_empty() {
+            if let p = con.profile { self.seats.retain(|s| s.0 != p.id or s.1 != SEAT_TAKEN) }
+        }
         if not con.left_said {
             self.lost_said(con)
         }
@@ -181718,7 +181723,8 @@ fn a_client_held_through_a_crash_is_carried_on() {
 }
 
 // The place kept for a player who comes from another server of the network counts as taken for anyone
-// else who'd come or log in, keeps the server awake, and is anyone's again after `SEAT_MS`.
+// else who'd come or log in, keeps the server awake, and is anyone's again after `SEAT_MS`, but theirs
+// from when they come till they join or go. One who comes later than that is let in all the same.
 @test
 fn a_place_is_kept_for_one_who_comes() {
     let net = Net.new()!
@@ -181745,6 +181751,51 @@ fn a_place_is_kept_for_one_who_comes() {
     server.admit([4], profiles[1], peer)
     let after = server.take_gate_lines()
     assert(after == ["admitted 04"] and server.taken_for(alice) == 1, "{after}")
+    // Alice comes, late, and the place Bob has runs out before he does.
+    let port = net.listen("127.0.0.1", 0)!
+    _ = net.connect("127.0.0.1", port)!
+    let c = next_accepted(net)
+    let moved = Resume { decoder: Decoder.new().handed(), encoder: Encoder.new().handed(), profile: profiles[0].copy(), information: List<u8>(), protocol: PROTOCOL_VERSION, host: String("play.example"), port: 25565, transferred: false, peer: String(peer), moved: true }
+    assert(server.resume_held(c, moved, 0))
+    var con = server.take_conn(c.slot())!
+    assert(server.refused_on_joining(con) == none, "Alice was let go for a place that's Bob's now")
+    server.clock = Timestamp { unix_ms: server.clock.unix_ms + 100 * SEAT_MS }
+    server.admit([5], profiles[1], peer)
+    let full = server.take_gate_lines()
+    assert(full == ["full 05"] and not server.empty(), "{full}")
+    // She goes without having joined.
+    server.lost(mut con)
+    server.admit([6], profiles[1], peer)
+    let free = server.take_gate_lines()
+    assert(free == ["admitted 06"], "{free}")
+    net.free()
+}
+
+// One from another server of the network waits for a later tick's turn at `player_login` however many
+// from its address do, as the server it was on has let it go. One who logs in is refused then.
+@test
+fn one_who_comes_waits_for_player_login() {
+    let net = Net.new()!
+    var server = network_for_test(Link.live(net))
+    let port = net.listen("127.0.0.1", 0)!
+    _ = net.connect("127.0.0.1", port)!
+    let c = next_accepted(net)
+    var profile = Writer.new()
+    GameProfile.offline("Alice").write(mut profile)
+    let moved = Resume { decoder: Decoder.new().handed(), encoder: Encoder.new().handed(), profile: profile.into_bytes(), information: List<u8>(), protocol: PROTOCOL_VERSION, host: String("play.example"), port: 25565, transferred: false, peer: String("203.0.113.7 4000"), moved: true }
+    assert(server.resume_held(c, moved, 0))
+    var con = server.take_conn(c.slot())!
+    server.net_admits = NET_EVENTS_PER_TICK
+    server.admitting_origins.insert(con.origin)
+    for (phase, waits) in [(Phase.Configuration, true), (Phase.Login, false)] {
+        con.phase = phase
+        let turn = match server.player_login(mut con, none) {
+            LoginTurn.Waits => "waits",
+            LoginTurn.Throttled => "refused",
+            _ => "asked",
+        }
+        assert(turn == (if waits { "waits" } else { "refused" }), "in configuration: {waits}, {turn}")
+    }
     net.free()
 }
 
