@@ -1311,3 +1311,35 @@ Un jugador hizo clic izquierdo en un bloque: empieza a picarlo, o lo rompe al in
 | `face` | [`enum:Face`](types.md#face) | no | La cara del bloque en la que se hizo clic. |
 | `state` | `u32` | no | Su ID de estado de bloque en tiempo de ejecución. |
 | `item` | `item` | no | El objeto de la mano principal, omitido si está vacía. Opcional. |
+
+## projectile_prepare
+
+Se dispara una vez antes de que un jugador cargue una ballesta, dispare una salva, lance un objeto, eche la caña, lance un ojo de ender o use un cohete. Al cancelar se conservan la munición, la carga y la durabilidad. Cargar y disparar son usos distintos. Recoger el sedal y usar Propulsión acuática omiten este evento.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 86 | 1.45 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que usa el objeto. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | La mano utilizada. |
+| `weapon` | `item` | no | La pila completa en la mano antes del uso, con todos los proyectiles cargados. |
+| `ammo` | `item` | no | La pila de munición elegida antes de extraerla o el primer proyectil cargado al disparar una ballesta. Se omite si no hay munición aparte. Opcional. |
+| `loading` | `bool` | no | Solo es verdadero al cargar una ballesta. |
+
+## projectile_fired
+
+Se dispara una vez por cada proyectil de un jugador que el mundo acepta, incluidos tridentes arrojados, cohetes lanzados a mano y ojos de ender. Si se cancela el lanzamiento o se rechaza la aparición, no hay evento. Se ejecuta antes de los encantamientos de aparición.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 87 | 1.45 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que usa el objeto. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | La mano utilizada. |
+| `weapon` | `item` | no | La pila completa en la mano antes del uso, con todos los proyectiles cargados. |
+| `ammo` | `item` | no | La flecha o el cohete exactos que disparó el arma. Se omite si no hay munición aparte. Opcional. |
+| `projectile` | [`handle:entity`](README.md#handles) | no | El proyectil aceptado. Usa este identificador para reconocerlo en `projectile_hit`. |

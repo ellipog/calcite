@@ -1311,3 +1311,35 @@ En spiller venstreklikket på en blokk: spilleren begynner å grave i den, eller
 | `face` | [`enum:Face`](types.md#face) | nei | Siden spilleren klikket på. |
 | `state` | `u32` | nei | Blokktilstandens kjøretids-ID. |
 | `item` | `item` | nei | Itemet i hovedhånden, utelatt hvis den er tom. Valgfritt. |
+
+## projectile_prepare
+
+Utløses én gang før en spiller lader en armbrøst, skyter en salve, kaster en gjenstand, kaster ut fiskesnøret, sender ut et enderøye eller bruker en rakett. Avbryt for å beholde ammunisjon, ladning og holdbarhet. Lading og avfyring er separate handlinger. Å sveive inn snøret og å bruke Riptide utløser ikke hendelsen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 86 | 1.45 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som bruker gjenstanden. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som brukes. |
+| `weapon` | `item` | nei | Hele stabelen i hånden før bruk, inkludert alle ladde prosjektiler. |
+| `ammo` | `item` | nei | Den valgte ammunisjonsstabelen før uttak, eller det første ladde prosjektilet når en armbrøst avfyres. Utelates uten egen ammunisjon. Valgfritt. |
+| `loading` | `bool` | nei | Sann bare ved lading av en armbrøst. |
+
+## projectile_fired
+
+Utløses én gang per spillerprosjektil som verden godtar, også kastede treforker, håndavfyrte raketter og enderøyne. Utløses ikke hvis avfyringen avbrytes eller opprettelsen avvises. Kjøres før fortryllelsene som virker ved opprettelsen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 87 | 1.45 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som bruker gjenstanden. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som brukes. |
+| `weapon` | `item` | nei | Hele stabelen i hånden før bruk, inkludert alle ladde prosjektiler. |
+| `ammo` | `item` | nei | Nøyaktig den pilen eller raketten som våpenet avfyrte. Utelates uten egen ammunisjon. Valgfritt. |
+| `projectile` | [`handle:entity`](README.md#handles) | nei | Det godtatte prosjektilet. Bruk dette håndtaket til å kjenne det igjen i `projectile_hit`. |

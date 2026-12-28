@@ -1311,3 +1311,35 @@ Ein Spieler hat einen Block mit links angeklickt. Er beginnt ihn abzubauen oder 
 | `face` | [`enum:Face`](types.md#face) | nein | Die angeklickte Seite. |
 | `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands. |
 | `item` | `item` | nein | Der Gegenstand in der Haupthand. Entfällt bei leerer Hand. Optional. |
+
+## projectile_prepare
+
+Einmal vor dem Laden einer Armbrust, dem Abfeuern einer Salve, einem Wurf, dem Auswerfen der Angel, dem Einsatz eines Enderauges oder dem Start einer Rakete durch einen Spieler. Beim Abbruch bleiben Munition, Ladung und Haltbarkeit erhalten. Laden und Schießen sind getrennte Vorgänge. Beim Einholen der Angel und bei Sog entfällt das Ereignis.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 86 | 1.45 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der den Gegenstand benutzt. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
+| `weapon` | `item` | nein | Der vollständige Stapel in der Hand vor der Benutzung, einschließlich aller geladenen Geschosse. |
+| `ammo` | `item` | nein | Der ausgewählte Munitionsstapel vor der Entnahme oder beim Abfeuern einer Armbrust das erste geladene Geschoss. Fehlt ohne separate Munition. Optional. |
+| `loading` | `bool` | nein | Nur beim Laden einer Armbrust wahr. |
+
+## projectile_fired
+
+Einmal pro Spielergeschoss, das die Welt annimmt, einschließlich geworfener Dreizacke, von Hand gestarteter Raketen und Enderaugen. Ein abgebrochener Abschuss oder abgelehnter Spawn löst kein Ereignis aus. Läuft vor den Verzauberungen beim Spawn.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 87 | 1.45 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der den Gegenstand benutzt. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
+| `weapon` | `item` | nein | Der vollständige Stapel in der Hand vor der Benutzung, einschließlich aller geladenen Geschosse. |
+| `ammo` | `item` | nein | Der tatsächlich abgefeuerte Pfeil oder die Rakete aus der Waffe. Fehlt ohne separate Munition. Optional. |
+| `projectile` | [`handle:entity`](README.md#handles) | nein | Das angenommene Geschoss. Über dieses Handle lässt es sich in `projectile_hit` wiedererkennen. |

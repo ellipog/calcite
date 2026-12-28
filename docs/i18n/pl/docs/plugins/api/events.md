@@ -1311,3 +1311,35 @@ Gracz kliknął blok lewym przyciskiem myszy. Zaczyna go kopać albo niszczy go 
 | `face` | [`enum:Face`](types.md#face) | nie | Kliknięta ściana bloku. |
 | `state` | `u32` | nie | ID stanu bloku nadane w czasie działania serwera. |
 | `item` | `item` | nie | Przedmiot w głównej ręce. Pole pomijane, gdy ręka jest pusta. Opcjonalne. |
+
+## projectile_prepare
+
+Wywoływane raz przed załadowaniem kuszy, oddaniem salwy, rzutem przedmiotem, zarzuceniem wędki, rzuceniem oka Endera lub użyciem rakiety przez gracza. Anulowanie zachowuje amunicję, ładunek i wytrzymałość. Ładowanie i strzał to osobne czynności. Zwijanie żyłki i użycie Torpedy nie wywołują zdarzenia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 86 | 1.45 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz używający przedmiotu. |
+| `hand` | [`enum:Hand`](types.md#hand) | nie | Użyta ręka. |
+| `weapon` | `item` | nie | Cały stos w ręce przed użyciem, wraz ze wszystkimi załadowanymi pociskami. |
+| `ammo` | `item` | nie | Wybrany stos amunicji przed pobraniem lub pierwszy załadowany pocisk przy strzale z kuszy. Pole pomijane bez osobnej amunicji. Opcjonalne. |
+| `loading` | `bool` | nie | Prawda tylko przy ładowaniu kuszy. |
+
+## projectile_fired
+
+Wywoływane raz na każdy pocisk gracza przyjęty przez świat, w tym rzucone trójzęby, rakiety odpalone ręcznie i oczy Endera. Anulowany strzał i odmowa utworzenia pocisku nie wywołują zdarzenia. Następuje przed efektami zaklęć przy tworzeniu pocisku.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 87 | 1.45 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz używający przedmiotu. |
+| `hand` | [`enum:Hand`](types.md#hand) | nie | Użyta ręka. |
+| `weapon` | `item` | nie | Cały stos w ręce przed użyciem, wraz ze wszystkimi załadowanymi pociskami. |
+| `ammo` | `item` | nie | Dokładna strzała lub rakieta wystrzelona z broni. Pole pomijane bez osobnej amunicji. Opcjonalne. |
+| `projectile` | [`handle:entity`](README.md#handles) | nie | Przyjęty pocisk. Użyj tego uchwytu do rozpoznania go w `projectile_hit`. |

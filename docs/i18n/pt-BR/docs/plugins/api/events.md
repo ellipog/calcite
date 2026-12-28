@@ -1311,3 +1311,35 @@ Um jogador clicou com o botão esquerdo em um bloco: começa a cavá-lo, ou o qu
 | `face` | [`enum:Face`](types.md#face) | não | A face do bloco em que se clicou. |
 | `state` | `u32` | não | Seu ID de estado de bloco em tempo de execução. |
 | `item` | `item` | não | O item na mão principal, omitido se vazia. Opcional. |
+
+## projectile_prepare
+
+Disparado uma vez antes que o jogador carregue uma besta, dispare uma salva, arremesse um item, lance o anzol, lance um olho do End ou use um foguete. Cancelar preserva a munição, a carga e a durabilidade. Carregar e disparar são usos separados. Recolher a linha e usar Correnteza não disparam o evento.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 86 | 1.45 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que usa o item. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
+| `weapon` | `item` | não | A pilha completa na mão antes do uso, com todos os projéteis carregados. |
+| `ammo` | `item` | não | A pilha de munição escolhida antes da retirada ou o primeiro projétil carregado ao disparar uma besta. Ausente quando não há munição separada. Opcional. |
+| `loading` | `bool` | não | Verdadeiro apenas ao carregar uma besta. |
+
+## projectile_fired
+
+Disparado uma vez por projétil de jogador aceito pelo mundo, incluindo tridentes arremessados, foguetes lançados à mão e olhos do End. Não ocorre se o lançamento for cancelado ou a geração for recusada. Executado antes dos encantamentos de geração.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 87 | 1.45 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que usa o item. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
+| `weapon` | `item` | não | A pilha completa na mão antes do uso, com todos os projéteis carregados. |
+| `ammo` | `item` | não | A flecha ou o foguete que a arma realmente disparou. Ausente quando não há munição separada. Opcional. |
+| `projectile` | [`handle:entity`](README.md#handles) | não | O projétil aceito. Use este identificador para reconhecê-lo em `projectile_hit`. |
