@@ -142,6 +142,7 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 - `cooldown_ticks` (de 0 a 72000) muestra el enfriamiento de vanilla en el objeto, y solo funciona con `"player_use_item"`. Un `"player_swing"` no se puede cancelar, así que reclamarlo no detiene el ataque.
+- Para gastar una carga al iniciar el enfriamiento, pasa `after_use: try item.build(ctx)` a `claim` en `player_use_item`. Es una propuesta de cambio. Deja la casilla intacta hasta que termine el evento.
 - Un clic en un bloque también puede enviar un uso. `AbilityGate`, que se guarda por jugador, deja que una habilidad se ejecute como mucho una vez por tick.
 - Compara el ID del objeto o un componente privado, nunca su nombre ni su descripción, que un jugador puede copiar.
 

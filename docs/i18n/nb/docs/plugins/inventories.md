@@ -142,6 +142,7 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 - `cooldown_ticks` (0 til 72 000) viser ventetiden på itemet som i vanilla, og virker bare med `"player_use_item"`. En armsving kan ikke avbrytes, så angrepet går som vanlig selv om du bruker `claim` på den.
+- For å bruke en ladning når nedkjølingen starter, send `after_use: try item.build(ctx)` til `claim` i `player_use_item`. Det foreslår en endring. La plassen være urørt til hendelsen er ferdig.
 - Et klikk på en blokk kan også sende en bruk av itemet. Med en `AbilityGate` for hver spiller kjører en evne høyst én gang per tick.
 - Kjenn igjen itemet på ID-en eller en privat komponent, aldri på navnet eller loren. De kan en spiller kopiere.
 

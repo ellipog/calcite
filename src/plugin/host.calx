@@ -30,7 +30,7 @@ import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_W
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ENTITY_SPAWN, EVENT_ITEM_DROP, EVENT_PLAYER_KICK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_ADVANCEMENT_AWARDED, EVENT_PLAYER_USE_ITEM, EVENT_PROJECTILE_LAUNCH, event_field}
 import world.effects.{effect_id as gear_effect_id}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
-import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
+import plugin.abi_v1.{CAP_CONSOLE, CAP_WORLD_WRITE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_LIVE, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode, WorldInfo}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_INVOCATION_INPUT, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_LIVE, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
@@ -89,7 +89,7 @@ import plugin.abi_v1.{FEATURE_FEATURE_TYPES, PROVIDER_FEATURE}
 import worldgen.custom_features.{Site, site_at}
 import worldgen.features.{is_feature_type}
 import plugin.worldgen_selection.{Claim, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_SHUTDOWN, WORLDGEN_STAGE_OPS, WORLDGEN_TARGETS, valid_target}
-import registry.components.{CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs}
+import registry.components.{CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH}
 import registry.item_views.{CUSTOM_DATA, has_marker}
 import registry.registries.{Registries, builtin_registries}
 import registry.streams.{Streams}
@@ -1621,6 +1621,23 @@ fn checked_result(tag: Tag, bindings: Bindings, depth: i32) -> Tag ! i32 {
     return stack
 }
 
+// The handler spends charges or changes components of the stack that was
+// used. It must leave the same kind of item and cooldown in that hand.
+fn use_result(before: Tag, proposed: Tag, bindings: Bindings) -> Tag ! i32 {
+    let stack = try checked_result(proposed, bindings, PLAYER_STACK_DEPTH)
+    let Tag.Compound(a) = before else fail STATUS_BAD_LAYOUT
+    if let Tag.Compound(b) = stack {
+        if not a.contains("id") or not b.contains("id") or a["id"] != b["id"] { fail STATUS_BAD_ARGUMENT }
+    } else { fail STATUS_BAD_ARGUMENT }
+    if count_of(some(stack.copy())) > count_of(some(before.copy())) { fail STATUS_BAD_ARGUMENT }
+    let items = bindings.items.copy() ?? bindings.text_codecs.copy() else fail STATUS_WRONG_PHASE
+    let key = String("minecraft:use_cooldown")
+    if items.value.component(before.copy(), key.copy()) != items.value.component(stack.copy(), key) {
+        fail STATUS_BAD_ARGUMENT
+    }
+    return stack
+}
+
 // A single result edit covers every recipe output. Keep unmatched and
 // empty slots outside the editable set, even when several plugins run.
 fn checked_brew(before: Tag, tag: Tag, bindings: Bindings) -> Tag ! i32 {
@@ -1691,6 +1708,9 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
             if fields.contains(name) and tag.java_equals(fields[name]) { return (input.copy(), none) }
             let stack = try checked_result(tag, bindings, ENTITY_ITEM_DEPTH)
             fields.insert(name.copy(), stack)
+        } else if call.event == EVENT_PLAYER_USE_ITEM and name == "after_use" {
+            let result = if let before = fields.find("item") { try use_result(before, tag, bindings) } else { fail STATUS_BAD_LAYOUT }
+            fields.insert(name.copy(), result)
         } else if call.event == EVENT_BREW and name == "results" {
             let results = {
                 let before = fields.find(name) else fail STATUS_BAD_LAYOUT
@@ -9022,6 +9042,10 @@ impl HostV1 for CoreHost {
         let call = s.value.event() else {
             unsafe { _ = s.into_ptr() }
             return STATUS_WRONG_PHASE
+        }
+        if call.event == EVENT_PLAYER_USE_ITEM and field == "after_use" and (self.granted & (1u64 << u64(CAP_WORLD_WRITE))) == 0 {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_MISSING_CAPABILITY
         }
         if field == "command" and self.console_only(call) {
             unsafe { _ = s.into_ptr() }

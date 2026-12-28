@@ -1035,8 +1035,9 @@ Antes de usar o item na mão sem direcionar a ação a um bloco ou entidade. O c
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
 | `item` | `item` | não | A pilha de itens. |
 | `sneaking` | `bool` | não | Se o jogador está agachado segundo o servidor. |
-| `handled` | `bool` | sim | Defina como true para substituir o uso normal. O servidor mantém o item e aplica apenas a recarga solicitada. |
+| `handled` | `bool` | sim | Defina como true para substituir o uso normal. O tempo de recarga solicitado se aplica ao item original. |
 | `cooldown_ticks` | `i32` | sim | De 1 a 72000 para iniciar uma recarga com essa duração em ticks no grupo normal do item, com o uso substituído ou não. Ela começa com o uso e substitui a recarga do próprio item. Com 0 nenhuma é iniciada, e um uso normal mantém a do item. |
+| `after_use` | `item` | sim | A pilha que fica na mão quando o plugin trata o uso. Exige `world_write`. Mantenha o ID do item e `use_cooldown` e não aumente a quantidade. Se o uso for cancelado ou o conteúdo da mão mudar, a alteração e a recarga serão descartadas. Opcional. |
 
 ## player_crafted
 

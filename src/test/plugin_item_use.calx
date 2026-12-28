@@ -22,15 +22,16 @@ import world.pos.{BlockPos}
 const ACTION: str = #"
 import calcite.item_triggers.{Filter, Trigger, first_trigger}
 import calcite.{AbiError, BlockPos, EVENT_ITEM_PICKUP_COMMITTED, EVENT_REDSTONE_CHANGE, FACE_UP, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_SWING, HAND_MAIN, HAND_OFF, LOG_LEVEL_INFO, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED}
-import calcite.attrs.{Owner, on, plugin, session}
+import calcite.attrs.{Owner, Priority, on, plugin, session}
 import calcite.item_abilities.{Ability, AbilityGate, ability_input}
 import calcite.items.{edit_item, new_item}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag, parse_snbt}
 
-@plugin(id: "action", api: "1.10")
+@plugin(id: "action", api: "1.45")
 pub struct Action {
     gate: ActionGate
+    offer: Offer
     request: Request
     hit_block: HitBlock
     hit_entity: HitEntity
@@ -170,8 +171,20 @@ pub fn punch(ctx: RegionCtx, e: Event) ! AbiError {
     try targeted(ctx, e, EVENT_PLAYER_SWING, "swing")
 }
 
+// A handler that returns without claiming must not charge the next one's item.
+@on("player_use_item", priority: Priority.Early)
+pub fn offer(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Compound(held) = e.fields["item"] else return
+    if held["id"] == Tag.String("minecraft:clock") {
+        var edit = try edit_item(ctx, to_bytes(Tag.Compound(held.copy())))
+        try edit.put_tag(ctx, "charges", Tag.Int(0))
+        try ctx.event_set_field("after_use", try edit.build(ctx))
+    }
+}
+
 @on("player_use_item")
 pub fn request(ctx: RegionCtx, e: Event) ! AbiError {
+    assert(not e.fields.contains("after_use"))
     let p = e.player("player") else fail AbiError { code: -1 }
     let name = try ctx.player_name(p)
     let Tag.Int(hand) = e.fields["hand"] else fail AbiError { code: -2 }
@@ -222,6 +235,31 @@ pub fn request(ctx: RegionCtx, e: Event) ! AbiError {
         if id == "minecraft:clock" {
             let menu = try ctx.id_resolve(REGISTRY_MENU, "minecraft:generic_9x3")
             _ = try ctx.inventory_open_virtual(p, menu, to_bytes(Tag.String(String("Clock"))))
+        }
+        return
+    }
+    if id == "minecraft:amethyst_shard" or id == "minecraft:flint" or id == "minecraft:prismarine_shard" {
+        let use = Ability { item: id.copy(), cooldown_ticks: 16 }
+        let wrong = try new_item("brick")
+        let err(changed) = action.claim(ctx, use.copy(), try wrong.build(ctx)) else fail AbiError { code: -23 }
+        assert(changed.code == STATUS_BAD_ARGUMENT)
+        var next = try edit_item(ctx, action.stack.copy())
+        next.set_amount(3)
+        let err(more) = action.claim(ctx, use.copy(), try next.build(ctx)) else fail AbiError { code: -24 }
+        assert(more.code == STATUS_BAD_ARGUMENT)
+        next.set_amount(1)
+        try next.put_tag(ctx, "charges", Tag.Int(6))
+        var moved = next.copy()
+        try moved.cooldown(5.0f32, some(String("action:elsewhere")))
+        let err(group) = action.claim(ctx, use.copy(), try moved.build(ctx)) else fail AbiError { code: -25 }
+        assert(group.code == STATUS_BAD_ARGUMENT)
+        assert(try action.claim(ctx, use, try next.build(ctx)))
+        let ok(live) = Event.read(e.id, try ctx.invocation_input()) else fail AbiError { code: -26 }
+        assert(live.fields["item"] == e.fields["item"] and live.fields.contains("after_use"))
+        assert((try ctx.inventory_get(try ctx.player_inventory(p), action.slot)) == action.stack)
+        if id == "minecraft:flint" { try Event.cancel(ctx, true) }
+        if id == "minecraft:prismarine_shard" {
+            try ctx.inventory_set(try ctx.player_inventory(p), action.slot, try wrong.build(ctx))
         }
         return
     }
@@ -378,6 +416,33 @@ fn unhandled(rig: mut Rig, steve: usize) -> i32 {
     check(mut rig, "if items entity Steve weapon.mainhand minecraft:brick")
     // The replacement's NaN still matches when the player uses that item.
     request(mut rig, steve, 0, 211, [(String("minecraft:brick"), 22)])
+    let cleared = cooldowns_after(mut rig, steve, 24)
+    assert(cleared == [(String("minecraft:brick"), 0)], "brick cooldown: {cleared}")
+    // The item changes only once, even for two requests in one tick. A
+    // cooldown on the group also stops the other hand until the timer ends.
+    let pair = "amethyst_shard[minecraft:use_cooldown=\{seconds:1.0f,cooldown_group:\"action:shards\"\}] 2"
+    hold(mut rig, pair)
+    rig.console("item replace entity Steve weapon.offhand with minecraft:{pair}")
+    rig.tick_n(2)
+    request(mut rig, steve, 0, 212, [(String("action:shards"), 16)], repeat: true)
+    check(mut rig, "if items entity Steve weapon.mainhand minecraft:amethyst_shard[minecraft:custom_data~\{\"action:charges\":6\}]")
+    let first = answer(mut rig, "execute if items entity Steve weapon.mainhand minecraft:amethyst_shard")
+    assert(first == "Test passed. Count: 1", "spent exactly one shard: {first}")
+    request(mut rig, steve, 1, 214, [])
+    let untouched = answer(mut rig, "execute if items entity Steve weapon.offhand minecraft:amethyst_shard")
+    assert(untouched == "Test passed. Count: 2", "cooling off hand: {untouched}")
+    let expired = cooldowns_after(mut rig, steve, 18)
+    assert(expired == [(String("action:shards"), 0)], "shared cooldown: {expired}")
+    request(mut rig, steve, 1, 215, [(String("action:shards"), 16)])
+    check(mut rig, "if items entity Steve weapon.offhand minecraft:amethyst_shard[minecraft:custom_data~\{\"action:charges\":6\}]")
+    rig.tick_n(18)
+    hold(mut rig, "flint 2")
+    request(mut rig, steve, 0, 216, [])
+    let kept = answer(mut rig, "execute if items entity Steve weapon.mainhand minecraft:flint")
+    assert(kept == "Test passed. Count: 2", "cancelled use: {kept}")
+    hold(mut rig, "prismarine_shard 2")
+    request(mut rig, steve, 0, 217, [])
+    check(mut rig, "if items entity Steve weapon.mainhand minecraft:brick")
     // A menu the plugin opened stops the use, and its cooldown still starts.
     hold(mut rig, "clock[minecraft:use_cooldown=\{seconds:1.0f\}]")
     request(mut rig, steve, 0, 209, [(String("minecraft:clock"), 35)])
@@ -709,7 +774,9 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
         String("Steve 0 minecraft:bow"), String("Steve 0 minecraft:compass"), String("Steve 1 minecraft:compass"),
         String("Steve 0 minecraft:feather"), String("Steve 0 minecraft:ender_pearl"), "action projectile_release {pearl} minecraft:ender_pearl",
         String("Steve 0 minecraft:goat_horn"), String("Steve 0 minecraft:golden_apple"), String("Steve 1 minecraft:stick"), String("Steve 0 minecraft:golden_apple"),
-        String("Steve 0 minecraft:paper"), String("Steve 0 minecraft:clay_ball"), String("Steve 0 minecraft:brick"), String("Steve 0 minecraft:clock"),
+        String("Steve 0 minecraft:paper"), String("Steve 0 minecraft:clay_ball"), String("Steve 0 minecraft:brick"),
+        String("Steve 0 minecraft:amethyst_shard"), String("Steve 1 minecraft:amethyst_shard"), String("Steve 0 minecraft:flint"),
+        String("Steve 0 minecraft:prismarine_shard"), String("Steve 0 minecraft:clock"),
         String("action sprint_start -1 -"), String("action sprint_stop -1 -"), String("action sneak_start -1 -"),
         String("block"), String("gated"), String("entity"), String("swing"), String("shift offhand"), String("action sneak_stop -1 -"), String("action plate_press -1 -"), String("action jump -1 -"),
         "action mount {cart} -", String("action sneak_start -1 -"), "action dismount {cart} -", String("action sneak_stop -1 -"),
@@ -740,14 +807,14 @@ fn exercise(dir: String, active: bool, replay: bool) {
         assert(report.same(), report.to_string())
         let driver = mut server.driver.value else panic("missing replay driver")
         let got = notices(mut driver.host)
-        assert(got.len() == 65 and got.join("\n") == read_text("{dir}/events")!!, "item use replay changed {got}")
+        assert(got.len() == 69 and got.join("\n") == read_text("{dir}/events")!!, "item use replay changed {got}")
         driver.host.shutdown()
         return
     }
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     let trace = scene(mut rig, active)
-    assert(trace.len() == (if active { 65usize } else { 0usize }), "item use events {trace}")
+    assert(trace.len() == (if active { 69usize } else { 0usize }), "item use events {trace}")
     stopped(mut rig)
     if active {
         write_text("{dir}/events", trace.join("\n"))!
@@ -776,7 +843,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "action", String(ACTION), "\"events\", \"world_write\", \"virtual\", \"persistence\"", runtime == "wasm", "1.10"))
+            assert(build_plugin(dir.copy(), "action", String(ACTION), "\"events\", \"world_write\", \"virtual\", \"persistence\"", runtime == "wasm", "1.45"))
         }
         if not published(dir.copy(), publish, runtime) {
             run_child("plugin_item_use", "CALCITE_ITEM_USE_CONTROL", dir.copy(), true)
