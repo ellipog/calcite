@@ -50,7 +50,7 @@ module server.level
 
 import world.environment.{Reading as EnvReading, find as find_attribute}
 import registry.codecs.{environment_attributes}
-import world.hopper_reach.{HopperWorld, Shearable, Wearer}
+import world.hopper_reach.{CartSlots, HopperWorld, Shearable, Wearer}
 import json.tree.{Json, Member}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Accounter, HIDDEN, Tag, calcite_mark}
@@ -4355,7 +4355,7 @@ pub struct Level {
     cart_output_on: ((i32, i32, i32), List<CartOutput>)? = none
     /// The loot comparators' reads on detector rails made of minecarts, by their IDs, for its
     /// server to give them, `take_carts_unpacked` (CAL-789).
-    pub carts_unpacked: List<(i32, List<Tag?>)> = List<(i32, List<Tag?>)>()
+    pub carts_unpacked: List<(i32, CartSlots)> = List<(i32, CartSlots)>()
     /// What hoppers reach of its entities as its block entities tick, its server's to give it and
     /// take back (CAL-277).
     pub hopper_world: HopperWorld? = none
@@ -6918,13 +6918,14 @@ impl Level {
     }
 
     /// Starts or stops keeping what changes, numbered from `from` where it starts.
-    pub fn watch_changes(mut self, on: bool, data: bool, items: bool, placed: bool, from: i64) {
+    pub fn watch_changes(mut self, on: bool, data: bool, items: bool, placed: bool, held: bool, from: i64) {
         self.settle_changes()
         // Hoppers moving items together say nothing of each one.
         if on and data and not self.changes.data { self.flush_hoppers() }
         self.changes.watch(on, from)
         self.changes.items = on and items
         self.changes.placed = on and placed
+        self.changes.held = on and held
         self.changes.data = on and data
         self.causing = self.changes.on or self.guards != none
     }
@@ -6934,7 +6935,7 @@ impl Level {
     pub fn begin_cause(mut self, cause: own ChangeCause) -> ChangeCause? {
         if not self.causing { return none }
         self.settle_changes()
-        if self.changes.items { self.lay_drops() }
+        if self.changes.follows_drops() { self.lay_drops() }
         let was = self.changes.cause.copy()
         self.changes.cause = cause
         return some(was)
@@ -6943,7 +6944,7 @@ impl Level {
     pub fn end_cause(mut self, was: own ChangeCause?) {
         if let cause = was {
             self.settle_changes()
-            if self.changes.items { self.lay_drops() }
+            if self.changes.follows_drops() { self.lay_drops() }
             self.changes.cause = cause
         }
     }
@@ -6957,9 +6958,9 @@ impl Level {
     }
 
     /// What was behind each of what waits in `dropped`, for `drop_cause`; empty where nobody
-    /// watches items.
+    /// watches what it is.
     pub fn take_drop_causes(mut self) -> List<(usize, ChangeCause)> {
-        if not self.changes.items { return [] }
+        if not self.changes.follows_drops() { return [] }
         self.lay_drops()
         let out = self.drop_causes.copy()
         self.drop_causes.clear()
@@ -6985,7 +6986,9 @@ impl Level {
         let taken = by == CAUSE_COMMAND or by == CAUSE_PLUGIN
         for n in notes {
             var note = n.copy()
-            let unlaid = note.cause.kind == CAUSE_OTHER or (taken and note.cause.kind == CAUSE_PORTAL)
+            // A block entity that made a comparator read a cart may have only a source position.
+            let unnamed = note.cause.kind == CAUSE_OTHER and (note.held == none or note.cause.from == none)
+            let unlaid = unnamed or (taken and note.cause.kind == CAUSE_PORTAL)
             if unlaid and (note.what == CHANGE_ITEM_GONE or note.what >= CHANGE_ENTITY_PUT) { note.cause = self.changes.cause.copy() }
             self.changes.record_item(note, self.game_time)
         }
@@ -16600,7 +16603,7 @@ impl Level {
 
     /// The loot comparators' reads on detector rails made of minecarts since this was last asked,
     /// by their IDs, for its server to fill them with (CAL-789).
-    pub fn take_carts_unpacked(mut self) -> List<(i32, List<Tag?>)> {
+    pub fn take_carts_unpacked(mut self) -> List<(i32, CartSlots)> {
         let out = self.carts_unpacked.copy()
         self.carts_unpacked.clear()
         return out
@@ -19019,7 +19022,7 @@ impl Level {
     fn cause_of_ticker(mut self, ticker: i32, at: BlockPos) {
         let kind = if ticker == HOPPER_TICKER { CAUSE_HOPPER } else if ticker == PISTON_TICKER { CAUSE_PISTON } else if ticker == CATALYST_TICKER { CAUSE_SPREAD } else { CAUSE_OTHER }
         self.settle_changes()
-        if self.changes.items { self.lay_drops() }
+        if self.changes.follows_drops() { self.lay_drops() }
         self.changes.cause = ChangeCause { kind: kind, from: some((at.x, at.y, at.z)), about: self.what_at(at.x, at.y, at.z) }
     }
 
@@ -37260,7 +37263,7 @@ impl BlockLevel for Level {
             }
             self.cart_output_on = some((at, kept))
         }
-        if let hw = self.hopper_world.take() {
+        if let hw = self.take_hopper_world() {
             var kept = hw
             for i in 0..kept.boxes.len() {
                 if kept.boxes[i].id == id {
@@ -37269,11 +37272,13 @@ impl BlockLevel for Level {
                     kept.boxes[i].loot_table = none
                     kept.boxes[i].unpacked = true
                     kept.boxes[i].changed = true
+                    kept.stepped(i)
                 }
             }
             self.hopper_world = some(kept)
         }
-        self.carts_unpacked.push((id, slots))
+        let cause = if self.changes.held { some(self.changes.cause.copy()) } else { none }
+        self.carts_unpacked.push((id, CartSlots { items: slots, cause: cause }))
     }
 
     fn put_crafted(mut self, f: Facts, x: i32, y: i32, z: i32, side: i32, cx: i32, cy: i32, cz: i32, stack: Tag) -> (bool, Tag?) ! Thrown {
@@ -38806,7 +38811,10 @@ impl BlockLevel for Level {
     }
 
     fn take_hopper_world(mut self) -> HopperWorld? {
-        return self.hopper_world.take()
+        if not self.changes.held { return self.hopper_world.take() }
+        var w = self.hopper_world.take() else return none
+        w.cause = self.changes.cause.copy()
+        return some(w)
     }
 
     fn has_hopper_entities(self, x: i32, y: i32, z: i32) -> bool {
