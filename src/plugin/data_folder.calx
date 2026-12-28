@@ -131,6 +131,8 @@ pub fn off_so_far(at: u64) -> (u64, u64) {
 /// What a plugin asks of its data folder, each path relative to it.
 pub enum Ask {
     Read(String)
+    /// So many bytes of a file from a place on, for one that's larger than a read may be.
+    ReadPart(String, u64, u64)
     Write(String, List<u8>)
     Append(String, List<u8>)
     Stat(String)
@@ -170,6 +172,7 @@ impl Ask {
     fn key(self, plugin: String) -> String {
         return match self {
             Ask.Read(p) => "{plugin} read {p}",
+            Ask.ReadPart(p, from, length) => "{plugin} read_part {from} {length} {p}",
             Ask.Write(p, _) => "{plugin} write {p}",
             Ask.Append(p, _) => "{plugin} append {p}",
             Ask.Stat(p) => "{plugin} stat {p}",
@@ -193,6 +196,7 @@ impl Ask {
     fn about(self) -> String? {
         return match self {
             Ask.Read(p) => some(p.copy()),
+            Ask.ReadPart(p, _, _) => some(p.copy()),
             Ask.Write(p, _) => some(p.copy()),
             Ask.Append(p, _) => some(p.copy()),
             Ask.Stat(p) => some(p.copy()),
@@ -233,6 +237,7 @@ impl Ask {
     fn refused(self, of: Folders) -> Failure? {
         return match self {
             Ask.Read(p) => of.problem(p, false),
+            Ask.ReadPart(p, _, length) => of.problem(p, false) ?? if length > u64(MAX_FILE) { some(Failure { status: STATUS_BAD_ARGUMENT, path: p.copy(), why: "at most {MAX_FILE / 1048576} MiB at a time" }) } else { none },
             Ask.Write(p, _) => of.problem(p, false),
             Ask.Append(p, _) => of.problem(p, false),
             Ask.Stat(p) => of.problem(p, true),
@@ -304,7 +309,7 @@ pub struct Answer {
     pub status: i32 = STATUS_OK
     /// Why it failed, in words.
     pub why: String = String()
-    /// What `Read` read, the names `List` found with a zero byte between them, or what `Space` found, for
+    /// What `Read` or `ReadPart` read, the names `List` found with a zero byte between them, or what `Space` found, for
     /// `space_of`.
     pub data: List<u8> = []
     /// What `Stat` found.
@@ -586,6 +591,28 @@ impl View {
         }
         if bytes.len() > MAX_FILE { fail broken(path, String("over the 16 MiB a plugin can read")) }
         return bytes
+    }
+
+    // The `length` bytes from `from` on, at most `MAX_FILE`, or fewer where the file ends.
+    fn read_some(self, path: String, from: u64, length: u64, room: u64) -> List<u8> ! Failure {
+        var most: u64 = 0
+        match try self.look(path) {
+            Look.Missing => fail missing(path),
+            Look.Folder(_) => fail broken(path, String("is a directory")),
+            Look.File(size, _, _) => most = length.min(size.saturating_sub(from)),
+        }
+        if most > room { fail spent(path) }
+        if most == 0 { return [] }
+        if let held = self.held {
+            if let Change.File(bytes, _) = held.changes.find(path) {
+                let start = usize.wrap(from)
+                return bytes[start..start + usize.wrap(most)]
+            }
+        }
+        return match read_part(self.at(path), from, usize.wrap(most)) {
+            ok(b) => b,
+            err(e) => fail failed(path, e),
+        }
     }
 
     fn write(mut self, path: String, data: List<u8>) ! Failure {
@@ -1789,6 +1816,7 @@ impl DataFolders {
     fn act(mut self, plugin: String, view: mut View, ask: Ask, room: u64, time_ns: u64, holds_ns: u64?) -> Answer ! Failure {
         match ask {
             Ask.Read(path) => return Answer { data: try view.read(path, room) },
+            Ask.ReadPart(path, from, length) => return Answer { data: try view.read_some(path, from, length, room) },
             Ask.Write(path, data) => try view.write(path, data),
             Ask.Append(path, data) => try view.append(path, data),
             Ask.Stat(path) => return Answer { stat: some(try view.stat(path)) },

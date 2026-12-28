@@ -1,0 +1,123 @@
+/// A converted plugin that reads files of its own that are larger than the server gives at once, on a live server
+/// (CAL-2835): the library gets them in parts, up to the most it holds in memory.
+module test.plugin_java_large_file
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write, write_parts}
+import std.path.{join}
+import test.support.java_class.{jar_of}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PART: usize = 16777216
+const MOST: u64 = 134217728
+
+const PLUGIN: str = #"
+file plugin.yml
+name: Large
+version: 1
+main: probe.Main
+api-version: '1.21'
+endfile
+class probe/Main extends org/bukkit/plugin/java/JavaPlugin
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V
+return
+end
+method read (Ljava/lang/String;)V public
+label from
+aload_0
+invokevirtual probe/Main.getDataFolder ()Ljava/io/File;
+invokevirtual java/io/File.toPath ()Ljava/nio/file/Path;
+aload_1
+invokeinterface java/nio/file/Path.resolve (Ljava/lang/String;)Ljava/nio/file/Path;
+invokestatic java/nio/file/Files.readAllBytes (Ljava/nio/file/Path;)[B
+astore_2
+aload_0
+new java/lang/String
+dup
+aload_2
+aload_2
+arraylength
+bipush 7
+isub
+bipush 7
+invokespecial java/lang/String.<init> ([BII)V
+invokevirtual probe/Main.log (Ljava/lang/String;)V
+aload_0
+aload_2
+arraylength
+invokestatic java/lang/String.valueOf (I)Ljava/lang/String;
+invokevirtual probe/Main.log (Ljava/lang/String;)V
+return
+label to
+label failed
+astore_2
+aload_0
+aload_2
+invokestatic java/lang/String.valueOf (Ljava/lang/Object;)Ljava/lang/String;
+invokevirtual probe/Main.log (Ljava/lang/String;)V
+return
+catch from to failed java/io/IOException
+end
+method log (Ljava/lang/String;)V public
+aload_0
+invokevirtual probe/Main.getLogger ()Ljava/util/logging/Logger;
+aload_1
+invokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V
+return
+end
+method onEnable ()V public
+aload_0
+ldc text "whole.bin
+invokevirtual probe/Main.read (Ljava/lang/String;)V
+aload_0
+ldc text "parts.bin
+invokevirtual probe/Main.read (Ljava/lang/String;)V
+aload_0
+ldc text "most.bin
+invokevirtual probe/Main.read (Ljava/lang/String;)V
+aload_0
+ldc text "over.bin
+invokevirtual probe/Main.read (Ljava/lang/String;)V
+return
+end
+endclass
+"#
+
+// `size` bytes, the last of which say so.
+fn ending(size: usize) -> List<u8> {
+    var out: List<u8> = [65; size - 7]
+    out.extend("the end".to_bytes())
+    return out
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    let its = join(plugins.copy(), "Large")
+    make_dir_all(its.copy())!
+    write(join(its.copy(), "whole.bin"), ending(PART))!
+    write(join(its.copy(), "parts.bin"), ending(PART + PART + 9))!
+    write_parts(join(its.copy(), "most.bin"), [(MOST - 7, "the end".to_bytes())], false)!
+    write_parts(join(its, "over.bin"), [(MOST, [1])], false)!
+    let jar = join(dir.copy(), "Large.jar")
+    write(jar, jar_of(String(PLUGIN)))!
+    let said = convert(calx, [jar], join(plugins, "large.calcite"))
+    assert(not said.contains("aren't there"), said)
+
+    var s = Server.start(dir.copy())
+    let told = s.log.filter(|l| l.starts_with("[large] ")).map(|l| l["[large] ".len()..].copy()).filter(|l| not l.ends_with("Large v1"))
+    let wants: List<String> = ["the end", "{PART}", "the end", "{PART + PART + 9}", "the end", "{MOST}"]
+    assert(told.len() == 7 and told[..6] == wants, "each file as it is: {s.log} {s.faults}")
+    assert(told[6].contains("over the 128 MiB a converted plugin can read of a file"), "one that's too large: {told[6]}")
+    s.stop()
+    assert(s.faults.is_empty(), "faults: {s.faults}")
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -141,6 +141,7 @@ The name is 1 to 64 letters, digits, `_`, `-` and `.`, spelled as the folder is.
 | Call | Does |
 | --- | --- |
 | `data_folder_read(path)` | Reads a whole file, up to 16 MiB. |
+| `data_folder_read_part(path, from, length)` | Reads up to 16 MiB of a file from a byte on, since 1.60. Fewer bytes, or none, at its end. For a file over 16 MiB. |
 | `data_folder_write(path, data)` | Replaces or makes a file, up to 16 MiB. It's written beside the file and renamed over it, so a crash of the server leaves the old file or the new one. |
 | `data_folder_append(path, data)` | Adds to the end of a file, or makes it. |
 | `data_folder_stat(path)` | A `DataFolderStat`: file or folder, size, and when it was last changed. |
@@ -157,7 +158,7 @@ They work in a region, the global instance and `NetCtx`. A path is relative to t
 | --- | --- |
 | `not_found` | The file, or a folder on the way to it, isn't there. |
 | `denied` | The path leaves the folder or passes through a link, the system refuses it, the file is read-only, or it's `plugin.toml` right in the folder. |
-| `io_error` | Anything else: a full disk, a folder where a file is wanted, a folder that isn't empty, or a file over 16 MiB. |
+| `io_error` | Anything else: a full disk, a folder where a file is wanted, a folder that isn't empty, or a file over 16 MiB read whole. |
 | `budget_exceeded` | The plugin has made 4,096 calls or moved 64 MiB in this tick, or this tick has waited 15 seconds for plugins' files and [chunks](calling-the-host.md), all plugins together. That's less where `crash-hang-seconds` or `max-tick-time` comes to under 25 seconds. In `on_load` and `on_unload`, and for a plugin with [`hold_tick`](capabilities-and-budgets.md#plugins-that-may-be-slow) in every tick, it's 65,536 calls and 1 GiB. Loading and unloading have no time limit as the server starts and stops. |
 
 Since 1.60, `world_folder_stat(path)` and `world_folder_list(path)` say the same of the server's world folder, for a plugin that looks there for worlds: `dimensions/minecraft/the_nether` is the Nether's folder. An open world has its `region`, `entities`, `poi` and `data` folders before anything is saved in them. They give names, sizes and times, never what's in a file, and outside `dimensions` only what's right in the world folder.

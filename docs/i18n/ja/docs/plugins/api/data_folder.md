@@ -11,7 +11,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## data_folder_read
 
-ファイル全体を読み取ります。16 MiB を超えるファイルは `io_error` を返します。
+ファイル全体を読み取ります。16 MiB を超えるファイルは `io_error` を返すので、`data_folder_read_part` で分けて読み取ります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -285,3 +285,23 @@ int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size
 | `path` | `str` | フォルダー。空ならワールドフォルダー自体。 |
 
 結果: `str`. ゼロバイトで区切った名前。空のフォルダーでは空。
+
+## data_folder_read_part
+
+ファイルの一部を読み取ります。`data_folder_read` では大きすぎるファイル用です。要求より少ないバイト数になるのはファイルの末尾だけで、末尾より後では何も返りません。呼び出しのたびにファイルを開き直すため、2 回の呼び出しの間に内容が変わると、両方の版の部分が混ざることがあります。一度に 16 MiB を超えると `bad_argument` です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 706 | 1.60 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_data_folder_read_part(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint64_t from, uint64_t length, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `path` | `str` | ファイル。 |
+| `from` | `u64` | 最初のバイトのファイル内での位置。 |
+| `length` | `u64` | バイト数。最大 16 MiB。 |
+
+結果: `bytes`. そこにある内容。

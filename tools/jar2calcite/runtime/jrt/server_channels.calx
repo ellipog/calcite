@@ -10,11 +10,12 @@ import jrt.ids.{random_uuid}
 import jrt.maps.{new_linked_hash_map, pairs_of, put, remove}
 import jrt.minecraft_handles as handles
 import jrt.minecraft_network.{belongs_to, network, new_network, set_channel}
-import jrt.minecraft_packets.{Body}
+import jrt.minecraft_packets.{Body, Reader, world_in}
 import jrt.minecraft_server.{the_server}
 import jrt.netty_channels as channels
 import jrt.netty_futures.{settled_promise}
-import jrt.outside.{Passing, Uuid}
+import jrt.outside.{Arriving, Passing, Place, Uuid}
+import jrt.packet_ids as packets
 import jrt.players.{everyone, player_ref}
 import jrt.vm.{Vm}
 import std.nbt.{Tag}
@@ -272,17 +273,58 @@ pub fn take(vm: mut Vm, p: Passing) {
     if p.state == PLAY and was != PLAY {
         told(mut vm, channel, p.line, false, CONFIGURATION, SERVER_FINISHES, Body {}, "finish_configuration")
         told(mut vm, channel, p.line, true, CONFIGURATION, CLIENT_FINISHES, Body {}, "finish_configuration")
+    } else if p.state == CONFIGURATION and was == PLAY {
+        told(mut vm, channel, p.line, false, PLAY, START_CONFIGURATION, Body {}, "start_configuration")
+        told(mut vm, channel, p.line, true, PLAY, CONFIGURATION_ACKNOWLEDGED, Body {}, "configuration_acknowledged")
+    }
+    if p.state == PLAY and not p.is_theirs and (p.id == packets.CLIENTBOUND_LOGIN or p.id == packets.CLIENTBOUND_PLAYER_POSITION) {
+        note_place(mut vm, p)
+    }
+    // The server sends the first packets of the game before it says who gets them.
+    if p.state == PLAY and not channels.has_player(vm, channel) {
         if let who = p.who {
             let player = player_ref(mut vm, who)
             channels.set_player(mut vm, channel, player)
             let connection = channels.receiver_in(vm, channel)
             belongs_to(mut vm, connection, player)
         }
-    } else if p.state == CONFIGURATION and was == PLAY {
-        told(mut vm, channel, p.line, false, PLAY, START_CONFIGURATION, Body {}, "start_configuration")
-        told(mut vm, channel, p.line, true, PLAY, CONFIGURATION_ACKNOWLEDGED, Body {}, "configuration_acknowledged")
+    }
+    if let who = p.who {
+        settle(mut vm, p.line, who)
     }
     channels.take(mut vm, p)
+}
+
+// Keeps where the server tells a client it is as it comes into the game, for handlers that ask before a tick has said it.
+fn note_place(vm: mut Vm, p: Passing) {
+    if p.id == packets.CLIENTBOUND_LOGIN {
+        if let world = world_in(p.id, p.body) {
+            vm.arriving.insert(p.line, Arriving { world: world })
+        }
+        return
+    }
+    let one = mut vm.arriving.find(p.line) else return
+    var r = Reader { bytes: p.body.copy() }
+    _ = r.varint()
+    let (x, y, z) = (f64.from_bits(r.long()), f64.from_bits(r.long()), f64.from_bits(r.long()))
+    // How fast they go.
+    r.skip(24)
+    let (yaw, pitch) = (r.float(), r.float())
+    // Which of them add to what the client had, of which it has nothing yet.
+    let adds = r.int()
+    if r.is_over or adds != 0 { return }
+    one.spot = some((x, y, z, yaw, pitch))
+}
+
+fn settle(vm: mut Vm, line: u64, who: Uuid) {
+    var one = vm.arriving.remove(line) else return
+    if let (x, y, z, yaw, pitch) = one.spot {
+        let at = Place { world: one.world.copy(), x: x, y: y, z: z, yaw: yaw, pitch: pitch }
+        vm.host.put_place(who, at)
+        return
+    }
+    one.who = some(who)
+    vm.arriving.insert(line, one)
 }
 
 /// What a connection is at once somebody plays through it.

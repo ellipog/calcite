@@ -11,7 +11,7 @@ Ein Ordner unter `plugins/` mit synchronem Lese- und Schreibzugriff. Pfade sind 
 
 ## data_folder_read
 
-Liest eine Datei vollständig ein. Bei mehr als 16 MiB lautet das Ergebnis `io_error`.
+Liest eine Datei vollständig ein. Bei mehr als 16 MiB lautet das Ergebnis `io_error`. Eine solche liest `data_folder_read_part` in Teilen.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -285,3 +285,23 @@ int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size
 | `path` | `str` | Der Ordner oder leer für den Weltordner selbst. |
 
 Ergebnis: `str`. Die Namen, jeweils durch ein Nullbyte getrennt. Bei einem leeren Ordner ist das Ergebnis leer.
+
+## data_folder_read_part
+
+Liest einen Teil einer Datei, etwa einer, die für `data_folder_read` zu groß ist. Weniger Bytes als verlangt gibt es nur am Dateiende, dahinter keine. Jeder Aufruf öffnet die Datei neu. Ändert sie sich zwischen zwei Aufrufen, können die Teile aus beiden Fassungen stammen. `bad_argument` bei mehr als 16 MiB auf einmal.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 706 | 1.60 | region, global, net, server, live | `data_folder` | `data_folder` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_data_folder_read_part(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint64_t from, uint64_t length, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `path` | `str` | Die Datei. |
+| `from` | `u64` | Die Position des ersten Bytes in der Datei. |
+| `length` | `u64` | Die Anzahl der Bytes, höchstens 16 MiB. |
+
+Ergebnis: `bytes`. Die gelesenen Bytes.

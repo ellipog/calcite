@@ -11,7 +11,7 @@ description: 在 plugins/ 中的一个文件夹里读取、写入、列出、重
 
 ## data_folder_read
 
-读取整个文件。超过 16 MiB 的文件返回 `io_error`。
+读取整个文件。超过 16 MiB 的文件返回 `io_error`，请用 `data_folder_read_part` 分段读取。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -285,3 +285,23 @@ int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size
 | `path` | `str` | 文件夹；留空表示世界文件夹本身。 |
 
 结果： `str`. 以零字节分隔的名称；空文件夹返回空内容。
+
+## data_folder_read_part
+
+读取文件的一部分，用于超出 `data_folder_read` 上限的文件。只有到文件末尾时才会少于请求的字节数，末尾之后不返回任何字节。每次调用都会重新打开文件，因此若文件在两次调用之间改变，得到的部分可能来自两个版本。一次超过 16 MiB 时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 706 | 1.60 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_data_folder_read_part(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint64_t from, uint64_t length, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `path` | `str` | 文件。 |
+| `from` | `u64` | 第一个字节在文件中的位置。 |
+| `length` | `u64` | 字节数，最多 16 MiB。 |
+
+结果： `bytes`. 该处的内容。
