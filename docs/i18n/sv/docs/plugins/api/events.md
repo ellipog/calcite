@@ -351,7 +351,7 @@ En spelare tar ett tillverkningsresultat.
 
 ## entity_spawn
 
-En entitet ska just spawna. Att avbryta stoppar den. Servern utlöser inte den här händelsen ännu.
+En entitet är på väg in i en värld, vad den än kommer av. Att avbryta håller den borta. Den är inte där ännu: bara händelsens hanterare kan läsa den, och det de ber om görs när den är på plats. Det som kommer tillbaka med en sparad chunk eller en spelare, det som går genom en portal och spelare utlöser den inte.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -364,7 +364,7 @@ En entitet ska just spawna. Att avbryta stoppar den. Servern utlöser inte den h
 
 ## entity_remove
 
-En entitet togs bort: dödad, kasserad eller despawnad. Servern utlöser inte den här händelsen ännu.
+En entitet är borta för gott: dödad, kasserad eller despawnad. Händelsen utlöses efter mobbarnas turer i den ticken, och bara dess hanterare kan fortfarande läsa entiteten, som den var när den försvann. Det som laddas ur med sin chunk eller spelare, det som går genom en portal och spelare utlöser den inte.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -373,7 +373,7 @@ En entitet togs bort: dödad, kasserad eller despawnad. Servern utlöser inte de
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
-| `reason` | `str` | nej | Vanillas orsak till borttagningen, som `killed` eller `discarded`. |
+| `reason` | `str` | nej | Vanillas orsak till borttagningen: `killed`, även med `/kill`, eller `discarded` för allt annat. |
 
 ## entity_damage
 
@@ -484,7 +484,7 @@ En explosion ska just bryta block och skada entiteter. Avbryts den stoppas allt,
 
 ## entity_target
 
-En mobb väljer ett nytt mål. Servern utlöser inte den här händelsen ännu.
+En mobb väljer ett nytt mål.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -1248,3 +1248,66 @@ En spelregel har fått ett nytt värde. Levereras vid nästa pluginbarriär, i o
 | `cause` | [`enum:StateCause`](types.md#statecause) | nej | Vad som ändrade den, det sista där det var flera. |
 | `before` | `str` | nej | Värdet före: `true`, `false` eller ett heltal. |
 | `after` | `str` | nej | Värdet nu. |
+
+## player_advancement_awarded
+
+Händelsen anger vilket kriterium som fick spelaren att slutföra ett framsteg. Den utlöses före belöningar och tillkännagivanden, som kan dröja. Om framsteget återkallas och spelaren slutför det igen kommer en ny avisering. Att ge samma kriterium två gånger har ingen effekt. Händelsen utlöses inte om spelaren slutför framsteget under ett liveanrop från ett plugin, även om kriteriet ges med `live_player_grant`.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 82 | 1.27 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som slutförde framsteget. |
+| `advancement` | `str` | nej | Framstegets register-id, till exempel `minecraft:story/root`. |
+| `criterion` | `str` | nej | Kriteriet som gjorde framsteget komplett när spelaren fick det. |
+
+## projectile_launch
+
+Händelsen utlöses innan en spelare skjuter en pil, avfyrar en raket med armborst, kastar en dryck, enderpärla, snöboll, isboll, ett ägg, en erfarenhetsflaska eller vindladdning, eller kastar ut en fiskekrok. Varje skott kan avbrytas för sig. Då skapas ingen projektil och de förtrollningar som annars skulle aktiveras när den skapas uteblir. Föremålet räknas fortfarande som använt, med vanlig förbrukning och vanligt slitage på vapnet. Bara `velocity` kan ändras. Handtaget `projectile` saknar ögonblicksbild tills entiteten kommer in i världen. En fiskekrok saknar `item`. Ett kast med treudd utlöser inte händelsen och både inventariet och projektilen fungerar som vanligt. Händelsen utlöses inte heller av skott från mobbar eller automater, raketer som används för hand eller entiteter som frammanas, överförs eller läses in.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 83 | 1.27 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som avfyrar projektilen. |
+| `projectile` | [`handle:entity`](README.md#handles) | nej | Projektilen som ska avfyras. Den får sitt handtag innan den kommer in i världen. |
+| `shooter` | [`handle:entity`](README.md#handles) | nej | Entitetshandtaget för spelaren som avfyrar projektilen. |
+| `item` | `str` | nej | Register-id för projektilens föremål eller för stapeln den skapades från, till exempel `minecraft:arrow`. Saknas för fiskekrokar. Valfritt. |
+| `pos` | `vec3` | nej | Startpositionen i block. |
+| `velocity` | `vec3` | ja | Begynnelsehastigheten i block per tick. Varje ändrad komponent måste vara ett ändligt tal från och med -10 till och med 10. |
+
+## recipe_book_place
+
+En spelare valde ett recept i receptboken, så servern ska just flytta deras föremål till tillverkningsrutnätet eller ugnen de har öppen. Den kommer även när de har för få föremål och bara skulle se vad som saknas. Att avbryta flyttar ingenting. Inget `inventory_click` kommer för det. Den kommer även för `crafting_transfer`, när spelaren har föremålen och de ger ett recept.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 84 | 1.30 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nej | Det öppna inventariet. |
+| `recipe` | `str` | nej | Receptets ID. |
+| `all` | `bool` | nej | Om de bad om så många som får plats, med skift-klick. |
+
+## player_attack_block
+
+En spelare vänsterklickade på ett block: spelaren börjar gräva i det, eller bryter det direkt i kreativt läge eller där det går av en enda träff. Den tillfrågas innan något händer med det, alltså innan ett notblock spelar, redstonemalm lyser upp eller ett verktygs träffeffekter körs, och före `player_break_check`. Att avbryta lämnar blocket som det är och avslutar grävandet, så det bryts inte heller av att knappen hålls nere. Blocket och det som finns i det, som en skylts text, skickas till spelaren igen. Den tillfrågas inte för ett block utom räckhåll, i skyddet runt spawn eller utanför världsgränsen, för ett som en skyddsbox hindrar spelaren från att bryta eller som är dolt för spelaren, eller där äventyrsläget inte låter spelaren bryta det.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 85 | 1.41 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen de är i. |
+| `pos` | `block_pos` | nej | Blocket. |
+| `face` | [`enum:Face`](types.md#face) | nej | Sidan som klickades. |
+| `state` | `u32` | nej | Dess blocktillstånds-id vid körning. |
+| `item` | `item` | nej | Föremålet i huvudhanden, utelämnat om den är tom. Valfritt. |

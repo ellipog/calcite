@@ -1,0 +1,563 @@
+/// Which plugins generate a world (CAL-3447), `data/calcite/generators.dat` in its folder: per
+/// dimension, each claim that makes part of its chunks, in the order they run, with the plugin's
+/// version and the config it was given. Gzipped NBT, `{data:{format:1,dimensions:[...]},DataVersion:...}`,
+/// like Calcite's other saved data. A world no plugin generates in has no such file.
+///
+/// Every read of it is bounded: the file's size, what it unpacks to, the memory its tags take, how
+/// deep they nest and how much of each there is. What's damaged, too large or of a later format is an
+/// error, never a world with nothing pinned.
+module storage.generators
+
+import nbt.tag.{Accounter, Tag, read_unnamed}
+import protocol.ids.{DATA_VERSION}
+import std.env.{os}
+import std.fs.{exists, make_dir_all, metadata, read_part, remove_dir_all, remove_file, rename_synced, temp_dir, write}
+import std.path.{join}
+import std.zlib.{Format, decompress}
+import storage.world.{gzipped, put_whole}
+
+/// Where it is in the world's folder, as people are told of it.
+pub const GENERATORS_FILE: str = "data/calcite/generators.dat"
+/// The empty file that asks a start to forget what's pinned (CAL-3448), which some systems name with
+/// `.txt` after it.
+pub const CLEAR_FILE: str = "data/calcite/clear-generators"
+const FORMAT: i32 = 1
+/// The most config a plugin has for a dimension.
+pub const CONFIG_MAX: usize = 65536
+// The most the file is, and unpacks to.
+const FILE_MAX: usize = 16777216
+const UNPACKED_MAX: usize = 33554432
+// What reading its tags may take, and how deep they nest: root, data, dimensions, one, pins, one.
+const TAGS_MAX: i64 = 134217728
+const DEPTH_MAX: i32 = 16
+const DIMENSIONS_MAX: usize = 4096
+// Of one dimension.
+const PINS_MAX: usize = 16384
+// The longest ID the server takes from anywhere.
+const TEXT_MAX: usize = 32767
+
+/// What a claim makes of each chunk.
+pub enum PinPart {
+    /// The chunk stage with this number.
+    Stage(u32)
+    /// The feature type with this ID.
+    Feature(String)
+}
+
+impl PinPart {
+    fn same(self, other: PinPart) -> bool {
+        return match self {
+            PinPart.Stage(s) => match other { PinPart.Stage(o) => s == o, _ => false },
+            PinPart.Feature(s) => match other { PinPart.Feature(o) => s == o, _ => false },
+        }
+    }
+}
+
+pub struct GeneratorPin {
+    pub plugin: String
+    pub version: String
+    /// The target it claimed: the dimension or `*`.
+    pub target: String
+    pub kind: PinPart
+    /// Whether it wraps what's under it, rather than replacing it.
+    pub wrap: bool = false
+    pub config: List<u8> = []
+}
+
+impl GeneratorPin {
+    // Whether it's the same plugin's claim on the same part, of whatever version.
+    fn same(self, other: GeneratorPin) -> bool {
+        return self.plugin == other.plugin and self.wrap == other.wrap and self.kind.same(other.kind)
+    }
+}
+
+pub struct PinnedDimension {
+    pub dimension: String
+    /// In the order they run.
+    pub pins: List<GeneratorPin>
+}
+
+/// How a dimension's pins differ from what generates it now, a plugin once in each list, with its
+/// version.
+pub struct PinChange {
+    /// What it's pinned with, in the order they run: those that generate it now, and each that no
+    /// longer does, in its old place, but for one whose replacement another took over.
+    pub pins: List<GeneratorPin> = []
+    pub added: List<(String, String)> = []
+    pub gone: List<(String, String)> = []
+    /// What replaced a part before, and the plugin that does now.
+    pub replaced: List<(String, String, String)> = []
+    /// The version it was pinned with, and its version now.
+    pub changed: List<(String, String, String)> = []
+    pub reordered: bool = false
+    /// Whether `pins` holds anything else than what was pinned.
+    pub save: bool = false
+}
+
+/// What becomes of the pins `was` of a dimension that `now` generates, each in the order they run.
+pub fn compare_pins(was: List<GeneratorPin>, now: List<GeneratorPin>) -> PinChange {
+    var out = PinChange {}
+    var parts = List<PinPart>()
+    for list in [was.copy(), now.copy()] {
+        for pin in list {
+            if not parts.any(|p| p.same(pin.kind)) { parts.push(pin.kind.copy()) }
+        }
+    }
+    for part in parts {
+        let before = was.filter(|pin| pin.kind.same(part))
+        var after = now.filter(|pin| pin.kind.same(part))
+        let stay = before.filter(|pin| after.any(|a| a.same(pin)))
+        let still = after.filter(|pin| before.any(|b| b.same(pin)))
+        for i in 0..stay.len() {
+            if i < still.len() and not stay[i].same(still[i]) { out.reordered = true }
+        }
+        let taker = after.position(|a| not a.wrap)
+        let maker = if let t = taker { some(after[t].plugin.copy()) } else { none }
+        for i in 0..before.len() {
+            let pin = before[i].copy()
+            if stay.any(|s| s.same(pin)) { continue }
+            // The latest chunks are the other's then, so it's the one to go on.
+            if not pin.wrap {
+                if let by = maker {
+                    if not out.replaced.any(|r| r.0 == pin.plugin and r.2 == by) { out.replaced.push((pin.plugin.copy(), pin.version.copy(), by.copy())) }
+                    continue
+                }
+            }
+            if not out.gone.any(|g| g.0 == pin.plugin) { out.gone.push((pin.plugin.copy(), pin.version.copy())) }
+            after.insert(i.min(after.len()), pin)
+        }
+        for pin in after {
+            let known = before.position(|b| b.same(pin))
+            if let k = known {
+                let b = before[k].copy()
+                if b.version != pin.version and not out.changed.any(|c| c.0 == pin.plugin) {
+                    out.changed.push((pin.plugin.copy(), b.version.copy(), pin.version.copy()))
+                }
+            } else if not out.added.any(|a| a.0 == pin.plugin) {
+                out.added.push((pin.plugin.copy(), pin.version.copy()))
+            }
+            out.pins.push(pin.copy())
+        }
+    }
+    out.save = gzipped(tag_of([PinnedDimension { dimension: String(), pins: was.copy() }])) != gzipped(tag_of([PinnedDimension { dimension: String(), pins: out.pins.copy() }]))
+    return out
+}
+
+/// Why a dimension can't go on with what generates it now (CAL-3448).
+pub enum PinProblem {
+    /// This plugin, with the version pinned, no longer makes a part it did.
+    Missing(String, String)
+    /// This plugin's version pinned, and its version now, which doesn't go on from it.
+    Version(String, String, String)
+    /// The same plugins run in another order.
+    Order
+}
+
+/// Each reason that `now` can't go on with chunks the pins `was` made, a plugin once for each kind.
+/// `goes_on` says whether a plugin, at its version now, takes on a world of the version pinned. What
+/// `now` only adds is none.
+pub fn pin_problems(was: List<GeneratorPin>, now: List<GeneratorPin>, goes_on: Fn(String, String) -> bool) -> List<PinProblem> {
+    var out = List<PinProblem>()
+    var told = Set<String>()
+    var reordered = false
+    var parts = List<PinPart>()
+    for pin in was {
+        if not parts.any(|p| p.same(pin.kind)) { parts.push(pin.kind.copy()) }
+    }
+    for part in parts {
+        let before = was.filter(|pin| pin.kind.same(part))
+        let after = now.filter(|pin| pin.kind.same(part))
+        for pin in before {
+            if let i = after.position(|a| a.same(pin)) {
+                if goes_on(pin.plugin.copy(), pin.version.copy()) or told.contains("version {pin.plugin}") { continue }
+                told.insert("version {pin.plugin}")
+                out.push(PinProblem.Version(pin.plugin.copy(), pin.version.copy(), after[i].version.copy()))
+            } else if not told.contains("missing {pin.plugin}") {
+                told.insert("missing {pin.plugin}")
+                out.push(PinProblem.Missing(pin.plugin.copy(), pin.version.copy()))
+            }
+        }
+        let stay = before.filter(|pin| after.any(|a| a.same(pin)))
+        let still = after.filter(|pin| before.any(|b| b.same(pin)))
+        for i in 0..stay.len() {
+            if i < still.len() and not stay[i].same(still[i]) { reordered = true }
+        }
+    }
+    if reordered { out.push(PinProblem.Order) }
+    return out
+}
+
+/// Where the file is in the world folder `world`.
+pub fn generators_path(world: String) -> String {
+    return join(join(join(world, "data"), "calcite"), "generators.dat")
+}
+
+// The files that ask for it to be cleared in the world folder `world`.
+fn clear_files(world: String) -> List<String> {
+    let folder = join(join(world, "data"), "calcite")
+    var out = List<String>()
+    for name in ["clear-generators", "clear-generators.txt"] {
+        let path = join(folder.copy(), name)
+        if exists(path) { out.push(path) }
+    }
+    return out
+}
+
+/// Whether the world folder `world` asks for what's pinned to be cleared.
+pub fn clear_asked(world: String) -> bool {
+    return not clear_files(world).is_empty()
+}
+
+/// Moves the file aside in the world folder `world`, as its owner asked, whatever is in it. The name
+/// it has then, with `stamp` in it, none where there was no file. What asked stays till `clear_done`,
+/// so a crash before the new pins are saved has the next start do it again.
+pub fn set_generators_aside(world: String, stamp: String) -> String? ! String {
+    let path = generators_path(world)
+    if not exists(path) { return none }
+    let folder = join(join(world, "data"), "calcite")
+    var name = "generators-{stamp}.dat"
+    var n = 1
+    while exists(join(folder.copy(), name.copy())) {
+        n += 1
+        name = "generators-{stamp}-{n}.dat"
+    }
+    if let err(e) = rename_synced(path, join(folder, name.copy())) { fail "{e}" }
+    return some("data/calcite/{name}")
+}
+
+/// Takes away what asked for it, so the next start doesn't clear the new pins.
+pub fn clear_done(world: String) ! String {
+    for path in clear_files(world) {
+        if let err(e) = remove_file(path) { fail "{e}" }
+    }
+}
+
+/// The bytes of the file in the world folder `world`, as `parse_generators` takes them, none where it
+/// has none, or why they can't be read.
+pub fn read_generators(world: String) -> List<u8>? ! String {
+    let path = generators_path(world)
+    if not exists(path) { return none }
+    let size = match metadata(path) {
+        ok(m) => m.size,
+        err(e) => fail "{e}",
+    }
+    if size > u64(FILE_MAX) { fail "it's {size} bytes, more than {FILE_MAX}" }
+    // A byte past its end, as it may have grown since.
+    let bytes = match read_part(path, 0, usize.wrap(size) + 1) {
+        ok(b) => b,
+        err(e) => fail "{e}",
+    }
+    if u64(bytes.len()) != size { fail String("it changed as it was read") }
+    return some(bytes)
+}
+
+/// What's pinned in the world folder `world`, none where it has no such file, or why that can't be
+/// read.
+pub fn load_generators(world: String) -> List<PinnedDimension>? ! String {
+    let bytes = (try read_generators(world)) else return none
+    return some(try parse_generators(bytes))
+}
+
+/// The file's bytes with `all` in it, or why they couldn't be read again.
+pub fn generators_bytes(all: List<PinnedDimension>) -> List<u8> ! String {
+    let bytes = gzipped(tag_of(all))
+    _ = try parse_generators(bytes)
+    return bytes
+}
+
+/// Puts `all` in the world folder `world`, so that after a crash the file is as it was or holds all
+/// of it. Fails without touching it where it couldn't be read again.
+pub fn save_generators(world: String, all: List<PinnedDimension>) ! String {
+    let bytes = try generators_bytes(all)
+    let path = generators_path(world)
+    if let err(e) = make_dir_all(join(join(world, "data"), "calcite")) { fail "{e}" }
+    if let err(e) = put_whole(path, bytes) { fail "{e}" }
+}
+
+fn text(s: String) -> Tag { return Tag.Str(s.copy()) }
+
+fn tag_of(all: List<PinnedDimension>) -> Tag {
+    var dimensions = List<Tag>()
+    for one in all {
+        var pins = List<Tag>()
+        for pin in one.pins {
+            var t = JavaHashMap<String, Tag>()
+            t.insert(String("plugin"), text(pin.plugin))
+            t.insert(String("version"), text(pin.version))
+            t.insert(String("target"), text(pin.target))
+            match pin.kind {
+                PinPart.Stage(stage) => t.insert(String("stage"), Tag.Int(i32.wrap(stage))),
+                PinPart.Feature(id) => t.insert(String("feature"), text(id)),
+            }
+            t.insert(String("wrap"), Tag.Byte(if pin.wrap { 1 } else { 0 }))
+            var config = List<i8>()
+            for b in pin.config { config.push(i8.wrap(b)) }
+            t.insert(String("config"), Tag.ByteArray(config))
+            pins.push(Tag.Compound(t))
+        }
+        var d = JavaHashMap<String, Tag>()
+        d.insert(String("dimension"), text(one.dimension))
+        d.insert(String("pins"), Tag.List(pins))
+        dimensions.push(Tag.Compound(d))
+    }
+    var data = JavaHashMap<String, Tag>()
+    data.insert(String("format"), Tag.Int(FORMAT))
+    data.insert(String("dimensions"), Tag.List(dimensions))
+    var root = JavaHashMap<String, Tag>()
+    root.insert(String("data"), Tag.Compound(data))
+    root.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+    return Tag.Compound(root)
+}
+
+/// What the file's `bytes` pin, or why they can't be taken.
+pub fn parse_generators(bytes: List<u8>) -> List<PinnedDimension> ! String {
+    if bytes.len() > FILE_MAX { fail "it's {bytes.len()} bytes, more than {FILE_MAX}" }
+    let raw = match decompress(bytes, Format.Gzip, UNPACKED_MAX) {
+        ok(b) => b,
+        err(e) => fail "it can't be unpacked: {e}",
+    }
+    var at = 0usize
+    var limit = Accounter.new(TAGS_MAX, DEPTH_MAX)
+    let root = match read_unnamed(raw, mut at, mut limit) {
+        ok(t) => t,
+        err(e) => fail "it isn't NBT: {e.exception} {e.message}",
+    }
+    let Tag.Compound(top) = root else fail String("it isn't a compound")
+    let held = top.find("data") else fail String("it has no data")
+    let Tag.Compound(data) = held else fail String("its data isn't a compound")
+    let numbered = data.find("format") else fail String("it has no format")
+    let Tag.Int(format) = numbered else fail String("its format isn't a number")
+    if format != FORMAT { fail "its format is {format}, and this server reads {FORMAT}" }
+    let listed = data.find("dimensions") else fail String("it has no dimensions")
+    let Tag.List(dimensions) = listed else fail String("its dimensions aren't a list")
+    if dimensions.len() > DIMENSIONS_MAX { fail "it has {dimensions.len()} dimensions, more than {DIMENSIONS_MAX}" }
+    var out = List<PinnedDimension>()
+    var seen = Set<String>()
+    for d in dimensions {
+        let Tag.Compound(one) = d else fail String("a dimension isn't a compound")
+        let dimension = try text_in(one, "dimension")
+        if seen.contains(dimension) { fail "it has {dimension} twice" }
+        seen.insert(dimension.copy())
+        let inside = one.find("pins") else fail "{dimension} has no pins"
+        let Tag.List(pins) = inside else fail "{dimension}'s pins aren't a list"
+        if pins.len() > PINS_MAX { fail "{dimension} has {pins.len()} pins, more than {PINS_MAX}" }
+        var kept = List<GeneratorPin>()
+        for p in pins {
+            let Tag.Compound(t) = p else fail "a pin of {dimension} isn't a compound"
+            kept.push(try pin_of(t))
+        }
+        out.push(PinnedDimension { dimension: dimension, pins: kept })
+    }
+    return out
+}
+
+fn pin_of(t: JavaHashMap<String, Tag>) -> GeneratorPin ! String {
+    let plugin = try text_in(t, "plugin")
+    let kind = if t.contains("feature") {
+        if t.contains("stage") { fail "{plugin}'s pin has both a stage and a feature type" }
+        PinPart.Feature(try text_in(t, "feature"))
+    } else {
+        let held = t.find("stage") else fail "{plugin}'s pin has no stage"
+        let Tag.Int(stage) = held else fail "{plugin}'s stage isn't a number"
+        if stage < 0 or stage > 31 { fail "{plugin}'s pin has a stage {stage}" }
+        PinPart.Stage(u32.wrap(stage))
+    }
+    let wrapping = t.find("wrap") else fail "{plugin}'s pin doesn't say if it wraps"
+    let Tag.Byte(wrap) = wrapping else fail "{plugin}'s pin doesn't say if it wraps"
+    let given = t.find("config") else fail "{plugin}'s pin has no config"
+    let Tag.ByteArray(raw) = given else fail "{plugin}'s config isn't bytes"
+    if raw.len() > CONFIG_MAX { fail "{plugin}'s config is {raw.len()} bytes, more than {CONFIG_MAX}" }
+    var config = List<u8>()
+    config.reserve(raw.len())
+    for b in raw { config.push(u8.wrap(b)) }
+    return GeneratorPin { plugin: plugin, version: try text_in(t, "version"), target: try text_in(t, "target"), kind: kind, wrap: wrap != 0, config: config }
+}
+
+fn text_in(t: JavaHashMap<String, Tag>, key: str) -> String ! String {
+    let held = t.find(key) else fail "it has no {key}"
+    let Tag.Str(s) = held else fail "its {key} isn't text"
+    if s.is_empty() or s.len() > TEXT_MAX { fail "its {key} is {s.len()} bytes long" }
+    return s.copy()
+}
+
+fn example() -> List<PinnedDimension> {
+    let terrain = GeneratorPin { plugin: String("islands"), version: String("1.2.0"), target: String("minecraft:overworld"), kind: PinPart.Stage(5), config: [1, 2, 255] }
+    let around = GeneratorPin { plugin: String("ores"), version: String("3.0.1"), target: String("*"), kind: PinPart.Stage(16), wrap: true }
+    let tree = GeneratorPin { plugin: String("trees"), version: String("0.1.0"), target: String("minecraft:overworld"), kind: PinPart.Feature(String("trees:oak")) }
+    return [PinnedDimension { dimension: String("minecraft:overworld"), pins: [around, terrain, tree] }]
+}
+
+fn refused(bytes: List<u8>) -> String {
+    return match parse_generators(bytes) {
+        ok(_) => panic("a bad file was taken"),
+        err(e) => e,
+    }
+}
+
+fn problems(was: List<GeneratorPin>, now: List<GeneratorPin>) -> String {
+    var out = List<String>()
+    for p in pin_problems(was, now, |id, version| id == "ores" and version == "3.0.1") {
+        out.push(match p {
+            PinProblem.Missing(id, version) => "{id} {version} missing",
+            PinProblem.Version(id, before, after) => "{id} {before} to {after}",
+            PinProblem.Order => String("order"),
+        })
+    }
+    return out.join(", ")
+}
+
+@test
+fn what_a_world_cant_go_on_with() {
+    let ores = GeneratorPin { plugin: String("ores"), version: String("3.0.1"), target: String("*"), kind: PinPart.Stage(5), wrap: true }
+    let caves = GeneratorPin { plugin: String("ores"), version: String("3.0.1"), target: String("*"), kind: PinPart.Stage(16), wrap: true }
+    var newer = ores.copy()
+    newer.version = String("3.1.0")
+    var replacing = ores.copy()
+    replacing.wrap = false
+    let islands = GeneratorPin { plugin: String("islands"), version: String("1.2.0"), target: String("*"), kind: PinPart.Stage(5) }
+    var rivers = ores.copy()
+    rivers.plugin = String("rivers")
+    assert(problems([], [ores.copy(), islands.copy()]).is_empty(), "a new world was refused")
+    assert(problems([ores.copy()], [rivers.copy(), ores.copy(), caves.copy()]).is_empty(), "what's only added was refused")
+    assert(problems([ores.copy()], [newer]).is_empty(), "a version that goes on was refused")
+    assert(problems([ores.copy(), caves.copy()], []) == "ores 3.0.1 missing", problems([ores.copy(), caves.copy()], []))
+    // One of its two parts, and the same part made another way.
+    assert(problems([ores.copy(), caves.copy()], [ores.copy()]) == "ores 3.0.1 missing", "a part less was taken")
+    assert(problems([ores.copy()], [replacing]) == "ores 3.0.1 missing", "a wrap that replaces now was taken")
+    var other = islands.copy()
+    other.version = String("2.0.0")
+    assert(problems([islands.copy()], [other]) == "islands 1.2.0 to 2.0.0", "a version that doesn't go on was taken")
+    let turned = problems([ores.copy(), islands.copy()], [islands.copy(), ores.copy()])
+    assert(turned.contains("order"), turned)
+}
+
+@test
+fn an_owner_can_have_the_pins_cleared() {
+    let world = temp_dir()!
+    assert(not clear_asked(world), "a new world asks for it")
+    let folder = join(join(world.copy(), "data"), "calcite")
+    make_dir_all(folder.copy())!
+    assert(set_generators_aside(world, String("now"))! == none, "a file that isn't there was moved")
+    // Whatever is in it, as a damaged one can be cleared too.
+    write(generators_path(world), [1, 2, 3])!
+    write(join(folder.copy(), "clear-generators.txt"), [])!
+    assert(clear_asked(world), "the file with .txt doesn't count")
+    assert(set_generators_aside(world, String("now"))! == some(String("data/calcite/generators-now.dat")), "it wasn't moved")
+    assert(not exists(generators_path(world)) and clear_asked(world), "it's asked for till it's done")
+    save_generators(world, example())!
+    assert(set_generators_aside(world, String("now"))! == some(String("data/calcite/generators-now-2.dat")), "an older one was replaced")
+    write(join(folder.copy(), "clear-generators"), [])!
+    clear_done(world)!
+    assert(not clear_asked(world), "it's still asked for")
+    remove_dir_all(world)!
+}
+
+@test
+fn pins_come_back_as_saved() {
+    let world = temp_dir()!
+    assert(load_generators(world)! == none, "a new world has pins")
+    save_generators(world, example())!
+    let back = load_generators(world)! ?? panic("nothing saved")
+    assert(gzipped(tag_of(back)) == gzipped(tag_of(example())), "the pins changed")
+    // Over a file that's there.
+    var more = example()
+    more[0].pins[1].config = [7; CONFIG_MAX]
+    save_generators(world, more)!
+    let again = load_generators(world)! ?? panic("nothing saved")
+    assert(again[0].pins[1].config.len() == CONFIG_MAX, "the second save wasn't kept")
+    // One too large to read back is refused, and what's there stays.
+    more[0].pins[1].config.push(7)
+    match save_generators(world, more) {
+        ok => panic("config over the limit was saved"),
+        err(_) => {},
+    }
+    let still = load_generators(world)! ?? panic("nothing saved")
+    assert(still[0].pins[1].config.len() == CONFIG_MAX, "a refused save changed the file")
+    remove_dir_all(world)!
+}
+
+fn made(plugin: str, version: str, stage: u32, wrap: bool = false) -> GeneratorPin {
+    return GeneratorPin { plugin: String(plugin), version: String(version), target: String("*"), kind: PinPart.Stage(stage), wrap: wrap }
+}
+
+@test
+fn a_dimension_s_changes_are_found() {
+    let was: List<GeneratorPin> = [made("ores", "3.0.1", 2, true), made("caves", "1.0.0", 2, true), made("islands", "1.2.0", 2), made("islands", "1.2.0", 1)]
+    let same = compare_pins(was, was)
+    assert(not same.save and same.added.is_empty() and same.gone.is_empty() and same.changed.is_empty() and not same.reordered, "nothing changed")
+    let first = compare_pins([], was)
+    assert(first.save and first.added.len() == 3 and first.pins.len() == 4, "a world with no pins takes them all")
+    // One's gone, one's new and one's another version.
+    let c = compare_pins(was, [made("ores", "3.0.1", 2, true), made("rivers", "2.0.0", 2, true), made("islands", "1.3.0", 2), made("islands", "1.3.0", 1)])
+    assert(c.gone.len() == 1 and c.gone[0].0 == "caves" and c.gone[0].1 == "1.0.0", "caves is gone")
+    assert(c.added.len() == 1 and c.added[0].0 == "rivers", "rivers is new")
+    assert(c.changed.len() == 1 and c.changed[0].1 == "1.2.0" and c.changed[0].2 == "1.3.0", "islands is newer")
+    let order = c.pins.map(|p| p.plugin.copy()).join(" ")
+    assert(order == "ores caves rivers islands islands", "{order}")
+    assert(c.save and not c.reordered, "the rest run as they did")
+    // What's gone is told of each time.
+    let later = compare_pins(c.pins, [made("ores", "3.0.1", 2, true), made("rivers", "2.0.0", 2, true), made("islands", "1.3.0", 2), made("islands", "1.3.0", 1)])
+    assert(later.gone.len() == 1 and not later.save, "caves is still gone")
+    // Making less than before counts too, and so does the order.
+    let less = compare_pins(was, was[..3].copy())
+    assert(less.gone.len() == 1 and less.gone[0].0 == "islands" and less.pins.len() == 4, "islands makes less")
+    let turned = compare_pins(was, [was[1].copy(), was[0].copy(), was[2].copy(), was[3].copy()])
+    assert(turned.reordered and turned.save, "the wrappers swapped")
+    // Another took over a replacement, so it's the one that's pinned, and that's told of once.
+    let taken = compare_pins(was, [was[0].copy(), was[1].copy(), made("rival", "3.0.0", 2), was[3].copy()])
+    assert(taken.replaced.len() == 1 and taken.replaced[0].0 == "islands" and taken.replaced[0].2 == "rival" and taken.gone.is_empty(), "rival took over from islands")
+    let since = taken.pins.map(|p| p.plugin.copy()).join(" ")
+    assert(since == "ores caves rival islands", "{since}")
+    assert(not compare_pins(taken.pins, taken.pins).save, "nothing changed since")
+}
+
+// A failed save in a world with no file yet leaves none, as an empty one would stop each later start
+// (CAL-3447). Linux takes a path of 4095 bytes at most, which the file's is within and that of the one
+// it's written to first isn't.
+@test
+fn a_failed_first_save_leaves_no_file() {
+    if os() != "linux" { return }
+    let root = temp_dir()!
+    var world = root.copy()
+    while generators_path(world.copy()).len() < 4090 {
+        let left = 4090 - generators_path(world.copy()).len()
+        world = join(world, "d".repeat(if left > 202 { 200 } else { left.max(2) - 1 }))
+    }
+    assert(generators_path(world.copy()).len() <= 4095, "the path is too long itself")
+    match save_generators(world, example()) {
+        ok => panic("the save went through"),
+        err(_) => {},
+    }
+    assert(exists(join(join(world.copy(), "data"), "calcite")), "it failed before it got to the file")
+    assert(not exists(generators_path(world.copy())), "a failed save left a file")
+    assert(load_generators(world)! == none, "the next start finds something")
+    remove_dir_all(root)!
+}
+
+@test
+fn damaged_pins_are_refused() {
+    let whole = gzipped(tag_of(example()))
+    for n in 0..whole.len() { _ = refused(whole[..n].copy()) }
+    _ = refused([0; 64])
+    // Unpacks to more than it may, from a small file.
+    let bomb = refused(gzipped(Tag.ByteArray([0; UNPACKED_MAX + 1])))
+    assert(bomb.contains("unpacked"), "{bomb}")
+    var data = JavaHashMap<String, Tag>()
+    data.insert(String("format"), Tag.Int(FORMAT + 1))
+    var root = JavaHashMap<String, Tag>()
+    root.insert(String("data"), Tag.Compound(data))
+    let later = refused(gzipped(Tag.Compound(root)))
+    assert(later.contains("format is 2"), "{later}")
+    var twice = example()
+    twice.push(example()[0].copy())
+    let double = refused(gzipped(tag_of(twice)))
+    assert(double.contains("twice"), "{double}")
+    let world = temp_dir()!
+    make_dir_all(join(join(world, "data"), "calcite"))!
+    write(generators_path(world), whole[..20].copy())!
+    match load_generators(world) {
+        ok(_) => panic("a cut file counts as none"),
+        err(_) => {},
+    }
+    remove_dir_all(world)!
+}

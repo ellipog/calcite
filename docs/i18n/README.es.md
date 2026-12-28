@@ -9,12 +9,12 @@ Calcite es un servidor para Minecraft: Java Edition 26.4.1, escrito desde cero e
 
 [Descargar](https://calcitemc.com/es/download) · [Documentación](https://calcitemc.com/es/docs) · [Plugins](https://calcitemc.com/es/plugins) · [Discord](https://calcitemc.com/discord)
 
-[English](../../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · Español · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md)
+[English](../../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · Español · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md) · [Deutsch](README.de.md) · [Polski](README.pl.md)
 
 ## Qué funciona
 
 - **Supervivencia:** criaturas, combate, redstone, cultivos, comercio, encantamientos, invasiones, el Nether, el End y los jefes, como en vanilla.
-- **Mundos:** el mismo terreno que vanilla con la misma semilla. Un mundo puede pasar de vanilla a Calcite y volver.
+- **Mundos:** el mismo terreno que vanilla con la misma semilla. Un mundo puede [pasar de vanilla a Calcite y volver](https://calcitemc.com/es/docs/vanilla#moving-a-world). Haz antes una copia de seguridad.
 - **Comandos y datapacks:** los comandos de vanilla, y datapacks con funciones, recetas, tablas de botín y generación de mundo.
 - **Cuentas y chat:** modo online con cuentas de Mojang, chat firmado y proxies Velocity.
 - **Reinicios:** los jugadores siguen conectados mientras el servidor se reinicia o cambia a una compilación nueva, en Linux y macOS.
@@ -24,10 +24,9 @@ Calcite es un servidor para Minecraft: Java Edition 26.4.1, escrito desde cero e
 
 ## Límites
 
-- **Todavía no hay una versión estable**, solo compilaciones nightly. Haz una copia de seguridad del mundo antes de abrirlo con una de ellas.
-- **Un solo hilo ejecuta el tick de todas las entidades**, como en vanilla. Generar, iluminar, cargar y guardar chunks, y codificar y comprimir paquetes, se hace en otros hilos. Con tres procesadores o más, también la aparición natural, los ticks aleatorios, la lluvia y la nieve, si los jugadores están lejos unos de otros.
+- **Un solo hilo ejecuta el tick de todas las entidades**, como en vanilla. Generar, iluminar, cargar y guardar chunks, y codificar y comprimir paquetes, se hace en otros hilos. Con tres procesadores o más, también la aparición natural, los ticks aleatorios, la lluvia y la nieve, si los jugadores están lejos unos de otros. Con [`parallel-regions=false`](https://calcitemc.com/es/docs/configuration#multithreading), eso también se hace en un solo hilo.
 - **Los plugins y mods de otros servidores no funcionan en Calcite.** Eso incluye los plugins de Bukkit, Spigot y Paper, y los mods de Fabric, Forge y NeoForge.
-- **La API de plugins no está terminada.** Algunos de sus eventos y funciones [todavía no funcionan](https://calcitemc.com/es/docs/host-api#status), y pueden añadirse más antes de la primera versión.
+- **Algunos eventos y funciones de la API de plugins [todavía no funcionan](https://calcitemc.com/es/docs/host-api#status).** Un plugin hecho para Calcite 1.0 sigue funcionando en todas las versiones 1.x.
 - **En Windows**, un reinicio obliga a todos los jugadores a volver a conectarse, y un servidor que falla se queda parado hasta que lo vuelves a iniciar.
 
 ## Pon en marcha un servidor
@@ -46,7 +45,19 @@ En Linux:
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-[Jugar con amigos](es/docs/guide/friends.md) explica cómo entran los demás. Los pasos siguientes hacen lo mismo a mano.
+El instalador usa las nightlies si no eliges las versiones estables. Una nightly se compila cada noche con los cambios más recientes. Una versión estable es para ti si prefieres una compilación que lleva un tiempo recibiendo solo correcciones a tener las últimas novedades. Instálala con el primero de estos comandos en Windows o con el segundo en Linux:
+
+```powershell
+irm https://calcitemc.com/install-stable.ps1 | iex
+```
+
+```sh
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
+```
+
+Más adelante puedes [cambiar de una a otra](https://calcitemc.com/es/docs/start#nightlies-and-stable-releases).
+
+[Servidor de Minecraft para jugar con amigos](es/docs/guide/friends.md) explica cómo entran los demás. Los pasos siguientes hacen lo mismo a mano.
 
 En estos comandos, `eula=true` significa que aceptas el [EULA de Minecraft](https://aka.ms/MinecraftEULA).
 
@@ -78,6 +89,8 @@ docker run -d -it --name calcite -p 25565:25565 \
   -v calcite-data:/data -e EULA=true --stop-timeout 60 \
   ghcr.io/ellipog/calcite:nightly
 ```
+
+Estos comandos descargan la nightly más reciente. Para la última versión estable, descarga desde `https://calcitemc.com/download/archive/release/` en lugar de `https://calcitemc.com/download/archive/`, o usa la imagen de Docker `ghcr.io/ellipog/calcite:latest`.
 
 La primera vez, el servidor descarga de Mojang unos pocos megabytes de datos del juego y crea un mundo nuevo. Cuando está listo muestra esto, y puedes entrar en `localhost`:
 
@@ -165,7 +178,7 @@ Calcite debe hacer lo mismo que vanilla en todo lo que un jugador, una granja o 
 
 ## Documentación
 
-**Lleva un servidor:** [Primeros pasos](es/docs/guide/start.md) · [Jugar con amigos](es/docs/guide/friends.md) · [Configuración](es/docs/guide/configuration.md) · [Docker y paneles de alojamiento](es/docs/guide/docker.md) · [Reinicios, fallos y alojamiento](es/docs/hosting.md) · [Pregenerar chunks](es/docs/pregen.md) · [Detrás de un proxy](es/docs/guide/proxies.md) · [La consola](es/docs/guide/console.md) · [Perfilado](es/docs/guide/profiling.md) · [Grabación y reproducción](es/docs/guide/recording.md) · [Mundos y vanilla](es/docs/guide/vanilla.md) · [Mapas de mundos y generadores](es/docs/guide/maps.md)
+**Lleva un servidor:** [Primeros pasos](es/docs/guide/start.md) · [Servidor de Minecraft para jugar con amigos](es/docs/guide/friends.md) · [Pasar de vanilla o Paper a Calcite](es/docs/guide/vanilla.md) · [Configuración](es/docs/guide/configuration.md) · [Servidor de Minecraft en Docker](es/docs/guide/docker.md) · [Egg para Pterodactyl y Pelican](es/docs/guide/pterodactyl.md) · [Reinicios, fallos y alojamiento](es/docs/hosting.md) · [Cómo quitar el lag del servidor](es/docs/guide/lag.md) · [Analizar el lag del servidor](es/docs/guide/profiling.md) · [Cómo pregenerar chunks](es/docs/pregen.md) · [Detrás de un proxy](es/docs/guide/proxies.md) · [La consola](es/docs/guide/console.md) · [Grabación y reproducción](es/docs/guide/recording.md) · [Mapas de mundos y generadores](es/docs/guide/maps.md)
 
 **Escribe plugins:** [Tu primer plugin](es/docs/plugins/first-plugin.md) · [API de plugins, con todas las guías](es/plugins/api/HOST_API.md) · [Referencia de la API](es/docs/plugins/api/README.md) · [Empaquetado](es/docs/plugins/packaging.md) · [WebAssembly](es/docs/plugins/wasm.md) · [Pruebas](es/docs/plugins/testing.md) · [Ejemplos](es/plugins/samples/README.md)
 

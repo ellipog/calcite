@@ -187,8 +187,7 @@ import storage.poi.{PoiRecord}
 import world.villager_brain.{held_sites, job_kinds, job_site_of, profession_at, FARMER, NITWIT, NO_PROFESSION, villager_activities}
 import std.java.math.{acos, atan2, cos, pow, sin}
 import world.variants.{MobFacts, PLAINS_VILLAGERS, SoundSet, Sounds, SpawnAt}
-import world.flowing.{liquid_of}
-import worldgen.facts.{BlockSet, DOOR_IRON, DOWN, EMPTY_FLUID, FULL, Facts, LAVA_FLUID, NORTH, SOUTH, UP, WATER_FLUID, WEST, step_x, step_y, step_z}
+import worldgen.facts.{BlockSet, DOOR_IRON, DOWN, EMPTY_FLUID, FULL, Facts, NORTH, SOUTH, UP, WEST, step_x, step_y, step_z}
 import worldgen.nether.{manhattan_box}
 import worldgen.survive.{facing_of}
 import world.scoreboard.{ALLY_ALLAY, ALLY_EVOKER, ALLY_ILLAGER, ALLY_PLAIN, ALLY_TAME, Allegiance}
@@ -394,6 +393,22 @@ pub struct ChestAt {
     pub made: i64 = 0
 }
 
+/// The chests about a copper golem, `MobLight.chests_near`: where each is, in order, and the type of
+/// every block entity in the chunks looked in, by `ChunkPos.pack`, so a chest's halves are found
+/// without reading what they hold.
+pub struct ChestsNear {
+    pub places: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
+    pub kinds: OpenHashMap<BlockPos, String> = OpenHashMap<BlockPos, String>()
+    pub chunks: OpenHashSet<i64> = OpenHashSet<i64>()
+}
+
+/// What `ChestAt` has of a chest that a copper golem picks it by, but its lock.
+pub struct ChestSpot {
+    pub state: u32
+    pub parts: List<(i32, i32, i32)>
+    pub opens: bool
+}
+
 pub interface MobLight {
     /// `getLightLevelDependentMagicValue` at the block, as `Entity`'s reads it at its eyes: the
     /// brightest light there over 15, curved, and lerped to 1 by the dimension's ambient light; 0
@@ -445,9 +460,23 @@ pub interface MobLight {
     /// for them (CAL-317), `ChunkPos.rangeClosed`, x first, then z, and each full one's,
     /// `getChunkNow`, in the order its block entities are, those of chests, `ChestBlockEntity`,
     /// trapped and copper ones too; none where the level can't tell.
-    fn chests_near(self, cx: i32, cz: i32, r: i32) -> List<(i32, i32, i32)> {
+    fn chests_near(self, cx: i32, cz: i32, r: i32) -> ChestsNear {
         _ = cx + cz + r
-        return List<(i32, i32, i32)>()
+        return ChestsNear()
+    }
+
+    /// `chest_at` of one of `near`, only as far as `ChestSpot` goes, with nothing it holds read; the
+    /// blocks read are those `chest_at` reads, in its order.
+    fn chest_spot(self, x: i32, y: i32, z: i32, near: ChestsNear) -> ChestSpot? {
+        _ = x + y + z
+        _ = near.places.len()
+        return none
+    }
+
+    /// Whether the chest at the block is locked, `ChestAt.locked`.
+    fn chest_locked(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
     }
 
     /// The chest at the block as a copper golem sees it, `ChestAt` (CAL-317); none where there's
@@ -8638,7 +8667,7 @@ impl Mob {
         var fz = z - az
         let state = state_at(blocks, floor_of(x + fx), floor_of(y + fy), floor_of(z + fz))
         let air = f.is_air(state)
-        if f.is_water(state) or air {
+        if f.in_water_tag(state) or air {
             let length = (fx * fx + fy * fy + fz * fz).sqrt()
             if length > 0.0 {
                 var speed = 3.0
@@ -9096,7 +9125,7 @@ impl Mob {
                 }
                 if let (px, py, pz) = next {
                     let state = state_at(blocks, floor_of(px), floor_of(py), floor_of(pz))
-                    if not f.is_water(state) or not lf.paths.pathfindable(state, COMPUTATION_WATER) {
+                    if not f.in_water_tag(state) or not lf.paths.pathfindable(state, COMPUTATION_WATER) {
                         next = self.turtle_towards(8, 5, tx, tz, f64(1.5707964f32), lf, f, blocks, mut cache, min_y)
                     }
                 }
@@ -9182,7 +9211,7 @@ impl Mob {
                 for i in [0, 1, 4, 5, 6, 7] {
                     let (x, z) = (bx + sx * i, bz + sz * i)
                     let state = state_at(blocks, x, by, z)
-                    if not f.is_water(state) or f.in_set(state, lf.dolphin_jump_blocks) {
+                    if not f.in_water_tag(state) or f.in_set(state, lf.dolphin_jump_blocks) {
                         return false
                     }
                     if not f.is_air(state_at(blocks, x, by + 1, z)) or not f.is_air(state_at(blocks, x, by + 2, z)) {
@@ -9208,7 +9237,7 @@ impl Mob {
                 let already = self.dolphin.breached
                 if not already {
                     let (bx, by, bz) = self.living.body.block()
-                    self.dolphin.breached = f.is_water(state_at(blocks, bx, by, bz))
+                    self.dolphin.breached = f.in_water_tag(state_at(blocks, bx, by, bz))
                 }
                 if self.dolphin.breached and not already {
                     self.living.play(mut sounds, String("entity.dolphin.jump"), 1.0f32, 1.0f32)
@@ -12876,10 +12905,10 @@ impl Mob {
     // `canDealDamage`.
     fn cube_attack_goal(mut self, left: mut i32, call: i32, players: List<Follower>) -> bool {
         if call == GOAL_CAN_USE {
-            return self.target_in(players) != none
+            return self.has_target_in(players)
         }
         if call == GOAL_CONTINUE {
-            if self.target_in(players) == none {
+            if not self.has_target_in(players) {
                 return false
             }
             left -= 1
@@ -13554,6 +13583,29 @@ impl Mob {
             self.living.data.set(at, Value.Bool(true))
         }
         return false
+    }
+
+    /// Plugins refused what it was turning into (CAL-2896): it stays as it is, in its level again where its
+    /// tick took it out, and its conversion is over, so it only turns after all of its wait again.
+    pub fn conversion_refused(mut self) {
+        if self.converted_living.take() != none { self.living.body.removed = false }
+        self.time_in_overworld = 0
+        self.affliction_time = -1
+        self.freeze_affliction_time = -1
+        if self.species == SKELETON {
+            self.living.data.set(MONSTER_OWN, Value.Bool(false))
+        } else if self.species == ZOMBIE_VILLAGER {
+            self.living.data.set(MONSTER_OWN + 4, Value.Bool(false))
+            self.cure_time = -1
+            _ = self.kept.remove("ConversionPlayer")
+        } else if self.species == TADPOLE {
+            self.age = 0
+            self.grown = false
+        }
+        if self.zombie_class() {
+            self.living.data.set(MONSTER_OWN + 2, Value.Bool(false))
+            self.living.data.set(MONSTER_OWN + 3, Value.Bool(false))
+        }
     }
 
     // `ZombieVillager.getConversionProgress` (CAL-175): 1, and by a draw under 0.01 one more for
@@ -14439,7 +14491,8 @@ impl Mob {
         let unreachable = brain.places(MEMORY_UNREACHABLE_TRANSPORT_BLOCK_POSITIONS)
         var best: ((i32, i32, i32), u32)? = none
         var closest = f64(3.4028235e38f32)
-        for (x, y, z) in blocks.chests_near(bx >> 4, bz >> 4, h / 16 + 1) {
+        let near = blocks.chests_near(bx >> 4, bz >> 4, h / 16 + 1)
+        for (x, y, z) in near.places {
             let (dx, dy, dz) = (f64(x) + 0.5 - self.living.body.x, f64(y) + 0.5 - self.living.body.y, f64(z) + 0.5 - self.living.body.z)
             let d = dx * dx + dy * dy + dz * dz
             if not (d < closest) {
@@ -14448,8 +14501,8 @@ impl Mob {
             if not (x >= bx - h and x < bx + 1 + h and y >= by - v and y < by + 1 + v and z >= bz - h and z < bz + 1 + h) {
                 continue
             }
-            let c = blocks.chest_at(x, y, z, none) else continue
-            if not c.opens or not self.transport_wanted(f, c.state) or c.locked {
+            let c = blocks.chest_spot(x, y, z, near) else continue
+            if not c.opens or not self.transport_wanted(f, c.state) {
                 continue
             }
             var seen = false
@@ -14458,7 +14511,8 @@ impl Mob {
                     seen = true
                 }
             }
-            if seen {
+            // Its lock last, the one thing the chest itself is read for.
+            if seen or blocks.chest_locked(x, y, z) {
                 continue
             }
             best = some(((x, y, z), c.state))
@@ -17638,8 +17692,8 @@ impl Mob {
                     // `AxolotlAi.canSetWalkTargetFromLookTarget` (CAL-207): only where what it
                     // looks at is as in water as it is.
                     let (lx, ly, lz) = self.tracked_block(t) ?? (0, 0, 0)
-                    let fl = f.fluid(state_at(blocks, lx, ly, lz))
-                    if (fl == WATER_FLUID) != self.living.body.in_water {
+                    let wet = f.in_water_tag(state_at(blocks, lx, ly, lz))
+                    if wet != self.living.body.in_water {
                         return false
                     }
                 }
@@ -22561,7 +22615,7 @@ impl Mob {
         }
         for i in 1..5 {
             let s = state_at(blocks, bx, by + i, bz)
-            if not f.is_air(s) and not f.is_water(s) {
+            if not f.is_air(s) and not f.in_water_tag(s) {
                 return false
             }
         }
@@ -23089,8 +23143,7 @@ impl Mob {
     // walked to, within 1.
     fn find_land<B: CollisionBlocks>(self, brain: mut Brain, keep: mut Keep, now: i64, range: i32, speed: f32, f: Facts, m: MovementStates, blocks: B) -> bool {
         let (bx, by, bz) = self.block_position()
-        let fl = f.fluid(state_at(blocks, bx, by, bz))
-        if fl != WATER_FLUID {
+        if not f.in_water_tag(state_at(blocks, bx, by, bz)) {
             return false
         }
         if now < keep.next_ok {
@@ -27849,8 +27902,7 @@ impl Mob {
     fn start_pass<C, B: CollisionBlocks + MobLight + NavLevel>(mut self, t: bool, from: usize, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, rows: mut C, wake_ctx: mut WakeCtx<B, C>, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) -> bool {
         let n = if t { self.live_ai[0].targets.len() } else { self.live_ai[0].goals.len() }
         for i in from..n {
-            let free = if t { self.live_ai[0].targets.replaceable(i) } else { self.live_ai[0].goals.replaceable(i) }
-            if not self.goal_running(t, i) and not self.goal_disabled(t, i) and free and self.goal(t, i, GOAL_CAN_USE, lf, f, m, blocks, mut rows, mut wake_ctx, players, min_y, mut sounds) {
+            if not self.goal_running(t, i) and not self.goal_disabled(t, i) and self.goal_replaceable(t, i) and self.goal(t, i, GOAL_CAN_USE, lf, f, m, blocks, mut rows, mut wake_ctx, players, min_y, mut sounds) {
                 let flags = if t { self.live_ai[0].targets.flags(i) } else { self.live_ai[0].goals.flags(i) }
                 for k in 0..4 {
                     if flags & (1u32 << u32.wrap(k)) != 0 {
@@ -27946,6 +27998,10 @@ impl Mob {
 
     fn goal_disabled(self, t: bool, i: usize) -> bool {
         return if t { self.live_ai[0].targets.disabled_for(i) } else { self.live_ai[0].goals.disabled_for(i) }
+    }
+
+    fn goal_replaceable(self, t: bool, i: usize) -> bool {
+        return if t { self.live_ai[0].targets.replaceable(i) } else { self.live_ai[0].goals.replaceable(i) }
     }
 
     fn set_goal_running(mut self, t: bool, i: usize, on: bool) {
@@ -28624,7 +28680,7 @@ impl Mob {
     // Charging while its charge is over 10.
     fn ghast_shoot_goal<B: CollisionBlocks>(mut self, charge: mut i32, call: i32, f: Facts, m: MovementStates, blocks: B, players: List<Follower>, heard: usize) -> bool {
         if call == GOAL_CAN_USE or call == GOAL_CONTINUE {
-            return self.target_in(players) != none
+            return self.has_target_in(players)
         }
         if call == GOAL_START {
             charge = 0
@@ -29079,8 +29135,15 @@ impl Mob {
     // still one, `asValidTarget`, as `valid_target` has it.
     fn target_in(self, players: List<Follower>) -> Follower? {
         let id = self.target else return none
-        let who = self.followed(players, id) else return none
-        return valid_target([who], id)
+        let p = self.followed(players, id) else return none
+        return if valid_target(p) { some(p) } else { none }
+    }
+
+    // A target outside both lists stays bound, but a goal looking for it here can't use it.
+    // Check the record in place when the goal only needs to know whether it has one.
+    fn has_target_in(self, players: List<Follower>) -> bool {
+        let id = self.target else return false
+        return self.read_followed(players, id, |p| valid_target(p)) ?? false
     }
 
     // `getTarget() == null` (CAL-517): no target, or one among `players` or its prey that's no
@@ -29088,8 +29151,7 @@ impl Mob {
     // that's among neither is still its target.
     fn without_target(self, players: List<Follower>) -> bool {
         let id = self.target else return true
-        let p = self.followed(players, id) else return false
-        return valid_target([p], id) == none
+        return self.read_followed(players, id, |p| not valid_target(p)) ?? false
     }
 
     // `getTarget() != null` (CAL-569): a target that's still one, as `without_target` has it.
@@ -29111,17 +29173,20 @@ impl Mob {
     fn set_target(mut self, id: i32?, players: List<Follower>) {
         var next: i32? = none
         if let who = id {
-            if let p = self.followed(players, who) {
-                if self.species == CREEPER and p.species == GOAT {
+            if let (species, valid) = self.read_followed(players, who, |p| (p.species, valid_target(p))) {
+                if self.species == CREEPER and species == GOAT {
                     // `Creeper.setTarget`, which takes no goat (CAL-489).
                     return
                 }
-                if valid_target([p], who) != none {
+                if valid {
                     next = some(who)
                 }
             }
         }
-        let had_none = self.without_target(players)
+        // Keeping a valid target needs no second lookup. Still apply its setter effects,
+        // including the enderman's target change time.
+        let kept = next != none and next == self.target
+        let had_none = not kept and self.without_target(players)
         self.target_from(next, had_none)
     }
 
@@ -29130,6 +29195,35 @@ impl Mob {
     fn target_to(mut self, id: i32?) {
         let had_none = self.target == none
         self.target_from(id, had_none)
+    }
+
+    /// Apply a veto or replacement after the tick, using the same target the AI reads.
+    pub fn plugin_retarget(mut self, id: i32?, restoring: bool, refused_uuid: (i64, i64)?) {
+        if self.is_frozen_cut() or self.living.body.removed or not self.living.alive() { return }
+        if brain_targeted(self.species) {
+            let brain = mut self.live_ai[0].brain else return
+            // Forget the pursuit too. Otherwise the next turn can pick the refused
+            // target straight back up from anger, or keep walking towards it.
+            if let refused = brain.entity(MEMORY_ATTACK_TARGET) {
+                if brain.uuid(MEMORY_ANGRY_AT) == refused_uuid { brain.erase(MEMORY_ANGRY_AT) }
+                brain.erase(MEMORY_UNIVERSAL_ANGER)
+                if self.species == WARDEN { self.warden_anger.clear(refused) }
+            }
+            brain.erase(MEMORY_WALK_TARGET)
+            brain.erase(MEMORY_CANT_REACH_WALK_TARGET_SINCE)
+            if let who = id {
+                brain.set(MEMORY_ATTACK_TARGET, Memo.Entity(who))
+            } else {
+                brain.erase(MEMORY_ATTACK_TARGET)
+            }
+        } else if restoring {
+            // Keeping the old target isn't a new acquisition. A zombified piglin
+            // already drew its anger delays when it first picked that target.
+            self.target_from(id, false)
+        } else {
+            self.target_to(id)
+        }
+        self.stop_navigation()
     }
 
     // `target_to`, where it had no target before as `getTarget` reads it, `had_none`, which a
@@ -29707,7 +29801,7 @@ impl Mob {
         }
         if kind == PHANTOM_SWEEP {
             if call == GOAL_CAN_USE {
-                return self.target_in(players) != none and self.phantom.swoop
+                return self.has_target_in(players) and self.phantom.swoop
             }
             if call == GOAL_CONTINUE {
                 let p = self.target_in(players) else return false
@@ -31513,7 +31607,7 @@ impl Mob {
             g.target = -1
             g.targeting.target_mob = none
         } else if call == GOAL_TICK {
-            if self.target_in(players) == none {
+            if not self.has_target_in(players) {
                 g.target = -1
             }
             if g.pending >= 0 {
@@ -31778,10 +31872,10 @@ impl Mob {
     // holds the bow, `startUsingItem`.
     fn bow_goal<B: CollisionBlocks + MobLight + NavLevel>(mut self, g: mut Bow, call: i32, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) -> bool {
         if call == GOAL_CAN_USE {
-            return self.target_in(players) != none and self.holding_bow()
+            return self.has_target_in(players) and self.holding_bow()
         }
         if call == GOAL_CONTINUE {
-            return (self.target_in(players) != none or not self.live_ai[0].navigation.is_done()) and self.holding_bow()
+            return (self.has_target_in(players) or not self.live_ai[0].navigation.is_done()) and self.holding_bow()
         }
         if call == GOAL_START {
             self.set_flag(AGGRESSIVE_FLAG, true)
@@ -32357,7 +32451,7 @@ impl Mob {
     // speed, going on while its path isn't done.
     fn flee_sun_goal<B: CollisionBlocks + MobLight + NavLevel>(mut self, g: mut FleeSun, call: i32, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, players: List<Follower>, min_y: i32) -> bool {
         if call == GOAL_CAN_USE {
-            if self.target_in(players) != none or not blocks.bright_outside() or not self.living.on_fire() {
+            if self.has_target_in(players) or not blocks.bright_outside() or not self.living.on_fire() {
                 return false
             }
             let x = floor_of(self.living.body.x)
@@ -32615,10 +32709,10 @@ impl Mob {
     // rides at the bottom's `chargeSpeedModifier`, `getRootVehicle`, its own where it rides nothing (CAL-713).
     fn spear_goal<B: CollisionBlocks + MobLight + NavLevel>(mut self, g: mut SpearUse, call: i32, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, heard: usize) -> bool {
         if call == GOAL_CAN_USE {
-            return self.target_in(players) != none and self.held_kinetic and not self.living.using_item()
+            return self.has_target_in(players) and self.held_kinetic and not self.living.using_item()
         }
         if call == GOAL_CONTINUE {
-            return g.on and not g.done and self.target_in(players) != none and self.held_kinetic
+            return g.on and not g.done and self.has_target_in(players) and self.held_kinetic
         }
         if call == GOAL_START {
             self.set_flag(AGGRESSIVE_FLAG, true)
@@ -32774,7 +32868,7 @@ impl Mob {
     /// `alertOther` of the mob of its class near one hurt (CAL-159): where it has no target now,
     /// `getTarget`, the player `id`, as `setTarget` takes them.
     pub fn alerted_to(mut self, id: i32, players: List<Follower>) {
-        if self.target_in(players) == none {
+        if not self.has_target_in(players) {
             self.set_target(some(id), players)
         }
     }
@@ -33145,7 +33239,7 @@ impl Mob {
         }
         if kind == FOX_SHELTER {
             if call == GOAL_CAN_USE {
-                if self.fox_flag(FOX_SLEEPING) or self.target_in(players) != none {
+                if self.fox_flag(FOX_SLEEPING) or self.has_target_in(players) {
                     return false
                 }
                 let (bx, by, bz) = self.block_position()
@@ -33194,7 +33288,7 @@ impl Mob {
             return false
         }
         if kind == FOX_VILLAGE {
-            let free = not self.fox_flag(FOX_SLEEPING) and not self.fox_flag(FOX_SITTING) and not self.fox_flag(FOX_DEFENDING) and self.target_in(players) == none
+            let free = not self.fox_flag(FOX_SLEEPING) and not self.fox_flag(FOX_SITTING) and not self.fox_flag(FOX_DEFENDING) and not self.has_target_in(players)
             if call == GOAL_CAN_USE {
                 if self.controlled or blocks.bright_outside() or self.living.body.random.next_int_below(reduced_tick_delay(200)) != 0 {
                     return false
@@ -33312,7 +33406,7 @@ impl Mob {
         }
         if kind == FOX_ITEMS {
             if call == GOAL_CAN_USE or call == GOAL_CONTINUE {
-                if self.living.equipment[0] != none or self.target_in(players) != none or self.living.has_hurt_by_mob() or not self.fox_can_move() {
+                if self.living.equipment[0] != none or self.has_target_in(players) or self.living.has_hurt_by_mob() or not self.fox_can_move() {
                     return false
                 }
                 if self.living.body.random.next_int_below(reduced_tick_delay(10)) != 0 {
@@ -33328,7 +33422,7 @@ impl Mob {
         }
         // `PerchAndSearchGoal`.
         if call == GOAL_CAN_USE {
-            return not self.living.has_hurt_by_mob() and self.living.body.random.next_float() < 0.02f32 and not self.fox_flag(FOX_SLEEPING) and self.target_in(players) == none and self.live_ai[0].navigation.is_done() and not self.fox_alerted(lf, players, mut rows, wake_ctx) and not self.fox_flag(FOX_POUNCING) and not self.fox_flag(FOX_CROUCHING)
+            return not self.living.has_hurt_by_mob() and self.living.body.random.next_float() < 0.02f32 and not self.fox_flag(FOX_SLEEPING) and not self.has_target_in(players) and self.live_ai[0].navigation.is_done() and not self.fox_alerted(lf, players, mut rows, wake_ctx) and not self.fox_flag(FOX_POUNCING) and not self.fox_flag(FOX_CROUCHING)
         }
         if call == GOAL_CONTINUE {
             return self.fox.perch_left > 0
@@ -38268,8 +38362,7 @@ impl Mob {
         if self.species == STRIDER {
             // `Strider.getWalkTargetValue` (CAL-392): 10 in lava; elsewhere none, and none at all
             // while it's in lava itself.
-            let l = liquid_of(f, blocks.collision_state(x, y, z) ?? 0)
-            if l.fluid == LAVA_FLUID {
+            if f.in_lava_tag(blocks.collision_state(x, y, z) ?? 0) {
                 return 10.0f32
             }
             return if self.living.body.in_lava() { f32.NEG_INFINITY } else { 0.0f32 }
@@ -40361,11 +40454,17 @@ impl Mob {
 
     // The player or mob `id` among `players` and its prey (CAL-244).
     fn followed(self, players: List<Follower>, id: i32) -> Follower? {
+        return self.read_followed(players, id, |p| p.copy())
+    }
+
+    // Read the player first, then prey. Keep the deferred search check on a miss even for
+    // callers that need only a few fields and can leave the follower's lists in place.
+    fn read_followed<R, F: Fn(Follower) -> R>(self, players: List<Follower>, id: i32, read: F) -> R? {
         if let at = player_at(players, id) {
-            return some(players[at].copy())
+            return some(read(players[at]))
         }
         if let at = prey_at(self.prey, id) {
-            return some(self.prey[at].value.copy())
+            return some(read(self.prey[at].value))
         }
         if self.prey_waits {
             if let (_, first) = self.prey_first {
@@ -43548,6 +43647,7 @@ impl Mob {
                 self.living.show(Shown.DragonKilled, heard)
             }
             self.living.body.removed = true
+            self.living.body.killed = true
             self.living.post_now(blocks, String("minecraft:entity_die"), none, heard)
         }
         self.dragon = some(dr)
@@ -44662,6 +44762,10 @@ impl Mob {
     // there, or its kind's not among those it allows, `canBeEquippedBy`, for `saddled` and
     // `wearing_body_armor` to turn down while it's what's there.
     pub fn read_saddle<W: Wearing>(mut self, items: W) {
+        // Most mobs wear nothing in either slot, with nothing kept of what was there.
+        if self.living.equipment[7] == none and self.living.equipment[BODY_SLOT] == none and self.saddle_misfit == none and self.body_misfit == none {
+            return
+        }
         let can_saddle = self.can_use_slot(7)
         let can_body = self.can_use_slot(BODY_SLOT)
         if not can_saddle and not can_body {
@@ -49605,7 +49709,7 @@ pub fn ghast_reaches<B: CollisionBlocks>(body: Body, lf: LivingFacts, f: Facts, 
                     if f.is_air(state) {
                         continue
                     }
-                    if f.in_set(state, lf.happy_ghast_avoids) or f.is_water(state) or f.is_lava(state) {
+                    if f.in_set(state, lf.happy_ghast_avoids) or f.in_water_tag(state) or f.in_lava_tag(state) {
                         return false
                     }
                     if not m.boxes_at(f, blocks, state, x, y, z, none_in).is_empty() {
@@ -49651,8 +49755,8 @@ pub fn ghast_reaches<B: CollisionBlocks>(body: Body, lf: LivingFacts, f: Facts, 
                         if f.in_set(state, lf.happy_ghast_avoids) {
                             return false
                         }
-                        let water = f.is_water(state)
-                        if (water or f.is_lava(state)) and fluid_met(f, blocks, state, x, y, z, aabb, tx, ty, tz) {
+                        let water = f.in_water_tag(state)
+                        if (water or f.in_lava_tag(state)) and fluid_met(f, blocks, state, x, y, z, aabb, tx, ty, tz) {
                             if not (if water { in_water } else { in_lava }) {
                                 return false
                             }
@@ -49775,13 +49879,8 @@ fn defends(found: Follower?) -> bool {
     return not (k.spectator or k.creative)
 }
 
-fn valid_target(players: List<Follower>, id: i32) -> Follower? {
-    let at = player_at(players, id) else return none
-    let p = players[at].copy()
-    if p.creative or p.spectator or p.dead or not p.enemy {
-        return none
-    }
-    return some(p)
+fn valid_target(p: Follower) -> bool {
+    return not p.creative and not p.spectator and not p.dead and p.enemy
 }
 
 // Where the one of the ID `id` is among `prey`.
@@ -49941,8 +50040,7 @@ fn stack_named(stack: Tag?, name: str) -> bool {
 
 // Whether the block at x, y, z holds water, its fluid's tag `#water` (D434).
 fn water_at<B: CollisionBlocks>(f: Facts, blocks: B, x: i32, y: i32, z: i32) -> bool {
-    let l = liquid_of(f, blocks.collision_state(x, y, z) ?? 0)
-    return l.fluid == WATER_FLUID
+    return f.in_water_tag(blocks.collision_state(x, y, z) ?? 0)
 }
 
 // `AnimalPanic.lookForWater`'s test for a mob 2 across (CAL-713): water south of the block at x,
@@ -50078,7 +50176,7 @@ pub fn uncounted(stack: Tag) -> Tag {
 }
 
 // The stack `stack` with its own component `name` set to `value` (CAL-200).
-fn with_component(stack: Tag, name: str, value: Tag) -> Tag {
+pub fn with_component(stack: Tag, name: str, value: Tag) -> Tag {
     let Tag.Compound(m) = stack else return stack.copy()
     var out = m.copy()
     var components = JavaHashMap<String, Tag>()
@@ -50088,6 +50186,7 @@ fn with_component(stack: Tag, name: str, value: Tag) -> Tag {
         }
     }
     components.keep_order()
+    _ = components.remove("!{name}")
     components.insert(String(name), value.copy())
     out.insert(String("components"), Tag.Compound(components))
     return Tag.Compound(out)
@@ -50108,6 +50207,7 @@ pub fn without_component(stack: Tag, name: str) -> Tag {
     }
     components.keep_order()
     _ = components.remove(String(name))
+    _ = components.remove("!{name}")
     if components.is_empty() {
         _ = out.remove(String("components"))
     } else {

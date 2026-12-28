@@ -23,6 +23,8 @@ import resources.identifier.{Identifier}
 import server.log.{Entry}
 import storage.regions.{StartsScan}
 import worldgen.biome_manager.{SourceBiomes}
+import worldgen.biome_source.{ClimateRun, RUN_COLUMNS}
+import worldgen.codec.{bool_of, field}
 import worldgen.interval.{Thrown}
 import worldgen.jigsaw.{ElementChecks, Pools}
 import worldgen.pieces.{Start, load_start}
@@ -318,6 +320,10 @@ const BIOME_STEP: i32 = 32
 const BIOME_STEP_Y: i32 = 64
 const MOST_BIOME_SAMPLES: i64 = 16000000
 
+// The first square whose columns are sampled in runs: a smaller one's sides are too short to gain
+// by it.
+const FIRST_RUN_SQUARE: i32 = 4
+
 // What Calcite's search has tried: sectors' chunks, and starts made.
 struct Tries {
     sectors: i64 = 0
@@ -406,8 +412,8 @@ fn tag_into(zip: Data, s: Structures, name: String, out: mut List<usize>, visiti
         let text = String.from_utf8(bytes) else fail "{path} isn't UTF-8"
         let value = parse(text) else fail "{path} isn't JSON"
         let Json.Object(members) = value else fail "{path} isn't an object"
-        if let Json.Bool(rep) = get(members, String("replace")) ?? Json.Null {
-            if rep {
+        if let rep = field(members, "replace") {
+            if try bool_of(rep) {
                 raw.clear()
             }
         }
@@ -421,8 +427,8 @@ fn tag_into(zip: Data, s: Structures, name: String, out: mut List<usize>, visiti
                     if let id = get(m, String("id")) {
                         named = as_string(id)
                     }
-                    if let Json.Bool(b) = get(m, String("required")) ?? Json.Null {
-                        required = b
+                    if let rv = field(m, "required") {
+                        required = try bool_of(rv)
                     }
                 }
             }
@@ -636,8 +642,15 @@ pub fn nearest_structure(w: mut StructureWorld, pools: mut Pools, zip: Data, s: 
 /// nearest, stopping once no square left could hold one nearer; then every quart within a step
 /// of it, at the block of each nearest the one searched from, to find the nearest there. None
 /// where the source has none of them, `possibleBiomes`; past `MOST_BIOME_SAMPLES` it stops short,
-/// saying how far it had looked.
+/// saying how far it had looked. The columns along a square's sides are sampled in runs, `BiomeRuns`,
+/// where the source allows it, which changes nothing it finds.
 pub fn nearest_biome(biomes: mut SourceBiomes, p: Program, ask: BiomeAsk, x: i32, y: i32, z: i32) -> Nearest ! Thrown {
+    return try nearest_biome_by(mut biomes, p, ask, x, y, z, true)
+}
+
+/// `nearest_biome`, its columns sampled in runs only where `in_runs`, for a test or a benchmark to
+/// compare with each place sampled on its own.
+pub fn nearest_biome_by(biomes: mut SourceBiomes, p: Program, ask: BiomeAsk, x: i32, y: i32, z: i32, in_runs: bool) -> Nearest ! Thrown {
     var found = Nearest {}
     for b in biomes.source.possible() {
         if ask.biomes.contains(b) {
@@ -654,6 +667,8 @@ pub fn nearest_biome(biomes: mut SourceBiomes, p: Program, ask: BiomeAsk, x: i32
     var best_d = i64.MAX
     var samples = 0i64
     var r = 0
+    let batched = in_runs and evenly_spaced(ys, BIOME_STEP_Y) and biomes.samples_runs(p)
+    var runs = BiomeRuns.new(if batched { ys.copy() } else { List<i32>() })
     loop {
         let near = i64(r) * i64(BIOME_STEP)
         if near > FARTHEST or near * near >= best_d {
@@ -662,6 +677,11 @@ pub fn nearest_biome(biomes: mut SourceBiomes, p: Program, ask: BiomeAsk, x: i32
         if samples > MOST_BIOME_SAMPLES {
             found.stopped_at = some(near)
             break
+        }
+        if batched and r >= FIRST_RUN_SQUARE {
+            samples += try biome_square(mut biomes, p, ask.biomes, ys, mut runs, x, y, z, r, mut best, mut best_d)
+            r += 1
+            continue
         }
         for dx in -r..r + 1 {
             if dx == -r or dx == r {
@@ -719,6 +739,106 @@ fn biome_column(biomes: mut SourceBiomes, p: Program, wanted: List<i32>, ys: Lis
         }
         n += 1
         let b = try biomes.at_caching(p, bx >> 2, by >> 2, bz >> 2)
+        if wanted.contains(b) {
+            best_d = d
+            best = some((bx, by, bz, b))
+            break
+        }
+    }
+    return n
+}
+
+// The runs of columns a square's sides are sampled in, and the lowest of the heights sampled: the
+// side at one x, then the two at one z, whose columns are taken in turn.
+struct BiomeRuns {
+    lowest: i32
+    side: ClimateRun
+    north: ClimateRun
+    south: ClimateRun
+}
+
+impl BiomeRuns {
+    fn new(ys: List<i32>) -> BiomeRuns {
+        var lowest = i32.MAX
+        for by in ys {
+            lowest = lowest.min(by)
+        }
+        let n = ys.len()
+        return BiomeRuns { lowest: lowest, side: ClimateRun.new(n), north: ClimateRun.new(n), south: ClimateRun.new(n) }
+    }
+}
+
+// Whether `ys` are, in some order, each height from their lowest to their highest `step` apart.
+fn evenly_spaced(ys: List<i32>, step: i32) -> bool {
+    if ys.is_empty() {
+        return false
+    }
+    var low = ys[0]
+    var high = ys[0]
+    for by in ys {
+        if (by - ys[0]) % step != 0 {
+            return false
+        }
+        low = low.min(by)
+        high = high.max(by)
+    }
+    return (high - low) / step + 1 == i32.wrap(ys.len())
+}
+
+// The columns of the square `r` out, 1 or more, each as `biome_column` takes it, in the order
+// `nearest_biome_by` takes a smaller square's: how many it sampled given.
+fn biome_square(biomes: mut SourceBiomes, p: Program, wanted: List<i32>, ys: List<i32>, runs: mut BiomeRuns, x: i32, y: i32, z: i32, r: i32, best: mut (i32, i32, i32, i32)?, best_d: mut i64) -> i64 ! Thrown {
+    let far = r * BIOME_STEP
+    let lowest = runs.lowest
+    var n = 0i64
+    runs.side.clear()
+    for dz in -r..r + 1 {
+        n += try run_column(mut biomes, p, wanted, ys, lowest, mut runs.side, false, dz, r, x, y, z, x - far, z + dz * BIOME_STEP, mut best, mut best_d)
+    }
+    runs.north.clear()
+    runs.south.clear()
+    for dx in -r + 1..r {
+        n += try run_column(mut biomes, p, wanted, ys, lowest, mut runs.north, true, dx, r - 1, x, y, z, x + dx * BIOME_STEP, z - far, mut best, mut best_d)
+        n += try run_column(mut biomes, p, wanted, ys, lowest, mut runs.south, true, dx, r - 1, x, y, z, x + dx * BIOME_STEP, z + far, mut best, mut best_d)
+    }
+    runs.side.clear()
+    for dz in -r..r + 1 {
+        n += try run_column(mut biomes, p, wanted, ys, lowest, mut runs.side, false, dz, r, x, y, z, x + far, z + dz * BIOME_STEP, mut best, mut best_d)
+    }
+    return n
+}
+
+// `biome_column` of the column `i` of a line along x or z that ends at `end`, from `run`, which is
+// sampled from it on where it hasn't it: as far as the columns are nearer than the nearest found.
+// Each place's biome is looked up in the order it's sampled on its own, as the source's search
+// starts from the entry it found last.
+fn run_column(biomes: mut SourceBiomes, p: Program, wanted: List<i32>, ys: List<i32>, lowest: i32, run: mut ClimateRun, along_x: bool, i: i32, end: i32, x: i32, y: i32, z: i32, bx: i32, bz: i32, best: mut (i32, i32, i32, i32)?, best_d: mut i64) -> i64 ! Thrown {
+    let flat = flat_sqr(x, z, bx, bz)
+    if flat >= best_d {
+        return 0
+    }
+    if not run.holds(i) {
+        var count = 1
+        while count < RUN_COLUMNS and i + count <= end {
+            let on = count * BIOME_STEP
+            let ahead = if along_x { flat_sqr(x, z, bx + on, bz) } else { flat_sqr(x, z, bx, bz + on) }
+            if ahead >= best_d {
+                break
+            }
+            count += 1
+        }
+        // At each quart's block, as the climate's sampled.
+        try biomes.sample_run(p, mut run, i, count, along_x, (bx >> 2) << 2, (lowest >> 2) << 2, (bz >> 2) << 2, BIOME_STEP, BIOME_STEP_Y)
+    }
+    var n = 0i64
+    for by in ys {
+        let dy = i64(by) - i64(y)
+        let d = flat + dy * dy
+        if d >= best_d {
+            break
+        }
+        n += 1
+        let b = try biomes.at_run(run, i, usize.wrap((by - lowest) / BIOME_STEP_Y))
         if wanted.contains(b) {
             best_d = d
             best = some((bx, by, bz, b))
@@ -971,7 +1091,11 @@ fn generating_at(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structur
             Saved.Made => {},
         }
         if not made {
-            starts = try create_structures(mut w, mut pools, zip, s, mut state, cx, cz)
+            if reads.contains((cx, cz)) {
+                starts = try create_structures(mut w, mut pools, zip, s, mut state, cx, cz)
+            } else {
+                starts = try sought_starts(mut w, mut pools, zip, s, mut state, structures, cx, cz)
+            }
             made = true
         }
         for start in starts {
@@ -986,6 +1110,37 @@ fn generating_at(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structur
         }
     }
     return none
+}
+
+// What `createStructures` starts in the chunk cx, cz, for a search for `structures`: made only to
+// see what starts, `probing`, and again whole where one of them does, or where that throws, for what
+// making it logs or throws. A chunk with none of them, as with a village of another kind, isn't put
+// together, as vanilla's `canCreateStructure` rules it out before its chunk's read.
+fn sought_starts(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structures, state: mut StructureState, structures: List<usize>, cx: i32, cz: i32) -> List<Start> ! Thrown {
+    let logged = w.logged.len()
+    w.probing = true
+    let probed: List<Start>? = match create_structures(mut w, mut pools, zip, s, mut state, cx, cz) {
+        ok(starts) => some(starts),
+        err(_) => none,
+    }
+    w.probing = false
+    if let starts = probed {
+        var sought = false
+        for start in starts {
+            for st in structures {
+                if start.id == s.structures[st].id {
+                    sought = true
+                }
+            }
+        }
+        if not sought {
+            return starts
+        }
+    }
+    while w.logged.len() > logged {
+        _ = w.logged.pop()
+    }
+    return try create_structures(mut w, mut pools, zip, s, mut state, cx, cz)
 }
 
 // `Vec3i.distSqr`: the square of the distance from the block x, y, z to `at`.

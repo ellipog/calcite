@@ -255,7 +255,7 @@ Et items `base` er et annet vanilla-item enn luft. Alle klienter får en stabel 
 
 Serveren avviser et item uten `base` med mindre pluginen har rettigheten `modded_clients`, siden bare en klient med en mod som legger til itemet, kan vise det.
 
-Et item som er `enchantable` i `components`, tar de samme enchantments som basisitemet: i enchantingbordet og ambolten, med `/enchant` og fra loot. Med `base: "minecraft:mace"` og `enchantable: {value: 15}` tar det `minecraft:density`, men ikke `minecraft:sharpness`. Endrer en datapakke hva basisitemet tar, gjelder det for itemet også. Et item uten `enchantable`, for eksempel en menyknapp som ser ut som et sverd, tar ingenting på grunn av basisitemet. En enchantment som nevner itemet eller en tag det er i under `supported_items`, kan settes på det uansett basisitem. Bare `minecraft:mace` har stridsklubbens smash-angrep, så Density, som forsterker det, gjør ingenting på et item som bare ser ut som en. Sweeping Edge virker bare på et item i itemtaggen `minecraft:swords`, siden bare de gir sveipeangrep.
+Et item som er `enchantable` i `components`, tar de samme enchantments som basisitemet: i enchantingbordet og ambolten, med `/enchant` og fra loot. Med `base: "minecraft:mace"` og `enchantable: {value: 15}` tar det `minecraft:density`, men ikke `minecraft:sharpness`. Endrer en datapack hva basisitemet tar, gjelder det for itemet også. Et item uten `enchantable`, for eksempel en menyknapp som ser ut som et sverd, tar ingenting på grunn av basisitemet. En enchantment som nevner itemet eller en tag det er i under `supported_items`, kan settes på det uansett basisitem. Bare `minecraft:mace` har stridsklubbens smash-angrep, så Density, som forsterker det, gjør ingenting på et item som bare ser ut som en. Sweeping Edge virker bare på et item i itemtaggen `minecraft:swords`, siden bare de gir sveipeangrep.
 
 Et item med `max_damage` og `max_stack` på 1 starter med `damage` på 0, som i vanilla, med mindre `components` angir noe annet. Da kan det slites og gå i stykker, to av det kan slås sammen i en ambolt, en slipestein eller et craftingrutenett, og Unbreaking og Mending virker på det. Hva som sliter det, står i itemets egne `components`, ikke i basisitemets. Med `weapon` slites det for hvert slag. Gi det `unbreakable: {}` hvis det aldri skal slites.
 
@@ -268,6 +268,12 @@ Serveren styrer `"calcite:item"` i `custom_data`. `registry_register` avviser en
 ## Oppskrifter {#recipes}
 
 `recipe_register(name, definition)` legger til en oppskrift mens pluginen lastes inn. `definition` er JSON-tekst i samme format som en oppskrift i en datapack, med hele navnet i `type`. Krever `registries`.
+
+En plugin som synkroniserer oppskrifter til klienter med modifikasjoner, kan kalle `recipe_stream` når oppskriftstabellen er klar. Oppgi serializer-ID-ene klienten har annonsert. Kallet koder aktive oppskrifter, inkludert kompatible plugin-deklarasjoner, med vanillas nettverkskodeker. Pluginen velger tidspunkt og kanal for sending. Bruk `recipe_holders_stream` for vanillas oppskriftsholdere.
+
+Registrer den egne oppskriften og calcite:example-eksemplet med recipe_register etter serialisereren. Egne oppskrifter lest direkte fra datapakker beholder bare typen, så eksemplene må erklæres gjennom dette API-et.
+
+Egne oppskriftsserialiserere kan ta med et endelig eksempel i oppskriftens JSON som `"calcite:example": {"type":"minecraft:crafting_shapeless","ingredients":["minecraft:feather"],"result":{"id":"minecraft:diamond"}}`. Ytre `type` viser fortsatt til pluginens serialiserer, registrert med `crafting: 1b`. Serveren bruker fortsatt sin live-matcher. Synkroniseringen validerer eksemplet og sender det med opprinnelig oppskrifts-ID i standard shaped- eller shapeless-format. Forfatteren må sørge for at eksemplet stemmer med faktisk crafting. Manglende eller ugyldige eksempler og ingredienser med komponentkrav utelates. `player_only` tas med fordi spillere kan lage oppskriften.
 
 ```calx
 import calcite.{AbiError, GlobalCtx}
@@ -338,4 +344,4 @@ Serveren beholder hvert svar og spør bare på nytt for et annet rutenett, etter
 
 Blokker og entiteter som holder tilstand i minnet og gjør noe hver tick, er beskrevet i [Live-instanser](live-instance.md).
 
-Se [registre](../../../../../docs/plugins/api/registry.md).
+Se [registre](api/registry.md).

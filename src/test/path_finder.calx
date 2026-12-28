@@ -190,6 +190,17 @@ fn moving_path(f: Facts, p: PathStates, m: MovementStates, level: mut GameLevel,
     check(level.set_block(6, -60, 8, AIR_STATE, UPDATE_ALL), "the moving piston was not removed")
 }
 
+// Publish the live section, as a mob wave does, and search with the chunk cache aside.
+fn through_section(f: Facts, p: PathStates, m: MovementStates, level: mut GameLevel, cache: mut PathTypeCache, ask: PathAsk) -> Path? {
+    _ = level.mob_terrain(none)
+    level.open_region(-21, -16, 27, 32)
+    check(level.allows_path_sections() and level.path_section(6, -60, 8) != none, "the route's section was not shared")
+    var random = LegacyRandom.new(0)
+    let path = find_path(p, m, f, level, mut cache, mut random, ask.seeker.copy(), ask.min_y, ask.targets.copy(), ask.max_length, ask.reach, ask.max_visited, ask.multiplier)
+    level.close_region()
+    return path
+}
+
 fn changed_path(f: Facts, p: PathStates, m: MovementStates, grass: u32, stone: u32) {
     var biomes = Registry.new(full("minecraft:worldgen/biome"), true)
     biomes.add(full("plains"), some(0))
@@ -229,8 +240,7 @@ fn changed_path(f: Facts, p: PathStates, m: MovementStates, grass: u32, stone: u
     var control_cache = cache.copy()
     check(take_ahead(p, m, f, mut control, level, mut control_cache, ask.copy()) != none, "the unchanged level refused the path")
     var direct_cache = cache.copy()
-    var direct_random = LegacyRandom.new(0)
-    let direct = find_path(p, m, f, level, mut direct_cache, mut direct_random, ask.seeker.copy(), ask.min_y, ask.targets.copy(), ask.max_length, ask.reach, ask.max_visited, ask.multiplier)
+    let direct = through_section(f, p, m, mut level, mut direct_cache, ask)
     check(direct == some(straight.copy()), "the precomputed path differs from the direct search")
     let empty = cache.snapshot_for_test()
     let filled = direct_cache.snapshot_for_test()
@@ -243,6 +253,7 @@ fn changed_path(f: Facts, p: PathStates, m: MovementStates, grass: u32, stone: u
     check(cache.snapshot_for_test() == empty, "the rejected previous-pass search wrote to the live cache")
     check(level.begin_paths_ahead(stamp.pass) == some(stamp), "restoring the pass restored the search stamp")
     check(level.set_block(6, -60, 8, stone, UPDATE_ALL), "the block on the path did not change")
+    check(direct_cache.search_state(level, 6, -60, 8) == stone, "the completed search still supplied blocks")
     check(level.read_stamp() != some(stamp), "changing a block did not invalidate the level stamp")
     var stale: List<PathAhead> = [ahead]
     check(take_ahead(p, m, f, mut stale, level, mut cache, ask.copy()) == none, "the changed level accepted the old path")
@@ -250,6 +261,12 @@ fn changed_path(f: Facts, p: PathStates, m: MovementStates, grass: u32, stone: u
     var random = LegacyRandom.new(0)
     let fresh = find_path(p, m, f, level, mut cache, mut random, ask.seeker.copy(), ask.min_y, ask.targets.copy(), ask.max_length, ask.reach, ask.max_visited, ask.multiplier) ?? panic("no path after the block changed")
     check(fresh.reached and nodes_of(fresh) != nodes_of(straight), "the fresh search did not find a different path to the target")
+    direct_cache.invalidate(6, -60, 8)
+    check(through_section(f, p, m, mut level, mut direct_cache, ask) == some(fresh.copy()), "the next search used the section from before the block changed")
+    // A worker's cache starts over as blocks are sent again, and keeps its sections.
+    direct_cache.start_over()
+    check(direct_cache.snapshot_for_test() == empty, "a path type outlived the start over")
+    check(through_section(f, p, m, mut level, mut direct_cache, ask) == some(fresh), "the search after starting over found another path")
 
     let box = default_of(f, "minecraft:shulker_box")
     check(level.set_block(5, -61, 8, box, UPDATE_ALL), "the shulker box was not placed")
@@ -381,5 +398,25 @@ pub fn main() {
     let both = find_path(p, m, f, open, mut cache, mut random, zombie(0.5, 0.0, 0.5), -64, [(0, 1, 2), (0, 4, 2)], 16.0f32, 10, 256, 1.0f32) else panic("no path to two targets")
     let (tx, ty, tz) = both.target
     check(both.reached and both.nodes.len() == 1 and tx == 0 and ty == 4 and tz == 2, "two targets reached at once, the first of reachedTargets' not taken")
+    // Neither target is close enough. Both have the same best node on the straight
+    // stretch, so the distance still decides even if the farther target comes first.
+    for (first, second) in [(64, 32), (32, 64)] {
+        let targets: List<(i32, i32, i32)> = [(first, 0, 0), (second, 0, 0)]
+        var asking = zombie(0.5, 0.0, 0.5)
+        asking.capture = true
+        let part = find_path(p, m, f, open, mut cache, mut random, asking, -64, targets, 96.0f32, 1, 8, 1.0f32) else panic("no partial path")
+        check(not part.reached and part.target == (32, 0, 0), "nearest of two unfinished paths")
+        let last = part.nodes[part.nodes.len() - 1]
+        check(last.x > 0 and last.x < 31 and last.y == 0 and last.z == 0, "partial path end")
+        check(part.dist_to_target == f32.nearest(32 - last.x), "distance to the chosen target")
+        let debug = part.debug else panic("no search data for the partial path")
+        check(debug.targets.len() == 2 and not debug.open.is_empty(), "the search keeps both targets and its open nodes")
+    }
+    // Only the start expands. The next step east leaves the first goal four blocks
+    // away, the same distance as the high goal from the start. The shorter path wins.
+    for (first, second) in [((5, 0, 0), (0, 4, 0)), ((0, 4, 0), (5, 0, 0))] {
+        let tied = find_path(p, m, f, open, mut cache, mut random, zombie(0.5, 0.0, 0.5), -64, [first, second], 16.0f32, 1, 2, 1.0f32) else panic("no path in a tie")
+        check(not tied.reached and tied.target == (0, 4, 0) and tied.dist_to_target == 4.0f32 and tied.nodes.len() == 1, "shortest of two paths equally close")
+    }
     println("ok")
 }

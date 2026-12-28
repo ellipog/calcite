@@ -4,20 +4,27 @@ import { Mark } from '@/components/mark';
 import { Ground } from '@/components/site/ground';
 import { LangSwitcher } from '@/components/site/lang-switcher';
 import { getClientDict } from '@/lib/i18n/client';
+import { COMPARE, getCompareDict } from '@/lib/i18n/compare';
 import { DEFAULT_LOCALE, localePath, type Locale } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
-import { PLUGIN_STORE, SITE } from '@/lib/site';
+import { getToolsDict } from '@/lib/i18n/tools';
+import { PLUGIN_STORE, SITE, TOOLS } from '@/lib/site';
 
 // The links, split as the pages' heads are, then the ground across the whole window, standing on
 // the bottom bar: a cut through a world, to bedrock, that can be mined (ground.tsx).
 export function SiteFooter({ locale = DEFAULT_LOCALE }: { locale?: Locale }) {
 	const d = getServerDict(locale);
 	const c = getClientDict(locale);
+	const tools = getToolsDict(locale);
 	const nav = [
 		{ href: localePath(locale, '/docs'), label: c.nav.docs },
 		{ href: localePath(locale, '/benchmarks'), label: c.nav.benchmarks },
+		{ href: localePath(locale, COMPARE), label: getCompareDict(locale).nav },
 		{ href: localePath(locale, PLUGIN_STORE), label: c.nav.plugins },
 		{ href: localePath(locale, '/profile'), label: c.nav.profiler },
+		{ href: localePath(locale, TOOLS.motd), label: tools.motd.title },
+		{ href: localePath(locale, TOOLS.properties), label: tools.properties.title },
+		{ href: localePath(locale, TOOLS.pregen), label: tools.pregen.title },
 		{ href: localePath(locale, '/download'), label: c.nav.download },
 	];
 	const out = [
@@ -33,45 +40,45 @@ export function SiteFooter({ locale = DEFAULT_LOCALE }: { locale?: Locale }) {
 						<Mark size={40} />
 					</Link>
 					<div className="grid min-w-0 justify-items-start gap-3">
-						<p className="max-w-[34ch] text-[15px] leading-normal">{d.footer.blurb}</p>
+						<p className="max-w-[34ch] text-[15px] leading-normal">{d.footer.blurb}</p>{' '}
 						<LangSwitcher />
 					</div>
-				</div>
+				</div>{' '}
 				<div className="grid grid-cols-2 gap-10">
 					<nav aria-label={d.footer.theSite}>
-						<p className="label mb-3">{d.footer.theSite}</p>
+						<p className="label mb-3">{d.footer.theSite}</p>{' '}
 						<ul className="grid gap-2 text-[15px]">
 							{nav.map((n) => (
 								<li key={n.href}>
 									<Link href={n.href} className="link">
 										{n.label}
-									</Link>
+									</Link>{' '}
 								</li>
 							))}
 						</ul>
-					</nav>
+					</nav>{' '}
 					<nav aria-label={d.footer.elsewhere}>
-						<p className="label mb-3">{d.footer.elsewhere}</p>
+						<p className="label mb-3">{d.footer.elsewhere}</p>{' '}
 						<ul className="grid gap-2 text-[15px]">
 							{out.map((n) => (
 								<li key={n.href}>
 									<a href={n.href} className="link">
 										{n.label}
-									</a>
+									</a>{' '}
 								</li>
 							))}
 						</ul>
 					</nav>
 				</div>
 			</div>
-			<Ground />
+			<Ground />{' '}
 			<div className="rule-t">
 				<div className="wrap flex flex-wrap items-center justify-between gap-x-8 gap-y-2 py-6 font-mono text-xs leading-[1.6]">
 					<a href={SITE.studio} className="inline-flex items-center gap-2">
 						<AaenMark size={16} />
 						<span className="link">{d.footer.aaenCredit}</span>
-					</a>
-					<p>{d.footer.licenseLine}</p>
+					</a>{' '}
+					<p>{d.footer.licenseLine}</p>{' '}
 					<p>{d.site.notMojang}</p>
 				</div>
 			</div>

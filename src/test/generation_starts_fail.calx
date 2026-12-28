@@ -1,0 +1,100 @@
+/// Structure starts that can't be made (CAL-3446), as a plugin's call for them fails: what waits for
+/// them on the server's thread, a search for a structure or a portal's, goes on at once rather than
+/// after a minute, and an item in a portal that leads there stays in it.
+module test.generation_starts_fail
+
+import server.link.{Link}
+import std.fs.{temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, stopped}
+import world.chunk.{BlockStates, Chunk}
+import worldgen.density.{DensitySource}
+import worldgen.generator.{StartsResult, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
+
+// Vanilla's terrain, and starts that fail from chunk 64 on.
+struct Failing {}
+
+impl TerrainProvider for Failing {
+    fn capacity(self) -> bool { return true }
+    fn queue(self, joining: bool) { _ = joining }
+    fn batch(self, opening: bool) { _ = opening }
+    fn draining(self) -> bool { return false }
+    fn active(self) -> bool { return false }
+    fn claims_starts(self) -> bool { return true }
+
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, density: DensitySource?, registries: TerrainRegistries?) -> TerrainResult {
+        _ = (x, z)
+        _ = states
+        _ = chunk
+        _ = density
+        _ = registries
+        return TerrainResult.Vanilla
+    }
+
+    fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>, registries: TerrainRegistries?, density: DensitySource?) -> StartsResult {
+        _ = z
+        _ = states
+        _ = chunk
+        _ = vanilla
+        _ = density
+        _ = registries
+        return if x >= 64 { StartsResult.Unavailable } else { StartsResult.Vanilla }
+    }
+}
+
+// Ticks `n` times, and says how long the longest took, in milliseconds.
+fn longest(rig: mut Rig, n: i32) -> u64 {
+    var most: u64 = 0
+    for _ in 0..n {
+        let at = unsafe { Instant.now() }
+        rig.tick()
+        most = most.max(unsafe { Instant.now() }.nanos_since(at) / 1000000)
+    }
+    return most
+}
+
+// Holds the Nether's chunk at `x`, 0 loaded.
+fn hold(rig: mut Rig, x: i32) {
+    rig.console("execute in minecraft:the_nether run forceload add {x} 0")
+    for _ in 0..1000 {
+        if answer(mut rig, "execute in minecraft:the_nether if loaded {x} 65 0").contains("passed") { return }
+        rig.tick()
+    }
+    panic("the Nether's chunk at {x} never came")
+}
+
+pub fn main() {
+    var v = load_vanilla_data()
+    var flat = v.world.dims[0].place_gen.copy()!
+    flat.terrain_hook = some(TerrainHook.new(Failing {}))
+    v.world.dims[0].gen = some(flat)
+    var nether = v.world.dims[1].gen.copy()!
+    nether.terrain_hook = some(TerrainHook.new(Failing {}))
+    v.world.dims[1].gen = some(nether)
+    let net = Net.new()!
+    let server = open_server_on(v, Link.live(net), join(temp_dir()!, "world"), true)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join("Steve")
+    rig.tick_n(20)
+
+    rig.console("execute in minecraft:the_nether positioned 4000 64 0 run locate structure minecraft:fortress")
+    let located = longest(mut rig, 200)
+    assert(located < 30000, "a search held a tick for {located} ms")
+
+    // From the Nether at 200, whose chunk is made, to the Overworld at 1600, whose starts fail.
+    hold(mut rig, 0)
+    hold(mut rig, 200)
+    rig.console("execute in minecraft:the_nether run fill 197 98 -3 204 105 3 air")
+    rig.console("execute in minecraft:the_nether run fill 200 100 0 201 102 0 minecraft:nether_portal[axis=x] strict")
+    rig.console(#"execute in minecraft:the_nether run summon item 200.5 100.5 0.5 {NoGravity:1b,PickupDelay:32767,Tags:["stays"],Item:{id:"minecraft:diamond",count:7}}"#)
+    let through = longest(mut rig, 20)
+    assert(through < 30000, "a portal held a tick for {through} ms")
+    let left = answer(mut rig, "execute in minecraft:the_nether positioned 200 100 0 if entity @e[tag=stays,distance=..4]")
+    assert(left.contains("passed"), "the item in the portal went: {left}")
+    for e in rig.server.take_logs() { assert(not e.message.contains("Gave up waiting"), "{e.message}") }
+    stopped(mut rig)
+    println("ok")
+}

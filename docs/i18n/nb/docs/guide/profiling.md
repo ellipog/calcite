@@ -1,9 +1,11 @@
 ---
-title: Profilering
-description: Innebygd profiler i serveren, /tps, /mspt, /health, profilering av avspillinger, calcitemc.com/profile og perf på Linux.
+title: Profilering av lag på serveren
+description: Se hva som får en Minecraft-server til å lagge, med den innebygde profileren i Calcite. Hva /tps, /mspt, /health og /profile viser, rapporten i nettleseren og perf på Linux.
 ---
 
-# Profilering
+# Profilering av lag på serveren
+
+Vil du finne og fikse lag steg for steg, begynner du med [Slik fikser du lag på serveren](lag.md). Denne siden har alle kommandoene og forklarer hva en rapport inneholder.
 
 Calcite har en innebygd profiler, en opptaker for lag spikes som alltid står på, kommandoer som viser ytelsen live, og en nettvisning på [calcitemc.com/profile](https://calcitemc.com/nb/profile). Den virker på Linux, Windows og macOS uten ekstra rettigheter eller tilgang til et skall.
 
@@ -41,7 +43,7 @@ Når du stopper den:
 - Med mindre du bruker `--local` eller har satt `profile-upload=false` i `calcite.properties`, laster Calcite opp en gzip-komprimert kopi i bakgrunnen (uten at det noen gang holder igjen en tick) til `profile-url` (standard er `https://calcitemc.com`), og skriver ut en lenke du kan klikke på.
 - Som standard er profileringer som lastes opp, **midlertidige**. Alle som har den tilfeldige URL-en, kan lese den mens lenken er åpen (opptil 2 timer). Den første nettleserfanen som åpner den, eier økten og sletter den 15 sekunder etter at fanen lukkes. En lenke som ingen åpner, slettes etter 15 minutter. Klikk **Del i 24 timer** i visningen (eller kjør `/profile stop --share`) for å lage en lenke som alle kan lese, og som varer i 24 timer.
 - Profileringene inneholder aldri spillernavn, UUID-er eller IP-adresser. De inneholder koordinatene til travle chunker, ID-er for dimensjoner og datapack-funksjoner, OS, antall CPU-kjerner og mengde RAM, og hvilken commit serveren er bygd fra.
-- De viser også hva serveren kjørte med: bygget, med commit, gren og om det hadde lokale endringer, navnet på prosessoren, om serveren oppdaget at den kjørte i en container, hvor mange tråder hver gruppe har, og innstillingene og spillreglene som påvirker farten. Innstillinger som inneholder fritekst, en filbane, en adresse eller en port, er aldri med, og heller ikke navnet på verdenen. Datapakkene fra vanilla står med navn, mens andre bare telles.
+- De viser også hva serveren kjørte med: bygget, med commit, gren og om det hadde lokale endringer, navnet på prosessoren, om serveren oppdaget at den kjørte i en container, hvor mange tråder hver gruppe har, og innstillingene og gamerulene som påvirker farten. Innstillinger som inneholder fritekst, en filbane, en adresse eller en port, er aldri med, og heller ikke navnet på verdenen. Datapackene fra vanilla står med navn, mens andre bare telles.
 
 Andre underkommandoer til `/profile`:
 
