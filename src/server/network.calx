@@ -2886,6 +2886,8 @@ struct NavigationNotice {
     movement: MovementStates
     min_y: i32
     recomputed: u32 = 0
+    spheres: List<(f64, f64, f64, f64)>? = none
+    scanned_to: u64 = 0
 }
 
 fn write_mob_wake_bed(level: mut Level, rows: mut Entities, active: mut Mob, cache: mut PathTypeCache, lf: LivingFacts, m: MovementStates, at: BlockPos, destroy: bool) {
@@ -2905,6 +2907,36 @@ fn notify_navigation(addr: u64, level: Level) {
     let cell: [u64; 1] = [addr]
     var notice = unsafe { cell.as_ptr().cast<*NavigationNotice>().read().to_box() }
     if let shared = level.shared_env() {
+        var skip = false
+        var scanned_total = 0u64
+        if let spheres = notice.value.spheres {
+            let total = level.sent_total()
+            var i = level.sent_first()
+            if notice.value.scanned_to > i {
+                i = notice.value.scanned_to
+            }
+            var hit = false
+            while i < total {
+                let b = level.sent_at(i)
+                i += 1
+                if notice.value.movement.same_shape(shared.value.facts, b.old, b.now, b.x, b.z) {
+                    continue
+                }
+                if Network.pos_hits_nav_spheres(b.x, b.y, b.z, spheres) {
+                    hit = true
+                    break
+                }
+            }
+            if not hit {
+                skip = true
+                scanned_total = total
+            }
+        }
+        if skip {
+            notice.value.scanned_to = scanned_total
+            unsafe { _ = notice.into_ptr() }
+            return
+        }
         let min_y = notice.value.min_y
         let living = notice.value.living.take()
         let kept = notice.value.kept.copy()
@@ -2917,6 +2949,10 @@ fn notify_navigation(addr: u64, level: Level) {
         notice.value.living = living
         if changed {
             notice.value.recomputed += 1
+            notice.value.spheres = none
+        }
+        if notice.value.spheres != none {
+            notice.value.scanned_to = level.sent_total()
         }
     }
     unsafe { _ = notice.into_ptr() }
@@ -12388,6 +12424,7 @@ pub struct Network {
     player_info_in: i32 = 0
     fill_unoptimized_for_test: bool = false
     fill_nav_calls_for_test: u32 = 0
+    pub clone_nav_skips_for_test: u64 = 0
     fill_sent_scans_for_test: u64 = 0
     // Per-dimension cached masks and decoded biome entries for attributes, built lazily and
     // cleared on reload so tick_place does no biome-tag decoding per tick.
@@ -90409,6 +90446,15 @@ impl Network {
         return scope
     }
 
+    fn begin_block_navigation_spheres(mut self, d: usize, spheres: own List<(f64, f64, f64, f64)>, scanned_to: u64) -> List<NavigationNotice> {
+        var scope = self.begin_block_navigation(d)
+        if not scope.is_empty() {
+            scope[0].spheres = some(spheres)
+            scope[0].scanned_to = scanned_to
+        }
+        return scope
+    }
+
     fn end_block_navigation(mut self, d: usize, scope: own List<NavigationNotice>) -> u32 {
         var held = scope
         let notice = held.pop() else return 0
@@ -142802,6 +142848,62 @@ impl Network {
         }
     }
 
+    fn pos_hits_nav_spheres(x: i32, y: i32, z: i32, spheres: List<(f64, f64, f64, f64)>) -> bool {
+        if spheres.is_empty() {
+            return false
+        }
+        let bx = f64(x) + 0.5
+        let by = f64(y) + 0.5
+        let bz = f64(z) + 0.5
+        for (mx, my, mz, r_sq) in spheres {
+            let dx = bx - mx
+            let dy = by - my
+            let dz = bz - mz
+            if dx * dx + dy * dy + dz * dz < r_sq {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn clone_after_write(
+        mut self,
+        d: usize,
+        f: Facts,
+        row: mut FillRow,
+        nav_spheres: mut List<(f64, f64, f64, f64)>,
+        scanned_to: mut u64,
+        need_renav: mut bool,
+    ) {
+        if self.levels[d].has_drops() or self.levels[d].has_events() or not self.levels[d].carts_unpacked.is_empty() {
+            self.heard_now(d)
+            row.valid = false
+            need_renav = false
+            nav_spheres = self.nav_spheres(d)
+            scanned_to = self.levels[d].sent_total()
+            return
+        }
+        need_renav = true
+        let total = self.levels[d].sent_total()
+        if scanned_to < total {
+            if not nav_spheres.is_empty() {
+                if self.sent_hits_nav_spheres(d, f, scanned_to, nav_spheres) {
+                    if self.renavigate_changed(d) {
+                        nav_spheres = self.nav_spheres(d)
+                        scanned_to = self.nav_sent_seen(d)
+                    } else {
+                        scanned_to = total
+                    }
+                    row.valid = false
+                } else {
+                    scanned_to = total
+                }
+            } else {
+                scanned_to = total
+            }
+        }
+    }
+
     // `clone` as `CloneCommands` runs it (CAL-165): the dimensions named, else the source's,
     // `argument.dimension.invalid` where there's none; the corners in the first and the
     // destination in the second, each loaded, `getLoadedBlockPos`; the box between the corners
@@ -142854,34 +142956,36 @@ impl Network {
             none => air,
         }
         self.live_reads(fd, (min_x, min_y, min_z), (max_x, max_y, max_z))
-        // Each block kept: where it goes, its state, its block entity's data, and what was there.
-        var solid = List<(i32, i32, i32, u32, Tag?, u32)>()
+        // Each block kept: where it goes, its state, and what was there; block-entity NBT is kept
+        // only for blocks that carry one so `all` holds no `Tag?`.
+        var solid = List<(i32, i32, i32, u32, u32)>()
         var with_entities = List<(i32, i32, i32, u32, Tag?, u32)>()
-        var others = List<(i32, i32, i32, u32, Tag?, u32)>()
+        var others = List<(i32, i32, i32, u32, u32)>()
         var clear = Deque<(i32, i32, i32)>()
+        var known_full_src = OpenHashSet<i64>()
+        var known_full_dst = OpenHashSet<i64>()
         for z in min_z..max_z + 1 {
+            let cz = z >> 4
             for y in min_y..max_y + 1 {
                 for x in min_x..max_x + 1 {
-                    // A block whose chunk isn't loaded, between corners whose chunks weren't asked:
-                    // `BlockInWorld(level, pos, false).getState()` is null, so the filter throws,
-                    // `masked`'s and `filtered`'s; `replace` takes it, its `getBlockEntity`
-                    // loading its chunk, then reads the null state. Each throws before any block's
-                    // set, `command.failed` (CAL-1129). One held but still loading, which
-                    // `hasChunkAt` takes, has `getState` read it, its chunk read there and then,
-                    // `getBlockState` (CAL-1250).
-                    let cpos = ChunkPos { x: x >> 4, z: z >> 4 }
-                    if self.levels[fd].has_chunk(cpos) and not self.levels[fd].full(cpos) {
-                        _ = self.read_now(fd, cpos)
-                    }
-                    if not self.levels[fd].full(cpos) {
-                        fail thrown_failure(match taking {
-                            CloneFilter.Masked => String(#"Cannot invoke "net.minecraft.world.level.block.state.BlockState.isAir()" because the return value of "net.minecraft.world.level.block.state.pattern.BlockInWorld.getState()" is null"#),
-                            CloneFilter.Filtered(test) => if test.tag != none { String(#"Cannot invoke "net.minecraft.world.level.block.state.BlockState.is(net.minecraft.core.HolderSet)" because "state" is null"#) } else { String(#"Cannot invoke "net.minecraft.world.level.block.state.BlockState.is(Object)" because "state" is null"#) },
-                            CloneFilter.Replace => {
-                                _ = self.read_now(fd, ChunkPos { x: x >> 4, z: z >> 4 })
-                                String(#"Cannot invoke "net.minecraft.world.level.block.state.BlockState.isSolidRender()" because "blockState" is null"#)
-                            },
-                        })
+                    let cx = x >> 4
+                    let ck = ChunkPos { x: cx, z: cz }.pack()
+                    if not known_full_src.contains(ck) {
+                        let cpos = ChunkPos { x: cx, z: cz }
+                        if self.levels[fd].has_chunk(cpos) and not self.levels[fd].full(cpos) {
+                            _ = self.read_now(fd, cpos)
+                        }
+                        if not self.levels[fd].full(cpos) {
+                            fail thrown_failure(match taking {
+                                CloneFilter.Masked => String(#"Cannot invoke "net.minecraft.world.level.block.state.BlockState.isAir()" because the return value of "net.minecraft.world.level.block.state.pattern.BlockInWorld.getState()" is null"#),
+                                CloneFilter.Filtered(test) => if test.tag != none { String(#"Cannot invoke "net.minecraft.world.level.block.state.BlockState.is(net.minecraft.core.HolderSet)" because "state" is null"#) } else { String(#"Cannot invoke "net.minecraft.world.level.block.state.BlockState.is(Object)" because "state" is null"#) },
+                                CloneFilter.Replace => {
+                                    _ = self.read_now(fd, cpos)
+                                    String(#"Cannot invoke "net.minecraft.world.level.block.state.BlockState.isSolidRender()" because "blockState" is null"#)
+                                },
+                            })
+                        }
+                        known_full_src.insert(ck)
                     }
                     let state = self.block_at(fd, f, x, y, z) ?? air
                     let takes = match taking {
@@ -142892,21 +142996,26 @@ impl Network {
                     if not takes {
                         continue
                     }
-                    // What's at its destination, `getBlockState`, its chunk read there and then
-                    // where it's held but still loading (CAL-1250).
-                    let there = self.block_loading(td, f, x + ox, y + oy, z + oz) ?? air
-                    if let Tag.Compound(saved) = self.levels[fd].saved_block_entity(x, y, z) ?? Tag.End {
-                        var custom = saved.copy()
-                        for key in ["id", "x", "y", "z"] {
-                            _ = custom.remove(key)
+                    let tx = x + ox
+                    let ty = y + oy
+                    let tz = z + oz
+                    let there = self.block_loading(td, f, tx, ty, tz) ?? air
+                    if f.has_block_entity(state) {
+                        if let Tag.Compound(saved) = self.levels[fd].saved_block_entity(x, y, z) ?? Tag.End {
+                            var custom = saved.copy()
+                            for key in ["id", "x", "y", "z"] {
+                                _ = custom.remove(key)
+                            }
+                            with_entities.push((tx, ty, tz, state, some(Tag.Compound(custom)), there))
+                            clear.push_last((x, y, z))
+                            continue
                         }
-                        with_entities.push((x + ox, y + oy, z + oz, state, some(Tag.Compound(custom)), there))
-                        clear.push_last((x, y, z))
-                    } else if not f.solid_render(state) and not f.collision_full_block(state) {
-                        others.push((x + ox, y + oy, z + oz, state, none, there))
+                    }
+                    if not f.solid_render(state) and not f.collision_full_block(state) {
+                        others.push((tx, ty, tz, state, there))
                         clear.push_first((x, y, z))
                     } else {
-                        solid.push((x + ox, y + oy, z + oz, state, none, there))
+                        solid.push((tx, ty, tz, state, there))
                         clear.push_last((x, y, z))
                     }
                 }
@@ -142922,19 +143031,46 @@ impl Network {
             }
             // The random sequences in each level as its blocks are set, for what a cleared or
             // replaced block leaves without support to drop (CAL-2099).
+            let src_shared = self.levels[fd].shared_env() ?? shared.copy()
             self.sequences_to(fd)
             let lent_src = self.maps_acquire(fd)
+            var src_write_row = FillRow {}
+            var src_nav_spheres = self.nav_spheres(fd)
+            var src_scanned_to = self.nav_sent_seen(fd)
+            var src_need_renav = false
             for (x, y, z) in clear {
-                _ = self.write_block(fd, x, y, z, barrier, flags | 816)
-                self.renavigate(fd)
+                if Network.pos_hits_nav_spheres(x, y, z, src_nav_spheres) {
+                    let scope = self.begin_block_navigation(fd)
+                    _ = self.levels[fd].fill_set_block(src_shared.value, x, y, z, barrier, flags | 816, UPDATE_LIMIT, mut src_write_row)
+                    let recomputed = self.end_block_navigation(fd, scope)
+                    if recomputed != 0 {
+                        src_nav_spheres = self.nav_spheres(fd)
+                        src_scanned_to = self.nav_sent_seen(fd)
+                        src_write_row.valid = false
+                    }
+                } else {
+                    self.clone_nav_skips_for_test += 1
+                    _ = self.levels[fd].fill_set_block(src_shared.value, x, y, z, barrier, flags | 816, UPDATE_LIMIT, mut src_write_row)
+                }
+                self.clone_after_write(fd, f, mut src_write_row, mut src_nav_spheres, mut src_scanned_to, mut src_need_renav)
             }
             let standard = if strict { flags } else { 3 }
             for (x, y, z) in clear {
                 // Its neighbours' chunks loaded as their shapes are updated (CAL-750).
                 if not strict {
-                    self.neighbour_chunks_now(fd, x, z)
+                    _ = self.ensure_neighbour_chunks(fd, x, z, mut known_full_src, mut src_write_row)
                 }
-                _ = self.write_block(fd, x, y, z, air, standard)
+                let scope = self.begin_block_navigation(fd)
+                _ = self.levels[fd].fill_set_block(src_shared.value, x, y, z, air, standard, UPDATE_LIMIT, mut src_write_row)
+                let recomputed = self.end_block_navigation(fd, scope)
+                if recomputed != 0 {
+                    src_nav_spheres = self.nav_spheres(fd)
+                    src_scanned_to = self.nav_sent_seen(fd)
+                    src_write_row.valid = false
+                }
+                self.clone_after_write(fd, f, mut src_write_row, mut src_nav_spheres, mut src_scanned_to, mut src_need_renav)
+            }
+            if src_need_renav {
                 self.renavigate(fd)
             }
             self.maps_release(fd, lent_src)
@@ -142945,31 +143081,109 @@ impl Network {
             }
         }
         var all = solid
-        for b in with_entities {
-            all.push(b.copy())
+        all.reserve(all.len() + with_entities.len() + others.len())
+        for (x, y, z, state, _, there) in with_entities {
+            all.push((x, y, z, state, there))
         }
         for b in others {
-            all.push(b.copy())
+            all.push(b)
         }
         self.sequences_to(td)
         let lent_dst = self.maps_acquire(td)
+        var dst_write_row = FillRow {}
+        var dst_nav_spheres = self.nav_spheres(td)
+        var dst_scanned_to = self.nav_sent_seen(td)
+        var dst_need_renav = false
         var i = all.len()
         while i > 0 {
             i -= 1
-            let (x, y, z, _, _, _) = all[i].copy()
-            _ = self.write_block(td, x, y, z, barrier, flags | 816)
-            self.renavigate(td)
+            let (x, y, z, _, _) = all[i]
+            if Network.pos_hits_nav_spheres(x, y, z, dst_nav_spheres) {
+                let scope = self.begin_block_navigation(td)
+                _ = self.levels[td].fill_set_block(shared.value, x, y, z, barrier, flags | 816, UPDATE_LIMIT, mut dst_write_row)
+                let recomputed = self.end_block_navigation(td, scope)
+                if recomputed != 0 {
+                    dst_nav_spheres = self.nav_spheres(td)
+                    dst_scanned_to = self.nav_sent_seen(td)
+                    dst_write_row.valid = false
+                }
+            } else {
+                self.clone_nav_skips_for_test += 1
+                _ = self.levels[td].fill_set_block(shared.value, x, y, z, barrier, flags | 816, UPDATE_LIMIT, mut dst_write_row)
+            }
+            self.clone_after_write(td, f, mut dst_write_row, mut dst_nav_spheres, mut dst_scanned_to, mut dst_need_renav)
         }
         var count = 0
-        for (x, y, z, state, _, _) in all.copy() {
-            // Its neighbours' chunks loaded as their shapes are updated (CAL-750).
-            if not strict {
-                self.neighbour_chunks_now(td, x, z)
+        if strict or dst_nav_spheres.is_empty() {
+            for idx in 0..all.len() {
+                let (x, y, z, state, _) = all[idx]
+                // Its neighbours' chunks loaded as their shapes are updated (CAL-750).
+                if not strict {
+                    _ = self.ensure_neighbour_chunks(td, x, z, mut known_full_dst, mut dst_write_row)
+                }
+                var placed = false
+                if Network.pos_hits_nav_spheres(x, y, z, dst_nav_spheres) {
+                    let scope = self.begin_block_navigation(td)
+                    placed = self.levels[td].fill_set_block(shared.value, x, y, z, state, flags, UPDATE_LIMIT, mut dst_write_row)
+                    let recomputed = self.end_block_navigation(td, scope)
+                    if recomputed != 0 {
+                        dst_nav_spheres = self.nav_spheres(td)
+                        dst_scanned_to = self.nav_sent_seen(td)
+                        dst_write_row.valid = false
+                    }
+                } else {
+                    self.clone_nav_skips_for_test += 1
+                    placed = self.levels[td].fill_set_block(shared.value, x, y, z, state, flags, UPDATE_LIMIT, mut dst_write_row)
+                }
+                if placed {
+                    count += 1
+                }
+                self.clone_after_write(td, f, mut dst_write_row, mut dst_nav_spheres, mut dst_scanned_to, mut dst_need_renav)
             }
-            if self.write_block(td, x, y, z, state, flags) {
-                count += 1
+        } else {
+            var place_scope = self.begin_block_navigation_spheres(td, dst_nav_spheres.copy(), dst_scanned_to)
+            for idx in 0..all.len() {
+                let (x, y, z, state, _) = all[idx]
+                // Its neighbours' chunks loaded as their shapes are updated (CAL-750). End the
+                // navigation scope first if any neighbour chunk isn't known full so `read_now` can
+                // wait for it while `entities[td]` is in place.
+                let lx = x & 15
+                let lz = z & 15
+                if lx == 0 or lx == 15 or lz == 0 or lz == 15 {
+                    let cx = x >> 4
+                    let cz = z >> 4
+                    let missing_nbr = (lx == 0 and not known_full_dst.contains(ChunkPos { x: cx - 1, z: cz }.pack())) or (lx == 15 and not known_full_dst.contains(ChunkPos { x: cx + 1, z: cz }.pack())) or (lz == 0 and not known_full_dst.contains(ChunkPos { x: cx, z: cz - 1 }.pack())) or (lz == 15 and not known_full_dst.contains(ChunkPos { x: cx, z: cz + 1 }.pack()))
+                    if missing_nbr {
+                        _ = self.end_block_navigation(td, place_scope)
+                        _ = self.ensure_neighbour_chunks(td, x, z, mut known_full_dst, mut dst_write_row)
+                        dst_nav_spheres = self.nav_spheres(td)
+                        dst_scanned_to = self.levels[td].sent_total()
+                        place_scope = if dst_nav_spheres.is_empty() { List<NavigationNotice>() } else { self.begin_block_navigation_spheres(td, dst_nav_spheres.copy(), dst_scanned_to) }
+                    }
+                }
+                if self.levels[td].fill_set_block(shared.value, x, y, z, state, flags, UPDATE_LIMIT, mut dst_write_row) {
+                    count += 1
+                }
+                if self.levels[td].has_drops() or self.levels[td].has_events() or not self.levels[td].carts_unpacked.is_empty() {
+                    _ = self.end_block_navigation(td, place_scope)
+                    self.heard_now(td)
+                    dst_write_row.valid = false
+                    dst_need_renav = false
+                    dst_nav_spheres = self.nav_spheres(td)
+                    dst_scanned_to = self.levels[td].sent_total()
+                    place_scope = if dst_nav_spheres.is_empty() { List<NavigationNotice>() } else { self.begin_block_navigation_spheres(td, dst_nav_spheres.copy(), dst_scanned_to) }
+                } else {
+                    dst_need_renav = true
+                }
             }
-            self.renavigate(td)
+            let recomputed = self.end_block_navigation(td, place_scope)
+            if recomputed != 0 {
+                dst_nav_spheres = self.nav_spheres(td)
+                dst_scanned_to = self.nav_sent_seen(td)
+                dst_write_row.valid = false
+            } else {
+                dst_scanned_to = self.levels[td].sent_total()
+            }
         }
         var items: Shared<ItemCodecs>? = none
         if let set = self.commands {
@@ -142994,19 +143208,47 @@ impl Network {
                             reported.report(at, p.copy())
                         }
                     }
+                    dst_write_row.valid = false
                 }
             }
-            _ = self.write_block(td, x, y, z, state, flags)
-            self.renavigate(td)
+            let scope = self.begin_block_navigation(td)
+            _ = self.levels[td].fill_set_block(shared.value, x, y, z, state, flags, UPDATE_LIMIT, mut dst_write_row)
+            let recomputed = self.end_block_navigation(td, scope)
+            if recomputed != 0 {
+                dst_nav_spheres = self.nav_spheres(td)
+                dst_scanned_to = self.nav_sent_seen(td)
+                dst_write_row.valid = false
+            }
+            self.clone_after_write(td, f, mut dst_write_row, mut dst_nav_spheres, mut dst_scanned_to, mut dst_need_renav)
         }
         if not strict {
+            var scope = if dst_nav_spheres.is_empty() { List<NavigationNotice>() } else { self.begin_block_navigation_spheres(td, dst_nav_spheres.copy(), dst_scanned_to) }
             var j = all.len()
             while j > 0 {
                 j -= 1
-                let (x, y, z, _, _, there) = all[j].copy()
-                self.block_set(td, x, y, z, there)
-                self.renavigate(td)
+                let (x, y, z, _, there) = all[j]
+                self.levels[td].fill_block_set(shared.value, x, y, z, there, mut dst_write_row)
+                if self.levels[td].has_drops() or self.levels[td].has_events() or not self.levels[td].carts_unpacked.is_empty() {
+                    _ = self.end_block_navigation(td, scope)
+                    self.heard_now(td)
+                    dst_write_row.valid = false
+                    dst_need_renav = false
+                    dst_nav_spheres = self.nav_spheres(td)
+                    dst_scanned_to = self.levels[td].sent_total()
+                    scope = if dst_nav_spheres.is_empty() { List<NavigationNotice>() } else { self.begin_block_navigation_spheres(td, dst_nav_spheres.copy(), dst_scanned_to) }
+                } else {
+                    dst_need_renav = true
+                }
             }
+            let recomputed = self.end_block_navigation(td, scope)
+            if recomputed != 0 {
+                dst_nav_spheres = self.nav_spheres(td)
+                dst_scanned_to = self.nav_sent_seen(td)
+                dst_write_row.valid = false
+            }
+        }
+        if dst_need_renav {
+            self.renavigate(td)
         }
         self.maps_release(td, lent_dst)
         let ticks = self.levels[fd].block_ticks_in((min_x, min_y, min_z), (max_x, max_y, max_z))
