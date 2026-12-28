@@ -78,7 +78,7 @@ import plugin.abi_v1.{ENTITY_TYPE_FLAG_FAR, ENTITY_TYPE_FLAG_FIRE_IMMUNE, ENTITY
 import plugin.abi_v1.{DataFolderSpace, DataFolderStat, PERMISSION_DEFAULT_NOT_OP, SOUND_CATEGORY_MASTER, SOUND_CATEGORY_UI}
 import plugin.data_folder.{Answer as FolderAnswer, Ask as FolderAsk, off_budget, off_so_far, space_of}
 import plugin.sql_engine.{SqlAsk}
-import plugin.thread_clock.{call_begins_ns, call_time_since}
+import plugin.thread_clock.{WaitStart, WaitTime}
 import plugin.storage_files.{StorageFiles}
 import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServerFacts, ServiceHost, field_fits, valid_console_line}
 import plugin.crafting.{RecipeReader}
@@ -3943,13 +3943,12 @@ pub struct CoreState {
     making: Making? = none
 }
 
-// A chunk that waits for a plugin whose call itself waits for it: its ID, the time and the thread's CPU time
-// as the plugin was given it, and what the call's clock held then of what's off its budget.
+// A chunk that waits for a plugin whose call itself waits for it: its ID, when the plugin
+// was given it, and what the call's clock held then of what's off its budget.
 struct Making {
     id: u64
-    wall: u64
-    cpu: u64
-    off: (u64, u64)
+    since: WaitStart
+    off: WaitTime
 }
 
 pub struct NativeDeadline {
@@ -3970,7 +3969,6 @@ extern "C" fn calcite_deadline_interrupted(interrupt: u64) -> i32
 extern "C" fn calcite_storage_thread() -> u64
 extern "C" fn cx_fuel_out()
 extern "C" fn cx_clock_ns() -> u64
-extern "C" fn cx_clock_thread_cpu_ns() -> u64
 
 pub fn arm_native_deadline(state: u64, deadline: NativeDeadline) {
     if state == 0 { return }
@@ -4403,8 +4401,7 @@ impl CoreState {
                     return none
                 }
             }
-            let wall = call_begins_ns()
-            let cpu = unsafe { cx_clock_thread_cpu_ns() }
+            let since = WaitStart.now()
             let (states, _) = self.block_states(ctx)
             let made = Shared(BlockTables.new(self.bindings!.vanilla!.value, self.bindings!.custom.value, states))
             if let kept = book {
@@ -4416,7 +4413,7 @@ impl CoreState {
             if at != 0 {
                 var clocks: List<u64> = [at]
                 if service != 0 { clocks.push(service) }
-                off_budget(clocks, call_time_since(wall), unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu))
+                off_budget(clocks, since.passed())
             }
         }
         self.tables = found.copy()
@@ -5105,8 +5102,7 @@ impl CoreHost {
         if frame.in_level { return 0 }
         let worlds = frame.worlds else fail STATUS_WRONG_PHASE
         let dim = world_slot(worlds.value, world) else fail STATUS_STALE_HANDLE
-        let wall = call_begins_ns()
-        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        let since = WaitStart.now()
         var draws = frame.draws
         let full = chunks.load_all(dim, wanted, by, mut draws)
         var drawn = unsafe { state_at(self.state) }
@@ -5118,7 +5114,7 @@ impl CoreHost {
         }
         drawn.value.lacks_chunk = full < wanted.len()
         unsafe { _ = drawn.into_ptr() }
-        self.kept_off(wall, cpu)
+        self.kept_off(since)
         return full
     }
 
@@ -5158,8 +5154,8 @@ impl CoreHost {
     }
 
     // Gives the call the bindings `b`, which the server changed while it waited, and takes the wait,
-    // from `wall` and `cpu` on, off its budgets.
-    fn world_changed(self, b: Bindings, wall: u64, cpu: u64) {
+    // from `since` on, off its budgets.
+    fn world_changed(self, b: Bindings, since: WaitStart) {
         var s = unsafe { state_at(self.state) }
         s.value.bindings = some(b.copy())
         if s.value.effects != 0 {
@@ -5168,7 +5164,7 @@ impl CoreHost {
             unsafe { _ = e.into_ptr() }
         }
         unsafe { _ = s.into_ptr() }
-        self.kept_off(wall, cpu)
+        self.kept_off(since)
     }
 
     // What the call did that goes before it closes `world`. What it did to players only goes where nothing of
@@ -5611,8 +5607,7 @@ impl CoreHost {
         var s = unsafe { state_at(self.state) }
         let net = (CtxToken { raw: s.value.live }).scope() == SCOPE_NET
         var clocks = List<u64>()
-        let wall = call_begins_ns()
-        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        let since = WaitStart.now()
         if let b = mut s.value.bindings {
             if not net and b.subject == none and b.lacks_players() {
                 b.fill_online()
@@ -5625,7 +5620,7 @@ impl CoreHost {
         }
         unsafe { _ = s.into_ptr() }
         if not clocks.is_empty() {
-            off_budget(clocks, call_time_since(wall), unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu))
+            off_budget(clocks, since.passed())
         }
     }
 
@@ -6430,8 +6425,7 @@ impl CoreHost {
     fn data_folder(self, ask: FolderAsk) -> FolderAnswer {
         if self.sensing() { return FolderAnswer { status: STATUS_WRONG_PHASE } }
         let (at, token) = self.services() else return FolderAnswer { status: STATUS_UNSUPPORTED }
-        let wall = call_begins_ns()
-        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        let since = WaitStart.now()
         var h = unsafe { services_at(at) }
         let answer = h.value.data_folder(token, ask)
         unsafe { _ = h.into_ptr() }
@@ -6451,7 +6445,7 @@ impl CoreHost {
         }
         unsafe { _ = s.into_ptr() }
         if not clocks.is_empty() {
-            off_budget(clocks, call_time_since(wall), unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu))
+            off_budget(clocks, since.passed())
         }
         return answer
     }
@@ -6828,8 +6822,8 @@ impl CoreHost {
         return self.queue_entity(entity, EntityAction.Act(act.copy(), with.copy()), true, size, waits)
     }
 
-    // Keeps what's passed since `wall` and `cpu` off the plugin's budgets.
-    fn kept_off(self, wall: u64, cpu: u64) {
+    // Keeps what's passed `since` then off the plugin's budgets.
+    fn kept_off(self, since: WaitStart) {
         let s = unsafe { state_at(self.state) }
         var clocks = List<u64>()
         if let b = s.value.bindings {
@@ -6838,15 +6832,15 @@ impl CoreHost {
             if b.folder_clock != 0 and b.service_clock != 0 { clocks.push(b.service_clock) }
         }
         unsafe { _ = s.into_ptr() }
-        if not clocks.is_empty() { off_budget(clocks, call_time_since(wall), unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu)) }
+        if not clocks.is_empty() { off_budget(clocks, since.passed()) }
     }
 
-    // The plugin was given the chunk `id` to make, at `wall` and `cpu`. Where its call waits for that chunk
+    // The plugin was given the chunk `id` to make at `since`. Where its call waits for that chunk
     // itself, the time it takes is part of the wait, `made_own`.
-    fn makes_own(self, id: u64, wall: u64, cpu: u64) {
+    fn makes_own(self, id: u64, since: WaitStart) {
         var s = unsafe { state_at(self.state) }
         let clock = if let b = s.value.bindings { b.folder_clock } else { 0u64 }
-        s.value.making = if s.value.lacks_chunk and clock != 0 { some(Making { id: id, wall: wall, cpu: cpu, off: off_so_far(clock) }) } else { none }
+        s.value.making = if s.value.lacks_chunk and clock != 0 { some(Making { id: id, since: since, off: off_so_far(clock) }) } else { none }
         unsafe { _ = s.into_ptr() }
     }
 
@@ -6862,19 +6856,19 @@ impl CoreHost {
         if one.id != id or clock == 0 { return }
         let (at, _) = self.services() else return
         // What it waited for meanwhile is off already.
-        let (wall_off, cpu_off) = off_so_far(clock)
-        let took = call_time_since(one.wall).saturating_sub(wall_off - one.off.0)
-        let worked = unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(one.cpu).saturating_sub(cpu_off - one.off.1)
+        let took = one.since.passed().less(off_so_far(clock).less(one.off))
+        // What a tick may wait is counted on the real clock, as the hang restart is.
         var h = unsafe { services_at(at) }
-        let given = took.min(h.value.folders.chunk_wait_ns())
-        h.value.folders.waited_for_chunk(given)
+        let real = took.real.min(h.value.folders.chunk_wait_ns())
+        h.value.folders.waited_for_chunk(real)
         unsafe { _ = h.into_ptr() }
-        if given == 0 { return }
+        if real == 0 { return }
+        let wall = took.wall.min(real)
         var clocks: List<u64> = [clock]
         let t = unsafe { state_at(self.state) }
         if let b = t.value.bindings { if b.service_clock != 0 { clocks.push(b.service_clock) } }
         unsafe { _ = t.into_ptr() }
-        off_budget(clocks, given, worked.min(given))
+        off_budget(clocks, WaitTime { wall: wall, cpu: took.cpu.min(wall), real: real })
     }
 
     // Has `ask` run as a player, with what the plugin says of their permissions by now.
@@ -6916,8 +6910,7 @@ impl CoreHost {
             if let p = player { self.runs_as(mut ask, at, token, p) }
             // While a command runs this one is its queue's, whatever the call did and whoever listens.
             // What the command takes isn't the plugin's time, as a chunk's load isn't.
-            let wall = call_begins_ns()
-            let cpu = unsafe { cx_clock_thread_cpu_ns() }
+            let since = WaitStart.now()
             let h = unsafe { services_at(at) }
             let is_after = h.value.lines_wait()
             unsafe { _ = h.into_ptr() }
@@ -6926,7 +6919,7 @@ impl CoreHost {
             if let LiveRun.Waits(_) = answer {
                 if let kept = live.check(ask) { answer = kept }
             }
-            self.kept_off(wall, cpu)
+            self.kept_off(since)
             match answer {
                 LiveRun.Queued(known) => {
                     var said = JavaHashMap<String, Tag>()
@@ -11021,11 +11014,10 @@ impl HostV1 for CoreHost {
         let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
         given.insert(String("uuid"), Tag.IntArray([i32.wrap(uuid.most >> 32), i32.wrap(uuid.most), i32.wrap(uuid.least >> 32), i32.wrap(uuid.least)]))
         given.insert(String("name"), Tag.Str(name.copy()))
-        let wall = call_begins_ns()
-        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        let since = WaitStart.now()
         var said = List<u8>()
         let status = self.act_now(AbiHandle { raw: 0 }, dim, "add_player", Tag.Compound(given), with.len() + name.len(), mut said, at_once: true)
-        self.kept_off(wall, cpu)
+        self.kept_off(since)
         if status != STATUS_OK { return status }
         let ok(Tag.Long(raw)) = component_tag(said) else return STATUS_INTERNAL
         out = AbiHandle { raw: u64.wrap(raw) }
@@ -11040,11 +11032,10 @@ impl HostV1 for CoreHost {
         // That's `player_add`'s.
         if act == "add_player" { return STATUS_BAD_ARGUMENT }
         if act == "get_player_entity" { return self.entity_of(given, mut out) }
-        let wall = call_begins_ns()
-        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        let since = WaitStart.now()
         let status = self.act_now(AbiHandle { raw: 0 }, dim, act, Tag.Compound(given), with.len(), mut out)
         // The generator's thread and the disk answer these, while the call waits.
-        if act == "get_structure" or act == "get_biome" or act == "get_poi" { self.kept_off(wall, cpu) }
+        if act == "get_structure" or act == "get_biome" or act == "get_poi" { self.kept_off(since) }
         return status
     }
 
@@ -11060,14 +11051,13 @@ impl HostV1 for CoreHost {
         let clocks = if let b = s.value.bindings { (b.folder_clock, b.service_clock) } else { (0u64, 0u64) }
         unsafe { _ = s.into_ptr() }
         if is_profile and native { return STATUS_UNSUPPORTED }
-        let wall = call_begins_ns()
-        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        let since = WaitStart.now()
         let status = live_answer(live.read(0, "argument", Tag.Compound(given)), mut out)
         // On a set clock no time passes in the host, so there's none to give back.
         if is_profile and clocks.0 != 0 {
             var cells: List<u64> = [clocks.0]
             if clocks.1 != 0 { cells.push(clocks.1) }
-            off_budget(cells, call_time_since(wall), unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu))
+            off_budget(cells, since.passed())
         }
         return status
     }
@@ -12637,15 +12627,14 @@ impl HostV1 for CoreHost {
             },
         }
         var held = frame
-        let wall = call_begins_ns()
-        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        let since = WaitStart.now()
         var status = STATUS_OK
         var why = String()
         match lent.open_world(id, settings, by, mut held, mut why) {
             ok(world) => out = world,
             err(code) => status = code,
         }
-        self.world_changed(held, wall, cpu)
+        self.world_changed(held, since)
         if status != STATUS_OK { self.say_why(why) }
         return status
     }
@@ -12663,12 +12652,11 @@ impl HostV1 for CoreHost {
         let (lent, frame, by) = match self.world_lent() { ok(l) => l, err(e) => return e }
         var before = self.before_closing(world, save, frame.waiting_players != none)
         var held = frame
-        let wall = call_begins_ns()
-        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        let since = WaitStart.now()
         let closed = lent.close_world(world, save, by, mut held, mut before)
         let moved = before.done and not before.players.is_empty()
         if moved { if let live = held.now.copy() { held.online = some(live.players()) } }
-        self.world_changed(held, wall, cpu)
+        self.world_changed(held, since)
         if before.done { self.went_before_closing(world, before, if moved { held.online.copy() } else { none }) }
         return closed
     }
@@ -12684,11 +12672,10 @@ impl HostV1 for CoreHost {
                 return e
             },
         }
-        let wall = call_begins_ns()
-        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        let since = WaitStart.now()
         var why = String()
         let status = lent.remove_world(id, none, self.has_capability(ctx, CAP_WHOLE_WORLD) == 1, by, mut why)
-        self.world_changed(frame, wall, cpu)
+        self.world_changed(frame, since)
         if status != STATUS_OK { self.say_why(why) }
         return status
     }
@@ -12707,11 +12694,10 @@ impl HostV1 for CoreHost {
         let place = self.data_folder(FolderAsk.Place(path.copy()))
         if place.status != STATUS_OK { return place.status }
         let target = String.from_utf8(place.data) else return STATUS_BAD_ARGUMENT
-        let wall = call_begins_ns()
-        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        let since = WaitStart.now()
         var why = String()
         let status = lent.remove_world(id, some(target), self.has_capability(ctx, CAP_WHOLE_WORLD) == 1, by, mut why)
-        self.world_changed(frame, wall, cpu)
+        self.world_changed(frame, since)
         if status != STATUS_OK { self.say_why(why) }
         return status
     }
@@ -12739,11 +12725,10 @@ impl HostV1 for CoreHost {
             before.players.clear()
         }
         var held = frame
-        let wall = call_begins_ns()
-        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        let since = WaitStart.now()
         var why = String()
         let status = lent.clone_world(source, target, self.has_capability(ctx, CAP_WHOLE_WORLD) == 1, by, mut held, mut before, mut why)
-        self.world_changed(held, wall, cpu)
+        self.world_changed(held, since)
         if before.done { self.went_before_closing(world, before, none) }
         if status != STATUS_OK { self.say_why(why) }
         return status
@@ -12751,12 +12736,11 @@ impl HostV1 for CoreHost {
 
     fn terrain_next(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
         if ctx.in_load() { return STATUS_WRONG_PHASE }
-        let wall = call_begins_ns()
-        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        let since = WaitStart.now()
         let (desk, by) = match self.terrain_desk() { ok(d) => d, err(e) => return e }
         let (id, ask) = desk.next(by) else return STATUS_NOT_FOUND
         out = ask.written(id)
-        self.makes_own(id, wall, cpu)
+        self.makes_own(id, since)
         return STATUS_OK
     }
 
@@ -13396,8 +13380,7 @@ impl HostV1 for CoreHost {
     // The packs are opened by the first call that reads them, whose budget that time isn't on.
     fn data_pack_read(mut self, ctx: CtxToken, folder: String, out: mut List<u8>) -> i32 {
         let (at, _) = self.services() else return STATUS_UNSUPPORTED
-        let wall = call_begins_ns()
-        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        let since = WaitStart.now()
         let s = unsafe { state_at(self.state) }
         let native = s.value.native
         unsafe { _ = s.into_ptr() }
@@ -13418,7 +13401,7 @@ impl HostV1 for CoreHost {
             }
         }
         unsafe { _ = h.into_ptr() }
-        self.kept_off(wall, cpu)
+        self.kept_off(since)
         self.say_why(why)
         return status
     }
@@ -15502,8 +15485,7 @@ impl HostV1 for CoreHost {
         unsafe { _ = s.into_ptr() }
         // As for `chunk_load`: the driver is asked over a queue from outside a native plugin's heap.
         if native { return STATUS_UNSUPPORTED }
-        let wall = call_begins_ns()
-        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        let since = WaitStart.now()
         var h = unsafe { services_at(at) }
         let status = h.value.async_wait(token, timeout_ms, mut out)
         unsafe { _ = h.into_ptr() }
@@ -15511,7 +15493,7 @@ impl HostV1 for CoreHost {
         if clocks.0 != 0 {
             var cells: List<u64> = [clocks.0]
             if clocks.1 != 0 { cells.push(clocks.1) }
-            off_budget(cells, call_time_since(wall), unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu))
+            off_budget(cells, since.passed())
         }
         return status
     }
