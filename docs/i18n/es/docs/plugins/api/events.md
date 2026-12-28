@@ -1311,3 +1311,103 @@ Un jugador hizo clic izquierdo en un bloque: empieza a picarlo, o lo rompe al in
 | `face` | [`enum:Face`](types.md#face) | no | La cara del bloque en la que se hizo clic. |
 | `state` | `u32` | no | Su ID de estado de bloque en tiempo de ejecución. |
 | `item` | `item` | no | El objeto de la mano principal, omitido si está vacía. Opcional. |
+
+## anvil_prepare
+
+Un yunque calcula lo que dan sus pilas después de que cambie una de ellas o el nombre. No se dispara con la primera ranura vacía. Lo que dejan los manejadores es lo que muestra el menú, lo que se obtiene al recoger el resultado y lo que cuesta. Al cancelarlo no queda nada que recoger. Recoger el resultado vacía la primera ranura, usa `materials` unidades de la segunda y `cost` niveles, y puede dañar el yunque. Un jugador en creativo no paga nada y no tiene `limit`.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 86 | 1.45 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | El yunque; se omite si se abrió sin un bloque. Opcional. |
+| `first` | `item` | no | La pila de la primera ranura. |
+| `second` | `item` | no | La pila de la segunda ranura; se omite si está vacía. Opcional. |
+| `name` | `str` | no | El nombre escrito, de 50 caracteres como máximo, vacío si no hay. El cliente envía uno por cada tecla pulsada. |
+| `result` | `item` | sí | Lo que se obtiene; se omite si no hay nada. Está presente aunque sea demasiado caro para ofrecerse. Asígnalo para fabricar algo que vanilla no hace. Opcional. |
+| `cost` | `i32` | sí | Los niveles que cuesta, de 0 a 32767. Con 0 es gratis. |
+| `materials` | `i32` | sí | Cuántas unidades de la segunda pila usa, como máximo las que hay. |
+| `limit` | `i32` | sí | El coste a partir del cual es demasiado caro: 40 en vanilla, 1 como mínimo. Solo cambiar el nombre nunca lo es. El cliente muestra «¡Demasiado caro!» desde 40, sea cual sea este valor, pero el resultado se puede recoger. |
+| `uncapped` | `item` | no | Lo que se obtendría sin limitar ningún encantamiento a su nivel máximo; se omite si no cambia nada. Opcional. |
+| `uncapped_cost` | `i32` | no | Lo que costaría `uncapped`. Opcional. |
+
+## grindstone_prepare
+
+Una afiladora calcula lo que dan sus pilas después de que cambie una de ellas. No se dispara con ambas ranuras vacías. Lo que dejan los manejadores es lo que muestra el menú y lo que se obtiene al recoger el resultado. Al cancelarlo no queda nada que recoger. Recoger el resultado vacía ambas ranuras.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 87 | 1.45 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | La afiladora; se omite si se abrió sin un bloque. Opcional. |
+| `first` | `item` | no | La pila de la ranura superior; se omite si está vacía. Opcional. |
+| `second` | `item` | no | La pila de la ranura inferior; se omite si está vacía. Opcional. |
+| `result` | `item` | sí | Lo que se obtiene; se omite si no hay nada. Asígnalo para fabricar algo que vanilla no hace. Opcional. |
+| `xp_min` | `i32` | sí | La experiencia mínima que suelta, de 0 a 1000000. |
+| `xp_max` | `i32` | sí | La experiencia máxima que suelta, de 0 a 1000000. La cantidad se sortea entre ambas al recoger el resultado. Por debajo de `xp_min` cuenta como `xp_min`. |
+
+## enchanting_prepare
+
+Una mesa de encantamientos calcula sus tres ofertas después de que cambie su objeto o su lapislázuli. Se dispara con cualquier objeto, y nunca sin él. Lo que dejan los manejadores es lo que muestra el menú y lo que da cada botón. Al cancelarlo no hay ofertas. La semilla no cambia.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 88 | 1.45 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | La mesa; se omite si se abrió sin un bloque. Opcional. |
+| `item` | `item` | no | El objeto. |
+| `enchantable` | `bool` | no | Si vanilla lo encanta en una mesa. Para lo que no encanta no crea ofertas, pero un manejador puede hacerlo. |
+| `shelves` | `i32` | no | Librerías que alcanzan la mesa, de 0 a 32. Vanilla cuenta 15 como máximo. |
+| `lapis` | `i32` | no | Lapislázuli que hay en la mesa. |
+| `seed` | `i32` | no | La semilla con la que se crean las ofertas. |
+| `offers` | `list:nbt` | sí | Las tres ofertas de arriba abajo, cada una un compuesto con `cost`, el nivel que pide, de 0 a 32767, 0 si no hay oferta; `enchantments`, todo lo que da, como niveles de 1 a 255 por ID; y `clue` y `clue_level`, el que se muestra al jugador. Si falta `clue`, el servidor elige uno de los que da la oferta, y si está vacío no se muestra ninguno. La primera cuesta 1 nivel y 1 lapislázuli, la segunda 2 y la tercera 3. Al cambiar lo que da una oferta, su pista pasa a algo que todavía da, salvo que se cambie también. |
+
+## enchanting_apply
+
+Un jugador está a punto de encantar un objeto en una mesa de encantamientos. Tiene el nivel y el lapislázuli que pide la oferta, salvo en creativo. Al cancelarlo no se gasta nada y las ofertas y la semilla siguen igual. No se dispara con una oferta que no da nada.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 89 | 1.45 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | La mesa; se omite si se abrió sin un bloque. Opcional. |
+| `button` | `i32` | no | La oferta, de 0 a 2 de arriba abajo. |
+| `item` | `item` | sí | El objeto antes de encantarlo. Asígnalo para encantar otro en su lugar. Un libro se convierte después en un libro encantado. |
+| `enchantments` | `nbt` | sí | Lo que está a punto de recibir, como niveles de 1 a 255 por ID. Un encantamiento que el objeto tenga a un nivel mayor se queda en ese nivel. Un compuesto vacío no añade ninguno, pero lo demás ocurre igualmente. |
+| `hint` | `str` | no | El encantamiento que se mostró al jugador; se omite si no se mostró ninguno. Opcional. |
+| `hint_level` | `i32` | no | El nivel de `hint`. Opcional. |
+| `cost` | `i32` | no | El nivel que pide la oferta. |
+| `levels` | `i32` | sí | Niveles que gasta, de 1 a 3 en vanilla, 0 como mínimo. Un jugador en creativo también los paga. Si otro jugador tiene menos, no ocurre nada. |
+| `lapis` | `i32` | sí | Lapislázuli que gasta, de 1 a 3 en vanilla, 0 como mínimo. Un jugador en creativo no paga ninguno. Si en la mesa hay menos, no ocurre nada. |
+
+## smithing_prepare
+
+La mesa de herrería tiene un resultado para los ingredientes actuales. Los manejadores pueden cambiarlo y fijar cuántas plantillas y adiciones se consumen. Siempre se gasta un objeto base. Cancelar deja la casilla de resultado vacía. Cada nuevo resultado requiere una decisión, incluso con ingredientes apilados.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 90 | 1.45 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | La mesa, salvo si se abrió sin un bloque. Opcional. |
+| `recipe` | `str` | no | El ID de la receta que coincide. |
+| `template` | `item` | no | La pila de plantillas, si la hay. Opcional. |
+| `base` | `item` | no | La pila base. |
+| `addition` | `item` | no | La pila de adiciones, si la hay. Opcional. |
+| `result` | `item` | sí | El resultado que recibirá el jugador. |
+| `template_cost` | `i32` | sí | Cuántas plantillas usar, desde cero hasta la cantidad de la casilla. |
+| `addition_cost` | `i32` | sí | Cuántas adiciones usar, desde cero hasta la cantidad de la casilla. |

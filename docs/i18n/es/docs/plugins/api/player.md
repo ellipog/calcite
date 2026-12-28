@@ -1271,3 +1271,40 @@ int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 | `player` | [`handle:player`](README.md#handles) | El jugador conectado. |
 
 Resultado: `bytes`. El sufijo como componente de texto NBT, o un componente vacío si no hay sufijo.
+
+## player_enchantment_seed
+
+Lee la semilla con la que una mesa de encantamientos crea las ofertas de un jugador. Cambia cada vez que encanta. Excluye los cambios pendientes.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.45 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+
+Resultado: `i32`. La semilla.
+
+## player_set_enchantment_seed
+
+Tras una llamada exitosa, asigna la semilla con la que una mesa de encantamientos crea las ofertas de un jugador. Una mesa que tenga abierta vuelve a crear sus ofertas en el siguiente tick. El mismo objeto, la misma semilla y las mismas librerías dan siempre las mismas ofertas. Asignar la semilla que ya tenía no cambia nada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.45 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `seed` | `i32` | La semilla. Un jugador guardado con 0 recibe una aleatoria la próxima vez que entra. |
+
+Devuelve 0 si la operación se completa correctamente.

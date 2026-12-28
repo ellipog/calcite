@@ -353,6 +353,11 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 | `"container_close"` | いいえ | `player`, `inventory` |
 | `"craft_item"` | はい | `player`, `recipe`, `result`*, `grid`, `width`, `batch`, `action`, `button` |
 | `"player_crafted"` | いいえ | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
+| `"anvil_prepare"` | はい | `player`, `pos`?, `first`, `second`?, `name`, `result`*?, `cost`*, `materials`*, `limit`*, `uncapped`?, `uncapped_cost`? |
+| `"grindstone_prepare"` | はい | `player`, `pos`?, `first`?, `second`?, `result`*?, `xp_min`*, `xp_max`* |
+| `"smithing_prepare"` | はい | `player`, `pos`?, `recipe`, `template`?, `base`, `addition`?, `result`*, `template_cost`*, `addition_cost`* |
+| `"enchanting_prepare"` | はい | `player`, `pos`?, `item`, `enchantable`, `shelves`, `lapis`, `seed`, `offers`* |
+| `"enchanting_apply"` | はい | `player`, `pos`?, `button`, `item`*, `enchantments`*, `hint`?, `hint_level`?, `cost`, `levels`*, `lapis`* |
 | `"player_item_wear"` | いいえ | `player`, `changes` |
 
 `"player_break_check"`、`"block_break"`、`"player_mined"` には、クライアントが移動入力を報告している場合に `input_flags` が含まれます。ブロックが壊れるティック（二次破壊を含む）に読み取った、最後に報告された入力です: 前進 1、後退 2、左 4、右 8、ジャンプ 16、スニーク 32、ダッシュ 64。未定義の上位ビットは 0 になります。
@@ -454,6 +459,79 @@ API 1.6 の `player_break_result` で `reason = "denied"` かつ `check_failed =
 `"player_experience_gain"` は、プレイヤーがオーブを拾ったとき（`reason` は `orb`）と、`instant_xp` で採掘の経験値を受け取るとき（`mining`）に、修繕の分を差し引いてから発火します。`amount` は 0 以上の整数に変更でき、経験値ブーストなら 2 倍にします。キャンセルすると何も得られませんが、オーブは消費されます。ハンドラーが求めた変更は現在の処理の後に適用されます。コマンド、進捗、プラグインによる経験値では発火しないため、ハンドラーが経験値を与えても再び呼ばれません。
 
 `"player_level_change"` は、原因を問わずプレイヤーのレベルが変わると、次のプラグインのバリアで発火します。その間の複数の変化は `old_level` から `new_level` への一つの変化として届くため、レベルが飛ぶことがあります。死亡してレベルを失った場合はリスポーン時に発火します。参加時には発火しません。
+
+`"anvil_prepare"` は、1 番目のスロットに何かが入っている間、金床のどちらかのスタックか入力中の名前が変わると発火します。名前を入力すると、キーを押すたびに発火します。`result` はバニラで作られるもので、何も作られないときはありません。`cost` は必要なレベル、`materials` は 2 番目のスタックから使う個数、`limit` は高すぎるとみなすコストです。ハンドラーは 4 つすべてを変更でき、バニラでは何もできない場合にも `result` を設定できます。最後のハンドラーが残した内容が、プレイヤーがどのように取っても、メニューの表示、完成品を取って得られるもの、そのコストになります。`cost` を 0 にすると無料です。1 番目のスタックは必ずすべて使われます。バニラが何も作らない場合、`materials` の初期値は 2 番目のスタック全部です。キャンセルすると取れるものはなくなります。
+
+バニラは各エンチャントを最大レベルまでに抑えます。それで違いが出る場合、`uncapped` はその上限がないアイテム、`uncapped_cost` はそのコストです。`calcite.enchanting` の `AnvilWork` はイベントを読み取ってフィールドを設定し、その `lift_caps` はこのアイテムを採用します。次のプラグインは、2 倍のコストで最大を超えるレベルを 60 レベルまで許可します：
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchanting.{AnvilWork}
+import calcite.kit.{Event}
+
+@plugin(id: "forge", name: "Forge", version: "0.1.0", api: "1.45")
+pub struct Forge {
+    anvil: Anvil
+}
+
+@on("anvil_prepare")
+pub fn anvil(ctx: RegionCtx, e: Event) ! AbiError {
+    var work = try AnvilWork.read(e)
+    try work.set_limit(ctx, 61)
+    if try work.lift_caps(ctx) {
+        let cost = work.cost() * 2
+        try work.set_cost(ctx, cost)
+    }
+}
+```
+
+40 レベル以上になると、クリエイティブを除き、`limit` にかかわらずクライアントはコストの代わりに「コストが高すぎます！」と表示します。プラグインはこの文字を変更できません。レベルが足りるプレイヤーは完成品を取れるので、コストが 40 以上の完成品には、メニューにある間だけツールチップの最後にコストを示す灰色の行が付きます。この表示で困る場合は、コストを 40 未満にしてください。
+
+`"grindstone_prepare"` は、どちらかのスロットに何かが入っている間、砥石のスタックが変わると発火します。`xp_min` と `xp_max` は落とす経験値の最小値と最大値で、完成品を取るときにその間で抽選します。両方を同じ数にすると正確な量になり、0 にすると何も落としません。両方のスタックは必ずすべて使われます。このイベントは `calcite.enchanting` の `GrindstoneWork` で読み取ります。
+
+どちらのメニューでも、クライアントはバニラの結果を自分で計算し、別の知らせが届くまでそれを表示します。プラグインが結果を変更していた場合、届く前のクリックでは何も取れません。変更された結果がインベントリに入りきらない場合、残りはプレイヤーが落とします。失敗したハンドラーの変更は失われます。プレイヤーに割り当てられたティックの時間が足りずハンドラーを実行できない場合、後のティックで実行されるまで取れるものはありません。プラグインを再読み込みしたときや、サーバーがプラグインを無効にしたときは、開いているすべてのメニューで再び発火します。仮想メニューではどちらのイベントも発火しません。
+
+鍛冶のレシピが一致して完成品ができると `"smithing_prepare"` が発生します。`calcite.enchanting` の `SmithingWork` からレシピ ID と 3 つの入力を確認できます。`result` の変更、`template_cost` や `addition_cost` の 0 からスロット内の個数までの指定、キャンセルが可能です。受け取るたびにベースを 1 個、他の材料を指定数消費します。リスナーがある場合、Shift クリックで 1 回分を受け取り、次の完成品は再判定します。変更した消費数を表示する欄はクライアントにありません。
+
+`"enchanting_prepare"` は、エンチャントテーブルにアイテムがある間、アイテムかラピスラズリが変わると発火します。`offers` には 3 つの候補がすべて入ります。それぞれに、必要なレベル（`cost`）、得られるすべてのエンチャント（`enchantments`）、プレイヤーに見せる 1 つのエンチャント（`clue` と `clue_level`）があります。最後のハンドラーが残した内容が、テーブルの表示と各ボタンで得られるものになります。バニラがエンチャントしないアイテムでは `enchantable` が false で候補もありませんが、ハンドラーは候補を作れます。キャンセルすると候補はなくなります。
+
+ヒントは必ずその候補で得られるものです。ハンドラーが `enchantments` を変えてヒントをそのままにすると、サーバーがヒントを移します。意図的に別のエンチャントを見せることも、`clue` を空文字列にして何も見せないこともできます。何も見せない場合、クライアントはその候補のツールチップを表示しません。クライアント自身も、プレイヤーが 1、2、3 レベルと同じ数のラピスラズリを持っているかを確認するため、足りなければ候補を押せません。
+
+`"enchanting_apply"` は、プレイヤーが支払える候補を押したとき、何かが起こる前に発火します。ハンドラーはアイテム、付ける `enchantments`、消費する `levels` と `lapis` を変更できます。プレイヤーの持ち分が消費量に足りなければ何も起こりません。キャンセルすると何も消費せずシードもそのままなので、同じ候補が残ります。この 2 つは `calcite.enchanting` の `TableOffers` と `TableEnchant` で読み取ります。次のプラグインは、30 個以上の本棚がテーブルに届くときに最後の候補へ修繕を加え、その候補が消費するレベルを 3 から 5 に変えます：
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchanting.{TableEnchant, TableOffers}
+import calcite.kit.{Event}
+
+@plugin(id: "arcane", name: "Arcane", version: "0.1.0", api: "1.45")
+pub struct Arcane {
+    offers: Offers
+    enchant: Enchant
+}
+
+@on("enchanting_prepare")
+pub fn offers(ctx: RegionCtx, e: Event) ! AbiError {
+    var table = try TableOffers.read(e)
+    if not table.enchantable or table.shelves < 30 { return }
+    var best = try table.offer(2)
+    best.enchant("minecraft:mending", 1)
+    try table.set_offer(ctx, 2, best)
+}
+
+@on("enchanting_apply")
+pub fn enchant(ctx: RegionCtx, e: Event) ! AbiError {
+    var work = try TableEnchant.read(e)
+    if work.button != 2 { return }
+    for (id, _) in work.enchantments() {
+        if id == "minecraft:mending" { try work.set_levels(ctx, 5) }
+    }
+}
+```
+
+候補は、プレイヤーがエンチャントするたびに変わるシードから作られます。`player_enchantment_seed` で読み取り、`player_set_enchantment_seed` で設定すると、開いているテーブルは候補を作り直します。`"enchanting_apply"` のハンドラーが設定した場合は、新しいシードの代わりにそのシードが残ります。失敗したハンドラーの変更は失われます。プレイヤーに割り当てられたティックの時間が足りずハンドラーを実行できない場合、後のティックで実行されるまでテーブルに候補はなく、押しても何も起こりません。プラグインを再読み込みしたときや、サーバーがプラグインを無効にしたときは、開いているすべてのテーブルで再び発火します。
 
 `"player_advancement_awarded"` は、ある条件を満たして進捗を達成したときに発火します。報酬の付与と告知はその後で、遅れる場合があります。`advancement` は進捗のレジストリ ID、`criterion` は最後に満たした条件の名前です。進捗を取り消して再び達成すると、もう一度発火します。達成済みの条件を再度付与した場合や、`live_player_grant` などのプラグインのライブ呼び出し中に進捗を達成した場合は発火しません。
 
@@ -645,4 +723,4 @@ API 1.23 では `"world_state_change"` と `"game_rule_change"` が加わりま�
 
 再読み込みが確定すると、`reason` が `reload` の`"plugin_disabled"`、続いて`"plugin_enabled"`が届きます。読み込みや置き換えが拒否された場合、有効化や再読み込みの通知は届きません。障害で無効になった場合、時間または燃料の上限超過は `budget`、パニックやエラーの戻り値は `faults` です。通知は失敗した呼び出しを抜けた後、次のティック、または再読み込みや停止の前に届きます。リスナーの障害による通知は現在の通知が終わるまで待ちます。最終停止は逆順で行い、まだ動作しているリスナーだけに `unload` を通知します。取り消し可能な引き継ぎではアンロードを通知しません。
 
-現在発火するもの：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"entity_remove"`、`"entity_spawn"`、`"entity_target"`、`"explosion"`、`"falling_block_land"`、`"game_rule_change"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_block"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_hit"`、`"projectile_launch"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。サーバーはほかのイベントをまだ発火しません。
+現在発火するもの：`"anvil_prepare"`、`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"enchanting_apply"`、`"enchanting_prepare"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"entity_remove"`、`"entity_spawn"`、`"entity_target"`、`"explosion"`、`"falling_block_land"`、`"game_rule_change"`、`"grindstone_prepare"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_block"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_hit"`、`"projectile_launch"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"smithing_prepare"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。サーバーはほかのイベントをまだ発火しません。

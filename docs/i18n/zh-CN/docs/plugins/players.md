@@ -71,6 +71,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_game_mode(player)` | `GAME_MODE_SURVIVAL`、`GAME_MODE_CREATIVE`、`GAME_MODE_ADVENTURE` 或 `GAME_MODE_SPECTATOR`。 | `out_of_region`、`stale_handle`。 |
 | `player_abilities(player)` | 一个 `Abilities`：`flags`（1 无敌，2 正在飞行，4 可以飞行，8 创造模式：瞬间破坏方块，不消耗物品）、`fly_speed` 和 `walk_speed`。 | `out_of_region`、`stale_handle`。 |
 | `player_experience(player)` | 返回回调开始时已确认的 `ExperienceStatus`，包含等级 `level`、经验条比例 `progress` 和已保存的总值 `total`（`XpTotal`）。不包括 `player_give_experience` 尚未提交的更改。 | 无法获取快照时返回 `wrong_phase`。`out_of_region`、`stale_handle`。 |
+| `player_enchantment_seed(player)` | 返回附魔台为该玩家生成选项时使用的种子，为回调开始时的值。 | 无法获取快照时返回 `wrong_phase`。`out_of_region`、`stale_handle`。 |
 | `player_advancement_done(player, id)` | 玩家是否已完成 `minecraft:story/root` 等进度。仅当进度存在但尚未完成时返回 `false`。 | ID 格式无效时返回 `bad_argument`，进度不存在时返回 `not_found`。无法获取快照时返回 `wrong_phase`。`out_of_region`、`stale_handle`。 |
 | `player_entity(player)` | 玩家的 `Entity`，用于 `entity_snapshot`。重生、切换世界或离开会使其失效。 | 玩家的实体存在之前返回 `unsupported`。`out_of_region`、`stale_handle`。 |
 | `player_inventory(player)` | 玩家的物品栏，在本次调用内有效。见[物品栏](inventories.md)。 | `out_of_region`、`stale_handle`。 |
@@ -92,6 +93,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_give_levels(player, levels)` | 调用成功后增加整数等级，与 `/xp add <player> <levels> levels` 相同。经验条的填充比例不变。负数 `levels` 会扣除等级，最低到 0 级且经验条清空。需要 `world_write`。 | 玩家不在此处或没有实体时返回 `stale_handle` 或 `out_of_region`。 |
 | `player_set_experience(player, experience)` | 替换等级、经验条和已保存的总量。传入先前读取的 `ExperienceStatus` 即可原样恢复，例如在小游戏结束后。不会播放升级音效。需要 `world_write`。 | 等级不在 0 到 238609311 之间、进度小于 0 或不小于 1、总量为负时返回 `bad_argument`。 |
 | `player_show_experience(player, level, progress)` | 仅在该玩家的客户端显示另一个等级和经验条，例如倒计时。其经验不变。显示会保留到下次发送真实经验为止。显示 `player_experience` 读取的值即可恢复。 | 等级为负或进度不在 0 到 1 之间时返回 `bad_argument`。 |
+| `player_set_enchantment_seed(player, seed)` | 调用成功后设置该种子。玩家正打开的附魔台会在下一刻重新生成选项。物品、种子和书架都相同时，选项始终相同。需要 `world_write`。 | 玩家不在此处或没有实体时返回 `stale_handle` 或 `out_of_region`。 |
 | `player_merchant_reset(player)` | 为玩家打开了交易界面的村民重新生成交易，方式与原版按职业和等级生成村民的首批交易相同，并连同价格显示给玩家。在调用返回时应用，前提是界面仍然打开。需要 `world_write`。哪些村民可以重置由插件决定：先读取 `player_merchant`。 | 没有打开交易界面时返回 `not_found`。流浪商人的返回 `bad_argument`。 |
 | `player_set_abilities(player, abilities)` | 更改玩家能力并发送给客户端。需要 `player_admin`。 | flags 大于 15、不可飞行却在飞行，或速度不在 0 到 1 之间时返回 `bad_argument`。 |
 | `player_kick(player, reason)` | 像 `/kick` 一样，附带原因断开玩家。断开操作会排队：发出调用的处理器或回调返回后，`player_kick` 会像 `/kick` 一样触发，取消则会让玩家留在这里。调用方可以在自己的 `player_kick` 处理器中看到结果。 | 如果原因不是 NBT 文本组件，则为 `bad_argument` 或 `bad_layout`；在 `"player_kick"` 或 `"player_transfer"` 处理器中为 `denied`；玩家正在离开时为 `stale_handle`。需要 `player_admin`。 |

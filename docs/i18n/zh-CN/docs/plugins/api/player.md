@@ -1271,3 +1271,40 @@ int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 | `player` | [`handle:player`](README.md#handles) | 在线玩家。 |
 
 结果： `bytes`. 以 NBT 文本组件表示的后缀；没有后缀时为空文本组件。
+
+## player_enchantment_seed
+
+读取附魔台为玩家生成选项时使用的种子。玩家每次附魔后它都会改变。不包括尚未提交的更改。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.45 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+
+结果： `i32`. 种子。
+
+## player_set_enchantment_seed
+
+调用成功后设置附魔台为玩家生成选项时使用的种子。玩家正打开的附魔台会在下一刻重新生成选项。物品、种子和书架都相同时，选项始终相同。设为玩家已有的种子不会有任何变化。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.45 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `seed` | `i32` | 种子。以 0 保存的玩家会在下次加入时得到一个随机种子。 |
+
+成功时返回 0。

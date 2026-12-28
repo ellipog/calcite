@@ -1311,3 +1311,103 @@ Um jogador clicou com o botão esquerdo em um bloco: começa a cavá-lo, ou o qu
 | `face` | [`enum:Face`](types.md#face) | não | A face do bloco em que se clicou. |
 | `state` | `u32` | não | Seu ID de estado de bloco em tempo de execução. |
 | `item` | `item` | não | O item na mão principal, omitido se vazia. Opcional. |
+
+## anvil_prepare
+
+Uma bigorna calcula o que suas pilhas produzem depois que uma delas ou o nome muda. Não é disparado com o primeiro espaço vazio. O que os manipuladores deixam é o que o menu mostra, o que se ganha ao pegar o resultado e quanto custa. Se for cancelado, não há nada para pegar. Pegar o resultado esvazia o primeiro espaço, usa `materials` itens do segundo e `cost` níveis, e pode danificar a bigorna. Um jogador no criativo não paga nada e não tem `limit`.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 86 | 1.45 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | A bigorna; omitida se foi aberta sem um bloco. Opcional. |
+| `first` | `item` | não | A pilha no primeiro espaço. |
+| `second` | `item` | não | A pilha no segundo espaço; omitida se estiver vazio. Opcional. |
+| `name` | `str` | não | O nome digitado, com no máximo 50 caracteres, vazio se não houver. O cliente envia um a cada tecla. |
+| `result` | `item` | sim | O que é produzido; omitido se não for nada. Está presente mesmo quando é caro demais para ser oferecido. Defina-o para produzir algo que o jogo base não produz. Opcional. |
+| `cost` | `i32` | sim | Os níveis que custa, de 0 a 32767. Com 0, é de graça. |
+| `materials` | `i32` | sim | Quantos itens da segunda pilha são usados, no máximo os que houver. |
+| `limit` | `i32` | sim | O custo a partir do qual é caro demais: 40 no jogo base, no mínimo 1. Só mudar o nome nunca é. O cliente mostra "Muito caro!" a partir de 40, seja qual for este valor, mas o resultado pode ser pego. |
+| `uncapped` | `item` | não | O que seria produzido sem limitar nenhum encantamento ao seu nível máximo; omitido se não houver diferença. Opcional. |
+| `uncapped_cost` | `i32` | não | Quanto `uncapped` custaria. Opcional. |
+
+## grindstone_prepare
+
+Um rebolo calcula o que suas pilhas produzem depois que uma delas muda. Não é disparado com os dois espaços vazios. O que os manipuladores deixam é o que o menu mostra e o que se ganha ao pegar o resultado. Se for cancelado, não há nada para pegar. Pegar o resultado esvazia os dois espaços.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 87 | 1.45 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | O rebolo; omitido se foi aberto sem um bloco. Opcional. |
+| `first` | `item` | não | A pilha no espaço de cima; omitida se estiver vazio. Opcional. |
+| `second` | `item` | não | A pilha no espaço de baixo; omitida se estiver vazio. Opcional. |
+| `result` | `item` | sim | O que é produzido; omitido se não for nada. Defina-o para produzir algo que o jogo base não produz. Opcional. |
+| `xp_min` | `i32` | sim | A menor experiência que solta, de 0 a 1000000. |
+| `xp_max` | `i32` | sim | A maior experiência que solta, de 0 a 1000000. A quantidade é sorteada entre as duas quando o resultado é pego. Abaixo de `xp_min`, conta como `xp_min`. |
+
+## enchanting_prepare
+
+Uma mesa de encantamentos calcula suas três ofertas depois que seu item ou seu lápis-lazúli muda. É disparado com qualquer item, e nunca sem um. O que os manipuladores deixam é o que o menu mostra e o que cada botão dá. Se for cancelado, não há ofertas. A semente continua a mesma.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 88 | 1.45 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | A mesa; omitida se foi aberta sem um bloco. Opcional. |
+| `item` | `item` | não | O item. |
+| `enchantable` | `bool` | não | Se o jogo base encanta o item em uma mesa. Ele não cria ofertas para o que não encanta, mas um manipulador pode criar. |
+| `shelves` | `i32` | não | Estantes que alcançam a mesa, de 0 a 32. O jogo base conta no máximo 15. |
+| `lapis` | `i32` | não | Lápis-lazúli na mesa. |
+| `seed` | `i32` | não | A semente com que as ofertas são criadas. |
+| `offers` | `list:nbt` | sim | As três ofertas de cima para baixo, cada uma um composto com `cost`, o nível que pede, de 0 a 32767, 0 se não houver oferta; `enchantments`, tudo o que ela dá, como níveis de 1 a 255 por ID; e `clue` e `clue_level`, o que é mostrado ao jogador. Sem `clue`, o servidor escolhe um dos que a oferta dá, e com ele vazio nenhum é mostrado. A primeira usa 1 nível e 1 lápis-lazúli, a segunda 2 e a terceira 3. Mudar o que uma oferta dá também leva a dica para algo que ela ainda dá, a menos que a dica seja mudada junto. |
+
+## enchanting_apply
+
+Um jogador está prestes a encantar um item em uma mesa de encantamentos. Ele tem o nível e o lápis-lazúli que a oferta pede, a não ser no criativo. Se for cancelado, nada é gasto, e as ofertas e a semente continuam como estavam. Não é disparado para uma oferta que não dá nada.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 89 | 1.45 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | A mesa; omitida se foi aberta sem um bloco. Opcional. |
+| `button` | `i32` | não | A oferta, de 0 a 2 de cima para baixo. |
+| `item` | `item` | sim | O item antes de ser encantado. Defina-o para encantar outro no lugar. Um livro vira um livro encantado depois. |
+| `enchantments` | `nbt` | sim | O que ele está prestes a receber, como níveis de 1 a 255 por ID. Um encantamento que o item já tenha em um nível maior fica nesse nível. Um composto vazio não adiciona nenhum, mas o resto acontece mesmo assim. |
+| `hint` | `str` | não | O encantamento mostrado ao jogador; omitido se não houver. Opcional. |
+| `hint_level` | `i32` | não | O nível de `hint`. Opcional. |
+| `cost` | `i32` | não | O nível que a oferta pede. |
+| `levels` | `i32` | sim | Níveis que gasta, de 1 a 3 no jogo base, no mínimo 0. Um jogador no criativo também os paga. Se outro jogador tiver menos, nada acontece. |
+| `lapis` | `i32` | sim | Lápis-lazúli que gasta, de 1 a 3 no jogo base, no mínimo 0. Um jogador no criativo não paga nenhum. Se a mesa tiver menos, nada acontece. |
+
+## smithing_prepare
+
+A bancada de ferraria encontrou um resultado para os itens atuais. Os manipuladores podem alterá-lo e definir quantos moldes e adições consumir. Sempre se gasta um item base. Cancelar deixa o espaço do resultado vazio. Cada novo resultado exige uma decisão, mesmo com itens empilhados.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 90 | 1.45 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | A bancada, omitida se foi aberta sem um bloco. Opcional. |
+| `recipe` | `str` | não | O ID da receita encontrada. |
+| `template` | `item` | não | A pilha de moldes, se houver. Opcional. |
+| `base` | `item` | não | A pilha base. |
+| `addition` | `item` | não | A pilha de adições, se houver. Opcional. |
+| `result` | `item` | sim | O resultado que o jogador receberá. |
+| `template_cost` | `i32` | sim | Quantos moldes usar, de zero à quantidade no espaço. |
+| `addition_cost` | `i32` | sim | Quantas adições usar, de zero à quantidade no espaço. |

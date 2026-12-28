@@ -1311,3 +1311,103 @@ Ein Spieler hat einen Block mit links angeklickt. Er beginnt ihn abzubauen oder 
 | `face` | [`enum:Face`](types.md#face) | nein | Die angeklickte Seite. |
 | `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands. |
 | `item` | `item` | nein | Der Gegenstand in der Haupthand. Entfällt bei leerer Hand. Optional. |
+
+## anvil_prepare
+
+Ein Amboss bestimmt nach einer Änderung der Eingaben oder des Namens das Ergebnis. Bei leerem ersten Feld entfällt das Ereignis. Die Handler bestimmen das angezeigte Ergebnis und die Kosten. Bei Abbruch gibt es kein Ergebnis. Die Entnahme leert das erste Feld, verbraucht `materials` Gegenstände aus dem zweiten Feld und `cost` Stufen und kann den Amboss beschädigen. Im Kreativmodus entfallen Stufenkosten und `limit`.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 86 | 1.45 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Der Amboss, entfällt beim Öffnen ohne Block. Optional. |
+| `first` | `item` | nein | Der Stapel im ersten Feld. |
+| `second` | `item` | nein | Der Stapel im zweiten Feld, entfällt bei leerem Feld. Optional. |
+| `name` | `str` | nein | Der eingegebene Name mit höchstens 50 Zeichen oder eine leere Zeichenfolge. Der Client sendet ihn bei jedem Tastendruck. |
+| `result` | `item` | ja | Das Ergebnis, auch wenn es zu teuer ist. Fehlt es, kann ein Handler ein eigenes Ergebnis setzen. Optional. |
+| `cost` | `i32` | ja | Kosten in Stufen, 0 bis 32767. Bei 0 ist die Entnahme kostenlos. |
+| `materials` | `i32` | ja | Anzahl der verbrauchten Gegenstände aus dem zweiten Stapel, höchstens dessen Größe. |
+| `limit` | `i32` | ja | Ab diesen Kosten ist die Arbeit zu teuer. Standard ist 40, mindestens 1. Reines Umbenennen bleibt möglich. Der Client zeigt ab 40 immer „Zu teuer!“ an, selbst wenn der Spieler das Ergebnis nehmen darf. |
+| `uncapped` | `item` | nein | Das Ergebnis ohne Obergrenze für Verzauberungsstufen, entfällt bei gleichem Ergebnis. Optional. |
+| `uncapped_cost` | `i32` | nein | Die Kosten von `uncapped`. Optional. |
+
+## grindstone_prepare
+
+Ein Schleifstein bestimmt nach einer Änderung eines Stapels das Ergebnis. Bei zwei leeren Feldern entfällt das Ereignis. Das von den Handlern festgelegte Ergebnis wird angezeigt und ausgegeben. Ein Abbruch lässt das Ergebnisfeld leer. Die Entnahme leert beide Eingabefelder.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 87 | 1.45 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Der Schleifstein, entfällt beim Öffnen ohne Block. Optional. |
+| `first` | `item` | nein | Der Stapel im oberen Feld, entfällt bei leerem Feld. Optional. |
+| `second` | `item` | nein | Der Stapel im unteren Feld, entfällt bei leerem Feld. Optional. |
+| `result` | `item` | ja | Das Ergebnis, entfällt bei leerem Feld. Handler können auch ein eigenes Ergebnis setzen. Optional. |
+| `xp_min` | `i32` | ja | Mindestens gewährte Erfahrung, 0 bis 1000000. |
+| `xp_max` | `i32` | ja | Höchstens gewährte Erfahrung, 0 bis 1000000. Die Menge wird bei der Entnahme zufällig zwischen beiden Grenzen bestimmt. Werte unter `xp_min` zählen als `xp_min`. |
+
+## enchanting_prepare
+
+Ein Zaubertisch berechnet seine Angebote für einen eingelegten Gegenstand. Bei leerem Feld entfällt das Ereignis. Die Angebote der Handler bestimmen die Anzeige und die Wirkung jeder Schaltfläche. Bei Abbruch gibt es keine Angebote. Der Startwert bleibt erhalten.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 88 | 1.45 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Der Tisch, entfällt beim Öffnen ohne Block. Optional. |
+| `item` | `item` | nein | Der Gegenstand. |
+| `enchantable` | `bool` | nein | Ob der Gegenstand normalerweise am Tisch verzaubert werden kann. Auch sonst kann ein Handler Angebote machen. |
+| `shelves` | `i32` | nein | Wirksame Bücherregale, 0 bis 32. Das Grundspiel zählt höchstens 15. |
+| `lapis` | `i32` | nein | Lapislazuli im Tisch. |
+| `seed` | `i32` | nein | Der Startwert für die Angebote. |
+| `offers` | `list:nbt` | ja | Die drei Angebote von oben nach unten, jeweils ein Verbund mit `cost` als erforderlicher Stufe von 0 bis 32767 (0 für kein Angebot), `enchantments` als Stufen von 1 bis 255 je ID sowie `clue` und `clue_level` als sichtbarem Hinweis. Fehlt `clue`, wählt der Server eine der gewährten Verzauberungen. Ist es leer, erscheint kein Hinweis. Die Angebote kosten 1, 2 oder 3 Stufen und ebenso viel Lapislazuli. Ändern sich die Verzauberungen, folgt der Hinweis der neuen Auswahl, sofern er nicht mitgeändert wurde. |
+
+## enchanting_apply
+
+Ein Spieler will einen Gegenstand am Zaubertisch verzaubern. Außer im Kreativmodus erfüllt er die Stufen- und Lapislazuli-Anforderungen. Bei Abbruch bleiben Gegenstand, Kosten, Angebote und Startwert unverändert. Für Angebote ohne Verzauberung entfällt das Ereignis.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 89 | 1.45 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Der Tisch, entfällt beim Öffnen ohne Block. Optional. |
+| `button` | `i32` | nein | Das Angebot, 0 bis 2 von oben nach unten. |
+| `item` | `item` | ja | Der Gegenstand vor dem Verzaubern. Handler können ihn ersetzen. Ein Buch wird anschließend zum verzauberten Buch. |
+| `enchantments` | `nbt` | ja | Verzauberungen als Stufen von 1 bis 255 je ID. Vorhandene höhere Stufen bleiben erhalten. Ein leerer Verbund fügt keine Verzauberung hinzu, die übrigen Folgen bleiben bestehen. |
+| `hint` | `str` | nein | Die angezeigte Verzauberung, entfällt ohne Hinweis. Optional. |
+| `hint_level` | `i32` | nein | Die Stufe von `hint`. Optional. |
+| `cost` | `i32` | nein | Die vom Angebot verlangte Stufe. |
+| `levels` | `i32` | ja | Abgezogene Stufen, normalerweise 1 bis 3, mindestens 0. Im Kreativmodus werden sie ebenfalls abgezogen. Bei anderen Spielern mit zu wenigen Stufen geschieht nichts. |
+| `lapis` | `i32` | ja | Verbrauchter Lapislazuli, normalerweise 1 bis 3, mindestens 0. Im Kreativmodus wird keiner verbraucht. Reicht der Vorrat sonst nicht aus, geschieht nichts. |
+
+## smithing_prepare
+
+Der Schmiedetisch hat ein Ergebnis für die aktuellen Zutaten. Handler können das Ergebnis sowie die Anzahl der verbrauchten Vorlagen und Zusatzmaterialien ändern. Die Entnahme verbraucht immer einen Basisgegenstand. Ein Abbruch lässt das Ergebnisfeld leer. Jedes neue Ergebnis erfordert eine neue Entscheidung, auch bei gestapelten Zutaten.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 90 | 1.45 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Der Tisch, entfällt beim Öffnen ohne Block. Optional. |
+| `recipe` | `str` | nein | Die ID des passenden Rezepts. |
+| `template` | `item` | nein | Der Vorlagenstapel, entfällt bei leerem Feld. Optional. |
+| `base` | `item` | nein | Der Basisstapel. |
+| `addition` | `item` | nein | Der Stapel mit Zusatzmaterial, entfällt bei leerem Feld. Optional. |
+| `result` | `item` | ja | Das Ergebnis, das der Spieler erhält. |
+| `template_cost` | `i32` | ja | Verbrauchte Vorlagen, von null bis zur Anzahl im Feld. |
+| `addition_cost` | `i32` | ja | Verbrauchtes Zusatzmaterial, von null bis zur Anzahl im Feld. |

@@ -26,6 +26,7 @@ import world.implicit_components.{op_only}
 import plugin.mining_views.{VisibilitySnapshot, ViewRow, view_page}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU, VISIBILITY_PROFILE_ORDINARY}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
+import plugin.abi_v1.{EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANTING_PREPARE, EVENT_GRINDSTONE_PREPARE, EVENT_SMITHING_PREPARE}
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ENTITY_SPAWN, EVENT_ITEM_DROP, EVENT_PLAYER_KICK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_ADVANCEMENT_AWARDED, EVENT_PLAYER_USE_ITEM, EVENT_PROJECTILE_LAUNCH, event_field}
 import world.effects.{effect_id as gear_effect_id}
@@ -918,6 +919,8 @@ pub enum PlayerChange {
     SetExperience(u64, ExperienceStatus)
     // What their client alone shows.
     ShowExperience(u64, ExperienceStatus)
+    /// The seed a player's enchanting tables make their offers from.
+    EnchantmentSeed(u64, i32)
     Visibility(u64, u64, u32, i64, i32)
     Food(u64, FoodStatus)
     Title(u64, List<u8>, List<u8>, i32, i32, i32)
@@ -1641,6 +1644,92 @@ fn checked_brew(before: Tag, tag: Tag, bindings: Bindings) -> Tag ! i32 {
     return Tag.Compound(results)
 }
 
+// The enchantments `tag` gives by ID, each one that exists at a level a stack can hold.
+fn checked_enchantments(tag: Tag, bindings: Bindings) -> JavaHashMap<String, Tag> ! i32 {
+    let codecs = bindings.items.copy() ?? bindings.text_codecs.copy() else fail STATUS_WRONG_PHASE
+    let Tag.Compound(given) = tag else fail STATUS_BAD_ARGUMENT
+    var out = JavaHashMap<String, Tag>()
+    for (key, value) in given {
+        let ok(id) = Identifier.parse(key) else fail STATUS_BAD_ARGUMENT
+        let whole = id.to_string()
+        let Tag.Int(level) = value else fail STATUS_BAD_ARGUMENT
+        if level < 1 or level > 255 or out.contains(whole) { fail STATUS_BAD_ARGUMENT }
+        if codecs.value.enchantment_definition(whole.copy()) == none { fail STATUS_NOT_FOUND }
+        out.insert(whole, Tag.Int(level))
+    }
+    return out
+}
+
+// The enchantment and level of a clue in an offer, none where it's left out, and whether it's
+// hidden, an empty string.
+fn checked_clue(row: JavaHashMap<String, Tag>, bindings: Bindings) -> ((String, i32)?, bool) ! i32 {
+    let value = row.find("clue") else return (none, false)
+    let Tag.Str(text) = value else fail STATUS_BAD_ARGUMENT
+    if text.is_empty() { return (none, true) }
+    var one = JavaHashMap<String, Tag>()
+    let level = row.find("clue_level") else fail STATUS_BAD_ARGUMENT
+    one.insert(text.copy(), level.copy())
+    for (id, checked) in try checked_enchantments(Tag.Compound(one), bindings) {
+        if let Tag.Int(n) = checked { return (some((id.copy(), n)), false) }
+    }
+    fail STATUS_BAD_ARGUMENT
+}
+
+// An enchanting table's three offers as a handler left them, `before` being what they were and
+// `seed` what they were made from. A clue left out is picked from what its offer gives, and so is
+// one the handler left alone where its offer no longer gives it.
+fn checked_offers(before: Tag, tag: Tag, seed: i32, bindings: Bindings) -> Tag ! i32 {
+    let Tag.List(had) = before else fail STATUS_BAD_LAYOUT
+    let Tag.List(given) = tag else fail STATUS_BAD_ARGUMENT
+    if given.len() != 3 or had.len() != 3 { fail STATUS_BAD_ARGUMENT }
+    var out = List<Tag>()
+    for n in 0usize..3 {
+        let Tag.Compound(was) = had[n] else fail STATUS_BAD_LAYOUT
+        let Tag.Compound(row) = given[n] else fail STATUS_BAD_ARGUMENT
+        for (key, _) in row {
+            if key != "cost" and key != "enchantments" and key != "clue" and key != "clue_level" { fail STATUS_BAD_ARGUMENT }
+        }
+        let Tag.Int(cost) = row.find("cost") else fail STATUS_BAD_ARGUMENT
+        // The client's told it in a signed short.
+        if cost < 0 or cost > 32767 { fail STATUS_BAD_ARGUMENT }
+        let levels = row.find("enchantments") else fail STATUS_BAD_ARGUMENT
+        let gives = try checked_enchantments(levels, bindings)
+        let (shown, hidden) = try checked_clue(row, bindings)
+        var clue = shown.copy()
+        if let (id, level) = clue.copy() {
+            // Nothing's looked at unless the offer gave it and has stopped, its clue left as it was.
+            let (old, _) = try checked_clue(was, bindings)
+            let gave = if let Tag.Compound(l) = was.find("enchantments") { level_in(l, id) == level } else { false }
+            let now = level_in(gives, id)
+            if old == clue and gave and now != level { clue = if now > 0 { some((id, now)) } else { none } }
+        }
+        if clue == none and not hidden and gives.len() > 0 {
+            var random = LegacyRandom.new(i64(seed) + i64.wrap(n))
+            var at = random.next_int_below(i32.wrap(gives.len()))
+            for (id, _) in gives {
+                if at == 0 { clue = some((id.copy(), level_in(gives, id))) }
+                at -= 1
+            }
+        }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("cost"), Tag.Int(cost))
+        fields.insert(String("enchantments"), Tag.Compound(gives))
+        if let (id, level) = clue {
+            fields.insert(String("clue"), Tag.Str(id))
+            fields.insert(String("clue_level"), Tag.Int(level))
+        } else if hidden {
+            fields.insert(String("clue"), Tag.Str(String()))
+        }
+        out.push(Tag.Compound(fields))
+    }
+    return Tag.List(out)
+}
+
+fn level_in(levels: JavaHashMap<String, Tag>, id: String) -> i32 {
+    let Tag.Int(n) = levels.find(id) else return 0
+    return n
+}
+
 fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>, bindings: Bindings) -> (List<u8>, Shared<Tag>?) ! i32 {
     if call.event >= PLUGIN_EVENT_BASE { return (try changed_plugin_event(call, name, value, input), none) }
     let info = event_field(call.event, name) else fail STATUS_NOT_FOUND
@@ -1685,12 +1774,27 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
         let ok(tag) = component_tag(value) else fail STATUS_BAD_LAYOUT
         if info.ty == "text" {
             fields.insert(name.copy(), try checked_message(tag, bindings.text_codecs))
-        } else if (call.event == EVENT_ITEM_DROP and name == "item") or (call.event == EVENT_CRAFT_ITEM and name == "result") {
+        } else if (call.event == EVENT_ITEM_DROP and name == "item") or (name == "result" and (call.event == EVENT_CRAFT_ITEM or call.event == EVENT_ANVIL_PREPARE or call.event == EVENT_GRINDSTONE_PREPARE or call.event == EVENT_SMITHING_PREPARE)) {
             // A no-op keeps the original. A changed craft can end up on the
             // ground, including a partial shift-click's overflow.
             if fields.contains(name) and tag.java_equals(fields[name]) { return (input.copy(), none) }
             let stack = try checked_result(tag, bindings, ENTITY_ITEM_DEPTH)
             fields.insert(name.copy(), stack)
+        } else if call.event == EVENT_ENCHANTING_APPLY and name == "item" {
+            if fields.contains(name) and tag.java_equals(fields[name]) { return (input.copy(), none) }
+            // The table holds one, and gives it back on the ground where there's no room for it.
+            let stack = try checked_result(tag, bindings, ENTITY_ITEM_DEPTH)
+            if count_of(some(stack.copy())) != 1 { fail STATUS_BAD_ARGUMENT }
+            fields.insert(name.copy(), stack)
+        } else if call.event == EVENT_ENCHANTING_APPLY and name == "enchantments" {
+            fields.insert(name.copy(), Tag.Compound(try checked_enchantments(tag, bindings)))
+        } else if call.event == EVENT_ENCHANTING_PREPARE and name == "offers" {
+            let offers = {
+                let before = fields.find(name) else fail STATUS_BAD_LAYOUT
+                let Tag.Int(seed) = fields.find("seed") else fail STATUS_BAD_LAYOUT
+                try checked_offers(before, tag, seed, bindings)
+            }
+            fields.insert(name.copy(), offers)
         } else if call.event == EVENT_BREW and name == "results" {
             let results = {
                 let before = fields.find(name) else fail STATUS_BAD_LAYOUT
@@ -1726,6 +1830,34 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
                 // A brewing stand sends both clocks in signed shorts.
                 let Tag.Int(ticks) = tag else fail STATUS_BAD_ARGUMENT
                 if ticks < 1 or ticks > 32767 { fail STATUS_BAD_ARGUMENT }
+            }
+            if call.event == EVENT_ANVIL_PREPARE {
+                let Tag.Int(n) = tag else fail STATUS_BAD_ARGUMENT
+                // The client's told the cost in a signed short.
+                let (least, most) = if name == "cost" {
+                    (0, 32767)
+                } else if name == "limit" {
+                    (1, i32.MAX)
+                } else if let second = fields.find("second") {
+                    (0, count_of(some(second.copy())))
+                } else {
+                    (0, 0)
+                }
+                if n < least or n > most { fail STATUS_BAD_ARGUMENT }
+            }
+            if call.event == EVENT_SMITHING_PREPARE {
+                let Tag.Int(n) = tag else fail STATUS_BAD_ARGUMENT
+                let source_field = if name == "template_cost" { "template" } else { "addition" }
+                let available = if let stack = fields.find(source_field) { count_of(some(stack.copy())) } else { 0 }
+                if n < 0 or n > available { fail STATUS_BAD_ARGUMENT }
+            }
+            if call.event == EVENT_GRINDSTONE_PREPARE {
+                let Tag.Int(n) = tag else fail STATUS_BAD_ARGUMENT
+                if n < 0 or n > 1000000 { fail STATUS_BAD_ARGUMENT }
+            }
+            if call.event == EVENT_ENCHANTING_APPLY {
+                let Tag.Int(taken) = tag else fail STATUS_BAD_ARGUMENT
+                if taken < 0 { fail STATUS_BAD_ARGUMENT }
             }
             if call.event == EVENT_PLAYER_EXPERIENCE_GAIN {
                 let Tag.Int(amount) = tag else fail STATUS_BAD_ARGUMENT
@@ -1832,6 +1964,7 @@ pub struct OnlinePlayer {
     // Committed progress when this directory was built. Completion indices belong
     // to this registry, even if a later reload changes their order.
     pub experience: ExperienceStatus? = none
+    pub enchantment_seed: i32 = 0
     pub advancements: (Shared<Advancements>, Shared<Set<usize>>)? = none
     pub snapshot: EntitySnapshot = EntitySnapshot {}
     // The handle of the player's entity, 0 before a plugin was given one. The global phase's
@@ -6535,6 +6668,19 @@ impl HostV1 for CoreHost {
         if level < 0 or not (progress >= 0.0f32 and progress <= 1.0f32) { return STATUS_BAD_ARGUMENT }
         if let err(e) = self.local_player(player, true) { return e }
         return self.queue_player(PlayerChange.ShowExperience(player.raw, ExperienceStatus { level: level, progress: progress }), 0, some(player))
+    }
+
+    fn player_enchantment_seed(mut self, ctx: CtxToken, player: AbiHandle, out: mut i32) -> i32 {
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        if p.experience == none { return STATUS_WRONG_PHASE }
+        out = p.enchantment_seed
+        return STATUS_OK
+    }
+
+    fn player_set_enchantment_seed(mut self, ctx: CtxToken, player: AbiHandle, seed: i32) -> i32 {
+        if let err(e) = self.local_player(player, true) { return e }
+        return self.queue_player(PlayerChange.EnchantmentSeed(player.raw, seed), 0, some(player))
     }
 
     fn player_visibility_profile(mut self, ctx: CtxToken, player: AbiHandle, out: mut List<u8>) -> i32 {

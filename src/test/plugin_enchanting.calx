@@ -1,0 +1,1051 @@
+/// `enchanting_prepare` and `enchanting_apply`: the offers a plugin leaves are what the player's client
+/// shows and what its buttons give, clues among them, for things vanilla doesn't enchant too; what
+/// enchanting puts on, on what, and what it takes are a plugin's to change; and a cancelled one
+/// takes nothing and keeps its seed. A plugin that changes nothing leaves vanilla's table as it is,
+/// and one that's disabled has no more say in the tables already open. Then the seed a plugin reads
+/// and sets. On native and wasm guests, replayed on 1 and 4 workers, and in a split world.
+module test.plugin_enchanting
+
+import plugin.bundle.{native_ext}
+import plugin.isolation.{Budget}
+import plugin.loader.{Notice}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy, copy_dir_all, exists, read, read_text, remove_dir_all, rename, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.time.{Instant}
+import protocol.play.{ServerboundSetCarriedItem}
+import protocol.state.{State}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, packet, stopped}
+import test.support.menu_client.{MenuClient}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_server, run_child, run_child_on}
+import world.menu.{ENCHANTMENT_MENU, QUICK_MOVE}
+import world.pos.{BlockPos}
+
+// Does what its rule says, a word for each change, and tells what it saw. An empty rule only looks.
+const SCRIBE: str = #"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, Player, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND}
+import calcite.attrs.{Owner, Priority, command, on, plugin, session}
+import calcite.enchanting.{Clue, Offer, TableEnchant, TableOffers}
+import calcite.items.{ItemEdit, new_item}
+import calcite.kit.{Event, Greedy, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "scribe", api: "1.45")
+pub struct Scribe {
+    rule: Rule
+    obey: Obey
+    offers: Offers
+    enchant: Enchant
+    swing: Swing
+}
+
+@session(per: Owner.Global)
+pub struct Rule {
+    pub text: String = "quiet"
+}
+
+@command("scribe")
+pub fn obey(ctx: GlobalCtx, rule: Greedy) -> Text ! Text {
+    let told = Rule { text: rule.text.copy() }
+    told.put(ctx)!
+    return Text.plain("done.")
+}
+
+fn listed(list: List<(String, i32)>) -> String {
+    var out = List<String>()
+    for (id, level) in list { out.push("{id[10..]} {level}") }
+    out.sort()
+    return out.join(" + ")
+}
+
+fn described(offer: Offer) -> String {
+    let clue = match offer.clue {
+        Clue.Any => String("-"),
+        Clue.Hidden => String("hidden"),
+        Clue.Shown(id, level) => "{id[10..]} {level}",
+    }
+    return "{offer.cost} {clue} = {listed(offer.enchantments)}"
+}
+
+fn number(text: String) -> i32 { return i32.parse(text)! }
+
+// `sharpness*3+mending*1`, or nothing.
+fn levels(text: String) -> List<(String, i32)> {
+    var out = List<(String, i32)>()
+    for part in text.split("+") {
+        let (id, level) = part.split_once("*") else continue
+        out.push((id.copy(), number(level.copy())))
+    }
+    return out
+}
+
+fn made(text: String) -> ItemEdit ! AbiError {
+    let parts = text.split("*")
+    return try new_item(parts[0].copy(), number(parts[1].copy()))
+}
+
+fn refused(ctx: RegionCtx, field: str, value: Tag, code: i32) {
+    let err(e) = ctx.event_set_field(field, to_bytes(value)) else panic("{field} was taken")
+    if e.code != code { panic("{field}: {e.code}, not {code}") }
+}
+
+fn row(entries: List<(String, Tag)>) -> Tag {
+    var m = LinkedMap<String, Tag>()
+    for (key, value) in entries { m.insert(key.copy(), value.copy()) }
+    return Tag.Compound(m)
+}
+
+fn leave(ctx: RegionCtx, player: Player) ! AbiError {
+    _ = try ctx.inventory_open_virtual(player, try ctx.id_resolve(REGISTRY_MENU, "minecraft:generic_9x3"), to_bytes(Tag.String("Elsewhere")))
+}
+
+@on("player_slot_change")
+pub fn swing(ctx: RegionCtx, e: Event) ! AbiError {
+    for word in (try Rule.of(ctx)).text.split_whitespace() {
+        let (key, value) = word.split_once("=") ?? (word.copy(), String())
+        if key == "swing" { try ctx.player_set_enchantment_seed(e.player("player")!, number(value.copy())) }
+    }
+}
+
+@on("enchanting_prepare", priority: Priority.Early)
+pub fn offers(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = (try Rule.of(ctx)).text
+    if rule == "quiet" { return }
+    var table = try TableOffers.read(e)
+    let who = try ctx.player_name(table.player)
+    let pos = table.pos else panic("no table")
+    let item = try table.item(ctx)
+    var rows = List<String>()
+    for n in 0..3 { rows.push(described(try table.offer(n))) }
+    let seed = try ctx.player_enchantment_seed(table.player)
+    if seed != table.seed { panic("{table.seed} isn't the player's {seed}") }
+    try ctx.log(LOG_LEVEL_INFO, "scribe {who} {pos.x}, {item.amount()} {item.item_id()[10..]}, {if table.enchantable { "enchantable" } else { "not enchantable" }}, {table.shelves} shelves, {table.lapis} lapis, seed {seed}: {rows.join(" | ")}")
+    for word in rule.split_whitespace() {
+        let (key, value) = word.split_once("=") ?? (word.copy(), String())
+        let parts = value.split(",")
+        match key {
+            "who" => try ctx.log(LOG_LEVEL_INFO, "scribe {table.player.raw}"),
+            "offer" => try table.set_offer(ctx, number(parts[0].copy()), Offer.new(number(parts[1].copy()), levels(parts[2].copy()))),
+            "give" | "add" | "cost" | "clue" | "hide" | "any" => {
+                let n = number(parts[0].copy())
+                var offer = try table.offer(n)
+                match key {
+                    "give" => offer.enchantments = levels(parts[1].copy()),
+                    "add" => { for (id, level) in levels(parts[1].copy()) { offer.enchant(id.copy(), level) } },
+                    "cost" => offer.cost = number(parts[1].copy()),
+                    "clue" => { for (id, level) in levels(parts[1].copy()) { offer.clue = Clue.Shown(id.copy(), level) } },
+                    "hide" => offer.clue = Clue.Hidden,
+                    _ => offer.clue = Clue.Any,
+                }
+                try table.set_offer(ctx, n, offer)
+            },
+            "drop" => try table.remove(ctx, number(value.copy())),
+            "refuse" => try TableOffers.refuse(ctx),
+            "fault" => fail AbiError { code: STATUS_CONFLICT },
+            "leave" => try leave(ctx, table.player),
+            "seed" => try ctx.player_set_enchantment_seed(table.player, number(value.copy())),
+            "next" => try ctx.player_set_enchantment_seed(table.player, table.seed + 1),
+            "bad" => {
+                for field in ["item", "enchantable", "shelves", "lapis", "seed", "player", "pos", "nothing"] { refused(ctx, field, Tag.Int(1), if field == "nothing" { STATUS_NOT_FOUND } else { STATUS_DENIED }) }
+                let nothing = row([])
+                let sharp = row([("minecraft:sharpness", Tag.Int(1))])
+                let good = row([("cost", Tag.Int(1)), ("enchantments", sharp.copy())])
+                refused(ctx, "offers", Tag.Int(1), STATUS_BAD_ARGUMENT)
+                refused(ctx, "offers", Tag.List([]), STATUS_BAD_ARGUMENT)
+                refused(ctx, "offers", Tag.List([good.copy(), good.copy()]), STATUS_BAD_ARGUMENT)
+                refused(ctx, "offers", Tag.List([good.copy(), good.copy(), good.copy(), good.copy()]), STATUS_BAD_ARGUMENT)
+                for bad in [
+                    nothing.copy(), row([("cost", Tag.Int(1))]), row([("enchantments", nothing.copy())]),
+                    row([("cost", Tag.Int(-1)), ("enchantments", nothing.copy())]), row([("cost", Tag.Int(32768)), ("enchantments", nothing.copy())]),
+                    row([("cost", Tag.Long(1)), ("enchantments", nothing.copy())]), row([("cost", Tag.Int(1)), ("enchantments", Tag.Int(1))]),
+                    row([("cost", Tag.Int(1)), ("enchantments", row([("sharpness", Tag.Int(0))]))]), row([("cost", Tag.Int(1)), ("enchantments", row([("sharpness", Tag.Int(256))]))]),
+                    row([("cost", Tag.Int(1)), ("enchantments", row([("sharpness", Tag.Byte(1))]))]), row([("cost", Tag.Int(1)), ("enchantments", row([("Not An ID", Tag.Int(1))]))]),
+                    row([("cost", Tag.Int(1)), ("enchantments", row([("sharpness", Tag.Int(1)), ("minecraft:sharpness", Tag.Int(1))]))]),
+                    row([("cost", Tag.Int(1)), ("enchantments", sharp.copy()), ("clue", Tag.String("sharpness"))]), row([("cost", Tag.Int(1)), ("enchantments", sharp.copy()), ("clue", Tag.Int(1))]),
+                    row([("cost", Tag.Int(1)), ("enchantments", sharp.copy()), ("clue", Tag.String("sharpness")), ("clue_level", Tag.Int(0))]), row([("cost", Tag.Int(1)), ("enchantments", sharp.copy()), ("more", Tag.Int(1))]),
+                ] { refused(ctx, "offers", Tag.List([good.copy(), good.copy(), bad.copy()]), STATUS_BAD_ARGUMENT) }
+                for bad in [
+                    row([("cost", Tag.Int(1)), ("enchantments", row([("minecraft:nothing", Tag.Int(1))]))]),
+                    row([("cost", Tag.Int(1)), ("enchantments", sharp.copy()), ("clue", Tag.String("nothing")), ("clue_level", Tag.Int(1))]),
+                ] { refused(ctx, "offers", Tag.List([bad.copy(), good.copy(), good.copy()]), STATUS_NOT_FOUND) }
+                for n in [-1, 3] {
+                    let err(wrong) = table.set_offer(ctx, n, Offer.new(0, [])) else panic("took offer {n}")
+                    let err(asked) = table.offer(n) else panic("gave offer {n}")
+                    assert(wrong.code == STATUS_BAD_ARGUMENT and asked.code == STATUS_BAD_ARGUMENT)
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+@on("enchanting_apply", priority: Priority.Early)
+pub fn enchant(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = (try Rule.of(ctx)).text
+    if rule == "quiet" { return }
+    var work = try TableEnchant.read(e)
+    let who = try ctx.player_name(work.player)
+    let pos = work.pos else panic("no table")
+    let item = try work.item(ctx)
+    let clue = if let (id, level) = work.clue { "{id[10..]} {level}" } else { String("-") }
+    try ctx.log(LOG_LEVEL_INFO, "scribe {who} {pos.x}, {item.amount()} {item.item_id()[10..]}, {work.button}: {work.cost} {clue} = {listed(work.enchantments())} for {work.levels()} and {work.lapis()}")
+    for word in rule.split_whitespace() {
+        let (key, value) = word.split_once("=") ?? (word.copy(), String())
+        let parts = value.split(",")
+        match key {
+            "take" => {
+                try work.set_levels(ctx, number(parts[0].copy()))
+                try work.set_lapis(ctx, number(parts[1].copy()))
+            },
+            "put" => try work.set_enchantments(ctx, levels(value.copy())),
+            "with" => { for (id, level) in levels(value.copy()) { try work.enchant(ctx, id.copy(), level) } },
+            "swap" => try work.set_item(ctx, try made(value.copy())),
+            "stop" => try TableEnchant.refuse(ctx),
+            "trip" => fail AbiError { code: STATUS_CONFLICT },
+            "exit" => try leave(ctx, work.player),
+            "mode" => try ctx.player_set_game_mode(work.player, u32.wrap(number(value.copy()))),
+            "reseed" => try ctx.player_set_enchantment_seed(work.player, number(value.copy())),
+            "wrong" => {
+                for field in ["button", "hint", "hint_level", "cost", "player", "pos", "nothing"] { refused(ctx, field, Tag.Int(1), if field == "nothing" { STATUS_NOT_FOUND } else { STATUS_DENIED }) }
+                for field in ["levels", "lapis"] { for bad in [Tag.Int(-1), Tag.Long(1), Tag.End] { refused(ctx, field, bad, STATUS_BAD_ARGUMENT) } }
+                for bad in [Tag.Int(1), row([("sharpness", Tag.Int(0))]), row([("sharpness", Tag.Int(256))]), row([("sharpness", Tag.String("1"))])] { refused(ctx, "enchantments", bad, STATUS_BAD_ARGUMENT) }
+                refused(ctx, "enchantments", row([("minecraft:nothing", Tag.Int(1))]), STATUS_NOT_FOUND)
+                for (id, count) in [("minecraft:nothing", 1), ("minecraft:stone", 0), ("minecraft:stone", 2), ("minecraft:air", 1)] { refused(ctx, "item", row([("id", Tag.String(String(id))), ("count", Tag.Int(count))]), STATUS_BAD_ARGUMENT) }
+            },
+            _ => {},
+        }
+    }
+}
+"#
+
+const CAPABILITIES: str = "\"commands\", \"events\", \"persistence\", \"player_admin\", \"virtual\", \"world_write\""
+const GRANTS: str = "[plugins.scribe]\ngrant = [\"persistence\", \"player_admin\", \"virtual\", \"world_write\"]\n[plugins.reader]\ngrant = [\"persistence\", \"player_admin\", \"virtual\", \"world_write\"]\n[plugins.witness]\ngrant = [\"persistence\", \"player_admin\", \"virtual\", \"world_write\"]\n"
+// What vanilla's table offers and gives, by `unmodified`, as it was before plugins had a say in it.
+const VANILLA: str = #"
+diamond_sword 0: 4 bane_of_arthropods 1 | 11 bane_of_arthropods 2 | 30 unbreaking 3 = bane_of_arthropods 1, 59, 4, -478317664
+diamond_sword 1: 8 smite 1 | 15 unbreaking 2 | 30 bane_of_arthropods 4 = unbreaking 2, 58, 3, -264871831
+diamond_sword 2: 6 smite 1 | 13 bane_of_arthropods 2 | 30 knockback 2 = knockback 2, 57, 2, -1341378243
+book 2: 7 piercing 1 | 17 lunge 2 | 30 depth_strider 3 = depth_strider 3, 57, 2, 1377867549
+golden_chestplate 2: 7 blast_protection 2 | 15 unbreaking 2 | 30 protection 4 = protection 4 + thorns 2 + unbreaking 3, 57, 2, 263232037
+bow 1: 9 power 1 | 13 power 2 | 30 power 4 = power 2, 58, 3, 1429022887
+fishing_rod 0: 6 unbreaking 1 | 17 luck_of_the_sea 1 | 30 luck_of_the_sea 3 = unbreaking 1, 59, 4, 598072447
+stick 0: 0 - | 0 - | 0 - = , 60, 5, 598072447
+"#
+const TABLE: BlockPos = BlockPos { x: 2, y: -60, z: 4 }
+const LAPIS: str = "lapis_lazuli"
+
+fn heard(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else return []
+    return lines(d.host.take_notices())
+}
+
+fn lines(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => {
+                assert(f.message.contains("(conflict)"), "{f.handler}: {f.message}")
+                out.push("fault in {f.handler}")
+            },
+            _ => {},
+        }
+    }
+    return out
+}
+
+// The number `said` ends with.
+fn number(said: String) -> i32 {
+    let words = said.split_whitespace()
+    return i32.parse(words[words.len() - 1])!
+}
+
+// The offers a plugin told of: what the client shows of each, and everything it gives.
+fn offers_in(line: String) -> List<(String, String)> {
+    let (_, told) = line.split_once(": ") ?? panic("no offers in {line}")
+    var out = List<(String, String)>()
+    for row in told.split(" | ") {
+        let (shown, gives) = row.split_once(" =") ?? panic("no offer in {row}")
+        out.push((shown.replace("hidden", "-"), gives.trim().copy()))
+    }
+    return out
+}
+
+struct Bench {
+    c: MenuClient
+    at: BlockPos = TABLE
+    trace: List<String> = List<String>()
+    sequence: i32 = 1
+}
+
+impl Bench {
+    fn rule(mut self, rig: mut Rig, id: str, text: str) {
+        let said = answer(mut rig, "{id} {text}")
+        assert(said.contains("done."), "{id} {text}: {said}")
+        self.trace.extend(heard(mut rig))
+    }
+
+    // What the plugins said since they were last asked.
+    fn said(mut self, rig: mut Rig) -> List<String> {
+        let got = heard(mut rig)
+        self.trace.extend(got.copy())
+        return got
+    }
+
+    // The last thing said that starts with `who`.
+    fn last(mut self, rig: mut Rig, who: str) -> String {
+        let got = self.said(mut rig)
+        for i in 0..got.len() { if got[got.len() - 1 - i].starts_with(who) { return got[got.len() - 1 - i].copy() } }
+        panic("{who} said nothing: {got.join(" | ")}")
+    }
+
+    // The table opened by a player with nothing but `item`, `lapis` and `levels`, then both put in,
+    // the lapis lazuli first.
+    fn work(mut self, rig: mut Rig, item: str, lapis: i32, levels: i32) {
+        let who = rig.clients[self.c.at].name.copy()
+        self.c.close(mut rig)
+        rig.console("clear {who}")
+        rig.console("xp set {who} {levels} levels")
+        rig.console("xp set {who} 0 points")
+        if lapis > 0 { rig.console("give {who} {LAPIS} {lapis}") }
+        rig.console("give {who} {item}")
+        self.c.open(mut rig, self.at, ENCHANTMENT_MENU, 2, self.sequence)
+        self.sequence += 1
+        if lapis > 0 {
+            self.c.pick(mut rig, LAPIS)
+            self.c.settle(mut rig)
+            self.c.click(mut rig, 1)
+            self.c.settle(mut rig)
+        }
+        self.c.pick(mut rig, match item.split_once("[") { some((id, _)) => id.copy(), none => String(item) })
+        self.c.settle(mut rig)
+        _ = self.said(mut rig)
+        self.c.click(mut rig, 0)
+        self.c.settle(mut rig)
+        assert(self.c.level == levels, "{levels} levels, shown {self.c.level}")
+    }
+
+    // The client shows what `who` was told last.
+    fn agree(mut self, rig: mut Rig, who: str, what: str) -> List<(String, String)> {
+        let rows = offers_in(self.last(mut rig, who))
+        self.shows([rows[0].0.copy(), rows[1].0.copy(), rows[2].0.copy()], what)
+        return rows
+    }
+
+    fn shows(self, want: List<String>, what: str) {
+        let shown = self.c.offers()
+        assert(shown == want, "{what}: expected {want.join(" | ")}, shown {shown.join(" | ")}")
+    }
+
+    fn seed(self, rig: mut Rig) -> i32 {
+        let who = rig.clients[self.c.at].name.copy()
+        return number(answer(mut rig, "data get entity {who} XpSeed"))
+    }
+
+    // Presses an offer that gives `gives`, for `levels` and `lapis`, and checks that all of it
+    // happened, once.
+    fn press(mut self, rig: mut Rig, button: i32, gives: String, levels: i32, lapis: i32, what: String) {
+        let (level, there, seed) = (self.c.level, self.c.count(1), self.seed(mut rig))
+        assert(self.c.press(mut rig, button), "{what}: the client doesn't let them press {button}")
+        self.c.settle(mut rig)
+        assert(self.c.enchantments(0) == gives, "{what}: expected {gives}, got {self.c.shows(0)}")
+        assert(self.c.level == level - levels, "{what}: {level} levels to {self.c.level}, not {levels} fewer")
+        assert(self.c.count(1) == there - lapis, "{what}: {there} lapis lazuli to {self.c.count(1)}, not {lapis} fewer")
+        assert(self.seed(mut rig) != seed, "{what}: the seed stayed")
+        self.same(mut rig, what)
+    }
+
+    // Presses an offer, whatever the client makes of it, and checks that nothing happened.
+    fn dead(mut self, rig: mut Rig, button: i32, what: str) {
+        let (item, level, there, seed) = (self.c.shows(0), self.c.level, self.c.count(1), self.seed(mut rig))
+        let offers = self.c.offers()
+        self.c.force(mut rig, button)
+        self.c.settle(mut rig)
+        assert(self.c.shows(0) == item and self.c.level == level and self.c.count(1) == there, "{what} took something: {self.c.shows(0)}, {self.c.level} levels, {self.c.count(1)} lapis lazuli")
+        assert(self.seed(mut rig) == seed, "{what}: the seed changed")
+        self.shows(offers, what)
+    }
+
+    // The client has what the server has: as the table's opened anew, both stacks are back and
+    // nothing else is.
+    fn same(mut self, rig: mut Rig, what: String) {
+        let (item, lapis, level) = (self.c.shows(0), self.c.count(1), self.c.level)
+        self.c.close(mut rig)
+        self.c.open(mut rig, self.at, ENCHANTMENT_MENU, 2, self.sequence)
+        self.sequence += 1
+        let bag = self.c.bag()
+        assert(item == "-" or bag.contains(item), "{what}: no {item} in {bag.join(" ")}")
+        assert(lapis == 0 or bag[usize.wrap(self.c.find(LAPIS)) - 2].contains("{lapis}"), "{what}: not {lapis} lapis lazuli in {bag.join(" ")}")
+        let who = rig.clients[self.c.at].name.copy()
+        let level_there = number(answer(mut rig, "data get entity {who} XpLevel"))
+        assert(level_there == level, "{what}: {level} levels shown, {level_there} there")
+    }
+}
+
+fn no_offers() -> List<String> { return ["0 -", "0 -", "0 -"] }
+
+fn offered(b: mut Bench, rig: mut Rig) {
+    // Nothing changed, by two that look: what's shown is what's given, by every button.
+    b.rule(mut rig, "scribe", "look")
+    b.rule(mut rig, "reader", "look")
+    for button in 0..3 {
+        b.work(mut rig, "diamond_sword", 5, 60)
+        let rows = b.agree(mut rig, "reader", "vanilla's")
+        let (shown, gives) = rows[usize.wrap(button)].copy()
+        let (_, clue) = shown.split_once(" ")!
+        assert(gives.contains(clue), "a clue that isn't given: {shown} of {gives}")
+        let old = b.c.offers()
+        b.press(mut rig, button, gives, button + 1, button + 1, "vanilla's")
+        let said = b.said(mut rig)
+        assert(said.contains("reader Steve 2, 1 diamond_sword, {button}: {old[usize.wrap(button)]} = {gives} for {button + 1} and {button + 1}"), "vanilla's: {said.join(" | ")}")
+    }
+    b.work(mut rig, "book", 5, 60)
+    let books = b.agree(mut rig, "reader", "a book")
+    b.press(mut rig, 2, books[2].1, 3, 3, "a book")
+    assert(b.c.bag().join(" ").contains("enchanted_book"), "a book stayed one: {b.c.bag().join(" ")}")
+
+    // One offer changed gives what it says, and the others what they did.
+    b.rule(mut rig, "scribe", "offer=1,7,sharpness*10+minecraft:unbreaking*5")
+    for button in [1, 2] {
+        b.work(mut rig, "diamond_sword", 5, 60)
+        let rows = b.agree(mut rig, "reader", "a changed offer")
+        assert(rows[1].0 == "7 sharpness 10" or rows[1].0 == "7 unbreaking 5", "a changed offer's clue: {rows[1].0}")
+        assert(rows[1].1 == "sharpness 10 + unbreaking 5", "a changed offer: {rows[1].1}")
+        b.press(mut rig, button, rows[usize.wrap(button)].1, button + 1, button + 1, "a changed offer")
+    }
+    // The client's own checks hold: level 6 isn't enough for 7.
+    b.work(mut rig, "diamond_sword", 5, 6)
+    assert(not b.c.press(mut rig, 1), "the client took 6 levels for 7")
+    b.dead(mut rig, 1, "too few levels")
+    b.work(mut rig, "diamond_sword", 1, 60)
+    b.dead(mut rig, 1, "too little lapis lazuli")
+
+    // A clue goes along with what's given, unless it's changed itself.
+    for (rule, clue, gives) in [
+        ("give=2,looting*3", "looting 3", "looting 3"), ("give=2,looting*3 cost=0,9", "looting 3", "looting 3"),
+        ("give=2,looting*3 clue=2,mending*1", "mending 1", "looting 3"), ("give=2,looting*3 clue=2,mending*1 cost=2,12", "mending 1", "looting 3"),
+        ("give=2,looting*3 hide=2", "-", "looting 3"), ("give=2,looting*3 hide=2 cost=2,12 cost=0,3", "-", "looting 3"), ("give=2,looting*3 hide=2 any=2", "looting 3", "looting 3"),
+        ("give=2,looting*3 give=2,looting*7", "looting 7", "looting 7"), ("give=2,looting*3+mending*1 add=2,looting*0", "mending 1", "mending 1"),
+    ] {
+        b.rule(mut rig, "scribe", rule)
+        b.work(mut rig, "diamond_sword", 5, 60)
+        let rows = b.agree(mut rig, "reader", rule)
+        assert(rows[2].0.ends_with(" {clue}") and rows[2].1 == gives, "{rule}: {rows[2].0} of {rows[2].1}")
+        b.press(mut rig, 2, gives, 3, 3, rule)
+    }
+    // As it does where a second plugin changes what the first gave.
+    b.rule(mut rig, "scribe", "give=2,looting*3")
+    for (rule, clue) in [("give=2,looting*8", "looting 8"), ("give=2,mending*1", "mending 1"), ("cost=2,3", "looting 3")] {
+        b.rule(mut rig, "reader", rule)
+        b.work(mut rig, "diamond_sword", 5, 60)
+        assert(b.c.offers()[2].ends_with(" {clue}"), "{rule}: {b.c.offers().join(" | ")}")
+        b.press(mut rig, 2, clue, 3, 3, rule)
+    }
+    b.rule(mut rig, "reader", "look")
+
+    // Vanilla enchants no stick and no dirt. The client clears its offers as either goes in, so the
+    // same ones go out again.
+    b.rule(mut rig, "scribe", "look")
+    b.work(mut rig, "stick", 5, 60)
+    let plain = b.last(mut rig, "scribe")
+    assert(plain.contains(", 1 stick, not enchantable, 32 shelves, 5 lapis, "), plain)
+    b.shows(no_offers(), "a stick")
+    b.dead(mut rig, 0, "a stick")
+    b.rule(mut rig, "scribe", "offer=0,5,sharpness*3")
+    b.work(mut rig, "stick", 5, 60)
+    b.shows(["5 sharpness 3", "0 -", "0 -"], "a stick's offer")
+    rig.console("give Steve dirt")
+    b.c.settle(mut rig)
+    b.c.pick(mut rig, "dirt")
+    b.c.click(mut rig, 0)
+    b.shows(no_offers(), "the client's own")
+    b.c.settle(mut rig)
+    b.shows(["5 sharpness 3", "0 -", "0 -"], "dirt's offer")
+    b.c.click(mut rig, 37)
+    b.c.settle(mut rig)
+    b.press(mut rig, 0, "sharpness 3", 1, 1, "dirt")
+    // Enchanted again, it keeps the higher level and gains what it hadn't.
+    b.rule(mut rig, "scribe", "offer=2,9,sharpness*2+looting*1")
+    b.work(mut rig, "diamond_sword[enchantments=\{sharpness:4\}]", 5, 60)
+    b.press(mut rig, 2, "looting 1 + sharpness 4", 3, 3, "an enchanted sword")
+
+    // No offers, one by one or all at once.
+    b.rule(mut rig, "scribe", "drop=0")
+    b.work(mut rig, "diamond_sword", 5, 60)
+    assert(b.agree(mut rig, "reader", "one taken away")[0].0 == "0 -")
+    b.dead(mut rig, 0, "an offer taken away")
+    b.rule(mut rig, "scribe", "refuse")
+    b.work(mut rig, "diamond_sword", 5, 60)
+    b.shows(no_offers(), "cancelled")
+    for button in 0..3 { b.dead(mut rig, button, "cancelled") }
+    // An offer that gives nothing does nothing, as vanilla's.
+    b.rule(mut rig, "scribe", "offer=0,5,")
+    b.work(mut rig, "diamond_sword", 5, 60)
+    assert(b.c.offers()[0] == "5 -", "an empty offer: {b.c.offers()[0]}")
+    _ = b.said(mut rig)
+    b.dead(mut rig, 0, "an empty offer")
+    assert(b.said(mut rig).is_empty(), "an empty offer was asked about")
+
+    // It's asked again as lapis lazuli comes and goes.
+    b.rule(mut rig, "scribe", "look")
+    b.work(mut rig, "diamond_sword", 5, 60)
+    _ = b.said(mut rig)
+    b.c.click(mut rig, 1, 1)
+    b.c.settle(mut rig)
+    assert(b.last(mut rig, "scribe").contains(", 2 lapis, "), "half the lapis lazuli taken")
+    b.c.click(mut rig, 37)
+    b.c.settle(mut rig)
+
+    b.rule(mut rig, "scribe", "bad")
+    b.work(mut rig, "diamond_sword", 5, 60)
+    let kept = b.agree(mut rig, "reader", "refused values")
+    b.press(mut rig, 0, kept[0].1, 1, 1, "refused values")
+    b.rule(mut rig, "scribe", "offer=0,5,sharpness*10 fault")
+    b.work(mut rig, "diamond_sword", 5, 60)
+    let after = b.agree(mut rig, "reader", "a fault")
+    assert(not after[0].1.contains("10"), "a fault kept its offer: {after[0].1}")
+    b.press(mut rig, 0, after[0].1, 1, 1, "a fault")
+    b.rule(mut rig, "scribe", "leave")
+    b.work(mut rig, "diamond_sword", 5, 60)
+    rig.tick_n(2)
+    for (item, count) in [("diamond_sword", 1), (LAPIS, 5)] { assert(answer(mut rig, "clear Steve {item} 0").contains("{count}"), "{item} was lost to another menu") }
+    b.rule(mut rig, "scribe", "quiet")
+}
+
+fn enchanted(b: mut Bench, rig: mut Rig) {
+    // Refused: nothing's taken, and the same offers are there for the next press.
+    b.rule(mut rig, "scribe", "stop")
+    b.rule(mut rig, "reader", "look")
+    b.work(mut rig, "diamond_sword", 5, 60)
+    let rows = b.agree(mut rig, "reader", "refused")
+    for button in 0..3 { b.dead(mut rig, button, "refused") }
+    b.rule(mut rig, "scribe", "look")
+    b.press(mut rig, 2, rows[2].1, 3, 3, "after it's refused")
+
+    // What it takes, and nothing at all where there's too little for it.
+    for (rule, levels, lapis) in [("take=5,1", 5, 1), ("take=0,0", 0, 0), ("take=60,5", 60, 5)] {
+        b.rule(mut rig, "scribe", rule)
+        b.work(mut rig, "diamond_sword", 5, 60)
+        let want = b.agree(mut rig, "reader", rule)
+        b.press(mut rig, 2, want[2].1, levels, lapis, rule)
+    }
+    for rule in ["take=61,1", "take=1,6"] {
+        b.rule(mut rig, "scribe", rule)
+        b.work(mut rig, "diamond_sword", 5, 60)
+        b.dead(mut rig, 2, rule)
+    }
+
+    // Creative as it's enchanted, a player has nothing of theirs used up. In survival by then, they
+    // pay, and need what it takes.
+    for (from, rule, had, left) in [("survival", "mode=1", 5, 5), ("survival", "mode=1 take=3,6", 5, 5), ("creative", "mode=0", 5, 2), ("creative", "mode=0", 1, 1)] {
+        rig.console("gamemode {from} Steve")
+        b.rule(mut rig, "scribe", rule)
+        b.work(mut rig, "diamond_sword", had, 60)
+        b.c.force(mut rig, 2)
+        b.c.settle(mut rig)
+        let took = b.c.enchantments(0) != ""
+        assert(took == (had == 5) and b.c.count(1) == left and b.c.level == (if took { 57 } else { 60 }), "{from}, {rule} with {had}: {b.c.shows(0)}, {b.c.count(1)}, {b.c.level}")
+        b.trace.extend(heard(mut rig))
+    }
+    rig.console("gamemode survival Steve")
+
+    // What's put on, and on what.
+    for (rule, item, gives, now) in [
+        ("put=mending*1", "diamond_sword", "mending 1", "diamond_sword"), ("put=mending*1 with=looting*30", "diamond_sword", "looting 30 + mending 1", "diamond_sword"),
+        ("put=mending*1+looting*2 with=mending*0", "diamond_sword", "looting 2", "diamond_sword"), ("put=mending*1 swap=minecraft:golden_sword*1", "diamond_sword", "mending 1", "golden_sword"),
+        ("put=", "diamond_sword", "", "diamond_sword"), ("put= swap=minecraft:emerald*1", "diamond_sword", "", "emerald"),
+        ("put=mending*1", "book", "mending 1", "enchanted_book"), ("put=", "book", "", "book"),
+    ] {
+        b.rule(mut rig, "scribe", rule)
+        b.work(mut rig, item, 5, 60)
+        b.press(mut rig, 1, gives, 2, 2, "{rule} on a {item}")
+        assert(b.c.bag().join(" ").contains("\"minecraft:{now}\""), "{rule} on a {item}: no {now} in {b.c.bag().join(" ")}")
+    }
+
+    // The second plugin sees what the first left and has the last word.
+    b.rule(mut rig, "scribe", "put=mending*1 take=4,4 offer=0,5,sharpness*10")
+    b.rule(mut rig, "reader", "with=looting*3 cost=0,6")
+    b.work(mut rig, "diamond_sword", 5, 60)
+    assert(b.c.offers()[0] == "6 sharpness 10", "two plugins: {b.c.offers()[0]}")
+    b.press(mut rig, 0, "looting 3 + mending 1", 4, 4, "two plugins")
+    let said = b.said(mut rig)
+    assert(said.contains("reader Steve 2, 1 diamond_sword, 0: 6 sharpness 10 = mending 1 for 4 and 4"), "two plugins: {said.join(" | ")}")
+    b.rule(mut rig, "reader", "look")
+
+    // In creative the levels are taken all the same, as vanilla does, down to none, and no lapis
+    // lazuli.
+    rig.console("gamemode creative Steve")
+    b.c.infinite = true
+    for (rule, levels, lapis, taken) in [("look", 5, 0, 3), ("take=100,2", 5, 4, 5)] {
+        b.rule(mut rig, "scribe", rule)
+        b.work(mut rig, "diamond_sword", lapis, levels)
+        let want = b.agree(mut rig, "reader", "in creative")
+        b.press(mut rig, 2, want[2].1, taken, 0, "in creative")
+    }
+    rig.console("gamemode survival Steve")
+    b.c.infinite = false
+
+    b.rule(mut rig, "scribe", "wrong")
+    b.work(mut rig, "diamond_sword", 5, 60)
+    let kept = b.agree(mut rig, "reader", "refused values")
+    b.press(mut rig, 2, kept[2].1, 3, 3, "refused values")
+    b.rule(mut rig, "scribe", "put=mending*1 take=9,1 trip")
+    b.work(mut rig, "diamond_sword", 5, 60)
+    let after = b.agree(mut rig, "reader", "a fault")
+    b.press(mut rig, 2, after[2].1, 3, 3, "a fault")
+    b.rule(mut rig, "scribe", "exit")
+    b.work(mut rig, "diamond_sword", 5, 60)
+    let seed = b.seed(mut rig)
+    b.c.force(mut rig, 2)
+    rig.tick_n(3)
+    b.c.pump(mut rig)
+    assert(b.c.level == 60 and b.seed(mut rig) == seed, "leaving for another menu took levels")
+    for (item, count) in [("diamond_sword", 1), (LAPIS, 5)] { assert(answer(mut rig, "clear Steve {item} 0").contains("{count}"), "{item} was lost to another menu") }
+    b.trace.extend(heard(mut rig))
+    b.rule(mut rig, "scribe", "quiet")
+    b.rule(mut rig, "reader", "quiet")
+}
+
+// A seed set is the player's, and their open table's on the next tick. It's asked about once more
+// for it, not without end.
+fn seeds(b: mut Bench, rig: mut Rig) {
+    b.rule(mut rig, "scribe", "seed=1234")
+    b.work(mut rig, "diamond_sword", 5, 60)
+    rig.tick_n(5)
+    b.c.settle(mut rig)
+    let said = b.said(mut rig)
+    assert(said.len() == 2 and said[1].contains("seed 1234:"), "a seed set: {said.join(" | ")}")
+    let rows = offers_in(said[1])
+    b.shows([rows[0].0.copy(), rows[1].0.copy(), rows[2].0.copy()], "a seed set")
+    assert(b.seed(mut rig) == 1234)
+    b.rule(mut rig, "scribe", "look")
+    b.press(mut rig, 2, rows[2].1, 3, 3, "a seed set")
+    // The same seed gives the same offers.
+    b.rule(mut rig, "scribe", "seed=1234")
+    b.work(mut rig, "diamond_sword", 5, 60)
+    rig.tick_n(2)
+    b.c.settle(mut rig)
+    b.shows([rows[0].0.copy(), rows[1].0.copy(), rows[2].0.copy()], "the same seed")
+    b.trace.extend(heard(mut rig))
+
+    // A handler that sets another each time is asked once more and no further, and the offers it
+    // left then are what's given.
+    b.rule(mut rig, "scribe", "next")
+    b.rule(mut rig, "reader", "look")
+    b.work(mut rig, "diamond_sword", 5, 60)
+    rig.tick_n(3)
+    _ = b.said(mut rig)
+    rig.tick_n(10)
+    b.c.settle(mut rig)
+    let asked = b.said(mut rig)
+    assert(asked.is_empty(), "another seed each time was asked about for ever: {asked.join(" | ")}")
+    b.c.click(mut rig, 1, 1)
+    rig.tick_n(10)
+    b.c.settle(mut rig)
+    let last = heard(mut rig)
+    assert(last.len() == 4, "another seed each time: {last.join(" | ")}")
+    let left = offers_in(last[3])
+    b.shows([left[0].0.copy(), left[1].0.copy(), left[2].0.copy()], "another seed each time")
+    b.trace.extend(last)
+    b.press(mut rig, 1, left[1].1, 2, 2, "another seed each time")
+    b.rule(mut rig, "reader", "quiet")
+
+    // One set as an item's enchanted stays, the player's already or not: there's none drawn over it.
+    b.rule(mut rig, "scribe", "seed=77")
+    b.work(mut rig, "diamond_sword", 5, 60)
+    b.rule(mut rig, "scribe", "reseed=1234")
+    for old in [77, 1234] {
+        b.work(mut rig, "diamond_sword", 5, 60)
+        assert(b.seed(mut rig) == old, "before one's set: {b.seed(mut rig)}, not {old}")
+        b.c.force(mut rig, 0)
+        b.c.settle(mut rig)
+        assert(b.c.enchantments(0) != "" and b.c.level == 59, "one set as it's enchanted: {b.c.shows(0)}, {b.c.level}")
+        assert(b.seed(mut rig) == 1234, "one set as it's enchanted became {b.seed(mut rig)}")
+        b.trace.extend(heard(mut rig))
+    }
+    b.work(mut rig, "diamond_sword", 5, 60)
+    b.shows([rows[0].0.copy(), rows[1].0.copy(), rows[2].0.copy()], "one set as another was enchanted")
+
+    // One set just before a press reaches the server: what it was pressed for isn't what it'd give,
+    // so nothing's done till the new offers have been shown.
+    for (slot, rule) in [(1, "swing=1"), (2, "swing=2"), (3, "swing=3"), (4, "swing=4")] {
+        b.rule(mut rig, "scribe", rule)
+        b.work(mut rig, "diamond_sword", 5, 60)
+        rig.send(b.c.at, packet(ServerboundSetCarriedItem { slot: i16.wrap(slot) }, State.Play))
+        b.c.force(mut rig, 2)
+        b.c.settle(mut rig)
+        assert(b.c.enchantments(0) == "" and b.c.level == 60 and b.c.count(1) == 5 and b.seed(mut rig) == slot, "a press for old offers: {b.c.shows(0)}, {b.c.level}, {b.seed(mut rig)}")
+        b.trace.extend(heard(mut rig))
+        b.rule(mut rig, "reader", "look")
+        b.work(mut rig, "diamond_sword", 5, 60)
+        let now = b.agree(mut rig, "reader", rule)
+        b.rule(mut rig, "reader", "quiet")
+        b.press(mut rig, 2, now[2].1, 3, 3, rule)
+    }
+    rig.send(b.c.at, packet(ServerboundSetCarriedItem { slot: 0 }, State.Play))
+    b.trace.extend(heard(mut rig))
+    b.rule(mut rig, "scribe", "quiet")
+}
+
+// What a table offers for some items and gives for them, a line for each: the offers, what the
+// button put on, the levels left of 60 and of 5 lapis lazuli, and the seed after.
+fn unmodified(b: mut Bench, rig: mut Rig) -> String {
+    var out = List<String>()
+    for (item, button) in [("diamond_sword", 0), ("diamond_sword", 1), ("diamond_sword", 2), ("book", 2), ("golden_chestplate", 2), ("bow", 1), ("fishing_rod", 0), ("stick", 0)] {
+        b.work(mut rig, item, 5, 60)
+        let offers = b.c.offers()
+        b.c.force(mut rig, button)
+        b.c.settle(mut rig)
+        out.push("{item} {button}: {offers.join(" | ")} = {b.c.enchantments(0)}, {b.c.level}, {b.c.count(1)}, {b.seed(mut rig)}")
+        b.trace.extend(heard(mut rig))
+    }
+    return out.join("\n")
+}
+
+fn as_before(got: String, what: str) {
+    let (now, then) = (got.split("\n"), VANILLA.trim().split("\n"))
+    for i in 0..now.len().min(then.len()) { assert(now[i] == then[i], "{what}: {now[i]}, not {then[i]}") }
+    assert(now.len() == then.len(), "{what}: {now.len()} lines, not {then.len()}")
+}
+
+// Disabled as it faults over someone else's table, a plugin has no more say in the one that's open:
+// it offers what it offers without it.
+fn disabled(b: mut Bench, rig: mut Rig) {
+    var kai = joined(mut rig, "Kai", 16)
+    b.rule(mut rig, "scribe", "offer=0,9,looting*9 drop=1 drop=2")
+    b.work(mut rig, "stick", 5, 30)
+    b.shows(["9 looting 9", "0 -", "0 -"], "before it's disabled")
+    b.rule(mut rig, "scribe", "fault")
+    for _ in 0..5 {
+        if not runs(rig, "scribe") { break }
+        kai.work(mut rig, "diamond_sword", 5, 30)
+        b.trace.extend(kai.trace.copy())
+        kai.trace = []
+    }
+    assert(not runs(rig, "scribe"), "its faults never disabled it")
+    rig.tick()
+    b.c.settle(mut rig)
+    b.shows(no_offers(), "once it's disabled")
+    b.dead(mut rig, 0, "once it's disabled")
+    kai.c.settle(mut rig)
+    let (_, clue) = kai.c.offers()[2].split_once(" ")!
+    assert(kai.c.press(mut rig, 2), "once it's disabled: {kai.c.offers().join(" | ")}")
+    kai.c.settle(mut rig)
+    assert(kai.c.enchantments(0).contains(clue) and kai.c.level == 27 and kai.c.count(1) == 2, "once it's disabled: {clue}, {kai.c.shows(0)}, {kai.c.level}")
+    b.trace.extend(heard(mut rig))
+}
+
+fn runs(rig: Rig, id: str) -> bool {
+    return rig.server.driver.value!.host.plugins.any(|p| p.manifest.id == id and p.enabled)
+}
+
+// Each thing a player does at a table, as it goes without plugins: every menu packet it brings.
+fn plain_menus(b: mut Bench, rig: mut Rig) -> String {
+    for button in 0..3 {
+        b.work(mut rig, "diamond_sword", 5, 60)
+        b.c.force(mut rig, button)
+        b.c.settle(mut rig)
+        b.c.force(mut rig, 0)
+        b.c.click(mut rig, 0, 0, QUICK_MOVE)
+        b.c.settle(mut rig)
+    }
+    b.work(mut rig, "book", 5, 60)
+    b.c.click(mut rig, 1, 1)
+    b.c.settle(mut rig)
+    b.c.force(mut rig, 2)
+    b.c.force(mut rig, 1)
+    b.c.settle(mut rig)
+    b.c.click(mut rig, 37)
+    b.c.settle(mut rig)
+    for (item, lapis, levels) in [("stick", 5, 60), ("diamond_sword[enchantments=\{sharpness:1\}]", 5, 60), ("diamond_sword", 0, 60), ("diamond_sword", 5, 2), ("bow", 3, 30)] {
+        b.work(mut rig, item, lapis, levels)
+        for button in [2, 1, 3, -1] { b.c.force(mut rig, button) }
+        b.c.settle(mut rig)
+    }
+    rig.console("gamemode creative Steve")
+    b.work(mut rig, "diamond_sword", 0, 1)
+    b.c.force(mut rig, 2)
+    b.c.settle(mut rig)
+    rig.console("gamemode survival Steve")
+    var out = List<String>()
+    for (name, body) in b.c.raw { out.push("{name} {body}") }
+    return out.join("\n")
+}
+
+fn settled_in(rig: mut Rig) -> Bench {
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule send_command_feedback false")
+    return joined(mut rig, "Steve", 0)
+}
+
+fn joined(rig: mut Rig, name: str, x: i32) -> Bench {
+    let at = rig.join(String(name))
+    rig.clients[at].play_bytes = some([])
+    rig.console("gamemode survival {name}")
+    rig.console("tp {name} {x}.5 -60 0.5")
+    rig.accept_pending(at)
+    rig.tick_n(2)
+    // Its table, with a bookshelf wherever one reaches it.
+    rig.console("fill {x} -60 2 {x + 4} -59 6 bookshelf")
+    rig.console("fill {x + 1} -60 3 {x + 3} -59 5 air")
+    rig.console("setblock {x + 2} -60 4 enchanting_table")
+    return Bench { c: MenuClient.new(at, load_vanilla_data()), at: BlockPos { x: x + 2, y: -60, z: 4 } }
+}
+
+// Without plugins the same packets go out as with two that look and change nothing.
+fn without(dir: String) {
+    let net = Net.new()!
+    let server = open_server_on(load_vanilla_data(), Link.live(net), join(dir.copy(), "bare"), true)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    var b = settled_in(mut rig)
+    let got = plain_menus(mut b, mut rig).split("\n")
+    let want = read_text(join(dir, "plain"))!!.split("\n")
+    for i in 0..got.len().min(want.len()) { assert(got[i] == want[i], "packet {i}: {got[i]} without plugins, {want[i]} with them") }
+    assert(got.len() == want.len() and got.len() > 100, "{got.len()} packets without plugins, {want.len()} with them")
+    as_before(unmodified(mut b, mut rig), "without plugins")
+    stopped(mut rig)
+}
+
+fn put(stage: String, plugins: String, version: str) {
+    let library = join(plugins.copy(), "scribe.{native_ext()}")
+    rename(library.copy(), "{library}.old{version}")!
+    copy(join(stage, "scribe.{native_ext()}"), library)!
+    write_text(join(plugins, "scribe.toml"), "id = \"scribe\"\nversion = \"{version}\"\napi_version = \"1.45\"\ncapabilities = [{CAPABILITIES}]\n")!
+}
+
+fn reload(rig: mut Rig) {
+    let said = answer(mut rig, "plugin reload scribe")
+    assert(said.contains("ready to reload"), said)
+    let start = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "scribe never reloaded")
+        rig.tick()
+        rig.wait_step()
+    }
+    rig.tick()
+}
+
+// Leaves `event`'s handler in the plugin `id` no time in this tick for the player `player`.
+fn spend(rig: mut Rig, id: str, player: u64, event: str) {
+    if let d = mut rig.server.driver.value {
+        for i in 0..d.host.plugins.len() {
+            if d.host.plugins[i].manifest.id != id { continue }
+            d.host.plugins[i].guard.client = player
+            let ms = d.host.plugins[i].guard.call_ms(Budget.Client)
+            let spent = d.host.plugins[i].guard.settle(event, Budget.Client, true, ms, some(0), none, 4900000000u64)
+            assert(ms > 0 and spent.fault == none, "spending the share faulted")
+        }
+    }
+}
+
+// Two players in regions of their own at once, an open table as its plugin's reloaded into others,
+// and handlers there was no time for. Not recorded, so the files can be changed.
+fn split(dir: String) {
+    set_workers(4)
+    let vanilla = load_vanilla_data()
+    let registries = vanilla.registries.copy()
+    var host = plugin_host(dir.copy(), ["scribe", "witness"])
+    host.bind_registries(registries)
+    let net = Net.new()!
+    var server = open_server_on(vanilla, Link.live(net), join(dir.copy(), "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    var steve = settled_in(mut rig)
+    rig.server.enable_live_actors()
+    var alex = joined(mut rig, "Alex", 1024)
+    rig.tick_n(3)
+    assert(rig.server.live_actor_count() == 2, "the world didn't split")
+    steve.work(mut rig, "diamond_sword", 5, 30)
+    alex.work(mut rig, "diamond_sword", 5, 40)
+    steve.shows(["7 looting 7", "0 -", "0 -"], "split")
+    alex.shows(["7 looting 7", "0 -", "0 -"], "split")
+    assert(alex.c.press(mut rig, 0))
+    steve.press(mut rig, 0, "looting 7", 1, 1, "split")
+    alex.c.settle(mut rig)
+    assert(alex.c.level == 39 and alex.c.count(1) == 4 and alex.c.enchantments(0) == "looting 7", "Alex: {alex.c.level} {alex.c.shows(0)}")
+
+    // Reloaded into one that offers 9, then into one that doesn't listen, the table left open. No
+    // click told the server to look again.
+    let plugins = join(dir.copy(), "plugins")
+    steve.work(mut rig, "stick", 5, 30)
+    for (stage, version, offer) in [("dearer", "1.1.0", "9 looting 9"), ("deaf", "1.2.0", "0 -")] {
+        put(join(dir.copy(), stage), plugins.copy(), version)
+        reload(mut rig)
+        steve.c.settle(mut rig)
+        steve.shows([String(offer), "0 -", "0 -"], stage)
+    }
+    put(join(dir.copy(), "dearer"), plugins, "1.3.0")
+    reload(mut rig)
+    steve.c.settle(mut rig)
+    steve.press(mut rig, 0, "looting 9", 1, 1, "after a reload")
+
+    // Its player's share of the tick spent, so that the handlers are passed over: there are no
+    // offers till they've had their say, and a press then does nothing.
+    steve.rule(mut rig, "scribe", "offer=0,9,looting*9 who")
+    steve.work(mut rig, "diamond_sword", 5, 30)
+    let player = u64.parse(steve.last(mut rig, "scribe").split_whitespace()[1])!
+    steve.c.click(mut rig, 0)
+    steve.c.settle(mut rig)
+    _ = steve.said(mut rig)
+    spend(mut rig, "scribe", player, "enchanting_prepare")
+    steve.c.click(mut rig, 0)
+    rig.tick()
+    steve.c.pump(mut rig)
+    steve.shows(no_offers(), "passed over")
+    assert(steve.said(mut rig).is_empty(), "the handler ran without time for it")
+    for _ in 0..10 {
+        rig.tick()
+        steve.c.pump(mut rig)
+        if steve.c.offers()[0] != "0 -" { break }
+    }
+    assert(steve.c.offers()[0] == "9 looting 9", "asked again: {steve.c.offers().join(" | ")}")
+    _ = steve.said(mut rig)
+    let seed = steve.seed(mut rig)
+    spend(mut rig, "scribe", player, "enchanting_apply")
+    assert(steve.c.press(mut rig, 0))
+    rig.tick()
+    steve.c.pump(mut rig)
+    assert(steve.c.enchantments(0) == "" and steve.c.level == 30 and steve.said(mut rig).is_empty(), "enchanted without its handler: {steve.c.shows(0)}")
+    assert(steve.seed(mut rig) == seed, "the seed changed without its handler")
+    // The share's paid back in a few ticks.
+    rig.tick_n(10)
+    steve.press(mut rig, 0, "looting 9", 1, 1, "asked again")
+
+    // Where one that only looks was passed over, there's nothing to ask again.
+    steve.rule(mut rig, "scribe", "offer=0,9,looting*9")
+    steve.rule(mut rig, "witness", "look")
+    steve.work(mut rig, "diamond_sword", 5, 30)
+    steve.c.click(mut rig, 0)
+    steve.c.settle(mut rig)
+    rig.tick_n(10)
+    _ = steve.said(mut rig)
+    spend(mut rig, "witness", player, "enchanting_prepare")
+    steve.c.click(mut rig, 0)
+    rig.tick_n(4)
+    steve.c.pump(mut rig)
+    let once = steve.said(mut rig)
+    assert(once.len() == 1 and once[0].starts_with("scribe Steve "), "asked again for one that looks: {once.join(" | ")}")
+    assert(steve.c.offers()[0] == "9 looting 9", "one that looks passed over: {steve.c.offers().join(" | ")}")
+    rig.tick_n(10)
+    steve.press(mut rig, 0, "looting 9", 1, 1, "one that looks passed over")
+    steve.rule(mut rig, "witness", "quiet")
+
+    // With no other plugin that listens.
+    steve.rule(mut rig, "witness", "fault")
+    for _ in 0..5 {
+        if not runs(rig, "witness") { break }
+        steve.work(mut rig, "diamond_sword", 5, 30)
+    }
+    assert(not runs(rig, "witness"), "its faults never disabled witness")
+    disabled(mut steve, mut rig)
+    stopped(mut rig)
+}
+
+fn scene(rig: mut Rig, dir: String) -> List<String> {
+    var b = settled_in(mut rig)
+    write_text(join(dir, "plain"), plain_menus(mut b, mut rig))!
+    b.rule(mut rig, "scribe", "look")
+    b.rule(mut rig, "reader", "look")
+    as_before(unmodified(mut b, mut rig), "with plugins that look")
+    offered(mut b, mut rig)
+    enchanted(mut b, mut rig)
+    seeds(mut b, mut rig)
+    disabled(mut b, mut rig)
+    return b.trace
+}
+
+fn record(dir: String) {
+    let vanilla = load_vanilla_data()
+    let registries = vanilla.registries.copy()
+    var rig = recorded_server(dir.copy(), ["scribe", "reader"], vanilla, join(dir.copy(), "world"), exists("{dir}/plugins/scribe.wasm"))
+    if let d = mut rig.server.driver.value { d.host.bind_registries(registries) }
+    let trace = scene(mut rig, dir.copy())
+    write_text(join(dir.copy(), "said"), trace.join("\n"))!
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    let vanilla = load_vanilla_data()
+    var host = plugin_host(dir.copy(), ["scribe", "reader"], replays: true, wasm: exists("{dir}/plugins/scribe.wasm"))
+    host.bind_registries(vanilla.registries.copy())
+    var server = open_server_on(vanilla, Link.replay(read(join(dir.copy(), "inputs"))!)!, join(dir.copy(), "world-{workers}"), true, false)
+    server.install_plugins(host)
+    let report = server.replay_all()
+    assert(report.same(), report.to_string())
+    let d = mut server.driver.value else panic("no plugins")
+    let got = lines(d.host.take_notices())
+    assert(got.join("\n") == read_text(join(dir, "said"))!!, "what the plugins said on {workers} workers: {got.len()}")
+    d.host.shutdown()
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_ENCHANTING_RECORD") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_ENCHANTING_REPLAY") {
+        replay(dir)
+        return
+    }
+    if let dir = variable("CALCITE_ENCHANTING_WITHOUT") {
+        without(dir)
+        return
+    }
+    if let dir = variable("CALCITE_ENCHANTING_SPLIT") {
+        split(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_ENCHANTING_FIXTURES")
+    let publish = "CALCITE_BUILD_ENCHANTING_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["scribe", "reader"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            let reader = SCRIBE.replace("scribe", "reader").replace("Priority.Early", "Priority.Late")
+            for (id, code) in [("scribe", String(SCRIBE)), ("reader", reader)] {
+                assert(build_plugin(dir.copy(), id, code, CAPABILITIES, runtime == "wasm", "1.45"), "building {id} needs calx")
+            }
+        }
+        write_text(join(dir.copy(), "plugins/capabilities.toml"), GRANTS)!
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child("plugin_enchanting", "CALCITE_ENCHANTING_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_enchanting", "CALCITE_ENCHANTING_REPLAY", dir.copy(), workers, true)
+        }
+        run_child("plugin_enchanting", "CALCITE_ENCHANTING_WITHOUT", dir.copy(), true)
+        remove_dir_all(dir)!
+        println("{runtime} enchanting tables, 1 and 4 worker replay")
+    }
+    // One plugin in three versions, for the reloads: the first is in place, the others beside it.
+    let dir = temp_dir()!
+    let deaf = SCRIBE.replace("@on(\"enchanting_prepare\"", "@on(\"player_death\"")
+    for (id, code) in [("plugins", SCRIBE.replace("= \"quiet\"\n", "= \"offer=0,7,looting*7 drop=1 drop=2\"\n")), ("dearer", SCRIBE.replace("= \"quiet\"\n", "= \"offer=0,9,looting*9 drop=1 drop=2\"\n")), ("deaf", deaf)] {
+        let made = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(id)), join(made.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(made.copy(), "scribe", code, CAPABILITIES, false, "1.45"), "building scribe needs calx")
+            if id == "plugins" {
+                let witness = SCRIBE.replace("scribe", "witness").replace("Priority.Early", "Priority.Observe")
+                assert(build_plugin(made.copy(), "witness", witness, CAPABILITIES, false, "1.45"), "building witness needs calx")
+            }
+            write_text(join(made.copy(), "plugins/capabilities.toml"), GRANTS)!
+            if published(made.copy(), publish, id) { continue }
+        }
+        copy_dir_all(join(made.copy(), "plugins"), join(dir.copy(), String(id)))!
+        remove_dir_all(made)!
+    }
+    if variable(publish) == none { run_child("plugin_enchanting", "CALCITE_ENCHANTING_SPLIT", dir) } else { remove_dir_all(dir)! }
+    println("ok")
+}

@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 44u
-#define CALCITE_V1_ABI_VERSION 0x1002cu
-#define CALCITE_V1_FN_COUNT 441u
+#define CALCITE_V1_ABI_MINOR 45u
+#define CALCITE_V1_ABI_VERSION 0x1002du
+#define CALCITE_V1_FN_COUNT 443u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -771,6 +771,11 @@ extern "C" {
 #define CALCITE_V1_EVENT_PROJECTILE_LAUNCH 83u
 #define CALCITE_V1_EVENT_RECIPE_BOOK_PLACE 84u
 #define CALCITE_V1_EVENT_PLAYER_ATTACK_BLOCK 85u
+#define CALCITE_V1_EVENT_ANVIL_PREPARE 86u
+#define CALCITE_V1_EVENT_GRINDSTONE_PREPARE 87u
+#define CALCITE_V1_EVENT_ENCHANTING_PREPARE 88u
+#define CALCITE_V1_EVENT_ENCHANTING_APPLY 89u
+#define CALCITE_V1_EVENT_SMITHING_PREPARE 90u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2380,6 +2385,8 @@ typedef struct CalciteHostV1 {
     int32_t (*entity_filter)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*event_subscribe_filtered)(void* host, uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
     int32_t (*entity_matches)(void* host, uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
+    int32_t (*player_enchantment_seed)(void* host, uint64_t ctx, uint64_t player, int32_t* out);
+    int32_t (*player_set_enchantment_seed)(void* host, uint64_t ctx, uint64_t player, int32_t seed);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4485,6 +4492,15 @@ CALCITE_V1_IMPORT("entity_filter") int32_t calcite_v1_entity_filter(uint64_t ctx
 CALCITE_V1_IMPORT("event_subscribe_filtered") int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
 /* Whether an entity, a player or not, passes a filter. (ID 440) */
 CALCITE_V1_IMPORT("entity_matches") int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
+/* Reads the seed an enchanting table makes a player's offers from. It changes each time they
+ * enchant. Pending changes are excluded. (ID 441)
+ */
+CALCITE_V1_IMPORT("player_enchantment_seed") int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
+/* Sets the seed an enchanting table makes a player's offers from, after a successful call. A table
+ * they have open makes its offers again on the next tick. The same item, seed and bookshelves
+ * always give the same offers. The seed they had already changes nothing. (ID 442)
+ */
+CALCITE_V1_IMPORT("player_set_enchantment_seed") int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

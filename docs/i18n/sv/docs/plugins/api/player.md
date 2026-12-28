@@ -1271,3 +1271,40 @@ int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 | `player` | [`handle:player`](README.md#handles) | Inloggad spelare. |
 
 Resultat: `bytes`. Suffixet som en NBT-textkomponent, eller en tom textkomponent om det inte finns något suffix.
+
+## player_enchantment_seed
+
+Läser fröet som ett förtrollningsbord gör en spelares erbjudanden av. Det ändras varje gång spelaren förtrollar. Väntande ändringar är uteslutna.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.45 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+
+Resultat: `i32`. Seeden.
+
+## player_set_enchantment_seed
+
+Sätter fröet som ett förtrollningsbord gör en spelares erbjudanden av, efter ett lyckat anrop. Ett bord som spelaren har öppet gör om sina erbjudanden vid nästa tick. Samma föremål, frö och bokhyllor ger alltid samma erbjudanden. Fröet spelaren redan hade ändrar ingenting.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.45 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `seed` | `i32` | Fröet. En spelare som sparats med 0 får ett slumpat nästa gång spelaren ansluter. |
+
+Returnerar 0 vid framgång.

@@ -1271,3 +1271,40 @@ int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 | `player` | [`handle:player`](README.md#handles) | Online player. |
 
 Result: `bytes`. The suffix as an NBT text component, or an empty text component if there is no suffix.
+
+## player_enchantment_seed
+
+Reads the seed an enchanting table makes a player's offers from. It changes each time they enchant. Pending changes are excluded.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.45 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+
+Result: `i32`. The seed.
+
+## player_set_enchantment_seed
+
+Sets the seed an enchanting table makes a player's offers from, after a successful call. A table they have open makes its offers again on the next tick. The same item, seed and bookshelves always give the same offers. The seed they had already changes nothing.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.45 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `seed` | `i32` | The seed. A player saved with 0 gets a random one when they next join. |
+
+Returns 0 on success.

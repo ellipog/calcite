@@ -64,6 +64,7 @@ import pack.vanilla.{data_path, vanilla_data}
 import pack.data.{Data}
 import pack.resources.{Resource, Resources, folder_ids, templates_now}
 import plugin.abi_v1.{EVENT_PLAYER_EXPERIENCE_GAIN, EVENT_PLAYER_LEVEL_CHANGE}
+import plugin.abi_v1.{EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANTING_PREPARE, EVENT_GRINDSTONE_PREPARE, EVENT_SMITHING_PREPARE}
 import plugin.abi_v1.{AbiHandle, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_NORMAL, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN}
 import plugin.net_hooks.{AskedChunk, ConnHooks, FrameOp, FrameResult, HandshakeInfo, InterceptStep, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
@@ -482,13 +483,13 @@ import world.brain_dump.{Names, brain_dump, held_ids}
 import world.goal_names.{debug_goals, edit_name}
 import world.goals.{Bred, GoalSelector, GoalTable, Grazed, PluginGoal, sees as line_of_sight}
 import world.mob.{GOAL_PHASE_START, GoalAnswer, GoalCalls}
-import world.enchanting_table.{bookshelves, enchantable, enchanted_with, table_offers, table_picks}
-import world.anvil.{Anvil, anvil_result, remove_component_named, repairs, valid_name}
+import world.enchanting_table.{Offers, bookshelves, enchantable, enchanted_with, table_offers, table_picks}
+import world.anvil.{ANVIL_LIMIT, Anvil, anvil_result, anvil_work, remove_component_named, repairs, valid_name}
 import world.analog_output.{analog_output, book_pages}
-import world.grindstone.{crafting_enchantments, damageable as stack_damageable, enchantments_type, levels_of, set_component, with_item}
-import world.enchanting.{upgrade}
+import world.grindstone.{crafting_enchantments, damageable as stack_damageable, enchantments_type, grind_experience, grind_result, ground_span, levels_of, set_component, with_item}
+import world.enchanting.{Enchanting, upgrade}
 import world.menu.{can_pick_up, may_change, menu_of}
-import world.menu.{CLONE, PICKUP_ALL, BookPlaced, bundle_marked, bundle_unmarked, select_bundle_item as select_in_menu, PICKUP, empty_stack, is_empty_stack, QUICK_MOVE, SWAP, THROW, QUICK_CRAFT, same_components, LECTERN_MENU, SHULKER_MENU, DISPENSER_MENU, CARTOGRAPHY_MENU, CHEST_MENU, HOPPER_MENU, CRAFTING_MENU, place_recipe, ANVIL_MENU, CRAFTER_MENU, LOOM_MENU, SMITHING_MENU, BEACON_MENU, BREWING_MENU, ENCHANTMENT_MENU, FURNACE_MENU, HORSE_MENU, GRINDSTONE_MENU, STONECUTTER_MENU, Clicker, Effect, click_button, continue_quick_move, continue_throw, equipment_slot_for, HashedStack, INVENTORY_MENU, MERCHANT_MENU, Menu, OUTSIDE, Slots, UsedRecipe, add_item, holds_own, menu_removed_range, contains_like, of_inventory, pick_up, put_by_player, inventory_slots_changed, same_stack, select_trade, stack_in, update_sell, with_count}
+import world.menu.{smith_result, CLONE, PICKUP_ALL, BookPlaced, bundle_marked, bundle_unmarked, select_bundle_item as select_in_menu, PICKUP, empty_stack, is_empty_stack, QUICK_MOVE, SWAP, THROW, QUICK_CRAFT, same_components, LECTERN_MENU, SHULKER_MENU, DISPENSER_MENU, CARTOGRAPHY_MENU, CHEST_MENU, HOPPER_MENU, CRAFTING_MENU, place_recipe, ANVIL_MENU, CRAFTER_MENU, LOOM_MENU, SMITHING_MENU, BEACON_MENU, BREWING_MENU, ENCHANTMENT_MENU, FURNACE_MENU, HORSE_MENU, GRINDSTONE_MENU, STONECUTTER_MENU, Clicker, Effect, click_button, continue_quick_move, continue_throw, equipment_slot_for, HashedStack, INVENTORY_MENU, MERCHANT_MENU, Menu, OUTSIDE, Slots, UsedRecipe, add_item, holds_own, menu_removed_range, contains_like, of_inventory, pick_up, put_by_player, inventory_slots_changed, same_stack, select_trade, stack_in, update_sell, with_count}
 import world.item.{ItemStack, SentOffers, SentStack, WornSlot, WornSlots, is_item_enabled}
 import world.modes.{Difficulty, GameType, PreviousGameType}
 import world.poi.{BEE_HOME_TYPES, MEETING, HOME, LIGHTNING_ROD, NETHER_PORTAL, Occupancy, TEST_INSTANCE, VILLAGE_TYPES, types_of}
@@ -1327,10 +1328,24 @@ struct OpenContainer {
     // An enchanting table's menu's data slots, its offers' costs, its enchantment seed, then their
     // clues' enchantments and levels (CAL-338).
     offers: List<i32> = List<i32>()
+    // What each of its offers gives, by ID and level, where a plugin changed any.
+    given: List<List<(i32, i32)>>? = none
     // An anvil's menu's name typed, cost and what taking its result takes; and whether its
     // inputs' changing broadcast during a click, so its listeners are told first (CAL-338).
     anvil: Anvil = Anvil()
     listen_first: bool = false
+    // Whether plugins changed a result or its price, including the charges on a smithing table
+    // and the experience a grindstone awards.
+    settled: bool = false
+    ground: (i32, i32)? = none
+    smith_cost: (i32, i32)? = none
+    // Whether plugins are still to be asked what the menu makes, once they can be.
+    prepare_due: bool = false
+    // Whether a plugin has set its player's enchantment seed since an enchanting table's button was
+    // pressed.
+    seed_set: bool = false
+    // Whether its offers were asked about again for a seed an `enchanting_prepare` handler set.
+    reseeded: bool = false
     // A loom's menu's patterns to pick from, by their names; the one picked is `selected`, its
     // sound's last game time `sounded` (CAL-338).
     patterns: List<String> = List<String>()
@@ -1340,6 +1355,27 @@ impl OpenContainer {
     // Whether it's a plugin's virtual menu that players move items in.
     fn moves_items(self) -> bool {
         return if let view = self.tracked { view.interactive() } else { false }
+    }
+}
+
+impl OpenContainer {
+    // A client works an anvil's and a grindstone's result out by itself whenever either input or
+    // the name changes, over what the server last sent. Where a plugin had its say, the result and
+    // the cost go out again, and with them a new state, so a click made before they arrive shows.
+    // Of an enchanting table's offers it only knows there are none for what vanilla doesn't enchant.
+    fn resend_settled(mut self) {
+        if self.opening.kind == ENCHANTMENT_MENU {
+            if self.given != none { self.data.clear() }
+            return
+        }
+        if not self.anvil.settled and not self.settled { return }
+        self.menu.forget_remote(if self.opening.kind == SMITHING_MENU { 3 } else { 2 })
+        self.data.clear()
+    }
+
+    // What an anvil's result costs, where it's more than its client can say.
+    fn over_cost(self) -> i32? {
+        return if self.opening.kind == ANVIL_MENU and self.anvil.over { some(self.anvil.cost) } else { none }
     }
 }
 
@@ -11054,6 +11090,8 @@ pub struct Network {
     // vanilla's loop stop running (D432).
     console_lines: List<String> = List<String>()
     stop_due: bool = false
+    // Whether an open menu's still to ask plugins what it makes, `prepare_due`.
+    menus_due: bool = false
     started: bool = false
     // What RCON's source heard since its command began, `RconConsoleSource`'s buffer: each
     // message's text after the last, with nothing between them (CAL-508).
@@ -14440,6 +14478,7 @@ impl Network {
         if was.declared.is_empty() and recipes.value.declared.is_empty() { return }
         var fx = List<Effect>()
         var sync = false
+        var prepare = false
         {
             let items = self.items else return
             let book = self.crafting_book(con)
@@ -14462,16 +14501,28 @@ impl Network {
                 } else if open.opening.kind == STONECUTTER_MENU or open.opening.kind == SMITHING_MENU {
                     var station = Slots { inv: Inventory(), kind: open.opening.kind, container: open.held.copy(), recipes: some(recipes.copy()), used: open.menu.used.copy(), selected: open.selected }
                     if let updates = station.refresh_station(was, items) {
-                        open.held = station.container
-                        open.selected = station.selected
-                        open.menu.used = station.used
                         open.menu.preview_changed = true
-                        fx.extend(updates)
-                        sync = true
+                        if open.opening.kind == SMITHING_MENU and self.plugins_listen(EVENT_SMITHING_PREPARE) {
+                            // A reload can change the listener as well as the recipe. Ask
+                            // once after the swap. Until then this menu refuses clicks.
+                            open.prepare_due = true
+                            prepare = true
+                        } else {
+                            if open.opening.kind == SMITHING_MENU {
+                                open.smith_cost = none
+                                open.settled = false
+                            }
+                            open.held = station.container
+                            open.selected = station.selected
+                            open.menu.used = station.used
+                            fx.extend(updates)
+                            sync = true
+                        }
                     }
                 }
             }
         }
+        if prepare { self.menus_due = true }
         self.menu_effects(mut con, fx)
         if sync { self.send_container(mut con) }
     }
@@ -39692,6 +39743,7 @@ impl Network {
                             })
                         }
                         online[i].experience = some(PluginExperienceStatus { level: c.player.status.xp_level, progress: c.player.status.xp_progress, total: c.player.status.xp_total })
+                        online[i].enchantment_seed = c.player.status.xp_seed
                         if let a = self.world.advancements {
                             online[i].advancements = some((a.copy(), c.player.advancements.completed_now(a.value)))
                         }
@@ -44973,6 +45025,7 @@ impl Network {
         // entities as they are now, for the hits after it in the tick (CAL-2186).
         self.frame_combat()
         self.hooks = self.driver.value!.host.hooks
+        self.menus_changed()
         if let d = mut self.driver.value { d.host.start_chunk_events(mut self.link) }
         // The rest of the barrier calls the claims of the plugins now in place (CAL-2203).
         self.reframe_rules()
@@ -45127,6 +45180,13 @@ impl Network {
         if finish_reloads {
             if self.equipment_pending() { self.player_callbacks(PluginPhase.Equipment) }
             self.refresh_equipment_effects()
+            var stale = false
+            if let d = mut self.driver.value {
+                stale = d.host.menus_stale
+                d.host.menus_stale = false
+            }
+            if stale { self.menus_changed() }
+            self.prepare_due_menus()
         }
         self.apply_plugin_world_changes()
         // What callbacks saved is applied below, so nothing waits under a region's number any more,
@@ -47158,6 +47218,23 @@ impl Network {
                 // It takes the place of a real one still to be sent, as after `SetExperience`.
                 c.player.status.sent_xp = total
                 self.send(mut c, ClientboundSetExperience { progress: status.progress, level: status.level, total: total }, State.Play)
+                self.put_conn(slot, c)
+            },
+            PlayerChange.EnchantmentSeed(raw, seed) => {
+                let slot = self.plugin_slot(raw) else return
+                var c = self.take_conn(slot) else return
+                let another = c.player.status.xp_seed != seed
+                c.player.status.xp_seed = seed
+                if let open = mut c.player.container {
+                    if open.offers.len() == 10 {
+                        open.seed_set = true
+                        if another {
+                            open.offers[3] = seed
+                            open.prepare_due = true
+                            self.menus_due = true
+                        }
+                    }
+                }
                 self.put_conn(slot, c)
             },
             PlayerChange.Food(raw, status) => {
@@ -49795,6 +49872,31 @@ impl Network {
             }
         }
         return self.sent_stack(stack)
+    }
+
+    // `viewer_stack` of an anvil's result that costs `cost`, where a plugin lets it cost what every
+    // client calls too expensive: the client's own line can't say what it costs, so its lore does,
+    // for as long as it's in the anvil.
+    fn costly_stack(mut self, con: Connection, stack: Tag?, cost: i32?) -> SentStack {
+        let price = cost else return self.viewer_stack(con, stack)
+        let made = stack else return SentStack.empty()
+        let items = self.items.copy() else return SentStack.empty()
+        var shown = made.copy()
+        if let view = con.item_lore {
+            if let projected = view.value.project(made) { shown = projected }
+        }
+        var lines = List<Tag>()
+        if let Tag.List(had) = items.component(shown.copy(), String("minecraft:lore")) ?? Tag.End { lines = had.copy() }
+        if lines.len() < 256 {
+            var line = JavaHashMap<String, Tag>()
+            line.insert(String("translate"), Tag.Str("container.repair.cost"))
+            line.insert(String("with"), Tag.List([Tag.Str("{price}")]))
+            line.insert(String("color"), Tag.Str("gray"))
+            line.insert(String("italic"), Tag.Byte(0))
+            lines.push(Tag.Compound(line))
+            shown = set_component(shown, "minecraft:lore", Tag.List(lines), items)
+        }
+        return self.sent_stack(some(shown))
     }
 
     fn send_inventory(mut self, con: mut Connection) {
@@ -53564,6 +53666,8 @@ impl Network {
     // entities.
     fn menu_effects(mut self, con: mut Connection, fx: List<Effect>) {
         var unknown = List<i32>()
+        // Plugins are asked once about everything a click changed, after its own effects.
+        var prepare = false
         for e in fx {
             match e {
                 Effect.Unknown(kind) => {
@@ -53634,9 +53738,14 @@ impl Network {
                 Effect.Cooked => self.furnace_taken(mut con),
                 Effect.Brewed(stack) => self.brewed_potion(mut con, stack),
                 Effect.Cut => self.cut_sound(mut con, "ui.stonecutter.take_result"),
-                Effect.Ground(amount) => self.ground(mut con, amount),
-                Effect.Enchanting => self.enchanting_offers(mut con),
-                Effect.Anvil => self.anvil_changed(mut con),
+                Effect.Ground(amount) => {
+                    let (least, most) = ground_span(amount)
+                    self.ground(mut con, least, most)
+                },
+                Effect.Grounded(least, most) => self.ground(mut con, least, most),
+                Effect.PrepareStation => prepare = true,
+                Effect.Enchanting => if self.plugins_listen(EVENT_ENCHANTING_PREPARE) { prepare = true } else { self.enchanting_offers(mut con) },
+                Effect.Anvil => if self.plugins_listen(EVENT_ANVIL_PREPARE) { prepare = true } else { self.anvil_changed(mut con) },
                 Effect.Anviled(cost, input) => self.anviled(mut con, cost, input),
                 Effect.Smithed => self.smithed(mut con),
                 Effect.Woven => self.cut_sound(mut con, "ui.loom.take_result"),
@@ -53647,6 +53756,7 @@ impl Network {
             }
         }
         for kind in unknown { self.grid_asked(mut con, kind) }
+        if prepare { self.prepare_menu(mut con) }
     }
 
     // The crafting grid of the menu of the kind `kind` the player has, as it is now, or none.
@@ -54710,6 +54820,10 @@ impl Network {
         slots.cut = open.cut.copy()
         // An anvil's (CAL-338).
         slots.anvil = open.anvil.copy()
+        slots.ground = open.ground
+        slots.smith_cost = open.smith_cost
+        slots.settled = open.settled
+        slots.watched = (open.opening.kind == GRINDSTONE_MENU and self.plugins_listen(EVENT_GRINDSTONE_PREPARE)) or (open.opening.kind == SMITHING_MENU and self.plugins_listen(EVENT_SMITHING_PREPARE))
         slots.patterns = open.patterns.copy()
         // The maps there's data for and the next map ID, for a cartography table's result and a
         // crafting table's extended map (CAL-338).
@@ -55018,19 +55132,18 @@ impl Network {
         return true
     }
 
-    // A grindstone's result taken (CAL-338): its experience, `amount`, halved, rounded up, and as
-    // much again less one at most drawn from the level's random, `getExperienceAmount`, awarded at
-    // its middle, `ExperienceOrb.award`; then level event 1042 there, heard at once.
-    fn ground(mut self, con: mut Connection, amount: i32) {
+    // A grindstone's result taken (CAL-338): its experience, from `least` to `most` as drawn from
+    // the level's random, `getExperienceAmount`, awarded at its middle, `ExperienceOrb.award`; then
+    // level event 1042 there, heard at once.
+    fn ground(mut self, con: mut Connection, least: i32, most: i32) {
         let place = match con.player.container {
             some(open) => open.opening.at,
             none => none,
         }
         let (x, y, z) = place else return
         let d = con.player.dim
-        if amount > 0 {
-            let half = i32.saturate((f64(amount) / 2.0).ceil())
-            let xp = half + self.levels[d].next_int_below(half)
+        if most > 0 {
+            let xp = least + self.levels[d].next_int_below(most - least + 1)
             award_experience(mut self.levels[d], f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, xp)
             // Each added at once, `addFreshEntity`, and seen before the event.
             self.make_drops_for(mut con)
@@ -55045,8 +55158,6 @@ impl Network {
     fn enchanting_offers(mut self, con: mut Connection) {
         let d = con.player.dim
         let shared = self.levels[d].world_loot() else return
-        let env = self.levels[d].shared_env() else return
-        let Env { facts: f, .. } = env.value
         let items = self.items.copy() else return
         var open = con.player.container.take() else return
         if open.offers.len() < 10 or open.held.is_empty() {
@@ -55056,23 +55167,138 @@ impl Network {
         let stack = open.held[0].copy()
         var shelves: i32 = 0
         if let s = stack.copy() {
-            if enchantable(s, items) {
-                if let at = open.opening.at {
-                    let (x, y, z) = at
-                    match bookshelves(f, self.levels[d], x, y, z) {
-                        ok(n) => shelves = n,
-                        err(thrown) => self.levels[d].unimplemented(thrown.message),
-                    }
-                }
-            }
+            if enchantable(s, items) { shelves = self.shelves_at(d, open.opening.at) }
         }
         let made = table_offers(shared.value.enchanting, stack, items, open.offers[3], shelves)
-        for i in 0usize..3 {
-            open.offers[i] = made.costs[i]
-            open.offers[4 + i] = made.clues[i]
-            open.offers[7 + i] = made.levels[i]
-        }
+        show_offers(mut open, made)
+        open.given = none
+        open.prepare_due = false
         con.player.container = some(open)
+    }
+
+    // The bookshelves that power the enchanting table at `at`.
+    fn shelves_at(mut self, d: usize, at: (i32, i32, i32)?) -> i32 {
+        let (x, y, z) = at else return 0
+        let env = self.levels[d].shared_env() else return 0
+        let Env { facts: f, .. } = env.value
+        match bookshelves(f, self.levels[d], x, y, z) {
+            ok(n) => return n,
+            err(thrown) => self.levels[d].unimplemented(thrown.message),
+        }
+        return 0
+    }
+
+    // `enchanting_offers` with `enchanting_prepare` fired for them, where there's an item in the table.
+    // What the handlers leave is kept in the menu, so each button gives what its offer said.
+    fn offers_prepared(mut self, con: mut Connection) {
+        let d = con.player.dim
+        let shared = self.levels[d].world_loot() else return
+        let items = self.items.copy() else return
+        var open = con.player.container.take() else return
+        let there: Tag? = if open.offers.len() < 10 or open.held.len() < 2 { none } else { open.held[0].copy() }
+        let stack = there else {
+            con.player.container = some(open)
+            self.enchanting_offers(mut con)
+            return
+        }
+        let seed = open.offers[3]
+        let at = open.opening.at
+        let shelves = self.shelves_at(d, at)
+        let made = table_offers(shared.value.enchanting, some(stack.copy()), items, seed, shelves)
+        var rows = List<Tag>()
+        for i in 0usize..3 { rows.push(offer_row(shared.value.enchanting, made, i)) }
+        let offered = Tag.List(rows)
+        var fields = JavaHashMap<String, Tag>()
+        if let (x, y, z) = at { fields.insert(String("pos"), Tag.IntArray([x, y, z])) }
+        fields.insert(String("enchantable"), Tag.Byte(if enchantable(stack, items) { 1 } else { 0 }))
+        fields.insert(String("item"), bundle_unmarked(stack).0)
+        fields.insert(String("shelves"), Tag.Int(shelves))
+        fields.insert(String("lapis"), Tag.Int(if let lapis = open.held[1] { count_of(lapis) } else { 0 }))
+        fields.insert(String("seed"), Tag.Int(seed))
+        fields.insert(String("offers"), offered.copy())
+        // There are none until the handlers are done.
+        show_offers(mut open, Offers())
+        open.given = none
+        open.prepare_due = false
+        con.player.container = some(open)
+        let menu = menu_identity(con)
+        let outcome = self.client_player_event(mut con, EVENT_ENCHANTING_PREPARE, fields)
+        if menu_identity(con) != menu { return }
+        var now = con.player.container.take() else return
+        var left = made.copy()
+        if outcome.cancelled {
+            left = Offers()
+        } else if outcome.changed("offers") {
+            let edited = outcome.field("offers") ?? Tag.End
+            if not edited.java_equals(offered) { left = offers_left(shared.value.enchanting, edited) }
+        }
+        show_offers(mut now, left)
+        if left.costs != made.costs or left.clues != made.clues or left.levels != made.levels or left.given != made.given {
+            now.given = some(left.given.copy())
+        }
+        // A handler that set another seed is asked again for its offers. One that does so each time
+        // isn't asked for ever: what it left the second time stands.
+        if now.prepare_due and now.reseeded {
+            now.prepare_due = false
+            now.given = some(left.given.copy())
+        }
+        now.reseeded = now.prepare_due
+        now.resend_settled()
+        if outcome.unanswered() {
+            now.prepare_due = true
+            self.menus_due = true
+        }
+        con.player.container = some(now)
+    }
+
+    // `enchanting_apply` fired for the item `stack` in the table the player has open, about to get
+    // `picked` from the offer `button`: the item it's done to, what's put on it, and the levels and
+    // the lapis lazuli taken; none where a handler refused it or the player can't pay.
+    fn enchant_agreed(mut self, con: mut Connection, button: usize, stack: Tag, picked: List<(i32, i32)>) -> (Tag, List<(i32, i32)>, i32, i32)? {
+        let shared = self.levels[con.player.dim].world_loot() else return none
+        let (at, offers) = match con.player.container {
+            some(open) => (open.opening.at, open.offers.copy()),
+            none => return none,
+        }
+        var fields = JavaHashMap<String, Tag>()
+        if let (x, y, z) = at { fields.insert(String("pos"), Tag.IntArray([x, y, z])) }
+        let (shown, _) = bundle_unmarked(stack)
+        let need = i32.wrap(button) + 1
+        let puts = levels_tag(shared.value.enchanting, picked)
+        fields.insert(String("button"), Tag.Int(need - 1))
+        fields.insert(String("item"), shown.copy())
+        fields.insert(String("enchantments"), puts.copy())
+        if offers[4 + button] >= 0 {
+            fields.insert(String("hint"), Tag.Str(shared.value.enchanting.name(offers[4 + button])))
+            fields.insert(String("hint_level"), Tag.Int(offers[7 + button]))
+        }
+        fields.insert(String("cost"), Tag.Int(offers[button]))
+        fields.insert(String("levels"), Tag.Int(need))
+        fields.insert(String("lapis"), Tag.Int(need))
+        let menu = menu_identity(con)
+        let outcome = self.client_player_event(mut con, EVENT_ENCHANTING_APPLY, fields)
+        if menu_identity(con) != menu or outcome.cancelled { return none }
+        // What's in the table can be a handler's by now.
+        let now = con.player.container else return none
+        if now.held.len() < 2 or not same_stack(now.held[0], some(stack.copy())) { return none }
+        let levels = edited_int(outcome, "levels", need)
+        let lapis = edited_int(outcome, "lapis", need)
+        if not con.player.abilities.instabuild {
+            let there = if let l = now.held[1] { count_of(l) } else { 0 }
+            if con.player.status.xp_level < levels or there < lapis { return none }
+        }
+        var target = stack.copy()
+        if outcome.changed("item") {
+            if let edited = outcome.field("item") {
+                if not same_stack(some(edited.copy()), some(shown)) { target = edited }
+            }
+        }
+        var list = picked.copy()
+        if outcome.changed("enchantments") {
+            let edited = outcome.field("enchantments") ?? Tag.End
+            if not edited.java_equals(puts) { list = levels_left(shared.value.enchanting, edited) }
+        }
+        return some((target, list, levels, lapis))
     }
 
     // `EnchantmentMenu.clickMenuButton` of the offer `button` (CAL-338): none but its three, nor
@@ -55093,7 +55319,8 @@ impl Network {
         let shared = self.levels[d].world_loot() else return false
         let items = self.items.copy() else return false
         var open = con.player.container.take() else return false
-        if open.offers.len() < 10 or open.held.len() < 2 {
+        // Nor offers about to be made again, which aren't what the button would give by then.
+        if open.offers.len() < 10 or open.held.len() < 2 or open.prepare_due {
             con.player.container = some(open)
             return false
         }
@@ -55110,38 +55337,53 @@ impl Network {
             return false
         }
         let s = stack!
-        var random = LegacyRandom.new(0)
-        let picked = table_picks(shared.value.enchanting, mut random, s.copy(), items, open.offers[3], button, cost)
+        var picked = List<(i32, i32)>()
+        if let given = open.given {
+            // As a plugin left the offer.
+            if n < given.len() { picked = given[n].copy() }
+        } else {
+            var random = LegacyRandom.new(0)
+            picked = table_picks(shared.value.enchanting, mut random, s.copy(), items, open.offers[3], button, cost)
+        }
         if picked.is_empty() {
             con.player.container = some(open)
             return true
         }
-        con.player.status.xp_level = level - need
+        var work = (s.copy(), picked.copy(), need, need)
+        open.seed_set = false
+        if self.plugins_listen(EVENT_ENCHANTING_APPLY) {
+            con.player.container = some(open)
+            let agreed = self.enchant_agreed(mut con, n, s, picked) else return false
+            work = agreed
+            let back = con.player.container.take() else return false
+            open = back
+        }
+        let (target, puts, levels, used) = work
+        con.player.status.xp_level -= levels
         if con.player.status.xp_level < 0 {
             con.player.status.xp_level = 0
             con.player.status.xp_progress = 0.0f32
             con.player.status.xp_total = 0
         }
         var r = con.player.random ?? LegacyRandom.new(0)
-        con.player.status.xp_seed = r.next_int()
+        let drawn = r.next_int()
+        // One a handler has just set stays.
+        if not open.seed_set { con.player.status.xp_seed = drawn }
         con.player.random = some(r)
         con.player.status.sent_xp = -1
-        let made = enchanted_with(shared.value.enchanting, s, items, picked)
+        let made = if puts.is_empty() { target.copy() } else { enchanted_with(shared.value.enchanting, target, items, puts) }
         open.held[0] = some(made.copy())
-        if not infinite {
-            if let l = lapis {
-                open.held[1] = with_count(l.copy(), count_of(l) - need)
+        if not con.player.abilities.instabuild {
+            if let l = open.held[1].copy() {
+                open.held[1] = with_count(l.copy(), count_of(l) - used)
             }
         }
         open.offers[3] = con.player.status.xp_seed
+        let at = open.opening.at
         con.player.container = some(open)
         con.player.stats.award_custom("enchant_item", 1)
-        self.enchanted_item(mut con, made, need)
-        self.enchanting_offers(mut con)
-        let at = match con.player.container {
-            some(o) => o.opening.at,
-            none => none,
-        }
+        self.enchanted_item(mut con, made, levels)
+        self.prepare_menu(mut con)
         if let (x, y, z) = at {
             let pitch = self.levels[d].next_float() * 0.1f32 + 0.9f32
             self.levels[d].play_sound(x, y, z, String("block.enchantment_table.use"), 1.0f32, pitch)
@@ -55201,10 +55443,306 @@ impl Network {
         let infinite = con.player.abilities.instabuild
         let (made, listen) = anvil_result(mut open.anvil, input, open.held[1].copy(), hover, infinite, items, shared.value.enchanting)
         open.held[2] = made
+        open.settled = false
         if listen {
             open.listen_first = true
         }
         con.player.container = some(open)
+    }
+
+    // Recalculate the open workstation, asking plugins where any listen.
+    fn prepare_menu(mut self, con: mut Connection) {
+        let kind = match con.player.container {
+            some(open) => if open.virtual_slots != none { return } else { open.opening.kind },
+            none => return,
+        }
+        if kind == ANVIL_MENU {
+            if self.plugins_listen(EVENT_ANVIL_PREPARE) { self.anvil_prepared(mut con) } else { self.anvil_changed(mut con) }
+        } else if kind == GRINDSTONE_MENU {
+            self.grindstone_prepared(mut con)
+        } else if kind == SMITHING_MENU {
+            self.smithing_prepared(mut con)
+        } else if kind == ENCHANTMENT_MENU {
+            if self.plugins_listen(EVENT_ENCHANTING_PREPARE) { self.offers_prepared(mut con) } else { self.enchanting_offers(mut con) }
+        }
+    }
+
+    // `anvil_changed` with `anvil_prepare` fired for it, where there's something in the anvil. What
+    // the handlers leave is kept in the menu, so taking the result needs no second word from them.
+    fn anvil_prepared(mut self, con: mut Connection) {
+        let shared = self.levels[con.player.dim].world_loot() else return
+        let items = self.items.copy() else return
+        var open = con.player.container.take() else return
+        let there: Tag? = if open.held.len() < 3 { none } else { open.held[0].copy() }
+        let input = there else {
+            con.player.container = some(open)
+            self.anvil_changed(mut con)
+            return
+        }
+        let addition = open.held[1].copy()
+        let hover = self.hover_text(items, input)
+        let work = anvil_work(mut open.anvil, some(input.copy()), addition.copy(), hover, items, shared.value.enchanting, con.player.abilities.instabuild)
+        let vanilla = open.anvil.copy()
+        open.held[2] = none
+        open.prepare_due = false
+        let (first, _) = bundle_unmarked(input)
+        var fields = JavaHashMap<String, Tag>()
+        if let (x, y, z) = open.opening.at { fields.insert(String("pos"), Tag.IntArray([x, y, z])) }
+        fields.insert(String("first"), first)
+        var added = 0
+        if let stack = addition {
+            let (second, _) = bundle_unmarked(stack)
+            added = count_of(second)
+            fields.insert(String("second"), second)
+        }
+        // Vanilla takes all of what's added unless it only repaired with some of it or renamed.
+        let uses = if work.made == none { added } else if vanilla.repair_count > 0 { vanilla.repair_count.min(added) } else if vanilla.only_renaming { 0 } else { added }
+        let result: Tag? = if let stack = work.made { some(bundle_unmarked(stack).0) } else { none }
+        if let stack = result { fields.insert(String("result"), stack.copy()) }
+        fields.insert(String("name"), Tag.Str(vanilla.name.copy() ?? String()))
+        fields.insert(String("cost"), Tag.Int(vanilla.cost))
+        fields.insert(String("materials"), Tag.Int(uses))
+        fields.insert(String("limit"), Tag.Int(ANVIL_LIMIT))
+        if let (stack, cost) = work.uncapped {
+            fields.insert(String("uncapped"), bundle_unmarked(stack).0)
+            fields.insert(String("uncapped_cost"), Tag.Int(cost))
+        }
+        con.player.container = some(open)
+        let menu = menu_identity(con)
+        let outcome = self.client_player_event(mut con, EVENT_ANVIL_PREPARE, fields)
+        if menu_identity(con) != menu { return }
+        var now = con.player.container.take() else return
+        let infinite = con.player.abilities.instabuild
+        var made = work.made.copy()
+        var cost = vanilla.cost
+        var limit = ANVIL_LIMIT
+        if outcome.cancelled {
+            made = none
+        } else {
+            if outcome.changed("result") {
+                let edited = outcome.field("result")
+                if not same_stack(edited, result) { made = edited }
+            }
+            cost = edited_int(outcome, "cost", cost)
+            limit = edited_int(outcome, "limit", limit)
+            let used = edited_int(outcome, "materials", uses)
+            if used != uses or work.made == none { now.anvil.uses = some(used) }
+        }
+        // Renaming alone is never too expensive, as long as vanilla says what it costs.
+        let naming = vanilla.only_renaming and cost == vanilla.cost
+        if naming and cost >= limit { cost = (limit - 1).max(1) }
+        if made == none {
+            cost = 0
+        } else if cost >= limit and not naming and not infinite {
+            // The client says it's too expensive from vanilla's limit on, whatever it really costs.
+            made = none
+            cost = cost.max(ANVIL_LIMIT)
+        }
+        if made == none { now.anvil.uses = none }
+        now.anvil.cost = cost
+        now.anvil.free = made != none and cost == 0
+        now.anvil.over = made != none and cost >= ANVIL_LIMIT and not infinite
+        let own_way: Tag? = if vanilla.cost >= ANVIL_LIMIT and not infinite { none } else { work.made.copy() }
+        now.settled = not same_stack(made, own_way)
+        now.anvil.settled = now.settled or cost != vanilla.cost or now.anvil.uses != none
+        now.held[2] = made
+        self.menu_prepared(mut now, work.listen, outcome)
+        con.player.container = some(now)
+    }
+
+    // A watched grindstone's inputs changed: what vanilla makes of them, `createResult`, and the
+    // experience for it, with `grindstone_prepare` fired for both where there's anything in it.
+    fn grindstone_prepared(mut self, con: mut Connection) {
+        let items = self.items.copy() else return
+        var open = con.player.container.take() else return
+        if open.held.len() < 3 {
+            con.player.container = some(open)
+            return
+        }
+        let (first, second) = (open.held[0].copy(), open.held[1].copy())
+        let work = grind_result(first, second, items)
+        open.ground = none
+        open.settled = false
+        open.prepare_due = false
+        if (first == none and second == none) or not self.plugins_listen(EVENT_GRINDSTONE_PREPARE) {
+            open.held[2] = work
+            con.player.container = some(open)
+            return
+        }
+        open.held[2] = none
+        let (least, most) = ground_span(grind_experience(first, second, items))
+        var fields = JavaHashMap<String, Tag>()
+        if let (x, y, z) = open.opening.at { fields.insert(String("pos"), Tag.IntArray([x, y, z])) }
+        if let stack = first { fields.insert(String("first"), bundle_unmarked(stack).0) }
+        if let stack = second { fields.insert(String("second"), bundle_unmarked(stack).0) }
+        let result: Tag? = if let stack = work { some(bundle_unmarked(stack).0) } else { none }
+        if let stack = result { fields.insert(String("result"), stack.copy()) }
+        fields.insert(String("xp_min"), Tag.Int(least))
+        fields.insert(String("xp_max"), Tag.Int(most))
+        con.player.container = some(open)
+        let menu = menu_identity(con)
+        let outcome = self.client_player_event(mut con, EVENT_GRINDSTONE_PREPARE, fields)
+        if menu_identity(con) != menu { return }
+        var now = con.player.container.take() else return
+        var made = work.copy()
+        if outcome.cancelled {
+            made = none
+        } else {
+            if outcome.changed("result") {
+                let edited = outcome.field("result")
+                if not same_stack(edited, result) { made = edited }
+            }
+            let low = edited_int(outcome, "xp_min", least)
+            let high = low.max(edited_int(outcome, "xp_max", most))
+            if low != least or high != most { now.ground = some((low, high)) }
+        }
+        now.settled = not same_stack(made, work)
+        now.held[2] = made
+        self.menu_prepared(mut now, false, outcome)
+        con.player.container = some(now)
+    }
+
+    // Select a real recipe first. A plugin may change its output or charges, but cannot
+    // manufacture a result for empty inputs, or leave one behind for the next shift-click.
+    fn smithing_prepared(mut self, con: mut Connection) {
+        let items = self.items.copy() else return
+        var open = con.player.container.take() else return
+        if open.held.len() < 4 {
+            con.player.container = some(open)
+            return
+        }
+        open.prepare_due = false
+        open.smith_cost = none
+        open.settled = false
+        open.held[3] = none
+        var station = Slots { inv: Inventory(), kind: SMITHING_MENU, container: open.held.copy(), recipes: self.world.recipes.copy() }
+        var fx = List<Effect>()
+        smith_result(mut station, items, mut fx)
+        for effect in fx {
+            if let Effect.Warned(line) = effect { self.logs.push(Entry.warn(line.copy())) }
+        }
+        open.menu.used = station.used.copy()
+        let work = station.container[3].copy()
+        if station.used == none or work == none or open.held[1] == none or not self.plugins_listen(EVENT_SMITHING_PREPARE) {
+            open.held[3] = work
+            con.player.container = some(open)
+            return
+        }
+        let template = open.held[0].copy()
+        let addition = open.held[2].copy()
+        let templates = if template == none { 0 } else { 1 }
+        let additions = if addition == none { 0 } else { 1 }
+        var fields = JavaHashMap<String, Tag>()
+        if let (x, y, z) = open.opening.at { fields.insert(String("pos"), Tag.IntArray([x, y, z])) }
+        if let used = station.used { fields.insert(String("recipe"), Tag.Str(used.id.copy())) }
+        if let stack = template { fields.insert(String("template"), bundle_unmarked(stack).0) }
+        if let stack = open.held[1] { fields.insert(String("base"), bundle_unmarked(stack).0) }
+        if let stack = addition { fields.insert(String("addition"), bundle_unmarked(stack).0) }
+        let result = bundle_unmarked(work.copy() ?? Tag.End).0
+        fields.insert(String("result"), result.copy())
+        fields.insert(String("template_cost"), Tag.Int(templates))
+        fields.insert(String("addition_cost"), Tag.Int(additions))
+        con.player.container = some(open)
+        let menu = menu_identity(con)
+        let outcome = self.client_player_event(mut con, EVENT_SMITHING_PREPARE, fields)
+        if menu_identity(con) != menu { return }
+        var now = con.player.container.take() else return
+        // A handler can change the menu. Never apply a price to different inputs.
+        for slot in 0usize..3 {
+            if not same_stack(now.held[slot], station.container[slot]) {
+                now.prepare_due = true
+                self.menus_due = true
+                con.player.container = some(now)
+                return
+            }
+        }
+        var made = work.copy()
+        if outcome.cancelled {
+            made = none
+        } else {
+            if outcome.changed("result") {
+                let edited = outcome.field("result")
+                if not same_stack(edited, some(result)) { made = edited }
+            }
+            let prices = (edited_int(outcome, "template_cost", templates), edited_int(outcome, "addition_cost", additions))
+            if prices != (templates, additions) { now.smith_cost = some(prices) }
+        }
+        now.settled = now.smith_cost != none or not same_stack(made, work)
+        now.held[3] = made
+        self.menu_prepared(mut now, false, outcome)
+        con.player.container = some(now)
+    }
+
+    // The menu `open` made with plugins' word: where that isn't what its client works out, it's
+    // told of it at once, and a click on the result made before it could know takes nothing.
+    fn menu_prepared(mut self, open: mut OpenContainer, listen: bool, outcome: EventOutcome) {
+        let settled = open.anvil.settled or open.settled
+        // Recipe refresh may have invalidated an older preview even if plugins accept this one.
+        if settled { open.menu.preview_changed = true }
+        open.resend_settled()
+        if settled or listen { open.listen_first = true }
+        // A handler there was no time for left it without a result. It's asked again next tick.
+        if outcome.unanswered() {
+            open.prepare_due = true
+            self.menus_due = true
+        }
+    }
+
+    // The open menus whose plugins were changed or had no time, made again between ticks.
+    fn prepare_due_menus(mut self) {
+        if not self.menus_due { return }
+        self.menus_due = false
+        for slot in self.by_joining() {
+            let due = if let open = self.connections[slot]!.value!.player.container { open.prepare_due } else { false }
+            if not due { continue }
+            var con = self.take_conn(slot) else continue
+            let menu = menu_identity(con)
+            let before = made_result(con)
+            if let open = mut con.player.container { open.prepare_due = false }
+            self.prepare_menu(mut con)
+            if menu_identity(con) == menu and made_result(con) != before {
+                if let open = mut con.player.container {
+                    // The client did nothing to work it out again itself, so it's told all of it.
+                    open.listen_first = false
+                    if open.opening.kind != ENCHANTMENT_MENU {
+                        open.menu.preview_changed = true
+                        open.menu.forget_remote(if open.opening.kind == SMITHING_MENU { 3 } else { 2 })
+                    }
+                    open.data.clear()
+                }
+                self.broadcast_container(mut con)
+            }
+            self.put_conn(slot, con)
+        }
+    }
+
+    // Recalculate open workstations when their plugins change, including the last listener leaving.
+    fn menus_changed(mut self) {
+        let combines = self.plugins_listen(EVENT_ANVIL_PREPARE) or self.plugins_listen(EVENT_GRINDSTONE_PREPARE)
+        let offers = self.plugins_listen(EVENT_ENCHANTING_PREPARE)
+        let smiths = self.plugins_listen(EVENT_SMITHING_PREPARE)
+        var due = false
+        for entry in mut self.connections {
+            if let cell = mut entry {
+                if let con = mut cell.value {
+                    if let open = mut con.player.container {
+                        let kind = open.opening.kind
+                        let asks = if kind == ENCHANTMENT_MENU {
+                            offers or open.given != none
+                        } else if kind == SMITHING_MENU {
+                            smiths or open.settled or open.smith_cost != none
+                        } else if kind == ANVIL_MENU or kind == GRINDSTONE_MENU {
+                            combines or open.anvil.settled or open.settled or open.ground != none
+                        } else { false }
+                        if open.virtual_slots == none and asks {
+                            open.prepare_due = true
+                            due = true
+                        }
+                    }
+                }
+            }
+        }
+        if due { self.menus_due = true }
     }
 
     // `processStreamMessage` of the name typed in an anvil whose result's taken, where it isn't
@@ -55675,7 +56213,7 @@ impl Network {
         }
         open.anvil.name = some(typed)
         con.player.container = some(open)
-        self.anvil_changed(mut con)
+        self.prepare_menu(mut con)
         var listened = false
         if let o = con.player.container.take() {
             var now = o
@@ -55997,8 +56535,9 @@ impl Network {
         }
         open.menu.sent_all(slots)
         var items = List<SentStack>()
+        let over = open.over_cost()
         for n in 0..open.menu.slots() {
-            items.push(self.viewer_stack(con, stack_in(slots, n)))
+            items.push(self.costly_stack(con, stack_in(slots, n), if n == 2 { over } else { none }))
         }
         let carried = self.viewer_stack(con, open.menu.carried)
         let (id, state) = (open.id, open.state)
@@ -56128,11 +56667,16 @@ impl Network {
             self.items = some(taken)
             if send {
                 o.state = next_container_state(o.state, o.virtual_slots != none, mut con.virtual_state)
+                if n < 2 or (n == 2 and o.opening.kind == SMITHING_MENU) { o.resend_settled() }
             }
             let (id, state) = (o.id, o.state)
+            let over = if n == 2 { o.over_cost() } else { none }
+            let priced = n == 2 and o.anvil.settled
             con.player.container = some(o)
             if send {
-                let sent = self.viewer_stack(con, current)
+                // The new state says the client has seen the cost too.
+                if priced { self.send_menu_data(mut con, false) }
+                let sent = self.costly_stack(con, current, over)
                 self.send(mut con, ClientboundContainerSetSlot { container_id: id, state_id: state, slot: i16.wrap(n), stack: sent }, State.Play)
                 seen = none
             }
@@ -56275,12 +56819,16 @@ impl Network {
             con.player.status.sent_xp = -1
         }
         var stale_take = false
+        // The client took an anvil's cost off its levels as it clicked the result.
+        var charged = false
         if let open = mut con.player.container {
-            if open.menu.preview_changed {
-                let result = if open.opening.kind == STONECUTTER_MENU { 1 } else if open.opening.kind == SMITHING_MENU { 3 } else { 0 }
-                if c.state_id == shown {
+            charged = open.opening.kind == ANVIL_MENU and (slot == 2 or c.input == PICKUP_ALL)
+            if open.menu.preview_changed or (open.prepare_due and open.opening.kind != ENCHANTMENT_MENU) {
+                let combines = open.opening.kind == ANVIL_MENU or open.opening.kind == GRINDSTONE_MENU
+                let result = if open.opening.kind == STONECUTTER_MENU { 1 } else if open.opening.kind == SMITHING_MENU { 3 } else if combines { 2 } else { 0 }
+                if c.state_id == shown and not open.prepare_due {
                     open.menu.preview_changed = false
-                } else if slot == result {
+                } else if slot == result or (combines and c.input == PICKUP_ALL) {
                     open.menu.reset_quickcraft()
                     stale_take = true
                 }
@@ -56294,6 +56842,7 @@ impl Network {
             }
         }
         if stale_take {
+            if charged { con.player.status.sent_xp = -1 }
             self.send_container(mut con)
             if off_hand { self.send_off_hand(mut con) }
             return true
@@ -56347,6 +56896,7 @@ impl Network {
         }
         // Nothing moves by a click on what the menu held before, or its items would be taken twice.
         if cancelled or not valid or (virtual_menu and not interactive_menu) {
+            if charged and not virtual_menu { con.player.status.sent_xp = -1 }
             if let open = mut con.player.container {
                 open.menu.reset_quickcraft()
             }
@@ -56455,6 +57005,9 @@ impl Network {
         open.selected = slots.selected
         open.cut = slots.cut.copy()
         open.anvil = slots.anvil.copy()
+        open.ground = slots.ground
+        open.smith_cost = slots.smith_cost
+        open.settled = slots.settled
         open.patterns = slots.patterns.copy()
         var changed = false
         var inputs = List<(Tag?, Tag?)>()
@@ -56483,10 +57036,16 @@ impl Network {
             if let tracking = mut open.tracked { tracking.revision += 1 }
         }
         con.player.container = some(open)
+        let menu = menu_identity(con)
         self.menu_effects(mut con, fx)
         if virtual_menu and menu_identity(con) != window {
             // What's open now, if anything is, has been sent as it opened.
             self.send_unclicked(mut con)
+            return true
+        }
+        // A handler asked what the menu makes can close it or open another.
+        if menu_identity(con) != menu {
+            if receipts.len() != 0 { self.completed_crafts(mut con, fx, receipts, 3, i32(c.button), input) }
             return true
         }
         // `AbstractContainerMenu.doClick`'s `QUICK_MOVE` loop on a merchant result slot runs
@@ -56561,6 +57120,7 @@ impl Network {
                 now.menu.receive(click.slots[i], click.stacks[i])
             }
             now.menu.receive_carried(click.carried)
+            now.resend_settled()
             now.menu.resume()
             con.player.container = some(now)
         }
@@ -173499,7 +174059,7 @@ fn lent_chunks(owners: own Shared<Owners>?, d: usize, chunks: List<(i32, i32)>) 
 }
 
 fn missed_player_event(event: u32) -> EventOutcome {
-    let transfer = event == EVENT_ITEM_PICKUP or event == EVENT_ITEM_DROP or event == EVENT_CRAFT_ITEM or event == EVENT_PROJECTILE_LAUNCH
+    let transfer = event == EVENT_ITEM_PICKUP or event == EVENT_ITEM_DROP or event == EVENT_CRAFT_ITEM or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_ANVIL_PREPARE or event == EVENT_GRINDSTONE_PREPARE or event == EVENT_SMITHING_PREPARE or event == EVENT_ENCHANTING_PREPARE or event == EVENT_ENCHANTING_APPLY
     return EventOutcome { cancelled: transfer, skipped: transfer }
 }
 
@@ -176589,6 +177149,83 @@ fn end_use_cooled(con: mut Connection, was_using: bool, before: own String?) {
     } else if was_using {
         con.player.use_cooled = before
     }
+}
+
+// The result an open workstation shows and what taking it costs, or an enchanting table's
+// offers.
+fn made_result(con: Connection) -> (Tag?, i32, List<i32>, (i32, i32)?, i32?) {
+    let open = con.player.container else return (none, 0, [], none, none)
+    let result = if open.opening.kind == SMITHING_MENU { 3usize } else { 2usize }
+    let amounts = if open.opening.kind == SMITHING_MENU { open.smith_cost } else { open.ground }
+    return (if open.held.len() > result { open.held[result].copy() } else { none }, open.anvil.cost, open.offers.copy(), amounts, open.anvil.uses)
+}
+
+// `offers` in the data slots of the enchanting table's menu `open`.
+fn show_offers(open: mut OpenContainer, offers: Offers) {
+    for i in 0usize..3 {
+        open.offers[i] = offers.costs[i]
+        open.offers[4 + i] = offers.clues[i]
+        open.offers[7 + i] = offers.levels[i]
+    }
+}
+
+// Enchantments by ID and level, as plugins are given them.
+fn levels_tag(enchanting: Enchanting, list: List<(i32, i32)>) -> Tag {
+    var out = JavaHashMap<String, Tag>()
+    for (id, level) in list { out.insert(enchanting.name(id), Tag.Int(level)) }
+    return Tag.Compound(out)
+}
+
+fn levels_left(enchanting: Enchanting, tag: Tag) -> List<(i32, i32)> {
+    var out = List<(i32, i32)>()
+    let Tag.Compound(levels) = tag else return out
+    for (key, value) in levels {
+        let id = enchanting.id_of(key.copy()) else continue
+        let Tag.Int(level) = value else continue
+        out.push((id, level))
+    }
+    return out
+}
+
+// The offer `n` as `enchanting_prepare` gives it.
+fn offer_row(enchanting: Enchanting, offers: Offers, n: usize) -> Tag {
+    var out = JavaHashMap<String, Tag>()
+    out.insert(String("cost"), Tag.Int(offers.costs[n]))
+    out.insert(String("enchantments"), levels_tag(enchanting, if n < offers.given.len() { offers.given[n].copy() } else { [] }))
+    if offers.clues[n] >= 0 {
+        out.insert(String("clue"), Tag.Str(enchanting.name(offers.clues[n])))
+        out.insert(String("clue_level"), Tag.Int(offers.levels[n]))
+    }
+    return Tag.Compound(out)
+}
+
+// The offers `tag`, already checked, as `enchanting_prepare`' handlers left them. One that asks for no
+// level isn't an offer.
+fn offers_left(enchanting: Enchanting, tag: Tag) -> Offers {
+    var out = Offers()
+    let Tag.List(rows) = tag else return out
+    if rows.len() != 3 { return out }
+    for n in 0usize..3 {
+        let cost = field_of(rows[n], "cost").number_int() ?? 0
+        if cost <= 0 {
+            out.given.push([])
+            continue
+        }
+        out.costs[n] = cost
+        out.given.push(levels_left(enchanting, field_of(rows[n], "enchantments")))
+        let Tag.Str(clue) = field_of(rows[n], "clue") else continue
+        let id = enchanting.id_of(clue) else continue
+        out.clues[n] = id
+        out.levels[n] = field_of(rows[n], "clue_level").number_int() ?? 1
+    }
+    return out
+}
+
+// The int field `name` as the handlers left it, else `value`.
+fn edited_int(outcome: EventOutcome, name: str, value: i32) -> i32 {
+    if not outcome.changed(name) { return value }
+    let Tag.Int(n) = outcome.field(name) ?? Tag.End else return value
+    return n
 }
 
 fn menu_identity(con: Connection) -> (u64, i32) {
