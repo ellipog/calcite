@@ -3195,6 +3195,19 @@ struct Toggle {
     when: i64
 }
 
+/// The most chunks of a level one plugin can have paused, those it asked for since the last tick among
+/// them, so one that never lets go doesn't fill the memory.
+pub const MOST_PAUSES: usize = 65536
+
+// A plugin's pauses in a level: the chunks it has paused, those it asked since the last tick to change,
+// and how many it'll have paused then.
+struct Pauses {
+    owner: String
+    chunks: OpenHashSet<i64> = OpenHashSet<i64>()
+    asked: OpenHashMap<i64, bool> = OpenHashMap<i64, bool>()
+    count: usize = 0
+}
+
 // Takes the toggles of torches in the chunk at `k` out of `toggles`, oldest first.
 fn toggles_out(toggles: mut List<Toggle>, k: i64) -> List<Toggle> {
     var out = List<Toggle>()
@@ -4255,9 +4268,8 @@ pub struct Level {
     // those come to it that wait for that pass (D452).
     entity_listed: OpenHashSet<i64> = OpenHashSet<i64>()
     entity_listed_shared: Shared<OpenHashSet<i64>>? = none
-    // The chunks each plugin has paused, and what plugins asked for since the last tick.
-    pauses: List<(String, OpenHashSet<i64>)> = List<(String, OpenHashSet<i64>)>()
-    pause_asks: List<(String, i64, bool)> = List<(String, i64, bool)>()
+    // What each plugin has paused.
+    pauses: List<Pauses> = List<Pauses>()
     // The chunks paused, by any plugin, each with the last game time it ticked at, by which its block
     // and fluid ticks are counted till it's resumed.
     paused_at: OpenHashMap<i64, i64> = OpenHashMap<i64, i64>()
@@ -11546,9 +11558,26 @@ impl Level {
     }
 
     /// Asks for the chunk at `pos` to stand still, or to go on as far as the plugin `owner` goes,
-    /// from the start of the level's next tick, `settle_pauses`.
-    pub fn ask_pause(mut self, owner: own String, pos: ChunkPos, on: bool) {
-        self.pause_asks.push((owner, pos.pack(), on))
+    /// from the start of the level's next tick, `settle_pauses`. False where the plugin would have more
+    /// than `MOST_PAUSES` paused then, which asks for nothing.
+    pub fn ask_pause(mut self, owner: own String, pos: ChunkPos, on: bool) -> bool {
+        let k = pos.pack()
+        let i = self.pauses.position(|p| p.owner == owner) ?? self.pauses.len()
+        if i == self.pauses.len() {
+            if not on { return true }
+            self.pauses.push(Pauses { owner: owner })
+        }
+        let now = self.pauses[i].chunks.contains(k)
+        if (self.pauses[i].asked.get(k) ?? now) == on { return true }
+        if on {
+            if self.pauses[i].count >= MOST_PAUSES { return false }
+            self.pauses[i].count += 1
+        } else {
+            self.pauses[i].count -= 1
+        }
+        // Asked back what it is, there's nothing to change, so what's kept has a bound too.
+        if now == on { _ = self.pauses[i].asked.remove(k) } else { self.pauses[i].asked.insert(k, on) }
+        return true
     }
 
     /// Whether the chunk at `pos` stands still.
@@ -11558,7 +11587,7 @@ impl Level {
 
     /// Whether `settle_pauses` has anything to look at.
     pub fn has_pauses(self) -> bool {
-        return not self.pauses.is_empty() or not self.pause_asks.is_empty()
+        return not self.pauses.is_empty()
     }
 
     /// Pauses and resumes the chunks asked for since the last tick, as the level's tick begins, so
@@ -11567,32 +11596,25 @@ impl Level {
     /// one resumed gets its block and fluid ticks as much later as it stood still. It looks only
     /// at the chunks that changed, not at each that's paused.
     pub fn settle_pauses(mut self, running: List<String>, last: i64) {
-        if self.pause_asks.is_empty() and self.pauses.all(|p| running.contains(p.0)) { return }
+        if self.pauses.all(|p| p.asked.is_empty() and not p.chunks.is_empty() and running.contains(p.owner)) { return }
         var touched = List<i64>()
-        for (owner, k, on) in self.pause_asks {
-            let at = self.pauses.position(|p| p.0 == owner)
-            if on {
-                if let i = at { self.pauses[i].1.insert(k) } else {
-                    var chunks = OpenHashSet<i64>()
-                    chunks.insert(k)
-                    self.pauses.push((owner.copy(), chunks))
-                }
-            } else if let i = at {
-                self.pauses[i].1.remove(k)
+        for p in mut self.pauses {
+            for (k, on) in p.asked {
+                if on { p.chunks.insert(k) } else { p.chunks.remove(k) }
+                touched.push(k)
             }
-            touched.push(k)
+            p.asked = OpenHashMap<i64, bool>()
         }
-        self.pause_asks.clear()
         var i = self.pauses.len()
         while i > 0 {
             i -= 1
-            let gone = not running.contains(self.pauses[i].0)
-            if gone { for k in self.pauses[i].1 { touched.push(k) } }
-            if gone or self.pauses[i].1.is_empty() { _ = self.pauses.remove(i) }
+            let gone = not running.contains(self.pauses[i].owner)
+            if gone { for k in self.pauses[i].chunks { touched.push(k) } }
+            if gone or self.pauses[i].chunks.is_empty() { _ = self.pauses.remove(i) }
         }
         var changes = List<(i64, bool)>()
         for k in touched {
-            let on = self.pauses.any(|p| p.1.contains(k))
+            let on = self.pauses.any(|p| p.chunks.contains(k))
             if on == self.paused_at.contains(k) { continue }
             if on {
                 self.paused_at.insert(k, last)
@@ -32464,7 +32486,7 @@ fn spawn_workers_follow_pauses() {
     let terrain = level.mob_terrain(none)
     var view = Box(Level.new(0, 0))
     for (on, ticks) in [(false, true), (true, false), (false, true)] {
-        level.ask_pause("a", pos, on)
+        _ = level.ask_pause("a", pos, on)
         level.settle_pauses(["a"], 0)
         let inputs = level.snapshot_spawn_inputs([pos], mobs)
         level.spawn_view(mut view, terrain, inputs, GLOBAL)
