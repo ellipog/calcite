@@ -563,6 +563,22 @@ Behalte `restart: unless-stopped` oder `Restart=on-failure` bei. Der Supervisor 
 
 Wie Java erhöht Calcite die Obergrenze für offene Dateien so weit wie vom System erlaubt. Liegt sie dann noch unter 4096, erscheint beim Serverstart eine Warnung im Log. Erhöhe sie mit `LimitNOFILE=` in der systemd-Unit oder mit `docker run --ulimit nofile=`.
 
+## Die Welt in einem Speicher-Plugin aufbewahren {#keeping-the-world-in-a-storage-plugin}
+
+Chunks, Entitäten und interessante Orte liegen in den Regionsdateien von Vanilla, sofern kein Speicher-Plugin sie verwaltet. Lege das Plugin in `plugins/` ab und erteile ihm in `plugins/capabilities.toml` die Berechtigungen `providers` und `dynamic_worlds`. Starte damit eine neue Welt oder ziehe die vorhandene um.
+
+| Einstellung (calcite.properties) | Standard | Wirkung |
+| --- | --- | --- |
+| `world-storage` | `anvil` | Wo eine bei diesem Start erstellte Welt gespeichert wird: `anvil` für die Regionsdateien von Vanilla oder die ID eines Speicher-Plugins. Eine vorhandene Welt bleibt, wo sie ist. Weicht das von der Einstellung ab, warnt der Server |
+
+Um eine Welt umzuziehen, stoppe den Server, lege ein Backup an und starte ihn einmal mit `--convert-storage <plugin ID>`. Mit `--convert-storage anvil` ziehst du sie zurück. Der Server kopiert jeden Datensatz, liest alle noch einmal und vergleicht sie. Erst danach verwendet er die neuen. Bricht er vorher ab, bleibt die Welt unverändert, und der nächste Start mit dieser Option beginnt von vorn. Fortschritt und Ergebnis stehen im Log.
+
+- Du brauchst Platz für zwei Kopien der Welt. Die alten Dateien bleiben im Ordner `storage/` jeder Dimension, die von Anvil in `storage/anvil/`. Lösche sie, sobald mit der Welt alles in Ordnung ist.
+- Von Plugins erstellte Welten bleiben, wo sie sind.
+- Diese Version muss die Welt schon einmal geöffnet haben, und `rescue-journal` muss aktiviert bleiben.
+- Beschädigte Datensätze lässt der Server aus. Welche und wie viele es sind, steht im Log. Schlägt ein Lesevorgang fehl oder lässt sich eine Regionsdatei nicht öffnen, bricht die Umwandlung ab.
+- Solange ein Plugin die Welt verwaltet, ist jeder Neustart vollständig: Die Verbindungen der Spieler werden getrennt, und der Server startet nur mit dem Plugin. Vanilla und Werkzeuge, die Regionsdateien lesen, sehen die Chunks erst wieder, wenn du die Welt zurückziehst.
+
 ## Tiefschlaf {#deep-sleep}
 
 Mit `deep-sleep=true` in `calcite.properties` fährt der Server herunter, wenn niemand online ist, und startet erneut, sobald jemand beitritt. Die Funktion ist standardmäßig deaktiviert und für Rechner mit vielen Servern gedacht. Bei einer neuen Welt belegte ein lediglich pausierter Server (`pause-when-empty-seconds`) noch etwa 120 MB Arbeitsspeicher, ein schlafender Server unter Linux weniger als 0,1 MB. Ein schlafender Server unter Linux benötigt bis zum nächsten Verbindungsversuch keine Prozessorzeit. Unter macOS oder wenn das System `execveat` oder `memfd_create` untersagt, bleibt der gesamte Supervisor im Arbeitsspeicher. Unter Linux sind das etwa 11 MB.
