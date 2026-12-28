@@ -7,7 +7,7 @@ import jrt.throwable.{log_lines, stack_text}
 import jrt.vm.{Began, Stopped, Vm, Want}
 import jrt.outside.{Held}
 import jrt.world_notes.{unfinished}
-import jrt.waits.{EXCHANGE_FRAME, Frame, HASH_FRAME, HashWork, HttpAsk, HttpResult, Run, WAIT_FRAME}
+import jrt.waits.{EXCHANGE_FRAME, Frame, HASH_FRAME, HashWork, HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult, InParts, Run, WAIT_FRAME}
 
 // A plugin's Java threads, on the one it has. `tools/jar2calcite/THREADS.md` says why it's like this.
 //
@@ -1069,12 +1069,75 @@ fn is_answered(vm: mut Vm, _on: Ref, id: i64) -> bool {
     if vm.waits.answers.contains(id) {
         return true
     }
-    let result = vm.host.http_result(id)
+    let number = if let p = vm.waits.parts.find(id) { p.now } else { id }
+    let result = vm.host.http_result(number)
     if result == HttpResult.Waiting {
         return false
     }
-    vm.waits.answers.insert(id, result)
+    let whole = with_its_parts(mut vm, id, result) else return false
+    vm.waits.answers.insert(id, whole)
     return true
+}
+
+/// How much is asked for at a time of an answer that's longer than the server gives at once, and the most there may be
+/// in all. It's all in the plugin's memory, as it is in Java's where a plugin reads it whole.
+const PART: usize = 8388608
+const MOST_IN_PARTS: usize = 134217728
+
+// What came of a request, or `none` where a part of it came and the next one is asked for. Libraries can be larger than
+// what the server gives at once, and repositories give a file in parts to whoever asks for them.
+fn with_its_parts(vm: mut Vm, id: i64, result: own HttpResult) -> HttpResult? {
+    var p = vm.waits.parts.remove(id) else return some(result)
+    let too_long = HttpResult.Failed(HttpFailure.TooLong)
+    let is_first = p.now == id
+    if (result == too_long) != is_first {
+        return some(result)
+    }
+    match result {
+        Answered(a) => {
+            // Somebody who doesn't know of parts would send all of it again.
+            let (from, whole) = part_in(a.headers) else return some(too_long)
+            if a.status != 206 or from != p.body.len() or a.body.is_empty() or whole > MOST_IN_PARTS or (p.whole > 0 and whole != p.whole) {
+                return some(too_long)
+            }
+            if p.whole == 0 {
+                p.whole = whole
+                p.headers = a.headers.filter(|h| not ["content-range", "content-length"].any(|n| h.name.to_lower_root() == n))
+                p.headers.push(HttpHeader { name: "Content-Length", value: "{whole}" })
+            }
+            p.body.extend(a.body)
+            if p.body.len() >= whole {
+                return some(HttpResult.Answered(HttpAnswer { status: 200, headers: p.headers.copy(), body: p.body.copy() }))
+            }
+        },
+        Failed(why) => {
+            if not is_first {
+                return some(HttpResult.Failed(why.copy()))
+            }
+        },
+        Waiting => {},
+    }
+    var ask = p.ask.copy()
+    ask.headers.push(HttpHeader { name: "Range", value: "bytes={p.body.len()}-{p.body.len() + PART - 1}" })
+    // So that it's still the same file.
+    if let mark = p.headers.find(|h| h.name.to_lower_root() == "etag") {
+        if not mark.value.starts_with("W/") {
+            ask.headers.push(HttpHeader { name: "If-Range", value: mark.value.copy() })
+        }
+    }
+    p.now = vm.host.http_start(ask)
+    vm.waits.parts.insert(id, p)
+    return none
+}
+
+// Where a part begins and how long all of it is, by `Content-Range: bytes 0-99/1234`.
+fn part_in(headers: List<HttpHeader>) -> (usize, usize)? {
+    let said = headers.find(|h| h.name.to_lower_root() == "content-range") else return none
+    let (range, whole) = said.value.trim().trim_prefix("bytes ").split_once("/") else return none
+    let (from, _) = range.split_once("-") else return none
+    let begins = usize.parse(from.trim()) else return none
+    let length = usize.parse(whole.trim()) else return none
+    return some((begins, length))
 }
 
 /// A password's hash as the server works it out beside the tick, which goes on meanwhile where the job can wait. `none`
@@ -1111,14 +1174,23 @@ pub fn exchange(vm: mut Vm, ask: HttpAsk, breaks: bool) -> HttpResult ! Thrown {
         id = f.prims[0]
     } else {
         id = vm.host.http_start(ask)
+        if ask.method == "GET" and not ask.headers.any(|h| h.name.to_lower_root() == "range") {
+            vm.waits.parts.insert(id, InParts { ask: ask.copy(), now: id })
+        }
     }
     let ends = until(mut vm, NEVER)
     match pause(mut vm, Want { what: "the network", check: is_answered, n: id, until: ends, outside: true, breaks: breaks }) {
         ok(true) => return vm.waits.answers.remove(id) ?? HttpResult.Waiting,
         ok(false) => {
-            vm.host.http_forget(id)
+            let under_way = vm.waits.parts.remove(id)
+            vm.host.http_forget(under_way?.now ?? id)
             fail vm.raise(IOEXCEPTION, "Calcite can't wait any longer for {ask.url} here, since the whole server stands still meanwhile. A scheduled task or another thread can")
         },
-        err(e) => fail vm.leave(e, EXCHANGE_FRAME, [], [id]),
+        err(e) => {
+            if not e.passes() {
+                _ = vm.waits.parts.remove(id)
+            }
+            fail vm.leave(e, EXCHANGE_FRAME, [], [id])
+        },
     }
 }

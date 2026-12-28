@@ -35,6 +35,7 @@ fn main() {
     update_check_fails()
     changes_before_it_waits()
     two_requests()
+    long_answers()
     refused_waits()
     no_handler_sees_it()
     queue_waits()
@@ -249,6 +250,67 @@ fn two_requests() {
     assert(not run_waiting(mut vm, task, ask_twice)! and not run_waiting(mut vm, task, ask_twice)! and run_waiting(mut vm, task, ask_twice)!, "it waits for each")
     is(vm.host.done.join("|"), "log INFO one|log INFO got 2|log INFO got end", "and says everything once")
     assert(vm.host.asked.len() == 2, "with two requests")
+}
+
+const LONG: str = "http://a.example/long"
+
+fn fetch_long(vm: mut Vm, _task: Ref) ! Thrown {
+    let got = try fetch(mut vm, String(LONG))
+    vm.host.log("INFO", "got {got}")
+}
+
+fn part(status: i32, range: str, body: str) -> HttpResult {
+    return HttpResult.Answered(HttpAnswer { status: status, headers: [HttpHeader { name: "content-range", value: String(range) }, HttpHeader { name: "ETag", value: "\"one\"" }], body: String(body).to_bytes() })
+}
+
+// Fetches it with the parts that are given, by where each begins, and says how that ended and what was asked for.
+fn fetched_long(parts: List<(usize, HttpResult)>) -> (String, List<String>) {
+    var vm = start()
+    let task = new_task(mut vm)
+    vm.host.web.insert(LONG, HttpResult.Failed(HttpFailure.TooLong))
+    for (from, came) in parts {
+        vm.host.web.insert("{LONG} bytes={from}-{from + 8388607}", came.copy())
+    }
+    var ended = String()
+    for _ in 0..8 {
+        match run_waiting(mut vm, task, fetch_long) {
+            ok(true) => {
+                ended = vm.host.done.join("|")
+                break
+            },
+            ok(false) => {},
+            err(e) => {
+                ended = told(mut vm, e)
+                break
+            },
+        }
+    }
+    assert(vm.stopped.is_empty() and vm.waits.parts.is_empty() and vm.waits.answers.is_empty(), "nothing is left of it")
+    return (ended, vm.host.asked.map(|a| a.headers.filter(|h| h.name.contains("Range")).map(|h| h.value.copy()).join(" ")))
+}
+
+// An answer that's longer than the server gives at once comes in parts.
+fn long_answers() {
+    let (whole, asked) = fetched_long([(0, part(206, "bytes 0-2/7", "abc")), (3, part(206, "bytes 3-6/7", "defg"))])
+    is(whole, "log INFO got abcdefg", "all of it, as if it had come at once")
+    is(asked.join("|"), "|bytes=0-8388607|bytes=3-8388610 \"one\"", "each part is asked for once, of the same file")
+    let refusals: List<(str, List<(usize, HttpResult)>)> = [
+        ("one who doesn't know of parts", [(0, part(200, "", "abc"))]),
+        ("another file by now", [(0, part(206, "bytes 0-2/7", "abc")), (3, part(200, "", "xyz"))]),
+        ("another part", [(0, part(206, "bytes 1-2/7", "bc"))]),
+        ("another length", [(0, part(206, "bytes 0-2/7", "abc")), (3, part(206, "bytes 3-6/9", "defg"))]),
+        ("nothing in it", [(0, part(206, "bytes 0-0/7", ""))]),
+        ("too much", [(0, part(206, "bytes 0-2/999999999999", "abc"))]),
+        ("no number", [(0, part(206, "bytes 0-2/*", "abc"))]),
+        ("none at all", []),
+    ]
+    for (why, parts) in refusals {
+        let (ended, _) = fetched_long(parts)
+        assert(ended.starts_with("java.io.IOException: Calcite gives a plugin at most 16 MiB of an answer at once"), "{why}: {ended}")
+    }
+    // What goes wrong halfway is what's thrown.
+    let (broken, _) = fetched_long([(0, part(206, "bytes 0-2/7", "abc")), (3, HttpResult.Failed(HttpFailure.Closed))])
+    is(broken, "java.net.SocketException: Unexpected end of file from server", "a connection that breaks off")
 }
 
 // What a function that can go on after a wait must never do: ask for one thing, and then another.
