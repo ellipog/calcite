@@ -563,6 +563,22 @@ Zachowaj ustawienie `restart: unless-stopped` lub `Restart=on-failure`. Proces n
 
 Podobnie jak Java, Calcite podnosi limit otwartych plików do najwyższej wartości dozwolonej przez system. Jeśli nadal wynosi ona mniej niż 4096, przy uruchamianiu serwera w logu pojawi się ostrzeżenie. Podnieś limit za pomocą `LimitNOFILE=` w pliku jednostki systemd lub poleceniem `docker run --ulimit nofile=`.
 
+## Przechowywanie świata we wtyczce {#keeping-the-world-in-a-storage-plugin}
+
+Chunki, byty i punkty zainteresowania znajdują się w plikach regionów znanych z vanilla, chyba że przechowuje je wtyczka. Umieść wtyczkę w `plugins/` i przyznaj jej uprawnienia `providers` i `dynamic_worlds` w pliku `plugins/capabilities.toml`. Następnie utwórz z nią nowy świat lub przenieś obecny.
+
+| Ustawienie (calcite.properties) | Domyślnie | Działanie |
+| --- | --- | --- |
+| `world-storage` | `anvil` | Miejsce przechowywania świata tworzonego przy tym uruchomieniu: `anvil`, czyli pliki regionów vanilla, lub identyfikator wtyczki przechowującej dane. Istniejący świat pozostaje tam, gdzie jest. Jeśli to inne miejsce niż w ustawieniu, serwer wyświetla ostrzeżenie |
+
+Aby przenieść świat, zatrzymaj serwer, zrób kopię zapasową i uruchom go raz z opcją `--convert-storage <plugin ID>`. Opcja `--convert-storage anvil` przenosi świat z powrotem. Serwer kopiuje każdy rekord, odczytuje wszystkie ponownie i je porównuje. Dopiero wtedy zaczyna korzystać z nowych. Jeśli przerwie pracę wcześniej, świat pozostaje bez zmian, a następne uruchomienie z tą opcją zaczyna od początku. Postęp i wynik znajdziesz w logu.
+
+- Potrzebujesz miejsca na dwie kopie świata. Stare pliki pozostają w katalogu `storage/` każdego wymiaru, a pliki Anvil w `storage/anvil/`. Usuń je, gdy upewnisz się, że ze światem wszystko w porządku.
+- Światy utworzone przez wtyczki pozostają na swoim miejscu.
+- Ta wersja musiała już wcześniej otworzyć ten świat, a `rescue-journal` musi pozostać włączone.
+- Uszkodzone rekordy serwer pomija, a log podaje, które to są i ile ich jest. Jeśli odczyt się nie powiedzie albo nie da się otworzyć pliku regionu, konwersja zostaje przerwana.
+- Dopóki świat przechowuje wtyczka, każdy restart jest pełny: gracze zostają rozłączeni, a serwer uruchamia się tylko z tą wtyczką. Vanilla i narzędzia czytające pliki regionów nie widzą chunków, dopóki nie przeniesiesz ich z powrotem.
+
 ## Głębokie uśpienie {#deep-sleep}
 
 Jeśli ustawisz `deep-sleep=true` w pliku `calcite.properties`, serwer wyłączy się, gdy nikt nie będzie połączony, i uruchomi się ponownie, gdy ktoś dołączy. Domyślnie ta funkcja jest wyłączona. Przydaje się na maszynach obsługujących wiele serwerów. W teście z nowym światem serwer z samą pauzą (`pause-when-empty-seconds`) zajmował około 120 MB pamięci, a uśpiony serwer w Linuksie poniżej 0,1 MB. W Linuksie uśpiony serwer w ogóle nie zużywa czasu procesora, dopóki ktoś się nie połączy. W macOS oraz na systemach, które nie zezwalają na użycie `execveat` lub `memfd_create`, cały proces nadzorujący pozostaje w pamięci. W Linuksie zajmuje wtedy około 11 MB.

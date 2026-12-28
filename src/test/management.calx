@@ -374,6 +374,15 @@ fn units() {
     assert(read_head("GET / HTTP/1.1\r\nContent-Length: 9223372036854775808\r\n\r\n".to_bytes())!.invalid, "a Content-Length past the signed long range")
     let zero_padded = read_head("GET / HTTP/1.1\r\nContent-Length: 03\r\n\r\nabc".to_bytes())!
     assert(not zero_padded.invalid and zero_padded.content_length == some(3usize), "a zero-padded Content-Length")
+    // Transfer-Encoding follows Netty's RFC 9112 checks: chunked only, once and last, HTTP/1.1
+    // alone, and never beside a Content-Length.
+    assert(not read_head("GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_bytes())!.invalid, "a chunked head")
+    assert(not read_head("GET / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n".to_bytes())!.invalid, "chunked last")
+    assert(read_head("GET / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n".to_bytes())!.invalid, "a transfer coding not ending in chunked")
+    assert(read_head("GET / HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\n\r\n".to_bytes())!.invalid, "chunked not last")
+    assert(read_head("GET / HTTP/1.1\r\nTransfer-Encoding: chunked, chunked\r\n\r\n".to_bytes())!.invalid, "chunked twice")
+    assert(read_head("GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\nabc".to_bytes())!.invalid, "chunked with a Content-Length")
+    assert(read_head("GET / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n".to_bytes())!.invalid, "chunked on HTTP/1.0")
     assert(read_head("GET / HTTP/1.1\u{b}\r\nHost: a\r\n\r\n".to_bytes())!.invalid, "a request line with a trailing vertical tab")
     assert(read_head("GET / HTTP/1.1\u{7f}\r\nHost: a\r\n\r\n".to_bytes())!.invalid, "a request line with a trailing DEL")
 }
@@ -1213,6 +1222,97 @@ fn hixie_endless_length() {
     thread.join()
 }
 
+// A Hixie length frame may have eight length digits, as Netty's `WebSocket00FrameDecoder`
+// reads them: seven 0x80 continuation digits and a final 0x01 make a one-byte binary frame,
+// after which the connection goes on.
+fn hixie_eight_digit_length() {
+    let mnet = Net.new()!
+    let game_net = Net.new()!
+    let port = mnet.listen("127.0.0.1", 0)!
+    let told = Receiver<ToManagement>()
+    var to = told.sender()
+    let jobs = Receiver<Job>()
+    let waker = mnet.waker()!
+    let thread = unsafe { Thread.spawn(Management { net: mnet, secret: String(SECRET), origins: [], heartbeat: 0, log: Log.console(), jobs: jobs.sender(), game: game_net.waker()!, told: told, threads: 4, port: port }) }
+
+    let cnet = Net.new()!
+    let c = cnet.connect("127.0.0.1", port)!
+    var events = List<Event>()
+    var buf = List<u8>()
+    var connected = false
+    var turns = 0
+    while not connected {
+        cnet.poll(50, mut events)
+        for e in events {
+            if e == Event.Connected(c) {
+                connected = true
+            }
+        }
+        turns += 1
+        assert(turns < 50, "Hixie length test client never connected")
+    }
+    cnet.write(c, "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: WebSocket\r\nConnection: Upgrade\r\nOrigin: http://localhost\r\nAuthorization: Bearer {SECRET}\r\n\r\n".to_bytes())
+    var upgraded = false
+    turns = 0
+    while not upgraded {
+        cnet.poll(50, mut events)
+        for e in events {
+            if let Event.Received(rc) = e {
+                _ = cnet.read(rc, mut buf)
+            }
+        }
+        let text = String.from_utf8(buf.copy()) ?? String()
+        if let at = text.find("\r\n\r\n") {
+            assert(text[..at].starts_with("HTTP/1.1 101 "), "Hixie length test upgrade failed: {text[..at]}")
+            buf = buf[at + 4..].copy()
+            upgraded = true
+        }
+        turns += 1
+        assert(turns < 50, "Hixie length test client never upgraded")
+    }
+
+    // A type byte with its top bit set, then eight length digits: seven with the
+    // continuation bit, and a last 0x01, for a one-byte binary frame. The frame's one
+    // payload byte follows, then a text request whose answer shows the connection is still open.
+    var wire: List<u8> = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01, 0x41, 0]
+    wire.extend("\{\"id\":1,\"method\":\"nope\"\}".to_bytes())
+    wire.push(255)
+    cnet.write(c, wire)
+    cnet.flush()
+    var got = false
+    var closed = false
+    turns = 0
+    while not got and not closed and turns < 20 {
+        cnet.poll(50, mut events)
+        for e in events {
+            match e {
+                Event.Received(rc) => {
+                    if rc == c {
+                        _ = cnet.read(rc, mut buf)
+                    }
+                },
+                Event.Closed(rc) => {
+                    if rc == c {
+                        closed = true
+                    }
+                },
+                _ => {},
+            }
+        }
+        if buf.any(|b| b == 255) {
+            got = true
+        }
+        turns += 1
+    }
+    assert(not closed and got, "management server closed a Hixie frame with eight length digits")
+    let reply = String.from_utf8(buf[1..buf.len() - 1].copy()) ?? String()
+    assert(buf[0] == 0 and buf[buf.len() - 1] == 255 and reply.contains("\"id\":1"), "unexpected Hixie reply: {buf}")
+    cnet.free()
+    to.send(ToManagement.Stop)
+    waker.wake()
+    thread.join()
+}
+
 // CRLFs before a request are dropped as they come, so a client can't grow the management
 // server's buffer or rescan it on every read with them.
 fn leading_blank() {
@@ -1365,6 +1465,7 @@ pub fn main() {
     tls_end_to_end(P12_RSA2048_B64, "testpass", 1)
     stop_closes_clients()
     hixie_endless_length()
+    hixie_eight_digit_length()
     leading_blank()
     head_limit()
     pending_buffer_cap()
@@ -1437,6 +1538,19 @@ pub fn main() {
     env.open()
     env.send("GET / HTTP/1.0\r\nHost: localhost\r\nAuthorization: Bearer {SECRET}\r\nExpect: something-else\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n".to_bytes())
     check(env.head(), "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+
+    // A chunked request body is taken before the handshake, as Netty's decoder and aggregator
+    // take it: the answer waits for the last chunk, and no chunk byte is read as a frame.
+    env.open()
+    var chunked_upgrade = upgrade_with("Transfer-Encoding: chunked\r\n")
+    chunked_upgrade.extend("4;x=1\r\nabcd\r\n".to_bytes())
+    env.send(chunked_upgrade)
+    env.turn()
+    assert(env.buf.is_empty(), "the handshake answered before its chunked body ended")
+    env.send("0\r\nX-Trailer: value\r\n\r\n".to_bytes())
+    check(env.head(), "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+    env.send(masked(9, "hey".to_bytes()))
+    check(joined(env.frames(1)), "10:[104, 101, 121]\n")
 
     // A bearer token after the scheme needs no space, as `AuthenticationHandler` trims it.
     env.open()

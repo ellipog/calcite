@@ -151,6 +151,7 @@ Un identificador es un `u64`: el índice del slot en los bits 0 a 31, su generac
 | `resource_packs` | 12 | 1.8 | Paquetes de recursos que un plugin publica con el servidor en marcha y que los jugadores descargan desde el propio puerto del servidor o desde la dirección del operador. |
 | `live` | 14 | 1.22 | Una instancia live: memoria que dura entre las llamadas del plugin, salvo las de generación de mundos y paquetes sin procesar, y funciones que leen y cambian el mundo al instante. Solo para plugins nativos. |
 | `feature_types` | 15 | 1.22 | Tipos de feature del plugin para que los paquetes de datos los usen en la generación de mundos. Una biblioteca nativa precompilada también la tiene. |
+| `storage_jobs` | 17 | 1.44 | Trabajos para un proveedor de `storage_claim`: el servidor le dice qué registros leerá pronto, ejecuta en otros hilos el trabajo que reparte y le pide mantenimiento mientras no se le pide nada más. La guía de proveedores de almacenamiento describe las operaciones. |
 | `data_folder` | 13 | 1.20 | Una carpeta de `plugins/` que un plugin lee y escribe al momento, como la que tenía cuando era un plugin de Java. |
 | `web` | 16 | 1.28 | Páginas web en el propio puerto del servidor, o en uno que configure el operador, a las que responde un programa de esta máquina. Un servidor con `plugin-web=false` no la tiene. |
 

@@ -563,6 +563,22 @@ Mantenha `restart: unless-stopped` ou `Restart=on-failure`. O supervisor trata o
 
 Assim como o Java, o Calcite aumenta seu limite de arquivos abertos até onde o sistema permite. Se ainda ficar abaixo de 4096, o log avisa quando o servidor inicia. Aumente-o com `LimitNOFILE=` na unit do systemd ou com `docker run --ulimit nofile=`.
 
+## Guardar o mundo em um plugin de armazenamento {#keeping-the-world-in-a-storage-plugin}
+
+Chunks, entidades e pontos de interesse ficam nos arquivos de região do vanilla, a menos que um plugin de armazenamento os guarde. Coloque o plugin em `plugins/` e conceda a ele `providers` e `dynamic_worlds` em `plugins/capabilities.toml`. Depois, crie um mundo novo com ele ou mova o que você já tem.
+
+| Configuração (calcite.properties) | Padrão | O que faz |
+| --- | --- | --- |
+| `world-storage` | `anvil` | O que guarda um mundo criado nesta inicialização: `anvil` para os arquivos de região do vanilla, ou o ID de um plugin de armazenamento. Um mundo que já existe fica onde está, e o servidor avisa se for em outro lugar |
+
+Para mover um mundo, pare o servidor, faça um backup e inicie-o uma vez com `--convert-storage <plugin ID>`. `--convert-storage anvil` o traz de volta. O servidor copia todos os registros, lê todos de novo e os compara, e só então usa os novos. Se ele parar antes disso, o mundo está como estava, e a próxima inicialização com a opção começa de novo. O log diz quanto já foi feito e qual foi o resultado.
+
+- Você precisa de espaço para o mundo duas vezes. Os arquivos antigos ficam na pasta `storage/` de cada dimensão, os do Anvil em `storage/anvil/`. Apague-os quando estiver satisfeito com o mundo.
+- Os mundos criados por plugins ficam onde estão.
+- Esta versão precisa já ter aberto o mundo antes, e `rescue-journal` precisa continuar ativado.
+- O log mostra quais registros danificados o servidor ignorou e quantos foram. A conversão para se uma leitura falhar ou se não for possível abrir um arquivo de região.
+- Enquanto um plugin guarda o mundo, um reinício é sempre completo: os jogadores são desconectados, e o plugin precisa estar presente para o servidor iniciar. O vanilla e as ferramentas que leem arquivos de região não veem os chunks até você movê-los de volta.
+
 ## Sono profundo {#deep-sleep}
 
 Com `deep-sleep=true` no `calcite.properties`, o servidor desliga enquanto ninguém está online e inicia de novo quando alguém entra. Vem desativado por padrão. Foi feito para máquinas que rodam muitos servidores: em um mundo novo, um servidor apenas pausado (`pause-when-empty-seconds`) ocupava 120 MB de memória, e um dormindo no Linux, menos de 0,1 MB. No Linux, um servidor dormindo não usa nada de processador até alguém se conectar. No macOS, ou quando o sistema proíbe `execveat` ou `memfd_create`, o supervisor inteiro continua na memória, o que no Linux ocupa cerca de 11 MB.
