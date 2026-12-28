@@ -4517,7 +4517,7 @@ An entity went out of its world: killed, discarded, despawned, unloaded or off t
 
 ## mob_target
 
-A mob is about to take a target, or lets the one it has go. Cancelling leaves it as it was, and a handler can give it another one. Mobs that find their way by memories, such as piglins or villagers, aren't told of.
+A mob is about to take a target, or lets the one it has go. Cancelling leaves it as it was, and a handler can give it another one. Mobs that find their way by memories, such as piglins or villagers, aren't told of. It also comes before a mob follows the food in a player's hand, each time it looks for one, every other tick, and before an experience orb goes to a player.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -4525,10 +4525,10 @@ A mob is about to take a target, or lets the one it has go. Cancelling leaves it
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | no | The mob. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob or the experience orb. |
 | `target` | [`handle:entity`](README.md#handles) | yes | The new target, left out for none. Optional. |
 | `was` | [`handle:entity`](README.md#handles) | no | The target it has, left out for none. Optional. |
-| `why` | `str` | no | Why: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` or `reinforcement_target`, or `forgot_target` or `target_died` where it lets one go. Optional. |
+| `why` | `str` | no | Why: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision`, `reinforcement_target` or `tempt`, for food, or `forgot_target` or `target_died` where it lets one go. Optional. |
 
 ## explosion_blocks
 

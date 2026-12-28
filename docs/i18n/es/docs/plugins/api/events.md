@@ -4517,7 +4517,7 @@ Una entidad salió de su mundo: murió, se descartó, desapareció, se descargó
 
 ## mob_target
 
-Una criatura está a punto de tomar un objetivo o suelta el que tiene. Cancelar la deja como estaba, y un manejador puede darle otro. No se avisa de las criaturas que se guían por recuerdos, como los piglins o los aldeanos.
+Una criatura está a punto de tomar un objetivo o suelta el que tiene. Cancelar la deja como estaba, y un manejador puede darle otro. No se avisa de las criaturas que se guían por recuerdos, como los piglins o los aldeanos. También llega antes de que una criatura siga la comida que un jugador tiene en la mano, cada vez que la busca, un tick sí y otro no, y antes de que un orbe de experiencia vaya hacia un jugador.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -4525,10 +4525,10 @@ Una criatura está a punto de tomar un objetivo o suelta el que tiene. Cancelar 
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | no | La criatura. |
+| `entity` | [`handle:entity`](README.md#handles) | no | La criatura o el orbe de experiencia. |
 | `target` | [`handle:entity`](README.md#handles) | sí | El nuevo objetivo. Se omite si no hay ninguno. Opcional. |
 | `was` | [`handle:entity`](README.md#handles) | no | El objetivo que tiene. Se omite si no hay ninguno. Opcional. |
-| `why` | `str` | no | Por qué: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` o `reinforcement_target`, o bien `forgot_target` o `target_died` si suelta el que tiene. Opcional. |
+| `why` | `str` | no | Por qué: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision`, `reinforcement_target` o `tempt`, por comida, o bien `forgot_target` o `target_died` si suelta el que tiene. Opcional. |
 
 ## explosion_blocks
 

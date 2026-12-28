@@ -4517,7 +4517,7 @@ Eine Entität hat ihre Welt verlassen: getötet, entfernt, despawnt, entladen od
 
 ## mob_target
 
-Ein Mob nimmt gleich ein Ziel ins Visier oder lässt von seinem bisherigen ab. Bei einem Abbruch bleibt es beim Alten, und ein Handler kann ihm ein anderes geben. Mobs, die sich nach Erinnerungen richten, etwa Piglins oder Dorfbewohner, werden nicht gemeldet.
+Ein Mob nimmt gleich ein Ziel ins Visier oder lässt von seinem bisherigen ab. Bei einem Abbruch bleibt es beim Alten, und ein Handler kann ihm ein anderes geben. Mobs, die sich nach Erinnerungen richten, etwa Piglins oder Dorfbewohner, werden nicht gemeldet. Das Ereignis kommt auch, bevor ein Mob dem Futter in der Hand eines Spielers folgt, und zwar jedes Mal, wenn er danach sucht, also jeden zweiten Tick, und bevor eine Erfahrungskugel zu einem Spieler schwebt.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4525,10 +4525,10 @@ Ein Mob nimmt gleich ein Ziel ins Visier oder lässt von seinem bisherigen ab. B
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Der Mob. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Mob oder die Erfahrungskugel. |
 | `target` | [`handle:entity`](README.md#handles) | ja | Das neue Ziel. Entfällt, wenn es kein Ziel gibt. Optional. |
 | `was` | [`handle:entity`](README.md#handles) | nein | Das bisherige Ziel, entfällt ohne Ziel. Optional. |
-| `why` | `str` | nein | Der Grund: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` oder `reinforcement_target`. Lässt der Mob ab, `forgot_target` oder `target_died`. Optional. |
+| `why` | `str` | nein | Der Grund: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision`, `reinforcement_target` oder bei Futter `tempt`. Lässt der Mob ab, `forgot_target` oder `target_died`. Optional. |
 
 ## explosion_blocks
 

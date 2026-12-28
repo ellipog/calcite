@@ -4517,7 +4517,7 @@ Uma entidade saiu do mundo dela: morta, descartada, sumida, descarregada ou a ca
 
 ## mob_target
 
-Uma criatura está prestes a escolher um alvo ou desiste do que tem. Cancelar a deixa como estava, e um manipulador pode dar outro a ela. Não há aviso sobre criaturas que se guiam por memórias, como piglins e aldeões.
+Uma criatura está prestes a escolher um alvo ou desiste do que tem. Cancelar a deixa como estava, e um manipulador pode dar outro a ela. Não há aviso sobre criaturas que se guiam por memórias, como piglins e aldeões. Também vem antes de uma criatura seguir a comida na mão de um jogador, cada vez que ela procura, a cada dois ticks, e antes de um orbe de experiência ir até um jogador.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -4525,10 +4525,10 @@ Uma criatura está prestes a escolher um alvo ou desiste do que tem. Cancelar a 
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | não | A criatura. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura ou o orbe de experiência. |
 | `target` | [`handle:entity`](README.md#handles) | sim | O novo alvo. É omitido se não houver nenhum. Opcional. |
 | `was` | [`handle:entity`](README.md#handles) | não | O alvo que ela tem. É omitido se não houver nenhum. Opcional. |
-| `why` | `str` | não | Por quê: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` ou `reinforcement_target`, ou então `forgot_target` ou `target_died` quando ela desiste de um. Opcional. |
+| `why` | `str` | não | Por quê: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision`, `reinforcement_target` ou `tempt`, por comida, ou então `forgot_target` ou `target_died` quando ela desiste de um. Opcional. |
 
 ## explosion_blocks
 

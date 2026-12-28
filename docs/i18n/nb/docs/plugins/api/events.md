@@ -4517,7 +4517,7 @@ En entitet gikk ut av verdenen: drept, forkastet, despawnet, lastet ut eller på
 
 ## mob_target
 
-En mob skal til å velge et mål, eller gir opp det den har. Avbryter du, blir det som før, og en behandler kan gi den et annet. Mober som styres av minner, som pigliner og landsbyboere, meldes det ikke om.
+En mob skal til å velge et mål, eller gir opp det den har. Avbryter du, blir det som før, og en behandler kan gi den et annet. Mober som styres av minner, som pigliner og landsbyboere, meldes det ikke om. Hendelsen kommer også før en mob følger etter maten en spiller har i hånden, hver gang den ser etter en, annethvert tick, og før en erfaringskule beveger seg mot en spiller.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -4525,10 +4525,10 @@ En mob skal til å velge et mål, eller gir opp det den har. Avbryter du, blir d
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nei | Moben. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Moben eller erfaringskulen. |
 | `target` | [`handle:entity`](README.md#handles) | ja | Det nye målet. Utelates hvis moben ikke har noe mål. Valgfritt. |
 | `was` | [`handle:entity`](README.md#handles) | nei | Målet den har. Utelates hvis den ikke har noe. Valgfritt. |
-| `why` | `str` | nei | Hvorfor: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` eller `reinforcement_target`, eller `forgot_target` eller `target_died` når den gir opp målet. Valgfritt. |
+| `why` | `str` | nei | Hvorfor: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision`, `reinforcement_target` eller `tempt`, for mat, eller `forgot_target` eller `target_died` når den gir opp målet. Valgfritt. |
 
 ## explosion_blocks
 

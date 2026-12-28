@@ -4517,7 +4517,7 @@ Byt opuścił swój świat: został zabity, usunięty, zniknął samoistnie, usu
 
 ## mob_target
 
-Mob ma obrać cel lub porzuca dotychczasowy. Po anulowaniu nic się nie zmienia, a funkcja obsługi może wskazać inny cel. Zdarzenie nie obejmuje mobów kierujących się wspomnieniami, takich jak pigliny czy osadnicy.
+Mob ma obrać cel lub porzuca dotychczasowy. Po anulowaniu nic się nie zmienia, a funkcja obsługi może wskazać inny cel. Zdarzenie nie obejmuje mobów kierujących się wspomnieniami, takich jak pigliny czy osadnicy. Występuje też, zanim mob pójdzie za jedzeniem w ręce gracza, za każdym razem, gdy go szuka, czyli co drugi tick, oraz zanim kula doświadczenia ruszy do gracza.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
@@ -4525,10 +4525,10 @@ Mob ma obrać cel lub porzuca dotychczasowy. Po anulowaniu nic się nie zmienia,
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nie | Mob. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Mob lub kula doświadczenia. |
 | `target` | [`handle:entity`](README.md#handles) | tak | Nowy cel. Pole pomijane, jeśli celu nie ma. Opcjonalne. |
 | `was` | [`handle:entity`](README.md#handles) | nie | Dotychczasowy cel. Pole pomijane, jeśli go nie ma. Opcjonalne. |
-| `why` | `str` | nie | Powód: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` lub `reinforcement_target`, a przy porzuceniu celu `forgot_target` lub `target_died`. Opcjonalne. |
+| `why` | `str` | nie | Powód: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision`, `reinforcement_target` lub `tempt` w przypadku jedzenia, a przy porzuceniu celu `forgot_target` lub `target_died`. Opcjonalne. |
 
 ## explosion_blocks
 
