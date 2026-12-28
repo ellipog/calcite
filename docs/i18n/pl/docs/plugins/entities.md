@@ -177,7 +177,7 @@ pub struct Brute {
 | `name` | Jego nazwa, gdy klient nie ma tłumaczenia dla tego typu. |
 | `goals` | Co robi: `'base'` (domyślnie), `'none'` lub [lista celów](#goals-of-its-own). |
 | `sounds` | Jak brzmi: `ambient`, `hurt`, `death` i `step`, każdy to ID dźwięku lub `'none'` (domyślnie takie jak u moba bazowego), oraz `ambient_interval`, ile ticków co najmniej milczy po dźwięku otoczenia. ID spoza `minecraft:` słyszą gracze, których paczka zasobów je zawiera. Od API 1.53. |
-| `spawns` | Gdzie [pojawia się sam](#spawning-by-itself) (domyślnie nigdzie). Od API 1.39. |
+| `spawns` | Gdzie [pojawia się sam](#spawning-by-itself) (domyślnie nigdzie). Od API 1.54. |
 
 Oprócz `mob` taki typ może mieć `callbacks` (tylko `interact`), `category`, `summonable` oraz te same wartości `template`, `width`, `height` i `eye_height` co mob bazowy. Rejestracja z innym kluczem, także wewnątrz `mob`, zwraca `bad_argument`.
 
@@ -255,7 +255,7 @@ pub struct Boar {
 - **Jego `category`** decyduje, jak często następuje próba. `monster` może pojawić się w każdym ticku, a `creature` w nowych chunkach i potem co 400 ticków. Nic z `misc`, kategorii żelaznego golema, nie pojawia się samo, więc typ oparty na nim potrzebuje innej `category`. Jeśli jest inna niż u moba bazowego, decyduje też o tym, czy zostaje: `creature` zostaje, a każdy inny znika, gdy w pobliżu nie ma gracza.
 - **Struktury** z własnymi mobami, na przykład forteca w Netherze, dostają tylko te moby.
 
-Typ może mieć najwyżej 32 wpisy. Typ z wartością spoza zakresu albo bez flagi `summonable` nie zostanie zarejestrowany: `bad_argument`. `spawns` jest dostępne od API 1.39.
+Typ może mieć najwyżej 32 wpisy. Typ z wartością spoza zakresu albo bez flagi `summonable` nie zostanie zarejestrowany: `bad_argument`. `spawns` jest dostępne od API 1.54.
 
 ### Jaja przywołujące i spawnery {#spawn-eggs-and-spawners}
 

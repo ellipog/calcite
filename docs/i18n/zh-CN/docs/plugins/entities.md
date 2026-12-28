@@ -177,7 +177,7 @@ pub struct Brute {
 | `name` | 客户端没有该类型的译名时显示的名称。 |
 | `goals` | 它的行为：`'base'`（默认）、`'none'` 或 [goal 列表](#goals-of-its-own)。 |
 | `sounds` | 它的声音：`ambient`、`hurt`、`death` 和 `step`，各为一个声音的 ID 或 `'none'`（默认与基础生物相同），以及 `ambient_interval`，即发出环境声后至少安静多少刻。不属于 `minecraft:` 的 ID，只有资源包中含有该声音的玩家才能听到。自 API 1.53 起可用。 |
-| `spawns` | 它[自然生成](#spawning-by-itself)的地点（默认不自然生成）。自 API 1.39 起可用。 |
+| `spawns` | 它[自然生成](#spawning-by-itself)的地点（默认不自然生成）。自 API 1.54 起可用。 |
 
 除 `mob` 外，这样的类型还可以有 `callbacks`（仅限 `interact`）、`category`、`summonable`，以及与基础生物相同的 `template`、`width`、`height` 和 `eye_height`。使用其他键注册时（包括在 `mob` 中），返回 `bad_argument`。
 
@@ -255,7 +255,7 @@ pub struct Boar {
 - **`category`** 决定尝试的频率。`monster` 每刻都可能出现，`creature` 则在新区块中出现，之后每 400 刻尝试一次。铁傀儡所属的 `misc` 中没有任何生物会自然生成，因此以它为基础的类型需要另一个 `category`。如果与基础生物的不同，它还决定生物是否保留：`creature` 会保留，其他类别在附近没有玩家时会消失。
 - **结构**如果有自己的生物，例如下界要塞，就只会生成那些生物。
 
-一个类型最多列出 32 项。值超出范围或不是 `summonable` 的类型不会被注册：`bad_argument`。`spawns` 自 API 1.39 起可用。
+一个类型最多列出 32 项。值超出范围或不是 `summonable` 的类型不会被注册：`bad_argument`。`spawns` 自 API 1.54 起可用。
 
 ### 刷怪蛋和刷怪笼 {#spawn-eggs-and-spawners}
 
