@@ -260,7 +260,7 @@ Hver tick utløser opptil 16 `"status_ping"`- og 16 `"pre_auth"`-hendelser. En k
 | `"player_experience_gain"` | ja | `player`, `amount`*, `reason` |
 | `"player_level_change"` | nei | `player`, `old_level`, `new_level` |
 | `"player_advancement_awarded"` | nei | `player`, `advancement`, `criterion` |
-| `"player_use_item"` | ja | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
+| `"player_use_item"` | ja | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_swing"` | nei | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | ja | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | nei | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
@@ -319,7 +319,10 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Klienten kan sende `"player_use_item"` for begge hender, også etter at en samhandling med en blokk eller entitet ikke gjorde noe. Spilleren sikter ikke nødvendigvis i luften. Sjekk `hand`, `item` og `sneaking`. For en egen handling setter du `handled` til true, og da beholdes stabelen. Sett `cooldown_ticks` (0 til 72000), med eller uten `handled`, for å starte en ventetid for den vanlige gruppen til itemet. Den starter når bruken starter, og erstatter itemets egen ventetid. Avbrudd har forrang og starter ingen ventetid. En tom hånd, en spiller i spectator eller en stabel som allerede har ventetid, gir ingen hendelse. SDK-et har [item-evner](inventories.md#item-abilities) som gjør disse sjekkene for deg.
+Klienten kan sende `"player_use_item"` for begge hender, også etter at en samhandling med en blokk eller entitet ikke gjorde noe. Spilleren sikter ikke nødvendigvis i luften. Sjekk `hand`, `item` og `sneaking`. For en egen handling setter du `handled` til true. Sett `cooldown_ticks` (0 til 72000), med eller uten `handled`, for å starte en ventetid for den vanlige gruppen til itemet. Den starter når bruken starter, og erstatter itemets egen ventetid. Avbrudd har forrang og starter ingen ventetid. En tom hånd, en spiller i spectator eller en stabel som allerede har ventetid, gir ingen hendelse. SDK-et har [item-evner](inventories.md#item-abilities) som gjør disse sjekkene for deg.
+
+Fra 1.57 kan en behandler med `world_write` bruke `after_use` til å bruke opp en ladning når den overtar bruken. Behold gjenstandens ID og `use_cooldown`, og ikke øk antallet. En tom sammensatt NBT-verdi tømmer hånden. En tom bytesekvens trekker forslaget tilbake. `handled` må være true når den samme behandleren returnerer. `Observe` ser forslaget før serveren sjekker hånden. Hvis bruken avbrytes eller innholdet i hånden endres, faller både endringen og nedkjølingen bort. Ladningen brukes også når behandleren teleporterer spilleren.
+Med `handled` alene blir gjenstanden i hånden til spilleren. Se [gjenstandstransaksjoner](inventories.md#spending-items-and-giving-rewards) for å bruke den opp og gi en belønning samtidig.
 
 `"player_swing"` ser klientens forespørsel om å svinge armen før serveren behandler den. Hendelsen oppgir hovedhånden, eventuelt item i hånden og om spilleren sniker ifølge serveren. Den kan ikke avbrytes. `"player_slot_change"` kan avvise bytte til en annen plass på hotbaren. Serveren sender den gamle plassen på nytt og lar eventuell bruk av et item fortsette. Plassene går fra 0 til 8.
 
@@ -406,6 +409,14 @@ API 1.5 legger til `"world_restore_result"`, utfallet av et `world_restore`-kall
 Bruk `"player_break_check"` for å beskytte en blokk før den fjernes, også når en plugin har bedt om å få den ødelagt. Det første slaget kan allerede ha utløst en effekt i blokken. En håndterer kan lese data, logge eller avbryte. Senere håndterere kan ikke oppheve et veto.
 
 En observatør trenger bare `events`. En håndterer som kan legge ned veto, krever også `protect_mining`. Hvis håndtereren feiler, nekter serveren spilleren å ødelegge blokken. Hvis pluginen deaktiveres etter flere feil, er utvinning blokkert til du retter eller fjerner pluginen og starter serveren på nytt.
+
+Siden API 1.47 kan en plugin som ikke beskytter noe, la utvinningen fortsette uten håndtereren når den er deaktivert, med `required: false`:
+
+```calx
+@on("player_break_check", required: false)
+```
+
+Mens pluginen kjører, nekter et mislykket kall fortsatt spilleren å ødelegge den blokken. Standardverdien er `true`, og en plugin som beskytter blokker, bør beholde den. Har en plugin to håndterere med samme prioritet, trenger begge `required: false`. På en server eldre enn API 1.47 stopper utvinningen fortsatt uten håndtereren. Uten SDK-ens attributter kaller du `event_set_required` under lastingen.
 
 Bruk spillerens UUID og en lokal regel i sjekken. Du kan lese data eller innstillinger for pluginen. Her kan du ikke kalle `permission_check`, funksjoner for inventaret eller andre tjenester.
 

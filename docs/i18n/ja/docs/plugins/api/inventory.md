@@ -48,7 +48,7 @@ int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 ## inventory_set
 
-スロットにアイテムスタックを入れます。`inventory_click` のものなど、読み取り専用のスナップショットには `denied`、同じ呼び出し内で `player_grant_items` を使った後のプレイヤーのインベントリには `conflict` を返します。`projectile_prepare`、`projectile_launch`、`projectile_fired`、`player_advancement_awarded` でも、対象プレイヤーのインベントリには `conflict` を返します。そこから呼び出したサービスやカスタムイベントも同様です。
+スロットにアイテムスタックを入れます。`inventory_click` のものなど、読み取り専用のスナップショットには `denied`、同じ呼び出し内で `player_grant_items` または `player_item_transaction` を使った後のプレイヤーのインベントリには `conflict` を返します。`projectile_prepare`、`projectile_launch`、`projectile_fired`、`player_advancement_awarded` でも、対象プレイヤーのインベントリには `conflict` を返します。そこから呼び出したサービスやカスタムイベントも同様です。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -296,5 +296,43 @@ int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, siz
 | `use_max` | `bool` | 配置できる完全な組を最大数まで配置します。 |
 | `reply` | `str` | 任意のプレイ用応答チャンネル。 |
 | `reply_prefix` | `bytes` | 結果の前に付ける最大 128 バイト。応答チャンネルがなければ空。 |
+
+成功時は 0 を返します。
+
+## player_item_sequence
+
+このプラグインでプレイヤーの最後に確定したアイテム取引の番号を読みます。後の呼び出しで確認してください。番号はインベントリと一緒に保存されます。記録が壊れていると bad_layout、すでに 1024 個のプラグイン ID が記録されている場合は新しい ID に budget_exceeded を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 445 | 1.58 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | この呼び出しからインベントリにアクセスできるプレイヤー。 |
+
+結果: `i64`. 最初の取引の前はゼロ、それ以降は最後に確定した番号です。
+
+## player_item_transaction
+
+送信者のリージョンコマンド、または player_use_item で最初に handled を true にしたハンドラーで、置換と報酬をまとめて予約します。それ以外の呼び出しは wrong_phase です。使用したスロットが指定されていない場合や内容が変わらない場合、不正なリクエストの場合は bad_argument を返します。空き不足の場合だけ denied を返します。古いスタック、番号の不一致、スロットの重複、after_use など競合する書き込みは conflict です。NBT の形式や取引記録が壊れていると bad_layout、記録数や効果の上限を超えると budget_exceeded です。予約後もコマンドの失敗、使用のキャンセル、他のインベントリ書き込みで通知なく破棄されることがあります。後で player_item_sequence を確認してください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 446 | 1.58 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | コマンドの送信者、またはアイテムを使うプレイヤー。 |
+| `sequence` | `i64` | 1 から始まる次の番号です。再試行には同じ番号を使います。 |
+| `request` | `bytes` | before と after の両方を含めて最大 262144 バイトの無名の NBT コンパウンドです。changes リストには 1～41 個の異なるスロットを指定します。各行に Int の slot が必要で、before と after のスタックは省略できます。省略したスタックは空を表します。任意の give リストは置換後に 1～36 スタックを追加します。コマンドは give だけでも送れます。 |
 
 成功時は 0 を返します。

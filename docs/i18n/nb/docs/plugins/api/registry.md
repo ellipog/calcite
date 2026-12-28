@@ -7,11 +7,11 @@ description: Legg til pluginens egne blokker, items, oppskrifter og andre oppfø
 
 Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
 
-Legge til egne registeroppføringer ved innlasting, før verdenen lastes. Eksisterende oppføringer kan ikke endres.
+En plugin registrerer oppføringer når den lastes inn. Nye ID-er legges til sist i de synkroniserte registrene. Se `registry_register` og `recipe_register` for reglene ved ny innlasting.
 
 ## registry_register
 
-Legger til en registeroppføring før verdenen lastes. Registeret tillater bare nye oppføringer. De lagres med ID og navnerom, så verdenene beholder dem når plugins oppdateres.
+Registrerer en oppføring når pluginen lastes inn. Verdenen lagrer ID-en med navnerom. Med `reconfigure` kan samme plugin deklarere et item på nytt med kompatible endringer i standardverdiene, `swings` eller `breaks_blocks` og beholde handlet.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -50,7 +50,7 @@ Resultat: `u32`. Blokkens første tilstands-ID. Resten følger i rekkefølge ett
 
 ## recipe_register
 
-Registrer en oppskrift ved lasting. Bruk prefikset `minecraft:` med `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` eller `smithing_trim`. Datapacks har forrang. Endringer krever omstart av serveren. Grensen er 256 oppskrifter per plugin og 1024 totalt. Sett `player_only` til true for formede, formløse og transmutasjonsoppskrifter for å utelate dem fra automatisk produksjon og blanding av fargestoffer. Kontroller spillerens tillatelser i `craft_item`. Standardverdien er false. For rustningsdekor angir du en navngitt `pattern` i stedet for `result`. Serveren hopper over oppskrifter som mangler et tilgjengelig mønster. Registrer den egne oppskriften og calcite:example-eksemplet med recipe_register etter serialisereren. Egne oppskrifter lest direkte fra datapakker beholder bare typen, så eksemplene må erklæres gjennom dette API-et.
+Registrer en oppskrift ved lasting. Bruk prefikset `minecraft:` med `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` eller `smithing_trim`. Datapacks har forrang. Som standard krever endringer omstart. Med `plugin-reload-registry-policy=reconfigure` erstattes hele oppskriftslisten til denne pluginen når den lastes inn på nytt uten feil. Oppskrifter som utelates, fjernes. Grensen er 256 oppskrifter per plugin og 1024 totalt. Sett `player_only` til true for formede, formløse og transmutasjonsoppskrifter for å utelate dem fra automatisk produksjon og blanding av fargestoffer. Kontroller spillerens tillatelser i `craft_item`. Standardverdien er false. For rustningsdekor angir du en navngitt `pattern` i stedet for `result`. Serveren hopper over oppskrifter som mangler et tilgjengelig mønster. Registrer den egne oppskriften og calcite:example-eksemplet med recipe_register etter serialisereren. Egne oppskrifter lest direkte fra datapakker beholder bare typen, så eksemplene må erklæres gjennom dette API-et.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

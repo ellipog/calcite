@@ -1,0 +1,449 @@
+/// Checks that the calls that take a mob type take a plugin's own (CAL-3391, D2731), on a live server,
+/// natively and on Wasmtime: goals taken out, moved and added, those only its base has under their
+/// name too, path costs, and the `mob_ai`, `combat` and
+/// `pathfinding` claims each reach the mobs of the type named and not their base's, and a claim on the
+/// base doesn't reach them. A type that isn't registered yet, a plain entity's and a claim no mob of a
+/// plugin's takes are refused. A type's `interact` is asked before what its base does, which goes on
+/// where it wasn't handled. A plugin turned off takes all of it back. A recording of them fighting
+/// plays back the same on one worker and on four.
+module test.plugin_mob_calls
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate}
+import protocol.ids.{packet_names}
+import protocol.play.{ServerboundInteract}
+import protocol.state.{Bound, State}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.network.{Network}
+import std.env.{variable}
+import std.fs.{copy_dir_all, current_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.goal_names.{edit_name}
+import world.goals.{FLAG_REMOVED, GoalSelector}
+import world.mob.{SPIDER, ZOMBIE}
+
+const ID: str = "tame"
+
+const TAME: str = ##"
+import calcite.{AbiError, Entity, EntityInteractCall, EntitySnapshot, GOAL_PHASE_CAN_CONTINUE, GOAL_PHASE_CAN_USE, GOAL_SELECTOR_GOALS, GOAL_SELECTOR_TARGETS, GlobalCtx, PATH_TYPE_WATER, PROVIDER_MODE_REPLACE, PROVIDER_PHYSICS, REGISTRY_ENTITY_TYPE, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_UNSUPPORTED, Vec3}
+import calcite.attrs.{command, entity, goal, override, plugin}
+import calcite.kit.{Part, Text, to_bytes}
+import std.bytes.{put_f32_le}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "tame", name: "Tame", version: "1.0.0", api: "1.20")
+pub struct Tame {
+    early: Early
+    guard: Guard
+    puppet: Puppet
+    shield: Shield
+    weaver: Weaver
+    walker: Walker
+    goat: Goat
+    hog: Hog
+    lamp: Lamp
+    edits: Edits
+    leap: Leap
+    led: Led
+    hard: Hard
+    still: Still
+    pigs: Pigs
+    abort: Abort
+}
+
+@entity("tame:guard")
+pub struct Guard {
+    pub mob: String = #"{base:'minecraft:zombie'}"#
+}
+
+@entity("tame:puppet")
+pub struct Puppet {
+    pub mob: String = #"{base:'minecraft:zombie'}"#
+}
+
+@entity("tame:shield")
+pub struct Shield {
+    pub mob: String = #"{base:'minecraft:zombie'}"#
+}
+
+@entity("tame:weaver")
+pub struct Weaver {
+    pub mob: String = #"{base:'minecraft:spider'}"#
+}
+
+@entity("tame:walker")
+pub struct Walker {
+    pub mob: String = #"{base:'minecraft:zombie'}"#
+}
+
+@entity("tame:goat", on_interact: "pet")
+pub struct Goat {
+    pub mob: String = #"{base:'minecraft:cow'}"#
+}
+
+@entity("tame:hog")
+pub struct Hog {
+    pub mob: String = #"{base:'minecraft:pig'}"#
+}
+
+@entity("tame:lamp")
+pub struct Lamp {
+    pub width: f32 = 0.5f32
+    pub height: f32 = 0.5f32
+}
+
+fn refused(ctx: GlobalCtx, target: str) ! AbiError {
+    match ctx.goal_remove(String(target), GOAL_SELECTOR_GOALS, String("TemptGoal"), -1) {
+        ok => panic("{target} took a goal edit"),
+        err(e) => if e.code != STATUS_UNSUPPORTED { fail e },
+    }
+}
+
+// The guard's type isn't registered yet.
+pub struct Early {}
+
+impl Part for Early {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try refused(ctx, "tame:guard")
+    }
+}
+
+pub struct Edits {}
+
+impl Part for Edits {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try refused(ctx, "tame:lamp")
+        try refused(ctx, "tame:nobody")
+        match ctx.provider_claim(PROVIDER_PHYSICS, String("tame:guard"), PROVIDER_MODE_REPLACE, 0) {
+            ok(_) => panic("a mob of a plugin's took a physics claim"),
+            err(e) => if e.code != STATUS_UNSUPPORTED { fail e },
+        }
+        let ok(ticking) = parse_snbt(String(#"{mob:{base:'minecraft:cow'},callbacks:['tick']}"#)) else panic("the definition doesn't read")
+        match ctx.registry_register(REGISTRY_ENTITY_TYPE, String("ticking"), to_bytes(ticking)) {
+            ok(_) => panic("a mob took a tick callback"),
+            err(e) => if e.code != STATUS_BAD_ARGUMENT { fail e },
+        }
+        try ctx.goal_remove(String("tame:guard"), GOAL_SELECTOR_GOALS, String("RandomLookAroundGoal"), -1)
+        try ctx.goal_remove(String("tame:weaver"), GOAL_SELECTOR_GOALS, String("SpiderAttackGoal"), -1)
+        try ctx.goal_move(String("tame:weaver"), GOAL_SELECTOR_TARGETS, String("SpiderTargetGoal"), -1, 7)
+        try ctx.path_malus_set(String("tame:guard"), PATH_TYPE_WATER, -1.0f32)
+    }
+}
+
+// Guards float up. No control of theirs is taken.
+@goal("tame:guard", priority: 0)
+pub fn leap(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool ! AbiError {
+    if phase == GOAL_PHASE_CAN_USE or phase == GOAL_PHASE_CAN_CONTINUE { return true }
+    try ctx.entity_set_velocity(Entity { raw: me.entity }, Vec3 { x: 0.0, y: 0.3, z: 0.0 })
+    return false
+}
+
+// Puppets too, led by their AI.
+@override("mob_ai", target: "tame:puppet", replace: true)
+pub fn led(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    if op != 1 { return [] }
+    let me = EntitySnapshot.read(input, 0)
+    try ctx.entity_set_velocity(Entity { raw: me.entity }, Vec3 { x: 0.0, y: 0.3, z: 0.0 })
+    return []
+}
+
+// A shield loses 1 to any hit.
+@override("combat", target: "tame:shield", replace: true, ops: 1)
+pub fn hard(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    var out = List<u8>()
+    put_f32_le(mut out, 1.0f32)
+    return out
+}
+
+// A walker finds no way.
+@override("pathfinding", target: "tame:walker", replace: true, ops: 1)
+pub fn still(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    return []
+}
+
+// Vanilla's pigs lose nothing, which hogs still do.
+@override("combat", target: "minecraft:pig", replace: true, ops: 1)
+pub fn pigs(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    var out = List<u8>()
+    put_f32_le(mut out, 0.0f32)
+    return out
+}
+
+// A goat used while sneaking takes the use, and jumps.
+fn pet(ctx: RegionCtx, call: EntityInteractCall) -> bool ! AbiError {
+    if call.flags & 2 == 0 { return false }
+    try ctx.entity_set_velocity(Entity { raw: call.entity }, Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    return true
+}
+
+@command("abort")
+pub fn abort(_ctx: GlobalCtx) -> Text {
+    panic("asked to")
+}
+"##
+
+fn check(okay: bool, reason: String) {
+    if not okay { panic(reason) }
+}
+
+fn wasmtime() -> bool {
+    var notes = List<String>()
+    return match locate(none, true, join(current_dir()!, "cache"), mut notes) {
+        ok(_) => true,
+        err(_) => {
+            if variable("CI") != none { panic("missing Wasmtime") }
+            false
+        },
+    }
+}
+
+// A host for a copy of the plugin in `dir` of its own, `name`, as a native library binds to one host
+// in a process.
+fn host_for(dir: String, name: String, wasm: bool, replays: bool = false) -> PluginHost {
+    let plugins = join(dir.copy(), "plugins-{name}")
+    copy_dir_all(join(dir.copy(), "plugins"), plugins.copy())!
+    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"), universe: join(dir, "universe-{name}"), trusted: [String(ID)], fault_limit: 5, replays: replays }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.before_packs(settings)
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+fn started(dir: String, name: String, wasm: bool, record: bool = false) -> Rig {
+    let (vanilla, host) = load_vanilla_data_for(host_for(dir.copy(), name.copy(), wasm))
+    let net = Net.new()!
+    var server = open_server_on(vanilla, if record { Link.record(net) } else { Link.live(net) }, join(dir, "world-{name}"), true)
+    server.seed_entities_from(7919)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set midnight", "difficulty normal", "forceload add 0 0"] { rig.console(String(c)) }
+    rig.tick_n(20)
+    return rig
+}
+
+fn mobs_of(server: mut Network) -> List<String> {
+    var out = server.mob_snapshot_for_test(0)
+    for (p, _, _, _, _) in server.entity_turns(0) { out.push("{p.id} {p.kind} {p.uuid} {p.x} {p.y} {p.z}") }
+    return out
+}
+
+fn of_kind(rig: Rig, kind: str) -> (i32, f64, f64, f64) {
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.kind == kind { return (p.id, p.x, p.y, p.z) }
+    }
+    panic("no {kind}")
+}
+
+// The faults of the plugin's calls since it was last asked.
+fn faults(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        if let Notice.Faulted(f) = n { out.push(f.message.copy()) }
+    }
+    return out
+}
+
+// The priorities `g`, of a mob made on `species`, has the goal `name` at, but where it's taken out.
+fn places(species: i32, g: GoalSelector, name: str) -> List<i32> {
+    var out = List<i32>()
+    for (priority, flags, held) in g.entries_for_test() {
+        if flags & FLAG_REMOVED != 0 { continue }
+        if let goal = held { if edit_name(species, goal) == name { out.push(priority) } }
+    }
+    return out
+}
+
+fn cleared(rig: mut Rig) {
+    rig.console("kill @e[type=!player]")
+    rig.tick_n(25)
+    rig.console("kill @e[type=!player]")
+    rig.tick()
+}
+
+fn applied(dir: String, wasm: bool) {
+    var rig = started(dir, String("a"), wasm)
+
+    // The guard's goal and the puppet's AI lift them, and nothing lifts a zombie.
+    for (kind, x) in [("tame:guard", 2), ("tame:puppet", 6), ("zombie", 10)] { rig.console("summon {kind} {x}.5 -60 4.5 \{PersistenceRequired:1b\}") }
+    rig.tick()
+    let (guard, zombie, puppet) = (of_kind(rig, "tame:guard").0, of_kind(rig, "minecraft:zombie").0, of_kind(rig, "tame:puppet").0)
+    let (its, _, _) = rig.server.mob_goals_for_test(0, guard)
+    let (zombies, _, _) = rig.server.mob_goals_for_test(0, zombie)
+    let (puppets, _, _) = rig.server.mob_goals_for_test(0, puppet)
+    check(its.edited() and its.has_plugin_goals(), "a guard's goals: {its.signature()}")
+    check(places(ZOMBIE, its, "RandomLookAroundGoal").is_empty() and places(ZOMBIE, zombies, "RandomLookAroundGoal").len() == 1, "who looks around, a guard: {its.signature()}, a zombie: {zombies.signature()}")
+    check(not zombies.edited() and not zombies.has_plugin_goals() and not puppets.edited(), "a zombie's goals: {zombies.signature()}, a puppet's: {puppets.signature()}")
+    check(rig.server.mob_pins_for_test(0, guard) == 1 and rig.server.mob_pins_for_test(0, zombie) == 0, "the path costs")
+    rig.tick_n(30)
+    check(of_kind(rig, "tame:guard").2 > -57.0 and of_kind(rig, "tame:puppet").2 > -57.0 and of_kind(rig, "minecraft:zombie").2 < -59.0, "who rose: {mobs_of(mut rig.server)}")
+    cleared(mut rig)
+
+    // A spider's goals have names of their own, which a mob made on one has too.
+    for (kind, x) in [("tame:weaver", 2), ("spider", 8)] { rig.console("summon {kind} {x}.5 -60 4.5 \{PersistenceRequired:1b\}") }
+    rig.tick()
+    let (weaver_id, spider_id) = (of_kind(rig, "tame:weaver").0, of_kind(rig, "minecraft:spider").0)
+    let (weaver, weavers, _) = rig.server.mob_goals_for_test(0, weaver_id)
+    let (spider, spiders, _) = rig.server.mob_goals_for_test(0, spider_id)
+    check(places(SPIDER, weaver, "SpiderAttackGoal").is_empty() and places(SPIDER, spider, "SpiderAttackGoal").len() == 1, "who bites, a weaver: {weaver.signature()}, a spider: {spider.signature()}")
+    check(places(SPIDER, weavers, "SpiderTargetGoal") == [7, 7] and not places(SPIDER, spiders, "SpiderTargetGoal").contains(7), "who is hunted, a weaver's: {weavers.signature()}, a spider's: {spiders.signature()}")
+    cleared(mut rig)
+
+    // A shield loses 1 where a zombie loses the hit, and so does a hog though a pig loses none.
+    for (kind, x) in [("tame:shield", 2), ("zombie", 6), ("tame:hog", 10), ("pig", 14)] { rig.console("summon {kind} {x}.5 -60 4.5 \{NoAI:1b,Tags:[\"hit\"]\}") }
+    rig.tick_n(3)
+    for kind in ["tame:shield", "zombie", "tame:hog", "pig"] { rig.console("damage @e[type={kind},limit=1] 5 generic") }
+    rig.tick()
+    for (kind, left) in [("tame:shield", "19.0"), ("zombie", "15.0"), ("tame:hog", "5.0"), ("pig", "10.0")] {
+        let health = answer(mut rig, "data get entity @e[type={kind},limit=1] Health")
+        check(health.contains(left), "a {kind} hit by 5: {health}")
+    }
+    cleared(mut rig)
+
+    // A walker that finds no way stays where it is, and a zombie beside it goes for the golem.
+    for (kind, x) in [("tame:walker", 2), ("zombie", 5)] { rig.console("summon {kind} {x}.5 -60 1.5 \{PersistenceRequired:1b,attributes:[\{id:\"minecraft:follow_range\",base:35.0d\}]\}") }
+    rig.console("summon iron_golem 4.5 -60 14.5 \{NoAI:1b\}")
+    rig.tick_n(60)
+    let (_, wx, _, wz) = of_kind(rig, "tame:walker")
+    let (_, _, _, zz) = of_kind(rig, "minecraft:zombie")
+    check(wx == 2.5 and wz == 1.5 and zz > 4.0, "who walked: {mobs_of(mut rig.server)}")
+    cleared(mut rig)
+
+    used(mut rig)
+
+    // Turned off, the plugin has none of it: the guard falls, with a zombie's goals.
+    for (kind, x) in [("tame:guard", 2), ("tame:puppet", 6), ("tame:shield", 10)] { rig.console("summon {kind} {x}.5 -60 4.5 \{PersistenceRequired:1b\}") }
+    rig.tick_n(10)
+    for _ in 0..5 {
+        rig.console("abort")
+        rig.tick_n(2)
+    }
+    check(not rig.server.driver.value!.host.plugins[0].enabled, "five faults didn't turn the plugin off")
+    rig.tick_n(60)
+    let left = of_kind(rig, "tame:guard").0
+    let (then, _, _) = rig.server.mob_goals_for_test(0, left)
+    check(not then.edited() and not then.has_plugin_goals() and rig.server.mob_pins_for_test(0, left) == 0, "a guard's goals with the plugin off: {then.signature()}")
+    check(of_kind(rig, "tame:guard").2 == -60.0 and of_kind(rig, "tame:puppet").2 == -60.0, "with the plugin off: {mobs_of(mut rig.server)}")
+    rig.console("damage @e[type=tame:shield,limit=1] 5 generic")
+    rig.tick()
+    let health = answer(mut rig, "data get entity @e[type=tame:shield,limit=1] Health")
+    check(not health.contains("19.0"), "a shield with the plugin off: {health}")
+    stopped(mut rig)
+}
+
+// A goat is milked as a cow is, but while the player sneaks it takes the use itself, and the client,
+// which had filled its bucket, is sent what it holds.
+fn used(rig: mut Rig) {
+    let steve = rig.join(String("Steve"))
+    rig.console("gamemode survival Steve")
+    rig.console("tp Steve 4.5 -60 4.5")
+    rig.console("summon tame:goat 4.5 -60 6.5 \{PersistenceRequired:1b,attributes:[\{id:\"minecraft:movement_speed\",base:0.0d\}]\}")
+    rig.console("item replace entity Steve weapon.mainhand with bucket")
+    rig.tick_n(5)
+    rig.accept_pending(steve)
+    rig.tick_n(5)
+    let goat = of_kind(rig, "tame:goat").0
+    rig.clients[steve].play_bytes = some([])
+    rig.send(steve, packet(ServerboundInteract { entity_id: goat, hand: 0, rest: [0u8, 1u8] }, State.Play))
+    rig.tick_n(3)
+    check(of_kind(rig, "tame:goat").2 > -59.5, "a goat used by one who sneaks: {mobs_of(mut rig.server)}, faults {faults(mut rig)}")
+    let held = answer(mut rig, "data get entity Steve SelectedItem")
+    check(held.contains("minecraft:bucket"), "after its own use: {held}")
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let sent = rig.clients[steve].play_bytes.copy()!
+    check(sent.any(|p| names[usize.wrap(p.0)] == "container_set_content"), "the client wasn't sent its inventory")
+    rig.tick_n(40)
+    rig.send(steve, packet(ServerboundInteract { entity_id: goat, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick_n(3)
+    let milk = answer(mut rig, "data get entity Steve SelectedItem")
+    check(milk.contains("minecraft:milk_bucket"), "after a cow's use: {milk}")
+    rig.console("gamemode spectator Steve")
+    cleared(mut rig)
+}
+
+fn fight(dir: String, runtime: String) {
+    let wasm = runtime == "wasm"
+    var rig = started(dir.copy(), String("fight"), wasm, record: true)
+    for k in 0..15 {
+        let (x, z) = (f64(k % 5) * 3.0 + 1.5, f64(k / 5) * 4.0 + 1.5)
+        rig.console("summon tame:{["guard", "puppet", "shield", "walker", "shield"][usize.wrap(k % 5)]} {x} -60 {z}")
+    }
+    for c in ["summon iron_golem 8.5 -60 8.5", "summon iron_golem 2.5 -60 14.5", "summon zombie 14.5 -60 14.5", "summon wolf 14.5 -60 6.5"] { rig.console(String(c)) }
+    _ = rig.join(String("Steve"))
+    rig.console("gamemode spectator Steve")
+    rig.tick_n(200)
+    let ended = mobs_of(mut rig.server)
+    _ = rig.server.take_logs()
+    let tape = rig.server.take_log()
+    stopped(mut rig)
+    let original = unsafe { workers() }
+    for threads in [1usize, 4usize] {
+        set_workers(threads)
+        let (vanilla, host) = load_vanilla_data_for(host_for(dir.copy(), "fight-{threads}", wasm, true))
+        var replay = open_server_on(vanilla, Link.replay(tape.copy())!, join(dir.copy(), "world-fight-{threads}"), true, false)
+        replay.seed_entities_from(7919)
+        replay.install_plugins(host)
+        _ = replay.take_logs()
+        let report = replay.replay_all()
+        check(report.same() and report.compared > 1000, "{runtime} on {threads} workers: {report.to_string()}")
+        let now = mobs_of(mut replay)
+        check(now == ended, "{runtime} on {threads} workers: {now}, live {ended}")
+        if let d = mut replay.driver.value { d.host.shutdown() }
+        println("{runtime}: the fight on {threads} workers: {report.to_string()}")
+    }
+    set_workers(original)
+}
+
+fn exercise(dir: String, runtime: String) {
+    let wasm = runtime == "wasm"
+    if wasm and not wasmtime() {
+        println("no Wasmtime, skipping it")
+        return
+    }
+    applied(dir.copy(), wasm)
+    fight(dir, runtime.copy())
+    println("{runtime}: goals, costs, claims and uses of a plugin's own mobs")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_MOB_CALLS_DIR") {
+        exercise(dir, variable("CALCITE_MOB_CALLS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_MOB_CALLS_FIXTURES")
+    let publish = "CALCITE_BUILD_MOB_CALLS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            check(build_plugin(dir.copy(), ID, String(TAME), "\"commands\", \"world_write\", \"registries\", \"providers\"", runtime == "wasm", "1.20"), "building the plugin needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+            remove_dir_all(dir)!
+            continue
+        }
+        // Native libraries stay mapped till the process that loaded them exits, which on Windows
+        // keeps their files.
+        let child = Command.new(current_exe()).arg("plugin_mob_calls").env("CALCITE_MOB_CALLS_DIR", dir.copy()).env("CALCITE_MOB_CALLS_RUNTIME", String(runtime)).output()!
+        check(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+        print(child.text())
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

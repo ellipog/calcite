@@ -48,7 +48,7 @@ Result: `bytes`. The item stack as NBT, empty for an empty slot.
 
 ## inventory_set
 
-Puts an item stack in a slot. Returns `denied` for a read-only snapshot, such as `inventory_click`'s, and `conflict` for a player's inventory after `player_grant_items` in the same call. Also returns `conflict` for the player's inventory in `projectile_prepare`, `projectile_launch`, `projectile_fired` and `player_advancement_awarded`, including services and custom events they call.
+Puts an item stack in a slot. Returns `denied` for a read-only snapshot, such as `inventory_click`'s, and `conflict` for a player's inventory after `player_grant_items` or `player_item_transaction` in the same call. Also returns `conflict` for the player's inventory in `projectile_prepare`, `projectile_launch`, `projectile_fired` and `player_advancement_awarded`, including services and custom events they call.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -296,5 +296,43 @@ int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, siz
 | `use_max` | `bool` | Place the largest possible number of complete sets. |
 | `reply` | `str` | An optional play payload channel registered by this plugin. |
 | `reply_prefix` | `bytes` | Up to 128 bytes preceding the success byte. Empty when there is no reply channel. |
+
+Returns 0 on success.
+
+## player_item_sequence
+
+Read this plugin's last committed item transaction number for the player. Check in a later call. It is saved with the inventory. A damaged receipt returns bad_layout. With 1024 plugin IDs already recorded, a new ID gets budget_exceeded.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 445 | 1.58 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player whose inventory is in scope. |
+
+Result: `i64`. Zero before the first transaction, then the last number committed.
+
+## player_item_transaction
+
+Stage replacements and rewards together in the sender's region command or the first player_use_item handler to set handled to true. Other calls return wrong_phase. A missing or unchanged used slot or invalid request returns bad_argument. Only lack of space returns denied. A stale stack, wrong sequence, duplicate slot or competing write such as after_use returns conflict. Malformed NBT or a damaged receipt returns bad_layout. Receipt and effect limits return budget_exceeded. A failed command, cancelled use or other inventory write can still discard the plan silently. Check player_item_sequence later.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 446 | 1.58 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The command sender or the player using the item. |
+| `sequence` | `i64` | The next number starting at one. Retry with the same number. |
+| `request` | `bytes` | An unnamed NBT compound up to 262144 bytes, counting both before and after. The changes list holds 1 to 41 distinct slots. Each row has an Int slot and optional before and after stacks. A missing stack means empty. The optional give list adds 1 to 36 stacks after replacements. A command can send give alone. |
 
 Returns 0 on success.

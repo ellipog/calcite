@@ -50,7 +50,7 @@ Das Spielerinventar hat 41 Slots. Die Schnellzugriffsleiste belegt die Slots 0 b
 | `player_inventory(player)` | Das Inventar des Spielers. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | Die Anzahl der Slots (41). | `stale_handle` bei einem Handle aus einem anderen Aufruf oder wenn der Spieler den Server verlassen hat. `out_of_region`. |
 | `inventory_get(inventory, slot)` | Der Stapel im Slot als NBT oder eine leere Bytefolge bei einem leeren Slot. | `bad_argument` bei einer Slotnummer über 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Legt einen Stapel in den Slot oder leert ihn bei einer leeren Bytefolge. Benötigt `world_write`. | `bad_argument` bei einer Slotnummer über 40, wenn dem Stapel eine Zeichenkette als `id` fehlt oder Komponenten nicht zu ihren Codecs passen. `bad_layout`, wenn `item` keine gültigen NBT-Daten enthält. `conflict` nach `player_grant_items` im selben Aufruf. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Legt einen Stapel in den Slot oder leert ihn bei einer leeren Bytefolge. Benötigt `world_write`. | `bad_argument` bei einer Slotnummer über 40, wenn dem Stapel eine Zeichenkette als `id` fehlt oder Komponenten nicht zu ihren Codecs passen. `bad_layout`, wenn `item` keine gültigen NBT-Daten enthält. `conflict` nach `player_grant_items` oder `player_item_transaction` im selben Aufruf. `stale_handle`, `out_of_region`. |
 
 Diese Aufrufe funktionieren auch mit anderen Inventaren. Das Inventar aus einem `"container_open"`-Handler kannst du ändern. Die Inventare aus `"inventory_click"`, `"virtual_menu"` und `"container_close"` kannst du nur lesen (Fehler `denied` bei `inventory_set`). Auf einen [virtuellen Behälter](#virtual-containers) kannst du während des Aufrufs zugreifen, der ihn geöffnet hat. Frag die jeweilige Größe mit `inventory_size` ab.
 
@@ -142,6 +142,7 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 - `cooldown_ticks` (0 bis 72000) zeigt die Vanilla-Abklingzeit am Gegenstand an und funktioniert nur mit `"player_use_item"`. Eine Schlagbewegung lässt sich nicht abbrechen. Auch wenn du sie verarbeitest, findet der Angriff statt.
+- Um mit Beginn der Abklingzeit eine Ladung zu verbrauchen, setze bei `player_use_item` in der `Ability`-Regel für `claim` das Feld `after_use: some(try item.build(ctx))`. Damit schlägst du eine Änderung vor. Lass den Platz bis zum Ende des Ereignisses unverändert. Mit `after_use: some([])` leerst du die Hand. Lass das Argument weg, um den Gegenstand zu behalten.
 - Ein Klick auf einen Block kann zusätzlich ein Ereignis für die Benutzung des Gegenstands auslösen. Mit einem eigenen `AbilityGate` pro Spieler lässt du dieselbe Fähigkeit höchstens einmal pro Tick auslösen.
 - Prüfe die ID des Gegenstands oder eine private Komponente. Name und Beschreibung lassen sich kopieren und eignen sich daher nicht zur Prüfung.
 
@@ -268,6 +269,68 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 Das Plugin fordert `commands`, `events`, `persistence`, `virtual` und `world_write` an. Unter [Ereignisse](events.md#blocks-items-and-inventories) erfährst du mehr über die Phasen und darüber, wie `"inventory_click"` einen Klick vorab abfangen kann. Sendet der Client einen zweiten Klick, bevor er das Ergebnis des ersten gesehen hat, leitet der Server diesen Klick nicht weiter und sendet die Menüansicht erneut.
 
 Damit Spieler Gegenstände im Menü aufbewahren können, rufst du `inventory_set_virtual_interactive` nach `inventory_track_virtual` auf. Für die ersten beiden Reihen einer Truhe setzt du `put` und `take` jeweils auf `(1u64 << 18) - 1`. Alle übrigen Slots bleiben Schaltflächen. In den beiden Reihen lassen sich Gegenstände wie in einer Truhe verschieben. Nach jedem Klick liefert `"virtual_menu"` den neuen Inhalt der Slots. Dein Plugin verwaltet diese Gegenstände selbst. Speichere sie daher nach jedem Klick. Beim Schließen erhalten Spieler nur den Stapel am Cursor zurück. Mit `closed` erhältst du noch einmal den Inhalt der Slots.
+
+## Gegenstände verbrauchen und Belohnungen vergeben {#spending-items-and-giving-rewards}
+
+Mit `world_write` kann der Regionsbefehl des Absenders in einem Schritt Inventarplätze ändern und Belohnungen vergeben. Für eine reine Belohnung genügt `reward` ohne `replace`. Bei `player_use_item` darf nur der erste Handler, der `handled` auf true setzt, eine Transaktion vorbereiten. Sie muss den benutzten Slot ändern. Mit `handled` allein behält der Spieler den Gegenstand.
+
+Dieses Beispiel braucht `events` und `world_write`. Benutze beim Schleichen eine Amethystscherbe, um sie gegen einen Apfel einzutauschen. Ein volles Inventar ist ein normaler Ablehnungsgrund. Gibt der Handler `denied` zurück, zählt das als Pluginfehler. Brich deshalb die Verwendung ab und informiere den Spieler. Dann beginnt auch keine Abklingzeit.
+
+```calx
+import calcite.{AbiError, RegionCtx, STATUS_DENIED}
+import calcite.attrs.{on, plugin}
+import calcite.item_abilities.{Ability, ability_input}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{edit_item, new_item}
+import calcite.kit.{Event, Text, tell}
+
+@plugin(id: "barter", api: "1.58")
+pub struct Barter {
+    trade: Trade
+}
+
+@on("player_use_item")
+pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = Ability { item: "minecraft:amethyst_shard", sneaking: some(true), cooldown_ticks: 20 }
+    var click = (try ability_input(ctx, e)) else return
+    if not click.matches(rule) { return }
+    var stack = try edit_item(ctx, click.stack.copy())
+    let left = stack.amount() - 1
+    var after = List<u8>()
+    if left > 0 {
+        stack.set_amount(left)
+        after = try stack.build(ctx)
+    }
+    let apple = try new_item("minecraft:apple")
+    var plan = ItemTransaction.new()
+    try plan.replace(click.slot, click.stack.copy(), after)
+    try plan.reward(try apple.build(ctx))
+    let ok(request) = plan.build() else {
+        try tell(ctx, click.player, Text.plain("This stack is too large to trade."))
+        return
+    }
+    let ok(last) = ctx.player_item_sequence(click.player) else {
+        try tell(ctx, click.player, Text.plain("Your trade record is unavailable."))
+        return
+    }
+    if last == 0x7fffffffffffffff { return }
+    if not (try click.claim(ctx, rule)) { return }
+    if let err(problem) = ctx.player_item_transaction(click.player, last + 1, request) {
+        try Event.cancel(ctx, true)
+        if problem.code == STATUS_DENIED {
+            try tell(ctx, click.player, Text.plain("Make room in your inventory for an apple."))
+        } else {
+            try tell(ctx, click.player, Text.plain("Trade unavailable."))
+        }
+    }
+}
+```
+
+`replace` vergleicht den ganzen Stapel samt Anzahl und privaten Komponenten. Leere Bytes stehen für einen leeren Slot. Verwende jeden Slot nur einmal. Sowohl `before` als auch `after` zählen zum Limit von 262144 Bytes pro Anfrage. Schon ein einzelner großer Stapel kann es überschreiten. Die Belohnungen kommen nach dem Ersetzen in die Slots 0 bis 35, auch im Kreativmodus.
+
+Eine erfolgreiche Anfrage bereitet den Plan nur vor. Ein fehlgeschlagener Befehl, ein Abbruch oder jeder andere Schreibzugriff auf das Inventar dieses Spielers kann ihn noch ohne Meldung verwerfen. Eine Teleportation allein tut das nicht. Bei erfolgreicher Verwendung gilt die Abklingzeit für den ursprünglichen Gegenstand.
+
+Beginne mit `player_item_sequence(player)` plus eins. Halte pro Plugin und Spieler nur eine Anfrage offen. Prüfe die Nummer in einem späteren Aufruf und verwende bei einer Wiederholung derselben Anfrage dieselbe Nummer. Der Server speichert den Beleg zusammen mit dem Inventar. Ein Absturz vor dem Speichern oder das Einspielen einer Sicherung kann beides zurücksetzen. Vanilla verwirft die Belege beim Speichern. Plugindaten, Befehle und externe Zahlungen sind davon unabhängig.
 
 ## Ein komplettes Kit vergeben {#giving-a-whole-kit}
 

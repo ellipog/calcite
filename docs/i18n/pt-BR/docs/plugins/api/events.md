@@ -1035,8 +1035,9 @@ Antes de usar o item na mão sem direcionar a ação a um bloco ou entidade. O c
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
 | `item` | `item` | não | A pilha de itens. |
 | `sneaking` | `bool` | não | Se o jogador está agachado segundo o servidor. |
-| `handled` | `bool` | sim | Defina como true para substituir o uso normal. O servidor mantém o item e aplica apenas a recarga solicitada. |
+| `handled` | `bool` | sim | Defina como true para substituir o uso normal. O tempo de recarga solicitado se aplica ao item original. O item fica na mão, a menos que `after_use` ou uma transação o altere. |
 | `cooldown_ticks` | `i32` | sim | De 1 a 72000 para iniciar uma recarga com essa duração em ticks no grupo normal do item, com o uso substituído ou não. Ela começa com o uso e substitui a recarga do próprio item. Com 0 nenhuma é iniciada, e um uso normal mantém a do item. |
+| `after_use` | `item` | sim | Pilha proposta. Exige `world_write`. Um composto vazio esvazia a mão. Uma sequência de bytes vazia retira a proposta. Pilhas inválidas ou que não podem ser salvas, aumentos na quantidade e alterações do ID do item ou do `use_cooldown` em vigor resultam em `bad_argument`. Depois de uma transação no mesmo uso, o resultado é `conflict`. A proposta é descartada se `handled` for false quando o manipulador retornar. `Observe` vê a proposta antes da aplicação. Se o uso for cancelado ou o conteúdo da mão mudar, a alteração e a recarga serão descartadas. Opcional. |
 
 ## player_crafted
 
@@ -1318,7 +1319,7 @@ Disparado uma vez antes que o jogador carregue uma besta, dispare uma salva, arr
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 86 | 1.45 | region | sim | `core` |
+| 86 | 1.59 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -1335,7 +1336,7 @@ Disparado uma vez por projétil de jogador aceito pelo mundo, incluindo tridente
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 87 | 1.45 | region | não | `core` |
+| 87 | 1.59 | region | não | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |

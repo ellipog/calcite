@@ -1035,8 +1035,9 @@ Zdarzenie występuje przed użyciem trzymanego stosu przez gracza, gdy użycie n
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka użyta do wykonania akcji. |
 | `item` | `item` | nie | Stos trzymany w ręce. |
 | `sneaking` | `bool` | nie | Czy według serwera gracz się skrada. |
-| `handled` | `bool` | tak | Ustaw true, aby zastąpić zwykłe użycie. Serwer zachowa przedmiot i zastosuje tylko wskazany czas odnowienia. |
+| `handled` | `bool` | tak | Ustaw true, aby zastąpić zwykłe użycie. Żądany czas odnowienia dotyczy pierwotnego przedmiotu. Przedmiot pozostaje w ręce, chyba że zmieni go `after_use` lub transakcja. |
 | `cooldown_ticks` | `i32` | tak | Wartość od 1 do 72000 ustawia czas odnowienia w tickach dla domyślnej grupy stosu, niezależnie od tego, czy wtyczka obsłużyła użycie. Odliczanie zaczyna się w chwili użycia i zastępuje własny czas odnowienia przedmiotu. Wartość 0 nie uruchamia odliczania, a przy zwykłym użyciu przedmiot zachowuje własny czas odnowienia. |
+| `after_use` | `item` | tak | Proponowany stos. Wymaga `world_write`. Pusty tag złożony opróżnia rękę. Pusta sekwencja bajtów wycofuje propozycję. Nieprawidłowy stos, brak możliwości jego zapisu, zwiększenie liczby sztuk oraz zmiana identyfikatora przedmiotu lub obowiązującego `use_cooldown` dają `bad_argument`. Po transakcji w tym samym użyciu wynikiem jest `conflict`. Propozycja przepada, jeśli przy wyjściu z funkcji obsługi `handled` ma wartość false. `Observe` widzi propozycję przed jej zastosowaniem. Anulowanie użycia lub zmiana zawartości ręki odrzuca zmianę i czas odnowienia. Opcjonalne. |
 
 ## player_crafted
 
@@ -1318,7 +1319,7 @@ Wywoływane raz przed załadowaniem kuszy, oddaniem salwy, rzutem przedmiotem, z
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 86 | 1.45 | region | tak | `core` |
+| 86 | 1.59 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1335,7 +1336,7 @@ Wywoływane raz na każdy pocisk gracza przyjęty przez świat, w tym rzucone tr
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 87 | 1.45 | region | nie | `core` |
+| 87 | 1.59 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |

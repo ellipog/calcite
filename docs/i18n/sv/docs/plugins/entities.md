@@ -106,10 +106,208 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Den kräver `events` och `world_write`. Nära kanten av en region kan lådan nå utanför den, och då misslyckas `entities_in_box` med `out_of_region`.
 
+## Order till mobbar {#mob-orders}
+
+En plugin kan säga åt en mobb vad den ska göra utan att ersätta dess AI. `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` och `mob_attack` fungerar på vilken mobb som helst i regionen från händelser, uppgifter och kommandon, med behörigheten `providers` på värdar från 1.45. Den här pluginen skickar järngolemer efter en spelare som attackerar en annan:
+
+```calx
+import calcite.{AbiError, BlockBox, Entity, RegionCtx, RegistryEntry, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "golemguard", name: "Golem guard", version: "0.1.0", api: "1.45")
+pub struct GolemGuard {
+    attacked: Attacked
+}
+
+const PLAYER: u32 = 128
+
+// Iron golems within 16 blocks go after a player who hits another player. Ones a player built don't.
+@on("player_attack_entity")
+pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let hit = e.get<i64>("entity") else return
+    let victim = try ctx.entity_snapshot(Entity { raw: u64.wrap(hit) })
+    if victim.flags & PLAYER == 0 { return }
+    let world = World { raw: (try ctx.player_location(player)).world }
+    let (x, y, z) = (i32.saturate(victim.x), i32.saturate(victim.y), i32.saturate(victim.z))
+    let box = BlockBox { min_x: x - 16, min_y: y - 16, min_z: z - 16, max_x: x + 16, max_y: y + 16, max_z: z + 16 }
+    for near in try ctx.entities_in_box(world, box) {
+        if near.flags & PLAYER != 0 or try ctx.id_name(RegistryEntry { raw: near.kind }) != "minecraft:iron_golem" { continue }
+        try ctx.mob_set_target(Entity { raw: near.entity }, some(try ctx.player_entity(player)))
+    }
+}
+```
+
+Mobben följer en order en gång, nästa gång den tänker. Dess egna mål eller Brain fortsätter att köras och kan ändra dess väg eller mål efter det, så ge ordern igen för att hålla mobben till den. Den sista ordern av varje sort räknas. Om en [`"mob_ai"`-leverantör](providers.md#mob-ai) ersätter eller omsluter typen går det som dess `act` beordrar före en order av samma sort som ges här.
+
+En order släpps om mobben inte tänker under sin nästa tur, som med `NoAI`, eller om dess chunk inte tickar entiteter. Den väntar medan `/tick freeze` är på. Det som inte är en mobb returnerar `unsupported`, liksom en enderdrake och en skyltdocka. En mobb i en annan region returnerar `out_of_region`. Vilka mål en mobb tar och vad `mob_attack` kan träffa är samma som i [Mobb-AI](providers.md#mob-ai).
+
 ## Egna entitetstyper {#custom-entity-types}
 
-En entitetstyp som en plugin [registrerar](registries.md) spawnas av `entity_spawn`, och av `/summon` där den är `summonable`. Dess entitet har en position, en rotation, taggar och resten som varje entitet har, i typens storlek, som kan vara 0 gånger 0. Den stannar där den är om inte typen har ett [`physics`-återanrop](registries.md#callbacks), som flyttar den varje tick. När den sparas behåller den varje nyckel som servern inte läser, som pluginens egna. En sparad entitet vars plugin inte är laddad kastas när dess chunk läses in, som vanilla kastar en entitet av en typ den inte känner till.
+En entitetstyp som en plugin [registrerar](registries.md) spawnas av `entity_spawn`, och av `/summon` där den är `summonable`. Dess entitet har en position, en rotation, taggar och resten som varje entitet har, i typens storlek, som kan vara 0 gånger 0. Den stannar där den är om inte typen har ett [`physics`-återanrop](registries.md#callbacks), som flyttar den varje tick. När den sparas behåller den varje nyckel som servern inte läser, som pluginens egna.
 
 En klient som känner till den egna typen genom sin [ommappning](raw-packets.md#registry-remapping) får den typen. Andra klienter ser vanilla-`template` i `add_entity`, eller ingen entitet om den utelämnas. Utan `modded_clients` måste `width`, `height` och `eye_height` vara lika med mallens, annars returnerar registreringen `bad_argument`. En egen `data`-plats inom mallens layout måste använda samma serialiserare på det indexet; platser bortom mallen skickas inte till vanilla-klienter. Sparningar behåller den egna typens id.
+
+### Mobbar {#mobs}
+
+En typ vars definition har nyckeln `mob` är en mobb: en av vanillas, med egen typ, egna värden och eget byte. Den går, slåss, förökar sig, får effekter, bär rustning och sparas som mobben den bygger på.
+
+```calx
+import calcite.attrs.{entity, plugin}
+
+@plugin(id: "brutes", name: "Brutes", version: "0.1.0")
+pub struct Brutes {
+    brute: Brute
+}
+
+@entity("brutes:brute")
+pub struct Brute {
+    pub mob: String = #"{base:'minecraft:zombie',attributes:{'minecraft:max_health':100.0d,'minecraft:scale':1.5d},experience:40,name:'Brute'}"#
+}
+```
+
+`/summon brutes:brute` skapar en, och det gör `entity_spawn` också. `mob` kom med API 1.48. En äldre server laddar ändå pluginen, men bortser från `mob` och skapar en vanlig entitet. Om din plugin inte klarar sig med det kontrollerar du vid laddningen att `ctx.abi_version()` är minst `0x10030`, alltså 1.48.
+
+| Nyckel i `mob` | Vad den är |
+| --- | --- |
+| `base` | Mobben den bygger på: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` eller från API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` eller `minecraft:iron_golem`. Från API 1.55 även `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` och `minecraft:guardian`. |
+| `attributes` | Grundvärden per attribut (standard är basens). En mobb börjar med full hälsa. `minecraft:scale` ger den en annan storlek, som vanilla-klienter också visar. Ett attribut som varken basen eller ett mål i `goals` ger den, eller ett värde utanför dess intervall, avvisas. |
+| `experience` | Vad den ger när en spelare dödar den, upp till 1 000 000 (standard är basens). |
+| `name` | Vad den heter när en klient saknar översättning för typen. |
+| `goals` | Vad den gör: `'base'` (standard), `'none'` eller en [lista med mål](#goals-of-its-own). |
+| `sounds` | Hur den låter: `ambient`, `hurt`, `death` och `step`, var och en ID:t för ett ljud eller `'none'` (standard är basens), och `ambient_interval`, hur många tick den minst är tyst efter ett omgivningsljud. Ett ID som inte är `minecraft:` hörs av spelare vars resurspaket har det. Från API 1.51. |
+| `spawns` | Var den [spawnar av sig själv](#spawning-by-itself) (standard är ingenstans). Från API 1.53. |
+
+Utöver `mob` kan en sådan typ ha `callbacks` (enbart `interact`), `category`, `summonable`, samma `width`, `height` och `eye_height` som basen samt [`template` och `data`](#what-its-shown-as). Att registrera den med en annan nyckel, även inuti `mob`, returnerar `bad_argument`.
+
+- **Vad den räknas som:** sin bas. En järngolem anfaller en som bygger på en zombie, och en bybo som den dödar kan bli en zombiebybo. Den finns i alla entitetstypstaggar som basen finns i, och ett datapaket kan lägga till den i fler.
+- **Selektorer och predikat** går efter dess egen typ: `@e[type=zombie]` hittar inte en som bygger på en zombie.
+- **Mål, vägar och AI:** [`goal_add`, `goal_remove`, `goal_move`](providers.md#mob-goals), [`path_malus_set`](providers.md#path-costs) och anspråk på `"mob_ai"`, `"pathfinding"` och `"combat"` tar dess ID, men det gör inte anspråk på `"physics"`. Typen måste vara registrerad först, så dess del ska stå före dessa i din plugin. Det som ändras för basen ändrar inte den.
+- **När en spelare använder den** gör den det basen gör, om inte dess [`interact`-återanrop](registries.md#callbacks) hanterar användningen. Ett klick kan anropa det för huvudhanden och sedan för den andra handen, så kontrollera `hand`.
+- **Bytet** kommer från loot-tabellen `<namespace>:entities/<path>` när pluginens eller världens datapaket har den, annars från basens.
+- **Den förblir vad den är.** Vatten, pudersnö och blixtar gör den inte till en annan mobb, den kallar inte på förstärkning och rider inte på en annan mobb när den dyker upp. Den förökar sig bara med sin egen typ.
+- **Mobbgränserna** räknar den i dess `category` (standard är basens). Den spawnar av sig själv bara där [`spawns`](#spawning-by-itself) säger det.
+- **Klienter** ser dess [`template`](#what-its-shown-as) (standard är basen), om de inte känner till typen genom sin ommappning.
+
+Anrop och anspråk som tar dess ID, och återanropet `interact`, kom med API 1.49.
+
+Attribut sparas med varje mobb, så en ändrad definition gäller bara dem som skapas efteråt.
+
+### Egna mål {#goals-of-its-own}
+
+`goals` kan lista vanilla-mål. Då har mobben dem och inga av basens:
+
+```calx
+@entity("brutes:bull")
+pub struct Bull {
+    pub mob: String = #"{base:'minecraft:cow',goals:[
+        {goal:'FloatGoal',priority:0},
+        {goal:'MeleeAttackGoal',priority:1,speed:1.5d},
+        {goal:'WaterAvoidingRandomStrollGoal',priority:5},
+        {goal:'HurtByTargetGoal',priority:1},
+        {goal:'NearestAttackableTargetGoal',priority:2}
+    ]}"#
+}
+```
+
+Varje mål har en `priority` från 0 till 1 000, där den lägsta går först, och dessa nycklar:
+
+| Mål | Nycklar och standardvärden |
+| --- | --- |
+| `FloatGoal`, `RandomLookAroundGoal` | Inga. Utan `FloatGoal` sjunker mobben. |
+| `WaterAvoidingRandomStrollGoal` | `speed` 1; `chance` 0.001, hur ofta den går till vilken plats som helst i stället för en på land |
+| `LookAtPlayerGoal` | `distance` 8; `chance` 0.02 |
+| `PanicGoal` | `speed` 1.25 |
+| `MeleeAttackGoal` | `speed` 1; `follow_unseen` false. Det ger mobben `minecraft:attack_damage`, 2 om basen saknar det. Inte på en creeper, vars slag inte gör något. |
+| `AvoidEntityGoal` | `target` `minecraft:player`; `distance` 6; `speed` 1; `near_speed` 1.2, farten inom 7 block |
+| `TemptGoal` | `items`, en tagg med det som vanilla-mobbar följer eller äter, till exempel `#minecraft:wolf_food` (standard är det basen äter, om den är ett djur); `speed` 1.2. Det ger mobben `minecraft:tempt_range`, 10 om basen saknar det. |
+| `BreedGoal` | `speed` 1. Bara på en ko, gris, får, höna eller varg. |
+| `FollowParentGoal` | `speed` 1.1. Bara på en ko, gris, får, höna eller varg. |
+| `HurtByTargetGoal` | `alert` false, om andra av samma slag hjälper till |
+| `NearestAttackableTargetGoal` | `target` `minecraft:player`; `interval` 10; `must_see` true |
+
+`target` är `minecraft:player` eller en av vanilla-mobbarna och gäller aldrig mobbens egen typ. Farterna multipliceras med dess rörelsefart och är högst 3. Målen körs utan anrop till din plugin, och `goal_add`, `goal_remove` och `goal_move` fungerar tillsammans med dem, med namnen här. `goals` kom med API 1.50.
+
+Gränserna: `distance` är 1 till 64, `interval` 0 till 1 200 tick och `chance` 0 till 1, och en typ kan ha högst 32 mål. En typ som går över någon av dem registreras inte: `bad_argument`.
+
+En mobb som bygger på en vex, phantom, ghast, bläckfisk eller lysande bläckfisk rör sig bara med basens egna mål, så dess `goals` är `'base'` eller `'none'`. En som bygger på en delfin eller guardian kan inte ha `FloatGoal`, `WaterAvoidingRandomStrollGoal` eller `PanicGoal`, som är till för mobbar som går.
+
+### Hur klienter ser den {#what-its-shown-as}
+
+En klient som inte känner till typen ser dess `template`: basen eller en annan vanilla-mobb som du anger.
+
+```calx
+@entity("brutes:lurker")
+pub struct Lurker {
+    pub mob: String = #"{base:'minecraft:guardian'}"#
+    pub template: String = "minecraft:zombie"
+}
+```
+
+För servern är den fortfarande sin bas och har basens storlek, så välj en som är ungefär lika stor. Klienten ser namn, hälsa, effekter, eld, utrustning och död, och att den är en unge när båda kan vara det. Den ser inte det som bara basen har, som en vargs halsband eller en guardians stråle. En enderdrake kan inte vara `template`, och inte heller något som inte är en mobb.
+
+`data` ger den egna värden, som bara skickas till klienter som känner till typen. De skrivs som i [exemplet på en vanlig typ](registries.md#callbacks), men deras `index` fortsätter efter basens sista:
+
+| Bas | Första `index` |
+| --- | --- |
+| `minecraft:skeleton`, `minecraft:spider`, `minecraft:iron_golem`, `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex` | 17 |
+| `minecraft:squid`, `minecraft:guardian` | 18 |
+| `minecraft:sheep`, `minecraft:creeper`, `minecraft:enderman`, `minecraft:glow_squid` | 19 |
+| `minecraft:zombie`, `minecraft:cow`, `minecraft:chicken`, `minecraft:dolphin` | 20 |
+| `minecraft:pig` | 21 |
+| `minecraft:wolf` | 25 |
+
+Mobben sparar dem efter namn under `calcite:data` i sin NBT. `entity_nbt_merge` med `{"calcite:data":{"brutes:mood":2}}` ändrar ett av dem. Ett värde som saknas eller inte passar sin codec räknas som standardvärdet. Codecar som behöver serverns register, som `item` och `text`, nekas.
+
+`data` och en annan `template` än basen kom med API 1.55.
+
+### Att spawna av sig själv {#spawning-by-itself}
+
+`spawns` listar de biom där mobben kommer av sig själv, som vanillas mobbar gör:
+
+```calx
+@entity("brutes:boar")
+pub struct Boar {
+    pub mob: String = #"{base:'minecraft:pig',spawns:[
+        {biomes:'#minecraft:is_forest',weight:10,min:2,max:4},
+        {biomes:['minecraft:plains','minecraft:meadow'],weight:3}
+    ]}"#
+}
+```
+
+| Nyckel | Vad den är |
+| --- | --- |
+| `biomes` | Ett biom, en biomtagg med `#` framför eller en lista med sådana. Det som inte finns i världen hoppas över. |
+| `weight` | Hur ofta den väljs bland mobbarna i sin `category` där, från 1 till 10 000. Vanillas gris har 10 på slätterna. |
+| `min`, `max` | Hur många som kommer i en flock, från 1 till 64 (standard är 1, och för `max` samma som `min`). Utanför nya chunkar slutar en flock vid det mesta basen kommer i, oftast 4. |
+
+- **Ljus, mark och plats** är som för basen: en som är gjord på en zombie behöver mörker, och en som är gjord på en ko behöver gräs och ljus. Dess `scale` räknas inte med.
+- **Dess `category`** avgör hur ofta det prövas. Ett `monster` kan komma varje tick, medan en `creature` kommer i nya chunkar och sedan var 400:e tick. Inget i `misc`, järngolemens, spawnar av sig själv, så en typ gjord på den behöver en annan `category`. Är den en annan än basens avgör den också vilka som stannar: en `creature` blir kvar, och alla andra försvinner när ingen spelare är i närheten.
+- **Byggnadsverk** med egna mobbar, till exempel en netherfästning, får bara dem.
+
+En typ har högst 32 poster. En med ett värde utanför sitt område, eller som inte är `summonable`, registreras inte: `bad_argument`. `spawns` kom med API 1.53.
+
+### Spawnägg och spawners {#spawn-eggs-and-spawners}
+
+Spawnägg, spawners och prövningsspawners tar ID:t för din plugins `summonable`-typer som de tar en vanillatyps, från Calcite 1.2. En som inte är `summonable` kommer inte.
+
+```
+/give @s pig_spawn_egg[entity_data={id:"brutes:brute"}]
+/setblock ~ ~ ~ spawner{SpawnData:{entity:{id:"brutes:brute"}}}
+```
+
+- **En mobb** kommer där dess bas skulle: en som är gjord på en zombie behöver mörker vid en spawner, och dess ägg gör ingenting på fredligt. Alla andra typer behöver bara plats för sin storlek.
+- **`MaxNearbyEntities`** räknar entiteter av dess egen typ, inte av basens.
+- **Den mittersta musknappen** ger en spelare i kreativt läge basens ägg med mobbens eget ID.
+- **Vanillaklienter** får basen eller `template`, eller `minecraft:marker` utan någon av dem. Ett ägg har då typens ID i `custom_data` som `"calcite:entity"`. Den nyckeln är serverns, så sätt den inte själv.
+- **Utan din plugin** behåller en spawner typen och väntar, medan ett ägg förlorar den och är ett vanligt ägg från och med då.
+
+### Medan pluginen inte är laddad {#while-the-plugin-isnt-loaded}
+
+Om din plugin inte är laddad, oavsett varför, ligger de sparade entiteterna av dess typer kvar i världens sparfiler. De finns inte i världen: spelarna ser dem inte, selektorer hittar dem inte och mobbgränserna räknar dem inte. De kommer tillbaka när pluginen gör det, med allt de hade.
+
+- **Ryttare:** det som rider på en sådan entitet kommer tillbaka på den. Om entiteten själv red på något annat kommer den tillbaka bredvid.
+- **Ändrade typer:** varje entitet blir det som din plugin då registrerar under dess id. En mobb behåller sin sparade hälsa och sina attribut, och en vanlig entitet behåller alla sina nycklar. Entiteter med ett id som du inte längre registrerar ligger kvar i sparfilerna.
 
 Referens: [entity](api/entity.md).
