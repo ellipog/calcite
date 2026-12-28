@@ -81,6 +81,7 @@ import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
 import plugin.mining_views.{CAUSE_DIG, CAUSE_EDIT, CAUSE_NEAR, CAUSE_RAY, CAUSE_REFRESH, VisibilityLease, VisibilitySnapshot, PresentationCause, MiningViews, RepairTally, Presentation, VIEW_ABORT, VIEW_MINED, VIEW_START, VIEW_STOP}
 import server.mining_samples.{sparse_samples}
+import server.bound_menu.{keeps_bound}
 import plugin.abi_v1.{CAP_WORLD_WRITE, CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN, CAP_MINING_OBSERVER, CAP_VISIBILITY_CONTROL, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
 import plugin.abi_v1.{EVENT_PROJECTILE_FIRED, EVENT_PROJECTILE_PREPARE, PROJECTILE_PHASE_LAUNCH, PROJECTILE_PHASE_LOAD}
 import plugin.abi_v1.{EVENT_PLAYER_ADVANCEMENT_AWARDED, EVENT_PROJECTILE_LAUNCH}
@@ -355,6 +356,7 @@ import world.push_ups.{lift_by, shape_bounds}
 import world.entities.{AreaEffect, FallShare, AreaPlayer, AreaTargets, NearTnt, Blasted, Blow, BOATS, PROPS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, Redirect, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, MobAttack, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
 import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HORSE_TYPES, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, TAMABLE_TYPES, among, across_enough, angles_set, bool_or, death_loot_table_problem, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, loaded_angles, loaded_motion, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, short_or, splash_draws, stood_on_at, support_of}
 import world.uuids.{uuid_of, uuid_tag}
+import world.item_binding.{allowed as binding_allows, bound as soulbound}
 import world.conduit.{conduit_ambient}
 import world.potent_sulfur.{SULFUR_LAUNCH, geyser_state_passable}
 import world.vault.{VAULT_ACTIVE, VAULT_EJECTING, VAULT_INACTIVE, VAULT_UNLOCKING, VaultConfig, VaultServer, VaultShared}
@@ -19405,13 +19407,9 @@ impl Network {
         }
         let (px, pz) = ridden ?? (con.player.x, con.player.z)
         var pending = con.player.pending_returns.copy()
-        if let items = self.packet_items {
-            if items.has_custom_components() {
-                for stack in menu_drops(con.player) {
-                    if not self.can_drop(stack) {
-                        pending.push(bundle_unmarked(stack).0)
-                    }
-                }
+        for stack in menu_drops(con.player) {
+            if not self.can_drop(stack) {
+                pending.push(bundle_unmarked(stack).0)
             }
         }
         let empty_inv = con.player.inventory.items_mask == 0u64 and con.player.inventory.equip_mask == 0u32
@@ -19513,13 +19511,9 @@ impl Network {
         // Disconnect saves before removing the menus. Snapshot only what cannot
         // become an item entity, at the same depth as Inventory and EnderItems.
         var pending = con.player.pending_returns.copy()
-        if let items = self.packet_items {
-            if items.has_custom_components() {
-                for stack in menu_drops(con.player) {
-                    if not self.can_drop(stack) {
-                        pending.push(bundle_unmarked(stack).0)
-                    }
-                }
+        for stack in menu_drops(con.player) {
+            if not self.can_drop(stack) {
+                pending.push(bundle_unmarked(stack).0)
             }
         }
         if not pending.is_empty() {
@@ -41978,6 +41972,7 @@ impl Network {
         let slot = usize(ask.other)
         if slot >= slots.len() { return }
         let stack = slots[slot].copy() else return
+        if soulbound(stack) { return }
         var used = false
         if let caller = self.item_caller(some(stack.copy()), ITEM_DISPENSE) {
             if self.items_ready() {
@@ -49245,6 +49240,8 @@ impl Network {
         let items = self.items.copy() else return none
         var effects = List<Effect>()
         if not transfer_crafting(mut slots, moves, use_max, items, mut effects) { return none }
+        let open = con.player.container else return none
+        if not keeps_bound(con.player.inventory, slots.inv, player_id(con), effects, items, open.menu.carried, open.menu.carried) { return none }
         return some((slots, effects))
     }
 
@@ -55382,6 +55379,10 @@ impl Network {
             self.items = some(taken)
             accepted
         }
+        if not keeps_bound(con.player.inventory, slots.inv, player_id(con), fx, self.items!, con.player.menu.carried, menu.carried, input == CLONE or input == QUICK_CRAFT) {
+            self.correct_own_click(mut con)
+            return true
+        }
         if self.drops_asked(con) and not self.allow_menu_throws(mut con, mut fx) {
             self.correct_own_click(mut con)
             return true
@@ -56027,6 +56028,13 @@ impl Network {
         var fx = List<Effect>()
         select_trade(mut slots, index, taken, mut fx)
         self.items = some(taken)
+        let protected = if let previous = con.player.container {
+            keeps_bound(con.player.inventory, slots.inv, player_id(con), fx, self.items!, previous.menu.carried, previous.menu.carried)
+        } else { false }
+        if not protected {
+            self.correct_drop(mut con, true)
+            return
+        }
         con.player.inventory = slots.inv.copy()
         if let o = con.player.container.take() {
             var open = o
@@ -56097,6 +56105,10 @@ impl Network {
             var slots = Slots { inv: con.player.inventory.copy(), recipes: some(r.copy()), used: con.player.menu.used.copy(), limited: self.crafting_book(con) }
             placed = place_recipe(mut slots, placing, recipe, takes, p.use_max, creative, taken, who, mut fx)
             self.items = some(taken)
+            if not keeps_bound(con.player.inventory, slots.inv, player_id(con), fx, self.items!, con.player.menu.carried, con.player.menu.carried) {
+                self.correct_own_click(mut con)
+                return
+            }
             con.player.inventory = slots.inv
             con.player.menu.used = slots.used
         } else {
@@ -56109,6 +56121,11 @@ impl Network {
             slots.used = open.menu.used.copy()
             placed = place_recipe(mut slots, placing, recipe, takes, p.use_max, creative, taken, who, mut fx)
             self.items = some(taken)
+            if not keeps_bound(con.player.inventory, slots.inv, player_id(con), fx, self.items!, open.menu.carried, open.menu.carried) {
+                con.player.container = some(open)
+                self.correct_drop(mut con, true)
+                return
+            }
             open.menu.used = slots.used
             con.player.inventory = slots.inv.copy()
             if holds_own(open.opening.kind) {
@@ -56225,6 +56242,17 @@ impl Network {
         let what = self.levels[d].what_at(x, y, z)
         if button != 3 or not con.player.abilities.may_build or self.barred(mut con, ACT_OPEN, x, y, z, what) {
             return false
+        }
+        // The lectern's take button removes the book before adding it.
+        // A bound book can only go to its owner, with room for the whole book.
+        if let held = stack_in(self.container_slots(con), 0) {
+            if soulbound(held) {
+                var trial = con.player.inventory.copy()
+                if self.items == none or not binding_allows(held, player_id(con)) or add_item(mut trial, held, self.items!, Clicker {}) != none {
+                    self.correct_drop(mut con, true)
+                    return false
+                }
+            }
         }
         self.refresh_entity_place(d)
         let lent_maps = self.maps_acquire(d)
@@ -57635,7 +57663,7 @@ impl Network {
         var fx = List<Effect>()
         slots.used = open.menu.used.copy()
         let slot_was = if slot >= 0 { stack_in(slots, usize.wrap(slot)) } else { none }
-        let carried_was = open.menu.carried.copy()
+        let carried_was = open.menu.carried_marked()
         let dragged = open.menu.dragged()
         if open.opening.kind == MERCHANT_MENU and slot == 2 and ((input == QUICK_MOVE and (i32(c.button) == 0 or i32(c.button) == 1)) or (input == THROW and i32(c.button) == 1)) {
             slots.single_trade = true
@@ -57657,6 +57685,18 @@ impl Network {
             let accepted = open.menu.click(mut slots, taken, who, slot, i32(c.button), input, mut fx)
             self.items = some(taken)
             accepted
+        }
+        // The client reports a prediction. Only the slots, cursor and effects
+        // staged by the server decide whether this click can commit.
+        if not keeps_bound(con.player.inventory, slots.inv, player_id(con), fx, self.items!, carried_was, open.menu.carried, input == CLONE or input == QUICK_CRAFT) {
+            if not watched and not crafting {
+                open.menu.set_carried_marked(carried_was)
+                con.player.container = some(open)
+            }
+            if anvil { con.player.status.sent_xp = -1 }
+            self.correct_drop(mut con, true)
+            if off_hand { self.send_off_hand(mut con) }
+            return true
         }
         if watched or crafting {
             if watched and not self.allow_menu_throws(mut con, mut fx) {
@@ -57740,6 +57780,13 @@ impl Network {
             if chained == none {
                 break
             }
+            let protected = if let current = con.player.container {
+                keeps_bound(con.player.inventory, next_slots.inv, player_id(con), next_fx, self.items!, current.menu.carried, current.menu.carried)
+            } else { false }
+            if not protected {
+                self.correct_drop(mut con, true)
+                return true
+            }
             con.player.inventory = next_slots.inv.copy()
             if let o = con.player.container.take() {
                 var next_open = o
@@ -57764,6 +57811,13 @@ impl Network {
             self.items = some(next_items)
             if thrown_chain == none {
                 break
+            }
+            let protected = if let current = con.player.container {
+                keeps_bound(con.player.inventory, next_slots.inv, player_id(con), next_fx, self.items!, current.menu.carried, current.menu.carried)
+            } else { false }
+            if not protected {
+                self.correct_drop(mut con, true)
+                return true
             }
             if self.drops_asked(con) and not self.allow_menu_throws(mut con, mut next_fx) {
                 self.correct_drop(mut con, true)
@@ -58395,8 +58449,13 @@ impl Network {
         // A dead player out of their level drops them too, as `dropOrPlaceInInventory` drops them
         // for one who's removed (D427), but for one removed as they change dimension (CAL-1109).
         if con.closing or (con.player.removed and not con.player.removed_changing) {
-            if let c = menu.take_carried_marked() {
-                fx.push(Effect.Dropped(c, true))
+            // Let menu.close return a bound cursor to the inventory even
+            // on disconnect. It must not become an ordinary item drop.
+            let keep = if let held = menu.carried { soulbound(held) } else { false }
+            if not keep {
+                if let c = menu.take_carried_marked() {
+                    fx.push(Effect.Dropped(c, true))
+                }
             }
             // A crafting table's grid, dropped as `clearContainer` drops it for a player who's
             // left (CAL-147), or a merchant's payments, as `MerchantMenu.removed` drops them
@@ -59847,6 +59906,14 @@ impl Network {
             return true
         }
         let slot = i32(c.slot)
+        // Creative packets can synthesize stacks or remove their components.
+        // Neither accepting a claimed owner nor overwriting a bound slot is safe.
+        if let incoming = stack {
+            if soulbound(incoming) {
+                self.send_inventory(mut con)
+                return true
+            }
+        }
         if slot >= 1 and slot <= 45 {
             // `setByPlayer`, which the armor's slots and the offhand's call `onEquipItem` in, and
             // the crafting grid tells the menu of; then the client has it, and what it hasn't is
@@ -59858,7 +59925,7 @@ impl Network {
             if not refused {
                 if let held = con.player.inventory.menu_slot(n) {
                     let items = self.items.take() else return true
-                    refused = items.holds_uncreative(held)
+                    refused = soulbound(held) or items.holds_uncreative(held)
                     self.items = some(items)
                 }
             }
@@ -95752,6 +95819,11 @@ impl Network {
     }
 
     fn can_drop(self, stack: Tag, passenger_depth: i32 = 0) -> bool {
+        return not soulbound(stack) and self.fits_drop(stack, passenger_depth)
+    }
+
+    // The weapon is saved on an arrow, but only the ammunition can be picked up.
+    fn fits_drop(self, stack: Tag, passenger_depth: i32 = 0) -> bool {
         let items = self.packet_items else return true
         return items.fits_in_save(stack, ENTITY_ITEM_DEPTH + passenger_depth)
     }
@@ -106804,7 +106876,7 @@ impl Network {
         // A trident whose stack an enchantment used up adds nothing, `Inventory.add` of an empty
         // stack (CAL-675).
         let empty = count_of(a.item.copy()) <= 0
-        if a.touchable() and may_touch {
+        if a.touchable() and may_touch and binding_allows(a.item, player_id(con)) {
             if a.pickup == ALLOWED and not empty {
                 if let codecs = self.items.take() {
                     let who = clicker(con)
@@ -111568,6 +111640,11 @@ impl Network {
             let text = Component.translatable("build.spawn_protection", [Component.literal("{x}, {y}, {z}")]).colored("red")
             self.send(mut con, ClientboundSystemChat { content: text, overlay: true }, State.Play)
         } else if not con.player.awaiting and self.world.dims[d].border.within(f64(x), f64(z)) {
+            if not owns_hand(con, hand) {
+                self.send_inventory(mut con)
+                self.resync_use_on(mut con, d, face, x, y, z)
+                return true
+            }
             if self.plugins_listen(EVENT_PLAYER_INTERACT_BLOCK) {
                 let cancelled = self.block_interact_cancelled(mut con, hand, face, x, y, z)
                 if cancelled or con.player.awaiting or con.player.dim != d or not in_reach(con.player.attributes, con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z, x, y, z) {
@@ -111922,6 +111999,19 @@ impl Network {
         }
         var placement = self.placement_for(con, x, y, z, face, at_x, at_y, at_z, inside, held, item_id)
         let block_item = p.block_of(item_id) != none
+        // A vanilla insertion copies the held stack into a block entity. The item
+        // handler has already had its chance to handle the gesture.
+        if let stack = held {
+            if soulbound(stack) {
+                let kind = p.use_item_class(f.block(state))
+                if block_item or kind == "ShelfBlock" or kind == "JukeboxBlock" or kind == "LecternBlock" or
+                    kind == "ChiseledBookShelfBlock" or kind == "DecoratedPotBlock" or kind == "CampfireBlock" {
+                    self.send_inventory(mut con)
+                    self.resync_use_on(mut con, d, face, x, y, z)
+                    return false
+                }
+            }
+        }
         var can_place = false
         if block_item {
             can_place = match self.can_place(shared.value, p, d, mut placement) {
@@ -118143,6 +118233,7 @@ impl Network {
     // overflow on close and /give animations have no such source. Never expose a
     // bundle's private selection mark or attach it to a replacement stack.
     fn offered_drop(mut self, con: mut Connection, marked: Tag, drop_slots: u64) -> Tag? {
+        if soulbound(marked) { return none }
         let (bx, by, bz) = (mth_floor(con.player.x), mth_floor(con.player.y), mth_floor(con.player.z))
         if self.barred(mut con, ACT_DROP, bx, by, bz, What()) { return none }
         if not self.plugins_listen(EVENT_ITEM_DROP) { return some(marked.copy()) }
@@ -120045,6 +120136,7 @@ impl Network {
     // last tested has it (CAL-599), told what the block entity it last tested saves now
     // (CAL-495).
     fn restricted(mut self, con: Connection, f: Facts, state: u32, x: i32, y: i32, z: i32) -> bool {
+        if not owns_hand(con, 0) { return true }
         if con.player.mode == GameType.Spectator {
             return true
         }
@@ -129158,6 +129250,7 @@ impl Network {
     // Whether plugins let the player hit the entity `id` in their reach, and they're still where
     // they were after.
     fn may_attack(mut self, con: mut Connection, id: i32) -> bool {
+        if not owns_hand(con, 0) { return false }
         if not self.plugins_listen(EVENT_PLAYER_ATTACK_ENTITY) or id == con.player.entity_id { return true }
         let d = con.player.dim
         if not self.living_ready(d) or not self.entity_interact_in_reach(con, d, id) or not self.charged(con) { return true }
@@ -129491,6 +129584,7 @@ impl Network {
     // once their client's loaded, `hasClientLoaded` (D423). What the hand holds whose item the
     // world's features keep off does nothing (26.4).
     fn interact_with(mut self, con: mut Connection, p: ServerboundInteract) -> bool {
+        if not owns_hand(con, if p.hand == 1 { 1 } else { 0 }) { return true }
         if is_fake_id(p.entity_id) and self.fake_click(mut con, p.entity_id, some(p.copy())) { return true }
         self.acted(mut con)
         let secondary = if p.rest.is_empty() { false } else { p.rest[p.rest.len() - 1] != 0u8 }
@@ -129537,6 +129631,13 @@ impl Network {
         if self.plugins_listen(EVENT_PLAYER_INTERACT_ENTITY) and self.entity_interact_in_reach(con, d, p.entity_id) {
             let cancelled = self.entity_interact_cancelled(mut con, p.entity_id, hand)
             if cancelled or con.player.awaiting or con.player.dim != d or not self.entity_interact_in_reach(con, d, p.entity_id) {
+                self.send_inventory(mut con)
+                return true
+            }
+        }
+        // Frames, stands and mobs can all accept an item directly, outside a menu.
+        if let held = held_in(con, hand) {
+            if soulbound(held) {
                 self.send_inventory(mut con)
                 return true
             }
@@ -160708,7 +160809,7 @@ impl Network {
             return
         }
         let before = held_in(con, hand) else return
-        if self.held_cooling(con, before.copy()) {
+        if not binding_allows(before, player_id(con)) or self.held_cooling(con, before.copy()) {
             return
         }
         if self.plugins_listen(EVENT_PLAYER_USE_ITEM) and not self.allow_hand_use(mut con, hand) { return }
@@ -162230,9 +162331,12 @@ impl Network {
     // made as `createProjectile` makes one, `crossbow_rocket`, and wears the crossbow by 3,
     // `getDurabilityUse`; a spectral arrow is one, `make_spectral` (CAL-214).
     fn crossbow_fires(mut self, con: mut Connection, hand: i32, weapon: Tag, charged: List<Tag>) {
+        for shot in charged {
+            if soulbound(shot) { return }
+        }
         let d = con.player.dim
         let unloaded = without_component(weapon.copy(), "minecraft:charged_projectiles")
-        if not self.can_drop(unloaded) {
+        if not self.fits_drop(unloaded) {
             for p in charged {
                 if stack_item(some(p.copy())) != "minecraft:firework_rocket" {
                     return
@@ -162424,7 +162528,7 @@ impl Network {
         for s in slots {
             let found = if s >= 46 { worn_in(con, s - 40) } else { con.player.inventory.menu_slot(s) }
             let stack = found else continue
-            if count_of(stack.copy()) <= 0 {
+            if count_of(stack.copy()) <= 0 or soulbound(stack) {
                 continue
             }
             let name = stack_item(some(stack.copy()))
@@ -162459,7 +162563,7 @@ impl Network {
         let hand = used_hand(con)
         let bow = held_in(con, hand) else return
         let (slot, projectile) = self.projectile_for(con, false) else return
-        if not self.can_drop(bow) or not self.can_drop(projectile) {
+        if not self.fits_drop(bow) or not self.can_drop(projectile) {
             return
         }
         let pow = bow_power(72000 - con.player.use_remaining)
@@ -170500,7 +170604,7 @@ impl Network {
         next.adoption = con.player.adoption
         next.pending_returns = con.player.pending_returns.copy()
         if not keeps {
-            // Only stacks that could not become entities survive drop_all.
+            // Bound stacks and stacks too deep for item entities survive drop_all.
             for i in 0..con.player.inventory.items.len() {
                 if let stack = con.player.inventory.items[i] {
                     if not self.can_drop(stack) {
@@ -170698,7 +170802,7 @@ impl Network {
         let spin_slot = con.player.spin_slot
         for i in 0..con.player.inventory.items.len() {
             if let s = con.player.inventory.items[i].copy() {
-                if self.vanishes(s) {
+                if self.vanishes(s) and not soulbound(s) {
                     if i == hand {
                         con.player.hand_taken = some(s.copy())
                     }
@@ -170712,7 +170816,7 @@ impl Network {
         }
         for slot in 1..con.player.inventory.equipment.len() {
             if let s = con.player.inventory.equipment[slot].copy() {
-                if self.vanishes(s) {
+                if self.vanishes(s) and not soulbound(s) {
                     if slot == 1 {
                         con.player.offhand_taken = some(s.copy())
                     }
@@ -175824,8 +175928,13 @@ fn missed_player_event(event: u32) -> EventOutcome {
     return EventOutcome { cancelled: transfer, skipped: transfer }
 }
 
+fn owns_hand(con: Connection, hand: i32) -> bool {
+    let held = held_in(con, hand) else return true
+    return binding_allows(held, player_id(con))
+}
+
 fn may_touch_item(con: Connection, e: ItemEntity) -> bool {
-    if e.body.removed or e.pickup_delay != 0 { return false }
+    if e.body.removed or e.pickup_delay != 0 or not binding_allows(e.stack, player_id(con)) { return false }
     let target = e.target else return true
     let p = con.profile else return false
     return target == (p.id.most, p.id.least)
@@ -190254,6 +190363,7 @@ impl Network {
 
     // `HopperBlockEntity.addItem` of `stack` into those slots of the container: what's left.
     fn holder_puts(mut self, plugin: u32, head: List<u8>, slots: List<(u32, Tag?)>, stack: Tag, known: List<u32>?) -> Tag? {
+        if soulbound(stack) { return some(stack.copy()) }
         var left: Tag? = some(stack.copy())
         // The slots it may go into, `known` or asked for once there's room in one, and again after
         // each it went into, as the plugin's answer goes by what the container holds.
@@ -190287,6 +190397,7 @@ impl Network {
         var refused: Tag? = none
         for (k, held) in mine.enumerate() {
             let stack = held else continue
+            if soulbound(stack) { continue }
             if let other = refused {
                 if same_held_components(other, stack) { continue }
             }
@@ -190335,6 +190446,7 @@ impl Network {
         var refused: Tag? = none
         for (k, held) in mine.enumerate() {
             let stack = held else continue
+            if soulbound(stack) { continue }
             if let other = refused {
                 if same_held_components(other, stack) { continue }
             }
@@ -190354,6 +190466,7 @@ impl Network {
     fn holder_takes(mut self, plugin: u32, head: List<u8>, slots: List<(u32, Tag?)>, mine: List<Tag?>) -> (usize, Tag?)? {
         for (slot, here) in slots {
             let stack = here else continue
+            if soulbound(stack) { continue }
             var into: usize? = none
             for (k, held) in mine.enumerate() {
                 if self.holder_room(held, stack) > 0 {
@@ -190403,6 +190516,7 @@ impl Network {
         let mine = self.levels[d].reached_slots_at(from.x, from.y, from.z) else return
         if slot >= mine.len() { return }
         let stack = mine[slot].copy() else return
+        if soulbound(stack) { return }
         var left = with_count(stack, count_of(stack) - 1)
         if let there = slots {
             let one = with_count(stack, 1) else return
@@ -191460,6 +191574,11 @@ impl Network {
             self.items = some(items)
             return STATUS_STALE_HANDLE
         }
+        if not binding_allows(whole, player_id(con)) {
+            self.items = some(items)
+            self.put_conn(p, con)
+            return STATUS_BAD_ARGUMENT
+        }
         if not player_alive(con) and not self.world.keep_inventory and con.player.mode != GameType.Spectator {
             // What they carried is dropped by now, so this is as well (CAL-3166).
             self.items = some(items)
@@ -192006,6 +192125,7 @@ impl Network {
             err(status) => return status,
         }
         let held = given else return STATUS_BAD_ARGUMENT
+        if soulbound(held) { return STATUS_BAD_ARGUMENT }
         for (cx, cz) in [(x - 1, z - 1), (x + 1, z - 1), (x - 1, z + 1), (x + 1, z + 1)] {
             if not self.levels[d].full(ChunkPos { x: cx >> 4, z: cz >> 4 }) { return STATUS_NOT_FOUND }
         }
@@ -192295,6 +192415,7 @@ impl Network {
             }
         }
         if let Tag.End = tag { return STATUS_BAD_ARGUMENT }
+        if shape.is_held() and soulbound(tag) { return STATUS_BAD_ARGUMENT }
         return self.live_data_put(d, id, slot, tag, value)
     }
 

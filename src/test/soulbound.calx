@@ -1,0 +1,92 @@
+/// Saved ownership works without a loaded plugin or a listener for drops and pickups.
+module test.soulbound
+
+import auth.profile.{GameProfile}
+import nbt.snbt.{parse}
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundContainerClose, ServerboundPlayerAction, ServerboundPlayerLoaded}
+import protocol.state.{State}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, answer, click_slot, load_vanilla_data, one_player, packet, stopped, use_on}
+import world.digging.{DROP_ALL_ITEMS, DROP_ITEM}
+import world.item_binding.{allowed, bound}
+import world.menu.{QUICK_MOVE}
+import world.pos.{BlockPos}
+
+fn check(rig: mut Rig, conditions: String) {
+    let result = answer(mut rig, "execute {conditions}")
+    assert(result.contains("Test passed"), "{conditions} gave {result}")
+}
+
+fn binding(name: String) -> String {
+    let id = GameProfile.offline(name).id
+    return "[I;{i32.wrap(id.most >> 32)},{i32.wrap(id.most)},{i32.wrap(id.least >> 32)},{i32.wrap(id.least)}]"
+}
+
+pub fn main() {
+    let owner = GameProfile.offline("Tester").id
+    let other = GameProfile.offline("Alex").id
+    let id = binding("Tester")
+    let key = "\{\"calcite:soulbound\":{id}\}"
+    let item = "\{id:\"minecraft:diamond\",count:1,components:\{\"minecraft:custom_data\":{key}\}\}"
+    for stack in [
+        item.copy(),
+        "\{components:\{\"minecraft:bundle_contents\":[{item}]\}\}",
+        "\{components:\{\"minecraft:container\":[\{slot:0,item:{item}\}]\}\}",
+        "\{components:\{\"minecraft:charged_projectiles\":[{item}]\}\}",
+        "\{components:\{\"minecraft:use_remainder\":{item}\}\}",
+        "\{components:\{\"minecraft:block_entity_data\":\{Items:[{item}]\}\}\}",
+    ] {
+        let held = parse(stack)!
+        assert(bound(held) and allowed(held, owner) and not allowed(held, other))
+    }
+    let invalid = parse("\{components:\{\"minecraft:custom_data\":\{\"calcite:soulbound\":[I;0]\}\}\}")!
+    assert(bound(invalid) and not allowed(invalid, owner))
+    let ordinary = parse("\{components:\{\"minecraft:custom_data\":\{example:1\}\}\}")!
+    assert(not bound(ordinary) and allowed(ordinary, other))
+
+    let (server, at) = one_player(load_vanilla_data(), RsaKey.generate(1024), "soulbound", "Tester", true)
+    var rig = server
+    rig.console("gamemode survival Tester")
+    rig.console("tp Tester 0.5 -60 0.5")
+    rig.accept_pending(at)
+    // A loose stack from an old save can only return to its own player.
+    let foreign = item.replace(id, binding("Alex"))
+    rig.console("summon minecraft:item 0.5 -60 0.5 \{Item:{foreign},PickupDelay:0s\}")
+    rig.tick_n(4)
+    check(mut rig, "if entity @e[type=item] unless items entity Tester hotbar.* minecraft:diamond")
+    rig.console("summon minecraft:item 0.5 -60 0.5 \{Item:{item},PickupDelay:0s\}")
+    rig.tick_n(4)
+    check(mut rig, "if entity @e[type=item] if items entity Tester hotbar.* minecraft:diamond[minecraft:custom_data~{key}]")
+    rig.console("kill @e[type=item]")
+    rig.tick()
+    rig.console("item replace entity Tester weapon.mainhand with minecraft:diamond[minecraft:custom_data={key}] 2")
+    let held = "if items entity Tester weapon.mainhand minecraft:diamond[minecraft:custom_data~{key}]"
+    check(mut rig, held.copy())
+    for action in [DROP_ITEM, DROP_ALL_ITEMS] {
+        rig.send(at, packet(ServerboundPlayerAction { action: action, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+        rig.tick()
+        check(mut rig, "{held} unless entity @e[type=item]")
+    }
+    rig.console("setblock 0 -60 2 minecraft:chest")
+    rig.send(at, use_on(BlockPos { x: 0, y: -60, z: 2 }, 1))
+    rig.tick()
+    let menu = rig.clients[at].container
+    assert(menu > 0)
+    let state = rig.clients[at].state_id
+    rig.send(at, click_slot(menu, state, 54i16, 0i8, QUICK_MOVE))
+    rig.send(at, packet(ServerboundContainerClose { container_id: menu }, State.Play))
+    rig.tick()
+    check(mut rig, "{held} unless items block 0 -60 2 container.* minecraft:diamond")
+    rig.console("item replace entity Tester armor.head with minecraft:iron_helmet[minecraft:custom_data={key}]")
+    rig.console("item replace entity Tester weapon.offhand with minecraft:stick")
+    rig.console("kill Tester")
+    rig.tick_n(3)
+    rig.send(at, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.tick_n(4)
+    rig.accept_pending(at)
+    rig.send(at, packet(ServerboundPlayerLoaded {}, State.Play))
+    rig.tick()
+    check(mut rig, "{held} if items entity Tester armor.head minecraft:iron_helmet unless items entity Tester weapon.offhand minecraft:stick")
+    stopped(mut rig)
+    println("ok")
+}

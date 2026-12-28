@@ -107,6 +107,10 @@ En una misma llamada de región, pasa la ranura actual de `inventory_get` a `spe
 
 `put_data` y `put_tag` guardan `custom_data` con espacio de nombres visible para el cliente. No lo uses para comprobar cargas ni propietarios. Los demás plugins del servidor pueden leer los componentes privados, que no se envían al cliente.
 
+Vincula una pila con `edit.bind_to(ctx, owner)`, donde `owner` es el UUID del jugador. Consulta el vínculo con `edit.bound_to(ctx)` o quítalo con `edit.unbind(ctx)`. Guarda la pila modificada. El UUID es visible en `minecraft:custom_data` bajo `calcite:soulbound`. Los servidores anteriores sin esta función lo tratan como un dato normal.
+
+El dueño puede mover y equipar el objeto, pero no tirarlo ni guardarlo en un cofre. Lo conserva al morir, incluso con la maldición de desaparición. La restricción se extiende a los sacos y cajas que lo contienen. Las tolvas no pueden moverlo. El objeto se puede gastar o consumir. Los operadores y los plugins con acceso de escritura pueden sustituirlo o eliminarlo.
+
 ### Descripción por jugador {#lore-per-viewer}
 
 `player_item_lore(player, rows)` muestra a un jugador una descripción distinta en los objetos, sin cambiar los objetos. En el SDK, llena un `ViewerLore` con `put(ctx, key, lines)` y envíalo con `send` desde la región del jugador. Cada envío reemplaza todo lo que el plugin le mostraba antes a ese jugador, y uno vacío lo quita todo. Dura hasta que el jugador se desconecta o el plugin se recarga.
