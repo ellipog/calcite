@@ -385,7 +385,7 @@ int32_t calcite_v1_connection_protocol_set(uint64_t ctx, uint64_t connection, in
 
 ## connection_info
 
-`connection` のメタデータを無名バイナリ NBT コンパウンドで返します。`handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int、サーバー設定のしきい値、無効時 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String、クライアントの接続先)、`typed_host` (String、プレイヤーが入力したホスト。SRV レコードで別の接続先に案内された場合は `host` と異なります。26.4 以降のクライアントだけが送り、それ以外は `host` と同じです)、`port` (Int)、`peer_ip` (String)、`peer_port` (Int)、1.42 以降は `transferred` (Byte、別のサーバーがクライアントをここへ送ったかどうか)、`brand` (String、クライアントが名乗る名前。名乗るまではありません)、`channels` (String の List、クライアントが知らせたカスタムペイロードチャンネル) と `options` (Compound、クライアント自身の設定: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`)) を含みます。
+`connection` のメタデータを無名バイナリ NBT コンパウンドで返します。`handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int、サーバー設定のしきい値、無効時 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String、クライアントの接続先)、`typed_host` (String、プレイヤーが入力したホスト。SRV レコードで別の接続先に案内された場合は `host` と異なります。26.4 以降のクライアントだけが送り、それ以外は `host` と同じです)、`port` (Int)、`peer_ip` (String)、`peer_port` (Int)、1.60 以降は `transferred` (Byte、別のサーバーがクライアントをここへ送ったかどうか)、`brand` (String、クライアントが名乗る名前。名乗るまではありません)、`channels` (String の List、クライアントが知らせたカスタムペイロードチャンネル) と `options` (Compound、クライアント自身の設定: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`)) を含みます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -654,7 +654,7 @@ int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, in
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 504 | 1.42 | global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
+| 504 | 1.60 | global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -672,7 +672,7 @@ int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 505 | 1.42 | global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
+| 505 | 1.60 | global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -690,7 +690,7 @@ int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.42 | region, global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
+| 506 | 1.60 | region, global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -710,7 +710,7 @@ int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 642 | 1.42 | region, global, net, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 642 | 1.60 | region, global, net, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
@@ -728,7 +728,7 @@ int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 643 | 1.42 | region, global, net, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 643 | 1.60 | region, global, net, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
@@ -748,7 +748,7 @@ int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 644 | 1.42 | net, region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 644 | 1.60 | net, region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -766,7 +766,7 @@ int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* o
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 663 | 1.42 | global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
+| 663 | 1.60 | global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);

@@ -70,7 +70,7 @@ Rejestruje polecenie tak jak `command_register`, ale po wczytaniu wtyczki. Gracz
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 501 | 1.42 | global, server, live | `commands` | `core` | odporne na zmiany wersji |
+| 501 | 1.60 | global, server, live | `commands` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -88,7 +88,7 @@ Wycofuje polecenie zarejestrowane przez wtyczkę. Zwraca `stale_handle` dla pole
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 502 | 1.42 | global, server, live | `commands` | `core` | odporne na zmiany wersji |
+| 502 | 1.60 | global, server, live | `commands` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
@@ -106,7 +106,7 @@ Na barierze wykonuje polecenie jako gracz, z jego uprawnieniami. Działa to tak,
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 503 | 1.42 | region, global, server, live | `player_admin` | `core` | odporne na zmiany wersji |
+| 503 | 1.60 | region, global, server, live | `player_admin` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -125,7 +125,7 @@ Nazwy wszystkich poleceń, własnych serwera i wtyczek, te drugie także z przes
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 517 | 1.42 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
+| 517 | 1.60 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -139,7 +139,7 @@ Wykonuje polecenie jako konsola, byt lub blok poleceń przed powrotem, po wszyst
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 522 | 1.42 | server | `console` | `core` | odporne na zmiany wersji |
+| 522 | 1.60 | server | `console` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -158,7 +158,7 @@ Wykonuje polecenie jako gracz, z jego uprawnieniami, przed powrotem, tak jak `co
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 523 | 1.42 | server | `player_admin` | `core` | odporne na zmiany wersji |
+| 523 | 1.60 | server | `player_admin` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -177,7 +177,7 @@ Analizuje jeden argument polecenia dla wtyczki, która sama odczytuje swoje pole
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 640 | 1.42 | server | `whole_world` | `core` | odporne na zmiany wersji |
+| 640 | 1.60 | server | `whole_world` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
@@ -195,7 +195,7 @@ W trakcie wykonywania polecenia sprawia, że jego kolejka wywoła wtyczkę, gdy 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 660 | 1.42 | server | brak | `core` | odporne na zmiany wersji |
+| 660 | 1.60 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
@@ -213,7 +213,7 @@ Czy można by wykonać dany wiersz: czy wykonujący ma polecenie wskazane pierws
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 661 | 1.42 | server | brak | `core` | odporne na zmiany wersji |
+| 661 | 1.60 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);

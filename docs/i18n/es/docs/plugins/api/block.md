@@ -397,7 +397,7 @@ El bioma, la luz, las señales de redstone y el clima de un bloque, y si un esta
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 582 | 1.42 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 582 | 1.60 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -417,7 +417,7 @@ Le hace algo a un bloque como lo hace el juego, cuando termina el paso que hizo 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 583 | 1.42 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+| 583 | 1.60 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -437,7 +437,7 @@ Lo que soltaría un bloque si se rompiera, sin romperlo. Lo que depende del azar
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 584 | 1.42 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 584 | 1.60 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -458,7 +458,7 @@ El contorno de un estado de bloque, tal como lo ve un jugador que lo mira. `bloc
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 590 | 1.42 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 590 | 1.60 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -478,7 +478,7 @@ Hace lo que haría fijar con `flags` el bloque que ya está ahí, sin fijarlo, a
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 623 | 1.42 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+| 623 | 1.60 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

@@ -92,7 +92,7 @@ Nadaje graczowi węzły uprawnień lub je odbiera, niezależnie od jego poziomu,
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.42 | region, global, server, live | `player_admin` | `core` | odporne na zmiany wersji |
+| 507 | 1.60 | region, global, server, live | `player_admin` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
@@ -111,7 +111,7 @@ Sprawia, że serwer pyta wtyczkę, czy gracz ma węzeł uprawnień, o którym ni
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 650 | 1.42 | region, global, server, live | `player_admin` | `core` | odporne na zmiany wersji |
+| 650 | 1.60 | region, global, server, live | `player_admin` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
@@ -129,7 +129,7 @@ Węzły uprawnień zarejestrowane przez wtyczki i wymagane przez ich polecenia, 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 652 | 1.42 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
+| 652 | 1.60 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
@@ -147,7 +147,7 @@ Rejestruje węzeł uprawnień po wczytaniu wtyczki lub zmienia domyślną warto�
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 656 | 1.42 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
+| 656 | 1.60 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_permission_set_default(uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);

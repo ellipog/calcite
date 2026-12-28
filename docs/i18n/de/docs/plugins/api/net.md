@@ -385,7 +385,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## connection_info
 
-Liefert die Metadaten für `connection` als unbenannten binären NBT-Compound mit `handle` (Long, Handle der aktiven Verbindung), `protocol` (Int, Client-Protokoll), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, auf dem Server eingestellter Schwellenwert, -1 bei deaktivierter Komprimierung), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, tatsächliches Verbindungsziel), `typed_host` (String, Eingabe des Spielers, die bei Weiterleitung über einen SRV-Eintrag von `host` abweicht. Nur Clients ab 26.4 melden die Eingabe, sonst gilt `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) und seit 1.42 `transferred` (Byte), ob ein anderer Server den Client hierher geschickt hat, `brand` (String), wie sich der Client nennt, fehlt bis zu dieser Angabe, `channels` (List von String), die vom Client angemeldeten Kanäle für eigene Nutzdaten, und `options` (Compound), die Optionen des Clients: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system` oder `hidden`), `chat_colors` (Byte), `skin_parts` (Int, je ein Bit), `main_hand` (String: `left` oder `right`), `text_filtering` (Byte), `server_listing` (Byte) und `particles` (String: `all`, `decreased` oder `minimal`).
+Liefert die Metadaten für `connection` als unbenannten binären NBT-Compound mit `handle` (Long, Handle der aktiven Verbindung), `protocol` (Int, Client-Protokoll), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, auf dem Server eingestellter Schwellenwert, -1 bei deaktivierter Komprimierung), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, tatsächliches Verbindungsziel), `typed_host` (String, Eingabe des Spielers, die bei Weiterleitung über einen SRV-Eintrag von `host` abweicht. Nur Clients ab 26.4 melden die Eingabe, sonst gilt `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) und seit 1.60 `transferred` (Byte), ob ein anderer Server den Client hierher geschickt hat, `brand` (String), wie sich der Client nennt, fehlt bis zu dieser Angabe, `channels` (List von String), die vom Client angemeldeten Kanäle für eigene Nutzdaten, und `options` (Compound), die Optionen des Clients: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system` oder `hidden`), `chat_colors` (Byte), `skin_parts` (Int, je ein Bit), `main_hand` (String: `left` oder `right`), `text_filtering` (Byte), `server_listing` (Byte) und `particles` (String: `all`, `decreased` oder `minimal`).
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -654,7 +654,7 @@ Gibt bei Erfolg 0 zurück.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 504 | 1.42 | global, server, live | `modded_clients` | `core` | versionsunabhängig |
+| 504 | 1.60 | global, server, live | `modded_clients` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -672,7 +672,7 @@ Gibt einen Kanal frei, den das Plugin mit `channel_open` geöffnet hat. Clients 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 505 | 1.42 | global, server, live | `modded_clients` | `core` | versionsunabhängig |
+| 505 | 1.60 | global, server, live | `modded_clients` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -690,7 +690,7 @@ Sendet einem Spieler nach dem Aufruf eigene Nutzdaten auf einem vom Plugin mit `
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.42 | region, global, server, live | `modded_clients` | `core` | versionsunabhängig |
+| 506 | 1.60 | region, global, server, live | `modded_clients` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -710,7 +710,7 @@ Gibt zu Beginn des nächsten Ticks eine Verbindung frei, die dieses Plugin seit 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 642 | 1.42 | region, global, net, server, live | `world_write` | `core` | versionsunabhängig |
+| 642 | 1.60 | region, global, net, server, live | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
@@ -728,7 +728,7 @@ Tut etwas mit einer Verbindung in der Konfigurations- oder Spielphase, zu Beginn
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 643 | 1.42 | region, global, net, server, live | `world_write` | `core` | versionsunabhängig |
+| 643 | 1.60 | region, global, net, server, live | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
@@ -748,7 +748,7 @@ Liefert die Mods, die der Client an `connection` nach eigener Angabe hat, als un
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 644 | 1.42 | net, region, global, server, live | keine | `core` | versionsunabhängig |
+| 644 | 1.60 | net, region, global, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -766,7 +766,7 @@ Ergebnis: `bytes`. Eine unbenannte binäre NBT-Liste von Compounds.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 663 | 1.42 | global, server, live | `modded_clients` | `core` | versionsunabhängig |
+| 663 | 1.60 | global, server, live | `modded_clients` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);

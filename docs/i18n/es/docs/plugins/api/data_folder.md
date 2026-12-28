@@ -162,7 +162,7 @@ Indica el tamaño del disco en el que está un archivo o una carpeta y cuánto e
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 611 | 1.42 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 611 | 1.60 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -180,7 +180,7 @@ Establece cuándo cambió por última vez un archivo o una carpeta, sin cambiar 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 612 | 1.42 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 612 | 1.60 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
@@ -199,7 +199,7 @@ Abre para leer un archivo de la carpeta del mundo del servidor y devuelve su nú
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 658 | 1.42 | region, global, net, server, live | `world_files` | `data_folder` | independiente de la versión del protocolo |
+| 658 | 1.60 | region, global, net, server, live | `world_files` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_file_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t* out);
@@ -217,7 +217,7 @@ Lee de un archivo abierto. Solo da menos bytes de los pedidos al final del archi
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 659 | 1.42 | region, global, net, server, live | `world_files` | `data_folder` | independiente de la versión del protocolo |
+| 659 | 1.60 | region, global, net, server, live | `world_files` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_file_read(uint64_t ctx, uint32_t file, uint64_t from, uint32_t length, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
@@ -238,7 +238,7 @@ Suelta un archivo abierto. Todos los de un plugin se sueltan cuando termina o cu
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 662 | 1.42 | region, global, net, server, live | `world_files` | `data_folder` | independiente de la versión del protocolo |
+| 662 | 1.60 | region, global, net, server, live | `world_files` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_file_close(uint64_t ctx, uint32_t file);
@@ -256,7 +256,7 @@ Indica si una ruta de la carpeta del mundo del servidor es un archivo o una carp
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 680 | 1.42 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 680 | 1.60 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -274,7 +274,7 @@ Enumera los nombres de una carpeta dentro de la carpeta del mundo del servidor, 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 681 | 1.42 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 681 | 1.60 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);

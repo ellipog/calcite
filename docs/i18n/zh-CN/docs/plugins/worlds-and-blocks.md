@@ -813,7 +813,7 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 
 ## 更多方块、区块和世界调用 {#more-about-blocks-chunks-and-worlds}
 
-自 API 1.42 起可用。每个调用的参考页列出它的参数、返回内容和失败情况。
+自 API 1.60 起可用。每个调用的参考页列出它的参数、返回内容和失败情况。
 
 | 调用 | 作用 |
 | --- | --- |

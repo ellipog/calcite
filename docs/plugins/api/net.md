@@ -654,7 +654,7 @@ Opens a custom payload channel in play, at any time, once the call is over. Unli
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 504 | 1.42 | global, server, live | `modded_clients` | `core` | version-resilient |
+| 504 | 1.60 | global, server, live | `modded_clients` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -672,7 +672,7 @@ Lets go of a channel the plugin opened with `channel_open`. Clients are told onc
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 505 | 1.42 | global, server, live | `modded_clients` | `core` | version-resilient |
+| 505 | 1.60 | global, server, live | `modded_clients` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -690,7 +690,7 @@ Sends a player a custom payload on a channel the plugin opened with `channel_ope
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.42 | region, global, server, live | `modded_clients` | `core` | version-resilient |
+| 506 | 1.60 | region, global, server, live | `modded_clients` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -710,7 +710,7 @@ Lets go of a connection this plugin holds since `connection_configured` or `logi
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 642 | 1.42 | region, global, net, server, live | `world_write` | `core` | version-resilient |
+| 642 | 1.60 | region, global, net, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
@@ -728,7 +728,7 @@ Does something to a connection in configuration or play, as the next tick starts
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 643 | 1.42 | region, global, net, server, live | `world_write` | `core` | version-resilient |
+| 643 | 1.60 | region, global, net, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
@@ -748,7 +748,7 @@ Returns the mods the client on `connection` says it has, as an unnamed binary NB
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 644 | 1.42 | net, region, global, server, live | none | `core` | version-resilient |
+| 644 | 1.60 | net, region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -766,7 +766,7 @@ Opens a channel as `channel_open` does, but tells clients of it only as Paper do
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 663 | 1.42 | global, server, live | `modded_clients` | `core` | version-resilient |
+| 663 | 1.60 | global, server, live | `modded_clients` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);

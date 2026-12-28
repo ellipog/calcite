@@ -156,7 +156,7 @@ Säger på vilka av de sex nivåerna i `EventLevel` pluginen hör en inbyggd hä
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 657 | 1.42 | region, global, net, server, live | `events` | `core` | versionstålig |
+| 657 | 1.60 | region, global, net, server, live | `events` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);

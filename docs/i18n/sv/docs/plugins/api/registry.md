@@ -110,7 +110,7 @@ Alla framsteg som finns, även de som bara ger recept.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 518 | 1.42 | server | ingen | `core` | versionstålig |
+| 518 | 1.60 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -124,7 +124,7 @@ Vad ett framsteg är: hur det visas, var i sitt träd det är och vad som krävs
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 519 | 1.42 | server | ingen | `core` | versionstålig |
+| 519 | 1.60 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -142,7 +142,7 @@ Lägger till ett recept medan servern körs. Det finns kvar till `/reload`, en o
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 540 | 1.42 | server | `world_write` | `core` | versionstålig |
+| 540 | 1.60 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
@@ -161,7 +161,7 @@ Tar bort ett recept till `/reload` eller en omstart, även ett från ett datapak
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 541 | 1.42 | server | `world_write` | `core` | versionstålig |
+| 541 | 1.60 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -179,7 +179,7 @@ Returnerar 0 vid framgång.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 542 | 1.42 | server | `world_write` | `core` | versionstålig |
+| 542 | 1.60 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
@@ -197,7 +197,7 @@ ID:t för varje recept, i den ordning servern prövar dem.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 543 | 1.42 | server | ingen | `core` | versionstålig |
+| 543 | 1.60 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -211,7 +211,7 @@ Ett recept, så som `recipe_add` tar emot det. `not_found` om receptet inte finn
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 544 | 1.42 | server | ingen | `core` | versionstålig |
+| 544 | 1.60 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -229,7 +229,7 @@ Vad ett tillverkningsrutnät skulle ge, utan att tillverka det. Den använder re
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 545 | 1.42 | server | ingen | `core` | versionstålig |
+| 545 | 1.60 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
@@ -249,7 +249,7 @@ Lägger till ett framsteg medan servern körs. Resten av anropet kan läsa det o
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 645 | 1.42 | server | `world_write` | `core` | versionstålig |
+| 645 | 1.60 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
@@ -269,7 +269,7 @@ Tar bort ett framsteg ur det som världen behåller för `advancement_load`. Som
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 646 | 1.42 | server | `world_write` | `core` | versionstålig |
+| 646 | 1.60 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
@@ -287,7 +287,7 @@ Lägger till en blandning för bryggställ medan servern körs. Den använder en
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 700 | 1.42 | server | `world_write` | `core` | versionstålig |
+| 700 | 1.60 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
@@ -306,7 +306,7 @@ Tar bort en blandning igen. `not_found` om blandningen inte finns.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 701 | 1.42 | server | `world_write` | `core` | versionstålig |
+| 701 | 1.60 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -324,7 +324,7 @@ Tar bort alla blandningar som plugins har lagt till.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 702 | 1.42 | server | `world_write` | `core` | versionstålig |
+| 702 | 1.60 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
@@ -338,7 +338,7 @@ Lägger en fil i pluginens eget datapaket, som läses in efter världens paket o
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 703 | 1.42 | global, bara laddningsfasen | `registries` | `core` | versionstålig |
+| 703 | 1.60 | global, bara laddningsfasen | `registries` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
@@ -357,7 +357,7 @@ Läser JSON-filerna i en mapp i de datapaket som läses in, innan världen gör 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 704 | 1.42 | global, bara laddningsfasen | `registries` | `core` | versionstålig |
+| 704 | 1.60 | global, bara laddningsfasen | `registries` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);

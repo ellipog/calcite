@@ -15,7 +15,7 @@ Otwiera bazę danych lub ją tworzy. Jej katalog musi już istnieć. Wtyczka mo�
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 600 | 1.42 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
+| 600 | 1.60 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_database_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t flags, uint8_t* out_ptr, size_t out_cap);
@@ -34,7 +34,7 @@ Zamyka bazę danych i usuwa jej instrukcje. Otwarta transakcja zostaje wycofana.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 601 | 1.42 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
+| 601 | 1.60 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_database_close(uint64_t ctx, uint32_t database, uint8_t* out_ptr, size_t out_cap);
@@ -52,7 +52,7 @@ Wykonuje wszystkie instrukcje z tekstu bez zwracania ich wierszy.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 602 | 1.42 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
+| 602 | 1.60 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint32_t later, uint8_t* out_ptr, size_t out_cap);
@@ -72,7 +72,7 @@ Kompiluje pierwszą instrukcję w tekście.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 603 | 1.42 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
+| 603 | 1.60 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_database_prepare(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
@@ -91,7 +91,7 @@ Wykonuje instrukcję, dopóki się nie skończy lub nie zwróci wystarczającej 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 604 | 1.42 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
+| 604 | 1.60 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint32_t later, uint8_t* out_ptr, size_t out_cap);
@@ -113,7 +113,7 @@ Cofa instrukcję na początek i zwalnia jej blokady albo ją usuwa. Kod odpowied
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 605 | 1.42 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
+| 605 | 1.60 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_database_reset(uint64_t ctx, uint32_t statement, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
@@ -132,7 +132,7 @@ Zmienia ustawienie połączenia z bazą danych.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 606 | 1.42 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
+| 606 | 1.60 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_database_set(uint64_t ctx, uint32_t database, uint32_t setting, int64_t value, uint8_t* out_ptr, size_t out_cap);
@@ -152,7 +152,7 @@ Podaje, skąd pochodzą kolumny wierszy instrukcji.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 607 | 1.42 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
+| 607 | 1.60 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_database_columns(uint64_t ctx, uint32_t statement, uint8_t* out_ptr, size_t out_cap);
@@ -170,7 +170,7 @@ Kopiuje bazę danych do pliku w katalogu danych lub taki plik na bazę danych, t
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 608 | 1.42 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
+| 608 | 1.60 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_database_copy(uint64_t ctx, uint32_t database, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len, uint32_t restore, uint8_t* out_ptr, size_t out_cap);
@@ -191,7 +191,7 @@ Podaje jeden raz odpowiedź wywołania, które trwało dalej poza tickiem.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 609 | 1.42 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
+| 609 | 1.60 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_database_result(uint64_t ctx, uint32_t call, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
