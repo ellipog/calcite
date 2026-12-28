@@ -431,10 +431,13 @@ impl RegionStorage {
     //
     // They all want room before one of them makes any, so on a disk that's almost full none may fit where
     // some would. So those that fail are written again one by one, and only what fails then is in `failed`.
+    // Not one that failed at its header or after: read again, that may say what never got to the disk, so a
+    // clear would find nothing left to do, and a chunk could go where the disk's header has another.
     // Each group's chunks are copied as it's written, as `chunks` has to have them for that.
     fn write_group(mut self, group: List<(i64, List<usize>)>, chunks: List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>, failed: mut List<(ChunkPos, FsError)>) {
         let told = lines.len()
-        var again = List<usize>()
+        // Each with why, where it isn't to be tried again.
+        var again = List<(usize, FsError?)>()
         var batch = List<FileWork>()
         for i in 0..group.len() {
             let (key, which) = group[i]
@@ -446,7 +449,7 @@ impl RegionStorage {
                     batch.push(FileWork { at: i, key: key, file: some(file), items: some(copied(chunks, which)), now: now })
                 },
                 ok(none) => {},
-                err(_) => again.push(i),
+                err(_) => again.push((i, none)),
             }
         }
         batch = self.run_together(batch)
@@ -459,17 +462,21 @@ impl RegionStorage {
             }
             lines.extend(done.lines)
             if done.failed != none {
+                again.push((done.at, if file.is_pointed() { done.failed } else { none }))
                 self.gave_up(key, file, mut lines)
-                again.push(done.at)
             } else {
                 self.kept.insert_first(key, Kept.Open(file))
             }
         }
         // They weren't among those kept while they were written, so there may be too many now.
         while self.kept.len() > KEPT { self.make_room(mut lines) }
-        again.sort()
-        for i in again {
+        again.sort_by(|a, b| a.0.cmp(b.0))
+        for (i, why) in again {
             let (key, which) = group[i]
+            if let e = why {
+                note_failed(chunks, which, e, mut failed)
+                continue
+            }
             var more = List<Entry>()
             if let err(e) = self.write_one(key, copied(chunks, which), now, mut more) { note_failed(chunks, which, e, mut failed) }
             // What the first try said of its file or its chunks isn't said twice.

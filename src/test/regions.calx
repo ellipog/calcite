@@ -3,7 +3,7 @@
 /// a missing region kept as missing until it's dropped, 256 kept, and roots that aren't
 /// compounds, and the files kept forced to the disk (CAL-1130). Several files written at the same
 /// time: on one set of threads for all the storages that share it, and none for one that doesn't, what
-/// fails tried again by itself, also on a disk that's almost full, and no more payloads copied than those being written. Also
+/// fails tried again by itself, also on a disk that's almost full, unless its header may be written, and no more payloads copied than those being written. Also
 /// `storage.region.configured`, vanilla's error for a compression that isn't one.
 module test.regions
 
@@ -140,6 +140,8 @@ fn check_regions_together(sync: bool) {
         ok => panic("sync {sync}: a chunk whose own file can't be put in place was saved"),
         err(_) => {},
     }
+    // The header points at it by then, so it isn't tried again, and its bytes stay, once.
+    check(i64.wrap(list(folder)!.filter(|name| name.ends_with(".tmp")).len()), 1, "sync {sync}: the files left with the bytes of the chunk that failed")
     read_back(mut storage, near, root(near, 3), "sync {sync}: the region before the one that failed")
     if sync { read_back(mut storage, last, root(last, 4), "sync {sync}: the region after the one that failed") }
 
@@ -254,6 +256,30 @@ fn check_tried_again(taking: bool) {
     for line in lines { if line.message.starts_with("Saving oversized chunk") { said += 1 } }
     check(said, 1, "{what}: how often the large chunk is said")
     for name in list(folder)! { check_bool(name.ends_with(".tmp"), false, "{what}: {name} left") }
+    storage.close()!
+    remove_dir_all(dir)!
+}
+
+// A clear whose header can't be synced is reported and not tried again, as the header read again may have the
+// chunk gone where the disk still has it. What fails is told in the order the regions came in.
+fn check_clear_not_synced() {
+    if os() != "linux" { return }
+    let dir = temp_dir()!
+    let folder = "{dir}/region"
+    var lines: List<Entry> = []
+    var storage = threaded(folder, true)
+    storage.write(one_each(0, 4, 100, 1), 1, mut lines)!
+    // It takes what's written and can't be synced: Linux says 22, `EINVAL`.
+    swap(String("/region/r.2.0.mca"), "/dev/null", 2)
+    make_dir_all("{folder}/r.1.5.mca")!
+    var clears = List<(ChunkPos, List<u8>?)>()
+    for x in 0i32..4 { clears.push((ChunkPos { x: x * 32, z: 0 }, none)) }
+    clears.push((ChunkPos { x: 32, z: 160 }, none))
+    let failed = storage.write_each(clears, 2, mut lines)
+    check(i64.wrap(failed.len()), 2, "the clears that failed")
+    check_bool(failed[0].0 == ChunkPos { x: 64, z: 0 } and failed[0].1 == FsError.Os(22), true, "the clear that wasn't synced, not {failed[0].0}: {failed[0].1}")
+    check_bool(failed[1].0 == ChunkPos { x: 32, z: 160 }, true, "the clear of a file that can't be opened, not {failed[1].0}")
+    for x in 0i32..4 { check_bool(filled(folder, ChunkPos { x: x * 32, z: 0 }) != none, x == 2, "region {x} after the clears") }
     storage.close()!
     remove_dir_all(dir)!
 }
@@ -455,6 +481,7 @@ pub fn main() {
     check_regions_together(false)
     check_tried_again(false)
     check_tried_again(true)
+    check_clear_not_synced()
     check_no_threads()
     check_shared_threads()
     check_first_sync_error(true)
