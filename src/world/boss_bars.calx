@@ -238,11 +238,16 @@ impl BossBar {
         if self.shows(v) {
             return false
         }
+        self.show_new(v, mut sent)
+        return true
+    }
+
+    // Both callers have checked that this life isn't among the viewers.
+    fn show_new(mut self, v: Viewer, sent: mut List<BossSent>) {
         self.viewers.push(v.copy())
         if self.visible {
             sent.push(BossSent { to: v.entity, id: self.uuid, operation: self.shown() })
         }
-        return true
     }
 
     /// `CustomBossEvent.addPlayer`: shown to `v`, `show_to`, and their UUID among its players;
@@ -295,38 +300,75 @@ impl BossBar {
     /// shown to of that UUID no longer shown it, then each of `targets` not among them added;
     /// whether any were.
     pub fn set_players(mut self, targets: List<Viewer>, sent: mut List<BossSent>) -> bool {
-        var gone = JavaHashSet<Uuid>()
-        for u in self.players {
-            var found = false
+        // For small groups, especially an unchanged bar, scanning costs less than
+        // building a set. Index larger selections once for all the UUIDs on the bar.
+        var wanted = Set<Uuid>()
+        if targets.len() > 64 and not self.players.is_empty() {
             for t in targets {
-                if t.profile.id == u {
-                    found = true
-                    break
-                }
-            }
-            if not found {
-                gone.insert(u)
+                wanted.insert(t.profile.id)
             }
         }
-        var added = List<Viewer>()
+        // The keys keep the order of the Java HashSet of removals. Record the first
+        // viewer's entity for each UUID, leaving offline players' entries empty.
+        var gone = JavaHashMap<Uuid, i32?>()
+        for u in self.players {
+            let keep = if wanted.is_empty() { targets.any(|t| t.profile.id == u) } else { wanted.contains(u) }
+            if not keep {
+                gone.insert(u, none)
+            }
+        }
+        if not gone.is_empty() {
+            // Move survivors into the gaps in order, leaving only removed lives at the end.
+            var kept = 0usize
+            for i in 0..self.viewers.len() {
+                let u = self.viewers[i].profile.id
+                if gone.contains(u) and gone[u] == none {
+                    gone.insert(u, some(self.viewers[i].entity))
+                    continue
+                }
+                if kept != i { self.viewers.swap(kept, i) }
+                kept += 1
+            }
+            self.viewers.truncate(kept)
+            // Packets go out in removal set order, before any additions.
+            for (u, who) in gone {
+                self.players.remove(u)
+                if self.visible {
+                    if let entity = who {
+                        sent.push(BossSent { to: entity, id: self.uuid, operation: BossOperation.Remove })
+                    }
+                }
+            }
+        }
+        // Every UUID left is in targets, so equal counts rule out any additions.
+        let remaining = self.players.len()
+        if remaining == targets.len() {
+            return not gone.is_empty()
+        }
+        // A UUID may still have a viewer even after it was removed. For small groups
+        // use show_to directly. For larger ones index the lives it would scan.
+        let many = targets.len() > 32
+        var shown = Set<(i32, i64)>()
+        if many {
+            for v in self.viewers {
+                shown.insert((v.entity, v.serial))
+            }
+        }
         for t in targets {
-            if not self.players.contains(t.profile.id) and not has_uuid(added, t.profile.id) {
-                added.push(t.copy())
+            if self.players.contains(t.profile.id) { continue }
+            self.players.insert(t.profile.id)
+            if not many {
+                _ = self.show_to(t, mut sent)
+                continue
+            }
+            let life = (t.entity, t.serial)
+            if not shown.contains(life) {
+                shown.insert(life)
+                self.show_new(t, mut sent)
             }
         }
-        for u in gone {
-            for v in self.viewers.copy() {
-                if v.profile.id == u {
-                    _ = self.remove_player(v, mut sent)
-                    break
-                }
-            }
-            self.players.remove(u)
-        }
-        for t in added {
-            _ = self.add_player(t, mut sent)
-        }
-        return not gone.is_empty() or not added.is_empty()
+        // Repeated targets may have made the list longer without adding a player.
+        return not gone.is_empty() or self.players.len() != remaining
     }
 
     /// `pack`, as `CustomBossEvent.Packed.CODEC` writes it: its name, then each else that isn't
@@ -368,16 +410,6 @@ impl BossBar {
         }
         return Tag.Compound(m)
     }
-}
-
-// Whether a player of `uuid` is among `vs`.
-fn has_uuid(vs: List<Viewer>, uuid: Uuid) -> bool {
-    for v in vs {
-        if v.profile.id == uuid {
-            return true
-        }
-    }
-    return false
 }
 
 // `Mth.clamp((float)value / max, 0, 1)`: a NaN, of 0 over 0, stays one.
