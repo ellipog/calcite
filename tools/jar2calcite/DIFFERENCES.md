@@ -159,6 +159,7 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | `getDamagerBlockState()` of a hit by a bed or a respawn anchor that blew up is that block as it was. | It's null, as it is on Paper for fire and lava. | The server saying which block a blast came from. |
 | `Raider.setRaid` puts a raider into a raid or takes it out. `LivingEntity.swingHand` with a `SwingAnimation`, `HumanEntity.startRiptideAttack` and `Entity.broadcastHurtAnimation` play what they say, and an `additionalAlliedRule` has a say in who an entity's allies are. | Each throws an `UnsupportedOperationException` that says so. `Raider.getRaid` works. | A piece of the server for each. None of the 170 plugins looked at calls one. |
 | `Player.loadData()` reads a player's file again while they play, and `postEffects()` shows them a client's post effects. | Each throws an `UnsupportedOperationException` that says so. | The same. |
+| An entity that a plugin makes from text and hasn't put into a world says as text all that such an entity has, whatever the text left out. | It says what the text had, until it's in a world. | The server making an entity without a world for it. |
 
 ## Libraries that plugins load
 
