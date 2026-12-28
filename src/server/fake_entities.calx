@@ -16,6 +16,7 @@ module server.fake_entities
 
 import auth.profile.{ProfileProperty}
 import java.uuid.{Uuid}
+import math.mth.{RAD_TO_DEG, table_atan2}
 import plugin.virtual.{FakePlace, MOVED_FIRST, MOVED_LAST}
 import protocol.play.{ADD_PLAYER, PlayerEntry, PlayerInfo}
 import protocol.wire.{Writer}
@@ -41,6 +42,12 @@ pub fn steps_between(from: FakePlace, to: FakePlace) -> (i16, i16, i16)? {
     let dz = round(to.z * 4096.0) - round(from.z * 4096.0)
     if dx < -32768 or dx > 32767 or dy < -32768 or dy > 32767 or dz < -32768 or dz > 32767 { return none }
     return some((i16.wrap(dx), i16.wrap(dy), i16.wrap(dz)))
+}
+
+/// Whether a client's told of a move from `from` to `to` as a real entity's step, which turns
+/// nothing, rather than where it is whole.
+pub fn is_short_step(from: FakePlace, to: FakePlace) -> bool {
+    return from.yaw.to_bits() == to.yaw.to_bits() and from.pitch.to_bits() == to.pitch.to_bits() and steps_between(from, to) != none
 }
 
 /// The UUID of the fake entity with the ID `eid` in the plugins' pool.
@@ -88,6 +95,13 @@ pub struct ShownEntity {
     pub display: bool = false
     pub spawned: bool = false
     pub camera: bool = false
+    /// How many blocks off its player may be for it to look at them, 0 for never, and how far its
+    /// eyes are above its feet.
+    pub look_range: i32 = 0
+    pub eyes: f64 = 0.0
+    /// The yaw and pitch its client was turned it to for its player, none where it faces the way
+    /// it does for everyone.
+    pub turned_to: (i8, i8)? = none
 }
 
 impl FakeLook {
@@ -127,6 +141,20 @@ impl ShownEntity {
         self.z = to.z
         self.yaw = to.yaw
         self.pitch = to.pitch
+    }
+
+    /// The yaw and pitch it looks with at a player whose eyes are at `x`, `y`, `z`, as
+    /// `Entity.lookAt` turns one, or none for one out of its look range.
+    pub fn look_at(self, x: f64, y: f64, z: f64) -> (i8, i8)? {
+        let dx = x - self.x
+        let dy = y - self.y - self.eyes
+        let dz = z - self.z
+        let across = dx * dx + dz * dz
+        let most = f64(self.look_range)
+        if across + dy * dy > most * most { return none }
+        let yaw = f32.nearest((table_atan2(dz, dx) ?? 0.0) * RAD_TO_DEG) - 90.0f32
+        let pitch = -f32.nearest((table_atan2(dy, across.sqrt()) ?? 0.0) * RAD_TO_DEG)
+        return some((pack_degrees(yaw), pack_degrees(pitch)))
     }
 
     /// What its client is told of it before its spawn packet where it's a player: its profile
@@ -204,6 +232,10 @@ pub struct FakeEntities {
     pub checked: (usize, i32, i32, i32, i32, u64)? = none
     // The objects changed since, at most `MOST_STALE`, the only ones to check again while that's so.
     stale: List<u64> = []
+    // The objects that look at the player, or that are turned to them still, and where the player's
+    // eyes were as they were last turned: none where they must be turned again.
+    lookers: SortedSet<u64> = SortedSet<u64>()
+    looked_at: (f64, f64, f64)? = none
 }
 
 impl FakeEntities {
@@ -266,6 +298,7 @@ impl FakeEntities {
             if player and not shown.spawned { self.left.push(eid) }
         }
         if shown.spawned { self.spawned.insert(shown.wire, id) }
+        if shown.look_range > 0 or shown.turned_to != none { self.lookers.insert(id) } else { self.lookers.remove(id) }
         self.objects.insert(id, shown)
         self.changed(id)
     }
@@ -276,6 +309,8 @@ impl FakeEntities {
         var was: (i32, FakePlace)? = none
         if let s = mut self.objects.find(id) {
             if s.spawned { was = some((s.wire, s.place())) }
+            // Sent where it is whole, its client has it face the way it does for everyone again.
+            if s.turned_to != none and not is_short_step(s.place(), to) { s.turned_to = none }
             s.move_to(to)
         } else {
             return none
@@ -286,6 +321,7 @@ impl FakeEntities {
 
     // Notes that object `id` is to be checked again.
     fn changed(mut self, id: u64) {
+        self.looked_at = none
         if self.checked == none { return }
         if self.stale.len() < MOST_STALE { self.stale.push(id) } else { self.checked = none }
     }
@@ -313,6 +349,28 @@ impl FakeEntities {
         return out
     }
 
+    /// The objects to turn now the player's eyes are at `eyes`, by the IDs their client knows them
+    /// by, and the yaw and pitch each is to have: those that look at them from where they are now,
+    /// and those that no longer do, which face the way they do for everyone.
+    pub fn look_turns(mut self, eyes: (f64, f64, f64)) -> List<(i32, i8, i8)> {
+        var out = List<(i32, i8, i8)>()
+        if self.lookers.is_empty() or self.looked_at == some(eyes) { return out }
+        self.looked_at = some(eyes)
+        var done = List<u64>()
+        for id in self.lookers {
+            let s = mut self.objects.find(id) else continue
+            if not s.spawned { continue }
+            let to = if s.look_range > 0 { s.look_at(eyes.0, eyes.1, eyes.2) } else { none }
+            if s.look_range == 0 { done.push(id) }
+            if to == s.turned_to { continue }
+            s.turned_to = to
+            let (yaw, pitch) = to ?? (pack_degrees(s.yaw), pack_degrees(s.pitch))
+            out.push((s.wire, yaw, pitch))
+        }
+        for id in done { self.lookers.remove(id) }
+        return out
+    }
+
     /// Whether a gone player's profile is left to take back.
     pub fn any_left(self) -> bool {
         return not self.left.is_empty()
@@ -321,6 +379,7 @@ impl FakeEntities {
     /// Stops showing object `id`: the ID its client must be told to remove, where it's spawned.
     pub fn remove(mut self, id: u64) -> i32? {
         let old = self.objects.remove(id) else return none
+        self.lookers.remove(id)
         if not old.spawned { return none }
         _ = self.spawned.remove(old.wire)
         if old.is_player() { self.left.push(old.eid) }
@@ -339,7 +398,10 @@ impl FakeEntities {
         let s = mut self.objects.find(id) else return
         if s.spawned == spawned { return }
         s.spawned = spawned
+        // It's spawned facing the way it does for everyone.
+        s.turned_to = none
         if spawned {
+            self.looked_at = none
             self.spawned.insert(s.wire, id)
         } else {
             _ = self.spawned.remove(s.wire)

@@ -116,14 +116,14 @@ import plugin.isolation.{Clocked, tick_cutoff_ns}
 import plugin.stats.{NO_PLUGIN, PluginRow, PluginTick, SLOT_COMMAND, SLOT_MOB_ACT, SLOT_MOB_GOAL, SLOT_MOB_SENSE, SLOT_RPC, SLOT_SUGGEST, slot_name as plugin_slot_name}
 import plugin.rpc_methods.{RpcMethod, error_data as rpc_error_data}
 import plugin.services.{mix as seed_mix}
-import plugin.virtual.{FakePlace, Spec, VirtualOp, is_fake_id, object_handle}
+import plugin.virtual.{FakeEntity, FakePlace, Spec, VirtualOp, is_fake_id, object_handle}
 import plugin.virtual_dialog.{Dialog, action_path, answer_bytes, read_answer, wire_dialog}
 import plugin.abi_v1.{CALL_KIND_DIALOG}
 import protocol.common.{ModListPayload, ServerboundCustomClickAction}
 import plugin.virtual_hud.{HudView, wire_tag}
 import protocol.play.{ClientboundTabList}
 import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
-import server.fake_entities.{FakeEntities, FakeLook, FakeProfile, ShownEntity, steps_between}
+import server.fake_entities.{FakeEntities, FakeLook, FakeProfile, ShownEntity, is_short_step, steps_between}
 import server.shown_mobs.{ShownMob, as_shown, trimmed_entity, trims}
 import server.type_displays.{Anchor as DisplayAnchor, AnchorKey as DisplayKey, Models as DisplayModels, TypeDisplays}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
@@ -510,7 +510,7 @@ import plugin.abi_v1.{EVENT_EXPLOSION}
 import plugin.abi_v1.{EVENT_ENTITY_REMOVE, EVENT_ENTITY_SPAWN, SPAWN_REASON_BREEDING, SPAWN_REASON_CHUNK_GENERATION, SPAWN_REASON_COMMAND, SPAWN_REASON_CONVERSION, SPAWN_REASON_NATURAL, SPAWN_REASON_OTHER, SPAWN_REASON_PLUGIN, SPAWN_REASON_SPAWNER, SPAWN_REASON_SPAWN_EGG, SPAWN_REASON_STRUCTURE}
 import world.entities.{EntitySight, GoneTold, bearing_of, sight_of_entity, sight_of_mob, sight_of_stand}
 import world.ticks.{ScheduledTick}
-import world.entity_facts.{CREATURE, MISC, MONSTER, PEACEFUL, category_names, SUMMON, living_types, types as type_facts}
+import world.entity_facts.{CREATURE, MISC, MONSTER, PEACEFUL, category_names, entity_template, SUMMON, living_types, types as type_facts}
 import world.environment.{BiomeEntry, Environment, creaking_active, cloud_alpha, cloud_height, Reading as AttributeReading, Value as AttributeValue, find as find_attribute, can_pillager_patrol_spawn, can_start_raid, eyeblossom_open, snow_golem_melts, baby_villager_activity, bed_rule, bees_stay_in_hive, fast_lava, increased_fire_burnout, monsters_burn, moon_phase, nether_portal_spawns_piglin, piglins_zombify, respawn_anchor_works, sun_angle, straw_bed_rule, surface_slime_spawn_chance, turtle_egg_hatch_chance, cat_waking_up_gift_chance, villager_activity, water_evaporates}
 import world.natural.{Natural, Mobs, spawn_creaking, MobMaker, MobSettings, SpawnCharges, SpawnChunk, SpawnPlace, SpawnPlayerIndex, SpawnRead, cats_spawn_in, SpawnState, spawn_box, spawn_box_free, spawner_mob_ok, spawner_rules, custom_spawn_ok, reinforce, summon_golem, summon_warden, spawn_for_chunk, spawn_for_chunk_span, spawn_patrol, spawn_phantoms, monster_spawn_rules, spawn_position_ok, spawn_for_generation, spawning_categories, spawns_in, category_mask, filter_categories_by_mask}
 import world.natural.{SpawnChooser, SpawnReadResult, max_per_chunk, spawn_for_chunk_with, spawn_for_chunk_span_with, spawning_categories_with_caps}
@@ -172605,7 +172605,7 @@ impl Network {
             }
         }
         p.data.clear_dirty()
-        return some(ShownEntity { dim: self.world_index(spec.world), x: e.x, y: e.y, z: e.z, yaw: e.yaw, pitch: e.pitch, type_id: e.type_id, spawn_data: e.data, range: e.range, eid: e.eid, wire: e.eid, look: Shared(FakeLook { data: p.data.copy(), profile: profile, worn: worn }), display: p.display(), camera: e.camera })
+        return some(ShownEntity { dim: self.world_index(spec.world), x: e.x, y: e.y, z: e.z, yaw: e.yaw, pitch: e.pitch, type_id: e.type_id, spawn_data: e.data, range: e.range, eid: e.eid, wire: e.eid, look: Shared(FakeLook { data: p.data.copy(), profile: profile, worn: worn }), display: p.display(), camera: e.camera, look_range: e.look_range, eyes: fake_eyes(e) })
     }
 
     // Object `id`'s fake entity, `spec`'s, not spawned yet: built once for everyone it's shown to.
@@ -172678,8 +172678,12 @@ impl Network {
         }
         next.wire = old.wire
         next.spawned = old.spawned and not old.respawns_as(next)
+        if next.spawned and is_short_step(old.place(), next.place()) { next.turned_to = old.turned_to }
         if old.spawned {
-            let same = if let from = change.from { from == old } else { false }
+            // Which way each has it turned to its own player is no part of what's sent.
+            var seen = old.copy()
+            seen.turned_to = none
+            let same = if let from = change.from { from == seen } else { false }
             if not same {
                 change.packets.clear()
                 change.fans.clear()
@@ -172687,12 +172691,34 @@ impl Network {
                     change.fans.push(self.fanout_of(packet))
                     change.packets.push(packet.copy())
                 }
-                change.from = some(old)
+                change.from = some(seen)
             }
             for i in 0..change.packets.len() { self.send_fanout_slot(slot, mut change.fans[i], change.packets[i]) }
         }
         if let cx_cb_137050 = mut self.connections[slot] {
             if let c = mut cx_cb_137050.value { c.fake_entities.put(id, next) }
+        }
+    }
+
+    // Turns each player's fake entities that look at them to where their eyes are now, for them
+    // alone: once a tick, as its end is flushed.
+    fn turn_lookers(mut self) {
+        if not self.fake_entities_shown { return }
+        for slot in 0..self.connections.len() {
+            var turns = List<(i32, i8, i8)>()
+            if let cx_cb_137070 = mut self.connections[slot] {
+                if let c = mut cx_cb_137070.value {
+                    if c.fake_entities.is_empty() or not in_world(c) or c.player.removed { continue }
+                    let eyes = (c.player.x, c.player.y + eyes_of(c.player), c.player.z)
+                    turns = c.fake_entities.look_turns(eyes)
+                }
+            }
+            for (wire, yaw, pitch) in turns {
+                for packet in [encode_play(ClientboundMoveEntityRot { entity_id: wire, on_ground: false, y_rot: yaw, x_rot: pitch }), encode_play(ClientboundRotateHead { entity_id: wire, y_head_rot: yaw })] {
+                    var fan = self.fanout_of(packet)
+                    self.send_fanout_slot(slot, mut fan, packet)
+                }
+            }
         }
     }
 
@@ -173063,6 +173089,7 @@ impl Network {
     // that answer it are heard in that order (CAL-287). The rest follow as they were listed.
     fn flush_by_joining(mut self) {
         self.apply_virtual_ops()
+        self.turn_lookers()
         if self.to_flush.is_empty() {
             self.link.flush()
             return
@@ -182031,6 +182058,14 @@ fn decode_disconnect_reason(reason_bytes: List<u8>) -> Component {
     return Component.translatable("multiplayer.disconnect.generic", [])
 }
 
+// How far the eyes of the fake entity `e` are above its feet: a player's in its pose, and any other
+// type's as its `EntityType` has them.
+fn fake_eyes(e: FakeEntity) -> f64 {
+    if e.type_name == "minecraft:player" { return scaled_eye_height(e.pose, 1.0f32) }
+    let (_, _, eyes, _) = entity_template(usize.wrap(e.type_id)) else return 0.0
+    return f64(eyes)
+}
+
 // The last change to a fake entity sent to a client: what it was there, and the packets that made it
 // what it is, which every other client that had it so is sent too.
 struct FakeChange {
@@ -182042,7 +182077,7 @@ struct FakeChange {
 // The packet that moves the fake entity a client knows as `wire` from `from` to `to`: a real entity's
 // step where it's short and turns nothing, and none where the client has it there.
 fn fake_step(wire: i32, from: FakePlace, to: FakePlace) -> List<u8>? {
-    if from.yaw.to_bits() == to.yaw.to_bits() and from.pitch.to_bits() == to.pitch.to_bits() {
+    if is_short_step(from, to) {
         if let (dx, dy, dz) = steps_between(from, to) {
             if dx == 0i16 and dy == 0i16 and dz == 0i16 { return none }
             return some(encode_play(ClientboundMoveEntityPos { entity_id: wire, properties: 0, dx: dx, dy: dy, dz: dz }))
