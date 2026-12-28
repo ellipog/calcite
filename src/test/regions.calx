@@ -1,15 +1,21 @@
 /// Checks `storage.regions`: chunks' NBT written to the region files of their regions and read
 /// back, in batches across regions with clears between, files made only when a chunk is written,
 /// a missing region kept as missing until it's dropped, 256 kept, and roots that aren't
-/// compounds, and the files kept forced to the disk (CAL-1130). Also
+/// compounds, and the files kept forced to the disk (CAL-1130). Several files written at the same
+/// time: on one set of threads for all the storages that share it, what fails tried again by itself,
+/// also on a disk that's almost full, and no more payloads copied than those being written. Also
 /// `storage.region.configured`, vanilla's error for a compression that isn't one.
 module test.regions
 
 import nbt.tag.{Tag}
 import server.log.{Entry, Level}
-import std.fs.{is_dir, is_file, list, make_dir_all, remove_dir_all, temp_dir}
+import std.c.{CLibrary}
+import std.env.{os, variable}
+import std.fs.{FsError, is_dir, is_file, list, make_dir_all, metadata, read_text, real_path, remove_dir_all, temp_dir, write_text}
+import std.process.{Command, current_exe}
+import std.thread.{Task, sleep}
 import storage.region.{Compression, External, Stored, configured, encode, unpack}
-import storage.regions.{KEPT, RegionStorage, encode_tag, read_root, unpack_root}
+import storage.regions.{KEPT, RegionStorage, SYNC_THREADS, SyncThreads, encode_tag, read_root, unpack_root}
 import std.lz4.{compress as lz4_compress}
 import std.zlib.{Format, compress}
 import world.pos.{ChunkPos}
@@ -166,9 +172,270 @@ fn check_regions_together(sync: bool) {
     remove_dir_all(dir)!
 }
 
+// The chunk at 0 0 of each of `n` regions from the `from`th, `size` bytes that are all `fill`.
+fn one_each(from: i32, n: i32, size: usize, fill: u8) -> List<(ChunkPos, List<u8>?)> {
+    var out = List<(ChunkPos, List<u8>?)>()
+    for x in from..from + n { out.push((ChunkPos { x: x * 32, z: 0 }, some(encode([fill; size], Compression.Stored)))) }
+    return out
+}
+
+// What the chunk at `pos` is filled with in the files, read afresh, none where it isn't there.
+fn filled(folder: String, pos: ChunkPos) -> u8? {
+    var fresh = RegionStorage.new(folder, false)
+    var lines: List<Entry> = []
+    let stored = match fresh.read_stored(pos, mut lines) {
+        ok(found) => found,
+        err(e) => panic("{pos}: {e.exception}: {e.message}"),
+    }
+    fresh.close()!
+    let there = stored else return none
+    return some(there.sectors[5])
+}
+
+// From now on the one file this process has open whose path ends with `place` is the one at `with`, opened with
+// `flags`. Only on Linux.
+fn swap(place: String, with: str, flags: i32) {
+    var path = with.to_bytes()
+    path.push(0)
+    var put: i64 = 0
+    unsafe {
+        let libc = CLibrary.open("libc.so.6")!
+        let open = libc.symbol("open").to_fn<extern "C" fn(*const u8, i32, u32) -> i32>()
+        let dup2 = libc.symbol("dup2").to_fn<extern "C" fn(i32, i32) -> i32>()
+        let close = libc.symbol("close").to_fn<extern "C" fn(i32) -> i32>()
+        let new = open(path.as_ptr(), flags, 0)
+        check_bool(new >= 0, true, "{with} opened")
+        for fd in 3..1024 {
+            if fd == new { continue }
+            if let ok(target) = real_path("/proc/self/fd/{fd}") {
+                if target.ends_with(place) {
+                    check_bool(dup2(new, fd) == fd, true, "{with} in the place of {place}")
+                    put += 1
+                }
+            }
+        }
+        _ = close(new)
+        libc.close()
+    }
+    check(put, 1, "the files open at {place}")
+}
+
+// A file whose write fails while others are written is written again by itself, from its own file, and what the
+// first try said isn't said twice. What fails then too is all that's reported, whatever comes after it.
+fn check_tried_again(taking: bool) {
+    let what = if taking { "taking" } else { "copying" }
+    let dir = temp_dir()!
+    let folder = "{dir}/region"
+    var lines: List<Entry> = []
+    var storage = RegionStorage.new(folder, true)
+    storage.write(one_each(0, 12, 5000, 1), 1, mut lines)!
+    // One that isn't any more while the others are written: every write to it finds the disk full.
+    if os() == "linux" { swap(String("/region/r.3.0.mca"), "/dev/full", 2) }
+    var batch = one_each(0, 12, 5000, 2)
+    // And a chunk of its region that goes in a file of its own, which is said.
+    let big = ChunkPos { x: 3 * 32 + 1, z: 0 }
+    batch.push((big, some(encode([2; 1100000], Compression.Stored))))
+    // This one's file can't be opened.
+    make_dir_all("{folder}/r.20.0.mca")!
+    batch.insert(2, (ChunkPos { x: 640, z: 0 }, some(encode([2; 100], Compression.Stored))))
+    batch.push((ChunkPos { x: 641, z: 0 }, some(encode([2; 100], Compression.Stored))))
+    let failed = if taking { storage.write_taking(mut batch, 2, mut lines) } else { storage.write_each(batch, 2, mut lines) }
+    for x in 0i32..12 { check_bool(filled(folder, ChunkPos { x: x * 32, z: 0 }) == some(2u8), true, "{what}: region {x} written past one that fails") }
+    check(i64.wrap(failed.len()), 2, "{what}: the chunks that failed")
+    for (pos, _) in failed { check(i64(pos.x >> 5), 20, "{what}: the region that failed") }
+    var said: i64 = 0
+    for line in lines { if line.message.starts_with("Saving oversized chunk") { said += 1 } }
+    check(said, 1, "{what}: how often the large chunk is said")
+    for name in list(folder)! { check_bool(name.ends_with(".tmp"), false, "{what}: {name} left") }
+    storage.close()!
+    remove_dir_all(dir)!
+}
+
+// How many threads this process has that write region files, on Linux.
+fn threads_now() -> i64 {
+    var n: i64 = 0
+    for id in list("/proc/self/task")! {
+        // One that ends meanwhile isn't there to read.
+        if let ok(some(name)) = read_text("/proc/self/task/{id}/comm") {
+            if name.trim() == "Region files" { n += 1 }
+        }
+    }
+    return n
+}
+
+// Waits till they've ended, as each does by itself once no storage has them.
+fn none_left(what: str) {
+    if os() != "linux" { return }
+    for _ in 0..500 {
+        if threads_now() == 0 { return }
+        unsafe { sleep(10000000) }
+    }
+    check(threads_now(), 0, "the threads {what}")
+}
+
+struct Writer {
+    folder: String
+    threads: SyncThreads
+    ready: Sender<bool>
+    go: Receiver<bool>
+}
+
+impl Task for Writer {
+    fn run(own self) {
+        var me = self
+        var lines: List<Entry> = []
+        var storage = RegionStorage.new(me.folder, true)
+        storage.share_threads(me.threads.share())
+        for round in 1u8..6 {
+            storage.write(one_each(0, 20, 5000, round), i32(round), mut lines)!
+            storage.sync_all()!
+        }
+        me.ready.send(lines.is_empty())
+        _ = me.go.wait()
+        storage.close()!
+    }
+}
+
+// Three storages that write at the same time, as a server's chunks, entities and points of interest do, on the
+// threads they share: one set, which stays from group to group and ends with the last of them.
+fn check_shared_threads() {
+    let dir = temp_dir()!
+    none_left("of the storages before")
+    {
+        let threads = SyncThreads.new()
+        var ready = Receiver<bool>()
+        var gos = List<Sender<bool>>()
+        for kind in 0..3 {
+            let go = Receiver<bool>()
+            gos.push(go.sender())
+            _ = unsafe { Thread.spawn(Writer { folder: "{dir}/{kind}", threads: threads.share(), ready: ready.sender(), go: go }) }
+        }
+        for _ in 0..3 { check_bool(ready.wait() == some(true), true, "a storage wrote without a word") }
+        if os() == "linux" { check(threads_now(), i64.wrap(SYNC_THREADS), "the threads the three share") }
+        for go in mut gos { go.send(true) }
+        for kind in 0..3 {
+            for x in 0i32..20 { check_bool(filled("{dir}/{kind}", ChunkPos { x: x * 32, z: 0 }) == some(5u8), true, "storage {kind}: region {x}") }
+        }
+    }
+    none_left("once no storage has them")
+    remove_dir_all(dir)!
+}
+
+// Where several files can't be synced, what's given is why the one used last wasn't, the first of them.
+fn check_first_sync_error(sync: bool) {
+    if os() != "linux" { return }
+    let dir = temp_dir()!
+    var lines: List<Entry> = []
+    var storage = RegionStorage.new("{dir}/region", sync)
+    storage.write(one_each(0, 12, 100, 1), 1, mut lines)!
+    // Neither can be synced: Linux says 22, `EINVAL`, of the first and 9, `EBADF`, of one opened with `O_PATH`.
+    swap(String("/region/r.10.0.mca"), "/proc/self/comm", 2)
+    swap(String("/region/r.9.0.mca"), "/dev/null", 0o10000000)
+    swap(String("/region/r.1.0.mca"), "/dev/null", 0o10000000)
+    match storage.sync_all() {
+        ok => panic("sync {sync}: files that can't be synced were"),
+        err(e) => check_bool(e == FsError.Os(22), true, "sync {sync}: the first that failed, not {e}"),
+    }
+    check(i64.wrap(storage.regions_kept()), 12, "sync {sync}: the regions kept")
+    if let err(_) = storage.close() {}
+    remove_dir_all(dir)!
+}
+
+// A number of this process's `/proc/self/status`, in KiB.
+fn status(name: str) -> i64 {
+    for line in read_text("/proc/self/status")!!.lines() {
+        if line.starts_with(name) { return i64.parse(line[name.len() + 1..].trim().split(" ")[0].copy())! }
+    }
+    panic("no {name} in /proc/self/status")
+}
+
+// A save's payloads are copied as their regions are written, not all at once: 64 MiB of them in 64 regions, of
+// which 8 are written at a time.
+fn check_copies() {
+    if os() != "linux" { return }
+    let dir = temp_dir()!
+    var lines: List<Entry> = []
+    var storage = RegionStorage.new("{dir}/region", true)
+    let batch = one_each(0, 64, 1000000, 1)
+    // Has the most memory used so far start over, where the system lets it.
+    if let err(_) = write_text("/proc/self/clear_refs", "5") {}
+    let before = status("VmHWM")
+    storage.write(batch, 1, mut lines)!
+    let more = status("VmHWM") - before
+    check_bool(more < 40000, true, "{more} KiB more for a save of 62500 KiB")
+    storage.close()!
+    remove_dir_all(dir)!
+}
+
+// Regions that are saved again on a disk with room for only some of them: as many are written together as one by one.
+fn on_small_disk(disk: String) {
+    var saved = List<i64>()
+    for together in [false, true] {
+        let folder = "{disk}/{together}"
+        var lines: List<Entry> = []
+        var storage = RegionStorage.new(folder, true)
+        storage.write(one_each(0, 12, 400000, 1), 1, mut lines)!
+        let size = metadata("{folder}/r.0.0.mca")!.size
+        let again = one_each(0, 12, 400000, 2)
+        var failed: i64 = 0
+        if together {
+            failed = i64.wrap(storage.write_each(again, 2, mut lines).len())
+        } else {
+            for one in again { failed += i64.wrap(storage.write_each([one.copy()], 2, mut lines).len()) }
+        }
+        storage.close()!
+        var written: i64 = 0
+        for x in 0i32..12 {
+            let got = filled(folder, ChunkPos { x: x * 32, z: 0 })
+            if got == some(2u8) {
+                written += 1
+                continue
+            }
+            check_bool(got == some(1u8), true, "together {together}: region {x} as it was")
+            check(i64.wrap(metadata("{folder}/r.{x}.0.mca")!.size), i64.wrap(size), "together {together}: the size of region {x}, which had no room")
+        }
+        check(written + failed, 12, "together {together}: the regions written and those that failed")
+        saved.push(written)
+        remove_dir_all(folder)!
+    }
+    check_bool(saved[0] > 0 and saved[0] < 12, true, "room for some, not {saved[0]}")
+    check(saved[1], saved[0], "the regions saved together on an almost full disk")
+}
+
+fn full_disk() {
+    if os() != "linux" { return }
+    let dir = temp_dir()!
+    // In a mount namespace of its own, so nothing is left when it ends. Some systems don't let a user make one.
+    let mount = "mount -t tmpfs -o size=6m tmpfs \"$0\""
+    let tried = match Command.new("unshare").args(["-Urm", "sh", "-c", String(mount), dir.copy()]).output() {
+        ok(o) => o.status.success(),
+        err(_) => false,
+    }
+    if tried {
+        // Named, as a suite's binary holds other tests too.
+        let done = Command.new("unshare").args(["-Urm", "sh", "-c", "{mount} && exec \"$1\" regions", dir.copy(), current_exe()]).env("REGIONS_DISK", dir.copy()).output()!
+        if not done.status.success() { panic("on a full disk: {String.from_utf8(done.stderr) ?? String()}") }
+    } else {
+        println("regions: no full disk, as this system lets no user mount one")
+    }
+    remove_dir_all(dir)!
+}
+
 pub fn main() {
+    // A small disk that `full_disk` made.
+    if let disk = variable("REGIONS_DISK") {
+        on_small_disk(disk)
+        return
+    }
     check_regions_together(true)
     check_regions_together(false)
+    check_tried_again(false)
+    check_tried_again(true)
+    check_shared_threads()
+    check_first_sync_error(true)
+    check_first_sync_error(false)
+    check_copies()
+    full_disk()
     let dir = temp_dir()!
     let folder = "{dir}/region"
     var storage = RegionStorage.new(folder, true)

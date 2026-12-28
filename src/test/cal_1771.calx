@@ -344,6 +344,55 @@ fn test_entity_io_full_save_past_a_bad_region() {
     }
 }
 
+// What a full save's first try said of a region file is told, once, though another's then can't be written and is
+// tried again: here a damaged file's, whether it's written or can't be itself.
+fn test_entity_io_full_save_tells_what_the_first_try_said() {
+    let net = Net.new()!
+    for fails in [false, true] {
+        let dir = fresh_dir("entity_told")
+        // Its header is cut short.
+        write(join(dir.copy(), "r.1.0.mca"), [0u8; 100])!
+        make_dir_all(join(dir.copy(), "r.2.0.mca"))!
+        let store = RecordStore.anvil(StoreId.of_folder(dir.copy()), RecordKind.Entities, dir.copy(), true)
+        var (state, asks, to_asks, done) = open_entity_io_state(store, Compression.Stored, net.waker()!, true, false)
+        state.clock_override = some(1000u64)
+        for x in 0..4 {
+            let pos = ChunkPos { x: x * 32, z: 0 }
+            var tag = entity_tag(pos, "minecraft:cow", "10.0")
+            if x == 1 and fails {
+                // So large that it goes in a file of its own, where there's a folder.
+                make_dir_all(join(join(dir.copy(), "c.32.0.mcc"), "taken"))!
+                if let Tag.Compound(m) = mut tag { m.insert(String("Extra"), Tag.ByteArray([1i8; 1200000])) }
+            }
+            to_asks.send(Ask.Write(pos, some(tag), 1))
+        }
+        var reply = Receiver<bool>()
+        to_asks.send(Ask.Sync(reply.sender()))
+        var answer: bool? = none
+        for _ in 0..200 {
+            _ = step_entity_io(mut state, mut asks, false)
+            answer = reply.next()
+            if answer != none { break }
+        }
+        assert(answer == some(false), "a full save with a region that can't be opened said {answer}")
+        var (damaged, large, lost) = (0, 0, 0)
+        while let d = done.next() {
+            let EntityDone.Wrote(lines) = d else continue
+            for line in lines {
+                if line.message.contains("has truncated header") { damaged += 1 }
+                if line.message.starts_with("Saving oversized chunk") { large += 1 }
+                if line.message.starts_with("Failed to store entity chunk") { lost += 1 }
+            }
+        }
+        assert(damaged == 1, "fails {fails}: the damaged file was told of {damaged} times")
+        assert(large == if fails { 1 } else { 0 }, "fails {fails}: the large chunk was told of {large} times")
+        assert(lost == if fails { 2 } else { 1 }, "fails {fails}: {lost} chunks reported")
+        to_asks.send(Ask.Close)
+        assert(step_entity_io(mut state, mut asks, false), "expected close step")
+        cleanup_dir(dir)
+    }
+}
+
 fn test_entity_jobs_live_roundtrip() {
     let dir = fresh_dir("entity_live")
     let net = Net.new()!
@@ -1741,6 +1790,7 @@ pub fn main() {
     test_entity_jobs_coalesced_batch_has_no_duplicate_keys()
     test_entity_io_full_save_writes_regions_together()
     test_entity_io_full_save_past_a_bad_region()
+    test_entity_io_full_save_tells_what_the_first_try_said()
     test_entity_jobs_live_roundtrip()
     test_entity_io_coalesced_aba_recovery()
     test_entity_io_cross_region_move_crash_atomicity()
