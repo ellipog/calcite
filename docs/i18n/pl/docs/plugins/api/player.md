@@ -1278,7 +1278,7 @@ Rezerwuje przyszłe oferty i wysyła podgląd, jeśli menu tego samego osadnika 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 434 | 1.38 | region, server, live | `world_write` | `raw_packets` | zależne od wersji protokołu |
+| 444 | 1.50 | region, server, live | `world_write` | `raw_packets` | zależne od wersji protokołu |
 
 ```c
 int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);

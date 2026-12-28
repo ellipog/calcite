@@ -55,6 +55,8 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 | --- | --- | --- |
 | `entity_snapshot(entity)` | 读取实体，如上所述。 | `stale_handle`、`out_of_region`。 |
 | `entities_in_box(world, box)` | 玩家按加入顺序排列，其余实体按 ID 排列。 | 方框中有任何区块在区域之外时返回 `out_of_region`。方框的最小角和最大角颠倒，或超过 1024 个区块时返回 `bad_argument`。 |
+| `entity_filter(spec)` | 返回 `spec` 所要求内容的过滤器。`spec` 是包含 `types`、`type_tag` 和 `category` 的 NBT 复合标签，均可省略。相同的 `spec` 总是得到同一个过滤器。[`@entity_filter`](events.md#entity-filters) 会调用它。 | 未知的键或类别、类型错误的值返回 `bad_argument`。字节不是 NBT 复合标签时返回 `bad_layout`。一个插件超过 64 个过滤器返回 `budget_exceeded`。加载之后，插件从未创建过的过滤器返回 `not_found`。 |
+| `entity_matches(entity, filter)` | 实体（无论是否为玩家）是否通过过滤器。 | 过滤器不属于本插件时返回 `bad_handle` 或 `stale_handle`。`out_of_region`。 |
 | `entity_spawn(world, kind, at, nbt)` | 将本区域内的召唤加入队列，与 `/summon` 相同，并返回句柄。`nbt` 是包含额外数据的 NBT 复合标签，也可以为空。 | 类型不能召唤，或和平难度不允许该类型时返回 `denied`。位置在世界之外，或 `nbt` 带有 `Passengers` 时返回 `bad_argument`。`out_of_region`。在 `mob_ai` 调用中返回 `wrong_phase`；死亡发生在实体刻更新期间时，在 `"player_death"` 处理函数中也返回 `wrong_phase`。 |
 | `entity_remove(entity)` | 移除非玩家实体，不杀死实体，也不掉落物品。 | 对玩家返回 `denied`。`out_of_region`。 |
 | `entity_teleport(entity, to)` | 传送本区域内的实体。玩家跨区域传送在屏障处交接。 | 位置在世界之外，或角度不是有限值时返回 `bad_argument`。世界句柄有问题时返回 `bad_handle` 或 `stale_handle`。在 `"player_teleport"` 处理函数中返回 `denied`。`out_of_region`。 |
@@ -104,10 +106,85 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 它需要 `events` 和 `world_write`。靠近区域边缘时，方框可能超出该区域，此时 `entities_in_box` 以 `out_of_region` 失败。
 
+## 给生物的命令 {#mob-orders}
+
+插件不必替换生物的 AI，也能告诉它做什么。在事件、任务和命令中，`mob_navigate`、`mob_stop`、`mob_look_at`、`mob_set_target` 和 `mob_attack` 可用于区域内的任何生物，需要 `providers` 能力和 1.45 及以后的宿主。下面的插件会让铁傀儡追击攻击其他玩家的玩家：
+
+```calx
+import calcite.{AbiError, BlockBox, Entity, RegionCtx, RegistryEntry, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "golemguard", name: "Golem guard", version: "0.1.0", api: "1.45")
+pub struct GolemGuard {
+    attacked: Attacked
+}
+
+const PLAYER: u32 = 128
+
+// Iron golems within 16 blocks go after a player who hits another player. Ones a player built don't.
+@on("player_attack_entity")
+pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let hit = e.get<i64>("entity") else return
+    let victim = try ctx.entity_snapshot(Entity { raw: u64.wrap(hit) })
+    if victim.flags & PLAYER == 0 { return }
+    let world = World { raw: (try ctx.player_location(player)).world }
+    let (x, y, z) = (i32.saturate(victim.x), i32.saturate(victim.y), i32.saturate(victim.z))
+    let box = BlockBox { min_x: x - 16, min_y: y - 16, min_z: z - 16, max_x: x + 16, max_y: y + 16, max_z: z + 16 }
+    for near in try ctx.entities_in_box(world, box) {
+        if near.flags & PLAYER != 0 or try ctx.id_name(RegistryEntry { raw: near.kind }) != "minecraft:iron_golem" { continue }
+        try ctx.mob_set_target(Entity { raw: near.entity }, some(try ctx.player_entity(player)))
+    }
+}
+```
+
+生物会在下一次思考时执行命令一次。它自己的 goal 或 Brain 仍会运行，之后可能改变它的路径或目标，所以要让它一直照做，就再次给出命令。每种命令只有最后一次有效。如果有 [`"mob_ai"` 提供者](providers.md#mob-ai)替换或包装了该类型，其 `act` 给出的命令优先于在这里给出的同种命令。
+
+如果生物在下一回合不思考（例如带有 `NoAI`），或它所在的区块不运算实体，命令会被丢弃。`/tick freeze` 期间命令会等待。不是生物的实体返回 `unsupported`，末影龙和人体模型也是如此。其他区域中的生物返回 `out_of_region`。生物会选定哪些目标、`mob_attack` 能击中什么，都与[生物 AI](providers.md#mob-ai)相同。
+
 ## 自定义实体类型 {#custom-entity-types}
 
 插件[注册](registries.md)的实体类型由 `entity_spawn` 生成；如果它是 `summonable`，也可以由 `/summon` 生成。它的实体有位置、朝向、标签以及每个实体都有的其他内容，大小是该类型的大小，可以是 0 × 0。它会停在原处，除非该类型有 [`physics` 回调](registries.md#callbacks)，由该回调在每个游戏刻移动它。保存时，它会保留服务器不读取的每个键，比如插件自己的键。如果已保存实体的插件没有加载，它会在所在区块加载时被丢弃，就像原版丢弃它不认识类型的实体一样。
 
 通过[重映射](raw-packets.md#registry-remapping)认识自定义类型的客户端会收到该类型。其他客户端在 `add_entity` 中收到原版 `template`，省略时则不会收到该实体。没有 `modded_clients` 时，`width`、`height` 和 `eye_height` 必须与模板一致，否则注册返回 `bad_argument`。模板范围内的 `data` 槽必须使用同索引的序列化器；超出模板的槽不会发送给原版客户端。存档保留自定义类型的 ID。
+
+### 生物 {#mobs}
+
+定义中带有键 `mob` 的类型就是一种生物：它以原版的某种生物为基础，有自己的类型、属性和掉落物。它的行走、战斗、繁殖、状态效果、盔甲和保存方式都与作为基础的生物相同。
+
+```calx
+import calcite.attrs.{entity, plugin}
+
+@plugin(id: "brutes", name: "Brutes", version: "0.1.0")
+pub struct Brutes {
+    brute: Brute
+}
+
+@entity("brutes:brute")
+pub struct Brute {
+    pub mob: String = #"{base:'minecraft:zombie',attributes:{'minecraft:max_health':100.0d,'minecraft:scale':1.5d},experience:40,name:'Brute'}"#
+}
+```
+
+`/summon brutes:brute` 和 `entity_spawn` 都会生成一只。`mob` 从 API 1.48 开始提供。更旧的服务器仍会加载插件，但会忽略 `mob`，只生成一个普通实体。如果插件不能接受这种情况，请在加载时确认 `ctx.abi_version()` 不小于 `0x10030`，即 1.48。
+
+| `mob` 中的键 | 含义 |
+| --- | --- |
+| `base` | 作为基础的生物：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow` 或 `minecraft:pig`。 |
+| `attributes` | 各属性的基础值（默认与基础生物相同）。生物生成时生命值是满的。`minecraft:scale` 改变它的大小，原版客户端也会照此显示。基础生物没有的属性或超出范围的值会被拒绝。 |
+| `experience` | 玩家杀死它时掉落的经验，最多 1,000,000（默认与基础生物相同）。 |
+| `name` | 客户端没有该类型的译名时显示的名称。 |
+
+除 `mob` 外，这样的类型还可以有 `category`、`summonable`，以及与基础生物相同的 `template`、`width`、`height` 和 `eye_height`。使用其他键注册时（包括在 `mob` 中），返回 `bad_argument`。
+
+- **它被当作什么：** 基础生物。铁傀儡会攻击以僵尸为基础的生物，被这种生物杀死的村民可能变成僵尸村民。它属于基础生物所在的每个实体类型标签，数据包还可以把它加入更多标签。
+- **选择器和谓词**按它自己的类型判断：`@e[type=zombie]` 不会选中以僵尸为基础的生物。
+- **掉落物**来自战利品表 `<namespace>:entities/<path>`（如果插件或世界的数据包中有），否则来自基础生物的战利品表。
+- **它不会变成别的生物。** 水、细雪和闪电都不会把它变成其他生物，它不会召来增援，生成时也不会骑乘其他生物。它只与同类型的生物繁殖。
+- **生物上限**按它的 `category` 计算（默认与基础生物相同）。它不会自然生成。
+- **客户端**看到的是基础生物，除非通过重映射认识该类型。
+
+属性随每只生物一起保存，因此修改定义只影响之后生成的生物。
 
 参考文档（英文）：[entity](../../../../../docs/plugins/api/entity.md)。

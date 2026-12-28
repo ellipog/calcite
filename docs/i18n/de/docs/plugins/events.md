@@ -149,6 +149,36 @@ Die Handler laufen im Bereich des Auslösers, sofern ihr Kontext dazu passt. In 
 
 Beim Neuladen im laufenden Betrieb bleiben ID und Abonnenten eines Ereignisses erhalten. Die neue Version darf Felder hinzufügen. Entfernt sie ein Feld oder ändert dessen Typ oder Schreibschutz, lehnt der Server das Neuladen ab.
 
+## Entitätsfilter {#entity-filters}
+
+Manche Ereignisse betreffen Entitäten, und oft interessieren ein Plugin nur wenige Typen. Mit `@entity_filter` an einer leeren Struktur gibst du an, welche das sind. `@on` nimmt den Namen der Struktur als `filter` entgegen. Der Handler läuft dann nur für passende Entitäten. Alle anderen verursachen für das Plugin keinen Aufwand.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{entity_filter, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "ledger", name: "Ledger", version: "0.1.0", api: "1.43")
+pub struct Ledger {
+    livestock: Livestock
+    lost: Lost
+}
+
+@entity_filter(types: "cow, sheep, pig")
+pub struct Livestock {}
+
+@on("entity_death", filter: "Livestock")
+pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
+    let animal = e.entity("entity") else return
+    let at = try ctx.entity_snapshot(animal)
+    try ctx.log(LOG_LEVEL_INFO, "livestock died at {at.x} {at.y} {at.z}")
+}
+```
+
+Eine Entität muss alle angegebenen Argumente erfüllen. `types` enthält eine oder mehrere Entitätstyp-IDs, von denen eine zutreffen muss. `type_tag` ist ein Entitätstyp-Tag ohne `#`. `category` ist eine Mob-Kategorie wie `monster` oder `creature`. `misc` umfasst alles, was nicht von selbst spawnt, etwa Gegenstände, Boote, Dorfbewohner und Spieler. IDs ohne Namensraum gehören zu Vanilla. Eigene Entitätstypen eines Plugins funktionieren ebenfalls. Ein Typ oder Tag, den der Server nicht kennt, trifft auf nichts zu und wird protokolliert. Nach `/reload` liest der Server die Tags neu ein. Mit `Livestock.has(ctx, entity)` prüfst du in jedem Regionsaufruf eine einzelne Entität.
+
+`filter` funktioniert bei `"entity_death"`, `"player_attack_entity"`, `"player_interact_entity"`, `"effect_apply"`, `"projectile_hit"` und `"portal_use"`. Bei `"projectile_hit"` prüft er das Projektil, nicht das getroffene Ziel. Innerhalb eines Plugins belegt ein Handler mit Filter sein Ereignis und seine Priorität allein. Gib einem zweiten Handler daher eine andere Priorität. Ein Plugin kann bis zu 64 Filter erstellen.
+
 ## API-Aufrufe {#calls}
 
 Die Attribute lösen die folgenden Aufrufe aus. Ohne SDK musst du sie selbst ausführen.
@@ -156,6 +186,7 @@ Die Attribute lösen die folgenden Aufrufe aus. Ohne SDK musst du sie selbst aus
 | Aufruf | Wirkung oder Rückgabewert | Fehler |
 | --- | --- | --- |
 | `event_subscribe` | Abonniert beim Laden ein Ereignis mit der angegebenen Priorität. Wird von `@on` aufgerufen. | `missing_capability` bei fehlender [zusätzlicher Berechtigung](#events-that-need-another-capability), `conflict` bei erneutem Abonnement mit gleicher Priorität, `denied` bei eigenen Ereignissen, `not_found` bei undefinierten Plugin-Ereignissen, `bad_argument` bei integrierten Ereignissen, die der Server nicht unterstützt, oder einer Priorität nach `Observe`, `wrong_phase` nach Abschluss des Ladevorgangs. |
+| `event_subscribe_filtered` | Abonniert beim Laden ein Ereignis für die Entitäten, die ein [Filter](#entity-filters) zulässt. Wird von `@on` bei Angabe von `filter` aufgerufen. | Wie bei `event_subscribe`, außerdem `bad_argument` bei einem Ereignis, das keinen Filter unterstützt, und `bad_handle` oder `stale_handle` bei einem Filter, der nicht dem Plugin gehört. |
 | `event_cancel` | Bricht das aktuelle Ereignis ab oder hebt den Abbruch auf. | `denied` in einem Handler mit `Observe`, bei nicht abbrechbaren Ereignissen oder beim Versuch, ein Veto bei `"player_break_check"` oder `"block_break_check"` aufzuheben. `wrong_phase` außerhalb eines Ereignishandlers. |
 | `event_cancelled` | Gibt an, ob das aktuelle Ereignis bisher abgebrochen wurde. | `wrong_phase` außerhalb eines Ereignishandlers. |
 | `event_flags` | Die `EVENT_FLAG_`-Bits zeigen an, ob der Handler das Ereignis abbrechen oder ein Feld ändern darf und ob das Ereignis derzeit abgebrochen ist. | `wrong_phase` außerhalb eines Ereignishandlers. |
@@ -223,6 +254,7 @@ Pro Tick löst der Server höchstens 16 Mal `"status_ping"` und 16 Mal `"pre_aut
 | `"command_preprocess"` | Ja | `player`?, `command`* |
 | `"player_interact_block"` | Ja | `player`, `pos`, `face`, `hand`, `item`? |
 | `"player_interact_entity"` | Ja | `player`, `entity`, `hand` |
+| `"player_attack_block"` | Ja | `player`, `world`, `pos`, `face`, `state`, `item`? |
 | `"player_attack_entity"` | Ja | `player`, `entity` |
 | `"player_boxes_changed"` | Nein | `player`, `world`, `change` |
 | `"player_advancement_awarded"` | Nein | `player`, `advancement`, `criterion` |
@@ -258,6 +290,34 @@ Um eine Nachricht vor bestimmten Spielern zu verbergen, setze `excluded_recipien
 `"command_preprocess"` läuft vor einem Spielerbefehl in der Region des Spielers. Bei Konsolenbefehlen läuft es in der globalen Instanz, dann fehlt `player`. Der Handler erhält `u64` und verarbeitet beide Fälle. Erzeuge aus dem Token den Kontext für deine Aufrufe. Verwende `RegionCtx { token: token }`, wenn `player` vorhanden ist, sonst `GlobalCtx { token: token }`. Bei einem Abbruch entfällt der Befehl. Um `command` für die Konsole zu ändern, brauchst du die Berechtigung `console`. Lass das führende `/` weg, das Spieler eingeben. Beginnt der geänderte Wert von `command` mit einem `/`, führt der Server ihn nur aus, wenn ein Plugin einen entsprechend benannten Befehl wie `//set` anbietet. Andernfalls überspringt er ihn.
 
 Interaktionen mit Blöcken, Gegenständen und Entitäten zählen zum Clientbudget. Brichst du eine Block- oder Entitätsinteraktion ab, entfällt die übliche Aktion. Im Handler für `"player_interact_entity"` liest du mit `entity_snapshot` die angeklickte Entität aus.
+
+`"player_attack_block"` meldet einen Linksklick auf einen Block, bevor mit ihm etwas geschieht. Noch hat also kein Notenblock gespielt, kein Redstone-Erz geleuchtet und kein Riss ist zu sehen. Das Ereignis tritt jedes Mal einmal auf, wenn ein Spieler mit einem Block beginnt, nicht in jedem Tick des Abbaus. Im Kreativmodus tritt es für jeden abgebauten Block auf. Verwende es für ein Werkzeug, das Blöcke markiert oder untersucht, oder um einen Notenblock stumm zu halten. Um den Abbau eines Blocks zu verhindern, brich `"player_break_check"` ab oder verwende einen [Schutzbereich](worlds-and-blocks.md#protect-log-and-edit-a-world), denn ein veränderter Client kann einen Abbau abschließen, den er nie begonnen hat. Im Kreativmodus tritt das Ereignis auch mit einem Schwert in der Hand auf, das dort nichts abbaut. Ein Abbruch beendet den Abbau. Der Spieler erhält den Block samt Inhalt zurück und niemand sonst sieht einen Riss. Sein eigener Client zeichnet Risse, solange er die Taste gedrückt hält. Das kann ein Server nicht verhindern. Hält der Client den Block für abgebaut, beginnt er von vorn und das Ereignis tritt erneut auf. Zuschauer und Spieler im Abenteuermodus, deren Werkzeug den Block nicht abbauen kann, lösen nur `"player_swing"` aus.
+
+Bewegst du den Spieler innerhalb derselben Welt aus der Reichweite, unterbleibt der Schlag. Ein Wechsel in eine andere Welt wird erst nach dem Klick wirksam. Brich das Ereignis zusätzlich ab, wenn du den Schlag verhindern willst.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Text, str_field}
+import std.nbt.{Tag}
+
+@plugin(id: "wand", name: "Wand", version: "0.1.0", api: "1.41")
+pub struct Wand {
+    corner: Corner
+}
+
+// A golden axe marks blocks and breaks none.
+@on("player_attack_block")
+pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let at = e.get<BlockPos>("pos") else return
+    let Tag.Compound(item) = e.fields.find("item") else return
+    let ok(id) = str_field(item, ["id"]) else return
+    if id != some(String("minecraft:golden_axe")) { return }
+    try Event.cancel(ctx, true)
+    try ctx.player_send(player, try Text.plain("Corner at {at.x} {at.y} {at.z}").component(ctx), true)
+}
+```
 
 Ein Client kann `"player_use_item"` für jede Hand senden, auch wenn eine vorangegangene Block- oder Entitätsinteraktion die Aktion durchgereicht hat. Der Spieler muss also nicht ins Leere gezielt haben. Prüfe `hand`, `item` und `sneaking`. Setze für eine eigene Aktion `handled` auf true, damit der Stapel erhalten bleibt. Mit `cooldown_ticks` (0 bis 72000) startest du unabhängig von `handled` eine Abklingzeit für die übliche Gruppe des Stapels. Sie beginnt bei der Benutzung und ersetzt die eigene Abklingzeit des Gegenstands. Ein Abbruch hat Vorrang und startet keine Abklingzeit. Bei leerer Hand, im Zuschauermodus oder während einer laufenden Abklingzeit des Stapels bleibt das Ereignis aus. Die [Gegenstandsfähigkeiten](inventories.md#item-abilities) des SDK übernehmen diese Prüfungen.
 
@@ -347,6 +407,14 @@ Schütze einen Block vor dem Abbau mit `"player_break_check"`. Das gilt auch fü
 
 Zum Beobachten genügt `events`. Für ein Veto braucht der Handler zusätzlich `protect_mining`. Schlägt er fehl, verweigert der Server den Abbau. Wird das Plugin nach wiederholten Fehlern deaktiviert, bleibt der Abbau gesperrt, bis du das Plugin reparierst oder entfernst und den Server neu startest.
 
+Seit API 1.47 kann ein Plugin, das nichts schützt, den Abbau auch ohne seinen Handler zulassen, wenn es deaktiviert ist. Dafür gibt es `required: false`:
+
+```calx
+@on("player_break_check", required: false)
+```
+
+Solange das Plugin läuft, verweigert ein fehlgeschlagener Aufruf weiterhin den betreffenden Abbau. Der Standardwert ist `true`, und ein Plugin, das Blöcke schützt, sollte ihn beibehalten. Hat ein Plugin zwei Handler mit derselben Priorität, brauchen beide `required: false`. Auf einem Server vor API 1.47 bleibt der Abbau ohne den Handler gesperrt. Ohne die Attribute des SDK rufst du beim Laden `event_set_required` auf.
+
 Verwende für die Prüfung die UUID des Spielers und eine lokale Regel. Du kannst Plugin-Daten und die Konfiguration lesen. Aufrufe von `permission_check`, Inventarfunktionen und anderen Diensten sind hier ausgeschlossen.
 
 Um den Abbau eines weiteren Blocks anzufordern, deklariere `events` und `mine_as_player` im Manifest für API 1.2. Abonniere `"player_mined"` in der Region und `"player_break_result"` global.
@@ -377,7 +445,7 @@ Ein Eintrag enthält, soweit bekannt, `tick`, `type`, `pos`, `actor`, `op`, `pri
 
 Der Server kann insgesamt 4096 Ziele für Sammelanfragen vormerken. Bei einer ungültigen Liste übernimmt er kein Ziel. Die Verarbeitung einer gültigen Liste kann mehrere Ticks dauern und nur teilweise gelingen. Für jedes Ziel gelten das ursprüngliche Zeitfenster von 200 Ticks und alle Prüfungen auf geladene Chunks, Region, Reichweite, Werkzeug und Schutz.
 
-Alle Plugins teilen sich die Warteschlange. Pro Spieler können gleichzeitig bis zu 2048 Ziele warten. Der Server wechselt nach jedem Block zum nächsten Spieler und hält pro Spieler die Ticketreihenfolge ein. Mehrere Tickets verschaffen keine zusätzlichen Züge. Ist die Warteschlange voll, warte etwas und reiche dann eine kürzere Liste ein. Bei Ablehnung erhältst du `budget_exceeded` und kein Ticket. Die ursprüngliche Frist verlängert sich durch das Warten nicht.
+Alle Plugins teilen sich die Warteschlange. Pro Spieler können gleichzeitig bis zu 2048 Ziele warten. Der Server wechselt nach jedem Block zum nächsten Spieler und hält pro Spieler die Ticketreihenfolge ein. Mehrere Tickets verschaffen keine zusätzlichen Züge. Ist die Warteschlange voll, warte etwas und reiche dann eine kürzere Liste ein. Bei Ablehnung erhältst du `budget_exceeded` und kein Ticket. Die ursprüngliche Frist verlängert sich durch das Warten nicht. Die Tickets eines Spielers warten auch, während er einen anderen Block abbaut, und enden, wenn er selbst einen Block zerstört. Einzelne Anfragen warten nicht.
 
 Über alle Spieler hinweg verarbeitet der Server pro Tick bis zu 32 angeforderte Abbauvorgänge, davon höchstens 16 Einzelanfragen. Verteile größere Aufgaben auf mehrere Tickets. Die Indizes für übergeordnete Ziele gelten nur innerhalb eines Tickets. Warte daher auf die Bestätigung `mined`, bevor du einen Zweig in einem anderen Ticket fortsetzt. Weitere Aufträge starten das Zeitfenster von 200 Ticks nicht neu. Dein Plugin bestimmt, welche Nachbarn dazugehören.
 
@@ -585,4 +653,4 @@ Ein Plugin erhält `"plugin_enabled"` für andere Plugins, die nach ihm fertig g
 
 Nach erfolgreichem Neuladen folgt auf `"plugin_disabled"` mit `reason` gleich `reload` ein `"plugin_enabled"`. Lehnt der Server das Laden oder Ersetzen ab, gibt es keine Aktivierungs- oder Neulademeldung. Deaktiviert er ein Plugin wegen eines Fehlers, erhalten Beobachter bei einem Zeit- oder Fuel-Limit `budget` und bei einer Panic oder einem Fehlerstatus `faults`. Der Host stellt diese Meldungen außerhalb des fehlgeschlagenen Aufrufs im nächsten Tick oder vor dem Neuladen oder Herunterfahren zu. Fehler eines Listeners meldet er erst nach Abschluss der laufenden Benachrichtigung. Beim endgültigen Herunterfahren entlädt der Server die Plugins in umgekehrter Reihenfolge und meldet `unload` nur noch laufenden Listenern. Während einer umkehrbaren Übergabe verschickt er keine Entlademeldungen.
 
-Derzeit ausgelöst: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_remove"`, `"entity_spawn"`, `"entity_target"`, `"explosion"`, `"falling_block_land"`, `"game_rule_change"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_hit"`, `"projectile_launch"`, `"recipe_book_place"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`.
+Derzeit ausgelöst: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_remove"`, `"entity_spawn"`, `"entity_target"`, `"explosion"`, `"falling_block_land"`, `"game_rule_change"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_hit"`, `"projectile_launch"`, `"recipe_book_place"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`.

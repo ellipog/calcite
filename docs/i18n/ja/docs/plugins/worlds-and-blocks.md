@@ -141,6 +141,8 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 
 このときサーバーは、そのワールドを除いたジャーナルをティックスレッドの外で書き直します。測定に使ったマシンでは、32 MiB のジャーナルで最大 0.25 秒、既定でファイルの統合が始まるサイズである 256 MiB で約 1 秒、ほぼ上限である 500 MiB では 2～3 秒かかりました。CPU とディスクに負荷がかかっているときは、その数倍かかることがあります。書き直しが終わるまでは、別のワールドをアンロードしたり、そのワールドに対してこれらの呼び出しを行ったりすると、ティックが待たされます。複数のワールドを片付ける場合は、1 つが完了してから次を始めてください。
 
+スナップショットには、そのワールドを生成したプラグインも記録され、ロールバック後はそれらのプラグインが生成を続けます。プラグインがなくなっている、または以前のバージョンを引き継がないバージョンになっているなど、合わないものがある場合、`world_rollback` は `conflict` で失敗し、ワールドは開いたままになります。理由はサーバーログにあります。[ワールド生成](worldgen.md#when-it-runs)を参照してください。
+
 プラグイン自身の[保存されるレコード](data-and-config.md)は、ワールドと一緒に削除されることも、ロールバックされることもありません。ワールドとそのチャンクのレコードはワールドの名前で保持されるため、同じ名前の新しいワールドにも引き継がれます。不要なレコードは、ワールドを削除する前か、新しいワールドが開いた後に削除してください。
 
 ### ストレージ {#storage}
@@ -221,6 +223,38 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | `block_entity_nbt_merge(world, pos, nbt)` | `/data merge block` と同じように NBT をブロックエンティティにマージし、クライアントに送信します。 | `out_of_region`。ブロックエンティティがなければ `not_found`。1 つの NBT タグでないバイト列は `bad_layout`、コンパウンドでないタグは `bad_argument`。バニラがオペレーターにだけデータの設定を許すブロック（コマンドブロック、書見台、看板、吊り看板、スポナー、トライアルスポナー）は、`console` がなければ `denied`。1 MiB を超えると `budget_exceeded`。 |
 | `container_set_loot_table(world, pos, table, seed)` | `/data merge block` と同様に、このリージョンに読み込まれたコンテナブロックの未生成の戦利品テーブルとシードを設定する。`world_write` が必要。同じ呼び出しの `block_set` の後で使うと、設置したばかりのコンテナに設定できる。シードが 0 なら通常の乱数を使う。 | 無効な ID、または戦利品テーブルを持てないブロックでは `bad_argument`。 |
 
+## ブロックの性質 {#what-a-block-is-like}
+
+次の呼び出しは、置かれた場所に関係なく、ブロックステートがどのようなものかを返します。バニラのブロックにもプラグイン独自のブロックにも使えます。API 1.39 で加わりました。ワールドもケイパビリティも不要で、プラグインのロードが終わればどのスコープでも使えます。ストレージ呼び出し、ワールド生成プロバイダーの `init` と `shutdown`、[操作記録のイベント](events.md#blocks-items-and-inventories)のハンドラーでだけ `wrong_phase` になります。
+
+| 呼び出し | 戻り値 | 失敗するステータス |
+| --- | --- | --- |
+| `block_info(state)` | [`BlockInfo`](api/types.md#blockinfo)。ブロック、硬さと爆発耐性、発する光と遮る光、液体とブロックエンティティ、燃えやすさ、しっかりした面、ピストンの影響、設置するアイテム、滑りやすさ、地図での色、そして固体、置き換え可能、落下する、道具が必要などの `BLOCK_FLAG_` ビットです。 | ステートでない数値には `bad_argument`。ロード中は `wrong_phase`。 |
+| `block_shape(state, kind)` | `BLOCK_SHAPE_KIND_COLLISION` なら当たり判定、`BLOCK_SHAPE_KIND_OUTLINE` ならプレイヤーが狙う輪郭のボックス。1 つ 48 バイトで、形が空なら何も返しません。 | 同上。ほかの種類には `bad_argument`。 |
+
+`calcite.blocks` を使うと答えを簡単に読めます。`breakable`、`burns`、`waterlogged`、`pushable`、`has(info, flags)`、`sturdy(info, face)` は `BlockInfo` を受け取ります。`collision(ctx, state)` と `outline(ctx, state)` は `ShapeBox` のリストを返し、`top(boxes)` はその高さを返します。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.blocks.{breakable, collision, top}
+
+fn drills(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    let state = try ctx.block_get(world, pos)
+    let info = try ctx.block_info(state)
+    return breakable(info) and info.hardness <= 1.5f32
+}
+
+// How high someone stands on the block there, none for one they'd fall through.
+fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError {
+    let high = top(try collision(ctx, try ctx.block_get(world, pos))) else return none
+    return some(f64(pos.y) + high)
+}
+```
+
+形はブロックそのもののもので、周囲の影響は含みません。ワールドでは、花、竹、鍾乳石などは中心から少しずれて立ち、シュルカーボックス、移動中のピストン、足場、粉雪は、中身や調べる相手によって形が変わります。
+
+これらの呼び出しが最初に行われたとき、サーバーは全ステートの情報を一度だけ計算します。その時間はプラグインの tick 予算に数えません。
+
 ## ブロックが設定されるタイミング {#when-blocks-are-set}
 
 呼び出しの書き込みは、呼び出しの実行中には設定されません。ホストは呼び出しが書き込みを行うたびにそれを検査し、呼び出しと一緒に保持します。ブロックを設定するのは成功した呼び出しだけです。エラーを返した呼び出し、障害を起こした呼び出し、時間切れになった呼び出しは何も設定しませんが、同じステップでそれより前の呼び出しは自分のブロックを設定します。
@@ -296,7 +330,7 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## ワールドの保護・記録・編集 {#protect-log-and-edit-a-world}
 
-API 1.11 には、範囲の保護、変更の記録、大規模な編集のための専用の呼び出しがあります。`calcite.world_tools` が型付きで提供します。変更を読むには `action_audit`、それ以外には `world_write` を要求してください。元の呼び出しは `world_changes_watch`、`world_changes_read`、`world_guards_set`、`world_edit`、`world_edit_read`、`world_edit_end`、`world_copy` です。
+API 1.11 には、範囲の保護、変更の記録、大規模な編集のための専用の呼び出しがあります。`calcite.world_tools` が型付きで提供します。変更を読むには `action_audit`、それ以外には `world_write` を要求してください。元の呼び出しは `world_changes_watch`、`world_changes_read`、`world_guards_set`、`world_guards_read`、`world_edit`、`world_edit_read`、`world_edit_end`、`world_copy` です。
 
 `set_guards` は、このプラグインがワールドで保護する範囲を置き換えます。サーバーはプラグインを呼ばずに、爆発、火、液体、ピストン、モブ、成長など [`world_guards_set`](api/world.md#world_guards_set) の原因に自ら適用します。`deny_from_outside` を使うと、内側のものには影響せず、水やピストンを境界で止められます。範囲が重なる場合は、その原因に触れている最も優先度の高いものが有効です。範囲はリロードや、プラグインを無効にするエラーの後も残るので、変わったときだけ設定し直してください。ワールドとともに保存されるので、再起動後も最初のティックから有効です。いないプラグインの範囲は、戻るまで待ちます。保存先のファイル（ディメンションのフォルダーにある `data/calcite/guards.dat`）が壊れていると、プラグインが設定し直すまで何も保護されません。その場合はサーバーのログにワールド名が出て、ファイルは `guards.dat_old` として残ります。
 
@@ -304,7 +338,115 @@ API 1.11 には、範囲の保護、変更の記録、大規模な編集のた�
 
 範囲では、入ること（`ACT_ENTER`）と出ること（`ACT_LEAVE`）、アイテムを落とすことと拾うこと、エンダーパールとコーラスフルーツも拒否でき、`all_commanded` を使うとコマンドやほかのプラグインによる変更も拒否できます。プラグイン自身の範囲がそのプラグインを止めることはなく、メンバーのためのコマンドや編集は許可されます。これには `/summon` や `/kill` のように、エンティティを追加、変更、削除することも含まれます。`ACT_ARRIVE` は、コマンドによるテレポート、参加、リスポーンで来ることを拒否し、そこに参加またはリスポーンするはずだったプレイヤーはワールドのスポーン地点へ移ります。`ACT_HEAL` と `ACT_HUNGER` は、自然回復と空腹をメンバーも含めて止めます。`mobs` を指定すると、その範囲の出現に関する設定はそのエンティティタイプだけに適用されます。範囲に `tag` を付けると、どんな方法で出入りしても `"player_boxes_changed"` がこのプラグインに知らせます。成長を拒否する範囲の中では、誰も骨粉を使えません。個々の行動を自分で判断するには `"block_break"`、`"block_place"`、`"player_interact_block"`、`"player_interact_entity"`、[`"player_attack_entity"`](events.md) をキャンセルします。
 
+API 1.40 以降、範囲の対象を特定のものに絞れます。`types` には、ブロック、エンティティタイプ、アイテム、または `#` に続けてそれらのタグ (プラグイン自身のタグも可) を指定します。範囲の設定はすべてそれらだけに、`all_but` を付けるとそれら以外のすべてに適用されます。残りは優先度の低い範囲が決めます。たとえば建築を拒否する区画でも、`Guard.about` が最初の範囲から作る 2 つ目の範囲を重ねれば、誰でも松明を置けます。モブや爆発がすることは、その元になったエンティティで判断します。ワールドがすることは、成長、拡散、崩壊、融解するブロックか、その場所が変わった後のもので判断します。プレイヤーが建築に使うもの、置くもの、変更するものは、アイテムと、ブロックまたはエンティティで判断し、どれか 1 つが `types` にあれば十分です。リピーターの調節、額縁の中身の回転、クッションに座ることのようにアイテムが関わらない行動は、ブロックまたはエンティティだけで判断します。破壊、攻撃、開くこと、使用も同じです。空のリストは何も対象にしません。このような範囲に指定できる原因は `all_typed` にあり、それ以外を指定すると `set_guards` は `bad_argument` で失敗します。サーバーにない名前は何も対象にせず、タグは `/reload` に従います。
+
+プラグイン独自のモブをプレイヤーの攻撃から守るには `types` を指定します。1.0 と同様に、`types` のない範囲でも `ACT_BREAK` と `ACT_PLACED_HURT` により、`pickable` なオブジェクトを直接攻撃や飛び道具から守れます。タグや `:bat` のような名前が一致するのは `types` だけです。従来の `mobs` リストでは、これまでどおりスポーン時だけエンティティタイプの ID を照合します。1 回の呼び出しにつき名前は合計 65,536 個までで、`types` が使うリストだけを数えます。共有するリストは 1 回だけ数えます。
+
+領域プラグインによくあるフラグの一部を、範囲で表したものです：
+
+| フラグ | 原因 | `types` |
+| --- | --- | --- |
+| `enderman-grief` | `CAUSE_MOB` | `minecraft:enderman` |
+| `snowman-trails` | `CAUSE_MOB` | `minecraft:snow_golem` |
+| `snow-fall` | `CAUSE_FREEZE` | `minecraft:snow`, `minecraft:powder_snow_cauldron` |
+| `ice-form` | `CAUSE_FREEZE` | `minecraft:ice` |
+| `leaf-decay` | `CAUSE_DECAY` | `#minecraft:leaves` |
+| `crop-growth` | `CAUSE_GROWTH` | `#minecraft:crops` |
+| `sleep` | `ACT_USE` | `#minecraft:beds` |
+| `lighter` | `ACT_BUILD` | `minecraft:flint_and_steel`, `minecraft:fire_charge` |
+| `item-frame-rotation` | `ACT_BUILD` | `minecraft:item_frame`, `minecraft:glow_item_frame` |
+| `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
+| `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
+
+範囲で判断するのは、プレイヤーが壊すか置くブロックとその残り半分で、それに伴って起こることではありません。看板、松明、レールを守る範囲でも、それらが付いているブロックは掘ることができ、掘るとそれらはドロップします。背の低い草、雪、水を守る範囲でも、そこにブロックを置けます。下にあるものも指定するか、`"block_break"` と `"block_place"` をキャンセルしてください。ほかのプラグインが `"block_place"` でブロックを別のものに変えても、改めて判断はしません。クリーパーへの着火は、クリーパーに対する `ACT_USE_ENTITY` なので、`lighter` では止められません。
+
+額縁にアイテムを入れることと、そこで回転させることは同じ行動で、モブに乗ることと餌をやることも同じ行動です。`#minecraft:logs` の成長を拒否する範囲では幹のない木ができるので、木全体を止めるには苗木を指定してください。ベッドとリスポーンアンカーは、元になるエンティティなしで爆発するので、`all_but` を付けた範囲か `types` のない範囲でしか止められません。
+
+`joined` は、`deny_from_outside` について、同じ番号の範囲を 1 つの場所として扱います。水、溶岩、ピストンはその間を行き来できますが、ほかの場所からは入れないままです。複数の範囲でできた土地のためのものです。別のプラグインの範囲は、同じ番号でも別のものとして扱われます。
+
+`message` はプレーンテキストです。色、翻訳、ホバー表示を使うには、代わりに `try Text.parse("<red>This plot is taken").component(ctx)` のようなコンポーネントを `text` に渡します。`fallback` 付きの `translate` は、リソースパックに訳があれば、各プレイヤーにその言語で表示します。拒否されたクリックのたびに送られるので、短くしてください。`text` が 64 KiB を超えると `set_guards` は `bad_argument` で失敗します。
+
+`read_guards` は、このプラグインの範囲を `set_guards` が受け取る形のまま、優先度の高い順に返します。再起動後にワールドに何が残っているかを確かめる場合や、自分では何も保存しないプラグインに使えます。返すのは今有効なもので、同じ呼び出しで設定したばかりのものは含みません。毎回すべての範囲を読み取るので、毎ティック呼び出さないでください。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{read_guards, set_guards}
+
+@plugin(id: "signs", name: "Signs", version: "0.1.0", api: "1.40")
+pub struct Signs {
+    sign: Sign
+}
+
+@command("sign")
+pub fn sign(ctx: RegionCtx) -> Text ! Text {
+    let count = match repaint(ctx) { ok(n) => n, err(e) => fail Text.plain("failed {e.code}") }
+    return Text.plain("{count} boxes")
+}
+
+// Puts one message on every box this plugin has in the world.
+fn repaint(ctx: RegionCtx) -> usize ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    var mine = try read_guards(ctx, world)
+    let text = try Text.parse("<red>This plot is taken").component(ctx)
+    for i in 0..mine.guards.len() { mine.guards[i].text = text.copy() }
+    try set_guards(ctx, world, mine.guards, mine.members, mine.exempt)
+    return mine.guards.len()
+}
+```
+
+範囲はダメージの種類を区別しません。[`"entity_damage"`](events.md) は区別するので、代わりにそのイベントを取り消してください。次の例は、2 つの範囲と 2 つの例外で区画を作ります。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{ACT_BUILD, ACT_USE, CAUSE_MOB, Guard, all_fluids, all_player_acts, mask_of, set_guards}
+
+@plugin(id: "plots", name: "Plots", version: "0.1.0", api: "1.40")
+pub struct Plots {
+    plot: Plot
+}
+
+@command("plot")
+pub fn plot(ctx: RegionCtx) ! Text {
+    match lay_out(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn lay_out(ctx: RegionCtx) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let house = Guard {
+        min: BlockPos { x: 0, y: -64, z: 0 },
+        max: BlockPos { x: 31, y: 319, z: 31 },
+        deny: all_player_acts(),
+        deny_from_outside: all_fluids(),
+        message: "This plot is taken",
+        joined: 1,
+    }
+    // Water may run from the house into the garden, but not in from the street.
+    var garden = house.copy()
+    garden.min.x = 32
+    garden.max.x = 47
+    // Anyone may put down torches and beds in the house, and sleep there.
+    var guests = house.about(["minecraft:torch", "#minecraft:beds"], allow: mask_of([ACT_BUILD, ACT_USE]))
+    guests.priority = 1
+    // Endermen leave the garden alone. A snow golem still leaves its trail.
+    let endermen = garden.about(["minecraft:enderman"], deny: mask_of([CAUSE_MOB]))
+    try set_guards(ctx, world, [house, garden, guests, endermen])
+}
+```
+
 `watch_changes` は、それ以降のワールドのブロックの変更をすべて保存し、`data` が false でなければコンテナのスロットとブロックエンティティのデータの変更も保存します。各変更には原因と、サーバーが把握していればプレイヤーまたはエンティティ、プラグイン、発生元のブロックが付きます。コマンドによる変更には、実行したプレイヤーが付きます。ワールド生成は記録しません。`items` を指定すると、落ちているアイテムそれぞれの経過（落とされた、取られた、別のアイテムに合流した、失われた）も、`ItemIds.of` で読める UUID とともに保存します。プレイヤーが投げたアイテムも、掘ったブロックや近接攻撃で倒したモブから出たアイテムも、原因はそのプレイヤーになります。`ItemIds` の `thrower` が付くのは投げられたアイテムだけで、投げたプレイヤーまたはモブを示します。原因のプレイヤーが `thrower` と違う場合は、アレイやカッパーゴーレムのように、そのプレイヤーをきっかけにモブが投げたものです。ポータルを通ったアイテムは、片方のワールドで失われ、もう片方で現れた扱いになります。原因はどちらも `CAUSE_PORTAL` で、`thrower` はそのまま残ります。コマンドやプラグインが別のワールドへ移したアイテムは、そのコマンドやプラグインが原因になります。`entities` を指定すると、額縁、絵画、防具立て、ボート、トロッコ、エンドクリスタルの設置と消失も、元に戻すためのデータとともに保存します。
+
+API 1.42 以降、`held` を指定すると、額縁、防具立て、チェスト付きのボート、チェストまたはホッパー付きのトロッコ、プレイヤーのエンダーチェストで変わった各スロットも保存します。`HeldChange.of` はそのような変更から、エンティティの UUID またはエンダーチェストの持ち主、スロット、前後のスタック、額縁のアイテムの回転を読み取ります。`entities` も有効になります。アイテムが入ったまま設置されたり失われたりしたものは、中身をすべてデータに含む 1 つの変更になるためです。チャンクのロードとアンロードは何も変更しません。スタックがエンティティと、ブロックまたは落ちているアイテムの間を移るときは、エンティティの変更がもう一方より後になることがあります。エンダーチェストの変更の位置は、持ち主がいるワールドでの持ち主の位置です。チェストを付けたロバなどの動物と、モブが身に着けているものは保存しません。古いサーバーは `held` を `bad_argument` で拒否します。
+
+このようなスタックを元に戻すには、先に、変更で残ったものがまだスロットにあるかを確かめてください。次のどの呼び出しも確かめないためです。
+
+- 額縁：`Item` と `ItemRotation` を指定した `entity_nbt_merge`。`Item` を `minecraft:air` にすると空になります。
+- チェスト付きのボートやトロッコ：`Items` を指定した `entity_nbt_merge`。リスト全体を置き換えるので、`entity_nbt_read` でリストを取得し、その中のスロットを変更してください。
+- すでにないもの：入っていたものをすべて含む `CHANGE_ENTITY_GONE` のデータを渡した `Edit.add_entity`。
+- 持ち主がオンラインの間のエンダーチェスト：`command_run_console` で実行する `item replace entity <name> enderchest.<slot> with <item>`。
 
 `read_changes` でページを読み、それぞれを保存してから `next` の続きを読みます。続きを読むと、サーバーはそれより前を破棄できます。`missed` が 0 でなければ、読むのが遅すぎてその数の変更が失われています。`MISSED_UNKNOWN` は件数ではなく、以前の記録の番号を渡したことを表します。
 
@@ -370,6 +512,45 @@ fn list(ctx: RegionCtx) ! AbiError {
     for change in page.changes {
         let cause = page.causes[change.cause].copy()
         try ctx.log(LOG_LEVEL_INFO, "{change.pos.x} {change.pos.y} {change.pos.z}: cause {cause.kind}")
+    }
+}
+```
+
+次の例は、チェスト付きのボート、トロッコ、額縁、防具立て、エンダーチェストから誰が何を取ったかを知らせます：
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{HeldChange, read_changes, watch_changes}
+
+@plugin(id: "carts")
+pub struct Carts {
+    watch: Watch
+    held: Held
+}
+
+@command("cartwatch")
+pub fn watch(ctx: RegionCtx) ! Text {
+    match start(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn start(ctx: RegionCtx) ! AbiError {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), held: true)
+}
+
+@command("carts")
+pub fn held(ctx: RegionCtx) ! Text {
+    match list(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn list(ctx: RegionCtx) ! AbiError {
+    let page = try read_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), most: 100)
+    for change in page.changes {
+        let was = HeldChange.of(change) else continue
+        if was.before.is_empty() { continue }
+        let who = page.causes[change.cause].actor else continue
+        try ctx.log(LOG_LEVEL_INFO, "{who.most} {who.least} changed slot {was.slot} of a {was.entity}")
     }
 }
 ```

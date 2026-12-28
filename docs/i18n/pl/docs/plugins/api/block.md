@@ -353,3 +353,40 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 | `state` | `u32` | Oczekiwane ID stanu bloku w bieżącej sesji serwera. |
 
 W razie powodzenia zwraca 0.
+
+## block_info
+
+Opisuje stan bloku z podstawowej wersji gry lub z wtyczki, w tym blok, twardość, światło, płyn i palność. Funkcja nie wymaga świata, a wynik dla danego stanu nie zmienia się do końca pracy serwera. Zwraca `bad_argument` dla liczby, która nie jest stanem, oraz `wrong_phase` podczas ładowania, gdy nie ma jeszcze wszystkich bloków wtyczek, w wywołaniu zapisu świata oraz w `init` i `shutdown` dostawcy generowania świata.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 435 | 1.39 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `state` | `u32` | ID stanu bloku nadane w czasie działania serwera. |
+
+Wynik: [`layout:BlockInfo`](types.md#blockinfo). Opis stanu bloku.
+
+## block_shape
+
+Zwraca prostopadłościany tworzące kształt stanu bloku, bez uwzględniania żadnego bytu i przed przesunięciem zależnym od pozycji. W świecie kształt może być inny. Kwiaty, bambus, spiczasty naciek i kilka innych bloków stoją nieco poza środkiem, kształt rusztowania i sypkiego śniegu zależy od tego, kto o niego pyta, a kształt otwartej shulkerowej skrzyni i bloku przesuwanego przez tłok od bytu blokowego. Funkcja zwraca `bad_argument` dla liczby, która nie jest stanem lub wartością `BlockShapeKind`, oraz `wrong_phase` w tych samych przypadkach co `block_info`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 436 | 1.39 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `state` | `u32` | ID stanu bloku nadane w czasie działania serwera. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Rodzaj kształtu. |
+
+Wynik: `bytes`. 48 bajtów na prostopadłościan. Najpierw współrzędne X, Y i Z narożnika o najmniejszych współrzędnych, a potem narożnika o największych, jako wartości `f64` w formacie little-endian, w blokach od narożnika bloku o najmniejszych współrzędnych. Dla pustego kształtu wynik jest pusty. Prostopadłościan może wystawać poza blok, tak jak kształt kolizji płotu.

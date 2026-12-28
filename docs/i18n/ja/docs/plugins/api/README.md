@@ -7,7 +7,7 @@ description: Calcite のプラグイン API の仕組み。呼び出し規約、
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-バージョン 1.38。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
+バージョン 1.50。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
 
 Calcite とプラグインの間の安定したフラットな ABI です。ネイティブプラグインは `calcite_v1_bind` に渡されたホストテーブルを使い、WASM プラグインは `calcite_v1` モジュールから同じ関数をインポートします。引数は単純な C と WASM の値に限られます。整数、浮動小数点数、64 ビットハンドル、コンテキストトークン、プラグイン自身のメモリを指すポインターと長さの組です。
 
@@ -129,6 +129,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `provider` | 15 | はい | ゲームシステムへの登録。 |
 | `command` | 16 | はい | 登録済みのコマンド。 |
 | `rpc_method` | 17 | はい | 管理サーバーの JSON-RPC API に登録されたメソッド。 |
+| `filter` | 18 | いいえ | プラグインが対象とするエンティティ。読み込み時に作られます。 |
 
 ## 機能 {#features}
 
@@ -149,6 +150,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `resource_packs` | 12 | 1.8 | サーバーの稼働中にプラグインが公開し、プレイヤーがサーバー自身のポートまたは運営者が設定したアドレスからダウンロードするリソースパック。 |
 | `live` | 14 | 1.22 | live インスタンス。ワールド生成と生パケットの呼び出しを除く、プラグインの呼び出しの間で残るメモリと、ワールドを即座に読み取り変更する関数です。ネイティブプラグインだけが使えます。 |
 | `feature_types` | 15 | 1.22 | データパックがワールド生成で使える、プラグインの地物タイプ。ビルド済みのネイティブライブラリでも使えます。 |
+| `storage_jobs` | 17 | 1.44 | `storage_claim` プロバイダー用のジョブ。サーバーは、まもなく読むレコードをプロバイダーに伝え、渡された作業を別のスレッドで実行し、ほかに頼むことがない間に保守を頼みます。操作はストレージプロバイダーのガイドにあります。 |
 | `data_folder` | 13 | 1.20 | プラグインがその場で読み書きする `plugins/` 内の 1 つのフォルダー。Java プラグインだったときに使っていたフォルダーなど。 |
 | `web` | 16 | 1.28 | サーバー自身のポート、または運営者が設定したポートで公開し、同じマシンのプログラムが応答するウェブページ。`plugin-web=false` のサーバーにはありません。 |
 
@@ -198,9 +200,9 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 
 | 権限 | インポート |
 | --- | --- |
-| `events` | `event_subscribe`, `event_lookup` |
+| `events` | `event_subscribe`, `event_lookup`, `event_subscribe_filtered`, `event_set_required` |
 | `commands` | `command_register` |
-| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `player_move_by`, `crafting_transfer`, `player_merchant_preview` |
+| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `player_move_by`, `crafting_transfer`, `world_guards_read`, `player_merchant_preview` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
@@ -213,7 +215,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |
-| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend`, `connection_resend_chunk` |
+| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend`, `connection_resend_chunk`, `connection_resend_light` |
 | `auth` | `auth_complete` |
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel`, `pack_registry_send`, `recipe_stream`, `recipe_holders_stream` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |

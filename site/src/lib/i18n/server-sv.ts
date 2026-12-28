@@ -99,6 +99,7 @@ export const SERVER_SV: ServerDict = {
 		setup: 'Konfigurera en server',
 		start: 'Installationsguide',
 		warning: 'Säkerhetskopiera världen innan du öppnar den.',
+		activeServers: { words: { one: 'aktiv server', other: 'aktiva servrar' }, caption: 'Flest samtidigt, varje dag' },
 		worlds: { title: 'Flytta en vanilla-värld', text: 'Använd en kopia av världsmappen. Datapaketen, vitlistan och server.properties fungerar som de är, utan konvertering.' },
 		cores: { title: 'Fler trådar', text: 'Världsgenerering, ljusberäkning och sparande körs på egna arbetstrådar. Det gör även spawning, grödornas tillväxt och väder när spelarna är långt ifrån varandra. Entiteterna körs på en tråd.' },
 		plugins: { title: 'Stöd för pluginer', text: 'Calcite läser in native Calx-pluginer och WebAssembly-pluginer, inte Bukkit-pluginer. Prova ett spelarkommando med en behörighetskontroll.' },

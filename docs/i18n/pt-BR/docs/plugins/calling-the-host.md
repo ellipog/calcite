@@ -115,7 +115,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 }
 ```
 
-Uma chamada vê as próprias mudanças na hora: jogadores e entidades onde ela os moveu, blocos que colocou, entidades que criou ou removeu, e os itens, modos de jogo, habilidades, comida e experiência que definiu. Dano, cura, efeitos, dados de entidades de bloco e mapas de altura aparecem em chamadas posteriores. O host aplica as mudanças quando a chamada retorna, se ela teve sucesso, e move os jogadores no fim do tick, depois de carregar os chunks aonde eles chegam.
+Uma chamada vê as próprias mudanças na hora: jogadores e entidades onde ela os moveu, blocos que colocou, entidades que criou ou removeu, e os itens, modos de jogo, habilidades, comida e experiência que definiu. Dano, cura, efeitos, dados de entidades de bloco e mapas de altura aparecem em chamadas posteriores. Já em uma chamada `whole_world`, as consultas de altura contam os blocos colocados antes. O host aplica as mudanças quando a chamada retorna, se ela teve sucesso, e move os jogadores no fim do tick, depois de carregar os chunks aonde eles chegam.
 
 | Chamada | Retorna | Falha com |
 | --- | --- | --- |

@@ -55,6 +55,8 @@ Toda chamada que recebe uma entidade também pode falhar com `stale_handle` para
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Lê a entidade, como acima. | `stale_handle`, `out_of_region`. |
 | `entities_in_box(world, box)` | Jogadores por ordem de entrada, depois as outras entidades por ID. | `out_of_region` quando algum chunk da caixa está fora da região. `bad_argument` para uma caixa com os cantos invertidos ou com mais de 1024 chunks. |
+| `entity_filter(spec)` | O filtro para o que `spec` pede, um composto NBT com `types`, `type_tag` e `category`, todos opcionais. O mesmo `spec` sempre dá o mesmo filtro. [`@entity_filter`](events.md#entity-filters) a chama. | `bad_argument` para uma chave ou categoria desconhecida ou um valor do tipo errado. `bad_layout` para bytes que não são um composto NBT. `budget_exceeded` acima de 64 filtros em um plugin. `not_found` depois do carregamento para um filtro que o plugin nunca criou. |
+| `entity_matches(entity, filter)` | Se uma entidade, jogador ou não, passa em um filtro. | `bad_handle` ou `stale_handle` para um filtro que não é do plugin. `out_of_region`. |
 | `entity_spawn(world, kind, at, nbt)` | Enfileira a invocação na região, como `/summon` faz, e retorna seu handle. `nbt` é um composto NBT com dados extras, ou vazio. | `denied` para um tipo que não pode ser invocado, ou um que a dificuldade pacífica não permite. `bad_argument` para uma posição fora do mundo ou um `nbt` com `Passengers`. `out_of_region`. `wrong_phase` em uma chamada `mob_ai`, e em um handler de `"player_death"` quando a morte acontece durante o tick das entidades. |
 | `entity_remove(entity)` | Remove uma entidade que não seja um jogador sem matá-la nem soltar itens. | `denied` para um jogador. `out_of_region`. |
 | `entity_teleport(entity, to)` | Teletransporta uma entidade local. Se um jogador sai da região, a transferência passa pela barreira. | `bad_argument` para uma posição fora do mundo ou um ângulo que não é finito. `bad_handle` ou `stale_handle` para o mundo. `denied` em um handler de `"player_teleport"`. `out_of_region`. |
@@ -104,10 +106,85 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Ele precisa de `events` e `world_write`. Perto da borda de uma região, a caixa pode passar dela, e então `entities_in_box` falha com `out_of_region`.
 
+## Ordens a mobs {#mob-orders}
+
+Um plugin pode dizer a um mob o que fazer sem substituir a IA dele. `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` e `mob_attack` funcionam em qualquer mob da região a partir de eventos, tarefas e comandos, com a capacidade `providers`, em servidores a partir da 1.45. Este plugin manda golens de ferro atrás de um jogador que ataca outro:
+
+```calx
+import calcite.{AbiError, BlockBox, Entity, RegionCtx, RegistryEntry, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "golemguard", name: "Golem guard", version: "0.1.0", api: "1.45")
+pub struct GolemGuard {
+    attacked: Attacked
+}
+
+const PLAYER: u32 = 128
+
+// Iron golems within 16 blocks go after a player who hits another player. Ones a player built don't.
+@on("player_attack_entity")
+pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let hit = e.get<i64>("entity") else return
+    let victim = try ctx.entity_snapshot(Entity { raw: u64.wrap(hit) })
+    if victim.flags & PLAYER == 0 { return }
+    let world = World { raw: (try ctx.player_location(player)).world }
+    let (x, y, z) = (i32.saturate(victim.x), i32.saturate(victim.y), i32.saturate(victim.z))
+    let box = BlockBox { min_x: x - 16, min_y: y - 16, min_z: z - 16, max_x: x + 16, max_y: y + 16, max_z: z + 16 }
+    for near in try ctx.entities_in_box(world, box) {
+        if near.flags & PLAYER != 0 or try ctx.id_name(RegistryEntry { raw: near.kind }) != "minecraft:iron_golem" { continue }
+        try ctx.mob_set_target(Entity { raw: near.entity }, some(try ctx.player_entity(player)))
+    }
+}
+```
+
+O mob cumpre uma ordem uma vez, na próxima vez que pensa. As metas ou o Brain dele continuam rodando e podem mudar o caminho ou o alvo depois disso, então repita a ordem para mantê-la. Vale a última ordem de cada tipo. Se um [provedor `"mob_ai"`](providers.md#mob-ai) substitui ou encapsula o tipo, o que o `act` dele ordena vem antes de uma ordem do mesmo tipo dada aqui.
+
+Uma ordem é descartada se o mob não pensa no próximo turno dele, como com `NoAI`, ou se o chunk dele não processa entidades. Ela espera enquanto `/tick freeze` está ativo. O que não é um mob retorna `unsupported`, assim como um dragão do End e um manequim. Um mob de outra região retorna `out_of_region`. Os alvos que um mob assume e o que `mob_attack` pode golpear são os mesmos da [IA de mobs](providers.md#mob-ai).
+
 ## Tipos de entidade personalizados {#custom-entity-types}
 
 Um tipo de entidade que um plugin [registra](registries.md) é criado por `entity_spawn`, e por `/summon` quando é `summonable`. A entidade dele tem uma posição, uma rotação, tags e o resto que toda entidade tem, no tamanho do tipo, que pode ser 0 por 0. Ela fica onde está, a menos que o tipo tenha um [callback `physics`](registries.md#callbacks), que a move a cada tick. Ao ser salva, ela mantém cada chave que o servidor não lê, como as do próprio plugin. Uma salva cujo plugin não está carregado é descartada quando o chunk dela carrega, como o vanilla descarta uma entidade de um tipo que não conhece.
 
 Um cliente que conhece o tipo personalizado pelo seu [remapeamento](raw-packets.md#registry-remapping) recebe esse tipo. Os demais recebem o `template` do vanilla em `add_entity`, ou não recebem a entidade se ele for omitido. Sem `modded_clients`, `width`, `height` e `eye_height` devem coincidir com os do modelo, ou o registro retorna `bad_argument`. Um slot de `data` dentro do modelo deve usar o mesmo serializador naquele índice; slots além do modelo não são enviados a clientes vanilla. Os salvamentos mantêm o ID do tipo personalizado.
+
+### Criaturas {#mobs}
+
+Um tipo cuja definição tem a chave `mob` é uma criatura: uma das do vanilla, com tipo, atributos e drops próprios. Ela anda, luta, se reproduz, recebe efeitos, usa armadura e é salva como a criatura em que se baseia.
+
+```calx
+import calcite.attrs.{entity, plugin}
+
+@plugin(id: "brutes", name: "Brutes", version: "0.1.0")
+pub struct Brutes {
+    brute: Brute
+}
+
+@entity("brutes:brute")
+pub struct Brute {
+    pub mob: String = #"{base:'minecraft:zombie',attributes:{'minecraft:max_health':100.0d,'minecraft:scale':1.5d},experience:40,name:'Brute'}"#
+}
+```
+
+`/summon brutes:brute` cria uma, e `entity_spawn` também. `mob` é da API 1.48. Um servidor mais antigo carrega o plugin mesmo assim, mas ignora `mob` e cria uma entidade comum. Se isso não servir para o seu plugin, verifique no carregamento se `ctx.abi_version()` é pelo menos `0x10030`, que é 1.48.
+
+| Chave em `mob` | O que é |
+| --- | --- |
+| `base` | A criatura em que se baseia: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow` ou `minecraft:pig`. |
+| `attributes` | Valores base por atributo (o padrão são os da base). Uma criatura começa com a vida cheia. `minecraft:scale` dá outro tamanho a ela, que os clientes vanilla mostram. Um atributo que a base não tem ou um valor fora do intervalo é recusado. |
+| `experience` | O que ela dá ao ser morta por um jogador, até 1.000.000 (o padrão é o da base). |
+| `name` | Como ela se chama quando um cliente não tem tradução para o tipo. |
+
+Além de `mob`, um tipo assim aceita `category`, `summonable` e os mesmos `template`, `width`, `height` e `eye_height` da base. Registrá-lo com outra chave, também dentro de `mob`, retorna `bad_argument`.
+
+- **Pelo que ela é tomada:** pela sua base. Um golem de ferro ataca uma baseada em um zumbi, e um aldeão morto por ela pode virar um aldeão zumbi. Ela está em todas as tags de tipo de entidade em que a base está, e um pacote de dados pode adicioná-la a outras.
+- **Seletores e predicados** usam o tipo dela: `@e[type=zombie]` não encontra uma baseada em um zumbi.
+- **Os drops** vêm da tabela de saque `<namespace>:entities/<path>` quando o pacote de dados do plugin ou do mundo a tem; senão, da tabela da base.
+- **Ela continua sendo o que é.** Água, neve fofa e raios não a transformam em outra criatura, ela não chama reforços e não surge montada em outra criatura. Só se reproduz com as do próprio tipo.
+- **Os limites de criaturas** a contam na sua `category` (o padrão é a da base). Ela não surge sozinha.
+- **Os clientes** veem a base, a menos que conheçam o tipo pelo remapeamento.
+
+Os atributos são salvos com cada criatura, então uma definição alterada só vale para as criadas depois.
 
 Referência (em inglês): [entity](../../../../../docs/plugins/api/entity.md).

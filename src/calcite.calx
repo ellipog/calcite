@@ -60,7 +60,7 @@ import pack.data.{Data}
 import pack.repository.{Repository, Setup, discover, discover_for_boot, ensure_datapacks, fingerprint, is_owned_pack, pack_list, selected_found, try_vanilla_fingerprint, world_datapacks_empty}
 import pack.resources.{Resources}
 import plugin.datapacks.{find_packs, prewarm_packs}
-import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS}
+import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_STORAGE_JOBS}
 import pack.vanilla.{data_path, vanilla_data, vanilla_data_both, vanilla_data_disk}
 import protocol.ids.{game_version}
 import registry.components.{ItemCodecs}
@@ -99,12 +99,13 @@ import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater
 import server.i18n.{log_sleep_pages, log_sleep_ports, log_sleep_unsupported}
 import server.sleep.{EmptyClock}
 import server.i18n.{log_restart_start_failed, log_restart_starts_again, updater_restart_busy}
-import server.i18n.{log_anti_seed_cracker, log_open_files_few, log_paper_settings, log_paper_settings_left, log_seed_key_made, log_seed_key_no_random, log_seed_key_not_saved, log_seed_key_unreadable, log_seed_key_unusable}
+import server.i18n.{log_anti_seed_cracker, log_generators_quarantined, log_generators_refused, log_generators_unusable, log_open_files_few, log_paper_settings, log_paper_settings_left, log_seed_key_made, log_seed_key_no_random, log_seed_key_not_saved, log_seed_key_unreadable, log_seed_key_unusable}
 import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending, rollback_point}
 import plugin.manifest.{id_problem}
 import server.plugin_store.{StoreLine, changed_since, installed_plugins, reload_lines, rollback_hint}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.plugin_resource_pack.{settings as plugin_resource_pack_settings}
+import server.i18n.{log_convert_done, log_convert_failed, log_convert_start, log_convert_there, log_storage_needs_journal, log_storage_other}
 import server.i18n.{log_plugin_resource_pack, log_plugin_web}
 import server.network.{PageSettings}
 import plugin.web.{Place as PagePlace, read_bind, read_place}
@@ -125,7 +126,7 @@ import server.profiler.{STEP_LOOP_END, STEP_SWEEP}
 import server.properties.{ServerProperties, load, new_secret, settled}
 import server.eula.{EULA_LINK, read_eula}
 import server.open_files.{FEW_FILES, raise_open_files}
-import server.options.{HELP, Options, command_of, parallel_regions, parse, split}
+import server.options.{HELP, Options, command_of, live_region_actors, parallel_regions, parse, split}
 import server.query.{Query, QueryInfo}
 import server.rcon.{Rcon}
 import server.restart.{Adoption, QueryPlace, RconPlace, Restarter, adopt_control, held_by, program_path, receive, receive_prewarmed}
@@ -137,7 +138,7 @@ import server.contain.{ContainTest}
 import server.crash.{CrashReport, ReportKind, crash_file, culprit_of, frames_in}
 import server.doze.{doze_stage, woken}
 import server.quarantine.{QUARANTINE_FILE, Quarantine}
-import server.supervisor.{supervise, supervises}
+import server.supervisor.{REFUSED_STATUS, supervise, supervises}
 import server.windows_holder.{hold_server, holds, name_next}
 import server.watchdog.{HangDiagCmd, HangResponder, Watch, Watchdog}
 import server.text_filter.{TextFilter, from_config as text_filter_of}
@@ -146,7 +147,7 @@ import std.url.{Url}
 import std.crypto.{random_bytes}
 import std.c.{CLibrary}
 import std.env.{args, os, variable}
-import std.fs.{absolute, append, is_file, make_dir_all, read, read_text, write}
+import std.fs.{absolute, append, is_dir, is_file, make_dir_all, read, read_text, write}
 import std.io.{is_terminal}
 import std.pool.{set_workers}
 import std.path.{is_absolute, parent_dir}
@@ -160,11 +161,13 @@ import std.thread.{Task, set_name as thread_name, sleep as thread_sleep}
 import server.crash_keeper.{CrashKeeper, Running}
 import std.time.{Instant, Timestamp}
 import storage.check.{check_world}
+import storage.generators.{CLEAR_FILE, GENERATORS_FILE, PinnedDimension, clear_asked, parse_generators, read_generators}
 import storage.filefix.{UpgradeNote, fix_world, is_current, needs_file_fixing}
 import storage.older_dimensions.{tell_older_dimensions}
 import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, Openable, Spawn, VANILLA_FEATURES, feature_ids, openable}
 import storage.paper.{OVERWORLD_DATA, PaperSettings}
-import storage.pin.{Pin, journal_refusal, pin_read}
+import storage.convert.{ConvertOut, convert}
+import storage.pin.{Pin, journal_refusal, pin_first, pin_read}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
 import storage.rescue.{JournalSetup, LiveJournal, LiveProviderJournal, PROVIDER_PREFIX, Recovery, RecoveryPreview, has_shared_recovery, prepare_rescue_folder, preview_pinned_recovery, recover_in, recover_shared, recover_through, rescue_folder}
@@ -240,6 +243,23 @@ fn shared_recovery_factory(plugins: mut PluginHost, folder: String, expected: St
     let Tag.Str(target) = fields.find(String("storage")) else fail "the pinned world has no storage target at {folder}"
     let (_, factory) = try plugins.dynamic_storage_factory(folder, target.copy())
     return (pin.world, factory)
+}
+
+// Where `--convert-storage` tells how it's getting on.
+struct ConvertLog {
+    out: Log
+    pulse: StartPulse
+}
+
+impl ConvertOut for ConvertLog {
+    fn line(mut self, e: Entry) { main_log(mut self.out, e) }
+    fn beat(mut self) { self.pulse.beat() }
+}
+
+// `n` bytes in MB, to a tenth.
+fn megabytes(n: u64) -> String {
+    let tenths = (n + 50000) / 100000
+    return "{tenths / 10}.{tenths % 10} MB"
 }
 
 // The thread vanilla's lines name: `ServerMain` until the server starts, then `Server thread`.
@@ -350,6 +370,14 @@ fn failed_to_start(out: mut Log, network: mut Network, exception: String) {
     for e in network.drain_instances() {
         out.entry(String("Server thread"), e)
     }
+}
+
+// Ends a server that the supervisor started after a crash and that won't start till its owner has
+// done something, in the way that keeps it from being started again (CAL-3448).
+fn refused_after_crash(arguments: List<String>, out: mut Log) {
+    if flag(arguments, "--after-crash") == none { return }
+    out.flush()
+    exit(REFUSED_STATUS)
 }
 
 // `runServer`'s end for a server that threw `exception` as it started, `words` in Calcite's.
@@ -845,8 +873,10 @@ impl BuildCheck {
 // checked them there, so that nothing reads them a second time (CAL-1818).
 fn load_data(setup: Setup, plugins: PluginHost, allow: mut AllowList, out: mut Log) -> (Boot, LoadedPacks)? {
     _ = cleanup_stale_boot_parts(cache_path())
-    // Neither plugin codecs nor synchronized holder lookups are part of the boot cache.
-    let cacheable = not plugins.bindings.custom.value.has_items() and not plugins.bindings.custom.value.has_synced()
+    // Neither plugin codecs, synchronized holder lookups nor tags with plugins' entries are part of
+    // the boot cache.
+    let custom = plugins.bindings.custom.copy()
+    let cacheable = not custom.value.has_items() and not custom.value.has_synced() and not custom.value.has_tagged()
     var before_key: String? = none
     if cacheable {
         if let vanilla_fp = try_vanilla_fingerprint(setup) {
@@ -1673,6 +1703,19 @@ fn worldgen_secret(folder: WorldFolder?, link: mut Link, out: mut Log, loc: Loca
     }
     say(mut out, Level.Info, log_seed_key_made(Locale.En, name), Look.Words(log_seed_key_made(loc, name)))
     return some(secret)
+}
+
+// Which plugins generate the world, as its folder has it, or in a replay as the recording read it. None
+// where its owner asked for that to be cleared, which `clearing` says then, or where it's read `later`.
+fn world_generators(folder: WorldFolder?, link: mut Link, clearing: mut bool, later: bool = false) -> List<PinnedDimension> ! String {
+    if later { return [] }
+    var live: List<u8>? = none
+    if let f = folder {
+        clearing = clear_asked(f.path)
+        if not clearing { live = try read_generators(f.path) }
+    }
+    let bytes = link.generators_file(live) else return []
+    return try parse_generators(bytes)
 }
 
 // What the world saved of its random sequences, `data/minecraft/random_sequences.dat`, which
@@ -2781,9 +2824,44 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     if not config.local_identity_provider.is_empty() and local_identity.is_empty() {
         out.write("ServerMain", Level.Warn, log_local_identity_inactive(Locale.En, config.local_identity_provider.copy()), Look.Words(log_local_identity_inactive(server_locale, config.local_identity_provider.copy())))
     }
+    // What's to keep the world's records from now on, where the pin record doesn't say it: what
+    // `--convert-storage` moves it to, or, for a world made now, `world-storage`.
+    let convert_to = if folder != none and handoff_flag == none { flag(arguments, "--convert-storage") } else { none }
+    var stored_by: String? = none
+    if let to = convert_to {
+        if to != "anvil" { stored_by = some(to.copy()) }
+    } else if let f = folder {
+        let kept = if let pin = pinned { pin.provider.copy() } else { String("anvil") }
+        if config.world_storage != kept and handoff_flag == none {
+            if level_data == none and pinned == none and not is_dir(join(f.path.copy(), "dimensions/minecraft/overworld/region")) {
+                stored_by = some(config.world_storage.copy())
+            } else if config.world_storage != "anvil" {
+                out.write("ServerMain", Level.Warn, log_storage_other(Locale.En, kept, config.world_storage), Look.Words(log_storage_other(server_locale, kept, config.world_storage)))
+            }
+        }
+    }
+    if stored_by != none and not config.rescue_journal {
+        say(mut out, Level.Error, log_storage_needs_journal(Locale.En), Look.Words(log_storage_needs_journal(server_locale)))
+        return
+    }
+    // Which plugins generated the world so far, which decides whose claims go on (CAL-3447).
+    // A start made ready without plugins reads it once the old server has stopped, below.
+    let generators_later = prewarming and not warming_plugins
+    var clearing = false
+    let generators = match world_generators(folder, mut link, mut clearing, later: generators_later) {
+        ok(all) => all,
+        err(why) => {
+            // A hot restart's old server runs on, told why.
+            if let a = adoption.take() { a.give_up(log_generators_unusable(Locale.En, GENERATORS_FILE, CLEAR_FILE, why.copy())) }
+            say(mut out, Level.Error, log_generators_unusable(Locale.En, GENERATORS_FILE, CLEAR_FILE, why.copy()), Look.Words(log_generators_unusable(server_locale, GENERATORS_FILE, CLEAR_FILE, why)))
+            refused_after_crash(arguments, mut out)
+            return
+        },
+    }
     // Plugins' data packs, `plugins/<id>/data/`, load after the world's (CAL-1564).
     var plugins = if (prewarming and not warming_plugins) or plugins_held {
         var host = PluginHost.empty()
+        host.settings.generators = generators
         if not plugins_held {
             host.settings.wasm = some(WasmConfig { pinned: some(wasmtime.copy()) })
         }
@@ -2808,8 +2886,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         // them (CAL-1689).
         plugin_config.terrain_inputs = replaying != none or config.record_inputs
         if let level = level_data { plugin_config.game_time = level.time }
-        if pinned != none {
-            plugin_config.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
+        plugin_config.generators = generators
+        if pinned != none or stored_by != none {
+            plugin_config.features |= (1u64 << FEATURE_DYNAMIC_WORLDS) | (1u64 << FEATURE_STORAGE_JOBS)
         }
         if let preview = recovery_preview {
             plugin_config.recovered_data = some(Shared(preview.plugin_data.copy()))
@@ -2840,7 +2919,17 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     var pinned_factory: StorageFactory? = none
     var deferred_worlds = Map<String, String>()
     if let pin = pinned {
-        let factory = try plugins.pinned_storage_factory(pin.provider, pin.format)
+        let factory = match plugins.pinned_storage_factory(pin.provider, pin.format) {
+            ok(offered) => offered,
+            err(why) => {
+                // Why the plugin didn't load, which nothing would say otherwise, as the server ends here.
+                let window = plugins.settings.fault_window_seconds
+                for n in plugins.take_notices() {
+                    for e in entries(n, server_locale, window) { main_log(mut out, e) }
+                }
+                fail why
+            },
+        }
         if let f = folder {
             if handoff_flag == none {
                 let now = unsafe { Timestamp.now() }
@@ -2889,6 +2978,51 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                 _ => {},
             }
             plugins.clear_recovered_data()
+        }
+    }
+    if stored_by != none or convert_to != none {
+        let kept = if let pin = pinned { pin.provider.copy() } else { String("anvil") }
+        let to = convert_to.copy() ?? stored_by.copy() ?? String()
+        if to == kept {
+            out.write("ServerMain", Level.Info, log_convert_there(Locale.En, to), Look.Words(log_convert_there(server_locale, to)))
+        } else if let f = folder {
+            var offered_store: StorageFactory? = none
+            if let id = stored_by {
+                match plugins.new_storage_factory(id) {
+                    ok(offered) => offered_store = some(offered),
+                    err(why) => {
+                        // Why the plugin didn't load, as the server ends here.
+                        let window = plugins.settings.fault_window_seconds
+                        for n in plugins.take_notices() {
+                            for e in entries(n, server_locale, window) { main_log(mut out, e) }
+                        }
+                        fail why
+                    },
+                }
+            }
+            if convert_to != none {
+                out.write("ServerMain", Level.Info, log_convert_start(Locale.En, to), Look.Words(log_convert_start(server_locale, to)))
+                var told = ConvertLog { out: out.share(), pulse: pulse }
+                let packing = Compression.from_name(props.region_file_compression) ?? Compression.Deflate
+                match convert(f.path, pinned_factory.copy(), offered_store.copy(), packing, server_locale, mut told) {
+                    ok(done) => {
+                        let (before, after) = (megabytes(done.from_bytes), megabytes(done.to_bytes))
+                        out.write("ServerMain", Level.Info, log_convert_done(Locale.En, to, done.records, done.unreadable, before, after, kept), Look.Words(log_convert_done(server_locale, to, done.records, done.unreadable, before, after, kept)))
+                        pinned = done.pin
+                    },
+                    err(why) => {
+                        out.write("ServerMain", Level.Error, log_convert_failed(Locale.En, to, why), Look.Words(log_convert_failed(server_locale, to, why)))
+                        return
+                    },
+                }
+                pulse.beat()
+            } else if let factory = offered_store {
+                match pin_first(f.path.copy(), factory.plugin.copy(), factory.format) {
+                    ok(pin) => pinned = some(pin),
+                    err(refused) => fail refused.words(server_locale),
+                }
+            }
+            pinned_factory = offered_store
         }
     }
     let plugin_packs = find_packs(plugins)
@@ -3183,6 +3317,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
             }
             folder = some(f)
         }
+        if generators_later and warm_problem == none {
+            match world_generators(folder, mut link, mut clearing) {
+                ok(all) => plugins.settings.generators = all,
+                err(why) => warm_problem = some(log_generators_unusable(Locale.En, GENERATORS_FILE, CLEAR_FILE, why)),
+            }
+        }
         if let why = warm_problem {
             if let a = adoption.take() {
                 a.give_up(why.copy())
@@ -3356,7 +3496,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     if packet_dump != none {
         network.watch_lockstep_topology()
     }
-    if arguments.contains("--live-region-actors") and replaying == none { info(mut out, log_parallel_regions_option(server_locale)) }
+    if live_region_actors(arguments) and replaying == none { info(mut out, log_parallel_regions_option(server_locale)) }
     let by_region = network.use_parallel_regions(parallel_regions(config.parallel_regions, arguments, pools.cpus))
     out.write("ServerMain", Level.Info, log_parallel_regions(Locale.En, by_region), Look.Words(log_parallel_regions(server_locale, by_region)))
     network.set_locale(server_locale, locale_auto)
@@ -3482,6 +3622,37 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     }
     network.set_world_gen(gen_settings.write(), gen_settings.structures)
     network.set_pregen(pregen_tasks)
+    // The world only starts with the plugins that made its chunks (CAL-3448).
+    let refused = network.generator_problems()
+    if not refused.is_empty() {
+        // Why a plugin is missing comes first: it may not have loaded.
+        for e in network.take_logs() { out.entry("Server thread", e) }
+        plugin_notices(mut network, mut out)
+        let quarantined: List<String> = if let d = network.driver.value { d.host.settings.quarantined.copy() } else { [] }
+        var held = List<String>()
+        var why = List<String>()
+        for n in refused {
+            if let Notice.GeneratorGone(id, _, _) = n {
+                if quarantined.contains(id.copy()) and not held.contains(id.copy()) { held.push(id.copy()) }
+            }
+            for e in entries(n, server_locale, 0) {
+                var told = e.copy()
+                told.level = Level.Error
+                why.push(told.message.copy())
+                main_log(mut out, told)
+            }
+        }
+        for id in held {
+            why.push(log_generators_quarantined(Locale.En, id.copy(), QUARANTINE_FILE))
+            say(mut out, Level.Error, log_generators_quarantined(Locale.En, id.copy(), QUARANTINE_FILE), Look.Words(log_generators_quarantined(server_locale, id.copy(), QUARANTINE_FILE)))
+        }
+        why.push(log_generators_refused(Locale.En, CLEAR_FILE))
+        if let a = adoption.take() { a.give_up(why.join(" ")) }
+        say(mut out, Level.Error, log_generators_refused(Locale.En, CLEAR_FILE), Look.Words(log_generators_refused(server_locale, CLEAR_FILE)))
+        refused_after_crash(arguments, mut out)
+        return
+    }
+    network.pin_generators()
     // Then what's saved is written on the saver's thread. A replay has no folder, and saves
     // nothing.
     if let f = folder {
@@ -3646,6 +3817,20 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         }
         network.set_management(to, waker, heartbeat, props.gamemode)
     }
+    // Which plugins generate the world is saved before any chunk of it is (CAL-3447), and now that
+    // nothing else stops the start (CAL-3448). A hot restart's program saves it as it takes over.
+    let world_folder: String? = if let f = folder { some(f.path.copy()) } else { none }
+    if adoption == none {
+        if let kept_in = world_folder {
+            let kept = network.keep_generators(kept_in, clearing)
+            for e in network.take_logs() { out.entry("Server thread", e) }
+            if not kept {
+                for e in network.first_level_lines() { out.entry("Server thread", e) }
+                for e in network.drain_instances() { out.entry("Server thread", e) }
+                return
+            }
+        }
+    }
     // Then the levels are prepared, as `loadLevel` prepares them, and only then is the server
     // done, timed from here as `initServer` times it (CAL-556). A replay hands over what the
     // recording had meanwhile.
@@ -3658,7 +3843,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         replay_preparation(mut network, start, mut out)
     }
     let took = unsafe { Instant.now() }.nanos_since(start)
-    out.entry("Server thread", Entry.info("Done ({seconds(took - level_from)})! For help, type \"help\"").calcite(Look.Quiet).diagnostic())
+    if not network.stopping() { out.entry("Server thread", Entry.info("Done ({seconds(took - level_from)})! For help, type \"help\"").calcite(Look.Quiet).diagnostic()) }
     if let d = mut network.driver.value { d.host.post_listen() }
     plugin_notices(mut network, mut out)
     if let announce = props.announce_player_achievements {
@@ -3691,7 +3876,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         }
         if let n = net {
             let back = if config.restart_messages { config.restart_message_back.copy() } else { String() }
-            let listening = taking.take_over(n, mut network, start, i64(config.restart_timeout) * 1000, back, unmanageable, props.listen_ip(), restarter.test_once(), mut out)
+            let listening = taking.take_over(n, mut network, start, i64(config.restart_timeout) * 1000, back, unmanageable, props.listen_ip(), restarter.test_once(), world_folder, clearing, mut out)
             // The plugins' state for players the old server had but this one didn't take goes.
             network.settle_carried_plugins()
             if listening != 0 {
@@ -4112,13 +4297,15 @@ pub fn replay(network: mut Network, path: String, out: mut Log) ! String {
 // (CAL-556): the network's handed what comes, and a tick each tick's time, as `run` hands them,
 // the ticks doing nothing else till one finds them prepared, which is the last. What's typed
 // waits for the server's loop. What it logs as it goes is `LoadLog`'s. The supervisor's told of
-// each turn, and what its channel brings is the restarter's (CAL-1937).
+// each turn, and what its channel brings is the restarter's (CAL-1937). It ends too where the
+// server stops, as it does where a new world's spawn can't be generated (CAL-3446), once what its
+// plugins said is logged.
 fn prepare_world(net: Net, network: mut Network, start: Instant, recorder: mut Sender<List<u8>>?, restarter: mut Restarter, pulse: mut StartPulse, out: mut Log) {
     var events = List<Event>()
     let begin = unsafe { Instant.now() }.nanos_since(start)
     var log = LoadLog.new(network, begin / 1000000, mut out)
     var next = begin
-    while not network.ready() {
+    while not network.ready() and not network.stopping() {
         let before = unsafe { Instant.now() }.nanos_since(start)
         let wait = if next > before { i64.wrap((next - before + 999999) / 1000000) } else { 0 }
         net.poll(wait, mut events)
@@ -4135,6 +4322,7 @@ fn prepare_world(net: Net, network: mut Network, start: Instant, recorder: mut S
         if network.prepare_step(net_events, now, mut next) {
             network.tick_took(unsafe { Instant.now() }.nanos_since(start) - now)
         }
+        if network.stopping() { plugin_notices(mut network, mut out) }
         for e in network.take_logs() {
             out.entry("Server thread", e)
         }
@@ -4148,11 +4336,12 @@ fn prepare_world(net: Net, network: mut Network, start: Instant, recorder: mut S
 fn replay_preparation(network: mut Network, start: Instant, out: mut Log) {
     var log = LoadLog.new(network, unsafe { Instant.now() }.nanos_since(start) / 1000000, mut out)
     var stepped = false
-    while not network.ready() {
+    while not network.ready() and not network.stopping() {
         if not network.replay_step() {
             return
         }
         stepped = true
+        if network.stopping() { plugin_notices(mut network, mut out) }
         for e in network.take_logs() {
             out.entry("Server thread", e)
         }

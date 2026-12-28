@@ -141,6 +141,8 @@ They're safe with `rescue-journal=true`, the default. Before a world is deleted 
 
 For that the server writes the journal anew without the world, away from the tick. It took up to a quarter of a second for a 32 MiB journal on the machine it was measured on, about a second for 256 MiB, past which its files are merged by default, and two to three seconds for 500 MiB, about the most it holds. With the CPU and the disk busy it can take several times as long. Until it's done, the tick waits if you unload another world or make one of these calls for it. To clear several worlds, wait for one to be done before you start the next.
 
+A snapshot also keeps which plugins generated the world, and a rollback has them go on with it. If one of them no longer fits, as when it's gone or has a version that doesn't go on from the old one, `world_rollback` fails with `conflict` and leaves the world open. The log says why. See [World generation](worldgen.md#when-it-runs).
+
 A plugin's own [saved records](data-and-config.md) aren't deleted or rolled back with the world. Those for the world and its chunks are kept under its name, so a new world with the same name has them. Clear what you don't want before you delete the world, or once the new one is open.
 
 ### Storage
@@ -221,6 +223,38 @@ Writes take [`BlockUpdate`](api/types.md#blockupdate) flags, as vanilla's `setBl
 | `block_entity_nbt_merge(world, pos, nbt)` | Merges NBT into a block entity, as `/data merge block` does, and sends it to clients. | `out_of_region`. `not_found` where there's no block entity. `bad_layout` for bytes that aren't one NBT tag, `bad_argument` for one that isn't a compound. `denied` without `console` for the blocks vanilla lets only operators set data on: command blocks, lecterns, signs, hanging signs, spawners and trial spawners. `budget_exceeded` over 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Sets the unrolled loot table and seed of a loaded block container in this region, as `/data merge block` does. Needs `world_write`. Queue it after `block_set` to equip a newly placed container in the same call. Zero uses the normal random source. | `bad_argument` for an invalid table ID or a block that does not keep a loot table. |
 
+## What a block is like
+
+These say what a block state is like wherever it's placed, for vanilla's blocks and plugins' own. They came with API 1.39, need no world and no capability, and work in every scope once plugins have loaded. Only a storage call, a worldgen provider's `init` and `shutdown`, and the handlers of the [action record events](events.md#blocks-items-and-inventories) get `wrong_phase`.
+
+| Call | Returns | Fails with |
+| --- | --- | --- |
+| `block_info(state)` | A [`BlockInfo`](api/types.md#blockinfo): the block, its hardness and blast resistance, the light it gives off and takes, its fluid and block entity, how it burns, its sturdy faces, what a piston does to it, the item that places it, how slippery it is, its color on a map, and `BLOCK_FLAG_` bits such as solid, replaceable, falling or needing a tool. | `bad_argument` for a number that isn't a state. `wrong_phase` during the load. |
+| `block_shape(state, kind)` | The boxes of its collision, for `BLOCK_SHAPE_KIND_COLLISION`, or of the outline a player points at, for `BLOCK_SHAPE_KIND_OUTLINE`. 48 bytes each, and none for an empty shape. | The same, and `bad_argument` for another kind. |
+
+`calcite.blocks` reads the answers for you. `breakable`, `burns`, `waterlogged`, `pushable`, `has(info, flags)` and `sturdy(info, face)` take a `BlockInfo`. `collision(ctx, state)` and `outline(ctx, state)` give a list of `ShapeBox`es, and `top(boxes)` how high they reach.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.blocks.{breakable, collision, top}
+
+fn drills(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    let state = try ctx.block_get(world, pos)
+    let info = try ctx.block_info(state)
+    return breakable(info) and info.hardness <= 1.5f32
+}
+
+// How high someone stands on the block there, none for one they'd fall through.
+fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError {
+    let high = top(try collision(ctx, try ctx.block_get(world, pos))) else return none
+    return some(f64(pos.y) + high)
+}
+```
+
+The shape is the block's own, before anything around it counts. In the world, flowers, bamboo, pointed dripstone and a few others stand a little off center, and shulker boxes, moving pistons, scaffolding and powder snow change shape with what they hold or who asks.
+
+The first of these calls makes the server work out every state, once. That time doesn't count toward a plugin's tick budget.
+
 ## When blocks are set
 
 A call's writes aren't set while it runs. The host checks each one as the call makes it and keeps it with the call. Only a call that succeeds sets its blocks: one that returns an error, faults or runs out of time sets none, while a call before it in the same step still sets its own.
@@ -296,7 +330,7 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## Protect, log and edit a world
 
-API 1.11 gives region protection, change logging and large edits their own calls. `calcite.world_tools` wraps them in types. Ask for `action_audit` to read changes and `world_write` for the rest. The raw calls are `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
+API 1.11 gives region protection, change logging and large edits their own calls. `calcite.world_tools` wraps them in types. Ask for `action_audit` to read changes and `world_write` for the rest. The raw calls are `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_guards_read`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
 
 `set_guards` replaces the boxes this plugin guards in a world. The server applies them itself, without calling the plugin, to explosions, fire, fluids, pistons, mobs, growth and the other causes in [`world_guards_set`](api/world.md#world_guards_set). Use `deny_from_outside` to stop water or a piston at the border while leaving those inside alone. Overlapping boxes use the highest priority that mentions the cause. The boxes survive a reload and a fault that disables the plugin, so set them again only when they change. They're saved with the world, so they hold from the first tick after a restart, and those of a plugin that isn't there wait for it. Should the file they're in, `data/calcite/guards.dat` in the dimension's folder, be damaged, they protect nothing until the plugin sets them again. The server's log names the world then, and the file is kept as `guards.dat_old`.
 
@@ -304,7 +338,115 @@ The same boxes keep players from breaking, building, opening containers, using d
 
 Boxes can also refuse going in (`ACT_ENTER`) and out (`ACT_LEAVE`), dropping and picking up items, ender pearls and chorus fruit, and with `all_commanded` what commands and other plugins change. A plugin's own boxes never stop it, and a command or an edit made for a member is let through. That includes the entities they add, change or remove, as `/summon` and `/kill` do. `ACT_ARRIVE` refuses arriving by a command's teleport, joining or respawning, and someone who would join or respawn there goes to the world's spawn. `ACT_HEAL` and `ACT_HUNGER` stop natural healing and hunger, for members too. Give a box `mobs`, and what it says of spawning is about those entity types only. Give it a `tag`, and `"player_boxes_changed"` tells this plugin as a player goes in or out, however they went. To decide a single act yourself, cancel `"block_break"`, `"block_place"`, `"player_interact_block"`, `"player_interact_entity"` or [`"player_attack_entity"`](events.md).
 
+From API 1.40 a box can be about some things only. `types` names blocks, entity types and items, or tags of them after a `#`, a plugin's own among them, and all the box says is then about those, or with `all_but` about everything else. Boxes of a lower priority decide the rest. So a plot that refuses building can still let anyone put up torches, with a second box over it, which `Guard.about` makes from the first. What a mob or an explosion does is about the entity behind it. What the world does is about the block that grows, spreads, decays or melts, or what its place turns into. What a player builds with, puts down or changes is about the item and about the block or entity, and one of them in `types` is enough. Where the item has no part in it, as in setting a repeater, turning what's in a frame or sitting on a cushion, it's about the block or entity alone, and so are breaking, hitting, opening and using. A list with nothing in it is about nothing. `all_typed` has the causes such a box may name, and `set_guards` fails with `bad_argument` for another. A name the server doesn't have is about nothing, and a tag follows `/reload`.
+
+Use `types` to protect a plugin's own mobs from player attacks. As in 1.0, boxes without `types` still protect `pickable` objects against direct hits and projectiles through `ACT_BREAK` and `ACT_PLACED_HURT`. Tags and names like `:bat` match only in `types`. The old `mobs` list still takes entity type IDs for spawning alone. Only lists used by `types` count toward the limit of 65,536 names per call, and each shared list counts once.
+
+Some of the flags a region plugin usually has, as boxes:
+
+| Flag | Cause | `types` |
+| --- | --- | --- |
+| `enderman-grief` | `CAUSE_MOB` | `minecraft:enderman` |
+| `snowman-trails` | `CAUSE_MOB` | `minecraft:snow_golem` |
+| `snow-fall` | `CAUSE_FREEZE` | `minecraft:snow`, `minecraft:powder_snow_cauldron` |
+| `ice-form` | `CAUSE_FREEZE` | `minecraft:ice` |
+| `leaf-decay` | `CAUSE_DECAY` | `#minecraft:leaves` |
+| `crop-growth` | `CAUSE_GROWTH` | `#minecraft:crops` |
+| `sleep` | `ACT_USE` | `#minecraft:beds` |
+| `lighter` | `ACT_BUILD` | `minecraft:flint_and_steel`, `minecraft:fire_charge` |
+| `item-frame-rotation` | `ACT_BUILD` | `minecraft:item_frame`, `minecraft:glow_item_frame` |
+| `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
+| `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
+
+A box is asked about the block a player breaks or puts down, with its other half, and not about what goes with it. One that keeps signs, torches or rails lets someone dig the block they're on, which drops them, and one that keeps short grass, snow or water lets them build into it. Name what they stand on as well, or cancel `"block_break"` and `"block_place"`. What another plugin makes of a block in `"block_place"` isn't asked about again. Lighting a creeper is `ACT_USE_ENTITY`, about the creeper, so `lighter` doesn't stop it.
+
+An item put in a frame and one turned there are the same act, and so are riding a mob and feeding it. A box that keeps `#minecraft:logs` from growing leaves a tree without a trunk, so name the sapling to stop it whole. Beds and respawn anchors blow up with no entity behind them, so only a box with `all_but` or without `types` stops them.
+
+`joined` makes boxes with the same number one place for `deny_from_outside`: water, lava and pistons go from one into the other, and still not in from anywhere else. It's for claims made of several boxes. Another plugin's boxes with that number are apart from yours.
+
+`message` is plain text. For colors, translations or a hover, give `text` a component instead, such as `try Text.parse("<red>This plot is taken").component(ctx)`. A `translate` with a `fallback` shows each player their own language where a resource pack has it. It's sent again for each click that's refused, so keep it short. `set_guards` fails with `bad_argument` for a `text` over 64 KiB.
+
+`read_guards` gives this plugin's boxes back as `set_guards` takes them, with the highest priority first. It's for checking what a world still has after a restart, or for a plugin that keeps nothing of its own. It gives what holds now, so not what the same call has just set, and it reads every box each time, so don't call it every tick.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{read_guards, set_guards}
+
+@plugin(id: "signs", name: "Signs", version: "0.1.0", api: "1.40")
+pub struct Signs {
+    sign: Sign
+}
+
+@command("sign")
+pub fn sign(ctx: RegionCtx) -> Text ! Text {
+    let count = match repaint(ctx) { ok(n) => n, err(e) => fail Text.plain("failed {e.code}") }
+    return Text.plain("{count} boxes")
+}
+
+// Puts one message on every box this plugin has in the world.
+fn repaint(ctx: RegionCtx) -> usize ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    var mine = try read_guards(ctx, world)
+    let text = try Text.parse("<red>This plot is taken").component(ctx)
+    for i in 0..mine.guards.len() { mine.guards[i].text = text.copy() }
+    try set_guards(ctx, world, mine.guards, mine.members, mine.exempt)
+    return mine.guards.len()
+}
+```
+
+Boxes don't tell kinds of damage apart. [`"entity_damage"`](events.md) does, so cancel that instead. This example lays out a plot with two boxes and two exceptions:
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{ACT_BUILD, ACT_USE, CAUSE_MOB, Guard, all_fluids, all_player_acts, mask_of, set_guards}
+
+@plugin(id: "plots", name: "Plots", version: "0.1.0", api: "1.40")
+pub struct Plots {
+    plot: Plot
+}
+
+@command("plot")
+pub fn plot(ctx: RegionCtx) ! Text {
+    match lay_out(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn lay_out(ctx: RegionCtx) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let house = Guard {
+        min: BlockPos { x: 0, y: -64, z: 0 },
+        max: BlockPos { x: 31, y: 319, z: 31 },
+        deny: all_player_acts(),
+        deny_from_outside: all_fluids(),
+        message: "This plot is taken",
+        joined: 1,
+    }
+    // Water may run from the house into the garden, but not in from the street.
+    var garden = house.copy()
+    garden.min.x = 32
+    garden.max.x = 47
+    // Anyone may put down torches and beds in the house, and sleep there.
+    var guests = house.about(["minecraft:torch", "#minecraft:beds"], allow: mask_of([ACT_BUILD, ACT_USE]))
+    guests.priority = 1
+    // Endermen leave the garden alone. A snow golem still leaves its trail.
+    let endermen = garden.about(["minecraft:enderman"], deny: mask_of([CAUSE_MOB]))
+    try set_guards(ctx, world, [house, garden, guests, endermen])
+}
+```
+
 `watch_changes` keeps every later change of a block in the world, and of container slots and block entity data unless `data` is false. Each change names its cause and, where the server knows them, the player or entity, the plugin and the block it came from. A command's names the player who ran it. World generation isn't recorded. With `items`, it also keeps each dropped item's way: dropped, taken, joined to another or lost, with its UUID from `ItemIds.of`. What a player throws has that player as its cause, and so does what drops from a block they mine or a mob they kill in melee. Only a thrown item has a `thrower` in its `ItemIds`, the player or mob who threw it. Where the cause is a player who isn't the `thrower`, a mob threw it because of them, as an allay or a copper golem may. One that goes through a portal is lost in one world and made in the other, both with `CAUSE_PORTAL`, and keeps its thrower. One a command or a plugin takes there has that as its cause. With `entities`, it keeps item frames, paintings, armor stands, boats, minecarts and end crystals put up and lost, with the data that puts one back.
+
+With `held`, from API 1.42 on, it also keeps each slot that changes in an item frame, an armor stand, a chest boat, a minecart with a chest or a hopper and a player's ender chest. `HeldChange.of` reads such a change: the entity's UUID or the ender chest's owner, the slot, the stack before and after and how far a frame's item is turned. It turns on `entities` as well, because one put up or lost with items in it gives a single change, with all it holds in its data. A chunk that loads or unloads changes nothing. Where a stack goes between an entity and a block or a dropped item, the entity's change can come after the other's. An ender chest's change is at its owner's place, in the world they're in. Donkeys and other animals with chests, and what mobs wear, aren't kept. An older server refuses `held` with `bad_argument`.
+
+To put such a stack back, look first whether the slot still holds what the change left in it, as none of these calls does.
+
+- An item frame: `entity_nbt_merge` with `Item` and `ItemRotation`. An `Item` of `minecraft:air` empties it.
+- A chest boat or a minecart: `entity_nbt_merge` with `Items`, which replaces the whole list. Take the list from `entity_nbt_read` and change the slot in it.
+- One that's gone: `Edit.add_entity` with the data of its `CHANGE_ENTITY_GONE`, which has all it held.
+- An ender chest, while its owner is online: `item replace entity <name> enderchest.<slot> with <item>`, run with `command_run_console`.
 
 Read pages with `read_changes` and store each before you read on from its `next`, which lets the server forget the earlier ones. If `missed` isn't 0, the plugin read too slowly and that many changes are gone. `MISSED_UNKNOWN` is no count, but stands for a number from an earlier log.
 
@@ -370,6 +512,45 @@ fn list(ctx: RegionCtx) ! AbiError {
     for change in page.changes {
         let cause = page.causes[change.cause].copy()
         try ctx.log(LOG_LEVEL_INFO, "{change.pos.x} {change.pos.y} {change.pos.z}: cause {cause.kind}")
+    }
+}
+```
+
+This one says who took what out of chest boats, minecarts, frames, stands and ender chests:
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{HeldChange, read_changes, watch_changes}
+
+@plugin(id: "carts")
+pub struct Carts {
+    watch: Watch
+    held: Held
+}
+
+@command("cartwatch")
+pub fn watch(ctx: RegionCtx) ! Text {
+    match start(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn start(ctx: RegionCtx) ! AbiError {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), held: true)
+}
+
+@command("carts")
+pub fn held(ctx: RegionCtx) ! Text {
+    match list(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn list(ctx: RegionCtx) ! AbiError {
+    let page = try read_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), most: 100)
+    for change in page.changes {
+        let was = HeldChange.of(change) else continue
+        if was.before.is_empty() { continue }
+        let who = page.causes[change.cause].actor else continue
+        try ctx.log(LOG_LEVEL_INFO, "{who.most} {who.least} changed slot {was.slot} of a {was.entity}")
     }
 }
 ```

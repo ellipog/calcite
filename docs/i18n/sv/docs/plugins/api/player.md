@@ -1278,7 +1278,7 @@ Reserverar framtida erbjudanden och skickar en förhandsvisning om samma bybos m
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 434 | 1.38 | region, server, live | `world_write` | `raw_packets` | protokollbunden |
+| 444 | 1.50 | region, server, live | `world_write` | `raw_packets` | protokollbunden |
 
 ```c
 int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);

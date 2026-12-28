@@ -149,6 +149,36 @@ Funkcje obsługi działają w zakresie, w którym wtyczka wywołała zdarzenie. 
 
 Przeładowanie wtyczki w trakcie pracy serwera zachowuje identyfikator zdarzenia i jego subskrybentów. Nowa wersja może dodawać pola. Jeśli jednak usuwa pole, zmienia jego typ lub zasady zapisu, serwer odrzuci przeładowanie.
 
+## Filtry bytów {#entity-filters}
+
+Niektóre zdarzenia dotyczą bytów, a wtyczkę często interesuje tylko kilka ich typów. Wskaż je atrybutem `@entity_filter` na pustej strukturze i podaj jej nazwę jako `filter` w `@on`. Funkcja obsługi uruchamia się wtedy tylko dla bytów spełniających warunki, a pozostałe nic nie kosztują wtyczki.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{entity_filter, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "ledger", name: "Ledger", version: "0.1.0", api: "1.43")
+pub struct Ledger {
+    livestock: Livestock
+    lost: Lost
+}
+
+@entity_filter(types: "cow, sheep, pig")
+pub struct Livestock {}
+
+@on("entity_death", filter: "Livestock")
+pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
+    let animal = e.entity("entity") else return
+    let at = try ctx.entity_snapshot(animal)
+    try ctx.log(LOG_LEVEL_INFO, "livestock died at {at.x} {at.y} {at.z}")
+}
+```
+
+Byt musi spełniać każdy podany warunek. Argument `types` to jeden lub więcej identyfikatorów typów bytów, z których wystarczy dowolny. Argument `type_tag` to tag typów bytów bez znaku `#`. Argument `category` to kategoria mobów, np. `monster` lub `creature`. Kategoria `misc` obejmuje to, co nie pojawia się samo, np. przedmioty, łodzie, osadników i graczy. Identyfikatory bez przestrzeni nazw dotyczą wersji Vanilla. Możesz też podać własne typy bytów wtyczki. Typ lub tag, którego serwer nie ma, do niczego nie pasuje i trafia do dziennika. Po `/reload` serwer ponownie odczytuje tagi. `Livestock.has(ctx, entity)` sprawdza pojedynczy byt w dowolnym wywołaniu regionalnym.
+
+Parametr `filter` działa dla `"entity_death"`, `"player_attack_entity"`, `"player_interact_entity"`, `"effect_apply"`, `"projectile_hit"` i `"portal_use"`. W przypadku `"projectile_hit"` filtr dotyczy pocisku, a nie tego, w co pocisk trafia. Funkcja obsługi z filtrem musi być w danej wtyczce jedyną dla swojego zdarzenia i priorytetu, więc drugiej nadaj inny priorytet. Wtyczka może utworzyć do 64 filtrów.
+
 ## Wywołania API {#calls}
 
 Gdy korzystasz z atrybutów, SDK wykonuje poniższe wywołania za ciebie. Jeśli piszesz wtyczkę bez SDK, wykonaj je samodzielnie.
@@ -156,6 +186,7 @@ Gdy korzystasz z atrybutów, SDK wykonuje poniższe wywołania za ciebie. Jeśli
 | Wywołanie | Działanie lub wartość zwracana | Błędy |
 | --- | --- | --- |
 | `event_subscribe` | Podczas ładowania wtyczki subskrybuje zdarzenie z podanym priorytetem. Wywołuje je `@on`. | `missing_capability`, gdy wtyczce brakuje [dodatkowego uprawnienia](#events-that-need-another-capability) wymaganego przez zdarzenie. `conflict` przy ponownej subskrypcji z tym samym priorytetem. `denied` dla własnego zdarzenia wtyczki. `not_found`, gdy żadna wtyczka nie zdefiniowała takiego zdarzenia. `bad_argument` dla wbudowanego zdarzenia, którego ten serwer nie obsługuje, lub priorytetu wykraczającego poza `Observe`. `wrong_phase` po zakończeniu ładowania. |
+| `event_subscribe_filtered` | Podczas ładowania wtyczki subskrybuje zdarzenie dla bytów spełniających warunki [filtra](#entity-filters). Wywołuje je `@on`, gdy podasz `filter`. | Jak w `event_subscribe`, a także `bad_argument` dla zdarzenia, które nie przyjmuje filtra, oraz `bad_handle` lub `stale_handle` dla filtra, który nie należy do wtyczki. |
 | `event_cancel` | Anuluje bieżące zdarzenie lub cofa anulowanie. | `denied` w funkcji z priorytetem `Observe`, przy zdarzeniu, którego nie można anulować, lub przy próbie cofnięcia sprzeciwu w `"player_break_check"` albo `"block_break_check"`. `wrong_phase` poza funkcją obsługi zdarzenia. |
 | `event_cancelled` | Informuje, czy bieżące zdarzenie jest w tej chwili anulowane. | `wrong_phase` poza funkcją obsługi zdarzenia. |
 | `event_flags` | Zwraca flagi bitowe `EVENT_FLAG_`, które wskazują, czy funkcja obsługi może anulować bieżące zdarzenie lub zmienić pole i czy zdarzenie jest w tej chwili anulowane. | `wrong_phase` poza funkcją obsługi zdarzenia. |
@@ -223,6 +254,7 @@ W jednym ticku serwer wywołuje najwyżej 16 zdarzeń `"status_ping"` i 16 zdarz
 | `"command_preprocess"` | Tak | `player`?, `command`* |
 | `"player_interact_block"` | Tak | `player`, `pos`, `face`, `hand`, `item`? |
 | `"player_interact_entity"` | Tak | `player`, `entity`, `hand` |
+| `"player_attack_block"` | Tak | `player`, `world`, `pos`, `face`, `state`, `item`? |
 | `"player_attack_entity"` | Tak | `player`, `entity` |
 | `"player_boxes_changed"` | Nie | `player`, `world`, `change` |
 | `"player_advancement_awarded"` | Nie | `player`, `advancement`, `criterion` |
@@ -258,6 +290,34 @@ Aby ukryć wiadomość przed wybranymi graczami, wpisz w `excluded_recipients` l
 Zdarzenie `"command_preprocess"` występuje w regionie gracza przed wykonaniem jego polecenia. W przypadku poleceń konsoli występuje w instancji globalnej i nie zawiera pola `player`. Funkcja obsługi przyjmuje `u64` i otrzymuje oba rodzaje wywołań. Z tego tokenu utwórz kontekst do dalszych wywołań. Użyj `RegionCtx { token: token }`, gdy pole `player` jest obecne, a `GlobalCtx { token: token }`, gdy go brakuje. Anulowanie zdarzenia pomija polecenie. Zmiana `command` dla konsoli wymaga uprawnienia `console`. Wpisz polecenie bez początkowego `/`, który wpisuje gracz. Jeśli zmienisz `command` tak, że zaczyna się od `/`, serwer wykona polecenie tylko wtedy, gdy wtyczka zarejestrowała polecenie o takiej nazwie, na przykład `//set`. W przeciwnym razie je pominie.
 
 Interakcje z blokami, przedmiotami i bytami obciążają budżet klienta. Jeśli anulujesz interakcję z blokiem lub bytem, serwer pominie domyślną akcję. W funkcji obsługi `"player_interact_entity"` za pomocą `entity_snapshot` odczytasz dane klikniętego bytu.
+
+Zdarzenie `"player_attack_block"` oznacza kliknięcie bloku lewym przyciskiem myszy. Występuje, zanim cokolwiek stanie się z blokiem, czyli zanim zagra blok dźwiękowy, zaświeci się złoże redstone lub pojawi się pierwsze pęknięcie. Serwer wywołuje je raz za każdym razem, gdy gracz zaczyna uderzać w blok, a nie w każdym ticku kopania. W trybie kreatywnym wywołuje je dla każdego niszczonego bloku. Użyj go w narzędziu, które zaznacza lub sprawdza bloki, albo aby blok dźwiękowy nie zagrał. Aby ochronić blok przed zniszczeniem, anuluj `"player_break_check"` lub użyj [obszaru ochrony](worlds-and-blocks.md#protect-log-and-edit-a-world), ponieważ zmodyfikowany klient może dokończyć kopanie, którego nigdy nie rozpoczął. W trybie kreatywnym zdarzenie występuje również wtedy, gdy gracz trzyma miecz, którym nie można tam niczego zniszczyć. Anulowanie przerywa kopanie. Gracz ponownie otrzymuje blok i jego zawartość, a nikt inny nie widzi pęknięć. Klient gracza rysuje pęknięcia tak długo, jak długo gracz trzyma przycisk, i serwer nie może temu zapobiec. Gdy klient uzna blok za zniszczony, zaczyna od nowa, więc zdarzenie występuje ponownie. Widz oraz gracz w trybie przygodowym, którego narzędzie nie może zniszczyć bloku, wywołują co najwyżej `"player_swing"`.
+
+Przeniesienie gracza poza zasięg bloku w tym samym świecie przerywa uderzenie. Przeniesienie do innego świata następuje dopiero po kliknięciu. Jeśli chcesz przerwać uderzenie, anuluj też zdarzenie.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Text, str_field}
+import std.nbt.{Tag}
+
+@plugin(id: "wand", name: "Wand", version: "0.1.0", api: "1.41")
+pub struct Wand {
+    corner: Corner
+}
+
+// A golden axe marks blocks and breaks none.
+@on("player_attack_block")
+pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let at = e.get<BlockPos>("pos") else return
+    let Tag.Compound(item) = e.fields.find("item") else return
+    let ok(id) = str_field(item, ["id"]) else return
+    if id != some(String("minecraft:golden_axe")) { return }
+    try Event.cancel(ctx, true)
+    try ctx.player_send(player, try Text.plain("Corner at {at.x} {at.y} {at.z}").component(ctx), true)
+}
+```
 
 Klient może wysłać `"player_use_item"` dla każdej z rąk, również wtedy, gdy wcześniejsza interakcja z blokiem lub bytem przekazała akcję do dalszej obsługi. Gracz nie musiał więc celować w powietrze. Sprawdź `hand`, `item` i `sneaking`. Aby wykonać własną akcję i zachować stos przedmiotów, ustaw `handled` na true. Za pomocą `cooldown_ticks` (od 0 do 72000) możesz niezależnie od `handled` ustawić czas odnowienia dla grupy, do której zwykle należy stos. Odliczanie zaczyna się w chwili użycia i zastępuje własny czas odnowienia przedmiotu. Anulowanie ma pierwszeństwo i nie uruchamia odliczania. Zdarzenie nie występuje, gdy ręka jest pusta, gracz jest w trybie widza lub trwa już odnowienie stosu. Te warunki sprawdzają za ciebie [zdolności przedmiotów](inventories.md#item-abilities) w SDK.
 
@@ -347,6 +407,14 @@ Użyj `"player_break_check"`, aby zabezpieczyć blok przed usunięciem, równie�
 
 Do samej obserwacji wystarczy uprawnienie `events`. Funkcja, która może zablokować zniszczenie bloku, potrzebuje też `protect_mining`. Jeśli taka funkcja zakończy się błędem, serwer odmówi zniszczenia bloku. Jeśli po serii błędów serwer wyłączy wtyczkę, wydobywanie pozostanie zablokowane, dopóki nie naprawisz lub nie usuniesz wtyczki i nie uruchomisz ponownie serwera.
 
+Od API 1.47 wtyczka, która niczego nie chroni, może pozwolić na dalsze wydobywanie bez swojej funkcji obsługi, gdy zostanie wyłączona. Służy do tego `required: false`:
+
+```calx
+@on("player_break_check", required: false)
+```
+
+Dopóki wtyczka działa, nieudane wywołanie nadal odrzuca dane zniszczenie bloku. Wartością domyślną jest `true` i wtyczka chroniąca bloki powinna ją zachować. Jeśli wtyczka ma dwie funkcje obsługi o tym samym priorytecie, obie potrzebują `required: false`. Na serwerze starszym niż API 1.47 wydobywanie bez tej funkcji nadal jest zablokowane. Bez atrybutów SDK wywołaj `event_set_required` podczas ładowania.
+
 Podczas kontroli użyj UUID gracza i lokalnej reguły. Możesz odczytać dane lub konfigurację wtyczki. Nie możesz tu wywołać `permission_check`, funkcji ekwipunku ani innych usług.
 
 Aby zlecić wydobycie kolejnego bloku, zadeklaruj `events` i `mine_as_player` w manifeście dla API 1.2. Zasubskrybuj `"player_mined"` w regionie, a `"player_break_result"` globalnie.
@@ -377,7 +445,7 @@ Przekaż od 1 do 1024 różnych wpisów `BreakTarget` z pozycją `pos` i polem `
 
 W kolejce zleceń zbiorczych serwer może pomieścić łącznie 4096 celów. Z nieprawidłowej listy nie przyjmie żadnego. Przetwarzanie poprawnej listy może zająć kilka ticków i zakończyć się tylko częściowym powodzeniem. Dla każdego celu nadal obowiązuje pierwotny limit 200 ticków. Serwer sprawdza też załadowanie chunków, region, zasięg, narzędzie i ochronę.
 
-Wszystkie wtyczki korzystają ze wspólnej kolejki zleceń zbiorczych. Na jednego gracza może w niej czekać jednocześnie do 2048 celów. Serwer po każdym bloku przechodzi do kolejnego gracza, zachowując kolejność zleceń każdego z nich. Wysłanie kilku zleceń nie daje dodatkowych tur. Gdy kolejka jest pełna, odczekaj chwilę i prześlij krótszą listę. Jeśli serwer odrzuci zlecenie, otrzymasz `budget_exceeded` bez identyfikatora zlecenia. Czekanie nie wydłuża pierwotnego terminu.
+Wszystkie wtyczki korzystają ze wspólnej kolejki zleceń zbiorczych. Na jednego gracza może w niej czekać jednocześnie do 2048 celów. Serwer po każdym bloku przechodzi do kolejnego gracza, zachowując kolejność zleceń każdego z nich. Wysłanie kilku zleceń nie daje dodatkowych tur. Gdy kolejka jest pełna, odczekaj chwilę i prześlij krótszą listę. Jeśli serwer odrzuci zlecenie, otrzymasz `budget_exceeded` bez identyfikatora zlecenia. Czekanie nie wydłuża pierwotnego terminu. Zlecenia gracza czekają również wtedy, gdy kopie on inny blok, a kończą się, gdy sam zniszczy blok. Pojedyncze żądania nie czekają.
 
 W każdym ticku serwer przetwarza żądania zniszczenia maksymalnie 32 bloków łącznie dla wszystkich graczy, w tym do 16 pojedynczych żądań. Większe zadania podziel na kilka zleceń. Indeksy celów nadrzędnych obowiązują tylko w obrębie danego zlecenia. Zanim więc przejdziesz do dalszej części gałęzi w kolejnym zleceniu, poczekaj na potwierdzenie `mined`. Wysłanie kolejnych zleceń nie rozpoczyna od nowa odliczania 200 ticków. To wtyczka wybiera sąsiednie bloki do wydobycia.
 
@@ -585,4 +653,4 @@ Wtyczka otrzymuje `"plugin_enabled"` dla innych wtyczek, które zakończą łado
 
 Po zatwierdzeniu przeładowania serwer wysyła `"plugin_disabled"` z polem `reason` ustawionym na `reload`, a następnie `"plugin_enabled"`. Jeśli odrzuci próbę załadowania lub zastąpienia wtyczki, nie wyśle powiadomienia o włączeniu ani przeładowaniu. Gdy wtyczka zostanie wyłączona z powodu błędu, obserwatorzy otrzymają `budget` przy przekroczeniu limitu czasu lub paliwa, a `faults` w przypadku paniki lub zwrócenia statusu błędu. Host dostarcza te powiadomienia poza wywołaniem, które zakończyło się błędem, w następnym ticku lub przed przeładowaniem albo zatrzymaniem serwera. Błąd u odbiorcy zgłosi dopiero po zakończeniu obsługi bieżącego powiadomienia. Przy ostatecznym zatrzymaniu serwer wyładowuje wtyczki w odwrotnej kolejności i wysyła `unload` wyłącznie do nadal działających odbiorców. Podczas przekazywania sesji, które można jeszcze cofnąć, nie wysyła powiadomień o wyładowaniu.
 
-Obecnie wywoływane: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_remove"`, `"entity_spawn"`, `"entity_target"`, `"explosion"`, `"falling_block_land"`, `"game_rule_change"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_hit"`, `"projectile_launch"`, `"recipe_book_place"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`.
+Obecnie wywoływane: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_remove"`, `"entity_spawn"`, `"entity_target"`, `"explosion"`, `"falling_block_land"`, `"game_rule_change"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_hit"`, `"projectile_launch"`, `"recipe_book_place"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`.

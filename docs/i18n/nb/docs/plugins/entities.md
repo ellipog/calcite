@@ -55,6 +55,8 @@ Alle kall som tar en entitet, kan også gi `stale_handle` for en entitet som er 
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Leser entiteten som beskrevet ovenfor. | `stale_handle`, `out_of_region`. |
 | `entities_in_box(world, box)` | Gir spillere i innloggingsrekkefølge, deretter andre entiteter sortert etter entitets-ID. | `out_of_region` hvis en av chunkene i boksen ligger utenfor regionen. `bad_argument` for en boks der hjørnene er byttet om, eller som dekker over 1024 chunker. |
+| `entity_filter(spec)` | Filteret for det `spec` ber om, en sammensatt NBT-tagg med `types`, `type_tag` og `category`, alle valgfrie. Samme `spec` gir alltid samme filter. Kalles av [`@entity_filter`](events.md#entity-filters). | `bad_argument` for en ukjent nøkkel eller kategori eller en verdi av feil type. `bad_layout` for byte som ikke er en sammensatt NBT-tagg. `budget_exceeded` ved mer enn 64 filtre i én plugin. `not_found` etter innlasting for et filter pluginen aldri laget. |
+| `entity_matches(entity, filter)` | Om en entitet, spiller eller ikke, slipper gjennom et filter. | `bad_handle` eller `stale_handle` for et filter som ikke er pluginens. `out_of_region`. |
 | `entity_spawn(world, kind, at, nbt)` | Legger en forespørsel om å summone en entitet i denne regionen i kø, som med `/summon`, og returnerer handlet. `nbt` er en sammensatt NBT-tagg med ekstra data, eller tom. | `denied` for en type som ikke kan summones, eller som ikke er tillatt på vanskelighetsgraden fredelig. `bad_argument` for en posisjon utenfor verdenen eller `nbt` med `Passengers`. `out_of_region`. `wrong_phase` i et `mob_ai`-kall, og i en håndterer for `"player_death"` når spilleren dør mens entitetene kjører ticken sin. |
 | `entity_remove(entity)` | Fjerner en entitet som ikke er en spiller, uten å drepe den eller slippe items. | `denied` for en spiller. `out_of_region`. |
 | `entity_teleport(entity, to)` | Teleporterer en lokal entitet. En spiller som teleporteres ut av regionen, går via barrieren. | `bad_argument` for en posisjon utenfor verdenen eller en vinkel som ikke er endelig. `bad_handle` eller `stale_handle` for verdenen. `denied` i en håndterer for `"player_teleport"`. `out_of_region`. |
@@ -104,10 +106,85 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Den trenger `events` og `world_write`. Nær kanten av en region kan boksen stikke utenfor, og da gir `entities_in_box` feilen `out_of_region`.
 
+## Ordrer til mobs {#mob-orders}
+
+En plugin kan si hva en mob skal gjøre uten å erstatte AI-en. `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` og `mob_attack` virker på alle mobs i regionen fra hendelser, oppgaver og kommandoer. Det krever rettigheten `providers` og en vert fra 1.45. Denne pluginen sender jerngolemer etter en spiller som angriper en annen:
+
+```calx
+import calcite.{AbiError, BlockBox, Entity, RegionCtx, RegistryEntry, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "golemguard", name: "Golem guard", version: "0.1.0", api: "1.45")
+pub struct GolemGuard {
+    attacked: Attacked
+}
+
+const PLAYER: u32 = 128
+
+// Iron golems within 16 blocks go after a player who hits another player. Ones a player built don't.
+@on("player_attack_entity")
+pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let hit = e.get<i64>("entity") else return
+    let victim = try ctx.entity_snapshot(Entity { raw: u64.wrap(hit) })
+    if victim.flags & PLAYER == 0 { return }
+    let world = World { raw: (try ctx.player_location(player)).world }
+    let (x, y, z) = (i32.saturate(victim.x), i32.saturate(victim.y), i32.saturate(victim.z))
+    let box = BlockBox { min_x: x - 16, min_y: y - 16, min_z: z - 16, max_x: x + 16, max_y: y + 16, max_z: z + 16 }
+    for near in try ctx.entities_in_box(world, box) {
+        if near.flags & PLAYER != 0 or try ctx.id_name(RegistryEntry { raw: near.kind }) != "minecraft:iron_golem" { continue }
+        try ctx.mob_set_target(Entity { raw: near.entity }, some(try ctx.player_entity(player)))
+    }
+}
+```
+
+Moben følger en ordre én gang, neste gang den tenker. Målene eller hjernen til moben kjører fortsatt og kan endre sti eller angrepsmål etterpå. Gi ordren på nytt hvis moben skal holde på den. Den siste ordren av hver type teller. Hvis en [`"mob_ai"`-leverandør](providers.md#mob-ai) erstatter typen eller legger et lag rundt den, går ordrene fra `act` foran en ordre av samme type gitt her.
+
+En ordre faller bort hvis moben ikke tenker når det blir dens tur, som med `NoAI`, eller hvis chunken ikke oppdaterer entiteter. Den venter mens `/tick freeze` er på. Det som ikke er en mob, gir `unsupported`. Det gjelder også en enderdrage og en mannequin. En mob i en annen region gir `out_of_region`. Hvilke angrepsmål en mob velger, og hva `mob_attack` kan treffe, er det samme som for [mob-AI](providers.md#mob-ai).
+
 ## Egendefinerte entitetstyper {#custom-entity-types}
 
 En entitetstype som en plugin [registrerer](registries.md), kan spawnes med `entity_spawn` og med `/summon` hvis typen er `summonable`. Entiteten har posisjon, rotasjon, tagger og alt annet entiteter har. Størrelsen bestemmes av typen og kan være 0 × 0. Entiteten blir stående der den er, med mindre typen har en [`physics`-callback](registries.md#callbacks), som flytter den i hver tick. Ved lagring beholdes alle nøkler serveren ikke leser, for eksempel pluginens egne. Er pluginen ikke lastet inn når chunken lastes inn, forkastes den lagrede entiteten slik vanilla forkaster entiteter av ukjent type.
 
 En klient som kjenner den egendefinerte typen gjennom [ID-tilordningen](raw-packets.md#registry-remapping) sin, mottar denne typen. Andre klienter ser vanilla-typen angitt som `template` i `add_entity`, eller ingenting hvis den er utelatt. Uten `modded_clients` må `width`, `height` og `eye_height` være lik verdiene i malen, ellers gir registreringen `bad_argument`. Et egendefinert `data`-felt innenfor oppsettet til malen må bruke samme serialisering på den indeksen. Felt utenfor malen sendes ikke til vanilla-klienter. Ved lagring beholdes den egendefinerte type-ID-en.
+
+### Mobber {#mobs}
+
+En type med nøkkelen `mob` i definisjonen er en mob: en av vanilla sine, med egen type, egne verdier og egen loot. Den går, slåss, formerer seg, får effekter, bruker rustning og lagres som mobben den bygger på.
+
+```calx
+import calcite.attrs.{entity, plugin}
+
+@plugin(id: "brutes", name: "Brutes", version: "0.1.0")
+pub struct Brutes {
+    brute: Brute
+}
+
+@entity("brutes:brute")
+pub struct Brute {
+    pub mob: String = #"{base:'minecraft:zombie',attributes:{'minecraft:max_health':100.0d,'minecraft:scale':1.5d},experience:40,name:'Brute'}"#
+}
+```
+
+`/summon brutes:brute` lager en, og det gjør `entity_spawn` også. `mob` kom med API 1.48. En eldre server laster likevel inn pluginen, men overser `mob` og lager en vanlig entitet. Hvis pluginen din ikke klarer seg med det, sjekker du ved innlasting at `ctx.abi_version()` er minst `0x10030`, altså 1.48.
+
+| Nøkkel i `mob` | Hva den er |
+| --- | --- |
+| `base` | Mobben den bygger på: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow` eller `minecraft:pig`. |
+| `attributes` | Grunnverdier for hvert attributt (standard er de samme som i basen). En mob starter med full helse. `minecraft:scale` gir den en annen størrelse, som vanilla-klienter også viser. Et attributt basen ikke har, eller en verdi utenfor området, blir avvist. |
+| `experience` | Erfaringen den gir når en spiller dreper den, opptil 1 000 000 (standard er det samme som basen). |
+| `name` | Hva den heter når klienten ikke har noen oversettelse av typen. |
+
+Ved siden av `mob` kan en slik type ha `category`, `summonable` og de samme verdiene som basen for `template`, `width`, `height` og `eye_height`. Registrering med en annen nøkkel, også inne i `mob`, gir `bad_argument`.
+
+- **Hva den regnes som:** basen. En jerngolem angriper en som bygger på en zombie, og en landsbyboer den dreper, kan bli en zombielandsbyboer. Den er med i alle entitetstype-tagger basen er med i, og en datapakke kan legge den til i flere.
+- **Selektorer og predikater** går etter dens egen type: `@e[type=zombie]` finner ikke en som bygger på en zombie.
+- **Loot** kommer fra loot-tabellen `<namespace>:entities/<path>` når datapakken til pluginen eller verdenen har den, ellers fra basens.
+- **Den forblir det den er.** Vann, puddersnø og lyn gjør den ikke om til en annen mob, den tilkaller ikke forsterkninger, og den rir ikke på en annen mob når den dukker opp. Den formerer seg bare med sin egen type.
+- **Mobgrensene** teller den i `category` (standard er basens). Den dukker ikke opp av seg selv.
+- **Klienter** ser basen, med mindre de kjenner typen gjennom ID-tilordningen sin.
+
+Attributter lagres med hver mob, så en endret definisjon gjelder bare for dem som lages etterpå.
 
 Se referansen for [entiteter](api/entity.md).

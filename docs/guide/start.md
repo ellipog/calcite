@@ -21,14 +21,14 @@ On Linux, in a terminal:
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-That gets the newest nightly. For the newest stable release, add `-Release` on Windows or `--release` on Linux:
+That gets the newest nightly. For the newest stable release, use the first of these commands on Windows or the second on Linux:
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+irm https://calcitemc.com/install-stable.ps1 | iex
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
 ```
 
 A stable release is for you if you'd rather have a build that has only had fixes for a while than the newest features. [Nightlies and stable releases](#nightlies-and-stable-releases) says how to change your mind later.

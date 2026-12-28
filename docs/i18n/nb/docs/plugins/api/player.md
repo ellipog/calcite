@@ -1278,7 +1278,7 @@ Reserverer framtidige tilbud og sender en forhåndsvisning hvis menyen til samme
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 434 | 1.38 | region, server, live | `world_write` | `raw_packets` | bundet til protokollversjonen |
+| 444 | 1.50 | region, server, live | `world_write` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);

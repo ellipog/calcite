@@ -26,6 +26,10 @@
 /// their budgets, faults, reports and auto-disable go through the same `Guard`.
 module plugin.loader
 
+import plugin.filters.{HeldFilter, KindSet, filter_slot, filterable}
+import plugin.host.{MOB_HANDLE_GENERATION}
+import plugin.abi_v1.{EVENT_PROJECTILE_HIT}
+import plugin.registries.{entry_of}
 import chat.component.{Component}
 import chat.language.{Language}
 import plugin.abi_v1.{EVENT_PLAYER_LEVEL_CHANGE, CALL_KIND_DIALOG, CAP_WHOLE_WORLD, SCOPE_SERVER, CAP_DATA_FOLDER, FEATURE_DATA_FOLDER}
@@ -36,7 +40,7 @@ import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
 import plugin.abi_v1.{EVENT_BLOCK_PHYSICS, EVENT_BLOCK_PLACE, EVENT_BREW, EVENT_BREW_START, EVENT_ITEM_CONSUMED, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TELEPORT, EVENT_PLAYER_USE_ITEM, EVENT_REDSTONE_CHANGE}
 import plugin.abi_v1.{EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_ENTITY_REMOVE}
 import plugin.abi_v1.{EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED}
-import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_COMMAND_PREPROCESS, EVENT_CONFIGURATION_START, EVENT_CRAFT_ITEM, EVENT_DATAPACK_RELOAD, EVENT_INVENTORY_CLICK, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_CHAT, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_LOGIN, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING}
+import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_COMMAND_PREPROCESS, EVENT_CONFIGURATION_START, EVENT_CRAFT_ITEM, EVENT_DATAPACK_RELOAD, EVENT_INVENTORY_CLICK, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_CHAT, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_LOGIN, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING}
 import plugin.abi_v1.{EVENT_PRE_AUTH, EVENT_RESOURCE_PACK_STATUS, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_STATUS_PING, EVENT_TICK_END, EVENT_TICK_START, EVENT_VIRTUAL_INTERACT, EVENT_WEATHER_CHANGE}
 import plugin.async_io.{Completion, IoTape, MemoryTape}
 import plugin.carry.{Carried, rebase}
@@ -74,9 +78,9 @@ import plugin.abi_v1.{Location, Uuid as PluginUuid, Vec3}
 import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
 import plugin.host.{BanChange, CallAside, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, WorldChange, WorldRow}
 import plugin.restore.{RestoreRequest}
-import plugin.host.{Fare, MAX_CALL_EDITS}
+import plugin.host.{Fare, MAX_CALL_EDITS, SPARED_SHIFT}
 import world.edits.{EditJob, JOB_BYTES}
-import world.guards.{GuardSet, Guards}
+import world.guards.{GuardBox, GuardSet, Guards}
 import world.goal_names.{edit_name}
 import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
 import world.brain.{BrainEdit, BrainTable}
@@ -94,12 +98,12 @@ import plugin.packs.{FOLDER as PACKS_FOLDER, Pack as PublishedPack, pack_address
 import plugin.web.{Place as WebPlace, Route}
 import plugin.reload.{MOST_NATIVE_RELOADS, copy_library, forget_copy, lock_run, prune_copies, prune_folders, run_name}
 import plugin.rpc_methods.{RpcMethod}
-import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_FEATURE_TYPES, FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
+import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_FEATURE_TYPES, FEATURE_STORAGE_JOBS, FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_INIT, PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE, PROVIDER_WORLDGEN_OP_SHUTDOWN, PROVIDER_WORLDGEN_OP_SPAWN_POSITION}
 import plugin.abi_v1.{WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_SURFACE_AND_CARVERS}
-import worldgen.custom_features.{FeatureHook, FeatureProvider}
+import worldgen.custom_features.{FeatureHook, FeatureProvider, Placing}
 import worldgen.density.{DensitySource}
-import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
+import worldgen.generator.{StartOutput, StartsResult, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
 import worldgen.worker_cache
 import plugin.native_v1.{table as native_table}
 import plugin.manifest.{Manifest, Version, id_problem, reserved_namespace}
@@ -111,7 +115,8 @@ import plugin.wasm.{EXPORT_ON_CALL, WasmCompiler, WasmConfig, WasmError, WasmIns
 import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_BIOMES, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_TERRAIN}
 import plugin.worldgen.{Generation}
-import plugin.worldgen_selection.{Claim, Claimant, Selection, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_LOCATE, WORLDGEN_SHUTDOWN, WORLDGEN_TARGETS}
+import plugin.worldgen_selection.{Claim, Claimant, Kept, Selection, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_LOCATE, WORLDGEN_SHUTDOWN, WORLDGEN_TARGETS}
+import plugin.block_info.{BlockBook}
 import plugin.block_rules.{RULE_OPS, RULE_RUNS, power_answer, rule_handler}
 import plugin.fluid_rules.{FLUID_OP_MASK, fluid_handler}
 import plugin.combat.{COMBAT_OPS, COMBAT_RUNS, op_handler}
@@ -141,6 +146,7 @@ import std.plugin.{Stop, memory}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 import std.toml
+import storage.generators.{CONFIGS_MAX, GeneratorPin, PinPart, PinProblem, PinnedDimension, compare_pins, pin_problems}
 import storage.pin.{Pin, pin_first, pin_read}
 import world.chunk.{BlockStates, Chunk}
 
@@ -220,6 +226,8 @@ pub struct Settings {
     pub stay_broken: bool = false
     pub game_time: i64 = 0
     pub recovered_data: Shared<Map<String, List<u8>>>? = none
+    /// Which plugins generate each dimension, as the world's folder has it (CAL-3447).
+    pub generators: List<PinnedDimension> = []
     /// What a hot restart's old server carried of the services, which they start from.
     pub carried: Carried? = none
     pub probation: bool = false
@@ -227,7 +235,7 @@ pub struct Settings {
 
 impl Settings {
     pub fn configure_dynamic_worlds(mut self) {
-        self.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
+        self.features |= (1u64 << FEATURE_DYNAMIC_WORLDS) | (1u64 << FEATURE_STORAGE_JOBS)
     }
 }
 
@@ -260,9 +268,19 @@ pub interface Runtime {
     fn unload(mut self, handle: u64)
 }
 
+// A registry reload gives the server and the terrain workers the same state numbers and
+// the same book, so the first block lookup on either makes the tables for both.
+fn bind_terrain(bindings: mut Bindings, updated: TerrainRegistries) {
+    bindings.vanilla = some(updated.vanilla.copy())
+    bindings.items = some(updated.items.copy())
+    bindings.states = some(updated.states.copy())
+    bindings.block_book = updated.block_book.copy()
+    bindings.custom = updated.custom.copy()
+}
+
 pub interface ReloadRegistries {
     fn allowed(self) -> bool
-    fn install(mut self, custom: Shared<PluginRegistries>, previous: PluginRegistries) -> (Shared<Registries>, Shared<ItemCodecs>) ! Problem
+    fn install(mut self, custom: Shared<PluginRegistries>, previous: PluginRegistries) -> Shared<TerrainRegistries> ! Problem
 }
 
 struct RefuseRegistryReload {}
@@ -270,7 +288,7 @@ struct RefuseRegistryReload {}
 impl ReloadRegistries for RefuseRegistryReload {
     fn allowed(self) -> bool { return false }
 
-    fn install(mut self, custom: Shared<PluginRegistries>, previous: PluginRegistries) -> (Shared<Registries>, Shared<ItemCodecs>) ! Problem {
+    fn install(mut self, custom: Shared<PluginRegistries>, previous: PluginRegistries) -> Shared<TerrainRegistries> ! Problem {
         _ = self
         _ = custom
         _ = previous
@@ -443,6 +461,25 @@ pub enum Notice {
     MoreFaults(String, u64)
     /// A protection handler was disabled. Its checks now refuse every break.
     MiningBlocked(String)
+    /// The plugin made part of each new chunk of these dimensions, so no more are made there till
+    /// the server restarts (CAL-3446).
+    GenerationStopped(String, List<String>)
+    /// The plugin generated part of these dimensions' chunks with this version, and doesn't any more, or
+    /// less of them (CAL-3447).
+    GeneratorGone(String, String, List<String>)
+    /// Another plugin replaces what it generated of them: its ID and version, and the other's ID.
+    GeneratorReplaced(String, String, String, List<String>)
+    /// It generates them with another version than before: its ID, that one and the one it has now.
+    GeneratorChanged(String, String, String, List<String>)
+    /// It generated them with a version that the one it has now doesn't go on from: its ID and both
+    /// (CAL-3448).
+    GeneratorUnfit(String, String, String, List<String>)
+    /// It generates part of these dimensions' chunks from now on: its ID and version.
+    GeneratorAdded(String, String, List<String>)
+    /// It offers another config than the one these dimensions keep, which goes on: its ID (CAL-3449).
+    GeneratorConfigKept(String, List<String>)
+    /// The plugins that generate these dimensions' chunks run in another order than before.
+    GeneratorsReordered(List<String>)
     /// The yes of a permissions provider without `session_op` to one of Minecraft's commands didn't count, as
     /// `require-trusted-plugins` is on (D2683): its ID and the command's node. Once per plugin.
     GivenInVain(String, String)
@@ -502,6 +539,8 @@ enum Backend {
 
 /// A plugin the loader found and, where it could, loaded.
 pub struct Plugin {
+    filters: List<HeldFilter> = List<HeldFilter>()
+    event_filters: Map<u32, u32> = Map<u32, u32>()
     pub manifest: Manifest
     pub artifact: Artifact
     pub assets: Assets? = none
@@ -526,6 +565,10 @@ pub struct Plugin {
     worldgen: bool = false
     // The feature types it adds (CAL-2676).
     features: Map<String, Claim> = Map<String, Claim>()
+    // The config it offered for each dimension, `*` for those it didn't name (CAL-3449).
+    configs: Map<String, List<u8>> = Map<String, List<u8>>()
+    // The one a worldgen call was last given, which the next with the same shares.
+    shared_config: Shared<List<u8>>? = none
     // Whether it claimed a mob type's AI (CAL-1568).
     mob_ai: bool = false
     // Whether it claimed combat for a type (CAL-2186).
@@ -537,6 +580,8 @@ pub struct Plugin {
     spawning: Shared<Map<String, Claim>>? = none
     fluid_rules: Shared<Map<String, Claim>>? = none
     trades: bool = false
+    // The dimensions whose new chunks it makes part of.
+    makes_chunks: List<String> = []
     // Whether it claimed a loot table.
     loot: bool = false
     terrain_stops: List<TerrainLease> = []
@@ -565,6 +610,12 @@ fn whole_kind(kind: u32) -> bool {
 }
 
 impl Plugin {
+    fn wanted_by(self, event: u32, priority: u32) -> KindSet? {
+        if self.event_filters.is_empty() { return none }
+        let at = self.event_filters.get(filter_slot(event, priority)) else return none
+        return some(self.filters[usize(at)].kinds.copy())
+    }
+
     // Whether its call of `kind` in `scope` runs in its live instance, whose memory lasts: with the
     // `live` capability, all but those of worldgen, which run on workers, and of raw packets.
     fn keeps_live(self, scope: u32, kind: u32) -> bool {
@@ -829,7 +880,7 @@ fn ahead_in_turn(p: Plugin, bindings: Bindings, input: List<u8>, claim: u64, ms:
     var host = HostBox.new(p.manifest.id.copy(), p.granted, features, p.guard.budgets.limits(false))
     host.restore_targets(targets)
     let services = unsafe { services_at(bindings.services) }
-    let clock = AheadCall { tick: services.value.clock.tick, now_ms: services.value.clock.now_ms }
+    let clock = AheadCall { tick: services.value.clock.tick, now_ms: services.value.clock.now_ms, in_turn: true }
     unsafe { _ = services.into_ptr() }
     let job = AheadJob { at: 0, bindings: ahead_bindings(bindings.copy(), clock), input: input.copy(), claim: claim, until: 0 }
     return run_ahead(mut guard, mut host, mut store, List<u64>(), 0, 0, job, ms)
@@ -1021,6 +1072,8 @@ struct StageInvocation {
     heap: usize = 0
     vanilla: bool = false
     continued_output: List<u8> = []
+    // It was called and failed, whatever a provider around it made of that.
+    failed: bool = false
 }
 
 struct StageAnswer {
@@ -1116,6 +1169,7 @@ impl StageChain {
             err(code) => (code, none, List<LogLine>()),
         } }
         var returned = unsafe { cell.as_ptr().cast<*StageFrame>().read().to_box() }
+        returned.value.calls[i].failed = status < 0
         let bytes = if let outcome = out {
             if outcome.output.is_empty() { returned.value.calls[i].continued_output.copy() } else { outcome.output.copy() }
         } else { [] }
@@ -1127,12 +1181,13 @@ impl StageChain {
         returned.value.calls[i].worker = some(worker)
         let vanilla = returned.value.calls[i].vanilla
         unsafe { _ = returned.into_ptr() }
-        if not ready { return next.run() }
         return some(StageAnswer { status: status, output: StartOutput { id: id, bytes: bytes }, chunk: chunk, vanilla: vanilla })
     }
 }
 
 impl StagePlan {
+    // What the providers came to, none where one of them failed, is disabled or had no memory, as
+    // the chunk can't be made without it (CAL-3446).
     fn run(self) -> StageAnswer? {
         var frame = Box(StageFrame { calls: [], x: self.x, z: self.z, states: self.states.copy(), chunk: self.chunk.copy() })
         // Acquire in loader order, independently of wrapper priority.
@@ -1140,13 +1195,17 @@ impl StagePlan {
         choices.sort_by(|a, b| a.slot.value.plugin.cmp(b.slot.value.plugin))
         for i in 0..choices.len() {
             let choice = choices[i].copy()
-            if choice.pool.account.disabled() { continue }
+            if choice.pool.account.disabled() {
+                self.release(mut frame.value)
+                return none
+            }
             var permits = choice.pool.permits.value.share()
             var back = permits.sender()
             let active = permits.wait()!
             if not active or choice.pool.account.disabled() {
                 back.send(active)
-                continue
+                self.release(mut frame.value)
+                return none
             }
             let slot = choice.slot.copy()
             let guard = Guard.new(slot.value.id.copy(), slot.value.budgets, slot.value.limit, slot.value.seconds, native: slot.value.native())
@@ -1201,8 +1260,9 @@ impl StagePlan {
         let answer = chain.run()
         let cell: [u64; 1] = [addr]
         var finished = unsafe { cell.as_ptr().cast<*StageFrame>().read().to_box() }
+        let failed = finished.value.calls.any(|c| c.failed)
         self.release(mut finished.value)
-        return answer
+        return if failed { none } else { answer }
     }
 
     fn release(self, frame: mut StageFrame) {
@@ -1236,6 +1296,57 @@ impl StagePlan {
     }
 }
 
+// Makes nothing, for a dimension opened again after a plugin that makes part of its chunks was
+// disabled (CAL-3446).
+struct StoppedTerrain {}
+
+impl TerrainProvider for StoppedTerrain {
+    fn batch(self, opening: bool) { _ = opening }
+    fn queue(self, joining: bool) { _ = joining }
+    fn draining(self) -> bool { return false }
+    fn active(self) -> bool { return true }
+    fn capacity(self) -> bool { return true }
+    fn frozen(self) -> bool { return true }
+    fn claims_starts(self) -> bool { return true }
+    fn claims_biomes(self) -> bool { return true }
+
+    fn claims_chunk_stage(self, stage: u32) -> bool {
+        _ = stage
+        return true
+    }
+
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, density: DensitySource?, registries: TerrainRegistries?) -> TerrainResult {
+        _ = (x, z)
+        _ = states
+        _ = chunk
+        _ = density
+        _ = registries
+        return TerrainResult.Unavailable
+    }
+
+    fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>, registries: TerrainRegistries?, density: DensitySource?) -> StartsResult {
+        _ = (x, z)
+        _ = states
+        _ = chunk
+        _ = vanilla
+        _ = density
+        _ = registries
+        return StartsResult.Unavailable
+    }
+
+    fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
+        _ = source
+        return self.replace(x, z, states, mut chunk, density, registries)
+    }
+
+    fn replace_chunk_stage(self, stage: u32, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, vanilla: mut bool, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
+        _ = stage
+        _ = source
+        vanilla = false
+        return self.replace(x, z, states, mut chunk, density, registries)
+    }
+}
+
 impl TerrainProvider for TerrainChain {
     fn worker_cache(self) -> bool {
         for group in [self.choices.copy(), self.starts.copy(), self.biomes.copy(), self.terrain.copy(), self.surface.copy(), self.features.copy(), self.initial_mobs.copy()] {
@@ -1266,37 +1377,35 @@ impl TerrainProvider for TerrainChain {
         return false
     }
 
+    // A disabled provider's claims still stand, as what it makes can't be made without it.
     fn active(self) -> bool {
-        for choice in self.choices {
-            if not choice.pool.account.disabled() { return true }
+        return not self.choices.is_empty()
+    }
+
+    fn frozen(self) -> bool {
+        for group in [self.starts.copy(), self.biomes.copy(), self.terrain.copy(), self.surface.copy(), self.features.copy(), self.initial_mobs.copy()] {
+            if group.any(|c| c.pool.account.disabled()) { return true }
         }
-        return false
+        return not self.choices.is_empty() and self.choices[0].pool.account.disabled()
     }
 
     fn claims_starts(self) -> bool {
-        for choice in self.starts {
-            if not choice.pool.account.disabled() { return true }
-        }
-        return false
+        return not self.starts.is_empty()
     }
 
-    fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>, registries: TerrainRegistries?, density: DensitySource?) -> StartOutput? {
+    fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>, registries: TerrainRegistries?, density: DensitySource?) -> StartsResult {
+        if self.starts.is_empty() { return StartsResult.Vanilla }
         let chain = StagePlan { choices: self.starts.copy(), x: x, z: z, states: states.copy(), chunk: chunk.copy(), vanilla: vanilla.copy(), registries: registries.copy(), density: density.copy() }
-        let answer = chain.run() else return none
-        if answer.status >= 0 and answer.output.bytes == vanilla { return none }
-        if answer.status < 0 {
-            if answer.vanilla { return none }
-            return some(StartOutput { id: answer.output.id.copy(), bytes: [], rejected: some("provider returned status {answer.status}") })
-        }
-        return some(answer.output)
+        let answer = chain.run() else return StartsResult.Unavailable
+        return if answer.output.bytes == vanilla { StartsResult.Vanilla } else { StartsResult.Replaced(answer.output) }
     }
 
     fn claims_biomes(self) -> bool {
-        return self.biomes.any(|choice| not choice.pool.account.disabled())
+        return not self.biomes.is_empty()
     }
 
     fn claims_chunk_stage(self, stage: u32) -> bool {
-        return self.chunk_stage(stage).any(|c| not c.pool.account.disabled())
+        return not self.chunk_stage(stage).is_empty()
     }
 
     fn replace_chunk_stage(self, stage: u32, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, vanilla: mut bool, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
@@ -1304,9 +1413,8 @@ impl TerrainProvider for TerrainChain {
         let choices = self.chunk_stage(stage)
         if choices.is_empty() { return TerrainResult.Vanilla }
         let chain = StagePlan { choices: choices, x: x, z: z, states: states.copy(), chunk: source.copy(), vanilla: [], base: some(chunk.copy()), registries: registries.copy(), density: density.copy() }
-        let answer = chain.run() else return TerrainResult.Vanilla
-        if answer.status < 0 and answer.vanilla { return TerrainResult.Vanilla }
-        let next = if answer.status < 0 { source.copy() } else { answer.chunk.copy() }
+        let answer = chain.run() else return TerrainResult.Unavailable
+        let next = answer.chunk.copy()
         if answer.vanilla and next.same_as(chunk) and next.terrain_edits == none { return TerrainResult.Vanilla }
         vanilla = answer.vanilla
         chunk = next
@@ -1314,10 +1422,10 @@ impl TerrainProvider for TerrainChain {
     }
 
     fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
+        if self.biomes.is_empty() { return TerrainResult.Vanilla }
         let chain = StagePlan { choices: self.biomes.copy(), x: x, z: z, states: states.copy(), chunk: source.copy(), vanilla: [], base: some(chunk.copy()), registries: registries.copy(), density: density.copy() }
-        let answer = chain.run() else return TerrainResult.Vanilla
-        if answer.status < 0 and answer.vanilla { return TerrainResult.Vanilla }
-        chunk = if answer.status < 0 { source.copy() } else { answer.chunk.copy() }
+        let answer = chain.run() else return TerrainResult.Unavailable
+        chunk = answer.chunk.copy()
         return TerrainResult.Replaced(answer.output.id.copy())
     }
 
@@ -1328,39 +1436,39 @@ impl TerrainProvider for TerrainChain {
 
 impl TerrainChain {
     fn run(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
-        for choice in self.choices {
-            if choice.pool.account.disabled() { continue }
-            var permits = choice.pool.permits.value.share()
-            var back = permits.sender()
-            let active = permits.wait()!
-            if not active or choice.pool.account.disabled() {
-                back.send(active)
-                continue
-            }
-            // GenRun catches host panics without dropping locals. Return the
-            // permit before propagating one to the generator's normal retry.
-            // Only a native stage took a scratch heap to give back.
-            let native = choice.slot.value.native()
-            let result = match isolate(|| choice.slot.value.run_stage(choice, self.scratch, x, z, states, chunk, registries, density)) {
-                ok(generated) => generated,
-                err(p) => {
-                    if native { self.scratch.release() }
-                    back.send(true)
-                    panic(p.message)
-                },
-            }
-            let (status, generated, _) = result else {
-                choice.pool.account.heap_unavailable()
-                back.send(true)
-                return TerrainResult.Unavailable
-            }
-            if native { self.scratch.release() }
-            back.send(true)
-            if status < 0 { return TerrainResult.Vanilla }
-            chunk = generated
-            return TerrainResult.Replaced(choice.slot.value.id.copy())
+        // Only the claim that won makes terrain. The next one doesn't take over from it (CAL-3446).
+        if self.choices.is_empty() { return TerrainResult.Vanilla }
+        let choice = self.choices[0].copy()
+        if choice.pool.account.disabled() { return TerrainResult.Unavailable }
+        var permits = choice.pool.permits.value.share()
+        var back = permits.sender()
+        let active = permits.wait()!
+        if not active or choice.pool.account.disabled() {
+            back.send(active)
+            return TerrainResult.Unavailable
         }
-        return TerrainResult.Vanilla
+        // GenRun catches host panics without dropping locals. Return the
+        // permit before propagating one to the generator's normal retry.
+        // Only a native stage took a scratch heap to give back.
+        let native = choice.slot.value.native()
+        let result = match isolate(|| choice.slot.value.run_stage(choice, self.scratch, x, z, states, chunk, registries, density)) {
+            ok(generated) => generated,
+            err(p) => {
+                if native { self.scratch.release() }
+                back.send(true)
+                panic(p.message)
+            },
+        }
+        let (status, generated, _) = result else {
+            choice.pool.account.heap_unavailable()
+            back.send(true)
+            return TerrainResult.Unavailable
+        }
+        if native { self.scratch.release() }
+        back.send(true)
+        if status < 0 { return TerrainResult.Unavailable }
+        chunk = generated
+        return TerrainResult.Replaced(choice.slot.value.id.copy())
     }
 }
 
@@ -1390,36 +1498,43 @@ impl FeatureProvider for FeatureChain {
         return self.types.contains(kind)
     }
 
-    fn place(self, kind: String, input: List<u8>, site: u64) -> bool {
-        let choices = self.types.find(kind) else return false
-        for choice in choices {
-            if choice.pool.account.disabled() { continue }
-            var permits = choice.pool.permits.value.share()
-            var back = permits.sender()
-            let active = permits.wait()!
-            if not active or choice.pool.account.disabled() {
-                back.send(active)
-                continue
-            }
-            // As `TerrainChain.run` gives back what it holds before a panic goes on.
-            let native = choice.slot.value.native()
-            let placed = match isolate(|| choice.slot.value.place_feature(self.scratch, input, site, self.quiet)) {
-                ok(p) => p,
-                err(p) => {
-                    if native { self.scratch.release() }
-                    back.send(true)
-                    panic(p.message)
-                },
-            }
-            if placed == none {
-                choice.pool.account.heap_unavailable()
-            } else if native {
-                self.scratch.release()
-            }
-            back.send(true)
-            return placed ?? false
+    fn frozen(self) -> bool {
+        for (_, choices) in self.types {
+            if not choices.is_empty() and choices[0].pool.account.disabled() { return true }
         }
         return false
+    }
+
+    fn place(self, kind: String, input: List<u8>, site: u64) -> Placing {
+        let choices = self.types.find(kind) else return Placing.Nothing
+        if choices.is_empty() { return Placing.Nothing }
+        // As in `TerrainChain.run`, only the claim that won places it.
+        let choice = choices[0].copy()
+        if choice.pool.account.disabled() { return Placing.Failed }
+        var permits = choice.pool.permits.value.share()
+        var back = permits.sender()
+        let active = permits.wait()!
+        if not active or choice.pool.account.disabled() {
+            back.send(active)
+            return Placing.Failed
+        }
+        // As `TerrainChain.run` gives back what it holds before a panic goes on.
+        let native = choice.slot.value.native()
+        let placed = match isolate(|| choice.slot.value.place_feature(self.scratch, input, site, self.quiet)) {
+            ok(p) => p,
+            err(p) => {
+                if native { self.scratch.release() }
+                back.send(true)
+                panic(p.message)
+            },
+        }
+        if placed == none {
+            choice.pool.account.heap_unavailable()
+        } else if native {
+            self.scratch.release()
+        }
+        back.send(true)
+        return placed ?? Placing.Failed
     }
 }
 
@@ -1686,7 +1801,7 @@ impl Plugin {
             limit: i32.wrap(self.guard.fault_limit()), seconds: settings.fault_window_seconds, reports: self.guard.reports.copy(),
             reports_out: self.guard.reports_out.copy(),
             deadline_watch: self.guard.deadline_watch.copy(),
-            vanilla: b.vanilla, items: b.items, states: b.states, custom: b.custom, worlds: b.worlds, plugin: b.plugin, info: info, seed: seed, targets: targets,
+            vanilla: b.vanilla, items: b.items, states: b.states, block_book: b.block_book, custom: b.custom, worlds: b.worlds, config: b.worldgen_config, plugin: b.plugin, info: info, seed: seed, targets: targets,
         })
     }
 
@@ -1745,8 +1860,10 @@ pub struct TerrainSlot {
     vanilla: Shared<Registries>?
     items: Shared<ItemCodecs>? = none
     states: Shared<StateCodec>? = none
+    block_book: BlockBook? = none
     custom: Shared<PluginRegistries>
     worlds: Shared<List<(u64, String)>>?
+    config: Shared<List<u8>>?
     plugin: u32
     info: StageInfo
     seed: i64
@@ -1821,10 +1938,9 @@ impl TerrainSlot {
         return some((if out.fault != none { STATUS_SERVICE_FAILED } else { out.code() }, candidate, out.output.copy()))
     }
 
-    // Has the plugin place a feature, given `input`, in the site at `site`: whether it placed
-    // anything, none where there's no heap or store for the call. `quiet`, it's stopped by its fuel
-    // alone and counted nowhere.
-    fn place_feature(self, scratch: TerrainScratch, input: List<u8>, site: u64, quiet: bool) -> bool? {
+    // Has the plugin place a feature, given `input`, in the site at `site`, or none where there's no
+    // heap or store for the call. `quiet`, it's stopped by its fuel alone and counted nowhere.
+    fn place_feature(self, scratch: TerrainScratch, input: List<u8>, site: u64, quiet: bool) -> Placing? {
         let acquired = if self.native() { scratch.acquire(self) } else { Guard.new(self.id.copy(), self.budgets, self.limit, self.seconds, native: false) }
         let guard = acquired else return none
         var worker = self.worker(guard, none, none)
@@ -1836,7 +1952,7 @@ impl TerrainSlot {
         }
         let (out, logs) = match worker.place_feature(input, site) {
             ok(result) => result,
-            err(code) => return if code == STORE_UNAVAILABLE { none } else { some(false) },
+            err(code) => return if code == STORE_UNAVAILABLE { none } else { some(Placing.Failed) },
         }
         let answer = worker.host.output()
         let placed = not answer.is_empty() and answer[0] == 1
@@ -1844,7 +1960,8 @@ impl TerrainSlot {
             let at = if input.len() >= 16 { (i32.wrap(u32_le(input, 4)) >> 4, i32.wrap(u32_le(input, 12)) >> 4) } else { (0, 0) }
             self.account.publish(out, StageReport { world: self.info.world, x: at.0, z: at.1, logs: logs, fault: out.fault.copy() }, heap: worker.guard.heap_peak())
         }
-        return some(placed and out.fault == none and out.code() >= 0)
+        if out.fault != none or out.code() < 0 { return some(Placing.Failed) }
+        return some(if placed { Placing.Placed } else { Placing.Nothing })
     }
 
     fn worker(self, given: own Guard, registries: TerrainRegistries?, density: DensitySource?) -> TerrainWorker {
@@ -1863,17 +1980,16 @@ impl TerrainSlot {
         let words = if self.native() { native_table(host.addr(), self.features) } else { List<u64>() }
         var bindings = Bindings.empty(none)
         if let updated = registries {
-            bindings.vanilla = some(updated.vanilla.copy())
-            bindings.items = some(updated.items.copy())
-            bindings.states = some(updated.states.copy())
-            bindings.custom = updated.custom.copy()
+            bind_terrain(mut bindings, updated)
         } else {
             bindings.vanilla = self.vanilla.copy()
             bindings.items = self.items.copy()
             bindings.states = self.states.copy()
+            bindings.block_book = self.block_book.copy()
             bindings.custom = self.custom.copy()
         }
         bindings.worlds = self.worlds.copy()
+        bindings.worldgen_config = self.config.copy()
         bindings.plugin = self.plugin
         return TerrainWorker { account: self.account.copy(), claim: self.claim, info: self.info, seed: self.seed, bindings: bindings, density: density.copy(), runner: self.runner.copy(), guard: guard, host: host, table: words }
     }
@@ -1901,6 +2017,7 @@ impl TerrainWorker {
         }
         var bindings = Bindings.empty(none)
         bindings.terrain_lifecycle = true
+        bindings.worldgen_config = self.bindings.worldgen_config.copy()
         let state = self.host.attach(bindings)
         let len = u32.wrap(input.len())
         let token = self.host.begin_worker(SCOPE_WORLDGEN, input, serial).raw
@@ -1924,13 +2041,13 @@ impl TerrainWorker {
         return (out, self.host.take_logs())
     }
 
-    fn run_native(mut self, handler: str, state: u64, token: u64, len: u32, init_clock: u64 = 0) -> Outcome {
+    fn run_native(mut self, handler: str, state: u64, token: u64, len: u32, clock: u64 = 0) -> Outcome {
         let (setter, entry) = self.native_call()
         let target = self.claim.raw
         let at = unsafe { u64(self.table.as_ptr().addr()) }
         return self.guard.run(handler, Budget.Worldgen, true, || {
             if set_table(setter, at) == 0 { STATUS_STALE_HANDLE } else { run_call(entry, token, CALL_KIND_PROVIDER, target, len) }
-        }, state, service_clock: init_clock)
+        }, state, service_clock: clock)
     }
     // A WASM plugin's stores, none for a native plugin's stage.
     fn stores(self) -> WasmStores? {
@@ -1975,6 +2092,9 @@ impl TerrainWorker {
         let handler = "feature.place"
         var bindings = self.bindings.copy()
         bindings.feature_site = site
+        var cells: [u64; 5] = [0; 5]
+        let clock = unsafe { u64(cells.as_mut_ptr().addr()) }
+        bindings.folder_clock = clock
         let state = self.host.attach(bindings)
         let len = u32.wrap(input.len())
         let token = self.host.begin_worker(SCOPE_WORLDGEN, input, self.account.next_invocation()).raw
@@ -1982,7 +2102,7 @@ impl TerrainWorker {
             match stores.take() {
                 ok(some(inst)) => {
                     var ready = inst
-                    let called = wasm_worker_call(mut self.guard, self.host.wasm_host(), mut ready, state, token, self.claim.raw, len, String(handler))
+                    let called = wasm_worker_call_with_clock(mut self.guard, self.host.wasm_host(), mut ready, state, token, self.claim.raw, len, String(handler), clock)
                     stores.give(ready)
                     called
                 },
@@ -1993,7 +2113,7 @@ impl TerrainWorker {
                 err(e) => unmade_store(mut self.guard, e),
             }
         } else {
-            self.run_native(handler, state, token, len)
+            self.run_native(handler, state, token, len, clock)
         }
         self.host.end()
         return (out, self.host.take_logs())
@@ -2003,12 +2123,16 @@ impl TerrainWorker {
         if self.stopped() { fail STATUS_STALE_HANDLE }
         let serial = self.account.next_invocation()
         var reserved: WasmInstance? = none
-        let (out, logs) = try self.run_ready(x, z, states, mut chunk, serial, mut reserved)
+        var cells: [u64; 5] = [0; 5]
+        let clock = unsafe { u64(cells.as_mut_ptr().addr()) }
+        let (out, logs) = try self.run_ready(x, z, states, mut chunk, serial, mut reserved, clock)
         if out.fault == none and out.code() >= 0 and self.stopped() { fail STATUS_STALE_HANDLE }
         return (out, logs)
     }
 
-    fn run_ready(mut self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, serial: u64, reserved: mut WasmInstance?, init_clock: u64 = 0) -> (Outcome, List<LogLine>) ! i32 {
+    // `clock` is a service clock's five cells. The time of a wrapped provider's `init` is kept off it,
+    // and that of making the block tables (CAL-3562).
+    fn run_ready(mut self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, serial: u64, reserved: mut WasmInstance?, clock: u64) -> (Outcome, List<LogLine>) ! i32 {
         var info = self.info
         info.chunk_x = x
         info.chunk_z = z
@@ -2018,6 +2142,7 @@ impl TerrainWorker {
         generation.seed_stage(self.seed, self.guard.id)
         bindings.generation = some(Shared(generation))
         bindings.worldgen_raw_seed = some(self.seed)
+        bindings.folder_clock = clock
         let target = self.claim.raw
         let state = self.host.attach(bindings)
         var input = List<u8>()
@@ -2026,13 +2151,13 @@ impl TerrainWorker {
         let len = u32.wrap(input.len())
         let token = self.host.begin_worker(SCOPE_WORLDGEN, input, serial).raw
         var out = if let inst = mut reserved {
-            wasm_worker_call_with_clock(mut self.guard, self.host.wasm_host(), mut inst, state, token, target, len, String("worldgen.stage"), init_clock)
+            wasm_worker_call_with_clock(mut self.guard, self.host.wasm_host(), mut inst, state, token, target, len, String("worldgen.stage"), clock)
         } else if let stores = self.stores() {
             let api = self.host.wasm_host()
             match stores.take() {
                 ok(some(inst)) => {
                     var ready = inst
-                    let called = wasm_worker_call(mut self.guard, api, mut ready, state, token, target, len, String("worldgen.stage"))
+                    let called = wasm_worker_call_with_clock(mut self.guard, api, mut ready, state, token, target, len, String("worldgen.stage"), clock)
                     stores.give(ready)
                     called
                 },
@@ -2046,7 +2171,7 @@ impl TerrainWorker {
                 },
             }
         } else {
-            self.run_native("worldgen.stage", state, token, len, init_clock)
+            self.run_native("worldgen.stage", state, token, len, clock)
         }
         if out.fault == none and out.code() >= 0 and info.stage == WORLDGEN_STAGE_STRUCTURE_STARTS {
             out.output = self.host.output()
@@ -3799,13 +3924,15 @@ impl MiningQueue {
         return (4096usize - self.queued).min(2048usize - used)
     }
 
-    fn push(mut self, owner: usize, epoch: u64, request: MineRequest, queued_tick: u64 = 0) {
+    fn push(mut self, owner: usize, epoch: u64, request: MineRequest, queued_tick: u64 = 0, front: bool = false) {
         let player = request.player
         if not self.lanes.contains(player) {
             self.lanes.insert(player, Deque<(usize, u64, MineRequest, u64)>())
             self.turns.push_last(player)
         }
-        self.lanes[player].push_last((owner, epoch, request, queued_tick))
+        let entry = (owner, epoch, request, queued_tick)
+        if front { self.lanes[player].push_first(entry) }
+        else { self.lanes[player].push_last(entry) }
         self.queued += 1
     }
 
@@ -3824,20 +3951,10 @@ impl MiningQueue {
     fn pop_eligible(mut self, current_tick: u64) -> (usize, u64, MineRequest)? {
         let count = self.turns.len()
         for _ in 0..count {
-            let player = self.turns.pop_first()!
-            let front = self.lanes[player].first()!
-            if front.3 == current_tick {
-                self.turns.push_last(player)
-                continue
-            }
-            let (owner, epoch, request, _) = self.lanes[player].pop_first()!
-            self.queued -= 1
-            if self.lanes[player].is_empty() {
-                _ = self.lanes.remove(player)
-            } else {
-                self.turns.push_last(player)
-            }
-            return some((owner, epoch, request))
+            let player = self.turns.first()!
+            if self.lanes[player].first()!.3 != current_tick { return some(self.pop()) }
+            _ = self.turns.pop_first()
+            self.turns.push_last(player)
         }
         return none
     }
@@ -3928,6 +4045,19 @@ fn mining_queue_evicts_player_lane_and_skips_same_tick_entries() {
 }
 
 @test
+fn a_host_that_takes_over_has_each_world_looked_at_again() {
+    let set = GuardSet { boxes: [GuardBox { min_x: 0, min_y: 0, min_z: 0, max_x: 9, max_y: 9, max_z: 9, deny: 16 }] }
+    var (old, next) = (PluginHost.empty(), PluginHost.empty())
+    // Both have changed what's in each world as often.
+    for world in 1u64..3u64 {
+        old.guard(String("one"), world, set)
+        next.guard(String("two"), world, set)
+    }
+    next.adopt_protection(old)
+    for world in 1u64..3u64 { assert(next.protected_as(world) > old.protected_as(2), "world {world}") }
+}
+
+@test
 fn mining_turns_cross_ticks_and_keep_the_next_player_on_reload() {
     var host = PluginHost.empty()
     var request = MineRequest { player: 1, world: 1, pos: BlockPos {}, expected: 1, origin: 1, request: 0, batch: 1, count: 1 }
@@ -3937,14 +4067,13 @@ fn mining_turns_cross_ticks_and_keep_the_next_player_on_reload() {
         host.batch_mines.push(0, 2, request)
     }
     host.new_tick()
-    assert(host.ready_mines.len() == 32)
-    for i in 0..32usize { assert(host.ready_mines[i].2.player == u64(i) + 1) }
-    host.ready_mines.clear()
+    for i in 0..32usize { assert(host.pop_eligible_batch()!.2.player == u64(i) + 1) }
     host.discard_mining(0, 1)
     assert(host.batch_mines.queued == 40)
     host.new_tick()
     for i in 0..32usize {
-        assert(host.ready_mines[i].1 == 2 and host.ready_mines[i].2.player == (u64(i) + 32) % 40 + 1)
+        let (_, epoch, next) = host.pop_eligible_batch()!
+        assert(epoch == 2 and next.player == (u64(i) + 32) % 40 + 1)
     }
     host.discard_mining(0, 2)
     assert(host.ready_mines.is_empty() and host.batch_mines.queued == 0)
@@ -4060,6 +4189,9 @@ pub struct PluginHost {
     pub worldgen_conflicts: List<Notice> = []
     generation_policy: Selection = Selection()
     stage_claims: List<(usize, String, StageClaim)> = []
+    // The claims of the plugins disabled since, for a dimension opened after.
+    lost_claims: List<Claimant> = []
+    lost_stages: List<(usize, String, StageClaim)> = []
     pub mob_ai_conflicts: List<Notice> = []
     // Which plugin runs each claimed mob type's AI, and how many claims it last chose among.
     mob_policy: Selection = Selection()
@@ -4112,6 +4244,8 @@ pub struct PluginHost {
     plugin_subs: Shared<Map<u32, List<(usize, u32)>>> = Shared(Map<u32, List<(usize, u32)>>())
     /// The built-in events an enabled plugin subscribes to (D2315).
     pub hooks: ActiveHooks = ActiveHooks()
+    // Whether a filter hasn't been worked out against the server's registries yet.
+    filters_new: bool = false
     pub bindings: Bindings
     // The server's language, for the services' `text_plain`, once it's read.
     language: Language? = none
@@ -4164,10 +4298,12 @@ pub struct PluginHost {
     pub restore_results: List<(usize, u64, List<u8>, u32?)> = []
     pub restores_in_hand: usize = 0
     // Each world's guards and who watches its changes, by plugin and world: what of it, and the
-    // first change not read yet. `protection` counts how often either changed.
+    // first change not read yet. `protection` counts how often any of it changed, and `protected` has
+    // that count as each world's last did.
     pub guards: Map<u64, Shared<Guards>> = Map<u64, Shared<Guards>>()
     pub watches: Map<(String, u64), (u32, i64)> = Map<(String, u64), (u32, i64)>()
-    pub protection: u64 = 0
+    protection: u64 = 0
+    protected: Map<u64, u64> = Map<u64, u64>()
     /// The worlds whose guards changed since they were saved, and which plugin has set its own.
     pub guards_changed: Set<u64> = Set<u64>()
     guards_given: Set<(String, u64)> = Set<(String, u64)>()
@@ -4217,7 +4353,7 @@ pub struct PluginHost {
     // The address of that call's `ServiceFrame`, 0 where it has none: whose services and plugin events
     // it's in now.
     living_frame: u64 = 0
-    // Whether that call was lent `bindings` themselves, as `invoke_live` lends them.
+    // Whether that call was lent `bindings` themselves, as `invoke_lent` lends them.
     living_lent: bool = false
     // While they do: what's that call's alone, the client it's charged to and the fuel it had left.
     aside: List<(CallAside, u64, i64)> = []
@@ -4271,9 +4407,11 @@ pub struct PluginHost {
     deadline_watch: Shared<DeadlineWatch>? = none
 }
 
-// Observe-only handlers cannot stop a break, including when they fail.
+// Whether breaks stop with a plugin subscribed at `mask`, once it's disabled. Observe-only
+// handlers cannot stop a break, including when they fail, and a plugin can say of its others that
+// breaks go on without them (CAL-3444).
 fn mining_guard(mask: u32) -> bool {
-    return mask & ((1u32 << PRIORITY_OBSERVE) - 1) != 0
+    return mask & ~(mask >> SPARED_SHIFT) & ((1u32 << PRIORITY_OBSERVE) - 1) != 0
 }
 
 fn mining_check(event: u32) -> bool {
@@ -4297,7 +4435,7 @@ fn seal_safe_event(event: u32) -> bool {
         EVENT_STATUS_PING | EVENT_PRE_AUTH | EVENT_CONFIGURATION_START | EVENT_PLAYER_LOGIN | EVENT_RESOURCE_PACK_STATUS => true,
         EVENT_PLAYER_JOIN | EVENT_PLAYER_QUIT | EVENT_HOT_RESTART_ADOPT | EVENT_PLAYER_RESPAWN => true,
         EVENT_PLAYER_MOVE | EVENT_PLAYER_MOVE_BLOCK | EVENT_PLAYER_CHAT | EVENT_COMMAND_PREPROCESS | EVENT_TAB_COMPLETE => true,
-        EVENT_PLAYER_INTERACT_BLOCK | EVENT_PLAYER_INTERACT_ENTITY | EVENT_VIRTUAL_INTERACT | EVENT_PLAYER_SWING | EVENT_PLAYER_SLOT_CHANGE => true,
+        EVENT_PLAYER_INTERACT_BLOCK | EVENT_PLAYER_ATTACK_BLOCK | EVENT_PLAYER_INTERACT_ENTITY | EVENT_VIRTUAL_INTERACT | EVENT_PLAYER_SWING | EVENT_PLAYER_SLOT_CHANGE => true,
         EVENT_PLAYER_USE_ITEM | EVENT_PLAYER_CRAFTED | EVENT_PLAYER_BREAK_RESULT | EVENT_PLAYER_EFFECT_REMOVED | EVENT_PLAYER_LEVEL_CHANGE => true,
         EVENT_BLOCK_PLACE | EVENT_PISTON_MOVE | EVENT_BREW | EVENT_BREW_START => true,
         EVENT_ITEM_DROP | EVENT_ITEM_PICKUP | EVENT_ITEM_PICKUP_COMMITTED | EVENT_ITEM_CONSUMED => true,
@@ -4524,6 +4662,7 @@ impl PluginHost {
             var compiled = if c.foreign { ready.modules.remove(c.artifact.hash.copy()) } else { none }
             if host.load_one(mut c, policy, mut tape, compiled.take()) {
                 let slot = host.plugins.len() - 1
+                host.rebuild_filters()
                 host.queue_change(slot, PluginChange.Enabled)
                 host.publish_changes(true)
                 continue
@@ -4829,8 +4968,10 @@ impl PluginHost {
         }
         let token = self.begin_service_call(id, SCOPE_GLOBAL, true, [])
         self.bindings.local_identity_allowed = p.trusted and not self.settings.local_identity_provider.is_empty() and p.manifest.id == self.settings.local_identity_provider
+        self.bindings.worldgen_kept = some(Shared(self.kept_configs(id)))
         var out = invoke(mut p, mut self.runtimes, self.bindings, String("on_load"), SLOT_LOAD, Entry.Load, SCOPE_GLOBAL, true, Budget.Load, 0, 0, [])
         self.bindings.local_identity_allowed = false
+        self.bindings.worldgen_kept = none
         self.end_service_call(token, mut out)
         p.load_micros = out.micros
         self.drain_logs(mut p)
@@ -4853,7 +4994,11 @@ impl PluginHost {
             if let registration = out.effects.load.take() {
                 p.permission_priority = registration.permission_priority
                 p.storage = registration.storage.copy()
+                p.filters = registration.filters.copy()
+                p.event_filters = registration.event_filters.copy()
+                if not p.filters.is_empty() { self.filters_new = true }
                 p.features = registration.features.copy()
+                p.configs = registration.worldgen_configs.copy()
                 p.worldgen = not registration.worldgen.is_empty() or not registration.worldgen_stages.is_empty() or not p.features.is_empty()
                 if not registration.worldgen.is_empty() {
                     self.generation_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.worldgen.copy() })
@@ -5000,12 +5145,269 @@ impl PluginHost {
     }
 
     fn select_worldgen(mut self) {
+        self.keep_makers()
         let valid = match provider_override(self.settings.dir, "worldgen") {
             ok(some(value)) => self.generation_policy.configure(value),
             ok(none) => true,
             err(_) => false,
         }
         self.resolve_worldgen(valid)
+    }
+
+    // Has each stage's replacement in chunks the world has go on before another plugin's.
+    fn keep_makers(mut self) {
+        var kept = Kept()
+        for one in self.settings.generators {
+            for pin in one.pins {
+                let PinPart.Stage(stage) = pin.kind else continue
+                if not pin.wrap { kept.keep(stage, one.dimension, pin.plugin) }
+            }
+        }
+        self.generation_policy.kept = some(Shared(kept))
+    }
+
+    // The same of each feature type in the dimension `key`.
+    fn kept_types(self, key: String) -> Shared<Kept>? {
+        var kept = Kept()
+        for one in self.settings.generators {
+            if one.dimension != key { continue }
+            for pin in one.pins {
+                let PinPart.Feature(kind) = pin.kind else continue
+                kept.keep(WORLDGEN_STAGE_FEATURES, kind, pin.plugin)
+            }
+        }
+        return some(Shared(kept))
+    }
+
+    // The version its manifest gives, with what `Version` leaves out of it.
+    fn version_of(self, i: usize) -> String {
+        let text = self.plugins[i].manifest.version_text.copy()
+        return if text.is_empty() { "{self.plugins[i].manifest.version}" } else { text }
+    }
+
+    // The config the world keeps for the plugin `id`, by dimension (CAL-3449).
+    fn kept_configs(self, id: String) -> Map<String, List<u8>> {
+        var out = Map<String, List<u8>>()
+        for one in self.settings.generators {
+            for pin in one.pins {
+                if pin.plugin != id or pin.config.is_empty() { continue }
+                out.insert(one.dimension.copy(), pin.config.copy())
+                break
+            }
+        }
+        return out
+    }
+
+    // What the plugin offered for the dimension `key`, none where it offered nothing.
+    fn offered_config(self, i: usize, key: String) -> List<u8>? {
+        if let config = self.plugins[i].configs.find(key) { return some(config.copy()) }
+        if let config = self.plugins[i].configs.find("*") { return some(config.copy()) }
+        return none
+    }
+
+    // The config the plugin generates the dimension `key` with: what the world keeps, or else what the
+    // plugin offered.
+    fn config_of(self, i: usize, key: String) -> List<u8> {
+        for one in self.settings.generators {
+            if one.dimension != key { continue }
+            for pin in one.pins {
+                if pin.plugin == self.plugins[i].manifest.id and not pin.config.is_empty() { return pin.config.copy() }
+            }
+        }
+        return self.offered_config(i, key) ?? []
+    }
+
+    /// Whether the dimension `key` can't open, as what it would keep of its plugins' config goes over
+    /// what the world keeps in all.
+    pub fn config_overflows(self, key: String) -> bool {
+        var had = 0usize
+        var total = 0usize
+        for one in self.settings.generators {
+            for pin in one.pins { if one.dimension == key { had += pin.config.len() } else { total += pin.config.len() } }
+        }
+        var needs = 0usize
+        for pin in self.makers(key) { needs += pin.config.len() }
+        return needs > had and total + needs > CONFIGS_MAX
+    }
+
+    // The same for the dimension with the handle `world`, as a worldgen call reads it.
+    fn config_in(mut self, i: usize, world: u64) -> Shared<List<u8>>? {
+        var config = List<u8>()
+        for (handle, key) in self.dimensions {
+            if handle == world { config = self.config_of(i, key.copy()) }
+        }
+        if let last = self.plugins[i].shared_config { if last.value == config { return some(last.copy()) } }
+        self.plugins[i].shared_config = some(Shared(config))
+        return self.plugins[i].shared_config.copy()
+    }
+
+    // What makes part of each new chunk of the dimension `key`, in the order they run: for each stage,
+    // then for each feature type, by the same choice as `terrain_hook` and `feature_hook`. A plugin's
+    // first has its config.
+    fn makers(self, key: String) -> List<GeneratorPin> {
+        var out = List<GeneratorPin>()
+        let enabled = self.worldgen_enabled()
+        for stage in 0u32..WORLDGEN_LOCATE {
+            if WORLDGEN_CHUNK_STAGES & (1u32 << stage) == 0 { continue }
+            var policy = Selection()
+            var chain = List<usize>()
+            if self.has_explicit_stage(stage) {
+                policy = self.generation_policy.for_stage(stage, self.stage_claims)
+                for (i, _) in policy.op_chain(key.copy(), 0, enabled) { chain.push(i) }
+            } else if stage == WORLDGEN_STAGE_TERRAIN {
+                policy = self.generation_policy.copy()
+                if let i = policy.maker(key.copy()) { if enabled.contains(i) { chain.push(i) } }
+            }
+            for i in chain {
+                let (target, wrap) = policy.claimed(i, key.copy()) else continue
+                out.push(GeneratorPin { plugin: self.plugins[i].manifest.id.copy(), version: self.version_of(i), target: target, kind: PinPart.Stage(stage), wrap: wrap })
+            }
+        }
+        var types = Selection { kept: self.kept_types(key), stage: WORLDGEN_STAGE_FEATURES }
+        var kinds = List<String>()
+        var all = Set<usize>()
+        for (i, p) in self.plugins.enumerate() {
+            if not p.enabled or p.features.is_empty() { continue }
+            all.insert(i)
+            types.claims.push(Claimant { index: i, id: p.manifest.id.copy(), targets: p.features.copy() })
+            for (kind, _) in p.features { if not kinds.contains(kind.copy()) { kinds.push(kind.copy()) } }
+        }
+        kinds.sort()
+        for kind in kinds {
+            let chain = types.op_chain(kind.copy(), 0, all)
+            if chain.is_empty() { continue }
+            let i = chain[0].0
+            out.push(GeneratorPin { plugin: self.plugins[i].manifest.id.copy(), version: self.version_of(i), target: kind.copy(), kind: PinPart.Feature(kind.copy()) })
+        }
+        for (i, p) in self.plugins.enumerate() {
+            if let at = out.position(|pin| pin.plugin == p.manifest.id) { out[at].config = self.config_of(i, key.copy()) }
+        }
+        return out
+    }
+
+    // Whether the plugin `id`, at the version it has now, goes on with a world its version `was` made.
+    fn goes_on_from(self, id: String, was: String) -> bool {
+        let i = self.plugins.position(|p| p.manifest.id == id) else return false
+        return was == self.version_of(i) or self.plugins[i].manifest.goes_on_from(was)
+    }
+
+    /// Why the dimensions `keys` can't go on with the plugins that would generate them now, one line for
+    /// each plugin's reason: none where they can (CAL-3448). Where a disabled plugin has stopped a
+    /// dimension's generation, no chunk is made that could differ, so it's passed by unless `even_stopped`.
+    pub fn generator_problems(self, keys: List<String>, even_stopped: bool = false) -> List<Notice> {
+        var gone = List<(String, String, List<String>)>()
+        var unfit = List<(String, String, String, List<String>)>()
+        var reordered = List<String>()
+        for key in keys {
+            let at = self.settings.generators.position(|one| one.dimension == key) else continue
+            if not even_stopped and (self.generation_stopped(key) or not self.lost_makers(key).is_empty()) { continue }
+            for problem in pin_problems(self.settings.generators[at].pins, self.makers(key), |id, was| self.goes_on_from(id, was)) {
+                match problem {
+                    PinProblem.Missing(id, version) => {
+                        if let i = gone.position(|g| g.0 == id and g.1 == version) { gone[i].2.push(key.copy()) } else { gone.push((id.copy(), version.copy(), [key.copy()])) }
+                    },
+                    PinProblem.Version(id, was, version) => {
+                        if let i = unfit.position(|c| c.0 == id and c.1 == was) { unfit[i].3.push(key.copy()) } else { unfit.push((id.copy(), was.copy(), version.copy(), [key.copy()])) }
+                    },
+                    PinProblem.Order => reordered.push(key.copy()),
+                }
+            }
+        }
+        var out = List<Notice>()
+        for (id, version, dims) in gone { out.push(Notice.GeneratorGone(id.copy(), version.copy(), dims.copy())) }
+        for (id, was, version, dims) in unfit { out.push(Notice.GeneratorUnfit(id.copy(), was.copy(), version.copy(), dims.copy())) }
+        if not reordered.is_empty() { out.push(Notice.GeneratorsReordered(reordered)) }
+        return out
+    }
+
+    /// Takes down what generates each dimension of `keys`, before any of its chunks are generated, and
+    /// says how that differs from what did. Whether `settings.generators` has to be saved again: not
+    /// where nothing changed, and never for a world no plugin generates in.
+    pub fn pin_generators(mut self, keys: List<String>) -> bool {
+        var gone = List<(String, String, List<String>)>()
+        var replaced = List<(String, String, String, List<String>)>()
+        var changed = List<(String, String, String, List<String>)>()
+        var added = List<(String, String, List<String>)>()
+        var reordered = List<String>()
+        var held = List<(String, List<String>)>()
+        var save = false
+        for key in keys {
+            // Nothing's generated there, or won't be once it opens, as a plugin that would is disabled.
+            // What was pinned is still, and the next plugin's claim isn't pinned in its place.
+            if self.generation_stopped(key) or not self.lost_makers(key).is_empty() { continue }
+            let at = self.settings.generators.position(|one| one.dimension == key)
+            let now = self.makers(key)
+            if at == none and now.is_empty() { continue }
+            let found = compare_pins(if let i = at { self.settings.generators[i].pins.copy() } else { [] }, now)
+            for (id, version) in found.gone {
+                if let i = gone.position(|g| g.0 == id and g.1 == version) { gone[i].2.push(key.copy()) } else { gone.push((id.copy(), version.copy(), [key.copy()])) }
+            }
+            for (id, version, by) in found.replaced {
+                if let i = replaced.position(|r| r.0 == id and r.1 == version and r.2 == by) { replaced[i].3.push(key.copy()) } else { replaced.push((id.copy(), version.copy(), by.copy(), [key.copy()])) }
+            }
+            for (id, was, version) in found.changed {
+                if let i = changed.position(|c| c.0 == id and c.1 == was) { changed[i].3.push(key.copy()) } else { changed.push((id.copy(), was.copy(), version.copy(), [key.copy()])) }
+            }
+            for (id, version) in found.added {
+                if let i = added.position(|a| a.0 == id) { added[i].2.push(key.copy()) } else { added.push((id.copy(), version.copy(), [key.copy()])) }
+            }
+            if found.reordered { reordered.push(key.copy()) }
+            for (i, p) in self.plugins.enumerate() {
+                let offer = self.offered_config(i, key.copy()) else continue
+                if not now.any(|pin| pin.plugin == p.manifest.id and not pin.config.is_empty() and pin.config != offer) { continue }
+                if let h = held.position(|one| one.0 == p.manifest.id) { held[h].1.push(key.copy()) } else { held.push((p.manifest.id.copy(), [key.copy()])) }
+            }
+            if not found.save { continue }
+            save = true
+            if let i = at { self.settings.generators[i].pins = found.pins.copy() } else { self.settings.generators.push(PinnedDimension { dimension: key.copy(), pins: found.pins.copy() }) }
+        }
+        for (id, version, dims) in gone { self.notices.push(Notice.GeneratorGone(id.copy(), version.copy(), dims.copy())) }
+        for (id, version, by, dims) in replaced { self.notices.push(Notice.GeneratorReplaced(id.copy(), version.copy(), by.copy(), dims.copy())) }
+        for (id, was, version, dims) in changed { self.notices.push(Notice.GeneratorChanged(id.copy(), was.copy(), version.copy(), dims.copy())) }
+        for (id, version, dims) in added { self.notices.push(Notice.GeneratorAdded(id.copy(), version.copy(), dims.copy())) }
+        if not reordered.is_empty() { self.notices.push(Notice.GeneratorsReordered(reordered)) }
+        for (id, dims) in held { self.notices.push(Notice.GeneratorConfigKept(id.copy(), dims.copy())) }
+        if save {
+            self.keep_makers()
+            _ = self.generation_policy.resolve()
+        }
+        return save
+    }
+
+    /// What generated the dimension `key`, with no pins where no plugin has.
+    pub fn generators_of(self, key: String) -> PinnedDimension {
+        for one in self.settings.generators { if one.dimension == key { return one.copy() } }
+        return PinnedDimension { dimension: key.copy(), pins: [] }
+    }
+
+    /// Has the dimension `key` generated by `pins` till now, as its chunks from then are back (CAL-3486).
+    pub fn set_generators(mut self, key: String, pins: List<GeneratorPin>) {
+        if let at = self.settings.generators.position(|one| one.dimension == key) { _ = self.settings.generators.remove(at) }
+        if not pins.is_empty() { self.settings.generators.push(PinnedDimension { dimension: key.copy(), pins: pins.copy() }) }
+        self.keep_makers()
+        _ = self.generation_policy.resolve()
+    }
+
+    /// Why the dimension `key` couldn't go on with chunks that `pins` made, with nothing changed. A
+    /// disabled plugin counts as gone, also where one has stopped the generation there.
+    pub fn problems_with(mut self, key: String, pins: List<GeneratorPin>) -> List<Notice> {
+        let before = self.settings.generators.copy()
+        self.set_generators(key, pins)
+        let found = self.generator_problems([key.copy()], even_stopped: true)
+        self.settings.generators = before
+        self.keep_makers()
+        _ = self.generation_policy.resolve()
+        return found
+    }
+
+    /// Forgets what generated the dimension `key`, which is deleted with its chunks. Whether anything
+    /// was pinned there.
+    pub fn unpin_generators(mut self, key: String) -> bool {
+        let at = self.settings.generators.position(|one| one.dimension == key) else return false
+        _ = self.settings.generators.remove(at)
+        self.keep_makers()
+        _ = self.generation_policy.resolve()
+        return true
     }
 
     fn resolve_worldgen(mut self, valid: bool) {
@@ -5017,6 +5419,8 @@ impl PluginHost {
             var keys = Set<String>()
             keys.insert("*")
             for (_, name) in self.dimensions { keys.insert(name.copy()) }
+            // The dimensions aren't known yet as the plugins load, but for those with something kept.
+            for one in self.settings.generators { keys.insert(one.dimension.copy()) }
             for (_, _, entry) in self.stage_claims { keys.insert(entry.target.copy()) }
             for legacy in self.generation_policy.claims {
                 for (key, _) in legacy.targets { keys.insert(key.copy()) }
@@ -5534,6 +5938,22 @@ impl PluginHost {
         return (pin, factory)
     }
 
+    /// What makes the stores of the storage plugin `provider`, in the format it offers now: for a world it's
+    /// to keep from now on.
+    pub fn new_storage_factory(mut self, provider: String) -> StorageFactory ! String {
+        var format: u32? = none
+        for p in self.plugins {
+            if p.manifest.id != provider or not p.enabled { continue }
+            for (_, claim) in p.storage {
+                if format != none { fail "{provider} offers more than one kind of storage" }
+                format = some(claim.format)
+            }
+            if format == none { fail "{provider} offers no storage" }
+        }
+        let given = format else fail "the storage plugin {provider} is not enabled"
+        return try self.pinned_storage_factory(provider, given)
+    }
+
     pub fn pinned_storage_factory(mut self, provider: String, format: u32) -> StorageFactory ! String {
         for i in 0..self.plugins.len() {
             if self.plugins[i].manifest.id != provider or not self.plugins[i].enabled { continue }
@@ -5786,14 +6206,17 @@ impl PluginHost {
         input.extend(args)
         let handler = if stage == WORLDGEN_LOCATE { String("worldgen.locate_structure") } else { String("worldgen.spawn_position") }
         self.bindings.worldgen_raw_seed = some(seed)
+        self.bindings.worldgen_config = self.config_in(i, world)
         let out = self.call(i, handler, SCOPE_WORLDGEN, Budget.Worldgen, CALL_KIND_PROVIDER, claim.raw, input, slot: SLOT_WORLDGEN)
         self.bindings.worldgen_raw_seed = none
+        self.bindings.worldgen_config = none
         return some(out)
     }
 
     /// Resolve once when opening this dimension, including successors in case
     /// the winner is disabled. World indices and dimension type IDs are distinct.
     pub fn terrain_hook(mut self, world: usize, worlds: usize, type_id: i32, seed: i64, min_y: i32, height: i32) -> Shared<TerrainHook>? {
+        if self.opened_stopped(world) { return some(TerrainHook.new(StoppedTerrain {})) }
         let explicit = self.has_explicit_stage(WORLDGEN_STAGE_TERRAIN)
         let choices: List<TerrainChoice> = if explicit { [] } else { self.terrain_choices(world, worlds, type_id, seed, min_y, height) }
         let terrain = self.stage_choices(WORLDGEN_STAGE_TERRAIN, world, worlds, type_id, seed, min_y, height)
@@ -5813,6 +6236,10 @@ impl PluginHost {
             }
         }
         if accounts.is_empty() { return none }
+        var makers = List<TerrainChoice>()
+        if not choices.is_empty() { makers.push(choices[0].copy()) }
+        for group in [starts.copy(), biomes.copy(), terrain.copy(), surface.copy(), features.copy(), initial_mobs.copy()] { makers.extend(group) }
+        self.makes_chunks(world, makers)
         if self.terrain_scratch == none { self.terrain_scratch = some(TerrainScratch.new()) }
         return some(TerrainHook.new(TerrainChain { choices: choices, starts: starts, biomes: biomes, terrain: terrain, surface: surface, features: features, initial_mobs: initial_mobs, accounts: accounts, scratch: self.terrain_scratch!.copy() }))
     }
@@ -5821,7 +6248,7 @@ impl PluginHost {
     /// (CAL-2676). A replay places them again, as it makes the rest of its chunks again.
     pub fn feature_hook(mut self, world: usize, worlds: usize, type_id: i32, seed: i64, min_y: i32, height: i32) -> Shared<FeatureHook>? {
         if world >= worlds or world >= self.dimensions.len() or type_id < 0 or self.unload_prepared { return none }
-        var selection = Selection()
+        var selection = Selection { kept: self.kept_types(self.dimensions[world].1), stage: WORLDGEN_STAGE_FEATURES }
         var kinds = List<String>()
         for (i, p) in self.plugins.enumerate() {
             if not p.enabled or p.features.is_empty() { continue }
@@ -5837,6 +6264,7 @@ impl PluginHost {
             min_y: min_y, height: height, stage: WORLDGEN_STAGE_FEATURES,
         }
         var types = Map<String, List<TerrainChoice>>()
+        var makers = List<TerrainChoice>()
         for kind in kinds {
             var enabled = Set<usize>()
             for c in selection.claims { enabled.insert(c.index) }
@@ -5849,31 +6277,124 @@ impl PluginHost {
                 if let choice = self.terrain_choice(i, claim, info, seed) { choices.push(choice) }
                 enabled.remove(i)
             }
+            if not choices.is_empty() { makers.push(choices[0].copy()) }
             types.insert(kind.copy(), choices)
         }
+        self.makes_chunks(world, makers)
         if self.terrain_scratch == none { self.terrain_scratch = some(TerrainScratch.new()) }
         return some(FeatureHook.new(FeatureChain { types: types, scratch: self.terrain_scratch!.copy(), quiet: self.settings.replays }))
+    }
+
+    /// The registries the plugins' worldgen stages read, as its calls are bound now, none before
+    /// the packs are read.
+    pub fn terrain_registries(self) -> Shared<TerrainRegistries>? {
+        let vanilla = self.bindings.vanilla.copy() else return none
+        let items = self.bindings.items.copy() else return none
+        let states = self.bindings.states.copy() else return none
+        return some(Shared(TerrainRegistries { vanilla: vanilla, items: items, states: states, custom: self.bindings.custom.copy(), block_book: self.bindings.block_book.copy() }))
     }
 
     /// Replaying, the IDs of the providers `terrain_hook` selects for the dimension, in order,
     /// reserved as it reserves them but never called, as a replay's generator takes the terrain
     /// they made from the log (CAL-1689).
     pub fn replay_terrain(mut self, world: usize, worlds: usize, type_id: i32, seed: i64, min_y: i32, height: i32) -> List<String>? {
+        if self.opened_stopped(world) { return some([]) }
         var choices = if self.has_explicit_stage(WORLDGEN_STAGE_TERRAIN) {
             self.stage_choices(WORLDGEN_STAGE_TERRAIN, world, worlds, type_id, seed, min_y, height)
         } else { self.terrain_choices(world, worlds, type_id, seed, min_y, height) }
+        var makers = if self.has_explicit_stage(WORLDGEN_STAGE_TERRAIN) or choices.is_empty() { choices.copy() } else { [choices[0].copy()] }
+        let from = choices.len()
         choices.extend(self.stage_choices(WORLDGEN_STAGE_STRUCTURE_STARTS, world, worlds, type_id, seed, min_y, height))
         choices.extend(self.stage_choices(WORLDGEN_STAGE_BIOMES, world, worlds, type_id, seed, min_y, height))
         choices.extend(self.stage_choices(WORLDGEN_STAGE_SURFACE_AND_CARVERS, world, worlds, type_id, seed, min_y, height))
         choices.extend(self.stage_choices(WORLDGEN_STAGE_FEATURES, world, worlds, type_id, seed, min_y, height))
         choices.extend(self.stage_choices(WORLDGEN_STAGE_INITIAL_MOBS, world, worlds, type_id, seed, min_y, height))
         if choices.is_empty() { return none }
+        for i in from..choices.len() { makers.push(choices[i].copy()) }
+        self.makes_chunks(world, makers)
         var ids = List<String>()
         for choice in choices {
             if not ids.contains(choice.slot.value.id.copy()) { ids.push(choice.slot.value.id.copy()) }
         }
         self.replay_choices.extend(choices)
         return some(ids)
+    }
+
+    /// Whether a plugin that makes part of each new chunk of the dimension `key` is disabled, so
+    /// none can be made there till the server restarts (CAL-3446).
+    pub fn generation_stopped(self, key: String) -> bool {
+        return self.plugins.any(|p| not p.enabled and p.makes_chunks.contains(key))
+    }
+
+    // Whether no new chunk can be made in the dimension about to open, as a disabled plugin makes
+    // part of them, or would have if it had opened before the plugin was disabled.
+    fn opened_stopped(mut self, world: usize) -> bool {
+        if world >= self.dimensions.len() or self.unload_prepared { return false }
+        let key = self.dimensions[world].1.copy()
+        if key.is_empty() { return false }
+        for i in self.lost_makers(key) {
+            if self.plugins[i].makes_chunks.contains(key.copy()) { continue }
+            self.plugins[i].makes_chunks.push(key.copy())
+            self.notices.push(Notice.GenerationStopped(self.plugins[i].manifest.id.copy(), [key.copy()]))
+        }
+        return self.generation_stopped(key)
+    }
+
+    // The disabled plugins that would make part of each new chunk of the dimension `key` if none
+    // were disabled, by the same choice as `terrain_hook` and `feature_hook`.
+    fn lost_makers(self, key: String) -> List<usize> {
+        var out = List<usize>()
+        var all = Set<usize>()
+        var types = Selection { kept: self.kept_types(key), stage: WORLDGEN_STAGE_FEATURES }
+        var kinds = List<String>()
+        var lost_type = false
+        for (i, p) in self.plugins.enumerate() {
+            all.insert(i)
+            if p.features.is_empty() { continue }
+            if not p.enabled { lost_type = true }
+            types.claims.push(Claimant { index: i, id: p.manifest.id.copy(), targets: p.features.copy() })
+            for (kind, _) in p.features {
+                if not kinds.contains(kind.copy()) { kinds.push(kind.copy()) }
+            }
+        }
+        if lost_type {
+            for kind in kinds {
+                let chain = types.op_chain(kind.copy(), 0, all)
+                if chain.is_empty() { continue }
+                let (i, _) = chain[0]
+                if not self.plugins[i].enabled and not out.contains(i) { out.push(i) }
+            }
+        }
+        if self.lost_claims.is_empty() and self.lost_stages.is_empty() { return out }
+        var policy = self.generation_policy.copy()
+        policy.claims.extend(self.lost_claims.copy())
+        policy.claims.sort_by(|a, b| a.index.cmp(b.index))
+        var stages = self.stage_claims.copy()
+        stages.extend(self.lost_stages.copy())
+        stages.sort_by(|a, b| a.0.cmp(b.0))
+        for stage in 0u32..WORLDGEN_LOCATE {
+            if WORLDGEN_CHUNK_STAGES & (1u32 << stage) == 0 { continue }
+            var makers = List<usize>()
+            if stages.any(|entry| entry.2.stages & (1u32 << stage) != 0) {
+                for (i, _) in policy.for_stage(stage, stages).op_chain(key.copy(), 0, all) { makers.push(i) }
+            } else if stage == WORLDGEN_STAGE_TERRAIN {
+                _ = policy.resolve()
+                if let i = policy.maker(key.copy()) { makers.push(i) }
+            }
+            for i in makers {
+                if not self.plugins[i].enabled and not out.contains(i) { out.push(i) }
+            }
+        }
+        return out
+    }
+
+    // Notes that chunks of the dimension aren't made without the plugins of `makers`.
+    fn makes_chunks(mut self, world: usize, makers: List<TerrainChoice>) {
+        let key = self.dimensions[world].1.copy()
+        for choice in makers {
+            let i = usize(choice.slot.value.plugin)
+            if not self.plugins[i].makes_chunks.contains(key.copy()) { self.plugins[i].makes_chunks.push(key.copy()) }
+        }
     }
 
     fn stage_choices(mut self, stage: u32, world: usize, worlds: usize, type_id: i32, seed: i64, min_y: i32, height: i32) -> List<TerrainChoice> {
@@ -5919,9 +6440,11 @@ impl PluginHost {
         b.vanilla = self.bindings.vanilla.copy()
         b.items = self.bindings.items.copy()
         b.states = self.bindings.states.copy()
+        b.block_book = self.bindings.block_book.copy()
         b.custom = self.bindings.custom.copy()
         b.plugin = claim.index()
         b.worlds = some(Shared(self.dimensions.copy()))
+        b.worldgen_config = self.config_in(i, info.world)
         var slot = self.plugins[i].terrain_plan(self.settings, b, info, seed, claim) else return none
         slot.ops = ops
         if self.plugins[i].pool == none {
@@ -6089,9 +6612,11 @@ impl PluginHost {
         b.vanilla = self.bindings.vanilla.copy()
         b.items = self.bindings.items.copy()
         b.states = self.bindings.states.copy()
+        b.block_book = self.bindings.block_book.copy()
         b.custom = self.bindings.custom.copy()
         b.plugin = claim.index()
         b.worlds = some(Shared(self.dimensions.copy()))
+        b.worldgen_config = self.config_in(i, info.world)
         return self.plugins[i].reserve_terrain(self.settings, b, info, seed, claim)
     }
 
@@ -6113,8 +6638,10 @@ impl PluginHost {
         let previous = self.bindings.worlds.take()
         self.bindings.worlds = worlds
         self.bindings.generation = some(gen.copy())
+        self.bindings.worldgen_config = self.config_in(i, info.world)
         let out = self.call(i, String("worldgen.stage"), SCOPE_WORLDGEN, Budget.Worldgen, CALL_KIND_PROVIDER, claim.raw, input, slot: SLOT_WORLDGEN)
         self.bindings.generation = none
+        self.bindings.worldgen_config = none
         self.bindings.worlds = previous
         if out.code() < 0 { return out.code() }
         if out.fault != none { return STATUS_BUDGET_EXCEEDED }
@@ -6839,6 +7366,9 @@ impl PluginHost {
                     break
                 }
             }
+            if not self.plugins[i].makes_chunks.is_empty() {
+                self.notices.push(Notice.GenerationStopped(self.plugins[i].manifest.id.copy(), self.plugins[i].makes_chunks.copy()))
+            }
         }
         let decided = self.bindings.permissions == some(u32.wrap(i))
         if decided { self.drop_permissions() }
@@ -6857,6 +7387,12 @@ impl PluginHost {
         if self.plugins[i].assets != none { self.assets_changed = true }
         if self.plugins[i].worldgen {
             self.plugins[i].stop_terrain()
+            for claimant in self.generation_policy.claims {
+                if claimant.index == i { self.lost_claims.push(claimant.copy()) }
+            }
+            for entry in self.stage_claims {
+                if entry.0 == i { self.lost_stages.push(entry.copy()) }
+            }
             self.generation_policy.remove(i)
             self.stage_claims.retain(|entry| entry.0 != i)
         }
@@ -6904,6 +7440,7 @@ impl PluginHost {
             }
         }
         self.hooks = hooks
+        self.rebuild_filters()
     }
 
     fn worldgen_claim_count(self) -> usize {
@@ -6981,9 +7518,14 @@ impl PluginHost {
             if scope == SCOPE_LIVE and not self.bindings.lent and self.plugins[i].keeps_live(scope, kind) {
                 if let Backend.Native(_) = self.plugins[i].backend {
                     self.living_lent = true
-                    let out = invoke_live(mut self.plugins[i], mut self.bindings, handler, slot, budget, kind, subject, input, faults)
+                    let out = invoke_lent(mut self.plugins[i], mut self.bindings, handler, slot, scope, budget, kind, subject, input, faults)
                     self.living_lent = false
                     return out
+                }
+            }
+            if scope == SCOPE_NET and kind == CALL_KIND_FRAME and self.bindings.net.connection_heap and not self.bindings.lent {
+                if let Backend.Native(_) = self.plugins[i].backend {
+                    return invoke_lent(mut self.plugins[i], mut self.bindings, handler, slot, scope, budget, kind, subject, input, faults)
                 }
             }
             return invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input, faults)
@@ -7172,6 +7714,7 @@ impl PluginHost {
         let budget = if load_call { Budget.Load } else if self.client == 0 { Budget.Tick } else if lifecycle { Budget.Packet } else { Budget.Client }
         let tick_limited = not load_call and event != EVENT_PLAYER_JOIN and event != EVENT_HOT_RESTART_ADOPT
         var unjudged = false
+        let filters = filterable(event)
         for priority in 0..=PRIORITY_OBSERVE {
             let bit = 1u32 << priority
             if let r = retry { if r & bit == 0 { continue } }
@@ -7179,6 +7722,8 @@ impl PluginHost {
                 let (plugin, mask) = self.events[at][i]
                 if let wanted = only { if wanted != plugin { continue } }
                 if mask & bit == 0 { continue }
+                // Its plugin is disabled, and it said breaks go on without it (CAL-3444).
+                if mining_check(event) and not self.plugins[plugin].enabled and not mining_guard(mask & (bit | (bit << SPARED_SHIFT))) { continue }
                 // A tick ends once for the whole server, not once for each region (CAL-2839).
                 if event == EVENT_TICK_END and scope == SCOPE_REGION and self.plugins[plugin].whole() { continue }
                 if let n = notice {
@@ -7186,7 +7731,13 @@ impl PluginHost {
                     // have already run on_unload and cannot be called again.
                     if plugin == n.subject or plugin >= n.before or not self.calls_run(plugin) { continue }
                 }
-                let target = if mask == bit { u64(event) } else { u64(event) | ((u64(priority) + 1) << 32) }
+                let wants = if filters { self.plugins[plugin].wanted_by(event, priority) } else { none }
+                if let kinds = wants {
+                    // What passes no filter isn't skipped: the handler never asked for it.
+                    let kind = self.event_kind(event, entity, current) else continue
+                    if not kinds.has(kind) { continue }
+                }
+                let target = if mask & ((1u32 << SPARED_SHIFT) - 1) == bit { u64(event) } else { u64(event) | ((u64(priority) + 1) << 32) }
                 let observe = priority == PRIORITY_OBSERVE
                 var call_input = current.copy()
                 var snapshot: (AbiHandle, Shared<List<Tag?>>)? = none
@@ -7264,6 +7815,62 @@ impl PluginHost {
             }
         }
         return outcome
+    }
+
+    // The type of the entity an event is about, for its filters: `entity`'s, or a player's where
+    // the event's `entity` is a player's own handle.
+    fn event_kind(self, event: u32, entity: EventEntity?, input: List<u8>) -> u32? {
+        if let e = entity {
+            let (_, kind) = entry_of(AbiHandle { raw: e.snapshot.kind }) else return none
+            return some(kind)
+        }
+        let fields = compound_of(input)
+        // What's hit is `entity` there, and may be a block.
+        let field = if event == EVENT_PROJECTILE_HIT { "projectile" } else { "entity" }
+        let Tag.Long(raw) = fields.find(String(field)) else return none
+        let handle = AbiHandle { raw: u64.wrap(raw) }
+        if handle.generation() == MOB_HANDLE_GENERATION {
+            let entities = self.bindings.region_entities else return none
+            let seen = entities.entity(handle.raw, self.bindings.region_world) else return none
+            let (_, kind) = entry_of(AbiHandle { raw: seen.snapshot.kind }) else return none
+            return some(kind)
+        }
+        let items = self.bindings.items else return none
+        let id = items.value.builtin_id("entity_type", String("minecraft:player")) else return none
+        return some(u32.wrap(id))
+    }
+
+    fn rebuild_filters(mut self) {
+        var made = Map<u32, List<HeldFilter>>()
+        for i in 0..self.plugins.len() {
+            if self.plugins[i].enabled and not self.plugins[i].filters.is_empty() { made.insert(u32.wrap(i), self.plugins[i].filters.copy()) }
+        }
+        self.bindings.filters = Shared(made)
+    }
+
+    /// Whether a plugin made a filter whose names haven't been looked up yet.
+    pub fn filters_waiting(self) -> bool {
+        return self.filters_new
+    }
+
+    /// Looks up what the plugins' filters name in the server's registries, as the data packs have
+    /// them now. A name that isn't there is logged.
+    pub fn resolve_filters(mut self) {
+        let items = self.bindings.items.copy() else return
+        self.filters_new = false
+        let custom = self.bindings.custom.copy()
+        var any = false
+        for i in 0..self.plugins.len() {
+            if not self.plugins[i].enabled { continue }
+            for at in 0..self.plugins[i].filters.len() {
+                any = true
+                if self.plugins[i].filters[at].resolve(items.value, custom.value) {
+                    let names = self.plugins[i].filters[at].missing.join(", ")
+                    self.notices.push(Notice.Log(self.plugins[i].manifest.id.copy(), LOG_LEVEL_WARN, "an entity filter names what this server doesn't have, so nothing matches it: {names}"))
+                }
+            }
+        }
+        if any { self.rebuild_filters() }
     }
 
     /// The output plugin `i`'s last call set.
@@ -7411,7 +8018,7 @@ impl PluginHost {
                 let read = if let kept = self.watches.find((id.copy(), world)) { kept.1 } else { 0i64 }
                 self.watches.insert((id.copy(), world), (kinds, read))
             }
-            self.protection += 1
+            self.protection_changed(world)
         }
         for (world, from) in effects.changes_read {
             if let kept = mut self.watches.find((id.copy(), world)) {
@@ -7435,7 +8042,31 @@ impl PluginHost {
         var all = if let held = self.guards.find(world) { held.value.copy() } else { Guards() }
         all.set(id.copy(), boxes.copy())
         if all.is_empty() { _ = self.guards.remove(world) } else { self.guards.insert(world, Shared(all)) }
+        self.protection_changed(world)
+    }
+
+    /// Marks the world's guards or watches as changed so the next tick refreshes them.
+    pub fn protection_changed(mut self, world: u64) {
         self.protection += 1
+        self.protected.insert(world, self.protection)
+    }
+
+    /// Which of the guards and watches of `world` it has now: another number each time either changes,
+    /// and 0 before any has.
+    pub fn protected_as(self, world: u64) -> u64 {
+        return self.protected.get(world) ?? 0
+    }
+
+    /// Has every world's guards numbered again, as the tags they name may hold something else now.
+    pub fn renumber_guards(mut self) {
+        var worlds = List<u64>()
+        for (world, held) in self.guards { if held.value.typed { worlds.push(world) } }
+        for world in worlds {
+            var all = self.guards[world].value.copy()
+            all.renumber()
+            self.guards.insert(world, Shared(all))
+            self.protection_changed(world)
+        }
     }
 
     /// Puts back the guards `kept` was saved with in the world `world`, of each plugin here that
@@ -7461,13 +8092,16 @@ impl PluginHost {
     fn stop_watching(mut self, id: String) {
         var watched = List<u64>()
         for (key, _) in self.watches { if key.0 == id { watched.push(key.1) } }
-        for world in watched { _ = self.watches.remove((id.copy(), world)) }
-        if not watched.is_empty() { self.protection += 1 }
+        for world in watched {
+            _ = self.watches.remove((id.copy(), world))
+            self.protection_changed(world)
+        }
     }
 
     /// Forgets what plugins guard, watch and edit in `world`, which is unloaded for good.
     pub fn forget_world(mut self, world: u64) {
         _ = self.guards.remove(world)
+        _ = self.protected.remove(world)
         var watched = List<String>()
         for (key, _) in self.watches { if key.1 == world { watched.push(key.0.copy()) } }
         for id in watched { _ = self.watches.remove((id.copy(), world)) }
@@ -7479,6 +8113,8 @@ impl PluginHost {
     /// Takes over what `old`'s plugins that are loaded here too guard and watch.
     pub fn adopt_protection(mut self, old: PluginHost) {
         self.protection = old.protection + 1
+        // The levels have the old one's counts, so each it had changes in is looked at again.
+        for (world, _) in old.protected { self.protected.insert(world, self.protection) }
         self.edit_serial = old.edit_serial
         for world in old.guards_changed { self.guards_changed.insert(world) }
         for key in old.guards_given { self.guards_given.insert(key.copy()) }
@@ -7545,6 +8181,17 @@ impl PluginHost {
         return self.batch_mines.pop_eligible(self.permission_tick)
     }
 
+    /// Whether any of the player's batched breaks are still to run.
+    pub fn has_player_batches(self, player: u64) -> bool {
+        return self.batch_mines.lanes.contains(player)
+    }
+
+    // Put the first outstanding request back ahead of its children. The current tick
+    // stamp makes pop_eligible skip this entire lane until the next tick.
+    pub fn defer_batch(mut self, owner: usize, epoch: u64, req: MineRequest) {
+        self.batch_mines.push(owner, epoch, req, self.permission_tick, front: true)
+    }
+
     pub fn settle_player_batches(mut self, player: u64, origin: i64?, reason: String) -> usize {
         if self.ready_mines.is_empty() and not self.batch_mines.lanes.contains(player) { return 0 }
         var settled = List<(usize, u64, MineRequest)>()
@@ -7576,13 +8223,12 @@ impl PluginHost {
         // The tick's first call reads the CPU clock on the thread the tick runs on (CAL-1967).
         self.call_clock.forget()
         self.permission_tick += 1
-        // Keep the set fixed for the whole tick, including work queued by callbacks in it.
+        // Freeze the single requests here. Batches use their tick stamp so the server
+        // can skip a busy player without reserving any of the tick's remaining turns.
         if self.ready_mines.is_empty() {
             // Limit work independently of queue space. A break may set off more callbacks.
             let count = self.mines.len().min(16)
             for _ in 0..count { self.ready_mines.push(self.mines.remove(0)) }
-            let extra = self.batch_mines.queued.min(32 - count)
-            for _ in 0..extra { self.ready_mines.push(self.batch_mines.pop()) }
         }
         while let (tick, owner, epoch, ticket) = self.batch_expiry.first() {
             if self.permission_tick.wrapping_sub(tick) <= 200 { break }
@@ -7965,6 +8611,8 @@ impl PluginHost {
         self.replay_choices.clear()
         self.generation_policy = Selection()
         self.stage_claims.clear()
+        self.lost_claims.clear()
+        self.lost_stages.clear()
         self.worldgen_conflicts.clear()
         self.mob_policy = Selection()
         self.mob_ai_conflicts.clear()
@@ -7987,6 +8635,7 @@ impl PluginHost {
         self.events.clear()
         self.plugin_subs = Shared(Map<u32, List<(usize, u32)>>())
         self.hooks = ActiveHooks()
+        self.rebuild_filters()
         if let s = mut self.services { s.value.stop() }
     }
 
@@ -9482,7 +10131,7 @@ fn wasm_worker_call(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstanc
     return wasm_worker_call_with_clock(mut guard, api, mut inst, state, token, target, bytes, handler, 0)
 }
 
-fn wasm_worker_call_with_clock(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstance, state: u64, token: u64, target: u64, bytes: u32, handler: String, init_clock: u64) -> Outcome {
+fn wasm_worker_call_with_clock(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstance, state: u64, token: u64, target: u64, bytes: u32, handler: String, clock: u64) -> Outcome {
     let ms = guard.call_ms(Budget.Worldgen)
     if ms <= 0 {
         return Outcome { status: none, fault: none, micros: 0 }
@@ -9491,8 +10140,8 @@ fn wasm_worker_call_with_clock(guard: mut Guard, api: own dyn HostV1, inst: mut 
     // On the guard's clock, as a native stage's call is, judged on the thread's CPU time
     // (CAL-1967).
     let start = guard.begin_call(Budget.Worldgen)
-    let nested = clock_ns(init_clock)
-    let cpu_clock = fault_cpu_clock(init_clock)
+    let nested = clock_ns(clock)
+    let cpu_clock = fault_cpu_clock(clock)
     let cpu_before = clock_ns(cpu_clock)
     var host: (dyn HostV1)? = some(api)
     var returned: i32? = none
@@ -9506,7 +10155,7 @@ fn wasm_worker_call_with_clock(guard: mut Guard, api: own dyn HostV1, inst: mut 
     }
     inst.time_by_fuel(forced != none, fuel)
     inst.over_after(guard.call_limits(Budget.Worldgen, ms).1)
-    inst.excluded_time(init_clock, cpu_clock)
+    inst.excluded_time(clock, cpu_clock)
     var epoch = false
     match inst.call_export(mut host, EXPORT_ON_CALL, [token, u64(CALL_KIND_PROVIDER), target, u64(bytes)], u32.wrap(ms)) {
         ok(status) => returned = some(status),
@@ -9520,7 +10169,7 @@ fn wasm_worker_call_with_clock(guard: mut Guard, api: own dyn HostV1, inst: mut 
     inst.excluded_time(0, 0)
     guard.end_call()
     let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
-    let ns = own_ns(guard.took(start), init_clock, nested)
+    let ns = own_ns(guard.took(start), clock, nested)
     pop_context()
     var out = guard.settle(handler, Budget.Worldgen, true, ms, returned, stop, ns, some(start), epoch: epoch, excluded_cpu: clock_ns(cpu_clock).saturating_sub(cpu_before))
     if out.fault == none and out.code() >= 0 { out.effects = effects }
@@ -9591,6 +10240,12 @@ fn take_ahead(p: mut Plugin, bindings: Bindings, handler: String, scope: u32, bu
     return some(out)
 }
 
+// A call that routes no services uses the loader's clock. Even without a data folder, a
+// plugin can wait on chunks or be the first to ask for the block tables (CAL-2839).
+fn call_clock(bindings: Bindings) -> u64 {
+    return if bindings.service_clock == 0 { bindings.folder_clock } else { bindings.service_clock }
+}
+
 fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, handler: String, entry: Entry, scope: u32, load: bool, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool, replay_cap: bool = false) -> Outcome {
     // A `sense` call that ran ahead on a worker takes what it came to there (CAL-1801). A replay's
     // takes a run ahead where the recording's turn took one, and only there: its lanes, which only
@@ -9623,9 +10278,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
         }
     }
     let status_faults = entry == Entry.Call and statuses_fault
-    // A call that routes no services has no clock of its own to keep the time of data folder calls
-    // and of chunks it waits for off its budget, so it's on the loader's (CAL-2839).
-    let service_clock = if bindings.service_clock == 0 and (p.manifest.data_folder != none or p.whole()) { bindings.folder_clock } else { bindings.service_clock }
+    let service_clock = call_clock(bindings)
     // A service's own time leaves out every service it calls; any other call's, only those that
     // faulted (CAL-1760).
     let clock = if budget == Budget.Service { routed_clock(service_clock) } else { service_clock }
@@ -9843,26 +10496,28 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
     return out
 }
 
-// `invoke` for a call of a native plugin's live instance with the server lent to it, which reaches
-// no other plugin: it's lent the loader's own `bindings`, as the server makes such a call for
-// nearly every block entity in each tick, and a copy of them costs more than most of those calls
-// (CAL-2676).
-fn invoke_live(p: mut Plugin, bindings: mut Bindings, handler: String, slot: usize, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool) -> Outcome {
+// `invoke` for a call of a native plugin that reaches no other plugin: it's lent the loader's own
+// `bindings`, as a copy of them costs more than most of these calls. One is a call of its live instance
+// with the server lent to it, which the server makes for nearly every block entity in each tick
+// (CAL-2676). The other is a frame of a translated connection with a heap of its own, which comes for
+// every packet of every such player.
+fn invoke_lent(p: mut Plugin, bindings: mut Bindings, handler: String, slot: usize, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool) -> Outcome {
     let nest = bindings.nest
     let outer = clock_ns(nest)
     set_clock(nest, 0)
-    // As in `invoke_backend`, the time of its data folder calls is off its budget.
-    let clock = if bindings.service_clock == 0 and p.manifest.data_folder != none { bindings.folder_clock } else { bindings.service_clock }
+    let clock = call_clock(bindings)
     // What the call does to these is for its own reads: the loader's change as it ends well.
     let online = bindings.online.copy()
     let draws = bindings.draws
     let epoch = p.reload_epoch
     let out = if let Backend.Native(lib) = mut p.backend {
+        let live = scope == SCOPE_LIVE
+        let root = if live { LIVE_ROOT } else { bindings.net.connection }
         let state = lib.lend(mut bindings, epoch)
-        let token = lib.begin(SCOPE_LIVE, false, input).raw
+        let token = lib.begin(scope, false, input).raw
         let n = u32.wrap(input.len())
         let at = lib.call_entry()
-        let frame = if lib.frame_root != 0 { some(FrameCall { connection: LIVE_ROOT, setter: lib.frame_root, entry: at, token: token, kind: kind, target: subject, len: n, invoke: run_call, live: true }) } else { none }
+        let frame = if lib.frame_root != 0 { some(FrameCall { connection: root, setter: lib.frame_root, entry: at, token: token, kind: kind, target: subject, len: n, invoke: run_call, live: live }) } else { none }
         let ended = p.guard.run(handler, budget, statuses_fault, || run_call(at, token, kind, subject, n), state, frame: frame, service_clock: clock)
         lib.end_lent(mut bindings)
         ended
@@ -10557,12 +11212,9 @@ impl PluginHost {
                 if reg.custom.finish_reload() {
                     let custom = Shared(reg.custom.copy())
                     match registries.install(custom, self.bindings.custom.value) {
-                        ok((vanilla, items)) => {
-                            self.bindings.custom = custom
-                            self.bindings.vanilla = some(vanilla)
-                            self.bindings.items = some(items)
+                        ok(terrain) => {
+                            bind_terrain(mut self.bindings, terrain.value)
                             self.bindings.prepare_text()
-                            self.bindings.prepare_states()
                         },
                         err(why) => problem = some(why),
                     }
@@ -10667,6 +11319,9 @@ impl PluginHost {
             for (event, mask) in reg.events {
                 self.subscribe_at(i, event, mask)
             }
+            fresh.filters = reg.filters.copy()
+            fresh.event_filters = reg.event_filters.copy()
+            if not fresh.filters.is_empty() { self.filters_new = true }
             // Its mobs' goals are edited again between ticks: a goal the new version adds as the
             // old one did keeps its place, running or not, and its calls go to the new version.
             if had_goals or reg.goals.len() != self.bindings.goal_edits.value.len() { self.goal_version += 1 }

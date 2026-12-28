@@ -343,8 +343,8 @@ export function startCommand(target: BuildTarget, archive = target.file, folder 
 /** The one-line installer for a system (site/install), or null where there isn't one. It takes the
  *  newest nightly, or with `stable` the newest stable release. */
 export function installCommand(target: BuildTarget, stable = false): string | null {
-	if (target.os === 'windows') return stable ? '& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release' : 'irm https://calcitemc.com/install.ps1 | iex';
-	if (target.os === 'linux') return `curl -fsSL https://calcitemc.com/install.sh | sh${stable ? ' -s -- --release' : ''}`;
+	if (target.os === 'windows') return `irm https://calcitemc.com/install${stable ? '-stable' : ''}.ps1 | iex`;
+	if (target.os === 'linux') return `curl -fsSL https://calcitemc.com/install${stable ? '-stable' : ''}.sh | sh`;
 	return null;
 }
 

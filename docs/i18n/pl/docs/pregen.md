@@ -58,6 +58,8 @@ Zadanie utrzymuje w pamięci do 1024 chunków naraz. Gdy na serwerze nikogo nie 
 
 Serwer zachowuje stan zadań po restarcie lub awarii. Calcite zapisuje postęp każdego zadania w pliku `data/calcite/pregen.dat` w folderze świata przy rozpoczęciu, wstrzymaniu, wznowieniu, anulowaniu i zakończeniu zadania. Robi to też co 30 sekund w trakcie pracy oraz przy każdym zapisie świata. Po ponownym uruchomieniu serwer podejmuje pracę od miejsca, w którym ją przerwał. Zadania wstrzymane czekają na wznowienie. Chunki, nad którymi serwer pracował tuż przed zatrzymaniem, generuje ponownie lub wczytuje z dysku.
 
+Jeśli serwer wyłączy wtyczkę, która generuje chunki danego wymiaru, wstrzyma tam zadanie i o tym poinformuje. Napraw wtyczkę, uruchom serwer ponownie i użyj `pregen continue`.
+
 Gracze mają pierwszeństwo. Gdy w danym wymiarze serwer wczytuje chunki dla gracza, który właśnie dołączył lub odkrywa nowy teren, zadanie nie zaczyna generować kolejnych chunków. W komunikacie o postępie pojawia się wtedy `giving way to players`. Zadanie wraca do pracy, gdy tylko serwer wczyta chunki gracza. Na komputerze testowym zmierzyliśmy, ile czasu po dołączeniu do serwera potrzebuje rzeczywisty klient gry na odebranie 90% chunków przy zasięgu widzenia ustawionym na 32 chunki. Bez wstępnego generowania trwało to 2,8 s, a w trakcie generowania od 3,5 do 3,7 s.
 
 Chunk wygenerowany z wyprzedzeniem jest taki sam jak ten, który powstałby, gdyby gracz dotarł tam pieszo, z wyjątkiem szczegółów takich jak rudy i skupiska granitu. Zależą one od kolejności generowania chunków, tak jak w wersji vanilla, i mogą się różnić na styku dwóch zadań wstępnego generowania lub tam, gdzie zadanie uruchomiono ponownie.

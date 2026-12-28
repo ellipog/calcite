@@ -8,6 +8,12 @@
 ///   failed.
 /// - `replaced`: a chunk saved again while the saver has the one before is read as it's now, and is
 ///   written once the saver says so of the later one.
+/// - `asked_meanwhile`: a chunk that the saver has as its region is first asked about is read once it's
+///   saved, not taken for one that was never there.
+/// - `refused_past`: a chunk that the saver refuses once the world is saved past the rescue journal is still
+///   read, and is handed over again till it's saved.
+/// - `refused_changed`: where such a chunk's starts changed meanwhile, the save of the change answers for it.
+/// - `refused_backlog`: a backlog that's refused whole doesn't hold the generator back.
 /// - `sealed`: what the thread hands over once a hot restart has closed the journal isn't saved, and its
 ///   store lets go. After a restart that failed the journal, opened again, takes what comes then.
 /// - `server`: a server with such an Overworld, whose generator has half-made chunks, lets go of the
@@ -18,8 +24,10 @@ module test.cal_2985
 import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
 import server.chunk_jobs.{Ask, ChunkGate, Done, HandedChunk, IoGenReader, IoState, PATCH_GEN, TakesChunks, ToSaver, Work, open_io_state, step_io}
+import server.holding.{Holding, PASSED}
 import server.i18n.{Locale, restart_stores}
 import server.link.{Link}
+import server.log.{Entry}
 import server.network.{RestartSettle}
 import server.saving.{Saving}
 import std.fs.{is_dir, make_dir_all, remove_dir_all, write}
@@ -34,7 +42,7 @@ import storage.store.{RecordKind, RecordStore, StoreId, StoreOwners, WorldId}
 import test.cal_1877.{answered_save, journal_holds}
 import test.cal_2890.{kept}
 import test.forced_generation.{normal_world}
-import test.storage_refused.{MemoryFactory, Provider}
+import test.storage_refused.{MemoryFactory, Provider, open_world}
 import test.support.hostile.{Rig, WORLDS, answer, open_server_in}
 import world.pos.{ChunkPos}
 
@@ -184,6 +192,183 @@ fn told_written(gen: mut IoGenReader) -> List<(i64, u64)> {
         out.extend(keys)
     }
     return out
+}
+
+fn asked_meanwhile() {
+    let folder = "{WORLDS}/cal2985-asked"
+    if is_dir(folder) { remove_dir_all(folder)! }
+    make_dir_all(folder.copy())!
+    let net = Net.new()!
+    var world = open_world(folder, "asked")
+    var store = world.stores.take(RecordKind.Chunk)!
+    var saver = store.saver(1)!
+    store.remember_absent()
+    let (state, asks, to_asks, looks, encodes, done, reader) = open_io_state(store, net.waker()!)
+    var io = state
+    var inbox = asks
+    var to = to_asks
+    var work = looks
+    var handed = Receiver<(List<HandedChunk>, bool)>()
+    to.send(Ask.HandOver(some(ToSaver.of(Taker { to: handed.sender() }, direct: true))))
+    let pos = ChunkPos { x: 0, z: 0 }
+    to.send(Ask.Write(pos, a_chunk("minecraft:full")))
+    steps(mut io, mut inbox)
+    let (chunks, _) = handed.next() ?? panic("cal_2985: the saver was handed nothing")
+    // The provider has nothing in the region yet.
+    to.send(Ask.Peek(ChunkPos { x: 1, z: 0 }))
+    steps(mut io, mut inbox)
+    check(work.next() == none, "a chunk that was never saved is read")
+    var lines = List<Entry>()
+    check(saver.write([(pos, some(chunks[0].bytes.value.copy()))], mut lines, []).all_written(), "the chunk wasn't saved: {lines}")
+    to.send(Ask.Taken([(pos, chunks[0].number, none)]))
+    to.send(Ask.Peek(pos))
+    steps(mut io, mut inbox)
+    let Work.Peek(at, _, _) = work.next() ?? panic("cal_2985: a saved chunk is taken for one that was never there") else panic("cal_2985: a look read something else")
+    check(at.x == 0 and at.z == 0, "a look at the chunk read {at.x}, {at.z}")
+    to.send(Ask.Close)
+    steps(mut io, mut inbox)
+    _ = (encodes, done, reader, io)
+    check(world.close() == none, "the store didn't close")
+    remove_dir_all(folder)!
+    println("ok asked_meanwhile")
+}
+
+// Has the thread step till the saver is handed a chunk, and gives its number.
+fn handed_on(io: mut IoState, inbox: mut Receiver<Ask>, handed: mut Receiver<(List<HandedChunk>, bool)>, what: str) -> u64 {
+    let start = unsafe { Instant.now() }
+    loop {
+        steps(mut io, mut inbox)
+        if let (chunks, _) = handed.next() {
+            if not chunks.is_empty() { return chunks[0].number }
+        }
+        check(unsafe { Instant.now() }.nanos_since(start) < 30000000000, String(what))
+        unsafe { thread.sleep(2000000) }
+    }
+}
+
+fn refused_past() {
+    let folder = "{WORLDS}/cal2985-refused"
+    if is_dir(folder) { remove_dir_all(folder)! }
+    make_dir_all(folder.copy())!
+    let net = Net.new()!
+    let (state, asks, to_asks, looks, encodes, done, reader) = open_io_state(thread_store(folder), net.waker()!)
+    var io = state
+    var inbox = asks
+    var to = to_asks
+    var work = looks
+    var back = done
+    var handed = Receiver<(List<HandedChunk>, bool)>()
+    to.send(Ask.HandOver(some(ToSaver.of(Taker { to: handed.sender() }, direct: true))))
+    to.send(Ask.Gate)
+    to.send(Ask.Durable(PASSED))
+    let pos = ChunkPos { x: 0, z: 0 }
+    to.send(Ask.Write(pos, a_chunk("minecraft:full")))
+    let first = handed_on(mut io, mut inbox, mut handed, "the saver was handed nothing")
+    to.send(Ask.Taken([(pos, first, some(String("no room")))]))
+    var held = Receiver<Holding>()
+    to.send(Ask.Held(held.sender()))
+    to.send(Ask.Whole(pos))
+    steps(mut io, mut inbox)
+    let waiting = held.next() ?? panic("cal_2985: what's held wasn't said")
+    check(waiting.refused == 1 and waiting.why == "no room", "{waiting.refused} refused chunks are held, for {waiting.why}")
+    let Work.Whole(_, stored) = work.next() ?? panic("cal_2985: a refused chunk isn't read") else panic("cal_2985: something else was read")
+    check(stored.sectors == a_chunk("minecraft:full"), "a refused chunk is read as something else")
+    check(handed.next() == none, "a refused chunk is handed over again at once")
+    let second = handed_on(mut io, mut inbox, mut handed, "a refused chunk was never tried again")
+    check(second > first, "the chunk was handed over again as {second}, after {first}")
+    to.send(Ask.Taken([(pos, second, none)]))
+    to.send(Ask.Held(held.sender()))
+    steps(mut io, mut inbox)
+    let after = held.next() ?? panic("cal_2985: what's held wasn't said")
+    check(after.refused == 0 and after.bytes == 0, "{after.refused} chunks and {after.bytes} bytes are held once all is saved")
+    to.send(Ask.Close)
+    steps(mut io, mut inbox)
+    check(io.closed, String("the thread didn't close"))
+    while let d = back.next() { _ = d }
+    _ = (encodes, reader)
+    remove_dir_all(folder)!
+    println("ok refused_past")
+}
+
+// A half-made chunk whose starts change while the saver has it, which then refuses it: the save of the change
+// answers for the refused one too, so the generator hears that the chunk is saved.
+fn refused_changed() {
+    let folder = "{WORLDS}/cal2985-changed"
+    if is_dir(folder) { remove_dir_all(folder)! }
+    make_dir_all(folder.copy())!
+    let net = Net.new()!
+    let (state, asks, to_asks, looks, encodes, done, reader) = open_io_state(thread_store(folder), net.waker()!)
+    var io = state
+    var saves = encodes
+    var inbox = asks
+    var to = to_asks
+    var gen = reader
+    var handed = Receiver<(List<HandedChunk>, bool)>()
+    to.send(Ask.HandOver(some(ToSaver.of(Taker { to: handed.sender() }, direct: true))))
+    to.send(Ask.Gate)
+    to.send(Ask.Durable(PASSED))
+    let pos = ChunkPos { x: 0, z: 0 }
+    park(mut io, mut inbox, mut to, mut saves, pos, 9, "minecraft:noise")
+    let first = handed_on(mut io, mut inbox, mut handed, "the saver was handed nothing")
+    to.send(Ask.PatchStarts(pos, Shared([]), 1))
+    steps(mut io, mut inbox)
+    let Work.PatchStarts(_, n, _, _) = saves.next() ?? panic("cal_2985: the change of the starts wasn't to be encoded") else panic("cal_2985: something else was to be encoded")
+    // The refusal comes before the change is handed over.
+    to.send(Ask.Saved(pos, n, 0, some(a_chunk("minecraft:carvers"))))
+    to.send(Ask.Taken([(pos, first, some(String("no room")))]))
+    let number = handed_on(mut io, mut inbox, mut handed, "the change was never handed over")
+    check(number > first, "the change was handed over as {number}, after {first}")
+    to.send(Ask.Taken([(pos, number, none)]))
+    steps(mut io, mut inbox)
+    let told = told_written(mut gen)
+    check(told.contains((0, 9u64)), "the generator was told {told} of a save that was refused at first")
+    to.send(Ask.Close)
+    steps(mut io, mut inbox)
+    check(io.closed, String("the thread didn't close"))
+    _ = (looks, done)
+    remove_dir_all(folder)!
+    println("ok refused_changed")
+}
+
+// So many chunks with the saver that the generator is told to hold back, all of them refused: it's told to
+// go on once none is with the saver.
+fn refused_backlog() {
+    let folder = "{WORLDS}/cal2985-backlog"
+    if is_dir(folder) { remove_dir_all(folder)! }
+    make_dir_all(folder.copy())!
+    let net = Net.new()!
+    let (state, asks, to_asks, looks, encodes, done, reader) = open_io_state(thread_store(folder), net.waker()!)
+    var io = state
+    var inbox = asks
+    var to = to_asks
+    var back = done
+    var handed = Receiver<(List<HandedChunk>, bool)>()
+    to.send(Ask.HandOver(some(ToSaver.of(Taker { to: handed.sender() }, direct: true))))
+    to.send(Ask.Gate)
+    to.send(Ask.Durable(PASSED))
+    for i in 0..400 { to.send(Ask.Write(ChunkPos { x: i % 20, z: i / 20 }, a_chunk("minecraft:full"))) }
+    var refusals = List<(ChunkPos, u64, String?)>()
+    let start = unsafe { Instant.now() }
+    while refusals.len() < 400 {
+        steps(mut io, mut inbox)
+        while let (more, _) = handed.next() {
+            for c in more { refusals.push((c.pos, c.number, some(String("no room")))) }
+        }
+        check(unsafe { Instant.now() }.nanos_since(start) < 30000000000, "the saver was handed only {refusals.len()} of 400 chunks")
+        unsafe { thread.sleep(2000000) }
+    }
+    to.send(Ask.Taken(refusals))
+    _ = step_io(mut io, mut inbox, false)
+    var pressed = List<bool>()
+    while let d = back.next() {
+        if let Done.SavePressure(p) = d { pressed.push(p) }
+    }
+    check(pressed == [true, false], "with every chunk refused, the pressure was told as {pressed}")
+    to.send(Ask.Close)
+    steps(mut io, mut inbox)
+    _ = (looks, encodes, reader)
+    remove_dir_all(folder)!
+    println("ok refused_backlog")
 }
 
 fn replaced() {
@@ -466,6 +651,10 @@ fn server() {
 pub fn main() {
     chunk_thread()
     replaced()
+    asked_meanwhile()
+    refused_past()
+    refused_changed()
+    refused_backlog()
     sealed()
     server()
     println("ok")

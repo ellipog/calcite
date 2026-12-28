@@ -1,6 +1,8 @@
 /// Live `by_asking` chunk decoration produces identical chunk bytes regardless of worker count
 /// (1, 2, 4, and 8 workers) and across repeated multi-worker runs, including when saved chunks on
-/// disk are interleaved with ungenerated asks (CAL-1795, D2303).
+/// disk are interleaved with ungenerated asks (CAL-1795, D2303). With ticket levels the order chunks
+/// are decorated in can depend on the threads' timing (D2561), so there it's runs with the same order
+/// that must have the same bytes (CAL-3478).
 module test.cal_1795
 
 import pack.data.{Data}
@@ -105,6 +107,12 @@ fn collect_within(jobs: mut ChunkJobs, net: Net, events: mut List<Event>, ctx: C
 }
 
 fn close_jobs(jobs: mut ChunkJobs, net: Net, events: mut List<Event>) {
+    _ = close_changed(mut jobs, net, mut events)
+}
+
+// Closes `jobs`, and the chunks that changed once more by then.
+fn close_changed(jobs: mut ChunkJobs, net: Net, events: mut List<Event>) -> List<(ChunkPos, SavedChunk)> {
+    var changed = List<(ChunkPos, SavedChunk)>()
     jobs.close()
     var closed = false
     let start = unsafe { Instant.now() }
@@ -116,10 +124,12 @@ fn close_jobs(jobs: mut ChunkJobs, net: Net, events: mut List<Event>) {
             match done {
                 Done.Drained => jobs.close_io(),
                 Done.Closed(_, _) => closed = true,
+                Done.Redecorated(pos, saved) => changed.push((pos, saved)),
                 _ => {},
             }
         }
     }
+    return changed
 }
 
 fn run_overflow_renewal(setup: own GenSetup, ctx: ChunkContext, workers: i32) -> Map<i64, List<u8>> {
@@ -152,12 +162,21 @@ fn run_overflow_renewal(setup: own GenSetup, ctx: ChunkContext, workers: i32) ->
     return last
 }
 
-fn run_view_shift(setup: own GenSetup, ctx: ChunkContext, workers: i32) -> Map<i64, List<u8>> {
+struct ViewRun {
+    workers: i32
+    chunks: Map<i64, List<u8>>
+    // The chunks in the order they were decorated.
+    order: List<ChunkPos>
+}
+
+fn run_view_shift(setup: own GenSetup, ctx: ChunkContext, workers: i32, levels: bool) -> ViewRun {
     let root = temp_dir()!
     let dir = join(root.copy(), "world")
     make_dir_all(dir.copy())!
     let net = Net.new()!
     var jobs = ChunkJobs.new(join(dir.copy(), "region"), ctx.copy(), some(setup), net.waker()!, workers, false)
+    var decorations = Receiver<ChunkPos>()
+    jobs.tell_decorated_for_test(decorations.sender())
     jobs.set_gen_time(fixed_time())
     var events = List<Event>()
     var last = Map<i64, List<u8>>()
@@ -169,7 +188,7 @@ fn run_view_shift(setup: own GenSetup, ctx: ChunkContext, workers: i32) -> Map<i
     for z in -3..4 {
         for x in -3..4 {
             let pos = ChunkPos { x: x, z: z }
-            jobs.ticket_level(pos, 31 + x.abs().max(z.abs()))
+            if levels { jobs.ticket_level(pos, 31 + x.abs().max(z.abs())) }
             if x.abs().max(z.abs()) == 3 {
                 jobs.init_only(pos, INIT_WANT)
                 decorated.insert(key(x, z), true)
@@ -189,7 +208,7 @@ fn run_view_shift(setup: own GenSetup, ctx: ChunkContext, workers: i32) -> Map<i
             let k = key(x, z)
             let pos = ChunkPos { x: x, z: z }
             let edge = (x - 3).abs().max(z.abs()) == 3
-            jobs.ticket_level(pos, 31 + (x - 3).abs().max(z.abs()))
+            if levels { jobs.ticket_level(pos, 31 + (x - 3).abs().max(z.abs())) }
             if finished.contains(k) {
                 continue
             }
@@ -211,10 +230,14 @@ fn run_view_shift(setup: own GenSetup, ctx: ChunkContext, workers: i32) -> Map<i
         }
     }
     collect(mut jobs, net, mut events, ctx, finished2, decorated2, mut last, mut saved_full)
-    close_jobs(mut jobs, net, mut events)
+    for (pos, saved) in close_changed(mut jobs, net, mut events) {
+        last.insert(key(pos.x, pos.z), bytes_of(ctx, pos, saved))
+    }
     remove_dir_all(root)!
     assert(last.len() == 70, "expected 70 chunks, got {last.len()}")
-    return last
+    var order = List<ChunkPos>()
+    while let pos = decorations.next() { order.push(pos) }
+    return ViewRun { workers: workers, chunks: last, order: order }
 }
 
 // Pre-saves three chunks, then asks a 5x5 view mixing saved hits (which take `GenIn.AskDone` rather
@@ -272,7 +295,7 @@ fn run_mixed_saved(setup: own GenSetup, ctx: ChunkContext, workers: i32) -> Map<
     return last
 }
 
-fn compare_chunks(base: Map<i64, List<u8>>, got: Map<i64, List<u8>>, label: str) {
+fn compare_chunks(base: Map<i64, List<u8>>, got: Map<i64, List<u8>>, label: String) {
     assert(got.len() == base.len(), "{label}: chunk count {got.len()} != {base.len()}")
     var diffs: usize = 0
     var first_pos = String()
@@ -288,6 +311,60 @@ fn compare_chunks(base: Map<i64, List<u8>>, got: Map<i64, List<u8>>, label: str)
         }
     }
     assert(diffs == 0, "{label}: {diffs} of {base.len()} chunks differed from 1-worker baseline (first at {first_pos})")
+}
+
+// Whether two runs decorated the same chunks, and each two of them within 2 of each other the same way
+// round. The features of two further apart never go in the same chunk.
+fn same_order(a: List<ChunkPos>, b: List<ChunkPos>) -> bool {
+    var places = Map<i64, usize>()
+    for i in 0..b.len() { places.insert(key(b[i].x, b[i].z), i) }
+    if a.len() != b.len() or places.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let first = places.get(key(a[i].x, a[i].z)) else return false
+        for k in i + 1..a.len() {
+            if (a[i].x - a[k].x).abs() > 2 or (a[i].z - a[k].z).abs() > 2 { continue }
+            let second = places.get(key(a[k].x, a[k].z)) else return false
+            if second < first { return false }
+        }
+    }
+    return true
+}
+
+fn check_same_order() {
+    let at = |x: i32, z: i32| ChunkPos { x: x, z: z }
+    let order: List<ChunkPos> = [at(0, 0), at(2, 0), at(3, 0)]
+    assert(same_order(order, [at(0, 0), at(2, 0), at(3, 0)]))
+    assert(not same_order(order, [at(2, 0), at(3, 0), at(0, 0)]), "two neighbours the other way round")
+    assert(same_order([at(0, 0), at(3, 0)], [at(3, 0), at(0, 0)]), "two that share no chunk")
+    assert(not same_order(order, [at(0, 0), at(2, 0), at(4, 0)]), "another chunk")
+    assert(not same_order(order, [at(0, 0), at(2, 0)]), "one less")
+}
+
+// With ticket levels, a center whose first stages are done goes on to its features while a nearer one still
+// waits, so which of two neighbours is decorated first can depend on the threads' timing (D2561), as where
+// the asks come just as the generator settles (CAL-3478). What's made then differs where their features meet.
+// The order says all of it: two runs with the same one have the same bytes, whatever the worker count.
+fn check_ticket_levels(setup: GenSetup, ctx: ChunkContext) {
+    var runs = List<ViewRun>()
+    var compared = 0usize
+    for workers in [1, 2, 4, 4, 8, 1, 2, 4, 8, 1] {
+        if runs.len() + compared >= 5 and compared > 0 { break }
+        let run = run_view_shift(setup.copy(), ctx.copy(), workers, true)
+        var known = false
+        for other in runs {
+            if same_order(other.order, run.order) {
+                compare_chunks(other.chunks, run.chunks, "ticket levels, workers={workers} after {other.workers}, decorated in the same order")
+                known = true
+                break
+            }
+        }
+        if known {
+            compared += 1
+        } else {
+            runs.push(run)
+        }
+    }
+    assert(compared > 0, "no two of {runs.len()} runs with ticket levels decorated in the same order")
 }
 
 // Exercises `IoState.recent` (`Ask.Chunk` answered in-memory on the IO thread) interleaved with
@@ -790,11 +867,13 @@ pub fn main() {
     }
     let ctx = ChunkContext { format: ChunkFormat.new(regs)!, table: table, min_section: -4, sections: 24, sky_light: true }
 
-    let base = run_view_shift(setup.copy(), ctx.copy(), 1)
-    compare_chunks(base, run_view_shift(setup.copy(), ctx.copy(), 2), "workers=2")
-    compare_chunks(base, run_view_shift(setup.copy(), ctx.copy(), 4), "workers=4 (run 1)")
-    compare_chunks(base, run_view_shift(setup.copy(), ctx.copy(), 4), "workers=4 (run 2)")
-    compare_chunks(base, run_view_shift(setup.copy(), ctx.copy(), 8), "workers=8")
+    check_same_order()
+    let base = run_view_shift(setup.copy(), ctx.copy(), 1, false).chunks
+    compare_chunks(base, run_view_shift(setup.copy(), ctx.copy(), 2, false).chunks, "workers=2")
+    compare_chunks(base, run_view_shift(setup.copy(), ctx.copy(), 4, false).chunks, "workers=4 (run 1)")
+    compare_chunks(base, run_view_shift(setup.copy(), ctx.copy(), 4, false).chunks, "workers=4 (run 2)")
+    compare_chunks(base, run_view_shift(setup.copy(), ctx.copy(), 8, false).chunks, "workers=8")
+    check_ticket_levels(setup, ctx)
 
     let overflow = run_overflow_renewal(setup.copy(), ctx.copy(), 1)
     compare_chunks(overflow, run_overflow_renewal(setup.copy(), ctx.copy(), 2), "overflow/renewal workers=2")
