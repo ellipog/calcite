@@ -374,6 +374,15 @@ fn units() {
     assert(read_head("GET / HTTP/1.1\r\nContent-Length: 9223372036854775808\r\n\r\n".to_bytes())!.invalid, "a Content-Length past the signed long range")
     let zero_padded = read_head("GET / HTTP/1.1\r\nContent-Length: 03\r\n\r\nabc".to_bytes())!
     assert(not zero_padded.invalid and zero_padded.content_length == some(3usize), "a zero-padded Content-Length")
+    // Transfer-Encoding follows Netty's RFC 9112 checks: chunked only, once and last, HTTP/1.1
+    // alone, and never beside a Content-Length.
+    assert(not read_head("GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_bytes())!.invalid, "a chunked head")
+    assert(not read_head("GET / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n".to_bytes())!.invalid, "chunked last")
+    assert(read_head("GET / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n".to_bytes())!.invalid, "a transfer coding not ending in chunked")
+    assert(read_head("GET / HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\n\r\n".to_bytes())!.invalid, "chunked not last")
+    assert(read_head("GET / HTTP/1.1\r\nTransfer-Encoding: chunked, chunked\r\n\r\n".to_bytes())!.invalid, "chunked twice")
+    assert(read_head("GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\nabc".to_bytes())!.invalid, "chunked with a Content-Length")
+    assert(read_head("GET / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n".to_bytes())!.invalid, "chunked on HTTP/1.0")
     assert(read_head("GET / HTTP/1.1\u{b}\r\nHost: a\r\n\r\n".to_bytes())!.invalid, "a request line with a trailing vertical tab")
     assert(read_head("GET / HTTP/1.1\u{7f}\r\nHost: a\r\n\r\n".to_bytes())!.invalid, "a request line with a trailing DEL")
 }
@@ -1529,6 +1538,19 @@ pub fn main() {
     env.open()
     env.send("GET / HTTP/1.0\r\nHost: localhost\r\nAuthorization: Bearer {SECRET}\r\nExpect: something-else\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n".to_bytes())
     check(env.head(), "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+
+    // A chunked request body is taken before the handshake, as Netty's decoder and aggregator
+    // take it: the answer waits for the last chunk, and no chunk byte is read as a frame.
+    env.open()
+    var chunked_upgrade = upgrade_with("Transfer-Encoding: chunked\r\n")
+    chunked_upgrade.extend("4;x=1\r\nabcd\r\n".to_bytes())
+    env.send(chunked_upgrade)
+    env.turn()
+    assert(env.buf.is_empty(), "the handshake answered before its chunked body ended")
+    env.send("0\r\nX-Trailer: value\r\n\r\n".to_bytes())
+    check(env.head(), "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+    env.send(masked(9, "hey".to_bytes()))
+    check(joined(env.frames(1)), "10:[104, 101, 121]\n")
 
     // A bearer token after the scheme needs no space, as `AuthenticationHandler` trims it.
     env.open()
