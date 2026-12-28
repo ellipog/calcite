@@ -4344,7 +4344,7 @@ pub struct PluginHost {
     // The address of that call's `ServiceFrame`, 0 where it has none: whose services and plugin events
     // it's in now.
     living_frame: u64 = 0
-    // Whether that call was lent `bindings` themselves, as `invoke_live` lends them.
+    // Whether that call was lent `bindings` themselves, as `invoke_lent` lends them.
     living_lent: bool = false
     // While they do: what's that call's alone, the client it's charged to and the fuel it had left.
     aside: List<(CallAside, u64, i64)> = []
@@ -7431,9 +7431,14 @@ impl PluginHost {
             if scope == SCOPE_LIVE and not self.bindings.lent and self.plugins[i].keeps_live(scope, kind) {
                 if let Backend.Native(_) = self.plugins[i].backend {
                     self.living_lent = true
-                    let out = invoke_live(mut self.plugins[i], mut self.bindings, handler, slot, budget, kind, subject, input, faults)
+                    let out = invoke_lent(mut self.plugins[i], mut self.bindings, handler, slot, scope, budget, kind, subject, input, faults)
                     self.living_lent = false
                     return out
+                }
+            }
+            if scope == SCOPE_NET and kind == CALL_KIND_FRAME and self.bindings.net.connection_heap and not self.bindings.lent {
+                if let Backend.Native(_) = self.plugins[i].backend {
+                    return invoke_lent(mut self.plugins[i], mut self.bindings, handler, slot, scope, budget, kind, subject, input, faults)
                 }
             }
             return invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input, faults)
@@ -10402,11 +10407,12 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
     return out
 }
 
-// `invoke` for a call of a native plugin's live instance with the server lent to it, which reaches
-// no other plugin: it's lent the loader's own `bindings`, as the server makes such a call for
-// nearly every block entity in each tick, and a copy of them costs more than most of those calls
-// (CAL-2676).
-fn invoke_live(p: mut Plugin, bindings: mut Bindings, handler: String, slot: usize, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool) -> Outcome {
+// `invoke` for a call of a native plugin that reaches no other plugin: it's lent the loader's own
+// `bindings`, as a copy of them costs more than most of these calls. One is a call of its live instance
+// with the server lent to it, which the server makes for nearly every block entity in each tick
+// (CAL-2676). The other is a frame of a translated connection with a heap of its own, which comes for
+// every packet of every such player.
+fn invoke_lent(p: mut Plugin, bindings: mut Bindings, handler: String, slot: usize, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool) -> Outcome {
     let nest = bindings.nest
     let outer = clock_ns(nest)
     set_clock(nest, 0)
@@ -10416,11 +10422,13 @@ fn invoke_live(p: mut Plugin, bindings: mut Bindings, handler: String, slot: usi
     let draws = bindings.draws
     let epoch = p.reload_epoch
     let out = if let Backend.Native(lib) = mut p.backend {
+        let live = scope == SCOPE_LIVE
+        let root = if live { LIVE_ROOT } else { bindings.net.connection }
         let state = lib.lend(mut bindings, epoch)
-        let token = lib.begin(SCOPE_LIVE, false, input).raw
+        let token = lib.begin(scope, false, input).raw
         let n = u32.wrap(input.len())
         let at = lib.call_entry()
-        let frame = if lib.frame_root != 0 { some(FrameCall { connection: LIVE_ROOT, setter: lib.frame_root, entry: at, token: token, kind: kind, target: subject, len: n, invoke: run_call, live: true }) } else { none }
+        let frame = if lib.frame_root != 0 { some(FrameCall { connection: root, setter: lib.frame_root, entry: at, token: token, kind: kind, target: subject, len: n, invoke: run_call, live: live }) } else { none }
         let ended = p.guard.run(handler, budget, statuses_fault, || run_call(at, token, kind, subject, n), state, frame: frame, service_clock: clock)
         lib.end_lent(mut bindings)
         ended
