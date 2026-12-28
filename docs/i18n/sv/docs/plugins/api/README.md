@@ -150,6 +150,7 @@ Ett handtag är en `u64`: platsens index i bit 0 till 31, platsens generation i 
 | `resource_packs` | 12 | 1.8 | Resurspaket som en plugin publicerar medan servern kör, och som spelarna hämtar från serverns egen port eller från adressen som operatören har angett. |
 | `live` | 14 | 1.22 | En liveinstans: minne som varar mellan pluginens anrop, utom de för worldgen och råpaket, och funktioner som läser och ändrar världen direkt. Bara native-pluginer. |
 | `feature_types` | 15 | 1.22 | Feature-typer från pluginen som datapaket kan använda i världsgenereringen. Ett förbyggt native-bibliotek har det också. |
+| `storage_jobs` | 17 | 1.44 | Jobb för en `storage_claim`-leverantör: servern säger vilka poster den snart läser, kör arbete som leverantören delar ut på andra trådar och ber om underhåll medan inget annat efterfrågas. Guiden för lagringsleverantörer beskriver operationerna. |
 | `data_folder` | 13 | 1.20 | En mapp i `plugins/` som en plugin läser och skriver direkt, till exempel den den hade som Java-plugin. |
 | `web` | 16 | 1.28 | Webbsidor på serverns egen port, eller på en port som operatören anger, som ett program på den här maskinen svarar på. En server med `plugin-web=false` har den inte. |
 

@@ -150,6 +150,7 @@ A handle is a `u64`: the slot index in bits 0 to 31, the slot's generation in bi
 | `resource_packs` | 12 | 1.8 | Resource packs a plugin publishes while the server runs, which players download from the server's own port or the operator's address. |
 | `live` | 14 | 1.22 | A live instance: memory that lasts between the plugin's calls, other than those for worldgen and raw packets, and functions that read and change the world at once. Native plugins only. |
 | `feature_types` | 15 | 1.22 | Feature types of the plugin's for data packs to use in world generation. A prebuilt native library has it too. |
+| `storage_jobs` | 17 | 1.44 | Jobs for a `storage_claim` provider: the server tells it which records it will read soon, runs work it hands out on other threads, and asks it for upkeep while nothing else is asked of it. The storage provider guide has the operations. |
 | `data_folder` | 13 | 1.20 | One folder in `plugins/` that a plugin reads and writes at once, such as the one it had as a Java plugin. |
 | `web` | 16 | 1.28 | Web pages on the server's own port, or on one the operator sets, answered by a program on this machine. A host with `plugin-web=false` doesn't have it. |
 
