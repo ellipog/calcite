@@ -1,0 +1,74 @@
+/// Times `@e[predicate=...]` over 500 cows with 1 and 30 players on the server, comparing against
+/// `@e[type=cow]` without a predicate. Run from the repository's root on the data read from the
+/// server jar at oracle/jars/.
+///
+/// calx --release src/rig/selector_predicate_bench.calx
+module rig.selector_predicate_bench
+
+import pack.repository.{Setup as PackSetup}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.time.{Instant}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+import world.modes.{Difficulty, GameType}
+
+const MCMETA: str = #"{"pack":{"description":"bench","min_format":129,"max_format":129}}"#
+const RIDES: str = #"{"type":"minecraft:entity_properties","entity":"this","predicate":{"vehicle":{"minecraft:entity_type":"minecraft:oak_boat"}}}"#
+
+fn median(values: List<i64>) -> i64 {
+    var sorted = values.copy()
+    sorted.sort()
+    return sorted[sorted.len() / 2]
+}
+
+fn begin(base: Vanilla, dir: String) -> Rig {
+    let packs = join(dir.copy(), "packs")
+    make_dir_all(join(packs.copy(), "bench/data/bench/predicate"))!
+    write_text(join(packs.copy(), "bench/pack.mcmeta"), MCMETA)!
+    write_text(join(packs.copy(), "bench/data/bench/predicate/rides.json"), RIDES)!
+    var v = base.copy()
+    v.world.packs_setup = some(PackSetup { datapacks: packs, make: false, safe: false, init: true, features: VANILLA_FEATURES, config: DataPacks { enabled: [String("vanilla")], disabled: [] } })
+    v.world.allow = some(AllowList.nothing())
+    let (made, _) = one_player(v, RsaKey.generate(1024), String("predicate-bench"), String("P0"), true)
+    var rig = made
+    var data = LevelData.new_world(String("bench"), GameType.Creative, Difficulty.Normal, false, DataPacks { enabled: [String("vanilla")], disabled: [] }, VANILLA_FEATURES)
+    data.time = i64(rig.game_time())
+    rig.server.set_level(some(data), String("bench"), String("calcite"))
+    rig.server.find_packs_at_start()
+    for c in ["reload", "datapack enable \"file/bench\"", "gamerule spawn_mobs false", "forceload add -64 -64 63 63"] {
+        rig.console(String(c))
+    }
+    for _ in 0..40 { rig.tick() }
+    _ = answer(mut rig, "datapack enable \"file/bench\"")
+    return rig
+}
+
+fn took(rig: mut Rig, command: String) -> i64 {
+    let began = unsafe { Instant.now() }
+    rig.server.rcon(command)
+    let us = i64.wrap(unsafe { Instant.now() }.nanos_since(began)) / 1000
+    _ = rig.server.rcon_reply()
+    rig.settle()
+    return us
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    for players in [1, 30] {
+        let dir = temp_dir()!
+        var rig = begin(v, dir.copy())
+        for i in 1..players { _ = rig.join("P{i}") }
+        for i in 0..500 { rig.console_fast("summon cow {i % 25 * 2} -60 {i / 25 * 2} \{NoAI:1b\}") }
+        for _ in 0..20 { rig.tick() }
+        for (name, test) in [("plain", "type=cow"), ("predicate", "type=cow,predicate=bench:rides")] {
+            var times = List<i64>()
+            for _ in 0..9 { times.push(took(mut rig, "execute if entity @e[{test}]")) }
+            println("bench selector {name} mobs=500 players={players} p50_us={median(times)}")
+        }
+        stopped(mut rig)
+        match remove_dir_all(dir) { ok => {}, err(_) => {} }
+    }
+}
