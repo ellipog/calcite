@@ -109,7 +109,7 @@ Mit `change` prüfst du die Änderungen am Stapel. `component` liest den tatsäc
 
 Binde einen einzelnen Stapel mit `edit.bind_to(ctx, owner)` an die UUID des Spielers. Lies die Bindung mit `edit.bound_to(ctx)` oder entferne sie mit `edit.unbind(ctx)`. Speichere den geänderten Stapel. Die UUID ist in `minecraft:custom_data` unter `calcite:soulbound` sichtbar. Ältere Server ohne diese Funktion behandeln sie als gewöhnliche Daten.
 
-Der Besitzer kann den Gegenstand verschieben und anlegen, aber weder wegwerfen noch in eine Truhe legen. Ein gebundener Block lässt sich nicht platzieren. Er bleibt beim Tod erhalten, auch mit dem Fluch des Verschwindens. Die Einschränkung gilt auch für Bündel und Kisten, die ihn enthalten. Trichter können ihn nicht bewegen. Verbrauch und Verschleiß bleiben möglich. Operatoren und Plugins mit Schreibzugriff können ihn weiterhin ersetzen oder entfernen.
+Der Besitzer kann den Gegenstand verschieben und anlegen, aber weder wegwerfen noch in eine Truhe legen. Ein gebundener Block lässt sich nicht platzieren. Ein gebundenes Boot, eine Lore, ein Rüstungsständer oder ein Gemälde schon, und beim Abbauen wird daraus ein gewöhnlicher Gegenstand. Er bleibt beim Tod erhalten, auch mit dem Fluch des Verschwindens. Die Einschränkung gilt auch für Bündel und Kisten, die ihn enthalten. Trichter können ihn nicht bewegen. Verbrauch und Verschleiß bleiben möglich. Operatoren und Plugins mit Schreibzugriff können ihn weiterhin ersetzen oder entfernen.
 
 ### Individuelle Gegenstandsbeschreibungen {#lore-per-viewer}
 

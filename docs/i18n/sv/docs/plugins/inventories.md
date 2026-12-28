@@ -109,7 +109,7 @@ I ett regionåteranrop skickar du den aktuella platsen från `inventory_get` til
 
 Bind en stapel med `edit.bind_to(ctx, owner)`, där `owner` är spelarens UUID. Läs bindningen med `edit.bound_to(ctx)` eller ta bort den med `edit.unbind(ctx)`. Spara den ändrade stapeln. UUID:t syns i `minecraft:custom_data` under `calcite:soulbound`. Äldre servrar utan stöd behandlar det som vanliga data.
 
-Ägaren kan flytta föremålet och bära det som utrustning men kan inte kasta det eller lägga det i en kista. Ett bundet block kan inte placeras. Ägaren behåller det vid dödsfall även med försvinnandets förbannelse. Begränsningen gäller också påsar och lådor som innehåller föremålet. Trattar kan inte flytta det. Föremålet kan fortfarande slitas eller förbrukas. Operatörer och insticksprogram med skrivåtkomst kan ersätta eller ta bort det.
+Ägaren kan flytta föremålet och bära det som utrustning men kan inte kasta det eller lägga det i en kista. Ett bundet block kan inte placeras. En bunden båt, gruvvagn, ett rustningsställ eller en tavla kan det, och blir ett vanligt föremål när det förstörs. Ägaren behåller det vid dödsfall även med försvinnandets förbannelse. Begränsningen gäller också påsar och lådor som innehåller föremålet. Trattar kan inte flytta det. Föremålet kan fortfarande slitas eller förbrukas. Operatörer och insticksprogram med skrivåtkomst kan ersätta eller ta bort det.
 
 ### Beskrivning per betraktare {#lore-per-viewer}
 

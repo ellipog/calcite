@@ -109,7 +109,7 @@ In one region callback, pass the current slot from `inventory_get` to `spend`. O
 
 Bind an individual stack with `edit.bind_to(ctx, owner)`, where `owner` is the player's UUID. Read it with `edit.bound_to(ctx)` or remove it with `edit.unbind(ctx)`. Save the edited stack. The UUID is visible in `minecraft:custom_data` under `calcite:soulbound`. Use a server with binding support. Older servers treat it as ordinary data.
 
-The owner can move and equip the item, but cannot drop it or store it in a chest. A bound block cannot be placed. It stays on death, even with Curse of Vanishing. A bundle or box containing it is also restricted. Hoppers cannot move it. Binding does not prevent wear or consumption. Operators and plugins with write access can still replace or remove it.
+The owner can move and equip the item, but cannot drop it or store it in a chest. A bound block cannot be placed. A bound boat, minecart, armor stand or painting can, and becomes an ordinary item when broken. It stays on death, even with Curse of Vanishing. A bundle or box containing it is also restricted. Hoppers cannot move it. Binding does not prevent wear or consumption. Operators and plugins with write access can still replace or remove it.
 
 ### Lore per viewer
 
