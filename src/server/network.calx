@@ -10875,6 +10875,9 @@ pub struct Network {
     // and those of the location triggers, by the trigger, of the listeners every player starts
     // with. Emptied with the two above, `clear_conditions`.
     inventory_plans: Map<String, Shared<List<(Listener, Shared<List<u8>>)>>> = Map<String, Shared<List<(Listener, Shared<List<u8>>)>>>()
+    // The common trigger definitions only. Per-player eligibility and order
+    // are evaluated at the award, never cached across players.
+    recipe_plan: Shared<UnlockIndex>? = none
     location_plans: Map<String, Shared<List<LocationCriterion>>> = Map<String, Shared<List<LocationCriterion>>>()
     advancement_rewards_cached: (bool, bool)? = none
     biomes_set_cache: List<List<u8>> = List<List<u8>>()
@@ -51020,6 +51023,7 @@ impl Network {
         self.cond_reqs_cache.clear()
         self.simple_trigger_plans.clear()
         self.inventory_plans.clear()
+        self.recipe_plan = none
         self.location_plans.clear()
     }
 
@@ -53208,7 +53212,19 @@ impl Network {
     // condition holds, awarded. Its `recipes` are a holder set, one ID, a list of them or a tag of
     // the packs' recipes, any of which is the recipe, `holder.is` (CAL-214, CAL-497).
     fn recipe_unlocked(mut self, con: mut Connection, id: String) {
-        let matched = self.recipe_listeners(con, id)
+        // Index the listeners everyone starts with once, as for inventory changes.
+        // After a revoke the player's own listeners can differ from that set.
+        let matched = if let entries = con.player.advancements.default_trigger_entries("minecraft:recipe_unlocked") {
+            if self.recipe_plan == none {
+                var all = List<(Listener, Tag)>()
+                for (key, encoded) in entries.value {
+                    all.push((key.copy(), decode_conditions_nbt(encoded.value)))
+                }
+                self.recipe_plan = some(Shared(UnlockIndex.build(all, 0, self.advancement_reloads)))
+            }
+            let plan = self.recipe_plan.copy()!
+            self.indexed_recipe_listeners(con, id, plan.value)
+        } else { self.recipe_listeners(con, id) }
         self.award_all(mut con, matched)
     }
 
@@ -102825,15 +102841,18 @@ impl Network {
             }
             // A map whose data tracks more than 256 decorations fails, `isTrackedCountOverLimit`.
             if let map = map_of(some(stack.copy())) {
+                let suspended = self.suspend_map_loans()
                 self.ready_map(map)
+                var over = false
                 if let data = self.world.maps.lend(map) {
-                    let over = data.tracked_over(256)
+                    over = data.tracked_over(256)
                     self.world.maps.give_back(map, data)
-                    if over {
-                        all.list.give_back_hanging(h)
-                        self.put_entities(d, all)
-                        return
-                    }
+                }
+                self.resume_map_loans(suspended)
+                if over {
+                    all.list.give_back_hanging(h)
+                    self.put_entities(d, all)
+                    return
                 }
             }
             let one = with_count(stack.copy(), 1) ?? stack.copy()
@@ -104175,6 +104194,9 @@ impl Network {
         let b = box_of(con.player, con.player.x, con.player.y, con.player.z)
         let me = con.player.entity_id
         let ours = self.collision_rule_of(con)
+        // On foot, players at the very same X and Z give no push in either
+        // direction. Still count them when checking for cramming.
+        let skip_coincident = self.world.cramming <= 0 and con.player.vehicle == none
         var others = List<usize>()
         if self.pairs_held != some(d) {
             var found_others = List<(u64, usize)>()
@@ -104193,6 +104215,7 @@ impl Network {
                         if not in_world(c) or c.player.dim != d or c.player.entity_id == me {
                             continue
                         }
+                        if skip_coincident and c.player.x == con.player.x and c.player.z == con.player.z { continue }
                         let cb = box_of(c.player, c.player.x, c.player.y, c.player.z)
                         if not cb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                             continue
@@ -104241,6 +104264,7 @@ impl Network {
                                     if c.player.x + chalf <= b.min_x or c.player.x - chalf >= b.max_x or c.player.z + chalf <= b.min_z or c.player.z - chalf >= b.max_z or c.player.y + 1.8001 * cscale <= b.min_y or c.player.y >= b.max_y {
                                         continue
                                     }
+                                    if skip_coincident and c.player.x == con.player.x and c.player.z == con.player.z { continue }
                                     let cb = box_of(c.player, c.player.x, c.player.y, c.player.z)
                                     if not cb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                                         continue
@@ -104270,6 +104294,7 @@ impl Network {
                         if c.player.x + chalf <= b.min_x or c.player.x - chalf >= b.max_x or c.player.z + chalf <= b.min_z or c.player.z - chalf >= b.max_z or c.player.y + 1.8001 * cscale <= b.min_y or c.player.y >= b.max_y {
                             continue
                         }
+                        if skip_coincident and c.player.x == con.player.x and c.player.z == con.player.z { continue }
                         let cb = box_of(c.player, c.player.x, c.player.y, c.player.z)
                         if not cb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                             continue
@@ -104328,7 +104353,7 @@ impl Network {
             }
             // The mobs, boats and minecarts their team's collision rule lets them push, with theirs
             // (CAL-517).
-            mobs = es.list.pushed_by_player(me, con.player.x, con.player.z, b, pushes, pushed, team_ser, lf, f, self.levels[d], other_ids.copy())
+            mobs = es.list.pushed_by_player(me, con.player.x, con.player.z, b, pushes, pushed, team_ser, lf, f, self.levels[d], other_ids)
             turns = es.list.push_turns.copy()
             free_mobs = if mobs > 0 { es.list.pushed_not_riding } else { 0 }
             player_pushes_out = es.list.take_player_pushes()
@@ -104364,12 +104389,26 @@ impl Network {
         // Pushed back only while they're alive.
         let pushed_back = pushed and con.player.entity_data.float(HEALTH) > 0.0f32
         // The other players not among the turns, where the mobs weren't looked at, last.
-        if pushes {
+        if pushes and other_ids.len() > 16 {
+            // Keep the original traversal order, including the first occurrence
+            // of any player missing from the entity sections.
+            var scheduled = OpenHashSet<i32>(other_ids.len())
+            for (id, player, _, _) in turns {
+                if player { scheduled.insert(id) }
+            }
+            for id in other_ids {
+                if not scheduled.contains(id) {
+                    scheduled.insert(id)
+                    turns.push((id, true, 0.0, 0.0))
+                }
+            }
+        } else if pushes {
             for oid in other_ids {
                 var in_turns = false
                 for (tid, player, _, _) in turns {
                     if player and tid == oid {
                         in_turns = true
+                        break
                     }
                 }
                 if not in_turns {
@@ -114538,7 +114577,9 @@ impl Network {
             return self.base_use_on(mut con, hand, held, c) ?? false
         }
         if let id = map_of(some(held.copy())) {
+            let suspended = self.suspend_map_loans()
             self.ready_map(id)
+            var keep = true
             if let lent = self.world.maps.lend(id) {
                 var data = lent
                 let time = self.levels[d].time_now()
@@ -114551,8 +114592,12 @@ impl Network {
                 }
                 self.world.maps.give_back(id, data)
                 if not toggled {
-                    return false
+                    keep = false
                 }
+            }
+            self.resume_map_loans(suspended)
+            if not keep {
+                return false
             }
         }
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
@@ -175201,8 +175246,12 @@ struct UnlockIndex {
 
 impl UnlockIndex {
     fn of(advancements: PlayerAdvancements, reloads: u64) -> UnlockIndex {
-        var out = UnlockIndex { version: advancements.listen_version(), reloads: reloads }
-        for (key, conditions) in advancements.listening(String("minecraft:recipe_unlocked")) {
+        return UnlockIndex.build(advancements.listening(String("minecraft:recipe_unlocked")), advancements.listen_version(), reloads)
+    }
+
+    fn build(listeners: List<(Listener, Tag)>, version: u64, reloads: u64) -> UnlockIndex {
+        var out = UnlockIndex { version: version, reloads: reloads }
+        for (key, conditions) in listeners {
             if let Tag.Str(s) = field_of(conditions, "recipes") {
                 if not s.starts_with("#") {
                     // One that isn't an ID holds no recipe, as `held_in_set` has it.
