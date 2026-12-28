@@ -177,7 +177,7 @@ pub struct Brute {
 | `name` | Vad den heter när en klient saknar översättning för typen. |
 | `goals` | Vad den gör: `'base'` (standard), `'none'` eller en [lista med mål](#goals-of-its-own). |
 | `sounds` | Hur den låter: `ambient`, `hurt`, `death` och `step`, var och en ID:t för ett ljud eller `'none'` (standard är basens), och `ambient_interval`, hur många tick den minst är tyst efter ett omgivningsljud. Ett ID som inte är `minecraft:` hörs av spelare vars resurspaket har det. Från API 1.51. |
-| `spawns` | Var den [spawnar av sig själv](#spawning-by-itself) (standard är ingenstans). Från API 1.52. |
+| `spawns` | Var den [spawnar av sig själv](#spawning-by-itself) (standard är ingenstans). Från API 1.53. |
 
 Utöver `mob` kan en sådan typ ha `callbacks` (enbart `interact`), `category`, `summonable`, samma `width`, `height` och `eye_height` som basen samt [`template` och `data`](#what-its-shown-as). Att registrera den med en annan nyckel, även inuti `mob`, returnerar `bad_argument`.
 
@@ -286,7 +286,7 @@ pub struct Boar {
 - **Dess `category`** avgör hur ofta det prövas. Ett `monster` kan komma varje tick, medan en `creature` kommer i nya chunkar och sedan var 400:e tick. Inget i `misc`, järngolemens, spawnar av sig själv, så en typ gjord på den behöver en annan `category`. Är den en annan än basens avgör den också vilka som stannar: en `creature` blir kvar, och alla andra försvinner när ingen spelare är i närheten.
 - **Byggnadsverk** med egna mobbar, till exempel en netherfästning, får bara dem.
 
-En typ har högst 32 poster. En med ett värde utanför sitt område, eller som inte är `summonable`, registreras inte: `bad_argument`. `spawns` kom med API 1.52.
+En typ har högst 32 poster. En med ett värde utanför sitt område, eller som inte är `summonable`, registreras inte: `bad_argument`. `spawns` kom med API 1.53.
 
 ### Spawnägg och spawners {#spawn-eggs-and-spawners}
 

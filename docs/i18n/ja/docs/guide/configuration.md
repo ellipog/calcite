@@ -193,7 +193,7 @@ RCON から `update` と `upgrade` を実行するには `restart-into-from-rcon
 
 プラグインはスコアボードを変更せず、選んだプレイヤーに仮想 HUD を表示できます。
 
-既定の `plugin-reload-registry-policy=refuse` では、同期されるレジストリの変更に `/restart` が必要です。`reconfigure` を指定すると、プレイヤーの接続を切らずに項目を追加できます。既存の ID、ブロック状態の範囲、ハンドルは変わりません。削除、置換、ネットワークフックの変更には引き続き `/restart` が必要です。記録中や再生中はリロードできません。
+既定の `plugin-reload-registry-policy=refuse` では、同期されるレジストリの変更に `/restart` が必要です。`reconfigure` を指定すると、プレイヤーの接続を切らずに項目を追加したり、[互換性を保ったままアイテムを変更](../plugins/registries.md#items-on-vanilla-clients)したりできます。既存の ID、ブロック状態の範囲、ハンドルは変わりません。項目の削除、互換性のない変更、ネットワークフックの変更には引き続き `/restart` が必要です。記録中や再生中はリロードできません。
 
 サービスをエクスポートするプラグインを[ライブリロード](../plugins/reloading.md#services)するときは、新しいバージョンが呼び出し元の使っているハンドルを維持できるかどうかも確認します。
 

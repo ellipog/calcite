@@ -7,11 +7,11 @@ description: Añade bloques, objetos, recetas y otras entradas propias de un plu
 
 Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
 
-Entradas de registro personalizadas que solo se pueden añadir. Se registran al cargar el plugin, antes de cargar el mundo.
+Los plugins registran sus entradas al cargarse. Los identificadores nuevos se añaden al final de los registros sincronizados. Consulta las reglas de recarga en `registry_register` y `recipe_register`.
 
 ## registry_register
 
-Añade una entrada a un registro antes de cargar el mundo. Las entradas solo se añaden y se guardan por ID con espacio de nombres, por lo que los mundos las conservan tras las actualizaciones de plugins.
+Registra una entrada al cargar el plugin. Los mundos guardan su ID con espacio de nombres. Con `reconfigure`, el mismo plugin puede volver a declarar un objeto con cambios compatibles en sus valores predeterminados, `swings` o `breaks_blocks` y conservar el identificador de referencia.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
