@@ -177,6 +177,7 @@ pub struct Brute {
 | `name` | Jego nazwa, gdy klient nie ma tłumaczenia dla tego typu. |
 | `goals` | Co robi: `'base'` (domyślnie), `'none'` lub [lista celów](#goals-of-its-own). |
 | `sounds` | Jak brzmi: `ambient`, `hurt`, `death` i `step`, każdy to ID dźwięku lub `'none'` (domyślnie takie jak u moba bazowego), oraz `ambient_interval`, ile ticków co najmniej milczy po dźwięku otoczenia. ID spoza `minecraft:` słyszą gracze, których paczka zasobów je zawiera. Od API 1.51. |
+| `spawns` | Gdzie [pojawia się sam](#spawning-by-itself) (domyślnie nigdzie). Od API 1.53. |
 
 Oprócz `mob` taki typ może mieć `callbacks` (tylko `interact`), `category`, `summonable` oraz te same wartości `template`, `width`, `height` i `eye_height` co mob bazowy. Rejestracja z innym kluczem, także wewnątrz `mob`, zwraca `bad_argument`.
 
@@ -186,7 +187,7 @@ Oprócz `mob` taki typ może mieć `callbacks` (tylko `interact`), `category`, `
 - **Gdy użyje go gracz,** robi to samo co mob bazowy, chyba że interakcję obsłuży jego [funkcja zwrotna `interact`](registries.md#callbacks). Jedno kliknięcie może wywołać ją dla głównej ręki, a potem dla drugiej, więc sprawdzaj `hand`.
 - **Łupy** pochodzą z tabeli łupów `<namespace>:entities/<path>`, jeśli ma ją paczka danych wtyczki lub świata, a w przeciwnym razie z tabeli moba bazowego.
 - **Pozostaje tym, czym jest.** Woda, sypki śnieg i pioruny nie zmieniają go w innego moba, nie wzywa posiłków i nie pojawia się na grzbiecie innego moba. Rozmnaża się tylko z mobami własnego typu.
-- **Limity mobów** liczą go w jego `category` (domyślnie takiej jak u moba bazowego). Nie pojawia się samoczynnie.
+- **Limity mobów** liczą go w jego `category` (domyślnie takiej jak u moba bazowego). Sam pojawia się tylko tam, gdzie wskazuje [`spawns`](#spawning-by-itself).
 - **Klienci** widzą moba bazowego, chyba że znają ten typ dzięki mapowaniu rejestrów.
 
 Wywołania i rejestracje przyjmujące jego ID oraz funkcja zwrotna `interact` są dostępne od API 1.49.
@@ -229,6 +230,32 @@ Każdy ma `priority` od 0 do 1000 (najniższy idzie pierwszy) oraz te klucze:
 `target` to `minecraft:player` lub jeden z mobów z vanilla i nigdy nie obejmuje własnego typu moba. Prędkości mnożą jego szybkość ruchu, najwyżej przez 3. Cele działają bez wywoływania wtyczki, a `goal_add`, `goal_remove` i `goal_move` działają obok nich, z nazwami podanymi tutaj. `goals` jest dostępne od API 1.50.
 
 Ograniczenia: `distance` wynosi od 1 do 64, `interval` od 0 do 1200 ticków, a `chance` od 0 do 1. Typ może mieć najwyżej 32 cele. Typ, który przekracza któreś z nich, nie zostanie zarejestrowany: `bad_argument`.
+
+### Samoistne pojawianie się {#spawning-by-itself}
+
+`spawns` wymienia biomy, w których mob pojawia się sam, tak jak moby z vanilli:
+
+```calx
+@entity("brutes:boar")
+pub struct Boar {
+    pub mob: String = #"{base:'minecraft:pig',spawns:[
+        {biomes:'#minecraft:is_forest',weight:10,min:2,max:4},
+        {biomes:['minecraft:plains','minecraft:meadow'],weight:3}
+    ]}"#
+}
+```
+
+| Klucz | Znaczenie |
+| --- | --- |
+| `biomes` | Biom, tag biomów z `#` na początku albo ich lista. To, czego nie ma w świecie, jest pomijane. |
+| `weight` | Jak często jest tam wybierany spośród mobów swojej `category`, od 1 do 10 000. Świnia z vanilli ma na równinach 10. |
+| `min`, `max` | Ile pojawia się w grupie, od 1 do 64 (domyślnie 1, a dla `max` tyle co `min`). Poza nowymi chunkami grupa kończy się na największej liczbie moba bazowego, zwykle 4. |
+
+- **Światło, podłoże i miejsce** są takie jak u moba bazowego: oparty na zombie potrzebuje ciemności, a oparty na krowie trawy i światła. Jego `scale` nie jest brana pod uwagę.
+- **Jego `category`** decyduje, jak często następuje próba. `monster` może pojawić się w każdym ticku, a `creature` w nowych chunkach i potem co 400 ticków. Nic z `misc`, kategorii żelaznego golema, nie pojawia się samo, więc typ oparty na nim potrzebuje innej `category`. Jeśli jest inna niż u moba bazowego, decyduje też o tym, czy zostaje: `creature` zostaje, a każdy inny znika, gdy w pobliżu nie ma gracza.
+- **Struktury** z własnymi mobami, na przykład forteca w Netherze, dostają tylko te moby.
+
+Typ może mieć najwyżej 32 wpisy. Typ z wartością spoza zakresu albo bez flagi `summonable` nie zostanie zarejestrowany: `bad_argument`. `spawns` jest dostępne od API 1.53.
 
 ### Jaja przywołujące i spawnery {#spawn-eggs-and-spawners}
 

@@ -177,6 +177,7 @@ pub struct Brute {
 | `name` | Como ela se chama quando um cliente não tem tradução para o tipo. |
 | `goals` | O que ela faz: `'base'` (padrão), `'none'` ou uma [lista de metas](#goals-of-its-own). |
 | `sounds` | Como ela soa: `ambient`, `hurt`, `death` e `step`, cada um o ID de um som ou `'none'` (o padrão são os da base), e `ambient_interval`, quantos ticks ela fica em silêncio no mínimo após um som ambiente. Um ID que não seja `minecraft:` é ouvido por jogadores cujo pacote de recursos o tenha. Desde a API 1.51. |
+| `spawns` | Onde ela [surge sozinha](#spawning-by-itself) (por padrão, em lugar nenhum). Desde a API 1.53. |
 
 Além de `mob`, um tipo assim aceita `callbacks` (só `interact`), `category`, `summonable` e os mesmos `template`, `width`, `height` e `eye_height` da base. Registrá-lo com outra chave, também dentro de `mob`, retorna `bad_argument`.
 
@@ -186,7 +187,7 @@ Além de `mob`, um tipo assim aceita `callbacks` (só `interact`), `category`, `
 - **Quando um jogador a usa,** ela faz o que a base faz, a menos que o [callback `interact`](registries.md#callbacks) dela trate o uso. Um clique pode chamá-lo para a mão principal e depois para a secundária, então confira `hand`.
 - **Os drops** vêm da tabela de saque `<namespace>:entities/<path>` quando o pacote de dados do plugin ou do mundo a tem; senão, da tabela da base.
 - **Ela continua sendo o que é.** Água, neve fofa e raios não a transformam em outra criatura, ela não chama reforços e não surge montada em outra criatura. Só se reproduz com as do próprio tipo.
-- **Os limites de criaturas** a contam na sua `category` (o padrão é a da base). Ela não surge sozinha.
+- **Os limites de criaturas** a contam na sua `category` (o padrão é a da base). Ela só surge sozinha onde [`spawns`](#spawning-by-itself) diz.
 - **Os clientes** veem a base, a menos que conheçam o tipo pelo remapeamento.
 
 As chamadas e reivindicações que aceitam o ID dela e o callback `interact` chegaram na API 1.49.
@@ -229,6 +230,32 @@ Cada uma leva uma `priority` de 0 a 1.000, a menor primeiro, e estas chaves:
 `target` é `minecraft:player` ou uma das criaturas do vanilla, e nunca inclui o próprio tipo. As velocidades multiplicam a velocidade de movimento dela, por no máximo 3. As metas rodam sem chamar o seu plugin, e `goal_add`, `goal_remove` e `goal_move` funcionam junto com elas, pelos nomes daqui. `goals` chegou na API 1.50.
 
 Os limites: `distance` vai de 1 a 64, `interval` de 0 a 1.200 ticks e `chance` de 0 a 1, e um tipo lista no máximo 32 metas. Um tipo que passa de um deles não é registrado: `bad_argument`.
+
+### Surgimento natural {#spawning-by-itself}
+
+`spawns` lista os biomas onde a criatura surge sozinha, como as do vanilla:
+
+```calx
+@entity("brutes:boar")
+pub struct Boar {
+    pub mob: String = #"{base:'minecraft:pig',spawns:[
+        {biomes:'#minecraft:is_forest',weight:10,min:2,max:4},
+        {biomes:['minecraft:plains','minecraft:meadow'],weight:3}
+    ]}"#
+}
+```
+
+| Chave | O que é |
+| --- | --- |
+| `biomes` | Um bioma, uma tag de biomas com `#` na frente ou uma lista deles. O que não existe no mundo é ignorado. |
+| `weight` | Com que frequência ela é escolhida entre as criaturas da sua `category` ali, de 1 a 10.000. O porco do vanilla tem 10 nas planícies. |
+| `min`, `max` | Quantas surgem em um grupo, de 1 a 64 (o padrão é 1, e para `max` o mesmo que `min`). Fora de chunks novos, um grupo para no máximo da base, 4 na maioria. |
+
+- **Luz, chão e espaço** são os da base: uma feita sobre um zumbi precisa de escuridão, e uma feita sobre uma vaca, de grama e luz. A `scale` dela não é considerada.
+- **A `category` dela** decide com que frequência se tenta. Um `monster` pode surgir a cada tick, enquanto um `creature` surge em chunks novos e depois a cada 400 ticks. Nada em `misc`, a do golem de ferro, surge sozinho, então um tipo feito sobre ele precisa de outra `category`. Se for diferente da categoria da base, também decide se ela fica: um `creature` permanece, e qualquer outra some quando não há jogador por perto.
+- **Estruturas** com criaturas próprias, como uma fortaleza do Nether, recebem só essas.
+
+Um tipo lista no máximo 32 entradas. Um com um valor fora do intervalo, ou que não é `summonable`, não é registrado: `bad_argument`. `spawns` chegou na API 1.53.
 
 ### Ovos geradores e geradores {#spawn-eggs-and-spawners}
 
