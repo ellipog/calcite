@@ -187,7 +187,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `kill` | 杀死它。 | `type`。 |
 | `effect`、`remove_effect` | 施加或移除状态效果。返回 `changed`。 | `id`、以游戏刻为单位的 `duration`、`amplifier` 和 `flags`，与 `entity_add_effect` 相同。`remove_effect` 不带 `id` 时移除全部。 带上 `told` 时会先询问其他插件，它们可以阻止：玩家用 `"player_effect_give"`，生物用 `"effect_apply"`。 |
 | `air` | 设置它有多少空气。会先用 `"entity_air"` 询问其他插件，它们可以更改或阻止。 | `air`，以游戏刻为单位。 |
-| `ride` | 让它骑乘某物或下来。做不到时返回 `conflict`。 | `on`，不带则下来。 |
+| `ride` | 让它骑乘某物或下来。做不到时返回 `conflict`。 | `on`，不带则下来。带 `told` 时，先用 `"entity_mount"` 询问其他插件；若用 `next` 指明随后要骑乘的东西，也会一并询问。玩家下来时再带上 `leaves`。带 `quiet` 时，没有插件会得知。带 `free` 时，只有没骑乘任何东西的才会骑上去。`goes` 用于下来后马上被传送的玩家。 |
 | `state` | 更改它正在做的事。 | `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible` 和闪电的 `visual_only`，取 0 或 1；`no_physics` 让它穿过方块，对玩家只持续到其下一刻；`no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows` 和 `stingers`；`velocity`，以三个数的列表表示的运动，在受击事件中设置时，这次受击的推力会加在它上面；以及[状态词](#states)中的词。 |
 | `swing` | 挥动一只手。 | `hand`。 |
 | `sight_range` | 让它在这么远的地方也能被看到，但不超出玩家的视野，直到所在区块卸载。没有 `blocks` 时恢复为该类型的距离。 | `blocks`。 |

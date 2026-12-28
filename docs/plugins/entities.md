@@ -187,7 +187,7 @@ These are for any entity:
 | `kill` | Kills it. | `type`. |
 | `effect`, `remove_effect` | Gives a mob effect, or takes one. Answers `changed`. | `id`, `duration` in ticks, `amplifier` and `flags`, as `entity_add_effect` has them. `remove_effect` without an `id` takes all. With `told`, the other plugins are asked first and can stop it, `"player_effect_give"` for a player and `"effect_apply"` for a mob. |
 | `air` | Sets how much air it has. The other plugins are asked first with `"entity_air"` and can change or stop it. | `air`, in ticks. |
-| `ride` | Has it get on something, or off. Returns `conflict` where it can't. | `on`, or nothing to get off. |
+| `ride` | Has it get on something, or off. Returns `conflict` where it can't. | `on`, or nothing to get off. With `told`, the other plugins are asked first with `"entity_mount"`, and about what it gets on right after, `next`, too. `leaves` goes with it where a player gets off. With `quiet`, no plugin hears of it. With `free`, only one that rides nothing gets on. `goes` is for a player who's teleported right after getting off. |
 | `state` | Changes what it's doing. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` and lightning's `visual_only`, 0 or 1, `no_physics` to go through blocks, a player until their next tick, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` and `stingers`, `velocity`, its motion as a list of three numbers, which a hit adds its push to where it's set in the hit's event, and the words under [States](#states). |
 | `swing` | Swings a hand. | `hand`. |
 | `sight_range` | Has it seen from that far off, as far as a player's view goes, till its chunk unloads. Without `blocks` it's as far as its type says again. | `blocks`. |

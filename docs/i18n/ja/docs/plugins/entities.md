@@ -187,7 +187,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `kill` | 倒します。 | `type`。 |
 | `effect`、`remove_effect` | ステータス効果を付与または取り除きます。答えは `changed`。 | `id`、ティック単位の `duration`、`amplifier`、`flags`。`entity_add_effect` と同じです。`id` のない `remove_effect` はすべて取り除きます。 `told` を付けると、先にほかのプラグインに尋ね、止めることもできます。プレイヤーには `"player_effect_give"`、モブには `"effect_apply"` です。 |
 | `air` | 空気の残量を設定します。先に `"entity_air"` でほかのプラグインに尋ね、変えることも止めることもできます。 | ティック単位の `air`。 |
-| `ride` | 何かに乗せるか、降ろします。できないときは `conflict` を返します。 | `on`。降ろすときは何も入れません。 |
+| `ride` | 何かに乗せるか、降ろします。できないときは `conflict` を返します。 | `on`。降ろすときは何も入れません。`told` を付けると、先にほかのプラグインに `"entity_mount"` でたずねます。直後に乗るものを `next` で示すと、それについてもたずねます。プレイヤーが降りるときは `leaves` も付けます。`quiet` を付けると、どのプラグインにも知らされません。`free` を付けると、何にも乗っていないときだけ乗ります。`goes` は、降りた直後にテレポートするプレイヤーに使います。 |
 | `state` | していることを変更します。 | 0 か 1 の `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible`、雷の `visual_only`。ブロックを通り抜けさせる `no_physics` (プレイヤーでは次のティックまで)。`no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows`、`stingers`。3 つの数のリストで表した動きの `velocity` (攻撃のイベントの中で設定すると、攻撃による押し出しがそれに加わります)。そして[状態の語](#states)にある語。 |
 | `swing` | 手を振ります。 | `hand`。 |
 | `sight_range` | その距離から見えるようにします。プレイヤーの視界を超えることはなく、チャンクがアンロードされるまで続きます。`blocks` がなければ種類ごとの距離に戻ります。 | `blocks`。 |
