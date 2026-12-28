@@ -1035,9 +1035,9 @@ Before a player uses a held stack outside a targeted block or entity interaction
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
 | `item` | `item` | no | The held stack. |
 | `sneaking` | `bool` | no | Whether the server sees the player sneaking. |
-| `handled` | `bool` | yes | Set true to replace normal use. Any requested cooldown applies to the original item. |
+| `handled` | `bool` | yes | Set true to replace normal use. Any requested cooldown applies to the original item. Without `after_use` the item stays in the hand. |
 | `cooldown_ticks` | `i32` | yes | 1 to 72000 to start a cooldown of that many ticks for the stack's normal group, handled or not. It starts with the use and replaces the item's own cooldown. 0 starts none, and a normal use keeps the item's own. |
-| `after_use` | `item` | yes | The stack left in the hand after a handled use. Needs `world_write`. Keep the item ID and `use_cooldown` and never increase the count. Cancellation or a changed hand discards both the edit and the timer. Optional. |
+| `after_use` | `item` | yes | A proposed stack requires `world_write`. An empty compound empties the hand. Empty bytes withdraw the proposal. Invalid stacks, stacks that cannot be saved, higher counts and changes to the item ID or effective `use_cooldown` give `bad_argument`. The proposal is dropped if `handled` is false when the handler returns. `Observe` sees the proposal before it takes effect. Cancellation or a changed hand discards both the edit and the timer. Optional. |
 
 ## player_crafted
 

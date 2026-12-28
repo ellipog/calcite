@@ -142,7 +142,7 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 - `cooldown_ticks` (0 to 72000) shows vanilla's cooldown on the item, and works only with `"player_use_item"`. A swing can't be cancelled, so claiming one doesn't stop the attack.
-- To spend a charge with the cooldown, pass `after_use: try item.build(ctx)` to `claim` on `player_use_item`. This proposes an edit. Leave the slot alone until the event ends.
+- To spend a charge with the cooldown, set `after_use: some(try item.build(ctx))` on the `Ability` rule you pass to `claim` on `player_use_item`. This proposes an edit. Leave the slot alone until the event ends. Use `after_use: some([])` to empty the hand. Omit it to keep the item.
 - A click on a block can also send a use. `AbilityGate`, kept per player, lets one ability run once a tick at most.
 - Match on the item's ID or a private component, never on its name or lore, which a player can copy.
 

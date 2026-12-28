@@ -142,7 +142,7 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 - `cooldown_ticks` (0 a 72000) mostra a recarga do vanilla no item, e só funciona com `"player_use_item"`. O balanço do braço não pode ser cancelado, então marcá-lo como tratado não impede o ataque.
-- Para gastar uma carga ao iniciar a recarga, passe `after_use: try item.build(ctx)` para `claim` em `player_use_item`. Isso propõe uma alteração. Não mexa no espaço até o fim do evento.
+- Para gastar uma carga ao iniciar a recarga, defina `after_use: some(try item.build(ctx))` na regra `Ability` enviada para `claim` em `player_use_item`. Isso propõe uma alteração. Não mexa no espaço até o fim do evento. Use `after_use: some([])` para esvaziar a mão. Omita o argumento para manter o item.
 - Um clique em um bloco também pode enviar um uso. `AbilityGate`, mantido por jogador, deixa uma habilidade rodar no máximo uma vez por tick.
 - Compare pelo ID do item ou por um componente privado, nunca pelo nome ou pela lore, que um jogador consegue copiar.
 

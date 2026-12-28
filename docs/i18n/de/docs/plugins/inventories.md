@@ -142,7 +142,7 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 - `cooldown_ticks` (0 bis 72000) zeigt die Vanilla-Abklingzeit am Gegenstand an und funktioniert nur mit `"player_use_item"`. Eine Schlagbewegung lässt sich nicht abbrechen. Auch wenn du sie verarbeitest, findet der Angriff statt.
-- Um mit Beginn der Abklingzeit eine Ladung zu verbrauchen, übergib bei `player_use_item` an `claim` das Argument `after_use: try item.build(ctx)`. Damit schlägst du eine Änderung vor. Lass den Platz bis zum Ende des Ereignisses unverändert.
+- Um mit Beginn der Abklingzeit eine Ladung zu verbrauchen, setze bei `player_use_item` in der `Ability`-Regel für `claim` das Feld `after_use: some(try item.build(ctx))`. Damit schlägst du eine Änderung vor. Lass den Platz bis zum Ende des Ereignisses unverändert. Mit `after_use: some([])` leerst du die Hand. Lass das Argument weg, um den Gegenstand zu behalten.
 - Ein Klick auf einen Block kann zusätzlich ein Ereignis für die Benutzung des Gegenstands auslösen. Mit einem eigenen `AbilityGate` pro Spieler lässt du dieselbe Fähigkeit höchstens einmal pro Tick auslösen.
 - Prüfe die ID des Gegenstands oder eine private Komponente. Name und Beschreibung lassen sich kopieren und eignen sich daher nicht zur Prüfung.
 

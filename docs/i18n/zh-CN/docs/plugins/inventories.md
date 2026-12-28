@@ -142,7 +142,7 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 - `cooldown_ticks`（0 到 72000）在物品上显示原版的冷却，仅适用于 `"player_use_item"`。挥手无法取消，因此占用一次挥手不会阻止攻击。
-- 要在冷却开始时消耗一次充能，请在 `player_use_item` 中向 `claim` 传入 `after_use: try item.build(ctx)`。这只是提交修改，事件结束前不要再改动该槽位。
+- 要在冷却开始时消耗一次充能，请在 `player_use_item` 中在传给 `claim` 的 `Ability` 规则中设置 `after_use: some(try item.build(ctx))`。这只是提交修改，事件结束前不要再改动该槽位。传入 `after_use: some([])` 可清空手中的物品。省略该参数即可保留物品。
 - 点击方块时也可能发送一次使用。为每个玩家保留一个 `AbilityGate`，可让一个技能每刻最多运行一次。
 - 按物品的 ID 或私有组件匹配，不要按名称或说明匹配，因为玩家可以仿制这些内容。
 

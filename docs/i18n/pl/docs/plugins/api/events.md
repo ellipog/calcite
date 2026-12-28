@@ -1035,9 +1035,9 @@ Zdarzenie występuje przed użyciem trzymanego stosu przez gracza, gdy użycie n
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka użyta do wykonania akcji. |
 | `item` | `item` | nie | Stos trzymany w ręce. |
 | `sneaking` | `bool` | nie | Czy według serwera gracz się skrada. |
-| `handled` | `bool` | tak | Ustaw true, aby zastąpić zwykłe użycie. Żądany czas odnowienia dotyczy pierwotnego przedmiotu. |
+| `handled` | `bool` | tak | Ustaw true, aby zastąpić zwykłe użycie. Żądany czas odnowienia dotyczy pierwotnego przedmiotu. Bez `after_use` przedmiot pozostaje w ręce. |
 | `cooldown_ticks` | `i32` | tak | Wartość od 1 do 72000 ustawia czas odnowienia w tickach dla domyślnej grupy stosu, niezależnie od tego, czy wtyczka obsłużyła użycie. Odliczanie zaczyna się w chwili użycia i zastępuje własny czas odnowienia przedmiotu. Wartość 0 nie uruchamia odliczania, a przy zwykłym użyciu przedmiot zachowuje własny czas odnowienia. |
-| `after_use` | `item` | tak | Stos, który zostanie w ręce, gdy wtyczka obsłuży użycie. Wymaga `world_write`. Zachowaj identyfikator przedmiotu i `use_cooldown` oraz nie zwiększaj liczby sztuk. Anulowanie użycia lub zmiana zawartości ręki odrzuca zarówno zmianę, jak i czas odnowienia. Opcjonalne. |
+| `after_use` | `item` | tak | Proponowany stos. Wymaga `world_write`. Pusty tag złożony opróżnia rękę. Pusta sekwencja bajtów wycofuje propozycję. Nieprawidłowy stos, brak możliwości jego zapisu, zwiększenie liczby sztuk oraz zmiana identyfikatora przedmiotu lub obowiązującego `use_cooldown` dają `bad_argument`. Propozycja przepada, jeśli przy wyjściu z funkcji obsługi `handled` ma wartość false. `Observe` widzi propozycję przed jej zastosowaniem. Anulowanie użycia lub zmiana zawartości ręki odrzuca zmianę i czas odnowienia. Opcjonalne. |
 
 ## player_crafted
 

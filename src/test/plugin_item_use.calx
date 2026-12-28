@@ -238,22 +238,43 @@ pub fn request(ctx: RegionCtx, e: Event) ! AbiError {
         }
         return
     }
+    if id == "minecraft:echo_shard" or id == "minecraft:sugar" {
+        var to = try ctx.player_location(p)
+        if id == "minecraft:echo_shard" {
+            var gate = AbilityGate {}
+            assert(try gate.claim(ctx, mut action, Ability { item: id.copy(), cooldown_ticks: 16, after_use: some([]) }))
+            to.x = 1.5
+        } else {
+            try ctx.event_set_field("cooldown_ticks", to_bytes(Tag.Int(16)))
+            to.x = 0.5
+        }
+        try ctx.player_teleport(p, to)
+        return
+    }
+    if id == "minecraft:glowstone_dust" or id == "minecraft:quartz" {
+        assert(try action.claim(ctx, Ability { item: id.copy(), cooldown_ticks: 16, after_use: some([]) }))
+        return
+    }
     if id == "minecraft:amethyst_shard" or id == "minecraft:flint" or id == "minecraft:prismarine_shard" {
-        let use = Ability { item: id.copy(), cooldown_ticks: 16 }
+        var use = Ability { item: id.copy(), cooldown_ticks: 16 }
         let wrong = try new_item("brick")
-        let err(changed) = action.claim(ctx, use.copy(), try wrong.build(ctx)) else fail AbiError { code: -23 }
+        use.after_use = some(try wrong.build(ctx))
+        let err(changed) = action.claim(ctx, use.copy()) else fail AbiError { code: -23 }
         assert(changed.code == STATUS_BAD_ARGUMENT)
         var next = try edit_item(ctx, action.stack.copy())
         next.set_amount(3)
-        let err(more) = action.claim(ctx, use.copy(), try next.build(ctx)) else fail AbiError { code: -24 }
+        use.after_use = some(try next.build(ctx))
+        let err(more) = action.claim(ctx, use.copy()) else fail AbiError { code: -24 }
         assert(more.code == STATUS_BAD_ARGUMENT)
         next.set_amount(1)
         try next.put_tag(ctx, "charges", Tag.Int(6))
         var moved = next.copy()
         try moved.cooldown(5.0f32, some(String("action:elsewhere")))
-        let err(group) = action.claim(ctx, use.copy(), try moved.build(ctx)) else fail AbiError { code: -25 }
+        use.after_use = some(try moved.build(ctx))
+        let err(group) = action.claim(ctx, use.copy()) else fail AbiError { code: -25 }
         assert(group.code == STATUS_BAD_ARGUMENT)
-        assert(try action.claim(ctx, use, try next.build(ctx)))
+        use.after_use = some(try next.build(ctx))
+        assert(try action.claim(ctx, use))
         let ok(live) = Event.read(e.id, try ctx.invocation_input()) else fail AbiError { code: -26 }
         assert(live.fields["item"] == e.fields["item"] and live.fields.contains("after_use"))
         assert((try ctx.inventory_get(try ctx.player_inventory(p), action.slot)) == action.stack)
@@ -312,6 +333,47 @@ pub fn request(ctx: RegionCtx, e: Event) ! AbiError {
     if id == "minecraft:stick" or (id == "minecraft:ender_pearl" and hand == 1) { return }
     try ctx.event_set_field("cooldown_ticks", to_bytes(Tag.Int(40)))
     if id == "minecraft:egg" or id == "minecraft:ender_pearl" { try Event.cancel(ctx, true) }
+}
+"#
+
+// A second plugin can replace the proposal or give the use back to the game.
+const LATER: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.items.{edit_item}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "later", api: "1.45")
+pub struct Later {
+    revise: Revise
+    watch: Watch
+}
+
+@on("player_use_item", priority: Priority.Late)
+pub fn revise(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Compound(stack) = e.fields["item"] else return
+    let Tag.String(id) = stack["id"] else return
+    if id != "minecraft:glowstone_dust" and id != "minecraft:quartz" { return }
+    assert(e.fields["handled"] == Tag.Byte(1))
+    let Tag.Compound(empty) = e.fields["after_use"] else fail AbiError { code: -1 }
+    assert(empty.is_empty())
+    if id == "minecraft:glowstone_dust" {
+        var next = try edit_item(ctx, to_bytes(e.fields["item"].copy()))
+        next.set_amount(1)
+        try ctx.event_set_field("after_use", try next.build(ctx))
+    } else {
+        try ctx.event_set_field("handled", to_bytes(Tag.Byte(0)))
+    }
+}
+
+@on("player_use_item", priority: Priority.Observe)
+pub fn watch(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Compound(stack) = e.fields["item"] else return
+    if stack["id"] == Tag.String("minecraft:quartz") {
+        assert(e.fields["handled"] == Tag.Byte(0) and not e.fields.contains("after_use"))
+        try ctx.log(LOG_LEVEL_INFO, "returned quartz")
+    }
 }
 "#
 
@@ -443,6 +505,7 @@ fn unhandled(rig: mut Rig, steve: usize) -> i32 {
     hold(mut rig, "prismarine_shard 2")
     request(mut rig, steve, 0, 217, [])
     check(mut rig, "if items entity Steve weapon.mainhand minecraft:brick")
+    charges(mut rig, steve)
     // A menu the plugin opened stops the use, and its cooldown still starts.
     hold(mut rig, "clock[minecraft:use_cooldown=\{seconds:1.0f\}]")
     request(mut rig, steve, 0, 209, [(String("minecraft:clock"), 35)])
@@ -457,6 +520,35 @@ fn unhandled(rig: mut Rig, steve: usize) -> i32 {
     rig.send(steve, packet(ServerboundContainerClose { container_id: opened }, State.Play))
     rig.tick_n(40)
     return pearl
+}
+
+fn charges(rig: mut Rig, steve: usize) {
+    // Moving the player is the effect of the charge, not a reason to waive it.
+    hold(mut rig, "echo_shard[minecraft:use_cooldown=\{seconds:1.0f,cooldown_group:\"action:blink\"\}]")
+    request(mut rig, steve, 0, 218, [(String("action:blink"), 16)])
+    rig.accept_pending(steve)
+    check(mut rig, "positioned 1.5 -60 0.5 if entity @a[name=Steve,distance=..0.1]")
+    check(mut rig, "unless items entity Steve weapon.mainhand *")
+    assert(cooldowns_after(mut rig, steve, 18) == [(String("action:blink"), 0)])
+    // The same move without a claim still prevents normal use and its timer.
+    hold(mut rig, "sugar")
+    request(mut rig, steve, 0, 219, [])
+    rig.accept_pending(steve)
+    check(mut rig, "positioned 0.5 -60 0.5 if entity @a[name=Steve,distance=..0.1]")
+    check(mut rig, "if items entity Steve weapon.mainhand minecraft:sugar")
+    // A later plugin returns this use to the game. Only the timer survives.
+    hold(mut rig, "quartz")
+    request(mut rig, steve, 0, 220, [(String("minecraft:quartz"), 16)])
+    check(mut rig, "if items entity Steve weapon.mainhand minecraft:quartz")
+    rig.tick_n(18)
+    // An explicit edit applies in creative too. The second plugin leaves one.
+    rig.console("gamemode creative Steve")
+    hold(mut rig, "glowstone_dust 2")
+    request(mut rig, steve, 0, 221, [(String("minecraft:glowstone_dust"), 16)])
+    let left = answer(mut rig, "execute if items entity Steve weapon.mainhand minecraft:glowstone_dust")
+    assert(left == "Test passed. Count: 1", "final proposal in creative: {left}")
+    rig.console("gamemode survival Steve")
+    rig.tick_n(18)
 }
 
 fn hold(rig: mut Rig, item: str) {
@@ -479,10 +571,12 @@ fn cooldowns_after(rig: mut Rig, slot: usize, ticks: i32) -> List<(String, i32)>
 }
 
 fn scene(rig: mut Rig, active: bool) -> List<String> {
+    // A slime spawned while the second player joins can kill the target
+    // before the interaction checks.
+    rig.console("gamerule spawn_mobs false")
     let start = rig.game_time() + 40
     let steve = rig.join("Steve", some(start))
     let alex = rig.join("Alex", some(start + 40))
-    rig.console("gamerule spawn_mobs false")
     rig.console("gamemode survival @a")
     rig.console("tp Alex 12.5 -60 0.5")
     rig.accept_pending(alex)
@@ -715,6 +809,8 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
         for (pid, _) in rig.clients[steve].play_bytes.copy()! {
             assert(pid != ClientboundCooldown.id(State.Play), "gated use should not apply cooldown")
         }
+        check(mut rig, "positioned 0.5 -60 0.5 if entity @a[name=Steve,distance=..0.1]")
+        check(mut rig, "positioned 0.5 -60 2.5 if entity @a[name=Alex,distance=..0.1]")
         let target = rig.clients[alex].id
         rig.send(steve, packet(ServerboundInteract { entity_id: target, hand: 0, rest: [0u8, 1u8] }, State.Play))
         rig.tick_n(2)
@@ -776,7 +872,8 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
         String("Steve 0 minecraft:goat_horn"), String("Steve 0 minecraft:golden_apple"), String("Steve 1 minecraft:stick"), String("Steve 0 minecraft:golden_apple"),
         String("Steve 0 minecraft:paper"), String("Steve 0 minecraft:clay_ball"), String("Steve 0 minecraft:brick"),
         String("Steve 0 minecraft:amethyst_shard"), String("Steve 1 minecraft:amethyst_shard"), String("Steve 0 minecraft:flint"),
-        String("Steve 0 minecraft:prismarine_shard"), String("Steve 0 minecraft:clock"),
+        String("Steve 0 minecraft:prismarine_shard"), String("Steve 0 minecraft:echo_shard"), String("Steve 0 minecraft:sugar"),
+        String("Steve 0 minecraft:quartz"), String("returned quartz"), String("Steve 0 minecraft:glowstone_dust"), String("Steve 0 minecraft:clock"),
         String("action sprint_start -1 -"), String("action sprint_stop -1 -"), String("action sneak_start -1 -"),
         String("block"), String("gated"), String("entity"), String("swing"), String("shift offhand"), String("action sneak_stop -1 -"), String("action plate_press -1 -"), String("action jump -1 -"),
         "action mount {cart} -", String("action sneak_start -1 -"), "action dismount {cart} -", String("action sneak_stop -1 -"),
@@ -792,9 +889,9 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
 fn exercise(dir: String, active: bool, replay: bool) {
     let workers = case_workers()
     set_workers(workers)
-    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), replays: replay, trusted: ["action"], wasm: some(WasmConfig { allow_download: true }) }
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), replays: replay, trusted: ["action", "later"], wasm: some(WasmConfig { allow_download: true }) }
     settings.budgets.tick_ms = 500
-    if not active { settings.quarantined = ["action"] }
+    if not active { settings.quarantined = ["action", "later"] }
     let (vanilla, host) = load_vanilla_data_for(PluginHost.start(settings, []))
     assert(host.listens(EVENT_PLAYER_USE_ITEM) == active)
     let net = Net.new()!
@@ -807,14 +904,14 @@ fn exercise(dir: String, active: bool, replay: bool) {
         assert(report.same(), report.to_string())
         let driver = mut server.driver.value else panic("missing replay driver")
         let got = notices(mut driver.host)
-        assert(got.len() == 69 and got.join("\n") == read_text("{dir}/events")!!, "item use replay changed {got}")
+        assert(got.len() == 74 and got.join("\n") == read_text("{dir}/events")!!, "item use replay changed {got}")
         driver.host.shutdown()
         return
     }
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     let trace = scene(mut rig, active)
-    assert(trace.len() == (if active { 69usize } else { 0usize }), "item use events {trace}")
+    assert(trace.len() == (if active { 74usize } else { 0usize }), "item use events {trace}")
     stopped(mut rig)
     if active {
         write_text("{dir}/events", trace.join("\n"))!
@@ -838,12 +935,13 @@ pub fn main() {
     }
     let prebuilt = variable("CALCITE_ITEM_USE_FIXTURES")
     let publish = "CALCITE_BUILD_ITEM_USE_FIXTURES"
-    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["action"]) {
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["action", "later"]) {
         let dir = temp_dir()!
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
             assert(build_plugin(dir.copy(), "action", String(ACTION), "\"events\", \"world_write\", \"virtual\", \"persistence\"", runtime == "wasm", "1.45"))
+            assert(build_plugin(dir.copy(), "later", String(LATER), "\"events\", \"world_write\"", runtime == "wasm", "1.45"))
         }
         if not published(dir.copy(), publish, runtime) {
             run_child("plugin_item_use", "CALCITE_ITEM_USE_CONTROL", dir.copy(), true)
