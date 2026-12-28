@@ -1,0 +1,866 @@
+/// Checks `live_chunk_pause`. In a chunk it paused an item doesn't age, a hopper takes nothing, a
+/// repeater stays off and dirt doesn't turn to grass, while the same things in the chunk beside it go
+/// on, and all of it goes on once it's resumed. Block and fluid ticks have as long left then as they
+/// had, one scheduled meanwhile its whole delay, also after the chunk loaded, unloaded or was saved
+/// while paused; so does a hopper's cooldown, in the Overworld and in other worlds, and a torch burns
+/// out when it would have. A sculk sensor beside it still hears. A player in a paused chunk walks, places
+/// a block, ticks once a tick on what they ride and gets off it, and others see what they do there. Mobs
+/// there don't despawn, and none spawn there, naturally or by a special spawner. Pauses stay after a call
+/// of the plugin fails and after a reload, and end once it's disabled and as the server restarts. Another
+/// plugin's guard doesn't stop one. An order to a mob there is dropped. A replay pauses the same.
+module test.plugin_live_pause
+
+import plugin.loader.{Notice, PluginHost}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.ids.{packet_names}
+import protocol.play.{ON_GROUND, ServerboundClientTickEnd, ServerboundInteract, ServerboundMovePlayerPos, ServerboundPlayerInput}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import std.env.{variable}
+import std.fs.{read, write}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.hostile.{Rig, answer, load_nether, load_vanilla_data, packet, stopped, use_on, vehicle_move}
+import test.support.live_probe.{all_loaded, guard, joined, lines, plugin_server, probe, probe_server, probe_settings, recorded_server, replaying_server, says, sets_off, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+import world.guards.{GuardBox}
+import world.pos.{BlockPos}
+import world.world_causes.{CAUSE_PLUGIN, cause_bit}
+
+const ID: str = "probe"
+
+const SEED: i64 = 434
+
+const IMPORTS: str = "AbiError, BlockBox, Entity, LIVE_CALL_STOP, RegionCtx, RegistryEntry"
+
+const CODE: str = #"
+struct Probe {
+    calls: i32 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.command_register(nbt("\{path:['sic'],args:[],optional_from:-1,scope:'region'\}"))
+}
+
+// Has each husk hit the cow beside it.
+fn sic(ctx: RegionCtx) ! AbiError {
+    let world = try ctx.world_by_name("minecraft:overworld")
+    let seen = try ctx.entities_in_box(world, BlockBox { min_x: 0, min_y: -61, min_z: 0, max_x: 31, max_y: -50, max_z: 15 })
+    for husk in seen {
+        if (try ctx.id_name(RegistryEntry { raw: husk.kind })) != "minecraft:husk" { continue }
+        for cow in seen {
+            if (try ctx.id_name(RegistryEntry { raw: cow.kind })) != "minecraft:cow" or (cow.x - husk.x).abs() > 3.0 { continue }
+            try ctx.mob_attack(Entity { raw: husk.entity }, Entity { raw: cow.entity })
+        }
+    }
+}
+
+// The `i`th of the handles `all`.
+fn handle(all: List<u8>, i: usize) -> u64 {
+    return u64(u32_le(all, i * 8)) | u64(u32_le(all, i * 8 + 4)) << 32
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, _input: List<u8>) -> bool ! AbiError {
+        self.calls += 1
+        if what == 0 { try sic(RegionCtx { token: ctx.token }) }
+        // Lets go of one of its pauses as it ends, for the version after it.
+        if what == LIVE_CALL_STOP {
+            let all = try ctx.live_worlds()
+            try ctx.live_chunk_pause(World { raw: handle(all, 0) }, 0, 1, false)
+        }
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, _player: Player) ! AbiError {
+        self.calls += 1
+        if n == 0 {
+            try ctx.live_chunk_pause(world, 1, 0, true)
+            // From the next tick on, not in the middle of this one.
+            say(ctx, "{try ctx.live_chunk_state(world, 1, 0)}")
+        } else if n == 1 {
+            try ctx.live_chunk_pause(world, 1, 0, false)
+        } else if n == 2 {
+            say(ctx, "{try ctx.live_chunk_state(world, 1, 0)} {try ctx.live_chunk_state(world, 0, 1)} {try ctx.live_chunk_state(world, 9, 0)}")
+        } else if n == 3 {
+            try ctx.live_chunk_pause(world, 9, 0, true)
+            if let err(e) = ctx.live_chunk_pause(world, -2147483648, 0, true) { say(ctx, "too far: {e.name()}") }
+            if let err(e) = ctx.live_chunk_pause(World { raw: 1 }, 0, 0, true) { say(ctx, "no world: {e.name()}") }
+        } else if n == 4 {
+            panic("broken")
+        } else if n == 5 or n == 6 {
+            // Every world but the Overworld.
+            let all = try ctx.live_worlds()
+            for i in 1..all.len() / 8 { try ctx.live_chunk_pause(World { raw: handle(all, i) }, 0, 0, n == 5) }
+        } else if n == 7 or n == 8 {
+            for x in -5..6 { for z in -5..6 { try ctx.live_chunk_pause(world, x, z, n == 7) } }
+        } else if n < 15 {
+            let x = if n < 11 { 0 } else if n < 13 { 2 } else { 20 }
+            try ctx.live_chunk_pause(world, x, 0, n % 2 == 1)
+        } else if n == 15 {
+            try ctx.live_chunk_pause(world, 0, 1, true)
+        } else if n == 16 {
+            say(ctx, "{world.raw} {try ctx.live_guarded(world, 20, -60, 4)}")
+        }
+    }
+}
+"#
+
+// The probe's steps past the first ones: each pauses, and the one after it resumes.
+const OTHER_WORLDS: i32 = 5
+const ALL_AROUND: i32 = 7
+const HERE: i32 = 9
+const TWO_EAST: i32 = 11
+const FAR_EAST: i32 = 13
+// Only pauses: the plugin lets that chunk go as it stops.
+const TILL_STOP: i32 = 15
+// Pauses nothing: says the world's handle and whether a place one chunk east is guarded.
+const GUARDED: i32 = 16
+
+// What there is in a chunk whose corner is at `x`, `z`, and once `on`, what sets it going.
+fn build(rig: mut Rig, x: i32, z: i32, on: bool) {
+    let sets: List<String> = if on {
+        ["setblock {x + 5} -60 {z + 4} redstone_block", "data merge block {x + 8} -60 {z + 4} \{Items:[]\}", "setblock {x + 8} -59 {z + 4} chest\{Items:[\{Slot:0b,id:\"minecraft:stone\",count:64\}]\}", "setblock {x + 11} -61 {z + 11} dirt"]
+    } else {
+        [
+            "summon item {x + 2}.5 -58 {z + 4}.5 \{Tags:[\"at{x}\"],NoGravity:1b,PickupDelay:32767,Item:\{id:\"minecraft:stone\",count:1\}\}",
+            "setblock {x + 6} -60 {z + 4} repeater[facing=west,delay=4]",
+            "setblock {x + 8} -60 {z + 4} hopper",
+        ]
+    }
+    for set in sets { rig.console(set) }
+}
+
+// The first whole number in `reply` after its last colon.
+fn number(reply: String) -> i32 {
+    let from = if let at = reply.find_last(":") { at + 1 } else { 0 }
+    var n = -1
+    for b in reply[from..].to_bytes() {
+        if b >= 48u8 and b <= 57u8 { n = n.max(0) * 10 + i32(b) - 48 } else if n >= 0 { break }
+    }
+    return n
+}
+
+fn age(rig: mut Rig, x: i32) -> i32 {
+    return number(answer(mut rig, "data get entity @e[type=item,tag=at{x},limit=1] Age"))
+}
+
+// Whether the repeater is on, the hopper took anything, and the dirt is grass.
+fn went_on(rig: mut Rig, x: i32, z: i32) -> String {
+    let on = answer(mut rig, "execute if block {x + 6} -60 {z + 4} repeater[powered=true]").contains("passed")
+    let took = answer(mut rig, "execute if data block {x + 8} -60 {z + 4} Items[0]").contains("passed")
+    let grew = answer(mut rig, "execute if block {x + 11} -61 {z + 11} grass_block").contains("passed")
+    return "{on} {took} {grew}"
+}
+
+// Runs the pause and says what stood still.
+fn paused(rig: mut Rig, steve: usize) -> List<String> {
+    var got = List<String>()
+    rig.console("gamerule random_tick_speed 1000")
+    build(mut rig, 16, 0, false)
+    build(mut rig, 0, 16, false)
+    rig.tick_n(2)
+    got.push("asked {step(mut rig, steve, 0)}")
+    rig.tick_n(1)
+    let (still, moving) = (age(mut rig, 16), age(mut rig, 0))
+    // Built while it's paused, so its repeater's tick comes due in the pause.
+    build(mut rig, 16, 0, true)
+    build(mut rig, 0, 16, true)
+    rig.tick_n(40)
+    got.push("paused {step(mut rig, steve, 2)} {went_on(mut rig, 16, 0)}, beside {went_on(mut rig, 0, 16)}")
+    got.push("aged {age(mut rig, 16) - still}, beside {age(mut rig, 0) - moving >= 40}")
+    sets_off(mut rig, steve, 1)
+    rig.tick_n(40)
+    let aged = age(mut rig, 16) - still
+    got.push("resumed {step(mut rig, steve, 2)} {went_on(mut rig, 16, 0)} {aged >= 40 and aged < 50}")
+    return got
+}
+
+const WANT: [str; 4] = [
+    "asked [7]",
+    "paused [9 7 0] false false false, beside true true true",
+    "aged 0, beside true",
+    "resumed [7 7 0] true true true true",
+]
+
+fn kept(dir: String) {
+    var rig = probe_server(dir, ID)
+    let steve = joined(mut rig, "Steve")
+    went(paused(mut rig, steve), WANT.to_list())
+
+    // One that isn't loaded yet.
+    says(mut rig, steve, 3, ["too far: bad_argument", "no world: bad_handle"])
+    says(mut rig, steve, 2, ["7 7 8"])
+    loaded(mut rig, 144, true)
+    says(mut rig, steve, 2, ["7 7 9"])
+
+    // Where another plugin guards all of a chunk against plugins, it's paused all the same.
+    let unguarded = step(mut rig, steve, GUARDED).join("; ")
+    let world = unguarded.replace(" 0", "")
+    guard(mut rig, u64.parse(world)!, "wards", GuardBox { min_x: 16, min_y: -64, min_z: 0, max_x: 31, max_y: 319, max_z: 15, deny: cause_bit(CAUSE_PLUGIN) })
+    assert(step(mut rig, steve, GUARDED).join("; ") == "{world} 2", "the guard doesn't hold the plugin")
+
+    // A call that fails ends the instance and what it held, but not its pauses.
+    sets_off(mut rig, steve, 0)
+    sets_off(mut rig, steve, 4)
+    rig.tick_n(2)
+    _ = lines(mut rig)
+    says(mut rig, steve, 2, ["9 7 9"])
+    let before = age(mut rig, 16)
+    for _ in 0..5 {
+        sets_off(mut rig, steve, 4)
+        rig.tick_n(2)
+    }
+    assert(rig.server.driver.value!.host.plugins[0].guard.disabled, "the plugin wasn't disabled")
+    rig.tick_n(10)
+    assert(age(mut rig, 16) - before >= 10, "still paused once the plugin was disabled")
+    stopped(mut rig)
+}
+
+// Whether a torch that turns itself off is lit, tick by tick, till it burns out, which it does by how
+// often it was lately: the same with the chunk paused for some ticks amid it as without.
+fn torch_burns_out(rig: mut Rig, steve: usize, x: i32) {
+    var runs = List<String>()
+    for halts in [false, true] {
+        for (dx, dz) in [(7, 8), (7, 9), (7, 10), (6, 10), (5, 10), (5, 9)] { rig.console("setblock {x + dx} -60 {dz} redstone_wire") }
+        rig.console("setblock {x + 5} -60 8 stone")
+        rig.console("setblock {x + 6} -60 8 redstone_wall_torch[facing=east]")
+        var lit = String()
+        for t in 1..=70 {
+            if halts and t == 15 {
+                sets_off(mut rig, steve, TWO_EAST)
+                rig.tick_n(80)
+                sets_off(mut rig, steve, TWO_EAST + 1)
+            } else {
+                rig.tick_n(1)
+            }
+            lit.push_str(if passes(mut rig, "execute if block {x + 6} -60 8 redstone_wall_torch[lit=true]") { "1" } else { "0" })
+        }
+        runs.push(lit)
+        cleared(mut rig, x)
+        // Restarting it was scheduled, and what it did lately is past.
+        rig.tick_n(80)
+    }
+    assert(runs[0].ends_with("00000000000000000000") and runs[0].starts_with("1"), "the torch never burnt out: {runs[0]}")
+    assert(runs[0] == runs[1], "the torch, and with the chunk paused amid it:\n{runs[0]}\n{runs[1]}")
+}
+
+fn passes(rig: mut Rig, command: String) -> bool {
+    return answer(mut rig, command).contains("passed")
+}
+
+// Two repeaters, one of 2 ticks and one of 8, and water, all set going now.
+fn set_going(rig: mut Rig, x: i32) {
+    for (z, delay) in [(2, 1), (5, 4)] {
+        rig.console("setblock {x + 6} -60 {z} repeater[facing=west,delay={delay}]")
+        rig.console("setblock {x + 5} -60 {z} redstone_block")
+    }
+    rig.console("setblock {x + 8} -60 12 water")
+}
+
+fn cleared(rig: mut Rig, x: i32) {
+    rig.console("fill {x + 3} -60 0 {x + 15} -60 15 air")
+    rig.tick_n(20)
+    rig.console("fill {x + 3} -60 0 {x + 15} -60 15 air")
+    rig.tick_n(1)
+}
+
+// How many ticks from now the repeater of 2, the one of 8 and the water take to do what they do, in
+// the 12 looked at, the first of them the one the player sets off step `n` in, where given.
+fn began_after(rig: mut Rig, steve: usize, x: i32, n: i32 = -1) -> String {
+    var at: [i32; 3] = [0; 3]
+    for t in 1..=12 {
+        if t == 1 and n >= 0 { sets_off(mut rig, steve, n) } else { rig.tick_n(1) }
+        let ran = [
+            passes(mut rig, "execute if block {x + 6} -60 2 repeater[powered=true]"),
+            passes(mut rig, "execute if block {x + 6} -60 5 repeater[powered=true]"),
+            passes(mut rig, "execute if block {x + 9} -60 12 water"),
+        ]
+        for i in 0..3usize { if at[i] == 0 and ran[i] { at[i] = t } }
+    }
+    return "{at[0]} {at[1]} {at[2]}"
+}
+
+fn loaded(rig: mut Rig, x: i32, on: bool) {
+    rig.console("forceload {if on { "add" } else { "remove" }} {x} 0")
+    for _ in 0..400 {
+        rig.tick_n(1)
+        if passes(mut rig, "execute if loaded {x} 0 0") == on {
+            // Its entities come and go after it.
+            rig.tick_n(10)
+            return
+        }
+    }
+    panic("the chunk at {x} didn't {if on { "load" } else { "unload" }}")
+}
+
+// What a paused chunk's block and fluid ticks have left, however it was paused.
+fn ticks_wait(rig: mut Rig, steve: usize) {
+    let (near, far) = (32, 320)
+    set_going(mut rig, near)
+    let plain = began_after(mut rig, steve, near)
+    assert(plain == "2 8 5", "not paused: {plain}")
+    cleared(mut rig, near)
+
+    set_going(mut rig, near)
+    rig.tick_n(1)
+    sets_off(mut rig, steve, TWO_EAST)
+    rig.tick_n(40)
+    let left = began_after(mut rig, steve, near, TWO_EAST + 1)
+    assert(left == "1 7 4", "paused a tick after they were scheduled: {left}")
+    cleared(mut rig, near)
+
+    sets_off(mut rig, steve, TWO_EAST)
+    set_going(mut rig, near)
+    rig.tick_n(40)
+    let whole = began_after(mut rig, steve, near, TWO_EAST + 1)
+    assert(whole == "2 8 5", "scheduled while paused: {whole}")
+    cleared(mut rig, near)
+
+    // Unloaded while it's paused; then resumed and paused anew before it loads with those ticks.
+    loaded(mut rig, far, true)
+    for anew in [false, true] {
+        sets_off(mut rig, steve, FAR_EAST)
+        set_going(mut rig, far)
+        rig.tick_n(40)
+        loaded(mut rig, far, false)
+        if anew {
+            // Its holder goes some ticks after its level drops.
+            rig.tick_n(60)
+            sets_off(mut rig, steve, FAR_EAST + 1)
+            rig.tick_n(5)
+            sets_off(mut rig, steve, FAR_EAST)
+        }
+        loaded(mut rig, far, true)
+        rig.tick_n(40)
+        let after = began_after(mut rig, steve, far, FAR_EAST + 1)
+        assert(after == "2 8 5", "unloaded while paused, paused anew before it loaded {anew}: {after}")
+        cleared(mut rig, far)
+    }
+    loaded(mut rig, far, false)
+}
+
+// A hopper partway through its cooldown, in the world `world`, keeps it; so does a repeater's delay.
+// With `frozen` it's paused while the game is.
+fn hopper_waits(rig: mut Rig, steve: usize, world: str, pause: i32, frozen: bool = false) {
+    let run = "execute in minecraft:{world} run"
+    rig.console("{run} setblock 8 100 8 barrel")
+    rig.console("{run} setblock 8 101 8 hopper[facing=down]\{Items:[\{Slot:0b,id:\"minecraft:stone\",count:64\}]\}")
+    for _ in 0..40 {
+        rig.tick_n(1)
+        if cooldown(mut rig, world) == 8 { break }
+    }
+    assert(cooldown(mut rig, world) == 8, "the hopper in {world} never moved anything")
+    // Not read again before it's paused: that writes back the cooldown the level only counts.
+    rig.tick_n(2)
+    if frozen { rig.console("tick freeze") }
+    sets_off(mut rig, steve, pause)
+    if frozen { rig.console("tick unfreeze") }
+    rig.tick_n(43)
+    let moved = held(mut rig, world)
+    var got = "{cooldown(mut rig, world)}"
+    sets_off(mut rig, steve, pause + 1)
+    got.push_str(" {cooldown(mut rig, world)}")
+    rig.tick_n(4)
+    got.push_str(" {cooldown(mut rig, world)} {held(mut rig, world) - moved}")
+    rig.tick_n(1)
+    got.push_str(" {cooldown(mut rig, world)} {held(mut rig, world) - moved}")
+    assert(got == "6 5 1 0 8 1", "the hopper in {world}, paused while frozen {frozen}: {got}")
+
+    // A repeater set going while it's paused, whose tick is the 8th once it goes on.
+    sets_off(mut rig, steve, pause)
+    for block in ["9 101 12 stone", "9 102 12 repeater[facing=west,delay=4]", "8 102 12 redstone_block"] { rig.console("{run} setblock {block}") }
+    rig.tick_n(30)
+    var on_at = 0
+    for t in 1..=12 {
+        if t == 1 { sets_off(mut rig, steve, pause + 1) } else { rig.tick_n(1) }
+        if on_at == 0 and passes(mut rig, "execute in minecraft:{world} if block 9 102 12 repeater[powered=true]") { on_at = t }
+    }
+    assert(on_at == 8, "a repeater in {world} came on at {on_at}")
+    rig.console("{run} fill 8 100 8 9 102 12 air")
+}
+
+// An empty hopper takes an item from one in the chunk beside its own while that's paused, and has the
+// whole cooldown left once it goes on: asleep, as the only one in the level is with nothing to do, and
+// as one of two the level runs together.
+fn empty_waits(rig: mut Rig, steve: usize) {
+    let at = "15 100 4"
+    for alone in [true, false] {
+        let beside = "setblock 16 100 4 hopper[facing=west]"
+        rig.console("setblock {at} hopper[facing=down]")
+        if not alone { rig.console(beside) }
+        rig.tick_n(20)
+        sets_off(mut rig, steve, HERE)
+        rig.tick_n(5)
+        if alone { rig.console(beside) }
+        rig.console("data merge block 16 100 4 \{Items:[\{Slot:0b,id:\"minecraft:stone\",count:1\}]\}")
+        rig.tick_n(20)
+        assert(passes(mut rig, "execute if data block {at} Items[0]"), "the hopper beside the paused chunk pushed nothing into it")
+        var got = "{cooldown(mut rig, "overworld", at)}"
+        sets_off(mut rig, steve, HERE + 1)
+        got.push_str(" {cooldown(mut rig, "overworld", at)}")
+        rig.tick_n(3)
+        got.push_str(" {cooldown(mut rig, "overworld", at)}")
+        assert(got == "8 7 4", "pushed into in a paused chunk, the only hopper before {alone}: {got}")
+        rig.console("fill {at} 16 100 4 air")
+    }
+}
+
+// A sculk sensor hears a block placed with the chunk beside its own paused, and with its own paused
+// once that goes on.
+fn sensor_hears(rig: mut Rig, steve: usize) {
+    rig.console("item replace entity Steve weapon.mainhand with stone 2")
+    rig.console("setblock 6 -60 5 dirt")
+    for (pause, inside) in [(0, false), (HERE, true)] {
+        rig.console("setblock 12 -60 5 sculk_sensor")
+        rig.tick_n(2)
+        sets_off(mut rig, steve, pause)
+        rig.tick_n(2)
+        rig.send(steve, use_on(BlockPos { x: 6, y: -60, z: 5 }, 100))
+        assert(heard(mut rig) != inside, "a sensor heard a block placed {not inside}, its own chunk paused {inside}")
+        sets_off(mut rig, steve, pause + 1)
+        if inside { assert(heard(mut rig), "a sensor heard nothing once its chunk went on") }
+        rig.console("fill 6 -59 5 12 -59 5 air")
+        rig.console("setblock 12 -60 5 air")
+        rig.tick_n(2)
+    }
+    rig.console("setblock 6 -60 5 air")
+}
+
+// Whether the sensor of `sensor_hears` comes on in the next ticks.
+fn heard(rig: mut Rig) -> bool {
+    for _ in 0..20 {
+        rig.tick_n(1)
+        if passes(mut rig, "execute if block 12 -60 5 sculk_sensor[sculk_sensor_phase=active]") { return true }
+    }
+    return false
+}
+
+fn cooldown(rig: mut Rig, world: str, at: str = "8 101 8") -> i32 {
+    return number(answer(mut rig, "execute in minecraft:{world} run data get block {at} TransferCooldown"))
+}
+
+fn held(rig: mut Rig, world: str) -> i32 {
+    return number(answer(mut rig, "execute in minecraft:{world} run data get block 8 100 8 Items[0].count"))
+}
+
+// An order a plugin gives a mob in a paused chunk is dropped, as in any that doesn't tick, and not followed
+// once the chunk goes on; one given then is.
+fn orders_drop(rig: mut Rig, steve: usize) {
+    // A husk and a cow side by side in glass, in the chunk that's paused and in the one beside it.
+    for x in [6, 20] {
+        rig.console("fill {x - 1} -60 7 {x + 2} -58 9 glass")
+        rig.console("fill {x} -60 8 {x + 1} -59 8 air")
+        rig.console("summon husk {x}.5 -60 8.5 \{Tags:[\"pens\"]\}")
+        rig.console("summon cow {x + 1}.5 -60 8.5 \{NoAI:1b,Tags:[\"pens\",\"cow{x}\"]\}")
+    }
+    // The husks land first.
+    rig.tick_n(20)
+    sets_off(mut rig, steve, 0)
+    rig.tick_n(2)
+    sicced(mut rig, steve)
+    assert("{hurt(mut rig, 6)} {hurt(mut rig, 20)}" == "true false", "an order hurt the cow beside {hurt(mut rig, 6)}, in the paused chunk {hurt(mut rig, 20)}")
+    sets_off(mut rig, steve, 1)
+    rig.tick_n(20)
+    assert(not hurt(mut rig, 20), "an order given in the paused chunk was followed once it went on")
+    sicced(mut rig, steve)
+    assert(hurt(mut rig, 20), "an order given once the chunk went on wasn't followed")
+    rig.console("kill @e[tag=pens]")
+    for x in [6, 20] { rig.console("fill {x - 1} -60 7 {x + 2} -58 9 air") }
+}
+
+// Only a player's own command runs where the mobs are.
+fn sicced(rig: mut Rig, steve: usize) {
+    rig.send(steve, packet(ServerboundChatCommand { command: "sic" }, State.Play))
+    rig.tick_n(5)
+}
+
+fn hurt(rig: mut Rig, x: i32) -> bool {
+    return not passes(mut rig, "execute if entity @e[tag=cow{x},nbt=\{Health:10.0f\}]")
+}
+
+fn timed(dir: String) {
+    var rig = probe_server(dir, ID)
+    let steve = joined(mut rig, "Steve")
+    ticks_wait(mut rig, steve)
+    torch_burns_out(mut rig, steve, 32)
+    hopper_waits(mut rig, steve, "overworld", HERE)
+    hopper_waits(mut rig, steve, "overworld", HERE, frozen: true)
+    empty_waits(mut rig, steve)
+    sensor_hears(mut rig, steve)
+    orders_drop(mut rig, steve)
+    load_nether(mut rig)
+    hopper_waits(mut rig, steve, "the_nether", OTHER_WORLDS)
+    stopped(mut rig)
+}
+
+// How many ticks of their own a player has had.
+fn ticked(rig: Rig, client: usize) -> i32 {
+    return rig.server.own_ticks_for_test(rig.clients[client].id)
+}
+
+fn rides(rig: mut Rig, name: str) -> bool {
+    return passes(mut rig, "execute as {name} on vehicle if entity @s")
+}
+
+// Players in a paused chunk go on: on foot, on what stands still there, and across its line.
+fn players(dir: String) {
+    var rig = probe_server(dir, ID)
+    let steve = joined(mut rig, "Steve")
+    rig.console("gamemode survival Steve")
+    rig.console("tp Steve 2 -60 3")
+    rig.accept_pending(steve)
+    // The chunk they stand in. Each step is in its corner.
+    sets_off(mut rig, steve, HERE)
+    for i in 1..=5 {
+        rig.send(steve, packet(ServerboundMovePlayerPos { x: 2.5 + f64(i) * 0.2, y: -60.0, z: 3.5, flags: ON_GROUND }, State.Play))
+        // Two moves in one of the client's ticks end its connection.
+        rig.send(steve, packet(ServerboundClientTickEnd {}, State.Play))
+        rig.tick_n(1)
+    }
+    assert(answer(mut rig, "data get entity Steve Pos[0]").contains("3.5d"), "didn't walk in the paused chunk: {answer(mut rig, "data get entity Steve Pos")}")
+    rig.console("item replace entity Steve weapon.mainhand with stone 2")
+    rig.console("setblock 5 -60 5 dirt")
+    rig.tick_n(1)
+    rig.send(steve, use_on(BlockPos { x: 5, y: -60, z: 5 }, 100))
+    rig.tick_n(1)
+    assert(passes(mut rig, "execute if block 5 -59 5 stone"), "placed nothing in the paused chunk")
+
+    // On a minecart that stands still, whose own tick theirs comes after elsewhere.
+    rig.console("summon minecart 6.5 -60 2.5 \{Tags:[\"still\"]\}")
+    rig.tick_n(1)
+    rig.console("ride Steve mount @e[tag=still,limit=1]")
+    rig.tick_n(2)
+    var was = ticked(rig, steve)
+    rig.tick_n(20)
+    assert(ticked(rig, steve) - was == 20 and rides(mut rig, "Steve"), "ticked {ticked(rig, steve) - was} times in 20 ticks on a minecart in a paused chunk")
+    rig.send(steve, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+    rig.tick_n(2)
+    assert(not rides(mut rig, "Steve"), "couldn't get off in a paused chunk")
+    rig.send(steve, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+    rig.accept_pending(steve)
+
+    // One that came before the player, whose turn is before theirs, rolls into the paused chunk.
+    rig.console("fill 1 -60 8 30 -60 8 rail[shape=east_west]")
+    rig.console("summon minecart 18.5 -60 8.5 \{Tags:[\"rolls\"]\}")
+    rig.tick_n(1)
+    let alex = rig.join(String("Alex"))
+    rig.accept_pending(alex)
+    rig.console("ride Alex mount @e[tag=rolls,limit=1]")
+    rig.tick_n(2)
+    rig.console("data merge entity @e[tag=rolls,limit=1] \{Motion:[-0.4d,0.0d,0.0d]\}")
+    was = ticked(rig, alex)
+    var twice = false
+    var over = false
+    for t in 1..=60 {
+        rig.tick_n(1)
+        if ticked(rig, alex) - was != t { twice = true }
+        let x = answer(mut rig, "data get entity @e[tag=rolls,limit=1] Pos[0]").split(" ")
+        if f64.parse(x[x.len() - 1].replace("d", ""))! < 16.0 { over = true }
+    }
+    assert(over, "the minecart never came into the paused chunk: {answer(mut rig, "data get entity @e[tag=rolls,limit=1] Pos")}")
+    assert(not twice, "ticked {ticked(rig, alex) - was} times in 60 ticks as the minecart crossed the line")
+    stopped(mut rig)
+}
+
+// The names of the packets about the entity `id` that the player `client` was sent since it was last
+// asked.
+fn told(rig: Rig, client: usize, id: i32) -> List<String> {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var out = List<String>()
+    for (which, bytes) in rig.clients[client].play_bytes.copy() ?? panic("nothing kept") {
+        var r = Reader.new(bytes.copy())
+        if let ok(about) = r.varint() { if about == id { out.push(names[usize.wrap(which)].copy()) } }
+    }
+    return out
+}
+
+fn forget(rig: mut Rig) {
+    for i in 0..rig.clients.len() { rig.clients[i].play_bytes = some([]) }
+}
+
+// Checks each of `viewers` was told of `what` by a packet about the entity `id` whose name starts with
+// one of `by`.
+fn shown(rig: mut Rig, viewers: List<usize>, id: i32, what: str, by: List<str>) {
+    for v in viewers {
+        let got = told(rig, v, id)
+        assert(got.any(|n| by.any(|b| n.starts_with(b))), "{rig.clients[v].name} wasn't shown {what} in a paused chunk: {got}")
+    }
+    forget(mut rig)
+}
+
+// What a player does in a paused chunk others see, and so do they, all of it within one section, as
+// going into another is always sent.
+fn watched(dir: String) {
+    var rig = probe_server(dir, ID)
+    let steve = joined(mut rig, "Steve")
+    let alex = joined(mut rig, "Alex")
+    let who = rig.clients[steve].id
+    let moves: List<str> = ["move_entity_pos", "entity_position_sync"]
+    rig.console("gamemode survival Steve")
+    rig.console("tp Alex 12 -60 12")
+    rig.accept_pending(alex)
+    rig.console("setblock 5 -60 5 stone")
+    rig.console("summon item_frame 5 -60 6 \{Facing:3b\}")
+    rig.tick_n(1)
+    let frame = rig.clients[alex].seen[rig.clients[alex].seen.len() - 1]
+    sets_off(mut rig, steve, HERE)
+    rig.tick_n(10)
+    forget(mut rig)
+
+    rig.send(steve, packet(ServerboundMovePlayerPos { x: 3.0, y: -60.0, z: 3.5, flags: ON_GROUND }, State.Play))
+    rig.send(steve, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick_n(4)
+    shown(mut rig, [alex], who, "a step", moves)
+    rig.send(steve, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+    rig.tick_n(4)
+    shown(mut rig, [alex], who, "someone sneak", ["set_entity_data"])
+    rig.send(steve, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+    rig.tick_n(4)
+    forget(mut rig)
+    // Cactus doesn't push them: a push is sent without asking about the chunk.
+    rig.console("damage Steve 1 minecraft:cactus")
+    rig.tick_n(4)
+    shown(mut rig, [steve, alex], who, "the motion a hurt sends", ["set_entity_motion"])
+
+    // What stands still there, and they change.
+    rig.console("item replace entity Steve weapon.mainhand with diamond")
+    rig.tick_n(1)
+    forget(mut rig)
+    rig.send(steve, packet(ServerboundInteract { entity_id: frame, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    // A frame's values go out every tenth tick.
+    rig.tick_n(12)
+    assert(passes(mut rig, "execute if data entity @e[type=item_frame,limit=1] Item"), "put nothing in the frame")
+    shown(mut rig, [steve, alex], frame, "a frame filled", ["set_entity_data"])
+    rig.console("summon oak_boat 2.5 -60 9.5")
+    rig.tick_n(1)
+    let boat = rig.clients[alex].seen[rig.clients[alex].seen.len() - 1]
+    rig.console("ride Steve mount @e[type=oak_boat,limit=1]")
+    rig.accept_pending(steve)
+    rig.tick_n(10)
+    forget(mut rig)
+    for i in 1..=4 {
+        rig.send(steve, vehicle_move(2.5 + f64(i) * 0.2, -60.0, 9.5))
+        rig.send(steve, packet(ServerboundClientTickEnd {}, State.Play))
+        rig.tick_n(1)
+    }
+    rig.tick_n(4)
+    assert(answer(mut rig, "data get entity @e[type=oak_boat,limit=1] Pos[0]").contains("3.3"), "didn't steer the boat: {answer(mut rig, "data get entity @e[type=oak_boat,limit=1] Pos")}")
+    shown(mut rig, [alex], boat, "a boat steered", moves)
+    stopped(mut rig)
+}
+
+fn count(rig: mut Rig, which: String) -> i32 {
+    let reply = answer(mut rig, "execute if entity @e[{which}]")
+    return if reply.contains("passed") { number(reply) } else { 0 }
+}
+
+// Checks each special spawner of `those` makes mobs of its kind in some tries, and none where all the
+// chunks around are paused.
+fn special(rig: mut Rig, steve: usize, those: List<(i32, str)>) {
+    let plain = made(mut rig, those)
+    assert(plain.all(|n| n > 0), "the special spawners {those} made {plain} where nothing is paused")
+    sets_off(mut rig, steve, ALL_AROUND)
+    let still = made(mut rig, those)
+    assert(still.all(|n| n == 0), "the special spawners {those} made {still} where all is paused")
+    sets_off(mut rig, steve, ALL_AROUND + 1)
+}
+
+fn made(rig: mut Rig, those: List<(i32, str)>) -> List<i32> {
+    var got = List<i32>()
+    for (which, kind) in those {
+        var n = 0
+        for _ in 0..60 {
+            rig.server.special_spawn_for_test(0, which, BlockPos { x: 20, y: -60, z: 20 })
+            n += count(mut rig, "type={kind}") + if which == 4 { count(mut rig, String("type=trader_llama")) } else { 0 }
+            rig.console("kill @e[type={kind}]")
+            rig.console("kill @e[type=trader_llama]")
+        }
+        got.push(n)
+    }
+    return got
+}
+
+fn spawns(dir: String) {
+    var rig = probe_server(dir, ID)
+    let steve = joined(mut rig, "Steve")
+    rig.console("difficulty normal")
+    rig.console("time set midnight")
+    rig.console("gamerule advance_time false")
+
+    // Mobs that would go stay: those of peaceful, and those no player is near.
+    for x in [40, 8] { rig.console("summon zombie {x} -60 40 \{NoAI:1b,Tags:[\"z{x}\"]\}") }
+    rig.console("summon zombie 40 -60 8 \{NoAI:1b,Tags:[\"paused\"]\}")
+    rig.tick_n(1)
+    sets_off(mut rig, steve, TWO_EAST)
+    rig.console("difficulty peaceful")
+    rig.tick_n(3)
+    assert(count(mut rig, String("tag=paused")) == 1 and count(mut rig, String("tag=z8")) == 0, "peaceful: {count(mut rig, String("tag=paused"))} in the paused chunk, {count(mut rig, String("tag=z8"))} beside it")
+    rig.console("difficulty normal")
+    rig.console("kill @e[type=zombie]")
+    rig.console("forceload add 32 0 47 47")
+    for z in [8, 40] { rig.console("summon zombie 40 -60 {z} \{NoAI:1b,Tags:[\"far{z}\"]\}") }
+    rig.console("tp Steve 2 -60 2003")
+    rig.accept_pending(steve)
+    rig.tick_n(10)
+    assert(count(mut rig, String("tag=far8")) == 1 and count(mut rig, String("tag=far40")) == 0, "far off: {count(mut rig, String("tag=far8"))} in the paused chunk, {count(mut rig, String("tag=far40"))} beside it")
+    rig.console("kill @e[type=zombie]")
+    rig.console("tp Steve 2 -60 3")
+    rig.accept_pending(steve)
+    rig.tick_n(5)
+
+    // Packs that start beside the paused chunk step into it. What can't climb can't walk in, so all
+    // that's there came about there.
+    rig.console("fill 31 -60 -1 48 -57 16 glass outline")
+    rig.console("fill 32 -60 0 47 -57 15 air")
+    // The second and third have the server look at the rule again.
+    for rule in ["spawn_mobs true", "spawn_monsters false", "spawn_monsters true"] { rig.console("gamerule {rule}") }
+    let inside = "x=32,y=-60,z=0,dx=15,dy=3,dz=15"
+    for unhoisted in [false, true] {
+        rig.server.set_force_unhoisted_spawning_for_test(unhoisted)
+        for on in [true, false] {
+            sets_off(mut rig, steve, if on { TWO_EAST } else { TWO_EAST + 1 })
+            var n = 0
+            for _ in 0..150 {
+                rig.console("kill @e[type=!player]")
+                rig.tick_n(1)
+                for kind in ["zombie", "skeleton", "creeper"] { n += count(mut rig, "type={kind},{inside}") }
+            }
+            assert((n == 0) == on, "{n} mobs came about in the chunk, paused {on}, by the level itself {unhoisted}")
+        }
+    }
+    rig.console("gamerule spawn_mobs false")
+    rig.console("kill @e[type=!player]")
+
+    // The special spawners, at midnight past the first days, as a patrol wants it. None comes by a village,
+    // where cats and sieges do: five beds and who they belong to.
+    rig.console("forceload add -80 -80 80 80")
+    rig.console("time set 210000")
+    rig.tick_n(40)
+    special(mut rig, steve, [(0, "phantom"), (1, "pillager"), (4, "wandering_trader")])
+    for i in 0..5 {
+        rig.console("setblock {16 + i * 2} -60 16 red_bed[part=foot,facing=south]")
+        rig.console("setblock {16 + i * 2} -60 17 red_bed[part=head,facing=south]")
+        rig.console("summon villager {16 + i * 2}.5 -60 15.5 \{Tags:[\"home\"]\}")
+    }
+    rig.tick_n(100)
+    special(mut rig, steve, [(2, "cat"), (3, "zombie")])
+    stopped(mut rig)
+}
+
+fn reload(rig: mut Rig) {
+    let reply = answer(mut rig, "plugin reload {ID}")
+    assert(reply.contains("ready to reload"), reply)
+    let began = unsafe { Instant.now() }
+    loop {
+        rig.tick_n(1)
+        let d = mut rig.server.driver.value else panic("no plugins")
+        for n in d.host.take_notices() { if let Notice.Reloaded(_, _, _, _, _) = n { return } }
+        assert(unsafe { Instant.now() }.secs_since(began) < 120.0, "the reload took too long")
+    }
+}
+
+// A server on the world in `dir`, a new one where `fresh`, that a restart opens again.
+fn kept_server(dir: String, fresh: bool) -> Rig {
+    var host = PluginHost.boot(probe_settings(dir.copy(), ID, false, []), [], some(load_vanilla_data().registries.copy()))
+    all_loaded(mut host, ID, [])
+    var rig = plugin_server(host, dir, fresh, saving: true)
+    rig.console("gamerule spawn_mobs false")
+    rig.server.server_started()
+    return rig
+}
+
+fn reloaded(dir: String) {
+    var rig = kept_server(dir, true)
+    let steve = joined(mut rig, "Steve")
+    build(mut rig, 16, 0, false)
+    loaded(mut rig, 144, true)
+    loaded(mut rig, 320, true)
+    says(mut rig, steve, 0, ["7"])
+    let still = age(mut rig, 16)
+    sets_off(mut rig, steve, TILL_STOP)
+    says(mut rig, steve, 2, ["9 9 7"])
+    reload(mut rig)
+    rig.tick_n(10)
+    says(mut rig, steve, 2, ["9 7 7"])
+    assert(age(mut rig, 16) == still, "went on through a reload")
+
+    // Saved while it's paused, long after its ticks were scheduled.
+    set_going(mut rig, 320)
+    sets_off(mut rig, steve, FAR_EAST)
+    rig.tick_n(60)
+    stopped(mut rig)
+}
+
+// The restarted server pauses nothing, and its ticks have as long left as they had.
+fn again(dir: String) {
+    var rig = kept_server(dir, false)
+    rig.console("forceload add 320 0")
+    var ran = List<i32>()
+    for t in 1..=400 {
+        rig.tick_n(1)
+        if ran.len() == 0 and passes(mut rig, "execute if block 326 -60 2 repeater[powered=true]") { ran.push(t) }
+        if ran.len() == 1 and passes(mut rig, "execute if block 326 -60 5 repeater[powered=true]") {
+            ran.push(t)
+            break
+        }
+    }
+    assert(ran.len() == 2 and ran[1] - ran[0] == 6, "after a restart the repeaters came on at {ran}")
+    let steve = joined(mut rig, "Steve")
+    says(mut rig, steve, 2, ["7 7 0"])
+    stopped(mut rig)
+}
+
+fn said(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        if let Notice.Log(_, _, line) = n { out.push(line.copy()) }
+    }
+    return out
+}
+
+fn recorded(dir: String) {
+    var rig = recorded_server(dir, ID, [], SEED)
+    let steve = joined(mut rig, "Steve")
+    went(paused(mut rig, steve), WANT.to_list())
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir.copy(), "session.log"), rig.server.take_log())!
+}
+
+fn replayed(dir: String) {
+    var replay = replaying_server(dir, ID, [], SEED, read(join(dir.copy(), "session.log"))!)
+    let report = replay.replay_all()
+    let d = mut replay.driver.value else panic("no plugins")
+    let got = said(d.host.take_notices())
+    assert(got.join("; ") == "7; 9 7 0; 7 7 0", "replayed: said {got}")
+    assert(report.same(), "replayed: {report.to_string()}")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_LIVE_PAUSE") {
+        kept(dir)
+        return
+    }
+    if let dir = variable("CALCITE_LIVE_PAUSE_RECORD") {
+        recorded(dir)
+        return
+    }
+    if let dir = variable("CALCITE_LIVE_PAUSE_REPLAY") {
+        replayed(dir)
+        return
+    }
+    for (key, runs) in [("CALCITE_LIVE_PAUSE_TICKS", timed), ("CALCITE_LIVE_PAUSE_PLAYERS", players), ("CALCITE_LIVE_PAUSE_WATCHED", watched), ("CALCITE_LIVE_PAUSE_SPAWNS", spawns), ("CALCITE_LIVE_PAUSE_RELOAD", reloaded), ("CALCITE_LIVE_PAUSE_AGAIN", again)] {
+        if let dir = variable(key) {
+            runs(dir)
+            return
+        }
+    }
+    let built = live_fixture("pause", ID, probe(IMPORTS, CODE), "\"live\", \"commands\", \"providers\"") else return
+    for key in ["CALCITE_LIVE_PAUSE", "CALCITE_LIVE_PAUSE_TICKS", "CALCITE_LIVE_PAUSE_PLAYERS", "CALCITE_LIVE_PAUSE_WATCHED", "CALCITE_LIVE_PAUSE_SPAWNS", "CALCITE_LIVE_PAUSE_RELOAD", "CALCITE_LIVE_PAUSE_AGAIN"] {
+        run_child("plugin_live_pause", key, built, keep: true)
+    }
+    run_child("plugin_live_pause", "CALCITE_LIVE_PAUSE_RECORD", built, keep: true)
+    run_child("plugin_live_pause", "CALCITE_LIVE_PAUSE_REPLAY", built)
+    println("ok")
+}

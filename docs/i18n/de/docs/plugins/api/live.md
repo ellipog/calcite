@@ -249,7 +249,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_chunk_state
 
-Der Ladestatus eines Chunks als Bitmaske. Bitwert 1 bedeutet vollständig geladen, 2 steht für aktive Block-Ticks und 4 für aktive Entitäts-Ticks.
+Der Ladestatus eines Chunks als Bitmaske. Bitwert 1 bedeutet vollständig geladen, 2 steht für aktive Block-Ticks und 4 für aktive Entitäts-Ticks. Bitwert 8 bedeutet, dass ein Plugin ihn mit `live_chunk_pause` pausiert hat (seit 1.47).
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2385,3 +2385,24 @@ int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t
 | `z` | `i32` | Z. |
 
 Ergebnis: `u32`. Bei 0 schränkt kein Schutz das Plugin in dieser Welt ein. Bis zum nächsten Aufruf sind daher keine weiteren Positionsprüfungen nötig. 1 bedeutet, dass nur andere Positionen geschützt sind, 2, dass diese Position geschützt ist.
+
+## live_chunk_pause
+
+Pausiert einen Chunk ab dem Beginn des nächsten Ticks der Welt oder setzt ihn fort. Ein pausierter Chunk bleibt geladen, und Spieler können ihn weiterhin sehen, betreten und verändern. Seine Entitäten, Blockentitäten, geplanten Ticks und zufälligen Ticks stehen aber still wie außerhalb der Simulationsdistanz. Was auf etwas reitet oder in etwas fährt, läuft mit seinem Träger weiter oder steht mit ihm still. Spieler laufen immer weiter und können absteigen. Im Chunk erscheinen keine Mobs, weder auf natürliche Weise noch als Patrouillen, Phantome, Katzen, Belagerungen oder fahrende Händler. Seine eigenen Mobs despawnen nicht, zählen aber weiterhin zu den Mob-Obergrenzen. Nach dem Fortsetzen haben geplante Ticks und die Abklingzeiten der Trichter noch so viel Zeit wie vorher, auch wenn der Chunk zwischendurch gespeichert oder entladen wurde. Ein währenddessen geplanter Tick wartet seine volle Verzögerung ab. Das funktioniert auch für noch nicht geladene Chunks. Ein Chunk läuft weiter, sobald ihn kein Plugin mehr pausiert. Schutzbereiche aus `world_guards_set` verhindern keine Pause. Pausen werden nicht gespeichert. Sie bleiben bestehen, wenn ein Aufruf des Plugins fehlschlägt oder es neu geladen wird. Setze deshalb bei `stop` fort, was die neue Version vielleicht nicht mehr pausieren will. Sie enden, wenn das Plugin deaktiviert oder entfernt wird.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.47 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `chunk_x` | `i32` | Die X-Koordinate des Chunks. |
+| `chunk_z` | `i32` | Die Z-Koordinate des Chunks. |
+| `on` | `bool` | `true` pausiert ihn, `false` setzt ihn fort. |
+
+Gibt bei Erfolg 0 zurück.

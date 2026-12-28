@@ -212,6 +212,10 @@ Der Server ruft `level_tick` nacheinander für jede Welt auf, direkt nach dem Ti
 
 Nicht jeder geladene Chunk wird in jedem Tick verarbeitet. `live_chunk_state` liefert eine Bitmaske. 1 bedeutet vollständig geladen, 2 bedeutet, dass Blöcke Ticks erhalten, und 4, dass Entitäten Ticks erhalten. Prüfe wie in Vanilla das Bit 2, bevor du eine Blockentität arbeiten lässt.
 
+`live_chunk_pause` lässt einen Chunk stillstehen, etwa für eine wartende Arena oder ein Grundstück, auf dem niemand ist. Spieler sehen ihn weiterhin, können ihn betreten und verändern und von dem absteigen, was unter ihnen stillsteht. Seine Entitäten, Blockentitäten, geplanten Ticks und zufälligen Ticks halten an. Dort erscheinen keine Mobs, weder auf natürliche Weise noch als Patrouillen, Phantome, Katzen, Belagerungen oder fahrende Händler. Seine eigenen Mobs despawnen nicht, zählen aber weiterhin zu den Mob-Obergrenzen. Das gilt ab dem nächsten Tick der Welt, und solange enthält `live_chunk_state` das Bit 8. Wenn in einem Chunk nie etwas ticken darf, pausiere ihn, bevor er geladen wird.
+
+Läuft ein Chunk weiter, haben seine geplanten Ticks und Trichter noch so viel Zeit wie vorher. Reihenfolge und Abstände von Redstone bleiben also erhalten. Was als Spielzeit gespeichert ist, läuft währenddessen weiter, etwa die Abklingzeiten von Prüfungs-Spawnern und Tresoren. Schutzbereiche anderer Plugins verhindern keine Pause. Pausen bleiben bestehen, wenn ein Aufruf fehlschlägt und die Instanz neu startet, und auch bei einem Neuladen. Setze deshalb bei `stop` fort, was die neue Version vielleicht nicht mehr pausieren will. Sie werden nicht gespeichert, also setze sie bei `start` erneut.
+
 ### Chunks {#chunks}
 
 `chunk_load` und `chunk_unload` erhältst du nur für Chunks mit Blockentitäten deines Plugins. Lies bei `chunk_load` jede davon mit `live_block_entity_read` aus. Stelle die nicht gespeicherten Werte wieder her, also die Signale von `live_signal_set` und die Begrenzungsquader von `live_block_boxes`. Schreibe bei `chunk_unload` die Änderungen und entferne die Blockentitäten aus dem Speicher der Instanz. Während dieses Aufrufs kannst du die Blockentitäten noch lesen und schreiben. Zugriffe auf die Blöcke des Chunks liefern bereits `not_found`.
@@ -291,6 +295,7 @@ Eine Position besteht aus drei `i32`-Werten nach dem Handle der Welt. Die meiste
 | `live_tick_schedule`, `live_fluid_tick` | Planen einen Tick für den Block oder die Flüssigkeit an einer Position. Blockticks lassen sich bis zu 72000 Ticks im Voraus planen. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | Lesen und schreiben die gespeicherten Daten einer Blockentität und die Daten für Clients. |
 | `live_chunk_state`, `live_chunk_watchers` | Ermitteln den Ladezustand eines Chunks und die Spieler, die ihn sehen. |
+| `live_chunk_pause` | Lässt einen Chunk stillstehen oder weiterlaufen. |
 | `live_drops`, `live_tree` | Ermitteln, welche Beute ein Block fallen lassen würde und was aus einem Setzling wachsen würde. |
 | `live_block_projectile` | Lässt einen Vanilla-Block auf ein Projektil reagieren. |
 | `live_block_placed` | Führt die Aktionen nach dem Platzieren eines Blocks aus, etwa das Platzieren der zweiten Betthälfte. Rufe diese Funktion nach `live_block_set` auf. |

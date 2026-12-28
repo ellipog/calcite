@@ -212,6 +212,10 @@ A pre-warmed `/restart` hands the world to a new process. The old instance gets 
 
 Not every chunk that's loaded ticks. `live_chunk_state` gives bits: 1 fully loaded, 2 its blocks tick, 4 its entities tick. Ask for 2 before a block entity does its work, as vanilla does.
 
+`live_chunk_pause` has a chunk stand still, for an arena that waits or a claim nobody's in. Players still see it, walk in it and change it, and get off what stands still under them. Its entities, block entities, scheduled ticks and random ticks stop. No mobs spawn in it naturally or as patrols, phantoms, cats, sieges or wandering traders. Its own mobs don't despawn, but still count towards the mob caps. It applies from the world's next tick, and while it lasts, `live_chunk_state` includes bit 8. To keep anything in a chunk from ticking, pause it before it loads.
+
+Once a chunk goes on, its scheduled ticks and hoppers have as long left as they had, so redstone keeps its order and spacing. What's kept as a game time runs on meanwhile, such as the cooldowns of trial spawners and vaults. Other plugins' guards don't stop a pause. Pauses stay when a call fails and the instance starts anew, and through a reload, so resume at `stop` what the new version may not want paused. They aren't saved, so set them again at `start`.
+
 ### Chunks
 
 `chunk_load` and `chunk_unload` come only for chunks that hold block entities of the plugin's. At `chunk_load`, read each with `live_block_entity_read`. Set again what isn't saved: the signals of `live_signal_set` and the boxes of `live_block_boxes`. At `chunk_unload`, write what changed and forget the block entities. During the call the block entities can still be read and written, but the chunk's blocks already give `not_found`.
@@ -291,6 +295,7 @@ Positions are three `i32`s after the world's handle. Worlds come with most calls
 | `live_tick_schedule`, `live_fluid_tick` | Schedule a tick of the block or fluid at a place, a block's at most 72,000 ticks ahead. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | A block entity's saved data, and what clients get of it. |
 | `live_chunk_state`, `live_chunk_watchers` | How far a chunk is loaded, and who sees it. |
+| `live_chunk_pause` | Has a chunk stand still, or go on. |
 | `live_drops`, `live_tree` | What a block would drop, and what a sapling would grow into. |
 | `live_block_projectile` | Has a vanilla block react to a projectile. |
 | `live_block_placed` | Does what a block does once it's been placed, such as a bed's other half. Call it after `live_block_set`. |

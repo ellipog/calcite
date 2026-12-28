@@ -212,6 +212,10 @@ Um `/restart` pré-aquecido entrega o mundo a um novo processo. A instância ant
 
 Nem todo chunk carregado tem ticks. `live_chunk_state` dá bits: 1 totalmente carregado, 2 os blocos dele têm ticks, 4 as entidades dele têm ticks. Pergunte pelo 2 antes que uma entidade de bloco faça o seu trabalho, como o vanilla faz.
 
+`live_chunk_pause` faz um chunk ficar parado, como uma arena em espera ou um terreno em que não há ninguém. Os jogadores ainda o veem, andam nele, o alteram e descem do que está parado embaixo deles. Suas entidades, entidades de bloco, ticks agendados e ticks aleatórios param. Nenhum mob surge nele, nem naturalmente nem como patrulhas, phantoms, gatos, cercos ou vendedores ambulantes. Os mobs que já estão nele não desaparecem, mas ainda contam para os limites de mobs. Vale a partir do próximo tick do mundo e, enquanto dura, `live_chunk_state` inclui o bit 8. Para que nada nele chegue a ter ticks, pause o chunk antes de ele carregar.
+
+Quando um chunk continua, seus ticks agendados e funis têm o mesmo tempo restante de antes, então a redstone mantém a ordem e os intervalos. O que é guardado como hora do jogo segue correndo nesse meio-tempo, como os tempos de espera de geradores de desafio e cofres. As proteções de outros plugins não impedem uma pausa. As pausas continuam quando uma chamada falha e a instância começa de novo, e também após uma recarga, então retome em `stop` o que a nova versão talvez não queira pausado. Elas não são salvas, então defina-as outra vez em `start`.
+
 ### Chunks {#chunks}
 
 `chunk_load` e `chunk_unload` só vêm para chunks que têm entidades de bloco do plugin. Em `chunk_load`, leia cada uma com `live_block_entity_read`. Defina de novo o que não é salvo: os sinais de `live_signal_set` e as caixas de `live_block_boxes`. Em `chunk_unload`, grave o que mudou e esqueça as entidades de bloco. Durante a chamada, as entidades de bloco ainda podem ser lidas e gravadas, mas os blocos do chunk já dão `not_found`.
@@ -291,6 +295,7 @@ As posições são três `i32` depois do handle do mundo. Os mundos vêm com a m
 | `live_tick_schedule`, `live_fluid_tick` | Agendam um tick do bloco ou do fluido de um lugar, o de um bloco com no máximo 72.000 ticks de antecedência. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | Os dados salvos de uma entidade de bloco, e o que os clientes recebem dela. |
 | `live_chunk_state`, `live_chunk_watchers` | Até que ponto um chunk está carregado, e quem o vê. |
+| `live_chunk_pause` | Faz um chunk ficar parado, ou continuar. |
 | `live_drops`, `live_tree` | O que um bloco soltaria, e no que uma muda cresceria. |
 | `live_block_projectile` | Faz um bloco do vanilla reagir a um projétil. |
 | `live_block_placed` | Faz o que um bloco faz depois de colocado, como a outra metade de uma cama. Chame-a depois de `live_block_set`. |

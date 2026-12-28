@@ -212,6 +212,10 @@ Serwer wywołuje `level_tick` kolejno dla każdego świata, zaraz po przetworzen
 
 Nie każdy załadowany chunk jest przetwarzany w każdym ticku. Funkcja `live_chunk_state` zwraca maskę bitową. Bit 1 oznacza w pełni załadowany chunk, bit 2 oznacza przetwarzanie bloków, a bit 4 przetwarzanie bytów. Przed wykonaniem pracy przez byt blokowy sprawdź bit 2, tak jak robi to podstawowa wersja gry.
 
+`live_chunk_pause` zatrzymuje chunk, na przykład czekającą arenę albo działkę, na której nikogo nie ma. Gracze nadal go widzą, mogą po nim chodzić i go zmieniać, a także zsiąść z tego, co pod nimi stoi. Jego byty, byty blokowe, zaplanowane ticki i losowe ticki stoją. Moby nie pojawiają się w nim ani naturalnie, ani jako patrole, fantomy, koty, oblężenia czy wędrowni handlarze. Moby, które już w nim są, nie znikają, ale nadal wliczają się do limitów mobów. Działa to od następnego ticku świata, a w tym czasie `live_chunk_state` zawiera bit 8. Aby nic w chunku nie wykonało ani jednego ticku, wstrzymaj go przed załadowaniem.
+
+Gdy chunk rusza dalej, jego zaplanowanym tickom i lejom zostaje tyle czasu, ile miały, więc redstone zachowuje kolejność i odstępy. To, co jest zapisane jako czas gry, biegnie dalej, na przykład czas odnowienia generatorów prób i skarbców. Ochrona ustawiona przez inne wtyczki nie blokuje wstrzymania. Wstrzymania pozostają, gdy wywołanie zawiedzie i instancja zacznie od nowa, a także po przeładowaniu, więc przy `stop` wznów to, czego nowa wersja może już nie chcieć wstrzymywać. Nie są zapisywane, więc ustaw je ponownie przy `start`.
+
 ### Chunki {#chunks}
 
 Wywołania `chunk_load` i `chunk_unload` dotyczą wyłącznie chunków zawierających byty blokowe wtyczki. Przy `chunk_load` odczytaj każdy z tych bytów za pomocą `live_block_entity_read`. Ustaw ponownie dane, których serwer nie zapisuje, czyli sygnały z `live_signal_set` i bryły określające kolizje i obrys z `live_block_boxes`. Przy `chunk_unload` zapisz zmiany i usuń dane bytów blokowych z pamięci instancji. W trakcie tego wywołania nadal możesz odczytywać i zapisywać byty blokowe, choć próba odczytu bloków chunka zwraca już `not_found`.
@@ -291,6 +295,7 @@ Po uchwycie świata podaj trzy współrzędne typu `i32`. Większość wywołań
 | `live_tick_schedule`, `live_fluid_tick` | Planowanie ticka bloku lub płynu we wskazanym miejscu. Tick bloku można zaplanować najwyżej 72 000 ticków naprzód. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | Dostęp do zapisanych danych bytu blokowego i danych przekazywanych klientom. |
 | `live_chunk_state`, `live_chunk_watchers` | Sprawdzanie stopnia załadowania chunka i tego, którzy gracze go widzą. |
+| `live_chunk_pause` | Zatrzymuje chunk albo pozwala mu działać dalej. |
 | `live_drops`, `live_tree` | Sprawdzanie, co wypadłoby z bloku i jakie drzewo wyrosłoby z sadzonki. |
 | `live_block_projectile` | Wywołuje reakcję bloku z podstawowej wersji gry na trafienie pociskiem. |
 | `live_block_placed` | Wykonuje czynności związane z postawieniem bloku, na przykład umieszcza drugą połowę łóżka. Wywołaj po `live_block_set`. |

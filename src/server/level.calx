@@ -3195,6 +3195,17 @@ struct Toggle {
     when: i64
 }
 
+// Takes the toggles of torches in the chunk at `k` out of `toggles`, oldest first.
+fn toggles_out(toggles: mut List<Toggle>, k: i64) -> List<Toggle> {
+    var out = List<Toggle>()
+    var kept = List<Toggle>()
+    for t in toggles {
+        if pack_chunk(t.x >> 4, t.z >> 4) == k { out.push(t) } else { kept.push(t) }
+    }
+    if not out.is_empty() { toggles = kept }
+    return out
+}
+
 /// The overworld's chunks, and the distance manager that says which load.
 /// What a level dropped, for the network to make in order: an item, `Block.popResource`'s, where
 /// it's popped and its stack (CAL-153); an experience orb, `ExperienceOrb.award`'s, where it's
@@ -4244,6 +4255,12 @@ pub struct Level {
     // those come to it that wait for that pass (D452).
     entity_listed: OpenHashSet<i64> = OpenHashSet<i64>()
     entity_listed_shared: Shared<OpenHashSet<i64>>? = none
+    // The chunks each plugin has paused, and what plugins asked for since the last tick.
+    pauses: List<(String, OpenHashSet<i64>)> = List<(String, OpenHashSet<i64>)>()
+    pause_asks: List<(String, i64, bool)> = List<(String, i64, bool)>()
+    // The chunks paused, by any plugin, each with the last game time it ticked at, by which its block
+    // and fluid ticks are counted till it's resumed.
+    paused_at: OpenHashMap<i64, i64> = OpenHashMap<i64, i64>()
     etick_cache_tick: i64 = i64.MIN
     etick_cache_k: [i64; 256] = [i64.MIN; 256]
     etick_cache_v: [u8; 256] = [0u8; 256]
@@ -4535,6 +4552,8 @@ pub struct Level {
     block_events_later: List<BlockEvent> = List<BlockEvent>()
     to_run: Set<(i64, u32)> = Set<(i64, u32)>()
     toggles: List<Toggle> = List<Toggle>()
+    // Those of torches in paused chunks, as old as they were till the chunk's resumed.
+    still_toggles: List<Toggle> = List<Toggle>()
     // The `block_entity_type` registry's IDs by name, which a chunk's packet sends its block
     // entities' types by, made as the first chunk's packet is (CAL-115).
     block_entity_ids: OpenHashMap<String, i32> = OpenHashMap<String, i32>()
@@ -5005,7 +5024,7 @@ impl Level {
     }
 
     pub fn schedule_tied_tick_for_test(mut self, fluid: bool, kind: u32, pos: BlockPos, delay: i64) {
-        let tick = ScheduledTick { kind: kind, x: pos.x, y: pos.y, z: pos.z, trigger: self.game_time + delay, priority: 0, sub: -1 }
+        let tick = ScheduledTick { kind: kind, x: pos.x, y: pos.y, z: pos.z, trigger: self.chunk_time(pos.chunk().pack()) + delay, priority: 0, sub: -1 }
         let queued = if fluid { self.fluid_ticks.schedule(tick) } else { self.block_ticks.schedule(tick) }
         assert(queued, "tied tick needs a full chunk")
     }
@@ -11521,6 +11540,93 @@ impl Level {
         return true
     }
 
+    // Vanilla spawns mobs beyond the simulation distance too, so a paused chunk is asked about by itself.
+    fn spawns_at(self, pos: ChunkPos) -> bool {
+        return self.sendable(pos) and not self.dm.is_paused(pos.pack())
+    }
+
+    /// Asks for the chunk at `pos` to stand still, or to go on as far as the plugin `owner` goes,
+    /// from the start of the level's next tick, `settle_pauses`.
+    pub fn ask_pause(mut self, owner: own String, pos: ChunkPos, on: bool) {
+        self.pause_asks.push((owner, pos.pack(), on))
+    }
+
+    /// Whether the chunk at `pos` stands still.
+    pub fn is_paused(self, pos: ChunkPos) -> bool {
+        return self.dm.is_paused(pos.pack())
+    }
+
+    /// Whether `settle_pauses` has anything to look at.
+    pub fn has_pauses(self) -> bool {
+        return not self.pauses.is_empty() or not self.pause_asks.is_empty()
+    }
+
+    /// Pauses and resumes the chunks asked for since the last tick, as the level's tick begins, so
+    /// no chunk stops partway through one, and lets go of those of plugins not among `running`. A
+    /// chunk goes on once no plugin has it paused. `last` is the game time the level last ticked at:
+    /// one resumed gets its block and fluid ticks as much later as it stood still. It looks only
+    /// at the chunks that changed, not at each that's paused.
+    pub fn settle_pauses(mut self, running: List<String>, last: i64) {
+        if self.pause_asks.is_empty() and self.pauses.all(|p| running.contains(p.0)) { return }
+        var touched = List<i64>()
+        for (owner, k, on) in self.pause_asks {
+            let at = self.pauses.position(|p| p.0 == owner)
+            if on {
+                if let i = at { self.pauses[i].1.insert(k) } else {
+                    var chunks = OpenHashSet<i64>()
+                    chunks.insert(k)
+                    self.pauses.push((owner.copy(), chunks))
+                }
+            } else if let i = at {
+                self.pauses[i].1.remove(k)
+            }
+            touched.push(k)
+        }
+        self.pause_asks.clear()
+        var i = self.pauses.len()
+        while i > 0 {
+            i -= 1
+            let gone = not running.contains(self.pauses[i].0)
+            if gone { for k in self.pauses[i].1 { touched.push(k) } }
+            if gone or self.pauses[i].1.is_empty() { _ = self.pauses.remove(i) }
+        }
+        var changes = List<(i64, bool)>()
+        for k in touched {
+            let on = self.pauses.any(|p| p.1.contains(k))
+            if on == self.paused_at.contains(k) { continue }
+            if on {
+                self.paused_at.insert(k, last)
+                self.still_hoppers(k)
+                let toggled = toggles_out(mut self.toggles, k)
+                self.still_toggles.extend(toggled)
+            } else {
+                let still = last - self.paused_at.remove(k)!
+                self.block_ticks.postpone(k, still)
+                self.fluid_ticks.postpone(k, still)
+                for t in toggles_out(mut self.still_toggles, k) {
+                    var later = t
+                    later.when += still
+                    var at = self.toggles.len()
+                    while at > 0 and self.toggles[at - 1].when > later.when { at -= 1 }
+                    self.toggles.insert(at, later)
+                }
+            }
+            changes.push((k, on))
+        }
+        if changes.is_empty() { return }
+        self.dm.set_paused(changes)
+        self.entity_listed_shared = none
+        self.etick_cache_tick = i64.MIN
+    }
+
+    // The game time the block and fluid ticks of the chunk at `k` are counted by: the level's, or
+    // where it's paused the last it ticked at. So a tick has as long left as it had, one scheduled
+    // meanwhile waits its whole delay once the chunk goes on, and both are saved so.
+    fn chunk_time(self, k: i64) -> i64 {
+        if self.paused_at.is_empty() { return self.game_time }
+        return self.paused_at.get(k) ?? self.game_time
+    }
+
     /// Whether the chunk at `pos` ticks: its ticking chunk's in, `getTickingChunk` (D447).
     pub fn sendable(self, pos: ChunkPos) -> bool {
         return (self.columns.cf_get(pos.pack()) & CF_TICKING) != 0u8
@@ -11663,7 +11769,8 @@ impl Level {
     /// The chunks mobs may spawn in this tick, as `collectSpawningChunks` finds them (D315): each
     /// within 8 of a player by the natural spawn counter, in its order, whose chunk ticks, with a
     /// player of `players`, where each stands on x and z, closer than 128 blocks to its middle, as
-    /// `anyPlayerCloseEnoughForSpawningInternal` has it. Spectators aren't close to any.
+    /// `anyPlayerCloseEnoughForSpawningInternal` has it. Spectators aren't close to any. Nor may
+    /// they in one a plugin paused.
     pub fn spawning_chunks(mut self, players: List<(f64, f64)>) -> List<ChunkPos> {
         var out = List<ChunkPos>()
         let pn = players.len()
@@ -11763,7 +11870,7 @@ impl Level {
                     }
                     let bit = 1u64 << u64.wrap(rx)
                     if (sure[usize.wrap(rz)] & bit) != 0u64 {
-                        if self.sendable(pos) {
+                        if self.spawns_at(pos) {
                             out.push(pos)
                         }
                         continue
@@ -11771,7 +11878,7 @@ impl Level {
                     if (maybe[usize.wrap(rz)] & bit) == 0u64 {
                         continue
                     }
-                    if not self.sendable(pos) {
+                    if not self.spawns_at(pos) {
                         continue
                     }
                     let mid_x = f64(pos.x * 16 + 8)
@@ -11821,7 +11928,7 @@ impl Level {
         let candidates = self.dm.spawn_candidates_shared()
         for k in candidates.value {
             let pos = unpacked(k)
-            if not self.sendable(pos) {
+            if not self.spawns_at(pos) {
                 continue
             }
             let mid_x = f64(pos.x * 16 + 8)
@@ -17729,6 +17836,18 @@ impl Level {
         self.active_tickers_valid = false
     }
 
+    // Has the hoppers of the chunk at `k`, paused now, keep the cooldown they had: one counted virtually
+    // would go on, and one asleep would take what's pushed into it as if it had ticked, so neither stays
+    // so. It's between ticks, so both go by the last time the block entities ticked, `hopper_last_tick`.
+    fn still_hoppers(mut self, k: i64) {
+        var held = List<i64>()
+        if let set = self.columns.chunk_hoppers_held.find(k) { for p in set { held.push(p) } }
+        for p in held {
+            self.flush_hopper_cooldown(p)
+            self.wake_hopper(p)
+        }
+    }
+
     // Exact remaining `event_delay` for a `VibrationLive` entry, including when parked in the
     // timing wheel across any tick phase (before, during, or after `resume_block_entities_in`).
     fn vib_current_travel(self, lv: VibrationLive) -> i32 {
@@ -21279,6 +21398,13 @@ impl Level {
         return self.dm.in_entity_ticking_range(pos.pack())
     }
 
+    /// Whether what changes on the entities of the chunk at `pos` is sent to those who see them, as
+    /// `ChunkMap.tick` asks `inEntityTickingRange`: also where it's paused, as players go on there
+    /// and change what stands still.
+    pub fn entities_tracked(self, pos: ChunkPos) -> bool {
+        return self.dm.in_entity_range(pos.pack())
+    }
+
     /// The world's part of a tick, as `ServerChunkCache.tick` runs it: the tickets run down, the
     /// distance manager settles, and the holders that dropped unload, with their chunks and their
     /// light, which light's next step takes away.
@@ -22239,7 +22365,7 @@ impl Level {
     // `Region.has_block_tick` sees pending ticks such as falling speleothems.
     fn live_region_block_ticks(self, k: i64) -> List<Tick> {
         var out = List<Tick>()
-        let ticks = self.block_ticks.pack(k, self.game_time) else return out
+        let ticks = self.block_ticks.pack(k, self.chunk_time(k)) else return out
         for t in ticks {
             out.push(Tick { kind: t.kind, x: t.x, y: t.y, z: t.z, priority: t.priority })
         }
@@ -27593,7 +27719,7 @@ impl Level {
     fn new_tick(mut self, kind: u32, x: i32, y: i32, z: i32, delay: i32, priority: i32) -> ScheduledTick {
         let sub = self.sub_ticks
         self.sub_ticks += 1
-        return ScheduledTick { kind: kind, x: x, y: y, z: z, trigger: self.game_time + i64(delay), priority: priority, sub: sub }
+        return ScheduledTick { kind: kind, x: x, y: y, z: z, trigger: self.chunk_time(pack_chunk(x >> 4, z >> 4)) + i64(delay), priority: priority, sub: sub }
     }
 
     // The chunks of `chunks` whose ticks run, as `isPositionTickingWithEntitiesLoaded` has it:
@@ -27660,8 +27786,8 @@ impl Level {
             let pos = unpacked(k)
             if self.sendable(pos) {
                 self.post_process_lit(k)
-                self.block_ticks.unpack(k, self.game_time)
-                self.fluid_ticks.unpack(k, self.game_time)
+                self.block_ticks.unpack(k, self.chunk_time(k))
+                self.fluid_ticks.unpack(k, self.chunk_time(k))
             }
         }
     }
@@ -27789,13 +27915,13 @@ impl Level {
     fn drop_ticks(mut self, k: i64) -> (List<SavedTick>, List<SavedTick>)? {
         let block = self.block_ticks.remove_container(k) else return none
         let fluid = self.fluid_ticks.remove_container(k) ?? ChunkTicks.new()
-        return some((block.pack(self.game_time), fluid.pack(self.game_time)))
+        return some((block.pack(self.chunk_time(k)), fluid.pack(self.chunk_time(k))))
     }
 
     // The chunk at `k`'s ticks as they're saved now, if it's full.
     fn ticks_now(self, k: i64) -> (List<SavedTick>, List<SavedTick>)? {
-        let block = self.block_ticks.pack(k, self.game_time) else return none
-        let fluid = self.fluid_ticks.pack(k, self.game_time) ?? List<SavedTick>()
+        let block = self.block_ticks.pack(k, self.chunk_time(k)) else return none
+        let fluid = self.fluid_ticks.pack(k, self.chunk_time(k)) ?? List<SavedTick>()
         return some((block, fluid))
     }
 
@@ -28518,14 +28644,23 @@ impl Level {
             }
         }
         for t in self.block_ticks.ticks_in(min, max) {
-            out.push(t)
+            // As late as it is where its chunk stands still, so its copy elsewhere has as long left.
+            var due = t
+            due.trigger += self.game_time - self.chunk_time(pack_chunk(t.x >> 4, t.z >> 4))
+            out.push(due)
         }
         return out
     }
 
     /// Block ticks `block_ticks_in` gathered scheduled here moved by `dx`, `dy`, `dz`, as
     /// `clone` copies them, `copyAreaFrom` (CAL-165).
-    pub fn copy_block_ticks(mut self, ticks: List<ScheduledTick>, dx: i32, dy: i32, dz: i32) {
+    pub fn copy_block_ticks(mut self, given: List<ScheduledTick>, dx: i32, dy: i32, dz: i32) {
+        // Into a chunk that stands still by its own time.
+        let ticks = given.map(|t| {
+            var due = t
+            due.trigger -= self.game_time - self.chunk_time(pack_chunk((t.x + dx) >> 4, (t.z + dz) >> 4))
+            due
+        })
         if not self.change_asked() {
             self.block_ticks.schedule_moved(ticks, dx, dy, dz)
             return
@@ -32318,6 +32453,26 @@ fn spawn_snapshot_preserves_category_and_fortress_overrides() {
     assert(view.value.spawn_override_absent(false, MONSTER + 1, -1, 0))
 }
 
+// A level's own natural spawning and its workers' take up a pause, and its end, from the tick it
+// settles on.
+@test
+fn spawn_workers_follow_pauses() {
+    let pos = ChunkPos { x: -1, z: 0 }
+    var level = spawn_inhabited_test_level([pos])
+    level.entity_listed.insert(pos.pack())
+    let mobs = Mobs { by_biome: [], reduced_water: [], surface_slimes: [] }
+    let terrain = level.mob_terrain(none)
+    var view = Box(Level.new(0, 0))
+    for (on, ticks) in [(false, true), (true, false), (false, true)] {
+        level.ask_pause("a", pos, on)
+        level.settle_pauses(["a"], 0)
+        let inputs = level.snapshot_spawn_inputs([pos], mobs)
+        level.spawn_view(mut view, terrain, inputs, GLOBAL)
+        assert(level.entities_tick(-1, 0) == ticks, "the level's, paused {on}")
+        assert(view.value.entities_tick(-1, 0) == ticks, "a worker's, paused {on}")
+    }
+}
+
 fn spawn_inhabited_test_level(chunks: List<ChunkPos>) -> Level {
     var level = Level.new(0, 0)
     level.opened = true
@@ -33181,7 +33336,11 @@ impl Level {
         let ticking = if let t = self.entity_listed_shared {
             t.copy()
         } else {
-            let t = Shared(self.entity_listed.copy())
+            var listed = self.entity_listed.copy()
+            if not self.paused_at.is_empty() {
+                for k in self.entity_listed { if self.dm.is_paused(k) { listed.remove(k) } }
+            }
+            let t = Shared(listed)
             self.entity_listed_shared = some(t.copy())
             t
         }
@@ -33797,13 +33956,18 @@ impl SpawnLevel for Level {
     }
 
     // A chunk whose entities are in the tick list, `canSpawnEntitiesInChunk`, as the entity
-    // manager's sections tick once the chunk's full status comes to `ENTITY_TICKING` (D452).
+    // manager's sections tick once the chunk's full status comes to `ENTITY_TICKING` (D452), but
+    // one a plugin paused.
     fn entities_tick(self, chunk_x: i32, chunk_z: i32) -> bool {
         let k = ChunkPos { x: chunk_x, z: chunk_z }.pack()
         if let inputs = self.spawn_inputs {
             return inputs.value.ticking.value.contains(k)
         }
-        return self.entity_listed.contains(k)
+        return self.entity_listed.contains(k) and not self.dm.is_paused(k)
+    }
+
+    fn stands_still(self, x: i32, z: i32) -> bool {
+        return self.dm.is_paused(pack_chunk(x >> 4, z >> 4))
     }
 
     // `hasPlayersNearby(...).toBoolean(true)`: unless no player's within 8 chunks (CAL-156).
@@ -38059,7 +38223,8 @@ impl BlockLevel for Level {
         for x in (cx - 1)..(cx + 2) {
             for z in (cz - 1)..(cz + 2) {
                 let pos = ChunkPos { x: x, z: z }
-                if not self.dm.in_block_ticking_range(pos.pack()) or not self.chunk_now(pos) {
+                // A paused chunk is there all the same, so it doesn't deafen the sensors around it.
+                if not self.dm.in_block_range(pos.pack()) or not self.chunk_now(pos) {
                     return false
                 }
             }
@@ -42210,6 +42375,10 @@ impl EntityTicking for Level {
 
     fn listed(self, chunk_x: i32, chunk_z: i32) -> bool {
         return self.entity_listed.contains(ChunkPos { x: chunk_x, z: chunk_z }.pack())
+    }
+
+    fn looked_at(self, chunk_x: i32, chunk_z: i32) -> bool {
+        return self.listed(chunk_x, chunk_z) and not self.dm.is_paused(ChunkPos { x: chunk_x, z: chunk_z }.pack())
     }
 
     fn inhabited_ticks(self, chunk_x: i32, chunk_z: i32) -> i64? {

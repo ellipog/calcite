@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 46u
-#define CALCITE_V1_ABI_VERSION 0x1002eu
-#define CALCITE_V1_FN_COUNT 443u
+#define CALCITE_V1_ABI_MINOR 47u
+#define CALCITE_V1_ABI_VERSION 0x1002fu
+#define CALCITE_V1_FN_COUNT 444u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2382,6 +2382,7 @@ typedef struct CalciteHostV1 {
     int32_t (*entity_matches)(void* host, uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
     int32_t (*worldgen_config_offer)(void* host, uint64_t ctx, const uint8_t* dimension_ptr, size_t dimension_len, const uint8_t* config_ptr, size_t config_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*worldgen_config)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_chunk_pause)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3909,8 +3910,8 @@ CALCITE_V1_IMPORT("live_block_entity_read") int32_t calcite_v1_live_block_entity
  * other, vanilla decides. (ID 311)
  */
 CALCITE_V1_IMPORT("live_block_entity_write") int32_t calcite_v1_live_block_entity_write(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* saved_ptr, size_t saved_len, const uint8_t* client_ptr, size_t client_len, uint32_t send);
-/* How far a chunk is loaded. Bits: 1 fully loaded, 2 its blocks tick, 4 its entities tick. (ID
- * 312)
+/* How far a chunk is loaded. Bits: 1 fully loaded, 2 its blocks tick, 4 its entities tick, 8 a
+ * plugin paused it with `live_chunk_pause`, since 1.47. (ID 312)
  */
 CALCITE_V1_IMPORT("live_chunk_state") int32_t calcite_v1_live_chunk_state(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
 /* Every open world, the overworld first. (ID 313) */
@@ -4513,6 +4514,20 @@ CALCITE_V1_IMPORT("worldgen_config_offer") int32_t calcite_v1_worldgen_config_of
  * it from load, as each dimension can have another. (ID 442)
  */
 CALCITE_V1_IMPORT("worldgen_config") int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Pauses a chunk, or resumes it, from the start of the world's next tick. A paused chunk stays
+ * loaded and players still see it, walk in it and change it, but its entities, block entities,
+ * scheduled ticks and random ticks stand still, as beyond the simulation distance. What rides
+ * something goes on or stands still with what carries it, but players always go on, and can get
+ * off. No mobs spawn in it naturally or as patrols, phantoms, cats, sieges or wandering traders.
+ * Its own mobs don't despawn, but still count towards the mob caps. Once it's resumed, its
+ * scheduled ticks and its hoppers' cooldowns have as long left as they had, also if it was saved
+ * or unloaded meanwhile, and a tick scheduled meanwhile waits its whole delay. It works for a
+ * chunk that isn't loaded yet too. A chunk goes on once no plugin has it paused. Guards set with
+ * `world_guards_set` don't stop a pause. Pauses aren't saved. They stay when a call of the plugin
+ * fails and when it's reloaded, so resume at `stop` what the new version may not want paused. They
+ * end when the plugin is disabled or removed. (ID 443)
+ */
+CALCITE_V1_IMPORT("live_chunk_pause") int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

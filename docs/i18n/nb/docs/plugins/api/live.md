@@ -249,7 +249,7 @@ Returnerer 0 når kallet lykkes.
 
 ## live_chunk_state
 
-Hvor langt en chunk er lastet. Biter: 1 ferdig lastet, 2 blokkene ticker, 4 entitetene ticker.
+Hvor langt en chunk er lastet. Biter: 1 ferdig lastet, 2 blokkene ticker, 4 entitetene ticker. Bit 8 betyr at en plugin har satt den på pause med `live_chunk_pause`, siden 1.47.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2385,3 +2385,24 @@ int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t
 | `z` | `i32` | Z-koordinat. |
 
 Resultat: `u32`. 0 når ingen vern hindrer pluginen i å endre noe i verdenen, så den ikke trenger å spørre om andre posisjoner før det neste kallet; 1 når noen gjør det, men ikke her; 2 når noen gjør det her.
+
+## live_chunk_pause
+
+Setter en chunk på pause, eller lar den fortsette, fra starten av verdenens neste tick. En chunk på pause er fortsatt lastet inn, og spillere kan se den, gå i den og endre den. Men entitetene, blokkentitetene, de planlagte tickene og de tilfeldige tickene står stille, som utenfor simuleringsavstanden. Det som rir eller sitter i noe, fortsetter eller står stille sammen med det som bærer det, men spillere fortsetter alltid og kan gå av. Ingen mobber dukker opp der, verken naturlig eller som patruljer, phantoms, katter, beleiringer eller vandrende handelsmenn. Mobbene som er der, despawner ikke, men teller fortsatt mot mobbgrensene. Når den fortsetter, har de planlagte tickene og nedkjølingen til hopperne like lang tid igjen som før, også om den ble lagret eller lastet ut imens, og en tick som ble planlagt under pausen, venter hele forsinkelsen sin. Det virker også for en chunk som ikke er lastet inn ennå. En chunk fortsetter når ingen plugin har den på pause. Vern fra `world_guards_set` hindrer ikke en pause. Pauser lagres ikke. De blir værende når et kall fra pluginen feiler og når den lastes på nytt, så la det den nye versjonen kanskje ikke vil ha på pause, fortsette ved `stop`. De slutter når pluginen deaktiveres eller fjernes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.47 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `chunk_x` | `i32` | Chunkens X-koordinat. |
+| `chunk_z` | `i32` | Chunkens Z-koordinat. |
+| `on` | `bool` | `true` for å sette den på pause, `false` for å la den fortsette. |
+
+Returnerer 0 når kallet lykkes.

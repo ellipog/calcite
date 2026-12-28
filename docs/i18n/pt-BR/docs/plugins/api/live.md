@@ -249,7 +249,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## live_chunk_state
 
-Até que ponto um chunk está carregado. Bits: 1 totalmente carregado, 2 seus blocos executam ticks, 4 suas entidades executam ticks.
+Até que ponto um chunk está carregado. Bits: 1 totalmente carregado, 2 seus blocos executam ticks, 4 suas entidades executam ticks. O bit 8 indica que um plugin o pausou com `live_chunk_pause`, desde a 1.47.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2385,3 +2385,24 @@ int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t
 | `z` | `i32` | Coordenada Z. |
 
 Resultado: `u32`. 0 se nenhuma proteção impede o plugin de mudar algo no mundo, e então não é preciso perguntar por outras posições antes da próxima chamada; 1 se alguma impede, mas não aqui; 2 se alguma impede aqui.
+
+## live_chunk_pause
+
+Pausa um chunk, ou o retoma, a partir do início do próximo tick do mundo. Um chunk pausado continua carregado, e os jogadores ainda podem vê-lo, andar nele e alterá-lo, mas suas entidades, entidades de bloco, ticks agendados e ticks aleatórios ficam parados, como além da distância de simulação. O que está montado em algo continua ou para junto com o que o carrega, mas os jogadores sempre continuam e podem descer. Nenhum mob surge nele, nem naturalmente nem como patrulhas, phantoms, gatos, cercos ou vendedores ambulantes. Os mobs que já estão nele não desaparecem, mas ainda contam para os limites de mobs. Ao ser retomado, seus ticks agendados e os tempos de espera de seus funis têm o mesmo tempo restante de antes, mesmo que ele tenha sido salvo ou descarregado nesse meio-tempo, e um tick agendado durante a pausa espera todo o seu atraso. Também funciona com um chunk que ainda não foi carregado. Um chunk continua quando nenhum plugin o mantém pausado. As proteções de `world_guards_set` não impedem uma pausa. As pausas não são salvas. Elas continuam quando uma chamada do plugin falha e quando ele é recarregado, então retome em `stop` o que a nova versão talvez não queira pausado. Elas terminam quando o plugin é desativado ou removido.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.47 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `chunk_x` | `i32` | A coordenada X do chunk. |
+| `chunk_z` | `i32` | A coordenada Z do chunk. |
+| `on` | `bool` | `true` para pausá-lo, `false` para retomá-lo. |
+
+Retorna 0 se a operação for bem-sucedida.
