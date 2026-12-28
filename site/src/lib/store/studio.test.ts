@@ -11,7 +11,7 @@ import { LocaleProvider } from '@/components/locale-provider';
 import { StoreProvider } from '@/components/store/context';
 import { DraftForm, problemLine } from '@/components/store/studio/draft';
 import { KeyRow, Publishing } from '@/components/store/studio/publishing';
-import { ProjectStudio, ReleaseRow } from '@/components/store/studio/project';
+import { ProjectStudio, ReleaseRow, RemovalNotes } from '@/components/store/studio/project';
 import { TrailerButton } from '@/components/store/player';
 import { StudioContext } from '@/components/store/studio/shell';
 import { CLIENT_NB } from '@/lib/i18n/client-nb';
@@ -23,7 +23,7 @@ import { STORE_PT } from '@/lib/i18n/store-pt';
 import { STORE_SV } from '@/lib/i18n/store-sv';
 import { STORE_ZH } from '@/lib/i18n/store-zh';
 import { read, ROOT } from '@/lib/repo';
-import { change, csv, daily, dailyActivity, dailyRate, dates, points, rate, split, timesOf, total, viewsOf, type ActivityDay } from './analytics';
+import { change, csv, daily, dailyActivity, dailyRate, dates, ownUploads, points, rate, split, timesOf, total, viewsOf, type ActivityDay } from './analytics';
 import { ApiError } from './admin';
 import { creatorKeys, issueCreatorKey, MCP_TOOLS, mcpUrl, revokeCreatorKey } from './publishing';
 import {
@@ -64,7 +64,8 @@ import {
 	publisherName,
 	refusedField,
 	refusedProfileField,
-	removeDraft,
+	removalOf,
+	removeProject,
 	RESERVED_IDS,
 	runCropSave,
 	saveDraft,
@@ -75,8 +76,13 @@ import {
 	tomlString,
 	uploadBundle,
 	uploads,
+	takeOut,
+	withdrawUpload,
 	type Draft,
 	type MediaItem,
+	type Removal,
+	ownedByAnother,
+	readsMedia,
 	type Upload,
 	TRAILER_MB,
 	trailerOf,
@@ -122,6 +128,9 @@ function upload(over: Partial<Upload> = {}): Upload {
 		tag: null,
 		revoked_reason: null,
 		taken_down: false,
+		by_creator: false,
+		another_owns: false,
+		own_upload: true,
 		...over,
 	};
 }
@@ -139,7 +148,9 @@ const STUDIO = {
 	opened: new Map<string, Draft>(),
 	openDraft: async () => {},
 	saveDraft: async (x: Draft) => x,
-	removeDraft: async () => {},
+	removeProject: async () => true as const,
+	withdraw: async () => {},
+	takeOut: async () => true,
 	profile: emptyProfile(),
 	saveProfile: async () => {},
 	reload: async () => {},
@@ -150,9 +161,9 @@ const STUDIO = {
 };
 
 test('draft translations round-trip as optional bundle metadata', () => {
-	const translated = draft({ translations: { ja: { name: ' お茶 ', description: '# お茶' }, es: { summary: ' ' } } });
+	const translated = draft({ translations: { ja: { name: ' お茶 ', description: '# お茶' }, es: { summary: ' ' }, pl: { summary: ' Wróć do domu. ' } } });
 	const fields = fieldsOf(translated);
-	assert.deepEqual(fields.translations, { ja: { name: 'お茶', description: '# お茶' } });
+	assert.deepEqual(fields.translations, { ja: { name: 'お茶', description: '# お茶' }, pl: { summary: 'Wróć do domu.' } });
 	assert.deepEqual(draftOf({ ...fields, id: translated.id, revision: 1 })?.translations, fields.translations);
 	assert.match(directoryToml(translated), /translations_file = "assets\/translations\.json"/);
 	assert.doesNotMatch(directoryToml(draft()), /translations_file/);
@@ -568,6 +579,40 @@ test('the form of a draft waits until the draft is whole, so saving clears none 
 	assert.ok(!old.includes('<form'), 'nor does it open on an older revision');
 });
 
+test('a plugin another creator owns shows its releases, but no card, preview or media', () => {
+	const pages: typeof import('next/dist/shared/lib/hooks-client-context.shared-runtime') = createRequire(import.meta.url)(
+		'next/dist/server/route-modules/pages/vendored/contexts/hooks-client-context',
+	);
+	const pagesRouter: typeof import('next/dist/shared/lib/app-router-context.shared-runtime') = createRequire(import.meta.url)(
+		'next/dist/server/route-modules/pages/vendored/contexts/app-router-context',
+	);
+	const router = { value: { back() {}, forward() {}, refresh() {}, push() {}, replace() {}, prefetch() {} } as never };
+	const released = (another_owns: boolean) => projectsOf([upload({ state: 'approved', published_at: NOW, another_owns })], [])[0];
+	const render = (p: ReturnType<typeof released>, tab: string) => {
+		const query = { value: new URLSearchParams({ id: p.id, tab }) as never };
+		const page = createElement(StudioContext.Provider, { value: { ...STUDIO, projects: [p] } }, createElement(ProjectStudio));
+		const asked = createElement(SearchParamsContext.Provider, query, createElement(pages.SearchParamsContext.Provider, query, page));
+		return renderToStaticMarkup(createElement(AppRouterContext.Provider, router, createElement(pagesRouter.AppRouterContext.Provider, router, asked)));
+	};
+	const s = STORE_EN.studio;
+	assert.ok(!readsMedia(released(true)) && readsMedia(released(false)));
+	for (const tab of ['overview', 'preview', 'media', 'listing']) {
+		const html = render(released(true), tab);
+		assert.ok(html.includes(s.anotherOwns) && html.includes('>v1.0.0<'), html);
+		for (const owners of ['preview', `>${s.storeCard}<`, `>${s.tabs.media}<`, `>${s.tabs.listing}<`, `>${s.takeOut}<`]) assert.ok(!html.includes(owners), `${tab}: ${owners}`);
+	}
+	const mine = render(released(false), 'overview');
+	assert.ok(mine.includes(`>${s.storeCard}<`) && mine.includes(`>${s.tabs.preview}<`) && mine.includes('card-preview') && !mine.includes(s.anotherOwns), mine);
+	// With only a draft there's no release to say it, so the draft does.
+	const drafted = (another_owns: boolean) => projectsOf([], [listedDraftOf({ id: 'teacup', name: 'Teacup', kind: 'plugin', revision: 1, updated: NOW, another_owns })!])[0];
+	for (const tab of ['overview', 'listing']) {
+		const html = render(drafted(true), tab);
+		assert.ok(html.includes(s.anotherOwns) && !html.includes(`>${s.tabs.listing}<`) && !html.includes(`>${s.storeCard}<`), `${tab}: ${html}`);
+	}
+	const own = render(drafted(false), 'overview');
+	assert.ok(!own.includes(s.anotherOwns) && own.includes(`>${s.tabs.listing}<`), own);
+});
+
 test("a port's form starts with the publisher as its maintainer", () => {
 	// Next's server testing helpers install a require hook. Depending on test order,
 	// useRouter can read the shared context or the Pages runtime's copy.
@@ -652,6 +697,16 @@ test('performance counts by UTC day, beside the period before', () => {
 	assert.deepEqual(dates(2, NOW), ['2026-12-13', '2026-12-14']);
 });
 
+test("performance leaves out what a plugin's owner before a hand-over uploaded", () => {
+	const before = upload({ version: '1.0.0', state: 'approved', decided_at: NOW, published_at: NOW, own_upload: false });
+	const own = upload({ version: '1.1.0', sha256: 'b'.repeat(64), staged_at: NOW - 2 * DAY, state: 'approved', decided_at: NOW - DAY, published_at: NOW - DAY });
+	const other = upload({ id: 'mug', sha256: 'c'.repeat(64) });
+	assert.deepEqual(ownUploads([before, own, other]), [own, other]);
+	assert.deepEqual(ownUploads([before, own, other], 'teacup'), [own]);
+	const counted = (metric: 'uploads' | 'approvals' | 'releases') => timesOf(metric, ownUploads([before, own], 'teacup'));
+	assert.deepEqual([counted('uploads'), counted('approvals'), counted('releases')], [[NOW - 2 * DAY], [NOW - DAY], [NOW - DAY]]);
+});
+
 test('the directory activity counts by UTC day, with conversion as downloads per view', () => {
 	const today = Math.floor(NOW / DAY);
 	const day = (at: number, views: Partial<ActivityDay['views']>, saves: number, downloads: number, id = 'teacup'): ActivityDay => ({
@@ -700,7 +755,7 @@ test('directory categories match the server list', () => {
 	const block = calx.slice(calx.indexOf('pub const DIRECTORY_CATEGORIES'));
 	const rows = [...block.slice(0, block.indexOf('\n]')).matchAll(/^\s*\(("[^)]*)\),$/gm)].map((m) => JSON.parse(`[${m[1]}]`) as string[]);
 	assert.deepEqual(
-		CATEGORIES.map((c) => [c.id, c.name.en, c.name.zh, c.name.ja, c.name.es, c.name.pt, c.name.nb, c.name.sv]),
+		CATEGORIES.map((c) => [c.id, c.name.en, c.name.zh, c.name.ja, c.name.es, c.name.pt, c.name.nb, c.name.sv, c.name.de, c.name.pl]),
 		rows,
 	);
 });
@@ -751,7 +806,7 @@ test('an opened draft is read again once the list has another', () => {
 	assert.equal(wholeOf(null, opened), null, 'deleted');
 });
 
-test('a new draft goes up with its kind, an edit with its revision, and empty fields clear', async () => {
+test('a new draft goes up with its kind, an edit with its revision too, and empty fields clear', async () => {
 	const fresh = draft({ homepage: ' ', description: '  ', authors: [] });
 	const body = fieldsOf(fresh);
 	assert.equal(body.kind, 'plugin');
@@ -763,7 +818,7 @@ test('a new draft goes up with its kind, an edit with its revision, and empty fi
 	const edited = draft({ revision: 2, port: true, authors: ['Ann', 'Bo'] });
 	const edit = fieldsOf(edited);
 	assert.equal(edit.revision, 2);
-	assert.equal('kind' in edit, false);
+	assert.equal(edit.kind, 'port');
 	assert.equal(edit.authors, 'Ann, Bo');
 
 	const sent = fake([{ project: { id: 'teacup', revision: 1, updated: NOW, kind: 'plugin', name: 'Teacup', summary: 'Tea.' } }]);
@@ -778,9 +833,16 @@ test('a new draft goes up with its kind, an edit with its revision, and empty fi
 	fake([{ error: 'revision_conflict', message: 'The draft changed since this page loaded it' }], 409);
 	await assert.rejects(saveDraft('tok', edited), (e) => e instanceof ApiError && e.code === 'revision_conflict');
 	const removed = fake([{ removed: true }]);
-	await removeDraft('tok', 'teacup');
+	await removeProject('tok', 'teacup');
 	assert.equal(removed[0].url, '/api/v1/projects/teacup');
 	assert.equal(removed[0].init.method, 'DELETE');
+	const taken = fake([{ withdrawn: true }]);
+	await withdrawUpload('tok', 'a'.repeat(64));
+	assert.equal(taken[0].url, `/api/v1/uploads/${'a'.repeat(64)}`);
+	assert.equal(taken[0].init.method, 'DELETE');
+	assert.equal((taken[0].init.headers as Record<string, string>)['X-Form-Token'], 'tok');
+	fake([{ error: 'decided', message: 'This release has been reviewed' }], 409);
+	await assert.rejects(withdrawUpload('tok', 'a'.repeat(64)), (e) => e instanceof ApiError && e.code === 'decided');
 });
 
 test('the profile comes from the directory as text', async () => {
@@ -878,7 +940,10 @@ test('a creator key shows when it was made, and an upload a short hash', () => {
 	const key = renderToStaticMarkup(createElement(StudioContext.Provider, { value: STUDIO }, createElement(KeyRow, { k: { id: 'k'.repeat(43), created: 60 }, reload: async () => {} })));
 	assert.ok(!key.includes('k'.repeat(43)), key);
 	assert.ok(key.includes('Jan 1, 1970, 00:01 UTC'), key);
-	const row = renderToStaticMarkup(createElement(ReleaseRow, { u: upload({ sha256: 'c'.repeat(64) }), name: 'Teacup' }));
+	const shown = (u: Upload) => renderToStaticMarkup(createElement(StudioContext.Provider, { value: STUDIO }, createElement(ReleaseRow, { u, name: 'Teacup' })));
+	const row = shown(upload({ sha256: 'c'.repeat(64) }));
+	assert.ok(row.includes('>Withdraw</button>'), row);
+	for (const state of ['approved', 'rejected'] as const) assert.ok(!shown(upload({ state })).includes('Withdraw'), state);
 	assert.ok(row.includes(`<summary><code>${'c'.repeat(12)}</code></summary>`), row);
 	assert.ok(!row.includes(`<code>${'c'.repeat(64)}</code>`), row);
 	assert.ok(row.includes('Teacup v1.0.0'), row);
@@ -891,4 +956,52 @@ test('a Norwegian developer key shows its creation time in Oslo', () => {
 	const norwegian = { locale: 'nb' as const, dict: CLIENT_NB, children: store };
 	const html = renderToStaticMarkup(createElement(LocaleProvider, norwegian));
 	assert.match(html, /Opprettet 24\. des\. 2026.*14:36 CET/);
+});
+
+test('a release or a whole plugin goes out of the store by its own address, and asking changes nothing', async () => {
+	const removal = { versions: ['1.1.0'], uploads: [], needed_by: [], offered: '1.0.0' };
+	const sent = fake([{ removal }, { removal }, { removal }, { removal }]);
+	const sha = 'a'.repeat(64);
+	assert.deepEqual(await removalOf('teacup', sha), removal);
+	await removalOf('teacup');
+	await takeOut('tok', 'teacup', sha);
+	await takeOut('tok', 'teacup');
+	assert.deepEqual(
+		sent.map((s) => [s.init.method, s.url]),
+		[
+			['GET', `/api/v1/ids/teacup/removal/${sha}`],
+			['GET', '/api/v1/ids/teacup/removal'],
+			['POST', `/api/v1/ids/teacup/removal/${sha}`],
+			['POST', '/api/v1/ids/teacup/removal'],
+		],
+	);
+	assert.equal((sent[2].init.headers as Record<string, string>)['X-Form-Token'], 'tok');
+});
+
+test('the question before it names what needs it, what is offered then and that it is for good', () => {
+	const r = { versions: ['1.1.0'], uploads: ['1.2.0', '1.3.0'], needed_by: [{ id: 'a', name: 'Kettle' }, { id: 'b', name: '<b>Tray</b>' }], offered: '1.0.0' };
+	const shown = (over: Partial<Removal>, whole: boolean) => renderToStaticMarkup(createElement(RemovalNotes, { r: { ...r, ...over }, whole }));
+	const one = shown({ uploads: [] }, false);
+	assert.ok(one.includes('These plugins need it: Kettle, &lt;b&gt;Tray&lt;/b&gt;.') && one.includes('The store then offers v1.0.0.') && one.includes('can’t be undone'), one);
+	assert.ok(shown({ offered: null, uploads: [], needed_by: [] }, false).includes('The store then has no version of it.'));
+	const all = shown({ offered: null, needed_by: [] }, true);
+	assert.ok(all.includes('v1.2.0, v1.3.0') && !all.includes('then has no version') && !all.includes('need it'), all);
+});
+
+test('a release its owner took out says so, and only one in the store can be taken out', () => {
+	const shown = (over: Partial<Upload>) => renderToStaticMarkup(createElement(StudioContext.Provider, { value: STUDIO }, createElement(ReleaseRow, { u: upload(over), name: 'Teacup' })));
+	const live = shown({ state: 'approved', published_at: NOW });
+	assert.ok(live.includes('>Take out of the store<'), live);
+	const out = shown({ state: 'approved', published_at: NOW, revoked_at: NOW, by_creator: true });
+	assert.ok(out.includes('>Taken out<') && !out.includes('>Take out of the store<') && !out.includes('>Revoked<'), out);
+	assert.ok(!shown({ state: 'pending' }).includes('>Take out of the store<'));
+	const handed = shown({ state: 'approved', published_at: NOW, another_owns: true });
+	assert.ok(handed.includes('>Published<') && !handed.includes('>Take out of the store<'), handed);
+	assert.ok(shown({ state: 'pending', another_owns: true }).includes('>Withdraw</button>'), 'their own upload in review is still theirs to withdraw');
+	const of = (us: Partial<Upload>[]) => projectsOf(us.map((u) => upload(u)), [])[0];
+	assert.ok(ownedByAnother(of([{ another_owns: true }])) && !ownedByAnother(of([{}])));
+	const states = (us: Partial<Upload>[]) => projectsOf(us.map((u, i) => upload({ state: 'approved', published_at: NOW - i, sha256: String(i), staged_at: NOW - i, ...u })), []).map((p) => p.status);
+	assert.deepEqual(states([{ revoked_at: NOW, by_creator: true }]), ['taken_out']);
+	assert.deepEqual(states([{ revoked_at: NOW, by_creator: true }, {}]), ['live']);
+	assert.deepEqual(states([{ revoked_at: NOW }]), ['revoked']);
 });

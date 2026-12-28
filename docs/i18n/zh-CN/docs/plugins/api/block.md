@@ -274,7 +274,7 @@ int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t
 
 ## blocks_transform
 
-先镜像一个方块状态区域，再旋转它。位置和状态遵循原版的结构放置规则。插件的方块按其定义旋转，否则保持不变。不读取或写入任何方块。缓冲区不含方块实体数据或实体。没有区域的有效注册表时返回 `wrong_phase`；区域、缓冲区长度、状态 ID、镜像或旋转无效时返回 `bad_argument`。
+先镜像再旋转长方体区域内的方块状态。位置和状态遵循原版结构放置规则，而原版没有上下颠倒。翻转时，对于上下两种形式都有的方块，其状态会互换顶部与底部、地面与天花板、朝上与朝下，其他方块保持不变。插件的方块按其定义旋转，否则保持不变。此操作不会读写世界中的方块。缓冲区不含方块实体数据或实体。无法访问区域当前的注册表时返回 `wrong_phase`。范围、缓冲区长度、状态 ID、镜像或旋转参数无效时返回 `bad_argument`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -353,3 +353,40 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 | `state` | `u32` | 运行时方块状态 ID。 |
 
 成功时返回 0。
+
+## block_info
+
+获取原版或插件方块状态的性质：所属方块、硬度、光照、流体、燃烧特性等。不需要世界，且服务器运行期间同一状态的结果始终相同。数字不是方块状态时返回 `bad_argument`；加载期间自定义方块尚未齐全，返回 `wrong_phase`；存储调用以及世界生成提供者的 `init` 和 `shutdown` 中同样如此。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 435 | 1.39 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `state` | `u32` | 运行时方块状态 ID。 |
+
+结果： [`layout:BlockInfo`](types.md#blockinfo). 该状态的信息。
+
+## block_shape
+
+获取组成方块状态形状的框，不针对特定实体，也不含随位置产生的偏移。在世界中可能有所不同：花、竹子、滴水石锥等少数方块会稍微偏离中心，脚手架和细雪取决于查询者，打开的潜影盒和移动中的活塞取决于其方块实体。数字不是方块状态或 `BlockShapeKind` 时返回 `bad_argument`；`block_info` 返回 `wrong_phase` 的情况下也返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 436 | 1.39 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `state` | `u32` | 运行时方块状态 ID。 |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | 哪种形状。 |
+
+结果： `bytes`. 每个框 48 字节：依次为最小角的 X、Y、Z 和最大角的 X、Y、Z，均为小端序 `f64`，以方块为单位，从方块的最小角算起。形状为空时不返回任何内容。框可能超出方块，例如栅栏的碰撞箱。

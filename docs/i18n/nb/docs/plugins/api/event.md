@@ -156,7 +156,7 @@ Abonnerer på en hendelse for entitetene et filter slipper gjennom, så håndter
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 428 | 1.27 | global, bare i innlastingsfasen | `events` | `core` | versjonsuavhengig |
+| 439 | 1.43 | global, bare i innlastingsfasen | `events` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);

@@ -156,7 +156,7 @@ Subscribes the plugin to an event for the entities a filter takes, so its handle
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 428 | 1.27 | global, load phase only | `events` | `core` | version-resilient |
+| 439 | 1.43 | global, load phase only | `events` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);

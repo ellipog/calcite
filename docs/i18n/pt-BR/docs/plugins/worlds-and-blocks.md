@@ -65,6 +65,7 @@ Cada chamada só enfileira o trabalho, que acontece fora do tick. Guarde o handl
 | `like` | Desde a API 1.11, no lugar das três acima. O nome de um mundo carregado. O novo é gerado como ele, sem revelar a semente ao plugin. |
 | `storage` | Opcional. `anvil`, o padrão, ou o nome da [oferta de armazenamento](../../../../../docs/plugins/STORAGE.md) de um plugin. |
 | `source` | Opcional, só com `anvil`. O nome de um modelo a copiar quando o mundo ainda não existe. |
+| `seamless` | Opcional. O byte 1 deixa os jogadores entrarem e saírem sem tela de carregamento quando os dois mundos têm o mesmo tipo de dimensão: o cliente não fica sabendo que é outro mundo e só recebe outros chunks e entidades. Não é salvo com o mundo, então informe-o todas as vezes. Um servidor que ainda não o conhece o ignora, e os jogadores veem a tela de carregamento. |
 
 Um mundo que já está salvo só abre com o `dimension_type`, o `generator`, a `seed` e o `storage` com que foi criado. Jogadores e terreno em um mundo criado funcionam como em qualquer outro. Depois de um reinício ele some da lista até o plugin criá-lo de novo, com os chunks salvos dele.
 
@@ -139,6 +140,8 @@ Com `io_error`, nada se perde. Um mundo que não pôde ser salvo continua aberto
 Elas são seguras com `rescue-journal=true`, o padrão. Antes de um mundo ser excluído ou restaurado, o diário descarta o que guarda dele, então uma queda posterior não pode trazer o mundo de volta nem colocar nele chunks mais novos. Se a queda acontecer antes de os arquivos do mundo mudarem, ele fica como estava quando foi fechado. Se o servidor não conseguiu remover um arquivo mais antigo do diário, `world_delete` e `world_rollback` falham com `conflict` e deixam o mundo aberto. O próximo salvamento completo tenta remover esse arquivo de novo.
 
 Para isso, o servidor grava o diário de novo sem esse mundo, fora do tick. Na máquina em que foi medido, isso levou até um quarto de segundo com um diário de 32 MiB, cerca de um segundo com um de 256 MiB, o tamanho a partir do qual seus arquivos são mesclados por padrão, e de dois a três segundos com um de 500 MiB, mais ou menos o máximo que ele ocupa. Com a CPU e o disco ocupados, pode levar várias vezes mais. Até terminar, descarregar outro mundo ou fazer uma dessas chamadas para ele faz o tick esperar. Se for excluir ou restaurar vários mundos, espere um terminar antes de começar o próximo.
+
+Um snapshot também guarda quais plugins geraram o mundo, e depois de uma restauração eles continuam a gerá-lo. Se um deles não servir mais, por exemplo porque sumiu ou porque sua versão não continua a antiga, `world_rollback` falha com `conflict` e deixa o mundo aberto. O motivo fica no log do servidor. Veja [Geração de mundo](worldgen.md#when-it-runs).
 
 Os [registros salvos](data-and-config.md) do próprio plugin não são excluídos nem restaurados com o mundo. Os do mundo e dos chunks dele são mantidos sob o nome do mundo, então um mundo novo com o mesmo nome fica com eles. Remova os que não quiser antes de excluir o mundo, ou quando o novo já estiver aberto.
 
@@ -220,6 +223,38 @@ As escritas recebem flags [`BlockUpdate`](../../../../../docs/plugins/api/types.
 | `block_entity_nbt_merge(world, pos, nbt)` | Mescla NBT em uma entidade de bloco, como `/data merge block` faz, e a envia aos clientes. | `out_of_region`. `not_found` onde não há entidade de bloco. `bad_layout` para bytes que não são uma única tag NBT, `bad_argument` para uma que não é um compound. `denied` sem `console` para os blocos em que o vanilla só deixa operadores definir dados: blocos de comando, atris, placas, placas suspensas, geradores de criaturas e geradores do desafio. `budget_exceeded` acima de 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Define a tabela de saque ainda não gerada e a semente de um contêiner carregado nesta região, como `/data merge block`. Requer `world_write`. Chame depois de `block_set` para configurar um contêiner recém-colocado na mesma chamada. Zero usa a fonte aleatória normal. | `bad_argument` se o ID for inválido ou o bloco não aceitar uma tabela de saque. |
 
+## Como é um bloco {#what-a-block-is-like}
+
+Estas dizem como é um estado de bloco onde quer que ele seja colocado, tanto para os blocos do vanilla quanto para os dos plugins. Elas chegaram com a API 1.39, não precisam de mundo nem de capacidade e funcionam em todos os escopos depois que os plugins carregam. Só uma chamada de armazenamento, o `init` e o `shutdown` de um provedor de geração do mundo e os handlers dos [eventos de registro de ações](events.md#blocks-items-and-inventories) recebem `wrong_phase`.
+
+| Chamada | Retorna | Falha com |
+| --- | --- | --- |
+| `block_info(state)` | Um [`BlockInfo`](api/types.md#blockinfo): o bloco, a dureza e a resistência a explosões, a luz que ele emite e a que ele tira, o fluido e a entidade de bloco, como ele queima, as faces firmes, o que um pistão faz com ele, o item que o coloca, o quanto ele escorrega, a cor dele em um mapa e bits `BLOCK_FLAG_` como sólido, substituível, que cai ou que precisa de ferramenta. | `bad_argument` para um número que não é um estado. `wrong_phase` durante o carregamento. |
+| `block_shape(state, kind)` | As caixas da colisão, com `BLOCK_SHAPE_KIND_COLLISION`, ou do contorno para o qual um jogador aponta, com `BLOCK_SHAPE_KIND_OUTLINE`. 48 bytes cada, e nenhuma para uma forma vazia. | O mesmo, e `bad_argument` para outro tipo de forma. |
+
+`calcite.blocks` lê as respostas para você. `breakable`, `burns`, `waterlogged`, `pushable`, `has(info, flags)` e `sturdy(info, face)` recebem um `BlockInfo`. `collision(ctx, state)` e `outline(ctx, state)` dão uma lista de `ShapeBox`, e `top(boxes)`, até que altura elas chegam.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.blocks.{breakable, collision, top}
+
+fn drills(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    let state = try ctx.block_get(world, pos)
+    let info = try ctx.block_info(state)
+    return breakable(info) and info.hardness <= 1.5f32
+}
+
+// How high someone stands on the block there, none for one they'd fall through.
+fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError {
+    let high = top(try collision(ctx, try ctx.block_get(world, pos))) else return none
+    return some(f64(pos.y) + high)
+}
+```
+
+A forma é a do próprio bloco, sem contar nada do que está em volta. No mundo, flores, bambus, espeleotemas pontiagudos e alguns outros ficam um pouco fora do centro, e caixas de shulker, pistões em movimento, andaimes e neve fofa mudam de forma conforme o que contêm ou quem pergunta.
+
+A primeira dessas chamadas faz o servidor calcular todos os estados, uma única vez. Esse tempo não conta para o orçamento de tick de nenhum plugin.
+
 ## Quando os blocos são definidos {#when-blocks-are-set}
 
 As escritas de uma chamada não são definidas enquanto ela roda. O host confere cada uma quando a chamada a faz e a guarda com a chamada. Só uma chamada que dá certo define os blocos dela: uma que retorna um erro, falha ou fica sem tempo não define nenhum, enquanto uma chamada anterior no mesmo passo ainda define os dela.
@@ -295,7 +330,7 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## Proteger, registrar e editar um mundo {#protect-log-and-edit-a-world}
 
-A API 1.11 tem chamadas próprias para proteção de regiões, registro de mudanças e edições grandes. `calcite.world_tools` as oferece com tipos. Peça `action_audit` para ler as mudanças e `world_write` para o resto. As chamadas diretas são `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
+A API 1.11 tem chamadas próprias para proteção de regiões, registro de mudanças e edições grandes. `calcite.world_tools` as oferece com tipos. Peça `action_audit` para ler as mudanças e `world_write` para o resto. As chamadas diretas são `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_guards_read`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
 
 `set_guards` substitui as caixas que este plugin protege num mundo. O servidor as aplica sozinho, sem chamar o plugin, a explosões, fogo, fluidos, pistões, criaturas, crescimento e às outras causas de [`world_guards_set`](api/world.md#world_guards_set). Use `deny_from_outside` para parar a água ou um pistão na borda sem afetar os de dentro. Em caixas sobrepostas, vale a de maior prioridade que menciona a causa. As caixas sobrevivem a uma recarga e a uma falha que desative o plugin, então defina-as de novo só quando mudarem. Elas são salvas com o mundo, então valem desde o primeiro tick após um reinício, e as de um plugin ausente esperam por ele. Se o arquivo em que elas ficam, `data/calcite/guards.dat` na pasta da dimensão, estiver danificado, elas não protegem nada até o plugin defini-las de novo. O log do servidor então diz qual é o mundo, e o arquivo é mantido como `guards.dat_old`.
 
@@ -303,15 +338,123 @@ As mesmas caixas impedem jogadores de quebrar, construir, abrir recipientes, usa
 
 As caixas também podem recusar entrar (`ACT_ENTER`) e sair (`ACT_LEAVE`), soltar e pegar itens, pérolas do Ender e fruta do coro e, com `all_commanded`, o que comandos e outros plugins mudam. As caixas de um plugin nunca o impedem, e um comando ou uma edição feitos para um membro passam. Isso inclui as entidades que eles adicionam, mudam ou removem, como fazem `/summon` e `/kill`. `ACT_ARRIVE` recusa chegar pelo teletransporte de um comando, ao entrar no servidor ou ao renascer, e quem fosse entrar ou renascer ali vai para o ponto de surgimento do mundo. `ACT_HEAL` e `ACT_HUNGER` param a cura natural e a fome, também para os membros. Com `mobs`, o que uma caixa diz do surgimento trata só desses tipos de entidade. Dê um `tag` a uma caixa e `"player_boxes_changed"` avisa este plugin quando um jogador entra ou sai, seja como for. Para decidir você mesmo uma ação, cancele `"block_break"`, `"block_place"`, `"player_interact_block"`, `"player_interact_entity"` ou [`"player_attack_entity"`](events.md).
 
+A partir da API 1.40, uma caixa pode tratar só de algumas coisas. `types` nomeia blocos, tipos de entidade e itens, ou tags deles depois de um `#`, inclusive as do próprio plugin, e tudo o que a caixa diz passa a valer para essas coisas ou, com `all_but`, para todo o resto. As caixas de prioridade menor decidem o restante. Assim, um lote que recusa construção ainda pode deixar qualquer um pôr tochas, com uma segunda caixa por cima, que `Guard.about` cria a partir da primeira. O que um mob ou uma explosão faz é julgado pela entidade por trás. O que o mundo faz, pelo bloco que cresce, se espalha, se decompõe ou derrete, ou pelo que o lugar dele vira. O que um jogador usa para construir, coloca ou muda é julgado pelo item e pelo bloco ou entidade, e basta que um deles esteja em `types`. Onde o item não participa, como ao ajustar um repetidor, girar o que está em uma moldura ou sentar em uma almofada, vale só o bloco ou a entidade, e o mesmo para quebrar, bater, abrir e usar. Uma lista vazia não trata de nada. `all_typed` tem as causas que uma caixa dessas pode nomear, e `set_guards` falha com `bad_argument` para outra. Um nome que o servidor não tem não trata de nada, e uma tag acompanha `/reload`.
+
+Use `types` para proteger as criaturas do próprio plugin contra ataques de jogadores. Como na versão 1.0, caixas sem `types` ainda protegem objetos com `pickable` contra golpes diretos e projéteis por meio de `ACT_BREAK` e `ACT_PLACED_HURT`. Tags e nomes como `:bat` só funcionam em `types`. A lista antiga `mobs` continua usando IDs de tipos de entidade apenas para o surgimento de criaturas. Só as listas usadas por `types` contam para o limite de 65.536 nomes por chamada, e cada lista compartilhada conta uma única vez.
+
+Algumas das flags que um plugin de regiões costuma ter, como caixas:
+
+| Flag | Causa | `types` |
+| --- | --- | --- |
+| `enderman-grief` | `CAUSE_MOB` | `minecraft:enderman` |
+| `snowman-trails` | `CAUSE_MOB` | `minecraft:snow_golem` |
+| `snow-fall` | `CAUSE_FREEZE` | `minecraft:snow`, `minecraft:powder_snow_cauldron` |
+| `ice-form` | `CAUSE_FREEZE` | `minecraft:ice` |
+| `leaf-decay` | `CAUSE_DECAY` | `#minecraft:leaves` |
+| `crop-growth` | `CAUSE_GROWTH` | `#minecraft:crops` |
+| `sleep` | `ACT_USE` | `#minecraft:beds` |
+| `lighter` | `ACT_BUILD` | `minecraft:flint_and_steel`, `minecraft:fire_charge` |
+| `item-frame-rotation` | `ACT_BUILD` | `minecraft:item_frame`, `minecraft:glow_item_frame` |
+| `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
+| `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
+
+Uma caixa é consultada sobre o bloco que um jogador quebra ou coloca, com a outra metade dele, e não sobre o que vai junto. Uma que conserva placas, tochas ou trilhos deixa alguém cavar o bloco em que estão, o que os solta, e uma que conserva a grama baixa, a neve ou a água deixa construir dentro delas. Nomeie também aquilo sobre o que estão, ou cancele `"block_break"` e `"block_place"`. O que outro plugin faz de um bloco em `"block_place"` não é consultado de novo. Acender um creeper é `ACT_USE_ENTITY`, sobre o creeper, então `lighter` não impede isso.
+
+Pôr um item em uma moldura e girá-lo ali são a mesma ação, e montar um mob e alimentá-lo também. Uma caixa que impede `#minecraft:logs` de crescer deixa uma árvore sem tronco, então nomeie a muda para impedi-la inteira. Camas e âncoras de renascimento explodem sem uma entidade por trás, então só uma caixa com `all_but` ou sem `types` as impede.
+
+`joined` faz das caixas com o mesmo número um só lugar para `deny_from_outside`: água, lava e pistões passam de uma para a outra, mas continuam sem entrar de nenhum outro lugar. É para terrenos feitos de várias caixas. As caixas de outro plugin com esse número são separadas das suas.
+
+`message` é texto simples. Para cores, traduções ou texto ao passar o cursor, dê a `text` um componente, como `try Text.parse("<red>This plot is taken").component(ctx)`. Um `translate` com um `fallback` mostra a cada jogador o idioma dele quando um pacote de recursos o tem. Ele é enviado de novo a cada clique recusado, então mantenha-o curto. `set_guards` falha com `bad_argument` para um `text` de mais de 64 KiB.
+
+`read_guards` devolve as caixas deste plugin como `set_guards` as recebe, com a prioridade mais alta primeiro. Serve para verificar o que um mundo ainda tem depois de reiniciar, ou para um plugin que não guarda nada próprio. Dá o que vale agora, ou seja, não o que a mesma chamada acabou de definir, e lê todas as caixas a cada vez, então não o chame a cada tick.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{read_guards, set_guards}
+
+@plugin(id: "signs", name: "Signs", version: "0.1.0", api: "1.40")
+pub struct Signs {
+    sign: Sign
+}
+
+@command("sign")
+pub fn sign(ctx: RegionCtx) -> Text ! Text {
+    let count = match repaint(ctx) { ok(n) => n, err(e) => fail Text.plain("failed {e.code}") }
+    return Text.plain("{count} boxes")
+}
+
+// Puts one message on every box this plugin has in the world.
+fn repaint(ctx: RegionCtx) -> usize ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    var mine = try read_guards(ctx, world)
+    let text = try Text.parse("<red>This plot is taken").component(ctx)
+    for i in 0..mine.guards.len() { mine.guards[i].text = text.copy() }
+    try set_guards(ctx, world, mine.guards, mine.members, mine.exempt)
+    return mine.guards.len()
+}
+```
+
+As caixas não distinguem os tipos de dano. [`"entity_damage"`](events.md) distingue, então cancele esse evento. Este exemplo cria um terreno com duas caixas e duas exceções:
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{ACT_BUILD, ACT_USE, CAUSE_MOB, Guard, all_fluids, all_player_acts, mask_of, set_guards}
+
+@plugin(id: "plots", name: "Plots", version: "0.1.0", api: "1.40")
+pub struct Plots {
+    plot: Plot
+}
+
+@command("plot")
+pub fn plot(ctx: RegionCtx) ! Text {
+    match lay_out(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn lay_out(ctx: RegionCtx) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let house = Guard {
+        min: BlockPos { x: 0, y: -64, z: 0 },
+        max: BlockPos { x: 31, y: 319, z: 31 },
+        deny: all_player_acts(),
+        deny_from_outside: all_fluids(),
+        message: "This plot is taken",
+        joined: 1,
+    }
+    // Water may run from the house into the garden, but not in from the street.
+    var garden = house.copy()
+    garden.min.x = 32
+    garden.max.x = 47
+    // Anyone may put down torches and beds in the house, and sleep there.
+    var guests = house.about(["minecraft:torch", "#minecraft:beds"], allow: mask_of([ACT_BUILD, ACT_USE]))
+    guests.priority = 1
+    // Endermen leave the garden alone. A snow golem still leaves its trail.
+    let endermen = garden.about(["minecraft:enderman"], deny: mask_of([CAUSE_MOB]))
+    try set_guards(ctx, world, [house, garden, guests, endermen])
+}
+```
+
 `watch_changes` guarda cada mudança posterior de um bloco do mundo, e dos slots de recipientes e dados de entidades de bloco, a menos que `data` seja false. Cada mudança indica a causa e, quando o servidor sabe, o jogador ou a entidade, o plugin e o bloco de origem. A de um comando indica o jogador que o executou. A geração do mundo não é registrada. Com `items`, guarda também o caminho de cada item solto: solto, pego, unido a outro ou perdido, com seu UUID em `ItemIds.of`. O que um jogador arremessa tem esse jogador como causa, assim como o que cai de um bloco que ele minera ou de uma criatura que ele mata corpo a corpo. Só um item arremessado tem `thrower` no seu `ItemIds`: o jogador ou a criatura que o arremessou. Se a causa for um jogador diferente do `thrower`, foi uma criatura que o arremessou por causa dele, como um allay ou um golem de cobre pode fazer. Um que passa por um portal é perdido num mundo e surge no outro, ambos com `CAUSE_PORTAL`, e mantém seu `thrower`. Se um comando ou um plugin o leva para lá, essa é a causa. Com `entities`, guarda molduras, quadros, suportes de armadura, barcos, carrinhos e cristais do End colocados e perdidos, com os dados para repô-los.
+
+Com `held`, a partir da API 1.42, guarda também cada slot que muda em uma moldura, um suporte de armadura, um barco com baú, um carrinho com baú ou com funil e o baú de ender de um jogador. `HeldChange.of` lê uma mudança dessas: o UUID da entidade ou o dono do baú de ender, o slot, a pilha antes e depois e quanto o item de uma moldura está girado. Também ativa `entities`, porque uma entidade colocada ou perdida com itens dentro dá uma única mudança, com tudo o que contém nos dados. Um chunk que carrega ou descarrega não muda nada. Quando uma pilha passa entre uma entidade e um bloco ou um item solto, a mudança da entidade pode vir depois da outra. A mudança de um baú de ender fica no lugar do dono, no mundo em que ele está. Burros e outros animais com baús, e o que os mobs vestem, não são guardados. Um servidor mais antigo recusa `held` com `bad_argument`.
+
+Para repor uma pilha dessas, veja primeiro se o slot ainda tem o que a mudança deixou nele, porque nenhuma destas chamadas faz isso.
+
+- Uma moldura: `entity_nbt_merge` com `Item` e `ItemRotation`. Um `Item` de `minecraft:air` a esvazia.
+- Um barco com baú ou um carrinho: `entity_nbt_merge` com `Items`, que substitui a lista inteira. Pegue a lista de `entity_nbt_read` e mude o slot nela.
+- Uma que não existe mais: `Edit.add_entity` com os dados do `CHANGE_ENTITY_GONE` dela, que tem tudo o que ela continha.
+- Um baú de ender, enquanto o dono está online: `item replace entity <name> enderchest.<slot> with <item>`, executado com `command_run_console`.
 
 Leia as páginas com `read_changes` e guarde cada uma antes de continuar a partir do seu `next`, que permite ao servidor esquecer as anteriores. Se `missed` não for 0, o plugin leu devagar demais e essas mudanças se perderam. `MISSED_UNKNOWN` não é uma quantidade, e sim indica um número de um registro anterior.
 
 Cada mundo tem seu próprio registro de mudanças, com seus próprios números, e esse registro não é salvo em disco. Um novo começa quando o servidor inicia, inclusive num reinício a quente, quando o mundo é carregado de novo e quando um plugin começa a observar um mundo que nenhum observava. Um `next` de um registro anterior dá uma página a partir da mudança mais antiga guardada, com `missed` igual a `MISSED_UNKNOWN`, mesmo que o plugin tivesse lido tudo. Recarregar um plugin não começa um registro novo. `on_unload` não pode ler o registro, e `"server_stopping"` só pode para um plugin com `whole_world`. Então, se nada pode se perder, leia até o fim em `"tick_end"` e guarde com cada página se o `waiting` dela era 0. Depois de um reinício, isso diz se o plugin estava atrasado. O que mudou depois da última leitura, enquanto os jogadores saíam e o servidor parava, não é guardado para nenhum plugin.
 
-`Edit` reúne blocos para `queue`, que os distribui entre ticks e carrega os chunks necessários. Defina cada bloco uma só vez, pois as partes de uma edição grande andam lado a lado. `read_edit` dá o progresso e, no fim, as linhas que a desfazem. `queue_rows` as aplica e deixa os blocos que mudaram depois. Uma edição não sobrevive à parada do servidor. As caixas de outro plugin podem impedir blocos de uma edição, que contam como conflitos. `set_line` e `fill` ocupam o mesmo que um bloco para cada fileira a leste, `set_biome` define biomas, e `add_entity` e `remove_entity` adicionam e removem entidades; tudo isso volta ao desfazer.
+`Edit` reúne blocos para `queue`, que os distribui entre ticks e carrega os chunks necessários. Defina cada bloco uma só vez, pois as partes de uma edição grande andam lado a lado. `read_edit` dá o progresso e, no fim, as linhas que a desfazem. `queue_rows` as aplica e deixa os blocos que mudaram depois. Se uma edição definiu alguns blocos duas vezes e desfazê-la ocupa mais de uma página, ponha cada página na fila quando a edição da anterior terminar, ou alguns desses blocos ficam como estão. Uma edição não sobrevive à parada do servidor. Os blocos protegidos pela caixa de outro plugin contam como conflitos. A partir da API 1.31, `refused` só conta esses conflitos com `stream: true` e fica em zero nos demais casos. `set_line` e `fill` ocupam o mesmo que um bloco para cada fileira a leste, `set_biome` define biomas, e `add_entity` e `remove_entity` adicionam e removem entidades; tudo isso volta ao desfazer. Se a edição guarda linhas de desfazer e não consegue gravar o NBT de uma entidade de bloco, o bloco fica intacto e a edição conta uma falha em `failed`. Só com `stream: true` a edição também pula o bloco ou a entidade e conta uma falha se a linha de desfazer e o cabeçalho de página de 64 bytes juntos passarem de 1 MiB. O que quebra ao lado de uma edição não está no que se desfaz, como uma tocha em uma parede que ela tirou ou a outra metade de uma porta. Passe `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` e eles ficam como estão.
 
-`copy_area` copia uma caixa de até 268.435.456 blocos, perto ou longe, com os dados das entidades de bloco e, se pedido, os biomas e as entidades. Leia as linhas com `read_edit` quando terminar e cole cada página com `paste`, deslocada o quanto quiser, ou passe por `rows_in` para girá-las ou filtrá-las antes. Enquanto uma edição ou cópia está em andamento num mundo, os quadros e as molduras dele não caem se faltar a parede, então podem ser colados antes dela. As cópias, edições e linhas de desfazer de um plugin ocupam no máximo 64 MiB num mundo, e a que não encontra mais espaço para ali com `EDIT_STOPPED`. Consultar as caixas leva bem menos de um microssegundo, por mais que existam, observar acrescenta um pouco a cada mudança de bloco, e nada é registrado num mundo que nenhum plugin observa.
+`copy_area` copia uma caixa de até 268.435.456 blocos, perto ou longe, com os dados das entidades de bloco e, se pedido, os biomas e as entidades. Leia as linhas com `read_edit` quando terminar e cole cada página com `paste`, deslocada o quanto quiser, ou passe por `rows_in` para girá-las ou filtrá-las antes. Enquanto uma edição ou cópia está em andamento num mundo, os quadros e as molduras dele não caem se faltar a parede, então podem ser colados antes dela. As cópias, edições e linhas de desfazer de um plugin ocupam no máximo 64 MiB num mundo, e a que não encontra mais espaço para ali com `EDIT_STOPPED`. Com `stream: true`, a cópia para antes de uma linha que, junto com o cabeçalho de página de 64 bytes, passaria de 1 MiB. Consultar as caixas leva bem menos de um microssegundo, por mais que existam, observar acrescenta um pouco a cada mudança de bloco, e nada é registrado num mundo que nenhum plugin observa.
 
 Para devolver uma área a como foi gerada, abra um mundo temporário com `world_like`, que põe `like` nas configurações acima, e use `copy_area` nele com a mesma caixa. Cole as linhas no mundo real sem movê-las e remova o mundo temporário com `world_delete`. Isso precisa da capacidade `dynamic_worlds`.
 
@@ -373,6 +516,329 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+Este diz quem tirou o quê de barcos com baú, carrinhos, molduras, suportes e baús de ender:
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{HeldChange, read_changes, watch_changes}
+
+@plugin(id: "carts")
+pub struct Carts {
+    watch: Watch
+    held: Held
+}
+
+@command("cartwatch")
+pub fn watch(ctx: RegionCtx) ! Text {
+    match start(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn start(ctx: RegionCtx) ! AbiError {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), held: true)
+}
+
+@command("carts")
+pub fn held(ctx: RegionCtx) ! Text {
+    match list(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn list(ctx: RegionCtx) ! AbiError {
+    let page = try read_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), most: 100)
+    for change in page.changes {
+        let was = HeldChange.of(change) else continue
+        if was.before.is_empty() { continue }
+        let who = page.causes[change.cause].actor else continue
+        try ctx.log(LOG_LEVEL_INFO, "{who.most} {who.least} changed slot {was.slot} of a {was.entity}")
+    }
+}
+```
+
+### Pôr itens de volta em um recipiente {#put-items-back-into-a-container}
+
+`Edit.set_slot`, a partir da API 1.33, define um slot de um recipiente, perto ou longe, e deixa o resto como está. Dê em `expect` o que deveria estar no slot nesse momento, ou `none` para qualquer coisa, e um slot que alguém usou desde então fica como está e conta como conflito. `undo_slot` faz isso para uma mudança que `read_changes` deu: põe de volta o que estava no slot, ou o texto de uma placa e o disco de uma jukebox, se o que o substituiu ainda estiver lá.
+
+- Uma pilha é NBT sem slot, como uma mudança registrada a tem, e vazio para nada.
+- Os slots são os da própria entidade de bloco, então cada metade de um baú duplo tem de 0 a 26.
+- O servidor lê e escreve tudo o que um recipiente contém, mesmo para um só slot. Por isso cada linha conta para `rate` como um bloco para cada slot, e mais um para cada 8 bytes dos dados do recipiente. O mesmo vale para tirar ou definir um bloco inteiro com dados, ou uma entidade. Um baú cheio de caixas de shulker cheias pode contar como mais de 10.000 blocos.
+- O bloco em si fica como está, menos uma estante talhada, uma jukebox e um atril, que mostram no estado se há algo dentro.
+- Um recipiente cujo loot ainda não foi sorteado recusa tudo como conflito. Um item que o servidor não consegue ler, um slot que o recipiente não tem ou uma loot table contam em `failed`, e o que estava lá fica. Assim, um baú cujo loot já foi sorteado pode ser esvaziado de novo, mas não voltar a como era antes do sorteio.
+- Um menu aberto mostra a pilha nova no mesmo tick. Um jogador que pegou a pilha antes fica com ela, e a edição então encontra um conflito, então nada é duplicado.
+- O que desfaz uma edição dessas é lido e posto na fila como qualquer outro.
+
+Para conferir as alterações antes de desfazê-las, chame `row.slots()` em cada linha de `rows_in`. Cada `SlotEdit` indica o slot, a pilha a restaurar e o conteúdo esperado. O slot `-1` contém os demais dados da entidade de bloco. Se `stack` estiver vazio, o slot será esvaziado. Em `expect`, `none` aceita qualquer conteúdo e `some([])` exige que o slot esteja vazio. Linhas de outros tipos retornam uma lista vazia.
+
+`/guard_chests` começa a registrar, e `/give_back` desfaz o que foi movido desde então. Um slot que mudou várias vezes é definido uma só vez, pois as partes de uma edição grande andam lado a lado:
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{CHANGE_DATA, CHANGE_SLOT, Change, Edit, read_changes, watch_changes}
+
+@plugin(id: "give_back", name: "Give back", version: "0.1.0")
+pub struct GiveBack {
+    use_it: UseIt
+    guard_chests: GuardChests
+    give_back: GiveBackCommand
+}
+
+@permission("give_back.use", default: Access.Op, level: 2)
+pub struct UseIt {}
+
+@command("guard_chests", requires: "give_back.use")
+pub fn guard_chests(ctx: GlobalCtx) -> Text ! Text {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")))
+    return Text.plain("Logging.")
+}
+
+@command("give_back", requires: "give_back.use")
+pub fn give_back_command(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    // What each slot held before the first of its changes and after the last.
+    var slots = LinkedMap<String, Change>()
+    var from = 0i64
+    loop {
+        // Reading on lets the server forget the page before.
+        let page = try read_changes(ctx, world, from: from)
+        if page.changes.is_empty() { break }
+        for change in page.changes {
+            // Not what this command put back earlier, or it would take that out again.
+            if page.causes[change.cause].plugin == "give_back" { continue }
+            if change.kind != CHANGE_SLOT and change.kind != CHANGE_DATA { continue }
+            let key = "{change.pos.x} {change.pos.y} {change.pos.z} {change.slot}"
+            var whole = change.copy()
+            if let first = slots.find(key) { whole.before = first.before.copy() }
+            slots.insert(key, whole)
+        }
+        from = page.next
+    }
+    var edit = Edit.new()
+    for (_, change) in slots { _ = try edit.undo_slot(change) }
+    if edit.len() > 0 { _ = try edit.queue(ctx, world) }
+    return Text.plain("Putting back {edit.len()} changes.")
+}
+```
+
+Ele pede `action_audit`, `commands`, `permissions` e `world_write`.
+
+### Colar uma cópia espelhada ou girada {#paste-a-copy-mirrored-or-turned}
+
+Dê a `paste` um `turn`, a partir da API 1.34, e o servidor posiciona as linhas: espelhadas, depois giradas em torno do bloco `about` e então deslocadas por `by`. O plugin passa cada página como a leu, contenha o que contiver.
+
+- `mirror` e `rotation` são os de [`blocks_transform`](#mirror-and-rotate-a-selection), inclusive `BLOCK_MIRROR_UPSIDE_DOWN`, e os blocos giram como lá. Os baús mantêm os itens, e as placas, o texto.
+- Molduras e quadros giram com a parede deles, e as outras entidades, com o que está montado nelas. De cabeça para baixo, estas continuam de pé, na mesma altura dentro do bloco delas.
+- As referências a outros lugares nos dados, como `hive_pos` de uma abelha ou `exit_portal` de um portal de passagem do End, mantêm as coordenadas originais.
+- `Turn {}` só desloca as linhas. É mais rápido do que `paste` sem ele, que percorre cada linha no plugin.
+- `Turn.place` diz aonde um bloco vai, para achar os cantos da área que uma colagem vai cobrir.
+- Os biomas vêm em células de 4 blocos de lado. Eles se alinham quando o canto de uma célula girada cai no canto de outra, e senão vão para a célula em que ele cai.
+- `Edit.turn` faz o mesmo com as linhas que você adiciona a um `Edit` depois dele. Um estado que elas esperam é comparado como você o deu, sem girar.
+- Uma edição que poria um bloco acima ou abaixo do mundo é recusada inteira, com `bad_argument`.
+
+`/copy_house` copia uma área, e `/paste_house` a coloca girada um quarto de volta, com o canto onde você disser:
+
+```calx
+import calcite.{BLOCK_ROTATION_CLOCKWISE_90, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, permission, plugin, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Turn, copy_area, paste, read_edit}
+
+@plugin(id: "house", name: "House", version: "0.1.0")
+pub struct House {
+    use_it: UseHouse
+    copied: Copied
+    copy_house: CopyHouse
+    paste_house: PasteHouse
+}
+
+@permission("house.use", default: Access.Op, level: 2)
+pub struct UseHouse {}
+
+@session(per: Owner.Global)
+pub struct Copied {
+    pub number: i64 = 0
+}
+
+@command("copy_house", requires: "house.use")
+pub fn copy_house(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = try copy_area(ctx, world, BlockPos { x: 0, y: 64, z: 0 }, BlockPos { x: 15, y: 79, z: 15 }, entities: true)
+    try (Copied { number: number }).put(ctx)
+    return Text.plain("Copying.")
+}
+
+@command("paste_house", requires: "house.use")
+pub fn paste_house(ctx: GlobalCtx, x: i32, y: i32, z: i32) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = (try Copied.of(ctx)).number
+    if (try read_edit(ctx, world, number)).phase != EDIT_DONE { return Text.plain("Copy it first, and wait until that's done.") }
+    let turn = Turn { rotation: BLOCK_ROTATION_CLOCKWISE_90, about: BlockPos { x: 0, y: 64, z: 0 } }
+    // The corner of the house then is where its south-west one goes.
+    let corner = turn.place(BlockPos { x: 0, y: 64, z: 15 })
+    var next = 0i64
+    loop {
+        let page = try read_edit(ctx, world, number, next, 65536)
+        if page.undo.is_empty() { break }
+        _ = try paste(ctx, world, page.undo, BlockPos { x: x - corner.x, y: y - corner.y, z: z - corner.z }, turn: some(turn))
+        next = page.next
+    }
+    return Text.plain("Pasting.")
+}
+```
+
+Ele pede `commands`, `permissions`, `persistence` e `world_write`.
+
+### Substituir e misturar blocos em uma área grande {#replace-and-mix-blocks-in-a-large-area}
+
+`Edit.fill_box`, a partir da API 1.32, é uma só linha de uma edição, seja qual for o tamanho, então o plugin faz o mesmo trabalho para dez blocos e para dez milhões. `states` nomeia os blocos que ela pode substituir e `mix`, os que ela põe ali, e o servidor escolhe para cada bloco.
+
+- `states` recebe intervalos de IDs de estado. `states_of` dá os de um bloco, não importa como esteja girado. Com `except: true`, são todos os estados menos esses.
+- Os blocos que o conjunto deixa de fora ficam e não são conflitos, mas contam para `rate`, que é de no máximo 65.536 blocos por tick para todas as edições em um mundo. Uma caixa de 100 por 100 por 100 blocos leva pelo menos 16 ticks.
+- `mix` recebe estados com o peso de cada um. A mesma mistura e a mesma seed dão a um lugar o mesmo bloco todas as vezes, então uma área pode ser feita em partes, ou de novo.
+- O que `states` e `mix` dão só vale no `Edit` em que foram chamados, para blocos, linhas e caixas adicionados depois. Uma edição tem no máximo 64 de cada.
+- Uma caixa tem no máximo 268.435.456 blocos em uma linha, e `fill_box` divide uma maior.
+- Desfazer uma mistura ocupa cerca de 24 bytes por bloco, então uma de mais de 2,8 milhões de blocos chega aos 64 MiB. Ponha-a na fila com `stream: true` e leia as linhas enquanto ela roda, como mostrado abaixo, ou com `undo: false`.
+
+`/weather_walls` transforma a pedra de uma área em uma mistura que parece antiga, e deixa todo o resto:
+
+```calx
+import calcite.{BlockPos, GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{Edit, states_of}
+
+@plugin(id: "weathering", name: "Weathering", version: "0.1.0")
+pub struct Weathering {
+    use_it: UseWeathering
+    weather: WeatherWalls
+}
+
+@permission("weathering.use", default: Access.Op, level: 2)
+pub struct UseWeathering {}
+
+@command("weather_walls", requires: "weathering.use")
+pub fn weather_walls(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let whole = try ctx.block_state_resolve(String("minecraft:stone_bricks"))
+    let cracked = try ctx.block_state_resolve(String("minecraft:cracked_stone_bricks"))
+    let mossy = try ctx.block_state_resolve(String("minecraft:mossy_stone_bricks"))
+    var edit = Edit.new()
+    let stone = try edit.states([try states_of(ctx, String("minecraft:stone")), try states_of(ctx, String("minecraft:stone_bricks"))])
+    let old = try edit.mix([(whole, 6), (cracked, 3), (mossy, 1)], seed: 42)
+    edit.fill_box(BlockPos { x: 0, y: 60, z: 0 }, BlockPos { x: 199, y: 99, z: 199 }, old, expect: some(stone))
+    _ = try edit.queue(ctx, world, rate: 16384)
+    return Text.plain("Weathering {edit.len()} blocks.")
+}
+```
+
+Ele pede `commands`, `permissions` e `world_write`.
+
+### Manter depois de um crash como desfazer uma edição {#keep-an-edits-undo-through-a-crash}
+
+As linhas lidas quando uma edição já terminou se perdem se o servidor parar ou sofrer um crash antes disso, enquanto os blocos que ela já tinha mudado ficam. Ponha a edição na fila com `stream: true`, a partir da API 1.31, e `read_edit` dá as linhas enquanto ela roda. Leia-as a cada tick e guarde cada página com `save_rows` na mesma chamada. Os blocos mudam antes que `@every` e `tick_start` rodem, e o diário de resgate salva juntos os blocos e os registros de um tick, então um servidor encerrado à força volta com os dois ou com nenhum. Uma parada também salva os dois.
+
+- As linhas com `stream` vêm na ordem em que os blocos mudaram. Desfaça começando pela última página, cada uma invertida com `last_first` e posta na fila quando a edição anterior terminar.
+- Continuar a leitura a partir de `next` diz ao servidor que você já tem as linhas anteriores, e ele então as esquece. Isso libera a parte delas dos 64 MiB, então o que desfaz uma edição pode ter qualquer tamanho. As linhas com que ela foi posta na fila ainda contam até serem feitas. Uma leitura de antes das que ele ainda tem não dá linhas, e `next` é então a primeira que ele tem.
+- As linhas que um plugin não guardou se perdem se o servidor parar ou sofrer um crash. Também as do último tick, se a chamada dele nesse tick falhou, ou foi pulada ou interrompida porque [o tempo dele acabou](capabilities-and-budgets.md). Se ninguém as lê, a edição para nos 64 MiB como qualquer outra, e também para quando o plugin dela é desativado.
+- Ler e guardar uma página gasta o tempo do seu plugin, 10 ms por tick, a menos que o dono do servidor lhe dê mais. Um plugin que passa disso cinco vezes em um minuto é desativado, e as edições dele com `stream` param onde estão. Blocos diferentes dos que estão ao lado ocupam cada um uma linha própria, então mantenha uma edição assim em um `rate` de 8192 ou menos.
+- Uma edição com `stream` espera enquanto o servidor está pausado sem ninguém online, porque nenhum plugin roda nesse momento.
+- A ordem dos dois salvamentos vale com o diário de resgate, que vem ativado por padrão. Com `rescue-journal=false`, um crash pode deixar blocos sem as linhas deles.
+- Todos os registros de um mundo são um só arquivo, escrito de novo sempre que um deles muda. Para mais do que alguns MiB de linhas, escreva cada página também em um [arquivo](async-io.md), uma de cada vez, e use `forget_rows` quando `@io` disser que está escrita, nunca antes.
+
+O número de uma edição só vale até o servidor parar. Guarde-o em um registro `@session`, e o que é preciso para desfazê-la em registros salvos.
+
+`/pave` põe um piso e guarda o que havia ali, e `/unpave` o põe de volta, também depois de um crash no meio de `/pave`:
+
+```calx
+import calcite.{AbiError, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, every, permission, plugin, save, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Edit, forget_rows, last_first, queue_rows, read_edit, save_rows, saved_rows}
+
+@plugin(id: "paver", name: "Paver", version: "0.1.0")
+pub struct Paver {
+    use_paver: UsePaver
+    kept: Kept
+    work: Work
+    pave: Pave
+    unpave: Unpave
+    go_on: GoOn
+}
+
+@permission("paver.use", default: Access.Op, level: 2)
+pub struct UsePaver {}
+
+// How many pages undo the floor.
+@save(per: Owner.Global)
+pub struct Kept {
+    pub pages: i32 = 0
+}
+
+// The edit that's running, and the next of its rows to keep.
+@session(per: Owner.Global)
+pub struct Work {
+    pub edit: i64 = 0
+    pub next: i64 = 0
+    pub undoing: bool = false
+}
+
+@command("pave", requires: "paver.use")
+pub fn pave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).undoing or (try Work.of(ctx)).edit != 0 or (try Kept.of(ctx)).pages > 0 { fail Text.plain("Use /unpave first.") }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let stone = try ctx.block_state_resolve(String("minecraft:smooth_stone"))
+    var floor = Edit.new()
+    floor.fill(BlockPos { x: 0, y: 80, z: 0 }, BlockPos { x: 255, y: 80, z: 255 }, stone)
+    let numbers = try floor.queue(ctx, world, rate: 2048, stream: true)
+    try (Work { edit: numbers[0] }).put(ctx)
+    return Text.plain("Paving.")
+}
+
+@command("unpave", requires: "paver.use")
+pub fn unpave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).edit != 0 { fail Text.plain("Wait until it's done.") }
+    try (Work { undoing: true }).put(ctx)
+    return Text.plain("Putting it back.")
+}
+
+@every(ticks: 1)
+pub fn go_on(ctx: GlobalCtx) ! AbiError {
+    var work = try Work.of(ctx)
+    var kept = try Kept.of(ctx)
+    if work.edit == 0 and not work.undoing { return }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    if work.undoing {
+        if work.edit != 0 and (try read_edit(ctx, world, work.edit)).phase < EDIT_DONE { return }
+        if work.edit != 0 {
+            kept.pages -= 1
+            try forget_rows(ctx, world, "floor {kept.pages}")
+            try kept.put(ctx)
+        }
+        work.edit = 0
+        if kept.pages == 0 {
+            work.undoing = false
+        } else {
+            let rows = try saved_rows(ctx, world, "floor {kept.pages - 1}")
+            work.edit = try queue_rows(ctx, world, try last_first(rows))
+        }
+    } else {
+        let page = try read_edit(ctx, world, work.edit, work.next, 65536)
+        if not page.undo.is_empty() {
+            try save_rows(ctx, world, "floor {kept.pages}", page.undo)
+            kept.pages += 1
+            try kept.put(ctx)
+            work.next = page.next
+        } else if page.phase >= EDIT_DONE {
+            work.edit = 0
+        }
+    }
+    try work.put(ctx)
+}
+```
+
+Ele pede `commands`, `permissions`, `persistence` e `world_write`.
+
 ## Chunks {#chunks}
 
 | Chamada | Faz | Falha com |
@@ -389,6 +855,7 @@ As chamadas de dados de entidades de bloco e chunks exigem uma chamada comum de 
 `blocks_transform(box, states, mirror, rotation)` recebe os bytes que `blocks_read` deu para uma caixa, os espelha e depois os gira, e devolve bytes para `blocks_write`. Escadas, portas e similares giram junto com a caixa, como nas estruturas do vanilla. A chamada não muda nenhum bloco. As entidades de bloco e as entidades não estão nos bytes, então um baú sai vazio.
 
 - `mirror` é `BLOCK_MIRROR_NONE`, `BLOCK_MIRROR_LEFT_RIGHT` ou `BLOCK_MIRROR_FRONT_BACK`, e `rotation` é `BLOCK_ROTATION_NONE`, `BLOCK_ROTATION_CLOCKWISE_90`, `BLOCK_ROTATION_CLOCKWISE_180` ou `BLOCK_ROTATION_COUNTERCLOCKWISE_90`.
+- `BLOCK_MIRROR_UPSIDE_DOWN` vira a caixa de cabeça para baixo, e `BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT` e `BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK` também a espelham de lado. Lajes, escadas, alçapões, portas e plantas altas, espeleotemas, sinos, lampiões, bancadas automáticas, blocos-quebra-cabeça, botões, alavancas e rebolos, e o que aponta para cima ou para baixo viram junto com ela, e também os lados de cima e de baixo dos blocos de cogumelo, das plantas-do-coro e de coisas como o líquen brilhante. Um bloco sem um estado assim, como um trilho, uma trepadeira, uma tocha ou um funil, mantém o dele, e um que não pode ficar onde foi parar quebra como sempre se você o escrever com atualizações de bloco. Os três são da API 1.34. Um servidor mais antigo retorna `bad_argument` para eles.
 - Só o tamanho de `box` conta, com no máximo 4.096 blocos. Um quarto de volta troca os tamanhos em X e Z, então a caixa em que você escreve também precisa ter os dois trocados.
 - Falha com `bad_argument` para uma caixa, um número de bytes, um estado, um espelhamento ou uma rotação que não está certa, e com `wrong_phase` fora de uma região.
 

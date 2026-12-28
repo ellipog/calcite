@@ -97,10 +97,18 @@ pub const BACKSTOP_MIN_NS: u64 = 50000000
 pub const BACKSTOP_BUDGETS: u64 = 4
 pub const NATIVE_ROUTED_WALL_MIN_NS: u64 = 250000000
 const TICK_RESERVE_NS: u64 = 25000000
+/// The part of a tick period that plugins have in every tick, also in one that starts late: a server
+/// that can't keep up has nothing left in any of them, and no plugin would ever run (D2721).
+const TICK_SHARE: u64 = 10
 
+/// When tick calls stop in a tick that has `remaining` nanoseconds left of its `period`.
 pub fn tick_cutoff_ns(period: u64, remaining: u64) -> u64 {
+    return unsafe { cx_clock_ns() } + tick_room_ns(period, remaining)
+}
+
+fn tick_room_ns(period: u64, remaining: u64) -> u64 {
     let reserve = period.min(2 * TICK_RESERVE_NS) / 2
-    return unsafe { cx_clock_ns() } + remaining.saturating_sub(reserve)
+    return remaining.saturating_sub(reserve).max(period / TICK_SHARE)
 }
 
 /// Whether the clock a `sense` call's stop time running ahead is read on, `Guard.ahead_until_ns`,
@@ -880,6 +888,10 @@ pub struct Guard {
     /// The least time on the clock, in nanoseconds, after which a call is over whatever its CPU time,
     /// however small its budget is: a storage call's, which waits for the disk (CAL-3188).
     pub least_wall_ns: u64 = 0
+    /// When true, a budget or fuel overrun returns a `Fault` without counting toward auto-disable,
+    /// fault totals, or crash reports: used for multi-item storage batches that fall back to
+    /// single-record calls with normal fault accounting.
+    pub soft_budget: bool = false
     pub native_timing: NativeTiming? = none
     pub native_poll_stop_for_test: u64 = 0
     pub native_entry_stop_for_test: i64 = -1
@@ -898,6 +910,11 @@ pub struct Guard {
     heap: Heap? = none
     slots: Slots? = none
     worker_setter: u64 = 0
+    /// Whether its library isn't a Calx one, such as a plugin written in C. A Calx library's runtime
+    /// leaves the plugin's heap for each host function it calls. No other library does, so what the
+    /// host made and kept in such a call would be gone with the heap as the call ends: a task, a
+    /// record, a longer list. Its calls run outside the heap (CAL-3431).
+    pub foreign: bool = false
     // Whether it guards one call on a chunk worker, whose faults the owner settles.
     worker: bool = false
     pub stages: StageAccount? = none
@@ -1069,6 +1086,19 @@ fn run_frame(root: mut u64, call: FrameCall) -> i32 {
     return code
 }
 
+// As `run_frame`, with the root in the cell at the address `at`, for a call outside the connection's
+// heap, whose closure can change nothing it captures.
+fn run_frame_at(at: u64, call: FrameCall) -> i32 {
+    unsafe {
+        let cell: [u64; 1] = [at]
+        let p = cell.as_ptr().cast<*u64>().read()
+        var root = p.read()
+        let code = run_frame(mut root, call)
+        p.write(root)
+        return code
+    }
+}
+
 /// How many persistent connection heaps are currently live across all guards.
 pub fn connection_heap_count() -> usize {
     return usize.wrap(unsafe { calcite_connection_heap_count() })
@@ -1079,6 +1109,8 @@ struct ConnectionHeap {
     instance: Instance<u64>?
     fuel: i64
     reserved: bool
+    // The root of a library that isn't a Calx one, whose calls run outside the heap (CAL-3431).
+    root: u64 = 1
 }
 
 impl ConnectionHeap {
@@ -1635,6 +1667,7 @@ impl Guard {
 
     pub fn use_worker(mut self, scope: own WorkerScope) {
         self.worker_setter = scope.setter
+        self.foreign = scope.foreign
         self.slots = some(scope.slots)
         self.worker = true
     }
@@ -2160,7 +2193,7 @@ impl Guard {
             }
             let detail = if watch_events.is_empty() { 0u64 } else { unsafe { u64(watch_events.as_mut_ptr().addr()) } }
             interrupt = unsafe { calcite_deadline_arm(watch, start.wall, start.cpu, limit, self.cpu_left(budget, start, limit), backstop, hard_limit, cutoff, self.real_end_ns(budget), clock, nested, service_clock, wall, timing, detail) }
-            arm_native_deadline(state, NativeDeadline { interrupt: interrupt })
+            arm_native_deadline(state, NativeDeadline { interrupt: interrupt, foreign: self.foreign })
         } else if state != 0 {
             var entry = self.native_entry_stop_for_test
             if let recorded = self.forced {
@@ -2169,9 +2202,9 @@ impl Guard {
                 }
             }
             if entry > 0 {
-                arm_native_deadline(state, NativeDeadline { replay_entry: entry })
+                arm_native_deadline(state, NativeDeadline { replay_entry: entry, foreign: self.foreign })
             } else if self.ahead_stop_ns != 0 {
-                arm_native_deadline(state, NativeDeadline { until_ns: self.ahead_stop_ns })
+                arm_native_deadline(state, NativeDeadline { until_ns: self.ahead_stop_ns, foreign: self.foreign })
             }
         }
         var position: [u64; 2] = [self.native_poll_stop_for_test, 0]
@@ -2220,9 +2253,19 @@ impl Guard {
                 match self.prepare_connection(call.connection, limit, frame_fuel) {
                     PrepareConnection.Ready => {
                         ran_frame = true
-                        match self.connections[call.connection].call(call, run_frame) {
-                            ok(code) => returned = some(code),
-                            err(e) => stop = some(e),
+                        if self.foreign {
+                            var root: [u64; 1] = [self.connections[call.connection].root]
+                            let at = unsafe { u64(root.as_mut_ptr().addr()) }
+                            match isolate(|| run_frame_at(at, call)) {
+                                ok(code) => returned = some(code),
+                                err(e) => stop = some(Stop.Panicked(e)),
+                            }
+                            self.connections[call.connection].root = root[0]
+                        } else {
+                            match self.connections[call.connection].call(call, run_frame) {
+                                ok(code) => returned = some(code),
+                                err(e) => stop = some(e),
+                            }
                         }
                     },
                     PrepareConnection.LimitExceeded => {
@@ -2238,7 +2281,21 @@ impl Guard {
         } else {
             match self.heap {
                 some(h) => {
-                    if loading {
+                    if self.foreign {
+                        match isolate(f) {
+                            ok(status) => returned = some(status),
+                            err(e) => stop = some(Stop.Panicked(e)),
+                        }
+                        // It registers nothing through the Calx runtime, but a worker's guard is
+                        // made from slots, so a load that worked leaves it empty ones.
+                        if loading and (returned ?? -1) >= 0 {
+                            match Slots.start(h, || true) {
+                                ok(slots) => fresh = slots,
+                                err(e) => stop = some(e),
+                            }
+                        }
+                        if not loading and self.slots != none { detach = self.worker_setter }
+                    } else if loading {
                         // Slots.start returns only acceptance. Preserve the exact ABI status in
                         // caller storage, borrowed exclusively until the synchronous call returns.
                         var status: [i32; 1] = [0]
@@ -2614,6 +2671,10 @@ impl Guard {
 
     // Counts a fault in `handler`, disables the plugin past its limit, and queues its report.
     fn fault(mut self, handler: String, kind: FaultKind, why: own String, micros: u64, p: Panic?) -> Fault {
+        if self.soft_budget and (kind == FaultKind.OverBudget or kind == FaultKind.OutOfFuel) {
+            let message = if let about = self.about { "{why}, {about.text()}" } else { why }
+            return Fault { plugin: self.id.copy(), handler: handler.copy(), kind: kind, message: message, micros: micros, report: none, count: 0, limit: self.window.limit, disabled: false, deferred: false }
+        }
         self.faults += 1
         let message = if let about = self.about { "{why}, {about.text()}" } else { why }
         if kind == FaultKind.OverBudget or kind == FaultKind.OutOfFuel {
@@ -2999,6 +3060,59 @@ fn connection_frame_trap_clears_root_preserves_stop_and_releases_only_faulted_co
     assert(connection_heap_count() == before)
 }
 
+unsafe fn test_list_at(at: u64) -> Box<List<u8>> {
+    let cell: [u64; 1] = [at]
+    return unsafe { cell.as_ptr().cast<*List<u8>>().read().to_box() }
+}
+
+fn test_frame_keeps(entry: u64, token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    let code = test_frame_invoke(entry, 0, kind, target, len)
+    unsafe {
+        var kept = test_list_at(token)
+        for i in 0..1048576 { kept.value.push(u8.wrap(i)) }
+        _ = kept.into_ptr()
+    }
+    return code
+}
+
+// A frame of a library that isn't a Calx one runs outside its connection's heap, so what the server keeps
+// of it lasts past the connection. The connection still has its root, which goes with it or with a fault.
+@test
+fn a_foreign_frame_leaves_the_servers_memory_alone() {
+    let before = connection_heap_count()
+    var g = Guard.new(String("translator"), Budgets {}, 5, 60)!
+    g.defer_report = true
+    g.foreign = true
+    var cell: [u64; 2] = [0, 0]
+    let at = unsafe { u64(cell.as_mut_ptr().addr()) }
+    let kept_at = unsafe { u64(Box(List<u8>()).into_ptr().addr()) }
+    var call = make_test_frame_call(1, at, kept_at, 1, 0)
+    call.invoke = test_frame_keeps
+    assert(g.run(String("net"), Budget.Frame, true, || 0i32, frame: some(call)).ran)
+    assert(connection_heap_count() == before + 1 and g.connections[1].root == 10 and cell[0] == 0)
+    assert(g.heap_used() < 1048576, "{g.heap_used()} bytes in the plugin's heap")
+    g.release_connection(1)
+    var others = List<List<u8>>()
+    for _ in 0..8 {
+        var other = List<u8>()
+        for _ in 0..262144 { other.push(255) }
+        others.push(other)
+    }
+    let kept = unsafe { test_list_at(kept_at) }
+    assert(kept.value.len() == 1048576 and others.len() == 8)
+    for i in 0..kept.value.len() { assert(kept.value[i] == u8.wrap(i)) }
+
+    var seen: [u64; 1] = [0]
+    let seen_at = unsafe { u64(seen.as_mut_ptr().addr()) }
+    for want in [10u64, 11, 12] {
+        assert(g.run(String("net"), Budget.Frame, true, || 0i32, frame: some(make_test_frame_call(2, at, seen_at, 1, 0))).status == some(0))
+        assert(seen[0] == want and cell[0] == 0)
+    }
+    let panicked = g.run(String("net"), Budget.Frame, true, || 0i32, frame: some(make_test_frame_call(2, at, seen_at, 2, 0)))
+    assert(panicked.fault!.message == "original frame panic")
+    assert(cell[0] == 0 and g.connections.is_empty() and connection_heap_count() == before)
+}
+
 @test
 fn connection_heap_uses_frame_limit_fuel() {
     let before = connection_heap_count()
@@ -3323,6 +3437,8 @@ fn reserved_client_keeps_its_share_after_first_calls_exhaust_the_pool() {
 pub struct WorkerScope {
     pub slots: Slots
     pub setter: u64
+    /// As its guard's `foreign`.
+    pub foreign: bool = false
 }
 
 pub fn set_table(entry: u64, table_addr: u64) -> u32 {
@@ -3570,4 +3686,17 @@ fn write_report_in(dir: String, data: FaultReport) -> String? {
             err(_) => path,
         })
     }
+}
+
+@test
+fn plugins_have_a_share_of_every_tick() {
+    let ms: u64 = 1000000
+    // What's left but for the reserve, and a tenth of the period where that's less: just before the
+    // reserve, in it, and in a tick that begins after its end.
+    assert(tick_room_ns(50 * ms, 50 * ms) == 25 * ms and tick_room_ns(50 * ms, 40 * ms) == 15 * ms)
+    for left in [27u64, 25, 3, 0] { assert(tick_room_ns(50 * ms, left * ms) == 5 * ms, "{left} ms left") }
+    // At 100 ticks a second the reserve is half a tick, and the share a tenth all the same.
+    assert(tick_room_ns(10 * ms, 10 * ms) == 5 * ms and tick_room_ns(10 * ms, 0) == ms)
+    let now = unsafe { cx_clock_ns() }
+    assert(tick_cutoff_ns(50 * ms, 0) >= now + 5 * ms)
 }

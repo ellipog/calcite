@@ -65,6 +65,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `like` | API 1.11 以降。上の3つの代わりに、読み込み済みのワールドの名前を指定します。新しいワールドは、シード値をプラグインに知らせずに、そのワールドと同じように生成されます。 |
 | `storage` | 任意。既定値の `anvil`、またはプラグインの[ストレージの取得](../../../../../docs/plugins/STORAGE.md)の名前。 |
 | `source` | 任意。`anvil` でのみ使えます。ワールドがまだないときにコピーするテンプレートの名前。 |
+| `seamless` | 任意。バイト値 1 にすると、両方のワールドのディメンションタイプが同じとき、プレイヤーは読み込み画面なしで出入りできます。クライアントには別のワールドだと知らされず、別のチャンクとエンティティだけが届きます。ワールドには保存されないので、毎回指定してください。まだ対応していないサーバーはこれを無視し、読み込み画面が表示されます。 |
 
 すでに保存されているワールドは、作成時と同じ `dimension_type`、`generator`、`seed`、`storage` でのみ開けます。作成したワールドのプレイヤーと地形は、ほかのワールドと同じように動作します。再起動するとワールドは一覧から消えますが、プラグインがもう一度作成すると、保存済みのチャンクとともに戻ります。
 
@@ -139,6 +140,8 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 既定の `rescue-journal=true` のままでも安全に使えます。ワールドを削除またはロールバックする前に、そのワールドの記録はジャーナルから取り除かれます。そのため、後でクラッシュしても、削除したワールドが復活したり、ロールバックしたワールドに、それより新しいチャンクが入り込んだりすることはありません。ワールドのファイルが変更される前にクラッシュした場合、ワールドは閉じたときの状態のまま残ります。サーバーがジャーナルの古いファイルを削除できていない場合、`world_delete` と `world_rollback` は `conflict` で失敗し、ワールドは開いたままになります。次にすべてが保存されるときに、サーバーはそのファイルの削除をもう一度試みます。
 
 このときサーバーは、そのワールドを除いたジャーナルをティックスレッドの外で書き直します。測定に使ったマシンでは、32 MiB のジャーナルで最大 0.25 秒、既定でファイルの統合が始まるサイズである 256 MiB で約 1 秒、ほぼ上限である 500 MiB では 2～3 秒かかりました。CPU とディスクに負荷がかかっているときは、その数倍かかることがあります。書き直しが終わるまでは、別のワールドをアンロードしたり、そのワールドに対してこれらの呼び出しを行ったりすると、ティックが待たされます。複数のワールドを片付ける場合は、1 つが完了してから次を始めてください。
+
+スナップショットには、そのワールドを生成したプラグインも記録され、ロールバック後はそれらのプラグインが生成を続けます。プラグインがなくなっている、または以前のバージョンを引き継がないバージョンになっているなど、合わないものがある場合、`world_rollback` は `conflict` で失敗し、ワールドは開いたままになります。理由はサーバーログにあります。[ワールド生成](worldgen.md#when-it-runs)を参照してください。
 
 プラグイン自身の[保存されるレコード](data-and-config.md)は、ワールドと一緒に削除されることも、ロールバックされることもありません。ワールドとそのチャンクのレコードはワールドの名前で保持されるため、同じ名前の新しいワールドにも引き継がれます。不要なレコードは、ワールドを削除する前か、新しいワールドが開いた後に削除してください。
 
@@ -220,6 +223,38 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | `block_entity_nbt_merge(world, pos, nbt)` | `/data merge block` と同じように NBT をブロックエンティティにマージし、クライアントに送信します。 | `out_of_region`。ブロックエンティティがなければ `not_found`。1 つの NBT タグでないバイト列は `bad_layout`、コンパウンドでないタグは `bad_argument`。バニラがオペレーターにだけデータの設定を許すブロック（コマンドブロック、書見台、看板、吊り看板、スポナー、トライアルスポナー）は、`console` がなければ `denied`。1 MiB を超えると `budget_exceeded`。 |
 | `container_set_loot_table(world, pos, table, seed)` | `/data merge block` と同様に、このリージョンに読み込まれたコンテナブロックの未生成の戦利品テーブルとシードを設定する。`world_write` が必要。同じ呼び出しの `block_set` の後で使うと、設置したばかりのコンテナに設定できる。シードが 0 なら通常の乱数を使う。 | 無効な ID、または戦利品テーブルを持てないブロックでは `bad_argument`。 |
 
+## ブロックの性質 {#what-a-block-is-like}
+
+次の呼び出しは、置かれた場所に関係なく、ブロックステートがどのようなものかを返します。バニラのブロックにもプラグイン独自のブロックにも使えます。API 1.39 で加わりました。ワールドもケイパビリティも不要で、プラグインのロードが終わればどのスコープでも使えます。ストレージ呼び出し、ワールド生成プロバイダーの `init` と `shutdown`、[操作記録のイベント](events.md#blocks-items-and-inventories)のハンドラーでだけ `wrong_phase` になります。
+
+| 呼び出し | 戻り値 | 失敗するステータス |
+| --- | --- | --- |
+| `block_info(state)` | [`BlockInfo`](api/types.md#blockinfo)。ブロック、硬さと爆発耐性、発する光と遮る光、液体とブロックエンティティ、燃えやすさ、しっかりした面、ピストンの影響、設置するアイテム、滑りやすさ、地図での色、そして固体、置き換え可能、落下する、道具が必要などの `BLOCK_FLAG_` ビットです。 | ステートでない数値には `bad_argument`。ロード中は `wrong_phase`。 |
+| `block_shape(state, kind)` | `BLOCK_SHAPE_KIND_COLLISION` なら当たり判定、`BLOCK_SHAPE_KIND_OUTLINE` ならプレイヤーが狙う輪郭のボックス。1 つ 48 バイトで、形が空なら何も返しません。 | 同上。ほかの種類には `bad_argument`。 |
+
+`calcite.blocks` を使うと答えを簡単に読めます。`breakable`、`burns`、`waterlogged`、`pushable`、`has(info, flags)`、`sturdy(info, face)` は `BlockInfo` を受け取ります。`collision(ctx, state)` と `outline(ctx, state)` は `ShapeBox` のリストを返し、`top(boxes)` はその高さを返します。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.blocks.{breakable, collision, top}
+
+fn drills(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    let state = try ctx.block_get(world, pos)
+    let info = try ctx.block_info(state)
+    return breakable(info) and info.hardness <= 1.5f32
+}
+
+// How high someone stands on the block there, none for one they'd fall through.
+fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError {
+    let high = top(try collision(ctx, try ctx.block_get(world, pos))) else return none
+    return some(f64(pos.y) + high)
+}
+```
+
+形はブロックそのもののもので、周囲の影響は含みません。ワールドでは、花、竹、鍾乳石などは中心から少しずれて立ち、シュルカーボックス、移動中のピストン、足場、粉雪は、中身や調べる相手によって形が変わります。
+
+これらの呼び出しが最初に行われたとき、サーバーは全ステートの情報を一度だけ計算します。その時間はプラグインの tick 予算に数えません。
+
 ## ブロックが設定されるタイミング {#when-blocks-are-set}
 
 呼び出しの書き込みは、呼び出しの実行中には設定されません。ホストは呼び出しが書き込みを行うたびにそれを検査し、呼び出しと一緒に保持します。ブロックを設定するのは成功した呼び出しだけです。エラーを返した呼び出し、障害を起こした呼び出し、時間切れになった呼び出しは何も設定しませんが、同じステップでそれより前の呼び出しは自分のブロックを設定します。
@@ -295,7 +330,7 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## ワールドの保護・記録・編集 {#protect-log-and-edit-a-world}
 
-API 1.11 には、範囲の保護、変更の記録、大規模な編集のための専用の呼び出しがあります。`calcite.world_tools` が型付きで提供します。変更を読むには `action_audit`、それ以外には `world_write` を要求してください。元の呼び出しは `world_changes_watch`、`world_changes_read`、`world_guards_set`、`world_edit`、`world_edit_read`、`world_edit_end`、`world_copy` です。
+API 1.11 には、範囲の保護、変更の記録、大規模な編集のための専用の呼び出しがあります。`calcite.world_tools` が型付きで提供します。変更を読むには `action_audit`、それ以外には `world_write` を要求してください。元の呼び出しは `world_changes_watch`、`world_changes_read`、`world_guards_set`、`world_guards_read`、`world_edit`、`world_edit_read`、`world_edit_end`、`world_copy` です。
 
 `set_guards` は、このプラグインがワールドで保護する範囲を置き換えます。サーバーはプラグインを呼ばずに、爆発、火、液体、ピストン、モブ、成長など [`world_guards_set`](api/world.md#world_guards_set) の原因に自ら適用します。`deny_from_outside` を使うと、内側のものには影響せず、水やピストンを境界で止められます。範囲が重なる場合は、その原因に触れている最も優先度の高いものが有効です。範囲はリロードや、プラグインを無効にするエラーの後も残るので、変わったときだけ設定し直してください。ワールドとともに保存されるので、再起動後も最初のティックから有効です。いないプラグインの範囲は、戻るまで待ちます。保存先のファイル（ディメンションのフォルダーにある `data/calcite/guards.dat`）が壊れていると、プラグインが設定し直すまで何も保護されません。その場合はサーバーのログにワールド名が出て、ファイルは `guards.dat_old` として残ります。
 
@@ -303,15 +338,123 @@ API 1.11 には、範囲の保護、変更の記録、大規模な編集のた�
 
 範囲では、入ること（`ACT_ENTER`）と出ること（`ACT_LEAVE`）、アイテムを落とすことと拾うこと、エンダーパールとコーラスフルーツも拒否でき、`all_commanded` を使うとコマンドやほかのプラグインによる変更も拒否できます。プラグイン自身の範囲がそのプラグインを止めることはなく、メンバーのためのコマンドや編集は許可されます。これには `/summon` や `/kill` のように、エンティティを追加、変更、削除することも含まれます。`ACT_ARRIVE` は、コマンドによるテレポート、参加、リスポーンで来ることを拒否し、そこに参加またはリスポーンするはずだったプレイヤーはワールドのスポーン地点へ移ります。`ACT_HEAL` と `ACT_HUNGER` は、自然回復と空腹をメンバーも含めて止めます。`mobs` を指定すると、その範囲の出現に関する設定はそのエンティティタイプだけに適用されます。範囲に `tag` を付けると、どんな方法で出入りしても `"player_boxes_changed"` がこのプラグインに知らせます。成長を拒否する範囲の中では、誰も骨粉を使えません。個々の行動を自分で判断するには `"block_break"`、`"block_place"`、`"player_interact_block"`、`"player_interact_entity"`、[`"player_attack_entity"`](events.md) をキャンセルします。
 
+API 1.40 以降、範囲の対象を特定のものに絞れます。`types` には、ブロック、エンティティタイプ、アイテム、または `#` に続けてそれらのタグ (プラグイン自身のタグも可) を指定します。範囲の設定はすべてそれらだけに、`all_but` を付けるとそれら以外のすべてに適用されます。残りは優先度の低い範囲が決めます。たとえば建築を拒否する区画でも、`Guard.about` が最初の範囲から作る 2 つ目の範囲を重ねれば、誰でも松明を置けます。モブや爆発がすることは、その元になったエンティティで判断します。ワールドがすることは、成長、拡散、崩壊、融解するブロックか、その場所が変わった後のもので判断します。プレイヤーが建築に使うもの、置くもの、変更するものは、アイテムと、ブロックまたはエンティティで判断し、どれか 1 つが `types` にあれば十分です。リピーターの調節、額縁の中身の回転、クッションに座ることのようにアイテムが関わらない行動は、ブロックまたはエンティティだけで判断します。破壊、攻撃、開くこと、使用も同じです。空のリストは何も対象にしません。このような範囲に指定できる原因は `all_typed` にあり、それ以外を指定すると `set_guards` は `bad_argument` で失敗します。サーバーにない名前は何も対象にせず、タグは `/reload` に従います。
+
+プラグイン独自のモブをプレイヤーの攻撃から守るには `types` を指定します。1.0 と同様に、`types` のない範囲でも `ACT_BREAK` と `ACT_PLACED_HURT` により、`pickable` なオブジェクトを直接攻撃や飛び道具から守れます。タグや `:bat` のような名前が一致するのは `types` だけです。従来の `mobs` リストでは、これまでどおりスポーン時だけエンティティタイプの ID を照合します。1 回の呼び出しにつき名前は合計 65,536 個までで、`types` が使うリストだけを数えます。共有するリストは 1 回だけ数えます。
+
+領域プラグインによくあるフラグの一部を、範囲で表したものです：
+
+| フラグ | 原因 | `types` |
+| --- | --- | --- |
+| `enderman-grief` | `CAUSE_MOB` | `minecraft:enderman` |
+| `snowman-trails` | `CAUSE_MOB` | `minecraft:snow_golem` |
+| `snow-fall` | `CAUSE_FREEZE` | `minecraft:snow`, `minecraft:powder_snow_cauldron` |
+| `ice-form` | `CAUSE_FREEZE` | `minecraft:ice` |
+| `leaf-decay` | `CAUSE_DECAY` | `#minecraft:leaves` |
+| `crop-growth` | `CAUSE_GROWTH` | `#minecraft:crops` |
+| `sleep` | `ACT_USE` | `#minecraft:beds` |
+| `lighter` | `ACT_BUILD` | `minecraft:flint_and_steel`, `minecraft:fire_charge` |
+| `item-frame-rotation` | `ACT_BUILD` | `minecraft:item_frame`, `minecraft:glow_item_frame` |
+| `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
+| `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
+
+範囲で判断するのは、プレイヤーが壊すか置くブロックとその残り半分で、それに伴って起こることではありません。看板、松明、レールを守る範囲でも、それらが付いているブロックは掘ることができ、掘るとそれらはドロップします。背の低い草、雪、水を守る範囲でも、そこにブロックを置けます。下にあるものも指定するか、`"block_break"` と `"block_place"` をキャンセルしてください。ほかのプラグインが `"block_place"` でブロックを別のものに変えても、改めて判断はしません。クリーパーへの着火は、クリーパーに対する `ACT_USE_ENTITY` なので、`lighter` では止められません。
+
+額縁にアイテムを入れることと、そこで回転させることは同じ行動で、モブに乗ることと餌をやることも同じ行動です。`#minecraft:logs` の成長を拒否する範囲では幹のない木ができるので、木全体を止めるには苗木を指定してください。ベッドとリスポーンアンカーは、元になるエンティティなしで爆発するので、`all_but` を付けた範囲か `types` のない範囲でしか止められません。
+
+`joined` は、`deny_from_outside` について、同じ番号の範囲を 1 つの場所として扱います。水、溶岩、ピストンはその間を行き来できますが、ほかの場所からは入れないままです。複数の範囲でできた土地のためのものです。別のプラグインの範囲は、同じ番号でも別のものとして扱われます。
+
+`message` はプレーンテキストです。色、翻訳、ホバー表示を使うには、代わりに `try Text.parse("<red>This plot is taken").component(ctx)` のようなコンポーネントを `text` に渡します。`fallback` 付きの `translate` は、リソースパックに訳があれば、各プレイヤーにその言語で表示します。拒否されたクリックのたびに送られるので、短くしてください。`text` が 64 KiB を超えると `set_guards` は `bad_argument` で失敗します。
+
+`read_guards` は、このプラグインの範囲を `set_guards` が受け取る形のまま、優先度の高い順に返します。再起動後にワールドに何が残っているかを確かめる場合や、自分では何も保存しないプラグインに使えます。返すのは今有効なもので、同じ呼び出しで設定したばかりのものは含みません。毎回すべての範囲を読み取るので、毎ティック呼び出さないでください。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{read_guards, set_guards}
+
+@plugin(id: "signs", name: "Signs", version: "0.1.0", api: "1.40")
+pub struct Signs {
+    sign: Sign
+}
+
+@command("sign")
+pub fn sign(ctx: RegionCtx) -> Text ! Text {
+    let count = match repaint(ctx) { ok(n) => n, err(e) => fail Text.plain("failed {e.code}") }
+    return Text.plain("{count} boxes")
+}
+
+// Puts one message on every box this plugin has in the world.
+fn repaint(ctx: RegionCtx) -> usize ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    var mine = try read_guards(ctx, world)
+    let text = try Text.parse("<red>This plot is taken").component(ctx)
+    for i in 0..mine.guards.len() { mine.guards[i].text = text.copy() }
+    try set_guards(ctx, world, mine.guards, mine.members, mine.exempt)
+    return mine.guards.len()
+}
+```
+
+範囲はダメージの種類を区別しません。[`"entity_damage"`](events.md) は区別するので、代わりにそのイベントを取り消してください。次の例は、2 つの範囲と 2 つの例外で区画を作ります。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{ACT_BUILD, ACT_USE, CAUSE_MOB, Guard, all_fluids, all_player_acts, mask_of, set_guards}
+
+@plugin(id: "plots", name: "Plots", version: "0.1.0", api: "1.40")
+pub struct Plots {
+    plot: Plot
+}
+
+@command("plot")
+pub fn plot(ctx: RegionCtx) ! Text {
+    match lay_out(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn lay_out(ctx: RegionCtx) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let house = Guard {
+        min: BlockPos { x: 0, y: -64, z: 0 },
+        max: BlockPos { x: 31, y: 319, z: 31 },
+        deny: all_player_acts(),
+        deny_from_outside: all_fluids(),
+        message: "This plot is taken",
+        joined: 1,
+    }
+    // Water may run from the house into the garden, but not in from the street.
+    var garden = house.copy()
+    garden.min.x = 32
+    garden.max.x = 47
+    // Anyone may put down torches and beds in the house, and sleep there.
+    var guests = house.about(["minecraft:torch", "#minecraft:beds"], allow: mask_of([ACT_BUILD, ACT_USE]))
+    guests.priority = 1
+    // Endermen leave the garden alone. A snow golem still leaves its trail.
+    let endermen = garden.about(["minecraft:enderman"], deny: mask_of([CAUSE_MOB]))
+    try set_guards(ctx, world, [house, garden, guests, endermen])
+}
+```
+
 `watch_changes` は、それ以降のワールドのブロックの変更をすべて保存し、`data` が false でなければコンテナのスロットとブロックエンティティのデータの変更も保存します。各変更には原因と、サーバーが把握していればプレイヤーまたはエンティティ、プラグイン、発生元のブロックが付きます。コマンドによる変更には、実行したプレイヤーが付きます。ワールド生成は記録しません。`items` を指定すると、落ちているアイテムそれぞれの経過（落とされた、取られた、別のアイテムに合流した、失われた）も、`ItemIds.of` で読める UUID とともに保存します。プレイヤーが投げたアイテムも、掘ったブロックや近接攻撃で倒したモブから出たアイテムも、原因はそのプレイヤーになります。`ItemIds` の `thrower` が付くのは投げられたアイテムだけで、投げたプレイヤーまたはモブを示します。原因のプレイヤーが `thrower` と違う場合は、アレイやカッパーゴーレムのように、そのプレイヤーをきっかけにモブが投げたものです。ポータルを通ったアイテムは、片方のワールドで失われ、もう片方で現れた扱いになります。原因はどちらも `CAUSE_PORTAL` で、`thrower` はそのまま残ります。コマンドやプラグインが別のワールドへ移したアイテムは、そのコマンドやプラグインが原因になります。`entities` を指定すると、額縁、絵画、防具立て、ボート、トロッコ、エンドクリスタルの設置と消失も、元に戻すためのデータとともに保存します。
+
+API 1.42 以降、`held` を指定すると、額縁、防具立て、チェスト付きのボート、チェストまたはホッパー付きのトロッコ、プレイヤーのエンダーチェストで変わった各スロットも保存します。`HeldChange.of` はそのような変更から、エンティティの UUID またはエンダーチェストの持ち主、スロット、前後のスタック、額縁のアイテムの回転を読み取ります。`entities` も有効になります。アイテムが入ったまま設置されたり失われたりしたものは、中身をすべてデータに含む 1 つの変更になるためです。チャンクのロードとアンロードは何も変更しません。スタックがエンティティと、ブロックまたは落ちているアイテムの間を移るときは、エンティティの変更がもう一方より後になることがあります。エンダーチェストの変更の位置は、持ち主がいるワールドでの持ち主の位置です。チェストを付けたロバなどの動物と、モブが身に着けているものは保存しません。古いサーバーは `held` を `bad_argument` で拒否します。
+
+このようなスタックを元に戻すには、先に、変更で残ったものがまだスロットにあるかを確かめてください。次のどの呼び出しも確かめないためです。
+
+- 額縁：`Item` と `ItemRotation` を指定した `entity_nbt_merge`。`Item` を `minecraft:air` にすると空になります。
+- チェスト付きのボートやトロッコ：`Items` を指定した `entity_nbt_merge`。リスト全体を置き換えるので、`entity_nbt_read` でリストを取得し、その中のスロットを変更してください。
+- すでにないもの：入っていたものをすべて含む `CHANGE_ENTITY_GONE` のデータを渡した `Edit.add_entity`。
+- 持ち主がオンラインの間のエンダーチェスト：`command_run_console` で実行する `item replace entity <name> enderchest.<slot> with <item>`。
 
 `read_changes` でページを読み、それぞれを保存してから `next` の続きを読みます。続きを読むと、サーバーはそれより前を破棄できます。`missed` が 0 でなければ、読むのが遅すぎてその数の変更が失われています。`MISSED_UNKNOWN` は件数ではなく、以前の記録の番号を渡したことを表します。
 
 変更の記録はワールドごとに別々で、番号もそれぞれ独立しています。ディスクには保存されません。新しい記録が始まるのは、サーバーの起動時（ホットリスタートを含む）、ワールドが読み込み直されたとき、そしてどのプラグインも監視していなかったワールドの監視が始まったときです。以前の記録の `next` を渡すと、保存中で最も古い変更からのページが返り、すべて読み終えていた場合でも `missed` は `MISSED_UNKNOWN` になります。プラグインをリロードしても、新しい記録は始まりません。`on_unload` では記録を読めず、`"server_stopping"` で読めるのは `whole_world` を持つプラグインだけです。何も失いたくない場合は、`"tick_end"` で最後まで読み、各ページと一緒に `waiting` が 0 だったかどうかを保存してください。再起動後、それを見ればプラグインの読み取りが遅れていたかどうかがわかります。最後に読んだ後、プレイヤーが退出してサーバーが停止するまでの変更は、どのプラグインにも残りません。
 
-`Edit` にブロックを集めて `queue` に渡すと、複数のティックに分けて変更し、必要なチャンクも読み込みます。大きな編集は分割されて並行に進むので、各ブロックは一度だけ設定してください。`read_edit` は進み具合と、終了後は取り消し用の行を返します。`queue_rows` はその行を適用し、その後に変わったブロックは残します。編集はサーバーの停止後には続きません。ほかのプラグインの範囲は編集のブロックを止めることがあり、競合として数えます。`set_line` と `fill` は東へ並ぶ1列ごとに1ブロック分の容量しか使いません。`set_biome` はバイオームを設定し、`add_entity` と `remove_entity` はエンティティを追加・削除します。どれも取り消しで元に戻ります。
+`Edit` にブロックを集めて `queue` に渡すと、複数のティックに分けて変更し、必要なチャンクも読み込みます。大きな編集は分割されて並行に進むので、各ブロックは一度だけ設定してください。`read_edit` は進み具合と、終了後は取り消し用の行を返します。`queue_rows` はその行を適用し、その後に変わったブロックは残します。編集が同じブロックを 2 回設定し、取り消しが 1 ページに収まらない場合は、前のページの編集が終わってから次のページをキューに入れてください。そうしないと、そのブロックの一部が元に戻りません。編集はサーバーの停止後には続きません。ほかのプラグインの範囲で保護されたブロックは競合として数えます。API 1.31 以降、`stream: true` のときだけこの競合を `refused` にも数え、それ以外は 0 のままです。`set_line` と `fill` は東へ並ぶ1列ごとに1ブロック分の容量しか使いません。`set_biome` はバイオームを設定し、`add_entity` と `remove_entity` はエンティティを追加・削除します。どれも取り消しで元に戻ります。取り消し用の行を残す編集でブロックエンティティの NBT を書き込めない場合、ブロックをそのまま残し、`failed` に数えます。`stream: true` の場合に限り、取り消し用の行と 64 バイトのページヘッダーの合計が 1 MiB を超えるブロックやエンティティも飛ばし、失敗に数えます。取り除いた壁に付いていた松明や、ドアの残り半分など、編集に伴って壊れたものは、取り消しに含まれません。`flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` を渡すと、それらはそのまま残ります。
 
-`copy_area` は、近くても遠くても最大 268,435,456 ブロックの範囲を、ブロックエンティティのデータと、指定があればバイオームやエンティティも含めてコピーします。終わったら `read_edit` で行を読み、各ページを `paste` で好きなだけずらして貼り付けます。先に回転や選別をするなら `rows_in` を使います。編集やコピーが進んでいる間、そのワールドの絵画と額縁は壁がなくても落ちないので、壁より先に貼り付けられます。1つのプラグインのコピー、編集、取り消し用の行は、1つのワールドで合計 64 MiB までで、空きがなくなったものは `EDIT_STOPPED` でそこで止まります。範囲の確認は数がいくら多くても1マイクロ秒を大きく下回り、監視はブロックの変更ごとに少し時間がかかります。どのプラグインも監視していないワールドでは何も記録しません。
+`copy_area` は、近くても遠くても最大 268,435,456 ブロックの範囲を、ブロックエンティティのデータと、指定があればバイオームやエンティティも含めてコピーします。終わったら `read_edit` で行を読み、各ページを `paste` で好きなだけずらして貼り付けます。先に回転や選別をするなら `rows_in` を使います。編集やコピーが進んでいる間、そのワールドの絵画と額縁は壁がなくても落ちないので、壁より先に貼り付けられます。1つのプラグインのコピー、編集、取り消し用の行は、1つのワールドで合計 64 MiB までで、空きがなくなったものは `EDIT_STOPPED` でそこで止まります。`stream: true` の場合、64 バイトのページヘッダーと合わせて 1 MiB を超える行の手前でコピーが止まります。範囲の確認は数がいくら多くても1マイクロ秒を大きく下回り、監視はブロックの変更ごとに少し時間がかかります。どのプラグインも監視していないワールドでは何も記録しません。
 
 ある範囲を生成されたときの状態に戻すには、上の設定の `like` を使う `world_like` で一時的なワールドを開き、同じ範囲に `copy_area` を使います。行を動かさずに元のワールドへ貼り付け、`world_delete` で一時的なワールドを削除します。`dynamic_worlds` の権限が必要です。
 
@@ -373,6 +516,329 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+次の例は、チェスト付きのボート、トロッコ、額縁、防具立て、エンダーチェストから誰が何を取ったかを知らせます：
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{HeldChange, read_changes, watch_changes}
+
+@plugin(id: "carts")
+pub struct Carts {
+    watch: Watch
+    held: Held
+}
+
+@command("cartwatch")
+pub fn watch(ctx: RegionCtx) ! Text {
+    match start(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn start(ctx: RegionCtx) ! AbiError {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), held: true)
+}
+
+@command("carts")
+pub fn held(ctx: RegionCtx) ! Text {
+    match list(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn list(ctx: RegionCtx) ! AbiError {
+    let page = try read_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), most: 100)
+    for change in page.changes {
+        let was = HeldChange.of(change) else continue
+        if was.before.is_empty() { continue }
+        let who = page.causes[change.cause].actor else continue
+        try ctx.log(LOG_LEVEL_INFO, "{who.most} {who.least} changed slot {was.slot} of a {was.entity}")
+    }
+}
+```
+
+### コンテナにアイテムを戻す {#put-items-back-into-a-container}
+
+API 1.33 以降の `Edit.set_slot` は、近くても遠くても、コンテナのスロットを 1 つ設定し、残りには触れません。その時点でスロットにあるはずのものを `expect` に渡すと (何でもよければ `none`)、その後に誰かが使ったスロットはそのまま残り、競合として数えます。`undo_slot` は、`read_changes` が返した変更についてこれを行います。置き換えたものがまだあれば、スロットにあったもの、看板の文字、ジュークボックスのレコードを元に戻します。
+
+- スタックは、記録された変更と同じくスロットのない NBT で、何もなければ空です。
+- スロットはブロックエンティティ自身のものなので、ラージチェストは半分ごとに 0 から 26 です。
+- サーバーは、スロットが 1 つでも、コンテナの中身をすべて読み書きします。そのため各行は `rate` に、スロットごとに 1 ブロック、さらにコンテナのデータ 8 バイトごとに 1 ブロックとして数えます。データを持つブロック全体やエンティティを取り除く場合や設定する場合も同じです。中身の詰まったシュルカーボックスでいっぱいのチェストは、10,000 ブロックを超えることがあります。
+- ブロック自体は変わりません。ただし、模様入りの本棚、ジュークボックス、書見台は、何か入っているかどうかがステートに表れます。
+- 戦利品がまだ決まっていないコンテナは、すべてを競合として拒否します。サーバーが読み取れないアイテム、コンテナにないスロット、戦利品テーブルは `failed` に数え、元の中身はそのままです。そのため、戦利品が決まったチェストをもう一度空にはできますが、決まる前には戻せません。
+- 開いているメニューには、同じティックに新しいスタックが表示されます。先にスタックを取ったプレイヤーはそれを保持し、編集では競合になるので、何も増えません。
+- このような編集の取り消し用の行も、ほかと同じように読み取り、キューに入れます。
+
+取り消しをキューに入れる前に内容を確認するには、`rows_in` が返す各行で `row.slots()` を呼び出します。各 `SlotEdit` にはスロット番号、元に戻すスタック、現在入っているはずの内容が含まれます。スロット `-1` にはブロックエンティティのその他のデータが入ります。`stack` が空ならスロットを空にします。`expect` が `none` なら現在の内容を問わず、`some([])` なら空のスロットだけが対象です。ほかの種類の行では空のリストが返ります。
+
+`/guard_chests` は記録を始め、`/give_back` はその後に動かされたものを元に戻します。大きな編集の各部分は並行して進むので、何度も変わったスロットは 1 回だけ設定します：
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{CHANGE_DATA, CHANGE_SLOT, Change, Edit, read_changes, watch_changes}
+
+@plugin(id: "give_back", name: "Give back", version: "0.1.0")
+pub struct GiveBack {
+    use_it: UseIt
+    guard_chests: GuardChests
+    give_back: GiveBackCommand
+}
+
+@permission("give_back.use", default: Access.Op, level: 2)
+pub struct UseIt {}
+
+@command("guard_chests", requires: "give_back.use")
+pub fn guard_chests(ctx: GlobalCtx) -> Text ! Text {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")))
+    return Text.plain("Logging.")
+}
+
+@command("give_back", requires: "give_back.use")
+pub fn give_back_command(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    // What each slot held before the first of its changes and after the last.
+    var slots = LinkedMap<String, Change>()
+    var from = 0i64
+    loop {
+        // Reading on lets the server forget the page before.
+        let page = try read_changes(ctx, world, from: from)
+        if page.changes.is_empty() { break }
+        for change in page.changes {
+            // Not what this command put back earlier, or it would take that out again.
+            if page.causes[change.cause].plugin == "give_back" { continue }
+            if change.kind != CHANGE_SLOT and change.kind != CHANGE_DATA { continue }
+            let key = "{change.pos.x} {change.pos.y} {change.pos.z} {change.slot}"
+            var whole = change.copy()
+            if let first = slots.find(key) { whole.before = first.before.copy() }
+            slots.insert(key, whole)
+        }
+        from = page.next
+    }
+    var edit = Edit.new()
+    for (_, change) in slots { _ = try edit.undo_slot(change) }
+    if edit.len() > 0 { _ = try edit.queue(ctx, world) }
+    return Text.plain("Putting back {edit.len()} changes.")
+}
+```
+
+`action_audit`、`commands`、`permissions`、`world_write` を要求します。
+
+### コピーを反転・回転して貼り付ける {#paste-a-copy-mirrored-or-turned}
+
+API 1.34 以降、`paste` に `turn` を渡すと、サーバーが行を配置します。反転してから、ブロック `about` を中心に回転し、`by` だけ移動します。プラグインは、内容にかかわらず、読み取ったページをそのまま渡します。
+
+- `mirror` と `rotation` は [`blocks_transform`](#mirror-and-rotate-a-selection) と同じもので、`BLOCK_MIRROR_UPSIDE_DOWN` も使え、ブロックの向きも同じように変わります。チェストのアイテムと看板の文字は残ります。
+- 額縁と絵画は壁と一緒に、ほかのエンティティは乗っているものと一緒に回転します。上下を逆にしても、後者は立ったままで、ブロックの中での高さも変わりません。
+- ハチの `hive_pos` やエンドゲートウェイの `exit_portal` のように、データ内で別の場所を指す座標は元のままです。
+- `Turn {}` は行を移動するだけです。プラグインで各行を処理する、`turn` なしの `paste` より速くなります。
+- `Turn.place` はブロックの行き先を返します。貼り付ける範囲の角を求めるのに使えます。
+- バイオームは 1 辺 4 ブロックのセル単位です。回転したセルの角が別のセルの角に重なればぴったり合い、そうでなければ角が入るセルに移ります。
+- `Edit.turn` は、その後に `Edit` に加える行に同じことをします。行が想定するステートは、回転せず、渡したままの形で比較します。
+- ブロックがワールドの上や下に出る編集は、全体が `bad_argument` で拒否されます。
+
+`/copy_house` は範囲をコピーし、`/paste_house` は 90 度回転して、指定した場所に角を合わせて置きます：
+
+```calx
+import calcite.{BLOCK_ROTATION_CLOCKWISE_90, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, permission, plugin, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Turn, copy_area, paste, read_edit}
+
+@plugin(id: "house", name: "House", version: "0.1.0")
+pub struct House {
+    use_it: UseHouse
+    copied: Copied
+    copy_house: CopyHouse
+    paste_house: PasteHouse
+}
+
+@permission("house.use", default: Access.Op, level: 2)
+pub struct UseHouse {}
+
+@session(per: Owner.Global)
+pub struct Copied {
+    pub number: i64 = 0
+}
+
+@command("copy_house", requires: "house.use")
+pub fn copy_house(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = try copy_area(ctx, world, BlockPos { x: 0, y: 64, z: 0 }, BlockPos { x: 15, y: 79, z: 15 }, entities: true)
+    try (Copied { number: number }).put(ctx)
+    return Text.plain("Copying.")
+}
+
+@command("paste_house", requires: "house.use")
+pub fn paste_house(ctx: GlobalCtx, x: i32, y: i32, z: i32) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = (try Copied.of(ctx)).number
+    if (try read_edit(ctx, world, number)).phase != EDIT_DONE { return Text.plain("Copy it first, and wait until that's done.") }
+    let turn = Turn { rotation: BLOCK_ROTATION_CLOCKWISE_90, about: BlockPos { x: 0, y: 64, z: 0 } }
+    // The corner of the house then is where its south-west one goes.
+    let corner = turn.place(BlockPos { x: 0, y: 64, z: 15 })
+    var next = 0i64
+    loop {
+        let page = try read_edit(ctx, world, number, next, 65536)
+        if page.undo.is_empty() { break }
+        _ = try paste(ctx, world, page.undo, BlockPos { x: x - corner.x, y: y - corner.y, z: z - corner.z }, turn: some(turn))
+        next = page.next
+    }
+    return Text.plain("Pasting.")
+}
+```
+
+`commands`、`permissions`、`persistence`、`world_write` を要求します。
+
+### 広い範囲のブロックを置き換えて混ぜる {#replace-and-mix-blocks-in-a-large-area}
+
+API 1.32 以降の `Edit.fill_box` は、大きさにかかわらず編集の 1 行なので、10 ブロックでも 1,000 万ブロックでもプラグインの作業は同じです。`states` は置き換えてよいブロック、`mix` は代わりに置くブロックで、サーバーがブロックごとに選びます。
+
+- `states` にはステート ID の範囲を渡します。`states_of` は、向きにかかわらずブロックのステートを返します。`except: true` を付けると、それら以外のすべてのステートになります。
+- 対象から外れたブロックはそのままで、競合にはなりませんが、`rate` には数えます。`rate` は、ワールド内のすべての編集を合わせて 1 ティックに最大 65,536 ブロックです。100 × 100 × 100 ブロックのボックスには少なくとも 16 ティックかかります。
+- `mix` には、ステートとそれぞれの重みを渡します。同じ混合とシードなら同じ場所はいつも同じブロックになるので、範囲を分けて行うことも、やり直すこともできます。
+- `states` と `mix` が返すものは、呼び出した `Edit` の中で、その後に加えるブロック、線、ボックスにだけ使えます。1 つの編集で使えるのは、それぞれ最大 64 個です。
+- 1 行のボックスは最大 268,435,456 ブロックで、それより大きいものは `fill_box` が分割します。
+- 混合の取り消しには 1 ブロックあたり約 24 バイト必要なので、280 万ブロックを超えると 64 MiB に達します。`stream: true` でキューに入れて、下に示すように実行中に行を読み取るか、`undo: false` を使ってください。
+
+`/weather_walls` は、範囲内の石を古びて見える混合に変え、ほかはすべてそのままにします：
+
+```calx
+import calcite.{BlockPos, GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{Edit, states_of}
+
+@plugin(id: "weathering", name: "Weathering", version: "0.1.0")
+pub struct Weathering {
+    use_it: UseWeathering
+    weather: WeatherWalls
+}
+
+@permission("weathering.use", default: Access.Op, level: 2)
+pub struct UseWeathering {}
+
+@command("weather_walls", requires: "weathering.use")
+pub fn weather_walls(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let whole = try ctx.block_state_resolve(String("minecraft:stone_bricks"))
+    let cracked = try ctx.block_state_resolve(String("minecraft:cracked_stone_bricks"))
+    let mossy = try ctx.block_state_resolve(String("minecraft:mossy_stone_bricks"))
+    var edit = Edit.new()
+    let stone = try edit.states([try states_of(ctx, String("minecraft:stone")), try states_of(ctx, String("minecraft:stone_bricks"))])
+    let old = try edit.mix([(whole, 6), (cracked, 3), (mossy, 1)], seed: 42)
+    edit.fill_box(BlockPos { x: 0, y: 60, z: 0 }, BlockPos { x: 199, y: 99, z: 199 }, old, expect: some(stone))
+    _ = try edit.queue(ctx, world, rate: 16384)
+    return Text.plain("Weathering {edit.len()} blocks.")
+}
+```
+
+`commands`、`permissions`、`world_write` を要求します。
+
+### クラッシュ後も編集の取り消しを残す {#keep-an-edits-undo-through-a-crash}
+
+編集が終わってから行を読む場合、その前にサーバーが停止またはクラッシュすると行は失われ、変更済みのブロックは残ります。API 1.31 以降、`stream: true` で編集をキューに入れると、`read_edit` は実行中に行を返します。毎ティック読み取り、同じ呼び出しの中で各ページを `save_rows` で保存してください。ブロックは `@every` と `tick_start` の実行より前に変わり、レスキュージャーナルは 1 ティックのブロックとレコードをまとめて保存するので、強制終了されたサーバーは、両方があるか、どちらもない状態で戻ります。通常の停止でも両方を保存します。
+
+- `stream` の行は、ブロックが変わった順に届きます。取り消すときは最後のページから始め、各ページを `last_first` で逆順にし、前のページの編集が終わってからキューに入れます。
+- `next` から続きを読むと、それより前の行を受け取ったことがサーバーに伝わり、サーバーはそれを破棄します。64 MiB のうちその分が空くので、取り消し用の行はどれだけ多くても収まります。キューに入れた行は、処理が済むまで引き続き数えます。まだ残っている行より前から読もうとすると行は返らず、`next` は残っている最初の行になります。
+- プラグインが保存していない行は、サーバーの停止やクラッシュで失われます。最後のティックの呼び出しが失敗した場合や、[時間切れ](capabilities-and-budgets.md)で飛ばされたり止められたりした場合は、そのティックの行も同じです。誰も読まなければ、編集はほかと同じく 64 MiB で止まり、プラグインが無効になったときも止まります。
+- ページの読み取りと保存にはプラグインの時間を使います。サーバーの所有者が増やさない限り、1 ティックに 10 ミリ秒です。1 分間に 5 回超えたプラグインは無効になり、`stream` の編集はそこで止まります。隣と違うブロックは 1 つずつ別の行になるので、そのような編集の `rate` は 8,192 以下にしてください。
+- 誰もいなくてサーバーが一時停止している間は、どのプラグインも動かないので、`stream` の編集は待機します。
+- 2 つの保存の順序は、既定で有効なレスキュージャーナルによって守られます。`rescue-journal=false` では、クラッシュ後にブロックだけが残り、行が失われることがあります。
+- ワールドのレコードはすべて 1 つのファイルで、どれかが変わるたびに書き直されます。行が数 MiB を超える場合は、各ページを 1 つずつ[ファイル](async-io.md)にも書き込み、`@io` が書き込みの完了を知らせてから `forget_rows` を使ってください。その前には使わないでください。
+
+編集の番号は、サーバーが停止するまでしか使えません。番号は `@session` のレコードに、取り消しに必要なものは保存されるレコードに入れてください。
+
+`/pave` は床を敷いて元のブロックを残し、`/unpave` は元に戻します。`/pave` の途中でクラッシュした後でも使えます：
+
+```calx
+import calcite.{AbiError, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, every, permission, plugin, save, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Edit, forget_rows, last_first, queue_rows, read_edit, save_rows, saved_rows}
+
+@plugin(id: "paver", name: "Paver", version: "0.1.0")
+pub struct Paver {
+    use_paver: UsePaver
+    kept: Kept
+    work: Work
+    pave: Pave
+    unpave: Unpave
+    go_on: GoOn
+}
+
+@permission("paver.use", default: Access.Op, level: 2)
+pub struct UsePaver {}
+
+// How many pages undo the floor.
+@save(per: Owner.Global)
+pub struct Kept {
+    pub pages: i32 = 0
+}
+
+// The edit that's running, and the next of its rows to keep.
+@session(per: Owner.Global)
+pub struct Work {
+    pub edit: i64 = 0
+    pub next: i64 = 0
+    pub undoing: bool = false
+}
+
+@command("pave", requires: "paver.use")
+pub fn pave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).undoing or (try Work.of(ctx)).edit != 0 or (try Kept.of(ctx)).pages > 0 { fail Text.plain("Use /unpave first.") }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let stone = try ctx.block_state_resolve(String("minecraft:smooth_stone"))
+    var floor = Edit.new()
+    floor.fill(BlockPos { x: 0, y: 80, z: 0 }, BlockPos { x: 255, y: 80, z: 255 }, stone)
+    let numbers = try floor.queue(ctx, world, rate: 2048, stream: true)
+    try (Work { edit: numbers[0] }).put(ctx)
+    return Text.plain("Paving.")
+}
+
+@command("unpave", requires: "paver.use")
+pub fn unpave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).edit != 0 { fail Text.plain("Wait until it's done.") }
+    try (Work { undoing: true }).put(ctx)
+    return Text.plain("Putting it back.")
+}
+
+@every(ticks: 1)
+pub fn go_on(ctx: GlobalCtx) ! AbiError {
+    var work = try Work.of(ctx)
+    var kept = try Kept.of(ctx)
+    if work.edit == 0 and not work.undoing { return }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    if work.undoing {
+        if work.edit != 0 and (try read_edit(ctx, world, work.edit)).phase < EDIT_DONE { return }
+        if work.edit != 0 {
+            kept.pages -= 1
+            try forget_rows(ctx, world, "floor {kept.pages}")
+            try kept.put(ctx)
+        }
+        work.edit = 0
+        if kept.pages == 0 {
+            work.undoing = false
+        } else {
+            let rows = try saved_rows(ctx, world, "floor {kept.pages - 1}")
+            work.edit = try queue_rows(ctx, world, try last_first(rows))
+        }
+    } else {
+        let page = try read_edit(ctx, world, work.edit, work.next, 65536)
+        if not page.undo.is_empty() {
+            try save_rows(ctx, world, "floor {kept.pages}", page.undo)
+            kept.pages += 1
+            try kept.put(ctx)
+            work.next = page.next
+        } else if page.phase >= EDIT_DONE {
+            work.edit = 0
+        }
+    }
+    try work.put(ctx)
+}
+```
+
+`commands`、`permissions`、`persistence`、`world_write` を要求します。
+
 ## チャンク {#chunks}
 
 | 呼び出し | 動作 | 失敗するステータス |
@@ -389,6 +855,7 @@ fn list(ctx: RegionCtx) ! AbiError {
 `blocks_transform(box, states, mirror, rotation)` は、`blocks_read` がボックスについて返したバイト列を受け取り、反転してから回転し、`blocks_write` に渡すバイト列を返します。階段やドアなどは、バニラの構造物と同じように、ボックスと一緒に向きが変わります。ブロックは変更しません。ブロックエンティティとエンティティはバイト列に含まれないので、チェストは空になります。
 
 - `mirror` は `BLOCK_MIRROR_NONE`、`BLOCK_MIRROR_LEFT_RIGHT`、`BLOCK_MIRROR_FRONT_BACK` のいずれか、`rotation` は `BLOCK_ROTATION_NONE`、`BLOCK_ROTATION_CLOCKWISE_90`、`BLOCK_ROTATION_CLOCKWISE_180`、`BLOCK_ROTATION_COUNTERCLOCKWISE_90` のいずれかです。
+- `BLOCK_MIRROR_UPSIDE_DOWN` はボックスの上下を逆にし、`BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT` と `BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK` はさらに横方向にも反転します。ハーフブロック、階段、トラップドア、ドア、背の高い植物、鍾乳石、鐘、ランタン、自動作業台、ジグソーブロック、ボタン、レバー、砥石、上か下を向くものは一緒に上下が変わり、キノコブロック、コーラスプラント、ヒカリゴケなどの上下の面も変わります。レール、ツタ、松明、ホッパーのようにそのようなステートのないブロックは元のままで、行き先にとどまれないブロックは、ブロック更新ありで書き込むと通常どおり壊れます。この 3 つは API 1.34 以降のものです。古いサーバーは `bad_argument` を返します。
 - `box` は大きさだけが使われ、最大 4,096 ブロックです。90 度回転すると X と Z の大きさが入れ替わるので、書き込むボックスでも入れ替えてください。
 - ボックス、バイト数、ステート、反転、回転のいずれかが正しくなければ `bad_argument`、リージョンの外では `wrong_phase` で失敗します。
 

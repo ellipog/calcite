@@ -9,12 +9,12 @@ Calcite is a server for Minecraft: Java Edition 26.4.1, written from scratch in 
 
 [Download](https://calcitemc.com/download) · [Documentation](https://calcitemc.com/docs) · [Plugin store](https://calcitemc.com/plugins) · [Discord](https://calcitemc.com/discord)
 
-English · [简体中文](docs/i18n/README.zh-CN.md) · [日本語](docs/i18n/README.ja.md) · [Español](docs/i18n/README.es.md) · [Português](docs/i18n/README.pt-BR.md) · [Norsk](docs/i18n/README.nb.md) · [Svenska](docs/i18n/README.sv.md)
+English · [简体中文](docs/i18n/README.zh-CN.md) · [日本語](docs/i18n/README.ja.md) · [Español](docs/i18n/README.es.md) · [Português](docs/i18n/README.pt-BR.md) · [Norsk](docs/i18n/README.nb.md) · [Svenska](docs/i18n/README.sv.md) · [Deutsch](docs/i18n/README.de.md) · [Polski](docs/i18n/README.pl.md)
 
 ## What works
 
 - **Survival:** mobs, combat, redstone, farming, trading, enchanting, raids, the Nether, the End and the bosses, as in vanilla.
-- **Worlds:** the same terrain as vanilla from the same seed. A world can move from vanilla to Calcite and back.
+- **Worlds:** the same terrain as vanilla from the same seed. A world can [move from vanilla to Calcite and back](docs/guide/vanilla.md#moving-a-world). Back it up first.
 - **Commands and data packs:** vanilla's commands, and data packs with functions, recipes, loot tables and world generation.
 - **Accounts and chat:** online mode with Mojang accounts, signed chat and Velocity proxies.
 - **Restarts:** players stay connected while the server restarts or moves to a new build, on Linux and macOS.
@@ -24,10 +24,9 @@ English · [简体中文](docs/i18n/README.zh-CN.md) · [日本語](docs/i18n/RE
 
 ## Limits
 
-- **There's no stable release yet**, only nightly builds. Back up a world before you open it with one.
-- **One thread ticks every entity**, as in vanilla. Generating, lighting, loading and saving chunks, and encoding and compressing packets, happen on other threads. With three processors or more, so do natural spawning, random ticks, rain and snow where players are far apart.
+- **One thread ticks every entity**, as in vanilla. Generating, lighting, loading and saving chunks, and encoding and compressing packets, happen on other threads. With three processors or more, so do natural spawning, random ticks, rain and snow where players are far apart. [`parallel-regions=false`](docs/guide/configuration.md#multithreading) keeps those four on one thread too.
 - **Plugins and mods for other servers don't run on Calcite.** That includes Bukkit, Spigot and Paper plugins, and Fabric, Forge and NeoForge mods.
-- **The plugin API isn't finished.** A few of its events and functions [don't work yet](plugins/api/HOST_API.md#status), and more can be added before the first release.
+- **A few of the plugin API's events and functions [don't work yet](plugins/api/HOST_API.md#status).** A plugin made for Calcite 1.0 goes on working in every 1.x.
 - **On Windows** a restart makes every player reconnect, and a server that crashes stays down until you start it again.
 
 ## Run a server
@@ -46,7 +45,19 @@ On Linux:
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-[Playing with friends](docs/guide/friends.md) says how others join. The steps below do the same by hand.
+The installer uses nightlies unless you pick stable releases. A nightly is built each night from the newest changes. A stable release is for you if you'd rather have a build that has only had fixes for a while than the newest features. To install one, use the first of these commands on Windows or the second on Linux:
+
+```powershell
+irm https://calcitemc.com/install-stable.ps1 | iex
+```
+
+```sh
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
+```
+
+A server can [switch between the two](docs/guide/start.md#nightlies-and-stable-releases) later.
+
+[Hosting a server for friends](docs/guide/friends.md) says how others join. The steps below do the same by hand.
 
 `eula=true` in these commands means you agree to [Minecraft's EULA](https://aka.ms/MinecraftEULA).
 
@@ -78,6 +89,8 @@ docker run -d -it --name calcite -p 25565:25565 \
   -v calcite-data:/data -e EULA=true --stop-timeout 60 \
   ghcr.io/ellipog/calcite:nightly
 ```
+
+These get the newest nightly. For the newest stable release, download from `https://calcitemc.com/download/archive/release/` instead of `https://calcitemc.com/download/archive/`, or use the Docker image `ghcr.io/ellipog/calcite:latest`.
 
 The first start downloads a few megabytes of game data from Mojang and makes a new world. When the server is ready it prints this, and you can join it at `localhost`:
 
@@ -165,7 +178,7 @@ Calcite is meant to do what vanilla does wherever a player, a farm or a data pac
 
 ## Documentation
 
-**Run a server:** [Getting started](docs/guide/start.md) · [Playing with friends](docs/guide/friends.md) · [Configuration](docs/guide/configuration.md) · [Docker and hosting panels](docs/guide/docker.md) · [Restarts, crashes and hosting](docs/hosting.md) · [Pregenerating chunks](docs/pregen.md) · [Behind a proxy](docs/guide/proxies.md) · [The console](docs/guide/console.md) · [Profiling](docs/guide/profiling.md) · [Recording and replay](docs/guide/recording.md) · [Worlds and vanilla](docs/guide/vanilla.md) · [Maps of worlds and generators](docs/guide/maps.md)
+**Run a server:** [Getting started](docs/guide/start.md) · [Hosting a server for friends](docs/guide/friends.md) · [Moving from vanilla or Paper](docs/guide/vanilla.md) · [Configuration](docs/guide/configuration.md) · [Minecraft server in Docker](docs/guide/docker.md) · [Pterodactyl and Pelican egg](docs/guide/pterodactyl.md) · [Restarts, crashes and hosting](docs/hosting.md) · [How to fix server lag](docs/guide/lag.md) · [Profiling server lag](docs/guide/profiling.md) · [How to pregenerate chunks](docs/pregen.md) · [Behind a proxy](docs/guide/proxies.md) · [The console](docs/guide/console.md) · [Recording and replay](docs/guide/recording.md) · [Maps of worlds and generators](docs/guide/maps.md)
 
 **Write plugins:** [Your first plugin](docs/plugins/first-plugin.md) · [Plugin API, with every guide](plugins/api/HOST_API.md) · [API reference](docs/plugins/api/README.md) · [Packaging](docs/plugins/packaging.md) · [WebAssembly](docs/plugins/wasm.md) · [Testing](docs/plugins/testing.md) · [Samples](plugins/samples/README.md)
 

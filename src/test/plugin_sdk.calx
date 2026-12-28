@@ -6,16 +6,20 @@
 /// functions, stored records come back through their versions, `@was` names and `@migrate`, the
 /// targets a call is matched by are read once (CAL-2132), and the command specs it sends read as
 /// the host reads them (`plugin.commands`). `@override` limits a claim to the ops the host can
-/// (CAL-2717).
+/// (CAL-2717). A plugin built for a newer server keeps an `optional` handler of an event this one
+/// doesn't have from stopping its load (CAL-3404).
 module test.plugin_sdk
 
 import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_FLUID_RULES, PROVIDER_LOOT, PROVIDER_PATHFINDING, PROVIDER_SPAWNING, PROVIDER_TRADES, PROVIDER_WORLDGEN}
+import plugin.abi_v1.{ABI_MINOR, STATUS_BAD_ARGUMENT, event_info}
+import plugin.bundle.{native_ext}
 import plugin.commands.{CommandSpec}
 import plugin.host.{CLAIM_OPS, named_claim_ops}
-import std.env.{os, script}
-import std.fs.{current_dir, is_file, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import plugin.loader.{Notice, PluginHost, Problem, Settings}
+import std.env.{os, script, variable}
+import std.fs.{copy_dir_all, current_dir, is_file, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
 import std.path
-import std.process.{Command, Output}
+import std.process.{Command, Output, current_exe}
 import test.support.plugin_compiler.{has_wasm_ld, test_calx}
 
 fn check(good: bool, what: String) {
@@ -1422,13 +1426,84 @@ fn runs(calx: String, sdk: String, scratch: String) {
     check(n == 5, "five specs: sethome, home and its alias h, homes and homecount: {n}")
 }
 
+// The folder of the plugins `older_server` built, for the child process that loads them.
+const OLDER: str = "CALCITE_TEST_OLDER_SERVER_DIR"
+
+// Two plugins built with the SDK of a newer server, which has an event `next_event` that this one
+// doesn't: `asks` handles it with `optional`, `needs` without.
+fn older_server(calx: String, sdk: String, scratch: String) {
+    let next = path.join(scratch.copy(), "next_sdk").replace("\\", "/")
+    copy_dir_all(sdk, next.copy())!
+    var id = 0u32
+    while event_info(id) != none { id += 1 }
+    let edits: List<(str, str, String)> = [
+        ("event_scopes.calx", "        \"status_ping\" => ", String("        \"next_event\" => some(EventScopes \{ contexts: [\"GlobalCtx\"], cancellable: false \}),\n")),
+        ("calcite.calx", "pub const EVENT_STATUS_PING: u32 = 0\n", "pub const EVENT_NEXT_EVENT: u32 = {id}\n"),
+    ]
+    for (file, before, added) in edits {
+        let at = path.join(next.copy(), file)
+        let parts = (read_text(at.copy())! ?? panic("not text")).split(before)
+        check(parts.len() == 2, "one place for the new event in {file}")
+        write_text(at, "{parts[0]}{added}{before}{parts[1]}")!
+    }
+    let dir = path.join(scratch.copy(), "older")
+    make_dir_all(path.join(dir.copy(), "plugins"))!
+    for (name, optional) in [("asks", ", optional: true"), ("needs", "")] {
+        let p = sdk_package(scratch.copy(), next.copy(), name, false)
+        write_text(path.join(p.copy(), "{name}.calx"), String(#"
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@on("next_event"OPTIONAL)
+pub fn on_next(ctx: GlobalCtx, _e: Event) ! AbiError {
+    try ctx.log(2, "next")
+}
+
+@on("tick_end")
+pub fn on_end(ctx: GlobalCtx, _e: Event) ! AbiError {
+    try ctx.log(2, "end")
+}
+
+@plugin(id: "NAME")
+pub struct Newest {
+    on_next: OnNext
+    on_end: OnEnd
+}
+"#).replace("OPTIONAL", optional).replace("NAME", name))!
+        let lib = path.join(dir.copy(), "plugins/{name}.{native_ext()}")
+        let built = run(calx.copy(), [String("build"), String("--plugin"), "{name}.calx", String("-o"), lib], p)
+        check(built.status.success(), "{name} builds with the newer SDK:\n{built.text()}{built.error_text()}")
+        write_text(path.join(dir.copy(), "plugins/{name}.toml"), "id = \"{name}\"\nversion = \"1.0.0\"\napi_version = \"1.{ABI_MINOR + 1}\"\ncapabilities = [\"events\"]\n")!
+    }
+    // Windows keeps a library mapped till the process that loaded it exits.
+    let child = Command.new(current_exe()).arg("plugin_sdk").env(OLDER, dir).output()!
+    check(child.status.success(), "{child.text()}{child.error_text()}")
+}
+
+fn on_older_server(dir: String) {
+    let s = Settings { dir: path.join(dir.copy(), "plugins"), cache: path.join(dir.copy(), "cache"), reports: path.join(dir.copy(), "reports"), trusted: ["asks", "needs"] }
+    var host = PluginHost.start(s, [])
+    var refused = List<(String, Problem)>()
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { refused.push((id.copy(), problem.copy())) }
+    }
+    check(host.load_order == [String("asks")], "the plugin that can do without the event loads: {host.load_order}")
+    check(refused == [(String("needs"), Problem.Newer(ABI_MINOR + 1, Box(Problem.OnLoad(STATUS_BAD_ARGUMENT))))], "the one that can't is refused, with the version it's made for")
+}
+
 pub fn main() {
+    if let dir = variable(OLDER) {
+        on_older_server(dir)
+        return
+    }
     if let calx = test_calx() {
         let root = repo_root()
         let sdk = path.join(root.copy(), "plugins/sdk").replace("\\", "/")
         let scratch = temp_dir()!
         builds(calx.copy(), sdk.copy(), scratch.copy())
         refusals(calx.copy(), sdk.copy(), scratch.copy())
+        older_server(calx.copy(), sdk.copy(), scratch.copy())
         runs(calx, sdk, scratch.copy())
         remove_dir_all(scratch)!
     }

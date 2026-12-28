@@ -239,7 +239,7 @@ Ett anrop som får panik eller gör slut på sin budget stoppas, och instansens 
 
 Ett anrop som returnerar en negativ status är också en krasch, men minnet frigörs inte: samma instans får `start`, `chunk_load` och resten igen. Rensa därför allt vid `start`, annars finns varje blockentitet där två gånger. Bäst är att aldrig returnera en negativ status. Logga felet och returnera 0, som exemplet gör.
 
-Efter 5 krascher på 60 sekunder [stängs](capabilities-and-budgets.md#faults) pluginen av tills servern startas om. Dess instans får då varken `save` eller `stop`, eftersom dess anrop inte längre körs: det som den inte hade skrivit i blockentiteter, entiteter eller poster går förlorat. Dess block är kvar och gör ingenting.
+Efter 5 krascher på 60 sekunder [stängs](capabilities-and-budgets.md#faults) pluginen av tills servern startas om. Dess instans får då varken `save` eller `stop`, eftersom dess anrop inte längre körs: det som den inte hade skrivit i blockentiteter, entiteter eller poster går förlorat. Dess block är kvar och gör ingenting. Dess entiteter är också kvar, men de av en typ som `live_entity_spawn_data` har använts för skickas inte längre till klienter som har dess mod, om de inte redan har dem eller innehållet gavs utan `when_seen` sedan entiteten laddades.
 
 ## Vad en ändring sätter igång {#what-a-change-sets-off}
 

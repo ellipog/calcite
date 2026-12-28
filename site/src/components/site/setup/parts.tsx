@@ -9,7 +9,7 @@ import { useLocale } from '@/components/locale-provider';
 import { Button } from '@/components/ui/button';
 import { Segmented } from '@/components/ui/form';
 import { cn } from '@/lib/cn';
-import { runs, type Run, type Setup } from '@/lib/setup/settings';
+import { motdRuns, type Run, type Setup } from '@/lib/setup/settings';
 
 /** A player's face, the skin's front square and its hat over it, cut out with CSS so the skin
  *  needn't be read across origins. Blank dots with no skin. */
@@ -33,10 +33,10 @@ export function Face({ skin, size = 32, className }: { skin?: string | null; siz
 const GLYPHS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
 const scramble = (t: string) => t.replace(/\S/g, () => GLYPHS[Math.floor(Math.random() * GLYPHS.length)]);
 
-function Line({ text, tick }: { text: string; tick: number }) {
+function Line({ runs, tick }: { runs: Run[]; tick: number }) {
 	return (
 		<div className="h-[18px] overflow-hidden whitespace-pre" data-tick={tick}>
-			{runs(text).map((r: Run, i) => (
+			{runs.map((r, i) => (
 				<span
 					key={i}
 					style={{
@@ -70,6 +70,7 @@ export function ServerRow({ s, icon }: { s: Setup; icon: string | null }) {
 	const { dict } = useLocale();
 	// obfuscated text changes a few times a second, as the game's does
 	const moving = /[&§]k/i.test(s.motd.join(''));
+	const [first, second] = motdRuns(s.motd);
 	const [tick, setTick] = useState(0);
 	useEffect(() => {
 		if (!moving || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
@@ -77,7 +78,7 @@ export function ServerRow({ s, icon }: { s: Setup; icon: string | null }) {
 		return () => clearInterval(id);
 	}, [moving]);
 	return (
-		<div className="flex gap-3 bg-ink p-2 font-mono text-[14px] leading-[18px] text-paper" aria-label={dict.setup.preview.serverListAria}>
+		<div className="flex min-w-0 gap-3 bg-ink p-2 font-mono text-[14px] leading-[18px] text-paper" aria-label={dict.setup.preview.serverListAria}>
 			{icon ? (
 				// eslint-disable-next-line @next/next/no-img-element -- a blob URL, made in the browser
 				<img src={icon} width={64} height={64} alt="" className="size-16 flex-none [image-rendering:pixelated]" />
@@ -92,8 +93,8 @@ export function ServerRow({ s, icon }: { s: Setup; icon: string | null }) {
 						<Bars />
 					</span>
 				</div>
-				<Line text={s.motd[0]} tick={tick} />
-				<Line text={s.motd[1]} tick={tick} />
+				<Line runs={first} tick={tick} />
+				<Line runs={second} tick={tick} />
 			</div>
 		</div>
 	);

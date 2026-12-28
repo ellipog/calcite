@@ -52,6 +52,8 @@ permissions = "ranks"
 
 Et eksplisitt valg for en dimensjon går foran valget for `*`. Hvis du velger en plugin som ikke har registrert seg, logges og ignoreres valget.
 
+En `"worldgen"`-registrering som alt har erstattet en del av chunkene i en verden, går foran en med høyere prioritet. Velger `plugins/overrides.toml` en annen der, starter ikke serveren før verdenens liste over generatorer er tømt. Se [Verdensgenerering](worldgen.md).
+
 ## Kall {#calls}
 
 | Kall | Returnerer | Mulige feil |
@@ -482,7 +484,7 @@ Den spør ikke om disse trekningene:
 - En tabell som er skrevet direkte på stedet, og itemet en vault viser fram.
 - Det en [live-instans](live-instance.md) trekker eller dreper i sine egne kall.
 
-Registrering av en vanilla-tabell under `blocks/`, `chests/`, `barrels/`, `dispensers/` eller `pots/` gir feilen `unsupported`, bortsett fra vault-belønningene `minecraft:chests/trial_chambers/reward` og `minecraft:chests/trial_chambers/reward_ominous`. Serveren kan ikke vite hvor en datapakke trekker fra sine egne tabeller, så en registrering for en av dem lastes inn selv om serveren aldri spør om den.
+Registrering av en vanilla-tabell under `blocks/`, `chests/`, `barrels/`, `dispensers/` eller `pots/` gir feilen `unsupported`, bortsett fra vault-belønningene `minecraft:chests/trial_chambers/reward` og `minecraft:chests/trial_chambers/reward_ominous`. Serveren kan ikke vite hvor en datapack trekker fra sine egne tabeller, så en registrering for en av dem lastes inn selv om serveren aldri spør om den.
 
 ## Handel {#trades}
 

@@ -3,7 +3,7 @@
 /// 1..4-bit linear, 5..8-bit hashmap, >8-bit global), and 1 × 1 × 1 per-block `Chunk.fill_biomes`.
 module test.biome_palette
 
-import std.palette.{Error, Packed, PalettedContainer, Strategy}
+import std.palette.{BitStorage, Error, Packed, PalettedContainer, Strategy}
 import world.biome_palette.{BIOME_ENTRIES, BiomeContainer, biome_index}
 import world.chunk.{BlockStates, Chunk, Section}
 
@@ -199,6 +199,114 @@ fn test_from_values_and_helpers() {
     }
 }
 
+fn test_unpack_entries() {
+    // A single biome ignores extra data and stays inline until the first edit.
+    var single = BiomeContainer.unpack(67, Packed { palette: [66], data: some([-1i64]) })!
+    check_eq_i32(single.bits(), 0, "unpack a single biome")
+    check(single.pack_preserving().data == none, "omit unused data on save")
+    check_eq_u32(single.get_and_set_at(BIOME_ENTRIES - 1, 11), 66, "edit a single biome")
+    check(single.pack_preserving().palette == [66u32, 11u32], "grow a single biome palette")
+
+    // Keep the second copy of 7 at index 2, but use its first index for new writes.
+    var data = BitStorage.new(2, BIOME_ENTRIES)
+    data.set(0, 2)
+    data.set(1, 1)
+    var repeated = BiomeContainer.unpack(67, Packed { palette: [7, 10, 7], data: some(data.longs()) })!
+    check_eq_u32(repeated.get_and_set_at(1, 7), 10, "read the original index")
+    repeated.set_at(2, 22)
+    data.set(1, 0)
+    data.set(2, 3)
+    let expected = Packed { palette: [7, 10, 7, 22], data: some(data.longs()) }
+    check(repeated.pack_preserving() == expected, "preserve repeated entries and their indices")
+
+    // An edit can grow the last linear palette into a hashed one.
+    var entries = List<u32>()
+    var indices = BitStorage.new(4, BIOME_ENTRIES)
+    for i in 0u32..16 {
+        entries.push(31 - i)
+        indices.set(usize(i), i)
+    }
+    var full = BiomeContainer.unpack(67, Packed { palette: entries.copy(), data: some(indices.longs()) })!
+    full.set_at(16, 4)
+    entries.push(4)
+    check_eq_i32(full.bits(), 5, "add the seventeenth biome")
+    var loaded = BiomeContainer.unpack(67, full.pack_preserving())!
+    loaded.set_at(17, 4)
+    check(loaded.pack_preserving().palette == entries, "find an existing entry after a hashed palette loads")
+    check_eq_u32(loaded.get_at(17), 4, "reuse the seventeenth biome")
+}
+
+fn test_packed_limits() {
+    // Just over half full, so the first invalid index differs from the last
+    // valid one in the low bit. Nine bits switches disk reads to global IDs.
+    for bits in 2..10 {
+        let count = (1u32 << (bits - 1)) + 1
+        var palette = List<u32>()
+        for n in 0u32..count {
+            palette.push(count - 1 - n)
+        }
+        let per = usize.wrap(64 / bits)
+        var data = BitStorage.new(bits, BIOME_ENTRIES)
+        data.fill(count - 1)
+        var longs = data.longs()
+        let used = BIOME_ENTRIES % per
+        if used != 0 {
+            let last = longs.len() - 1
+            longs[last] |= -1i64 << (i32.wrap(used) * bits)
+        }
+        let valid = BiomeContainer.unpack(513, Packed { palette: palette.copy(), data: some(longs) })!
+        check_eq_u32(valid.get_at(BIOME_ENTRIES - 1), 0, "ignore unused slots in the last word")
+        data.set(BIOME_ENTRIES - 1, count)
+        for bad in [0usize, per - 1, per, BIOME_ENTRIES - 1] {
+            data.set(bad, count)
+            match BiomeContainer.unpack(513, Packed { palette: palette.copy(), data: some(data.longs()) }) {
+                err(Error.Index { at, index }) => check(at == bad and index == count, "report first bad index"),
+                _ => panic("accepted an out-of-range index at {bad} in a {bits}-bit palette"),
+            }
+            data.set(bad, count - 1)
+        }
+    }
+
+    // A wire palette can use more bits than it needs. Its limit can lie in
+    // the lower half of a slot, even though disk palettes always fit tightly.
+    var wire: List<u8> = [4, 3, 1, 2, 3]
+    for _ in 0..2048 { wire.push(0x22u8) }
+    for v in [3u8, 8u8, 15u8] {
+        wire[12] = u8.wrap(u32(v) << 4) | 2u8
+        var pos = 0usize
+        match BiomeContainer.read(67, wire, mut pos) {
+            err(e) => check(e == "biome palette index {v} out of range at 1", "wire index and position"),
+            _ => panic("accepted an out-of-range wire index"),
+        }
+        check_eq_usize(pos, wire.len(), "invalid wire consumes the container")
+    }
+    // A one-bit palette with one entry has its limit exactly at the high bit.
+    var narrow: List<u8> = [1, 1, 3]
+    for _ in 0..512 { narrow.push(0u8) }
+    narrow[narrow.len() - 8] = 0x80u8
+    var at = 0usize
+    match BiomeContainer.read(67, narrow, mut at) {
+        err(e) => check(e == "biome palette index 1 out of range at 4095", "last bit in a one-entry palette"),
+        _ => panic("accepted a missing palette entry"),
+    }
+    // In global mode the registry size bounds the ID, even for 32-bit slots.
+    var global_wire: List<u8> = [32]
+    for _ in 0..2048 {
+        for b in [255u8, 255u8, 255u8, 254u8, 0u8, 0u8, 0u8, 0u8] {
+            global_wire.push(b)
+        }
+    }
+    var pos = 0usize
+    let wide = BiomeContainer.read(u32.MAX, global_wire, mut pos)!
+    check_eq_u32(wide.get_at(1), u32.MAX - 1, "largest valid global ID")
+    global_wire[4] = 255u8
+    pos = 0
+    match BiomeContainer.read(u32.MAX, global_wire, mut pos) {
+        err(e) => check(e == "global biome id 4294967295 out of range at 1", "global wire index and position"),
+        _ => panic("accepted an out-of-range global ID"),
+    }
+}
+
 fn test_chunk_per_block_fillbiome_and_noise_biomes() {
     let table = BlockStates.new([1], [1], 67)
     var chunk = Chunk.new(table, -64, 4, 0)
@@ -251,6 +359,8 @@ pub fn main() {
     check(pos == 2, "oversized biome palette read past its count")
     test_all_tiers()
     test_from_values_and_helpers()
+    test_unpack_entries()
+    test_packed_limits()
     test_chunk_per_block_fillbiome_and_noise_biomes()
     test_append_biome_to_loaded_chunk()
     println("ok")

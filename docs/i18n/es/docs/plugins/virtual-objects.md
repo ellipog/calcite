@@ -237,6 +237,6 @@ Un reinicio en caliente conserva cada objeto salvo los diálogos, con su handle 
 
 Un jugador que se va no ve nada al volver a entrar. Muéstrale los objetos otra vez.
 
-Una pantalla de contenedor sin ningún bloque detrás es `inventory_open_virtual`, en [Inventarios](inventories.md). `player_set_prefix`, en [Jugadores](players.md), también usa la capacidad `virtual`.
+Una pantalla de contenedor sin ningún bloque detrás es `inventory_open_virtual`, en [Inventarios](inventories.md). `player_set_prefix` y `player_set_suffix`, en [Jugadores](players.md), también usan la capacidad `virtual`.
 
 Referencia (en inglés): [virtual](../../../../../docs/plugins/api/virtual.md).

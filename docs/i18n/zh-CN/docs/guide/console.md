@@ -57,17 +57,18 @@ Calcite 额外提供的专用命令如下，列在原版命令之后。`gmc` 及
 | `tps` | 实时 TPS（5 秒、10 秒、1 分钟、5 分钟、15 分钟）、10 秒内的 MSPT、CPU 与内存占用 |
 | `mspt` | 10 秒、1 分钟和 5 分钟内的每刻耗时（平均、p50、p95、p99、最大），以及耗时最多的阶段 |
 | `health` | 服务端状态快照：TPS、MSPT、CPU、内存、各维度的数量统计、工作队列和卡顿尖峰 |
-| `profile ...` | 内置性能分析器：`start`、`stop`、`status`、`cancel`、`spikes`、`entities`、`chunks`、`plugins`、`xray`、`monitor`（见[性能分析](profiling.md)） |
+| `profile ...` | 内置性能分析器：`start`、`stop`、`status`、`cancel`、`spikes`、`entities`、`chunks`、`plugins`、`xray`、`monitor`（见[分析服务器卡顿](profiling.md)） |
 | `diag [full]` | 将排查问题所需的信息写入一个文件：版本、机器、设置、游戏刻、最近的崩溃报告、日志末尾和一份性能分析（见[用于排查的文件](profiling.md#a-file-to-hand-over)） |
-| `pregen ...` | 提前预生成指定区域的区块（见[预生成区块](../pregen.md)） |
+| `pregen ...` | 提前预生成指定区域的区块（见[如何预生成区块](../pregen.md)） |
 | `restart`, `restart transfer`, `restart into <path>` | 重启服务端，并尽可能保持玩家连接。`restart into` 仅限控制台使用，设置了 `restart-into-from-rcon=true` 时 RCON 也可使用（见[热重启](../hosting.md#hot-restarts)） |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | 安装同一 Minecraft 版本的最新构建、检查是否有新构建，或退回上一个构建（见[更新与跨版本升级](configuration.md#updates-and-upgrades)） |
+| `update channel [release\|nightly]` | 显示服务端跟随每夜构建还是稳定版，或进行切换 |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | 升级到更新的 Minecraft 版本，或列出有哪些更新的版本（见[更新与跨版本升级](configuration.md#updates-and-upgrades)） |
 | `quarantine list`, `quarantine release <id>` | 列出导致过服务端崩溃、被隔离在世界之外的对象，或释放其中一项（见[崩溃报告与隔离机制](../hosting.md#the-crash-report-and-the-quarantine)） |
 | `plugin ...` | 查找、安装、更新、删除和重载插件（见[安装插件](installing-plugins.md)） |
 | `flyspeed [<speed>]` | 按原版飞行速度的倍数设置玩家飞行速度（最高 1,000 倍），用于测试。飞行时服务端对移动过快的判定阈值会同步放宽，避免高速飞行被拉回 |
 | `dimension <dimension> [<player>]` | 将玩家传送至指定维度，用于测试 |
-| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | 查看或切换 Calcite 命令与游戏内提示的语言（在控制台执行时同时切换控制台界面与 Calcite 服务端日志语言） |
+| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | 查看或切换 Calcite 命令与游戏内提示的语言（在控制台执行时同时切换控制台界面与 Calcite 服务端日志语言） |
 
 ## 日志 {#logs}
 

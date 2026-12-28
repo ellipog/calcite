@@ -1,0 +1,299 @@
+module tools.release_branch
+
+// Makes the branch of the next stable release, such as release/1.1, once a week (CAL-3274):
+//
+//     calx tools/release_branch.calx           # says what it would do
+//     calx tools/release_branch.calx --push    # does it
+//
+// The branch starts from the commit of the newest nightly, with the Calx release that nightly was
+// built with in .github/calx-release. A nightly is the newest commit on main that passed rig and
+// rig-deep, so when main is red this takes the last commit that was green, and says so. If that one
+// is more than three days old, or there's no nightly to take, it makes no branch and ends with an
+// error. If this week's branch is there already, it does nothing.
+//
+// To start from another commit, name it and the Calx release its rig run used:
+//
+//     calx tools/release_branch.calx --commit SHA --calx v0.1.0-nightly.202612242309 --push
+//
+// It pushes with your own git, as rig doesn't run for a branch that a workflow pushed with its token.
+// It needs `gh`, signed in. It publishes nothing: nightly.yml does that, started by hand.
+
+import std.env.{args}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.json.{Json, parse}
+import std.path
+import std.process.{Command}
+import std.time.{Timestamp}
+import tools.repo.{die, root}
+
+const REPO: str = "ellipog/calcite"
+const DAY_MS: i64 = 86400000
+/// The oldest that a nightly's commit may be.
+const OLDEST_DAYS: i64 = 3
+/// A branch that left main less than this long ago is this week's.
+const WEEK_DAYS: i64 = 5
+
+/// Where a branch starts: a commit on main and the Calx release it was tested with.
+struct Start {
+    name: String
+    commit: String
+    calx: String
+}
+
+/// What to do: a new branch, or nothing, and why.
+enum Next {
+    Make(String, Start, String)
+    Nothing(String)
+}
+
+fn run(program: str, argv: List<String>, dir: String, index: String? = none) -> String ! String {
+    var command = Command.new(program).args(argv.copy()).dir(dir)
+    if let file = index { command = command.env("GIT_INDEX_FILE", file) }
+    let out = match command.output() {
+        ok(o) => o,
+        err(e) => fail "running {program}: {e}",
+    }
+    if not out.status.success() { fail "{program} {argv.join(" ")}: {out.error_text().trim()}" }
+    return out.text().trim()
+}
+
+fn text_of(json: Json, key: str) -> String? {
+    let value = json.get(String(key)) else return none
+    let text = value.as_str() else return none
+    return some(text.copy())
+}
+
+/// A nightly's commit and Calx release, from its nightly.json. None if it isn't from main or its Calx
+/// was built from source, which a release can't be.
+fn read_nightly(text: String) -> Start? {
+    let ok(json) = parse(text) else return none
+    if text_of(json, "branch") != some(String("main")) { return none }
+    let tag = text_of(json, "tag") else return none
+    let commit = text_of(json, "commit") else return none
+    let calx = text_of(json, "calx_release") else return none
+    return some(Start { name: tag, commit: commit, calx: calx })
+}
+
+/// The newest nightly that a release can start from.
+fn newest_nightly(dir: String) -> Start ! String {
+    let tags = try run("gh", ["release", "list", "-R", REPO, "--limit", "30", "--json", "tagName", "--jq", ".[].tagName | select(startswith(\"nightly-20\"))"], dir.copy())
+    for tag in tags.lines() {
+        let text = try run("gh", ["release", "download", tag.copy(), "-R", REPO, "-p", "nightly.json", "-O", "-"], dir.copy())
+        if let start = read_nightly(text) { return start }
+    }
+    fail "none of the newest nightlies is from main with a released Calx, so there's nothing to start from"
+}
+
+/// `release/1.10` as (1, 10).
+fn version(branch: String) -> (u32, u32)? {
+    let (_, name) = branch.split_once("release/") else return none
+    let (major, minor) = name.split_once(".") else return none
+    let first = u32.parse(major) else return none
+    let second = u32.parse(minor) else return none
+    return some((first, second))
+}
+
+fn days_since(dir: String, commit: String, now: Timestamp) -> i64 ! String {
+    let seconds = try run("git", ["show", "-s", "--format=%ct", commit.copy()], dir)
+    let at = i64.parse(seconds) else fail "git gave no date for {commit}"
+    return (now.unix_ms - at * 1000) / DAY_MS
+}
+
+/// What to do with `start`, in the repository at `dir`, whose origin has just been fetched. Someone
+/// who names the commit has `by_hand`, and picks the day too.
+fn next_branch(dir: String, start: Start, now: Timestamp, by_hand: bool) -> Next ! String {
+    if not start.calx.starts_with("v") { fail "{start.calx} isn't a Calx release, such as v0.1.0-nightly.202612242309" }
+    let commit = try run("git", ["rev-parse", "--verify", "{start.commit}^\{commit\}"], dir.copy())
+    if let err(_) = run("git", ["merge-base", "--is-ancestor", commit.copy(), "origin/main"], dir.copy()) { fail "{start.commit} isn't on main" }
+    let refs = try run("git", ["for-each-ref", "--format=%(refname:lstrip=3)", "refs/remotes/origin/release/"], dir.copy())
+    var newest: (u32, u32)? = none
+    for branch in refs.lines() {
+        let found = version(branch.copy()) else continue
+        if let best = newest {
+            if found.0 < best.0 or (found.0 == best.0 and found.1 < best.1) { continue }
+        }
+        newest = some(found)
+    }
+    let (major, minor) = newest else fail "there's no release branch yet to count on from"
+    let old = try days_since(dir.copy(), commit.copy(), now)
+    if not by_hand {
+        let base = try run("git", ["merge-base", "origin/main", "origin/release/{major}.{minor}"], dir.copy())
+        let age = try days_since(dir.copy(), base, now)
+        if age < WEEK_DAYS { return Next.Nothing("release/{major}.{minor} is this week's branch, so there's nothing to do") }
+        if old >= OLDEST_DAYS {
+            fail "{start.name} is the newest nightly, and its commit {commit[..10]} is {old} days old. There is no newer nightly, which mostly means main has had no green commit since. So this makes no branch"
+        }
+    }
+    let behind = try run("git", ["rev-list", "--count", "{commit}..origin/main"], dir)
+    let about = "from {start.name}, commit {commit[..10]}, {old} days old, with Calx {start.calx}. main has {behind} newer commits, which aren't in it"
+    return Next.Make("release/{major}.{minor + 1}", Start { name: start.name.copy(), commit: commit, calx: start.calx.copy() }, about)
+}
+
+/// The commit a branch begins with: `start` with its Calx release in .github/calx-release. It's made
+/// without touching the files in the checkout.
+fn first_commit(dir: String, branch: String, start: Start) -> String ! String {
+    let scratch = match temp_dir() {
+        ok(d) => d,
+        err(e) => fail "making a temporary folder: {e}",
+    }
+    var problem = String()
+    let made = match write_first_commit(dir, branch, start, scratch.copy()) {
+        ok(c) => c,
+        err(e) => {
+            problem = e.copy()
+            String()
+        },
+    }
+    if let err(e) = remove_dir_all(scratch.copy()) { println("Left {scratch}: {e}") }
+    if not problem.is_empty() { fail problem }
+    return made
+}
+
+fn write_first_commit(dir: String, branch: String, start: Start, scratch: String) -> String ! String {
+    let index = path.join(scratch.copy(), "index")
+    let pin = path.join(scratch, "calx-release")
+    if let err(e) = write_text(pin.copy(), "{start.calx}\n") { fail "writing {pin}: {e}" }
+    let blob = try run("git", ["hash-object", "-w", "--no-filters", pin], dir.copy())
+    _ = try run("git", ["read-tree", start.commit.copy()], dir.copy(), some(index.copy()))
+    _ = try run("git", ["update-index", "--add", "--cacheinfo", "100644,{blob},.github/calx-release"], dir.copy(), some(index.copy()))
+    let tree = try run("git", ["write-tree"], dir.copy(), some(index))
+    let (_, name) = branch.split_once("/") else fail "{branch} isn't a release branch"
+    return try run("git", ["commit-tree", tree, "-p", start.commit.copy(), "-m", "Build {name} with the Calx it was tested with"], dir)
+}
+
+/// Pushes `head` as a branch that isn't there yet. The empty lease refuses one someone made meanwhile.
+fn push_new(dir: String, branch: String, head: String) ! String {
+    _ = try run("git", ["push", "--quiet", "--force-with-lease=refs/heads/{branch}:", "origin", "{head}:refs/heads/{branch}"], dir)
+}
+
+fn work(argv: List<String>) ! String {
+    var push = false
+    var commit: String? = none
+    var calx: String? = none
+    var i: usize = 0
+    while i < argv.len() {
+        match argv[i] {
+            "--push" => push = true,
+            "--commit" | "--calx" => {
+                if i + 1 >= argv.len() { fail "{argv[i]} needs a value" }
+                if argv[i] == "--commit" { commit = some(argv[i + 1].copy()) } else { calx = some(argv[i + 1].copy()) }
+                i += 1
+            },
+            _ => fail "usage: calx tools/release_branch.calx [--commit SHA --calx RELEASE] [--push]",
+        }
+        i += 1
+    }
+    if (commit == none) != (calx == none) { fail "--commit and --calx go together" }
+    let dir = root()
+    _ = try run("git", ["fetch", "--quiet", "--prune", "origin"], dir.copy())
+    let by_hand = commit != none
+    let start = if let c = commit { Start { name: String("the commit you named"), commit: c, calx: calx ?? String() } } else { try newest_nightly(dir.copy()) }
+    match try next_branch(dir.copy(), start, unsafe { Timestamp.now() }, by_hand) {
+        Next.Nothing(why) => println(why),
+        Next.Make(branch, from, about) => {
+            if not push {
+                println("Would make {branch} {about}. Add --push to do it.")
+                return
+            }
+            let head = try first_commit(dir.copy(), branch.copy(), from)
+            try push_new(dir, branch.copy(), head.copy())
+            println("Made {branch} at {head}, {about}. rig runs on it now, then rig-deep.")
+        },
+    }
+}
+
+fn main() {
+    if let err(e) = work(args()) { die("release_branch: {e}") }
+}
+
+fn git(dir: String, argv: List<String>) -> String {
+    return run("git", argv, dir)!
+}
+
+/// A repository with an origin whose main has a commit `ages` days before `now` each, the oldest first.
+fn repository(scratch: String, now: Timestamp, ages: List<i64>) -> (String, List<String>) {
+    let origin = path.join(scratch.copy(), "origin")
+    let dir = path.join(scratch, "work")
+    make_dir_all(origin.copy())!
+    make_dir_all(path.join(dir.copy(), ".github"))!
+    _ = git(origin.copy(), ["init", "--quiet", "--bare", "-b", "main"])
+    _ = git(dir.copy(), ["init", "--quiet", "-b", "main"])
+    for (key, value) in [("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false"), ("core.hooksPath", "none")] {
+        _ = git(dir.copy(), ["config", String(key), String(value)])
+    }
+    _ = git(dir.copy(), ["remote", "add", "origin", origin])
+    var commits: List<String> = []
+    for age in ages {
+        write_text(path.join(dir.copy(), "age.txt"), "{age}\n")!
+        _ = git(dir.copy(), ["add", "."])
+        let at = "{now.unix_ms / 1000 - age * 86400} +0000"
+        let out = Command.new("git").args(["commit", "--quiet", "-m", "{age} days old"]).dir(dir.copy()).env("GIT_COMMITTER_DATE", at).output()!
+        assert(out.status.success(), out.error_text())
+        commits.push(git(dir.copy(), ["rev-parse", "HEAD"]))
+    }
+    _ = git(dir.copy(), ["push", "--quiet", "origin", "main"])
+    return (dir, commits)
+}
+
+fn start_at(commit: String) -> Start {
+    return Start { name: String("nightly-2026-12-26"), commit: commit.copy(), calx: String("v0.1.0-nightly.202612250711") }
+}
+
+fn told(dir: String, start: Start, now: Timestamp, by_hand: bool) -> String {
+    return match next_branch(dir, start, now, by_hand) {
+        ok(Next.Make(branch, _, about)) => "make {branch} {about}",
+        ok(Next.Nothing(why)) => why.copy(),
+        err(e) => "error: {e}",
+    }
+}
+
+@test
+fn a_week_later_the_next_branch_starts_from_the_nightly() {
+    let now = Timestamp { unix_ms: 1798884000000 }
+    let scratch = temp_dir()!
+    let (dir, commits) = repository(scratch.copy(), now, [8, 1, 0])
+    _ = git(dir.copy(), ["push", "--quiet", "origin", "{commits[0]}:refs/heads/release/1.9", "{commits[0]}:refs/heads/release/1.10"])
+    _ = git(dir.copy(), ["fetch", "--quiet", "origin"])
+    let ok(Next.Make(branch, start, about)) = next_branch(dir.copy(), start_at(commits[1].copy()), now, false) else panic("no branch")
+    assert(branch == "release/1.11", branch)
+    assert(about.contains("main has 1 newer commits"), about)
+    let head = first_commit(dir.copy(), branch, start)!
+    assert(git(dir.copy(), ["rev-parse", "{head}^"]) == commits[1], "the branch starts elsewhere")
+    assert(git(dir.copy(), ["diff", "--name-only", commits[1].copy(), head.copy()]) == ".github/calx-release", "more changed than the Calx release")
+    assert(git(dir.copy(), ["show", "{head}:.github/calx-release"]) == "v0.1.0-nightly.202612250711", "another Calx release")
+    assert(git(dir.copy(), ["status", "--porcelain"]).is_empty(), "the checkout changed")
+    push_new(dir.copy(), String("release/1.11"), head.copy())!
+    assert(git(dir.copy(), ["ls-remote", "origin", "refs/heads/release/1.11"]).starts_with(head), "not pushed")
+    if let ok = push_new(dir.copy(), String("release/1.11"), commits[2].copy()) { panic("replaced a branch that was there") }
+    remove_dir_all(scratch)!
+}
+
+@test
+fn no_branch_twice_a_week_or_from_an_old_commit() {
+    let now = Timestamp { unix_ms: 1798884000000 }
+    let scratch = temp_dir()!
+    let (dir, commits) = repository(scratch.copy(), now, [9, 3, 2])
+    assert(told(dir.copy(), start_at(commits[2].copy()), now, false).contains("no release branch yet"), "counted on from nothing")
+    _ = git(dir.copy(), ["push", "--quiet", "origin", "{commits[0]}:refs/heads/release/1.0"])
+    _ = git(dir.copy(), ["fetch", "--quiet", "origin"])
+    let old = told(dir.copy(), start_at(commits[1].copy()), now, false)
+    assert(old.starts_with("error: nightly-2026-12-26 is the newest nightly") and old.contains("3 days old"), old)
+    assert(told(dir.copy(), start_at(commits[1].copy()), now, true).starts_with("make release/1.1 "), "someone may name an old commit")
+    _ = git(dir.copy(), ["push", "--quiet", "origin", "{commits[1]}:refs/heads/release/1.1"])
+    _ = git(dir.copy(), ["fetch", "--quiet", "origin"])
+    let again = told(dir.copy(), start_at(commits[2].copy()), now, false)
+    assert(again == "release/1.1 is this week's branch, so there's nothing to do", again)
+    _ = git(dir.copy(), ["commit", "--quiet", "--allow-empty", "-m", "Not merged"])
+    let unmerged = git(dir.copy(), ["rev-parse", "HEAD"])
+    assert(told(dir.copy(), start_at(unmerged), now, true).contains("isn't on main"), "took a commit that isn't on main")
+    remove_dir_all(scratch)!
+}
+
+@test
+fn a_nightly_needs_main_and_a_released_calx() {
+    let good = #"{"tag":"nightly-2026-12-26","branch":"main","commit":"91e74f2","calx_release":"v0.1.0-nightly.202612250711"}"#
+    let start = read_nightly(String(good)) ?? panic("not read")
+    assert(start.name == "nightly-2026-12-26" and start.commit == "91e74f2" and start.calx == "v0.1.0-nightly.202612250711", "read wrong")
+    assert(read_nightly(good.replace("\"v0.1.0-nightly.202612250711\"", "null")) == none, "took a Calx built from source")
+    assert(read_nightly(good.replace("\"main\"", "\"26.3\"")) == none, "took a maintenance build")
+}

@@ -156,7 +156,7 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 428 | 1.27 | global, 仅加载阶段 | `events` | `core` | 不绑定协议版本 |
+| 439 | 1.43 | global, 仅加载阶段 | `events` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);

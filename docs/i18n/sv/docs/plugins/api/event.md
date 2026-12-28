@@ -156,7 +156,7 @@ Prenumererar på en händelse för de entiteter som ett filter släpper igenom, 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 428 | 1.27 | global, bara laddningsfasen | `events` | `core` | versionstålig |
+| 439 | 1.43 | global, bara laddningsfasen | `events` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);

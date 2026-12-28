@@ -65,6 +65,7 @@ Each call only queues the work, which happens off the tick. Keep the `World` han
 | `like` | From API 1.11, in place of the three above. The name of a loaded world. The new one is generated as it was, without telling the plugin the seed. |
 | `storage` | Optional. `anvil`, the default, or the name of a plugin's [storage claim](STORAGE.md). |
 | `source` | Optional, with `anvil` only. The name of a template to copy when the world doesn't exist yet. |
+| `seamless` | Optional. The byte 1 lets players go in and out without a loading screen, where both worlds have the same dimension type: their client isn't told that it's another world, and only gets other chunks and entities. It isn't saved with the world, so give it each time. A server that doesn't know it yet ignores it, and players get the loading screen. |
 
 A world that's saved already opens only with the `dimension_type`, `generator`, `seed` and `storage` it was made with. Players and terrain in a created world work as in any other, and it's gone from the list after a restart until the plugin creates it again, with its saved chunks.
 
@@ -139,6 +140,8 @@ With `io_error` nothing is lost. A world that couldn't be saved is still open. O
 They're safe with `rescue-journal=true`, the default. Before a world is deleted or rolled back, the journal lets go of what it holds of it, so a crash later can't bring the world back or put newer chunks into it. A crash before the world's files change leaves it as it was when it closed. If the server couldn't remove an older file of the journal, `world_delete` and `world_rollback` fail with `conflict` and leave the world open. The next full save tries to remove it again.
 
 For that the server writes the journal anew without the world, away from the tick. It took up to a quarter of a second for a 32 MiB journal on the machine it was measured on, about a second for 256 MiB, past which its files are merged by default, and two to three seconds for 500 MiB, about the most it holds. With the CPU and the disk busy it can take several times as long. Until it's done, the tick waits if you unload another world or make one of these calls for it. To clear several worlds, wait for one to be done before you start the next.
+
+A snapshot also keeps which plugins generated the world, and a rollback has them go on with it. If one of them no longer fits, as when it's gone or has a version that doesn't go on from the old one, `world_rollback` fails with `conflict` and leaves the world open. The log says why. See [World generation](worldgen.md#when-it-runs).
 
 A plugin's own [saved records](data-and-config.md) aren't deleted or rolled back with the world. Those for the world and its chunks are kept under its name, so a new world with the same name has them. Clear what you don't want before you delete the world, or once the new one is open.
 
@@ -220,6 +223,38 @@ Writes take [`BlockUpdate`](api/types.md#blockupdate) flags, as vanilla's `setBl
 | `block_entity_nbt_merge(world, pos, nbt)` | Merges NBT into a block entity, as `/data merge block` does, and sends it to clients. | `out_of_region`. `not_found` where there's no block entity. `bad_layout` for bytes that aren't one NBT tag, `bad_argument` for one that isn't a compound. `denied` without `console` for the blocks vanilla lets only operators set data on: command blocks, lecterns, signs, hanging signs, spawners and trial spawners. `budget_exceeded` over 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Sets the unrolled loot table and seed of a loaded block container in this region, as `/data merge block` does. Needs `world_write`. Queue it after `block_set` to equip a newly placed container in the same call. Zero uses the normal random source. | `bad_argument` for an invalid table ID or a block that does not keep a loot table. |
 
+## What a block is like
+
+These say what a block state is like wherever it's placed, for vanilla's blocks and plugins' own. They came with API 1.39, need no world and no capability, and work in every scope once plugins have loaded. Only a storage call, a worldgen provider's `init` and `shutdown`, and the handlers of the [action record events](events.md#blocks-items-and-inventories) get `wrong_phase`.
+
+| Call | Returns | Fails with |
+| --- | --- | --- |
+| `block_info(state)` | A [`BlockInfo`](api/types.md#blockinfo): the block, its hardness and blast resistance, the light it gives off and takes, its fluid and block entity, how it burns, its sturdy faces, what a piston does to it, the item that places it, how slippery it is, its color on a map, and `BLOCK_FLAG_` bits such as solid, replaceable, falling or needing a tool. | `bad_argument` for a number that isn't a state. `wrong_phase` during the load. |
+| `block_shape(state, kind)` | The boxes of its collision, for `BLOCK_SHAPE_KIND_COLLISION`, or of the outline a player points at, for `BLOCK_SHAPE_KIND_OUTLINE`. 48 bytes each, and none for an empty shape. | The same, and `bad_argument` for another kind. |
+
+`calcite.blocks` reads the answers for you. `breakable`, `burns`, `waterlogged`, `pushable`, `has(info, flags)` and `sturdy(info, face)` take a `BlockInfo`. `collision(ctx, state)` and `outline(ctx, state)` give a list of `ShapeBox`es, and `top(boxes)` how high they reach.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.blocks.{breakable, collision, top}
+
+fn drills(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    let state = try ctx.block_get(world, pos)
+    let info = try ctx.block_info(state)
+    return breakable(info) and info.hardness <= 1.5f32
+}
+
+// How high someone stands on the block there, none for one they'd fall through.
+fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError {
+    let high = top(try collision(ctx, try ctx.block_get(world, pos))) else return none
+    return some(f64(pos.y) + high)
+}
+```
+
+The shape is the block's own, before anything around it counts. In the world, flowers, bamboo, pointed dripstone and a few others stand a little off center, and shulker boxes, moving pistons, scaffolding and powder snow change shape with what they hold or who asks.
+
+The first of these calls makes the server work out every state, once. That time doesn't count toward a plugin's tick budget.
+
 ## When blocks are set
 
 A call's writes aren't set while it runs. The host checks each one as the call makes it and keeps it with the call. Only a call that succeeds sets its blocks: one that returns an error, faults or runs out of time sets none, while a call before it in the same step still sets its own.
@@ -295,7 +330,7 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## Protect, log and edit a world
 
-API 1.11 gives region protection, change logging and large edits their own calls. `calcite.world_tools` wraps them in types. Ask for `action_audit` to read changes and `world_write` for the rest. The raw calls are `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
+API 1.11 gives region protection, change logging and large edits their own calls. `calcite.world_tools` wraps them in types. Ask for `action_audit` to read changes and `world_write` for the rest. The raw calls are `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_guards_read`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
 
 `set_guards` replaces the boxes this plugin guards in a world. The server applies them itself, without calling the plugin, to explosions, fire, fluids, pistons, mobs, growth and the other causes in [`world_guards_set`](api/world.md#world_guards_set). Use `deny_from_outside` to stop water or a piston at the border while leaving those inside alone. Overlapping boxes use the highest priority that mentions the cause. The boxes survive a reload and a fault that disables the plugin, so set them again only when they change. They're saved with the world, so they hold from the first tick after a restart, and those of a plugin that isn't there wait for it. Should the file they're in, `data/calcite/guards.dat` in the dimension's folder, be damaged, they protect nothing until the plugin sets them again. The server's log names the world then, and the file is kept as `guards.dat_old`.
 
@@ -303,15 +338,123 @@ The same boxes keep players from breaking, building, opening containers, using d
 
 Boxes can also refuse going in (`ACT_ENTER`) and out (`ACT_LEAVE`), dropping and picking up items, ender pearls and chorus fruit, and with `all_commanded` what commands and other plugins change. A plugin's own boxes never stop it, and a command or an edit made for a member is let through. That includes the entities they add, change or remove, as `/summon` and `/kill` do. `ACT_ARRIVE` refuses arriving by a command's teleport, joining or respawning, and someone who would join or respawn there goes to the world's spawn. `ACT_HEAL` and `ACT_HUNGER` stop natural healing and hunger, for members too. Give a box `mobs`, and what it says of spawning is about those entity types only. Give it a `tag`, and `"player_boxes_changed"` tells this plugin as a player goes in or out, however they went. To decide a single act yourself, cancel `"block_break"`, `"block_place"`, `"player_interact_block"`, `"player_interact_entity"` or [`"player_attack_entity"`](events.md).
 
+From API 1.40 a box can be about some things only. `types` names blocks, entity types and items, or tags of them after a `#`, a plugin's own among them, and all the box says is then about those, or with `all_but` about everything else. Boxes of a lower priority decide the rest. So a plot that refuses building can still let anyone put up torches, with a second box over it, which `Guard.about` makes from the first. What a mob or an explosion does is about the entity behind it. What the world does is about the block that grows, spreads, decays or melts, or what its place turns into. What a player builds with, puts down or changes is about the item and about the block or entity, and one of them in `types` is enough. Where the item has no part in it, as in setting a repeater, turning what's in a frame or sitting on a cushion, it's about the block or entity alone, and so are breaking, hitting, opening and using. A list with nothing in it is about nothing. `all_typed` has the causes such a box may name, and `set_guards` fails with `bad_argument` for another. A name the server doesn't have is about nothing, and a tag follows `/reload`.
+
+Use `types` to protect a plugin's own mobs from player attacks. As in 1.0, boxes without `types` still protect `pickable` objects against direct hits and projectiles through `ACT_BREAK` and `ACT_PLACED_HURT`. Tags and names like `:bat` match only in `types`. The old `mobs` list still takes entity type IDs for spawning alone. Only lists used by `types` count toward the limit of 65,536 names per call, and each shared list counts once.
+
+Some of the flags a region plugin usually has, as boxes:
+
+| Flag | Cause | `types` |
+| --- | --- | --- |
+| `enderman-grief` | `CAUSE_MOB` | `minecraft:enderman` |
+| `snowman-trails` | `CAUSE_MOB` | `minecraft:snow_golem` |
+| `snow-fall` | `CAUSE_FREEZE` | `minecraft:snow`, `minecraft:powder_snow_cauldron` |
+| `ice-form` | `CAUSE_FREEZE` | `minecraft:ice` |
+| `leaf-decay` | `CAUSE_DECAY` | `#minecraft:leaves` |
+| `crop-growth` | `CAUSE_GROWTH` | `#minecraft:crops` |
+| `sleep` | `ACT_USE` | `#minecraft:beds` |
+| `lighter` | `ACT_BUILD` | `minecraft:flint_and_steel`, `minecraft:fire_charge` |
+| `item-frame-rotation` | `ACT_BUILD` | `minecraft:item_frame`, `minecraft:glow_item_frame` |
+| `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
+| `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
+
+A box is asked about the block a player breaks or puts down, with its other half, and not about what goes with it. One that keeps signs, torches or rails lets someone dig the block they're on, which drops them, and one that keeps short grass, snow or water lets them build into it. Name what they stand on as well, or cancel `"block_break"` and `"block_place"`. What another plugin makes of a block in `"block_place"` isn't asked about again. Lighting a creeper is `ACT_USE_ENTITY`, about the creeper, so `lighter` doesn't stop it.
+
+An item put in a frame and one turned there are the same act, and so are riding a mob and feeding it. A box that keeps `#minecraft:logs` from growing leaves a tree without a trunk, so name the sapling to stop it whole. Beds and respawn anchors blow up with no entity behind them, so only a box with `all_but` or without `types` stops them.
+
+`joined` makes boxes with the same number one place for `deny_from_outside`: water, lava and pistons go from one into the other, and still not in from anywhere else. It's for claims made of several boxes. Another plugin's boxes with that number are apart from yours.
+
+`message` is plain text. For colors, translations or a hover, give `text` a component instead, such as `try Text.parse("<red>This plot is taken").component(ctx)`. A `translate` with a `fallback` shows each player their own language where a resource pack has it. It's sent again for each click that's refused, so keep it short. `set_guards` fails with `bad_argument` for a `text` over 64 KiB.
+
+`read_guards` gives this plugin's boxes back as `set_guards` takes them, with the highest priority first. It's for checking what a world still has after a restart, or for a plugin that keeps nothing of its own. It gives what holds now, so not what the same call has just set, and it reads every box each time, so don't call it every tick.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{read_guards, set_guards}
+
+@plugin(id: "signs", name: "Signs", version: "0.1.0", api: "1.40")
+pub struct Signs {
+    sign: Sign
+}
+
+@command("sign")
+pub fn sign(ctx: RegionCtx) -> Text ! Text {
+    let count = match repaint(ctx) { ok(n) => n, err(e) => fail Text.plain("failed {e.code}") }
+    return Text.plain("{count} boxes")
+}
+
+// Puts one message on every box this plugin has in the world.
+fn repaint(ctx: RegionCtx) -> usize ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    var mine = try read_guards(ctx, world)
+    let text = try Text.parse("<red>This plot is taken").component(ctx)
+    for i in 0..mine.guards.len() { mine.guards[i].text = text.copy() }
+    try set_guards(ctx, world, mine.guards, mine.members, mine.exempt)
+    return mine.guards.len()
+}
+```
+
+Boxes don't tell kinds of damage apart. [`"entity_damage"`](events.md) does, so cancel that instead. This example lays out a plot with two boxes and two exceptions:
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{ACT_BUILD, ACT_USE, CAUSE_MOB, Guard, all_fluids, all_player_acts, mask_of, set_guards}
+
+@plugin(id: "plots", name: "Plots", version: "0.1.0", api: "1.40")
+pub struct Plots {
+    plot: Plot
+}
+
+@command("plot")
+pub fn plot(ctx: RegionCtx) ! Text {
+    match lay_out(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn lay_out(ctx: RegionCtx) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let house = Guard {
+        min: BlockPos { x: 0, y: -64, z: 0 },
+        max: BlockPos { x: 31, y: 319, z: 31 },
+        deny: all_player_acts(),
+        deny_from_outside: all_fluids(),
+        message: "This plot is taken",
+        joined: 1,
+    }
+    // Water may run from the house into the garden, but not in from the street.
+    var garden = house.copy()
+    garden.min.x = 32
+    garden.max.x = 47
+    // Anyone may put down torches and beds in the house, and sleep there.
+    var guests = house.about(["minecraft:torch", "#minecraft:beds"], allow: mask_of([ACT_BUILD, ACT_USE]))
+    guests.priority = 1
+    // Endermen leave the garden alone. A snow golem still leaves its trail.
+    let endermen = garden.about(["minecraft:enderman"], deny: mask_of([CAUSE_MOB]))
+    try set_guards(ctx, world, [house, garden, guests, endermen])
+}
+```
+
 `watch_changes` keeps every later change of a block in the world, and of container slots and block entity data unless `data` is false. Each change names its cause and, where the server knows them, the player or entity, the plugin and the block it came from. A command's names the player who ran it. World generation isn't recorded. With `items`, it also keeps each dropped item's way: dropped, taken, joined to another or lost, with its UUID from `ItemIds.of`. What a player throws has that player as its cause, and so does what drops from a block they mine or a mob they kill in melee. Only a thrown item has a `thrower` in its `ItemIds`, the player or mob who threw it. Where the cause is a player who isn't the `thrower`, a mob threw it because of them, as an allay or a copper golem may. One that goes through a portal is lost in one world and made in the other, both with `CAUSE_PORTAL`, and keeps its thrower. One a command or a plugin takes there has that as its cause. With `entities`, it keeps item frames, paintings, armor stands, boats, minecarts and end crystals put up and lost, with the data that puts one back.
+
+With `held`, from API 1.42 on, it also keeps each slot that changes in an item frame, an armor stand, a chest boat, a minecart with a chest or a hopper and a player's ender chest. `HeldChange.of` reads such a change: the entity's UUID or the ender chest's owner, the slot, the stack before and after and how far a frame's item is turned. It turns on `entities` as well, because one put up or lost with items in it gives a single change, with all it holds in its data. A chunk that loads or unloads changes nothing. Where a stack goes between an entity and a block or a dropped item, the entity's change can come after the other's. An ender chest's change is at its owner's place, in the world they're in. Donkeys and other animals with chests, and what mobs wear, aren't kept. An older server refuses `held` with `bad_argument`.
+
+To put such a stack back, look first whether the slot still holds what the change left in it, as none of these calls does.
+
+- An item frame: `entity_nbt_merge` with `Item` and `ItemRotation`. An `Item` of `minecraft:air` empties it.
+- A chest boat or a minecart: `entity_nbt_merge` with `Items`, which replaces the whole list. Take the list from `entity_nbt_read` and change the slot in it.
+- One that's gone: `Edit.add_entity` with the data of its `CHANGE_ENTITY_GONE`, which has all it held.
+- An ender chest, while its owner is online: `item replace entity <name> enderchest.<slot> with <item>`, run with `command_run_console`.
 
 Read pages with `read_changes` and store each before you read on from its `next`, which lets the server forget the earlier ones. If `missed` isn't 0, the plugin read too slowly and that many changes are gone. `MISSED_UNKNOWN` is no count, but stands for a number from an earlier log.
 
 Each world has a log of its own, with its own numbers, and it isn't saved. A new one begins when the server starts, a hot restart included, when the world is loaded again, and when a plugin starts watching a world none was watching. A `next` from an earlier log gives a page from the oldest change kept, with `missed` set to `MISSED_UNKNOWN`, even if the plugin had read everything. A plugin reload doesn't begin a new log. `on_unload` can't read the log, and `"server_stopping"` only can for a plugin with `whole_world`, so if nothing may be lost, read to the end in `"tick_end"` and store with each page whether its `waiting` was 0. After a restart, that tells whether the plugin was behind. What changed after its last read, as players left and the server stopped, isn't kept for any plugin.
 
-`Edit` collects blocks for `queue`, which spreads them over ticks and loads the chunks it needs. Set each block once, as parts of a large edit run side by side. `read_edit` gives the progress and, at the end, the rows that undo it. `queue_rows` applies those, leaving blocks that have changed since. An edit doesn't survive a server stop. Another plugin's boxes can stop an edit's blocks, which count as conflicts. `set_line` and `fill` take as little room as one block for each row going east, `set_biome` sets biomes, and `add_entity` and `remove_entity` add and take out entities, all of which the undo brings back.
+`Edit` collects blocks for `queue`, which spreads them over ticks and loads the chunks it needs. Set each block once, as parts of a large edit run side by side. `read_edit` gives the progress and, at the end, the rows that undo it. `queue_rows` applies those, leaving blocks that have changed since. If an edit set some blocks twice and its undo takes more than one page, queue each page once the edit of the one before is done, or some of those blocks stay as they are. An edit doesn't survive a server stop. A block another plugin's box protects counts as a conflict. From API 1.31, `refused` counts those conflicts only with `stream: true` and stays zero otherwise. `set_line` and `fill` take as little room as one block for each row going east, `set_biome` sets biomes, and `add_entity` and `remove_entity` add and take out entities, all of which the undo brings back. An edit that keeps undo leaves a block in place and counts a failure in `failed` if it can't write the block entity's NBT. Only with `stream: true` does it also skip a block or entity and count a failure if the undo row and its 64-byte page header would exceed 1 MiB. What breaks beside an edit isn't in its undo, such as a torch on a wall it took or the other half of a door. Pass `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` and those stay as they are.
 
-`copy_area` copies a box of any size up to 268,435,456 blocks, near or far, with its block entity data and, if asked, its biomes and entities. Read its rows with `read_edit` once it's done, then `paste` each page moved as far as you like, or go through `rows_in` to turn or filter them first. While an edit or a copy goes on in a world, paintings and item frames there don't fall if their wall is missing, so they can be pasted before it. A plugin's copies, edits and undo rows hold at most 64 MiB in a world, and one that finds no more room stops there with `EDIT_STOPPED`. Asking a box takes far less than a microsecond however many there are, watching adds a little to each block change, and nothing is recorded in a world no plugin watches.
+`copy_area` copies a box of any size up to 268,435,456 blocks, near or far, with its block entity data and, if asked, its biomes and entities. Read its rows with `read_edit` once it's done, then `paste` each page moved as far as you like, or go through `rows_in` to turn or filter them first. While an edit or a copy goes on in a world, paintings and item frames there don't fall if their wall is missing, so they can be pasted before it. A plugin's copies, edits and undo rows hold at most 64 MiB in a world, and one that finds no more room stops there with `EDIT_STOPPED`. With `stream: true`, the copy stops before a row that would exceed 1 MiB with its 64-byte page header. Asking a box takes far less than a microsecond however many there are, watching adds a little to each block change, and nothing is recorded in a world no plugin watches.
 
 To put an area back as it was first generated, open a scratch world with `world_like`, which sets `like` in the settings above, and use `copy_area` on it for the same box. Paste the rows into the real world without moving them, then remove the scratch world with `world_delete`. This needs the `dynamic_worlds` capability.
 
@@ -373,6 +516,329 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+This one says who took what out of chest boats, minecarts, frames, stands and ender chests:
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{HeldChange, read_changes, watch_changes}
+
+@plugin(id: "carts")
+pub struct Carts {
+    watch: Watch
+    held: Held
+}
+
+@command("cartwatch")
+pub fn watch(ctx: RegionCtx) ! Text {
+    match start(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn start(ctx: RegionCtx) ! AbiError {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), held: true)
+}
+
+@command("carts")
+pub fn held(ctx: RegionCtx) ! Text {
+    match list(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn list(ctx: RegionCtx) ! AbiError {
+    let page = try read_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), most: 100)
+    for change in page.changes {
+        let was = HeldChange.of(change) else continue
+        if was.before.is_empty() { continue }
+        let who = page.causes[change.cause].actor else continue
+        try ctx.log(LOG_LEVEL_INFO, "{who.most} {who.least} changed slot {was.slot} of a {was.entity}")
+    }
+}
+```
+
+### Put items back into a container
+
+`Edit.set_slot`, from API 1.33, sets one slot of a container, near or far, and leaves the rest of it alone. Give it what should be in the slot by then as `expect`, or `none` for anything, and a slot someone has used since stays as it is and counts as a conflict. `undo_slot` does this for a change `read_changes` gave: it puts back what was in the slot, or the text of a sign and the record in a jukebox, if what replaced it is still there.
+
+- A stack is NBT without a slot, as a logged change has it, and empty for nothing.
+- Slots are the block entity's own, so each half of a double chest has 0 to 26.
+- The server reads and writes all a container holds, even for one slot. So each row counts towards `rate` as a block for each slot, and one more for each 8 bytes of the container's data. So does taking or setting a whole block that holds data, or an entity. A chest full of filled shulker boxes can count as over 10,000 blocks.
+- The block itself stays as it is, but for a chiseled bookshelf, a jukebox and a lectern, which show in their state whether something is in them.
+- A container whose loot isn't rolled yet refuses all of it as conflicts. An item the server can't read, a slot the container hasn't, or a loot table counts in `failed`, and what was there stays. So a chest whose loot has been rolled can be emptied again, but not unrolled.
+- An open menu shows the new stack in the same tick. A player who took the stack first keeps it, and the edit then finds a conflict, so nothing is doubled.
+- The undo of such an edit is read and queued like any other.
+
+To inspect an undo before queuing it, call `row.slots()` on each row from `rows_in`. Each `SlotEdit` gives the slot, the stack to restore and the expected contents. Slot `-1` holds the block entity's other data. An empty `stack` clears the slot. For `expect`, `none` accepts anything and `some([])` requires an empty slot. Rows of other kinds return an empty list.
+
+`/guard_chests` starts to log, and `/give_back` undoes what was moved since. A slot that changed several times is set once, as parts of a large edit run side by side:
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{CHANGE_DATA, CHANGE_SLOT, Change, Edit, read_changes, watch_changes}
+
+@plugin(id: "give_back", name: "Give back", version: "0.1.0")
+pub struct GiveBack {
+    use_it: UseIt
+    guard_chests: GuardChests
+    give_back: GiveBackCommand
+}
+
+@permission("give_back.use", default: Access.Op, level: 2)
+pub struct UseIt {}
+
+@command("guard_chests", requires: "give_back.use")
+pub fn guard_chests(ctx: GlobalCtx) -> Text ! Text {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")))
+    return Text.plain("Logging.")
+}
+
+@command("give_back", requires: "give_back.use")
+pub fn give_back_command(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    // What each slot held before the first of its changes and after the last.
+    var slots = LinkedMap<String, Change>()
+    var from = 0i64
+    loop {
+        // Reading on lets the server forget the page before.
+        let page = try read_changes(ctx, world, from: from)
+        if page.changes.is_empty() { break }
+        for change in page.changes {
+            // Not what this command put back earlier, or it would take that out again.
+            if page.causes[change.cause].plugin == "give_back" { continue }
+            if change.kind != CHANGE_SLOT and change.kind != CHANGE_DATA { continue }
+            let key = "{change.pos.x} {change.pos.y} {change.pos.z} {change.slot}"
+            var whole = change.copy()
+            if let first = slots.find(key) { whole.before = first.before.copy() }
+            slots.insert(key, whole)
+        }
+        from = page.next
+    }
+    var edit = Edit.new()
+    for (_, change) in slots { _ = try edit.undo_slot(change) }
+    if edit.len() > 0 { _ = try edit.queue(ctx, world) }
+    return Text.plain("Putting back {edit.len()} changes.")
+}
+```
+
+It requests `action_audit`, `commands`, `permissions` and `world_write`.
+
+### Paste a copy mirrored or turned
+
+Give `paste` a `turn`, from API 1.34, and the server places the rows: mirrored, then turned about the block `about`, then moved by `by`. The plugin passes each page on as it read it, whatever it holds.
+
+- `mirror` and `rotation` are those of [`blocks_transform`](#mirror-and-rotate-a-selection), `BLOCK_MIRROR_UPSIDE_DOWN` among them, and blocks turn as they do there. Chests keep their items and signs their text.
+- Item frames and paintings turn with their wall, and other entities with what rides them. Upside down, those stay upright, as high up in their block as they were.
+- References to other places in the data, like a bee's `hive_pos` or an end gateway's `exit_portal`, keep their original coordinates.
+- `Turn {}` only moves the rows. That's quicker than `paste` without it, which goes through each row in the plugin.
+- `Turn.place` says where a block goes, for finding the corners of the area a paste will cover.
+- Biomes come in cells of 4 blocks each way. They line up where the corner of a turned cell lands on the corner of another, and else go to the cell it lands in.
+- `Edit.turn` does the same for the rows you add to an `Edit` after it. A state they expect is compared as you gave it, not turned.
+- An edit that would put a block above or below the world is refused whole, with `bad_argument`.
+
+`/copy_house` copies an area, and `/paste_house` puts it down turned a quarter with its corner where you say:
+
+```calx
+import calcite.{BLOCK_ROTATION_CLOCKWISE_90, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, permission, plugin, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Turn, copy_area, paste, read_edit}
+
+@plugin(id: "house", name: "House", version: "0.1.0")
+pub struct House {
+    use_it: UseHouse
+    copied: Copied
+    copy_house: CopyHouse
+    paste_house: PasteHouse
+}
+
+@permission("house.use", default: Access.Op, level: 2)
+pub struct UseHouse {}
+
+@session(per: Owner.Global)
+pub struct Copied {
+    pub number: i64 = 0
+}
+
+@command("copy_house", requires: "house.use")
+pub fn copy_house(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = try copy_area(ctx, world, BlockPos { x: 0, y: 64, z: 0 }, BlockPos { x: 15, y: 79, z: 15 }, entities: true)
+    try (Copied { number: number }).put(ctx)
+    return Text.plain("Copying.")
+}
+
+@command("paste_house", requires: "house.use")
+pub fn paste_house(ctx: GlobalCtx, x: i32, y: i32, z: i32) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = (try Copied.of(ctx)).number
+    if (try read_edit(ctx, world, number)).phase != EDIT_DONE { return Text.plain("Copy it first, and wait until that's done.") }
+    let turn = Turn { rotation: BLOCK_ROTATION_CLOCKWISE_90, about: BlockPos { x: 0, y: 64, z: 0 } }
+    // The corner of the house then is where its south-west one goes.
+    let corner = turn.place(BlockPos { x: 0, y: 64, z: 15 })
+    var next = 0i64
+    loop {
+        let page = try read_edit(ctx, world, number, next, 65536)
+        if page.undo.is_empty() { break }
+        _ = try paste(ctx, world, page.undo, BlockPos { x: x - corner.x, y: y - corner.y, z: z - corner.z }, turn: some(turn))
+        next = page.next
+    }
+    return Text.plain("Pasting.")
+}
+```
+
+It requests `commands`, `permissions`, `persistence` and `world_write`.
+
+### Replace and mix blocks in a large area
+
+`Edit.fill_box`, from API 1.32, is one row of an edit whatever its size, so the plugin does the same work for ten blocks as for ten million. `states` names the blocks it may replace and `mix` the ones it puts there, and the server picks for each block.
+
+- `states` takes ranges of state IDs. `states_of` gives a block's, whichever way it's turned. With `except: true` it's every state but those.
+- Blocks the set leaves out stay and aren't conflicts, but they do count towards `rate`, which is at most 65,536 blocks a tick for all edits in a world. A box of 100 by 100 by 100 blocks takes at least 16 ticks.
+- `mix` takes states with how much each weighs. The same mix and seed give a place the same block each time, so an area can be done in parts, or again.
+- What `states` and `mix` give is good only in the `Edit` they were called on, for blocks, lines and boxes added after it. An edit has at most 64 of each.
+- A box has at most 268,435,456 blocks in one row, and `fill_box` splits a larger one.
+- Undoing a mix takes about 24 bytes a block, so one of more than 2.8 million blocks reaches the 64 MiB. Queue it with `stream: true` and read its rows as it runs, as shown below, or with `undo: false`.
+
+`/weather_walls` turns the stone in an area into a mix that looks old, and leaves everything else:
+
+```calx
+import calcite.{BlockPos, GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{Edit, states_of}
+
+@plugin(id: "weathering", name: "Weathering", version: "0.1.0")
+pub struct Weathering {
+    use_it: UseWeathering
+    weather: WeatherWalls
+}
+
+@permission("weathering.use", default: Access.Op, level: 2)
+pub struct UseWeathering {}
+
+@command("weather_walls", requires: "weathering.use")
+pub fn weather_walls(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let whole = try ctx.block_state_resolve(String("minecraft:stone_bricks"))
+    let cracked = try ctx.block_state_resolve(String("minecraft:cracked_stone_bricks"))
+    let mossy = try ctx.block_state_resolve(String("minecraft:mossy_stone_bricks"))
+    var edit = Edit.new()
+    let stone = try edit.states([try states_of(ctx, String("minecraft:stone")), try states_of(ctx, String("minecraft:stone_bricks"))])
+    let old = try edit.mix([(whole, 6), (cracked, 3), (mossy, 1)], seed: 42)
+    edit.fill_box(BlockPos { x: 0, y: 60, z: 0 }, BlockPos { x: 199, y: 99, z: 199 }, old, expect: some(stone))
+    _ = try edit.queue(ctx, world, rate: 16384)
+    return Text.plain("Weathering {edit.len()} blocks.")
+}
+```
+
+It requests `commands`, `permissions` and `world_write`.
+
+### Keep an edit's undo through a crash
+
+Rows read once an edit has ended are lost if the server stops or crashes before that, while the blocks it had changed stay. Queue the edit with `stream: true`, from API 1.31, and `read_edit` gives the rows as it runs. Read them each tick and keep each page with `save_rows` in the same call. Blocks change before `@every` and `tick_start` run, and the rescue journal saves a tick's blocks and records together, so a killed server comes back with both or neither. A stop saves both too.
+
+- Streamed rows come in the order the blocks changed. Undo with the last page first, each page turned by `last_first` and queued once the edit before it is done.
+- Reading on from `next` tells the server that you have the rows before it, which it then forgets. That frees their part of the 64 MiB, so an edit's undo can be of any size. The rows it was queued with still count until they're done. A read from before those it still has gives no rows, and `next` is then the first it has.
+- Rows a plugin hasn't kept are lost at a stop or a crash. So are those of the last tick if its call in it failed, or was skipped or stopped because [its time ran out](capabilities-and-budgets.md). If nobody reads them, the edit stops at 64 MiB like any other, and it stops once its plugin is turned off.
+- Reading and keeping a page takes your plugin's time, 10 ms a tick unless the server's owner gives it more. A plugin that goes over it five times in a minute is turned off, and its streamed edits stop where they are. Blocks that differ from the ones beside them each take a row of their own, so keep such an edit at a `rate` of 8,192 or less.
+- A streamed edit waits while the server is paused with nobody on it, since no plugin runs then.
+- The order of the two saves holds with the rescue journal, which is on by default. With `rescue-journal=false`, a crash can leave blocks without their rows.
+- All of a world's records are one file, written again whenever one changes. For more than a few MiB of rows, write each page to a [file](async-io.md) too, one at a time, and use `forget_rows` once `@io` says it's written, never before.
+
+An edit's number is only good until the server stops. Keep it in a `@session` record, and what's needed to undo it in saved ones.
+
+`/pave` lays a floor and keeps what was there, and `/unpave` puts it back, after a crash in the middle of `/pave` too:
+
+```calx
+import calcite.{AbiError, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, every, permission, plugin, save, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Edit, forget_rows, last_first, queue_rows, read_edit, save_rows, saved_rows}
+
+@plugin(id: "paver", name: "Paver", version: "0.1.0")
+pub struct Paver {
+    use_paver: UsePaver
+    kept: Kept
+    work: Work
+    pave: Pave
+    unpave: Unpave
+    go_on: GoOn
+}
+
+@permission("paver.use", default: Access.Op, level: 2)
+pub struct UsePaver {}
+
+// How many pages undo the floor.
+@save(per: Owner.Global)
+pub struct Kept {
+    pub pages: i32 = 0
+}
+
+// The edit that's running, and the next of its rows to keep.
+@session(per: Owner.Global)
+pub struct Work {
+    pub edit: i64 = 0
+    pub next: i64 = 0
+    pub undoing: bool = false
+}
+
+@command("pave", requires: "paver.use")
+pub fn pave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).undoing or (try Work.of(ctx)).edit != 0 or (try Kept.of(ctx)).pages > 0 { fail Text.plain("Use /unpave first.") }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let stone = try ctx.block_state_resolve(String("minecraft:smooth_stone"))
+    var floor = Edit.new()
+    floor.fill(BlockPos { x: 0, y: 80, z: 0 }, BlockPos { x: 255, y: 80, z: 255 }, stone)
+    let numbers = try floor.queue(ctx, world, rate: 2048, stream: true)
+    try (Work { edit: numbers[0] }).put(ctx)
+    return Text.plain("Paving.")
+}
+
+@command("unpave", requires: "paver.use")
+pub fn unpave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).edit != 0 { fail Text.plain("Wait until it's done.") }
+    try (Work { undoing: true }).put(ctx)
+    return Text.plain("Putting it back.")
+}
+
+@every(ticks: 1)
+pub fn go_on(ctx: GlobalCtx) ! AbiError {
+    var work = try Work.of(ctx)
+    var kept = try Kept.of(ctx)
+    if work.edit == 0 and not work.undoing { return }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    if work.undoing {
+        if work.edit != 0 and (try read_edit(ctx, world, work.edit)).phase < EDIT_DONE { return }
+        if work.edit != 0 {
+            kept.pages -= 1
+            try forget_rows(ctx, world, "floor {kept.pages}")
+            try kept.put(ctx)
+        }
+        work.edit = 0
+        if kept.pages == 0 {
+            work.undoing = false
+        } else {
+            let rows = try saved_rows(ctx, world, "floor {kept.pages - 1}")
+            work.edit = try queue_rows(ctx, world, try last_first(rows))
+        }
+    } else {
+        let page = try read_edit(ctx, world, work.edit, work.next, 65536)
+        if not page.undo.is_empty() {
+            try save_rows(ctx, world, "floor {kept.pages}", page.undo)
+            kept.pages += 1
+            try kept.put(ctx)
+            work.next = page.next
+        } else if page.phase >= EDIT_DONE {
+            work.edit = 0
+        }
+    }
+    try work.put(ctx)
+}
+```
+
+It requests `commands`, `permissions`, `persistence` and `world_write`.
+
 ## Chunks
 
 | Call | Does | Fails with |
@@ -389,6 +855,7 @@ Block entity and chunk data calls require an ordinary region call and a full chu
 `blocks_transform(box, states, mirror, rotation)` takes the bytes `blocks_read` gave for a box, mirrors them, then turns them, and gives back bytes for `blocks_write`. Stairs, doors and the like turn with the box, as vanilla's structures do. It changes no blocks. Block entities and entities aren't in the bytes, so a chest comes out empty.
 
 - `mirror` is `BLOCK_MIRROR_NONE`, `BLOCK_MIRROR_LEFT_RIGHT` or `BLOCK_MIRROR_FRONT_BACK`, and `rotation` is `BLOCK_ROTATION_NONE`, `BLOCK_ROTATION_CLOCKWISE_90`, `BLOCK_ROTATION_CLOCKWISE_180` or `BLOCK_ROTATION_COUNTERCLOCKWISE_90`.
+- `BLOCK_MIRROR_UPSIDE_DOWN` turns the box upside down, and `BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT` and `BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK` mirror it sideways too. Slabs, stairs, trapdoors, doors and tall plants, dripstone, bells, lanterns, crafters, jigsaws, buttons, levers and grindstones, and what faces up or down turn over with it, and so do the up and down sides of mushroom blocks, chorus plants and things like glow lichen. A block with no such state, such as a rail, a vine, a torch or a hopper, keeps its own, and one that can't stay where it ends up breaks as usual if you write it with block updates. The three are from API 1.34. An older server returns `bad_argument` for them.
 - Only the size of `box` counts, at most 4,096 blocks. A quarter turn swaps its X and Z sizes, so the box you write must have them swapped too.
 - It fails with `bad_argument` for a box, a number of bytes, a state, a mirror or a rotation that isn't right, and with `wrong_phase` outside a region.
 

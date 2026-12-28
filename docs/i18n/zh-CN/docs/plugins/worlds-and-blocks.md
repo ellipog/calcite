@@ -65,6 +65,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `like` | 自 API 1.11 起，可代替上面三项。一个已加载世界的名称。新世界会按它的方式生成，但不会把种子告诉插件。 |
 | `storage` | 可选。默认的 `anvil`，或某个插件的[存储声明](../../../../../docs/plugins/STORAGE.md)的名称。 |
 | `source` | 可选，仅适用于 `anvil`。世界尚不存在时要复制的模板名称。 |
+| `seamless` | 可选。设为字节 1 时，只要两个世界的维度类型相同，玩家进出就不会出现加载画面：客户端不会得知这是另一个世界，只会收到不同的区块和实体。它不会随世界保存，因此每次都要给出。尚不支持它的服务器会忽略它，玩家会看到加载画面。 |
 
 已经保存过的世界只能用创建时的 `dimension_type`、`generator`、`seed` 和 `storage` 打开。所创建世界中的玩家和地形与其他世界中的一样。重启后它会从列表中消失，直到插件再次创建它，届时已保存的区块仍在。
 
@@ -139,6 +140,8 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 在默认的 `rescue-journal=true` 下，它们可以安全使用。删除或回滚世界之前，救援日志会先清除其中该世界的数据，因此之后即使崩溃，也不会让该世界重新出现，或将较新的区块写入其中。如果在世界的文件更改之前崩溃，世界会保持关闭时的状态。如果服务器未能移除救援日志的某个旧文件，`world_delete` 和 `world_rollback` 会返回 `conflict`，世界保持打开。下次完整保存时会再次尝试移除该文件。
 
 为此，服务器会在 tick 线程之外重写救援日志，去掉该世界的数据。在测量所用的机器上，32 MiB 的救援日志最多需要 0.25 秒，256 MiB（默认情况下超过该大小就会合并其文件）约需 1 秒，500 MiB（大致是它的上限）需要 2 到 3 秒。CPU 和磁盘繁忙时，耗时可能是平时的数倍。完成之前，卸载另一个世界，或对它进行上述任一调用，都会让游戏刻等待。要清理多个世界时，请等一个完成后再开始下一个。
+
+快照还会记录由哪些插件生成了该世界，回滚后由它们继续生成。如果其中某个插件不再适用，例如已不存在，或其版本不能继续旧版本，`world_rollback` 会返回 `conflict`，世界保持打开。原因记录在服务器日志中。参见[世界生成](worldgen.md#when-it-runs)。
 
 插件自己的[已保存记录](data-and-config.md)不会随世界一起删除或回滚。世界及其区块的记录按世界名称保留，因此同名的新世界会带有这些记录。请在删除世界之前，或在新世界打开之后，移除不需要的记录。
 
@@ -220,6 +223,38 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | `block_entity_nbt_merge(world, pos, nbt)` | 将 NBT 合并到方块实体中，与 `/data merge block` 相同，并发送给客户端。 | `out_of_region`。该位置没有方块实体时返回 `not_found`。字节不是单个 NBT 标签时返回 `bad_layout`，标签不是复合标签时返回 `bad_argument`。对于原版只允许管理员设置数据的方块（命令方块、讲台、告示牌、悬挂式告示牌、刷怪笼和试炼刷怪笼），没有 `console` 时返回 `denied`。超过 1 MiB 时返回 `budget_exceeded`。 |
 | `container_set_loot_table(world, pos, table, seed)` | 像 `/data merge block` 一样，为本区域内已加载的容器方块设置尚未生成的战利品表和种子。需要 `world_write`。可以在同一次调用中先用 `block_set` 放置容器，再调用此函数。种子为零时使用常规随机源。 | 战利品表 ID 无效或方块不支持战利品表时返回 `bad_argument`。 |
 
+## 方块的性质 {#what-a-block-is-like}
+
+以下调用返回某个方块状态本身的性质，与放置位置无关，原版方块和插件自己的方块都适用。它们随 API 1.39 加入，不需要世界，也不需要任何能力，插件加载完成后可在所有作用域中使用。只有存储调用、世界生成提供者的 `init` 和 `shutdown`，以及[操作记录事件](events.md#blocks-items-and-inventories)的处理函数会返回 `wrong_phase`。
+
+| 调用 | 返回 | 失败情况 |
+| --- | --- | --- |
+| `block_info(state)` | 一个 [`BlockInfo`](api/types.md#blockinfo)：方块、硬度和爆炸抗性、发出和阻挡的光、流体和方块实体、燃烧特性、稳固的面、活塞对它的作用、放置它的物品、滑度、在地图上的颜色，以及表示实心、可替换、会下落、需要工具等的 `BLOCK_FLAG_` 位。 | 数字不是方块状态时返回 `bad_argument`。加载期间返回 `wrong_phase`。 |
+| `block_shape(state, kind)` | `BLOCK_SHAPE_KIND_COLLISION` 返回碰撞箱，`BLOCK_SHAPE_KIND_OUTLINE` 返回玩家指向的轮廓。每个框 48 字节，形状为空时不返回任何框。 | 同上，其他种类返回 `bad_argument`。 |
+
+`calcite.blocks` 可替你读取这些结果。`breakable`、`burns`、`waterlogged`、`pushable`、`has(info, flags)` 和 `sturdy(info, face)` 接受一个 `BlockInfo`。`collision(ctx, state)` 和 `outline(ctx, state)` 返回 `ShapeBox` 列表，`top(boxes)` 返回它们的最高处。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.blocks.{breakable, collision, top}
+
+fn drills(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    let state = try ctx.block_get(world, pos)
+    let info = try ctx.block_info(state)
+    return breakable(info) and info.hardness <= 1.5f32
+}
+
+// How high someone stands on the block there, none for one they'd fall through.
+fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError {
+    let high = top(try collision(ctx, try ctx.block_get(world, pos))) else return none
+    return some(f64(pos.y) + high)
+}
+```
+
+返回的是方块自身的形状，不考虑周围的情况。在世界中，花、竹子、滴水石锥等少数方块会稍微偏离中心，潜影盒、移动中的活塞、脚手架和细雪的形状会随其内容或查询者而变化。
+
+首次使用这些调用时，服务器会计算所有状态，且只计算一次。这段时间不计入插件的 tick 预算。
+
 ## 方块何时被设置 {#when-blocks-are-set}
 
 调用的写入不会在调用运行时设置。宿主在调用发出每个写入时检查它，并把它与调用一起保留。只有成功的调用才会设置它的方块：返回错误、发生故障或超时的调用一个也不设置，而同一步骤中在它之前的调用仍会设置自己的方块。
@@ -295,7 +330,7 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## 保护、记录和编辑世界 {#protect-log-and-edit-a-world}
 
-API 1.11 为区域保护、更改记录和大规模编辑提供了专门的调用。`calcite.world_tools` 为它们提供了类型封装。读取更改需申请 `action_audit`，其余需申请 `world_write`。原始调用为 `world_changes_watch`、`world_changes_read`、`world_guards_set`、`world_edit`、`world_edit_read`、`world_edit_end`、`world_copy`。
+API 1.11 为区域保护、更改记录和大规模编辑提供了专门的调用。`calcite.world_tools` 为它们提供了类型封装。读取更改需申请 `action_audit`，其余需申请 `world_write`。原始调用为 `world_changes_watch`、`world_changes_read`、`world_guards_set`、`world_guards_read`、`world_edit`、`world_edit_read`、`world_edit_end`、`world_copy`。
 
 `set_guards` 替换本插件在某个世界中保护的区域框。服务器会自行将它们应用于爆炸、火、流体、活塞、生物、生长以及 [`world_guards_set`](api/world.md#world_guards_set) 中的其他原因，不调用插件。使用 `deny_from_outside` 可在边界处阻止水或活塞，而不影响框内的。区域框重叠时，以涉及该原因且优先级最高的为准。重新加载或插件因错误被停用后，区域框仍然保留，因此只需在变化时重新设置。它们随世界一起保存，因此重启后从第一刻起就生效；插件不在时，其区域框会等它回来。如果保存它们的文件（维度文件夹中的 `data/calcite/guards.dat`）损坏，在插件重新设置之前，它们不起保护作用。此时服务器日志会指出是哪个世界，该文件则保留为 `guards.dat_old`。
 
@@ -303,15 +338,123 @@ API 1.11 为区域保护、更改记录和大规模编辑提供了专门的调�
 
 区域框还可以拒绝进入（`ACT_ENTER`）和离开（`ACT_LEAVE`）、丢弃和拾取物品、末影珍珠和紫颂果；使用 `all_commanded` 还可拒绝命令和其他插件所做的更改。插件自己的区域框从不阻止它自己，为成员执行的命令或编辑也会放行。这包括它们添加、更改或移除的实体，例如 `/summon` 和 `/kill`。`ACT_ARRIVE` 拒绝通过命令传送、加入服务器或重生到达，本应在该处加入或重生的玩家会前往世界出生点。`ACT_HEAL` 和 `ACT_HUNGER` 会停止自然恢复和饥饿，对成员同样有效。设置 `mobs` 后，区域框关于生成的规则只针对这些实体类型。给区域框设置 `tag` 后，无论玩家以何种方式进出，`"player_boxes_changed"` 都会告知本插件。拒绝生长的框内，任何人都不能使用骨粉。要自行决定某个行为，请取消 `"block_break"`、`"block_place"`、`"player_interact_block"`、`"player_interact_entity"` 或 [`"player_attack_entity"`](events.md)。
 
+从 API 1.40 起，区域框可以只针对某些事物。`types` 列出方块、实体类型和物品，或在 `#` 之后列出它们的标签，包括插件自己的标签；此时区域框的所有规则只针对这些，使用 `all_but` 则针对除此之外的一切。优先级较低的区域框决定其余部分。因此，一块拒绝建造的地皮仍可让任何人放置火把，只需在其上再加一个由 `Guard.about` 根据第一个创建的区域框。生物或爆炸的行为按其背后的实体判断。世界的行为按生长、蔓延、腐烂或融化的方块，或其位置变成的东西判断。玩家用来建造、放下或更改的东西，按物品以及方块或实体判断，只要其中之一在 `types` 中即可。在物品不参与的情况下，例如调整中继器、转动展示框中的东西或坐上坐垫，只按方块或实体判断，破坏、攻击、打开和使用也是如此。空列表不针对任何东西。`all_typed` 包含这种区域框可以列出的原因，对于其他原因 `set_guards` 会以 `bad_argument` 失败。服务器没有的名称不针对任何东西，标签会随 `/reload` 更新。
+
+要保护插件自定义的生物免受玩家攻击，请设置 `types`。与 1.0 一样，未设置 `types` 的区域框仍可通过 `ACT_BREAK` 和 `ACT_PLACED_HURT` 保护启用了 `pickable` 的物体免受直接攻击和弹射物伤害。标签和 `:bat` 这样的名称只在 `types` 中匹配。原有的 `mobs` 列表仍然只在生物生成时匹配实体类型 ID。每次调用最多允许 65,536 个名称，只统计 `types` 引用的列表，共用的列表只计一次。
+
+区域插件通常具有的一些标志，以区域框表示：
+
+| 标志 | 原因 | `types` |
+| --- | --- | --- |
+| `enderman-grief` | `CAUSE_MOB` | `minecraft:enderman` |
+| `snowman-trails` | `CAUSE_MOB` | `minecraft:snow_golem` |
+| `snow-fall` | `CAUSE_FREEZE` | `minecraft:snow`, `minecraft:powder_snow_cauldron` |
+| `ice-form` | `CAUSE_FREEZE` | `minecraft:ice` |
+| `leaf-decay` | `CAUSE_DECAY` | `#minecraft:leaves` |
+| `crop-growth` | `CAUSE_GROWTH` | `#minecraft:crops` |
+| `sleep` | `ACT_USE` | `#minecraft:beds` |
+| `lighter` | `ACT_BUILD` | `minecraft:flint_and_steel`, `minecraft:fire_charge` |
+| `item-frame-rotation` | `ACT_BUILD` | `minecraft:item_frame`, `minecraft:glow_item_frame` |
+| `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
+| `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
+
+区域框判断的是玩家破坏或放下的方块及其另一半，而不是随之变化的东西。保护告示牌、火把或铁轨的区域框，仍允许挖掉它们所附着的方块，从而使它们掉落；保护矮草丛、雪或水的区域框，仍允许在其中建造。请把它们所依附的方块也列出来，或取消 `"block_break"` 和 `"block_place"`。其他插件在 `"block_place"` 中把方块改成的东西不会再次判断。点燃苦力怕是针对苦力怕的 `ACT_USE_ENTITY`，因此 `lighter` 无法阻止。
+
+把物品放入展示框和在其中转动它是同一种行为，骑乘生物和喂食它也是如此。阻止 `#minecraft:logs` 生长的区域框会留下没有树干的树，因此请列出树苗以阻止整棵树。床和重生锚爆炸时背后没有实体，因此只有使用 `all_but` 或没有 `types` 的区域框才能阻止它们。
+
+`joined` 使编号相同的区域框在 `deny_from_outside` 方面成为同一个地方：水、熔岩和活塞可以在它们之间通行，但仍不能从其他地方进入。它用于由多个区域框组成的领地。其他插件中具有该编号的区域框与你的互不相干。
+
+`message` 是纯文本。如需颜色、翻译或悬停提示，请改为给 `text` 一个组件，例如 `try Text.parse("<red>This plot is taken").component(ctx)`。带有 `fallback` 的 `translate` 会在资源包提供译文时，向每个玩家显示其自己的语言。每次点击被拒绝时都会重新发送，因此请保持简短。`text` 超过 64 KiB 时，`set_guards` 以 `bad_argument` 失败。
+
+`read_guards` 按 `set_guards` 接受的形式返回此插件的区域框，优先级最高的在前。它用于检查重启后世界中还保留着什么，或用于自身不保存任何内容的插件。它返回的是当前生效的内容，因此不包括同一次调用刚刚设置的内容；它每次都会读取所有区域框，因此不要每刻都调用。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{read_guards, set_guards}
+
+@plugin(id: "signs", name: "Signs", version: "0.1.0", api: "1.40")
+pub struct Signs {
+    sign: Sign
+}
+
+@command("sign")
+pub fn sign(ctx: RegionCtx) -> Text ! Text {
+    let count = match repaint(ctx) { ok(n) => n, err(e) => fail Text.plain("failed {e.code}") }
+    return Text.plain("{count} boxes")
+}
+
+// Puts one message on every box this plugin has in the world.
+fn repaint(ctx: RegionCtx) -> usize ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    var mine = try read_guards(ctx, world)
+    let text = try Text.parse("<red>This plot is taken").component(ctx)
+    for i in 0..mine.guards.len() { mine.guards[i].text = text.copy() }
+    try set_guards(ctx, world, mine.guards, mine.members, mine.exempt)
+    return mine.guards.len()
+}
+```
+
+区域框不区分伤害的种类。[`"entity_damage"`](events.md) 会区分，因此请改为取消该事件。这个例子用两个区域框和两个例外布置一块地：
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{ACT_BUILD, ACT_USE, CAUSE_MOB, Guard, all_fluids, all_player_acts, mask_of, set_guards}
+
+@plugin(id: "plots", name: "Plots", version: "0.1.0", api: "1.40")
+pub struct Plots {
+    plot: Plot
+}
+
+@command("plot")
+pub fn plot(ctx: RegionCtx) ! Text {
+    match lay_out(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn lay_out(ctx: RegionCtx) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let house = Guard {
+        min: BlockPos { x: 0, y: -64, z: 0 },
+        max: BlockPos { x: 31, y: 319, z: 31 },
+        deny: all_player_acts(),
+        deny_from_outside: all_fluids(),
+        message: "This plot is taken",
+        joined: 1,
+    }
+    // Water may run from the house into the garden, but not in from the street.
+    var garden = house.copy()
+    garden.min.x = 32
+    garden.max.x = 47
+    // Anyone may put down torches and beds in the house, and sleep there.
+    var guests = house.about(["minecraft:torch", "#minecraft:beds"], allow: mask_of([ACT_BUILD, ACT_USE]))
+    guests.priority = 1
+    // Endermen leave the garden alone. A snow golem still leaves its trail.
+    let endermen = garden.about(["minecraft:enderman"], deny: mask_of([CAUSE_MOB]))
+    try set_guards(ctx, world, [house, garden, guests, endermen])
+}
+```
+
 `watch_changes` 保存此后世界中的每个方块更改；除非 `data` 为 false，还会保存容器槽位和方块实体数据的更改。每个更改都注明原因，并在服务器知道时注明玩家或实体、插件以及来源方块。命令造成的更改会注明执行它的玩家。世界生成不会被记录。设置 `items` 后，还会保存每个掉落物的去向：掉落、被取走、并入另一个或丢失，其 UUID 可由 `ItemIds.of` 读取。玩家扔出的物品以该玩家为原因，玩家挖掉的方块和近战杀死的生物掉落的物品也一样。只有被扔出的物品，其 `ItemIds` 才有 `thrower`，即扔出它的玩家或生物。若原因是玩家，但不是 `thrower`，则是某个生物因该玩家而扔出的，例如悦灵或铜傀儡。穿过传送门的掉落物会记为在一个世界中丢失，在另一个世界中出现，原因都是 `CAUSE_PORTAL`，并保留其 `thrower`。由命令或插件带过去的掉落物，原因则是该命令或插件。设置 `entities` 后，还会保存物品展示框、画、盔甲架、船、矿车和末影水晶的放置与消失，并附上可将其放回的数据。
+
+从 API 1.42 起，设置 `held` 后，还会保存物品展示框、盔甲架、运输船、运输矿车、漏斗矿车和玩家末影箱中每个发生变化的槽位。`HeldChange.of` 读取这样的更改：实体的 UUID 或末影箱的主人、槽位、更改前后的物品堆，以及展示框中物品的转动程度。它也会开启 `entities`，因为带着物品放置或消失的实体只产生一个更改，其数据中包含它装有的一切。区块加载或卸载不会更改任何东西。当物品堆在实体与方块或掉落物之间转移时，实体的更改可能晚于另一方的更改。末影箱的更改位于其主人所在世界中主人的位置。驴等带箱子的动物，以及生物穿戴的东西，不会保存。较旧的服务器会以 `bad_argument` 拒绝 `held`。
+
+要放回这样的物品堆，请先查看槽位中是否仍是该更改留下的内容，因为以下调用都不会检查。
+
+- 物品展示框：使用带 `Item` 和 `ItemRotation` 的 `entity_nbt_merge`。`Item` 为 `minecraft:air` 时会将其清空。
+- 运输船或矿车：使用带 `Items` 的 `entity_nbt_merge`，它会替换整个列表。请从 `entity_nbt_read` 取得列表，并更改其中的槽位。
+- 已经消失的实体：使用 `Edit.add_entity`，并传入其 `CHANGE_ENTITY_GONE` 的数据，其中包含它装有的一切。
+- 主人在线时的末影箱：用 `command_run_console` 运行 `item replace entity <name> enderchest.<slot> with <item>`。
 
 用 `read_changes` 分页读取，并在从其 `next` 继续之前先存好每一页，因为继续读取会让服务器丢弃之前的更改。如果 `missed` 不为 0，说明插件读取太慢，已丢失相应数量的更改。`MISSED_UNKNOWN` 不是数量，而是表示所用编号来自旧记录。
 
 每个世界都有自己的更改记录，编号各自独立，且不会存盘。以下情况会开始新的记录：服务器启动（包括热重启）、世界重新加载，以及某个插件开始监视一个此前没有插件监视的世界。使用旧记录中的 `next` 会得到从保存的最旧更改开始的一页，`missed` 为 `MISSED_UNKNOWN`，即使插件之前已经全部读完。重新加载插件不会开始新的记录。`on_unload` 不能读取记录，`"server_stopping"` 也只有具备 `whole_world` 的插件才能读取，因此如果不能有任何丢失，请在 `"tick_end"` 中读到末尾，并随每一页保存其 `waiting` 是否为 0。重启后即可据此判断插件当时是否落后。插件最后一次读取之后、玩家离开和服务器停止期间发生的更改，不会为任何插件保留。
 
-`Edit` 收集方块并交给 `queue`，由它分摊到多个刻中，并加载所需区块。大型编辑的各部分并行进行，因此每个方块只设置一次。`read_edit` 返回进度，并在结束后返回撤销所需的行。`queue_rows` 应用这些行，并保留之后又变动的方块。编辑不会在服务器停止后继续。其他插件的区域框可能阻止编辑中的方块，这些方块计为冲突。`set_line` 和 `fill` 中每一行向东的方块只占一个方块的空间，`set_biome` 设置生物群系，`add_entity` 和 `remove_entity` 添加和移除实体；撤销时这些都会恢复。
+`Edit` 收集方块并交给 `queue`，由它分摊到多个刻中，并加载所需区块。大型编辑的各部分并行进行，因此每个方块只设置一次。`read_edit` 返回进度，并在结束后返回撤销所需的行。`queue_rows` 应用这些行，并保留之后又变动的方块。如果一次编辑对某些方块设置了两次，且其撤销超过一页，请在上一页的编辑完成后再将下一页加入队列，否则其中一些方块会保持原样。编辑不会在服务器停止后继续。受其他插件的区域框保护的方块计为冲突。从 API 1.31 起，仅在 `stream: true` 时才将这些冲突计入 `refused`，否则该值保持为零。`set_line` 和 `fill` 中每一行向东的方块只占一个方块的空间，`set_biome` 设置生物群系，`add_entity` 和 `remove_entity` 添加和移除实体；撤销时这些都会恢复。如果编辑保留撤销行，但无法写入方块实体的 NBT，就会保留该方块并计入 `failed`。仅在使用 `stream: true` 时，如果撤销行加上 64 字节的页头超过 1 MiB，编辑也会跳过该方块或实体并计为失败。编辑旁边被连带破坏的东西不包含在撤销中，例如被它移除的墙上的火把，或门的另一半。传入 `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE`，它们就会保持原样。
 
-`copy_area` 可复制最多 268,435,456 个方块的框，无论远近，包括方块实体数据，并可按要求包括生物群系和实体。完成后用 `read_edit` 读取各行，再用 `paste` 将每一页移动任意距离后粘贴，或先通过 `rows_in` 旋转或筛选。世界中有编辑或复制正在进行时，其中的画和物品展示框缺少墙面也不会掉落，因此可以先于墙面粘贴。一个插件的复制、编辑和撤销行在一个世界中最多占用 64 MiB，空间用尽的会以 `EDIT_STOPPED` 停在那里。无论有多少区域框，查询一次都远不到一微秒；监视会让每次方块更改多花一点时间；没有插件监视的世界不会记录任何内容。
+`copy_area` 可复制最多 268,435,456 个方块的框，无论远近，包括方块实体数据，并可按要求包括生物群系和实体。完成后用 `read_edit` 读取各行，再用 `paste` 将每一页移动任意距离后粘贴，或先通过 `rows_in` 旋转或筛选。世界中有编辑或复制正在进行时，其中的画和物品展示框缺少墙面也不会掉落，因此可以先于墙面粘贴。一个插件的复制、编辑和撤销行在一个世界中最多占用 64 MiB，空间用尽的会以 `EDIT_STOPPED` 停在那里。使用 `stream: true` 时，如果某一行加上 64 字节的页头超过 1 MiB，复制会在该行之前停止。无论有多少区域框，查询一次都远不到一微秒；监视会让每次方块更改多花一点时间；没有插件监视的世界不会记录任何内容。
 
 要将某个区域恢复为最初生成时的样子，请用 `world_like` 打开一个临时世界（它会在上面的设置中使用 `like`），并对其中相同的框使用 `copy_area`。将各行原位粘贴到真实世界，然后用 `world_delete` 删除临时世界。这需要 `dynamic_worlds` 能力。
 
@@ -373,6 +516,329 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+这个插件会说明谁从运输船、矿车、展示框、盔甲架和末影箱中取走了什么：
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{HeldChange, read_changes, watch_changes}
+
+@plugin(id: "carts")
+pub struct Carts {
+    watch: Watch
+    held: Held
+}
+
+@command("cartwatch")
+pub fn watch(ctx: RegionCtx) ! Text {
+    match start(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn start(ctx: RegionCtx) ! AbiError {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), held: true)
+}
+
+@command("carts")
+pub fn held(ctx: RegionCtx) ! Text {
+    match list(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn list(ctx: RegionCtx) ! AbiError {
+    let page = try read_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), most: 100)
+    for change in page.changes {
+        let was = HeldChange.of(change) else continue
+        if was.before.is_empty() { continue }
+        let who = page.causes[change.cause].actor else continue
+        try ctx.log(LOG_LEVEL_INFO, "{who.most} {who.least} changed slot {was.slot} of a {was.entity}")
+    }
+}
+```
+
+### 将物品放回容器 {#put-items-back-into-a-container}
+
+从 API 1.33 起，`Edit.set_slot` 设置容器的一个槽位，无论远近，其余部分保持不变。用 `expect` 给出届时槽位中应有的内容，或用 `none` 表示任何内容均可；此后被人动过的槽位会保持原样，并计为冲突。`undo_slot` 对 `read_changes` 给出的更改执行此操作：如果替换它的内容仍在，就放回槽位中原有的东西，或告示牌的文字和唱片机中的唱片。
+
+- 物品堆是不带槽位的 NBT，与记录中的更改形式相同，为空表示没有东西。
+- 槽位是方块实体自己的，因此大箱子的每一半都有 0 到 26。
+- 即使只涉及一个槽位，服务器也会读写容器中的全部内容。因此每一行计入 `rate` 时，每个槽位算一个方块，容器数据每 8 字节再算一个。移除或设置整个带数据的方块或实体时也是如此。装满了满的潜影盒的箱子可能算作超过 10,000 个方块。
+- 方块本身保持不变，但雕纹书架、唱片机和讲台除外，它们的状态会显示其中是否有东西。
+- 战利品尚未生成的容器会将所有操作作为冲突拒绝。服务器无法读取的物品、容器没有的槽位或战利品表会计入 `failed`，原有的内容保持不变。因此，已生成战利品的箱子可以再次清空，但无法回到生成之前。
+- 打开的菜单会在同一刻显示新的物品堆。先取走物品堆的玩家会保留它，编辑随后会发现冲突，因此不会有东西被复制。
+- 这种编辑的撤销与其他编辑一样读取和加入队列。
+
+要在撤销操作入队前查看具体改动，请对 `rows_in` 返回的每一行调用 `row.slots()`。每个 `SlotEdit` 都给出槽位、要恢复的物品堆和预期的当前内容。槽位 `-1` 保存方块实体的其他数据。`stack` 为空时会清空槽位。`expect` 为 `none` 时接受任何内容，为 `some([])` 时要求槽位为空。其他类型的行返回空列表。
+
+`/guard_chests` 开始记录，`/give_back` 撤销此后被移动的内容。大型编辑的各部分并行进行，因此多次变化的槽位只设置一次：
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{CHANGE_DATA, CHANGE_SLOT, Change, Edit, read_changes, watch_changes}
+
+@plugin(id: "give_back", name: "Give back", version: "0.1.0")
+pub struct GiveBack {
+    use_it: UseIt
+    guard_chests: GuardChests
+    give_back: GiveBackCommand
+}
+
+@permission("give_back.use", default: Access.Op, level: 2)
+pub struct UseIt {}
+
+@command("guard_chests", requires: "give_back.use")
+pub fn guard_chests(ctx: GlobalCtx) -> Text ! Text {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")))
+    return Text.plain("Logging.")
+}
+
+@command("give_back", requires: "give_back.use")
+pub fn give_back_command(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    // What each slot held before the first of its changes and after the last.
+    var slots = LinkedMap<String, Change>()
+    var from = 0i64
+    loop {
+        // Reading on lets the server forget the page before.
+        let page = try read_changes(ctx, world, from: from)
+        if page.changes.is_empty() { break }
+        for change in page.changes {
+            // Not what this command put back earlier, or it would take that out again.
+            if page.causes[change.cause].plugin == "give_back" { continue }
+            if change.kind != CHANGE_SLOT and change.kind != CHANGE_DATA { continue }
+            let key = "{change.pos.x} {change.pos.y} {change.pos.z} {change.slot}"
+            var whole = change.copy()
+            if let first = slots.find(key) { whole.before = first.before.copy() }
+            slots.insert(key, whole)
+        }
+        from = page.next
+    }
+    var edit = Edit.new()
+    for (_, change) in slots { _ = try edit.undo_slot(change) }
+    if edit.len() > 0 { _ = try edit.queue(ctx, world) }
+    return Text.plain("Putting back {edit.len()} changes.")
+}
+```
+
+它请求 `action_audit`、`commands`、`permissions` 和 `world_write`。
+
+### 镜像或旋转后粘贴副本 {#paste-a-copy-mirrored-or-turned}
+
+从 API 1.34 起，给 `paste` 一个 `turn`，服务器就会放置各行：先镜像，再围绕方块 `about` 旋转，然后移动 `by`。无论页中包含什么，插件都按读取时的样子传递每一页。
+
+- `mirror` 和 `rotation` 与 [`blocks_transform`](#mirror-and-rotate-a-selection) 的相同，包括 `BLOCK_MIRROR_UPSIDE_DOWN`，方块也以同样的方式转动。箱子保留其物品，告示牌保留其文字。
+- 物品展示框和画随所在的墙转动，其他实体随骑乘在它们上面的东西一起转动。上下颠倒时，后者仍保持直立，在其方块中的高度不变。
+- 数据中指向其他位置的坐标会保持原值，例如蜜蜂的 `hive_pos` 和末地折跃门的 `exit_portal`。
+- `Turn {}` 只移动各行。这比不带它的 `paste` 更快，后者会在插件中逐行处理。
+- `Turn.place` 说明方块会到哪里，用于找出粘贴将覆盖的区域的各个角。
+- 生物群系以每边 4 个方块的单元为单位。旋转后单元的角正好落在另一单元的角上时，它们会对齐，否则归入该角所落入的单元。
+- `Edit.turn` 对之后添加到 `Edit` 的各行执行同样的操作。它们所预期的状态按你给出的样子比较，不会旋转。
+- 会把方块放到世界上方或下方之外的编辑会被整体拒绝，并返回 `bad_argument`。
+
+`/copy_house` 复制一个区域，`/paste_house` 将其旋转四分之一圈后放下，角位于你指定的位置：
+
+```calx
+import calcite.{BLOCK_ROTATION_CLOCKWISE_90, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, permission, plugin, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Turn, copy_area, paste, read_edit}
+
+@plugin(id: "house", name: "House", version: "0.1.0")
+pub struct House {
+    use_it: UseHouse
+    copied: Copied
+    copy_house: CopyHouse
+    paste_house: PasteHouse
+}
+
+@permission("house.use", default: Access.Op, level: 2)
+pub struct UseHouse {}
+
+@session(per: Owner.Global)
+pub struct Copied {
+    pub number: i64 = 0
+}
+
+@command("copy_house", requires: "house.use")
+pub fn copy_house(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = try copy_area(ctx, world, BlockPos { x: 0, y: 64, z: 0 }, BlockPos { x: 15, y: 79, z: 15 }, entities: true)
+    try (Copied { number: number }).put(ctx)
+    return Text.plain("Copying.")
+}
+
+@command("paste_house", requires: "house.use")
+pub fn paste_house(ctx: GlobalCtx, x: i32, y: i32, z: i32) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = (try Copied.of(ctx)).number
+    if (try read_edit(ctx, world, number)).phase != EDIT_DONE { return Text.plain("Copy it first, and wait until that's done.") }
+    let turn = Turn { rotation: BLOCK_ROTATION_CLOCKWISE_90, about: BlockPos { x: 0, y: 64, z: 0 } }
+    // The corner of the house then is where its south-west one goes.
+    let corner = turn.place(BlockPos { x: 0, y: 64, z: 15 })
+    var next = 0i64
+    loop {
+        let page = try read_edit(ctx, world, number, next, 65536)
+        if page.undo.is_empty() { break }
+        _ = try paste(ctx, world, page.undo, BlockPos { x: x - corner.x, y: y - corner.y, z: z - corner.z }, turn: some(turn))
+        next = page.next
+    }
+    return Text.plain("Pasting.")
+}
+```
+
+它请求 `commands`、`permissions`、`persistence` 和 `world_write`。
+
+### 在大范围内替换和混合方块 {#replace-and-mix-blocks-in-a-large-area}
+
+从 API 1.32 起，`Edit.fill_box` 无论大小都只占编辑的一行，因此插件处理十个方块与一千万个方块的工作量相同。`states` 指定可以替换的方块，`mix` 指定要放在那里的方块，由服务器为每个方块做出选择。
+
+- `states` 接受状态 ID 的范围。`states_of` 给出一个方块的全部状态，无论其朝向如何。使用 `except: true` 时，表示除此之外的所有状态。
+- 集合未包含的方块保持不变，也不算冲突，但会计入 `rate`；一个世界中所有编辑合计每刻最多 65,536 个方块。100 × 100 × 100 个方块的框至少需要 16 刻。
+- `mix` 接受各个状态及其权重。同样的混合和种子每次都会让同一位置得到相同的方块，因此可以分块完成一个区域，也可以重做。
+- `states` 和 `mix` 给出的内容只在调用它们的那个 `Edit` 中有效，用于之后添加的方块、线和框。一次编辑中两者各最多 64 个。
+- 一行中的框最多包含 268,435,456 个方块，更大的框由 `fill_box` 拆分。
+- 撤销混合时每个方块约需 24 字节，因此超过 280 万个方块的混合会达到 64 MiB。请用 `stream: true` 将其加入队列，并如下文所示在运行时读取各行，或使用 `undo: false`。
+
+`/weather_walls` 把一个区域中的石头变成看起来陈旧的混合，其他一切保持不变：
+
+```calx
+import calcite.{BlockPos, GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{Edit, states_of}
+
+@plugin(id: "weathering", name: "Weathering", version: "0.1.0")
+pub struct Weathering {
+    use_it: UseWeathering
+    weather: WeatherWalls
+}
+
+@permission("weathering.use", default: Access.Op, level: 2)
+pub struct UseWeathering {}
+
+@command("weather_walls", requires: "weathering.use")
+pub fn weather_walls(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let whole = try ctx.block_state_resolve(String("minecraft:stone_bricks"))
+    let cracked = try ctx.block_state_resolve(String("minecraft:cracked_stone_bricks"))
+    let mossy = try ctx.block_state_resolve(String("minecraft:mossy_stone_bricks"))
+    var edit = Edit.new()
+    let stone = try edit.states([try states_of(ctx, String("minecraft:stone")), try states_of(ctx, String("minecraft:stone_bricks"))])
+    let old = try edit.mix([(whole, 6), (cracked, 3), (mossy, 1)], seed: 42)
+    edit.fill_box(BlockPos { x: 0, y: 60, z: 0 }, BlockPos { x: 199, y: 99, z: 199 }, old, expect: some(stone))
+    _ = try edit.queue(ctx, world, rate: 16384)
+    return Text.plain("Weathering {edit.len()} blocks.")
+}
+```
+
+它请求 `commands`、`permissions` 和 `world_write`。
+
+### 崩溃后仍保留编辑的撤销 {#keep-an-edits-undo-through-a-crash}
+
+如果在编辑结束后才读取各行，服务器在此之前停止或崩溃就会丢失它们，而已更改的方块仍会保留。从 API 1.31 起，用 `stream: true` 将编辑加入队列，`read_edit` 就会在其运行时给出各行。请每刻读取它们，并在同一次调用中用 `save_rows` 保存每一页。方块在 `@every` 和 `tick_start` 运行之前更改，救援日志将一刻中的方块和记录一起保存，因此被强制终止的服务器恢复后要么两者都有，要么都没有。正常停止时也会同时保存两者。
+
+- 流式传输的各行按方块更改的顺序到来。撤销时从最后一页开始，用 `last_first` 反转每一页，并在前一次编辑完成后再加入队列。
+- 从 `next` 继续读取会告诉服务器你已拥有之前的各行，服务器随后会丢弃它们。这会释放它们在 64 MiB 中占用的部分，因此编辑的撤销可以是任何大小。加入队列时的行在处理完之前仍会计入。如果从服务器仍保留的行之前开始读取，则不会得到任何行，此时 `next` 是它现有的第一行。
+- 插件未保存的行会在服务器停止或崩溃时丢失。如果插件在最后一刻的调用失败，或因[时间用尽](capabilities-and-budgets.md)而被跳过或停止，那一刻的行也会丢失。如果没有人读取，编辑会像其他编辑一样在 64 MiB 处停止；其插件被停用时也会停止。
+- 读取和保存一页会占用插件的时间，除非服务器所有者给得更多，否则每刻为 10 毫秒。一分钟内超出五次的插件会被停用，其流式编辑停在当前位置。与相邻方块不同的方块各占一行，因此请将这类编辑的 `rate` 保持在 8,192 或以下。
+- 服务器因无人在线而暂停时，流式编辑会等待，因为此时没有插件运行。
+- 两次保存的顺序由默认开启的救援日志保证。设置 `rescue-journal=false` 时，崩溃可能留下没有对应行的方块。
+- 一个世界的所有记录是一个文件，任何一条发生变化时都会重新写入。如果各行超过几 MiB，请将每一页也写入[文件](async-io.md)，一次一页，并在 `@io` 告知已写入之后再使用 `forget_rows`，切勿提前。
+
+编辑的编号只在服务器停止之前有效。请将它保存在 `@session` 记录中，并将撤销所需的内容保存在持久保存的记录中。
+
+`/pave` 铺设地板并保留原有的内容，`/unpave` 将其放回，即使在 `/pave` 中途崩溃之后也可以：
+
+```calx
+import calcite.{AbiError, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, every, permission, plugin, save, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Edit, forget_rows, last_first, queue_rows, read_edit, save_rows, saved_rows}
+
+@plugin(id: "paver", name: "Paver", version: "0.1.0")
+pub struct Paver {
+    use_paver: UsePaver
+    kept: Kept
+    work: Work
+    pave: Pave
+    unpave: Unpave
+    go_on: GoOn
+}
+
+@permission("paver.use", default: Access.Op, level: 2)
+pub struct UsePaver {}
+
+// How many pages undo the floor.
+@save(per: Owner.Global)
+pub struct Kept {
+    pub pages: i32 = 0
+}
+
+// The edit that's running, and the next of its rows to keep.
+@session(per: Owner.Global)
+pub struct Work {
+    pub edit: i64 = 0
+    pub next: i64 = 0
+    pub undoing: bool = false
+}
+
+@command("pave", requires: "paver.use")
+pub fn pave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).undoing or (try Work.of(ctx)).edit != 0 or (try Kept.of(ctx)).pages > 0 { fail Text.plain("Use /unpave first.") }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let stone = try ctx.block_state_resolve(String("minecraft:smooth_stone"))
+    var floor = Edit.new()
+    floor.fill(BlockPos { x: 0, y: 80, z: 0 }, BlockPos { x: 255, y: 80, z: 255 }, stone)
+    let numbers = try floor.queue(ctx, world, rate: 2048, stream: true)
+    try (Work { edit: numbers[0] }).put(ctx)
+    return Text.plain("Paving.")
+}
+
+@command("unpave", requires: "paver.use")
+pub fn unpave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).edit != 0 { fail Text.plain("Wait until it's done.") }
+    try (Work { undoing: true }).put(ctx)
+    return Text.plain("Putting it back.")
+}
+
+@every(ticks: 1)
+pub fn go_on(ctx: GlobalCtx) ! AbiError {
+    var work = try Work.of(ctx)
+    var kept = try Kept.of(ctx)
+    if work.edit == 0 and not work.undoing { return }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    if work.undoing {
+        if work.edit != 0 and (try read_edit(ctx, world, work.edit)).phase < EDIT_DONE { return }
+        if work.edit != 0 {
+            kept.pages -= 1
+            try forget_rows(ctx, world, "floor {kept.pages}")
+            try kept.put(ctx)
+        }
+        work.edit = 0
+        if kept.pages == 0 {
+            work.undoing = false
+        } else {
+            let rows = try saved_rows(ctx, world, "floor {kept.pages - 1}")
+            work.edit = try queue_rows(ctx, world, try last_first(rows))
+        }
+    } else {
+        let page = try read_edit(ctx, world, work.edit, work.next, 65536)
+        if not page.undo.is_empty() {
+            try save_rows(ctx, world, "floor {kept.pages}", page.undo)
+            kept.pages += 1
+            try kept.put(ctx)
+            work.next = page.next
+        } else if page.phase >= EDIT_DONE {
+            work.edit = 0
+        }
+    }
+    try work.put(ctx)
+}
+```
+
+它请求 `commands`、`permissions`、`persistence` 和 `world_write`。
+
 ## 区块 {#chunks}
 
 | 调用 | 作用 | 失败情况 |
@@ -389,6 +855,7 @@ fn list(ctx: RegionCtx) ! AbiError {
 `blocks_transform(box, states, mirror, rotation)` 接受 `blocks_read` 为某个框返回的字节，先镜像，再旋转，然后返回可供 `blocks_write` 使用的字节。楼梯、门等方块会随框一起转动，与原版的结构相同。它不更改任何方块。这些字节不包含方块实体和实体，因此箱子会变成空的。
 
 - `mirror` 为 `BLOCK_MIRROR_NONE`、`BLOCK_MIRROR_LEFT_RIGHT` 或 `BLOCK_MIRROR_FRONT_BACK`，`rotation` 为 `BLOCK_ROTATION_NONE`、`BLOCK_ROTATION_CLOCKWISE_90`、`BLOCK_ROTATION_CLOCKWISE_180` 或 `BLOCK_ROTATION_COUNTERCLOCKWISE_90`。
+- `BLOCK_MIRROR_UPSIDE_DOWN` 将框上下颠倒，`BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT` 和 `BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK` 还会将其横向镜像。台阶、楼梯、活板门、门和高大植物、滴水石锥、钟、灯笼、合成器、拼图方块、按钮、拉杆和砂轮，以及朝上或朝下的方块会随之翻转，蘑菇方块、紫颂植株和发光地衣等的上下两面也会翻转。没有这种状态的方块，例如铁轨、藤蔓、火把或漏斗，保持自己的状态；无法留在最终位置的方块，如果写入时带有方块更新，会照常被破坏。这三个值来自 API 1.34。较旧的服务器会为它们返回 `bad_argument`。
 - 只有 `box` 的大小起作用，最多 4,096 个方块。旋转四分之一圈会交换其 X 和 Z 方向的大小，因此写入时使用的框也必须交换这两个大小。
 - 框、字节数、状态、镜像或旋转不正确时返回 `bad_argument`，在区域之外返回 `wrong_phase`。
 

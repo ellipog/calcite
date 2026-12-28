@@ -1,0 +1,174 @@
+/// Advancements revoked and granted again through the recipes a player unlocks, one at a time and
+/// more than eight at once.
+///
+/// - Two advancements listening for the same recipe are awarded in the order vanilla's `HashMap`
+///   has their listeners. `t:an` and `t:c0` have the same hash, so that's the order they were last
+///   listened for again.
+/// - A reward's function that revokes an advancement while recipes are being given has it awarded
+///   again by a later one of them.
+/// - An advancement with several criteria is done once, by the recipe that completes it, also
+///   where only one of them was revoked.
+///
+/// Each reward adds a digit to the end of its player's score, so a score is the order they came in.
+module test.advancement_regrant
+
+import nbt.snbt.{parse}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped, with_registries}
+import world.advancements.{Advancement, Advancements}
+
+// What `t:pull` gives, in this order. A command's reward functions wait for it to end, so a revoke
+// between two recipes needs them given by an advancement a tick awards.
+const PULLED: [str; 10] = ["oak_planks", "crafting_table", "chest", "furnace", "ladder", "torch", "oak_slab", "oak_stairs", "oak_door", "oak_boat"]
+
+// A criterion `name` for unlocking `recipes`, an ID in quotes or a list of them.
+fn unlocks(name: str, recipes: str) -> String {
+    return "{name}:\{trigger:\"minecraft:recipe_unlocked\",conditions:\{recipes:{recipes}\}\}"
+}
+
+// The advancement `t:{name}`, rewarded with the function of its name, which adds `digit` to the
+// score `objective`, then runs `more`.
+fn add(v: mut Vanilla, all: mut List<Advancement>, name: str, criteria: String, requirements: str, objective: str, digit: i32, more: str) {
+    let value = parse("\{criteria:\{{criteria}\},requirements:{requirements},rewards:\{function:\"t:{name}\"\}\}")!
+    all.push(Advancement.of("t:{name}", value))
+    let text = "scoreboard players operation @s {objective} *= #ten ten\nscoreboard players add @s {objective} {digit}\n{more}\n"
+    v.world.functions.files.push((Identifier.parse("t:{name}")!, text))
+}
+
+// Vanilla's data with only the advancements here, so giving every recipe stays quick.
+fn data() -> Vanilla {
+    var v = load_vanilla_data()
+    var all = List<Advancement>()
+    add(mut v, mut all, "an", unlocks("go", "\"minecraft:stick\""), "[[\"go\"]]", "pair", 1, "")
+    add(mut v, mut all, "c0", unlocks("go", "[\"minecraft:stick\"]"), "[[\"go\"]]", "pair", 2, "")
+
+    add(mut v, mut all, "early", unlocks("go", "\"minecraft:oak_planks\""), "[[\"go\"]]", "seen", 1, "advancement revoke @s only t:late")
+    let furnace = unlocks("a", "\"minecraft:furnace\"")
+    let slab = unlocks("b", "\"minecraft:oak_slab\"")
+    add(mut v, mut all, "either", "{furnace},{slab}", "[[\"a\",\"b\"]]", "seen", 2, "")
+    let chest = unlocks("a", "\"minecraft:chest\"")
+    let stairs = unlocks("b", "\"minecraft:oak_stairs\"")
+    add(mut v, mut all, "both", "{chest},{stairs}", "[[\"a\"],[\"b\"]]", "seen", 3, "")
+    add(mut v, mut all, "late", unlocks("go", "\"minecraft:oak_boat\""), "[[\"go\"]]", "seen", 4, "")
+    add(mut v, mut all, "again", unlocks("go", "[\"minecraft:crafting_table\",\"minecraft:torch\",\"minecraft:oak_door\"]"), "[[\"go\"]]", "again", 1, "advancement revoke @s only t:again")
+
+    // Its function does nothing, but has the grant wait till the functions of the others can run.
+    var given = String()
+    for name in PULLED {
+        assert(v.recipes.value.find("minecraft:{name}") != none, "no recipe {name}")
+        if not given.is_empty() {
+            given.push_str(",")
+        }
+        given.push_str("\"minecraft:{name}\"")
+    }
+    all.push(Advancement.of("t:pull", parse("\{criteria:\{go:\{trigger:\"minecraft:tick\"\}\},requirements:[[\"go\"]],rewards:\{recipes:[{given}],function:\"t:pulled\"\}\}")!))
+    v.world.functions.files.push((Identifier.parse("t:pulled")!, String("time query gametime")))
+
+    var registries = v.registries.value.copy()
+    let registry = registries.find_reloadable(String("advancement"))!
+    for entry in all {
+        registries.reloadable[registry].add(Identifier.parse(entry.id.copy())!, none)
+    }
+    v = with_registries(v, registries)
+    var logs = List<Entry>()
+    v.advancements = Shared(Advancements.made(all, mut logs))
+    v.world.advancements = some(v.advancements.copy())
+    return v
+}
+
+// The player `who`'s score `objective` must be `want`.
+fn expect(rig: mut Rig, case: str, who: str, objective: str, want: i32) {
+    let got = answer(mut rig, "scoreboard players get {who} {objective}")
+    assert(got.contains(" has {want} "), "{case}: want {want}: {got}")
+}
+
+// `who` knowing no recipes, and their scores 0.
+fn reset(rig: mut Rig, who: str) {
+    rig.console("recipe take {who} *")
+    for objective in ["pair", "seen", "again"] {
+        rig.console("scoreboard players set {who} {objective} 0")
+    }
+}
+
+fn revoke(rig: mut Rig, who: str, what: str) {
+    let said = answer(mut rig, "advancement revoke {who} only {what}")
+    assert(said.contains("Revoked"), "revoking {what} from {who}: {said}")
+}
+
+// `t:an` and `t:c0`, both awarded by the stick's recipe.
+fn listener_order(rig: mut Rig) {
+    reset(mut rig, "A")
+    rig.console("recipe give A *")
+    expect(mut rig, "every recipe, nothing revoked", "A", "pair", 12)
+
+    // The one revoked first is listened for first, whether one recipe's given or all are.
+    for given in ["minecraft:stick", "*"] {
+        reset(mut rig, "A")
+        revoke(mut rig, "A", "t:c0")
+        revoke(mut rig, "A", "t:an")
+        rig.console("recipe give A {given}")
+        expect(mut rig, "c0 revoked first", "A", "pair", 21)
+
+        reset(mut rig, "A")
+        revoke(mut rig, "A", "t:an")
+        revoke(mut rig, "A", "t:c0")
+        rig.console("recipe give A {given}")
+        expect(mut rig, "an revoked first", "A", "pair", 12)
+    }
+
+    // One granted and revoked while the other's still listened for goes after it.
+    for given in ["minecraft:stick", "*"] {
+        revoke(mut rig, "A", "t:an")
+        revoke(mut rig, "A", "t:c0")
+        rig.console("advancement grant A only t:an")
+        revoke(mut rig, "A", "t:an")
+        reset(mut rig, "A")
+        rig.console("recipe give A {given}")
+        expect(mut rig, "an granted and revoked", "A", "pair", 21)
+    }
+}
+
+// The recipes of `t:pull` given by B's next tick, and what they award.
+fn pull(rig: mut Rig, case: str, want: i32) {
+    reset(mut rig, "B")
+    revoke(mut rig, "B", "t:pull")
+    rig.tick_n(3)
+    expect(mut rig, case, "B", "seen", want)
+    // `t:again` revokes itself each time, so each of its three recipes awards it.
+    expect(mut rig, case, "B", "again", 111)
+}
+
+// B did `t:pull` as they joined, and the others by it, with nothing revoked before. `t:late` is only ever revoked by
+// the reward of `t:early`, while the recipes are being given.
+fn revoked_midway(rig: mut Rig) {
+    expect(mut rig, "as B joined", "B", "seen", 1234)
+    expect(mut rig, "as B joined", "B", "again", 111)
+    for name in ["t:early", "t:either", "t:both"] {
+        revoke(mut rig, "B", name)
+    }
+    pull(mut rig, "revoked whole", 1234)
+
+    // With only its first criterion revoked, `t:both` is done by that one's recipe.
+    revoke(mut rig, "B", "t:early")
+    revoke(mut rig, "B", "t:either")
+    revoke(mut rig, "B", "t:both a")
+    pull(mut rig, "one criterion revoked", 1324)
+}
+
+pub fn main() {
+    let (made, _) = one_player(data(), RsaKey.generate(1024), "advancement_regrant", "A", true)
+    var rig = made
+    rig.console("scoreboard objectives add ten dummy")
+    rig.console("scoreboard players set #ten ten 10")
+    for objective in ["pair", "seen", "again"] {
+        rig.console("scoreboard objectives add {objective} dummy")
+    }
+    _ = rig.join("B")
+    rig.tick_n(3)
+    listener_order(mut rig)
+    revoked_midway(mut rig)
+    stopped(mut rig)
+    println("ok")
+}

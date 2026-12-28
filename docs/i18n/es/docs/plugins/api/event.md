@@ -156,7 +156,7 @@ Suscribe el plugin a un evento para las entidades que acepta un filtro, de modo 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 428 | 1.27 | global, solo durante la carga | `events` | `core` | independiente de la versión del protocolo |
+| 439 | 1.43 | global, solo durante la carga | `events` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
