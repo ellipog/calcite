@@ -18,7 +18,7 @@ import plugin.abi_v1.{AbiHandle, HANDLE_ENTITY, SCOPE_GLOBAL, STATUS_BAD_ARGUMEN
 import plugin.loader.{Notice}
 import plugin.notices.{entries}
 import plugin.service_host.{ServiceHost, World}
-import plugin.virtual.{Draft, EidPool, FAKE_FIRST, FAKE_LAST, FakeBlock, FakeEntity, FakePlace, Live, MAX_BLOCKS, MAX_ENTITY_BYTES, MAX_OBJECTS, MAX_SEEN, MAX_SEEN_ENTITIES, MAX_SPEC, MAX_STAGED, MAX_STAGED_BLOCKS, MAX_TOTAL_BYTES, MOVED_FIRST, MOVED_LAST, OBJECT_BYTES, Spec, Staged, Step, VIEWER_BYTES, VirtualOp, VirtualTable, carried_bytes, fake_entity_type, is_fake_id, object_handle, object_id, read_carried_entity_spec, read_spec, read_spec_given, read_spec_with, read_step, write_entity_spec}
+import plugin.virtual.{Draft, EidPool, FAKE_FIRST, FAKE_LAST, FakeAnimation, FakeBlock, FakeEntity, FakePlace, Live, MAX_BLOCKS, MAX_ENTITY_BYTES, MAX_OBJECTS, MAX_SEEN, MAX_SEEN_ENTITIES, MAX_SPEC, MAX_STAGED, MAX_STAGED_BLOCKS, MAX_TOTAL_BYTES, MOVED_FIRST, MOVED_LAST, OBJECT_BYTES, Spec, Staged, Step, VIEWER_BYTES, VirtualOp, VirtualTable, carried_bytes, fake_entity_type, is_fake_id, object_handle, object_id, read_carried_entity_spec, read_spec, read_spec_given, read_spec_with, read_step, write_entity_spec}
 import plugin.virtual_dialog.{Control, Dialog, Input, MAX_INPUTS, MAX_OPTIONS, MAX_PARTS, NumberInput, answer_bytes, read_answer, wire_dialog}
 import protocol.common.{ClientboundShowDialog, DialogHolder}
 import protocol.play.{BlockEntityInfo, ChunkData, ClientboundAddTransientBlock, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundLevelChunkWithLight, ClientboundSectionBlocksUpdate, ClientboundSetTime, Heightmap, LightData, LightLayer}
@@ -1002,6 +1002,7 @@ pub fn main() {
     step_view()
     look_specs()
     look_view()
+    animations()
     player_specs()
     player_view()
     equipment_specs()
@@ -1929,6 +1930,46 @@ fn look_specs() {
     write_entity_spec(mut w, carried)
     var r = Reader.new(w.into_bytes())
     check(read_carried_entity_spec(mut r)! == carried and r.left() == 0, "a carried fake entity's look range doesn't read back")
+}
+
+// An `animation` is staged with a step and told after it, for living types alone, with the stack in
+// the hand it swings. It's no field: a create, and an update of any other field, refuses it.
+fn animations() {
+    check(step_of("\{animation:\"swing_main_hand\"\}") == some(Step { animation: some(FakeAnimation.SwingMainHand) }) and step_of("\{animation:\"swing_off_hand\"\}") == some(Step { animation: some(FakeAnimation.SwingOffHand) }) and step_of("\{animation:\"hurt\"\}") == some(Step { animation: some(FakeAnimation.Hurt) }), "an animation doesn't read")
+    check(step_of("\{animation:\"swing_main_hand\",rotation:[90.0f,-5.0f],pos:[1.5d,64.0d,-2.0d]\}") == some(Step { pos: some((1.5, 64.0, -2.0)), rotation: some((90.0f32, -5.0f32)), animation: some(FakeAnimation.SwingMainHand) }), "an animation doesn't read with a step")
+    let zombie = dressed("equipment:\{mainhand:\{id:\"stone\"\}\}", none)!
+    for text in ["\{animation:\"jump\"\}", "\{animation:1\}", "\{animation:\"hurt\",invisible:1b\}"] {
+        check(step_of(text) == none and match read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes(text), 100, some(zombie.copy())) { ok(_) => false, err(s) => s == STATUS_BAD_ARGUMENT }, "{text} was read")
+    }
+    check(refusal("animation:\"hurt\"", none) == STATUS_BAD_ARGUMENT, "a fake entity was made with an animation")
+
+    let steve = Uuid.new(1, 1)
+    var t = VirtualTable {}
+    var d = Draft {}
+    let id = t.stage_create("p", mut d, VIRTUAL_KIND_FAKE_ENTITY, zombie.copy())!
+    let arrow = t.stage_create("p", mut d, VIRTUAL_KIND_FAKE_ENTITY, made(VIRTUAL_KIND_FAKE_ENTITY, "\{world:\"overworld\",type:\"arrow\",pos:[0.0d,64.0d,0.0d]\}"))!
+    check(match t.stage_step(mut d, arrow, Step { animation: some(FakeAnimation.Hurt) }) { ok => false, err(s) => s == STATUS_BAD_ARGUMENT }, "a new arrow was hurt")
+    t.commit("p", d)
+    // Shown to no one, there's nothing to tell.
+    var e = Draft {}
+    check(match t.stage_step(mut e, arrow, Step { animation: some(FakeAnimation.Hurt) }) { ok => false, err(s) => s == STATUS_BAD_ARGUMENT }, "an arrow was hurt")
+    t.stage_step(mut e, id, Step { animation: some(FakeAnimation.Hurt) })!
+    t.stage_show("p", mut e, id, steve, true)!
+    t.commit("p", e)
+    check(t.take_ops().len() == 1, "an animation is told to no one")
+    let kept = entity_of(t.before_update("p", Draft {}, id)!.1)
+    var f = Draft {}
+    t.stage_step(mut f, id, Step { animation: some(FakeAnimation.SwingOffHand) })!
+    t.stage_step(mut f, id, Step { rotation: some((90.0f32, 0.0f32)), animation: some(FakeAnimation.SwingMainHand) })!
+    t.stage_step(mut f, id, Step { animation: some(FakeAnimation.Hurt) })!
+    t.commit("p", f)
+    let turned = FakePlace { x: 0.0, y: 0.0, z: 0.0, yaw: 90.0f32, pitch: 0.0f32 }
+    let held = kept.equipment[String("mainhand")].copy()
+    check(t.take_ops() == [VirtualOp.Animate(id, FakeAnimation.SwingOffHand, none), VirtualOp.Move(id, turned), VirtualOp.Animate(id, FakeAnimation.SwingMainHand, some(held)), VirtualOp.Animate(id, FakeAnimation.Hurt, none)], "animations are told wrong")
+    var same = entity_of(t.before_update("p", Draft {}, id)!.1)
+    check(same.place() == turned, "an animation's step isn't kept")
+    same.yaw = kept.yaw
+    check(same == kept, "an animation is kept")
 }
 
 // Which way one that looks at the player is turned, and that it's worked out again only as

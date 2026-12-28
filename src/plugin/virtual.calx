@@ -97,8 +97,8 @@ const MOST_Y: f64 = 20000000.0
 const MOST_LOOK: i32 = 64
 // The most lines a hologram may have.
 const MOST_LINES: usize = 256
-// More bytes than an update of a place and a rotation takes, 60.
-const MOST_STEP: usize = 64
+// More bytes than an update of a place, a rotation and an animation takes, 89.
+const MOST_STEP: usize = 96
 
 /// The poses a fake entity may take, as `Pose`'s names, in its order.
 pub fn pose_names() -> List<str> {
@@ -184,11 +184,19 @@ pub struct FakePlace {
     pub pitch: f32
 }
 
-/// An update that gives a fake entity's place or rotation alone, as nearly all of a moving one's do:
-/// none for what it doesn't give.
+/// What a fake entity is told to do once, as an `animation` names it.
+pub enum FakeAnimation {
+    SwingMainHand
+    SwingOffHand
+    Hurt
+}
+
+/// An update that gives a fake entity's place, rotation or animation alone, as nearly all of a
+/// moving one's do: none for what it doesn't give.
 pub struct Step {
     pub pos: (f64, f64, f64)? = none
     pub rotation: (f32, f32)? = none
+    pub animation: FakeAnimation? = none
 }
 
 impl FakeEntity {
@@ -196,7 +204,8 @@ impl FakeEntity {
         return FakePlace { x: self.x, y: self.y, z: self.z, yaw: self.yaw, pitch: self.pitch }
     }
 
-    // Moves and turns it as `step` says. It takes as many bytes as before, as numbers do.
+    // Moves and turns it as `step` says. It takes as many bytes as before, as numbers do, and an
+    // animation's no part of it.
     fn take_step(mut self, step: Step) {
         if let (x, y, z) = step.pos {
             self.x = x
@@ -294,6 +303,8 @@ pub enum VirtualOp {
     Change(u64, Spec, List<Uuid>)
     /// A fake entity only moved or turned: where it is now, for everyone it's shown to.
     Move(u64, FakePlace)
+    /// What a fake entity does once, for everyone it's shown to, and the stack in the hand it swings.
+    Animate(u64, FakeAnimation, Tag?)
     Gone(u64, List<Uuid>)
 }
 
@@ -462,11 +473,11 @@ pub fn fake_entity_type(name: String) -> (String, i32, i32)? {
     return none
 }
 
-/// The step an update's `bytes` hold where they give a fake entity's place or rotation alone, so it
-/// needn't be read over the whole of what it was. None for anything else, a wrong one too, which
-/// `read_spec_with` reads or refuses.
+/// The step an update's `bytes` hold where they give a fake entity's place, rotation or animation
+/// alone, so it needn't be read over the whole of what it was. None for anything else, a wrong one
+/// too, which `read_spec_with` reads or refuses.
 pub fn read_step(bytes: List<u8>) -> Step? {
-    // No longer than both can be, so a big spec isn't decoded twice.
+    // No longer than all three can be, so a big spec isn't decoded twice.
     if bytes.len() > MOST_STEP { return none }
     var at: usize = 0
     let tag = match decode_any(bytes, mut at) {
@@ -486,6 +497,13 @@ pub fn read_step(bytes: List<u8>) -> Step? {
             match read_rotation(value) {
                 ok(r) => step.rotation = some(r),
                 err(_) => return none,
+            }
+        } else if key == "animation" {
+            match value {
+                Tag.String("swing_main_hand") => step.animation = some(FakeAnimation.SwingMainHand),
+                Tag.String("swing_off_hand") => step.animation = some(FakeAnimation.SwingOffHand),
+                Tag.String("hurt") => step.animation = some(FakeAnimation.Hurt),
+                _ => return none,
             }
         } else {
             return none
@@ -1150,10 +1168,19 @@ impl VirtualTable {
         return if o.spec.entity != none { some(o.spec.world.copy()) } else { none }
     }
 
+    // Whether object `id` is a fake entity of a living type, as a call with `draft` sees it.
+    fn is_living(self, draft: Draft, id: u64) -> bool {
+        if let s = draft.specs.find(id) { return if let e = s.entity { living_type_index(u32.wrap(e.type_id)) >= 0 } else { false } }
+        let o = self.live.find(id) else return false
+        return if let e = o.spec.entity { living_type_index(u32.wrap(e.type_id)) >= 0 } else { false }
+    }
+
     /// Stages `plugin`'s fake entity `id`'s `step` in `draft`, which `entity_world` checked:
-    /// `denied` past the call's limits. It takes no more bytes and shows no more than before, so
-    /// only its sending counts: 1, and 1 for each player who sees it.
+    /// `denied` past the call's limits, and `bad_argument` for an animation of a type that isn't
+    /// living, which clients don't animate. It takes no more bytes and shows no more than before,
+    /// so only its sending counts: 1, and 1 for each player who sees it.
     pub fn stage_step(self, draft: mut Draft, id: u64, step: Step) ! i32 {
+        if step.animation != none and not self.is_living(draft, id) { fail STATUS_BAD_ARGUMENT }
         let viewers = if let v = draft.viewers.find(id) { v.len() } else if let o = self.live.find(id) { o.viewers.len() } else { 0usize }
         try draft.room(1 + viewers)
         if let s = mut draft.specs.find(id) {
@@ -1287,7 +1314,16 @@ impl VirtualTable {
                     if let o = mut self.live.find(id) {
                         if let e = mut o.spec.entity {
                             e.take_step(step)
-                            if not o.viewers.is_empty() { self.ops.push(VirtualOp.Move(id, e.place())) }
+                            if o.viewers.is_empty() { continue }
+                            if step.pos != none or step.rotation != none { self.ops.push(VirtualOp.Move(id, e.place())) }
+                            if let does = step.animation {
+                                let held: Tag? = match does {
+                                    FakeAnimation.SwingMainHand => tag_at(e.equipment, "mainhand"),
+                                    FakeAnimation.SwingOffHand => tag_at(e.equipment, "offhand"),
+                                    FakeAnimation.Hurt => none,
+                                }
+                                self.ops.push(VirtualOp.Animate(id, does, held))
+                            }
                         }
                     }
                 },

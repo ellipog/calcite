@@ -209,6 +209,8 @@ A fake entity object is one entity of any type a client can be sent, except an e
 
 An update may give any of these fields and keeps the rest. Values in `nbt` are added to those given before. A new `type` takes that type's range unless `range` is given, and keeps only the `nbt` values any type may have, so a fake player's `name` and `skin` go too, and so do `equipment` and `look_range`. An update's `equipment` changes only the slots it gives. Each player sees at most 4096 fake entities across every plugin's objects. An object's fields, with its lines and every update's `nbt` values, take at most 256 KiB, its strings at most 65535 bytes each in Modified UTF-8, and its lists and compounds at most 512 levels deep as a hot restart carries them, where a line sits four levels in and an `nbt` value two. They count toward an invocation's 1048576 fake blocks as one, and one more for each 16 bytes. An update that gives only `pos`, `rotation` or both counts as one, and one more for each player it's shown to, so leave the other fields out when you move an entity. One plugin's fake entities and holograms take at most 32 MiB in all, and a create or update past that is `denied`.
 
+An update may also give `animation`, which a fake entity of a living type does once: `swing_main_hand`, `swing_off_hand` or `hurt`. A hand swings as the item in it does, and `hurt` makes no sound. Only players who have the entity in range at that moment see it, and nothing of it is kept. Give it alone or with `pos` and `rotation`, which together count no more than a move. Needs Calcite 1.2.
+
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
 import calcite.kit.{Source, to_bytes}

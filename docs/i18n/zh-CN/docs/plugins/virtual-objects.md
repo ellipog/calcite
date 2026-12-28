@@ -209,6 +209,8 @@ fn row_for(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32) -> V
 
 更新时可以给出其中任意字段，其余保持不变。`nbt` 中的值会加到之前给出的值上。新的 `type` 会采用该类型的范围，除非给出了 `range`，并且只保留任何类型都能有的 `nbt` 值，假玩家的 `name` 和 `skin` 以及 `equipment` 和 `look_range` 也会被去掉。更新中的 `equipment` 只改变给出的槽位。每个玩家在所有插件的对象中最多看到 4096 个假实体。一个对象的字段，连同其各行和所有更新的 `nbt` 值，最多占 256 KiB，其中每个字符串以 Modified UTF-8 计最多 65535 字节，列表和复合标签按热重启保留的形式最多嵌套 512 层，在这种形式中每行位于 4 层之内，`nbt` 的值位于 2 层之内。它们在一次调用的 1048576 个假方块中计为 1 个，每 16 字节再计 1 个。只给出 `pos`、`rotation` 或两者的更新计为 1 个，每向一名玩家显示再计 1 个，因此移动实体时请省略其他字段。一个插件的假实体和全息图合计最多占 32 MiB，超出的创建或更新返回 `denied`。
 
+更新中还可以给出 `animation`，即生物类型的假实体做一次的动作：`swing_main_hand`、`swing_off_hand` 或 `hurt`。手会按其中物品的方式挥动，`hurt` 不会发出声音。只有当时该实体在其范围内的玩家能看到，并且不会保存任何内容。可以单独给出，也可以与 `pos` 和 `rotation` 一起给出，合起来与只移动时计数相同。需要 Calcite 1.2。
+
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
 import calcite.kit.{Source, to_bytes}
