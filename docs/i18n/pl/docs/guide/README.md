@@ -1,6 +1,6 @@
 ---
 title: Jak prowadzić serwer Calcite
-description: Instalacja, konfiguracja, wstępne generowanie chunków, serwery proxy, konsola i profilowanie.
+description: Poradniki o prowadzeniu serwera Minecraft z Calcite. Instalacja, gra ze znajomymi, przejście z vanilla lub Paper, Docker, Pterodactyl, lagi, wtyczki i ustawienia.
 ---
 
 # Jak prowadzić serwer Calcite
@@ -21,16 +21,25 @@ W systemach Linux i macOS gracze pozostają połączeni z serwerem zarówno podc
 ## Spis treści {#pages}
 
 1. [Pierwsze kroki](start.md)
-2. [Gra ze znajomymi](friends.md)
-3. [Konfiguracja](configuration.md)
-4. [Restarty, awarie i hosting](../hosting.md)
-5. [Docker i panele hostingowe](docker.md)
-6. [Wstępne generowanie chunków](../pregen.md)
-7. [Serwer za proxy](proxies.md)
-8. [Konsola](console.md)
-9. [Instalowanie wtyczek](installing-plugins.md)
-10. [Nagrywanie i odtwarzanie](recording.md)
-11. [Światy i zgodność z wersją vanilla](vanilla.md)
-12. [Mapy światów i generatorów](maps.md)
-13. [Profilowanie](profiling.md)
-14. [Twoja pierwsza natywna wtyczka w języku Calx](../plugins/first-plugin.md)
+2. [Serwer Minecraft dla znajomych](friends.md)
+3. [Przejście z serwera vanilla lub Paper](vanilla.md)
+4. [Konfiguracja](configuration.md)
+5. [Ile RAM-u potrzebuje serwer Minecraft?](server-ram.md)
+6. [Restarty, awarie i hosting](../hosting.md)
+7. [Jak zrestartować serwer Minecraft bez wyrzucania graczy](restart-without-kicking.md)
+8. [Serwer Minecraft w Dockerze](docker.md)
+9. [Szablon (egg) dla paneli Pterodactyl i Pelican](pterodactyl.md)
+10. [Jak naprawić lagi na serwerze](lag.md)
+11. [Profilowanie lagów na serwerze](profiling.md)
+12. [Jak wstępnie wygenerować chunki](../pregen.md)
+13. [Serwer za proxy](proxies.md)
+14. [Jak wpuścić na serwer starsze wersje Minecrafta](older-versions.md)
+15. [Jak zablokować X-ray na serwerze Minecraft](stop-xray.md)
+16. [Konsola](console.md)
+17. [Instalowanie wtyczek](installing-plugins.md)
+18. [Jak uruchomić serwer Create z wtyczkami](create-server.md)
+19. [Jak używać Distant Horizons na serwerze](distant-horizons.md)
+20. [Nagrywanie i odtwarzanie](recording.md)
+21. [Mapy światów i generatorów](maps.md)
+22. [Jak zrobić wtyczkę do Minecrafta bez Javy](plugin-without-java.md)
+23. [Twoja pierwsza natywna wtyczka w języku Calx](../plugins/first-plugin.md)

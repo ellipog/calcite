@@ -65,6 +65,8 @@ A program that takes a request and closes the connection without an answer is th
 
 The same goes for a visitor who comes when there are as many connections as there can be. An `EventSource` in a page gives up for good when it gets a 503, so have the page open a new one after a few seconds.
 
+If a program answers with a status outside 100 to 599, visitors get a 502 instead.
+
 [Resource packs](resource-packs.md) are on the same port and come first. They're asked for by their SHA-1, so they don't get in the way.
 
 ## What the program gets

@@ -21,19 +21,19 @@ On Linux, in a terminal:
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-That gets the newest nightly. For the newest stable release, add `-Release` on Windows or `--release` on Linux:
+That gets the newest nightly. For the newest stable release, use the first of these commands on Windows or the second on Linux:
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+irm https://calcitemc.com/install-stable.ps1 | iex
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
 ```
 
 A stable release is for you if you'd rather have a build that has only had fixes for a while than the newest features. [Nightlies and stable releases](#nightlies-and-stable-releases) says how to change your mind later.
 
-The installer downloads the build for your processor, checks its SHA-256, and asks for the folder, nightlies or stable releases, the server's name, your Minecraft name, who may join and whether you agree to Minecraft's EULA. Enter keeps the suggested answer, and saying yes to more settings adds the game mode, difficulty, world type, seed, player limit, view distance and port. If another server already uses port 25565, it offers the next free one. At the end it shows the address to join with, or says why the server couldn't start. The bar at the bottom of the server's window comes from [`console-dashboard`](console.md#the-dashboard). [Playing with friends](friends.md) says how others reach it.
+The installer downloads the build for your processor, checks its SHA-256, and asks for the folder, nightlies or stable releases, the server's name, your Minecraft name, who may join and whether you agree to Minecraft's EULA. Enter keeps the suggested answer, and saying yes to more settings adds the game mode, difficulty, world type, seed, player limit, view distance and port. If another server already uses port 25565, it offers the next free one. At the end it shows the address to join with, or says why the server couldn't start. The bar at the bottom of the server's window comes from [`console-dashboard`](console.md#the-dashboard). [Hosting a server for friends](friends.md) says how others reach it.
 
 - On Windows, the server goes in `calcite` in your user folder, with a shortcut on the desktop and in the Start menu. It needs no administrator rights.
 - On Linux, it goes in `~/calcite`, and it can run in the background with systemd and start with the machine. `~/calcite/manage` starts and stops it, follows its log and runs console commands. As root, the server gets a user of its own, `calcite`, and a system service with its files in `/opt/calcite`, and the command is `sudo /usr/local/bin/calcite`.
@@ -205,7 +205,7 @@ The whitelist is off by default (`white-list=false`), so anyone can join right a
 
 Console commands save the lists right away; if you edit `whitelist.json` by hand, run `whitelist reload` or restart the server. Operators go in `ops.json` the same way, with a `level`; `pregen` needs level 4, or the console.
 
-[Playing with friends](friends.md) covers other computers at home and friends over the internet.
+[Hosting a server for friends](friends.md) covers other computers at home and friends over the internet.
 
 ## Join
 
@@ -215,7 +215,7 @@ To stop the server, type `stop` in its console, or press Ctrl+C. SIGTERM, which 
 
 ## Docker
 
-Calcite has its own image, `ghcr.io/ellipog/calcite`, and eggs for Pterodactyl and Pelican: see [Docker and hosting panels](docker.md). To build an image yourself on another base:
+Calcite has its own image, `ghcr.io/ellipog/calcite`, and an egg for Pterodactyl and Pelican: see [Minecraft server in Docker](docker.md) and [Pterodactyl and Pelican egg](pterodactyl.md). To build an image yourself on another base:
 
 A minimal image needs libcurl and the CA certificates added. This `Dockerfile` runs the newest nightly with its files in `/data`, or the newest stable release if you put `release/` before the file's name, picking `calcite-linux-x64.tar.gz` or `calcite-linux-arm64.tar.gz` from Docker's `TARGETARCH` so the same file builds on both x86-64 and ARM64:
 
@@ -243,6 +243,8 @@ The first start stops at the EULA, as on any system: set `eula=true` in `data/eu
 ## Next
 
 - [Configuration](configuration.md): what you can set, and how.
-- [Pregenerating chunks](../pregen.md): make a world's chunks before anyone walks there.
+- [How to pregenerate chunks](../pregen.md): make a world's chunks before anyone walks there.
 - [Behind a proxy](proxies.md): run it behind Velocity.
-- [Docker and hosting panels](docker.md): the image, Docker Compose, Pterodactyl and Pelican.
+- [Moving from vanilla or Paper](vanilla.md): bring a world you already have.
+- [Minecraft server in Docker](docker.md): the image, Docker Compose and settings.
+- [Pterodactyl and Pelican egg](pterodactyl.md): run it on a hosting panel.

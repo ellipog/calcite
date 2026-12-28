@@ -77,7 +77,7 @@ Registries are named by `REGISTRY_*` constants. A handle from `id_resolve` stays
 | --- | --- | --- |
 | `id_resolve` | A handle for a namespaced ID, such as `minecraft:stone`, in a registry. | `not_found` |
 | `id_name` | The namespaced ID of a handle. | `bad_handle` |
-| `id_in_tag` | Whether an entry is in a tag, as data packs define it now. | `unsupported`, except for a block in a call of the [`"feature"` provider](worldgen.md#feature-types). |
+| `id_in_tag` | Whether an entry is in a tag, as data packs define it now. A [`"feature"` callback](worldgen.md#feature-types) checks only blocks against the placement site’s registry snapshot. A missing tag returns `0` there. | `bad_handle` for an invalid entry and `wrong_phase` while loading. `unsupported` for non-block entries in a feature callback. Outside that callback, `unsupported` for `loot_table` and `dimension`, `bad_argument` for an invalid tag ID and `not_found` for an unknown tag. |
 | `block_state_resolve` | The runtime ID of a block state written as commands write one, such as `minecraft:oak_stairs[facing=east]`. Properties left out take their defaults. | `not_found` for a block there isn't. `bad_argument` for text that doesn't read. `wrong_phase` at load for a custom block whose states aren't given yet. |
 | `block_state_name` | A block state written out with every property, such as `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` past the last state. |
 | `text_parse` | A text component, as NBT, from markup such as `<green>Hi <bold>{name}`. `kit.Text.parse` wraps it. | `unsupported` on worldgen workers. |
@@ -115,7 +115,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 }
 ```
 
-A call sees its own changes at once: players and entities where it moved them, blocks it set, entities it spawned or removed, and the items, game modes, abilities, food and experience it set. Damage, healing, effects, block entity data and heightmaps show in later calls. The host makes the changes once the call returns, if it succeeded, and moves players at the end of the tick, loading the chunks they arrive in.
+A call sees its own changes at once: players and entities where it moved them, blocks it set, entities it spawned or removed, and the items, game modes, abilities, food and experience it set. Damage, healing, effects and block entity data show in later calls, and so do heightmaps, except in a `whole_world` call, where height queries count the blocks set before them. The host makes the changes once the call returns, if it succeeded, and moves players at the end of the tick, loading the chunks they arrive in.
 
 | Call | Returns | Fails with |
 | --- | --- | --- |

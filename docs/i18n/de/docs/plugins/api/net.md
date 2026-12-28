@@ -625,3 +625,25 @@ int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, in
 | `chunk_z` | `i32` | Die Z-Koordinate des Chunks. |
 
 Gibt bei Erfolg 0 zurück.
+
+## connection_resend_light
+
+Sendet einem Client mit Protokollübersetzung die Beleuchtung einiger Abschnitte eines bereits vorhandenen Chunks erneut, wenn er statt eines unbekannten Blocks einen anderen angezeigt bekommt. Clients berechnen das Licht um einen geänderten Block selbst, und zwar anhand des angezeigten Blocks. Eine Lampe, die als Block ohne Licht erscheint, bleibt daher dunkel. Nach erfolgreichem Aufruf erhält der Client ein `light_update` mit dem Himmels- und Blocklicht dieser Abschnitte, sobald die Lichtberechnung alle Änderungen vor dem Aufruf berücksichtigt hat, meist im nächsten Tick. Es erreicht das Plugin wie gewohnt als Frame. Weitere Aufrufe für denselben Chunk bis dahin werden zusammengefasst und umfassen alle Abschnitte vom niedrigsten bis zum höchsten angeforderten. Was angefordert wird, während die Beleuchtung schon am ersten Aufruf arbeitet, folgt danach als ein weiteres Paket. Warten bereits 1,024 Chunks auf ihre Beleuchtung, löst eine weitere Anfrage wie `connection_resend` den erneuten Versand aller Chunks des Clients aus. Hat der Client den Chunk noch nicht oder beträgt der Abstand zum Spieler auf mindestens einer Achse mehr als 33 Chunks, wird nichts gesendet. Der Aufruf liefert `bad_argument` für einen Chunk außerhalb der Welt oder wenn `highest_section` unter `lowest_section` liegt, `denied` bei `PRIORITY_OBSERVE` oder wenn dieses Plugin die Verbindung nicht mit `connection_translate` übernommen hat, `wrong_phase` außerhalb der Spielphase sowie bei `closed`, `accepted` und Aufrufen des Authentifizierungsproviders und `stale_handle` für eine andere Verbindung.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 434 | 1.38 | net | `raw_packets` | `raw_packets` | protokollgebunden |
+
+```c
+int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z, int32_t lowest_section, int32_t highest_section);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Die aktuelle, von diesem Plugin übernommene Verbindung. |
+| `chunk_x` | `i32` | Die X-Koordinate des Chunks. Teile die X-Koordinate des Blocks durch 16 und runde ab. |
+| `chunk_z` | `i32` | Die Z-Koordinate des Chunks. |
+| `lowest_section` | `i32` | Die Y-Koordinate des niedrigsten Abschnitts. Teile die Y-Koordinate des Blocks durch 16 und runde ab. Auch der Abschnitt direkt unter der Welt hat Licht. Was darunter liegt, entfällt. |
+| `highest_section` | `i32` | Die Y-Koordinate des höchsten Abschnitts. Auch der Abschnitt direkt über der Welt hat Licht. Was darüber liegt, entfällt. |
+
+Gibt bei Erfolg 0 zurück.

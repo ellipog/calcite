@@ -1,0 +1,180 @@
+/// Macro functions called over and over, whose instances are kept and used again as vanilla's
+/// `MacroFunction.cache` does (CAL-665): each call runs with its own arguments, in one run and over
+/// runs, with more sets of arguments than are kept, by one function calling itself, with two
+/// functions given the same arguments, once the file they came from has changed, and once a plugin
+/// whose command they run was reloaded.
+module test.macro_calls
+
+import pack.repository.{Setup as PackSetup}
+import plugin.loader.{Notice, PluginHost, Settings}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.time.{Instant}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, stopped}
+import test.support.plugin_fixture.{build_plugin}
+import world.modes.{Difficulty, GameType}
+
+const MCMETA: str = #"{"pack":{"description":"macros","min_format":129,"max_format":129}}"#
+
+// The function `t:name` of `text`, in the folder `functions`.
+fn file(functions: String, name: str, text: String) {
+    write_text(join(functions.copy(), "{name}.mcfunction"), text)!
+}
+
+fn score(rig: mut Rig, who: String, want: i32, what: String) {
+    let got = answer(mut rig, "scoreboard players get {who} m")
+    assert(got.contains("{who} has {want} [m]"), "{what}: {got}, not {want}")
+}
+
+fn run(rig: mut Rig, name: str) {
+    rig.console("scoreboard players reset * m")
+    rig.console("scoreboard players set #left m 30")
+    rig.console("function t:{name}")
+    rig.tick()
+}
+
+const PLUGIN: str = #"
+import calcite.{CALL_KIND_COMMAND, GlobalCtx}
+import calcite.kit.{command_spec, to_bytes}
+import std.nbt.{Tag}
+
+@export_c("calcite_v1_on_load")
+fn on_load(token: u64) -> i32 {
+    _ = GlobalCtx { token: token }.command_register(command_spec(["macroping"], [], -1, "", "global"))!
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn on_call(token: u64, kind: u32, _target: u64, _input_len: u32) -> i32 {
+    if kind != CALL_KIND_COMMAND { return 0 }
+    GlobalCtx { token: token }.command_reply(to_bytes(Tag.String("pong")), false)!
+    return 0
+}
+"#
+
+// A reloaded plugin's command is another one than the instances kept were read with.
+fn plugin_reloaded(rig: mut Rig) {
+    let dir = temp_dir()!
+    if build_plugin(dir.copy(), "macroping", PLUGIN, "\"commands\"") {
+        var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ["macroping"] }
+        settings.budgets.tick_ms = 5000
+        let host = PluginHost.start(settings, [])
+        assert(host.load_order == [String("macroping")], "the plugin didn't load")
+        rig.server.install_plugins(host)
+        for when in ["first", "kept"] {
+            run(mut rig, "says")
+            for n in ["#said1", "#said2"] { score(mut rig, String(n), 1, "a plugin's command, {when}") }
+        }
+        let reply = answer(mut rig, "plugin reload macroping")
+        assert(reply.contains("ready to reload"), reply)
+        let start = unsafe { Instant.now() }
+        while rig.server.driver.value!.host.reloading() {
+            assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the reload never finished")
+            rig.tick()
+            rig.wait_step()
+        }
+        var reloaded = false
+        if let d = mut rig.server.driver.value {
+            for n in d.host.take_notices() {
+                if let Notice.Reloaded(_, _, _, _, _) = n { reloaded = true }
+            }
+        }
+        assert(reloaded, "the plugin didn't reload")
+        run(mut rig, "says")
+        for n in ["#said1", "#said2"] { score(mut rig, String(n), 1, String("a plugin's command, reloaded")) }
+        println("ok plugin_reloaded")
+    }
+    // Windows keeps the file of a plugin that was loaded.
+    match remove_dir_all(dir) { ok => {}, err(_) => {} }
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    let packs = join(dir.copy(), "packs")
+    let functions = join(packs.copy(), "macros/data/t/function")
+    make_dir_all(functions.copy())!
+    write_text(join(packs.copy(), "macros/pack.mcmeta"), MCMETA)!
+    file(functions, "add", String("scoreboard players add #calls m 1\n$scoreboard players add #n$(n) m $(by)\n"))
+    file(functions, "take", String("scoreboard players add #calls m 1\n$scoreboard players remove #n$(n) m $(by)\n"))
+    // A one-line macro (queued differently from longer functions).
+    file(functions, "one", String("$scoreboard players add #n$(n) m $(by)\n"))
+    file(functions, "ones", String("function t:one \{n:1,by:3\}\nfunction t:one \{n:1,by:3\}\nfunction t:one \{n:2,by:4\}\n"))
+    // One set of arguments, many times.
+    file(functions, "same", "function t:add \{n:1,by:2\}\n".repeat(50))
+    // Two sets in turn, one key each apart.
+    file(functions, "turns", "function t:add \{n:1,by:2\}\nfunction t:add \{n:1,by:3\}\nfunction t:add \{n:2,by:2\}\n".repeat(10))
+    // More sets than a function keeps, or a run looks among, twice over.
+    var many = String()
+    for _ in 0..2 {
+        for i in 0..40 { many.push_str("function t:add \{n:{i},by:{i + 1}\}\n") }
+    }
+    file(functions, "many", many)
+    // Two macro functions, the same arguments.
+    file(functions, "both", "function t:add \{n:1,by:5\}\nfunction t:take \{n:1,by:5\}\nfunction t:add \{n:1,by:5\}\n".repeat(7))
+    // One calling itself, going on after each call, and with different arguments at each depth.
+    file(functions, "deep", String("scoreboard players remove #left m 1\n$execute if score #left m matches 1.. run function t:deep \{n:$(n)\}\n$scoreboard players add #n$(n) m 1\n"))
+    file(functions, "dive", String("function t:deep \{n:7\}\n"))
+    file(functions, "step", String("scoreboard players remove #left m 1\n$execute if score #left m matches 1.. run function t:step \{n:$(next),next:3,by:20\}\n$scoreboard players add #n$(n) m $(by)\n"))
+    file(functions, "climb", String("scoreboard players set #left m 3\nfunction t:step \{n:1,next:2,by:10\}\n"))
+    // Reload inside a running function, with macro calls before and after it in the same queue.
+    file(functions, "mid_reload", String("function t:add \{n:1,by:2\}\nreload\nfunction t:add \{n:1,by:2\}\n"))
+    // A plugin's command.
+    file(functions, "said", String("$execute store success score #said$(n) m run macroping\n"))
+    file(functions, "says", String("function t:said \{n:1\}\nfunction t:said \{n:2\}\n"))
+    var v = load_vanilla_data()
+    v.world.packs_setup = some(PackSetup { datapacks: packs, make: false, safe: false, init: true, features: VANILLA_FEATURES, config: DataPacks { enabled: [String("vanilla")], disabled: [] } })
+    v.world.allow = some(AllowList.nothing())
+    let (made, _) = one_player(v, RsaKey.generate(1024), String("macro-calls"), String("P0"), true)
+    var rig = made
+    var data = LevelData.new_world(String("macros"), GameType.Creative, Difficulty.Normal, false, DataPacks { enabled: [String("vanilla")], disabled: [] }, VANILLA_FEATURES)
+    data.time = i64(rig.game_time())
+    rig.server.set_level(some(data), String("macros"), String("calcite"))
+    rig.server.find_packs_at_start()
+    for c in ["reload", "datapack enable \"file/macros\"", "scoreboard objectives add m dummy"] { rig.console(String(c)) }
+    for _ in 0..40 { rig.tick() }
+
+    for again in ["first", "again"] {
+        run(mut rig, "same")
+        score(mut rig, String("#n1"), 100, "{again}, one set of arguments")
+        score(mut rig, String("#calls"), 50, "{again}, one set of arguments")
+        run(mut rig, "turns")
+        score(mut rig, String("#n1"), 50, "{again}, sets in turn")
+        score(mut rig, String("#n2"), 20, "{again}, sets in turn")
+        run(mut rig, "many")
+        for i in 0..40 { score(mut rig, "#n{i}", 2 * (i + 1), "{again}, many sets") }
+        score(mut rig, String("#calls"), 80, "{again}, many sets")
+        run(mut rig, "both")
+        score(mut rig, String("#n1"), 35, "{again}, two functions")
+        score(mut rig, String("#calls"), 21, "{again}, two functions")
+        run(mut rig, "dive")
+        score(mut rig, String("#n7"), 30, "{again}, one calling itself")
+        run(mut rig, "ones")
+        score(mut rig, String("#n1"), 6, "{again}, one-line macro")
+        score(mut rig, String("#n2"), 4, "{again}, one-line macro")
+        run(mut rig, "climb")
+        score(mut rig, String("#n1"), 10, "{again}, recursion with different arguments")
+        score(mut rig, String("#n2"), 20, "{again}, recursion with different arguments")
+        score(mut rig, String("#n3"), 20, "{again}, recursion with different arguments")
+        println("ok {again}")
+    }
+    // Reload inside a running function: the call before reload runs the old file, the call after
+    // runs the new one, with nothing stale kept in the queue.
+    file(functions, "add", String("$scoreboard players add #n$(n) m 100\n$scoreboard players add #by m $(by)\n"))
+    run(mut rig, "mid_reload")
+    score(mut rig, String("#calls"), 1, String("mid-queue reload"))
+    score(mut rig, String("#n1"), 102, String("mid-queue reload"))
+    score(mut rig, String("#by"), 2, String("mid-queue reload"))
+    println("ok mid_reload")
+    // Read again from a changed file, nothing of the old one is left.
+    run(mut rig, "same")
+    score(mut rig, String("#n1"), 5000, String("changed"))
+    score(mut rig, String("#by"), 100, String("changed"))
+    println("ok changed")
+    plugin_reloaded(mut rig)
+    stopped(mut rig)
+    match remove_dir_all(dir) { ok => {}, err(_) => {} }
+    println("ok")
+}

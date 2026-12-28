@@ -9,7 +9,7 @@
 /// void air there, which is open as air is.
 module world.paths
 
-import world.chunk.{AIR_STATE}
+import world.chunk.{AIR_STATE, Section, section_unpack}
 import world.collision.{CollisionBlocks}
 import world.entity_facts.{COMPUTATION_AIR, COMPUTATION_LAND, COMPUTATION_WATER, PATHFINDABLE_ALWAYS, PATHFINDABLE_IN_WATER, PATHFINDABLE_NOT_IN_LAVA, PATH_BLOCKED, PATH_AVOID_IN_AIR, PATH_DAMAGE_CAUTIOUS, PATH_DAMAGING, PATH_DAMAGING_IN_NEIGHBOR, PATH_DOOR_IRON_CLOSED, PATH_DOOR_OPEN, PATH_DOOR_WOOD_CLOSED, PATH_FENCE, PATH_FIRE, PATH_FIRE_IN_NEIGHBOR, PATH_KIND_DOOR_BY_HAND, PATH_KIND_DOOR_OPEN, PATH_KIND_DOOR_SHUT, PATH_KIND_GATE_SHUT, PATH_KIND_SHIFT, PATH_LAVA, PATH_LEAVES, PATH_ON_TOP_OF_POWDER_SNOW, PATH_ON_TOP_OF_DROP_DOWN, PATH_OPEN, PATH_POWDER_SNOW, PATH_RAIL, PATH_STICKY, PATH_DROP_DOWN, PATH_WALKABLE, PATH_WATER, PATH_WATER_BORDER, state_path_facts}
 import worldgen.facts.{BlockSet, DOOR_IRON, DOOR_WOODEN, Facts, LAVA_FLUID}
@@ -243,8 +243,75 @@ struct CacheAside {
     noted: Noted? = none
     // Reusable A* search buffers, taken during `find_path` and returned on exit.
     scratch: PathSearchScratch? = none
+    sections: PathSections = PathSections()
     // What's read of it while one mob's searches keep what they find (CAL-2756).
     held: HeldReads? = none
+}
+
+// The raw block states of one section. The level's path types have their own distinct
+// lifetime, including entries that outlive the chunk whose blocks gave them.
+struct PathSection {
+    sx: i32 = 0
+    sy: i32 = 0
+    sz: i32 = 0
+    search: u32 = 0
+    source: Shared<Section>? = none
+    uniform: i32 = -1
+    states: List<u32> = List<u32>()
+}
+
+impl PathSection {
+    @noinline
+    fn refresh<B: CollisionBlocks>(mut self, blocks: B, x: i32, y: i32, z: i32, search: u32) {
+        self.search = search
+        self.sx = x >> 4
+        self.sy = y >> 4
+        self.sz = z >> 4
+        let section = blocks.path_section(x, y, z)
+        if let next = section {
+            // Both references are alive. Unloading the chunk cannot recycle the old
+            // section's address while this entry still holds it.
+            if let old = self.source {
+                if unsafe { addr_of(old.value) == addr_of(next.value) } { return }
+            }
+            self.states.clear()
+            self.uniform = section_unpack(next.value, mut self.states)
+        }
+        self.source = section
+    }
+}
+
+struct PathSections {
+    active: bool = false
+    search: u32 = 0
+    slots: List<PathSection> = List<PathSection>()
+}
+
+impl PathSections {
+    fn begin(mut self) {
+        self.active = true
+        self.search = self.search.wrapping_add(1)
+        if self.slots.is_empty() or self.search == 0 {
+            self.search = 1
+            self.slots.clear()
+            self.slots.reserve(32)
+            for _ in 0..32 { self.slots.push(PathSection()) }
+        }
+    }
+
+    fn read<B: CollisionBlocks>(mut self, blocks: B, x: i32, y: i32, z: i32) -> u32 {
+        if not self.active { return state_at(blocks, x, y, z) }
+        // A 4 by 2 by 4 window. The first read of each section in a search rechecks
+        // its source, even if a previous search left the same coordinates here.
+        let (sx, sy, sz) = (x >> 4, y >> 4, z >> 4)
+        let i = usize.wrap(((sz & 3) << 3) | ((sy & 1) << 2) | (sx & 3))
+        if self.slots[i].search != self.search or self.slots[i].sx != sx or self.slots[i].sy != sy or self.slots[i].sz != sz {
+            self.slots[i].refresh(blocks, x, y, z, self.search)
+        }
+        if self.slots[i].source == none { return state_at(blocks, x, y, z) }
+        if self.slots[i].uniform >= 0 { return u32.wrap(self.slots[i].uniform) }
+        return self.slots[i].states[usize.wrap(((y & 15) << 8) | ((z & 15) << 4) | (x & 15))]
+    }
 }
 
 // What's read of a cache while one mob's searches keep what they find (CAL-2756). They read each place's
@@ -569,9 +636,38 @@ impl PathTypeCache {
         return PathSearchScratch.new()
     }
 
-    /// Returns the reusable A* scratch buffers after a search completes.
+    /// Forgets every path type, as a new cache has none. The search buffers stay, and so do the
+    /// sections, which each search checks again before it reads them.
+    pub fn start_over(mut self) {
+        self.positions.clear()
+        self.types.clear()
+        self.aside.value.noted = none
+        self.aside.value.held = none
+        self.notes = false
+        self.kept_runs = 0
+        self.kept_undone = 0
+        self.kept_told = 0
+        self.gen = 0
+    }
+
+    /// Ends the search's section reads and returns the reusable A* buffers.
     pub fn put_scratch(mut self, s: own PathSearchScratch) {
+        self.aside.value.sections.active = false
         self.aside.value.scratch = some(s)
+    }
+
+    /// Enables shared section reads for one ordinary search, through `put_scratch`.
+    /// Searches that log reads for later replay keep their usual read path.
+    pub fn begin_sections<B: CollisionBlocks>(mut self, blocks: B) {
+        if self.plain() and blocks.allows_path_sections() {
+            self.aside.value.sections.begin()
+        }
+    }
+
+    /// The current block state. The level's path type slots are consulted separately.
+    @inline
+    pub fn search_state<B: CollisionBlocks>(mut self, blocks: B, x: i32, y: i32, z: i32) -> u32 {
+        return self.aside.value.sections.read(blocks, x, y, z)
     }
 
     fn ensure_init(mut self) {
@@ -950,12 +1046,12 @@ impl PathStates {
         if cache.plain() {
             cache.ensure_init()
             var dirty = false
-            let t = unsafe { self.probe_direct(blocks, cache.positions.as_mut_ptr(), cache.types.as_mut_ptr(), pack(x, y, z), x, y, z, mut dirty) }
+            let t = self.probe_direct(blocks, mut cache, pack(x, y, z), x, y, z, mut dirty)
             if t != PATH_OPEN or y < min_y + 1 {
                 if dirty { cache.gen += 1u64 }
                 return t
             }
-            let below = unsafe { self.probe_direct(blocks, cache.positions.as_mut_ptr(), cache.types.as_mut_ptr(), pack(x, y - 1, z), x, y - 1, z, mut dirty) }
+            let below = self.probe_direct(blocks, mut cache, pack(x, y - 1, z), x, y - 1, z, mut dirty)
             if dirty { cache.gen += 1u64 }
             if below == PATH_BLOCKED {
                 return self.around_direct(blocks, mut cache, x, y, z, PATH_WALKABLE)
@@ -1000,92 +1096,52 @@ impl PathStates {
     }
 
     @inline
-    unsafe fn probe_direct<B: CollisionBlocks>(self, blocks: B, pos_ptr: *i64, typ_ptr: *u8, key: i64, x: i32, y: i32, z: i32, dirty: mut bool) -> u8 {
+    fn probe_direct<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, key: i64, x: i32, y: i32, z: i32, dirty: mut bool) -> u8 {
         // Same as slot(key). Calx otherwise emits a call for every adjacent block.
         let h = u64.wrap(key).wrapping_mul(0x9E3779B97F4A7C15u64)
         let a = h ^ (h >> 32)
         let i = usize.wrap(a ^ (a >> 16)) & (CACHE_SLOTS - 1)
-        unsafe {
-            if pos_ptr.add(i).read() == key {
-                let cached = typ_ptr.add(i).read()
-                if cached != NO_TYPE {
-                    return cached
-                }
-            }
+        if cache.positions[i] == key {
+            let cached = cache.types[i]
+            if cached != NO_TYPE { return cached }
         }
-        let t = self.of(state_at(blocks, x, y, z))
-        unsafe {
-            pos_ptr.add(i).write(key)
-            typ_ptr.add(i).write(t)
-        }
+        let t = self.of(cache.search_state(blocks, x, y, z))
+        cache.positions[i] = key
+        cache.types[i] = t
         dirty = true
         return t
     }
 
     fn around_direct<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32, otherwise: u8) -> u8 {
-        cache.ensure_init()
+        // Both callers initialize the slots. Preserve the order of the probes and
+        // commit a single generation change even if a special neighbour stops us.
         var dirty = false
-        var out = otherwise
-        var done = false
-        unsafe {
-            let pos_ptr = cache.positions.as_mut_ptr()
-            let typ_ptr = cache.types.as_mut_ptr()
-            let z0 = (i64(z - 1) & 0x3FFFFFF) << 12
-            let z1 = (i64(z) & 0x3FFFFFF) << 12
-            let z2 = (i64(z + 1) & 0x3FFFFFF) << 12
-            for dx in -1..2 {
-                if done {
-                    break
+        let out = self.probe_neighbours(blocks, mut cache, x, y, z, otherwise, mut dirty)
+        if dirty { cache.gen += 1u64 }
+        return out
+    }
+
+    fn probe_neighbours<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32, otherwise: u8, dirty: mut bool) -> u8 {
+        let z0 = (i64(z - 1) & 0x3FFFFFF) << 12
+        let z1 = (i64(z) & 0x3FFFFFF) << 12
+        let z2 = (i64(z + 1) & 0x3FFFFFF) << 12
+        for dx in -1..2 {
+            let bx = x + dx
+            let px = (i64(bx) & 0x3FFFFFF) << 38
+            for dy in -1..2 {
+                let by = y + dy
+                let pxy = px | (i64(by) & 0xFFF)
+                let t0 = self.probe_direct(blocks, mut cache, pxy | z0, bx, by, z - 1, mut dirty)
+                if AROUND_SPECIAL_MASK & (1u32 << u32(t0)) != 0 { return special_around(t0) }
+                if dx != 0 {
+                    let t1 = self.probe_direct(blocks, mut cache, pxy | z1, bx, by, z, mut dirty)
+                    if AROUND_SPECIAL_MASK & (1u32 << u32(t1)) != 0 { return special_around(t1) }
                 }
-                let bx = x + dx
-                let px = (i64(bx) & 0x3FFFFFF) << 38
-                if dx == 0 {
-                    for dy in -1..2 {
-                        let by = y + dy
-                        let pxy = px | (i64(by) & 0xFFF)
-                        let t0 = self.probe_direct(blocks, pos_ptr, typ_ptr, pxy | z0, bx, by, z - 1, mut dirty)
-                        if AROUND_SPECIAL_MASK & (1u32 << u32(t0)) != 0 {
-                            out = special_around(t0)
-                            done = true
-                            break
-                        }
-                        let t2 = self.probe_direct(blocks, pos_ptr, typ_ptr, pxy | z2, bx, by, z + 1, mut dirty)
-                        if AROUND_SPECIAL_MASK & (1u32 << u32(t2)) != 0 {
-                            out = special_around(t2)
-                            done = true
-                            break
-                        }
-                    }
-                } else {
-                    for dy in -1..2 {
-                        let by = y + dy
-                        let pxy = px | (i64(by) & 0xFFF)
-                        let t0 = self.probe_direct(blocks, pos_ptr, typ_ptr, pxy | z0, bx, by, z - 1, mut dirty)
-                        if AROUND_SPECIAL_MASK & (1u32 << u32(t0)) != 0 {
-                            out = special_around(t0)
-                            done = true
-                            break
-                        }
-                        let t1 = self.probe_direct(blocks, pos_ptr, typ_ptr, pxy | z1, bx, by, z, mut dirty)
-                        if AROUND_SPECIAL_MASK & (1u32 << u32(t1)) != 0 {
-                            out = special_around(t1)
-                            done = true
-                            break
-                        }
-                        let t2 = self.probe_direct(blocks, pos_ptr, typ_ptr, pxy | z2, bx, by, z + 1, mut dirty)
-                        if AROUND_SPECIAL_MASK & (1u32 << u32(t2)) != 0 {
-                            out = special_around(t2)
-                            done = true
-                            break
-                        }
-                    }
-                }
+                let t2 = self.probe_direct(blocks, mut cache, pxy | z2, bx, by, z + 1, mut dirty)
+                if AROUND_SPECIAL_MASK & (1u32 << u32(t2)) != 0 { return special_around(t2) }
             }
         }
-        if dirty {
-            cache.gen += 1u64
-        }
-        return out
+        return otherwise
     }
 
     /// `checkNeighbourBlocks`: the first of the blocks around `x`, `y`, `z`, those beside it, above

@@ -1,9 +1,11 @@
 ---
-title: プロファイリング
-description: サーバー内蔵のプロファイラー、/tps、/mspt、/health、リプレイのプロファイリング、calcitemc.com/profile、Linux の perf について説明します。
+title: サーバーのラグを調べる
+description: Calcite 内蔵のプロファイラーで、Minecraft サーバーのラグの原因を調べます。/tps、/mspt、/health、/profile の表示内容、ブラウザーで見るレポート、Linux の perf を説明します。
 ---
 
-# プロファイリング
+# サーバーのラグを調べる
+
+ラグの原因を順を追って見つけて直すには、まず[サーバーのラグを直す方法](lag.md)をご覧ください。このページでは、すべてのコマンドとレポートの内容を説明します。
 
 Calcite には、内蔵プロファイラー、常時動作するラグスパイクの記録、パフォーマンスをその場で確認するコマンド、Web ビューアー [calcitemc.com/profile](https://calcitemc.com/ja/profile) があります。Linux、Windows、macOS で動作し、追加の権限やシェルへのアクセスは必要ありません。
 

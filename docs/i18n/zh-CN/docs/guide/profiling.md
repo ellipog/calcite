@@ -1,9 +1,11 @@
 ---
-title: 性能分析
-description: 内置性能分析器、/tps、/mspt、/health、回放性能分析、calcitemc.com/profile，以及 Linux perf。
+title: 分析服务器卡顿
+description: 用 Calcite 内置的性能分析器找出 Minecraft 服务器卡顿的原因。介绍 /tps、/mspt、/health 和 /profile 显示的内容、浏览器中的报告，以及 Linux perf。
 ---
 
-# 性能分析
+# 分析服务器卡顿
+
+要一步步找出并解决卡顿，请先看[如何解决服务器卡顿](lag.md)。本页列出所有命令，并说明报告的内容。
 
 Calcite 自带性能分析器、始终开启的卡顿尖峰记录器、实时性能命令，以及位于 [calcitemc.com/profile](https://calcitemc.com/zh/profile) 的网页查看器。它们可在 Linux、Windows 和 macOS 上使用，不需要额外权限，也不需要 Shell 访问权限。
 

@@ -8,7 +8,7 @@ import plugin.isolation.{Budget, DeadlineWatch, Guard, Outcome, StageAccount, Wo
 import plugin.native.{run_call}
 import plugin.native_v1.{table as native_table}
 import plugin.storage_files.{StorageFiles}
-import plugin.storage_wire.{Revision, StorageReply, StorageRequest, decode_reply, encode_request}
+import plugin.storage_wire.{BatchReply, Revision, StorageReply, StorageRequest, begin_save_batch, decode_reply, decode_save_batch_reply, encode_request, push_batch_delete, push_batch_save, push_batch_save_sections}
 import plugin.wasm.{WasmInstance, WasmStores}
 import server.i18n.{Locale}
 import server.log.{Entry, Log}
@@ -16,6 +16,9 @@ import server.start_pulse.{StartPulse}
 import std.bytes.{from_hex, u64_le}
 import std.crypto.{random_bytes}
 import std.fs.{is_dir, make_dir_all}
+import std.process.{processors}
+import std.thread.{Task, set_name as thread_name}
+import std.time.{Instant}
 import storage.rescue.{RecoveryStores, StoreFor, dimension_of, stop_came}
 import storage.chunk.{join_chunk_sections}
 import storage.held.{Known}
@@ -54,7 +57,7 @@ pub struct StorageFactory {
 
 impl InstanceFactory for StorageFactory {
     fn make(mut self) -> dyn StorageInstance {
-        return ProviderInstance { factory: self.copy(), session: Shared(Receiver<ProviderSession>()) }
+        return ProviderInstance { factory: self.copy(), session: Shared(Receiver<ProviderSession>()), jobs: Shared(Receiver<JobPool>()) }
     }
 }
 
@@ -179,12 +182,25 @@ struct ProviderSession {
 
 unsafe impl Send for ProviderSession {}
 
+// The most mutations and wire bytes packed into one wire-v1 `SaveBatch` call: keeps each
+// invocation well under `MAX_BYTES` (16 MiB) and within a single call budget.
+const BATCH_CALL_MAX_ITEMS: usize = 512
+const BATCH_CALL_MAX_BYTES: usize = 12 * 1024 * 1024
+
+fn batch_cap_for_budget(each_ns: u64, budget_ns: u64) -> usize {
+    let fits = (budget_ns / 2) / (each_ns + 1)
+    if fits <= 1 { return 1 }
+    return if fits >= u64(BATCH_CALL_MAX_ITEMS) { BATCH_CALL_MAX_ITEMS } else { usize.wrap(fits) }
+}
+
 struct ProviderInstance {
     factory: StorageFactory
     session: Shared<Receiver<ProviderSession>>
     sequence: u64 = 0
     opened: bool = false
     sections: bool = false
+    batch_mutations: bool = false
+    batch_item_cap: usize = BATCH_CALL_MAX_ITEMS
     callback_fault: String? = none
     // What the last load read of its record's revision.
     read: Known? = none
@@ -193,6 +209,9 @@ struct ProviderInstance {
     // had it.
     left: Unsynced = Unsynced()
     adrift: bool = false
+    // The threads for its jobs, and how many there may be, 0 where the plugin has no jobs.
+    jobs: Shared<Receiver<JobPool>>
+    workers: usize = 0
 }
 
 impl ProviderInstance {
@@ -216,6 +235,9 @@ impl ProviderInstance {
 
     // Ends the session of `host`, keeping what it wrote that may not be on the disk.
     fn end(mut self, host: mut HostBox) {
+        var pools = self.jobs.value.share()
+        while let _ = pools.next() {}
+        self.workers = 0
         if let left = host.end_storage() { self.left = left } else { self.adrift = true }
     }
 
@@ -227,7 +249,7 @@ impl ProviderInstance {
         }
     }
 
-    fn call(mut self, request: StorageRequest) -> StorageReply ! String {
+    fn call_raw(mut self, input: own List<u8>, soft_budget: bool = false) -> List<u8> ! String {
         var live = self.take() else fail "the storage instance is not live"
         let (disabled, faulted) = self.factory.account.standing()
         if disabled {
@@ -241,49 +263,367 @@ impl ProviderInstance {
             self.put(live)
             fail why
         }
-        let input = encode_request(request)
+        match live.raw(self.factory, input, soft_budget) {
+            ok(out) => {
+                self.put(live)
+                return out
+            },
+            err(reason) => {
+                self.end(mut live.host)
+                self.callback_fault = some(reason.copy())
+                fail reason
+            },
+        }
+    }
+
+    fn call(mut self, request: StorageRequest) -> StorageReply ! String {
+        let raw_out = try self.call_raw(encode_request(request))
+        let result = decode_reply(request, raw_out) else {
+            self.let_go()
+            self.callback_fault = some(String("invalid storage wire v1 reply"))
+            fail "invalid storage wire v1 reply"
+        }
+        return result
+    }
+
+    fn call_save_batch(mut self, wire: own List<u8>, expected: List<Revision>, soft_budget: bool) -> StorageReply ! String {
+        let raw_out = try self.call_raw(wire, soft_budget)
+        let result = decode_save_batch_reply(expected, raw_out) else {
+            self.let_go()
+            self.callback_fault = some(String("invalid storage wire v1 reply"))
+            fail "invalid storage wire v1 reply"
+        }
+        return result
+    }
+
+    // Validates `mutation` and returns its wire entry size (without copying payload bytes).
+    fn batch_item_size(self, mutation: JournalWrite) -> usize ! String {
+        if mutation.provider == none { fail String("the provider requires a synced revision") }
+        if let raw = mutation.section_bytes {
+            if not self.sections { fail String("the provider did not negotiate section saves") }
+            if raw.len() > MAX_BYTES - 72 { fail String("section mutation is too large") }
+            return 64 + raw.len()
+        }
+        if let entry = mutation.sections {
+            if not self.sections { fail String("the provider did not negotiate section saves") }
+            let sz = entry.encoded_size()
+            if sz > MAX_BYTES - 72 { fail String("section mutation is too large") }
+            return 64 + sz
+        }
+        if self.sections and mutation.kind == RecordKind.Chunk {
+            fail String("the provider requires section saves")
+        }
+        if let bytes = mutation.nbt {
+            if bytes.len() > MAX_BYTES - 72 { fail String("provider mutation is too large") }
+            return 64 + bytes.len()
+        }
+        return 64usize
+    }
+
+    fn dispatch_batch_slice(mut self, mutations: List<JournalWrite>, sent_idx: mut List<usize>, sent_bytes: usize, out: mut List<RevisionWrite>) {
+        if sent_idx.is_empty() { return }
+        var wire = begin_save_batch(sent_bytes, sent_idx.len())
+        var expected = List<Revision>()
+        var sent_seq = List<u64>()
+        expected.reserve(sent_idx.len())
+        sent_seq.reserve(sent_idx.len())
+        var encoded_idx = List<usize>()
+        encoded_idx.reserve(sent_idx.len())
+        for j in 0..sent_idx.len() {
+            let idx = sent_idx[j]
+            let revision = mutations[idx].provider!
+            let seq = self.sequence + 1 + u64(encoded_idx.len())
+            if let raw = mutations[idx].section_bytes {
+                let snapshot = if let entry = mutations[idx].sections { entry.snapshot } else { true }
+                push_batch_save_sections(mut wire, mutations[idx].pos, seq, revision.base, revision.next, snapshot, raw)
+            } else if let entry = mutations[idx].sections {
+                match entry.encode() {
+                    ok(payload) => push_batch_save_sections(mut wire, mutations[idx].pos, seq, revision.base, revision.next, entry.snapshot, payload),
+                    err(why) => {
+                        out[idx] = RevisionWrite.Failed(why)
+                        continue
+                    },
+                }
+            } else if let bytes = mutations[idx].nbt {
+                push_batch_save(mut wire, mutations[idx].kind, mutations[idx].pos, seq, revision.base, revision.next, bytes)
+            } else {
+                push_batch_delete(mut wire, mutations[idx].kind, mutations[idx].pos, seq, revision.base, revision.next)
+            }
+            encoded_idx.push(idx)
+            expected.push(revision.next)
+            sent_seq.push(seq)
+        }
+        sent_idx.clear()
+        if encoded_idx.is_empty() { return }
+        // `wire[8..12]` holds the batch count; update if any `entry.encode()` failed above.
+        let count_u32 = u32.wrap(encoded_idx.len())
+        wire[8] = u8.wrap(count_u32)
+        wire[9] = u8.wrap(count_u32 >> 8)
+        wire[10] = u8.wrap(count_u32 >> 16)
+        wire[11] = u8.wrap(count_u32 >> 24)
+        let began = unsafe { Instant.now() }
+        match self.call_save_batch(wire, expected, encoded_idx.len() > 1) {
+            ok(StorageReply.BatchResults(replies)) => {
+                let took = unsafe { Instant.now() }.nanos_since(began)
+                self.batch_item_cap = batch_cap_for_budget(took / u64(encoded_idx.len()), self.call_budget_ns())
+                var max_seq = self.sequence
+                for j in 0..encoded_idx.len() {
+                    let idx = encoded_idx[j]
+                    if j < replies.len() {
+                        match replies[j] {
+                            BatchReply.Accepted(_) => {
+                                if sent_seq[j] > max_seq { max_seq = sent_seq[j] }
+                                out[idx] = RevisionWrite.Accepted
+                            },
+                            BatchReply.Conflict => out[idx] = RevisionWrite.Conflict,
+                            BatchReply.Corrupt(w) => out[idx] = RevisionWrite.Failed(w.copy()),
+                            BatchReply.Failed(_, w) => out[idx] = RevisionWrite.Failed(w.copy()),
+                        }
+                    } else {
+                        out[idx] = RevisionWrite.Failed(String("no answer"))
+                    }
+                }
+                self.sequence = max_seq
+            },
+            ok(r) => {
+                let why = problem(r)
+                for idx in encoded_idx { out[idx] = RevisionWrite.Failed(why.copy()) }
+            },
+            err(e) => {
+                for idx in encoded_idx { out[idx] = RevisionWrite.Failed(e.copy()) }
+            },
+        }
+    }
+
+    // `call` for a record that may be in a job: once that one's finished, it's asked for again. A plugin
+    // that puts it off each time doesn't hold up the store's other calls for good.
+    fn look_up(mut self, request: StorageRequest) -> StorageReply ! String {
+        var failed = 0usize
+        for _ in 0..PUT_OFF_MOST {
+            self.take_finished()
+            let reply = try self.call(request)
+            let StorageReply.Later(id) = reply else return reply
+            if not self.running().contains(id) { fail "the storage plugin waits for a job it never gave" }
+            while self.running().contains(id) {
+                let (done, made) = self.finished(true) else fail "the storage workers are gone"
+                if done == id and made == none { failed += 1 }
+                _ = try self.call(StorageRequest.Finish(done, made))
+            }
+            if failed == FAILED_MOST { fail "the storage plugin's job for the record failed {failed} times" }
+            _ = self.give_jobs(false)
+        }
+        fail "the storage plugin put the record off {PUT_OFF_MOST} times"
+    }
+
+    // The numbers of the jobs that are out.
+    fn running(self) -> Set<u64> {
+        var held = self.jobs.value.share()
+        let pool = held.next() else return Set<u64>()
+        let out = pool.running.copy()
+        var back = self.jobs.value.sender()
+        back.send(pool)
+        return out
+    }
+
+    // A job that's done and what it came to, waited for where `wait`.
+    fn finished(self, wait: bool) -> (u64, List<u8>?)? {
+        var held = self.jobs.value.share()
+        var pool = held.next() else return none
+        let got = if wait { pool.back.wait() } else { pool.back.next() }
+        if let (id, _) = got { pool.running.remove(id) }
+        var back = self.jobs.value.sender()
+        back.send(pool)
+        return got
+    }
+
+    // Tells the plugin of the jobs that are done.
+    fn take_finished(mut self) {
+        var any = false
+        while let (id, made) = self.finished(false) {
+            any = true
+            if let err(_) = self.call(StorageRequest.Finish(id, made)) { return }
+        }
+        if any { _ = self.give_jobs(false) }
+    }
+
+    // Has the workers do what the plugin has for them, its `upkeep` too: in how many nanoseconds to ask
+    // again, where it has jobs.
+    fn give_jobs(mut self, upkeep: bool) -> u64? {
+        loop {
+            let out = self.running()
+            let running = out.len()
+            if running >= self.workers * 2 { return some(JOB_WAIT_NS) }
+            // Upkeep leaves room for what's read meanwhile.
+            let more = upkeep and running * 2 < self.workers
+            let ok(StorageReply.Planned(id, wait_ms, job)) = self.call(StorageRequest.Plan(more)) else return none
+            if id == 0 { return some(if running > 0 { JOB_WAIT_NS } else { u64(wait_ms.max(LEAST_UPKEEP_MS)) * 1000000 }) }
+            // One that's out already would be given again and again.
+            if out.contains(id) { return some(JOB_WAIT_NS) }
+            var held = self.jobs.value.share()
+            var pool = held.next() else return none
+            pool.give(id, job, self.factory, self.workers)
+            var back = self.jobs.value.sender()
+            back.send(pool)
+        }
+    }
+}
+
+impl StorageFactory {
+    // What a thread needs to call the plugin, which has no store yet.
+    fn start(self, budgets: Budgets) -> ProviderSession ! String {
+        let native = match self.runner {
+            StorageRunner.Native(_, _) => true,
+            StorageRunner.Wasm(_, _) => false,
+        }
+        var guard = Guard.new(self.plugin.copy(), budgets, self.limit, self.seconds, native) else fail "no storage plugin heap"
+        guard.deadline_watch = self.watch.copy()
+        guard.stages = some(self.account.copy())
+        var store: WasmInstance? = none
+        match self.runner {
+            StorageRunner.Native(scope, _) => guard.use_worker(scope.copy()),
+            StorageRunner.Wasm(stores, _) => {
+                guard.as_worker()
+                match stores.take() {
+                    ok(some(inst)) => store = some(inst),
+                    _ => fail "could not create a storage WASM instance",
+                }
+            },
+        }
+        let host = HostBox.new(self.plugin.copy(), self.granted, self.features, budgets.limits(native))
+        let words = if native { native_table(host.addr(), self.features) } else { [] }
+        return ProviderSession { host: host, guard: guard, table: words, store: store }
+    }
+}
+
+impl ProviderSession {
+    // The plugin's answer to `request`, or how it faulted: the session is then to end.
+    fn answer(mut self, factory: StorageFactory, request: StorageRequest) -> StorageReply ! String {
+        let out = try self.raw(factory, encode_request(request), false)
+        let reply = decode_reply(request, out) else fail "invalid storage wire v1 reply"
+        return reply
+    }
+
+    // What the plugin answers to `input`, or how it faulted: the session is then to end.
+    fn raw(mut self, factory: StorageFactory, input: own List<u8>, soft_budget: bool) -> List<u8> ! String {
         let len = u32.wrap(input.len())
-        let target = self.factory.target
-        let serial = self.factory.account.next_invocation()
-        let token = live.host.begin_worker(SCOPE_STORAGE, input, serial).raw
-        let state = live.host.state_addr()
-        let outcome = match mut live.store {
+        let target = factory.target
+        let serial = factory.account.next_invocation()
+        let token = self.host.begin_worker(SCOPE_STORAGE, input, serial).raw
+        let state = self.host.state_addr()
+        self.guard.soft_budget = soft_budget
+        let outcome = match mut self.store {
             some(inst) => {
-                let StorageRunner.Wasm(_, invoke) = self.factory.runner else panic("unexpected storage WASM instance")
-                invoke(mut live.guard, live.host.wasm_host(), mut inst, state, token, target, len, String("storage"))
+                let StorageRunner.Wasm(_, invoke) = factory.runner else panic("unexpected storage WASM instance")
+                invoke(mut self.guard, self.host.wasm_host(), mut inst, state, token, target, len, String("storage"))
             },
             none => {
-                let StorageRunner.Native(scope, entry) = self.factory.runner else panic("missing storage WASM instance")
+                let StorageRunner.Native(scope, entry) = factory.runner else panic("missing storage WASM instance")
                 let setter = scope.setter
-                let at = unsafe { u64(live.table.as_ptr().addr()) }
-                live.guard.run("storage", Budget.Worldgen, true, || {
+                let at = unsafe { u64(self.table.as_ptr().addr()) }
+                self.guard.run("storage", Budget.Worldgen, true, || {
                     if set_table(setter, at) == 0 { STATUS_STALE_HANDLE } else { run_call(entry, token, CALL_KIND_PROVIDER, target, len) }
                 }, state)
             },
         }
-        live.host.end()
+        self.guard.soft_budget = false
+        self.host.end()
         if let fault = outcome.fault {
-            let reason = if let detail = live.host.storage_failure() {
-                "{fault.message}; last storage file error: {detail}"
-            } else {
-                fault.message.copy()
+            if let detail = self.host.storage_failure() { fail "{fault.message}; last storage file error: {detail}" }
+            fail fault.message.copy()
+        }
+        if outcome.status == none or outcome.code() < 0 { fail "the storage callback did not finish" }
+        return self.host.output()
+    }
+}
+
+// How long a store with jobs out waits for one while nothing is asked of it, and the least it waits
+// between two asks for upkeep.
+const JOB_WAIT_NS: u64 = 4000000
+const LEAST_UPKEEP_MS: u32 = 50
+
+// How many milliseconds of CPU time a job may take, unless the plugin's budget is more. No store waits
+// for the whole of it but one that reads a record the job has.
+const JOB_CALL_MS: i32 = 5000
+
+// How many times a read may be told to wait for a job, and how many of those jobs may fail, before it
+// fails itself. A record may take a few jobs, one after another.
+const PUT_OFF_MOST: usize = 8
+const FAILED_MOST: usize = 2
+
+// The most records one call names as read soon.
+const AHEAD_MOST: usize = 4096
+
+// The most workers a store has.
+const MOST_WORKERS: usize = 12
+
+// The threads that do a store's jobs, each with the plugin in a session of its own, which has no store.
+// They start as there's more to do than those there are can, and end, joined, as it's dropped, so the
+// plugin's library is never let go of under one.
+@handle
+struct JobPool {
+    to: Sender<(u64, List<u8>)>?
+    // The workers' own end, to take back what none has begun.
+    queue: Receiver<(u64, List<u8>)>
+    back: Receiver<(u64, List<u8>?)>
+    running: Set<u64> = Set<u64>()
+    threads: List<Thread> = List<Thread>()
+}
+
+impl JobPool {
+    fn new() -> JobPool {
+        let queue = Receiver<(u64, List<u8>)>()
+        return JobPool { to: some(queue.sender()), queue: queue, back: Receiver<(u64, List<u8>?)>() }
+    }
+
+    fn give(mut self, id: u64, job: own List<u8>, factory: StorageFactory, most: usize) {
+        self.running.insert(id)
+        if self.threads.len() < most and self.threads.len() < self.running.len() {
+            self.threads.push(unsafe { Thread.spawn(StorageWorker { factory: factory.copy(), queue: self.queue.share(), back: self.back.sender() }) })
+        }
+        if let to = mut self.to { to.send((id, job)) }
+    }
+
+    fn drop(mut self) {
+        while let _ = self.queue.next() {}
+        _ = self.to.take()
+        while let worker = self.threads.pop() { worker.join() }
+    }
+}
+
+struct StorageWorker {
+    factory: StorageFactory
+    queue: Receiver<(u64, List<u8>)>
+    back: Sender<(u64, List<u8>?)>
+}
+
+impl Task for StorageWorker {
+    fn run(own self) {
+        thread_name("World store job")
+        var queue = self.queue
+        var back = self.back
+        var budgets = self.factory.budgets
+        budgets.worldgen_ms = budgets.worldgen_ms.max(JOB_CALL_MS)
+        var session: ProviderSession? = none
+        while let (id, job) = queue.wait() {
+            if session == none {
+                match self.factory.start(budgets) {
+                    ok(made) => session = some(made),
+                    err(_) => {},
+                }
             }
-            self.end(mut live.host)
-            self.callback_fault = some(reason.copy())
-            fail reason
+            var made: List<u8>? = none
+            var broken = false
+            if let live = mut session {
+                match live.answer(self.factory, StorageRequest.Work(job)) {
+                    ok(StorageReply.Worked(bytes)) => made = some(bytes),
+                    // One it can't do, which it's told of.
+                    ok(_) => {},
+                    err(_) => broken = true,
+                }
+            }
+            if broken { session = none }
+            back.send((id, made))
         }
-        if outcome.status == none or outcome.code() < 0 {
-            self.end(mut live.host)
-            self.callback_fault = some(String("the storage callback did not finish"))
-            fail "the storage callback did not finish"
-        }
-        let result = decode_reply(request, live.host.output()) else {
-            self.end(mut live.host)
-            self.callback_fault = some(String("invalid storage wire v1 reply"))
-            fail "invalid storage wire v1 reply"
-        }
-        self.put(live)
-        return result
     }
 }
 
@@ -306,32 +646,18 @@ impl StorageInstance for ProviderInstance {
         // Where its drive is away, a new folder would say that each file the last instance wrote was removed.
         if not self.left.is_empty() and not is_dir(self.factory.root) { return some(String("the store's folder can't be reached")) }
         if let err(e) = make_dir_all(self.factory.root) { return some("{e}") }
-        let native = match self.factory.runner {
-            StorageRunner.Native(_, _) => true,
-            StorageRunner.Wasm(_, _) => false,
-        }
-        var guard = Guard.new(self.factory.plugin.copy(), self.factory.budgets, self.factory.limit, self.factory.seconds, native) else return some(String("no storage plugin heap"))
-        guard.deadline_watch = self.factory.watch.copy()
-        guard.stages = some(self.factory.account.copy())
-        var store: WasmInstance? = none
-        match self.factory.runner {
-            StorageRunner.Native(scope, _) => guard.use_worker(scope.copy()),
-            StorageRunner.Wasm(stores, _) => {
-                guard.as_worker()
-                match stores.take() {
-                    ok(some(inst)) => store = some(inst),
-                    _ => return some(String("could not create a storage WASM instance")),
-                }
-            },
-        }
-        var host = HostBox.new(self.factory.plugin.copy(), self.factory.granted, self.factory.features, self.factory.budgets.limits(native))
-        let words = if native { native_table(host.addr(), self.factory.features) } else { [] }
         var handle = u64_le(random_bytes(8), 0)
         while handle == 0 { handle = u64_le(random_bytes(8), 0) }
-        host.hold_storage(StorageFiles { handle: handle, root: self.factory.root.copy(), kept: self.left.take(), recovering: self.factory.recovering, faults: self.factory.faults.copy() })
-        self.put(ProviderSession { host: host, guard: guard, table: words, store: store })
+        var session = match self.factory.start(self.factory.budgets) {
+            ok(made) => made,
+            err(why) => return some(why),
+        }
+        session.host.hold_storage(StorageFiles { handle: handle, root: self.factory.root.copy(), kept: self.left.take(), recovering: self.factory.recovering, faults: self.factory.faults.copy() })
+        self.put(session)
         self.sequence = 0
         self.sections = false
+        self.batch_mutations = false
+        self.batch_item_cap = BATCH_CALL_MAX_ITEMS
         self.callback_fault = none
         let request = StorageRequest.Open(revision, id.dimension.copy(), self.factory.format, handle)
         let why = match self.call(request) {
@@ -339,8 +665,14 @@ impl StorageInstance for ProviderInstance {
                 self.opened = true
                 return none
             },
-            ok(StorageReply.SectionDeltas) => {
-                self.sections = true
+            ok(StorageReply.Offers(sections, batches, jobs)) => {
+                self.sections = sections
+                self.batch_mutations = batches
+                if jobs {
+                    self.workers = usize(unsafe { processors() } / 2).max(1).min(MOST_WORKERS)
+                    var put = self.jobs.value.sender()
+                    put.send(JobPool.new())
+                }
                 self.opened = true
                 return none
             },
@@ -373,7 +705,7 @@ impl StorageInstance for ProviderInstance {
     fn load_revision(mut self, kind: RecordKind, pos: ChunkPos) -> RevisionRead {
         let sections = self.sections and kind == RecordKind.Chunk
         let request = if sections { StorageRequest.ReadSections(pos) } else { StorageRequest.Read(kind, pos) }
-        return match self.call(request) {
+        return match self.look_up(request) {
             ok(StorageReply.Absent) => RevisionRead.Absent,
             ok(StorageReply.Found(revision, bytes)) => {
                 if sections {
@@ -394,6 +726,10 @@ impl StorageInstance for ProviderInstance {
     }
 
     fn batches(self) -> bool { return false }
+
+    fn batches_revisions(self) -> bool { return self.batch_mutations }
+
+    fn call_budget_ns(self) -> u64 { return u64.wrap(self.factory.budgets.worldgen_ms.max(1)) * 1000000 }
 
     fn takes_raw_sections(self) -> bool { return self.sections }
 
@@ -455,6 +791,59 @@ impl StorageInstance for ProviderInstance {
         }
     }
 
+    fn write_revisions_checked(mut self, mutations: List<JournalWrite>) -> List<RevisionWrite> {
+        var out = List<RevisionWrite>()
+        if mutations.is_empty() { return out }
+        if not self.batch_mutations or mutations.len() == 1 {
+            out.reserve(mutations.len())
+            for i in 0..mutations.len() { out.push(self.write_revision_checked(mutations[i])) }
+            return out
+        }
+        out.reserve(mutations.len())
+        for _ in mutations { out.push(RevisionWrite.Failed(String("no answer"))) }
+        var sent_idx = List<usize>()
+        var sent_bytes = 0usize
+        var i = 0usize
+        while i < mutations.len() {
+            if let fault = self.callback_fault {
+                while i < mutations.len() {
+                    out[i] = RevisionWrite.Failed(fault.copy())
+                    i += 1
+                }
+                break
+            }
+            match self.batch_item_size(mutations[i]) {
+                err(why) => {
+                    if not sent_idx.is_empty() {
+                        self.dispatch_batch_slice(mutations, mut sent_idx, sent_bytes, mut out)
+                        sent_bytes = 0usize
+                    }
+                    out[i] = RevisionWrite.Failed(why)
+                    i += 1
+                },
+                ok(sz) => {
+                    if not sent_idx.is_empty() and (sent_idx.len() >= self.batch_item_cap or sent_bytes + sz > BATCH_CALL_MAX_BYTES) {
+                        self.dispatch_batch_slice(mutations, mut sent_idx, sent_bytes, mut out)
+                        sent_bytes = 0usize
+                        continue
+                    }
+                    if sent_idx.is_empty() and sz > BATCH_CALL_MAX_BYTES {
+                        out[i] = self.write_revision_checked(mutations[i])
+                        i += 1
+                        continue
+                    }
+                    sent_idx.push(i)
+                    sent_bytes += sz
+                    i += 1
+                },
+            }
+        }
+        if not sent_idx.is_empty() {
+            self.dispatch_batch_slice(mutations, mut sent_idx, sent_bytes, mut out)
+        }
+        return out
+    }
+
     fn presence(mut self, kind: RecordKind, region: ChunkPos) -> List<u64> {
         return match self.call(StorageRequest.Presence(kind, region)) {
             ok(StorageReply.Present(bits)) => bits,
@@ -463,9 +852,16 @@ impl StorageInstance for ProviderInstance {
     }
 
     fn regions(mut self, kind: RecordKind) -> List<ChunkPos> {
-        return match self.call(StorageRequest.Scan(kind)) {
-            ok(StorageReply.Regions(regions)) => regions,
-            _ => [],
+        return match self.list_regions(kind) {
+            ok(regions) => regions,
+            err(_) => [],
+        }
+    }
+
+    fn list_regions(mut self, kind: RecordKind) -> List<ChunkPos> ! String {
+        match try self.call(StorageRequest.Scan(kind)) {
+            StorageReply.Regions(regions) => return regions,
+            r => fail problem(r),
         }
     }
 
@@ -476,6 +872,22 @@ impl StorageInstance for ProviderInstance {
             ok(r) => some(problem(r)),
             err(e) => some(e),
         }
+    }
+
+    fn ahead(mut self, kind: RecordKind, chunks: List<ChunkPos>) {
+        if self.workers == 0 { return }
+        self.take_finished()
+        for i in 0..(chunks.len() + AHEAD_MOST - 1) / AHEAD_MOST {
+            let part = chunks[i * AHEAD_MOST..((i + 1) * AHEAD_MOST).min(chunks.len())].copy()
+            if let err(_) = self.call(StorageRequest.Ahead(kind, part)) { return }
+        }
+        _ = self.give_jobs(false)
+    }
+
+    fn upkeep(mut self) -> u64? {
+        if self.workers == 0 { return none }
+        self.take_finished()
+        return self.give_jobs(true)
     }
 
     fn close(mut self) {

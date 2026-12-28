@@ -53,12 +53,13 @@ Funkcja `kit.publish_pack(ctx, name, source, callback)` upraszcza wywołanie `re
 | `PackSource.Folder(path)` | Folder w tym samym katalogu. Calcite tworzy z niego archiwum ZIP, pomijając pliki i foldery, których nazwy zaczynają się od kropki. |
 | `PackSource.Zip(bytes)` | Gotowe archiwum ZIP, które wtyczka przechowuje w pamięci. |
 | `PackSource.Files(files)` | Pliki w pamięci wtyczki. Dla każdego pliku podajesz ścieżkę w paczce i zawartość w bajtach. Calcite tworzy z nich archiwum ZIP. |
+| `PackSource.Bundle(path)` | Gotowe archiwum ZIP dołączone do wtyczki: `PackSource.Bundle(String("lobby.zip"))` to `assets/lobby.zip` w jej pliku `.calcite`. Umieść je bezpośrednio w `assets/`: zawartość podfolderów jest proponowana wszystkim graczom. Wymaga Calcite 1.2. |
 
 Calcite przygotowuje paczkę poza tickiem. Gdy paczka jest już dostępna, wywołuje funkcję zwrotną [`@io`](async-io.md). Pole `r.pack` zawiera wtedy sumę kontrolną SHA-1 paczki, jej rozmiar i ścieżkę, którą kończy się adres pobierania. Jeśli publikacja się nie powiedzie, `r.ok` ma wartość fałsz, a `r.error` podaje przyczynę. W obu przypadkach `r.pack_name` zawiera nazwę paczki.
 
 - Nazwa obowiązuje w obrębie wtyczki. Musi mieć od 1 do 64 znaków. Dozwolone są litery od `a` do `z`, cyfry od `0` do `9` oraz znaki `_`, `-` i `.`. Dwie wtyczki mogą używać tej samej nazwy.
 - Przy ponownej publikacji pod tą samą nazwą nowa wersja zastępuje poprzednią, gdy tylko jest gotowa. Jeśli publikacja się nie powiedzie, poprzednia wersja pozostanie dostępna.
-- Jedna paczka może mieć do 250 MiB. Wtyczka może udostępniać do 128 paczek o łącznym rozmiarze do 1 GiB.
+- Jedna paczka może mieć do 250 MiB (128 MiB z własnego katalogu `assets/` wtyczki). Wtyczka może udostępniać do 128 paczek o łącznym rozmiarze do 1 GiB.
 - Przeglądarka zapisuje paczkę jako `<name>.zip`. Aby wybrać inną nazwę pliku, podaj `file_name`.
 - Paczki pozostają dostępne po przeładowaniu wtyczki i restarcie serwera na gorąco. Po zwykłym uruchomieniu serwera opublikuj je ponownie.
 

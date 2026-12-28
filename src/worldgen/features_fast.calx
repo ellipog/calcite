@@ -1,12 +1,29 @@
 /// Pure-Calx SIMD ore-vein, flat predicate, environment scan, and placement chain kernels.
 module worldgen.features_fast
 
+import math.mth.{SinTable}
 import worldgen.noise_simd.{floor_i32, simplex2}
+
+// Each ore size in the codec has a row of (step, radius multiplier) pairs.
+// Keep both as floats, with the same rounding as the per-sphere calculation.
+pub fn ore_vein_curves(sine: SinTable) -> List<f32> {
+    var curves = List<f32>()
+    curves.reserve(64usize * 65usize)
+    for size in 1..65 {
+        for i in 0..size {
+            let step = f32.nearest(i) / f32.nearest(size)
+            curves.push(step)
+            curves.push(sine.sin(f64(3.1415927f32 * step)) + 1.0f32)
+        }
+    }
+    return curves
+}
 
 pub unsafe fn ore_vein_gen_xoro(
     data: *f64, size: i32,
     x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64,
-    sin_tbl: *const f32, xoro_io: *u64, is_worldgen: bool, out_max_rad: *f64
+    sin_tbl: *const f32, xoro_io: *u64, is_worldgen: bool, out_max_rad: *f64,
+    curves: List<f32> = []
 ) {
     unsafe {
         var lo = xoro_io.read_at(0usize)
@@ -16,9 +33,12 @@ pub unsafe fn ore_vein_gen_xoro(
         let dz01 = z1 - z0
         let size_div16 = f64(size) / 16.0
         let size_f = f32.nearest(size)
+        // Row n starts after 2 * (1 + ... + (n - 1)) floats and ends before n * (n + 1).
+        let prepared = size >= 1 and size <= 64 and curves.len() >= usize.wrap(size * (size + 1))
+        let row = if prepared { curves.as_ptr().add(usize.wrap(size * (size - 1))) } else { sin_tbl }
         var max_rad = 0.0
         for i in 0..usize.wrap(size) {
-            let step = f32.nearest(i32.wrap(i)) / size_f
+            let step = if prepared { row.read_at(i * 2usize) } else { f32.nearest(i32.wrap(i)) / size_f }
             let sd = f64(step)
             let xx = x0 + sd * dx01
             let yy = y0 + sd * dy01
@@ -51,9 +71,13 @@ pub unsafe fn ore_vein_gen_xoro(
                 f64.nearest(raw >> 11u64) * 1.1102230246251565e-16
             }
             let ss = rnd * size_div16
-            let angle = f64(3.1415927f32 * step)
-            let sv = sin_tbl.read_at(usize.wrap(i64.saturate(angle * 10430.378350470453 + 0.5) & 65535i64))
-            let radius = (f64(sv + 1.0f32) * ss + 1.0) / 2.0
+            let multiplier = if prepared {
+                row.read_at(i * 2usize + 1usize)
+            } else {
+                let angle = f64(3.1415927f32 * step)
+                sin_tbl.read_at(usize.wrap(i64.saturate(angle * 10430.378350470453 + 0.5) & 65535i64)) + 1.0f32
+            }
+            let radius = (f64(multiplier) * ss + 1.0) / 2.0
             let dst = data.add(i * 4usize)
             dst.write_at(0usize, xx); dst.write_at(1usize, yy)
             dst.write_at(2usize, zz); dst.write_at(3usize, radius)
@@ -62,6 +86,43 @@ pub unsafe fn ore_vein_gen_xoro(
         xoro_io.write_at(0usize, lo)
         xoro_io.write_at(1usize, hi)
         out_max_rad.write_at(0usize, max_rad)
+    }
+}
+
+@test
+fn ore_curves_preserve_spheres_and_draws() {
+    let sine = SinTable.new()
+    let curves = ore_vein_curves(sine)
+    assert(curves.len() == 64usize * 65usize)
+    let short: List<f32> = [0.0f32; 4159]
+    for worldgen in [false, true] {
+        for size in 0..66 {
+            var a: [f64; 260] = [0.0; 260]
+            var b: [f64; 260] = [0.0; 260]
+            var ra: [u64; 2] = [123456789u64, 987654321u64]
+            var rb: [u64; 2] = [123456789u64, 987654321u64]
+            var ma: [f64; 1] = [0.0]
+            var mb: [f64; 1] = [0.0]
+            unsafe {
+                ore_vein_gen_xoro(a.as_mut_ptr(), size, -1.5, 7.25, -61.0, -62.0, 5.25, -5.0, sine.table_ptr(), ra.as_mut_ptr(), worldgen, ma.as_mut_ptr())
+                ore_vein_gen_xoro(b.as_mut_ptr(), size, -1.5, 7.25, -61.0, -62.0, 5.25, -5.0, sine.table_ptr(), rb.as_mut_ptr(), worldgen, mb.as_mut_ptr(), curves)
+            }
+            if size == 64 {
+                var rc: [u64; 2] = [123456789u64, 987654321u64]
+                var mc: [f64; 1] = [0.0]
+                var c: [f64; 260] = [0.0; 260]
+                unsafe {
+                    ore_vein_gen_xoro(c.as_mut_ptr(), size, -1.5, 7.25, -61.0, -62.0, 5.25, -5.0, sine.table_ptr(), rc.as_mut_ptr(), worldgen, mc.as_mut_ptr(), short)
+                }
+                assert(ra[0] == rc[0] and ra[1] == rc[1] and ma[0].to_bits() == mc[0].to_bits())
+                for j in 0usize..260usize { assert(a[j].to_bits() == c[j].to_bits()) }
+            }
+            assert(ra[0] == rb[0] and ra[1] == rb[1])
+            assert(ma[0].to_bits() == mb[0].to_bits())
+            for j in 0usize..260usize {
+                assert(a[j].to_bits() == b[j].to_bits())
+            }
+        }
     }
 }
 

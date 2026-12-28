@@ -149,3 +149,43 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 ```
 
 Result: [`enum:EventFlag`](types.md#eventflag). The `EventFlag` bits.
+
+## event_subscribe_filtered
+
+Subscribes the plugin to an event for the entities a filter takes, so its handler isn't called for the others. It works for `entity_death`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit` and `portal_use`, and returns `bad_argument` for other events. For `projectile_hit` the filter looks at the projectile, not at what it hits. A plugin can subscribe to an event once at each priority, with a filter or without: a second time returns `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 439 | 1.43 | global, load phase only | `events` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `event` | `event` | The event's ID. |
+| `priority` | [`enum:Priority`](types.md#priority) | When the handler runs. |
+| `filter` | [`handle:filter`](README.md#handles) | The filter, one of this plugin's. |
+
+Result: [`handle:subscription`](README.md#handles). The subscription.
+
+## event_set_required
+
+Whether players can go on breaking blocks without this plugin's `player_break_check` handler at `priority` once the plugin is disabled. A handler is required unless this says otherwise: while its plugin is disabled, every break is denied until the server restarts. With `required` false, breaks go on without it. While the plugin runs, a call of the handler that fails still denies its break. Returns `unsupported` for another event, `bad_argument` for `observe`, which never stops a break, and `not_found` if the plugin isn't subscribed at `priority`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.47 | global, load phase only | `events` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `event` | `event` | The ID of `player_break_check`. |
+| `priority` | [`enum:Priority`](types.md#priority) | The priority the handler is subscribed at. |
+| `required` | `bool` | Whether breaks are denied without the handler. |
+
+Returns 0 on success.

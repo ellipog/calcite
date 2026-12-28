@@ -3,6 +3,9 @@
 
 export const STORE_BASE = '/plugins';
 
+/** The event the language menu sends the page it's on, with the language as its detail. */
+export const LANGUAGE_PICKED = 'calcite:language-picked';
+
 /** What a project is: a plugin of its own, or the port of a mod. Shelves and events are stored with it. */
 export type Tab = 'plugins' | 'ports';
 

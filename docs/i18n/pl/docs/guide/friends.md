@@ -1,11 +1,11 @@
 ---
-title: Gra ze znajomymi
-description: Dowiedz się, jak udostępnić serwer znajomym w sieci lokalnej lub przez internet i co sprawdzić, jeśli nie mogą dołączyć.
+title: Serwer Minecraft dla znajomych
+description: Uruchom serwer Minecraft na własnym komputerze i zaproś znajomych, w tej samej sieci Wi-Fi lub przez internet po przekierowaniu portu. Sprawdź też, co zrobić, gdy nie mogą dołączyć.
 ---
 
-# Gra ze znajomymi
+# Serwer Minecraft dla znajomych
 
-Jeśli grasz na komputerze, na którym działa serwer, połączysz się z nim pod adresem `localhost`. Znajomi potrzebują adresu tego komputera, a zapora sieciowa i router muszą przepuszczać połączenia. Każdy gracz potrzebuje gry Minecraft: Java Edition w wersji, którą serwer wyświetla przy uruchamianiu. Jeśli w `server-port` masz inny port niż 25565, użyj go w kolejnych krokach i dopisz go po adresie, np. `192.168.1.20:25570`.
+Możesz uruchomić serwer Minecraft na własnym komputerze i grać na nim ze znajomymi. Jak go zainstalować, przeczytasz w poradniku [Pierwsze kroki](start.md). Jeśli grasz na komputerze, na którym działa serwer, połączysz się z nim pod adresem `localhost`. Znajomi potrzebują adresu tego komputera, a zapora sieciowa i router muszą przepuszczać połączenia. Każdy gracz potrzebuje gry Minecraft: Java Edition w wersji, którą serwer wyświetla przy uruchamianiu. Jeśli w `server-port` masz inny port niż 25565, użyj go w kolejnych krokach i dopisz go po adresie, np. `192.168.1.20:25570`.
 
 ## W tej samej sieci {#on-the-same-network}
 

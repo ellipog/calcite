@@ -48,7 +48,7 @@ Resultat: `str`. ID-en.
 
 ## id_in_tag
 
-Om en registeroppføring er i en tagg, slik datapacks definerer den nå. Foreløpig bare for blokker i et kall fra `feature`-leverandøren: `unsupported` for alt annet. I et live-kall gir `live_tag` det som er i en tagg.
+Sjekker om en registeroppføring er med i en tagg slik gjeldende datapacks definerer den. Registre uten taggtabell her (loot-tabeller og dimensjoner) gir `unsupported`; en tagg som registeret ikke har gir `not_found`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

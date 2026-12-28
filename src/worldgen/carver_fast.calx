@@ -1,6 +1,7 @@
 /// Pure-Calx SIMD carver tunnel recording and ellipsoid replay kernels.
 module worldgen.carver_fast
 
+import math.mth.{SinTable}
 import std.memory.{uninit}
 import worldgen.noise_simd.{floor_i32}
 
@@ -96,15 +97,14 @@ unsafe fn record_tunnel_rec(
         var vertical_rotation = vrot_in
         var step = step_in
         let first = ell_len.read_at(0usize)
-        var min_cx = i32.MAX
-        var max_cx = i32.MIN
-        var min_cz = i32.MAX
-        var max_cz = i32.MIN
+        // Chunk rounding is monotone for ordinary cave coordinates. Keep
+        // the outermost edges and round just once when this tunnel ends.
+        var min_x = f64.INFINITY
+        var max_x = -f64.INFINITY
+        var min_z = f64.INFINITY
+        var max_z = -f64.INFINITY
         let dist_f = f32.nearest(distance)
         while step < distance {
-            let hr_sin = carver_sin(sin_tbl, f64(HALF_TURN * f32.nearest(step) / dist_f))
-            let horizontal_radius = 1.5 + f64(hr_sin * thickness)
-            let vertical_radius = horizontal_radius * y_scale
             let (sin_x, cos_x) = carver_sincos(sin_tbl, f64(vertical_rotation))
             let (sin_h, cos_h) = carver_sincos(sin_tbl, f64(horizontal_rotation))
             x += f64(cos_h * cos_x)
@@ -129,6 +129,10 @@ unsafe fn record_tunnel_rec(
                 let right_seed = lcg_long(mut r)
                 let right_thickness = lcg_float(mut r) * 0.5f32 + 0.5f32
                 let ell_count = ell_len.read_at(0usize) - first
+                var min_cx = if ell_count == 0usize { i32.MAX } else { floor_i32(min_x).wrapping_sub(1) >> 4 }
+                var max_cx = if ell_count == 0usize { i32.MIN } else { floor_i32(max_x) >> 4 }
+                var min_cz = if ell_count == 0usize { i32.MAX } else { floor_i32(min_z).wrapping_sub(1) >> 4 }
+                var max_cz = if ell_count == 0usize { i32.MIN } else { floor_i32(max_z) >> 4 }
                 let tid = tun_len.read_at(0usize)
                 tun_len.write_at(0usize, tid + 1usize)
                 let ti = t_i32.add(tid * 11usize)
@@ -175,6 +179,9 @@ unsafe fn record_tunnel_rec(
                 return i32.wrap(tid)
             }
             if lcg_int_below(mut r, 4) != 0 {
+                let hr_sin = carver_sin(sin_tbl, f64(HALF_TURN * f32.nearest(step) / dist_f))
+                let horizontal_radius = 1.5 + f64(hr_sin * thickness)
+                let vertical_radius = horizontal_radius * y_scale
                 let hr = horizontal_radius * horizontal
                 let vr = vertical_radius * vertical
                 let ei = ell_len.read_at(0usize)
@@ -184,14 +191,23 @@ unsafe fn record_tunnel_rec(
                 ep.write_at(3usize, hr); ep.write_at(4usize, vr)
                 ells_step.write_at(ei, step)
                 let hra = if hr < 0.0 { -hr } else { hr }
-                let c0 = floor_i32(x - hra).wrapping_sub(1) >> 4
-                let c1 = floor_i32(x + hra) >> 4
-                let c2 = floor_i32(z - hra).wrapping_sub(1) >> 4
-                let c3 = floor_i32(z + hra) >> 4
-                if c0 < min_cx { min_cx = c0 }
-                if c1 > max_cx { max_cx = c1 }
-                if c2 < min_cz { min_cz = c2 }
-                if c3 > max_cz { max_cz = c3 }
+                var x0 = x - hra
+                var x1 = x + hra
+                var z0 = z - hra
+                var z1 = z + hra
+                // A data pack can give a radius large enough that subtracting
+                // one from the floored lower edge wraps. Map these edges (and
+                // NaNs) to ordinary coordinates of exactly the same chunks.
+                if not (x0 >= -2147483647.0 and z0 >= -2147483647.0) {
+                    x0 = f64(floor_i32(x0).wrapping_sub(1) >> 4) * 16.0 + 1.0
+                    x1 = f64(floor_i32(x1))
+                    z0 = f64(floor_i32(z0).wrapping_sub(1) >> 4) * 16.0 + 1.0
+                    z1 = f64(floor_i32(z1))
+                }
+                if x0 < min_x { min_x = x0 }
+                if x1 > max_x { max_x = x1 }
+                if z0 < min_z { min_z = z0 }
+                if z1 > max_z { max_z = z1 }
             }
             step += 1
         }
@@ -200,8 +216,10 @@ unsafe fn record_tunnel_rec(
         let tid = tun_len.read_at(0usize)
         tun_len.write_at(0usize, tid + 1usize)
         let ti = t_i32.add(tid * 11usize)
-        ti.write_at(0usize, min_cx); ti.write_at(1usize, max_cx)
-        ti.write_at(2usize, min_cz); ti.write_at(3usize, max_cz)
+        ti.write_at(0usize, floor_i32(min_x).wrapping_sub(1) >> 4)
+        ti.write_at(1usize, floor_i32(max_x) >> 4)
+        ti.write_at(2usize, floor_i32(min_z).wrapping_sub(1) >> 4)
+        ti.write_at(3usize, floor_i32(max_z) >> 4)
         ti.write_at(4usize, distance)
         ti.write_at(5usize, i32.wrap(thickness.to_bits()))
         ti.write_at(6usize, i32.wrap(first))
@@ -232,6 +250,91 @@ pub unsafe fn record_tunnel(
             ells_f64, ells_step, ell_len_io, t_i32, t_f64, tun_len_io
         )
     }
+}
+
+@test
+fn recorded_tunnel_bounds_include_both_branches() {
+    let sin = SinTable.new()
+    // With seed 2 the narrow tunnel takes both steps. The wider one splits before
+    // the first ellipsoid, its left branch taking only step 0 and its right only step 1.
+    // Seed 201 splits with neither branch leaving an ellipsoid.
+    let cases = [(2i64, 1.0f32, -1.0), (2i64, 1.0f32, 1000000000.0), (2i64, 2.0f32, 1.0), (201i64, 2.0f32, 1.0)]
+    for (seed, thickness, horizontal) in cases {
+        // At most two branches of two steps each and three tunnel records.
+        var ell: List<f64> = [0.0; 20]
+        var steps: List<i32> = [-1; 4]
+        var info: List<i32> = [0; 33]
+        var floors: List<f64> = [0.0; 3]
+        var used = [0usize]
+        var made = [0usize]
+        unsafe {
+            record_tunnel(
+                sin.table_ptr(), seed, 17.5, 6.0, -13.5, horizontal, 0.5,
+                thickness, 0.0f32, 0.0f32, 0, 2, 1.5, -0.75, 1,
+                ell.as_mut_ptr(), steps.as_mut_ptr(), used.as_mut_ptr(),
+                info.as_mut_ptr(), floors.as_mut_ptr(), made.as_mut_ptr()
+            )
+        }
+        if seed == 201 {
+            assert(used[0] == 0 and made[0] == 1 and info[8] == -1 and info[9] == -1)
+        } else {
+            assert(used[0] == 2 and steps == [0, 1, -1, -1])
+            if thickness > 1.0f32 {
+                assert(made[0] == 3 and info[7] == 0 and info[8] == 1 and info[9] == 2)
+                assert(ell[2] == -14.5 and ell[7] == -11.5)
+                assert(ell[4] == 0.75 and ell[9] == ell[8] * 0.5)
+            } else {
+                assert(made[0] == 1 and info[7] == 2)
+                assert(ell[0] == 18.5 and ell[5] == 19.5)
+                assert(ell[3] == 1.5 * horizontal and ell[8] == 2.5 * horizontal)
+                assert(ell[4] == 1.125 and ell[9] == 1.875)
+            }
+        }
+        // Round each edge separately. At the largest scale only the second
+        // lower edge saturates to i32.MIN and wraps when one is subtracted.
+        var bounds: List<i32> = [i32.MAX, i32.MIN, i32.MAX, i32.MIN]
+        for i in 0usize..used[0] {
+            let radius = ell[i * 5 + 3].abs()
+            for axis in [0usize, 2usize] {
+                let p = ell[i * 5 + axis]
+                let lo = floor_i32(p - radius).wrapping_sub(1) >> 4
+                let hi = floor_i32(p + radius) >> 4
+                if made[0] == 3 {
+                    let child = (i + 1) * 11 + axis
+                    assert(info[child] == lo and info[child + 1] == hi)
+                }
+                bounds[axis] = bounds[axis].min(lo)
+                bounds[axis + 1] = bounds[axis + 1].max(hi)
+            }
+        }
+        for i in 0usize..4usize { assert(info[i] == bounds[i]) }
+    }
+}
+
+@test
+fn recorded_tunnel_keeps_bounds_before_the_split() {
+    // At a normal cave distance the parent sets the low X edge, the left
+    // child sets high X and low Z, and the right child sets high Z.
+    let sin = SinTable.new()
+    var ell: List<f64> = [0.0; 960]
+    var steps: List<i32> = [-1; 192]
+    var info: List<i32> = [0; 33]
+    var floors: List<f64> = [0.0; 3]
+    var used = [0usize]
+    var made = [0usize]
+    unsafe {
+        record_tunnel(
+            sin.table_ptr(), 1i64, 18.0, 6.0, -13.0, 1.0, 0.5,
+            2.0f32, 0.0f32, 0.0f32, 0, 96, 1.5, -0.75, 1,
+            ell.as_mut_ptr(), steps.as_mut_ptr(), used.as_mut_ptr(),
+            info.as_mut_ptr(), floors.as_mut_ptr(), made.as_mut_ptr()
+        )
+    }
+    assert(made[0] == 3 and used[0] == 119)
+    assert(info[7] == 22 and info[18] == 53 and info[29] == 44)
+    assert(info[0] == 1 and info[1] == 5 and info[2] == -4 and info[3] == 2)
+    assert(info[11] == 2 and info[12] == 5 and info[13] == -4 and info[14] == -1)
+    assert(info[22] == 2 and info[23] == 4 and info[24] == -1 and info[25] == 2)
 }
 
 @inline
