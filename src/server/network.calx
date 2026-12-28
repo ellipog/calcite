@@ -507,7 +507,7 @@ import world.ticks.{ScheduledTick}
 import world.entity_facts.{CREATURE, MISC, MONSTER, PEACEFUL, category_names, SUMMON, living_types, types as type_facts}
 import world.environment.{BiomeEntry, Environment, creaking_active, cloud_alpha, cloud_height, Reading as AttributeReading, Value as AttributeValue, find as find_attribute, can_pillager_patrol_spawn, can_start_raid, eyeblossom_open, snow_golem_melts, baby_villager_activity, bed_rule, bees_stay_in_hive, fast_lava, increased_fire_burnout, monsters_burn, moon_phase, nether_portal_spawns_piglin, piglins_zombify, respawn_anchor_works, sun_angle, straw_bed_rule, surface_slime_spawn_chance, turtle_egg_hatch_chance, cat_waking_up_gift_chance, villager_activity, water_evaporates}
 import world.natural.{Natural, Mobs, spawn_creaking, MobMaker, MobSettings, SpawnCharges, SpawnChunk, SpawnPlace, SpawnPlayerIndex, SpawnRead, cats_spawn_in, SpawnState, spawn_box, spawn_box_free, spawner_mob_ok, spawner_rules, custom_spawn_ok, reinforce, summon_golem, summon_warden, spawn_for_chunk, spawn_for_chunk_span, spawn_patrol, spawn_phantoms, monster_spawn_rules, spawn_position_ok, spawn_for_generation, spawning_categories, spawns_in, category_mask, filter_categories_by_mask}
-import world.natural.{SpawnChooser, SpawnReadResult, max_per_chunk, spawn_for_chunk_with, spawn_for_chunk_span_with, spawning_categories_with_caps}
+import world.natural.{LocalSpawnMask, SpawnChooser, SpawnReadResult, max_per_chunk, spawn_for_chunk_with, spawn_for_chunk_span_with, spawning_categories_with_caps}
 import world.random_sequences.{SequenceRandom, saved_id as sequences_id}
 import world.command_storage.{CommandStorage, StorageEdit, storage_id}
 import world.lodestone.{TrackerTick, lodestone_tick, with_component}
@@ -5605,6 +5605,55 @@ impl RespawnConfig {
 struct ActiveLocated {
     slot: usize
     entry: LocatedEntry
+}
+
+/// One slot per shuffled chunk. Only its turn may change the level, spawn mobs or draw.
+pub struct SpawnCheck {
+    inside: bool = false
+    extra: bool = false
+    pub local: LocalSpawnMask? = none
+}
+
+fn spawning_status(level: Level, pos: ChunkPos, border: (f64, f64, f64, f64), keep_ticking: bool) -> (bool, bool) {
+    if not level.entities_tick(pos.x, pos.z) { return (false, false) }
+    let more = not keep_ticking or not level.in_entity_ticking_range(pos)
+    let (min_x, max_x, min_z, max_z) = border
+    let x0 = f64(pos.x * 16)
+    let x1 = f64(pos.x * 16 + 15)
+    let z0 = f64(pos.z * 16)
+    let z1 = f64(pos.z * 16 + 15)
+    let inside = x0 >= min_x and x0 < max_x and x1 >= min_x and x1 < max_x and z0 >= min_z and z0 < max_z and z1 >= min_z and z1 < max_z
+    return (inside, more)
+}
+
+/// Check the level's ticking sets and the border, keeping extra light even outside the
+/// border. On a large single pass, workers can also read the local caps before it starts.
+pub fn check_spawning_chunks(level: Level, chunks: List<ChunkPos>, state: mut SpawnState, border: (f64, f64, f64, f64), keep_ticking: bool, whole: bool, eligible: mut List<bool>, extra: mut List<ChunkPos>) -> (usize, List<SpawnCheck>) {
+    var count = 0usize
+    eligible.reserve(chunks.len())
+    if whole and chunks.len() >= 1024usize and unsafe { workers() } > 1usize {
+        state.sync_grid_cell_masks()
+        var checks: List<SpawnCheck> = [SpawnCheck {}; chunks.len()]
+        parallel for i in 0usize..chunks.len() {
+            let pos = chunks[i]
+            let (inside, more) = spawning_status(level, pos, border, keep_ticking)
+            let local = if inside { some(state.preview_local_mask(pos.x, pos.z)) } else { none }
+            checks[i] = SpawnCheck { inside: inside, extra: more, local: local }
+        }
+        for i in 0usize..checks.len() {
+            if checks[i].extra { extra.push(chunks[i]) }
+            eligible.push(checks[i].inside)
+            if checks[i].inside { count += 1 }
+        }
+        return (count, checks)
+    }
+    for pos in chunks {
+        let (inside, more) = spawning_status(level, pos, border, keep_ticking)
+        if more { extra.push(pos) }
+        eligible.push(inside)
+        if inside { count += 1 }
+    }
+    return (count, [])
 }
 
 // Where natural spawning's time went in one tick, with `CALCITE_WEATHER_LOAN_AUDIT` (CAL-2533):
@@ -31026,6 +31075,10 @@ impl Network {
         }
         self.spawn_phases.pre_state += lap(ph, mut pre_mark)
         var chunks = self.levels[d].spawning_chunks(near)
+        // Filtering and shuffling can only remove or reorder these candidates.
+        let basis = if ROUTED != 2 and self.live_actors == none and chunks.len() >= 1024usize {
+            self.levels[d].dm.settled_spawn_candidates()
+        } else { none }
         if self.levels[d].taping() {
             self.levels[d].set_random_site(String("shuffle"))
         }
@@ -31046,6 +31099,7 @@ impl Network {
         var active_mask = 0u32
         var eligible = List<bool>()
         var eligible_count: usize = 0
+        var checks = List<SpawnCheck>()
         var extra = List<ChunkPos>()
         if not self.force_unhoisted_spawning {
             if not active_spawning.is_empty() and ready {
@@ -31071,28 +31125,12 @@ impl Network {
             }
             if active_mask != 0u32 and ready {
                 let b = self.world.dims[d].border
-                let min_x = b.min_x()
-                let max_x = b.max_x()
-                let min_z = b.min_z()
-                let max_z = b.max_z()
-                eligible.reserve(chunks.len())
-                for pos in chunks {
-                    if self.levels[d].entities_tick(pos.x, pos.z) {
-                        if not keep_ticking or not self.levels[d].in_entity_ticking_range(pos) {
-                            extra.push(pos)
-                        }
-                        let x0 = f64(pos.x * 16)
-                        let x1 = f64(pos.x * 16 + 15)
-                        let z0 = f64(pos.z * 16)
-                        let z1 = f64(pos.z * 16 + 15)
-                        let inside = x0 >= min_x and x0 < max_x and x1 >= min_x and x1 < max_x and z0 >= min_z and z0 < max_z and z1 >= min_z and z1 < max_z
-                        eligible.push(inside)
-                        if inside {
-                            eligible_count += 1
-                        }
-                    } else {
-                        eligible.push(false)
-                    }
+                let border = (b.min_x(), b.max_x(), b.min_z(), b.max_z())
+                let whole = self.live_actors == none and active_masks.is_empty() and ROUTED != 2
+                if let state = mut self.spawn_state {
+                    let (n, ahead) = check_spawning_chunks(self.levels[d], chunks, mut state, border, keep_ticking, whole, mut eligible, mut extra)
+                    eligible_count = n
+                    checks = ahead
                 }
                 self.spawn_phases.pre_eligible += lap(ph, mut pre_mark)
                 if eligible_count > 0usize {
@@ -31187,7 +31225,9 @@ impl Network {
                                 cats_bits = active_mask_bits[mk_idx]
                             }
                             if cats_bits != 0u32 {
-                                let (start, end) = state.local_span_for_chunk(mut self.levels[d], pos.x, pos.z)
+                                let ahead = if not checks.is_empty() { checks[i].local } else { none }
+                                let listed = basis != none and self.levels[d].spawning_list_current(basis)
+                                let (start, end) = state.local_span_for_chunk(mut self.levels[d], pos.x, pos.z, ahead, listed)
                                 let chunk_local = state.local_eligible_mask_for_span(start, end)
                                 if (cats_bits & chunk_local) != 0u32 {
                                     if self.record_spawn_state_for_test {
@@ -31270,6 +31310,7 @@ impl Network {
                                         random = r2
                                     }
                                 }
+                                state.finish_local_span(start)
                             }
                         }
                         if self.profiler.active {
@@ -32103,7 +32144,7 @@ impl Network {
             self.levels[d].spawn_audit_ns = [0u64; 8]
             self.levels[d].spawn_audit_n = [0usize; 14]
         }
-        let state = self.spawn_state.take()!
+        var state = self.spawn_state.take()!
         var maker = self.making.take()!
         _ = self.mob_facts_ready()
         var base = self.levels[d].lend_random()
@@ -32139,26 +32180,31 @@ impl Network {
                 if not regions.value.spawn_seeds.contains(regions.value.ids[slot]) { unseeded = true }
             }
         }
+        if active_slots > 1 { state.prepare_turns() }
         var state_opt: SpawnState? = some(state)
         var turns = List<SpawnTurn>()
+        turns.reserve(active_slots)
         // The server's own seeds move on once for the regions that fork theirs this tick, so one
         // whose ID a region here had before doesn't give its mobs the UUIDs of that one's.
         if alone and unseeded { _ = self.entity_seed(0) }
         let seed_base = self.lend_seeds()
         let last = self.lend_ids().last()!
-        for slot in 0..groups.len() {
-            if groups[slot].is_empty() {
-                continue
-            }
+        // Hand over each list in slot order. Empty slots still count towards the ID stride.
+        let slot_count = groups.len()
+        groups.reverse()
+        for slot in 0..slot_count {
+            let group = groups.pop()!
+            if group.is_empty() { continue }
             let id = regions.value.ids[slot]
             let seeds = regions.value.spawn_seeds.remove(id) ?? seed_base.fork(id)
-            let local = MobMaking { kinds: maker.kinds.copy(), spawn_facts: some(facts.copy()), ids: IdBlock.stride(last, slot, groups.len()), seeds: seeds, now: maker.now, loot: maker.loot.copy(), chickens: maker.chickens.copy(), dimension: maker.dimension.copy(), moon: maker.moon, peaceful: maker.peaceful }
+            let local = MobMaking { kinds: maker.kinds.copy(), spawn_facts: some(facts.copy()), ids: IdBlock.stride(last, slot, slot_count), seeds: seeds, now: maker.now, loot: maker.loot.copy(), chickens: maker.chickens.copy(), dimension: maker.dimension.copy(), moon: maker.moon, peaceful: maker.peaceful }
             var view = self.spawn_views[d].pop() ?? Box(Level.new(0, 0))
             let stale = view.value.take_stale_terrain(terrain)
             self.levels[d].spawn_view(mut view, terrain, inputs, id)
             let random = regions.value.lend_random(slot, base)
-            let turn_state = if active_slots == 1 { state_opt.take()! } else { state_opt!.copy() }
-            turns.push(SpawnTurn { slot: slot, chunks: groups[slot].copy(), categories: masks[slot].copy(), state: turn_state, mobs: mobs_shared.copy(), blocks: view, maker: Box(local), random: random, stale: stale })
+            active_slots -= 1
+            let turn_state = if active_slots == 0 { state_opt.take()! } else { state_opt!.copy() }
+            turns.push(SpawnTurn { slot: slot, chunks: group, categories: masks[slot].copy(), state: turn_state, mobs: mobs_shared.copy(), blocks: view, maker: Box(local), random: random, stale: stale })
         }
         if alone { self.spawn_regions[d] = some(regions) } else { es.regions = some(regions) }
         self.put_entities(d, es)
