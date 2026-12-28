@@ -484,7 +484,7 @@ Eine Explosion steht bevor, die Blöcke zerstört und Entitäten Schaden zufügt
 
 ## entity_target
 
-Ein Mob wählt ein neues Ziel. Der Server löst dieses Ereignis bisher nicht aus.
+Ein Mob wählt ein neues Ziel.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1282,7 +1282,7 @@ Tritt auf, bevor ein Spieler einen Pfeil, eine Armbrustrakete, einen Wurftrank, 
 
 ## recipe_book_place
 
-Ein Spieler hat im Rezeptbuch ein Rezept gewählt, und der Server verschiebt gleich seine Gegenstände in das offene Handwerksfeld oder den offenen Ofen. Das Ereignis tritt auch auf, wenn Gegenstände fehlen und er nur sehen würde, welche. Bei einem Abbruch wird nichts verschoben. `inventory_click` wird dafür nicht ausgelöst.
+Ein Spieler hat im Rezeptbuch ein Rezept gewählt, und der Server verschiebt gleich seine Gegenstände in das offene Handwerksfeld oder den offenen Ofen. Das Ereignis tritt auch auf, wenn Gegenstände fehlen und er nur sehen würde, welche. Bei einem Abbruch wird nichts verschoben. `inventory_click` wird dafür nicht ausgelöst. Auch für `crafting_transfer` tritt es auf, wenn der Spieler die Gegenstände hat und sie ein Rezept ergeben.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1294,3 +1294,20 @@ Ein Spieler hat im Rezeptbuch ein Rezept gewählt, und der Server verschiebt gle
 | `inventory` | [`handle:inventory`](README.md#handles) | nein | Das offene Inventar. |
 | `recipe` | `str` | nein | Die ID des Rezepts. |
 | `all` | `bool` | nein | Gibt an, ob der Spieler mit einem Umschalt-Klick so viele angefordert hat, wie hineinpassen. |
+
+## player_attack_block
+
+Ein Spieler hat einen Block mit links angeklickt. Er beginnt ihn abzubauen oder baut ihn sofort ab, wenn er im Kreativmodus ist oder ein Schlag genügt. Das Ereignis tritt auf, bevor mit dem Block etwas geschieht, also bevor ein Notenblock spielt, Redstone-Erz leuchtet oder Treffereffekte eines Werkzeugs laufen, und vor `player_break_check`. Ein Abbruch lässt den Block unverändert und beendet den Abbau, sodass auch weiteres Gedrückthalten der Taste ihn nicht abbaut. Der Spieler erhält den Block und seinen Inhalt, etwa den Text eines Schilds, erneut gesendet. Das Ereignis entfällt bei einem Block außerhalb der Reichweite, im Spawnschutz oder jenseits der Weltgrenze, bei einem Block, dessen Abbau ein Schutzbereich dem Spieler verbietet oder der vor ihm verborgen ist, und wenn der Abenteuermodus den Abbau nicht zulässt.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 85 | 1.41 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Spielers. |
+| `pos` | `block_pos` | nein | Der Block. |
+| `face` | [`enum:Face`](types.md#face) | nein | Die angeklickte Seite. |
+| `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands. |
+| `item` | `item` | nein | Der Gegenstand in der Haupthand. Entfällt bei leerer Hand. Optional. |

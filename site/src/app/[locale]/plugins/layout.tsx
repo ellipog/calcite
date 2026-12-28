@@ -19,8 +19,7 @@ export default async function StoreLayout({ children, params }: { children: Reac
 	return (
 		<div className="store">
 			<StoreProvider d={getStoreDict(locale)} categories={CATEGORIES}>
-				<StoreBar />
-				{children}
+				<StoreBar /> {children}
 			</StoreProvider>
 		</div>
 	);

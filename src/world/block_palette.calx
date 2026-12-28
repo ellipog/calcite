@@ -66,22 +66,54 @@ fn compress_4to2(v: u64) -> u64 {
 }
 
 @inline
-unsafe fn widen_3bit_word(src: *const i64, d: usize) -> u64 {
-    // each source word holds 21 indices and a padding bit. the last group of
-    // 16 starts in word 194, so both reads fit in the 196-word section
-    let first = d * 16usize
-    let word = first / 21usize
-    let shift = u32.wrap(first % 21usize) * 3u32
-    let lo = u64.wrap(unsafe { src.read_at(word) }) & 0x7FFFFFFFFFFFFFFFu64
-    let hi = u64.wrap(unsafe { src.read_at(word + 1usize) })
-    let v = (lo >> shift) | (hi << (63u32 - shift))
+fn compress_4to3(v: u64) -> u64 {
+    // The reverse of write_3bit_longs. Join pairs of indices, then fours, eights and sixteens.
+    var x = (v & 0x0707070707070707u64) | ((v >> 1) & 0x3838383838383838u64)
+    x = (x & 0x003F003F003F003Fu64) | ((x >> 2) & 0x0FC00FC00FC00FC0u64)
+    x = (x & 0x00000FFF00000FFFu64) | ((x >> 4) & 0x00FFF00000FFF000u64)
+    return (x & 0xFFFFFFu64) | ((x >> 8) & 0x0000FFFFFF000000u64)
+}
 
-    // spread the low 48 bits into groups of eight, four, two and finally one
-    // index, leaving the high bit of each output nibble clear
-    var x = (v & 0xFFFFFFu64) | ((v << 8) & 0x00FFFFFF00000000u64)
-    x = (x & 0x00000FFF00000FFFu64) | ((x << 4) & 0x0FFF00000FFF0000u64)
-    x = (x & 0x003F003F003F003Fu64) | ((x << 2) & 0x3F003F003F003F00u64)
-    return (x & 0x0707070707070707u64) | ((x << 1) & 0x7070707070707070u64)
+// Four packed longs cover 64 indices starting at any offset in the first
+// (21 per long). Each wire long takes 16 indices, so lane j starts 15*j bits
+// earlier in its source long than lane zero, sometimes in the preceding long.
+// Read 196 packed longs and write 256 longs, native for storage or big-endian.
+@inline
+unsafe fn write_3bit_longs(src: *const i64, dst: *u8, big_endian: bool) {
+    let offsets = [0u64, 15, 30, 45]
+    let earlier = unsafe { u64x4.load(offsets.as_ptr()) }
+    let step = u64x4.splat(63)
+    var word = 0usize
+    var offset = 0u64
+    for i in 0usize..64usize {
+        let w = unsafe { i64x4.load(src.add(word)) }.bitcast<u64x4>()
+        let start = u64x4.splat(offset)
+        // Each group advances three packed longs and one more 3-bit index.
+        word += 3
+        offset += 3
+        if offset == 63 {
+            offset = 0
+            word += 1
+        }
+        let prev = start.lt(earlier).bitcast<u64x4>()
+        let shift = start + (prev & step) - earlier
+        let before = u64x4.shuffle(w, w, 0, 0, 1, 2)
+        let after = u64x4.shuffle(w, w, 1, 2, 3, 3)
+        let lo = w ^ ((before ^ w) & prev)
+        let hi = after ^ ((w ^ after) & prev)
+        let v = ((lo & u64x4.splat(0x7FFFFFFFFFFFFFFF)) >> shift) | (hi << (step - shift))
+
+        // Spread the low 48 bits of each lane to 16 nibbles.
+        var x = (v & u64x4.splat(0xFFFFFF)) | ((v << 8) & u64x4.splat(0x00FFFFFF00000000))
+        x = (x & u64x4.splat(0x00000FFF00000FFF)) | ((x << 4) & u64x4.splat(0x0FFF00000FFF0000))
+        x = (x & u64x4.splat(0x003F003F003F003F)) | ((x << 2) & u64x4.splat(0x3F003F003F003F00))
+        x = (x & u64x4.splat(0x0707070707070707)) | ((x << 1) & u64x4.splat(0x7070707070707070))
+        let b = x.bitcast<u8x32>()
+        let bytes = if big_endian {
+            u8x32.shuffle(b, b, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8, 23, 22, 21, 20, 19, 18, 17, 16, 31, 30, 29, 28, 27, 26, 25, 24)
+        } else { b }
+        unsafe { bytes.store(dst.add(i * 32usize)) }
+    }
 }
 
 unsafe fn widen_sub4_to_4bit(bits: u8, src_words: *const i64, dst_longs: *i64) {
@@ -104,9 +136,7 @@ unsafe fn widen_sub4_to_4bit(bits: u8, src_words: *const i64, dst_longs: *i64) {
             }
             return
         }
-        for d in 0usize..256usize {
-            dst_longs.write_at(d, i64.wrap(widen_3bit_word(src_words, d)))
-        }
+        write_3bit_longs(src_words, dst_longs.cast<u8>(), false)
     }
 }
 
@@ -130,20 +160,20 @@ unsafe fn narrow_4bit_to_sub4(bits: u8, src_longs: *const i64, dst_words: *i64) 
             }
             return
         }
+        // Each input word adds 48 bits. Each output holds 21 indices and one padding bit.
         var acc = 0u64
         var shift = 0u32
         var dw = 0usize
         for w4 in 0usize..256usize {
-            let src = u64.wrap(src_longs.read_at(w4))
-            for k in 0u32..16u32 {
-                acc |= ((src >> (k << 2)) & 7u64) << shift
-                shift += 3u32
-                if shift == 63u32 {
-                    dst_words.write_at(dw, i64.wrap(acc))
-                    dw += 1usize
-                    acc = 0u64
-                    shift = 0u32
-                }
+            let v = compress_4to3(u64.wrap(src_longs.read_at(w4)))
+            acc |= v << shift
+            if shift + 48u32 >= 63u32 {
+                dst_words.write_at(dw, i64.wrap(acc & 0x7FFFFFFFFFFFFFFFu64))
+                dw += 1usize
+                acc = v >> (63u32 - shift)
+                shift -= 15u32
+            } else {
+                shift += 48u32
             }
         }
         if shift > 0u32 {
@@ -231,6 +261,80 @@ unsafe fn sub4_values_into(bits: u8, src_words: *const i64, palette: *const u32,
 }
 
 const ENTRIES: usize = 4096
+
+// A pair of indices fits in 16 bits starting at bit 0, 2, 4 or 6 for 5-bit indices,
+// or 0 or 4 for 6-bit ones. Bring the pair to the top of its lane with a multiply,
+// then split it into two bytes, second index first as in a big-endian wire long.
+@inline
+fn split_pairs(v: u8x16, scales: [u16; 8], bits: u32) -> u8x16 {
+    let aligned = v.bitcast<u16x8>() * unsafe { u16x8.load(scales.as_ptr()) }
+    let mask = u16x8.splat(u16.wrap(((1u32 << bits) - 1u32) << 8))
+    return ((aligned >> (16u32 - bits)) | ((aligned << (2u32 * bits - 8u32)) & mask)).bitcast<u8x16>()
+}
+
+// Each shuffle loads adjacent pairs from two big-endian longs into little-endian lanes.
+// For pair j,j+1 within a long, take bytes b,b-1 where b = 7 - (j * bits) / 8.
+// The multiplier is 1 << (16 - 2*bits - (j*bits)%8). Reverse each group of eight.
+@inline
+fn first_indices(v: u8x16, bits: u32) -> u8x16 {
+    if bits == 5 {
+        let p = u8x16.shuffle(v, v, 4, 3, 5, 4, 6, 5, 7, 6, 14, 13, 15, 14, 1, 0, 2, 1)
+        return split_pairs(p, [1, 4, 16, 64, 16, 64, 16, 64], 5)
+    }
+    let p = u8x16.shuffle(v, v, 3, 2, 4, 3, 6, 5, 7, 6, 12, 11, 14, 13, 15, 14, 1, 0)
+    return split_pairs(p, [1, 16, 1, 16, 16, 1, 16, 16], 6)
+}
+
+// Four longs A..D hold 48 or 40 indices. Read AB, BC, CD before overwriting
+// any of them. Work backwards so expansion never touches an earlier group.
+// The caller supplies 342 or 410 packed longs and room for ENTRIES bytes.
+@inline
+unsafe fn expand_indices(data: *u8, bits: u32) {
+    let stride = if bits == 5 { 48usize } else { 40usize }
+    var group = ENTRIES / stride
+    unsafe {
+        // Either width leaves exactly sixteen indices in the final two longs.
+        let tail = u8x16.load(data.add(group * 32usize))
+        first_indices(tail, bits).store(data.add(ENTRIES - 16usize))
+        while group > 0 {
+            group -= 1
+            let src = data.add(group * 32usize)
+            let dst = data.add(group * stride)
+            let ab = u8x16.load(src)
+            let bc = u8x16.load(src.add(8usize))
+            let cd = u8x16.load(src.add(16usize))
+            first_indices(ab, bits).store(dst)
+            if bits == 5 {
+                let mid = u8x16.shuffle(bc, bc, 1, 0, 2, 1, 4, 3, 5, 4, 12, 11, 13, 12, 14, 13, 15, 14)
+                let end = u8x16.shuffle(cd, cd, 14, 13, 15, 14, 1, 0, 2, 1, 9, 8, 10, 9, 12, 11, 13, 12)
+                split_pairs(mid, [16, 64, 1, 4, 1, 4, 16, 64], 5).store(dst.add(16usize))
+                split_pairs(end, [16, 64, 16, 64, 16, 64, 1, 4], 5).store(dst.add(32usize))
+            } else {
+                // Only eight bytes in the middle. The last vector replaces its second half.
+                let mid = u8x16.shuffle(bc, bc, 14, 13, 15, 14, 1, 0, 3, 2, 14, 13, 15, 14, 1, 0, 3, 2)
+                let end = u8x16.shuffle(cd, cd, 15, 14, 1, 0, 3, 2, 4, 3, 9, 8, 11, 10, 12, 11, 14, 13)
+                split_pairs(mid, [1, 16, 16, 1, 1, 16, 16, 1], 6).store(dst.add(16usize))
+                split_pairs(end, [16, 16, 1, 16, 16, 1, 16, 1], 6).store(dst.add(24usize))
+            }
+        }
+    }
+}
+
+// The indexed form ends in ceil(4096 / 12) or ceil(4096 / 10) packed longs.
+// Preserve its palette bytes and widen only its indices, in the same output list.
+fn align_indices(out: mut List<u8>, start: usize, bits: i32) {
+    let packed = if bits == 5 { 342usize * 8 } else { 410usize * 8 }
+    // Global IDs have no palette header. Leave them and shorter non-block containers as written.
+    if out.len() - start <= 1usize + packed { return }
+    let data = out.len() - packed
+    out[start] = 8u8
+    out.reserve(ENTRIES - packed)
+    unsafe {
+        let p = out.as_mut_ptr().add(data)
+        if bits == 5 { expand_indices(p, 5) } else { expand_indices(p, 6) }
+        out.set_len(data + ENTRIES)
+    }
+}
 
 fn sub4_bits_for(count: usize) -> u8 {
     if count <= 2 {
@@ -479,9 +583,7 @@ impl Sub4Blocks {
                     write_be_u64(dst.add(o + 8usize), spread_2to4(s >> 32))
                 }
             } else {
-                for d in 0usize..256usize {
-                    write_be_u64(dst.add(d * 8usize), widen_3bit_word(src_words, d))
-                }
+                write_3bit_longs(src_words, dst, true)
             }
             out.set_len(start + 2048usize)
         }
@@ -1652,6 +1754,15 @@ impl BlockContainer {
     }
 
     pub fn write_aligned(self, out: mut List<u8>) {
+        let bits = self.bits()
+        // Once the buffer holds a section, a single doubling can always fit the
+        // widened longs after their header. Keep the original growth for smaller buffers.
+        if (bits == 5 or bits == 6) and out.capacity() >= ENTRIES {
+            let start = out.len()
+            self.write(mut out)
+            align_indices(mut out, start, bits)
+            return
+        }
         match self {
             BlockContainer.Single { value, .. } => {
                 out.push(0u8)
@@ -1750,4 +1861,14 @@ impl BlockContainer {
             },
         }
     }
+}
+
+/// The padding bit of each three-bit word stays clear, as vanilla writes it.
+@test
+fn three_bit_words_leave_their_padding_clear() {
+    let full: List<i64> = [i64.wrap(0x7777777777777777u64); 256]
+    var words: List<i64> = [0i64; 196]
+    unsafe { narrow_4bit_to_sub4(3, full.as_ptr(), words.as_mut_ptr()) }
+    for w in 0usize..195 { assert(words[w] == 0x7FFFFFFFFFFFFFFFi64, "word {w}: {words[w]}") }
+    assert(words[195] == 7, "the last word: {words[195]}")
 }

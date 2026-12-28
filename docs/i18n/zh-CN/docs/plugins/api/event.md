@@ -149,3 +149,43 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 ```
 
 结果： [`enum:EventFlag`](types.md#eventflag). `EventFlag` 位。
+
+## event_subscribe_filtered
+
+只针对通过过滤器的实体订阅事件，其他实体不会调用处理器。适用于 `entity_death`、`player_attack_entity`、`player_interact_entity`、`effect_apply`、`projectile_hit` 和 `portal_use`，其他事件返回 `bad_argument`。对于 `projectile_hit`，筛选器查看的是弹射物，而不是它击中的东西。无论是否带过滤器，插件在每个优先级只能订阅同一事件一次，第二次返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 439 | 1.43 | global, 仅加载阶段 | `events` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `event` | `event` | 事件 ID。 |
+| `priority` | [`enum:Priority`](types.md#priority) | 处理器何时运行。 |
+| `filter` | [`handle:filter`](README.md#handles) | 过滤器，必须是本插件的。 |
+
+结果： [`handle:subscription`](README.md#handles). 订阅。
+
+## event_set_required
+
+设置插件被禁用后，玩家能否在没有该插件优先级为 `priority` 的 `player_break_check` 处理程序的情况下继续破坏方块。除非通过此调用另行设置，否则处理程序是必需的：其插件被禁用期间，所有破坏都会被拒绝，直到服务器重启。`required` 为 false 时，没有它也可以继续破坏。插件运行期间，处理程序的某次调用失败仍会拒绝那一次破坏。对其他事件返回 `unsupported`，对从不阻止破坏的 `observe` 返回 `bad_argument`，若插件未以 `priority` 订阅则返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.47 | global, 仅加载阶段 | `events` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `event` | `event` | `player_break_check` 的 ID。 |
+| `priority` | [`enum:Priority`](types.md#priority) | 订阅该处理程序时的优先级。 |
+| `required` | `bool` | 没有该处理程序时是否拒绝破坏。 |
+
+成功时返回 0。

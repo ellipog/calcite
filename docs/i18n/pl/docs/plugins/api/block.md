@@ -274,7 +274,7 @@ Wynik: `u32`. Identyfikator stanu bloku w czasie działania serwera.
 
 ## blocks_transform
 
-Wykonuje odbicie lustrzane prostopadłościanu ze stanami bloków, a następnie go obraca. Pozycje i stany zmieniają się tak jak przy umieszczaniu struktur w podstawowej wersji gry. Bloki wtyczki obracają się zgodnie ze swoimi definicjami lub pozostają bez zmian. Funkcja nie odczytuje ani nie zapisuje bloków w świecie. Bufor nie zawiera danych bytów blokowych ani samych bytów. Funkcja zwraca `wrong_phase` bez dostępu do aktywnego rejestru regionu oraz `bad_argument` w przypadku nieprawidłowego prostopadłościanu, długości bufora, ID stanu, odbicia lub obrotu.
+Wykonuje odbicie lustrzane prostopadłościanu ze stanami bloków, a następnie go obraca. Pozycje i stany zmieniają się tak jak przy umieszczaniu struktur w podstawowej wersji gry, która nie zna odwracania do góry nogami. Przy takim odwróceniu stan zamienia górę z dołem, podłogę z sufitem oraz kierunki w górę i w dół, jeśli blok ma oba warianty. Pozostałe stany się nie zmieniają. Bloki wtyczki obracają się zgodnie ze swoimi definicjami lub pozostają bez zmian. Funkcja nie odczytuje ani nie zapisuje bloków w świecie. Bufor nie zawiera danych bytów blokowych ani samych bytów. Funkcja zwraca `wrong_phase` bez dostępu do aktywnego rejestru regionu oraz `bad_argument` w przypadku nieprawidłowego prostopadłościanu, długości bufora, ID stanu, odbicia lub obrotu.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -291,7 +291,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 | `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | Odbicie wykonywane w pierwszej kolejności. |
 | `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | Obrót po odbiciu. |
 
-Wynik: `bytes`. Taki sam układ danych dla `blocks_write`, począwszy od nowego narożnika o najmniejszych współrzędnych. Ćwierć obrotu zamienia miejscami wymiary X i Z. Wymiar Y pozostaje bez zmian.
+Wynik: `bytes`. Taki sam układ danych dla `blocks_write`, począwszy od nowego narożnika o najmniejszych współrzędnych. Ćwierć obrotu zamienia miejscami wymiary X i Z. Długość wzdłuż osi Y pozostaje bez zmian.
 
 ## break_blocks_as_player
 
@@ -353,3 +353,40 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 | `state` | `u32` | Oczekiwane ID stanu bloku w bieżącej sesji serwera. |
 
 W razie powodzenia zwraca 0.
+
+## block_info
+
+Opisuje stan bloku z podstawowej wersji gry lub z wtyczki, w tym blok, twardość, światło, płyn i palność. Funkcja nie wymaga świata, a wynik dla danego stanu nie zmienia się do końca pracy serwera. Zwraca `bad_argument` dla liczby, która nie jest stanem, oraz `wrong_phase` podczas ładowania, gdy nie ma jeszcze wszystkich bloków wtyczek, w wywołaniu zapisu świata oraz w `init` i `shutdown` dostawcy generowania świata.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 435 | 1.39 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `state` | `u32` | ID stanu bloku nadane w czasie działania serwera. |
+
+Wynik: [`layout:BlockInfo`](types.md#blockinfo). Opis stanu bloku.
+
+## block_shape
+
+Zwraca prostopadłościany tworzące kształt stanu bloku, bez uwzględniania żadnego bytu i przed przesunięciem zależnym od pozycji. W świecie kształt może być inny. Kwiaty, bambus, spiczasty naciek i kilka innych bloków stoją nieco poza środkiem, kształt rusztowania i sypkiego śniegu zależy od tego, kto o niego pyta, a kształt otwartej shulkerowej skrzyni i bloku przesuwanego przez tłok od bytu blokowego. Funkcja zwraca `bad_argument` dla liczby, która nie jest stanem lub wartością `BlockShapeKind`, oraz `wrong_phase` w tych samych przypadkach co `block_info`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 436 | 1.39 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `state` | `u32` | ID stanu bloku nadane w czasie działania serwera. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Rodzaj kształtu. |
+
+Wynik: `bytes`. 48 bajtów na prostopadłościan. Najpierw współrzędne X, Y i Z narożnika o najmniejszych współrzędnych, a potem narożnika o największych, jako wartości `f64` w formacie little-endian, w blokach od narożnika bloku o najmniejszych współrzędnych. Dla pustego kształtu wynik jest pusty. Prostopadłościan może wystawać poza blok, tak jak kształt kolizji płotu.

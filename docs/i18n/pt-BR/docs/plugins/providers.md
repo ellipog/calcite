@@ -52,6 +52,8 @@ permissions = "ranks"
 
 Uma fixação para uma dimensão tem precedência sobre a fixação `*`. Uma fixação que nomeia um plugin sem reivindicação é registrada no log e ignorada.
 
+Uma reivindicação de `"worldgen"` que já substituiu parte dos chunks de um mundo continua à frente de outra com prioridade maior. Se uma fixação escolher outro plugin ali, o servidor não inicia até que a lista de geradores do mundo seja limpa. Veja [Geração de mundo](worldgen.md).
+
 ## Chamadas {#calls}
 
 | Chamada | Retorna | Falha com |
@@ -146,6 +148,8 @@ As ordens, todas no próprio mob:
 | `entity_add_effect` ou `entity_remove_effect` | Dá a ele um efeito como `/effect give` faz, ou tira um. Cada efeito é um tipo próprio. | Quando a chamada retorna. |
 
 As ordens aplicadas quando a chamada retorna seguem a ordem das últimas chamadas delas, e depois que uma mata o mob, nenhuma das outras ordens dele se aplica. Um alvo ou atacante é um mob ou jogador da região: um de outra região dá `out_of_region`, um que sumiu dá `stale_handle`, e o próprio mob como alvo dá `bad_argument`. Nenhum jogador recebe crédito pelo dano de um plugin nem por um golpe que ele ordena: um atacante que seja um jogador, ou um animal domesticado ou cavalo com dono, dá `bad_argument`, e um lobo domesticado cujo tipo um plugin substitui não dá nada ao dono pelo que causa. Só com encapsulamentos, apenas os golpes que as ordens dele causam não dão nada ao dono. Um mob que um jogador feriu nos últimos 100 ticks ainda conta como abate desse jogador, como com `/damage` no vanilla.
+
+Eventos, tarefas e comandos também podem dar `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` e `mob_attack` a um mob mesmo quando um plugin substitui a IA dele. Se as duas ordens forem do mesmo tipo, prevalece a do provedor. Veja [Ordens a mobs](entities.md#mob-orders).
 
 Quando nenhum plugin substitui mais um tipo, ou outro plugin o assume, os mobs dele largam o alvo que o plugin deu a eles no início do próximo tick; até lá, um plugin desativado durante o tick mantém sua reivindicação, sem ordens. Uma mudança só nos encapsulamentos de um tipo não larga nada, porque as metas dele continuam rodando. Os efeitos que um plugin deu persistem, como `/effect give` os deixa.
 

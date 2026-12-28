@@ -149,3 +149,43 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 ```
 
 Resultado: [`enum:EventFlag`](types.md#eventflag). Los bits de `EventFlag`.
+
+## event_subscribe_filtered
+
+Suscribe el plugin a un evento para las entidades que acepta un filtro, de modo que su manejador no se llama para las demás. Funciona con `entity_death`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit` y `portal_use`, y devuelve `bad_argument` para otros eventos. Con `projectile_hit`, el filtro mira el proyectil, no aquello en lo que impacta. Un plugin puede suscribirse a un evento una vez por prioridad, con filtro o sin él: la segunda devuelve `conflict`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 439 | 1.43 | global, solo durante la carga | `events` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `event` | `event` | El ID del evento. |
+| `priority` | [`enum:Priority`](types.md#priority) | Cuándo se ejecuta el manejador. |
+| `filter` | [`handle:filter`](README.md#handles) | El filtro, uno de este plugin. |
+
+Resultado: [`handle:subscription`](README.md#handles). La suscripción.
+
+## event_set_required
+
+Indica si los jugadores pueden seguir rompiendo bloques sin el manejador de `player_break_check` de este plugin con la prioridad `priority` cuando el plugin queda desactivado. Un manejador es obligatorio salvo que esta llamada diga lo contrario: mientras su plugin esté desactivado, se deniega cada rotura hasta que se reinicie el servidor. Con `required` en false, las roturas siguen sin él. Mientras el plugin está en marcha, una llamada al manejador que falla sigue denegando esa rotura. Devuelve `unsupported` para otro evento, `bad_argument` para `observe`, que nunca impide una rotura, y `not_found` si el plugin no está suscrito con `priority`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.47 | global, solo durante la carga | `events` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `event` | `event` | El ID de `player_break_check`. |
+| `priority` | [`enum:Priority`](types.md#priority) | La prioridad con la que está suscrito el manejador. |
+| `required` | `bool` | Si las roturas se deniegan sin el manejador. |
+
+Devuelve 0 si la operación se completa correctamente.

@@ -15,7 +15,10 @@
 ///   for a hot restart that's given up, and a stop, each just after an unload.
 /// - What waits once there's no room in memory gets to the provider with nothing changed after, once it
 ///   takes saves again or the journal can be written, and the next start has it (CAL-3076). So does what
-///   there was no room for at all, which its store turned away (CAL-3187).
+///   there was no room for at all, which its store turned away (CAL-3187), also where it comes back to the
+///   server's thread just as a batch is made while the server is paused (CAL-3472).
+/// - `paused`: what the autosave of a server that pauses hands over, and a `save-all` while it's paused,
+///   gets to the provider before the server runs on (CAL-3507).
 /// - `border`: a chunk that's loaded again before a batch had its save, and not touched since, still
 ///   gets to the provider.
 /// - `many`: 576 chunks unloaded at once and loaded again, with a slow provider.
@@ -412,8 +415,9 @@ const LITTLE: u64 = 2000
 // The provider refuses each save. The server keeps them all and has it asked again: in the journal and in
 // memory, or past `limit` bytes compressed. Without `packed` bytes for those either, its store has an
 // older one of each chunk, and the last can only be read, till the threads that have it hand it over again.
-// The chunks stay loaded meanwhile with `stay`, and with `pause` the server has paused as nobody's online.
-fn refusing(v: Vanilla, name: str, limit: u64?, packed: u64 = PACKED_LIMIT, stay: bool = false, pause: bool = false) {
+// The chunks stay loaded meanwhile with `stay`, and with `pause` the server has paused as nobody's online,
+// where they come back as a batch is made with `between`.
+fn refusing(v: Vanilla, name: str, limit: u64?, packed: u64 = PACKED_LIMIT, stay: bool = false, pause: bool = false, between: bool = false) {
     let folder = world(name)
     let provider = Provider.new()
     let id = WorldId.mint()
@@ -430,7 +434,14 @@ fn refusing(v: Vanilla, name: str, limit: u64?, packed: u64 = PACKED_LIMIT, stay
     check(not has_round(provider, last), "{name}: the provider has what it refused")
     loaded(mut rig, true, name)
     check_read(mut rig, last, name)
-    check(stores_say(mut rig, StoreEvent.NoRoom) != room, "{name}: whether the store had room for the refused saves")
+    var full = stores_say(mut rig, StoreEvent.NoRoom)
+    let asked = unsafe { Instant.now() }
+    // On a busy machine the saver may not have come to the refused saves yet.
+    while not room and not full and unsafe { Instant.now() }.secs_since(asked) < 120.0 {
+        step(mut rig)
+        full = stores_say(mut rig, StoreEvent.NoRoom)
+    }
+    check(full != room, "{name}: whether the store had room for the refused saves")
     change(mut rig, last + 1)
     if not stay { loaded(mut rig, false, name) }
     if not room {
@@ -445,7 +456,7 @@ fn refusing(v: Vanilla, name: str, limit: u64?, packed: u64 = PACKED_LIMIT, stay
         check(rig.server.take_logs().any(|e| e.message.contains("pausing")), "{name}: the server hasn't paused")
     }
     provider.refuse([])
-    gets(mut rig, provider, last + 1, name)
+    if between { gets_between(mut rig, provider, last + 1, name) } else { gets(mut rig, provider, last + 1, name) }
     stop_server(mut rig)
     rig = served(v, folder.copy(), provider, id, false, held_limit: limit)
     loaded(mut rig, true, name)
@@ -461,9 +472,63 @@ fn gets(rig: mut Rig, provider: Provider, round: i32, what: str) {
     let start = unsafe { Instant.now() }
     while not has_round(provider, round) or not chunk_has(provider, TICKS, String(block_of(round))) {
         let has_stand = has(provider, RecordKind.Entities, TICKS, name_of(round))
-        check(unsafe { Instant.now() }.secs_since(start) < 120.0, "{what}: the provider never got what waited for it, the armor stand: {has_stand}")
+        // The store asks the provider again within 30 seconds, and what it had no room for goes back to it a
+        // number of ticks later.
+        check(unsafe { Instant.now() }.secs_since(start) < 300.0, "{what}: the provider never got what waited for it, the armor stand: {has_stand}")
         step(mut rig)
     }
+}
+
+// The same with the server paused, where all that its store turned away comes back as a batch is made, and so
+// is for the next one. That has to come by itself (CAL-3472).
+fn gets_between(rig: mut Rig, provider: Provider, round: i32, what: str) {
+    let start = unsafe { Instant.now() }
+    var between = 0
+    while not has_round(provider, round) or not chunk_has(provider, TICKS, String(block_of(round))) {
+        check(unsafe { Instant.now() }.secs_since(start) < 300.0, "{what}: the provider never got what waited for it, {between} came back between batches")
+        if not rig.server.saving_busy() and rig.server.batch_for_test() {
+            between += 1
+            var ticks = 0
+            while rig.server.batch_due_for_test() {
+                check(unsafe { Instant.now() }.secs_since(start) < 300.0 and ticks < 2000, "{what}: what came back as a batch was made is in none {ticks} ticks later")
+                // The batch waits for a saver that's busy.
+                if not rig.server.saving_busy() { ticks += 1 }
+                step(mut rig)
+            }
+        }
+        rig.wait_step()
+    }
+    check(between > 0, "{what}: nothing came back as a batch was made, so nothing was checked")
+}
+
+// The world is changed just before the empty server pauses, whose autosave saves it, and again while it's
+// paused, with a `save-all`. The provider gets both with the server still paused.
+fn paused(v: Vanilla) {
+    let folder = world("paused")
+    let provider = Provider.new()
+    let id = WorldId.mint()
+    var rig = served(v, folder.copy(), provider, id, true)
+    begin(mut rig)
+    gets(mut rig, provider, 0, "before the pause")
+    _ = rig.server.take_logs()
+    rig.server.set_pause_when_empty(1)
+    for _ in 0..10 { step(mut rig) }
+    change(mut rig, 1)
+    for _ in 0..30 { step(mut rig) }
+    check(rig.server.take_logs().any(|e| e.message.contains("pausing")), String("paused: the server hasn't paused"))
+    gets(mut rig, provider, 1, "changed just before the pause")
+    change(mut rig, 2)
+    let said = answer_fast(mut rig, "save-all")
+    check(said.contains("Saved the game"), "paused: save-all said {said}")
+    gets(mut rig, provider, 2, "saved while paused")
+    stop_server(mut rig)
+    rig = served(v, folder.copy(), provider, id, false)
+    loaded(mut rig, true, "paused")
+    check_read(mut rig, 2, "paused")
+    stop_server(mut rig)
+    no_failures(mut rig, "paused")
+    remove_dir_all(folder)!
+    println("ok paused")
 }
 
 // The journal can't be written for a while. What was saved meanwhile is still read from the store's
@@ -589,6 +654,8 @@ pub fn main() {
     refusing(v, "no room", some(LITTLE), packed: 0)
     refusing(v, "no room, loaded", some(LITTLE), packed: 0, stay: true)
     refusing(v, "no room, paused", some(LITTLE), packed: 0, pause: true)
+    refusing(v, "no room, paused, between batches", some(LITTLE), packed: 0, pause: true, between: true)
+    paused(v)
     behind_journal(v, "journal behind", none)
     behind_journal(v, "journal behind, little room", some(LITTLE))
     border(v)

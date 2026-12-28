@@ -269,6 +269,12 @@ Der Schlüssel `"calcite:item"` in `custom_data` ist dem Server vorbehalten. `re
 
 Mit `recipe_register(name, definition)` fügst du beim Laden des Plugins ein Rezept hinzu. `definition` enthält JSON-Text im Format eines Datenpaketrezepts mit vollständigem `type`. Dafür brauchst du `registries`.
 
+Ein Plugin, das Rezepte mit Clients mit Mods abgleicht, kann `recipe_stream` aufrufen, sobald die Rezepttabelle bereit ist. Übergib die IDs der Serializer, die der Client gemeldet hat. Die Funktion kodiert die aktiven Rezepte samt passender Plugin-Deklarationen mit den Netzwerk-Codecs von Vanilla. Wann und auf welchem Kanal die Bytes gesendet werden, entscheidet das Plugin. Verwende `recipe_holders_stream` für Nutzdaten mit den Rezepteinträgen von Vanilla.
+
+Registriere das eigene Rezept mit seinem Beispiel `calcite:example` über `recipe_register`, nachdem du den Crafting-Serializer registriert hast. Von Rezepten mit eigenem Serializer aus Datenpaketen bleibt nur der Typ erhalten. Gib ihre Beispiele deshalb über diese API an.
+
+Rezepte mit eigenem Crafting-Serializer können im JSON ein festes Beispiel enthalten: `"calcite:example": {"type":"minecraft:crafting_shapeless","ingredients":["minecraft:feather"],"result":{"id":"minecraft:diamond"}}`. Das äußere `type` nennt weiterhin den Serializer des Plugins, der mit `crafting: 1b` registriert ist. Der Server verwendet weiter dessen Live-Matcher. Beim Abgleich prüft er das Beispiel und sendet es unter der ursprünglichen Rezept-ID mit dem normalen geformten oder formlosen Serializer. Du musst selbst dafür sorgen, dass das Beispiel zu dem passt, was der Provider herstellt. Fehlende oder ungültige Beispiele werden ausgelassen, ebenso Zutaten mit Komponentenbedingungen, da der normale Client-Codec sie nicht abbilden kann. Rezepte mit `player_only` sind enthalten, denn Spieler können sie herstellen.
+
 ```calx
 import calcite.{AbiError, GlobalCtx}
 import calcite.attrs.{plugin}

@@ -298,3 +298,36 @@ int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr
 | `blocks` | `bytes` | A row a block: X, Y and Z as little-endian `i32`s, then the state as a `u32`. |
 
 Returns 0 on success.
+
+## worldgen_config_offer
+
+Offers this plugin's config for a dimension it generates in. The world keeps the config the plugin first generates part of that dimension with, and goes on with that one whatever is offered later. Call it for each dimension, or with `*` for those you don't name. A second offer for the same dimension replaces the first. An empty config isn't kept.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.46 | global, load phase only | none | `worldgen` | version-resilient |
+
+```c
+int32_t calcite_v1_worldgen_config_offer(uint64_t ctx, const uint8_t* dimension_ptr, size_t dimension_len, const uint8_t* config_ptr, size_t config_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `dimension` | `str` | Dimension identifier, or empty or `*` for every dimension that has no offer of its own. |
+| `config` | `bytes` | Up to 64 KiB in any format, the same bytes for the same settings. A larger one returns `bad_argument`. |
+
+Result: `bytes`. The config the world keeps for the dimension, or the one offered if it keeps none. For `*` it's always the one offered, as each dimension may keep another.
+
+## worldgen_config
+
+This plugin's config for the world being generated: the one the world keeps, or the one offered with `worldgen_config_offer` if it keeps none. Read it in each worldgen call instead of keeping it from load, as each dimension can have another.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.46 | worldgen | none | `worldgen` | version-resilient |
+
+```c
+int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. The config, empty if there is none.

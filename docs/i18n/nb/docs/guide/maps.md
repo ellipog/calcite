@@ -52,7 +52,7 @@ Det tegner alt som er lagret av Oververdenen, sett ovenfra med nord øverst. Alt
 ./calcite --render-generator my_generator --seed 5 --area -512,-512,511,511
 ```
 
-Pluginen kopieres før den lastes, så ingenting i mappen dens endres. En plugin uten WebAssembly bygges fra kildekoden. Da trengs Calx, og SDK-en der pluginens `calx.toml` sier, ved siden av mappen dens eller i `plugins/sdk`. Koden i pluginen kjører deretter på maskinen din uten sandkasse, så bruk bare en du stoler på. Som på en server kan ikke et ferdigbygd native bibliotek generere terreng: se [Verdensgenerering](../plugins/worldgen.md#when-it-runs).
+Pluginen kopieres før den lastes, så ingenting i mappen dens endres. En plugin uten WebAssembly bygges fra kildekoden. Da trengs Calx, og SDK-en der pluginens `calx.toml` sier, ved siden av mappen dens eller i `plugins/sdk`. Koden i pluginen kjører deretter på maskinen din uten sandkasse, så bruk bare en du stoler på. Det samme gjelder en `.calcite`-fil med et native bibliotek og uten WebAssembly, som kjører det biblioteket.
 
 Chunkene lages slik `/pregen` lager dem, i en midlertidig mappe som fjernes etterpå. Spillets data hentes fra `cache` i mappen du står i, der en server legger dem. Er de ikke der, betyr `eula=true` i `eula.txt` at du godtar [Minecrafts EULA](https://aka.ms/MinecraftEULA), og da lastes de ned.
 

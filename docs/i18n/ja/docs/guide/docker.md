@@ -1,9 +1,11 @@
 ---
-title: Docker とホスティングパネル
-description: Calcite の Docker イメージ、Docker Compose、Pterodactyl と Pelican の egg、およびその制限。
+title: Docker で Minecraft サーバーを動かす
+description: Calcite のイメージを使い、Docker や Docker Compose で Minecraft サーバーを動かします。設定、データ、更新、コンソール、CPU 制限と、パネル用 egg の変数を説明します。
 ---
 
-# Docker とホスティングパネル
+# Docker で Minecraft サーバーを動かす
+
+Calcite の Docker イメージは、Minecraft: Java Edition のサーバーを 1 つのコンテナで動かします。Pterodactyl や Pelican で使う場合は、まず [egg のガイド](pterodactyl.md)をご覧ください。
 
 ## Docker {#docker}
 
@@ -154,7 +156,7 @@ docker compose down
 - Pterodactyl: [`docker/eggs/pterodactyl/egg-calcite.json`](https://raw.githubusercontent.com/ellipog/calcite/main/docker/eggs/pterodactyl/egg-calcite.json)
 - Pelican: [`docker/eggs/pelican/egg-calcite.json`](https://raw.githubusercontent.com/ellipog/calcite/main/docker/eggs/pelican/egg-calcite.json)
 
-パネルの管理画面でインポートし（Pterodactyl: Nests、Import Egg、Pelican: Eggs、Import）、その egg でサーバーを作成します。サーバーは `ghcr.io/ellipog/calcite-runtime:bookworm` で動き、インストール時に GitHub Releases から Calcite をダウンロードします。
+インポートしてサーバーを作成する手順は、[Pterodactyl と Pelican の egg](pterodactyl.md)で順を追って説明しています。サーバーは `ghcr.io/ellipog/calcite-runtime:bookworm` で動き、インストール時に GitHub Releases から Calcite をダウンロードします。
 
 1.0 より前にインポートした egg は安定版に対応しておらず、`CALCITE_BUILD=release` でのインストールは失敗します。先に新しい egg を上書きインポートしてください。
 

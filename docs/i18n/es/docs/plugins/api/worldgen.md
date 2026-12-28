@@ -298,3 +298,36 @@ int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr
 | `blocks` | `bytes` | Una fila por bloque: X, Y y Z como `i32` little-endian, y después el estado como `u32`. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## worldgen_config_offer
+
+Ofrece la configuración de este plugin para una dimensión en la que genera. El mundo conserva la configuración con la que el plugin genera por primera vez parte de esa dimensión y sigue con ella, se ofrezca lo que se ofrezca después. Llama a la función para cada dimensión, o con `*` para las que no nombres. Una segunda oferta para la misma dimensión reemplaza la primera. Una configuración vacía no se conserva.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.46 | global, solo durante la carga | ninguna | `worldgen` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_worldgen_config_offer(uint64_t ctx, const uint8_t* dimension_ptr, size_t dimension_len, const uint8_t* config_ptr, size_t config_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `dimension` | `str` | Identificador de dimensión. Vacío o `*` abarca todas las dimensiones sin una oferta propia. |
+| `config` | `bytes` | Hasta 64 KiB en cualquier formato, con los mismos bytes para los mismos ajustes. Una más grande devuelve `bad_argument`. |
+
+Resultado: `bytes`. La configuración que el mundo conserva para la dimensión, o la ofrecida si no conserva ninguna. Con `*` siempre es la ofrecida, porque cada dimensión puede conservar otra.
+
+## worldgen_config
+
+La configuración de este plugin para el mundo que se está generando: la que el mundo conserva o, si no conserva ninguna, la ofrecida con `worldgen_config_offer`. Léela en cada llamada de generación en lugar de guardarla al cargar, porque cada dimensión puede tener otra.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.46 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. La configuración, vacía si no hay ninguna.

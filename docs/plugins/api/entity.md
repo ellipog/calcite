@@ -224,7 +224,7 @@ Result: [`layouts:EntitySnapshot`](types.md#entitysnapshot). One snapshot per en
 
 ## mob_navigate
 
-Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to walk to a point, as a goal's `moveTo` does: its navigation finds the path and moves it. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
+Orders a mob to walk to a point, as a goal's `moveTo` does: its navigation finds the path and moves it. In `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`, it takes only the acting mob, with `denied` for another. In `sense`, `can_use` and `can_continue` it returns `wrong_phase`. Hosts from 1.45 on take it in other region calls too, for any mob in the region, which follows it once, the next time it thinks. There, something that isn't a mob, an ender dragon or a mannequin returns `unsupported`, and so does a mob that follows no paths: a slime, magma cube, sulfur cube, ghast, happy ghast, phantom, vex, bat, squid, glow squid or shulker. Earlier hosts return `denied`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -236,7 +236,7 @@ int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
+| `entity` | [`handle:entity`](README.md#handles) | The mob, in this region. |
 | `to` | [`layout:Vec3`](types.md#vec3) | Where to: finite, within 30,000,000 blocks across, and with y between -4,096 and 4,096. |
 | `speed` | `f64` | Its speed modifier, finite and between 0 and 10 inclusive. 1 is its normal walking speed. |
 
@@ -244,7 +244,7 @@ Returns 0 on success.
 
 ## mob_stop
 
-Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to drop its path. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
+Orders a mob to drop its path. In `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`, it takes only the acting mob, with `denied` for another. In `sense`, `can_use` and `can_continue` it returns `wrong_phase`. Hosts from 1.45 on take it in other region calls too, for any mob in the region, which follows it once, the next time it thinks. There, something that isn't a mob, an ender dragon or a mannequin returns `unsupported`. Earlier hosts return `denied`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -256,13 +256,13 @@ int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity);
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
+| `entity` | [`handle:entity`](README.md#handles) | The mob, in this region. |
 
 Returns 0 on success.
 
 ## mob_look_at
 
-Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to turn its head toward a point at its usual speed. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
+Orders a mob to turn its head toward a point at its usual speed. In `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`, it takes only the acting mob, with `denied` for another. In `sense`, `can_use` and `can_continue` it returns `wrong_phase`. Hosts from 1.45 on take it in other region calls too, for any mob in the region, which follows it once, the next time it thinks. There, something that isn't a mob, an ender dragon or a mannequin returns `unsupported`. Earlier hosts return `denied`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -274,14 +274,14 @@ int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
+| `entity` | [`handle:entity`](README.md#handles) | The mob, in this region. |
 | `at` | [`layout:Vec3`](types.md#vec3) | The point: finite, within 30,000,000 blocks across and 20,000,000 up or down. |
 
 Returns 0 on success.
 
 ## mob_set_target
 
-Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to take up a target, as a target goal does, or to drop the one it has. A target it can't attack leaves it with none: a dead entity, a player in creative or spectator mode, a ghast, one an iron golem won't attack, or a tame mob's owner. A mob with an owner takes up only what a tame wolf would for its owner: not its owner, a creeper, a ghast, a tame wolf with the same owner, any other tame animal or tamed horse, or a player its owner can't harm, and no player while its owner is offline. A target it may not take still returns `ok`, and leaves it with no target. A creeper ordered to take a goat keeps the target it had, as in vanilla. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
+Orders a mob to take up a target, as a target goal does, or to drop the one it has. A target it can't attack leaves it with none: a dead entity, a player in creative or spectator mode, a ghast, one an iron golem won't attack, or a tame mob's owner. A mob with an owner takes up only what a tame wolf would for its owner: not its owner, a creeper, a ghast, a tame wolf with the same owner, any other tame animal or tamed horse, or a player its owner can't harm, and no player while its owner is offline. A target it may not take still returns `ok`, and leaves it with no target. A creeper ordered to take a goat keeps the target it had, as in vanilla. In `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`, it takes only the acting mob, with `denied` for another. In `sense`, `can_use` and `can_continue` it returns `wrong_phase`. Hosts from 1.45 on take it in other region calls too, for any mob in the region, which follows it once, the next time it thinks. There, something that isn't a mob, an ender dragon or a mannequin returns `unsupported`. Earlier hosts return `denied`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -293,14 +293,14 @@ int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
-| `target` | [`handle:entity`](README.md#handles) | A mob or player in this region other than the acting mob, or null for none. May be the null handle. |
+| `entity` | [`handle:entity`](README.md#handles) | The mob, in this region. |
+| `target` | [`handle:entity`](README.md#handles) | A mob or player in this region other than the mob itself, or null for none. May be the null handle. |
 
 Returns 0 on success.
 
 ## mob_attack
 
-Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to hit an entity, as a melee goal does: when it thinks, if the entity is within its reach and in its sight, it swings and deals its attack. An entity `mob_set_target` would leave it without, such as a dead one or a player in creative mode, isn't hit, nor is one out of reach or sight, and the call still returns `ok`. Nothing paces the hits, so the plugin sets the cooldown. A mob with an owner hits only what `mob_set_target` would let it take up, and a tame wolf whose type a plugin claims gives its owner nothing for what it deals. A mob with an attack damage but no melee attack in vanilla, such as a guardian, an evoker, an illusioner, a witch, a wither, a parrot or a rabbit, strikes for that damage, and a slime or magma cube for its size; a creeper swings and deals nothing. Returns `unsupported` for a mob whose type has no attack damage, such as a cow or a horse, and for a tiny slime, which hurts nothing, `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
+Orders a mob to hit an entity, as a melee goal does: when it thinks, if the entity is within its reach and in its sight, it swings and deals its attack. An entity `mob_set_target` would leave it without, such as a dead one or a player in creative mode, isn't hit, nor is one out of reach or sight, and the call still returns `ok`. Nothing paces the hits, so the plugin sets the cooldown. A mob with an owner hits only what `mob_set_target` would let it take up, and a tame wolf whose type a plugin claims gives its owner nothing for what it deals. A mob with an attack damage but no melee attack in vanilla, such as a guardian, an evoker, an illusioner, a witch, a wither, a parrot or a rabbit, strikes for that damage, and a slime or magma cube for its size; a creeper swings and deals nothing. Returns `unsupported` for a mob whose type has no attack damage, such as a cow or a horse, and for a tiny slime, which hurts nothing. In `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`, it takes only the acting mob, with `denied` for another. In `sense`, `can_use` and `can_continue` it returns `wrong_phase`. Hosts from 1.45 on take it in other region calls too, for any mob in the region, which follows it once, the next time it thinks. There, something that isn't a mob, an ender dragon or a mannequin returns `unsupported`. Earlier hosts return `denied`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -312,8 +312,8 @@ int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
-| `target` | [`handle:entity`](README.md#handles) | A mob or player in this region other than the acting mob. |
+| `entity` | [`handle:entity`](README.md#handles) | The mob, in this region. |
+| `target` | [`handle:entity`](README.md#handles) | A mob or player in this region other than the mob itself. |
 
 Returns 0 on success.
 
@@ -371,3 +371,40 @@ int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 | `uuid` | [`layout:Uuid`](types.md#uuid) | The UUID. |
 
 Result: [`handle:entity`](README.md#handles). The entity.
+
+## entity_filter
+
+Makes a filter for entities while the plugin loads, or finds the one it made then from the same `spec`. An entity passes when it meets every key given. `types` is a list of entity type IDs, any of which will do. `type_tag` is an entity type tag, without its `#`. `category` is a mob category, such as `monster`, `creature` or `misc`. Without keys every entity passes. IDs without a namespace are vanilla's. A type or tag the server doesn't have matches nothing, and is logged once. Tags are read again after `/reload`. Returns `bad_argument` for a key or category it doesn't know, `budget_exceeded` past 64 filters in one plugin, and after load `not_found` for a filter the plugin never made. Another plugin's filter is `stale_handle`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 438 | 1.43 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `spec` | `bytes` | An NBT compound of what to look for: `types`, `type_tag` and `category`, all optional. |
+
+Result: [`handle:filter`](README.md#handles). The filter. The same `spec` always gives the same one.
+
+## entity_matches
+
+Whether an entity, a player or not, passes a filter.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 440 | 1.43 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
+| `filter` | [`handle:filter`](README.md#handles) | The filter, one of this plugin's. |
+
+Result: `bool`. Whether it passes.

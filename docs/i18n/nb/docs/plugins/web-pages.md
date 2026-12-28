@@ -65,6 +65,8 @@ Et program som tar imot en forespørsel og lukker tilkoblingen uten å svare, er
 
 Det samme gjelder en besøkende som kommer når det er så mange tilkoblinger som det kan være. En `EventSource` på en side gir opp for godt når den får en 503, så la siden åpne en ny etter noen sekunder.
 
+Hvis et program svarer med en statuskode utenfor 100 til 599, får den besøkende en 502 i stedet.
+
 [Resource packs](resource-packs.md) er på samme port og går først. De hentes med SHA-1-en sin, så de kommer ikke i veien.
 
 ## Hva programmet får {#what-the-program-gets}

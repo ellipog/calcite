@@ -9,6 +9,7 @@ import nbt.tag.{Tag}
 import pack.data.{Data, Place}
 import pack.vanilla.{vanilla_jar, vanilla_only}
 import plugin.abi_v1.{AbiHandle, HANDLE_WORLD, REGISTRY_BLOCK, REGISTRY_DIMENSION_TYPE, STATUS_BAD_ARGUMENT, STATUS_OK, StageInfo, WORLDGEN_STAGE_TERRAIN}
+import plugin.block_info.{BlockBook}
 import plugin.isolation.{CLOCK_FUEL, Clocked, FaultKind}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.registries.{PluginRegistries, entry_handle}
@@ -278,9 +279,10 @@ pub fn child_builds(providers: List<(str, String)>, wasm: bool = false, extra_wa
 
 // One custom block of 167 * 166 states, numbered after vanilla's 37840, so
 // its states run past 65536. Every chunk gets a stone floor at Y=-64. At
-// (0,0), world 0 puts the block's first state on the snow fill layer at
-// Y=-62 and 65535 below it, world 1 puts granite there, and world 2 writes ID 65536 into section
-// -3 before a valid write of 65535 into section -4.
+// (0,0), world 0 asks what the states it uses are like, then puts the block's
+// first state on the snow fill layer at Y=-62 and 65535 below it, world 1 puts
+// granite there, and world 2 writes ID 65536 into section -3 before a valid
+// write of 65535 into section -4.
 pub const CUSTOM_PROVIDER: str = #"
 import calcite.abi
 import std.bytes.{i32_le}
@@ -308,6 +310,15 @@ fn put(data: mut List<u8>, cell: usize, state: u32) {
     data[cell * 4 + 1] = u8.wrap(state >> 8)
     data[cell * 4 + 2] = u8.wrap(state >> 16)
     data[cell * 4 + 3] = u8.wrap(state >> 24)
+}
+
+// Whether a chunk's worker is told what the plugin's own state is like: its number, a whole cube's
+// box.
+fn known(ctx: u64, state: u32) -> bool {
+    var info = List<u8>()
+    var shape = List<u8>()
+    if abi.block_info(ctx, state, mut info) != 96 or i32_le(info, 24) != i32.wrap(state) { return false }
+    return abi.block_shape(ctx, state, 0, mut shape) == 48
 }
 
 @export_c("calcite_v1_on_load")
@@ -339,8 +350,12 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
     for cell in 0..256usize { put(mut low, cell, 1) }
     if x != 0 or z != 0 { return abi.worldgen_section_write(ctx, -4, low) }
     if world != 2 {
-        if world == 0 { put(mut low, 256, 65535) }
-        put(mut low, 512, if world == 0 { u32.wrap(registration.get(4) ?? 0) } else { 2 })
+        let first = u32.wrap(registration.get(4) ?? 0)
+        if world == 0 {
+            if not known(ctx, first) or not known(ctx, 65535) { return -1 }
+            put(mut low, 256, 65535)
+        }
+        put(mut low, 512, if world == 0 { first } else { 2 })
         return abi.worldgen_section_write(ctx, -4, low)
     }
     var high = List<u8>()
@@ -385,6 +400,12 @@ fn save_neighbours(dir: String, ctx: ChunkContext) {
 }
 
 fn generate(dir: String, setup: GenSetup, ctx: ChunkContext, hook: own Shared<TerrainHook>?, workers: i32, saved: bool = false) -> Chunk {
+    var chunks = attempted(dir, setup, ctx, hook, workers, saved)
+    return chunks.remove(0) ?? panic("{dir}: the chunk couldn't be made")
+}
+
+// The chunks asked for that could be made.
+fn attempted(dir: String, setup: GenSetup, ctx: ChunkContext, hook: own Shared<TerrainHook>?, workers: i32, saved: bool = false) -> Map<i32, Chunk> {
     make_dir_all(dir.copy())!
     if saved { save_neighbours(dir, ctx) }
     let net = Net.new()!
@@ -392,8 +413,7 @@ fn generate(dir: String, setup: GenSetup, ctx: ChunkContext, hook: own Shared<Te
     if let plan = hook { jobs.bind_terrain(plan) }
     let count = if saved { 3 } else { 1 }
     for x in 0..count { jobs.ask_chunk(ChunkPos { x: x, z: 0 }) }
-    var chunks = finish(net, mut jobs, count, saved)
-    return chunks.remove(0)!
+    return finish(net, mut jobs, count, saved)
 }
 
 // Same submission order. With three workers hold X=0 until X=8 has
@@ -408,6 +428,7 @@ struct Ordered {
 }
 
 impl TerrainProvider for Ordered {
+    fn frozen(self) -> bool { return self.inner.value.frozen() }
     fn capacity(self) -> bool { return self.inner.value.capacity() }
     fn queue(self, joining: bool) { self.inner.value.queue(joining) }
     fn batch(self, opening: bool) { self.inner.value.batch(opening) }
@@ -417,11 +438,12 @@ impl TerrainProvider for Ordered {
     fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, density: DensitySource?, registries: TerrainRegistries?) -> TerrainResult {
         if z == 0 and x == 0 and self.reverse {
             var rx = self.committed.value.share()
-            let keep = rx.sender()
+            var keep = rx.sender()
             var signal = self.ready.value.sender()
             signal.send(true)
             assert(unsafe { rx.wait_for(30000000000u64) } == some(true), "missing release")
-            _ = keep
+            // It may be made again after it failed, which doesn't wait.
+            keep.send(true)
         }
         let result = self.inner.value.dispatch(x, z, states, mut chunk, density, registries)
         if z == 0 and x == 0 and not self.reverse {
@@ -432,8 +454,8 @@ impl TerrainProvider for Ordered {
             var signal = self.committed.value.sender()
             signal.send(match result {
                 TerrainResult.Replaced(_) => not self.expect_failure,
-                TerrainResult.Vanilla => self.expect_failure,
-                TerrainResult.Unavailable => false,
+                TerrainResult.Vanilla => false,
+                TerrainResult.Unavailable => self.expect_failure,
             })
         }
         return result
@@ -478,7 +500,8 @@ fn close_level(level: mut Level, net: Net) {
 }
 
 // In the serial case the owner polls after the fault, in the parallel case
-// before it. X=8 and X=16 belong to the next dispatch in both cases.
+// before it. X=8 and X=16 belong to the next dispatch in both cases, when
+// the provider is disabled, so neither is made.
 fn level_batches(dir: String, builds: Builds, setup: GenSetup, ctx: ChunkContext, settings: Settings, regs: Shared<Registries>, type_id: i32, workers: i32, spawn: bool) {
     var both = settings.copy()
     let path = "{dir}/level-{workers}-{spawn}"
@@ -486,6 +509,7 @@ fn level_batches(dir: String, builds: Builds, setup: GenSetup, ctx: ChunkContext
     both.trusted_source.push("valley")
     both.fault_limit = 1
     var host = terrain_host(both, regs)
+    let idle = host.plugins[1].guard.calls
     let chain = host.terrain_hook(1, 3, type_id, setup.seed, -64, 384)!
     let net = Net.new()!
     var ready = Receiver<bool>()
@@ -519,22 +543,21 @@ fn level_batches(dir: String, builds: Builds, setup: GenSetup, ctx: ChunkContext
         host.collect_terrain()
         while let done = pending.pop_first() {
             match done {
-                Done.Spawn(_, _) => {
+                Done.SpawnUnavailable => {
                     assert(spawn and received == 0, "spawn crossed batch")
                     received += 1
                 },
-                Done.Chunk(pos, _, _, _, loaded) => {
-                    let Loaded.Saved(s) = loaded else panic("missing level chunk")
-                    let marker = if pos.x == 0 { 0u32 } else { 3u32 }
-                    assert(s.chunk.value.block(0, 304, 0) == marker, "wrong provider at {pos}")
+                Done.Unavailable(pos, _, _) => {
+                    assert(spawn or received != 0 or pos.x == 0, "{pos} crossed batch")
                     received += 1
                 },
+                Done.Spawn(_, _) | Done.Chunk(_, _, _, _, _) => panic("something was made without its provider"),
                 _ => {},
             }
         }
         level.dispatch()
     }
-    assert(not host.plugins[0].enabled and host.plugins[0].guard.faults == 1 and host.plugins[1].guard.calls == 51, "wrong successor boundary")
+    assert(not host.plugins[0].enabled and host.plugins[0].guard.faults == 1 and host.plugins[1].guard.calls == idle, "the next provider took over")
     close_level(mut level, net)
     host.shutdown()
 }
@@ -579,26 +602,27 @@ fn shared_levels(dir: String, builds: Builds, setup: GenSetup, ctx: ChunkContext
         while let done = pending.pop_first() {
             if let Done.Chunk(pos, _, _, _, loaded) = done {
                 let Loaded.Saved(s) = loaded else panic("missing busy chunk")
-                assert(s.chunk.value.block(0, 304, 0) == (if pos.x == 0 { 2u32 } else { 3u32 }), "refill bypassed fault")
+                assert(pos.x == 0 and s.chunk.value.block(0, 304, 0) == 2, "refill bypassed fault")
+                order.push(pos.x)
+            }
+            if let Done.Unavailable(pos, _, _) = done {
+                assert(pos.x != 0, "the busy dimension's first chunk wasn't made")
                 order.push(pos.x)
             }
         }
         // The completing dimension retries first, just like dimension_read.
         busy.dispatch()
-        older.retry_terrain()
+        older.send_terrain()
         if order == [0] and not older.terrain_pending() { panic("refill starved the older dimension") }
         if older.poll_terrain() {
             host.collect_terrain()
             assert(not host.plugins[0].enabled and host.plugins[0].guard.faults == 1, "wrong disable boundary")
             var held = older.take_done()
             while let done = held.pop_first() {
-                if let Done.Chunk(_, _, _, _, loaded) = done {
-                    let Loaded.Saved(s) = loaded else panic("missing older chunk")
-                    assert(s.chunk.value.block(0, 304, 0) == 0, "fault did not roll back")
-                    order.push(-1)
-                }
+                if let Done.Chunk(_, _, _, _, _) = done { panic("the older dimension's failed chunk was made") }
+                if let Done.Unavailable(_, _, _) = done { order.push(-1) }
             }
-            busy.retry_terrain()
+            busy.send_terrain()
         }
     }
     assert(order == [0, -1, 8, 16], "unfair dispatch: {order}")
@@ -624,7 +648,9 @@ fn shared_levels(dir: String, builds: Builds, setup: GenSetup, ctx: ChunkContext
     host.shutdown()
 }
 
-fn promotion(dir: String, builds: Builds, setup: GenSetup, ctx: ChunkContext, settings: Settings, regs: Shared<Registries>, type_id: i32, workers: i32, early: bool) -> List<Chunk> {
+// A decorated neighbour that needs the failed chunk, promoted to full before or after the fault: it
+// isn't made, nor is anything asked for later, and the runner-up isn't called.
+fn promotion(dir: String, builds: Builds, setup: GenSetup, ctx: ChunkContext, settings: Settings, regs: Shared<Registries>, type_id: i32, workers: i32, early: bool) {
     var both = settings.copy()
     let path = "{dir}/promotion-{workers}-{early}"
     make_dir_all(path.copy())!
@@ -632,6 +658,7 @@ fn promotion(dir: String, builds: Builds, setup: GenSetup, ctx: ChunkContext, se
     both.trusted_source.push("valley")
     both.fault_limit = 1
     var host = terrain_host(both, regs)
+    let idle = host.plugins[1].guard.calls
     let chain = host.terrain_hook(1, 3, type_id, setup.seed, -64, 384)!
     let net = Net.new()!
     var flat = setup.copy()
@@ -655,31 +682,32 @@ fn promotion(dir: String, builds: Builds, setup: GenSetup, ctx: ChunkContext, se
         level.dispatch()
     }
     go.send(true)
-    var chunks = List<Chunk>()
+    var unmade = Set<i64>()
+    var promoted = early
     var events = List<Event>()
     let start = unsafe { Instant.now() }
-    while chunks.len() < 3 or level.terrain_pending() or level.waiting_terrain() {
-        assert(unsafe { Instant.now() }.nanos_since(start) < 60000000000, "promotion stalled: {chunks.len()}")
+    while not (unmade.contains(neighbour.pack()) and unmade.contains(edge.pack())) or level.terrain_pending() or level.waiting_terrain() {
+        assert(unsafe { Instant.now() }.nanos_since(start) < 60000000000, "promotion stalled: {unmade}")
         net.poll(100, mut events)
         var pending = level.take_done()
         host.collect_terrain()
         while let done = pending.pop_first() {
-            if let Done.Chunk(pos, io, _, made, loaded) = done {
-                let Loaded.Saved(s) = loaded else panic("missing promoted chunk")
-                if pos == neighbour or pos == edge {
-                    assert(s.init_only == (chunks.len() != 1), "promotion bypassed the original snapshot")
-                    chunks.push(s.chunk.value.copy())
-                }
-                _ = level.read_chunk(pos, io, loaded.copy(), made)
-                if pos == neighbour {
-                    if s.init_only {
-                        if not early { level.load_at(neighbour, 33) }
-                    } else {
-                        // The outer ring generated only for full must use the successor.
-                        level.load_at(edge, 34)
-                    }
-                }
+            match done {
+                Done.Unavailable(pos, io, made) => {
+                    _ = level.unavailable(pos, io, made)
+                    unmade.insert(pos.pack())
+                },
+                Done.Chunk(pos, _, _, _, _) => panic("{pos} was made without its provider"),
+                _ => {},
             }
+        }
+        if unmade.contains(neighbour.pack()) and not host.plugins[0].enabled {
+            if not promoted {
+                promoted = true
+                level.load_at(neighbour, 33)
+            }
+            level.load_at(edge, 34)
+            assert(level.retry_failed_terrain(false) == none, "asked again for what can't be made")
         }
         level.dispatch()
     }
@@ -692,11 +720,10 @@ fn promotion(dir: String, builds: Builds, setup: GenSetup, ctx: ChunkContext, se
             disabled += 1
         }
     }
-    assert(disabled == 1 and logs == ["ridge:terrain 0", "ridge:terrain 1", "ridge:terrain 2", "valley:terrain 3"], "promotion changed notices: {logs}")
-    assert(chunks[1].block(0, 304, 0) == 2 and chunks[2].block(0, 304, 0) == 3, "wrong promotion boundary")
+    assert(disabled == 1 and logs.contains("ridge:terrain 0") and not logs.any(|line| line.starts_with("valley:")), "promotion changed notices: {logs}")
+    assert(host.plugins[1].guard.calls == idle, "the next provider took over")
     close_level(mut level, net)
     host.shutdown()
-    return chunks
 }
 
 fn finish(net: Net, jobs: mut ChunkJobs, count: i32, saved: bool, keep: bool = false) -> Map<i32, Chunk> {
@@ -752,6 +779,13 @@ fn finish_with_terrain(net: Net, jobs: mut ChunkJobs, count: i32, saved: bool, k
                     if saved and pos.x != 0 {
                         assert(s.chunk.value.block(0, 304, 0) == u32.wrap(pos.x + 3), "overwrote saved chunk {pos.x}")
                     }
+                    received += 1
+                    if received == count {
+                        if keep { return result }
+                        jobs.close()
+                    }
+                },
+                Done.Unavailable(_, _, _) => {
                     received += 1
                     if received == count {
                         if keep { return result }
@@ -840,9 +874,10 @@ fn mixed(dir: String, builds: Builds, setup: GenSetup, ctx: ChunkContext, settin
         var jobs = ChunkJobs.new(path, ctx.copy(), some(setup.copy()), net.waker()!, workers, false)
         var signal = Receiver<bool>()
         let keep = signal.sender()
-        jobs.bind_terrain(TerrainHook.new(Ordered { inner: chain.copy(), reverse: workers > 1, ready: Shared(signal.share()), committed: Shared(Receiver<bool>()) }))
+        // With its provider disabled, a chunk is given up before X=0 is reached.
+        jobs.bind_terrain(if wave == 1 { chain.copy() } else { TerrainHook.new(Ordered { inner: chain.copy(), reverse: workers > 1, ready: Shared(signal.share()), committed: Shared(Receiver<bool>()) }) })
         jobs.ask_chunk(ChunkPos { x: 0, z: 0 })
-        assert(unsafe { signal.wait_for(30000000000u64) } == some(true), "missing X=0")
+        assert(wave == 1 or unsafe { signal.wait_for(30000000000u64) } == some(true), "missing X=0")
         _ = keep
         for x in [8, 16] { jobs.ask_chunk(ChunkPos { x: x, z: 0 }) }
         host.new_tick()
@@ -856,7 +891,7 @@ fn mixed(dir: String, builds: Builds, setup: GenSetup, ctx: ChunkContext, settin
         assert(not jobs.draining_terrain(), "owner did not release next batch")
         let ridge = host.plugins[0].guard.calls - ridge_calls
         let valley = host.plugins[1].guard.calls - valley_calls
-        assert(ridge + valley == 75 and (if wave == 0 { valley == 0 } else { ridge == 0 }), "three disjoint 5x5 neighbourhoods: ridge={ridge}, valley={valley}")
+        assert(valley == 0 and (if wave == 0 { ridge > 50 and ridge <= 75 } else { ridge == 0 }), "two disjoint 5x5 neighbourhoods and part of one: ridge={ridge}, valley={valley}")
         var winners = List<String>()
         var faults = 0
         for notice in host.take_notices() {
@@ -866,13 +901,20 @@ fn mixed(dir: String, builds: Builds, setup: GenSetup, ctx: ChunkContext, settin
                 faults += 1
             }
         }
-        let id = if wave == 0 { "ridge" } else { "valley" }
-        assert(winners == ["{id}:terrain 0", "{id}:terrain 1", "{id}:terrain 2", "{id}:terrain 8", "{id}:terrain 16"], "{workers} workers wave {wave}: {winners}")
+        if wave == 0 {
+            // X=1 and X=2 may be given up with X=0, which needs them.
+            let mine = winners.filter(|line| line != "ridge:terrain 1" and line != "ridge:terrain 2")
+            assert(mine == ["ridge:terrain 0", "ridge:terrain 8", "ridge:terrain 16"], "{workers} workers: {winners}")
+        } else {
+            assert(winners.is_empty(), "{workers} workers after the disable: {winners}")
+        }
         assert(faults == 1 - wave and not host.plugins[0].enabled and host.plugins[1].enabled and host.plugins[0].guard.faults == 1, "wrong disable boundary")
-        for x in [0, 8, 16] {
+        // The rest of the batch still has its provider. After it nothing's made.
+        assert(made.len() == (if wave == 0 { 2 } else { 0 }) and not made.contains(0), "wave {wave} made {made.len()} chunks")
+        if wave == 1 { continue }
+        for x in [8, 16] {
             let chunk = made.remove(x)!
-            let marker = if wave == 1 { 3u32 } else if x == 0 { 0u32 } else { 2u32 }
-            assert(chunk.block(0, 304, 0) == marker, "unexpected marker at {x} in wave {wave}")
+            assert(chunk.block(0, 304, 0) == 2, "unexpected marker at {x}")
             chunks.push(chunk)
         }
     }
@@ -904,6 +946,7 @@ struct Blocked {
 }
 
 impl TerrainProvider for Blocked {
+    fn frozen(self) -> bool { return self.inner.value.frozen() }
     fn capacity(self) -> bool { return self.inner.value.capacity() }
     fn queue(self, joining: bool) { self.inner.value.queue(joining) }
     fn batch(self, opening: bool) { self.inner.value.batch(opening) }
@@ -922,12 +965,18 @@ impl TerrainProvider for Blocked {
     }
 }
 
+// Asks again for what couldn't be made, as the server does between its levels' reads.
+fn ask_again(level: mut Level) {
+    _ = level.retry_failed_terrain(false)
+    level.dispatch()
+}
+
 fn pressure_reads(level: mut Level, net: Net) {
     var events = List<Event>()
     let start = unsafe { Instant.now() }
     let center = ChunkPos { x: 0, z: 0 }
     var delivered = false
-    level.dispatch()
+    ask_again(mut level)
     while level.chunks_away() != 0 or (delivered and not level.full(center)) {
         assert(unsafe { Instant.now() }.nanos_since(start) < 60000000000, "heap pressure stalled: away={level.chunks_away()}, delivered={delivered}, wave={level.terrain_pending()}, blocked={level.terrain_blocked(some(center))}")
         net.poll(100, mut events)
@@ -946,7 +995,7 @@ fn pressure_reads(level: mut Level, net: Net) {
         }
         while let step = level.take_light() { level.light_done(step) }
         level.pump()
-        level.dispatch()
+        ask_again(mut level)
     }
 }
 
@@ -1109,7 +1158,7 @@ fn read_before_retry(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut 
     host.collect_terrain()
     let before = host.plugins[0].guard.calls
     let start = unsafe { Instant.now() }
-    level.dispatch()
+    ask_again(mut level)
     assert(level.terrain_pending() and level.waiting_terrain(), "retry overtook read")
     var events = List<Event>()
     var read = false
@@ -1217,7 +1266,7 @@ fn heap_pressure(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut Plug
     level.sync_saves()
     assert(not level.full(center) and not edited and leaked == 0, "substitute full={level.full(center)}, edit={edited}, journal={leaked}")
     assert(level.terrain_blocked(some(center)) and not level.terrain_pending(), "failure did not release managed read")
-    for _ in 0..8 { level.dispatch() }
+    for _ in 0..8 { ask_again(mut level) }
     assert(level.chunks_away() == 0, "hot retry while exhausted")
     var far = far_level("{dir}/far", flat, ctx, net, 1, hook.copy())
     assert(far.next(center, false) == Next.Skip, "missing far request")
@@ -1227,10 +1276,10 @@ fn heap_pressure(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut Plug
     assert(not far.terrain_blocked(some(center)), "withdrawn far request still waiting")
     far.ask_spawn()
     assert(not spawn_result(mut far, net) and not far.terrain_pending(), "invented a spawn or kept its wave open")
-    far.dispatch()
+    ask_again(mut far)
     assert(far.chunks_away() == 0, "hot spawn retry")
     _ = occupied.pop()
-    far.dispatch()
+    ask_again(mut far)
     assert(far.terrain_pending() and spawn_result(mut far, net), "spawn did not resume on recovery")
     close_level(mut far, net)
     occupied.push(Heap.new(1048576))
@@ -1394,9 +1443,10 @@ fn withdraw_batch(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut Plu
             net.poll(100, mut events)
             var pending = jobs.take_done()
             while let done = pending.pop_first() {
-                if let Done.Chunk(at, _, _, _, loaded) = done {
-                    let Loaded.Saved(s) = loaded else panic("missing snapshot")
-                    assert(at == neighbour and s.init_only and s.chunk.value.block(0, 304, 0) == 2, "wrong shared snapshot")
+                // It needs the failed chunk, so it isn't made either.
+                if let Done.Chunk(_, _, _, _, _) = done { panic("made a neighbour of a failed chunk") }
+                if let Done.Unavailable(at, _, _) = done {
+                    assert(at == neighbour, "wrong neighbour: {at}")
                     snapshot = true
                 }
             }
@@ -1417,10 +1467,12 @@ fn withdraw_batch(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut Plu
         host.prepare_unload()
         host.resume_services()
         _ = jobs.pause_terrain(false)
-        let chunks = finish(net, mut jobs, 1, false)
-        assert(chunks[1].block(0, 304, 0) == 2, "lost shared dependency or provider on resume")
+        assert(finish(net, mut jobs, 1, false, keep: true).is_empty(), "made a neighbour of a failed chunk")
         host.collect_terrain()
         assert(host.plugins[0].guard.faults == before + 1, "retried shared fault")
+        jobs.ask_chunk(ChunkPos { x: 8, z: 0 })
+        let later = finish(net, mut jobs, 1, false)
+        assert(later[8].block(0, 304, 0) == 2, "lost the provider on resume")
         return
     }
     go.send(true)
@@ -1489,22 +1541,47 @@ pub fn terrain_server_halt(server: mut Network, net: Net) {
     }
 }
 
+// The provider that makes the Overworld fails as the spawn is searched, at its limit: a command's
+// read fails at once, with no tick or outer event loop to settle it, and nothing's made or saved.
+fn flat_stopped(dir: String, setup: GenSetup, regs: Shared<Registries>, host: own PluginHost) {
+    let net = Net.new()!
+    let idle = host.plugins[1].guard.calls
+    let (opened, _) = terrain_server(dir.copy(), setup, regs, Link.live(net), host)
+    var server = opened
+    assert(not server.spawn_chosen(), "flat spawn skipped provider")
+    server.rcon("forceload add 512 0")
+    server.rcon("execute positioned 512 100 0 positioned over world_surface run seed")
+    let reply = server.rcon_reply()
+    assert(not reply.contains("{setup.seed}") and not server.driver.value!.host.plugins[0].enabled and server.driver.value!.host.plugins[1].enabled, "read a chunk that can't be made: {reply}")
+    assert(server.driver.value!.host.plugins[0].guard.faults > 0 and server.driver.value!.host.plugins[1].guard.calls == idle, "the next provider took over")
+    for e in server.take_logs() {
+        assert(not e.message.contains("Gave up waiting on the server thread"), "managed read of an unmade chunk gave up")
+    }
+    terrain_server_halt(mut server, net)
+    var region = RegionStorage.new("{dir}/region", false)
+    var lines = List<Entry>()
+    for x in [0, 32] {
+        let ChunkRead.Absent = region.read_chunk(ChunkPos { x: x, z: 0 }, mut lines) else panic("saved a chunk that wasn't made at {x}")
+    }
+    region.close()!
+}
+
 fn flat_server(dir: String, setup: GenSetup, regs: Shared<Registries>, host: own PluginHost, live: bool) {
     let net = Net.new()!
     let (opened, context) = terrain_server(dir.copy(), setup, regs, Link.live(net), host)
     var server = opened
     assert(server.spawn_chosen() != live, "flat spawn skipped provider or lost fast path")
     if live {
-        // No tick or outer event loop between the faulting spawn search and
-        // this synchronous command. The managed pass must settle it itself.
+        // No tick or outer event loop between the spawn search and this
+        // synchronous command. The managed pass must get through it itself.
         server.rcon("forceload add 512 0")
         server.rcon("execute positioned 512 100 0 positioned over world_surface run seed")
         let reply = server.rcon_reply()
-        assert(reply.contains("{setup.seed}") and not server.driver.value!.host.plugins[0].enabled, "managed read failed: {reply}")
+        assert(reply.contains("{setup.seed}"), "managed read failed: {reply}")
         for e in server.take_logs() {
             assert(not e.message.contains("Gave up waiting on the server thread"), "live managed read gave up")
         }
-        assert(server.driver.value!.host.plugins[0].guard.faults == 25, "unexpected flat spawn batch")
+        assert(server.driver.value!.host.plugins[0].enabled and server.driver.value!.host.plugins[0].guard.faults == 0, "the provider failed")
         if os() == "linux" {
             // A worker's scratch heap would count toward the limit but could be freed during the read.
             var events = List<Event>()
@@ -1569,10 +1646,10 @@ fn disposition(server: Network) -> String {
 }
 
 // The faulting flat spawn, then a command's synchronous read before any tick, recorded with
-// terrain inputs, then replayed. The live control is `flat_server`'s. The spawn search's faults
+// terrain inputs, then replayed. The live control is `flat_stopped`'s. The spawn search's faults
 // are settled where the input log keeps them, by the first tick at the latest, so the read must
-// get past them without one. Whether it got there is the reply and the pass not giving up, not
-// the time it took.
+// find the chunk can't be made without one. Whether it did is the reply and the pass not giving
+// up, not the time it took.
 fn flat_recorded(dir: String, builds: Builds, setup: GenSetup, regs: Shared<Registries>, settings: Settings) {
     let net = Net.new()!
     var link = Link.record(net)
@@ -1594,8 +1671,8 @@ fn flat_recorded(dir: String, builds: Builds, setup: GenSetup, regs: Shared<Regi
     for e in server.take_logs() {
         if e.message.contains("Gave up waiting on the server thread") { gave_up = true }
     }
-    assert(not gave_up and reply.contains("{setup.seed}"), "recorded managed read failed, pass gave up {gave_up}, {waited} ns: {reply}")
-    assert(not server.driver.value!.host.plugins[0].enabled and server.driver.value!.host.plugins[0].guard.faults == 25, "spawn batch not settled before the first tick")
+    assert(not gave_up and not reply.contains("{setup.seed}"), "recorded managed read of an unmade chunk, pass gave up {gave_up}, {waited} ns: {reply}")
+    assert(not server.driver.value!.host.plugins[0].enabled and server.driver.value!.host.plugins[0].guard.faults > 0, "spawn batch not settled before the first tick")
     let before_tick = disposition(server)
     server.tick(50000000)
     assert(not server.driver.value!.host.plugins[0].enabled, "the faulting provider is still enabled after the first tick")
@@ -1636,14 +1713,27 @@ fn terrain_case(chosen: String, dir: String, builds: Builds, setup: GenSetup, re
     flat.fault_limit = 1
     flat.trusted_source.push("valley")
     if chosen == "flat_live" {
-        var live = PluginHost.before_packs(flat)
-        live.bind_registries(regs)
-        flat_server("{dir}/flat", setup, regs, live, true)
+        flat_live(dir, builds, setup, regs, flat)
     } else if chosen == "flat_recorded" {
         flat_recorded("{dir}/flat-recorded", builds, setup, regs, flat)
     } else {
         panic("no terrain case {chosen}: flat_live or flat_recorded")
     }
+}
+
+// A flat server whose provider fails, then one whose provider makes the Overworld.
+fn flat_live(dir: String, builds: Builds, setup: GenSetup, regs: Shared<Registries>, settings: Settings) {
+    var failing = PluginHost.before_packs(settings.copy())
+    failing.bind_registries(regs)
+    flat_stopped("{dir}/flat-stopped", setup, regs, failing)
+    var alone = settings.copy()
+    alone.trusted_source = ["valley"]
+    alone.cache = builds.cache_at("{dir}/alone-cache")
+    var live = PluginHost.before_packs(alone)
+    live.bind_registries(regs)
+    let said = live.take_notices()
+    assert(live.load_order == ["valley"], "loaded {live.load_order}: {said}")
+    flat_server("{dir}/flat", setup, regs, live, true)
 }
 
 fn fixture(dir: String, builds: Builds, source: String) -> Settings {
@@ -1781,15 +1871,16 @@ fn biome_features(dir: String, builds: Builds, source: String, setup: GenSetup, 
         var serialized = List<u8>()
         for workers in [1, 3] {
             let hook = host.terrain_hook(world, 3, type_id, flat.seed, 304, 16)!
+            if world == 0 {
+                assert(attempted("{dir}/{world}-{workers}", flat, short, some(hook), workers).is_empty(), "made a chunk whose provider failed")
+                host.collect_terrain()
+                continue
+            }
             let chunk = generate("{dir}/{world}-{workers}", flat, short, some(hook), workers)
             host.collect_terrain()
-            if world == 0 {
-                same(vanilla, chunk)
-            } else {
-                assert(chunk.biome_at(5, 306, 7) == u32.wrap(desert) and chunk.block(0, 304, 0) == 2, "uncommitted terrain")
-                let layer = chunk.block(5, 306, 7)
-                assert(layer == (if world == 1 { snow } else { 0u32 }), "feature ignored committed quarts: world={world} layer={layer}")
-            }
+            assert(chunk.biome_at(5, 306, 7) == u32.wrap(desert) and chunk.block(0, 304, 0) == 2, "uncommitted terrain")
+            let layer = chunk.block(5, 306, 7)
+            assert(layer == (if world == 1 { snow } else { 0u32 }), "feature ignored committed quarts: world={world} layer={layer}")
             let data = ChunkData.generated(short.format, pos, chunk.copy(), ChunkRest.empty(1))
             let bytes = encode_tag(data.write(short.format)!, Compression.Deflate)
             if workers == 1 { serialized = bytes.copy() } else { assert(serialized == bytes, "nondeterministic save") }
@@ -1800,13 +1891,12 @@ fn biome_features(dir: String, builds: Builds, source: String, setup: GenSetup, 
             // Disk compaction can remove the old, now unused palette entry.
             for cell in 0..4096 {
                 let (x, y, z) = (cell & 15, 304 + (cell >> 8), (cell >> 4) & 15)
-                let expected = if world == 0 { short.format.plains } else { u32.wrap(desert) }
-                assert(back.chunk.value.biome_at(x, y, z) == expected and back.chunk.value.block(x, y, z) == chunk.block(x, y, z), "changed cell {cell} on disk")
+                assert(back.chunk.value.biome_at(x, y, z) == u32.wrap(desert) and back.chunk.value.block(x, y, z) == chunk.block(x, y, z), "changed cell {cell} on disk")
             }
             if let one = reference { same(one, chunk) } else { reference = some(chunk) }
         }
     }
-    assert(host.plugins[0].guard.faults == 50, "wrong rollback count")
+    assert(host.plugins[0].guard.faults > 1, "missing the failed calls")
     host.shutdown()
     let badlands = setup.biomes.id_named("minecraft:badlands")!
     flat.min_y = 288
@@ -1827,7 +1917,8 @@ fn biome_features(dir: String, builds: Builds, source: String, setup: GenSetup, 
 }
 
 // Keep one batch open across the priming jobs. With a two-fault limit,
-// X=16 expires, X=8 faults first and X=0 trips. With 50 preceding failures
+// X=16 expires, X=8 faults first and X=0 trips. With 50 preceding failures,
+// one for each chunk asked for,
 // at negative X, the X=8 trip would fall outside coordinate retention.
 fn fault_identity(dir: String, builds: Builds, source: String, setup: GenSetup, ctx: ChunkContext, regs: Shared<Registries>, type_id: i32, overflow: bool) {
     var settings = fixture(dir, builds, source)
@@ -1846,11 +1937,11 @@ fn fault_identity(dir: String, builds: Builds, source: String, setup: GenSetup, 
     var prime = ChunkJobs.new("{dir}/prime", ctx.copy(), some(flat.copy()), net.waker()!, 1, false)
     prime.bind_terrain(hook.copy())
     if overflow {
-        for x in [-8, -16] { prime.ask_chunk(ChunkPos { x: x, z: 0 }) }
+        for i in 1..=50 { prime.ask_chunk(ChunkPos { x: i * -8, z: 0 }) }
     } else {
         prime.ask_chunk(ChunkPos { x: 16, z: 0 })
     }
-    _ = finish(net, mut prime, if overflow { 2 } else { 1 }, false)
+    _ = finish(net, mut prime, if overflow { 50 } else { 1 }, false)
     // X=16 expires exactly here. Keep X=8 and X=0 together even if writing
     // the first panic report takes longer than the entire window.
     account.set_fault_time_for_test(3000000000)
@@ -1919,7 +2010,7 @@ fn provider_sources() -> List<(str, String)> {
     let wildcard = template.replace("SKY_CLAIM", "")
     let faults = source.replace(#"return if world == 2 { 0 } else { -1 }"#, #"
     if z == 0 and (x == 0 or x == 8 or x == 16) { panic("terrain panic {x}!") }
-    return if x < -3 { -1 } else { 0 }
+    return if x < -3 and x % 8 == 0 and z == 0 { -1 } else { 0 }
 "#)
     let edited = source.replace(#"std.bytes.{i32_le}"#, #"std.bytes.{i32_le, set_u32_le}"#).replace("data[0] = 2", #"
     data[0] = 2
@@ -2139,6 +2230,11 @@ fn custom_states(dir: String, settings: own Settings, setup: GenSetup, regs: Sha
     flat.flat = some(FlatGen { layers: [1, 0, snow] })
     let (plain, plain_lines) = custom_run("{dir}/b17-vanilla", flat, ctx, none)
     assert(plain_lines.is_empty() and plain[0].block(0, -64, 0) == 1 and plain[0].block(0, -62, 0) == snow and plain[1].block(5, -62, 7) == snow, "vanilla flat control: {plain_lines}")
+    // World 0's stage is the first to ask what a block is like, and making the tables for that takes
+    // twice as long here as a stage may run, which it isn't charged (CAL-3562).
+    let book = BlockBook.new()
+    book.make_slow(2000000 * u64.wrap(host.plugins[0].guard.budgets.worldgen_ms))
+    host.bindings.block_book = some(book.copy())
     for (index, marker) in [(1usize, 2u32), (0usize, STATE_COUNT)] {
         let hook = host.terrain_hook(index, 3, type_id, flat.seed, -64, 384)!
         let (chunks, lines) = custom_run("{dir}/b17-{index}", flat, ctx, some(hook))
@@ -2152,6 +2248,7 @@ fn custom_states(dir: String, settings: own Settings, setup: GenSetup, regs: Sha
         let seen = "block {block}, fill {fill}, floor {floor}, east fill {east_fill}, east floor {east_floor}, reopened {reopened_block}"
         println("B17 world {index} (marker {marker}): {seen}; faults {host.plugins[0].guard.faults}; lines {lines}")
         assert(lines.is_empty() and host.plugins[0].guard.faults == 0, "B17 worker failure: {lines}")
+        assert((book.look() != none) == (index == 0), "B17 world {index}: the tables were made by another")
         assert(block == marker and fill == snow and floor == 1 and east_fill == snow and east_floor == 1 and reopened_block == marker, "B17 marker {marker}: {seen}")
         if index == 0 {
             assert(chunks[0].block(0, -63, 0) == 65535 and back.block(0, -63, 0) == 65535, "lost representable state 65535")
@@ -2269,9 +2366,9 @@ pub fn run_jobs_core() {
     assert(one.block(0, 304, 0) == 2, "missing plugin marker: {one.block(0, 304, 0)}, {host.plugins[0].guard.calls} calls: {first}")
     assert(one.block(1, 304, 0) == u32.wrap(type_id + 2), "the provider was given dimension type {i32.wrap(one.block(1, 304, 0)) - 2}, not {type_id}")
     let once = host.terrain_hook(1, 3, type_id, setup.seed, -64, 384)!
-    let rolled_back = generate("{dir}/once", setup, ctx, some(once), 3)
+    let failed_once = attempted("{dir}/once", setup, ctx, some(once), 3)
     host.collect_terrain()
-    assert(rolled_back.block(0, 304, 0) == 0 and host.plugins[0].enabled and host.plugins[0].guard.faults == 1, "one failing chunk should roll back without disabling")
+    assert(failed_once.is_empty() and host.plugins[0].enabled and host.plugins[0].guard.faults == 1, "one failing chunk should stay unmade without disabling")
     _ = host.take_notices()
     host.prepare_unload()
     host.resume_services()
@@ -2297,9 +2394,10 @@ pub fn run_jobs_core() {
     let net = Net.new()!
     var jobs = ChunkJobs.new("{dir}/failed", ctx.copy(), some(setup.copy()), net.waker()!, 3, false)
     jobs.bind_terrain(fail_hook)
-    for x in [0, 8, 16] { jobs.ask_chunk(ChunkPos { x: x, z: 0 }) }
-    var failed_chunks = finish(net, mut jobs, 3, false)
-    let failed = failed_chunks.remove(0)!
+    // A failure gives its chunk up, so as many as the limit are asked for.
+    for i in 0..60 { jobs.ask_chunk(ChunkPos { x: i * 8, z: 0 }) }
+    let failed_chunks = finish(net, mut jobs, 60, false)
+    assert(failed_chunks.is_empty(), "made {failed_chunks.len()} chunks whose provider failed")
     var retained = 0
     var disabled = 0
     for notice in host.take_notices() {
@@ -2311,15 +2409,13 @@ pub fn run_jobs_core() {
             }
         }
     }
-    assert(retained == 32 and disabled == 1 and not host.plugins[0].enabled and host.plugins[0].guard.faults == 76, "bounded reports lost aggregate faults")
-    let none_left = host.terrain_hook(2, 3, type_id, setup.seed, -64, 384)
-    assert(none_left == none, "disabled provider selected")
-    let vanilla = generate("{dir}/vanilla", setup, ctx, none_left, 1)
-    same(failed, vanilla)
-    assert(vanilla.block(0, 304, 0) == 0, "partial edit escaped")
+    assert(retained == 32 and disabled == 1 and not host.plugins[0].enabled and host.plugins[0].guard.faults > 40, "bounded reports lost aggregate faults: {retained}, {disabled}, {host.plugins[0].guard.faults}")
+    // Nor is anything made for a dimension opened again after that, or after the plugins stopped.
+    let again = host.terrain_hook(2, 3, type_id, setup.seed, -64, 384)!
+    assert(again.value.frozen() and hook.value.frozen(), "a disabled provider's dimension isn't frozen")
+    assert(attempted("{dir}/again", setup, ctx, some(again), 1).is_empty(), "a dimension opened again was made without its provider")
     host.shutdown()
-    let stale = generate("{dir}/stale", setup, ctx, some(hook), 3)
-    same(stale, vanilla)
+    assert(attempted("{dir}/stale", setup, ctx, some(hook), 3).is_empty(), "a chunk was made after the plugins stopped")
 }
 
 pub fn run_jobs_faults() {
@@ -2363,24 +2459,18 @@ pub fn run_jobs_batches() {
     let shared = fixture("{dir}/wildcard", builds, sources[2].1)
     provider("{dir}/wildcard", "valley", sources[3].1)
     provider(dir, "valley", sources[1].1)
-    var reference = List<Chunk>()
     for workers in [1, 3] {
         shared_levels("{dir}/wildcard", builds, setup, ctx, shared, regs, type_id, workers)
-        for early in [true, false] {
-            let made = promotion(dir, builds, setup, ctx, settings, regs, type_id, workers, early)
-            if reference.is_empty() { reference = made.copy() }
-            for i in 0..3usize { same(reference[i], made[i]) }
-        }
+        for early in [true, false] { promotion(dir, builds, setup, ctx, settings, regs, type_id, workers, early) }
     }
-    // A fault must not retry the failed call on the runner-up. Subsequent
-    // chunks use the promoted provider without rebuilding the generator.
+    // The runner-up must not take over from a provider that failed or was disabled.
     for workers in [1, 3] {
         level_batches(dir, builds, setup, ctx, settings, regs, type_id, workers, false)
         level_batches(dir, builds, setup, ctx, settings, regs, type_id, workers, true)
     }
     let concurrent = mixed(dir, builds, setup, ctx, settings.copy(), regs, type_id, 3)
     let serial = mixed(dir, builds, setup, ctx, settings, regs, type_id, 1)
-    for i in 0..6usize { same(serial[i], concurrent[i]) }
+    for i in 0..2usize { same(serial[i], concurrent[i]) }
 }
 
 pub fn run_jobs_flat() {
@@ -2400,9 +2490,7 @@ pub fn run_jobs_flat() {
     flat.cache = builds.cache_at("{dir}/flat-cache")
     flat.fault_limit = 1
     flat.trusted_source.push("valley")
-    var live = PluginHost.before_packs(flat.copy())
-    live.bind_registries(regs)
-    flat_server("{dir}/flat", setup, regs, live, true)
+    flat_live(dir, builds, setup, regs, flat)
     flat_recorded("{dir}/flat-recorded", builds, setup, regs, flat)
     let path = "{dir}/custom-states"
     custom_plugins(path)
@@ -2495,14 +2583,13 @@ fn log_lines(host: mut PluginHost) -> List<String> {
     return lines
 }
 
-// A WASM provider that panics: the stage rolls back, the other 24 calls go on in other stores, and
-// the fault gets its report. An SDK build links no panic hook, so the message is the trap's
-// (CAL-2029).
+// A WASM provider that panics: its chunk isn't made, and the fault gets its report. An SDK build
+// links no panic hook, so the message is the trap's (CAL-2029).
 fn wasm_panics(dir: String, builds: Builds, wasm: String, setup: GenSetup, ctx: ChunkContext, regs: Shared<Registries>, type_id: i32) {
     let settings = wasm_fixture(dir, builds, wasm, "ridge_faults")
     var host = terrain_host(settings, regs)
     let hook = host.terrain_hook(2, 3, type_id, setup.seed, -64, 384)!
-    let made = generate("{dir}/jobs", setup, ctx, some(hook), 3)
+    let made = attempted("{dir}/jobs", setup, ctx, some(hook), 3)
     host.collect_terrain()
     var panics = 0
     host.flush_reports()
@@ -2515,7 +2602,7 @@ fn wasm_panics(dir: String, builds: Builds, wasm: String, setup: GenSetup, ctx: 
         }
     }
     assert(panics == 1 and host.plugins[0].guard.faults == 1 and host.plugins[0].enabled, "one panic in 25 calls: {panics}")
-    assert(made.block(0, 304, 0) == 0 and made.block(1, 304, 0) == 0, "a panicked WASM stage kept its writes")
+    assert(made.is_empty(), "a chunk was made whose WASM stage panicked")
     host.shutdown()
 }
 
@@ -2526,8 +2613,8 @@ fn stopped_for_time(message: String, ms: i64) -> bool {
 }
 
 // A WASM provider looping in a host import at three chunks at once, with fuel for hours: the
-// epoch deadline stops each call on its own chunk worker, near the 50 ms budget, and each stage
-// rolls back.
+// epoch deadline stops each call on its own chunk worker, near the 50 ms budget, and none of the
+// chunks is made.
 fn wasm_epoch(dir: String, builds: Builds, wasm: String, setup: GenSetup, ctx: ChunkContext, regs: Shared<Registries>, type_id: i32) {
     var settings = wasm_fixture(dir, builds, wasm, "ridge_spin")
     settings.budgets.worldgen_ms = 50
@@ -2555,9 +2642,7 @@ fn wasm_epoch(dir: String, builds: Builds, wasm: String, setup: GenSetup, ctx: C
     }
     assert(stopped == 3 and host.plugins[0].guard.faults == 3 and host.plugins[0].enabled, "three stopped calls: {stopped}")
     assert(ms < 60000, "three 50 ms deadlines took {ms} ms")
-    for x in [0, 8, 16] {
-        assert(made[x].block(0, 304, 0) == 0, "a stopped WASM stage kept its writes at {x}")
-    }
+    assert(made.is_empty(), "a chunk was made whose WASM stage was stopped")
     host.shutdown()
 }
 
@@ -2619,8 +2704,8 @@ fn wasm_store_survives_bad_stage(settings: own Settings, ctx: ChunkContext, regs
 
 /// The ridge provider built for wasm32, on the chunk workers (CAL-1736, CAL-1695): the same
 /// chunks, draws and logs as its native build with 1 worker or 3; the sky's world handle; a
-/// failing stage rolled back; faults counted, reported and disabling it only after the batch;
-/// promotion to a native runner-up; withdrawal and shutdown mid-batch; a stale hook after
+/// failing stage's chunk unmade; faults counted, reported and disabling it only after the batch;
+/// a native runner-up that doesn't take over; withdrawal and shutdown mid-batch; a stale hook after
 /// shutdown; a recording that replays the same; the epoch deadline on each worker; and a stage
 /// whose verdict is forced stopped by its fuel alone (CAL-1696).
 pub fn run_jobs_wasm() {
@@ -2666,9 +2751,9 @@ pub fn run_jobs_wasm() {
     let ordered = log_lines(mut host)
     assert(ordered == ["terrain 0", draw, "terrain 1", "terrain 2"], "WASM worker logs not in coordinate order: {ordered}")
     let once = host.terrain_hook(1, 3, type_id, setup.seed, -64, 384)!
-    let rolled_back = generate("{dir}/once", setup, ctx, some(once.copy()), 3)
+    let failed_once = attempted("{dir}/once", setup, ctx, some(once.copy()), 3)
     host.collect_terrain()
-    assert(rolled_back.block(0, 304, 0) == 0 and host.plugins[0].enabled and host.plugins[0].guard.faults == 1, "one failing chunk should roll back without disabling")
+    assert(failed_once.is_empty() and host.plugins[0].enabled and host.plugins[0].guard.faults == 1, "one failing chunk should stay unmade without disabling")
     _ = host.take_notices()
     withdraw_batch("{dir}/withdraw", setup, ctx, mut host, once.copy(), false)
     withdraw_batch("{dir}/shared", setup, ctx, mut host, once, true)
@@ -2679,9 +2764,9 @@ pub fn run_jobs_wasm() {
     let net = Net.new()!
     var jobs = ChunkJobs.new("{dir}/failed", ctx.copy(), some(setup.copy()), net.waker()!, 3, false)
     jobs.bind_terrain(fail_hook)
-    for x in [0, 8, 16] { jobs.ask_chunk(ChunkPos { x: x, z: 0 }) }
-    var failed_chunks = finish(net, mut jobs, 3, false)
-    let failed = failed_chunks.remove(0)!
+    for i in 0..60 { jobs.ask_chunk(ChunkPos { x: i * 8, z: 0 }) }
+    let failed_chunks = finish(net, mut jobs, 60, false)
+    assert(failed_chunks.is_empty(), "made {failed_chunks.len()} chunks whose provider failed")
     var retained = 0
     var disabled = 0
     for notice in host.take_notices() {
@@ -2693,12 +2778,9 @@ pub fn run_jobs_wasm() {
             }
         }
     }
-    assert(retained == 32 and disabled == 1 and not host.plugins[0].enabled and host.plugins[0].guard.faults == before + 75, "bounded reports lost aggregate faults: {retained}, {disabled}, {host.plugins[0].guard.faults - before}")
-    let vanilla = generate("{dir}/vanilla", setup, ctx, none, 1)
-    same(failed, vanilla)
+    assert(retained == 32 and disabled == 1 and not host.plugins[0].enabled and host.plugins[0].guard.faults > before + 37, "bounded reports lost aggregate faults: {retained}, {disabled}, {host.plugins[0].guard.faults - before}")
     host.shutdown()
-    let stale = generate("{dir}/stale", setup, ctx, some(hook), 3)
-    same(stale, vanilla)
+    assert(attempted("{dir}/stale", setup, ctx, some(hook), 3).is_empty(), "a chunk was made after the plugins stopped")
 
     var stop = settings.copy()
     stop.cache = builds.cache_at("{dir}/stop-cache")
@@ -2707,12 +2789,7 @@ pub fn run_jobs_wasm() {
     shutdown_batch("{dir}/shutdown", setup, ctx, mut stopping, active)
 
     let fallback = with_valley("{dir}/fallback", wasm_fixture("{dir}/fallback", builds, wasm.copy(), "ridge"))
-    var reference_chunks = List<Chunk>()
-    for workers in [1, 3] {
-        let made = promotion("{dir}/fallback", builds, setup, ctx, fallback.copy(), regs, type_id, workers, false)
-        if reference_chunks.is_empty() { reference_chunks = made.copy() }
-        for i in 0..3usize { same(reference_chunks[i], made[i]) }
-    }
+    for workers in [1, 3] { promotion("{dir}/fallback", builds, setup, ctx, fallback.copy(), regs, type_id, workers, false) }
     var flat = fallback.copy()
     flat.cache = builds.cache_at("{dir}/fallback/flat-cache")
     flat.fault_limit = 1

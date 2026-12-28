@@ -12,7 +12,7 @@ import worldgen.climate.{Parameter, Point, Target, Tree, point_of, quantize, tar
 import worldgen.density.{Functions, data_json}
 import worldgen.interval.{Thrown}
 import worldgen.presets.{Entry, nether, overworld}
-import worldgen.sampler.{Context, Program, fill, is_xz_only, point_matches_volume, sample, sample5_2d, volume}
+import worldgen.sampler.{Context, Program, fill, is_xz_only, point_matches_volume, same_at_points, sample, sample5_2d, volume}
 
 /// `NoiseRouter.createClimateSampler`: the samplers of a router's six climate fields.
 pub struct ClimateSampler {
@@ -53,6 +53,40 @@ pub fn sample_climate(p: Program, ctx: mut Context, c: ClimateSampler, qx: i32, 
     let depth = try sample(p, mut ctx, c.depth, x, y, z)
     let weirdness = try sample(p, mut ctx, c.weirdness, x, y, z)
     return target(temperature, humidity, continentalness, erosion, depth, weirdness)
+}
+
+/// The most columns `BiomeSource.sample_run` samples at once: as wide as the noises' batches are.
+pub const RUN_COLUMNS: i32 = 16
+
+/// The climate of a run of columns in a line, sampled together, which `BiomeSource.biome_in_run`
+/// finds biomes from: the `count` columns from the line's `first`.
+pub struct ClimateRun {
+    first: i32 = 0
+    count: i32 = 0
+    // How many heights each column has.
+    heights: usize
+    // Each column's temperature, humidity, continentalness, erosion and weirdness, quantized.
+    flat: List<i64>
+    // Each column's depths, quantized, from its lowest height up.
+    depth: List<i64>
+}
+
+impl ClimateRun {
+    /// An empty run of columns of `heights` heights.
+    pub fn new(heights: usize) -> ClimateRun {
+        let most = usize.wrap(RUN_COLUMNS)
+        return ClimateRun { heights: heights, flat: [0i64; most * 5usize], depth: [0i64; most * heights] }
+    }
+
+    /// Whether it has the line's column `i`.
+    pub fn holds(self, i: i32) -> bool {
+        return i >= self.first and i < self.first + self.count
+    }
+
+    /// Empties it, for another line.
+    pub fn clear(mut self) {
+        self.count = 0
+    }
 }
 
 /// The kinds of biome source.
@@ -290,9 +324,9 @@ impl BiomeSource {
                 let qd = quantize(dbuf[iy])
                 let t = Target { values: [qt, qh, qc, qe, qd, qw, 0] }
                 var b: i32 = 0
-                if same_leaf >= 0 and last == same_leaf and qd <= same_depth {
+                if same_leaf >= 0 and last == same_leaf and Tree.within_depth(qd, same_depth) {
                     b = same_biome
-                } else if low_leaf >= 0 and qd <= low_depth and (last == low_leaf or self.tree.value.can_fast_compare(t)) {
+                } else if low_leaf >= 0 and Tree.within_depth(qd, low_depth) and (last == low_leaf or self.tree.value.can_fast_compare(t)) {
                     if last == low_leaf {
                         b = low_biome
                     } else if self.tree.value.last_beats_or_ties(last, low_leaf, t) {
@@ -313,7 +347,7 @@ impl BiomeSource {
                         fail Thrown { exception: "IllegalStateException", message: "No biome fits the climate target" }
                     }
                     b = self.biomes.value[usize.wrap(found)]
-                    if qd <= root_lo4 and self.tree.value.leaf_depth_lo_eq(found, root_lo4) {
+                    if self.tree.value.wins_below(found, root_lo4, qd) and self.tree.value.can_fast_compare(t) {
                         if same_leaf < 0 {
                             same_leaf = found
                             same_biome = b
@@ -451,9 +485,9 @@ impl BiomeSource {
                 let qd = quantize(dbuf[iy])
                 let t = Target { values: [qt, qh, qc, qe, qd, qw, 0] }
                 var b: i32 = 0
-                if same_leaf >= 0 and last == same_leaf and qd <= same_depth {
+                if same_leaf >= 0 and last == same_leaf and Tree.within_depth(qd, same_depth) {
                     b = same_biome
-                } else if low_leaf >= 0 and qd <= low_depth and (last == low_leaf or self.tree.value.can_fast_compare(t)) {
+                } else if low_leaf >= 0 and Tree.within_depth(qd, low_depth) and (last == low_leaf or self.tree.value.can_fast_compare(t)) {
                     if last == low_leaf {
                         b = low_biome
                     } else if self.tree.value.last_beats_or_ties(last, low_leaf, t) {
@@ -474,7 +508,7 @@ impl BiomeSource {
                         fail Thrown { exception: "IllegalStateException", message: "No biome fits the climate target" }
                     }
                     b = self.biomes.value[usize.wrap(found)]
-                    if qd <= root_lo4 and self.tree.value.leaf_depth_lo_eq(found, root_lo4) {
+                    if self.tree.value.wins_below(found, root_lo4, qd) and self.tree.value.can_fast_compare(t) {
                         if same_leaf < 0 {
                             same_leaf = found
                             same_biome = b
@@ -523,6 +557,64 @@ impl BiomeSource {
         return self.biomes.value[usize.wrap(leaf)]
     }
 
+    /// Whether `sample_run` gives the climate `biome_at` samples: a multi-noise source whose
+    /// climate is the same over a volume as at each of its points, all but its depth the same at
+    /// every height.
+    pub fn samples_runs(self, p: Program, c: ClimateSampler) -> bool {
+        match self.kind {
+            Kind.Multi => {},
+            _ => return false,
+        }
+        for s in [c.temperature, c.humidity, c.continentalness, c.erosion, c.weirdness] {
+            if not is_xz_only(p, s) or not point_matches_volume(p, s) {
+                return false
+            }
+        }
+        return point_matches_volume(p, c.depth)
+    }
+
+    /// Samples the climate of `count` columns, at most `RUN_COLUMNS`, into `run`, as its line's
+    /// from `first`: the first at the block x, z, each `step` blocks from the last along x or z,
+    /// their heights from `y` up, `step_y` apart. Only where `samples_runs`. The context is reset,
+    /// as `chunk_fixed_in` resets it.
+    pub fn sample_run(p: Program, ctx: mut Context, c: ClimateSampler, run: mut ClimateRun, first: i32, count: i32, along_x: bool, x: i32, y: i32, z: i32, step: i32, step_y: i32) ! Thrown {
+        run.count = 0
+        ctx.reset()
+        let nx = if along_x { count } else { 1 }
+        let nz = if along_x { 1 } else { count }
+        let columns = usize.wrap(count)
+        let v2d = try volume(nx, 1, nz, x, y, z, step, step_y, step)
+        var flat = ctx.take_f32(columns)
+        var channel = 0usize
+        for s in [c.temperature, c.humidity, c.continentalness, c.erosion, c.weirdness] {
+            try fill(p, mut ctx, s, mut flat, v2d)
+            for i in 0..columns {
+                run.flat[i * 5usize + channel] = quantize(flat[i])
+            }
+            channel += 1usize
+        }
+        ctx.put_f32(flat)
+        let v = try volume(nx, i32.wrap(run.heights), nz, x, y, z, step, step_y, step)
+        let n = columns * run.heights
+        var depth = ctx.take_f32(n)
+        try fill(p, mut ctx, c.depth, mut depth, v)
+        for i in 0..n {
+            run.depth[i] = quantize(depth[i])
+        }
+        ctx.put_f32(depth)
+        run.first = first
+        run.count = count
+    }
+
+    /// `biome_at` at the `height`th height up of the column `i` of `run`'s line, which it has.
+    pub fn biome_in_run(self, run: ClimateRun, i: i32, height: usize, last: mut i32) -> i32 ! Thrown {
+        let column = usize.wrap(i - run.first)
+        let f = column * 5usize
+        let depth = run.depth[column * run.heights + height]
+        let t = Target { values: [run.flat[f], run.flat[f + 1usize], run.flat[f + 2usize], run.flat[f + 3usize], depth, run.flat[f + 4usize], 0] }
+        return try self.find(t, mut last)
+    }
+
     /// The biomes of a chunk, as `ChunkGenerator.createBiomes` fills them, through a context
     /// of its own with caches: its sections from the bottom, and in each the quarts with `z`
     /// fastest, then `y`, then `x`. A multi-noise source samples the climate over the chunk's
@@ -557,6 +649,10 @@ impl BiomeSource {
         match self.kind {
             Kind.Multi => {},
             _ => {
+                // All quarts of an End chunk ask for erosion at the same X and Z. Keep
+                // the first answer unless the data pack can vary it by height or history.
+                let one_end = self.kind == Kind.End and c.erosion < p.samplers.len() and is_xz_only(p, c.erosion) and same_at_points(p, c.erosion)
+                var held: i32? = none
                 for section in bottom..top {
                     let sy = section * 4
                     for x in 0..4 {
@@ -565,8 +661,14 @@ impl BiomeSource {
                                 let k = out.len() - first
                                 if k < fixed.len() and fixed[k] >= 0 {
                                     out.push(fixed[k])
+                                } else if let b = held {
+                                    out.push(b)
                                 } else {
-                                    out.push(try self.biome_at(p, mut ctx, c, qx + x, sy + y, qz + z, mut last))
+                                    let b = try self.biome_at(p, mut ctx, c, qx + x, sy + y, qz + z, mut last)
+                                    out.push(b)
+                                    if one_end {
+                                        held = some(b)
+                                    }
                                 }
                             }
                         }
@@ -637,12 +739,12 @@ impl BiomeSource {
                             let i = usize.wrap((z * 4 + x) * ny + dy)
                             let qd = quantize(depth[i])
                             let t = Target { values: [qt[col], qh[col], qc[col], qe[col], qd, qw[col], 0] }
-                            if col_same_leaf[col] >= 0 and last == col_same_leaf[col] and qd <= col_same_depth[col] {
+                            if col_same_leaf[col] >= 0 and last == col_same_leaf[col] and Tree.within_depth(qd, col_same_depth[col]) {
                                 out.push(col_same_biome[col])
                                 continue
                             }
                             let cached = col_low_leaf[col]
-                            if cached >= 0 and qd <= col_low_depth[col] {
+                            if cached >= 0 and Tree.within_depth(qd, col_low_depth[col]) {
                                 if last == cached {
                                     out.push(col_low_biome[col])
                                     continue
@@ -663,7 +765,7 @@ impl BiomeSource {
                                 fail Thrown { exception: "IllegalStateException", message: "No biome fits the climate target" }
                             }
                             let b = self.biomes.value[usize.wrap(found)]
-                            if qd <= root_lo4 and self.tree.value.leaf_depth_lo_eq(found, root_lo4) {
+                            if self.tree.value.wins_below(found, root_lo4, qd) and self.tree.value.can_fast_compare(t) {
                                 if col_same_leaf[col] < 0 {
                                     col_same_leaf[col] = found
                                     col_same_biome[col] = b
@@ -808,12 +910,12 @@ impl BiomeSource {
                                 let i = usize.wrap(gcol_i * ny + dy)
                                 let qd = quantize(depth[i])
                                 let same = col_same_leaf[lcol]
-                                if same >= 0 and last == same and qd <= col_same_depth[lcol] {
+                                if same >= 0 and last == same and Tree.within_depth(qd, col_same_depth[lcol]) {
                                     out.push(col_same_biome[lcol])
                                     continue
                                 }
                                 let cached = col_low_leaf[lcol]
-                                let low_hit = cached >= 0 and qd <= col_low_depth[lcol]
+                                let low_hit = cached >= 0 and Tree.within_depth(qd, col_low_depth[lcol])
                                 if low_hit and last == cached {
                                     out.push(col_low_biome[lcol])
                                     continue
@@ -863,7 +965,7 @@ impl BiomeSource {
                                     fail Thrown { exception: "IllegalStateException", message: "No biome fits the climate target" }
                                 }
                                 let b = self.biomes.value[usize.wrap(found)]
-                                if qd <= root_lo4 and self.tree.value.leaf_depth_lo_eq(found, root_lo4) {
+                                if self.tree.value.wins_below(found, root_lo4, qd) and (qd_ok or self.tree.value.can_fast_compare(Target { values: [qt[gcol], qh[gcol], qc[gcol], qe[gcol], qd, qw[gcol], 0] })) {
                                     if same < 0 {
                                         col_same_leaf[lcol] = found
                                         col_same_biome[lcol] = b

@@ -77,7 +77,7 @@ Rejestry wskazujesz za pomocą stałych `REGISTRY_*`. Uchwyt zwrócony przez `id
 | --- | --- | --- |
 | `id_resolve` | Uchwyt wpisu wyszukanego w rejestrze na podstawie identyfikatora z przestrzenią nazw, np. `minecraft:stone`. | `not_found` |
 | `id_name` | Identyfikator z przestrzenią nazw odpowiadający uchwytowi. | `bad_handle` |
-| `id_in_tag` | Czy wpis należy do danego tagu zgodnie z aktualnymi definicjami w paczkach danych. | `unsupported`, chyba że sprawdzasz blok podczas wywołania [dostawcy `"feature"`](worldgen.md#feature-types). |
+| `id_in_tag` | Czy wpis należy do danego tagu zgodnie z aktualnymi definicjami w paczkach danych. [Funkcja zwrotna `"feature"`](worldgen.md#feature-types) sprawdza tylko bloki, korzystając z migawki rejestru w miejscu rozmieszczenia. Jeśli tag tam nie istnieje, zwraca `0`. | `bad_handle` dla nieprawidłowego wpisu i `wrong_phase` podczas ładowania. W funkcji zwrotnej `"feature"` `unsupported` dla wpisów innych niż bloki. Poza nią `unsupported` dla `loot_table` i `dimension`, `bad_argument` dla nieprawidłowego identyfikatora tagu i `not_found` dla nieznanego tagu. |
 | `block_state_resolve` | Używany przez serwer identyfikator stanu bloku podanego w składni poleceń, np. `minecraft:oak_stairs[facing=east]`. Pominięte właściwości przyjmują wartości domyślne. | `not_found`, jeśli blok nie istnieje. `bad_argument`, jeśli nie można odczytać podanego tekstu. `wrong_phase` podczas wczytywania wtyczki, jeśli nie określono jeszcze stanów niestandardowego bloku. |
 | `block_state_name` | Stan bloku z wyszczególnieniem wszystkich właściwości, np. `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument`, jeśli identyfikator wykracza poza zakres stanów. |
 | `text_parse` | Komponent tekstowy w formacie NBT utworzony z tekstu ze znacznikami, np. `<green>Hi <bold>{name}`. Z tej funkcji korzysta `kit.Text.parse`. | `unsupported` w wątkach roboczych generujących świat. |
@@ -115,7 +115,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 }
 ```
 
-Już w trakcie wywołania widać wprowadzone w nim zmiany. Dotyczy to nowych pozycji graczy i bytów, ustawionych bloków, przywołanych i usuniętych bytów oraz zmian przedmiotów, trybów gry, zdolności, poziomu głodu i doświadczenia. Obrażenia, leczenie, efekty, dane bytów bloków i mapy wysokości widać dopiero w kolejnych wywołaniach. Host wprowadza zmiany po pomyślnym zakończeniu wywołania. Graczy przenosi na koniec ticka, wczytując przy tym docelowe chunki.
+Już w trakcie wywołania widać wprowadzone w nim zmiany. Dotyczy to nowych pozycji graczy i bytów, ustawionych bloków, przywołanych i usuniętych bytów oraz zmian przedmiotów, trybów gry, zdolności, poziomu głodu i doświadczenia. Obrażenia, leczenie, efekty, dane bytów bloków i mapy wysokości widać dopiero w kolejnych wywołaniach. W wywołaniu `whole_world` zapytania o wysokość uwzględniają jednak bloki ustawione wcześniej. Host wprowadza zmiany po pomyślnym zakończeniu wywołania. Graczy przenosi na koniec ticka, wczytując przy tym docelowe chunki.
 
 | Wywołanie | Wynik | Możliwe błędy |
 | --- | --- | --- |
