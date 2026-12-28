@@ -5,7 +5,8 @@ module test.support.kept_world
 import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS}
 import plugin.loader.{PluginHost, Settings}
 import plugin.storage_instance.{StorageFactory}
-import std.fs.{Kind, copy_dir_all, is_file, make_dir_all, walk, write_text}
+import std.bytes.{hex}
+import std.fs.{Kind, copy_dir_all, is_file, make_dir_all, remove_dir_all, walk, write_text}
 import std.http.server.{Server}
 import std.path.{join}
 import std.process.{Command, Stdio}
@@ -172,7 +173,8 @@ pub fn flushed_through_a_hang(dir: String, plugins: String) {
 /// Runs `program` in `startup` on a world that the plugin in `plugins` keeps. A block placed just
 /// before `restart` is there after it, and one placed just before an update, with the first, after
 /// that. With `guarded` the server has a supervisor, or on Windows a holder. Either way the process
-/// started here stays till the last server has stopped.
+/// started here stays till the last server has stopped. Unguarded, a start that's refused and one without the
+/// plugin's journals come after.
 pub fn kept_world_restarts(startup: String, plugins: String, guarded: bool, program: String) {
     let world = join(startup.copy(), "world")
     make_dir_all(world.copy())!
@@ -184,8 +186,10 @@ pub fn kept_world_restarts(startup: String, plugins: String, guarded: bool, prog
     var web = Server.listen(0)!
     // The server asks `web` for updates, which it does for a test only with `--hot-test`.
     let command = Command.new(exe).args(["--hot-test", "files"]).dir(startup.copy()).env("CALCITE_CI_ROLE", "server").env("CALCITE_UPDATER_TEST_PORT", "{web.port}")
+    let began = unsafe { Instant.now() }
     var console = Console { server: command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()! }
     console.hear(0, "Done (")
+    let started = unsafe { Instant.now() }.secs_since(began)
     console.enter(String("forceload add 0 0"))
     console.place("0 100 0")
 
@@ -207,4 +211,39 @@ pub fn kept_world_restarts(startup: String, plugins: String, guarded: bool, prog
         assert(entry.kind != Kind.File or not entry.path.ends_with(".mca"), "the plugin's world has a region file: {entry.path}")
         assert(entry.kind != Kind.File or not entry.path.contains("entities-provider-"), "a journal stayed behind: {entry.path}")
     }
+    if not guarded {
+        starts_refused(startup, exe, started)
+        starts_without_a_journal(startup, exe)
+    }
+}
+
+fn start_again(startup: String, exe: String, arguments: List<String>) -> Console {
+    let command = Command.new(exe).args(arguments).dir(startup).env("CALCITE_CI_ROLE", "server")
+    return Console { server: command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()! }
+}
+
+// A start that's given up once the plugin's stores are open, while the saver has yet to be given
+// `level.dat`, which their journals wait for (D2757). It ends at once, and doesn't wait for each store the
+// 30 seconds that its close may take. A start of this world took `started` seconds.
+fn starts_refused(startup: String, exe: String, started: f64) {
+    let began = unsafe { Instant.now() }
+    var console = start_again(startup, exe, ["--rng-reseed", "nonsense"])
+    let ended = console.end()
+    let took = unsafe { Instant.now() }.secs_since(began)
+    if ended.success() or not console.heard(0, "--rng-reseed takes a game time, not nonsense") { console.give_up("the start wasn't refused") }
+    if took > started + 20.0 { console.give_up("the refused start took {took} seconds, where one that runs took {started}") }
+}
+
+// The Overworld's journal can't be started, as a folder is where its file goes: the server runs, and its log
+// names the file.
+fn starts_without_a_journal(startup: String, exe: String) {
+    let file = "entities-provider-{hex("minecraft:overworld".to_bytes())}-1.bin"
+    let blocked = join(startup.copy(), "rescue/world/{file}.tmp")
+    make_dir_all(join(blocked.copy(), "held"))!
+    var console = start_again(startup, exe, [])
+    console.hear(0, "Done (")
+    console.hear(0, "Couldn't start the rescue journal")
+    if not console.lines.any(|line| line.contains("{file}: ")) { console.give_up("the log doesn't name {file}") }
+    remove_dir_all(blocked)!
+    console.stop()
 }
