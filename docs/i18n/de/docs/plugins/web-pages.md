@@ -65,6 +65,8 @@ Ein Programm, das eine Anfrage annimmt und die Verbindung ohne Antwort schließt
 
 Dasselbe gilt für Besucher, die kommen, wenn bereits so viele Verbindungen bestehen wie möglich. Ein `EventSource` in einer Seite gibt nach einem 503 endgültig auf. Lass die Seite daher nach ein paar Sekunden einen neuen öffnen.
 
+Antwortet ein Programm mit einem Statuscode außerhalb von 100 bis 599, erhält der Besucher stattdessen einen 502.
+
 [Ressourcenpakete](resource-packs.md) laufen über denselben Port und haben Vorrang. Sie werden über ihren SHA-1 abgerufen und kommen den Seiten daher nicht in die Quere.
 
 ## Was das Programm erhält {#what-the-program-gets}

@@ -1,11 +1,11 @@
 ---
-title: Playing with friends
-description: Let others join your server from the same network or over the internet, and what to check when they can't.
+title: Hosting a server for friends
+description: Host a Minecraft server on your own computer and let friends join, on the same Wi-Fi or over the internet with port forwarding, and what to check when they can't.
 ---
 
-# Playing with friends
+# Hosting a server for friends
 
-A server on your own computer can be joined from that computer at `localhost`. Others need its address, and a way through the firewall and the router. Everyone needs Minecraft: Java Edition in the version the server's start shows. If your server has another `server-port` than 25565, use that one in the steps here, and put it after the address, as in `192.168.1.20:25570`.
+You can run a Minecraft server on your own computer and play on it with friends. [Getting started](start.md) says how to install it. You join from the same computer at `localhost`. Others need its address, and a way through the firewall and the router. Everyone needs Minecraft: Java Edition in the version the server's start shows. If your server has another `server-port` than 25565, use that one in the steps here, and put it after the address, as in `192.168.1.20:25570`.
 
 ## On the same network
 

@@ -27,15 +27,15 @@ module plugin.async_io
 
 import plugin.abi_v1.{
     AbiHandle, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_ENTRIES, FILE_OP_LIST, FILE_OP_READ, HANDLE_ASYNC_OP,
-    PACK_SOURCE_ENTRIES, PACK_SOURCE_FILE, PACK_SOURCE_FOLDER, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET,
+    PACK_SOURCE_BUNDLE, PACK_SOURCE_FILE, PACK_SOURCE_FOLDER, PACK_SOURCE_ZIP, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET,
     STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING,
     STATUS_STALE_HANDLE,
 }
-import plugin.bundle.{device_name}
+import plugin.bundle.{Artifact, BUNDLE_MAX, ExtractError, Kind as ArtifactKind, device_name, read_entry, reopen}
 import plugin.db_copy.{Copier, CopyAsk, CopyEnd, DATABASE}
 import plugin.local_sql.{Database, MAX_PARAMS, MAX_STATEMENT, asks_wal, use_wal}
 import plugin.manifest.{id_problem}
-import plugin.packs.{MAX_PACK, Pack, PackTable, make_pack, named, plain_file_name, published, read_published, valid_pack_name}
+import plugin.packs.{MAX_PACK, Pack, PackTable, make_pack, named, plain_file_name, published, read_published, read_zip, valid_pack_name}
 import server.link.{Link, PlayerFileTape}
 import protocol.wire.{DecodeError, Reader, Writer}
 import std.bytes.{hex}
@@ -569,8 +569,9 @@ enum Live {
 enum Job {
     File(u64, u32, String, String, List<u8>, Receiver<bool>)
     Sql(u64, String, String, List<Value>, Receiver<bool>)
-    // What to make the pack from, the plugin's folder, the path or bytes, and where its copy goes.
-    Pack(u64, u32, String, List<u8>, String, Receiver<bool>)
+    // What to make the pack from, the plugin's folder, what it was loaded from, the path or bytes,
+    // and where its copy goes.
+    Pack(u64, u32, String, Artifact?, List<u8>, String, Receiver<bool>)
     // Copies of packs that are no longer up.
     Discard(List<String>)
     CloseDb(String)
@@ -630,9 +631,9 @@ impl Task for Worker {
                 },
                 Job.CopyDb(file, to, back) => copies.add(file, to, back),
                 Job.StopCopies => copies.stop(),
-                Job.Pack(h, source, root, data, to, cancel) => {
+                Job.Pack(h, source, root, from, data, to, cancel) => {
                     var signal = cancel
-                    me.back.send((h, if signal.next() == none { pack_job(source, root, data, to) } else { List<u8>() }))
+                    me.back.send((h, if signal.next() == none { pack_job(source, root, from, data, to) } else { List<u8>() }))
                 },
                 Job.Discard(files) => {
                     // One that's still being read may have to wait for the folder to go.
@@ -1338,7 +1339,39 @@ fn entries_of(folder: String) -> List<String> ! FsError {
     return lines
 }
 
-fn pack_job(source: u32, root: String, data: List<u8>, to: String) -> List<u8> {
+// The finished zip `rel` in the `assets/` of the plugin loaded from `a`.
+fn bundled(a: Artifact?, rel: String) -> List<u8> ! String {
+    let from = a else fail "file not found: the plugin has no files of its own here"
+    match from.kind {
+        ArtifactKind.Bundle => {
+            let name = "assets/{rel}"
+            if not from.assets.contains(name) { fail "file not found: {name} isn't in the plugin's bundle" }
+            let archive = match reopen(from, BUNDLE_MAX) {
+                ok(z) => z,
+                err(ExtractError.Changed) => fail "the plugin's bundle has changed since it was loaded",
+                err(ExtractError.Failed(e)) => fail e,
+            }
+            return try read_entry(archive, name)
+        },
+        ArtifactKind.Source => {
+            let at = sandboxed(path.join(from.path.copy(), "assets"), rel) else fail "path outside the plugin's assets"
+            return try read_zip(at)
+        },
+        _ => fail "file not found: the plugin is a loose library, so it has no assets",
+    }
+}
+
+fn pack_job(source: u32, root: String, from: Artifact?, data: List<u8>, to: String) -> List<u8> {
+    if source == PACK_SOURCE_BUNDLE {
+        let bytes = match bundled(from, String.from_utf8(data.copy()) ?? String()) {
+            ok(b) => b,
+            err(why) => return failure(why),
+        }
+        return match make_pack(PACK_SOURCE_ZIP, String(), bytes, to) {
+            ok((hash, size)) => published(hash, size),
+            err(why) => failure(why),
+        }
+    }
     var disk = String()
     if source == PACK_SOURCE_FILE or source == PACK_SOURCE_FOLDER {
         let files = sandboxed(root, String("files")) else return failure(String("path outside plugin folder"))
@@ -1434,7 +1467,7 @@ enum Ask {
     Socket(u64, String, u32, u32, String)
     Send(String, u64, List<u8>)
     Cancel(String, u64)
-    Pack(u64, String, u32, String, String, u32, List<u8>)
+    Pack(u64, String, u32, String, String, u32, List<u8>, u64)
     // One that's refused, as those that wait hold too much, without what it was to be made from.
     BigPack(u64, String, u32, String, String)
     Withdraw(String, String)
@@ -1576,8 +1609,8 @@ impl IoQueue {
     pub fn pack_bytes_of(self, plugin: String) -> u64 {
         var n = self.prior_pack_bytes
         for ask in self.asks {
-            if let Ask.Pack(_, owner, _, _, _, _, data) = ask {
-                if owner == plugin { n += u64(data.len()) }
+            if let Ask.Pack(_, owner, _, _, _, _, _, size) = ask {
+                if owner == plugin { n += size }
             }
         }
         return n
@@ -1593,7 +1626,7 @@ impl IoQueue {
             Ask.Socket(_, p, _, _, _) => p != plugin,
             Ask.Send(p, _, _) => p != plugin,
             Ask.Cancel(p, _) => p != plugin,
-            Ask.Pack(_, p, _, _, _, _, _) => p != plugin,
+            Ask.Pack(_, p, _, _, _, _, _, _) => p != plugin,
             Ask.BigPack(_, p, _, _, _) => p != plugin,
             Ask.Withdraw(p, _) => p != plugin,
         })
@@ -1633,6 +1666,8 @@ pub struct AsyncIo {
     pub lost: SortedMap<u64, (String, usize)> = SortedMap<u64, (String, usize)>()
     /// The resource packs the plugins have up.
     pub packs: PackTable = PackTable {}
+    // What each plugin was loaded from, for the packs in its `assets/`.
+    origins: Map<String, Artifact> = Map<String, Artifact>()
     // Tests only: the roots the driver's HTTPS requests trust in place of the system's.
     trust: List<String> = []
 }
@@ -1642,6 +1677,20 @@ impl AsyncIo {
     /// nothing outside: results come from the input log.
     pub fn new(plugins: own String, replays: bool) -> AsyncIo {
         return AsyncIo { plugins: plugins, ops: SortedMap<u64, Op>(), count: 0, replays: replays, to: none, finished: [] }
+    }
+
+    /// Notes what `plugin` is loaded from, before its `on_load` runs, or none where it's gone.
+    pub fn comes_from(mut self, plugin: String, a: Artifact?) {
+        if let from = a {
+            self.origins.insert(plugin.copy(), from.copy())
+        } else {
+            _ = self.origins.remove(plugin.copy())
+        }
+    }
+
+    /// What `plugin` was loaded from.
+    pub fn origin(self, plugin: String) -> Artifact? {
+        return if let a = self.origins.find(plugin) { some(a.copy()) } else { none }
     }
 
     /// Tests only: queue a pause before the next file or SQL job, until the caller signals.
@@ -1784,11 +1833,12 @@ impl AsyncIo {
             },
             Submission.Pack(source, data) => {
                 let root = self.folder(self.ops[h].plugin)
+                let from = if source == PACK_SOURCE_BUNDLE { self.origin(self.ops[h].plugin) } else { none }
                 let file = self.packs.file_for(h)
                 let cancel = Receiver<bool>()
                 self.ops[h].cancel = some(cancel.sender())
                 self.ops[h].pack_file = file.copy()
-                self.tell(Command.MakePack(h, Job.Pack(h, source, root, data, file.copy(), cancel), file))
+                self.tell(Command.MakePack(h, Job.Pack(h, source, root, from, data, file.copy(), cancel), file))
             },
             Submission.Withdraw(_, _) => {},
         }
@@ -1961,11 +2011,11 @@ impl AsyncIo {
 
     /// `resource_pack_publish`: as `http`, for a pack made from `source` and `data`.
     pub fn publish(mut self, queue: mut IoQueue?, plugin: String, name: String, source: u32, data: List<u8>, file_name: String, callback: u32) -> (i32, u64) {
-        if not valid_pack_name(name) or source > PACK_SOURCE_ENTRIES or u64(data.len()) > MAX_PACK {
+        if not valid_pack_name(name) or source > PACK_SOURCE_BUNDLE or u64(data.len()) > MAX_PACK {
             return (STATUS_BAD_ARGUMENT, 0)
         }
         if id_problem(plugin) != none { return (STATUS_DENIED, 0) }
-        if source == PACK_SOURCE_FILE or source == PACK_SOURCE_FOLDER {
+        if source == PACK_SOURCE_FILE or source == PACK_SOURCE_FOLDER or source == PACK_SOURCE_BUNDLE {
             let rel = String.from_utf8(data.copy()) else return (STATUS_BAD_ARGUMENT, 0)
             if not valid_relative(rel) { return (STATUS_DENIED, 0) }
         }
@@ -1980,8 +2030,9 @@ impl AsyncIo {
         if let q = mut queue {
             let h = self.reserve_handle(mut q) else return (STATUS_DENIED, 0)
             q.note(plugin, h)
-            let waiting = self.pack_bytes_of(plugin) + q.pack_bytes_of(plugin) + u64(data.len())
-            q.asks.push(if waiting > MAX_PACK_WAITING { Ask.BigPack(h, plugin.copy(), callback, name.copy(), shown) } else { Ask.Pack(h, plugin.copy(), callback, name.copy(), shown, source, data.copy()) })
+            let size = self.pack_size(plugin, source, data)
+            let waiting = self.pack_bytes_of(plugin) + q.pack_bytes_of(plugin) + size
+            q.asks.push(if waiting > MAX_PACK_WAITING { Ask.BigPack(h, plugin.copy(), callback, name.copy(), shown) } else { Ask.Pack(h, plugin.copy(), callback, name.copy(), shown, source, data.copy(), size) })
             return (STATUS_OK, h)
         }
         let h = self.mint() else return (STATUS_DENIED, 0)
@@ -2009,6 +2060,18 @@ impl AsyncIo {
         var gone = files
         gone.retain(|f| not f.is_empty())
         if not gone.is_empty() { self.tell(Command.Discard(gone)) }
+    }
+
+    // The bytes a pack made from `source` and `data` counts for while it waits: a bundle's file has
+    // its own size, which the server knows from the load, so nothing is asked of the disk here.
+    fn pack_size(self, plugin: String, source: u32, data: List<u8>) -> u64 {
+        if source == PACK_SOURCE_BUNDLE {
+            if let a = self.origins.find(plugin) {
+                let name = "assets/{String.from_utf8(data.copy()) ?? String()}"
+                if let i = a.assets.position(|n| n == name) { return a.asset_sizes[i] }
+            }
+        }
+        return u64(data.len())
     }
 
     // The bytes of `plugin`'s packs that wait to be made.
@@ -2373,6 +2436,7 @@ impl AsyncIo {
         self.forget_staged(plugin)
         _ = self.deferred.remove(plugin.copy())
         self.take_packs(plugin, String())
+        self.comes_from(plugin, none)
         if id_problem(plugin) != none {
             return
         }
@@ -2433,7 +2497,7 @@ impl AsyncIo {
                 },
                 Ask.Send(plugin, h, data) => self.write(plugin, h, data),
                 Ask.Cancel(plugin, h) => self.stop_op(plugin, h),
-                Ask.Pack(h, plugin, cb, name, file_name, source, data) => {
+                Ask.Pack(h, plugin, cb, name, file_name, source, data, _) => {
                     if self.ops.contains(h) {
                         continue
                     }
@@ -2486,13 +2550,14 @@ impl AsyncIo {
     }
 
     fn start_pack(mut self, h: u64, plugin: String, callback: u32, name: String, file_name: String, source: u32, data: List<u8>) {
-        if self.pack_bytes_of(plugin) + u64(data.len()) > MAX_PACK_WAITING {
+        let size = self.pack_size(plugin, source, data)
+        if self.pack_bytes_of(plugin) + size > MAX_PACK_WAITING {
             self.refuse_pack(h, plugin, callback, name, file_name)
             return
         }
         self.add(h, plugin, callback, false)
         self.ops[h].pack = some((name.copy(), file_name.copy()))
-        self.ops[h].pack_bytes = u64(data.len())
+        self.ops[h].pack_bytes = size
         self.submit(h, Submission.Pack(source, data.copy()))
     }
 

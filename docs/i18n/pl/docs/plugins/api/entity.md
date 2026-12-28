@@ -224,7 +224,7 @@ Wynik: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Po jednej migawce na
 
 ## mob_navigate
 
-W wywołaniu `mob_ai` w fazie `act` lub w metodzie `start`, `stop` albo `tick` zadania nakazuje aktywnemu mobowi dojść do wskazanego punktu tak jak metoda `moveTo` zadania. System nawigacji moba wyznacza trasę i prowadzi go do celu. Funkcja zwraca `wrong_phase` w `sense`, `can_use` i `can_continue`, a `denied` w innych kontekstach lub dla innego moba.
+Nakazuje mobowi dojść do wskazanego punktu tak jak metoda `moveTo` zadania. System nawigacji moba wyznacza trasę i prowadzi go do celu. W fazie `act` wywołania `mob_ai` oraz w metodach `start`, `stop` i `tick` zadania przyjmuje tylko aktywnego moba, a dla innego zwraca `denied`. W `sense`, `can_use` i `can_continue` zwraca `wrong_phase`. Hosty od wersji 1.45 przyjmują tę funkcję także w innych wywołaniach regionu, dla dowolnego moba w regionie. Mob wykonuje polecenie raz, gdy następnym razem podejmuje decyzje. W takich wywołaniach funkcja zwraca `unsupported` dla bytu, który nie jest mobem, oraz dla smoka Endu i manekina, a także dla moba, który nie chodzi po ścieżkach: szlamu, kostki magmy, siarkowego sześcianu, ghasta, szczęśliwego ghasta, fantoma, vexa, nietoperza, kałamarnicy, świecącej kałamarnicy i shulkera. Starsze hosty zwracają `denied`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -236,7 +236,7 @@ int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | Aktywny mob. |
+| `entity` | [`handle:entity`](README.md#handles) | Mob w tym regionie. |
 | `to` | [`layout:Vec3`](types.md#vec3) | Punkt docelowy o skończonych współrzędnych, do 30,000,000 bloków w poziomie i ze współrzędną y od -4,096 do 4,096. |
 | `speed` | `f64` | Modyfikator prędkości będący liczbą skończoną od 0 do 10 włącznie. Wartość 1 oznacza zwykłą prędkość chodzenia moba. |
 
@@ -244,7 +244,7 @@ W razie powodzenia zwraca 0.
 
 ## mob_stop
 
-W wywołaniu `mob_ai` w fazie `act` lub w metodzie `start`, `stop` albo `tick` zadania nakazuje aktywnemu mobowi porzucić wyznaczoną trasę. Funkcja zwraca `wrong_phase` w `sense`, `can_use` i `can_continue`, a `denied` w innych kontekstach lub dla innego moba.
+Nakazuje mobowi porzucić wyznaczoną trasę. W fazie `act` wywołania `mob_ai` oraz w metodach `start`, `stop` i `tick` zadania przyjmuje tylko aktywnego moba, a dla innego zwraca `denied`. W `sense`, `can_use` i `can_continue` zwraca `wrong_phase`. Hosty od wersji 1.45 przyjmują tę funkcję także w innych wywołaniach regionu, dla dowolnego moba w regionie. Mob wykonuje polecenie raz, gdy następnym razem podejmuje decyzje. W takich wywołaniach funkcja zwraca `unsupported` dla bytu, który nie jest mobem, oraz dla smoka Endu i manekina. Starsze hosty zwracają `denied`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -256,13 +256,13 @@ int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity);
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | Aktywny mob. |
+| `entity` | [`handle:entity`](README.md#handles) | Mob w tym regionie. |
 
 W razie powodzenia zwraca 0.
 
 ## mob_look_at
 
-W wywołaniu `mob_ai` w fazie `act` lub w metodzie `start`, `stop` albo `tick` zadania nakazuje aktywnemu mobowi obrócić głowę w stronę wskazanego punktu ze zwykłą dla niego prędkością. Funkcja zwraca `wrong_phase` w `sense`, `can_use` i `can_continue`, a `denied` w innych kontekstach lub dla innego moba.
+Nakazuje mobowi obrócić głowę w stronę wskazanego punktu ze zwykłą dla niego prędkością. W fazie `act` wywołania `mob_ai` oraz w metodach `start`, `stop` i `tick` zadania przyjmuje tylko aktywnego moba, a dla innego zwraca `denied`. W `sense`, `can_use` i `can_continue` zwraca `wrong_phase`. Hosty od wersji 1.45 przyjmują tę funkcję także w innych wywołaniach regionu, dla dowolnego moba w regionie. Mob wykonuje polecenie raz, gdy następnym razem podejmuje decyzje. W takich wywołaniach funkcja zwraca `unsupported` dla bytu, który nie jest mobem, oraz dla smoka Endu i manekina. Starsze hosty zwracają `denied`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -274,14 +274,14 @@ int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | Aktywny mob. |
+| `entity` | [`handle:entity`](README.md#handles) | Mob w tym regionie. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Punkt o skończonych współrzędnych, do 30,000,000 bloków w poziomie i 20,000,000 bloków w górę lub w dół. |
 
 W razie powodzenia zwraca 0.
 
 ## mob_set_target
 
-W wywołaniu `mob_ai` w fazie `act` lub w metodzie `start`, `stop` albo `tick` zadania nakazuje aktywnemu mobowi obrać cel tak jak w zadaniu wyboru celu albo porzucić bieżący cel. Jeśli mob nie może zaatakować wskazanego bytu, pozostaje bez celu. Dotyczy to martwego bytu, gracza w trybie kreatywnym lub obserwatora, ghasta, bytu, którego nie zaatakuje żelazny golem, oraz właściciela oswojonego moba. Mob mający właściciela może obrać za cel tylko taki byt, jaki wybrałby oswojony wilk w obronie właściciela. Wyklucza to samego właściciela, creepera, ghasta, oswojonego wilka tego samego właściciela, inne oswojone zwierzęta, w tym oswojone konie, oraz graczy, którym właściciel nie może zadać obrażeń. Gdy właściciel jest offline, mob nie może obrać za cel żadnego gracza. Wskazanie niedozwolonego celu nadal zwraca `ok` i pozostawia moba bez celu. Tak jak w podstawowej wersji gry, creeper zachowuje dotychczasowy cel, jeśli otrzyma polecenie obrania kozy za cel. Funkcja zwraca `wrong_phase` w `sense`, `can_use` i `can_continue`, a `denied` w innych kontekstach lub dla innego moba.
+Nakazuje mobowi obrać cel tak jak w zadaniu wyboru celu albo porzucić bieżący cel. Jeśli mob nie może zaatakować wskazanego bytu, pozostaje bez celu. Dotyczy to martwego bytu, gracza w trybie kreatywnym lub obserwatora, ghasta, bytu, którego nie zaatakuje żelazny golem, oraz właściciela oswojonego moba. Mob mający właściciela może obrać za cel tylko taki byt, jaki wybrałby oswojony wilk w obronie właściciela. Wyklucza to samego właściciela, creepera, ghasta, oswojonego wilka tego samego właściciela, inne oswojone zwierzęta, w tym oswojone konie, oraz graczy, którym właściciel nie może zadać obrażeń. Gdy właściciel jest offline, mob nie może obrać za cel żadnego gracza. Wskazanie niedozwolonego celu nadal zwraca `ok` i pozostawia moba bez celu. Tak jak w podstawowej wersji gry, creeper zachowuje dotychczasowy cel, jeśli otrzyma polecenie obrania kozy za cel. W fazie `act` wywołania `mob_ai` oraz w metodach `start`, `stop` i `tick` zadania przyjmuje tylko aktywnego moba, a dla innego zwraca `denied`. W `sense`, `can_use` i `can_continue` zwraca `wrong_phase`. Hosty od wersji 1.45 przyjmują tę funkcję także w innych wywołaniach regionu, dla dowolnego moba w regionie. Mob wykonuje polecenie raz, gdy następnym razem podejmuje decyzje. W takich wywołaniach funkcja zwraca `unsupported` dla bytu, który nie jest mobem, oraz dla smoka Endu i manekina. Starsze hosty zwracają `denied`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -293,14 +293,14 @@ int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | Aktywny mob. |
+| `entity` | [`handle:entity`](README.md#handles) | Mob w tym regionie. |
 | `target` | [`handle:entity`](README.md#handles) | Inny mob lub gracz w tym samym regionie albo null, aby usunąć cel. Może to być uchwyt null. |
 
 W razie powodzenia zwraca 0.
 
 ## mob_attack
 
-W wywołaniu `mob_ai` w fazie `act` lub w metodzie `start`, `stop` albo `tick` zadania nakazuje aktywnemu mobowi zaatakować byt tak jak w zadaniu walki wręcz. Podczas podejmowania decyzji mob wykonuje zamach i atakuje, jeśli widzi byt i ma go w zasięgu. Nie trafia bytów, których nie mógłby obrać za cel przez `mob_set_target`, np. martwych bytów lub graczy w trybie kreatywnym, ani bytów poza zasięgiem lub polem widzenia. Funkcja nadal zwraca wtedy `ok`. Gra nie narzuca odstępu między ciosami, więc ustala go wtyczka. Mob mający właściciela uderza tylko te byty, które mógłby obrać za cel przez `mob_set_target`. Jeśli wtyczka przejęła obsługę typu oswojonego wilka, obrażenia zadane przez wilka nie są zaliczane jego właścicielowi. Mob, który ma określoną wartość obrażeń od ataku, ale w podstawowej wersji gry nie walczy wręcz, np. strażnik, przywoływacz, iluzjoner, wiedźma, wither, papuga lub królik, zadaje obrażenia równe tej wartości. Obrażenia zadawane przez szlam i kostkę magmy zależą od ich rozmiaru. Creeper wykonuje zamach bez zadawania obrażeń. Funkcja zwraca `unsupported` dla moba, którego typ nie ma określonych obrażeń od ataku, np. krowy lub konia, oraz dla najmniejszego szlamu, który nie zadaje obrażeń. Zwraca `wrong_phase` w `sense`, `can_use` i `can_continue`, a `denied` w innych kontekstach lub dla innego moba.
+Nakazuje mobowi zaatakować byt tak jak w zadaniu walki wręcz. Podczas podejmowania decyzji mob wykonuje zamach i atakuje, jeśli widzi byt i ma go w zasięgu. Nie trafia bytów, których nie mógłby obrać za cel przez `mob_set_target`, np. martwych bytów lub graczy w trybie kreatywnym, ani bytów poza zasięgiem lub polem widzenia. Funkcja nadal zwraca wtedy `ok`. Gra nie narzuca odstępu między ciosami, więc ustala go wtyczka. Mob mający właściciela uderza tylko te byty, które mógłby obrać za cel przez `mob_set_target`. Jeśli wtyczka przejęła obsługę typu oswojonego wilka, obrażenia zadane przez wilka nie są zaliczane jego właścicielowi. Mob, który ma określoną wartość obrażeń od ataku, ale w podstawowej wersji gry nie walczy wręcz, np. strażnik, przywoływacz, iluzjoner, wiedźma, wither, papuga lub królik, zadaje obrażenia równe tej wartości. Obrażenia zadawane przez szlam i kostkę magmy zależą od ich rozmiaru. Creeper wykonuje zamach bez zadawania obrażeń. Funkcja zwraca `unsupported` dla moba, którego typ nie ma określonych obrażeń od ataku, np. krowy lub konia, oraz dla najmniejszego szlamu, który nie zadaje obrażeń. W fazie `act` wywołania `mob_ai` oraz w metodach `start`, `stop` i `tick` zadania przyjmuje tylko aktywnego moba, a dla innego zwraca `denied`. W `sense`, `can_use` i `can_continue` zwraca `wrong_phase`. Hosty od wersji 1.45 przyjmują tę funkcję także w innych wywołaniach regionu, dla dowolnego moba w regionie. Mob wykonuje polecenie raz, gdy następnym razem podejmuje decyzje. W takich wywołaniach funkcja zwraca `unsupported` dla bytu, który nie jest mobem, oraz dla smoka Endu i manekina. Starsze hosty zwracają `denied`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -312,7 +312,7 @@ int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | Aktywny mob. |
+| `entity` | [`handle:entity`](README.md#handles) | Mob w tym regionie. |
 | `target` | [`handle:entity`](README.md#handles) | Inny mob lub gracz w tym samym regionie. |
 
 W razie powodzenia zwraca 0.
@@ -371,3 +371,40 @@ int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 | `uuid` | [`layout:Uuid`](types.md#uuid) | Identyfikator UUID. |
 
 Wynik: [`handle:entity`](README.md#handles). Byt.
+
+## entity_filter
+
+Tworzy filtr bytów podczas ładowania wtyczki lub wyszukuje filtr utworzony wtedy z tego samego `spec`. Byt musi spełniać warunek każdego podanego klucza. `types` to lista ID typów bytów, z których wystarczy dowolny. `type_tag` to tag typów bytów bez znaku `#`. `category` to kategoria mobów, np. `monster`, `creature` lub `misc`. Bez kluczy filtr przepuszcza każdy byt. ID bez przestrzeni nazw dotyczą podstawowej wersji gry. Typ lub tag, którego serwer nie ma, do niczego nie pasuje i jest raz odnotowywany w dzienniku. Tagi są ponownie odczytywane po `/reload`. Funkcja zwraca `bad_argument` dla nieznanego klucza lub kategorii, `budget_exceeded` po przekroczeniu 64 filtrów w jednej wtyczce, a po zakończeniu ładowania `not_found` dla filtra, którego wtyczka nie utworzyła. Filtr innej wtyczki powoduje błąd `stale_handle`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 438 | 1.43 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `spec` | `bytes` | Tag złożony NBT z warunkami filtra. Wszystkie pola `types`, `type_tag` i `category` są opcjonalne. |
+
+Wynik: [`handle:filter`](README.md#handles). Filtr. Ten sam `spec` zawsze daje ten sam filtr.
+
+## entity_matches
+
+Informuje, czy byt, w tym gracz, spełnia warunki filtra.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 440 | 1.43 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt w tym regionie. |
+| `filter` | [`handle:filter`](README.md#handles) | Filtr należący do tej wtyczki. |
+
+Wynik: `bool`. Czy byt spełnia warunki.

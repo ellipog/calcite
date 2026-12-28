@@ -41,13 +41,13 @@ import world.damage.{Damage, DamageTypes}
 import world.entity_data.{Value}
 import world.entity_facts.{path_block_tag_blocks, path_block_tag_names, path_fluid_tag_fluids, path_fluid_tag_names}
 import world.experience_orb.{Follower, Mask}
-import world.goals.{FLAG_LOOK, FLAG_MOVE, Goal, GoalSelector, Kin, Looker, Melee, Sensing, TEMPT_COW, TEMPT_HORSE_FOOD, TEMPT_LLAMA_FOOD, TEMPT_NAUTILUS_BUCKET_FOOD, TEMPT_NAUTILUS_TAMING, TEMPT_PIG, TEMPT_RABBIT_FOOD, Temptations, nearest_avoided, nearest_enemy, nearest_player, sees}
+import world.goals.{PlayerOrder, player_choices, nearest_player_in, nearest_avoided_in, FLAG_LOOK, FLAG_MOVE, Goal, GoalSelector, Kin, Looker, Melee, Sensing, TEMPT_COW, TEMPT_HORSE_FOOD, TEMPT_LLAMA_FOOD, TEMPT_NAUTILUS_BUCKET_FOOD, TEMPT_NAUTILUS_TAMING, TEMPT_PIG, TEMPT_RABBIT_FOOD, Temptations, nearest_avoided, nearest_enemy, nearest_player, sees}
 import world.inside.{Rain, GatewayExit, Gateways}
 import world.entities.{Entities, Stabber}
 import world.living.{Kinetic, KineticCondition, LivingFacts, Reach, Shown, StabDue, Ward, after_absorb, Warding}
 import world.loot.{LootParams}
 import math.mth.{RAD_TO_DEG, table_atan2}
-import world.mob.{COW, CREEPER, DOLPHIN, ENDERMAN, GOAT, HORSE, INTERACT_PASS, INTERACT_SERVER, INTERACT_SUCCESS, IRON_GOLEM, MONSTER_OWN, Mob, MobLight, OWN, PIG, PIGLIN, SHEEP, SILVERFISH, SKELETON, SLIME, SPIDER, TURTLE, VILLAGER, WITCH, WOLF, ZOGLIN, ZOMBIE}
+import world.mob.{WakeCtx, COW, CREEPER, DOLPHIN, ENDERMAN, GOAT, HORSE, INTERACT_PASS, INTERACT_SERVER, INTERACT_SUCCESS, IRON_GOLEM, MONSTER_OWN, Mob, MobLight, OWN, PIG, PIGLIN, SHEEP, SILVERFISH, SKELETON, SLIME, SPIDER, TURTLE, VILLAGER, WITCH, WOLF, ZOGLIN, ZOMBIE}
 import world.brain.{MEMORY_ATTACK_TARGET, MEMORY_NEAREST_VISIBLE_PLAYER, MEMORY_TEMPTING_PLAYER, Memo, Near, PLAYER}
 import world.movement.{Mover, MovementStates}
 import world.navigation.{NavLevel, SentBlock}
@@ -376,6 +376,113 @@ fn nearest(s: Setup) {
     check(found == some(5), "of two in sight, the nearer isn't the one found")
     check(sensing.known(1) == some(false) and sensing.known(4) == some(true) and sensing.known(2) == none, "sensing didn't keep what it saw")
     println("nearest: the nearest player in sight, {found}")
+}
+
+// The right-hand player wins a tie even though the left-hand one comes first in X order.
+fn ordered_players(s: Setup) {
+    let stone = default_of(s.f, "minecraft:stone")
+    let who = Looker { id: 99, kind: ZOMBIE, x: 0.5, y: 1.0, z: 0.5, eye_y: 2.3, mover: Mover { y: 1.0, fall: 0.0 } }
+    let area = Aabb { min_x: -8.0, min_y: 0.0, min_z: -8.0, max_x: 8.0, max_y: 4.0, max_z: 8.0 }
+    var players = List<Follower>()
+    for (i, x) in [5.5, -4.5, 0.5, 1.5, 9.5, 500.0, -500.0, 100.0, -200.0, 201.0, 300.0, -400.0, 420.0, 310.0].enumerate() {
+        var p = enemy(i32.wrap(i) + 1, x, 0.5, false)
+        p.spectator = i == 2
+        p.dead = i == 3
+        if i == 4 {
+            p.masks = [Mask { types: [ZOMBIE], visibility: 2.0 }]
+            p.tempts = TEMPT_COW
+        }
+        players.push(p)
+    }
+    var nearby = players.copy()
+    nearby[4].masks = []
+    nearby[3].y = who.y + 6.0
+    nearby[4].x = who.x + 3.0
+    nearby[4].z = who.z + 4.0
+    nearby[5].x = who.x
+    nearby[5].z = who.z - 5.01
+    let choices = player_choices(some(Shared(PlayerOrder.build(nearby))), nearby.len(), who, 5.0)
+    assert(choices.count == 3 and choices.at(0) == 0 and choices.at(1) == 1 and choices.at(2) == 4)
+    let order = some(Shared(PlayerOrder.build(players)))
+    for wall in [false, true] {
+        let w = World { set: if wall { [(3, 2, 0, stone)] } else { [] }, ground: stone }
+        for bit in [0u64, TEMPT_COW, TEMPT_PIG] {
+            var plain = Sensing()
+            var indexed = Sensing()
+            let want = nearest_player(s.m, s.f, w, mut plain, who, players, 5.0, who.y, true, bit)
+            let got = nearest_player_in(s.m, s.f, w, mut indexed, who, players, 5.0, who.y, true, bit, order)
+            assert(want == got, "wall={wall}, temptation={bit}: {got} instead of {want}")
+            if not wall and bit == 0 { assert(got == some(1)) }
+            if not wall and bit == TEMPT_COW { assert(got == some(5)) }
+            for p in players { assert(plain.known(p.id) == indexed.known(p.id)) }
+        }
+        var plain = Sensing()
+        var indexed = Sensing()
+        let want = nearest_avoided(s.m, s.f, w, mut plain, who, players, 5.0, area, false)
+        let got = nearest_avoided_in(s.m, s.f, w, mut indexed, who, players, 5.0, area, false, none, order)
+        assert(want == got)
+        for p in players { assert(plain.known(p.id) == indexed.known(p.id)) }
+    }
+}
+
+// `Mob.tick` with the players' order given, as the mobs' list gives it.
+fn tick_ordered(s: Setup, a: mut Mob, w: mut World, cache: mut PathTypeCache, players: List<Follower>) {
+    w.time += 1
+    var sounds = List<EntitySound>()
+    var rows = false
+    var ctx = WakeCtx<World, bool> { cache: cache.copy(), destroy_on_leave: false, leave_bed: none, player_order: some(Shared(PlayerOrder.build(players))) }
+    _ = a.tick_start(s.lf, s.f, s.m, w, -64, mut sounds)
+    _ = a.tick_using_to_air(s.lf, s.f, s.m, s.t, mut w, Items {}, players, -64, false, mut sounds, mut rows, mut ctx)
+    a.tick_using_on(s.lf, s.f, s.m, mut w, Items {}, players, -64, mut sounds, mut rows, mut ctx)
+    let entered = a.tick_thinking_on(s.lf, s.f, s.m, mut w, Items {}, players, -64, mut sounds, mut rows, mut ctx)
+    while a.tick_rest(entered, s.lf, s.f, s.m, s.t, mut w, Items {}, players, -64, false, mut sounds, mut rows, mut ctx) {}
+    a.tick_end(sounds.len())
+    cache = ctx.cache
+}
+
+// A mob among 14 players, near ones and far ones, does the same with the players' order as without
+// it: whom it's after, where it goes and looks, and each random it draws.
+fn ordered_ticks(s: Setup) {
+    let stone = default_of(s.f, "minecraft:stone")
+    var players = List<Follower>()
+    for (i, x) in [500.0, 9.5, -7.5, 40.0, -300.0, 8.5, 30.0, -36.0, 200.0, 12.5, -45.0, 60.0, -12.5, 310.0].enumerate() {
+        var p = enemy(i32.wrap(i) + 1, x, f64(i32.wrap(i % 5)) * 2.0 - 3.5, i == 6)
+        p.tempts = if i % 4 == 1 { TEMPT_COW } else { 0u64 }
+        players.push(p)
+    }
+    for (species, name) in [(ZOMBIE, "zombie"), (SPIDER, "spider"), (COW, "cow")] {
+        var plain = mob(s, species, name, 0.5, 0.5, 159)
+        var ordered = mob(s, species, name, 0.5, 0.5, 159)
+        // A wall hides the player who's nearest.
+        var w = World { set: [(-3, 1, 0, stone), (-3, 2, 0, stone), (-3, 1, 1, stone), (-3, 2, 1, stone)], ground: default_of(s.f, "minecraft:grass_block"), dark: true }
+        var v = w.copy()
+        var cache = PathTypeCache()
+        var other = PathTypeCache()
+        var shown = List<Shown>()
+        var after = 0
+        for t in 0..300 {
+            // They walk about, so the order changes.
+            for i in 0..players.len() {
+                let by = if (t / 40 + i32.wrap(i)) % 2 == 0 { 0.1 } else { -0.1 }
+                players[i].x += by
+                if let b = mut players[i].bounds {
+                    b.min_x += by
+                    b.max_x += by
+                }
+            }
+            plain.game_time = w.time + 1
+            ordered.game_time = v.time + 1
+            tick(s, mut plain, mut w, mut cache, players, mut shown)
+            tick_ordered(s, mut ordered, mut v, mut other, players)
+            ordered.living.shown.clear()
+            ordered.living.shown_after.clear()
+            if plain.target != none or plain.navigating() { after += 1 }
+            assert(plain.target == ordered.target, "{name}, tick {t}: after {ordered.target}, not {plain.target}")
+            assert(plain.living.body.random.raw_seed() == ordered.living.body.random.raw_seed(), "{name}, tick {t}: other randoms")
+            assert(plain.living.body.x == ordered.living.body.x and plain.living.body.y == ordered.living.body.y and plain.living.body.z == ordered.living.body.z and plain.living.y_head_rot == ordered.living.y_head_rot, "{name}, tick {t}: at {ordered.living.body.x}, {ordered.living.body.z}, not {plain.living.body.x}, {plain.living.body.z}")
+        }
+        assert(after > 0, "{name} went after no one")
+    }
 }
 
 fn avoiding_players(s: Setup) {
@@ -1629,6 +1736,8 @@ pub fn main() {
     holds()
     sight(s)
     nearest(s)
+    ordered_players(s)
+    ordered_ticks(s)
     avoiding_players(s)
     mob_visibility(s)
     cow(s)

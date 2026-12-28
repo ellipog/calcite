@@ -74,6 +74,7 @@ export interface ServerDict {
 		setup: string;
 		start: string;
 		warning: string;
+		activeServers: { words: Partial<Record<Intl.LDMLPluralRule, string>> & { other: string }; caption: string };
 		worlds: { title: string; text: string };
 		cores: { title: string; text: string };
 		plugins: { title: string; text: string };
@@ -332,6 +333,7 @@ export const SERVER_EN: ServerDict = {
 		setup: 'Configure a server',
 		start: 'Installation guide',
 		warning: 'Back up your world before opening it.',
+		activeServers: { words: { one: 'active server', other: 'active servers' }, caption: 'Most at once, each day' },
 		worlds: { title: 'Moving a vanilla world', text: 'Use a copy of your world folder. Your data packs, whitelist and server.properties work without conversion.' },
 		cores: { title: 'Multithreading', text: 'World generation, lighting and saves run on worker threads. So do spawning, growth and weather where players are far apart. Entities tick on one thread.' },
 		plugins: { title: 'Plugin support', text: 'Calcite loads native Calx and WebAssembly plugins, not Bukkit plugins. Try a player command with a permission check.' },
@@ -478,7 +480,7 @@ export const SERVER_EN: ServerDict = {
 			title: 'Light',
 			p1: "The rig runs its light probe on vanilla's server and on Calcite, 15 times each after a warm-up, on three workloads, and checks that the two engines give every block the same light level, from 0 to 15. They did in every run.",
 			p2Before: 'How the rig checks the rest of vanilla, block for block and packet for packet, is in ',
-			p2Link: 'Worlds and vanilla',
+			p2Link: 'Moving from vanilla or Paper',
 			p2After: '.',
 			p3: "A flat world's light is the sky's, one level at a time, so there's little work either way. Terrain is where the difference shows.",
 			figTitle: 'Milliseconds to light, median of 15',

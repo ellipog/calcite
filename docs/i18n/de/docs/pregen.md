@@ -1,3 +1,8 @@
+---
+title: Chunks vorgenerieren
+description: Generiere die Chunks einer Minecraft-Welt mit /pregen, bevor Spieler sie erkunden, damit niemand auf neues Gelände warten muss. Die Unterbefehle sind die der Mod Chunky.
+---
+
 # Chunks vorgenerieren
 
 Wie mit der Mod Chunky kannst du mit Calcite die Chunks eines Gebiets im Voraus generieren. Wer das Gebiet später erkundet, muss dann nicht auf die Weltgenerierung warten. Die Funktion ist eingebaut, du musst nichts installieren. Der Befehl lautet `/pregen`. Die Unterbefehle kennst du vielleicht schon von Chunky. Nur die Konsole und Operatoren der Stufe 4 können ihn verwenden, da er alle Threads für die Weltgenerierung stundenlang auslasten kann.
@@ -53,11 +58,15 @@ Eine Aufgabe hält bis zu 1.024 Chunks gleichzeitig geladen. Ist niemand online,
 
 Aufgaben überstehen Neustarts und Abstürze. Calcite speichert den Fortschritt in der Datei `data/calcite/pregen.dat` im Weltordner, wenn eine Aufgabe startet, pausiert, fortgesetzt, abgebrochen oder abgeschlossen wird. Außerdem speichert Calcite ihn während der Ausführung alle 30 Sekunden und bei jedem Speichern der Welt. Beim Serverstart arbeiten die Aufgaben an der letzten Stelle weiter. Pausierte Aufgaben bleiben pausiert. Die zuletzt bearbeiteten Chunks werden erneut generiert oder eingelesen.
 
+Wird ein Plugin deaktiviert, das die Chunks einer Dimension generiert, pausiert die Aufgabe dort und meldet das. Repariere das Plugin, starte den Server neu und führe `pregen continue` aus.
+
 Spieler haben Vorrang. Während in der Dimension Chunks für einen Spieler geladen werden, etwa beim Beitritt oder beim Erkunden neuer Gebiete, beginnt die Aufgabe keine neuen Chunks. In der englischen Fortschrittsanzeige steht dann `giving way to players`. Sobald die Chunks des Spielers geladen sind, geht es weiter. Auf unserem Testrechner hatte ein echter Client mit Sichtweite 32 beim Beitritt ohne Vorgenerierung nach 2,8 s bereits 90 % seiner Chunks erhalten. Mit laufender Vorgenerierung dauerte es 3,5 bis 3,7 s.
 
 Ein vorgenerierter Chunk ist der Chunk, der beim Erkunden durch einen Spieler entstanden wäre, abgesehen von Einzelheiten wie Erzen und Granitflecken. Diese hängen wie bei Vanilla von der Reihenfolge ab, in der Chunks generiert werden. Sie können sich dort unterscheiden, wo zwei Vorgenerierungen aneinandergrenzen oder eine neu gestartet wurde.
 
 Auf unserem Testrechner generieren 32 Threads in der Oberwelt einer neuen Welt rund 2.000 Chunks pro Sekunde. Bei einem Radius von 2.000 Blöcken sind das 62.500 Chunks in 31 Sekunden. Der Server belegt dabei höchstens 764 MB. Die Vorgenerierung läuft so schnell, wie Calcite Chunks generieren kann. Mehr Kerne beschleunigen sie also. Mit `chunk-workers` in calcite.properties legst du die Anzahl der Threads für die Chunk-Generierung fest.
+
+Der [Rechner für die Vorgenerierung](https://calcitemc.com/de/pregeneration-calculator) zeigt Chunks, Dauer und Speicherplatz für einen Radius oder eine Weltgrenze.
 
 ## Mit einer Grafikkarte {#with-a-graphics-card}
 

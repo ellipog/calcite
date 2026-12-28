@@ -52,6 +52,8 @@ permissions = "ranks"
 
 A pin for a dimension beats the `*` pin. A pin naming a plugin that has no claim is logged and ignored.
 
+A `"worldgen"` claim that already replaced part of a world's chunks goes on before one with a higher priority. If a pin picks another one there, the server doesn't start until the world's list of generators is cleared. See [World generation](worldgen.md).
+
 ## Calls
 
 | Call | Returns | Fails with |
@@ -146,6 +148,8 @@ The orders, all on the mob itself:
 | `entity_add_effect` or `entity_remove_effect` | Gives it an effect as `/effect give` does, or takes one off. Each effect is its own kind. | As the call returns. |
 
 Orders that apply as the call returns go in the order of their last calls, and once one kills the mob, none of its other orders apply. A target or attacker is a mob or player in the region: one in another region is `out_of_region`, one that's gone is `stale_handle`, and the mob itself as a target is `bad_argument`. No player is credited with a plugin's damage or with a hit it orders: an attacker that is a player, or a tame animal or horse with an owner, is `bad_argument`, and a tame wolf whose type a plugin replaces gives its owner nothing for what it deals. Under wraps alone, only the hits its orders deal give its owner nothing. A mob a player hurt in the last 100 ticks still counts as that player's kill, as with `/damage` in vanilla.
+
+Events, tasks and commands can also give `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` and `mob_attack` to a mob even when a plugin replaces its AI. The provider's order wins if both give one of the same kind. See [Mob orders](entities.md#mob-orders).
 
 When no plugin replaces a type any more, or another plugin takes it over, its mobs drop the target the plugin gave them as the next tick begins; until then, a plugin disabled during the tick keeps its claim, with no orders. A change in a type's wraps alone drops nothing, as its goals still run. Effects a plugin gave persist, as `/effect give` leaves them.
 
