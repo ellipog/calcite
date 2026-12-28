@@ -13,6 +13,7 @@ import java.uuid.{Uuid}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Accounter, Tag}
 import pack.repository.{Setup as PackSetup}
+import plugin.abi_v1.{STATUS_CONFLICT}
 import resources.identifier.{Identifier}
 import server.link.{Link}
 import server.log.{Entry}
@@ -33,7 +34,7 @@ import storage.regions.{RegionStorage, encode_tag}
 import storage.rescue.{JournalSetup, Recovery, recover}
 import storage.symlinks.{AllowList}
 import storage.world.{read_compressed}
-import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server_on}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, answer_fast, load_vanilla_data, open_server_on}
 import world.pos.{BlockPos, ChunkPos}
 
 // The chunk whose read is slow, with a pig saved in it. A cow's in chunk 60, which is always loaded.
@@ -132,7 +133,8 @@ impl Case {
 
     // Ticks till the server would stop ticking, as an empty one does.
     fn till_idle(mut self, at: str) {
-        for _ in 0..500 {
+        let since = unsafe { Instant.now() }
+        while unsafe { Instant.now() }.secs_since(since) < 30.0 {
             if self.rig.server.can_deep_idle() { return }
             self.rig.tick()
             self.rig.wait_step()
@@ -654,7 +656,8 @@ fn called_off_in_a_pause(v: Vanilla) {
 
 // A cow's teleported into a chunk whose own entities take longer to read than a pause waits, and then `way`
 // saves the chunk it left without it. Once the read's in, a crash finds the cow where it went, though no save
-// has followed. The ticks don't wait for the read in between (CAL-3545).
+// has followed. The ticks don't wait for the read in between. With `unload`, it comes in as a plugin has a world
+// unloaded that's still busy, which waits for it but then makes no batch (CAL-3545).
 fn slow_read_in_a_pause(v: Vanilla, way: str) {
     var c = start(v, "slow-{way}", true)
     c.rig.server.set_pause_when_empty(1)
@@ -672,8 +675,10 @@ fn slow_read_in_a_pause(v: Vanilla, way: str) {
             paused = c.rig.server.take_logs().any(|e| e.message.contains("pausing"))
         }
         assert(paused, "the server hasn't paused")
-    } else if way == "save-all" {
+    } else if way == "save-all" or way == "unload" {
         c.run("save-all")
+    } else if way == "flush" {
+        c.run("save-all flush")
     } else {
         c.rig.server.preflush_finish_queuing()
         c.rig.server.preflush_clear()
@@ -685,6 +690,19 @@ fn slow_read_in_a_pause(v: Vanilla, way: str) {
     assert(unsafe { Instant.now() }.secs_since(since) < 20.0, "each tick waits for the read after {way}")
     c.still_out(way)
     assert(not c.rig.server.can_deep_idle(), "the server idles with a read out after {way}")
+    if way == "unload" {
+        // The world's busy with the light of a block till it's let go on. It's the Overworld that stands in for a
+        // plugin's, as it's the only one here with blocks.
+        c.rig.server.stall_light_for_test(true)
+        let placed = answer_fast(mut c.rig, String("setblock 966 -50 8 minecraft:glowstone"))
+        assert(placed.contains("Changed"), "the block: {placed}")
+        c.still_out("as the world's lit")
+        c.rig.server.slow_entity_read_for_test(0, none)
+        let said = c.rig.server.save_before_unload_for_test(0)
+        assert(said == STATUS_CONFLICT, "the world wasn't busy: {said}")
+        assert(c.rig.server.entity_reads_away_for_test(0) == 0, "the unload didn't wait for the read")
+        c.rig.server.stall_light_for_test(false)
+    }
     c.rig.server.slow_entity_read_for_test(0, none)
     c.till_idle("after the slow read")
     c.entities_written()
@@ -1125,6 +1143,9 @@ fn replays_a_slow_read(v: Vanilla) {
     c.rig.tick_n(20)
     assert(c.rig.server.take_logs().any(|e| e.message.contains("pausing")), "the server hasn't paused")
     c.still_out("in the recorded pause")
+    c.run("save-all flush")
+    c.rig.tick_n(3)
+    c.still_out("after a flush in the recorded pause")
     c.rig.server.slow_entity_read_for_test(0, none)
     c.till_idle("in the recorded pause")
     _ = c.rig.join(String("Alice"))
@@ -1144,7 +1165,7 @@ pub fn main() {
     v.world.settings.entities_wait_ns = 5000000
     // Not an argument: CI's suite is one program, whose arguments are the names of the tests it runs.
     let only = variable("CALCITE_CAL1902_CASE") ?? String()
-    assert(only.is_empty() or ["unloads", "saves", "moves", "teleports", "dismounts", "pauses", "changes", "lowered", "called-off", "slow-autosave", "slow-save-all", "slow-prepared", "leaves", "stops", "restarts", "regions", "pregens", "replays"].any(|name| only == name), "there's no case {only}")
+    assert(only.is_empty() or ["unloads", "saves", "moves", "teleports", "dismounts", "pauses", "changes", "lowered", "called-off", "slow-autosave", "slow-save-all", "slow-flush", "slow-prepared", "slow-unload", "leaves", "stops", "restarts", "regions", "pregens", "replays"].any(|name| only == name), "there's no case {only}")
     if only.is_empty() or only == "unloads" { unloads(v) }
     if only.is_empty() or only == "saves" { saves(v) }
     if only.is_empty() or only == "moves" {
@@ -1170,7 +1191,7 @@ pub fn main() {
     if only.is_empty() or only == "changes" { changes_in_a_pause(v) }
     if only.is_empty() or only == "lowered" { lowered_pause(v) }
     if only.is_empty() or only == "called-off" { called_off_in_a_pause(v) }
-    for way in ["autosave", "save-all", "prepared"] {
+    for way in ["autosave", "save-all", "flush", "prepared", "unload"] {
         if only.is_empty() or only == "slow-{way}" { slow_read_in_a_pause(v, way) }
     }
     if only.is_empty() or only == "leaves" { leaves(v) }
