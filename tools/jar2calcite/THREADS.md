@@ -92,7 +92,7 @@ In the queue that's a round. Jobs have numbers in the order they were added, and
 
 ## Memory
 
-The machine collects between the server's calls, and also in a loop of a method that has made much. In a loop it frees only what's newer than the method: whatever the methods below it on the stack hold was there before it began, so they needn't say what that is. Two things about a stopped job have to fit in with that.
+The machine collects between the server's calls, and also in a loop of a method that has made much. In a loop it frees only what's newer than the method: whatever the methods below it on the stack hold was there before it began, so they needn't say what that is. What a loop leaves is older than any loop after it in the same call, so a method with one collects once more as it ends, if more has piled up in the call than one loop may make, and so do the library's `forEach`, `removeIf` and streams. Two things about a stopped job have to fit in with that.
 
 **What it holds.** Nothing of it is on the stack, and another job can be collecting, on top of a call that was there first or on its own. So what stopped jobs have is reached as statics are: their frames, what they wait for, the monitors they have, and the frames a job on its way back hasn't come to yet. `waiting_roots` in `jrt.vm` has them all. Anything new that a job keeps outside an object and outside a frame has to go there too.
 

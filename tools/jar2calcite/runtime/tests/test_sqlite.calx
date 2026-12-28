@@ -223,11 +223,18 @@ fn goes_off(after: u64?) {
 fn off_the_tick(vm: mut Vm) {
     let a = open(mut vm, "off.db")!
     let b = open(mut vm, "off.db")!
+    // Both wait: a query on one has the file for a moment, in which the other can't commit.
+    for db in [a, b] {
+        sqlite.busy_timeout(mut vm, db, 60000)!
+    }
     exec(mut vm, a, "create table l (v text)")
+    // The other one has the file, so it can't be done however long this tick takes.
+    exec(mut vm, b, "begin immediate")
     goes_off(some(0))
     _ = begin(mut vm, "asks", a)
     tick(mut vm)
-    is(vm.host.done.join(" "), "", "it isn't there in the same tick")
+    is(vm.host.done.join(" "), "", "the tick goes on without it")
+    exec(mut vm, b, "commit")
     ticks_for(mut vm, 1)
     _ = begin(mut vm, "steps", a)
     ticks_for(mut vm, 2)
@@ -241,17 +248,18 @@ fn off_the_tick(vm: mut Vm) {
     }
     is(vm.host.done.join(" "), "asked stepped", "it's waited for")
     vm.host.done.clear()
-    // Both wait: a query on one has the file for a moment, in which the other can't commit.
-    for db in [a, b] {
-        sqlite.busy_timeout(mut vm, db, 60000)!
-    }
     _ = begin(mut vm, "holds", a)
     ticks_for(mut vm, 1)
     let waits = begin(mut vm, "asks", b)
     tick(mut vm)
     thread_join(mut vm, waits)!
-    is(vm.host.done.join(" "), "held given back asked", "one waits for the other")
+    // The commit gives the lock back before its own thread goes on, so either can be the first to say so. The rows
+    // are in the order in which they had the lock.
+    ticks_for(mut vm, 3)
+    assert(vm.host.done[0] == "held" and vm.host.done.contains("asked") and vm.host.done.contains("given back"))
+    is(last_rows(mut vm, a), "held,asked", "one waits for the other")
     vm.host.done.clear()
+    lock_back_unheard(mut vm, a, b)
     _ = begin(mut vm, "holds", a)
     _ = begin(mut vm, "asks", b)
     ticks_for(mut vm, 3)
@@ -262,9 +270,49 @@ fn off_the_tick(vm: mut Vm) {
     exec(mut vm, a, "insert into l values ('here')")
     goes_off(none)
     let all = prepare(mut vm, b, "select count(*) from l where v = 'asked' or v = 'here'")
-    assert(sqlite.step(mut vm, b, all)! == 100 and sqlite.column_int(mut vm, b, all, 0)! == 5)
+    assert(sqlite.step(mut vm, b, all)! == 100 and sqlite.column_int(mut vm, b, all, 0)! == 6)
     sqlite.close(mut vm, a)!
     sqlite.close(mut vm, b)!
+}
+
+// A thread's call gives up at a lock, and before the thread hears of that the lock is given back. It asks again at once,
+// and not only once its minute is over.
+fn lock_back_unheard(vm: mut Vm, a: Ref, b: Ref) {
+    goes_off(none)
+    exec(mut vm, a, "begin immediate")
+    goes_off(some(0))
+    _ = begin(mut vm, "asks", b)
+    tick(mut vm)
+    // Somebody waits for that thread, so its call is seen through.
+    vm.waits.hurries = true
+    var wants: List<(fn(mut Vm, Ref, i64) -> bool, Ref, i64)> = []
+    for s in vm.stopped.values() {
+        wants.push((s.want.check, s.want.on, s.want.n))
+    }
+    assert(wants.len() == 1, "{wants.len()} threads wait")
+    let (check, on, n) = wants[0]
+    let has_come = check(mut vm, on, n)
+    vm.waits.hurries = false
+    assert(has_come, "it gave up")
+    goes_off(none)
+    exec(mut vm, a, "commit")
+    goes_off(some(0))
+    let from = vm.host.clock
+    ticks_for(mut vm, 1)
+    assert(vm.host.clock - from < 30000, "it asked again after {vm.host.clock - from} ms")
+    is(vm.host.done.join(" "), "asked", "and got it")
+    vm.host.done.clear()
+}
+
+// The last two rows, the older one first.
+fn last_rows(vm: mut Vm, db: Ref) -> String {
+    goes_off(none)
+    let read = prepare(mut vm, db, "select group_concat(v) from (select v from (select rowid as at, v from l order by at desc limit 2) order by at)")
+    assert(sqlite.step(mut vm, db, read)! == 100)
+    let out = words(mut vm, db, read, 0)
+    _ = sqlite.finalize(mut vm, db, read)!
+    goes_off(some(0))
+    return out
 }
 
 fn told(vm: mut Vm, e: Thrown) -> String {

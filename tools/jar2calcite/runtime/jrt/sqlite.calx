@@ -106,8 +106,9 @@ fn asked(vm: mut Vm, what: SqlAsk) -> Reply ! Thrown {
     match vm.host.sql(what) {
         ok(bytes) => {
             let reply = read_reply(bytes)
-            // One that only met a lock gave none back, so threads that wait for one don't wake each other.
-            if not is_setting and not reply.meets_lock {
+            // One that only met a lock gave none back, so threads that wait for one don't wake each other. One that
+            // goes on off the tick has done nothing yet, and counts once its reply is there.
+            if not is_setting and not reply.meets_lock and not reply.is_under_way {
                 vm.sql_calls += 1
             }
             return reply
@@ -271,23 +272,29 @@ impl Long {
 
 // Does that on a connection, waiting for a lock as long as its busy timeout says. A thread that isn't the
 // server's holds no tick up with it: what takes longer goes on off the tick. The frame says how many bytes
-// are done, when the wait for a lock ends, and whether it's that which it waits for.
+// are done, when the wait for a lock ends, whether it's that which it waits for, and how many calls there had
+// been as it asked: one that's done before it hears of the lock may have given that back.
 //~ pausable
 fn run_on(vm: mut Vm, this: Ref, id: u32, what: Long) -> Reply ! Thrown {
     var done: usize = 0
     var ends = NOT_WAITING
+    var had: i64? = none
     if let f = vm.back_to(SQL_FRAME) {
         done = usize.wrap(f.prims[0])
         ends = f.prims[1]
         if f.prims[2] != 0 {
             _ = until(mut vm, 0)
+        } else {
+            had = some(f.prims[3])
         }
     }
     loop {
+        let calls = had ?? vm.sql_calls
+        had = none
         let later = vm.waits.pins == 0 and not is_server_thread(mut vm)
         let reply = match answer_of(mut vm, this, what.ask(id, done, later)) {
             ok(r) => r,
-            err(e) => fail vm.leave(e, SQL_FRAME, [], [i64.wrap(done), ends, 0]),
+            err(e) => fail vm.leave(e, SQL_FRAME, [], [i64.wrap(done), ends, 0, calls]),
         }
         if not reply.meets_lock {
             return reply
@@ -298,10 +305,10 @@ fn run_on(vm: mut Vm, this: Ref, id: u32, what: Long) -> Reply ! Thrown {
         if ends == NOT_WAITING {
             ends = try lock_ends(mut vm, id)
         }
-        match lock_given_back(mut vm, ends) {
+        match lock_given_back(mut vm, ends, calls) {
             ok(true) => {},
             ok(false) => return reply,
-            err(e) => fail vm.leave(e, SQL_FRAME, [], [i64.wrap(done), ends, 1]),
+            err(e) => fail vm.leave(e, SQL_FRAME, [], [i64.wrap(done), ends, 1, calls]),
         }
     }
 }
@@ -379,10 +386,9 @@ fn something_ran(vm: mut Vm, _on: Ref, n: i64) -> bool {
     return vm.sql_calls != n
 }
 
-// Waits for that, and says whether it was before the time was up.
+// Waits for one after the first `calls`, and says whether it was before the time was up.
 //~ pausable
-fn lock_given_back(vm: mut Vm, ends: i64) -> bool ! Thrown {
-    let calls = vm.sql_calls
+fn lock_given_back(vm: mut Vm, ends: i64, calls: i64) -> bool ! Thrown {
     return try pause(mut vm, Want { what: "a statement on a database that another thread has locked", check: something_ran, n: calls, until: ends, breaks: false })
 }
 
@@ -496,7 +502,8 @@ pub fn prepare(vm: mut Vm, this: Ref, sql: Ref) -> i64 ! Thrown {
         if ends == NOT_WAITING {
             ends = try lock_ends(mut vm, id)
         }
-        if not (try lock_given_back(mut vm, ends)) {
+        let calls = vm.sql_calls
+        if not (try lock_given_back(mut vm, ends, calls)) {
             break
         }
         reply = try told(mut vm, this, SqlAsk.Prepare(id, text.copy()))
