@@ -15,7 +15,7 @@ import jrt.netty_futures.{channel_promise, done, has_gone, is_gone, is_in_loop, 
 import jrt.object.{new_table, table_put, text_of}
 import jrt.outside.{Passing, Uuid}
 import jrt.packet_ids.{CLIENTBOUND_ADD_ENTITY, CLIENTBOUND_COMMANDS, CLIENTBOUND_CONTAINER_SET_CONTENT, CLIENTBOUND_CONTAINER_SET_DATA, CLIENTBOUND_CONTAINER_SET_SLOT, CLIENTBOUND_LEVEL_CHUNK_WITH_LIGHT, CLIENTBOUND_MERCHANT_OFFERS, CLIENTBOUND_PLAYER_ABILITIES, CLIENTBOUND_PLAYER_CHAT, CLIENTBOUND_PLAYER_INFO_UPDATE, CLIENTBOUND_SET_CURSOR_ITEM, CLIENTBOUND_SET_EXPERIENCE, CLIENTBOUND_SET_HEALTH, CLIENTBOUND_SET_HELD_SLOT, CLIENTBOUND_SET_PLAYER_INVENTORY, CLIENTBOUND_SET_TIME}
-import jrt.players.{uuid_of}
+import jrt.players.{has_left, uuid_of}
 import jrt.reflection.{is_instance}
 import jrt.throwable.{caused_by}
 import jrt.vm.{MESSAGE, Vm}
@@ -57,6 +57,10 @@ const BUFFER: usize = 12
 /// What went though a handler kept it, in case that handler never lets go of it: by turns the line for the log and
 /// the promise. `KEPT_FOR` counts the ticks since the first of them.
 const KEPT: usize = 13
+/// The first packet a handler kept that hasn't gone, as the server lets it: its buffer and its promise. `HELD_FOR`
+/// counts the ticks since, and is `SAID` once the log has it, which is once for a connection.
+const HELD: usize = 14
+const HELD_PROMISE: usize = 15
 const IS_CLOSED: usize = 0
 const HANDLERS: usize = 1
 const IS_INWARD: usize = 2
@@ -66,6 +70,9 @@ const LINE: usize = 4
 const STATE: usize = 5
 const IS_TAKEN: usize = 6
 const KEPT_FOR: usize = 7
+const HELD_FOR: usize = 8
+const HELD_ID: usize = 9
+const SAID: i32 = -1
 
 /// How many ticks a handler can keep what has gone before the log says that it was held back.
 const LONG: i32 = 200
@@ -140,7 +147,10 @@ fn join(vm: mut Vm, a: Ref, b: Ref) {
 pub fn new_channel(vm: mut Vm, player: Ref, receiver: Ref) -> Ref {
     var line: u64 = 0
     var compresses = true
-    if let ok(who) = uuid_of(vm, player) {
+    // The server's number for somebody who's gone is of their next connection, if they've one.
+    let is_over = player != NULL and has_left(vm, player)
+    let theirs: Uuid? = if is_over { none } else if let ok(id) = uuid_of(vm, player) { some(id) } else { none }
+    if let who = theirs {
         line = vm.host.packets.line_of(who)
         if let f = vm.host.packets.facts(line) {
             compresses = f.threshold >= 0
@@ -148,7 +158,14 @@ pub fn new_channel(vm: mut Vm, player: Ref, receiver: Ref) -> Ref {
     }
     let ch = open_channel(mut vm, line, PLAY, SERVERS.filter(|s| compresses or not COMPRESSION.any(|c| c.1 == s.0)), receiver)
     vm.put_r(ch, PLAYER, player)
+    if is_over { close(mut vm, ch) }
     return ch
+}
+
+/// Whether a connection's channel is that of `player`, and not of somebody who came in after them with their UUID.
+pub fn is_channel_of(vm: Vm, channel: Ref, player: Ref) -> bool {
+    let plays = vm.peek_r(channel, PLAYER)
+    return if plays == NULL { not has_left(vm, player) } else { plays == player }
 }
 
 /// One for a connection that has just come in at the channel `listening`, which nobody plays through yet.
@@ -243,7 +260,7 @@ fn put_behind(vm: mut Vm, channel: Ref, before: str, name: str, part: i32) {
 /// The server's number for a channel's connection, or 0 while it doesn't know the player.
 pub fn line_of(vm: mut Vm, channel: Ref) -> u64 {
     var line = u64.wrap(vm.peek_l(channel, LINE))
-    if line == 0 {
+    if line == 0 and not is_shut(vm, channel) {
         if let who = who_of(vm, channel) {
             line = vm.host.packets.line_of(who)
             vm.put_l(channel, LINE, i64.wrap(line))
@@ -767,7 +784,7 @@ fn pass(vm: mut Vm, channel: Ref, p: Passing, gone: str) {
     let buffer = vm.peek_r(channel, BUFFER)
     vm.put_r(channel, BUFFER, NULL)
     let waits = buffer != NULL and is_unsettled(vm, written) and is_kept(vm, buffer)
-    if go_on(mut vm, channel, p, msg, came, promises, gone, written, waits) { has_gone(mut vm, written, p.body) }
+    if go_on(mut vm, channel, p, msg, came, promises, gone, written, if waits { buffer } else { NULL }) { has_gone(mut vm, written, p.body) }
     look_for_failure(mut vm, channel, written)
     step_out(mut vm, before)
 }
@@ -791,10 +808,10 @@ fn is_before(vm: Vm, context: Ref, part: i32) -> bool {
 
 // Has the server send or take what came of the packet `msg` in place of it: the packet as it was, with
 // something else in it, or nothing. What came besides goes out in its order. One that's gone already, and has a
-// name for that, can't change any more. The log says of one that `waits` in a handler only later that it's been held
-// back. True if none came of it and the server sent it all the same.
-fn go_on(vm: mut Vm, channel: Ref, p: Passing, msg: Ref, came: Ref, promises: Ref, gone: str, written: Ref, waits: bool) -> bool {
-    let (id, inward) = (p.id, p.is_theirs)
+// name for that, can't change any more. The log says of one that waits in a handler, which still has the buffer
+// `held`, only later that it's been held back. True if none came of it and the server sent it all the same.
+fn go_on(vm: mut Vm, channel: Ref, p: Passing, msg: Ref, came: Ref, promises: Ref, gone: str, written: Ref, held: Ref) -> bool {
+    let (id, inward, waits) = (p.id, p.is_theirs, held != NULL)
     let with = listed(vm, promises)
     var out: List<(i32, List<u8>, Ref)> = []
     var itself: usize? = none
@@ -852,6 +869,11 @@ fn go_on(vm: mut Vm, channel: Ref, p: Passing, msg: Ref, came: Ref, promises: Re
             went_anyway = true
             held_back(mut vm, channel, written, waits, "A plugin held back the packet {id}, which the server doesn't allow, so it went on")
         }
+    } else if waits and not inward and vm.peek_r(channel, HELD) == NULL and vm.peek_i(channel, HELD_FOR) != SAID {
+        vm.put_r(channel, HELD, held)
+        vm.put_r(channel, HELD_PROMISE, written)
+        vm.put_i(channel, HELD_FOR, 0)
+        vm.put_i(channel, HELD_ID, id)
     }
     for (i, (other, bytes, promise)) in out.enumerate() {
         let is_it = sent > 0 and i + 1 == sent
@@ -902,6 +924,30 @@ fn say_kept(vm: mut Vm, channel: Ref) {
             if let ok(line) = text_of(mut vm, all[i * 2]) { vm.host.packets.cannot(line) }
         }
     }
+}
+
+// Once a tick, for somebody who's here: says once of a packet that a handler has had for too long that they haven't
+// got it. The server lets a plugin keep such a one, so nothing else would tell.
+fn say_held(vm: mut Vm, channel: Ref, who: Uuid) {
+    let held = vm.peek_r(channel, HELD)
+    if held == NULL {
+        return
+    }
+    let promise = vm.peek_r(channel, HELD_PROMISE)
+    var ticks = vm.peek_i(channel, HELD_FOR) + 1
+    let waits = is_unsettled(vm, promise) and is_kept(vm, held)
+    if waits and ticks < LONG {
+        vm.put_i(channel, HELD_FOR, ticks)
+        return
+    }
+    if waits {
+        let (id, name) = (vm.peek_i(channel, HELD_ID), vm.host.player_name(who) ?? who.text())
+        vm.host.packets.cannot("A plugin has kept the packet {id} for {name} to itself for 10 seconds, so they haven't got it, nor any other it keeps like that")
+        ticks = SAID
+    }
+    vm.put_i(channel, HELD_FOR, ticks)
+    vm.put_r(channel, HELD, NULL)
+    vm.put_r(channel, HELD_PROMISE, NULL)
 }
 
 // Whether a packet that was `had` can't become `now` for the server: another trade, or an entity with another
@@ -1046,6 +1092,7 @@ fn look_after(vm: mut Vm) {
             vm.host.keep_place(who)
             let line = u64.wrap(vm.peek_l(ch, LINE))
             _ = vm.arriving.remove(line)
+            say_held(mut vm, ch, who)
         }
     }
 }
