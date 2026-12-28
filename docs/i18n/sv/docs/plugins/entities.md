@@ -171,13 +171,13 @@ pub struct Brute {
 
 | Nyckel i `mob` | Vad den är |
 | --- | --- |
-| `base` | Mobben den bygger på: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` eller från API 1.53 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` eller `minecraft:iron_golem`. Från API 1.55 även `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` och `minecraft:guardian`. |
+| `base` | Mobben den bygger på: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` eller från API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` eller `minecraft:iron_golem`. Från API 1.53 även `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` och `minecraft:guardian`. |
 | `attributes` | Grundvärden per attribut (standard är basens). En mobb börjar med full hälsa. `minecraft:scale` ger den en annan storlek, som vanilla-klienter också visar. Ett attribut som varken basen eller ett mål i `goals` ger den, eller ett värde utanför dess intervall, avvisas. |
 | `experience` | Vad den ger när en spelare dödar den, upp till 1 000 000 (standard är basens). |
 | `name` | Vad den heter när en klient saknar översättning för typen. |
 | `goals` | Vad den gör: `'base'` (standard), `'none'` eller en [lista med mål](#goals-of-its-own). |
-| `sounds` | Hur den låter: `ambient`, `hurt`, `death` och `step`, var och en ID:t för ett ljud eller `'none'` (standard är basens), och `ambient_interval`, hur många tick den minst är tyst efter ett omgivningsljud. Ett ID som inte är `minecraft:` hörs av spelare vars resurspaket har det. Från API 1.53. |
-| `spawns` | Var den [spawnar av sig själv](#spawning-by-itself) (standard är ingenstans). Från API 1.54. |
+| `sounds` | Hur den låter: `ambient`, `hurt`, `death` och `step`, var och en ID:t för ett ljud eller `'none'` (standard är basens), och `ambient_interval`, hur många tick den minst är tyst efter ett omgivningsljud. Ett ID som inte är `minecraft:` hörs av spelare vars resurspaket har det. Från API 1.51. |
+| `spawns` | Var den [spawnar av sig själv](#spawning-by-itself) (standard är ingenstans). Från API 1.52. |
 
 Utöver `mob` kan en sådan typ ha `callbacks` (enbart `interact`), `category`, `summonable`, samma `width`, `height` och `eye_height` som basen samt [`template` och `data`](#what-its-shown-as). Att registrera den med en annan nyckel, även inuti `mob`, returnerar `bad_argument`.
 
@@ -190,7 +190,7 @@ Utöver `mob` kan en sådan typ ha `callbacks` (enbart `interact`), `category`, 
 - **Mobbgränserna** räknar den i dess `category` (standard är basens). Den spawnar av sig själv bara där [`spawns`](#spawning-by-itself) säger det.
 - **Klienter** ser dess [`template`](#what-its-shown-as) (standard är basen), om de inte känner till typen genom sin ommappning.
 
-Anrop och anspråk som tar dess ID, och återanropet `interact`, kom med API 1.51.
+Anrop och anspråk som tar dess ID, och återanropet `interact`, kom med API 1.49.
 
 Attribut sparas med varje mobb, så en ändrad definition gäller bara dem som skapas efteråt.
 
@@ -227,7 +227,7 @@ Varje mål har en `priority` från 0 till 1 000, där den lägsta går först, o
 | `HurtByTargetGoal` | `alert` false, om andra av samma slag hjälper till |
 | `NearestAttackableTargetGoal` | `target` `minecraft:player`; `interval` 10; `must_see` true |
 
-`target` är `minecraft:player` eller en av vanilla-mobbarna och gäller aldrig mobbens egen typ. Farterna multipliceras med dess rörelsefart och är högst 3. Målen körs utan anrop till din plugin, och `goal_add`, `goal_remove` och `goal_move` fungerar tillsammans med dem, med namnen här. `goals` kom med API 1.52.
+`target` är `minecraft:player` eller en av vanilla-mobbarna och gäller aldrig mobbens egen typ. Farterna multipliceras med dess rörelsefart och är högst 3. Målen körs utan anrop till din plugin, och `goal_add`, `goal_remove` och `goal_move` fungerar tillsammans med dem, med namnen här. `goals` kom med API 1.50.
 
 Gränserna: `distance` är 1 till 64, `interval` 0 till 1 200 tick och `chance` 0 till 1, och en typ kan ha högst 32 mål. En typ som går över någon av dem registreras inte: `bad_argument`.
 
@@ -260,7 +260,7 @@ För servern är den fortfarande sin bas och har basens storlek, så välj en so
 
 Mobben sparar dem efter namn under `calcite:data` i sin NBT. `entity_nbt_merge` med `{"calcite:data":{"brutes:mood":2}}` ändrar ett av dem. Ett värde som saknas eller inte passar sin codec räknas som standardvärdet. Codecar som behöver serverns register, som `item` och `text`, nekas.
 
-`data` och en annan `template` än basen kom med API 1.55.
+`data` och en annan `template` än basen kom med API 1.53.
 
 ### Att spawna av sig själv {#spawning-by-itself}
 
@@ -286,7 +286,7 @@ pub struct Boar {
 - **Dess `category`** avgör hur ofta det prövas. Ett `monster` kan komma varje tick, medan en `creature` kommer i nya chunkar och sedan var 400:e tick. Inget i `misc`, järngolemens, spawnar av sig själv, så en typ gjord på den behöver en annan `category`. Är den en annan än basens avgör den också vilka som stannar: en `creature` blir kvar, och alla andra försvinner när ingen spelare är i närheten.
 - **Byggnadsverk** med egna mobbar, till exempel en netherfästning, får bara dem.
 
-En typ har högst 32 poster. En med ett värde utanför sitt område, eller som inte är `summonable`, registreras inte: `bad_argument`. `spawns` kom med API 1.54.
+En typ har högst 32 poster. En med ett värde utanför sitt område, eller som inte är `summonable`, registreras inte: `bad_argument`. `spawns` kom med API 1.52.
 
 ### Spawnägg och spawners {#spawn-eggs-and-spawners}
 

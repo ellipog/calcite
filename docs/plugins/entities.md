@@ -171,13 +171,13 @@ pub struct Brute {
 
 | Key in `mob` | What it is |
 | --- | --- |
-| `base` | The mob it's made on: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig`, or since API 1.53 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` or `minecraft:iron_golem`. Since API 1.55 also `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` and `minecraft:guardian`. |
+| `base` | The mob it's made on: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig`, or since API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` or `minecraft:iron_golem`. Since API 1.53 also `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` and `minecraft:guardian`. |
 | `attributes` | Base values by attribute (default the base's). A mob starts at its full health. `minecraft:scale` gives it another size, which vanilla clients draw. An attribute that neither the base nor a goal in `goals` gives it, or a value out of its range, is refused. |
 | `experience` | What a player's kill gives, up to 1,000,000 (default the base's). |
 | `name` | What it's called where a client has no translation for the type. |
 | `goals` | What it does: `'base'` (default), `'none'` or a [list of goals](#goals-of-its-own). |
-| `sounds` | What it sounds like: `ambient`, `hurt`, `death` and `step`, each a sound's ID or `'none'` (default the base's), and `ambient_interval`, how many ticks it's quiet at least after an ambient sound. An ID that isn't `minecraft:` is heard by players whose resource pack has it. Since API 1.53. |
-| `spawns` | Where it [spawns by itself](#spawning-by-itself) (default nowhere). Since API 1.54. |
+| `sounds` | What it sounds like: `ambient`, `hurt`, `death` and `step`, each a sound's ID or `'none'` (default the base's), and `ambient_interval`, how many ticks it's quiet at least after an ambient sound. An ID that isn't `minecraft:` is heard by players whose resource pack has it. Since API 1.51. |
+| `spawns` | Where it [spawns by itself](#spawning-by-itself) (default nowhere). Since API 1.52. |
 
 Beside `mob`, such a type takes `callbacks` (only `interact`), `category`, `summonable`, the base's own `width`, `height` and `eye_height`, and [`template` and `data`](#what-its-shown-as). Registering it with another key, in `mob` too, returns `bad_argument`.
 
@@ -190,7 +190,7 @@ Beside `mob`, such a type takes `callbacks` (only `interact`), `category`, `summ
 - **Mob caps** count it in its `category` (default the base's). It spawns by itself only where [`spawns`](#spawning-by-itself) says so.
 - **Clients** are shown its [`template`](#what-its-shown-as) (default the base), unless they know the type through their remap.
 
-Calls and claims that take its ID, and its `interact` callback, came in API 1.51.
+Calls and claims that take its ID, and its `interact` callback, came in API 1.49.
 
 An attribute is saved with each mob, so a changed definition reaches only those made after it.
 
@@ -227,7 +227,7 @@ Each takes a `priority` from 0 to 1,000, lowest first, and these keys:
 | `HurtByTargetGoal` | `alert` false, whether others of its kind join in |
 | `NearestAttackableTargetGoal` | `target` `minecraft:player`; `interval` 10; `must_see` true |
 
-`target` is `minecraft:player` or one of vanilla's mobs, and never takes in the mob's own type. Speeds multiply its movement speed, by 3 at most. The goals run without a call to your plugin, and `goal_add`, `goal_remove` and `goal_move` work beside them, by the names here. `goals` came in API 1.52.
+`target` is `minecraft:player` or one of vanilla's mobs, and never takes in the mob's own type. Speeds multiply its movement speed, by 3 at most. The goals run without a call to your plugin, and `goal_add`, `goal_remove` and `goal_move` work beside them, by the names here. `goals` came in API 1.50.
 
 The limits: `distance` is 1 to 64, `interval` 0 to 1,200 ticks and `chance` 0 to 1, and a type lists at most 32 goals. A type that goes past one isn't registered: `bad_argument`.
 
@@ -260,7 +260,7 @@ To the server it's still its base, with the base's size, so pick one that's abou
 
 The mob keeps them by name under `calcite:data` in its NBT. `entity_nbt_merge` with `{"calcite:data":{"brutes:mood":2}}` changes one. A value that's missing or doesn't fit its codec counts as the default. Codecs that need the server's registries, such as `item` and `text`, are refused.
 
-`data` and a `template` other than the base came in API 1.55.
+`data` and a `template` other than the base came in API 1.53.
 
 ### Spawning by itself
 
@@ -286,7 +286,7 @@ pub struct Boar {
 - **Its `category`** decides how often it's tried. A `monster` can come every tick, while a `creature` comes in new chunks and then every 400 ticks. Nothing in `misc`, an iron golem's, spawns by itself, so a type made on one needs another `category`. Where that's another than its base's, it also decides who stays: a `creature` is kept, and any other goes away when no player is near.
 - **Structures** with mobs of their own, such as a Nether fortress, get only those.
 
-A type lists at most 32 entries. One with a value that's out of range, or that isn't `summonable`, isn't registered: `bad_argument`. `spawns` came in API 1.54.
+A type lists at most 32 entries. One with a value that's out of range, or that isn't `summonable`, isn't registered: `bad_argument`. `spawns` came in API 1.52.
 
 ### Spawn eggs and spawners
 

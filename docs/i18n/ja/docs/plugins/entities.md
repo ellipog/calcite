@@ -171,13 +171,13 @@ pub struct Brute {
 
 | `mob` のキー | 内容 |
 | --- | --- |
-| `base` | もとになるモブ：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow`、`minecraft:pig`、API 1.53 以降は `minecraft:sheep`、`minecraft:chicken`、`minecraft:wolf`、`minecraft:creeper`、`minecraft:enderman`、`minecraft:iron_golem` も含むどれか。API 1.55 以降は `minecraft:blaze`、`minecraft:phantom`、`minecraft:ghast`、`minecraft:vex`、`minecraft:squid`、`minecraft:glow_squid`、`minecraft:dolphin`、`minecraft:guardian` も指定できます。 |
+| `base` | もとになるモブ：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow`、`minecraft:pig`、API 1.51 以降は `minecraft:sheep`、`minecraft:chicken`、`minecraft:wolf`、`minecraft:creeper`、`minecraft:enderman`、`minecraft:iron_golem` も含むどれか。API 1.53 以降は `minecraft:blaze`、`minecraft:phantom`、`minecraft:ghast`、`minecraft:vex`、`minecraft:squid`、`minecraft:glow_squid`、`minecraft:dolphin`、`minecraft:guardian` も指定できます。 |
 | `attributes` | 属性ごとの基本値（既定はもとのモブの値）。モブは体力が満タンの状態で始まります。`minecraft:scale` で大きさが変わり、バニラのクライアントにもその大きさで表示されます。もとのモブにも `goals` のゴールにもない属性や、範囲外の値は拒否されます。 |
 | `experience` | プレイヤーが倒したときの経験値。最大 1,000,000（既定はもとのモブの値）。 |
 | `name` | クライアントにその種類の翻訳がないときの呼び名。 |
 | `goals` | 行動の内容。`'base'`（既定）、`'none'`、または[ゴールのリスト](#goals-of-its-own)。 |
-| `sounds` | 音。`ambient`、`hurt`、`death`、`step` にそれぞれ音の ID か `'none'`（既定はもとのモブの音）、`ambient_interval` に環境音のあと静かにしている最短のティック数を指定します。`minecraft:` 以外の ID は、その音をリソースパックに持つプレイヤーに聞こえます。API 1.53 以降。 |
-| `spawns` | [自然に現れる](#spawning-by-itself)場所（既定ではどこにも現れません）。API 1.54 以降。 |
+| `sounds` | 音。`ambient`、`hurt`、`death`、`step` にそれぞれ音の ID か `'none'`（既定はもとのモブの音）、`ambient_interval` に環境音のあと静かにしている最短のティック数を指定します。`minecraft:` 以外の ID は、その音をリソースパックに持つプレイヤーに聞こえます。API 1.51 以降。 |
+| `spawns` | [自然に現れる](#spawning-by-itself)場所（既定ではどこにも現れません）。API 1.52 以降。 |
 
 `mob` のほかに指定できるのは、`callbacks`（`interact` のみ）、`category`、`summonable`、もとのモブと同じ値の `width`、`height`、`eye_height`、そして [`template` と `data`](#what-its-shown-as) です。ほかのキーがあると（`mob` の中でも）、登録は `bad_argument` を返します。
 
@@ -190,7 +190,7 @@ pub struct Brute {
 - **モブの上限**では、その `category`（既定はもとのモブのもの）で数えられます。自然に現れるのは [`spawns`](#spawning-by-itself) で指定した場所だけです。
 - **クライアント**には、リマップでその種類を知っている場合を除き、[`template`](#what-its-shown-as)（既定はもとのモブ）として表示されます。
 
-この ID を受け取る呼び出しと取得、および `interact` コールバックは API 1.51 で追加されました。
+この ID を受け取る呼び出しと取得、および `interact` コールバックは API 1.49 で追加されました。
 
 属性はモブごとに保存されるため、定義を変えても影響するのはそのあとに作られたモブだけです。
 
@@ -227,7 +227,7 @@ pub struct Bull {
 | `HurtByTargetGoal` | `alert` false、同じ種類の仲間が加勢するかどうか |
 | `NearestAttackableTargetGoal` | `target` `minecraft:player`、`interval` 10、`must_see` true |
 
-`target` は `minecraft:player` かバニラのモブで、自分と同じ種類は対象になりません。速さは移動速度に掛ける倍率で、最大 3 です。これらのゴールはプラグインを呼び出さずに動きます。`goal_add`、`goal_remove`、`goal_move` も、ここにある名前で併用できます。`goals` は API 1.52 で追加されました。
+`target` は `minecraft:player` かバニラのモブで、自分と同じ種類は対象になりません。速さは移動速度に掛ける倍率で、最大 3 です。これらのゴールはプラグインを呼び出さずに動きます。`goal_add`、`goal_remove`、`goal_move` も、ここにある名前で併用できます。`goals` は API 1.50 で追加されました。
 
 制限：`distance` は 1 から 64、`interval` は 0 から 1,200 ティック、`chance` は 0 から 1 で、1 つのタイプに指定できるゴールは最大 32 個です。どれかを超えたタイプは登録されず、`bad_argument` になります。
 
@@ -260,7 +260,7 @@ pub struct Lurker {
 
 値は、モブの NBT の `calcite:data` に名前ごとに保存されます。`{"calcite:data":{"brutes:mood":2}}` を渡して `entity_nbt_merge` を呼ぶと変更できます。値がないか、コーデックに合わない場合は既定値になります。`item` や `text` のように、サーバーのレジストリが必要なコーデックは使えません。
 
-`data` と、もとのモブ以外の `template` は API 1.55 で追加されました。
+`data` と、もとのモブ以外の `template` は API 1.53 で追加されました。
 
 ### 自然なスポーン {#spawning-by-itself}
 
@@ -286,7 +286,7 @@ pub struct Boar {
 - **`category`** によって試される頻度が決まります。`monster` は毎ティック現れることがあり、`creature` は新しいチャンクと、その後は 400 ティックごとに現れます。アイアンゴーレムの `misc` では何も自然に現れないため、それをもとにしたタイプには別の `category` が必要です。もとのモブと異なる場合は、残るかどうかも決まります。`creature` は残り、それ以外は近くにプレイヤーがいないと消えます。
 - **独自のモブを持つ構造物**、たとえばネザー要塞には、そのモブだけが現れます。
 
-1 つのタイプに指定できるのは 32 項目までです。値が範囲外のタイプや `summonable` でないタイプは登録されず、`bad_argument` になります。`spawns` は API 1.54 で追加されました。
+1 つのタイプに指定できるのは 32 項目までです。値が範囲外のタイプや `summonable` でないタイプは登録されず、`bad_argument` になります。`spawns` は API 1.52 で追加されました。
 
 ### スポーンエッグとスポナー {#spawn-eggs-and-spawners}
 
