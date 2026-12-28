@@ -25,3 +25,7 @@
 - [ ] Updated all 9 languages (`en`, `zh`, `ja`, `es`, `pt`, `nb`, `sv`, `de`, `pl`) for any new/changed Calcite commands, messages, logs, settings, or translated docs (`calx tools/check_i18n.calx`)
 - [ ] Updated the docs, READMEs and website text this change makes wrong or incomplete (or N/A)
 - [ ] No Mojang code or assets included
+
+<!-- Last line of the description: `none` if no AI was used, or the model names separated by commas, e.g. `claude-opus-5-6, gpt-5.4`. -->
+
+AI-Models:
