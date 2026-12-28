@@ -24,6 +24,7 @@ import server.level.{ChunkPacket, FullChange, Level, MOST_FAR_LOADS, SPAWN_RADIU
 import server.regions.{Owners}
 import server.contain.{ContainTest}
 import server.light_service.{LIGHT_STEP, LightAsk, LightBody, LightDone, LightProbe, LightRegistryFence, LightService, LightSetup, LightThread, LightTry, reset_done, try_step}
+import server.link.{Input, Link}
 import server.log.{Entry}
 import std.fs.{remove_dir_all, temp_dir}
 import std.net.{Event, Net}
@@ -1317,6 +1318,194 @@ fn saved_as_full() {
     }
     level.pump()
     println("ok saved_as_full")
+}
+
+// The first block in each high section makes light keep the surrounding
+// sections. Each of those notifies its own neighbors too. The four blocks
+// therefore notify six rows of six chunks, including untouched flat ones.
+fn flat_light_save_order() {
+    for by_ticks in [false, true] {
+        var level = Level.new(10, 10)
+        level.ground(flat_chunk())
+        level.open(none, context(), none)
+        if by_ticks { level.save_like_vanilla() }
+        let spawn = at(0, 0)
+        level.load_spawn(spawn)
+        let reach = SPAWN_RADIUS + 1
+        for x in -reach..reach + 1 {
+            for z in -reach..reach + 1 {
+                check(level.read_chunk(at(x, z), [], Loaded.Generate, []), "a flat spawn chunk wasn't asked for")
+            }
+        }
+        check(level.full_around(spawn, SPAWN_RADIUS), "the flat spawn isn't full")
+        _ = level.take_full_changes()
+        level.save_eagerly(1000, true)
+        for z in 0..2 {
+            for x in 0..2 {
+                check(level.set_block(x * 16 + 5, 100, z * 16 + 5, STONE, UPDATE_ALL), "a high block wasn't set")
+            }
+        }
+        for _ in 0..3 { level.pump() }
+        if by_ticks { level.save_eagerly(10999, false) }
+        for z in -2..4 {
+            for x in -2..4 {
+                let changed = x >= 0 and x <= 1 and z >= 0 and z <= 1
+                need(level.is_unsaved(at(x, z)) == (by_ticks or changed), "wrong mark at {x},{z} with tick saves {by_ticks}")
+            }
+        }
+        check(not level.is_unsaved(at(-3, -3)), "light marked beyond the second ring")
+        level.save_eagerly(11000, false)
+        for z in -2..4 {
+            for x in -2..4 {
+                let index = (z + 2) * 6 + x + 2
+                need(level.is_unsaved(at(x, z)) == (by_ticks and index >= 20), "wrong first save order at {x},{z}")
+            }
+        }
+        level.save_eagerly(11050, false)
+        check(not level.is_unsaved(at(0, 1)) and not level.is_unsaved(at(1, 1)), "second row was not saved")
+        if by_ticks {
+            // Both were previously counted without writing a body. A later
+            // real edit must honor the distinct deadlines of those batches.
+            for x in [-2, 3] {
+                check(level.set_block(x * 16 + 5, -60, x * 16 + 5, STONE, UPDATE_ALL), "a flat corner wasn't changed")
+            }
+            level.save_eagerly(21000, false)
+            check(not level.is_unsaved(at(-2, -2)) and level.is_unsaved(at(3, 3)), "flat save deadlines collapsed")
+            level.save_eagerly(21050, false)
+            check(not level.is_unsaved(at(3, 3)), "last flat edit was not saved")
+        }
+    }
+    println("ok flat_light_save_order")
+}
+
+// A flush takes in pending light, clears both kinds of dirty flat chunk and
+// leaves the previous eager deadline in force, as `saveAllChunks(true)` does.
+fn flat_light_flush() {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), none)
+    level.save_like_vanilla()
+    let origin = at(0, 0)
+    check(level.set_forced(origin, true), "the flat chunk wasn't forced")
+    _ = hand_back(mut level, origin, 3)
+    level.pump()
+    check(level.full_around(origin, 2), "the forced 5 by 5 isn't full")
+    _ = level.take_full_changes()
+    level.save_eagerly(1000, true)
+    check(level.set_block(5, 100, 5, STONE, UPDATE_ALL), "the high block wasn't set")
+    level.save_all_flush()
+    for z in -2..3 {
+        for x in -2..3 {
+            need(not level.is_unsaved(at(x, z)), "a flush left the chunk at {x},{z} unsaved")
+        }
+    }
+    // The first had a real block saved. The second had only a light mark.
+    for x in [0, 2] {
+        check(level.set_block(x * 16 + 6, -60, 5, STONE, UPDATE_ALL), "a block after the flush wasn't set")
+    }
+    level.save_eagerly(1050, false)
+    check(level.is_unsaved(origin) and level.is_unsaved(at(2, 0)), "a flush cleared an eager deadline")
+    level.save_eagerly(11000, false)
+    check(not level.is_unsaved(origin) and not level.is_unsaved(at(2, 0)), "a flush moved an eager deadline")
+    println("ok flat_light_flush")
+}
+
+// Old WORLD records contain only the opened flag. The next input belongs to
+// the server loop in both formats, even when the recorder drains its header.
+fn recorded_save_order() {
+    var recording = Link.record(Net.new()!)
+    var log = recording.take_log()
+    check(recording.world(true) and not recording.replay_old_saves(), "changed live saves while recording")
+    let world = recording.take_log()
+    recording.tick(41)
+    let tick = recording.take_log()
+    var stream = log.copy()
+    stream.extend(world)
+    stream.extend(tick.copy())
+    var replay = Link.replay(stream)!
+    check(replay.world(false) and not replay.replay_old_saves(), "lost the recorded save order")
+    let ticked = match replay.next_input() {
+        some(Input.Tick(now)) => now == 41,
+        _ => false,
+    }
+    check(ticked and replay.next_input() == none and replay.report().same(), "a world record disturbed the next input")
+    for trailing in [false, true] {
+        var bad = log.copy()
+        if trailing {
+            bad.extend([22u8, 3u8, 1u8, 1u8, 1u8])
+        } else {
+            bad.extend([22u8, 2u8, 1u8, 2u8])
+        }
+        var broken = Link.replay(bad)!
+        check(not broken.world(false) and broken.report().stopped != none, "accepted an unknown save order")
+    }
+    log.extend([22u8, 1u8, 1u8])
+    log.extend(tick)
+    var old = Link.replay(log)!
+    check(old.world(false) and old.replay_old_saves(), "changed an older recording's save order")
+    let after = match old.next_input() {
+        some(Input.Tick(now)) => now == 41,
+        _ => false,
+    }
+    check(after and old.next_input() == none and old.report().same(), "an old world record disturbed the next input")
+
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), none, old.replay_old_saves())
+    level.save_like_vanilla()
+    let origin = at(0, 0)
+    check(level.set_forced(origin, true), "the recorded chunk wasn't forced")
+    _ = hand_back(mut level, origin, 3)
+    level.pump()
+    _ = level.take_full_changes()
+    level.save_eagerly(1000, true)
+    check(level.set_block(5, 100, 5, STONE, UPDATE_ALL), "the recorded block wasn't set")
+    for _ in 0..3 { level.pump() }
+    check(level.is_unsaved(origin) and not level.is_unsaved(at(2, 0)), "changed a recorded light mark")
+    level.save_all_flush()
+    check(not level.is_unsaved(origin), "the recorded flush left the chunk unsaved")
+    check(level.set_block(6, -60, 5, STONE, UPDATE_ALL), "the next recorded block wasn't set")
+    level.save_eagerly(1050, false)
+    check(not level.is_unsaved(origin), "kept a deadline an old flush cleared")
+    level.save_eagerly(1100, true)
+    check(level.set_block(7, -60, 5, STONE, UPDATE_ALL), "the third recorded block wasn't set")
+    level.save_eagerly(1150, false)
+    check(level.is_unsaved(origin), "cleared a deadline an old empty autosave kept")
+    println("ok recorded_save_order")
+}
+
+// A clean flat chunk generated again after it unloaded does not inherit the
+// previous holder's eager deadline. Use the ticket alone so no read holds it.
+fn flat_light_unload(old: bool) {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), none, old)
+    level.save_like_vanilla()
+    let origin = at(0, 0)
+    for first in [true, false] {
+        check(level.dm.update_forced(origin, true), "the flat chunk wasn't forced")
+        level.pump()
+        check(hand_back(mut level, origin, 3) > 0, "the flat chunks weren't read")
+        level.pump()
+        check(level.full_around(origin, 2), "the forced 5 by 5 isn't full")
+        _ = level.take_full_changes()
+        check(level.is_unsaved(origin), "the newly generated chunk wasn't marked")
+        if first {
+            level.save_eagerly(1000, true)
+            check(not level.is_unsaved(origin), "the new chunk wasn't saved")
+            check(level.dm.update_forced(origin, false), "the flat chunk wasn't released")
+            level.pump()
+            _ = level.take_full_drops()
+            _ = level.take_full_changes()
+            level.tick_unload()
+            level.pump()
+        } else {
+            // Rank 13 by z, then x, inside the first 20.
+            level.save_eagerly(1050, false)
+            check(level.is_unsaved(origin) == old, "wrong eager deadline after the recorded reload")
+        }
+    }
+    println("ok flat_light_unload")
 }
 
 // Where chunks are saved as vanilla's are, a flat chunk the generator made is unsaved too once
@@ -3860,6 +4049,11 @@ pub fn main() {
     not_saved_bounded()
     light_marks_beside()
     saved_as_full()
+    flat_light_save_order()
+    flat_light_flush()
+    recorded_save_order()
+    flat_light_unload(false)
+    flat_light_unload(true)
     flat_saved_as_full()
     listed_as_full()
     listed_as_done()

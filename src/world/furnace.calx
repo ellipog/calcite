@@ -100,6 +100,16 @@ pub fn total_cook_time(r: Cooking, speed: f32) -> i32 {
     return r.time
 }
 
+/// Store a furnace's five timer fields in order, including the dirty
+/// marks and inventory notifications from the ordinary ticking path.
+pub fn keep_furnace_times<L: BlockLevel>(level: mut L, x: i32, y: i32, z: i32, lit: i32, lit_total: i32, timer: i32, total: i32, speed: f32) {
+    level.keep_block_entity_value(x, y, z, "cooking_time_spent", Tag.Int(timer))
+    level.keep_block_entity_value(x, y, z, "cooking_total_time", Tag.Int(total))
+    level.keep_block_entity_value(x, y, z, "lit_time_remaining", Tag.Int(lit))
+    level.keep_block_entity_value(x, y, z, "lit_total_time", Tag.Int(lit_total))
+    level.keep_block_entity_value(x, y, z, "speed_multiplier", Tag.Float(speed))
+}
+
 /// `AbstractFurnaceBlockEntity.serverTick` of the furnace `state` at x, y, z (CAL-336): its fuel
 /// burns down a tick; then, lit, or with fuel and something to cook, what it holds cooks, by the
 /// recipe it matches, where what that makes fits its result slot, `canBurn`: where it isn't lit,
@@ -111,8 +121,15 @@ pub fn total_cook_time(r: Cooking, speed: f32) -> i32 {
 /// where any of that changed what it holds, `setChanged`, its chunk to save and the comparators
 /// by it told. What only counts down is kept unsaved, as vanilla's fields are.
 pub fn furnace_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
-    let saved = level.block_entity_tag(x, y, z) else return
-    let Tag.Compound(tags) = saved else return
+    _ = try tick_and_check_furnace(f, mut level, state, x, y, z)
+}
+
+/// Run the same turn. Return true only for a cold furnace that did
+/// nothing because the recipe was missing or its result did not fit.
+/// Failure to light a fuel can depend on the world and must be retried.
+pub fn tick_and_check_furnace<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    let saved = level.block_entity_tag(x, y, z) else return false
+    let Tag.Compound(tags) = saved else return false
     var lit = int_of(tags, "lit_time_remaining")
     var lit_total = int_of(tags, "lit_total_time")
     var timer = int_of(tags, "cooking_time_spent")
@@ -131,6 +148,7 @@ pub fn furnace_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
         JavaHashMap<String, Tag>()
     }
     var changed = false
+    var blocked = false
     var was_lit = false
     var is_lit = false
     if lit > 0 {
@@ -144,7 +162,7 @@ pub fn furnace_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
         if has_ingredient {
             let shared = level.world_loot() else {
                 level.unimplemented(String("A furnace's cooking where the world has no recipes"))
-                return
+                return false
             }
             let block = f.block(state)
             let kind = cooking_type(f.block_entity_kind(block) ?? String())
@@ -208,8 +226,12 @@ pub fn furnace_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
                         timer = 0
                     }
                 } else {
+                    // An unchanged output cannot take the recipe's result.
+                    blocked = assembled != none and warned.is_empty()
                     timer = 0
                 }
+            } else {
+                blocked = true
             }
         } else {
             timer = 0
@@ -221,11 +243,7 @@ pub fn furnace_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
     }
     let now = (lit, lit_total, timer, total, speed.to_bits())
     if now != old {
-        level.keep_block_entity_value(x, y, z, "cooking_time_spent", Tag.Int(timer))
-        level.keep_block_entity_value(x, y, z, "cooking_total_time", Tag.Int(total))
-        level.keep_block_entity_value(x, y, z, "lit_time_remaining", Tag.Int(lit))
-        level.keep_block_entity_value(x, y, z, "lit_total_time", Tag.Int(lit_total))
-        level.keep_block_entity_value(x, y, z, "speed_multiplier", Tag.Float(speed))
+        keep_furnace_times(mut level, x, y, z, lit, lit_total, timer, total, speed)
     }
     if stacks_changed {
         level.keep_block_entity_value(x, y, z, "Items", items_of(slots))
@@ -246,6 +264,7 @@ pub fn furnace_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
             try update_output_signal(f, mut level, f.block(shown), x, y, z)
         }
     }
+    return blocked and not was_lit and timer == 0 and now == old and not changed
 }
 
 /// `CampfireBlockEntity.cookTick` of the campfire `state` at x, y, z, `lit`, or else its
@@ -256,8 +275,13 @@ pub fn furnace_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
 /// slot's cooking goes back 2 ticks, no lower than 0 nor higher than its time. Where any slot held
 /// food, or went back, `setChanged`: its chunk to save and the comparators by it told.
 pub fn campfire_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, lit: bool) ! Thrown {
-    let saved = level.block_entity_tag(x, y, z) else return
-    let Tag.Compound(tags) = saved else return
+    _ = try tick_and_check_campfire(f, mut level, state, x, y, z, lit)
+}
+
+/// Returns true only when no slot can advance until the block or its data changes.
+pub fn tick_and_check_campfire<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, lit: bool) -> bool ! Thrown {
+    let saved = level.block_entity_tag(x, y, z) else return false
+    let Tag.Compound(tags) = saved else return false
     var slots = campfire_slots(tags)
     var times = four_ints(tags, "CookingTimes")
     let totals = four_ints(tags, "CookingTotalTimes")
@@ -307,7 +331,7 @@ pub fn campfire_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: 
         }
     }
     if not changed {
-        return
+        return true
     }
     level.keep_block_entity_value(x, y, z, "CookingTimes", Tag.IntArray(times))
     if emptied {
@@ -316,6 +340,7 @@ pub fn campfire_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: 
     // `BlockEntity.setChanged(level, pos, state)`.
     level.touch_block_entity(x, y, z)
     try update_output_signal(f, mut level, f.block(state), x, y, z)
+    return false
 }
 
 /// `CampfireBlockEntity.placeFood` of `held` on the campfire `state` at x, y, z (CAL-465): 1 where
