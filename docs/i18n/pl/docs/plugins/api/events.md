@@ -1035,8 +1035,9 @@ Zdarzenie występuje przed użyciem trzymanego stosu przez gracza, gdy użycie n
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka użyta do wykonania akcji. |
 | `item` | `item` | nie | Stos trzymany w ręce. |
 | `sneaking` | `bool` | nie | Czy według serwera gracz się skrada. |
-| `handled` | `bool` | tak | Ustaw true, aby zastąpić zwykłe użycie. Serwer zachowa przedmiot i zastosuje tylko wskazany czas odnowienia. |
+| `handled` | `bool` | tak | Ustaw true, aby zastąpić zwykłe użycie. Żądany czas odnowienia dotyczy pierwotnego przedmiotu. Przedmiot pozostaje w ręce, chyba że zmieni go `after_use` lub transakcja. |
 | `cooldown_ticks` | `i32` | tak | Wartość od 1 do 72000 ustawia czas odnowienia w tickach dla domyślnej grupy stosu, niezależnie od tego, czy wtyczka obsłużyła użycie. Odliczanie zaczyna się w chwili użycia i zastępuje własny czas odnowienia przedmiotu. Wartość 0 nie uruchamia odliczania, a przy zwykłym użyciu przedmiot zachowuje własny czas odnowienia. |
+| `after_use` | `item` | tak | Proponowany stos. Wymaga `world_write`. Pusty tag złożony opróżnia rękę. Pusta sekwencja bajtów wycofuje propozycję. Nieprawidłowy stos, brak możliwości jego zapisu, zwiększenie liczby sztuk oraz zmiana identyfikatora przedmiotu lub obowiązującego `use_cooldown` dają `bad_argument`. Po transakcji w tym samym użyciu wynikiem jest `conflict`. Propozycja przepada, jeśli przy wyjściu z funkcji obsługi `handled` ma wartość false. `Observe` widzi propozycję przed jej zastosowaniem. Anulowanie użycia lub zmiana zawartości ręki odrzuca zmianę i czas odnowienia. Opcjonalne. |
 
 ## player_crafted
 
@@ -1312,13 +1313,111 @@ Gracz kliknął blok lewym przyciskiem myszy. Zaczyna go kopać albo niszczy go 
 | `state` | `u32` | nie | ID stanu bloku nadane w czasie działania serwera. |
 | `item` | `item` | nie | Przedmiot w głównej ręce. Pole pomijane, gdy ręka jest pusta. Opcjonalne. |
 
+## projectile_prepare
+
+Wywoływane raz przed załadowaniem kuszy, oddaniem salwy, rzutem przedmiotem, zarzuceniem wędki, rzuceniem oka Endera lub użyciem rakiety przez gracza. Anulowanie zachowuje amunicję, ładunek i wytrzymałość. Ładowanie i strzał to osobne czynności. Zwijanie żyłki i użycie Torpedy nie wywołują zdarzenia. Pominięcie pytania także blokuje użycie. Oko Endera pyta przed rozpoczęciem szukania twierdzy.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 86 | 1.59 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz używający przedmiotu. |
+| `hand` | [`enum:Hand`](types.md#hand) | nie | Użyta ręka. |
+| `item` | `item` | nie | Cały stos w ręce przed użyciem, wraz ze wszystkimi załadowanymi pociskami. |
+| `ammo` | `item` | nie | Wybrany stos amunicji przed pobraniem lub pierwszy załadowany pocisk przy strzale z kuszy. Pole pomijane bez osobnej amunicji. Opcjonalne. |
+| `phase` | [`enum:ProjectilePhase`](types.md#projectilephase) | nie | Czy gracz ładuje broń, czy strzela. |
+| `power` | `f32` | nie | Siła strzału z łuku od 0,1 do 1. Brak dla innych przedmiotów. Opcjonalne. |
+
+## projectile_fired
+
+Wywoływane raz na każdy pocisk gracza przyjęty przez świat, w tym rzucone trójzęby, rakiety odpalone ręcznie i oczy Endera. Anulowany strzał i odmowa utworzenia pocisku nie wywołują zdarzenia. Następuje przed efektami zaklęć przy tworzeniu pocisku. Gdy gracz wyczerpie budżet lub zdarzenie jest zbyt duże, serwer może pominąć powiadomienie. Nie licz w ten sposób amunicji.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 87 | 1.59 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz używający przedmiotu. |
+| `hand` | [`enum:Hand`](types.md#hand) | nie | Użyta ręka. |
+| `item` | `item` | nie | Cały stos w ręce przed użyciem, wraz ze wszystkimi załadowanymi pociskami. |
+| `ammo` | `item` | nie | Dokładna strzała lub rakieta wystrzelona z broni. Pole pomijane bez osobnej amunicji. Opcjonalne. |
+| `projectile` | [`handle:entity`](README.md#handles) | nie | Przyjęty pocisk. Użyj tego uchwytu do rozpoznania go w `projectile_hit`. |
+| `shot` | `i64` | nie | Dodatni numer strzału w ramach bieżącego połączenia gracza. Wszystkie pociski w salwie mają ten sam numer. |
+| `index` | `i32` | nie | Pozycja w salwie liczona od 0, zawsze 0 dla pojedynczego strzału. Anulowane, odrzucone lub pominięte pociski pozostawiają luki. |
+
+## item_damage
+
+Przedmiot używany lub noszony przez gracza zaraz straci wytrzymałość. Anulowanie chroni przedmiot i pozwala dokończyć czynność.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 88 | 1.60 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `item` | `item` | nie | Stos przed zmianą. |
+| `slot` | `i32` | nie | Pierwotne miejsce w ekwipunku lub -1 dla przedmiotu na kursorze albo poza ekwipunkiem. |
+| `amount` | `i32` | tak | Ubytek wytrzymałości po uwzględnieniu zaklęć. Ustaw zero, aby mu zapobiec. |
+| `asked` | `i32` | nie | Koszt wytrzymałości przed uwzględnieniem zaklęć. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Byt używający lub noszący przedmiot. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się byt. |
+| `equipment` | `str` | nie | Miejsce wyposażenia, na przykład mainhand lub chest. |
+| `left` | `i32` | nie | Pozostała wytrzymałość przed zmianą. |
+| `max` | `i32` | nie | Maksymalna wytrzymałość. |
+| `can_break` | `bool` | nie | Czy przy tym użyciu przedmiot może się zniszczyć. |
+
+## mob_item_damage
+
+Ekwipunek stworzenia zaraz straci wytrzymałość. Anulowanie zapobiega zużyciu.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 89 | 1.60 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Byt używający lub noszący przedmiot. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się byt. |
+| `equipment` | `str` | nie | Miejsce wyposażenia, na przykład mainhand lub chest. |
+| `item` | `item` | nie | Stos przed zmianą. |
+| `amount` | `i32` | tak | Ubytek wytrzymałości po uwzględnieniu zaklęć. Ustaw zero, aby mu zapobiec. |
+| `asked` | `i32` | nie | Koszt wytrzymałości przed uwzględnieniem zaklęć. |
+| `left` | `i32` | nie | Pozostała wytrzymałość przed zmianą. |
+| `max` | `i32` | nie | Maksymalna wytrzymałość. |
+
+## item_mend
+
+Doświadczenie ma naprawić przedmiot. Anulowanie pozostawia go bez zmian i przekazuje graczowi pozostałe doświadczenie.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 90 | 1.60 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `item` | `item` | nie | Stos przed zmianą. |
+| `slot` | `i32` | nie | Pierwotne miejsce w ekwipunku lub -1 dla przedmiotu na kursorze albo poza ekwipunkiem. |
+| `orb` | [`handle:entity`](README.md#handles) | nie | Kula doświadczenia. Pole pomijane przy doświadczeniu z wydobycia. Opcjonalne. |
+| `points` | `i32` | nie | Liczba dostępnych punktów doświadczenia. |
+| `amount` | `i32` | tak | Przywracana wytrzymałość. Może przekroczyć worth do wysokości uszkodzenia przedmiotu. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się byt. |
+| `equipment` | `str` | nie | Miejsce wyposażenia, na przykład mainhand lub chest. |
+| `target` | `i32` | tak | Miejsce przedmiotu do naprawy. Ustaw indeks w ekwipunku od 0 do 40. |
+| `worth` | `i32` | nie | Liczba punktów wytrzymałości, które można przywrócić dostępnym doświadczeniem. |
+| `left` | `i32` | tak | Zachowane doświadczenie od zera do points. Zwykły koszt jest zaokrąglany w dół i może wynosić zero. Opcjonalne. |
+
 ## anvil_prepare
 
 Kowadło ustala wynik po zmianie któregoś stosu lub nazwy. Zdarzenie nie zachodzi, gdy pierwsze pole jest puste. Procedury obsługi ustalają wyświetlany wynik oraz koszt. Anulowanie pozostawia puste pole wyniku. Odbiór opróżnia pierwsze pole, zużywa `materials` przedmiotów z drugiego i `cost` poziomów oraz może uszkodzić kowadło. W trybie kreatywnym nie obowiązują koszt poziomów ani `limit`. Jeżeli stosy nie mieszczą się w zdarzeniu, serwer zapisuje ostrzeżenie w dzienniku i stosuje zwykły wynik gry.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 86 | 1.45 | region | tak | `core` |
+| 91 | 1.61 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1340,7 +1439,7 @@ Kamień szlifierski ustala wynik po zmianie jednego ze stosów. Zdarzenie nie za
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 87 | 1.45 | region | tak | `core` |
+| 92 | 1.61 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1358,7 +1457,7 @@ Stół do zaklinania oblicza oferty dla włożonego przedmiotu. Przy pustym polu
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 88 | 1.45 | region | tak | `core` |
+| 93 | 1.61 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1377,7 +1476,7 @@ Gracz zamierza zakląć przedmiot przy stole do zaklinania. Poza trybem kreatywn
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 89 | 1.45 | region | tak | `core` |
+| 94 | 1.61 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1398,7 +1497,7 @@ Stół kowalski ma wynik dla obecnych składników. Procedury obsługi mogą zmi
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 90 | 1.45 | region | tak | `core` |
+| 95 | 1.61 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |

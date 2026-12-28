@@ -28,7 +28,7 @@ import world.event_source.{EventSource}
 import world.uuids.{uuid_tag}
 import world.vibrations.{post_chunk_reads}
 import world.clip.{ResetFacts, border_shape, close_to_border, resets_fall}
-import world.collision.{Aabb, CollisionBlocks, counted_in, full_block_at}
+import world.collision.{Aabb, CollisionBlocks, EnvBox, EnvRead, counted_in, full_block_at}
 import world.currents.{FlowFacts, InFluids, InOwn, apply_impulses, current_impulse, fluids_seen_in, in_own, own_impulse}
 import world.refs.{EntityRefs}
 import world.inside.{Acted, Collector, GatewayExit, GatewayMove, Gateways, InsideFacts, Movement, PortalProcess, Rain, Travel}
@@ -513,6 +513,9 @@ pub struct Body {
     /// The moves it's made this tick, `movementThisTick`, which the blocks it's inside act on it
     /// along (D434).
     pub moves: List<Movement> = List<Movement>()
+    dry_env: EnvBox = EnvBox()
+    dry_scanned: bool = false
+    pub plain_env: EnvBox = EnvBox()
     /// The moves the blocks it was inside last acted on it along, `finalMovementsThisTick`, which
     /// an item at rest has them act on it along again (D435).
     pub last_moves: List<Movement> = List<Movement>()
@@ -927,7 +930,23 @@ impl Body {
                 inner.min_y = top
             }
         }
+        let (fx0, fy0, fz0) = (i32.saturate(inner.min_x.floor()), i32.saturate(inner.min_y.floor()), i32.saturate(inner.min_z.floor()))
+        let fx1 = i32.saturate(inner.max_x.ceil()) - 1
+        let fy1 = i32.wrap((i64(i32.saturate(inner.max_y.ceil())) - 1).max(i64(i32.MIN)))
+        let fz1 = i32.saturate(inner.max_z.ceil()) - 1
+        let dry_now = not none_seen and not self.in_water and self.water == 0.0 and self.lava == 0.0 and not self.in_swimmable and self.in_own.depth == 0.0 and self.in_own.water == 0.0 and not self.in_own.water_eyes and not self.water_eyes and not self.lava_eyes and not self.swimmable_eyes and not self.touched_water
+        if dry_now and self.dry_env.stamp.edits != 0u64 and self.dry_env.x0 == fx0 and self.dry_env.y0 == fy0 and self.dry_env.z0 == fz0 and self.dry_env.x1 == fx1 and self.dry_env.y1 == fy1 and self.dry_env.z1 == fz1 {
+            let nwg = blocks.env_hit(fx0, fy0, fz0, fx1, fy1, fz1, self.dry_env.stamp, if self.dry_scanned { EnvRead.FluidScan } else { EnvRead.FluidSections })
+            if nwg != 0u64 { self.dry_env.stamp.edits = nwg; return false }
+        }
         let r = if none_seen { InFluids() } else { fluids_seen_in(f, t.flow, blocks, whole, inner, not pushed, some(eyes)) }
+        if r.dry_box and fx0 <= fx1 and fy0 <= fy1 and fz0 <= fz1 {
+            let stamp = blocks.env_save(fx0 - 1, fz0 - 1, fx1 + 1, fz1 + 1)
+            if stamp.edits != 0u64 {
+                self.dry_env = EnvBox { stamp: stamp, x0: fx0, y0: fy0, z0: fz0, x1: fx1, y1: fy1, z1: fz1 }
+                self.dry_scanned = r.scanned
+            }
+        }
         self.touched_water = false
         self.water = r.water
         self.lava = r.lava
@@ -2261,6 +2280,29 @@ impl Body {
         self.to_save().save_into(mut t, kind)
     }
 
+    /// Returns a single top-level saved field without serializing the rest of the entity.
+    /// Returns `(false, none)` for fields not handled here, `(true, none)` when absent,
+    /// or `(true, some(tag))` with the exact tag `SavedBody.save_into` would write.
+    pub fn saved_field(self, key: String) -> (bool, Tag?) {
+        return match key {
+            "Pos" => (true, some(Tag.List([Tag.Double(self.x), Tag.Double(self.y), Tag.Double(self.z)]))),
+            "Motion" => (true, some(Tag.List([Tag.Double(self.vx), Tag.Double(self.vy), Tag.Double(self.vz)]))),
+            "Rotation" => (true, some(Tag.List([Tag.Float(self.y_rot), Tag.Float(self.x_rot)]))),
+            "fall_distance" => (true, some(Tag.Double(self.fall))),
+            "Fire" => (true, some(Tag.Short(i16.wrap(self.fire)))),
+            "Air" => (true, some(Tag.Short(i16.wrap(self.air)))),
+            "OnGround" => (true, some(flag(self.on_ground))),
+            "Invulnerable" => (true, some(flag(self.invulnerable))),
+            "PortalCooldown" => (true, some(Tag.Int(self.portal_cooldown))),
+            "UUID" => (true, some(uuid_tag(self.uuid))),
+            "NoGravity" => (true, if self.no_gravity { some(Tag.Byte(1i8)) } else { none }),
+            "CustomName" | "CustomNameVisible" | "Silent" | "Glowing" | "HasVisualFire" | "Tags" | "data" => {
+                (true, if let found = self.extras.find(key) { some(found.copy()) } else { none })
+            },
+            _ => (false, none),
+        }
+    }
+
     /// What `save_into` writes of it, as it is now, for another thread to put together (CAL-1781).
     pub fn to_save(self) -> SavedBody {
         return SavedBody {
@@ -2606,6 +2648,7 @@ fn floats(tag: JavaHashMap<String, Tag>, key: str) -> List<f32>? {
 /// checked only as far as it can be without them.
 pub struct FieldErrors {
     pub read: bool = false
+    pub missing_levels: List<String> = []
     pub by_key: List<(String, String)> = List<(String, String)>()
     pub by_index: List<(String, usize, String)> = List<(String, usize, String)>()
 }

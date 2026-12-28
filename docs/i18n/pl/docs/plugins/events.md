@@ -260,7 +260,7 @@ W jednym ticku serwer wywołuje najwyżej 16 zdarzeń `"status_ping"` i 16 zdarz
 | `"player_advancement_awarded"` | Nie | `player`, `advancement`, `criterion` |
 | `"player_experience_gain"` | Tak | `player`, `amount`*, `reason` |
 | `"player_level_change"` | Nie | `player`, `old_level`, `new_level` |
-| `"player_use_item"` | Tak | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
+| `"player_use_item"` | Tak | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_swing"` | Nie | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | Tak | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | Nie | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
@@ -319,7 +319,10 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Klient może wysłać `"player_use_item"` dla każdej z rąk, również wtedy, gdy wcześniejsza interakcja z blokiem lub bytem przekazała akcję do dalszej obsługi. Gracz nie musiał więc celować w powietrze. Sprawdź `hand`, `item` i `sneaking`. Aby wykonać własną akcję i zachować stos przedmiotów, ustaw `handled` na true. Za pomocą `cooldown_ticks` (od 0 do 72000) możesz niezależnie od `handled` ustawić czas odnowienia dla grupy, do której zwykle należy stos. Odliczanie zaczyna się w chwili użycia i zastępuje własny czas odnowienia przedmiotu. Anulowanie ma pierwszeństwo i nie uruchamia odliczania. Zdarzenie nie występuje, gdy ręka jest pusta, gracz jest w trybie widza lub trwa już odnowienie stosu. Te warunki sprawdzają za ciebie [zdolności przedmiotów](inventories.md#item-abilities) w SDK.
+Klient może wysłać `"player_use_item"` dla każdej z rąk, również wtedy, gdy wcześniejsza interakcja z blokiem lub bytem przekazała akcję do dalszej obsługi. Gracz nie musiał więc celować w powietrze. Sprawdź `hand`, `item` i `sneaking`. Aby wykonać własną akcję, ustaw `handled` na true. Za pomocą `cooldown_ticks` (od 0 do 72000) możesz niezależnie od `handled` ustawić czas odnowienia dla grupy, do której zwykle należy stos. Odliczanie zaczyna się w chwili użycia i zastępuje własny czas odnowienia przedmiotu. Anulowanie ma pierwszeństwo i nie uruchamia odliczania. Zdarzenie nie występuje, gdy ręka jest pusta, gracz jest w trybie widza lub trwa już odnowienie stosu. Te warunki sprawdzają za ciebie [zdolności przedmiotów](inventories.md#item-abilities) w SDK.
+
+Od wersji 1.57 funkcja obsługi z `world_write` może użyć `after_use`, aby zużyć ładunek przy przejęciu obsługi użycia. Zachowaj identyfikator przedmiotu i `use_cooldown` oraz nie zwiększaj liczby sztuk. Pusty tag złożony opróżnia rękę. Pusta sekwencja bajtów wycofuje propozycję. Przy wyjściu z tej samej funkcji `handled` musi mieć wartość true. `Observe` widzi propozycję, zanim serwer sprawdzi zawartość ręki. Anulowanie użycia lub zmiana zawartości ręki odrzuca zmianę i czas odnowienia. Teleportacja gracza przez funkcję obsługi też zużywa ładunek.
+Po samym ustawieniu `handled` przedmiot pozostaje w ręce gracza. Aby go zużyć i jednocześnie przyznać nagrodę, zobacz [transakcje przedmiotów](inventories.md#spending-items-and-giving-rewards).
 
 Zdarzenie `"player_swing"` sygnalizuje żądanie zamachu ręką, zanim serwer je obsłuży. Wskazuje główną rękę, trzymany w niej przedmiot, jeśli jest, oraz to, czy według serwera gracz się skrada. Tego zdarzenia nie możesz anulować. Za pomocą `"player_slot_change"` możesz odrzucić wybór innego slotu na pasku szybkiego dostępu. Serwer ponownie wysyła wtedy poprzedni slot i nie przerywa używania przedmiotu. Sloty mają numery od 0 do 8.
 
@@ -353,6 +356,9 @@ Zdarzenie występuje po zniknięciu przedmiotów z Klątwą znikania, zanim coko
 | `"container_close"` | Nie | `player`, `inventory` |
 | `"craft_item"` | Tak | `player`, `recipe`, `result`*, `grid`, `width`, `batch`, `action`, `button` |
 | `"player_crafted"` | Nie | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
+| `"item_damage"` | Tak | `player`, `item`, `slot`, `amount`*, `asked`, `entity`, `world`, `equipment`, `left`, `max`, `can_break` |
+| `"mob_item_damage"` | Tak | `entity`, `world`, `equipment`, `item`, `amount`*, `asked`, `left`, `max` |
+| `"item_mend"` | Tak | `player`, `item`, `slot`, `orb`?, `points`, `amount`*, `world`, `equipment`, `target`*, `worth`, `left`*? |
 | `"anvil_prepare"` | Tak | `player`, `pos`?, `first`, `second`?, `name`, `result`*?, `cost`*, `materials`*, `limit`*, `uncapped`?, `uncapped_cost`? |
 | `"grindstone_prepare"` | Tak | `player`, `pos`?, `first`?, `second`?, `result`*?, `xp_min`*, `xp_max`* |
 | `"smithing_prepare"` | Tak | `player`, `pos`?, `recipe`?, `template`?, `base`, `addition`?, `result`*?, `template_cost`*, `addition_cost`* |
@@ -361,6 +367,68 @@ Zdarzenie występuje po zniknięciu przedmiotów z Klątwą znikania, zanim coko
 | `"player_item_wear"` | Nie | `player`, `changes` |
 
 Zdarzenia `"player_break_check"`, `"block_break"` i `"player_mined"` zawierają `input_flags`, jeśli klient zgłosił stan klawiszy ruchu. Serwer odczytuje ostatni zgłoszony stan w ticku, w którym blok zostaje zniszczony. Dotyczy to również kolejnych bloków niszczonych w ramach tej samej serii. Wartości bitów to 1 dla ruchu do przodu, 2 do tyłu, 4 w lewo, 8 w prawo, 16 dla skoku, 32 dla skradania się i 64 dla sprintu. Serwer zeruje niezdefiniowane starsze bity.
+
+Zdarzenie `"item_damage"` występuje tuż przed utratą wytrzymałości przedmiotu gracza, a `"mob_item_damage"` dotyczy przedmiotu stworzenia. `asked` podaje pierwotny koszt, a `amount` koszt po uwzględnieniu zaklęć. Zdarzenie nie występuje w trybie kreatywnym, dla niezniszczalnego przedmiotu ani przy koszcie zmniejszonym do zera. Anuluj zdarzenie lub ustaw `amount` na zero, aby oszczędzić przedmiot. Czynność nadal dochodzi do skutku. Przy Wielostrzałach każdy pocisk ma osobny koszt. Rzucony trójząb zachowuje przynajmniej jeden punkt, nawet gdy wtyczka podniesie koszt.
+
+Dozowniki i kopia broni przechowywana przez pocisk nie wywołują tych zdarzeń. W trakcie wywołania wtyczki w trybie live nie występuje żadne z dwóch zdarzeń zużycia ani `item_mend`. Podczas tych trzech zdarzeń nawet wtyczka z `whole_world` nie może wczytać brakującego chunka.
+
+`slot` stosuje numerację `inventory_get` (0–40) lub ma wartość -1 dla przedmiotu na kursorze i każdego innego poza ekwipunkiem. `equipment` wskazuje miejsce wyposażenia. Podczas `item_damage` i `item_mend` wywołanie `inventory_set` dla ekwipunku gracza zwraca obecnie `STATUS_CONFLICT`. Użyj pól zdarzenia. Ten przykład chroni ostatni punkt stosu, gdy `heirloom:keep` w `minecraft:custom_data` ma wartość całkowitą 1.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.durability.{ItemWear}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "heirloom", api: "1.60")
+pub struct Heirloom {
+    spare: Spare
+}
+
+@on("item_damage")
+pub fn spare(ctx: RegionCtx, e: Event) ! AbiError {
+    var wear = try ItemWear.read(e)
+    if not wear.breaks() { return }
+    let item = try wear.item(ctx)
+    if let Tag.Int(1) = (try item.data_tag(ctx, "keep")) ?? Tag.End {
+        let last = wear.left - 1
+        try wear.set_amount(ctx, last)
+    }
+}
+```
+
+Zdarzenie `"item_mend"` występuje przy każdej naprawie opłacanej doświadczeniem. Przy doświadczeniu z wydobycia brakuje pola `orb`. Anulowanie przekazuje graczowi pozostałe `points`. Ustaw `target` na inne miejsce w ekwipunku, aby naprawić inny uszkodzony przedmiot. Gdy miejsce jest puste lub przedmiot jest nieuszkodzony, gracz otrzymuje wszystkie punkty. Serwer ogranicza `amount` do wielkości uszkodzenia. Ustaw `left` od zera do `points`, aby zmienić zwykły koszt. Pozostałe doświadczenie może naprawić kolejny przedmiot. Seria kończy się, gdy zmiana zapewnia darmową naprawę lub po 64. zdarzeniu.
+
+`send_to` zmienia cel, ale do czasu ustawienia wartości `Mend.amount()` nadal podaje wielkość naprawy pierwotnego przedmiotu. Domyślnie serwer wykorzystuje całe `worth` do naprawy nowego przedmiotu, do wysokości jego uszkodzenia. Ustawienie `amount` pozwala naprawić więcej, niż pokrywa doświadczenie. Koszt jest zaokrąglany w dół, więc naprawa za mniej niż jeden punkt jest darmowa.
+
+Ta wtyczka zwraca połowę kosztu w zaokrągleniu w dół, gdy `tinker:discount` w stosie ma wartość całkowitą 1.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.durability.{Mend}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "tinker", api: "1.60")
+pub struct Tinker {
+    save: Save
+}
+
+@on("item_mend")
+pub fn save(ctx: RegionCtx, e: Event) ! AbiError {
+    var mend = try Mend.read(e)
+    let item = try mend.item(ctx)
+    if let Tag.Int(1) = (try item.data_tag(ctx, "discount")) ?? Tag.End {
+        let left = mend.left()
+        let refund = (mend.experience - left) / 2
+        try mend.set_left(ctx, left + refund)
+    }
+}
+```
+
+Jeśli wtyczka nasłuchuje jednego z tych trzech zdarzeń, całe zdarzenie wraz ze stosem i pozostałymi polami musi się zmieścić w 1 MiB (1 048 576 bajtów). Dekoder NBT ma limit pamięci 2 MiB. Gdy serwer nie może zakodować lub ponownie odczytać zdarzenia, wtyczka niczego nie otrzymuje, a zmianę uznaje się za anulowaną. Czynność dochodzi do skutku, przedmiot pozostaje bez zmian, a gracz otrzymuje niewykorzystane doświadczenie. Jeśli żadna wtyczka nie nasłuchuje tego zdarzenia, obowiązuje zwykły koszt.
 
 Zdarzenie `"player_item_wear"` informuje wtyczkę, które przedmioty gracza straciły wytrzymałość w danym ticku. Serwer wywołuje je w następnym ticku gry tego gracza, po uwzględnieniu zaklęć i napraw z tego samego ticka, w tym zaklęcia Naprawa. Pomija sloty, w których ostatecznie nie ubyło wytrzymałości. Lista `changes` zawiera po jednym tagu złożonym na slot. Każdy wpis zawiera `slot` (od 0 do 45 w menu gracza lub 46 dla kursora), `item` (stos przed pierwszą zmianą w danym ticku), `max` (maksymalną wytrzymałość) i `left` (pozostałą wytrzymałość lub 0, jeśli przedmiot się zepsuł). Poniższa wtyczka ostrzega gracza, gdy narzędzie jest już prawie zużyte.
 
@@ -411,6 +479,14 @@ W API 1.5 dodano `"world_restore_result"`, które przekazuje wynik wywołania `w
 Użyj `"player_break_check"`, aby zabezpieczyć blok przed usunięciem, również na żądanie wtyczki. Pierwsze uderzenie mogło już wywołać efekt bloku. Funkcja obsługi może odczytać dane, zapisać wpis w dzienniku lub anulować zniszczenie bloku. Gdy jedna funkcja sprzeciwi się usunięciu bloku, żadna kolejna nie może tego cofnąć.
 
 Do samej obserwacji wystarczy uprawnienie `events`. Funkcja, która może zablokować zniszczenie bloku, potrzebuje też `protect_mining`. Jeśli taka funkcja zakończy się błędem, serwer odmówi zniszczenia bloku. Jeśli po serii błędów serwer wyłączy wtyczkę, wydobywanie pozostanie zablokowane, dopóki nie naprawisz lub nie usuniesz wtyczki i nie uruchomisz ponownie serwera.
+
+Od API 1.47 wtyczka, która niczego nie chroni, może pozwolić na dalsze wydobywanie bez swojej funkcji obsługi, gdy zostanie wyłączona. Służy do tego `required: false`:
+
+```calx
+@on("player_break_check", required: false)
+```
+
+Dopóki wtyczka działa, nieudane wywołanie nadal odrzuca dane zniszczenie bloku. Wartością domyślną jest `true` i wtyczka chroniąca bloki powinna ją zachować. Jeśli wtyczka ma dwie funkcje obsługi o tym samym priorytecie, obie potrzebują `required: false`. Na serwerze starszym niż API 1.47 wydobywanie bez tej funkcji nadal jest zablokowane. Bez atrybutów SDK wywołaj `event_set_required` podczas ładowania.
 
 Podczas kontroli użyj UUID gracza i lokalnej reguły. Możesz odczytać dane lub konfigurację wtyczki. Nie możesz tu wywołać `permission_check`, funkcji ekwipunku ani innych usług.
 
@@ -470,7 +546,7 @@ import calcite.attrs.{on, plugin}
 import calcite.enchanting.{AnvilWork}
 import calcite.kit.{Event}
 
-@plugin(id: "forge", name: "Forge", version: "0.1.0", api: "1.45")
+@plugin(id: "forge", name: "Forge", version: "0.1.0", api: "1.61")
 pub struct Forge {
     anvil: Anvil
 }
@@ -508,7 +584,7 @@ import calcite.attrs.{on, plugin}
 import calcite.enchanting.{TableEnchant, TableOffers}
 import calcite.kit.{Event}
 
-@plugin(id: "arcane", name: "Arcane", version: "0.1.0", api: "1.45")
+@plugin(id: "arcane", name: "Arcane", version: "0.1.0", api: "1.61")
 pub struct Arcane {
     offers: Offers
     enchant: Enchant
@@ -571,8 +647,10 @@ Serwer wywołuje `"container_close"` raz przy zamknięciu lub zastąpieniu otwar
 | `"piston_committed"` | Nie | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | Nie | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | Nie | `entity`, `world`, `pos`, `state`, `dropped` |
+| `"projectile_fired"` | Nie | `player`, `hand`, `item`, `ammo`?, `projectile`, `shot`, `index` |
 | `"projectile_launch"` | Tak | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`* |
 | `"projectile_hit"` | Tak | `projectile`, `entity`?, `pos`? |
+| `"projectile_prepare"` | Tak | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | Tak | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | Tak | `entity`, `target`*? |
 | `"portal_use"` | Tak | `entity`, `from`, `to` |
@@ -611,6 +689,14 @@ Serwer wywołuje `"entity_remove"`, gdy byt zniknie na dobre. Pole `reason` ma w
 Zdarzenie `"entity_heal"` występuje, gdy ranny gracz lub mob ma odzyskać zdrowie. Pole `reason` ma wartość `eating` w przypadku jedzenia, nasycenia i przedmiotów podawanych mobom przez gracza, na przykład sztabki żelaza dla żelaznego golema. Wartość `peaceful` oznacza leczenie na pokojowym poziomie trudności, a `regen` efekt Regeneracji lub samoczynne leczenie się moba, na przykład withera, otuszka, konia lub szczęśliwego ghasta. Wartość `magic` oznacza natychmiastowe leczenie, a `wither` leczenie po zabiciu kogoś wystrzeloną przez siebie czaszką withera. W `amount` podaj skończoną liczbę punktów zdrowia nie mniejszą niż 0. Nadal obowiązuje maksymalny poziom zdrowia. Anulowanie zatrzymuje tylko leczenie. Napój lub jedzenie nadal się zużywa, a naturalne leczenie nadal kosztuje punkty nasycenia lub głodu. Serwer stosuje zmiany zlecone przez funkcję obsługi po zakończeniu bieżącego kroku. Wywołanie `entity_heal` przez samą wtyczkę nie wywołuje tego zdarzenia. Nie wywołują go też gracze i moby z pełnym zdrowiem, stojaki na zbroję ani smok Endu leczony przez swoje kryształy.
 
 Serwer wywołuje `"projectile_hit"`, gdy strzała, trójząb, rzucony przedmiot, kula ognia, ładunek wiatru, pocisk shulkera, ślina lamy, haczyk wędki lub rakieta fajerwerkowa trafia w byt lub blok, zanim wystąpią skutki trafienia. Pole `entity` wskazuje trafiony byt, którym może być również gracz. W przypadku smoka Endu zawsze wskazuje samego smoka, niezależnie od trafionej części ciała. Przy trafieniu w blok `pos` podaje jego pozycję. Jeśli anulujesz trafienie w byt, pocisk poleci dalej i już nie trafi w ten byt. Jeśli anulujesz trafienie w blok, blok pozostanie nienaruszony. Rzucony przedmiot, kula ognia, pocisk shulkera lub ślina znikną wtedy bez efektu. Strzała, trójząb lub haczyk nadal się zatrzymają, a rakieta poleci dalej. Strzała trafiająca kilka bytów wywołuje zdarzenie dla każdego z osobna. Haczyk leżący na bloku lub rakieta dociskana do bloku wywołuje zdarzenie co tick. Granica świata go nie wywołuje. Zmiany w świecie zlecone przez funkcję obsługi wchodzą w życie po trafieniu.
+
+Anuluj `"projectile_prepare"`, aby zatrzymać całą salwę przed zużyciem amunicji lub wytrzymałości. Jeśli serwer pominie sprawdzenie, które subskrybuje wtyczka, również zablokuje użycie. Dla kuszy `phase` ma wartość `load` przed pobraniem amunicji i `launch` przed strzałem. Pozostałe pociski używają `launch`. Po anulowaniu `launch` kusza pozostaje załadowana. Tylko łuk podaje w `power` siłę strzału od 0,1 do 1. Oko Endera pyta przed rozpoczęciem szukania twierdzy, nawet jeśli jej nie znajdzie. Zwijanie żyłki i użycie Torpedy nie wywołują zdarzenia.
+
+`"projectile_fired"` zgłasza każdy pocisk przyjęty przez świat przed zastosowaniem zaklęć działających przy tworzeniu pocisku. Porównaj `projectile` w `"projectile_hit"`. Oba zdarzenia dotyczą tylko działań graczy, w tym rzucania trójzębami, ręcznego odpalania rakiet i używania oczu Endera.
+
+Wszystkie pociski w salwie mają wspólny dodatni numer `shot` w ramach bieżącego połączenia gracza. `index` zaczyna się od 0, także dla pojedynczego strzału. Anulowane lub odrzucone pociski pozostawiają luki. Gdy gracz wyczerpie budżet lub zdarzenie jest zbyt duże, serwer może pominąć powiadomienie. Nie licz w ten sposób amunicji.
+
+Oba zdarzenia podają użytą rękę w `hand` i cały stos przed użyciem w `item`, w tym własne dane i pełny ładunek kuszy. Przy rzucie jest to przedmiot trzymany w ręce. Opcjonalne pole `ammo` zawiera wybrany stos przed pobraniem, pierwszy załadowany pocisk przed strzałem z kuszy lub dokładną strzałę albo rakietę, która została wystrzelona. Użyj `Filter.Weapon` dla przedmiotu w ręce i `Filter.Stack` dla osobnej amunicji. W obu procedurach `inventory_set` dla gracza zwraca `STATUS_CONFLICT`. Dotyczy to też usług i własnych zdarzeń wywoływanych przez którąkolwiek z tych procedur.
 
 Serwer wywołuje `"projectile_launch"`, zanim gracz wystrzeli lub rzuci strzałę, rakietę z kuszy, miotaną miksturę, perłę Endu, śnieżkę, kulę lodu, jajko, butelkę doświadczenia, ładunek wiatru lub haczyk wędki. Każdy strzał możesz anulować osobno. Pocisk się wtedy nie pojawi, a zaklęcia działające w chwili jego pojawienia się zostaną pominięte. Użycie przedmiotu nadal się liczy, łącznie z jego zużyciem i zużyciem broni.
 
@@ -725,4 +811,4 @@ Wtyczka otrzymuje `"plugin_enabled"` dla innych wtyczek, które zakończą łado
 
 Po zatwierdzeniu przeładowania serwer wysyła `"plugin_disabled"` z polem `reason` ustawionym na `reload`, a następnie `"plugin_enabled"`. Jeśli odrzuci próbę załadowania lub zastąpienia wtyczki, nie wyśle powiadomienia o włączeniu ani przeładowaniu. Gdy wtyczka zostanie wyłączona z powodu błędu, obserwatorzy otrzymają `budget` przy przekroczeniu limitu czasu lub paliwa, a `faults` w przypadku paniki lub zwrócenia statusu błędu. Host dostarcza te powiadomienia poza wywołaniem, które zakończyło się błędem, w następnym ticku lub przed przeładowaniem albo zatrzymaniem serwera. Błąd u odbiorcy zgłosi dopiero po zakończeniu obsługi bieżącego powiadomienia. Przy ostatecznym zatrzymaniu serwer wyładowuje wtyczki w odwrotnej kolejności i wysyła `unload` wyłącznie do nadal działających odbiorców. Podczas przekazywania sesji, które można jeszcze cofnąć, nie wysyła powiadomień o wyładowaniu.
 
-Obecnie wywoływane: `"anvil_prepare"`, `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"enchanting_apply"`, `"enchanting_prepare"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_remove"`, `"entity_spawn"`, `"entity_target"`, `"explosion"`, `"falling_block_land"`, `"game_rule_change"`, `"grindstone_prepare"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_hit"`, `"projectile_launch"`, `"recipe_book_place"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"smithing_prepare"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`.
+Obecnie wywoływane: `"anvil_prepare"`, `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"enchanting_apply"`, `"enchanting_prepare"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_remove"`, `"entity_spawn"`, `"entity_target"`, `"explosion"`, `"falling_block_land"`, `"game_rule_change"`, `"grindstone_prepare"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_damage"`, `"item_drop"`, `"item_mend"`, `"item_pickup"`, `"item_pickup_committed"`, `"mob_item_damage"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_fired"`, `"projectile_hit"`, `"projectile_launch"`, `"projectile_prepare"`, `"recipe_book_place"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"smithing_prepare"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`.

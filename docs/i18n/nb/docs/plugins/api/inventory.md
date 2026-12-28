@@ -48,7 +48,7 @@ Resultat: `bytes`. Itemstabelen som NBT, eller tomt for en ledig plass.
 
 ## inventory_set
 
-Legger en itemstabel på en plass. Gir `denied` for et skrivebeskyttet øyeblikksbilde, for eksempel det fra `inventory_click`, og `conflict` for inventaret til en spiller etter `player_grant_items` i samme kall.
+Legger en itemstabel på en plass. Gir `denied` for et skrivebeskyttet øyeblikksbilde, for eksempel det fra `inventory_click`, og `conflict` for inventaret til en spiller etter `player_grant_items` eller `player_item_transaction` i samme kall. Gir også `conflict` for spillerens inventar i `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` og `player_advancement_awarded`, også i tjenester og egendefinerte hendelser de kaller.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -296,5 +296,43 @@ int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, siz
 | `use_max` | `bool` | Legg inn flest mulige komplette sett. |
 | `reply` | `str` | Valgfri svarkanal i spillfasen. |
 | `reply_prefix` | `bytes` | Opptil 128 byte før resultatet. Tomt uten svarkanal. |
+
+Returnerer 0 når kallet lykkes.
+
+## player_item_sequence
+
+Les nummeret på den siste fullførte gjenstandstransaksjonen for dette programtillegget og spilleren. Sjekk nummeret i et senere kall. Det lagres med inventaret. En skadet kvittering gir bad_layout. Når 1024 ID-er for programtillegg er registrert, får en ny ID budget_exceeded.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 445 | 1.58 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren som kallet har tilgang til inventaret til. |
+
+Resultat: `i64`. Null før første transaksjon, deretter det siste fullførte nummeret.
+
+## player_item_transaction
+
+Forbered erstatninger og belønninger sammen i avsenderens regionkommando eller i den første behandleren av player_use_item som setter handled til true. Andre kall gir wrong_phase. Hvis den brukte plassen mangler eller er uendret, eller forespørselen er ugyldig, får du bad_argument. Bare plassmangel gir denied. En utdatert stabel, feil nummer, samme plass flere ganger eller en konkurrerende skriving som after_use gir conflict. Ugyldig NBT eller en skadet kvittering gir bad_layout. Overskridelse av grensen for kvitteringer eller effekter gir budget_exceeded. Hvis kommandoen mislykkes, bruken avbrytes eller noen skriver til inventaret igjen, kan planen fortsatt forkastes uten varsel. Sjekk player_item_sequence senere.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 446 | 1.58 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren som sendte kommandoen eller bruker gjenstanden. |
+| `sequence` | `i64` | Neste nummer fra og med én. Bruk samme nummer ved nytt forsøk. |
+| `request` | `bytes` | En navnløs NBT-sammensetning på høyst 262144 byte, inkludert både before og after. Listen changes har 1 til 41 ulike plasser. Hver rad har en Int kalt slot og de valgfrie stablene before og after. En manglende stabel betyr tom plass. Den valgfrie listen give legger til 1 til 36 stabler etter erstatningene. En kommando kan sende bare give. |
 
 Returnerer 0 når kallet lykkes.

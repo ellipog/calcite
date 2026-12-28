@@ -1272,13 +1272,32 @@ int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 
 结果： `bytes`. 以 NBT 文本组件表示的后缀；没有后缀时为空文本组件。
 
+## player_merchant_preview
+
+预留村民未来的交易。如果同一村民的交易界面仍然打开，且客户端已声明该频道，则发送预览。没有交易时载荷为 0，否则为 1 后接原版交易编码。预留的交易会随村民保存，在升级时解锁。 `plugin.toml` 缺少 `protocol` 时返回 `unsupported`。交易按预览时村民所在的位置生成，价格不计声望和村庄英雄效果。原版探险家地图在对应等级解锁前可通过重置重新抽取。解锁时，服务器才会在后台从村民当前位置搜索目标。地图生成后才会显示对应的交易。找不到目标时，服务器会尝试同一交易集中的其他未用交易。仅当探险家地图修饰器后紧跟原版丢弃过滤器时才会推迟搜索。其他格式的数据包仍可能在当前游戏刻内搜索。重置时保留包含已生成地图的批次。载荷过大时跳过发送，不报错。每次重置或升级后需重新请求预览。 未打开交易界面或频道未注册时返回 `not_found`，流浪商人返回 `bad_argument`，插件无权使用频道时返回 `denied`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 444 | 1.54 | region, server, live | `world_write` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 打开交易界面的玩家。 |
+| `channel` | `str` | 此插件注册的游戏阶段频道。 |
+
+成功时返回 0。
+
 ## player_enchantment_seed
 
 读取附魔台为玩家生成选项时使用的种子。玩家每次附魔后它都会改变。不包括尚未提交的更改。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 441 | 1.45 | region, server, live | 无 | `core` | 不绑定协议版本 |
+| 447 | 1.61 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
@@ -1296,7 +1315,7 @@ int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 442 | 1.45 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+| 448 | 1.61 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);

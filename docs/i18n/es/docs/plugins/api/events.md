@@ -1035,8 +1035,9 @@ Antes de usar un objeto sin dirigir la acción a un bloque o entidad. El cliente
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano que se usó. |
 | `item` | `item` | no | La pila de objetos. |
 | `sneaking` | `bool` | no | Si el servidor considera que el jugador está agachado. |
-| `handled` | `bool` | sí | Usa true para reemplazar el uso normal. El servidor conserva el objeto y aplica solo la recarga solicitada. |
+| `handled` | `bool` | sí | Usa true para reemplazar el uso normal. El tiempo de reutilización solicitado se aplica al objeto original. El objeto se queda en la mano salvo que lo cambie `after_use` o una transacción. |
 | `cooldown_ticks` | `i32` | sí | De 1 a 72000 para iniciar una recarga de esos ticks en el grupo normal del objeto, se reemplace o no el uso. Empieza con el uso y reemplaza la recarga propia del objeto. Con 0 no se inicia ninguna, y un uso normal conserva la del objeto. |
+| `after_use` | `item` | sí | Pila propuesta. Requiere `world_write`. Un compuesto vacío deja la mano vacía. Una secuencia de bytes vacía retira la propuesta. Las pilas no válidas o que no se pueden guardar, los aumentos de cantidad y los cambios de ID del objeto o de `use_cooldown` efectivo dan `bad_argument`. Después de una transacción en el mismo uso da `conflict`. La propuesta se descarta si `handled` vale false al terminar el manejador. `Observe` ve la propuesta antes de que se aplique. Si se cancela el uso o cambia el contenido de la mano, se descartan la modificación y el enfriamiento. Opcional. |
 
 ## player_crafted
 
@@ -1312,13 +1313,111 @@ Un jugador hizo clic izquierdo en un bloque: empieza a picarlo, o lo rompe al in
 | `state` | `u32` | no | Su ID de estado de bloque en tiempo de ejecución. |
 | `item` | `item` | no | El objeto de la mano principal, omitido si está vacía. Opcional. |
 
+## projectile_prepare
+
+Se dispara una vez antes de que un jugador cargue una ballesta, dispare una salva, lance un objeto, eche la caña, lance un ojo de ender o use un cohete. Al cancelar se conservan la munición, la carga y la durabilidad. Cargar y disparar son usos distintos. Recoger el sedal y usar Propulsión acuática omiten este evento. Si se omite la consulta, también se rechaza el uso. El ojo de ender consulta antes de buscar una fortaleza.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 86 | 1.59 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que usa el objeto. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | La mano utilizada. |
+| `item` | `item` | no | La pila completa en la mano antes del uso, con todos los proyectiles cargados. |
+| `ammo` | `item` | no | La pila de munición elegida antes de extraerla o el primer proyectil cargado al disparar una ballesta. Se omite si no hay munición aparte. Opcional. |
+| `phase` | [`enum:ProjectilePhase`](types.md#projectilephase) | no | Indica si el jugador está cargando o disparando. |
+| `power` | `f32` | no | Potencia del disparo del arco, de 0,1 a 1. Se omite para otros objetos. Opcional. |
+
+## projectile_fired
+
+Se dispara una vez por cada proyectil de un jugador que el mundo acepta, incluidos tridentes arrojados, cohetes lanzados a mano y ojos de ender. Si se cancela el lanzamiento o se rechaza la aparición, no hay evento. Se ejecuta antes de los encantamientos de aparición. El aviso puede omitirse si se agota el presupuesto del jugador o si el evento es demasiado grande. No lo uses para contar munición.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 87 | 1.59 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que usa el objeto. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | La mano utilizada. |
+| `item` | `item` | no | La pila completa en la mano antes del uso, con todos los proyectiles cargados. |
+| `ammo` | `item` | no | La flecha o el cohete exactos que disparó el arma. Se omite si no hay munición aparte. Opcional. |
+| `projectile` | [`handle:entity`](README.md#handles) | no | El proyectil aceptado. Usa este identificador para reconocerlo en `projectile_hit`. |
+| `shot` | `i64` | no | Número positivo del disparo en esta conexión del jugador. Lo comparten todos los proyectiles de una salva. |
+| `index` | `i32` | no | Posición en la salva a partir de 0. Vale 0 para un disparo individual. Los proyectiles cancelados, rechazados u omitidos dejan huecos. |
+
+## item_damage
+
+Un objeto que usa o lleva equipado un jugador va a perder durabilidad. Cancelar evita el desgaste y la acción sigue su curso.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 88 | 1.60 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `item` | `item` | no | La pila antes del cambio. |
+| `slot` | `i32` | no | Ranura original del inventario o -1 para un objeto en el cursor o fuera del inventario. |
+| `amount` | `i32` | sí | Durabilidad que se pierde tras aplicar los encantamientos. Pon cero para evitar la pérdida. |
+| `asked` | `i32` | no | Coste de durabilidad antes de los encantamientos. |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad que usa o lleva equipado el objeto. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo de la entidad. |
+| `equipment` | `str` | no | La ranura de equipo, como mainhand o chest. |
+| `left` | `i32` | no | Durabilidad restante antes del cambio. |
+| `max` | `i32` | no | Durabilidad máxima. |
+| `can_break` | `bool` | no | Indica si este uso puede romper el objeto. |
+
+## mob_item_damage
+
+El equipo de una criatura va a perder durabilidad. Cancelar evita el desgaste.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 89 | 1.60 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad que usa o lleva equipado el objeto. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo de la entidad. |
+| `equipment` | `str` | no | La ranura de equipo, como mainhand o chest. |
+| `item` | `item` | no | La pila antes del cambio. |
+| `amount` | `i32` | sí | Durabilidad que se pierde tras aplicar los encantamientos. Pon cero para evitar la pérdida. |
+| `asked` | `i32` | no | Coste de durabilidad antes de los encantamientos. |
+| `left` | `i32` | no | Durabilidad restante antes del cambio. |
+| `max` | `i32` | no | Durabilidad máxima. |
+
+## item_mend
+
+La experiencia va a reparar un objeto. Cancelar lo deja intacto y da al jugador la experiencia restante.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 90 | 1.60 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `item` | `item` | no | La pila antes del cambio. |
+| `slot` | `i32` | no | Ranura original del inventario o -1 para un objeto en el cursor o fuera del inventario. |
+| `orb` | [`handle:entity`](README.md#handles) | no | El orbe de experiencia. Se omite para la experiencia de minería. Opcional. |
+| `points` | `i32` | no | Experiencia aún disponible. |
+| `amount` | `i32` | sí | Durabilidad que se restaura. Puede superar worth hasta el límite del daño del objeto de destino. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo de la entidad. |
+| `equipment` | `str` | no | La ranura de equipo, como mainhand o chest. |
+| `target` | `i32` | sí | La ranura que se va a reparar. Admite índices de inventario del 0 al 40. |
+| `worth` | `i32` | no | Durabilidad que podría recuperar la experiencia disponible. |
+| `left` | `i32` | sí | Experiencia que se conserva, de cero a points. El coste habitual se redondea hacia abajo y puede ser cero. Opcional. |
+
 ## anvil_prepare
 
 Un yunque calcula lo que dan sus pilas después de que cambie una de ellas o el nombre. No se dispara con la primera ranura vacía. Lo que dejan los manejadores es lo que muestra el menú, lo que se obtiene al recoger el resultado y lo que cuesta. Al cancelarlo no queda nada que recoger. Recoger el resultado vacía la primera ranura, usa `materials` unidades de la segunda y `cost` niveles, y puede dañar el yunque. Un jugador en creativo no paga nada y no tiene `limit`. Si el evento es demasiado grande, el servidor registra una advertencia y usa el resultado del juego base.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 86 | 1.45 | region | sí | `core` |
+| 91 | 1.61 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1340,7 +1439,7 @@ Una afiladora calcula lo que dan sus pilas después de que cambie una de ellas. 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 87 | 1.45 | region | sí | `core` |
+| 92 | 1.61 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1358,7 +1457,7 @@ Una mesa de encantamientos calcula sus tres ofertas después de que cambie su ob
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 88 | 1.45 | region | sí | `core` |
+| 93 | 1.61 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1377,7 +1476,7 @@ Un jugador está a punto de encantar un objeto en una mesa de encantamientos. Ti
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 89 | 1.45 | region | sí | `core` |
+| 94 | 1.61 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1398,7 +1497,7 @@ La mesa de herrería tiene un resultado para los ingredientes actuales. Los mane
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 90 | 1.45 | region | sí | `core` |
+| 95 | 1.61 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |

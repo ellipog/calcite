@@ -1035,8 +1035,9 @@ Antes de usar o item na mão sem direcionar a ação a um bloco ou entidade. O c
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
 | `item` | `item` | não | A pilha de itens. |
 | `sneaking` | `bool` | não | Se o jogador está agachado segundo o servidor. |
-| `handled` | `bool` | sim | Defina como true para substituir o uso normal. O servidor mantém o item e aplica apenas a recarga solicitada. |
+| `handled` | `bool` | sim | Defina como true para substituir o uso normal. O tempo de recarga solicitado se aplica ao item original. O item fica na mão, a menos que `after_use` ou uma transação o altere. |
 | `cooldown_ticks` | `i32` | sim | De 1 a 72000 para iniciar uma recarga com essa duração em ticks no grupo normal do item, com o uso substituído ou não. Ela começa com o uso e substitui a recarga do próprio item. Com 0 nenhuma é iniciada, e um uso normal mantém a do item. |
+| `after_use` | `item` | sim | Pilha proposta. Exige `world_write`. Um composto vazio esvazia a mão. Uma sequência de bytes vazia retira a proposta. Pilhas inválidas ou que não podem ser salvas, aumentos na quantidade e alterações do ID do item ou do `use_cooldown` em vigor resultam em `bad_argument`. Depois de uma transação no mesmo uso, o resultado é `conflict`. A proposta é descartada se `handled` for false quando o manipulador retornar. `Observe` vê a proposta antes da aplicação. Se o uso for cancelado ou o conteúdo da mão mudar, a alteração e a recarga serão descartadas. Opcional. |
 
 ## player_crafted
 
@@ -1312,13 +1313,111 @@ Um jogador clicou com o botão esquerdo em um bloco: começa a cavá-lo, ou o qu
 | `state` | `u32` | não | Seu ID de estado de bloco em tempo de execução. |
 | `item` | `item` | não | O item na mão principal, omitido se vazia. Opcional. |
 
+## projectile_prepare
+
+Disparado uma vez antes que o jogador carregue uma besta, dispare uma salva, arremesse um item, lance o anzol, lance um olho do End ou use um foguete. Cancelar preserva a munição, a carga e a durabilidade. Carregar e disparar são usos separados. Recolher a linha e usar Correnteza não disparam o evento. Pular a consulta também impede o uso. O olho do End faz a consulta antes de buscar uma fortaleza.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 86 | 1.59 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que usa o item. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
+| `item` | `item` | não | A pilha completa na mão antes do uso, com todos os projéteis carregados. |
+| `ammo` | `item` | não | A pilha de munição escolhida antes da retirada ou o primeiro projétil carregado ao disparar uma besta. Ausente quando não há munição separada. Opcional. |
+| `phase` | [`enum:ProjectilePhase`](types.md#projectilephase) | não | Indica se o jogador está carregando ou disparando. |
+| `power` | `f32` | não | Força do disparo do arco, de 0,1 a 1. Ausente para outros itens. Opcional. |
+
+## projectile_fired
+
+Disparado uma vez por projétil de jogador aceito pelo mundo, incluindo tridentes arremessados, foguetes lançados à mão e olhos do End. Não ocorre se o lançamento for cancelado ou a geração for recusada. Executado antes dos encantamentos de geração. O servidor pode pular a notificação se o orçamento do jogador acabar ou se o evento for grande demais. Não use essas notificações para contar munição.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 87 | 1.59 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que usa o item. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
+| `item` | `item` | não | A pilha completa na mão antes do uso, com todos os projéteis carregados. |
+| `ammo` | `item` | não | A flecha ou o foguete que a arma realmente disparou. Ausente quando não há munição separada. Opcional. |
+| `projectile` | [`handle:entity`](README.md#handles) | não | O projétil aceito. Use este identificador para reconhecê-lo em `projectile_hit`. |
+| `shot` | `i64` | não | Número positivo do disparo na conexão atual do jogador. Todos os projéteis de uma salva têm o mesmo número. |
+| `index` | `i32` | não | Posição na salva a partir de 0. Vale 0 para um disparo único. Projéteis cancelados, recusados ou ignorados deixam lacunas. |
+
+## item_damage
+
+Um item que o jogador usa ou veste está prestes a perder durabilidade. Cancelar poupa o item e a ação continua.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 88 | 1.60 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `item` | `item` | não | A pilha antes da alteração. |
+| `slot` | `i32` | não | Espaço original do inventário ou -1 para um item no cursor ou fora do inventário. |
+| `amount` | `i32` | sim | Durabilidade perdida após os encantamentos. Use zero para evitar a perda. |
+| `asked` | `i32` | não | Custo de durabilidade antes dos encantamentos. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade que usa ou veste o item. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo da entidade. |
+| `equipment` | `str` | não | O espaço de equipamento, como mainhand ou chest. |
+| `left` | `i32` | não | Durabilidade restante antes da alteração. |
+| `max` | `i32` | não | Durabilidade máxima. |
+| `can_break` | `bool` | não | Indica se esse uso pode quebrar o item. |
+
+## mob_item_damage
+
+O equipamento de uma criatura está prestes a perder durabilidade. Cancelar evita o desgaste.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 89 | 1.60 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade que usa ou veste o item. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo da entidade. |
+| `equipment` | `str` | não | O espaço de equipamento, como mainhand ou chest. |
+| `item` | `item` | não | A pilha antes da alteração. |
+| `amount` | `i32` | sim | Durabilidade perdida após os encantamentos. Use zero para evitar a perda. |
+| `asked` | `i32` | não | Custo de durabilidade antes dos encantamentos. |
+| `left` | `i32` | não | Durabilidade restante antes da alteração. |
+| `max` | `i32` | não | Durabilidade máxima. |
+
+## item_mend
+
+A experiência vai reparar um item. Cancelar deixa o item como está e dá ao jogador a experiência restante.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 90 | 1.60 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `item` | `item` | não | A pilha antes da alteração. |
+| `slot` | `i32` | não | Espaço original do inventário ou -1 para um item no cursor ou fora do inventário. |
+| `orb` | [`handle:entity`](README.md#handles) | não | A esfera de experiência. Omitida para experiência de mineração. Opcional. |
+| `points` | `i32` | não | Experiência ainda disponível. |
+| `amount` | `i32` | sim | Durabilidade a restaurar. Pode passar de worth até o limite do dano no destino. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo da entidade. |
+| `equipment` | `str` | não | O espaço de equipamento, como mainhand ou chest. |
+| `target` | `i32` | sim | O espaço a reparar. Aceita um índice do inventário de 0 a 40. |
+| `worth` | `i32` | não | Durabilidade que a experiência disponível poderia recuperar. |
+| `left` | `i32` | sim | Experiência a manter, de zero a points. O custo normal é arredondado para baixo e pode ser zero. Opcional. |
+
 ## anvil_prepare
 
 Uma bigorna calcula o que suas pilhas produzem depois que uma delas ou o nome muda. Não é disparado com o primeiro espaço vazio. O que os manipuladores deixam é o que o menu mostra, o que se ganha ao pegar o resultado e quanto custa. Se for cancelado, não há nada para pegar. Pegar o resultado esvazia o primeiro espaço, usa `materials` itens do segundo e `cost` níveis, e pode danificar a bigorna. Um jogador no criativo não paga nada e não tem `limit`. Se as pilhas não couberem no evento, o servidor registra um aviso e usa o resultado do jogo base.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 86 | 1.45 | region | sim | `core` |
+| 91 | 1.61 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -1340,7 +1439,7 @@ Um rebolo calcula o que suas pilhas produzem depois que uma delas muda. Não é 
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 87 | 1.45 | region | sim | `core` |
+| 92 | 1.61 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -1358,7 +1457,7 @@ Uma mesa de encantamentos calcula suas três ofertas depois que seu item ou seu 
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 88 | 1.45 | region | sim | `core` |
+| 93 | 1.61 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -1377,7 +1476,7 @@ Um jogador está prestes a encantar um item em uma mesa de encantamentos. Ele te
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 89 | 1.45 | region | sim | `core` |
+| 94 | 1.61 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -1398,7 +1497,7 @@ A bancada de ferraria encontrou um resultado para os itens atuais. Os manipulado
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 90 | 1.45 | region | sim | `core` |
+| 95 | 1.61 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |

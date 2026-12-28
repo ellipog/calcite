@@ -1272,13 +1272,32 @@ int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 
 Ergebnis: `bytes`. Das Suffix als NBT-Textkomponente oder eine leere Textkomponente, wenn es kein Suffix gibt.
 
+## player_merchant_preview
+
+Reserviert spätere Handelsangebote und sendet eine Vorschau, solange das Menü desselben Dorfbewohners offen ist und der Client den Kanal angemeldet hat. Die Nutzlast beginnt mit 0 bei einer leeren Liste oder mit 1 gefolgt von der Vanilla-Kodierung der Angebote. Die Angebote bleiben gespeichert und werden beim Stufenaufstieg verfügbar. Ohne `protocol` in `plugin.toml` wird `unsupported` zurückgegeben. Die Angebote richten sich nach dem Standort des Dorfbewohners zur Vorschauzeit. Ruf und Held des Dorfes beeinflussen die angezeigten Preise nicht. Beim Zurücksetzen können Vanilla-Entdeckerkarten bis zur Freischaltung neu ausgelost werden. Erst dann sucht der Server im Hintergrund vom aktuellen Standort des Dorfbewohners aus nach Zielen. Kartenangebote erscheinen, sobald die Karten fertig sind. Findet der Server kein Ziel, versucht er ein anderes, noch nicht verwendetes Angebot derselben Gruppe. Nur die Vanilla-Kombination aus Kartenmodifikator und anschließendem Verwerfungsfilter wird aufgeschoben. Bei anderen Datenpaketen kann die Suche im Tick stattfinden. Gruppen mit bereits erstellten Karten bleiben erhalten. Zu große Nutzlasten entfallen ohne Fehlermeldung. Nach einem Zurücksetzen oder Stufenaufstieg die Vorschau erneut anfordern. `not_found` ohne geöffnetes Handelsmenü oder bei unregistriertem Kanal. `bad_argument` bei einem fahrenden Händler. `denied` bei fehlender Kanalberechtigung.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 444 | 1.54 | region, server, live | `world_write` | `raw_packets` | protokollgebunden |
+
+```c
+int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spieler mit geöffnetem Handelsmenü. |
+| `channel` | `str` | Vom Plugin registrierter Spielkanal. |
+
+Gibt bei Erfolg 0 zurück.
+
 ## player_enchantment_seed
 
 Liest den Startwert für die Angebote am Zaubertisch. Er ändert sich bei jeder Verzauberung. Ausstehende Änderungen sind ausgeschlossen.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 441 | 1.45 | region, server, live | keine | `core` | versionsunabhängig |
+| 447 | 1.61 | region, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
@@ -1296,7 +1315,7 @@ Setzt nach erfolgreichem Aufruf den Startwert für die Angebote am Zaubertisch. 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 442 | 1.45 | region, server, live | `world_write` | `core` | versionsunabhängig |
+| 448 | 1.61 | region, server, live | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);

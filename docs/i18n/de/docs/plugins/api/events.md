@@ -1035,8 +1035,9 @@ Ein Spieler will den Stapel in seiner Hand verwenden, ohne gezielt mit einem Blo
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
 | `item` | `item` | nein | Der gehaltene Stapel. |
 | `sneaking` | `bool` | nein | Ob der Spieler aus Sicht des Servers schleicht. |
-| `handled` | `bool` | ja | Setze den Wert auf true, um die normale Verwendung zu ersetzen. Der Gegenstand bleibt erhalten und der Server wendet nur die angeforderte Abklingzeit an. |
+| `handled` | `bool` | ja | Setze den Wert auf true, um die normale Verwendung zu ersetzen. Eine angeforderte Abklingzeit gilt für den ursprünglichen Gegenstand. Er bleibt in der Hand, wenn ihn weder `after_use` noch eine Transaktion ändert. |
 | `cooldown_ticks` | `i32` | ja | Ein Wert von 1 bis 72000 legt die Abklingzeit in Ticks für die normale Gruppe des Stapels fest, unabhängig davon, ob das Plugin die Verwendung übernimmt. Sie beginnt mit der Verwendung und ersetzt die eigene Abklingzeit des Gegenstands. Bei 0 startet keine Ersatzabklingzeit. Bei normaler Verwendung gilt dann die eigene Abklingzeit des Gegenstands. |
+| `after_use` | `item` | ja | Vorgeschlagener Stapel, erfordert `world_write`. Ein leeres Compound leert die Hand. Eine leere Bytefolge zieht den Vorschlag zurück. Ungültige oder nicht speicherbare Stapel, eine höhere Anzahl und Änderungen an der Gegenstands-ID oder am wirksamen `use_cooldown` ergeben `bad_argument`. Nach einer Transaktion in derselben Verwendung folgt `conflict`. Ist `handled` bei der Rückkehr des Handlers false, verfällt der Vorschlag. `Observe` sieht den Vorschlag vor der Anwendung. Bei Abbruch oder Wechsel des Stapels in der Hand entfallen Änderung und Abklingzeit. Optional. |
 
 ## player_crafted
 
@@ -1312,13 +1313,111 @@ Ein Spieler hat einen Block mit links angeklickt. Er beginnt ihn abzubauen oder 
 | `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands. |
 | `item` | `item` | nein | Der Gegenstand in der Haupthand. Entfällt bei leerer Hand. Optional. |
 
+## projectile_prepare
+
+Einmal vor dem Laden einer Armbrust, dem Abfeuern einer Salve, einem Wurf, dem Auswerfen der Angel, dem Einsatz eines Enderauges oder dem Start einer Rakete durch einen Spieler. Beim Abbruch bleiben Munition, Ladung und Haltbarkeit erhalten. Laden und Schießen sind getrennte Vorgänge. Beim Einholen der Angel und bei Sog entfällt das Ereignis. Überspringt der Server die Abfrage, verweigert er die Benutzung ebenfalls. Ein Enderauge fragt vor der Suche nach einer Festung.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 86 | 1.59 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der den Gegenstand benutzt. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
+| `item` | `item` | nein | Der vollständige Stapel in der Hand vor der Benutzung, einschließlich aller geladenen Geschosse. |
+| `ammo` | `item` | nein | Der ausgewählte Munitionsstapel vor der Entnahme oder beim Abfeuern einer Armbrust das erste geladene Geschoss. Fehlt ohne separate Munition. Optional. |
+| `phase` | [`enum:ProjectilePhase`](types.md#projectilephase) | nein | Ob der Spieler lädt oder schießt. |
+| `power` | `f32` | nein | Schussstärke des Bogens von 0,1 bis 1. Fehlt bei anderen Gegenständen. Optional. |
+
+## projectile_fired
+
+Einmal pro Spielergeschoss, das die Welt annimmt, einschließlich geworfener Dreizacke, von Hand gestarteter Raketen und Enderaugen. Ein abgebrochener Abschuss oder abgelehnter Spawn löst kein Ereignis aus. Läuft vor den Verzauberungen beim Spawn. Ist das Budget des Spielers erschöpft oder das Ereignis zu groß, kann die Meldung ausbleiben. Zähle damit keine Munition.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 87 | 1.59 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der den Gegenstand benutzt. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
+| `item` | `item` | nein | Der vollständige Stapel in der Hand vor der Benutzung, einschließlich aller geladenen Geschosse. |
+| `ammo` | `item` | nein | Der tatsächlich abgefeuerte Pfeil oder die Rakete aus der Waffe. Fehlt ohne separate Munition. Optional. |
+| `projectile` | [`handle:entity`](README.md#handles) | nein | Das angenommene Geschoss. Über dieses Handle lässt es sich in `projectile_hit` wiedererkennen. |
+| `shot` | `i64` | nein | Positive Schussnummer für diese Verbindung des Spielers. Alle Geschosse einer Salve haben dieselbe Nummer. |
+| `index` | `i32` | nein | Position in der Salve ab 0, bei einem Einzelschuss 0. Abgebrochene, abgelehnte oder übersprungene Geschosse hinterlassen Lücken. |
+
+## item_damage
+
+Ein Gegenstand, den ein Spieler benutzt oder trägt, verliert gleich Haltbarkeit. Ein Abbruch schont den Gegenstand. Die Aktion findet trotzdem statt.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 88 | 1.60 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `item` | `item` | nein | Der Stapel vor der Änderung. |
+| `slot` | `i32` | nein | Der ursprüngliche Inventarplatz oder -1 für einen Gegenstand am Mauszeiger oder außerhalb des Inventars. |
+| `amount` | `i32` | ja | Verlust an Haltbarkeit nach Verzauberungen. Bei null entfällt der Verlust. |
+| `asked` | `i32` | nein | Kosten an Haltbarkeit vor Verzauberungen. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Das Wesen, das den Gegenstand benutzt oder trägt. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Wesens. |
+| `equipment` | `str` | nein | Der Ausrüstungsplatz, etwa mainhand oder chest. |
+| `left` | `i32` | nein | Verbleibende Haltbarkeit vor der Änderung. |
+| `max` | `i32` | nein | Maximale Haltbarkeit. |
+| `can_break` | `bool` | nein | Ob der Gegenstand bei dieser Nutzung zerbrechen kann. |
+
+## mob_item_damage
+
+Ein Ausrüstungsgegenstand eines Wesens verliert gleich Haltbarkeit. Ein Abbruch verhindert den Verlust.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 89 | 1.60 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Das Wesen, das den Gegenstand benutzt oder trägt. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Wesens. |
+| `equipment` | `str` | nein | Der Ausrüstungsplatz, etwa mainhand oder chest. |
+| `item` | `item` | nein | Der Stapel vor der Änderung. |
+| `amount` | `i32` | ja | Verlust an Haltbarkeit nach Verzauberungen. Bei null entfällt der Verlust. |
+| `asked` | `i32` | nein | Kosten an Haltbarkeit vor Verzauberungen. |
+| `left` | `i32` | nein | Verbleibende Haltbarkeit vor der Änderung. |
+| `max` | `i32` | nein | Maximale Haltbarkeit. |
+
+## item_mend
+
+Erfahrung soll einen Gegenstand reparieren. Bei einem Abbruch bleibt der Gegenstand unverändert und der Spieler erhält die übrige Erfahrung.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 90 | 1.60 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `item` | `item` | nein | Der Stapel vor der Änderung. |
+| `slot` | `i32` | nein | Der ursprüngliche Inventarplatz oder -1 für einen Gegenstand am Mauszeiger oder außerhalb des Inventars. |
+| `orb` | [`handle:entity`](README.md#handles) | nein | Die Erfahrungskugel. Entfällt bei Erfahrung aus dem Blockabbau. Optional. |
+| `points` | `i32` | nein | Noch verfügbare Erfahrung. |
+| `amount` | `i32` | ja | Wiederherzustellende Haltbarkeit. Darf worth übersteigen, höchstens bis zum Schaden am Ziel. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Wesens. |
+| `equipment` | `str` | nein | Der Ausrüstungsplatz, etwa mainhand oder chest. |
+| `target` | `i32` | ja | Der Platz für die Reparatur. Ein Inventarindex von 0 bis 40 ist zulässig. |
+| `worth` | `i32` | nein | Haltbarkeit, die sich mit der verfügbaren Erfahrung wiederherstellen ließe. |
+| `left` | `i32` | ja | Verbleibende Erfahrung von null bis points. Die üblichen Kosten werden abgerundet und können null sein. Optional. |
+
 ## anvil_prepare
 
 Ein Amboss bestimmt nach einer Änderung der Eingaben oder des Namens das Ergebnis. Bei leerem ersten Feld entfällt das Ereignis. Die Handler bestimmen das angezeigte Ergebnis und die Kosten. Bei Abbruch gibt es kein Ergebnis. Die Entnahme leert das erste Feld, verbraucht `materials` Gegenstände aus dem zweiten Feld und `cost` Stufen und kann den Amboss beschädigen. Im Kreativmodus entfallen Stufenkosten und `limit`. Ist das Ereignis zu groß, protokolliert der Server eine Warnung und verwendet das Ergebnis des Grundspiels.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 86 | 1.45 | region | ja | `core` |
+| 91 | 1.61 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1340,7 +1439,7 @@ Ein Schleifstein bestimmt nach einer Änderung eines Stapels das Ergebnis. Bei z
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 87 | 1.45 | region | ja | `core` |
+| 92 | 1.61 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1358,7 +1457,7 @@ Ein Zaubertisch berechnet seine Angebote für einen eingelegten Gegenstand. Bei 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 88 | 1.45 | region | ja | `core` |
+| 93 | 1.61 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1377,7 +1476,7 @@ Ein Spieler will einen Gegenstand am Zaubertisch verzaubern. Außer im Kreativmo
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 89 | 1.45 | region | ja | `core` |
+| 94 | 1.61 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1398,7 +1497,7 @@ Der Schmiedetisch hat ein Ergebnis für die aktuellen Zutaten. Handler können d
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 90 | 1.45 | region | ja | `core` |
+| 95 | 1.61 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |

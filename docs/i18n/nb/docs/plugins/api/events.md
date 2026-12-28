@@ -1035,8 +1035,9 @@ Før en spiller bruker et item uten å sikte handlingen mot en blokk eller en en
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden spilleren brukte. |
 | `item` | `item` | nei | Stabelen. |
 | `sneaking` | `bool` | nei | Om serveren oppfatter at spilleren sniker. |
-| `handled` | `bool` | ja | Sett true for å erstatte vanlig bruk. Serveren beholder itemet og bruker bare den angitte ventetiden. |
+| `handled` | `bool` | ja | Sett true for å erstatte vanlig bruk. En eventuell ventetid som angis, gjelder den opprinnelige gjenstanden. Gjenstanden blir værende i hånden med mindre `after_use` eller en transaksjon endrer den. |
 | `cooldown_ticks` | `i32` | ja | 1 til 72000 starter en ventetid på så mange tick for itemets vanlige gruppe, enten bruken erstattes eller ikke. Den starter når bruken starter, og erstatter itemets egen ventetid. 0 starter ingen, og vanlig bruk beholder itemets egen. |
+| `after_use` | `item` | ja | Foreslått stabel. Krever `world_write`. En tom sammensatt NBT-verdi tømmer hånden. En tom bytesekvens trekker forslaget tilbake. Ugyldige stabler, stabler som ikke kan lagres, økt antall og endringer i gjenstandens ID eller gjeldende `use_cooldown` gir `bad_argument`. Etter en transaksjon i samme bruk får du `conflict`. Forslaget forkastes hvis `handled` er false når behandleren returnerer. `Observe` ser forslaget før det trer i kraft. Hvis bruken avbrytes eller innholdet i hånden endres, faller både endringen og nedkjølingen bort. Valgfritt. |
 
 ## player_crafted
 
@@ -1312,13 +1313,111 @@ En spiller venstreklikket på en blokk: spilleren begynner å grave i den, eller
 | `state` | `u32` | nei | Blokktilstandens kjøretids-ID. |
 | `item` | `item` | nei | Itemet i hovedhånden, utelatt hvis den er tom. Valgfritt. |
 
+## projectile_prepare
+
+Utløses én gang før en spiller lader en armbrøst, skyter en salve, kaster en gjenstand, kaster ut fiskesnøret, sender ut et enderøye eller bruker en rakett. Avbryt for å beholde ammunisjon, ladning og holdbarhet. Lading og avfyring er separate handlinger. Å sveive inn snøret og å bruke Riptide utløser ikke hendelsen. Hoppes spørsmålet over, avvises bruken også. Et enderøye spør før det leter etter en festning.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 86 | 1.59 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som bruker gjenstanden. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som brukes. |
+| `item` | `item` | nei | Hele stabelen i hånden før bruk, inkludert alle ladde prosjektiler. |
+| `ammo` | `item` | nei | Den valgte ammunisjonsstabelen før uttak, eller det første ladde prosjektilet når en armbrøst avfyres. Utelates uten egen ammunisjon. Valgfritt. |
+| `phase` | [`enum:ProjectilePhase`](types.md#projectilephase) | nei | Om spilleren lader eller skyter. |
+| `power` | `f32` | nei | Buens skuddstyrke fra 0,1 til 1. Mangler for andre gjenstander. Valgfritt. |
+
+## projectile_fired
+
+Utløses én gang per spillerprosjektil som verden godtar, også kastede treforker, håndavfyrte raketter og enderøyne. Utløses ikke hvis avfyringen avbrytes eller opprettelsen avvises. Kjøres før fortryllelsene som virker ved opprettelsen. Meldingen kan utebli hvis spillerens budsjett er brukt opp eller hendelsen er for stor. Ikke bruk meldingene til å telle ammunisjon.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 87 | 1.59 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som bruker gjenstanden. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som brukes. |
+| `item` | `item` | nei | Hele stabelen i hånden før bruk, inkludert alle ladde prosjektiler. |
+| `ammo` | `item` | nei | Nøyaktig den pilen eller raketten som våpenet avfyrte. Utelates uten egen ammunisjon. Valgfritt. |
+| `projectile` | [`handle:entity`](README.md#handles) | nei | Det godtatte prosjektilet. Bruk dette håndtaket til å kjenne det igjen i `projectile_hit`. |
+| `shot` | `i64` | nei | Et positivt skuddnummer på denne forbindelsen til spilleren. Alle prosjektilene i én salve har samme nummer. |
+| `index` | `i32` | nei | Plassen i salven regnet fra 0, alltid 0 ved enkeltskudd. Det blir hull i rekken ved avbrutte, avviste eller utelatte prosjektiler. |
+
+## item_damage
+
+Et item en spiller bruker eller har på seg, er i ferd med å miste holdbarhet. Avbryt for å skåne itemet. Handlingen fortsetter.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 88 | 1.60 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `item` | `item` | nei | Stabelen før endringen. |
+| `slot` | `i32` | nei | Den opprinnelige inventarplassen eller -1 for et item på markøren eller utenfor inventaret. |
+| `amount` | `i32` | ja | Tap av holdbarhet etter fortryllelser. Sett til null for å unngå tapet. |
+| `asked` | `i32` | nei | Kostnaden i holdbarhet før fortryllelser. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten som bruker eller har på seg itemet. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen entiteten er i. |
+| `equipment` | `str` | nei | Utstyrsplassen, for eksempel mainhand eller chest. |
+| `left` | `i32` | nei | Gjenværende holdbarhet før endringen. |
+| `max` | `i32` | nei | Maksimal holdbarhet. |
+| `can_break` | `bool` | nei | Om denne bruken kan ødelegge itemet. |
+
+## mob_item_damage
+
+Utstyr en mob har på seg, er i ferd med å miste holdbarhet. Avbryt for å skåne itemet.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 89 | 1.60 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten som bruker eller har på seg itemet. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen entiteten er i. |
+| `equipment` | `str` | nei | Utstyrsplassen, for eksempel mainhand eller chest. |
+| `item` | `item` | nei | Stabelen før endringen. |
+| `amount` | `i32` | ja | Tap av holdbarhet etter fortryllelser. Sett til null for å unngå tapet. |
+| `asked` | `i32` | nei | Kostnaden i holdbarhet før fortryllelser. |
+| `left` | `i32` | nei | Gjenværende holdbarhet før endringen. |
+| `max` | `i32` | nei | Maksimal holdbarhet. |
+
+## item_mend
+
+Erfaring skal reparere et item. Avbryt for å la det være og gi spilleren resten av erfaringen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 90 | 1.60 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `item` | `item` | nei | Stabelen før endringen. |
+| `slot` | `i32` | nei | Den opprinnelige inventarplassen eller -1 for et item på markøren eller utenfor inventaret. |
+| `orb` | [`handle:entity`](README.md#handles) | nei | Erfaringskulen. Utelatt ved erfaring fra gruvedrift. Valgfritt. |
+| `points` | `i32` | nei | Hvor mye erfaring som er igjen. |
+| `amount` | `i32` | ja | Holdbarheten som gjenopprettes. Kan overstige worth opp til skaden på målet. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen entiteten er i. |
+| `equipment` | `str` | nei | Utstyrsplassen, for eksempel mainhand eller chest. |
+| `target` | `i32` | ja | Plassen med itemet som skal repareres. Sett til en indeks fra 0 til 40 i inventaret. |
+| `worth` | `i32` | nei | Hvor mye holdbarhet den tilgjengelige erfaringen kan gjenopprette. |
+| `left` | `i32` | ja | Erfaring som beholdes, fra null til points. Den vanlige kostnaden rundes ned og kan bli null. Valgfritt. |
+
 ## anvil_prepare
 
 En ambolt regner ut hva stablene gir etter at en av dem eller navnet er endret. Den utløses ikke når den første plassen er tom. Det behandlerne etterlater, er det menyen viser, det spilleren får ved å ta resultatet, og det det koster. Avbrytes den, er det ingenting å ta. Å ta resultatet tømmer den første plassen, bruker `materials` av den andre og `cost` nivåer, og kan skade ambolten. En spiller i kreativ modus betaler ingenting og har ingen `limit`. Får ikke stablene plass i hendelsen, logger serveren en advarsel og bruker resultatet fra vanilla.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 86 | 1.45 | region | ja | `core` |
+| 91 | 1.61 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1340,7 +1439,7 @@ En slipestein regner ut hva stablene gir etter at en av dem er endret. Den utlø
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 87 | 1.45 | region | ja | `core` |
+| 92 | 1.61 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1358,7 +1457,7 @@ Et trolldomsbord regner ut de tre tilbudene sine etter at gjenstanden eller lasu
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 88 | 1.45 | region | ja | `core` |
+| 93 | 1.61 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1377,7 +1476,7 @@ En spiller er i ferd med å fortrylle en gjenstand ved et trolldomsbord. Spiller
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 89 | 1.45 | region | ja | `core` |
+| 94 | 1.61 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1398,7 +1497,7 @@ Smibordet har et resultat for det som ligger i plassene. Behandlere kan endre re
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 90 | 1.45 | region | ja | `core` |
+| 95 | 1.61 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |

@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 45u
-#define CALCITE_V1_ABI_VERSION 0x1002du
-#define CALCITE_V1_FN_COUNT 443u
+#define CALCITE_V1_ABI_MINOR 61u
+#define CALCITE_V1_ABI_VERSION 0x1003du
+#define CALCITE_V1_FN_COUNT 449u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -684,6 +684,8 @@ extern "C" {
 #define CALCITE_V1_SOUND_CATEGORY_AMBIENT 8u
 #define CALCITE_V1_SOUND_CATEGORY_VOICE 9u
 #define CALCITE_V1_SOUND_CATEGORY_UI 10u
+#define CALCITE_V1_PROJECTILE_PHASE_LOAD 0u
+#define CALCITE_V1_PROJECTILE_PHASE_LAUNCH 1u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -771,11 +773,16 @@ extern "C" {
 #define CALCITE_V1_EVENT_PROJECTILE_LAUNCH 83u
 #define CALCITE_V1_EVENT_RECIPE_BOOK_PLACE 84u
 #define CALCITE_V1_EVENT_PLAYER_ATTACK_BLOCK 85u
-#define CALCITE_V1_EVENT_ANVIL_PREPARE 86u
-#define CALCITE_V1_EVENT_GRINDSTONE_PREPARE 87u
-#define CALCITE_V1_EVENT_ENCHANTING_PREPARE 88u
-#define CALCITE_V1_EVENT_ENCHANTING_APPLY 89u
-#define CALCITE_V1_EVENT_SMITHING_PREPARE 90u
+#define CALCITE_V1_EVENT_PROJECTILE_PREPARE 86u
+#define CALCITE_V1_EVENT_PROJECTILE_FIRED 87u
+#define CALCITE_V1_EVENT_ITEM_DAMAGE 88u
+#define CALCITE_V1_EVENT_MOB_ITEM_DAMAGE 89u
+#define CALCITE_V1_EVENT_ITEM_MEND 90u
+#define CALCITE_V1_EVENT_ANVIL_PREPARE 91u
+#define CALCITE_V1_EVENT_GRINDSTONE_PREPARE 92u
+#define CALCITE_V1_EVENT_ENCHANTING_PREPARE 93u
+#define CALCITE_V1_EVENT_ENCHANTING_APPLY 94u
+#define CALCITE_V1_EVENT_SMITHING_PREPARE 95u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2385,6 +2392,12 @@ typedef struct CalciteHostV1 {
     int32_t (*entity_filter)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*event_subscribe_filtered)(void* host, uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
     int32_t (*entity_matches)(void* host, uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
+    int32_t (*worldgen_config_offer)(void* host, uint64_t ctx, const uint8_t* dimension_ptr, size_t dimension_len, const uint8_t* config_ptr, size_t config_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*worldgen_config)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*event_set_required)(void* host, uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+    int32_t (*player_merchant_preview)(void* host, uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
+    int32_t (*player_item_sequence)(void* host, uint64_t ctx, uint64_t player, int64_t* out);
+    int32_t (*player_item_transaction)(void* host, uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
     int32_t (*player_enchantment_seed)(void* host, uint64_t ctx, uint64_t player, int32_t* out);
     int32_t (*player_set_enchantment_seed)(void* host, uint64_t ctx, uint64_t player, int32_t seed);
 } CalciteHostV1;
@@ -2649,8 +2662,10 @@ CALCITE_V1_IMPORT("inventory_size") int32_t calcite_v1_inventory_size(uint64_t c
 /* The item stack in a slot. (ID 69) */
 CALCITE_V1_IMPORT("inventory_get") int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
 /* Puts an item stack in a slot. Returns `denied` for a read-only snapshot, such as
- * `inventory_click`'s, and `conflict` for a player's inventory after `player_grant_items` in the
- * same call. (ID 70)
+ * `inventory_click`'s, and `conflict` for a player's inventory after `player_grant_items` or
+ * `player_item_transaction` in the same call. Also returns `conflict` for the player's inventory
+ * in `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` and
+ * `player_advancement_awarded`, including services and custom events they call. (ID 70)
  */
 CALCITE_V1_IMPORT("inventory_set") int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
 /* Queues a chest, anvil, or hopper screen without a backing block. Clicks emit `inventory_click`
@@ -2763,8 +2778,9 @@ CALCITE_V1_IMPORT("service_lookup") int32_t calcite_v1_service_lookup(uint64_t c
  * stands only if the caller's own call succeeds. (ID 96)
  */
 CALCITE_V1_IMPORT("service_call") int32_t calcite_v1_service_call(uint64_t ctx, uint64_t service, uint32_t function, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
-/* Adds an entry to a registry before the world loads. Entries are append-only and saved by
- * namespaced ID, so worlds keep them across plugin updates. (ID 97)
+/* Registers an entry when the plugin loads. Worlds save its namespaced ID. With `reconfigure`, the
+ * same plugin may redeclare an item with compatible changes to its defaults, `swings` or
+ * `breaks_blocks` and keep the handle. (ID 97)
  */
 CALCITE_V1_IMPORT("registry_register") int32_t calcite_v1_registry_register(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len, uint64_t* out);
 /* Gives a custom block its properties, which make its contiguous block-state IDs, with each
@@ -2939,45 +2955,60 @@ CALCITE_V1_IMPORT("player_abilities") int32_t calcite_v1_player_abilities(uint64
  * 146)
  */
 CALCITE_V1_IMPORT("player_set_abilities") int32_t calcite_v1_player_set_abilities(uint64_t ctx, uint64_t player, const uint8_t* abilities_ptr, size_t abilities_len);
-/* Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to walk to a
- * point, as a goal's `moveTo` does: its navigation finds the path and moves it. Returns
- * `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another
- * mob. (ID 147)
+/* Orders a mob to walk to a point, as a goal's `moveTo` does: its navigation finds the path and
+ * moves it. In `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`, it takes only the acting
+ * mob, with `denied` for another. In `sense`, `can_use` and `can_continue` it returns
+ * `wrong_phase`. Hosts from 1.45 on take it in other region calls too, for any mob in the region,
+ * which follows it once, the next time it thinks. There, something that isn't a mob, an ender
+ * dragon or a mannequin returns `unsupported`, and so does a mob that follows no paths: a slime,
+ * magma cube, sulfur cube, ghast, happy ghast, phantom, vex, bat, squid, glow squid or shulker.
+ * Earlier hosts return `denied`. (ID 147)
  */
 CALCITE_V1_IMPORT("mob_navigate") int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len, double speed);
-/* Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to drop its
- * path. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or
- * for another mob. (ID 148)
+/* Orders a mob to drop its path. In `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`, it
+ * takes only the acting mob, with `denied` for another. In `sense`, `can_use` and `can_continue`
+ * it returns `wrong_phase`. Hosts from 1.45 on take it in other region calls too, for any mob in
+ * the region, which follows it once, the next time it thinks. There, something that isn't a mob,
+ * an ender dragon or a mannequin returns `unsupported`. Earlier hosts return `denied`. (ID 148)
  */
 CALCITE_V1_IMPORT("mob_stop") int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity);
-/* Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to turn its
- * head toward a point at its usual speed. Returns `wrong_phase` in `sense`, `can_use` and
- * `can_continue`, and `denied` elsewhere or for another mob. (ID 149)
+/* Orders a mob to turn its head toward a point at its usual speed. In `mob_ai`'s `act`, and a
+ * goal's `start`, `stop` and `tick`, it takes only the acting mob, with `denied` for another. In
+ * `sense`, `can_use` and `can_continue` it returns `wrong_phase`. Hosts from 1.45 on take it in
+ * other region calls too, for any mob in the region, which follows it once, the next time it
+ * thinks. There, something that isn't a mob, an ender dragon or a mannequin returns `unsupported`.
+ * Earlier hosts return `denied`. (ID 149)
  */
 CALCITE_V1_IMPORT("mob_look_at") int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len);
-/* Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to take up a
- * target, as a target goal does, or to drop the one it has. A target it can't attack leaves it
- * with none: a dead entity, a player in creative or spectator mode, a ghast, one an iron golem
- * won't attack, or a tame mob's owner. A mob with an owner takes up only what a tame wolf would
- * for its owner: not its owner, a creeper, a ghast, a tame wolf with the same owner, any other
- * tame animal or tamed horse, or a player its owner can't harm, and no player while its owner is
- * offline. A target it may not take still returns `ok`, and leaves it with no target. A creeper
- * ordered to take a goat keeps the target it had, as in vanilla. Returns `wrong_phase` in `sense`,
- * `can_use` and `can_continue`, and `denied` elsewhere or for another mob. (ID 150)
+/* Orders a mob to take up a target, as a target goal does, or to drop the one it has. A target it
+ * can't attack leaves it with none: a dead entity, a player in creative or spectator mode, a
+ * ghast, one an iron golem won't attack, or a tame mob's owner. A mob with an owner takes up only
+ * what a tame wolf would for its owner: not its owner, a creeper, a ghast, a tame wolf with the
+ * same owner, any other tame animal or tamed horse, or a player its owner can't harm, and no
+ * player while its owner is offline. A target it may not take still returns `ok`, and leaves it
+ * with no target. A creeper ordered to take a goat keeps the target it had, as in vanilla. In
+ * `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`, it takes only the acting mob, with
+ * `denied` for another. In `sense`, `can_use` and `can_continue` it returns `wrong_phase`. Hosts
+ * from 1.45 on take it in other region calls too, for any mob in the region, which follows it
+ * once, the next time it thinks. There, something that isn't a mob, an ender dragon or a mannequin
+ * returns `unsupported`. Earlier hosts return `denied`. (ID 150)
  */
 CALCITE_V1_IMPORT("mob_set_target") int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target);
-/* Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to hit an
- * entity, as a melee goal does: when it thinks, if the entity is within its reach and in its
- * sight, it swings and deals its attack. An entity `mob_set_target` would leave it without, such
- * as a dead one or a player in creative mode, isn't hit, nor is one out of reach or sight, and the
- * call still returns `ok`. Nothing paces the hits, so the plugin sets the cooldown. A mob with an
- * owner hits only what `mob_set_target` would let it take up, and a tame wolf whose type a plugin
- * claims gives its owner nothing for what it deals. A mob with an attack damage but no melee
- * attack in vanilla, such as a guardian, an evoker, an illusioner, a witch, a wither, a parrot or
- * a rabbit, strikes for that damage, and a slime or magma cube for its size; a creeper swings and
- * deals nothing. Returns `unsupported` for a mob whose type has no attack damage, such as a cow or
- * a horse, and for a tiny slime, which hurts nothing, `wrong_phase` in `sense`, `can_use` and
- * `can_continue`, and `denied` elsewhere or for another mob. (ID 151)
+/* Orders a mob to hit an entity, as a melee goal does: when it thinks, if the entity is within its
+ * reach and in its sight, it swings and deals its attack. An entity `mob_set_target` would leave
+ * it without, such as a dead one or a player in creative mode, isn't hit, nor is one out of reach
+ * or sight, and the call still returns `ok`. Nothing paces the hits, so the plugin sets the
+ * cooldown. A mob with an owner hits only what `mob_set_target` would let it take up, and a tame
+ * wolf whose type a plugin claims gives its owner nothing for what it deals. A mob with an attack
+ * damage but no melee attack in vanilla, such as a guardian, an evoker, an illusioner, a witch, a
+ * wither, a parrot or a rabbit, strikes for that damage, and a slime or magma cube for its size; a
+ * creeper swings and deals nothing. Returns `unsupported` for a mob whose type has no attack
+ * damage, such as a cow or a horse, and for a tiny slime, which hurts nothing. In `mob_ai`'s
+ * `act`, and a goal's `start`, `stop` and `tick`, it takes only the acting mob, with `denied` for
+ * another. In `sense`, `can_use` and `can_continue` it returns `wrong_phase`. Hosts from 1.45 on
+ * take it in other region calls too, for any mob in the region, which follows it once, the next
+ * time it thinks. There, something that isn't a mob, an ender dragon or a mannequin returns
+ * `unsupported`. Earlier hosts return `denied`. (ID 151)
  */
 CALCITE_V1_IMPORT("mob_attack") int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
 /* Takes a mob effect off a living entity. Served in `mob_ai`'s `act` for the acting mob, applied
@@ -3420,13 +3451,15 @@ CALCITE_V1_IMPORT("async_udp_listen") int32_t calcite_v1_async_udp_listen(uint64
 /* Register a recipe during load. Use the `minecraft:` prefix with `crafting_shaped`,
  * `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`,
  * `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` or `smithing_trim`. Data
- * packs take precedence. Changes require a server restart. Limits are 256 recipes per plugin and
- * 1024 total. For shaped, shapeless and transmutation recipes, set `player_only` to true to skip
- * automatic crafting and dye mixing. Check player permissions in `craft_item`. The default is
- * false. For a trim, supply a named `pattern` instead of `result`. The server skips recipes with
- * missing patterns. Register the custom recipe and its calcite:example example through
- * recipe_register after the serializer. Custom serializer recipes from data packs keep only their
- * type, so examples must be declared through this API. (ID 233)
+ * packs take precedence. Changes require a restart by default. With
+ * `plugin-reload-registry-policy=reconfigure`, a successful reload replaces this plugin's entire
+ * recipe list. Omitted recipes are removed. Limits are 256 recipes per plugin and 1024 total. For
+ * shaped, shapeless and transmutation recipes, set `player_only` to true to skip automatic
+ * crafting and dye mixing. Check player permissions in `craft_item`. The default is false. For a
+ * trim, supply a named `pattern` instead of `result`. The server skips recipes with missing
+ * patterns. Register the custom recipe and its calcite:example example through recipe_register
+ * after the serializer. Custom serializer recipes from data packs keep only their type, so
+ * examples must be declared through this API. (ID 233)
  */
 CALCITE_V1_IMPORT("recipe_register") int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);
 /* Reads the visible textures property of an online player at the last snapshot. Queued changes are
@@ -4492,13 +4525,61 @@ CALCITE_V1_IMPORT("entity_filter") int32_t calcite_v1_entity_filter(uint64_t ctx
 CALCITE_V1_IMPORT("event_subscribe_filtered") int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
 /* Whether an entity, a player or not, passes a filter. (ID 440) */
 CALCITE_V1_IMPORT("entity_matches") int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
+/* Offers this plugin's config for a dimension it generates in. The world keeps the config the
+ * plugin first generates part of that dimension with, and goes on with that one whatever is
+ * offered later. Call it for each dimension, or with `*` for those you don't name. A second offer
+ * for the same dimension replaces the first. An empty config isn't kept. (ID 441)
+ */
+CALCITE_V1_IMPORT("worldgen_config_offer") int32_t calcite_v1_worldgen_config_offer(uint64_t ctx, const uint8_t* dimension_ptr, size_t dimension_len, const uint8_t* config_ptr, size_t config_len, uint8_t* out_ptr, size_t out_cap);
+/* This plugin's config for the world being generated: the one the world keeps, or the one offered
+ * with `worldgen_config_offer` if it keeps none. Read it in each worldgen call instead of keeping
+ * it from load, as each dimension can have another. (ID 442)
+ */
+CALCITE_V1_IMPORT("worldgen_config") int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Whether players can go on breaking blocks without this plugin's `player_break_check` handler at
+ * `priority` once the plugin is disabled. A handler is required unless this says otherwise: while
+ * its plugin is disabled, every break is denied until the server restarts. With `required` false,
+ * breaks go on without it. While the plugin runs, a call of the handler that fails still denies
+ * its break. Returns `unsupported` for another event, `bad_argument` for `observe`, which never
+ * stops a break, and `not_found` if the plugin isn't subscribed at `priority`. (ID 443)
+ */
+CALCITE_V1_IMPORT("event_set_required") int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+/* Reserves a villager's future trade batches and sends a preview to the player after the callback
+ * if the same merchant is still open and the client announced the channel. The payload is a byte,
+ * 0 if empty or 1 followed by the vanilla MerchantOffers stream encoding. The reserved batches are
+ * saved with the villager and become its real offers on level-up. Requires `protocol` in
+ * `plugin.toml` or returns `unsupported`. Offers are drawn at the villager's preview location,
+ * before reputation and Hero of the Village discounts. Reset can reroll vanilla explorer maps
+ * until their level unlocks. At unlock the server searches in the background from the villager's
+ * current position. Map offers appear when ready. If no destination is found, the server tries
+ * another unused trade from the same set. Only the vanilla explorer map modifier followed by its
+ * discard filter is deferred. Other datapack layouts can still search during the tick. Batches
+ * with existing maps stay unchanged. Oversized payloads are silently skipped. Request a fresh
+ * preview after each reset or level-up. `not_found` for no open merchant or unregistered channel.
+ * `bad_argument` for a wandering trader. `denied` for a channel the plugin cannot use. (ID 444)
+ */
+CALCITE_V1_IMPORT("player_merchant_preview") int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
+/* Read this plugin's last committed item transaction number for the player. Check in a later call.
+ * It is saved with the inventory. A damaged receipt returns bad_layout. With 1024 plugin IDs
+ * already recorded, a new ID gets budget_exceeded. (ID 445)
+ */
+CALCITE_V1_IMPORT("player_item_sequence") int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+/* Stage replacements and rewards together in the sender's region command or the first
+ * player_use_item handler to set handled to true. Other calls return wrong_phase. A missing or
+ * unchanged used slot or invalid request returns bad_argument. Only lack of space returns denied.
+ * A stale stack, wrong sequence, duplicate slot or competing write such as after_use returns
+ * conflict. Malformed NBT or a damaged receipt returns bad_layout. Receipt and effect limits
+ * return budget_exceeded. A failed command, cancelled use or other inventory write can still
+ * discard the plan silently. Check player_item_sequence later. (ID 446)
+ */
+CALCITE_V1_IMPORT("player_item_transaction") int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
 /* Reads the seed an enchanting table makes a player's offers from. It changes each time they
- * enchant. Pending changes are excluded. (ID 441)
+ * enchant. Pending changes are excluded. (ID 447)
  */
 CALCITE_V1_IMPORT("player_enchantment_seed") int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
 /* Sets the seed an enchanting table makes a player's offers from, after a successful call. A table
  * they have open makes its offers again on the next tick. The same item, seed and bookshelves
- * always give the same offers. The seed they had already changes nothing. (ID 442)
+ * always give the same offers. The seed they had already changes nothing. (ID 448)
  */
 CALCITE_V1_IMPORT("player_set_enchantment_seed") int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);
 

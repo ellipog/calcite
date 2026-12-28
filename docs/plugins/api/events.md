@@ -1035,8 +1035,9 @@ Before a player uses a held stack outside a targeted block or entity interaction
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
 | `item` | `item` | no | The held stack. |
 | `sneaking` | `bool` | no | Whether the server sees the player sneaking. |
-| `handled` | `bool` | yes | Set true to replace normal use. The server keeps the item and applies only the requested cooldown. |
+| `handled` | `bool` | yes | Set true to replace normal use. Any requested cooldown applies to the original item. The item stays in the hand unless `after_use` or a transaction changes it. |
 | `cooldown_ticks` | `i32` | yes | 1 to 72000 to start a cooldown of that many ticks for the stack's normal group, handled or not. It starts with the use and replaces the item's own cooldown. 0 starts none, and a normal use keeps the item's own. |
+| `after_use` | `item` | yes | A proposed stack requires `world_write`. An empty compound empties the hand. Empty bytes withdraw the proposal. Invalid stacks, stacks that cannot be saved, higher counts and changes to the item ID or effective `use_cooldown` give `bad_argument`. After a transaction in the same use it gives `conflict`. The proposal is dropped if `handled` is false when the handler returns. `Observe` sees the proposal before it takes effect. Cancellation or a changed hand discards both the edit and the timer. Optional. |
 
 ## player_crafted
 
@@ -1312,13 +1313,111 @@ A player left-clicked a block: they start to dig it, or break it at once in crea
 | `state` | `u32` | no | Its runtime block-state ID. |
 | `item` | `item` | no | The item in the main hand, left out if empty. Optional. |
 
+## projectile_prepare
+
+Once before a player loads a crossbow or fires a volley, throws an item, casts a fishing rod, uses an eye of ender or uses a rocket. Cancel to keep the ammunition, charge and durability. A skipped question refuses the use too. Loading and firing are separate uses. An eye asks before searching for a stronghold. Reeling in and Riptide skip this event.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 86 | 1.59 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player using the item. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
+| `item` | `item` | no | The full held stack before use, including all loaded projectiles. |
+| `ammo` | `item` | no | The selected ammunition stack before drawing, or the first loaded projectile when firing a crossbow. Absent without separate ammunition. Optional. |
+| `phase` | [`enum:ProjectilePhase`](types.md#projectilephase) | no | Whether the player is loading or launching. |
+| `power` | `f32` | no | The bow's draw power from 0.1 to 1. Absent for other items. Optional. |
+
+## projectile_fired
+
+Once per player projectile the level accepts, including thrown tridents, hand-used rockets and eyes of ender. A cancelled launch or rejected spawn has no event. Runs before spawn enchantments. A spent player budget or an oversized event can skip it. Do not count ammunition with it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 87 | 1.59 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player using the item. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
+| `item` | `item` | no | The full held stack before use, including all loaded projectiles. |
+| `ammo` | `item` | no | The exact arrow or rocket fired from the weapon. Absent without separate ammunition. Optional. |
+| `projectile` | [`handle:entity`](README.md#handles) | no | The accepted projectile. Match this handle in `projectile_hit`. |
+| `shot` | `i64` | no | A positive number for this shot on this player's connection. All projectiles of one volley share it. |
+| `index` | `i32` | no | Zero-based position in the volley, 0 for a single shot. Cancelled, rejected or skipped projectiles leave gaps. |
+
+## item_damage
+
+An item a player uses or wears is about to lose durability. Cancel to spare the item without stopping the action.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 88 | 1.60 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `item` | `item` | no | The stack before the change. |
+| `slot` | `i32` | no | The original inventory slot, or -1 for the cursor or an item outside the inventory. |
+| `amount` | `i32` | yes | Durability lost after enchantments. Set to zero to prevent the loss. |
+| `asked` | `i32` | no | Durability cost before enchantments. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity using or wearing the item. |
+| `world` | [`handle:world`](README.md#handles) | no | The world of the entity. |
+| `equipment` | `str` | no | The equipment slot, such as mainhand or chest. |
+| `left` | `i32` | no | Durability left before the change. |
+| `max` | `i32` | no | Maximum durability. |
+| `can_break` | `bool` | no | Whether this use can break the item. |
+
+## mob_item_damage
+
+A mob's equipment is about to lose durability. Cancel to spare the item.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 89 | 1.60 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity using or wearing the item. |
+| `world` | [`handle:world`](README.md#handles) | no | The world of the entity. |
+| `equipment` | `str` | no | The equipment slot, such as mainhand or chest. |
+| `item` | `item` | no | The stack before the change. |
+| `amount` | `i32` | yes | Durability lost after enchantments. Set to zero to prevent the loss. |
+| `asked` | `i32` | no | Durability cost before enchantments. |
+| `left` | `i32` | no | Durability left before the change. |
+| `max` | `i32` | no | Maximum durability. |
+
+## item_mend
+
+Experience is about to repair an item. Cancel to leave it alone and give the player the remaining experience.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 90 | 1.60 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `item` | `item` | no | The stack before the change. |
+| `slot` | `i32` | no | The original inventory slot, or -1 for the cursor or an item outside the inventory. |
+| `orb` | [`handle:entity`](README.md#handles) | no | The experience orb. Absent for mining experience. Optional. |
+| `points` | `i32` | no | Experience still available. |
+| `amount` | `i32` | yes | Durability to restore. Can exceed worth, up to the damage on the target. |
+| `world` | [`handle:world`](README.md#handles) | no | The world of the entity. |
+| `equipment` | `str` | no | The equipment slot, such as mainhand or chest. |
+| `target` | `i32` | yes | The slot to repair. Set to an inventory index from 0 to 40. |
+| `worth` | `i32` | no | Durability the available experience could restore. |
+| `left` | `i32` | yes | Experience to keep, from zero to points. The usual cost rounds down and can be zero. Optional. |
+
 ## anvil_prepare
 
 An anvil works out what its stacks make, after either of them or the name changed. It doesn't fire with an empty first slot. What the handlers leave is what the menu shows, what taking the result gives and what it costs. Cancelling leaves nothing to take. Taking the result empties the first slot, uses `materials` of the second and `cost` levels, and may damage the anvil. A creative player pays nothing and has no `limit`. If the stacks do not fit in the event, the server warns and uses the vanilla result.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 86 | 1.45 | region | yes | `core` |
+| 91 | 1.61 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1340,7 +1439,7 @@ A grindstone works out what its stacks make, after either of them changed. It do
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 87 | 1.45 | region | yes | `core` |
+| 92 | 1.61 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1358,7 +1457,7 @@ An enchanting table works out its three offers, after its item or its lapis lazu
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 88 | 1.45 | region | yes | `core` |
+| 93 | 1.61 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1377,7 +1476,7 @@ A player is about to enchant an item at an enchanting table. They have the level
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 89 | 1.45 | region | yes | `core` |
+| 94 | 1.61 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1398,7 +1497,7 @@ A smithing table has a result for its current inputs. Handlers can change the re
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 90 | 1.45 | region | yes | `core` |
+| 95 | 1.61 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |

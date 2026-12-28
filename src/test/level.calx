@@ -1182,6 +1182,54 @@ fn journal_snapshots_budgeted_and_full() {
     println("ok journal_snapshots_budgeted_and_full")
 }
 
+// Compare the serial save before any shared base exists with the bytes after
+// the eager save. Alternate dense and sparse maps and change one as light waits.
+fn dense_eager_bytes() {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), none)
+    let center = at(0, 0)
+    level.add_player(center, 1)
+    level.pump()
+    _ = hand_back(mut level, center, 14)
+    var before = List<List<u8>>()
+    for cx in -2..3 {
+        check(level.set_block(cx * 16, -60, 0, STONE, UPDATE_ALL), "make live")
+        let count = if cx == 0 { 3 } else { 256 }
+        for i in 0..count {
+            let slot = (i * 53) & 255
+            let x = cx * 16 + (slot & 15)
+            let z = slot >> 4
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("id"), Tag.Str(String("minecraft:barrel")))
+            fields.insert(String("x"), Tag.Int(x))
+            fields.insert(String("y"), Tag.Int(-59))
+            fields.insert(String("z"), Tag.Int(z))
+            fields.insert(String("stamp"), Tag.List([Tag.Int(i), Tag.Int(cx)]))
+            level.put_block_entity_tag(x, -59, z, Tag.Compound(fields))
+        }
+        let bytes = level.plugin_chunk_nbt(at(cx, 0)) else panic("missing serial chunk")
+        before.push(bytes)
+    }
+    level.save_eagerly(1000, false)
+    for cx in -2..3 {
+        let pos = at(cx, 0)
+        let bytes = level.plugin_chunk_nbt(pos) else panic("missing shared chunk")
+        check(not level.is_unsaved(pos) and bytes == before[usize.wrap(cx + 2)], "eager save changed bytes or order")
+    }
+    let Tag.Compound(prior) = level.saved_block_entity(16, -59, 0) else panic("missing barrel")
+    var changed = prior.copy()
+    changed.insert(String("stamp"), Tag.Int(123))
+    level.put_block_entity_tag(16, -59, 0, Tag.Compound(changed))
+    let after = level.plugin_chunk_nbt(at(1, 0)) else panic("missing edited chunk")
+    check(after != before[3], "eager copy survived an edit")
+    level.save_eagerly(10999, false)
+    check(level.is_unsaved(at(1, 0)), "early resave")
+    level.save_eagerly(11000, false)
+    check(not level.is_unsaved(at(1, 0)) and level.plugin_chunk_nbt(at(1, 0)) == some(after.copy()), "resave lost edit")
+    println("ok dense_eager_bytes")
+}
+
 // Chunks changed in play are saved (CAL-145): a block set in a flat chunk makes it unsaved, and
 // it's saved at the next eager save, then not again for 10 seconds, so a second block set waits
 // for them; an autosave saves it whatever the time. A chunk no block was set in isn't saved,
@@ -1229,6 +1277,55 @@ fn not_saved_bounded() {
     level.not_saved(pos)
     check(not level.is_unsaved(pos), "not_saved exceeded MAX_ENCODE_RETRIES (3) bound")
     println("ok not_saved_bounded")
+}
+
+// The chunks still cooling keep their place before the next 20. A chunk another save
+// took out of the tail must go to the back when it's changed again.
+fn eager_tail() {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), none)
+    let center = at(0, 0)
+    level.add_player(center, 1)
+    level.pump()
+    _ = hand_back(mut level, center, 14)
+    var order = List<ChunkPos>()
+    for z in -4..4 {
+        for x in -5..6 {
+            order.push(at(x, z))
+        }
+    }
+    for i in 0..2usize {
+        let pos = order[i]
+        check(level.set_block(pos.x * 16 + 4, -60, pos.z * 16 + 5, STONE, UPDATE_ALL), "first change")
+    }
+    level.save_eagerly(1000, false)
+    for pos in order {
+        check(level.set_block(pos.x * 16 + 5, -60, pos.z * 16 + 5, STONE, UPDATE_ALL), "queued change")
+    }
+    level.save_eagerly(1100, false)
+    for i in 0..order.len() {
+        check(level.is_unsaved(order[i]) == (i < 2 or i >= 22), "cooldown or first batch")
+    }
+    level.save_eagerly(11000, false)
+    for i in 0..order.len() {
+        check(level.is_unsaved(order[i]) == (i >= 40), "cooled chunks lost their place")
+    }
+    let taken = order[66]
+    var keys: List<i64> = [taken.pack()]
+    check(level.save_kept_batch(mut keys, 1) == 1, "pre-flush a chunk in the tail")
+    level.save_eagerly(11050, false)
+    check(level.set_block(taken.x * 16 + 6, -60, taken.z * 16 + 5, STONE, UPDATE_ALL), "change after pre-flush")
+    level.save_eagerly(11100, false)
+    for i in 0..order.len() {
+        check(level.is_unsaved(order[i]) == (i == 66 or i >= 81), "a stale queue entry took a slot")
+    }
+    check(level.set_block(6, -60, 5, STONE, UPDATE_ALL), "change a cooling chunk")
+    level.save_eagerly(11150, true)
+    for pos in order {
+        check(not level.is_unsaved(pos), "autosave left a chunk in the queue")
+    }
+    println("ok eager_tail")
 }
 
 // A flat chunk with a block set in it, once saved, is unsaved again where a block set at the
@@ -3840,6 +3937,7 @@ pub fn main() {
     light_forward_chunks()
     saved_light_kept()
     save_between_light_edits()
+    dense_eager_bytes()
     light_lost_engine()
     light_lost_level()
     far()
@@ -3855,6 +3953,7 @@ pub fn main() {
     rest_store_copied_bytes()
     journal_snapshots_budgeted_and_full()
     rest_marks()
+    eager_tail()
     rest_structures()
     changed_saved()
     not_saved_bounded()

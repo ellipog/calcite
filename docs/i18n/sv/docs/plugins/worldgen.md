@@ -71,6 +71,10 @@ continues = ">=1.4, <2"
 
 Utan det startar inte världar som den gamla versionen genererade med den nya, och `/plugin update` och `/update --plugins` utelämnar den om någon värld i serverns mapp behöver den gamla. Att gå tillbaka till en äldre version räknas också som en ändring: efter `/plugin rollback` måste den äldre versionen ange den nyare, eller så måste listan rensas.
 
+Har pluginen inställningar som ändrar dess chunkar bör du låta världen behålla dem. Erbjud dem vid laddning med `worldgen_config_offer(dimension, config)`, upp till 64 KiB i ett eget format, för varje dimension den genererar i, eller med `*` för dem du inte nämner. Läs dem med `worldgen_config()` i varje anrop för världsgenerering. Världen behåller konfigurationen som pluginen först genererar en dimension med, i samma fil. För alla dimensioner och plugin tillsammans behåller den upp till 8 MiB, och en värld som öppnas medan servern körs förblir stängd om dess konfiguration skulle gå över det.
+
+Om någon ändrar pluginens inställningar senare fortsätter världen med dem den har, så att nya chunkar passar, och loggen säger till vid varje start. Rensas listan som ovan tar den de nya. Servern jämför byten, så erbjud samma byte för samma inställningar. En ny version av pluginen får konfigurationen som den gamla erbjöd, så ange bara en version i `continues` om du kan läsa dess konfiguration.
+
 [Kartor över världar och generatorer](../guide/maps.md) visar hur du ritar det en generator gör utan en server, och hur du kontrollerar att den gör samma chunkar varje gång.
 
 ## Arbetarcache {#worker-cache}
@@ -118,6 +122,7 @@ Bara en `WorldgenCtx` har dessa. Anropade genom ABI:t från ett annat omfång mi
 | `worldgen_stage()` | En `StageInfo`: världens handtag, dimensionstypen, `chunk_x`, `chunk_z`, världens `min_y` och `height`, och `stage`. | |
 | `worldgen_seed()` | En `u64`-seed gjord av världens seed, pluginens id, chunken och steget, densamma varje gång chunken genereras. | |
 | `worldgen_raw_seed()` | Världens ursprungliga seed (`i64`). Vanilla-dimensioner delar den; dynamiska världar använder seeden som gavs till `world_create`. | |
+| `worldgen_config()` | Pluginens konfiguration för världen som genereras: den som världen behåller, eller den från `worldgen_config_offer`. | Tom om det inte finns någon. |
 | `worldgen_section_read(section_y)` | En `ChunkSection`: 4096 blocktillstånds-id:n på index `(y * 16 + z) * 16 + x`, 64 biom-id:n och antalet som inte är luft. `section_y` är sektionens index, block-Y delat med 16. | `bad_argument` för en sektion utanför världen. |
 | `worldgen_section_write(section_y, section)` | Ingenting. Värden räknar om `non_air`. | `bad_argument` för en sektion utanför världen eller ett okänt tillstånds- eller biom-id. `bad_layout` om `states` eller `biomes` har fel längd eller `reserved` inte är 0. |
 | `worldgen_heightmap_write(heightmap, heights)` | Ingenting. | 256 little-endian `i32` första lediga höjder, i ordningen `z * 16 + x`, mellan `min_y` och `min_y + height` inklusive. |
