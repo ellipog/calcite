@@ -279,7 +279,7 @@ import server.status.{PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter, apply_mask, chat_mask_tag, plugin_chat_mask}
 import server.play.{environment_with, with_card, World, WorldState, block_states, component_of as text_of, damage_types_of, entity_tag_kinds, entity_tag_names, natural_source, poi_tag_bits, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
 import server.entity_io.{DecodedEntityChunk, EntityDone, EntityIoDiag, EntityJobs, decode_entity_chunk}
-import server.alloc_trim.{BgTrim}
+import server.alloc_trim.{BgTrim, idle_pool}
 import server.entity_regions.{EntityRegions, RegionTally}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_replay_plugin, log_rescue_anew, log_rescue_prune_resumed, log_rescue_prune_waiting, log_rescue_stays, plugin_pack_source, replay_plugin_trust, restart_stores}
@@ -311,7 +311,7 @@ import storage.rescue.{JournalSetup, LiveJournal, remove_journals, remove_logs}
 import server.wave_audit.{RegionAudit, WORK_AFTER, WORK_ALONE, WORK_MOBS, WORK_RANDOM, WORK_SCHEDULED, WORK_SPAWNING, WORK_TICK_THREAD, WaveAudit, WaveTiming}
 import server.waypoints.{Beacon, DimBounds, OddOne, PeerLookup, PeerView, Told, ToldBatch, Waypoints, odd_one, past_quick, receives, told_the_same, transmits}
 import std.c.{CLibrary}
-import std.memory.{Global}
+import std.memory.{Global, trim as trim_memory}
 import std.io.{is_terminal}
 import std.crypto.{RsaKey, RsaPublicKey, X25519Key, compare_digest}
 import std.bytes.{from_hex, hex as bytes_hex, put_f32_le, put_f64_le, put_u32_le, put_u64_le, u32_le, u64_le}
@@ -535,9 +535,6 @@ import world.structure_mobs.{BRAIN_READ, CHANGED_AS_DEFINED, LIVE_GROUP, LIVE_MA
 import world.spawn.{BORDER_HALF, Candidate, DEFAULT_RESPAWN_RADIUS, SpawnSearch, candidate_count, fits, fixup_height, search_radius}
 import world.stats.{PlayerStats, stat_ids}
 
-extern "C" fn cx_alloc_idle()
-extern "C" fn cx_alloc_trim() -> usize
-
 // What a command fails with where there's no team called `name`.
 fn no_team(name: String) -> Failure {
     return Failure.alone(Component.translatable("team.notFound", [Component.literal(name)]))
@@ -546,17 +543,13 @@ fn no_team(name: String) -> Failure {
 // Gives back the free memory each of the pool's threads and this one keep, and the system's
 // allocator's. A pool thread's free blocks also hold on to the pages they're in, about 13 MB after a
 // start that read the data packs (CAL-3149).
-fn trim_all_mem() {
-    // Only a thread itself can give up what it keeps, so each has to run an iteration. The sleep has
-    // the others take theirs: without it one thread is done with them all before the rest wake.
-    let turns = unsafe { workers() }.max(1usize) * 2usize
-    parallel for _ in 0usize..turns {
-        unsafe { cx_alloc_idle() }
-        unsafe { thread.sleep(1000000) }
-    }
-    unsafe {
-        cx_alloc_idle()
-        _ = cx_alloc_trim()
+fn trim_all_mem(bg: mut BgTrim, offload: bool = false) {
+    idle_pool()
+    // Only the process-wide page walk can move. Keep the calling thread's allocator
+    // release and the libc handle on this thread. If a periodic trim is busy the
+    // current idle trim still runs in full, as it did before.
+    if not offload or not bg.request_sweep() {
+        trim_memory()
     }
     trim_system_malloc()
 }
@@ -658,7 +651,7 @@ impl AllocTrimGate {
         self.quiet_ticks = 0
     }
 
-    pub fn step(mut self, replaying: bool, busy: bool, active_players: bool) -> bool {
+    pub fn step(mut self, replaying: bool, busy: bool, active_players: bool, sweeping: bool = false) -> bool {
         if replaying {
             return false
         }
@@ -670,6 +663,9 @@ impl AllocTrimGate {
         if not self.dirty {
             return false
         }
+        // A sprint may reach the next trim while the previous walk is still
+        // returning pages. Keep it due and recheck the idle conditions next tick.
+        if sweeping and self.quiet_ticks == ALLOC_IDLE_TICKS - 1 { return false }
         self.quiet_ticks += 1
         if self.quiet_ticks >= ALLOC_IDLE_TICKS {
             self.dirty = false
@@ -11600,6 +11596,7 @@ pub struct Network {
     bg_trim: BgTrim = BgTrim()
     alloc_trims: u32 = 0
     post_trim_idle: u32 = 0
+    pause_trim_due: bool = false
     // With `rig-gate`, when the next tick began to wait for the players' acks, on the caller's
     // clock, and what the loop's to log of the last wait (CAL-539).
     gate_since: u64? = none
@@ -21074,6 +21071,13 @@ impl Network {
         return false
     }
 
+    fn has_loaded_chunks(self) -> bool {
+        for d in 0..self.levels.len() {
+            if self.levels[d].chunk_count().0 > 0 { return true }
+        }
+        return false
+    }
+
     fn maybe_trim_alloc(mut self) {
         self.saves_done(true)
         var cleared_packets = false
@@ -21105,14 +21109,18 @@ impl Network {
         if not self.link.replaying() and not self.alloc_busy() and not paused_now and (cleared_packets or active_players) {
             _ = self.bg_trim.request(self.now, cleared_packets)
         }
-        if self.alloc_trim.step(self.link.replaying(), self.alloc_busy(), active_players) {
-            var any_chunks = false
-            for d in 0..self.levels.len() {
-                if self.levels[d].chunk_count().0 > 0 {
-                    any_chunks = true
-                    break
-                }
+        // A pause may follow a sweep before the worker finishes. Retry without
+        // waiting on the worker, and only while the server is still paused.
+        if self.pause_trim_due {
+            if paused_now {
+                self.trim_alloc_now()
+            } else {
+                self.pause_trim_due = false
             }
+        }
+        let sweeping = self.bg_trim.sweep_busy()
+        if not self.pause_trim_due and self.alloc_trim.step(self.link.replaying(), self.alloc_busy(), active_players, sweeping) {
+            let any_chunks = self.has_loaded_chunks()
             if not any_chunks {
                 self.world.advancements = none
                 self.advancement_rewards_cached = none
@@ -21139,7 +21147,10 @@ impl Network {
                     self.levels[d].shrink_idle()
                 }
             }
-            trim_all_mem()
+            // Keep startup, unloaded dimensions, pause and any remaining connection
+            // on the synchronous path. A new player never waits for an accepted walk.
+            let offload = self.started and any_chunks and not paused_now and self.may_sleep()
+            trim_all_mem(mut self.bg_trim, offload)
             self.alloc_trims += 1
             self.post_trim_idle = 1
         } else if self.post_trim_idle > 0 {
@@ -21148,7 +21159,14 @@ impl Network {
             } else {
                 self.post_trim_idle += 1
                 if self.post_trim_idle == 40 or self.post_trim_idle == 100 {
-                    trim_all_mem()
+                    if sweeping {
+                        self.post_trim_idle -= 1
+                        return
+                    }
+                    // Recheck the first sweep's conditions. The last column
+                    // may have unloaded or a login may have started since then.
+                    let offload = self.started and not paused_now and self.has_loaded_chunks() and self.may_sleep()
+                    trim_all_mem(mut self.bg_trim, offload)
                     if self.post_trim_idle == 100 {
                         self.post_trim_idle = 0
                     }
@@ -21158,8 +21176,14 @@ impl Network {
     }
 
     fn trim_alloc_now(mut self) {
+        self.pause_trim_due = false
         if self.alloc_trim.try_trim_now(self.link.replaying(), self.alloc_busy(), self.has_active_players()) {
-            trim_all_mem()
+            if self.bg_trim.sweep_busy() {
+                self.alloc_trim.note_activity()
+                self.pause_trim_due = true
+                return
+            }
+            trim_all_mem(mut self.bg_trim)
             self.alloc_trims += 1
         }
     }
@@ -21178,7 +21202,7 @@ impl Network {
             return false
         }
         // The next tick makes a batch of the rescue journal, which the last save waits for (CAL-3520).
-        if not self.pause_batched or self.pause_unread { return false }
+        if not self.pause_batched or self.pause_unread or self.pause_trim_due { return false }
         if self.stopping() or self.stop_queued() or self.restart_in_progress() or self.link.replaying() or not self.downloads.is_empty() {
             return false
         }
@@ -24073,10 +24097,8 @@ impl Network {
             self.profiler.mark_flag(FLAG_AUTOSAVE)
             self.autosave()
             self.profiler.part(STEP_AUTOSAVE)
-            // Use `cx_alloc_idle()` (`trim_all(0)`) instead of `std.memory.trim()` (`trim_all(1)`)
-            // because `autosave()` just dispatched async saves and worker threads are still running
-            // (CLX-607, CAL-1508). Route through `trim_alloc_now()` so connecting players, replay,
-            // and pending async IO defer the trim until quiet (CAL-1766).
+            // Autosave may have dispatched async work. As with connecting players
+            // and replay, wait for quiet before the pause trim (CAL-1766).
             self.trim_alloc_now()
             self.profiler.part(STEP_ALLOC_TRIM)
             self.profiler.add_phase_since(PHASE_PERSISTENCE, save_0)
