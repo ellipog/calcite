@@ -302,6 +302,7 @@ These print their results, or write them where they're told. None is recorded in
 | [`chest_unload_bench.calx`](../src/rig/chest_unload_bench.calx) | The slowest tick as 16 chunks with up to 16,384 full chests unload, unchanged or with a block changed in each, and as they load again |
 | [`channel_crowd_bench.calx`](../src/rig/channel_crowd_bench.calx) | The tick as a crowd watches cows wander, without a plugin and with one that only opens a network channel |
 | [`golem_chests_bench.calx`](../src/rig/golem_chests_bench.calx) | The tick as 1 or 10 copper golems look for chests among 4,096 full ones, as placed and as loaded from disk |
+| [`hopper_shulker_bench.calx`](../src/rig/hopper_shulker_bench.calx) | Server ticks as 64 hoppers pull from 64 double chests filled with plain stone stacks or full shulker boxes |
 | [`bone_meal_chests_bench.calx`](../src/rig/bone_meal_chests_bench.calx) | The slowest tick of one bone meal on grass, alone and beside 1,344 full chests, as they were placed and once loaded again |
 | [`macro_bench.calx`](../src/rig/macro_bench.calx) | Repeated calls to a 20-line macro function rotating four argument sets, beside a plain function doing the same |
 | [`map_fluid_bench.calx`](../src/rig/map_fluid_bench.calx) | 40 ticks of flowing water with 0 and 1,000 loaded maps in the world |
