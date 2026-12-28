@@ -359,6 +359,11 @@ Hendelsen utløses etter at items med Curse of Vanishing er borte og før noe sl
 | `"item_damage"` | ja | `player`, `item`, `slot`, `amount`*, `asked`, `entity`, `world`, `equipment`, `left`, `max`, `can_break` |
 | `"mob_item_damage"` | ja | `entity`, `world`, `equipment`, `item`, `amount`*, `asked`, `left`, `max` |
 | `"item_mend"` | ja | `player`, `item`, `slot`, `orb`?, `points`, `amount`*, `world`, `equipment`, `target`*, `worth`, `left`*? |
+| `"anvil_prepare"` | ja | `player`, `pos`?, `first`, `second`?, `name`, `result`*?, `cost`*, `materials`*, `limit`*, `uncapped`?, `uncapped_cost`? |
+| `"grindstone_prepare"` | ja | `player`, `pos`?, `first`?, `second`?, `result`*?, `xp_min`*, `xp_max`* |
+| `"smithing_prepare"` | ja | `player`, `pos`?, `recipe`?, `template`?, `base`, `addition`?, `result`*?, `template_cost`*, `addition_cost`* |
+| `"enchanting_prepare"` | ja | `player`, `pos`?, `item`, `enchantable`, `shelves`, `lapis`, `seed`, `offers`* |
+| `"enchanting_apply"` | ja | `player`, `pos`?, `button`, `item`*, `enchantments`*, `clue`?, `clue_level`?, `required_level`, `levels`*, `lapis`* |
 | `"player_item_wear"` | nei | `player`, `changes` |
 
 `"player_break_check"`, `"block_break"` og `"player_mined"` har med `input_flags` når klienten har meldt hvilke bevegelsestaster spilleren holder inne. Verdien er den siste klienten meldte, lest i ticken der blokken ødelegges (også ved sekundære brudd): fremover 1, bakover 2, venstre 4, høyre 8, hopp 16, snik 32, sprint 64. Udefinerte høyere biter nullstilles.
@@ -530,6 +535,81 @@ Fra neste tick kan du kalle `poll_breaks(ctx, ticket, offset)` i en region eller
 `"player_experience_gain"` utløses når en spiller plukker opp en kule (`reason` er `orb`) eller får erfaringen fra en blokk høstet med `instant_xp` (`mining`), etter at Mending har tatt sin del. Sett `amount` til et heltall på minst 0, for eksempel det dobbelte for en erfaringsbonus. Avbrytes den, får spilleren ingenting, men kulen brukes opp likevel. Endringer en behandler ber om, skjer etter det pågående steget. Erfaring fra kommandoer, advancements og plugins utløser den ikke, så en behandler kan gi erfaring uten å bli kalt igjen.
 
 `"player_level_change"` utløses når nivået til en spiller endres, uansett årsak, ved neste plugin-barriere. Flere endringer i mellomtiden kommer som én, fra `old_level` til `new_level`, så nivåer kan hoppes over. Dør spilleren og mister nivåene, utløses den ved gjenoppstandelsen. Å bli med på serveren utløser den ikke.
+
+`"anvil_prepare"` utløses når en av stablene i en ambolt eller navnet som skrives der, endres, så lenge det er noe i den første plassen. Når et navn skrives, utløses den én gang per tast. `result` er det vanilla lager, og mangler når det ikke lager noe. `cost` er nivåene det koster, `materials` hvor mange av den andre stabelen det bruker, og `limit` kostnaden der det blir for dyrt. En behandler kan endre alle fire, og kan sette et `result` der vanilla ikke har noe. Det den siste behandleren etterlater, er det menyen viser, det spilleren får ved å ta resultatet, og det det koster, uansett hvordan spilleren tar det. En `cost` på 0 gjør det gratis. Den første stabelen brukes alltid opp. Der vanilla ikke lager noe, starter `materials` som hele den andre stabelen. Avbrytes den, er det ingenting å ta.
+
+Når vanilla begrenser nivået på en fortryllelse, viser `uncapped` og `uncapped_cost` gjenstanden uten grensen og hva den ville kostet. `uncapped_cost` kan være høyere enn 32767. Metoden `lift_caps` på `AnvilWork` i `calcite.enchanting` velger denne gjenstanden og begrenser `cost` til 32767. Dette eksemplet dobler prisen og setter den høyeste betalbare prisen til 60 nivåer.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchanting.{AnvilWork}
+import calcite.kit.{Event}
+
+@plugin(id: "forge", name: "Forge", version: "0.1.0", api: "1.61")
+pub struct Forge {
+    anvil: Anvil
+}
+
+@on("anvil_prepare")
+pub fn anvil(ctx: RegionCtx, e: Event) ! AbiError {
+    var work = try AnvilWork.read(e)
+    try work.set_limit(ctx, 61)
+    if try work.lift_caps(ctx) {
+        let cost = (work.cost() * 2).min(32767)
+        try work.set_cost(ctx, cost)
+    }
+}
+```
+
+Fra 40 nivåer skriver klienten «For dyrt!» i stedet for kostnaden, uansett hva `limit` er, unntatt i kreativ modus. Plugins kan ikke endre den teksten. En spiller med nok nivåer kan likevel ta resultatet, så et som koster 40 eller mer, får en grå linje med kostnaden nederst i verktøytipset, bare mens det er i menyen. Passer ikke teksten, må du holde kostnaden under 40.
+
+`"grindstone_prepare"` utløses når en av stablene i en slipestein endres, så lenge det er minst én der. `xp_min` og `xp_max` er den minste og største erfaringen den slipper, og mengden trekkes mellom dem når resultatet tas. Sett begge til samme tall for en nøyaktig mengde, eller til 0 for ingen. Begge stablene brukes alltid opp. `GrindstoneWork` i `calcite.enchanting` leser denne. Begge plassene tar fortsatt bare imot gjenstander vanilla tillater, altså de som kan slites eller har fortryllelser.
+
+Klienten beregner selv resultatet fra vanilla. Et klikk sendt før et endret resultat kommer fram, tar ingenting. Hvis bare en del av stabelen får plass ved Skift-klikk, slipper spilleren resten bare når en plugin har endret selve resultatet eller antallet. En prisendring alene beholder oppførselen fra vanilla. En behandler som feiler, mister endringene sine. Er det ikke tid til å starte den, venter menyen til et senere tick før den tilbyr et resultat. Når en plugin lastes inn på nytt eller slås av, oppdateres åpne menyer. Virtuelle menyer utløser ikke disse hendelsene.
+
+`"smithing_prepare"` utløses foreløpig bare når en oppskrift på smibordet passer og gir en gjenstand. Både `recipe` og `result` kan mangle. Med `SmithingWork` i `calcite.enchanting` kan en behandler erstatte resultatet eller fjerne det med `clear_result(ctx)`. Sett `template_cost` og `addition_cost` fra null til antallet på hver plass. Hvert uttak bruker én grunngjenstand og de avtalte mengdene. Med en lytter tar Skift-klikk ett resultat, og det neste trenger en ny avgjørelse. Klienten har ingen etikett for endrede materialkostnader.
+
+På en ambolt, slipestein eller et smibord kan samme store stabel forekomme flere ganger i hendelsen som forbereder resultatet. Disse tre hendelsene har mer plass til kopiene. Er hendelsen likevel for stor, hopper serveren over behandlerne, logger en advarsel og bruker resultatet og kostnadene fra vanilla. Serveren logger advarselen én gang per hendelsestype.
+
+`"enchanting_prepare"` utløses når gjenstanden eller lasursteinen i et trolldomsbord endres, så lenge det ligger en gjenstand der. `offers` har alle tre tilbudene. Hvert av dem har nivået det krever (`required_level`), alt det gir (`enchantments`) og den ene fortryllelsen spilleren får se (`clue` og `clue_level`). Det den siste behandleren etterlater, er det bordet viser og det hver knapp gir. En gjenstand vanilla ikke fortryller, har `enchantable` satt til false og ingen tilbud, men en behandler kan lage noen til den. Avbrytes den, er det ingen igjen. Klienten sender nummeret på knappen. Hvis tilbudene endres mens knappetrykket er på vei, bruker serveren det nye tilbudet på den knappen.
+
+Hintet er alltid noe tilbudet gir. Hvis en behandler endrer `enchantments` og lar hintet være, flytter serveren det. En behandler kan likevel vise en annen fortryllelse med vilje, eller sette `clue` til en tom streng for å ikke vise noen. Da viser klienten ikke noe verktøytips for tilbudet. Klienten sjekker også selv at spilleren har 1, 2 eller 3 nivåer og like mye lasurstein, så et tilbud kan ikke trykkes på med mindre.
+
+`"enchanting_apply"` utløses når spilleren velger et tilbud vedkommende har råd til. `required_level` angir nivået som kreves for å velge tilbudet. `clue` og `clue_level` angir fortryllelsen som vises, hvis det finnes en. En behandler kan endre gjenstanden, hvilke `enchantments` den får, hvor mange nivåer den faktisk koster (`levels`), og hvor mye lasurstein som brukes (`lapis`). Serveren kontrollerer spilleren, den åpne menyen og betalingen igjen før noe trekkes. Avbrudd eller en mislykket kontroll stopper fortryllelsen. `TableOffers` og `TableEnchant` i `calcite.enchanting` leser de to hendelsene. Denne pluginen legger Bøting til det siste tilbudet når minst 30 bokhyller når bordet, og tar 5 nivåer for tilbudet.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchanting.{TableEnchant, TableOffers}
+import calcite.kit.{Event}
+
+@plugin(id: "arcane", name: "Arcane", version: "0.1.0", api: "1.61")
+pub struct Arcane {
+    offers: Offers
+    enchant: Enchant
+}
+
+@on("enchanting_prepare")
+pub fn offers(ctx: RegionCtx, e: Event) ! AbiError {
+    var table = try TableOffers.read(e)
+    if not table.enchantable or table.shelves < 30 { return }
+    var best = try table.offer(2)
+    best.enchant("minecraft:mending", 1)
+    try table.set_offer(ctx, 2, best)
+}
+
+@on("enchanting_apply")
+pub fn enchant(ctx: RegionCtx, e: Event) ! AbiError {
+    var work = try TableEnchant.read(e)
+    if work.button != 2 { return }
+    for (id, _) in work.enchantments() {
+        if id == "minecraft:mending" { try work.set_levels(ctx, 5) }
+    }
+}
+```
+
+Tilbudene lages fra et frø som endres hver gang spilleren fortryller. `player_enchantment_seed` leser det, og `player_set_enchantment_seed` setter det og får et åpent bord til å lage tilbudene på nytt. Hvis en behandler for `"enchanting_apply"` setter det, blir det frøet værende i stedet for et nytt. En behandler som feiler, mister endringene sine. Hvis spillerens andel av ticket ikke gir tid til en behandler, har bordet ingen tilbud før den har kjørt i et senere tick, og å trykke på et gjør ingenting. Når en plugin lastes inn på nytt, eller serveren slår den av, spørres det igjen for hvert åpent bord.
 
 `"player_advancement_awarded"` utløses når et kriterium fullfører et fremskritt, før belønninger og kunngjøringer, som kan bli forsinket. `advancement` er register-ID-en og `criterion` angir det siste kriteriet. Hvis fremskrittet trekkes tilbake og fullføres på nytt, utløses hendelsen igjen. Den utløses ikke når samme kriterium tildeles på nytt eller når fremskrittet fullføres under et direkte pluginkall, for eksempel `live_player_grant`.
 
@@ -731,4 +811,4 @@ Når en annen plugin er ferdig med å laste, får en plugin som allerede lytter,
 
 En vellykket omlasting gir `"plugin_disabled"` med `reload` i `reason`, deretter `"plugin_enabled"`. Hvis innlastingen eller utskiftingen blir avvist, sendes det ikke varsel om aktivering eller omlasting. Hvis en plugin deaktiveres, er årsaken `budget` ved overskredet tids- eller drivstoffgrense og `faults` ved panikk eller feilstatus. Hosten varsler etter at det mislykkede kallet er avsluttet, ved neste tick eller før omlasting eller avslutning. Hvis en lytter feiler, venter varslet om det til alle har fått det pågående varslet. Ved endelig avslutning lastes pluginene ut i omvendt rekkefølge, og bare gjenværende lyttere får `unload`. En overlevering som kan reverseres, sender ingen slike varsler.
 
-Utløses nå: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_remove"`, `"entity_spawn"`, `"entity_target"`, `"explosion"`, `"falling_block_land"`, `"game_rule_change"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_damage"`, `"item_drop"`, `"item_mend"`, `"item_pickup"`, `"item_pickup_committed"`, `"mob_item_damage"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_fired"`, `"projectile_hit"`, `"projectile_launch"`, `"projectile_prepare"`, `"recipe_book_place"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`.
+Utløses nå: `"anvil_prepare"`, `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"enchanting_apply"`, `"enchanting_prepare"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_remove"`, `"entity_spawn"`, `"entity_target"`, `"explosion"`, `"falling_block_land"`, `"game_rule_change"`, `"grindstone_prepare"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_damage"`, `"item_drop"`, `"item_mend"`, `"item_pickup"`, `"item_pickup_committed"`, `"mob_item_damage"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_fired"`, `"projectile_hit"`, `"projectile_launch"`, `"projectile_prepare"`, `"recipe_book_place"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"smithing_prepare"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`.

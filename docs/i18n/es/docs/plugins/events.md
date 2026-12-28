@@ -359,6 +359,11 @@ Se dispara después de que desaparezcan los objetos con maldición de desaparici
 | `"item_damage"` | sí | `player`, `item`, `slot`, `amount`*, `asked`, `entity`, `world`, `equipment`, `left`, `max`, `can_break` |
 | `"mob_item_damage"` | sí | `entity`, `world`, `equipment`, `item`, `amount`*, `asked`, `left`, `max` |
 | `"item_mend"` | sí | `player`, `item`, `slot`, `orb`?, `points`, `amount`*, `world`, `equipment`, `target`*, `worth`, `left`*? |
+| `"anvil_prepare"` | sí | `player`, `pos`?, `first`, `second`?, `name`, `result`*?, `cost`*, `materials`*, `limit`*, `uncapped`?, `uncapped_cost`? |
+| `"grindstone_prepare"` | sí | `player`, `pos`?, `first`?, `second`?, `result`*?, `xp_min`*, `xp_max`* |
+| `"smithing_prepare"` | sí | `player`, `pos`?, `recipe`?, `template`?, `base`, `addition`?, `result`*?, `template_cost`*, `addition_cost`* |
+| `"enchanting_prepare"` | sí | `player`, `pos`?, `item`, `enchantable`, `shelves`, `lapis`, `seed`, `offers`* |
+| `"enchanting_apply"` | sí | `player`, `pos`?, `button`, `item`*, `enchantments`*, `clue`?, `clue_level`?, `required_level`, `levels`*, `lapis`* |
 | `"player_item_wear"` | no | `player`, `changes` |
 
 `"player_break_check"`, `"block_break"` y `"player_mined"` incluyen `input_flags` cuando el cliente ha comunicado sus controles de movimiento. Son los últimos que comunicó, leídos en el tick en que se rompe el bloque (incluidas las roturas secundarias): adelante 1, atrás 2, izquierda 4, derecha 8, saltar 16, agacharse 32, esprintar 64. Los bits superiores no definidos se ponen a cero.
@@ -530,6 +535,81 @@ A partir del siguiente tick, llama a `poll_breaks(ctx, ticket, offset)` en una r
 `"player_experience_gain"` se dispara cuando un jugador recoge un orbe (`reason` es `orb`) o recibe la experiencia de una cosecha con `instant_xp` (`mining`), después de que Reparación tome su parte. Cambia `amount` a un número entero de al menos 0, por ejemplo el doble para un potenciador. Si se cancela no gana nada, pero el orbe se consume igualmente. Lo que piden los controladores se aplica después del paso actual. La experiencia de comandos, avances y plugins no lo dispara, así que un controlador puede dar experiencia sin volver a llamarse.
 
 `"player_level_change"` se dispara cuando cambia el nivel de un jugador por cualquier causa, en la siguiente barrera de plugins. Varios cambios intermedios llegan como uno solo, de `old_level` a `new_level`, así que una subida puede saltarse niveles. Morir y perder los niveles lo dispara al reaparecer. Entrar al servidor no.
+
+`"anvil_prepare"` se dispara cuando cambia una de las pilas de un yunque o el nombre escrito en él, siempre que haya algo en la primera ranura. Al escribir un nombre se dispara una vez por tecla. `result` es lo que hace vanilla, y falta cuando no hace nada. `cost` son sus niveles, `materials` cuántas unidades de la segunda pila usa y `limit` el coste a partir del cual es demasiado caro. Un manejador puede cambiar los cuatro, y puede asignar un `result` donde vanilla no tiene ninguno. Lo que deja el último manejador es lo que muestra el menú, lo que se obtiene al recoger el resultado y lo que cuesta, lo recoja como lo recoja el jugador. Con un `cost` de 0 es gratis. La primera pila siempre se gasta entera. Donde vanilla no hace nada, `materials` empieza como toda la segunda pila. Al cancelarlo no queda nada que recoger.
+
+Si el juego limita el nivel de un encantamiento, `uncapped` y `uncapped_cost` indican el objeto sin ese límite y su precio. `uncapped_cost` puede superar 32767. El método `lift_caps` de `AnvilWork` en `calcite.enchanting` elige ese objeto y limita `cost` a 32767. Este ejemplo duplica el precio y fija el máximo que se puede pagar en 60 niveles.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchanting.{AnvilWork}
+import calcite.kit.{Event}
+
+@plugin(id: "forge", name: "Forge", version: "0.1.0", api: "1.61")
+pub struct Forge {
+    anvil: Anvil
+}
+
+@on("anvil_prepare")
+pub fn anvil(ctx: RegionCtx, e: Event) ! AbiError {
+    var work = try AnvilWork.read(e)
+    try work.set_limit(ctx, 61)
+    if try work.lift_caps(ctx) {
+        let cost = (work.cost() * 2).min(32767)
+        try work.set_cost(ctx, cost)
+    }
+}
+```
+
+A partir de 40 niveles, el cliente escribe «¡Demasiado caro!» en lugar del coste, sea cual sea `limit`, salvo en creativo. Los plugins no pueden cambiar ese texto. Un jugador con niveles suficientes puede recoger el resultado de todos modos, así que uno que cueste 40 o más lleva una línea gris con su coste al final de su descripción, solo mientras está en el menú. Si ese texto no te sirve, mantén el coste por debajo de 40.
+
+`"grindstone_prepare"` se dispara cuando cambia una de las pilas de una afiladora, siempre que haya alguna. `xp_min` y `xp_max` son la experiencia mínima y máxima que suelta, y la cantidad se sortea entre ambas al recoger el resultado. Pon el mismo número en las dos para una cantidad exacta, o 0 para ninguna. Ambas pilas se gastan siempre enteras. `GrindstoneWork`, de `calcite.enchanting`, lee este evento. Las dos ranuras de entrada solo admiten los objetos que acepta el juego base, es decir, los que pueden desgastarse o tienen encantamientos.
+
+El cliente calcula el resultado del juego base. Un clic enviado antes de recibir un resultado modificado no recoge nada. Si al hacer Mayús y clic solo cabe parte de la pila, el jugador suelta el resto únicamente cuando un plugin ha cambiado el objeto de salida o la cantidad. Un cambio de precio por sí solo conserva el comportamiento del juego base. Si un manejador falla, pierde sus cambios. Si no tiene tiempo para empezar, el menú espera a otro tick para ofrecer un resultado. Recargar o desactivar plugins actualiza los menús abiertos. Los menús virtuales no disparan estos eventos.
+
+`"smithing_prepare"` solo se dispara por ahora si una receta de herrería coincide y produce un objeto. `recipe` y `result` son opcionales. Con `SmithingWork` de `calcite.enchanting`, el manejador puede reemplazar el resultado o borrarlo con `clear_result(ctx)`. Ajusta `template_cost` y `addition_cost` entre cero y la cantidad de cada ranura. Cada retirada consume un objeto base y las cantidades acordadas. Con un manejador, Mayús y clic retira un resultado y el siguiente requiere otra decisión. El cliente no muestra una etiqueta para los costes personalizados.
+
+En el yunque, la afiladora y la mesa de herrería puede aparecer varias veces la misma pila grande en el evento de preparación. Estos tres eventos tienen más espacio para esas copias. Si el evento sigue siendo demasiado grande, el servidor omite los manejadores, registra una advertencia y usa el resultado y los costes del juego base. El servidor registra la advertencia una vez por tipo de evento.
+
+`"enchanting_prepare"` se dispara cuando cambia el objeto o el lapislázuli de una mesa de encantamientos, siempre que haya un objeto. `offers` contiene las tres ofertas. Cada una tiene el nivel que pide (`required_level`), todo lo que da (`enchantments`) y el único encantamiento que se muestra al jugador (`clue` y `clue_level`). Lo que deja el último manejador es lo que muestra la mesa y lo que da cada botón. Un objeto que vanilla no encanta tiene `enchantable` en false y ninguna oferta, pero un manejador puede crearlas. Al cancelarlo no queda ninguna. El cliente envía el número del botón. Si cambian las ofertas mientras la pulsación está en camino, el servidor usa la nueva oferta de ese botón.
+
+La pista siempre es algo que la oferta da. Si un manejador cambia `enchantments` y no toca la pista, el servidor la cambia. Un manejador puede mostrar otro encantamiento a propósito, o dejar `clue` como una cadena vacía para no mostrar ninguno. El cliente no muestra entonces ninguna descripción de esa oferta. El cliente también comprueba por su cuenta que el jugador tenga 1, 2 o 3 niveles y otro tanto de lapislázuli, así que una oferta no se puede pulsar con menos.
+
+`"enchanting_apply"` se dispara cuando el jugador elige una oferta que puede pagar. `required_level` indica el nivel necesario para seleccionarla y `clue` y `clue_level` indican el encantamiento mostrado, si lo hay. El manejador puede cambiar el objeto, los `enchantments`, los niveles que se cobran (`levels`) y el lapislázuli que se consume (`lapis`). El servidor vuelve a comprobar el jugador, el menú abierto y el pago antes de gastar nada. Si se cancela o falla una comprobación, no se aplica el encantamiento. `TableOffers` y `TableEnchant` de `calcite.enchanting` leen ambos eventos. Este plugin añade Reparación a la última oferta si al menos 30 librerías llegan a la mesa y cobra 5 niveles por esa oferta.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchanting.{TableEnchant, TableOffers}
+import calcite.kit.{Event}
+
+@plugin(id: "arcane", name: "Arcane", version: "0.1.0", api: "1.61")
+pub struct Arcane {
+    offers: Offers
+    enchant: Enchant
+}
+
+@on("enchanting_prepare")
+pub fn offers(ctx: RegionCtx, e: Event) ! AbiError {
+    var table = try TableOffers.read(e)
+    if not table.enchantable or table.shelves < 30 { return }
+    var best = try table.offer(2)
+    best.enchant("minecraft:mending", 1)
+    try table.set_offer(ctx, 2, best)
+}
+
+@on("enchanting_apply")
+pub fn enchant(ctx: RegionCtx, e: Event) ! AbiError {
+    var work = try TableEnchant.read(e)
+    if work.button != 2 { return }
+    for (id, _) in work.enchantments() {
+        if id == "minecraft:mending" { try work.set_levels(ctx, 5) }
+    }
+}
+```
+
+Las ofertas se crean con una semilla que cambia cada vez que el jugador encanta. `player_enchantment_seed` la lee, y `player_set_enchantment_seed` la asigna y hace que una mesa abierta vuelva a crear sus ofertas. Si la asigna un manejador de `"enchanting_apply"`, esa semilla se queda en lugar de una nueva. Un manejador que falla pierde sus cambios. Si la parte del tick del jugador no deja tiempo para un manejador, la mesa no tiene ofertas hasta que se ejecute en un tick posterior, y pulsar una no hace nada. Cuando se recarga un plugin, o el servidor lo desactiva, se vuelve a preguntar por cada mesa abierta.
 
 `"player_advancement_awarded"` se dispara cuando un criterio completa un progreso, antes de las recompensas y los anuncios, que pueden retrasarse. `advancement` es el ID de registro y `criterion` indica el último criterio. Si se revoca el progreso y se vuelve a completar, el evento vuelve a dispararse. No se dispara al conceder el mismo criterio dos veces ni al completar un progreso durante una llamada en vivo de un plugin, incluida `live_player_grant`.
 
@@ -731,4 +811,4 @@ Un plugin recibe `"plugin_enabled"` cuando otro termina de cargarse después de 
 
 Una recarga confirmada envía `"plugin_disabled"` con `reload` en `reason` y después `"plugin_enabled"`. Una carga o sustitución rechazada no genera avisos de activación ni de recarga. Si un fallo desactiva un plugin, `budget` indica que agotó el tiempo o el combustible y `faults` indica un pánico o un estado de error. El aviso se entrega fuera de la llamada fallida, en el siguiente tick o antes de una recarga o del cierre. Los fallos de los oyentes esperan a que termine el aviso actual. El cierre definitivo sigue el orden inverso y solo notifica `unload` a quienes siguen activos. Una transferencia reversible no envía avisos de descarga.
 
-Se disparan hoy: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_remove"`, `"entity_spawn"`, `"entity_target"`, `"explosion"`, `"falling_block_land"`, `"game_rule_change"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_damage"`, `"item_drop"`, `"item_mend"`, `"item_pickup"`, `"item_pickup_committed"`, `"mob_item_damage"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_fired"`, `"projectile_hit"`, `"projectile_launch"`, `"projectile_prepare"`, `"recipe_book_place"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`.
+Se disparan hoy: `"anvil_prepare"`, `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"enchanting_apply"`, `"enchanting_prepare"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_remove"`, `"entity_spawn"`, `"entity_target"`, `"explosion"`, `"falling_block_land"`, `"game_rule_change"`, `"grindstone_prepare"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_damage"`, `"item_drop"`, `"item_mend"`, `"item_pickup"`, `"item_pickup_committed"`, `"mob_item_damage"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_fired"`, `"projectile_hit"`, `"projectile_launch"`, `"projectile_prepare"`, `"recipe_book_place"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"smithing_prepare"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`.

@@ -1290,3 +1290,40 @@ int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const 
 | `channel` | `str` | Kanał fazy gry zarejestrowany przez wtyczkę. |
 
 W razie powodzenia zwraca 0.
+
+## player_enchantment_seed
+
+Odczytuje ziarno, na podstawie którego stół do zaklinania tworzy oferty gracza. Zmienia się ono po każdym zaklęciu. Nie uwzględnia oczekujących zmian.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 447 | 1.61 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+
+Wynik: `i32`. Ziarno.
+
+## player_set_enchantment_seed
+
+Po pomyślnym wywołaniu ustawia ziarno ofert stołu do zaklinania. Otwarty stół oblicza oferty ponownie w następnym takcie. Ten sam przedmiot, ziarno i biblioteczki dają te same oferty. Podanie obecnej wartości nic nie zmienia.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 448 | 1.61 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+| `seed` | `i32` | Ziarno. Gracz zapisany z wartością 0 dostaje losowe ziarno przy następnym dołączeniu. |
+
+W razie powodzenia zwraca 0.
