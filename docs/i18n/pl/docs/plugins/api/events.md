@@ -1347,3 +1347,66 @@ Wywoływane raz na każdy pocisk gracza przyjęty przez świat, w tym rzucone tr
 | `projectile` | [`handle:entity`](README.md#handles) | nie | Przyjęty pocisk. Użyj tego uchwytu do rozpoznania go w `projectile_hit`. |
 | `shot` | `i64` | nie | Dodatni numer strzału w ramach bieżącego połączenia gracza. Wszystkie pociski w salwie mają ten sam numer. |
 | `index` | `i32` | nie | Pozycja w salwie liczona od 0, zawsze 0 dla pojedynczego strzału. Anulowane, odrzucone lub pominięte pociski pozostawiają luki. |
+
+## item_damage
+
+Przedmiot używany lub noszony przez gracza zaraz straci wytrzymałość. Anulowanie chroni przedmiot i pozwala dokończyć czynność.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 88 | 1.60 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `item` | `item` | nie | Stos przed zmianą. |
+| `slot` | `i32` | nie | Pierwotne miejsce w ekwipunku lub -1 dla przedmiotu na kursorze albo poza ekwipunkiem. |
+| `amount` | `i32` | tak | Ubytek wytrzymałości po uwzględnieniu zaklęć. Ustaw zero, aby mu zapobiec. |
+| `asked` | `i32` | nie | Koszt wytrzymałości przed uwzględnieniem zaklęć. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Byt używający lub noszący przedmiot. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się byt. |
+| `equipment` | `str` | nie | Miejsce wyposażenia, na przykład mainhand lub chest. |
+| `left` | `i32` | nie | Pozostała wytrzymałość przed zmianą. |
+| `max` | `i32` | nie | Maksymalna wytrzymałość. |
+| `can_break` | `bool` | nie | Czy przy tym użyciu przedmiot może się zniszczyć. |
+
+## mob_item_damage
+
+Ekwipunek stworzenia zaraz straci wytrzymałość. Anulowanie zapobiega zużyciu.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 89 | 1.60 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Byt używający lub noszący przedmiot. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się byt. |
+| `equipment` | `str` | nie | Miejsce wyposażenia, na przykład mainhand lub chest. |
+| `item` | `item` | nie | Stos przed zmianą. |
+| `amount` | `i32` | tak | Ubytek wytrzymałości po uwzględnieniu zaklęć. Ustaw zero, aby mu zapobiec. |
+| `asked` | `i32` | nie | Koszt wytrzymałości przed uwzględnieniem zaklęć. |
+| `left` | `i32` | nie | Pozostała wytrzymałość przed zmianą. |
+| `max` | `i32` | nie | Maksymalna wytrzymałość. |
+
+## item_mend
+
+Doświadczenie ma naprawić przedmiot. Anulowanie pozostawia go bez zmian i przekazuje graczowi pozostałe doświadczenie.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 90 | 1.60 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `item` | `item` | nie | Stos przed zmianą. |
+| `slot` | `i32` | nie | Pierwotne miejsce w ekwipunku lub -1 dla przedmiotu na kursorze albo poza ekwipunkiem. |
+| `orb` | [`handle:entity`](README.md#handles) | nie | Kula doświadczenia. Pole pomijane przy doświadczeniu z wydobycia. Opcjonalne. |
+| `points` | `i32` | nie | Liczba dostępnych punktów doświadczenia. |
+| `amount` | `i32` | tak | Przywracana wytrzymałość. Może przekroczyć worth do wysokości uszkodzenia przedmiotu. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się byt. |
+| `equipment` | `str` | nie | Miejsce wyposażenia, na przykład mainhand lub chest. |
+| `target` | `i32` | tak | Miejsce przedmiotu do naprawy. Ustaw indeks w ekwipunku od 0 do 40. |
+| `worth` | `i32` | nie | Liczba punktów wytrzymałości, które można przywrócić dostępnym doświadczeniem. |
+| `left` | `i32` | tak | Zachowane doświadczenie od zera do points. Zwykły koszt jest zaokrąglany w dół i może wynosić zero. Opcjonalne. |

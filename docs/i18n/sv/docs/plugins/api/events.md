@@ -1347,3 +1347,66 @@ Utlöses en gång per spelarprojektil som världen godkänner, även kastade tre
 | `projectile` | [`handle:entity`](README.md#handles) | nej | Den godkända projektilen. Känn igen den på det här handtaget i `projectile_hit`. |
 | `shot` | `i64` | nej | Ett positivt skottnummer för spelarens aktuella anslutning. Alla projektiler i en salva har samma nummer. |
 | `index` | `i32` | nej | Platsen i salvan räknat från 0, alltid 0 för ett enskilt skott. Avbrutna, nekade eller överhoppade projektiler lämnar luckor. |
+
+## item_damage
+
+Ett föremål som en spelare använder eller bär är på väg att förlora hållbarhet. Avbryt för att skona föremålet. Handlingen fortsätter.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 88 | 1.60 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `item` | `item` | nej | Stapeln före ändringen. |
+| `slot` | `i32` | nej | Ursprunglig inventarieplats eller -1 för ett föremål på markören eller utanför inventariet. |
+| `amount` | `i32` | ja | Förlust av hållbarhet efter förtrollningar. Ange noll för att undvika förlusten. |
+| `asked` | `i32` | nej | Kostnad i hållbarhet före förtrollningar. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten som använder eller bär föremålet. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där entiteten finns. |
+| `equipment` | `str` | nej | Utrustningsplatsen, till exempel mainhand eller chest. |
+| `left` | `i32` | nej | Återstående hållbarhet före ändringen. |
+| `max` | `i32` | nej | Maximal hållbarhet. |
+| `can_break` | `bool` | nej | Om denna användning kan förstöra föremålet. |
+
+## mob_item_damage
+
+En varelses utrustning är på väg att förlora hållbarhet. Avbryt för att skona föremålet.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 89 | 1.60 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten som använder eller bär föremålet. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där entiteten finns. |
+| `equipment` | `str` | nej | Utrustningsplatsen, till exempel mainhand eller chest. |
+| `item` | `item` | nej | Stapeln före ändringen. |
+| `amount` | `i32` | ja | Förlust av hållbarhet efter förtrollningar. Ange noll för att undvika förlusten. |
+| `asked` | `i32` | nej | Kostnad i hållbarhet före förtrollningar. |
+| `left` | `i32` | nej | Återstående hållbarhet före ändringen. |
+| `max` | `i32` | nej | Maximal hållbarhet. |
+
+## item_mend
+
+Erfarenhet ska reparera ett föremål. Avbryt för att lämna föremålet som det är och ge spelaren den återstående erfarenheten.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 90 | 1.60 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `item` | `item` | nej | Stapeln före ändringen. |
+| `slot` | `i32` | nej | Ursprunglig inventarieplats eller -1 för ett föremål på markören eller utanför inventariet. |
+| `orb` | [`handle:entity`](README.md#handles) | nej | Erfarenhetsklotet. Utelämnas för erfarenhet från gruvdrift. Valfritt. |
+| `points` | `i32` | nej | Erfarenhet som fortfarande är tillgänglig. |
+| `amount` | `i32` | ja | Hållbarhet som ska återställas. Kan överstiga worth upp till skadan på målet. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där entiteten finns. |
+| `equipment` | `str` | nej | Utrustningsplatsen, till exempel mainhand eller chest. |
+| `target` | `i32` | ja | Platsen med föremålet som ska repareras. Ange ett inventarieindex från 0 till 40. |
+| `worth` | `i32` | nej | Hållbarhet som den tillgängliga erfarenheten skulle kunna återställa. |
+| `left` | `i32` | ja | Erfarenhet att behålla, från noll till points. Den vanliga kostnaden avrundas nedåt och kan bli noll. Valfritt. |

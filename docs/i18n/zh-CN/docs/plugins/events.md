@@ -356,9 +356,74 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 | `"container_close"` | 否 | `player`、`inventory` |
 | `"craft_item"` | 是 | `player`、`recipe`、`result`*、`grid`、`width`、`batch`、`action`、`button` |
 | `"player_crafted"` | 否 | `player`、`recipe`、`result`、`grid`、`width`、`batch`、`batches`、`action`、`button` |
+| `"item_damage"` | 是 | `player`、`item`、`slot`、`amount`*、`asked`、`entity`、`world`、`equipment`、`left`、`max`、`can_break` |
+| `"mob_item_damage"` | 是 | `entity`、`world`、`equipment`、`item`、`amount`*、`asked`、`left`、`max` |
+| `"item_mend"` | 是 | `player`、`item`、`slot`、`orb`?、`points`、`amount`*、`world`、`equipment`、`target`*、`worth`、`left`*? |
 | `"player_item_wear"` | 否 | `player`、`changes` |
 
 客户端报告过移动输入时，`"player_break_check"`、`"block_break"` 和 `"player_mined"` 会带有 `input_flags`。它是客户端最后一次报告的输入，在方块破坏的那一刻读取（包括次级破坏）：前进 1，后退 2，左移 4，右移 8，跳跃 16，潜行 32，疾跑 64。未定义的高位会清零。
+
+`"item_damage"` 在玩家的物品即将损失耐久度时触发，生物则触发 `"mob_item_damage"`。`asked` 是原始消耗量，`amount` 是附魔生效后的消耗量。创造模式、无法破坏的物品或消耗降至零时均不会触发。取消事件或将 `amount` 设为零即可避免损耗，原动作仍会执行。多重射击会为每个弹射物分别计算消耗。即使插件提高消耗，掷出的三叉戟也会保留至少一点耐久度。
+
+发射器和弹射物自带的武器副本不会触发这些事件。在插件的实时调用期间，两个耐久度损耗事件和 `item_mend` 都不会触发。处理这三个事件时，即使拥有 `whole_world` 权限也不能加载尚未加载的区块。
+
+`slot` 使用 `inventory_get` 的编号（0–40），光标上的物品和其他物品栏外的物品均为 -1。`equipment` 是装备槽位名。在 `item_damage` 和 `item_mend` 期间对该玩家的物品栏调用 `inventory_set` 目前会返回 `STATUS_CONFLICT`。请使用事件字段。下例会为 `minecraft:custom_data` 中 `heirloom:keep` 值为整数 1 的物品堆叠保留最后一点耐久度。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.durability.{ItemWear}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "heirloom", api: "1.60")
+pub struct Heirloom {
+    spare: Spare
+}
+
+@on("item_damage")
+pub fn spare(ctx: RegionCtx, e: Event) ! AbiError {
+    var wear = try ItemWear.read(e)
+    if not wear.breaks() { return }
+    let item = try wear.item(ctx)
+    if let Tag.Int(1) = (try item.data_tag(ctx, "keep")) ?? Tag.End {
+        let last = wear.left - 1
+        try wear.set_amount(ctx, last)
+    }
+}
+```
+
+`"item_mend"` 在每次用经验修补物品时触发。采矿经验没有 `orb` 字段。取消事件会将剩余的 `points` 交给玩家。将 `target` 设为其他物品栏槽位可以修补另一件受损物品。如果槽位为空或物品完好，玩家会获得全部经验。服务器会将 `amount` 限制在目标缺失的耐久度以内。将 `left` 设为零到 `points` 之间的值可以覆盖通常的消耗量。剩余经验可以继续修补其他物品。如果插件将本次修补改为免费，或已触发第 64 次事件，修补就会结束。
+
+`send_to` 更改修补目标后，`Mend.amount()` 仍返回原物品的修补量，直到你主动设置修补量。服务器默认对新物品使用全部 `worth`，上限为该物品缺失的耐久度。显式设置 `amount` 可使修补量超过经验能支付的数值。经验消耗向下取整，因此不足一点时免费修补。
+
+当堆叠中 `tinker:discount` 的值为整数 1 时，此插件会返还一半的消耗量，向下取整。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.durability.{Mend}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "tinker", api: "1.60")
+pub struct Tinker {
+    save: Save
+}
+
+@on("item_mend")
+pub fn save(ctx: RegionCtx, e: Event) ! AbiError {
+    var mend = try Mend.read(e)
+    let item = try mend.item(ctx)
+    if let Tag.Int(1) = (try item.data_tag(ctx, "discount")) ?? Tag.End {
+        let left = mend.left()
+        let refund = (mend.experience - left) / 2
+        try mend.set_left(ctx, left + refund)
+    }
+}
+```
+
+如果有插件监听这三个事件中的某一个，该事件的完整内容（含物品堆叠和其余全部字段）不得超过 1 MiB（1,048,576 字节）。NBT 解码器的内存分配上限为 2 MiB。如果服务器无法编码或重新读取该事件，监听器不会收到任何内容，耐久度变更视为已取消。原动作仍会执行，物品保持原状，剩余经验归玩家所有。如果该事件没有监听器，游戏会按通常方式消耗耐久度或经验。
 
 `"player_item_wear"` 告诉插件玩家的哪些物品在一个游戏刻内损失了耐久。它在玩家的下一个游戏刻触发，此时附魔和同刻修复（如经验修补）已经生效，没有净损失的槽位会被省略。`changes` 是一个列表，每个槽位对应一个复合标签：`slot`（玩家自己的菜单中为 0 到 45，光标为 46）、`item`（该物品在本刻首次耐久变化前的物品堆）、`max` 和 `left`（剩余耐久，损坏时为 0）。下面的插件在工具快要用尽时发出提醒：
 
@@ -667,4 +732,4 @@ API 1.23 新增了 `"world_state_change"` 和 `"game_rule_change"`，它们告�
 
 重新加载成功后，先发送 `reason` 为 `reload` 的 `"plugin_disabled"`，再发送 `"plugin_enabled"`。加载或替换被拒绝时，不会发送启用或重新加载通知。插件因故障停用时，超时或燃料耗尽对应 `budget`，发生 panic 或返回错误状态对应 `faults`。通知会在失败的调用返回后，于下一刻或重新加载、关服之前送达。监听器引发的故障通知会等到当前通知结束。最终关服时按加载的逆序卸载插件，只向仍在运行的监听器发送 `unload`。可撤销的交接不会发送卸载通知。
 
-当前已触发：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"entity_remove"`、`"entity_spawn"`、`"entity_target"`、`"explosion"`、`"falling_block_land"`、`"game_rule_change"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_block"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_fired"`、`"projectile_hit"`、`"projectile_launch"`、`"projectile_prepare"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。服务器尚未触发其他事件。
+当前已触发：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"entity_remove"`、`"entity_spawn"`、`"entity_target"`、`"explosion"`、`"falling_block_land"`、`"game_rule_change"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_damage"`、`"item_drop"`、`"item_mend"`、`"item_pickup"`、`"item_pickup_committed"`、`"mob_item_damage"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_block"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_fired"`、`"projectile_hit"`、`"projectile_launch"`、`"projectile_prepare"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。服务器尚未触发其他事件。

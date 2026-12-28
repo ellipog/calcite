@@ -1347,3 +1347,66 @@ Disparado uma vez por projétil de jogador aceito pelo mundo, incluindo tridente
 | `projectile` | [`handle:entity`](README.md#handles) | não | O projétil aceito. Use este identificador para reconhecê-lo em `projectile_hit`. |
 | `shot` | `i64` | não | Número positivo do disparo na conexão atual do jogador. Todos os projéteis de uma salva têm o mesmo número. |
 | `index` | `i32` | não | Posição na salva a partir de 0. Vale 0 para um disparo único. Projéteis cancelados, recusados ou ignorados deixam lacunas. |
+
+## item_damage
+
+Um item que o jogador usa ou veste está prestes a perder durabilidade. Cancelar poupa o item e a ação continua.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 88 | 1.60 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `item` | `item` | não | A pilha antes da alteração. |
+| `slot` | `i32` | não | Espaço original do inventário ou -1 para um item no cursor ou fora do inventário. |
+| `amount` | `i32` | sim | Durabilidade perdida após os encantamentos. Use zero para evitar a perda. |
+| `asked` | `i32` | não | Custo de durabilidade antes dos encantamentos. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade que usa ou veste o item. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo da entidade. |
+| `equipment` | `str` | não | O espaço de equipamento, como mainhand ou chest. |
+| `left` | `i32` | não | Durabilidade restante antes da alteração. |
+| `max` | `i32` | não | Durabilidade máxima. |
+| `can_break` | `bool` | não | Indica se esse uso pode quebrar o item. |
+
+## mob_item_damage
+
+O equipamento de uma criatura está prestes a perder durabilidade. Cancelar evita o desgaste.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 89 | 1.60 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade que usa ou veste o item. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo da entidade. |
+| `equipment` | `str` | não | O espaço de equipamento, como mainhand ou chest. |
+| `item` | `item` | não | A pilha antes da alteração. |
+| `amount` | `i32` | sim | Durabilidade perdida após os encantamentos. Use zero para evitar a perda. |
+| `asked` | `i32` | não | Custo de durabilidade antes dos encantamentos. |
+| `left` | `i32` | não | Durabilidade restante antes da alteração. |
+| `max` | `i32` | não | Durabilidade máxima. |
+
+## item_mend
+
+A experiência vai reparar um item. Cancelar deixa o item como está e dá ao jogador a experiência restante.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 90 | 1.60 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `item` | `item` | não | A pilha antes da alteração. |
+| `slot` | `i32` | não | Espaço original do inventário ou -1 para um item no cursor ou fora do inventário. |
+| `orb` | [`handle:entity`](README.md#handles) | não | A esfera de experiência. Omitida para experiência de mineração. Opcional. |
+| `points` | `i32` | não | Experiência ainda disponível. |
+| `amount` | `i32` | sim | Durabilidade a restaurar. Pode passar de worth até o limite do dano no destino. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo da entidade. |
+| `equipment` | `str` | não | O espaço de equipamento, como mainhand ou chest. |
+| `target` | `i32` | sim | O espaço a reparar. Aceita um índice do inventário de 0 a 40. |
+| `worth` | `i32` | não | Durabilidade que a experiência disponível poderia recuperar. |
+| `left` | `i32` | sim | Experiência a manter, de zero a points. O custo normal é arredondado para baixo e pode ser zero. Opcional. |

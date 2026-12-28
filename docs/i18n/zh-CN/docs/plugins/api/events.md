@@ -1347,3 +1347,66 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `projectile` | [`handle:entity`](README.md#handles) | 否 | 世界已接纳的投射物。在 `projectile_hit` 中用此句柄匹配。 |
 | `shot` | `i64` | 否 | 玩家当前连接内的正整数发射编号。同一轮齐射的所有投射物共享此编号。 |
 | `index` | `i32` | 否 | 投射物在本轮齐射中从 0 开始的位置，单发时为 0。被取消、拒绝或跳过的投射物会导致跳号。 |
+
+## item_damage
+
+玩家使用或穿戴的物品即将损失耐久度。取消事件可以避免损耗，原动作仍会执行。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 88 | 1.60 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `item` | `item` | 否 | 更改前的物品堆叠。 |
+| `slot` | `i32` | 否 | 原物品栏槽位。光标上的物品和其他物品栏外的物品为 -1。 |
+| `amount` | `i32` | 是 | 附魔生效后的耐久度损耗。设为零可避免损耗。 |
+| `asked` | `i32` | 否 | 附魔生效前的耐久度消耗。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 使用或穿戴该物品的实体。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 实体所在的世界。 |
+| `equipment` | `str` | 否 | 装备槽位，例如 mainhand 或 chest。 |
+| `left` | `i32` | 否 | 更改前剩余的耐久度。 |
+| `max` | `i32` | 否 | 最大耐久度。 |
+| `can_break` | `bool` | 否 | 本次使用是否可能损坏物品。 |
+
+## mob_item_damage
+
+生物的装备即将损失耐久度。取消事件可以避免损耗。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 89 | 1.60 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 使用或穿戴该物品的实体。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 实体所在的世界。 |
+| `equipment` | `str` | 否 | 装备槽位，例如 mainhand 或 chest。 |
+| `item` | `item` | 否 | 更改前的物品堆叠。 |
+| `amount` | `i32` | 是 | 附魔生效后的耐久度损耗。设为零可避免损耗。 |
+| `asked` | `i32` | 否 | 附魔生效前的耐久度消耗。 |
+| `left` | `i32` | 否 | 更改前剩余的耐久度。 |
+| `max` | `i32` | 否 | 最大耐久度。 |
+
+## item_mend
+
+即将使用经验修补物品。取消事件会让物品保持原状，剩余经验归玩家所有。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 90 | 1.60 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `item` | `item` | 否 | 更改前的物品堆叠。 |
+| `slot` | `i32` | 否 | 原物品栏槽位。光标上的物品和其他物品栏外的物品为 -1。 |
+| `orb` | [`handle:entity`](README.md#handles) | 否 | 经验球。采矿经验没有此字段。 可选。 |
+| `points` | `i32` | 否 | 剩余的可用经验。 |
+| `amount` | `i32` | 是 | 要恢复的耐久度。可以超过 worth，但不能超过目标缺失的耐久度。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 实体所在的世界。 |
+| `equipment` | `str` | 否 | 装备槽位，例如 mainhand 或 chest。 |
+| `target` | `i32` | 是 | 要修补的槽位。可设为 0 到 40 的物品栏索引。 |
+| `worth` | `i32` | 否 | 可用经验能恢复的耐久度。 |
+| `left` | `i32` | 是 | 保留的经验，范围为零到 points。默认消耗向下取整，可以为零。 可选。 |

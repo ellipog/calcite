@@ -356,9 +356,74 @@ Zu diesem Zeitpunkt sind Gegenstände mit dem Fluch des Verschwindens bereits ve
 | `"container_close"` | Nein | `player`, `inventory` |
 | `"craft_item"` | Ja | `player`, `recipe`, `result`*, `grid`, `width`, `batch`, `action`, `button` |
 | `"player_crafted"` | Nein | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
+| `"item_damage"` | Ja | `player`, `item`, `slot`, `amount`*, `asked`, `entity`, `world`, `equipment`, `left`, `max`, `can_break` |
+| `"mob_item_damage"` | Ja | `entity`, `world`, `equipment`, `item`, `amount`*, `asked`, `left`, `max` |
+| `"item_mend"` | Ja | `player`, `item`, `slot`, `orb`?, `points`, `amount`*, `world`, `equipment`, `target`*, `worth`, `left`*? |
 | `"player_item_wear"` | Nein | `player`, `changes` |
 
 `"player_break_check"`, `"block_break"` und `"player_mined"` enthalten `input_flags`, sobald der Client seine Bewegungseingaben gemeldet hat. Es gelten die zuletzt gemeldeten Eingaben im Tick des Abbaus, auch bei Folgeblöcken. Die Bitwerte sind 1 für vorwärts, 2 für rückwärts, 4 für links, 8 für rechts, 16 für Springen, 32 für Schleichen und 64 für Sprinten. Undefinierte höhere Bits setzt der Server auf null.
+
+`"item_damage"` wird unmittelbar vor dem Verlust von Haltbarkeit an einem Gegenstand eines Spielers ausgelöst, `"mob_item_damage"` bei einem Wesen. `asked` gibt die ursprünglichen Kosten an, `amount` den Verlust nach Verzauberungen. Im Kreativmodus, bei einem unzerstörbaren Gegenstand oder bei Kosten von null entfällt das Ereignis. Ein Abbruch oder `amount` gleich null schont den Gegenstand. Die Aktion findet trotzdem statt. Bei Mehrfachschuss kostet jedes Geschoss einzeln Haltbarkeit. Ein geworfener Dreizack behält selbst bei höheren Kosten durch ein Plugin mindestens einen Punkt.
+
+Werfer und die Waffenkopie eines Geschosses lösen diese Ereignisse nicht aus. Während eines Live-Aufrufs eines Plugins treten weder die beiden Verschleißereignisse noch `item_mend` auf. Auch mit `whole_world` kann ein Handler bei diesen drei Ereignissen keinen fehlenden Chunk laden.
+
+`slot` folgt der Nummerierung von `inventory_get` (0–40) und ist für den Gegenstand am Mauszeiger und alles außerhalb des Inventars -1. `equipment` nennt den Ausrüstungsplatz. Bei `item_damage` und `item_mend` liefert `inventory_set` für das Inventar des Spielers derzeit `STATUS_CONFLICT`. Nutze die Ereignisfelder. Dieses Beispiel schützt den letzten Punkt eines Stapels, wenn `heirloom:keep` in `minecraft:custom_data` den ganzzahligen Wert 1 hat.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.durability.{ItemWear}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "heirloom", api: "1.60")
+pub struct Heirloom {
+    spare: Spare
+}
+
+@on("item_damage")
+pub fn spare(ctx: RegionCtx, e: Event) ! AbiError {
+    var wear = try ItemWear.read(e)
+    if not wear.breaks() { return }
+    let item = try wear.item(ctx)
+    if let Tag.Int(1) = (try item.data_tag(ctx, "keep")) ?? Tag.End {
+        let last = wear.left - 1
+        try wear.set_amount(ctx, last)
+    }
+}
+```
+
+`"item_mend"` wird bei jeder mit Erfahrung bezahlten Reparatur ausgelöst. Bei Erfahrung aus dem Blockabbau fehlt `orb`. Ein Abbruch gibt dem Spieler die übrigen `points`. Setze `target` auf einen anderen Inventarplatz, um dort einen beschädigten Gegenstand zu reparieren. Ist der Platz leer oder der Gegenstand unbeschädigt, erhält der Spieler alle Punkte. Der Server begrenzt `amount` auf den Schaden am Ziel. Mit `left` von null bis `points` änderst du die üblichen Kosten. Übrige Erfahrung kann weitere Gegenstände reparieren. Eine kostenlose Änderung oder das 64. Ereignis beendet die Folge.
+
+`send_to` ändert das Ziel. Bis du einen Betrag angibst, zeigt `Mend.amount()` weiter die Reparatur des ursprünglichen Gegenstands an. Der Server verwendet für das neue Ziel normalerweise den gesamten `worth`, höchstens aber dessen Schaden. Ein festgelegter Wert für `amount` kann mehr reparieren, als die Erfahrung bezahlt. Die Kosten werden abgerundet. Unter einem Punkt ist die Reparatur kostenlos.
+
+Dieses Plugin erstattet die Hälfte der Kosten, abgerundet, wenn `tinker:discount` im Stapel den ganzzahligen Wert 1 hat.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.durability.{Mend}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "tinker", api: "1.60")
+pub struct Tinker {
+    save: Save
+}
+
+@on("item_mend")
+pub fn save(ctx: RegionCtx, e: Event) ! AbiError {
+    var mend = try Mend.read(e)
+    let item = try mend.item(ctx)
+    if let Tag.Int(1) = (try item.data_tag(ctx, "discount")) ?? Tag.End {
+        let left = mend.left()
+        let refund = (mend.experience - left) / 2
+        try mend.set_left(ctx, left + refund)
+    }
+}
+```
+
+Gibt es einen Handler für eines dieser drei Ereignisse, darf das gesamte Ereignis einschließlich Stapel und aller übrigen Felder höchstens 1 MiB (1.048.576 Byte) groß sein. Beim Einlesen des NBT gelten 2 MiB als Speichergrenze. Kann der Server das Ereignis nicht schreiben oder wieder einlesen, erhält der Handler nichts und die Änderung gilt als abgebrochen. Die Aktion findet trotzdem statt, der Gegenstand bleibt unverändert und der Spieler erhält die übrige Erfahrung. Ohne Handler für das Ereignis gelten die üblichen Kosten.
 
 `"player_item_wear"` meldet, welche Gegenstände eines Spielers in einem Tick Haltbarkeit verloren haben. Das Ereignis folgt im nächsten Spieltick des Spielers und berücksichtigt Verzauberungen und Reparaturen im selben Tick, etwa durch die Verzauberung „Reparatur“. Slots ohne Nettoverlust fehlen. `changes` enthält pro Slot ein Compound mit `slot` (0 bis 45 im Spielermenü, 46 für den Mauszeiger), `item` (Stapel vor der ersten Änderung im Tick), `max` (maximale Haltbarkeit) und `left` (verbleibende Haltbarkeit, bei Bruch 0). Dieses Plugin warnt kurz bevor ein Werkzeug zerbricht.
 
@@ -666,4 +731,4 @@ Ein Plugin erhält `"plugin_enabled"` für andere Plugins, die nach ihm fertig g
 
 Nach erfolgreichem Neuladen folgt auf `"plugin_disabled"` mit `reason` gleich `reload` ein `"plugin_enabled"`. Lehnt der Server das Laden oder Ersetzen ab, gibt es keine Aktivierungs- oder Neulademeldung. Deaktiviert er ein Plugin wegen eines Fehlers, erhalten Beobachter bei einem Zeit- oder Fuel-Limit `budget` und bei einer Panic oder einem Fehlerstatus `faults`. Der Host stellt diese Meldungen außerhalb des fehlgeschlagenen Aufrufs im nächsten Tick oder vor dem Neuladen oder Herunterfahren zu. Fehler eines Listeners meldet er erst nach Abschluss der laufenden Benachrichtigung. Beim endgültigen Herunterfahren entlädt der Server die Plugins in umgekehrter Reihenfolge und meldet `unload` nur noch laufenden Listenern. Während einer umkehrbaren Übergabe verschickt er keine Entlademeldungen.
 
-Derzeit ausgelöst: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_remove"`, `"entity_spawn"`, `"entity_target"`, `"explosion"`, `"falling_block_land"`, `"game_rule_change"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_fired"`, `"projectile_hit"`, `"projectile_launch"`, `"projectile_prepare"`, `"recipe_book_place"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`.
+Derzeit ausgelöst: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_remove"`, `"entity_spawn"`, `"entity_target"`, `"explosion"`, `"falling_block_land"`, `"game_rule_change"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_damage"`, `"item_drop"`, `"item_mend"`, `"item_pickup"`, `"item_pickup_committed"`, `"mob_item_damage"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_fired"`, `"projectile_hit"`, `"projectile_launch"`, `"projectile_prepare"`, `"recipe_book_place"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`.

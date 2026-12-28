@@ -6,6 +6,7 @@
 /// `ServerGamePacketListenerImpl` and `PlayerList` do, with players' chat as they handle it.
 module server.network
 
+import plugin.abi_v1.{EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_MOB_ITEM_DAMAGE}
 import plugin.abi_v1.{CAP_MODDED_CLIENTS}
 import plugin.net_hooks.{CraftingTransfer, MAX_PAYLOAD}
 import plugin.recipes.{prepare as prepare_recipe_stream}
@@ -177,7 +178,7 @@ import plugin.abi_v1.{PROVIDER_TRADES, PROVIDER_TRADES_OP_OFFERS}
 import plugin.trades.{TRADE_TARGETS, trade_answer, trade_input}
 import plugin.abi_v1.{FluidSpreadCall, FluidTickAnswer, FluidTickCall, PROVIDER_FLUID_RULES, PROVIDER_FLUID_RULES_OP_SCHEDULED_TICK, PROVIDER_FLUID_RULES_OP_SPREAD}
 import plugin.fluid_rules.{fluid_answer_valid, fluid_handler, fluid_input}
-import world.living.{COMBAT_COOLDOWN, COMBAT_DAMAGE, COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HEARS_DAMAGE, HEARS_HEAL, HIT_FULL, HIT_IGNORE, HURT_PUSH, KNOCK_ATTACK, KNOCK_EXPLOSION, KNOCK_HURT, KNOCK_PROJECTILE, KNOCK_SHIELD, KNOCK_SWEEP, Knock, Reductions, Victim, armor_step, cooldown_rule, draws_protection, forgets_fall, knock_motion, protection_step, resistance_step}
+import world.living.{COMBAT_COOLDOWN, COMBAT_DAMAGE, COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HEARS_BODY_WEAR, HEARS_DAMAGE, HEARS_HEAL, HIT_FULL, HIT_IGNORE, HURT_PUSH, KNOCK_ATTACK, KNOCK_EXPLOSION, KNOCK_HURT, KNOCK_PROJECTILE, KNOCK_SHIELD, KNOCK_SWEEP, Knock, Reductions, Victim, armor_step, cooldown_rule, draws_protection, forgets_fall, knock_motion, protection_step, resistance_step}
 import world.effects.{INVISIBILITY}
 import world.entity_data.{GLOWING_FLAG}
 import plugin.text.{markup as rank_text}
@@ -2135,7 +2136,7 @@ fn observe_actions(host: mut PluginHost, player: OnlinePlayer, c: mut Connection
             if not a.item.is_empty() { fields.insert(String("item"), Tag.Str(a.item.copy())) }
             if not a.weapon.is_empty() { fields.insert(String("weapon"), Tag.Str(a.weapon.copy())) }
             if let (slot, amount) = a.repair {
-                fields.insert(String("slot"), Tag.Str(equipment_names()[slot].copy()))
+                if slot < equipment_names().len() { fields.insert(String("slot"), Tag.Str(equipment_names()[slot].copy())) }
                 fields.insert(String("amount"), Tag.Int(amount))
             }
             if let (x, y, z) = a.at { fields.insert(String("block"), Tag.IntArray([x, y, z])) }
@@ -3905,6 +3906,27 @@ impl CombatCalls for CombatCaller {
         return left
     }
 
+    // The hit needs the plugin's decision before armor reduces it. As for
+    // healing, use the current turn's frame while the mob is out of its list.
+    fn body_wear(self, here: u64, victim: Victim, stack: Tag, amount: i32, change: i32) -> (i32, bool)? {
+        var turn = unsafe { turn_at(self.at) }
+        var answer: (i32, bool)? = none
+        if let frame = turn.value.combat.copy() {
+            if let items = frame.codecs {
+                let now = durability_component(items.value, stack, "minecraft:damage")
+                let most = durability_component(items.value, stack, "minecraft:max_damage")
+                let ask = WearAsk { slot: BODY_SLOT, stack: stack.copy(), base: amount, change: change, now: now, most: most }
+                let fields = ask.fields(mob_handle(victim.id), frame.worlds.value[self.d].0)
+                if let outcome = turn_event(mut turn.value, frame, self.d, here, 0, victim, EVENT_MOB_ITEM_DAMAGE, fields) {
+                    let wear = ask.answer(outcome)
+                    answer = some((wear, wear > 0 and wear >= most - now and count_of(stack) == 1))
+                }
+            }
+        }
+        unsafe { _ = turn.into_ptr() }
+        return answer
+    }
+
     fn heal(self, here: u64, mob: u64, victim: Victim, amount: f32, reason: str) -> f32? {
         var turn = unsafe { turn_at(self.at) }
         var left: f32? = some(amount)
@@ -3951,8 +3973,10 @@ fn hurt_left(outcome: EventOutcome, amount: f32, push: f64) -> (f32, f64)? {
 // caused a hit. What they ask for waits in the plugin host till the turn ends, `end_goal_turn`.
 fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: u64, victim: Victim, event: u32, fields: own JavaHashMap<String, Tag>, by: u64 = 0) -> EventOutcome? {
     let world = frame.worlds.value[d].0
-    if world == 0 { return none }
-    let ok(input) = frame_event(fields) else return none
+    // A live call lends this turn for hurts and heals only. Another listener for one
+    // of those mustn't cause a second plugin to be asked about armor in that call.
+    if world == 0 or (turn.live and event == EVENT_MOB_ITEM_DAMAGE) { return none }
+    let ok(input) = frame_event(fields) else return missed_durability(event)
     if not turn.live { return turn_asked(mut turn, frame, d, here, mob, victim, event, input, by) }
     let out = if let dr = mut turn.driver.value { dr.host.heard_outside(event) and dr.host.step_out() } else { false }
     if not out { return none }
@@ -41135,7 +41159,7 @@ impl Network {
         let waiting = found_waiting else return false
         let forced = if with_goals { self.link.mob_ai_clocks() } else { none }
         self.combat_clock()
-        let hears = with_combat and self.levels[d].hears_of(HEARS_DAMAGE | HEARS_HEAL)
+        let hears = with_combat and self.levels[d].hears_of(HEARS_DAMAGE | HEARS_HEAL | HEARS_BODY_WEAR)
         let draws: EntityDraws? = if hears { some(self.lend_draws()) } else { none }
         let spare = self.driver_spare.take() ?? Box<Driver?>(none)
         self.goal_turn.push(GoalTurn { driver: spare, d: d, frame: found, combat: combat, forced: forced, calls: self.combat_calls, entities: entities, network: unsafe { u64(addr_of(self).addr()) }, draws: draws, waiting: waiting })
@@ -42430,6 +42454,7 @@ impl Network {
         if self.dry == none {
             if self.plugins_listen(EVENT_ENTITY_DAMAGE) { hears |= HEARS_DAMAGE }
             if self.plugins_listen(EVENT_ENTITY_HEAL) { hears |= HEARS_HEAL }
+            if self.plugins_listen(EVENT_MOB_ITEM_DAMAGE) { hears |= HEARS_BODY_WEAR }
             // Target changes are recorded for the barrier only
             // where a plugin subscribes. A dry run tells nothing, as it asks nothing.
             telling_targets = self.plugins_listen(EVENT_ENTITY_TARGET)
@@ -42439,7 +42464,8 @@ impl Network {
             if d < self.entities.len() {
                 if let cx_bx = mut self.entities[d] {
                     if let es = mut cx_bx.value {
-                        es.list.plugins_hear = hears != 0
+                        es.list.plugins_hear = hears & (HEARS_DAMAGE | HEARS_HEAL) != 0
+                        es.list.hears_body_wear = hears & HEARS_BODY_WEAR != 0
                         if es.list.telling_entity_targets != telling_targets {
                             es.list.telling_entity_targets = telling_targets
                             es.list.plugin_targets.clear()
@@ -43479,9 +43505,9 @@ impl Network {
         var entities = self.lend_region_entities(worlds.copy(), snapshot.copy(), world)
         if let s = striker { entities.striker = some((lent_event_entity(s.seen, s.sight, player_dim, self.plugin_world_handle(player_dim), snapshot.copy()), player_dim, s.at)) }
         let draws: EntityDraws? = if defers_writes(event) and event != EVENT_ENTITY_DAMAGE and self.ticking_entities { none } else { some(self.lend_draws()) }
-        // No chunk can load in the middle of an entity's tick, or while what hit the player is out of its
-        // level's list.
-        let busy = (event == EVENT_ENTITY_DAMAGE and (self.ticking_entities or striker != none)) or self.driver_out()
+        // A hit can have a mob out of its level even outside its tick. Keep chunks in place
+        // through wear and repairs too, until the action has spent its durability or experience.
+        let busy = event == EVENT_ITEM_DAMAGE or event == EVENT_ITEM_MEND or (event == EVENT_ENTITY_DAMAGE and (self.ticking_entities or striker != none)) or self.driver_out()
         var drawn: EntityDraws? = none
         self.lend_players()
         var outcome = missed_player_event(event)
@@ -44146,7 +44172,7 @@ impl Network {
     // Those of the chunks `lend`, the first the event's, that no region owns have one for the event,
     // so what it's about can be read there (CAL-2763).
     fn located_region_event(mut self, d: usize, event: u32, fields: own JavaHashMap<String, Tag>, x: i32, z: i32, entity: EntitySnapshot?, client: u64, lend: List<(i32, i32)> = []) -> EventOutcome {
-        let ok(input) = frame_event(fields) else return EventOutcome()
+        let ok(input) = frame_event(fields) else return missed_durability(event) ?? EventOutcome()
         let frame = self.region_frame()
         return self.framed_region_event(frame, d, event, input, x, z, entity, client, lend)
     }
@@ -44190,8 +44216,12 @@ impl Network {
             } else {
                 none
             }
+            // A mob wearing its gear is lent out of its level, even after its turn.
+            let busy = driver.host.bindings.in_level
+            if event == EVENT_MOB_ITEM_DAMAGE { driver.host.bindings.in_level = true }
             let asked = driver.host.asked_so_far()
             outcome = driver.host.dispatch_fields(event, SCOPE_REGION, input, target)
+            driver.host.bindings.in_level = busy
             if event == EVENT_ENTITY_SPAWN { driver.host.chain_asked(asked) }
             driver.host.clear_region()
             driver.host.bindings.region_entities = none
@@ -69043,8 +69073,8 @@ impl Network {
 
     // `show_one`'s `Shown.ArmorWorn`, in a function of its own, so its locals aren't in a debug
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
-    fn shown_armor_worn(mut self, es: own LevelEntities, d: usize, id: i32, shown: (usize, i32)) -> LevelEntities {
-        let (slot, change) = shown
+    fn shown_armor_worn(mut self, es: own LevelEntities, d: usize, id: i32, shown: (usize, i32, i32?)) -> LevelEntities {
+        let (slot, change, by) = shown
         // The same, its wear worked out as the hurt went (CAL-807).
         self.send_level_events(d)
         let items = self.items.take() else return es
@@ -69052,7 +69082,7 @@ impl Network {
         if let lent = all.list.lend_mob(id) {
             var mob = lent
             let seen = if all.trackers.contains(id) { all.trackers[id].seen_by.copy() } else { List<i32>() }
-            self.wear_living_by(seen, d, mut mob.living, slot, change, items, false)
+            self.wear_living_by(seen, d, mut mob.living, slot, by, change, items, false)
             all.list.give_back_mob(mob)
         }
         self.items = some(items)
@@ -69061,15 +69091,15 @@ impl Network {
 
     // `show_one`'s `Shown.WolfWorn`, in a function of its own, so its locals aren't in a debug
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375, CAL-1457).
-    fn shown_wolf_worn(mut self, es: own LevelEntities, d: usize, id: i32, shown: (usize, i32)) -> LevelEntities {
-        let (slot, change) = shown
+    fn shown_wolf_worn(mut self, es: own LevelEntities, d: usize, id: i32, shown: (usize, i32, i32?)) -> LevelEntities {
+        let (slot, change, by) = shown
         self.send_level_events(d)
         let items = self.items.take() else return es
         var all = es
         if let lent = all.list.lend_mob(id) {
             var mob = lent
             let seen = if all.trackers.contains(id) { all.trackers[id].seen_by.copy() } else { List<i32>() }
-            self.wear_living_by(seen, d, mut mob.living, slot, change, items, true)
+            self.wear_living_by(seen, d, mut mob.living, slot, by, change, items, true)
             all.list.give_back_mob(mob)
         }
         self.items = some(items)
@@ -79388,7 +79418,7 @@ impl Network {
                 for p in found {
                     if p.affected == "damaging_entity" {
                         if let Attacked.ItemDamage(by) = p.what.copy() {
-                            self.wear_lent(d, mut mob.living, at, truncated(by))
+                            self.wear_lent_with(mut con, d, mut mob.living, at, truncated(by))
                             continue
                         }
                         let dealt = direct else continue
@@ -85222,8 +85252,8 @@ impl Network {
             match wear {
                 BodyWear.Hurt((n, k)) => self.armor_wear(seen.copy(), d, mut mob.living, BODY_SLOT, n, k, items),
                 BodyWear.Wore(n) => self.wear_living(seen.copy(), d, mut mob.living, BODY_SLOT, n, items),
-                BodyWear.Worn(change) => self.wear_living_by(seen.copy(), d, mut mob.living, BODY_SLOT, change, items, false),
-                BodyWear.WolfWorn(change) => self.wear_living_by(seen.copy(), d, mut mob.living, BODY_SLOT, change, items, true),
+                BodyWear.Worn((change, by)) => self.wear_living_by(seen.copy(), d, mut mob.living, BODY_SLOT, by, change, items, false),
+                BodyWear.WolfWorn((change, by)) => self.wear_living_by(seen.copy(), d, mut mob.living, BODY_SLOT, by, change, items, true),
             }
         }
     }
@@ -85235,8 +85265,8 @@ impl Network {
             match wear {
                 BodyWear.Hurt((n, k)) => self.armor_wear_with(seen.copy(), d, mut mob.living, BODY_SLOT, n, k, items, mut con),
                 BodyWear.Wore(n) => self.wear_living_with(seen.copy(), d, mut mob.living, BODY_SLOT, n, items, mut con),
-                BodyWear.Worn(change) => self.wear_living_by_with(seen.copy(), d, mut mob.living, BODY_SLOT, change, items, false, mut con),
-                BodyWear.WolfWorn(change) => self.wear_living_by_with(seen.copy(), d, mut mob.living, BODY_SLOT, change, items, true, mut con),
+                BodyWear.Worn((change, by)) => self.wear_living_by_with(seen.copy(), d, mut mob.living, BODY_SLOT, by, change, items, false, mut con),
+                BodyWear.WolfWorn((change, by)) => self.wear_living_by_with(seen.copy(), d, mut mob.living, BODY_SLOT, by, change, items, true, mut con),
             }
         }
     }
@@ -85269,7 +85299,7 @@ impl Network {
         }
         if on_hurt and not resistant {
             let change = self.durability_in(d, living.equipment[slot].copy() ?? Tag.End, amount, items, false)
-            self.wear_living_by_with(seen, d, mut living, slot, change, items, false, mut con)
+            self.wear_living_by_with(seen, d, mut living, slot, some(amount), change, items, false, mut con)
         }
     }
 
@@ -85282,19 +85312,20 @@ impl Network {
     fn wear_living_with(mut self, seen: List<i32>, d: usize, living: mut Living, slot: usize, amount: i32, items: ItemCodecs, con: mut Connection) {
         let stack = living.equipment[slot].copy() else return
         let change = self.durability_in(d, stack.copy(), amount, items, false)
-        self.wear_living_by_with(seen, d, mut living, slot, change, items, true, mut con)
+        self.wear_living_by_with(seen, d, mut living, slot, some(amount), change, items, true, mut con)
     }
 
     // `wear_living`, a wolf's armor's cracks heard where `cracks` (CAL-487).
     fn wear_living_as(mut self, seen: List<i32>, d: usize, living: mut Living, slot: usize, amount: i32, items: ItemCodecs, cracks: bool) {
         let stack = living.equipment[slot].copy() else return
         let change = self.durability_in(d, stack.copy(), amount, items, false)
-        self.wear_living_by(seen, d, mut living, slot, change, items, cracks)
+        self.wear_living_by(seen, d, mut living, slot, some(amount), change, items, cracks)
     }
 
-    // Applies durability change `change` to `living.equipment[slot]`, updates wolf armor cracks,
+    // Applies durability change `worked` to `living.equipment[slot]`, `base` before its
+    // enchantments, or what plugins make of it, updates wolf armor cracks,
     // and returns the equipment-break entity event byte when the item breaks (CAL-1457).
-    fn wear_living_step(mut self, d: usize, living: mut Living, slot: usize, change: i32, items: ItemCodecs, cracks: bool) -> i8? {
+    fn wear_living_step(mut self, d: usize, living: mut Living, slot: usize, base: i32?, worked: i32, items: ItemCodecs, cracks: bool) -> i8? {
         let stack = living.equipment[slot].copy() else return none
         let now = match items.component(stack.copy(), String("minecraft:damage")) {
             some(t) => t.number_int() ?? 0,
@@ -85307,6 +85338,13 @@ impl Network {
             none => 0,
         }
         let cracks_before = wolf_armor_cracks(now, most)
+        let change = if base != none and self.asks_wear(worked, EVENT_MOB_ITEM_DAMAGE) {
+            self.mob_wear_asked(d, living, WearAsk { slot: slot, stack: stack.copy(), base: base!, change: worked, now: now, most: most })
+        } else { worked }
+        if slot == BODY_SLOT and not cracks and change < worked and worked >= most - now and change < most - now {
+            // A hurt that was to break it took its modifiers off already, `breaks_off`.
+            for (a, m) in stack_modifiers(stack.copy(), slot, items) { living.attributes.replace(a, m) }
+        }
         if change == 0 {
             // Armor that can't be damaged, `isDamageableItem`, as unbreakable armor can't, has no
             // cracks after, `Crackiness.byDamage(ItemStack)`, so where it has damage on it, it
@@ -85342,18 +85380,51 @@ impl Network {
 
     // `wear_living_as` of a durability change worked out already, `change`, its unbreaking drawn
     // as the hurt that wore it went, `hurt_wear` (CAL-807).
-    fn wear_living_by(mut self, seen: List<i32>, d: usize, living: mut Living, slot: usize, change: i32, items: ItemCodecs, cracks: bool) {
+    fn wear_living_by(mut self, seen: List<i32>, d: usize, living: mut Living, slot: usize, base: i32?, change: i32, items: ItemCodecs, cracks: bool) {
         let id = living.body.id
-        if let ev = self.wear_living_step(d, mut living, slot, change, items, cracks) {
+        if let ev = self.wear_living_step(d, mut living, slot, base, change, items, cracks) {
             self.send_to_seen(seen, encode_play(ClientboundEntityEvent { entity_id: id, event: ev }))
         }
     }
 
-    fn wear_living_by_with(mut self, seen: List<i32>, d: usize, living: mut Living, slot: usize, change: i32, items: ItemCodecs, cracks: bool, con: mut Connection) {
+    fn wear_living_by_with(mut self, seen: List<i32>, d: usize, living: mut Living, slot: usize, base: i32?, change: i32, items: ItemCodecs, cracks: bool, con: mut Connection) {
         let id = living.body.id
-        if let ev = self.wear_living_step(d, mut living, slot, change, items, cracks) {
+        let lent = base != none and self.asks_wear(change, EVENT_MOB_ITEM_DAMAGE) and self.lend_player(con)
+        let lost = self.wear_living_step(d, mut living, slot, base, change, items, cracks)
+        self.take_lent(mut con, lent)
+        if let ev = lost {
             self.send_to_seen_with(seen, encode_play(ClientboundEntityEvent { entity_id: id, event: ev }), mut con)
         }
+    }
+
+    // A mob can be out of the level's entity list while it wears its gear.
+    // Bind its snapshot for the handler and keep new orders until its step ends.
+    fn mob_wear_asked(mut self, d: usize, living: Living, ask: WearAsk) -> i32 {
+        let seen = victim_snapshot(living.victim(), mob_handle(living.body.id), entry_handle(REGISTRY_ENTITY_TYPE, living.kind).raw)
+        let fields = ask.fields(seen.entity, self.plugin_world_handle(d))
+        let queued = self.levels[d].queue.len()
+        let outcome = self.entity_region_event(d, EVENT_MOB_ITEM_DAMAGE, fields, seen)
+        if self.ticking_entities { self.keep_orders(d, queued, 0) }
+        return ask.answer(outcome)
+    }
+
+    // Negative changes repair the item. An enchantment may have spared it altogether.
+    fn asks_wear(self, change: i32, event: u32) -> bool {
+        return change > 0 and self.dry == none and self.plugins_listen(event)
+    }
+
+    fn player_wear_asked(mut self, con: mut Connection, at: usize?, ask: WearAsk) -> i32 {
+        let entity = player_handle(mut con.player, mut self.plugin_entities)
+        if entity == 0 or not self.lend_player(con) { return ask.change }
+        var fields = ask.fields(entity, self.plugin_world_handle(con.player.dim))
+        fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+        let menu = at ?? 0
+        let index = if menu >= 5 and menu <= 45 { i32.wrap(inventory_index(i32.wrap(menu))) } else { -1 }
+        fields.insert(String("slot"), Tag.Int(index))
+        fields.insert(String("can_break"), Tag.Byte(if ask.breaks { 1i8 } else { 0i8 }))
+        let outcome = self.slot_event(con.conn.slot(), EVENT_ITEM_DAMAGE, fields)
+        self.take_lent(mut con, true)
+        return ask.answer(outcome)
     }
 
     // A wolf's armor's cracks changed, `Wolf.actuallyHurt` (CAL-201): heard where the wolf
@@ -105937,7 +106008,7 @@ impl Network {
                 }
                 if let Attacked.ItemDamage(by) = p.what.copy() {
                     if self.holds_weapon(mob, held, epoch) {
-                        self.wear_lent(d, mut mob.living, 0, truncated(by))
+                        self.wear_lent_with(mut con, d, mut mob.living, 0, truncated(by))
                     }
                     continue
                 }
@@ -106485,7 +106556,7 @@ impl Network {
         self.put_entities(d, es)
         // `ServerPlayer.take`: their menu's changes sent at once, `broadcastChanges` (D417).
         self.broadcast_menu(mut con)
-        let left = self.repair_with_xp(mut con, value)
+        let left = self.repair_with_xp(mut con, value, id)
         if left > 0 {
             self.gain_experience(mut con, left, "orb")
         }
@@ -106515,8 +106586,9 @@ impl Network {
     // `repairPlayerItems`: one of what the player has on that's damaged and has an enchantment
     // that mends it with its slot, the player's random's pick, `getRandomItemWith`, mended by
     // as much as `amount` gives it, `modifyDurabilityToRepairFromXp`, as far as it's damaged, and
-    // what's left of `amount` mending the next; what's left after, none once one's mended.
-    fn repair_with_xp(mut self, con: mut Connection, amount: i32) -> i32 {
+    // what's left of `amount` mending the next; what's left after, none once one's mended. Plugins are
+    // asked of each, `mend_asked`; `rounds` counts them, as a plugin can have each use next to nothing.
+    fn repair_with_xp(mut self, con: mut Connection, amount: i32, orb: i32 = -1, rounds: i32 = 0) -> i32 {
         if not self.items_ready() {
             return amount
         }
@@ -106539,8 +106611,8 @@ impl Network {
             return amount
         }
         var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
-        let at = picks[usize.wrap(random.next_int_below(i32.wrap(picks.len())))]
-        let stack = worn_in(con, at) ?? Tag.End
+        let picked = picks[usize.wrap(random.next_int_below(i32.wrap(picks.len())))]
+        var stack = worn_in(con, picked) ?? Tag.End
         // Its `repair_with_xp` effects' requirements tested in the stack's item context where the
         // world's loot is there, `item_value` (CAL-675).
         let d = con.player.dim
@@ -106557,22 +106629,34 @@ impl Network {
             self.levels[d].give_back_random(level_random)
         }
         con.player.random = some(random)
-        let damage = match items.component(stack, String("minecraft:damage")) {
-            some(t) => t.number_int() ?? 0,
-            none => 0,
+        let missing = durability_component(items, stack, "minecraft:damage")
+        var slot = mending_slot(con, picked)
+        var repair = if to_repair < missing { to_repair } else { missing }
+        // Preserve the game's integer cost when handlers leave the repair alone.
+        var left = if repair > 0 { (amount - repair.wrapping_mul(amount) / to_repair).max(0) } else { 0 }
+        self.items = some(items)
+        let asked = repair > 0 and self.dry == none and self.plugins_listen(EVENT_ITEM_MEND)
+        var same = true
+        if asked {
+            let made = self.mend_asked(mut con, picked, stack, Mended { slot: slot, repair: repair, left: left }, amount, to_repair, orb) else return amount
+            same = made.slot == slot and made.repair == repair and made.left == left
+            slot = made.slot
+            repair = made.repair
+            left = made.left
+            stack = mending_stack(con, slot) ?? Tag.End
         }
-        let most = match items.component(stack, String("minecraft:max_damage")) {
-            some(t) => t.number_int() ?? 0,
-            none => 0,
-        }
-        let repair = if to_repair < damage { to_repair } else { damage }
-        let mended = with_damage(stack, damage - repair, items)
-        let after_mended = if repair > 0 and at <= 5 and self.dry == none and self.plugins_listen(EVENT_PLAYER_ITEM_WEAR) { some(mended.copy()) } else { none }
+        if asked and repair == 0 { return left }
+        let codecs = self.items.take() else return amount
+        let worn = mended_at(con, slot)
+        let damage = if asked { durability_component(codecs, stack, "minecraft:damage") } else { missing }
+        let most = durability_component(codecs, stack, "minecraft:max_damage")
+        let mended = with_damage(stack, damage - repair, codecs)
+        let at = worn ?? equipment_names().len()
+        let after_mended = if repair > 0 and slot <= 45 and self.dry == none and self.plugins_listen(EVENT_PLAYER_ITEM_WEAR) { some(mended.copy()) } else { none }
         if at == 0 {
             // Mending changes the watched stack in place. Preserve its original
             // authority only if every pre-repair component and the hand still match.
             let watched = repair > 0 and con.mining_origin != none and self.current_mining_tool(con)
-            let slot = usize.wrap(36 + con.player.selected)
             set_slot_keeping_pick(mut con, slot, some(mended), false)
             if watched {
                 if let current = con.player.inventory.selected(con.player.selected) {
@@ -106583,25 +106667,73 @@ impl Network {
                 // damage must not make a stale snapshot pass the next check.
                 if let base = mut con.mining_origin { base.retired = true }
             }
+        } else if worn == none {
+            set_slot_keeping_pick(mut con, slot, some(mended), false)
         } else {
             set_worn(mut con, at, mended)
         }
-        self.items = some(items)
+        self.items = some(codecs)
         if let repaired = after_mended {
-            let menu_slot = if at == 0 { usize.wrap(36 + con.player.selected) } else if at == 1 { 45usize } else { 10usize - at }
+            let menu_slot = slot
             let after_damage = damage - repair
             self.record_wear(mut con, Wear { slot: menu_slot, stack: stack.copy(), damage: after_damage, left: most - after_damage, delta: repair }, some(repaired))
         }
-        if repair > 0 and to_repair > 0 {
+        if repair > 0 {
             if self.hooks.has(EVENT_PLAYER_ACTION) {
                 self.record_player_action(mut con, "mending", item: stack_item(some(stack.copy())), repair: some((at, repair)))
             }
-            let remaining = amount - repair.wrapping_mul(amount) / to_repair
-            if remaining > 0 {
-                return self.repair_with_xp(mut con, remaining)
-            }
+            // A plugin can waive the cost or repeatedly request a single point of repair.
+            // Bound its chain and stop at the first free edit. Vanilla rounding can give a
+            // free final point, so an observer alone must still let the next item mend.
+            if left > 0 and (not asked or (rounds < 63 and (same or left < amount))) { return self.repair_with_xp(mut con, left, orb, rounds + 1) }
         }
-        return 0
+        return left
+    }
+
+    // What plugins make of the repair `mend` of the player's `stack`, worn or held in `at`, by `amount`
+    // of experience, all of which would repair `worth`: none where it's left alone and the experience is
+    // theirs. A handler can redirect it to another damaged item.
+    fn mend_asked(mut self, con: mut Connection, at: usize, stack: Tag, mend: Mended, amount: i32, worth: i32, orb: i32) -> Mended? {
+        if con.player.removed or not self.lend_player(con) { return some(mend) }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(con.player.dim))))
+        fields.insert(String("equipment"), Tag.Str(equipment_names()[at].copy()))
+        // Body and saddle have no plugin inventory index.
+        let original = if mend.slot <= 45 { i32.wrap(inventory_index(i32.wrap(mend.slot))) } else { -1 }
+        fields.insert(String("slot"), Tag.Int(original))
+        fields.insert(String("target"), Tag.Int(original))
+        if orb >= 0 { fields.insert(String("orb"), Tag.Long(i64.wrap(mob_handle(orb)))) }
+        fields.insert(String("item"), stack.copy())
+        fields.insert(String("points"), Tag.Int(amount))
+        fields.insert(String("worth"), Tag.Int(worth))
+        fields.insert(String("amount"), Tag.Int(mend.repair))
+        let outcome = self.slot_event(con.conn.slot(), EVENT_ITEM_MEND, fields)
+        self.take_lent(mut con, true)
+        if outcome.cancelled or con.closing or con.gone or not in_world(con) or not player_alive(con) { return none }
+        var out = mend
+        if outcome.changed("target") {
+            if let Tag.Int(place) = outcome.field("target") ?? Tag.End { out.slot = menu_of(usize.wrap(place)) }
+        }
+        let now = mending_stack(con, out.slot) else return none
+        var missing = 0
+        if let items = self.items {
+            if is_damaged(now, items) { missing = durability_component(items, now, "minecraft:damage") }
+        }
+        if missing <= 0 { return none }
+        if outcome.changed("amount") {
+            if let Tag.Int(wanted) = outcome.field("amount") ?? Tag.End { out.repair = wanted }
+        } else if out.slot != mend.slot or not same_stack(some(now), some(stack.copy())) {
+            out.repair = worth
+        }
+        out.repair = out.repair.min(missing).max(0)
+        let touched = outcome.changed("amount") or out.repair != mend.repair
+        if let Tag.Int(kept) = outcome.field("left") ?? Tag.End {
+            out.left = kept
+        } else if touched {
+            out.left = if out.repair == 0 { amount } else { mend_left(amount, worth, out.repair) }
+        }
+        return some(out)
     }
 
     // `points` the player earned, `reason` how, first offered to the plugins'
@@ -120993,7 +121125,7 @@ impl Network {
     // breaks once it's taken all it can, one of it gone and the player told, with its modifiers
     // taken off, `onEquippedItemBroken`. A tool, whatever it took, then counts its use,
     // `ITEM_USED` of its item as it was (CAL-164).
-    fn mining(mut self, con: Connection, f: Facts, state: u32) -> Mining {
+    fn mining(mut self, con: mut Connection, f: Facts, state: u32) -> Mining {
         let held = con.player.inventory.menu_slot(usize.wrap(36 + con.player.selected))
         let damage = match self.items {
             some(taken) => mining_damage(held, f, state, taken),
@@ -121001,11 +121133,12 @@ impl Network {
         }
         let amount = damage else return Mining()
         let slot = if con.player.stab_hand == some(1) { 45usize } else { usize.wrap(36 + con.player.selected) }
-        return Mining { used: some(stack_item(held)), wear: self.roll_wear(con, slot, amount, true) }
+        let used = stack_item(held)
+        return Mining { used: some(used), wear: self.roll_wear(mut con, slot, 0, amount, true) }
     }
 
     fn mine_block(mut self, con: mut Connection, f: Facts, state: u32) {
-        let mining = self.mining(con, f, state)
+        let mining = self.mining(mut con, f, state)
         if let wear = mining.wear {
             self.durability_changed(mut con, wear.stack, wear.left, wear.delta)
         }
@@ -121043,8 +121176,8 @@ impl Network {
     fn wear_taken(mut self, con: mut Connection, d: usize, stack: Tag, drop: i32?, amount: i32) {
         // A negative amount mends it, as `wear_at`'s does (CAL-681).
         let taken = self.items.take() else return
-        let change = self.durability_in(d, stack.copy(), amount, taken, con.player.abilities.instabuild)
-        if change == 0 {
+        let worked = self.durability_in(d, stack.copy(), amount, taken, con.player.abilities.instabuild)
+        if worked == 0 {
             self.items = some(taken)
             return
         }
@@ -121058,6 +121191,10 @@ impl Network {
         }
         // `ITEM_DURABILITY_CHANGED` for them first, as `applyDamage` triggers it (CAL-497).
         self.items = some(taken)
+        let change = if self.asks_wear(worked, EVENT_ITEM_DAMAGE) {
+            self.player_wear_asked(mut con, none, WearAsk { slot: 0, stack: stack.copy(), base: amount, change: worked, now: now, most: most })
+        } else { worked }
+        if change == 0 { return }
         self.durability_changed(mut con, stack.copy(), most - (now + change), -change)
         let items = self.items.take() else return
         var worn = with_damage(stack, now + change, items)
@@ -121133,18 +121270,20 @@ impl Network {
     // `wear_at`, or where it `breaks` not, `hurtWithoutBreaking`'s wear, its damage at most one
     // under its most.
     fn wear_slot(mut self, con: mut Connection, slot: usize, worn: usize, amount: i32, breaks: bool) {
-        let wear = self.roll_wear(con, slot, amount, breaks) else return
+        let wear = self.roll_wear(mut con, slot, worn, amount, breaks) else return
         self.durability_changed(mut con, wear.stack, wear.left, wear.delta)
         self.apply_wear(mut con, wear, worn, true)
     }
 
-    fn roll_wear(mut self, con: Connection, slot: usize, amount: i32, breaks: bool) -> Wear? {
+    // A stack in menu slot `slot`, held or worn in equipment slot `worn`, loses
+    // `amount` after enchantments and plugins. A cancelled change leaves the action itself alone.
+    fn roll_wear(mut self, con: mut Connection, slot: usize, worn: usize, amount: i32, breaks: bool) -> Wear? {
         let stack = live_stack(con, slot) else return none
         let d = con.player.dim
         // A negative amount mends it, as `processDurabilityChange` passes one through as it is,
         // `change_item_damage`'s (CAL-681).
         let taken = self.items.take() else return none
-        let change = self.durability_in(d, stack.copy(), amount, taken, con.player.abilities.instabuild)
+        let worked = self.durability_in(d, stack.copy(), amount, taken, con.player.abilities.instabuild)
         let now = match taken.component(stack, String("minecraft:damage")) {
             some(t) => t.number_int() ?? 0,
             none => 0,
@@ -121154,6 +121293,10 @@ impl Network {
             none => 0,
         }
         self.items = some(taken)
+        if worked > 0 and not breaks and now >= most - 1 { return none }
+        let change = if self.asks_wear(worked, EVENT_ITEM_DAMAGE) {
+            self.player_wear_asked(mut con, some(slot), WearAsk { slot: if slot == 45 { 1usize } else { worn }, stack: stack.copy(), base: amount, change: worked, now: now, most: most, breaks: breaks })
+        } else { worked }
         if change == 0 {
             return none
         }
@@ -123144,7 +123287,7 @@ impl Network {
         }
         let stack = con.player.spin_item.copy() else return false
         let taken = self.items.take() else return false
-        let change = self.durability_in(d, stack.copy(), amount, taken, con.player.abilities.instabuild)
+        let worked = self.durability_in(d, stack.copy(), amount, taken, con.player.abilities.instabuild)
         let now = match taken.component(stack, String("minecraft:damage")) {
             some(t) => t.number_int() ?? 0,
             none => 0,
@@ -123154,6 +123297,9 @@ impl Network {
             none => 0,
         }
         self.items = some(taken)
+        let change = if self.asks_wear(worked, EVENT_ITEM_DAMAGE) {
+            self.player_wear_asked(mut con, none, WearAsk { slot: 0, stack: stack.copy(), base: amount, change: worked, now: now, most: most })
+        } else { worked }
         if change == 0 {
             return false
         }
@@ -123983,7 +124129,7 @@ impl Network {
     // entity itself, lent out, `post_attack` stops at for its caller to do (CAL-598).
     fn worn_post_attack(mut self, con: mut Connection, d: usize, living: mut Living, this: LootEntity, slot: usize, p: PostAttack, missing: mut List<String>) {
         if let Attacked.ItemDamage(by) = p.what.copy() {
-            self.wear_lent(d, mut living, slot, truncated(by))
+            self.wear_lent_with(mut con, d, mut living, slot, truncated(by))
             return
         }
         if p.affected == "victim" {
@@ -157929,17 +158075,38 @@ impl Network {
         self.living_facts = some(lf)
     }
 
+    // A post-attack effect such as Thorns can wear the mob's gear while its opponent is
+    // out of the connections. Put the player back for the question, as for body armor.
+    fn wear_lent_with(mut self, con: mut Connection, d: usize, living: mut Living, slot: usize, amount: i32) {
+        let lent = self.asks_wear(amount, EVENT_MOB_ITEM_DAMAGE) and self.lend_player(con)
+        let lost = self.wear_lent_step(d, mut living, slot, amount)
+        self.take_lent(mut con, lent)
+        if let (seen, ev) = lost {
+            self.send_to_seen(seen, encode_play(ClientboundEntityEvent { entity_id: living.body.id, event: ev }))
+        }
+    }
+
     // `ChangeItemDamage.apply` to what the living entity `living` of the level `d`, lent out of its
-    // entities, which are in it, has in `slot` (CAL-493): `hurtAndBreak` with no player,
-    // `wear_living`, shown to those who see it.
+    // entities, which are in it, has in `slot` (CAL-493): `hurtAndBreak` with no player.
     fn wear_lent(mut self, d: usize, living: mut Living, slot: usize, amount: i32) {
-        let items = self.items.take() else return
+        if let (seen, ev) = self.wear_lent_step(d, mut living, slot, amount) {
+            self.send_to_seen(seen, encode_play(ClientboundEntityEvent { entity_id: living.body.id, event: ev }))
+        }
+    }
+
+    // Send a break after taking the player back, with or without a listener.
+    fn wear_lent_step(mut self, d: usize, living: mut Living, slot: usize, amount: i32) -> (List<i32>, i8)? {
+        let stack = living.equipment[slot].copy() else return none
+        let items = self.items.take() else return none
+        let change = self.durability_in(d, stack, amount, items, false)
+        let lost = self.wear_living_step(d, mut living, slot, some(amount), change, items, true)
+        self.items = some(items)
+        let ev = lost else return none
         let es = self.take_entities(d)
         let id = living.body.id
         let seen = if es.trackers.contains(id) { es.trackers[id].seen_by.copy() } else { List<i32>() }
         self.put_entities(d, es)
-        self.wear_living(seen, d, mut living, slot, amount, items)
-        self.items = some(items)
+        return some((seen, ev))
     }
 
     // `DamageEntity.apply` to the player `con` of what the mob `mob` owns (CAL-493): its damage
@@ -175185,13 +175352,100 @@ fn update_options(data: mut EntityData, information: ClientInformation) {
     data.set(MAIN_HAND, Value.Number(if information.main_hand == HumanoidArm.Left { 0 } else { 1 }))
 }
 
-// A handler must have the chance to veto the transfer. If an item is too
-// large to frame, leave it with its owner or on the ground.
+// A repair by experience: the inventory menu's slot of what's repaired, by how much, and the experience
+// that's left.
+struct Mended {
+    slot: usize
+    repair: i32
+    left: i32
+}
+
+// What's left of `amount` of experience, all of which repairs `worth`, once `repair` is repaired.
+fn mend_left(amount: i32, worth: i32, repair: i32) -> i32 {
+    if repair <= 0 or worth <= 0 { return 0 }
+    return i32.wrap((i64(amount) - i64(repair) * i64(amount) / i64(worth)).max(0))
+}
+
+// The number `stack` has as its component `name`, 0 without it.
+fn durability_component(items: ItemCodecs, stack: Tag, name: str) -> i32 {
+    return match items.component(stack, String(name)) {
+        some(t) => t.number_int() ?? 0,
+        none => 0,
+    }
+}
+
+// The inventory menu's slot of what the player holds or wears in `at`, 46 and 47 for the body's and
+// saddle's, as `projectile_for` numbers them; and the other way, none for what's only carried.
+fn mending_slot(con: Connection, at: usize) -> usize {
+    return match at {
+        0 => usize.wrap(36 + con.player.selected),
+        1 => 45,
+        2 | 3 | 4 | 5 => 10 - at,
+        _ => 40 + at,
+    }
+}
+
+fn mended_at(con: Connection, slot: usize) -> usize? {
+    if slot == usize.wrap(36 + con.player.selected) { return some(0) }
+    if slot == 45 { return some(1) }
+    if slot >= 5 and slot <= 8 { return some(10 - slot) }
+    return if slot >= 46 { some(slot - 40) } else { none }
+}
+
+fn mending_stack(con: Connection, slot: usize) -> Tag? {
+    let found = if slot >= 46 { worn_in(con, slot - 40) } else { con.player.inventory.menu_slot(slot) }
+    let stack = found else return none
+    return if count_of(stack.copy()) > 0 { some(stack) } else { none }
+}
+
+// The proposed wear on `stack`, held or worn in the equipment slot `slot` with `now` of
+// `most` gone, to lose `change`, `base` before its enchantments.
+struct WearAsk {
+    slot: usize
+    stack: Tag
+    base: i32
+    change: i32
+    now: i32
+    most: i32
+    breaks: bool = true
+}
+
+impl WearAsk {
+    fn fields(self, entity: u64, world: u64) -> JavaHashMap<String, Tag> {
+        var out = JavaHashMap<String, Tag>()
+        out.insert(String("entity"), Tag.Long(i64.wrap(entity)))
+        out.insert(String("world"), Tag.Long(i64.wrap(world)))
+        out.insert(String("equipment"), Tag.Str(equipment_names()[self.slot].copy()))
+        out.insert(String("item"), self.stack.copy())
+        out.insert(String("asked"), Tag.Int(self.base))
+        out.insert(String("amount"), Tag.Int(self.change))
+        out.insert(String("left"), Tag.Int(self.most - self.now))
+        out.insert(String("max"), Tag.Int(self.most))
+        return out
+    }
+
+    // What it loses by `outcome`, no more than breaks it.
+    fn answer(self, outcome: EventOutcome) -> i32 {
+        if outcome.cancelled { return 0 }
+        let wanted = durability_int(outcome, "amount", self.change)
+        if wanted == self.change { return self.change }
+        return wanted.min((self.most - self.now).max(0))
+    }
+}
+
+// The int field `name` as the handlers left it, else `value`.
+fn durability_int(outcome: EventOutcome, name: str, value: i32) -> i32 {
+    if not outcome.changed(name) { return value }
+    let Tag.Int(n) = outcome.field(name) ?? Tag.End else return value
+    return n
+}
+
 // A dose, a hurt, a heal or an orb can arrive inside an entity's step or with its player taken out
 // of their slot. An advancement can finish in the same step, and a launch can happen while an
-// item is being used. In each case wait for the step to end before applying handler writes.
+// item is being used. Gear can wear out or be repaired mid-action. Wait
+// for the step to end before applying handler writes.
 fn defers_writes(event: u32) -> bool {
-    return event == EVENT_EFFECT_APPLY or event == EVENT_ENTITY_DAMAGE or event == EVENT_ENTITY_HEAL or event == EVENT_PLAYER_EXPERIENCE_GAIN or event == EVENT_PLAYER_ADVANCEMENT_AWARDED or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_PROJECTILE_PREPARE or event == EVENT_PROJECTILE_FIRED
+    return event == EVENT_EFFECT_APPLY or event == EVENT_ENTITY_DAMAGE or event == EVENT_ENTITY_HEAL or event == EVENT_PLAYER_EXPERIENCE_GAIN or event == EVENT_PLAYER_ADVANCEMENT_AWARDED or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_PROJECTILE_PREPARE or event == EVENT_PROJECTILE_FIRED or event == EVENT_ITEM_DAMAGE or event == EVENT_ITEM_MEND or event == EVENT_MOB_ITEM_DAMAGE
 }
 
 // `owners` with one region for those of `chunks` of the dimension `d` that none owns: that of the
@@ -175214,7 +175468,18 @@ fn shot_fields(hand: i32, item: Tag, ammo: Tag) -> JavaHashMap<String, Tag> {
     return fields
 }
 
+// A subscribed handler must see the complete stack before durability or XP is
+// spent. For body armor this decision must reach the hit before it calculates
+// the armor reduction. Returning none there would defer the question.
+fn missed_durability(event: u32) -> EventOutcome? {
+    if event != EVENT_ITEM_DAMAGE and event != EVENT_MOB_ITEM_DAMAGE and event != EVENT_ITEM_MEND { return none }
+    return some(EventOutcome { cancelled: true, skipped: true })
+}
+
+// A handler must have the chance to veto the transfer. If an item is too
+// large to frame, leave it with its owner or on the ground.
 fn missed_player_event(event: u32) -> EventOutcome {
+    if let change = missed_durability(event) { return change }
     let transfer = event == EVENT_ITEM_PICKUP or event == EVENT_ITEM_DROP or event == EVENT_CRAFT_ITEM or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_PROJECTILE_PREPARE
     return EventOutcome { cancelled: transfer, skipped: transfer }
 }

@@ -48,7 +48,7 @@ Resultado: `bytes`. A pilha de itens em NBT, vazia se o slot estiver vazio.
 
 ## inventory_set
 
-Coloca uma pilha de itens em um slot. Retorna `denied` para um instantâneo somente para leitura, como o de `inventory_click`, e `conflict` para o inventário de um jogador depois de `player_grant_items` ou `player_item_transaction` na mesma chamada. Também retorna `conflict` para o inventário do jogador em `projectile_prepare`, `projectile_launch`, `projectile_fired` e `player_advancement_awarded`, inclusive nos serviços e eventos personalizados que eles chamarem.
+Coloca uma pilha de itens em um slot. Retorna `denied` para um instantâneo somente para leitura, como o de `inventory_click`, e `conflict` para o inventário de um jogador depois de `player_grant_items` ou `player_item_transaction` na mesma chamada. Também retorna `conflict` para o inventário do jogador em `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` e `player_advancement_awarded`, inclusive nos serviços e eventos personalizados que eles chamarem.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

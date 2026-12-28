@@ -1347,3 +1347,66 @@ Once per player projectile the level accepts, including thrown tridents, hand-us
 | `projectile` | [`handle:entity`](README.md#handles) | no | The accepted projectile. Match this handle in `projectile_hit`. |
 | `shot` | `i64` | no | A positive number for this shot on this player's connection. All projectiles of one volley share it. |
 | `index` | `i32` | no | Zero-based position in the volley, 0 for a single shot. Cancelled, rejected or skipped projectiles leave gaps. |
+
+## item_damage
+
+An item a player uses or wears is about to lose durability. Cancel to spare the item without stopping the action.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 88 | 1.60 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `item` | `item` | no | The stack before the change. |
+| `slot` | `i32` | no | The original inventory slot, or -1 for the cursor or an item outside the inventory. |
+| `amount` | `i32` | yes | Durability lost after enchantments. Set to zero to prevent the loss. |
+| `asked` | `i32` | no | Durability cost before enchantments. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity using or wearing the item. |
+| `world` | [`handle:world`](README.md#handles) | no | The world of the entity. |
+| `equipment` | `str` | no | The equipment slot, such as mainhand or chest. |
+| `left` | `i32` | no | Durability left before the change. |
+| `max` | `i32` | no | Maximum durability. |
+| `can_break` | `bool` | no | Whether this use can break the item. |
+
+## mob_item_damage
+
+A mob's equipment is about to lose durability. Cancel to spare the item.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 89 | 1.60 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity using or wearing the item. |
+| `world` | [`handle:world`](README.md#handles) | no | The world of the entity. |
+| `equipment` | `str` | no | The equipment slot, such as mainhand or chest. |
+| `item` | `item` | no | The stack before the change. |
+| `amount` | `i32` | yes | Durability lost after enchantments. Set to zero to prevent the loss. |
+| `asked` | `i32` | no | Durability cost before enchantments. |
+| `left` | `i32` | no | Durability left before the change. |
+| `max` | `i32` | no | Maximum durability. |
+
+## item_mend
+
+Experience is about to repair an item. Cancel to leave it alone and give the player the remaining experience.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 90 | 1.60 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `item` | `item` | no | The stack before the change. |
+| `slot` | `i32` | no | The original inventory slot, or -1 for the cursor or an item outside the inventory. |
+| `orb` | [`handle:entity`](README.md#handles) | no | The experience orb. Absent for mining experience. Optional. |
+| `points` | `i32` | no | Experience still available. |
+| `amount` | `i32` | yes | Durability to restore. Can exceed worth, up to the damage on the target. |
+| `world` | [`handle:world`](README.md#handles) | no | The world of the entity. |
+| `equipment` | `str` | no | The equipment slot, such as mainhand or chest. |
+| `target` | `i32` | yes | The slot to repair. Set to an inventory index from 0 to 40. |
+| `worth` | `i32` | no | Durability the available experience could restore. |
+| `left` | `i32` | yes | Experience to keep, from zero to points. The usual cost rounds down and can be zero. Optional. |

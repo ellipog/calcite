@@ -48,7 +48,7 @@ Ergebnis: `bytes`. Der Gegenstandsstapel als NBT oder ein leerer Wert bei leerem
 
 ## inventory_set
 
-Legt einen Gegenstandsstapel in einen Slot. Gibt `denied` bei einer schreibgeschützten Momentaufnahme wie `inventory_click` zurück und `conflict` beim Zugriff auf ein Spielerinventar nach `player_grant_items` oder `player_item_transaction` im selben Aufruf. Gibt für das Inventar des betroffenen Spielers auch in `projectile_prepare`, `projectile_launch`, `projectile_fired` und `player_advancement_awarded` den Wert `conflict` zurück, auch in darüber aufgerufenen Diensten und eigenen Ereignissen.
+Legt einen Gegenstandsstapel in einen Slot. Gibt `denied` bei einer schreibgeschützten Momentaufnahme wie `inventory_click` zurück und `conflict` beim Zugriff auf ein Spielerinventar nach `player_grant_items` oder `player_item_transaction` im selben Aufruf. Gibt für das Inventar des betroffenen Spielers auch in `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` und `player_advancement_awarded` den Wert `conflict` zurück, auch in darüber aufgerufenen Diensten und eigenen Ereignissen.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

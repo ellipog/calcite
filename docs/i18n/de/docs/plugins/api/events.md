@@ -1347,3 +1347,66 @@ Einmal pro Spielergeschoss, das die Welt annimmt, einschließlich geworfener Dre
 | `projectile` | [`handle:entity`](README.md#handles) | nein | Das angenommene Geschoss. Über dieses Handle lässt es sich in `projectile_hit` wiedererkennen. |
 | `shot` | `i64` | nein | Positive Schussnummer für diese Verbindung des Spielers. Alle Geschosse einer Salve haben dieselbe Nummer. |
 | `index` | `i32` | nein | Position in der Salve ab 0, bei einem Einzelschuss 0. Abgebrochene, abgelehnte oder übersprungene Geschosse hinterlassen Lücken. |
+
+## item_damage
+
+Ein Gegenstand, den ein Spieler benutzt oder trägt, verliert gleich Haltbarkeit. Ein Abbruch schont den Gegenstand. Die Aktion findet trotzdem statt.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 88 | 1.60 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `item` | `item` | nein | Der Stapel vor der Änderung. |
+| `slot` | `i32` | nein | Der ursprüngliche Inventarplatz oder -1 für einen Gegenstand am Mauszeiger oder außerhalb des Inventars. |
+| `amount` | `i32` | ja | Verlust an Haltbarkeit nach Verzauberungen. Bei null entfällt der Verlust. |
+| `asked` | `i32` | nein | Kosten an Haltbarkeit vor Verzauberungen. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Das Wesen, das den Gegenstand benutzt oder trägt. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Wesens. |
+| `equipment` | `str` | nein | Der Ausrüstungsplatz, etwa mainhand oder chest. |
+| `left` | `i32` | nein | Verbleibende Haltbarkeit vor der Änderung. |
+| `max` | `i32` | nein | Maximale Haltbarkeit. |
+| `can_break` | `bool` | nein | Ob der Gegenstand bei dieser Nutzung zerbrechen kann. |
+
+## mob_item_damage
+
+Ein Ausrüstungsgegenstand eines Wesens verliert gleich Haltbarkeit. Ein Abbruch verhindert den Verlust.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 89 | 1.60 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Das Wesen, das den Gegenstand benutzt oder trägt. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Wesens. |
+| `equipment` | `str` | nein | Der Ausrüstungsplatz, etwa mainhand oder chest. |
+| `item` | `item` | nein | Der Stapel vor der Änderung. |
+| `amount` | `i32` | ja | Verlust an Haltbarkeit nach Verzauberungen. Bei null entfällt der Verlust. |
+| `asked` | `i32` | nein | Kosten an Haltbarkeit vor Verzauberungen. |
+| `left` | `i32` | nein | Verbleibende Haltbarkeit vor der Änderung. |
+| `max` | `i32` | nein | Maximale Haltbarkeit. |
+
+## item_mend
+
+Erfahrung soll einen Gegenstand reparieren. Bei einem Abbruch bleibt der Gegenstand unverändert und der Spieler erhält die übrige Erfahrung.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 90 | 1.60 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `item` | `item` | nein | Der Stapel vor der Änderung. |
+| `slot` | `i32` | nein | Der ursprüngliche Inventarplatz oder -1 für einen Gegenstand am Mauszeiger oder außerhalb des Inventars. |
+| `orb` | [`handle:entity`](README.md#handles) | nein | Die Erfahrungskugel. Entfällt bei Erfahrung aus dem Blockabbau. Optional. |
+| `points` | `i32` | nein | Noch verfügbare Erfahrung. |
+| `amount` | `i32` | ja | Wiederherzustellende Haltbarkeit. Darf worth übersteigen, höchstens bis zum Schaden am Ziel. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Wesens. |
+| `equipment` | `str` | nein | Der Ausrüstungsplatz, etwa mainhand oder chest. |
+| `target` | `i32` | ja | Der Platz für die Reparatur. Ein Inventarindex von 0 bis 40 ist zulässig. |
+| `worth` | `i32` | nein | Haltbarkeit, die sich mit der verfügbaren Erfahrung wiederherstellen ließe. |
+| `left` | `i32` | ja | Verbleibende Erfahrung von null bis points. Die üblichen Kosten werden abgerundet und können null sein. Optional. |
