@@ -48,13 +48,38 @@ pub struct ReachedBox {
     pub unpacked: bool = false
 }
 
+// Each list is visited in snapshot order. Keep the enclosing range, including
+// any unrelated entries between hits, so each cell needs no allocation.
+struct ReachRange {
+    start: usize = 0
+    end: usize = 0
+}
+
+impl ReachRange {
+    fn include(mut self, k: usize) {
+        if self.end == 0 { self.start = k }
+        self.end = k + 1
+    }
+}
+
+struct PullCell {
+    items: ReachRange = ReachRange()
+    boxes: ReachRange = ReachRange()
+}
+
+impl PullCell {
+    fn include(mut self, k: usize, item: bool) {
+        if item { self.items.include(k) } else { self.boxes.include(k) }
+    }
+}
+
 /// What a hopper reaches of a level's entities.
 pub struct HopperWorld {
     pub items: List<ReachedItem> = List<ReachedItem>()
     pub boxes: List<ReachedBox> = List<ReachedBox>()
     /// Whether what hoppers take is to be told, `ReachedItem.took`.
     pub noting: bool = false
-    pull_cells: OpenHashSet<BlockPos>? = none
+    pull_cells: OpenHashMap<BlockPos, PullCell>? = none
 }
 
 impl HopperWorld {
@@ -74,20 +99,20 @@ impl HopperWorld {
     }
 
     /// Snapshot bounds stay fixed until the level yields. Removing an item
-    /// may leave a false positive, never a false negative. Keep the original
-    /// ordered entity scan for every actual pull.
+    /// clears its stack without shifting the remaining entries.
     pub fn index_pulls(mut self) {
+        self.pull_cells = none
         if self.items.len() + self.boxes.len() <= 8 {
             return
         }
-        var cells = OpenHashSet<BlockPos>()
-        for item in self.items {
-            if not mark_cells(mut cells, item.bounds) {
+        var cells = OpenHashMap<BlockPos, PullCell>(2 * (self.items.len() + self.boxes.len()))
+        for (k, item) in self.items.enumerate() {
+            if not mark_cells(mut cells, item.bounds, k, true) {
                 return
             }
         }
-        for vehicle in self.boxes {
-            if not mark_cells(mut cells, vehicle.bounds) {
+        for (k, vehicle) in self.boxes.enumerate() {
+            if not mark_cells(mut cells, vehicle.bounds, k, false) {
                 return
             }
         }
@@ -130,16 +155,33 @@ impl HopperWorld {
         return false
     }
 
+    // A marked cell covers its block and the block above. Wider queries,
+    // including off-grid cart searches, still need the whole snapshot.
+    fn candidates(self, b: Aabb, items: bool, count: usize) -> ReachRange {
+        if count == 0 { return ReachRange() }
+        if let cells = self.pull_cells {
+            let x = i32.saturate(b.min_x.floor())
+            let y = i32.saturate(b.min_y.floor())
+            let z = i32.saturate(b.min_z.floor())
+            if b.min_x >= f64(x) and b.max_x <= f64(x) + 1.0 and b.min_y >= f64(y) and b.max_y <= f64(y) + 2.0 and b.min_z >= f64(z) and b.max_z <= f64(z) + 1.0 {
+                let cell = cells.find(BlockPos { x: x, y: y, z: z }) else return ReachRange()
+                return if items { cell.items } else { cell.boxes }
+            }
+        }
+        return ReachRange { start: 0, end: count }
+    }
+
     /// The item entities not yet taken in whose boxes meet `b`, by their places in `items`, in the
     /// level's order.
     pub fn items_in(self, b: Aabb) -> List<usize> {
         var found = List<(i32, i64, usize, usize)>()
-        for (k, i) in self.items.enumerate() {
-            if i.stack == none {
+        let range = self.candidates(b, true, self.items.len())
+        for k in range.start..range.end {
+            if self.items[k].stack == none {
                 continue
             }
-            if i.bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
-                let (sx, key, at) = i.order
+            if self.items[k].bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                let (sx, key, at) = self.items[k].order
                 found.push((sx, key, at, k))
             }
         }
@@ -150,9 +192,10 @@ impl HopperWorld {
     /// order.
     pub fn boxes_in(self, b: Aabb) -> List<usize> {
         var found = List<(i32, i64, usize, usize)>()
-        for (k, c) in self.boxes.enumerate() {
-            if c.bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
-                let (sx, key, at) = c.order
+        let range = self.candidates(b, false, self.boxes.len())
+        for k in range.start..range.end {
+            if self.boxes[k].bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                let (sx, key, at) = self.boxes[k].order
                 found.push((sx, key, at, k))
             }
         }
@@ -162,7 +205,7 @@ impl HopperWorld {
 
 // A hopper can pull from its own block and the one above. Fall back to
 // ordinary queries for oversized or invalid entity bounds.
-fn mark_cells(cells: mut OpenHashSet<BlockPos>, b: Aabb) -> bool {
+fn mark_cells(cells: mut OpenHashMap<BlockPos, PullCell>, b: Aabb, k: usize, item: bool) -> bool {
     for (lo, hi) in [(b.min_x, b.max_x), (b.min_y, b.max_y), (b.min_z, b.max_z)] {
         if not (lo >= -30000002.0 and hi <= 30000002.0 and hi >= lo and hi - lo <= 3.0) {
             return false
@@ -171,11 +214,41 @@ fn mark_cells(cells: mut OpenHashSet<BlockPos>, b: Aabb) -> bool {
     for x in i32.saturate(b.min_x.floor())..=i32.saturate(b.max_x.floor()) {
         for z in i32.saturate(b.min_z.floor())..=i32.saturate(b.max_z.floor()) {
             for y in (i32.saturate(b.min_y.floor()) - 1)..=i32.saturate(b.max_y.floor()) {
-                cells.insert(BlockPos { x: x, y: y, z: z })
+                let pos = BlockPos { x: x, y: y, z: z }
+                if let cell = mut cells.find(pos) {
+                    cell.include(k, item)
+                } else {
+                    var fresh = PullCell()
+                    fresh.include(k, item)
+                    cells.insert(pos, fresh)
+                }
             }
         }
     }
     return true
+}
+
+@test
+fn indexed_pulls_keep_section_order_and_skip_consumed_stacks() {
+    var w = HopperWorld()
+    let suck = Aabb { min_x: -1.0, min_y: 64.6875, min_z: 0.0, max_x: 0.0, max_y: 66.0, max_z: 1.0 }
+    let above = Aabb { min_x: -1.0, min_y: 65.0, min_z: 0.0, max_x: 0.0, max_y: 66.0, max_z: 1.0 }
+    for i in 0..12 {
+        // Every other entity touches the face without crossing it.
+        let x = if i % 2 == 0 { -0.125 } else { 0.0 }
+        let b = Aabb { min_x: x, min_y: 65.25, min_z: 0.0, max_x: x + 0.25, max_y: 65.5, max_z: 0.25 }
+        let order = (0, 0i64, usize.wrap(12 - i))
+        w.items.push(ReachedItem { id: i, bounds: b, stack: some(Tag.Int(i)), order: order })
+        w.boxes.push(ReachedBox { id: i + 12, bounds: b, slots: [], order: order })
+    }
+    let wide = Aabb { min_x: -0.5, min_y: 65.0, min_z: 0.0, max_x: 0.5, max_y: 66.0, max_z: 1.0 }
+    let all = w.boxes_in(wide)
+    w.index_pulls()
+    assert(w.boxes_in(wide) == all)
+    assert(w.boxes_in(above) == [10usize, 8, 6, 4, 2, 0])
+    assert(w.items_in(suck) == [10usize, 8, 6, 4, 2, 0])
+    w.items[10].stack = none
+    assert(w.items_in(suck) == [8usize, 6, 4, 2, 0])
 }
 
 // The last of each of `found` sorted by the rest, as `Entities.found` walks the sections: by

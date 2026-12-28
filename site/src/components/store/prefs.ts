@@ -1,6 +1,7 @@
 'use client';
 
-// What a reader keeps in this browser: the projects they saved and the grid they like. Storage can
+// What a reader keeps in this browser: the projects they saved, the grid they like and whether they
+// want texts as their creators wrote them. Storage can
 // be blocked, full or missing (private windows, previews), so every read and write is guarded and a
 // failed write still updates the page for this visit. A save is also counted by the directory,
 // with nothing about who saved it (CAL-2310); unsaving takes nothing off.
@@ -11,6 +12,7 @@ import { countSave } from '@/lib/store/visits';
 const SAVED = 'calcite.store.saved';
 // Named for the four grid sizes it once held; any of them but the list is the grid now.
 const LAYOUT = 'calcite.store.density';
+const ORIGINALS = 'calcite.store.originals';
 
 export const LAYOUTS = ['grid', 'list'] as const;
 export type Layout = (typeof LAYOUTS)[number];
@@ -58,7 +60,7 @@ export function onBrowseAll(listener: () => void) {
 function subscribe(listener: () => void) {
 	listeners.add(listener);
 	const onStorage = (e: StorageEvent) => {
-		if (e.key === SAVED || e.key === LAYOUT) listener();
+		if (e.key === SAVED || e.key === LAYOUT || e.key === ORIGINALS) listener();
 	};
 	window.addEventListener('storage', onStorage);
 	return () => {
@@ -92,4 +94,13 @@ const layoutFirst = (): Layout => 'grid';
 export function useLayout(): [Layout, (layout: Layout) => void] {
 	const layout = useSyncExternalStore(subscribe, layoutNow, layoutFirst);
 	return [layout, useCallback((next: Layout) => write(LAYOUT, next), [])];
+}
+
+const originalsNow = () => read(ORIGINALS) === '1';
+const originalsFirst = () => false;
+
+/** Whether the reader wants texts as written rather than translated by their browser. */
+export function useOriginals(): [boolean, (originals: boolean) => void] {
+	const originals = useSyncExternalStore(subscribe, originalsNow, originalsFirst);
+	return [originals, useCallback((next: boolean) => write(ORIGINALS, next ? '1' : ''), [])];
 }

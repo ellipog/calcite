@@ -354,13 +354,50 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 
 Devuelve 0 si la operación se completa correctamente.
 
+## block_info
+
+Cómo es un estado de bloque, sea de vanilla o de un plugin: su bloque, dureza, luz, fluido, cómo arde y más. No necesita ningún mundo, y la respuesta para un estado es la misma mientras el servidor esté en marcha. Devuelve `bad_argument` para un número que no es un estado y `wrong_phase` durante la carga, cuando aún no están todos los bloques personalizados, y en una llamada de almacenamiento o en `init` o `shutdown` de un proveedor de generación del mundo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 435 | 1.39 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `state` | `u32` | El ID del estado de bloque en ejecución. |
+
+Resultado: [`layout:BlockInfo`](types.md#blockinfo). Cómo es.
+
+## block_shape
+
+Las cajas que componen la forma de un estado de bloque, sin ninguna entidad en mente y antes de desplazarla según su posición. En el mundo puede cambiar: las flores, el bambú, la espeleotema puntiaguda y algunos más quedan algo descentrados, los andamios y la nieve polvo dependen de quién pregunta, y una caja de shulker abierta y un pistón en movimiento, de su entidad de bloque. Devuelve `bad_argument` para un número que no es un estado o un `BlockShapeKind`, y `wrong_phase` donde lo devuelve `block_info`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 436 | 1.39 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `state` | `u32` | El ID del estado de bloque en ejecución. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Qué forma. |
+
+Resultado: `bytes`. 48 bytes por caja: X, Y y Z de su esquina menor y luego de la mayor, como `f64` en little-endian, en bloques desde la esquina menor del bloque. Nada para una forma vacía. Una caja puede salirse del bloque, como la colisión de una valla.
+
 ## block_look
 
 El bioma, la luz, las señales de redstone y el clima de un bloque, y si un estado podría quedarse ahí. Es como está el mundo mientras se ejecuta la llamada, así que no incluye lo que la propia llamada les hizo a los bloques. Devuelve lo mismo que `block_get` cuando no puede leer el bloque, y también por encima y por debajo del mundo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 582 | 1.37 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 582 | 1.42 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -380,7 +417,7 @@ Le hace algo a un bloque como lo hace el juego, cuando termina el paso que hizo 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 583 | 1.37 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+| 583 | 1.42 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -400,7 +437,7 @@ Lo que soltaría un bloque si se rompiera, sin romperlo. Lo que depende del azar
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 584 | 1.37 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 584 | 1.42 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +458,7 @@ El contorno de un estado de bloque, tal como lo ve un jugador que lo mira. `bloc
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 590 | 1.37 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 590 | 1.42 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -441,7 +478,7 @@ Hace lo que haría fijar con `flags` el bloque que ya está ahí, sin fijarlo, a
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 623 | 1.37 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+| 623 | 1.42 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

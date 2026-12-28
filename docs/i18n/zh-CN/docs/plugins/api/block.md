@@ -354,13 +354,50 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 
 成功时返回 0。
 
+## block_info
+
+获取原版或插件方块状态的性质：所属方块、硬度、光照、流体、燃烧特性等。不需要世界，且服务器运行期间同一状态的结果始终相同。数字不是方块状态时返回 `bad_argument`；加载期间自定义方块尚未齐全，返回 `wrong_phase`；存储调用以及世界生成提供者的 `init` 和 `shutdown` 中同样如此。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 435 | 1.39 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `state` | `u32` | 运行时方块状态 ID。 |
+
+结果： [`layout:BlockInfo`](types.md#blockinfo). 该状态的信息。
+
+## block_shape
+
+获取组成方块状态形状的框，不针对特定实体，也不含随位置产生的偏移。在世界中可能有所不同：花、竹子、滴水石锥等少数方块会稍微偏离中心，脚手架和细雪取决于查询者，打开的潜影盒和移动中的活塞取决于其方块实体。数字不是方块状态或 `BlockShapeKind` 时返回 `bad_argument`；`block_info` 返回 `wrong_phase` 的情况下也返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 436 | 1.39 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `state` | `u32` | 运行时方块状态 ID。 |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | 哪种形状。 |
+
+结果： `bytes`. 每个框 48 字节：依次为最小角的 X、Y、Z 和最大角的 X、Y、Z，均为小端序 `f64`，以方块为单位，从方块的最小角算起。形状为空时不返回任何内容。框可能超出方块，例如栅栏的碰撞箱。
+
 ## block_look
 
 方块的生物群系、光照、红石信号和气候，以及某个状态能否留在那里。读取的是调用执行时的世界，因此不含该调用自己对方块所做的改动。无法读取方块时返回与 `block_get` 相同的值，世界上方和下方也是如此。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 582 | 1.37 | region, server, live | 无 | `core` | 不绑定协议版本 |
+| 582 | 1.42 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -380,7 +417,7 @@ int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_p
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 583 | 1.37 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+| 583 | 1.42 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -400,7 +437,7 @@ int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 584 | 1.37 | region, server, live | 无 | `core` | 不绑定协议版本 |
+| 584 | 1.42 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +458,7 @@ int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 590 | 1.37 | server | 无 | `core` | 不绑定协议版本 |
+| 590 | 1.42 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -441,7 +478,7 @@ int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 623 | 1.37 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+| 623 | 1.42 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

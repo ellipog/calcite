@@ -385,7 +385,7 @@ int32_t calcite_v1_connection_protocol_set(uint64_t ctx, uint64_t connection, in
 
 ## connection_info
 
-`connection` のメタデータを無名バイナリ NBT コンパウンドで返します。`handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int、サーバー設定のしきい値、無効時 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String、クライアントの接続先)、`typed_host` (String、プレイヤーが入力したホスト。SRV レコードで別の接続先に案内された場合は `host` と異なります。26.4 以降のクライアントだけが送り、それ以外は `host` と同じです)、`port` (Int)、`peer_ip` (String)、`peer_port` (Int)、1.37 以降は `transferred` (Byte、別のサーバーがクライアントをここへ送ったかどうか)、`brand` (String、クライアントが名乗る名前。名乗るまではありません)、`channels` (String の List、クライアントが知らせたカスタムペイロードチャンネル) と `options` (Compound、クライアント自身の設定: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`)) を含みます。
+`connection` のメタデータを無名バイナリ NBT コンパウンドで返します。`handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int、サーバー設定のしきい値、無効時 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String、クライアントの接続先)、`typed_host` (String、プレイヤーが入力したホスト。SRV レコードで別の接続先に案内された場合は `host` と異なります。26.4 以降のクライアントだけが送り、それ以外は `host` と同じです)、`port` (Int)、`peer_ip` (String)、`peer_port` (Int)、1.42 以降は `transferred` (Byte、別のサーバーがクライアントをここへ送ったかどうか)、`brand` (String、クライアントが名乗る名前。名乗るまではありません)、`channels` (String の List、クライアントが知らせたカスタムペイロードチャンネル) と `options` (Compound、クライアント自身の設定: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`)) を含みます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -626,13 +626,35 @@ int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, in
 
 成功時は 0 を返します。
 
+## connection_resend_light
+
+変換されたクライアントに、すでに持っているチャンクの一部のセクションの光をもう一度送信します。知らないブロックの代わりに別のブロックを見せているクライアント向けです。クライアントは変更されたブロックの周りの光を、見せられているブロックから自分で計算するため、光を出さないブロックとして見せたランプは暗いままになります。呼び出しが成功すると、呼び出しより前の変更をすべて光エンジンが取り込んだ時点で、たいていは次の tick に、それらのセクションの空の光とブロックの光を持つ `light_update` がクライアントに送信されます。ほかのものと同じようにフレームとしてプラグインに届きます。それまでに同じチャンクについて行われた呼び出しは、求められた最も低いセクションから最も高いセクションまでをまとめて一度に送信されます。光の計算が最初の要求に取りかかった後に求められた分は、その後にもう一度送信されます。クライアントが持っていないチャンクや、いずれかの軸でプレイヤーから 33 を超えて離れたチャンクについては何も送信されません。1,024 個のチャンクが光を待っているときにさらに 1 つ要求すると、`connection_resend` と同じように、クライアントが持つすべてのチャンクが送信されます。ワールドの外のチャンクの場合、または `highest_section` が `lowest_section` より低い場合は `bad_argument`、`PRIORITY_OBSERVE` の場合、またはこのプラグインが `connection_translate` で接続を取得していない場合は `denied`、play 以外と `closed`、`accepted`、認証プロバイダーの呼び出しでは `wrong_phase`、別の接続では `stale_handle` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 434 | 1.38 | net | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
+
+```c
+int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z, int32_t lowest_section, int32_t highest_section);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | このプラグインが取得した現在の接続。 |
+| `chunk_x` | `i32` | チャンクの X 座標。ブロックの X を 16 で割って切り下げた値です。 |
+| `chunk_z` | `i32` | チャンクの Z 座標。 |
+| `lowest_section` | `i32` | 最も低いセクションの Y 座標。ブロックの Y を 16 で割って切り下げた値です。ワールドのすぐ下のセクションにも光があり、それより下は省かれます。 |
+| `highest_section` | `i32` | 最も高いセクションの Y 座標。ワールドのすぐ上のセクションにも光があり、それより上は省かれます。 |
+
+成功時は 0 を返します。
+
 ## channel_open
 
 プレイ中のカスタムペイロードチャンネルを、呼び出しが終わったあとにいつでも開きます。`channel_register` のものと違い、いくつのプラグインでも同時に開けます。今ゲームにいるクライアントにも、あとから参加するクライアントにも `minecraft:register` で知らせ、クライアントがそこに送ったものは `client_payload` を発火します。無効化または再読み込みされたプラグインのチャンネルは手放されます。読み込み時にプラグインが登録したチャンネル、`minecraft:register`、`minecraft:unregister`、Velocity のものは `conflict` です。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 504 | 1.37 | global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
+| 504 | 1.42 | global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -650,7 +672,7 @@ int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 505 | 1.37 | global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
+| 505 | 1.42 | global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -668,7 +690,7 @@ int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.37 | region, global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
+| 506 | 1.42 | region, global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -688,7 +710,7 @@ int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 642 | 1.37 | region, global, net, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 642 | 1.42 | region, global, net, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
@@ -706,7 +728,7 @@ int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 643 | 1.37 | region, global, net, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 643 | 1.42 | region, global, net, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
@@ -726,7 +748,7 @@ int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 644 | 1.37 | net, region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 644 | 1.42 | net, region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -744,7 +766,7 @@ int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* o
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 663 | 1.37 | global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
+| 663 | 1.42 | global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);

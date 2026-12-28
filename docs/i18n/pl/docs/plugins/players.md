@@ -236,7 +236,7 @@ Wtyczka otrzymuje uprawnienie `session_op`, jeśli poprosi o nie w manifeście, 
 
 ## Tablica wyników, listy i ustawienia {#the-scoreboard-the-lists-and-the-settings}
 
-Wymagają one manifestu z API 1.37. Zmiany następują po powrocie z wywołania, a odczyty nie pokazują ich wcześniej. Zmieniać może tylko instancja globalna, a `access_read` i `server_settings` działają też w regionie.
+Wymagają one manifestu z API 1.42. Zmiany następują po powrocie z wywołania, a odczyty nie pokazują ich wcześniej. Zmieniać może tylko instancja globalna, a `access_read` i `server_settings` działają też w regionie.
 
 | Wywołanie | Działanie | Błędy |
 | --- | --- | --- |

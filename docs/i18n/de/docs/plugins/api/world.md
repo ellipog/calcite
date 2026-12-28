@@ -476,7 +476,7 @@ Ergebnis: `bytes`. Im Little-Endian-Format folgen die `i64`-Startnummer für den
 
 ## world_guards_set
 
-Ersetzt die Schutzbereiche dieses Plugins in einer Welt. Auf jedem Thread, der die Welt aktualisiert, setzt der Server die Verbote selbst durch, ohne das Plugin aufzurufen. Das gilt auch, wenn ein Fehler oder eine Budgetüberschreitung das Plugin deaktiviert. Die Bereiche gelten ab dem nächsten Tick, bis sie ersetzt werden oder das Plugin entladen wird. Sie überstehen ein Neuladen und einen Neustart, werden mit der Welt gespeichert und sind schon vor dem ersten Tick wirksam. Bei fehlendem Plugin warten sie auf dessen Rückkehr. Unter den Bereichen eines Plugins entscheidet für jede Ursache die Regel mit der höchsten Priorität. Bei Gleichstand hat ein Verbot Vorrang. Kein Plugin kann das Verbot eines anderen aufheben. Für Blockänderungen gelten folgende Ursachencodes. 2 Änderungen durch ein anderes Plugin, 3 Änderungen durch Befehle, 4 TNT, 5 Creeper, 6 Feuerbälle, 7 Wither, 8 andere Explosionen, 9 Feuerausbreitung, 10 Verbrennen von Blöcken, 11 Entzündung durch Lava, 12 Blitzschlag, 13 Wasser, 14 Lava, 15 Umwandlung von Lava oder Wasser in Stein oder Eis, 16 Kolben, 17 fallende Blöcke, 18 Werfer, 20 Mobs, 21 Wachstum auch durch Knochenmehl, 22 Ausbreitung von Gras, Pilzen und Sculk, 23 Absterben von Laub, Korallen, Gras und Nylium, 24 Bildung von Schnee und Eis, 25 Schmelzen von Schnee und Eis, 26 Austrocknen von Ackerboden und 27 Verwitterung von Kupfer. Vier weitere Codes betreffen andere Vorgänge. 32 steht für Schaden zwischen Spielern, wenn mindestens einer im Bereich ist, 33 für natürliches Spawnen von Mobs oder Spawnen durch Spawner, 34 für jeglichen Schaden an Spielern und 35 für Schäden durch Geschosse, Mobs oder Explosionen an Rahmen, Gemälden, Rüstungsständern, Fahrzeugen und Enderkristallen. Bei den folgenden Spieleraktionen gelten Verbote nur für Nichtmitglieder. 36 Abbau von Blöcken und Entfernen hängender Entitäten, Rüstungsständer und Fahrzeuge, 37 Platzieren oder Ändern dieser Objekte, 38 Benutzen von Türen, Knöpfen, Hebeln, Betten und Arbeitsstationen, 39 Öffnen von Behältern, wobei Bücher auf Lesepulten lesbar bleiben, 40 Interaktion mit Mobs und Fahrzeugen, 41 Verletzen von Tieren, 42 Verletzen von Monstern, 43 Zertreten von Ackerboden, Schildkröteneiern und Eis, 44 Auslösen von Druckplatten, Stolperdrähten und großen Tropfblättern, 45 Betreten und 46 Verlassen des Bereichs zu Fuß, reitend, durch ein Portal oder durch ein anderes Plugin, 47 Fallenlassen und 48 Aufheben von Gegenständen sowie 49 Teleportation mit Enderperle oder Chorusfrucht aus dem Bereich oder in ihn hinein. Auch 53 gilt nur für Nichtmitglieder und erfasst die Ankunft per Teleportbefehl, beim Beitritt oder beim Respawn. Wer dort beitreten oder respawnen würde, landet am Weltspawn, selbst wenn dort ebenfalls ein Verbot gilt. Schüsse eines Spielers auf Blöcke werden ihm auch nach seinem Weggang zugerechnet. Dasselbe gilt, wenn sein Reittier oder Fahrzeug einen Auslöser aus 44 aktiviert. Schüsse von Werfern oder Mobs und fallengelassene Gegenstände werden niemandem zugerechnet. Mitglieder sind auch von 2 und 3 ausgenommen. Eigene Schutzbereiche schränken das Plugin selbst nie ein. Die übrigen Codes gelten auch für Mitglieder. 50 Fallschaden an Spielern, 51 Schaden durch Mobs an Spielern, 52 Spawnen von Monstern, wo andere Mobs spawnen dürfen, 54 Heilung durch Nahrung oder im Schwierigkeitsgrad Friedlich und 55 Zunahme des Hungers. Sowohl 2 als auch 3 erfassen das Hinzufügen, Bewegen, Verletzen und Entfernen von Entitäten außer Spielern sowie Änderungen an ihren Daten und Gegenständen. Eine verhinderte Explosion verschont im Bereich auch Rahmen, Gemälde, Rüstungsständer, Fahrzeuge und fallengelassene Gegenstände. Fehlerhafte Bereiche, zu lange Anzeigetexte oder andere Ursachencodes liefern `bad_argument`.
+Ersetzt die Schutzbereiche dieses Plugins in einer Welt. Auf jedem Thread, der die Welt aktualisiert, setzt der Server die Verbote selbst durch, ohne das Plugin aufzurufen. Das gilt auch, wenn ein Fehler oder eine Budgetüberschreitung das Plugin deaktiviert. Die Bereiche gelten ab dem nächsten Tick, bis sie ersetzt werden oder das Plugin entladen wird. Sie überstehen ein Neuladen und einen Neustart, werden mit der Welt gespeichert und sind schon vor dem ersten Tick wirksam. Bei fehlendem Plugin warten sie auf dessen Rückkehr. Unter den Bereichen eines Plugins entscheidet für jede Ursache die Regel mit der höchsten Priorität. Bei Gleichstand hat ein Verbot Vorrang. Kein Plugin kann das Verbot eines anderen aufheben. Für Blockänderungen gelten folgende Ursachencodes. 2 Änderungen durch ein anderes Plugin, 3 Änderungen durch Befehle, 4 TNT, 5 Creeper, 6 Feuerbälle, 7 Wither, 8 andere Explosionen, 9 Feuerausbreitung, 10 Verbrennen von Blöcken, 11 Entzündung durch Lava, 12 Blitzschlag, 13 Wasser, 14 Lava, 15 Umwandlung von Lava oder Wasser in Stein oder Eis, 16 Kolben, 17 fallende Blöcke, 18 Werfer, 20 Mobs, 21 Wachstum auch durch Knochenmehl, 22 Ausbreitung von Gras, Pilzen und Sculk, 23 Absterben von Laub, Korallen, Gras und Nylium, 24 Bildung von Schnee und Eis, 25 Schmelzen von Schnee und Eis, 26 Austrocknen von Ackerboden und 27 Verwitterung von Kupfer. Vier weitere Codes betreffen andere Vorgänge. 32 steht für Schaden zwischen Spielern, wenn mindestens einer im Bereich ist, 33 für natürliches Spawnen von Mobs oder Spawnen durch Spawner, 34 für jeglichen Schaden an Spielern und 35 für Schäden durch Geschosse, Mobs oder Explosionen an Rahmen, Gemälden, Rüstungsständern, Fahrzeugen und Enderkristallen. Bei den folgenden Spieleraktionen gelten Verbote nur für Nichtmitglieder. 36 Abbau von Blöcken und Entfernen hängender Entitäten, Rüstungsständer und Fahrzeuge, 37 Platzieren oder Ändern dieser Objekte, 38 Benutzen von Türen, Knöpfen, Hebeln, Betten und Arbeitsstationen, 39 Öffnen von Behältern, wobei Bücher auf Lesepulten lesbar bleiben, 40 Interaktion mit Mobs und Fahrzeugen, 41 Verletzen von Tieren, 42 Verletzen von Monstern, 43 Zertreten von Ackerboden, Schildkröteneiern und Eis, 44 Auslösen von Druckplatten, Stolperdrähten und großen Tropfblättern, 45 Betreten und 46 Verlassen des Bereichs zu Fuß, reitend, durch ein Portal oder durch ein anderes Plugin, 47 Fallenlassen und 48 Aufheben von Gegenständen sowie 49 Teleportation mit Enderperle oder Chorusfrucht aus dem Bereich oder in ihn hinein. Auch 53 gilt nur für Nichtmitglieder und erfasst die Ankunft per Teleportbefehl, beim Beitritt oder beim Respawn. Wer dort beitreten oder respawnen würde, landet am Weltspawn, selbst wenn dort ebenfalls ein Verbot gilt. Schüsse eines Spielers auf Blöcke werden ihm auch nach seinem Weggang zugerechnet. Dasselbe gilt, wenn sein Reittier oder Fahrzeug einen Auslöser aus 44 aktiviert. Schüsse von Werfern oder Mobs und fallengelassene Gegenstände werden niemandem zugerechnet. Mitglieder sind auch von 2 und 3 ausgenommen. Eigene Schutzbereiche schränken das Plugin selbst nie ein. Die übrigen Codes gelten auch für Mitglieder. 50 Fallschaden an Spielern, 51 Schaden durch Mobs an Spielern, 52 Spawnen von Monstern, wo andere Mobs spawnen dürfen, 54 Heilung durch Nahrung oder im Schwierigkeitsgrad Friedlich und 55 Zunahme des Hungers. Sowohl 2 als auch 3 erfassen das Hinzufügen, Bewegen, Verletzen und Entfernen von Entitäten außer Spielern sowie Änderungen an ihren Daten und Gegenständen. Eine verhinderte Explosion verschont im Bereich auch Rahmen, Gemälde, Rüstungsständer, Fahrzeuge und fallengelassene Gegenstände. Ein Bereich mit einer Typenliste legt alles nur für diese Typen oder für alle außer diesen fest und überlässt den Rest den Bereichen darunter. Er darf folgende Codes nennen. Bei 4 bis 8 zählt die explodierende Entität, die es bei einem Bett oder Seelenanker nicht gibt, bei 20 der Mob, bei 21, 22, 23 und 25 der Block, der wächst, sich ausbreitet, abstirbt oder schmilzt, oder was an seiner Stelle entsteht, bei 24 das, was sich bildet, bei 33 und 52 der Mob, bei 35 und 40 bis 42 die Entität und bei 36 der abgebaute Block oder die entfernte Entität. Bei 37 zählt der platzierte oder geänderte Block, die platzierte oder geänderte Entität oder der benutzte Gegenstand, sofern er eine Rolle spielt. Beim Einstellen eines Verstärkers, beim Pflücken von Beeren und beim Drehen des Inhalts eines Rahmens spielt er keine. Bei 38, 39, 43 und 44 zählt der Block oder die geöffnete Entität und bei 49 der Gegenstand. Ein Name gilt in jeder Registry, die ihn enthält. Ein nirgends vorhandener Name betrifft nichts. Ein Tag umfasst auch nach `/reload` seinen jeweils aktuellen Inhalt. Bereiche mit derselben Nummer gelten für alles, was von außen kommt, als ein Ort. Fehlerhafte Bereiche, zu lange Anzeigetexte oder Listen und andere Ursachencodes liefern `bad_argument`, ebenso Codes ohne Bezug zu einem Typ in einem Bereich mit Typenliste. Eine Nachricht als Textkomponente schlägt wie bei `player_send` fehl. Bytes, die kein NBT sind, liefern `bad_layout`, NBT-Daten, die keine Komponente bilden, `bad_argument`, und solange der Server noch keine Komponente lesen kann, lautet das Ergebnis `wrong_phase`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -489,7 +489,7 @@ int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t*
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Die Welt. |
-| `boxes` | `bytes` | Little-Endian-Format mit höchstens 65,536 Schutzbereichen und 8 MiB. Eine leere Liste hebt den Schutz auf. Zuerst folgen die Anzahlen der Bereiche, Gruppen, Eckpunkte und Nachrichten (je `u32`), die von allen Verboten ausgenommene Gruppe (`u32`) und die Anzahl der Mob-Listen (`u32`). Jeder Bereich belegt anschließend 80 Bytes. Auf die kleinsten x-, y- und z-Werte (`i32`) und die größten x-, y- und z-Werte (`i32`), jeweils einschließlich, folgen Priorität (`i32`), Mitgliedergruppe (`u32`), Index des ersten Eckpunkts des begrenzenden Polygons (`u32`) und Anzahl der Eckpunkte (`u32`, 3 bis 1,024 oder 0 für den ganzen Quader). Danach kommen die Nachricht bei Ablehnung (`u32`), die `u32`-Kennung für `player_boxes_changed` oder 0 und drei `u64`-Masken mit je einem Bit pro Ursache (`1 << cause`). Die Masken stehen der Reihe nach für verbotene, erlaubte und nur bei Ursprung außerhalb des Bereichs verbotene Ursachen. Die letzte Maske darf weder 2 noch 3 noch Werte ab 36 enthalten. Es folgen die `u32`-Liste der Mobs für 33 und 52 oder 0 für alle sowie 4 Nullbytes. Anschließend folgen die Gruppen mit je einer `u32`-Anzahl, 4 Nullbytes und den Spieler-UUIDs als je zwei `i64`-Werte, die Eckpunkte mit x und z als `i32`-Werten, die Nachrichten mit `u32`-Länge und UTF-8-Daten (höchstens 65,535 Bytes in Modified UTF-8) und die Mob-Listen mit `u32`-Anzahl und Entitätstyp-IDs im Nachrichtenformat. Gruppen, Nachrichten und Listen werden ab 1 gezählt. 0 steht für keinen Eintrag. |
+| `boxes` | `bytes` | Little-Endian-Format mit höchstens 65.536 Schutzbereichen und 8 MiB. Eine leere Liste hebt den Schutz auf. Zuerst folgen die Anzahlen der Bereiche, Gruppen, Eckpunkte und Nachrichten (je `u32`), die von allen Verboten ausgenommene Gruppe (`u32`) und die Anzahl der Listen (`u32`). Jeder Bereich belegt anschließend 80 Bytes. Auf die kleinsten x-, y- und z-Werte (`i32`) und die größten x-, y- und z-Werte (`i32`), jeweils einschließlich, folgen Priorität (`i32`), Mitgliedergruppe (`u32`), Index des ersten Eckpunkts des begrenzenden Polygons (`u32`) und Anzahl der Eckpunkte (`u32`, 3 bis 1.024 oder 0 für den ganzen Quader). Danach kommen die Nachricht bei Ablehnung (`u32`), die `u32`-Kennung für `player_boxes_changed` oder 0 und drei `u64`-Masken mit je einem Bit pro Ursache (`1 << cause`). Die Masken stehen der Reihe nach für verbotene, erlaubte und nur bei Ursprung außerhalb des Bereichs verbotene Ursachen. Die letzte Maske darf weder 2 noch 3 noch Werte ab 36 enthalten. Es folgen die `u32`-Liste der Mobs für 33 und 52 oder 0 für alle, die `u16`-Liste der Typen, für die alle Festlegungen des Bereichs gelten, und die `u16`-Nummer der Bereiche, mit denen er einen Ort bildet, oder 0. Die Typenliste muss eine der ersten 4.096 sein. Addiere 32.768 für alle außer diesen Typen oder gib 0 für alles an. Vor 1.40 standen anstelle dieser beiden Werte 4 Nullbytes. Anschließend folgen die Gruppen mit je einer `u32`-Anzahl, 4 Nullbytes und den Spieler-UUIDs als je zwei `i64`-Werte, die Eckpunkte mit x und z als `i32`-Werten, die Nachrichten mit `u32`-Länge und UTF-8-Daten (höchstens 65.535 Bytes in Modified UTF-8) und die Listen mit `u32`-Anzahl und IDs im Nachrichtenformat. Seit 1.40 kann eine Nachricht bei gesetztem höchstem Bit der Länge stattdessen aus höchstens 64 KiB NBT-Daten einer Textkomponente bestehen, wie `player_send` sie entgegennimmt. Listen für Mobs enthalten Entitätstypen, Listen für Typen Blöcke, Entitätstypen und Gegenstände oder nach einem `#` deren Tags. Verwende `types`, um eigene Mobs eines Plugins vor Angriffen durch Spieler zu schützen. Wie in 1.0 schützen Bereiche ohne `types` Objekte mit `pickable` über `ACT_BREAK` und `ACT_PLACED_HURT` weiterhin vor direkten Treffern und Projektilen. Tags und Namen wie `:bat` gelten nur in `types`. Die alte Liste `mobs` nimmt weiterhin Entitätstyp-IDs nur für das Spawnen entgegen. Zum Limit von 65.536 Namen pro Aufruf zählen nur Listen, die `types` verwendet. Jede gemeinsam genutzte Liste zählt einmal. Gruppen, Nachrichten und Listen werden ab 1 gezählt. 0 steht für keinen Eintrag. |
 
 Gibt bei Erfolg 0 zurück.
 
@@ -592,7 +592,7 @@ int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* pa
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Die Welt. |
-| `particle` | `bytes` | Ein unbenanntes binäres NBT-Compound mit `type` und den Optionen des Typs wie bei `/particle`. Seit 1.37 auch `speeds`, drei Floats für die Achsen anstelle von `speed`, und `randomization` mit `default`, `alternative` oder `alternative_with_speed`. |
+| `particle` | `bytes` | Ein unbenanntes binäres NBT-Compound mit `type` und den Optionen des Typs wie bei `/particle`. Seit 1.42 auch `speeds`, drei Floats für die Achsen anstelle von `speed`, und `randomization` mit `default`, `alternative` oder `alternative_with_speed`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Der Mittelpunkt. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Die Streuung entlang jeder Achse. |
 | `count` | `i32` | Die Anzahl. Bei 0 bewegt sich ein einzelnes Partikel in Richtung `spread` mit der Geschwindigkeit `speed`. |
@@ -720,13 +720,32 @@ int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* 
 
 Ergebnis: `str`. `true`, `false` oder eine ganze Zahl wie in der Ausgabe von `/gamerule`.
 
+## world_guards_read
+
+Die Schutzbereiche dieses Plugins in einer Welt, etwa die nach einem Neustart noch vorhandenen. Der Aufruf liefert den aktuell gültigen Stand, also nicht das, was derselbe Aufruf gesetzt hat, und niemals die Bereiche eines anderen Plugins. Zusammengesetzt kannst du die Seiten unverändert an `world_guards_set` übergeben. Die Bereiche kommen nach absteigender Priorität und sonst in der ursprünglichen Reihenfolge, die Mitglieder jeder Gruppe nach UUID sortiert und Namen mit ihrem Namensraum. Ein Plugin ohne Bereiche in dieser Welt erhält Daten mit null Bereichen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 437 | 1.40 | region, global, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_guards_read(uint64_t ctx, uint64_t world, int64_t from, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `from` | `i64` | Anzahl der zu überspringenden Bytes, zuerst 0 und danach so viele, wie bereits gelesen wurden. Lies alle Seiten in einem Aufruf, da jede den zu diesem Zeitpunkt gültigen Stand wiedergibt. |
+
+Ergebnis: `bytes`. Im Little-Endian-Format folgen die `i64`-Gesamtzahl der Bytes und danach bis zu 1 MiB davon ab `from` im Format von `world_guards_set`. Hinter dem Ende folgen keine Daten.
+
 ## world_look
 
 Liest einen Teil einer geladenen Welt, einschließlich dessen, was dieser Aufruf und die davor an ihr geändert haben. `time` hat `clock`, die Uhr, nach der sie geht, falls sie eine hat, `time`, deren Ticks oder 0 ohne eine, `paused`, wenn sie steht, `rate`, wie schnell sie läuft, `game_time`, `fixed`, wenn der Tag stillsteht, und `bright`, wenn der Himmel so hell ist, dass niemand schlafen kann. `weather` hat `raining`, `thundering` und wie viele Ticks das klare Wetter (`clear`), der Regen (`rain`) und das Gewitter (`thunder`) noch dauern. `rules` hat die Spielregeln des Servers, eine Ja-Nein-Regel als Byte. `settings` hat `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, 1, wenn Bauwerke erzeugt werden, `weather`, 1, wenn es regnen kann, sowie `made` und `without`, wie `world_open` sie erhalten hat, oder 0. `spawning` hat `monsters` und `animals`, 1, wenn sie von selbst spawnen, und `limits` und `every`, wie viele es je Spieler geben kann und alle wie viele Ticks weitere kommen, der Reihe nach für `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` und `water_ambient`. `ticks` hat die Tick-`rate` des Servers, ob er `frozen` oder `sprinting` ist, wie viele `steps` und wie viel eines `sprint` noch ausstehen, wie lange die letzten Ticks gedauert haben, `times`, und ihren Durchschnitt `average`, in Nanosekunden. `raids` hat `raids`, jeweils mit der Nummer `raid`, `started`, dem `status`, also `ongoing`, `victory`, `loss` oder `stopped`, `ticks`, `omen`, wie viele der `waves` gekommen sind (`spawned`), `pos`, den UUIDs der `heroes`, den Handles der `raiders` und deren `health` zusammen. `battle` hat in einer Welt mit Drachenkampf `killed`, `previously_killed`, die UUID des `dragon`, wo das Ausgangsportal `portal` ist, die `stage` seiner Rückkehr, 0 bis 4, wie viele `gateways` noch kommen, und die UUIDs der `crystals`, die ihn zurückbringen. Beide haben eine `bar`, die Bossleiste auf den Bildschirmen der Spieler: `title`, `color` und `style`, je eine Zahl, `flags`, 1 zum Verdunkeln des Himmels, 2 für Musik und 4 für Nebel, zusammengezählt, `visible`, `progress` und die UUIDs der `players`, die sie sehen. `border` hat `damage` für jeden Block jenseits von `buffer`, `warning_distance` und `warning_time` in Ticks. `spawn` hat `pos`, `yaw` und `pitch` oder nur `height`, das Y, auf das ihr Generator ihn legen würde, wenn die Welt keinen bekommen hat. `spawn` sagt mit `first` auch, ob Spieler zuerst in diese Welt kommen. `generator` hat `stem`, `type` und `generator` der Welt, wie eine Dimension in einem Datenpaket sie hat, `seed`, `structures` und `server`, 1 für eine Welt, die der Server von selbst erstellt. `chunks` hat die geladenen Chunks (`loaded`) und die dauerhaft geladenen (`forced`), gepackt als `x & 0xFFFFFFFF | z << 32`. Liefert `bad_argument` für einen anderen Teil.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 585 | 1.37 | server | keine | `core` | versionsunabhängig |
+| 585 | 1.42 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -745,7 +764,7 @@ Ergebnis: `bytes`. Der Teil als NBT-Compound.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 586 | 1.37 | server | `world_write` | `core` | versionsunabhängig |
+| 586 | 1.42 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
@@ -764,7 +783,7 @@ Was ein Merkmal, etwa ein Baum, an einer Stelle setzen würde, ohne es zu setzen
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 587 | 1.37 | server | keine | `core` | versionsunabhängig |
+| 587 | 1.42 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
@@ -785,7 +804,7 @@ Liest einen Teil des jetzigen Stands eines Chunks, ohne ihn zu laden. `state` en
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 588 | 1.37 | server | keine | `core` | versionsunabhängig |
+| 588 | 1.42 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -806,7 +825,7 @@ Die Blöcke, die Biome oder das Licht eines ganzen geladenen Chunks in einem Auf
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 589 | 1.37 | server | keine | `core` | versionsunabhängig |
+| 589 | 1.42 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
@@ -827,7 +846,7 @@ Ergebnis: `bytes`. Die Abschnitte des Chunks, von unten beginnend. Jeder beginnt
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 591 | 1.37 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+| 591 | 1.42 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -846,7 +865,7 @@ Schließt eine von einem Plugin geöffnete Welt, während der Aufruf wartet. Mit
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 592 | 1.37 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+| 592 | 1.42 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
@@ -865,7 +884,7 @@ Der nächste auf dieses Plugin wartende Chunk einer Welt, die es mit `made` geö
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 593 | 1.37 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+| 593 | 1.42 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -879,7 +898,7 @@ Gibt einem Chunk, den `terrain_next` geliefert hat, seine Blöcke und Biome und 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 594 | 1.37 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+| 594 | 1.42 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
@@ -900,7 +919,7 @@ Was eine Beutetabelle ergibt, ausgelost mit einem Zufallszustand des Plugins, oh
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 595 | 1.37 | server | keine | `core` | versionsunabhängig |
+| 595 | 1.42 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
@@ -919,7 +938,7 @@ Liest eine Bauwerksvorlage so, wie ihre Datei sie enthält: eine aus den Datenpa
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 596 | 1.37 | server | keine | `core` | versionsunabhängig |
+| 596 | 1.42 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -937,7 +956,7 @@ Was eine Bauwerksvorlage an einer Stelle setzen würde, ohne es zu setzen. Nicht
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 597 | 1.37 | server | keine | `core` | versionsunabhängig |
+| 597 | 1.42 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
@@ -956,7 +975,7 @@ Liest einen Teil einer Karte. `view` enthält die Mitte `x` und `z`, `scale`, 0 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 598 | 1.37 | server | keine | `core` | versionsunabhängig |
+| 598 | 1.42 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -975,7 +994,7 @@ Erstellt oder ändert sofort eine Karte. Liefert `not_found` für eine unbekannt
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 599 | 1.37 | server | `world_write` | `core` | versionsunabhängig |
+| 599 | 1.42 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
@@ -993,7 +1012,7 @@ Was ein an einer Stelle erzeugtes Bauwerk in einem Chunk setzen würde, ohne es 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 624 | 1.37 | server | keine | `core` | versionsunabhängig |
+| 624 | 1.42 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -1015,7 +1034,7 @@ Ein Teil einer Welt, den eine ältere Minecraft-Version gespeichert hat, in der 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 625 | 1.37 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+| 625 | 1.42 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -1035,7 +1054,7 @@ Lädt vor der Rückkehr mehrere Chunks, wie `chunk_load` einen lädt, und erstel
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 626 | 1.37 | server | `world_write` | `core` | versionsunabhängig |
+| 626 | 1.42 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
@@ -1054,7 +1073,7 @@ Verschiebt das Verzeichnis einer nicht geöffneten Welt in das Datenverzeichnis 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 665 | 1.37 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+| 665 | 1.42 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
@@ -1073,7 +1092,7 @@ Löscht den Ordner einer nicht offenen Welt, während der Aufruf wartet. Der Nam
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 682 | 1.37 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+| 682 | 1.42 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -1091,7 +1110,7 @@ Kopiert den Ordner einer Welt unter einen neuen Namen, während der Aufruf warte
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 683 | 1.37 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+| 683 | 1.42 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);

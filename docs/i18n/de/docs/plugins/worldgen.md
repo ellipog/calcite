@@ -153,6 +153,6 @@ Beim Platzieren eines Features stehen dir folgende Funktionen zur Verfügung.
 | `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | Die Blockzustände eines Quaders als `u32` im Little-Endian-Format, sortiert nach Y, dann Z, dann X. Wo das Feature nicht schreiben darf, steht der größte mögliche `u32`-Wert. | `bad_argument` bei einer Kantenlänge von mehr als 33 Blöcken. |
 | `worldgen_blocks_write(blocks)` | Kein Rückgabewert. Setzt Blöcke wie bei der Erzplatzierung. Höhenkarten und Nachbarblöcke bleiben unverändert. Es entstehen keine Blockentitäten. | Eine Zeile pro Block mit X, Y, Z und dem Zustand. `out_of_region` an Stellen, an denen das Feature nicht schreiben darf. |
 
-`world_name` kannst du bei der Weltgenerierung auch für die in `StageInfo` angegebene Welt aufrufen.
+`world_name` kannst du bei der Weltgenerierung auch für die in `StageInfo` angegebene Welt aufrufen. Dasselbe gilt für `block_info` und `block_shape` aus [Eigenschaften eines Blocks](worlds-and-blocks.md#what-a-block-is-like). In `init` und `shutdown` liefern diese beiden jedoch `wrong_phase`.
 
 Referenz zu [worldgen](api/worldgen.md) und den [Providern `"worldgen"` und `"feature"`](api/providers.md).

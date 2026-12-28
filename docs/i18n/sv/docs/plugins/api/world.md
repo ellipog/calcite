@@ -476,7 +476,7 @@ Resultat: `bytes`. Little-endian: `i64`-numret att läsa vidare från, `i64`-num
 
 ## world_guards_set
 
-Ersätter boxarna i en värld som denna plugin skyddar. Servern nekar själv det en box förbjuder, utan att anropa pluginen, på varje tråd som kör världen, och fortsätter om pluginen stängs av efter ett fel eller av sin budget. Boxarna gäller från nästa tick tills de ersätts eller pluginen laddas ur. En omladdning behåller dem, och det gör en omstart också: de sparas med världen och gäller före dess första tick. Boxarna för en plugin som inte är där väntar på den. Bland en plugins boxar avgör den med högst prioritet som säger något om en orsak, och ett nekande vinner vid lika; ingen box kan tillåta det en annan plugins box nekar. Orsakerna en box kan nämna är 2 det en annan plugin ändrar, 3 det ett kommando ändrar, 4 TNT, 5 creepers, 6 eldklot, 7 wither, 8 andra explosioner, 9 eld som sprider sig, 10 eld som bränner bort block, 11 lava som tänder eld, 12 blixtar, 13 vatten, 14 lava, 15 lava eller vatten som blir sten eller is, 16 kolvar, 17 fallande block, 18 utskjutare, 20 mobbar, 21 växt, även med benmjöl, 22 gräs, svamp och sculk som sprider sig, 23 löv, koraller, gräs och nylium som dör, 24 snö och is som bildas, 25 snö och is som smälter, 26 åkerjord som torkar och 27 koppar som ärgas. Fyra till är inte blockändringar: 32 en spelare som skadar en annan när någon av dem är i boxen, 33 mobbar som uppstår av sig själva eller från en mobbskapare, 34 all skada på en spelare och 35 ramar, tavlor, rustningsställ, farkoster och End-kristaller som skadas av en projektil, en mobb eller en explosion. Resten är det spelare gör, som en box nekar alla utom sina medlemmar: 36 att förstöra block, det som hänger, ställ och farkoster, 37 att placera eller ändra dem, 38 att använda dörrar, knappar, spakar, sängar och arbetsbänkar, 39 att öppna det som rymmer föremål, fast boken på en läspulpet får läsas, 40 att använda mobbar och farkoster, 41 att skada djur, 42 att skada monster, 43 att trampa sönder åkerjord, sköldpaddsägg och is, 44 tryckplattor, snubbeltrådar och stora droppblad, 45 att gå in i boxen och 46 ut ur den, till fots, ridande, genom en portal eller flyttad av en annan plugin, 47 att släppa föremål, 48 att plocka upp dem och 49 en enderpärla eller körfrukt därifrån eller dit. Detsamma gäller 53, att komma till boxen med ett kommandos teleportering, genom att ansluta eller genom att återuppstå. Den som skulle ansluta eller återuppstå där hamnar vid världens startpunkt, även om en box nekar det också. En spelares skott mot ett block räknas som spelarens egen handling, även när spelaren har lämnat, och det gäller också när det spelaren rider på går över något av 44. Skott från en utskjutare eller en mobb och släppta föremål är ingens. Medlemmar slipper också 2 och 3, och ingen box stoppar sin egen plugin. De sista är 50 en spelare som skadas av ett fall, 51 en spelare som skadas av en mobb, 52 monster som uppstår där andra mobbar får, 54 att läka av mat eller i fridfullt läge och 55 att bli hungrig, de två sista även för medlemmar. Både 2 och 3 omfattar att lägga till, flytta, skada och ta bort andra entiteter än spelare, och att ändra deras data och föremål. En explosion som en box nekar skonar också ramarna, tavlorna, ställen, farkosterna och föremålen på marken i den. Returnerar `bad_argument` för en felformad box, ett meddelande som är för långt för att visas eller någon annan orsak.
+Ersätter boxarna i en värld som denna plugin skyddar. Servern nekar själv det en box förbjuder, utan att anropa pluginen, på varje tråd som kör världen, och fortsätter om pluginen stängs av efter ett fel eller av sin budget. Boxarna gäller från nästa tick tills de ersätts eller pluginen laddas ur. En omladdning behåller dem, och det gör en omstart också: de sparas med världen och gäller före dess första tick. Boxarna för en plugin som inte är där väntar på den. Bland en plugins boxar avgör den med högst prioritet som säger något om en orsak, och ett nekande vinner vid lika; ingen box kan tillåta det en annan plugins box nekar. Orsakerna en box kan nämna är 2 det en annan plugin ändrar, 3 det ett kommando ändrar, 4 TNT, 5 creepers, 6 eldklot, 7 wither, 8 andra explosioner, 9 eld som sprider sig, 10 eld som bränner bort block, 11 lava som tänder eld, 12 blixtar, 13 vatten, 14 lava, 15 lava eller vatten som blir sten eller is, 16 kolvar, 17 fallande block, 18 utskjutare, 20 mobbar, 21 växt, även med benmjöl, 22 gräs, svamp och sculk som sprider sig, 23 löv, koraller, gräs och nylium som dör, 24 snö och is som bildas, 25 snö och is som smälter, 26 åkerjord som torkar och 27 koppar som ärgas. Fyra till är inte blockändringar: 32 en spelare som skadar en annan när någon av dem är i boxen, 33 mobbar som uppstår av sig själva eller från en mobbskapare, 34 all skada på en spelare och 35 ramar, tavlor, rustningsställ, farkoster och End-kristaller som skadas av en projektil, en mobb eller en explosion. Resten är det spelare gör, som en box nekar alla utom sina medlemmar: 36 att förstöra block, det som hänger, ställ och farkoster, 37 att placera eller ändra dem, 38 att använda dörrar, knappar, spakar, sängar och arbetsbänkar, 39 att öppna det som rymmer föremål, fast boken på en läspulpet får läsas, 40 att använda mobbar och farkoster, 41 att skada djur, 42 att skada monster, 43 att trampa sönder åkerjord, sköldpaddsägg och is, 44 tryckplattor, snubbeltrådar och stora droppblad, 45 att gå in i boxen och 46 ut ur den, till fots, ridande, genom en portal eller flyttad av en annan plugin, 47 att släppa föremål, 48 att plocka upp dem och 49 en enderpärla eller körfrukt därifrån eller dit. Detsamma gäller 53, att komma till boxen med ett kommandos teleportering, genom att ansluta eller genom att återuppstå. Den som skulle ansluta eller återuppstå där hamnar vid världens startpunkt, även om en box nekar det också. En spelares skott mot ett block räknas som spelarens egen handling, även när spelaren har lämnat, och det gäller också när det spelaren rider på går över något av 44. Skott från en utskjutare eller en mobb och släppta föremål är ingens. Medlemmar slipper också 2 och 3, och ingen box stoppar sin egen plugin. De sista är 50 en spelare som skadas av ett fall, 51 en spelare som skadas av en mobb, 52 monster som uppstår där andra mobbar får, 54 att läka av mat eller i fridfullt läge och 55 att bli hungrig, de två sista även för medlemmar. Både 2 och 3 omfattar att lägga till, flytta, skada och ta bort andra entiteter än spelare, och att ändra deras data och föremål. En explosion som en box nekar skonar också ramarna, tavlorna, ställen, farkosterna och föremålen på marken i den. Allt som en box med en lista över typer säger gäller bara dem, eller allt utom dem, och resten lämnar den till boxarna under. Den får nämna 4 till 8, om entiteten som exploderar, som sängar och återuppståndelseankare inte har; 20, om mobben; 21, 22, 23 och 25, om blocket som växer, sprider sig, dör eller smälter, eller det som dess plats blir till; 24, om det som bildas; 33 och 52, om mobben; 35 och 40 till 42, om entiteten; 36, om blocket eller entiteten som förstörs; 37, om blocket som placeras eller ändras, entiteten som sätts upp eller ändras, eller föremålet som används där det har någon del i det, vilket det inte har när man ställer en repeterare, plockar bär eller vrider det som är i en ram; 38, 39, 43 och 44, om blocket, eller entiteten som öppnas; och 49, om föremålet. Ett namn gäller i alla register som har det, ett som inget av dem har gäller inget, och en tagg står för det den innehåller, även efter `/reload`. Boxar med samma nummer är en enda plats för det som kommer utifrån. Returnerar `bad_argument` för en felformad box, ett meddelande som är för långt för att visas, listor som är längre än de får vara eller någon annan orsak, och för en orsak som inte handlar om någon typ i en box med en lista över typer. Ett meddelande som är en textkomponent misslyckas som `player_send` gör: med `bad_layout` för byte som inte är NBT, `bad_argument` för en som inte är en komponent och `wrong_phase` innan servern kan läsa en.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -489,7 +489,7 @@ int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t*
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Världen. |
-| `boxes` | `bytes` | Little-endian, högst 65 536 boxar och 8 MiB, eller inget för att inte skydda något. Först antalen `u32` av boxar, grupper, hörn och meddelanden, gruppen `u32` som ingen box nekar och antalet `u32` mobblistor. Sedan 80 byte per box: lägsta x, y, z `i32`, högsta x, y, z `i32`, båda inne i boxen, prioriteten `i32`, gruppen `u32` av medlemmar, indexet `u32` för första hörnet i polygonen den är skuren till och antalet `u32` hörn, 3 till 1 024, eller 0 för hela boxen, meddelandet `u32` som en nekad spelare får se, märket `u32` som `player_boxes_changed` berättar om, eller 0, och sedan tre `u64`-masker med en bit per orsak, `1 << orsak`: de nekade, de tillåtna och de som nekas bara när de kommer utifrån, som inte kan vara 2, 3, eller 36 eller mer, sedan listan `u32` över mobbarna som boxens 33 och 52 gäller, eller 0 för alla, och 4 nollbyte. Därefter varje grupp, ett antal `u32`, 4 nollbyte och spelarnas UUID:n som två `i64`; varje hörn, x, z `i32`; varje meddelande, en längd `u32` och UTF-8, högst 65 535 byte i Modified UTF-8; och varje mobblista, ett antal `u32` och ID:n för entitetstyper skrivna som meddelandena. Grupper, meddelanden och listor räknas från 1, och 0 är inget. |
+| `boxes` | `bytes` | Little-endian, högst 65 536 boxar och 8 MiB, eller inget för att inte skydda något. Först antalen `u32` av boxar, grupper, hörn och meddelanden, gruppen `u32` som ingen box nekar och antalet `u32` listor. Sedan 80 byte per box: lägsta x, y, z `i32`, högsta x, y, z `i32`, båda inne i boxen, prioriteten `i32`, gruppen `u32` av medlemmar, indexet `u32` för första hörnet i polygonen den är skuren till och antalet `u32` hörn, 3 till 1 024, eller 0 för hela boxen, meddelandet `u32` som en nekad spelare får se, märket `u32` som `player_boxes_changed` berättar om, eller 0, och sedan tre `u64`-masker med en bit per orsak, `1 << orsak`: de nekade, de tillåtna och de som nekas bara när de kommer utifrån, som inte kan vara 2, 3, eller 36 eller mer, sedan listan `u32` över mobbarna som boxens 33 och 52 gäller, eller 0 för alla, listan `u16` över typerna som allt i boxen gäller, en av de första 4 096, plus 32 768 för allt utom dem, eller 0 för allt, och numret `u16` på boxarna som den är en enda plats med, eller 0. De två var 4 nollbyte före 1.40. Därefter varje grupp, ett antal `u32`, 4 nollbyte och spelarnas UUID:n som två `i64`; varje hörn, x, z `i32`; varje meddelande, en längd `u32` och UTF-8, högst 65 535 byte i Modified UTF-8, eller från 1.40, med längdens högsta bit satt, högst 64 KiB av en textkomponents NBT som `player_send` tar den; och varje lista, ett antal `u32` och ID:n skrivna som meddelandena, av entitetstyper för mobbar, och av block, entitetstyper och föremål, eller taggar med dem efter ett `#`, för typer. Använd `types` för att skydda en plugins egna mobbar mot angrepp från spelare. Precis som i 1.0 skyddar boxar utan `types` fortfarande objekt med `pickable` mot direkta slag och projektiler med `ACT_BREAK` och `ACT_PLACED_HURT`. Taggar och namn som `:bat` ger bara träff i `types`. Den gamla listan `mobs` använder fortfarande bara ID:n för entitetstyper när mobbar uppstår. Bara listor som `types` använder räknas mot gränsen på 65 536 namn per anrop, och varje delad lista räknas en gång. Grupper, meddelanden och listor räknas från 1, och 0 är inget. |
 
 Returnerar 0 vid framgång.
 
@@ -592,7 +592,7 @@ int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* pa
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Världen. |
-| `particle` | `bytes` | En namnlös binär NBT-compound: `type` och typens alternativ, som i `/particle`. Från 1.37 även `speeds`, tre flyttal för axlarna i stället för `speed`, och `randomization`, som är `default`, `alternative` eller `alternative_with_speed`. |
+| `particle` | `bytes` | En namnlös binär NBT-compound: `type` och typens alternativ, som i `/particle`. Från 1.42 även `speeds`, tre flyttal för axlarna i stället för `speed`, och `randomization`, som är `default`, `alternative` eller `alternative_with_speed`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Mittpunkten. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Spridningen längs varje axel. |
 | `count` | `i32` | Hur många. Med 0 visas en partikel som rör sig längs `spread` med hastigheten `speed`. |
@@ -720,13 +720,32 @@ int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* 
 
 Resultat: `str`. `true`, `false` eller ett heltal, så som `/gamerule` visar det.
 
+## world_guards_read
+
+Boxarna som den här pluginen skyddar i en värld, till exempel dem den hittar där efter en omstart. Den ger det som gäller nu, alltså inte det som samma anrop har satt, och aldrig en annan plugins. Sätt ihop sidorna, så tar `world_guards_set` dem som de är. Boxarna kommer med högst prioritet först och annars i den ordning de gavs, varje grupps medlemmar efter UUID, och namn med sin namnrymd. En plugin utan några där läser en uppsättning utan boxar.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 437 | 1.40 | region, global, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_guards_read(uint64_t ctx, uint64_t world, int64_t from, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `from` | `i64` | Hur många byte att hoppa över: 0, och sedan lika många som har lästs. Läs alla sidor i ett anrop, eftersom var och en är av boxarna som gäller just då. |
+
+Resultat: `bytes`. Little-endian: antalet byte `i64` som finns totalt, och sedan upp till 1 MiB av dem från `from`, som `world_guards_set` tar dem, och inga efter slutet.
+
 ## world_look
 
 Läser en del av en inläst värld, med det som det här anropet och de före det gjort med den medräknat. `time` har `clock`, klockan den går efter, där den har en, `time`, den klockans tick, eller 0 utan klocka, `paused` där den står still, `rate`, hur fort den går, `game_time`, `fixed` där dagen står still, och `bright` där himlen är så ljus att ingen kan sova. `weather` har `raining`, `thundering` och hur många tick det klara vädret, `clear`, regnet, `rain`, och åskan, `thunder`, varar till. `rules` har serverns spelregler, där av/på-regler är en byte. `settings` har `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, som är 1 där strukturer skapas, `weather`, som är 1 där det kan regna, och `made` och `without` så som `world_open` fick dem, eller 0. `spawning` har `monsters` och `animals`, 1 där de dyker upp av sig själva, och `limits` och `every`, hur många det kan finnas per spelare och hur många tick det går mellan varje gång det kommer fler, för `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` och `water_ambient` i tur och ordning. `ticks` har serverns tickhastighet, `rate`, om den är frusen, `frozen`, eller spurtar, `sprinting`, hur många `steps` och hur mycket av en `sprint` som återstår, hur lång tid de senaste ticken tog, `times`, och snittet, `average`, i nanosekunder. `raids` har `raids`, var och en med sitt nummer, `raid`, `started`, `status`, som är `ongoing`, `victory`, `loss` eller `stopped`, `ticks`, `omen`, hur många av vågorna, `waves`, som har kommit, `spawned`, `pos`, hjältarnas UUID:n, `heroes`, angriparnas handtag, `raiders`, och deras hälsa tillsammans, `health`. `battle` har, i en värld med en drakstrid, `killed`, `previously_killed`, drakens UUID, `dragon`, var utgångsportalen är, `portal`, hur långt den har kommit med att återvända, `stage`, 0 till 4, hur många `gateways` som återstår, och UUID:n för kristallerna som hämtar tillbaka den, `crystals`. Båda har en `bar`, bossmätaren på spelarnas skärmar: `title`, `color` och `style`, var och en ett tal, `flags`, 1 för mörk himmel, 2 för musik och 4 för dimma, sammanlagt, `visible`, `progress` och UUID:n för spelarna som ser den, `players`. `border` har `damage` för varje block förbi `buffer`, `warning_distance` och `warning_time` i tick. `spawn` har `pos`, `yaw` och `pitch`, eller bara `height`, det Y som generatorn skulle ha den på, där världen inte fått någon. `spawn` säger också med `first` om spelare kommer till den här världen först. `generator` har `stem`, som är världens `type` och `generator` så som en dimension i ett datapaket har dem, `seed`, `structures` och `server`, som är 1 för en värld som servern gör själv. `chunks` har de chunkar som är inlästa, `loaded`, och de som hålls inlästa, `forced`, packade som `x & 0xFFFFFFFF | z << 32`. Returnerar `bad_argument` för en annan del.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 585 | 1.37 | server | ingen | `core` | versionstålig |
+| 585 | 1.42 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -745,7 +764,7 @@ Resultat: `bytes`. Delen som en NBT-compound.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 586 | 1.37 | server | `world_write` | `core` | versionstålig |
+| 586 | 1.42 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
@@ -764,7 +783,7 @@ Vad en feature, som ett träd, skulle sätta på en plats, utan att sätta det. 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 587 | 1.37 | server | ingen | `core` | versionstålig |
+| 587 | 1.42 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
@@ -785,7 +804,7 @@ Läser en del av hur en chunk är just nu, utan att läsa in den. `state` har `l
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 588 | 1.37 | server | ingen | `core` | versionstålig |
+| 588 | 1.42 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -806,7 +825,7 @@ Blocken, biomen eller ljuset i en hel inläst chunk i ett anrop. Returnerar `not
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 589 | 1.37 | server | ingen | `core` | versionstålig |
+| 589 | 1.42 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
@@ -827,7 +846,7 @@ Resultat: `bytes`. Chunkens sektioner från den lägsta. Varje börjar med en by
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 591 | 1.37 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 591 | 1.42 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -846,7 +865,7 @@ Stänger en värld som en plugin har öppnat, medan anropet väntar. Med `whole_
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 592 | 1.37 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 592 | 1.42 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
@@ -865,7 +884,7 @@ Nästa chunk som väntar på det här pluginet, i en värld det öppnade med `ma
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 593 | 1.37 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 593 | 1.42 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -879,7 +898,7 @@ Ger en chunk från `terrain_next` dess block och biom, och låter genereringen a
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 594 | 1.37 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 594 | 1.42 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
@@ -900,7 +919,7 @@ Vad en loot table ger, draget ur pluginens egen slump, utan att lägga det någo
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 595 | 1.37 | server | ingen | `core` | versionstålig |
+| 595 | 1.42 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
@@ -919,7 +938,7 @@ Läser en strukturmall så som filen har den: en från datapaketen eller från v
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 596 | 1.37 | server | ingen | `core` | versionstålig |
+| 596 | 1.42 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -937,7 +956,7 @@ Vad en strukturmall skulle sätta på en plats, utan att sätta det. Chunkar som
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 597 | 1.37 | server | ingen | `core` | versionstålig |
+| 597 | 1.42 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
@@ -956,7 +975,7 @@ Läser en del av en karta. `view` har mitten, `x` och `z`, `scale`, 0 till 4, `d
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 598 | 1.37 | server | ingen | `core` | versionstålig |
+| 598 | 1.42 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -975,7 +994,7 @@ Gör en karta eller ändrar en, på en gång. Returnerar `not_found` för en kar
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 599 | 1.37 | server | `world_write` | `core` | versionstålig |
+| 599 | 1.42 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
@@ -993,7 +1012,7 @@ Vad en struktur gjord på en plats skulle sätta i en chunk, utan att sätta det
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 624 | 1.37 | server | ingen | `core` | versionstålig |
+| 624 | 1.42 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -1015,7 +1034,7 @@ En bit av en värld som en äldre version av Minecraft sparade, så som den här
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 625 | 1.37 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+| 625 | 1.42 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -1035,7 +1054,7 @@ Laddar flera chunkar innan anropet returnerar, som `chunk_load` laddar en, och s
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 626 | 1.37 | server | `world_write` | `core` | versionstålig |
+| 626 | 1.42 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
@@ -1054,7 +1073,7 @@ Flyttar mappen för en värld som inte är öppen till pluginens datamapp, medan
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 665 | 1.37 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 665 | 1.42 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
@@ -1073,7 +1092,7 @@ Tar bort mappen för en värld som inte är öppen, medan anropet väntar. Namne
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 682 | 1.37 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 682 | 1.42 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -1091,7 +1110,7 @@ Kopierar en världs mapp till ett nytt namn, medan anropet väntar. Dess chunkar
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 683 | 1.37 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 683 | 1.42 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);

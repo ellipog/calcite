@@ -385,7 +385,7 @@ W razie powodzenia zwraca 0.
 
 ## connection_info
 
-Zwraca metadane połączenia `connection` w postaci bezimiennego złożonego znacznika NBT w formacie binarnym. Zawiera on pola `handle` (Long, uchwyt aktywnego połączenia), `protocol` (Int, protokół klienta), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, próg skonfigurowany na serwerze lub -1 przy wyłączonej kompresji), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, adres, z którym połączył się klient), `typed_host` (String, adres wpisany przez gracza, różniący się od `host` w przypadku przekierowania przez rekord SRV, zgłaszany tylko przez klientów od wersji 26.4, a w pozostałych przypadkach równy `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int), a od wersji 1.37 także `transferred` (Byte, czy klienta przysłał tu inny serwer), `brand` (String, jak przedstawia się klient, pole nie występuje, dopóki tego nie zgłosi), `channels` (List wartości String, kanały niestandardowych danych zgłoszone przez klienta) i `options` (Compound, własne opcje klienta): `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system` lub `hidden`), `chat_colors` (Byte), `skin_parts` (Int, po jednym bicie), `main_hand` (String: `left` lub `right`), `text_filtering` (Byte), `server_listing` (Byte) i `particles` (String: `all`, `decreased` lub `minimal`).
+Zwraca metadane połączenia `connection` w postaci bezimiennego złożonego znacznika NBT w formacie binarnym. Zawiera on pola `handle` (Long, uchwyt aktywnego połączenia), `protocol` (Int, protokół klienta), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, próg skonfigurowany na serwerze lub -1 przy wyłączonej kompresji), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, adres, z którym połączył się klient), `typed_host` (String, adres wpisany przez gracza, różniący się od `host` w przypadku przekierowania przez rekord SRV, zgłaszany tylko przez klientów od wersji 26.4, a w pozostałych przypadkach równy `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int), a od wersji 1.42 także `transferred` (Byte, czy klienta przysłał tu inny serwer), `brand` (String, jak przedstawia się klient, pole nie występuje, dopóki tego nie zgłosi), `channels` (List wartości String, kanały niestandardowych danych zgłoszone przez klienta) i `options` (Compound, własne opcje klienta): `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system` lub `hidden`), `chat_colors` (Byte), `skin_parts` (Int, po jednym bicie), `main_hand` (String: `left` lub `right`), `text_filtering` (Byte), `server_listing` (Byte) i `particles` (String: `all`, `decreased` lub `minimal`).
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -626,13 +626,35 @@ int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, in
 
 W razie powodzenia zwraca 0.
 
+## connection_resend_light
+
+Ponownie wysyła klientowi z translacją protokołu oświetlenie kilku sekcji chunku, który klient już ma. Przydaje się, gdy klient widzi inny blok w miejscu bloku, którego nie zna. Klient samodzielnie oblicza światło wokół zmienionego bloku na podstawie tego, który widzi, więc lampa pokazana jako blok bez światła pozostaje ciemna. Po udanym wywołaniu klient otrzymuje `light_update` ze światłem nieba i bloków w tych sekcjach, gdy tylko obliczenia oświetlenia uwzględnią wszystkie zmiany sprzed wywołania, zwykle w następnym ticku. Pakiet trafia do wtyczki jak każda inna ramka. Kolejne wywołania dla tego samego chunku do tego czasu są łączone w jedno i obejmują wszystkie sekcje od najniższej do najwyższej z żądanych. To, o co wtyczka poprosi, gdy trwają już obliczenia dla pierwszego żądania, serwer wysyła po nim jako jeszcze jeden pakiet. Gdy na oświetlenie czekają już 1,024 chunki, kolejne żądanie powoduje ponowne wysłanie wszystkich chunków, które klient ma, tak jak w `connection_resend`. Serwer niczego nie wysyła, jeśli klient nie ma danego chunku lub jeśli jest on oddalony od gracza o więcej niż 33 chunki wzdłuż którejkolwiek osi. Funkcja zwraca `bad_argument` dla chunku poza granicami świata lub gdy `highest_section` jest niżej niż `lowest_section`, `denied` w `PRIORITY_OBSERVE` lub jeśli ta wtyczka nie przejęła połączenia przez `connection_translate`, `wrong_phase` poza fazą gry oraz w wywołaniach `closed`, `accepted` i dostawcy uwierzytelniania, a także `stale_handle` dla innego połączenia.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 434 | 1.38 | net | `raw_packets` | `raw_packets` | zależne od wersji protokołu |
+
+```c
+int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z, int32_t lowest_section, int32_t highest_section);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Bieżące połączenie przejęte przez tę wtyczkę. |
+| `chunk_x` | `i32` | Współrzędna X chunku, czyli współrzędna X bloku podzielona przez 16 i zaokrąglona w dół. |
+| `chunk_z` | `i32` | Współrzędna Z chunku. |
+| `lowest_section` | `i32` | Współrzędna Y najniższej sekcji, czyli współrzędna Y bloku podzielona przez 16 i zaokrąglona w dół. Sekcja tuż pod światem też ma oświetlenie, a wszystko poniżej jest pomijane. |
+| `highest_section` | `i32` | Współrzędna Y najwyższej sekcji. Sekcja tuż nad światem też ma oświetlenie, a wszystko powyżej jest pomijane. |
+
+W razie powodzenia zwraca 0.
+
 ## channel_open
 
 Otwiera w dowolnym momencie kanał niestandardowych danych w fazie gry, po zakończeniu wywołania. W odróżnieniu od kanału z `channel_register` może go mieć otwartego dowolna liczba wtyczek. Klienci, zarówno obecni w grze, jak i dołączający, dowiadują się o nim z `minecraft:register`, a to, co nim wyślą, wywołuje `client_payload`. Wyłączona lub przeładowana wtyczka zwalnia swoje kanały. Zwraca `conflict` dla kanału zarejestrowanego przez wtyczkę podczas wczytywania, `minecraft:register`, `minecraft:unregister` i kanałów Velocity.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 504 | 1.37 | global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
+| 504 | 1.42 | global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -650,7 +672,7 @@ Zwalnia kanał otwarty przez wtyczkę za pomocą `channel_open`. Klienci dowiadu
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 505 | 1.37 | global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
+| 505 | 1.42 | global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -668,7 +690,7 @@ Po zakończeniu wywołania wysyła graczowi niestandardowe dane kanałem otwarty
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.37 | region, global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
+| 506 | 1.42 | region, global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -688,7 +710,7 @@ Na początku następnego ticka zwalnia połączenie, które ta wtyczka wstrzymuj
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 642 | 1.37 | region, global, net, server, live | `world_write` | `core` | odporne na zmiany wersji |
+| 642 | 1.42 | region, global, net, server, live | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
@@ -706,7 +728,7 @@ Wykonuje czynność na połączeniu w fazie konfiguracji lub gry, na początku n
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 643 | 1.37 | region, global, net, server, live | `world_write` | `core` | odporne na zmiany wersji |
+| 643 | 1.42 | region, global, net, server, live | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
@@ -726,7 +748,7 @@ Zwraca mody, które według własnej deklaracji ma klient połączenia `connecti
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 644 | 1.37 | net, region, global, server, live | brak | `core` | odporne na zmiany wersji |
+| 644 | 1.42 | net, region, global, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -744,7 +766,7 @@ Otwiera kanał tak jak `channel_open`, ale informuje o nim klientów tylko tak, 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 663 | 1.37 | global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
+| 663 | 1.42 | global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);

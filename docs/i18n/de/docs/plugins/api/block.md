@@ -354,13 +354,50 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 
 Gibt bei Erfolg 0 zurück.
 
+## block_info
+
+Die Eigenschaften eines Blockzustands von Vanilla oder einem Plugin, darunter Block, Härte, Licht, Flüssigkeit und Brennbarkeit. Der Aufruf braucht keine Welt. Das Ergebnis für einen Zustand bleibt gleich, solange der Server läuft. Für eine Zahl, die kein Zustand ist, lautet das Ergebnis `bad_argument`. Während des Ladens, wenn noch nicht alle eigenen Blöcke vorhanden sind, sowie in einem Speicheraufruf oder in `init` oder `shutdown` eines Providers für die Weltgenerierung lautet es `wrong_phase`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 435 | 1.39 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `state` | `u32` | Die Laufzeit-ID des Blockzustands. |
+
+Ergebnis: [`layout:BlockInfo`](types.md#blockinfo). Die Eigenschaften des Blockzustands.
+
+## block_shape
+
+Die Quader, aus denen die Form eines Blockzustands besteht, ohne Bezug auf eine Entität und vor einer Verschiebung durch seine Position. In der Welt kann die Form abweichen. Blumen, Bambus, spitzer Tropfstein und einige andere Blöcke stehen etwas außerhalb der Mitte. Bei Gerüsten und Pulverschnee hängt sie davon ab, wer sie abfragt, bei einer offenen Shulkerkiste und einem bewegten Kolben von der Blockentität. Für eine Zahl, die kein Zustand oder kein `BlockShapeKind` ist, lautet das Ergebnis `bad_argument`. `wrong_phase` tritt unter denselben Bedingungen wie bei `block_info` auf.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 436 | 1.39 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `state` | `u32` | Die Laufzeit-ID des Blockzustands. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Die gewünschte Form. |
+
+Ergebnis: `bytes`. 48 Byte pro Quader. Auf X, Y und Z der Ecke mit den kleinsten Koordinaten folgen die der Ecke mit den größten als Little-Endian-`f64`-Werte, gemessen in Blöcken ab der kleinsten Ecke des Blocks. Bei einer leeren Form ist das Ergebnis leer. Ein Quader kann über den Block hinausragen, etwa bei der Kollisionsform eines Zauns.
+
 ## block_look
 
 Biom, Licht, Redstone-Signale und Klima eines Blocks und ob ein Zustand dort Bestand hätte. Es gilt der Stand der Welt während des Aufrufs. Änderungen des Aufrufs an Blöcken sind also nicht enthalten. Liefert dasselbe wie `block_get`, wenn der Block nicht lesbar ist, auch oberhalb und unterhalb der Welt.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 582 | 1.37 | region, server, live | keine | `core` | versionsunabhängig |
+| 582 | 1.42 | region, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -380,7 +417,7 @@ Macht etwas mit einem Block, wie das Spiel es tut, am Ende des aufrufenden Schri
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 583 | 1.37 | region, server, live | `world_write` | `core` | versionsunabhängig |
+| 583 | 1.42 | region, server, live | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -400,7 +437,7 @@ Was ein Block beim Abbau fallen ließe, ohne ihn abzubauen. Zufälliges wird jed
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 584 | 1.37 | region, server, live | keine | `core` | versionsunabhängig |
+| 584 | 1.42 | region, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +458,7 @@ Der Umriss eines Blockzustands, wie ihn ein Spieler beim Ansehen sieht. Woran ma
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 590 | 1.37 | server | keine | `core` | versionsunabhängig |
+| 590 | 1.42 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -441,7 +478,7 @@ Tut, was das Setzen des dort stehenden Blocks mit `flags` täte, ohne ihn zu set
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 623 | 1.37 | region, server, live | `world_write` | `core` | versionsunabhängig |
+| 623 | 1.42 | region, server, live | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

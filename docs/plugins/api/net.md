@@ -626,13 +626,35 @@ int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, in
 
 Returns 0 on success.
 
+## connection_resend_light
+
+Sends a translated client the light of some sections of a chunk it has once more, for one that's shown another block in the place of one it doesn't know. A client works out the light around a block that changes by itself, from the block it's shown, so a lamp shown as one that gives no light stays dark. After a successful call the client is sent a `light_update` with the sky and block light of those sections, once the light engine has taken in everything that changed before the call, most often in the next tick. It reaches the plugin as a frame like any other. Calls for the same chunk before then are sent as one, with every section from the lowest to the highest asked for. What's asked for once light works on the first goes as one more after it. With 1,024 chunks waiting for their light, one more has every chunk the client has sent, as `connection_resend` does. Nothing is sent for a chunk the client doesn't have, or one more than 33 from the player on either axis. Returns `bad_argument` for a chunk outside the world or if `highest_section` is below `lowest_section`, `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and auth-provider calls, and `stale_handle` for another connection.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 434 | 1.38 | net | `raw_packets` | `raw_packets` | protocol-pinned |
+
+```c
+int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z, int32_t lowest_section, int32_t highest_section);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | The current connection, claimed by this plugin. |
+| `chunk_x` | `i32` | The chunk's X coordinate, the block X divided by 16 and rounded down. |
+| `chunk_z` | `i32` | The chunk's Z coordinate. |
+| `lowest_section` | `i32` | The lowest section's Y coordinate, the block Y divided by 16 and rounded down. The one below the world has light too, and what's further down is left out. |
+| `highest_section` | `i32` | The highest section's Y coordinate. The one above the world has light too, and what's further up is left out. |
+
+Returns 0 on success.
+
 ## channel_open
 
 Opens a custom payload channel in play, at any time, once the call is over. Unlike one from `channel_register`, any number of plugins can have it open. Clients are told of it in `minecraft:register`, those in the game now and those who join, and what they send on it fires `client_payload`. A plugin that's disabled or reloaded lets go of its channels. `conflict` for a channel some plugin registered at load, `minecraft:register`, `minecraft:unregister` and Velocity's.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 504 | 1.37 | global, server, live | `modded_clients` | `core` | version-resilient |
+| 504 | 1.42 | global, server, live | `modded_clients` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -650,7 +672,7 @@ Lets go of a channel the plugin opened with `channel_open`. Clients are told onc
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 505 | 1.37 | global, server, live | `modded_clients` | `core` | version-resilient |
+| 505 | 1.42 | global, server, live | `modded_clients` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -668,7 +690,7 @@ Sends a player a custom payload on a channel the plugin opened with `channel_ope
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.37 | region, global, server, live | `modded_clients` | `core` | version-resilient |
+| 506 | 1.42 | region, global, server, live | `modded_clients` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -688,7 +710,7 @@ Lets go of a connection this plugin holds since `connection_configured` or `logi
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 642 | 1.37 | region, global, net, server, live | `world_write` | `core` | version-resilient |
+| 642 | 1.42 | region, global, net, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
@@ -706,7 +728,7 @@ Does something to a connection in configuration or play, as the next tick starts
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 643 | 1.37 | region, global, net, server, live | `world_write` | `core` | version-resilient |
+| 643 | 1.42 | region, global, net, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
@@ -726,7 +748,7 @@ Returns the mods the client on `connection` says it has, as an unnamed binary NB
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 644 | 1.37 | net, region, global, server, live | none | `core` | version-resilient |
+| 644 | 1.42 | net, region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -744,7 +766,7 @@ Opens a channel as `channel_open` does, but tells clients of it only as Paper do
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 663 | 1.37 | global, server, live | `modded_clients` | `core` | version-resilient |
+| 663 | 1.42 | global, server, live | `modded_clients` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);

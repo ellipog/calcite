@@ -476,7 +476,7 @@ Result: `bytes`. Little-endian: the `i64` number to read from next, the `i64` nu
 
 ## world_guards_set
 
-Replaces the boxes of a world this plugin guards. The server refuses what a box denies by itself, without calling the plugin, on every thread that ticks the world, and goes on doing so if the plugin is disabled by a fault or its budget. The boxes hold from the next tick until they're replaced or the plugin unloads. A reload keeps them, and so does a restart: they're saved with the world and hold before its first tick. Those of a plugin that isn't there wait for it. Among a plugin's boxes the highest priority that says anything of a cause decides, and a refusal wins a tie; no plugin's box can allow what another's refuses. The causes a box may name are 2 what another plugin changes, 3 what a command changes, 4 TNT, 5 creepers, 6 fireballs, 7 the wither, 8 other explosions, 9 fire spreading, 10 fire burning blocks away, 11 lava lighting fires, 12 lightning, 13 water, 14 lava, 15 lava or water turning to stone or ice, 16 pistons, 17 falling blocks, 18 dispensers, 20 mobs, 21 growth, by bone meal too, 22 grass, mushrooms and sculk spreading, 23 leaves, coral, grass and nylium dying, 24 snow and ice forming, 25 snow and ice melting, 26 farmland drying and 27 copper weathering. Four more aren't changes of a block: 32 a player hurting another where either is in the box, 33 mobs spawning by themselves or from a spawner, 34 a player being hurt at all, and 35 item frames, paintings, armor stands, vehicles and end crystals being hurt by a projectile, a mob or an explosion. The rest are what players do, which a box refuses all but its members: 36 breaking blocks, hanging entities, stands and vehicles, 37 placing or altering them, 38 using doors, buttons, levers, beds and workstations, 39 opening what holds items, though a lectern's book may be read, 40 using mobs and vehicles, 41 hurting animals, 42 hurting monsters, 43 trampling farmland, turtle eggs and ice, 44 pressure plates, tripwires and big dripleaves, 45 going into the box and 46 out of it, on foot, riding, through a portal or moved by another plugin, 47 dropping items, 48 picking them up, and 49 an ender pearl or chorus fruit from there or to there. So is 53, arriving in the box by a command's teleport, joining or respawning. Someone who would join or respawn there goes to the world's spawn, even if a box refuses that too. A player's shot at a block counts as their own act, even after they leave, and so does what they ride going over one of 44. A dispenser's or a mob's shot and a dropped item are nobody's. Members are spared 2 and 3 as well, and no plugin's box stops that plugin. The last are 50 a player hurt by a fall, 51 a player hurt by a mob, 52 monsters spawning where other mobs may, 54 healing from food or in peaceful, and 55 growing hungry, these for members too. Both 2 and 3 cover adding, moving, hurting and removing entities other than players, and changing their data and items. An explosion a box refuses also leaves the item frames, paintings, stands, vehicles and dropped items in it. Returns `bad_argument` for a malformed box, a message too long to show or any other cause.
+Replaces the boxes of a world this plugin guards. The server refuses what a box denies by itself, without calling the plugin, on every thread that ticks the world, and goes on doing so if the plugin is disabled by a fault or its budget. The boxes hold from the next tick until they're replaced or the plugin unloads. A reload keeps them, and so does a restart: they're saved with the world and hold before its first tick. Those of a plugin that isn't there wait for it. Among a plugin's boxes the highest priority that says anything of a cause decides, and a refusal wins a tie; no plugin's box can allow what another's refuses. The causes a box may name are 2 what another plugin changes, 3 what a command changes, 4 TNT, 5 creepers, 6 fireballs, 7 the wither, 8 other explosions, 9 fire spreading, 10 fire burning blocks away, 11 lava lighting fires, 12 lightning, 13 water, 14 lava, 15 lava or water turning to stone or ice, 16 pistons, 17 falling blocks, 18 dispensers, 20 mobs, 21 growth, by bone meal too, 22 grass, mushrooms and sculk spreading, 23 leaves, coral, grass and nylium dying, 24 snow and ice forming, 25 snow and ice melting, 26 farmland drying and 27 copper weathering. Four more aren't changes of a block: 32 a player hurting another where either is in the box, 33 mobs spawning by themselves or from a spawner, 34 a player being hurt at all, and 35 item frames, paintings, armor stands, vehicles and end crystals being hurt by a projectile, a mob or an explosion. The rest are what players do, which a box refuses all but its members: 36 breaking blocks, hanging entities, stands and vehicles, 37 placing or altering them, 38 using doors, buttons, levers, beds and workstations, 39 opening what holds items, though a lectern's book may be read, 40 using mobs and vehicles, 41 hurting animals, 42 hurting monsters, 43 trampling farmland, turtle eggs and ice, 44 pressure plates, tripwires and big dripleaves, 45 going into the box and 46 out of it, on foot, riding, through a portal or moved by another plugin, 47 dropping items, 48 picking them up, and 49 an ender pearl or chorus fruit from there or to there. So is 53, arriving in the box by a command's teleport, joining or respawning. Someone who would join or respawn there goes to the world's spawn, even if a box refuses that too. A player's shot at a block counts as their own act, even after they leave, and so does what they ride going over one of 44. A dispenser's or a mob's shot and a dropped item are nobody's. Members are spared 2 and 3 as well, and no plugin's box stops that plugin. The last are 50 a player hurt by a fall, 51 a player hurt by a mob, 52 monsters spawning where other mobs may, 54 healing from food or in peaceful, and 55 growing hungry, these for members too. Both 2 and 3 cover adding, moving, hurting and removing entities other than players, and changing their data and items. An explosion a box refuses also leaves the item frames, paintings, stands, vehicles and dropped items in it. A box with a list of types says all it says about those only, or about all but those, and leaves the rest to boxes below it. It may name 4 to 8, about the entity that blows up, which a bed or a respawn anchor hasn't got; 20, about the mob; 21, 22, 23 and 25, about the block that grows, spreads, dies or melts or what its place turns into; 24, about what forms; 33 and 52, about the mob; 35 and 40 to 42, about the entity; 36, about the block or entity broken; 37, about the block placed or changed, the entity put up or changed, or the item used where it has a part in it, which it hasn't in setting a repeater, picking berries or turning what's in an item frame; 38, 39, 43 and 44, about the block, or the entity opened; and 49, about the item. A name counts in every registry that has it, one that none has is about nothing, and a tag is what it holds after `/reload` too. Boxes with the same number are one place for what comes from outside. Returns `bad_argument` for a malformed box, a message too long to show or lists longer than they may be, and for any other cause, or one that is about no type in a box with a list of types. A message that is a text component fails as `player_send` does: with `bad_layout` for bytes that aren't NBT, `bad_argument` for one that isn't a component, and `wrong_phase` before the server can read one.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -489,7 +489,7 @@ int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t*
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The world. |
-| `boxes` | `bytes` | Little-endian, at most 65,536 boxes and 8 MiB, or none to guard nothing. First the `u32` counts of boxes, groups, corners and messages, the `u32` group no box refuses, and the `u32` count of mob lists. Then 80 bytes for each box: the `i32` lowest x, y and z, the `i32` highest x, y and z, both inside the box, the `i32` priority, the `u32` group of its members, the `u32` index of the first corner of a polygon it's cut down to and the `u32` count of those, 3 to 1,024, or 0 for the whole box, the `u32` message a refused player is shown, the `u32` tag `player_boxes_changed` tells of or 0, then three `u64` masks with one bit for each cause, `1 << cause`: those denied, those allowed, and those denied only where they come from outside the box, which can't be 2, 3, or 36 or more, then the `u32` list of the mobs its 33 and 52 are about, or 0 for all, and 4 zero bytes. Then each group, a `u32` count, 4 zero bytes and its players' UUIDs as two `i64`s, each corner, `i32` x and z, each message, a `u32` length and UTF-8, at most 65,535 bytes in Modified UTF-8, and each mob list, a `u32` count and entity type IDs written as messages are. Groups, messages and lists count from 1, and 0 is none. |
+| `boxes` | `bytes` | Little-endian, at most 65,536 boxes and 8 MiB, or none to guard nothing. First the `u32` counts of boxes, groups, corners and messages, the `u32` group no box refuses, and the `u32` count of lists. Then 80 bytes for each box: the `i32` lowest x, y and z, the `i32` highest x, y and z, both inside the box, the `i32` priority, the `u32` group of its members, the `u32` index of the first corner of a polygon it's cut down to and the `u32` count of those, 3 to 1,024, or 0 for the whole box, the `u32` message a refused player is shown, the `u32` tag `player_boxes_changed` tells of or 0, then three `u64` masks with one bit for each cause, `1 << cause`: those denied, those allowed, and those denied only where they come from outside the box, which can't be 2, 3, or 36 or more, then the `u32` list of the mobs its 33 and 52 are about, or 0 for all, the `u16` list of the types all it says is about, one of the first 4,096, plus 32,768 for all but those, or 0 for everything, and the `u16` number of the boxes it's one place with, or 0. Those two were 4 zero bytes before 1.40. Then each group, a `u32` count, 4 zero bytes and its players' UUIDs as two `i64`s, each corner, `i32` x and z, each message, a `u32` length and UTF-8, at most 65,535 bytes in Modified UTF-8, or since 1.40, with the length's highest bit set, at most 64 KiB of a text component's NBT as `player_send` takes it, and each list, a `u32` count and IDs written as messages are, of entity types for mobs, and of blocks, entity types and items, or their tags after a `#`, for types. Use `types` to protect a plugin's own mobs from player attacks. As in 1.0, boxes without `types` still protect `pickable` objects against direct hits and projectiles through `ACT_BREAK` and `ACT_PLACED_HURT`. Tags and names like `:bat` match only in `types`. The old `mobs` list still takes entity type IDs for spawning alone. Only lists used by `types` count toward the limit of 65,536 names per call, and each shared list counts once. Groups, messages and lists count from 1, and 0 is none. |
 
 Returns 0 on success.
 
@@ -720,13 +720,32 @@ int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* 
 
 Result: `str`. `true`, `false` or a whole number, as `/gamerule` shows it.
 
+## world_guards_read
+
+The boxes this plugin guards in a world, such as those it finds there after a restart. It gives what holds now, so not what the same call has set, and never another plugin's. Put the pages together and `world_guards_set` takes them as they are. The boxes come highest priority first and otherwise as they were given, the members of each group by their UUIDs, and names with their namespace. A plugin with none there reads a set of no boxes.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 437 | 1.40 | region, global, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_guards_read(uint64_t ctx, uint64_t world, int64_t from, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `from` | `i64` | How many bytes to skip: 0, then as many as were read. Read all the pages in one call, as each is of the boxes that hold then. |
+
+Result: `bytes`. Little-endian: the `i64` number of bytes there are in all, then up to 1 MiB of them from `from`, as `world_guards_set` takes them, and none past the end.
+
 ## world_look
 
 Reads one part of a loaded world, with what this call and those before it did to it counted in. `time` has `clock`, the clock it goes by, where it has one, `time`, that clock's ticks, or 0 without one, `paused` where it stands still, `rate`, how fast it runs, `game_time`, `fixed` where the day stands still, and `bright` where the sky is light enough that nobody can sleep. `weather` has `raining`, `thundering` and how many ticks the `clear` weather, the `rain` and the `thunder` still last. `rules` has the server's game rules, a flag as a byte. `settings` has `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, which is 1 where structures are made, `weather`, which is 1 where it can rain, and `made` and `without` as `world_open` was given them, or 0. `spawning` has `monsters` and `animals`, 1 where they spawn by themselves, and `limits` and `every`, how many there can be for each player and every how many ticks more come, for `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` and `water_ambient` in turn. `ticks` has the server's tick `rate`, whether it's `frozen` or `sprinting`, how many `steps` and how much of a `sprint` it still has to go, how long the last ticks took, `times`, and their `average`, in nanoseconds. `raids` has `raids`, each with its number `raid`, `started`, its `status`, which is `ongoing`, `victory`, `loss` or `stopped`, `ticks`, `omen`, how many of its `waves` have `spawned`, `pos`, the UUIDs of its `heroes`, the handles of its `raiders` and their `health` together. `battle` has, in a world with a dragon fight, `killed`, `previously_killed`, the UUID of the `dragon`, where its exit `portal` is, the `stage` of its return, 0 to 4, how many `gateways` are still to come, and the UUIDs of the `crystals` that bring it back. Both have a `bar`, the boss bar on players' screens: its `title`, its `color` and `style`, each a number, `flags`, 1 to darken the sky, 2 for music and 4 for fog, added up, `visible`, `progress` and the UUIDs of the `players` who see it. `border` has `damage` for each block past `buffer`, `warning_distance` and `warning_time` in ticks. `spawn` has `pos`, `yaw` and `pitch`, or only `height`, the Y its generator would have it at, where the world was given none. `spawn` also says with `first` whether players come to this world first. `generator` has `stem`, the world's `type` and `generator` as a dimension in a data pack has them, `seed`, `structures`, and `server`, 1 for a world the server makes by itself. `chunks` has the chunks that are `loaded` and those that are `forced`, packed as `x & 0xFFFFFFFF | z << 32`. Returns `bad_argument` for another part.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 585 | 1.37 | server | none | `core` | version-resilient |
+| 585 | 1.42 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -745,7 +764,7 @@ Changes something about a loaded world at the tick barrier after a successful ca
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 586 | 1.37 | server | `world_write` | `core` | version-resilient |
+| 586 | 1.42 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
@@ -764,7 +783,7 @@ What a feature, as a tree, would set at a place, without setting it. It comes ou
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 587 | 1.37 | server | none | `core` | version-resilient |
+| 587 | 1.42 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
@@ -785,7 +804,7 @@ Reads one part of what a chunk is like as it stands, without loading it. `state`
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 588 | 1.37 | server | none | `core` | version-resilient |
+| 588 | 1.42 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -806,7 +825,7 @@ The blocks, the biomes or the light of a whole loaded chunk in one call. Returns
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 589 | 1.37 | server | none | `core` | version-resilient |
+| 589 | 1.42 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
@@ -827,7 +846,7 @@ Opens a world while the call waits, and makes it where there's none of that name
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 591 | 1.37 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 591 | 1.42 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -846,7 +865,7 @@ Closes a world that a plugin opened, while the call waits. With `whole_world` it
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 592 | 1.37 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 592 | 1.42 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
@@ -865,7 +884,7 @@ The next chunk that waits for this plugin, of a world it opened with `made`. A c
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 593 | 1.37 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 593 | 1.42 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -879,7 +898,7 @@ Gives a chunk that `terrain_next` gave its blocks and biomes, and lets its gener
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 594 | 1.37 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 594 | 1.42 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
@@ -900,7 +919,7 @@ What a loot table gives, rolled from a random of the plugin's, without putting i
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 595 | 1.37 | server | none | `core` | version-resilient |
+| 595 | 1.42 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
@@ -919,7 +938,7 @@ Reads a structure template as its file has it: one of the data packs or of the w
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 596 | 1.37 | server | none | `core` | version-resilient |
+| 596 | 1.42 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -937,7 +956,7 @@ What a structure template would set at a place, without setting it. Chunks that 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 597 | 1.37 | server | none | `core` | version-resilient |
+| 597 | 1.42 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
@@ -956,7 +975,7 @@ Reads one part of a map. `view` has the middle `x` and `z`, `scale`, 0 to 4, `di
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 598 | 1.37 | server | none | `core` | version-resilient |
+| 598 | 1.42 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -975,7 +994,7 @@ Makes a map or changes one, at once. Returns `not_found` for a map there isn't. 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 599 | 1.37 | server | `world_write` | `core` | version-resilient |
+| 599 | 1.42 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
@@ -993,7 +1012,7 @@ What a structure made at a place would set in one chunk, without setting it. The
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 624 | 1.37 | server | none | `core` | version-resilient |
+| 624 | 1.42 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -1015,7 +1034,7 @@ A piece of a world that an older version of Minecraft saved, as this one saves i
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 625 | 1.37 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 625 | 1.42 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -1035,7 +1054,7 @@ Loads several chunks before it returns, as `chunk_load` loads one, and makes tho
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 626 | 1.37 | server | `world_write` | `core` | version-resilient |
+| 626 | 1.42 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
@@ -1054,7 +1073,7 @@ Moves the folder of a world that isn't open into the plugin's data folder, while
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 665 | 1.37 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 665 | 1.42 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
@@ -1073,7 +1092,7 @@ Deletes the folder of a world that isn't open, while the call waits. The name ca
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 682 | 1.37 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 682 | 1.42 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -1091,7 +1110,7 @@ Copies a world's folder to a new name, while the call waits. Its chunks, mobs, p
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 683 | 1.37 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 683 | 1.42 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);

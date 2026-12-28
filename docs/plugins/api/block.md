@@ -354,13 +354,50 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 
 Returns 0 on success.
 
+## block_info
+
+What a block state is like, vanilla's or a plugin's: its block, hardness, light, fluid, how it burns and more. It needs no world, and the answer for a state is the same for as long as the server runs. Returns `bad_argument` for a number that isn't a state, and `wrong_phase` while loading, when the custom blocks aren't all there yet, and in a storage call or a worldgen provider's `init` or `shutdown`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 435 | 1.39 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `state` | `u32` | The runtime block-state ID. |
+
+Result: [`layout:BlockInfo`](types.md#blockinfo). What it's like.
+
+## block_shape
+
+The boxes that make up a block state's shape, with no entity in mind and before any shift by its place. It can differ in the world: flowers, bamboo, pointed dripstone and a few others stand a little off center, scaffolding and powder snow go by who asks, and an open shulker box and a moving piston by their block entity. Returns `bad_argument` for a number that isn't a state or a `BlockShapeKind`, and `wrong_phase` where `block_info` does.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 436 | 1.39 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `state` | `u32` | The runtime block-state ID. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Which shape. |
+
+Result: `bytes`. 48 bytes a box: its least corner's X, Y and Z, then its greatest's, as little-endian `f64`s in blocks from the block's least corner. Nothing for an empty shape. A box can reach past the block, as a fence's collision does.
+
 ## block_look
 
 The biome, the light, the redstone signals and the climate of a block, and whether a state could stay there. It's as the world is while the call runs, so what the call did to blocks isn't in it. Returns what `block_get` does where it can't read the block, and above and below the world too.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 582 | 1.37 | region, server, live | none | `core` | version-resilient |
+| 582 | 1.42 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -380,7 +417,7 @@ Does something to a block as the game does it, when the step that made the call 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 583 | 1.37 | region, server, live | `world_write` | `core` | version-resilient |
+| 583 | 1.42 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -400,7 +437,7 @@ What a block would drop if it were broken, without breaking it. What's left to c
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 584 | 1.37 | region, server, live | none | `core` | version-resilient |
+| 584 | 1.42 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +458,7 @@ The outline of a block state, as a player who looks at it sees it. `block_facts`
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 590 | 1.37 | server | none | `core` | version-resilient |
+| 590 | 1.42 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -441,7 +478,7 @@ Does what setting the block that's there with `flags` would do, without setting 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 623 | 1.37 | region, server, live | `world_write` | `core` | version-resilient |
+| 623 | 1.42 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

@@ -354,13 +354,50 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 
 W razie powodzenia zwraca 0.
 
+## block_info
+
+Opisuje stan bloku z podstawowej wersji gry lub z wtyczki, w tym blok, twardość, światło, płyn i palność. Funkcja nie wymaga świata, a wynik dla danego stanu nie zmienia się do końca pracy serwera. Zwraca `bad_argument` dla liczby, która nie jest stanem, oraz `wrong_phase` podczas ładowania, gdy nie ma jeszcze wszystkich bloków wtyczek, w wywołaniu zapisu świata oraz w `init` i `shutdown` dostawcy generowania świata.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 435 | 1.39 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `state` | `u32` | ID stanu bloku nadane w czasie działania serwera. |
+
+Wynik: [`layout:BlockInfo`](types.md#blockinfo). Opis stanu bloku.
+
+## block_shape
+
+Zwraca prostopadłościany tworzące kształt stanu bloku, bez uwzględniania żadnego bytu i przed przesunięciem zależnym od pozycji. W świecie kształt może być inny. Kwiaty, bambus, spiczasty naciek i kilka innych bloków stoją nieco poza środkiem, kształt rusztowania i sypkiego śniegu zależy od tego, kto o niego pyta, a kształt otwartej shulkerowej skrzyni i bloku przesuwanego przez tłok od bytu blokowego. Funkcja zwraca `bad_argument` dla liczby, która nie jest stanem lub wartością `BlockShapeKind`, oraz `wrong_phase` w tych samych przypadkach co `block_info`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 436 | 1.39 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `state` | `u32` | ID stanu bloku nadane w czasie działania serwera. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Rodzaj kształtu. |
+
+Wynik: `bytes`. 48 bajtów na prostopadłościan. Najpierw współrzędne X, Y i Z narożnika o najmniejszych współrzędnych, a potem narożnika o największych, jako wartości `f64` w formacie little-endian, w blokach od narożnika bloku o najmniejszych współrzędnych. Dla pustego kształtu wynik jest pusty. Prostopadłościan może wystawać poza blok, tak jak kształt kolizji płotu.
+
 ## block_look
 
 Biom, światło, sygnały czerwonego kamienia i klimat bloku oraz to, czy dany stan mógłby się tam utrzymać. Odpowiada stanowi świata w trakcie wywołania, więc nie uwzględnia zmian bloków dokonanych przez to wywołanie. Zwraca to samo co `block_get`, jeśli nie można odczytać bloku, także nad światem i pod nim.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 582 | 1.37 | region, server, live | brak | `core` | odporne na zmiany wersji |
+| 582 | 1.42 | region, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -380,7 +417,7 @@ Wykonuje na bloku czynność tak, jak robi to gra, na końcu kroku, w którym na
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 583 | 1.37 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+| 583 | 1.42 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -400,7 +437,7 @@ Co wypadłoby z bloku po zniszczeniu, bez jego niszczenia. Wartości losowe są 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 584 | 1.37 | region, server, live | brak | `core` | odporne na zmiany wersji |
+| 584 | 1.42 | region, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +458,7 @@ Obrys stanu bloku widoczny dla patrzącego na niego gracza. Kształt kolizji pod
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 590 | 1.37 | server | brak | `core` | odporne na zmiany wersji |
+| 590 | 1.42 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -441,7 +478,7 @@ Robi to, co ustawienie z `flags` bloku, który już tam jest, ale bez jego ustaw
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 623 | 1.37 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+| 623 | 1.42 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

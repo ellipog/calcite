@@ -65,6 +65,8 @@ pub fn stats_link(ctx: RegionCtx, src: Source) -> Text ! Text {
 
 连接数已达上限时到来的访客也是如此。网页中的 `EventSource` 收到 503 后会彻底放弃，因此请让网页在几秒后重新打开一个。
 
+如果程序响应的状态码不在 100 到 599 之间，访客收到的是 502。
+
 [资源包](resource-packs.md)使用同一端口，并且优先处理。它们按 SHA-1 请求，因此不会互相干扰。
 
 ## 程序会收到什么 {#what-the-program-gets}

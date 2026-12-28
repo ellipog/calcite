@@ -354,13 +354,50 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 
 Returnerer 0 når kallet lykkes.
 
+## block_info
+
+Hvordan en blokktilstand er, enten den er vanillas eller en plugins: blokken, hardheten, lyset, væsken, hvordan den brenner og mer. Kallet trenger ingen verden, og svaret for en tilstand er det samme så lenge serveren kjører. Gir `bad_argument` for et tall som ikke er en tilstand, og `wrong_phase` ved innlasting, før alle egendefinerte blokker er på plass, og i et lagringskall eller i `init` eller `shutdown` hos en leverandør for verdensgenerering.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 435 | 1.39 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `state` | `u32` | Blokktilstandens kjøretids-ID. |
+
+Resultat: [`layout:BlockInfo`](types.md#blockinfo). Hvordan den er.
+
+## block_shape
+
+Boksene som utgjør formen til en blokktilstand, uten tanke på noen entitet og før den forskyves etter plasseringen. I verdenen kan den være annerledes: blomster, bambus, spiss dryppstein og noen få andre står litt ute av midten, stillaser og puddersnø avhenger av hvem som spør, og en åpen shulkerboks og et stempel i bevegelse av blokkentiteten. Gir `bad_argument` for et tall som ikke er en tilstand eller en `BlockShapeKind`, og `wrong_phase` der `block_info` gjør det.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 436 | 1.39 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `state` | `u32` | Blokktilstandens kjøretids-ID. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Hvilken form. |
+
+Resultat: `bytes`. 48 byte per boks: X, Y og Z for det minste hjørnet og så for det største, som `f64` i little-endian-format, i blokker fra blokkens minste hjørne. Ingenting for en tom form. En boks kan gå utenfor blokken, slik kollisjonen til et gjerde gjør.
+
 ## block_look
 
 Biomet, lyset, redstone-signalene og klimaet til en blokk, og om en tilstand kunne stått der. Det er slik verdenen er mens kallet kjører, så det kallet selv gjorde med blokker er ikke med. Gir det `block_get` gir når den ikke kan lese blokken, og det gjelder over og under verdenen også.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 582 | 1.37 | region, server, live | ingen | `core` | versjonsuavhengig |
+| 582 | 1.42 | region, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -380,7 +417,7 @@ Gjør noe med en blokk slik spillet gjør det, når steget som gjorde kallet er 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 583 | 1.37 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+| 583 | 1.42 | region, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -400,7 +437,7 @@ Hva en blokk ville sluppet hvis den ble knust, uten å knuse den. Det som er til
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 584 | 1.37 | region, server, live | ingen | `core` | versjonsuavhengig |
+| 584 | 1.42 | region, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +458,7 @@ Omrisset av en blokktilstand, slik en spiller som ser på den, ser det. `block_f
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 590 | 1.37 | server | ingen | `core` | versjonsuavhengig |
+| 590 | 1.42 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -441,7 +478,7 @@ Gjør det som å sette blokken som står der med `flags` ville gjort, uten å se
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 623 | 1.37 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+| 623 | 1.42 | region, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

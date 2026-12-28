@@ -1504,6 +1504,22 @@ impl RestStore {
         return block_entity_in(self.bytes, from, x, y, z)
     }
 
+    /// `block_entities` with nothing in each but its type and its place, `packed_block_entity_stubs`.
+    pub fn block_entity_stubs(self, k: i64) -> List<Tag> {
+        if self.no_be_keys.contains(k) {
+            return List<Tag>()
+        }
+        let span = self.spans.get(k) else return List<Tag>()
+        if span & SPAN_COMPRESSED != 0 {
+            let raw = self.raw_span(span)
+            let from = if let off = self.be_offs.get(k) { usize(off) } else { entities_start(raw, 0) }
+            return stubs_from(raw, from)
+        }
+        let start = usize.wrap(span >> 32)
+        let from = if let off = self.be_offs.get(k) { start + usize(off) } else { entities_start(self.bytes, start) }
+        return stubs_from(self.bytes, from)
+    }
+
     /// Whether `wanted` has the type, the `id`, of any block entity the chunk at `k`'s rest saved, as
     /// `block_entities` gives them: only their types are read, whatever else they hold passed over by
     /// its bytes, so no tag is made of a chest's items.
@@ -1541,6 +1557,23 @@ impl RestStore {
             return read_block_entities_from(self.bytes, start + usize(off))
         }
         return block_entities_at(self.bytes, start)
+    }
+
+    /// `block_entities` without the `Items` of each whose type `lean` takes, passed over by their
+    /// bytes, for what reads no container's items.
+    pub fn block_entities_without_items<F: Fn(String) -> bool>(self, k: i64, lean: F) -> List<Tag> {
+        if self.no_be_keys.contains(k) {
+            return List<Tag>()
+        }
+        let span = self.spans.get(k) else return List<Tag>()
+        if span & SPAN_COMPRESSED != 0 {
+            let raw = self.raw_span(span)
+            let from = if let off = self.be_offs.get(k) { usize(off) } else { entities_start(raw, 0) }
+            return without_items_from(raw, from, lean)
+        }
+        let start = usize.wrap(span >> 32)
+        let from = if let off = self.be_offs.get(k) { start + usize(off) } else { entities_start(self.bytes, start) }
+        return without_items_from(self.bytes, from, lean)
     }
 
     /// The structures' starts and references the chunk at `k`'s rest saved, as they were saved,
@@ -2108,6 +2141,52 @@ pub fn packed_block_entities(b: List<u8>) -> List<Tag> {
     return read_block_entities_from(b, 0)
 }
 
+/// `packed_block_entities` with nothing in each but its `id`, where that's a string, and its `x`, `y`
+/// and `z` as ints, as `place_of` reads them, for what asks only where those of a type are: what
+/// chests hold is passed over by its bytes. One that isn't a compound is an end tag, so each is
+/// still where it was among them.
+pub fn packed_block_entity_stubs(b: List<u8>) -> List<Tag> {
+    return stubs_from(b, 0)
+}
+
+fn stubs_from(b: List<u8>, from: usize) -> List<Tag> {
+    var at = from
+    let count = usize(var_at(b, mut at))
+    var out = List<Tag>()
+    for _ in 0..count {
+        if b[at] != 10 {
+            skip_unnamed(b, mut at)
+            out.push(Tag.End)
+            continue
+        }
+        at += 1
+        at += 2 + (usize(b[at]) << 8 | usize(b[at + 1]))
+        var tags = JavaHashMap<String, Tag>()
+        loop {
+            let kind = b[at]
+            at += 1
+            if kind == 0 {
+                break
+            }
+            let n = usize(b[at]) << 8 | usize(b[at + 1])
+            at += 2
+            if n == 1 and b[at] >= 120u8 and b[at] <= 122u8 {
+                let name = if b[at] == 120u8 { "x" } else if b[at] == 121u8 { "y" } else { "z" }
+                tags.insert(String(name), Tag.Int(placed_number(kind, b, at + 1) ?? 0))
+            } else if kind == 8 and n == 2 and b[at] == 105u8 and b[at + 1] == 100u8 {
+                let len = usize(b[at + 2]) << 8 | usize(b[at + 3])
+                if let id = String.from_utf8(b[at + 4..at + 4 + len].copy()) {
+                    tags.insert(String("id"), Tag.Str(id))
+                }
+            }
+            at += n
+            skip_payload(kind, b, mut at)
+        }
+        out.push(Tag.Compound(tags))
+    }
+    return out
+}
+
 // The block entities of the rest packed in `b` from `start`.
 fn block_entities_at(b: List<u8>, start: usize) -> List<Tag> {
     return read_block_entities_from(b, entities_start(b, start))
@@ -2122,6 +2201,71 @@ fn read_block_entities_from(b: List<u8>, from: usize) -> List<Tag> {
         out.push(read_unnamed(b, mut at, mut accounter)!)
     }
     return out
+}
+
+// `read_block_entities_from`, each whose type `lean` takes without its `Items`.
+fn without_items_from<F: Fn(String) -> bool>(b: List<u8>, from: usize, lean: F) -> List<Tag> {
+    var at = from
+    var accounter = Accounter.unlimited()
+    let count = usize(var_at(b, mut at))
+    var out = List<Tag>()
+    for _ in 0..count {
+        let start = at
+        if let t = without_items(b, mut at, mut accounter, lean) {
+            out.push(t)
+        } else {
+            at = start
+            out.push(read_unnamed(b, mut at, mut accounter)!)
+        }
+    }
+    return out
+}
+
+// The block entity at `at` without its `Items`, or none where it's to be read whole: one with
+// `Items` and a type `lean` doesn't take, or that isn't a compound. Its keys are read as UTF-8, so
+// one that Java's own form writes another way is read whole too.
+fn without_items<F: Fn(String) -> bool>(b: List<u8>, at: mut usize, accounter: mut Accounter, lean: F) -> Tag? {
+    if b[at] != 10 {
+        return none
+    }
+    at += 1
+    at += 2 + (usize(b[at]) << 8 | usize(b[at + 1]))
+    var tags = JavaHashMap<String, Tag>()
+    var holds = false
+    while b[at] != 0 {
+        let kind = b[at]
+        let n = usize(b[at + 1]) << 8 | usize(b[at + 2])
+        let name = at + 3
+        if named(b, name, n, "Items") {
+            holds = true
+            at = name + n
+            skip_payload(kind, b, mut at)
+            continue
+        }
+        let key = String.from_utf8(b[name..name + n].copy()) else return none
+        tags.insert(key, read_unnamed(b, mut at, mut accounter)!)
+    }
+    at += 1
+    if holds {
+        let Tag.Str(id) = tags.find("id") else return none
+        if not lean(id) {
+            return none
+        }
+    }
+    return some(Tag.Compound(tags))
+}
+
+// Whether the name of `n` bytes at `at` is `name`.
+fn named(b: List<u8>, at: usize, n: usize, name: str) -> bool {
+    if n != name.len() {
+        return false
+    }
+    for i in 0..n {
+        if b[at + i] != name.byte_at(i) {
+            return false
+        }
+    }
+    return true
 }
 
 // The block entity of those packed in `b` from `from`, as `read_block_entities_from` reads them,

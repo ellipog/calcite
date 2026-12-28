@@ -767,11 +767,7 @@ impl Tracker {
         return not self.passengers.is_empty()
     }
 
-    /// Zero-copy fast path of `send_living_changes` when the living entity's `Body` needs no
-    /// mutation (`effects_dirty == false`, `sync_position == false`, `needs_sync == false`,
-    /// `sync_velocity == false`, `predicted == (0, 0, 0)`, and `data.is_dirty() == false`).
-    /// Produces the exact same `Tracker` state transitions and `Sent` list without moving a 4 KB
-    /// `Mob` out of `Entities.all`.
+    /// Moves pending steps by the displacement already predicted by viewers.
     pub fn apply_predicted(mut self, px: f64, py: f64, pz: f64) {
         if self.living and not self.no_steps and px * px + py * py + pz * pz > f64(1.0e-5f32) {
             for i in 0..self.steps.len() {
@@ -782,6 +778,8 @@ impl Tracker {
         }
     }
 
+    /// Fast path of `send_living_changes` when the living entity's `Body` needs no mutation.
+    /// The caller checks for pending syncs and dirty data and applies predicted movement first.
     pub fn send_living_state(mut self, x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, y_rot_f: f32, x_rot_f: f32, y_head_rot: f32, on_ground: bool, precise: bool, fall_flying: bool, vehicle: i32?, passengers: List<i32>, out: mut List<Sent>) {
         if (not passengers.is_empty() or not self.passengers.is_empty()) and passengers != self.passengers {
             out.push(Sent.Passengers(passengers.copy()))
@@ -812,13 +810,7 @@ impl Tracker {
             let x_rot = pack_degrees(x_rot_f)
             let turned = self.arrow or (i32(y_rot) - i32(self.sent_y_rot)).abs() >= 1 or (i32(x_rot) - i32(self.sent_x_rot)).abs() >= 1
             self.teleport_delay += 1
-            var path = List<PathStep>()
-            if self.living and not self.no_steps {
-                self.add_step(x, y, z)
-                path = self.steps.copy()
-                self.steps.clear()
-                self.since_step = 0
-            }
+            let has_path = self.finish_path(x, y, z)
             let dx = x - self.base_x
             let dy = y - self.base_y
             let dz = z - self.base_z
@@ -837,16 +829,16 @@ impl Tracker {
             if precise or self.teleport_delay > 400 or self.was_riding or self.was_on_ground != on_ground {
                 self.was_on_ground = on_ground
                 self.teleport_delay = 0
-                if path.is_empty() {
+                if not has_path {
                     moved = some(Sent.Sync(x, y, z, y_rot_f, x_rot_f, head_rot, on_ground))
                 } else {
-                    moved = some(Sent.StepsSync(path, false, y_rot_f, x_rot_f, head_rot, on_ground))
+                    moved = some(Sent.StepsSync(self.steps.copy(), false, y_rot_f, x_rot_f, head_rot, on_ground))
                 }
                 has_position = true
                 has_rotation = true
                 sent_head_in_sync = true
-            } else if send_position and not path.is_empty() {
-                if let deltas = deltas_of(self.base_x, self.base_y, self.base_z, path) {
+            } else if send_position and has_path {
+                if let deltas = deltas_of(self.base_x, self.base_y, self.base_z, self.steps) {
                     if turned {
                         moved = some(Sent.StepsPosRot(deltas, false, y_rot, x_rot, on_ground))
                         has_rotation = true
@@ -854,7 +846,7 @@ impl Tracker {
                         moved = some(Sent.StepsPos(deltas, false, on_ground))
                     }
                 } else {
-                    moved = some(Sent.StepsSync(path, false, y_rot_f, x_rot_f, head_rot, on_ground))
+                    moved = some(Sent.StepsSync(self.steps.copy(), false, y_rot_f, x_rot_f, head_rot, on_ground))
                     has_rotation = true
                     sent_head_in_sync = true
                 }
@@ -879,6 +871,7 @@ impl Tracker {
                 moved = some(Sent.Rot(y_rot, x_rot, on_ground))
                 has_rotation = true
             }
+            if has_path { self.steps.clear() }
             if sent_head_in_sync and self.living {
                 self.sent_head = pack_degrees(head_rot)
             }
@@ -1141,13 +1134,7 @@ impl Tracker {
         let (px, py, pz) = e.predicted
         e.predicted = (0.0, 0.0, 0.0)
         if self.living and not self.no_steps {
-            if px * px + py * py + pz * pz > f64(1.0e-5f32) {
-                var moved = List<PathStep>()
-                for s in self.steps {
-                    moved.push(PathStep { x: s.x + px, y: s.y + py, z: s.z + pz, ticks: s.ticks })
-                }
-                self.steps = moved
-            }
+            self.apply_predicted(px, py, pz)
             self.since_step += 1
             if e.sync_position {
                 e.sync_position = false
@@ -1184,15 +1171,7 @@ impl Tracker {
             let x_rot = pack_degrees(e.x_rot)
             let turned = self.arrow or (i32(y_rot) - i32(self.sent_y_rot)).abs() >= 1 or (i32(x_rot) - i32(self.sent_x_rot)).abs() >= 1
             self.teleport_delay += 1
-            // `getPositionPath`: a living entity's steps, the last where it is, which are then
-            // cleared; none for an item's, or where it has none, which is where it is.
-            var path = List<PathStep>()
-            if self.living and not self.no_steps {
-                self.add_step(e.x, e.y, e.z)
-                path = self.steps.copy()
-                self.steps.clear()
-                self.since_step = 0
-            }
+            let has_path = self.finish_path(e.x, e.y, e.z)
             let dx = e.x - self.base_x
             let dy = e.y - self.base_y
             let dz = e.z - self.base_z
@@ -1215,12 +1194,12 @@ impl Tracker {
             if e.precise or self.teleport_delay > 400 or self.was_riding or self.was_on_ground != e.on_ground {
                 self.was_on_ground = e.on_ground
                 self.teleport_delay = 0
-                moved = some(sync_of(e, path, head_rot, start_immediately))
+                moved = some(sync_of(e, if has_path { self.steps.copy() } else { [] }, head_rot, start_immediately))
                 has_position = true
                 has_rotation = true
                 sent_head_in_sync = true
-            } else if send_position and not path.is_empty() {
-                if let deltas = deltas_of(self.base_x, self.base_y, self.base_z, path) {
+            } else if send_position and has_path {
+                if let deltas = deltas_of(self.base_x, self.base_y, self.base_z, self.steps) {
                     if turned {
                         moved = some(Sent.StepsPosRot(deltas, start_immediately, y_rot, x_rot, e.on_ground))
                         has_rotation = true
@@ -1228,7 +1207,7 @@ impl Tracker {
                         moved = some(Sent.StepsPos(deltas, start_immediately, e.on_ground))
                     }
                 } else {
-                    moved = some(sync_of(e, path, head_rot, start_immediately))
+                    moved = some(sync_of(e, self.steps.copy(), head_rot, start_immediately))
                     has_rotation = true
                     sent_head_in_sync = true
                 }
@@ -1253,6 +1232,7 @@ impl Tracker {
                 moved = some(Sent.Rot(y_rot, x_rot, e.on_ground))
                 has_rotation = true
             }
+            if has_path { self.steps.clear() }
             if sent_head_in_sync and (self.living or self.head != none) {
                 self.sent_head = pack_degrees(head_rot)
             }
@@ -1334,6 +1314,15 @@ impl Tracker {
         self.since_step = since
     }
 
+    // getPositionPath ends at the current position. Read deltas from the tracker in place
+    // and clear them after deciding the move. Only a full sync needs to own the path
+    fn finish_path(mut self, x: f64, y: f64, z: f64) -> bool {
+        if not self.living or self.no_steps { return false }
+        self.add_step(x, y, z)
+        self.since_step = 0
+        return not self.steps.is_empty()
+    }
+
     // `addStep`: a step where it is, where a tick's gone since the last.
     fn add_step(mut self, x: f64, y: f64, z: f64) {
         if self.since_step > 0 {
@@ -1344,11 +1333,11 @@ impl Tracker {
 }
 
 // `ClientboundEntityPositionSyncPacket.of`: where `e` is, along `path` where it has one.
-fn sync_of(e: Body, path: List<PathStep>, y_head_rot: f32, start_immediately: bool) -> Sent {
+fn sync_of(e: Body, path: own List<PathStep>, y_head_rot: f32, start_immediately: bool) -> Sent {
     if path.is_empty() {
         return Sent.Sync(e.x, e.y, e.z, e.y_rot, e.x_rot, y_head_rot, e.on_ground)
     }
-    return Sent.StepsSync(path.copy(), start_immediately, e.y_rot, e.x_rot, y_head_rot, e.on_ground)
+    return Sent.StepsSync(path, start_immediately, e.y_rot, e.x_rot, y_head_rot, e.on_ground)
 }
 
 // `VecDelta.Stepped.tryEncode`: each step's move from the one before, the first's from x, y, z,
@@ -1379,10 +1368,9 @@ pub fn steps_properties(count: usize, on_ground: bool) -> i32 {
     return (if on_ground { 1 } else { 0 }) | i32.wrap(count) << 1
 }
 
-/// The steps as `VecDelta.Stepped.write` writes a stepped delta (26.4): `start_immediately`
-/// BEFORE the steps loop, then each step's ticks and move.
-pub fn delta_bytes(steps: List<DeltaStep>, start_immediately: bool = false) -> List<u8> {
-    var w = Writer.new()
+/// Appends a stepped delta as `VecDelta.Stepped.write` does, with `start_immediately`
+/// before the steps. A turned move adds yaw and pitch after them.
+pub fn write_delta(w: mut Writer, steps: List<DeltaStep>, start_immediately: bool) {
     w.bool(start_immediately)
     for s in steps {
         w.varint(s.ticks)
@@ -1390,6 +1378,11 @@ pub fn delta_bytes(steps: List<DeltaStep>, start_immediately: bool = false) -> L
         w.i16(s.ya)
         w.i16(s.za)
     }
+}
+
+pub fn delta_bytes(steps: List<DeltaStep>, start_immediately: bool = false) -> List<u8> {
+    var w = Writer.new()
+    write_delta(mut w, steps, start_immediately)
     return w.into_bytes()
 }
 
@@ -1397,7 +1390,7 @@ pub fn delta_bytes(steps: List<DeltaStep>, start_immediately: bool = false) -> L
 /// 256ths of a turn.
 pub fn delta_rot_bytes(steps: List<DeltaStep>, start_immediately: bool, y_rot: i8, x_rot: i8) -> List<u8> {
     var w = Writer.new()
-    w.raw(delta_bytes(steps, start_immediately))
+    write_delta(mut w, steps, start_immediately)
     w.i8(y_rot)
     w.i8(x_rot)
     return w.into_bytes()

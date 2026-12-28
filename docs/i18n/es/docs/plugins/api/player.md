@@ -1278,7 +1278,7 @@ Todos los que tienen datos guardados en este servidor, conectados o no. Lee los 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 514 | 1.37 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 514 | 1.42 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1292,7 +1292,7 @@ Cuánto ha avanzado un jugador en un progreso, contando lo que esta llamada ha d
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 520 | 1.37 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 520 | 1.42 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1311,7 +1311,7 @@ Da a un jugador un criterio de un progreso, o se lo quita. El último que necesi
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 521 | 1.37 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 521 | 1.42 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
@@ -1332,7 +1332,7 @@ Hace que un jugador sostenga otra ranura de su barra rápida.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 534 | 1.37 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 534 | 1.42 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
@@ -1351,7 +1351,7 @@ Cuánto debe esperar un jugador para volver a usar un grupo de objetos.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 535 | 1.37 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 535 | 1.42 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
@@ -1370,7 +1370,7 @@ Fija cuánto debe esperar un jugador para volver a usar un grupo de objetos.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 536 | 1.37 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 536 | 1.42 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
@@ -1390,7 +1390,7 @@ Las recetas del libro de recetas de un jugador.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 546 | 1.37 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 546 | 1.42 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1408,7 +1408,7 @@ Pone recetas en el libro de recetas de un jugador, o las saca de él. Los ID que
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 547 | 1.37 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 547 | 1.42 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
@@ -1428,7 +1428,7 @@ Crea un jugador sin cliente: en la lista de jugadores y en el mundo como cualqui
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 666 | 1.37 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 666 | 1.42 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);

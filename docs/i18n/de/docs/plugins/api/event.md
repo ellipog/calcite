@@ -156,7 +156,7 @@ Legt fest, auf welchen der sechs Stufen von `EventLevel` das Plugin ein abonnier
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 657 | 1.37 | region, global, net, server, live | `events` | `core` | versionsunabhängig |
+| 657 | 1.42 | region, global, net, server, live | `events` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);
