@@ -13002,6 +13002,12 @@ pub struct Network {
     late_ends: List<EffectEnd> = []
     // The plugin whose call takes effects from somebody, which has told its own listeners.
     effect_taker: String = String()
+    // Whether everybody who's to hear of what a plugin has get on and off now has heard of it (CAL-2839).
+    rides_told: bool = false
+    // Whether the player it has get off is sent elsewhere next, so nobody hears of them put beside what they rode.
+    rider_goes: bool = false
+    // Who another plugin keeps on what they ride, so the teleport that was to come after it leaves them there.
+    kept_seats: List<(i32, i64)> = []
     // Whether a plugin hears of level changes, so `told_level` is kept.
     levels_heard: bool = false
     last_break_op: i64 = 0
@@ -54823,7 +54829,24 @@ impl Network {
             },
             "ride" => {
                 let onto = self.handled_in(m, "on")
+                // Nobody's to hear of it where it's `quiet`. Where it's `told`, its plugin has told its own listeners,
+                // so only the others are asked, of what it gets on `next` too. Where it's `free`, only one that rides
+                // nothing gets on. A player who `goes` elsewhere after it isn't put beside what they rode (CAL-2839).
+                let is_told = int_or(m, "told", 0) != 0
+                let under = self.ridden_by(picked, d)
+                if int_or(m, "free", 0) != 0 and under != none { return LiveAnswer.Refused(STATUS_CONFLICT, "it rides something") }
+                let goal = onto ?? self.handled_in(m, "next")
+                let goes = int_or(m, "goes", 0) != 0
+                if is_told and not self.others_let_ride(picked, d, goal, plugin) {
+                    if goes { self.kept_seats.push((self.picked_id(picked), self.world.game_time)) }
+                    return LiveAnswer.Refused(STATUS_CONFLICT, "a plugin keeps it as it is")
+                }
+                let (was_told, went) = (self.rides_told, self.rider_goes)
+                self.rides_told = is_told or int_or(m, "quiet", 0) != 0
+                self.rider_goes = goes
                 let on = self.plugin_ride(picked, d, onto, int_or(m, "on_player", 0) != 0)
+                self.rides_told = was_told
+                self.rider_goes = went
                 return if on { done } else { LiveAnswer.Refused(STATUS_CONFLICT, "it can't get on") }
             },
             "state" => {
@@ -56443,11 +56466,7 @@ impl Network {
     // where `on_player`, which the host says of a plugin that follows Paper: vanilla has nothing ride one
     // (CAL-2839).
     fn plugin_ride(mut self, who: Picked, d: usize, onto: Picked?, on_player: bool) -> bool {
-        let under = match who {
-            Picked.Player(slot) => self.connections[slot]!.value!.player.vehicle,
-            Picked.Entity(_, id) => self.entities[d]!.value!.list.vehicle_of(id),
-        }
-        if let v = under {
+        if let v = self.ridden_by(who, d) {
             if on_player and self.told_still_on(who, onto, v) { return true }
             self.off_now(who, d, v)
         }
@@ -56473,6 +56492,33 @@ impl Network {
             self.put_entities(d, es)
         }
         return boards
+    }
+
+    // What `who` in the level `d` rides.
+    fn ridden_by(self, who: Picked, d: usize) -> i32? {
+        return match who {
+            Picked.Player(slot) => self.connections[slot]!.value!.player.vehicle,
+            Picked.Entity(_, id) => self.entities[d]!.value!.list.vehicle_of(id),
+        }
+    }
+
+    // Whether the plugins besides `teller`, whose own listeners have heard it, let `who` get on `onto` and off
+    // what it rides, in that order, asked before anything is done, so one that refuses leaves all as it was
+    // (CAL-2839).
+    fn others_let_ride(mut self, who: Picked, d: usize, onto: Picked?, teller: String) -> bool {
+        if self.dry != none or not self.others_listen(EVENT_ENTITY_MOUNT, teller) { return true }
+        let id = self.picked_id(who)
+        let under = self.ridden_by(who, d)
+        let to = if let vehicle = onto { some(self.picked_id(vehicle)) } else { none }
+        if under == to { return true }
+        for (vehicle, on) in [(to, true), (under, false)] {
+            let v = vehicle else continue
+            self.unheard_by(EVENT_ENTITY_MOUNT, teller)
+            let may = self.mount_let(d, id, v, on, true)
+            self.heard_by_all()
+            if not may { return false }
+        }
+        return true
     }
 
     // Whether the player `who` is on the player `onto` already, `v`: their client's told so again, as Paper does
@@ -73913,7 +73959,7 @@ impl Network {
         let keeps = 8 | 16 | 32 | 64 | 128 | 256
         // Plugins hear of it as of a teleport while one runs that follows Paper, and can have them stay or go
         // elsewhere (CAL-2839).
-        if (x, y, z) != at and self.follows_paper() and self.plugins_listen(EVENT_PLAYER_TELEPORT) {
+        if (x, y, z) != at and not self.rider_goes and self.follows_paper() and self.plugins_listen(EVENT_PLAYER_TELEPORT) {
             let looks = (con.player.y_rot, con.player.x_rot)
             let client = plugin_player(con)
             let ((to, tx, ty, tz), turn) = self.teleport_event(mut con, d, x, y, z, looks, TELEPORT_CAUSE_DISMOUNT, client) ?? ((d, at.0, at.1, at.2), looks)
@@ -113618,7 +113664,7 @@ impl Network {
     // where not `on`, `entity_mount` (CAL-2835). They're only told where it's not `asked`, as it happens
     // whatever they say.
     fn mount_let(mut self, d: usize, id: i32, vehicle: i32, on: bool, asked: bool) -> bool {
-        if not self.plugins_listen(EVENT_ENTITY_MOUNT) { return true }
+        if self.rides_told or not self.plugins_listen(EVENT_ENTITY_MOUNT) { return true }
         let rider = self.entity_interact_handle(id) else return true
         let ridden = self.entity_interact_handle(vehicle) else return true
         let (x, z) = self.entity_column(d, vehicle) else return true
@@ -169992,6 +170038,16 @@ impl Network {
         if charge != none and con.player.waiting_for_respawn {
             self.put_conn(slot, con)
             return false
+        }
+        // A plugin's goes nowhere where another one keeps them in their seat.
+        if cause == TELEPORT_CAUSE_PLUGIN {
+            if let i = self.kept_seats.position(|k| k.0 == con.player.entity_id) {
+                let (_, when) = self.kept_seats.remove(i)
+                if con.player.vehicle != none and when == self.world.game_time {
+                    self.put_conn(slot, con)
+                    return true
+                }
+            }
         }
         // Turned toward something, `look`, they are only once they're there, so plugins hear of the turn before that.
         let looks = turned_to(con, wrap_degrees(if relatives & 8 != 0 { y_rot - con.player.y_rot } else { y_rot }), wrap_degrees(if relatives & 16 != 0 { x_rot - con.player.x_rot } else { x_rot }), relatives)

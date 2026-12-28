@@ -1,0 +1,289 @@
+/// Getting on and off as one converted plugin has it, for another plugin beside it on a live server (CAL-2839): it
+/// hears of it once, getting off before getting on, and what it refuses leaves everybody where they were. The first
+/// one's own listeners hear of it once too. The same for a mob, for the teleport of a player who gets off, and for
+/// arrows that a plugin has stick in somebody.
+module test.plugin_java_seats
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+// Has them get on and off. `one` and `two` are carts five blocks apart.
+const DRIVER: str = #"
+field Minecart one
+field Minecart two
+field Pig pig
+field Boolean refuses
+enable
+  refuses = Boolean.FALSE
+on VehicleEnterEvent
+  log "enters", e.getEntered().getName(), e.getVehicle().getName()
+on VehicleExitEvent
+  log "exits", e.getExited().getName(), e.getVehicle().getName()
+on EntityMountEvent
+  log "mounts", e.getEntity().getName(), e.getMount().getName()
+  e.setCancelled(refuses.booleanValue())
+on EntityDismountEvent
+  log "leaves", e.getEntity().getName(), e.getDismounted().getName()
+on PlayerTeleportEvent
+  log "put", e.getPlayer().getName(), e.getCause()
+on ArrowBodyCountChangeEvent
+  log "arrows", e.getEntity().getName(), e.getOldAmount(), e.getNewAmount()
+command ready
+  World w = Bukkit.getWorlds().get(0) as World
+  one = w.spawn(new Location(w, 10.5, -60.0, 0.5), Minecart.class) as Minecart
+  one.setCustomName("one")
+  two = w.spawn(new Location(w, 10.5, -60.0, 5.5), Minecart.class) as Minecart
+  two.setCustomName("two")
+  pig = w.spawn(new Location(w, 14.5, -60.0, 0.5), Pig.class) as Pig
+  pig.setCustomName("pig")
+  pig.setAI(false)
+command one
+  log "gives", one.addPassenger(Bukkit.getPlayer("Ann"))
+command two
+  log "gives", two.addPassenger(Bukkit.getPlayer("Ann"))
+command set
+  log "gives", two.setPassenger(Bukkit.getPlayer("Ann"))
+command eject
+  log "gives", one.eject()
+command remove
+  log "gives", one.removePassenger(Bukkit.getPlayer("Ann"))
+command leave
+  log "gives", Bukkit.getPlayer("Ann").leaveVehicle()
+command pigone
+  log "gives", one.addPassenger(pig)
+command pigtwo
+  log "gives", two.addPassenger(pig)
+command pigoff
+  log "gives", pig.leaveVehicle()
+command away
+  log "gives", Bukkit.getPlayer("Ann").teleport(new Location(Bukkit.getWorlds().get(0) as World, 20.5, -60.0, 0.5))
+command arrows
+  Bukkit.getPlayer("Ann").setArrowsInBody(3, true)
+command within
+  log "gives", one.addPassenger(Bukkit.getPlayer("Ann")), Bukkit.getPlayer("Ann").isInsideVehicle(), one.getPassengers().size()
+command refuse
+  refuses = Boolean.TRUE
+command allow
+  refuses = Boolean.FALSE
+command who
+  log "who", Bukkit.getPlayer("Ann").isInsideVehicle(), one.getPassengers().size(), two.getPassengers().size(), Bukkit.getPlayer("Ann").getArrowsInBody()
+"#
+
+// The one beside it, which refuses what it's told to.
+const GUARD: str = #"
+field String no
+enable
+  no = "nothing"
+on VehicleEnterEvent
+  log "enters", e.getEntered().getName(), e.getVehicle().getName()
+  if no.equals("enter")
+    e.setCancelled(true)
+  end
+on VehicleExitEvent
+  log "exits", e.getExited().getName(), e.getVehicle().getName()
+  if no.equals("exit")
+    e.setCancelled(true)
+  end
+on EntityMountEvent
+  log "mounts", e.getEntity().getName(), e.getMount().getName()
+  if no.equals("mount")
+    e.setCancelled(true)
+  end
+on EntityDismountEvent
+  log "leaves", e.getEntity().getName(), e.getDismounted().getName()
+  if no.equals("dismount")
+    e.setCancelled(true)
+  end
+on PlayerTeleportEvent
+  log "put", e.getPlayer().getName(), e.getCause()
+  if no.equals("teleport")
+    e.setCancelled(true)
+  end
+on ArrowBodyCountChangeEvent
+  log "arrows", e.getEntity().getName(), e.getOldAmount(), e.getNewAmount()
+  if no.equals("arrows")
+    e.setCancelled(true)
+  end
+command noenter
+  no = "enter"
+command noexit
+  no = "exit"
+command nomount
+  no = "mount"
+command nodismount
+  no = "dismount"
+command noteleport
+  no = "teleport"
+command noarrows
+  no = "arrows"
+command yes
+  no = "nothing"
+"#
+
+struct Scene {
+    s: Server
+    ann: usize
+}
+
+impl Scene {
+    // What each of the two logs of one command and of three ticks after it.
+    fn says(mut self, command: str) -> (List<String>, List<String>) {
+        self.s.rig.accept_pending(self.ann)
+        self.s.log.clear()
+        self.s.rig.console(String(command))
+        self.s.rig.tick_n(3)
+        self.s.listen()
+        self.s.rig.accept_pending(self.ann)
+        let told = self.s.log.copy()
+        return (heard(told, "[driver] "), heard(told, "[guard] "))
+    }
+
+    fn quietly(mut self, commands: List<str>) {
+        for c in commands { _ = self.says(c) }
+    }
+
+    fn want(mut self, command: str, first: List<str>, other: List<str>, what: str) {
+        let (told, second) = self.says(command)
+        self.s.want(told == first.map(|l| String(l)), "{what}, the one that does it: {told}")
+        self.s.want(second == other.map(|l| String(l)), "{what}, the other: {second}")
+    }
+
+    fn sits(mut self, is: str, what: String) {
+        let (told, _) = self.says("who")
+        self.s.want(told == ["who {is}"], "{what}: {told}")
+    }
+}
+
+fn heard(log: List<String>, from: str) -> List<String> {
+    return log.filter(|l| l.starts_with(from) and not l.contains(" runs once this call of the plugin is over")).map(|l| l.trim_prefix(from).copy())
+}
+
+fn sorted(lines: List<String>) -> List<String> {
+    var out = lines.copy()
+    out.sort()
+    return out
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    for (name, lines) in [("Driver", DRIVER), ("Guard", GUARD)] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar, plugin_jar(name, lines))!
+        let told = convert(calx, [jar], join(plugins, "{name.to_lower_root()}.calcite"))
+        assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    }
+    var s = Server.start(dir.copy())
+    s.rig.console("gamerule minecraft:spawn_mobs false")
+    let ann = s.join("Ann")
+    s.rig.tick_n(3)
+    var h = Scene { s: s, ann: ann }
+    h.quietly(["ready"])
+    let gives = "gives true"
+    let on_one: List<str> = ["enters Ann one", "mounts Ann one"]
+    let off_one: List<str> = ["exits Ann one", "leaves Ann one", "put Ann DISMOUNT"]
+    let to_two: List<str> = ["enters Ann two", "mounts Ann two", "exits Ann one", "leaves Ann one", "put Ann DISMOUNT"]
+
+    // On and off, by each of the calls.
+    h.want("one", ["enters Ann one", "mounts Ann one", gives], on_one, "she gets on")
+    h.sits("true 1 0 0", String("she's on it"))
+    for call in ["eject", "remove", "leave"] {
+        let (owned, other) = h.says(call)
+        // Her teleport is told of once the call is over where others hear of it.
+        h.s.want(sorted(owned) == sorted(["exits Ann one", "leaves Ann one", "put Ann DISMOUNT", gives].to_list().map(|l| String(l))), "{call}: {owned}")
+        h.s.want(other == off_one.map(|l| String(l)), "{call}, the other: {other}")
+        h.sits("false 0 0 0", "off by {call}")
+        h.quietly(["one"])
+        h.sits("true 1 0 0", "on again after {call}")
+    }
+
+    // Straight from one to the other.
+    let (owned, other) = h.says("two")
+    h.s.want(sorted(owned) == sorted(["enters Ann two", "mounts Ann two", "exits Ann one", "leaves Ann one", "put Ann DISMOUNT", gives].to_list().map(|l| String(l))), "from one to two: {owned}")
+    h.s.want(other == to_two.map(|l| String(l)), "from one to two, the other: {other}")
+    h.sits("true 0 1 0", String("she's on the second"))
+    h.quietly(["leave", "one"])
+    for (no, n) in [("noenter", 1usize), ("nomount", 2usize), ("noexit", 3usize), ("nodismount", 4usize)] {
+        h.quietly([no])
+        let (_, asked) = h.says("two")
+        h.s.want(asked == to_two[0..n].map(|l| String(l)), "{no}, asked: {asked}")
+        h.sits("true 1 0 0", "{no}, she's where she was")
+    }
+    h.quietly(["noteleport"])
+    let (_, put) = h.says("two")
+    h.s.want(put == to_two.map(|l| String(l)), "not put beside it: {put}")
+    h.sits("true 0 1 0", String("she's on the second all the same"))
+
+    // What the other refuses doesn't happen.
+    h.quietly(["yes", "leave"])
+    for (no, n) in [("noenter", 1usize), ("nomount", 2usize)] {
+        h.quietly([no])
+        let (_, asked) = h.says("one")
+        h.s.want(asked == on_one[0..n].map(|l| String(l)), "{no}: {asked}")
+        h.sits("false 0 0 0", "{no}, she's on nothing")
+    }
+    h.quietly(["yes"])
+    h.want("within", ["enters Ann one", "mounts Ann one", "gives true true 1"], on_one, "the call sees her on it")
+    for (no, n) in [("noexit", 1usize), ("nodismount", 2usize)] {
+        h.quietly([no])
+        for call in ["eject", "remove", "leave"] {
+            let (_, asked) = h.says(call)
+            h.s.want(asked == off_one[0..n].map(|l| String(l)), "{no}, {call}: {asked}")
+            h.sits("true 1 0 0", "{no}, {call}, she's on it still")
+        }
+    }
+
+    // A teleport takes her off, unless that's refused.
+    let (_, kept) = h.says("away")
+    h.s.want(not kept.contains("put Ann DISMOUNT"), "kept in her seat: {kept}")
+    h.sits("true 1 0 0", String("she goes nowhere"))
+    h.quietly(["yes"])
+    let (goes, seen) = h.says("away")
+    for (who, all) in [("own", goes), ("other", seen)] {
+        for line in ["put Ann PLUGIN", "exits Ann one", "leaves Ann one"] {
+            h.s.want(all.filter(|l| l == line).len() == 1, "{who}, {line} once: {all}")
+        }
+        h.s.want(not all.contains("put Ann DISMOUNT"), "{who}, not put beside it: {all}")
+    }
+    h.sits("false 0 0 0", String("she's away"))
+
+    // What the first one's own listeners refuse the other never hears of.
+    h.quietly(["refuse"])
+    h.want("one", ["enters Ann one", "mounts Ann one", "gives false"], [], "its own refuse it")
+    h.quietly(["allow"])
+
+    // A mob, which nobody hears put anywhere.
+    h.want("pigone", ["enters pig one", "mounts pig one", gives], ["enters pig one", "mounts pig one"], "the pig gets on")
+    h.want("pigtwo", ["enters pig two", "mounts pig two", "exits pig one", "leaves pig one", gives], ["enters pig two", "mounts pig two", "exits pig one", "leaves pig one"], "the pig, from one to two")
+    h.sits("false 0 1 0", String("the pig's on the second"))
+    h.quietly(["nomount"])
+    _ = h.says("pigone")
+    h.sits("false 0 1 0", String("the pig stays on the second"))
+    h.quietly(["nodismount"])
+    _ = h.says("pigoff")
+    h.sits("false 0 1 0", String("the pig isn't let off"))
+    h.quietly(["yes"])
+    h.want("pigoff", ["exits pig two", "leaves pig two", gives], ["exits pig two", "leaves pig two"], "the pig gets off")
+    h.sits("false 0 0 0", String("the pig's off"))
+
+    // Arrows.
+    h.quietly(["noarrows"])
+    h.want("arrows", ["arrows Ann 0 3"], ["arrows Ann 0 3"], "arrows that the other refuses")
+    h.sits("false 0 0 0", String("she has none"))
+    h.quietly(["yes"])
+    h.want("arrows", ["arrows Ann 0 3"], ["arrows Ann 0 3"], "arrows")
+    h.sits("false 0 0 3", String("she has them"))
+    h.s.stop()
+    h.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
