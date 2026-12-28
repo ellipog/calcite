@@ -1,5 +1,6 @@
 /// Checks what a plugin can say of a mob for clients and of how it jumps (CAL-2839), on a live server, natively
 /// and on Wasmtime: a value of its data as clients have it, the type they take it for, and a jump as its kind does it.
+/// And that clients hear of a falling block again once a plugin has made it another block, and only then.
 module test.plugin_entity_ways
 
 import protocol.chat.{ServerboundChatCommand}
@@ -100,6 +101,57 @@ fn types_for(rig: mut Rig, name: str) -> List<String> {
     return out
 }
 
+/// The blocks, by the number clients have, that the falling blocks among `all` are added as, each with its values
+/// right behind it.
+fn falling_among(all: List<(String, List<u8>)>) -> List<i32> {
+    let types = builtin_entries(ENTITY_TYPES)
+    var out = List<i32>()
+    for i in 0..all.len() {
+        let (name, body) = all[i]
+        if name != "add_entity" { continue }
+        var r = Reader.new(body.copy())
+        let made = ClientboundAddEntity.read(mut r)!
+        var rest = Reader.new(made.body.copy())
+        _ = rest.uuid()!
+        if types[usize.wrap(rest.varint()!)] != "falling_block" { continue }
+        for _ in 0..3 { _ = rest.f64()! }
+        assert(rest.u8()! == 0u8, "it hangs still")
+        for _ in 0..3 { _ = rest.u8()! }
+        out.push(rest.varint()!)
+        assert(all[i + 1].0 == "set_entity_data", "its values come behind it, not {all[i + 1].0}")
+    }
+    return out
+}
+
+/// A falling block that hangs in the air, made another block by a plugin.
+fn falls_as_another(rig: mut Rig, steve: usize) {
+    rig.console("execute at Steve run summon minecraft:falling_block ~2 ~6 ~ \{NoGravity:1b,Time:1,BlockState:\{Name:\"minecraft:sand\"\}\}")
+    rig.tick_n(5)
+    let made = got(mut rig, steve, String("ways:act falling_block set \{patch:\{BlockState:\{Name:'minecraft:oak_log',Properties:\{axis:'x'\}\}\}\}"))
+    let shown = falling_among(made)
+    assert(shown.len() == 1, "it's added again once, not {shown.len()} times")
+    assert(not made.any(|p| p.0 == "remove_entities"), "nothing is taken away for it")
+    // The same block again, and another value of it.
+    for same in ["BlockState:\{Name:'minecraft:oak_log',Properties:\{axis:'x'\}\}", "DropItem:0b"] {
+        assert(falling_among(got(mut rig, steve, "ways:act falling_block set \{patch:\{{same}\}\}")).is_empty(), "{same} changes no block")
+    }
+    let turned = falling_among(got(mut rig, steve, String("ways:act falling_block set \{patch:\{BlockState:\{Name:'minecraft:oak_log',Properties:\{axis:'y'\}\}\}\}")))
+    assert(turned.len() == 1 and turned[0] != shown[0], "{turned} after {shown}")
+    assert(falling_among(got(mut rig, steve, String("ways:act falling_block set \{remove:['BlockState'],patch:\{BlockState:\{Name:'minecraft:oak_log'\}\}\}"))).is_empty(), "a log stands up by itself")
+
+    // Who comes later is told the same.
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let at = rig.configure(String("Cy"))
+    rig.clients[at].play_bytes = some([])
+    rig.finish_join(at)
+    rig.tick_n(40)
+    let sent: List<(i32, List<u8>)> = rig.clients[at].play_bytes.take() ?? []
+    let later = falling_among(sent.map(|p| (names[usize.wrap(p.0)].copy(), p.1.copy())))
+    assert(later == turned, "Cy is told of {later}, Steve of {turned}")
+    rig.console("kill @e[type=falling_block]")
+    rig.tick_n(2)
+}
+
 fn rising(rig: mut Rig) -> bool {
     rig.server.rcon("execute if entity @e[type=cow,tag=high]")
     let reply = "{rig.server.rcon_reply()}"
@@ -130,6 +182,8 @@ fn exercise(dir: String, runtime: String) {
     _ = got(mut rig, steve, String("ways:act zombie state \{shown_as:''\}"))
     let second = types_for(mut rig, "Bo")
     assert(second.contains("zombie") and not second.contains("pig"), "Bo is told of {second}")
+
+    falls_as_another(mut rig, steve)
 
     // It jumps, whether or not it wanted to.
     let block = "execute at @e[type=cow] if block ~ ~-0.1 ~ minecraft:air run tag @e[type=cow] add high"
