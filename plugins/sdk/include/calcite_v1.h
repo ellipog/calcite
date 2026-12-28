@@ -4518,9 +4518,9 @@ CALCITE_V1_IMPORT("worldgen_config") int32_t calcite_v1_worldgen_config(uint64_t
 /* Pauses a chunk, or resumes it, from the start of the world's next tick. A paused chunk stays
  * loaded and players still see it, walk in it and change it, but its entities, block entities,
  * scheduled ticks and random ticks stand still, as beyond the simulation distance. Nothing in it
- * is pushed, by what bumps into it or by an explosion. What rides something goes on or stands
- * still with what carries it, but players always go on, and can get off. No mobs spawn in it
- * naturally or as patrols, phantoms, cats, sieges or wandering traders. Its own mobs don't
+ * but players is pushed, by what bumps into it or by an explosion. What rides something goes on or
+ * stands still with what carries it, but players always go on, and can get off. No mobs spawn in
+ * it naturally or as patrols, phantoms, cats, sieges or wandering traders. Its own mobs don't
  * despawn, but still count towards the mob caps. Once it's resumed, its scheduled ticks and its
  * hoppers' cooldowns have as long left as they had, also if it was saved or unloaded meanwhile,
  * and a tick scheduled meanwhile waits its whole delay. It works for a chunk that isn't loaded yet
