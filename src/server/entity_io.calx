@@ -21,7 +21,7 @@ import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 import storage.entities.{EntityChunk, write_entities}
 import storage.region.{Compression, External, Stored}
-import storage.regions.{ChunkRead, encode_tag, encode_tag_cached, unpack_root}
+import storage.regions.{ChunkRead, SYNCS_AT_ONCE, encode_tag, encode_tag_cached, unpack_root}
 import storage.rescue.{Journal, JournalSetup, spatial_key}
 import storage.store.{RecordKind, RecordStore, StoreId, take_late}
 import world.poi.{POI_PROVIDER_READ_FAILED, PoiSource}
@@ -757,13 +757,6 @@ impl EntityIoState {
         if not self.journal_pending() {
             return false
         }
-        // Files synced at the same time take about as long as one, so with no read waiting, they all go.
-        let reading = self.inbox_reads + self.deferred_reads > 0
-        if not reading and not self.deterministic_saves and self.storage.syncs_together() {
-            let batch = self.writes.take_ready_all(self.gated, self.durable)
-            if not batch.is_empty() { self.flush_batch(batch) }
-            return true
-        }
         let overdue = match self.writes.waited_ready(self.now_ns(), self.gated, self.durable) {
             some(w) => w >= WRITE_WAIT_NS,
             none => false,
@@ -868,12 +861,34 @@ impl EntityIoState {
         return true
     }
 
-    // `write_all` a region at a time: one more region of what's ready is written, whether there was one.
-    fn write_more(mut self) -> bool {
+    // `write_all` a step at a time: one more region of what's ready is written, or for `ask`, a full save,
+    // several that are synced together. Whether there was one.
+    fn write_more(mut self, ask: Ask) -> bool {
         if self.flush_one_pending_region() { return true }
         if not self.finish_wrote or not self.writes.has_ready(self.gated, self.durable) { return false }
-        self.finish_wrote = self.write_one_region()
+        self.finish_wrote = if self.goes_together(ask) { self.write_regions() } else { self.write_one_region() }
         return self.finish_wrote
+    }
+
+    // Whether several regions go at the same time: where each is synced as it's written, that takes about as
+    // long as one. Only for a full save, which waits for all of them, and with no read waiting. All else
+    // goes a region at a time, so that what players wait for is read in between.
+    fn goes_together(self, ask: Ask) -> bool {
+        let Ask.Sync(_) = ask else return false
+        return self.inbox_reads + self.deferred_reads == 0 and not self.deterministic_saves and self.storage.syncs_together()
+    }
+
+    // As `write_one_region`, of up to `SYNCS_AT_ONCE` regions, so a read that comes waits about as long.
+    fn write_regions(mut self) -> bool {
+        if not self.journal_pending() { return false }
+        var batch = List<PendingEntityWrite>()
+        for _ in 0..SYNCS_AT_ONCE {
+            let region = self.writes.take_ready_region(true, self.gated, self.durable)
+            if region.is_empty() { break }
+            batch.extend(region)
+        }
+        if not batch.is_empty() { self.flush_batch(batch) }
+        return true
     }
 
     // Has all that's ready written, then `ask` answered, with reads in between (CAL-1902).
@@ -885,8 +900,9 @@ impl EntityIoState {
     }
 
     // One step of what `finish` was handed: the reads that wait, up to `READS_BETWEEN` chunks of them,
-    // then a region, and so on till there's no more to write. So a read waits for a region at most, and
-    // reads that keep coming don't keep the writes from the disk.
+    // then a region, and so on till there's no more to write. So a read waits for a region at most, or for
+    // as long as those of a full save that go together take, and reads that keep coming don't keep the
+    // writes from the disk.
     fn finish_step(mut self, ask: own Ask) {
         if self.finish_reads < READS_BETWEEN {
             let read = self.answer_read()
@@ -897,7 +913,7 @@ impl EntityIoState {
             }
         }
         self.finish_reads = 0
-        if self.write_more() or self.sync_more(ask) {
+        if self.write_more(ask) or self.sync_more(ask) {
             self.finishing = some(ask)
             return
         }

@@ -262,6 +262,45 @@ fn test_entity_io_read_priority_and_region_batching() {
     cleanup_dir(poi_dir)
 }
 
+// A full save's regions go to the disk several at a time, up to 8, where each is synced as it's written. A
+// read that waits is still answered first, and what isn't a full save goes a region at a time.
+fn test_entity_io_full_save_writes_regions_together() {
+    let net = Net.new()!
+    for (full, synced) in [(true, true), (true, false), (false, true)] {
+        let dir = fresh_dir("entity_together")
+        let store = RecordStore.anvil(StoreId.of_folder(dir.copy()), RecordKind.Entities, dir.copy(), synced)
+        var (state, asks, to_asks, done) = open_entity_io_state(store, Compression.Deflate, net.waker()!, true, false)
+        state.clock_override = some(1000u64)
+        for x in 0..12 {
+            let pos = ChunkPos { x: x * 32, z: 0 }
+            to_asks.send(Ask.Write(pos, some(entity_tag(pos, "minecraft:cow", "10.0")), 1))
+        }
+        var reply = Receiver<bool>()
+        to_asks.send(if full { Ask.Sync(reply.sender()) } else { Ask.Flush(reply.sender()) })
+        state.drain_asks(mut asks)
+        while state.inbox_len() > 0 { assert(step_entity_io(mut state, mut asks, false), "expected ingestion") }
+        assert(state.writes.len() == 12, "nothing is written before what's asked for, got {state.writes.len()} held")
+        to_asks.send(Ask.Read(ChunkPos { x: 0, z: 0 }))
+        assert(step_entity_io(mut state, mut asks, false) and done.next() != none, "the read is answered in the first step")
+        assert(state.writes.len() == 12, "no region goes before the read that waits")
+        assert(step_entity_io(mut state, mut asks, false), "expected regions to be written")
+        assert(state.writes.len() == if full and synced { 4 } else { 11 }, "full {full}, synced {synced}: {state.writes.len()} regions left after one step")
+        assert(reply.next() == none, "it's answered while there's more to write")
+        var steps = 0
+        var answer: bool? = none
+        while answer == none and steps < 50 {
+            _ = step_entity_io(mut state, mut asks, false)
+            answer = reply.next()
+            steps += 1
+        }
+        assert(answer == some(true) and state.writes.is_empty(), "it's answered once all of it is written")
+        for x in 0..12 { assert(exists(join(dir.copy(), "r.{x}.0.mca")), "r.{x}.0.mca is there") }
+        to_asks.send(Ask.Close)
+        assert(step_entity_io(mut state, mut asks, false), "expected close step")
+        cleanup_dir(dir)
+    }
+}
+
 fn test_entity_jobs_live_roundtrip() {
     let dir = fresh_dir("entity_live")
     let net = Net.new()!
@@ -1657,6 +1696,7 @@ pub fn main() {
     test_entity_io_oversized_write_batch_bounded_and_atomic()
     test_network_save_pass_with_fresh_chunk_keeps_move_atomic()
     test_entity_jobs_coalesced_batch_has_no_duplicate_keys()
+    test_entity_io_full_save_writes_regions_together()
     test_entity_jobs_live_roundtrip()
     test_entity_io_coalesced_aba_recovery()
     test_entity_io_cross_region_move_crash_atomicity()
