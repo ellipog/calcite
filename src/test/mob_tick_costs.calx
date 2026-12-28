@@ -31,7 +31,7 @@ import world.experience_orb.{Follower}
 import world.inside.{GatewayExit, Gateways, Rain}
 import world.living.{LivingFacts, Warding}
 import world.loot.{LocatedEntry, Loot, LootParams, location_entries, piercing_entries, tick_entries}
-import world.mob.{Mob, MobLight, ZOMBIE}
+import world.mob.{Mob, MobLight, PIG, ZOMBIE}
 import world.movement.{MovementStates}
 import world.navigation.{NavLevel, SentBlock}
 import world.pos.{BlockPos}
@@ -58,6 +58,9 @@ pub fn main() {
     let lf = LivingFacts.new(f)
     let mf = MobFacts.vanilla(4, [1], [2])
 
+    riding_turns(f, lf, mf)
+    push_across_player_turn(f, lf, mf)
+    despawn_across_player_turn(f, lf, mf)
     pushing_alone(f, lf, mf)
     pushing_crowd(f, lf, mf)
     pushed_apart_on_trapdoors(f, lf, mf)
@@ -74,6 +77,7 @@ pub fn main() {
         equipped_turns(loot, f, ms, bf, lf, mf, dest, close_portal, mount)
     }
     gone_turns(loot, f, ms, bf, lf, mf)
+    despawn_places(loot, f, lf, mf)
 
     println("ok")
 }
@@ -346,6 +350,41 @@ fn pushed_apart_on_trapdoors(f: Facts, lf: LivingFacts, mf: MobFacts) {
     while es2.tick_next_live(u64.MAX, f, ms, bf, lf, EmptyWear {}, mut w2, -64, false, List<Follower>(), mut sounds2, none) {}
     check(es2.mob(2).living.last_climbable == some((1, 64, 0)), String("the mob on the ladder climbed it"))
     check(es2.mob(2).living.body.vx <= 0.0, "the mob on the ladder isn't pushed away: {es2.mob(2).living.body.vx}")
+}
+
+// A rider earlier on the tick list has its one turn after its mount. Its ID
+// and its mount's differ from their row numbers, even in the uncut case.
+fn riding_turns(f: Facts, lf: LivingFacts, mf: MobFacts) {
+    let ms = MovementStates.new(f)
+    let bf = BodyFacts.new(f)
+    for split in [false, true] {
+        for hot in [false, true] {
+            var es = Entities.new()
+            es.debug_no_hot_reads = not hot
+            es.set_check_entities(true)
+            for id in [53, 9901] {
+                es.add_mob(Mob.made(lf, mf, ZOMBIE, 1u32, id, i64(id), 8.0, 64.0, 8.0))
+            }
+            check(es.start_riding(53, 9901, true), "mount before ticking")
+            if split {
+                var homes = Map<i32, usize>()
+                homes.insert(53, 1)
+                homes.insert(9901, 1)
+                es.migrate(homes, 2)
+            }
+            _ = es.hot_rows(some(true))
+            var w = world_of(f, [])
+            var sounds = List<EntitySound>()
+            es.begin_tick()
+            if split { es.begin_owner(1) }
+            while es.tick_next_live(u64.MAX, f, ms, bf, lf, EmptyWear {}, mut w, -64, false, List<Follower>(), mut sounds, none) {}
+            if split { es.end_owner() }
+            es.end_tick()
+            let passenger = es.mob(53)
+            check(es.mob(9901).living.body.tick_count == 1 and passenger.living.body.tick_count == 1, "one turn apiece, split {split}, hot {hot}")
+            check(passenger.living.body.vehicle == some(9901) and es.passengers_of(9901) == [53], "riding links, split {split}, hot {hot}")
+        }
+    }
 }
 
 // An overlapping sleeping player forces the general push path but contributes
@@ -693,6 +732,110 @@ fn gone_turns(loot: Loot, f: Facts, ms: MovementStates, bf: BodyFacts, lf: Livin
                 if split {
                     es.end_owner()
                 }
+                es.end_tick()
+            }
+        }
+    }
+}
+
+// One pig entered before the player and the other just after. The first
+// pushes the second before the player's turn, without ticking it early.
+fn push_across_player_turn(f: Facts, lf: LivingFacts, mf: MobFacts) {
+    let ms = MovementStates.new(f)
+    let bf = BodyFacts.new(f)
+    let players: List<Follower> = [Follower { id: 100, x: 1.0, y: 64.0, z: -32.0, eyes: 1.62f32, spectator: false, dead: false }]
+    var w = world_of(f, [])
+    var es = Entities.new()
+    for id in [1, 26] {
+        let x = if id == 1 { 0.5 } else { 0.8 }
+        var pig = Mob.made(lf, mf, PIG, 1u32, id, i64(id), x, 64.0, 0.5)
+        pig.living.body.on_ground = true
+        pig.living.body.entered = if id == 1 { 1u64 } else { 101u64 }
+        es.add_mob(pig)
+    }
+    es.begin_tick()
+    var sounds = List<EntitySound>()
+    while es.tick_next_live(100u64, f, ms, bf, lf, EmptyWear {}, mut w, -64, false, players, mut sounds, none) {}
+    check(es.mob(1).living.body.tick_count == 1 and es.mob(26).living.body.tick_count == 0, "wrong turns before the player")
+    check(es.mob(26).living.body.vx > 0.0, "the earlier pig did not push the later one")
+    es.end_tick()
+}
+
+// A pig that never despawns still rolls its idle chance before clearing
+// its timer. One that entered between two players sees the first one move.
+fn despawn_across_player_turn(f: Facts, lf: LivingFacts, mf: MobFacts) {
+    let ms = MovementStates.new(f)
+    let bf = BodyFacts.new(f)
+    var expected = List<(i32, i64)>()
+    for count in [2, 13] {
+        var w = world_of(f, [])
+        var players = List<Follower>()
+        for i in 0..count {
+            players.push(Follower { id: 100 + i, x: 0.5, y: 64.0, z: if i == 0 { -15.5 } else { 16.5 }, eyes: 1.62f32, spectator: i != 0, dead: false })
+        }
+        var es = Entities.new()
+        for i in 0..26 {
+            let x = 0.5 + 16.0 * f64(i / 3)
+            let z = 0.5 + 16.0 * f64(i % 3)
+            var pig = Mob.made(lf, mf, PIG, 1u32, i + 1, i64(i) + 11, x, 64.0, z)
+            pig.living.body.on_ground = true
+            pig.living.body.entered = u64.wrap(i + 1)
+            pig.no_action_time = 601
+            pig.persistence_required = i == 3
+            es.add_mob(pig)
+        }
+        // Updating an entry leaves the next pig after it in the list.
+        es.set_entered(25, 101u64)
+        es.begin_tick()
+        var sounds = List<EntitySound>()
+        while es.tick_next_live(100u64, f, ms, bf, lf, EmptyWear {}, mut w, -64, false, players, mut sounds, none) {}
+        check(es.mob(1).no_action_time == 1, "idle timer at 16 blocks")
+        check(es.mob(2).no_action_time == 602, "exactly 32 blocks and a spectator")
+        check(es.mob(25).living.body.tick_count == 0, "the pig after the player ticked too soon")
+        check(es.mob(26).living.body.tick_count == 0, "a smaller entry skipped the player turn")
+        players[0].x = 128.5
+        es.invalidate_near_players()
+        while es.tick_next_live(200u64, f, ms, bf, lf, EmptyWear {}, mut w, -64, false, players, mut sounds, none) {}
+        check(es.mob(25).no_action_time == 1, "the late pig missed the player move")
+        for id in 1..=26 {
+            let pig = es.mob(id)
+            check(pig.living.body.tick_count == 1, "wrong turn count for pig {id}")
+            let result = (pig.no_action_time, pig.living.body.random.raw_seed())
+            if count == 2 {
+                expected.push(result)
+            } else {
+                check(result == expected[usize.wrap(id - 1)], "different timer or random for pig {id} among {count} players")
+            }
+        }
+        es.end_tick()
+    }
+}
+
+// A listed chunk outside simulation still checks despawn. The middle player is a
+// spectator. The others straddle the mob, with the two closest tied in distance.
+// Switch the wider axis and move those two across both strict cutoffs between ticks.
+fn despawn_places(loot: Loot, f: Facts, lf: LivingFacts, mf: MobFacts) {
+    var w = world_of(f, [])
+    w.bounded = true
+    var es = Entities.new()
+    var mob = Mob.made(lf, mf, ZOMBIE, 1u32, 1, 1i64, 40.5, 64.0, -127.5)
+    mob.no_action_time = 1
+    es.add_mob(mob)
+    for n in [12, 13, 50] {
+        for distance in [31.999, 32.0, 32.001, 127.999, 128.0, 128.001] {
+            for by_z in [true, false] {
+                var players = List<Follower>()
+                for j in 0..n {
+                    let dir = if j % 2 == 0 { 1.0 } else { -1.0 }
+                    let gap = if j == 0 { 0.0 } else if j == 3 or j == 8 { distance } else { 200.0 + f64(j * 11) }
+                    let across = if gap <= distance { 0.0 } else { f64(j % 4) }
+                    let x = 40.5 + dir * (if by_z { across } else { gap })
+                    let z = -127.5 + dir * (if by_z { gap } else { across })
+                    players.push(Follower { id: j + 10, x: x, y: 64.0, z: z, eyes: 1.62f32, spectator: j == 0, dead: false })
+                }
+                es.begin_tick()
+                let due = es.skip_and_peek_fast(u64.MAX, w, players, false, loot.items) != none
+                check(due == (distance < 32.0 or distance > 128.0), "despawn at {distance} among {n} players, Z first {by_z}")
                 es.end_tick()
             }
         }

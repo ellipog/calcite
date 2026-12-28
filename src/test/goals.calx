@@ -41,7 +41,7 @@ import world.damage.{Damage, DamageTypes}
 import world.entity_data.{Value}
 import world.entity_facts.{path_block_tag_blocks, path_block_tag_names, path_fluid_tag_fluids, path_fluid_tag_names}
 import world.experience_orb.{Follower, Mask}
-import world.goals.{PlayerOrder, player_choices, nearest_player_in, nearest_avoided_in, FLAG_LOOK, FLAG_MOVE, Goal, GoalSelector, Kin, Looker, Melee, Sensing, TEMPT_COW, TEMPT_HORSE_FOOD, TEMPT_LLAMA_FOOD, TEMPT_NAUTILUS_BUCKET_FOOD, TEMPT_NAUTILUS_TAMING, TEMPT_PIG, TEMPT_RABBIT_FOOD, Temptations, nearest_avoided, nearest_enemy, nearest_player, sees}
+import world.goals.{Breed, PlayerOrder, player_choices, nearest_player_in, nearest_avoided_in, FLAG_LOOK, FLAG_MOVE, Goal, GoalSelector, Kin, Looker, Melee, Sensing, TEMPT_COW, TEMPT_HORSE_FOOD, TEMPT_LLAMA_FOOD, TEMPT_NAUTILUS_BUCKET_FOOD, TEMPT_NAUTILUS_TAMING, TEMPT_PIG, TEMPT_RABBIT_FOOD, Temptations, nearest_avoided, nearest_enemy, nearest_player, sees}
 import world.inside.{Rain, GatewayExit, Gateways}
 import world.entities.{Entities, Stabber}
 import world.living.{Kinetic, KineticCondition, LivingFacts, Reach, Shown, StabDue, Ward, after_absorb, Warding}
@@ -324,6 +324,44 @@ fn tick(s: Setup, a: mut Mob, w: mut World, cache: mut PathTypeCache, players: L
     a.living.shown_after.clear()
 }
 
+// Check both passes against the original walk from every possible resume point.
+fn check_running(g: GoalSelector) {
+    for full_turn in [false, true] {
+        for from in 0usize..=(g.len() + 1) {
+            var next: usize? = none
+            for i in from..g.len() {
+                if g.running(i) and (full_turn or g.every_tick(i)) {
+                    next = some(i)
+                    break
+                }
+            }
+            check(g.next_running(from, full_turn) == next, "wrong running goal after resume")
+        }
+    }
+}
+
+fn running_order() {
+    var g = GoalSelector.new()
+    check_running(g)
+    for i in 0usize..70usize {
+        g.add(3, FLAG_MOVE, i % 3 == 1, Goal.Float(0))
+    }
+    check_running(g)
+    for i in [0usize, 1usize, 62usize, 63usize, 64usize, 65usize, 69usize] {
+        g.set_running(i, true)
+    }
+    check_running(g)
+    // A trap removes itself, leaving the next goal in the same place, now inside the mask.
+    g.remove_at(63)
+    check(g.next_running(63, false) == some(63usize), "skipped the goal after a removed trap")
+    check_running(g)
+    g.set_running(63, false)
+    g.set_running(67, true)
+    check_running(g)
+    g.remove_at(0)
+    check_running(g)
+}
+
 // The selector's holds: B of priority 3 may take MOVE from A of 5, which stops it; C of 6 is kept
 // out of LOOK by A's hold, though A's stopped, until the holds are cleaned up.
 fn holds() {
@@ -342,6 +380,20 @@ fn holds() {
     check(not g.replaceable(2), "a stopped goal's hold let go before the cleanup")
     g.unlock_stopped()
     check(g.replaceable(2) and g.holder(0) == 1 and g.holder(1) == -1, "the cleanup let go of the wrong holds")
+    for k in 0..4 {
+        var one = GoalSelector.new()
+        let flag = 1u32 << u32.wrap(k)
+        one.add(2, flag, false, Goal.Float(0))
+        one.add(2, flag, false, Goal.Float(0))
+        check(one.replaceable(1), "a free control held out a goal")
+        one.set_running(0, true)
+        one.lock(k, 0)
+        check(not one.replaceable(1), "a goal took the only held control at equal priority")
+        one.set_running(0, false)
+        check(not one.replaceable(1), "a stopped goal lost the only held control before cleanup")
+        one.unlock_stopped()
+        check(one.replaceable(1), "the only held control stayed locked after cleanup")
+    }
     println("holds: a stopped goal's hold kept till the cleanup")
 }
 
@@ -540,6 +592,31 @@ fn cow(s: Setup) {
     var w = World { set: List<(i32, i32, i32, u32)>(), ground: default_of(s.f, "minecraft:grass_block") }
     var cache = PathTypeCache()
     var a = mob(s, COW, "cow", 0.5, 0.5, 155)
+    // A cow has float, panic, breed, tempt and follow-parent in its first five slots.
+    var g = a.live_goals()
+    check(g.start_possible(0, 0, 0, 0) and g.start_possible(3, 0, 0, 0), "a float or tempt goal was ruled out")
+    check(not g.start_possible(1, 0, 0, 0) and g.start_possible(1, 0, 0, 8), "a panic goal ignored its damage tags")
+    check(not g.start_possible(2, 0, 0, 0) and g.start_possible(2, 0, 1, 0), "a breed goal ignored love")
+    check(not g.start_possible(4, 0, 0, 0) and g.start_possible(4, -1, 0, 0), "a follow goal ignored age")
+    let parent = g.take_box(4) else panic("missing follow goal")
+    let temptation = g.take_box(3) else panic("missing tempt goal")
+    g.put_box(3, parent)
+    g.put_box(4, temptation)
+    check(not g.start_possible(3, 0, 0, 0) and g.start_possible(4, 0, 0, 0), "a moved goal retained its old start check")
+    let parent_goal = g.take(3) else panic("missing moved follow goal")
+    let breeding_goal = g.take(2) else panic("missing cow breed goal")
+    check(g.start_possible(2, 0, 0, 0) and g.start_possible(3, 0, 0, 0), "a loan left a start check behind")
+    g.put(2, parent_goal)
+    g.put(3, breeding_goal)
+    g.set_running(2, true)
+    g.remove_at(0)
+    g.shrink()
+    check(not g.start_possible(0, -1, 1, 0) and g.start_possible(0, 0, 0, 8), "the panic check did not move")
+    check(g.start_possible(1, -1, 0, 0) and not g.start_possible(1, 0, 1, 0), "the follow check did not move")
+    check(not g.start_possible(2, -1, 0, 0) and g.start_possible(2, 0, 1, 0), "the breed check did not move")
+    check(not g.breeding(), "a running parent goal counted as the replaced breed goal")
+    g.set_running(2, true)
+    check(g.breeding(), "a moved running breed goal was missed")
     let players: List<Follower> = [player(1, 4.5, 0.5, false, false)]
     var shown = List<Shown>()
     var looked = -1
@@ -550,6 +627,11 @@ fn cow(s: Setup) {
         let head = a.living.y_head_rot
         if looked < 0 and ((head - 270.0f32).abs() < 20.0f32 or (head + 90.0f32).abs() < 20.0f32) and a.living.body.x_rot != 0.0f32 {
             looked = t
+        }
+        if t == 0 or (strolled < 0 and a.navigating()) {
+            var snap = a.copy()
+            snap.mark_frozen_in_place()
+            check(snap.navigating() == a.navigating(), "a frozen cow lost its navigation state")
         }
         if strolled < 0 and a.navigating() {
             strolled = t
@@ -781,6 +863,34 @@ fn ingot(n: i32) -> Tag {
 // tick's ageing, out of love; without mob drops no orb; a cow in love beside only a pig in love
 // doesn't breed.
 fn breed(s: Setup) {
+    var selector = GoalSelector.new()
+    for _ in 0..64 {
+        selector.add(3, 0, false, Goal.Float(0))
+    }
+    selector.add(2, FLAG_MOVE | FLAG_LOOK, false, Goal.Breed(Breed { speed: 1.0 }))
+    selector.set_running(64, true)
+    check(selector.breeding(), "missing a running breed goal beyond the mask")
+    let lent = selector.take_box(64) else panic("missing breed goal")
+    check(not selector.breeding(), "a lent breed goal was still seen")
+    selector.put_box(64, lent)
+    selector.remove_at(0)
+    check(selector.breeding(), "missing the breed goal shifted into the mask")
+    let breed_goal = selector.take(63) else panic("missing shifted breed goal")
+    let other = selector.take(0) else panic("missing float goal")
+    selector.put(63, other)
+    selector.put(0, breed_goal)
+    check(not selector.breeding(), "the old slot still breeds after a replacement")
+    selector.set_running(0, true)
+    check(selector.breeding(), "a replaced goal's new slot didn't breed")
+    let moved = selector.take_box(0) else panic("missing new breed goal")
+    let swap = selector.take_box(1) else panic("missing goal to swap")
+    selector.put_box(0, swap)
+    selector.put_box(1, moved)
+    check(not selector.breeding(), "an old breed bit still counted its replacement")
+    selector.set_running(1, true)
+    check(selector.breeding(), "a breed goal put in a different box slot was missed")
+    selector.remove_at(0)
+    check(selector.breeding(), "removal lost the running breed goal")
     var w = World { set: List<(i32, i32, i32, u32)>(), ground: default_of(s.f, "minecraft:grass_block") }
     var cache = PathTypeCache()
     let partner = Kin { id: 9, species: COW, key: COW, x: 2.5, y: 1.0, z: 0.5, eyes: 1.3f32, bounds: Aabb { min_x: 2.05, min_y: 1.0, min_z: 0.05, max_x: 2.95, max_y: 2.4, max_z: 0.95 }, age: 0, in_love: true, alive: true, variant: 1 }
@@ -1734,6 +1844,7 @@ pub fn main() {
     let kinds = builtin_entries(7)
     let s = Setup { f: f, m: m, t: t, lf: lf, kinds: kinds.copy() }
     holds()
+    running_order()
     sight(s)
     nearest(s)
     ordered_players(s)
