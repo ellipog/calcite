@@ -4,12 +4,12 @@
 /// - `waits_for_the_level`: the provider opens and a read is answered while `level.dat` isn't written. A save
 ///   isn't in the journal or with the provider till it is. Then both have it.
 /// - `a_start_given_up`: it ends at once though its `level.dat` was never written.
-/// - `a_journal_that_cannot_start`: the start goes on, the log says it at the first save, which is kept and
-///   given to the provider once the journal can be written.
+/// - `a_journal_that_cannot_start`: the start goes on, and the log says once which folder can't be made and
+///   why. The first save is kept and given to the provider once the journal can be written.
 module test.provider_start
 
 import nbt.snbt.{parse}
-import server.log.{Entry}
+import server.log.{Entry, Level}
 import std.fs.{make_dir_all, read, remove_dir_all, remove_file, temp_dir, write}
 import std.thread.{Task, sleep}
 import std.time.{Instant}
@@ -66,7 +66,7 @@ impl Task for Saver {
         var store = self.store
         var to = self.to
         var lines = List<Entry>()
-        let good = store.write([(at(1), some(encode(nbt_of(at(1), "test:first"), Compression.Deflate)))], 1, mut lines).all_written()
+        let good = store.write([(at(2), some(encode(nbt_of(at(2), "test:first"), Compression.Deflate)))], 1, mut lines).all_written()
         to.send((store, good))
     }
 }
@@ -81,17 +81,26 @@ fn waits_for_the_level(dir: String) {
     check(store.read(at(1), mut lines)! == none, "a read before level.dat is written")
     _ = s.provider.calls()
     let saved = Receiver<(RecordStore, bool)>()
+    let began = unsafe { Instant.now() }
     _ = unsafe { Thread.spawn(Saver { store: store, to: saved.sender() }) }
     var back = saved
+    // The save asks what the provider has of the record, and only then comes to the journal.
+    var calls = List<String>()
+    while calls.is_empty() {
+        check(unsafe { Instant.now() }.nanos_since(began) < PATIENT_NS, "the save never came to the provider's thread")
+        unsafe { sleep(1000000) }
+        calls = s.provider.calls()
+    }
     unsafe { sleep(150000000) }
-    check(back.next() == none and s.provider.calls().is_empty(), "a save got to the provider before level.dat was written")
+    calls.extend(s.provider.calls())
+    check(back.next() == none and calls == ["read 2"] and s.provider.has(RecordKind.Entities, 2) == none, "a save got to the provider before level.dat was written: {calls}")
     check(journals(s.case) == 0 and read("{s.case}/world/level.dat")! == before, "the journal was started before level.dat was written")
     s.level.write(mut lines)
     check(lines.is_empty() and read("{s.case}/world/level.dat")! != before, "level.dat: {lines}")
     let (again, good) = back.wait()!
     var after = again
     check(good and journals(s.case) == 1, "the save failed once level.dat was written")
-    check(s.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "test:first")), "the provider doesn't have the save")
+    check(s.provider.has(RecordKind.Entities, 2) == some(nbt_of(at(2), "test:first")), "the provider doesn't have the save")
     check(after.close() == none and s.stores.drain_rest().is_empty(), "the store didn't close")
 }
 
@@ -126,7 +135,14 @@ fn a_journal_that_cannot_start(dir: String) {
     var checkpoint = s.stores.checkpoint()!
     checkpoint.retry(PATIENT_NS, mut lines)
     lines.extend(store.untold())
-    check(not lines.is_empty(), "the log says nothing of it")
+    check(not lines.is_empty(), "the log says nothing of the save")
+    let why = match make_dir_all("{s.case}/rescue") {
+        ok => panic("provider_start: the journal's folder can be made"),
+        err(e) => "{e}",
+    }
+    let said = s.stores.journal_lines()
+    check(said.len() == 1 and said[0].level == Level.Error and said[0].message.contains("{s.case}/rescue: {why}"), "the log doesn't say that {s.case}/rescue can't be made as {why}: {said}")
+    check(s.stores.untold().is_empty(), "the log says it again")
     remove_file("{s.case}/rescue")!
     for _ in 0..200 {
         checkpoint.retry(PATIENT_NS, mut lines)
