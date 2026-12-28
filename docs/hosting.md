@@ -571,7 +571,7 @@ To move a world, stop the server, make a backup and start it once with `--conver
 - You need room for the world twice. The old files stay in each dimension's `storage/` folder, Anvil's in `storage/anvil/`. Delete them once you're happy with the world.
 - Worlds that plugins made stay where they are.
 - The world has to be one this version has opened before, and `rescue-journal` has to stay on.
-- Chunks that can't be read are named in the log and left out. The server generates them again, as it does without a move.
+- The log lists and counts damaged records that the server skips. If a read fails or a region file cannot be opened, the conversion stops.
 - While a plugin keeps the world, a restart is always a full one: players are disconnected, and the plugin has to be there for the server to start. Vanilla and tools that read region files don't see the chunks until you move them back.
 
 ## Deep sleep

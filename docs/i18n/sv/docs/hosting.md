@@ -571,7 +571,7 @@ För att flytta en värld stoppar du servern, gör en säkerhetskopia och starta
 - Du behöver plats för världen två gånger. De gamla filerna ligger kvar i mappen `storage/` i varje dimension, Anvils i `storage/anvil/`. Ta bort dem när du är nöjd med världen.
 - Världar som plugins har skapat stannar där de är.
 - Den här versionen måste ha öppnat världen förut, och `rescue-journal` måste vara på även i fortsättningen.
-- Chunkar som inte går att läsa nämns i loggen och följer inte med. Servern genererar dem på nytt, som den gör även utan en flytt.
+- Loggen visar vilka skadade poster servern hoppar över och hur många de är. Konverteringen avbryts om en läsning misslyckas eller om en regionfil inte går att öppna.
 - Medan en plugin har världen är en omstart alltid fullständig: spelarna kopplas från, och pluginen måste finnas där för att servern ska starta. Vanilla och verktyg som läser regionfiler ser inte chunkarna förrän du flyttar tillbaka dem.
 
 ## Viloläge {#deep-sleep}

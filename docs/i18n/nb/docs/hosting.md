@@ -571,7 +571,7 @@ For å flytte en verden stopper du serveren, tar en sikkerhetskopi og starter de
 - Du trenger plass til verdenen to ganger. De gamle filene blir liggende i mappen `storage/` i hver dimensjon, de fra Anvil i `storage/anvil/`. Slett dem når du er fornøyd med verdenen.
 - Verdener som plugins har laget, blir der de er.
 - Denne versjonen må ha åpnet verdenen før, og `rescue-journal` må fortsatt være på.
-- Chunker som ikke kan leses, nevnes i loggen og blir ikke med. Serveren genererer dem på nytt, slik den også gjør uten flytting.
+- Loggen viser hvilke skadede oppføringer serveren hopper over, og hvor mange det er. Konverteringen stopper hvis lesingen mislykkes eller en regionfil ikke kan åpnes.
 - Mens en plugin har verdenen, er en omstart alltid full: Spillerne kobles fra, og pluginen må være der for at serveren skal starte. Vanilla og verktøy som leser regionfiler, ser ikke chunkene før du flytter dem tilbake.
 
 ## Dvale {#deep-sleep}

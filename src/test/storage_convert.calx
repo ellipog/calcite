@@ -5,9 +5,9 @@ module test.storage_convert
 import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_STORAGE_JOBS}
 import plugin.loader.{PluginHost, Settings}
 import plugin.storage_instance.{StorageFactory}
-import server.i18n.{Locale}
+import server.i18n.{Locale, log_convert_done}
 import server.log.{Entry}
-import std.fs.{exists, is_dir, is_file, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write, write_text}
+import std.fs.{exists, is_dir, is_file, make_dir_all, make_link, read, remove_dir_all, remove_file, temp_dir, write, write_text}
 import std.path.{join}
 import storage.convert.{ConvertOut, Converted, convert}
 import storage.pin.{Pin, pin_read}
@@ -37,7 +37,9 @@ fn turned(bytes: List<u8>) -> List<u8> {
 }
 
 // The records at 7, 7 and 9, 9 are planned again each time their job is finished.
-fn put_off(x: i32, z: i32) -> bool { return x == z and (x == 7 or x == 9) }
+fn put_off(ctx: u64, store: u64, x: i32, z: i32) -> bool {
+    return x == z and (x == 7 or x == 9 or read_file(ctx, store, "stuck") == some([1u8]))
+}
 
 fn answer(ctx: u64, input: List<u8>) -> List<u8>? {
     var out: List<u8> = [0]
@@ -71,9 +73,9 @@ fn answer(ctx: u64, input: List<u8>) -> List<u8>? {
         let soon = read_file(ctx, store, "soon") else return none
         var record = if soon.is_empty() { List<u8>() } else { read_file(ctx, store, "0.{i32_le(soon, 0)}.{i32_le(soon, 4)}") ?? List<u8>() }
         if not soon.is_empty() and abi.storage_file_remove(ctx, store, "soon") != 0 { return none }
-        if record.len() > 16 and put_off(i32_le(soon, 0), i32_le(soon, 4)) {
+        if record.len() > 16 and put_off(ctx, store, i32_le(soon, 0), i32_le(soon, 4)) {
             record = record[..16].copy()
-            record.push(u8.wrap(i32_le(soon, 0)))
+            record.push(if i32_le(soon, 0) == 9 { 9 } else { 7 })
         }
         let gives = record.len() > 16
         put_u64_le(mut out, if gives { 7 } else { 0 })
@@ -88,7 +90,7 @@ fn answer(ctx: u64, input: List<u8>) -> List<u8>? {
         let job = read_file(ctx, store, "job") else return none
         if job.len() != 8 or u64_le(input, 8) != 7 or abi.storage_file_remove(ctx, store, "job") != 0 { return none }
         // What it came to is only good for one read.
-        if put_off(i32_le(job, 0), i32_le(job, 4)) {
+        if put_off(ctx, store, i32_le(job, 0), i32_le(job, 4)) {
             if abi.storage_file_replace(ctx, store, "soon", job) != 0 { return none }
         } else if input[16] == 1 and abi.storage_file_replace(ctx, store, "done.{i32_le(job, 0)}.{i32_le(job, 4)}", input[21..].copy()) != 0 { return none }
     }
@@ -105,6 +107,8 @@ fn answer(ctx: u64, input: List<u8>) -> List<u8>? {
     let old = read_file(ctx, store, name.copy()) else return none
     if op == 2 {
         if old.is_empty() { return some([1]) }
+        let reply = read_file(ctx, store, "reply") else return none
+        if not reply.is_empty() { return some(reply) }
         var body = old[16..].copy()
         if kind == 0 {
             let job = read_file(ctx, store, "job") else return none
@@ -208,7 +212,7 @@ fn fill_one(dimension: String, name: str, kind: RecordKind, pos: ChunkPos) {
 }
 
 fn others_stayed(world: String) {
-    for name in ["made", "begun"] {
+    for name in ["made", "begun", "~calcite-new"] {
         let folder = join(world.copy(), "dimensions/some/{name}")
         whole(folder, name, [ChunkPos { x: 1, z: 1 }])
         assert(not exists(join(folder, "storage/anvil")), "some:{name} was moved, which a plugin made")
@@ -234,6 +238,65 @@ fn move_world(world: String, from: StorageFactory?, to: StorageFactory?, told: m
     return try convert(world, from, to, Compression.Deflate, Locale.En, mut told)
 }
 
+fn retry_conversion(dir: String, factory: StorageFactory) {
+    let retry = join(dir.copy(), "retry")
+    let dim = join(retry.copy(), "dimensions/minecraft/overworld")
+    let box = join(dim.copy(), "storage/box")
+    let marker = join(retry.copy(), "storage/converting.txt")
+    make_dir_all(join(dim.copy(), "storage"))!
+    make_dir_all(join(retry.copy(), "storage"))!
+    fill(dim, "minecraft:overworld", [ChunkPos { x: 1, z: 1 }])
+    var messages = Told { lines: [] }
+    let disk = join(dir.copy(), "disk")
+    make_dir_all(disk.copy())!
+    write_text(join(disk.copy(), "keep"), "keep")!
+    write_text(marker.copy(), "box")!
+    if let ok = make_link(disk.copy(), box.copy()) {
+        let err(link) = move_world(retry, none, some(factory.copy()), mut messages) else panic("cleanup followed a link")
+        assert(link.contains("link") and is_file(join(disk, "keep")), link)
+        remove_file(box.copy())!
+        let dead = join(dim.copy(), "region/r.1.1.mca")
+        make_link(join(dir.copy(), "missing"), dead.copy())!
+        let err(broken) = move_world(retry, none, some(factory.copy()), mut messages) else panic("a dead region link was skipped")
+        assert(broken.contains("r.1.1.mca") and pin_read(retry.copy())! == none, broken)
+        remove_file(dead)!
+    }
+    let region = join(dim.copy(), "region/r.0.0.mca")
+    let intact = read(region.copy())!
+    var external = intact.copy()
+    external[8196] |= 128
+    write(region.copy(), external)!
+    let err(missing) = move_world(retry, none, some(factory.copy()), mut messages) else panic("a missing external file was skipped")
+    assert(missing.contains("c.1.1.mcc") and pin_read(retry.copy())! == none, missing)
+    write(region, intact)!
+    // Stop just before the pin changes so we can inspect the shorter marker.
+    write_text(marker.copy(), "anvil-new\nplacing")!
+    make_dir_all(join(retry.copy(), "storage/pin.txt.part"))!
+    if let ok(_) = move_world(retry, none, some(factory.copy()), mut messages) { panic("the pin was blocked") }
+    assert(read(marker.copy())! == "box".to_bytes())
+    remove_dir_all(join(retry.copy(), "storage/pin.txt.part"))!
+    let original = move_world(retry, none, some(factory.copy()), mut messages)!
+    assert(original.records == 3)
+    let reply = join(box.copy(), "reply")
+    for mode in ["failed", "stuck", "fault"] {
+        let flag = if mode == "stuck" { join(box.copy(), "stuck") } else { reply.copy() }
+        let response: List<u8> = match mode {
+            "failed" => [3, 0, 2, 0, 0, 0, 110, 111],
+            "fault" => [255],
+            _ => [1],
+        }
+        write(flag.copy(), response)!
+        let err(reason) = move_world(retry, some(factory.copy()), none, mut messages) else panic("{mode} read lost the world")
+        assert(pin_read(retry.copy())! == original.pin and not exists(join(dim.copy(), "region")), reason)
+        if mode == "stuck" { assert(reason.contains("failed 2 times"), reason) }
+        remove_file(flag)!
+    }
+    write(reply, [2, 2, 0, 0, 0, 110, 111])!
+    let damaged = move_world(retry, some(factory.copy()), none, mut messages)!
+    assert(damaged.records == 0 and damaged.unreadable == 3)
+    assert(log_convert_done(Locale.En, "anvil", damaged.records, damaged.unreadable, "1 MiB", "0 B", "box").contains("3 damaged records skipped"))
+}
+
 fn exercise() {
     let dir = temp_dir()!
     assert(build_plugin(dir.copy(), "box", String(BOX), "\"providers\", \"dynamic_worlds\"", api: "1.27"), "the fixture needs calx")
@@ -246,6 +309,8 @@ fn exercise() {
         err(why) => panic("{why}: {host.take_notices()}"),
     }
     if let ok(_) = host.new_storage_factory("nobody") { panic("a plugin that isn't there keeps worlds") }
+
+    retry_conversion(dir, factory)
 
     let world = join(dir.copy(), "world")
     let near = join(world.copy(), "dimensions/minecraft/overworld")
@@ -266,11 +331,11 @@ fn exercise() {
     for i in 0usize..3 { bytes[at + i] = 0x7f }
     write(lost_file, bytes)!
     // Worlds that plugins made, one of them only begun, aren't this one's.
-    for (name, file) in [("made", "calcite-world.dat"), ("begun", "calcite-world-managed")] {
+    for (name, file) in [("made", "calcite-world.dat"), ("begun", "calcite-world-managed"), ("~calcite-new", "")] {
         let folder = join(world.copy(), "dimensions/some/{name}")
         make_dir_all(folder.copy())!
         fill(folder, name, [ChunkPos { x: 1, z: 1 }])
-        write(join(folder.copy(), file), [])!
+        if not file.is_empty() { write(join(folder.copy(), file), [])! }
         make_dir_all(join(folder, "storage/box"))!
     }
 

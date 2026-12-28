@@ -571,7 +571,7 @@ Para trasladar un mundo, detén el servidor, haz una copia de seguridad e iníci
 - Necesitas espacio para el mundo dos veces. Los archivos antiguos quedan en la carpeta `storage/` de cada dimensión, los de Anvil en `storage/anvil/`. Bórralos cuando el mundo esté a tu gusto.
 - Los mundos creados por plugins se quedan donde están.
 - Esta versión tiene que haber abierto antes el mundo, y `rescue-journal` tiene que seguir activado.
-- Los chunks que no se pueden leer se nombran en el registro y se omiten. El servidor los genera de nuevo, igual que sin un traslado.
+- El registro enumera y cuenta los registros dañados que el servidor omite. Si falla una lectura o no se puede abrir un archivo de región, la conversión se detiene.
 - Mientras un plugin guarda el mundo, un reinicio siempre es completo: los jugadores se desconectan, y el plugin tiene que estar presente para que el servidor inicie. Vanilla y las herramientas que leen archivos de región no ven los chunks hasta que los devuelvas.
 
 ## Suspensión profunda {#deep-sleep}

@@ -18,18 +18,19 @@ import plugin.escape.{clipped, escaped}
 import plugin.storage_instance.{StorageFactory}
 import server.i18n.{Locale, log_convert_copied, log_convert_stayed, log_convert_unreadable}
 import server.log.{Entry, Look}
-import std.fs.{Kind, exists, is_dir, is_file, kind as file_kind, list, make_dir_all, metadata, read_text, remove_dir_all, remove_file, rename_synced, write_parts}
+import std.fs.{Kind, exists, is_dir, is_file, kind as file_kind, list, make_dir_all, metadata, read_text, remove_dir_all, remove_file, rename_synced}
 import std.path.{parent_dir}
 import std.pool.{Pool}
 import std.process.{processors}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant}
+import storage.chunk.{join_chunk_sections}
 import storage.pin.{FOLDER, Pin, pin_path, pin_read, pin_take_away, pin_write}
-import storage.region.{Compression, encode, unpack}
+import storage.region.{Compression, External, encode, unpack}
 import storage.regions.{ChunkRead}
-import storage.store.{DimensionStores, JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RecordStore, StoreId, StoreOwners, WorldId, kinds}
-import storage.world.{join}
-import storage.world_templates.{is_dynamic}
+import storage.store.{DimensionStores, JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RecordStore, RevisionRead, StoreId, StoreOwners, WorldId, kinds}
+import storage.world.{join, replace_file}
+import storage.world_templates.{NEW, is_dynamic}
 import world.pos.{ChunkPos}
 
 // The folders in `storage/` that aren't a plugin's: its ID may be neither, as `Conversion.new` checks.
@@ -53,8 +54,7 @@ const TELL_EVERY_NS: u64 = 5000000000
 /// What a conversion came to.
 pub struct Converted {
     pub records: u64
-    /// Those that couldn't be read where they were, so they were left out. The server makes such a chunk
-    /// anew either way.
+    /// Damaged records left out of the copy.
     pub unreadable: u64
     pub from_bytes: u64
     pub to_bytes: u64
@@ -169,35 +169,54 @@ impl Copier {
             var from = try opened(self.from, self.id)
             for kind in kinds() {
                 var store = from.take(kind)!
-                for (_, places) in try places_of(mut store) { total += u64(places.len()) }
-                if let why = store.faulted() { fail why }
+                let places = match places_of(mut store) {
+                    ok(all) => all,
+                    err(why) => {
+                        _ = store.close()
+                        fail why
+                    },
+                }
+                if let why = store.close() { fail "{self.id} {kind.folder()}: {why}" }
+                for (_, at) in places { total += u64(at.len()) }
             }
         }
         self.out.send(Note.Counted(total * 2))
+        let pool = Pool.new(self.threads)
+        let copied = try self.pass(false, pool)
+        let checked = try self.pass(true, pool)
+        if checked != copied { fail "{self.id}: {copied} records were copied, but {checked} were found" }
+        return copied
+    }
+
+    fn pass(mut self, checking: bool, pool: Pool) -> u64 ! String {
         var from = try opened(self.from, self.id)
         var to = try opened(self.to, self.id)
-        let pool = Pool.new(self.threads)
-        var copied = 0u64
+        var total = 0u64
         for kind in kinds() {
             var source = from.take(kind)!
             var target = to.take(kind)!
             if target.takes_sections() { fail "the plugin keeps chunks by section, which a conversion can't write yet" }
-            copied += try self.copy_kind(kind, mut source, mut target, pool)
-            if let why = target.close() { fail "{self.id} {kind.folder()}: {why}" }
-            _ = source.close()
+            var problem: String? = none
+            if checking {
+                match self.check(kind, mut source, mut target) {
+                    ok(n) => total += n,
+                    err(why) => problem = some(why),
+                }
+            } else {
+                match self.copy_kind(kind, mut source, mut target, pool) {
+                    ok(n) => total += n,
+                    err(why) => problem = some(why),
+                }
+            }
+            if problem == none { problem = source.faulted() }
+            if problem == none { problem = target.faulted() }
+            let source_error = source.close()
+            let target_error = target.close()
+            if let why = problem { fail why }
+            if let why = source_error { fail "{self.id} {kind.folder()}: {why}" }
+            if let why = target_error { fail "{self.id} {kind.folder()}: {why}" }
         }
-        var again = try opened(self.from, self.id)
-        var made = try opened(self.to, self.id)
-        var checked = 0u64
-        for kind in kinds() {
-            var source = again.take(kind)!
-            var target = made.take(kind)!
-            checked += try self.check(kind, mut source, mut target)
-            _ = source.close()
-            if let why = target.close() { fail "{self.id} {kind.folder()}: {why}" }
-        }
-        if checked != copied { fail "{self.id}: {copied} records were copied, but {checked} were found" }
-        return copied
+        return total
     }
 
     fn copy_kind(mut self, kind: RecordKind, source: mut RecordStore, target: mut RecordStore, pool: Pool) -> u64 ! String {
@@ -214,7 +233,8 @@ impl Copier {
                 match nbt_at(mut source, places[i]) {
                     ok(some(nbt)) => held.push(Held { pos: places[i], nbt: nbt }),
                     ok(none) => {},
-                    err(why) => self.left_out(kind, places[i], why),
+                    err(ReadProblem.Damaged(why)) => self.left_out(kind, places[i], why),
+                    err(ReadProblem.Failed(why)) => fail "{self.id} {kind.folder()} {places[i].x}, {places[i].z}: {why}",
                 }
                 if held.len() == BATCH or i + 1 == places.len() {
                     if pack == Compression.Stored {
@@ -243,7 +263,7 @@ impl Copier {
         return n
     }
 
-    // Tells of a record that can't be read, which counts it.
+    // The receiver counts each damaged record once.
     fn left_out(mut self, kind: RecordKind, pos: ChunkPos, why: String) {
         let shown = escaped(clipped(why.copy()))
         let words = log_convert_unreadable(self.locale, self.id, String(kind.folder()), pos.x, pos.z, shown)
@@ -260,12 +280,14 @@ impl Copier {
             for pos in places {
                 let made = match nbt_at(mut target, pos) {
                     ok(got) => got,
-                    err(why) => fail "{self.id} {kind.folder()} {pos.x}, {pos.z}: {why}",
+                    err(ReadProblem.Failed(why)) => fail "{self.id} {kind.folder()} {pos.x}, {pos.z}: {why}",
+                    err(ReadProblem.Damaged(why)) => fail "{self.id} {kind.folder()} {pos.x}, {pos.z}: {why}",
                 }
-                // One that can't be read was left out, and told of as it was copied.
+                // A damaged record was logged and left out on the first pass.
                 let was = match nbt_at(mut source, pos) {
                     ok(got) => got,
-                    err(_) => {
+                    err(ReadProblem.Failed(why)) => fail "{self.id} {kind.folder()} {pos.x}, {pos.z}: {why}",
+                    err(ReadProblem.Damaged(_)) => {
                         if made != none { fail "{self.id} {kind.folder()} {pos.x}, {pos.z}: a record that can't be read was copied" }
                         continue
                     },
@@ -287,7 +309,7 @@ fn places_of(store: mut RecordStore) -> List<(ChunkPos, List<ChunkPos>)> ! Strin
     var out = List<(ChunkPos, List<ChunkPos>)>()
     for region in regions {
         var lines = List<Entry>()
-        let bits = store.presence(region, mut lines)
+        let bits = try store.listed_presence(region, mut lines)
         var places = List<ChunkPos>()
         for i in 0usize..1024 {
             if bits[i >> 6] & (1u64 << u64(i & 63)) != 0 {
@@ -299,17 +321,33 @@ fn places_of(store: mut RecordStore) -> List<(ChunkPos, List<ChunkPos>)> ! Strin
     return out
 }
 
-// The record at `pos` as plain NBT, none where there's none.
-fn nbt_at(store: mut RecordStore, pos: ChunkPos) -> List<u8>? ! String {
+enum ReadProblem {
+    Damaged(String)
+    Failed(String)
+}
+
+// Only damaged bytes may be skipped. The normal load path reports provider failures as corruption.
+fn nbt_at(store: mut RecordStore, pos: ChunkPos) -> List<u8>? ! ReadProblem {
     var lines = List<Entry>()
+    if not store.is_anvil() {
+        match store.read_revision(pos, mut lines) {
+            RevisionRead.Absent => return none,
+            RevisionRead.Found(_, bytes) => return bytes,
+            RevisionRead.Sections(_, state) => return some(join_chunk_sections(state)),
+            RevisionRead.Corrupt(why) => fail ReadProblem.Damaged(why),
+            RevisionRead.Failed(_, why) => fail ReadProblem.Failed(why),
+        }
+    }
     match store.read_chunk(pos, mut lines) {
         ChunkRead.Absent => return none,
-        ChunkRead.Failed(e) => fail "{e.exception}: {e.message}",
+        ChunkRead.Failed(e) => fail ReadProblem.Failed("{e.exception}: {e.message}"),
         ChunkRead.Stored(stored) => {
+            if let External.Missing(path) = stored.external { fail ReadProblem.Failed("{path} is missing or inaccessible") }
             match unpack(pos, stored, mut lines) {
                 ok(some(nbt)) if not nbt.is_empty() => return some(nbt),
-                ok(_) => fail String("its bytes aren't a chunk's"),
-                err(e) => fail "{e.exception}: {e.message}",
+                ok(_) => fail ReadProblem.Damaged(String("its bytes aren't a chunk's")),
+                err(e) if e.too_large() => fail ReadProblem.Failed(e.message),
+                err(e) => fail ReadProblem.Damaged("{e.exception}: {e.message}"),
             }
         },
     }
@@ -365,7 +403,7 @@ pub fn convert<O: ConvertOut>(world: String, from: StorageFactory?, to: StorageF
         }
         try put_aside(d.stored(next))
     }
-    if let err(e) = write_parts(mark.copy(), [(0u64, next.to_bytes())], true) { fail "{mark} can't be written: {e}" }
+    if let err(e) = replace_file(mark.copy(), next.to_bytes(), true) { fail "{mark} can't be written: {e}" }
     let id = WorldId.mint()
     let copied = match copy_all(dimensions, from, pinned, to, id, pack, locale, mut out) {
         ok(done) => done,
@@ -395,14 +433,14 @@ pub fn convert<O: ConvertOut>(world: String, from: StorageFactory?, to: StorageF
             }
         }
     } else {
-        if let err(e) = write_parts(mark.copy(), [(0u64, "{FRESH}\n{PLACING}".to_bytes())], true) { fail "{mark} can't be written: {e}" }
+        if let err(e) = replace_file(mark.copy(), "{FRESH}\n{PLACING}".to_bytes(), true) { fail "{mark} can't be written: {e}" }
         for d in dimensions {
             for kind in kinds() {
                 let place = d.records(kind)
                 // Left by a conversion cut short after its pin record was written, or by hand.
                 try put_aside(place)
                 let made = join(d.stored(String(FRESH)), String(kind.folder()))
-                if is_dir(made) {
+                if try folder_there(made) {
                     if let err(e) = rename_synced(made.copy(), place.copy()) { fail "{made} can't be moved to {place}: {e}" }
                 }
             }
@@ -435,6 +473,7 @@ fn find_dimensions(folder: String, namespace: String, name: String, provider: St
         if has { out.push(found) }
     }
     for part in try names_in(folder) {
+        if part == NEW { continue }
         if not name.is_empty() and (part == FOLDER or part == "region" or part == "entities" or part == "poi" or part == "data") { continue }
         try find_dimensions(join(folder.copy(), part.copy()), namespace, if name.is_empty() { part.copy() } else { "{name}/{part}" }, provider, mut out)
     }
@@ -481,8 +520,13 @@ fn names_in(folder: String) -> List<String> ! String {
 }
 
 fn gone(folder: String) ! String {
-    if not exists(folder) { return }
-    if let err(e) = remove_dir_all(folder.copy()) { fail "{folder} can't be removed: {e}" }
+    match file_kind(folder.copy()) {
+        ok(none) => return,
+        ok(some(Kind.Dir)) => if let err(e) = remove_dir_all(folder.copy()) { fail "{folder} can't be removed: {e}" },
+        ok(some(Kind.Link)) => fail "{folder} is a link. Refusing to remove it",
+        ok(_) => fail "{folder} isn't a folder",
+        err(e) => fail "{folder} can't be read: {e}",
+    }
 }
 
 // Fails where the name an older set of records at `folder` would get is taken.
