@@ -212,6 +212,12 @@ En forvarmet `/restart` gir verdenen videre til en ny prosess. Den gamle instans
 
 Ikke alle lastede chunker har tick. `live_chunk_state` gir biter: 1 helt lastet, 2 blokkene har tick, 4 entitetene har tick. Sjekk 2 før en blokkentitet gjør arbeidet sitt, slik vanilla gjør.
 
+`live_chunk_pause` får en chunk til å stå stille, for eksempel en arena som venter, eller et område ingen er i. Spillere ser den fortsatt, kan gå i den og endre den, og kan gå av det som står stille under dem. Entitetene, blokkentitetene, de planlagte tickene og de tilfeldige tickene stopper. Ingen mobber dukker opp der, verken naturlig eller som patruljer, phantoms, katter, beleiringer eller vandrende handelsmenn. Mobbene som er der, despawner ikke, men teller fortsatt mot mobbgrensene. Det gjelder fra verdenens neste tick, og så lenge det varer, inneholder `live_chunk_state` bit 8, uansett hvilken plugin som satte den på pause. Den biten kan være satt for en chunk som ikke er lastet, så sjekk bit 1 for å vite om den er det, ikke om svaret er 0. Hvis ingenting i en chunk skal få tick, setter du den på pause før den lastes.
+
+Ingenting i en chunk på pause bortsett fra spillere blir dyttet, verken av det som støter borti det eller av eksplosjoner. En mobb beholder skadenedkjølingen sin, så etter ett treff gjør de neste av samme styrke ingenting før chunken fortsetter. En gjenstand som slippes der, kan ikke plukkes opp før da. Klientene fortsetter å flytte fallende gjenstander og piler på egen hånd, så spillere kan se dem fly videre. En plugin kan ha opptil 65 536 chunker i hver verden på pause, lastet eller ikke. For én til gir `live_chunk_pause` `budget_exceeded`.
+
+Når en chunk fortsetter, har de planlagte tickene og hopperne like lang tid igjen som før, så redstone beholder rekkefølgen og avstanden i tid. Det som er lagret som spilltid, går videre imens, for eksempel nedkjølingen til trial spawnere og vaults. Andre pluginers vern hindrer ikke en pause. Pausene blir værende når et kall feiler og instansen starter på nytt, og gjennom en omlasting, så la det den nye versjonen kanskje ikke vil ha på pause, fortsette ved `stop`. De lagres ikke, så sett dem igjen ved `start`.
+
 ### Chunker {#chunks}
 
 `chunk_load` og `chunk_unload` kommer bare for chunker med blokkentiteter fra pluginen. Ved `chunk_load` leser du hver av dem med `live_block_entity_read`. Sett det som ikke lagres, på nytt: signalene fra `live_signal_set` og boksene fra `live_block_boxes`. Ved `chunk_unload` skriver du det som er endret, og glemmer blokkentitetene. Under kallet kan blokkentitetene fortsatt leses og skrives, men blokkene i chunken gir allerede `not_found`.
@@ -291,6 +297,7 @@ Posisjoner er tre `i32` etter handlet til verdenen. Verdener følger med de fles
 | `live_tick_schedule`, `live_fluid_tick` | Planlegger en tick for blokken eller væsken på et sted, for en blokk høyst 72 000 tick frem. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | De lagrede dataene til en blokkentitet, og det klienter får av den. |
 | `live_chunk_state`, `live_chunk_watchers` | Hvor langt en chunk er lastet, og hvem som ser den. |
+| `live_chunk_pause` | Får en chunk til å stå stille, eller fortsette. |
 | `live_drops`, `live_tree` | Hva en blokk ville sluppet, og hva en trespire ville vokst til. |
 | `live_block_projectile` | Får en vanilla-blokk til å reagere på et prosjektil. |
 | `live_block_placed` | Gjør det en blokk gjør når den er plassert, som den andre halvdelen av en seng. Kall den etter `live_block_set`. |

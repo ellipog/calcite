@@ -338,7 +338,7 @@ import storage.poi.{PoiFormat}
 import storage.saved.{SavedFiles}
 import storage.store.{DimensionStores, ProviderCheckpoint, RecordKind, RecordStore, StoreId, StoreOwners, WorldId, store_error, store_line}
 import std.fs.{Kind as FsKind, kind as fs_kind}
-import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_UNSUPPORTED}
+import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_UNSUPPORTED}
 import std.fs.{disk_usage, is_dir, is_file, list as list_dir, make_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write as write_bytes}
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{FirstLevel, file_date, join as join_path, read_compressed, write_compressed}
@@ -528,6 +528,7 @@ import world.stopwatches.{Watch, stopwatches_id}
 import world.scoreboard.{ALLY_TAME, Allegiance, Change, Objective, Scoreboard, RULE_ALWAYS, RULE_OTHER_TEAMS, RULE_OWN_TEAM, ScoreSent, Team, collision_name, criteria_named, color_name, color_rgb, format_on_wire, read_only, saved_id as scoreboard_id, slot_name, team_pushes, visibility_name}
 import world.random_ticks.{TickPlace, Viewer}
 import world.advancements.{Advancements, DisplayInfo, Listener, PlayerAdvancements, TimeOffsets, decode_conditions_nbt}
+import world.distance.{MAX_CHUNK_COORDINATE}
 import world.recipes.{RecipeBook, Recipes, Stonecutting, registered_stations}
 import world.sources.{hook_placed, lectern_page, plate_signal, take_lectern_book, turn_lectern_page}
 import world.spawners.{SpawnerPlayer, SpawnerView, Spawners, patrol_offset, trader_id}
@@ -5073,6 +5074,8 @@ struct Player {
     scale: f32 = 1.0f32
     // What they ride, by its entity ID, `getVehicle` (CAL-179).
     vehicle: i32? = none
+    // The server's tick their last ride's tick was in, `player_ride_tick`.
+    rode_at: i32 = -1
     y_rot: f32 = 0.0
     x_rot: f32 = 0.0
     // The ticks the listener has run, as its `tickCount`, which go on as they respawn.
@@ -25418,6 +25421,16 @@ impl Network {
 
     fn tick_level(mut self, d: usize) {
         let runs = self.tick_rate.runs
+        if self.levels[d].has_pauses() {
+            var running = List<String>()
+            if let dr = self.driver.value {
+                for p in dr.host.live_plugins() { running.push(dr.host.plugins[usize(p)].manifest.id.copy()) }
+            }
+            // The Overworld's tick moves every level's game time on, so it has moved already for those
+            // after it.
+            let now = self.levels[d].game_time
+            self.levels[d].settle_pauses(running, if d > 0 and runs { now - 1 } else { now })
+        }
         // The clock, which seeds a structure block's randoms where its seed is 0, and the
         // templates the levels saved, which every level has (CAL-415).
         self.levels[d].millis = millis(self.now)
@@ -28524,10 +28537,10 @@ impl Network {
             var fallback = List<i32>()
             if let es = mut es_bx.value {
                 if has_tracked {
-                    fallback = es.list.track_non_players_silent(mut es.trackers, es.tracked, lf_opt, |cx: i32, cz: i32| self.levels[d].entity_ticking(ChunkPos { x: cx, z: cz }))
+                    fallback = es.list.track_non_players_silent(mut es.trackers, es.tracked, lf_opt, |cx: i32, cz: i32| self.levels[d].entities_tracked(ChunkPos { x: cx, z: cz }))
                 }
                 if has_cf_silent {
-                    es.list.tick_compact_falling_trackers_silent(|cx: i32, cz: i32| self.levels[d].entity_ticking(ChunkPos { x: cx, z: cz }))
+                    es.list.tick_compact_falling_trackers_silent(|cx: i32, cz: i32| self.levels[d].entities_tracked(ChunkPos { x: cx, z: cz }))
                 }
             }
             if let lf = lf_opt.take() {
@@ -28664,7 +28677,7 @@ impl Network {
                                 let ticking = if has_last_chunk and lx == last_cx and lz == last_cz {
                                     last_ticking
                                 } else {
-                                    let t = self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz })
+                                    let t = self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz })
                                     last_cx = lx
                                     last_cz = lz
                                     last_ticking = t
@@ -28799,7 +28812,7 @@ impl Network {
                         let ticking = if has_last_chunk and ox == last_cx and oz == last_cz {
                             last_ticking
                         } else {
-                            let t = self.levels[d].entity_ticking(ChunkPos { x: ox, z: oz })
+                            let t = self.levels[d].entities_tracked(ChunkPos { x: ox, z: oz })
                             last_cx = ox
                             last_cz = oz
                             last_ticking = t
@@ -29009,7 +29022,7 @@ impl Network {
                     }
                 } else {
                     let (lx, _, lz) = tr.section
-                    if tr.section_changed or con.player.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+                    if tr.section_changed or con.player.needs_sync or self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz }) {
                         self.player_changes(mut tr, mut con)
                         tr.section_changed = false
                     }
@@ -30021,7 +30034,7 @@ impl Network {
             }
         } else {
             let (lx, _, lz) = tr.section
-            if tr.section_changed or e.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+            if tr.section_changed or e.body.needs_sync or self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz }) {
                 var out = List<Sent>()
                 let changed: Tag? = if e.stack_changed { some(e.stack.copy()) } else { none }
                 e.stack_changed = false
@@ -30076,7 +30089,7 @@ impl Network {
             }
         } else {
             let (lx, _, lz) = tr.section
-            if tr.section_changed or o.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+            if tr.section_changed or o.body.needs_sync or self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz }) {
                 var out = List<Sent>()
                 let changed: Tag? = if o.value_changed { some(Tag.Int(o.value)) } else { none }
                 o.value_changed = false
@@ -30133,7 +30146,7 @@ impl Network {
             }
         } else {
             let (lx, _, lz) = tr.section
-            if tr.section_changed or a.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+            if tr.section_changed or a.body.needs_sync or self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz }) {
                 var out = List<Sent>()
                 let dirty = a.data.is_dirty()
                 tr.send_arrow_changes(mut a.body, dirty, mut out)
@@ -30194,7 +30207,7 @@ impl Network {
             }
         } else {
             let (lx, _, lz) = tr.section
-            if tr.section_changed or p.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+            if tr.section_changed or p.body.needs_sync or self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz }) {
                 var out = List<Sent>()
                 let dirty = p.data.is_dirty() or p.item_dirty
                 tr.send_thrown_changes(mut p.body, dirty, mut out)
@@ -30257,7 +30270,7 @@ impl Network {
             }
         } else {
             let (lx, _, lz) = tr.section
-            if tr.section_changed or e.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+            if tr.section_changed or e.body.needs_sync or self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz }) {
                 var out = List<Sent>()
                 let dirty = e.data.is_dirty() or e.item_dirty
                 tr.send_thrown_changes(mut e.body, dirty, mut out)
@@ -30321,7 +30334,7 @@ impl Network {
             }
         } else {
             let (lx, _, lz) = tr.section
-            if tr.section_changed or b.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+            if tr.section_changed or b.body.needs_sync or self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz }) {
                 var out = List<Sent>()
                 let dirty = b.data.is_dirty() or b.item_dirty
                 tr.send_thrown_changes(mut b.body, dirty, mut out)
@@ -30401,7 +30414,7 @@ impl Network {
             }
         } else {
             let (lx, _, lz) = tr.section
-            if tr.section_changed or p.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+            if tr.section_changed or p.body.needs_sync or self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz }) {
                 var out = List<Sent>()
                 let dirty = p.data.is_dirty()
                 tr.send_thrown_changes(mut p.body, dirty, mut out)
@@ -30460,7 +30473,7 @@ impl Network {
             }
         } else {
             let (lx, _, lz) = tr.section
-            if tr.section_changed or b.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+            if tr.section_changed or b.body.needs_sync or self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz }) {
                 var out = List<Sent>()
                 let dirty = b.data.is_dirty()
                 tr.send_thrown_changes(mut b.body, dirty, mut out)
@@ -30519,7 +30532,7 @@ impl Network {
             }
         } else {
             let (lx, _, lz) = tr.section
-            if tr.section_changed or b.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+            if tr.section_changed or b.body.needs_sync or self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz }) {
                 var out = List<Sent>()
                 let dirty = b.data.is_dirty()
                 if b.experimental {
@@ -30620,7 +30633,7 @@ impl Network {
             }
         } else {
             let (lx, _, lz) = tr.section
-            if tr.section_changed or p.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+            if tr.section_changed or p.body.needs_sync or self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz }) {
                 var out = List<Sent>()
                 let dirty = p.data.is_dirty()
                 tr.send_thrown_changes(mut p.body, dirty, mut out)
@@ -30679,7 +30692,7 @@ impl Network {
             }
         } else {
             let (lx, _, lz) = tr.section
-            if tr.section_changed or c.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+            if tr.section_changed or c.body.needs_sync or self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz }) {
                 var out = List<Sent>()
                 let dirty = c.data.is_dirty()
                 tr.send_thrown_changes(mut c.body, dirty, mut out)
@@ -30740,7 +30753,7 @@ impl Network {
             }
         } else {
             let (lx, _, lz) = tr.section
-            if tr.section_changed or c.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+            if tr.section_changed or c.body.needs_sync or self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz }) {
                 var out = List<Sent>()
                 let dirty = c.data.is_dirty()
                 tr.send_thrown_changes(mut c.body, dirty, mut out)
@@ -30842,7 +30855,7 @@ impl Network {
                 }
                 if send_only and not st.needs_mut {
                     var tr = tr_in
-                    if tr.section_changed or self.levels[d].entity_ticking(ChunkPos { x: ox, z: oz }) {
+                    if tr.section_changed or self.levels[d].entities_tracked(ChunkPos { x: ox, z: oz }) {
                         var out = List<Sent>()
                         tr.send_living_state(st.x, st.y, st.z, st.vx, st.vy, st.vz, st.y_rot, st.x_rot, st.y_head_rot, st.on_ground, st.precise, st.fall_flying, st.vehicle, st.passengers, mut out)
                         tr.section_changed = false
@@ -30979,7 +30992,7 @@ impl Network {
             }
         } else {
             let (lx, _, lz) = tr.section
-            if tr.section_changed or l.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+            if tr.section_changed or l.body.needs_sync or self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz }) {
                 var out = List<Sent>()
                 let dirty = l.data.is_dirty()
                 let head = l.y_head_rot
@@ -32661,7 +32674,7 @@ impl Network {
             let x = rx + self.world.spawners.trader_draw(radius * 2) - radius
             let z = rz + self.world.spawners.trader_draw(radius * 2) - radius
             let y = self.levels[d].surface(MOTION_BLOCKING_NO_LEAVES, x, z)
-            if spawn_position_ok(n, place, self.levels[d], kind, x, y, z) {
+            if spawn_position_ok(n, place, self.levels[d], kind, x, y, z) and not self.levels[d].stands_still(x, z) {
                 found = some((x, y, z))
                 break
             }
@@ -32801,6 +32814,7 @@ impl Network {
                 }
             }
         }
+        if self.levels[d].stands_still(x, z) { return }
         let cat = self.entity_type("minecraft:cat")
         let n = self.world.natural.take() else return
         let place = self.spawn_place(d, players, List<i32>())
@@ -32945,6 +32959,7 @@ impl Network {
     fn siege_zombie(mut self, d: usize, players: own List<SpawnerPlayer>, random: mut TapedRandom) {
         let (x, y, z) = self.world.spawners.siege_place()
         let (fx, fy, fz) = self.siege_spot(d, players.copy(), x, y, z, mut random) else return
+        if self.levels[d].stands_still(mth_floor(fx), mth_floor(fz)) { return }
         if self.levels[d].guards != none {
             let mob = self.entity_type("minecraft:zombie")
             let (gx, gy, gz) = (mth_floor(fx), mth_floor(fy), mth_floor(fz))
@@ -33551,6 +33566,30 @@ impl Network {
         assert(self.special_spawning(d, mut caller, 1, some((p.x, p.y, p.z)), mut random) != none)
         self.levels[d].give_back_random(random)
         assert(self.special_trader(d, mut caller, players, 0))
+    }
+
+    /// Has a special spawner of the level `d` try once by its first player, as if its time had come: 0
+    /// phantoms, the player long without sleep, 1 a patrol, 2 a cat at `at`, 3 a siege's zombie about
+    /// `at`, 4 a wandering trader.
+    pub fn special_spawn_for_test(mut self, d: usize, which: i32, at: BlockPos) {
+        var players = self.level_players(d)
+        for p in mut players { p.since_rest = i32.MAX }
+        var random = self.levels[d].lend_random()
+        match which {
+            0 => self.spawn_phantoms(d, players, mut random),
+            1 => self.spawn_patrol(d, players, 0, mut random),
+            2 => self.spawn_cat(d, at.x, at.y, at.z, players, mut random),
+            3 => {
+                self.world.spawners.set_up_siege(some((at.x, at.y, at.z)), true)
+                self.siege_zombie(d, players, mut random)
+            },
+            _ => {
+                self.levels[d].give_back_random(random)
+                self.spawn_trader(d, players, 0)
+                return
+            },
+        }
+        self.levels[d].give_back_random(random)
     }
 
     pub fn set_level_random_for_test(mut self, d: usize, seed: i64) {
@@ -36542,6 +36581,16 @@ impl Network {
         var con = self.take_conn(slot) ?? panic("no connection {slot}")
         con.hooks.use_once = on
         self.put_conn(slot, con)
+    }
+
+    /// How many ticks of their own the player `entity_id` has had, `player_tick`.
+    pub fn own_ticks_for_test(self, entity_id: i32) -> i32 {
+        let slot = self.slot_of_entity(entity_id) ?? panic("no player {entity_id}")
+        if let held = self.connections[slot] {
+            let con = held.value else panic("empty conn")
+            return con.player.own_ticks
+        }
+        panic("no connection {slot}")
     }
 
     /// Has the player `entity_id` sent the chunks they have once more, as a plugin's
@@ -61974,10 +62023,17 @@ impl Network {
                 continue
             }
             self.levels[d].cache_chunk_for_reads(pchunk)
-            // A player riding something ticks after it, `tickPassenger`, not here; one whose
-            // vehicle doesn't carry them now gets off it first, `stopRiding` (CAL-179).
+            // A player riding something ticks after it, `tickPassenger`, not here, but where that
+            // stands still in a paused chunk, as players don't (D2756); one whose vehicle doesn't
+            // carry them now gets off it first, `stopRiding` (CAL-179).
             if let v = rides {
                 if self.level_carries(d, v, pid) {
+                    if self.ride_stands_still(d, v) {
+                        self.player_ride_tick(d, v, pid)
+                        self.clear_tick_followers()
+                        self.drain_queue(d)
+                        self.profiler.part_in(d, STEP_PLAYER_TICKS)
+                    }
                     continue
                 }
                 self.unseat_player(d, pid)
@@ -62114,6 +62170,16 @@ impl Network {
             return es.list.carries_player(vehicle, pid)
         }
         return false
+    }
+
+    // Whether what the level `d`'s entity `vehicle` is or rides at last is in a paused chunk, so
+    // nothing that rides it ticks after it (D2756).
+    fn ride_stands_still(self, d: usize, vehicle: i32) -> bool {
+        if not self.levels[d].has_pauses() or d >= self.entities.len() { return false }
+        let held = self.entities[d] else return false
+        let es = held.value else panic("empty es")
+        let (x, _, z) = es.list.place(es.list.root_vehicle(vehicle)) else return false
+        return self.levels[d].is_paused(ChunkPos.containing(x, z))
     }
 
     // What getting on or off something in the level `d` was heard to do, `said`, played, and each
@@ -62487,10 +62553,16 @@ impl Network {
         let slot = self.slot_of_entity(pid) else return
         var riding = false
         var shift = false
-        if let cx_cb_39845 = self.connections[slot] {
-            let c = cx_cb_39845.value else panic("empty conn")
+        if let cx_cb_39845 = mut self.connections[slot] {
+            let c = mut cx_cb_39845.value else panic("empty conn")
             riding = not c.player.removed and c.player.dim == d and c.player.vehicle == some(vehicle)
             shift = c.player.shift
+            if riding {
+                // What they ride may cross the line of a paused chunk after their turn, or have before
+                // it, and they tick once either way.
+                if c.player.rode_at == self.ticks and self.levels[d].has_pauses() { return }
+                c.player.rode_at = self.ticks
+            }
         }
         if not riding {
             return
@@ -71894,7 +71966,7 @@ impl Network {
             if let lent = all.list.lend_mob(target) {
                 var t = lent
                 let resistance = t.living.attributes.value(attribute_id(String("knockback_resistance")) ?? 0)
-                t.living.body.vy = t.living.body.vy + f64(0.4f32) * (1.0 - resistance).max(0.0)
+                if not self.levels[d].is_paused(ChunkPos.containing(t.living.body.x, t.living.body.z)) { t.living.body.vy = t.living.body.vy + f64(0.4f32) * (1.0 - resistance).max(0.0) }
                 t.living.body.hold_still()
                 all.list.give_back_mob(t)
             }
@@ -72269,7 +72341,8 @@ impl Network {
             let (nx, nz) = if length < f64(1.0e-5f32) { (0.0, 0.0) } else { (xd / length * across, zd / length * across) }
             let cos = f64(table_cos(f64(angle)))
             let sin = f64(table_sin(f64(angle)))
-            t.living.body.push(nx * cos + nz * sin, up, nz * cos - nx * sin)
+            // None in a paused chunk: a sulfur cube holding a block is hurt every time (D2756).
+            if not self.levels[d].is_paused(ChunkPos.containing(t.living.body.x, t.living.body.z)) { t.living.body.push(nx * cos + nz * sin, up, nz * cos - nx * sin) }
             t.living.body.sync_velocity = true
         }
         all.list.give_back_mob(t)
@@ -73656,12 +73729,12 @@ impl Network {
             damage = 5.0f32
             if is_mob {
                 var m = all.list.lend_mob(target) else return all
-                push_from(mut m.living.body, xm, zm, b.impulse)
+                if not self.levels[d].is_paused(ChunkPos.containing(m.living.body.x, m.living.body.z)) { push_from(mut m.living.body, xm, zm, b.impulse) }
                 hurts = not b.sitting and m.living.hurt_by_mob_stamp < m.living.body.tick_count - 2
                 all.list.give_back_mob(m)
             } else {
                 var s = all.list.lend_stand(target) else return all
-                push_from(mut s.living.body, xm, zm, b.impulse)
+                if not self.levels[d].is_paused(ChunkPos.containing(s.living.body.x, s.living.body.z)) { push_from(mut s.living.body, xm, zm, b.impulse) }
                 hurts = not b.sitting and s.living.hurt_by_mob_stamp < s.living.body.tick_count - 2
                 all.list.give_back_stand(s)
             }
@@ -85127,7 +85200,7 @@ impl Network {
                 let (wx, wy, wz) = b.way
                 var pushed = false
                 if let es = mut taken {
-                    pushed = es.list.push_tnt_free_at(b.idx, b.id, wx * power, wy * power, wz * power)
+                    pushed = self.levels[d].is_paused(ChunkPos.containing(r.x, r.z)) or es.list.push_tnt_free_at(b.idx, b.id, wx * power, wy * power, wz * power)
                 }
                 if not pushed {
                     var es = taken.take() ?? self.take_entities(d)
@@ -85188,7 +85261,7 @@ impl Network {
                     if let b = got {
                         let power = knockback_power(b.dist, b.exposure, kb_mult, b.resistance)
                         let (wx, wy, wz) = b.way
-                        if not es.list.push_tnt_free_at(b.idx, b.id, wx * power, wy * power, wz * power) {
+                        if not self.levels[d].is_paused(ChunkPos.containing(r.x, r.z)) and not es.list.push_tnt_free_at(b.idx, b.id, wx * power, wy * power, wz * power) {
                             other = got
                             i += 1
                             break
@@ -85364,7 +85437,10 @@ impl Network {
                 if self.hit_cancelled { return all }
             }
         }
-        if all.list.vehicle_of(b.id) == none {
+        // Nothing in a paused chunk is pushed, or explosions would add up till it goes on (D2756).
+        var still = false
+        if let (x, _, z) = all.list.place(b.id) { still = self.levels[d].is_paused(ChunkPos.containing(x, z)) }
+        if not still and all.list.vehicle_of(b.id) == none {
             // Its resistance as the hurt left it, `hurtEntities` reading it after `hurtServer`.
             var resisted = b.resistance
             if let now = all.list.reached(b.id, attribute_id_str("explosion_knockback_resistance") ?? 0u32) {
@@ -95952,7 +96028,7 @@ impl Network {
                 if has_last_chunk and cx == last_cx and cz == last_cz {
                     last_ticking
                 } else {
-                    let t = self.levels[d].entity_ticking(ChunkPos { x: cx, z: cz })
+                    let t = self.levels[d].entities_tracked(ChunkPos { x: cx, z: cz })
                     last_cx = cx
                     last_cz = cz
                     last_ticking = t
@@ -102822,7 +102898,7 @@ impl Network {
             }
         } else {
             let (lx, _, lz) = tr.section
-            if tr.section_changed or p.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+            if tr.section_changed or p.body.needs_sync or self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz }) {
                 var out = List<Sent>()
                 let dirty = p.data.is_dirty()
                 tr.send_thrown_changes(mut p.body, dirty, mut out)
@@ -102928,7 +103004,7 @@ impl Network {
             }
         } else {
             let (lx, _, lz) = tr.section
-            if tr.section_changed or p.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+            if tr.section_changed or p.body.needs_sync or self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz }) {
                 var out = List<Sent>()
                 let dirty = p.data.is_dirty()
                 tr.send_thrown_changes(mut p.body, dirty, mut out)
@@ -103043,7 +103119,7 @@ impl Network {
             }
         } else {
             let (lx, _, lz) = tr.section
-            if tr.section_changed or p.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+            if tr.section_changed or p.body.needs_sync or self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz }) {
                 var out = List<Sent>()
                 let dirty = p.data.is_dirty()
                 tr.send_thrown_changes(mut p.body, dirty, mut out)
@@ -103280,7 +103356,7 @@ impl Network {
             }
         } else {
             let (lx, _, lz) = tr.section
-            if tr.section_changed or c.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+            if tr.section_changed or c.body.needs_sync or self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz }) {
                 var out = List<Sent>()
                 let dirty = c.data.is_dirty()
                 tr.head = c.head
@@ -104229,7 +104305,7 @@ impl Network {
             }
         } else {
             let (lx, _, lz) = tr.section
-            if tr.section_changed or p.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+            if tr.section_changed or p.body.needs_sync or self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz }) {
                 var out = List<Sent>()
                 let dirty = p.data.is_dirty()
                 tr.send_thrown_changes(mut p.body, dirty, mut out)
@@ -104408,7 +104484,7 @@ impl Network {
         let level = mut bx.value else return false
         let tr = mut level.trackers.find(id) else return false
         let (x, _, z) = tr.section
-        if not self.levels[d].entity_ticking(ChunkPos { x: x, z: z }) { return false }
+        if not self.levels[d].entities_tracked(ChunkPos { x: x, z: z }) { return false }
         let (at, dir, power) = level.list.quiet_frame(id, mut tr) else return false
         self.levels[d].set_frame(id, at, dir, power)
         return true
@@ -104456,7 +104532,7 @@ impl Network {
             }
         } else {
             let (lx, _, lz) = tr.section
-            if tr.section_changed or h.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+            if tr.section_changed or h.body.needs_sync or self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz }) {
                 // What rides it first; then, a frame's, every 10th run, its map ticked and its values
                 // that changed sent, `sendDirtyEntityData`, so they don't make the run go on as
                 // changed (CAL-1128).
@@ -105763,7 +105839,7 @@ impl Network {
             }
         } else {
             let (lx, _, lz) = tr.section
-            if tr.section_changed or k.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+            if tr.section_changed or k.body.needs_sync or self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz }) {
                 var out = List<Sent>()
                 let dirty = k.data.is_dirty()
                 tr.send_thrown_changes(mut k.body, dirty, mut out)
@@ -107190,7 +107266,9 @@ impl Network {
             }
         }
         let (px, py, pz, height) = pusher
-        let hurts = cube.sulfur_pushed(lf, px, py, pz, height, known, scale, mut sounds)
+        // One in a paused chunk isn't pushed, as by one who stands still.
+        let speed = if self.levels[d].is_paused(ChunkPos.containing(cube.living.body.x, cube.living.body.z)) { (0.0, 0.0, 0.0) } else { known }
+        let hurts = cube.sulfur_pushed(lf, px, py, pz, height, speed, scale, mut sounds)
         let at = (cube.living.body.x, cube.living.body.y, cube.living.body.z)
         let uuid = cube.living.body.uuid
         let shown = self.mob_shown(con.player.dim, attacker_name(cube), cube)
@@ -126049,7 +126127,7 @@ impl Network {
         let power = self.knockback_of(con, d, s, mut b.body, this.copy())
         if power > 0.0f32 {
             let turn = con.player.y_rot * 0.017453292f32
-            b.body.push(f64(-table_sin(f64(turn)) * power), 0.1, f64(table_cos(f64(turn)) * power))
+            if not self.levels[d].is_paused(ChunkPos.containing(b.body.x, b.body.z)) { b.body.push(f64(-table_sin(f64(turn)) * power), 0.1, f64(table_cos(f64(turn)) * power)) }
             self.slowed(mut con)
         }
         if not b.body.removed and b.body.sync_velocity and not b.body.passengers.is_empty() {
@@ -126163,7 +126241,7 @@ impl Network {
         let power = self.knockback_of(con, d, s, mut b.body, this.copy())
         if power > 0.0f32 {
             let turn = con.player.y_rot * 0.017453292f32
-            b.body.push(f64(-table_sin(f64(turn)) * power), 0.1, f64(table_cos(f64(turn)) * power))
+            if not self.levels[d].is_paused(ChunkPos.containing(b.body.x, b.body.z)) { b.body.push(f64(-table_sin(f64(turn)) * power), 0.1, f64(table_cos(f64(turn)) * power)) }
             self.slowed(mut con)
         }
         let bounds = b.body.bounding_box()
@@ -167626,6 +167704,11 @@ impl Network {
                     }
                 } else if es.list.is_knot(id) {
                     es = self.knot_gone(es, d, id, EventSource {})
+                } else if es.list.attached(id) {
+                    // A plugin's that hangs on a block, `BlockAttachedEntity.push` (CAL-2676).
+                    es = self.knocked_off(es, d, id)
+                } else if self.levels[d].is_paused(ChunkPos.containing(body.x, body.z)) {
+                    // Nothing in a paused chunk, where they'd add up (D2756).
                 } else if es.list.is_boat(id) {
                     var boat_sync: (i32, f64, f64, f64)? = none
                     if let lent_b = es.list.lend_boat(id) {
@@ -167652,9 +167735,6 @@ impl Network {
                             }
                         }
                     }
-                } else if es.list.attached(id) {
-                    // A plugin's that hangs on a block, `BlockAttachedEntity.push` (CAL-2676).
-                    es = self.knocked_off(es, d, id)
                 } else {
                     es.list.push_entity(id, f64(-sin * power), 0.1, f64(cos * power))
                 }
@@ -189366,6 +189446,19 @@ impl HostV1 for LentServer {
                 if n.value.levels[d].block_ticking(pos) { status |= 2 }
                 if n.value.levels[d].entity_ticking(pos) { status |= 4 }
             }
+            if n.value.levels[d].is_paused(pos) { status |= 8 }
+        }
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_chunk_pause(mut self, ctx: CtxToken, world: AbiHandle, chunk_x: i32, chunk_z: i32, on: bool) -> i32 {
+        let most = MAX_CHUNK_COORDINATE
+        if chunk_x < -most or chunk_x > most or chunk_z < -most or chunk_z > most { return STATUS_BAD_ARGUMENT }
+        var n = unsafe { network_at(self.at) }
+        var status = STATUS_STALE_HANDLE
+        if let d = n.value.live_world(world.raw) {
+            status = if n.value.levels[d].ask_pause(n.value.live_name.copy(), ChunkPos { x: chunk_x, z: chunk_z }, on) { STATUS_OK } else { STATUS_BUDGET_EXCEEDED }
         }
         unsafe { _ = n.into_ptr() }
         return status
