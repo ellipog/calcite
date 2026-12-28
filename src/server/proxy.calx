@@ -125,9 +125,16 @@ pub const RESUME_FORMAT: i32 = 1
 /// same, and one held through a crash keeps the first, which a server of an older build reads.
 pub const RESUME_MOVED: i32 = 2
 
-/// The format of one for a client a server of the network was done with, or that crashed under it: that
-/// server's ID and why, as JSON, or nothing for a crash, come last.
+/// The format of one for a client a server of the network was done with, that crashed under it, or that
+/// never took it: that server's ID and why, as JSON, nothing for a crash, or `NOT_TAKEN`, come last.
 pub const RESUME_BACK: i32 = 3
+
+/// Why a client's on the entry where the server it went to is up and never took it. It isn't JSON, so
+/// a server that doesn't know it says what it says of a crash.
+pub const NOT_TAKEN: str = "not taken"
+
+/// The most the reason a server's done with a client may hold, in bytes, as JSON.
+pub const MOST_WHY: usize = 1048576
 
 /// A record: its length, the kind's byte and the body's, as 4 bytes big-endian, then the kind,
 /// then the body.
@@ -583,8 +590,8 @@ pub struct Resume {
     pub peer: String
     /// Whether the client comes from another server of the network, not from a crash of this one.
     pub moved: bool = false
-    /// The server that was done with it, and why, as a component's JSON, empty where it crashed. Empty
-    /// both for a client that wasn't sent back.
+    /// The server that was done with it, and why, as a component's JSON, empty where it crashed, or
+    /// `NOT_TAKEN`. Empty both for a client that wasn't sent back.
     pub from: String = String()
     pub why: String = String()
 }
@@ -634,7 +641,7 @@ impl Resume {
         var why = String()
         if format == RESUME_BACK {
             from = try r.string(32767)
-            why = String.from_utf8(try r.byte_array(1048576)) ?? String()
+            why = String.from_utf8(try r.byte_array(MOST_WHY)) ?? String()
         }
         return Resume { decoder: decoder, encoder: encoder, profile: profile, information: information, protocol: protocol, host: host, port: port, transferred: transferred, peer: peer, moved: format != RESUME_FORMAT, from: from, why: why }
     }
@@ -1845,8 +1852,11 @@ impl Proxy {
         if m.granted {
             if waited >= self.again_ms {
                 // A hot restart may have read the line and dropped it. One that never answers has
-                // the client still.
-                if m.told >= MOST_TRIES { return }
+                // the client still, and is told it stays.
+                if m.told >= MOST_TRIES {
+                    self.refuse_move(g, "stuck")
+                    return
+                }
                 self.tell_release(g, mut m)
             }
         } else if not self.members[m.to].up {
@@ -1875,7 +1885,8 @@ impl Proxy {
     }
 
     /// What the server `member` says of a client who'd come to it: `admitted`, `full` or `denied`, the
-    /// ticket it was asked with, and the reason it's denied, as JSON in hex.
+    /// ticket it was asked with, and the reason it's denied, as JSON in hex. Any other word is left
+    /// alone, as one of a newer server's.
     pub fn heard(mut self, line: String, member: usize = 0) {
         let words = line.split(" ")
         if words.len() < 2 { return }
@@ -1894,8 +1905,10 @@ impl Proxy {
                     g.moving = some(m)
                 } else if words[0] == "full" {
                     self.refuse_move(g, "full")
-                } else {
+                } else if words[0] == "denied" {
                     self.refuse_move(g, "denied", if words.len() >= 3 { some(words[2].copy()) } else { none })
+                } else {
+                    g.moving = some(m)
                 }
             }
             self.gated[slot] = some(g)
@@ -1917,7 +1930,9 @@ impl Proxy {
                 some(m) => if m.granted { m.to } else { self.entry },
                 none => self.entry,
             }
-            if not why.is_empty() { g.back = some((g.member, why)) }
+            // One too long for a `Resume` would have every server fail to read it.
+            let said = if why.len() > MOST_WHY { Component.translatable("multiplayer.disconnect.generic", []).to_json() } else { why }
+            if not said.is_empty() { g.back = some((g.member, said)) }
             self.go_on(mut g, to)
         }
         self.gated[slot] = some(g)
@@ -1952,8 +1967,8 @@ impl Proxy {
     }
 
     // Whether a client who left one server for another that doesn't take it, or is gone, goes to the
-    // network's entry instead, which it then does: and so does one held for the server it was on, once
-    // the entry can have it.
+    // network's entry instead, which it then does, and is told why: and so does one held for the server
+    // it was on, once the entry can have it.
     fn turn_to_entry(mut self, g: mut Gated) -> bool {
         if g.member == self.entry { return false }
         if not g.arriving {
@@ -1962,6 +1977,7 @@ impl Proxy {
             if g.stage == Stage.Held { self.clear_packs(mut g) }
             return true
         }
+        if g.back == none { g.back = some((g.member, String(if self.members[g.member].up { NOT_TAKEN } else { "" }))) }
         g.member = self.entry
         g.resumes = 0
         return true
