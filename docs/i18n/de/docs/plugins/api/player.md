@@ -195,7 +195,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## player_kick
 
-Trennt die Verbindung eines Spielers unter Angabe eines Grundes. Der Host unterstützt dies noch nicht und gibt `unsupported` zurück.
+Trennt die Verbindung eines Spielers wie `/kick` unter Angabe eines Grundes. Die Trennung wird vorgemerkt. Sobald der aufrufende Handler oder Callback zurückkehrt, wird wie bei `/kick` das Ereignis `player_kick` ausgelöst. Bei einem Abbruch bleibt der Spieler hier. Das Ergebnis erfährt der Aufrufer im eigenen `player_kick`-Handler.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

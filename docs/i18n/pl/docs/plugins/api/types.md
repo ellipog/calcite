@@ -89,6 +89,9 @@ Kierunek odbicia lustrzanego zaznaczonych bloków przed obrotem.
 | `none` | 0 | Pozostaw zaznaczenie bez zmian. |
 | `left_right` | 1 | Odwróć oś Z, zamieniając miejscami północ i południe. |
 | `front_back` | 2 | Odwróć oś X, zamieniając miejscami wschód i zachód. |
+| `upside_down` | 4 | Odwróć oś Y, odwracając do góry nogami każdy blok, który może być tak ustawiony. |
+| `upside_down_left_right` | 5 | Odwróć osie Y i Z, tak jak `upside_down` i `left_right` razem. |
+| `upside_down_front_back` | 6 | Odwróć osie Y i X, tak jak `upside_down` i `front_back` razem. |
 
 ### BlockRotation
 
@@ -262,6 +265,7 @@ Rodzaj asynchronicznej operacji na plikach we własnym katalogu wtyczki.
 | `folder` | 1 | Katalog w `plugins/<id>/files/`, który Calcite pakuje do archiwum ZIP. Nazwy zaczynające się od kropki są pomijane. |
 | `zip` | 2 | Bajty gotowego archiwum ZIP, udostępniane bez zmian. |
 | `entries` | 3 | Pliki, które Calcite pakuje do archiwum ZIP. Bezimienny znacznik złożony NBT przypisuje każdej ścieżce w paczce, np. `assets/minecraft/lang/en_us.json`, zawartość pliku w postaci tablicy bajtów. |
+| `bundle` | 4 | Gotowe archiwum ZIP z własnego katalogu `assets/` wtyczki, udostępniane bez zmian: z jej pliku `.calcite` albo z folderu wtyczki kompilowanej przez serwer. Serwer w wersji starszej niż 1.35 zwraca `bad_argument`. |
 
 ### SocketKind
 
@@ -766,6 +770,46 @@ Przyczyna zmiany stanu świata lub reguły gry. W kolejnych wersjach mogą pojaw
 | `client` | 4 | Operator korzystający z menu gry. |
 | `management` | 5 | Serwer zarządzania. |
 | `test` | 6 | Środowisko testu gry. |
+
+### BlockFlag
+
+Cechy stanu bloku zapisane jako bity `BlockInfo.flags`. Sprawdzaj tylko potrzebne bity, ponieważ późniejsze wersje mogą ustawiać kolejne. Zbiór bitów.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `air` | 1 | Powietrze, powietrze jaskiniowe lub powietrze pustki. |
+| `solid` | 2 | Blok stały według zasad gry, które opierają się głównie na wielkości kształtu kolizji. Płyta jest stała, a dywan nie. |
+| `replaceable` | 4 | Blok postawiony w tym miejscu zajmuje jego miejsce, tak jak w przypadku niskiej trawy i wody. |
+| `liquid` | 8 | Woda, lawa lub kolumna bąbelków. Zalany blok nie ma tej flagi, choć ma pole `fluid`. |
+| `fluid_source` | 16 | Płyn w bloku jest źródłem. |
+| `full_cube` | 32 | Wszystkie sześć ścian kształtu kolizji pokrywa się ze ścianami sześcianu jednostkowego. |
+| `opaque` | 64 | Pełny sześcian, który zasłania to, co jest za nim, tak jak kamień, a inaczej niż szkło. |
+| `conductor` | 128 | Blok przewodzi sygnał redstone. |
+| `needs_tool` | 256 | Z bloku nic nie wypada, jeśli nie zostanie zniszczony odpowiednim narzędziem. |
+| `lava_burns` | 512 | Pobliska lawa może podpalić blok. |
+| `random_ticks` | 1024 | Blok otrzymuje losowe ticki, tak jak uprawy. |
+| `collides` | 2048 | Coś może zderzyć się z blokiem, ponieważ jego kształt kolizji nie jest pusty. |
+| `falls` | 4096 | Blok spada, gdy nic go nie podtrzymuje, tak jak piasek, kowadło, rusztowanie i wiszący spiczasty naciek. |
+
+### PushReaction
+
+Reakcja bloku na tłok podana w `BlockInfo.push`.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `moves` | 0 | Tłok pcha i ciągnie blok. |
+| `pushes` | 1 | Tłok pcha blok, ale nigdy go nie ciągnie, tak jak w przypadku glazurowanej terakoty. |
+| `breaks` | 2 | Tłok niszczy blok. |
+| `blocked` | 3 | Tłok nie może przesunąć bloku, tak jak w przypadku obsydianu, skały macierzystej, wysuniętego tłoka i większości bloków z bytem blokowym. |
+
+### BlockShapeKind
+
+Określa, który kształt bloku zwraca `block_shape`.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `collision` | 0 | Kształt, z którym zderzają się byty. Woda i lawa go nie mają. |
+| `outline` | 1 | Kształt, na który wskazuje gracz, rysowany wokół bloku, na który patrzy. |
 
 ### SoundSource
 
@@ -1731,6 +1775,32 @@ Czas, pogoda i ustawienia wczytanego świata. Rozmiar 48 B, wyrównanie do 8.
 | `difficulty` | `u32` | 32 | 0 – pokojowy, 1 – łatwy, 2 – normalny, 3 – trudny. |
 | `flags` | `u32` | 36 | Bity `WorldFlag`. |
 | `reserved` | `u32[2]` | 40 | Wartość zerowa. |
+
+### BlockInfo
+
+Właściwości stanu bloku, takie same niezależnie od miejsca, w którym się znajduje. Rozmiar 96 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `block` | `u64` | 0 | Uchwyt `registry_entry` bloku. |
+| `block_entity` | `u64` | 8 | Uchwyt `registry_entry` typu bytu blokowego lub 0, jeśli blok go nie ma. |
+| `fluid` | `u64` | 16 | Uchwyt `registry_entry` płynu w bloku, np. wody w zalanym bloku, lub 0 w razie braku płynu. |
+| `state` | `u32` | 24 | ID stanu bloku, którego dotyczy zapytanie, nadane w czasie działania serwera. |
+| `default_state` | `u32` | 28 | Domyślny stan bloku. |
+| `flags` | `u32` | 32 | Bity `BlockFlag`. |
+| `push` | `u32` | 36 | Wartość `PushReaction`. |
+| `hardness` | `f32` | 40 | Określa, jak długo trwa zniszczenie bloku. 1.5 dla kamienia, 0 dla bloku niszczonego natychmiast, -1 dla bloku niezniszczalnego. |
+| `blast_resistance` | `f32` | 44 | Odporność na wybuchy, 6 dla kamienia. |
+| `light` | `u32` | 48 | Emitowane światło, od 0 do 15. |
+| `opacity` | `u32` | 52 | Ilość światła, jaką blok odbiera światłu, które przez niego przechodzi, od 0 do 15. |
+| `fluid_amount` | `u32` | 56 | Ilość płynu w bloku. 0 oznacza brak, a 8 źródło lub płyn spadający. |
+| `ignite_odds` | `u32` | 60 | Określa, jak łatwo ogień obok bloku przenosi się na niego. 0 oznacza nigdy, 5 dotyczy desek, a 60 niskiej trawy. |
+| `burn_odds` | `u32` | 64 | Określa, jak łatwo ogień obok bloku go spala. 0 oznacza nigdy, a 20 dotyczy desek. |
+| `sturdy` | `u32` | 68 | Ściany, które utrzymają blok wymagający pełnej ściany, np. dźwignię, drabinę lub pochodnię na ścianie. Każdej odpowiada jeden bit. 1 oznacza dół, 2 górę, 4 północ, 8 południe, 16 zachód, 32 wschód. Stojąca pochodnia i latarnia potrzebują tylko środka ściany, więc mogą się też znajdować na płocie, który nie ma żadnego z tych bitów. |
+| `item` | `u64` | 72 | Uchwyt `registry_entry` przedmiotu, którym stawia się blok, np. pochodni dla pochodni na ścianie i nasion pszenicy dla pszenicy, lub 0, jeśli takiego przedmiotu nie ma, jak w przypadku ognia i wody. |
+| `slipperiness` | `f32` | 80 | Określa, jak daleko ślizgają się po bloku byty. 0.6 dla większości bloków, 0.98 dla lodu, 0.989 dla niebieskiego lodu lodowcowego. |
+| `map_color` | `u32` | 84 | Podstawowy kolor bloku na mapach. 0 oznacza brak, 1 trawę, a 12 wodę. Mapa zapisuje tę wartość pomnożoną przez 4 i powiększoną o odcień od 0 do 3. |
+| `reserved` | `u32[2]` | 88 | Zera. |
 
 ### DataFolderStat
 

@@ -65,6 +65,8 @@ Program, który przyjmuje żądanie i zamyka połączenie bez odpowiedzi, jest u
 
 To samo dotyczy osób, które wchodzą na stronę, gdy liczba połączeń osiągnęła maksimum. Obiekt `EventSource` na stronie po otrzymaniu kodu 503 rezygnuje na stałe, więc niech strona po kilku sekundach otworzy nowy.
 
+Jeśli program odpowie kodem statusu spoza zakresu od 100 do 599, odwiedzający otrzyma zamiast niego kod 502.
+
 [Paczki zasobów](resource-packs.md) działają na tym samym porcie i mają pierwszeństwo. Klienty pobierają je według SHA-1, więc nie kolidują ze stronami.
 
 ## Co otrzymuje program {#what-the-program-gets}

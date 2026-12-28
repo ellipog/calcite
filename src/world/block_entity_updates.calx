@@ -225,7 +225,7 @@ const BLOCK_ENTITY_CLASSES: [(str, str); 49] = [
 pub fn block_entity_infos(map: OpenHashMap<BlockPos, Tag>, active: Set<i64>, hits: Map<i64, i32>, ids: OpenHashMap<String, i32>, items: Shared<ItemCodecs>?, custom: Map<String, i32>?) -> List<BlockEntityInfo> {
     var out = List<BlockEntityInfo>()
     for (pos, saved) in map {
-        let tags = compound_of(saved) else continue
+        let Tag.Compound(tags) = saved else continue
         let kind = text_at(tags, "id") else continue
         let id = if let known = ids.get(kind) { known } else {
             let synced = custom else continue
@@ -508,7 +508,7 @@ pub fn made_block_entity(kind: String, own_data: JavaHashMap<String, Tag>, pos: 
 
 /// A saved block entity's type, its `id`.
 pub fn kind_of(saved: Tag) -> String? {
-    let tags = compound_of(saved) else return none
+    let Tag.Compound(tags) = saved else return none
     return text_at(tags, "id")
 }
 
@@ -516,7 +516,7 @@ pub fn kind_of(saved: Tag) -> String? {
 /// `preRemoveSideEffects`: a container's items or the loot table it would fill them from, a
 /// jukebox's disc or a lectern's book.
 pub fn holds_anything(saved: Tag) -> bool {
-    let tags = compound_of(saved) else return false
+    let Tag.Compound(tags) = saved else return false
     if tags.contains("LootTable") or tags.contains("RecordItem") or tags.contains("Book") {
         return true
     }
@@ -570,7 +570,7 @@ pub fn be_after_pre_remove(saved: Tag) -> Tag {
         _ = out.remove("ticks_since_song_started")
         return Tag.Compound(out)
     }
-    if slots_dropped(Tag.Compound(tags.copy())) == 0 {
+    if slots_dropped(saved) == 0 {
         return Tag.Compound(tags.copy())
     }
     var out = tags.copy()
@@ -589,7 +589,20 @@ pub fn be_after_pre_remove(saved: Tag) -> Tag {
 /// chunk moved into it, its place in its section kept, with vanilla's warning. Given with the tag
 /// as it's saved again where its place changed, from where it's loaded, `saveWithFullMetadata`.
 pub fn pos_from_tag(saved: Tag, cx: i32, cz: i32, lines: mut List<Entry>) -> (BlockPos, Tag) {
-    let tags = compound_of(saved) ?? JavaHashMap<String, Tag>()
+    let Tag.Compound(tags) = saved else {
+        var x = 0
+        var z = 0
+        if x >> 4 != cx or z >> 4 != cz {
+            lines.push(Entry.warn("Block entity {saved.to_snbt()} found in a wrong chunk, expected position from chunk [{cx}, {cz}]"))
+            x = (cx << 4) + (x & 15)
+            z = (cz << 4) + (z & 15)
+        }
+        var out = JavaHashMap<String, Tag>()
+        out.insert(String("x"), Tag.Int(x))
+        out.insert(String("y"), Tag.Int(0))
+        out.insert(String("z"), Tag.Int(z))
+        return (BlockPos { x: x, y: 0, z: z }, Tag.Compound(out))
+    }
     var x = int_or_zero(tags, "x")
     let y = int_or_zero(tags, "y")
     var z = int_or_zero(tags, "z")
@@ -613,7 +626,7 @@ pub fn pos_from_tag(saved: Tag, cx: i32, cz: i32, lines: mut List<Entry>) -> (Bl
 /// `getIntOr`: a number of any type, and 0 where one is missing or isn't a number. Relocation to a
 /// chunk is `pos_from_tag`'s.
 pub fn place_of(saved: Tag) -> BlockPos? {
-    let tags = compound_of(saved) else return none
+    let Tag.Compound(tags) = saved else return none
     return some(BlockPos { x: int_or_zero(tags, "x"), y: int_or_zero(tags, "y"), z: int_or_zero(tags, "z") })
 }
 
@@ -653,14 +666,24 @@ pub fn filled_slots(tags: JavaHashMap<String, Tag>) -> List<i32> {
 /// A crafter's block entity as `loadAdditional` leaves it, from its saved `tag` read with its
 /// chunk (CAL-747): only those of the slots it lists that hold nothing disabled.
 pub fn loaded_crafter(tag: own Tag) -> Tag {
-    let tags = compound_of(tag.copy()) else return tag
-    if text_at(tags, "id") != some(String("minecraft:crafter")) or not tags.contains("disabled_slots") {
-        return tag
+    let updated: Tag? = match tag {
+        Tag.Compound(tags) => {
+            if text_at(tags, "id") == some(String("minecraft:crafter")) and tags.contains("disabled_slots") {
+                match tags["disabled_slots"] {
+                    Tag.IntArray(listed) => {
+                        var out = tags.copy()
+                        out.insert(String("disabled_slots"), Tag.IntArray(crafter_disabled(listed, filled_slots(tags))))
+                        some(Tag.Compound(out))
+                    },
+                    _ => none,
+                }
+            } else {
+                none
+            }
+        },
+        _ => none,
     }
-    let Tag.IntArray(listed) = tags["disabled_slots"] else return tag
-    var out = tags.copy()
-    out.insert(String("disabled_slots"), Tag.IntArray(crafter_disabled(listed, filled_slots(tags))))
-    return Tag.Compound(out)
+    return updated ?? tag
 }
 
 /// `Level.isInSpawnableBounds` of x, y, z: 30,000,000 blocks across each way from the middle, the
@@ -673,19 +696,25 @@ pub fn in_spawnable_bounds(x: i32, y: i32, z: i32) -> bool {
 /// chunk (CAL-747): its exit kept only where it's within the world's spawnable bounds,
 /// `filter(Level::isInSpawnableBounds)`.
 pub fn loaded_gateway(tag: own Tag) -> Tag {
-    let tags = compound_of(tag.copy()) else return tag
-    if text_at(tags, "id") != some(String("minecraft:end_gateway")) or not tags.contains("exit_portal") {
-        return tag
+    let updated: Tag? = match tag {
+        Tag.Compound(tags) => {
+            if text_at(tags, "id") == some(String("minecraft:end_gateway")) and tags.contains("exit_portal") {
+                var error: String? = none
+                var out = tags.copy()
+                _ = out.remove("exit_portal")
+                if let at = tags["exit_portal"].fixed_ints(3, mut error) {
+                    if in_spawnable_bounds(at[0], at[1], at[2]) {
+                        out.insert(String("exit_portal"), Tag.IntArray([at[0], at[1], at[2]]))
+                    }
+                }
+                some(Tag.Compound(out))
+            } else {
+                none
+            }
+        },
+        _ => none,
     }
-    var error: String? = none
-    var out = tags.copy()
-    _ = out.remove("exit_portal")
-    if let at = tags["exit_portal"].fixed_ints(3, mut error) {
-        if in_spawnable_bounds(at[0], at[1], at[2]) {
-            out.insert(String("exit_portal"), Tag.IntArray([at[0], at[1], at[2]]))
-        }
-    }
-    return Tag.Compound(out)
+    return updated ?? tag
 }
 
 fn compound_of(t: Tag) -> JavaHashMap<String, Tag>? {

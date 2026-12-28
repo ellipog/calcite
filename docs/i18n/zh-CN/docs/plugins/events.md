@@ -122,7 +122,7 @@ pub fn delay(ctx: GlobalCtx, player: u64, home: own String) -> i32? ! AbiError {
 }
 ```
 
-另一个插件用 `@on` 加上事件所属的插件和事件名来订阅，并依赖该插件，使其先加载。事件不存在时加载失败；带上 `optional: true` 时，则改为不注册该处理函数。
+另一个插件用 `@on` 加上事件所属的插件和事件名来订阅，并依赖该插件，使其先加载。事件不存在时加载失败；带上 `optional: true` 时，则改为不注册该处理函数。对于旧版服务器没有的内置事件也是如此。
 
 ```calx
 import calcite.{AbiError, GlobalCtx}
@@ -149,13 +149,44 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 热重载会保留事件的 ID 和订阅者。新版本可以添加字段，但删除字段、改变字段类型或改变其是否可变的新版本不会被重载。
 
+## 实体过滤器 {#entity-filters}
+
+有些事件与实体有关，而插件往往只关心少数几种类型。在空结构体上使用 `@entity_filter` 指明是哪些，`@on` 用 `filter` 接受该结构体的名称。这样处理函数只针对通过的实体运行，其他实体不会给插件带来开销。
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{entity_filter, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "ledger", name: "Ledger", version: "0.1.0", api: "1.43")
+pub struct Ledger {
+    livestock: Livestock
+    lost: Lost
+}
+
+@entity_filter(types: "cow, sheep, pig")
+pub struct Livestock {}
+
+@on("entity_death", filter: "Livestock")
+pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
+    let animal = e.entity("entity") else return
+    let at = try ctx.entity_snapshot(animal)
+    try ctx.log(LOG_LEVEL_INFO, "livestock died at {at.x} {at.y} {at.z}")
+}
+```
+
+实体必须满足给出的每个参数。`types` 是一个或多个实体类型 ID，符合其中任意一个即可。`type_tag` 是实体类型标签，不带 `#`。`category` 是生物类别，例如 `monster` 或 `creature`；`misc` 表示不会自行生成的实体，例如物品、船、村民和玩家。不带命名空间的 ID 属于原版，插件自己的实体类型也可以使用。服务器没有的类型或标签不匹配任何实体，并会记录到日志。`/reload` 之后会重新读取标签。`Livestock.has(ctx, entity)` 可在任何区域调用中查询单个实体。
+
+`filter` 适用于 `"entity_death"`、`"player_attack_entity"`、`"player_interact_entity"`、`"effect_apply"`、`"projectile_hit"` 和 `"portal_use"`。对于 `"projectile_hit"`，它查看的是弹射物，而不是它击中的东西。在同一插件内，带过滤器的处理函数独占其事件和优先级，因此请为第二个处理函数指定其他优先级。一个插件最多可以创建 64 个过滤器。
+
 ## 调用 {#calls}
 
 属性会发起这些调用。不使用 SDK 的插件需要自己调用。
 
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
-| `event_subscribe` | 在加载时以某个优先级订阅事件。`@on` 会调用它。 | 事件[需要某项能力](#events-that-need-another-capability)而插件没有该能力时返回 `missing_capability`，在同一优先级第二次订阅时返回 `conflict`，订阅插件自己的事件返回 `denied`，没有任何插件定义过的插件事件返回 `not_found`，此服务器没有的内置事件返回 `unsupported`，优先级超过 `Observe` 返回 `bad_argument`，加载之后调用返回 `wrong_phase`。 |
+| `event_subscribe` | 在加载时以某个优先级订阅事件。`@on` 会调用它。 | 事件[需要某项能力](#events-that-need-another-capability)而插件没有该能力时返回 `missing_capability`，在同一优先级第二次订阅时返回 `conflict`，订阅插件自己的事件返回 `denied`，没有任何插件定义过的插件事件返回 `not_found`，此服务器没有的内置事件或优先级超过 `Observe` 返回 `bad_argument`，加载之后调用返回 `wrong_phase`。 |
+| `event_subscribe_filtered` | 在加载时订阅事件，但只针对[过滤器](#entity-filters)接受的实体。带有 `filter` 时 `@on` 会调用它。 | 与 `event_subscribe` 相同；此外，事件不支持过滤器时返回 `bad_argument`，过滤器不属于本插件时返回 `bad_handle` 或 `stale_handle`。 |
 | `event_cancel` | 取消或撤销取消当前事件。 | 在 `Observe` 处理函数中、对无法取消的事件调用，或试图撤回对 `"player_break_check"` 或 `"block_break_check"` 的否决时返回 `denied`，在事件处理函数之外返回 `wrong_phase`。 |
 | `event_cancelled` | 当前事件到目前为止是否已被取消。 | 在事件处理函数之外返回 `wrong_phase`。 |
 | `event_flags` | 处理函数可以对当前事件做什么，以 `EVENT_FLAG_` 位表示：能否取消它或更改某个字段，以及它到目前为止是否已被取消。 | 在事件处理函数之外返回 `wrong_phase`。 |
@@ -223,6 +254,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"command_preprocess"` | 是 | `player`?、`command`* |
 | `"player_interact_block"` | 是 | `player`、`pos`、`face`、`hand`、`item`? |
 | `"player_interact_entity"` | 是 | `player`、`entity`、`hand` |
+| `"player_attack_block"` | 是 | `player`、`world`、`pos`、`face`、`state`、`item`? |
 | `"player_attack_entity"` | 是 | `player`、`entity` |
 | `"player_boxes_changed"` | 否 | `player`、`world`、`change` |
 | `"player_experience_gain"` | 是 | `player`、`amount`*、`reason` |
@@ -237,11 +269,13 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"player_join"`、`"player_kick"`、`"player_quit"`、`"player_transfer"` 和 `"hot_restart_adopt"` 的每个处理程序都有完整的单 tick 预算。耗时只计入该玩家的份额，即使玩家的份额用完也不会跳过处理程序。处理程序超过自身上限时，仍可能记为插件故障。
 
-`"player_kick"` 在断开连接前为 `/kick` 选中的每位在线玩家触发一次。取消事件会让该玩家保持在线，命令结果也不会计入该玩家。修改后的 `reason` 会同时显示在断开连接界面和命令反馈中。封禁、协议错误、通过管理 API 断开连接和连接丢失都不会触发此事件。
+`/kick` 会在断开连接前为每个在线目标玩家触发一次 `"player_kick"`。插件通过 `player_kick` 断开玩家连接前也会触发该事件。取消事件后，玩家会保持在线，`/kick` 的命令结果也不会计入该玩家。如果是插件将踢出请求加入队列，取消事件就会丢弃该请求。修改后的 `reason` 会同时显示在断开连接界面和命令反馈中。封禁、协议错误、通过管理接口断开连接和连接丢失都不会触发此事件。
 
 `"player_quit"` 在玩家离开时触发。处理程序对该玩家所做的更改（例如物品栏或生命值）可能会保存，也可能不会，因此不要依赖这些更改。需要保留的内容请存入插件自己的数据。
 
 `"player_transfer"` 在 `/transfer` 或插件的 `player_transfer` 调用把玩家送往另一台服务器之前触发。取消它会让玩家留在这里，`/transfer` 也不会把他们计入。处理函数可以修改 `host` 和 `port`；空的主机名，或不在 1 到 65535 之间的端口，会保留原来的值。热重启自身的转移不会触发它。
+
+在 `net` 作用域中，`player_kick` 会将请求加入队列。回调结束且连接回到原槽位后，服务器才会触发事件。踢出事件的处理函数可以取消踢出并调用 `player_transfer` 将玩家转移到其他服务器。两种处理函数都拒绝 `player_kick`，只有转移事件的处理函数拒绝 `player_transfer`。
 
 `"player_move"` 在每个改变玩家位置或朝向的移动数据包被服务器接受后触发，先于 `"player_move_block"`；若它被取消，`"player_move_block"` 就不会触发。`to_yaw` 和 `to_pitch` 是服务器保存的值，偏航角在 -180 到 180 之间，俯仰角在 -90 到 90 之间。骑乘或睡觉时的移动，以及服务器等待传送回应期间的移动，不会触发它。
 
@@ -256,6 +290,34 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 `"command_preprocess"` 在玩家的命令执行之前，在玩家所在的区域运行。它也会在全局实例中针对控制台命令运行，此时没有 `player`。它的处理函数接收 `u64`，两种情况都会收到。用这个令牌创建调用所需的上下文：有 `player` 时用 `RegionCtx { token: token }`，没有时用 `GlobalCtx { token: token }`。取消会跳过该命令。修改控制台的 `command` 需要 `console` 能力。填写时不要带玩家输入的那个 `/`。如果把 `command` 改成以 `/` 开头，只有某个插件的命令正好叫这个名称（例如 `//set`）时才会运行，否则会被跳过。
 
 方块、物品和实体交互使用客户端预算。取消方块或实体交互会跳过原本的操作。在 `"player_interact_entity"` 处理函数中，`entity_snapshot` 可以读取被点击的实体。
+
+`"player_attack_block"` 是对方块的左键点击，发生在方块出现任何变化之前：在音符盒发声、红石矿石发亮或出现第一道裂纹之前。玩家每次开始挖掘一个方块时触发一次，而不是挖掘的每一刻都触发；在创造模式下，每破坏一个方块触发一次。可以用它制作标记或查看方块的工具，或阻止音符盒发声。要阻止方块被破坏，请取消 `"player_break_check"` 或使用[区域框](worlds-and-blocks.md#protect-log-and-edit-a-world)，因为被修改过的客户端可以完成一次从未开始的挖掘。在创造模式下，手持剑时也会触发，而剑在那里不会破坏任何东西。取消会结束挖掘。玩家会重新收到该方块及其内容，其他人都看不到裂纹。只要按住按键，玩家自己的客户端就会一直绘制裂纹，服务器无法阻止；当客户端认为方块已被破坏时，它会重新开始，因此事件会再次触发。旁观者，或工具无法破坏该方块的冒险模式玩家，只会发送 `"player_swing"`。
+
+在同一世界中将玩家移到够不到方块的位置会阻止这次攻击。传送到另一个世界要等到点击处理完毕后才会生效。若要阻止这次攻击，还需取消事件。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Text, str_field}
+import std.nbt.{Tag}
+
+@plugin(id: "wand", name: "Wand", version: "0.1.0", api: "1.41")
+pub struct Wand {
+    corner: Corner
+}
+
+// A golden axe marks blocks and breaks none.
+@on("player_attack_block")
+pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let at = e.get<BlockPos>("pos") else return
+    let Tag.Compound(item) = e.fields.find("item") else return
+    let ok(id) = str_field(item, ["id"]) else return
+    if id != some(String("minecraft:golden_axe")) { return }
+    try Event.cancel(ctx, true)
+    try ctx.player_send(player, try Text.plain("Corner at {at.x} {at.y} {at.z}").component(ctx), true)
+}
+```
 
 客户端可以用任一只手发送 `"player_use_item"`，即使刚才与方块或实体的交互没有生效，因此不一定是对空气使用。检查 `hand`、`item` 和 `sneaking`。要替换原行为，将 `handled` 设为 true，物品会保留。无论是否设置 `handled`，都可以设 `cooldown_ticks`（0 到 72000），为物品的原冷却组开始冷却。冷却从使用开始时计算，并取代物品自身的冷却。取消优先，且不开始冷却。空手、旁观模式或冷却中不会触发此事件。SDK 的[物品技能](inventories.md#item-abilities)会做这些检查。
 
@@ -345,6 +407,14 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 观察者只需 `events`。能否决破坏的处理器还需要 `protect_mining`。处理器出错时服务器会阻止此次破坏。如果插件因多次出错而被停用，挖掘将一直被阻止，直到管理员修复或移除插件并重启服务器。
 
+从 API 1.47 起，不承担保护作用的插件可以使用 `required: false`，让挖掘在插件被停用后无需其处理器也能继续：
+
+```calx
+@on("player_break_check", required: false)
+```
+
+插件运行期间，某次调用失败仍会阻止那一次破坏。默认值为 `true`，保护方块的插件应保留默认值。如果插件在同一优先级有两个处理器，两者都需要 `required: false`。在早于 API 1.47 的服务端上，没有该处理器时挖掘仍会停止。不使用 SDK 属性时，请在加载期间调用 `event_set_required`。
+
 检查时请使用玩家的 UUID 和本地规则。可以读取插件数据或配置，但不能在此调用 `permission_check`、物品栏函数或其他服务。
 
 要请求挖掘其他方块，请在 API 1.2 清单中声明 `events` 和 `mine_as_player`。在区域实例中订阅 `"player_mined"`，在全局实例中订阅 `"player_break_result"`。
@@ -375,7 +445,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 全服批量队列总共可容纳 4096 个目标。列表无效时会整批拒绝。有效列表也可能需要多个游戏刻才能完成，而且可能只有部分目标成功。每个目标仍要检查原有的 200 刻时限、区块加载状态、区域、触及距离、工具及保护规则。
 
-所有插件共享队列。每位玩家最多有 2048 个目标排队。服务器按玩家轮流处理，每次一个方块，并保持各自的提交顺序。拆成多批不会增加轮次。如果队列已满，请稍候再提交更短的列表。请求被拒时返回 `budget_exceeded`，不发放票据。等待不会延长原有时限。
+所有插件共享队列。每位玩家最多有 2048 个目标排队。服务器按玩家轮流处理，每次一个方块，并保持各自的提交顺序。拆成多批不会增加轮次。如果队列已满，请稍候再提交更短的列表。请求被拒时返回 `budget_exceeded`，不发放票据。等待不会延长原有时限。玩家正在挖掘其他方块时，其批次也会等待；玩家亲自破坏方块后，批次即告结束。单个请求不会等待。
 
 服务器每刻最多处理所有玩家合计 32 个破坏请求，其中单次请求最多 16 个。大型任务可拆成多批。父索引只在同一批内有效。跨批继续某个分支前，先确认父目标的结果为 `mined`。追加请求不会重置 200 刻的时限。插件自行选择包含哪些相邻方块。
 
@@ -383,7 +453,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 `"inventory_click"` 使用客户端预算。取消它会重新发送菜单和光标物品，不执行点击。其物品栏是按菜单槽位排列的只读快照，仅在该处理函数内有效。点击窗口外时 `slot` 为 -999。`carried` 是光标上的物品堆，光标上没有物品时该字段不存在。
 
-`"recipe_book_place"` 在配方书将玩家的物品移入其打开的合成栏或熔炉之前运行，`"inventory_click"` 不会得知这次移动。取消后不会移动任何物品。即使玩家物品不足、配方书只显示缺少的部分，也会触发此事件。Shift 点击要求放入尽可能多的物品，此时 `all` 为 true。与 `"inventory_click"` 一样，`inventory` 包含所打开菜单的槽位。需要固定玩家物品的插件应同时处理这两个事件。
+`"recipe_book_place"` 在配方书将玩家的物品移入其打开的合成栏或熔炉之前运行，`"inventory_click"` 不会得知这次移动。取消后不会移动任何物品。即使玩家物品不足、配方书只显示缺少的部分，也会触发此事件。Shift 点击要求放入尽可能多的物品，此时 `all` 为 true。与 `"inventory_click"` 一样，`inventory` 包含所打开菜单的槽位。需要固定玩家物品的插件应同时处理这两个事件。插件的 `crafting_transfer` 移动物品之前也会触发此事件，并给出这些物品所组成的配方。
 
 `"player_attack_entity"` 在玩家亲手攻击触及范围内的任何实体之前触发，包括其他玩家、物品展示框、盔甲架和载具。弹射物不会触发它。
 
@@ -435,7 +505,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"entity_target"` | 是 | `entity`、`target`*? |
 | `"portal_use"` | 是 | `entity`、`from`、`to` |
 
-`"entity_target"` 可以加载，但目前从不触发。
+在下一个插件屏障处，`"entity_target"` 会比较生物在本回合首次更换目标前的目标与当前目标。两者相同则不触发事件。取消事件会恢复仍然有效的原目标，否则会清除目标。已经发起的攻击无法撤销。
 
 `"entity_damage"` 在玩家或生物即将受到伤害时触发。此时它对这次攻击没有免疫，盾牌、护甲和伤害冷却都还没有起作用。取消后就像这次攻击从未发生：没有伤害、推开、声音和冷却。`amount` 是这次攻击在盾牌和护甲减免前的伤害。`knockback` 是伤害自带的推开力度，为 0.4 或 0，不含疾跑、附魔或爆炸的额外推开。两者都须为不小于 0 的有限值。被冷却忽略的攻击不会触发，因此站在熔岩中不会每刻都触发。冷却期间更强的攻击，其 `amount` 只是超出上次攻击的部分。无论处理函数如何更改，之后的攻击都与这次攻击原本的伤害比较。插件用 `entity_damage` 造成的伤害也会触发，[live 实例](live-instance.md)造成的伤害同样会触发，但不会在该实例自己的插件中触发。`/kill` 和虚空也会触发，因此取消所有攻击的处理函数也会挡下它们。`attacker` 是造成这次攻击的实体，例如射出箭矢的射手，处理函数可以读取它。没有人射出的箭矢，`attacker` 就是它自己。没有实体造成攻击，或造成攻击的实体已不存在时，没有此字段。如果有插件声明了 `invulnerability`，由于声明稍后才决定，玩家在冷却期间受到的攻击也会触发。盔甲架、船、矿车、悬挂实体、末影水晶、物品和自定义实体不会触发。自定义实体有自己的 [`hurt` 回调](registries.md)。要改变护甲、盾牌或冷却，请声明 [`"combat"` 提供者](providers.md#combat)。
 
@@ -584,4 +654,4 @@ API 1.23 新增了 `"world_state_change"` 和 `"game_rule_change"`，它们告�
 
 重新加载成功后，先发送 `reason` 为 `reload` 的 `"plugin_disabled"`，再发送 `"plugin_enabled"`。加载或替换被拒绝时，不会发送启用或重新加载通知。插件因故障停用时，超时或燃料耗尽对应 `budget`，发生 panic 或返回错误状态对应 `faults`。通知会在失败的调用返回后，于下一刻或重新加载、关服之前送达。监听器引发的故障通知会等到当前通知结束。最终关服时按加载的逆序卸载插件，只向仍在运行的监听器发送 `unload`。可撤销的交接不会发送卸载通知。
 
-当前已触发：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"entity_remove"`、`"entity_spawn"`、`"explosion"`、`"falling_block_land"`、`"game_rule_change"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_hit"`、`"projectile_launch"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。服务器尚未触发其他事件。
+当前已触发：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"entity_remove"`、`"entity_spawn"`、`"entity_target"`、`"explosion"`、`"falling_block_land"`、`"game_rule_change"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_block"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_hit"`、`"projectile_launch"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。服务器尚未触发其他事件。

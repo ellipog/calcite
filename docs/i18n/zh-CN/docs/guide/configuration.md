@@ -13,6 +13,8 @@ Calcite 服务端目录结构与原版服务端一致，且按原版方式解析
 
 服务端启动时会按原版行为回写该文件，因此新建服务端会生成包含全部原版配置项的文件，各项均为原版默认值。唯一的例外是 `white-list`：原版默认为 `true`，Calcite 默认为 `false`（[原因](../../../../../rig/differences/properties-whitelist-default.md)）。原版不读取的自定义键会被原样保留。
 
+[server.properties 生成器](https://calcitemc.com/zh/server-properties-generator)可以为新服务器生成该文件，[MOTD 编辑器](https://calcitemc.com/zh/minecraft-motd-editor)可以生成 `motd` 行和图标。
+
 各配置项的作用如下：
 
 | 配置项 | 说明 |
@@ -164,7 +166,7 @@ Calcite 自身的命令、游戏内提示（热重启与崩溃快捷栏提示、
 {"id":"123e4567-e89b-42d3-a456-426614174000"}
 ```
 
-不会发送其他任何信息：不包含操作系统或硬件信息、玩家数量或名称、世界名、MOTD 或端口地址。接收端已关闭 HTTP 访问日志并移除转发 IP 请求头，仅记录 `(id, last_seen)` 用于统计 90 分钟窗口内的活跃服务端数。
+不会发送其他任何信息：不包含操作系统或硬件信息、玩家数量或名称、世界名、MOTD 或端口地址。接收端已关闭 HTTP 访问日志并移除转发 IP 请求头，仅记录 `(id, last_seen)` 用于统计 90 分钟窗口内的活跃服务端数。此外还会保存每天的最高数量。[首页](https://calcitemc.com/zh)会显示这两个数字。
 
 心跳在后台线程中运行并设有短超时，离线时静默失败，且不会在 `--replay` 或测试套件中运行。如需关闭，可在 `calcite.properties` 中设置 `heartbeat=false`。
 

@@ -77,8 +77,8 @@ pub interface HeldReader<C, R> {
 
 /// The shapes with no server to ask, as a definition is checked before the registries are there.
 /// Nothing in an empty stack, list of stacks or patch needs one, so those are written as the
-/// server writes them. `lenient` writes a byte in place of anything else, for a check of what's
-/// around it.
+/// server writes them. `lenient` substitutes an empty patch for a populated one and one byte for
+/// other held values, so the check can read the fields that follow.
 pub struct NoServer {
     pub lenient: bool = false
 }
@@ -96,7 +96,8 @@ impl HeldWriter<NoServer> for NoServer {
                 w.u8(0)
                 return
             },
-            Codec.Components => if empty {
+            // Both counts must be present even when we're only checking the surrounding record.
+            Codec.Components => if empty or self.lenient {
                 w.u8(0)
                 w.u8(0)
                 return
@@ -119,9 +120,7 @@ impl HeldReader<NoServer, NoServer> for NoServer {
         _ = (c, r)
         _ = try rd.u8()
         if let Codec.Components = shape {
-            if rd.left() > 0 {
-                _ = try rd.u8()
-            }
+            _ = try rd.u8()
         }
         return Tag.Compound(JavaHashMap<String, Tag>())
     }
@@ -410,8 +409,69 @@ impl Codec {
         try self.write_value(tag, server, r, mut w, mut remaining)
     }
 
+    // Items and components may hold values of this kind again, up to NBT's 512 deep, so the kinds that
+    // hold nothing are written in a function of their own, for a debug build's frame of this one to be
+    // small (CAL-3276).
     fn write_value<R, S: HeldWriter<R>>(self, tag: Tag, server: S, r: R, w: mut Writer, remaining: mut usize) ! String {
         let start = w.len()
+        match self {
+            Codec.Unit | Codec.Bool | Codec.Byte | Codec.Short | Codec.Int | Codec.Long | Codec.Float | Codec.Double | Codec.VarInt | Codec.VarLong | Codec.Str | Codec.Id | Codec.Nbt | Codec.Uuid | Codec.BlockPos | Codec.Raw | Codec.Vec3 | Codec.Vec3i | Codec.Names(_) | Codec.TagOf(_) => {
+                try self.write_plain(tag, mut w)
+            },
+            Codec.List(of) => {
+                let Tag.List(items) = tag else fail "not a list: {tag.to_snbt()}"
+                w.count_at_most(items.len(), usize.wrap(i32.MAX))
+                for item in items {
+                    try of.value.write_value(item, server, r, mut w, mut remaining)
+                }
+            },
+            Codec.Optional(of) => {
+                // A value that's there; a field that isn't is written by its record.
+                w.bool(true)
+                try of.value.write_value(tag, server, r, mut w, mut remaining)
+            },
+            Codec.Default(of, _) => try of.value.write_value(tag, server, r, mut w, mut remaining),
+            Codec.Record(fields) => {
+                let Tag.Compound(m) = tag else fail "not a compound: {tag.to_snbt()}"
+                try write_fields(fields, m, server, r, mut w, mut remaining)
+            },
+            Codec.Dispatch(key, kinds) => {
+                let Tag.Compound(m) = tag else fail "not a compound: {tag.to_snbt()}"
+                if not m.contains(key) {
+                    fail "no {key} in {tag.to_snbt()}"
+                }
+                let Tag.Str(kind) = m[key] else fail "{key} isn't a string"
+                let place = kinds.position(|k| k.0 == kind) else fail "{kind} isn't one of its kinds"
+                w.varint(i32.wrap(place))
+                try write_fields(kinds[place].1, m, server, r, mut w, mut remaining)
+            },
+            Codec.IntMap(of) => {
+                let Tag.Compound(m) = tag else fail "not a compound: {tag.to_snbt()}"
+                var keys = List<(i32, String)>()
+                for (key, _) in m {
+                    keys.push((try int_key(key), key.copy()))
+                }
+                keys.sort_by(|a, b| a.0.cmp(b.0))
+                w.count_at_most(keys.len(), usize.wrap(i32.MAX))
+                for (n, key) in keys {
+                    w.i32(n)
+                    try of.value.write_value(m[key], server, r, mut w, mut remaining)
+                }
+            },
+            Codec.Text | Codec.Item | Codec.Items | Codec.Components | Codec.State | Codec.Entry(_) => {
+                try server.write_held(self, tag, r, mut w)
+            },
+        }
+        if w.len() == start {
+            if remaining == 0 {
+                fail "too many zero-width values"
+            }
+            remaining -= 1
+        }
+    }
+
+    // `write_value` of a kind that holds no other.
+    fn write_plain(self, tag: Tag, w: mut Writer) ! String {
         match self {
             Codec.Unit => {},
             Codec.Bool => {
@@ -481,46 +541,6 @@ impl Codec {
                 }
                 w.i64(try pack_pos(v[0], v[1], v[2]))
             },
-            Codec.List(of) => {
-                let Tag.List(items) = tag else fail "not a list: {tag.to_snbt()}"
-                w.count_at_most(items.len(), usize.wrap(i32.MAX))
-                for item in items {
-                    try of.value.write_value(item, server, r, mut w, mut remaining)
-                }
-            },
-            Codec.Optional(of) => {
-                // A value that's there; a field that isn't is written by its record.
-                w.bool(true)
-                try of.value.write_value(tag, server, r, mut w, mut remaining)
-            },
-            Codec.Default(of, _) => try of.value.write_value(tag, server, r, mut w, mut remaining),
-            Codec.Record(fields) => {
-                let Tag.Compound(m) = tag else fail "not a compound: {tag.to_snbt()}"
-                try write_fields(fields, m, server, r, mut w, mut remaining)
-            },
-            Codec.Dispatch(key, kinds) => {
-                let Tag.Compound(m) = tag else fail "not a compound: {tag.to_snbt()}"
-                if not m.contains(key) {
-                    fail "no {key} in {tag.to_snbt()}"
-                }
-                let Tag.Str(kind) = m[key] else fail "{key} isn't a string"
-                let place = kinds.position(|k| k.0 == kind) else fail "{kind} isn't one of its kinds"
-                w.varint(i32.wrap(place))
-                try write_fields(kinds[place].1, m, server, r, mut w, mut remaining)
-            },
-            Codec.IntMap(of) => {
-                let Tag.Compound(m) = tag else fail "not a compound: {tag.to_snbt()}"
-                var keys = List<(i32, String)>()
-                for (key, _) in m {
-                    keys.push((try int_key(key), key.copy()))
-                }
-                keys.sort_by(|a, b| a.0.cmp(b.0))
-                w.count_at_most(keys.len(), usize.wrap(i32.MAX))
-                for (n, key) in keys {
-                    w.i32(n)
-                    try of.value.write_value(m[key], server, r, mut w, mut remaining)
-                }
-            },
             Codec.Names(values) => {
                 let Tag.Str(name) = tag else fail "not a string: {tag.to_snbt()}"
                 let place = values.position(|v| v == name) else fail "Unknown element name:{name}"
@@ -555,15 +575,7 @@ impl Codec {
                     w.varint(x)
                 }
             },
-            Codec.Text | Codec.Item | Codec.Items | Codec.Components | Codec.State | Codec.Entry(_) => {
-                try server.write_held(self, tag, r, mut w)
-            },
-        }
-        if w.len() == start {
-            if remaining == 0 {
-                fail "too many zero-width values"
-            }
-            remaining -= 1
+            _ => fail "a value that holds others isn't written alone",
         }
     }
 

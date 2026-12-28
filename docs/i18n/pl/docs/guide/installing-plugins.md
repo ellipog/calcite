@@ -62,6 +62,8 @@ Przed każdą instalacją, aktualizacją i usunięciem wtyczki serwer kopiuje `p
 
 Jeśli po ponownym uruchomieniu nie uda się wczytać wtyczki, serwer uruchomi się bez niej. Przyczynę znajdziesz w dzienniku. Aby przywrócić poprzednią wersję, użyj `/plugin rollback`.
 
+Jeśli wtyczka generuje część twojego świata, serwer nie uruchomi się bez niej ani z wersją, która nie kontynuuje poprzedniej. W dzienniku znajdziesz informację, co zrobić dalej. Zobacz [Generowanie świata](../plugins/worldgen.md).
+
 Serwer nie usuwa starych kopii zapasowych.
 
 ## Wspólna aktualizacja Calcite i wtyczek {#updating-calcite-and-plugins-together}

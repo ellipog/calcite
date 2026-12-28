@@ -1,6 +1,6 @@
 ---
 title: Rodando o Calcite
-description: Instalação, configuração, pré-geração, proxies, console e profiling.
+description: Guias para rodar um servidor de Minecraft com o Calcite. Instalação, amigos, migração do vanilla ou do Paper, Docker, Pterodactyl, lag, plugins e configurações.
 ---
 
 # Rodando o Calcite
@@ -21,16 +21,25 @@ No Linux e no macOS, os jogadores continuam conectados enquanto o servidor reini
 ## Páginas {#pages}
 
 1. [Primeiros passos](start.md)
-2. [Jogar com amigos](friends.md)
-3. [Configuração](configuration.md)
-4. [Reinícios, crashes e hospedagem](../hosting.md)
-5. [Docker e painéis de hospedagem](docker.md)
-6. [Pré-geração de chunks](../pregen.md)
-7. [Atrás de um proxy](proxies.md)
-8. [O console](console.md)
-9. [Instalar plugins](installing-plugins.md)
-10. [Gravação e replay](recording.md)
-11. [Mundos e vanilla](vanilla.md)
-12. [Mapas de mundos e geradores](maps.md)
-13. [Profiling](profiling.md)
-14. [Seu primeiro plugin nativo em Calx](../plugins/first-plugin.md)
+2. [Servidor de Minecraft para jogar com amigos](friends.md)
+3. [Migrar do vanilla ou do Paper](vanilla.md)
+4. [Configuração](configuration.md)
+5. [De quanta RAM um servidor de Minecraft precisa?](server-ram.md)
+6. [Reinícios, crashes e hospedagem](../hosting.md)
+7. [Como reiniciar um servidor de Minecraft sem expulsar os jogadores](restart-without-kicking.md)
+8. [Servidor de Minecraft no Docker](docker.md)
+9. [Egg para Pterodactyl e Pelican](pterodactyl.md)
+10. [Como tirar o lag do servidor](lag.md)
+11. [Analisar o lag do servidor](profiling.md)
+12. [Como pré-gerar chunks](../pregen.md)
+13. [Atrás de um proxy](proxies.md)
+14. [Como deixar versões antigas do Minecraft entrarem no seu servidor](older-versions.md)
+15. [Como impedir o x-ray em um servidor de Minecraft](stop-xray.md)
+16. [O console](console.md)
+17. [Instalar plugins](installing-plugins.md)
+18. [Como montar um servidor de Create com plugins](create-server.md)
+19. [Como usar o Distant Horizons em um servidor](distant-horizons.md)
+20. [Gravação e replay](recording.md)
+21. [Mapas de mundos e geradores](maps.md)
+22. [Como fazer um plugin de Minecraft sem Java](plugin-without-java.md)
+23. [Seu primeiro plugin nativo em Calx](../plugins/first-plugin.md)

@@ -55,6 +55,8 @@ Every call that takes an entity can also fail with `stale_handle` for one that's
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Reads the entity, as above. | `stale_handle`, `out_of_region`. |
 | `entities_in_box(world, box)` | Players in join order, then non-players in entity ID order. | `out_of_region` where any chunk of the box is outside the region. `bad_argument` for a box the wrong way round or over 1024 chunks. |
+| `entity_filter(spec)` | The filter for what `spec` asks for, an NBT compound with `types`, `type_tag` and `category`, each optional. The same `spec` always gives the same filter. [`@entity_filter`](events.md#entity-filters) calls it. | `bad_argument` for an unknown key or category or a value of the wrong type. `bad_layout` for bytes that aren't an NBT compound. `budget_exceeded` past 64 filters in one plugin. `not_found` after load for a filter the plugin never made. |
+| `entity_matches(entity, filter)` | Whether an entity, a player or not, passes a filter. | `bad_handle` or `stale_handle` for a filter that isn't the plugin's. `out_of_region`. |
 | `entity_spawn(world, kind, at, nbt)` | Queues a summon in this region, as `/summon` does, and returns its handle. `nbt` is an NBT compound of extra data, or empty. | `denied` for a type that can't be summoned, or one that peaceful difficulty doesn't allow. `bad_argument` for a position outside the world or `nbt` with `Passengers`. `out_of_region`. `wrong_phase` in a `mob_ai` call, and in a `"player_death"` handler when the death happens during the entities' tick. |
 | `entity_remove(entity)` | Removes a non-player without killing it or dropping items. | `denied` for a player. `out_of_region`. |
 | `entity_teleport(entity, to)` | Teleports a local entity. A player's teleport out of the region passes through the barrier. | `bad_argument` for a position outside the world or an angle that isn't finite. `bad_handle` or `stale_handle` for the world. `denied` in a `"player_teleport"` handler. `out_of_region`. |
@@ -104,6 +106,43 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 It needs `events` and `world_write`. Near the edge of a region the box can reach past it, and `entities_in_box` then fails with `out_of_region`.
 
+## Mob orders
+
+A plugin can tell a mob what to do without replacing its AI. `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` and `mob_attack` work on any mob in the region from events, tasks and commands, with the `providers` capability on hosts from 1.45 on. This plugin sends iron golems after a player who attacks another:
+
+```calx
+import calcite.{AbiError, BlockBox, Entity, RegionCtx, RegistryEntry, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "golemguard", name: "Golem guard", version: "0.1.0", api: "1.45")
+pub struct GolemGuard {
+    attacked: Attacked
+}
+
+const PLAYER: u32 = 128
+
+// Iron golems within 16 blocks go after a player who hits another player. Ones a player built don't.
+@on("player_attack_entity")
+pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let hit = e.get<i64>("entity") else return
+    let victim = try ctx.entity_snapshot(Entity { raw: u64.wrap(hit) })
+    if victim.flags & PLAYER == 0 { return }
+    let world = World { raw: (try ctx.player_location(player)).world }
+    let (x, y, z) = (i32.saturate(victim.x), i32.saturate(victim.y), i32.saturate(victim.z))
+    let box = BlockBox { min_x: x - 16, min_y: y - 16, min_z: z - 16, max_x: x + 16, max_y: y + 16, max_z: z + 16 }
+    for near in try ctx.entities_in_box(world, box) {
+        if near.flags & PLAYER != 0 or try ctx.id_name(RegistryEntry { raw: near.kind }) != "minecraft:iron_golem" { continue }
+        try ctx.mob_set_target(Entity { raw: near.entity }, some(try ctx.player_entity(player)))
+    }
+}
+```
+
+The mob follows an order once, the next time it thinks. Its own goals or Brain keep running and can change its path or target after that, so give an order again to hold a mob to it. The last order of each kind counts. If a [`"mob_ai"` provider](providers.md#mob-ai) replaces or wraps the type, what its `act` orders comes before an order of the same kind given here.
+
+An order is dropped if the mob doesn't think in its next turn, as with `NoAI`, or if its chunk doesn't tick entities. It waits while `/tick freeze` is on. What isn't a mob returns `unsupported`, as do an ender dragon and a mannequin. A mob in another region returns `out_of_region`. Which targets a mob takes and what `mob_attack` can hit is the same as in [mob AI](providers.md#mob-ai).
+
 ## Custom entity types
 
 An entity type a plugin [registers](registries.md) is spawned by `entity_spawn`, and by `/summon` where it's `summonable`. Its entity has a position, a rotation, tags and the rest every entity has, at the type's size, which can be 0 by 0. It stays where it is unless the type has a [`physics` callback](registries.md#callbacks), which moves it each tick. Saved, it keeps every key the server doesn't read, such as the plugin's own.
@@ -128,7 +167,7 @@ pub struct Brute {
 }
 ```
 
-`/summon brutes:brute` makes one, and so does `entity_spawn`. `mob` came in API 1.35. An older server still loads the plugin, but ignores `mob` and makes a plain entity. If your plugin can't do with that, check as it loads that `ctx.abi_version()` is at least `0x10023`, which is 1.35.
+`/summon brutes:brute` makes one, and so does `entity_spawn`. `mob` came in API 1.48. An older server still loads the plugin, but ignores `mob` and makes a plain entity. If your plugin can't do with that, check as it loads that `ctx.abi_version()` is at least `0x10030`, which is 1.48.
 
 | Key in `mob` | What it is |
 | --- | --- |
@@ -150,7 +189,7 @@ Beside `mob`, such a type takes `callbacks` (only `interact`), `category`, `summ
 - **Mob caps** count it in its `category` (default the base's). It doesn't spawn by itself.
 - **Clients** are shown the base, unless they know the type through their remap.
 
-Calls and claims that take its ID, and its `interact` callback, came in API 1.36.
+Calls and claims that take its ID, and its `interact` callback, came in API 1.51.
 
 An attribute is saved with each mob, so a changed definition reaches only those made after it.
 
@@ -187,7 +226,9 @@ Each takes a `priority` from 0 to 1,000, lowest first, and these keys:
 | `HurtByTargetGoal` | `alert` false, whether others of its kind join in |
 | `NearestAttackableTargetGoal` | `target` `minecraft:player`; `interval` 10; `must_see` true |
 
-`target` is `minecraft:player` or one of vanilla's mobs, and never takes in the mob's own type. Speeds multiply its movement speed, by 3 at most. The goals run without a call to your plugin, and `goal_add`, `goal_remove` and `goal_move` work beside them, by the names here. `goals` came in API 1.37.
+`target` is `minecraft:player` or one of vanilla's mobs, and never takes in the mob's own type. Speeds multiply its movement speed, by 3 at most. The goals run without a call to your plugin, and `goal_add`, `goal_remove` and `goal_move` work beside them, by the names here. `goals` came in API 1.52.
+
+The limits: `distance` is 1 to 64, `interval` 0 to 1,200 ticks and `chance` 0 to 1, and a type lists at most 32 goals. A type that goes past one isn't registered: `bad_argument`.
 
 ### While the plugin isn't loaded
 

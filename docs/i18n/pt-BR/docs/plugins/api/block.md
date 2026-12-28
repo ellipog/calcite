@@ -274,7 +274,7 @@ Resultado: `u32`. O ID de execução do estado do bloco.
 
 ## blocks_transform
 
-Espelha uma caixa de estados de bloco e depois a gira. As posições e os estados seguem a colocação de estruturas do vanilla. Os blocos de um plugin giram como dizem suas definições, ou ficam como estão. Nenhum bloco é lido nem gravado. O buffer não contém dados de entidades de bloco nem entidades. Retorna `wrong_phase` sem o registro ativo da região e `bad_argument` para uma caixa, um tamanho de buffer, um ID de estado, um espelhamento ou uma rotação inválidos.
+Espelha uma caixa de estados de bloco e depois a gira. As posições e os estados seguem as regras de posicionamento de estruturas do vanilla, que não tem nada de cabeça para baixo. Virado, um estado troca cima e baixo, chão e teto, e para cima e para baixo quando o bloco tem os dois, e os outros ficam como estão. Os blocos de um plugin giram como dizem suas definições, ou ficam como estão. Nenhum bloco é lido ou gravado. O buffer não contém dados de entidades de bloco nem entidades. Retorna `wrong_phase` se o registro ativo da região não estiver disponível e `bad_argument` se a caixa, o tamanho do buffer, um ID de estado, o espelhamento ou a rotação forem inválidos.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -291,7 +291,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 | `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | O espelhamento aplicado primeiro. |
 | `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | A rotação após o espelhamento. |
 
-Resultado: `bytes`. O mesmo formato para `blocks_write`, a partir do novo canto com as menores coordenadas. Um quarto de volta troca os comprimentos em X e Z. Y não muda.
+Resultado: `bytes`. O mesmo formato para `blocks_write`, a partir do novo canto com as menores coordenadas. Um quarto de volta troca os comprimentos em X e Z. O comprimento em Y não muda.
 
 ## break_blocks_as_player
 
@@ -353,3 +353,40 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 | `state` | `u32` | O ID de estado de bloco em tempo de execução. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## block_info
+
+Como é um estado de bloco, do vanilla ou de um plugin: o bloco, a dureza, a luz, o fluido, como ele queima e mais. Não precisa de mundo, e a resposta para um estado é a mesma enquanto o servidor estiver no ar. Retorna `bad_argument` para um número que não é um estado e `wrong_phase` durante o carregamento, quando os blocos personalizados ainda não estão todos lá, e em uma chamada de armazenamento ou no `init` ou `shutdown` de um provedor de geração do mundo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 435 | 1.39 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `state` | `u32` | O ID de estado de bloco em tempo de execução. |
+
+Resultado: [`layout:BlockInfo`](types.md#blockinfo). Como ele é.
+
+## block_shape
+
+As caixas que compõem a forma de um estado de bloco, sem nenhuma entidade em mente e antes de qualquer deslocamento pela posição. No mundo ela pode mudar: flores, bambus, espeleotemas pontiagudos e alguns outros ficam um pouco fora do centro, andaimes e neve fofa dependem de quem pergunta, e uma caixa de shulker aberta e um pistão em movimento, da entidade de bloco. Retorna `bad_argument` para um número que não é um estado ou um `BlockShapeKind`, e `wrong_phase` onde `block_info` o retorna.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 436 | 1.39 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `state` | `u32` | O ID de estado de bloco em tempo de execução. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Qual forma. |
+
+Resultado: `bytes`. 48 bytes por caixa: X, Y e Z do canto menor e depois do maior, como `f64` little-endian, em blocos a partir do canto menor do bloco. Nada para uma forma vazia. Uma caixa pode passar do bloco, como a colisão de uma cerca.

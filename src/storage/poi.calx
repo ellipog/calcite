@@ -43,6 +43,15 @@ pub struct PoiRecord {
     pub free_tickets: i32
 }
 
+/// A record's identity and position in the written list. These rows, kept only
+/// for evicted sections that changed order, are in the original insertion order.
+pub struct PoiOrderRow {
+    key: i16
+    slot: u16
+    kind: u32
+    tickets: i32
+}
+
 /// A section's points of interest, vanilla's `PoiSection`, by their place in the section, as
 /// its `Short2ObjectOpenHashMap` keeps them, so they're saved in vanilla's order; and by their
 /// types, as its `byType` keeps them, which a search goes over (CAL-160).
@@ -202,6 +211,60 @@ impl PoiSection {
         return self.table.len()
     }
 
+    // On a clean decode kept is the file's insertion order. Only accept
+    // records in their own section so a relative position identifies a block.
+    pub fn changes_order(self, cx: i32, sy: i32, cz: i32) -> bool {
+        var end = self.kept.len()
+        if end < 2 or end != self.table.len() { return false }
+        var changed = false
+        for (key, i) in self.table {
+            let p = self.kept[i].pos
+            if (p.x >> 4) != cx or (p.y >> 4) != sy or (p.z >> 4) != cz { return false }
+            if key != 0 { end -= 1 }
+            if i != (if key == 0 { 0usize } else { end }) { changed = true }
+        }
+        return changed
+    }
+
+    /// The inverse of records(): the zero key comes first and the other slots
+    /// run backwards. Only called on clean eviction, after any ticket edits.
+    pub fn saved_order(self) -> List<PoiOrderRow> {
+        var end = self.kept.len()
+        var slots = List<u16>()
+        slots.reserve(end)
+        for _ in 0..end { slots.push(0) }
+        for (key, i) in self.table {
+            if key != 0 {
+                end -= 1
+                slots[i] = u16.wrap(end)
+            }
+        }
+        var rows = List<PoiOrderRow>()
+        rows.reserve(self.kept.len())
+        for i in 0..self.kept.len() {
+            let r = self.kept[i]
+            rows.push(PoiOrderRow { key: relative(r.pos), slot: slots[i], kind: r.kind, tickets: r.free_tickets })
+        }
+        return rows
+    }
+
+    /// Rebuild both tables in their original order only for the very records
+    /// written by this session. Always take the record itself from disk.
+    pub fn restore_order(self, rows: List<PoiOrderRow>, cx: i32, sy: i32, cz: i32) -> PoiSection? {
+        if not self.valid or rows.len() < 2 or rows.len() != self.kept.len() or rows.len() != self.table.len() { return none }
+        var restored = PoiSection.new(true)
+        var lines = List<Entry>()
+        for row in rows {
+            if usize(row.slot) >= rows.len() { return none }
+            let r = self.kept[usize(row.slot)]
+            let p = r.pos
+            if (p.x >> 4) != cx or (p.y >> 4) != sy or (p.z >> 4) != cz { return none }
+            if relative(p) != row.key or r.kind != row.kind or r.free_tickets != row.tickets { return none }
+            _ = restored.add(r, mut lines)
+        }
+        return some(restored)
+    }
+
     /// The records in the order vanilla saves them, its table's `values().stream()`: the one
     /// at the section's first block, which the table keeps apart, then the rest from its first
     /// slot up, the other way to how a loop over the table goes.
@@ -227,9 +290,10 @@ pub struct PoiChunk {
     pub min_section: i32
     /// Each section, or `none` for one with no data, which isn't saved.
     pub sections: List<PoiSection?>
-    /// Whether reading upgraded an older data version or repaired corrupt/clashing entries, so
-    /// the chunk should be written back on save (CAL-593).
+    /// Whether a version upgrade or repair needs to be saved (CAL-593).
     pub upgraded: bool = false
+    /// A clean read of this game's format, eligible for an order-only write.
+    pub current_file: bool = false
 }
 
 impl PoiChunk {
@@ -288,6 +352,7 @@ impl PoiChunk {
             },
         }
         var list = List<PoiSection?>()
+        var upgraded = version < DATA_VERSION
         var rest = List<Packed?>()
         while let p = packed.pop() {
             rest.push(p)
@@ -299,13 +364,19 @@ impl PoiChunk {
                     for r in section.records {
                         _ = unpacked.add(r, mut lines)
                     }
+                    // Identical keys of one type collapse silently. That is a
+                    // repair, even when the record order otherwise agrees.
+                    if unpacked.len() != section.records.len() { upgraded = true }
                     list.push(some(unpacked))
                 },
                 none => list.push(none),
             }
         }
-        let upgraded = version < DATA_VERSION or lines.len() > lines_before
-        return PoiChunk { min_section: min_section, sections: list, upgraded: upgraded }
+        // A valid section from a newer game can contain records this registry
+        // cannot read. Neither a warning nor a change of order justifies
+        // overwriting it with this version's records on load.
+        let rewrite = version <= DATA_VERSION and (upgraded or lines.len() > lines_before)
+        return PoiChunk { min_section: min_section, sections: list, upgraded: rewrite, current_file: version == DATA_VERSION and not rewrite }
     }
 }
 

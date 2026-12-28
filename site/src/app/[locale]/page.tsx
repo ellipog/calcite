@@ -3,6 +3,7 @@ import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { Flyover } from '@/components/flyover';
 import { Bitmap } from '@/components/mark';
+import { ActiveServers } from '@/components/site/active-servers';
 import { Compatibility } from '@/components/site/compatibility';
 import { GenSteps } from '@/components/site/gen-steps';
 import { Band, SectionHead, Stats, type Stat } from '@/components/site/parts';
@@ -110,6 +111,7 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
 					<a className="hover:underline" key={id} href={`#${id}`}>{label} <span aria-hidden>↓</span></a>
 				))}
 			</nav>
+			<ActiveServers locale={locale} />
 			<Compatibility index={index} title={h.whatWorksToday} notes={h.preRelease}>
 				<div>
 					{guides.map(({ icon, path, label }) => (

@@ -1,6 +1,6 @@
 ---
 title: Running Calcite
-description: Setup, configuration, pregen, proxies, console, and profiling.
+description: Guides to running a Minecraft server with Calcite. Setup, friends, moving from vanilla or Paper, Docker, Pterodactyl, lag, plugins and settings.
 ---
 
 # Running Calcite
@@ -21,16 +21,25 @@ On Linux and macOS, players stay connected while the server restarts into a new 
 ## Pages
 
 1. [Getting started](start.md)
-2. [Playing with friends](friends.md)
-3. [Configuration](configuration.md)
-4. [Restarts, crashes and hosting](../hosting.md)
-5. [Docker and hosting panels](docker.md)
-6. [Pregenerating chunks](../pregen.md)
-7. [Behind a proxy](proxies.md)
-8. [The console](console.md)
-9. [Installing plugins](installing-plugins.md)
-10. [Recording and replay](recording.md)
-11. [Worlds and vanilla](vanilla.md)
-12. [Maps of worlds and generators](maps.md)
-13. [Profiling](profiling.md)
-14. [Your first native Calx plugin](../plugins/first-plugin.md)
+2. [Hosting a server for friends](friends.md)
+3. [Moving from vanilla or Paper](vanilla.md)
+4. [Configuration](configuration.md)
+5. [How much RAM does a Minecraft server need?](server-ram.md)
+6. [Restarts, crashes and hosting](../hosting.md)
+7. [How to restart a Minecraft server without kicking players](restart-without-kicking.md)
+8. [Minecraft server in Docker](docker.md)
+9. [Pterodactyl and Pelican egg](pterodactyl.md)
+10. [How to fix server lag](lag.md)
+11. [Profiling server lag](profiling.md)
+12. [How to pregenerate chunks](../pregen.md)
+13. [Behind a proxy](proxies.md)
+14. [How to let older Minecraft versions join your server](older-versions.md)
+15. [How to stop x-ray on a Minecraft server](stop-xray.md)
+16. [The console](console.md)
+17. [Installing plugins](installing-plugins.md)
+18. [How to run a Create server with plugins](create-server.md)
+19. [How to use Distant Horizons on a server](distant-horizons.md)
+20. [Recording and replay](recording.md)
+21. [Maps of worlds and generators](maps.md)
+22. [How to make a Minecraft plugin without Java](plugin-without-java.md)
+23. [Your first native Calx plugin](../plugins/first-plugin.md)

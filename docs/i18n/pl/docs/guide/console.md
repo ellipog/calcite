@@ -57,9 +57,9 @@ Po poleceniach z wersji Vanilla na liście pojawiają się polecenia Calcite. Do
 | `tps` | Pokazuje bieżące TPS z ostatnich 5 s, 10 s, 1 min, 5 min i 15 min, MSPT z ostatnich 10 s oraz użycie procesora i pamięci RAM |
 | `mspt` | Pokazuje czas trwania ticków (średnią, p50, p95, p99 i maksimum) z ostatnich 10 s, 1 min i 5 min oraz najbardziej czasochłonne fazy ticka |
 | `health` | Pokazuje aktualny stan serwera, w tym TPS, MSPT, CPU, RAM, statystyki poszczególnych wymiarów, kolejki wątków roboczych i skoki opóźnienia |
-| `profile ...` | Uruchamia wbudowany profiler z opcjami `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray` i `monitor` ([Profilowanie](profiling.md)) |
+| `profile ...` | Uruchamia wbudowany profiler z opcjami `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray` i `monitor` ([Profilowanie lagów na serwerze](profiling.md)) |
 | `diag [full]` | Zapisuje w jednym pliku dane potrzebne do diagnozy problemu, w tym wersję, informacje o komputerze, ustawienia, dane o tickach, ostatnie raporty o awariach, końcówkę dziennika i profil ([Plik diagnostyczny do przekazania](profiling.md#a-file-to-hand-over)) |
-| `pregen ...` | Generuje teren z wyprzedzeniem ([Wstępne generowanie chunków](../pregen.md)) |
+| `pregen ...` | Generuje teren z wyprzedzeniem ([Jak wstępnie wygenerować chunki](../pregen.md)) |
 | `restart`, `restart transfer`, `restart into <path>` | Uruchamia serwer ponownie i w miarę możliwości zachowuje połączenia graczy. Polecenia `restart into` możesz użyć tylko w konsoli, a przy ustawieniu `restart-into-from-rcon=true` również przez RCON ([Restarty bez rozłączania graczy](../hosting.md#hot-restarts)) |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | Instaluje najnowsze wydanie Calcite dla tej samej wersji Minecrafta, sprawdza jego dostępność lub przywraca poprzednie wydanie ([Aktualizacje Calcite i Minecrafta](configuration.md#updates-and-upgrades)) |
 | `update channel [release\|nightly]` | Pokazuje, czy serwer korzysta z nocnych, czy ze stabilnych wydań, lub to zmienia |

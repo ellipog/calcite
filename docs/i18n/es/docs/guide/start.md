@@ -21,19 +21,19 @@ En Linux, en una terminal:
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-Así obtienes la nightly más reciente. Para la última versión estable, añade `-Release` en Windows o `--release` en Linux:
+Así obtienes la nightly más reciente. Para la última versión estable, usa el primero de estos comandos en Windows o el segundo en Linux:
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+irm https://calcitemc.com/install-stable.ps1 | iex
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
 ```
 
 Una versión estable es para ti si prefieres una compilación que lleva un tiempo recibiendo solo correcciones a tener las últimas novedades. [Nightlies y versiones estables](#nightlies-and-stable-releases) explica cómo cambiar más adelante.
 
-El instalador descarga la compilación para tu procesador, comprueba su SHA-256 y pregunta la carpeta, si quieres nightlies o versiones estables, el nombre del servidor, tu nombre de Minecraft, quién puede entrar y si aceptas el EULA de Minecraft. Intro mantiene la respuesta sugerida, y si quieres cambiar más ajustes pregunta también el modo de juego, la dificultad, el tipo de mundo, la semilla, el límite de jugadores, la distancia de visión y el puerto. Si otro servidor ya usa el puerto 25565, propone el siguiente libre. Al final muestra la dirección para entrar, o dice por qué el servidor no pudo arrancar. La barra de la parte inferior de la ventana del servidor viene de [`console-dashboard`](console.md#the-dashboard). [Jugar con amigos](friends.md) explica cómo llegan los demás. Las preguntas están en inglés.
+El instalador descarga la compilación para tu procesador, comprueba su SHA-256 y pregunta la carpeta, si quieres nightlies o versiones estables, el nombre del servidor, tu nombre de Minecraft, quién puede entrar y si aceptas el EULA de Minecraft. Intro mantiene la respuesta sugerida, y si quieres cambiar más ajustes pregunta también el modo de juego, la dificultad, el tipo de mundo, la semilla, el límite de jugadores, la distancia de visión y el puerto. Si otro servidor ya usa el puerto 25565, propone el siguiente libre. Al final muestra la dirección para entrar, o dice por qué el servidor no pudo arrancar. La barra de la parte inferior de la ventana del servidor viene de [`console-dashboard`](console.md#the-dashboard). [Servidor de Minecraft para jugar con amigos](friends.md) explica cómo llegan los demás. Las preguntas están en inglés.
 
 - En Windows, el servidor va en `calcite`, dentro de tu carpeta de usuario, con un acceso directo en el escritorio y en el menú Inicio. No necesita permisos de administrador.
 - En Linux va en `~/calcite`, y puede funcionar en segundo plano con systemd y arrancar con la máquina. `~/calcite/manage` lo inicia y lo detiene, sigue su registro y ejecuta comandos de consola. Como root, el servidor recibe un usuario propio, `calcite`, y un servicio del sistema con sus archivos en `/opt/calcite`, y el comando es `sudo /usr/local/bin/calcite`.
@@ -205,7 +205,7 @@ La whitelist está desactivada por defecto (`white-list=false`), así que cualqu
 
 Los comandos de consola guardan las listas al instante; si editas `whitelist.json` a mano, ejecuta `whitelist reload` o reinicia el servidor. Los operadores se añaden a `ops.json` de la misma manera, con un campo `level`; `pregen` requiere nivel 4 o la consola.
 
-[Jugar con amigos](friends.md) trata los demás equipos de casa y los amigos por internet.
+[Servidor de Minecraft para jugar con amigos](friends.md) trata los demás equipos de casa y los amigos por internet.
 
 ## Conectarse {#join}
 
@@ -215,7 +215,7 @@ Para detener el servidor, escribe `stop` en su consola o pulsa Ctrl+C. SIGTERM, 
 
 ## Docker {#docker}
 
-Calcite tiene su propia imagen, `ghcr.io/ellipog/calcite`, y eggs para Pterodactyl y Pelican: consulta [Docker y paneles de alojamiento](docker.md). Para construir tu propia imagen sobre otra base:
+Calcite tiene su propia imagen, `ghcr.io/ellipog/calcite`, y eggs para Pterodactyl y Pelican: consulta [Servidor de Minecraft en Docker](docker.md) y [Egg para Pterodactyl y Pelican](pterodactyl.md). Para construir tu propia imagen sobre otra base:
 
 Una imagen mínima necesita añadir libcurl y los certificados CA. Este `Dockerfile` ejecuta la nightly más reciente con sus archivos en `/data`, o la última versión estable si pones `release/` delante del nombre del archivo, eligiendo `calcite-linux-x64.tar.gz` o `calcite-linux-arm64.tar.gz` según `TARGETARCH` de Docker, de modo que el mismo archivo sirve para compilar en x86-64 y ARM64:
 
@@ -243,6 +243,8 @@ El primer inicio se detiene en el EULA, como en cualquier sistema: pon `eula=tru
 ## Siguiente {#next}
 
 - [Configuración](configuration.md): qué puedes ajustar y cómo.
-- [Pregenerar chunks](../pregen.md): genera los chunks de un mundo antes de que alguien camine por ahí.
+- [Cómo pregenerar chunks](../pregen.md): genera los chunks de un mundo antes de que alguien camine por ahí.
 - [Detrás de un proxy](proxies.md): ejecútalo detrás de Velocity.
-- [Docker y paneles de alojamiento](docker.md): la imagen, Docker Compose, Pterodactyl y Pelican.
+- [Pasar de vanilla o Paper a Calcite](vanilla.md): trae un mundo que ya tienes.
+- [Servidor de Minecraft en Docker](docker.md): la imagen, Docker Compose y los ajustes.
+- [Egg para Pterodactyl y Pelican](pterodactyl.md): ejecútalo en un panel de alojamiento.
