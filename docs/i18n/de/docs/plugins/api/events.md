@@ -1311,3 +1311,66 @@ Ein Spieler hat einen Block mit links angeklickt. Er beginnt ihn abzubauen oder 
 | `face` | [`enum:Face`](types.md#face) | nein | Die angeklickte Seite. |
 | `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands. |
 | `item` | `item` | nein | Der Gegenstand in der Haupthand. Entfällt bei leerer Hand. Optional. |
+
+## item_damage
+
+Ein Gegenstand, den ein Spieler benutzt oder trägt, verliert gleich Haltbarkeit. Ein Abbruch schont den Gegenstand. Die Aktion findet trotzdem statt.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 86 | 1.45 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `item` | `item` | nein | Der Stapel vor der Änderung. |
+| `slot` | `i32` | nein | Der ursprüngliche Inventarplatz oder -1 außerhalb des Inventars. |
+| `amount` | `i32` | ja | Verlust an Haltbarkeit nach Verzauberungen. Bei null entfällt der Verlust. |
+| `asked` | `i32` | nein | Kosten an Haltbarkeit vor Verzauberungen. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Das Wesen, das den Gegenstand benutzt oder trägt. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Wesens. |
+| `equipment` | `str` | nein | Der Ausrüstungsplatz, etwa mainhand oder chest. |
+| `left` | `i32` | nein | Verbleibende Haltbarkeit vor der Änderung. |
+| `max` | `i32` | nein | Maximale Haltbarkeit. |
+| `can_break` | `bool` | nein | Ob der Gegenstand bei dieser Nutzung zerbrechen kann. |
+
+## mob_item_damage
+
+Ein Ausrüstungsgegenstand eines Wesens verliert gleich Haltbarkeit. Ein Abbruch verhindert den Verlust.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 87 | 1.45 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Das Wesen, das den Gegenstand benutzt oder trägt. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Wesens. |
+| `equipment` | `str` | nein | Der Ausrüstungsplatz, etwa mainhand oder chest. |
+| `item` | `item` | nein | Der Stapel vor der Änderung. |
+| `amount` | `i32` | ja | Verlust an Haltbarkeit nach Verzauberungen. Bei null entfällt der Verlust. |
+| `asked` | `i32` | nein | Kosten an Haltbarkeit vor Verzauberungen. |
+| `left` | `i32` | nein | Verbleibende Haltbarkeit vor der Änderung. |
+| `max` | `i32` | nein | Maximale Haltbarkeit. |
+
+## item_mend
+
+Erfahrung soll einen Gegenstand reparieren. Bei einem Abbruch bleibt der Gegenstand unverändert und der Spieler erhält die übrige Erfahrung.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 88 | 1.45 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `item` | `item` | nein | Der Stapel vor der Änderung. |
+| `slot` | `i32` | nein | Der ursprüngliche Inventarplatz oder -1 außerhalb des Inventars. |
+| `orb` | [`handle:entity`](README.md#handles) | nein | Die Erfahrungskugel. Entfällt bei Erfahrung aus dem Blockabbau. Optional. |
+| `points` | `i32` | nein | Noch verfügbare Erfahrung. |
+| `amount` | `i32` | ja | Wiederherzustellende Haltbarkeit, höchstens der Schaden am Ziel. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Wesens. |
+| `equipment` | `str` | nein | Der Ausrüstungsplatz, etwa mainhand oder chest. |
+| `target` | `i32` | ja | Der Platz für die Reparatur. Ein Inventarindex von 0 bis 40 ist zulässig. |
+| `worth` | `i32` | nein | Haltbarkeit, die sich mit der verfügbaren Erfahrung wiederherstellen ließe. |
+| `left` | `i32` | ja | Verbleibende Erfahrung, von null bis points. Für die üblichen Kosten weglassen. Optional. |

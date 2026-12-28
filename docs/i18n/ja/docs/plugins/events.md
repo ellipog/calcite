@@ -353,9 +353,70 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 | `"container_close"` | いいえ | `player`, `inventory` |
 | `"craft_item"` | はい | `player`, `recipe`, `result`*, `grid`, `width`, `batch`, `action`, `button` |
 | `"player_crafted"` | いいえ | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
+| `"item_damage"` | はい | `player`, `item`, `slot`, `amount`*, `asked`, `entity`, `world`, `equipment`, `left`, `max`, `can_break` |
+| `"mob_item_damage"` | はい | `entity`, `world`, `equipment`, `item`, `amount`*, `asked`, `left`, `max` |
+| `"item_mend"` | はい | `player`, `item`, `slot`, `orb`?, `points`, `amount`*, `world`, `equipment`, `target`*, `worth`, `left`*? |
 | `"player_item_wear"` | いいえ | `player`, `changes` |
 
 `"player_break_check"`、`"block_break"`、`"player_mined"` には、クライアントが移動入力を報告している場合に `input_flags` が含まれます。ブロックが壊れるティック（二次破壊を含む）に読み取った、最後に報告された入力です: 前進 1、後退 2、左 4、右 8、ジャンプ 16、スニーク 32、ダッシュ 64。未定義の上位ビットは 0 になります。
+
+`"item_damage"` はプレイヤーのアイテムの耐久値が減る直前に発火します。モブでは `"mob_item_damage"` が発火します。`asked` は元の消費量、`amount` はエンチャント適用後の消費量です。クリエイティブモード、壊れないアイテム、消費量がゼロになった場合には発火しません。キャンセルするか `amount` をゼロにすると、行動はそのまま続き、耐久値の減少を防げます。拡散では飛び道具ごとに耐久値を消費します。投げたトライデントはプラグインが消費量を増やしても耐久値が 1 以上残ります。
+
+`slot` は `inventory_get` と同じ番号（0～40）で、インベントリ外では -1 です。`equipment` は装備スロット名です。`item_damage` と `item_mend` の処理中に対象プレイヤーのインベントリに `inventory_set` を使うと `STATUS_CONFLICT` が返ります。イベントのフィールドを使ってください。次の例では `minecraft:custom_data` の `heirloom:keep` が整数の 1 であるスタックの耐久値を最後の 1 だけ残します。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.durability.{ItemWear}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "heirloom", api: "1.45")
+pub struct Heirloom {
+    spare: Spare
+}
+
+@on("item_damage")
+pub fn spare(ctx: RegionCtx, e: Event) ! AbiError {
+    var wear = try ItemWear.read(e)
+    if not wear.breaks() { return }
+    let item = try wear.item(ctx)
+    if let Tag.Int(1) = (try item.data_tag(ctx, "keep")) ?? Tag.End {
+        let last = wear.left - 1
+        try wear.set_amount(ctx, last)
+    }
+}
+```
+
+`"item_mend"` は経験値で修繕するたびに発火します。採掘で得た経験値では `orb` が省略されます。キャンセルするとプレイヤーが残りの `points` を受け取ります。`target` に別のインベントリスロットを指定すると、そこにある損傷したアイテムを修繕します。空のスロットか損傷がないアイテムの場合、全ポイントをプレイヤーが受け取ります。サーバーは `amount` を対象の損傷量までに制限します。通常の消費量を変更するには `left` をゼロから `points` の範囲で指定します。余った経験値は次のアイテムの修繕に使えます。変更により消費が無料になった時点、または 64 回目のイベントで処理を終えます。
+
+このプラグインはスタックの `tinker:discount` が整数の 1 のとき、消費量の半分を小数点以下切り捨てで返します。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.durability.{Mend}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "tinker", api: "1.45")
+pub struct Tinker {
+    save: Save
+}
+
+@on("item_mend")
+pub fn save(ctx: RegionCtx, e: Event) ! AbiError {
+    var mend = try Mend.read(e)
+    let item = try mend.item(ctx)
+    if let Tag.Int(1) = (try item.data_tag(ctx, "discount")) ?? Tag.End {
+        let left = mend.left()
+        let refund = (mend.experience - left) / 2
+        try mend.set_left(ctx, left + refund)
+    }
+}
+```
+
+この 3 種類のイベントのいずれかにリスナーがある場合、対象のイベントはスタックとすべてのフィールドを含めて 1 MiB（1,048,576 バイト）以内に収める必要があります。NBT のデコード時のメモリ上限は 2 MiB です。サーバーがイベントを書き込めない場合や読み戻せない場合、リスナーには何も届かず、変更はキャンセル扱いになります。行動は続き、アイテムは変化せず、プレイヤーが残りの経験値を受け取ります。そのイベントにリスナーがない場合は通常どおり消費します。
 
 `"player_item_wear"` は、プレイヤーのどのアイテムの耐久値が 1 ティックの間に減ったかをプラグインに通知します。エンチャントや修繕などの同ティック内の回復を反映した後、プレイヤーの次のプレイティックで発火し、正味の減少がないスロットは省かれます。`changes` はスロットごとに 1 つのコンパウンドが入るリストです。各コンパウンドには `slot`（プレイヤー自身のメニューの 0～45、カーソルは 46）、`item`（そのティックで最初に変化する前のスタック）、`max`、`left`（残りの耐久値、壊れた場合は 0）があります。次のプラグインは、道具が壊れそうなときに警告します。
 
@@ -645,4 +706,4 @@ API 1.23 では `"world_state_change"` と `"game_rule_change"` が加わりま�
 
 再読み込みが確定すると、`reason` が `reload` の`"plugin_disabled"`、続いて`"plugin_enabled"`が届きます。読み込みや置き換えが拒否された場合、有効化や再読み込みの通知は届きません。障害で無効になった場合、時間または燃料の上限超過は `budget`、パニックやエラーの戻り値は `faults` です。通知は失敗した呼び出しを抜けた後、次のティック、または再読み込みや停止の前に届きます。リスナーの障害による通知は現在の通知が終わるまで待ちます。最終停止は逆順で行い、まだ動作しているリスナーだけに `unload` を通知します。取り消し可能な引き継ぎではアンロードを通知しません。
 
-現在発火するもの：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"entity_remove"`、`"entity_spawn"`、`"entity_target"`、`"explosion"`、`"falling_block_land"`、`"game_rule_change"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_block"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_hit"`、`"projectile_launch"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。サーバーはほかのイベントをまだ発火しません。
+現在発火するもの：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"entity_remove"`、`"entity_spawn"`、`"entity_target"`、`"explosion"`、`"falling_block_land"`、`"game_rule_change"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_damage"`、`"item_drop"`、`"item_mend"`、`"item_pickup"`、`"item_pickup_committed"`、`"mob_item_damage"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_block"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_hit"`、`"projectile_launch"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。サーバーはほかのイベントをまだ発火しません。

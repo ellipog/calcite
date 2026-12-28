@@ -1311,3 +1311,66 @@ Gracz kliknął blok lewym przyciskiem myszy. Zaczyna go kopać albo niszczy go 
 | `face` | [`enum:Face`](types.md#face) | nie | Kliknięta ściana bloku. |
 | `state` | `u32` | nie | ID stanu bloku nadane w czasie działania serwera. |
 | `item` | `item` | nie | Przedmiot w głównej ręce. Pole pomijane, gdy ręka jest pusta. Opcjonalne. |
+
+## item_damage
+
+Przedmiot używany lub noszony przez gracza zaraz straci wytrzymałość. Anulowanie chroni przedmiot i pozwala dokończyć czynność.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 86 | 1.45 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `item` | `item` | nie | Stos przed zmianą. |
+| `slot` | `i32` | nie | Pierwotne miejsce w ekwipunku lub -1 poza nim. |
+| `amount` | `i32` | tak | Ubytek wytrzymałości po uwzględnieniu zaklęć. Ustaw zero, aby mu zapobiec. |
+| `asked` | `i32` | nie | Koszt wytrzymałości przed uwzględnieniem zaklęć. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Byt używający lub noszący przedmiot. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się byt. |
+| `equipment` | `str` | nie | Miejsce wyposażenia, na przykład mainhand lub chest. |
+| `left` | `i32` | nie | Pozostała wytrzymałość przed zmianą. |
+| `max` | `i32` | nie | Maksymalna wytrzymałość. |
+| `can_break` | `bool` | nie | Czy przy tym użyciu przedmiot może się zniszczyć. |
+
+## mob_item_damage
+
+Ekwipunek stworzenia zaraz straci wytrzymałość. Anulowanie zapobiega zużyciu.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 87 | 1.45 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Byt używający lub noszący przedmiot. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się byt. |
+| `equipment` | `str` | nie | Miejsce wyposażenia, na przykład mainhand lub chest. |
+| `item` | `item` | nie | Stos przed zmianą. |
+| `amount` | `i32` | tak | Ubytek wytrzymałości po uwzględnieniu zaklęć. Ustaw zero, aby mu zapobiec. |
+| `asked` | `i32` | nie | Koszt wytrzymałości przed uwzględnieniem zaklęć. |
+| `left` | `i32` | nie | Pozostała wytrzymałość przed zmianą. |
+| `max` | `i32` | nie | Maksymalna wytrzymałość. |
+
+## item_mend
+
+Doświadczenie ma naprawić przedmiot. Anulowanie pozostawia go bez zmian i przekazuje graczowi pozostałe doświadczenie.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 88 | 1.45 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `item` | `item` | nie | Stos przed zmianą. |
+| `slot` | `i32` | nie | Pierwotne miejsce w ekwipunku lub -1 poza nim. |
+| `orb` | [`handle:entity`](README.md#handles) | nie | Kula doświadczenia. Pole pomijane przy doświadczeniu z wydobycia. Opcjonalne. |
+| `points` | `i32` | nie | Liczba dostępnych punktów doświadczenia. |
+| `amount` | `i32` | tak | Liczba przywracanych punktów wytrzymałości, najwyżej tyle, ile brakuje przedmiotowi. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się byt. |
+| `equipment` | `str` | nie | Miejsce wyposażenia, na przykład mainhand lub chest. |
+| `target` | `i32` | tak | Miejsce przedmiotu do naprawy. Ustaw indeks w ekwipunku od 0 do 40. |
+| `worth` | `i32` | nie | Liczba punktów wytrzymałości, które można przywrócić dostępnym doświadczeniem. |
+| `left` | `i32` | tak | Doświadczenie do zachowania, od zera do points. Pomiń, aby zastosować zwykły koszt. Opcjonalne. |

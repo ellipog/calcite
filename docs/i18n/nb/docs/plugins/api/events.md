@@ -1311,3 +1311,66 @@ En spiller venstreklikket på en blokk: spilleren begynner å grave i den, eller
 | `face` | [`enum:Face`](types.md#face) | nei | Siden spilleren klikket på. |
 | `state` | `u32` | nei | Blokktilstandens kjøretids-ID. |
 | `item` | `item` | nei | Itemet i hovedhånden, utelatt hvis den er tom. Valgfritt. |
+
+## item_damage
+
+Et item en spiller bruker eller har på seg, er i ferd med å miste holdbarhet. Avbryt for å skåne itemet. Handlingen fortsetter.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 86 | 1.45 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `item` | `item` | nei | Stabelen før endringen. |
+| `slot` | `i32` | nei | Den opprinnelige plassen i inventaret, eller -1 utenfor inventaret. |
+| `amount` | `i32` | ja | Tap av holdbarhet etter fortryllelser. Sett til null for å unngå tapet. |
+| `asked` | `i32` | nei | Kostnaden i holdbarhet før fortryllelser. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten som bruker eller har på seg itemet. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen entiteten er i. |
+| `equipment` | `str` | nei | Utstyrsplassen, for eksempel mainhand eller chest. |
+| `left` | `i32` | nei | Gjenværende holdbarhet før endringen. |
+| `max` | `i32` | nei | Maksimal holdbarhet. |
+| `can_break` | `bool` | nei | Om denne bruken kan ødelegge itemet. |
+
+## mob_item_damage
+
+Utstyr en mob har på seg, er i ferd med å miste holdbarhet. Avbryt for å skåne itemet.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 87 | 1.45 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten som bruker eller har på seg itemet. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen entiteten er i. |
+| `equipment` | `str` | nei | Utstyrsplassen, for eksempel mainhand eller chest. |
+| `item` | `item` | nei | Stabelen før endringen. |
+| `amount` | `i32` | ja | Tap av holdbarhet etter fortryllelser. Sett til null for å unngå tapet. |
+| `asked` | `i32` | nei | Kostnaden i holdbarhet før fortryllelser. |
+| `left` | `i32` | nei | Gjenværende holdbarhet før endringen. |
+| `max` | `i32` | nei | Maksimal holdbarhet. |
+
+## item_mend
+
+Erfaring skal reparere et item. Avbryt for å la det være og gi spilleren resten av erfaringen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 88 | 1.45 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `item` | `item` | nei | Stabelen før endringen. |
+| `slot` | `i32` | nei | Den opprinnelige plassen i inventaret, eller -1 utenfor inventaret. |
+| `orb` | [`handle:entity`](README.md#handles) | nei | Erfaringskulen. Utelatt ved erfaring fra gruvedrift. Valgfritt. |
+| `points` | `i32` | nei | Hvor mye erfaring som er igjen. |
+| `amount` | `i32` | ja | Hvor mye holdbarhet som skal gjenopprettes, begrenset til skaden på målet. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen entiteten er i. |
+| `equipment` | `str` | nei | Utstyrsplassen, for eksempel mainhand eller chest. |
+| `target` | `i32` | ja | Plassen med itemet som skal repareres. Sett til en indeks fra 0 til 40 i inventaret. |
+| `worth` | `i32` | nei | Hvor mye holdbarhet den tilgjengelige erfaringen kan gjenopprette. |
+| `left` | `i32` | ja | Erfaring som skal være igjen, fra null til points. Utelat for vanlig kostnad. Valgfritt. |

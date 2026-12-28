@@ -1,0 +1,585 @@
+/// Change, spare or break player and mob gear. Verify enchantments, inventory
+/// conflicts and the later player_item_wear report. Run the guide's heirloom
+/// plugin alongside the fixture, replay both runtimes and reload in a split world.
+module test.plugin_item_wear
+
+import nbt.tag.{Tag}
+import plugin.host.{frame_event}
+import plugin.loader.{Notice}
+import plugin.net_hooks.{MAX_PAYLOAD}
+import plugin.notices.{why}
+import protocol.play.{ServerboundAttack, ServerboundInteract, ServerboundPlayerAction, ServerboundPlayerCommand, ServerboundUseItem}
+import protocol.state.{State}
+import server.i18n.{Locale}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.time.{Instant}
+import test.support.hostile.{Rig, load_vanilla_data_for, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{answer_either, build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_with_data, replayed_with_data, run_child, run_child_on}
+import world.digging.{RELEASE_USE_ITEM, START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+const GEAR: str = #"
+import calcite.{AbiError, Entity, LOG_LEVEL_INFO, RegionCtx, RegistryEntry, STATUS_CONFLICT}
+import calcite.attrs.{on, plugin}
+import calcite.durability.{ItemWear}
+import calcite.items.{edit_item}
+import calcite.kit.{Event, compound, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "gear", api: "1.45")
+pub struct Gear {
+    wearing: Wearing
+    mob: Mob
+    worn: Worn
+}
+
+fn short(id: String) -> String { return id.replace("minecraft:", "") }
+
+fn named(ctx: RegionCtx, entity: Entity) -> String ! AbiError {
+    let s = try ctx.entity_snapshot(entity)
+    return short(try ctx.id_name(RegistryEntry { raw: s.kind }))
+}
+
+fn tried(ctx: RegionCtx, name: str, value: Tag) -> String {
+    return match ctx.event_set_field(name, to_bytes(value)) { ok => String("ok"), err(e) => String(e.name()) }
+}
+
+@on("item_damage")
+pub fn wearing(ctx: RegionCtx, e: Event) ! AbiError {
+    assert(e.player("player") != none)
+    try inspect(ctx, e)
+}
+
+@on("mob_item_damage")
+pub fn mob(ctx: RegionCtx, e: Event) ! AbiError {
+    assert(e.player("player") == none)
+    try inspect(ctx, e)
+}
+
+fn inspect(ctx: RegionCtx, e: Event) ! AbiError {
+    var wear = try ItemWear.read(e)
+    let item = try wear.item(ctx)
+    var at = wear.slot.copy()
+    if let i = wear.inventory_slot {
+        at.push_str(" {i}")
+        // That's where the plugin finds it.
+        if let p = wear.player {
+            let there = try edit_item(ctx, try ctx.inventory_get(try ctx.player_inventory(p), u32.wrap(i)))
+            if there.item_id() != item.item_id() { at.push_str(", where {there.item_id()} is,") }
+        }
+    }
+    try ctx.log(LOG_LEVEL_INFO, "{try named(ctx, wear.entity)} {at} {short(item.item_id())} {wear.amount()} of {wear.base}, {wear.left} of {wear.max}{if wear.breaks() { ", breaks" } else { "" }}{if wear.player == none { "" } else { ", a player's" }}")
+    let mode = if let Tag.String(m) = (try item.data_tag(ctx, "mode")) ?? Tag.End { m.copy() } else { String() }
+    if mode == "keep" { try ItemWear.refuse(ctx) }
+    let (now, left) = (wear.amount(), wear.left)
+    if mode == "spare" and wear.breaks() { try wear.set_amount(ctx, left - 1) }
+    if mode == "more" { try wear.set_amount(ctx, now + 10) }
+    if item.item_id() == "minecraft:trident" { assert(not wear.can_break) }
+    if mode == "odd" {
+        let p = wear.player else fail AbiError { code: -1 }
+        let bag = try ctx.player_inventory(p)
+        let err(conflict) = ctx.inventory_set(bag, 0, wear.stack) else fail AbiError { code: -1 }
+        assert(conflict.code == STATUS_CONFLICT)
+        let codes = [
+            tried(ctx, "amount", Tag.Int(-1)), tried(ctx, "amount", Tag.String("9")), tried(ctx, "left", Tag.Int(1)), tried(ctx, "slot", Tag.String("head")),
+            tried(ctx, "more", Tag.Int(1)), tried(ctx, "amount", Tag.Int(2147483647)),
+        ]
+        try ctx.log(LOG_LEVEL_INFO, codes.join(" "))
+    }
+}
+
+@on("player_item_wear")
+pub fn worn(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.List(changes) = e.fields.find("changes") else return
+    for change in changes {
+        let ok(row) = compound(change) else continue
+        let Tag.Int(slot) = row["slot"] else continue
+        let Tag.Int(left) = row["left"] else continue
+        try ctx.log(LOG_LEVEL_INFO, "slot {slot} has {left} left")
+    }
+}
+"#
+
+// The guide's plugin `id`, as it stands there.
+fn guide(id: str) -> String {
+    let text = read_text("docs/plugins/events.md")!!.replace("\r", "")
+    let at = text.find("@plugin(id: \"{id}\"")!
+    let start = text[..at].find_last("```calx\n")! + 8
+    return text[start..at + text[at..].find("\n```")!].copy()
+}
+
+fn lines(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            Notice.Refused(id, problem) => panic("{id}: {why(problem, Locale.En)}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn heard(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    return lines(d.host.take_notices())
+}
+
+fn expect(rig: mut Rig, trace: mut List<String>, rows: List<String>) {
+    let got = heard(mut rig)
+    assert(got.join("; ") == rows.join("; "), "expected {rows}, got {got}")
+    trace.extend(got)
+}
+
+fn settle(rig: mut Rig) {
+    for c in 0..rig.clients.len() {
+        if not rig.clients[c].closed { rig.accept_pending(c) }
+    }
+}
+
+fn holds(rig: mut Rig, condition: String) -> bool {
+    return answer_either(mut rig, "execute if {condition}").contains("passed")
+}
+
+// The number `path` of the first entity `who`.
+fn number(rig: mut Rig, who: str, path: String) -> String {
+    let got = answer_either(mut rig, "data get entity {who} {path}")
+    let at = got.find("data: ") else return got
+    return got[at + 6..].copy()
+}
+
+const DAMAGE: str = "components.\"minecraft:damage\""
+
+fn given(rig: mut Rig, slot: str, item: String) {
+    rig.console("item replace entity Steve {slot} with {item}")
+    rig.tick()
+}
+
+// `item` with the plugin's `mode`, `damage` gone and `more` of its components.
+fn moded(item: str, mode: str, damage: i32, more: String = "") -> String {
+    return "minecraft:{item}[minecraft:custom_data=\{\"gear:mode\":\"{mode}\"\},minecraft:damage={damage}{more}]"
+}
+
+fn prepared(rig: mut Rig) {
+    _ = rig.join("Steve")
+    rig.console("op Steve")
+    for rule in ["spawn_mobs false", "random_tick_speed 0", "advance_time false", "advance_weather false", "natural_health_regeneration false", "mob_drops false", "block_drops false"] { rig.console("gamerule {rule}") }
+    rig.console("difficulty normal")
+    rig.console("time set 18000")
+    rig.console("gamemode survival Steve")
+    rig.console("fill -8 -61 -8 15 -61 15 minecraft:stone")
+    rig.console("fill -8 -60 -8 15 -50 15 minecraft:air")
+    rig.console("tp Steve 0.5 -60 0.5 0 0")
+    rig.tick()
+    settle(mut rig)
+    rig.console("kill @e[type=!minecraft:player]")
+    // The end of the time a join can't be hurt in.
+    rig.tick_n(70)
+}
+
+fn cleared(rig: mut Rig, trace: mut List<String>) {
+    rig.console("tp @e[type=!minecraft:player] 0 -200 0")
+    rig.console("kill @e[type=!minecraft:player]")
+    rig.console("clear Steve")
+    rig.console("effect give Steve minecraft:instant_health 1 5 true")
+    rig.tick_n(24)
+    trace.extend(heard(mut rig))
+}
+
+fn digs(rig: mut Rig, sequence: i32) {
+    rig.console("setblock 0 -60 2 minecraft:dirt")
+    rig.tick()
+    rig.send(0, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 0, y: -60, z: 2 }, direction: 2u8, sequence: sequence }, State.Play))
+    rig.tick_n(2)
+    assert(holds(mut rig, String("block 0 -60 2 minecraft:air")), "the dirt's still there")
+}
+
+fn uses(rig: mut Rig, hand: i32, sequence: i32, x_rot: f32 = 0.0f32) {
+    rig.send(0, packet(ServerboundUseItem { hand: hand, sequence: sequence, y_rot: 0.0f32, x_rot: x_rot }, State.Play))
+}
+
+fn lets_go(rig: mut Rig) {
+    rig.send(0, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+}
+
+const QUICK: str = ",minecraft:enchantments=\{\"minecraft:efficiency\":255\}"
+
+fn tools(rig: mut Rig, trace: mut List<String>) {
+    // As vanilla has it, then left as it was, then by more.
+    given(mut rig, "weapon.mainhand", moded("diamond_shovel", "", 5, String(QUICK)))
+    digs(mut rig, 1)
+    expect(mut rig, mut trace, ["player mainhand 0 diamond_shovel 1 of 1, 1556 of 1561, a player's", "slot 36 has 1555 left"])
+    given(mut rig, "weapon.mainhand", moded("diamond_shovel", "keep", 5, String(QUICK)))
+    digs(mut rig, 2)
+    expect(mut rig, mut trace, ["player mainhand 0 diamond_shovel 1 of 1, 1556 of 1561, a player's"])
+    assert(number(mut rig, "Steve", "SelectedItem.{DAMAGE}") == "5", "it was worn")
+    given(mut rig, "weapon.mainhand", moded("diamond_shovel", "more", 5, String(QUICK)))
+    digs(mut rig, 3)
+    expect(mut rig, mut trace, ["player mainhand 0 diamond_shovel 1 of 1, 1556 of 1561, a player's", "slot 36 has 1545 left"])
+    assert(number(mut rig, "Steve", "SelectedItem.{DAMAGE}") == "16", "it wasn't worn by 11")
+    // The last of it: kept, and broken.
+    given(mut rig, "weapon.mainhand", moded("diamond_shovel", "spare", 1559, String(QUICK)))
+    digs(mut rig, 4)
+    digs(mut rig, 5)
+    digs(mut rig, 6)
+    expect(mut rig, mut trace, ["player mainhand 0 diamond_shovel 1 of 1, 2 of 1561, a player's", "slot 36 has 1 left", "player mainhand 0 diamond_shovel 1 of 1, 1 of 1561, breaks, a player's", "player mainhand 0 diamond_shovel 1 of 1, 1 of 1561, breaks, a player's"])
+    assert(number(mut rig, "Steve", "SelectedItem.{DAMAGE}") == "1560", "its last point went")
+    given(mut rig, "weapon.mainhand", moded("diamond_shovel", "", 1560, String(QUICK)))
+    digs(mut rig, 7)
+    expect(mut rig, mut trace, ["player mainhand 0 diamond_shovel 1 of 1, 1 of 1561, breaks, a player's", "slot 36 has 0 left"])
+    assert(not holds(mut rig, String("items entity Steve weapon.mainhand *")), "it didn't break")
+    // What can't be set, and more than it has.
+    given(mut rig, "weapon.mainhand", moded("diamond_shovel", "odd", 5, String(QUICK)))
+    digs(mut rig, 8)
+    expect(mut rig, mut trace, ["player mainhand 0 diamond_shovel 1 of 1, 1556 of 1561, a player's", "bad_argument bad_argument denied denied not_found ok", "slot 36 has 0 left"])
+    assert(not holds(mut rig, String("items entity Steve weapon.mainhand *")), "it outlived its last point")
+    // Nothing's asked in creative mode, for what can't break or for what Unbreaking saves.
+    rig.console("gamemode creative Steve")
+    given(mut rig, "weapon.mainhand", moded("diamond_shovel", "", 5, String(QUICK)))
+    digs(mut rig, 9)
+    rig.console("gamemode survival Steve")
+    given(mut rig, "weapon.mainhand", moded("diamond_shovel", "", 5, "{QUICK},minecraft:unbreakable=\{\}"))
+    digs(mut rig, 10)
+    given(mut rig, "weapon.mainhand", moded("diamond_shovel", "", 5, ",minecraft:enchantments=\{\"minecraft:efficiency\":255,\"minecraft:unbreaking\":255\}"))
+    digs(mut rig, 11)
+    expect(mut rig, mut trace, [])
+    // A sword, by 1, and an axe, by 2.
+    rig.console("summon minecraft:cow 0.5 -60 2.5 \{NoAI:1b,Tags:[\"hit\"],attributes:[\{id:\"minecraft:max_health\",base:500\}],Health:500f\}")
+    rig.tick()
+    let cow = only_mob(rig)
+    for (item, left) in [("iron_sword", 249), ("iron_axe", 248)] {
+        given(mut rig, "weapon.mainhand", moded(item, "", 0))
+        rig.tick_n(20)
+        rig.send(0, packet(ServerboundAttack { entity_id: cow }, State.Play))
+        rig.tick_n(2)
+        expect(mut rig, mut trace, ["player mainhand 0 {item} {250 - left} of {250 - left}, 250 of 250, a player's", "slot 36 has {left} left"])
+    }
+    cleared(mut rig, mut trace)
+    // Shears in the off hand.
+    rig.console("summon minecraft:sheep 0.5 -60 2.5 \{NoAI:1b\}")
+    given(mut rig, "weapon.offhand", moded("shears", "keep", 0))
+    let sheep = only_mob(rig)
+    rig.send(0, packet(ServerboundInteract { entity_id: sheep, hand: 1, rest: [0u8, 0u8] }, State.Play))
+    rig.tick_n(2)
+    expect(mut rig, mut trace, ["player offhand 40 shears 1 of 1, 238 of 238, a player's"])
+    assert(number(mut rig, "@e[type=sheep,limit=1]", "Sheared") == "1b", "it wasn't shorn")
+    cleared(mut rig, mut trace)
+}
+
+fn projectiles(rig: mut Rig, trace: mut List<String>) {
+    // The trident still leaves the hand and can be picked up.
+    given(mut rig, "weapon.mainhand", moded("trident", "keep", 7))
+    uses(mut rig, 0, 13)
+    rig.tick_n(14)
+    lets_go(mut rig)
+    rig.tick_n(2)
+    expect(mut rig, mut trace, ["player mainhand 0 trident 1 of 1, 243 of 250, a player's"])
+    assert(not holds(mut rig, String("items entity Steve weapon.mainhand *")), "a second trident stayed in the hand")
+    assert(holds(mut rig, String("entity @e[type=trident]")), "the trident wasn't thrown")
+    cleared(mut rig, mut trace)
+    // One cost for each projectile. Cancelling every cost still fires all three.
+    let arrow = "\{id:\"minecraft:arrow\",count:1\}"
+    let load = ",minecraft:enchantments=\{\"minecraft:multishot\":1\},minecraft:charged_projectiles=[{arrow},{arrow},{arrow}]"
+    given(mut rig, "weapon.mainhand", moded("crossbow", "keep", 2, load))
+    uses(mut rig, 0, 14)
+    rig.tick_n(2)
+    let row = "player mainhand 0 crossbow 1 of 1, 463 of 465, a player's"
+    expect(mut rig, mut trace, [String(row), String(row), String(row)])
+    assert(number(mut rig, "Steve", "SelectedItem.{DAMAGE}") == "2", "the crossbow was worn")
+    rig.console("scoreboard objectives add shots dummy")
+    rig.console("execute store result score Steve shots if entity @e[type=arrow]")
+    assert(holds(mut rig, String("score Steve shots matches 3")), "a projectile was lost")
+    cleared(mut rig, mut trace)
+}
+
+// The network ID of the only mob there is.
+fn only_mob(rig: Rig) -> i32 {
+    let ids = rig.server.mob_ids_for_test(0)
+    assert(ids.len() == 1, "{ids}")
+    return ids[0]
+}
+
+fn armor(rig: mut Rig, trace: mut List<String>) {
+    // Each piece for itself.
+    given(mut rig, "armor.head", moded("iron_helmet", "keep", 0))
+    given(mut rig, "armor.chest", moded("iron_chestplate", "", 0))
+    given(mut rig, "armor.legs", moded("iron_leggings", "more", 0))
+    given(mut rig, "armor.feet", moded("iron_boots", "spare", 194))
+    rig.console("damage Steve 8 minecraft:mob_attack")
+    rig.tick_n(2)
+    expect(mut rig, mut trace, [
+        "player feet 36 iron_boots 2 of 2, 1 of 195, breaks, a player's", "player legs 37 iron_leggings 2 of 2, 225 of 225, a player's",
+        "player chest 38 iron_chestplate 2 of 2, 240 of 240, a player's", "player head 39 iron_helmet 2 of 2, 165 of 165, a player's",
+        "slot 7 has 213 left", "slot 6 has 238 left",
+    ])
+    cleared(mut rig, mut trace)
+    // A shield held up.
+    rig.console("summon minecraft:zombie 0.5 -60 2.5 \{NoAI:1b\}")
+    given(mut rig, "weapon.offhand", moded("shield", "more", 0))
+    uses(mut rig, 1, 20)
+    rig.tick_n(8)
+    rig.console("damage Steve 6 minecraft:mob_attack by @e[type=zombie,limit=1]")
+    rig.tick_n(2)
+    expect(mut rig, mut trace, ["player offhand 40 shield 7 of 7, 336 of 336, a player's", "slot 45 has 319 left"])
+    lets_go(mut rig)
+    cleared(mut rig, mut trace)
+    // An elytra, each second in the air.
+    given(mut rig, "armor.chest", moded("elytra", "keep", 0))
+    rig.console("tp Steve 0.5 100 0.5 0 0")
+    rig.tick()
+    settle(mut rig)
+    rig.send(0, packet(ServerboundPlayerCommand { entity_id: 0, action: 6, data: 0 }, State.Play))
+    rig.tick_n(22)
+    expect(mut rig, mut trace, ["player chest 38 elytra 1 of 1, 432 of 432, a player's"])
+    rig.console("tp Steve 0.5 -60 0.5 0 0")
+    rig.tick()
+    settle(mut rig)
+    cleared(mut rig, mut trace)
+}
+
+// Waits for the first that's told of, which is `row`.
+fn waits(rig: mut Rig, trace: mut List<String>, row: str) {
+    for _ in 0..600 {
+        rig.tick()
+        let got = heard(mut rig)
+        if got.is_empty() { continue }
+        assert(got[0] == row, "expected {row}, got {got}")
+        trace.extend(got)
+        return
+    }
+    panic("never {row}")
+}
+
+fn mode_tag(mode: str) -> String { return "\"minecraft:custom_data\":\{\"gear:mode\":\"{mode}\"\}" }
+
+fn mobs(rig: mut Rig, trace: mut List<String>) {
+    // A pillager's crossbow as it shoots, worn and kept.
+    for (mode, left) in [("", "1"), ("keep", "")] {
+        rig.console("summon minecraft:pillager 0.5 -60 8.5 \{Silent:1b,equipment:\{mainhand:\{id:\"minecraft:crossbow\",count:1,components:\{{mode_tag(mode)}\}\}\}\}")
+        waits(mut rig, mut trace, "pillager mainhand crossbow 1 of 1, 465 of 465")
+        let damage = number(mut rig, "@e[type=pillager,limit=1]", "equipment.mainhand.{DAMAGE}")
+        assert(damage == left or (left == "" and not damage.contains("1")), "its crossbow's damage is {damage}")
+        cleared(mut rig, mut trace)
+    }
+    // Its helmet in the sun, the last of it kept.
+    rig.console("time set 6000")
+    rig.console("summon minecraft:zombie 0.5 -60 6.5 \{NoAI:1b,Silent:1b,equipment:\{head:\{id:\"minecraft:iron_helmet\",count:1,components:\{{mode_tag("spare")},\"minecraft:damage\":164\}\}\}\}")
+    waits(mut rig, mut trace, "zombie head iron_helmet 1 of 1, 1 of 165, breaks")
+    assert(number(mut rig, "@e[type=zombie,limit=1]", "equipment.head.{DAMAGE}") == "164", "its helmet was worn")
+    rig.console("time set 18000")
+    cleared(mut rig, mut trace)
+    // A wolf's own armor, by a hit.
+    rig.console("summon minecraft:wolf 0.5 -60 4.5 \{NoAI:1b,equipment:\{body:\{id:\"minecraft:wolf_armor\",count:1,components:\{{mode_tag("keep")}\}\}\}\}")
+    rig.tick()
+    rig.console("damage @e[type=wolf,limit=1] 4 minecraft:mob_attack")
+    rig.tick()
+    expect(mut rig, mut trace, ["wolf body wolf_armor 4 of 4, 64 of 64"])
+    assert(not number(mut rig, "@e[type=wolf,limit=1]", "equipment.body.components").contains("minecraft:damage\": 4"), "its armor was worn")
+    cleared(mut rig, mut trace)
+    // The last of a wolf's, kept in the middle of its own turn: what the armor gives it stays.
+    rig.console("summon minecraft:wolf 0.5 -60 4.5 \{NoAI:1b,Fire:200s,equipment:\{body:\{id:\"minecraft:wolf_armor\",count:1,components:\{{mode_tag("spare")},\"minecraft:damage\":63,\"minecraft:attribute_modifiers\":[\{type:\"minecraft:armor\",id:\"test:more\",amount:7,operation:\"add_value\",slot:\"body\"\}]\}\}\}\}")
+    rig.tick_n(24)
+    let got = heard(mut rig)
+    assert(got.contains(String("wolf body wolf_armor 1 of 1, 1 of 64, breaks")), "{got}")
+    trace.extend(got)
+    assert(answer_either(mut rig, String("attribute @e[type=wolf,limit=1] minecraft:armor get")).contains(" 7"), "the armor's gone from it")
+    cleared(mut rig, mut trace)
+    // Thorns go past what a wolf's armor takes for it and wear it as a horse's, and the hurt has
+    // taken off what the armor gives by the time a plugin keeps it.
+    rig.console("summon minecraft:wolf 0.5 -60 4.5 \{NoAI:1b,equipment:\{body:\{id:\"minecraft:wolf_armor\",count:1,components:\{{mode_tag("spare")},\"minecraft:damage\":63,\"minecraft:attribute_modifiers\":[\{type:\"minecraft:armor\",id:\"test:more\",amount:7,operation:\"add_value\",slot:\"body\"\}]\}\}\}\}")
+    rig.tick()
+    rig.console("damage @e[type=wolf,limit=1] 1 minecraft:thorns")
+    rig.tick()
+    expect(mut rig, mut trace, ["wolf body wolf_armor 1 of 1, 1 of 64, breaks"])
+    let gives = answer_either(mut rig, String("attribute @e[type=wolf,limit=1] minecraft:armor get"))
+    assert(gives.contains(" 7"), "what the armor gives is gone after thorns: {gives}")
+    cleared(mut rig, mut trace)
+}
+
+// The frame includes the compound, key and byte-array header. Exactly one
+// MiB is legal, provided the guest NBT reader can also decode it.
+fn frame_limit() {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("pad"), Tag.ByteArray([]))
+    let size = MAX_PAYLOAD - frame_event(fields.copy())!.len()
+    fields.insert(String("pad"), Tag.ByteArray([0i8; size]))
+    assert(frame_event(fields.copy())!.len() == MAX_PAYLOAD, "lost the last byte of a legal event")
+    fields.insert(String("pad"), Tag.ByteArray([0i8; size + 1]))
+    if let ok(_) = frame_event(fields.copy()) { panic("accepted an event one byte over the limit") }
+
+    // The encoded bytes fit. The strings and their list cost more than the
+    // reader's separate 2 MiB budget once enclosed in the event compound.
+    var parts = List<Tag>()
+    for _ in 0..16 { parts.push(Tag.Str("x".repeat(65514))) }
+    fields.insert(String("pad"), Tag.List(parts))
+    var bytes = List<u8>()
+    Tag.Compound(fields.copy()).write_any(mut bytes)!
+    assert(bytes.len() < MAX_PAYLOAD)
+    if let ok(_) = frame_event(fields) { panic("accepted an over-quota event") }
+}
+
+// Each string occupies 61,800 bytes on the wire but only 41,200 bytes of
+// character storage. The list fits the NBT reader and exceeds the 1 MiB
+// event limit. No handler should see a partial stack.
+fn oversized(rig: mut Rig, trace: mut List<String>) {
+    let piece = "\u{6c34}".repeat(20600)
+    let entry = "\"{piece}\","
+    let pad = "[{entry.repeat(16)}\"{piece}\"]"
+    let data = "\{pad:{pad}\}"
+    let enchants = "\{\"minecraft:efficiency\":255,\"minecraft:mending\":1\}"
+    given(mut rig, "weapon.mainhand", "minecraft:diamond_shovel[minecraft:custom_data={data},minecraft:damage=7,minecraft:enchantments={enchants}]")
+    digs(mut rig, 92)
+    assert(number(mut rig, "Steve", "SelectedItem.{DAMAGE}") == "7", "an unreported dig wore the tool")
+    expect(mut rig, mut trace, [])
+    // Neither plugin listens for repairs. The same stack still mends normally.
+    rig.console("summon minecraft:experience_orb 0.5 -60 0.5 \{Value:3s\}")
+    rig.tick_n(6)
+    assert(number(mut rig, "Steve", "SelectedItem.{DAMAGE}") == "1", "unobserved Mending was blocked")
+    cleared(mut rig, mut trace)
+
+    // Ordinary mob wear runs after the entity step.
+    rig.console("time set 6000")
+    rig.console("summon minecraft:zombie 0.5 -60 6.5 \{NoAI:1b,Silent:1b,equipment:\{head:\{id:\"minecraft:iron_helmet\",count:1,components:\{\"minecraft:custom_data\":{data},\"minecraft:damage\":164\}\}\}\}")
+    rig.tick_n(60)
+    assert(number(mut rig, "@e[type=zombie,limit=1]", "equipment.head.{DAMAGE}") == "164", "an unreported cost broke the helmet")
+    expect(mut rig, mut trace, [])
+    rig.console("time set 18000")
+    cleared(mut rig, mut trace)
+
+    // Body armor needs the decision during damage reduction. Restoring the
+    // modifier after the hit would still let a full point of damage through.
+    rig.console("summon minecraft:wolf 0.5 -60 4.5 \{NoAI:1b,equipment:\{body:\{id:\"minecraft:wolf_armor\",count:1,components:\{\"minecraft:custom_data\":{data},\"minecraft:damage\":63,\"minecraft:attribute_modifiers\":[\{type:\"minecraft:armor\",id:\"test:more\",amount:7,operation:\"add_value\",slot:\"body\"\}]\}\}\}\}")
+    rig.tick()
+    let wolf = "@e[type=wolf,limit=1]"
+    let before = f32.parse(number(mut rig, wolf, String("Health")).trim_suffix("f"))!
+    rig.console("damage {wolf} 1 minecraft:thorns")
+    rig.tick()
+    let after = f32.parse(number(mut rig, wolf, String("Health")).trim_suffix("f"))!
+    assert(after < before and before - after < 1.0f32, "the hit ignored the armor: {before} to {after}")
+    assert(number(mut rig, wolf, "equipment.body.{DAMAGE}") == "63", "an unreported cost broke the armor")
+    expect(mut rig, mut trace, [])
+    cleared(mut rig, mut trace)
+}
+
+fn scene(rig: mut Rig) -> List<String> {
+    var trace = List<String>()
+    prepared(mut rig)
+    trace.extend(heard(mut rig))
+    tools(mut rig, mut trace)
+    projectiles(mut rig, mut trace)
+    armor(mut rig, mut trace)
+    mobs(mut rig, mut trace)
+    // The guide keeps the last use of a marked shovel.
+    given(mut rig, "weapon.mainhand", "minecraft:diamond_shovel[minecraft:custom_data=\{\"heirloom:keep\":1\},minecraft:damage=1559{QUICK}]")
+    for i in 0..3 { digs(mut rig, 80 + i) }
+    trace.extend(heard(mut rig))
+    assert(number(mut rig, "Steve", "SelectedItem.{DAMAGE}") == "1560", "the everlasting shovel broke or never wore")
+    oversized(mut rig, mut trace)
+    return trace
+}
+
+fn trusted() -> List<String> { return [String("gear"), String("heirloom")] }
+
+fn wasm_built(dir: String) -> bool { return exists("{dir}/plugins/gear.wasm") }
+
+fn record(dir: String) {
+    let (started, _) = recorded_with_data(dir.copy(), trusted(), join(dir.copy(), "world"), wasm_built(dir))
+    var rig = started
+    let trace = scene(mut rig)
+    write_text(join(dir.copy(), "told"), trace.join("\n"))!
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    var server = replayed_with_data(dir.copy(), trusted(), join(dir.copy(), "world-{workers}"), wasm_built(dir))
+    let report = server.replay_all()
+    assert(report.same() and report.compared > 0, report.to_string())
+    let d = mut server.driver.value else panic("no plugins")
+    let got = lines(d.host.take_notices())
+    assert(got.join("\n") == read_text(join(dir, "told"))!!, "{workers} workers told {got}")
+    d.host.shutdown()
+}
+
+// A player and a mob far apart, each worn in its own region.
+fn split(dir: String) {
+    set_workers(case_workers())
+    let net = Net.new()!
+    let (vanilla, host) = load_vanilla_data_for(plugin_host(dir.copy(), trusted(), wasm: wasm_built(dir)))
+    var server = open_server_on(vanilla, Link.live(net), join(dir, "world-split"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    prepared(mut rig)
+    assert(answer_either(mut rig, String("plugin reload gear")).contains("ready to reload"), "the reload did not start")
+    let start = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the reload never finished")
+        rig.tick()
+        rig.wait_step()
+    }
+    rig.tick_n(20)
+    rig.server.enable_live_actors()
+    let alex = rig.join("Alex")
+    rig.console("gamemode survival Alex")
+    rig.console("tp Alex 1032.5 -60 0.5")
+    rig.accept_pending(alex)
+    rig.tick_n(70)
+    assert(rig.server.live_actor_count() == 2, "the world didn't split")
+    var trace = heard(mut rig)
+    given(mut rig, "weapon.mainhand", moded("diamond_shovel", "keep", 5, String(QUICK)))
+    digs(mut rig, 1)
+    expect(mut rig, mut trace, ["player mainhand 0 diamond_shovel 1 of 1, 1556 of 1561, a player's"])
+    rig.console("summon minecraft:wolf 1035.5 -60 4.5 \{NoAI:1b,Fire:200s,equipment:\{body:\{id:\"minecraft:wolf_armor\",count:1,components:\{{mode_tag("spare")},\"minecraft:damage\":63\}\}\}\}")
+    rig.tick_n(24)
+    let got = heard(mut rig)
+    assert(got.contains(String("wolf body wolf_armor 1 of 1, 1 of 64, breaks")), "{got}")
+    assert(holds(mut rig, String("items entity @e[type=wolf] armor.body minecraft:wolf_armor")), "its armor broke")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+pub fn main() {
+    for (key, case) in [("RECORD", 0), ("REPLAY", 1), ("SPLIT", 2)] {
+        let dir = variable("CALCITE_ITEM_WEAR_{key}") else continue
+        match case {
+            0 => record(dir),
+            1 => replay(dir),
+            _ => split(dir),
+        }
+        println("ok")
+        return
+    }
+    frame_limit()
+    let prebuilt = variable("CALCITE_ITEM_WEAR_FIXTURES")
+    let publish = "CALCITE_BUILD_ITEM_WEAR_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["gear", "heirloom"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            for (id, code) in [("gear", String(GEAR)), ("heirloom", guide("heirloom"))] {
+                assert(build_plugin(dir.copy(), id, code.copy(), "\"events\", \"registries\", \"world_write\"", runtime == "wasm", "1.45"), "building {id} needs calx")
+            }
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child("plugin_item_wear", "CALCITE_ITEM_WEAR_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_item_wear", "CALCITE_ITEM_WEAR_REPLAY", dir.copy(), workers, true)
+            run_child_on("plugin_item_wear", "CALCITE_ITEM_WEAR_SPLIT", dir.copy(), workers, true)
+        }
+        if exists(dir.copy()) { remove_dir_all(dir)! }
+        println("{runtime} items' wear, 1 and 4 worker replay, split world")
+    }
+    println("ok")
+}

@@ -1311,3 +1311,66 @@ Um jogador clicou com o botão esquerdo em um bloco: começa a cavá-lo, ou o qu
 | `face` | [`enum:Face`](types.md#face) | não | A face do bloco em que se clicou. |
 | `state` | `u32` | não | Seu ID de estado de bloco em tempo de execução. |
 | `item` | `item` | não | O item na mão principal, omitido se vazia. Opcional. |
+
+## item_damage
+
+Um item que o jogador usa ou veste está prestes a perder durabilidade. Cancelar poupa o item e a ação continua.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 86 | 1.45 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `item` | `item` | não | A pilha antes da alteração. |
+| `slot` | `i32` | não | O espaço original do inventário, ou -1 fora dele. |
+| `amount` | `i32` | sim | Durabilidade perdida após os encantamentos. Use zero para evitar a perda. |
+| `asked` | `i32` | não | Custo de durabilidade antes dos encantamentos. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade que usa ou veste o item. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo da entidade. |
+| `equipment` | `str` | não | O espaço de equipamento, como mainhand ou chest. |
+| `left` | `i32` | não | Durabilidade restante antes da alteração. |
+| `max` | `i32` | não | Durabilidade máxima. |
+| `can_break` | `bool` | não | Indica se esse uso pode quebrar o item. |
+
+## mob_item_damage
+
+O equipamento de uma criatura está prestes a perder durabilidade. Cancelar evita o desgaste.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 87 | 1.45 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade que usa ou veste o item. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo da entidade. |
+| `equipment` | `str` | não | O espaço de equipamento, como mainhand ou chest. |
+| `item` | `item` | não | A pilha antes da alteração. |
+| `amount` | `i32` | sim | Durabilidade perdida após os encantamentos. Use zero para evitar a perda. |
+| `asked` | `i32` | não | Custo de durabilidade antes dos encantamentos. |
+| `left` | `i32` | não | Durabilidade restante antes da alteração. |
+| `max` | `i32` | não | Durabilidade máxima. |
+
+## item_mend
+
+A experiência vai reparar um item. Cancelar deixa o item como está e dá ao jogador a experiência restante.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 88 | 1.45 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `item` | `item` | não | A pilha antes da alteração. |
+| `slot` | `i32` | não | O espaço original do inventário, ou -1 fora dele. |
+| `orb` | [`handle:entity`](README.md#handles) | não | A esfera de experiência. Omitida para experiência de mineração. Opcional. |
+| `points` | `i32` | não | Experiência ainda disponível. |
+| `amount` | `i32` | sim | Durabilidade a recuperar, até o limite do dano no item de destino. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo da entidade. |
+| `equipment` | `str` | não | O espaço de equipamento, como mainhand ou chest. |
+| `target` | `i32` | sim | O espaço a reparar. Aceita um índice do inventário de 0 a 40. |
+| `worth` | `i32` | não | Durabilidade que a experiência disponível poderia recuperar. |
+| `left` | `i32` | sim | Experiência a conservar, de zero a points. Omita para aplicar o custo normal. Opcional. |

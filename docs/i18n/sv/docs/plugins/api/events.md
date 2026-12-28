@@ -1311,3 +1311,66 @@ En spelare vänsterklickade på ett block: spelaren börjar gräva i det, eller 
 | `face` | [`enum:Face`](types.md#face) | nej | Sidan som klickades. |
 | `state` | `u32` | nej | Dess blocktillstånds-id vid körning. |
 | `item` | `item` | nej | Föremålet i huvudhanden, utelämnat om den är tom. Valfritt. |
+
+## item_damage
+
+Ett föremål som en spelare använder eller bär är på väg att förlora hållbarhet. Avbryt för att skona föremålet. Handlingen fortsätter.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 86 | 1.45 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `item` | `item` | nej | Stapeln före ändringen. |
+| `slot` | `i32` | nej | Den ursprungliga platsen i inventariet eller -1 utanför inventariet. |
+| `amount` | `i32` | ja | Förlust av hållbarhet efter förtrollningar. Ange noll för att undvika förlusten. |
+| `asked` | `i32` | nej | Kostnad i hållbarhet före förtrollningar. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten som använder eller bär föremålet. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där entiteten finns. |
+| `equipment` | `str` | nej | Utrustningsplatsen, till exempel mainhand eller chest. |
+| `left` | `i32` | nej | Återstående hållbarhet före ändringen. |
+| `max` | `i32` | nej | Maximal hållbarhet. |
+| `can_break` | `bool` | nej | Om denna användning kan förstöra föremålet. |
+
+## mob_item_damage
+
+En varelses utrustning är på väg att förlora hållbarhet. Avbryt för att skona föremålet.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 87 | 1.45 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten som använder eller bär föremålet. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där entiteten finns. |
+| `equipment` | `str` | nej | Utrustningsplatsen, till exempel mainhand eller chest. |
+| `item` | `item` | nej | Stapeln före ändringen. |
+| `amount` | `i32` | ja | Förlust av hållbarhet efter förtrollningar. Ange noll för att undvika förlusten. |
+| `asked` | `i32` | nej | Kostnad i hållbarhet före förtrollningar. |
+| `left` | `i32` | nej | Återstående hållbarhet före ändringen. |
+| `max` | `i32` | nej | Maximal hållbarhet. |
+
+## item_mend
+
+Erfarenhet ska reparera ett föremål. Avbryt för att lämna föremålet som det är och ge spelaren den återstående erfarenheten.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 88 | 1.45 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `item` | `item` | nej | Stapeln före ändringen. |
+| `slot` | `i32` | nej | Den ursprungliga platsen i inventariet eller -1 utanför inventariet. |
+| `orb` | [`handle:entity`](README.md#handles) | nej | Erfarenhetsklotet. Utelämnas för erfarenhet från gruvdrift. Valfritt. |
+| `points` | `i32` | nej | Erfarenhet som fortfarande är tillgänglig. |
+| `amount` | `i32` | ja | Hållbarhet att återställa, högst lika mycket som skadan på målet. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där entiteten finns. |
+| `equipment` | `str` | nej | Utrustningsplatsen, till exempel mainhand eller chest. |
+| `target` | `i32` | ja | Platsen med föremålet som ska repareras. Ange ett inventarieindex från 0 till 40. |
+| `worth` | `i32` | nej | Hållbarhet som den tillgängliga erfarenheten skulle kunna återställa. |
+| `left` | `i32` | ja | Erfarenhet att spara, från noll till points. Utelämna för den vanliga kostnaden. Valfritt. |
