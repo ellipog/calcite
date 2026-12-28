@@ -617,6 +617,8 @@ pub struct RegionFile {
     staging: List<u8>? = none
     // Lowest word index in `used` that might contain a free sector bit.
     first_free_word: usize = 0
+    // The chunks whose place in the header couldn't be right as it was opened, by `x + z * 32`, and why.
+    dropped: List<(usize, String)> = List<(usize, String)>()
 }
 
 impl RegionFile {
@@ -681,18 +683,35 @@ impl RegionFile {
             let count = count_of(offset)
             if sector < 2 {
                 lines.push(Entry.warn("Region file {path} has invalid sector at index: {i}; sector {sector} overlaps with header"))
-                region.offsets[i] = 0
+                region.misplace(i, "sector {sector} overlaps with the header")
             } else if count == 0 {
                 lines.push(Entry.warn("Region file {path} has an invalid sector at index: {i}; size has to be > 0"))
-                region.offsets[i] = 0
+                region.misplace(i, "it has no sectors")
             } else if i64(sector) * SECTOR > region.size {
                 lines.push(Entry.warn("Region file {path} has an invalid sector at index: {i}; sector {sector} is out of bounds"))
-                region.offsets[i] = 0
+                region.misplace(i, "sector {sector} is past the file's end")
             } else {
                 region.take(sector, count)
             }
         }
         return region
+    }
+
+    fn misplace(mut self, index: usize, why: own String) {
+        self.offsets[index] = 0
+        self.dropped.push((index, "its place in the region file is wrong: {why}"))
+    }
+
+    /// The chunks of this file, that of `region`, whose place in the header couldn't be right, each with
+    /// what was wrong, but for those written since.
+    pub fn misplaced(self, region: ChunkPos) -> List<(ChunkPos, String)> {
+        var out = List<(ChunkPos, String)>()
+        for (index, why) in self.dropped {
+            if self.offsets[index] != 0 { continue }
+            let i = i32.wrap(index)
+            out.push((ChunkPos { x: region.x * 32 + (i & 31), z: region.z * 32 + (i >> 5) }, why.copy()))
+        }
+        return out
     }
 
     /// Whether the header has a place for the chunk, as `hasChunk`.
@@ -853,7 +872,7 @@ impl RegionFile {
         raw_data.reserve(n_pending)
         order.reserve(n_pending)
         var freed: List<i32> = []
-        var gone: List<(usize, String)> = []
+        var gone: List<(usize, i32, String)> = []
         let old_size = self.size
         while let item = pending.pop() {
             let (pos, data) = item
@@ -883,8 +902,21 @@ impl RegionFile {
                 // the way it does the region file (CAL-2864). Its temporary file
                 // `tmp<a random unsigned long>.tmp` beside it,
                 // `Files.createTempFile(externalFileDir, "tmp", null)` (CAL-1128).
-                let temporary = temp_path("{self.folder}/tmp", ".tmp")
-                moved.push((temporary.copy(), external))
+                // The header only names the last write. Put its bytes in the first move for
+                // this chunk in case a later move fails before the batch finishes.
+                var move_at = moved.len()
+                if self.has_external(i) {
+                    for j in 0usize..moved.len() {
+                        if moved[j].1 == external {
+                            move_at = j
+                            break
+                        }
+                    }
+                }
+                if move_at == moved.len() {
+                    moved.push((temp_path("{self.folder}/tmp", ".tmp"), external))
+                }
+                let temporary = moved[move_at].0.copy()
                 try write(temporary, outside)
                 try write_parts(temporary, [], true)
                 self.set_external(i)
@@ -906,7 +938,7 @@ impl RegionFile {
                 raw_data.push(some(data))
                 self.grow(i64(at) * SECTOR + i64.wrap(dlen))
                 if self.has_external(i) {
-                    gone.push((i, self.external_path(pos)))
+                    gone.push((i, at, self.external_path(pos)))
                 }
             }
             self.offsets[i] = (at << 8) | i32.wrap(count)
@@ -1009,7 +1041,12 @@ impl RegionFile {
         pointed = true
         try self.write_header(sync)
         for (temporary, external) in moved { try rename_synced(temporary, external) }
-        for (ei, external) in gone {
+        for (ei, at, external) in gone {
+            // A later write of the same chunk may have put it back outside. No sector is
+            // reused in a batch, so only the last write can still have its place in the header.
+            if sector_of(self.offsets[ei]) != at {
+                continue
+            }
             try remove_if_there(external)
             self.clear_external(ei)
         }

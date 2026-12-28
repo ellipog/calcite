@@ -149,3 +149,43 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 ```
 
 結果: [`enum:EventFlag`](types.md#eventflag). `EventFlag` のビット。
+
+## event_subscribe_filtered
+
+フィルターを通るエンティティについてだけイベントを購読します。それ以外ではハンドラーは呼ばれません。`entity_death`、`player_attack_entity`、`player_interact_entity`、`effect_apply`、`projectile_hit`、`portal_use` で使え、ほかのイベントでは `bad_argument` を返します。`projectile_hit` では、フィルターは当たる相手ではなく飛翔体を見ます。フィルターの有無にかかわらず、プラグインは同じイベントを優先度ごとに 1 回だけ購読でき、2 回目は `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 439 | 1.43 | global, ロード時のみ | `events` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `event` | `event` | イベントの ID。 |
+| `priority` | [`enum:Priority`](types.md#priority) | ハンドラーを実行する順番。 |
+| `filter` | [`handle:filter`](README.md#handles) | フィルター。このプラグインのもの。 |
+
+結果: [`handle:subscription`](README.md#handles). 購読。
+
+## event_set_required
+
+プラグインが無効になった後も、このプラグインの優先度 `priority` の `player_break_check` ハンドラーなしでプレイヤーがブロックを壊し続けられるかどうかを設定します。この関数で変更しない限り、ハンドラーは必須です。プラグインが無効の間は、サーバーを再起動するまですべての破壊が拒否されます。`required` を false にすると、ハンドラーなしで破壊が続きます。プラグインの実行中にハンドラーの呼び出しが失敗した場合は、これまでどおりその破壊が拒否されます。別のイベントには `unsupported`、破壊を止めることのない `observe` には `bad_argument`、プラグインが `priority` で購読していない場合は `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.47 | global, ロード時のみ | `events` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `event` | `event` | `player_break_check` の ID。 |
+| `priority` | [`enum:Priority`](types.md#priority) | ハンドラーを購読したときの優先度。 |
+| `required` | `bool` | ハンドラーなしでは破壊を拒否するかどうか。 |
+
+成功時は 0 を返します。

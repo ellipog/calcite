@@ -77,7 +77,7 @@ Die Konstanten `REGISTRY_*` bezeichnen die einzelnen Registries. Ein mit `id_res
 | --- | --- | --- |
 | `id_resolve` | Ein Handle für eine ID mit Namensraum in einer Registry, etwa `minecraft:stone`. | `not_found` |
 | `id_name` | Die zum Handle gehörende ID mit Namensraum. | `bad_handle` |
-| `id_in_tag` | Ob ein Eintrag laut den aktuellen Datenpaketen zu einem Tag gehört. | `unsupported`, außer bei der Abfrage eines Blocks während eines Aufrufs des [Providers `"feature"`](worldgen.md#feature-types). |
+| `id_in_tag` | Ob ein Eintrag laut den aktuellen Datenpaketen zu einem Tag gehört. Ein [`"feature"`-Callback](worldgen.md#feature-types) prüft nur Blöcke, und zwar anhand der Momentaufnahme der Registry am Platzierungsort. Fehlt das Tag dort, lautet das Ergebnis `0`. | `bad_handle` bei einem ungültigen Eintrag und `wrong_phase` während des Ladens. In einem `"feature"`-Callback `unsupported` für alles außer Blöcken. Sonst `unsupported` für `loot_table` und `dimension`, `bad_argument` bei einer ungültigen Tag-ID und `not_found` bei einem unbekannten Tag. |
 | `block_state_resolve` | Die Laufzeit-ID eines Blockzustands in Befehlssyntax, etwa `minecraft:oak_stairs[facing=east]`. Für fehlende Eigenschaften gelten die Standardwerte. | `not_found` bei unbekanntem Block. `bad_argument` bei ungültiger Syntax. `wrong_phase` beim Laden eines benutzerdefinierten Blocks, dessen Zustände noch nicht festgelegt sind. |
 | `block_state_name` | Der Blockzustand mit sämtlichen Eigenschaften, etwa `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` bei einer ID oberhalb der letzten gültigen Zustands-ID. |
 | `text_parse` | Eine Textkomponente im NBT-Format aus Markup wie `<green>Hi <bold>{name}`. `kit.Text.parse` kapselt diesen Aufruf. | `unsupported` auf Worker-Threads der Weltgenerierung. |
@@ -115,7 +115,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 }
 ```
 
-Ein Aufruf sieht seine eigenen Änderungen sofort. Das gilt für verschobene Spieler und Entitäten, gesetzte Blöcke, erzeugte oder entfernte Entitäten sowie Änderungen an Gegenständen, Spielmodi, Fähigkeiten, Nahrung und Erfahrung. Schaden, Heilung, Effekte, Blockentitätsdaten und Höhenkarten sind erst in späteren Aufrufen sichtbar. Der Host übernimmt die Änderungen nach erfolgreicher Rückkehr aus dem Aufruf. Spieler versetzt er am Ende des Ticks und lädt dabei die Zielchunks.
+Ein Aufruf sieht seine eigenen Änderungen sofort. Das gilt für verschobene Spieler und Entitäten, gesetzte Blöcke, erzeugte oder entfernte Entitäten sowie Änderungen an Gegenständen, Spielmodi, Fähigkeiten, Nahrung und Erfahrung. Schaden, Heilung, Effekte, Blockentitätsdaten und Höhenkarten sind erst in späteren Aufrufen sichtbar. In einem `whole_world`-Aufruf berücksichtigen Höhenabfragen dagegen die zuvor gesetzten Blöcke. Der Host übernimmt die Änderungen nach erfolgreicher Rückkehr aus dem Aufruf. Spieler versetzt er am Ende des Ticks und lädt dabei die Zielchunks.
 
 | Aufruf | Rückgabewert oder Wirkung | Mögliche Fehler |
 | --- | --- | --- |

@@ -277,3 +277,24 @@ int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inve
 | `take` | `u64` | Die Slots, aus denen Spieler Gegenstände nehmen dürfen. |
 
 Gibt bei Erfolg 0 zurück.
+
+## crafting_transfer
+
+Reiht eine Verschiebung von Gegenständen des aktuellen Clients in seine offene Vanilla-Werkbank ein, die ganz oder gar nicht erfolgt. Der Aufruf ist nur in einem Handler für eigene Nutzdaten im Spiel möglich. Beteiligt sind nur die neun Eingabeslots und die 36 Hauptslots des Inventars. Nur eine vollständige Verschiebung ändert die Inventare. Der Server berechnet das Ergebnis neu und sendet die Änderungen am Menü. Ist ein Antwortkanal angegeben, hängt der Server an das Präfix der Antwort ein Byte an: 1 für ausgeführt, 0 für abgelehnt. Bei einem leeren Kanal gibt es keine Antwort. Vorher tritt `recipe_book_place` auf. Wird es abgebrochen, lehnt der Server die Verschiebung ab.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 432 | 1.37 | net | `world_write` | `modded_clients` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `moves` | `bytes` | 1 bis 45 Gruppen aus je drei vorzeichenlosen Bytes: Quellslot im Menü (1 bis 45), Eingabeslot als Ziel (1 bis 9) und positive Anzahl für einen Satz. |
+| `use_max` | `bool` | Legt so viele vollständige Sätze wie möglich hinein. |
+| `reply` | `str` | Ein optionaler Kanal für Nutzdaten im Spiel, den dieses Plugin registriert hat. |
+| `reply_prefix` | `bytes` | Bis zu 128 Bytes vor dem Ergebnisbyte. Leer, wenn es keinen Antwortkanal gibt. |
+
+Gibt bei Erfolg 0 zurück.

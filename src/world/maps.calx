@@ -1286,11 +1286,15 @@ pub fn next_map_id(maps: mut Maps, ids: mut Drawn, tag: u64) -> i32? {
     return some(id)
 }
 
+struct MapsHeld {
+    maps: Map<i32, MapData> = Map<i32, MapData>()
+    looked: Set<i32> = Set<i32>()
+}
+
 /// The maps, by ID, each read the first time it's asked for, and the last ID given, `MapIndex`,
 /// read the first time one's needed, with the map colors of the block states.
 pub struct Maps {
-    maps: Map<i32, MapData> = Map<i32, MapData>()
-    looked: Set<i32> = Set<i32>()
+    held: MapsHeld? = none
     /// The last ID given, -1 for none, and whether it's been read, and changed since it was saved.
     pub last: i32 = -1
     pub index_looked: bool = false
@@ -1299,11 +1303,18 @@ pub struct Maps {
 }
 
 impl Maps {
+    fn ensure_held(mut self) {
+        if self.held == none {
+            self.held = some(MapsHeld())
+        }
+    }
+
     /// Each map there's data for, by its ID, with its scale and whether it's locked, as a menu's
     /// told them (CAL-338).
     pub fn facts(self) -> List<(i32, i32, bool)> {
         var out = List<(i32, i32, bool)>()
-        for (id, d) in self.maps {
+        let h = self.held else return out
+        for (id, d) in h.maps {
             out.push((id, d.scale, d.locked))
         }
         return out
@@ -1311,14 +1322,18 @@ impl Maps {
 
     /// Whether the map `id`'s file has been looked for, found or not.
     pub fn looked_for(self, id: i32) -> bool {
-        return self.looked.contains(id)
+        let h = self.held else return false
+        return h.looked.contains(id)
     }
 
     /// Takes what was read of the map `id`'s file, its root, or `none` where there's none, as
     /// `SavedDataStorage.get` reads it, the codec's errors logged, and the map kept where they
     /// leave a partial.
     pub fn read(mut self, id: i32, root: JavaHashMap<String, Tag>?, lines: mut List<Entry>) {
-        self.looked.insert(id)
+        self.ensure_held()
+        if let h = mut self.held {
+            h.looked.insert(id)
+        }
         let found = root else return
         if not found.contains("data") {
             lines.push(parse_failed(map_id(id), String("Not a map: END")))
@@ -1331,7 +1346,9 @@ impl Maps {
             lines.push(parse_failed(map_id(id), errors.join("; ")))
         }
         if let d = read {
-            self.maps.insert(id, d)
+            if let h = mut self.held {
+                h.maps.insert(id, d)
+            }
         }
     }
 
@@ -1361,69 +1378,85 @@ impl Maps {
     pub fn set(mut self, id: i32, data: own MapData) {
         var d = data
         d.dirty = true
-        self.looked.insert(id)
-        self.maps.insert(id, d)
+        self.ensure_held()
+        if let h = mut self.held {
+            h.looked.insert(id)
+            h.maps.insert(id, d)
+        }
     }
 
     /// Whether there's data for the map `id`, to lend.
     pub fn has(self, id: i32) -> bool {
-        return self.maps.contains(id)
+        let h = self.held else return false
+        return h.maps.contains(id)
     }
 
     /// The map `id`, where there's one, lent: it's to be given back with `give_back`.
     pub fn lend(mut self, id: i32) -> MapData? {
-        return self.maps.remove(id)
+        if let h = mut self.held {
+            return h.maps.remove(id)
+        }
+        return none
     }
 
     pub fn give_back(mut self, id: i32, data: own MapData) {
-        self.maps.insert(id, data)
+        self.ensure_held()
+        if let h = mut self.held {
+            h.maps.insert(id, data)
+        }
     }
 
     /// The plugin's own bytes of the mark `key` of the plugin `plugin` on the map `id`, none where
     /// there's no such map or mark.
     pub fn mark_data(self, id: i32, plugin: String, key: String) -> List<u8>? {
-        let d = self.maps.find(id) else return none
+        let h = self.held else return none
+        let d = h.maps.find(id) else return none
         return d.mark_data(plugin, key)
     }
 
     /// The color of the pixel `at`, `x + y * 128`, of the map `id`, where there's data for it
     /// (D52, CAL-1582).
     pub fn pixel(self, id: i32, at: i32) -> u8? {
-        let d = self.maps.find(id) else return none
+        let h = self.held else return none
+        let d = h.maps.find(id) else return none
         return some(d.colors[usize.wrap(at)])
     }
 
     /// Every map moved out, with the index and what's been looked for, for a level's loan, each
     /// map's data moved and not copied, so it can be lent as often as a tick has parts that roll
-    /// loot (CAL-899). The colors stay. `restore` takes them back.
+    /// loot (CAL-899). The colors stay. `restore` takes them back. A map read before that comes from its
+    /// file again, so whoever may ask for one meanwhile suspends the loans first, `suspend_map_loans`.
     pub fn moved(mut self) -> Maps {
-        var ids = List<i32>()
-        for (id, _) in self.maps {
-            ids.push(id)
-        }
-        var out = Maps { looked: self.looked.copy(), last: self.last, index_looked: self.index_looked, index_dirty: self.index_dirty }
-        for id in ids {
-            if let d = self.maps.remove(id) {
-                out.maps.insert(id, d)
-            }
-        }
-        return out
+        return Maps { held: self.held.take(), last: self.last, index_looked: self.index_looked, index_dirty: self.index_dirty }
     }
 
     /// The maps `moved` lent back, with those made and what was looked for meanwhile.
     pub fn restore(mut self, from: own Maps) {
         var back = from
-        var ids = List<i32>()
-        for (id, _) in back.maps {
-            ids.push(id)
-        }
-        for id in ids {
-            if let d = back.maps.remove(id) {
-                self.maps.insert(id, d)
+        if let cur = self.held.take() {
+            if let b_in = back.held.take() {
+                var b = b_in
+                var mut_cur = cur
+                var extra = List<i32>()
+                for (id, _) in mut_cur.maps {
+                    if not b.maps.contains(id) {
+                        extra.push(id)
+                    }
+                }
+                for id in extra {
+                    if let d = mut_cur.maps.remove(id) {
+                        b.maps.insert(id, d)
+                    }
+                }
+                for id in mut_cur.looked {
+                    b.looked.insert(id)
+                }
+                self.held = some(b)
+            } else {
+                self.held = some(cur)
             }
-        }
-        for id in back.looked {
-            self.looked.insert(id)
+        } else {
+            self.held = back.held.take()
         }
         self.last = back.last
         self.index_looked = back.index_looked
@@ -1451,17 +1484,19 @@ impl Maps {
             }
             out.push((index_id(), Tag.Compound(m)))
         }
-        var ids = List<i32>()
-        for (id, d) in self.maps {
-            if d.dirty {
-                ids.push(id)
+        if let h = mut self.held {
+            var ids = List<i32>()
+            for (id, d) in h.maps {
+                if d.dirty {
+                    ids.push(id)
+                }
             }
-        }
-        for id in ids {
-            var d = self.maps.remove(id) ?? MapData.fresh(0.0, 0.0, 0, true, false, String())
-            d.dirty = false
-            out.push((map_id(id), d.pack()))
-            self.maps.insert(id, d)
+            for id in ids {
+                var d = h.maps.remove(id) ?? MapData.fresh(0.0, 0.0, 0, true, false, String())
+                d.dirty = false
+                out.push((map_id(id), d.pack()))
+                h.maps.insert(id, d)
+            }
         }
         return out
     }
@@ -1476,7 +1511,8 @@ impl Maps {
             }
             out.push((index_id(), Tag.Compound(m)))
         }
-        for (id, d) in self.maps {
+        let h = self.held else return out
+        for (id, d) in h.maps {
             if d.dirty {
                 out.push((map_id(id), d.pack()))
             }

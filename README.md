@@ -45,19 +45,19 @@ On Linux:
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-The installer uses nightlies unless you pick stable releases. A nightly is built each night from the newest changes. A stable release is for you if you'd rather have a build that has only had fixes for a while than the newest features. `-Release` on Windows and `--release` on Linux pick it:
+The installer uses nightlies unless you pick stable releases. A nightly is built each night from the newest changes. A stable release is for you if you'd rather have a build that has only had fixes for a while than the newest features. To install one, use the first of these commands on Windows or the second on Linux:
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+irm https://calcitemc.com/install-stable.ps1 | iex
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
 ```
 
 A server can [switch between the two](docs/guide/start.md#nightlies-and-stable-releases) later.
 
-[Playing with friends](docs/guide/friends.md) says how others join. The steps below do the same by hand.
+[Hosting a server for friends](docs/guide/friends.md) says how others join. The steps below do the same by hand.
 
 `eula=true` in these commands means you agree to [Minecraft's EULA](https://aka.ms/MinecraftEULA).
 
@@ -178,7 +178,7 @@ Calcite is meant to do what vanilla does wherever a player, a farm or a data pac
 
 ## Documentation
 
-**Run a server:** [Getting started](docs/guide/start.md) · [Playing with friends](docs/guide/friends.md) · [Configuration](docs/guide/configuration.md) · [Docker and hosting panels](docs/guide/docker.md) · [Restarts, crashes and hosting](docs/hosting.md) · [Pregenerating chunks](docs/pregen.md) · [Behind a proxy](docs/guide/proxies.md) · [The console](docs/guide/console.md) · [Profiling](docs/guide/profiling.md) · [Recording and replay](docs/guide/recording.md) · [Worlds and vanilla](docs/guide/vanilla.md) · [Maps of worlds and generators](docs/guide/maps.md)
+**Run a server:** [Getting started](docs/guide/start.md) · [Hosting a server for friends](docs/guide/friends.md) · [Moving from vanilla or Paper](docs/guide/vanilla.md) · [Configuration](docs/guide/configuration.md) · [Minecraft server in Docker](docs/guide/docker.md) · [Pterodactyl and Pelican egg](docs/guide/pterodactyl.md) · [Restarts, crashes and hosting](docs/hosting.md) · [How to fix server lag](docs/guide/lag.md) · [Profiling server lag](docs/guide/profiling.md) · [How to pregenerate chunks](docs/pregen.md) · [Behind a proxy](docs/guide/proxies.md) · [The console](docs/guide/console.md) · [Recording and replay](docs/guide/recording.md) · [Maps of worlds and generators](docs/guide/maps.md)
 
 **Write plugins:** [Your first plugin](docs/plugins/first-plugin.md) · [Plugin API, with every guide](plugins/api/HOST_API.md) · [API reference](docs/plugins/api/README.md) · [Packaging](docs/plugins/packaging.md) · [WebAssembly](docs/plugins/wasm.md) · [Testing](docs/plugins/testing.md) · [Samples](plugins/samples/README.md)
 

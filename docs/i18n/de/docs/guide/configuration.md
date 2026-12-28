@@ -13,6 +13,8 @@ Calcite liest die Vanilla-Datei wie Vanilla selbst als UTF-8 ein. Ist sie anders
 
 Beim Start schreibt der Server die Datei wie Vanilla zurück. Ein neuer Server erhält dadurch alle Vanilla-Einstellungen mit ihren Standardwerten. Die einzige Ausnahme ist `white-list`. Bei Vanilla steht sie auf `true`, bei Calcite auf `false` ([Grund dafür](../../../../../rig/differences/properties-whitelist-default.md)). Schlüssel, die Vanilla nicht ausliest, bleiben unverändert.
 
+Der [Generator für server.properties](https://calcitemc.com/de/server-properties-generator) erstellt die Datei für einen neuen Server, der [MOTD-Editor](https://calcitemc.com/de/minecraft-motd-editor) die Zeile `motd` und das Icon.
+
 Die folgende Tabelle erklärt die einzelnen Einstellungen.
 
 | Einstellung | Wirkung |
@@ -164,7 +166,7 @@ Um aktive Calcite-Server zu zählen, ohne Messdaten zu sammeln, sendet jeder Ser
 {"id":"123e4567-e89b-42d3-a456-426614174000"}
 ```
 
-Weitere Daten werden nicht gesendet. Dazu gehören Angaben zu Betriebssystem und Hardware, Spielerzahl und Spielernamen, Weltname, MOTD, Port und Adresse. Der Empfänger hat die HTTP-Zugriffsprotokollierung deaktiviert, entfernt Header mit weitergeleiteten IP-Adressen und speichert nur `(id, last_seen)`. So zählt er jeden Server, der innerhalb von 90 Minuten aktiv war, nur einmal.
+Weitere Daten werden nicht gesendet. Dazu gehören Angaben zu Betriebssystem und Hardware, Spielerzahl und Spielernamen, Weltname, MOTD, Port und Adresse. Der Empfänger hat die HTTP-Zugriffsprotokollierung deaktiviert, entfernt Header mit weitergeleiteten IP-Adressen und speichert nur `(id, last_seen)`. So zählt er jeden Server, der innerhalb von 90 Minuten aktiv war, nur einmal. Außerdem speichert er den Höchststand jedes Tages. Die [Startseite](https://calcitemc.com/de) zeigt beide Zahlen.
 
 Der Heartbeat läuft mit kurzen Zeitlimits auf einem Hintergrundthread. Ist der Server offline, bleibt ein Fehlschlag ohne Meldung. Bei `--replay` und in der Testumgebung ist der Heartbeat immer deaktiviert. Um ihn ganz abzuschalten, setze `heartbeat=false` in `calcite.properties`.
 

@@ -55,6 +55,8 @@ Jeder Aufruf, dem du eine Entität übergibst, kann auch mit `stale_handle` fehl
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Liest den Zustand der Entität wie oben beschrieben. | `stale_handle`, `out_of_region`. |
 | `entities_in_box(world, box)` | Liefert zuerst die Spieler in der Reihenfolge ihres Beitritts, dann alle übrigen Entitäten nach Entitäts-ID sortiert. | `out_of_region`, wenn mindestens ein Chunk des Bereichs außerhalb der Region liegt. `bad_argument` bei vertauschten Grenzen oder mehr als 1024 Chunks. |
+| `entity_filter(spec)` | Liefert den Filter für die Angaben in `spec`, einem NBT-Compound mit den optionalen Schlüsseln `types`, `type_tag` und `category`. Dasselbe `spec` ergibt immer denselben Filter. [`@entity_filter`](events.md#entity-filters) ruft die Funktion auf. | `bad_argument` bei einem unbekannten Schlüssel, einer unbekannten Kategorie oder einem Wert vom falschen Typ. `bad_layout`, wenn die Bytes kein NBT-Compound ergeben. `budget_exceeded` bei mehr als 64 Filtern in einem Plugin. `not_found` nach dem Laden für einen Filter, den das Plugin nie erstellt hat. |
+| `entity_matches(entity, filter)` | Gibt an, ob eine Entität, auch ein Spieler, einem Filter entspricht. | `bad_handle` oder `stale_handle` bei einem Filter, der nicht dem Plugin gehört. `out_of_region`. |
 | `entity_spawn(world, kind, at, nbt)` | Merkt wie `/summon` das Erzeugen einer Entität in dieser Region vor und gibt ihr Handle zurück. Für `nbt` übergibst du einen NBT-Compound mit Zusatzdaten oder lässt das Feld leer. | `denied`, wenn sich der Typ nicht beschwören lässt oder im Schwierigkeitsgrad „Friedlich“ unzulässig ist. `bad_argument` bei einer Position außerhalb der Welt oder wenn `nbt` den Schlüssel `Passengers` enthält. `out_of_region`. `wrong_phase` bei einem `mob_ai`-Aufruf sowie in einem `"player_death"`-Handler, wenn der Spieler während des Entitäts-Ticks stirbt. |
 | `entity_remove(entity)` | Entfernt eine Entität, ohne sie zu töten oder Gegenstände fallen zu lassen. | `denied` bei Spielern. `out_of_region`. |
 | `entity_teleport(entity, to)` | Teleportiert eine lokale Entität. Verlässt ein Spieler dabei die Region, erfolgt die Übergabe an der Synchronisationsbarriere. | `bad_argument` bei einer Position außerhalb der Welt oder einem nicht endlichen Winkel. `bad_handle` oder `stale_handle` für die Welt. `denied` in einem `"player_teleport"`-Handler. `out_of_region`. |
@@ -104,6 +106,43 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Das Plugin benötigt `events` und `world_write`. Am Rand einer Region kann der Suchbereich über die Regionsgrenze hinausragen. Dann schlägt `entities_in_box` mit `out_of_region` fehl.
 
+## Anweisungen an Mobs {#mob-orders}
+
+Ein Plugin kann einem Mob sagen, was er tun soll, ohne seine KI zu ersetzen. `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` und `mob_attack` funktionieren in Ereignissen, Aufgaben und Befehlen für jeden Mob der Region. Nötig sind die Berechtigung `providers` und ein Host ab 1.45. Dieses Plugin schickt Eisengolems einem Spieler hinterher, der einen anderen angreift:
+
+```calx
+import calcite.{AbiError, BlockBox, Entity, RegionCtx, RegistryEntry, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "golemguard", name: "Golem guard", version: "0.1.0", api: "1.45")
+pub struct GolemGuard {
+    attacked: Attacked
+}
+
+const PLAYER: u32 = 128
+
+// Iron golems within 16 blocks go after a player who hits another player. Ones a player built don't.
+@on("player_attack_entity")
+pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let hit = e.get<i64>("entity") else return
+    let victim = try ctx.entity_snapshot(Entity { raw: u64.wrap(hit) })
+    if victim.flags & PLAYER == 0 { return }
+    let world = World { raw: (try ctx.player_location(player)).world }
+    let (x, y, z) = (i32.saturate(victim.x), i32.saturate(victim.y), i32.saturate(victim.z))
+    let box = BlockBox { min_x: x - 16, min_y: y - 16, min_z: z - 16, max_x: x + 16, max_y: y + 16, max_z: z + 16 }
+    for near in try ctx.entities_in_box(world, box) {
+        if near.flags & PLAYER != 0 or try ctx.id_name(RegistryEntry { raw: near.kind }) != "minecraft:iron_golem" { continue }
+        try ctx.mob_set_target(Entity { raw: near.entity }, some(try ctx.player_entity(player)))
+    }
+}
+```
+
+Der Mob befolgt eine Anweisung einmal, bei seinem nächsten KI-Schritt. Seine eigenen KI-Ziele oder sein Brain laufen weiter und können Weg oder Angriffsziel danach ändern. Soll er dabei bleiben, gib die Anweisung erneut. Pro Art zählt die letzte Anweisung. Ersetzt oder umhüllt ein [`"mob_ai"`-Provider](providers.md#mob-ai) den Typ, haben Anweisungen aus seinem `act` Vorrang vor gleichartigen Anweisungen von hier.
+
+Eine Anweisung verfällt, wenn der Mob in seinem nächsten Zug keinen KI-Schritt ausführt, etwa mit `NoAI`, oder wenn sein Chunk keine Entitäten tickt. Solange `/tick freeze` aktiv ist, wartet sie. Was kein Mob ist, ergibt `unsupported`, ebenso ein Enderdrache und ein Mannequin. Ein Mob in einer anderen Region ergibt `out_of_region`. Welche Ziele ein Mob annimmt und was `mob_attack` treffen kann, ist wie bei der [Mob-KI](providers.md#mob-ai).
+
 ## Eigene Entitätstypen {#custom-entity-types}
 
 Entitäten eines Typs, den dein Plugin [registriert](registries.md), kannst du mit `entity_spawn` erzeugen. Mit `/summon` geht das ebenfalls, wenn für den Typ `summonable` gesetzt ist. Die Entität hat wie jede andere eine Position, eine Ausrichtung, Tags und weitere Eigenschaften. Ihre Größe legt der Typ fest, auch 0 × 0 ist möglich. Sie bleibt an Ort und Stelle, sofern der Typ keinen [`physics`-Callback](registries.md#callbacks) hat, der sie in jedem Tick bewegt. Beim Speichern bleiben alle Schlüssel erhalten, die der Server selbst nicht ausliest, etwa die deines Plugins. Ist das Plugin beim Laden des Chunks nicht geladen, verwirft der Server die gespeicherte Entität. So verfährt auch Vanilla mit unbekannten Entitätstypen.
@@ -128,7 +167,7 @@ pub struct Brute {
 }
 ```
 
-`/summon brutes:brute` erzeugt einen, `entity_spawn` ebenso. `mob` ist ab API 1.35 verfügbar. Ältere Server laden das Plugin weiterhin, ignorieren aber `mob` und erzeugen eine gewöhnliche Entität. Wenn dein Plugin damit nicht auskommt, prüfe beim Laden, ob `ctx.abi_version()` mindestens `0x10023` ist, also 1.35.
+`/summon brutes:brute` erzeugt einen, `entity_spawn` ebenso. `mob` ist ab API 1.48 verfügbar. Ältere Server laden das Plugin weiterhin, ignorieren aber `mob` und erzeugen eine gewöhnliche Entität. Wenn dein Plugin damit nicht auskommt, prüfe beim Laden, ob `ctx.abi_version()` mindestens `0x10030` ist, also 1.48.
 
 | Schlüssel in `mob` | Bedeutung |
 | --- | --- |

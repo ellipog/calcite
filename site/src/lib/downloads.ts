@@ -61,6 +61,12 @@ export function compareVersionsDesc(a: string, b: string): number {
 	return b.localeCompare(a);
 }
 
+/** The first Minecraft version with a page of its own. */
+const FIRST_VERSION_PAGE = '26.4.1';
+
+export const hasVersionPage = (version: string): boolean =>
+	/^[1-9]\d{0,2}\.(?:0|[1-9]\d{0,2})(?:\.[1-9]\d{0,2})?$/.test(version) && compareVersionsDesc(version, FIRST_VERSION_PAGE) <= 0;
+
 export function releaseDownloadBase(tag: string): string {
 	return `${SITE.github}/releases/download/${tag}/`;
 }
@@ -177,10 +183,14 @@ const DOWNLOAD_VERSION_SUPPORT: Readonly<Record<string, 'maintenance' | 'unsuppo
 	'26.3': 'unsupported',
 };
 
+/** How a version is updated, where `newest` is the newest one there are builds for. */
+export const versionSupport = (version: string, newest: string) => (version === newest ? 'current' : DOWNLOAD_VERSION_SUPPORT[version] ?? 'unsupported');
+
 export function downloadVersionOptions(lines: VersionLine[]) {
-	return [...lines].sort((a, b) => compareVersionsDesc(a.version, b.version)).map((line, i) => {
+	const sorted = [...lines].sort((a, b) => compareVersionsDesc(a.version, b.version));
+	return sorted.map((line) => {
 		const build = line.builds[0];
-		const support = i === 0 ? 'current' : DOWNLOAD_VERSION_SUPPORT[line.version] ?? 'unsupported';
+		const support = versionSupport(line.version, sorted[0].version);
 		return { tag: line.tag, version: line.version, updatedAt: build?.nightly?.built || build?.publishedAt || '', support } as const;
 	});
 }
@@ -333,8 +343,8 @@ export function startCommand(target: BuildTarget, archive = target.file, folder 
 /** The one-line installer for a system (site/install), or null where there isn't one. It takes the
  *  newest nightly, or with `stable` the newest stable release. */
 export function installCommand(target: BuildTarget, stable = false): string | null {
-	if (target.os === 'windows') return stable ? '& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release' : 'irm https://calcitemc.com/install.ps1 | iex';
-	if (target.os === 'linux') return `curl -fsSL https://calcitemc.com/install.sh | sh${stable ? ' -s -- --release' : ''}`;
+	if (target.os === 'windows') return `irm https://calcitemc.com/install${stable ? '-stable' : ''}.ps1 | iex`;
+	if (target.os === 'linux') return `curl -fsSL https://calcitemc.com/install${stable ? '-stable' : ''}.sh | sh`;
 	return null;
 }
 

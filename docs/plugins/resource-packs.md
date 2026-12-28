@@ -53,12 +53,13 @@ The [Pack links sample](../../plugins/samples/packlink/packlink.calx) publishes 
 | `PackSource.Folder(path)` | A folder there, which Calcite zips. Files and folders whose name starts with a dot are left out |
 | `PackSource.Zip(bytes)` | A finished zip the plugin has in memory |
 | `PackSource.Files(files)` | Files the plugin has in memory, each a path in the pack and its bytes, which Calcite zips |
+| `PackSource.Bundle(path)` | A finished zip that comes with the plugin: `PackSource.Bundle(String("lobby.zip"))` is `assets/lobby.zip` in its `.calcite` file. Put it right in `assets/`: what's in a folder there is offered to every player. Needs Calcite 1.2 |
 
 The work is done off the tick, and the [`@io`](async-io.md) callback runs once the pack is up. `r.pack` then has its SHA-1, its size and the path its address ends in. If it failed, `r.ok` is false and `r.error` says why. `r.pack_name` is the pack's name either way.
 
 - The name is the plugin's own: 1 to 64 of `a` to `z`, `0` to `9`, `_`, `-` and `.`. Two plugins can use the same name.
 - Publishing a name again replaces its pack once the new one is ready. If the new one fails, the old one stays up.
-- A pack can be 250 MiB. A plugin can have 128 packs, 1 GiB together.
+- A pack can be 250 MiB, or 128 MiB from the plugin's own `assets/`. A plugin can have 128 packs, 1 GiB together.
 - A browser saves the pack as `<name>.zip`. Give `file_name` to pick another name.
 - A plugin reload and a hot restart keep the packs. After an ordinary start, publish them again.
 

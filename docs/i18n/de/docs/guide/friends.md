@@ -1,11 +1,11 @@
 ---
-title: Mit Freunden spielen
-description: So treten andere deinem Server im selben Netzwerk oder über das Internet bei. Hier erfährst du auch, was du bei Verbindungsproblemen prüfen kannst.
+title: Minecraft-Server für Freunde
+description: Betreibe einen Minecraft-Server auf deinem eigenen Rechner und lass Freunde beitreten, im selben WLAN oder per Portfreigabe über das Internet. Hier steht auch, was du bei Verbindungsproblemen prüfst.
 ---
 
-# Mit Freunden spielen
+# Minecraft-Server für Freunde
 
-Läuft der Server auf deinem eigenen Rechner, erreichst du ihn dort unter `localhost`. Andere brauchen seine Adresse. Außerdem müssen Firewall und Router die Verbindung zulassen. Alle brauchen Minecraft: Java Edition in der Version, die der Server beim Start anzeigt. Hast du für `server-port` einen anderen Port als 25565 eingestellt, verwende ihn bei den folgenden Schritten und hänge ihn an die Adresse an, etwa `192.168.1.20:25570`.
+Du kannst einen Minecraft-Server auf deinem eigenen Rechner betreiben und mit Freunden darauf spielen. Wie du ihn installierst, steht unter [Erste Schritte](start.md). Läuft der Server auf deinem eigenen Rechner, erreichst du ihn dort unter `localhost`. Andere brauchen seine Adresse. Außerdem müssen Firewall und Router die Verbindung zulassen. Alle brauchen Minecraft: Java Edition in der Version, die der Server beim Start anzeigt. Hast du für `server-port` einen anderen Port als 25565 eingestellt, verwende ihn bei den folgenden Schritten und hänge ihn an die Adresse an, etwa `192.168.1.20:25570`.
 
 ## Im selben Netzwerk {#on-the-same-network}
 

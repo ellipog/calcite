@@ -274,7 +274,7 @@ Resultat: `u32`. Blokktilstandens ID ved kjøring.
 
 ## blocks_transform
 
-Speil en boks med blokktilstander, og roter den deretter. Posisjoner og tilstander følger strukturplasseringen i vanilla. Blokkene til en plugin roteres slik definisjonene deres sier, eller blir som de er. Ingen blokker leses eller skrives. Bufferen inneholder verken data for blokkentiteter eller entiteter. Gir `wrong_phase` uten regionens aktive register og `bad_argument` for en ugyldig boks, bufferlengde, tilstands-ID, speiling eller rotasjon.
+Speilvender et område med blokktilstander og roterer det deretter. Posisjoner og tilstander følger reglene for plassering av strukturer i vanilla, som ikke har noe opp ned. Når den snus, bytter en tilstand topp og bunn, gulv og tak, og opp og ned der blokken har begge, og andre forblir som de er. Blokkene til en plugin roteres slik definisjonene deres sier, eller blir som de er. Ingen blokker leses eller skrives. Bufferen inneholder verken data om blokkentiteter eller entiteter. Gir `wrong_phase` hvis regionens aktive register er utilgjengelig og `bad_argument` ved ugyldig område, bufferlengde, tilstands-ID, speilvending eller rotasjon.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -291,7 +291,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 | `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | Speilvendingen som utføres først. |
 | `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | Rotasjonen etter speilvendingen. |
 
-Resultat: `bytes`. Samme format for `blocks_write`, fra det nye hjørnet med lavest koordinater. En kvart omdreining bytter lengdene langs X og Z. Y er uendret.
+Resultat: `bytes`. Samme format for `blocks_write`, fra det nye hjørnet med lavest koordinater. En kvart omdreining bytter lengdene langs X og Z. Lengden i Y er uendret.
 
 ## break_blocks_as_player
 
@@ -353,3 +353,40 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 | `state` | `u32` | Blokktilstandens kjøretids-ID. |
 
 Returnerer 0 når kallet lykkes.
+
+## block_info
+
+Hvordan en blokktilstand er, enten den er vanillas eller en plugins: blokken, hardheten, lyset, væsken, hvordan den brenner og mer. Kallet trenger ingen verden, og svaret for en tilstand er det samme så lenge serveren kjører. Gir `bad_argument` for et tall som ikke er en tilstand, og `wrong_phase` ved innlasting, før alle egendefinerte blokker er på plass, og i et lagringskall eller i `init` eller `shutdown` hos en leverandør for verdensgenerering.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 435 | 1.39 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `state` | `u32` | Blokktilstandens kjøretids-ID. |
+
+Resultat: [`layout:BlockInfo`](types.md#blockinfo). Hvordan den er.
+
+## block_shape
+
+Boksene som utgjør formen til en blokktilstand, uten tanke på noen entitet og før den forskyves etter plasseringen. I verdenen kan den være annerledes: blomster, bambus, spiss dryppstein og noen få andre står litt ute av midten, stillaser og puddersnø avhenger av hvem som spør, og en åpen shulkerboks og et stempel i bevegelse av blokkentiteten. Gir `bad_argument` for et tall som ikke er en tilstand eller en `BlockShapeKind`, og `wrong_phase` der `block_info` gjør det.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 436 | 1.39 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `state` | `u32` | Blokktilstandens kjøretids-ID. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Hvilken form. |
+
+Resultat: `bytes`. 48 byte per boks: X, Y og Z for det minste hjørnet og så for det største, som `f64` i little-endian-format, i blokker fra blokkens minste hjørne. Ingenting for en tom form. En boks kan gå utenfor blokken, slik kollisjonen til et gjerde gjør.

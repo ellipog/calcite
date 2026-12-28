@@ -25,7 +25,7 @@ int32_t calcite_v1_resource_pack_publish(uint64_t ctx, const uint8_t* name_ptr, 
 | --- | --- | --- |
 | `name` | `str` | Der interne Paketname des Plugins muss 1 bis 64 Zeichen aus `a` bis `z`, `0` bis `9`, `_`, `-` und `.` enthalten. Andernfalls wird `bad_argument` zurückgegeben. |
 | `source` | [`enum:PackSource`](types.md#packsource) | Die Quelle des Pakets. |
-| `data` | `bytes` | Für `file` und `folder` der UTF-8-Pfad relativ zu `plugins/<id>/files/`, für `zip` das ZIP-Archiv und für `entries` das Compound. |
+| `data` | `bytes` | Für `file` und `folder` der UTF-8-Pfad relativ zu `plugins/<id>/files/`, für `bundle` relativ zu `assets/`, für `zip` das ZIP-Archiv und für `entries` das Compound. |
 | `file_name` | `str` | Der Dateiname, unter dem der Browser das Paket speichert, oder ein leerer Wert für `<name>.zip`. Alle Zeichen außer ASCII-Buchstaben, Ziffern, Leerzeichen und `._-()+` werden durch `_` ersetzt. |
 | `callback` | `u32` | Die Callback-Nummer, die `on_call` des Plugins nach Abschluss erhält. `async_result` liefert dann ein unbenanntes NBT-Compound mit `ok` und `name`, gefolgt von `sha1` (String, hexadezimal in Kleinbuchstaben), `size` (Long) und `path` (String, `/<sha1>.zip`) oder von `error`. |
 

@@ -64,8 +64,9 @@ pub const CAN_EXPIRE_IF_UNLOADED: i32 = 16
 
 /// The ticket types, in the order vanilla registers them in `minecraft:ticket_type`, then
 /// Calcite's own, which vanilla's registry hasn't: `pregen`, which holds a chunk being
-/// pregenerated until it's full (CAL-71, D275), and `far_view`, for light outside the player
-/// ticket tracker (CAL-2095).
+/// pregenerated until it's full (CAL-71, D275), `far_view`, for light outside the player
+/// ticket tracker (CAL-2095), and `portal_ahead`, for what a player standing in a nether portal
+/// comes to on the other side.
 pub enum TicketType: u8 {
     PlayerSpawn
     SpawnSearch
@@ -79,6 +80,7 @@ pub enum TicketType: u8 {
     Pregen
     FarView
     PluginTerrain
+    PortalAhead
 }
 
 impl TicketType {
@@ -97,6 +99,7 @@ impl TicketType {
             Pregen => "pregen",
             FarView => "far_view",
             PluginTerrain => "plugin_terrain",
+            PortalAhead => "portal_ahead",
         }
     }
 
@@ -108,6 +111,7 @@ impl TicketType {
             Portal => 300,
             EnderPearl => 40,
             Unknown => 1,
+            PortalAhead => 40,
             _ => 0,
         }
     }
@@ -127,12 +131,16 @@ impl TicketType {
             Pregen => LOADING,
             FarView => LOADING,
             PluginTerrain => LOADING,
+            PortalAhead => LOADING,
         }
     }
 
     /// Vanilla tickets use `minecraft:` and loading extensions use `calcite:`.
     pub fn id(self) -> String {
-        return if self == TicketType.Pregen or self == TicketType.FarView or self == TicketType.PluginTerrain { "calcite:{self.name()}" } else { "minecraft:{self.name()}" }
+        return match self {
+            Pregen | FarView | PluginTerrain | PortalAhead => "calcite:{self.name()}",
+            _ => "minecraft:{self.name()}",
+        }
     }
 
     /// Whether its tickets are saved with the dimension.
@@ -392,6 +400,32 @@ impl TicketSlot {
         } else if let ex = mut self.extra {
             ex.value.truncate(new_len - 3usize)
         }
+    }
+
+    // A temporary chunk read appended to one of the inline slots. If it is
+    // the only timer, no other ticket can expire or ask a holder whether it
+    // may run down. Return whether to keep the slot on the timed list, or
+    // none when the full purge must decide.
+    fn purge_read(mut self, graph: bool) -> bool? {
+        if self.timed != 1u16 or self.len == 0u16 or self.len > 3u16 {
+            return none
+        }
+        let last = usize(self.len) - 1usize
+        let t = self.get(last)
+        if t.kind != TicketType.Unknown { return none }
+        if t.ticks_left > 0 {
+            self.dec_ticks_left(last)
+            return some(true)
+        }
+        // Unknown affects loading alone. Only a graph tracker can omit the
+        // notification if another ticket keeps the same or a lower level.
+        if graph and last > 0usize and t.ticks_left == 0 and self.t0.kind.loads() and self.t0.level <= t.level {
+            self.truncate(last)
+            self.timed = 0u16
+            self.in_timed = false
+            return some(false)
+        }
+        return none
     }
 
     fn to_list(self) -> List<Ticket> {
@@ -1227,6 +1261,10 @@ impl TicketStorage {
                     } else if slot.timed == 0u16 {
                         slot.in_timed = false
                         slot.last_purge_gen = pgen
+                    } else if let keep = slot.purge_read(graph_tracker) {
+                        slot.last_purge_gen = pgen
+                        keep_in_list = keep
+                        if not keep { timed_out_fast += 1 }
                     } else {
                         slot.last_purge_gen = pgen
                         let n = slot.count()
