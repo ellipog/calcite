@@ -398,6 +398,43 @@ Tak lub nie to 1 lub 0. Inny byt to w czynności jego uchwyt lub 0, jeśli żade
 | Oka Endera | `eye_ticks`, czyli jak długo leci. `drops_item`, czyli czy spada jako przedmiot. `target_at`, trzy wartości double, czyli dokąd leci. |
 | Trójzęby | `loyalty` i `glint`. |
 
+## Polecenia dla mobów {#mob-orders}
+
+Wtyczka może powiedzieć mobowi, co ma zrobić, bez zastępowania jego sztucznej inteligencji. Funkcje `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` i `mob_attack` działają w zdarzeniach, zadaniach i poleceniach serwera dla dowolnego moba w regionie. Wymagają uprawnienia `providers` i hosta w wersji co najmniej 1.45. Ta wtyczka wysyła żelazne golemy za graczem, który zaatakował innego gracza:
+
+```calx
+import calcite.{AbiError, BlockBox, Entity, RegionCtx, RegistryEntry, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "golemguard", name: "Golem guard", version: "0.1.0", api: "1.45")
+pub struct GolemGuard {
+    attacked: Attacked
+}
+
+const PLAYER: u32 = 128
+
+// Iron golems within 16 blocks go after a player who hits another player. Ones a player built don't.
+@on("player_attack_entity")
+pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let hit = e.get<i64>("entity") else return
+    let victim = try ctx.entity_snapshot(Entity { raw: u64.wrap(hit) })
+    if victim.flags & PLAYER == 0 { return }
+    let world = World { raw: (try ctx.player_location(player)).world }
+    let (x, y, z) = (i32.saturate(victim.x), i32.saturate(victim.y), i32.saturate(victim.z))
+    let box = BlockBox { min_x: x - 16, min_y: y - 16, min_z: z - 16, max_x: x + 16, max_y: y + 16, max_z: z + 16 }
+    for near in try ctx.entities_in_box(world, box) {
+        if near.flags & PLAYER != 0 or try ctx.id_name(RegistryEntry { raw: near.kind }) != "minecraft:iron_golem" { continue }
+        try ctx.mob_set_target(Entity { raw: near.entity }, some(try ctx.player_entity(player)))
+    }
+}
+```
+
+Mob wykonuje polecenie raz, gdy następnym razem podejmuje decyzje. Jego własne cele lub Brain działają dalej i mogą potem zmienić ścieżkę albo cel ataku, więc wydaj polecenie ponownie, jeśli mob ma się go trzymać. Liczy się ostatnie polecenie każdego rodzaju. Jeśli [dostawca `"mob_ai"`](providers.md#mob-ai) zastępuje lub opakowuje dany typ, polecenia z jego `act` mają pierwszeństwo przed poleceniem tego samego rodzaju wydanym tutaj.
+
+Polecenie przepada, jeśli mob w swojej następnej turze nie podejmuje decyzji, np. z `NoAI`, lub jeśli jego chunk nie aktualizuje bytów. Czeka, dopóki działa `/tick freeze`. Byt, który nie jest mobem, zwraca `unsupported`, podobnie jak smok Endu i manekin. Mob w innym regionie zwraca `out_of_region`. To, jakie cele mob przyjmuje i co może trafić `mob_attack`, opisuje sekcja [Sztuczna inteligencja mobów](providers.md#mob-ai).
+
 ## Własne typy bytów {#custom-entity-types}
 
 Gdy wtyczka [zarejestruje](registries.md) własny typ bytu, możesz przywoływać byty tego typu funkcją `entity_spawn`. Możesz też użyć polecenia `/summon`, jeśli typ ma ustawioną flagę `summonable`. Taki byt ma położenie, orientację, tagi i wszystkie pozostałe właściwości wspólne dla bytów. Jego rozmiar zależy od typu i może wynosić nawet 0 × 0. Byt pozostaje w miejscu, chyba że jego typ ma [funkcję zwrotną `physics`](registries.md#callbacks), która porusza nim w każdym ticku. Przy zapisie zachowuje wszystkie klucze, których serwer nie odczytuje, w tym klucze wtyczki. Jeśli podczas wczytywania chunka wtyczka nie jest załadowana, serwer pomija zapisany byt, tak jak standardowy Minecraft pomija byty nieznanego typu.

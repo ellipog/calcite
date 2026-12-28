@@ -522,7 +522,7 @@ import world.brain_dump.{Names, brain_dump, held_ids}
 import world.made_goals.{made_goal}
 import world.goal_names.{debug_goals, edit_name}
 import world.goals.{Bred, GoalSelector, GoalTable, Grazed, HeldGoal, PluginGoal, sees as line_of_sight}
-import world.mob.{GOAL_PHASE_START, GoalAnswer, GoalCalls, MobAct, data_of, dye_name}
+import world.mob.{GOAL_PHASE_START, GoalAnswer, GoalCalls, takes_orders, follows_paths, MobAct, data_of, dye_name}
 import world.mob.{TARGET_ATTACKED_IT, TARGET_ATTACKED_KIN, TARGET_ATTACKED_OWNER, TARGET_COLLIDED, TARGET_OF_OWNER, TARGET_OF_VILLAGE, TARGET_REINFORCED, TargetAsk}
 import world.enchanting_table.{bookshelves, enchantable, enchanted_with, table_offers, table_picks}
 import world.anvil.{Anvil, anvil_result, remove_component_named, repairs, valid_name}
@@ -3755,10 +3755,25 @@ fn interaction_event_entity(es: LevelEntities, dim: usize, world: u64, id: i32, 
     let owner = if let (dragon, _) = es.list.part_of(id) { dragon } else { id }
     let (x, z) = es.list.entity_chunk(owner) ?? (i32.saturate(body.x.floor()) >> 4, i32.saturate(body.z.floor()) >> 4)
     let region = if let o = owners { o.value.of(dim, x, z) } else { GLOBAL }
+    let snapshot = EntitySnapshot {
+        entity: mob_handle(id), kind: entry_handle(REGISTRY_ENTITY_TYPE, kind).raw,
+        uuid_most: u64.wrap(body.uuid.0), uuid_least: u64.wrap(body.uuid.1),
+        x: body.x, y: body.y, z: body.z, vx: body.vx, vy: body.vy, vz: body.vz,
+        yaw: body.y_rot, pitch: body.x_rot, health: health ?? 0.0f32,
+        flags: entity_snapshot_flags(health != none, body.on_ground, on_fire, shared),
+    }
+    return seen_in_event(snapshot, world, region, es.list.mob_sight(id))
+}
+
+fn seen_in_event(snapshot: EntitySnapshot, world: u64, region: u32, sight: MobSight?) -> EventEntity {
     return EventEntity {
-        snapshot: entity_snapshot(id, entry_handle(REGISTRY_ENTITY_TYPE, kind).raw, body, health, on_fire, shared),
+        snapshot: snapshot,
         world: world, region: region,
-        owned: if let mob = es.list.mob_sight(id) { mob.owned } else { false },
+        owned: if let mob = sight { mob.owned } else { false },
+        mob: sight != none,
+        walks: if let mob = sight { follows_paths(mob.species) } else { false },
+        follows_orders: if let mob = sight { takes_orders(mob.species) } else { false },
+        strikes: if let mob = sight { mob.strikes } else { false },
     }
 }
 
@@ -3831,19 +3846,20 @@ fn nbt_of_mob_at(addr: u64) -> EntityNbtRead {
 }
 
 // The mob `victim` of the level `d`, whose world's handle is `world`, as an event's handler reads it
-// while it's out of its level's list, `owned` where someone's tamed it (CAL-2822).
-fn lent_event_entity(victim: Victim, owned: bool, d: usize, world: u64, owners: Shared<Owners>?) -> EventEntity {
+// while it's out of its level's list, with the same order checks as a mob in the list (CAL-2822).
+fn lent_event_entity(victim: Victim, sight: MobSight?, d: usize, world: u64, owners: Shared<Owners>?) -> EventEntity {
     let region = if let o = owners { o.value.of(d, mth_floor(victim.x) >> 4, mth_floor(victim.z) >> 4) } else { GLOBAL }
-    return EventEntity { snapshot: victim_snapshot(victim, mob_handle(victim.id), entry_handle(REGISTRY_ENTITY_TYPE, victim.kind).raw), region: region, world: world, owned: owned }
+    let snapshot = victim_snapshot(victim, mob_handle(victim.id), entry_handle(REGISTRY_ENTITY_TYPE, victim.kind).raw)
+    return seen_in_event(snapshot, world, region, sight)
 }
 
 // A mob or armor stand out of its level's list while it hurts a player, `hurt_player_by`, or taken for
 // gone there, as a creeper going off is, so plugins asked about the hurt can read what caused it
-// (CAL-2822): what they see of it, whether someone's tamed it, and where it is, `Mob.address`, 0 where
+// (CAL-2822): what they see of it, its mob traits, and where it is, `Mob.address`, 0 where
 // its NBT isn't at hand.
 struct Striker {
     seen: Victim
-    owned: bool = false
+    sight: MobSight? = none
     at: u64 = 0
 }
 
@@ -5198,13 +5214,13 @@ fn turn_asked(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: 
     let world = frame.worlds.value[d].0
     let (cx, cz) = (mth_floor(victim.x) >> 4, mth_floor(victim.z) >> 4)
     let owners = lent_chunks(frame.owners.copy(), d, [(cx, cz)])
-    var owned = false
+    var sight: MobSight? = none
     if mob != 0 {
         let whole = unsafe { mob_at(mob) }
-        owned = whole.value.pet_owner() != none
+        sight = some(sight_of(whole.value))
         unsafe { _ = whole.into_ptr() }
     }
-    let subject = lent_event_entity(victim, owned, d, world, owners.copy())
+    let subject = lent_event_entity(victim, sight, d, world, owners.copy())
     // A plugin whose calls run in the server scope reads the other worlds too, whose levels and entities
     // are in place while this one's are out.
     var levels = LentLevels { at: here, count: 1, first: d }
@@ -14001,6 +14017,8 @@ pub struct Network {
     empty_ticks: i32 = 0
     // Whether the pause that's on has had a batch of the rescue journal since the last save (CAL-3520).
     pause_batched: bool = false
+    // Whether that batch went without entity chunks whose read was still out (CAL-3545).
+    pause_unread: bool = false
     player_info_in: i32 = 0
     fill_unoptimized_for_test: bool = false
     fill_nav_calls_for_test: u32 = 0
@@ -16280,6 +16298,24 @@ impl Network {
         self.ask_arrived()
         self.entities_wait()
         for d in self.all_levels() { _ = self.take_in_entities(d) }
+        let owed = self.pause_unread
+        self.note_pause_unread()
+        // What was owed a batch is in now, and not every caller goes on to make one (CAL-3545).
+        if owed and not self.pause_unread { self.pause_batched = false }
+    }
+
+    // Notes whether entity chunks were asked for that a save in a pause goes without: what a slow disk reads
+    // too late for it is in the batch after, `paused` (CAL-3545).
+    fn note_pause_unread(mut self) {
+        var unread = false
+        for d in self.all_levels() {
+            if d >= self.entities.len() { continue }
+            if let held = self.entities[d] {
+                let es = held.value else panic("empty es")
+                unread = unread or es.reading > 0 or not es.inbox.is_empty()
+            }
+        }
+        self.pause_unread = unread and not self.world.settings.rig_gate
     }
 
     // Whether an entity came into a chunk of the level `d` since the last batch whose own entities are asked
@@ -20794,6 +20830,8 @@ impl Network {
         // none by itself, and may not even tick, so this save makes it (CAL-3507, CAL-3512).
         if flush or self.pausing() {
             if self.journal_every > 0 { self.journal_now() }
+            // A flush waits for its reads by itself, though not for ever either (CAL-3545).
+            if flush { self.note_pause_unread() }
         } else {
             // Something may pause it before its next tick, or have it paused again (CAL-3520).
             self.pause_batched = false
@@ -22792,7 +22830,7 @@ impl Network {
             return false
         }
         // The next tick makes a batch of the rescue journal, which the last save waits for (CAL-3520).
-        if not self.pause_batched { return false }
+        if not self.pause_batched or self.pause_unread { return false }
         if self.stopping() or self.stop_queued() or self.restart_in_progress() or self.link.replaying() or not self.downloads.is_empty() {
             return false
         }
@@ -25724,10 +25762,12 @@ impl Network {
             self.trim_alloc_now()
             self.profiler.part(STEP_ALLOC_TRIM)
             self.profiler.add_phase_since(PHASE_PERSISTENCE, save_0)
-        } else if not self.pause_batched {
+        } else if not self.pause_batched or self.pause_came() {
             // The time was set to less than the server's been empty for, which pauses it with no autosave, as
             // in vanilla. What the last save handed over still waits for a batch, and none follows (CAL-3520).
             // A replay has no journal, but has to read the same (CAL-3074).
+            // Or the last batch went without a chunk whose read has come in since. An entity that came into
+            // that one is in neither chunk on the disk till this batch (CAL-3545).
             let batch_0 = self.profiler.clock_ns()
             self.profiler.parts()
             self.read_before_pause()
@@ -25737,6 +25777,13 @@ impl Network {
         }
         self.pause_batched = true
         return true
+    }
+
+    // Whether what the pause's last batch went without has been read since, looked at without waiting for it.
+    fn pause_came(mut self) -> bool {
+        if not self.pause_unread { return false }
+        self.entities_wait_for(0)
+        return not self.entity_reads_out()
     }
 
     fn nobody_here(self) -> bool {
@@ -47469,7 +47516,7 @@ impl Network {
         // skip other dimensions, as for region commands and player moves.
         let world = if event == EVENT_ITEM_PICKUP { self.plugin_world_handle(player_dim) } else { 0 }
         var entities = self.lend_region_entities(worlds.copy(), snapshot.copy(), world)
-        if let s = striker { entities.striker = some((lent_event_entity(s.seen, s.owned, player_dim, self.plugin_world_handle(player_dim), snapshot.copy()), player_dim, s.at)) }
+        if let s = striker { entities.striker = some((lent_event_entity(s.seen, s.sight, player_dim, self.plugin_world_handle(player_dim), snapshot.copy()), player_dim, s.at)) }
         let draws: EntityDraws? = if defers_writes(event) and event != EVENT_ENTITY_DAMAGE and self.ticking_entities { none } else { some(self.lend_draws()) }
         // No chunk can load in the middle of an entity's tick, or while what hit the player is out of its
         // level's list.
@@ -53874,7 +53921,17 @@ impl Network {
 
     fn plugin_mob_entity_order(mut self, d: usize, id: i32, order: MobOrder) {
         if self.entities[d]!.value!.list.is_mob(id) {
-            self.mob_orders_now(d, id, [order.copy()])
+            if order.at_once() {
+                self.mob_orders_now(d, id, [order.copy()])
+                return
+            }
+            // The rest it follows as it next thinks, the way it follows those of its type's
+            // `mob_ai`. One in a chunk that doesn't tick wouldn't until some later day.
+            let (x, _, z) = self.entities[d]!.value!.list.place(id) ?? (0.0, 0.0, 0.0)
+            if not self.levels[d].ticks_entities(mth_floor(x) >> 4, mth_floor(z) >> 4) { return }
+            if let cx_eb = mut self.entities[d] {
+                if let all = mut cx_eb.value { all.list.add_order(id, order.copy()) }
+            }
             return
         }
         match order {
@@ -177409,7 +177466,7 @@ impl Network {
     // asked about that, where any are; it must stay where it is till then (CAL-2822).
     fn striker_of(self, mob: Mob) -> Striker? {
         if not self.plugins_listen(EVENT_ENTITY_DAMAGE) and not self.plugins_listen(EVENT_ENTITY_KNOCKBACK) and not self.plugins_listen(EVENT_PLAYER_EFFECT_GIVE) { return none }
-        return some(Striker { seen: mob.living.victim(), owned: mob.pet_owner() != none, at: mob.address() })
+        return some(Striker { seen: mob.living.victim(), sight: some(sight_of(mob)), at: mob.address() })
     }
 
     // The mob `id` of the level `d` as it goes off, a creeper or a sulfur cube, for plugins to read as a

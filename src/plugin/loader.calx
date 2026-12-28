@@ -2134,13 +2134,13 @@ impl TerrainWorker {
         return (out, self.host.take_logs())
     }
 
-    fn run_native(mut self, handler: str, state: u64, token: u64, len: u32, init_clock: u64 = 0) -> Outcome {
+    fn run_native(mut self, handler: str, state: u64, token: u64, len: u32, clock: u64 = 0) -> Outcome {
         let (setter, entry) = self.native_call()
         let target = self.claim.raw
         let at = unsafe { u64(self.table.as_ptr().addr()) }
         return self.guard.run(handler, Budget.Worldgen, true, || {
             if set_table(setter, at) == 0 { STATUS_STALE_HANDLE } else { run_call(entry, token, CALL_KIND_PROVIDER, target, len) }
-        }, state, service_clock: init_clock)
+        }, state, service_clock: clock)
     }
     // A WASM plugin's stores, none for a native plugin's stage.
     fn stores(self) -> WasmStores? {
@@ -2185,6 +2185,9 @@ impl TerrainWorker {
         let handler = "feature.place"
         var bindings = self.bindings.copy()
         bindings.feature_site = site
+        var cells: [u64; 5] = [0; 5]
+        let clock = unsafe { u64(cells.as_mut_ptr().addr()) }
+        bindings.folder_clock = clock
         let state = self.host.attach(bindings)
         let len = u32.wrap(input.len())
         let token = self.host.begin_worker(SCOPE_WORLDGEN, input, self.account.next_invocation()).raw
@@ -2192,7 +2195,7 @@ impl TerrainWorker {
             match stores.take() {
                 ok(some(inst)) => {
                     var ready = inst
-                    let called = wasm_worker_call(mut self.guard, self.host.wasm_host(), mut ready, state, token, self.claim.raw, len, String(handler))
+                    let called = wasm_worker_call_with_clock(mut self.guard, self.host.wasm_host(), mut ready, state, token, self.claim.raw, len, String(handler), clock)
                     stores.give(ready)
                     called
                 },
@@ -2203,7 +2206,7 @@ impl TerrainWorker {
                 err(e) => unmade_store(mut self.guard, e),
             }
         } else {
-            self.run_native(handler, state, token, len)
+            self.run_native(handler, state, token, len, clock)
         }
         self.host.end()
         return (out, self.host.take_logs())
@@ -2213,12 +2216,16 @@ impl TerrainWorker {
         if self.stopped() { fail STATUS_STALE_HANDLE }
         let serial = self.account.next_invocation()
         var reserved: WasmInstance? = none
-        let (out, logs) = try self.run_ready(x, z, states, mut chunk, serial, mut reserved)
+        var cells: [u64; 5] = [0; 5]
+        let clock = unsafe { u64(cells.as_mut_ptr().addr()) }
+        let (out, logs) = try self.run_ready(x, z, states, mut chunk, serial, mut reserved, clock)
         if out.fault == none and out.code() >= 0 and self.stopped() { fail STATUS_STALE_HANDLE }
         return (out, logs)
     }
 
-    fn run_ready(mut self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, serial: u64, reserved: mut WasmInstance?, init_clock: u64 = 0) -> (Outcome, List<LogLine>) ! i32 {
+    // `clock` is a service clock's five cells. The time of a wrapped provider's `init` is kept off it,
+    // and that of making the block tables (CAL-3562).
+    fn run_ready(mut self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, serial: u64, reserved: mut WasmInstance?, clock: u64) -> (Outcome, List<LogLine>) ! i32 {
         var info = self.info
         info.chunk_x = x
         info.chunk_z = z
@@ -2228,6 +2235,7 @@ impl TerrainWorker {
         generation.seed_stage(self.seed, self.guard.id)
         bindings.generation = some(Shared(generation))
         bindings.worldgen_raw_seed = some(self.seed)
+        bindings.folder_clock = clock
         let target = self.claim.raw
         let state = self.host.attach(bindings)
         var input = List<u8>()
@@ -2236,13 +2244,13 @@ impl TerrainWorker {
         let len = u32.wrap(input.len())
         let token = self.host.begin_worker(SCOPE_WORLDGEN, input, serial).raw
         var out = if let inst = mut reserved {
-            wasm_worker_call_with_clock(mut self.guard, self.host.wasm_host(), mut inst, state, token, target, len, String("worldgen.stage"), init_clock)
+            wasm_worker_call_with_clock(mut self.guard, self.host.wasm_host(), mut inst, state, token, target, len, String("worldgen.stage"), clock)
         } else if let stores = self.stores() {
             let api = self.host.wasm_host()
             match stores.take() {
                 ok(some(inst)) => {
                     var ready = inst
-                    let called = wasm_worker_call(mut self.guard, api, mut ready, state, token, target, len, String("worldgen.stage"))
+                    let called = wasm_worker_call_with_clock(mut self.guard, api, mut ready, state, token, target, len, String("worldgen.stage"), clock)
                     stores.give(ready)
                     called
                 },
@@ -2256,7 +2264,7 @@ impl TerrainWorker {
                 },
             }
         } else {
-            self.run_native("worldgen.stage", state, token, len, init_clock)
+            self.run_native("worldgen.stage", state, token, len, clock)
         }
         if out.fault == none and out.code() >= 0 and info.stage == WORLDGEN_STAGE_STRUCTURE_STARTS {
             out.output = self.host.output()
@@ -10905,7 +10913,7 @@ fn wasm_worker_call(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstanc
     return wasm_worker_call_with_clock(mut guard, api, mut inst, state, token, target, bytes, handler, 0)
 }
 
-fn wasm_worker_call_with_clock(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstance, state: u64, token: u64, target: u64, bytes: u32, handler: String, init_clock: u64) -> Outcome {
+fn wasm_worker_call_with_clock(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstance, state: u64, token: u64, target: u64, bytes: u32, handler: String, clock: u64) -> Outcome {
     let ms = guard.call_ms(Budget.Worldgen)
     if ms <= 0 {
         return Outcome { status: none, fault: none, micros: 0 }
@@ -10914,8 +10922,8 @@ fn wasm_worker_call_with_clock(guard: mut Guard, api: own dyn HostV1, inst: mut 
     // On the guard's clock, as a native stage's call is, judged on the thread's CPU time
     // (CAL-1967).
     let start = guard.begin_call(Budget.Worldgen)
-    let nested = clock_ns(init_clock)
-    let cpu_clock = fault_cpu_clock(init_clock)
+    let nested = clock_ns(clock)
+    let cpu_clock = fault_cpu_clock(clock)
     let cpu_before = clock_ns(cpu_clock)
     var host: (dyn HostV1)? = some(api)
     var returned: i32? = none
@@ -10929,7 +10937,7 @@ fn wasm_worker_call_with_clock(guard: mut Guard, api: own dyn HostV1, inst: mut 
     }
     inst.time_by_fuel(forced != none, fuel)
     inst.over_after(guard.call_limits(Budget.Worldgen, ms).1)
-    inst.excluded_time(init_clock, cpu_clock)
+    inst.excluded_time(clock, cpu_clock)
     var epoch = false
     match inst.call_export(mut host, EXPORT_ON_CALL, [token, u64(CALL_KIND_PROVIDER), target, u64(bytes)], u32.wrap(ms)) {
         ok(status) => returned = some(status),
@@ -10943,7 +10951,7 @@ fn wasm_worker_call_with_clock(guard: mut Guard, api: own dyn HostV1, inst: mut 
     inst.excluded_time(0, 0)
     guard.end_call()
     let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
-    let ns = own_ns(guard.took(start), init_clock, nested)
+    let ns = own_ns(guard.took(start), clock, nested)
     pop_context()
     var out = guard.settle(handler, Budget.Worldgen, true, ms, returned, stop, ns, some(start), epoch: epoch, excluded_cpu: clock_ns(cpu_clock).saturating_sub(cpu_before))
     if out.fault == none and out.code() >= 0 { out.effects = effects }
