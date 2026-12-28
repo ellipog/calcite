@@ -10,7 +10,8 @@
 /// `suggest: "ask_server"` for an argument the plugin completes; `optional_from`, the first argument
 /// that may be left out (-1 for none); `permission`, its node; `scope`, `region` for a command
 /// players run in their region, or `global` for one the console and RCON run too; `replace`, to
-/// take a name vanilla has; `alias`, for a name that's only another one of a command; and `namespace`,
+/// take a name vanilla has; `alias`, for a name that's only another one of a command; `qualified_only`,
+/// for one that has no bare name, which with `replace` vanilla's hasn't then either; and `namespace`,
 /// what goes before the name in place of the plugin's ID.
 ///
 /// Each command is reachable as `<plugin>:<name>`, and as `<name>` where none of vanilla, Calcite
@@ -87,6 +88,9 @@ pub struct CommandSpec {
     pub blocks: bool = false
     /// Whether its name is only another name of a command, which one that's called that takes from it.
     pub alias: bool = false
+    /// Whether it only goes by `<plugin>:<name>`, and `<name>` is whoever's else it is, or nobody's. With
+    /// `replace` or `replace_calcite` the server's own hasn't got it either.
+    pub qualified_only: bool = false
     /// What goes before its name, `shop` in `/shop:balance`, or empty for the plugin's ID.
     pub namespace: String = String()
 }
@@ -147,6 +151,20 @@ fn root_command(t: Tree, name: String, replaced: Map<usize, usize>) -> usize? {
         }
     }
     return none
+}
+
+// Whether a command may take its name from the server's own at the node `theirs`. Calcite's come after vanilla's.
+fn takes(spec: CommandSpec, theirs: usize) -> bool {
+    return if theirs >= NODES { spec.replace_calcite } else { spec.replace }
+}
+
+// Leaves the server's own command at the node `theirs` only `minecraft:<name>`, or `calcite:<name>`.
+fn give_way(t: mut Tree, theirs: usize, replaced: mut Map<usize, usize>) {
+    var moved = t.nodes[theirs].copy()
+    moved.name = "{if theirs >= NODES { "calcite" } else { "minecraft" }}:{t.nodes[theirs].name}"
+    // Only a projected tree has it, in the other's place.
+    replaced.insert(theirs, t.add(0, moved))
+    _ = t.nodes[0].children.pop()
 }
 
 fn str_of(m: LinkedMap<String, Tag>, key: str) -> String? {
@@ -466,6 +484,7 @@ impl CommandSpec {
         let replace_calcite = if let given = tag_at(m, "replace_calcite") { try flag_of(given, "replace_calcite") } else { false }
         let blocks = if let given = tag_at(m, "blocks") { try flag_of(given, "blocks") } else { false }
         let is_alias = if let given = tag_at(m, "alias") { try flag_of(given, "alias") } else { false }
+        let qualified_only = if let given = tag_at(m, "qualified_only") { try flag_of(given, "qualified_only") } else { false }
         if blocks and scope != "global" {
             fail String("command blocks can only run one whose scope is `global`")
         }
@@ -474,7 +493,7 @@ impl CommandSpec {
             none => String(),
             _ => fail String("its namespace isn't a string"),
         }
-        return CommandSpec { path: path, args: args, optional_from: optional_from, permission: permission, global: scope != "region", live: scope == "live", replace: replace, replace_calcite: replace_calcite, blocks: blocks, alias: is_alias, namespace: namespace }
+        return CommandSpec { path: path, args: args, optional_from: optional_from, permission: permission, global: scope != "region", live: scope == "live", replace: replace, replace_calcite: replace_calcite, blocks: blocks, alias: is_alias, qualified_only: qualified_only, namespace: namespace }
     }
 
     // Brigadier keys children by name, regardless of kind. Only the first argument can
@@ -628,7 +647,7 @@ impl CommandRegistry {
     pub fn names(self) -> List<String> {
         var out = List<String>()
         for c in self.commands {
-            out.push(c.spec.path[0].copy())
+            if not c.spec.qualified_only { out.push(c.spec.path[0].copy()) }
             out.push("{c.spec.namespace}:{c.spec.path[0]}")
         }
         return out
@@ -671,26 +690,30 @@ impl CommandRegistry {
         var calcites = List<(String, String)>()
         var requirements = Map<String, List<String>>()
         let ask = ask_server()
+        // First the names of the server's own that a command takes without having them, so that they're free for
+        // any other plugin's, whichever comes first.
+        for at in order {
+            let spec = self.commands[at].spec.copy()
+            if not spec.qualified_only { continue }
+            let theirs = literal_child(t, 0, spec.path[0]) else continue
+            if takes(spec, theirs) and not replaced.contains(theirs) { give_way(mut t, theirs, mut replaced) }
+        }
         for at in order {
             let c = self.commands[at].copy()
             var names = List<String>()
             let bare = c.spec.path[0].copy()
             let owned = (c.plugin.copy(), c.spec.namespace.copy())
             let taken = literal_child(t, 0, bare)
-            if let owner = bare_owners.find(bare) {
+            if c.spec.qualified_only {
+                // The name alone stays whose it is, or nobody's.
+            } else if let owner = bare_owners.find(bare) {
                 if owner == owned {
                     names.push(bare.copy())
                 }
             } else if let theirs = taken {
-                // Calcite's own come after vanilla's.
-                let is_calcites = theirs >= NODES
-                if if is_calcites { c.spec.replace_calcite } else { c.spec.replace } {
-                    var moved = t.nodes[theirs].copy()
-                    moved.name = "{if is_calcites { "calcite" } else { "minecraft" }}:{bare}"
-                    if is_calcites { calcites.push((bare.copy(), c.spec.namespace.copy())) }
-                    // Only a projected tree has it, in the other's place.
-                    replaced.insert(theirs, t.add(0, moved))
-                    _ = t.nodes[0].children.pop()
+                if replaced.contains(theirs) or takes(c.spec, theirs) {
+                    if theirs >= NODES { calcites.push((bare.copy(), c.spec.namespace.copy())) }
+                    if not replaced.contains(theirs) { give_way(mut t, theirs, mut replaced) }
                     bare_owners.insert(bare.copy(), owned.copy())
                     names.push(bare.copy())
                 }
@@ -954,7 +977,8 @@ impl Merged {
                 let perm = self.commands[at].spec.permission.copy()
                 t.nodes[i].executable = if blocks { self.commands[at].spec.blocks } else if console { self.commands[at].spec.global } else { perm.is_empty() or allowed.contains(perm) }
             }
-            if not t.nodes[i].executable and t.nodes[i].children.is_empty() {
+            // One of the server's own that only leads to another, as `/tp` does, has neither.
+            if not t.nodes[i].executable and t.nodes[i].children.is_empty() and t.nodes[i].redirect == none {
                 denied.insert(i)
             }
         }

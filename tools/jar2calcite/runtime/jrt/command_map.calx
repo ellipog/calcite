@@ -172,23 +172,45 @@ fn first_of(vm: Vm, command: Ref) -> Ref {
     return if first == NULL { command } else { first }
 }
 
-// Whether a command leaves its name `short`, which it has after `prefix:`, to one that's called that: where
-// that's only another name of it, or where the name alone is that of another plugin's command or nobody's any more.
-fn leaves(vm: Vm, known: Ref, all: List<(Ref, Ref)>, command: Ref, prefix: String, short: String) -> bool {
-    let first = first_of(vm, command)
-    let label = if let ok(t) = vm.text(vm.peek_r(first, LABEL)) { t } else { String() }
-    let called = if let (_, rest) = label.split_once(":") { rest } else { label }
-    if called.to_lower_root() != short {
-        return true
-    }
+// Whose the name `short` is that a command has after `prefix:`.
+enum Bare { Its, Left, Gone }
+
+// The name alone is the command's own, unless another plugin's has it in the map, or nobody any more, as recorded on
+// Paper 26.4.1: then it's gone, whatever becomes of that one. Where it's only another name of the command, that's left
+// to one in another file that's called that.
+fn bare_of(vm: Vm, known: Ref, all: List<(Ref, Ref)>, command: Ref, prefix: String, short: String) -> Bare {
     let there = named_in(vm, known, short)
     if there == NULL {
-        return true
+        return Bare.Gone
     }
-    if first_of(vm, there) == first {
+    let first = first_of(vm, command)
+    let label = if let ok(t) = vm.text(vm.peek_r(first, LABEL)) { t } else { String() }
+    if first_of(vm, there) != first {
+        // Without a name of another plugin's it's this one's own, as CommandAPI has a command for each of the two.
+        if all.any(|e| is_text(vm, e.0) and first_of(vm, e.1) == first_of(vm, there) and is_after_other(vm, e.0, prefix, short)) {
+            return Bare.Gone
+        }
+    }
+    let called = if let (_, rest) = label.split_once(":") { rest } else { label }
+    return if called.to_lower_root() == short { Bare.Its } else { Bare.Left }
+}
+
+// Whether a command was registered by the name `short`, with which the server's own command that's called that lost
+// it, as recorded on Paper 26.4.1. One that a plugin only put in the map after its own name wasn't.
+fn had_name(vm: mut Vm, command: Ref, short: String) -> bool {
+    let first = first_of(vm, command)
+    if vm.peek_i(first, REGISTERED) != 1 {
         return false
     }
-    return all.any(|e| is_text(vm, e.0) and first_of(vm, e.1) == first_of(vm, there) and is_after_other(vm, e.0, prefix, short))
+    let label = if let ok(t) = vm.text(vm.peek_r(first, LABEL)) { t } else { String() }
+    let called = if let (_, rest) = label.split_once(":") { rest } else { label }
+    if called.to_lower_root() == short {
+        return true
+    }
+    let others = vm.peek_r(first, ALIASES)
+    if others == NULL { return false }
+    let ok(aliases) = texts_in(mut vm, others) else return false
+    return aliases.any(|a| a.to_lower_root() == short)
 }
 
 // Whether a name in the map is `short` after something else than `prefix:`.
@@ -230,7 +252,7 @@ pub fn wanted(vm: mut Vm) -> List<(CommandSpec, Ref)> {
                 continue
             }
             let whose = first_of(vm, command).id
-            let is_left = leaves(vm, known, all, command, prefix, short)
+            let whose_bare = bare_of(vm, known, all, command, prefix, short)
             if bare {
                 // The server makes a name with the plugin's before it and one without in one go. So where a
                 // plugin has a command of its own for each that the same players may use, as with CommandAPI,
@@ -238,22 +260,28 @@ pub fn wanted(vm: mut Vm) -> List<(CommandSpec, Ref)> {
                 let needs = if let ok(t) = vm.text(vm.peek_r(command, PERMISSION)) { t } else { String() }
                 var is_there = false
                 for (i, o) in owners.enumerate() {
-                    is_there = is_there or ((o.0 == whose or out[i].0.permission == needs) and (out[i].0.name == name or out[i].0.aliases.contains(name)))
+                    is_there = is_there or (not out[i].0.qualified.contains(name) and (o.0 == whose or out[i].0.permission == needs) and (out[i].0.name == name or out[i].0.aliases.contains(name)))
                 }
                 if is_there {
                     continue
                 }
             }
             if let at = owners.position(|o| o.0 == whose and o.1 == prefix) {
-                if is_left { out[at].0.yields.push(short.copy()) }
+                if whose_bare == Bare.Left { out[at].0.yields.push(short.copy()) }
+                if whose_bare == Bare.Gone {
+                    out[at].0.qualified.push(short.copy())
+                    if had_name(mut vm, command, short) { out[at].0.vacated.push(short.copy()) }
+                }
                 out[at].0.aliases.push(short)
                 continue
             }
             owners.push((whose, prefix.copy()))
             let about = if let ok(t) = vm.text(vm.peek_r(command, ABOUT)) { t } else { String() }
             let permission = if let ok(t) = vm.text(vm.peek_r(command, PERMISSION)) { t } else { String() }
-            let yields: List<String> = if is_left { [short.copy()] } else { [] }
-            out.push((CommandSpec { name: short, aliases: [], yields: yields, description: about, permission: permission, plugin: if prefix == alone { "" } else { prefix } }, command))
+            let yields: List<String> = if whose_bare == Bare.Left { [short.copy()] } else { [] }
+            let qualified: List<String> = if whose_bare == Bare.Gone { [short.copy()] } else { [] }
+            let vacated: List<String> = if whose_bare == Bare.Gone and had_name(mut vm, command, short) { [short.copy()] } else { [] }
+            out.push((CommandSpec { name: short, aliases: [], yields: yields, qualified: qualified, vacated: vacated, description: about, permission: permission, plugin: if prefix == alone { "" } else { prefix } }, command))
         }
     }
     return out
