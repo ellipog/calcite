@@ -1,7 +1,7 @@
 module tools.jar2calcite.pausing
 
 import tools.jar2calcite.classfile.{Member}
-import tools.jar2calcite.ir.{CallKind, Kind, Op, Stmt, Val}
+import tools.jar2calcite.ir.{Block, CallKind, Kind, Op, Stmt, Val, goes_on_to, loop_starts}
 import tools.jar2calcite.library.{LibFn}
 import tools.jar2calcite.program.{Program, Target, is_polymorphic, runs_polymorphic}
 import tools.jar2calcite.pack.{goes_to_worlds}
@@ -148,6 +148,109 @@ impl Finder {
             }
         }
     }
+
+    // These can stop, and so can all that wait for them.
+    fn mark_all(mut self, things: List<i32>) {
+        for t in things {
+            self.mark(t)
+        }
+        self.settle()
+    }
+}
+
+// The methods a thread of the plugin's can get to that have a loop that may go on for long, and that can't stop so
+// far, since nothing they call ever waits, each with where such loops begin. A loop counts if it has another in it, or
+// calls something of the plugin's that gets to one. A single plain loop is seldom long, and there are many more of those.
+//
+// `callers` says who calls each thing. What a thread can get to is found the other way round, from what the library
+// calls where it can wait. Whatever it calls elsewhere is pinned, and couldn't step aside.
+fn find_long_loops(p: Program, f: Finder) -> List<(i32, Set<i32>)> {
+    var called: List<List<i32>> = f.callers.map(|_| List<i32>())
+    for (thing, by) in f.callers.enumerate() {
+        for c in by {
+            called[usize.wrap(c)].push(i32.wrap(thing))
+        }
+    }
+    var begins: List<i32> = []
+    for w in p.lib.waits {
+        for h in w.hooks {
+            if let hook = f.hook_thing(p, h) {
+                if not begins.contains(hook) {
+                    begins.push(hook)
+                }
+            }
+        }
+    }
+    let on_threads = reached(called, begins)
+    var with_loop: List<i32> = []
+    for i in 0..p.functions.len() {
+        if not loop_starts(p.functions[i].body.blocks).is_empty() {
+            with_loop.push(i32.wrap(i))
+        }
+    }
+    let to_loops = reached(f.callers, with_loop)
+    var out: List<(i32, Set<i32>)> = []
+    for i in with_loop {
+        if on_threads[usize.wrap(i)] and not f.can[usize.wrap(i)] and not f.bounds.contains(i) {
+            let long = long_loops(p, f, to_loops, p.functions[usize.wrap(i)].body.blocks)
+            if not long.is_empty() {
+                out.push((i, long))
+            }
+        }
+    }
+    return out
+}
+
+// All that can be got to from `begins`, with what each thing leads to in `ways`.
+fn reached(ways: List<List<i32>>, begins: List<i32>) -> List<bool> {
+    var out = ways.map(|_| false)
+    var queue = begins.copy()
+    while let thing = queue.pop() {
+        if not out[usize.wrap(thing)] {
+            out[usize.wrap(thing)] = true
+            queue.extend(ways[usize.wrap(thing)])
+        }
+    }
+    return out
+}
+
+// A loop is every block from the one it begins in to the one that goes back there.
+fn long_loops(p: Program, f: Finder, to_loops: List<bool>, blocks: List<Block>) -> Set<i32> {
+    let starts = loop_starts(blocks)
+    var out: Set<i32> = Set()
+    for (n, b) in blocks.enumerate() {
+        for to in goes_on_to(b.end) {
+            if to < 0 or usize.wrap(to) > n { continue }
+            for k in usize.wrap(to)..n + 1 {
+                if k > usize.wrap(to) and starts.contains(i32.wrap(k)) {
+                    out.insert(to)
+                }
+                for s in blocks[k].stmts {
+                    if let Call(how, m, _) = s.op {
+                        if gets_to_loop(p, f, to_loops, how, m) {
+                            out.insert(to)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+fn gets_to_loop(p: Program, f: Finder, to_loops: List<bool>, how: CallKind, m: Member) -> bool {
+    if is_polymorphic(m) {
+        return false
+    }
+    if not p.is_exact(how, m) {
+        let v = p.virtual_of(m) else return false
+        return to_loops[usize.wrap(f.virtuals_at) + v]
+    }
+    return match p.exact_target(m.owner, m.name, m.desc) {
+        Function(g) => to_loops[g],
+        Lambda(k) => to_loops[usize.wrap(f.lambdas_at) + k],
+        Library(_) | Around(_) | Nothing => false,
+    }
 }
 
 fn new_finder(p: Program, bounds: Set<i32>, any_hook: bool) -> Finder {
@@ -178,6 +281,9 @@ pub fn find_pausable(p: mut Program) {
     }
     var f = new_finder(p, bounds, false)
     f.settle()
+    let loops = find_long_loops(p, f)
+    let long = loops.map(|l| l.0)
+    f.mark_all(long)
     let had = bounds.len()
     for i in 0..functions {
         if f.lets_out(i32.wrap(i)) and has_too_many(p, f, i) {
@@ -186,12 +292,15 @@ pub fn find_pausable(p: mut Program) {
     }
     if bounds.len() > had {
         f = new_finder(p, bounds, false)
-        f.settle()
+        f.mark_all(long)
     }
     find_monitors(mut p, mut f)
     for i in 0..functions {
         p.functions[i].waits = f.lets_out(i32.wrap(i))
         p.functions[i].is_pinned = f.can[i] and not p.functions[i].waits
+    }
+    for (i, starts) in loops {
+        p.functions[usize.wrap(i)].long_loops = starts.copy()
     }
     for k in 0..lambdas {
         p.lambdas[k].waits = f.can[functions + k]

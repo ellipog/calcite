@@ -1,7 +1,7 @@
 module tools.jar2calcite.emit
 
 import tools.jar2calcite.classfile.{ACC_STATIC, Member, Signature, is_half, signature}
-import tools.jar2calcite.ir.{Block, Body, CallKind, End, Kind, Label, Lambda, Stmt, Val, kind_of, reads}
+import tools.jar2calcite.ir.{Block, Body, CallKind, End, Kind, Label, Lambda, Stmt, Val, kind_of, loop_starts, reads}
 import tools.jar2calcite.parts.{Part, is_long, parts_of}
 import tools.jar2calcite.pausing.{SYNCHRONIZED, can_be_dynamic, call_waits, find_followed, find_pausable, has_monitor, name_waits, target_waits}
 import tools.jar2calcite.library.{LibFn, VmUse, word_parts}
@@ -36,6 +36,8 @@ pub struct Written {
 
 // About what the library has of the stack where it calls the plugin.
 const CALLED_BACK: i32 = 384
+/// How many times a plain loop in a long one goes round before it asks whether its thread is to step aside.
+const PASSES: i32 = 64
 /// The line for what a method's handlers have caught.
 const CAUGHT: str = "var _ex: Ref = NULL"
 /// How many members reflection calls are in each of its functions.
@@ -658,6 +660,15 @@ impl Writer {
         }
         // Where the plugin keeps no note of its monitors, one in here would be let go of by accident.
         let can_step_aside = self.pauses and (self.p.has_monitors or not has_monitor(self.p, i))
+        // A plain loop in a long one goes round fast, so it counts for itself and only asks now and then.
+        let long = self.p.functions[i].long_loops.copy()
+        var has_plain = false
+        for n in self.starts {
+            has_plain = has_plain or (not long.contains(n) and not blocks[usize.wrap(n)].stmts.any(|s| is_catch(s)))
+        }
+        if can_step_aside and has_plain and not long.is_empty() {
+            self.line("var _passes: i32 = 0")
+        }
         self.line("loop \{")
         self.line("    match _pc \{")
         for (n, b) in blocks.enumerate() {
@@ -672,11 +683,22 @@ impl Writer {
                 self.clean()
                 if can_step_aside and not b.stmts.any(|s| is_catch(s)) {
                     let leaving = self.leaving
-                    self.line("if _vm.tires() \{")
+                    let is_plain = not long.is_empty() and not long.contains(i32.wrap(n))
+                    if is_plain {
+                        self.line("_passes += 1")
+                        self.line("if _passes == {PASSES} \{")
+                        self.line("    _passes = 0")
+                        self.indent = "                "
+                    }
+                    self.line(if is_plain { "if _vm.tires_after({PASSES}) \{" } else { "if _vm.tires() \{" })
                     self.line("    _at = {n}")
                     self.line("    _pc = {leaving}")
                     self.line("    continue")
                     self.line("\}")
+                    if is_plain {
+                        self.indent = "            "
+                        self.line("\}")
+                    }
                 }
             }
             try self.block(b, sig.result)
@@ -772,8 +794,9 @@ impl Writer {
             }
             b += 1
         }
-        self.pauses = has_any
-        if not has_any {
+        // A long loop is a place to stop at too, with no call in it that waits.
+        self.pauses = has_any or not self.p.functions[self.at].long_loops.is_empty()
+        if not self.pauses {
             return
         }
         self.leaving = i32.wrap(blocks.len() + self.body.landings.len())
@@ -2885,32 +2908,9 @@ fn ends_with(end: End) -> List<Val> {
     }
 }
 
-// The blocks a later one goes back to.
 // Whether a handler begins here, which takes what was thrown. A frame doesn't have that.
 fn is_catch(s: Stmt) -> bool {
     return if let Copy(Caught) = s.op { true } else { false }
-}
-
-fn loop_starts(blocks: List<Block>) -> Set<i32> {
-    var out: Set<i32> = Set()
-    for (i, b) in blocks.enumerate() {
-        let next: List<i32> = match b.end {
-            Goto(to) => [to],
-            If(_, _, _, yes, no) => [yes, no],
-            Switch(_, cases, other) => {
-                var all = cases.map(|c| c.1)
-                all.push(other)
-                all
-            },
-            _ => [],
-        }
-        for to in next {
-            if to >= 0 and to <= i32.wrap(i) {
-                out.insert(to)
-            }
-        }
-    }
-    return out
 }
 
 fn is_generated(t: Target) -> bool {
