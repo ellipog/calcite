@@ -407,6 +407,14 @@ Użyj `"player_break_check"`, aby zabezpieczyć blok przed usunięciem, równie�
 
 Do samej obserwacji wystarczy uprawnienie `events`. Funkcja, która może zablokować zniszczenie bloku, potrzebuje też `protect_mining`. Jeśli taka funkcja zakończy się błędem, serwer odmówi zniszczenia bloku. Jeśli po serii błędów serwer wyłączy wtyczkę, wydobywanie pozostanie zablokowane, dopóki nie naprawisz lub nie usuniesz wtyczki i nie uruchomisz ponownie serwera.
 
+Od API 1.47 wtyczka, która niczego nie chroni, może pozwolić na dalsze wydobywanie bez swojej funkcji obsługi, gdy zostanie wyłączona. Służy do tego `required: false`:
+
+```calx
+@on("player_break_check", required: false)
+```
+
+Dopóki wtyczka działa, nieudane wywołanie nadal odrzuca dane zniszczenie bloku. Wartością domyślną jest `true` i wtyczka chroniąca bloki powinna ją zachować. Jeśli wtyczka ma dwie funkcje obsługi o tym samym priorytecie, obie potrzebują `required: false`. Na serwerze starszym niż API 1.47 wydobywanie bez tej funkcji nadal jest zablokowane. Bez atrybutów SDK wywołaj `event_set_required` podczas ładowania.
+
 Podczas kontroli użyj UUID gracza i lokalnej reguły. Możesz odczytać dane lub konfigurację wtyczki. Nie możesz tu wywołać `permission_check`, funkcji ekwipunku ani innych usług.
 
 Aby zlecić wydobycie kolejnego bloku, zadeklaruj `events` i `mine_as_player` w manifeście dla API 1.2. Zasubskrybuj `"player_mined"` w regionie, a `"player_break_result"` globalnie.

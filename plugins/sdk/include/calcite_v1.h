@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 46u
-#define CALCITE_V1_ABI_VERSION 0x1002eu
-#define CALCITE_V1_FN_COUNT 443u
+#define CALCITE_V1_ABI_MINOR 47u
+#define CALCITE_V1_ABI_VERSION 0x1002fu
+#define CALCITE_V1_FN_COUNT 444u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2382,6 +2382,7 @@ typedef struct CalciteHostV1 {
     int32_t (*entity_matches)(void* host, uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
     int32_t (*worldgen_config_offer)(void* host, uint64_t ctx, const uint8_t* dimension_ptr, size_t dimension_len, const uint8_t* config_ptr, size_t config_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*worldgen_config)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*event_set_required)(void* host, uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4513,6 +4514,14 @@ CALCITE_V1_IMPORT("worldgen_config_offer") int32_t calcite_v1_worldgen_config_of
  * it from load, as each dimension can have another. (ID 442)
  */
 CALCITE_V1_IMPORT("worldgen_config") int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Whether players can go on breaking blocks without this plugin's `player_break_check` handler at
+ * `priority` once the plugin is disabled. A handler is required unless this says otherwise: while
+ * its plugin is disabled, every break is denied until the server restarts. With `required` false,
+ * breaks go on without it. While the plugin runs, a call of the handler that fails still denies
+ * its break. Returns `unsupported` for another event, `bad_argument` for `observe`, which never
+ * stops a break, and `not_found` if the plugin isn't subscribed at `priority`. (ID 443)
+ */
+CALCITE_V1_IMPORT("event_set_required") int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
