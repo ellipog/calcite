@@ -88,6 +88,12 @@ function block(b: Block): ReactNode {
 /** The blocks with a space after each, so their texts stay apart without the tags. */
 const blocks = (list: Block[]): ReactNode[] => list.map((b, n) => <Fragment key={n}>{block(b)} </Fragment>);
 
+export const richBlocks = (markdown: string): Block[] => parse(markdown.slice(0, DESCRIPTION_MAX));
+
+export function RichBlocks({ list }: { list: Block[] }) {
+	return <div className="rich">{blocks(list)}</div>;
+}
+
 export function Rich({ markdown }: { markdown: string }) {
-	return <div className="rich">{blocks(parse(markdown.slice(0, DESCRIPTION_MAX)))}</div>;
+	return <RichBlocks list={richBlocks(markdown)} />;
 }
