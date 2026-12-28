@@ -200,12 +200,13 @@ En falsk entitet er én entitet av en type klienten kan motta, med unntak av end
 | `pose` | Streng | Bare falske entiteter. Navnet på kroppsstillingen med små bokstaver, for eksempel `"crouching"` eller `"sleeping"`. |
 | `name` | Streng | Bare [falske spillere](#fake-players). Navnet, fra 1 til 16 tegn. En falsk spiller må ha et navn. |
 | `skin` | Sammensatt verdi | Bare [falske spillere](#fake-players). Skinnet i samme form som `player_skin` gir. En tom verdi gir standardskinnet, som også brukes hvis feltet utelates. |
+| `equipment` | Sammensatt verdi | Bare falske entiteter av en levende type. Det entiteten holder og har på seg, i samme form som `item_make` gir, per plass: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` og `saddle`. En tom verdi tømmer plassen. Krever Calcite 1.2. |
 | `lines` | Liste | Bare hologrammer. Opptil 256 linjer med en streng eller tekstkomponent per linje. |
 | `nbt` | Sammensatt verdi | Verdier i samme format som lagringsdataene til entiteten, fra listen nedenfor. |
 
 `nbt` kan angi `CustomName`, `CustomNameVisible`, `Silent`, `NoGravity`, `Glowing` og `TicksFrozen` for alle typer. En blokk-, item- eller tekstvisning kan også angi visningsfeltene (`transformation`, `billboard`, `brightness`, `view_range`, `shadow_radius`, `shadow_strength`, `width`, `height`, `glow_color_override`, `interpolation_duration`, `start_interpolation`, `teleport_duration`) og egne felt. For blokker er det `block_state`, for items `item` og `item_display` og for tekst `text`, `line_width`, `text_opacity`, `background`, `shadow`, `see_through`, `default_background` og `alignment`. En interaksjon kan angi `width`, `height` og `response`. Verdiene leses som ved innlasting av entiteten. Uleselige verdier beholder standardverdien. Hologramteksten hentes fra `lines` og påvirkes ikke av `nbt`.
 
-En oppdatering kan angi alle disse feltene og beholder resten. Verdier i `nbt` legges til de tidligere verdiene. En ny `type` bruker typens rekkevidde med mindre `range` er angitt, og beholder bare `nbt`-verdiene som er felles for alle typer. `name` og `skin` til en falsk spiller fjernes også. Hver spiller kan se opptil 4 096 falske entiteter til sammen fra alle plugins. Feltene til et objekt, med linjene og alle `nbt`-verdiene fra oppdateringene, kan bruke opptil 256 KiB. Hver streng kan være opptil 65 535 byte i Modified UTF-8. Lister og sammensatte verdier kan ha opptil 512 nivåer slik de overføres ved hot restart, der en linje ligger fire nivåer inn og en `nbt`-verdi to. Mot grensen på 1 048 576 falske blokker per kjøring teller objektet som én blokk pluss én per 16 byte. En plugins falske entiteter og hologrammer kan bruke høyst 32 MiB til sammen. Opprettelse eller oppdatering utover dette gir `denied`.
+En oppdatering kan angi alle disse feltene og beholder resten. Verdier i `nbt` legges til de tidligere verdiene. En ny `type` bruker typens rekkevidde med mindre `range` er angitt, og beholder bare `nbt`-verdiene som er felles for alle typer. `name` og `skin` til en falsk spiller fjernes også, og det gjør `equipment` også. I en oppdatering endrer `equipment` bare plassene som er angitt. Hver spiller kan se opptil 4 096 falske entiteter til sammen fra alle plugins. Feltene til et objekt, med linjene og alle `nbt`-verdiene fra oppdateringene, kan bruke opptil 256 KiB. Hver streng kan være opptil 65 535 byte i Modified UTF-8. Lister og sammensatte verdier kan ha opptil 512 nivåer slik de overføres ved hot restart, der en linje ligger fire nivåer inn og en `nbt`-verdi to. Mot grensen på 1 048 576 falske blokker per kjøring teller objektet som én blokk pluss én per 16 byte. En plugins falske entiteter og hologrammer kan bruke høyst 32 MiB til sammen. Opprettelse eller oppdatering utover dette gir `denied`.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -236,11 +237,11 @@ Abonner på `virtual_interact` for å motta angrep og bruk på falske entiteter 
 En falsk entitet av typen `player` er en falsk spiller, for eksempel en butikkeier. Dette krever Calcite 1.2. En eldre server svarer med `bad_argument`.
 
 ```calx
-import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
+import calcite.{AbiError, REGISTRY_ITEM, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
 import calcite.kit.{Source, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-// Shows the player who ran the command a guard only they see, with their own skin.
+// Shows the player who ran the command a guard only they see, with their own skin and a sword.
 fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
     let player = src.player() else fail AbiError { code: -1 }
     var spec = LinkedMap<String, Tag>()
@@ -249,6 +250,10 @@ fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObje
     spec.insert(String("pos"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
     spec.insert(String("name"), Tag.String(String("Guard")))
     spec.insert(String("skin"), try from_bytes(try ctx.player_skin(player)))
+    let sword = try ctx.item_make(try ctx.id_resolve(REGISTRY_ITEM, "minecraft:iron_sword"), 1, [])
+    var equipment = LinkedMap<String, Tag>()
+    equipment.insert(String("mainhand"), try from_bytes(sword))
+    spec.insert(String("equipment"), Tag.Compound(equipment))
     let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, to_bytes(Tag.Compound(spec)))
     try ctx.virtual_show(o, player)
     return o

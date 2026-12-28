@@ -200,12 +200,13 @@ A fake entity object is one entity of any type a client can be sent, except an e
 | `pose` | String | Fake entity only. Its pose, by its name in lowercase, such as `"crouching"` or `"sleeping"`. |
 | `name` | String | [Fake player](#fake-players) only. Its name, 1 to 16 characters. A fake player must have one. |
 | `skin` | Compound | [Fake player](#fake-players) only. Its skin, as `player_skin` gives it. An empty one is the default skin, as is none given. |
+| `equipment` | Compound | Fake entity only, of a living type. The stacks it holds and wears, as `item_make` gives them, by slot: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` and `saddle`. An empty compound empties its slot. Needs Calcite 1.2. |
 | `lines` | List | Hologram only. Each line a string or a text component, at most 256. |
 | `nbt` | Compound | Values as the entity's save data has them, from the list below. |
 
 `nbt` may give `CustomName`, `CustomNameVisible`, `Silent`, `NoGravity`, `Glowing` and `TicksFrozen` for any type. A block, item or text display may also give its display fields (`transformation`, `billboard`, `brightness`, `view_range`, `shadow_radius`, `shadow_strength`, `width`, `height`, `glow_color_override`, `interpolation_duration`, `start_interpolation`, `teleport_duration`), and its own: `block_state`; `item` and `item_display`; or `text`, `line_width`, `text_opacity`, `background`, `shadow`, `see_through`, `default_background` and `alignment`. An interaction may give `width`, `height` and `response`. A value is read as the entity's own load reads it, so one it can't read is left at its default. A hologram's text comes from its `lines`, not `nbt`.
 
-An update may give any of these fields and keeps the rest. Values in `nbt` are added to those given before. A new `type` takes that type's range unless `range` is given, and keeps only the `nbt` values any type may have, so a fake player's `name` and `skin` go too. Each player sees at most 4096 fake entities across every plugin's objects. An object's fields, with its lines and every update's `nbt` values, take at most 256 KiB, its strings at most 65535 bytes each in Modified UTF-8, and its lists and compounds at most 512 levels deep as a hot restart carries them, where a line sits four levels in and an `nbt` value two. They count toward an invocation's 1048576 fake blocks as one, and one more for each 16 bytes. One plugin's fake entities and holograms take at most 32 MiB in all, and a create or update past that is `denied`.
+An update may give any of these fields and keeps the rest. Values in `nbt` are added to those given before. A new `type` takes that type's range unless `range` is given, and keeps only the `nbt` values any type may have, so a fake player's `name` and `skin` go too, and so does `equipment`. An update's `equipment` changes only the slots it gives. Each player sees at most 4096 fake entities across every plugin's objects. An object's fields, with its lines and every update's `nbt` values, take at most 256 KiB, its strings at most 65535 bytes each in Modified UTF-8, and its lists and compounds at most 512 levels deep as a hot restart carries them, where a line sits four levels in and an `nbt` value two. They count toward an invocation's 1048576 fake blocks as one, and one more for each 16 bytes. One plugin's fake entities and holograms take at most 32 MiB in all, and a create or update past that is `denied`.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -236,11 +237,11 @@ Subscribe to `virtual_interact` to receive attacks and uses on your own spawned 
 A fake entity of type `player` is a fake player, such as a shopkeeper. It needs Calcite 1.2: an older server fails with `bad_argument`.
 
 ```calx
-import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
+import calcite.{AbiError, REGISTRY_ITEM, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
 import calcite.kit.{Source, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-// Shows the player who ran the command a guard only they see, with their own skin.
+// Shows the player who ran the command a guard only they see, with their own skin and a sword.
 fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
     let player = src.player() else fail AbiError { code: -1 }
     var spec = LinkedMap<String, Tag>()
@@ -249,6 +250,10 @@ fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObje
     spec.insert(String("pos"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
     spec.insert(String("name"), Tag.String(String("Guard")))
     spec.insert(String("skin"), try from_bytes(try ctx.player_skin(player)))
+    let sword = try ctx.item_make(try ctx.id_resolve(REGISTRY_ITEM, "minecraft:iron_sword"), 1, [])
+    var equipment = LinkedMap<String, Tag>()
+    equipment.insert(String("mainhand"), try from_bytes(sword))
+    spec.insert(String("equipment"), Tag.Compound(equipment))
     let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, to_bytes(Tag.Compound(spec)))
     try ctx.virtual_show(o, player)
     return o

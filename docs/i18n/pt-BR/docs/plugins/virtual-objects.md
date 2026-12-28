@@ -200,12 +200,13 @@ Um objeto de entidade falsa é uma entidade de qualquer tipo que possa ser envia
 | `pose` | String | Só entidade falsa. A postura, pelo nome em minúsculas, como `"crouching"` ou `"sleeping"`. |
 | `name` | String | Só [jogador falso](#fake-players). O nome, de 1 a 16 caracteres. Um jogador falso precisa ter um. |
 | `skin` | Compound | Só [jogador falso](#fake-players). A skin, como `player_skin` a dá. Uma vazia é a skin padrão, que também vale se nenhuma for dada. |
+| `equipment` | Compound | Só entidade falsa, de um tipo vivo. Os stacks que ela segura e veste, como `item_make` os dá, por slot: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` e `saddle`. Um compound vazio esvazia o slot. Precisa do Calcite 1.2. |
 | `lines` | Lista | Só holograma. Cada linha é uma string ou um componente de texto, no máximo 256. |
 | `nbt` | Compound | Valores como os dados salvos da entidade os têm, da lista abaixo. |
 
 `nbt` pode dar `CustomName`, `CustomNameVisible`, `Silent`, `NoGravity`, `Glowing` e `TicksFrozen` para qualquer tipo. Uma entidade de exibição de bloco, item ou texto também pode dar os campos de exibição (`transformation`, `billboard`, `brightness`, `view_range`, `shadow_radius`, `shadow_strength`, `width`, `height`, `glow_color_override`, `interpolation_duration`, `start_interpolation`, `teleport_duration`) e os próprios: `block_state`; `item` e `item_display`; ou `text`, `line_width`, `text_opacity`, `background`, `shadow`, `see_through`, `default_background` e `alignment`. Uma interação pode dar `width`, `height` e `response`. Um valor é lido como o próprio carregamento da entidade o lê, então um que ele não consegue ler fica no padrão. O texto de um holograma vem das `lines`, não de `nbt`.
 
-Uma atualização pode trazer qualquer um desses campos e mantém o resto. Os valores em `nbt` são somados aos dados antes. Um `type` novo pega o alcance desse tipo, a menos que `range` seja dado, e mantém só os valores de `nbt` que qualquer tipo pode ter. O `name` e a `skin` de um jogador falso também se perdem. Cada jogador vê no máximo 4096 entidades falsas somando os objetos de todos os plugins. Os campos de um objeto, com suas linhas e os valores de `nbt` de todas as atualizações, ocupam no máximo 256 KiB, suas strings no máximo 65535 bytes cada em Modified UTF-8, e suas listas e compostos no máximo 512 níveis de profundidade como um reinício a quente os leva, onde uma linha fica quatro níveis dentro e um valor de `nbt` dois. Contam para os 1048576 blocos falsos de uma invocação como um, mais um a cada 16 bytes. As entidades falsas e os hologramas de um plugin ocupam no máximo 32 MiB no total, e uma criação ou atualização que passe disso dá `denied`.
+Uma atualização pode trazer qualquer um desses campos e mantém o resto. Os valores em `nbt` são somados aos dados antes. Um `type` novo pega o alcance desse tipo, a menos que `range` seja dado, e mantém só os valores de `nbt` que qualquer tipo pode ter. O `name` e a `skin` de um jogador falso também se perdem, assim como o `equipment`. Numa atualização, `equipment` muda só os slots que ela traz. Cada jogador vê no máximo 4096 entidades falsas somando os objetos de todos os plugins. Os campos de um objeto, com suas linhas e os valores de `nbt` de todas as atualizações, ocupam no máximo 256 KiB, suas strings no máximo 65535 bytes cada em Modified UTF-8, e suas listas e compostos no máximo 512 níveis de profundidade como um reinício a quente os leva, onde uma linha fica quatro níveis dentro e um valor de `nbt` dois. Contam para os 1048576 blocos falsos de uma invocação como um, mais um a cada 16 bytes. As entidades falsas e os hologramas de um plugin ocupam no máximo 32 MiB no total, e uma criação ou atualização que passe disso dá `denied`.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -236,11 +237,11 @@ Inscreva-se em `virtual_interact` para receber ataques e usos nas entidades fals
 Uma entidade falsa do tipo `player` é um jogador falso, como um lojista. Precisa do Calcite 1.2. Um servidor mais antigo responde com `bad_argument`.
 
 ```calx
-import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
+import calcite.{AbiError, REGISTRY_ITEM, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
 import calcite.kit.{Source, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-// Shows the player who ran the command a guard only they see, with their own skin.
+// Shows the player who ran the command a guard only they see, with their own skin and a sword.
 fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
     let player = src.player() else fail AbiError { code: -1 }
     var spec = LinkedMap<String, Tag>()
@@ -249,6 +250,10 @@ fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObje
     spec.insert(String("pos"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
     spec.insert(String("name"), Tag.String(String("Guard")))
     spec.insert(String("skin"), try from_bytes(try ctx.player_skin(player)))
+    let sword = try ctx.item_make(try ctx.id_resolve(REGISTRY_ITEM, "minecraft:iron_sword"), 1, [])
+    var equipment = LinkedMap<String, Tag>()
+    equipment.insert(String("mainhand"), try from_bytes(sword))
+    spec.insert(String("equipment"), Tag.Compound(equipment))
     let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, to_bytes(Tag.Compound(spec)))
     try ctx.virtual_show(o, player)
     return o

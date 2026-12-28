@@ -15,18 +15,20 @@ module plugin.virtual
 
 import auth.profile.{ProfileProperty}
 import java.uuid.{Uuid}
-import plugin.abi_v1.{AbiHandle, HANDLE_VIRTUAL_OBJECT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM}
+import plugin.abi_v1.{AbiHandle, HANDLE_VIRTUAL_OBJECT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM}
 import plugin.storage.{fits_depth, fits_payload}
 import plugin.abi_v1.{VIRTUAL_KIND_CAMERA, VIRTUAL_KIND_DIALOG, VIRTUAL_KIND_WORLD_BORDER}
+import plugin.item_stacks.{checked_stack}
 import plugin.skins.{texture_property}
 import plugin.virtual_dialog.{Dialog, read_dialog}
-import plugin.virtual_hud.{Hud, hud_kind, read_hud}
+import plugin.virtual_hud.{Hud, hud_kind, read_hud, wire_tag}
 import protocol.play.{ClientboundInitializeBorder}
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.components.{ItemCodecs}
 import std.nbt.{Tag, decode_any, encode_any}
-import world.entity_facts.{types}
+import world.attributes.{slot_names}
+import world.entity_facts.{living_type_index, types}
 import world.border.{max_size}
 
 /// The most bytes a spec may take.
@@ -156,6 +158,9 @@ pub struct FakeEntity {
     /// A player's name, empty for any other type, and its skin, none for the default one.
     pub name: String = String()
     pub skin: ProfileProperty? = none
+    /// What it holds and wears, each stack as given, by its slot's name in `slot_names`: none
+    /// for a type that isn't living.
+    pub equipment: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
     /// Its network ID, 0 till its create is kept.
     pub eid: i32 = 0
     /// How many bytes it takes as a hot restart carries it, at most `MAX_SPEC`.
@@ -305,8 +310,8 @@ pub fn read_spec(kind: u32, bytes: List<u8>, states: u32, before: Spec?) -> Spec
     return try read_spec_with(kind, bytes, states, before, none)
 }
 
-/// `read_spec`, with the items' `codecs` for the stacks a dialog shows: `wrong_phase` for one
-/// without them.
+/// `read_spec`, with the items' `codecs` for the stacks a dialog shows and a fake entity holds
+/// and wears: `wrong_phase` for one without them.
 pub fn read_spec_with(kind: u32, bytes: List<u8>, states: u32, before: Spec?, codecs: Shared<ItemCodecs>?) -> Spec ! i32 {
     if kind != VIRTUAL_KIND_FAKE_BLOCK and kind != VIRTUAL_KIND_FAKE_ENTITY and kind != VIRTUAL_KIND_HOLOGRAM and kind != VIRTUAL_KIND_CAMERA and kind != VIRTUAL_KIND_WORLD_BORDER and kind != VIRTUAL_KIND_DIALOG and not hud_kind(kind) { fail STATUS_UNSUPPORTED }
     if bytes.len() > MAX_SPEC { fail STATUS_BAD_ARGUMENT }
@@ -355,7 +360,7 @@ pub fn read_spec_with(kind: u32, bytes: List<u8>, states: u32, before: Spec?, co
         }
         return Spec { world: String(), blocks: [], border: some(b) }
     }
-    if kind != VIRTUAL_KIND_FAKE_BLOCK { return try read_entity_spec(kind, m, before, false) }
+    if kind != VIRTUAL_KIND_FAKE_BLOCK { return try read_entity_spec(kind, m, before, false, codecs) }
     for (key, _) in m {
         if key != "world" and key != "blocks" { fail STATUS_BAD_ARGUMENT }
     }
@@ -470,15 +475,35 @@ fn hologram_text(items: List<Tag>) -> Tag ! i32 {
     return Tag.Compound(text)
 }
 
-// What a fake entity's or hologram's spec `m` holds, over `before` where it's an update; where
-// `carried`, as a hot restart carries it, which gives the type of either kind and the ID.
-fn read_entity_spec(kind: u32, m: LinkedMap<String, Tag>, before: Spec?, carried: bool) -> Spec ! i32 {
+// Lays the stacks `t` gives by slot over `worn`, an empty compound emptying its slot. Each must be
+// one the items' `codecs` read, but where `carried`, as they were read when they were given.
+fn read_equipment(t: Tag, worn: mut LinkedMap<String, Tag>, carried: bool, codecs: Shared<ItemCodecs>?) ! i32 {
+    let Tag.Compound(given) = t else fail STATUS_BAD_ARGUMENT
+    for (slot, item) in given {
+        if not slot_names().contains(slot) { fail STATUS_BAD_ARGUMENT }
+        let Tag.Compound(stack) = item else fail STATUS_BAD_ARGUMENT
+        if stack.is_empty() {
+            _ = worn.remove(slot)
+            continue
+        }
+        if not carried {
+            let items = codecs else fail STATUS_WRONG_PHASE
+            _ = try checked_stack(try wire_tag(item), items.value)
+        }
+        worn.insert(slot.copy(), item.copy())
+    }
+}
+
+// What a fake entity's or hologram's spec `m` holds, over `before` where it's an update, with the
+// items' `codecs` for its equipment; where `carried`, as a hot restart carries it, which gives the
+// type of either kind and the ID.
+fn read_entity_spec(kind: u32, m: LinkedMap<String, Tag>, before: Spec?, carried: bool, codecs: Shared<ItemCodecs>?) -> Spec ! i32 {
     let hologram = kind == VIRTUAL_KIND_HOLOGRAM and not carried
     let camera = kind == VIRTUAL_KIND_CAMERA
     for (key, _) in m {
         if camera and not carried and key != "world" and key != "pos" and key != "rotation" { fail STATUS_BAD_ARGUMENT }
         let common = key == "world" or key == "pos" or key == "rotation" or key == "range" or key == "nbt"
-        let kind_key = if hologram { key == "lines" } else { key == "type" or key == "data" or key == "invisible" or key == "pose" or key == "name" or key == "skin" }
+        let kind_key = if hologram { key == "lines" } else { key == "type" or key == "data" or key == "invisible" or key == "pose" or key == "name" or key == "skin" or key == "equipment" }
         if not common and not kind_key and not (carried and key == "eid") { fail STATUS_BAD_ARGUMENT }
     }
     let first = before == none
@@ -523,6 +548,7 @@ fn read_entity_spec(kind: u32, m: LinkedMap<String, Tag>, before: Spec?, carried
                 e.nbt = kept
                 e.name = String()
                 e.skin = none
+                e.equipment = LinkedMap<String, Tag>()
             }
         },
         some(_) => fail STATUS_BAD_ARGUMENT,
@@ -585,6 +611,11 @@ fn read_entity_spec(kind: u32, m: LinkedMap<String, Tag>, before: Spec?, carried
     } else if m.contains(String("name")) or m.contains(String("skin")) {
         fail STATUS_BAD_ARGUMENT
     }
+    // A client only has a living entity hold and wear anything.
+    if let t = tag_at(m, "equipment") {
+        if living_type_index(u32.wrap(e.type_id)) < 0 { fail STATUS_BAD_ARGUMENT }
+        try read_equipment(t, mut e.equipment, carried, codecs)
+    }
     match tag_at(m, "nbt") {
         some(Tag.Compound(given)) => {
             let type_only = type_keys(e.type_name)
@@ -645,6 +676,7 @@ fn entity_tag(e: FakeEntity) -> Tag {
         if let signature = skin.signature { given.insert(String("signature"), Tag.String(signature.copy())) }
         m.insert(String("skin"), Tag.Compound(given))
     }
+    if not e.equipment.is_empty() { m.insert(String("equipment"), Tag.Compound(e.equipment.copy())) }
     m.insert(String("eid"), Tag.Int(e.eid))
     return Tag.Compound(m)
 }
@@ -670,7 +702,7 @@ pub fn read_carried_entity_spec(r: mut Reader, kind: u32 = VIRTUAL_KIND_FAKE_ENT
     let Tag.Compound(m) = tag else fail DecodeError { message: "a fake entity that doesn't read" }
     var with_world = m.copy()
     with_world.insert(String("world"), Tag.String(world.copy()))
-    match read_entity_spec(kind, with_world, none, true) {
+    match read_entity_spec(kind, with_world, none, true, none) {
         ok(spec) => {
             if spec.world != world { fail DecodeError { message: "a fake entity in world {world}" } }
             return spec

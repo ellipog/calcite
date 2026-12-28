@@ -200,12 +200,13 @@ fn row_for(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32) -> V
 | `pose` | String | 偽のエンティティのみ。姿勢を小文字の名前で。`"crouching"` や `"sleeping"` など。 |
 | `name` | String | [偽のプレイヤー](#fake-players)のみ。名前で、1～16 文字。偽のプレイヤーには必須。 |
 | `skin` | コンパウンド | [偽のプレイヤー](#fake-players)のみ。`player_skin` が返す形のスキン。空のコンパウンドは既定のスキンで、省略時も同じです。 |
+| `equipment` | コンパウンド | 偽のエンティティのうち、生き物の種類のみ。手に持つものと身に着けるもの。`item_make` が返す形のスタックをスロットごとに渡します。スロットは`mainhand`、`offhand`、`head`、`chest`、`legs`、`feet`、`body`、`saddle` です。空のコンパウンドはそのスロットを空にします。Calcite 1.2 が必要です。 |
 | `lines` | リスト | ホログラムのみ。各行は文字列かテキストコンポーネントで、最大 256 行。 |
 | `nbt` | コンパウンド | エンティティのセーブデータにある形の値。下の一覧から。 |
 
 `nbt` では、どの種類でも `CustomName`、`CustomNameVisible`、`Silent`、`NoGravity`、`Glowing`、`TicksFrozen` を渡せます。ブロック、アイテム、テキストのディスプレイは、さらにディスプレイのフィールド（`transformation`、`billboard`、`brightness`、`view_range`、`shadow_radius`、`shadow_strength`、`width`、`height`、`glow_color_override`、`interpolation_duration`、`start_interpolation`、`teleport_duration`）と、それぞれ自身のもの（`block_state`、`item` と `item_display`、または `text`、`line_width`、`text_opacity`、`background`、`shadow`、`see_through`、`default_background`、`alignment`）を渡せます。インタラクションは `width`、`height`、`response` を渡せます。値はエンティティ自身の読み込みと同じように読まれるので、読めない値は既定値のままになります。ホログラムのテキストは `nbt` ではなく `lines` から作られます。
 
-更新ではこれらのどのフィールドも渡せ、残りはそのまま保たれます。`nbt` の値は以前に渡したものに追加されます。新しい `type` は、`range` を渡さない限りその種類の範囲を取り、`nbt` の値はどの種類でも持てるものだけを残します。偽のプレイヤーの `name` と `skin` も消えます。各プレイヤーはすべてのプラグインのオブジェクトを合わせて最大 4096 体の偽のエンティティを見ます。オブジェクトのフィールドは、行とすべての更新の `nbt` の値を含めて最大 256 KiB で、文字列はそれぞれ Modified UTF-8 で最大 65535 バイト、リストと複合タグはホットリスタートが引き継ぐ形で最大 512 階層です。その形では行は 4 階層、`nbt` の値は 2 階層の内側にあります。また、呼び出しの 1048576 個の偽のブロックに対して 1 個と、16 バイトごとにさらに 1 個として数えられます。1 つのプラグインの偽のエンティティとホログラムは合わせて最大 32 MiB で、それを超える作成や更新は `denied` になります。
+更新ではこれらのどのフィールドも渡せ、残りはそのまま保たれます。`nbt` の値は以前に渡したものに追加されます。新しい `type` は、`range` を渡さない限りその種類の範囲を取り、`nbt` の値はどの種類でも持てるものだけを残します。偽のプレイヤーの `name` と `skin`、そして `equipment` も消えます。更新の `equipment` は、渡したスロットだけを変えます。各プレイヤーはすべてのプラグインのオブジェクトを合わせて最大 4096 体の偽のエンティティを見ます。オブジェクトのフィールドは、行とすべての更新の `nbt` の値を含めて最大 256 KiB で、文字列はそれぞれ Modified UTF-8 で最大 65535 バイト、リストと複合タグはホットリスタートが引き継ぐ形で最大 512 階層です。その形では行は 4 階層、`nbt` の値は 2 階層の内側にあります。また、呼び出しの 1048576 個の偽のブロックに対して 1 個と、16 バイトごとにさらに 1 個として数えられます。1 つのプラグインの偽のエンティティとホログラムは合わせて最大 32 MiB で、それを超える作成や更新は `denied` になります。
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -236,11 +237,11 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 種類が `player` の偽のエンティティは、店主などに使える偽のプレイヤーです。Calcite 1.2 が必要です。古いサーバーでは `bad_argument` になります。
 
 ```calx
-import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
+import calcite.{AbiError, REGISTRY_ITEM, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
 import calcite.kit.{Source, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-// Shows the player who ran the command a guard only they see, with their own skin.
+// Shows the player who ran the command a guard only they see, with their own skin and a sword.
 fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
     let player = src.player() else fail AbiError { code: -1 }
     var spec = LinkedMap<String, Tag>()
@@ -249,6 +250,10 @@ fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObje
     spec.insert(String("pos"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
     spec.insert(String("name"), Tag.String(String("Guard")))
     spec.insert(String("skin"), try from_bytes(try ctx.player_skin(player)))
+    let sword = try ctx.item_make(try ctx.id_resolve(REGISTRY_ITEM, "minecraft:iron_sword"), 1, [])
+    var equipment = LinkedMap<String, Tag>()
+    equipment.insert(String("mainhand"), try from_bytes(sword))
+    spec.insert(String("equipment"), Tag.Compound(equipment))
     let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, to_bytes(Tag.Compound(spec)))
     try ctx.virtual_show(o, player)
     return o

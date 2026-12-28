@@ -200,12 +200,13 @@ Eine virtuelle Entität kann jeden Typ haben, den der Server an einen Client sen
 | `pose` | String | Nur für virtuelle Entitäten. Name der Pose in Kleinbuchstaben, etwa `"crouching"` oder `"sleeping"`. |
 | `name` | String | Nur für [virtuelle Spieler](#fake-players). Der Name mit 1 bis 16 Zeichen. Für virtuelle Spieler erforderlich. |
 | `skin` | Compound | Nur für [virtuelle Spieler](#fake-players). Der Skin im Format von `player_skin`. Ein leerer Compound steht für den Standardskin, der auch ohne Angabe gilt. |
+| `equipment` | Compound | Nur für virtuelle Entitäten eines lebenden Typs. Die gehaltenen und getragenen Stapel im Format von `item_make`, je Slot: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` und `saddle`. Ein leerer Compound leert den Slot. Benötigt Calcite 1.2. |
 | `lines` | Liste | Nur für Hologramme. Bis zu 256 Zeilen, jeweils als Zeichenkette oder Textkomponente. |
 | `nbt` | Compound | Werte aus der folgenden Liste im Speicherformat der Entität. |
 
 In `nbt` kannst du für alle Typen `CustomName`, `CustomNameVisible`, `Silent`, `NoGravity`, `Glowing` und `TicksFrozen` angeben. Für Block-, Gegenstands- und Textanzeigen stehen zusätzlich die Anzeigefelder (`transformation`, `billboard`, `brightness`, `view_range`, `shadow_radius`, `shadow_strength`, `width`, `height`, `glow_color_override`, `interpolation_duration`, `start_interpolation`, `teleport_duration`) zur Verfügung. Hinzu kommen für Blockanzeigen `block_state`, für Gegenstandsanzeigen `item` und `item_display` und für Textanzeigen `text`, `line_width`, `text_opacity`, `background`, `shadow`, `see_through`, `default_background` und `alignment`. Für Interaktionsentitäten kannst du `width`, `height` und `response` angeben. Der Server liest die Werte genauso ein wie beim Laden der jeweiligen Entität. Kann er einen Wert nicht lesen, bleibt der Standardwert erhalten. Den Text eines Hologramms legt `lines` fest, unabhängig von `nbt`.
 
-Bei einer Aktualisierung kannst du beliebige dieser Felder angeben. Die übrigen bleiben unverändert. Werte in `nbt` ergänzen die bisherigen Angaben. Änderst du `type`, gilt die Reichweite des neuen Typs, sofern du `range` nicht angibst. Nur die für alle Typen zulässigen `nbt`-Werte bleiben erhalten. Auch `name` und `skin` eines virtuellen Spielers entfallen. Jeder Spieler sieht über alle Plugins hinweg höchstens 4096 virtuelle Entitäten. Die Felder eines Objekts dürfen einschließlich der Textzeilen und der `nbt`-Werte aller Aktualisierungen höchstens 256 KiB belegen. Jede Zeichenkette darf in Modified UTF-8 höchstens 65535 Byte lang sein. Listen und Compounds dürfen im Übernahmeformat für Hot-Restarts höchstens 512 Ebenen tief verschachtelt sein. Eine Textzeile liegt dabei auf Ebene vier, ein `nbt`-Wert auf Ebene zwei. Für das Limit von 1048576 virtuellen Blöcken pro Ausführung zählen die Felder als ein Block plus ein weiterer pro 16 Byte. Die virtuellen Entitäten und Hologramme eines Plugins dürfen zusammen höchstens 32 MiB belegen. Würde das Erstellen oder Aktualisieren diese Grenze überschreiten, erhältst du `denied`.
+Bei einer Aktualisierung kannst du beliebige dieser Felder angeben. Die übrigen bleiben unverändert. Werte in `nbt` ergänzen die bisherigen Angaben. Änderst du `type`, gilt die Reichweite des neuen Typs, sofern du `range` nicht angibst. Nur die für alle Typen zulässigen `nbt`-Werte bleiben erhalten. Auch `name` und `skin` eines virtuellen Spielers sowie `equipment` entfallen. Bei einer Aktualisierung ändert `equipment` nur die angegebenen Slots. Jeder Spieler sieht über alle Plugins hinweg höchstens 4096 virtuelle Entitäten. Die Felder eines Objekts dürfen einschließlich der Textzeilen und der `nbt`-Werte aller Aktualisierungen höchstens 256 KiB belegen. Jede Zeichenkette darf in Modified UTF-8 höchstens 65535 Byte lang sein. Listen und Compounds dürfen im Übernahmeformat für Hot-Restarts höchstens 512 Ebenen tief verschachtelt sein. Eine Textzeile liegt dabei auf Ebene vier, ein `nbt`-Wert auf Ebene zwei. Für das Limit von 1048576 virtuellen Blöcken pro Ausführung zählen die Felder als ein Block plus ein weiterer pro 16 Byte. Die virtuellen Entitäten und Hologramme eines Plugins dürfen zusammen höchstens 32 MiB belegen. Würde das Erstellen oder Aktualisieren diese Grenze überschreiten, erhältst du `denied`.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -236,11 +237,11 @@ Abonniere `virtual_interact`, um zu erfahren, wenn Spieler die von deinem Plugin
 Eine virtuelle Entität vom Typ `player` ist ein virtueller Spieler, etwa ein Händler. Dafür brauchst du Calcite 1.2. Ein älterer Server antwortet mit `bad_argument`.
 
 ```calx
-import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
+import calcite.{AbiError, REGISTRY_ITEM, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
 import calcite.kit.{Source, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-// Shows the player who ran the command a guard only they see, with their own skin.
+// Shows the player who ran the command a guard only they see, with their own skin and a sword.
 fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
     let player = src.player() else fail AbiError { code: -1 }
     var spec = LinkedMap<String, Tag>()
@@ -249,6 +250,10 @@ fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObje
     spec.insert(String("pos"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
     spec.insert(String("name"), Tag.String(String("Guard")))
     spec.insert(String("skin"), try from_bytes(try ctx.player_skin(player)))
+    let sword = try ctx.item_make(try ctx.id_resolve(REGISTRY_ITEM, "minecraft:iron_sword"), 1, [])
+    var equipment = LinkedMap<String, Tag>()
+    equipment.insert(String("mainhand"), try from_bytes(sword))
+    spec.insert(String("equipment"), Tag.Compound(equipment))
     let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, to_bytes(Tag.Compound(spec)))
     try ctx.virtual_show(o, player)
     return o

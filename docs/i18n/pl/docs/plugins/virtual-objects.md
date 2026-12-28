@@ -200,12 +200,13 @@ Jeden obiekt reprezentuje jeden wirtualny byt. Może to być dowolny typ bytu, k
 | `pose` | String | Tylko dla wirtualnego bytu. Nazwa pozy zapisana małymi literami, na przykład `"crouching"` lub `"sleeping"`. |
 | `name` | String | Tylko dla [wirtualnego gracza](#fake-players). Nazwa o długości od 1 do 16 znaków. Wirtualny gracz musi ją mieć. |
 | `skin` | Tag złożony | Tylko dla [wirtualnego gracza](#fake-players). Skórka w formacie zwracanym przez `player_skin`. Pusty tag oznacza domyślną skórkę, która obowiązuje też, gdy nie podasz tego pola. |
+| `equipment` | Tag złożony | Tylko dla wirtualnego bytu żywego typu. Trzymane i noszone przedmioty w formacie zwracanym przez `item_make`, według miejsca: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` i `saddle`. Pusty tag opróżnia miejsce. Wymaga Calcite 1.2. |
 | `lines` | Lista | Tylko dla hologramu. Do 256 wierszy, każdy w postaci ciągu znaków lub komponentu tekstowego. |
 | `nbt` | Tag złożony | Wartości z poniższej listy w formacie używanym do zapisu bytu. |
 
 W `nbt` dla dowolnego typu bytu możesz podać `CustomName`, `CustomNameVisible`, `Silent`, `NoGravity`, `Glowing` i `TicksFrozen`. Byty wyświetlające blok, przedmiot lub tekst obsługują też wspólne pola wyświetlania (`transformation`, `billboard`, `brightness`, `view_range`, `shadow_radius`, `shadow_strength`, `width`, `height`, `glow_color_override`, `interpolation_duration`, `start_interpolation`, `teleport_duration`) oraz pola właściwe dla danego typu. Dla bloku jest to `block_state`, dla przedmiotu `item` i `item_display`, a dla tekstu `text`, `line_width`, `text_opacity`, `background`, `shadow`, `see_through`, `default_background` i `alignment`. Dla bytu interakcji możesz podać `width`, `height` i `response`. Serwer odczytuje wartości tak samo jak przy wczytywaniu danego bytu. Jeśli nie potrafi odczytać wartości, pozostawia wartość domyślną. Tekst hologramu pochodzi z pola `lines` niezależnie od zawartości `nbt`.
 
-Przy aktualizacji możesz podać dowolne z tych pól. Pozostałe zachowują swoje wartości. Wartości z `nbt` uzupełniają wcześniej podane dane. Po zmianie `type` obowiązuje zasięg nowego typu, chyba że podasz `range`. Z dotychczasowych wartości `nbt` pozostają tylko te dozwolone dla wszystkich typów. Znikają też pola `name` i `skin` wirtualnego gracza. Każdy gracz widzi łącznie do 4096 wirtualnych bytów ze wszystkich wtyczek. Pola obiektu wraz z wierszami tekstu i wartościami `nbt` ze wszystkich aktualizacji mogą zajmować do 256 KiB. Każdy ciąg znaków może mieć do 65 535 bajtów w kodowaniu Modified UTF-8. W formacie używanym przy restarcie na gorąco listy i tagi złożone mogą mieć do 512 poziomów zagnieżdżenia. Wiersz tekstu znajduje się na czwartym poziomie, a wartość `nbt` na drugim. Do limitu 1 048 576 wirtualnych bloków na jedno wykonanie pola wliczają się jako jeden blok plus kolejny za każde 16 bajtów. Wirtualne byty i hologramy jednej wtyczki mogą zajmować łącznie do 32 MiB. Próba utworzenia lub aktualizacji obiektu, która przekroczyłaby ten limit, zwraca `denied`.
+Przy aktualizacji możesz podać dowolne z tych pól. Pozostałe zachowują swoje wartości. Wartości z `nbt` uzupełniają wcześniej podane dane. Po zmianie `type` obowiązuje zasięg nowego typu, chyba że podasz `range`. Z dotychczasowych wartości `nbt` pozostają tylko te dozwolone dla wszystkich typów. Znikają też pola `name` i `skin` wirtualnego gracza oraz `equipment`. Przy aktualizacji `equipment` zmienia tylko podane miejsca. Każdy gracz widzi łącznie do 4096 wirtualnych bytów ze wszystkich wtyczek. Pola obiektu wraz z wierszami tekstu i wartościami `nbt` ze wszystkich aktualizacji mogą zajmować do 256 KiB. Każdy ciąg znaków może mieć do 65 535 bajtów w kodowaniu Modified UTF-8. W formacie używanym przy restarcie na gorąco listy i tagi złożone mogą mieć do 512 poziomów zagnieżdżenia. Wiersz tekstu znajduje się na czwartym poziomie, a wartość `nbt` na drugim. Do limitu 1 048 576 wirtualnych bloków na jedno wykonanie pola wliczają się jako jeden blok plus kolejny za każde 16 bajtów. Wirtualne byty i hologramy jednej wtyczki mogą zajmować łącznie do 32 MiB. Próba utworzenia lub aktualizacji obiektu, która przekroczyłaby ten limit, zwraca `denied`.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -236,11 +237,11 @@ Zasubskrybuj zdarzenie `virtual_interact`, aby otrzymywać informacje o tym, kie
 Wirtualny byt typu `player` to wirtualny gracz, na przykład sprzedawca. Wymaga Calcite 1.2. Starszy serwer zwraca `bad_argument`.
 
 ```calx
-import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
+import calcite.{AbiError, REGISTRY_ITEM, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
 import calcite.kit.{Source, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-// Shows the player who ran the command a guard only they see, with their own skin.
+// Shows the player who ran the command a guard only they see, with their own skin and a sword.
 fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
     let player = src.player() else fail AbiError { code: -1 }
     var spec = LinkedMap<String, Tag>()
@@ -249,6 +250,10 @@ fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObje
     spec.insert(String("pos"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
     spec.insert(String("name"), Tag.String(String("Guard")))
     spec.insert(String("skin"), try from_bytes(try ctx.player_skin(player)))
+    let sword = try ctx.item_make(try ctx.id_resolve(REGISTRY_ITEM, "minecraft:iron_sword"), 1, [])
+    var equipment = LinkedMap<String, Tag>()
+    equipment.insert(String("mainhand"), try from_bytes(sword))
+    spec.insert(String("equipment"), Tag.Compound(equipment))
     let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, to_bytes(Tag.Compound(spec)))
     try ctx.virtual_show(o, player)
     return o

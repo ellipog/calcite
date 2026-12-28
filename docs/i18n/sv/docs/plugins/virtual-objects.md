@@ -200,12 +200,13 @@ Ett falskt entitetsobjekt är en entitet av vilken typ som helst som en klient k
 | `pose` | String | Bara falsk entitet. Dess pose, med sitt namn i gemener, som `"crouching"` eller `"sleeping"`. |
 | `name` | String | Bara [falsk spelare](#fake-players). Dess namn, 1 till 16 tecken. En falsk spelare måste ha ett. |
 | `skin` | Compound | Bara [falsk spelare](#fake-players). Dess skin, som `player_skin` ger det. Ett tomt är standardskinnet, som också används om inget anges. |
+| `equipment` | Compound | Bara falsk entitet av en levande typ. Det den håller och bär, som `item_make` ger det, per plats: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` och `saddle`. En tom compound tömmer platsen. Kräver Calcite 1.2. |
 | `lines` | Lista | Bara hologram. Varje rad en sträng eller en textkomponent, högst 256. |
 | `nbt` | Compound | Värden som entitetens sparade data har dem, från listan nedan. |
 
 `nbt` kan ange `CustomName`, `CustomNameVisible`, `Silent`, `NoGravity`, `Glowing` och `TicksFrozen` för alla typer. En block-, föremåls- eller textvisning kan också ange sina visningsfält (`transformation`, `billboard`, `brightness`, `view_range`, `shadow_radius`, `shadow_strength`, `width`, `height`, `glow_color_override`, `interpolation_duration`, `start_interpolation`, `teleport_duration`), och sina egna: `block_state`; `item` och `item_display`; eller `text`, `line_width`, `text_opacity`, `background`, `shadow`, `see_through`, `default_background` och `alignment`. En interaktion kan ange `width`, `height` och `response`. Ett värde läses som entitetens egen inläsning läser det, så ett som den inte kan läsa lämnas med sitt standardvärde. Ett holograms text kommer från dess `lines`, inte `nbt`.
 
-En uppdatering kan ange vilka av dessa fält som helst och behåller resten. Värden i `nbt` läggs till de som angetts tidigare. En ny `type` tar den typens räckvidd om inte `range` anges, och behåller bara de `nbt`-värden som alla typer kan ha. En falsk spelares `name` och `skin` försvinner också. Varje spelare ser högst 4096 falska entiteter över alla pluginers objekt. Ett objekts fält, med dess rader och varje uppdaterings `nbt`-värden, tar högst 256 KiB, dess strängar högst 65535 byte vardera i Modified UTF-8, och dess listor och compounds högst 512 nivåer djupt som en hot restart för dem vidare, där en rad ligger fyra nivåer in och ett `nbt`-värde två. De räknas mot ett anrops 1048576 falska block som ett, och ett till för varje 16 byte. En plugins falska entiteter och hologram tar högst 32 MiB totalt, och ett skapande eller en uppdatering utöver det ger `denied`.
+En uppdatering kan ange vilka av dessa fält som helst och behåller resten. Värden i `nbt` läggs till de som angetts tidigare. En ny `type` tar den typens räckvidd om inte `range` anges, och behåller bara de `nbt`-värden som alla typer kan ha. En falsk spelares `name` och `skin` försvinner också, liksom `equipment`. I en uppdatering ändrar `equipment` bara de platser som anges. Varje spelare ser högst 4096 falska entiteter över alla pluginers objekt. Ett objekts fält, med dess rader och varje uppdaterings `nbt`-värden, tar högst 256 KiB, dess strängar högst 65535 byte vardera i Modified UTF-8, och dess listor och compounds högst 512 nivåer djupt som en hot restart för dem vidare, där en rad ligger fyra nivåer in och ett `nbt`-värde två. De räknas mot ett anrops 1048576 falska block som ett, och ett till för varje 16 byte. En plugins falska entiteter och hologram tar högst 32 MiB totalt, och ett skapande eller en uppdatering utöver det ger `denied`.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -236,11 +237,11 @@ Prenumerera på `virtual_interact` för att få attacker och användningar på d
 En falsk entitet av typen `player` är en falsk spelare, till exempel en butiksägare. Det kräver Calcite 1.2. En äldre server svarar med `bad_argument`.
 
 ```calx
-import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
+import calcite.{AbiError, REGISTRY_ITEM, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
 import calcite.kit.{Source, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-// Shows the player who ran the command a guard only they see, with their own skin.
+// Shows the player who ran the command a guard only they see, with their own skin and a sword.
 fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
     let player = src.player() else fail AbiError { code: -1 }
     var spec = LinkedMap<String, Tag>()
@@ -249,6 +250,10 @@ fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObje
     spec.insert(String("pos"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
     spec.insert(String("name"), Tag.String(String("Guard")))
     spec.insert(String("skin"), try from_bytes(try ctx.player_skin(player)))
+    let sword = try ctx.item_make(try ctx.id_resolve(REGISTRY_ITEM, "minecraft:iron_sword"), 1, [])
+    var equipment = LinkedMap<String, Tag>()
+    equipment.insert(String("mainhand"), try from_bytes(sword))
+    spec.insert(String("equipment"), Tag.Compound(equipment))
     let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, to_bytes(Tag.Compound(spec)))
     try ctx.virtual_show(o, player)
     return o
