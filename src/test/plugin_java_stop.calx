@@ -1,0 +1,236 @@
+/// A server that's stopped while chunks wait for the converted plugin that makes them (CAL-2839): it ends, and what
+/// was there is saved, the blocks, the players and what the plugin writes as it's disabled. The plugin asks for more
+/// chunks as it's disabled, and reads a block of one that isn't made yet. The chunks nobody waited for are made by the
+/// plugin after the next start, and not by Minecraft.
+module test.plugin_java_stop
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.thread
+import std.time.{Instant}
+import test.support.hostile.{answer}
+import test.support.java_class.{jar_of}
+import test.support.java_lines.{class_text}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+/// Each way, how many chunks are asked for before the stop, three apart, so each has neighbours of its own.
+const MANY: i32 = 10
+
+const START: str = #"
+known class probe/Striped org/bukkit/generator/BiomeProvider
+known probe/Striped.<init>()V
+known class probe/Floor org/bukkit/generator/ChunkGenerator
+known probe/Floor.<init>()V
+enable
+  World own = new WorldCreator("own").seed(2839L).generator(new Floor()).biomeProvider(new Striped()).createWorld()
+  log "own", own.getName()
+command put
+  World w = Bukkit.getWorld("own") as World
+  w.addPluginChunkTicket(100, 100, this)
+  w.getBlockAt(1605, 200, 1605).setType(Material.EMERALD_BLOCK)
+  Bukkit.getPlayer("Ann").getInventory().setItem(4, new ItemStack(Material.DIAMOND, 7))
+  log "put", w.getBlockAt(1605, 200, 1605).getType()
+command near
+  log "near", (Bukkit.getWorld("own") as World).getBlockAt(12000, 63, 12000).getType()
+command read
+  getConfig().set("at", "8000")
+  getConfig().set("stopped", null)
+  log "reads", getConfig().getString("at"), getConfig().getString("stopped")
+command look
+  World w = Bukkit.getWorld("own") as World
+  log "stopped", getConfig().getString("stopped"), Bukkit.getPlayer("Ann").getInventory().getItem(4)
+  log "had", w.getBlockAt(1605, 63, 1605).getType(), w.getBlockAt(1605, 200, 1605).getType()
+"#
+
+/// As it's disabled, with the chunks it asks for between.
+const STOPS: str = #"
+disable
+  World w = Bukkit.getWorld("own") as World
+  int at = Integer.parseInt(getConfig().getString("at", "1605"))
+  log "disabling", w.getBlockAt(at, 63, at).getType()
+"#
+
+const STOPPED: str = #"
+  getConfig().set("stopped", "yes")
+  saveConfig()
+  log "disabled"
+"#
+
+/// A floor of gold up to 63, and desert and forest in turn, a cell of four blocks each.
+const CLASSES: str = #"
+class probe/Striped extends org/bukkit/generator/BiomeProvider
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/generator/BiomeProvider.<init> ()V
+return
+end
+method getBiome (Lorg/bukkit/generator/WorldInfo;III)Lorg/bukkit/block/Biome; public
+iload_2
+iload 4
+iadd
+iconst_4
+iand
+ifne forest
+getstatic org/bukkit/block/Biome.DESERT Lorg/bukkit/block/Biome;
+areturn
+label forest
+getstatic org/bukkit/block/Biome.FOREST Lorg/bukkit/block/Biome;
+areturn
+end
+method getBiomes (Lorg/bukkit/generator/WorldInfo;)Ljava/util/List; public
+iconst_2
+anewarray java/lang/Object
+dup
+iconst_0
+getstatic org/bukkit/block/Biome.DESERT Lorg/bukkit/block/Biome;
+aastore
+dup
+iconst_1
+getstatic org/bukkit/block/Biome.FOREST Lorg/bukkit/block/Biome;
+aastore
+invokestatic java/util/Arrays.asList ([Ljava/lang/Object;)Ljava/util/List;
+areturn
+end
+endclass
+class probe/Floor extends org/bukkit/generator/ChunkGenerator
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/generator/ChunkGenerator.<init> ()V
+return
+end
+method generateNoise (Lorg/bukkit/generator/WorldInfo;Ljava/util/Random;IILorg/bukkit/generator/ChunkGenerator$ChunkData;)V public
+aload 5
+iconst_0
+iconst_0
+iconst_0
+bipush 16
+bipush 64
+bipush 16
+getstatic org/bukkit/Material.GOLD_BLOCK Lorg/bukkit/Material;
+invokeinterface org/bukkit/generator/ChunkGenerator$ChunkData.setRegion (IIIIIILorg/bukkit/Material;)V
+return
+end
+endclass
+"#
+
+/// The lines that ask for chunks from `x`, 1000 on, `MANY` each way.
+fn asks(x: i32) -> String {
+    var lines: List<String> = []
+    for i in 0..MANY * MANY { lines.push("  w.getChunkAtAsync({x + i % MANY * 3}, {1000 + i / MANY * 3})") }
+    return lines.join("\n")
+}
+
+/// What `look` says of one of the chunks that were asked for before the stop, and one from while it stopped.
+fn looks() -> String {
+    var lines: List<String> = []
+    for x in [1000 + 3 * (MANY - 1), 2000 + 3 * (MANY - 1)] {
+        let (bx, bz) = (x * 16 + 8, (1000 + 3 * (MANY - 1)) * 16 + 8)
+        lines.push("  log \"later\", w.getBlockAt({bx}, 63, {bz}).getType(), w.getBlockAt({bx}, 64, {bz}).getType()")
+    }
+    return lines.join("\n")
+}
+
+fn said(s: mut Server, command: str) -> List<String> {
+    s.listen()
+    s.log.clear()
+    let reply = answer(mut s.rig, String(command))
+    s.whole.push("{command}: {reply}")
+    s.rig.tick_n(1)
+    s.listen()
+    return s.log.map(|l| l[(l.find("] ") ?? 0) + 2..].copy())
+}
+
+/// Has a command run in the middle of all that goes on, so nothing that waits is done with first.
+fn right_now(s: mut Server, command: str) {
+    s.rig.server.rcon(String(command))
+    let reply = s.rig.server.rcon_reply()
+    s.whole.push("{command}: {reply}")
+}
+
+/// Whether a chunk still waits for the plugin.
+fn waits(s: Server) -> bool {
+    let driver = s.rig.server.driver.value else return false
+    let desk = driver.host.bindings.terrain.copy() else return false
+    return not desk.waiting().is_empty()
+}
+
+/// Whether a chunk comes to wait for the plugin, which a worker that's at another first asks for a little later.
+fn waits_soon(s: Server) -> bool {
+    let began = unsafe { Instant.now() }
+    while not waits(s) and unsafe { Instant.now() }.secs_since(began) < 20.0 { unsafe { thread.sleep(1000000) } }
+    return waits(s)
+}
+
+/// Asks for many chunks, and stops the server while the workers wait for the plugin to make them.
+fn stop_amid(s: mut Server, command: str) {
+    right_now(mut s, command)
+    s.rig.now += 50000000
+    s.rig.server.tick(s.rig.now)
+    let still = waits_soon(s)
+    s.want(still, "no chunk waits as the server stops, so this tests nothing")
+    let began = unsafe { Instant.now() }
+    s.stop()
+    let took = unsafe { Instant.now() }.secs_since(began)
+    s.want(took < 90.0, "it took {took} s to stop")
+    let whole = s.whole.copy()
+    let ran_out = s.spent.copy()
+    s.want(whole.contains("[stop] disabling GOLD_BLOCK") and whole.contains("[stop] disabled") and ran_out.is_empty(), "it was disabled: {ran_out}")
+    s.all_well()
+}
+
+fn started(dir: String) -> Server {
+    var s = Server.start(dir.copy(), worlds: true, saves: true)
+    // A server that isn't optimized takes long to make a plugin's chunks.
+    if let d = mut s.rig.server.driver.value { d.host.limit_waits(120000000000) }
+    _ = s.join("Ann")
+    s.rig.tick_n(2)
+    return s
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    make_dir_all(join(dir.copy(), "plugins"))!
+    let jar = join(dir.copy(), "stop.jar")
+    let many = "command many\n  World w = Bukkit.getWorld(\"own\") as World\n{asks(1000)}\n  log \"asked\"\n"
+    let more = "command more\n  World w = Bukkit.getWorld(\"own\") as World\n{asks(3000)}\n  log \"asked\"\n"
+    let later = "command later\n  World w = Bukkit.getWorld(\"own\") as World\n{asks(4000)}\n  log \"asked\"\n"
+    write(jar.copy(), jar_of("{class_text("Stop", "{START}\n{looks()}\n{many}{more}{later}{STOPS}\n{asks(2000)}\n{STOPPED}")}{CLASSES}"))!
+    let report = convert(calx, [jar], join(dir.copy(), "plugins/stop.calcite"))
+    assert(not report.contains("aren't there"), report)
+
+    var first = started(dir)
+    let put = said(mut first, "put")
+    first.want(put == ["put EMERALD_BLOCK"], "the block it puts: {put}")
+    first.rig.tick_n(2)
+    // It reads a block of a chunk that isn't made yet, which comes before the others.
+    right_now(mut first, "many")
+    right_now(mut first, "near")
+    let others = waits_soon(first)
+    first.listen()
+    let whole = first.whole.copy()
+    let ran_out = first.spent.copy()
+    first.want(whole.contains("[stop] asked") and whole.contains("[stop] near GOLD_BLOCK") and others, "one that's read at once: {others}, {ran_out}")
+    stop_amid(mut first, "more")
+
+    var second = started(dir)
+    let looked = said(mut second, "look")
+    second.want(looked == ["stopped yes ItemStack\{DIAMOND x 7\}", "had GOLD_BLOCK EMERALD_BLOCK", "later GOLD_BLOCK AIR", "later GOLD_BLOCK AIR"], "after the next start: {looked}")
+    // From now on it reads a block of a new chunk as it's disabled.
+    let set = said(mut second, "read")
+    second.want(set == ["reads 8000 null"], "what it's to read: {set}")
+    stop_amid(mut second, "later")
+
+    var third = started(dir)
+    let kept = said(mut third, "look")
+    third.want(kept == looked, "after the stop after that: {kept}")
+    third.stop()
+    third.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
