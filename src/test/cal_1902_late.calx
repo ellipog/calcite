@@ -3,7 +3,8 @@
 /// Each case keeps the read of one chunk back and checks that each entity is there once: in the world, on
 /// the disk, and after a crash. Others have an entity in a chunk nobody asked for, which the server asks for
 /// itself (CAL-2914), and the pregens' cases one in a chunk made after it came there (CAL-2913). `changes` has
-/// one change while an empty server's paused, which no later batch would take to the disk (CAL-3512).
+/// one change while an empty server's paused, which no later batch would take to the disk (CAL-3512), and
+/// `lowered` just before a shorter `pause-when-empty-seconds` pauses it (CAL-3520).
 module test.cal_1902_late
 
 import java.uuid.{Uuid}
@@ -14,6 +15,7 @@ import resources.identifier.{Identifier}
 import server.link.{Link}
 import server.log.{Entry}
 import server.network.{RestartDeadline, RestartSettle}
+import server.rpc.{runs_of}
 import std.bytes.{u32_be}
 import std.env.{os, variable}
 import std.fs.{copy, is_dir, is_file, list, make_dir_all, read, remove_dir_all, rename, write}
@@ -38,6 +40,8 @@ const SLOW: ChunkPos = ChunkPos { x: 64, z: 0 }
 const MADE: ChunkPos = ChunkPos { x: 70, z: 0 }
 const PIG: str = "\"stored\""
 const COW: str = "\"came\""
+// What sets `pause-when-empty-seconds` through the management API.
+const PAUSE: str = "serversettings/pause_when_empty_seconds/set"
 const ITEM: str = "minecraft:emerald"
 // The levels, in the order the server has them.
 const LEVELS: [str; 3] = ["overworld", "the_nether", "the_end"]
@@ -114,6 +118,34 @@ impl Case {
         self.rig.server.slow_entity_read_for_test(0, none)
         self.rig.tick_n(3)
         assert(self.rig.server.entity_reads_away_for_test(0) == 0, "the read didn't come in")
+    }
+
+    // What a management client asks for in one message, which no tick comes between: each method and what
+    // it's given.
+    fn manage(mut self, asked: List<(str, str)>) {
+        let items = asked.map(|a| "\{\"id\":1,\"method\":\"{a.0}\",\"name\":\"{a.0}\",\"params\":[{a.1}]\}")
+        let answers = self.rig.server.rpc_answers(1, 1, runs_of("[{items.join(",")}]"))
+        assert(answers.len() == asked.len(), "{answers.len()} answers")
+    }
+
+    // Ticks till the server would stop ticking, as an empty one does.
+    fn till_idle(mut self, at: str) {
+        for _ in 0..500 {
+            if self.rig.server.can_deep_idle() { return }
+            self.rig.tick()
+            self.rig.wait_step()
+        }
+        panic("the server never idles, {at}")
+    }
+
+    // Gives the entity thread 30 seconds to write all it has, with no tick of the server.
+    fn entities_written(mut self) {
+        let since = unsafe { Instant.now() }
+        while unsafe { Instant.now() }.secs_since(since) < 30.0 {
+            let left = self.rig.server.entity_io_for_test(0)!
+            if left.queued == 0 and left.writes == 0 { return }
+            self.rig.wait_step()
+        }
     }
 
     fn on_disk(mut self) -> String {
@@ -524,13 +556,8 @@ fn changes_in_a_pause(v: Vanilla) {
         }
         assert(paused, "the server hasn't paused")
         if save != "" { c.run(save) }
-        // The server doesn't tick any more, as an empty one doesn't. The entity thread has 30 seconds.
-        let saved_at = unsafe { Instant.now() }
-        while unsafe { Instant.now() }.secs_since(saved_at) < 30.0 {
-            let left = c.rig.server.entity_io_for_test(0)!
-            if left.queued == 0 and left.writes == 0 { break }
-            c.rig.wait_step()
-        }
+        // The server doesn't tick any more, as an empty one doesn't.
+        c.entities_written()
         let found = c.after_crash(pruned: true)
         once(found.copy(), [PIG, COW], "with the {name} name")
         if found.split("\"{name}\"").len() != 2 { lost.push("{name}, {if save == "" { "saved by the pause" } else { save }}") }
@@ -538,6 +565,51 @@ fn changes_in_a_pause(v: Vanilla) {
     assert(lost.is_empty(), "a crash in the pause loses the names: {lost}")
     c.stop()
     println("ok changes-in-a-pause")
+}
+
+// A cow's renamed and saved while a server's empty but not paused, so that the save waits for the journal's
+// next batch. Before that one, the management API sets the pause to less than the server's been empty for,
+// which pauses it at its next tick with no autosave. A crash in the pause finds the name, and so does one
+// after the paused server was set to go on, saved and paused again with no tick between. Nor does the server
+// stop ticking, as an empty one does, before the tick that has such a save written (CAL-3520).
+fn lowered_pause(v: Vanilla) {
+    var c = start(v, String("lowered"), true)
+    c.rig.server.set_pause_when_empty(60)
+    c.rig.tick_n(40)
+    _ = c.rig.server.take_logs()
+    var lost = List<String>()
+    for name in ["lowered", "raised and lowered"] {
+        let told = answer(mut c.rig, "data merge entity @e[tag=came,limit=1] \{CustomName:\"{name}\"\}")
+        assert(told.contains("Modified"), "the name {name}: {told}")
+        c.manage([(PAUSE, "60"), ("server/save", "false"), (PAUSE, "1")])
+        let time = answer(mut c.rig, String("time query gametime"))
+        c.rig.tick_n(20)
+        let later = answer(mut c.rig, String("time query gametime"))
+        assert(time == later, "the server hasn't paused, {name}: {time}, then {later}")
+        assert(not c.rig.server.take_logs().any(|e| e.message.contains("pausing")), "the pause had an autosave, {name}")
+        c.entities_written()
+        let found = c.after_crash(pruned: true)
+        once(found.copy(), [PIG, COW], "with the pause {name}")
+        if found.split("\"{name}\"").len() != 2 { lost.push(String(name)) }
+    }
+    assert(lost.is_empty(), "a crash in the pause loses the names: {lost}")
+    c.till_idle("in the pause")
+    let told = answer(mut c.rig, "data merge entity @e[tag=came,limit=1] \{CustomName:\"sprinted\"\}")
+    assert(told.contains("Modified"), "the name sprinted: {told}")
+    for command in ["tick sprint 1000", "save-all", "tick sprint stop"] { c.run(command) }
+    // Long enough for all that would keep it from idling but the batch to come.
+    let saved_at = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.secs_since(saved_at) < 3.0 {
+        c.rig.wait_step()
+        assert(not c.rig.server.can_deep_idle(), "the server idles with a save that waits for its next tick")
+    }
+    c.till_idle("after the save")
+    c.entities_written()
+    let found = c.after_crash(pruned: true)
+    once(found.copy(), [PIG, COW], "with a sprint in the pause")
+    assert(found.split("\"sprinted\"").len() == 2, "a crash once the server idles loses the name")
+    c.stop()
+    println("ok lowered-pause")
 }
 
 // A cow's teleported into a chunk nobody asked for while an empty server is paused, and `/reload` saves the
@@ -926,12 +998,38 @@ fn replays_a_pause(v: Vanilla) {
     println("ok replays-a-pause")
 }
 
+// So does one that a shorter time pauses with no autosave, just as a cow came into a chunk nobody asked for,
+// which it reads first, though a replay has no journal to make a batch of (CAL-3520).
+fn replays_a_lowered_pause(v: Vanilla) {
+    var c = start(v, String("replays-lowered"), true, false, true)
+    c.rig.server.set_pause_when_empty(60)
+    let hub = c.rig.join(String("Hub"))
+    c.rig.tick_n(5)
+    c.rig.net.close(c.rig.clients[hub].conn)
+    c.rig.clients[hub].closed = true
+    while c.rig.server.players_online() > 0 { c.rig.tick() }
+    c.rig.tick_n(40)
+    c.run("tp @e[tag=came] 1124.5 -60 4.5")
+    c.manage([(PAUSE, "1")])
+    c.rig.tick_n(5)
+    _ = c.rig.join(String("Alice"))
+    c.rig.tick_n(20)
+    assert(not c.rig.server.take_logs().any(|e| e.message.contains("pausing")), "the recorded pause had an autosave")
+    let log = c.rig.server.take_log()
+    c.stop()
+    var server = open_server_on(v, Link.replay(log)!, "{c.base}/replay", true, false)
+    server.set_pause_when_empty(60)
+    let report = server.replay_all()
+    assert(report.same() and report.compared > 0, "the replay of a lowered pause: {report.to_string()}")
+    println("ok replays-a-lowered-pause")
+}
+
 pub fn main() {
     var v = load_vanilla_data()
     v.world.settings.entities_wait_ns = 5000000
     // Not an argument: CI's suite is one program, whose arguments are the names of the tests it runs.
     let only = variable("CALCITE_CAL1902_CASE") ?? String()
-    assert(only.is_empty() or ["unloads", "saves", "moves", "teleports", "dismounts", "pauses", "changes", "leaves", "stops", "restarts", "regions", "pregens", "replays"].any(|name| only == name), "there's no case {only}")
+    assert(only.is_empty() or ["unloads", "saves", "moves", "teleports", "dismounts", "pauses", "changes", "lowered", "leaves", "stops", "restarts", "regions", "pregens", "replays"].any(|name| only == name), "there's no case {only}")
     if only.is_empty() or only == "unloads" { unloads(v) }
     if only.is_empty() or only == "saves" { saves(v) }
     if only.is_empty() or only == "moves" {
@@ -955,6 +1053,7 @@ pub fn main() {
         reloads_in_a_pause(v)
     }
     if only.is_empty() or only == "changes" { changes_in_a_pause(v) }
+    if only.is_empty() or only == "lowered" { lowered_pause(v) }
     if only.is_empty() or only == "leaves" { leaves(v) }
     if only.is_empty() or only == "stops" {
         stops(v, false)
@@ -984,6 +1083,7 @@ pub fn main() {
     if only.is_empty() or only == "replays" {
         replays(v)
         replays_a_pause(v)
+        replays_a_lowered_pause(v)
     }
     println("ok")
 }

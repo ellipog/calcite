@@ -5,6 +5,7 @@ import { usePathname, useRouter } from 'next/navigation';
 import { useLocale } from '@/components/locale-provider';
 import { cn } from '@/lib/cn';
 import { HTML_LANG, LOCALE_COOKIE, LOCALE_LABELS, localePath, LOCALES, preferredLocale, stripLocale, type Locale } from '@/lib/i18n/config';
+import { LANGUAGE_PICKED } from '@/lib/store/config';
 
 const OpenPicker = createContext<() => void>(() => {});
 
@@ -127,6 +128,8 @@ function useSwitchLocale() {
 		if (next === locale) return;
 		const { path } = stripLocale(pathname);
 		router.push(localePath(next, path) + window.location.search + window.location.hash);
+		// The store's pages use this click to get the browser's translator ready.
+		window.dispatchEvent(new CustomEvent<Locale>(LANGUAGE_PICKED, { detail: next }));
 	};
 }
 

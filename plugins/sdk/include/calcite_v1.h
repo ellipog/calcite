@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 38u
-#define CALCITE_V1_ABI_VERSION 0x10026u
-#define CALCITE_V1_FN_COUNT 435u
+#define CALCITE_V1_ABI_MINOR 40u
+#define CALCITE_V1_ABI_VERSION 0x10028u
+#define CALCITE_V1_FN_COUNT 438u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -547,6 +547,25 @@ extern "C" {
 #define CALCITE_V1_STATE_CAUSE_CLIENT 4u
 #define CALCITE_V1_STATE_CAUSE_MANAGEMENT 5u
 #define CALCITE_V1_STATE_CAUSE_TEST 6u
+#define CALCITE_V1_BLOCK_FLAG_AIR 1u
+#define CALCITE_V1_BLOCK_FLAG_SOLID 2u
+#define CALCITE_V1_BLOCK_FLAG_REPLACEABLE 4u
+#define CALCITE_V1_BLOCK_FLAG_LIQUID 8u
+#define CALCITE_V1_BLOCK_FLAG_FLUID_SOURCE 16u
+#define CALCITE_V1_BLOCK_FLAG_FULL_CUBE 32u
+#define CALCITE_V1_BLOCK_FLAG_OPAQUE 64u
+#define CALCITE_V1_BLOCK_FLAG_CONDUCTOR 128u
+#define CALCITE_V1_BLOCK_FLAG_NEEDS_TOOL 256u
+#define CALCITE_V1_BLOCK_FLAG_LAVA_BURNS 512u
+#define CALCITE_V1_BLOCK_FLAG_RANDOM_TICKS 1024u
+#define CALCITE_V1_BLOCK_FLAG_COLLIDES 2048u
+#define CALCITE_V1_BLOCK_FLAG_FALLS 4096u
+#define CALCITE_V1_PUSH_REACTION_MOVES 0u
+#define CALCITE_V1_PUSH_REACTION_PUSHES 1u
+#define CALCITE_V1_PUSH_REACTION_BREAKS 2u
+#define CALCITE_V1_PUSH_REACTION_BLOCKED 3u
+#define CALCITE_V1_BLOCK_SHAPE_KIND_COLLISION 0u
+#define CALCITE_V1_BLOCK_SHAPE_KIND_OUTLINE 1u
 #define CALCITE_V1_SOUND_SOURCE_MASTER 0u
 #define CALCITE_V1_SOUND_SOURCE_MUSIC 1u
 #define CALCITE_V1_SOUND_SOURCE_RECORDS 2u
@@ -1850,6 +1869,49 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, difficulty) == 32, "Calci
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, flags) == 36, "CalciteV1WorldState.flags is at 36");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, reserved) == 40, "CalciteV1WorldState.reserved is at 40");
 
+/* What a block state is like, the same wherever it's placed. */
+typedef struct CalciteV1BlockInfo {
+    uint64_t block;
+    uint64_t block_entity;
+    uint64_t fluid;
+    uint32_t state;
+    uint32_t default_state;
+    uint32_t flags;
+    uint32_t push;
+    float hardness;
+    float blast_resistance;
+    uint32_t light;
+    uint32_t opacity;
+    uint32_t fluid_amount;
+    uint32_t ignite_odds;
+    uint32_t burn_odds;
+    uint32_t sturdy;
+    uint64_t item;
+    float slipperiness;
+    uint32_t map_color;
+    uint32_t reserved[2];
+} CalciteV1BlockInfo;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockInfo) == 96, "CalciteV1BlockInfo is 96 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockInfo, block) == 0, "CalciteV1BlockInfo.block is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockInfo, block_entity) == 8, "CalciteV1BlockInfo.block_entity is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockInfo, fluid) == 16, "CalciteV1BlockInfo.fluid is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockInfo, state) == 24, "CalciteV1BlockInfo.state is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockInfo, default_state) == 28, "CalciteV1BlockInfo.default_state is at 28");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockInfo, flags) == 32, "CalciteV1BlockInfo.flags is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockInfo, push) == 36, "CalciteV1BlockInfo.push is at 36");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockInfo, hardness) == 40, "CalciteV1BlockInfo.hardness is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockInfo, blast_resistance) == 44, "CalciteV1BlockInfo.blast_resistance is at 44");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockInfo, light) == 48, "CalciteV1BlockInfo.light is at 48");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockInfo, opacity) == 52, "CalciteV1BlockInfo.opacity is at 52");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockInfo, fluid_amount) == 56, "CalciteV1BlockInfo.fluid_amount is at 56");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockInfo, ignite_odds) == 60, "CalciteV1BlockInfo.ignite_odds is at 60");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockInfo, burn_odds) == 64, "CalciteV1BlockInfo.burn_odds is at 64");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockInfo, sturdy) == 68, "CalciteV1BlockInfo.sturdy is at 68");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockInfo, item) == 72, "CalciteV1BlockInfo.item is at 72");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockInfo, slipperiness) == 80, "CalciteV1BlockInfo.slipperiness is at 80");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockInfo, map_color) == 84, "CalciteV1BlockInfo.map_color is at 84");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockInfo, reserved) == 88, "CalciteV1BlockInfo.reserved is at 88");
+
 /* What `data_folder_stat` found. */
 typedef struct CalciteV1DataFolderStat {
     uint64_t size;
@@ -2309,6 +2371,9 @@ typedef struct CalciteHostV1 {
     int32_t (*crafting_transfer)(void* host, uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
     int32_t (*recipe_holders_stream)(void* host, uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
     int32_t (*connection_resend_light)(void* host, uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z, int32_t lowest_section, int32_t highest_section);
+    int32_t (*block_info)(void* host, uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*block_shape)(void* host, uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_guards_read)(void* host, uint64_t ctx, uint64_t world, int64_t from, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3526,8 +3591,22 @@ CALCITE_V1_IMPORT("world_changes_read") int32_t calcite_v1_world_changes_read(ui
  * spawning where other mobs may, 54 healing from food or in peaceful, and 55 growing hungry, these
  * for members too. Both 2 and 3 cover adding, moving, hurting and removing entities other than
  * players, and changing their data and items. An explosion a box refuses also leaves the item
- * frames, paintings, stands, vehicles and dropped items in it. Returns `bad_argument` for a
- * malformed box, a message too long to show or any other cause. (ID 260)
+ * frames, paintings, stands, vehicles and dropped items in it. A box with a list of types says all
+ * it says about those only, or about all but those, and leaves the rest to boxes below it. It may
+ * name 4 to 8, about the entity that blows up, which a bed or a respawn anchor hasn't got; 20,
+ * about the mob; 21, 22, 23 and 25, about the block that grows, spreads, dies or melts or what its
+ * place turns into; 24, about what forms; 33 and 52, about the mob; 35 and 40 to 42, about the
+ * entity; 36, about the block or entity broken; 37, about the block placed or changed, the entity
+ * put up or changed, or the item used where it has a part in it, which it hasn't in setting a
+ * repeater, picking berries or turning what's in an item frame; 38, 39, 43 and 44, about the
+ * block, or the entity opened; and 49, about the item. A name counts in every registry that has
+ * it, one that none has is about nothing, and a tag is what it holds after `/reload` too. Boxes
+ * with the same number are one place for what comes from outside. Returns `bad_argument` for a
+ * malformed box, a message too long to show or lists longer than they may be, and for any other
+ * cause, or one that is about no type in a box with a list of types. A message that is a text
+ * component fails as `player_send` does: with `bad_layout` for bytes that aren't NBT,
+ * `bad_argument` for one that isn't a component, and `wrong_phase` before the server can read one.
+ * (ID 260)
  */
 CALCITE_V1_IMPORT("world_guards_set") int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
 /* Queues an edit of any number of blocks, biomes and entities anywhere in a world. It starts with
@@ -4358,6 +4437,27 @@ CALCITE_V1_IMPORT("recipe_holders_stream") int32_t calcite_v1_recipe_holders_str
  * 434)
  */
 CALCITE_V1_IMPORT("connection_resend_light") int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z, int32_t lowest_section, int32_t highest_section);
+/* What a block state is like, vanilla's or a plugin's: its block, hardness, light, fluid, how it
+ * burns and more. It needs no world, and the answer for a state is the same for as long as the
+ * server runs. Returns `bad_argument` for a number that isn't a state, and `wrong_phase` while
+ * loading, when the custom blocks aren't all there yet, and in a storage call or a worldgen
+ * provider's `init` or `shutdown`. (ID 435)
+ */
+CALCITE_V1_IMPORT("block_info") int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+/* The boxes that make up a block state's shape, with no entity in mind and before any shift by its
+ * place. It can differ in the world: flowers, bamboo, pointed dripstone and a few others stand a
+ * little off center, scaffolding and powder snow go by who asks, and an open shulker box and a
+ * moving piston by their block entity. Returns `bad_argument` for a number that isn't a state or a
+ * `BlockShapeKind`, and `wrong_phase` where `block_info` does. (ID 436)
+ */
+CALCITE_V1_IMPORT("block_shape") int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+/* The boxes this plugin guards in a world, such as those it finds there after a restart. It gives
+ * what holds now, so not what the same call has set, and never another plugin's. Put the pages
+ * together and `world_guards_set` takes them as they are. The boxes come highest priority first
+ * and otherwise as they were given, the members of each group by their UUIDs, and names with their
+ * namespace. A plugin with none there reads a set of no boxes. (ID 437)
+ */
+CALCITE_V1_IMPORT("world_guards_read") int32_t calcite_v1_world_guards_read(uint64_t ctx, uint64_t world, int64_t from, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

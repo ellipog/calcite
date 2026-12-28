@@ -223,6 +223,38 @@ Przy zapisie podajesz flagi [`BlockUpdate`](api/types.md#blockupdate), tak jak w
 | `block_entity_nbt_merge(world, pos, nbt)` | Scala podane dane NBT z danymi bytu blokowego, tak jak `/data merge block`, i wysyła wynik do klientów. | `out_of_region`. `not_found`, jeśli nie ma tam bytu blokowego. `bad_layout`, jeśli bajty nie tworzą pojedynczego tagu NBT, i `bad_argument`, jeśli nie jest to tag złożony. `denied` bez uprawnienia `console` w przypadku bloków, których dane w standardowym Minecrafcie mogą zmieniać tylko operatorzy. Należą do nich bloki poleceń, pulpity, tabliczki, wiszące tabliczki, generatory potworów i generatory prób. `budget_exceeded` po przekroczeniu 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Ustawia tabelę łupów i ziarno dla wczytanego bloku pojemnika w tym regionie, tak jak `/data merge block`. Łupy pozostają do wylosowania. Funkcja wymaga uprawnienia `world_write`. Aby w tym samym wywołaniu przypisać łupy nowo postawionemu pojemnikowi, dodaj tę operację do kolejki po `block_set`. Wartość zero oznacza użycie standardowego źródła losowości. | `bad_argument` dla nieprawidłowego identyfikatora tabeli lub bloku, który nie przechowuje tabeli łupów. |
 
+## Właściwości bloku {#what-a-block-is-like}
+
+Poniższe funkcje opisują stan bloku niezależnie od miejsca, w którym się znajduje. Dotyczy to zarówno bloków z wersji Vanilla, jak i bloków wtyczek. Funkcje są dostępne od wersji 1.39 API, nie wymagają świata ani dodatkowych uprawnień i działają w każdym zakresie po załadowaniu wtyczek. Zwracają `wrong_phase` tylko w wywołaniu zapisu świata, w `init` i `shutdown` dostawcy generowania świata oraz podczas obsługi [zdarzeń rejestrujących działania](events.md#blocks-items-and-inventories).
+
+| Wywołanie | Wynik | Błędy |
+| --- | --- | --- |
+| `block_info(state)` | Struktura [`BlockInfo`](api/types.md#blockinfo) opisująca blok, jego twardość i odporność na wybuchy, światło emitowane i pochłaniane, płyn i byt blokowy, palność, ściany dające oparcie, reakcję na tłok, przedmiot, którym stawia się blok, śliskość, kolor na mapie i bity `BLOCK_FLAG_`, które wskazują m.in., czy blok jest stały, można go zastąpić, spada lub wymaga narzędzia. | `bad_argument` dla liczby, która nie jest stanem. `wrong_phase` podczas ładowania. |
+| `block_shape(state, kind)` | Prostopadłościany tworzące kształt kolizji dla `BLOCK_SHAPE_KIND_COLLISION` lub obrys, na który wskazuje gracz, dla `BLOCK_SHAPE_KIND_OUTLINE`. Każdy zajmuje 48 bajtów. Dla pustego kształtu wynik jest pusty. | Jak wyżej, a także `bad_argument` dla innego rodzaju kształtu. |
+
+Moduł `calcite.blocks` ułatwia odczytywanie wyników. Funkcje `breakable`, `burns`, `waterlogged`, `pushable`, `has(info, flags)` i `sturdy(info, face)` przyjmują `BlockInfo`. Funkcje `collision(ctx, state)` i `outline(ctx, state)` zwracają listę struktur `ShapeBox`, a `top(boxes)` podaje, jak wysoko sięgają.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.blocks.{breakable, collision, top}
+
+fn drills(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    let state = try ctx.block_get(world, pos)
+    let info = try ctx.block_info(state)
+    return breakable(info) and info.hardness <= 1.5f32
+}
+
+// How high someone stands on the block there, none for one they'd fall through.
+fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError {
+    let high = top(try collision(ctx, try ctx.block_get(world, pos))) else return none
+    return some(f64(pos.y) + high)
+}
+```
+
+Funkcja zwraca kształt samego bloku, bez uwzględniania otoczenia. W świecie kwiaty, bambus, spiczasty naciek i kilka innych bloków stoją nieco poza środkiem, a kształt shulkerowych skrzyń, bloków przesuwanych przez tłok, rusztowania i sypkiego śniegu zależy od ich zawartości lub od tego, kto o niego pyta.
+
+Przy pierwszym z tych wywołań serwer jednorazowo oblicza dane wszystkich stanów. Ten czas nie obciąża budżetu wtyczki na tick.
+
 ## Kiedy serwer ustawia bloki {#when-blocks-are-set}
 
 Serwer nie ustawia bloków w trakcie wywołania. Host na bieżąco sprawdza każdą zgłoszoną zmianę i zachowuje ją do końca wywołania. Ustawia bloki tylko wtedy, gdy wywołanie się powiedzie. Jeśli funkcja zwróci błąd, wystąpi błąd wykonania lub zabraknie czasu, serwer odrzuca wszystkie zmiany z tego wywołania. Nadal zastosuje zmiany zgłoszone przez wcześniejsze udane wywołanie w tym samym kroku.
@@ -298,13 +330,112 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## Ochrona świata, rejestrowanie zmian i edycja terenu {#protect-log-and-edit-a-world}
 
-Od wersji 1.11 API osobne funkcje służą do ochrony regionów, rejestrowania zmian i edycji dużych obszarów. Moduł `calcite.world_tools` udostępnia typy ułatwiające korzystanie z tych funkcji. Do odczytu zmian poproś o uprawnienie `action_audit`, a do pozostałych operacji o `world_write`. Bezpośrednio w API masz do dyspozycji funkcje `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end` i `world_copy`.
+Od wersji 1.11 API osobne funkcje służą do ochrony regionów, rejestrowania zmian i edycji dużych obszarów. Moduł `calcite.world_tools` udostępnia typy ułatwiające korzystanie z tych funkcji. Do odczytu zmian poproś o uprawnienie `action_audit`, a do pozostałych operacji o `world_write`. Bezpośrednio w API masz do dyspozycji funkcje `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_guards_read`, `world_edit`, `world_edit_read`, `world_edit_end` i `world_copy`.
 
 Funkcja `set_guards` zastępuje wszystkie obszary chronione przez tę wtyczkę w danym świecie. Serwer sam egzekwuje ochronę bez wywoływania wtyczki. Obejmuje ona wybuchy, ogień, płyny, tłoki, moby, wzrost roślin i pozostałe przyczyny zmian wymienione w opisie [`world_guards_set`](api/world.md#world_guards_set). Użyj `deny_from_outside`, aby zatrzymać na granicy wodę lub tłok działający z zewnątrz, a wewnątrz obszaru pozwolić im działać normalnie. Tam, gdzie obszary się pokrywają, obowiązuje reguła o najwyższym priorytecie spośród tych, które dotyczą danej przyczyny. Ochrona działa nadal po przeładowaniu wtyczki, a nawet po jej wyłączeniu z powodu błędu. Dlatego ustawiaj obszary ponownie tylko wtedy, gdy się zmienią. Serwer zapisuje je razem ze światem, więc po ponownym uruchomieniu obowiązują już od pierwszego ticka. Jeśli brakuje wtyczki, jej obszary pozostają zapisane do czasu jej powrotu. Gdy plik `data/calcite/guards.dat` w katalogu wymiaru jest uszkodzony, ochrona nie działa, dopóki wtyczka ponownie nie ustawi obszarów. Serwer zapisuje wtedy w dzienniku nazwę świata i zachowuje uszkodzony plik pod nazwą `guards.dat_old`.
 
 Na tych samych obszarach można zabronić graczom niszczenia i stawiania bloków, otwierania pojemników, używania drzwi, zadawania obrażeń zwierzętom i wykonywania pozostałych czynności od `ACT_BREAK` do `ACT_WARP`. Funkcja `all_player_acts` obejmuje najczęstsze z nich. Pole `members` wskazuje, która z list przekazanych do `set_guards` obejmuje graczy uprawnionych do tych czynności. Pole `exempt` zawiera listę graczy zwolnionych z ograniczeń we wszystkich obszarach. Gracz, któremu odmówiono wykonania czynności, zobaczy komunikat `message` o długości do 65 535 bajtów. Za pomocą `corners` możesz ograniczyć obszar do wielokąta.
 
 Możesz też zabronić wchodzenia na obszar (`ACT_ENTER`) i wychodzenia z niego (`ACT_LEAVE`), wyrzucania i podnoszenia przedmiotów oraz używania pereł Endu i owoców refrenusu. Flaga `all_commanded` pozwala zablokować zmiany wprowadzane przez polecenia i inne wtyczki. Własne obszary ochrony nigdy nie blokują wtyczki. Serwer zezwala też na polecenia i edycje wykonywane w imieniu członka danej grupy. Dotyczy to również dodawania, zmieniania i usuwania bytów, np. poleceniami `/summon` i `/kill`. Flaga `ACT_ARRIVE` blokuje pojawienie się na obszarze w wyniku teleportacji poleceniem, dołączenia do gry lub odrodzenia. Gracz, który miałby tam dołączyć do gry lub się odrodzić, trafia do punktu odrodzenia świata. Flagi `ACT_HEAL` i `ACT_HUNGER` wyłączają naturalną regenerację zdrowia i głód również dla członków grupy. Jeśli ustawisz pole `mobs`, reguły pojawiania się mobów obejmą tylko wskazane typy bytów. Gdy nadasz obszarowi `tag`, zdarzenie `"player_boxes_changed"` powiadomi wtyczkę o każdym wejściu gracza na obszar i wyjściu z niego, niezależnie od sposobu przekroczenia granicy. Jeśli chcesz samodzielnie rozstrzygać poszczególne przypadki, anuluj zdarzenie `"block_break"`, `"block_place"`, `"player_interact_block"`, `"player_interact_entity"` lub [`"player_attack_entity"`](events.md).
+
+Od wersji 1.40 API obszar może dotyczyć tylko wybranych rzeczy. Pole `types` zawiera nazwy bloków, typów bytów i przedmiotów lub ich tagi poprzedzone znakiem `#`, w tym pochodzące z wtyczek. Wszystkie reguły obszaru dotyczą wtedy tylko tych pozycji, a z `all_but` wszystkich pozostałych. O reszcie decydują obszary o niższym priorytecie. Dzięki temu na działce z zakazem budowania możesz pozwolić każdemu stawiać pochodnie. Wystarczy drugi obszar w tym samym miejscu, który `Guard.about` tworzy na podstawie pierwszego. Przy działaniu moba lub wybuchu liczy się byt, który je wywołał. Przy zmianach zachodzących w świecie liczy się blok, który rośnie, rozprzestrzenia się, obumiera lub topnieje, albo to, w co zmienia się dane miejsce. Gdy gracz buduje, umieszcza coś lub zmienia, liczy się przedmiot oraz blok lub byt i wystarczy, że jedno z nich jest w `types`. Jeśli przedmiot nie ma znaczenia, np. przy ustawianiu przekaźnika, obracaniu zawartości ramki lub siadaniu na poduszce, liczy się tylko blok lub byt. Tak samo jest przy niszczeniu, uderzaniu, otwieraniu i używaniu. Pusta lista nie dotyczy niczego. Funkcja `all_typed` zwraca przyczyny, które można podać w takim obszarze. Dla innej `set_guards` zwraca `bad_argument`. Nazwa, której serwer nie zna, nie dotyczy niczego, a zawartość tagu aktualizuje się po `/reload`.
+
+Aby chronić moby wtyczki przed atakami graczy, użyj `types`. Tak jak w wersji 1.0 obszary bez `types` nadal chronią obiekty z cechą `pickable` przed bezpośrednimi uderzeniami i pociskami za pomocą `ACT_BREAK` i `ACT_PLACED_HURT`. Tagi i nazwy takie jak `:bat` działają tylko w `types`. Starsza lista `mobs` nadal przyjmuje identyfikatory typów bytów i dotyczy wyłącznie pojawiania się mobów. Do limitu 65 536 nazw na wywołanie liczą się tylko listy używane przez `types`, a każda wspólna lista liczy się raz.
+
+Poniższa tabela pokazuje, jak odtworzyć niektóre flagi typowe dla wtyczek chroniących regiony.
+
+| Flaga | Przyczyna | `types` |
+| --- | --- | --- |
+| `enderman-grief` | `CAUSE_MOB` | `minecraft:enderman` |
+| `snowman-trails` | `CAUSE_MOB` | `minecraft:snow_golem` |
+| `snow-fall` | `CAUSE_FREEZE` | `minecraft:snow`, `minecraft:powder_snow_cauldron` |
+| `ice-form` | `CAUSE_FREEZE` | `minecraft:ice` |
+| `leaf-decay` | `CAUSE_DECAY` | `#minecraft:leaves` |
+| `crop-growth` | `CAUSE_GROWTH` | `#minecraft:crops` |
+| `sleep` | `ACT_USE` | `#minecraft:beds` |
+| `lighter` | `ACT_BUILD` | `minecraft:flint_and_steel`, `minecraft:fire_charge` |
+| `item-frame-rotation` | `ACT_BUILD` | `minecraft:item_frame`, `minecraft:glow_item_frame` |
+| `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
+| `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
+
+Serwer sprawdza w obszarze blok, który gracz niszczy lub stawia, wraz z jego drugą połową, ale nie to, co znika razem z nim. Obszar chroniący tabliczki, pochodnie lub tory pozwala wykopać blok, na którym się znajdują, przez co odpadną. Obszar chroniący niską trawę, śnieg lub wodę pozwala postawić blok w ich miejscu. Podaj więc również to, na czym stoją, lub anuluj `"block_break"` i `"block_place"`. Serwer nie sprawdza ponownie bloku, który inna wtyczka zmieniła podczas obsługi `"block_place"`. Podpalenie creepera to `ACT_USE_ENTITY` dotyczące creepera, więc `lighter` go nie zablokuje.
+
+Włożenie przedmiotu do ramki i jego obrócenie to ta sama czynność, podobnie jak dosiadanie moba i karmienie go. Obszar, który nie pozwala rosnąć `#minecraft:logs`, pozostawi drzewo bez pnia, więc aby całkowicie zatrzymać wzrost, podaj sadzonkę. Za wybuchem łóżka lub kotwicy odrodzenia nie stoi żaden byt, więc zatrzyma go tylko obszar z `all_but` lub bez `types`.
+
+Pole `joined` łączy obszary o tym samym numerze w jedno miejsce na potrzeby `deny_from_outside`. Woda, lawa i tłoki mogą działać między nimi, ale nadal nie z innych miejsc. Przydaje się to na działkach złożonych z kilku obszarów. Obszary innej wtyczki o tym samym numerze pozostają oddzielone od twoich.
+
+Pole `message` zawiera zwykły tekst. Jeśli potrzebujesz kolorów, tłumaczeń lub tekstu po najechaniu kursorem, przekaż w `text` komponent, np. `try Text.parse("<red>This plot is taken").component(ctx)`. Komponent `translate` z polem `fallback` pokazuje każdemu graczowi tekst w jego języku, jeśli zawiera go paczka zasobów. Serwer wysyła komunikat przy każdym odrzuconym kliknięciu, więc niech będzie krótki. Jeśli `text` przekracza 64 KiB, `set_guards` zwraca `bad_argument`.
+
+Funkcja `read_guards` zwraca obszary tej wtyczki w postaci przyjmowanej przez `set_guards`, zaczynając od najwyższego priorytetu. Pozwala sprawdzić, jakie obszary świat zachował po ponownym uruchomieniu. Przydaje się też wtyczce, która sama ich nie przechowuje. Zwraca obszary obowiązujące w danej chwili, więc nie uwzględnia tych ustawionych w tym samym wywołaniu. Za każdym razem odczytuje wszystkie obszary, dlatego nie wywołuj jej w każdym ticku.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{read_guards, set_guards}
+
+@plugin(id: "signs", name: "Signs", version: "0.1.0", api: "1.40")
+pub struct Signs {
+    sign: Sign
+}
+
+@command("sign")
+pub fn sign(ctx: RegionCtx) -> Text ! Text {
+    let count = match repaint(ctx) { ok(n) => n, err(e) => fail Text.plain("failed {e.code}") }
+    return Text.plain("{count} boxes")
+}
+
+// Puts one message on every box this plugin has in the world.
+fn repaint(ctx: RegionCtx) -> usize ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    var mine = try read_guards(ctx, world)
+    let text = try Text.parse("<red>This plot is taken").component(ctx)
+    for i in 0..mine.guards.len() { mine.guards[i].text = text.copy() }
+    try set_guards(ctx, world, mine.guards, mine.members, mine.exempt)
+    return mine.guards.len()
+}
+```
+
+Obszary nie rozróżniają rodzajów obrażeń. Robi to [`"entity_damage"`](events.md), więc w takim przypadku anuluj to zdarzenie. Poniższy przykład wyznacza działkę złożoną z dwóch obszarów i dwóch wyjątków.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{ACT_BUILD, ACT_USE, CAUSE_MOB, Guard, all_fluids, all_player_acts, mask_of, set_guards}
+
+@plugin(id: "plots", name: "Plots", version: "0.1.0", api: "1.40")
+pub struct Plots {
+    plot: Plot
+}
+
+@command("plot")
+pub fn plot(ctx: RegionCtx) ! Text {
+    match lay_out(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn lay_out(ctx: RegionCtx) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let house = Guard {
+        min: BlockPos { x: 0, y: -64, z: 0 },
+        max: BlockPos { x: 31, y: 319, z: 31 },
+        deny: all_player_acts(),
+        deny_from_outside: all_fluids(),
+        message: "This plot is taken",
+        joined: 1,
+    }
+    // Water may run from the house into the garden, but not in from the street.
+    var garden = house.copy()
+    garden.min.x = 32
+    garden.max.x = 47
+    // Anyone may put down torches and beds in the house, and sleep there.
+    var guests = house.about(["minecraft:torch", "#minecraft:beds"], allow: mask_of([ACT_BUILD, ACT_USE]))
+    guests.priority = 1
+    // Endermen leave the garden alone. A snow golem still leaves its trail.
+    let endermen = garden.about(["minecraft:enderman"], deny: mask_of([CAUSE_MOB]))
+    try set_guards(ctx, world, [house, garden, guests, endermen])
+}
+```
 
 Po wywołaniu `watch_changes` serwer rejestruje każdą kolejną zmianę bloku w świecie. Rejestruje też zmiany slotów pojemników i danych bytów blokowych, chyba że parametr `data` ma wartość „fałsz”. Każdy wpis podaje przyczynę zmiany oraz, jeśli serwer zna te informacje, gracza lub byt, wtyczkę i blok, które ją wywołały. Dla polecenia wpis wskazuje gracza, który je wykonał. Generowanie świata nie jest rejestrowane. Jeśli włączysz `items`, serwer będzie też śledził losy każdego przedmiotu leżącego w świecie, od wyrzucenia lub wypadnięcia po podniesienie, połączenie z innym stosem lub zniknięcie. Każdy wpis zawiera UUID z `ItemIds.of`. Serwer przypisuje graczowi przedmioty, które ten wyrzucił, a także te, które wypadły z wydobytego przez niego bloku lub z moba zabitego przez niego w walce wręcz. Tylko wyrzucony przedmiot ma pole `thrower` w `ItemIds`. Wskazuje ono gracza lub moba, który go wyrzucił. Jeśli jako przyczynę wskazano gracza, ale pole `thrower` wskazuje kogoś innego, przedmiot wyrzucił za sprawą tego gracza mob, np. otuszek lub miedziany golem. Przejście przez portal jest rejestrowane jako zniknięcie przedmiotu w jednym świecie i utworzenie go w drugim. Oba wpisy mają przyczynę `CAUSE_PORTAL`, a informacja o tym, kto wyrzucił przedmiot, zostaje zachowana. Jeśli przedmiot przeniesiono do drugiego świata za pomocą polecenia lub wtyczki, serwer podaje jako przyczynę to polecenie lub tę wtyczkę. Po włączeniu `entities` serwer rejestruje też umieszczanie i znikanie ramek na przedmioty, obrazów, stojaków na zbroję, łodzi, wagoników i kryształów Endu wraz z danymi potrzebnymi do ich odtworzenia.
 
