@@ -9,12 +9,12 @@ Calcite er en server for Minecraft: Java Edition 26.4.1, skrevet fra bunnen av i
 
 [Last ned](https://calcitemc.com/nb/download) · [Dokumentasjon](https://calcitemc.com/nb/docs) · [Plugins](https://calcitemc.com/nb/plugins) · [Discord](https://calcitemc.com/discord)
 
-[English](../../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · Norsk · [Svenska](README.sv.md)
+[English](../../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · Norsk · [Svenska](README.sv.md) · [Deutsch](README.de.md) · [Polski](README.pl.md)
 
 ## Dette virker
 
 - **Survival:** mobs, kamp, redstone, jordbruk, handel, enchanting, raids, Nether, Enden og bossene, som i vanilla.
-- **Verdener:** samme terreng som i vanilla fra samme seed. En verden kan flyttes fra vanilla til Calcite og tilbake igjen.
+- **Verdener:** samme terreng som i vanilla fra samme seed. En verden kan [flyttes fra vanilla til Calcite og tilbake igjen](https://calcitemc.com/nb/docs/vanilla#moving-a-world). Ta sikkerhetskopi først.
 - **Kommandoer og datapacks:** kommandoene fra vanilla, og datapacks med funksjoner, oppskrifter, loot tables og verdensgenerering.
 - **Kontoer og chat:** online-modus med Mojang-kontoer, signert chat og Velocity-proxyer.
 - **Omstart:** spillerne er fortsatt tilkoblet mens serveren starter på nytt eller bytter til en ny versjon, på Linux og macOS.
@@ -24,10 +24,9 @@ Calcite er en server for Minecraft: Java Edition 26.4.1, skrevet fra bunnen av i
 
 ## Begrensninger
 
-- **Det finnes ingen stabil utgivelse ennå**, bare nightly-versjoner. Ta sikkerhetskopi av verdenen før du åpner den med en av dem.
-- **Én tråd kjører ticken for alle entitetene**, som i vanilla. Generering, lysberegning, lasting og lagring av chunker, og koding og komprimering av pakker, skjer på andre tråder. Med minst tre prosessorer gjelder det også naturlig spawning, tilfeldige tick, regn og snø når spillerne er langt fra hverandre.
+- **Én tråd kjører ticken for alle entitetene**, som i vanilla. Generering, lysberegning, lasting og lagring av chunker, og koding og komprimering av pakker, skjer på andre tråder. Med minst tre prosessorer gjelder det også naturlig spawning, tilfeldige tick, regn og snø når spillerne er langt fra hverandre. Med [`parallel-regions=false`](https://calcitemc.com/nb/docs/configuration#multithreading) kjører også dette på én tråd.
 - **Plugins og mods for andre servere virker ikke på Calcite.** Det gjelder blant annet plugins for Bukkit, Spigot og Paper, og mods for Fabric, Forge og NeoForge.
-- **Plugin-API-et er ikke ferdig.** Noen få av hendelsene og funksjonene [virker ikke ennå](https://calcitemc.com/nb/docs/host-api#status), og det kan komme flere til før den første utgivelsen.
+- **Noen få av hendelsene og funksjonene i plugin-API-et [virker ikke ennå](https://calcitemc.com/nb/docs/host-api#status).** En plugin laget for Calcite 1.0 fortsetter å virke i alle 1.x-versjoner.
 - **På Windows** må alle spillerne koble til på nytt når serveren starter på nytt, og krasjer den, er den nede til du starter den igjen.
 
 ## Kjør en server
@@ -46,7 +45,19 @@ På Linux:
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-[Spill med venner](nb/docs/guide/friends.md) forklarer hvordan andre kobler til. Stegene under gjør det samme for hånd.
+Installasjonsprogrammet bruker nightlyer hvis du ikke velger stabile utgivelser. En nightly bygges hver natt av de nyeste endringene. En stabil utgivelse er for deg som heller vil ha en versjon som bare har fått feilrettinger en stund, enn de nyeste funksjonene. Installer den med den første av disse kommandoene på Windows eller den andre på Linux:
+
+```powershell
+irm https://calcitemc.com/install-stable.ps1 | iex
+```
+
+```sh
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
+```
+
+Du kan [bytte mellom de to](https://calcitemc.com/nb/docs/start#nightlies-and-stable-releases) senere.
+
+[Minecraft-server for venner](nb/docs/guide/friends.md) forklarer hvordan andre kobler til. Stegene under gjør det samme for hånd.
 
 `eula=true` i disse kommandoene betyr at du godtar [Minecrafts EULA](https://aka.ms/MinecraftEULA) (lisensavtalen).
 
@@ -78,6 +89,8 @@ docker run -d -it --name calcite -p 25565:25565 \
   -v calcite-data:/data -e EULA=true --stop-timeout 60 \
   ghcr.io/ellipog/calcite:nightly
 ```
+
+Disse kommandoene henter den nyeste nightlyen. Vil du ha den nyeste stabile utgivelsen, laster du ned fra `https://calcitemc.com/download/archive/release/` i stedet for `https://calcitemc.com/download/archive/`, eller bruker Docker-imaget `ghcr.io/ellipog/calcite:latest`.
 
 Første gang laster serveren ned noen få megabyte med spilldata fra Mojang og lager en ny verden. Når den er klar, skriver den dette, og du kan koble til på `localhost`:
 
@@ -165,7 +178,7 @@ Calcite skal gjøre det samme som vanilla overalt der en spiller, en farm eller 
 
 ## Dokumentasjon
 
-**Kjør en server:** [Kom i gang](nb/docs/guide/start.md) · [Spill med venner](nb/docs/guide/friends.md) · [Innstillinger](nb/docs/guide/configuration.md) · [Docker og serverpaneler](nb/docs/guide/docker.md) · [Omstart, krasj og drift](nb/docs/hosting.md) · [Forhåndsgenerere chunker](nb/docs/pregen.md) · [Bak en proxy](nb/docs/guide/proxies.md) · [Konsollen](nb/docs/guide/console.md) · [Profilering](nb/docs/guide/profiling.md) · [Opptak og avspilling](nb/docs/guide/recording.md) · [Verdener og vanilla](nb/docs/guide/vanilla.md) · [Kart over verdener og generatorer](nb/docs/guide/maps.md)
+**Kjør en server:** [Kom i gang](nb/docs/guide/start.md) · [Minecraft-server for venner](nb/docs/guide/friends.md) · [Flytt fra vanilla eller Paper](nb/docs/guide/vanilla.md) · [Innstillinger](nb/docs/guide/configuration.md) · [Minecraft-server i Docker](nb/docs/guide/docker.md) · [Egg for Pterodactyl og Pelican](nb/docs/guide/pterodactyl.md) · [Omstart, krasj og drift](nb/docs/hosting.md) · [Slik fikser du lag på serveren](nb/docs/guide/lag.md) · [Profilering av lag på serveren](nb/docs/guide/profiling.md) · [Slik forhåndsgenererer du chunker](nb/docs/pregen.md) · [Bak en proxy](nb/docs/guide/proxies.md) · [Konsollen](nb/docs/guide/console.md) · [Opptak og avspilling](nb/docs/guide/recording.md) · [Kart over verdener og generatorer](nb/docs/guide/maps.md)
 
 **Skriv plugins:** [Din første plugin](nb/docs/plugins/first-plugin.md) · [Plugin-API-et, med alle guidene](nb/plugins/api/HOST_API.md) · [API-referanse](nb/docs/plugins/api/README.md) · [Pakking](nb/docs/plugins/packaging.md) · [WebAssembly](nb/docs/plugins/wasm.md) · [Testing](nb/docs/plugins/testing.md) · [Eksempler](nb/plugins/samples/README.md)
 

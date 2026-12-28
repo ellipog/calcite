@@ -351,7 +351,7 @@ A player is taking a crafting result.
 
 ## entity_spawn
 
-An entity is about to spawn. Cancelling stops it. The server doesn't fire this event yet.
+An entity is about to come into a world, whatever brings it. Cancelling keeps it out. It isn't there yet: only the event's handlers can read it, and what they ask for is done once it's there. What comes back with a saved chunk or with a player, what goes through a portal and players themselves don't fire it.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -364,7 +364,7 @@ An entity is about to spawn. Cancelling stops it. The server doesn't fire this e
 
 ## entity_remove
 
-An entity was removed: killed, discarded or despawned. The server doesn't fire this event yet.
+An entity is gone for good: killed, discarded or despawned. It fires after the mobs' turns in that tick, and only its handlers can still read the entity, as it was when it went. What's unloaded with its chunk or its player, what goes through a portal and players don't fire it.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -373,7 +373,7 @@ An entity was removed: killed, discarded or despawned. The server doesn't fire t
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
-| `reason` | `str` | no | Vanilla's removal reason, such as `killed` or `discarded`. |
+| `reason` | `str` | no | Vanilla's removal reason: `killed`, by `/kill` too, or `discarded` for all else. |
 
 ## entity_damage
 
@@ -484,7 +484,7 @@ An explosion is about to break blocks and hurt entities. Cancelling stops all of
 
 ## entity_target
 
-A mob is choosing a new target. The server doesn't fire this event yet.
+A mob is choosing a new target.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -1249,13 +1249,59 @@ A game rule has a new value. Delivered at the next plugin barrier, in order with
 | `before` | `str` | no | The value before: `true`, `false` or a whole number. |
 | `after` | `str` | no | The value now. |
 
+## player_advancement_awarded
+
+This event reports the criterion that completed an advancement. It runs before rewards and announcements, which can be delayed. Revoking and completing the advancement again produces another notification. A duplicate grant does nothing. Completions during live plugin calls, including grants through live_player_grant, do not fire this event.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 82 | 1.27 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player who finished it. |
+| `advancement` | `str` | no | The advancement's registry ID, such as `minecraft:story/root`. |
+| `criterion` | `str` | no | The criterion whose granting finished it. |
+
+## projectile_launch
+
+This event runs before a player launches an arrow, crossbow rocket, thrown potion, pearl, snowball, ice ball, egg, experience bottle, wind charge or fishing hook. Each shot can be cancelled separately. Cancellation prevents the spawn and spawn enchantments. The item use still counts, including consumption and weapon wear. Only `velocity` can change. The `projectile` handle has no snapshot until the entity enters the level. A fishing hook has no `item`. Throwing a trident bypasses this event and keeps the normal inventory and projectile behavior. Mob shots, dispensers, hand-used rockets, summoned entities, transfers and loads also bypass it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 83 | 1.27 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player launching the projectile. |
+| `projectile` | [`handle:entity`](README.md#handles) | no | The projectile about to launch. Its handle is allocated before it enters the level. |
+| `shooter` | [`handle:entity`](README.md#handles) | no | The player launching it, as an entity handle. |
+| `item` | `str` | no | The registry ID of the projectile item or stack it was made from, such as `minecraft:arrow`. Absent for a fishing hook. Optional. |
+| `pos` | `vec3` | no | Where it launches from, in blocks. |
+| `velocity` | `vec3` | yes | Its starting velocity, in blocks per tick. Each edited component must be finite and between -10 and 10 inclusive. |
+
+## recipe_book_place
+
+A player picked a recipe in the recipe book, so the server is about to move their items into the crafting grid or furnace they have open. It comes even where they have too few items and would only see what's missing. Cancelling moves nothing. No `inventory_click` comes for it. It comes for a `crafting_transfer` too, when the player has the items and they make a recipe.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 84 | 1.30 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `inventory` | [`handle:inventory`](README.md#handles) | no | The open inventory. |
+| `recipe` | `str` | no | The recipe's ID. |
+| `all` | `bool` | no | Whether they asked for as many as fit, with a shift-click. |
+
 ## player_attack_block
 
 A player left-clicked a block: they start to dig it, or break it at once in creative or where it breaks in one hit. Asked before anything happens to it, so before a note block plays, redstone ore lights up or a tool's hit effects run, and before `player_break_check`. Cancelling leaves the block as it is and ends the dig, so holding the button on doesn't break it either; the block and what's in it, such as a sign's text, are sent to the player again. Not asked for a block out of reach, in spawn protection or past the world border, for one a protection box keeps them from breaking or one hidden from them, or where adventure mode doesn't let them break it.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 82 | 1.27 | region | yes | `core` |
+| 85 | 1.41 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |

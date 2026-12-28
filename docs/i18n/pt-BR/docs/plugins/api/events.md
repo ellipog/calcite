@@ -351,7 +351,7 @@ Um jogador está retirando o resultado de uma fabricação.
 
 ## entity_spawn
 
-Uma entidade está prestes a surgir. Cancelar impede que ela apareça. O servidor ainda não dispara este evento.
+Uma entidade está prestes a chegar a um mundo, seja qual for a origem. Cancelar impede que ela chegue. Ela ainda não está lá: só os manipuladores do evento podem lê-la, e o que eles pedem é feito quando ela já está. O que volta com um chunk salvo ou com um jogador, o que passa por um portal e os próprios jogadores não o disparam.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -364,7 +364,7 @@ Uma entidade está prestes a surgir. Cancelar impede que ela apareça. O servido
 
 ## entity_remove
 
-Uma entidade foi removida por morte, descarte ou desaparecimento. O servidor ainda não dispara este evento.
+Uma entidade se foi de vez: morreu, foi descartada ou desapareceu. É disparado depois dos turnos dos mobs daquele tick, e só os manipuladores dele ainda podem ler a entidade, como ela era ao sair. O que é descarregado com o chunk ou com o jogador, o que passa por um portal e os jogadores não o disparam.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -373,7 +373,7 @@ Uma entidade foi removida por morte, descarte ou desaparecimento. O servidor ain
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
-| `reason` | `str` | não | O motivo de remoção do jogo vanilla, como `killed` ou `discarded`. |
+| `reason` | `str` | não | O motivo de remoção do jogo vanilla: `killed`, também com `/kill`, ou `discarded` para todo o resto. |
 
 ## entity_damage
 
@@ -484,7 +484,7 @@ Uma explosão está prestes a quebrar blocos e ferir entidades. Cancelar impede 
 
 ## entity_target
 
-Uma criatura está escolhendo um novo alvo. O servidor ainda não dispara este evento.
+Uma criatura está escolhendo um novo alvo.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1249,13 +1249,59 @@ Uma regra do jogo tem um novo valor. Entregue na próxima barreira de plugins, e
 | `before` | `str` | não | O valor anterior: `true`, `false` ou um número inteiro. |
 | `after` | `str` | não | O valor atual. |
 
+## player_advancement_awarded
+
+Este evento informa qual critério completou um progresso. Ocorre antes das recompensas e dos anúncios, que podem atrasar. Se o progresso for revogado e concluído de novo, outra notificação será enviada. Conceder o mesmo critério duas vezes não tem efeito. Concluir o progresso durante uma chamada ao vivo de um plugin, inclusive por meio de `live_player_grant`, não dispara este evento.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 82 | 1.27 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que concluiu o progresso. |
+| `advancement` | `str` | não | O ID do progresso no registro, como `minecraft:story/root`. |
+| `criterion` | `str` | não | O critério cuja concessão completou o progresso. |
+
+## projectile_launch
+
+Este evento ocorre antes que um jogador lance uma flecha, um foguete com uma besta, uma poção arremessável, uma pérola do End, uma bola de neve, uma bola de gelo, um ovo, um frasco de experiência, uma carga de vento ou um anzol. Cada disparo pode ser cancelado separadamente. O cancelamento impede que o projétil apareça e que os encantamentos associados à sua criação sejam ativados. O uso do item continua contando, inclusive o consumo do item e o desgaste da arma. Só é possível alterar `velocity`. O identificador `projectile` só tem um retrato depois que a entidade entra no mundo. Anzóis não têm `item`. Arremessar um tridente não dispara este evento e mantém o comportamento normal do inventário e do projétil. Disparos de criaturas, ejetores, foguetes usados com a mão, entidades invocadas, transferências e carregamentos de entidades também não disparam o evento.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 83 | 1.27 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que lança o projétil. |
+| `projectile` | [`handle:entity`](README.md#handles) | não | O projétil prestes a ser lançado. Seu identificador é atribuído antes que ele entre no mundo. |
+| `shooter` | [`handle:entity`](README.md#handles) | não | O identificador de entidade do jogador que lança o projétil. |
+| `item` | `str` | não | O ID de registro do item usado como projétil ou da pilha que lhe deu origem, como `minecraft:arrow`. Ausente para anzóis. Opcional. |
+| `pos` | `vec3` | não | A posição de lançamento, em blocos. |
+| `velocity` | `vec3` | sim | A velocidade inicial, em blocos por tick. Cada componente alterado deve ser finito e estar entre -10 e 10, inclusive. |
+
+## recipe_book_place
+
+Um jogador escolheu uma receita no livro de receitas, então o servidor está prestes a mover os itens dele para a grade de fabricação ou a fornalha aberta. Chega mesmo quando ele tem itens de menos e só veria o que falta. Cancelar não move nada. Nenhum `inventory_click` chega por isso. Também chega com `crafting_transfer`, quando o jogador tem os itens e eles formam uma receita.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 84 | 1.30 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `inventory` | [`handle:inventory`](README.md#handles) | não | O inventário aberto. |
+| `recipe` | `str` | não | O ID da receita. |
+| `all` | `bool` | não | Se pediu tantos quanto couberem, com shift-clique. |
+
 ## player_attack_block
 
 Um jogador clicou com o botão esquerdo em um bloco: começa a cavá-lo, ou o quebra na hora no modo criativo ou quando ele quebra com um golpe. É consultado antes que algo aconteça com ele, ou seja, antes que um bloco musical toque, um minério de redstone acenda ou os efeitos de golpe de uma ferramenta rodem, e antes de `player_break_check`. Cancelar deixa o bloco como está e encerra a escavação, então manter o botão pressionado também não o quebra; o bloco e o que há nele, como o texto de uma placa, são enviados de novo ao jogador. Não é consultado para um bloco fora de alcance, na proteção do spawn ou além da borda do mundo, para um que uma caixa de proteção impede o jogador de quebrar ou que está oculto para ele, nem quando o modo aventura não o deixa quebrá-lo.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 82 | 1.27 | region | sim | `core` |
+| 85 | 1.41 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |

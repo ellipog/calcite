@@ -1,0 +1,305 @@
+/// What a plugin saves in a player's callback is there in the events of the chunks around that player in
+/// the same tick, and nobody else's is (CAL-2932).
+///
+/// - With a server's regions split, once one player has gone far off and further still, and after the
+///   other has left, when the barrier's own numbers aren't those of players' callbacks any more.
+/// - Also for the chunk that a player who was just teleported has loaded by the packet that says they're
+///   there, which no region had at the last barrier. `chunk_load` was never told of that one.
+/// - A recording of it replays the same on 1 and on 4 threads, with what the plugin found.
+/// - Of what only the last barrier's regions own, a call runs under the number its first player has, or
+///   under one of its own once they've all left. No number is given twice between two barriers.
+module test.cal_2932
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.state.{State}
+import server.layout.{Layout, Placed, TicketAnchor}
+import server.link.{Link}
+import server.network.{Network}
+import server.regions.{CallOwners, GLOBAL, Owners}
+import std.env.{variable}
+import std.fs.{read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.process.{Command, current_exe}
+import std.time.{Instant}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin}
+
+const MARKS: str = #"
+import calcite.{AbiError, Chunk, DATA_OWNER_GLOBAL, LIFETIME_SESSION, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Source, Text, from_bytes, to_bytes}
+import std.nbt.{Tag, decode_named, parse_snbt}
+
+@plugin(id: "marks", api: "1.0")
+pub struct Marks {
+    mark: Mark
+    load: Loaded
+    unload: Unloaded
+}
+
+/// Saves who ran it and when.
+@command("mark")
+pub fn mark(ctx: RegionCtx, src: Source) -> Text ! Text {
+    let me = src.player() else fail Text.plain("players only")
+    let who = try ctx.player_name(me)
+    let tick = try ctx.server_tick()
+    try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "mark", to_bytes(parse_snbt("\{who:\"{who}\",tick:{tick}L\}")!))
+    try ctx.log(LOG_LEVEL_INFO, "mark {who} {tick}")
+    return Text.plain("marked")
+}
+
+// Where the event's chunk is.
+fn place(ctx: RegionCtx, event: Event) -> (i32, i32) ! AbiError {
+    let scratch = try ctx.chunk_nbt_read(Chunk { raw: event.get("chunk") ?? 0u64 })
+    var bytes = List<u8>()
+    loop {
+        let piece = try ctx.scratch_read(scratch, u64(bytes.len()), 65536u32)
+        if piece.is_empty() { break }
+        bytes.extend(piece)
+    }
+    try ctx.scratch_free(scratch)
+    var at = 0usize
+    let (_, Tag.Compound(saved)) = decode_named(bytes, mut at)! else panic("a chunk")
+    let Tag.Int(x) = saved["xPos"] else panic("xPos")
+    let Tag.Int(z) = saved["zPos"] else panic("zPos")
+    return (x, z)
+}
+
+fn tell(ctx: RegionCtx, event: Event, kind: str) ! AbiError {
+    let (x, z) = try place(ctx, event)
+    let bytes = try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "mark")
+    let tick = try ctx.server_tick()
+    var found = String("nothing")
+    if not bytes.is_empty() {
+        let Tag.Compound(m) = (try from_bytes(bytes)) else panic("a mark")
+        let Tag.String(who) = m["who"] else panic("who")
+        let Tag.Long(at) = m["tick"] else panic("when")
+        found = "{who} {tick - at}"
+    }
+    try ctx.log(LOG_LEVEL_INFO, "{kind} {x} {z} at {tick}: {found}")
+}
+
+@on("chunk_load")
+pub fn loaded(ctx: RegionCtx, event: Event) ! AbiError { try tell(ctx, event, "load") }
+
+@on("chunk_unload")
+pub fn unloaded(ctx: RegionCtx, event: Event) ! AbiError { try tell(ctx, event, "unload") }
+"#
+
+fn plugins(dir: String, replays: bool) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir, "reports"), trusted: ["marks"], replays: replays }
+    settings.budgets.tick_ms = 500
+    return PluginHost.start(settings, [])
+}
+
+fn vanilla() -> Vanilla {
+    var v = load_vanilla_data()
+    v.world.settings.command_spam_threshold_seconds = 0
+    return v
+}
+
+// With the regions ticking apart, their entities too.
+fn apart(server: mut Network) {
+    _ = server.use_parallel_regions(true)
+    server.split_entities_for_test()
+}
+
+fn heard(server: mut Network) -> List<String> {
+    var out = List<String>()
+    if let d = mut server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Log(_, _, text) = n { out.push(text.copy()) }
+            if let Notice.Faulted(f) = n { panic("cal_2932: {f.plugin} {f.handler}: {f.message}") }
+        }
+    }
+    return out
+}
+
+// `n` ticks in each of which `who` save a mark. What the plugin said goes to `all`. Each chunk's event
+// that comes after both marks has to find that of whoever's near it, from this tick. Gives how many did.
+fn marked(rig: mut Rig, who: List<usize>, n: i32, when: str, all: mut List<String>) -> List<String> {
+    var found = List<String>()
+    for _ in 0..n {
+        for c in who { rig.send(c, packet(ServerboundChatCommand { command: "marks:mark" }, State.Play)) }
+        rig.tick()
+        var marks = 0usize
+        for line in heard(mut rig.server) {
+            all.push(line.copy())
+            let words = line.split(" ")
+            if words[0] == "mark" {
+                marks += 1
+                continue
+            }
+            if marks < who.len() { continue }
+            let near = if who.len() == 1 or i32.parse(words[1])! > 32 { "Bob" } else { "Ann" }
+            assert(line.ends_with(": {near} 0"), "cal_2932: {when}: {line}")
+            found.push(line.copy())
+        }
+        assert(marks == who.len(), "cal_2932: {when}: {marks} marks")
+    }
+    return found
+}
+
+fn recorded(dir: String) {
+    let net = Net.new()!
+    var server = open_server_on(vanilla(), Link.record(net), join(dir.copy(), "world"), true)
+    apart(mut server)
+    server.install_plugins(plugins(dir, false))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let start = unsafe { Instant.now() }
+    while not rig.server.ready() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "cal_2932: the world took too long")
+        rig.tick()
+    }
+    let ann = rig.join("Ann")
+    let bob = rig.join("Bob")
+    var all = List<String>()
+    _ = marked(mut rig, [ann, bob], 3, "together", mut all)
+    for x in [128, 64] {
+        rig.console("tp Bob {x * 16}.5 -60 0.5")
+        rig.accept_pending(bob)
+        let came = marked(mut rig, [ann, bob], 12, "apart", mut all)
+        assert(came.any(|l| l.starts_with("load {x} 0 ")), "cal_2932: chunk {x} came with nothing said: {came}")
+        assert(rig.server.chunk_owner_for_test(0, 0, 0) != rig.server.chunk_owner_for_test(0, x, 0), "cal_2932: one region")
+    }
+    rig.console(String("kick Ann"))
+    let gone = marked(mut rig, [bob], 12, "alone", mut all)
+    assert(rig.server.chunk_owner_for_test(0, 64, 0) > 1, "cal_2932: the barrier has the numbers of the callbacks")
+    assert(gone.any(|l| l.starts_with("unload 0 0 ")), "cal_2932: no chunk of Ann's went: {gone}")
+    stopped(mut rig)
+    all.extend(heard(mut rig.server))
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    _ = rig.server.take_logs()
+    write(join(dir.copy(), "run.log"), rig.server.take_log())!
+    write_text(join(dir, "said.txt"), all.join("\n"))!
+}
+
+fn replayed(dir: String, threads: usize) {
+    set_workers(threads)
+    let link = Link.replay(read(join(dir.copy(), "run.log"))!)!
+    var server = open_server_on(vanilla(), link, join(dir.copy(), "replay-{threads}"), true, false)
+    apart(mut server)
+    server.install_plugins(plugins(dir, true))
+    let report = server.replay_all()
+    assert(report.ticks > 0 and report.same(), "cal_2932: {threads} threads: {report}")
+    let said = heard(mut server).filter(|l| l.contains(" at ") or l.starts_with("mark"))
+    let want = read_text(join(dir, "said.txt"))!!.split("\n")
+    assert(not said.is_empty(), "cal_2932: {threads} threads: the plugin said nothing")
+    let told = said.join("\n")
+    assert(told.ends_with(want.join("\n")), "cal_2932: {threads} threads: the plugin found something else: {told}")
+    if let d = mut server.driver.value { d.host.shutdown() }
+}
+
+fn at(player: i32, x: i32) -> Placed {
+    return Placed { player: player, dim: 0, x: x, z: 0, simulation: 2, slot: usize.wrap(player) }
+}
+
+fn ids(layout: Layout, players: List<i32>) -> List<u32> {
+    return players.map(|p| layout.last_region(p) ?? 0)
+}
+
+fn numbers() {
+    var layout = Layout.keeping()
+    _ = layout.update([at(1, 0), at(2, 0), at(3, 0)])
+    // One parts and comes back, and then another parts.
+    _ = layout.update([at(1, 0), at(2, 100), at(3, 0)])
+    assert(ids(layout, [1, 2, 3]) == [1, 2, 1], "cal_2932: {ids(layout, [1, 2, 3])}")
+    _ = layout.update([at(1, 0), at(2, 0), at(3, 0)])
+    _ = layout.update([at(1, 0), at(2, 0), at(3, 100)])
+    assert(ids(layout, [1, 2, 3]) == [1, 1, 3], "cal_2932: a number was given twice: {ids(layout, [1, 2, 3])}")
+    // Whoever comes to be apart later leaves the others their numbers, also one who's away for a while.
+    _ = layout.update([at(1, 0), at(2, 200), at(3, 100)])
+    assert(ids(layout, [1, 2, 3]) == [1, 4, 3], "cal_2932: a region got another number: {ids(layout, [1, 2, 3])}")
+    _ = layout.update([at(1, 0), at(2, 200)])
+    _ = layout.update([at(1, 0), at(2, 200), at(3, 100)])
+    assert(ids(layout, [1, 2, 3]) == [1, 4, 3], "cal_2932: one who was away got another number: {ids(layout, [1, 2, 3])}")
+}
+
+// Where the chunks at `wants` run, by their X, once the players `then` at the barrier are where `now` has
+// them. The owners a call has give it that chunk.
+fn moved(case: str, then: List<Placed>, now: List<Placed>, wants: List<(i32, u32)>) {
+    var barrier = Layout()
+    // The barrier's own numbers have gone on.
+    for _ in 0..3 {
+        _ = barrier.update(List<Placed>())
+        _ = barrier.update(then)
+    }
+    var layout = Layout.keeping()
+    _ = layout.update(then)
+    _ = layout.update(now)
+    let owners = CallOwners.new(Shared(Owners.of_layout(layout, now)), now, layout, Owners.of_layout(barrier, then), barrier)
+    for (x, want) in wants {
+        let (region, by) = owners.of(0, x, 0)
+        assert(region == want and by.value.of(0, x, 0) == want, "cal_2932: {case}: chunk {x} runs in {region}, not {want}")
+    }
+}
+
+fn moved_away() {
+    // With nobody gone, the barrier's numbers aren't used.
+    moved("still", [at(1, 0), at(2, 100)], [at(1, 0), at(2, 100)], [(0, 1), (100, 2), (50, GLOBAL)])
+    // The second has gone off.
+    moved("off", [at(1, 0), at(2, 100), at(3, 200)], [at(1, 0), at(2, 300), at(3, 200)], [(0, 1), (300, 2), (100, 2), (200, 3), (50, GLOBAL)])
+    // The first has left, so the second has the dimension alone. What was the first's stays apart, but
+    // where the second is there now.
+    moved("left", [at(1, 0), at(2, 100)], [at(2, 100)], [(0, 1), (100, 2), (50, 2)])
+    moved("there", [at(1, 0), at(2, 100)], [at(2, 3)], [(0, 1), (2, 2), (4, 2), (100, 2)])
+    // One who had no callback before they left has no number, so their region gets one of its own, while
+    // there are several.
+    let then: List<Placed> = [at(1, 0), at(2, 100), at(3, 200)]
+    var barrier = Layout()
+    _ = barrier.update(then)
+    let some_left: List<Placed> = [at(2, 100), at(3, 200)]
+    var layout = Layout.keeping()
+    _ = layout.update(some_left)
+    let several = CallOwners.new(Shared(Owners.of_layout(layout, some_left)), some_left, layout, Owners.of_layout(barrier, then), barrier)
+    let (left, by) = several.of(0, 0, 0)
+    assert(left > 1000000 and by.value.of(0, 0, 0) == left and several.of(0, 100, 0).0 == 1, "cal_2932: what's left of a region runs in {left}")
+    let one_left: List<Placed> = [at(3, 200)]
+    _ = layout.update(one_left)
+    let one = CallOwners.new(Shared(Owners.of_layout(layout, one_left)), one_left, layout, Owners.of_layout(barrier, then), barrier)
+    assert(one.of(0, 0, 0).0 == 2 and one.of(0, 100, 0).0 == 1, "cal_2932: with one left, {one.of(0, 0, 0).0} and {one.of(0, 100, 0).0}")
+}
+
+// A dimension that only a chunk kept loaded keeps going has one number, too.
+fn kept_loaded() {
+    let players: List<Placed> = [at(1, 0)]
+    let tickets: List<TicketAnchor> = [TicketAnchor { dim: 1, x: 40, z: 0, radius: 1 }]
+    var barrier = Layout()
+    _ = barrier.update(players)
+    _ = barrier.update_with_tickets([at(1, 0), at(2, 100)], tickets)
+    _ = barrier.update_with_tickets(players, tickets)
+    var layout = Layout.keeping()
+    _ = layout.update_with_tickets(players, tickets)
+    let owners = CallOwners.new(Shared(Owners.of_layout(layout, players)), players, layout, Owners.of_layout(barrier, players), barrier)
+    let said = (barrier.regions[1].id, layout.regions[1].id, owners.of(1, 40, 0).0, owners.of(1, 90, 0).0)
+    assert(said == (3, 2, 2, 2), "cal_2932: a chunk kept loaded: {said}")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_2932_DIR") {
+        let threads = usize.parse(variable("CALCITE_2932_THREADS")!)!
+        if threads == 0 { recorded(dir) } else { replayed(dir, threads) }
+        return
+    }
+    numbers()
+    moved_away()
+    kept_loaded()
+    let dir = temp_dir()!
+    if not build_plugin(dir.copy(), "marks", String(MARKS), "\"events\", \"commands\", \"persistence\"") {
+        println("no calx, skipping the plugin")
+        println("ok")
+        return
+    }
+    // Native libraries stay mapped till the process that loaded them exits, which on Windows keeps their
+    // files. 0 threads records what the other two replay.
+    for threads in [0, 1, 4] {
+        let out = Command.new(current_exe()).arg("cal_2932").env("CALCITE_2932_DIR", dir.copy()).env("CALCITE_2932_THREADS", "{threads}").timeout(300000).output()!
+        assert(out.status.success(), "cal_2932: {threads} threads: {out.text()}{out.error_text()}")
+    }
+    remove_dir_all(dir)!
+    println("ok")
+}

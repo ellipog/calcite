@@ -1,0 +1,154 @@
+/// Worldgen JSON strictness for booleans:
+/// 1. `Codec.BOOL` under `JsonOps` reads only JSON booleans, not numbers.
+/// 2. `TagFile.CODEC` and `TagEntry.CODEC` read `replace` and `required` as booleans only, for
+///    structure tags, placed feature tags and carver tags.
+module test.worldgen_json_bools
+
+import json.tree.{Json}
+import nbt.snbt.{parse as snbt}
+import nbt.tag.{Tag}
+import pack.data.{Data, Place}
+import pack.vanilla.{vanilla_jar, vanilla_only}
+import registry.load.{load_registries}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import rig.nbt.{load_language}
+import server.flat_settings.{FlatSettings}
+import server.log.{Entry}
+import std.zip.{Zip}
+import world.chunk.{BlockStates}
+import world.states.{StateCodec}
+import worldgen.carver.{Carvers}
+import worldgen.codec.{bool_of}
+import worldgen.facts.{Facts}
+import worldgen.features.{Catalog}
+import worldgen.locate.{structure_tag}
+import worldgen.predicates.{Readers}
+import worldgen.structures.{Structures}
+
+fn plain_biome_registry() -> Registry {
+    var r = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    r.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    return r
+}
+
+fn pack_data(files: List<(str, str)>) -> Data {
+    var out = List<(String, Place)>()
+    for (path, text) in files {
+        out.push((String(path), Place.Bytes(String(text).to_bytes())))
+    }
+    return Data.new(List<Zip>(), out)
+}
+
+struct Data0 {
+    registries: Registries
+    facts: Facts
+    readers: Readers
+    block_index: usize
+}
+
+fn load_data() -> Data0 {
+    var logs = List<Entry>()
+    let jar = vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!
+    let resources = vanilla_only(jar)
+    let lang = load_language()!
+    let registries: Registries = load_registries(resources, some(lang), mut logs) ?? panic("registries didn't load")
+    let block_index = registries.find_builtin(String("block"))!
+    let fluid_index = registries.find_builtin(String("fluid"))!
+    let facts = Facts.new(registries.builtin[block_index].copy(), registries.builtin[fluid_index].copy(), BlockStates.new([1], [1], 1))!
+    let readers = Readers {
+        blocks: registries.builtin[block_index].copy(),
+        fluids: registries.builtin[fluid_index].copy(),
+        biomes: plain_biome_registry(),
+    }
+    return Data0 { registries: registries, facts: facts, readers: readers, block_index: block_index }
+}
+
+pub fn main() {
+    // 1. A JSON number is not a boolean to `Codec.BOOL` under `JsonOps`.
+    let yes = match bool_of(Json.Bool(true)) {
+        ok(v) => v,
+        err(e) => panic("true must read as a boolean: {e}"),
+    }
+    assert(yes, "true must read as true")
+    let num_bool = match bool_of(Json.Number(String("1"))) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    assert(num_bool, "a JSON number must not read as a boolean")
+    let str_bool = match bool_of(Json.Str(String("true"))) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    assert(str_bool, "a JSON string must not read as a boolean")
+
+    // 2. Structure tags reject a wrong-typed `replace` or `required`.
+    let struct_a = #"{ "type": "minecraft:jigsaw", "biomes": "minecraft:plains", "step": "surface_structures", "spawn_overrides": {}, "size": 1, "start_height": { "absolute": 0 }, "max_distance_from_center": 80, "use_expansion_hack": false, "start_pool": { "fallback": { "fallback": "minecraft:empty", "elements": [] }, "elements": [] } }"#
+    let structure_data = pack_data([
+        ("data/test/worldgen/structure/alpha.json", struct_a),
+        ("data/test/tags/worldgen/structure/bad_replace.json", #"{"replace":1,"values":["test:alpha"]}"#),
+        ("data/test/tags/worldgen/structure/bad_required.json", #"{"values":[{"id":"test:alpha","required":"no"}]}"#),
+    ])
+    let structures = Structures.read(structure_data, plain_biome_registry())!
+    let structure_replace_failed = match structure_tag(structure_data, structures, String("test:bad_replace")) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    assert(structure_replace_failed, "a structure tag with a numeric replace must fail")
+    let structure_required_failed = match structure_tag(structure_data, structures, String("test:bad_required")) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    assert(structure_required_failed, "a structure tag with a string required must fail")
+
+    // 3. NBT keeps a boolean as a number: saved flat settings still read their flags, while
+    // JSON flat settings keep rejecting a number there.
+    let d = load_data()
+    let saved_flat: Tag = snbt(String("\{layers:[\{height:1,block:\"minecraft:stone\"\}],lakes:1b,features:0b,biome:\"minecraft:plains\"\}"))!
+    let flat_read = FlatSettings.read_saved(saved_flat, d.registries)
+    assert(flat_read.errors.is_empty(), "saved flat settings must read: {flat_read.errors}")
+    let flat = flat_read.settings else panic("saved flat settings missing")
+    assert(flat.lakes and not flat.features, "saved flat flags must be lakes=true, features=false")
+
+    // 4. Placed feature tags reject a wrong-typed `replace` or `required`.
+    let feature_data = pack_data([
+        ("data/test/worldgen/feature/noop.json", #"{"type":"minecraft:no_op","config":{}}"#),
+        ("data/test/worldgen/placed_feature/p1.json", #"{"feature":"test:noop","placement":[]}"#),
+        ("data/test/tags/worldgen/placed_feature/bad_replace.json", #"{"replace":1,"values":["test:p1"]}"#),
+        ("data/test/tags/worldgen/placed_feature/bad_required.json", #"{"values":[{"id":"test:p1","required":"no"}]}"#),
+    ])
+    var cat = Catalog.new()
+    let feature_replace_failed = match cat.read_placed_set(feature_data, d.facts, d.readers, Json.Str(String("#test:bad_replace")), false) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    assert(feature_replace_failed, "a placed feature tag with a numeric replace must fail")
+    var cat2 = Catalog.new()
+    let feature_required_failed = match cat2.read_placed_set(feature_data, d.facts, d.readers, Json.Str(String("#test:bad_required")), false) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    assert(feature_required_failed, "a placed feature tag with a string required must fail")
+
+    // 5. Carver tags reject a wrong-typed `replace` or `required`.
+    let cave_json = #"{"type":"minecraft:cave","probability":0.15,"y":{"type":"minecraft:uniform","min_inclusive":{"above_bottom":8},"max_inclusive":{"absolute":180}},"count":2,"thickness":1.0,"room_vertical_radius_multiplier":1.0,"horizontal_radius_multiplier":1.0,"vertical_radius_multiplier":1.0,"floor_level":-0.7}"#
+    let carver_data = pack_data([
+        ("data/test/worldgen/carver/c1.json", cave_json),
+        ("data/test/tags/worldgen/carver/bad_replace.json", #"{"replace":"yes","values":["test:c1"]}"#),
+        ("data/test/tags/worldgen/carver/bad_required.json", #"{"values":[{"id":"test:c1","required":1}]}"#),
+    ])
+    let codec = StateCodec.new(d.registries.builtin[d.block_index].copy())
+    let carver_replace_failed = match Carvers.written(carver_data, plain_biome_registry(), codec, List<i32>(), Json.Str(String("#test:bad_replace"))) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    assert(carver_replace_failed, "a carver tag with a string replace must fail")
+    let carver_required_failed = match Carvers.written(carver_data, plain_biome_registry(), codec, List<i32>(), Json.Str(String("#test:bad_required"))) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    assert(carver_required_failed, "a carver tag with a numeric required must fail")
+
+    println("ok")
+}

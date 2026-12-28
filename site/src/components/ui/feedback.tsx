@@ -89,9 +89,9 @@ export function Table({ columns, rows, strong, stack, className }: { columns: Co
 }
 
 // Disclosure: a pixel plus that becomes a minus; what opens dissolves in.
-export function Disclosure({ summary, children, className, big }: { summary: ReactNode; children: ReactNode; className?: string; big?: boolean }) {
+export function Disclosure({ summary, children, className, big, open }: { summary: ReactNode; children: ReactNode; className?: string; big?: boolean; open?: boolean }) {
 	return (
-		<details className={cn('d-details', big && 'rule-b', className)}>
+		<details open={open} className={cn('d-details', big && 'rule-b', className)}>
 			<summary className={big ? 'py-3.5 font-sans text-base leading-[1.3] font-semibold' : 'py-2.5 font-mono text-[13px] leading-none'}>{summary}</summary>
 			<div className={big ? 'pb-4 pl-5' : undefined}>{children}</div>
 		</details>

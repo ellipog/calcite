@@ -9,12 +9,12 @@ Calcite は、[Calx](https://calxlang.com) でゼロから書かれた Minecraft
 
 [ダウンロード](https://calcitemc.com/ja/download) · [ドキュメント](https://calcitemc.com/ja/docs) · [プラグイン](https://calcitemc.com/ja/plugins) · [Discord](https://calcitemc.com/discord)
 
-[English](../../README.md) · [简体中文](README.zh-CN.md) · 日本語 · [Español](README.es.md) · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md)
+[English](../../README.md) · [简体中文](README.zh-CN.md) · 日本語 · [Español](README.es.md) · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md) · [Deutsch](README.de.md) · [Polski](README.pl.md)
 
 ## できること
 
 - **サバイバル：** モブ、戦闘、レッドストーン、農業、取引、エンチャント、襲撃、ネザー、エンド、ボスが、バニラと同じように動きます。
-- **ワールド：** 同じシード値からバニラと同じ地形を生成します。ワールドはバニラから Calcite へ移すことも、元に戻すこともできます。
+- **ワールド：** 同じシード値からバニラと同じ地形を生成します。ワールドは[バニラから Calcite へ移すことも、元に戻すこともできます](https://calcitemc.com/ja/docs/vanilla#moving-a-world)。移す前にバックアップを取ってください。
 - **コマンドとデータパック：** バニラのコマンドと、関数、レシピ、ルートテーブル、ワールド生成を含むデータパックが使えます。
 - **アカウントとチャット：** Mojang アカウントによるオンラインモード、署名付きチャット、Velocity プロキシに対応しています。
 - **再起動：** Linux と macOS では、サーバーの再起動中や新しいビルドへの切り替え中も、プレイヤーは接続したままです。
@@ -24,10 +24,9 @@ Calcite は、[Calx](https://calxlang.com) でゼロから書かれた Minecraft
 
 ## 制限
 
-- **安定版はまだありません。** あるのは毎晩作られるナイトリービルドだけです。ワールドを開く前に、必ずバックアップを取ってください。
-- **エンティティの tick は、バニラと同じくすべて 1 つのスレッドで処理します。** チャンクの生成、光源計算、読み込み、保存と、パケットのエンコード、圧縮は別のスレッドで行います。プロセッサーが 3 つ以上あれば、プレイヤー同士が離れている場所の自然スポーン、ランダムティック、雨と雪も別のスレッドで処理します。
+- **エンティティの tick は、バニラと同じくすべて 1 つのスレッドで処理します。** チャンクの生成、光源計算、読み込み、保存と、パケットのエンコード、圧縮は別のスレッドで行います。プロセッサーが 3 つ以上あれば、プレイヤー同士が離れている場所の自然スポーン、ランダムティック、雨と雪も別のスレッドで処理します。[`parallel-regions=false`](https://calcitemc.com/ja/docs/configuration#multithreading) にすると、これらも 1 つのスレッドで処理します。
 - **他のサーバー用のプラグインや MOD は動きません。** Bukkit、Spigot、Paper のプラグインも、Fabric、Forge、NeoForge の MOD も使えません。
-- **プラグイン API は未完成です。** 一部のイベントと関数は[まだ動きません](https://calcitemc.com/ja/docs/host-api#status)。最初のリリースまでに追加されるものもあります。
+- **プラグイン API の一部のイベントと関数は[まだ動きません](https://calcitemc.com/ja/docs/host-api#status)。** Calcite 1.0 向けに作ったプラグインは、どの 1.x でも引き続き動きます。
 - **Windows では**、再起動すると全プレイヤーが接続し直すことになります。クラッシュしたサーバーは、手動で起動し直すまで止まったままです。
 
 ## サーバーを動かす
@@ -46,7 +45,19 @@ Linux：
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-ほかの人が参加する方法は[フレンドと遊ぶ](ja/docs/guide/friends.md)で説明しています。手動で行う手順は以下のとおりです。
+安定版を選ばない限り、インストーラーはナイトリーを使います。ナイトリーは毎晩、最新の変更からビルドされます。最新の機能よりも、しばらく修正だけを重ねてきたビルドを使いたい場合は、安定版が向いています。Windows では次の 1 つ目、Linux では 2 つ目のコマンドでインストールします。
+
+```powershell
+irm https://calcitemc.com/install-stable.ps1 | iex
+```
+
+```sh
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
+```
+
+あとから[切り替える](https://calcitemc.com/ja/docs/start#nightlies-and-stable-releases)こともできます。
+
+ほかの人が参加する方法は[フレンドと遊ぶマイクラサーバーの立て方](ja/docs/guide/friends.md)で説明しています。手動で行う手順は以下のとおりです。
 
 以下のコマンドの `eula=true` は、[Minecraft の EULA](https://aka.ms/MinecraftEULA) に同意することを意味します。
 
@@ -78,6 +89,8 @@ docker run -d -it --name calcite -p 25565:25565 \
   -v calcite-data:/data -e EULA=true --stop-timeout 60 \
   ghcr.io/ellipog/calcite:nightly
 ```
+
+ここまでのコマンドで手に入るのは最新のナイトリーです。最新の安定版を使うには、ダウンロード元の `https://calcitemc.com/download/archive/` を `https://calcitemc.com/download/archive/release/` に変えるか、Docker イメージ `ghcr.io/ellipog/calcite:latest` を使います。
 
 初回の起動時に、数メガバイトのゲームデータを Mojang からダウンロードし、新しいワールドを作ります。準備ができると次のように表示され、`localhost` から参加できます。
 
@@ -165,7 +178,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## ドキュメント
 
-**サーバーを動かす：** [はじめに](ja/docs/guide/start.md) · [フレンドと遊ぶ](ja/docs/guide/friends.md) · [設定](ja/docs/guide/configuration.md) · [Docker とホスティングパネル](ja/docs/guide/docker.md) · [再起動・クラッシュ・ホスティング](ja/docs/hosting.md) · [チャンクの事前生成](ja/docs/pregen.md) · [プロキシの背後での運用](ja/docs/guide/proxies.md) · [コンソール](ja/docs/guide/console.md) · [プロファイリング](ja/docs/guide/profiling.md) · [録画とリプレイ](ja/docs/guide/recording.md) · [ワールドとバニラ互換性](ja/docs/guide/vanilla.md) · [ワールドとジェネレーターの地図](ja/docs/guide/maps.md)
+**サーバーを動かす：** [はじめに](ja/docs/guide/start.md) · [フレンドと遊ぶマイクラサーバーの立て方](ja/docs/guide/friends.md) · [バニラや Paper からの移行](ja/docs/guide/vanilla.md) · [設定](ja/docs/guide/configuration.md) · [Docker で Minecraft サーバーを動かす](ja/docs/guide/docker.md) · [Pterodactyl と Pelican の egg](ja/docs/guide/pterodactyl.md) · [再起動・クラッシュ・ホスティング](ja/docs/hosting.md) · [サーバーのラグを直す方法](ja/docs/guide/lag.md) · [サーバーのラグを調べる](ja/docs/guide/profiling.md) · [チャンクを事前生成する方法](ja/docs/pregen.md) · [プロキシの背後での運用](ja/docs/guide/proxies.md) · [コンソール](ja/docs/guide/console.md) · [録画とリプレイ](ja/docs/guide/recording.md) · [ワールドとジェネレーターの地図](ja/docs/guide/maps.md)
 
 **プラグインを書く：** [初めてのプラグイン](ja/docs/plugins/first-plugin.md) · [プラグイン API（全ガイド）](ja/plugins/api/HOST_API.md) · [API リファレンス](ja/docs/plugins/api/README.md) · [パッケージ化](ja/docs/plugins/packaging.md) · [WebAssembly](ja/docs/plugins/wasm.md) · [テスト](ja/docs/plugins/testing.md) · [サンプル](ja/plugins/samples/README.md)
 

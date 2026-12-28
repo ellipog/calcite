@@ -2031,7 +2031,7 @@ Returnerer 1 for ja og 0 for nei.
 
 ## live_entity_attacked
 
-Gjør det som følger når en levende entitet skader en annen, utenom selve skaden: angriperen er den som sist skadet den, `setLastHurtMob`, så angriperens tamme ulver går løs på den, og det offeret har på seg og angriperen holder, gjør det fortryllelsene deres gjør da, `EnchantmentHelper.doPostAttackEffects`, slik thorns skader tilbake. Kall den etter `live_entity_hurt` når svaret der var 1.
+Håndterer det som skjer etter at en levende entitet har skadet en annen, uten å påføre selve skaden. `setLastHurtMob` registrerer hvilken entitet angriperen sist skadet, slik at angriperens tamme ulver angriper den. `EnchantmentHelper.doPostAttackEffects` aktiverer enchantments på utstyret offeret har på seg og itemet angriperen holder. For eksempel kan Thorns skade angriperen. Kall funksjonen etter `live_entity_hurt` hvis den returnerte 1.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

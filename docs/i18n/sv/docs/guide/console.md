@@ -57,17 +57,18 @@ Calcites egna kommandon kommer efter vanillas. `gmc` och liknande, `flyspeed`, `
 | `tps` | Aktuell TPS (5 s, 10 s, 1 min, 5 min, 15 min), MSPT för 10 s, CPU och RAM |
 | `mspt` | Percentiler för ticktid (snitt, p50, p95, p99, max) över 10 s, 1 min och 5 min, plus de tyngsta tickfaserna |
 | `health` | Ögonblicksbild av serverns hälsa: TPS, MSPT, CPU, RAM, antal per dimension, arbetarköer och toppar |
-| `profile ...` | Inbyggd profilerare: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray`, `monitor` ([Profilering](profiling.md)) |
+| `profile ...` | Inbyggd profilerare: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray`, `monitor` ([Profilering av lagg på servern](profiling.md)) |
 | `diag [full]` | Skriver en enda fil med det som behövs för att undersöka ett problem: versionen, maskinen, inställningarna, tickarna, de senaste kraschrapporterna, slutet av loggen och en profil ([En fil att lämna över](profiling.md#a-file-to-hand-over)) |
-| `pregen ...` | Genererar ett område i förväg ([Förgenerera chunkar](../pregen.md)) |
+| `pregen ...` | Genererar ett område i förväg ([Så förgenererar du chunkar](../pregen.md)) |
 | `restart`, `restart transfer`, `restart into <path>` | Startar om servern, och spelarna förblir anslutna där det går. Bara konsolen kan använda `restart into`, och RCON med `restart-into-from-rcon=true` ([Hot restart](../hosting.md#hot-restarts)) |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | Installerar den senaste versionen för samma Minecraft-version, säger om det finns en, eller går tillbaka till versionen före ([Uppdateringar och uppgraderingar](configuration.md#updates-and-upgrades)) |
+| `update channel [release\|nightly]` | Säger om servern följer nightlyer eller stabila versioner, eller byter |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | Går över till en nyare Minecraft-version, eller listar de nyare ([Uppdateringar och uppgraderingar](configuration.md#updates-and-upgrades)) |
 | `quarantine list`, `quarantine release <id>` | Listar det som kraschade servern och hålls borta från världen, eller släpper tillbaka en sak ([Karantän](../hosting.md#the-crash-report-and-the-quarantine)) |
 | `plugin ...` | Hittar, installerar, uppdaterar, tar bort och läser in pluginer på nytt ([Installera pluginer](installing-plugins.md)) |
 | `flyspeed [<speed>]` | En spelares flyghastighet som en multipel av vanillas, upp till 1 000, för tester. Medan spelaren flyger växer hur långt en förflyttning får gå innan den är för snabb, så att en snabb flygtur inte skickas tillbaka |
 | `dimension <dimension> [<player>]` | Tar en spelare till en annan dimension, för tester |
-| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Visar eller byter språk för Calcites kommandon, meddelanden i spelet och (från konsolen) Calcites konsolgränssnitt och serverloggar |
+| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | Visar eller byter språk för Calcites kommandon, meddelanden i spelet och (från konsolen) Calcites konsolgränssnitt och serverloggar |
 
 ## Loggar {#logs}
 

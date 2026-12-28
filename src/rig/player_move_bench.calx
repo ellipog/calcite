@@ -1,0 +1,165 @@
+module rig.player_move_bench
+
+// Times what players' move packets cost with a plugin that hears `player_move`, by how many players
+// are online. Each round every player sends one move and the server ticks, taking them all, so work done for
+// everyone at each move shows as a cost a move that grows with the players. `none` has no plugin,
+// `idle` hears the event and does nothing, `reader` reads the name and place of the player who moved,
+// and `lister` lists everyone online.
+//
+//     calx run --release src/rig/player_move_bench.calx -- [--players 10,50,100,200] [--rounds 60]
+//
+// Each case runs in a process of its own. The plugins are built with the `calx` on PATH, or `CALX`.
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos}
+import protocol.state.{State}
+import resources.identifier.{Identifier}
+import server.i18n.{Locale}
+import std.cli.{cli}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe, exit}
+import std.time.{Instant}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, load_vanilla_data, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin}
+import world.pos.{BlockPos}
+
+const HEAD: str = #"
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "mover", api: "1.20")
+pub struct Mover { on_move: OnMove }
+
+@on("player_move")
+pub fn on_move(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+"#
+
+fn body(case: String) -> str {
+    if case == "reader" { return "    _ = try ctx.player_name(p)\n    _ = try ctx.player_location(p)\n\}\n" }
+    if case == "lister" { return "    _ = (p, try ctx.server_players())\n\}\n" }
+    return "    _ = (ctx, p)\n\}\n"
+}
+
+fn calls_of(rig: Rig) -> u64 {
+    var calls: u64 = 0
+    if let d = rig.server.driver.value {
+        for p in d.host.plugins { calls += p.stats.value.total().calls }
+    }
+    return calls
+}
+
+fn run(case: String, dir: String, players: usize, rounds: usize) {
+    var vanilla = load_vanilla_data()
+    vanilla.world.settings.command_spam_threshold_seconds = 0
+    vanilla.world.settings.max_players = 1000
+    let net = Net.new()!
+    let world = join(dir.copy(), "world")
+    var host: PluginHost? = none
+    if case != "none" {
+        var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ["mover"] }
+        // Every move's call has to run, however long a round takes.
+        settings.budgets.tick_ms = 5000
+        var made = PluginHost.start(settings, [])
+        for n in made.take_notices() {
+            if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+        }
+        assert(made.plugins.len() == 1)
+        made.bind_registries(vanilla.registries.copy())
+        host = some(made)
+    }
+    let files = PlayerFiles { folder: "{world}/players/data" }
+    var srv = open_server(vanilla, net, RsaKey.generate(1024), world.copy(), true)
+    make_dir_all(files.folder.copy())!
+    srv.set_spawn(Spawn { dimension: Identifier.parse("overworld")!, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files.copy()))
+    srv.open_saving(files, world.copy())
+    if let h = host.take() { srv.install_plugins(h) }
+    let port = srv.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    // Two blocks apart, each put there on joining: more than 24 in one place crush each other.
+    let place = |i: usize| (f64.nearest(i % 16) * 2.0 + 0.5, f64.nearest(i / 16) * 2.0 + 0.5)
+    for i in 0..players {
+        assert(rig.join("Mover{i}") == i and not rig.clients[i].closed, "Mover{i} was refused")
+        let (x, z) = place(i)
+        rig.console("tp Mover{i} {x} -60 {z}")
+        rig.tick()
+        rig.accept_pending(i)
+        assert(rig.clients[i].at == (x, -60.0, z), "Mover{i} isn't in place")
+    }
+    rig.tick_n(20)
+    rig.tick_n(5)
+    // The plugin's load is a call too.
+    let loaded = calls_of(rig)
+    var taken = List<f64>()
+    for round in 0..rounds + 5 {
+        for i in 0..players {
+            let (at, z) = place(i)
+            let x = at + (if round % 2 == 0 { 0.05 } else { 0.0 })
+            rig.clients[i].send(rig.net, packet(ServerboundClientTickEnd {}, State.Play))
+            rig.clients[i].send(rig.net, packet(ServerboundMovePlayerPos { x: x, y: -60.0, z: z, flags: 1u8 }, State.Play))
+        }
+        let began = unsafe { Instant.now() }
+        // The packets come in, and the tick takes the moves.
+        rig.settle()
+        rig.tick_step()
+        let us = unsafe { Instant.now() }.secs_since(began) * 1000000.0
+        if round >= 5 { taken.push(us / f64.nearest(players)) }
+        rig.settle()
+    }
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n { panic("a plugin fault in {f.handler}: {f.message}") }
+        }
+    }
+    let calls = calls_of(rig) - loaded
+    var lost = List<String>()
+    for e in rig.server.take_logs() {
+        if e.message.contains("lost connection") or e.message.contains("moved") { lost.push(e.message.copy()) }
+    }
+    assert(lost.is_empty() and rig.clients.all(|c| not c.closed), "not every move was taken: {lost.join("; ")}")
+    assert(case == "none" or calls == u64(players * (rounds + 5)), "{calls} calls for {players * (rounds + 5)} moves")
+    taken.sort_by(|a, b| a.total_cmp(b))
+    println("{case},{players},{taken[taken.len() / 2]},{taken[0]},{calls}")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+@cli(name: "player-move")
+struct Args {
+    /// How many players are online, each count a run of its own.
+    players: String = "10,50,100,200"
+    /// Rounds timed, of one move a player.
+    rounds: i64 = 60
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_MOVE_BENCH_DIR") {
+        let spec = variable("CALCITE_MOVE_BENCH_CASE")!.split(",")
+        run(spec[0].copy(), dir, usize.parse(spec[1])!, usize.parse(spec[2])!)
+        return
+    }
+    let args = Args.parse()
+    println("case,players,median us a move,best us a move,calls")
+    for case in ["none", "idle", "reader", "lister"] {
+        for n in args.players.split(",") {
+            let dir = temp_dir()!
+            if case != "none" { assert(build_plugin(dir.copy(), "mover", "{HEAD}\n{body(String(case))}", "\"events\"", false, "1.20"), "building the plugin needs calx") }
+            let child = Command.new(current_exe()).env("CALCITE_MOVE_BENCH_DIR", dir.copy()).env("CALCITE_MOVE_BENCH_CASE", "{case},{n},{args.rounds}").output()!
+            if not child.status.success() {
+                println("{case} with {n}: {child.text()}{child.error_text()}")
+                exit(1)
+            }
+            print(child.text())
+            remove_dir_all(dir)!
+        }
+    }
+}

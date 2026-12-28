@@ -17,7 +17,7 @@ import protocol.ids.{DATA_VERSION}
 import registry.names.{Names}
 import registry.registries.{Registries}
 import server.log.{Entry}
-import std.bytes.{put_u32_le, put_u64_le}
+import std.bytes.{put_u32_le, put_u64_le, u64_be}
 import std.lz4.{compress_into as lz4_compress, decompress_into as lz4_decompress}
 import std.palette.{BitStorage, Error, Packed, PalettedContainer, Strategy}
 import std.text.mutf8.{decode as mutf8_decode}
@@ -603,6 +603,16 @@ fn slice_eq(arena: List<u8>, off: usize, bytes: List<u8>, start: usize, len: usi
     unsafe {
         let ap = arena.as_ptr().add(off)
         let bp = bytes.as_ptr().add(start)
+        if len >= 16 {
+            // The last group ends at the slice boundary, even for a short tail.
+            let last = len - 16
+            var i = 0usize
+            while i < last {
+                if u8x16.load(ap.add(i)).ne(u8x16.load(bp.add(i))).any() { return false }
+                i += 16
+            }
+            return u8x16.load(ap.add(last)).eq(u8x16.load(bp.add(last))).all()
+        }
         for i in 0usize..len {
             if ap.add(i).read() != bp.add(i).read() {
                 return false
@@ -941,6 +951,11 @@ impl PackedRest {
             return StructureIndex {}
         }
         return structure_index_at(self.bytes, 0)
+    }
+
+    /// Its `structures`, without unpacking the rest.
+    pub fn structures(self) -> Tag {
+        return structures_at(self.bytes, 0)
     }
 
     /// The rest it was packed from.
@@ -1487,6 +1502,40 @@ impl RestStore {
         let start = usize.wrap(span >> 32)
         let from = if let off = self.be_offs.get(k) { start + usize(off) } else { entities_start(self.bytes, start) }
         return block_entity_in(self.bytes, from, x, y, z)
+    }
+
+    /// `block_entities` with nothing in each but its type and its place, `packed_block_entity_stubs`.
+    pub fn block_entity_stubs(self, k: i64) -> List<Tag> {
+        if self.no_be_keys.contains(k) {
+            return List<Tag>()
+        }
+        let span = self.spans.get(k) else return List<Tag>()
+        if span & SPAN_COMPRESSED != 0 {
+            let raw = self.raw_span(span)
+            let from = if let off = self.be_offs.get(k) { usize(off) } else { entities_start(raw, 0) }
+            return stubs_from(raw, from)
+        }
+        let start = usize.wrap(span >> 32)
+        let from = if let off = self.be_offs.get(k) { start + usize(off) } else { entities_start(self.bytes, start) }
+        return stubs_from(self.bytes, from)
+    }
+
+    /// Whether `wanted` has the type, the `id`, of any block entity the chunk at `k`'s rest saved, as
+    /// `block_entities` gives them: only their types are read, whatever else they hold passed over by
+    /// its bytes, so no tag is made of a chest's items.
+    pub fn any_block_entity<F: FnMut(String) -> bool>(self, k: i64, wanted: F) -> bool {
+        if self.no_be_keys.contains(k) {
+            return false
+        }
+        let span = self.spans.get(k) else return false
+        if span & SPAN_COMPRESSED != 0 {
+            let raw = self.raw_span(span)
+            let from = if let off = self.be_offs.get(k) { usize(off) } else { entities_start(raw, 0) }
+            return any_kind_in(raw, from, wanted)
+        }
+        let start = usize.wrap(span >> 32)
+        let from = if let off = self.be_offs.get(k) { start + usize(off) } else { entities_start(self.bytes, start) }
+        return any_kind_in(self.bytes, from, wanted)
     }
 
     /// The block entities the chunk at `k`'s rest saved, as they were saved, which come after
@@ -2075,6 +2124,52 @@ pub fn packed_block_entities(b: List<u8>) -> List<Tag> {
     return read_block_entities_from(b, 0)
 }
 
+/// `packed_block_entities` with nothing in each but its `id`, where that's a string, and its `x`, `y`
+/// and `z` as ints, as `place_of` reads them, for what asks only where those of a type are: what
+/// chests hold is passed over by its bytes. One that isn't a compound is an end tag, so each is
+/// still where it was among them.
+pub fn packed_block_entity_stubs(b: List<u8>) -> List<Tag> {
+    return stubs_from(b, 0)
+}
+
+fn stubs_from(b: List<u8>, from: usize) -> List<Tag> {
+    var at = from
+    let count = usize(var_at(b, mut at))
+    var out = List<Tag>()
+    for _ in 0..count {
+        if b[at] != 10 {
+            skip_unnamed(b, mut at)
+            out.push(Tag.End)
+            continue
+        }
+        at += 1
+        at += 2 + (usize(b[at]) << 8 | usize(b[at + 1]))
+        var tags = JavaHashMap<String, Tag>()
+        loop {
+            let kind = b[at]
+            at += 1
+            if kind == 0 {
+                break
+            }
+            let n = usize(b[at]) << 8 | usize(b[at + 1])
+            at += 2
+            if n == 1 and b[at] >= 120u8 and b[at] <= 122u8 {
+                let name = if b[at] == 120u8 { "x" } else if b[at] == 121u8 { "y" } else { "z" }
+                tags.insert(String(name), Tag.Int(placed_number(kind, b, at + 1) ?? 0))
+            } else if kind == 8 and n == 2 and b[at] == 105u8 and b[at + 1] == 100u8 {
+                let len = usize(b[at + 2]) << 8 | usize(b[at + 3])
+                if let id = String.from_utf8(b[at + 4..at + 4 + len].copy()) {
+                    tags.insert(String("id"), Tag.Str(id))
+                }
+            }
+            at += n
+            skip_payload(kind, b, mut at)
+        }
+        out.push(Tag.Compound(tags))
+    }
+    return out
+}
+
 // The block entities of the rest packed in `b` from `start`.
 fn block_entities_at(b: List<u8>, start: usize) -> List<Tag> {
     return read_block_entities_from(b, entities_start(b, start))
@@ -2107,6 +2202,44 @@ fn block_entity_in(b: List<u8>, from: usize, x: i32, y: i32, z: i32) -> Tag? {
     var start = found else return none
     var accounter = Accounter.unlimited()
     return some(read_unnamed(b, mut start, mut accounter)!)
+}
+
+// Whether `wanted` has the string `id` at the top of any compound of the block entities packed in
+// `b` from `from`, as `read_block_entities_from` reads them. A packed rest's bytes are its own, so
+// they're well formed and no compound has a name twice.
+fn any_kind_in<F: FnMut(String) -> bool>(b: List<u8>, from: usize, wanted: F) -> bool {
+    var at = from
+    let count = usize(var_at(b, mut at))
+    for _ in 0..count {
+        if b[at] != 10 {
+            skip_unnamed(b, mut at)
+            continue
+        }
+        at += 1
+        at += 2 + (usize(b[at]) << 8 | usize(b[at + 1]))
+        loop {
+            let kind = b[at]
+            at += 1
+            if kind == 0 {
+                break
+            }
+            let n = usize(b[at]) << 8 | usize(b[at + 1])
+            at += 2
+            let is_id = kind == 8 and n == 2 and b[at] == 105u8 and b[at + 1] == 100u8
+            at += n
+            if is_id {
+                let len = usize(b[at]) << 8 | usize(b[at + 1])
+                // A type's name is ASCII; one that isn't UTF-8 is none of them.
+                if let id = String.from_utf8(b[at + 2..at + 2 + len].copy()) {
+                    if wanted(id) {
+                        return true
+                    }
+                }
+            }
+            skip_payload(kind, b, mut at)
+        }
+    }
+    return false
 }
 
 // Whether the tag packed in `b` at `at`, as `write_unnamed` wrote it, is a compound whose `x`,
@@ -4205,7 +4338,7 @@ fn stream_tick_list(b: List<u8>, at: mut usize, name: str, names: Names, out: mu
         put_int_entry(mut out, "p", priority)
         put_int_entry(mut out, "t", delay)
         put_int_entry(mut out, "x", x)
-        put_entry(mut out, "i", names.encode(kind))
+        names.write_entry(mut out, "i", kind)
         put_int_entry(mut out, "y", y)
         put_int_entry(mut out, "z", z)
         put_end(mut out)
@@ -4509,7 +4642,7 @@ fn put_tick_list(out: mut List<u8>, name: str, ticks: List<SavedTick>, names: Na
         put_int_entry(mut out, "p", t.priority)
         put_int_entry(mut out, "t", t.delay)
         put_int_entry(mut out, "x", t.x)
-        put_entry(mut out, "i", names.encode(t.kind))
+        names.write_entry(mut out, "i", t.kind)
         put_int_entry(mut out, "y", t.y)
         put_int_entry(mut out, "z", t.z)
         put_end(mut out)
@@ -5102,6 +5235,16 @@ fn rd_i64_safe(b: List<u8>, at: mut usize) -> i64? {
 fn is_plain_ascii(b: List<u8>, start: usize, len: usize) -> bool {
     unsafe {
         let bp = b.as_ptr().add(start)
+        if len >= 16 {
+            // Signed bytes greater than zero are precisely 0x01 through 0x7f.
+            let last = len - 16
+            var i = 0usize
+            while i < last {
+                if not u8x16.load(bp.add(i)).bitcast<i8x16>().gt(i8x16.zero()).all() { return false }
+                i += 16
+            }
+            return u8x16.load(bp.add(last)).bitcast<i8x16>().gt(i8x16.zero()).all()
+        }
         for i in 0usize..len {
             let c = bp.add(i).read()
             if c == 0u8 or c >= 128u8 {
@@ -5110,6 +5253,31 @@ fn is_plain_ascii(b: List<u8>, start: usize, len: usize) -> bool {
         }
     }
     return true
+}
+
+// The last group may overlap the one before it. Check every possible bad byte,
+// including zeros and high bytes, with different offsets in the two buffers.
+@test
+fn chunk_key_spans() {
+    for len in 0usize..66 {
+        let off = len % 11
+        let start = len % 7 + 1
+        var a: List<u8> = [0; off + len]
+        var b: List<u8> = [255; start + len]
+        for i in 0usize..len {
+            a[off + i] = if i % 2 == 0 { 1u8 } else { 127u8 }
+            b[start + i] = a[off + i]
+        }
+        assert(slice_eq(a, off, b, start, len) and is_plain_ascii(b, start, len))
+        for i in 0usize..len {
+            for c in [0u8, 128u8, 255u8] {
+                b[start + i] = c
+                assert(not slice_eq(a, off, b, start, len))
+                assert(not is_plain_ascii(b, start, len))
+            }
+            b[start + i] = a[off + i]
+        }
+    }
 }
 
 fn eq_key(b: List<u8>, start: usize, len: usize, want: str) -> bool {
@@ -5652,70 +5820,66 @@ fn ceil_log2_proto(n: usize) -> i32 {
     return bits
 }
 
+// A proto read falls back on any invalid index. Check all the indices in a long
+// together, leaving out the unused bits at the top of each long.
+struct PackedLimit {
+    whole: usize = 0
+    tail: u64 = 0
+    low: u64 = 0
+    high: u64 = 0
+    bias: u64 = 0
+    upper: bool = false
+}
+
+impl PackedLimit {
+    fn new(words: usize, bits: i32, entries: usize, count: usize) -> PackedLimit? {
+        if bits <= 0 or bits > 32 { return none }
+        let per = usize.wrap(64 / bits)
+        if words != (entries + per - 1usize) / per { return none }
+        let width = u64.wrap(bits)
+        let size = 1u64 << width
+        if entries == 0 or u64(count) >= size { return some(PackedLimit()) }
+        if count == 0 { return none }
+
+        // One at the bottom of each complete index. Reserve its high bit so the
+        // addition below can never carry into the next index.
+        let ones = (u64.MAX >> (64u64 % width)) / (size - 1)
+        let half = size >> 1
+        return some(PackedLimit {
+            whole: entries / per,
+            tail: (1u64 << (u64(entries % per) * width)) - 1,
+            low: ones * (half - 1),
+            high: ones * half,
+            bias: ones * ((size - u64(count)) & (half - 1)),
+            upper: u64(count) > half,
+        })
+    }
+
+    fn accepts(self, word: u64) -> bool {
+        // Below half the range, either an existing high bit or a carry makes an
+        // index too large. Above half it takes both. At half the bias is zero.
+        let sum = (word & self.low) + self.bias
+        let bad = if self.upper { word & sum } else { word | sum }
+        return (bad & self.high) == 0
+    }
+}
+
 fn validate_packed_indices_longs(ls: List<i64>, bits: i32, entries: usize, pal_len: usize) -> bool {
-    if bits <= 0 or bits > 32 {
-        return false
+    let limit = PackedLimit.new(ls.len(), bits, entries, pal_len) else return false
+    for i in 0..limit.whole {
+        if not limit.accepts(u64.wrap(ls[i])) { return false }
     }
-    let per_long = usize.wrap(64 / bits)
-    let expected_longs = (entries + per_long - 1usize) / per_long
-    if ls.len() != expected_longs {
-        return false
-    }
-    if bits < 32 and pal_len == (1usize << usize.wrap(bits)) {
-        return true
-    }
-    let step = u64.wrap(bits)
-    let mask = (1u64 << step) - 1u64
-    let limit = u64(pal_len)
-    var slot = 0usize
-    for raw in ls {
-        var w = u64.wrap(raw)
-        var j = 0usize
-        while j < per_long and slot < entries {
-            if (w & mask) >= limit {
-                return false
-            }
-            w = w >> step
-            j += 1usize
-            slot += 1usize
-        }
-    }
-    return true
+    return limit.tail == 0 or limit.accepts(u64.wrap(ls[limit.whole]) & limit.tail)
 }
 
 fn validate_packed_indices_bytes(b: List<u8>, data_off: usize, data_len: usize, bits: i32, entries: usize, pal_len: usize) -> bool {
-    if bits <= 0 or bits > 32 {
-        return false
-    }
-    let per_long = usize.wrap(64 / bits)
-    let expected_longs = (entries + per_long - 1usize) / per_long
-    if data_len != expected_longs {
-        return false
-    }
-    if bits < 32 and pal_len == (1usize << usize.wrap(bits)) {
-        return true
-    }
-    let step = u64.wrap(bits)
-    let mask = (1u64 << step) - 1u64
-    let limit = u64(pal_len)
-    var slot = 0usize
+    let limit = PackedLimit.new(data_len, bits, entries, pal_len) else return false
     var p = data_off
-    for _ in 0usize..expected_longs {
-        let hi = (u64(b[p]) << 56) | (u64(b[p + 1]) << 48) | (u64(b[p + 2]) << 40) | (u64(b[p + 3]) << 32)
-        let lo = (u64(b[p + 4]) << 24) | (u64(b[p + 5]) << 16) | (u64(b[p + 6]) << 8) | u64(b[p + 7])
-        var w = hi | lo
-        var j = 0usize
-        while j < per_long and slot < entries {
-            if (w & mask) >= limit {
-                return false
-            }
-            w = w >> step
-            j += 1usize
-            slot += 1usize
-        }
-        p += 8usize
+    for _ in 0..limit.whole {
+        if not limit.accepts(u64_be(b, p)) { return false }
+        p += 8
     }
-    return true
+    return limit.tail == 0 or limit.accepts(u64_be(b, p) & limit.tail)
 }
 
 fn validate_biome_container_tag(format: ChunkFormat, fields: JavaHashMap<String, Tag>, entries: usize) -> bool {

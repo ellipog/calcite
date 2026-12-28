@@ -1,0 +1,247 @@
+/// A crash of the server itself is still reported while WebAssembly plugins are loaded (D2717): Wasmtime finds a plugin's bad
+/// memory access by a fault now, with a handler beside the one the crash reports come from. This test starts itself, has
+/// a plugin trap, and then crashes by a bad read or a full stack, in the server's code and in a function a plugin
+/// called. What the crash hook is given has to be the same as in a program without Wasmtime.
+///
+/// And a plugin's fault in a real server stays the plugin's: some come by SIGILL, which the crash hook takes too, so
+/// it has to be there before Wasmtime is.
+module test.plugin_crash_guard
+
+import calcite.{main as server_main}
+import plugin.wasm_capi.{Api, EXTERN_WORDS, INSTANCE_WORDS, Raw, Trapped, Wasmtime, null, words}
+import plugin.wasm_sidecar.{locate}
+import server.crash_keeper.{CrashKeeper, Running}
+import server.log.{Log}
+import std.env.{os, variable}
+import std.fs.{absolute, make_dir_all, temp_dir, write}
+import std.panic.{Panic, PanicHook, on_panic}
+import std.path.{join}
+import std.process.{Command, Stdio, current_exe, exit}
+import std.thread.{Task}
+import std.time.{Instant}
+import std.zip.{Writer}
+import test.support.server_console.{Console, clear_folder, give_program, give_settings, give_vanilla}
+
+// (module (import "h" "f" (func $f)) (memory 1)
+//   (func (export "trap") (drop (i32.load (i32.const 100000))))
+//   (func (export "go") (call $f))
+//   (func $o (export "over") (call $o)))
+const MODULE: [u8; 80] = [0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 2, 7, 1, 1, 104, 1, 102, 0, 0, 3, 4, 3, 0, 0, 0, 5, 3, 1, 0, 1, 7, 20, 3, 4, 116, 114, 97, 112, 0, 1, 2, 103, 111, 0, 2, 4, 111, 118, 101, 114, 0, 3, 10, 22, 3, 10, 0, 65, 160, 141, 6, 40, 2, 0, 26, 11, 4, 0, 16, 0, 11, 4, 0, 16, 3, 11]
+
+struct Hook {}
+
+impl PanicHook for Hook {
+    fn run(own self, p: Panic) { println("the hook was given: {p.message}, at {p.location}, on {p.thread}") }
+}
+
+@export_c("calcite_test_crash_guard_keep")
+fn keep(_data: *u8) {}
+
+fn deep(n: usize) -> usize {
+    let kept = [n; 64]
+    if n == 0 { return kept[3] }
+    return deep(n + 1) + kept[n % 64]
+}
+
+fn crash() {
+    if variable("CALCITE_CRASH_BY") == some("stack") { println("{deep(1)}") } else { println("{unsafe { null().p.add(4096).read() }}") }
+}
+
+@export_c("calcite_test_crash_guard_called")
+fn called(_env: *u8, _caller: *u8, _raw: *u8, _count: usize) -> *u8 {
+    crash()
+    unsafe { return null().p }
+}
+
+unsafe fn call(api: Api, ctx: Raw, instance: mut List<u64>, name: str) ! Trapped {
+    var ext = words(EXTERN_WORDS)
+    var raw = words(2)
+    unsafe {
+        assert(api.export_func(ctx, mut instance, String(name), mut ext), "the plugin has no {name}")
+        try api.call(ctx, mut ext, mut raw)
+    }
+}
+
+// A plugin that traps on a thread of its own, by a read past its memory and by running over its stack, as one called on a
+// region's or a chunk's thread does. `roomy` is whether its memory has address space of its own.
+struct Traps { api: Api, roomy: bool }
+
+impl Task for Traps {
+    fn run(own self) {
+        unsafe {
+            let engine = self.api.engine_new(self.roomy)
+            let (linker, compiled) = linked(self.api, engine)
+            let store = self.api.new_store(engine, null(), keep, 1048576)
+            let ctx = self.api.context_of(store)
+            self.api.arm(ctx, 1000000, 1000000)
+            var instance = words(INSTANCE_WORDS)
+            if let err(t) = self.api.instantiate(linker, ctx, compiled, mut instance) { panic(t.message) }
+            for _ in 0..2 {
+                for (name, why) in [("trap", "out of bounds memory access"), ("over", "call stack exhausted")] {
+                    match call(self.api, ctx, mut instance, name) {
+                        ok => println("the plugin went on after {name}"),
+                        err(t) => assert(t.message.contains(why), "{name}, {self.roomy}: {t.message}"),
+                    }
+                }
+            }
+            println("trapped on a thread, {self.roomy}")
+        }
+    }
+}
+
+unsafe fn linked(api: Api, engine: Raw) -> (Raw, Raw) {
+    unsafe {
+        let linker = api.new_linker(engine)
+        let compiled = api.compile(engine, MODULE.to_list())!
+        for it in api.imports_of(compiled) { api.define(linker, it.from.copy(), it.name.copy(), it.params.copy(), it.results.copy(), called, null(), keep)! }
+        return (linker, compiled)
+    }
+}
+
+// The program that crashes: at once where `library` is empty, and else after a plugin has trapped.
+fn crashes(library: String) {
+    unsafe { on_panic(Hook {}, 10000) }
+    if library.is_empty() { crash() }
+    unsafe {
+        let api = Wasmtime.open(library)!.api
+        for roomy in [true, false] { Thread.spawn(Traps { api: api, roomy: roomy }).join() }
+        let engine = api.engine_new(true)
+        let (linker, compiled) = linked(api, engine)
+        let store = api.new_store(engine, null(), keep, 1048576)
+        let ctx = api.context_of(store)
+        api.arm(ctx, 1000000, 1000000)
+        var instance = words(INSTANCE_WORDS)
+        if let err(t) = api.instantiate(linker, ctx, compiled, mut instance) { panic(t.message) }
+        for _ in 0..2 {
+            match call(api, ctx, mut instance, "trap") {
+                ok => println("the plugin read past its memory"),
+                err(t) => assert(t.message.contains("out of bounds memory access"), t.message),
+            }
+        }
+        println("the plugin trapped twice")
+        if variable("CALCITE_CRASH_IN") == some("plugin") {
+            if let err(t) = call(api, ctx, mut instance, "go") { println("the crash was the plugin's: {t.message}") }
+        } else { crash() }
+    }
+    println("it went on")
+}
+
+// What the hook was given in a program that crashes by `how` in `where`, with the library `library` if it isn't empty.
+fn given(library: String, how: str, where: str) -> String {
+    let out = Command.new(current_exe()).arg("plugin_crash_guard").env("CALCITE_CRASH_BY", how).env("CALCITE_CRASH_IN", where).env("CALCITE_CRASH_WITH", library.copy()).timeout(60000).output()!
+    let all = "{out.text()}{out.error_text()}"
+    assert(out.status.code == some(101), "{how} in {where}, {library}: {out.status}\n{all}")
+    assert(library.is_empty() or all.contains("the plugin trapped twice"), "{how} in {where}: the plugin didn't trap\n{all}")
+    assert(library.is_empty() or (all.contains("trapped on a thread, true") and all.contains("trapped on a thread, false")), "{how} in {where}: the plugin didn't trap on a thread\n{all}")
+    for l in all.lines() {
+        if l.starts_with("the hook was given: ") { return l.trim() }
+    }
+    panic("{how} in {where}, {library}: the hook wasn't run\n{all}")
+}
+
+fn section(wasm: mut List<u8>, id: u8, bytes: List<u8>) {
+    wasm.push(id)
+    wasm.push(u8.wrap(bytes.len()))
+    wasm.extend(bytes)
+}
+
+// A plugin that loads, and runs over its stack each time it's unloaded:
+// (module (func (export "calcite_v1_plugin_abi") (result i32) (i32.const 65536))
+//   (func (export "calcite_v1_on_load") (param i64) (result i32) (i32.const 0))
+//   (func $u (export "calcite_v1_on_unload") (param i64) (result i32) (call $u (local.get 0)))
+//   (func (export "calcite_v1_on_call") (param i64 i32 i64 i32) (result i32) (i32.const 0)))
+fn overruns() -> List<u8> {
+    var wasm: List<u8> = [0, 97, 115, 109, 1, 0, 0, 0]
+    section(mut wasm, 1, [3, 96, 0, 1, 127, 96, 1, 126, 1, 127, 96, 4, 126, 127, 126, 127, 1, 127])
+    section(mut wasm, 3, [4, 0, 1, 1, 2])
+    var exports: List<u8> = [4]
+    for (i, name) in ["calcite_v1_plugin_abi", "calcite_v1_on_load", "calcite_v1_on_unload", "calcite_v1_on_call"].enumerate() {
+        exports.push(u8.wrap(name.len()))
+        exports.extend(name.to_bytes())
+        exports.push(0)
+        exports.push(u8.wrap(i))
+    }
+    section(mut wasm, 7, exports)
+    section(mut wasm, 10, [4, 6, 0, 65, 128, 128, 4, 11, 4, 0, 65, 0, 11, 6, 0, 32, 0, 16, 2, 11, 4, 0, 65, 0, 11])
+    return wasm
+}
+
+// A server with that plugin, which is reloaded and then unloaded as the server stops. With `limit`, a number of KiB, it has
+// no more address space than that, so its plugins' memory can't have any of its own.
+fn server_goes_on(library: String, limit: String) {
+    let startup = temp_dir()!
+    give_vanilla(startup)
+    give_settings(startup, "crash-guard=false\n")
+    let plugins = join(startup.copy(), "plugins")
+    make_dir_all(plugins)!
+    var zip = Writer.new()
+    zip.add("plugin.toml", "id = \"overruns\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n".to_bytes())
+    zip.add("plugin.wasm", overruns())
+    write(join(plugins, "overruns.calcite"), zip.finish())!
+    let exe = give_program(startup, variable("CALCITE_TEST_SERVER") ?? current_exe())
+    let program = if limit.is_empty() { Command.new(exe) } else { Command.new("sh").arg("-c").arg("ulimit -v {limit}; exec \"$0\"").arg(exe) }
+    let command = program.dir(startup.copy()).env("CALCITE_CI_ROLE", "server").env("CALCITE_WASMTIME", absolute(library)!)
+    var console = Console { server: command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()! }
+    console.hear(0, "Done (")
+    assert(console.heard(0, "check every access to their memory") != limit.is_empty(), "what the log says of the checks:\n{console.lines.join("\n")}")
+    let from = console.lines.len()
+    console.enter(String("plugin reload overruns"))
+    console.hear(from, "call stack exhausted")
+    console.answers()
+    console.stop()
+    clear_folder(startup)
+}
+
+// A panic between the keeper's start and the server's: the program ends at once with a panic's status, and nothing waits
+// for a report.
+fn ends_as_it_starts() {
+    let began = unsafe { Instant.now() }
+    let out = Command.new(current_exe()).arg("plugin_crash_guard").env("CALCITE_CRASH_AT_START", "1").timeout(60000).output()!
+    let took = unsafe { Instant.now() }.secs_since(began)
+    let all = "{out.text()}{out.error_text()}"
+    assert(out.status.code == some(101) and all.contains("nothing runs yet"), "{out.status}\n{all}")
+    assert(took < 8.0, "it took {took} s, so something waited for the server")
+}
+
+pub fn main() {
+    if variable("CALCITE_CRASH_AT_START") != none {
+        let keeper = unsafe { CrashKeeper.start() }
+        if variable("CALCITE_CRASH_AT_START") == some("1") { panic("nothing runs yet") }
+        _ = keeper.runs(Running { out: Log.console() })
+        return
+    }
+    if variable("CALCITE_CI_ROLE") == some(String("server")) {
+        if let err(e) = server_main() {
+            eprintln(e)
+            exit(1)
+        }
+        return
+    }
+    if let library = variable("CALCITE_CRASH_WITH") {
+        crashes(library)
+        return
+    }
+    ends_as_it_starts()
+    var notes = List<String>()
+    let library = match locate(none, true, "cache", mut notes) {
+        ok(p) => p,
+        err(_) => {
+            assert(variable("CI") == none, "there's no Wasmtime")
+            println("no Wasmtime, so the crashes with a plugin are skipped")
+            println("ok")
+            return
+        },
+    }
+    for how in ["memory", "stack"] {
+        let want = given(String(), how, "server")
+        println("{how}: {want}")
+        for where in ["server", "plugin"] {
+            let got = given(library.copy(), how, where)
+            assert(got == want, "{how} in {where}: {got}, without a plugin {want}")
+        }
+    }
+    server_goes_on(library, "")
+    // macOS has no such limit, and Windows none by this name.
+    if os() == "linux" { server_goes_on(library, "6291456") }
+    println("ok")
+}

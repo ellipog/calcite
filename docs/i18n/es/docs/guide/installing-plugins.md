@@ -11,7 +11,7 @@ description: Buscar, instalar, actualizar, eliminar y revertir plugins con /plug
 
 | Comando | Qué hace |
 | --- | --- |
-| `/plugin list` o `/plugin` | Muestra los plugins instalados: sus versiones, cuáles tienen una actualización, cuáles retiró la tienda y qué espera un reinicio |
+| `/plugin list` o `/plugin` | Muestra los plugins instalados: sus versiones, cuáles tienen una actualización, cuáles ya no están en la tienda y qué espera un reinicio |
 | `/plugin browse [<page>]` | Muestra los plugins de la tienda |
 | `/plugin search <words>` | Busca en la tienda. Añade `--page 2` al final para ver la página siguiente |
 | `/plugin info <id>` | Muestra el creador y las versiones de un plugin, con qué funciona, qué necesita y qué capacidades pide |
@@ -61,6 +61,8 @@ Antes de cada instalación, actualización y eliminación, el servidor copia `pl
 `/plugin rollback confirm` deja las dos carpetas como estaban antes del último cambio, así que los datos que los plugins guardaron desde entonces también vuelven atrás. Lo que había se conserva en `backups/plugins-replaced-<time>/`. Así solo se puede deshacer el último cambio. `/update rollback` hace lo mismo si lo último que hiciste fue cambiar plugins, y deja la versión de Calcite como está. Si después solo actualizaste Calcite, revierte Calcite y deja los plugins como están.
 
 Si un plugin no carga tras un reinicio, el servidor arranca sin él y el registro dice por qué. Usa `/plugin rollback` para recuperar la versión anterior.
+
+Si un plugin genera parte de tu mundo, el servidor no arranca sin él ni con una versión que no continúe la anterior. El registro dice cómo seguir. Consulta [Generación de mundos](../plugins/worldgen.md).
 
 El servidor no borra las copias antiguas.
 

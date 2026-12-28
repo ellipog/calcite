@@ -99,7 +99,7 @@ fn make_context(table: BlockStates) -> ChunkContext {
     return ChunkContext { format: made, table: table.copy(), min_section: -4, sections: 24, sky_light: true }
 }
 
-fn make_facts() -> Facts {
+fn make_facts(water_includes_empty: bool = false) -> Facts {
     let plain = match Facts.new(registry(5, "block"), registry(2, "fluid"), BlockStates.new([1], [1], 1)) {
         ok(f) => f,
         err(e) => panic("the block facts: {e}"),
@@ -129,7 +129,7 @@ fn make_facts() -> Facts {
     blocks.tags.push(Tag { name: full("infiniburn_overworld"), values: [i32.wrap(plain.block(named(plain, "netherrack")))] })
     blocks.tags.push(Tag { name: full("speleothems"), values: [i32.wrap(plain.block(named(plain, "pointed_dripstone")))] })
     var fluids = registry(2, "fluid")
-    fluids.tags.push(Tag { name: full("water"), values: [1] })
+    fluids.tags.push(Tag { name: full("water"), values: if water_includes_empty { [0, 1] } else { [1] } })
     fluids.tags.push(Tag { name: full("lava"), values: [2] })
     fluids.tags.push(Tag { name: full("bubble_column_can_occupy"), values: [1] })
     fluids.tags.push(Tag { name: full("swimmable"), values: [1] })
@@ -927,6 +927,75 @@ fn idle_lava_runs_on_the_worker() {
     println("ok 8 a weather worker runs lava where fire can't spread and leaves it where fire can")
 }
 
+// Put the first chunk in the slot a miss evicts. An early hit may stop the search before that
+// miss, or just after it, before the next row asks for the first chunk again.
+fn prime_farmland_reads(level: Level, x: i32, z: i32) {
+    for i in 0..8 { level.preload_asked_chunk(i, 8) }
+    level.preload_asked_chunk((x - 4) >> 4, (z - 4) >> 4)
+    for i in 0..3 { level.preload_asked_chunk(i, 9) }
+    level.clear_pending_chunk_tickets()
+}
+
+fn check_farmland_reads(level: mut Level, ticks: RandomTicks, x: i32, y: i32, z: i32, wet: bool) {
+    let env = level.shared_env()!
+    let state = level.state_here(x, y, z)!
+    prime_farmland_reads(level, x, z)
+    let idle = ticks.block_idle(env.value, mut level, state, x, y, z)
+    let reads = level.asked_chunks_snapshot()
+
+    // Compare the cache slots and pending tickets with one ordinary read at a time.
+    prime_farmland_reads(level, x, z)
+    var found = false
+    for xx in x - 4..=x + 4 {
+        for yy in y..=y + 1 {
+            for zz in z - 4..=z + 4 {
+                if not found { found = env.value.facts.fluid_in(level.spawn_state(xx, yy, zz), "minecraft:water") }
+            }
+        }
+    }
+    assert(idle == wet and found == wet)
+    assert(reads == level.asked_chunks_snapshot(), "{reads} instead of {level.asked_chunks_snapshot()}")
+}
+
+fn farmland_water_across_chunks() {
+    let f = make_facts()
+    let ticks = RandomTicks.new(f)!
+    var level = make_precip_level(f, motion_table(), 23)
+    let quiet = UPDATE_KNOWN_SHAPE | UPDATE_SKIP_ON_PLACE
+    let soil = with_int(f, named(f, "farmland"), "moisture", 7)
+    // The source at 2, -61, 18 is in a saved chunk beside a flat one.
+    assert(level.set_block(-1, -61, 15, soil, quiet))
+    check_farmland_reads(mut level, ticks, -1, -61, 15, true)
+
+    // The last place in the search is across two chunk edges and one section boundary.
+    assert(level.set_block(-1, -49, 0, soil, quiet))
+    let slab = with_prop(f, named(f, "oak_slab"), "waterlogged", "true")
+    assert(level.set_block(3, -48, 4, slab, quiet))
+    check_farmland_reads(mut level, ticks, -1, -49, 0, true)
+    assert(level.set_block(3, -48, 4, AIR_STATE, quiet))
+
+    // Both chunks are live. Stop in the first, the second, then back in the first.
+    assert(level.set_block(-1, -51, 0, soil, quiet))
+    let sources = [(-51, -1), (-51, 0), (-50, -1)]
+    for (y, z) in sources {
+        assert(level.set_block(-5, y, z, slab, quiet))
+    }
+    for (y, z) in sources {
+        check_farmland_reads(mut level, ticks, -1, -51, 0, true)
+        assert(level.set_block(-5, y, z, AIR_STATE, quiet))
+    }
+    check_farmland_reads(mut level, ticks, -1, -51, 0, false)
+    level.random_tick(ticks, -1, -51, 0)
+    assert(f.get_int(level.state_here(-1, -51, 0)!, "moisture") == some(6))
+
+    // With the empty fluid tagged as water even a column with no fluid can hydrate soil.
+    let tagged = make_facts(true)
+    var dry = make_precip_level(tagged, motion_table(), 23)
+    assert(dry.set_block(-9, -32, 7, soil, quiet))
+    check_farmland_reads(mut dry, RandomTicks.new(tagged)!, -9, -32, 7, true)
+    println("ok 10 farmland reads through the first water across chunk and section edges")
+}
+
 fn idle_check_puts_the_random_back() {
     let f = make_facts()
     let table = motion_table()
@@ -1086,5 +1155,6 @@ pub fn main() {
     failed_weather_chunk_is_undone()
     idle_lava_runs_on_the_worker()
     idle_check_puts_the_random_back()
+    farmland_water_across_chunks()
     println("ok")
 }
