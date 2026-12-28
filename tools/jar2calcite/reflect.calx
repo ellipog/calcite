@@ -728,12 +728,18 @@ impl Keeper {
             self.list_left(mut p, who.left, s)
         }
         match s.asks {
-            Fields => self.keep_fields(mut p, who, none, s.where_at),
+            Fields => {
+                self.keep_fields(mut p, who, none, s.where_at)
+                self.keep_picked(mut p, who, s.name, ":", FIELDS, s.where_at)
+            },
             Field => {
                 let wanted = self.called(s.name)
                 self.keep_fields(mut p, who, some(wanted), s.where_at)
             },
-            Methods => self.keep_walked(mut p, who, s.where_at),
+            Methods => {
+                self.keep_walked(mut p, who, s.where_at)
+                self.keep_picked(mut p, who, s.name, "(", METHODS, s.where_at)
+            },
             Method => {
                 let wanted = self.called(s.name)
                 let counts = self.counts(s.takes)
@@ -1311,6 +1317,102 @@ impl Keeper {
         return true
     }
 
+    // The members of the library's that are called `name`, on these classes or on what they are. Whether there are any.
+    fn keep_known(self, p: mut Program, classes: List<i32>, name: String, counts: List<i32>?, kind: str, bits: i32) -> bool {
+        let all = self.library.value.find(name) else return false
+        var is_there = false
+        for (owner, desc) in all.copy() {
+            if not desc.starts_with(kind) {
+                continue
+            }
+            let id = p.class_ids.get(owner) else continue
+            if plugin_file(p, id) != none or not classes.any(|c| p.is_a(c, id)) {
+                continue
+            }
+            is_there = true
+            keep_bits(mut p, id, bits)
+            if kind == ":" {
+                self.keep_field_of(mut p, id, owner, name, desc)
+            } else if takes_one_of(desc, counts) {
+                let takes = p.lib.functions["{owner}.{name}{desc}"].takes
+                let is_static = if let ok(sig) = signature(desc) { takes == sig.params.len() } else { false }
+                _ = p.need_callable(id, name, desc, is_static)
+            }
+        }
+        return is_there
+    }
+
+    // The same of the methods that the library only calls.
+    fn keep_hooked(self, p: mut Program, classes: List<i32>, name: String, counts: List<i32>?, bits: i32) -> bool {
+        let all = self.hooked.value.find(name) else return false
+        var is_there = false
+        for (owner, desc) in all.copy() {
+            let id = p.class_ids.get(owner) else continue
+            if not classes.any(|c| p.is_a(c, id)) {
+                continue
+            }
+            is_there = true
+            keep_bits(mut p, id, bits)
+            if takes_one_of(desc, counts) {
+                _ = p.need_callable(id, name, desc, false)
+            }
+        }
+        return is_there
+    }
+
+    // Those that whoever goes over all of a class's members takes by their names, which are at `names`. It's how a plugin
+    // finds `getBanEntries` on the class of a list of bans that it only has as an `Object`. One that isn't there isn't
+    // missing, as the loop only comes to its end. Where many classes can get, it's the names that the fewest have, as
+    // `keep_left` does it: a library that goes over anything for its `get` would bring along every class that has one.
+    fn keep_picked(self, p: mut Program, who: Who, names: usize?, kind: str, bits: i32, where_at: String) {
+        if names == none {
+            return
+        }
+        // Of many of the plugin's own only those with an annotation or a property's name are kept without this. A field
+        // is read where it is.
+        let owned = if kind != ":" and who.is_many { with_above(p, who.plugins) } else { [] }
+        var found: List<(usize, String)> = []
+        for name in self.called(names).names {
+            var count: usize = 0
+            for from in [self.library.copy(), self.hooked.copy()] {
+                let all = from.value.find(name) else continue
+                for (owner, desc) in all {
+                    let id = p.class_ids.get(owner) else continue
+                    if desc.starts_with(kind) and plugin_file(p, id) == none and who.others.any(|c| p.is_a(c, id)) { count += 1 }
+                }
+            }
+            for up in owned {
+                if let k = plugin_file(p, up) {
+                    if p.files[k].methods.any(|m| m.name == name) { count += 1 }
+                }
+            }
+            if count > 0 { found.push((count, name.copy())) }
+        }
+        found.sort()
+        let are_few = who.others.len() <= FEW and owned.is_empty()
+        var together: usize = 0
+        var short: List<String> = []
+        for (count, name) in found {
+            together += count
+            if together > MANY and not are_few {
+                short.push("{name}, which {count} have")
+                continue
+            }
+            _ = self.keep_known(mut p, who.others, name, none, kind, bits)
+            if kind != ":" { _ = self.keep_hooked(mut p, who.others, name, none, bits) }
+            var told = Called { names: [name.copy()] }
+            told.known.insert(name.copy())
+            for up in owned {
+                self.keep_called(mut p, up, told, none)
+            }
+        }
+        // With more than that it's any text at all that gets there, as with SnakeYAML, and says nothing.
+        if not short.is_empty() and short.len() <= FEW {
+            let what = if kind == ":" { "fields" } else { "methods" }
+            note(mut p, "{dotted(where_at)} goes over the {what} of any class there is for some by their names. Of these it finds only those that something else needs, as more than {MANY} have one: {short.join("; ")}")
+        }
+    }
+
     // What the library has of the `wanted` names, on the classes that aren't the plugin's. Those it
     // hasn't got are missing.
     fn keep_library(self, p: mut Program, who: Who, wanted: Called, counts: List<i32>?, kind: str, bits: i32, where_at: String) {
@@ -1335,44 +1437,12 @@ impl Keeper {
         fitting.sort()
         names.extend(fitting)
         for (n, name) in names.enumerate() {
-            var is_there = false
-            if let all = self.library.value.find(name) {
-                for (owner, desc) in all.copy() {
-                    if not desc.starts_with(kind) {
-                        continue
-                    }
-                    let id = p.class_ids.get(owner) else continue
-                    if plugin_file(p, id) != none or not who.others.any(|c| p.is_a(c, id)) {
-                        continue
-                    }
-                    is_there = true
-                    keep_bits(mut p, id, bits)
-                    if kind == ":" {
-                        self.keep_field_of(mut p, id, owner, name, desc)
-                    } else if takes_one_of(desc, counts) {
-                        let takes = p.lib.functions["{owner}.{name}{desc}"].takes
-                        let is_static = if let ok(sig) = signature(desc) { takes == sig.params.len() } else { false }
-                        _ = p.need_callable(id, name, desc, is_static)
-                    }
-                }
-            }
+            var is_there = self.keep_known(mut p, who.others, name, counts, kind, bits)
             if n >= wanted.names.len() {
                 continue
             }
-            if kind != ":" {
-                if let all = self.hooked.value.find(name) {
-                    for (owner, desc) in all.copy() {
-                        let id = p.class_ids.get(owner) else continue
-                        if not who.others.any(|c| p.is_a(c, id)) {
-                            continue
-                        }
-                        is_there = true
-                        keep_bits(mut p, id, bits)
-                        if takes_one_of(desc, counts) {
-                            _ = p.need_callable(id, name, desc, false)
-                        }
-                    }
-                }
+            if kind != ":" and self.keep_hooked(mut p, who.others, name, counts, bits) {
+                is_there = true
             }
             if kind == ":" and not is_there and who.kin.is_empty() and who.others.len() <= 3 {
                 is_there = keep_constant(mut p, who.others, name)
@@ -1437,7 +1507,7 @@ impl Keeper {
         for c in shown_ones(p, who) {
             self.keep_all_of(mut p, c, "(")
         }
-        if self.can_run and who.kin.is_empty() and who.others.len() <= FEW { self.keep_compared(mut p, who.others) }
+        if self.can_run and who.others.len() <= FEW { self.keep_compared(mut p, who.others) }
         note_walk(mut p, who.others, "methods", where_at)
         // What writes any object to a file goes by its getters, as Jackson does.
         let homes = if who.is_many { homes_of_plugins(p) } else { [] }
