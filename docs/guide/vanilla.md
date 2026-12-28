@@ -23,6 +23,7 @@ From Paper:
 
 - Plugins for Bukkit, Spigot and Paper don't run on Calcite, and it doesn't read their data or Paper's own settings. See [what to use instead](#plugins-to-use-instead-of-papers).
 - A world from Paper 26.4.1 opens as it is. Paper keeps the seed, game rules, weather, time, wandering trader and scheduled functions in each dimension's folder, and Calcite takes the Overworld's for the whole world. Paper's own files stay as they are.
+- A plugin [converted from Java](configuration.md#plugins-converted-from-java) finds what it saved for each world again, such as homes. It gets each world's UUID from Paper's `data/paper/metadata.dat` in the dimension's folder, so copy that file too.
 - Paper before 26.1 keeps the Nether and the End outside the world's folder. Before Calcite opens the world for the first time, copy `world_nether/DIM-1` and `world_the_end/DIM1` into the world's folder, as `DIM-1` and `DIM1`. Without them Calcite makes a new Nether and End.
 - If Calcite has already opened such a world, and nobody has been in its new Nether and End, stop it and copy the folders `region`, `entities` and `poi`, those that are there, from `world_nether/DIM-1` into `world/dimensions/minecraft/the_nether` and from `world_the_end/DIM1` into `world/dimensions/minecraft/the_end`. Force-loaded chunks and world borders don't come along that way.
 

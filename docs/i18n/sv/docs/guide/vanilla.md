@@ -23,6 +23,7 @@ Från Paper:
 
 - Pluginer för Bukkit, Spigot och Paper körs inte på Calcite, och Calcite läser varken deras data eller Papers egna inställningar. Se [vad du kan använda i stället](#plugins-to-use-instead-of-papers).
 - En värld från Paper 26.4.1 öppnas som den är. Paper sparar seeden, spelreglerna, vädret, tiden, den kringvandrande handlaren och de schemalagda funktionerna i varje dimensions mapp, och Calcite använder Overworlds för hela världen. Papers egna filer lämnas som de är.
+- En plugin som [konverterats från Java](configuration.md#plugins-converted-from-java) hittar igen det den sparat för varje värld, till exempel hem. Den får varje världs UUID från Papers `data/paper/metadata.dat` i dimensionens mapp, så kopiera den filen också.
 - Paper före 26.1 har Nether och End utanför världens mapp. Innan Calcite öppnar världen för första gången kopierar du `world_nether/DIM-1` och `world_the_end/DIM1` till världens mapp, som `DIM-1` och `DIM1`. Utan dem skapar Calcite ett nytt Nether och ett nytt End.
 - Om Calcite redan har öppnat en sådan värld, och ingen har varit i dess nya Nether och End, stoppar du servern och kopierar mapparna `region`, `entities` och `poi`, de som finns, från `world_nether/DIM-1` till `world/dimensions/minecraft/the_nether` och från `world_the_end/DIM1` till `world/dimensions/minecraft/the_end`. Tvångsladdade chunkar och världsgränser följer inte med på det sättet.
 

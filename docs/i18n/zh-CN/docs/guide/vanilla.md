@@ -23,6 +23,7 @@ Calcite 读写原版的世界格式，包括区域文件、`level.dat`、玩家�
 
 - Bukkit、Spigot 和 Paper 的插件不能在 Calcite 上运行，Calcite 也不读取它们的数据或 Paper 自己的设置。请看[可以用什么代替](#plugins-to-use-instead-of-papers)。
 - Paper 26.4.1 的世界可以直接打开。Paper 将种子、游戏规则、天气、时间、流浪商人和计划函数保存在每个维度各自的文件夹中，Calcite 对整个世界使用主世界的那一份。Paper 的文件保持原样。
+- [从 Java 转换来的插件](configuration.md#plugins-converted-from-java)仍能找到它为每个世界保存的数据，例如家的位置。每个世界的 UUID 取自维度文件夹中 Paper 的 `data/paper/metadata.dat`，所以请把这个文件也一起复制。
 - 26.1 之前的 Paper 把下界和末地存放在世界文件夹之外。请在 Calcite 首次打开该世界之前，把 `world_nether/DIM-1` 和 `world_the_end/DIM1` 复制到世界文件夹中，名称仍为 `DIM-1` 和 `DIM1`。没有它们，Calcite 会生成新的下界和末地。
 - 如果 Calcite 已经打开过这样的世界，而且还没有人进过它新生成的下界和末地，请先停止服务器，再把 `region`、`entities` 和 `poi` 文件夹（有哪些就复制哪些）从 `world_nether/DIM-1` 复制到 `world/dimensions/minecraft/the_nether`，从 `world_the_end/DIM1` 复制到 `world/dimensions/minecraft/the_end`。这种方式不会带上强制加载的区块和世界边界。
 

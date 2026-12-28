@@ -26,6 +26,7 @@ import plugin.abi_v1.{
 }
 import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape, MemoryTape, OpSeen}
 import plugin.packs.{listed, pack_address}
+import plugin.paper_worlds.{uuid_in}
 import plugin.abi_v1.{Uuid as PluginUuid}
 import std.fs.{is_file, list, metadata, read_part}
 import plugin.commands.{ArgumentParsers, CommandRegistry, Registered, VanillaParsers}
@@ -234,6 +235,25 @@ pub struct OwnWorld {
     /// world isn't on a disk.
     pub made: Uuid
     pub file: String
+    /// Where Paper would have left its own.
+    pub paper: String = ""
+}
+
+// A UUID's 16 bytes, the most significant first.
+fn bytes_of(id: Uuid) -> List<u8> {
+    var out = List<u8>()
+    for half in [id.most, id.least] {
+        for i in 0..8 { out.push(u8.wrap(u64.wrap(half) >> u64.wrap(56 - i * 8))) }
+    }
+    return out
+}
+
+// The UUID of 16 bytes, none where there aren't as many.
+fn uuid_of(bytes: List<u8>) -> Uuid? {
+    if bytes.len() != 16 { return none }
+    var b: [u8; 16] = [0; 16]
+    for i in 0usize..16 { b[i] = bytes[i] }
+    return some(Uuid.from_bytes(b))
 }
 
 /// The server's players as the services see them at the start of a tick: each player's handle,
@@ -731,8 +751,14 @@ pub struct ServiceHost {
     pub load_packs: LoadPacks? = none
     /// What the server says of itself, once it knows (CAL-2839).
     pub facts: Shared<ServerFacts>? = none
-    // Each world's own UUID, by its name, once a plugin asked.
+    // Each world's own UUID, by its name, once a plugin asked, and the one Paper gave it, once a plugin
+    // that follows Paper did: its 16 bytes, empty where Paper left none.
     world_uuids: Map<String, Uuid> = Map<String, Uuid>()
+    paper_uuids: Map<String, List<u8>> = Map<String, List<u8>>()
+    // The worlds whose `uid.dat` is there and isn't a UUID, with the file, till a plugin that follows Paper asks.
+    bad_uid_files: Map<String, String> = Map<String, String>()
+    /// The files with a world's UUID that can't be read, each once, with the world's name, for the loader to log.
+    pub unread_uuids: List<(String, String)> = []
     /// The folders plugins read and write at once (CAL-2839).
     pub folders: DataFolders
     files: DiskFiles
@@ -2279,7 +2305,48 @@ impl ServiceHost {
 
     /// Reads the world `name`'s UUID again the next time it's asked for.
     pub fn forget_world_uuid(mut self, name: String) {
-        _ = self.world_uuids.remove(name)
+        _ = self.world_uuids.remove(name.copy())
+        _ = self.paper_uuids.remove(name.copy())
+        _ = self.bad_uid_files.remove(name)
+    }
+
+    // What a recording says of the world file `key`, none where it's the disk to ask.
+    fn replayed(mut self, key: String) -> List<u8>? {
+        if self.player_files.replay == none { return if self.files.replay { some(List<u8>()) } else { none } }
+        let next = self.player_files.next
+        if next < self.player_files.replay!.len() and self.player_files.replay![next].key == key {
+            self.player_files.next += 1
+            return some(self.player_files.replay![next].data.copy())
+        }
+        if self.player_files.mismatch == none { self.player_files.mismatch = some("the replay read {key} out of order") }
+        return some(List<u8>())
+    }
+
+    /// The UUID of the world `handle` for a plugin that follows Paper: the one Paper gave it, which such a
+    /// plugin filed its data by there, or else its own as every other plugin gets it.
+    pub fn paper_world_uuid(mut self, handle: u64) -> Uuid? {
+        let facts = self.facts.copy() else return none
+        let at = facts.value.worlds.position(|w| w.handle == handle) else return none
+        let name = facts.value.worlds[at].name.copy()
+        if not self.paper_uuids.contains(name) {
+            let key = "worlds/{name}/metadata.dat"
+            var left = List<u8>()
+            if let said = self.replayed(key) {
+                left = said
+            } else {
+                let file = facts.value.worlds[at].paper.copy()
+                match uuid_in(file) {
+                    ok(found) => if let id = found { left = bytes_of(id) },
+                    err(_) => self.unread_uuids.push((name.copy(), file)),
+                }
+                if self.player_files.recording { self.player_files.kept.push(PlayerFileInput { key: key, data: left.copy() }) }
+            }
+            self.paper_uuids.insert(name.copy(), left)
+        }
+        if let given = uuid_of(self.paper_uuids[name]) { return some(given) }
+        let own_one = self.own_world_uuid(handle)
+        if let file = self.bad_uid_files.remove(name.copy()) { self.unread_uuids.push((name, file)) }
+        return own_one
     }
 
     /// The own UUID of the world `handle`: the one Bukkit left in `uid.dat`, or the one made for it.
@@ -2292,30 +2359,20 @@ impl ServiceHost {
         if let known = self.world_uuids.get(name) { return some(known) }
         let key = "worlds/{name}/uid.dat"
         var left = List<u8>()
-        if self.player_files.replay != none {
-            let next = self.player_files.next
-            if next < self.player_files.replay!.len() and self.player_files.replay![next].key == key {
-                left = self.player_files.replay![next].data.copy()
-                self.player_files.next += 1
-            } else if self.player_files.mismatch == none {
-                self.player_files.mismatch = some("the replay read {key} out of order")
-            }
-        } else if not self.files.replay {
+        if let said = self.replayed(key) {
+            left = said
+        } else {
             let file = facts.value.worlds[at].file.copy()
             // One with another size isn't Bukkit's.
-            if not file.is_empty() {
-                if let ok(bytes) = read_part(file, 0, 17) {
+            if is_file(file.copy()) {
+                if let ok(bytes) = read_part(file.copy(), 0, 17) {
                     if bytes.len() == 16 { left = bytes }
                 }
+                if left.is_empty() { self.bad_uid_files.insert(name.copy(), file) }
             }
             if self.player_files.recording { self.player_files.kept.push(PlayerFileInput { key: key, data: left.copy() }) }
         }
-        var id = facts.value.worlds[at].made
-        if left.len() == 16 {
-            var b: [u8; 16] = [0; 16]
-            for i in 0usize..16 { b[i] = left[i] }
-            id = Uuid.from_bytes(b)
-        }
+        let id = uuid_of(left) ?? facts.value.worlds[at].made
         self.world_uuids.insert(name, id)
         return some(id)
     }
