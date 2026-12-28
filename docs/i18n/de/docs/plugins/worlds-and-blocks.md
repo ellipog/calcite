@@ -223,6 +223,38 @@ Wie bei [`BlockUpdate`](api/types.md#blockupdate) beschrieben, verwenden Schreib
 | `block_entity_nbt_merge(world, pos, nbt)` | Führt NBT-Daten wie `/data merge block` mit denen einer Blockentität zusammen und sendet das Ergebnis an die Clients. | `out_of_region`. `not_found`, wenn keine Blockentität vorhanden ist. `bad_layout`, wenn die Bytes nicht genau ein NBT-Tag ergeben, `bad_argument`, wenn dieses kein Compound ist. `denied` ohne `console` bei Blöcken, deren Daten in Vanilla nur Operatoren ändern dürfen. Dazu gehören Befehlsblöcke, Lesepulte, Schilder, Hängeschilder, Spawner und Prüfungs-Spawner. `budget_exceeded` bei mehr als 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Legt wie `/data merge block` die noch nicht ausgewertete Beutetabelle und ihren Seed für einen geladenen Behälterblock in dieser Region fest. Erfordert `world_write`. Rufe die Funktion nach `block_set` auf, um einen gerade platzierten Behälter im selben Aufruf auszustatten. Beim Wert 0 kommt die übliche Zufallsquelle zum Einsatz. | `bad_argument` für eine ungültige Tabellen-ID oder einen Block, der keine Beutetabelle speichert. |
 
+## Eigenschaften eines Blocks {#what-a-block-is-like}
+
+Die folgenden Aufrufe beschreiben einen Blockzustand unabhängig davon, wo er platziert ist. Das gilt für Vanilla-Blöcke und für Blöcke von Plugins. Es gibt sie seit API 1.39. Sie brauchen weder eine Welt noch eine Berechtigung und funktionieren in jedem Bereich, sobald die Plugins geladen sind. Nur Speicheraufrufe, `init` und `shutdown` eines Providers für die Weltgenerierung und die Handler der [Ereignisse zur Aktionsprotokollierung](events.md#blocks-items-and-inventories) erhalten `wrong_phase`.
+
+| Aufruf | Rückgabewert | Fehler |
+| --- | --- | --- |
+| `block_info(state)` | Ein [`BlockInfo`](api/types.md#blockinfo) mit dem Block, seiner Härte und seinem Explosionswiderstand, dem abgegebenen und dem geschluckten Licht, seiner Flüssigkeit und Blockentität, seiner Brennbarkeit, seinen tragfähigen Seiten, der Wirkung eines Kolbens, dem Gegenstand zum Platzieren, seiner Rutschigkeit, seiner Farbe auf Karten und `BLOCK_FLAG_`-Bits, etwa für feste, ersetzbare oder fallende Blöcke und solche, die ein Werkzeug erfordern. | `bad_argument` für eine Zahl, die kein Zustand ist. `wrong_phase` während des Ladens. |
+| `block_shape(state, kind)` | Die Quader seiner Kollisionsform bei `BLOCK_SHAPE_KIND_COLLISION` oder des Umrisses, auf den ein Spieler zielt, bei `BLOCK_SHAPE_KIND_OUTLINE`. Jeder Quader belegt 48 Byte. Bei einer leeren Form gibt es keine. | Wie bei `block_info`, außerdem `bad_argument` für eine andere Art. |
+
+`calcite.blocks` wertet die Ergebnisse für dich aus. `breakable`, `burns`, `waterlogged`, `pushable`, `has(info, flags)` und `sturdy(info, face)` nehmen ein `BlockInfo` entgegen. `collision(ctx, state)` und `outline(ctx, state)` liefern eine Liste von `ShapeBox`-Werten und `top(boxes)` die Höhe, bis zu der sie reichen.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.blocks.{breakable, collision, top}
+
+fn drills(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    let state = try ctx.block_get(world, pos)
+    let info = try ctx.block_info(state)
+    return breakable(info) and info.hardness <= 1.5f32
+}
+
+// How high someone stands on the block there, none for one they'd fall through.
+fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError {
+    let high = top(try collision(ctx, try ctx.block_get(world, pos))) else return none
+    return some(f64(pos.y) + high)
+}
+```
+
+Die Form ist die des Blocks selbst, ohne Rücksicht auf seine Umgebung. In der Welt stehen Blumen, Bambus, spitzer Tropfstein und einige andere Blöcke etwas außerhalb der Mitte. Bei Shulkerkisten, bewegten Kolben, Gerüsten und Pulverschnee hängt die Form davon ab, was sie enthalten oder wer sie abfragt.
+
+Beim ersten dieser Aufrufe berechnet der Server einmalig alle Zustände. Diese Zeit zählt nicht zum Tick-Budget des Plugins.
+
 ## Wann der Server Blöcke setzt {#when-blocks-are-set}
 
 Während eines Aufrufs prüft der Host jeden Schreibzugriff sofort und merkt ihn für diesen Aufruf vor. Er setzt die Blöcke erst, wenn der Aufruf erfolgreich war. Gibt der Aufruf einen Fehler zurück, tritt ein Laufzeitfehler auf oder läuft die Zeit ab, entfällt der gesamte Schreibvorgang dieses Aufrufs. Änderungen aus einem früheren erfolgreichen Aufruf im selben Schritt bleiben erhalten.

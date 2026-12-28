@@ -223,6 +223,38 @@ Przy zapisie podajesz flagi [`BlockUpdate`](api/types.md#blockupdate), tak jak w
 | `block_entity_nbt_merge(world, pos, nbt)` | Scala podane dane NBT z danymi bytu blokowego, tak jak `/data merge block`, i wysyła wynik do klientów. | `out_of_region`. `not_found`, jeśli nie ma tam bytu blokowego. `bad_layout`, jeśli bajty nie tworzą pojedynczego tagu NBT, i `bad_argument`, jeśli nie jest to tag złożony. `denied` bez uprawnienia `console` w przypadku bloków, których dane w standardowym Minecrafcie mogą zmieniać tylko operatorzy. Należą do nich bloki poleceń, pulpity, tabliczki, wiszące tabliczki, generatory potworów i generatory prób. `budget_exceeded` po przekroczeniu 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Ustawia tabelę łupów i ziarno dla wczytanego bloku pojemnika w tym regionie, tak jak `/data merge block`. Łupy pozostają do wylosowania. Funkcja wymaga uprawnienia `world_write`. Aby w tym samym wywołaniu przypisać łupy nowo postawionemu pojemnikowi, dodaj tę operację do kolejki po `block_set`. Wartość zero oznacza użycie standardowego źródła losowości. | `bad_argument` dla nieprawidłowego identyfikatora tabeli lub bloku, który nie przechowuje tabeli łupów. |
 
+## Właściwości bloku {#what-a-block-is-like}
+
+Poniższe funkcje opisują stan bloku niezależnie od miejsca, w którym się znajduje. Dotyczy to zarówno bloków z wersji Vanilla, jak i bloków wtyczek. Funkcje są dostępne od wersji 1.39 API, nie wymagają świata ani dodatkowych uprawnień i działają w każdym zakresie po załadowaniu wtyczek. Zwracają `wrong_phase` tylko w wywołaniu zapisu świata, w `init` i `shutdown` dostawcy generowania świata oraz podczas obsługi [zdarzeń rejestrujących działania](events.md#blocks-items-and-inventories).
+
+| Wywołanie | Wynik | Błędy |
+| --- | --- | --- |
+| `block_info(state)` | Struktura [`BlockInfo`](api/types.md#blockinfo) opisująca blok, jego twardość i odporność na wybuchy, światło emitowane i pochłaniane, płyn i byt blokowy, palność, ściany dające oparcie, reakcję na tłok, przedmiot, którym stawia się blok, śliskość, kolor na mapie i bity `BLOCK_FLAG_`, które wskazują m.in., czy blok jest stały, można go zastąpić, spada lub wymaga narzędzia. | `bad_argument` dla liczby, która nie jest stanem. `wrong_phase` podczas ładowania. |
+| `block_shape(state, kind)` | Prostopadłościany tworzące kształt kolizji dla `BLOCK_SHAPE_KIND_COLLISION` lub obrys, na który wskazuje gracz, dla `BLOCK_SHAPE_KIND_OUTLINE`. Każdy zajmuje 48 bajtów. Dla pustego kształtu wynik jest pusty. | Jak wyżej, a także `bad_argument` dla innego rodzaju kształtu. |
+
+Moduł `calcite.blocks` ułatwia odczytywanie wyników. Funkcje `breakable`, `burns`, `waterlogged`, `pushable`, `has(info, flags)` i `sturdy(info, face)` przyjmują `BlockInfo`. Funkcje `collision(ctx, state)` i `outline(ctx, state)` zwracają listę struktur `ShapeBox`, a `top(boxes)` podaje, jak wysoko sięgają.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.blocks.{breakable, collision, top}
+
+fn drills(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    let state = try ctx.block_get(world, pos)
+    let info = try ctx.block_info(state)
+    return breakable(info) and info.hardness <= 1.5f32
+}
+
+// How high someone stands on the block there, none for one they'd fall through.
+fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError {
+    let high = top(try collision(ctx, try ctx.block_get(world, pos))) else return none
+    return some(f64(pos.y) + high)
+}
+```
+
+Funkcja zwraca kształt samego bloku, bez uwzględniania otoczenia. W świecie kwiaty, bambus, spiczasty naciek i kilka innych bloków stoją nieco poza środkiem, a kształt shulkerowych skrzyń, bloków przesuwanych przez tłok, rusztowania i sypkiego śniegu zależy od ich zawartości lub od tego, kto o niego pyta.
+
+Przy pierwszym z tych wywołań serwer jednorazowo oblicza dane wszystkich stanów. Ten czas nie obciąża budżetu wtyczki na tick.
+
 ## Kiedy serwer ustawia bloki {#when-blocks-are-set}
 
 Serwer nie ustawia bloków w trakcie wywołania. Host na bieżąco sprawdza każdą zgłoszoną zmianę i zachowuje ją do końca wywołania. Ustawia bloki tylko wtedy, gdy wywołanie się powiedzie. Jeśli funkcja zwróci błąd, wystąpi błąd wykonania lub zabraknie czasu, serwer odrzuca wszystkie zmiany z tego wywołania. Nadal zastosuje zmiany zgłoszone przez wcześniejsze udane wywołanie w tym samym kroku.

@@ -353,3 +353,40 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 | `state` | `u32` | Die erwartete Laufzeit-ID des Blockzustands. |
 
 Gibt bei Erfolg 0 zurück.
+
+## block_info
+
+Die Eigenschaften eines Blockzustands von Vanilla oder einem Plugin, darunter Block, Härte, Licht, Flüssigkeit und Brennbarkeit. Der Aufruf braucht keine Welt. Das Ergebnis für einen Zustand bleibt gleich, solange der Server läuft. Für eine Zahl, die kein Zustand ist, lautet das Ergebnis `bad_argument`. Während des Ladens, wenn noch nicht alle eigenen Blöcke vorhanden sind, sowie in einem Speicheraufruf oder in `init` oder `shutdown` eines Providers für die Weltgenerierung lautet es `wrong_phase`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 435 | 1.39 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `state` | `u32` | Die Laufzeit-ID des Blockzustands. |
+
+Ergebnis: [`layout:BlockInfo`](types.md#blockinfo). Die Eigenschaften des Blockzustands.
+
+## block_shape
+
+Die Quader, aus denen die Form eines Blockzustands besteht, ohne Bezug auf eine Entität und vor einer Verschiebung durch seine Position. In der Welt kann die Form abweichen. Blumen, Bambus, spitzer Tropfstein und einige andere Blöcke stehen etwas außerhalb der Mitte. Bei Gerüsten und Pulverschnee hängt sie davon ab, wer sie abfragt, bei einer offenen Shulkerkiste und einem bewegten Kolben von der Blockentität. Für eine Zahl, die kein Zustand oder kein `BlockShapeKind` ist, lautet das Ergebnis `bad_argument`. `wrong_phase` tritt unter denselben Bedingungen wie bei `block_info` auf.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 436 | 1.39 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `state` | `u32` | Die Laufzeit-ID des Blockzustands. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Die gewünschte Form. |
+
+Ergebnis: `bytes`. 48 Byte pro Quader. Auf X, Y und Z der Ecke mit den kleinsten Koordinaten folgen die der Ecke mit den größten als Little-Endian-`f64`-Werte, gemessen in Blöcken ab der kleinsten Ecke des Blocks. Bei einer leeren Form ist das Ergebnis leer. Ein Quader kann über den Block hinausragen, etwa bei der Kollisionsform eines Zauns.

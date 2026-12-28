@@ -69,6 +69,7 @@ import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, TRANSLATE_FLAG_NOTIFY_ACCEPTED, 
 import plugin.net_hooks.{AskedChunk, ConnHooks, FrameOp, FrameResult, HandshakeInfo, InterceptStep, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
 import plugin.loader.{Driver, Entry as PluginEntry, Notice as PluginNotice, PluginHost, Problem as PluginProblem, ReloadAsked, ReloadRegistries, Runtime, Settings as PluginSettings}
 import plugin.bundle.{Artifact}
+import plugin.block_info.{BlockBook}
 import plugin.block_views.{BlockView}
 import plugin.capabilities.{Budgets}
 import plugin.service_host.{Departures, OwnWorld, ServerFacts, Snapshot as PluginSnapshot}
@@ -16228,7 +16229,9 @@ impl Network {
                             let taken = self.store_for(d, RecordKind.Chunk, regions[d])
                             if let store = taken {
                                 var terrain: Shared<TerrainHook>? = none
+                                var terrain_registries: Shared<TerrainRegistries>? = none
                                 if let driver = mut self.driver.value {
+                                    terrain_registries = driver.host.terrain_registries()
                                     if let setup = self.world.dims[d].gen.copy() ?? self.world.dims[d].place_gen.copy() {
                                         terrain = driver.host.terrain_hook(d, self.world.dims.len(), self.world.dims[d].type_id, setup.seed, setup.min_y, setup.height)
                                         // A uniform flat level normally needs only its placer.
@@ -16243,7 +16246,10 @@ impl Network {
                                 }
                                 var j = ChunkJobs.with_store(store, made.copy(), with_card(self.world.dims[d].gen.copy(), self.world.settings), waker, self.world.settings.chunk_workers)
                                 if deterministic_saves { j.enable_deterministic_saves() }
-                                if let hook = terrain { j.bind_terrain(hook, self.link.recording()) }
+                                if let hook = terrain {
+                                    j.read_terrain(terrain_registries)
+                                    j.bind_terrain(hook, self.link.recording())
+                                }
                                 if let path = self.world.settings.stage_times {
                                     j.set_stage_times(if d == 0 { path.copy() } else { "{path}.{d}" })
                                 }
@@ -22978,8 +22984,8 @@ impl ReloadRegistries for Network {
         return true
     }
 
-    fn install(mut self, custom: Shared<PluginRegistries>, previous: PluginRegistries) -> (Shared<Registries>, Shared<ItemCodecs>) ! PluginProblem {
-        let (registries, items, world, configuration, prepared) = match self.prepare_registry_reload(custom, previous) {
+    fn install(mut self, custom: Shared<PluginRegistries>, previous: PluginRegistries) -> Shared<TerrainRegistries> ! PluginProblem {
+        let (terrain, world, configuration, prepared) = match self.prepare_registry_reload(custom, previous) {
             ok(p) => p,
             err(e) => fail PluginProblem.LoadFailed(e),
         }
@@ -23002,10 +23008,10 @@ impl ReloadRegistries for Network {
         self.refresh_anvil_opens()
         self.refresh_journal_chunk_contexts()
         self.configuration = configuration
-        self.install_item_codecs(items.value.copy())
+        self.install_item_codecs(terrain.value.items.value.copy())
         self.streams = some(Streams.new())
         self.registry_reloaded = true
-        return (registries, items)
+        return terrain
     }
 }
 
@@ -44267,7 +44273,10 @@ impl Network {
                 if self.link.replaying() {
                     replay_targets = driver.host.replay_terrain(d, d + 1, dim.type_id, world_seed, gen.min_y, gen.height)
                 } else if let jobs = mut store_jobs {
-                    if let hook = driver.host.terrain_hook(d, d + 1, dim.type_id, world_seed, gen.min_y, gen.height) { jobs.bind_terrain(hook, self.link.recording()) }
+                    if let hook = driver.host.terrain_hook(d, d + 1, dim.type_id, world_seed, gen.min_y, gen.height) {
+                        jobs.read_terrain(driver.host.terrain_registries())
+                        jobs.bind_terrain(hook, self.link.recording())
+                    }
                 }
             }
         }
@@ -44431,7 +44440,7 @@ impl Network {
         self.registry_reload_allowed = allowed
     }
 
-    fn prepare_registry_reload(mut self, custom: Shared<PluginRegistries>, previous: PluginRegistries) -> (Shared<Registries>, Shared<ItemCodecs>, World, Configuration, List<LevelRegistryFence>) ! String {
+    fn prepare_registry_reload(mut self, custom: Shared<PluginRegistries>, previous: PluginRegistries) -> (Shared<TerrainRegistries>, World, Configuration, List<LevelRegistryFence>) ! String {
         let installed = self.world.registries.copy() else fail String("the world has no registries")
         let registries = try custom.value.append_items(installed, previous)
         let configuration = try self.configuration.with_registry_reload(registries.value, custom)
@@ -44440,9 +44449,9 @@ impl Network {
         format.fluids = custom.value.fluid_names(format.fluids)
         let table = custom.value.states_table(try block_states(registries.value), format.states)
         let items = Shared(codecs_of(registries.copy(), self.lang))
-        let terrain = Shared(TerrainRegistries { vanilla: registries.copy(), items: items.copy(), states: Shared(format.states.copy()), custom: custom.copy() })
+        let terrain = Shared(TerrainRegistries { vanilla: registries.copy(), items: items.copy(), states: Shared(format.states.copy()), custom: custom.copy(), block_book: some(BlockBook.new()) })
         let mobs = with_registry_structure_tags(try mob_facts_of(registries.value), registries)
-        let tables = Shared(RegistryGenTables { registries: registries.copy(), custom: custom.copy(), table: table.copy(), mobs: some(mobs), terrain: some(terrain) })
+        let tables = Shared(RegistryGenTables { registries: registries.copy(), custom: custom.copy(), table: table.copy(), mobs: some(mobs), terrain: some(terrain.copy()) })
         let light = LightStates.with_table(some(table.copy()))
         var world = self.world.copy()
         world.install_registry_tables(tables.value, try natural_source(registries.value, table))
@@ -44463,7 +44472,7 @@ impl Network {
         for level in mut self.levels {
             fences.push(try level.fence_registries(contexts.pop()!, tables.copy()))
         }
-        return (registries, items, world, configuration, fences)
+        return (terrain, world, configuration, fences)
     }
 
     fn finish_registry_reload(mut self) {

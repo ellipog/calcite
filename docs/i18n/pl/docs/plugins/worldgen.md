@@ -138,6 +138,6 @@ Podczas umieszczania elementu terenu dostawca jego typu może korzystać z poni�
 | `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | Stany bloków w prostopadłościanie jako wartości `u32` w porządku little-endian, kolejno według Y, Z i X. W miejscach, w których element terenu nie może zapisywać bloków, funkcja zwraca największą wartość `u32`. | `bad_argument`, jeśli którykolwiek bok ma ponad 33 bloki. |
 | `worldgen_blocks_write(blocks)` | Nic. Ustawia stany tak jak przy generowaniu rud, bez zmian mapy wysokości, aktualizacji sąsiadów ani tworzenia bytów blokowych. | Każdy wiersz zawiera współrzędne X, Y i Z oraz stan jednego bloku. `out_of_region` w miejscach, w których element terenu nie może zapisywać bloków. |
 
-Podczas generowania świata działa też `world_name` dla świata wskazanego w `StageInfo`.
+Podczas generowania świata działa też `world_name` dla świata wskazanego w `StageInfo`. Możesz również używać funkcji `block_info` i `block_shape` opisanych w sekcji [Właściwości bloku](worlds-and-blocks.md#what-a-block-is-like), ale nie w `init` ani `shutdown`, gdzie zwracają `wrong_phase`.
 
 Zobacz też dokumentację [worldgen](api/worldgen.md) oraz [dostawców `"worldgen"` i `"feature"`](api/providers.md).
