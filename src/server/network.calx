@@ -11736,6 +11736,29 @@ impl EndedClick {
 }
 
 impl ScheduledPacket {
+    // Whether it's the client's `container_close`.
+    fn closes_menu(self) -> bool {
+        let ScheduledPacket.Other(bx) = self else return false
+        return if let Inbound.Play(PlayIn.ContainerClose(_)) = bx.value { true } else { false }
+    }
+
+    // Whether it's what a player does in a menu, closing it among that.
+    fn is_in_menu(self) -> bool {
+        let ScheduledPacket.Other(bx) = self else return false
+        return match bx.value {
+            Inbound.Play(PlayIn.ContainerClick(_)) => true,
+            Inbound.Play(PlayIn.ContainerButtonClick(_)) => true,
+            Inbound.Play(PlayIn.ContainerSlotStateChanged(_)) => true,
+            Inbound.Play(PlayIn.SetCreativeModeSlot(_)) => true,
+            Inbound.Play(PlayIn.PlaceRecipe(_)) => true,
+            Inbound.Play(PlayIn.RenameItem(_)) => true,
+            Inbound.Play(PlayIn.SelectTrade(_)) => true,
+            Inbound.Play(PlayIn.SetBeacon(_)) => true,
+            Inbound.Play(PlayIn.BundleItemSelected(_)) => true,
+            _ => self.closes_menu(),
+        }
+    }
+
     // The click `c` of the player at `at`, none for one who rides, once this came behind it, none
     // where it's over: it goes on through its later uses, a swing, and what a client sends whenever
     // it's due.
@@ -11908,6 +11931,8 @@ enum Queued {
     /// A command packet from the player on a connection, run as its task, `player_command`
     /// (CAL-1354).
     Command(Conn, PlayerCommand)
+    /// What a player did in a menu before the command after it, `menu_before_command` (CAL-2839).
+    InMenu(Deque<Scheduled>)
     /// The player's request for suggestions waiting, answered where their budget's left
     /// (CAL-165).
     Suggest(usize)
@@ -147834,8 +147859,49 @@ impl Network {
         if let stays = self.refuse_chat(mut con, command, true) {
             return stays
         }
+        self.menu_before_command(con)
         self.queued.push_last(Queued.Command(con.conn, PlayerCommand.Unsigned(command.copy())))
         return true
+    }
+
+    // Has the player's clicks and closes of menus that came before their command, up to the last close,
+    // done before it, where a plugin hears of menus or commands. As the rest of what a client sends they
+    // wait for the next tick, and a command runs before that, so a menu a plugin's command opens would
+    // be closed by the close of the one before it. On Paper the close always came first, as recorded.
+    // The clicks go along, so what's on the cursor lands where it would (CAL-2839).
+    fn menu_before_command(mut self, con: Connection) {
+        let id = con.conn.id()
+        var closes = 0usize
+        for s in self.scheduled {
+            if s.conn.id() == id and s.packet.closes_menu() { closes += 1 }
+        }
+        if closes == 0 { return }
+        if not [EVENT_COMMAND_PREPROCESS, EVENT_CONTAINER_OPEN, EVENT_CONTAINER_CLOSING, EVENT_CONTAINER_CLOSE, EVENT_INVENTORY_CLOSE].any(|e| self.plugins_listen(e)) { return }
+        var (first, rest) = (Deque<Scheduled>(), Deque<Scheduled>())
+        var left = closes
+        while let s = self.scheduled.pop_first() {
+            if left > 0 and s.conn.id() == id and s.packet.is_in_menu() {
+                if s.packet.closes_menu() { left -= 1 }
+                first.push_last(s)
+            } else {
+                rest.push_last(s)
+            }
+        }
+        self.scheduled = rest
+        self.queued.push_last(Queued.InMenu(first))
+    }
+
+    // Runs these as the packets that wait for the tick run, and leaves the others waiting. So does what's queued
+    // behind them, which each packet would run as it ends: the command comes after the last of them.
+    fn run_in_menu(mut self, packets: own Deque<Scheduled>) {
+        var (others, behind) = (Deque<Scheduled>(), Deque<Queued>())
+        while let s = self.scheduled.pop_first() { others.push_last(s) }
+        while let q = self.queued.pop_first() { behind.push_last(q) }
+        self.scheduled = packets
+        let now = self.handed_at
+        self.run_scheduled(now)
+        self.scheduled = others
+        while let q = behind.pop_first() { self.queued.push_last(q) }
     }
 
     // The task a player's command packet left on `conn` (CAL-1354), with their connection back
@@ -148499,6 +148565,7 @@ impl Network {
                         commands = true
                     }
                 },
+                Queued.InMenu(packets) => self.run_in_menu(packets),
                 Queued.Suggest(slot) => {
                     if slot < self.connections.len() {
                         self.try_suggest(slot)
@@ -171636,6 +171703,7 @@ impl Network {
         if let stays = self.refuse_chat(mut con, c.command, true) {
             return stays
         }
+        self.menu_before_command(con)
         self.queued.push_last(Queued.Command(con.conn, PlayerCommand.Signed(c.copy(), seen)))
         return true
     }

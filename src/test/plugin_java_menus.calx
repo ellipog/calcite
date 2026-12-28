@@ -5,7 +5,8 @@
 module test.plugin_java_menus
 
 import chat.language.{Language}
-import protocol.play.{ServerboundContainerClose}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ServerboundContainerClick, ServerboundContainerClose}
 import protocol.state.{State}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
 import std.path.{join}
@@ -397,6 +398,62 @@ fn put_right(who: Hands, want: List<str>, what: str) {
     assert(who.told == want.map(|w| String(w)), "after {what}: {who.told}, not {want}")
 }
 
+// A click, a close and a command that reach the server in one go.
+fn in_one_go(s: mut Server, who: mut Hands, slot: i16, line: str) {
+    s.rig.tick_n(2)
+    who.look(mut s)
+    s.listen()
+    s.log.clear()
+    let click = ServerboundContainerClick { container_id: who.window, state_id: who.state, slot: slot, button: 0, input: PICKUP, rest: [0, 0] }
+    s.rig.send(who.at, packet(click, State.Play))
+    s.rig.send(who.at, packet(ServerboundContainerClose { container_id: who.window }, State.Play))
+    s.rig.send(who.at, packet(ServerboundChatCommand { command: String(line) }, State.Play))
+    who.window = 0
+    s.rig.tick_n(3)
+    who.look(mut s)
+}
+
+// The five stones in Ann's fifth slot, clicked on, and her inventory closed, before she puts dirt in the first in one
+// go with both. Whether there are any after it: closed first they're back in the first slot, and gone with the dirt.
+fn has_stones_left(s: mut Server, who: mut Hands) -> bool {
+    _ = answer_fast(mut s.rig, "op Ann")
+    _ = answer_fast(mut s.rig, "clear Ann")
+    _ = answer_fast(mut s.rig, "item replace entity Ann hotbar.4 with stone 5")
+    in_one_go(mut s, mut who, 40, "item replace entity @s hotbar.0 with dirt")
+    let dirt = answer_fast(mut s.rig, "clear Ann dirt 0")
+    assert(dirt.contains("Found 1 matching"), "the command ran: {dirt}")
+    return answer_fast(mut s.rig, "clear Ann stone 0").contains("Found 5 matching")
+}
+
+// A menu that a command opens as the client closes the one before it stays open, and what was on the cursor is back in
+// their inventory by then, as on Paper 26.4.1, where the close came before the command each time (CAL-2839).
+fn closes_before_command(s: mut Server, a: mut Hands) {
+    a.close(mut s)
+    _ = answer_fast(mut s.rig, "clear Ann")
+    _ = answer_fast(mut s.rig, "item replace entity Ann hotbar.4 with stone 7")
+    a.run(mut s, "chest")
+    a.click(mut s, 58, 0, QUICK_MOVE)
+    in_one_go(mut s, mut a, 0, "shop")
+    heard(mut s, "menus", ["= click 0 0 CONTAINER LEFT PICKUP_ALL -1 STONE*7", "= close Ann §1Chest PLAYER", "= open Ann Shop CHEST"], "a click, a close and a command")
+    a.click(mut s, 4, 0, PICKUP)
+    heard(mut s, "menus", ["= click 4 4 CONTAINER LEFT PICKUP_ALL -1 DIAMOND*1"], "the new one is open")
+    holds(mut s, mut a, "cursor AIR*0 chest - - - own STONE*7 - -", "the stones are hers")
+    a.close(mut s)
+    assert(not has_stones_left(mut s, mut a), "her own inventory closes before the command too")
+}
+
+// Without a plugin that hears of menus or commands a command runs before what waits for the next tick, as it always
+// did (CAL-150).
+fn without_plugins() {
+    let dir = temp_dir()!
+    make_dir_all(join(dir.copy(), "plugins"))!
+    var s = Server.start(dir.copy(), plugins: 0)
+    var a = Hands { at: s.join("Ann") }
+    assert(has_stones_left(mut s, mut a), "the command ran after the close")
+    s.stop()
+    remove_dir_all(dir)!
+}
+
 pub fn main() {
     let calx = test_calx() ?? String()
     if calx.is_empty() or not has_wasm_ld() {
@@ -560,8 +617,10 @@ pub fn main() {
     let closed = s.log.filter(|l| l.contains("= close"))
     assert(closed == ["[menus] = close Bob §1Chest DEATH"], "a death: {s.log}")
 
+    closes_before_command(mut s, mut a)
     s.stop()
     assert(s.faults.is_empty(), "faults: {s.faults}")
     remove_dir_all(dir)!
+    without_plugins()
     println("ok")
 }
