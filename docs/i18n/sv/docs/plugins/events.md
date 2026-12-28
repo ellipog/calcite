@@ -501,6 +501,14 @@ Använd `"player_break_check"` för att skydda ett block före borttagning, äve
 
 En observatör behöver bara `events`. En hanterare som kan lägga veto mot ett brytande behöver också `protect_mining`. Om den hanteraren misslyckas nekar servern brytandet. Om pluginen inaktiveras efter upprepade krascher förblir brytning blockerad tills du åtgärdar eller tar bort pluginen och startar om.
 
+Sedan API 1.47 kan en plugin som inte skyddar något låta brytningen fortsätta utan sin hanterare när den har inaktiverats, med `required: false`:
+
+```calx
+@on("player_break_check", required: false)
+```
+
+Medan pluginen körs nekar ett misslyckat anrop fortfarande det brytandet. Standardvärdet är `true`, och en plugin som skyddar block bör behålla det. Har en plugin två hanterare med samma prioritet behöver båda `required: false`. På en server äldre än API 1.47 stoppas brytningen fortfarande utan hanteraren. Utan SDK:ns attribut anropar du `event_set_required` under laddningen.
+
 Använd spelarens UUID och en lokal regel i kontrollen. Du kan läsa plugindata eller konfiguration, men du kan inte anropa `permission_check`, inventariefunktioner eller andra tjänster här.
 
 För att begära ett annat block, deklarera `events` och `mine_as_player` i ett manifest för API 1.2. Prenumerera på `"player_mined"` i regionen och `"player_break_result"` globalt.

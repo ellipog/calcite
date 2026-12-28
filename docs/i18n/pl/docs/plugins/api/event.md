@@ -170,6 +170,26 @@ int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32
 
 Wynik: [`handle:subscription`](README.md#handles). Subskrypcja.
 
+## event_set_required
+
+Określa, czy po wyłączeniu wtyczki gracze mogą dalej niszczyć bloki bez jej funkcji obsługi `player_break_check` o priorytecie `priority`. Funkcja obsługi jest wymagana, jeśli to wywołanie nie stanowi inaczej: gdy jej wtyczka jest wyłączona, każde zniszczenie bloku jest odrzucane aż do ponownego uruchomienia serwera. Gdy `required` ma wartość false, bloki można niszczyć bez niej. Dopóki wtyczka działa, nieudane wywołanie funkcji obsługi nadal odrzuca dane zniszczenie. Zwraca `unsupported` dla innego zdarzenia, `bad_argument` dla `observe`, które nigdy nie blokuje zniszczenia, oraz `not_found`, jeśli wtyczka nie subskrybuje zdarzenia z priorytetem `priority`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.47 | global, tylko w fazie wczytywania | `events` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `event` | `event` | ID zdarzenia `player_break_check`. |
+| `priority` | [`enum:Priority`](types.md#priority) | Priorytet, z którym zasubskrybowano funkcję obsługi. |
+| `required` | `bool` | Czy bez funkcji obsługi niszczenie bloków jest odrzucane. |
+
+W razie powodzenia zwraca 0.
+
 ## event_levels
 
 Określa, na których z sześciu poziomów `EventLevel` wtyczka otrzymuje subskrybowane zdarzenie wbudowane, zamiast priorytetów z `event_subscribe`. Obowiązuje po zakończeniu wywołania, także podczas działania serwera, a przy pustym zbiorze wtyczka nie jest wywoływana dla zdarzenia. W obrębie poziomu funkcje obsługi działają w kolejności zgłoszenia. `early`, `normal` i `late` odpowiadają tym z `Priority`, a `observe` następuje po wszystkich sześciu. Każde wywołanie mówi, których poziomów dotyczy: jego cel to ID zdarzenia plus zbiór pomnożony przez 2^40. Kolejne poziomy, pomiędzy którymi nikt inny nie nasłuchuje, przychodzą w jednym wywołaniu. Funkcja obsługi `@on` tego zdarzenia jest wywoływana dla każdego z nich.

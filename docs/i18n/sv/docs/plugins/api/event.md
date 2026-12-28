@@ -170,6 +170,26 @@ int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32
 
 Resultat: [`handle:subscription`](README.md#handles). Prenumerationen.
 
+## event_set_required
+
+Om spelare kan fortsätta bryta block utan pluginens `player_break_check`-hanterare med prioriteten `priority` när pluginen har stängts av. En hanterare krävs om inte det här anropet säger något annat: medan pluginen är avstängd nekas varje brytning tills servern startas om. Med `required` false fortsätter brytningarna utan den. Medan pluginen körs nekar ett misslyckat anrop av hanteraren fortfarande den brytningen. Ger `unsupported` för en annan händelse, `bad_argument` för `observe`, som aldrig stoppar en brytning, och `not_found` om pluginen inte prenumererar med `priority`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.47 | global, bara laddningsfasen | `events` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `event` | `event` | Id:t för `player_break_check`. |
+| `priority` | [`enum:Priority`](types.md#priority) | Prioriteten som hanteraren prenumererar med. |
+| `required` | `bool` | Om brytningar nekas utan hanteraren. |
+
+Returnerar 0 vid framgång.
+
 ## event_levels
 
 Säger på vilka av de sex nivåerna i `EventLevel` pluginen hör en inbyggd händelse som den prenumererar på, i stället för prioriteterna i `event_subscribe`. Det gäller från att anropet är över, även medan servern körs, och en tom mängd gör att pluginen inte anropas för händelsen. På samma nivå går hanterare i den ordning de kom. `early`, `normal` och `late` är desamma som i `Priority`, och `observe` kommer efter alla sex. Varje anrop säger vilka nivåer det gäller: målet är händelsens ID plus mängden gånger 2^40. Nivåer som följer på varandra utan att någon annan lyssnar emellan kommer i ett anrop. En `@on`-hanterare för händelsen anropas för vart och ett av dem.

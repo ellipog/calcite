@@ -170,6 +170,26 @@ int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32
 
 Resultat: [`handle:subscription`](README.md#handles). Abonnementet.
 
+## event_set_required
+
+Om spillere kan fortsette å bryte blokker uten pluginens `player_break_check`-håndterer med prioriteten `priority` når pluginen er slått av. En håndterer er påkrevd med mindre dette kallet sier noe annet: Så lenge pluginen er slått av, avvises hvert brudd til serveren starter på nytt. Med `required` false går bruddene videre uten den. Mens pluginen kjører, avviser et mislykket kall til håndtereren fortsatt det bruddet. Gir `unsupported` for en annen hendelse, `bad_argument` for `observe`, som aldri stopper et brudd, og `not_found` hvis pluginen ikke abonnerer med `priority`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.47 | global, bare i innlastingsfasen | `events` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `event` | `event` | ID-en til `player_break_check`. |
+| `priority` | [`enum:Priority`](types.md#priority) | Prioriteten håndtereren abonnerer med. |
+| `required` | `bool` | Om brudd avvises uten håndtereren. |
+
+Returnerer 0 når kallet lykkes.
+
 ## event_levels
 
 Sier på hvilke av de seks nivåene i `EventLevel` pluginen hører en innebygd hendelse den abonnerer på, i stedet for prioritetene i `event_subscribe`. Det gjelder fra kallet er over, også mens serveren kjører, og et tomt sett gjør at pluginen ikke kalles for hendelsen. På samme nivå går handlere i den rekkefølgen de kom. `early`, `normal` og `late` er de samme som i `Priority`, og `observe` kommer etter alle seks. Hvert kall sier hvilke nivåer det gjelder: Målet er hendelsens ID pluss settet ganger 2^40. Nivåer som følger etter hverandre uten at andre lytter imellom, kommer i ett kall. En `@on`-håndterer for hendelsen kalles for hvert av dem.

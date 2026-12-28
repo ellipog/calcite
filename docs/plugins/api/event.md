@@ -170,6 +170,26 @@ int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32
 
 Result: [`handle:subscription`](README.md#handles). The subscription.
 
+## event_set_required
+
+Whether players can go on breaking blocks without this plugin's `player_break_check` handler at `priority` once the plugin is disabled. A handler is required unless this says otherwise: while its plugin is disabled, every break is denied until the server restarts. With `required` false, breaks go on without it. While the plugin runs, a call of the handler that fails still denies its break. Returns `unsupported` for another event, `bad_argument` for `observe`, which never stops a break, and `not_found` if the plugin isn't subscribed at `priority`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.47 | global, load phase only | `events` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `event` | `event` | The ID of `player_break_check`. |
+| `priority` | [`enum:Priority`](types.md#priority) | The priority the handler is subscribed at. |
+| `required` | `bool` | Whether breaks are denied without the handler. |
+
+Returns 0 on success.
+
 ## event_levels
 
 Says at which of the six levels of `EventLevel` the plugin hears a built-in event it's subscribed to, in place of the priorities of `event_subscribe`. It counts once the call is over, also while the server runs, and with an empty set the plugin isn't called for the event. Within a level, handlers go in the order they came. `early`, `normal` and `late` are those of `Priority`, and `observe` comes after all six. Each call says which levels it's for: its target is the event's ID plus the set times 2^40. Levels in a row with nobody else listening in between come in one call. An `@on` handler of the event is called for each of those.

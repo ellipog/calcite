@@ -501,6 +501,14 @@ Usa `"player_break_check"` para proteger un bloque antes de que se elimine, incl
 
 Un observador solo necesita `events`. Un manejador con derecho a veto también necesita `protect_mining`. Si el manejador falla, el servidor rechaza la rotura. Si el plugin se desactiva por fallos repetidos, la minería queda bloqueada hasta que se repare o retire el plugin y se reinicie el servidor.
 
+Desde la API 1.47, un plugin que no protege nada puede dejar que se siga minando sin su manejador cuando queda desactivado, con `required: false`:
+
+```calx
+@on("player_break_check", required: false)
+```
+
+Mientras el plugin está en marcha, una llamada que falla sigue denegando esa rotura. El valor por defecto es `true`, y un plugin que protege bloques debería mantenerlo. Si un plugin tiene dos manejadores con la misma prioridad, ambos necesitan `required: false`. En un servidor anterior a la API 1.47, sin el manejador se sigue sin poder minar. Sin los atributos del SDK, llama a `event_set_required` durante la carga.
+
 Para comprobar la acción, usa el UUID del jugador y una regla local. Puedes leer datos o la configuración del plugin. Aquí no se permite llamar a `permission_check`, funciones de inventario ni otros servicios.
 
 Para solicitar otro bloque, declara `events` y `mine_as_player` en el manifiesto de la API 1.2. Suscríbete a `"player_mined"` en la región y a `"player_break_result"` en la instancia global.

@@ -501,6 +501,14 @@ Schütze einen Block vor dem Abbau mit `"player_break_check"`. Das gilt auch fü
 
 Zum Beobachten genügt `events`. Für ein Veto braucht der Handler zusätzlich `protect_mining`. Schlägt er fehl, verweigert der Server den Abbau. Wird das Plugin nach wiederholten Fehlern deaktiviert, bleibt der Abbau gesperrt, bis du das Plugin reparierst oder entfernst und den Server neu startest.
 
+Seit API 1.47 kann ein Plugin, das nichts schützt, den Abbau auch ohne seinen Handler zulassen, wenn es deaktiviert ist. Dafür gibt es `required: false`:
+
+```calx
+@on("player_break_check", required: false)
+```
+
+Solange das Plugin läuft, verweigert ein fehlgeschlagener Aufruf weiterhin den betreffenden Abbau. Der Standardwert ist `true`, und ein Plugin, das Blöcke schützt, sollte ihn beibehalten. Hat ein Plugin zwei Handler mit derselben Priorität, brauchen beide `required: false`. Auf einem Server vor API 1.47 bleibt der Abbau ohne den Handler gesperrt. Ohne die Attribute des SDK rufst du beim Laden `event_set_required` auf.
+
 Verwende für die Prüfung die UUID des Spielers und eine lokale Regel. Du kannst Plugin-Daten und die Konfiguration lesen. Aufrufe von `permission_check`, Inventarfunktionen und anderen Diensten sind hier ausgeschlossen.
 
 Um den Abbau eines weiteren Blocks anzufordern, deklariere `events` und `mine_as_player` im Manifest für API 1.2. Abonniere `"player_mined"` in der Region und `"player_break_result"` global.

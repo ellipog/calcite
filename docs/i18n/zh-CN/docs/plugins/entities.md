@@ -442,4 +442,42 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 
 通过[重映射](raw-packets.md#registry-remapping)认识自定义类型的客户端会收到该类型。其他客户端在 `add_entity` 中收到原版 `template`，省略时则不会收到该实体。没有 `modded_clients` 时，`width`、`height` 和 `eye_height` 必须与模板一致，否则注册返回 `bad_argument`。模板范围内的 `data` 槽必须使用同索引的序列化器；超出模板的槽不会发送给原版客户端。存档保留自定义类型的 ID。
 
+### 生物 {#mobs}
+
+定义中带有键 `mob` 的类型就是一种生物：它以原版的某种生物为基础，有自己的类型、属性和掉落物。它的行走、战斗、繁殖、状态效果、盔甲和保存方式都与作为基础的生物相同。
+
+```calx
+import calcite.attrs.{entity, plugin}
+
+@plugin(id: "brutes", name: "Brutes", version: "0.1.0")
+pub struct Brutes {
+    brute: Brute
+}
+
+@entity("brutes:brute")
+pub struct Brute {
+    pub mob: String = #"{base:'minecraft:zombie',attributes:{'minecraft:max_health':100.0d,'minecraft:scale':1.5d},experience:40,name:'Brute'}"#
+}
+```
+
+`/summon brutes:brute` 和 `entity_spawn` 都会生成一只。`mob` 从 API 1.48 开始提供。更旧的服务器仍会加载插件，但会忽略 `mob`，只生成一个普通实体。如果插件不能接受这种情况，请在加载时确认 `ctx.abi_version()` 不小于 `0x10030`，即 1.48。
+
+| `mob` 中的键 | 含义 |
+| --- | --- |
+| `base` | 作为基础的生物：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow` 或 `minecraft:pig`。 |
+| `attributes` | 各属性的基础值（默认与基础生物相同）。生物生成时生命值是满的。`minecraft:scale` 改变它的大小，原版客户端也会照此显示。基础生物没有的属性或超出范围的值会被拒绝。 |
+| `experience` | 玩家杀死它时掉落的经验，最多 1,000,000（默认与基础生物相同）。 |
+| `name` | 客户端没有该类型的译名时显示的名称。 |
+
+除 `mob` 外，这样的类型还可以有 `category`、`summonable`，以及与基础生物相同的 `template`、`width`、`height` 和 `eye_height`。使用其他键注册时（包括在 `mob` 中），返回 `bad_argument`。
+
+- **它被当作什么：** 基础生物。铁傀儡会攻击以僵尸为基础的生物，被这种生物杀死的村民可能变成僵尸村民。它属于基础生物所在的每个实体类型标签，数据包还可以把它加入更多标签。
+- **选择器和谓词**按它自己的类型判断：`@e[type=zombie]` 不会选中以僵尸为基础的生物。
+- **掉落物**来自战利品表 `<namespace>:entities/<path>`（如果插件或世界的数据包中有），否则来自基础生物的战利品表。
+- **它不会变成别的生物。** 水、细雪和闪电都不会把它变成其他生物，它不会召来增援，生成时也不会骑乘其他生物。它只与同类型的生物繁殖。
+- **生物上限**按它的 `category` 计算（默认与基础生物相同）。它不会自然生成。
+- **客户端**看到的是基础生物，除非通过重映射认识该类型。
+
+属性随每只生物一起保存，因此修改定义只影响之后生成的生物。
+
 参考文档（英文）：[entity](../../../../../docs/plugins/api/entity.md)。

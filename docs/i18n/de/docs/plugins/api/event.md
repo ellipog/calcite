@@ -170,6 +170,26 @@ int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32
 
 Ergebnis: [`handle:subscription`](README.md#handles). Das Abonnement.
 
+## event_set_required
+
+Ob Spieler ohne den `player_break_check`-Handler dieses Plugins mit der Priorität `priority` weiter Blöcke abbauen können, sobald das Plugin deaktiviert ist. Ein Handler ist erforderlich, solange dieser Aufruf nichts anderes festlegt: Ist sein Plugin deaktiviert, wird jeder Abbau bis zum Neustart des Servers verweigert. Mit `required` false geht der Abbau ohne ihn weiter. Solange das Plugin läuft, verweigert ein fehlgeschlagener Aufruf des Handlers weiterhin den betreffenden Abbau. Der Aufruf liefert `unsupported` für ein anderes Ereignis, `bad_argument` für `observe`, das nie einen Abbau verhindert, und `not_found`, wenn das Plugin das Ereignis nicht mit `priority` abonniert hat.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.47 | global, nur in der Ladephase | `events` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `event` | `event` | Die ID von `player_break_check`. |
+| `priority` | [`enum:Priority`](types.md#priority) | Die Priorität, mit der der Handler abonniert ist. |
+| `required` | `bool` | Ob der Abbau ohne den Handler verweigert wird. |
+
+Gibt bei Erfolg 0 zurück.
+
 ## event_levels
 
 Legt fest, auf welchen der sechs Stufen von `EventLevel` das Plugin ein abonniertes eingebautes Ereignis erhält, anstelle der Prioritäten von `event_subscribe`. Es gilt nach dem Aufruf, auch im laufenden Betrieb. Bei einer leeren Menge wird das Plugin für das Ereignis nicht aufgerufen. Innerhalb einer Stufe laufen die Handler in der Reihenfolge ihrer Anmeldung. `early`, `normal` und `late` sind die von `Priority`, und `observe` kommt nach allen sechs. Jeder Aufruf sagt, für welche Stufen er gilt: Sein Ziel ist die ID des Ereignisses plus die Menge mal 2^40. Aufeinanderfolgende Stufen, zwischen denen niemand sonst zuhört, kommen in einem Aufruf. Ein `@on`-Handler des Ereignisses wird für jeden davon aufgerufen.

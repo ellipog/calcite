@@ -170,6 +170,26 @@ int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32
 
 Resultado: [`handle:subscription`](README.md#handles). La suscripción.
 
+## event_set_required
+
+Indica si los jugadores pueden seguir rompiendo bloques sin el manejador de `player_break_check` de este plugin con la prioridad `priority` cuando el plugin queda desactivado. Un manejador es obligatorio salvo que esta llamada diga lo contrario: mientras su plugin esté desactivado, se deniega cada rotura hasta que se reinicie el servidor. Con `required` en false, las roturas siguen sin él. Mientras el plugin está en marcha, una llamada al manejador que falla sigue denegando esa rotura. Devuelve `unsupported` para otro evento, `bad_argument` para `observe`, que nunca impide una rotura, y `not_found` si el plugin no está suscrito con `priority`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.47 | global, solo durante la carga | `events` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `event` | `event` | El ID de `player_break_check`. |
+| `priority` | [`enum:Priority`](types.md#priority) | La prioridad con la que está suscrito el manejador. |
+| `required` | `bool` | Si las roturas se deniegan sin el manejador. |
+
+Devuelve 0 si la operación se completa correctamente.
+
 ## event_levels
 
 Indica en cuáles de los seis niveles de `EventLevel` oye el plugin un evento integrado al que está suscrito, en lugar de las prioridades de `event_subscribe`. Vale desde que termina la llamada, también con el servidor en marcha, y con un conjunto vacío no se llama al plugin para ese evento. Dentro de un nivel, los manejadores van en el orden en que llegaron. `early`, `normal` y `late` son los mismos que en `Priority`, y `observe` va después de los seis. Cada llamada dice para qué niveles es: su destino es el ID del evento más el conjunto por 2^40. Los niveles seguidos sin nadie más que escuche entre ellos llegan en una sola llamada. Un manejador `@on` del evento se llama para cada una de ellas.

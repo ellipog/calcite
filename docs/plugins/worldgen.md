@@ -71,6 +71,10 @@ continues = ">=1.4, <2"
 
 Without that, worlds the old version generated don't start with the new one, and `/plugin update` and `/update --plugins` leave it out if any world in the server's folder needs the old one. Going back to an older version counts as a change too: after `/plugin rollback`, the older version has to name the newer one, or the list has to be cleared.
 
+If the plugin has settings that change its chunks, let the world keep them. While it loads, offer them with `worldgen_config_offer(dimension, config)`, as up to 64 KiB in a format of your own, for each dimension it generates in, or with `*` for those you don't name. In every worldgen call, read them with `worldgen_config()`. The world keeps the config the plugin first generates a dimension with, in the same file. For all dimensions and plugins together it keeps up to 8 MiB, and a world opened while the server runs stays closed if its config would go over that.
+
+If the owner changes the plugin's settings later, that world goes on with the ones it has, so new chunks match, and the log says so at each start. Clearing the list, as above, has it take the new ones. The server compares the bytes, so offer the same bytes for the same settings. A new version of the plugin gets the config the old one offered, so only name a version in `continues` if you can read its config.
+
 [Maps of worlds and generators](../guide/maps.md) shows how to draw what a generator makes without a server, and how to check that it makes the same chunks every time.
 
 ## In the running plugin
@@ -133,6 +137,7 @@ Only a `WorldgenCtx` has these. Called through the ABI from another scope, they 
 | `worldgen_stage()` | A `StageInfo`: the world's handle, the dimension type, `chunk_x`, `chunk_z`, the world's `min_y` and `height`, and the `stage`. | |
 | `worldgen_seed()` | A `u64` seed made from the world seed, the plugin's ID, the chunk and the stage, the same each time the chunk is generated. | |
 | `worldgen_raw_seed()` | The original world seed (`i64`). Vanilla dimensions share it; dynamic worlds use the seed supplied to `world_create`. | |
+| `worldgen_config()` | The plugin's config for the world being generated: the one the world keeps, or the one from `worldgen_config_offer`. | Empty if there is none. |
 | `worldgen_section_read(section_y)` | A `ChunkSection`: 4096 block-state IDs at index `(y * 16 + z) * 16 + x`, 64 biome IDs, and the non-air count. `section_y` is the section's index, block Y divided by 16. | `bad_argument` for a section outside the world. |
 | `worldgen_section_write(section_y, section)` | Nothing. The host recounts `non_air`. | `bad_argument` for a section outside the world or an unknown state or biome ID. `bad_layout` if `states` or `biomes` has the wrong length or `reserved` isn't 0. |
 | `worldgen_heightmap_write(heightmap, heights)` | Nothing. | 256 little-endian `i32` first-free heights, in `z * 16 + x` order, between `min_y` and `min_y + height` inclusive. |
