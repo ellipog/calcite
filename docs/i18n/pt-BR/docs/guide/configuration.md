@@ -195,6 +195,8 @@ Plugins podem exibir elementos virtuais para jogadores selecionados sem alterar 
 
 O padrão `plugin-reload-registry-policy=refuse` exige `/restart` para alterar os registros sincronizados. Use `reconfigure` para acrescentar entradas sem desconectar os jogadores. Os IDs, os intervalos de estados de blocos e os identificadores de referência existentes não mudam. Remover ou substituir entradas ou alterar hooks de rede ainda exige `/restart`. O recarregamento não é permitido durante a gravação ou a reprodução.
 
+Com `reconfigure`, o comando `/plugin reload` permite ao plugin adicionar, alterar ou remover suas próprias [receitas](../plugins/registries.md#recipes). Se apenas as receitas mudarem, os jogadores continuam jogando sem passar por uma nova configuração do cliente.
+
 Ao [recarregar em execução](../plugins/reloading.md#services) um plugin que exporta serviços, o servidor também verifica se a nova versão pode manter os handles usados pelos plugins que o chamam.
 
 `/plugin install <id>` instala um plugin da loja: veja [Instalar plugins](installing-plugins.md). Para adicionar um por conta própria, coloque-o em `plugins/`, ao lado de `server.properties`:

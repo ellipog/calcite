@@ -5,7 +5,7 @@ description: Legg til blokker, items, entitetstyper, oppskrifter og andre regist
 
 # Registre
 
-Når en plugin lastes inn, før verdenen lastes inn, kan den legge til blokker med tilstander, items, entitetstyper og andre oppføringer i spillregistrene. Registrene tillater bare nye oppføringer. Egendefinerte oppføringer får numeriske ID-er etter alle vanilla-oppføringene i samme register, så alle vanilla-ID-er forblir uendret. Verdenen lagrer ID-er med navnerom. Dermed beholder den egendefinerte blokker og items selv om en pluginoppdatering gir dem nye numre. Registrene låses når alle plugins er lastet inn. Unntaket er når en plugin [lastes inn på nytt mens serveren kjører](reloading.md). Da kan den legge til andre oppføringer enn oppskrifter hvis operatøren har satt `plugin-reload-registry-policy=reconfigure`.
+Når en plugin lastes inn, før verdenen lastes inn, kan den legge til blokker med tilstander, items, entitetstyper og andre oppføringer i spillregistrene. Nye oppføringer legges til sist i hvert register. Egendefinerte oppføringer får numeriske ID-er etter alle vanilla-oppføringene i samme register, så alle vanilla-ID-er forblir uendret. Verdenen lagrer ID-er med navnerom. Dermed beholder den egendefinerte blokker og items selv om en pluginoppdatering gir dem nye numre. Registrene låses når alle plugins er lastet inn. Unntaket er når en plugin [lastes inn på nytt mens serveren kjører](reloading.md). Da kan den legge til eller oppdatere enkelte oppføringer som beskrevet nedenfor hvis operatøren har satt `plugin-reload-registry-policy=reconfigure`.
 
 ## Eksempel {#example}
 
@@ -322,7 +322,9 @@ impl Part for Recipes {
 
 Alle typene begynner med `minecraft:`. I crafting-typene gjør `"player_only": true` at bare spillere kan bruke oppskriften, så crafter-blokker hopper over den. Skal det komme an på hvem som bruker oppskriften, sjekker du det i [`"craft_item"`](events.md#blocks-items-and-inventories). I oppskrifter som ikke bruker craftingrutenettet, er ingrediensene vanilla-items. Resultatet kan være et av pluginens egne items hvis det allerede er registrert og har en `base`.
 
-En oppskrift med samme navn i en datapack har forrang. Nye og endrede oppskrifter krever omstart av serveren. Forsøk på å laste dem inn mens serveren kjører, blir avvist.
+En oppskrift med samme navn i en datapack har forrang. Som standard må pluginen oppgi de samme oppskriftene når den lastes inn på nytt.
+
+Med `plugin-reload-registry-policy=reconfigure` oppgir du hele listen i `on_load`. Behold navnet for å endre en oppskrift, bruk et nytt navn for å legge til en oppskrift, eller utelat den for å fjerne den. Ved vellykket innlasting beholdes rekkefølgen på pluginene, og oppskriftsbøkene og forhåndsvisningene i åpne håndverksvinduer oppdateres. Hvis serveren avviser innlastingen, gjelder de gamle oppskriftene fortsatt.
 
 Kallet gir `bad_argument` for en definisjon som ikke kan leses eller er over 8 192 byte, og for et navn som er over 256 byte eller ligger i et annet navnerom. Det gir `conflict` for et navn som allerede er i bruk, `budget_exceeded` ved mer enn 256 oppskrifter for pluginen eller 1 024 for alle plugins til sammen, og `wrong_phase` etter innlasting.
 

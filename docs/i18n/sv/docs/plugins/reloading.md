@@ -75,6 +75,8 @@ Servern nekar en omladdning, och den gamla versionen fortsätter att köras, dä
 
 Varje nekande som kräver en omstart säger att man ska använda `/restart`, och varje som `--cascade` skulle släppa igenom säger det.
 
+Med `reconfigure` kan en plugin lägga till, ändra eller ta bort egna [recept](registries.md#recipes) vid `/plugin reload`. Om bara recepten ändras kan spelarna fortsätta utan att klienten konfigureras om.
+
 Den gamla versionen kör `on_unload` innan ersättningen kör `on_load`. Om ersättningens registreringar eller tjänsteexporter är inkompatibla, eller arbetarna inte kan byta till de nya registren, återupptas den gamla versionen med sina registreringar och tjänster.
 
 Standardvärdet `plugin-reload-registry-policy=refuse` kräver `/restart` för ändringar i synkade register. Sätt `reconfigure` för att tillåta tillägg utan att koppla från spelare. Befintliga id:n, intervall för blocktillstånd och handtag förblir desamma. Borttagningar, ersättningar och ändringar av nätverkskrokar kräver fortfarande `/restart`. Omladdningar nekas under inspelning eller uppspelning.

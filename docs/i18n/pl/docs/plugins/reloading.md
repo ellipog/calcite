@@ -75,6 +75,8 @@ W poniższych sytuacjach serwer odmawia ponownego wczytania wtyczki i pozostawia
 
 Jeśli trzeba ponownie uruchomić serwer, komunikat o odmowie wskazuje polecenie `/restart`. Jeśli wystarczy dodać opcję `--cascade`, komunikat również o tym informuje.
 
+Ustawienie `reconfigure` pozwala wtyczce dodawać, zmieniać i usuwać własne [receptury](registries.md#recipes) podczas `/plugin reload`. Jeśli zmieniają się tylko receptury, gracze kontynuują grę bez ponownej konfiguracji klienta.
+
 Stara wersja wykonuje `on_unload`, zanim nowa wywoła `on_load`. Jeśli rejestracje lub usługi eksportowane przez nową wersję są niezgodne z dotychczasowymi albo wątki robocze nie mogą przełączyć się na nowe rejestry, stara wersja wznawia pracę z własnymi rejestracjami i usługami.
 
 Przy domyślnym ustawieniu `plugin-reload-registry-policy=refuse` każda zmiana w synchronizowanych rejestrach wymaga użycia `/restart`. Ustaw `reconfigure`, aby zezwolić na dodawanie wpisów bez rozłączania graczy. Istniejące identyfikatory, zakresy stanów bloków i uchwyty pozostaną bez zmian. Usuwanie i zastępowanie wpisów oraz zmiany funkcji przechwytujących ruch sieciowy nadal wymagają `/restart`. Podczas nagrywania lub odtwarzania serwer odmawia ponownego wczytania wtyczek.

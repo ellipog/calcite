@@ -5,11 +5,13 @@
 /// without `crafting` is asked about nothing.
 module test.plugin_custom_crafting
 
+import nbt.snbt.{parse}
 import plugin.isolation.{Fault}
 import plugin.loader.{Notice}
 import std.env.{variable}
-import std.fs.{make_dir_all, write_text}
+import std.fs.{copy_dir_all, make_dir_all, write_text}
 import std.path.{join}
+import test.plugin_vanilla_items.{book_packet, kept_count, reloaded, seen, vanilla_client, wait_plugin_reload}
 import test.support.hostile.{Rig, answer, click_slot, stopped, use_on}
 import test.support.live_probe.{probe_server}
 import test.support.plugin_fixture.{fixture_dir, published, run_child}
@@ -44,7 +46,9 @@ fn register(ctx: GlobalCtx) ! AbiError {
     _ = try ctx.registry_register(REGISTRY_RECIPE_SERIALIZER, "copying", nbt("\{crafting:1b\}"))
     _ = try ctx.registry_register(REGISTRY_RECIPE_SERIALIZER, "reading", nbt("\{\}"))
     _ = try ctx.registry_register(REGISTRY_RECIPE_SERIALIZER, "example", nbt("\{crafting:1b\}"))
-    try ctx.recipe_register("crafting_example", "\{\"type\":\"carbon:example\",\"calcite:example\":\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:feather\"],\"result\":\{\"id\":\"minecraft:diamond\"\}\}\}")
+    if not (try ctx.config_read()).contains("example = false") {
+        try ctx.recipe_register("crafting_example", "\{\"type\":\"carbon:example\",\"calcite:example\":\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:feather\"],\"result\":\{\"id\":\"minecraft:diamond\"\}\}\}")
+    }
     _ = try ctx.registry_register(REGISTRY_ITEM, "sheet", nbt("\{base:'minecraft:paper'\}"))
     _ = try ctx.registry_register(REGISTRY_ITEM, "ink", nbt("\{base:'minecraft:ink_sac',crafting_remainder:'minecraft:glass_bottle'\}"))
 }
@@ -87,7 +91,8 @@ fn craft(ctx: LiveCtx, input: List<u8>) -> List<u8> ! AbiError {
         let feather = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "minecraft:feather")).raw)
         if u32_le(input, offset + 4) != feather { return [] }
         var made = List<u8>()
-        put_u32_le(mut made, u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond")).raw))
+        let product = if (try ctx.config_read()).contains("emerald = true") { String("minecraft:emerald") } else { String("minecraft:diamond") }
+        put_u32_le(mut made, u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, product)).raw))
         put_u32_le(mut made, 1)
         return made
     }
@@ -184,6 +189,65 @@ fn click(rig: mut Rig, steve: usize, menu: i32, slot: i16, button: i8, mode: i32
     rig.tick_n(1)
 }
 
+fn reload_carbon(rig: mut Rig, steve: usize, path: String, settings: String) -> usize {
+    let from = kept_count(rig, steve)
+    write_text(path.copy(), settings.copy())!
+    let reply = answer(mut rig, String("plugin reload carbon"))
+    check(reply.contains("ready to reload"), reply.copy())
+    let notices = wait_plugin_reload(mut rig)
+    check(notices.any(reloaded), "reload {settings}: {notices}")
+    return from
+}
+
+// Before the data pack is present, a feather alone has no recipe. Keep it
+// in the same slot as the first live matcher appears, changes and goes away.
+fn reload_matcher(dir: String) {
+    let scene = join(dir.copy(), "matcher-reload")
+    copy_dir_all(join(dir.copy(), "plugins"), join(scene.copy(), "plugins"))!
+    let folder = join(scene.copy(), "plugins/carbon")
+    make_dir_all(folder.copy())!
+    let config = join(folder, "config.toml")
+    write_text(config.copy(), "example = false\n")!
+    var rig = probe_server(scene, ID)
+    rig.server.allow_registry_reload(true)
+    let steve = rig.join(String("Steve"))
+    rig.clients[steve].play_bytes = some([])
+    rig.console(String("gamemode survival Steve"))
+    rig.accept_pending(steve)
+    var client = vanilla_client()
+    let initial = kept_count(rig, steve)
+    put(mut rig, "player.crafting.0", "minecraft:feather")
+    rig.tick()
+    let first = seen(mut client, rig, steve, initial, "unmatched feather")
+    check(not first.slots.contains(0) or first.slots[0] == none, "unexpected result: {first.slots}")
+    let adding = reload_carbon(mut rig, steve, config, "example = true\n")
+    let shown = seen(mut client, rig, steve, adding, "first live matcher")
+    check(shown.slots[0] == some(parse(#"{id:"minecraft:diamond",count:1}"#)!), "missing matcher output: {shown.slots}")
+    let previous = rig.clients[steve].state_id
+
+    // The example and ID stay identical. Only the live answer changes.
+    let changing = reload_carbon(mut rig, steve, config, "example = true\nemerald = true\n")
+    let replaced = seen(mut client, rig, steve, changing, "new matcher answer")
+    check(replaced.slots[0] == some(parse(#"{id:"minecraft:emerald",count:1}"#)!), "old matcher output: {replaced.slots}")
+    check(not book_packet(rig, steve, changing, "update_recipes") and not book_packet(rig, steve, changing, "recipe_book_add"), "resent an unchanged book")
+    rig.send(steve, click_slot(0, previous, 0i16, 0i8, 0))
+    rig.tick()
+    passes(mut rig, String("items entity Steve player.crafting.0 minecraft:feather"))
+    has_none(mut rig, String("items entity Steve player.cursor *"))
+
+    let removing = reload_carbon(mut rig, steve, config, "example = false\n")
+    let empty = seen(mut client, rig, steve, removing, "removed matcher")
+    check(empty.slots.contains(0) and empty.slots[0] == none, "removed matcher still shown: {empty.slots}")
+    passes(mut rig, String("items entity Steve player.crafting.0 minecraft:feather"))
+    _ = reload_carbon(mut rig, steve, config, "example = true\nemerald = true\n")
+    let current = rig.clients[steve].state_id
+    rig.send(steve, click_slot(0, current, 0i16, 0i8, 0))
+    rig.tick()
+    passes(mut rig, String("items entity Steve player.cursor minecraft:emerald[minecraft:count=1]"))
+    has_none(mut rig, String("items entity Steve player.crafting.0 *"))
+    stopped(mut rig)
+}
+
 fn a_plugin_crafts() {
     if variable("CALCITE_CUSTOM_CRAFTING") == none {
         let built = fixture_dir("CALCITE_DEFINITIONS_FIXTURES", ID, CARBON, "\"live\", \"registries\"")
@@ -193,6 +257,7 @@ fn a_plugin_crafts() {
         return
     }
     let dir = variable("CALCITE_CUSTOM_CRAFTING")!
+    reload_matcher(dir)
     let data = join(join(join(dir.copy(), "plugins"), ID), "data")
     for (path, text) in FILES {
         let slash = String(path).find_last("/")!

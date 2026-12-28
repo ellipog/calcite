@@ -7,7 +7,7 @@ description: Añade bloques, objetos, recetas y otras entradas propias de un plu
 
 Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
 
-Entradas de registro personalizadas que solo se pueden añadir. Se registran al cargar el plugin, antes de cargar el mundo.
+Los plugins registran sus entradas al cargarse. Los identificadores nuevos se añaden al final de los registros sincronizados. Consulta las reglas de recarga en `registry_register` y `recipe_register`.
 
 ## registry_register
 
@@ -50,7 +50,7 @@ Resultado: `u32`. El primer ID de estado del bloque. Los demás siguen en orden 
 
 ## recipe_register
 
-Registra una receta durante la carga. Usa el prefijo `minecraft:` con `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` o `smithing_trim`. Los paquetes de datos tienen prioridad. Los cambios requieren reiniciar el servidor. Máximo de 256 recetas por plugin y 1024 en total. En recetas con forma, sin forma y de transmutación, usa `player_only` con valor true para excluirlas de la fabricación automática y de la mezcla de tintes. Comprueba los permisos del jugador en `craft_item`. El valor predeterminado es false. Para un adorno, especifica el identificador de `pattern` en lugar de `result`. El servidor omite las recetas sin un patrón disponible. Registra la receta personalizada y su ejemplo calcite:example mediante recipe_register después del serializador. Las recetas de serializadores personalizados de los datapacks conservan solo el tipo, por lo que los ejemplos deben declararse mediante esta API.
+Registra una receta durante la carga. Usa el prefijo `minecraft:` con `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` o `smithing_trim`. Los paquetes de datos tienen prioridad. De forma predeterminada, los cambios requieren reiniciar el servidor. Con `plugin-reload-registry-policy=reconfigure`, una recarga correcta sustituye toda la lista de recetas del plugin. Las recetas omitidas se eliminan. Máximo de 256 recetas por plugin y 1024 en total. En recetas con forma, sin forma y de transmutación, usa `player_only` con valor true para excluirlas de la fabricación automática y de la mezcla de tintes. Comprueba los permisos del jugador en `craft_item`. El valor predeterminado es false. Para un adorno, especifica el identificador de `pattern` en lugar de `result`. El servidor omite las recetas sin un patrón disponible. Registra la receta personalizada y su ejemplo calcite:example mediante recipe_register después del serializador. Las recetas de serializadores personalizados de los datapacks conservan solo el tipo, por lo que los ejemplos deben declararse mediante esta API.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

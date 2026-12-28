@@ -75,6 +75,8 @@ In folgenden Fällen lehnt der Server das Neuladen ab. Die bisherige Version lä
 
 Ist ein Neustart nötig, verweist die Meldung auf `/restart`. Würde `--cascade` das Neuladen ermöglichen, weist sie darauf hin.
 
+Mit `reconfigure` kann ein Plugin bei `/plugin reload` eigene [Rezepte](registries.md#recipes) hinzufügen, ändern oder entfernen. Ändern sich nur Rezepte, spielen die Spieler ohne erneute Clientkonfiguration weiter.
+
 Die alte Version führt `on_unload` aus, bevor die neue `on_load` ausführt. Sind die Registrierungen oder die angebotenen Dienste der neuen Version inkompatibel oder können die Worker nicht auf die neuen Registrys umstellen, läuft die alte Version mit ihren Registrierungen und Diensten weiter.
 
 Mit der Standardeinstellung `plugin-reload-registry-policy=refuse` erfordern Änderungen an synchronisierten Registrys einen Neustart mit `/restart`. Mit `reconfigure` kannst du Einträge hinzufügen, ohne die Verbindung zu den Spielern zu trennen. Bestehende IDs, Wertebereiche für Blockzustände und Handles bleiben unverändert. Um Einträge zu entfernen oder zu ersetzen oder Netzwerk-Hooks zu ändern, brauchst du weiterhin `/restart`. Während einer Aufzeichnung oder Wiedergabe lehnt der Server das Neuladen ab.

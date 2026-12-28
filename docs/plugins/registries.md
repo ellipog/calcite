@@ -5,7 +5,7 @@ description: Adding blocks, items, entity types, recipes and other registry entr
 
 # Registries
 
-A plugin adds entries to the game's registries while it loads, before the world loads: blocks with their states, items, entity types and the rest. Registries are append-only. A custom entry's numeric ID comes after every vanilla entry in its registry, so no vanilla ID moves, and saves name entries by namespaced ID, so a world keeps its custom blocks and items when a plugin update numbers them differently. Once plugins have loaded, the registries are frozen, except that a [live reload](reloading.md) can add entries other than recipes where the operator set `plugin-reload-registry-policy=reconfigure`.
+A plugin adds entries to the game's registries while it loads, before the world loads: blocks with their states, items, entity types and the rest. New entries go at the end of each registry. A custom entry's numeric ID comes after every vanilla entry in its registry, so no vanilla ID moves, and saves name entries by namespaced ID, so a world keeps its custom blocks and items when a plugin update numbers them differently. Once plugins have loaded, the registries are frozen, except that a [live reload](reloading.md) can add or update certain entries as described below if the operator set `plugin-reload-registry-policy=reconfigure`.
 
 ## Example
 
@@ -322,7 +322,9 @@ impl Part for Recipes {
 
 Each type starts with `minecraft:`. In the crafting types, `"player_only": true` leaves the recipe to players: crafters skip it. To make a recipe depend on who crafts it, check in [`"craft_item"`](events.md#blocks-items-and-inventories). Ingredients outside the crafting grid are vanilla items. A result can be one of the plugin's own items if it's registered already and has a `base`.
 
-A data pack recipe with the same name wins. A changed or new recipe needs a server restart: a live reload is refused.
+A data pack recipe with the same name wins. By default, a plugin reload must declare the same recipes.
+
+With `plugin-reload-registry-policy=reconfigure`, declare the full list in `on_load`. Keep a name to change its recipe, add a name to introduce one, or omit it to remove it. A successful reload preserves plugin order and updates recipe books and open crafting previews. If the server refuses the reload, the old recipes stay in effect.
 
 It fails with `bad_argument` for a definition that doesn't read or is over 8192 bytes, or a name over 256 bytes or in another namespace, `conflict` for a name already used, `budget_exceeded` past 256 recipes for the plugin or 1024 for all plugins, and `wrong_phase` after load.
 

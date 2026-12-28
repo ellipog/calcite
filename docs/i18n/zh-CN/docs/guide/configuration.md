@@ -195,6 +195,8 @@ Legacy x86-64-v2 构建（见[下载每夜构建](start.md#download-a-nightly)�
 
 默认设置 `plugin-reload-registry-policy=refuse` 要求使用 `/restart` 才能应用同步注册表的变更。设为 `reconfigure` 后，可以在不让玩家断线的情况下追加条目。现有 ID、方块状态范围和句柄保持不变。删除、替换或更改网络钩子仍需 `/restart`。录制或回放期间不允许重载。
 
+使用 `reconfigure` 时，插件可以在执行 `/plugin reload` 时新增、修改或移除自己的[配方](../plugins/registries.md#recipes)。如果只有配方发生变化，玩家可继续游戏，客户端无需重新配置。
+
 [在线重载](../plugins/reloading.md#services)导出服务的插件时，服务器还会检查新版本能否保留调用方正在使用的句柄。
 
 `/plugin install <id>` 可以安装商店中的插件，见[安装插件](installing-plugins.md)。如果要自己添加，请把插件放在 `server.properties` 旁边的 `plugins/` 中：

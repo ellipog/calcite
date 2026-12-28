@@ -195,6 +195,8 @@ Wtyczki mogą pokazywać wybranym graczom wirtualne elementy interfejsu (HUD) be
 
 Przy domyślnym ustawieniu `plugin-reload-registry-policy=refuse` zmiany w rejestrach synchronizowanych z klientami wymagają wykonania `/restart`. Ustaw `reconfigure`, aby zezwolić na dodawanie wpisów bez rozłączania graczy. Istniejące identyfikatory, zakresy stanów bloków i uchwyty pozostają bez zmian. Usuwanie i zastępowanie wpisów oraz zmiany w funkcjach przechwytujących ruch sieciowy nadal wymagają `/restart`. Podczas nagrywania i odtwarzania serwer odrzuca próby ponownego wczytania wtyczek.
 
+Ustawienie `reconfigure` pozwala wtyczce dodawać, zmieniać i usuwać własne [receptury](../plugins/registries.md#recipes) podczas `/plugin reload`. Jeśli zmieniają się tylko receptury, gracze kontynuują grę bez ponownej konfiguracji klienta.
+
 Jeśli wtyczka udostępnia usługi innym wtyczkom, przy [ponownym wczytywaniu podczas pracy serwera](../plugins/reloading.md#services) Calcite sprawdza też, czy nowa wersja może zachować uchwyty używane przez wtyczki wywołujące te usługi.
 
 Poleceniem `/plugin install <id>` zainstalujesz wtyczkę ze sklepu (zobacz [Instalowanie wtyczek](installing-plugins.md)). Aby dodać ją ręcznie, umieść ją w folderze `plugins/` obok pliku `server.properties`.

@@ -7,7 +7,7 @@ description: Lägg till en plugins egna block, föremål, recept och andra poste
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-Egna registerposter som bara kan läggas till, registrerade vid laddningen, innan världen läses in.
+Ett insticksprogram registrerar poster när det läses in. Nya ID:n läggs sist i de synkroniserade registren. Se `registry_register` och `recipe_register` för reglerna vid omladdning.
 
 ## registry_register
 
@@ -50,7 +50,7 @@ Resultat: `u32`. Blockets första tillstånds-id. Resten följer i mixed-radix-o
 
 ## recipe_register
 
-Registrera ett recept vid laddningen. Använd prefixet `minecraft:` med `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` eller `smithing_trim`. Datapaket har företräde. Ändringar kräver en omstart av servern. Gränserna är 256 recept per plugin och 1024 totalt. För formade, formlösa och transmutationsrecept, sätt `player_only` till true för att hoppa över automatisk tillverkning och färgblandning. Kontrollera spelarens behörigheter i `craft_item`. Standardvärdet är false. För rustningsdekor anger du ett namngivet `pattern` i stället för `result`. Servern hoppar över recept med saknade mönster. Registrera det egna receptet och calcite:example-exemplet med recipe_register efter serialiseraren. Egna recept som läses direkt från datapaket behåller bara typen, så exemplen måste deklareras genom detta API.
+Registrera ett recept vid laddningen. Använd prefixet `minecraft:` med `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` eller `smithing_trim`. Datapaket har företräde. Som standard kräver ändringar en omstart. Med `plugin-reload-registry-policy=reconfigure` ersätts hela receptlistan för denna plugin vid en lyckad omladdning. Utelämnade recept tas bort. Gränserna är 256 recept per plugin och 1024 totalt. För formade, formlösa och transmutationsrecept, sätt `player_only` till true för att hoppa över automatisk tillverkning och färgblandning. Kontrollera spelarens behörigheter i `craft_item`. Standardvärdet är false. För rustningsdekor anger du ett namngivet `pattern` i stället för `result`. Servern hoppar över recept med saknade mönster. Registrera det egna receptet och calcite:example-exemplet med recipe_register efter serialiseraren. Egna recept som läses direkt från datapaket behåller bara typen, så exemplen måste deklareras genom detta API.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

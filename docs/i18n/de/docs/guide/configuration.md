@@ -195,6 +195,8 @@ Plugins können ausgewählten Spielern virtuelle HUD-Elemente anzeigen, ohne die
 
 Mit der Standardeinstellung `plugin-reload-registry-policy=refuse` erfordern Änderungen an synchronisierten Registries einen Neustart mit `/restart`. Mit `reconfigure` erlaubst du Ergänzungen, ohne die Spielerverbindungen zu trennen. Bestehende IDs, Wertebereiche für Blockzustände und Handles bleiben gleich. Zum Entfernen oder Ersetzen von Einträgen sowie für Änderungen an Netzwerk-Hooks ist weiterhin `/restart` nötig. Während einer Aufzeichnung oder Wiedergabe lassen sich Plugins nicht neu laden.
 
+Mit `reconfigure` kann ein Plugin bei `/plugin reload` eigene [Rezepte](../plugins/registries.md#recipes) hinzufügen, ändern oder entfernen. Ändern sich nur Rezepte, spielen die Spieler ohne erneute Clientkonfiguration weiter.
+
 Exportiert ein Plugin Dienste, prüft Calcite beim [Neuladen im laufenden Betrieb](../plugins/reloading.md#services) auch, ob die neue Version die Handles beibehalten kann, die andere Plugins für ihre Aufrufe verwenden.
 
 Mit `/plugin install <id>` installierst du ein Plugin aus dem Store (siehe [Plugins installieren](installing-plugins.md)). Für eine manuelle Installation legst du das Plugin im Ordner `plugins/` neben `server.properties` ab.

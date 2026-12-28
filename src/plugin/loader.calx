@@ -63,7 +63,7 @@ import plugin.host.{AheadCall, AheadRun, BlockWrite, Effects, EntityOrder, MAX_S
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, CAP_MODERATION, PROVIDER_MOB_AI}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
-import plugin.abi_v1.{CALL_KIND_LIVE, CAP_LIVE, FEATURE_LIVE, LIVE_CALL_START}
+import plugin.abi_v1.{CALL_KIND_LIVE, CAP_LIVE, FEATURE_LIVE, LIVE_CALL_START, REGISTRY_RECIPE_SERIALIZER}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_WORLD_WRITE, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{EVENT_GAME_RULE_CHANGE, EVENT_WORLD_STATE_CHANGE}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
@@ -4311,6 +4311,8 @@ pub struct PluginHost {
     /// Plugin IDs in the order they loaded.
     pub load_order: List<String> = List<String>()
     pub assets_changed: bool = false
+    pub recipes_changed: bool = false
+    pub reloaded_serializers: Set<String> = Set<String>()
     /// Whether `sense_ahead` runs `sense` calls ahead on the workers, which a test turns off to
     /// have each run in its turn (CAL-1801).
     pub runs_ahead: bool = true
@@ -11084,6 +11086,11 @@ impl PluginHost {
         var registration = out.effects.load.take()
         if problem == none {
             let owner = u32.wrap(i)
+            // Dropping the last recipe can leave on_load with no registrations.
+            // Still check every other part of the original contract.
+            if registration == none and checking.append_reload and checking.custom.value.crafting.owns(owner) {
+                registration = some(checking.registration())
+            }
             if self.bindings.auth_owner == some(owner) {
                 let reclaimed = if let reg = registration { reg.auth_claimed } else { false }
                 if not reclaimed { problem = some(Problem.ReloadRegistries) }
@@ -11112,7 +11119,9 @@ impl PluginHost {
 
         if problem == none {
             if let reg = mut registration {
-                if reg.custom.finish_reload() {
+                let changed = reg.custom.finish_reload()
+                let recipes = checking.append_reload and reg.custom.crafting.entries != self.bindings.custom.value.crafting.entries
+                if changed {
                     let custom = Shared(reg.custom.copy())
                     match registries.install(custom, self.bindings.custom.value) {
                         ok(terrain) => {
@@ -11121,6 +11130,12 @@ impl PluginHost {
                         },
                         err(why) => problem = some(why),
                     }
+                } else if recipes {
+                    self.bindings.custom = Shared(reg.custom.copy())
+                }
+                if recipes and problem == none {
+                    self.recipes_changed = true
+                    self.bindings.recipe_wire = none
                 }
             }
         }
@@ -11150,6 +11165,11 @@ impl PluginHost {
         }
 
         // The new version took over.
+        // A live crafting answer can change even if the example the client
+        // sees stayed the same. Only the successful owner can change it.
+        for serializer in self.bindings.custom.value.custom(REGISTRY_RECIPE_SERIALIZER) {
+            if serializer.plugin == u32.wrap(i) { self.reloaded_serializers.insert(serializer.name.copy()) }
+        }
         // A late region event may still have a trip waiting for the next drain.
         // It must not inherit the replacement plugin's authority to spend XP.
         self.player_changes.retain(|entry| entry.0 != i or not paid_travel(entry.1))

@@ -195,6 +195,8 @@ Plugins can show virtual HUD elements to selected players without changing the w
 
 The default `plugin-reload-registry-policy=refuse` requires `/restart` for changes to synced registries. Set `reconfigure` to allow additions without disconnecting players. Existing IDs, block-state ranges and handles stay the same. Removals, replacements and network-hook changes still require `/restart`. Reloads are refused while recording or replaying.
 
+With `reconfigure`, `/plugin reload` lets a plugin add, change or remove its own [recipes](../plugins/registries.md#recipes). If only recipes change, players stay in play without going through client configuration.
+
 For a plugin that exports services, a [live reload](../plugins/reloading.md#services) also checks whether the new version can keep the handles its callers are using.
 
 `/plugin install <id>` installs a plugin from the store: see [Installing plugins](installing-plugins.md). To add one yourself, put it in `plugins/`, beside `server.properties`:

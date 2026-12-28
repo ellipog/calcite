@@ -195,6 +195,8 @@ RCON から `update` と `upgrade` を実行するには `restart-into-from-rcon
 
 既定の `plugin-reload-registry-policy=refuse` では、同期されるレジストリの変更に `/restart` が必要です。`reconfigure` を指定すると、プレイヤーの接続を切らずに項目を追加できます。既存の ID、ブロック状態の範囲、ハンドルは変わりません。削除、置換、ネットワークフックの変更には引き続き `/restart` が必要です。記録中や再生中はリロードできません。
 
+`reconfigure` では、`/plugin reload` の際にプラグインが自身の[レシピ](../plugins/registries.md#recipes)を追加、変更、削除できます。変更がレシピだけなら、クライアントの再設定を挟まずにプレイを続けられます。
+
 サービスをエクスポートするプラグインを[ライブリロード](../plugins/reloading.md#services)するときは、新しいバージョンが呼び出し元の使っているハンドルを維持できるかどうかも確認します。
 
 `/plugin install <id>` でストアのプラグインをインストールできます（[プラグインのインストール](installing-plugins.md)を参照）。自分で追加する場合は、`server.properties` と同じ場所の `plugins/` に置きます：

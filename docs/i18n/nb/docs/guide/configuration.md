@@ -195,6 +195,8 @@ Plugins kan vise virtuelle HUD-elementer til utvalgte spillere uten å endre poe
 
 Med standardinnstillingen `plugin-reload-registry-policy=refuse` må du bruke `/restart` for å endre synkroniserte registre. Velger du `reconfigure`, kan du legge til oppføringer uten å koble fra spillere. Eksisterende ID-er, intervaller for blokktilstander og håndtak beholdes. Du må fortsatt bruke `/restart` for å fjerne eller erstatte oppføringer eller endre nettverkshooker. Du kan ikke laste inn plugins på nytt under opptak eller avspilling.
 
+Med `reconfigure` kan en plugin legge til, endre eller fjerne egne [oppskrifter](../plugins/registries.md#recipes) ved `/plugin reload`. Hvis bare oppskriftene endres, kan spillerne fortsette uten at klienten konfigureres på nytt.
+
 Hvis pluginen tilbyr tjenester, sjekker serveren ved [ny innlasting mens serveren kjører](../plugins/reloading.md#services) også om den nye versjonen kan beholde håndtakene som andre plugins bruker.
 
 `/plugin install <id>` installerer en plugin fra butikken: se [Installere plugins](installing-plugins.md). Vil du legge inn en selv, legger du den i `plugins/`, ved siden av `server.properties`:

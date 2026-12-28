@@ -75,6 +75,8 @@ O servidor recusa um recarregamento, e a versão antiga continua rodando, quando
 
 Cada recusa que precisa de um reinício diz para usar `/restart`, e cada uma que `--cascade` deixaria passar diz isso.
 
+Com `reconfigure`, o comando `/plugin reload` permite ao plugin adicionar, alterar ou remover suas próprias [receitas](registries.md#recipes). Se apenas as receitas mudarem, os jogadores continuam jogando sem passar por uma nova configuração do cliente.
+
 A versão antiga executa `on_unload` antes de a nova executar `on_load`. Se os registros ou serviços exportados forem incompatíveis, ou se os processos de trabalho não conseguirem trocar de registros, a versão antiga volta a rodar com seus registros e serviços.
 
 O padrão `plugin-reload-registry-policy=refuse` exige `/restart` para alterar os registros sincronizados. Use `reconfigure` para acrescentar entradas sem desconectar os jogadores. Os IDs, os intervalos de estados de blocos e os identificadores de referência existentes não mudam. Remover ou substituir entradas ou alterar hooks de rede ainda exige `/restart`. O recarregamento não é permitido durante a gravação ou a reprodução.
