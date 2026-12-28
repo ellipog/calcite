@@ -242,7 +242,7 @@ import server.hot_cuts.{HOT_PERIOD}
 import server.layout.{Layout, Placed, TicketAnchor}
 import server.counters.{Drawn, IdBlock, Seeds}
 import server.lent.{Common, Sequences}
-import server.level.{ChunkPacket, DeferredWeatherHit, Dropped, EMPTY_TICKS, EdgeStats, ExpPending, FillRow, FullChange, Heard, Level, LevelEvent, LevelRegistryFence, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, TradeMap, VERSION_SHIFT, Vehicle, WeatherReadiness, collect_ticket_anchors, promotion_order, region_about, section_key}
+import server.level.{ChunkPacket, DeferredWeatherHit, Dropped, EMPTY_TICKS, EdgeStats, ExpPending, FillRow, FullChange, Heard, Level, LevelEvent, LevelRegistryFence, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, ReadRow, SPAWN_RADIUS, SectionChanges, Shot, TickStop, TradeMap, VERSION_SHIFT, Vehicle, WeatherReadiness, collect_ticket_anchors, promotion_order, region_about, section_key}
 import server.link.{AUTH_PROVIDER_DISABLED, AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateCame, LocateRequest, LocateStage, ReplayPlugin, Report, StreamOutcome, WorldOpen, WorldOpenOutcome, pack_publication}
 import server.play.{Dimension, DynamicDimensions, MobTypeSettings}
 import server.world_opens.{OpenRequest, OpenedWorld, PinnedOpens, WorldOpens}
@@ -12003,6 +12003,8 @@ pub struct Network {
     fn_run_plans: OpenHashMap<u64, usize> = OpenHashMap<u64, usize>()
     /// Count of `/scoreboard players` commands entering the no-feedback fake-player fast path.
     pub scoreboard_fast_hits: u64 = 0
+    /// Count of block reads handled via `ReadRow` in `blocks_matching`.
+    pub blocks_match_fast_hits: u64 = 0
     source_lists: List<List<Source>> = List<List<Source>>()
     sums: List<(bool, i32)> = List<(bool, i32)>()
     // The world's functions, read at the first tick, and their IDs and tags, by their places in
@@ -141827,22 +141829,96 @@ impl Network {
         let (ox, oy, oz) = (tx - min_x, ty - min_y, tz - min_z)
         self.live_reads(d, (min_x, min_y, min_z), (max_x, max_y, max_z))
         self.live_reads(d, (tx, ty, tz), (max_x + ox, max_y + oy, max_z + oz))
+        let bottom = self.world.dims[d].min_y
+        let top = bottom + self.world.dims[d].height
+        let air = f.ids.air_state
+        var known_rows = OpenHashMap<i64, ReadRow>()
+        var src_row = ReadRow()
+        var dst_row = ReadRow()
         var count = 0
         for z in min_z..max_z + 1 {
+            let dz = z + oz
+            let sz_in = z >= -30000000 and z < 30000000
+            let dz_in = dz >= -30000000 and dz < 30000000
+            let scz = z >> 4
+            let dcz = dz >> 4
             for y in min_y..max_y + 1 {
+                let dy = y + oy
+                let sy_in = y >= bottom and y < top and sz_in
+                let dy_in = dy >= bottom and dy < top and dz_in
                 for x in min_x..max_x + 1 {
-                    let here = self.block_loading(d, f, x, y, z) ?? f.ids.air_state
-                    if masked and here == f.ids.air_state {
+                    let here = if sy_in and x >= -30000000 and x < 30000000 {
+                        let scx = x >> 4
+                        if not src_row.valid or src_row.cx != scx or src_row.cz != scz {
+                            let pos = ChunkPos { x: scx, z: scz }
+                            let k = pos.pack()
+                            if let cached = known_rows.find(k) {
+                                src_row = cached
+                            } else {
+                                if not self.levels[d].full(pos) {
+                                    _ = self.read_now(d, pos)
+                                    known_rows.clear()
+                                    dst_row.valid = false
+                                }
+                                src_row = self.levels[d].open_read_row(scx, scz)
+                                if src_row.valid {
+                                    known_rows.insert(k, src_row)
+                                }
+                            }
+                        }
+                        if src_row.valid {
+                            self.blocks_match_fast_hits += 1
+                            self.levels[d].read_row_block(src_row, x, y, z)
+                        } else {
+                            self.block_at(d, f, x, y, z) ?? air
+                        }
+                    } else {
+                        self.block_loading(d, f, x, y, z) ?? air
+                    }
+                    if masked and here == air {
                         continue
                     }
-                    let there = self.block_loading(d, f, x + ox, y + oy, z + oz) ?? f.ids.air_state
+                    let dx = x + ox
+                    let there = if dy_in and dx >= -30000000 and dx < 30000000 {
+                        let dcx = dx >> 4
+                        if not dst_row.valid or dst_row.cx != dcx or dst_row.cz != dcz {
+                            let pos = ChunkPos { x: dcx, z: dcz }
+                            let k = pos.pack()
+                            if let cached = known_rows.find(k) {
+                                dst_row = cached
+                            } else {
+                                if not self.levels[d].full(pos) {
+                                    _ = self.read_now(d, pos)
+                                    known_rows.clear()
+                                    src_row.valid = false
+                                }
+                                dst_row = self.levels[d].open_read_row(dcx, dcz)
+                                if dst_row.valid {
+                                    known_rows.insert(k, dst_row)
+                                }
+                            }
+                        }
+                        if dst_row.valid {
+                            self.blocks_match_fast_hits += 1
+                            self.levels[d].read_row_block(dst_row, dx, dy, dz)
+                        } else {
+                            self.block_at(d, f, dx, dy, dz) ?? air
+                        }
+                    } else {
+                        self.block_loading(d, f, dx, dy, dz) ?? air
+                    }
                     if here != there {
                         return -1
                     }
-                    if let mine = self.levels[d].saved_block_entity(x, y, z) {
-                        let theirs = self.levels[d].saved_block_entity(x + ox, y + oy, z + oz) else return -1
-                        if not unplaced(mine).java_equals(unplaced(theirs)) {
-                            return -1
+                    if (not src_row.valid or src_row.has_be) and f.has_block_entity(here) {
+                        if let mine = self.levels[d].saved_block_entity(x, y, z) {
+                            if dst_row.valid and not dst_row.has_be {
+                                return -1
+                            }
+                            let theirs = self.levels[d].saved_block_entity(dx, dy, dz) else return -1
+                            if not unplaced(mine).java_equals(unplaced(theirs)) {
+                                return -1
+                            }
                         }
                     }
                     count += 1

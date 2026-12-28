@@ -1,0 +1,101 @@
+/// Focused coverage for row-cached `/execute if blocks` (`ReadRow` fast path and parity).
+module test.if_blocks_fast
+
+import std.crypto.{RsaKey}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, stopped}
+import world.modes.{Difficulty, GameType}
+
+fn check_score(rig: mut Rig, holder: str, want: i32) {
+    let reply = answer(mut rig, "execute if score {holder} res matches {want}")
+    assert(reply.contains("Test passed"), "expected {holder} res == {want}: {reply}")
+}
+
+pub fn main() {
+    var v = load_vanilla_data()
+    v.world.allow = some(AllowList.nothing())
+    let (made, _) = one_player(v, RsaKey.generate(1024), String("if-blocks-fast"), String("P0"), true)
+    var rig = made
+    var data = LevelData.new_world(String("ib"), GameType.Creative, Difficulty.Normal, false, DataPacks { enabled: [String("vanilla")], disabled: [] }, VANILLA_FEATURES)
+    data.time = i64(rig.game_time())
+    rig.server.set_level(some(data), String("ib"), String("calcite"))
+    for c in [
+        "scoreboard objectives add res dummy",
+        "forceload add 0 0 96 32",
+    ] {
+        rig.console(String(c))
+    }
+    rig.tick()
+
+    // 1. Multi-chunk 32x32x32 identical regions (24,576 non-air + 8,192 air).
+    rig.console(String("fill 0 -60 0 31 -45 31 minecraft:stone"))
+    rig.console(String("fill 0 -44 0 31 -37 31 minecraft:oak_planks"))
+    rig.console(String("fill 64 -60 0 95 -45 31 minecraft:stone"))
+    rig.console(String("fill 64 -44 0 95 -37 31 minecraft:oak_planks"))
+    rig.tick()
+
+    let hits_before = rig.server.blocks_match_fast_hits
+    rig.console(String("execute store result score #all_cnt res if blocks 0 -60 0 31 -29 31 64 -60 0 all"))
+    let hits_after = rig.server.blocks_match_fast_hits
+    // Both source and destination live chunk reads use ReadRow (32,768 * 2 = 65,536).
+    assert(hits_after - hits_before == 65536, "expected 65536 fast-path block reads, got {hits_after - hits_before}")
+    check_score(mut rig, "#all_cnt", 32768)
+
+    rig.console(String("execute store result score #masked_cnt res if blocks 0 -60 0 31 -29 31 64 -60 0 masked"))
+    check_score(mut rig, "#masked_cnt", 24576)
+
+    // 2. Masked ignores minecraft:air in source even if dst has stone, but still compares cave_air.
+    rig.console(String("setblock 64 -30 0 minecraft:stone"))
+    rig.console(String("execute store success score #all_diff res if blocks 0 -60 0 31 -29 31 64 -60 0 all"))
+    rig.console(String("execute store success score #masked_ok res if blocks 0 -60 0 31 -29 31 64 -60 0 masked"))
+    check_score(mut rig, "#all_diff", 0)
+    check_score(mut rig, "#masked_ok", 1)
+
+    rig.console(String("setblock 0 -37 0 minecraft:cave_air"))
+    rig.console(String("execute store success score #cave_diff res if blocks 0 -60 0 31 -29 31 64 -60 0 masked"))
+    check_score(mut rig, "#cave_diff", 0)
+    rig.console(String("setblock 64 -37 0 minecraft:cave_air"))
+    rig.console(String("execute store success score #cave_match res if blocks 0 -60 0 31 -29 31 64 -60 0 masked"))
+    check_score(mut rig, "#cave_match", 1)
+
+    // 3. Block-entity matching & mismatching (chests with identical vs different contents).
+    rig.console(String("setblock 1 -60 1 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:3\}]\}"))
+    rig.console(String("setblock 65 -60 1 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:3\}]\}"))
+    rig.console(String("execute store success score #be_match res if blocks 0 -60 0 15 -59 15 64 -60 0 all"))
+    check_score(mut rig, "#be_match", 1)
+
+    rig.console(String("setblock 65 -60 1 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:4\}]\}"))
+    rig.console(String("execute store success score #be_diff res if blocks 0 -60 0 15 -59 15 64 -60 0 all"))
+    check_score(mut rig, "#be_diff", 0)
+
+    // 4. Overlapping source and destination regions.
+    rig.console(String("fill 0 -58 0 7 -58 7 minecraft:bricks"))
+    rig.console(String("execute store result score #overlap res if blocks 0 -58 0 5 -58 5 2 -58 2 all"))
+    check_score(mut rig, "#overlap", 36)
+
+    // 5. World top boundary (`y = 319` in-bounds vs `dy = 320` out-of-bounds void air).
+    rig.console(String("execute store result score #top_ok res if blocks 0 319 0 1 319 1 64 319 0 all"))
+    check_score(mut rig, "#top_ok", 4)
+    rig.console(String("execute store success score #oob_diff res if blocks 0 318 0 1 319 1 64 319 0 all"))
+    check_score(mut rig, "#oob_diff", 0)
+
+    // 6. Negative coordinates across chunk boundaries (`-20..-13` spans chunks -2 and -1).
+    rig.console(String("forceload add -32 -32 0 0"))
+    rig.tick()
+    rig.console(String("fill -20 -60 -20 -13 -59 -13 minecraft:granite"))
+    rig.console(String("fill 44 -60 44 51 -59 51 minecraft:granite"))
+    rig.console(String("execute store result score #neg_ok res if blocks -20 -60 -20 -13 -59 -13 44 -60 44 all"))
+    check_score(mut rig, "#neg_ok", 128)
+
+    // 7. Untouched flat chunks are read without promoting them to live (`blocks_match_fast_hits` stays unchanged).
+    rig.console(String("forceload add 160 160 224 224"))
+    rig.tick()
+    let flat_hits_before = rig.server.blocks_match_fast_hits
+    rig.console(String("execute store result score #flat_ok res if blocks 160 -60 160 167 -59 167 192 -60 192 all"))
+    assert(rig.server.blocks_match_fast_hits == flat_hits_before, "untouched flat chunks must not be promoted to live")
+    check_score(mut rig, "#flat_ok", 128)
+
+    stopped(mut rig)
+    println("ok")
+}
