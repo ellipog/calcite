@@ -171,7 +171,7 @@ pub struct Brute {
 
 | `mob` のキー | 内容 |
 | --- | --- |
-| `base` | もとになるモブ：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow`、`minecraft:pig`、API 1.53 以降は `minecraft:sheep`、`minecraft:chicken`、`minecraft:wolf`、`minecraft:creeper`、`minecraft:enderman`、`minecraft:iron_golem` も含むどれか。API 1.40 以降は `minecraft:blaze`、`minecraft:phantom`、`minecraft:ghast`、`minecraft:vex`、`minecraft:squid`、`minecraft:glow_squid`、`minecraft:dolphin`、`minecraft:guardian` も指定できます。 |
+| `base` | もとになるモブ：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow`、`minecraft:pig`、API 1.53 以降は `minecraft:sheep`、`minecraft:chicken`、`minecraft:wolf`、`minecraft:creeper`、`minecraft:enderman`、`minecraft:iron_golem` も含むどれか。API 1.55 以降は `minecraft:blaze`、`minecraft:phantom`、`minecraft:ghast`、`minecraft:vex`、`minecraft:squid`、`minecraft:glow_squid`、`minecraft:dolphin`、`minecraft:guardian` も指定できます。 |
 | `attributes` | 属性ごとの基本値（既定はもとのモブの値）。モブは体力が満タンの状態で始まります。`minecraft:scale` で大きさが変わり、バニラのクライアントにもその大きさで表示されます。もとのモブにも `goals` のゴールにもない属性や、範囲外の値は拒否されます。 |
 | `experience` | プレイヤーが倒したときの経験値。最大 1,000,000（既定はもとのモブの値）。 |
 | `name` | クライアントにその種類の翻訳がないときの呼び名。 |
@@ -260,7 +260,7 @@ pub struct Lurker {
 
 値は、モブの NBT の `calcite:data` に名前ごとに保存されます。`{"calcite:data":{"brutes:mood":2}}` を渡して `entity_nbt_merge` を呼ぶと変更できます。値がないか、コーデックに合わない場合は既定値になります。`item` や `text` のように、サーバーのレジストリが必要なコーデックは使えません。
 
-`data` と、もとのモブ以外の `template` は API 1.40 で追加されました。
+`data` と、もとのモブ以外の `template` は API 1.55 で追加されました。
 
 ### 自然なスポーン {#spawning-by-itself}
 

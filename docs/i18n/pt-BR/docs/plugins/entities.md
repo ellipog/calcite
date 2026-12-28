@@ -171,7 +171,7 @@ pub struct Brute {
 
 | Chave em `mob` | O que é |
 | --- | --- |
-| `base` | A criatura em que se baseia: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` ou, desde a API 1.53, `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` ou `minecraft:iron_golem`. Desde a API 1.40, também `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` e `minecraft:guardian`. |
+| `base` | A criatura em que se baseia: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` ou, desde a API 1.53, `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` ou `minecraft:iron_golem`. Desde a API 1.55, também `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` e `minecraft:guardian`. |
 | `attributes` | Valores base por atributo (o padrão são os da base). Uma criatura começa com a vida cheia. `minecraft:scale` dá outro tamanho a ela, que os clientes vanilla mostram. Um atributo que nem a base nem uma meta de `goals` dá a ela, ou um valor fora do intervalo é recusado. |
 | `experience` | O que ela dá ao ser morta por um jogador, até 1.000.000 (o padrão é o da base). |
 | `name` | Como ela se chama quando um cliente não tem tradução para o tipo. |
@@ -260,7 +260,7 @@ Para o servidor ela continua sendo a base e tem o tamanho da base, então escolh
 
 A criatura os guarda pelo nome em `calcite:data`, no NBT dela. `entity_nbt_merge` com `{"calcite:data":{"brutes:mood":2}}` muda um deles. Um valor que falta ou não serve para o codec conta como o padrão. Codecs que precisam dos registros do servidor, como `item` e `text`, são recusados.
 
-`data` e um `template` diferente da base chegaram na API 1.40.
+`data` e um `template` diferente da base chegaram na API 1.55.
 
 ### Surgimento natural {#spawning-by-itself}
 

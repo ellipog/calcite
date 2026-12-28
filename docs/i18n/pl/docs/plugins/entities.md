@@ -171,7 +171,7 @@ pub struct Brute {
 
 | Klucz w `mob` | Znaczenie |
 | --- | --- |
-| `base` | Mob, na którym się opiera: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` lub od API 1.53 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` albo `minecraft:iron_golem`. Od API 1.40 także `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` i `minecraft:guardian`. |
+| `base` | Mob, na którym się opiera: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` lub od API 1.53 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` albo `minecraft:iron_golem`. Od API 1.55 także `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` i `minecraft:guardian`. |
 | `attributes` | Wartości bazowe atrybutów (domyślnie takie jak u moba bazowego). Mob zaczyna z pełnym zdrowiem. `minecraft:scale` nadaje mu inny rozmiar, który widzą też klienci bez modyfikacji. Serwer odrzuca atrybut, którego nie ma mob bazowy ani nie daje cel z `goals`, oraz wartość spoza zakresu. |
 | `experience` | Doświadczenie za zabicie go przez gracza, najwyżej 1 000 000 (domyślnie takie jak u moba bazowego). |
 | `name` | Jego nazwa, gdy klient nie ma tłumaczenia dla tego typu. |
@@ -260,7 +260,7 @@ Dla serwera to nadal mob bazowy i ma jego rozmiar, więc wybierz moba podobnej w
 
 Mob zapisuje je według nazw w `calcite:data` w swoich danych NBT. `entity_nbt_merge` z `{"calcite:data":{"brutes:mood":2}}` zmienia jedną z nich. Jeśli wartości brakuje lub nie pasuje do kodeka, obowiązuje domyślna. Kodeki, które potrzebują rejestrów serwera, takie jak `item` i `text`, są odrzucane.
 
-`data` i `template` inny niż mob bazowy są dostępne od API 1.40.
+`data` i `template` inny niż mob bazowy są dostępne od API 1.55.
 
 ### Samoistne pojawianie się {#spawning-by-itself}
 

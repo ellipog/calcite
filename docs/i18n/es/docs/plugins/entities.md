@@ -171,7 +171,7 @@ pub struct Brute {
 
 | Clave en `mob` | Qué es |
 | --- | --- |
-| `base` | La criatura en la que se basa: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` o, desde la API 1.53, `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` o `minecraft:iron_golem`. Desde la API 1.40, también `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` y `minecraft:guardian`. |
+| `base` | La criatura en la que se basa: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` o, desde la API 1.53, `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` o `minecraft:iron_golem`. Desde la API 1.55, también `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` y `minecraft:guardian`. |
 | `attributes` | Valores base por atributo (por defecto, los de la base). Una criatura empieza con toda su salud. `minecraft:scale` le da otro tamaño, que los clientes de vanilla muestran. Se rechaza un atributo que no tenga la base ni dé una meta de `goals`, o un valor fuera de su rango. |
 | `experience` | Lo que da cuando la mata un jugador, hasta 1.000.000 (por defecto, lo de la base). |
 | `name` | Cómo se llama cuando un cliente no tiene traducción para el tipo. |
@@ -260,7 +260,7 @@ Para el servidor sigue siendo su base y tiene el tamaño de la base, así que el
 
 La criatura los guarda por nombre en `calcite:data`, dentro de su NBT. `entity_nbt_merge` con `{"calcite:data":{"brutes:mood":2}}` cambia uno. Si un valor falta o no encaja con su códec, cuenta el valor por defecto. Se rechazan los códecs que necesitan los registros del servidor, como `item` y `text`.
 
-`data` y un `template` distinto de la base llegaron con la API 1.40.
+`data` y un `template` distinto de la base llegaron con la API 1.55.
 
 ### Aparición natural {#spawning-by-itself}
 
