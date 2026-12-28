@@ -495,7 +495,7 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 
 API 1.44 以降、予約済みのブロックの `"container_open"` には `pos` が含まれ、`reserved_by` に予約したプラグインの ID が入ります。すべてのハンドラーに空の読み取り専用インベントリが渡されます。`loot_action` を設定できるのは予約したプラグインだけです。保存済みのビューを再開するには `LOOT_ACTION_RESUME`（1）、このプレイヤーの戦利品を抽選するには `LOOT_ACTION_ROLL`（2）を指定します。要求を取り下げるには `LOOT_ACTION_NONE`（0）に戻します。
 
-2 回目の呼び出しは予約したプラグインだけに届きます。`loot_action` と `loot_result` はいずれも列挙型 `LootAction` です。2 回目は `loot_result` に承認された操作が入ります。読み取り専用インベントリはビューを再開する場合は空で、抽選した場合は新しい戦利品が入っています。ブロックのルートテーブルは残ります。プレイヤータスクで追跡対象の仮想メニューを開いてください。ほかのプラグインは仮想メニューを開く操作も `"container_open"` で拒否できます。この呼び出しには `pos` が含まれず、`loot_action` の設定も不要です。
+2 回目の呼び出しは予約したプラグインだけに届きます。`loot_action` と `loot_result` はいずれも列挙型 `LootAction` です。2 回目は `loot_result` に承認された操作が入ります。読み取り専用インベントリはビューを再開する場合は空で、抽選した場合は新しい戦利品が入っています。ブロックのルートテーブルは残ります。プレイヤータスクで追跡対象の仮想メニューを開いてください。予約したプラグインには、自分の予約メニューの `"container_open"` は届きません。メニューが開いたことを確認するには、`phase` が `opened` の `"virtual_menu"` を待ってください。ほかのプラグインは仮想メニューを開く操作も `"container_open"` で拒否できます。この呼び出しには `pos` が含まれず、`loot_action` の設定も不要です。
 
 既定では、予約したプラグインが追跡する取り出し専用の仮想メニュー（`take` が 0 以外で `put` が 0）のすべてがチェックの対象です。`inventory_track_virtual` に渡すキーで対象を絞るには、`plugin.toml` のトップレベルで `reserved_loot_view = 7` や `reserved_loot_view = [7, 9]` のように指定します。指定できるキーは 0 以上の整数で、1～32 個です。
 

@@ -495,7 +495,7 @@ The reservation covers matching chests and barrels with no stored stacks. Hopper
 
 Since API 1.44, `"container_open"` for a reserved block includes `pos` and the owner's ID in `reserved_by`. All handlers see an empty, read-only inventory. Only the owner can set `loot_action`. Choose `LOOT_ACTION_RESUME` (1) to reuse a saved view or `LOOT_ACTION_ROLL` (2) to roll loot for this player. Set `LOOT_ACTION_NONE` (0) to withdraw the request.
 
-Both `loot_action` and `loot_result` use the `LootAction` enum. Only the owner gets a second call, with the approved action in `loot_result`. Its read-only inventory is empty for a saved view or contains the new loot. The block keeps its table. Open a tracked virtual menu in a player task. Other plugins can still veto that menu's `"container_open"`, which omits `pos` and needs no `loot_action`.
+Both `loot_action` and `loot_result` use the `LootAction` enum. Only the owner gets a second call, with the approved action in `loot_result`. Its read-only inventory is empty for a saved view or contains the new loot. The block keeps its table. Open a tracked virtual menu in a player task. The owner never receives `"container_open"` for its own reserved menu. To confirm that the menu opened, wait for `"virtual_menu"` with `phase` set to `opened`. Other plugins can still veto that menu's `"container_open"`, which omits `pos` and needs no `loot_action`.
 
 By default, the withdrawal check covers all the owner's tracked take-only menus (`take` nonzero, `put` zero). To limit it to particular keys passed to `inventory_track_virtual`, set `reserved_loot_view = 7` or `reserved_loot_view = [7, 9]` at the top level of `plugin.toml`. You can specify 1 to 32 nonnegative integer keys.
 

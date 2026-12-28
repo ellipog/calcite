@@ -495,7 +495,7 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 
 从 API 1.44 起，对于预留的方块，`"container_open"` 提供 `pos`，并在 `reserved_by` 中标明预留容器的插件 ID。所有处理函数看到的都是空的只读物品栏。只有预留容器的插件可以设置 `loot_action`。要恢复已保存的视图，请指定 `LOOT_ACTION_RESUME`（1）。要为当前玩家抽取战利品，请指定 `LOOT_ACTION_ROLL`（2）。改回 `LOOT_ACTION_NONE`（0）即可撤回请求。
 
-只有预留容器的插件会收到第二次调用。`loot_action` 和 `loot_result` 都使用 `LootAction` 枚举。第二次调用通过 `loot_result` 告知已批准的操作。恢复视图时，只读物品栏为空。抽取战利品时，其中装有新抽取的物品。方块保留原有的战利品表。请在玩家任务中打开受跟踪的虚拟菜单。其他插件仍可通过 `"container_open"` 否决打开虚拟菜单。此次调用没有 `pos`，也无需设置 `loot_action`。
+只有预留容器的插件会收到第二次调用。`loot_action` 和 `loot_result` 都使用 `LootAction` 枚举。第二次调用通过 `loot_result` 告知已批准的操作。恢复视图时，只读物品栏为空。抽取战利品时，其中装有新抽取的物品。方块保留原有的战利品表。请在玩家任务中打开受跟踪的虚拟菜单。预留容器的插件不会收到自己打开的预留菜单的 `"container_open"` 事件。要确认菜单已打开，请等待 `phase` 为 `opened` 的 `"virtual_menu"` 事件。其他插件仍可通过 `"container_open"` 否决打开虚拟菜单。此次调用没有 `pos`，也无需设置 `loot_action`。
 
 默认情况下，该插件跟踪的所有只能取出物品的虚拟菜单（`take` 非零，`put` 为零）都会执行这项检查。要将检查范围限定为传给 `inventory_track_virtual` 的特定键，请在 `plugin.toml` 顶层设置 `reserved_loot_view = 7` 或 `reserved_loot_view = [7, 9]`。可指定 1 至 32 个非负整数键。
 

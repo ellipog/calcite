@@ -9614,8 +9614,11 @@ enum TestUndo {
     Timelines(Environment)
 }
 
+const LANDING_WAIT_TICKS: u8 = 80
+
 // Parked behind a delayed head. Closing a connection discards the whole tail.
 struct WaitingInput {
+    ticks: u8 = 0
     tail: Deque<Scheduled> = Deque<Scheduled>()
     bytes: usize = 0
 }
@@ -42913,7 +42916,7 @@ impl Network {
         return driver.host.inventory_events_actor_only(event)
     }
 
-    fn slot_event_with_inventory(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>, sent: bool, inventory: own List<Tag?>?, client: u64 = 0, owner: String? = none, target: (usize, i32)? = none, menu_view: VirtualMenu? = none, drop_slots: u64 = 0, live_inventory: bool = false, striker: Striker? = none) -> EventOutcome {
+    fn slot_event_with_inventory(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>, sent: bool, inventory: own List<Tag?>?, client: u64 = 0, owner: String? = none, target: (usize, i32)? = none, menu_view: VirtualMenu? = none, reserved_presentation: bool = false, drop_slots: u64 = 0, live_inventory: bool = false, striker: Striker? = none) -> EventOutcome {
         let missed = if fields.contains("reserved_by") { EventOutcome { cancelled: true } } else { missed_player_event(event) }
         let (raw, player_dim) = match self.connections[slot] {
             some(cx_cb_27956) => { let c = cx_cb_27956.value else panic("empty conn"); (plugin_player(c), c.player.dim) },
@@ -42987,7 +42990,7 @@ impl Network {
                 }
                 outcome = if let view = menu_view {
                     let menu_contents: Shared<List<Tag?>>? = if let contents = inventory { some(Shared(contents.copy())) } else { none }
-                    d.host.dispatch_virtual_menu(usize(view.owner), view.epoch, input, menu_contents)
+                    d.host.dispatch_virtual_menu(usize(view.owner), view.epoch, input, menu_contents, reserved_presentation)
                 } else if let id = owner {
                     if (event == EVENT_CONTAINER_OPEN or event == EVENT_INVENTORY_CLICK) and inventory != none {
                         d.host.dispatch_reserved(event, input, Shared(inventory!.copy()), id)
@@ -44036,6 +44039,10 @@ impl Network {
         return some(d.host.plugins[i].manifest.id.copy())
     }
 
+    fn reserved_presentation(self, view: VirtualMenu, phase: u32) -> bool {
+        return (phase == VIRTUAL_MENU_PHASE_OPENED or phase == VIRTUAL_MENU_PHASE_REJECTED) and self.reserved_view_owner(view) != none
+    }
+
     fn menu_owner_live(self, view: VirtualMenu) -> bool {
         let d = self.driver.value else return false
         return d.host.menu_owner_live(usize(view.owner), view.epoch)
@@ -44046,6 +44053,7 @@ impl Network {
     // players can move items in had in its slots as it closed, which only its owner has now.
     fn virtual_menu_gone(mut self, view: VirtualMenu, phase: u32, held: Shared<List<Tag?>>?) {
         let ok(input) = frame_event(menu_fields(view, phase)) else return
+        let presentation = self.reserved_presentation(view, phase)
         // So its handler can look the UUID up (CAL-3190). In the server scope it reads the players'
         // states too.
         let slots = self.by_joining()
@@ -44061,7 +44069,7 @@ impl Network {
             d.host.bindings.worlds = some(worlds)
             d.host.bindings.online = some(directory)
             d.host.bindings.profiles = some(profiles)
-            _ = d.host.dispatch_virtual_menu(usize(view.owner), view.epoch, input, held)
+            _ = d.host.dispatch_virtual_menu(usize(view.owner), view.epoch, input, held, presentation)
             d.host.bindings.profiles = previous_profiles
             d.host.bindings.online = previous_online
             d.host.bindings.worlds = previous_worlds
@@ -44109,7 +44117,8 @@ impl Network {
         // middle of replacing the old one, or recursively dispatch its open.
         let applying = self.applying_menus
         if click == none { self.applying_menus = true }
-        _ = self.slot_event_with_inventory(con.conn.slot(), EVENT_VIRTUAL_MENU, fields, click != none, inventory, menu_view: some(view))
+        let presentation = self.reserved_presentation(view, phase)
+        _ = self.slot_event_with_inventory(con.conn.slot(), EVENT_VIRTUAL_MENU, fields, click != none, inventory, menu_view: some(view), reserved_presentation: presentation)
         self.applying_menus = applying
         self.take_lent(mut con, true)
     }
@@ -130546,13 +130555,7 @@ impl Network {
         // Give the next turn to players who have not yet had one. All
         // deferred packets from a connection stay together in input order.
         while let s = served.pop_first() { pending.push_last(s) }
-        if not self.menu_wait.is_empty() or not waiting.is_empty() {
-            var keep = Map<u32, WaitingInput>()
-            for id in waiting {
-                keep.insert(id, self.menu_wait.remove(id) ?? WaitingInput())
-            }
-            self.menu_wait = keep
-        }
+        if not self.menu_wait.is_empty() or not waiting.is_empty() { self.keep_menu_wait(waiting) }
         if not pending.is_empty() { self.scheduled = pending }
         self.clear_waypoint_defaults()
         self.clear_player_sync()
@@ -130565,6 +130568,18 @@ impl Network {
             let elapsed = unsafe { Instant.now() }.nanos_since(at)
             println("audit-packets tick={self.ticks} total={elapsed} move_n={packet_count[0]} move={packet_work[0]} tick_end_n={packet_count[1]} tick_end={packet_work[1]} chat_n={packet_count[2]} chat={packet_work[2]} use_n={packet_count[3]} use={packet_work[3]} other_n={packet_count[4]} other={packet_work[4]}")
         }
+    }
+
+    // A landing can be queued behind a reserved click. Count consecutive
+    // waiting ticks, even as the head packet or the player's mount changes.
+    fn keep_menu_wait(mut self, waiting: Set<u32>) {
+        var keep = Map<u32, WaitingInput>()
+        for id in waiting {
+            var input = self.menu_wait.remove(id) ?? WaitingInput()
+            if input.ticks <= LANDING_WAIT_TICKS { input.ticks += 1 }
+            keep.insert(id, input)
+        }
+        self.menu_wait = keep
     }
 
     fn finish_packet_changes(mut self) {
@@ -153858,15 +153873,17 @@ impl Network {
         return true
     }
 
+    fn landing_queued(self, id: u32) -> bool {
+        return self.menu_wait.contains(id) and self.menu_wait[id].ticks <= LANDING_WAIT_TICKS
+    }
+
     // `tickPlayer`'s kick for floating (D420): a player whose client has them floating, not
     // dying nor asleep (D574), is kicked once they've floated longer than they'd fall,
     // `getMaximumFlyingTicks`, as vanilla logs, their connection closed; else they're not
     // floating, nor riding, `isPassenger` (CAL-179). Whether they were kicked.
     fn kick_floating(mut self, con: mut Connection) -> bool {
         if con.player.floating and con.player.sleeping == none and con.player.vehicle == none and con.player.entity_data.float(HEALTH) > 0.0f32 {
-            // A landing packet may be waiting behind a reserved menu click.
-            // Keep the count until the connection can move again.
-            if self.menu_wait.contains(con.conn.id()) { return false }
+            if self.landing_queued(con.conn.id()) { return false }
             con.player.floating_ticks += 1
             if con.player.floating_ticks > most_floating(con) {
                 let name = con.name.copy() ?? String()
@@ -153981,7 +153998,7 @@ impl Network {
         con.player.vehicle_first_good = at
         con.player.vehicle_last_good = at
         if con.player.vehicle_floating {
-            if self.menu_wait.contains(con.conn.id()) { return false }
+            if self.landing_queued(con.conn.id()) { return false }
             con.player.vehicle_floating_ticks += 1
             if con.player.vehicle_floating_ticks > most_floating_at(gravity) {
                 self.logs.push(Entry.warn("{player_name(con)} was kicked for floating a vehicle too long!"))
@@ -182763,13 +182780,56 @@ fn a_queued_landing_pauses_floating_without_resetting_it() {
     var c = server.take_conn(slot)!
     c.player.floating = true
     c.player.floating_ticks = 79
-    let id = c.conn.id()
-    server.menu_wait.insert(id, WaitingInput())
-    for _ in 0..4 { assert(not server.kick_floating(mut c)) }
+    var waiting = Set<u32>()
+    waiting.insert(c.conn.id())
+    for _ in 0..80 {
+        server.keep_menu_wait(waiting)
+        assert(not server.kick_floating(mut c))
+    }
     assert(c.player.floating_ticks == 79)
-    _ = server.menu_wait.remove(id)
+    server.keep_menu_wait(waiting)
     assert(not server.kick_floating(mut c))
-    assert(c.player.floating_ticks == 80)
+    assert(c.player.floating_ticks == 80, "a continuous queue cannot pause floating forever")
+    for _ in 0..256 { server.keep_menu_wait(waiting) }
+    assert(not server.landing_queued(c.conn.id()), "the counter cannot wrap")
+    server.keep_menu_wait(Set<u32>())
+    c.player.floating_ticks = 78
+    assert(not server.kick_floating(mut c))
+    assert(c.player.floating_ticks == 79)
+    server.keep_menu_wait(waiting)
+    assert(not server.kick_floating(mut c))
+    assert(c.player.floating_ticks == 79, "a new queue can hold a new landing")
+}
+
+@test
+fn a_queued_landing_shares_its_limit_with_the_vehicle() {
+    let (network, slot) = ticking_server(Net.new()!)
+    var server = network
+    var c = server.take_conn(slot)!
+    var waiting = Set<u32>()
+    waiting.insert(c.conn.id())
+    c.player.floating = true
+    for _ in 0..79 {
+        server.keep_menu_wait(waiting)
+        assert(not server.kick_floating(mut c))
+    }
+    var boat = Boat.placed(17, 155, 8.0, 64.0, 8.0, 0.0f32, String("minecraft:oak_boat"))
+    boat.body.passengers.push(c.player.entity_id)
+    var es = server.take_entities(0)
+    es.list.add_boat(boat)
+    server.put_entities(0, es)
+    c.player.vehicle = some(17)
+    c.player.vehicle_floating = true
+    c.player.vehicle_floating_ticks = 159
+    server.keep_menu_wait(waiting)
+    assert(not server.vehicle_tick(mut c))
+    assert(c.player.last_vehicle == some(17) and c.player.vehicle_first_good == (8.0, 64.0, 8.0))
+    assert(c.player.vehicle_floating_ticks == 159, "the boat's landing can also be queued")
+    server.keep_menu_wait(waiting)
+    assert(not server.vehicle_tick(mut c))
+    assert(c.player.vehicle_floating_ticks == 160, "mounting cannot start another pause")
+    server.keep_menu_wait(waiting)
+    assert(server.vehicle_tick(mut c), "normal vehicle floating limits apply again")
 }
 
 @test

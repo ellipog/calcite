@@ -14,7 +14,7 @@ import test.support.plugin_fixture.{build_plugin, fixture_runtimes, recorded_wit
 import world.pos.{BlockPos}
 
 const OWNER: str = #"
-import calcite.{AbiError, BlockPos, EVENT_FLAG_WRITABLE, Inventory, LOG_LEVEL_INFO, LOOT_ACTION_NONE, LOOT_ACTION_RESUME, LOOT_ACTION_ROLL, Player, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED, VIRTUAL_MENU_PHASE_CLICK}
+import calcite.{AbiError, BlockPos, EVENT_FLAG_WRITABLE, Inventory, LOG_LEVEL_INFO, LOOT_ACTION_NONE, LOOT_ACTION_RESUME, LOOT_ACTION_ROLL, Player, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MENU_PHASE_REJECTED}
 import calcite.attrs.{on, plugin, task}
 import calcite.kit.{Event, TaskOn, from_bytes, to_bytes}
 import std.nbt.{Tag, parse_snbt}
@@ -32,7 +32,11 @@ pub fn request(ctx: RegionCtx, e: Event) ! AbiError {
     let writable = (try ctx.event_flags()) & EVENT_FLAG_WRITABLE != 0
     let deciding = e.fields.contains("reserved_by") and e.fields.contains("pos") and not e.fields.contains("loot_result")
     if writable != deciding { fail AbiError { code: -1 } }
-    let pos = e.get<BlockPos>("pos") else return
+    // The owner learns about its own reserved menu from virtual_menu only.
+    let pos = e.get<BlockPos>("pos") else {
+        if e.fields.contains("reserved_by") { fail AbiError { code: -1 } }
+        return
+    }
     let Tag.String(owner) = e.fields.find("reserved_by") else return
     if owner != "treasure" { fail AbiError { code: -1 } }
     let raw = e.get<u64>("inventory") else fail AbiError { code: -1 }
@@ -97,7 +101,10 @@ pub fn approve(ctx: RegionCtx, e: Event) ! AbiError {
 
 @on("virtual_menu")
 pub fn changed(ctx: RegionCtx, e: Event) ! AbiError {
-    if e.get<u32>("phase") == some(VIRTUAL_MENU_PHASE_CLICK) { try ctx.log(LOG_LEVEL_INFO, "moved") }
+    let phase = e.get<u32>("phase")
+    if phase == some(VIRTUAL_MENU_PHASE_OPENED) { try ctx.log(LOG_LEVEL_INFO, "opened") }
+    if phase == some(VIRTUAL_MENU_PHASE_REJECTED) { try ctx.log(LOG_LEVEL_INFO, "rejected") }
+    if phase == some(VIRTUAL_MENU_PHASE_CLICK) { try ctx.log(LOG_LEVEL_INFO, "moved") }
 }
 "#
 
@@ -116,11 +123,15 @@ pub struct Watch {
 @on("container_open", priority: Priority.Late)
 pub fn check_open(ctx: RegionCtx, e: Event) ! AbiError {
     if (try ctx.event_flags()) & EVENT_FLAG_WRITABLE != 0 { fail AbiError { code: -1 } }
-    let pos = e.get<BlockPos>("pos") else return
     if not e.fields.contains("reserved_by") { return }
     if e.get<i32>("loot_result") != none { fail AbiError { code: -1 } }
-    // This guard did not opt in. The initial open still has both players.
     let p = e.player("player") else fail AbiError { code: -1 }
+    let pos = e.get<BlockPos>("pos") else {
+        try ctx.log(LOG_LEVEL_INFO, "menu guard")
+        if (try ctx.player_name(p)) == "Veto" { try Event.cancel(ctx, true) }
+        return
+    }
+    // This guard did not opt in. The initial open still has both players.
     if (try ctx.player_name(p)) == "Robin" and (try ctx.server_players()).len() < 2 { fail AbiError { code: -1 } }
     var edit = e.copy()
     let err(denied) = edit.set(ctx, "loot_action", 1i32) else fail AbiError { code: -1 }
@@ -186,7 +197,7 @@ fn simultaneous(rig: mut Rig) {
     }
     rig.settle()
     rig.tick_n(5)
-    expect(mut rig, ["asked", "guard", "result 2", "asked", "guard", "result 2"])
+    expect(mut rig, ["asked", "guard", "result 2", "asked", "guard", "result 2", "menu guard", "opened", "menu guard", "opened"])
     let old = rig.clients[b].state_id
     for at in [a, b] {
         let id = rig.clients[at].container
@@ -258,22 +269,26 @@ fn late_views(dir: String) {
     }
     let a = rig.join("Ada")
     let b = rig.join("Ben")
-    for name in ["Ada", "Ben"] {
+    let veto = rig.join("Veto")
+    for name in ["Ada", "Ben", "Veto"] {
         rig.console("gamemode survival {name}")
         rig.console("tp {name} 0.5 -60 0.5")
     }
-    for at in [a, b] { rig.accept_pending(at) }
+    for at in [a, b, veto] { rig.accept_pending(at) }
     rig.tick_n(3)
     rig.console(#"setblock 2 -60 0 chest{LootTable:'minecraft:chests/simple_dungeon',LootTableSeed:17L}"#)
-    for at in [a, b] {
+    for at in [a, b, veto] {
         rig.send(at, use_on(BlockPos { x: 2, y: -60, z: 0 }, 1))
     }
     rig.tick()
-    expect(mut rig, ["asked", "guard", "result 2", "asked", "guard", "result 2"])
+    expect(mut rig, ["asked", "guard", "result 2", "asked", "guard", "result 2", "asked", "guard", "result 2"])
     late(mut rig)
     assert(rig.clients[a].container == 0 and rig.clients[b].container == 0, "the tasks should wait for room at first")
     for _ in 0..4 { late(mut rig) }
     for at in [a, b] { assert(rig.clients[at].container > 0, "a late tick starved the menu task") }
+
+    assert(rig.clients[veto].container == 0)
+    expect(mut rig, ["menu guard", "opened", "menu guard", "opened", "menu guard", "rejected"])
 
     // Leave Ada in the air, with the landing submitted after the click.
     for _ in 0..2 {
@@ -351,6 +366,10 @@ fn check_views(dir: String) {
         assert(table.contains("simple_dungeon"), table)
         var want: List<String> = ["asked", if z == 2 { String("failed container_open") } else { String("guard") }]
         if z == -1 or z == 0 { want.push(if z < 0 { String("result 1") } else { String("result 2") }) }
+        if z == 0 {
+            want.push(String("menu guard"))
+            want.push(String("opened"))
+        }
         expect(mut rig, want)
     }
     let id = rig.clients[at].container
@@ -379,6 +398,18 @@ fn check_views(dir: String) {
     }
     simultaneous(mut rig)
 
+    // A guard can veto just the menu, after the block request succeeded.
+    let guest = rig.join("Veto")
+    rig.console("gamemode survival Veto")
+    rig.console("tp Veto 0.5 -60 0.5")
+    rig.accept_pending(guest)
+    rig.tick_n(3)
+    let pos = BlockPos { x: 2, y: -60, z: 0 }
+    rig.send(guest, use_on(pos, 1))
+    rig.tick_n(4)
+    expect(mut rig, ["asked", "guard", "result 2", "menu guard", "rejected"])
+    assert(rig.clients[guest].container == 0)
+
     // A different plugin already disabled before this event has no vote.
     // A disabled owner, however, cannot authorize any more withdrawals.
     for (who, slot) in [("watch", 1), ("treasure", 3)] {
@@ -393,6 +424,11 @@ fn check_views(dir: String) {
         let bag = answer(mut rig, "data get entity Steve Inventory")
         if who == "watch" {
             expect(mut rig, ["prepare", "moved"])
+            // Without any other listener the owner sees the same phases.
+            rig.send(guest, use_on(pos, 2))
+            rig.tick_n(4)
+            expect(mut rig, ["asked", "result 2", "opened"])
+            assert(rig.clients[guest].container > 0)
         } else {
             expect(mut rig, [])
         }

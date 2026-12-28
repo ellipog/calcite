@@ -7609,11 +7609,14 @@ impl PluginHost {
 
     /// Deliver a notification after the originating call has returned. The slot snapshot is
     /// read-only and, like other inventory event handles, expires when the handler returns.
-    pub fn dispatch_virtual_menu(mut self, owner: usize, epoch: u64, input: List<u8>, slots: Shared<List<Tag?>>?) -> EventOutcome {
+    pub fn dispatch_virtual_menu(mut self, owner: usize, epoch: u64, input: List<u8>, slots: Shared<List<Tag?>>?, reserved_presentation: bool) -> EventOutcome {
         if self.bindings.event != none or self.bindings.menu_owner != none or self.bindings.service_ctx != 0 or not self.menu_owner_live(owner, epoch) {
             return EventOutcome { skipped: true }
         }
-        return self.dispatch_without_tape(EVENT_VIRTUAL_MENU, SCOPE_REGION, input, none, false, slots, only: some(owner))
+        // An overdue task may have just opened the menu past the tick cutoff.
+        // Let its owner learn the result on the plugin's own remaining budget.
+        var tape = LiveInputs {}
+        return self.dispatch(EVENT_VIRTUAL_MENU, SCOPE_REGION, input, none, false, slots, mut tape, none, only: some(owner), reserved_presentation: reserved_presentation)
     }
 
     /// Whether an enabled plugin subscribes to the built-in event `event`.
@@ -7807,7 +7810,7 @@ impl PluginHost {
         return self.dispatch(event, scope, input, original, cancellable, inventory, mut tape, none, fixed, cancelled, only, entity, notice, live_inventory, retry)
     }
 
-    fn dispatch<T: IoTape>(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, tape: mut T, chunk: (String, i32, i32)?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none, notice: PluginNotice? = none, live_inventory: bool = false, retry: u32? = none) -> EventOutcome {
+    fn dispatch<T: IoTape>(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, tape: mut T, chunk: (String, i32, i32)?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none, notice: PluginNotice? = none, live_inventory: bool = false, retry: u32? = none, reserved_presentation: bool = false) -> EventOutcome {
         var outcome = EventOutcome { cancelled: cancelled }
         if not self.hooks.has(event) { return outcome }
         let info = event_info(event) else return outcome
@@ -7826,18 +7829,22 @@ impl PluginHost {
         let once = event == EVENT_SERVER_STARTED or event == EVENT_SERVER_STOPPING
         let load_call = once or (if let n = notice { n.loading } else { false })
         let budget = if load_call { Budget.Load } else if self.client == 0 { Budget.Tick } else if lifecycle { Budget.Packet } else { Budget.Client }
-        let tick_limited = not load_call and event != EVENT_PLAYER_JOIN and event != EVENT_HOT_RESTART_ADOPT
+        let tick_limited = not load_call and not reserved_presentation and event != EVENT_PLAYER_JOIN and event != EVENT_HOT_RESTART_ADOPT
         // These events have a single editable field, the owner's decision.
         // An ordinary inventory, a result and the virtual open reporting it
         // have no decision to edit. Cancellation is independent of approval.
         let loot_event = event == EVENT_CONTAINER_OPEN or event == EVENT_INVENTORY_CLICK
         var reserved = false
         var approver: String? = none
+        var presenter: String? = none
         if loot_event and self.loot_rules != none {
             let fields = compound_of(input)
             if let Tag.Str(owner) = fields.find("reserved_by") {
                 reserved = true
-                if event == EVENT_INVENTORY_CLICK or (fields.contains("pos") and not fields.contains("loot_result")) {
+                if event == EVENT_CONTAINER_OPEN and not fields.contains("pos") {
+                    // Other plugins can veto the menu. Its owner gets virtual_menu instead.
+                    presenter = some(owner.copy())
+                } else if not fields.contains("loot_result") {
                     approver = some(owner.copy())
                 }
             }
@@ -7854,7 +7861,10 @@ impl PluginHost {
                 // Disabled plugins still occupy their subscription slots. Only a
                 // live guard can miss the decision below. Ownership survives a
                 // disable and an absent owner cannot grant a reservation.
-                if reserved and not self.plugins[plugin].enabled { continue }
+                if reserved {
+                    if not self.plugins[plugin].enabled { continue }
+                    if let id = presenter { if self.plugins[plugin].manifest.id == id { continue } }
+                }
                 // Its plugin is disabled, and it said breaks go on without it (CAL-3444).
                 if mining_check(event) and not self.plugins[plugin].enabled and not mining_guard(mask & (bit | (bit << SPARED_SHIFT))) { continue }
                 // A tick ends once for the whole server, not once for each region (CAL-2839).
