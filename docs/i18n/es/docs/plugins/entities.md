@@ -177,7 +177,7 @@ pub struct Brute {
 | `name` | Cómo se llama cuando un cliente no tiene traducción para el tipo. |
 | `goals` | Lo que hace: `'base'` (por defecto), `'none'` o una [lista de metas](#goals-of-its-own). |
 | `sounds` | Cómo suena: `ambient`, `hurt`, `death` y `step`, cada uno el ID de un sonido o `'none'` (por defecto, los de la base), y `ambient_interval`, cuántos ticks calla como mínimo tras un sonido ambiental. Un ID que no sea `minecraft:` lo oyen los jugadores cuyo paquete de recursos lo tenga. Desde la API 1.51. |
-| `spawns` | Dónde [aparece por sí sola](#spawning-by-itself) (por defecto, en ningún sitio). Desde la API 1.52. |
+| `spawns` | Dónde [aparece por sí sola](#spawning-by-itself) (por defecto, en ningún sitio). Desde la API 1.53. |
 
 Además de `mob`, un tipo así admite `callbacks` (solo `interact`), `category`, `summonable` y los mismos `template`, `width`, `height` y `eye_height` de la base. Registrarlo con otra clave, también dentro de `mob`, devuelve `bad_argument`.
 
@@ -255,7 +255,7 @@ pub struct Boar {
 - **Su `category`** decide cada cuánto se intenta. Un `monster` puede aparecer en cualquier tick, mientras que un `creature` aparece en los chunks nuevos y después cada 400 ticks. Nada de `misc`, la del gólem de hierro, aparece por sí solo, así que un tipo hecho sobre él necesita otra `category`. Si no es la de su base, también decide si se queda: un `creature` permanece y cualquier otra desaparece cuando no hay ningún jugador cerca.
 - **Las estructuras** con criaturas propias, como una fortaleza del Nether, solo reciben esas.
 
-Un tipo enumera 32 entradas como máximo. Si un valor está fuera de su rango o el tipo no es `summonable`, no se registra: `bad_argument`. `spawns` llegó con la API 1.52.
+Un tipo enumera 32 entradas como máximo. Si un valor está fuera de su rango o el tipo no es `summonable`, no se registra: `bad_argument`. `spawns` llegó con la API 1.53.
 
 ### Huevos generadores y generadores {#spawn-eggs-and-spawners}
 

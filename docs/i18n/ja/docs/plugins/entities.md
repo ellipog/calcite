@@ -177,7 +177,7 @@ pub struct Brute {
 | `name` | クライアントにその種類の翻訳がないときの呼び名。 |
 | `goals` | 行動の内容。`'base'`（既定）、`'none'`、または[ゴールのリスト](#goals-of-its-own)。 |
 | `sounds` | 音。`ambient`、`hurt`、`death`、`step` にそれぞれ音の ID か `'none'`（既定はもとのモブの音）、`ambient_interval` に環境音のあと静かにしている最短のティック数を指定します。`minecraft:` 以外の ID は、その音をリソースパックに持つプレイヤーに聞こえます。API 1.51 以降。 |
-| `spawns` | [自然に現れる](#spawning-by-itself)場所（既定ではどこにも現れません）。API 1.52 以降。 |
+| `spawns` | [自然に現れる](#spawning-by-itself)場所（既定ではどこにも現れません）。API 1.53 以降。 |
 
 `mob` のほかに指定できるのは、`callbacks`（`interact` のみ）、`category`、`summonable` と、もとのモブと同じ値の `template`、`width`、`height`、`eye_height` です。ほかのキーがあると（`mob` の中でも）、登録は `bad_argument` を返します。
 
@@ -255,7 +255,7 @@ pub struct Boar {
 - **`category`** によって試される頻度が決まります。`monster` は毎ティック現れることがあり、`creature` は新しいチャンクと、その後は 400 ティックごとに現れます。アイアンゴーレムの `misc` では何も自然に現れないため、それをもとにしたタイプには別の `category` が必要です。もとのモブと異なる場合は、残るかどうかも決まります。`creature` は残り、それ以外は近くにプレイヤーがいないと消えます。
 - **独自のモブを持つ構造物**、たとえばネザー要塞には、そのモブだけが現れます。
 
-1 つのタイプに指定できるのは 32 項目までです。値が範囲外のタイプや `summonable` でないタイプは登録されず、`bad_argument` になります。`spawns` は API 1.52 で追加されました。
+1 つのタイプに指定できるのは 32 項目までです。値が範囲外のタイプや `summonable` でないタイプは登録されず、`bad_argument` になります。`spawns` は API 1.53 で追加されました。
 
 ### スポーンエッグとスポナー {#spawn-eggs-and-spawners}
 
