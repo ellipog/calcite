@@ -1,0 +1,128 @@
+/// Stacks made before a plugin lowered its item's limits stay whole: in a box as it's placed or
+/// destroyed, in a bundle, in a hopper and a hopper minecart, and on a shelf (D2770).
+module test.reloadable_stacks
+
+import nbt.snbt.{parse}
+import plugin.abi_v1.{REGISTRY_ITEM, STATUS_OK}
+import plugin.registries.{PluginRegistries}
+import protocol.wire.{Writer}
+import world.blocks.{STATE_COUNT}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, answer, click_slot, load_vanilla_data, named, one_player, stopped, use_on, with_registries}
+import world.menu.{PICKUP}
+import world.pos.{BlockPos}
+
+// How many of `item` the slots in `where` hold.
+fn held(rig: mut Rig, where: str, item: str) -> i32 {
+    let reply = answer(mut rig, "execute if items {where} {item}")
+    let at = reply.find("Count: ") else return 0
+    let count = i32.parse(reply[at + 7..].trim()) else panic("no count in {reply}")
+    return count
+}
+
+fn total(rig: mut Rig, where: str, item: str, count: i32) {
+    let got = held(mut rig, where, item)
+    assert(got == count, "{where} holds {got} of {item}, not {count}")
+}
+
+// `stack` in the player's hand as a saved one is read, which a command's own isn't.
+fn hold(rig: mut Rig, stack: String) {
+    rig.console("setblock 8 -60 8 minecraft:air")
+    rig.console("setblock 8 -60 8 minecraft:chest\{Items:[{stack}]\}")
+    rig.console("item replace entity Tester weapon.mainhand from block 8 -60 8 container.0")
+    rig.tick()
+}
+
+// `use_on` clicks the top. A shelf only takes a click on its front, here the north.
+fn use_front(pos: BlockPos, sequence: i32) -> List<u8> {
+    var w = Writer.new()
+    w.varint(0)
+    w.i64(pos.pack())
+    w.varint(2)
+    w.f32(0.5f32)
+    w.f32(0.5f32)
+    w.f32(0.0f32)
+    w.bool(false)
+    w.bool(false)
+    w.varint(sequence)
+    return named("use_item_on", w)
+}
+
+fn click(rig: mut Rig, at: usize, slot: i16, button: i8) {
+    let state = rig.clients[at].state_id
+    rig.send(at, click_slot(0, state, slot, button, PICKUP))
+    rig.tick()
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    var custom = PluginRegistries.of(v.registries.value, STATE_COUNT)
+    for (name, definition) in [("token", "\{base:'minecraft:stick',reloadable:1b,max_stack:4\}"), ("pick", "\{base:'minecraft:iron_pickaxe',reloadable:1b,max_stack:1,components:\{max_damage:50\}\}")] {
+        var bytes = List<u8>()
+        parse(definition)!.write_any(mut bytes)!
+        let (status, _) = custom.register(7, "testmod", REGISTRY_ITEM, "testmod:{name}", bytes)
+        assert(status == STATUS_OK, "register {name}: {status}")
+    }
+    custom.freeze()
+    let registries = custom.with_items(v.registries.copy())!
+    let (server, at) = one_player(with_registries(v, registries.value.copy()), RsaKey.generate(1024), "reloadable_stacks", "Tester", true)
+    var rig = server
+    rig.console("gamemode survival Tester")
+    rig.console("tp Tester 0.5 -60 0.5")
+    rig.accept_pending(at)
+    let box = "\{Slot:0b,id:\"minecraft:shulker_box\",count:1,components:\{\"minecraft:container\":[\{slot:0,item:\{id:\"testmod:token\",count:40\}\},\{slot:1,item:\{id:\"testmod:pick\",count:1,components:\{\"minecraft:damage\":60\}\}\}]\}\}"
+
+    // A command still makes no more than the limit.
+    rig.console("item replace entity Tester hotbar.5 with testmod:token 40")
+    total(mut rig, "entity Tester hotbar.5", "testmod:token", 0)
+
+    // A placed box has all it held, and the one that's worn past its new limit.
+    hold(mut rig, String(box))
+    rig.send(at, use_on(BlockPos { x: 0, y: -61, z: 2 }, 1))
+    rig.tick()
+    total(mut rig, "block 0 -60 2 container.*", "testmod:token", 40)
+    total(mut rig, "block 0 -60 2 container.*", "testmod:pick", 1)
+    rig.console("setblock 0 -60 2 minecraft:air")
+
+    // One destroyed as an item drops all it held.
+    rig.console("summon minecraft:item 6.5 -60 6.5 \{PickupDelay:32767,Item:{box.replace("Slot:0b,", "")}\}")
+    rig.tick()
+    rig.console("damage @e[type=minecraft:item,limit=1] 100 minecraft:generic")
+    rig.tick()
+    total(mut rig, "entity @e[type=minecraft:item] contents", "testmod:token", 40)
+    total(mut rig, "entity @e[type=minecraft:item] contents", "testmod:pick", 1)
+    rig.console("kill @e[type=minecraft:item]")
+
+    // A bundle gives a slot what fits and keeps the rest.
+    hold(mut rig, "\{Slot:0b,id:\"minecraft:bundle\",count:1,components:\{\"minecraft:bundle_contents\":[\{id:\"minecraft:dirt\",count:2\},\{id:\"testmod:token\",count:40\}]\}\}")
+    click(mut rig, at, 36i16, 0i8)
+    click(mut rig, at, 37i16, 1i8)
+    click(mut rig, at, 38i16, 1i8)
+    click(mut rig, at, 36i16, 0i8)
+    total(mut rig, "entity Tester hotbar.1", "minecraft:dirt", 2)
+    total(mut rig, "entity Tester hotbar.2", "testmod:token", 4)
+    let left = answer(mut rig, "data get entity Tester SelectedItem")
+    assert(left.contains("count: 36") and not left.contains("minecraft:dirt"), "the bundle is {left}")
+    rig.console("clear Tester")
+
+    // A hopper and a hopper minecart fill their five slots and leave the rest where it lay.
+    for (block, thing, slots) in [("minecraft:hopper", "", "block 6 -60 6 container.*"), ("minecraft:air", "summon minecraft:hopper_minecart 6.5 -60 6.5", "entity @e[type=minecraft:hopper_minecart] container.*")] {
+        rig.console("setblock 6 -60 6 {block}")
+        if thing != "" { rig.console(String(thing)) }
+        rig.console("summon minecraft:item 6.5 -59.2 6.5 \{PickupDelay:32767,Item:\{id:\"testmod:token\",count:40\}\}")
+        rig.tick_n(60)
+        total(mut rig, slots, "testmod:token", 20)
+        total(mut rig, "entity @e[type=minecraft:item] contents", "testmod:token", 20)
+        rig.console("kill @e[type=minecraft:item]")
+    }
+
+    // A shelf takes the hand's whole stack.
+    rig.console("setblock 0 -60 2 minecraft:oak_shelf[facing=north,powered=false]")
+    hold(mut rig, "\{Slot:0b,id:\"testmod:token\",count:40\}")
+    rig.send(at, use_front(BlockPos { x: 0, y: -60, z: 2 }, 2))
+    rig.tick()
+    total(mut rig, "block 0 -60 2 container.*", "testmod:token", 40)
+    total(mut rig, "entity Tester weapon.mainhand", "testmod:token", 0)
+    stopped(mut rig)
+    println("ok")
+}
