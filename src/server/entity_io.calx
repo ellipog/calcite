@@ -875,19 +875,34 @@ impl EntityIoState {
     // goes a region at a time, so that what players wait for is read in between.
     fn goes_together(self, ask: Ask) -> bool {
         let Ask.Sync(_) = ask else return false
-        return self.inbox_reads + self.deferred_reads == 0 and not self.deterministic_saves and self.storage.syncs_together()
+        return self.inbox_reads + self.deferred_reads == 0 and not self.deterministic_saves and not self.keeps and self.storage.syncs_together()
     }
 
-    // As `write_one_region`, of up to `SYNCS_AT_ONCE` regions, so a read that comes waits about as long.
+    // As `write_one_region`, of up to `SYNCS_AT_ONCE` regions, so a read that comes waits about as long. Where
+    // one can't be written, each is written again by itself: a store fails all it was handed at once, and the
+    // others are saved and only that one's chunks reported, as when they go one after another.
     fn write_regions(mut self) -> bool {
         if not self.journal_pending() { return false }
-        var batch = List<PendingEntityWrite>()
+        var regions = List<List<PendingEntityWrite>>()
+        var encoded = List<(ChunkPos, List<u8>?)>()
+        var times = List<(ChunkPos, Instant)>()
         for _ in 0..SYNCS_AT_ONCE {
             let region = self.writes.take_ready_region(true, self.gated, self.durable)
             if region.is_empty() { break }
-            batch.extend(region)
+            encoded.extend(self.encoded(region))
+            times.extend(times_of(region))
+            regions.push(region)
         }
-        if not batch.is_empty() { self.flush_batch(batch) }
+        if regions.is_empty() { return true }
+        var logged = List<Entry>()
+        let second = i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000).max(self.past_from)
+        if self.storage.write(encoded, second, mut logged, times).all_written() {
+            for (pos, _) in encoded { self.failed_writes.remove(chunk_key(pos.x, pos.z)) }
+            self.tell(logged)
+            return true
+        }
+        regions.reverse()
+        while let region = regions.pop() { self.flush_batch(region) }
         return true
     }
 
