@@ -95,6 +95,8 @@ const MOST_TEXT: usize = 65536
 const MOST_Y: f64 = 20000000.0
 // The most lines a hologram may have.
 const MOST_LINES: usize = 256
+// More bytes than an update of a place and a rotation takes, 60.
+const MOST_STEP: usize = 64
 
 /// The poses a fake entity may take, as `Pose`'s names, in its order.
 pub fn pose_names() -> List<str> {
@@ -168,6 +170,41 @@ pub struct FakeEntity {
     pub camera: bool = false
 }
 
+/// Where a fake entity is and which way it faces.
+pub struct FakePlace {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32
+    pub pitch: f32
+}
+
+/// An update that gives a fake entity's place or rotation alone, as nearly all of a moving one's do:
+/// none for what it doesn't give.
+pub struct Step {
+    pub pos: (f64, f64, f64)? = none
+    pub rotation: (f32, f32)? = none
+}
+
+impl FakeEntity {
+    pub fn place(self) -> FakePlace {
+        return FakePlace { x: self.x, y: self.y, z: self.z, yaw: self.yaw, pitch: self.pitch }
+    }
+
+    // Moves and turns it as `step` says. It takes as many bytes as before, as numbers do.
+    fn take_step(mut self, step: Step) {
+        if let (x, y, z) = step.pos {
+            self.x = x
+            self.y = y
+            self.z = z
+        }
+        if let (yaw, pitch) = step.rotation {
+            self.yaw = yaw
+            self.pitch = pitch
+        }
+    }
+}
+
 /// A block shown in place of the real one, with its state's ID as `block_get` gives it.
 pub struct FakeBlock {
     pub x: i32
@@ -235,7 +272,10 @@ pub struct Live {
 /// A change a call made, staged with it.
 pub enum Staged {
     Create(u64, u32, Spec)
-    Update(u64, Spec)
+    /// The object's new spec, and what the call gave of a fake entity's place, none for all of it:
+    /// the rest stays where it is by the time it's kept, as another call may have moved it since.
+    Update(u64, Spec, Step?)
+    Move(u64, Step)
     Show(u64, Uuid)
     Hide(u64, Uuid)
     Destroy(u64)
@@ -247,6 +287,8 @@ pub enum VirtualOp {
     Show(u64, Uuid, Spec)
     Hide(u64, Uuid)
     Change(u64, Spec, List<Uuid>)
+    /// A fake entity only moved or turned: where it is now, for everyone it's shown to.
+    Move(u64, FakePlace)
     Gone(u64, List<Uuid>)
 }
 
@@ -313,6 +355,12 @@ pub fn read_spec(kind: u32, bytes: List<u8>, states: u32, before: Spec?) -> Spec
 /// `read_spec`, with the items' `codecs` for the stacks a dialog shows and a fake entity holds
 /// and wears: `wrong_phase` for one without them.
 pub fn read_spec_with(kind: u32, bytes: List<u8>, states: u32, before: Spec?, codecs: Shared<ItemCodecs>?) -> Spec ! i32 {
+    var given = Step {}
+    return try read_spec_given(kind, bytes, states, before, codecs, mut given)
+}
+
+/// `read_spec_with`, noting in `given` what the spec gives itself of a fake entity's place.
+pub fn read_spec_given(kind: u32, bytes: List<u8>, states: u32, before: Spec?, codecs: Shared<ItemCodecs>?, given: mut Step) -> Spec ! i32 {
     if kind != VIRTUAL_KIND_FAKE_BLOCK and kind != VIRTUAL_KIND_FAKE_ENTITY and kind != VIRTUAL_KIND_HOLOGRAM and kind != VIRTUAL_KIND_CAMERA and kind != VIRTUAL_KIND_WORLD_BORDER and kind != VIRTUAL_KIND_DIALOG and not hud_kind(kind) { fail STATUS_UNSUPPORTED }
     if bytes.len() > MAX_SPEC { fail STATUS_BAD_ARGUMENT }
     var at: usize = 0
@@ -360,7 +408,14 @@ pub fn read_spec_with(kind: u32, bytes: List<u8>, states: u32, before: Spec?, co
         }
         return Spec { world: String(), blocks: [], border: some(b) }
     }
-    if kind != VIRTUAL_KIND_FAKE_BLOCK { return try read_entity_spec(kind, m, before, false, codecs) }
+    if kind != VIRTUAL_KIND_FAKE_BLOCK {
+        let spec = try read_entity_spec(kind, m, before, false, codecs)
+        if let e = spec.entity {
+            if tag_at(m, "pos") != none { given.pos = some((e.x, e.y, e.z)) }
+            if tag_at(m, "rotation") != none { given.rotation = some((e.yaw, e.pitch)) }
+        }
+        return spec
+    }
     for (key, _) in m {
         if key != "world" and key != "blocks" { fail STATUS_BAD_ARGUMENT }
     }
@@ -400,6 +455,50 @@ pub fn fake_entity_type(name: String) -> (String, i32, i32)? {
         }
     }
     return none
+}
+
+/// The step an update's `bytes` hold where they give a fake entity's place or rotation alone, so it
+/// needn't be read over the whole of what it was. None for anything else, a wrong one too, which
+/// `read_spec_with` reads or refuses.
+pub fn read_step(bytes: List<u8>) -> Step? {
+    // No longer than both can be, so a big spec isn't decoded twice.
+    if bytes.len() > MOST_STEP { return none }
+    var at: usize = 0
+    let tag = match decode_any(bytes, mut at) {
+        ok(t) => t,
+        err(_) => return none,
+    }
+    let Tag.Compound(m) = tag else return none
+    if at != bytes.len() or m.is_empty() { return none }
+    var step = Step {}
+    for (key, value) in m {
+        if key == "pos" {
+            match read_pos(value) {
+                ok(p) => step.pos = some(p),
+                err(_) => return none,
+            }
+        } else if key == "rotation" {
+            match read_rotation(value) {
+                ok(r) => step.rotation = some(r),
+                err(_) => return none,
+            }
+        } else {
+            return none
+        }
+    }
+    return some(step)
+}
+
+// A fake entity's place, in the world's bounds.
+fn read_pos(t: Tag) -> (f64, f64, f64) ! i32 {
+    let p = try finite_doubles(t, 3)
+    if p[0] < f64(-EDGE) or p[0] >= f64(EDGE) or p[2] < f64(-EDGE) or p[2] >= f64(EDGE) or p[1] < 0.0 - MOST_Y or p[1] > MOST_Y { fail STATUS_BAD_ARGUMENT }
+    return (p[0], p[1], p[2])
+}
+
+fn read_rotation(t: Tag) -> (f32, f32) ! i32 {
+    let r = try finite_floats(t, 2)
+    return (r[0], r[1])
 }
 
 fn finite_doubles(t: Tag, n: usize) -> List<f64> ! i32 {
@@ -557,22 +656,12 @@ fn read_entity_spec(kind: u32, m: LinkedMap<String, Tag>, before: Spec?, carried
         },
     }
     match tag_at(m, "pos") {
-        some(t) => {
-            let p = try finite_doubles(t, 3)
-            if p[0] < f64(-EDGE) or p[0] >= f64(EDGE) or p[2] < f64(-EDGE) or p[2] >= f64(EDGE) or p[1] < 0.0 - MOST_Y or p[1] > MOST_Y { fail STATUS_BAD_ARGUMENT }
-            e.x = p[0]
-            e.y = p[1]
-            e.z = p[2]
-        },
+        some(t) => e.take_step(Step { pos: some(try read_pos(t)) }),
         none => {
             if first { fail STATUS_BAD_ARGUMENT }
         },
     }
-    if let t = tag_at(m, "rotation") {
-        let r = try finite_floats(t, 2)
-        e.yaw = r[0]
-        e.pitch = r[1]
-    }
+    if let t = tag_at(m, "rotation") { e.take_step(Step { rotation: some(try read_rotation(t)) }) }
     // The type's own range is the most a spec may give.
     let (_, _, most) = fake_entity_type(e.type_name) else fail STATUS_BAD_ARGUMENT
     match tag_at(m, "range") {
@@ -763,6 +852,8 @@ pub struct Draft {
     // The spec of each object it made or changed, and the kind of each it made.
     specs: Map<u64, Spec> = Map<u64, Spec>()
     kinds: Map<u64, u32> = Map<u64, u32>()
+    // How each fake entity it only moved has moved, laid over its live spec.
+    steps: Map<u64, Step> = Map<u64, Step>()
     // Who sees each object it showed or hid, or made.
     viewers: Map<u64, List<Uuid>> = Map<u64, List<Uuid>>()
     gone: Set<u64> = Set<u64>()
@@ -1029,14 +1120,42 @@ impl VirtualTable {
         let kind = draft.kinds.get(id) ?? live_kind
         if let s = draft.specs.find(id) { return (kind, s.copy()) }
         let o = self.live.find(id) else fail STATUS_STALE_HANDLE
-        return (kind, o.spec.copy())
+        var spec = o.spec.copy()
+        if let step = draft.steps.get(id) {
+            if let e = mut spec.entity { e.take_step(step) }
+        }
+        return (kind, spec)
+    }
+
+    /// The world of `plugin`'s object `id` where it's a fake entity, which a step may move, as its
+    /// call with `draft` sees it: `bad_handle` or `stale_handle` as for any call on it.
+    pub fn entity_world(self, plugin: String, draft: Draft, id: u64) -> String? ! i32 {
+        try self.check(plugin, draft, id)
+        if let s = draft.specs.find(id) { return if s.entity != none { some(s.world.copy()) } else { none } }
+        let o = self.live.find(id) else return none
+        return if o.spec.entity != none { some(o.spec.world.copy()) } else { none }
+    }
+
+    /// Stages `plugin`'s fake entity `id`'s `step` in `draft`, which `entity_world` checked:
+    /// `denied` past the call's limits. It takes no more bytes and shows no more than before, so
+    /// only its sending counts: 1, and 1 for each player who sees it.
+    pub fn stage_step(self, draft: mut Draft, id: u64, step: Step) ! i32 {
+        let viewers = if let v = draft.viewers.find(id) { v.len() } else if let o = self.live.find(id) { o.viewers.len() } else { 0usize }
+        try draft.room(1 + viewers)
+        if let s = mut draft.specs.find(id) {
+            if let e = mut s.entity { e.take_step(step) }
+        } else {
+            let was = draft.steps.get(id) ?? Step {}
+            draft.steps.insert(id, Step { pos: step.pos ?? was.pos, rotation: step.rotation ?? was.rotation })
+        }
+        draft.changes.push(Staged.Move(id, step))
     }
 
     /// Stages `plugin`'s object `id`'s change to `spec` in `draft`, which `before_update`
     /// checked: `denied` where a player who sees it would be shown too many fake blocks or
     /// entities, past the bytes the plugin's or every plugin's objects may take, or past the
-    /// call's limits.
-    pub fn stage_update(self, plugin: String, draft: mut Draft, id: u64, spec: own Spec) ! i32 {
+    /// call's limits. `given` is what the call gave of a fake entity's place, none for all of it.
+    pub fn stage_update(self, plugin: String, draft: mut Draft, id: u64, spec: own Spec, given: Step? = none) ! i32 {
         let (old_blocks, old_entities) = self.shown_of(draft, id)
         let bytes = less(self.entity_bytes_of(plugin, draft), self.entity_bytes_in(draft, id))
         if bytes + spec.entity_bytes() > MAX_ENTITY_BYTES { fail STATUS_DENIED }
@@ -1063,7 +1182,7 @@ impl VirtualTable {
         draft.entity_bytes = some(bytes + spec.entity_bytes())
         draft.total = some(total + takes)
         draft.specs.insert(id, spec.copy())
-        draft.changes.push(Staged.Update(id, spec))
+        draft.changes.push(Staged.Update(id, spec, given))
     }
 
     /// Stages showing object `id` to `who` in `draft`, or hiding it where not `shown`: `denied`
@@ -1132,11 +1251,14 @@ impl VirtualTable {
                     if let e = mut s.entity { e.eid = self.take_eid() }
                     self.put(id, Live { plugin: plugin.copy(), kind: kind, spec: s, viewers: [] })
                 },
-                Staged.Update(id, spec) => {
+                Staged.Update(id, spec, given) => {
                     var o = self.take(id) else continue
                     var s = spec.copy()
                     if let e = mut s.entity {
                         e.eid = if let was = o.spec.entity { was.eid } else { 0 }
+                        if let g = given {
+                            if let was = o.spec.entity { e.take_step(Step { pos: g.pos ?? some((was.x, was.y, was.z)), rotation: g.rotation ?? some((was.yaw, was.pitch)) }) }
+                        }
                     }
                     for v in o.viewers {
                         self.unsee(v, o.spec)
@@ -1145,6 +1267,15 @@ impl VirtualTable {
                     o.spec = s.copy()
                     self.ops.push(VirtualOp.Change(id, s, o.viewers.copy()))
                     self.put(id, o)
+                },
+                // Its bytes and viewers stay as they were, so it's changed where it is.
+                Staged.Move(id, step) => {
+                    if let o = mut self.live.find(id) {
+                        if let e = mut o.spec.entity {
+                            e.take_step(step)
+                            if not o.viewers.is_empty() { self.ops.push(VirtualOp.Move(id, e.place())) }
+                        }
+                    }
                 },
                 Staged.Show(id, who) => {
                     var o = self.take(id) else continue
