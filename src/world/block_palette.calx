@@ -1053,17 +1053,342 @@ impl FullPacked {
     }
 }
 
+// In generated sections many of the 256 rows repeat. Keep their original
+// four-bit words so a row needs one index and can go straight on the wire.
+// An edit can replace a single row. Restore the usual packed representation
+// before the dictionary overflows or the palette needs a new format.
+pub struct RowPalette {
+    index: [u8; 256]
+    words: List<i64>
+    palette: [u32; 16]
+    len: u8
+    edited: bool = false
+    original_count: u8
+    strategy: Strategy?
+}
+
+// Limit the dictionary and its row indexes to less than the packed
+// section they replace. Two-state sections normally take only 64 words.
+fn row_limit(len: usize) -> u8 {
+    if len <= 2usize { return 16u8 }
+    if len <= 4usize { return 72u8 }
+    if len <= 8usize { return 144u8 }
+    return 192u8
+}
+
+impl RowPalette {
+    @inline
+    fn row(self, i: usize) -> u64 {
+        return u64.wrap(self.words[usize(self.index[i])])
+    }
+
+    @inline
+    pub fn get_at(self, i: usize) -> u32 {
+        let word = self.row(i >> 4)
+        return self.palette[usize.wrap((word >> ((i & 15usize) << 2)) & 15u64)]
+    }
+
+    fn entries(self) -> List<u32> {
+        var out = List<u32>()
+        out.reserve(usize(self.len))
+        for i in 0usize..usize(self.len) {
+            out.push(self.palette[i])
+        }
+        return out
+    }
+
+    fn longs(self) -> List<i64> {
+        var out: List<i64> = [0i64; 256]
+        for i in 0usize..256usize {
+            out[i] = self.words[usize(self.index[i])]
+        }
+        return out
+    }
+
+    // Keep the same palette order, including states no longer in the
+    // section. Saving after a change goes through the ordinary compactor.
+    fn try_set(mut self, i: usize, state: u32) -> u32? {
+        // Opening a small palette takes u16 ids. Let the ordinary setter
+        // handle wider ids, supplied registries and format transitions.
+        if state > 65535u32 { return none }
+        if self.len > 8u8 {
+            if let s = self.strategy {
+                if state >= s.registry_size() { return none }
+            }
+        }
+        let row_id = i >> 4
+        let shift = (i & 15usize) << 2
+        let slot = usize(self.index[row_id])
+        let prev = u64.wrap(self.words[slot])
+        let old = self.palette[usize.wrap((prev >> shift) & 15u64)]
+        if state == old { return some(old) }
+        let cap = usize(row_limit(usize(self.len)))
+        let k = self.words.len()
+        // Generated words can be shared. Each appended word belongs to
+        // just the row that added it, even when the dictionary is full.
+        let reuse = slot >= usize(self.original_count)
+        if not reuse and k >= cap { return none }
+        var next = 0usize
+        while next < usize(self.len) and self.palette[next] != state { next += 1usize }
+        if next == usize(self.len) {
+            if self.len == 8u8 or self.len == 16u8 { return none }
+            self.palette[next] = state
+            self.len += 1u8
+        }
+        let replacement = i64.wrap((prev & ~(15u64 << shift)) | (u64(next) << shift))
+        if reuse {
+            self.words[slot] = replacement
+            return some(old)
+        }
+        // Don't let doubling a large dictionary take more than an ordinary section.
+        if k == self.words.capacity() and k * 2usize > cap {
+            var grown = List<i64>()
+            grown.reserve(cap)
+            grown.extend(self.words)
+            self.words = grown
+        }
+        self.words.push(replacement)
+        self.index[row_id] = u8.wrap(k)
+        self.edited = true
+        return some(old)
+    }
+
+    fn open_for(self, state: u32) -> BlockContainer {
+        // Sub4 promotes on its ninth state by widening back to these
+        // same four-bit longs for unpack. Avoid narrowing them first.
+        if self.len == 8u8 {
+            for j in 0usize..8usize {
+                if self.palette[j] == state { return self.writable() }
+            }
+            let packed = Packed { palette: self.entries(), data: some(self.longs()) }
+            return BlockContainer.Full(Box(PalettedContainer.unpack(self.strategy!, packed)!))
+        }
+        return self.writable()
+    }
+
+    fn writable(self) -> BlockContainer {
+        if self.len <= 8u8 {
+            var pal: [u16; 16] = [0u16; 16]
+            for j in 0usize..usize(self.len) {
+                pal[j] = u16.wrap(self.palette[j])
+            }
+            var words: [i64; 256] = [0i64; 256]
+            for i in 0usize..256usize {
+                words[i] = self.words[usize(self.index[i])]
+            }
+            var small = unsafe { BlockContainer.from_4bit_direct(pal, usize(self.len), words.as_ptr(), self.strategy!) }
+            if let BlockContainer.Sub4(s) = mut small { s.value.compact = not self.edited }
+            return small
+        }
+        let storage = BitStorage.from_longs(4, ENTRIES, self.longs())!
+        var result = BlockContainer.from_packed_direct(self.entries(), storage)
+        if let BlockContainer.FullPacked(fp) = mut result { fp.value.compact = not self.edited }
+        if let s = self.strategy { result.set_strategy(s) }
+        return result
+    }
+
+    fn counts(self) -> List<(u32, usize)> {
+        var counts: [usize; 16] = [0usize; 16]
+        for r in 0usize..256usize {
+            var word = self.row(r)
+            for _ in 0usize..16usize {
+                counts[usize.wrap(word & 15u64)] += 1usize
+                word >>= 4
+            }
+        }
+        var out = List<(u32, usize)>()
+        out.reserve(usize(self.len))
+        for j in 0usize..usize(self.len) {
+            if counts[j] != 0usize { out.push((self.palette[j], counts[j])) }
+        }
+        return out
+    }
+
+    fn map_into(self, table: List<u8>, out: mut List<u8>) {
+        var mapped: [u8; 16] = [0u8; 16]
+        var same = true
+        for i in 0usize..usize(self.len) {
+            mapped[i] = table[usize(self.palette[i])]
+            if mapped[i] != mapped[0] { same = false }
+        }
+        out.clear()
+        out.reserve(ENTRIES)
+        // Different blocks can have the same flags throughout a section.
+        if same {
+            let b = mapped[0]
+            unsafe {
+                let dst = out.as_mut_ptr()
+                for i in 0usize..ENTRIES { dst.write_at(i, b) }
+                out.set_len(ENTRIES)
+            }
+            return
+        }
+        if not self.edited {
+            // A new word gets the next ID in row order, so index[r] <= r.
+            // Map the dictionary at the start of the output and expand it
+            // backwards. No earlier row can need the slot we overwrite.
+            unsafe {
+                let dst = out.as_mut_ptr()
+                for id in 0usize..usize(self.original_count) {
+                    var word = u64.wrap(self.words[id])
+                    for x in 0usize..16usize {
+                        dst.write_at((id << 4) + x, mapped[usize.wrap(word & 15u64)])
+                        word >>= 4
+                    }
+                }
+                var r = 256usize
+                while r > 1usize {
+                    r -= 1usize
+                    let id = usize(self.index[r])
+                    u8x16.load(dst.add(id << 4)).store(dst.add(r << 4))
+                }
+                out.set_len(ENTRIES)
+            }
+            return
+        }
+        // An edit can give even row zero a later ID.
+        // A row ID can recur many times. After its first expansion copy
+        // those 16 bytes. Zero means unseen, so store the end offset.
+        var ends: [u16; 256] = [0u16; 256]
+        unsafe {
+            let dst = out.as_mut_ptr()
+            for r in 0usize..256usize {
+                let id = usize(self.index[r])
+                let end = usize(ends[id])
+                let start = r << 4
+                if end != 0usize {
+                    u8x16.load(dst.add(end - 16usize)).store(dst.add(start))
+                    continue
+                }
+                var word = u64.wrap(self.words[id])
+                for x in 0usize..16usize {
+                    dst.write_at(start + x, mapped[usize.wrap(word & 15u64)])
+                    word >>= 4
+                }
+                ends[id] = u16.wrap(start + 16usize)
+            }
+            out.set_len(ENTRIES)
+        }
+    }
+
+    fn values_into(self, out: mut List<u32>) {
+        out.clear()
+        out.reserve(ENTRIES)
+        unsafe {
+            // Two eight-lane lookups cover all sixteen nibbles. The low
+            // three bits pick the lane and bit three picks the palette half.
+            let offsets: [i32; 8] = [0, 4, 8, 12, 16, 20, 24, 28]
+            let shifts = i32x8.load(offsets.as_ptr())
+            let mask = i32x8.splat(15)
+            let last_low = i32x8.splat(7)
+            let low = u32x8.load(self.palette.as_ptr()).bitcast<i32x8>()
+            let high = u32x8.load(self.palette.as_ptr().add(8usize)).bitcast<i32x8>()
+            let dst = out.as_mut_ptr()
+            for r in 0usize..256usize {
+                let word = self.row(r)
+                let a = (i32x8.splat(i32.wrap(word)) >> shifts) & mask
+                let b = (i32x8.splat(i32.wrap(word >> 32)) >> shifts) & mask
+                let first = a.gt(last_low).select(high.permute(a), low.permute(a))
+                let last = b.gt(last_low).select(high.permute(b), low.permute(b))
+                first.bitcast<u32x8>().store(dst.add(r << 4))
+                last.bitcast<u32x8>().store(dst.add((r << 4) + 8usize))
+            }
+            out.set_len(ENTRIES)
+        }
+    }
+
+    fn write_longs_be(self, out: mut List<u8>) {
+        let start = out.len()
+        out.reserve(2048usize)
+        unsafe {
+            let dst = out.as_mut_ptr().add(start)
+            for i in 0usize..256usize {
+                write_be_u64(dst.add(i * 8usize), self.row(i))
+            }
+            out.set_len(start + 2048usize)
+        }
+    }
+
+    fn write_wire(self, out: mut List<u8>) {
+        out.push(4u8)
+        write_varint(mut out, u32(self.len))
+        for j in 0usize..usize(self.len) {
+            write_varint(mut out, self.palette[j])
+        }
+        self.write_longs_be(mut out)
+    }
+}
+
 /// Compact block state container: 0-bit uniform sections stored inline with zero heap allocation,
 /// 1..3 bits in memory for 2..8-state sections, compact directly-packed 4..8-bit sections in
-/// `FullPacked`, and general >= 4-bit sections boxed in `std.palette.PalettedContainer`.
+/// `FullPacked`, generated sections with repeated rows in `Rows`, and general >= 4-bit sections
+/// boxed in `std.palette.PalettedContainer`.
 pub enum BlockContainer {
     Single { value: u32, strategy: Strategy }
     Sub4(Box<Sub4Blocks>)
     FullPacked(Box<FullPacked>)
     Full(Box<PalettedContainer>)
+    Rows(Box<RowPalette>)
 }
 
 impl BlockContainer {
+    /// Try a dictionary while the generator still has a complete 4-bit
+    /// section in first-occurrence order. As in from_4bit_direct, each
+    /// nibble must index pal[0..len]. Decline malformed rows or too many distinct words.
+    pub fn try_generated_rows(pal: [u16; 16], len: usize, rows: [i64; 256], strategy: Strategy) -> BlockContainer? {
+        if len < 2usize or len > 16usize { return none }
+        let limit = row_limit(len)
+        var index: [u8; 256] = [0u8; 256]
+        var slots: [u8; 256] = [0u8; 256]
+        var source: [u8; 256] = [0u8; 256]
+        var count = 1u8
+        for i in 1usize..256usize {
+            let word = rows[i]
+            let slot = usize.wrap(u64.wrap(word).wrapping_mul(0x9E3779B97F4A7C15u64) >> 56)
+            // Each slot names the last input row, initially row zero. A hit
+            // inherits that row's dictionary index, even after a collision.
+            let last = usize(slots[slot])
+            slots[slot] = u8.wrap(i)
+            let prior = index[last]
+            let hit = rows[last] == word
+            index[i] = if hit { prior } else { count }
+            // Only a miss commits the next source row. Hits leave this slot
+            // outside the dictionary and the next miss overwrites it.
+            source[usize(count)] = u8.wrap(i)
+            count += if hit { 0u8 } else { 1u8 }
+            if count > limit { return none }
+        }
+        var palette: [u32; 16] = [0u32; 16]
+        for i in 0usize..16usize {
+            palette[i] = if i < len { u32(pal[i]) } else { 0u32 }
+        }
+        var words: List<i64> = [0i64; usize(count)]
+        // Only first occurrences need checking. Compare all 16 nibbles
+        // against len, with no carry between their low three bits.
+        let high = 0x8888888888888888u64
+        let bias = u64((16usize - len) & 7usize) * 0x1111111111111111u64
+        for i in 0usize..usize(count) {
+            let word = rows[usize(source[i])]
+            let value = u64.wrap(word)
+            let upper = value & high
+            if len == 8usize {
+                if upper != 0u64 { return none }
+            } else if len != 16usize {
+                let over = ((value & ~high) + bias) & high
+                if (if len < 8usize { upper | over } else { upper & over }) != 0u64 { return none }
+            }
+            words[i] = word
+        }
+        return some(BlockContainer.Rows(Box(RowPalette {
+            index: index,
+            words: words,
+            palette: palette,
+            len: u8.wrap(len),
+            original_count: count,
+            strategy: some(strategy),
+        })))
+    }
+
     @track_caller
     pub fn new(value: u32, strategy: Strategy) -> BlockContainer {
         return BlockContainer.Single { value: value, strategy: strategy }
@@ -1163,6 +1488,8 @@ impl BlockContainer {
     pub fn set_strategy(mut self, strategy: Strategy) {
         if let BlockContainer.FullPacked(fp) = mut self {
             fp.value.strategy = some(strategy)
+        } else if let BlockContainer.Rows(p) = mut self {
+            if p.value.len > 8u8 { p.value.strategy = some(strategy) }
         }
     }
 
@@ -1170,6 +1497,7 @@ impl BlockContainer {
     /// palette and storage can be streamed straight to NBT without repacking.
     pub fn is_compact_streamable(self) -> bool {
         return match self {
+            BlockContainer.Rows(p) => not p.value.edited,
             BlockContainer.Sub4(s) => s.value.compact,
             BlockContainer.FullPacked(fp) => fp.value.compact and fp.value.storage.bits() > 0,
             _ => false,
@@ -1179,6 +1507,7 @@ impl BlockContainer {
     /// Palette length of a compact streamable container (`0` otherwise).
     pub fn compact_palette_len(self) -> usize {
         return match self {
+            BlockContainer.Rows(p) => if p.value.edited { 0usize } else { usize(p.value.len) },
             BlockContainer.Sub4(s) => if s.value.compact { usize(s.value.len) } else { 0usize },
             BlockContainer.FullPacked(fp) => if fp.value.compact { fp.value.palette.len() } else { 0usize },
             _ => 0usize,
@@ -1188,6 +1517,7 @@ impl BlockContainer {
     /// Palette entry `idx` of a compact streamable container.
     pub fn compact_palette_at(self, idx: usize) -> u32 {
         return match self {
+            BlockContainer.Rows(p) => p.value.palette[idx],
             BlockContainer.Sub4(s) => s.value.palette[idx],
             BlockContainer.FullPacked(fp) => fp.value.palette[idx],
             _ => 0u32,
@@ -1197,25 +1527,28 @@ impl BlockContainer {
     /// Number of packed `i64` words emitted on disk by `write_compact_longs_be`.
     pub fn compact_longs_len(self) -> usize {
         return match self {
+            BlockContainer.Rows(_) => 256usize,
             BlockContainer.Sub4(_) => 256usize,
             BlockContainer.FullPacked(fp) => fp.value.storage.longs_len(),
             _ => 0usize,
         }
     }
 
-    /// Streams the disk-packed big-endian `i64` words of a compact `Sub4` or `FullPacked`
+    /// Streams the disk-packed big-endian `i64` words of a compact
     /// container straight into `out` without allocating an intermediate `List<i64>`.
     pub fn write_compact_longs_be(self, out: mut List<u8>) {
         match self {
+            BlockContainer.Rows(p) => p.value.write_longs_be(mut out),
             BlockContainer.Sub4(s) => s.value.write_4bit_longs_be(mut out),
             BlockContainer.FullPacked(fp) => fp.value.write_longs_be(mut out),
             _ => {},
         }
     }
 
-    /// Returns a copy if `self` is compact and directly streamable (`Sub4` or `FullPacked`), else `none`.
+    /// Returns a copy if `self` is compact and directly streamable, else `none`.
     pub fn copy_compact(self) -> BlockContainer? {
         return match self {
+            BlockContainer.Rows(p) => if p.value.edited { none } else { some(BlockContainer.Rows(p.copy())) },
             BlockContainer.Sub4(s) => if s.value.compact {
                 some(BlockContainer.Sub4(Box(Sub4Blocks {
                     palette: s.value.palette,
@@ -1246,9 +1579,14 @@ impl BlockContainer {
     }
 
     /// Packs the container for disk NBT without building an intermediate `PalettedContainer` for
-    /// compact `Sub4` or `FullPacked` sections.
+    /// compact sections.
     pub fn pack_direct(self) -> Packed {
         return match self {
+            BlockContainer.Rows(p) => if p.value.edited {
+                p.value.writable().pack_direct()
+            } else {
+                Packed { palette: p.value.entries(), data: some(p.value.longs()) }
+            },
             BlockContainer.Single { value, .. } => Packed { palette: [value], data: none },
             BlockContainer.Sub4(s) => if s.value.compact {
                 var pal = List<u32>()
@@ -1281,6 +1619,7 @@ impl BlockContainer {
 
     pub fn bits(self) -> i32 {
         return match self {
+            BlockContainer.Rows(p) => if p.value.len > 8u8 { 4 } else { i32(sub4_bits_for(usize(p.value.len))) },
             BlockContainer.Single { .. } => 0,
             BlockContainer.Sub4(s) => i32(s.value.bits),
             BlockContainer.FullPacked(fp) => fp.value.storage.bits(),
@@ -1292,6 +1631,12 @@ impl BlockContainer {
     /// a multiple of 16 so that a one-bit row fits in a single word.
     pub fn read_row(self, base: usize, lo: usize, hi: usize, states: mut [u32; 16]) {
         match self {
+            BlockContainer.Rows(p) => {
+                let word = p.value.row(base >> 4)
+                for x in lo..=hi {
+                    states[x] = p.value.palette[usize.wrap((word >> (x << 2)) & 15u64)]
+                }
+            },
             BlockContainer.Single { value, .. } => {
                 for x in lo..=hi {
                     states[x] = value
@@ -1324,18 +1669,37 @@ impl BlockContainer {
         }
     }
 
+    // The bound covers the last partial word of a packed section too.
+    @inline
     pub fn get_index(self, i: usize) -> u32 {
+        if i < ENTRIES {
+            if let BlockContainer.Rows(p) = self { return p.value.get_at(i) }
+            if let BlockContainer.FullPacked(fp) = self { return fp.value.get_at(i) }
+        }
+        return self.other_index(i)
+    }
+
+    // Keep the general dispatch out of the generated read path. A boxed
+    // single-state palette still reads index zero for every position.
+    @noinline
+    fn other_index(self, i: usize) -> u32 {
         return match self {
             BlockContainer.Single { value, .. } => value,
             BlockContainer.Sub4(s) => s.value.get_at(i),
-            BlockContainer.FullPacked(fp) => fp.value.get_at(i),
             BlockContainer.Full(c) => if c.value.bits() == 0 { c.value.get_at(0) } else { c.value.get_at(i) },
+            _ => self.get_at(i),
         }
     }
 
     @track_caller
     pub fn get(self, x: i32, y: i32, z: i32) -> u32 {
         return match self {
+            BlockContainer.Rows(s) => {
+                if (x | y | z) < 0 or x >= 16 or y >= 16 or z >= 16 {
+                    panic("({x}, {y}, {z}) is outside a 16x16x16 block container")
+                }
+                s.value.get_at(usize.wrap((y << 8) | (z << 4) | x))
+            },
             BlockContainer.Single { value, .. } => {
                 if (x | y | z) < 0 or x >= 16 or y >= 16 or z >= 16 {
                     panic("({x}, {y}, {z}) is outside a 16x16x16 block container")
@@ -1360,6 +1724,7 @@ impl BlockContainer {
 
     pub fn get_at(self, i: usize) -> u32 {
         return match self {
+            BlockContainer.Rows(p) => p.value.get_at(i),
             BlockContainer.Single { value, .. } => value,
             BlockContainer.Sub4(s) => s.value.get_at(i),
             BlockContainer.FullPacked(fp) => fp.value.get_at(i),
@@ -1369,6 +1734,16 @@ impl BlockContainer {
 
     pub fn column_first_non_air(self, lx: i32, lz: i32, ly_hi: i32, ly_lo: i32) -> (i32, u32) {
         return match self {
+            BlockContainer.Rows(p) => {
+                let xz = (lz << 4) | lx
+                var ly = ly_hi
+                while ly >= ly_lo {
+                    let st = p.value.get_at(usize.wrap((ly << 8) | xz))
+                    if st != 0u32 { return (ly, st) }
+                    ly -= 1
+                }
+                (i32.MIN, 0u32)
+            },
             BlockContainer.Single { value, .. } => if value != 0u32 { (ly_hi, value) } else { (i32.MIN, 0u32) },
             BlockContainer.Sub4(s) => s.value.column_first_non_air(lx, lz, ly_hi, ly_lo),
             BlockContainer.FullPacked(fp) => {
@@ -1437,6 +1812,18 @@ impl BlockContainer {
                 strategy: strategy,
             }))
             return value
+        }
+        let opened = if let BlockContainer.Rows(p) = mut self {
+            if let was = p.value.try_set(i, state) { return was }
+            some(p.value.open_for(state))
+        } else {
+            none
+        }
+        if let ordinary = opened {
+            self = ordinary
+            if let BlockContainer.Full(c) = mut self {
+                return c.value.get_and_set(x, y, z, state)
+            }
         }
         var promote: PalettedContainer? = none
         var result = 0u32
@@ -1520,6 +1907,7 @@ impl BlockContainer {
 
     pub fn counts(self) -> List<(u32, usize)> {
         return match self {
+            BlockContainer.Rows(p) => p.value.counts(),
             BlockContainer.Single { value, .. } => [(value, ENTRIES)],
             BlockContainer.Sub4(s) => s.value.counts(),
             BlockContainer.FullPacked(fp) => fp.value.counts(),
@@ -1529,6 +1917,7 @@ impl BlockContainer {
 
     pub fn map_into(self, table: List<u8>, out: mut List<u8>) {
         match self {
+            BlockContainer.Rows(p) => p.value.map_into(table, mut out),
             BlockContainer.Single { value, .. } => {
                 let mapped = table[usize(value)]
                 out.clear()
@@ -1552,6 +1941,15 @@ impl BlockContainer {
     /// may be named too. None with `Full`, whose palette isn't read here.
     pub fn palette_has(self, table: List<u8>, mask: u8) -> bool? {
         return match self {
+            BlockContainer.Rows(s) => {
+                var found = false
+                for j in 0usize..usize(s.value.len) {
+                    if table[usize(s.value.palette[j])] & mask != 0u8 {
+                        found = true
+                    }
+                }
+                some(found)
+            },
             BlockContainer.Single { value, .. } => some(table[usize(value)] & mask != 0u8),
             BlockContainer.Sub4(s) => {
                 var found = false
@@ -1580,6 +1978,13 @@ impl BlockContainer {
     /// block of a small box otherwise.
     pub fn sweep(self, x: i32, y: i32, z: i32, solid: u16, table: List<u8>, box: mut Swept) {
         match self {
+            BlockContainer.Rows(s) => {
+                var named = 0u8
+                for j in 0usize..usize(s.value.len) {
+                    named |= table[usize(s.value.palette[j])]
+                }
+                box.take(x, y, z, solid, table, named, |i| s.value.get_at(i))
+            },
             BlockContainer.Single { value, .. } => box.take(x, y, z, solid, table, table[usize(value)], |_| value),
             BlockContainer.Sub4(s) => {
                 var named = 0u8
@@ -1611,6 +2016,13 @@ impl BlockContainer {
     /// is (CAL-2846).
     pub fn rows_lack(self, y0: i32, y1: i32, wanted: Fn(u32) -> bool) -> bool {
         match self {
+            BlockContainer.Rows(s) => {
+                for j in 0usize..usize(s.value.len) {
+                    if wanted(s.value.palette[j]) {
+                        return false
+                    }
+                }
+            },
             BlockContainer.Single { value, .. } => return not wanted(value),
             BlockContainer.Sub4(s) => {
                 for j in 0usize..usize(s.value.len) {
@@ -1644,6 +2056,16 @@ impl BlockContainer {
     /// containers directly when no compact palette is present.
     pub fn has_any_flag(self, table: List<u8>, mask: u8) -> bool {
         return match self {
+            BlockContainer.Rows(s) => {
+                var found = false
+                for j in 0usize..usize(s.value.len) {
+                    if table[usize(s.value.palette[j])] & mask != 0u8 {
+                        found = true
+                        break
+                    }
+                }
+                found
+            },
             BlockContainer.Single { value, .. } => table[usize(value)] & mask != 0u8,
             BlockContainer.Sub4(s) => {
                 var found = false
@@ -1689,6 +2111,18 @@ impl BlockContainer {
     /// aren't (D2490).
     pub fn palette_all(self, table: List<u8>, mask: u8) -> i32 {
         return match self {
+            BlockContainer.Rows(s) => {
+                var all = true
+                var no_one = true
+                for j in 0usize..usize(s.value.len) {
+                    if table[usize(s.value.palette[j])] & mask != 0u8 {
+                        no_one = false
+                    } else {
+                        all = false
+                    }
+                }
+                if all { 1 } else if no_one { 0 } else { -1 }
+            },
             BlockContainer.Single { value, .. } => if table[usize(value)] & mask != 0u8 { 1 } else { 0 },
             BlockContainer.Sub4(s) => {
                 var all = true
@@ -1720,6 +2154,7 @@ impl BlockContainer {
 
     pub fn values_into(self, out: mut List<u32>) {
         match self {
+            BlockContainer.Rows(p) => p.value.values_into(mut out),
             BlockContainer.Single { value, .. } => {
                 out.reserve(ENTRIES)
                 for _ in 0usize..ENTRIES {
@@ -1734,6 +2169,7 @@ impl BlockContainer {
 
     pub fn to_paletted(self) -> PalettedContainer {
         return match self {
+            BlockContainer.Rows(p) => p.value.writable().to_paletted(),
             BlockContainer.Single { value, strategy } => PalettedContainer.new(value, strategy),
             BlockContainer.Sub4(s) => s.value.to_paletted(),
             BlockContainer.FullPacked(fp) => fp.value.to_paletted(),
@@ -1743,6 +2179,7 @@ impl BlockContainer {
 
     pub fn write(self, out: mut List<u8>) {
         match self {
+            BlockContainer.Rows(p) => p.value.write_wire(mut out),
             BlockContainer.Single { value, .. } => {
                 out.push(0u8)
                 write_varint(mut out, value)
@@ -1764,6 +2201,7 @@ impl BlockContainer {
             return
         }
         match self {
+            BlockContainer.Rows(p) => p.value.write_wire(mut out),
             BlockContainer.Single { value, .. } => {
                 out.push(0u8)
                 write_varint(mut out, value)
@@ -1776,19 +2214,32 @@ impl BlockContainer {
 
     pub fn same_as(self, other: BlockContainer) -> bool {
         return match self {
+            BlockContainer.Rows(p) => {
+                // A snapshot or its exact copy already has the same palette and
+                // indices. Different encodings still need the ordinary comparison.
+                if let BlockContainer.Rows(q) = other {
+                    if p.value == q.value {
+                        return true
+                    }
+                }
+                p.value.writable().same_as(other)
+            },
             BlockContainer.Single { value, strategy } => match other {
+                BlockContainer.Rows(b) => self.same_as(b.value.writable()),
                 BlockContainer.Single { value: ov, .. } => value == ov,
                 BlockContainer.Full(b) => PalettedContainer.new(value, strategy) == b.value,
                 BlockContainer.FullPacked(b) => PalettedContainer.new(value, strategy) == b.value.to_paletted(),
                 BlockContainer.Sub4(b) => PalettedContainer.new(value, strategy) == b.value.to_paletted(),
             },
             BlockContainer.Full(a) => match other {
+                BlockContainer.Rows(b) => self.same_as(b.value.writable()),
                 BlockContainer.Single { value: ov, strategy: os } => a.value == PalettedContainer.new(ov, os),
                 BlockContainer.Full(b) => a.value == b.value,
                 BlockContainer.FullPacked(b) => a.value == b.value.to_paletted(),
                 BlockContainer.Sub4(b) => a.value == b.value.to_paletted(),
             },
             BlockContainer.FullPacked(a) => match other {
+                BlockContainer.Rows(b) => self.same_as(b.value.writable()),
                 BlockContainer.Single { value: ov, strategy: os } => a.value.to_paletted() == PalettedContainer.new(ov, os),
                 BlockContainer.Full(b) => a.value.to_paletted() == b.value,
                 BlockContainer.FullPacked(b) => {
@@ -1800,6 +2251,7 @@ impl BlockContainer {
                 BlockContainer.Sub4(b) => a.value.to_paletted() == b.value.to_paletted(),
             },
             BlockContainer.Sub4(a) => match other {
+                BlockContainer.Rows(b) => self.same_as(b.value.writable()),
                 BlockContainer.Single { value: ov, strategy: os } => a.value.to_paletted() == PalettedContainer.new(ov, os),
                 BlockContainer.Sub4(b) => {
                     if a.value.bits == b.value.bits and a.value.len == b.value.len and a.value.words == b.value.words {
@@ -1824,6 +2276,7 @@ impl BlockContainer {
 
     pub fn matches_y_layers(self, layers: List<u32>, base_y: usize) -> bool {
         return match self {
+            BlockContainer.Rows(p) => p.value.writable().matches_y_layers(layers, base_y),
             BlockContainer.Single { value, .. } => {
                 for ly in 0usize..16usize {
                     if layers[base_y + ly] != value {

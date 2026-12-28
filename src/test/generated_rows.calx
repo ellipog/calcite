@@ -1,0 +1,314 @@
+module test.generated_rows
+
+import std.palette.{BitStorage, PalettedContainer, Strategy}
+import world.block_palette.{BlockContainer}
+
+fn check_rows(bc: BlockContainer) {
+    for k in 0usize..256usize {
+        let base = k << 4
+        var row = [u32.MAX; 16]
+        bc.read_row(base, 2, 14, mut row)
+        assert(row[0] == u32.MAX and row[1] == u32.MAX and row[15] == u32.MAX, "read outside a partial row")
+        for x in 2usize..=14usize {
+            assert(row[x] == bc.get_index(base + x), "partial row at {base} + {x}")
+        }
+        bc.read_row(base, 0, 15, mut row)
+        for x in 0usize..16usize {
+            assert(row[x] == bc.get_index(base + x), "full row at {base} + {x}")
+        }
+    }
+}
+
+fn test_generated_block_rows() {
+    let strategy = Strategy.block_states(70000u32)
+    var palette: [u16; 16] = [0u16; 16]
+    var flags: List<u8> = [0u8; 65536]
+    for i in 1usize..16usize {
+        palette[i] = u16.wrap(i * 4369usize)
+        flags[usize(palette[i])] = u8.wrap(i)
+    }
+    var words: [i64; 256] = [0i64; 256]
+    assert(BlockContainer.try_generated_rows(palette, 1, words, strategy) == none)
+    for len in 2usize..=16usize {
+        var entries = List<u32>()
+        for i in 0usize..len { entries.push(u32(palette[i])) }
+        var raw = List<i64>()
+        for r in 0usize..256usize {
+            var word = 0u64
+            for x in 0usize..16usize {
+                let idx = if r < 16usize { x % len } else { (x + r) % len }
+                word |= u64(idx) << (x * 4usize)
+            }
+            words[r] = i64.wrap(word)
+            raw.push(words[r])
+        }
+        if len < 16usize {
+            let last_word = words[255]
+            words[255] = i64.wrap(u64(len) << 60)
+            assert(BlockContainer.try_generated_rows(palette, len, words, strategy) == none)
+            words[255] = last_word
+        }
+        var a = BlockContainer.try_generated_rows(palette, len, words, strategy) else panic("missed repeated rows")
+        var b = if len <= 8usize {
+            unsafe { BlockContainer.from_4bit_direct(palette, len, words.as_ptr(), strategy) }
+        } else {
+            BlockContainer.from_packed_direct(entries, BitStorage.from_longs(4, 4096, raw)!)
+        }
+        let first = b.get(0, 0, 0)
+        assert(a.get_and_set(0, 0, 0, first) == first)
+        a.set_strategy(strategy)
+        b.set_strategy(strategy)
+        let last = b.get(15, 15, 15)
+        assert(a.get_and_set(15, 15, 15, last) == last)
+        let still_rows = match a {
+            BlockContainer.Rows(_) => true,
+            _ => false,
+        }
+        assert(still_rows, "an unchanged state opened a generated section")
+        assert(a.bits() == b.bits() and a.same_as(b) and b.same_as(a))
+        assert(a.is_compact_streamable() and a.compact_palette_len() == len and a.compact_longs_len() == 256usize)
+        assert(a.pack_direct() == b.pack_direct() and a.counts() == b.counts())
+        for i in 0usize..len { assert(a.compact_palette_at(i) == b.compact_palette_at(i)) }
+        check_rows(a)
+        var av = List<u32>()
+        var bv = List<u32>()
+        a.values_into(mut av)
+        b.values_into(mut bv)
+        assert(av == bv)
+        var side = List<u8>()
+        var old = List<u8>()
+        a.map_into(flags, mut side)
+        b.map_into(flags, mut old)
+        assert(old == side)
+        // Reuse the output when a second table gives just the last
+        // state a different byte.
+        for i in 0usize..len { flags[usize(palette[i])] = 0x80u8 }
+        a.map_into(flags, mut side)
+        assert(side.len() == 4096usize)
+        for byte in side { assert(byte == 0x80u8) }
+        flags[usize(palette[len - 1usize])] = 0x81u8
+        a.map_into(flags, mut side)
+        b.map_into(flags, mut old)
+        assert(old == side and side[len - 1usize] == 0x81u8 and side[0] == 0x80u8)
+        for i in 0usize..len { flags[usize(palette[i])] = u8.wrap(i) }
+        a.write(mut side)
+        b.write(mut old)
+        a.write_aligned(mut side)
+        b.write_aligned(mut old)
+        a.write_compact_longs_be(mut side)
+        b.write_compact_longs_be(mut old)
+        assert(old == side)
+        for mask in [1u8, 2u8, 8u8, 32u8] {
+            assert(a.palette_has(flags, mask) == b.palette_has(flags, mask))
+            assert(a.has_any_flag(flags, mask) == b.has_any_flag(flags, mask))
+            assert(a.palette_all(flags, mask) == b.palette_all(flags, mask))
+        }
+        for x in 0..16 {
+            assert(a.column_first_non_air(x, x, 15, 0) == b.column_first_non_air(x, x, 15, 0))
+        }
+        let frozen = a.copy_compact()!
+        assert(a.same_as(a) and a.same_as(frozen) and frozen.same_as(a))
+        // The first sixteen rows share one word. A replacement belongs
+        // only to its own row, including when a later edit opens the section.
+        var short = frozen.copy_compact()!
+        var reference = b.copy_compact()!
+        for turn in 0..257 {
+            let col = (turn >> 4) & 15
+            let x35 = turn & 15
+            let before = reference.get(x35, col, col)
+            let replace = if before == first { u32(palette[1]) } else { first }
+            assert(short.get_and_set(x35, col, col, replace) == before)
+            assert(reference.get_and_set(x35, col, col, replace) == before)
+            if turn == 0 {
+                let retained = match short {
+                    BlockContainer.Rows(_) => true,
+                    _ => false,
+                }
+                assert(retained and short.get(0, 0, 1) == first and a.get(0, 0, 0) == first)
+            }
+            if turn == 0 or turn == 31 or turn == 64 or turn == 159 or turn == 256 {
+                assert(short.bits() == reference.bits())
+                assert(not short.is_compact_streamable() and short.compact_palette_len() == 0usize)
+                assert(short.copy_compact() == none and short.counts() == reference.counts())
+                assert(short.pack_direct() == reference.pack_direct())
+                assert(short.same_as(reference) and reference.same_as(short))
+                // Reuse the output buffer after an edit and a table change.
+                // A duplicate row can only borrow bytes from this call.
+                flags[usize(palette[1])] = u8.wrap(173 + turn)
+                short.map_into(flags, mut side)
+                reference.map_into(flags, mut old)
+                assert(side == old and side.len() == 4096usize)
+                flags[usize(palette[1])] = 1u8
+                side.clear()
+                old.clear()
+                short.write(mut side)
+                reference.write(mut old)
+                short.write_aligned(mut side)
+                reference.write_aligned(mut old)
+                assert(side == old)
+            }
+        }
+        // Crossing both packed capacities must preserve ids, including
+        // the last previously used state and the first wider replacement.
+        short = frozen.copy_compact()!
+        reference = b.copy_compact()!
+        for j in 0..17 {
+            let value = 60000u32 + u32.wrap(j)
+            assert(short.get_and_set(7, 2, 4, value) == reference.get_and_set(7, 2, 4, value))
+            assert(short.bits() == reference.bits() and short.same_as(reference))
+            assert(short.pack_direct() == reference.pack_direct())
+        }
+        var other_strategy = frozen.copy_compact()!
+        other_strategy.set_strategy(Strategy.block_states(70001u32))
+        assert(a.same_as(other_strategy) and other_strategy.same_as(a))
+        let saved_word = words[255]
+        words[255] = words[254]
+        let changed = BlockContainer.try_generated_rows(palette, len, words, strategy)!
+        assert(not a.same_as(changed) and not changed.same_as(a))
+        words[255] = saved_word
+        for x in 0..16 {
+            let state = 69000u32 + u32.wrap(x)
+            let was = a.get_and_set(x, 15, 15, state)
+            assert(b.get_and_set(x, 15, 15, state) == was)
+            assert(frozen.get(x, 15, 15) == was)
+            assert(a.get(x, 15, 15) == state and a.bits() == b.bits())
+        }
+        assert(a.same_as(b) and not a.same_as(frozen))
+    }
+    // Same cells with the first two IDs swapped. Keep the ordinary comparison's
+    // treatment of palette order and of unused entries left behind after an edit.
+    var swapped = palette
+    swapped[0] = palette[1]
+    swapped[1] = palette[0]
+    let ordered_words: [i64; 256] = [0x210i64; 256]
+    let swapped_words: [i64; 256] = [0x1111111111111201i64; 256]
+    let ordered = BlockContainer.try_generated_rows(palette, 3, ordered_words, strategy)!
+    let other = BlockContainer.try_generated_rows(swapped, 3, swapped_words, strategy)!
+    let baseline = unsafe { BlockContainer.from_4bit_direct(palette, 3, ordered_words.as_ptr(), strategy) }
+    let reversed = unsafe { BlockContainer.from_4bit_direct(swapped, 3, swapped_words.as_ptr(), strategy) }
+    for i in 0usize..4096usize { assert(ordered.get_at(i) == other.get_at(i)) }
+    assert(ordered.same_as(other) == baseline.same_as(reversed))
+    assert(other.same_as(ordered) == reversed.same_as(baseline))
+    var stale = baseline.copy_compact()!
+    assert(stale.get_and_set(0, 0, 0, 42u32) == 0u32)
+    assert(stale.get_and_set(0, 0, 0, 0u32) == 42u32)
+    assert(ordered.same_as(stale) == baseline.same_as(stale))
+    assert(stale.same_as(ordered) == stale.same_as(baseline))
+    // The caller can edit before a Section has the chance to rebind
+    // the registry. A seventeenth value must preserve the custom limit.
+    var narrow: [u16; 16] = [0u16; 16]
+    for i in 0usize..16usize { narrow[i] = u16.wrap(i) }
+    let pattern = [i64.wrap(0xfedcba9876543210u64); 256]
+    var promoted = BlockContainer.try_generated_rows(narrow, 16, pattern, strategy)!
+    assert(promoted.get_and_set(0, 0, 0, 16u32) == 0u32)
+    assert(promoted.get_and_set(1, 0, 0, 69000u32) == 1u32)
+    assert(promoted.get(0, 0, 0) == 16u32 and promoted.get(1, 0, 0) == 69000u32)
+
+    // Fill the two-state dictionary with fifteen separate edits to identical
+    // rows. Further changes to one edited row can reuse its slot, even here.
+    let repeated: [i64; 256] = [0x10i64; 256]
+    var edits = BlockContainer.try_generated_rows(palette, 2, repeated, strategy)!
+    let second = u32(palette[1])
+    for z in 0..15 { assert(edits.get_and_set(15, 0, z, second) == 0u32) }
+    let snapshot = edits.copy()
+    var previous = second
+    for _ in 0..257 {
+        let next = if previous == second { 0u32 } else { second }
+        assert(edits.get_and_set(15, 0, 0, next) == previous)
+        assert(edits.get(15, 0, 0) == next and edits.get(1, 0, 0) == second)
+        assert(edits.get(15, 0, 1) == second and edits.get(15, 0, 15) == 0u32)
+        previous = next
+    }
+    let stayed = match edits {
+        BlockContainer.Rows(_) => true,
+        _ => false,
+    }
+    assert(stayed and not edits.is_compact_streamable() and snapshot.get(15, 0, 0) == second)
+    // A first edit on another shared row still needs a new slot.
+    assert(edits.get_and_set(15, 0, 15, second) == 0u32)
+    let opened = match edits {
+        BlockContainer.Sub4(_) => true,
+        _ => false,
+    }
+    assert(opened and edits.get(15, 0, 15) == second and edits.get(15, 1, 0) == 0u32)
+    assert(edits.get(15, 0, 0) == 0u32 and snapshot.get(15, 0, 15) == 0u32)
+
+    // Even rows using only the first two indices can exhaust the dictionary.
+    for i in 0usize..256usize {
+        var word = 0i64
+        for x in 0usize..8usize {
+            word |= i64.wrap((i >> x) & 1usize) << (x << 2)
+        }
+        words[i] = word
+    }
+    assert(BlockContainer.try_generated_rows(palette, 16, words, strategy) == none)
+}
+
+// The same call site sees each layout. A zero-bit boxed container reads
+// cell zero, and the last cells of partial words remain addressable.
+fn test_mixed_index_reads() {
+    let strategy = Strategy.block_states(70000u32)
+    var cases = List<BlockContainer>()
+    cases.push(BlockContainer.new(19u32, strategy))
+    cases.push(BlockContainer.full(PalettedContainer.new(69999u32, strategy)))
+    var changed = PalettedContainer.new(0u32, strategy)
+    _ = changed.get_and_set(15, 15, 15, 69998u32)
+    cases.push(BlockContainer.from_paletted(changed.copy(), strategy))
+    cases.push(BlockContainer.full(changed))
+    var ids = [0u16; 16]
+    ids[1] = 65535u16
+    let words = [0x1000000000000001i64; 256]
+    var rows = BlockContainer.try_generated_rows(ids, 2usize, words, strategy)!
+    cases.push(rows.copy())
+    _ = rows.get_and_set(9, 11, 12, 65535u32)
+    cases.push(rows)
+    for width in 4..9 {
+        var packed = BitStorage.new(width, 4096)
+        for i in 0usize..4096usize { packed.set(i, u32.wrap(i % 3usize)) }
+        cases.push(BlockContainer.from_packed_direct([9u32, 0u32, 69997u32], packed))
+    }
+    for i in 0usize..4096usize {
+        let n = i32.wrap(i)
+        for b in cases {
+            assert(b.get_index(i) == b.get(n & 15, n >> 8, (n >> 4) & 15))
+        }
+    }
+}
+
+fn test_map_row_order() {
+    let strategy = Strategy.block_states(70000u32)
+    var palette = [0u16; 16]
+    var flags = List<u8>()
+    for i in 0usize..16usize {
+        palette[i] = u16.wrap(i)
+        flags.push(u8.wrap(255usize - i))
+    }
+    // Force a duplicate before the second word. Writing row one too
+    // soon would lose that word. Fill the entire 192-word dictionary.
+    var words = [192i64; 256]
+    words[0] = i64.wrap(0xfedcba9876543210u64)
+    words[1] = words[0]
+    for r in 2usize..193usize { words[r] = i64.wrap(r) }
+    let dense = BlockContainer.try_generated_rows(palette, 16, words, strategy)!
+    var out = List<u8>()
+    dense.map_into(flags, mut out)
+    assert(out.len() == 4096usize)
+    for i in 0usize..4096usize { assert(out[i] == flags[usize(dense.get_at(i))]) }
+
+    // An edit gives row zero a new word above the original two. Reuse
+    // the same buffer to catch overwriting its source while expanding.
+    for r in 2usize..256usize { words[r] = 2i64 }
+    var edited = BlockContainer.try_generated_rows(palette, 16, words, strategy)!
+    assert(edited.get_and_set(0, 0, 0, 15u32) == 0u32)
+    assert(not edited.is_compact_streamable())
+    edited.map_into(flags, mut out)
+    assert(out.len() == 4096usize and out[0] == flags[15] and out[16] == flags[0])
+    for i in 0usize..4096usize { assert(out[i] == flags[usize(edited.get_at(i))]) }
+}
+
+pub fn main() {
+    test_map_row_order()
+    test_mixed_index_reads()
+    test_generated_block_rows()
+    println("ok")
+}

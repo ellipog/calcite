@@ -1,0 +1,177 @@
+module test.tick_words
+
+import registry.builtin.{builtin_entries}
+import world.block_flags.{FLUID_RANDOMLY_TICKING, RANDOMLY_TICKING}
+import world.blocks.{default_offsets, first_states}
+import world.chunk.{AIR_STATE, BlockStates, Chunk}
+import world.random_ticks.{BlockRandom}
+
+fn block_id(name: str) -> usize {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == name {
+            return i
+        }
+    }
+    panic("no block {name}")
+}
+
+fn default_state(name: str) -> u32 {
+    let b = block_id(name)
+    return first_states()[b] + default_offsets()[b]
+}
+
+// Build the section list by reading every block. Walk it in the server's
+// order, matching every callback, the next draw and the final generator.
+fn assert_scan_matches_unmasked(chunk: Chunk, table: BlockStates, seeds: List<i32>, speeds: List<i32>) {
+    let bits = chunk.tick_bits_now(table)!
+    var active = List<usize>()
+    for sec in 0usize..chunk.section_count() {
+        for i in 0..4096 {
+            let state = chunk.section_block(sec, i & 15, i >> 8, (i >> 4) & 15)
+            if state != AIR_STATE and table.flags(state) & (RANDOMLY_TICKING | FLUID_RANDOMLY_TICKING) != 0u32 {
+                active.push(sec)
+                break
+            }
+        }
+    }
+    for seed in seeds {
+        for speed in speeds {
+            var rng = BlockRandom { value: seed }
+            var section = 0usize
+            var next_roll = 0
+            var rv = seed
+            for sec in active {
+                for roll in 0..speed {
+                    let (x, y, z) = rng.next_pos(0, 0, 0, 15)
+                    let state = chunk.section_block(sec, x, y, z)
+                    if state == AIR_STATE or table.flags(state) & (RANDOMLY_TICKING | FLUID_RANDOMLY_TICKING) == 0u32 { continue }
+                    let got = chunk.scan_random_ticks_by(bits, table, section, next_roll, speed, rv)
+                    assert(got == (rng.value, sec, roll, x, y, z, state, table.flags(state)))
+                    rv = got.0
+                    next_roll = if roll + 1 < speed { roll + 1 } else { 0 }
+                    section = if next_roll > 0 { sec } else { sec + 1 }
+                }
+            }
+            let end = chunk.scan_random_ticks_by(bits, table, section, next_roll, speed, rv)
+            assert(end == (rng.value, chunk.section_count(), -1, 0, 0, 0, AIR_STATE, 0u32))
+        }
+    }
+}
+
+// A packed chunk can include a whole 64-word section among its narrower
+// rows. Resume at a partial row, after an earlier section stopped ticking.
+fn sparse_continuations(table: BlockStates, grass: u32, lava: u32, stone: u32) {
+    var chunk = Chunk.new(table, 0, 64, 0)
+    for i in 0..64 {
+        if i != 31 and i != 32 and i != 62 {
+            _ = chunk.set_block(table, i & 15, i * 16 + 4, (i >> 2) & 15, grass)
+        }
+    }
+    for g in 0..64 {
+        _ = chunk.set_block(table, 15, 32 * 16 + (g >> 2), (g & 3) * 4 + 3, lava)
+    }
+    let y = 31 * 16
+    _ = chunk.set_block(table, 7, y + 11, 12, grass)
+    _ = chunk.set_block(table, 15, y + 14, 3, lava)
+    chunk.share()
+    let bits = chunk.tick_bits_now(table)!
+    assert(bits.bytes() == (63usize + 61usize + 64usize + 2usize) * 8usize)
+    assert_scan_matches_unmasked(chunk, table, [0, i32.MIN], [1, 3, 17])
+    let first = chunk.scan_random_ticks_by(bits, table, 31, 0, 3, 0)
+    assert(first == (1013904223, 31usize, 0, 7, 11, 12, grass, table.flags(grass)))
+    _ = chunk.set_block(table, 0, 4, 0, AIR_STATE)
+    _ = chunk.set_block(table, 7, y + 11, 12, AIR_STATE)
+    for state in [grass, stone, AIR_STATE] {
+        _ = chunk.set_block(table, 15, y + 14, 3, state)
+        for speed in [1, 2, 3, 4, 17] {
+            let got = chunk.scan_random_ticks_by(bits, table, 31, 1, speed, first.0)
+            assert(got == chunk.scan_random_ticks(table, 31, 1, speed, first.0))
+            if state == grass and speed > 1 {
+                assert(got == (-239350404, 31usize, 1, 15, 14, 3, grass, table.flags(grass)))
+            }
+        }
+    }
+    // A newly active row isn't in the retained masks and must take its roll.
+    _ = chunk.set_block(table, 7, 62 * 16 + 11, 12, lava)
+    assert(chunk.scan_random_ticks_by(bits, table, 62, 0, 3, 0) == (1013904223, 62usize, 0, 7, 11, 12, lava, table.flags(lava)))
+}
+
+// With either layout, a possible hit must still read the state. After a
+// real hit the rest of the section sees writes made before resuming it.
+fn changed_bit_rolls(table: BlockStates, grass: u32, lava: u32, stone: u32) {
+    for dense in [false, true] {
+        var chunk = Chunk.new(table, 0, 64, 0u32)
+        _ = chunk.set_block(table, 7, 11, 12, grass)
+        _ = chunk.set_block(table, 15, 14, 3, lava)
+        _ = chunk.set_block(table, 6, 1013, 1, lava)
+        if dense {
+            for y in 0..6 { _ = chunk.set_block(table, 0, y, 0, grass) }
+        }
+        chunk.share()
+        let bits = chunk.tick_bits_now(table)!
+        assert(bits.bytes() == (if dense { 1024usize } else { 40usize }))
+        let first = chunk.scan_random_ticks_by(bits, table, 0, 0, 3, 0)
+        assert(first == (1013904223, 0usize, 0, 7, 11, 12, grass, table.flags(grass)))
+
+        // Keep a positive bit for the first position only as a hint.
+        // A false hit here would hide the fluid on the very next draw.
+        for state in [stone, AIR_STATE] {
+            _ = chunk.set_block(table, 7, 11, 12, state)
+            for speed in [0, 1, 2, 3, 4, 127] {
+                let actual = chunk.scan_random_ticks_by(bits, table, 0, 0, speed, 0)
+                assert(actual == chunk.scan_random_ticks(table, 0, 0, speed, 0))
+                if speed > 1 { assert(actual == (-239350404, 0usize, 1, 15, 14, 3, lava, table.flags(lava))) }
+            }
+        }
+        _ = chunk.set_block(table, 7, 11, 12, grass)
+        chunk.hold_tick_bits(some(bits))
+        _ = chunk.set_block(table, 15, 14, 3, grass)
+        let second = chunk.scan_random_ticks(table, 0, 1, 3, first.0)
+        assert(second == (-239350404, 0usize, 1, 15, 14, 3, grass, table.flags(grass)))
+        _ = chunk.set_block(table, 7, 11, 12, AIR_STATE)
+        _ = chunk.set_block(table, 15, 14, 3, AIR_STATE)
+        if dense {
+            for y in 0..6 { _ = chunk.set_block(table, 0, y, 0, AIR_STATE) }
+        }
+        assert(chunk.ticking_mask() == 1u64 << 63u64)
+        let last = chunk.scan_random_ticks(table, 0, 2, 3, second.0)
+        assert(last == (1901463256, 63usize, 0, 6, 5, 1, lava, table.flags(lava)))
+        assert(chunk.scan_random_ticks(table, 63, 1, 0, last.0) == (last.0, 64usize, -1, 0, 0, 0, AIR_STATE, 0u32))
+    }
+}
+
+// With seed zero the first three rolls miss the only ticking block of
+// section 0. In section 63, let each roll in turn be the first to hit.
+fn first_bit_roll(table: BlockStates, grass: u32, lava: u32) {
+    var chunk = Chunk.new(table, 0, 64, 0u32)
+    _ = chunk.set_block(table, 0, 0, 0, grass)
+    _ = chunk.set_block(table, 0, 1008, 0, grass)
+    for first in [3, 2, 1, 0] {
+        if first == 2 { _ = chunk.set_block(table, 5, 1008, 2, lava) }
+        if first == 1 { _ = chunk.set_block(table, 9, 1020, 1, grass) }
+        if first == 0 { _ = chunk.set_block(table, 6, 1013, 1, lava) }
+        let bits = chunk.tick_bits_now(table)!
+        let (rv, sec, roll, x, y, z, state, flags) = chunk.scan_random_ticks_by(bits, table, 0usize, 0, 3, 0)
+        if first == 3 {
+            assert(roll == -1 and sec == 64usize and rv == -306050284)
+        } else {
+            assert(roll == first and sec == 63usize and flags == table.flags(state))
+            if first == 0 { assert((x, y, z, state, rv) == (6, 5, 1, lava, 1901463256)) }
+            if first == 1 { assert((x, y, z, state, rv) == (9, 12, 1, grass, -1871640601)) }
+            if first == 2 { assert((x, y, z, state, rv) == (5, 0, 2, lava, -306050284)) }
+        }
+    }
+    assert_scan_matches_unmasked(chunk, table, [0, -1, i32.MIN, i32.MAX], [0, 1, 2, 3, 4, 127])
+}
+
+pub fn main() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    let grass = default_state("grass_block")
+    let lava = default_state("lava")
+    let stone = default_state("stone")
+    first_bit_roll(table, grass, lava)
+    changed_bit_rolls(table, grass, lava, stone)
+    sparse_continuations(table, grass, lava, stone)
+    println("ok")
+}
