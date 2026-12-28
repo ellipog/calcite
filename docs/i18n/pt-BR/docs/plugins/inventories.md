@@ -109,7 +109,7 @@ Na mesma chamada de região, passe o conteúdo atual do espaço de `inventory_ge
 
 Vincule uma pilha com `edit.bind_to(ctx, owner)`, em que `owner` é o UUID do jogador. Consulte o vínculo com `edit.bound_to(ctx)` ou remova-o com `edit.unbind(ctx)`. Salve a pilha editada. O UUID fica visível em `minecraft:custom_data` na chave `calcite:soulbound`. Servidores antigos sem esse recurso o tratam como um dado comum.
 
-O dono pode mover e equipar o item, mas não pode jogá-lo no chão nem guardá-lo em um baú. Ele mantém o item ao morrer, mesmo com a maldição do desaparecimento. A restrição também vale para trouxas e caixas que contenham o item. Funis não podem movê-lo. O item ainda pode se desgastar ou ser consumido. Operadores e plugins com permissão de escrita podem substituí-lo ou removê-lo.
+O dono pode mover e equipar o item, mas não pode jogá-lo no chão nem guardá-lo em um baú. Um bloco vinculado não pode ser colocado. Ele mantém o item ao morrer, mesmo com a maldição do desaparecimento. A restrição também vale para trouxas e caixas que contenham o item. Funis não podem movê-lo. O item ainda pode se desgastar ou ser consumido. Operadores e plugins com permissão de escrita podem substituí-lo ou removê-lo.
 
 ### Lore por jogador {#lore-per-viewer}
 

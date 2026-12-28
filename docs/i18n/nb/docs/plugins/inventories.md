@@ -109,7 +109,7 @@ Send gjeldende plass fra `inventory_get` til `spend` i samme regionkall. Kall ba
 
 Bind en stabel med `edit.bind_to(ctx, owner)`, der `owner` er spillerens UUID. Les bindingen med `edit.bound_to(ctx)` eller fjern den med `edit.unbind(ctx)`. Lagre den endrede stabelen. UUID-en er synlig i `minecraft:custom_data` under `calcite:soulbound`. Eldre servere uten støtte behandler den som vanlige data.
 
-Eieren kan flytte og utstyre seg med gjenstanden, men kan ikke kaste den eller legge den i en kiste. Eieren beholder den ved død, selv med forsvinningsforbannelsen. Begrensningen gjelder også poser og bokser som inneholder den. Trakter kan ikke flytte den. Den kan fortsatt bli slitt eller brukt opp. Operatører og programtillegg med skrivetilgang kan erstatte eller fjerne den.
+Eieren kan flytte og utstyre seg med gjenstanden, men kan ikke kaste den eller legge den i en kiste. En bundet blokk kan ikke plasseres. Eieren beholder den ved død, selv med forsvinningsforbannelsen. Begrensningen gjelder også poser og bokser som inneholder den. Trakter kan ikke flytte den. Den kan fortsatt bli slitt eller brukt opp. Operatører og programtillegg med skrivetilgang kan erstatte eller fjerne den.
 
 ### Lore per spiller {#lore-per-viewer}
 

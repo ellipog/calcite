@@ -109,7 +109,7 @@ Funkcje `put_data` i `put_tag` zapisują dane `custom_data` w przestrzeni nazw w
 
 Przypisz stos do gracza za pomocą `edit.bind_to(ctx, owner)`, gdzie `owner` to UUID gracza. Odczytaj powiązanie przez `edit.bound_to(ctx)` lub usuń je przez `edit.unbind(ctx)`. Zapisz zmieniony stos. UUID jest widoczny w `minecraft:custom_data` pod kluczem `calcite:soulbound`. Starsze serwery bez tej funkcji traktują go jak zwykłe dane.
 
-Właściciel może przenosić i zakładać przedmiot, ale nie może go wyrzucić ani włożyć do skrzyni. Zachowuje go po śmierci nawet z klątwą znikania. Ograniczenia obejmują też zawierające go sakwy i skrzynie. Leje nie mogą go przenosić. Przedmiot nadal się zużywa i można go spożyć. Operatorzy i wtyczki z prawem zapisu mogą go zastąpić lub usunąć.
+Właściciel może przenosić i zakładać przedmiot, ale nie może go wyrzucić ani włożyć do skrzyni. Przypisanego bloku nie można postawić. Zachowuje go po śmierci nawet z klątwą znikania. Ograniczenia obejmują też zawierające go sakwy i skrzynie. Leje nie mogą go przenosić. Przedmiot nadal się zużywa i można go spożyć. Operatorzy i wtyczki z prawem zapisu mogą go zastąpić lub usunąć.
 
 ### Indywidualne opisy przedmiotów {#lore-per-viewer}
 
