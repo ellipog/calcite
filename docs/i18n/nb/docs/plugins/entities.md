@@ -171,7 +171,7 @@ pub struct Brute {
 
 | Nøkkel i `mob` | Hva den er |
 | --- | --- |
-| `base` | Mobben den bygger på: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` eller fra API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` eller `minecraft:iron_golem`. Fra API 1.53 også `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` og `minecraft:guardian`. |
+| `base` | Mobben den bygger på: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` eller fra API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` eller `minecraft:iron_golem`. Fra API 1.55 også `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` og `minecraft:guardian`. |
 | `attributes` | Grunnverdier for hvert attributt (standard er de samme som i basen). En mob starter med full helse. `minecraft:scale` gir den en annen størrelse, som vanilla-klienter også viser. Et attributt som verken basen eller et mål i `goals` gir den, eller en verdi utenfor området, blir avvist. |
 | `experience` | Erfaringen den gir når en spiller dreper den, opptil 1 000 000 (standard er det samme som basen). |
 | `name` | Hva den heter når klienten ikke har noen oversettelse av typen. |
@@ -260,7 +260,7 @@ For serveren er den fortsatt basen og har størrelsen til basen, så velg en som
 
 Mobben lagrer dem etter navn under `calcite:data` i NBT-dataene sine. `entity_nbt_merge` med `{"calcite:data":{"brutes:mood":2}}` endrer én. Mangler en verdi, eller passer den ikke til codecen, gjelder standardverdien. Codecer som trenger registrene til serveren, som `item` og `text`, blir avvist.
 
-`data` og en annen `template` enn basen kom med API 1.53.
+`data` og en annen `template` enn basen kom med API 1.55.
 
 ### Å spawne av seg selv {#spawning-by-itself}
 

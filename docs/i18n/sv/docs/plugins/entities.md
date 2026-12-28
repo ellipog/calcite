@@ -171,7 +171,7 @@ pub struct Brute {
 
 | Nyckel i `mob` | Vad den är |
 | --- | --- |
-| `base` | Mobben den bygger på: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` eller från API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` eller `minecraft:iron_golem`. Från API 1.53 även `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` och `minecraft:guardian`. |
+| `base` | Mobben den bygger på: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` eller från API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` eller `minecraft:iron_golem`. Från API 1.55 även `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` och `minecraft:guardian`. |
 | `attributes` | Grundvärden per attribut (standard är basens). En mobb börjar med full hälsa. `minecraft:scale` ger den en annan storlek, som vanilla-klienter också visar. Ett attribut som varken basen eller ett mål i `goals` ger den, eller ett värde utanför dess intervall, avvisas. |
 | `experience` | Vad den ger när en spelare dödar den, upp till 1 000 000 (standard är basens). |
 | `name` | Vad den heter när en klient saknar översättning för typen. |
@@ -260,7 +260,7 @@ För servern är den fortfarande sin bas och har basens storlek, så välj en so
 
 Mobben sparar dem efter namn under `calcite:data` i sin NBT. `entity_nbt_merge` med `{"calcite:data":{"brutes:mood":2}}` ändrar ett av dem. Ett värde som saknas eller inte passar sin codec räknas som standardvärdet. Codecar som behöver serverns register, som `item` och `text`, nekas.
 
-`data` och en annan `template` än basen kom med API 1.53.
+`data` och en annan `template` än basen kom med API 1.55.
 
 ### Att spawna av sig själv {#spawning-by-itself}
 

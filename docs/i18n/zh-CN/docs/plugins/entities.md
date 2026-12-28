@@ -171,7 +171,7 @@ pub struct Brute {
 
 | `mob` 中的键 | 含义 |
 | --- | --- |
-| `base` | 作为基础的生物：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow`、`minecraft:pig`，从 API 1.51 起还有 `minecraft:sheep`、`minecraft:chicken`、`minecraft:wolf`、`minecraft:creeper`、`minecraft:enderman` 或 `minecraft:iron_golem`。从 API 1.53 起还有 `minecraft:blaze`、`minecraft:phantom`、`minecraft:ghast`、`minecraft:vex`、`minecraft:squid`、`minecraft:glow_squid`、`minecraft:dolphin`和 `minecraft:guardian`。 |
+| `base` | 作为基础的生物：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow`、`minecraft:pig`，从 API 1.51 起还有 `minecraft:sheep`、`minecraft:chicken`、`minecraft:wolf`、`minecraft:creeper`、`minecraft:enderman` 或 `minecraft:iron_golem`。从 API 1.55 起还有 `minecraft:blaze`、`minecraft:phantom`、`minecraft:ghast`、`minecraft:vex`、`minecraft:squid`、`minecraft:glow_squid`、`minecraft:dolphin`和 `minecraft:guardian`。 |
 | `attributes` | 各属性的基础值（默认与基础生物相同）。生物生成时生命值是满的。`minecraft:scale` 改变它的大小，原版客户端也会照此显示。基础生物和 `goals` 中的 goal 都不提供的属性，或超出范围的值会被拒绝。 |
 | `experience` | 玩家杀死它时掉落的经验，最多 1,000,000（默认与基础生物相同）。 |
 | `name` | 客户端没有该类型的译名时显示的名称。 |
@@ -260,7 +260,7 @@ pub struct Lurker {
 
 这些值按名称保存在该生物 NBT 的 `calcite:data` 中。用 `{"calcite:data":{"brutes:mood":2}}` 调用 `entity_nbt_merge` 可以修改其中一个。缺少的值或不符合其编解码器的值按默认值处理。需要服务器注册表的编解码器（例如 `item` 和 `text`）会被拒绝。
 
-`data` 和不同于基础生物的 `template` 自 API 1.53 起可用。
+`data` 和不同于基础生物的 `template` 自 API 1.55 起可用。
 
 ### 自然生成 {#spawning-by-itself}
 

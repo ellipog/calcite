@@ -171,7 +171,7 @@ pub struct Brute {
 
 | Key in `mob` | What it is |
 | --- | --- |
-| `base` | The mob it's made on: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig`, or since API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` or `minecraft:iron_golem`. Since API 1.53 also `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` and `minecraft:guardian`. |
+| `base` | The mob it's made on: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig`, or since API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` or `minecraft:iron_golem`. Since API 1.55 also `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` and `minecraft:guardian`. |
 | `attributes` | Base values by attribute (default the base's). A mob starts at its full health. `minecraft:scale` gives it another size, which vanilla clients draw. An attribute that neither the base nor a goal in `goals` gives it, or a value out of its range, is refused. |
 | `experience` | What a player's kill gives, up to 1,000,000 (default the base's). |
 | `name` | What it's called where a client has no translation for the type. |
@@ -260,7 +260,7 @@ To the server it's still its base, with the base's size, so pick one that's abou
 
 The mob keeps them by name under `calcite:data` in its NBT. `entity_nbt_merge` with `{"calcite:data":{"brutes:mood":2}}` changes one. A value that's missing or doesn't fit its codec counts as the default. Codecs that need the server's registries, such as `item` and `text`, are refused.
 
-`data` and a `template` other than the base came in API 1.53.
+`data` and a `template` other than the base came in API 1.55.
 
 ### Spawning by itself
 

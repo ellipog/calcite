@@ -171,7 +171,7 @@ pub struct Brute {
 
 | Schlüssel in `mob` | Bedeutung |
 | --- | --- |
-| `base` | Der Mob, auf dem er aufbaut: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` oder ab API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` oder `minecraft:iron_golem`. Ab API 1.53 auch `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` und `minecraft:guardian`. |
+| `base` | Der Mob, auf dem er aufbaut: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` oder ab API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` oder `minecraft:iron_golem`. Ab API 1.55 auch `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` und `minecraft:guardian`. |
 | `attributes` | Grundwerte je Attribut (Standard sind die der Basis). Ein Mob beginnt mit voller Gesundheit. `minecraft:scale` gibt ihm eine andere Größe, die auch Vanilla-Clients anzeigen. Ein Attribut, das weder die Basis noch ein Ziel aus `goals` mitbringt, oder ein Wert außerhalb seines Bereichs wird abgelehnt. |
 | `experience` | Die Erfahrung, wenn ein Spieler ihn tötet, höchstens 1.000.000 (Standard ist die der Basis). |
 | `name` | Sein Name, wenn ein Client keine Übersetzung für den Typ hat. |
@@ -260,7 +260,7 @@ Für den Server bleibt er seine Basis und hat deren Größe, wähle also einen e
 
 Der Mob speichert sie nach Namen unter `calcite:data` in seinen NBT-Daten. `entity_nbt_merge` mit `{"calcite:data":{"brutes:mood":2}}` ändert einen. Fehlt ein Wert oder passt er nicht zu seinem Codec, gilt der Standardwert. Codecs, die die Register des Servers brauchen, etwa `item` und `text`, werden abgelehnt.
 
-`data` und ein anderes `template` als die Basis sind ab API 1.53 verfügbar.
+`data` und ein anderes `template` als die Basis sind ab API 1.55 verfügbar.
 
 ### Von selbst spawnen {#spawning-by-itself}
 
