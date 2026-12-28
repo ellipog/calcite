@@ -193,7 +193,7 @@ From RCON, `update` and `upgrade` need `restart-into-from-rcon=true`; `update ch
 
 Plugins can show virtual HUD elements to selected players without changing the world scoreboard.
 
-The default `plugin-reload-registry-policy=refuse` requires `/restart` for changes to synced registries. Set `reconfigure` to allow additions without disconnecting players. Existing IDs, block-state ranges and handles stay the same. Removals, replacements and network-hook changes still require `/restart`. Reloads are refused while recording or replaying.
+The default `plugin-reload-registry-policy=refuse` requires `/restart` for changes to synced registries. Set `reconfigure` to allow additions without disconnecting players. Existing IDs, block-state ranges and handles stay the same. Outside a plugin's own recipes, removing or replacing registry entries still requires `/restart`, as does changing network hooks. Reloads are refused while recording or replaying.
 
 With `reconfigure`, `/plugin reload` lets a plugin add, change or remove its own [recipes](../plugins/registries.md#recipes). If only recipes change, players stay in play without going through client configuration.
 

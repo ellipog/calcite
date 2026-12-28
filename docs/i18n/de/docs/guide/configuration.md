@@ -193,7 +193,7 @@ Nur `upgrade` wechselt zu einer neueren Minecraft-Version. Mit zwei Einstellunge
 
 Plugins können ausgewählten Spielern virtuelle HUD-Elemente anzeigen, ohne die Anzeigetafel der Welt zu verändern.
 
-Mit der Standardeinstellung `plugin-reload-registry-policy=refuse` erfordern Änderungen an synchronisierten Registries einen Neustart mit `/restart`. Mit `reconfigure` erlaubst du Ergänzungen, ohne die Spielerverbindungen zu trennen. Bestehende IDs, Wertebereiche für Blockzustände und Handles bleiben gleich. Zum Entfernen oder Ersetzen von Einträgen sowie für Änderungen an Netzwerk-Hooks ist weiterhin `/restart` nötig. Während einer Aufzeichnung oder Wiedergabe lassen sich Plugins nicht neu laden.
+Mit der Standardeinstellung `plugin-reload-registry-policy=refuse` erfordern Änderungen an synchronisierten Registries einen Neustart mit `/restart`. Mit `reconfigure` erlaubst du Ergänzungen, ohne die Spielerverbindungen zu trennen. Bestehende IDs, Wertebereiche für Blockzustände und Handles bleiben gleich. Zum Entfernen oder Ersetzen von Einträgen außer eigenen Rezepten und für Änderungen an Netzwerk-Hooks brauchst du weiterhin `/restart`. Während einer Aufzeichnung oder Wiedergabe lassen sich Plugins nicht neu laden.
 
 Mit `reconfigure` kann ein Plugin bei `/plugin reload` eigene [Rezepte](../plugins/registries.md#recipes) hinzufügen, ändern oder entfernen. Ändern sich nur Rezepte, spielen die Spieler ohne erneute Clientkonfiguration weiter.
 

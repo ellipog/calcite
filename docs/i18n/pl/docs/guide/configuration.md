@@ -193,7 +193,7 @@ Aby wykonać przez RCON polecenia `update` i `upgrade`, ustaw `restart-into-from
 
 Wtyczki mogą pokazywać wybranym graczom wirtualne elementy interfejsu (HUD) bez zmieniania tablicy wyników świata.
 
-Przy domyślnym ustawieniu `plugin-reload-registry-policy=refuse` zmiany w rejestrach synchronizowanych z klientami wymagają wykonania `/restart`. Ustaw `reconfigure`, aby zezwolić na dodawanie wpisów bez rozłączania graczy. Istniejące identyfikatory, zakresy stanów bloków i uchwyty pozostają bez zmian. Usuwanie i zastępowanie wpisów oraz zmiany w funkcjach przechwytujących ruch sieciowy nadal wymagają `/restart`. Podczas nagrywania i odtwarzania serwer odrzuca próby ponownego wczytania wtyczek.
+Przy domyślnym ustawieniu `plugin-reload-registry-policy=refuse` zmiany w rejestrach synchronizowanych z klientami wymagają wykonania `/restart`. Ustaw `reconfigure`, aby zezwolić na dodawanie wpisów bez rozłączania graczy. Istniejące identyfikatory, zakresy stanów bloków i uchwyty pozostają bez zmian. Usunięcie lub zastąpienie wpisów innych niż własne receptury wtyczki oraz zmiana funkcji przechwytujących ruch sieciowy nadal wymagają `/restart`. Podczas nagrywania i odtwarzania serwer odrzuca próby ponownego wczytania wtyczek.
 
 Ustawienie `reconfigure` pozwala wtyczce dodawać, zmieniać i usuwać własne [receptury](../plugins/registries.md#recipes) podczas `/plugin reload`. Jeśli zmieniają się tylko receptury, gracze kontynuują grę bez ponownej konfiguracji klienta.
 

@@ -66,7 +66,7 @@ W poniższych sytuacjach serwer odmawia ponownego wczytania wtyczki i pozostawia
 - Wtyczka jest aktualnie używanym lokalnym dostawcą tożsamości lub tłumaczy protokół aktywnego połączenia.
 - Wtyczka trafiła do kwarantanny z powodu awarii albo jest wtyczką natywną, którą od uruchomienia serwera wczytano ponownie już 32 razy.
 - Nowa wersja nie przechodzi kontroli wykonywanych przy starcie serwera. Przyczyną może być wersja API lub protokołu, poziom zaufania albo błąd kompilacji.
-- Wtyczka generuje teren, zmienia funkcje przechwytujące ruch sieciowy, usuwa lub zastępuje własne wpisy w rejestrach albo dodaje wpisy przy domyślnych zasadach modyfikowania rejestrów.
+- Wtyczka generuje teren, zmienia funkcje przechwytujące ruch sieciowy, usuwa lub zastępuje własne wpisy w rejestrach inne niż receptury albo dodaje wpisy przy domyślnych zasadach modyfikowania rejestrów.
 - Nowa wersja otrzymuje inne uprawnienia, ma inny poziom zaufania, wskazuje inny katalog danych albo jej pakiet zawiera inną paczkę danych.
 - Zależna wtyczka nie akceptuje nowej wersji i nie zostanie następnie zastąpiona wersją, która ją akceptuje. Odmowa nastąpi też wtedy, gdy sama nowa wersja wymaga innej wtyczki, która nie działa na serwerze w wymaganej wersji.
 - Nowa wersja uniemożliwia innej wtyczce dalsze korzystanie z jednej ze swoich usług, a serwer nie wczyta potem ponownie tej drugiej wtyczki.
@@ -79,7 +79,7 @@ Ustawienie `reconfigure` pozwala wtyczce dodawać, zmieniać i usuwać własne [
 
 Stara wersja wykonuje `on_unload`, zanim nowa wywoła `on_load`. Jeśli rejestracje lub usługi eksportowane przez nową wersję są niezgodne z dotychczasowymi albo wątki robocze nie mogą przełączyć się na nowe rejestry, stara wersja wznawia pracę z własnymi rejestracjami i usługami.
 
-Przy domyślnym ustawieniu `plugin-reload-registry-policy=refuse` każda zmiana w synchronizowanych rejestrach wymaga użycia `/restart`. Ustaw `reconfigure`, aby zezwolić na dodawanie wpisów bez rozłączania graczy. Istniejące identyfikatory, zakresy stanów bloków i uchwyty pozostaną bez zmian. Usuwanie i zastępowanie wpisów oraz zmiany funkcji przechwytujących ruch sieciowy nadal wymagają `/restart`. Podczas nagrywania lub odtwarzania serwer odmawia ponownego wczytania wtyczek.
+Przy domyślnym ustawieniu `plugin-reload-registry-policy=refuse` każda zmiana w synchronizowanych rejestrach wymaga użycia `/restart`. Ustaw `reconfigure`, aby zezwolić na dodawanie wpisów bez rozłączania graczy. Istniejące identyfikatory, zakresy stanów bloków i uchwyty pozostaną bez zmian. Usunięcie lub zastąpienie wpisów innych niż własne receptury wtyczki oraz zmiana funkcji przechwytujących ruch sieciowy nadal wymagają `/restart`. Podczas nagrywania lub odtwarzania serwer odmawia ponownego wczytania wtyczek.
 
 ## Biblioteki natywne {#native-libraries}
 

@@ -14436,8 +14436,7 @@ impl Network {
 
     // The result belongs to the grid's menu. Keep its inputs, cursor and
     // window, and use the usual Grid effect to advance just that window's state.
-    fn refresh_recipe_previews(mut self, con: mut Connection, was: Recipes, recipes: Shared<Recipes>, matchers_only: bool = false) {
-        if not matchers_only and was.declared.is_empty() and recipes.value.declared.is_empty() { return }
+    fn refresh_recipe_previews(mut self, con: mut Connection, was: Recipes, recipes: Shared<Recipes>, matchers_only: bool) {
         var fx = List<Effect>()
         var sync = false
         {
@@ -14476,16 +14475,23 @@ impl Network {
         if sync { self.send_container(mut con) }
     }
 
-    // A new live instance can answer the same recipe differently. The
-    // client's book is unchanged, but a result already shown may be stale.
-    fn refresh_crafting_matchers(mut self, serializers: Set<String>) {
+    // Asking about a grid can start a live instance. Every book must have
+    // its new positions and every replacement its on_reload before then.
+    fn refresh_plugin_previews(mut self, previous: Shared<Recipes>?, serializers: Set<String>) {
+        if previous == none and serializers.is_empty() { return }
         let recipes = self.world.recipes.copy() else return
-        if not recipes.value.asks or not recipes.value.crafting.any(|r| r.asked != none and serializers.contains(r.kind)) { return }
-        self.forget_crafts()
+        let was = previous.copy() ?? recipes.copy()
+        let declared = previous != none and (not was.value.declared.is_empty() or not recipes.value.declared.is_empty())
+        // A pack can shadow every declaration and still use this plugin's
+        // serializer. Its answer can change without any change to the book.
+        if not declared {
+            if serializers.is_empty() or not recipes.value.asks or not recipes.value.crafting.any(|r| r.asked != none and serializers.contains(r.kind)) { return }
+            self.forget_crafts()
+        }
         for i in 0..self.connections.len() {
             if not self.playing(i) { continue }
             var con = self.take_conn(i) else continue
-            self.refresh_recipe_previews(mut con, recipes.value, recipes, matchers_only: true)
+            self.refresh_recipe_previews(mut con, was.value, recipes, matchers_only: not declared)
             self.put_conn(i, con)
         }
     }
@@ -14503,13 +14509,13 @@ impl Network {
         }
     }
 
-    fn install_recipes(mut self, registered: List<(Identifier, List<u8>)>) {
-        if registered.is_empty() and self.registered_recipes == none { return }
+    fn install_recipes(mut self, registered: List<(Identifier, List<u8>)>) -> Shared<Recipes>? {
+        if registered.is_empty() and self.registered_recipes == none { return none }
         self.registered_recipes = if registered.is_empty() { none } else { some(Shared(registered.copy())) }
         self.forget_crafts()
         self.refresh_station_loot()
-        let was = self.world.recipes.copy() else return
-        let r = self.world.registries.copy() else return
+        let was = self.world.recipes.copy() else return none
+        let r = self.world.registries.copy() else return none
         var lines = List<Entry>()
         let recipes = self.build_recipes(r.value, mut lines)
         for e in lines { self.logs.push(e.copy()) }
@@ -14528,9 +14534,9 @@ impl Network {
                 self.send(mut con, update, State.Play)
                 self.send_recipe_book(mut con)
             }
-            self.refresh_recipe_previews(mut con, was.value, recipes)
             self.put_conn(i, con)
         }
+        return some(was)
     }
 
     fn ensure_recipes(mut self) {
@@ -23121,17 +23127,18 @@ impl Network {
 
 impl ReloadRegistries for Network {
     fn allowed(self) -> bool {
-        if not self.registry_reload_allowed or self.link.recording() or self.link.replaying() { return false }
-        for c in self.connections {
-            if let cx_fb_14776 = c {
-                let con = cx_fb_14776.value else panic("empty conn")
-                if not con.closing and not con.gone and (con.phase == Phase.Configuration or con.registry_configuring or con.carried.reconfiguring) { return false }
-            }
-        }
-        return true
+        return self.registry_reload_allowed and not self.link.recording() and not self.link.replaying()
     }
 
     fn install(mut self, custom: Shared<PluginRegistries>, previous: PluginRegistries) -> Shared<TerrainRegistries> ! PluginProblem {
+        // A recipe-only change never comes here. Only a registry switch
+        // would restart a configuration that's already in progress.
+        for c in self.connections {
+            if let cx_fb_14776 = c {
+                let con = cx_fb_14776.value else panic("empty conn")
+                if not con.closing and not con.gone and (con.phase == Phase.Configuration or con.registry_configuring or con.carried.reconfiguring) { fail PluginProblem.ReloadRegistries }
+            }
+        }
         let (terrain, world, configuration, prepared) = match self.prepare_registry_reload(custom, previous) {
             ok(p) => p,
             err(e) => fail PluginProblem.LoadFailed(e),
@@ -39388,9 +39395,10 @@ impl Network {
                 next.replay_clocks(clocks)
             }
         }
-        self.install_recipes(next.bindings.custom.value.crafting.entries)
+        let previous = self.install_recipes(next.bindings.custom.value.crafting.entries)
         self.driver.value = some(Driver { host: next })
         self.bind_plugin_recipes()
+        self.refresh_plugin_previews(previous, Set<String>())
         self.rules_shown = none
         self.publish_world_state()
         self.refresh_plugin_resource_pack()
@@ -44979,13 +44987,18 @@ impl Network {
         }
         let serializers = self.driver.value!.host.reloaded_serializers.copy()
         if let d = mut self.driver.value { d.host.reloaded_serializers.clear() }
+        var previous: Shared<Recipes>? = none
         if self.driver.value!.host.recipes_changed {
             let custom = self.driver.value!.host.bindings.custom.copy()
             if let d = mut self.driver.value { d.host.recipes_changed = false }
-            self.install_recipes(custom.value.crafting.entries)
-            self.bind_plugin_recipes()
-        } else if not serializers.is_empty() {
-            self.refresh_crafting_matchers(serializers)
+            previous = self.install_recipes(custom.value.crafting.entries)
+            if self.world.recipes != none {
+                self.bind_plugin_recipes()
+            } else if self.driver.value!.host.plugins.any(|p| p.enabled and p.granted & (1u64 << CAP_MODDED_CLIENTS) != 0) {
+                // An empty server may have let the table go. A stream
+                // reader still needs it in on_reload before anyone joins.
+                self.ensure_recipes()
+            }
         }
         for slot in self.by_joining() {
             if self.connections[slot]!.value!.player.rank == none and self.connections[slot]!.value!.skins == none and self.connections[slot]!.value!.item_lore == none and self.connections[slot]!.value!.own_time == none and self.connections[slot]!.value!.own_weather == none { continue }
@@ -45004,6 +45017,7 @@ impl Network {
         // The rest of the barrier calls the claims of the plugins now in place (CAL-2203).
         self.reframe_rules()
         self.enter_reloaded_plugins()
+        self.refresh_plugin_previews(previous, serializers)
         if self.permission_paths != none { self.permission_restore = self.connections.len() }
         self.permission_paths = none
         for c in mut self.connections {
@@ -132986,11 +133000,9 @@ impl Network {
             let update = self.update_recipes()
             self.send(mut con, update, State.Play)
             self.send_recipe_book(mut con)
-            if let previous = was_recipes {
-                self.refresh_recipe_previews(mut con, previous.value, recipes)
-            }
             self.put_conn(i, con)
         }
+        self.refresh_plugin_previews(was_recipes, Set<String>())
         // Both /reload and a change of selected packs reach here only on success.
         self.data_event(EVENT_DATAPACK_RELOAD)
         if self.has_live() { self.live_calls(LIVE_CALL_RELOAD, []) }
@@ -178259,7 +178271,7 @@ impl Network {
         self.drain_between()
     }
 
-    // `on_reload` of the plugins granted `whole_world` that a reload just put in place, which sees
+    // The recipe stream is ready. Plugins granted `whole_world` also see
     // the server's worlds and players as any call of theirs does (CAL-2839).
     fn enter_reloaded_plugins(mut self) {
         let due = if let d = self.driver.value { d.host.has_entering() } else { false }
