@@ -4,10 +4,14 @@
 ///   it let it go reaches it, and it's offered to the next only once it's told to drop its packs.
 /// - One who can't go, for each reason there is, is never touched, and its server is told why.
 /// - Either server dying, or not doing its part, at each point of a switch leaves the client on a
-///   server: its own till it's let go, then the one it goes to, or the network's entry.
+///   server: the one it goes to, or the network's entry.
+/// - A client whose server is done with it, crashes or stops goes to the entry, which is told what it's
+///   from and why; to its own server where only that is up; and is told why and closed where neither is
+///   to be, or the network's stopping.
 /// - Between two of Calcite's own servers, a player leaves one and joins the other as anyone who logs
 ///   in does, a ban or a full server there keeps them where they are, and a place is kept for one who
-///   comes.
+///   comes. One kicked, or whose server stops, is back on the entry, though it's full, and told why; one
+///   kicked from the entry, or for another client of theirs, is disconnected.
 module test.server_switch
 
 import auth.profile.{GameProfile}
@@ -52,13 +56,17 @@ struct Player {
     codec: Codec
     state: State = State.Login
     threshold: i32 = -1
-    // What it was last told in chat since it was last in configuration, and why it was disconnected.
+    // What it was last told in chat since it was last in configuration, all it was told, and why it was
+    // disconnected.
     hears: String = String()
+    told: List<String> = List<String>()
     why: String = String()
     closed: bool = false
-    // How many times it was asked back to configuration, and told to drop its packs.
+    // How many times it was asked back to configuration, and told to drop its packs, and whether it was
+    // since it was last asked back.
     resets: usize = 0
     pops: usize = 0
+    popped: bool = false
     // Whether it puts off its answer to being asked back, and whether it has one to give.
     slow: bool = false
     owes: bool = false
@@ -112,6 +120,7 @@ impl Player {
                             self.state = State.Play
                         } else if id == ClientboundResourcePackPop.id(State.Configuration) {
                             self.pops += 1
+                            self.popped = true
                         } else if self.strict {
                             panic("server_switch: the client was sent {id} in configuration")
                         }
@@ -119,8 +128,10 @@ impl Player {
                     _ => {
                         if id == ClientboundSystemChat.id(State.Play) {
                             self.hears = ClientboundSystemChat.read(mut r)!.content.get_string(Language.empty())
+                            self.told.push(self.hears.copy())
                         } else if id == ClientboundStartConfiguration.id(State.Play) {
                             self.resets += 1
+                            self.popped = false
                             self.hears = String()
                             if self.slow { self.owes = true } else { self.acknowledge(net) }
                         } else if self.strict {
@@ -186,6 +197,8 @@ struct Fake {
     released: usize = 0
     stays: List<String> = List<String>()
     moved: bool = false
+    // The server that was done with that client, and why.
+    from: String = String()
     // The last offer it had, and the last number the client sent it.
     offer: (u32, List<u8>)? = none
     got: i64 = -1
@@ -289,8 +302,9 @@ impl Rig {
                 self.servers[i].offer = some((id, token.copy()))
                 let resume = Resume.from_blob(blob.copy())!
                 self.servers[i].moved = resume.moved
+                self.servers[i].from = "{resume.from} {resume.why}"
                 // It has read all it was sent as it was held, so what it says from here on is for this one.
-                assert(not resume.moved or self.player.pops >= self.player.resets, "server_switch: {self.servers[i].name} was offered the client before it dropped its packs")
+                assert(not resume.moved or self.player.popped, "server_switch: {self.servers[i].name} was offered the client before it dropped its packs")
                 if self.servers[i].takes == Takes.Never { return }
                 let c = net.connect_local(self.gate.local.copy())!
                 net.write(c, gate_hello(id, token))
@@ -607,8 +621,8 @@ fn the_next_server_fails() {
     rig.end()
 }
 
-// The server the client is on dies: before it's told to let it go, the client waits for it as through
-// any crash, and after, it goes on.
+// The server the client is on dies: before it's told to let it go, the client goes to the entry, and
+// after, it goes on.
 fn its_own_server_fails() {
     var rig = on_survival()
     rig.servers[2].answer = String()
@@ -616,11 +630,9 @@ fn its_own_server_fails() {
     rig.until_asked(2)
     rig.die(1)
     rig.answer(2, String("admitted"))
-    rig.rest(50)
-    check("{rig.at()} {rig.gate.counts()}", "configuration (1, 1)", String("the client is held for survival"))
-    rig.gate.server_up(1)
-    rig.until("play survival", "survival is back")
-    check("{rig.servers[1].moved}", "false", String("how survival is told the client is back"))
+    rig.until("play lobby", "survival died")
+    check("{rig.servers[0].from}", "survival ", String("what the entry is told of a crash"))
+    rig.talk(0, 4, "survival died")
     rig.end()
 
     rig = on_survival()
@@ -645,6 +657,81 @@ fn its_own_server_fails() {
     rig.ask(1, "arena")
     rig.until("play arena", "survival asked again")
     rig.end()
+}
+
+// The server the client is on is done with it, or gone, and where it goes then.
+fn done_with() {
+    let reason = Component.translatable("multiplayer.disconnect.kicked", []).to_json()
+    // Let go for a reason, over and over: it's on the entry, which is told of it once.
+    var rig = on_survival()
+    for n in 0..5 {
+        rig.net.write(rig.servers[1].line!.conn, record(LET_GO, reason.to_bytes()))
+        rig.until("play lobby", "survival was done with the client")
+        check("{rig.servers[0].from}", "survival {reason}", String("what the entry is told of why"))
+        rig.talk(0, i64(n), "survival was done with the client")
+        rig.ask(0, "survival")
+        rig.until("play survival", "the client goes back")
+        check("{rig.servers[1].from}", " ", String("what survival is told of one who comes by themselves"))
+    }
+    // The entry is down as survival crashes: whichever is up first has it, as it was on its own.
+    rig.die(0)
+    rig.die(1)
+    rig.rest(50)
+    check("{rig.at()} {rig.gate.counts()}", "configuration (1, 1)", String("where the client is with both down"))
+    rig.gate.server_up(1)
+    rig.until("play survival", "survival is back")
+    check("{rig.servers[1].moved} {rig.servers[1].from}", "false  ", String("how survival is told the client is back"))
+    rig.die(1)
+    rig.rest(50)
+    rig.gate.server_up(0)
+    rig.until("play lobby", "the entry is up first")
+    check("{rig.servers[0].moved} {rig.servers[0].from}", "true survival ", String("how the entry is told the client comes"))
+    rig.talk(0, 11, "the entry is up first")
+    rig.end()
+
+    // The entry has stopped for good: the client's told why its server was done with it, or that it's
+    // closed.
+    rig = on_survival()
+    rig.gate.server_gone(0)
+    rig.net.write(rig.servers[1].line!.conn, record(LET_GO, reason.to_bytes()))
+    rig.until("closed: multiplayer.disconnect.kicked", "survival was done with the client, and there's no entry")
+    rig.end()
+    rig = on_survival()
+    rig.die(0)
+    rig.die(1)
+    rig.rest(50)
+    rig.gate.server_gone(1)
+    rig.rest(50)
+    check("{rig.at()}", "configuration", String("where the client is, with survival gone and the entry on its way"))
+    rig.gate.server_gone(0)
+    rig.until("closed: multiplayer.disconnect.server_shutdown", "both are gone")
+    rig.end()
+    // Started again, it takes them.
+    rig = on_survival()
+    rig.gate.server_gone(0)
+    rig.gate.server_starting(0)
+    rig.die(1)
+    rig.rest(50)
+    rig.gate.server_up(0)
+    rig.gate.server_gone(1)
+    rig.until("play lobby", "the entry was started again")
+    rig.end()
+
+    // The network's stopping: one who's let go, one whose server goes, and one who waits.
+    for how in 0..3 {
+        rig = on_survival()
+        if how == 2 {
+            rig.die(0)
+            rig.die(1)
+            rig.rest(50)
+        }
+        rig.gate.stop_moving()
+        if how == 0 { rig.net.write(rig.servers[1].line!.conn, record(LET_GO, reason.to_bytes())) }
+        if how == 1 { rig.die(1) }
+        rig.until(if how == 0 { "closed: multiplayer.disconnect.kicked" } else { "closed: multiplayer.disconnect.server_shutdown" }, "the network stops, {how}")
+        check("{rig.servers[0].offer == none}", "true", String("whether the entry was offered the client"))
+        rig.end()
+    }
 }
 
 // A server that sleeps is woken for a client who'd come, who plays on till it's up; and one who leaves
@@ -679,7 +766,7 @@ struct Real {
     log: List<String> = List<String>()
 }
 
-fn calcite(net: Net, gate: Proxy, threshold: i32, places: i32) -> Network {
+fn calcite(net: Net, gate: Proxy, here: usize, threshold: i32, places: i32) -> Network {
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("switch"), 20, none), motd: "switch" }
     let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: threshold, log_ips: true, prevent_proxy_connections: false, velocity_secret: none }
     let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
@@ -687,6 +774,7 @@ fn calcite(net: Net, gate: Proxy, threshold: i32, places: i32) -> Network {
     world.settings.max_players = places
     var server = Network.new(Link.live(net), status, settings, Language.empty(), Services.offline(), configuration, world)
     server.set_gate(gate.local.copy())
+    server.set_members(gate.members[here].id.copy(), ["lobby", "survival", "arena"], [], String("lobby"))
     return server
 }
 
@@ -756,8 +844,8 @@ fn between_calcites() {
     let conn = net.connect("127.0.0.1", gate.port)!
     // A client's compression is its first server's for good, so the other's setting mustn't matter.
     var real = Real { gate: gate, net: net, player: Player { conn: conn, codec: Codec.new(), strict: false } }
-    real.servers.push(calcite(net, real.gate, 256, 1))
-    real.servers.push(calcite(net, real.gate, 64, 20))
+    real.servers.push(calcite(net, real.gate, 0, 256, 1))
+    real.servers.push(calcite(net, real.gate, 1, 64, 20))
     real.player.send(net, packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
     real.player.send(net, packet_bytes(ServerboundHello { name: "Alice", profile_id: Uuid.new(0, 0) }, State.Login))
     real.until(1, 0, "Alice logs in")
@@ -798,12 +886,59 @@ fn between_calcites() {
     check("{real.player.resets - resets}", "0", String("how many times Alice was asked back as she was refused"))
 }
 
+// Alice on `survival`, sent back to a lobby which has room for one, whose place is kept for Bob.
+fn sent_back() {
+    var gate = Proxy.open(Net.new()!, String("127.0.0.1"), 0)!
+    gate.members = [Member { id: "lobby", up: true }, Member { id: "survival", up: true }]
+    let net = Net.new()!
+    let conn = net.connect("127.0.0.1", gate.port)!
+    var real = Real { gate: gate, net: net, player: Player { conn: conn, codec: Codec.new(), strict: false } }
+    real.servers.push(calcite(net, real.gate, 0, 256, 1))
+    real.servers.push(calcite(net, real.gate, 1, 64, 20))
+    // The lobby has a name of its own for survival, which is what she's told.
+    real.servers[0].set_members(String("lobby"), ["lobby", "survival"], ["lobby", "The wilds"], String("lobby"))
+    real.player.send(net, packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
+    real.player.send(net, packet_bytes(ServerboundHello { name: "Alice", profile_id: Uuid.new(0, 0) }, State.Login))
+    real.until(1, 0, "Alice logs in")
+    let alice = GameProfile.offline("Alice").id
+    var w = Writer.new()
+    GameProfile.offline("Bob").write(mut w)
+    let bob = hex(w.into_bytes())
+    // Kicked, with a reason and without, banned, and with survival stopping.
+    for (command, why) in [("kick Alice Enough, Alice", "Enough, Alice"), ("kick Alice", "multiplayer.disconnect.kicked"), ("ban Alice", "multiplayer.disconnect.banned"), ("stop", "multiplayer.disconnect.server_shutdown")] {
+        assert(real.servers[0].send_on(alice, String("survival")))
+        real.until(0, 1, "Alice goes to survival")
+        real.servers[0].gate_offer(offer_of("admit 0b0b {bob} 127.0.0.1 5000")!, real.now)
+        check("{real.servers[0].take_gate_lines()}", "{[String("admitted 0b0b")]}", String("what the lobby says of Bob"))
+        real.player.told.clear()
+        real.servers[1].command(String(command))
+        let want = "You've been sent back from The wilds (survival): {why}"
+        let began = unsafe { Instant.now() }
+        while not real.player.told.contains(want.copy()) {
+            assert(ms_since(began) < 10000 and not real.player.closed, "server_switch: `{command}`: Alice was told {real.player.told}, want {want}; closed {real.player.closed} {real.player.why}; {real.log.join("\n")}")
+            real.turn()
+        }
+        real.until(1, 0, "Alice is back on the lobby")
+        if command == "ban Alice" { real.servers[1].command(String("pardon Alice")) }
+    }
+    // The lobby has nowhere to send her.
+    real.servers[0].command(String("kick Alice"))
+    let began = unsafe { Instant.now() }
+    while not real.player.closed {
+        assert(ms_since(began) < 10000, "server_switch: Alice is still on the lobby")
+        real.turn()
+    }
+    check(real.player.why, String("multiplayer.disconnect.kicked"), String("why Alice was disconnected from the lobby"))
+}
+
 pub fn main() {
     a_hundred_times()
     refused()
     the_next_server_fails()
     its_own_server_fails()
     asleep_and_gone()
+    done_with()
+    sent_back()
     between_calcites()
     println("ok")
 }
