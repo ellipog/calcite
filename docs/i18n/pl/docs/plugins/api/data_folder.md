@@ -11,7 +11,7 @@ Synchroniczny odczyt i zapis w jednym folderze w `plugins/`. Ścieżki są wzgl�
 
 ## data_folder_read
 
-Odczytuje cały plik. Jeśli plik ma więcej niż 16 MiB, zwraca `io_error`.
+Odczytuje cały plik. Jeśli plik ma więcej niż 16 MiB, zwraca `io_error`: taki plik odczytuje w częściach `data_folder_read_part`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -285,3 +285,23 @@ int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size
 | `path` | `str` | Folder lub pusta wartość dla samego folderu świata. |
 
 Wynik: `str`. Nazwy oddzielone bajtem zerowym. Dla pustego katalogu wynik jest pusty.
+
+## data_folder_read_part
+
+Odczytuje część pliku, np. takiego, który jest za duży dla `data_folder_read`. Mniej bajtów, niż zażądano, zwraca tylko na końcu pliku, a za nim żadnych. Każde wywołanie otwiera plik na nowo, więc jeśli zmieni się on między dwoma wywołaniami, części mogą pochodzić z obu wersji. `bad_argument` przy ponad 16 MiB naraz.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 706 | 1.37 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_data_folder_read_part(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint64_t from, uint64_t length, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `path` | `str` | Plik. |
+| `from` | `u64` | Pozycja pierwszego bajtu w pliku. |
+| `length` | `u64` | Liczba bajtów, maksymalnie 16 MiB. |
+
+Wynik: `bytes`. Odczytane bajty.

@@ -11,7 +11,7 @@ Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke r
 
 ## data_folder_read
 
-Leser en hel fil. En over 16 MiB gir `io_error`.
+Leser en hel fil. En over 16 MiB gir `io_error`: `data_folder_read_part` leser den i deler.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -285,3 +285,23 @@ int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size
 | `path` | `str` | Mappen, eller tomt for selve verdensmappen. |
 
 Resultat: `str`. Navnene med en nullbyte mellom seg, tomt for en tom mappe.
+
+## data_folder_read_part
+
+Leser en del av en fil, for en som er større enn `data_folder_read` tar. Gir færre byte enn det ble bedt om bare ved slutten av filen, og ingen etter den. Hvert kall åpner filen på nytt, så en fil som endres mellom to kall, kan gi deler av begge. `bad_argument` for mer enn 16 MiB om gangen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 706 | 1.37 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_data_folder_read_part(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint64_t from, uint64_t length, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `path` | `str` | Filen. |
+| `from` | `u64` | Plassen til den første byten i filen. |
+| `length` | `u64` | Hvor mange byte, høyst 16 MiB. |
+
+Resultat: `bytes`. Det som er der.

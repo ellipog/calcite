@@ -141,6 +141,7 @@ Nazwa musi być zapisana tak samo jak nazwa katalogu i mieć od 1 do 64 znaków.
 | Wywołanie | Działanie |
 | --- | --- |
 | `data_folder_read(path)` | Odczytuje cały plik o rozmiarze do 16 MiB. |
+| `data_folder_read_part(path, from, length)` | Od wersji 1.37 odczytuje do 16 MiB pliku, zaczynając od podanego bajtu. Na końcu pliku zwraca mniej bajtów lub żadnych. Do plików większych niż 16 MiB. |
 | `data_folder_write(path, data)` | Tworzy lub zastępuje plik o rozmiarze do 16 MiB. Najpierw zapisuje dane w pliku tymczasowym w tym samym katalogu, a następnie zmienia jego nazwę na docelową. Dzięki temu po awarii serwera pozostaje albo stary, albo nowy plik. |
 | `data_folder_append(path, data)` | Dopisuje dane na końcu pliku lub tworzy plik, jeśli jeszcze go nie ma. |
 | `data_folder_stat(path)` | Zwraca strukturę `DataFolderStat` z informacją, czy to plik, czy katalog, a także z rozmiarem i czasem ostatniej modyfikacji. |
@@ -157,7 +158,7 @@ Funkcje te działają w regionie, w instancji globalnej i w kontekście `NetCtx`
 | --- | --- |
 | `not_found` | Brakuje pliku lub jednego z katalogów na ścieżce do niego. |
 | `denied` | Ścieżka wychodzi poza katalog danych lub prowadzi przez dowiązanie, system odmawia dostępu, plik jest tylko do odczytu lub ścieżka wskazuje na plik `plugin.toml` w głównym katalogu danych wtyczki. |
-| `io_error` | Inny błąd, np. brak miejsca na dysku, katalog zamiast pliku, niepusty katalog lub plik większy niż 16 MiB. |
+| `io_error` | Inny błąd, np. brak miejsca na dysku, katalog zamiast pliku, niepusty katalog lub odczyt w całości pliku większego niż 16 MiB. |
 | `budget_exceeded` | W tym ticku wtyczka wykonała już 4096 wywołań lub przesłała 64 MiB danych albo serwer czekał łącznie 15 sekund na pliki i [chunki](calling-the-host.md) wszystkich wtyczek. Limit oczekiwania jest krótszy, jeśli ustawienie `crash-hang-seconds` lub `max-tick-time` odpowiada czasowi poniżej 25 sekund. W `on_load` i `on_unload`, a dla wtyczki z [`hold_tick`](capabilities-and-budgets.md#plugins-that-may-be-slow) w każdym ticku, limity wynoszą 65 536 wywołań i 1 GiB. Wczytywanie i wyładowywanie przy uruchamianiu i zatrzymywaniu serwera nie ma limitu czasu. |
 
 Od wersji 1.37 `world_folder_stat(path)` i `world_folder_list(path)` mówią to samo o folderze świata serwera, dla wtyczki, która szuka tam światów: `dimensions/minecraft/the_nether` to folder Netheru. Otwarty świat ma foldery `region`, `entities`, `poi` i `data`, zanim cokolwiek w nich zapisano. Wywołania podają nazwy, rozmiary i czasy, nigdy zawartość pliku, a poza `dimensions` tylko to, co leży bezpośrednio w folderze świata.

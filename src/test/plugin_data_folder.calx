@@ -9,7 +9,7 @@
 /// (CAL-2835).
 module test.plugin_data_folder
 
-import plugin.abi_v1.{CAP_DATA_FOLDER, DATA_FOLDER_KIND_FILE, DATA_FOLDER_KIND_FOLDER, LOG_LEVEL_INFO, SCOPE_GLOBAL, SCOPE_NET, SCOPE_REGION, STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED}
+import plugin.abi_v1.{CAP_DATA_FOLDER, DATA_FOLDER_KIND_FILE, DATA_FOLDER_KIND_FOLDER, LOG_LEVEL_INFO, SCOPE_GLOBAL, SCOPE_NET, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED}
 import plugin.bundle.{native_ext, target}
 import plugin.data_folder.{Answer, Ask, DataFolders, LOAD_CALLS, MAX_FILE, MAX_HELD, TICK_BYTES, TICK_CALLS, space_of}
 import plugin.datapacks.{find_packs}
@@ -62,7 +62,7 @@ fn changed(folders: mut DataFolders, path: String) -> i64 { return gives(mut fol
 // Each thing a plugin can ask of `path`, moving something onto it too.
 fn every(path: String) -> List<Ask> {
     return [
-        Ask.Read(path.copy()), Ask.Write(path.copy(), text("x")), Ask.Append(path.copy(), text("x")), Ask.Stat(path.copy()), Ask.List(path.copy()), Ask.Make(path.copy()),
+        Ask.Read(path.copy()), Ask.ReadPart(path.copy(), 0, 1), Ask.Write(path.copy(), text("x")), Ask.Append(path.copy(), text("x")), Ask.Stat(path.copy()), Ask.List(path.copy()), Ask.Make(path.copy()),
         Ask.Remove(path.copy()), Ask.Rename(path.copy(), "new"), Ask.Rename("mine", path.copy()), Ask.Space(path.copy()), Ask.SetModified(path.copy(), LONG_AGO),
     ]
 }
@@ -284,6 +284,25 @@ fn escapes(dir: String) {
 
 // --- limits -----------------------------------------------------------------------------------------
 
+// A file that's larger than what's read at once.
+fn in_parts(f: mut DataFolders, root: String) {
+    let size = u64(MAX_FILE)
+    var large = filled(MAX_FILE, 7)
+    large.extend(text("the end"))
+    write(join(root, "large"), large.copy())!
+    check(gives(mut f, Ask.ReadPart("large", 0, size), STATUS_OK).data == large[..MAX_FILE], "as much as there may be at once")
+    _ = gives(mut f, Ask.ReadPart("large", 0, size + 1), STATUS_BAD_ARGUMENT, "plugins/SetHome/large: at most 16 MiB at a time")
+    check(gives(mut f, Ask.ReadPart("large", size, size), STATUS_OK).data == text("the end"), "the rest of it")
+    check(gives(mut f, Ask.ReadPart("large", size - 1, 4), STATUS_OK).data == [7, b't', b'h', b'e'], "what lies over the end of the first part")
+    for from in [size + 7, size + 8, u64.MAX] { check(gives(mut f, Ask.ReadPart("large", from, size), STATUS_OK).data.is_empty(), "nothing past the end") }
+    check(gives(mut f, Ask.ReadPart("large", 3, 0), STATUS_OK).data.is_empty(), "nothing asked for")
+    _ = gives(mut f, Ask.ReadPart("none", 0, 1), STATUS_NOT_FOUND, "plugins/SetHome/none: not found")
+    // What a tick has left counts for what comes, not for what's asked for.
+    for _ in 0..usize.wrap(TICK_BYTES / size) - 2 { _ = gives(mut f, Ask.ReadPart("large", 0, size), STATUS_OK) }
+    _ = gives(mut f, Ask.ReadPart("large", 0, size), STATUS_BUDGET_EXCEEDED, "used up")
+    check(gives(mut f, Ask.ReadPart("large", size + 4, size), STATUS_OK).data == text("end"), "there's room for the end")
+}
+
 fn limits(dir: String) {
     let plugins = join(dir, "limits")
     make_dir_all(join(plugins, "SetHome"))!
@@ -295,6 +314,8 @@ fn limits(dir: String) {
     write(join(plugins, "SetHome/over"), over)!
     f.begin_tick()
     _ = gives(mut f, Ask.Read("over"), STATUS_IO_ERROR, "16 MiB")
+    in_parts(mut f, join(plugins, "SetHome"))
+    f.begin_tick()
     // A tick's bytes, read and written alike, to the last one.
     for _ in 0..usize.wrap(TICK_BYTES / u64(MAX_FILE)) - 1 { _ = gives(mut f, Ask.Write("big", most.copy()), STATUS_OK) }
     check(gives(mut f, Ask.Read("big"), STATUS_OK).data == most, "16 MiB read back")
@@ -599,7 +620,7 @@ fn taped(dir: String) {
     make_dir_all(plugins)!
     var f = folders_in(plugins)
     f.tape = PlayerFileTape { recording: true }
-    let script: List<Ask> = [Ask.Make(""), Ask.Read("a"), Ask.Write("a", text("1")), Ask.Append("a", text("2")), Ask.Read("a"), Ask.SetModified("a", LONG_AGO), Ask.Stat("a"), Ask.Space("a"), Ask.List(""), Ask.Read("../x"), Ask.Rename("a", "b"), Ask.Remove("b"), Ask.Remove("b")]
+    let script: List<Ask> = [Ask.Make(""), Ask.Read("a"), Ask.Write("a", text("1")), Ask.Append("a", text("2")), Ask.Read("a"), Ask.SetModified("a", LONG_AGO), Ask.ReadPart("a", 1, 9), Ask.Stat("a"), Ask.Space("a"), Ask.List(""), Ask.Read("../x"), Ask.Rename("a", "b"), Ask.Remove("b"), Ask.Remove("b")]
     var came = List<String>()
     for ask in script { came.push("{f.run("sethome", ask)}") }
     check(f.tape.kept.len() == script.len() - 1, "a path no disk decides is kept: {f.tape.kept.len()}")
@@ -763,7 +784,7 @@ fn act(ctx: u64, line: String) -> String {
     let more = parts[2].copy()
     var out = List<u8>()
     let op = parts[0].copy()
-    let status = if op == "read" { abi.data_folder_read(ctx, path, mut out) } else if op == "write" { abi.data_folder_write(ctx, path, more.to_bytes()) } else if op == "append" { abi.data_folder_append(ctx, path, more.to_bytes()) } else if op == "stat" { abi.data_folder_stat(ctx, path, mut out) } else if op == "list" { abi.data_folder_list(ctx, path, mut out) } else if op == "make" { abi.data_folder_make(ctx, path) } else if op == "remove" { abi.data_folder_remove(ctx, path) } else if op == "rename" { abi.data_folder_rename(ctx, path, more) } else if op == "space" { abi.data_folder_space(ctx, path, mut out) } else if op == "touch" { abi.data_folder_set_modified(ctx, path, i64.parse(more) ?? 0) } else if op == "when" { abi.data_folder_stat(ctx, path, mut out) } else { abi.log(ctx, 2, more) }
+    let status = if op == "read" { abi.data_folder_read(ctx, path, mut out) } else if op == "part" { abi.data_folder_read_part(ctx, path, u64.parse(more) ?? 0, 16777216, mut out) } else if op == "write" { abi.data_folder_write(ctx, path, more.to_bytes()) } else if op == "append" { abi.data_folder_append(ctx, path, more.to_bytes()) } else if op == "stat" { abi.data_folder_stat(ctx, path, mut out) } else if op == "list" { abi.data_folder_list(ctx, path, mut out) } else if op == "make" { abi.data_folder_make(ctx, path) } else if op == "remove" { abi.data_folder_remove(ctx, path) } else if op == "rename" { abi.data_folder_rename(ctx, path, more) } else if op == "space" { abi.data_folder_space(ctx, path, mut out) } else if op == "touch" { abi.data_folder_set_modified(ctx, path, i64.parse(more) ?? 0) } else if op == "when" { abi.data_folder_stat(ctx, path, mut out) } else { abi.log(ctx, 2, more) }
     if status < 0 { return "{status} {last(ctx)}" }
     if op == "when" { return "{DataFolderStat.read(out, 0).modified}" }
     if op == "space" {
@@ -774,8 +795,8 @@ fn act(ctx: u64, line: String) -> String {
         let s = DataFolderStat.read(out, 0)
         return "{s.kind} {s.size}"
     }
-    if op == "read" and out.len() > 1000 { return "{out.len()} bytes" }
-    if op == "read" or op == "list" { return (String.from_utf8(out) ?? String("not text")).replace("\u{0}", ",") }
+    if (op == "read" or op == "part") and out.len() > 1000 { return "{out.len()} bytes" }
+    if op == "read" or op == "part" or op == "list" { return (String.from_utf8(out) ?? String("not text")).replace("\u{0}", ",") }
     return "{status}"
 }
 
@@ -895,6 +916,11 @@ fn moves_in(dir: String, builds: Builds, library: String, wasm: bool) {
     answers(mut host, "converted", "touch|homes.yml|1500000000000\nwhen|homes.yml|\ntouch|none|1\ntouch|../converted.calcite|1\nspace||\nspace|homes.yml|\nspace|..|", "0\n1500000000000\n-9 plugins/SetHome/none: not found\n-10 plugins/SetHome/../converted.calcite: not a path in the data folder\nroom\nroom\n-10 plugins/SetHome/..: not a path in the data folder")
     // More than an SDK's first buffer holds.
     write(join(root, "long"), filled(300000, 65))!
+    var large = filled(MAX_FILE, 65)
+    large.extend(text("the end"))
+    write(join(root, "large"), large)!
+    answers(mut host, "converted", "read|large|\npart|large|0\npart|large|{MAX_FILE - 1}\npart|large|{MAX_FILE + 7}\nremove|large|", "-17 plugins/SetHome/large: over the 16 MiB a plugin can read\n{MAX_FILE} bytes\nAthe end\n\n0")
+    host.new_tick()
     answers(mut host, "converted", "read|long|\nremove|long|\nrename|homes.yml|homes.old|\nread|homes.old|", "300000 bytes\n0\n0\nsteve: 1,2,3")
     host.shutdown()
     check(read_text(join(root, "stops"))! == some(String("stopped;")), "on_unload's write")

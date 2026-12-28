@@ -141,6 +141,7 @@ Der Name muss genau so geschrieben sein wie der Ordnername. Er darf 1 bis 64 Zei
 | Aufruf | Funktion |
 | --- | --- |
 | `data_folder_read(path)` | Liest eine Datei mit bis zu 16 MiB vollständig ein. |
+| `data_folder_read_part(path, from, length)` | Liest seit 1.37 ab einem Byte bis zu 16 MiB einer Datei. Am Ende sind es weniger oder keine. Für Dateien über 16 MiB. |
 | `data_folder_write(path, data)` | Erstellt oder ersetzt eine Datei mit bis zu 16 MiB. Der Host schreibt zunächst eine neue Datei im selben Ordner und benennt sie dann in den Zieldateinamen um. So bleibt bei einem Serverabsturz entweder die alte oder die neue Datei erhalten. |
 | `data_folder_append(path, data)` | Hängt Daten an eine Datei an oder legt sie an, falls sie fehlt. |
 | `data_folder_stat(path)` | Liefert ein `DataFolderStat` mit Typ (Datei oder Ordner), Größe und Zeitpunkt der letzten Änderung. |
@@ -157,7 +158,7 @@ Diese Aufrufe funktionieren in Regionen, in der globalen Instanz und in `NetCtx`
 | --- | --- |
 | `not_found` | Die Datei oder einer der übergeordneten Ordner fehlt. |
 | `denied` | Der Pfad führt aus dem Datenordner heraus oder über einen Link, das System verweigert den Zugriff, die Datei ist schreibgeschützt oder der Zugriff gilt der Datei `plugin.toml` direkt im Datenordner. |
-| `io_error` | Sonstige Fehler, etwa ein voller Datenträger, ein Ordner anstelle einer Datei, ein nicht leerer Ordner oder eine Datei über 16 MiB. |
+| `io_error` | Sonstige Fehler, etwa ein voller Datenträger, ein Ordner anstelle einer Datei, ein nicht leerer Ordner oder eine vollständig gelesene Datei über 16 MiB. |
 | `budget_exceeded` | Das Plugin hat in diesem Tick bereits 4.096 Aufrufe ausgeführt oder 64 MiB übertragen. Der Status tritt auch auf, wenn der Server in diesem Tick für alle Plugins zusammen 15 Sekunden auf Dateien und [Chunks](calling-the-host.md) gewartet hat. Liegt `crash-hang-seconds` oder `max-tick-time` unter 25 Sekunden, verkürzt sich die zulässige Wartezeit. In `on_load` und `on_unload`, und für ein Plugin mit [`hold_tick`](capabilities-and-budgets.md#plugins-that-may-be-slow) in jedem Tick, gelten 65.536 Aufrufe und 1 GiB. Für das Laden und Entladen entfällt beim Starten und Herunterfahren des Servers das Zeitlimit. |
 
 Seit 1.37 sagen `world_folder_stat(path)` und `world_folder_list(path)` dasselbe über den Weltordner des Servers, für ein Plugin, das dort nach Welten sucht: `dimensions/minecraft/the_nether` ist der Ordner des Nethers. Eine offene Welt hat ihre Ordner `region`, `entities`, `poi` und `data`, bevor darin etwas gespeichert ist. Die Aufrufe nennen Namen, Größen und Zeiten, nie den Inhalt einer Datei, und außerhalb von `dimensions` nur, was direkt im Weltordner liegt.

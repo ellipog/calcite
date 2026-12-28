@@ -141,6 +141,7 @@ Navnet er 1 til 64 bokstaver, sifre, `_`, `-` og `.`, skrevet slik mappen heter.
 | Kall | Hva det gjør |
 | --- | --- |
 | `data_folder_read(path)` | Leser en hel fil på opptil 16 MiB. |
+| `data_folder_read_part(path, from, length)` | Leser opptil 16 MiB av en fil fra en byte og utover, siden 1.37. Færre byte, eller ingen, ved slutten. For en fil over 16 MiB. |
 | `data_folder_write(path, data)` | Erstatter eller lager en fil på opptil 16 MiB. Innholdet skrives ved siden av filen og får så navnet dens, slik at et serverkrasj etterlater enten den gamle filen eller den nye. |
 | `data_folder_append(path, data)` | Legger til på slutten av en fil, eller lager den. |
 | `data_folder_stat(path)` | En `DataFolderStat`: fil eller mappe, størrelse og når den sist ble endret. |
@@ -157,7 +158,7 @@ De virker i en region, i den globale instansen og i `NetCtx`. En sti er relativ 
 | --- | --- |
 | `not_found` | Filen, eller en mappe på veien til den, finnes ikke. |
 | `denied` | Stien går ut av mappen eller gjennom en lenke, systemet nekter, filen er skrivebeskyttet, eller det er `plugin.toml` rett i mappen. |
-| `io_error` | Alt annet: full disk, en mappe der det skal være en fil, en mappe som ikke er tom, eller en fil over 16 MiB. |
+| `io_error` | Alt annet: full disk, en mappe der det skal være en fil, en mappe som ikke er tom, eller en fil over 16 MiB som leses hel. |
 | `budget_exceeded` | Pluginen har gjort 4096 kall eller flyttet 64 MiB i denne ticken, eller ticken har ventet 15 sekunder på filene og [chunkene](calling-the-host.md) til pluginene, alle til sammen. Det er mindre når `crash-hang-seconds` eller `max-tick-time` er under 25 sekunder. I `on_load` og `on_unload`, og i hver tick for en plugin med [`hold_tick`](capabilities-and-budgets.md), er grensen 65 536 kall og 1 GiB. Innlasting og avslutning har ingen tidsgrense mens serveren starter og stopper. |
 
 Siden 1.37 sier `world_folder_stat(path)` og `world_folder_list(path)` det samme om serverens verdensmappe, for en plugin som leter etter verdener der: `dimensions/minecraft/the_nether` er mappen til Nether. En åpen verden har mappene `region`, `entities`, `poi` og `data` før noe er lagret i dem. De gir navn, størrelser og tidspunkter, aldri det som står i en fil, og utenfor `dimensions` bare det som ligger rett i verdensmappen.

@@ -11,7 +11,7 @@ One folder in `plugins/`, read and written at once. Paths are relative to it, wi
 
 ## data_folder_read
 
-Reads a whole file. One over 16 MiB returns `io_error`.
+Reads a whole file. One over 16 MiB returns `io_error`: `data_folder_read_part` reads that in parts.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -285,3 +285,23 @@ int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size
 | `path` | `str` | The folder, or empty for the world folder itself. |
 
 Result: `str`. The names with a zero byte between them, empty for an empty folder.
+
+## data_folder_read_part
+
+Reads part of a file, for one that's larger than `data_folder_read` takes. Gives fewer bytes than asked for only at the file's end, and none past it. Each call opens the file again, so one that changes between two calls can give parts of both. `bad_argument` for more than 16 MiB at a time.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 706 | 1.37 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
+
+```c
+int32_t calcite_v1_data_folder_read_part(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint64_t from, uint64_t length, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `path` | `str` | The file. |
+| `from` | `u64` | The first byte's place in the file. |
+| `length` | `u64` | How many bytes, at most 16 MiB. |
+
+Result: `bytes`. What's there.

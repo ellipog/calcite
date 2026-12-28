@@ -11,7 +11,7 @@ En mapp i `plugins/` som läses och skrivs direkt. Sökvägar är relativa till 
 
 ## data_folder_read
 
-Läser en hel fil. En över 16 MiB ger `io_error`.
+Läser en hel fil. En över 16 MiB ger `io_error`: `data_folder_read_part` läser den i delar.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -285,3 +285,23 @@ int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size
 | `path` | `str` | Mappen, eller tomt för själva världsmappen. |
 
 Resultat: `str`. Namnen med en nollbyte emellan, tomt för en tom mapp.
+
+## data_folder_read_part
+
+Läser en del av en fil, för en som är större än `data_folder_read` tar. Ger färre byte än vad som begärdes bara vid filens slut, och inga efter det. Varje anrop öppnar filen på nytt, så en fil som ändras mellan två anrop kan ge delar av båda. `bad_argument` för mer än 16 MiB åt gången.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 706 | 1.37 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
+
+```c
+int32_t calcite_v1_data_folder_read_part(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint64_t from, uint64_t length, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `path` | `str` | Filen. |
+| `from` | `u64` | Den första bytens plats i filen. |
+| `length` | `u64` | Hur många byte, högst 16 MiB. |
+
+Resultat: `bytes`. Det som finns där.

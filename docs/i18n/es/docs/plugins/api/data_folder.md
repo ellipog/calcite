@@ -11,7 +11,7 @@ Una carpeta de `plugins/` que se lee y se escribe al momento. Las rutas son rela
 
 ## data_folder_read
 
-Lee un archivo entero. Uno de más de 16 MiB devuelve `io_error`.
+Lee un archivo entero. Uno de más de 16 MiB devuelve `io_error`: `data_folder_read_part` lo lee por partes.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -285,3 +285,23 @@ int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size
 | `path` | `str` | La carpeta, o vacía para la propia carpeta del mundo. |
 
 Resultado: `str`. Los nombres separados por un byte cero, vacío si la carpeta está vacía.
+
+## data_folder_read_part
+
+Lee una parte de un archivo, para uno más grande de lo que admite `data_folder_read`. Solo da menos bytes de los pedidos al final del archivo, y ninguno más allá. Cada llamada vuelve a abrir el archivo, así que si cambia entre dos llamadas, las partes pueden ser de ambas versiones. `bad_argument` si se piden más de 16 MiB de una vez.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 706 | 1.37 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_data_folder_read_part(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint64_t from, uint64_t length, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `path` | `str` | El archivo. |
+| `from` | `u64` | La posición del primer byte en el archivo. |
+| `length` | `u64` | Cuántos bytes, como máximo 16 MiB. |
+
+Resultado: `bytes`. Lo que hay ahí.

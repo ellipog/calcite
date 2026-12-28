@@ -141,6 +141,7 @@ El nombre tiene de 1 a 64 letras, dígitos, `_`, `-` y `.`, escrito igual que la
 | Llamada | Qué hace |
 | --- | --- |
 | `data_folder_read(path)` | Lee un archivo entero, de hasta 16 MiB. |
+| `data_folder_read_part(path, from, length)` | Desde la 1.37, lee hasta 16 MiB de un archivo a partir de un byte. Al final son menos o ninguno. Para archivos de más de 16 MiB. |
 | `data_folder_write(path, data)` | Reemplaza o crea un archivo, de hasta 16 MiB. Se escribe junto al archivo y se renombra sobre él, así que un fallo del servidor deja el archivo antiguo o el nuevo. |
 | `data_folder_append(path, data)` | Añade datos al final de un archivo, o lo crea. |
 | `data_folder_stat(path)` | Un `DataFolderStat`: archivo o carpeta, tamaño y cuándo cambió por última vez. |
@@ -157,7 +158,7 @@ Funcionan en una región, en la instancia global y en `NetCtx`. Una ruta es rela
 | --- | --- |
 | `not_found` | No existe el archivo o una carpeta del camino. |
 | `denied` | La ruta sale de la carpeta o pasa por un enlace, el sistema la rechaza, el archivo es de solo lectura o es `plugin.toml` directamente en la carpeta. |
-| `io_error` | Cualquier otra cosa: un disco lleno, una carpeta donde se espera un archivo, una carpeta que no está vacía o un archivo de más de 16 MiB. |
+| `io_error` | Cualquier otra cosa: un disco lleno, una carpeta donde se espera un archivo, una carpeta que no está vacía o un archivo de más de 16 MiB leído entero. |
 | `budget_exceeded` | El plugin ha hecho 4096 llamadas o movido 64 MiB en este tick, o este tick ha esperado 15 segundos por los archivos y [chunks](calling-the-host.md) de los plugins, todos juntos. Es menos si `crash-hang-seconds` o `max-tick-time` equivale a menos de 25 segundos. En `on_load` y `on_unload`, y en cada tick de un plugin con [`hold_tick`](capabilities-and-budgets.md), son 65 536 llamadas y 1 GiB. La carga y la descarga no tienen límite de tiempo mientras el servidor arranca y se detiene. |
 
 Desde la 1.37, `world_folder_stat(path)` y `world_folder_list(path)` dicen lo mismo de la carpeta del mundo del servidor, para un plugin que busca mundos ahí: `dimensions/minecraft/the_nether` es la carpeta del Nether. Un mundo abierto tiene sus carpetas `region`, `entities`, `poi` y `data` antes de que se guarde algo en ellas. Dan nombres, tamaños y fechas, nunca el contenido de un archivo, y fuera de `dimensions` solo lo que hay directamente en la carpeta del mundo.
