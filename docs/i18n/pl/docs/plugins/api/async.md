@@ -216,7 +216,7 @@ W razie powodzenia zwraca 0.
 
 ## between_left
 
-Jak długo może jeszcze trwać wywołanie `between`, zgodnie z zapisem w dzienniku danych wejściowych. Wtyczka, która ma więcej pracy, niż się zmieści, sprawdza to między krokami, a potem prosi o kolejne wywołanie. Czas zużyty ponad limit jest odejmowany od późniejszych wywołań. W każdym innym wywołaniu 0.
+Jak długo może jeszcze trwać wywołanie `between`, zgodnie z zapisem w dzienniku danych wejściowych. Wtyczka, która ma więcej pracy, niż się zmieści, sprawdza to między krokami, a potem prosi o kolejne wywołanie. Czas zużyty ponad limit jest odejmowany od późniejszych wywołań. W ticku mówi, jak długo wtyczka może jeszcze wykonywać pracę, która równie dobrze mogłaby poczekać na czas między tickami: wszystkie wtyczki razem mają na to 5 ms w każdym ticku. Przed pierwszym tickiem nie ma takiego limitu, a odpowiedzią jest duża liczba.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

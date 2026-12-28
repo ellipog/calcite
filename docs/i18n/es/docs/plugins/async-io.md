@@ -69,7 +69,7 @@ Solo la instancia global puede iniciar `async_udp_listen` y `async_tcp_listen`. 
 | `async_cancel(op)` | Cancela una operación o cierra un socket. Un resultado que llega después se descarta. `kit.cancel_io` la envuelve. | `stale_handle` cuando ya no existe. `not_found` para la operación de otro plugin. |
 | `async_wait(timeout_ms)` | Detiene el servidor hasta que una de las operaciones del plugin tiene un resultado o uno de sus sockets un mensaje, o hasta que se acaba el tiempo, y dice cuál. Después lo lee `async_result`, hasta que el plugin vuelve a esperar o hasta la siguiente recogida. No se llama a `@io` por él. Un resultado de otro plugin se queda para la recogida. Solo pueden esperar la instancia global de un plugin WebAssembly, las llamadas que alcanzan todo el servidor y los manejadores de `"player_login"`. Necesita [`hold_tick`](capabilities-and-budgets.md#plugins-that-may-be-slow), que limita cuánto. | `unsupported` en un plugin nativo. Que se acabe el tiempo no es un fallo: lo dice `end`. |
 | `between_ask()` | Pide una llamada a `@on_between` en cuanto haya tiempo [entre dos ticks](#between-two-ticks). Pedirla otra vez antes de que llegue no cambia nada. | `unsupported` sin `between_ticks = true` en `plugin.toml`. |
-| `between_left()` | Cuántos microsegundos puede durar todavía el turno entre dos ticks. 0 en cualquier otra llamada. | |
+| `between_left()` | Cuántos microsegundos puede durar todavía el turno entre dos ticks. En un tick, cuánto puede seguir el plugin con [trabajo que puede esperar](#work-that-can-wait). | |
 
 Todos los plugins comparten el hilo que ejecuta las sentencias, así que cada una puede usar 500 ms de tiempo de CPU y tardar 5 segundos en total. La que supera cualquiera de los dos límites falla con `interrupted`. Dentro de una transacción, envía después `ROLLBACK`. Si SQLite ya la ha revertido, falla sin causar ningún daño.
 
@@ -88,6 +88,10 @@ Después de sus funciones `@io`, el servidor llama a la función `@on_between` d
 - Un turno, es decir, las funciones `@io` y `@on_between` juntas, puede durar 10 ms, y `between_left` dice cuánto queda. Todos los plugins juntos tienen 30 ms entre dos ticks. Lo que un turno tarda de más se descuenta de los siguientes.
 - El servidor atiende los paquetes de los jugadores entre dos turnos, así que el mundo puede haber cambiado desde el último. Las tareas, los datagramas para un receptor UDP y una conexión a un puerto TCP que no tiene otra abierta siguen llegando con el tick.
 - Un servidor cuyos ticks duran sus 50 ms completos no tiene tiempo entre ellos. Los resultados llegan entonces al inicio del siguiente tick, como sin la clave.
+
+### Trabajo que puede esperar {#work-that-can-wait}
+
+Un plugin con mucho que calcular puede hacerlo por pasos y mirar `between_left` después de cada uno. Entre dos ticks es lo que queda del turno. En un tick es lo que queda de los 5 ms que todos los plugins juntos tienen para ese trabajo, así que avanza un poco incluso en un servidor sin tiempo entre ticks. Con 0, el plugin deja el resto para más tarde y pide un turno con `between_ask`. Antes del primer tick no hay límite, y la respuesta es un número grande.
 
 ## Grabación y reproducción {#recording-and-replay}
 

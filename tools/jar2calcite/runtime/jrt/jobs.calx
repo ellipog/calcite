@@ -7,7 +7,7 @@ import jrt.throwable.{log_lines, stack_text}
 import jrt.vm.{Began, Stopped, Vm, Want}
 import jrt.outside.{Held}
 import jrt.world_notes.{unfinished}
-import jrt.waits.{EXCHANGE_FRAME, Frame, HASH_FRAME, HashWork, HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult, InParts, Run, WAIT_FRAME}
+import jrt.waits.{EXCHANGE_FRAME, Frame, HASH_FRAME, HashWork, HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult, InParts, Pace, Run, STEPS_TAKE, WAIT_FRAME}
 
 // A plugin's Java threads, on the one it has. `tools/jar2calcite/THREADS.md` says why it's like this.
 //
@@ -430,13 +430,18 @@ pub fn has_more(vm: mut Vm) -> bool {
     vm.waits.gave = false
     vm.waits.has_more = false
     let now = vm.now_nanos()
+    let was = vm.waits.is_awaited
+    vm.waits.is_awaited = true
+    var has = false
     for job in jobs(mut vm) {
         let is_due = vm.peek_l(job, DUE) <= now
         if is_for_between(vm, job) and can_run(mut vm, job, is_due, true) {
-            return true
+            has = true
+            break
         }
     }
-    return false
+    vm.waits.is_awaited = was
+    return has
 }
 
 // Whether a job may go on or begin between two ticks.
@@ -451,6 +456,7 @@ fn run_queue(vm: mut Vm, is_between: bool) {
     let first_new = vm.peek_l(q, JOB_COUNT)
     vm.waits.newest = first_new
     vm.waits.is_between = is_between
+    vm.waits.turns += 1
     vm.waits.left = MOST_RUNS
     vm.waits.read_in_turn = 0
     vm.put_i(q, IS_AT_IT, 1)
@@ -568,6 +574,8 @@ fn run_job(vm: mut Vm, job: Ref) {
     vm.wanted = none
     let was_aside = vm.is_aside
     vm.is_aside = false
+    let pace = vm.waits.pace
+    vm.waits.pace = Pace { may_rest: thread != NULL and not vm.waits.sees_out, steps: vm.waits.batch, batch: vm.waits.batch }
     var has_stopped = false
     let runner = vm.job_parts.get(job.id) ?? NULL
     let part_before = vm.turn_to(runner)
@@ -586,6 +594,7 @@ fn run_job(vm: mut Vm, job: Ref) {
         }
     }
     let last = vm.waits.runs.pop() ?? Run()
+    vm.waits.pace = pace
     vm.calls = called
     vm.waits.pins = was.0
     vm.waits.to_go = was.1
@@ -651,13 +660,15 @@ fn hand_on(vm: mut Vm) {
 
 // Runs the first job of another thread that can, while this one waits. False if there's none. The
 // server's jobs can only run while it isn't in the middle of something, and then the ones for its
-// next tick can too.
-fn run_other(vm: mut Vm) -> bool {
+// next tick can too. Whether it `pushes` those on that have stepped aside from computing.
+fn run_other(vm: mut Vm, pushes: bool) -> bool {
     let waits = is_main_thread(mut vm)
     let tick = current_tick(mut vm) + (if waits { 0i64 } else { 1 })
     let now = vm.now_nanos()
     let newest = vm.waits.newest
     vm.waits.newest = NEVER
+    let was_awaited = vm.waits.is_awaited
+    vm.waits.is_awaited = pushes
     var best = NULL
     var first = i64.MAX
     for job in jobs(mut vm) {
@@ -674,6 +685,7 @@ fn run_other(vm: mut Vm) -> bool {
             best = job
         }
     }
+    vm.waits.is_awaited = was_awaited
     if best != NULL {
         run_job(mut vm, best)
     }
@@ -742,13 +754,23 @@ pub fn step_out(vm: mut Vm, before: Ref) {
     vm.put_r(q, CURRENT, before)
 }
 
+// Whether a thread has stepped aside from what it computes.
+fn has_busy(vm: Vm) -> bool {
+    for s in vm.stopped.values() {
+        if s.want.is_busy {
+            return true
+        }
+    }
+    return false
+}
+
 // As `run_other`. Where nothing else can run it sees the first wait for something that goes on off the
 // tick through, as no later tick brings that here.
-fn run_another(vm: mut Vm, since: mut Began) -> bool {
-    var has_run = run_other(mut vm)
+fn run_another(vm: mut Vm, since: mut Began, pushes: bool) -> bool {
+    var has_run = run_other(mut vm, pushes)
     if not has_run {
         vm.waits.hurries = true
-        has_run = run_other(mut vm)
+        has_run = run_other(mut vm, pushes)
         vm.waits.hurries = false
     }
     if has_run and vm.is_due(since) {
@@ -763,8 +785,10 @@ pub fn see_out(vm: mut Vm, nanos: i64, is_awaited: fn(mut Vm) -> bool) {
     let ends = vm.now_nanos().saturating_add(nanos)
     var since = vm.began()
     let hidden = vm.pin()
+    let was = vm.waits.sees_out
+    vm.waits.sees_out = true
     for _ in 0..MOST_RUNS {
-        if run_another(mut vm, mut since) {
+        if run_another(mut vm, mut since, true) {
             continue
         }
         let next = next_time(mut vm)
@@ -773,6 +797,7 @@ pub fn see_out(vm: mut Vm, nanos: i64, is_awaited: fn(mut Vm) -> bool) {
         }
         vm.waits.ahead = next
     }
+    vm.waits.sees_out = was
     vm.unpin(hidden)
 }
 
@@ -847,6 +872,8 @@ pub fn pause(vm: mut Vm, want: Want) -> bool ! Thrown {
     let most = vm.now_nanos().saturating_add(MOST_AHEAD)
     var rests = want.rests
     var since = vm.began()
+    // While the server's thread sleeps, those that compute have about that long, as they'd have beside it.
+    var turns: i64 = if want.sleeps { ((want.until.min(most) - vm.now_nanos()) / (STEPS_TAKE * 1000)).max(1) } else { 0 }
     loop {
         if not rests {
             if want.breaks and take_interrupt(mut vm) {
@@ -865,7 +892,12 @@ pub fn pause(vm: mut Vm, want: Want) -> bool ! Thrown {
             fail stops(mut vm, want)
         }
         // It can't stop, so the others get their turn while it stands here.
-        if run_another(mut vm, mut since) {
+        if turns > 0 and has_busy(vm) {
+            turns -= 1
+            vm.waits.turns += 1
+        }
+        // Only a wait for what one of them may have pushes it on for longer.
+        if run_another(mut vm, mut since, not want.sleeps) {
             continue
         }
         if not want.rests and hurry(mut vm) {
@@ -932,7 +964,7 @@ pub fn sleep(vm: mut Vm, nanos: i64) ! Thrown {
     if let f = vm.back_to(WAIT_FRAME) {
         ends = f.prims[0]
     }
-    _ = try pause(mut vm, Want { what: "Thread.sleep", check: never, until: ends, says: "sleep interrupted" })
+    _ = try pause(mut vm, Want { what: "Thread.sleep", check: never, sleeps: true, until: ends, says: "sleep interrupted" })
     vm.waits.woke = ends.min(vm.now_nanos())
 }
 
@@ -945,7 +977,7 @@ pub fn give_way(vm: mut Vm) ! Thrown {
     }
     if vm.waits.pins > 0 or is_server_thread(mut vm) {
         // One that gives way until an answer is there would spin here otherwise.
-        if not run_other(mut vm) and asks_outside(vm) {
+        if not run_other(mut vm, true) and asks_outside(vm) {
             let soon = vm.now_nanos() + 1000000
             _ = holds(mut vm, soon)
         }

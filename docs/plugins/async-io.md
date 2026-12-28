@@ -69,7 +69,7 @@ Only the global instance can start `async_udp_listen` and `async_tcp_listen`. Th
 | `async_cancel(op)` | Cancels an operation or closes a socket. A result that arrives afterwards is dropped. `kit.cancel_io` wraps it. | `stale_handle` once it's gone. `not_found` for another plugin's operation. |
 | `async_wait(timeout_ms)` | Holds the server up until one of the plugin's operations has a result or one of its sockets a message, or the time is over, and says which. `async_result` then reads it, until the plugin waits again or the next collection. `@io` isn't called for it. A result for another plugin stays for the collection. Only a WebAssembly plugin's global instance, whole-server calls and handlers of `"player_login"` can wait. Needs [`hold_tick`](capabilities-and-budgets.md#plugins-that-may-be-slow), which limits how long. | `unsupported` in a native plugin. Time that runs out isn't a failure: `end` says so. |
 | `between_ask()` | Asks for an `@on_between` call as soon as there's time [between two ticks](#between-two-ticks). Asking again before it comes changes nothing. | `unsupported` without `between_ticks = true` in `plugin.toml`. |
-| `between_left()` | How many microseconds the turn between two ticks may still take. 0 in any other call. | |
+| `between_left()` | How many microseconds the turn between two ticks may still take. In a tick, how long the plugin may go on with [work that can wait](#work-that-can-wait). | |
 
 All plugins share the thread that runs statements, so each statement can use 500 ms of CPU time and take 5 seconds in all. One that goes over either limit fails with `interrupted`. In a transaction, send `ROLLBACK` next. If SQLite has rolled it back already, that fails and does no harm.
 
@@ -88,6 +88,10 @@ After its `@io` handlers the server calls the plugin's `@on_between` function, `
 - One turn, the `@io` handlers and `@on_between` together, may take 10 ms, and `between_left` says how much of that is left. All plugins together have 30 ms between two ticks. What a turn takes beyond its time comes off the next ones.
 - The server handles players' packets between two turns, so the world can have changed since the last one. Tasks, datagrams to a UDP listener, and a connection to a TCP port that has no other open still come with the tick.
 - A server whose ticks take all of their 50 ms has no time between them. Results then come at the start of the next tick, as they do without the key.
+
+### Work that can wait
+
+A plugin with a lot to work out can do it in steps, and look at `between_left` after each. Between two ticks that's what's left of the turn. In a tick it's what's left of the 5 ms that all plugins together have for such work, so it goes on a little even on a server that has no time between ticks. At 0, keep the rest for later and ask for a turn with `between_ask`. Before the first tick there's no limit, and the answer is a large number.
 
 ## Recording and replay
 
