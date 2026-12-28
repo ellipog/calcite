@@ -38,7 +38,7 @@ import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
 import plugin.abi_v1.{EVENT_BLOCK_PHYSICS, EVENT_BLOCK_PLACE, EVENT_BREW, EVENT_BREW_START, EVENT_ITEM_CONSUMED, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TELEPORT, EVENT_PLAYER_USE_ITEM, EVENT_REDSTONE_CHANGE}
-import plugin.abi_v1.{EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_ENTITY_REMOVE}
+import plugin.abi_v1.{CAP_RESERVED_LOOT, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_OPEN, EVENT_ENTITY_REMOVE}
 import plugin.abi_v1.{EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED}
 import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_COMMAND_PREPROCESS, EVENT_CONFIGURATION_START, EVENT_CRAFT_ITEM, EVENT_DATAPACK_RELOAD, EVENT_INVENTORY_CLICK, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_CHAT, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_LOGIN, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING}
 import plugin.abi_v1.{EVENT_PRE_AUTH, EVENT_RESOURCE_PACK_STATUS, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_STATUS_PING, EVENT_TICK_END, EVENT_TICK_START, EVENT_VIRTUAL_INTERACT, EVENT_WEATHER_CHANGE}
@@ -604,6 +604,10 @@ fn whole_kind(kind: u32) -> bool {
 }
 
 impl Plugin {
+    fn reserves_loot(self) -> bool {
+        return self.granted & (1u64 << CAP_RESERVED_LOOT) != 0 and not self.manifest.reserved_loot.is_empty()
+    }
+
     fn wanted_by(self, event: u32, priority: u32) -> KindSet? {
         if self.event_filters.is_empty() { return none }
         let at = self.event_filters.get(filter_slot(event, priority)) else return none
@@ -4284,6 +4288,8 @@ pub struct PluginHost {
     // first change not read yet. `protection` counts how often any of it changed, and `protected` has
     // that count as each world's last did.
     pub guards: Map<u64, Shared<Guards>> = Map<u64, Shared<Guards>>()
+    /// Block entity ID, loot table directory and plugin ID, shared across levels.
+    pub loot_rules: Shared<List<(String, String, String)>>? = none
     pub watches: Map<(String, u64), (u32, i64)> = Map<(String, u64), (u32, i64)>()
     protection: u64 = 0
     protected: Map<u64, u64> = Map<u64, u64>()
@@ -4659,6 +4665,7 @@ impl PluginHost {
         host.select_block_rules()
         host.resolve_trades()
         host.resolve_loot()
+        host.reserve_loot()
         host.deferred.push(Work.PruneCache)
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         host.notices.push(Notice.Summary(host.load_order.len(), refused, took))
@@ -7535,6 +7542,48 @@ impl PluginHost {
         return self.dispatch_without_tape(event, scope, input, none, true, none, entity: entity)
     }
 
+    // Keep a loaded plugin's reservations if a fault disables it. A failed
+    // first load never claimed a container.
+    fn reserve_loot(mut self) {
+        var rules = List<(String, String, String)>()
+        for p in self.plugins {
+            if not p.reserves_loot() or not self.load_order.contains(p.manifest.id) { continue }
+            for (block, prefix) in p.manifest.reserved_loot {
+                rules.push((block.copy(), prefix.copy(), p.manifest.id.copy()))
+            }
+        }
+        self.loot_rules = if rules.is_empty() { none } else { some(Shared(rules)) }
+    }
+
+    pub fn reserved_view(self, owner: usize, key: i64) -> bool {
+        if not self.plugins[owner].reserves_loot() { return false }
+        if let wanted = self.plugins[owner].manifest.reserved_loot_view { return wanted == key }
+        return true
+    }
+
+    pub fn reservation_room(self, owner: usize, elapsed: u64) -> bool {
+        let room = elapsed < 12000000 and (not self.plugins[owner].enabled or self.plugins[owner].guard.reservation_room())
+        return gate(self.bindings.clocks, room)
+    }
+
+    /// A reservation owner has already approved this particular presentation.
+    /// An independent container guard must always get its own decision.
+    pub fn other_open_guards(self, owner: usize) -> bool {
+        let at = usize(EVENT_CONTAINER_OPEN)
+        if at < self.events.len() {
+            for (i, _) in self.events[at] {
+                if i != owner and self.plugins[i].enabled { return true }
+            }
+        }
+        return false
+    }
+
+    /// Only the owner sees private results. A callback never opens a physical window.
+    pub fn dispatch_reserved(mut self, event: u32, input: List<u8>, slots: own Shared<List<Tag?>>, id: String) -> EventOutcome {
+        let plugin = self.find(id) else return EventOutcome()
+        return self.dispatch_without_tape(event, SCOPE_REGION, input, none, true, some(slots), only: some(plugin))
+    }
+
     pub fn dispatch_inventory_event(mut self, event: u32, input: List<u8>, slots: own Shared<List<Tag?>>, live: bool) -> EventOutcome {
         return self.dispatch_without_tape(event, SCOPE_REGION, input, none, true, some(slots), live_inventory: live)
     }
@@ -7597,6 +7646,7 @@ impl PluginHost {
         let load_call = once or (if let n = notice { n.loading } else { false })
         let budget = if load_call { Budget.Load } else if self.client == 0 { Budget.Tick } else if lifecycle { Budget.Packet } else { Budget.Client }
         let tick_limited = not load_call and event != EVENT_PLAYER_JOIN and event != EVENT_HOT_RESTART_ADOPT
+        let reserved = self.loot_rules != none and (event == EVENT_CONTAINER_OPEN or event == EVENT_INVENTORY_CLICK) and compound_of(input).contains("reserved_by")
         var unjudged = false
         let filters = filterable(event)
         for priority in 0..=PRIORITY_OBSERVE {
@@ -7606,6 +7656,10 @@ impl PluginHost {
                 let (plugin, mask) = self.events[at][i]
                 if let wanted = only { if wanted != plugin { continue } }
                 if mask & bit == 0 { continue }
+                // Disabled plugins still occupy their subscription slots. Only a
+                // live guard can miss the decision below. Ownership survives a
+                // disable and an absent owner cannot grant a reservation.
+                if reserved and not self.plugins[plugin].enabled { continue }
                 // A tick ends once for the whole server, not once for each region (CAL-2839).
                 if event == EVENT_TICK_END and scope == SCOPE_REGION and self.plugins[plugin].whole() { continue }
                 if let n = notice {
@@ -7656,9 +7710,9 @@ impl PluginHost {
                 if chunk != none {
                     if let services = mut self.services { services.value.end_chunk_event() }
                 }
-                if mining_check(event) and not observe and (out.fault != none or out.status == none or out.code() < 0) {
+                if (mining_check(event) or reserved) and not observe and (out.fault != none or out.status == none or out.code() < 0) {
                     unjudged = true
-                    outcome.check_failed = true
+                    if mining_check(event) { outcome.check_failed = true }
                 }
                 if out.status == none and out.fault == none and self.calls_run(plugin) {
                     outcome.skip(plugin, bit)
@@ -7667,7 +7721,9 @@ impl PluginHost {
                 if let f = out.fault { if f.disabled { outcome.disabled = true } }
                 if scope == SCOPE_NET and out.fault == none { outcome.actions.push((plugin, out.effects.actions.copy())) }
                 outcome.cancelled = out.effects.cancelled ?? outcome.cancelled
-                if unjudged and mining_check(event) { outcome.cancelled = true }
+                if unjudged and (mining_check(event) or reserved) {
+                    outcome.cancelled = true
+                }
                 if not out.effects.container_slots.is_empty() and out.fault == none and out.code() >= 0 {
                     var shown = contents!.value.copy()
                     for (slot, stack) in out.effects.container_slots {
@@ -8128,7 +8184,8 @@ impl PluginHost {
         let window = u64.wrap(self.settings.fault_window_seconds) * 20
         let waits = self.held_ns >= self.settings.hold_start_ns
         for p in mut self.plugins {
-            p.guard.new_tick(cutoff_ns)
+            let reserves = p.reserves_loot()
+            p.guard.new_tick(cutoff_ns, reserves)
             if waits and p.guard.budgets.holds { p.guard.waits = true }
             if let more = p.guard.due_untold(self.permission_tick, window) { self.notices.push(Notice.MoreFaults(p.manifest.id.copy(), more)) }
             if let line = p.guard.due_refusals(self.permission_tick) { self.notices.push(Notice.Log(p.manifest.id.copy(), LOG_LEVEL_WARN, line)) }
@@ -9566,6 +9623,11 @@ impl PluginHost {
     // False where this tick had no time left for the task.
     fn fire_taken(mut self, f: Firing) -> bool {
         let i = self.find(f.plugin) else return true
+        // The owner's one-shot player tasks can present a menu. Leave room
+        // for the callback and its menu before the cutoff, or try next tick.
+        let presentation = f.period == 0 and self.plugins[i].reserves_loot() and
+            (if let Follows.Player(_) = f.follows { true } else { false })
+        if presentation and not gate(self.bindings.clocks, self.plugins[i].guard.reservation_task_room()) { return false }
         let bound = match f.follows {
             Follows.Global => true,
             Follows.Player(id) => self.bind_target(id),
@@ -11229,6 +11291,7 @@ impl PluginHost {
         if let Backend.Native(lib) = mut old.backend { _ = lib.update_batch(0, MineUpdate.Clear) }
         self.retire(old.backend)
         self.plugins.insert(i, fresh)
+        self.reserve_loot()
         // The events the old version heard and the new one doesn't go as if no plugin heard them,
         // and the ones it adds are heard.
         self.rebuild_hooks()

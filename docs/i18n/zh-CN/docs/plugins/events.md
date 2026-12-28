@@ -206,7 +206,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"player_mined"`、`"player_break_result"` | `mine_as_player` |
 | `"virtual_menu"` | `virtual` |
 
-默认情况下，服务器会授予清单申请的能力，除非管理员拒绝。设为 `require-trusted-plugins=true` 时，`action_audit`、`protect_mining`、`mining_observer`、`visibility_control`、`mine_as_player` 和 `mine_from_origin` 各自都需要在 `plugins/capabilities.toml` 中用 `grant` 授予，`trusted-plugins` 中的插件也不例外。见[能力](capabilities-and-budgets.md#capabilities)。
+默认情况下，服务器会授予清单申请的能力，除非管理员拒绝。设为 `require-trusted-plugins=true` 时，`action_audit`、`protect_mining`、`mining_observer`、`visibility_control`、`reserved_loot`、`mine_as_player` 和 `mine_from_origin` 各自都需要在 `plugins/capabilities.toml` 中用 `grant` 授予，`trusted-plugins` 中的插件也不例外。见[能力](capabilities-and-budgets.md#capabilities)。
 
 ## 事件 {#events}
 
@@ -346,10 +346,10 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 | `"item_pickup_committed"` | 否 | `player`、`record` |
 | `"world_restore_result"` | 否 | `request`、`world`、`record` |
 | `"item_consumed"` | 是 | `player`、`item` |
-| `"inventory_click"` | 是 | `player`、`inventory`、`slot`、`button`、`action`、`carried`? |
+| `"inventory_click"` | 是 | `player`、`inventory`、`slot`、`button`、`action`、`carried`?、`view`?、`reserved_by`?、`loot_prepare`?、`loot_action`*? |
 | `"recipe_book_place"` | 是 | `player`、`inventory`、`recipe`、`all` |
 | `"virtual_menu"` | 否 | `uuid`、`view`、`key`、`phase`、`size`、`player`?、`slot`?、`button`?、`action`?、`carried`?、`inventory`? |
-| `"container_open"` | 是 | `player`、`pos`?、`inventory` |
+| `"container_open"` | 是 | `player`、`pos`?、`inventory`、`reserved_by`?、`loot_action`*?、`loot_result`? |
 | `"container_close"` | 否 | `player`、`inventory` |
 | `"craft_item"` | 是 | `player`、`recipe`、`result`*、`grid`、`width`、`batch`、`action`、`button` |
 | `"player_crafted"` | 否 | `player`、`recipe`、`result`、`grid`、`width`、`batch`、`batches`、`action`、`button` |
@@ -471,7 +471,27 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 `"item_drop"` 在玩家从手中、收纳袋、光标或菜单槽位丢弃物品堆之前触发，创造模式也适用。对于点击操作，只有 `"inventory_click"` 放行后才会触发。取消会保留原处的物品并重新发送菜单。创造模式下新生成的丢弃物被取消时，物品栏不会增加物品。修改 `item` 会改变落到地上的物品堆，原处仍扣除最初要丢弃的数量。死亡掉落和关闭菜单时返还的物品另行处理。如果处理程序重写了来源槽位，即使写入的物品完全相同，服务器也会拒绝本次丢弃操作。点击菜单时，检查范围包括此次点击会写回的所有玩家槽位。
 
-`"container_open"` 在战利品表生成物品后、菜单打开前触发。容器不是方块时（例如运输矿车）没有 `pos`。`inventory` 句柄仅在当前处理函数中有效，可用 `inventory_size` 和 `inventory_get` 读取。对于方块容器、末影箱和带物品栏的载具，如果玩家不是旁观者，非观察型处理函数也可以使用 `inventory_set`。后续处理函数可以看到暂存的写入，但只有菜单成功打开时才会应用这些写入。取消会阻止菜单打开并重新同步玩家的物品栏，但不会撤销战利品生成。
+对于普通容器，`"container_open"` 在战利品表生成物品后、菜单打开前触发。容器不是方块时（例如运输矿车）没有 `pos`。`inventory` 句柄仅在当前处理函数中有效，可用 `inventory_size` 和 `inventory_get` 读取。对于方块容器、末影箱和带物品栏的载具，如果玩家不是旁观者，非观察型处理函数也可以使用 `inventory_set`。后续处理函数可以看到暂存的写入，但只有菜单成功打开时才会应用这些写入。取消会阻止菜单打开并重新同步玩家的物品栏，但不会撤销战利品生成。
+
+**预留战利品（API 1.44）。** 在 `plugin.toml` 顶层申请 `reserved_loot` 能力并列出 1 至 32 条规则。每条规则将方块实体 ID 与以 `/` 结尾的战利品表目录配对。
+
+```toml
+api_version = "1.44"
+capabilities = ["events", "virtual", "world_write", "persistence", "reserved_loot"]
+reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraft:chests/"]
+```
+
+预留仅适用于符合规则且未存放物品的箱子和木桶。漏斗和漏斗矿车无法向其中放入或从中取出物品。大箱子的两半都已加载时，如果仅有一半符合规则，仍按普通共享箱子处理。多个插件争用同一容器时，容器保持关闭。
+
+对于预留的方块，`"container_open"` 提供 `pos`，并在 `reserved_by` 中标明预留容器的插件 ID。抽取战利品前，所有处理函数看到的都是空的只读物品栏。只有该插件可以将 `loot_action` 设为 1 来恢复已保存的视图，或设为 2 来为当前玩家抽取战利品。若有插件否决或未获批准，容器不会打开。只有预留容器的插件会收到第二次调用，其中包含 `loot_result` 和只读物品栏。值为 1 时物品栏为空，值为 2 时装有按表抽取的战利品。方块保留原有的战利品表。请在玩家任务中打开受跟踪的虚拟菜单。其他插件仍可否决打开虚拟菜单。此时的 `"container_open"` 没有 `pos`，也无需设置 `loot_action`。
+
+默认情况下，该插件跟踪的所有只能取出物品的虚拟菜单（`take` 非零，`put` 为零）都会执行这项检查。在 `plugin.toml` 顶层设置 `reserved_loot_view = 7`，即可将检查范围限定为调用 `inventory_track_virtual` 时传入键 `7` 的菜单。
+
+在 `"inventory_click"` 中检查 `view` 和 `reserved_by`。两次调用都要将 `loot_action` 设为 1。其他处理函数允许点击后，只有该插件会收到带有 `loot_prepare = 1` 的第二次调用。批准前先记录待处理的取物操作。收到相应的 `"virtual_menu"` 通知后，保存实际槽位内容，再允许下次取物。
+
+当某个游戏刻负载较高时，Calcite 可能会延后打开已预留容器的操作、相关菜单中的点击操作，以及预留该容器的插件为玩家安排的一次性任务。每个连接的排队操作仍按原顺序执行。
+
+只有当 `container_open`、`inventory_click` 和 `virtual_menu` 处理函数在玩家列表中只看到操作者也能正常工作时，才在 `plugin.toml` 中设置 `local_inventory_events = true`。广播事件需要所有已启用的插件都选择此模式。
 
 关闭已打开的菜单或切换到其他菜单时，`"container_close"` 触发一次，虚拟菜单也一样。玩家断开连接时，它在 `"player_quit"` 之前触发。只读快照 `inventory` 仅包含关闭时的容器槽位，处理函数返回后即失效。该处理函数不能取消关闭操作，也不能打开虚拟菜单。打开请求遭拒或玩家关闭自己的物品栏时，不会触发此事件。
 

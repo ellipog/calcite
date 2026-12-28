@@ -302,6 +302,10 @@ En spelare klickade i en öppen behållare eller sitt inventarium, även i en vi
 | `button` | `i32` | nej | Musknappen eller snabbfältstangenten. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nej | Vad klicket gör. |
 | `carried` | `item` | nej | Stacken på markören, utelämnad om den är tom. Valfritt. |
+| `view` | `i64` | nej | Vynumret för det reserverade virtuella inventariet som bara tillåter uttag. Valfritt. |
+| `reserved_by` | `str` | nej | Pluginen som äger den reserverade vyn. Valfritt. |
+| `loot_prepare` | `i32` | nej | 1 vid det andra anropet till ägaren, när de andra pluginerna har tillåtit klicket. Valfritt. |
+| `loot_action` | `i32` | ja | Bara ägaren kan ange värdet 1. Båda anropen måste godkännas innan några föremål flyttas. Valfritt. |
 
 ## container_open
 
@@ -316,6 +320,9 @@ En spelare håller på att öppna en behållare.
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `pos` | `block_pos` | nej | Behållarens block, utelämnat för en behållare utan block, som en entitets. Valfritt. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nej | Behållarens inventarium. |
+| `reserved_by` | `str` | nej | Pluginen som reserverade den här oöppnade behållaren. Valfritt. |
+| `loot_action` | `i32` | ja | Bara ägaren kan begära en sparad vy (1) eller en ny lottning av bytet (2) innan behållaren öppnas. Valfritt. |
+| `loot_result` | `i32` | nej | Den godkända åtgärden skickas bara till ägaren. Inventariet är tomt vid 1 och visar det nya bytet vid 2. Valfritt. |
 
 ## container_close
 

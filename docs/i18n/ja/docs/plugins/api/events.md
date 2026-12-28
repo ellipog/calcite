@@ -302,6 +302,10 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `button` | `i32` | いいえ | マウスボタンまたはホットバーのキー。 |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | いいえ | クリックによる操作。 |
 | `carried` | `item` | いいえ | カーソル上のスタック。空なら省略される。 省略できます。 |
+| `view` | `i64` | いいえ | 取り出し専用の予約済み仮想インベントリのビュー番号です。 省略できます。 |
+| `reserved_by` | `str` | いいえ | この予約済みビューを所有するプラグインです。 省略できます。 |
+| `loot_prepare` | `i32` | いいえ | ほかのプラグインがクリックを許可した後、所有者への 2 回目の呼び出しで 1 になります。 省略できます。 |
+| `loot_action` | `i32` | はい | 1 に設定できるのは所有者だけです。両方の呼び出しで承認を得てからアイテムが移動します。 省略できます。 |
 
 ## container_open
 
@@ -316,6 +320,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `pos` | `block_pos` | いいえ | コンテナのブロック。エンティティのコンテナなど、ブロックがない場合は省略されます。 省略できます。 |
 | `inventory` | [`handle:inventory`](README.md#handles) | いいえ | コンテナのインベントリ。 |
+| `reserved_by` | `str` | いいえ | この未開封のコンテナを予約したプラグインです。 省略できます。 |
+| `loot_action` | `i32` | はい | コンテナを開く前に、予約したプラグインだけが保存済みのビューの復元（1）または戦利品の新規抽選（2）を要求できます。 省略できます。 |
+| `loot_result` | `i32` | いいえ | 承認された操作です。予約したプラグインだけに届きます。1 ならインベントリは空で、2 なら新しい戦利品が入っています。 省略できます。 |
 
 ## container_close
 

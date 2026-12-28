@@ -302,6 +302,10 @@ En spiller klikket i en åpen beholder eller i inventaret sitt. Dette omfatter o
 | `button` | `i32` | nei | Museknappen eller tasten for hotbaren. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nei | Hva klikket gjør. |
 | `carried` | `item` | nei | Stabelen på markøren. Utelates hvis den er tom. Valgfritt. |
+| `view` | `i64` | nei | Visningsnummeret til det reserverte virtuelle inventaret som bare tillater uttak. Valgfritt. |
+| `reserved_by` | `str` | nei | Pluginen som eier denne reserverte visningen. Valgfritt. |
+| `loot_prepare` | `i32` | nei | 1 når eieren kalles for andre gang, etter at de andre pluginene har tillatt klikket. Valgfritt. |
+| `loot_action` | `i32` | ja | Bare eieren kan sette verdien til 1. Begge kallene må godkjennes før gjenstander flyttes. Valgfritt. |
 
 ## container_open
 
@@ -316,6 +320,9 @@ En spiller åpner en beholder.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `pos` | `block_pos` | nei | Blokken til beholderen. Utelates for beholdere uten blokk, for eksempel en entitets beholder. Valgfritt. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nei | Beholderens inventar. |
+| `reserved_by` | `str` | nei | Pluginen som reserverte denne uåpnede beholderen. Valgfritt. |
+| `loot_action` | `i32` | ja | Bare eieren kan be om å hente en lagret visning (1) eller trekke nytt bytte (2) før beholderen åpnes. Valgfritt. |
+| `loot_result` | `i32` | nei | Den godkjente handlingen sendes bare til eieren. Inventaret er tomt ved 1 og viser nytt bytte ved 2. Valgfritt. |
 
 ## container_close
 

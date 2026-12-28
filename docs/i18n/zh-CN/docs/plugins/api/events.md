@@ -302,6 +302,10 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `button` | `i32` | 否 | 鼠标按键或快捷栏按键。 |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | 否 | 点击执行的操作。 |
 | `carried` | `item` | 否 | 光标上的物品堆，为空时省略。 可选。 |
+| `view` | `i64` | 否 | 只能取出物品的预留虚拟物品栏的视图编号。 可选。 |
+| `reserved_by` | `str` | 否 | 拥有此预留视图的插件。 可选。 |
+| `loot_prepare` | `i32` | 否 | 其他插件允许点击后，服务器第二次调用视图所属插件时，此值为 1。 可选。 |
+| `loot_action` | `i32` | 是 | 只有视图所属插件可以将此值设为 1。两次调用都获批准后，物品才会移动。 可选。 |
 
 ## container_open
 
@@ -316,6 +320,9 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `pos` | `block_pos` | 否 | 容器所在的方块。如果容器没有对应方块（例如实体的容器），则省略。 可选。 |
 | `inventory` | [`handle:inventory`](README.md#handles) | 否 | 容器的物品栏。 |
+| `reserved_by` | `str` | 否 | 预留此未开启容器的插件。 可选。 |
+| `loot_action` | `i32` | 是 | 只有预留容器的插件可以在开启前请求恢复已保存的视图（1）或重新抽取战利品（2）。 可选。 |
+| `loot_result` | `i32` | 否 | 已获批准的操作，仅发送给预留容器的插件。值为 1 时物品栏为空，值为 2 时物品栏中装有新抽取的战利品。 可选。 |
 
 ## container_close
 

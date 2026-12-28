@@ -302,6 +302,10 @@ Um jogador clicou em um contêiner aberto ou no próprio inventário, inclusive 
 | `button` | `i32` | não | O botão do mouse ou a tecla da barra rápida. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | não | A ação do clique. |
 | `carried` | `item` | não | A pilha no cursor, omitida se vazia. Opcional. |
+| `view` | `i64` | não | O número da visualização do inventário virtual reservado que só permite retiradas. Opcional. |
+| `reserved_by` | `str` | não | O plugin proprietário desta visualização reservada. Opcional. |
+| `loot_prepare` | `i32` | não | Vale 1 na segunda chamada ao proprietário, depois que os outros plugins permitiram o clique. Opcional. |
+| `loot_action` | `i32` | sim | Só o proprietário pode definir o valor como 1. Ele precisa aprovar as duas chamadas antes que qualquer item seja movido. Opcional. |
 
 ## container_open
 
@@ -316,6 +320,9 @@ Um jogador está abrindo um contêiner.
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `pos` | `block_pos` | não | O bloco do contêiner. É omitido se não houver bloco, como no contêiner de uma entidade. Opcional. |
 | `inventory` | [`handle:inventory`](README.md#handles) | não | O inventário do contêiner. |
+| `reserved_by` | `str` | não | O plugin que reservou este contêiner ainda fechado. Opcional. |
+| `loot_action` | `i32` | sim | Só o proprietário pode solicitar uma visualização salva (1) ou um novo sorteio de saque (2) antes de abrir o contêiner. Opcional. |
+| `loot_result` | `i32` | não | A ação aprovada, enviada apenas ao proprietário. Com 1, o inventário está vazio. Com 2, contém o novo saque. Opcional. |
 
 ## container_close
 

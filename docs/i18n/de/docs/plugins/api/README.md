@@ -7,7 +7,7 @@ description: So funktioniert die Plugin-API von Calcite. Hier findest du die Auf
 
 Von tools/gen_plugin_abi.calx aus plugins/api/v1/calcite_v1.toml generiert. Nicht bearbeiten.
 
-Version 1.43, basierend auf [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Den Entwurf findest du in [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Version 1.44, basierend auf [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Den Entwurf findest du in [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Die stabile, flache ABI zwischen Calcite und seinen Plugins. Native Plugins greifen über die an `calcite_v1_bind` übergebene Host-Tabelle darauf zu. WASM-Plugins importieren dieselben Funktionen aus dem Modul `calcite_v1`. Als Argumente dienen ausschließlich einfache C- und WASM-Werte: Ganzzahlen, Gleitkommazahlen, 64-Bit-Handles, ein Kontexttoken sowie Paare aus Zeiger und Länge für den eigenen Speicher des Plugins.
 
@@ -192,6 +192,7 @@ Ein Plugin fordert Berechtigungen in `plugin.toml` an. Standardmäßig erhält e
 | `hold_tick` | 30 | nein | Bis zu 5 Sekunden für einen Tick beanspruchen, wie es bei Code für Paper vorkommen kann. Andere Plugins würden bereits beim Erreichen ihres Tick-Budgets gestoppt. Der Server wartet auf das Plugin und vermerkt solche Wartezeiten im Log. Bei `require-trusted-plugins=true` muss der Operator dies erlauben oder das Plugin als vertrauenswürdig einstufen. |
 | `data_folder` | 29 | nein | Den unter `data_folder` in `plugin.toml` angegebenen Ordner `plugins/<data_folder>/` mit synchronen Aufrufen lesen und beschreiben. Bei `require-trusted-plugins=true` muss der Operator dies erlauben oder das Plugin als vertrauenswürdig einstufen. |
 | `web` | 32 | nein | Webanfragen von außen an ein Programm auf diesem Rechner weiterleiten, das zuvor nur dieser Rechner erreichen konnte. |
+| `reserved_loot` | 33 | nein | Ungeöffnete Truhen und Fässer anhand ihrer Beutetabelle reservieren. Im strengen Modus brauchen selbst vertrauenswürdige Plugins eine ausdrückliche Freigabe. |
 
 ### Importe nach Berechtigung {#imports-by-capability}
 

@@ -206,7 +206,7 @@ Todo manejador necesita `events`. Estos necesitan una más, y suscribirse sin el
 | `"player_mined"`, `"player_break_result"` | `mine_as_player` |
 | `"virtual_menu"` | `virtual` |
 
-Por defecto, el servidor concede lo que pide el manifiesto, salvo que el operador lo deniegue. Con `require-trusted-plugins=true`, `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `mine_as_player` y `mine_from_origin` necesitan cada una un `grant` en `plugins/capabilities.toml`, incluso para un plugin que está en `trusted-plugins`. Consulta [capacidades](capabilities-and-budgets.md#capabilities).
+Por defecto, el servidor concede lo que pide el manifiesto, salvo que el operador lo deniegue. Con `require-trusted-plugins=true`, `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player` y `mine_from_origin` necesitan cada una un `grant` en `plugins/capabilities.toml`, incluso para un plugin que está en `trusted-plugins`. Consulta [capacidades](capabilities-and-budgets.md#capabilities).
 
 ## Eventos {#events}
 
@@ -346,10 +346,10 @@ Se dispara después de que desaparezcan los objetos con maldición de desaparici
 | `"item_pickup_committed"` | no | `player`, `record` |
 | `"world_restore_result"` | no | `request`, `world`, `record` |
 | `"item_consumed"` | sí | `player`, `item` |
-| `"inventory_click"` | sí | `player`, `inventory`, `slot`, `button`, `action`, `carried`? |
+| `"inventory_click"` | sí | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `view`?, `reserved_by`?, `loot_prepare`?, `loot_action`*? |
 | `"recipe_book_place"` | sí | `player`, `inventory`, `recipe`, `all` |
 | `"virtual_menu"` | no | `uuid`, `view`, `key`, `phase`, `size`, `player`?, `slot`?, `button`?, `action`?, `carried`?, `inventory`? |
-| `"container_open"` | sí | `player`, `pos`?, `inventory` |
+| `"container_open"` | sí | `player`, `pos`?, `inventory`, `reserved_by`?, `loot_action`*?, `loot_result`? |
 | `"container_close"` | no | `player`, `inventory` |
 | `"craft_item"` | sí | `player`, `recipe`, `result`*, `grid`, `width`, `batch`, `action`, `button` |
 | `"player_crafted"` | no | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
@@ -471,7 +471,27 @@ Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos
 
 `"item_drop"` se emite antes de que un jugador tire una pila desde la mano, un saco, el cursor o una casilla del menú, también en creativo. Si hay un clic, primero debe permitirlo `"inventory_click"`. Al cancelar, se conserva el contenido original y se vuelve a enviar el menú. Si el objeto se iba a crear en creativo, cancelar no añade nada al inventario. Editar `item` cambia lo que cae al suelo. Del origen se retira la cantidad original. Las muertes y las devoluciones al cerrar un menú se procesan por separado. Si un controlador vuelve a escribir la casilla de origen, aunque sea con un objeto idéntico, el servidor rechaza el lanzamiento pendiente. En un clic de menú se comprueban todas las casillas del jugador que se volverían a escribir.
 
-`"container_open"` se dispara después de generar el botín, si lo hay, y antes de abrir el menú. `pos` falta para un contenedor que no es un bloque, como una vagoneta con cofre. Su handle `inventory` solo es válido durante ese manejador. Se lee con `inventory_size` e `inventory_get`. En contenedores de bloques, cofres de ender y vehículos con inventario, los manejadores que no sean de observación también pueden usar `inventory_set` si el jugador no es espectador. Los manejadores posteriores ven las escrituras pendientes, pero solo se aplican si se abre el menú. Cancelar impide que se abra el menú y resincroniza el inventario del jugador sin deshacer la generación del botín.
+En un contenedor normal, `"container_open"` se dispara después de generar el botín, si lo hay, y antes de abrir el menú. `pos` falta para un contenedor que no es un bloque, como una vagoneta con cofre. Su handle `inventory` solo es válido durante ese manejador. Se lee con `inventory_size` e `inventory_get`. En contenedores de bloques, cofres de ender y vehículos con inventario, los manejadores que no sean de observación también pueden usar `inventory_set` si el jugador no es espectador. Los manejadores posteriores ven las escrituras pendientes, pero solo se aplican si se abre el menú. Cancelar impide que se abra el menú y resincroniza el inventario del jugador sin deshacer la generación del botín.
+
+**Reserva de botín (API 1.44).** Solicita `reserved_loot` en el nivel superior de `plugin.toml` y declara entre 1 y 32 reglas. Cada regla asocia un ID de entidad de bloque a un directorio de tablas de botín terminado en `/`.
+
+```toml
+api_version = "1.44"
+capabilities = ["events", "virtual", "world_write", "persistence", "reserved_loot"]
+reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraft:chests/"]
+```
+
+La reserva se aplica a los cofres y barriles que cumplan la regla y no tengan objetos almacenados. Las tolvas y las vagonetas con tolva no pueden introducir ni extraer objetos. Si ambas mitades de un cofre doble están cargadas y solo una cumple la regla, el cofre sigue siendo compartido. Si hay varios propietarios, el contenedor permanece cerrado.
+
+En un bloque reservado, `"container_open"` incluye `pos` y el ID del propietario en `reserved_by`. Todos los manejadores reciben un inventario vacío de solo lectura antes del sorteo. Solo el propietario puede asignar a `loot_action` el valor 1 para recuperar una vista guardada o 2 para sortear el botín de este jugador. Un veto o la falta de aprobación impiden la apertura. Solo el propietario recibe una segunda llamada con `loot_result` y un inventario de solo lectura, vacío con 1 o con el botín de la tabla con 2. El bloque conserva la tabla. Abre un menú virtual con seguimiento en una tarea del jugador. Otros plugins aún pueden impedir que se abra el menú virtual. Esa llamada a `"container_open"` omite `pos` y no requiere `loot_action`.
+
+Por defecto, esta comprobación se aplica a todos los menús virtuales con seguimiento del propietario que solo permiten retirar objetos (`take` distinto de cero y `put` a cero). Para limitarla a la clave `7` que pasaste a `inventory_track_virtual`, añade `reserved_loot_view = 7` en el nivel superior de `plugin.toml`.
+
+En `"inventory_click"`, comprueba `view` y `reserved_by`. Asigna el valor 1 a `loot_action` en ambas llamadas. Solo el propietario recibe la segunda con `loot_prepare = 1`, cuando los demás manejadores han permitido el clic. Registra la retirada pendiente antes de aprobarla. Guarda el contenido real de las ranuras al recibir la notificación `"virtual_menu"` correspondiente antes de permitir otra retirada.
+
+Si un tick tiene mucha carga, Calcite puede aplazar la apertura de contenedores reservados, los clics en sus menús y las tareas de jugador de una sola ejecución del plugin propietario. Las acciones en cola mantienen su orden en cada conexión.
+
+Activa `local_inventory_events = true` en `plugin.toml` solo si `container_open`, `inventory_click` y `virtual_menu` funcionan aunque en la lista de jugadores solo aparezca quien realizó la acción. Para los eventos de difusión, todos los plugins habilitados deben activar la opción.
 
 `"container_close"` se dispara una vez al cerrar o sustituir un menú abierto, incluidos los menús virtuales. Al desconectarse el jugador, se dispara antes de `"player_quit"`. La instantánea de solo lectura `inventory` contiene solo los espacios del contenedor en el momento del cierre y caduca al terminar el manejador. Desde este manejador no se puede cancelar el cierre ni abrir un menú virtual. El evento no se dispara si se rechaza la apertura o se cierra el inventario propio del jugador.
 

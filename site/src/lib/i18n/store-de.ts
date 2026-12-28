@@ -194,6 +194,7 @@ export const STORE_DE: StoreDict = {
 		mine_from_origin: 'Baut für einen Spieler weiter ab, der sich entfernt hat. Ohne abweichende Einstellung beträgt der maximale Abstand zum ersten Block 16 Blöcke',
 		mining_observer: 'Liest, was Spieler abbauen und was Anti-Xray ihnen in der Nähe zeigt',
 		visibility_control: 'Verschärft Anti-Xray vorübergehend für einen Spieler',
+		reserved_loot: 'Reserviert ungeöffnete Truhen und Fässer anhand ihrer Beutetabelle',
 		whole_world: 'Kann bei jedem Aufruf auf alle Spieler, Blöcke und Entitäten zugreifen',
 		data_folder: 'Liest und schreibt in einem Ordner unter plugins, etwa im früheren Java-Ordner des Plugins',
 		hold_tick: 'Kann den Server jeweils bis zu 5 Sekunden aufhalten',
