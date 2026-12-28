@@ -1351,6 +1351,17 @@ pub interface LentLive {
     }
 }
 
+/// The world for a call about a packet of a plugin granted `whole_world` (D3010), which only reads: its
+/// worlds, their entities and what `LentLive.read` says of one. Each is made as the call asks for it,
+/// since most calls don't.
+pub interface LentPacketWorld {
+    /// Whether every entity is in its place. Where one isn't, what the call asks is `wrong_phase`.
+    fn is_whole(self) -> bool
+    fn worlds(self) -> Shared<List<(u64, String)>>
+    fn entities(self) -> dyn LentRegionEntities
+    fn now(self) -> dyn LentLive
+}
+
 pub enum EntityNbtRead {
     Missing
     Empty
@@ -3359,6 +3370,8 @@ pub struct Bindings {
     pub in_level: bool = false
     /// The world as it is, for a call in the server scope (CAL-2835).
     pub now: dyn LentLive? = none
+    /// The world for a packet's call, which only reads it (D3010).
+    pub packet_world: dyn LentPacketWorld? = none
     /// Whether the server makes the call where it can run a command before the call goes on: with every
     /// player in place, and where it does what the call did to them as soon as it's over (D2905).
     pub open: bool = false
@@ -6568,6 +6581,40 @@ impl CoreHost {
         return view
     }
 
+    // The world for a call about a packet (D3010): `wrong_scope` for a plugin that isn't granted `whole_world`
+    // and for any other network call, as before, and `wrong_phase` where an entity is out of its place.
+    fn packet_world(self) -> dyn LentPacketWorld ! i32 {
+        let s = unsafe { state_at(self.state) }
+        var found: dyn LentPacketWorld? = none
+        if let b = s.value.bindings {
+            if b.net.kind == CALL_KIND_PACKET and b.subject == none and not b.serving { found = b.packet_world.copy() }
+        }
+        unsafe { _ = s.into_ptr() }
+        let world = found else fail STATUS_WRONG_SCOPE
+        if not world.is_whole() { fail STATUS_WRONG_PHASE }
+        return world
+    }
+
+    // The player whose entity is `raw`, as the tick began, for a packet's call.
+    fn packet_player(self, raw: u64) -> OnlinePlayer? {
+        let known = self.known_players() else return none
+        for p in known.value {
+            if raw != 0 and p.snapshot.entity == raw and not p.removed { return some(p.copy()) }
+        }
+        return none
+    }
+
+    // `live_read` for a packet's call. What the server makes for one can't go on a native plugin's heap,
+    // `live`.
+    fn packet_look(self, entity: u64, what: String, with: Tag, out: mut List<u8>) -> i32 {
+        let world = match self.packet_world() { ok(v) => v, err(e) => return e }
+        let s = unsafe { state_at(self.state) }
+        let native = s.value.native
+        unsafe { _ = s.into_ptr() }
+        if native { return STATUS_WRONG_PHASE }
+        return live_answer(world.now().read(entity, what, with), mut out)
+    }
+
     // The world as it is, for a call in the server scope (CAL-2835). A native plugin's calls run on
     // its own heap, which what the server makes for one can't go on, as for `chunk_load`. `natives`
     // is for what the server only looks up, without a queue, which a native plugin may ask for too.
@@ -8823,12 +8870,37 @@ impl HostV1 for CoreHost {
     }
 
     fn entity_world(mut self, ctx: CtxToken, entity: AbiHandle, out: mut AbiHandle) -> i32 {
+        if ctx.scope() == SCOPE_NET {
+            let lent = match self.packet_world() { ok(v) => v, err(e) => return e }
+            if not entity.is(HANDLE_ENTITY) { return STATUS_BAD_HANDLE }
+            if let p = self.packet_player(entity.raw) {
+                out = AbiHandle { raw: p.info.world }
+                return STATUS_OK
+            }
+            let seen = lent.entities().anywhere(entity.raw) else return STATUS_STALE_HANDLE
+            out = AbiHandle { raw: seen.world }
+            return STATUS_OK
+        }
         let (world, _, _) = match self.region_entity(entity) { ok(v) => v, err(e) => return e }
         out = AbiHandle { raw: world }
         return STATUS_OK
     }
 
     fn entity_by_uuid(mut self, ctx: CtxToken, uuid: Uuid, out: mut AbiHandle) -> i32 {
+        if ctx.scope() == SCOPE_NET {
+            let world = match self.packet_world() { ok(v) => v, err(e) => return e }
+            if let known = self.known_players() {
+                for p in known.value {
+                    if p.info.uuid_most != uuid.most or p.info.uuid_least != uuid.least { continue }
+                    if p.removed or p.snapshot.entity == 0 { return STATUS_NOT_FOUND }
+                    out = AbiHandle { raw: p.snapshot.entity }
+                    return STATUS_OK
+                }
+            }
+            let found = world.entities().by_uuid(ProfileId { most: i64.wrap(uuid.most), least: i64.wrap(uuid.least) }) else return STATUS_NOT_FOUND
+            out = AbiHandle { raw: found }
+            return STATUS_OK
+        }
         let online = self.directory() else return STATUS_WRONG_PHASE
         for p in online.value {
             if p.info.uuid_most != uuid.most or p.info.uuid_least != uuid.least { continue }
@@ -10646,6 +10718,14 @@ impl HostV1 for CoreHost {
     }
 
     fn player_entity(mut self, ctx: CtxToken, player: AbiHandle, out: mut AbiHandle) -> i32 {
+        if ctx.scope() == SCOPE_NET {
+            if let err(e) = self.packet_world() { return e }
+            let known = self.lookup(player) else return STATUS_STALE_HANDLE
+            if known.removed { return STATUS_STALE_HANDLE }
+            if known.snapshot.entity == 0 { return STATUS_UNSUPPORTED }
+            out = AbiHandle { raw: known.snapshot.entity }
+            return STATUS_OK
+        }
         if self.known_players() == none { return STATUS_UNSUPPORTED }
         let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
         if p.snapshot.entity == 0 { return STATUS_UNSUPPORTED }
@@ -10654,6 +10734,17 @@ impl HostV1 for CoreHost {
     }
 
     fn entity_snapshot(mut self, ctx: CtxToken, entity: AbiHandle, out: mut EntitySnapshot) -> i32 {
+        if ctx.scope() == SCOPE_NET {
+            let world = match self.packet_world() { ok(v) => v, err(e) => return e }
+            if not entity.is(HANDLE_ENTITY) { return STATUS_BAD_HANDLE }
+            if let p = self.packet_player(entity.raw) {
+                out = p.snapshot
+                return STATUS_OK
+            }
+            let seen = world.entities().anywhere(entity.raw) else return STATUS_STALE_HANDLE
+            out = seen.snapshot
+            return STATUS_OK
+        }
         // A `mob_ai` call reads its own mob as it is now and the others as the tick's `sense`
         // calls began (CAL-1568).
         if entity.is(HANDLE_ENTITY) and entity.generation() == MOB_HANDLE_GENERATION {
@@ -10748,14 +10839,31 @@ impl HostV1 for CoreHost {
 
     // What an entity is that it doesn't save, and its attributes (CAL-2835).
     fn entity_body(mut self, ctx: CtxToken, entity: AbiHandle, out: mut List<u8>) -> i32 {
+        if ctx.scope() == SCOPE_NET { return self.packet_look(entity.raw, "body", Tag.End, mut out) }
         return self.live_read(entity.raw, "body", Tag.End, mut out)
     }
 
     fn entity_attribute(mut self, ctx: CtxToken, entity: AbiHandle, attribute: String, out: mut List<u8>) -> i32 {
+        if ctx.scope() == SCOPE_NET { return self.packet_look(entity.raw, "attribute", Tag.Str(attribute.copy()), mut out) }
         return self.live_read(entity.raw, "attribute", Tag.Str(attribute.copy()), mut out)
     }
 
     fn world_entities(mut self, ctx: CtxToken, world: AbiHandle, out: mut List<EntitySnapshot>) -> i32 {
+        if ctx.scope() == SCOPE_NET {
+            let lent = match self.packet_world() { ok(v) => v, err(e) => return e }
+            let at = world_slot(lent.worlds().value, world) else return STATUS_STALE_HANDLE
+            out.clear()
+            if let known = self.known_players() {
+                for p in known.value {
+                    if not p.removed and p.snapshot.entity != 0 and p.info.world == world.raw { out.push(p.snapshot) }
+                }
+            }
+            let there = lent.entities()
+            for raw in lent.now().everyone(at) {
+                if let seen = there.anywhere(raw) { out.push(seen.snapshot) }
+            }
+            return STATUS_OK
+        }
         let worlds = self.worlds() else return STATUS_WRONG_PHASE
         let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
         let live = self.live() else return STATUS_WRONG_PHASE
@@ -10772,6 +10880,12 @@ impl HostV1 for CoreHost {
     }
 
     fn entity_act(mut self, ctx: CtxToken, entity: AbiHandle, act: String, with: List<u8>, out: mut List<u8>) -> i32 {
+        if ctx.scope() == SCOPE_NET {
+            if act != "get_data" and act != "get_state" and act != "get_synced" { return STATUS_WRONG_SCOPE }
+            if with.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+            let asked = match generation_nbt(with) { ok(v) => v, err(e) => return e }
+            return self.packet_look(entity.raw, act, Tag.Compound(asked), mut out)
+        }
         if with.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
         var given = match generation_nbt(with) { ok(v) => v, err(e) => return e }
         // Whether it may put something on a player, which vanilla never does, is the host's to say.
@@ -10883,6 +10997,7 @@ impl HostV1 for CoreHost {
     }
 
     fn entity_nbt_read(mut self, ctx: CtxToken, entity: AbiHandle, out: mut List<u8>) -> i32 {
+        if ctx.scope() == SCOPE_NET { return self.packet_look(entity.raw, "get_data", Tag.Compound(JavaHashMap<String, Tag>()), mut out) }
         let (_, _, player) = match self.region_entity(entity) { ok(v) => v, err(e) => return e }
         if player != 0 {
             let tag = self.lent_nbt(player) else return STATUS_UNSUPPORTED

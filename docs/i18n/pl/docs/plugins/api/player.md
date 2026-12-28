@@ -424,7 +424,7 @@ Zwraca byt gracza z tego regionu do użycia w `entity_snapshot`. Odrodzenie, zmi
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 144 | 1.0 | region, server, live | brak | `core` | odporne na zmiany wersji |
+| 144 | 1.0 | region, net, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);

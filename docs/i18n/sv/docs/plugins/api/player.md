@@ -424,7 +424,7 @@ Returnerar en lokal spelares entitet för `entity_snapshot`. Att återuppstå, b
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 144 | 1.0 | region, server, live | ingen | `core` | versionstålig |
+| 144 | 1.0 | region, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);

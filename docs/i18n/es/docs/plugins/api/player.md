@@ -424,7 +424,7 @@ Devuelve la entidad de un jugador local para usarla con `entity_snapshot`. Reapa
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 144 | 1.0 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 144 | 1.0 | region, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);

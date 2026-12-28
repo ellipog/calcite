@@ -15,7 +15,7 @@ description: 生成、移动、伤害、治疗和移除实体，读取实体数�
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 40 | 1.0 | region, server, live | 无 | `core` | 不绑定协议版本 |
+| 40 | 1.0 | region, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -172,7 +172,7 @@ int32_t calcite_v1_entity_add_effect(uint64_t ctx, uint64_t entity, uint64_t eff
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 48 | 1.0 | region, server, live | 无 | `core` | 不绑定协议版本 |
+| 48 | 1.0 | region, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_nbt_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -342,7 +342,7 @@ int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.20 | region, server, live | 无 | `core` | 不绑定协议版本 |
+| 280 | 1.20 | region, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out);
@@ -360,7 +360,7 @@ int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.20 | server | 无 | `core` | 不绑定协议版本 |
+| 281 | 1.20 | net, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
@@ -378,7 +378,7 @@ int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 550 | 1.60 | server | 无 | `core` | 不绑定协议版本 |
+| 550 | 1.60 | net, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -396,7 +396,7 @@ int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 551 | 1.60 | server | 无 | `core` | 不绑定协议版本 |
+| 551 | 1.60 | net, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -415,7 +415,7 @@ int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 552 | 1.60 | server | 无 | `core` | 不绑定协议版本 |
+| 552 | 1.60 | net, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -433,7 +433,7 @@ int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 553 | 1.60 | server | `world_write` | `core` | 不绑定协议版本 |
+| 553 | 1.60 | net, server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);

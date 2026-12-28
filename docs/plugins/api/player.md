@@ -424,7 +424,7 @@ Returns a local player's entity for `entity_snapshot`. Respawning, changing worl
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 144 | 1.0 | region, server, live | none | `core` | version-resilient |
+| 144 | 1.0 | region, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);

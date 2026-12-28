@@ -64,7 +64,9 @@ El plugin solicita `modded_clients` en `plugin.toml`. Con `require-trusted-plugi
 
 ## El ámbito net {#the-net-scope}
 
-Las llamadas de paquetes, de tareas de configuración y de payloads personalizados se ejecutan en el ámbito net, con un `NetCtx`, en el hilo de red mientras procesa la conexión. Están fuera de todas las regiones: una llamada cuya referencia no incluye el ámbito net, como cualquier llamada de mundo, de entidad o de inventario, falla con `wrong_scope`. Las búsquedas de jugadores funcionan, sobre los jugadores conectados al inicio del tick.
+Las llamadas de paquetes, de tareas de configuración y de payloads personalizados se ejecutan en el ámbito net, con un `NetCtx`, en el hilo de red mientras procesa la conexión. Están fuera de todas las regiones: una llamada cuya referencia no incluye el ámbito net, como cualquier llamada de bloques o de inventario, falla con `wrong_scope`. Las búsquedas de jugadores funcionan, sobre los jugadores conectados al inicio del tick.
+
+Una llamada de paquete de un plugin con `whole_world` también puede leer las entidades de todos los mundos: `entity_by_uuid`, `entity_snapshot`, `entity_world`, `entity_body`, `entity_attribute`, `entity_nbt_read`, `world_entities`, `player_entity`, y `entity_act` con `get_data`, `get_state` o `get_synced`. Para cualquier otro plugin fallan con `wrong_scope`. La llamada lee una entidad tal como está cuando se ejecuta, aunque la instantánea de un jugador es la del inicio del tick, y no puede cambiar nada. Para que todas las entidades estén entonces en su sitio, un paquete que el servidor envía en el estado play espera, si un plugin así lo intercepta, hasta que el servidor vuelva a vaciar sus conexiones, en el mismo tick. Todo lo que se envía después a esa conexión espera detrás de él. La entidad puede haber cambiado desde que se creó el paquete, o ya no existir.
 
 En una llamada net, el handle `Connection { raw: 0x0900000000000000 }` indica la conexión a la que corresponde la llamada. Su propio handle activo también funciona. Cualquier otra conexión falla con `stale_handle`.
 

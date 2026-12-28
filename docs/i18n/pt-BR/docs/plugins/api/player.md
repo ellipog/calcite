@@ -424,7 +424,7 @@ Retorna a entidade de um jogador local para uso com `entity_snapshot`. Renascer,
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 144 | 1.0 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 144 | 1.0 | region, net, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);

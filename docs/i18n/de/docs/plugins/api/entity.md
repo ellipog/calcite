@@ -15,7 +15,7 @@ Position, Bewegung, Gesundheit und Flags einer Entität. Spielerdaten sind über
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 40 | 1.0 | region, server, live | keine | `core` | versionsunabhängig |
+| 40 | 1.0 | region, net, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -172,7 +172,7 @@ Die vollständigen NBT-Daten einer Entität, wie sie `/data get entity` anzeigt.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 48 | 1.0 | region, server, live | keine | `core` | versionsunabhängig |
+| 48 | 1.0 | region, net, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_entity_nbt_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -342,7 +342,7 @@ Die Welt der Entität. Auch eine Spielerentität ist zulässig.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.20 | region, server, live | keine | `core` | versionsunabhängig |
+| 280 | 1.20 | region, net, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out);
@@ -360,7 +360,7 @@ Sucht anhand der UUID in allen Welten nach einer geladenen Entität. Die UUID ei
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.20 | server | keine | `core` | versionsunabhängig |
+| 281 | 1.20 | net, server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
@@ -378,7 +378,7 @@ Der jetzige Stand einer Entität, auch eines Spielers, soweit er nicht in ihren 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 550 | 1.60 | server | keine | `core` | versionsunabhängig |
+| 550 | 1.60 | net, server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -396,7 +396,7 @@ Ein Attribut einer Entität, auch eines Spielers, als NBT-Compound: `base`, `val
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 551 | 1.60 | server | keine | `core` | versionsunabhängig |
+| 551 | 1.60 | net, server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -415,7 +415,7 @@ Erfasst Momentaufnahmen aller geladenen Entitäten einer Welt: zuerst die Spiele
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 552 | 1.60 | server | keine | `core` | versionsunabhängig |
+| 552 | 1.60 | net, server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -433,7 +433,7 @@ Tut sofort etwas mit einer Entität, auch einem Spieler. Der nächste Aufruf lie
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 553 | 1.60 | server | `world_write` | `core` | versionsunabhängig |
+| 553 | 1.60 | net, server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);

@@ -64,7 +64,9 @@ Pluginen begär `modded_clients` i `plugin.toml`. Med `require-trusted-plugins=t
 
 ## Nätomfånget {#the-net-scope}
 
-Anrop för paket, konfigurationsuppgifter och egna payloads körs i nätomfånget, med en `NetCtx`, på nätverkstråden medan den hanterar anslutningen. De ligger utanför varje region: ett anrop vars referens inte listar nätomfånget, som varje världs-, entitets- eller inventarieanrop, misslyckas med `wrong_scope`. Spelaruppslag fungerar, mot spelarna som är inloggade vid tickens start.
+Anrop för paket, konfigurationsuppgifter och egna payloads körs i nätomfånget, med en `NetCtx`, på nätverkstråden medan den hanterar anslutningen. De ligger utanför varje region: ett anrop vars referens inte listar nätomfånget, som varje block- eller inventarieanrop, misslyckas med `wrong_scope`. Spelaruppslag fungerar, mot spelarna som är inloggade vid tickens start.
+
+Ett paketanrop från en plugin med `whole_world` kan också läsa entiteterna i alla världar: `entity_by_uuid`, `entity_snapshot`, `entity_world`, `entity_body`, `entity_attribute`, `entity_nbt_read`, `world_entities`, `player_entity`, och `entity_act` med `get_data`, `get_state` eller `get_synced`. För alla andra plugins misslyckas de med `wrong_scope`. Anropet läser en entitet som den är när anropet körs, men ögonblicksbilden av en spelare är från tickens start. Det kan inte ändra något. För att varje entitet ska vara på sin plats då väntar ett paket som servern skickar i speltillståndet, om en sådan plugin fångar upp det, tills servern nästa gång tömmer sina anslutningar, i samma tick. Allt som skickas till anslutningen efter det väntar bakom det. Entiteten kan ha ändrats sedan paketet skapades, eller vara borta.
 
 I ett nätanrop namnger handtaget `Connection { raw: 0x0900000000000000 }` anslutningen som anropet gäller. Dess eget aktiva handtag fungerar också. Varje annan anslutning misslyckas med `stale_handle`.
 

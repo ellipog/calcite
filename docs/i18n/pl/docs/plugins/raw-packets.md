@@ -64,7 +64,9 @@ Wtyczka prosi o uprawnienie `modded_clients` w pliku `plugin.toml`. Jeśli obowi
 
 ## Zakres sieciowy {#the-net-scope}
 
-Wywołania dotyczące pakietów, zadań konfiguracyjnych i własnych danych działają w zakresie sieciowym z kontekstem `NetCtx`. Wykonuje je wątek sieciowy podczas obsługi połączenia. Są poza wszystkimi regionami. Jeśli dokumentacja wywołania nie wymienia zakresu sieciowego, wywołanie kończy się błędem `wrong_scope`. Dotyczy to między innymi wszystkich operacji na świecie, bytach i ekwipunku. Możesz wyszukiwać graczy spośród tych, którzy byli online na początku ticka.
+Wywołania dotyczące pakietów, zadań konfiguracyjnych i własnych danych działają w zakresie sieciowym z kontekstem `NetCtx`. Wykonuje je wątek sieciowy podczas obsługi połączenia. Są poza wszystkimi regionami. Jeśli dokumentacja wywołania nie wymienia zakresu sieciowego, wywołanie kończy się błędem `wrong_scope`. Dotyczy to między innymi wszystkich operacji na blokach i ekwipunku. Możesz wyszukiwać graczy spośród tych, którzy byli online na początku ticka.
+
+Wywołanie dotyczące pakietu we wtyczce z uprawnieniem `whole_world` może też odczytywać byty ze wszystkich światów: `entity_by_uuid`, `entity_snapshot`, `entity_world`, `entity_body`, `entity_attribute`, `entity_nbt_read`, `player_entity`, `world_entities` oraz `entity_act` z `get_data`, `get_state` lub `get_synced`. W każdej innej wtyczce kończą się one błędem `wrong_scope`. Wywołanie odczytuje byt w stanie z chwili wywołania, ale migawka gracza pochodzi z początku ticka. Nie może niczego zmienić. Aby każdy byt był wtedy na swoim miejscu, pakiet wysyłany przez serwer w stanie gry, który przechwytuje taka wtyczka, czeka, aż serwer następnym razem opróżni bufory połączeń, jeszcze w tym samym ticku. Wszystko, co później jest wysyłane do tego połączenia, czeka za nim. Od utworzenia pakietu byt mógł się zmienić lub zniknąć.
 
 W wywołaniu sieciowym uchwyt `Connection { raw: 0x0900000000000000 }` wskazuje połączenie, którego dotyczy wywołanie. Możesz też użyć aktualnego uchwytu tego połączenia. Próba użycia innego połączenia kończy się błędem `stale_handle`.
 

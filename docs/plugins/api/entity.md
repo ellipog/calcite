@@ -15,7 +15,7 @@ An entity's position, motion, health and flags. Players are served everywhere. M
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 40 | 1.0 | region, server, live | none | `core` | version-resilient |
+| 40 | 1.0 | region, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -172,7 +172,7 @@ An entity's full NBT, as `/data get entity` shows it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 48 | 1.0 | region, server, live | none | `core` | version-resilient |
+| 48 | 1.0 | region, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_nbt_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -342,7 +342,7 @@ The world an entity is in. A player's entity works too.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.20 | region, server, live | none | `core` | version-resilient |
+| 280 | 1.20 | region, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out);
@@ -360,7 +360,7 @@ A loaded entity of any world, by its UUID. An online player's UUID gives their e
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.20 | server | none | `core` | version-resilient |
+| 281 | 1.20 | net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
@@ -378,7 +378,7 @@ What an entity is right now that its saved data doesn't say, a player too, as an
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 550 | 1.60 | server | none | `core` | version-resilient |
+| 550 | 1.60 | net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -396,7 +396,7 @@ One of an entity's attributes, a player's too, as an NBT compound: `base`, `valu
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 551 | 1.60 | server | none | `core` | version-resilient |
+| 551 | 1.60 | net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -415,7 +415,7 @@ Snapshots of every entity loaded in a world: players in join order, then the oth
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 552 | 1.60 | server | none | `core` | version-resilient |
+| 552 | 1.60 | net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -433,7 +433,7 @@ Does something to an entity, a player too, at once, so the next call reads what 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 553 | 1.60 | server | `world_write` | `core` | version-resilient |
+| 553 | 1.60 | net, server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
