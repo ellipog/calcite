@@ -50,7 +50,7 @@ permissions = "ranks"
 "minecraft:overworld" = "alpine"
 ```
 
-Et eksplisitt valg for en dimensjon går foran valget for `*`. Hvis du velger en plugin som ikke har registrert seg, logges og ignoreres valget.
+Et eksplisitt valg for en dimensjon går foran valget for `*`. Hvis du velger en plugin som ikke har registrert seg, logges og ignoreres valget. Det er ett unntak. Hvis `permissions` angir en gyldig ID og ingen plugin tar ansvar for tillatelsene, varsler Calcite operatøren og bruker de samme begrensningene som når leverandøren er deaktivert. Hvis andre melder seg, avgjør prioriteten fortsatt. Calcite sjekker valget ved oppstart og når en plugin overtar, beholder eller gir fra seg ansvaret ved ny innlasting.
 
 En `"worldgen"`-registrering som alt har erstattet en del av chunkene i en verden, går foran en med høyere prioritet. Velger `plugins/overrides.toml` en annen der, starter ikke serveren før verdenens liste over generatorer er tømt. Se [Verdensgenerering](worldgen.md).
 
@@ -92,7 +92,7 @@ Bare en autentisert lokal bro uten Java-chatøkt kan sende ikke-blank ren UTF-8-
 
 En `"permissions"`-leverandør svarer på alle `permission_check` fra både plugins og kommandoene i vanilla. Operasjon 0, `check`, mottar først spillerens handle som en `u64` i little-endian-rekkefølge og deretter noden i UTF-8. Den returnerer én byte. 1 gir tilgang, 0 gir avslag, og 2 betyr at leverandøren ikke tar stilling, slik at standardverdien for noden gjelder.
 
-Under sjekken kan leverandøren bare lese data om spilleren som sjekkes. `player_location` og `player_game_mode` svarer for denne spilleren, mens andre spilleres handles gir `stale_handle`. Regionen mellomlagrer resultatet ut ticken. Hvis leverandøren har brukt 90 % av tickbudsjettet sitt, eller sjekken feiler, avslås noden i stedet for å følge standardverdien. Når en leverandør slås av på grunn av feil, går ikke nodene tilbake til standardverdiene. Bare operatører på nivå 4 har dem, til en annen plugin tar over tillatelsene eller serveren starter på nytt. Ingen får en node med standardverdien `nobody`. Med `plugin-permission-fallback=true` i `calcite.properties` gjelder standardverdiene i stedet.
+Under sjekken kan leverandøren bare lese data om spilleren som sjekkes. `player_location` og `player_game_mode` svarer for denne spilleren, mens andre spilleres handles gir `stale_handle`. Regionen mellomlagrer resultatet ut ticken. Hvis leverandøren har brukt 90 % av tickbudsjettet sitt, eller sjekken feiler, avslås noden i stedet for å følge standardverdien. Hvis leverandøren slås av eller en gyldig ID er angitt uten at noen har meldt seg, beholder bare operatører på nivå 4 de tilgjengelige nodene til en leverandør tar over. Med `plugin-permission-fallback=true` i `calcite.properties` gjelder standardverdien for hver node. Ingen får en node med standardverdien `nobody`.
 
 ## Mob-AI {#mob-ai}
 

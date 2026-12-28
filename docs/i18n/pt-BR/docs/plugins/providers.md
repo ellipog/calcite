@@ -50,7 +50,7 @@ permissions = "ranks"
 "minecraft:overworld" = "alpine"
 ```
 
-Uma fixação para uma dimensão tem precedência sobre a fixação `*`. Uma fixação que nomeia um plugin sem reivindicação é registrada no log e ignorada.
+Uma fixação para uma dimensão tem precedência sobre a fixação `*`. Uma fixação que nomeia um plugin sem reivindicação é registrada no log e ignorada. Há uma exceção. Se o identificador em `permissions` for válido e nenhum plugin assumir as permissões, o Calcite avisa o operador e aplica as mesmas restrições de um provedor desativado. Se houver outros candidatos, a prioridade continua valendo. O Calcite verifica essa configuração ao iniciar e quando o plugin recarregado assume, mantém ou deixa essa função.
 
 Uma reivindicação de `"worldgen"` que já substituiu parte dos chunks de um mundo continua à frente de outra com prioridade maior. Se uma fixação escolher outro plugin ali, o servidor não inicia até que a lista de geradores do mundo seja limpa. Veja [Geração de mundo](worldgen.md).
 
@@ -92,7 +92,7 @@ Só uma ponte local autenticada sem sessão de chat do Java pode enviar texto li
 
 Um provedor `"permissions"` responde a todo `permission_check`, vindo de plugins ou dos comandos do vanilla. A op 0, `check`, recebe o handle do jogador como um `u64` little-endian e depois o nó em UTF-8. Ela retorna um byte: 1 concedido, 0 negado, 2 sem opinião, e então vale o padrão do nó.
 
-Durante uma verificação, o provedor só pode ler o jogador verificado: `player_location` e `player_game_mode` respondem para esse jogador, e os handles de outros jogadores são `stale_handle`. O resultado de uma verificação fica em cache na região até o fim do tick. Se o provedor já usou 90% do seu orçamento do tick, ou se a verificação falha, o nó é negado em vez de seguir o padrão. Quando um provedor é desativado por suas falhas, os nós não voltam aos padrões: só operadores de nível 4 os têm, até que outro plugin assuma as permissões ou o servidor reinicie. Ninguém ganha um nó cujo padrão é `nobody`. Com `plugin-permission-fallback=true` em `calcite.properties`, valem os padrões.
+Durante uma verificação, o provedor só pode ler o jogador verificado: `player_location` e `player_game_mode` respondem para esse jogador, e os handles de outros jogadores são `stale_handle`. O resultado de uma verificação fica em cache na região até o fim do tick. Se o provedor já usou 90% do seu orçamento do tick, ou se a verificação falha, o nó é negado em vez de seguir o padrão. Se o provedor for desativado ou houver um ID válido sem candidatos, só operadores de nível 4 mantêm os nós disponíveis até um provedor assumir a função. Com `plugin-permission-fallback=true` em `calcite.properties`, vale o padrão de cada nó. Ninguém recebe um nó cujo padrão é `nobody`.
 
 ## IA de mobs {#mob-ai}
 

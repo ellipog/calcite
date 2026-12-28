@@ -50,7 +50,7 @@ permissions = "ranks"
 "minecraft:overworld" = "alpine"
 ```
 
-En låsning för en dimension slår `*`-låsningen. En låsning som namnger en plugin som inte har något anspråk loggas och ignoreras.
+En låsning för en dimension slår `*`-låsningen. En låsning som namnger en plugin som inte har något anspråk loggas och ignoreras. Det finns ett undantag. Om `permissions` anger ett giltigt id och ingen plugin tar hand om behörigheterna varnar Calcite operatören och använder samma begränsningar som när leverantören är inaktiverad. Om andra anmäler sig avgör fortfarande prioriteten. Calcite kontrollerar valet vid start och när en plugin tar över, behåller eller lämnar ifrån sig ansvaret vid omladdning.
 
 Ett `"worldgen"`-anspråk som redan har ersatt en del av en världs chunkar går före ett med högre prioritet. Om en låsning väljer en annan där startar servern inte förrän världens lista över generatorer har rensats. Se [Världsgenerering](worldgen.md).
 
@@ -92,7 +92,7 @@ Bara en autentiserad lokal brygga utan Java-chattsession kan skicka icke-tom lit
 
 En `"permissions"`-leverantör besvarar varje `permission_check`, från pluginer och från vanillas kommandon. Åtgärd 0, `check`, får spelarens handtag som en little-endian `u64` och sedan noden i UTF-8. Den returnerar en byte: 1 beviljad, 0 nekad, 2 ingen åsikt, så att nodens standardvärde gäller.
 
-Under en kontroll får leverantören bara läsa spelaren som kontrolleras: `player_location` och `player_game_mode` svarar för den spelaren, och andra spelares handtag är `stale_handle`. Ett kontrollresultat cachas i regionen resten av ticken. Om leverantören har använt 90 % av sin tickbudget, eller om kontrollen misslyckas, nekas noden i stället för att följa standardvärdet. När en leverantör inaktiveras för sina krascher går noderna inte tillbaka till sina standardvärden: bara operatörer på nivå 4 har dem, tills en annan plugin tar över behörigheterna eller servern startas om. Ingen får en nod med standardvärdet `nobody`. Med `plugin-permission-fallback=true` i `calcite.properties` gäller standardvärdena i stället.
+Under en kontroll får leverantören bara läsa spelaren som kontrolleras: `player_location` och `player_game_mode` svarar för den spelaren, och andra spelares handtag är `stale_handle`. Ett kontrollresultat cachas i regionen resten av ticken. Om leverantören har använt 90 % av sin tickbudget, eller om kontrollen misslyckas, nekas noden i stället för att följa standardvärdet. Om leverantören inaktiveras eller ett giltigt id har angetts utan att någon har anmält sig behåller bara operatörer på nivå 4 de tillgängliga noderna tills en leverantör tar över. Med `plugin-permission-fallback=true` i `calcite.properties` gäller varje nods standardvärde. Ingen får en nod med standardvärdet `nobody`.
 
 ## Mobb-AI {#mob-ai}
 

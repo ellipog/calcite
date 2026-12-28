@@ -38,6 +38,7 @@ import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, FRAME_DIRECTION_CLO
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
+import plugin.abi_v1.{PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_4}
 import plugin.abi_v1.{EVENT_BLOCK_PHYSICS, EVENT_BLOCK_PLACE, EVENT_BREW, EVENT_BREW_START, EVENT_ITEM_CONSUMED, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TELEPORT, EVENT_PLAYER_USE_ITEM, EVENT_REDSTONE_CHANGE}
 import plugin.abi_v1.{CAP_RESERVED_LOOT, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_OPEN, EVENT_ENTITY_REMOVE}
 import plugin.abi_v1.{EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED}
@@ -202,8 +203,8 @@ pub struct Settings {
     /// `plugin-fault-limit` and `plugin-fault-window-seconds`.
     pub fault_limit: i32 = 5
     pub fault_window_seconds: i32 = 60
-    /// `plugin-permission-fallback`: whether permission nodes go by their defaults once the plugin
-    /// that decides them is disabled for its faults, not to operators of level 4 alone.
+    /// `plugin-permission-fallback`: whether nodes use their defaults while the provider is
+    /// disabled or a valid pin has no claimant. Otherwise only level 4 operators keep open nodes.
     pub permission_fallback: bool = false
     /// The `calx` that builds source plugins.
     pub calx: String = "calx"
@@ -494,6 +495,8 @@ pub enum Notice {
     /// The plugin that decided permissions was disabled: its ID, and whether nodes go by their
     /// defaults, not to operators of level 4 alone (CAL-2799).
     PermissionsLost(String, bool)
+    /// No plugin claimed permissions despite a pin in `overrides.toml`: the ID and fallback setting.
+    PermissionsMissing(String, bool)
     /// Deferred work ran after the server started listening: its name and microseconds.
     Deferred(String, u64)
     /// A plugin replaced a packet a client sent with bytes that don't read as one, and the
@@ -3632,6 +3635,48 @@ fn only_inventory_listeners_need_to_opt_in() {
     host.plugins[0].enabled = true
 }
 
+@test
+fn missing_pinned_permissions_provider() {
+    for fallback in [false, true] {
+        let rx = Receiver<u64>()
+        var host = mail_host("permissions", rx.sender())
+        let dir = temp_dir()!
+        host.settings.dir = dir.copy()
+        host.settings.permission_fallback = fallback
+        let file = join(dir.copy(), "overrides.toml")
+        if let s = mut host.services {
+            assert(s.value.permissions.register_namespace("mail", "mail.read", PERMISSION_DEFAULT_EVERYONE) == STATUS_OK)
+            assert(s.value.permissions.register("mail", "mail.read.private", PERMISSION_DEFAULT_NOBODY) == STATUS_OK)
+        }
+        _ = host.take_notices()
+        // No pin, a different override and invalid pins leave defaults alone.
+        host.select_permissions()
+        assert(host.command_default("mail.read.public", 0))
+        for text in ["[worldgen]\n", "permissions = 7\n", "permissions = \"bad id\"\n", "permissions = [\n"] {
+            write(file.copy(), String(text).to_bytes())!
+            host.select_permissions()
+            assert(host.command_default("mail.read.public", 0) and host.take_notices().is_empty())
+        }
+        write(file.copy(), String("permissions = \"ranks\"\n").to_bytes())!
+        let before = host.bindings.permission_version
+        host.select_permissions()
+        assert(host.bindings.permissions == none and host.bindings.permission_version > before)
+        assert(host.take_notices().contains(Notice.PermissionsMissing(String("ranks"), fallback)))
+        for level in 0..5 {
+            assert(host.command_default("mail.read.public", level) == (fallback or level == 4))
+            assert(not host.command_default("mail.read.private", level))
+        }
+        let expected = if fallback { PERMISSION_DEFAULT_NOT_OP } else { PERMISSION_DEFAULT_OP_LEVEL_4 }
+        assert(host.services!.value.permissions.default_or("mail.dynamic", PERMISSION_DEFAULT_NOT_OP) == expected)
+        // As on reload, another claimant takes over despite the stale pin.
+        host.plugins[0].permission_priority = some(0)
+        host.select_permissions()
+        assert(host.bindings.permissions == some(0u32) and host.command_default("mail.read.public", 0))
+        assert(host.take_notices().contains(Notice.InvalidPermissionOverride))
+        remove_dir_all(dir)!
+    }
+}
+
 fn letter(channel: u32, size: usize = 0) -> Delivery {
     var payload = List<u8>()
     for _ in 0..size { payload.push(0) }
@@ -4686,6 +4731,7 @@ impl PluginHost {
                     }
                 }
                 host.find_unloaded()
+                host.select_permissions()
                 host.select_worldgen()
                 host.select_mob_ai()
                 host.select_combat()
@@ -8084,6 +8130,7 @@ impl PluginHost {
         return plugin_output(self.plugins[i])
     }
 
+    // Select at startup and when a reloaded plugin had or now has a permissions claim.
     // Only committed claims compete. Keep the first in dependency load order
     // on equal priority, and announce the final choice, not interim winners.
     fn select_permissions(mut self) {
@@ -8091,7 +8138,17 @@ impl PluginHost {
         for i in 0..self.plugins.len() {
             if self.plugins[i].enabled and self.plugins[i].permission_priority != none { claims.push(i) }
         }
-        if claims.is_empty() { return }
+        if claims.is_empty() {
+            // A valid pin means the operator expected a provider even if its plugin never loaded.
+            // This also covers a reload that gives up the last claim. A bad file is no such pin.
+            if let ok(some(id)) = permission_override(self.settings.dir) {
+                let fallback = self.settings.permission_fallback
+                if let s = mut self.services { s.value.permissions.lose_provider(not fallback) }
+                self.permissions_changed()
+                self.notices.push(Notice.PermissionsMissing(id, fallback))
+            }
+            return
+        }
         var winner = claims[0]
         for i in claims {
             if self.plugins[i].permission_priority! > self.plugins[winner].permission_priority! { winner = i }

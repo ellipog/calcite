@@ -50,7 +50,7 @@ permissions = "ranks"
 "minecraft:overworld" = "alpine"
 ```
 
-Przypisanie do konkretnego wymiaru ma pierwszeństwo przed przypisaniem do `*`. Jeśli wskazana wtyczka nie zarejestrowała się do obsługi danego celu, serwer odnotuje to w dzienniku i zignoruje przypisanie.
+Przypisanie do konkretnego wymiaru ma pierwszeństwo przed przypisaniem do `*`. Jeśli wskazana wtyczka nie zarejestrowała się do obsługi danego celu, serwer odnotuje to w dzienniku i zignoruje przypisanie. Jest jeden wyjątek. Jeśli `permissions` zawiera poprawny identyfikator, ale żadna wtyczka nie przejmuje obsługi uprawnień, Calcite ostrzega operatora i stosuje te same ograniczenia co po wyłączeniu dostawcy. Jeśli zgłoszą się inne wtyczki, o wyborze nadal decyduje priorytet. Calcite sprawdza ten wpis przy starcie i wtedy, gdy ponownie wczytywana wtyczka przejmuje, zachowuje lub oddaje tę funkcję.
 
 Rejestracja `"worldgen"`, która zastąpiła już część chunków świata, ma pierwszeństwo przed rejestracją o wyższym priorytecie. Jeśli `plugins/overrides.toml` wybiera tam inną wtyczkę, serwer nie uruchomi się, dopóki lista generatorów tego świata nie zostanie wyczyszczona. Zobacz [Generowanie świata](worldgen.md).
 
@@ -92,7 +92,7 @@ Tylko uwierzytelniony most lokalny bez sesji czatu Java może wysyłać kanałem
 
 Dostawca `"permissions"` odpowiada na każde wywołanie `permission_check` pochodzące z wtyczek i poleceń wersji Vanilla. Operacja 0 (`check`) otrzymuje uchwyt gracza jako `u64` w kolejności little-endian, a po nim nazwę węzła uprawnień w UTF-8. Zwraca jeden bajt. Wartość 1 oznacza przyznanie uprawnienia, 0 oznacza odmowę, a 2 pozostawia decyzję ustawieniu domyślnemu węzła.
 
-Podczas sprawdzania uprawnień dostawca może odczytać dane tylko tego gracza, którego dotyczy sprawdzenie. Funkcje `player_location` i `player_game_mode` zwracają dane tego gracza, a dla uchwytów innych graczy zwracają `stale_handle`. Region przechowuje wynik w pamięci podręcznej do końca ticka. Jeśli dostawca zużył już 90% budżetu na tick lub sprawdzenie się nie powiodło, odmawia dostępu bez względu na wartość domyślną węzła. Gdy serwer wyłączy dostawcę z powodu awarii, uprawnienia przysługują wyłącznie operatorom poziomu 4, dopóki inna wtyczka nie przejmie ich obsługi lub serwer nie zostanie uruchomiony ponownie. Węzła o wartości domyślnej `nobody` nie otrzymuje nikt. Jeśli ustawisz `plugin-permission-fallback=true` w pliku `calcite.properties`, po wyłączeniu dostawcy będą obowiązywać wartości domyślne.
+Podczas sprawdzania uprawnień dostawca może odczytać dane tylko tego gracza, którego dotyczy sprawdzenie. Funkcje `player_location` i `player_game_mode` zwracają dane tego gracza, a dla uchwytów innych graczy zwracają `stale_handle`. Region przechowuje wynik w pamięci podręcznej do końca ticka. Jeśli dostawca zużył już 90% budżetu na tick lub sprawdzenie się nie powiodło, odmawia dostępu bez względu na wartość domyślną węzła. Po wyłączeniu dostawcy lub w razie braku zgłoszeń mimo poprawnego przypisania tylko operatorzy poziomu 4 zachowują dostępne uprawnienia do czasu przejęcia tej funkcji przez dostawcę. Przy ustawieniu `plugin-permission-fallback=true` w pliku `calcite.properties` obowiązują wartości domyślne. Nikt nie otrzyma węzła o wartości domyślnej `nobody`.
 
 ## Sztuczna inteligencja mobów {#mob-ai}
 
