@@ -85,6 +85,7 @@ import server.mining_samples.{sparse_samples}
 import plugin.abi_v1.{CAP_WORLD_WRITE, CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN, CAP_MINING_OBSERVER, CAP_VISIBILITY_CONTROL, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
 import plugin.abi_v1.{EVENT_PLAYER_ADVANCEMENT_AWARDED, EVENT_PROJECTILE_LAUNCH}
 import plugin.abi_v1.{EVENT_WORLD_RESTORE_RESULT}
+import plugin.abi_v1.{WORLDGEN_STAGE_BIOMES}
 import plugin.abi_v1.{TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_RESUME}
 import plugin.restore.{RestoreRequest, as_given, same_stacks, stacks_in}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_BREW_START, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_EFFECT_APPLY, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_ENTITY_HEAL, EVENT_ENTITY_TARGET, EVENT_ITEM_CONSUMED, EVENT_PISTON_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_PORTAL_USE, EVENT_PROJECTILE_HIT, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, EVENT_UNKNOWN_COMMAND, MOVE_CAUSE_WALK}
@@ -42860,6 +42861,9 @@ impl Network {
         // The pass lends the random sequences to the level it reads, and what the call came from may
         // still draw from them, as a broken block's drops do.
         let previous = self.sequences_at
+        // A level with no chunks may have handed back what it knows of blocks, and the call reads the new
+        // ones before the level's next tick, which would get that again.
+        self.give_env(dim)
         self.finish_move_reads(dim, wanted)
         var there: usize = 0
         for pos in chunks {
@@ -57944,6 +57948,7 @@ impl Network {
     // What `get_structure`, `get_biome` and `get_poi` find about `pos` in the level `d`, vanilla's way
     // (CAL-2839): nothing where there's none of `of` near enough.
     fn plugin_seek(mut self, d: usize, what: String, m: JavaHashMap<String, Tag>) -> LiveAnswer {
+        if what == "get_biome" and text_field(m, "natural") == some("block") { return self.plugin_far_block(d, m) }
         if what == "get_biome" and m.contains("natural") { return self.plugin_natural(d, m) }
         let (x, y, z) = block_field(m, "pos")
         let radius = int_or(m, "radius", 100)
@@ -58028,6 +58033,41 @@ impl Network {
                 if got.is_empty() or got[0] < 0 { return LiveAnswer.Done(Tag.End) }
                 out.insert(String("found"), Tag.Str(self.biome_name(got[0])))
             },
+        }
+        return LiveAnswer.Done(Tag.Compound(out))
+    }
+
+    // `get_biome` of a block as it is without its chunk: the biome the world's own source gives it, the cell
+    // that's of, the climate there, of the biome `of` instead if that's given, and the light of the sky.
+    fn plugin_far_block(mut self, d: usize, m: JavaHashMap<String, Tag>) -> LiveAnswer {
+        if not m.contains("pos") { return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no place") }
+        let (x, y, z) = block_field(m, "pos")
+        self.give_env(d)
+        let climate = self.levels[d].shared_climate() else return LiveAnswer.Later
+        let cell = self.levels[d].biome_cell(x, y, z)
+        var biome = -1
+        if m.contains("of") {
+            let Tag.List(names) = m["of"] else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no names")
+            if names.len() != 1 { return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not one name") }
+            let Tag.Str(name) = names[0] else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no name")
+            let ok(id) = Identifier.parse(name) else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no such name")
+            let ids = self.biome_ids(id, false)
+            if ids.is_empty() { return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no such biome") }
+            biome = ids[0]
+        } else if ((self.worlds_made.get(d) ?? (0u32, 0u32)).0 >> WORLDGEN_STAGE_BIOMES) & 1 == 0 {
+            var lines = List<Entry>()
+            let got = self.levels[d].sampled(Sampling.Biomes, [cell], mut lines)
+            for line in lines { self.logs.push(line.copy()) }
+            if not got.is_empty() { biome = got[0] }
+        }
+        var out = JavaHashMap<String, Tag>()
+        out.insert(String("at"), Tag.IntArray([cell.0 << 2, cell.1 << 2, cell.2 << 2]))
+        out.insert(String("light"), Tag.Int(self.levels[d].light_at(true, x, y, z)))
+        // Nothing of the biome where a plugin makes the world's, as only that one can tell.
+        if biome >= 0 {
+            out.insert(String("found"), Tag.Str(self.biome_name(biome)))
+            out.insert(String("temperature"), Tag.Float(climate.value.at(biome, x, y, z, self.world.dims[d].sea_level)))
+            out.insert(String("downfall"), Tag.Float(climate.value.downfall_of(biome)))
         }
         return LiveAnswer.Done(Tag.Compound(out))
     }

@@ -315,7 +315,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_near` | `entities`，一个区域内所有对象的句柄；`boxes`，每个对象六个 double。 | `box`，六个 double。 |
 | `get_structure` | 最近结构的 ID `found` 及其位置 `at`，或没有。 | `pos`；`of`，结构 ID 列表；`radius`，向外查找多少个放置网格，省略时为 100；`unexplored`，为 1 时只找还没有探险家地图指向过的。 |
 | `get_biome` | 最近生物群系的 ID `found` 及其位置 `at`，或没有。 | `pos`；`of`，生物群系 ID 列表；`radius`，以方块计；查找的步长 `across` 和 `up`，省略时为 32 和 64。 |
-| `get_biome` 加 `natural` | 世界自身的生成器给出的结果，与区块中的内容无关：`found`，`biome` 时为某处生物群系的 ID，`all` 时为它能生成的全部生物群系的列表；或 `climate`，某处的温度、湿度、大陆性、侵蚀度、深度和怪异度，以万分之一计。 | `natural`，为 `biome`、`all` 或 `climate` 之一；`pos`，用于指定位置。 |
+| `get_biome` 加 `natural` | 世界自身的生成器给出的结果，与区块中的内容无关：`found`，`biome` 时为某处生物群系的 ID，`all` 时为它能生成的全部生物群系的列表；或 `climate`，某处的温度、湿度、大陆性、侵蚀度、深度和怪异度，以万分之一计。`block` 时为不加载区块时某个方块的情况：生物群系 `found`，具有该生物群系的四格单元的起点 `at`，`temperature` 和 `downfall`，以及天空光照 `light`。 | `natural`，为 `biome`、`all`、`climate` 或 `block` 之一；`pos`，用于指定位置；`block` 时还可用 `of`，含一个生物群系 ID 的列表，用于取得该生物群系的气候。 |
 | `get_poi` | 周围兴趣点的类型 `found` 及各自的位置 `at`。 | `pos`；`of`，类型 ID 列表；`radius`，以方块计，最多 4096；`taken`，0 表示还有空位的，1 表示已被占用的。 |
 | `get_attributes` | `attributes`，某类实体初始拥有的属性，各带其基础值。 | `of`，类型的 ID。 |
 | `get_burn` | 物品作为燃料燃烧的 `ticks`，不能燃烧时为 0。高炉和烟熏炉会更快耗尽它。 | 物品 `item`。 |
