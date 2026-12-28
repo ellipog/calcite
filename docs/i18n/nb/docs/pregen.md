@@ -58,6 +58,8 @@ En oppgave holder opptil 1 024 chunker samtidig. Når ingen er pålogget, holde
 
 Oppgavene overlever omstarter og krasj. Hvor langt hver oppgave har kommet, lagres i `data/calcite/pregen.dat` i verdenen: når den starter, settes på pause, fortsetter, avbrytes eller blir ferdig, hvert 30. sekund mens den kjører, og hver gang verdenen lagres. Når serveren starter, fortsetter hver oppgave der den var, og den står på pause hvis den sto på pause. Chunkene den holdt på med da den stoppet, blir generert på nytt eller lest.
 
+Slås en plugin som genererer chunkene i en dimensjon av, settes oppgaven der på pause, og du får beskjed. Rett feilen i pluginen, start serveren på nytt og kjør `pregen continue`.
+
 Spillerne går først. Mens chunkene til en spiller lastes i dimensjonen, for eksempel når spilleren kobler til eller reiser inn i nytt terreng, starter ikke oppgaven på nye chunker, og fremdriftslinjen viser `viker for spillerne`. Den fortsetter når chunkene til spilleren er på plass. På testmaskinen vår hadde en ekte klient som koblet til med render distance 32, fått 90 % av chunkene sine etter 2,8 s uten forhåndsgenerering, og etter 3,5 til 3,7 s med en forhåndsgenerering i gang.
 
 En forhåndsgenerert chunk er den chunken en spiller som gikk dit, ville ha generert, bortsett fra detaljer som malm og klumper av granitt. De avhenger av rekkefølgen chunkene genereres i, som i vanilla, og kan være annerledes der to forhåndsgenereringer møtes, eller der en ble startet på nytt.

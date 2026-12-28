@@ -43,11 +43,18 @@ The site is then at http://localhost:3000. Under `next dev` it also serves two i
 | `/profile` and `/profile/*` | The profiler's viewer, `src/components/profile/`, and the profiles servers upload to `/api/profiles` |
 | `/plugins` and `/plugins/*` | The plugin directory's `/api/v1` routes: the plugins and mod ports, the creators, the Studio and the Admin pages, from `src/components/store/` |
 | `/download` | GitHub Releases (`src/lib/releases.ts`) and each build's `nightly.json`, which `.github/workflows/nightly.yml` publishes beside the archives, read at most every 5 minutes; shows dated nightlies (last 30 days) with changelogs plus maintenance builds for older Minecraft versions. Its setup is `src/components/site/setup/` and `src/lib/setup/`, with Calcite's own defaults from `src/server/config.calx` by way of `src/lib/data.ts` |
+| `/minecraft/<version>` | A page for each Minecraft version from 26.4.1 on that has a build, made from the same releases as `/download` ([Minecraft versions](#minecraft-versions)) |
 | `/minecraft-motd-editor`, `/server-properties-generator` and `/pregeneration-calculator` | The tools for people who run a server, any server: `src/components/site/tools/`, with their texts in `src/lib/i18n/tools.ts` and its translations. The first two are the parts of the download page's setup |
 
 ### Languages
 
 Every public page is in nine languages: English at its plain address, and `zh`, `ja`, `es`, `pt`, `nb`, `sv`, `de` and `pl` under a prefix, such as `/ja/docs`. `next.config.ts` serves the plain addresses from `src/app/[locale]/` as `en`. The site's own text is in `src/lib/i18n/`: `server-*.ts` for what the server draws, `client-*.ts` for what runs in the browser, `store-*.ts` for the Store, and `profile.ts`, `profile-charts.ts` and `settings-docs.ts` with every language in one file. The `-en` files declare the types the others follow, so a key added there has to be added in every language. A docs page is read from its translation in `docs/i18n/` where there is one, and from the English file where there isn't.
+
+The Store gives each plugin creator's own translations priority. If a field is missing, it uses the default text when that is in the reader's language, then the creator's English version, then the default. `sourceOf()` in `src/lib/store/listing.ts` estimates the language from characters and common words. It assumes English when the text is ambiguous.
+
+When the browser supports the Translator API for a language pair, it can translate summaries, descriptions and release notes locally. Choose the target language on a listing or browse page, or use the translation button to download a language. Text from a second language may need another click. The Store remembers when a reader chooses to see originals. Search matches both the original and the translated summary. Search engines and link cards get the creator's text.
+
+`src/lib/store/translation.ts` keeps code, links, settings and known names intact. It uses the command list to identify subcommands and conservatively keeps likely arguments for unlisted commands. Put commands in backticks to make their boundaries clear. `src/components/store/translated.tsx` shows the translated text and status together, with a retry if translation fails or a download stalls for 30 seconds.
 
 ### Benchmark numbers
 
@@ -92,6 +99,14 @@ The download is the real release archive with the files added, put together in t
 The MOTD editor and the `server.properties` generator are made of the same parts: `appearance.tsx` for the MOTD and the icon, and `options.tsx` for the settings. Everything in those two files is vanilla's. Calcite's own settings, the login throttle and the dashboard, are only in `setup.tsx`, and `files()` without Calcite's defaults leaves `calcite.properties` out. The generator opens and copies the same links as the setup, so it can hand its settings to the download page.
 
 The pregeneration calculator counts chunks as `/pregen` does (`src/lib/pregen.ts`) and takes its speeds from `DATA.worldgen` and its disk space from `DATA.pregenDisk`.
+
+### Minecraft versions
+
+`src/lib/versions.ts` makes a page for every Minecraft version from 26.4.1 on that a nightly or a stable release on GitHub is for. The first build of a new version brings its page, in every language, its sitemap entry and its link on `/download` within about five minutes, without a deploy. The pages are drawn on each visit, since the versions aren't known when the site is built. `fetchMinecraftVersions()` in `src/lib/releases.ts` finds them, and the pages' texts are in `src/lib/i18n/versions.ts`.
+
+What changed in Calcite for a version and what's missing can go in `docs/versions/<version>.md`, with its translations in `docs/i18n/`. Each second-level heading becomes a section of the page. Without the file the page leaves those sections out. The file alone doesn't make a page.
+
+An older version's page says which version is newest and links to it. Its nightlies are deleted after 30 days, and it stays while its last stable release is among the 120 newest builds on GitHub. After that its address leads to the newest version's page. When GitHub doesn't answer, only the page of the version in `DEFAULT_RELEASE_LINE` can be drawn, without its builds, and the others give an error instead of a 404.
 
 ### The home page's world
 
@@ -222,4 +237,4 @@ The Store deployment uses `STORE_BUILD=public` to include the Store without the 
 
 Until `STORE_INDEXABLE=1` is set and deployed, Store pages say `noindex, nofollow` and the sitemap leaves the Store out. Creator Studio and the admin pages stay `noindex` either way.
 
-Outside the Store, pages are static except `/download`, which is regenerated in the background when it's more than 5 minutes old, and `/profile/[id]`, which is drawn on each visit.
+Outside the Store, pages are static except `/download`, which is regenerated in the background when it's more than 5 minutes old, and `/minecraft/[version]` and `/profile/[id]`, which are drawn on each visit.

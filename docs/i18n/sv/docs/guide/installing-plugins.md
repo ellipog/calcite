@@ -62,6 +62,8 @@ Före varje installation, uppdatering och borttagning kopierar servern `plugins/
 
 Om en plugin inte läses in efter en omstart startar servern utan den, och loggen säger varför. Använd `/plugin rollback` för att få tillbaka den gamla versionen.
 
+Om en plugin genererar en del av din värld startar servern inte utan den, eller med en version som inte fortsätter från den gamla. Loggen säger hur du går vidare. Se [Världsgenerering](../plugins/worldgen.md).
+
 Servern raderar inte gamla säkerhetskopior.
 
 ## Uppdatera Calcite och pluginer tillsammans {#updating-calcite-and-plugins-together}

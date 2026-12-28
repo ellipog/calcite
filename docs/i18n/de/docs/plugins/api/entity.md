@@ -224,7 +224,7 @@ Ergebnis: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Eine Momentaufnah
 
 ## mob_navigate
 
-Weist den handelnden Mob in `mob_ai` während `act` oder bei `start`, `stop` oder `tick` eines Verhaltensziels an, zu einem Punkt zu gehen. Wie bei `moveTo` sucht die Navigation des Mobs den Weg und bewegt ihn zum Ziel. Die Funktion gibt `wrong_phase` in `sense`, `can_use` und `can_continue` zurück, `denied` in anderen Kontexten oder für einen anderen Mob.
+Weist einen Mob an, zu einem Punkt zu gehen. Wie bei `moveTo` sucht die Navigation des Mobs den Weg und bewegt ihn zum Ziel. In `act` von `mob_ai` sowie in `start`, `stop` und `tick` eines Verhaltensziels gilt sie nur für den handelnden Mob und liefert für einen anderen `denied`. In `sense`, `can_use` und `can_continue` liefert sie `wrong_phase`. Hosts ab 1.45 nehmen sie auch in anderen Aufrufen einer Region an, für jeden Mob der Region. Er befolgt die Anweisung einmal, bei seinem nächsten KI-Schritt. Dort liefert sie `unsupported` für alles, was kein Mob ist, sowie für Enderdrachen und Mannequins, ebenso für Mobs, die keinen Pfaden folgen: Schleime, Magmawürfel, Schwefelwürfel, Ghasts, fröhliche Ghasts, Phantome, Plagegeister, Fledermäuse, Tintenfische, Leuchttintenfische und Shulker. Ältere Hosts liefern `denied`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -236,7 +236,7 @@ int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | Der handelnde Mob. |
+| `entity` | [`handle:entity`](README.md#handles) | Der Mob in dieser Region. |
 | `to` | [`layout:Vec3`](types.md#vec3) | Der Zielpunkt mit endlichen Koordinaten, horizontal höchstens 30,000,000 Blöcke vom Ursprung entfernt und mit y zwischen -4,096 und 4,096. |
 | `speed` | `f64` | Der Geschwindigkeitsfaktor als endlicher Wert von 0 bis einschließlich 10. 1 entspricht der normalen Laufgeschwindigkeit. |
 
@@ -244,7 +244,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## mob_stop
 
-Weist den handelnden Mob in `mob_ai` während `act` oder bei `start`, `stop` oder `tick` eines Verhaltensziels an, seinen aktuellen Pfad zu verwerfen. Die Funktion gibt `wrong_phase` in `sense`, `can_use` und `can_continue` zurück, `denied` in anderen Kontexten oder für einen anderen Mob.
+Weist einen Mob an, seinen aktuellen Pfad zu verwerfen. In `act` von `mob_ai` sowie in `start`, `stop` und `tick` eines Verhaltensziels gilt sie nur für den handelnden Mob und liefert für einen anderen `denied`. In `sense`, `can_use` und `can_continue` liefert sie `wrong_phase`. Hosts ab 1.45 nehmen sie auch in anderen Aufrufen einer Region an, für jeden Mob der Region. Er befolgt die Anweisung einmal, bei seinem nächsten KI-Schritt. Dort liefert sie `unsupported` für alles, was kein Mob ist, sowie für Enderdrachen und Mannequins. Ältere Hosts liefern `denied`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -256,13 +256,13 @@ int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity);
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | Der handelnde Mob. |
+| `entity` | [`handle:entity`](README.md#handles) | Der Mob in dieser Region. |
 
 Gibt bei Erfolg 0 zurück.
 
 ## mob_look_at
 
-Weist den handelnden Mob in `mob_ai` während `act` oder bei `start`, `stop` oder `tick` eines Verhaltensziels an, den Kopf mit seiner üblichen Geschwindigkeit zu einem Punkt zu drehen. Die Funktion gibt `wrong_phase` in `sense`, `can_use` und `can_continue` zurück, `denied` in anderen Kontexten oder für einen anderen Mob.
+Weist einen Mob an, den Kopf mit seiner üblichen Geschwindigkeit zu einem Punkt zu drehen. In `act` von `mob_ai` sowie in `start`, `stop` und `tick` eines Verhaltensziels gilt sie nur für den handelnden Mob und liefert für einen anderen `denied`. In `sense`, `can_use` und `can_continue` liefert sie `wrong_phase`. Hosts ab 1.45 nehmen sie auch in anderen Aufrufen einer Region an, für jeden Mob der Region. Er befolgt die Anweisung einmal, bei seinem nächsten KI-Schritt. Dort liefert sie `unsupported` für alles, was kein Mob ist, sowie für Enderdrachen und Mannequins. Ältere Hosts liefern `denied`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -274,14 +274,14 @@ int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | Der handelnde Mob. |
+| `entity` | [`handle:entity`](README.md#handles) | Der Mob in dieser Region. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Der Punkt mit endlichen Koordinaten, horizontal höchstens 30,000,000 Blöcke und vertikal höchstens 20,000,000 Blöcke vom Ursprung entfernt. |
 
 Gibt bei Erfolg 0 zurück.
 
 ## mob_set_target
 
-Weist den handelnden Mob in `mob_ai` während `act` oder bei `start`, `stop` oder `tick` eines Verhaltensziels an, wie bei der regulären Zielauswahl ein Angriffsziel zu wählen oder sein bisheriges aufzugeben. Bei einem unzulässigen Ziel bleibt der Mob ohne Ziel. Dazu zählen tote Entitäten, Spieler im Kreativ- oder Zuschauermodus, Ghasts, für Eisengolems ausgeschlossene Gegner und bei gezähmten Mobs der eigene Besitzer. Für Mobs mit Besitzer gelten die Regeln eines gezähmten Wolfs. Ausgeschlossen sind der Besitzer, Creeper, Ghasts, gezähmte Wölfe desselben Besitzers, andere zahme Tiere, gezähmte Pferde und Spieler, denen der Besitzer keinen Schaden zufügen darf. Ist der Besitzer offline, sind alle Spieler ausgeschlossen. Auch bei einem unzulässigen Ziel liefert die Funktion `ok`. Soll ein Creeper eine Ziege angreifen, behält er wie in Vanilla sein bisheriges Ziel. Die Funktion gibt `wrong_phase` in `sense`, `can_use` und `can_continue` zurück, `denied` in anderen Kontexten oder für einen anderen Mob.
+Weist einen Mob an, wie bei der regulären Zielauswahl ein Angriffsziel zu wählen oder sein bisheriges aufzugeben. Bei einem unzulässigen Ziel bleibt der Mob ohne Ziel. Dazu zählen tote Entitäten, Spieler im Kreativ- oder Zuschauermodus, Ghasts, für Eisengolems ausgeschlossene Gegner und bei gezähmten Mobs der eigene Besitzer. Für Mobs mit Besitzer gelten die Regeln eines gezähmten Wolfs. Ausgeschlossen sind der Besitzer, Creeper, Ghasts, gezähmte Wölfe desselben Besitzers, andere zahme Tiere, gezähmte Pferde und Spieler, denen der Besitzer keinen Schaden zufügen darf. Ist der Besitzer offline, sind alle Spieler ausgeschlossen. Auch bei einem unzulässigen Ziel liefert die Funktion `ok`. Soll ein Creeper eine Ziege angreifen, behält er wie in Vanilla sein bisheriges Ziel. In `act` von `mob_ai` sowie in `start`, `stop` und `tick` eines Verhaltensziels gilt sie nur für den handelnden Mob und liefert für einen anderen `denied`. In `sense`, `can_use` und `can_continue` liefert sie `wrong_phase`. Hosts ab 1.45 nehmen sie auch in anderen Aufrufen einer Region an, für jeden Mob der Region. Er befolgt die Anweisung einmal, bei seinem nächsten KI-Schritt. Dort liefert sie `unsupported` für alles, was kein Mob ist, sowie für Enderdrachen und Mannequins. Ältere Hosts liefern `denied`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -293,14 +293,14 @@ int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | Der handelnde Mob. |
+| `entity` | [`handle:entity`](README.md#handles) | Der Mob in dieser Region. |
 | `target` | [`handle:entity`](README.md#handles) | Ein anderer Mob oder ein Spieler in dieser Region oder null, um das Ziel aufzugeben. Kann das Null-Handle sein. |
 
 Gibt bei Erfolg 0 zurück.
 
 ## mob_attack
 
-Weist den handelnden Mob in `mob_ai` während `act` oder bei `start`, `stop` oder `tick` eines Verhaltensziels an, eine Entität im Nahkampf anzugreifen. Beim nächsten KI-Schritt schlägt der Mob zu, sofern er die Entität sehen und erreichen kann. Schließt `mob_set_target` das Ziel aus, etwa eine tote Entität oder einen Spieler im Kreativmodus, bleibt der Angriff ebenso aus wie bei fehlender Sicht oder Reichweite. Der Aufruf liefert dennoch `ok`. Das Plugin muss die Abklingzeit selbst regeln. Mobs mit Besitzer treffen nur Ziele, die `mob_set_target` zulässt. Kontrolliert ein Plugin den Typ eines gezähmten Wolfs, erhält dessen Besitzer für den verursachten Schaden keine Gutschrift. Mobs mit Angriffsschaden, aber ohne Vanilla-Nahkampfangriff, verursachen ihren jeweiligen Angriffsschaden. Dazu zählen Wächter, Magier, Illusionisten, Hexen, Wither, Papageien und Kaninchen. Bei Schleimen und Magmawürfeln entscheidet die Größe. Creeper schlagen zu, verursachen aber keinen Schaden. Für Mob-Typen ohne Angriffsschaden wie Kühe und Pferde sowie für winzige, harmlose Schleime lautet das Ergebnis `unsupported`. Die Funktion gibt `wrong_phase` in `sense`, `can_use` und `can_continue` zurück, `denied` in anderen Kontexten oder für einen anderen Mob.
+Weist einen Mob an, eine Entität im Nahkampf anzugreifen. Beim nächsten KI-Schritt schlägt der Mob zu, sofern er die Entität sehen und erreichen kann. Schließt `mob_set_target` das Ziel aus, etwa eine tote Entität oder einen Spieler im Kreativmodus, bleibt der Angriff ebenso aus wie bei fehlender Sicht oder Reichweite. Der Aufruf liefert dennoch `ok`. Das Plugin muss die Abklingzeit selbst regeln. Mobs mit Besitzer treffen nur Ziele, die `mob_set_target` zulässt. Kontrolliert ein Plugin den Typ eines gezähmten Wolfs, erhält dessen Besitzer für den verursachten Schaden keine Gutschrift. Mobs mit Angriffsschaden, aber ohne Vanilla-Nahkampfangriff, verursachen ihren jeweiligen Angriffsschaden. Dazu zählen Wächter, Magier, Illusionisten, Hexen, Wither, Papageien und Kaninchen. Bei Schleimen und Magmawürfeln entscheidet die Größe. Creeper schlagen zu, verursachen aber keinen Schaden. Für Mob-Typen ohne Angriffsschaden wie Kühe und Pferde sowie für winzige, harmlose Schleime lautet das Ergebnis `unsupported`. In `act` von `mob_ai` sowie in `start`, `stop` und `tick` eines Verhaltensziels gilt sie nur für den handelnden Mob und liefert für einen anderen `denied`. In `sense`, `can_use` und `can_continue` liefert sie `wrong_phase`. Hosts ab 1.45 nehmen sie auch in anderen Aufrufen einer Region an, für jeden Mob der Region. Er befolgt die Anweisung einmal, bei seinem nächsten KI-Schritt. Dort liefert sie `unsupported` für alles, was kein Mob ist, sowie für Enderdrachen und Mannequins. Ältere Hosts liefern `denied`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -312,7 +312,7 @@ int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | Der handelnde Mob. |
+| `entity` | [`handle:entity`](README.md#handles) | Der Mob in dieser Region. |
 | `target` | [`handle:entity`](README.md#handles) | Ein anderer Mob oder ein Spieler in dieser Region. |
 
 Gibt bei Erfolg 0 zurück.
@@ -371,3 +371,40 @@ int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 | `uuid` | [`layout:Uuid`](types.md#uuid) | Die UUID. |
 
 Ergebnis: [`handle:entity`](README.md#handles). Die Entität.
+
+## entity_filter
+
+Erstellt beim Laden des Plugins einen Filter für Entitäten oder findet später den dabei aus demselben `spec` erstellten Filter. Eine Entität entspricht dem Filter, wenn sie alle angegebenen Schlüssel erfüllt. `types` ist eine Liste von Entitätstyp-IDs, von denen eine zutreffen muss. `type_tag` ist ein Entitätstyp-Tag ohne `#`. `category` ist eine Mob-Kategorie wie `monster`, `creature` oder `misc`. Ohne Schlüssel entspricht jede Entität dem Filter. IDs ohne Namensraum gehören zu Vanilla. Ein Typ oder Tag, den der Server nicht kennt, trifft auf nichts zu und wird einmal protokolliert. Nach `/reload` werden die Tags neu eingelesen. Bei einem unbekannten Schlüssel oder einer unbekannten Kategorie lautet das Ergebnis `bad_argument`, bei mehr als 64 Filtern in einem Plugin `budget_exceeded` und nach dem Laden `not_found` für einen Filter, den das Plugin nie erstellt hat. Der Filter eines anderen Plugins ergibt `stale_handle`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 438 | 1.43 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `spec` | `bytes` | Ein NBT-Compound mit den Suchkriterien `types`, `type_tag` und `category`, alle optional. |
+
+Ergebnis: [`handle:filter`](README.md#handles). Der Filter. Dasselbe `spec` ergibt immer denselben.
+
+## entity_matches
+
+Ob eine Entität, auch ein Spieler, einem Filter entspricht.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 440 | 1.43 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität in dieser Region. |
+| `filter` | [`handle:filter`](README.md#handles) | Ein Filter dieses Plugins. |
+
+Ergebnis: `bool`. Ob die Entität dem Filter entspricht.

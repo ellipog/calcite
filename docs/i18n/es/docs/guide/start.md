@@ -21,14 +21,14 @@ En Linux, en una terminal:
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-Así obtienes la nightly más reciente. Para la última versión estable, añade `-Release` en Windows o `--release` en Linux:
+Así obtienes la nightly más reciente. Para la última versión estable, usa el primero de estos comandos en Windows o el segundo en Linux:
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+irm https://calcitemc.com/install-stable.ps1 | iex
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
 ```
 
 Una versión estable es para ti si prefieres una compilación que lleva un tiempo recibiendo solo correcciones a tener las últimas novedades. [Nightlies y versiones estables](#nightlies-and-stable-releases) explica cómo cambiar más adelante.

@@ -52,6 +52,8 @@ permissions = "ranks"
 
 Przypisanie do konkretnego wymiaru ma pierwszeństwo przed przypisaniem do `*`. Jeśli wskazana wtyczka nie zarejestrowała się do obsługi danego celu, serwer odnotuje to w dzienniku i zignoruje przypisanie.
 
+Rejestracja `"worldgen"`, która zastąpiła już część chunków świata, ma pierwszeństwo przed rejestracją o wyższym priorytecie. Jeśli `plugins/overrides.toml` wybiera tam inną wtyczkę, serwer nie uruchomi się, dopóki lista generatorów tego świata nie zostanie wyczyszczona. Zobacz [Generowanie świata](worldgen.md).
+
 ## Wywołania {#calls}
 
 | Wywołanie | Zwracana wartość | Błędy |
@@ -146,6 +148,8 @@ Wszystkie poniższe polecenia dotyczą moba, dla którego serwer wywołał dosta
 | `entity_add_effect` lub `entity_remove_effect` | Nadaje mobowi efekt jak `/effect give` lub usuwa efekt. Każdy efekt liczy się jako osobny rodzaj polecenia. | Przy powrocie z wywołania. |
 
 Polecenia wykonywane przy powrocie z wywołania działają w kolejności ich ostatnich wywołań. Gdy jedno z nich zabije moba, serwer pomija pozostałe. Celem lub atakującym może być mob albo gracz z tego samego regionu. Wskazanie bytu z innego regionu zwraca `out_of_region`, nieistniejącego już bytu `stale_handle`, a samego moba jako celu `bad_argument`. Serwer nie przypisuje graczom obrażeń zadanych przez wtyczkę ani zleconych przez nią trafień. Wskazanie jako atakującego gracza, oswojonego zwierzęcia lub konia z właścicielem zwraca `bad_argument`. Jeśli wtyczka zastępuje sztuczną inteligencję oswojonego wilka, żadne zadane przez niego obrażenia nie idą na konto właściciela. Jeśli działają tylko funkcje opakowujące, dotyczy to wyłącznie zleconych przez nie trafień. Gdy gracz zranił moba w ciągu ostatnich 100 ticków, serwer nadal zalicza mu zabicie tego moba, tak jak przy `/damage` w wersji Vanilla.
+
+Zdarzenia, zadania i polecenia serwera też mogą wydać mobowi `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` i `mob_attack`, nawet gdy wtyczka zastępuje jego sztuczną inteligencję. Jeśli oba źródła wydadzą polecenie tego samego rodzaju, obowiązuje polecenie dostawcy. Zobacz [Polecenia dla mobów](entities.md#mob-orders).
 
 Gdy żadna wtyczka już nie zastępuje sztucznej inteligencji danego typu lub sterowanie przejmuje inna wtyczka, moby tracą wyznaczony przez poprzednią wtyczkę cel na początku następnego ticka. Do tego czasu wtyczka wyłączona w trakcie ticka zachowuje rejestrację, ale nie wydaje poleceń. Sama zmiana funkcji opakowujących nie usuwa celu, ponieważ cele moba nadal się wykonują. Efekty nadane przez wtyczkę pozostają aktywne, tak jak po `/effect give`.
 

@@ -321,8 +321,24 @@ fn skip(kind: u8, bytes: List<u8>, at: mut usize, accounter: mut Accounter) ! Nb
             fail runtime("NbtFormatException", String("Missing type on ListTag"))
         }
         try accounter.account(4 * i64(count))
-        for _ in 0..usize.wrap(count) {
-            try skip(each, bytes, mut at, mut accounter)
+        // A number costs eight bytes plus its width. If either limit is tight, keep
+        // the per-element checks so the first failure and its position stay the same.
+        let width: usize = match each {
+            1 => 1,
+            2 => 2,
+            3 | 5 => 4,
+            4 | 6 => 8,
+            _ => 0,
+        }
+        let n = usize.wrap(count)
+        let cost = i64(count) * (8 + i64.wrap(width))
+        if width != 0 and (bytes.len() - at) / width >= n and cost <= accounter.quota - accounter.usage {
+            accounter.usage += cost
+            at += n * width
+        } else {
+            for _ in 0..n {
+                try skip(each, bytes, mut at, mut accounter)
+            }
         }
         accounter.pop()
     } else if kind == 10 {
@@ -357,7 +373,12 @@ fn skip_utf(bytes: List<u8>, at: mut usize) -> usize ! NbtError {
     var units = 0usize
     while i < to {
         let b = u32(bytes[i])
-        let width: usize = if b != 0 and b < 0x80 { 1 } else if b >> 5 == 0x6 { 2 } else if b >> 4 == 0xE { 3 } else { 0 }
+        if b != 0 and b < 0x80 {
+            i += 1
+            units += 1
+            continue
+        }
+        let width: usize = if b >> 5 == 0x6 { 2 } else if b >> 4 == 0xE { 3 } else { 0 }
         if width == 0 or to - i < width {
             fail runtime("UTFDataFormatException", String("malformed input"))
         }
@@ -727,22 +748,30 @@ fn utf_with_len(bytes: List<u8>, at: mut usize) -> (String, usize) ! NbtError {
     var ascii = true
     unsafe {
         let p = bytes.as_ptr().add(from)
-        for i in 0usize..n {
-            let b = p.add(i).read()
-            if b == 0 or b >= 0x80 {
+        // Any high bit needs the modified UTF-8 decoder. Read only whole groups.
+        var i = 0usize
+        while n - i >= 16 {
+            let v = u8x16.load(p.add(i)).bitcast<i8x16>()
+            if i8x16.zero().gt(v).any() { break }
+            i += 16
+        }
+        for j in i..n {
+            let b = p.add(j).read()
+            if b >= 0x80 {
                 ascii = false
                 break
             }
         }
+    }
+    // readUTF accepts a plain zero too. Each ASCII byte is already one UTF-16 unit.
+    if ascii {
+        return (String.from_utf8(bytes[from..at].copy())!, n)
     }
     let s = match decode(bytes, from, from + n) {
         ok(v) => v,
         err(_) => {
             fail runtime("UTFDataFormatException", String("malformed input"))
         },
-    }
-    if ascii {
-        return (s, n)
     }
     let ulen = s.utf16_len()
     return (s, ulen)

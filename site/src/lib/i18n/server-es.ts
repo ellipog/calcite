@@ -99,6 +99,7 @@ export const SERVER_ES: ServerDict = {
 		setup: 'Configurar un servidor',
 		start: 'Guía de instalación',
 		warning: 'Haz una copia de seguridad de tu mundo antes de abrirlo.',
+		activeServers: { words: { one: 'servidor activo', other: 'servidores activos' }, caption: 'Máximo simultáneo por día' },
 		worlds: { title: 'Migrar un mundo vanilla', text: 'Usa una copia de la carpeta del mundo. Los datapacks, la whitelist y server.properties no necesitan conversión.' },
 		cores: { title: 'Uso de varios núcleos', text: 'La generación, la iluminación y el guardado se reparten entre hilos. También la aparición de mobs, el crecimiento y el clima si los jugadores están lejos entre sí. Las entidades siguen en un solo hilo.' },
 		plugins: { title: 'Plugins', text: 'Calcite carga plugins nativos de Calx y plugins WebAssembly, no de Bukkit. Prueba un comando de jugador con una comprobación de permisos.' },

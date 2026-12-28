@@ -62,6 +62,8 @@ Bevor du ein Plugin installierst, aktualisierst oder entfernst, kopiert der Serv
 
 Lässt sich ein Plugin nach einem Neustart nicht laden, startet der Server ohne dieses Plugin. Den Grund findest du im Log. Mit `/plugin rollback` kannst du die alte Version wiederherstellen.
 
+Generiert ein Plugin einen Teil deiner Welt, startet der Server nicht ohne dieses Plugin und nicht mit einer Version, die die alte nicht fortsetzt. Im Log steht, wie es weitergeht. Siehe [Weltgenerierung](../plugins/worldgen.md).
+
 Der Server löscht keine alten Sicherungen.
 
 ## Calcite und Plugins zusammen aktualisieren {#updating-calcite-and-plugins-together}

@@ -99,6 +99,7 @@ export const SERVER_ZH: ServerDict = {
 		setup: '配置服务器',
 		start: '安装指南',
 		warning: '打开世界前请先备份。',
+		activeServers: { words: { one: '台服务器正在运行', other: '台服务器正在运行' }, caption: '每日最高同时活跃数' },
 		worlds: { title: '迁移原版世界', text: '请使用世界文件夹的副本。数据包、白名单和 server.properties 无需转换。' },
 		cores: { title: '多线程处理', text: '世界生成、光照计算和存档由多个线程处理。玩家相距较远时，生物生成、作物生长和天气也是如此。实体在单个线程上运行。' },
 		plugins: { title: '插件支持', text: 'Calcite 加载 Calx 原生插件和 WebAssembly 插件，不支持 Bukkit 插件。可试用带权限检查的玩家命令。' },

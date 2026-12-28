@@ -277,3 +277,24 @@ int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inve
 | `take` | `u64` | Sloty, z których gracze mogą wyjmować przedmioty. |
 
 W razie powodzenia zwraca 0.
+
+## crafting_transfer
+
+Dodaje do kolejki przeniesienie przedmiotów bieżącego klienta do jego otwartego stołu rzemieślniczego z vanilli, w całości albo wcale. Wywołuj w funkcji obsługi danych niestandardowych w fazie gry. Uczestniczy w tym tylko dziewięć slotów składników i 36 głównych slotów ekwipunku. Ekwipunek zmienia się tylko po pełnym przeniesieniu. Serwer ponownie oblicza wynik i wysyła zmiany w menu. Jeśli podasz kanał odpowiedzi, serwer dopisze do prefiksu odpowiedzi bajt 1 po wykonaniu lub 0 po odmowie. Pusty kanał oznacza brak odpowiedzi. Najpierw występuje `recipe_book_place`, a jego anulowanie oznacza odmowę przeniesienia.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 432 | 1.37 | net | `world_write` | `modded_clients` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `moves` | `bytes` | Od 1 do 45 trójek bajtów bez znaku: slot źródłowy w menu (1 do 45), docelowy slot składnika (1 do 9) i dodatnia liczba na jeden zestaw. |
+| `use_max` | `bool` | Umieszcza jak najwięcej pełnych zestawów. |
+| `reply` | `str` | Opcjonalny kanał danych w fazie gry zarejestrowany przez tę wtyczkę. |
+| `reply_prefix` | `bytes` | Do 128 bajtów przed bajtem wyniku. Pusty, gdy nie ma kanału odpowiedzi. |
+
+W razie powodzenia zwraca 0.

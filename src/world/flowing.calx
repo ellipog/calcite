@@ -293,11 +293,35 @@ fn spread_to_sides<L: BlockAccess + BlockLevel + RandomSource, R: FluidRules, co
 
 // `getSpread`: of the sides the fluid can flow to, those nearest a way down within its slope find
 // distance, each with what it would become there, by `Direction`'s order less two.
-fn spread_ways<L: BlockAccess>(f: Facts, w: Flow, level: L, x: i32, y: i32, z: i32, state: u32) -> (List<bool>, List<Liquid>) ! Thrown {
+fn spread_ways<L: BlockAccess + BlockLevel>(f: Facts, w: Flow, level: L, x: i32, y: i32, z: i32, state: u32) -> ([bool; 4], [Liquid; 4]) ! Thrown {
+    // Include the first step. Only the inner rings need queue space.
+    if w.slope <= 4 {
+        return try search_ways<L, 11, 121, 40>(f, w, level, x, y, z, state)
+    }
+    return try search_ways<L, 19, 361, 144>(f, w, level, x, y, z, state)
+}
+
+// Keep the original read order where a missing chunk could throw or a
+// plugin can redirect a check outside this layer. A nine-block radius
+// can reach three chunks per axis, including the one in the middle.
+fn search_loaded<L: BlockLevel>(level: L, x: i32, y: i32, z: i32, slope: i32) -> bool {
+    if slope < 1 or slope > 8 { return false }
+    let r = slope + 1
+    for cx in ((x - r) >> 4)..(((x + r) >> 4) + 1) {
+        for cz in ((z - r) >> 4)..(((z + r) >> 4) + 1) {
+            if not level.is_loaded((cx << 4).max(x - r), y, (cz << 4).max(z - r)) { return false }
+        }
+    }
+    return true
+}
+
+fn search_ways<L: BlockAccess + BlockLevel, const WIDTH: usize, const CELLS: usize, const QUEUE: usize>(f: Facts, w: Flow, level: L, x: i32, y: i32, z: i32, state: u32) -> ([bool; 4], [Liquid; 4]) ! Thrown {
     var best = 1000
-    var picked: List<bool> = [false, false, false, false]
+    var picked: [bool; 4] = [false; 4]
     let dry = Liquid { fluid: EMPTY_FLUID, amount: 0, source: false }
-    var liquids: List<Liquid> = [dry, dry, dry, dry]
+    var liquids: [Liquid; 4] = [dry; 4]
+    let bounded = not f.any_no_flow() and search_loaded(level, x, y, z, w.slope)
+    var search = Slopes<CELLS, QUEUE> { width: i32.wrap(WIDTH) }
     for i in 0..4 {
         let d = horizontal(i)
         let nx = x + step_x(d)
@@ -307,25 +331,142 @@ fn spread_ways<L: BlockAccess>(f: Facts, w: Flow, level: L, x: i32, y: i32, z: i
         if not can_maybe_pass(f, w, x, y, z, state, d, there, l) or try held_back(f, level, x, y, z, d) {
             continue
         }
-        let new = try new_liquid(f, w, level, nx, y, nz, there)
+        // A wet side can lead to the closest drop even when it can't be
+        // replaced. Only lava can accept another fluid from the side.
+        // Waterloggable blocks still need the exact incoming source state.
+        let blocked = bounded and l.fluid != EMPTY_FLUID and
+            (l.fluid != LAVA_FLUID or (not f.fluid_in_water_tag(w.fluid) and not f.fluid_in_water_tag(EMPTY_FLUID))) and
+            not f.waterloggable(f.block(there))
+        let new = if blocked { dry } else { try new_liquid(f, w, level, nx, y, nz, there) }
         if not holds_this(f, there, new) {
             continue
         }
-        let distance = if try is_hole(f, w, level, nx, y, nz, there) { 0 } else { try slope_distance(f, w, level, nx, y, nz, 1, opposite(d), there) }
+        let distance = if try is_hole(f, w, level, nx, y, nz, there) {
+            0
+        } else if bounded {
+            // Even a side that can't be replaced participates in the minimum.
+            search.start(d, there)
+            1000
+        } else {
+            try slope_distance(f, w, level, nx, y, nz, 1, opposite(d), there)
+        }
         if distance < best {
             for k in 0..picked.len() {
                 picked[k] = false
             }
         }
         if distance <= best {
-            if try replaced_with(f, level, l, nx, y, nz, new, d) {
+            if not blocked and try replaced_with(f, level, l, nx, y, nz, new, d) {
                 picked[usize.wrap(d - NORTH)] = true
                 liquids[usize.wrap(d - NORTH)] = new
             }
             best = distance
         }
     }
+    // A drop next to the origin already wins. If every side rejects
+    // replacement, choosing the shortest path cannot change the result.
+    if bounded and best != 0 and (picked[0] or picked[1] or picked[2] or picked[3]) {
+        let nearest = try search.nearest(f, w, level, x, y, z)
+        for i in 0..4 {
+            if (nearest & (1 << i)) == 0 { picked[usize.wrap(i)] = false }
+        }
+    }
     return (picked, liquids)
+}
+
+// The low four bits represent north, south, west and east. A drop
+// accepts every incoming route but doesn't go on the queue.
+const ALL_SIDES: i32 = 15
+const DROP: u8 = 16
+const CLOSED: u8 = 32
+
+// Each cell carries the union of first steps on shortest paths to it.
+// Finish the whole layer before expanding it, so equal routes survive ties.
+// A route revisiting a cell (including the origin) can't be globally shortest.
+struct Slopes<const CELLS: usize, const QUEUE: usize> {
+    width: i32
+    directions: [u8; CELLS] = [0; CELLS]
+    states: [u32; CELLS] = [u32.MAX; CELLS]
+    queue: [u16; QUEUE] = [0; QUEUE]
+    tail: usize = 0
+}
+
+impl<const CELLS: usize, const QUEUE: usize> Slopes<CELLS, QUEUE> {
+    fn start(mut self, d: i32, state: u32) {
+        let cell = i32.wrap(CELLS / 2) + step_x(d) * self.width + step_z(d)
+        self.states[usize.wrap(cell)] = state
+        self.directions[usize.wrap(cell)] = u8.wrap(1 << (d - NORTH))
+        self.queue[self.tail] = u16.wrap(cell)
+        self.tail += 1
+    }
+
+    fn nearest<L: BlockAccess + BlockLevel>(mut self, f: Facts, w: Flow, level: L, x: i32, y: i32, z: i32) -> i32 ! Thrown {
+        let falling = Liquid { fluid: w.fluid, amount: 8, source: false }
+        // Air has no collision faces, but a data pack can still exclude
+        // it from the blocks a fluid can wash away.
+        let air = f.ids.air_state
+        let open_air = f.holds_fluid(air)
+        // The search doesn't mutate the level. Reuse the chunk for the
+        // block below each candidate and its neighbours until we return.
+        var key = 0i64
+        var slot = 0usize
+        var live = false
+        let below_in_world = level.in_height(y - 1)
+        var head = 0usize
+        let width = self.width
+        self.directions[CELLS / 2] = CLOSED
+        for depth in 1..(w.slope + 1) {
+            let end = self.tail
+            var nearest = 0
+            while head < end {
+                let cell = i32(self.queue[head])
+                head += 1
+                let at = usize.wrap(cell)
+                let first = self.directions[at]
+                self.directions[at] = CLOSED
+                let bx = x + cell / width - width / 2
+                let bz = z + cell % width - width / 2
+                for (d, dx, dz) in [(NORTH, 0, -1), (SOUTH, 0, 1), (WEST, -1, 0), (EAST, 1, 0)] {
+                    let next = cell + dx * width + dz
+                    let k = usize.wrap(next)
+                    if self.directions[k] == CLOSED { continue }
+                    var there = self.states[k]
+                    if there == u32.MAX {
+                        there = level.ray_block_fast(bx + dx, y, bz + dz, mut key, mut slot, mut live) ?? (try level.state(f, bx + dx, y, bz + dz))
+                        self.states[k] = there
+                        let admits = if there == air { open_air } else {
+                            not f.is_source_of(there, w.fluid) and f.holds_fluid(there) and holds_this(f, there, falling)
+                        }
+                        if not admits {
+                            self.directions[k] = CLOSED
+                            continue
+                        }
+                    }
+                    // A blocked face rules out only this approach to the cell.
+                    if (there != air or self.states[at] != air) and not f.passes_wall(d, bx, y, bz, self.states[at], there) { continue }
+                    if self.directions[k] == 0 {
+                        let cached = if below_in_world { level.ray_block_fast(bx + dx, y - 1, bz + dz, mut key, mut slot, mut live) } else { none }
+                        let below = cached ?? (try level.state(f, bx + dx, y - 1, bz + dz))
+                        if water_hole(f, w, bx + dx, y, bz + dz, there, below) {
+                            self.directions[k] = DROP
+                        } else if depth < w.slope {
+                            self.queue[self.tail] = u16.wrap(next)
+                            self.tail += 1
+                        }
+                    }
+                    if self.directions[k] == DROP {
+                        nearest |= i32(first)
+                    } else {
+                        self.directions[k] |= first
+                    }
+                }
+            }
+            if nearest != 0 { return nearest }
+            if head == self.tail { break }
+        }
+        // No drop in range leaves all replaceable sides tied.
+        return ALL_SIDES
+    }
 }
 
 // `getSlopeDistance`: how many blocks from `x`, `y`, `z`, `depth` already, the nearest way down
@@ -367,13 +508,9 @@ fn is_hole<L: BlockAccess>(f: Facts, w: Flow, level: L, x: i32, y: i32, z: i32, 
 // `isWaterHole`: whether the fluid passes down from `state` at `x`, `y`, `z` into `below`, its own
 // fluid or a block that takes it.
 fn water_hole(f: Facts, w: Flow, x: i32, y: i32, z: i32, state: u32, below: u32) -> bool {
-    if not f.passes_wall(DOWN, x, y, z, state, below) {
-        return false
-    }
-    if same(w, f.fluid(below)) {
-        return true
-    }
-    return f.holds_fluid(below) and holds_this(f, below, Liquid { fluid: w.fluid, amount: 8, source: false })
+    let accepts = same(w, f.fluid(below)) or
+        (f.holds_fluid(below) and holds_this(f, below, Liquid { fluid: w.fluid, amount: 8, source: false }))
+    return accepts and f.passes_wall(DOWN, x, y, z, state, below)
 }
 
 // `canMaybePassThrough`: the fluid at `x`, `y`, `z`, in `state`, can reach the block toward `d`,
@@ -439,11 +576,10 @@ fn replaced_with<L: BlockAccess>(f: Facts, level: L, l: Liquid, x: i32, y: i32, 
     if l.fluid > LAVA_FLUID {
         return d == DOWN and other.fluid != l.fluid
     }
-    let water = f.fluid_type_in(other.fluid, String("minecraft:water"))
     if l.fluid == WATER_FLUID {
-        return d == DOWN and not water
+        return d == DOWN and not f.fluid_in_water_tag(other.fluid)
     }
-    if not water {
+    if not f.fluid_in_water_tag(other.fluid) {
         return false
     }
     let above = f.fluid(try level.state(f, x, y + 1, z))
@@ -468,11 +604,11 @@ fn source_neighbours<L: BlockAccess>(f: Facts, w: Flow, level: L, x: i32, y: i32
 // fluid's block.
 fn spread_to<L: BlockAccess + BlockLevel + RandomSource>(e: Env, w: Flow, level: mut L, x: i32, y: i32, z: i32, state: u32, d: i32, new: Liquid) ! Thrown {
     let Env { facts: f, .. } = e
-    if level.change_refused(x, y, z) { return }
-    if w.lava and d == DOWN and f.fluid_in(state, String("minecraft:water")) {
+    if level.change_refused(x, y, z, state) { return }
+    if w.lava and d == DOWN and f.fluid_in_water_tag(f.fluid(state)) {
         // The water turning to stone, not the lava coming in, is what a guard's asked of.
         let was = level.recause(CAUSE_FLUID_FORM)
-        if not level.change_refused(x, y, z) {
+        if not level.change_refused(x, y, z, state) {
             if f.is_a(f.block(state), String("LiquidBlock")) {
                 _ = level.set_block_limited(x, y, z, f.default_state(f.ids.stone), UPDATE_ALL, UPDATE_LIMIT)
             }

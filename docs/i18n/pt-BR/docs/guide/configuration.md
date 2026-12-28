@@ -166,7 +166,7 @@ Para contar quantos servidores Calcite estão ativos sem coletar métricas, o se
 {"id":"123e4567-e89b-42d3-a456-426614174000"}
 ```
 
-Nada mais é enviado: nenhuma informação do sistema ou do hardware, nem contagem ou nomes de jogadores, nem nome do mundo, MOTD, porta ou endereço. Quem recebe desliga os logs de acesso HTTP, descarta os cabeçalhos de IP encaminhado e guarda só `(id, last_seen)`, para contar os servidores únicos ativos numa janela de 90 minutos.
+Nada mais é enviado: nenhuma informação do sistema ou do hardware, nem contagem ou nomes de jogadores, nem nome do mundo, MOTD, porta ou endereço. Quem recebe desliga os logs de acesso HTTP, descarta os cabeçalhos de IP encaminhado e guarda só `(id, last_seen)`, para contar os servidores únicos ativos numa janela de 90 minutos. Também guarda o máximo de cada dia. A [página inicial](https://calcitemc.com/pt) mostra os dois números.
 
 O heartbeat roda numa thread em segundo plano com timeouts curtos, falha em silêncio quando está offline e nunca roda durante `--replay` nem em sessões do rig de testes. Para desligar, coloque `heartbeat=false` no `calcite.properties`.
 

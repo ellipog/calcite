@@ -484,7 +484,7 @@ Wybuch ma zniszczyć bloki i zadać obrażenia bytom. Anulowanie zapobiega wszys
 
 ## entity_target
 
-Mob wybiera nowy cel. Serwer jeszcze nie wywołuje tego zdarzenia.
+Mob wybiera nowy cel.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
@@ -1282,7 +1282,7 @@ Zdarzenie następuje, zanim gracz wystrzeli lub rzuci strzałę, rakietę z kusz
 
 ## recipe_book_place
 
-Gracz wybrał recepturę w księdze receptur i serwer zaraz przeniesie jego przedmioty do otwartej siatki wytwarzania lub otwartego pieca. Zdarzenie występuje także wtedy, gdy graczowi brakuje przedmiotów i księga pokazałaby tylko, których. Po anulowaniu nic nie zostaje przeniesione. Nie towarzyszy mu `inventory_click`.
+Gracz wybrał recepturę w księdze receptur i serwer zaraz przeniesie jego przedmioty do otwartej siatki wytwarzania lub otwartego pieca. Zdarzenie występuje także wtedy, gdy graczowi brakuje przedmiotów i księga pokazałaby tylko, których. Po anulowaniu nic nie zostaje przeniesione. Nie towarzyszy mu `inventory_click`. Występuje też przy `crafting_transfer`, gdy gracz ma przedmioty i tworzą one recepturę.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
@@ -1294,3 +1294,20 @@ Gracz wybrał recepturę w księdze receptur i serwer zaraz przeniesie jego prze
 | `inventory` | [`handle:inventory`](README.md#handles) | nie | Otwarty ekwipunek. |
 | `recipe` | `str` | nie | ID receptury. |
 | `all` | `bool` | nie | Określa, czy gracz kliknięciem z Shiftem zażądał tylu, ile się zmieści. |
+
+## player_attack_block
+
+Gracz kliknął blok lewym przyciskiem myszy. Zaczyna go kopać albo niszczy go od razu, w trybie kreatywnym lub gdy blok pęka od jednego uderzenia. Zdarzenie występuje, zanim cokolwiek stanie się z blokiem, czyli zanim zagra blok dźwiękowy, zaświeci się złoże redstone lub zadziałają efekty uderzenia narzędziem, a także przed `player_break_check`. Anulowanie pozostawia blok bez zmian i przerywa kopanie, więc dalsze trzymanie przycisku też go nie zniszczy. Gracz ponownie otrzymuje blok i jego dane, np. tekst tabliczki. Zdarzenie nie występuje dla bloku poza zasięgiem, w chronionym obszarze odrodzenia lub za granicą świata, dla bloku, którego zniszczenia zabrania obszar ochrony, dla bloku ukrytego przed graczem ani wtedy, gdy tryb przygodowy nie pozwala go zniszczyć.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 85 | 1.41 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym jest gracz. |
+| `pos` | `block_pos` | nie | Blok. |
+| `face` | [`enum:Face`](types.md#face) | nie | Kliknięta ściana bloku. |
+| `state` | `u32` | nie | ID stanu bloku nadane w czasie działania serwera. |
+| `item` | `item` | nie | Przedmiot w głównej ręce. Pole pomijane, gdy ręka jest pusta. Opcjonalne. |

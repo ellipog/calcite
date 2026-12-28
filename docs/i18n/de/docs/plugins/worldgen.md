@@ -46,11 +46,30 @@ Ein Wrapper für `initial_mobs` kann das Spawnen von Mobs durch Vanilla zulassen
 
 In der Bitmaske bilden die Oberflächenregeln und das Aushöhlen des Geländes eine gemeinsame Phase namens `surface_and_carvers`. Vanilla verschränkt beide Schritte, daher kannst du sie nur zusammen registrieren. Ein Wrapper, der den Aufruf lediglich an Vanilla weiterleitet, muss genau denselben Chunk liefern wie Vanilla selbst.
 
+Auch Superflach- und Debug-Welten durchlaufen diese Phasen. Unter einem `terrain`-Wrapper liegen dort die flachen Schichten, in einer Debug-Welt Luft, und Vanillas `surface_and_carvers` ändert nichts.
+
 Die Bestimmung der Spawnposition und die Struktursuche kannst du derzeit nur ersetzen. Enthält die Maske eines Wrappers eine dieser Operationen, erhältst du `bad_argument`.
 
 Wenn du `structure_starts` ersetzt, gibst du über `invocation_output` eine NBT-Liste mit den Startdaten der Strukturen im Speicherformat der Welt zurück. Ist ein Eintrag ungültig, verwirft der Server das gesamte Ergebnis und gibt eine Warnung aus. Er greift nur auf ausdrückliche Anforderung auf Vanilla zurück. Bei der Wiedergabe verwendet er die aufgezeichnete Ausgabe, ohne den Provider aufzurufen. Beim erneuten Laden der Welt bleiben die gespeicherten Startdaten unverändert.
 
-Da mehrere Worker-Threads den Provider gleichzeitig aufrufen, darf er zwischen den Aufrufen keinen Zustand speichern. Alles, was du für einen Chunk brauchst, liefern die Phase, der Seed und die Abschnitte des Chunks selbst. Fehlgeschlagene Aufrufe und Laufzeitfehler zählen zum Fehlerlimit des Plugins. Sobald der Server das Plugin deaktiviert, übernimmt der nächste registrierte Provider oder Vanilla die Generierung weiterer Chunks.
+Da mehrere Worker-Threads den Provider gleichzeitig aufrufen, darf er zwischen den Aufrufen keinen Zustand speichern. Alles, was du für einen Chunk brauchst, liefern die Phase, der Seed und die Abschnitte des Chunks selbst. Fehlgeschlagene Aufrufe und Laufzeitfehler zählen zum Fehlerlimit des Plugins. Der betroffene Chunk wird weder gesendet noch gespeichert, und der Server fordert ihn erneut an. Das gilt auch, wenn ein Wrapper einen fehlgeschlagenen Aufruf unter sich ignoriert.
+
+Sobald der Server das Plugin deaktiviert, generiert er in den Dimensionen, in denen es generiert, keine neuen Chunks mehr, bis er mit einem funktionierenden Plugin neu startet. Weder der nächste registrierte Provider noch Vanilla springt ein, weil deren Chunks nicht zum Rest der Welt passen würden. Bereits gespeicherte Chunks werden weiterhin geladen.
+
+Die Welt hält in `data/calcite/generators.dat` in ihrem Ordner fest, welche Plugins ihre Dimensionen generieren, mit Version und Reihenfolge. Der Server speichert die Datei, bevor er den ersten Chunk speichert, und vergleicht sie bei jedem Start. Ein für die Welt neues Plugin wird aufgenommen. Würde es eines ersetzen, das schon einen Teil der Welt generiert hat, macht das alte weiter, unabhängig von den Prioritäten. Eine Welt, in der kein Plugin generiert, hat keine solche Datei.
+
+Der Server startet nicht, wenn neue Chunks möglicherweise nicht zu den gespeicherten passen: wenn ein Plugin aus der Datei fehlt, weniger generiert als bisher, in anderer Reihenfolge läuft oder eine Version hat, die die dort festgehaltene nicht fortsetzt, oder wenn `plugins/overrides.toml` ein anderes auswählt. Das gilt auch für Wrapper. Öffnet ein Plugin eine solche Welt im laufenden Betrieb, bleibt nur diese Welt geschlossen.
+
+Um mit den jetzt installierten Plugins weiterzumachen, lege eine leere Datei namens `clear-generators` in den Ordner `data/calcite/` der Welt und starte den Server. Er leert die Liste aller Dimensionen, entfernt diese Datei und behält die alte Liste neben der neuen. Das brauchst du, um zu einem anderen Generator zu wechseln, einen Wrapper zu entfernen oder mit einer beschädigten Liste zu starten, von der du keine Kopie hast.
+
+Erzeugt eine neue Version aus demselben Seed dieselben Chunks, nenne in `plugin.toml` die Versionen, die sie fortsetzt:
+
+```toml
+[worldgen]
+continues = ">=1.4, <2"
+```
+
+Ohne diese Angabe starten Welten, die die alte Version generiert hat, nicht mit der neuen, und `/plugin update` und `/update --plugins` lassen sie aus, wenn eine Welt im Ordner des Servers die alte braucht. Auch der Weg zurück zu einer älteren Version zählt als Änderung: Nach `/plugin rollback` muss die ältere Version die neuere nennen, oder die Liste muss geleert werden.
 
 Unter [Karten von Welten und Generatoren](../guide/maps.md) erfährst du, wie du das erzeugte Gelände ohne Server darstellst und prüfst, ob der Generator jedes Mal dieselben Chunks erzeugt.
 
@@ -86,7 +105,7 @@ Die Eingabe beginnt mit der Operations-ID, den X-, Y- und Z-Koordinaten des Ursp
 
 Die Funktionen `worldgen_random_next`, `worldgen_height`, `worldgen_blocks_read` und `worldgen_blocks_write` stehen nur beim Platzieren eines Features zur Verfügung. In einer Chunk-Phase liefern sie `wrong_phase`. Umgekehrt gilt das auch für die Funktionen der Chunk-Phasen. Das Feature erhält denselben Zufallszahlengenerator wie in Vanilla. Wie viele Zufallszahlen du abrufst, beeinflusst also die nachfolgenden Platzierungen. Rufe bei gleichen Eingaben immer gleich viele Zufallszahlen ab. Mehrere Chunks platzieren gleichzeitig Features auf eigenen Threads. Speichere deshalb zwischen den Aufrufen keinen Zustand.
 
-Auch eine vorkompilierte native Bibliothek kann Feature-Typen hinzufügen. Da der Server die Bibliothek auf mehreren Threads gleichzeitig aufruft, muss ihr Code threadsicher sein. Wird das Plugin deaktiviert, übernimmt das nächste Plugin mit diesem Typ die Platzierung. Gibt es keines, wird nichts platziert.
+Auch eine vorkompilierte native Bibliothek kann Feature-Typen hinzufügen. Da der Server die Bibliothek auf mehreren Threads gleichzeitig aufruft, muss ihr Code threadsicher sein. Schlägt ein Aufruf fehl, entsteht der Chunk nicht, genau wie bei einer Chunk-Phase. Wird ein Plugin mit einem Feature-Typ deaktiviert, entstehen in keiner Dimension mehr neue Chunks, auch wenn deren Biome den Typ nicht verwenden.
 
 Bei der Wiedergabe einer Aufzeichnung ruft der Server das Plugin erneut auf.
 
@@ -119,6 +138,6 @@ Beim Platzieren eines Features stehen dir folgende Funktionen zur Verfügung.
 | `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | Die Blockzustände eines Quaders als `u32` im Little-Endian-Format, sortiert nach Y, dann Z, dann X. Wo das Feature nicht schreiben darf, steht der größte mögliche `u32`-Wert. | `bad_argument` bei einer Kantenlänge von mehr als 33 Blöcken. |
 | `worldgen_blocks_write(blocks)` | Kein Rückgabewert. Setzt Blöcke wie bei der Erzplatzierung. Höhenkarten und Nachbarblöcke bleiben unverändert. Es entstehen keine Blockentitäten. | Eine Zeile pro Block mit X, Y, Z und dem Zustand. `out_of_region` an Stellen, an denen das Feature nicht schreiben darf. |
 
-`world_name` kannst du bei der Weltgenerierung auch für die in `StageInfo` angegebene Welt aufrufen.
+`world_name` kannst du bei der Weltgenerierung auch für die in `StageInfo` angegebene Welt aufrufen. Dasselbe gilt für `block_info` und `block_shape` aus [Eigenschaften eines Blocks](worlds-and-blocks.md#what-a-block-is-like). In `init` und `shutdown` liefern diese beiden jedoch `wrong_phase`.
 
 Referenz zu [worldgen](api/worldgen.md) und den [Providern `"worldgen"` und `"feature"`](api/providers.md).

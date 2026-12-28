@@ -46,11 +46,30 @@ Warstwa pośrednia na etapie `initial_mobs` może zezwolić na domyślne pojawia
 
 W masce etapów reguły kształtowania powierzchni i drążenie terenu tworzą jeden etap `surface_and_carvers`. Gra wykonuje te czynności na przemian, więc nie da się ich zarejestrować osobno. Jeśli warstwa pośrednia tylko przekazuje wywołanie domyślnemu generatorowi, wynikowy chunk musi być identyczny z tym, który wygenerowałaby sama gra.
 
+Światy superpłaskie i debugowania też przechodzą przez te etapy. Warstwa pośrednia etapu `terrain` dostaje tam płaskie warstwy, a w świecie debugowania powietrze, natomiast `surface_and_carvers` samej gry niczego nie zmienia.
+
 Wyznaczanie punktu odrodzenia i wyszukiwanie struktur można na razie tylko zastąpić. Jeśli maska warstwy pośredniej obejmuje którąkolwiek z tych operacji, rejestracja kończy się błędem `bad_argument`.
 
 Jeśli zastępujesz etap `structure_starts`, zwróć przez `invocation_output` listę NBT z danymi początkowymi struktur w formacie zapisu świata. Jeśli choć jeden wpis jest nieprawidłowy, serwer odrzuca cały wynik i wyświetla ostrzeżenie. Używa domyślnego generatora tylko na wyraźne żądanie. Podczas odtwarzania serwer korzysta z nagranego wyniku bez wywoływania dostawcy. Przy ponownym wczytaniu świata odczytuje zapisane dane początkowe bez zmian.
 
-Kilka wątków roboczych wywołuje dostawcę jednocześnie, więc nie może on przechowywać stanu między wywołaniami. Do wygenerowania chunka wystarczą dane etapu, ziarno i sekcje samego chunka. Jeśli wywołanie się nie powiedzie lub wystąpi błąd wykonania, serwer wlicza to wywołanie do limitu awarii wtyczki. Gdy serwer ją wyłączy, kolejne chunki wygeneruje następny zarejestrowany dostawca lub domyślny generator gry.
+Kilka wątków roboczych wywołuje dostawcę jednocześnie, więc nie może on przechowywać stanu między wywołaniami. Do wygenerowania chunka wystarczą dane etapu, ziarno i sekcje samego chunka. Jeśli wywołanie się nie powiedzie lub wystąpi błąd wykonania, serwer wlicza to wywołanie do limitu awarii wtyczki. Takiego chunka nie wysyła ani nie zapisuje, tylko prosi o niego ponownie. Dotyczy to też sytuacji, w której dostawca opakowujący ignoruje nieudane wywołanie pod sobą.
+
+Gdy serwer wyłączy wtyczkę, w wymiarach, które generuje, nie powstają nowe chunki, dopóki serwer nie uruchomi się ponownie z działającą wtyczką. Nie zastępuje jej ani następny zarejestrowany dostawca, ani domyślny generator gry, bo ich chunki nie pasowałyby do reszty świata. Zapisane już chunki nadal się wczytują.
+
+Świat zapisuje w pliku `data/calcite/generators.dat` w swoim folderze, które wtyczki generują każdy z jego wymiarów, w jakich wersjach i w jakiej kolejności. Serwer zapisuje ten plik przed zapisaniem pierwszego chunka i porównuje go przy każdym uruchomieniu. Wtyczka nowa dla świata zostaje dodana. Jeśli miałaby zastąpić taką, która wygenerowała już część świata, dalej działa stara, bez względu na priorytety. Świat, w którym nie generuje żadna wtyczka, nie ma takiego pliku.
+
+Serwer nie uruchomi się, jeśli nowe chunki mogłyby nie pasować do zapisanych: gdy wtyczki z pliku brakuje, generuje mniej niż wcześniej, działa w innej kolejności lub ma wersję, która nie kontynuuje tej zapisanej, albo gdy `plugins/overrides.toml` wybiera inną. Dotyczy to też warstw pośrednich. Jeśli wtyczka otworzy taki świat podczas działania serwera, zamknięty pozostanie tylko ten świat.
+
+Aby kontynuować z wtyczkami zainstalowanymi teraz, umieść pusty plik o nazwie `clear-generators` w folderze `data/calcite/` świata i uruchom serwer. Wyczyści on listę wszystkich wymiarów, usunie ten plik i zachowa starą listę obok nowej. Jest to potrzebne, aby zmienić generator, usunąć warstwę pośrednią albo uruchomić serwer z uszkodzoną listą, której kopii nie masz.
+
+Jeśli nowa wersja tworzy z tego samego ziarna te same chunki, podaj w `plugin.toml`, które wersje kontynuuje:
+
+```toml
+[worldgen]
+continues = ">=1.4, <2"
+```
+
+Bez tego światy wygenerowane przez starą wersję nie uruchomią się z nową, a `/plugin update` i `/update --plugins` pominą ją, jeśli jakiś świat w folderze serwera potrzebuje starej. Powrót do starszej wersji też liczy się jako zmiana: po `/plugin rollback` starsza wersja musi wymieniać nowszą albo trzeba wyczyścić listę.
 
 Z poradnika [Mapy światów i generatorów](../guide/maps.md) dowiesz się, jak bez uruchamiania serwera narysować mapę wygenerowanego terenu i sprawdzić, czy generator za każdym razem tworzy takie same chunki.
 
@@ -86,7 +105,7 @@ Na początku danych wejściowych znajdują się kolejno identyfikator operacji, 
 
 Funkcje `worldgen_random_next`, `worldgen_height`, `worldgen_blocks_read` i `worldgen_blocks_write` są dostępne tylko podczas umieszczania elementu terenu. Na etapie generowania chunka zwracają `wrong_phase`. Taki sam błąd zwracają tutaj funkcje przeznaczone do obsługi etapów generowania chunka. Element terenu korzysta z tego samego generatora liczb losowych, który przydzieliłaby mu gra. Liczba losowań wpływa więc na rozmieszczenie kolejnych elementów. Dla tych samych danych wejściowych zawsze wykonuj te same losowania. Serwer rozmieszcza elementy w kilku chunkach jednocześnie, w osobnym wątku dla każdego z nich, więc nie przechowuj stanu między wywołaniami.
 
-Gotowa biblioteka natywna może też dodawać typy elementów terenu. Serwer wywołuje ją z kilku wątków jednocześnie, więc jej kod musi obsługiwać takie wywołania. Po wyłączeniu wtyczki rozmieszczanie elementów przejmuje następna wtyczka, która zarejestrowała ten typ. Jeśli takiej wtyczki nie ma, elementy tego typu się nie pojawiają.
+Gotowa biblioteka natywna może też dodawać typy elementów terenu. Serwer wywołuje ją z kilku wątków jednocześnie, więc jej kod musi obsługiwać takie wywołania. Po nieudanym wywołaniu chunk nie powstaje, tak samo jak na etapie chunka. Wyłączenie wtyczki z typem elementów terenu zatrzymuje generowanie nowych chunków we wszystkich wymiarach, nawet jeśli tamtejsze biomy nie używają tego typu.
 
 Podczas odtwarzania nagrania serwer ponownie wywołuje wtyczkę.
 
@@ -119,6 +138,6 @@ Podczas umieszczania elementu terenu dostawca jego typu może korzystać z poni�
 | `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | Stany bloków w prostopadłościanie jako wartości `u32` w porządku little-endian, kolejno według Y, Z i X. W miejscach, w których element terenu nie może zapisywać bloków, funkcja zwraca największą wartość `u32`. | `bad_argument`, jeśli którykolwiek bok ma ponad 33 bloki. |
 | `worldgen_blocks_write(blocks)` | Nic. Ustawia stany tak jak przy generowaniu rud, bez zmian mapy wysokości, aktualizacji sąsiadów ani tworzenia bytów blokowych. | Każdy wiersz zawiera współrzędne X, Y i Z oraz stan jednego bloku. `out_of_region` w miejscach, w których element terenu nie może zapisywać bloków. |
 
-Podczas generowania świata działa też `world_name` dla świata wskazanego w `StageInfo`.
+Podczas generowania świata działa też `world_name` dla świata wskazanego w `StageInfo`. Możesz również używać funkcji `block_info` i `block_shape` opisanych w sekcji [Właściwości bloku](worlds-and-blocks.md#what-a-block-is-like), ale nie w `init` ani `shutdown`, gdzie zwracają `wrong_phase`.
 
 Zobacz też dokumentację [worldgen](api/worldgen.md) oraz [dostawców `"worldgen"` i `"feature"`](api/providers.md).

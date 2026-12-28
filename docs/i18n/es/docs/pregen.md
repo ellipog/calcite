@@ -58,6 +58,8 @@ Una tarea mantiene hasta 1024 chunks a la vez o, si no hay nadie conectado, 64 p
 
 Las tareas sobreviven a reinicios y fallos. El progreso de cada una se guarda en `data/calcite/pregen.dat` del mundo: al iniciar, pausar, reanudar, cancelar o terminar, cada 30 segundos mientras corre y con cada guardado del mundo. Cuando el servidor arranca, cada tarea retoma donde estaba, pausada si estaba pausada. Los chunks que estaban en proceso al detenerse se vuelven a generar o se leen.
 
+Si se desactiva un plugin que genera los chunks de una dimensión, la tarea de esa dimensión se pausa y lo avisa. Corrige el plugin, reinicia el servidor y ejecuta `pregen continue`.
+
 Los jugadores tienen prioridad. Mientras se cargan los chunks de un jugador en esa dimensión, al conectarse o al desplazarse hacia terreno nuevo, la tarea no inicia chunks nuevos y su línea de progreso dice `giving way to players`. Continúa en cuanto entran sus chunks. En nuestra máquina de pruebas, un cliente real conectándose con distancia de visión 32 recibió el 90% de sus chunks en 2.8 s sin pregeneración activa y en 3.5 a 3.7 s con una en marcha.
 
 Un chunk pregenerado es el que habría generado un jugador al caminar hasta allí, salvo detalles como las menas y las manchas de granito. Estos dependen del orden en que se generan los chunks, como en vanilla, y pueden variar donde se juntan dos pregeneraciones o donde una se reinició.

@@ -435,6 +435,9 @@ struct Pair {
     // When the stage began, or its request did, and when either side was last heard.
     since: u64
     heard: u64
+    // When the program was last heard, since the request and its body were sent to it. What a client sends
+    // after that doesn't count as the program going on with its answer.
+    answer_heard: u64 = 0
     begun: bool = false
     // Whether it has had a request before.
     known: bool = false
@@ -460,8 +463,9 @@ struct Pair {
     asked_at: u64 = 0
     used: bool = false
     opened: bool = false
-    // One that's done, for the next request, whoever's that is.
+    // One that's done, for the next request, whoever's that is, and the route it's for.
     spare: Conn? = none
+    spare_route: Route? = none
     // Since when the request's body is on its way with nothing but the client to wait for, or was last
     // judged for its speed, and how many bytes have come since.
     judged: u64 = 0
@@ -589,7 +593,11 @@ impl Pair {
             if not self.begin(net, table, now) { break }
             answered += 1
         }
-        if self.stage == Stage.Asking { self.upload(net) }
+        if self.stage == Stage.Asking {
+            // The program may wait for the whole body before it answers, so its time begins after that.
+            if not self.body.done { self.answer_heard = now }
+            self.upload(net)
+        }
         // What an answer that came early leaves of its request's body has no one to go to.
         if (self.stage == Stage.Answering and not self.body.done) or self.stage == Stage.Closing {
             self.inbox = List<u8>()
@@ -739,6 +747,7 @@ impl Pair {
         self.answer_looked = 0
         self.stage = Stage.Asking
         self.heard = now
+        self.answer_heard = now
     }
 
     // Passes on what has come of the request's body.
@@ -763,6 +772,7 @@ impl Pair {
 
     fn from_program(mut self, net: Net, table: Table, bytes: List<u8>, now: u64) {
         self.heard = now
+        self.answer_heard = now
         match self.stage {
             Stage.Tunnel => self.client.send(net, bytes),
             Stage.Asking => {
@@ -875,6 +885,7 @@ impl Pair {
         let sure = if let r = self.request { r.method != "HEAD" } else { false }
         if self.keep_program and sure and self.program.conn != none and self.program.waiting(net) == 0 {
             self.spare = self.program.conn
+            self.spare_route = self.route.copy()
             self.program = End {}
         } else {
             self.drop_program(net)
@@ -1013,6 +1024,8 @@ impl Pair {
         }
         let age = now.saturating_sub(self.since)
         let silent = now.saturating_sub(self.heard)
+        // A program's answer waits only on the program, not on what its client sends meanwhile.
+        let answering = now.saturating_sub(self.answer_heard)
         // One that's out of the `Net` isn't heard.
         let held = self.program.socket >= 0 or self.client.socket >= 0
         match self.stage {
@@ -1034,13 +1047,13 @@ impl Pair {
                     self.judged_came = 0
                 } else if not self.body.done and (silent > STALL_NS or self.crawls(now)) {
                     self.refuse(net, 408)
-                } else if not held and silent > ANSWER_NS {
+                } else if not held and answering > ANSWER_NS {
                     self.fail_with(net, 504, now)
                     if self.stage == Stage.Head { self.go(net, table, now) }
                 }
             },
             Stage.Answering => {
-                if not held and silent > (if self.reply.counted() { ANSWER_NS } else { QUIET_NS }) and self.client.waiting(net) == 0 { self.broken = true }
+                if not held and answering > (if self.reply.counted() { ANSWER_NS } else { QUIET_NS }) and self.client.waiting(net) == 0 { self.broken = true }
             },
             Stage.Tunnel => {
                 if not held and silent > QUIET_NS { self.end(net, REFUSED_LINGER_MS) }
@@ -1325,7 +1338,7 @@ impl PageServer {
                 }
                 if let h = after.hands.take() { self.handed.push(h) }
                 if let c = after.spare.take() {
-                    if let r = after.route { self.spares.push(Spare { conn: c, host: r.host.copy(), port: r.port, since: now }) } else { self.net.abort(c) }
+                    if let r = after.spare_route.take() { self.spares.push(Spare { conn: c, host: r.host.copy(), port: r.port, since: now }) } else { self.net.abort(c) }
                 }
                 if let r = after.refused.take() { self.missed(r, after.asked_at, now) }
                 if let r = after.answered.take() {

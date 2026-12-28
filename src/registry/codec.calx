@@ -230,6 +230,61 @@ pub struct Dispatched {
     pub patch_key: bool = false
 }
 
+// What `read_dispatched` has read so far.
+struct DispatchedMap {
+    out: JavaHashMap<String, Tag> = JavaHashMap<String, Tag>()
+    // The errors, newest first, and the entries they're of, oldest first.
+    message: String? = none
+    failed: List<Member> = []
+    // What the whole map reads as, where an entry's codec threw.
+    stop: Read? = none
+}
+
+impl DispatchedMap {
+    // Takes in what the value of `m` read as, whose key read as `name`.
+    fn keep(mut self, got: own Read, name: own String, m: Member, patch_key: bool) {
+        var g = got
+        if g.threw() {
+            self.stop = some(g)
+            return
+        }
+        if let v = g.value.take() {
+            if self.out.contains(name) {
+                let shown = if patch_key {
+                    let removed = name.starts_with("!")
+                    let id = if removed { name[1..].copy() } else { name.copy() }
+                    "PatchKey[type={id}, removed={removed}]"
+                } else {
+                    name.copy()
+                }
+                self.fail_at(m, "Duplicate entry for key: '{shown}'")
+                return
+            }
+            self.out.insert(name, v)
+        }
+        if let e = g.error.take() { self.fail_at(m, e) }
+    }
+
+    fn fail_at(mut self, m: Member, e: own String) {
+        self.failed.push(Member { key: m.key.copy(), value: m.value.copy() })
+        self.message = some(match self.message.take() {
+            some(old) => "{e}; {old}",
+            none => e,
+        })
+    }
+}
+
+// The codec of the value of the key `name`, the last where it's there more than once.
+fn value_codec(d: Dispatched, name: String) -> usize? {
+    var of: usize? = none
+    for (n, c) in d.values {
+        if n == name {
+            of = some(c)
+        }
+    }
+    return of
+}
+
 /// The codecs of an `unboundedMap`'s keys and values.
 pub struct MapOf {
     /// What reads a key, from the key as a JSON string.
@@ -1344,71 +1399,49 @@ impl Codecs {
     // A map whose keys pick their values' codecs, as `DispatchedMapCodec` reads one: each entry
     // in turn, the errors newest first, a key that doesn't read said twice, as its value fails
     // with its error too, and the entries that failed after them. What read is its partial value.
+    //
+    // A value may hold another such map, up to NBT's 512 deep, so all but reading it is in functions
+    // of their own, for a debug build's frame of this one to be small (CAL-3276).
     fn read_dispatched(self, d: Dispatched, value: Json, r: Registries, refs: mut Refs) -> Read {
         let Json.Object(members) = value else return Read.bad(self.not_map(value))
-        var out = JavaHashMap<String, Tag>()
-        var message: String? = none
-        var failed = List<Member>()
+        var made = DispatchedMap()
         for m in members {
-            var key = self.read(d.key, Json.Str(m.key.copy()), r, mut refs)
-            if key.threw() {
-                return key
-            }
-            var error: String? = none
-            if let e = key.error.take() {
-                error = some("{e}; {e}")
-            } else {
-                let name = match key.value.take() {
-                    some(Tag.Str(s)) => s,
-                    _ => String(),
-                }
-                var of: usize? = none
-                for (n, c) in d.values {
-                    if n == name {
-                        of = some(c)
-                    }
-                }
-                var got = Read.ok(Tag.End)
-                if let at = of {
-                    got = self.read(at, m.value, r, mut refs)
+            if let name = self.read_dispatched_key(d, m, r, mut refs, mut made) {
+                let got = if let at = value_codec(d, name) {
+                    self.read(at, m.value, r, mut refs)
                 } else {
                     let k = d.keyed else return Read.bad("no codec for the key {name}")
-                    got = self.read_keyed(k, m.value, Tag.Str(name.copy()), r, mut refs)
+                    self.read_keyed(k, m.value, Tag.Str(name.copy()), r, mut refs)
                 }
-                if got.threw() {
-                    return got
-                }
-                error = got.error.take()
-                if let v = got.value.take() {
-                    if out.contains(name) {
-                        failed.push(Member { key: m.key.copy(), value: m.value.copy() })
-                        let shown = if d.patch_key {
-                            let removed = name.starts_with("!")
-                            let id = if removed { name[1..].copy() } else { name.copy() }
-                            "PatchKey[type={id}, removed={removed}]"
-                        } else {
-                            name.copy()
-                        }
-                        let e = "Duplicate entry for key: '{shown}'"
-                        message = some(match message.take() {
-                            some(old) => "{e}; {old}",
-                            none => e,
-                        })
-                        continue
-                    }
-                    out.insert(name, v)
-                }
+                made.keep(got, name, m, d.patch_key)
             }
-            if let e = error {
-                failed.push(Member { key: m.key.copy(), value: m.value.copy() })
-                message = some(match message.take() {
-                    some(old) => "{e}; {old}",
-                    none => e,
-                })
-            }
+            if let stop = made.stop.take() { return stop }
         }
-        let e = message else return Read.ok(Tag.Compound(out))
-        return Read { value: some(Tag.Compound(out)), error: some("{e} missed input: {self.shown(Json.Object(failed))}") }
+        return self.dispatched(made)
+    }
+
+    // The key of `m`, or none where it doesn't read, which `made` then says.
+    fn read_dispatched_key(self, d: Dispatched, m: Member, r: Registries, refs: mut Refs, made: mut DispatchedMap) -> String? {
+        var key = self.read(d.key, Json.Str(m.key.copy()), r, mut refs)
+        if key.threw() {
+            made.stop = some(key)
+            return none
+        }
+        if let e = key.error.take() {
+            made.fail_at(m, "{e}; {e}")
+            return none
+        }
+        return some(match key.value.take() {
+            some(Tag.Str(s)) => s,
+            _ => String(),
+        })
+    }
+
+    // What the entries in `made` are read as.
+    fn dispatched(self, made: own DispatchedMap) -> Read {
+        var m = made
+        let e = m.message.take() else return Read.ok(Tag.Compound(m.out))
+        return Read { value: some(Tag.Compound(m.out)), error: some("{e} missed input: {self.shown(Json.Object(m.failed))}") }
     }
 
     // A value read with the `Then` at `at`, given `with` in place of its own.
