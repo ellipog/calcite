@@ -271,28 +271,65 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## 消耗物品并发放奖励 {#spending-items-and-giving-rewards}
 
-有了 `world_write`，玩家的区域命令可以同时消耗一次充能并发放奖励。本例使用上文护符示例中的 `spend`。在 `player_use_item` 中，第一个将 `handled` 设为 true 的处理程序必须改变所用槽位的内容。请求的冷却时间会应用于原物品。
+有了 `world_write`，发送者的区域命令就能一次完成物品栏槽位变更和奖励发放。只发奖励时，直接调用 `reward`，无需调用 `replace`。在 `player_use_item` 中，只有首个将 `handled` 设为 true 的处理器才能暂存事务。事务必须改变所用槽位的内容。只设置 `handled` 时，玩家会保留物品。
+
+此示例需要 `events` 和 `world_write`。潜行时使用紫水晶碎片，可以用一块碎片换一个苹果。物品栏空间不足是正常的拒绝原因。如果处理器返回 `denied`，服务器会将其计为一次插件故障。此时应取消使用并告知玩家。取消后也不会开始冷却。
 
 ```calx
-import calcite.{AbiError, Player, RegionCtx}
+import calcite.{AbiError, RegionCtx, STATUS_DENIED}
+import calcite.attrs.{on, plugin}
+import calcite.item_abilities.{Ability, ability_input}
 import calcite.item_transactions.{ItemTransaction}
-import calcite.items.{new_item}
+import calcite.items.{edit_item, new_item}
+import calcite.kit.{Event, Text, tell}
 
-fn exchange(ctx: RegionCtx, player: Player, slot: u32, sequence: i64) ! AbiError {
-    let bag = try ctx.player_inventory(player)
-    let before = try ctx.inventory_get(bag, slot)
-    let after = (try spend(ctx, before.copy())) else return
-    let reward = try new_item("apple")
+@plugin(id: "barter", api: "1.45")
+pub struct Barter {
+    trade: Trade
+}
+
+@on("player_use_item")
+pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = Ability { item: "minecraft:amethyst_shard", sneaking: some(true), cooldown_ticks: 20 }
+    var click = (try ability_input(ctx, e)) else return
+    if not click.matches(rule) { return }
+    var stack = try edit_item(ctx, click.stack.copy())
+    let left = stack.amount() - 1
+    var after = List<u8>()
+    if left > 0 {
+        stack.set_amount(left)
+        after = try stack.build(ctx)
+    }
+    let apple = try new_item("minecraft:apple")
     var plan = ItemTransaction.new()
-    try plan.replace(slot, before, after)
-    try plan.reward(try reward.build(ctx))
-    try ctx.player_item_transaction(player, sequence, try plan.build())
+    try plan.replace(click.slot, click.stack.copy(), after)
+    try plan.reward(try apple.build(ctx))
+    let ok(request) = plan.build() else {
+        try tell(ctx, click.player, Text.plain("This stack is too large to trade."))
+        return
+    }
+    let ok(last) = ctx.player_item_sequence(click.player) else {
+        try tell(ctx, click.player, Text.plain("Your trade record is unavailable."))
+        return
+    }
+    if last == 0x7fffffffffffffff { return }
+    if not (try click.claim(ctx, rule)) { return }
+    if let err(problem) = ctx.player_item_transaction(click.player, last + 1, request) {
+        try Event.cancel(ctx, true)
+        if problem.code == STATUS_DENIED {
+            try tell(ctx, click.player, Text.plain("Make room in your inventory for an apple."))
+        } else {
+            try tell(ctx, click.player, Text.plain("Trade unavailable."))
+        }
+    }
 }
 ```
 
-`replace` 会比较整个物品堆，包括数量和私有组件。替换前后都用空字节序列表示空槽位。每个槽位只能出现一次。所有替换完成后，奖励放入 0 到 35 号槽位。物品堆或编号过期时返回 `conflict`。只要有一件物品放不下，调用就会返回 `denied`，且不会做任何更改。如果命令返回错误、使用被取消或物品栏在此期间发生变化，计划就会被丢弃。
+`replace` 会比较整个物品堆，包括数量和私有组件。空字节序列表示空槽。每个槽位只能指定一次。每次请求的 262144 字节上限同时计入 `before` 和 `after`，因此一堆数据量大的物品就可能超限。替换完成后，奖励会进入槽位 0 到 35，创造模式也一样。
 
-从 `player_item_sequence(player)` 加一开始。每个插件对每位玩家只保留一个待确认的请求。重试时使用相同编号，并在后续调用中确认。编号和物品栏一起保存。保存前发生崩溃或恢复旧的玩家文件都可能让两者同时回滚。插件记录、命令和外部付款单独处理。
+调用成功只表示计划已暂存。此后如果命令失败、使用被取消或有任何其他操作写入该玩家的物品栏，计划仍可能被丢弃，且不会另行通知。仅仅传送不会丢弃计划。成功使用后，冷却作用于原物品。
+
+从 `player_item_sequence(player)` 加一开始。每个插件对每名玩家只保留一个待确认的请求。在后续调用中检查编号，重试同一请求时使用相同编号。服务器会将回执和物品栏一起保存。保存前崩溃或恢复备份都可能使两者一起回退。原版会在保存时丢弃回执。插件数据、命令和外部支付彼此独立。
 
 ## 发放完整礼包 {#giving-a-whole-kit}
 

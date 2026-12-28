@@ -301,7 +301,7 @@ Returnerar 0 vid framgång.
 
 ## player_item_sequence
 
-Läs numret på den senaste föremålstransaktionen som det här insticksprogrammet slutförde för spelaren. Kontrollera det i ett senare anrop. Numret sparas och återställs tillsammans med spelarens inventarium.
+Läs numret på den senaste slutförda föremålstransaktionen för det här insticksprogrammet och spelaren. Kontrollera det i ett senare anrop. Numret sparas med inventariet. Ett skadat kvitto ger bad_layout. När 1024 id:n för insticksprogram redan registrerats får ett nytt id budget_exceeded.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -319,7 +319,7 @@ Resultat: `i64`. Noll före den första transaktionen och därefter det senast b
 
 ## player_item_transaction
 
-Förbered byte av exakt matchande staplar och belöningar i samma åtgärd. Det kan göras i avsändarens regionkommando eller av den första hanteraren för player_use_item som sätter handled till true. Vid användning måste innehållet i handen som användes ändras. En inaktuell stapel eller ett felaktigt nummer ger conflict. För lite utrymme ger denied. Ett misslyckat kommando, avbruten användning eller ändrat inventarium gör att planen förkastas. Kontrollera resultatet senare med player_item_sequence.
+Förbered byten och belöningar tillsammans i avsändarens regionkommando eller den första hanteraren för player_use_item som sätter handled till true. Andra anrop ger wrong_phase. Om den använda platsen saknas eller är oförändrad, eller om begäran är ogiltig, får du bad_argument. Bara platsbrist ger denied. En inaktuell stapel, fel nummer, en upprepad plats eller en konkurrerande skrivning ger conflict. Felaktig NBT eller ett skadat kvitto ger bad_layout. Om gränsen för kvitton eller effekter överskrids blir svaret budget_exceeded. Om kommandot misslyckas, användningen avbryts eller någon skriver till inventariet igen kan planen fortfarande förkastas utan besked. Kontrollera player_item_sequence senare.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -333,6 +333,6 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Spelaren som skickar kommandot eller använder föremålet. |
 | `sequence` | `i64` | Nästa nummer med början på ett. Använd samma nummer vid ett nytt försök. |
-| `request` | `bytes` | En namnlös NBT-sammansättning på högst 262144 byte. Listan changes innehåller 1 till 41 olika platser. Varje rad har en Int som heter slot och valfria staplar som heter before och after. Saknas en stapel är platsen tom. Den valfria listan give lägger till 1 till 36 staplar i inventariet efter bytena. |
+| `request` | `bytes` | En namnlös NBT-sammansättning på högst 262144 byte, inklusive både before och after. Listan changes innehåller 1 till 41 olika platser. Varje rad har en Int med namnet slot och de valfria staplarna before och after. En saknad stapel betyder tom plats. Den valfria listan give lägger till 1 till 36 staplar efter bytena. Ett kommando kan skicka enbart give. |
 
 Returnerar 0 vid framgång.

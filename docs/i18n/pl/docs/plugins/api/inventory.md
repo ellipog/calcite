@@ -301,7 +301,7 @@ W razie powodzenia zwraca 0.
 
 ## player_item_sequence
 
-Odczytuje numer ostatniej transakcji przedmiotów zatwierdzonej przez tę wtyczkę dla gracza. Sprawdź go w późniejszym wywołaniu. Numer jest zapisywany i przywracany razem z ekwipunkiem gracza.
+Odczytuje numer ostatniej zatwierdzonej transakcji przedmiotów tej wtyczki dla gracza. Sprawdź go w późniejszym wywołaniu. Numer zapisuje się razem z ekwipunkiem. Uszkodzony wpis zwraca bad_layout. Po zapisaniu 1024 identyfikatorów wtyczek nowy identyfikator otrzymuje budget_exceeded.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -319,7 +319,7 @@ Wynik: `i64`. Zero przed pierwszą transakcją, a potem numer ostatniej zatwierd
 
 ## player_item_transaction
 
-Przygotowuje razem wymianę dokładnie pasujących stosów i nagrody. Może to zrobić polecenie regionalne nadawcy lub pierwsza procedura obsługi player_use_item, która ustawi handled na true. Użycie musi zmienić zawartość użytej ręki. Nieaktualny stos lub błędny numer zwraca conflict. Brak miejsca zwraca denied. Błąd polecenia, anulowanie użycia lub zmiana ekwipunku powoduje odrzucenie planu. Potwierdź wynik później za pomocą player_item_sequence.
+Przygotowuje jednocześnie zamiany i nagrody w poleceniu regionalnym nadawcy lub w pierwszej funkcji obsługującej player_use_item, która ustawi handled na true. Inne wywołania zwracają wrong_phase. Brak użytego pola, pozostawienie go bez zmian lub nieprawidłowe żądanie skutkuje bad_argument. Tylko brak miejsca zwraca denied. Nieaktualny stos, błędny numer, powtórzone pole lub kolidujący zapis daje conflict. Błędny NBT lub uszkodzony wpis daje bad_layout. Przekroczenie limitu wpisów lub efektów daje budget_exceeded. Niepowodzenie polecenia, anulowanie użycia lub inny zapis w ekwipunku może spowodować odrzucenie planu bez powiadomienia. Sprawdź później player_item_sequence.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -333,6 +333,6 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Nadawca polecenia lub gracz używający przedmiotu. |
 | `sequence` | `i64` | Kolejny numer, zaczynając od jednego. Przy ponowieniu użyj tego samego numeru. |
-| `request` | `bytes` | Jeden nienazwany złożony tag NBT o rozmiarze do 262144 bajtów. Lista changes obejmuje od 1 do 41 różnych pól. Każdy wpis zawiera slot typu Int i opcjonalne stosy before oraz after. Brak stosu oznacza puste pole. Opcjonalna lista give dodaje po wymianie od 1 do 36 stosów do ekwipunku. |
+| `request` | `bytes` | Nienazwany złożony tag NBT o rozmiarze do 262144 bajtów, łącznie z before i after. Lista changes zawiera od 1 do 41 różnych pól. Każdy wpis zawiera liczbę Int o nazwie slot i opcjonalne stosy before i after. Brak stosu oznacza puste pole. Opcjonalna lista give dodaje od 1 do 36 stosów po zamianach. Polecenie może wysłać samo give. |
 
 W razie powodzenia zwraca 0.

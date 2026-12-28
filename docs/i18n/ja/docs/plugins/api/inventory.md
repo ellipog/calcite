@@ -301,7 +301,7 @@ int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, siz
 
 ## player_item_sequence
 
-このプラグインがプレイヤーに対して最後に確定したアイテム取引の番号を読みます。後の呼び出しで確認してください。番号はプレイヤーのインベントリと一緒に保存、復元されます。
+このプラグインでプレイヤーの最後に確定したアイテム取引の番号を読みます。後の呼び出しで確認してください。番号はインベントリと一緒に保存されます。記録が壊れていると bad_layout、すでに 1024 個のプラグイン ID が記録されている場合は新しい ID に budget_exceeded を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -319,7 +319,7 @@ int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* 
 
 ## player_item_transaction
 
-内容が完全に一致するスロットの置換と報酬をまとめて予約します。実行できるのは送信者のリージョンコマンドか、最初に handled を true にした player_use_item のハンドラーです。使用時は使った手の内容を変更する必要があります。スタックや番号が古い場合は conflict、空きが足りない場合は denied を返します。コマンドの失敗、使用のキャンセル、インベントリの変更があると計画を破棄します。後で player_item_sequence で確定を確認してください。
+送信者のリージョンコマンド、または player_use_item で最初に handled を true にしたハンドラーで、置換と報酬をまとめて予約します。それ以外の呼び出しは wrong_phase です。使用したスロットが指定されていない場合や内容が変わらない場合、不正なリクエストの場合は bad_argument を返します。空き不足の場合だけ denied を返します。古いスタック、番号の不一致、スロットの重複、競合する書き込みは conflict です。NBT の形式や取引記録が壊れていると bad_layout、記録数や効果の上限を超えると budget_exceeded です。予約後もコマンドの失敗、使用のキャンセル、他のインベントリ書き込みで通知なく破棄されることがあります。後で player_item_sequence を確認してください。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -333,6 +333,6 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | コマンドの送信者、またはアイテムを使うプレイヤー。 |
 | `sequence` | `i64` | 1 から始まる次の番号です。再試行には同じ番号を使います。 |
-| `request` | `bytes` | 最大 262144 バイトの無名 NBT 複合タグです。changes リストに重複のない 1～41 個のスロットを指定します。各項目には Int 型の slot と省略可能なスタック before、after を含めます。省略は空のスロットを表します。任意の give リストにより、置換後に 1～36 スタックをインベントリに追加できます。 |
+| `request` | `bytes` | before と after の両方を含めて最大 262144 バイトの無名の NBT コンパウンドです。changes リストには 1～41 個の異なるスロットを指定します。各行に Int の slot が必要で、before と after のスタックは省略できます。省略したスタックは空を表します。任意の give リストは置換後に 1～36 スタックを追加します。コマンドは give だけでも送れます。 |
 
 成功時は 0 を返します。

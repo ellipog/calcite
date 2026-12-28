@@ -301,7 +301,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## player_item_sequence
 
-Liest die Nummer der letzten abgeschlossenen Gegenstandstransaktion dieses Plugins für den Spieler. Prüfe sie in einem späteren Aufruf. Die Nummer wird mit dem Inventar gespeichert und wiederhergestellt.
+Liest die Nummer der letzten abgeschlossenen Gegenstandstransaktion dieses Plugins für den Spieler. Prüfe sie in einem späteren Aufruf. Sie wird mit dem Inventar gespeichert. Ein beschädigter Beleg ergibt bad_layout. Bei 1024 erfassten Plugin-IDs erhält eine neue ID budget_exceeded.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -319,7 +319,7 @@ Ergebnis: `i64`. Null vor der ersten Transaktion, danach die Nummer der letzten 
 
 ## player_item_transaction
 
-Merkt das Ersetzen genau passender Slots und die Belohnungen gemeinsam vor. Das darf der Regionsbefehl des Absenders oder der erste Handler von player_use_item, der handled auf true setzt. Eine Benutzung muss den Inhalt der benutzten Hand ändern. Ein veralteter Stapel oder eine falsche Nummer ergibt conflict, Platzmangel ergibt denied. Ein fehlgeschlagener Befehl, eine abgebrochene Benutzung oder ein geändertes Inventar verwirft den Plan. Prüfe das Ergebnis später mit player_item_sequence.
+Bereitet das Ersetzen von Stapeln und die Belohnungen zusammen vor. Das darf der Regionsbefehl des Absenders oder der erste Handler von player_use_item, der handled auf true setzt. Andere Aufrufe ergeben wrong_phase. Fehlt der benutzte Slot, bleibt er unverändert oder ist die Anfrage ungültig, folgt bad_argument. Nur Platzmangel ergibt denied. Ein veralteter Stapel, eine falsche Nummer, ein doppelter Slot oder eine konkurrierende Änderung ergibt conflict. Fehlerhaftes NBT oder ein beschädigter Beleg ergibt bad_layout. Bei Überschreitung des Beleg- oder Effektlimits folgt budget_exceeded. Scheitert der Befehl, wird die Verwendung abgebrochen oder schreibt jemand anders ins Inventar, kann der Plan ohne Meldung verfallen. Prüfe später player_item_sequence.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -333,6 +333,6 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Der Absender des Befehls oder der Spieler, der den Gegenstand benutzt. |
 | `sequence` | `i64` | Die nächste Nummer, beginnend mit eins. Verwende bei einem erneuten Versuch dieselbe Nummer. |
-| `request` | `bytes` | Ein unbenannter NBT-Compound mit höchstens 262144 Bytes. Die Liste changes nennt 1 bis 41 verschiedene Slots. Jeder Eintrag hat einen Int namens slot und die optionalen Stapel before und after. Fehlt ein Stapel, ist der Slot leer. Die optionale Liste give fügt nach dem Ersetzen 1 bis 36 Stapel ins Inventar ein. |
+| `request` | `bytes` | Ein unbenannter NBT-Compound mit höchstens 262144 Bytes einschließlich before und after. Die Liste changes nennt 1 bis 41 verschiedene Slots. Jeder Eintrag hat einen Int namens slot und die optionalen Stapel before und after. Fehlt ein Stapel, ist der Slot leer. Die optionale Liste give fügt nach dem Ersetzen 1 bis 36 Stapel hinzu. Ein Befehl kann nur give senden. |
 
 Gibt bei Erfolg 0 zurück.

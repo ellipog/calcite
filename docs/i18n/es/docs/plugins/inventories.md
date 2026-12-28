@@ -271,28 +271,65 @@ Para que los jugadores puedan guardar objetos en una pantalla así, llama a `inv
 
 ## Gastar objetos y dar recompensas {#spending-items-and-giving-rewards}
 
-Con `world_write`, un comando de región del jugador puede gastar una carga y dar una recompensa a la vez. Este ejemplo usa `spend` del amuleto anterior. En `player_use_item`, el primer manejador que ponga `handled` en true debe cambiar la ranura usada. El tiempo de reutilización solicitado se aplica al objeto original.
+Con `world_write`, un comando de región del remitente puede cambiar ranuras del inventario y dar recompensas en una sola operación. Para dar solo una recompensa, llama a `reward` sin `replace`. En `player_use_item`, solo el primer manejador que ponga `handled` en true puede preparar una transacción. Debe cambiar la ranura usada. Con `handled` a secas, el jugador conserva el objeto.
+
+Este ejemplo necesita `events` y `world_write`. Agáchate y usa un fragmento de amatista para cambiarlo por una manzana. La falta de espacio es un rechazo normal. Si el manejador devuelve `denied`, se registra como un fallo del plugin. Cancela el uso y avisa al jugador. Así tampoco se inicia la recarga.
 
 ```calx
-import calcite.{AbiError, Player, RegionCtx}
+import calcite.{AbiError, RegionCtx, STATUS_DENIED}
+import calcite.attrs.{on, plugin}
+import calcite.item_abilities.{Ability, ability_input}
 import calcite.item_transactions.{ItemTransaction}
-import calcite.items.{new_item}
+import calcite.items.{edit_item, new_item}
+import calcite.kit.{Event, Text, tell}
 
-fn exchange(ctx: RegionCtx, player: Player, slot: u32, sequence: i64) ! AbiError {
-    let bag = try ctx.player_inventory(player)
-    let before = try ctx.inventory_get(bag, slot)
-    let after = (try spend(ctx, before.copy())) else return
-    let reward = try new_item("apple")
+@plugin(id: "barter", api: "1.45")
+pub struct Barter {
+    trade: Trade
+}
+
+@on("player_use_item")
+pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = Ability { item: "minecraft:amethyst_shard", sneaking: some(true), cooldown_ticks: 20 }
+    var click = (try ability_input(ctx, e)) else return
+    if not click.matches(rule) { return }
+    var stack = try edit_item(ctx, click.stack.copy())
+    let left = stack.amount() - 1
+    var after = List<u8>()
+    if left > 0 {
+        stack.set_amount(left)
+        after = try stack.build(ctx)
+    }
+    let apple = try new_item("minecraft:apple")
     var plan = ItemTransaction.new()
-    try plan.replace(slot, before, after)
-    try plan.reward(try reward.build(ctx))
-    try ctx.player_item_transaction(player, sequence, try plan.build())
+    try plan.replace(click.slot, click.stack.copy(), after)
+    try plan.reward(try apple.build(ctx))
+    let ok(request) = plan.build() else {
+        try tell(ctx, click.player, Text.plain("This stack is too large to trade."))
+        return
+    }
+    let ok(last) = ctx.player_item_sequence(click.player) else {
+        try tell(ctx, click.player, Text.plain("Your trade record is unavailable."))
+        return
+    }
+    if last == 0x7fffffffffffffff { return }
+    if not (try click.claim(ctx, rule)) { return }
+    if let err(problem) = ctx.player_item_transaction(click.player, last + 1, request) {
+        try Event.cancel(ctx, true)
+        if problem.code == STATUS_DENIED {
+            try tell(ctx, click.player, Text.plain("Make room in your inventory for an apple."))
+        } else {
+            try tell(ctx, click.player, Text.plain("Trade unavailable."))
+        }
+    }
 }
 ```
 
-`replace` compara la pila completa, incluida la cantidad y los componentes privados. En ambos lados, una secuencia de bytes vacía representa una ranura vacía. Cada ranura puede aparecer una vez. Las recompensas van a las ranuras 0 a 35 después de todos los reemplazos. Una pila o un número desactualizado devuelve `conflict`. Si algo no cabe, la llamada devuelve `denied` y nada cambia. Una respuesta de error, la cancelación del uso o un cambio de inventario entre tanto descarta el plan.
+`replace` compara la pila completa, incluidos la cantidad y los componentes privados. Una secuencia de bytes vacía indica una ranura vacía. Usa cada ranura una sola vez. Tanto `before` como `after` cuentan para el límite de 262144 bytes por solicitud, de modo que una sola pila grande puede superarlo. Las recompensas van a las ranuras 0 a 35 tras los reemplazos, incluso en creativo.
 
-Empieza con `player_item_sequence(player)` más uno. Mantén una sola solicitud pendiente por plugin y jugador. Reintenta con el mismo número y compruébalo en otra llamada. El número se guarda con el inventario. Un fallo antes de guardar o la restauración de un archivo anterior del jugador puede revertir ambos. Los registros del plugin, los comandos y los pagos externos son independientes.
+El éxito de la llamada solo deja preparado el plan. Si falla el comando, se cancela el uso o hay cualquier otra escritura en el inventario de ese jugador, el plan aún puede descartarse sin aviso. Un teletransporte por sí solo no lo descarta. Si se completa el uso, la recarga se aplica al objeto original.
+
+Empieza con `player_item_sequence(player)` más uno. Mantén una sola solicitud pendiente por plugin y jugador. Comprueba el número en otra llamada y reutilízalo si repites la misma solicitud. El servidor guarda el recibo con el inventario. Un fallo antes de guardar o la restauración de una copia de seguridad puede revertir ambos. Vanilla elimina los recibos al guardar. Los datos del plugin, los comandos y los pagos externos son independientes.
 
 ## Entregar un kit completo {#giving-a-whole-kit}
 

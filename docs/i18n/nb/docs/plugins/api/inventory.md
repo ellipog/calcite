@@ -301,7 +301,7 @@ Returnerer 0 når kallet lykkes.
 
 ## player_item_sequence
 
-Les nummeret på den siste gjenstandstransaksjonen programtillegget fullførte for spilleren. Kontroller det i et senere kall. Nummeret lagres og gjenopprettes sammen med spillerens inventar.
+Les nummeret på den siste fullførte gjenstandstransaksjonen for dette programtillegget og spilleren. Sjekk nummeret i et senere kall. Det lagres med inventaret. En skadet kvittering gir bad_layout. Når 1024 ID-er for programtillegg er registrert, får en ny ID budget_exceeded.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -319,7 +319,7 @@ Resultat: `i64`. Null før første transaksjon, deretter det siste fullførte nu
 
 ## player_item_transaction
 
-Klargjør utskifting av stabler som stemmer nøyaktig, og belønninger i én operasjon. Dette kan gjøres i avsenderens regionkommando eller av den første behandleren av player_use_item som setter handled til true. Ved bruk må innholdet i hånden som ble brukt, endres. En utdatert stabel eller et feil nummer gir conflict. For lite plass gir denied. En mislykket kommando, avbrutt bruk eller endret inventar forkaster planen. Kontroller resultatet senere med player_item_sequence.
+Forbered erstatninger og belønninger sammen i avsenderens regionkommando eller i den første behandleren av player_use_item som setter handled til true. Andre kall gir wrong_phase. Hvis den brukte plassen mangler eller er uendret, eller forespørselen er ugyldig, får du bad_argument. Bare plassmangel gir denied. En utdatert stabel, feil nummer, samme plass flere ganger eller en konkurrerende skriving gir conflict. Ugyldig NBT eller en skadet kvittering gir bad_layout. Overskridelse av grensen for kvitteringer eller effekter gir budget_exceeded. Hvis kommandoen mislykkes, bruken avbrytes eller noen skriver til inventaret igjen, kan planen fortsatt forkastes uten varsel. Sjekk player_item_sequence senere.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -333,6 +333,6 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Spilleren som sendte kommandoen eller bruker gjenstanden. |
 | `sequence` | `i64` | Neste nummer fra og med én. Bruk samme nummer ved nytt forsøk. |
-| `request` | `bytes` | Én navnløs NBT-sammensetning på opptil 262144 byte. Listen changes har 1 til 41 ulike plasser. Hver rad har en Int kalt slot og valgfrie stabler kalt before og after. En manglende stabel betyr tom plass. Den valgfrie listen give legger 1 til 36 stabler i inventaret etter utskiftingene. |
+| `request` | `bytes` | En navnløs NBT-sammensetning på høyst 262144 byte, inkludert både before og after. Listen changes har 1 til 41 ulike plasser. Hver rad har en Int kalt slot og de valgfrie stablene before og after. En manglende stabel betyr tom plass. Den valgfrie listen give legger til 1 til 36 stabler etter erstatningene. En kommando kan sende bare give. |
 
 Returnerer 0 når kallet lykkes.

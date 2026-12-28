@@ -4487,14 +4487,18 @@ CALCITE_V1_IMPORT("entity_filter") int32_t calcite_v1_entity_filter(uint64_t ctx
 CALCITE_V1_IMPORT("event_subscribe_filtered") int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
 /* Whether an entity, a player or not, passes a filter. (ID 440) */
 CALCITE_V1_IMPORT("entity_matches") int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
-/* Read this plugin's last committed item transaction for the player. Check in a later call. The
- * number is saved and restored with the player's inventory. (ID 441)
+/* Read this plugin's last committed item transaction number for the player. Check in a later call.
+ * It is saved with the inventory. A damaged receipt returns bad_layout. With 1024 plugin IDs
+ * already recorded, a new ID gets budget_exceeded. (ID 441)
  */
 CALCITE_V1_IMPORT("player_item_sequence") int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
-/* Stage exact slot replacements and rewards together. The sender's region command or the first
- * player_use_item handler to set handled to true may do this. A use must change the used hand. A
- * stale stack or sequence returns conflict. No space returns denied. A failed command, cancelled
- * use or changed inventory discards the plan. Confirm later with player_item_sequence. (ID 442)
+/* Stage replacements and rewards together in the sender's region command or the first
+ * player_use_item handler to set handled to true. Other calls return wrong_phase. A missing or
+ * unchanged used slot or invalid request returns bad_argument. Only lack of space returns denied.
+ * A stale stack, wrong sequence, duplicate slot or competing write returns conflict. Malformed NBT
+ * or a damaged receipt returns bad_layout. Receipt and effect limits return budget_exceeded. A
+ * failed command, cancelled use or other inventory write can still discard the plan silently.
+ * Check player_item_sequence later. (ID 442)
  */
 CALCITE_V1_IMPORT("player_item_transaction") int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
 

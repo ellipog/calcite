@@ -271,28 +271,65 @@ Aby gracze mogli przechowywać przedmioty w takim menu, wywołaj `inventory_set_
 
 ## Zużywanie przedmiotów i przyznawanie nagród {#spending-items-and-giving-rewards}
 
-Dzięki `world_write` polecenie regionalne gracza może jednocześnie zużyć ładunek i przyznać nagrodę. W przykładzie użyto funkcji `spend` z przykładu amuletu powyżej. W `player_use_item` pierwsza procedura, która ustawi `handled` na true, musi zmienić zawartość użytego pola. Żądany czas odnowienia dotyczy wtedy pierwotnego przedmiotu.
+Z uprawnieniem `world_write` polecenie regionalne może jednocześnie zmieniać pola w ekwipunku nadawcy i przyznawać nagrody. Aby tylko przyznać nagrodę, wywołaj `reward` bez `replace`. W `player_use_item` transakcję może przygotować tylko pierwszy program obsługi, który ustawi `handled` na true. Transakcja musi zmienić użyte pole. Po samym ustawieniu `handled` gracz zachowuje przedmiot.
+
+Ten przykład wymaga `events` oraz `world_write`. Kucnij i użyj odłamka ametystu, aby wymienić go na jabłko. Pełny ekwipunek to zwykły powód odmowy. Zwrócenie `denied` przez program obsługi liczy się jako błąd wtyczki. Anuluj więc użycie i powiadom gracza. Anulowanie zapobiega również rozpoczęciu odnowienia.
 
 ```calx
-import calcite.{AbiError, Player, RegionCtx}
+import calcite.{AbiError, RegionCtx, STATUS_DENIED}
+import calcite.attrs.{on, plugin}
+import calcite.item_abilities.{Ability, ability_input}
 import calcite.item_transactions.{ItemTransaction}
-import calcite.items.{new_item}
+import calcite.items.{edit_item, new_item}
+import calcite.kit.{Event, Text, tell}
 
-fn exchange(ctx: RegionCtx, player: Player, slot: u32, sequence: i64) ! AbiError {
-    let bag = try ctx.player_inventory(player)
-    let before = try ctx.inventory_get(bag, slot)
-    let after = (try spend(ctx, before.copy())) else return
-    let reward = try new_item("apple")
+@plugin(id: "barter", api: "1.45")
+pub struct Barter {
+    trade: Trade
+}
+
+@on("player_use_item")
+pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = Ability { item: "minecraft:amethyst_shard", sneaking: some(true), cooldown_ticks: 20 }
+    var click = (try ability_input(ctx, e)) else return
+    if not click.matches(rule) { return }
+    var stack = try edit_item(ctx, click.stack.copy())
+    let left = stack.amount() - 1
+    var after = List<u8>()
+    if left > 0 {
+        stack.set_amount(left)
+        after = try stack.build(ctx)
+    }
+    let apple = try new_item("minecraft:apple")
     var plan = ItemTransaction.new()
-    try plan.replace(slot, before, after)
-    try plan.reward(try reward.build(ctx))
-    try ctx.player_item_transaction(player, sequence, try plan.build())
+    try plan.replace(click.slot, click.stack.copy(), after)
+    try plan.reward(try apple.build(ctx))
+    let ok(request) = plan.build() else {
+        try tell(ctx, click.player, Text.plain("This stack is too large to trade."))
+        return
+    }
+    let ok(last) = ctx.player_item_sequence(click.player) else {
+        try tell(ctx, click.player, Text.plain("Your trade record is unavailable."))
+        return
+    }
+    if last == 0x7fffffffffffffff { return }
+    if not (try click.claim(ctx, rule)) { return }
+    if let err(problem) = ctx.player_item_transaction(click.player, last + 1, request) {
+        try Event.cancel(ctx, true)
+        if problem.code == STATUS_DENIED {
+            try tell(ctx, click.player, Text.plain("Make room in your inventory for an apple."))
+        } else {
+            try tell(ctx, click.player, Text.plain("Trade unavailable."))
+        }
+    }
 }
 ```
 
-`replace` porównuje cały stos, w tym liczbę sztuk i prywatne komponenty. Pusty ciąg bajtów po obu stronach oznacza puste pole. Każde pole może wystąpić tylko raz. Po wszystkich wymianach nagrody trafiają do pól od 0 do 35. Nieaktualny stos lub błędny numer zwraca `conflict`. Gdy brakuje miejsca, wywołanie zwraca `denied` i nic się nie zmienia. Odpowiedź o błędzie, anulowanie użycia lub zmiana ekwipunku w międzyczasie powoduje odrzucenie planu.
+`replace` porównuje cały stos, w tym liczbę przedmiotów i prywatne komponenty. Pusty ciąg bajtów oznacza puste pole. Użyj każdego pola tylko raz. Do limitu 262144 bajtów na żądanie wliczają się zarówno `before`, jak i `after`, więc może go przekroczyć nawet jeden duży stos. Nagrody trafiają do pól od 0 do 35 po wymianie, również w trybie kreatywnym.
 
-Zacznij od `player_item_sequence(player)` plus jeden. Dla każdej pary wtyczka i gracz pozostaw najwyżej jedno oczekujące żądanie. Ponów próbę z tym samym numerem i sprawdź go w późniejszym wywołaniu. Numer jest zapisywany razem z ekwipunkiem. Awaria przed zapisem lub przywrócenie starego pliku gracza może cofnąć oba elementy. Rekordy wtyczki, polecenia i płatności zewnętrzne są niezależne.
+Pomyślne wywołanie tylko przygotowuje plan. Niepowodzenie polecenia, anulowanie użycia lub dowolny inny zapis w ekwipunku tego gracza nadal może spowodować odrzucenie planu bez powiadomienia. Sama teleportacja go nie odrzuca. Po udanym użyciu czas odnowienia dotyczy pierwotnego przedmiotu.
+
+Zacznij od `player_item_sequence(player)` plus jeden. Dla każdej pary wtyczki i gracza pozostawiaj tylko jedno oczekujące żądanie. Sprawdź numer w późniejszym wywołaniu i użyj tego samego numeru, jeśli ponawiasz to samo żądanie. Serwer zapisuje potwierdzenie razem z ekwipunkiem. Awaria przed zapisem lub przywrócenie kopii zapasowej może cofnąć oba. Vanilla usuwa potwierdzenia podczas zapisywania. Dane wtyczki, polecenia i płatności zewnętrzne są niezależne.
 
 ## Przekazywanie całego zestawu {#giving-a-whole-kit}
 

@@ -271,28 +271,65 @@ To let players keep items in such a screen, call `inventory_set_virtual_interact
 
 ## Spending items and giving rewards
 
-With `world_write`, a player's region command can spend a charge and give a reward together. This example uses `spend` from the charm above. In `player_use_item`, be the first handler to set `handled` to true and change the used slot. A requested cooldown then applies to the original item.
+With `world_write`, the sender's region command can change inventory slots and give rewards together. For a reward alone, call `reward` without `replace`. In `player_use_item`, only the first handler to set `handled` to true may stage a transaction. It must change the used slot. With `handled` alone the player keeps the item.
+
+This example needs `events` and `world_write`. Sneak and use an amethyst shard to trade one for an apple. A full inventory is an ordinary refusal. Returning `denied` from the handler would count as a plugin fault, so cancel the use and tell the player instead. Cancellation also stops the cooldown.
 
 ```calx
-import calcite.{AbiError, Player, RegionCtx}
+import calcite.{AbiError, RegionCtx, STATUS_DENIED}
+import calcite.attrs.{on, plugin}
+import calcite.item_abilities.{Ability, ability_input}
 import calcite.item_transactions.{ItemTransaction}
-import calcite.items.{new_item}
+import calcite.items.{edit_item, new_item}
+import calcite.kit.{Event, Text, tell}
 
-fn exchange(ctx: RegionCtx, player: Player, slot: u32, sequence: i64) ! AbiError {
-    let bag = try ctx.player_inventory(player)
-    let before = try ctx.inventory_get(bag, slot)
-    let after = (try spend(ctx, before.copy())) else return
-    let reward = try new_item("apple")
+@plugin(id: "barter", api: "1.45")
+pub struct Barter {
+    trade: Trade
+}
+
+@on("player_use_item")
+pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = Ability { item: "minecraft:amethyst_shard", sneaking: some(true), cooldown_ticks: 20 }
+    var click = (try ability_input(ctx, e)) else return
+    if not click.matches(rule) { return }
+    var stack = try edit_item(ctx, click.stack.copy())
+    let left = stack.amount() - 1
+    var after = List<u8>()
+    if left > 0 {
+        stack.set_amount(left)
+        after = try stack.build(ctx)
+    }
+    let apple = try new_item("minecraft:apple")
     var plan = ItemTransaction.new()
-    try plan.replace(slot, before, after)
-    try plan.reward(try reward.build(ctx))
-    try ctx.player_item_transaction(player, sequence, try plan.build())
+    try plan.replace(click.slot, click.stack.copy(), after)
+    try plan.reward(try apple.build(ctx))
+    let ok(request) = plan.build() else {
+        try tell(ctx, click.player, Text.plain("This stack is too large to trade."))
+        return
+    }
+    let ok(last) = ctx.player_item_sequence(click.player) else {
+        try tell(ctx, click.player, Text.plain("Your trade record is unavailable."))
+        return
+    }
+    if last == 0x7fffffffffffffff { return }
+    if not (try click.claim(ctx, rule)) { return }
+    if let err(problem) = ctx.player_item_transaction(click.player, last + 1, request) {
+        try Event.cancel(ctx, true)
+        if problem.code == STATUS_DENIED {
+            try tell(ctx, click.player, Text.plain("Make room in your inventory for an apple."))
+        } else {
+            try tell(ctx, click.player, Text.plain("Trade unavailable."))
+        }
+    }
 }
 ```
 
-`replace` compares the whole stack, including count and private components. Empty bytes mean an empty slot on either side. Each slot can appear once. Rewards go into slots 0 to 35 after all replacements. A stale stack or number gives `conflict`. If anything fails to fit, the call gives `denied` and nothing changes. A failure reply, cancelled use or intervening inventory edit discards the plan.
+`replace` compares the full stack, including count and private components. Empty bytes mean an empty slot. Use each slot once. The 262144-byte request limit counts both `before` and `after`, so one large stack can exceed it. Rewards go to slots 0 to 35 after replacements, even in creative.
 
-Start at `player_item_sequence(player)` plus one. Keep one request outstanding per plugin and player. Retry with the same number and check it in a later call. The number is saved with the inventory. A crash before a save or restoring an old player file can roll both back. Plugin records, commands and external payments are separate.
+Success only stages the plan. A command failure, cancellation or any other write to this player's inventory can still discard it without notice. A teleport alone does not. On a successful use, the cooldown applies to the original item.
+
+Start at `player_item_sequence(player)` plus one. Keep one request outstanding per plugin and player. Check the number in a later call and retry the same request with the same number. The server saves the receipt with the inventory. A crash before saving or a backup restore can roll both back. Vanilla drops the receipts when saving. Plugin data, commands and external payments are separate.
 
 ## Giving a whole kit
 

@@ -321,6 +321,8 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 
 En klient kan skicka `"player_use_item"` för endera handen, även efter att en block- eller entitetsinteraktion passerar. Den garanterar inte att spelaren siktade på luft. Kontrollera `hand`, `item` och `sneaking`. För en egen åtgärd sätter du `handled` till true. Sätt `cooldown_ticks` (0 till 72000), med eller utan `handled`, för att starta en nedkylning för stackens vanliga grupp. Den startar när användningen startar och ersätter föremålets egen nedkylning. Avbrott har företräde och startar ingen nedkylning. En tom hand, en åskådare eller en stack som redan har nedkylning skickar ingen händelse. SDK:ns [föremålsförmågor](inventories.md#item-abilities) gör de här kontrollerna.
 
+Med bara `handled` ligger föremålet kvar i spelarens hand. Se [föremålstransaktioner](inventories.md#spending-items-and-giving-rewards) om du vill förbruka det och ge en belöning samtidigt.
+
 `"player_swing"` ser en klients begäran om svingning innan servern hanterar den. Den rapporterar huvudhanden, dess föremål om ett hålls, och serverns smygtillstånd. Den kan inte avbrytas. `"player_slot_change"` kan avvisa en annan plats i snabbfältet; servern skickar om den gamla platsen och låter en pågående föremålsanvändning fortsätta. Platserna är 0 till 8.
 
 `"virtual_interact"` talar om för pluginen som spawnade en [entitet som bara finns i paket](virtual-objects.md) att en spelare attackerade eller använde den. `object` är det virtuella objektets handtag. `hand`, `hit` (relativt entiteten) och `secondary` (om spelaren smyger) saknas för en attack, och alla tre är vad klienten påstår, så kontrollera allt som spelar roll.

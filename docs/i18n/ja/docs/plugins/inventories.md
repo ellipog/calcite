@@ -271,28 +271,65 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## アイテムを消費して報酬を渡す {#spending-items-and-giving-rewards}
 
-`world_write` があれば、プレイヤーのリージョンコマンドでチャージを 1 回分消費し、同時に報酬を渡せます。この例では上のお守りの `spend` を使います。`player_use_item` では最初に `handled` を true にするハンドラーで、使用したスロットを変更してください。要求したクールダウンは元のアイテムに適用されます。
+`world_write` があれば、送信者のリージョンコマンドでインベントリのスロット変更と報酬の付与をまとめて行えます。報酬だけなら `replace` を使わずに `reward` を呼びます。`player_use_item` では、最初に `handled` を true にしたハンドラーだけが取引を予約できます。取引では使用したスロットの内容を変更する必要があります。`handled` を設定するだけなら、アイテムは手元に残ります。
+
+この例には `events` と `world_write` が必要です。スニークしながらアメジストの欠片を使うと、欠片 1 個をリンゴ 1 個と交換できます。空きがないのは通常起こり得ることです。ハンドラーが `denied` を返すとプラグインの障害として数えられるため、使用をキャンセルしてプレイヤーに知らせます。キャンセルするとクールダウンも始まりません。
 
 ```calx
-import calcite.{AbiError, Player, RegionCtx}
+import calcite.{AbiError, RegionCtx, STATUS_DENIED}
+import calcite.attrs.{on, plugin}
+import calcite.item_abilities.{Ability, ability_input}
 import calcite.item_transactions.{ItemTransaction}
-import calcite.items.{new_item}
+import calcite.items.{edit_item, new_item}
+import calcite.kit.{Event, Text, tell}
 
-fn exchange(ctx: RegionCtx, player: Player, slot: u32, sequence: i64) ! AbiError {
-    let bag = try ctx.player_inventory(player)
-    let before = try ctx.inventory_get(bag, slot)
-    let after = (try spend(ctx, before.copy())) else return
-    let reward = try new_item("apple")
+@plugin(id: "barter", api: "1.45")
+pub struct Barter {
+    trade: Trade
+}
+
+@on("player_use_item")
+pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = Ability { item: "minecraft:amethyst_shard", sneaking: some(true), cooldown_ticks: 20 }
+    var click = (try ability_input(ctx, e)) else return
+    if not click.matches(rule) { return }
+    var stack = try edit_item(ctx, click.stack.copy())
+    let left = stack.amount() - 1
+    var after = List<u8>()
+    if left > 0 {
+        stack.set_amount(left)
+        after = try stack.build(ctx)
+    }
+    let apple = try new_item("minecraft:apple")
     var plan = ItemTransaction.new()
-    try plan.replace(slot, before, after)
-    try plan.reward(try reward.build(ctx))
-    try ctx.player_item_transaction(player, sequence, try plan.build())
+    try plan.replace(click.slot, click.stack.copy(), after)
+    try plan.reward(try apple.build(ctx))
+    let ok(request) = plan.build() else {
+        try tell(ctx, click.player, Text.plain("This stack is too large to trade."))
+        return
+    }
+    let ok(last) = ctx.player_item_sequence(click.player) else {
+        try tell(ctx, click.player, Text.plain("Your trade record is unavailable."))
+        return
+    }
+    if last == 0x7fffffffffffffff { return }
+    if not (try click.claim(ctx, rule)) { return }
+    if let err(problem) = ctx.player_item_transaction(click.player, last + 1, request) {
+        try Event.cancel(ctx, true)
+        if problem.code == STATUS_DENIED {
+            try tell(ctx, click.player, Text.plain("Make room in your inventory for an apple."))
+        } else {
+            try tell(ctx, click.player, Text.plain("Trade unavailable."))
+        }
+    }
 }
 ```
 
-`replace` は個数や非公開コンポーネントを含めてスタック全体を比較します。変更の前後とも空のバイト列は空のスロットを表します。各スロットを指定できるのは 1 回だけです。すべての置換後に報酬がスロット 0～35 に入ります。スタックか番号が古いと `conflict` になります。全部入らなければ `denied` が返り、何も変更されません。エラー応答、使用のキャンセル、途中でのインベントリ変更があると計画は破棄されます。
+`replace` は個数と非公開コンポーネントを含むスタック全体を比較します。空のバイト列は空のスロットを表します。各スロットは 1 回だけ指定してください。リクエストの 262144 バイトの上限には `before` と `after` の両方が含まれるため、大きなスタック 1 個だけでも上限を超えることがあります。クリエイティブモードでも、報酬は置換後にスロット 0～35 に入ります。
 
-`player_item_sequence(player)` に 1 を足した番号から始めます。プラグインとプレイヤーの組ごとに未確定の要求は 1 件に限ります。再試行では同じ番号を使い、後の呼び出しで確認します。番号はインベントリと一緒に保存されます。保存前のクラッシュや古いプレイヤーファイルの復元で両方が以前の状態に戻ることがあります。プラグインの記録、コマンド、外部の支払いは別々に処理されます。
+呼び出しが成功しても、取引はまだ予約段階です。その後のコマンドの失敗、使用のキャンセル、プレイヤーのインベントリへの別の書き込みによって、通知なく破棄されることがあります。テレポートだけで破棄されることはありません。使用が成功すると元のアイテムにクールダウンがかかります。
+
+`player_item_sequence(player)` に 1 を足した番号から始めます。プラグインとプレイヤーの組み合わせごとに未確定のリクエストは 1 件だけにしてください。後の呼び出しで番号を確認し、同じリクエストを再試行するときは同じ番号を使います。サーバーは取引記録をインベントリと一緒に保存します。保存前のクラッシュやバックアップの復元で両方が元に戻ることがあります。バニラは保存時に取引記録を破棄します。プラグインのデータ、コマンド、外部決済は別扱いです。
 
 ## キットをまとめて渡す {#giving-a-whole-kit}
 

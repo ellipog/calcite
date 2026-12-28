@@ -301,7 +301,7 @@ Returns 0 on success.
 
 ## player_item_sequence
 
-Read this plugin's last committed item transaction for the player. Check in a later call. The number is saved and restored with the player's inventory.
+Read this plugin's last committed item transaction number for the player. Check in a later call. It is saved with the inventory. A damaged receipt returns bad_layout. With 1024 plugin IDs already recorded, a new ID gets budget_exceeded.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -319,7 +319,7 @@ Result: `i64`. Zero before the first transaction, then the last number committed
 
 ## player_item_transaction
 
-Stage exact slot replacements and rewards together. The sender's region command or the first player_use_item handler to set handled to true may do this. A use must change the used hand. A stale stack or sequence returns conflict. No space returns denied. A failed command, cancelled use or changed inventory discards the plan. Confirm later with player_item_sequence.
+Stage replacements and rewards together in the sender's region command or the first player_use_item handler to set handled to true. Other calls return wrong_phase. A missing or unchanged used slot or invalid request returns bad_argument. Only lack of space returns denied. A stale stack, wrong sequence, duplicate slot or competing write returns conflict. Malformed NBT or a damaged receipt returns bad_layout. Receipt and effect limits return budget_exceeded. A failed command, cancelled use or other inventory write can still discard the plan silently. Check player_item_sequence later.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -333,6 +333,6 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | The command sender or the player using the item. |
 | `sequence` | `i64` | The next number starting at one. Retry with the same number. |
-| `request` | `bytes` | One unnamed NBT compound up to 262144 bytes. The changes list has 1 to 41 distinct slots. Each row has an Int slot and optional before and after stacks. Absence means empty. The optional give list adds 1 to 36 stacks to the bag after replacements. |
+| `request` | `bytes` | An unnamed NBT compound up to 262144 bytes, counting both before and after. The changes list holds 1 to 41 distinct slots. Each row has an Int slot and optional before and after stacks. A missing stack means empty. The optional give list adds 1 to 36 stacks after replacements. A command can send give alone. |
 
 Returns 0 on success.

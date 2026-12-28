@@ -271,28 +271,65 @@ Para que os jogadores possam guardar itens em uma tela assim, chame `inventory_s
 
 ## Gastar itens e dar recompensas {#spending-items-and-giving-rewards}
 
-Com `world_write`, um comando de região do jogador pode gastar uma carga e dar uma recompensa ao mesmo tempo. Este exemplo usa `spend` do amuleto acima. Em `player_use_item`, o primeiro manipulador que definir `handled` como true deve alterar o espaço usado. O tempo de recarga solicitado se aplica ao item original.
+Com `world_write`, o comando de região do remetente pode alterar espaços do inventário e dar recompensas na mesma operação. Para dar só uma recompensa, chame `reward` sem `replace`. Em `player_use_item`, apenas o primeiro manipulador que definir `handled` como true pode preparar uma transação. Ela precisa alterar o espaço usado. Só com `handled`, o jogador mantém o item.
+
+Este exemplo requer `events` e `world_write`. Agache-se e use um fragmento de ametista para trocá-lo por uma maçã. A falta de espaço é uma recusa normal. Se o manipulador retornar `denied`, isso contará como falha do plugin. Cancele o uso e avise o jogador. O cancelamento também impede o início da recarga.
 
 ```calx
-import calcite.{AbiError, Player, RegionCtx}
+import calcite.{AbiError, RegionCtx, STATUS_DENIED}
+import calcite.attrs.{on, plugin}
+import calcite.item_abilities.{Ability, ability_input}
 import calcite.item_transactions.{ItemTransaction}
-import calcite.items.{new_item}
+import calcite.items.{edit_item, new_item}
+import calcite.kit.{Event, Text, tell}
 
-fn exchange(ctx: RegionCtx, player: Player, slot: u32, sequence: i64) ! AbiError {
-    let bag = try ctx.player_inventory(player)
-    let before = try ctx.inventory_get(bag, slot)
-    let after = (try spend(ctx, before.copy())) else return
-    let reward = try new_item("apple")
+@plugin(id: "barter", api: "1.45")
+pub struct Barter {
+    trade: Trade
+}
+
+@on("player_use_item")
+pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = Ability { item: "minecraft:amethyst_shard", sneaking: some(true), cooldown_ticks: 20 }
+    var click = (try ability_input(ctx, e)) else return
+    if not click.matches(rule) { return }
+    var stack = try edit_item(ctx, click.stack.copy())
+    let left = stack.amount() - 1
+    var after = List<u8>()
+    if left > 0 {
+        stack.set_amount(left)
+        after = try stack.build(ctx)
+    }
+    let apple = try new_item("minecraft:apple")
     var plan = ItemTransaction.new()
-    try plan.replace(slot, before, after)
-    try plan.reward(try reward.build(ctx))
-    try ctx.player_item_transaction(player, sequence, try plan.build())
+    try plan.replace(click.slot, click.stack.copy(), after)
+    try plan.reward(try apple.build(ctx))
+    let ok(request) = plan.build() else {
+        try tell(ctx, click.player, Text.plain("This stack is too large to trade."))
+        return
+    }
+    let ok(last) = ctx.player_item_sequence(click.player) else {
+        try tell(ctx, click.player, Text.plain("Your trade record is unavailable."))
+        return
+    }
+    if last == 0x7fffffffffffffff { return }
+    if not (try click.claim(ctx, rule)) { return }
+    if let err(problem) = ctx.player_item_transaction(click.player, last + 1, request) {
+        try Event.cancel(ctx, true)
+        if problem.code == STATUS_DENIED {
+            try tell(ctx, click.player, Text.plain("Make room in your inventory for an apple."))
+        } else {
+            try tell(ctx, click.player, Text.plain("Trade unavailable."))
+        }
+    }
 }
 ```
 
-`replace` compara a pilha inteira, incluindo a quantidade e os componentes privados. Uma sequência de bytes vazia em qualquer um dos lados indica um espaço vazio. Cada espaço pode aparecer uma vez. As recompensas vão para os espaços de 0 a 35 depois de todas as substituições. Uma pilha ou um número desatualizado retorna `conflict`. Se algo não couber, a chamada retorna `denied` e nada muda. Uma resposta de erro, o cancelamento do uso ou uma alteração no inventário nesse intervalo descarta o plano.
+`replace` compara a pilha inteira, incluindo a quantidade e os componentes privados. Uma sequência de bytes vazia indica um espaço vazio. Use cada espaço uma única vez. Tanto `before` quanto `after` contam para o limite de 262144 bytes por pedido. Uma só pilha grande pode excedê-lo. As recompensas vão para os espaços 0 a 35 depois das substituições, mesmo no modo criativo.
 
-Comece com `player_item_sequence(player)` mais um. Mantenha apenas uma solicitação pendente por plugin e jogador. Tente novamente com o mesmo número e confira em outra chamada. O número é salvo junto com o inventário. Uma falha antes de salvar ou a restauração de um arquivo antigo do jogador pode reverter os dois. Os registros do plugin, os comandos e os pagamentos externos são independentes.
+O sucesso da chamada apenas prepara o plano. Se o comando falhar, o uso for cancelado ou houver qualquer outra escrita no inventário desse jogador, o plano ainda poderá ser descartado sem aviso. Um teleporte por si só não o descarta. Quando o uso é concluído, a recarga vale para o item original.
+
+Comece com `player_item_sequence(player)` mais um. Mantenha apenas um pedido pendente por plugin e jogador. Confira o número em outra chamada e use o mesmo número se repetir o pedido. O servidor salva o recibo com o inventário. Uma falha antes de salvar ou a restauração de um backup pode reverter os dois. O Vanilla descarta os recibos ao salvar. Os dados do plugin, os comandos e os pagamentos externos são independentes.
 
 ## Entregar um kit inteiro {#giving-a-whole-kit}
 

@@ -301,7 +301,7 @@ int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, siz
 
 ## player_item_sequence
 
-读取此插件为该玩家最后一次提交的物品事务编号。请在后续调用中确认。编号与玩家物品栏一起保存和恢复。
+读取此插件为该玩家最后提交的物品事务编号。请在之后的调用中确认。编号随物品栏一起保存。回执损坏时返回 bad_layout。已记录 1024 个插件 ID 时，新 ID 会得到 budget_exceeded。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -319,7 +319,7 @@ int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* 
 
 ## player_item_transaction
 
-将完全匹配的物品堆替换和奖励一起暂存。仅限发送者的区域命令或第一个将 handled 设为 true 的 player_use_item 处理程序调用。使用物品时必须改变所用手中的物品。物品堆或编号过期时返回 conflict，空间不足时返回 denied。命令失败、使用被取消或物品栏发生变化时，计划会被丢弃。请稍后用 player_item_sequence 确认。
+在发送者的区域命令中，或在首个将 handled 设为 true 的 player_use_item 处理器中，一起暂存物品替换和奖励。其他调用返回 wrong_phase。未指定所用槽位、槽位内容不变或请求无效时返回 bad_argument。只有空间不足时才返回 denied。物品堆已变、编号不符、槽位重复或存在冲突的写入时返回 conflict。NBT 格式错误或回执损坏时返回 bad_layout。超出回执或效果上限时返回 budget_exceeded。命令失败、取消使用或其他物品栏写入仍可能导致计划被丢弃，且不会另行通知。请稍后检查 player_item_sequence。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -333,6 +333,6 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 命令发送者或使用物品的玩家。 |
 | `sequence` | `i64` | 下一个编号，从一开始。重试时使用相同编号。 |
-| `request` | `bytes` | 一个最多 262144 字节的未命名 NBT 复合标签。changes 列表包含 1 到 41 个不同的槽位。每项都有 Int 类型的 slot 和可选的物品堆 before、after。缺省表示空槽位。替换后，可选的 give 列表向背包添加 1 到 36 组物品。 |
+| `request` | `bytes` | 未命名的 NBT 复合标签，最多 262144 字节，before 和 after 都计入上限。changes 列表指定 1 到 41 个互不重复的槽位。每行包含 Int 类型的 slot 以及可选的 before 和 after 物品堆。省略物品堆表示空槽。可选的 give 列表在替换后添加 1 到 36 堆物品。命令可以只发送 give。 |
 
 成功时返回 0。

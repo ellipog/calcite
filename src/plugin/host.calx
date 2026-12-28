@@ -1035,6 +1035,17 @@ pub struct InventoryGrant {
     bytes: usize
 }
 
+// Check once when the player's data loads. Keep the original compound so
+// one damaged entry can neither erase a payment nor block unrelated plugins.
+pub fn damaged_item_receipts(receipts: Tag) -> bool {
+    let Tag.Compound(entries) = receipts else return true
+    for (_, entry) in entries {
+        let Tag.Long(n) = entry else return true
+        if n <= 0 { return true }
+    }
+    return false
+}
+
 /// Preserve other plugins' receipts, even while they are absent. Never turn a
 /// corrupt receipt into permission to repeat a payment.
 pub fn item_sequence(receipts: Shared<Tag>?, id: String) -> i64 ! i32 {
@@ -1134,8 +1145,20 @@ fn inventory_grant(player: u64, sequence: i64, payload: List<u8>, selected: u32,
         for (key, _) in request {
             if key != "changes" and key != "give" { fail STATUS_BAD_ARGUMENT }
         }
-        let Tag.List(rows) = request.find("changes") else fail STATUS_BAD_ARGUMENT
-        edited = try replace_items(rows, mut slots, codecs, mut decoded)
+        if let changes = request.find("changes") {
+            let Tag.List(rows) = changes else fail STATUS_BAD_ARGUMENT
+            edited = try replace_items(rows, mut slots, codecs, mut decoded)
+        }
+        // A command can give a reward without a cost. A use must actually
+        // spend or change its own stack before fitting any rewards.
+        if let slot = used {
+            if (edited & (1u64 << u64(slot))) == 0 { fail STATUS_BAD_ARGUMENT }
+            if let before = held.slots[usize(slot)] {
+                if let after = slots[usize(slot)] {
+                    if before.java_equals(after) { fail STATUS_BAD_ARGUMENT }
+                }
+            }
+        }
         if let additions = request.find("give") { rewards = some(additions.copy()) }
     } else {
         rewards = some(tag.copy())
@@ -1178,9 +1201,10 @@ fn inventory_grant(player: u64, sequence: i64, payload: List<u8>, selected: u32,
         if cost > EFFECT_BYTES { fail STATUS_BUDGET_EXCEEDED }
         changes.push((n, after))
     }
-    if changes.is_empty() { fail STATUS_DENIED }
+    if changes.is_empty() { fail STATUS_BAD_ARGUMENT }
+    // A reward could put back exactly what the replacement took.
     if let slot = used {
-        if (edited & (1u64 << u64(slot))) == 0 or changes.position(|c| c.0 == usize(slot)) == none { fail STATUS_DENIED }
+        if changes.position(|c| c.0 == usize(slot)) == none { fail STATUS_BAD_ARGUMENT }
     }
     return InventoryGrant { player: player, sequence: sequence, before: held.copy(), changes: changes, transaction: transaction, bytes: cost }
 }
@@ -4277,7 +4301,7 @@ impl CoreHost {
             }
         }
         unsafe { _ = s.into_ptr() }
-        if not allowed or (usage and used == none) { fail STATUS_DENIED }
+        if not allowed or (usage and used == none) { fail STATUS_WRONG_PHASE }
         return (p.selected_slot, used)
     }
 
@@ -6386,7 +6410,7 @@ impl HostV1 for CoreHost {
         var s = unsafe { state_at(self.state) }
         var e = s.value.changes()
         if used != none and (not e.value.touched.contains("handled") or e.value.cancelled == some(true)) {
-            return leave(s, e, STATUS_DENIED)
+            return leave(s, e, STATUS_WRONG_PHASE)
         }
         if e.value.grant != none or e.value.inventory.position(|c| c.player == player.raw) != none {
             return leave(s, e, STATUS_CONFLICT)

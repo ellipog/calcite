@@ -321,6 +321,8 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 
 El cliente puede enviar `"player_use_item"` con cualquiera de las manos, incluso después de una interacción sin efecto con un bloque o una entidad. No significa que se apuntara al aire. Comprueba `hand`, `item` y `sneaking`. Para una acción propia, marca `handled` como true. Ajusta `cooldown_ticks` (0 a 72000), con o sin `handled`, para iniciar una recarga en el grupo normal de la pila. Empieza con el uso y reemplaza la recarga propia del objeto. La cancelación tiene prioridad y no inicia la recarga. Con la mano vacía, en modo espectador o con una pila que ya está en recarga no hay evento. Las [habilidades de objetos](inventories.md#item-abilities) del SDK hacen estas comprobaciones.
 
+Con `handled` a secas, el objeto sigue en la mano del jugador. Para gastarlo y dar una recompensa a la vez, consulta [Transacciones de objetos](inventories.md#spending-items-and-giving-rewards).
+
 `"player_swing"` observa la petición de un cliente de mover el brazo antes de que la procese el servidor. Informa de la mano principal, su objeto si lo hay y el estado de agacharse del servidor. No se puede cancelar. `"player_slot_change"` puede rechazar el cambio a otra ranura de la barra rápida: el servidor reenvía la anterior sin interrumpir el uso del objeto. Las ranuras van de 0 a 8.
 
 `"virtual_interact"` avisa al plugin que generó una [entidad que solo existe en paquetes](virtual-objects.md) de que un jugador la atacó o la usó. `object` es el handle del objeto virtual. `hand`, `hit` (relativo a la entidad) y `secondary` (agachado) faltan en un ataque, y los tres son lo que afirma el cliente, así que comprueba todo lo que importe.

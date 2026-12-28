@@ -271,28 +271,65 @@ Damit Spieler Gegenstände im Menü aufbewahren können, rufst du `inventory_set
 
 ## Gegenstände verbrauchen und Belohnungen vergeben {#spending-items-and-giving-rewards}
 
-Mit `world_write` kann ein Regionsbefehl des Spielers eine Ladung verbrauchen und zugleich eine Belohnung vergeben. Das Beispiel nutzt `spend` aus dem Amulettbeispiel oben. Setze in `player_use_item` als erster Handler `handled` auf true und ändere den benutzten Slot. Eine angeforderte Abklingzeit gilt dann für den ursprünglichen Gegenstand.
+Mit `world_write` kann der Regionsbefehl des Absenders in einem Schritt Inventarplätze ändern und Belohnungen vergeben. Für eine reine Belohnung genügt `reward` ohne `replace`. Bei `player_use_item` darf nur der erste Handler, der `handled` auf true setzt, eine Transaktion vorbereiten. Sie muss den benutzten Slot ändern. Mit `handled` allein behält der Spieler den Gegenstand.
+
+Dieses Beispiel braucht `events` und `world_write`. Benutze beim Schleichen eine Amethystscherbe, um sie gegen einen Apfel einzutauschen. Ein volles Inventar ist ein normaler Ablehnungsgrund. Gibt der Handler `denied` zurück, zählt das als Pluginfehler. Brich deshalb die Verwendung ab und informiere den Spieler. Dann beginnt auch keine Abklingzeit.
 
 ```calx
-import calcite.{AbiError, Player, RegionCtx}
+import calcite.{AbiError, RegionCtx, STATUS_DENIED}
+import calcite.attrs.{on, plugin}
+import calcite.item_abilities.{Ability, ability_input}
 import calcite.item_transactions.{ItemTransaction}
-import calcite.items.{new_item}
+import calcite.items.{edit_item, new_item}
+import calcite.kit.{Event, Text, tell}
 
-fn exchange(ctx: RegionCtx, player: Player, slot: u32, sequence: i64) ! AbiError {
-    let bag = try ctx.player_inventory(player)
-    let before = try ctx.inventory_get(bag, slot)
-    let after = (try spend(ctx, before.copy())) else return
-    let reward = try new_item("apple")
+@plugin(id: "barter", api: "1.45")
+pub struct Barter {
+    trade: Trade
+}
+
+@on("player_use_item")
+pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = Ability { item: "minecraft:amethyst_shard", sneaking: some(true), cooldown_ticks: 20 }
+    var click = (try ability_input(ctx, e)) else return
+    if not click.matches(rule) { return }
+    var stack = try edit_item(ctx, click.stack.copy())
+    let left = stack.amount() - 1
+    var after = List<u8>()
+    if left > 0 {
+        stack.set_amount(left)
+        after = try stack.build(ctx)
+    }
+    let apple = try new_item("minecraft:apple")
     var plan = ItemTransaction.new()
-    try plan.replace(slot, before, after)
-    try plan.reward(try reward.build(ctx))
-    try ctx.player_item_transaction(player, sequence, try plan.build())
+    try plan.replace(click.slot, click.stack.copy(), after)
+    try plan.reward(try apple.build(ctx))
+    let ok(request) = plan.build() else {
+        try tell(ctx, click.player, Text.plain("This stack is too large to trade."))
+        return
+    }
+    let ok(last) = ctx.player_item_sequence(click.player) else {
+        try tell(ctx, click.player, Text.plain("Your trade record is unavailable."))
+        return
+    }
+    if last == 0x7fffffffffffffff { return }
+    if not (try click.claim(ctx, rule)) { return }
+    if let err(problem) = ctx.player_item_transaction(click.player, last + 1, request) {
+        try Event.cancel(ctx, true)
+        if problem.code == STATUS_DENIED {
+            try tell(ctx, click.player, Text.plain("Make room in your inventory for an apple."))
+        } else {
+            try tell(ctx, click.player, Text.plain("Trade unavailable."))
+        }
+    }
 }
 ```
 
-`replace` vergleicht den ganzen Stapel einschließlich Anzahl und privater Komponenten. Leere Bytes stehen auf beiden Seiten für einen leeren Slot. Jeder Slot darf einmal vorkommen. Belohnungen kommen nach allen Ersetzungen in die Slots 0 bis 35. Ein veralteter Stapel oder eine falsche Nummer ergibt `conflict`. Fehlt Platz, gibt der Aufruf `denied` zurück und nichts ändert sich. Eine Fehlerantwort, eine abgebrochene Benutzung oder eine zwischenzeitliche Inventaränderung verwirft den Plan.
+`replace` vergleicht den ganzen Stapel samt Anzahl und privaten Komponenten. Leere Bytes stehen für einen leeren Slot. Verwende jeden Slot nur einmal. Sowohl `before` als auch `after` zählen zum Limit von 262144 Bytes pro Anfrage. Schon ein einzelner großer Stapel kann es überschreiten. Die Belohnungen kommen nach dem Ersetzen in die Slots 0 bis 35, auch im Kreativmodus.
 
-Beginne mit `player_item_sequence(player)` plus eins. Lass pro Plugin und Spieler nur eine Anfrage offen. Verwende beim erneuten Versuch dieselbe Nummer und prüfe sie in einem späteren Aufruf. Sie wird mit dem Inventar gespeichert. Ein Absturz vor dem Speichern oder das Wiederherstellen einer alten Spielerdatei kann beides zurücksetzen. Plugin-Daten, Befehle und externe Zahlungen bleiben getrennt.
+Eine erfolgreiche Anfrage bereitet den Plan nur vor. Ein fehlgeschlagener Befehl, ein Abbruch oder jeder andere Schreibzugriff auf das Inventar dieses Spielers kann ihn noch ohne Meldung verwerfen. Eine Teleportation allein tut das nicht. Bei erfolgreicher Verwendung gilt die Abklingzeit für den ursprünglichen Gegenstand.
+
+Beginne mit `player_item_sequence(player)` plus eins. Halte pro Plugin und Spieler nur eine Anfrage offen. Prüfe die Nummer in einem späteren Aufruf und verwende bei einer Wiederholung derselben Anfrage dieselbe Nummer. Der Server speichert den Beleg zusammen mit dem Inventar. Ein Absturz vor dem Speichern oder das Einspielen einer Sicherung kann beides zurücksetzen. Vanilla verwirft die Belege beim Speichern. Plugindaten, Befehle und externe Zahlungen sind davon unabhängig.
 
 ## Ein komplettes Kit vergeben {#giving-a-whole-kit}
 

@@ -271,28 +271,65 @@ Skal spillere kunne legge items i et slikt vindu, kaller du `inventory_set_virtu
 
 ## Bruke gjenstander og gi belønninger {#spending-items-and-giving-rewards}
 
-Med `world_write` kan en regionkommando fra spilleren bruke én ladning og gi en belønning samtidig. Eksemplet bruker `spend` fra amuletten ovenfor. I `player_use_item` må den første behandleren som setter `handled` til true, endre plassen som ble brukt. En bedt ventetid gjelder da den opprinnelige gjenstanden.
+Med `world_write` kan en regionkommando endre plasser i avsenderens inventar og gi belønninger i én operasjon. For å gi bare en belønning kaller du `reward` uten `replace`. I `player_use_item` kan bare den første behandleren som setter `handled` til true, forberede en transaksjon. Den må endre den brukte plassen. Med `handled` alene beholder spilleren gjenstanden.
+
+Dette eksemplet krever `events` og `world_write`. Snik deg fram og bruk et ametystskår for å bytte det mot et eple. Et fullt inventar er en vanlig grunn til avslag. Hvis behandleren returnerer `denied`, regnes det som en feil i programtillegget. Avbryt derfor bruken og gi spilleren beskjed. Da starter heller ikke ventetiden.
 
 ```calx
-import calcite.{AbiError, Player, RegionCtx}
+import calcite.{AbiError, RegionCtx, STATUS_DENIED}
+import calcite.attrs.{on, plugin}
+import calcite.item_abilities.{Ability, ability_input}
 import calcite.item_transactions.{ItemTransaction}
-import calcite.items.{new_item}
+import calcite.items.{edit_item, new_item}
+import calcite.kit.{Event, Text, tell}
 
-fn exchange(ctx: RegionCtx, player: Player, slot: u32, sequence: i64) ! AbiError {
-    let bag = try ctx.player_inventory(player)
-    let before = try ctx.inventory_get(bag, slot)
-    let after = (try spend(ctx, before.copy())) else return
-    let reward = try new_item("apple")
+@plugin(id: "barter", api: "1.45")
+pub struct Barter {
+    trade: Trade
+}
+
+@on("player_use_item")
+pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = Ability { item: "minecraft:amethyst_shard", sneaking: some(true), cooldown_ticks: 20 }
+    var click = (try ability_input(ctx, e)) else return
+    if not click.matches(rule) { return }
+    var stack = try edit_item(ctx, click.stack.copy())
+    let left = stack.amount() - 1
+    var after = List<u8>()
+    if left > 0 {
+        stack.set_amount(left)
+        after = try stack.build(ctx)
+    }
+    let apple = try new_item("minecraft:apple")
     var plan = ItemTransaction.new()
-    try plan.replace(slot, before, after)
-    try plan.reward(try reward.build(ctx))
-    try ctx.player_item_transaction(player, sequence, try plan.build())
+    try plan.replace(click.slot, click.stack.copy(), after)
+    try plan.reward(try apple.build(ctx))
+    let ok(request) = plan.build() else {
+        try tell(ctx, click.player, Text.plain("This stack is too large to trade."))
+        return
+    }
+    let ok(last) = ctx.player_item_sequence(click.player) else {
+        try tell(ctx, click.player, Text.plain("Your trade record is unavailable."))
+        return
+    }
+    if last == 0x7fffffffffffffff { return }
+    if not (try click.claim(ctx, rule)) { return }
+    if let err(problem) = ctx.player_item_transaction(click.player, last + 1, request) {
+        try Event.cancel(ctx, true)
+        if problem.code == STATUS_DENIED {
+            try tell(ctx, click.player, Text.plain("Make room in your inventory for an apple."))
+        } else {
+            try tell(ctx, click.player, Text.plain("Trade unavailable."))
+        }
+    }
 }
 ```
 
-`replace` sammenligner hele stabelen, også antall og private komponenter. Tomme byte på hver side betyr tom plass. Hver plass kan angis én gang. Belønninger legges på plassene 0 til 35 etter alle utskiftingene. En utdatert stabel eller et feil nummer gir `conflict`. Hvis ikke alt får plass, gir kallet `denied` og ingenting endres. En feilmelding som svar, avbrutt bruk eller endringer i inventaret i mellomtiden forkaster planen.
+`replace` sammenligner hele stabelen, inkludert antall og private komponenter. En tom bytefølge betyr tom plass. Bruk hver plass bare én gang. Både `before` og `after` teller mot grensen på 262144 byte per forespørsel. Én stor stabel kan dermed overskride den. Belønningene går til plassene 0 til 35 etter utskiftingene, også i kreativ modus.
 
-Start med `player_item_sequence(player)` pluss én. Ha bare én uavklart forespørsel per programtillegg og spiller. Prøv på nytt med samme nummer og kontroller det i et senere kall. Nummeret lagres sammen med inventaret. Et krasj før lagring eller gjenoppretting av en eldre spillerfil kan tilbakestille begge deler. Oppføringer i programtillegget, kommandoer og eksterne betalinger er atskilt.
+Et vellykket kall forbereder bare planen. Hvis kommandoen mislykkes, bruken avbrytes eller det skrives noe annet til spillerens inventar, kan planen fortsatt forkastes uten varsel. En teleportering alene forkaster den ikke. Ved vellykket bruk gjelder ventetiden den opprinnelige gjenstanden.
+
+Begynn med `player_item_sequence(player)` pluss én. Ha bare én uavklart forespørsel per programtillegg og spiller. Sjekk nummeret i et senere kall og bruk samme nummer når du prøver samme forespørsel på nytt. Serveren lagrer kvitteringen sammen med inventaret. Et krasj før lagring eller gjenoppretting av en sikkerhetskopi kan rulle tilbake begge. Vanilla fjerner kvitteringene ved lagring. Programtilleggets data, kommandoer og eksterne betalinger er uavhengige.
 
 ## Gi et helt utstyrssett {#giving-a-whole-kit}
 

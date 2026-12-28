@@ -301,7 +301,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## player_item_sequence
 
-Lê o número da última transação de itens que este plugin confirmou para o jogador. Confira em uma chamada posterior. O número é salvo e restaurado junto com o inventário do jogador.
+Lê o número da última transação de itens confirmada para este plugin e jogador. Confira em uma chamada posterior. O número é salvo com o inventário. Um recibo corrompido resulta em bad_layout. Com 1024 IDs de plugins já registrados, um ID novo recebe budget_exceeded.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -319,7 +319,7 @@ Resultado: `i64`. Zero antes da primeira transação e depois o último número 
 
 ## player_item_transaction
 
-Prepara em uma operação as substituições de pilhas que coincidam exatamente e as recompensas. Isso cabe ao comando de região do remetente ou ao primeiro manipulador de player_use_item que definir handled como true. O uso deve mudar o conteúdo da mão usada. Uma pilha ou um número desatualizado retorna conflict. A falta de espaço retorna denied. Se o comando falhar, o uso for cancelado ou o inventário mudar, o plano será descartado. Confirme depois com player_item_sequence.
+Prepara substituições e recompensas juntas no comando de região do remetente ou no primeiro manipulador de player_use_item que definir handled como true. Outras chamadas retornam wrong_phase. Se o espaço usado estiver ausente ou inalterado ou o pedido for inválido, retorna bad_argument. Apenas a falta de espaço retorna denied. Uma pilha desatualizada, um número incorreto, um espaço repetido ou uma escrita concorrente resulta em conflict. NBT malformado ou recibo corrompido resulta em bad_layout. Exceder os limites de recibos ou efeitos resulta em budget_exceeded. Se o comando falhar, o uso for cancelado ou houver outra escrita no inventário, o plano ainda poderá ser descartado sem aviso. Consulte player_item_sequence depois.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -333,6 +333,6 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | O remetente do comando ou o jogador que usa o item. |
 | `sequence` | `i64` | O próximo número, começando em um. Ao tentar novamente, use o mesmo número. |
-| `request` | `bytes` | Um composto NBT sem nome de até 262144 bytes. A lista changes contém de 1 a 41 espaços distintos. Cada entrada tem um Int chamado slot e as pilhas opcionais before e after. A ausência de uma pilha indica um espaço vazio. A lista opcional give adiciona de 1 a 36 pilhas ao inventário após as substituições. |
+| `request` | `bytes` | Um composto NBT sem nome de até 262144 bytes, contando before e after. A lista changes contém de 1 a 41 espaços distintos. Cada entrada tem um Int chamado slot e as pilhas opcionais before e after. Uma pilha ausente indica um espaço vazio. A lista opcional give adiciona de 1 a 36 pilhas após as substituições. Um comando pode enviar apenas give. |
 
 Retorna 0 se a operação for bem-sucedida.

@@ -1035,7 +1035,7 @@ Zdarzenie występuje przed użyciem trzymanego stosu przez gracza, gdy użycie n
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka użyta do wykonania akcji. |
 | `item` | `item` | nie | Stos trzymany w ręce. |
 | `sneaking` | `bool` | nie | Czy według serwera gracz się skrada. |
-| `handled` | `bool` | tak | Ustaw true, aby zastąpić zwykłe użycie. Żądany czas odnowienia dotyczy pierwotnego przedmiotu. |
+| `handled` | `bool` | tak | Ustaw true, aby zastąpić zwykłe użycie. Gracz zachowuje przedmiot, chyba że zmieni go transakcja. Żądany czas odnowienia dotyczy pierwotnego przedmiotu. |
 | `cooldown_ticks` | `i32` | tak | Wartość od 1 do 72000 ustawia czas odnowienia w tickach dla domyślnej grupy stosu, niezależnie od tego, czy wtyczka obsłużyła użycie. Odliczanie zaczyna się w chwili użycia i zastępuje własny czas odnowienia przedmiotu. Wartość 0 nie uruchamia odliczania, a przy zwykłym użyciu przedmiot zachowuje własny czas odnowienia. |
 
 ## player_crafted
