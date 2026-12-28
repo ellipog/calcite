@@ -16,6 +16,8 @@ Styl wybierzesz za pomocą ustawienia `console-style` w pliku `calcite.propertie
 
 W pliku `logs/latest.log` wpisy zawsze mają format serwera Vanilla.
 
+Wiersz `Done (...)! For help` pojawia się, gdy gracze mogą już dołączyć. Jeśli serwer ma pluginy, następuje to dopiero po ich przygotowaniu. Podany czas liczy się od `Preparing level`, więc obejmuje też pluginy.
+
 Jeśli wybierzesz styl Calcite, po uruchomieniu serwera zobaczysz kartę z podsumowaniem. Zastępuje ona wiersze od `Starting minecraft server version` do `Done` znane z serwera Vanilla. Każdy kolejny wiersz zawiera godzinę, symbol zdarzenia i treść komunikatu. `→` oznacza dołączenie gracza, `←` jego wyjście lub odrzucenie połączenia, `▲` ostrzeżenie, a `×` błąd. Calcite pomija komunikaty, które nie wnoszą nic nowego dla administratora, takie jak `Loading properties`. Za pomocą `NO_COLOR` wyłączysz kolory, zachowując układ tekstu.
 
 ## Pasek stanu {#the-dashboard}

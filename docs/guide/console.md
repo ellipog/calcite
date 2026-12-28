@@ -16,6 +16,8 @@ Calcite's console works as vanilla's does, so hosting panels and wrappers that r
 
 `logs/latest.log` always has vanilla's lines.
 
+`Done (...)! For help` comes once players can join. With plugins, that's after they've set themselves up. The time in it is counted from `Preparing level`, so it includes the plugins.
+
 Calcite's look starts with the card when the server is ready, in place of vanilla's lines from `Starting minecraft server version` to `Done`. After it, each line is the time, a mark for what happened and the words: `→` for a player coming in, `←` for one going or turned away, `▲` for a warning and `×` for an error. Lines that tell whoever runs the server nothing new, such as `Loading properties`, aren't shown. `NO_COLOR` turns its colors off and keeps the layout.
 
 ## The dashboard

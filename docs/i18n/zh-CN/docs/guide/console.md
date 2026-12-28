@@ -16,6 +16,8 @@ Calcite 的控制台行为与原版兼容，因此依赖原版日志输出的托
 
 `logs/latest.log` 始终以原版格式记录日志。
 
+`Done (...)! For help` 会在玩家可以加入时输出。如果安装了插件，则在插件完成准备之后输出。其中的时间从 `Preparing level` 开始计算，因此包含插件的准备时间。
+
 Calcite 样式在服务端就绪时会显示启动信息卡片，取代原版从 `Starting minecraft server version` 到 `Done` 的一长串启动日志。此后的每条日志均由时间戳、事件符号与正文组成：`→` 表示玩家进入，`←` 表示玩家离开或被拒绝，`▲` 表示警告，`×` 表示错误。对运维没有新信息的日志（如 `Loading properties`）会被省略。设置环境变量 `NO_COLOR` 可关闭颜色输出同时保留排版。
 
 ## 状态栏仪表盘 {#the-dashboard}

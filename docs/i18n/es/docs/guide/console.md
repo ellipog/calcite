@@ -16,6 +16,8 @@ La consola de Calcite funciona igual que la de vanilla, de modo que los paneles 
 
 `logs/latest.log` siempre contiene las líneas de vanilla.
 
+`Done (...)! For help` aparece cuando los jugadores ya pueden entrar. Con plugins, eso es después de que terminen de prepararse. El tiempo que indica se cuenta desde `Preparing level`, así que incluye los plugins.
+
 El aspecto de Calcite empieza con la tarjeta cuando el servidor está listo, en lugar de las líneas de vanilla desde `Starting minecraft server version` hasta `Done`. Después, cada línea muestra la hora, una marca de lo que ocurrió y el texto: `→` para un jugador que entra, `←` para uno que sale o es rechazado, `▲` para una advertencia y `×` para un error. Las líneas que no aportan nada nuevo a quien administra el servidor, como `Loading properties`, se omiten. `NO_COLOR` desactiva los colores y mantiene el diseño.
 
 ## El panel de estado {#the-dashboard}
