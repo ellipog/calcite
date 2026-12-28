@@ -5,7 +5,7 @@ description: Jak podczas ładowania wtyczki dodawać do rejestrów bloki, przedm
 
 # Rejestry
 
-Podczas ładowania wtyczki, jeszcze przed wczytaniem świata, możesz dodawać do rejestrów gry bloki wraz z ich stanami, przedmioty, typy bytów i inne wpisy. Nowe wpisy można dopisywać tylko na końcu rejestru. Otrzymują numery po wszystkich standardowych wpisach danego rejestru, więc żaden standardowy identyfikator liczbowy się nie zmienia. W zapisach świata wpisy mają identyfikatory z przestrzenią nazw. Dzięki temu świat zachowuje bloki i przedmioty wtyczki, nawet gdy jej aktualizacja zmieni ich numerację. Po załadowaniu wtyczek Calcite blokuje rejestry. Jeśli operator ustawił `plugin-reload-registry-policy=reconfigure`, podczas [przeładowania wtyczki bez zatrzymywania serwera](reloading.md) można jeszcze dodawać wpisy z wyjątkiem receptur.
+Podczas ładowania wtyczki, jeszcze przed wczytaniem świata, możesz dodawać do rejestrów gry bloki wraz z ich stanami, przedmioty, typy bytów i inne wpisy. Nowe wpisy można dopisywać tylko na końcu rejestru. Otrzymują numery po wszystkich standardowych wpisach danego rejestru, więc żaden standardowy identyfikator liczbowy się nie zmienia. W zapisach świata wpisy mają identyfikatory z przestrzenią nazw. Dzięki temu świat zachowuje bloki i przedmioty wtyczki, nawet gdy jej aktualizacja zmieni ich numerację. Po załadowaniu wtyczek Calcite blokuje rejestry. Jeśli operator ustawił `plugin-reload-registry-policy=reconfigure`, podczas [przeładowania wtyczki bez zatrzymywania serwera](reloading.md) można dodawać lub aktualizować niektóre wpisy zgodnie z poniższym opisem.
 
 ## Przykład {#example}
 
@@ -252,6 +252,10 @@ W definicji bloku lub bytu ustaw `display` na identyfikator modelu przedmiotu, n
 ### Przedmioty w klientach bez modyfikacji {#items-on-vanilla-clients}
 
 Pole `base` wskazuje przedmiot bazowy z podstawowej gry, inny niż powietrze. Każdy klient otrzymuje stos przedmiotu wtyczki jako stos przedmiotu bazowego. Własne komponenty przedmiotu nakładają się na komponenty bazy, a w `custom_data` klucz `"calcite:item"` zawiera identyfikator przedmiotu wtyczki. Stos wygląda więc jak stos przedmiotu bazowego, ale zachowuje nazwę, maksymalny rozmiar i pozostałe komponenty przedmiotu wtyczki. Jeśli przedmiot nie ma własnego `item_name`, jego nazwę określa klucz tłumaczenia `item.<namespace>.<path>`. Tłumaczenie może pochodzić z paczki zasobów. Jeśli go brakuje, nazwą jest ścieżka z każdym wyrazem pisanym wielką literą, więc `lamps:lamp` otrzyma nazwę `Lamp`. W recepturach, książce receptur i komponentach wymieniających przedmioty, takich jak `repairable`, w miejsce przedmiotu wtyczki pojawia się jego baza. Tagi przedmiotów pomijają przedmiot wtyczki, a serwer nie wysyła jego statystyk.
+
+**Edycja zarejestrowanego przedmiotu.** Przy ustawieniu `reconfigure` ta sama wtyczka może ponownie zadeklarować przedmiot w `on_load` z innymi wartościami `swings` i `breaks_blocks`. Może też dodać, zmienić lub usunąć następujące domyślne komponenty z przestrzeni `minecraft` (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) i zmienić czas trwania `use_cooldown`. Grupa odnowienia pozostaje bez zmian. Wszystkie inne pola muszą być identyczne, w tym baza, limit stosu, funkcje zwrotne i dane wtyczki.
+
+Istniejące stosy korzystają z nowych wartości domyślnych z wyjątkiem komponentów, które dany stos nadpisuje lub usuwa. Na przykład zmiana `item_model` aktualizuje różdżkę trzymaną przez gracza, lecz nie wpływa na różdżkę z własnym modelem. Jeśli wartości są nieprawidłowe lub wątki robocze nie przełączą się na nowe dane, obowiązuje poprzednia definicja.
 
 Serwer odrzuca przedmiot bez `base`, chyba że wtyczka ma uprawnienie `modded_clients`. Taki przedmiot może wyświetlić tylko klient z modem, który go dodaje.
 

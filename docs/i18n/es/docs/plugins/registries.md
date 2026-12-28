@@ -5,7 +5,7 @@ description: Cómo añadir bloques, objetos, tipos de entidad, recetas y otras e
 
 # Registros
 
-Un plugin añade entradas a los registros del juego mientras se carga, antes de que se cargue el mundo: bloques con sus estados, objetos, tipos de entidad y demás. Los registros solo admiten añadir. El ID numérico de una entrada personalizada va después de todas las entradas de vanilla de su registro, así que ningún ID de vanilla se mueve, y las partidas guardadas nombran las entradas por su ID con espacio de nombres, así que un mundo conserva sus bloques y objetos personalizados cuando una actualización del plugin los numera de otra forma. Una vez cargados los plugins, los registros quedan congelados, salvo que una [recarga en vivo](reloading.md) puede añadir entradas que no sean recetas si el operador configuró `plugin-reload-registry-policy=reconfigure`.
+Un plugin añade entradas a los registros del juego mientras se carga, antes de que se cargue el mundo: bloques con sus estados, objetos, tipos de entidad y demás. Las entradas nuevas se añaden al final de cada registro. El ID numérico de una entrada personalizada va después de todas las entradas de vanilla de su registro, así que ningún ID de vanilla se mueve, y las partidas guardadas nombran las entradas por su ID con espacio de nombres, así que un mundo conserva sus bloques y objetos personalizados cuando una actualización del plugin los numera de otra forma. Una vez cargados los plugins, los registros quedan congelados, salvo que una [recarga en vivo](reloading.md) puede añadir o actualizar ciertas entradas como se indica más abajo si el operador configuró `plugin-reload-registry-policy=reconfigure`.
 
 ## Ejemplo {#example}
 
@@ -252,6 +252,10 @@ Define `display` en un bloque o entidad con un ID de modelo de objeto como `lamp
 ### Objetos en clientes de vanilla {#items-on-vanilla-clients}
 
 La `base` de un objeto es un objeto de vanilla que no es aire, y a cada cliente se le envía un stack del objeto como un stack de su base: los componentes propios del objeto sobre los de la base, con `custom_data` que tiene `"calcite:item"` con el ID del objeto. Así el stack tiene el nombre, el tamaño de stack y los demás componentes del objeto, y se ve como su base. Un objeto sin `item_name` propio se llama por su clave de traducción, `item.<namespace>.<path>`, que un paquete de recursos puede dar, y si no por su ruta con mayúscula inicial en cada palabra: `lamps:lamp` es `Lamp`. Las recetas, el libro de recetas y los componentes que enumeran objetos, como `repairable`, dan la base donde darían el objeto. Las etiquetas de objetos dejan fuera el objeto, y sus estadísticas no se envían.
+
+**Editar un objeto registrado.** Con `reconfigure`, el mismo plugin puede volver a declarar el objeto en `on_load` con otros valores para `swings` y `breaks_blocks`. También puede añadir, cambiar o quitar estos componentes predeterminados de `minecraft` (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) y cambiar la duración de `use_cooldown`. El grupo de enfriamiento se mantiene. Todos los demás campos deben coincidir, incluidos la base, el límite de la pila, los callbacks y los datos del plugin.
+
+Las pilas existentes usan los nuevos valores predeterminados salvo para los componentes que la propia pila haya sustituido o eliminado. Por ejemplo, cambiar `item_model` actualiza la varita que un jugador ya tiene en la mano y deja intacta una varita con su propio modelo. Si los valores no son válidos o falla el cambio en los hilos de trabajo, se conserva la definición anterior.
 
 El servidor rechaza un objeto sin `base` salvo que el plugin tenga la capacidad `modded_clients`, ya que solo un cliente con un mod que añada el objeto puede mostrarlo.
 

@@ -5,7 +5,7 @@ description: Lägga till block, föremål, entitetstyper, recept och andra regis
 
 # Register
 
-En plugin lägger till poster i spelets register medan den laddas, innan världen laddas: block med sina tillstånd, föremål, entitetstyper och resten. Register går bara att lägga till i. En egen posts numeriska id kommer efter varje vanilla-post i dess register, så att inget vanilla-id flyttas, och sparningar namnger poster via id med namnrymd, så att en värld behåller sina egna block och föremål när en pluginuppdatering numrerar dem annorlunda. När pluginerna har laddats fryses registren, förutom att en [live-omladdning](reloading.md) kan lägga till andra poster än recept där operatören har satt `plugin-reload-registry-policy=reconfigure`.
+En plugin lägger till poster i spelets register medan den laddas, innan världen laddas: block med sina tillstånd, föremål, entitetstyper och resten. Nya poster läggs till sist i varje register. En egen posts numeriska id kommer efter varje vanilla-post i dess register, så att inget vanilla-id flyttas, och sparningar namnger poster via id med namnrymd, så att en värld behåller sina egna block och föremål när en pluginuppdatering numrerar dem annorlunda. När pluginerna har laddats fryses registren, förutom att en [live-omladdning](reloading.md) kan lägga till eller uppdatera vissa poster enligt beskrivningen nedan om operatören har satt `plugin-reload-registry-policy=reconfigure`.
 
 ## Exempel {#example}
 
@@ -252,6 +252,10 @@ Sätt `display` på en block- eller entitetsdefinition till ett id för en före
 ### Föremål på vanilla-klienter {#items-on-vanilla-clients}
 
 Ett föremåls `base` är ett vanilla-föremål som inte är luft, och varje klient får en stack av föremålet skickad som en stack av dess bas: föremålets egna komponenter över basens, med `custom_data` som håller `"calcite:item"` satt till föremålets id. Så stacken har föremålets namn, stackstorlek och andra komponenter, och ser ut som sin bas. Ett föremål utan eget `item_name` namnges av sin översättningsnyckel, `item.<namespace>.<path>`, som ett resurspaket kan ange, och annars av sin sökväg med versal begynnelsebokstav: `lamps:lamp` blir `Lamp`. Recept, receptboken och komponenter som listar föremål, som `repairable`, anger basen där de skulle ange föremålet. Föremålstaggar utelämnar föremålet, och dess statistik skickas inte.
+
+**Redigera ett registrerat föremål.** Med `reconfigure` kan samma plugin deklarera föremålet på nytt i `on_load` med andra värden för `swings` och `breaks_blocks`. Den kan även lägga till, ändra eller ta bort följande standardkomponenter från `minecraft` (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) och ändra varaktigheten för `use_cooldown`. Nedkylningsgruppen är fast. Övriga fält måste vara identiska, inklusive basen, stackgränsen, återanropen och pluginens data.
+
+Befintliga stackar använder de nya standardvärdena, förutom de komponenter som stacken själv har ändrat eller tagit bort. Om du till exempel ändrar `item_model` uppdateras trollstaven som en spelare redan håller i handen, medan en stav med egen modell förblir oförändrad. Vid ogiltiga standardvärden eller ett misslyckat byte i arbetstrådarna gäller den gamla definitionen fortfarande.
 
 Servern nekar ett föremål utan `base` om inte pluginen har behörigheten `modded_clients`, eftersom bara en klient med en mod som lägger till föremålet kan visa det.
 

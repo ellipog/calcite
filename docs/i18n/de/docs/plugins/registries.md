@@ -5,7 +5,7 @@ description: Beim Laden eines Plugins Blöcke, Gegenstände, Entitätstypen und 
 
 # Registries
 
-Beim Laden eines Plugins, noch vor dem Laden der Welt, kannst du den Registries des Spiels Blöcke mit ihren Zuständen, Gegenstände, Entitätstypen und weitere Einträge hinzufügen. Neue Einträge werden ausschließlich angehängt. Ihre numerischen IDs folgen auf alle Vanilla-IDs der jeweiligen Registry, sodass sich keine Vanilla-ID verschiebt. Spielstände verwenden IDs mit Namensraum. Dadurch behält eine Welt ihre eigenen Blöcke und Gegenstände auch dann, wenn ein Plugin-Update die Nummerierung ändert. Nach dem Laden der Plugins sind die Registries gesperrt. Hat der Betreiber `plugin-reload-registry-policy=reconfigure` gesetzt, kannst du beim [Neuladen im laufenden Betrieb](reloading.md) weitere Einträge hinzufügen. Rezepte sind davon ausgenommen.
+Beim Laden eines Plugins, noch vor dem Laden der Welt, kannst du den Registries des Spiels Blöcke mit ihren Zuständen, Gegenstände, Entitätstypen und weitere Einträge hinzufügen. Neue Einträge werden ausschließlich angehängt. Ihre numerischen IDs folgen auf alle Vanilla-IDs der jeweiligen Registry, sodass sich keine Vanilla-ID verschiebt. Spielstände verwenden IDs mit Namensraum. Dadurch behält eine Welt ihre eigenen Blöcke und Gegenstände auch dann, wenn ein Plugin-Update die Nummerierung ändert. Nach dem Laden der Plugins sind die Registries gesperrt. Hat der Betreiber `plugin-reload-registry-policy=reconfigure` gesetzt, kannst du beim [Neuladen im laufenden Betrieb](reloading.md) bestimmte Einträge hinzufügen oder aktualisieren, wie unten beschrieben.
 
 ## Beispiel {#example}
 
@@ -252,6 +252,10 @@ Setze `display` in der Block- oder Entitätsdefinition auf die ID eines Gegensta
 ### Gegenstände auf Vanilla-Clients {#items-on-vanilla-clients}
 
 Als `base` dient ein beliebiger Vanilla-Gegenstand außer Luft. Jeder Client erhält einen Stapel des Basisgegenstands. Dabei überschreiben die Komponenten des eigenen Gegenstands die entsprechenden Komponenten der Basis. In `custom_data` steht unter `"calcite:item"` die ID des eigenen Gegenstands. So behält der Stapel Namen, Stapelgröße und weitere Komponenten des eigenen Gegenstands, sieht aber wie die Basis aus. Ohne eigenes `item_name` erhält der Gegenstand seinen Namen über den Übersetzungsschlüssel `item.<namespace>.<path>` aus einem Ressourcenpaket. Fehlt die Übersetzung, wird der Pfad mit großem Anfangsbuchstaben verwendet. Aus `lamps:lamp` wird `Lamp`. Rezepte, das Rezeptbuch und Komponenten mit Gegenstandslisten wie `repairable` nennen stattdessen den Basisgegenstand. In Gegenstands-Tags fehlt der eigene Gegenstand. Seine Statistiken werden nicht übertragen.
+
+**Einen registrierten Gegenstand bearbeiten.** Mit `reconfigure` kann dasselbe Plugin den Gegenstand in `on_load` erneut deklarieren und dabei `swings` und `breaks_blocks` ändern. Es kann auch die folgenden Standardkomponenten aus `minecraft` hinzufügen, ändern oder entfernen (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) und die Dauer von `use_cooldown` ändern. Die Abklingzeitgruppe bleibt gleich. Alle anderen Felder müssen übereinstimmen, einschließlich Basis, Stapelgrenze, Callbacks und Plugin-Daten.
+
+Bestehende Stapel verwenden die neuen Standardwerte, außer wenn der Stapel selbst eine Komponente überschreibt oder entfernt. Eine Änderung an `item_model` aktualisiert beispielsweise den Zauberstab in der Hand eines Spielers. Ein Stab mit eigenem Modell bleibt unverändert. Bei ungültigen Standardwerten oder einem fehlgeschlagenen Wechsel der Arbeitsthreads bleibt die alte Definition erhalten.
 
 Ohne `base` lehnt der Server den Gegenstand ab, sofern das Plugin nicht die Berechtigung `modded_clients` besitzt. Nur ein Client mit einer Mod, die den Gegenstand hinzufügt, kann ihn darstellen.
 

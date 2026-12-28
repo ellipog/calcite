@@ -5,7 +5,7 @@ description: Adding blocks, items, entity types, recipes and other registry entr
 
 # Registries
 
-A plugin adds entries to the game's registries while it loads, before the world loads: blocks with their states, items, entity types and the rest. Registries are append-only. A custom entry's numeric ID comes after every vanilla entry in its registry, so no vanilla ID moves, and saves name entries by namespaced ID, so a world keeps its custom blocks and items when a plugin update numbers them differently. Once plugins have loaded, the registries are frozen, except that a [live reload](reloading.md) can add entries other than recipes where the operator set `plugin-reload-registry-policy=reconfigure`.
+A plugin adds entries to the game's registries while it loads, before the world loads: blocks with their states, items, entity types and the rest. New entries go at the end of each registry. A custom entry's numeric ID comes after every vanilla entry in its registry, so no vanilla ID moves, and saves name entries by namespaced ID, so a world keeps its custom blocks and items when a plugin update numbers them differently. Once plugins have loaded, the registries are frozen, except that a [live reload](reloading.md) can add or update certain entries as described below if the operator set `plugin-reload-registry-policy=reconfigure`.
 
 ## Example
 
@@ -252,6 +252,10 @@ Set `display` on a block or entity definition to an item model ID such as `lamps
 ### Items on vanilla clients
 
 An item's `base` is a vanilla item other than air, and every client is sent a stack of the item as a stack of its base: the item's own components over the base's, with `custom_data` holding `"calcite:item"` set to the item's ID. So the stack has the item's name, stack size and other components, and looks like its base. An item with no `item_name` of its own is named by its translation key, `item.<namespace>.<path>`, which a resource pack can give, and otherwise by its path in title case: `lamps:lamp` is `Lamp`. Recipes, the recipe book and components that list items, such as `repairable`, give the base where they would give the item. Item tags leave the item out, and its statistics aren't sent.
+
+**Editing a registered item.** With `reconfigure`, the same plugin can declare the item again in `on_load` with different `swings` and `breaks_blocks` flags. It can also add, change or remove these `minecraft` defaults (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) and change the duration of `use_cooldown`. The cooldown group stays fixed. Every other field must match, including the base, stack limit, callbacks and plugin data.
+
+Existing stacks use the new defaults unless the stack itself overrides or removes a component. For example, changing `item_model` updates a wand already in a player's hand and leaves a wand with its own model alone. Invalid defaults or a failed worker switch leave the old definition in place.
 
 The server refuses an item with no `base` unless the plugin has the `modded_clients` capability, since only a client with a mod that adds the item can show it.
 
