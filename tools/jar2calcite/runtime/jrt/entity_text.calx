@@ -1,0 +1,124 @@
+module jrt.entity_text
+
+import jrt.arrivals.{came_to, why}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{uuid_tag}
+import jrt.classes.{ABSTRACT_SKELETON, CRAFT_PLAYER, EXPERIENCE_ORB, MOB, PHANTOM, PIGLIN, ZOMBIE}
+import jrt.entities.{flag_tag, get_ticks_lived, known_as, last_info}
+import jrt.entity_host.{saved_now}
+import jrt.enums_bukkit.{constant_name}
+import jrt.kind_rest.{orb_reason}
+import jrt.outside.{Uuid}
+import jrt.players.{get_name}
+import jrt.persistence.{get_container, values_of}
+import jrt.server_more.{first_played, last_login, last_played, last_seen}
+import jrt.traits.{state_of}
+import jrt.vm.{Vm}
+import jrt.worlds.{world_ref}
+import std.nbt.{Tag}
+
+// What an entity is, as text a plugin reads: what Minecraft saves of it and what Paper has of its own there, by the
+// names Paper's answers have.
+
+/// What Paper leaves out, as it says what the entity is and not which one it is or where.
+const ELSEWHERE: str = "UUID Pos"
+// What hangs on a block says nothing of what it hangs there with either, nor a bee of where it lives. A player's has
+// two of the server's own.
+const LEFT_OUT: [(str, str); 6] = [
+    ("minecraft:bee", "hive_pos flower_pos"),
+    ("minecraft:player", "SelectedItem Calcite.Lasts"),
+    ("minecraft:item_frame", "block_pos Facing Fixed Invisible ItemRotation ItemDropChance Item"),
+    ("minecraft:glow_item_frame", "block_pos Facing Fixed Invisible ItemRotation ItemDropChance Item"),
+    ("minecraft:painting", "block_pos facing variant"),
+    ("minecraft:cushion", "block_pos color"),
+]
+
+// What the server saves only where it isn't as usual, and Paper always: the kinds that have it, and its name. Those of
+// the undead that never burn have it too.
+const USUAL: [(i32, str); 4] = [
+    (MOB, "Bukkit.Aware"), (ABSTRACT_SKELETON, "Paper.ShouldBurnInDay"), (ZOMBIE, "Paper.ShouldBurnInDay"), (PHANTOM, "Paper.ShouldBurnInDay"),
+]
+
+//@ org/bukkit/entity/Entity.getAsString()Ljava/lang/String;
+pub fn get_as_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let e = (try last_info(mut vm, this)) else return NULL
+    let who = (try known_as(mut vm, this)) else return NULL
+    let Tag.Compound(saved) = saved_now(mut vm.host, who) ?? Tag.End else return NULL
+    var out = LinkedMap<String, Tag>()
+    out.insert("id", Tag.String(e.kind.copy()))
+    let out_of_it = (LEFT_OUT.find(|h| h.0 == e.kind) ?? ("", "")).1.split(" ")
+    for (key, had) in saved {
+        if ELSEWHERE.split(" ").contains(key) or out_of_it.contains(key) { continue }
+        // How it came is among a plugin's data of ours, and has a name of its own below.
+        let kept = if key == "data" { without_ours(had) } else { had.copy() }
+        if kept != Tag.End { out.insert(key.copy(), kept) }
+    }
+    try add_papers(mut vm, this, mut out)
+    if vm.is_a(this, CRAFT_PLAYER) {
+        try add_players(mut vm, this, mut out)
+    }
+    return vm.new_text("{Tag.Compound(out)}")
+}
+
+fn without_ours(data: Tag) -> Tag {
+    let Tag.Compound(all) = data else return data.copy()
+    var out = LinkedMap<String, Tag>()
+    for (key, had) in all {
+        if not key.starts_with("calcite:") { out.insert(key.copy(), had.copy()) }
+    }
+    return if out.is_empty() { Tag.End } else { Tag.Compound(out) }
+}
+
+fn add_papers(vm: mut Vm, this: Ref, out: mut LinkedMap<String, Tag>) ! Thrown {
+    out.insert("Bukkit.updateLevel", Tag.Int(2))
+    out.insert("Spigot.ticksLived", Tag.Int(try get_ticks_lived(mut vm, this)))
+    let word = try why(mut vm, this)
+    out.insert("Paper.SpawnReason", Tag.String(word.to_upper_root()))
+    if let (world, at) = try came_to(mut vm, this) {
+        let there = world_ref(mut vm, world)
+        out.insert("Paper.Origin", at)
+        if there != NULL {
+            out.insert("Paper.OriginWorld", uuid_tag(Uuid { most: vm.peek_l(there, 0), least: vm.peek_l(there, 1) }))
+        }
+    }
+    let burns = if let seen = out.find("HasVisualFire") { seen.as_int() == some(1) } else { false }
+    if burns { out.insert("Paper.FireOverride", Tag.String("TRUE")) }
+    let container = try get_container(mut vm, this)
+    let values = try values_of(vm, container)
+    if not values.is_empty() { out.insert("BukkitValues", Tag.Compound(values)) }
+    for (kind, name) in USUAL {
+        if vm.is_a(this, kind) and not out.contains(name) { out.insert(String(name), flag_tag(true)) }
+    }
+    if let wanders = try state_of(mut vm, this, "wanders") {
+        out.insert("Paper.canWander", flag_tag(wanders.as_int() != some(0)))
+    }
+    if let most = try state_of(mut vm, this, "most_temper") {
+        out.insert("Bukkit.MaxDomestication", Tag.Int(i32.wrap(most.as_int() ?? 100)))
+    }
+    if vm.is_a(this, PIGLIN) {
+        out.insert("Bukkit.BarterList", (try state_of(mut vm, this, "barter_items")) ?? Tag.List([]))
+        out.insert("Bukkit.InterestList", (try state_of(mut vm, this, "loved_items")) ?? Tag.List([]))
+    }
+    if vm.is_a(this, EXPERIENCE_ORB) {
+        let reason = try orb_reason(mut vm, this)
+        var data = LinkedMap<String, Tag>()
+        data.insert("reason", Tag.String(try constant_name(vm, reason)))
+        out.insert("Paper.ExpData", Tag.Compound(data))
+        let worth = if let had = out.find("Value") { i32.wrap(had.as_int() ?? 0) } else { 0 }
+        out.insert("Value", Tag.Int(worth))
+    }
+}
+
+fn add_players(vm: mut Vm, this: Ref, out: mut LinkedMap<String, Tag>) ! Thrown {
+    var paper = LinkedMap<String, Tag>()
+    paper.insert("LastLogin", Tag.Long(try last_login(vm, this)))
+    paper.insert("LastSeen", Tag.Long(try last_seen(vm, this)))
+    out.insert("Paper", Tag.Compound(paper))
+    var its = LinkedMap<String, Tag>()
+
+    its.insert("firstPlayed", Tag.Long(try first_played(vm, this)))
+    its.insert("lastPlayed", Tag.Long(try last_played(vm, this)))
+    let name = try get_name(mut vm, this)
+    its.insert("lastKnownName", Tag.String(try vm.text(name)))
+    out.insert("bukkit", Tag.Compound(its))
+}
