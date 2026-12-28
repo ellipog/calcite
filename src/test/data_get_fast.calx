@@ -1,0 +1,110 @@
+/// Focused coverage for lazy /data feedback formatting and single-field entity /data reads.
+module test.data_get_fast
+
+import pack.repository.{Setup as PackSetup}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, stopped}
+import world.modes.{Difficulty, GameType}
+
+const MCMETA: str = #"{"pack":{"description":"data-get-fast","min_format":129,"max_format":129}}"#
+
+fn check_score(rig: mut Rig, holder: str, want: i32) {
+    let reply = answer(mut rig, "execute if score {holder} res matches {want}")
+    assert(reply.contains("Test passed"), "expected {holder} res == {want}: {reply}")
+}
+
+pub fn main() {
+    let base = load_vanilla_data()
+    let dir = temp_dir()!
+    let packs = join(dir.copy(), "packs")
+    let fns = join(packs.copy(), "dg/data/dg/function")
+    make_dir_all(fns.copy())!
+    write_text(join(packs.copy(), "dg/pack.mcmeta"), MCMETA)!
+    var fn_body = String()
+    for line in [
+        "execute store result score #pos_x res run data get entity @e[tag=solo,limit=1] Pos[0] 100\n",
+        "execute store result score #pos_len res run data get entity @e[tag=solo,limit=1] Pos\n",
+        "execute store result score #health res run data get entity @e[tag=solo,limit=1] Health 10\n",
+        "execute store result score #air res run data get entity @e[tag=solo,limit=1] Air\n",
+        "execute store result score #tags_len res run data get entity @e[tag=solo,limit=1] Tags\n",
+        "execute store result score #whole res run data get entity @e[tag=solo,limit=1]\n",
+        "execute store result score #storage_len res run data get storage dg:box state\n",
+        "execute store result score #storage_whole res run data get storage dg:box\n",
+        "execute store result score #rider_x res run data get entity @e[tag=rider,limit=1] Pos[0] 100\n",
+        "execute store success score #no_grav_absent res run data get entity @e[tag=solo,limit=1] NoGravity\n",
+        "execute store success score #no_grav_present res run data get entity @e[tag=floaty,limit=1] NoGravity\n",
+        "execute store result score #stand_health res run data get entity @e[tag=stand,limit=1] Health\n",
+        "execute store result score #item_health res run data get entity @e[tag=drop,limit=1] Health\n",
+        "execute store result score #orb_health res run data get entity @e[tag=xp,limit=1] Health\n",
+        "execute store result score #data_match res run data get entity @e[tag=solo,limit=1] data\{k:7\}.k\n",
+        "data modify storage dg:box state.d set value 4\n",
+        "data merge storage dg:box \{state:\{e:5\}\}\n",
+        "data remove storage dg:box state.a\n",
+        "execute store result score #storage_after res run data get storage dg:box state\n",
+    ] {
+        fn_body.push_str(line)
+    }
+    write_text(join(fns.copy(), "check_all.mcfunction"), fn_body)!
+
+    var v = base.copy()
+    v.world.packs_setup = some(PackSetup { datapacks: packs, make: false, safe: false, init: true, features: VANILLA_FEATURES, config: DataPacks { enabled: [String("vanilla")], disabled: [] } })
+    v.world.allow = some(AllowList.nothing())
+    let (made, _) = one_player(v, RsaKey.generate(1024), String("data-get-fast"), String("P0"), true)
+    var rig = made
+    var data = LevelData.new_world(String("dg"), GameType.Creative, Difficulty.Normal, false, DataPacks { enabled: [String("vanilla")], disabled: [] }, VANILLA_FEATURES)
+    data.time = i64(rig.game_time())
+    rig.server.set_level(some(data), String("dg"), String("calcite"))
+    rig.server.find_packs_at_start()
+    for c in ["reload", "datapack enable \"file/dg\"", "gamerule spawn_mobs false", "gamerule random_tick_speed 0", "scoreboard objectives add res dummy", "forceload add -16 -16 15 15"] {
+        rig.console(String(c))
+    }
+    for _ in 0..10 { rig.tick() }
+
+    // Single entity (no NoGravity), floating entity (NoGravity:1b), stand, item, orb, and a riding entity.
+    rig.console(String("summon minecraft:villager 3.25 -60 4.5 \{NoAI:1b,Health:17.5f,Air:250s,Tags:[\"solo\",\"extra\"],data:\{k:7\}\}"))
+    rig.console(String("summon minecraft:villager 5.5 -60 4.5 \{NoAI:1b,NoGravity:1b,Tags:[\"floaty\"]\}"))
+    rig.console(String("summon minecraft:armor_stand 6.5 -60 4.5 \{NoGravity:1b,Health:15.0f,Tags:[\"stand\"]\}"))
+    rig.console(String("summon minecraft:item 7.5 -60 4.5 \{NoGravity:1b,PickupDelay:32767s,Tags:[\"drop\"],Item:\{id:\"minecraft:stone\",count:1\}\}"))
+    rig.console(String("summon minecraft:experience_orb 8.5 -60 4.5 \{NoGravity:1b,Value:3s,Tags:[\"xp\"]\}"))
+    rig.console(String("summon minecraft:pig 9.75 -60 4.5 \{NoAI:1b,Tags:[\"mount\"],Passengers:[\{id:\"minecraft:villager\",NoAI:1b,Tags:[\"rider\"]\}]\}"))
+    rig.console(String("data merge storage dg:box \{state:\{a:1,b:2,c:3\}\}"))
+    rig.tick()
+
+    // Silent datapack function exercises fast-path single-field reads + skipped feedback formatting.
+    let run_reply = answer(mut rig, "function dg:check_all")
+    assert(run_reply.contains("Running function"), "function failed: {run_reply}")
+
+    check_score(mut rig, "#pos_x", 325)
+    check_score(mut rig, "#pos_len", 3)
+    check_score(mut rig, "#health", 175)
+    check_score(mut rig, "#air", 254)
+    check_score(mut rig, "#tags_len", 2)
+    check_score(mut rig, "#whole", 1)
+    check_score(mut rig, "#storage_len", 3)
+    check_score(mut rig, "#storage_whole", 1)
+    // Rider's saved Pos X must match its mount's X (9.75 -> 975), matching saved_without_id.
+    check_score(mut rig, "#rider_x", 975)
+    // Absent NoGravity fails (success 0); present NoGravity succeeds (success 1).
+    check_score(mut rig, "#no_grav_absent", 0)
+    check_score(mut rig, "#no_grav_present", 1)
+    // Armor stand Health (Float), item & orb Health fallback (Short: 5), MatchObject, silent mutations.
+    check_score(mut rig, "#stand_health", 15)
+    check_score(mut rig, "#item_health", 5)
+    check_score(mut rig, "#orb_health", 5)
+    check_score(mut rig, "#data_match", 7)
+    check_score(mut rig, "#storage_after", 4)
+
+    // Non-silent console /data get must still emit formatted feedback.
+    let console_pos = answer(mut rig, "data get entity @e[tag=solo,limit=1] Pos[0] 100")
+    assert(console_pos.contains("325"), "expected console scaled feedback: {console_pos}")
+    let console_whole = answer(mut rig, "data get storage dg:box state")
+    assert(console_whole.contains("b: 2"), "expected console storage pretty feedback: {console_whole}")
+
+    stopped(mut rig)
+    match remove_dir_all(dir) { ok => {}, err(_) => {} }
+    println("ok")
+}

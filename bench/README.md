@@ -308,6 +308,7 @@ These print their results, or write them where they're told. None is recorded in
 | [`selector_predicate_bench.calx`](../src/rig/selector_predicate_bench.calx) | `@e[predicate=...]` over 500 cows with 1 and 30 players on the server, beside `@e[type=cow]` without a predicate |
 | [`villager_gossip_bench.calx`](../src/rig/villager_gossip_bench.calx) | Server ticks in a 200-villager trading hall where each villager holds 0, 1, or 20 gossip entries |
 | [`spawn_terrain_bench.calx`](../src/rig/spawn_terrain_bench.calx) | Server ticks with parallel natural spawning active and two hoppers transferring an item inside a chunk holding 0, 256, or 1,024 full chests |
+| [`data_get_bench.calx`](../src/rig/data_get_bench.calx) | `/data get` inside datapack functions across 200 villagers (`Pos[0]` scaled, `Pos`, whole entity) and 200-entry command storage |
 | [`mob_ai_bench.calx`](../src/rig/mob_ai_bench.calx) | The tick with a field of mobs, without a plugin and with one running their AI |
 | [`player_move_bench.calx`](../src/rig/player_move_bench.calx) | Time per move with no plugin, an idle listener, a handler that reads the mover or one that lists all players |
 | [`slot_event_bench.calx`](../src/rig/slot_event_bench.calx) | Time per `player_slot_change` event with an idle listener across 10 to 200 online players |
