@@ -127,7 +127,7 @@ A list of another length, or with a number that isn't one of the block's states,
 
 ## Enchantments
 
-With `registries`, register an `Enchantment` at load time or pass its data pack fields as NBT to `registry_register(REGISTRY_ENCHANTMENT, ...)`. The server runs its `effects`. The plugin can also supply its own behavior. Here `events` and `world_write` let it award one XP point per level on each attack attempt, even if the target takes no damage.
+With `registries`, register an `Enchantment` at load time or pass its data pack fields as NBT to `registry_register(REGISTRY_ENCHANTMENT, ...)`. The server runs the vanilla `effects` it supports. Use a plugin handler to apply a custom mob effect. In this example, `events` and `world_write` let the plugin award one XP point per level on each attack attempt, even if the target takes no damage.
 
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
@@ -169,9 +169,13 @@ pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
 
 Try `/enchant @s runes:edge 2` with a sword in hand. `level_on` reads active levels, `stored_in` reads stored levels and `book` makes an enchanted book. `Levels.of` chooses the right component for an `ItemEdit`. With `Levels.set`, zero removes a level and 1 to 255 sets it directly, bypassing ordinary limits and conflicts. Use `Levels.put` before building the stack.
 
-Vanilla clients receive the entry at configuration. Add its ID to `#minecraft:in_enchanting_table` in a data pack to offer it at the table. Check `last_error` after `bad_argument`. Missing references and duplicate pack IDs stop loading when packs are bound. Saved items refer to the enchantment by name. Keep its ID stable across restarts.
+Vanilla clients receive the entry at configuration. Add its ID to `#minecraft:in_enchanting_table` in a data pack to offer it at the table. Keep the ID stable across restarts. A duplicate ID in a pack stops loading, and a reload cannot remove an enchantment.
 
-A reload that removes an enchantment is refused. If a plugin or pack is missing at startup, a known item keeps valid custom levels in `calcite:inactive_enchantments`, separate from `custom_data`. They have no effect until the saved item is read again with the definition present. `ItemEdit` and `inventory_set` preserve this field when copying a stack. Creating a replacement from scratch discards it. Back up before removing item types or switching to older servers.
+An enchantment can name plugin items, blocks, entity types, sounds and mob effects declared later. The copy sent to a vanilla client omits effects that client cannot read. If a reference is still missing when the packs load, Calcite warns and skips the affected part. From API 1.49, check `last_error` after `bad_argument` for an invalid definition. Older plugins, including those for 1.0, can still supply no bytes or any compound. Calcite keeps the readable fields, supplies defaults for the rest and warns once per affected definition.
+
+If the plugin or pack is missing at startup, a known item keeps valid custom levels in `calcite:inactive_enchantments` at the root of the stack, separate from `custom_data`. When the definition returns, reading the saved item or returning a stack from a plugin vault restores those levels through the normal codec. Removing the component explicitly takes precedence. Otherwise a current level wins over a saved one with the same ID.
+
+From API 1.49, `ItemEdit` and `inventory_set` can carry this field with a copied stack. A fresh stack omits it. For earlier API versions, Calcite hides the field in inventory reads and item event fields. It can preserve the levels when the plugin reads a stack and writes a matching edit to the same slot in the same call. Copying to another slot can lose them. Back up before removing item types or switching to an older server.
 
 ## Callbacks
 

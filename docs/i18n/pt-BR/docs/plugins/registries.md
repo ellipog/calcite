@@ -127,7 +127,7 @@ Uma lista de outro tamanho, ou com um número que não é um dos estados do bloc
 
 ## Encantamentos {#enchantments}
 
-Com `registries`, registre um `Enchantment` no carregamento ou passe os campos do data pack em NBT para `registry_register(REGISTRY_ENCHANTMENT, ...)`. O servidor executa os `effects`. Neste exemplo, o plugin também usa `events` e `world_write` para conceder um ponto de experiência por nível em cada tentativa de ataque, mesmo que o alvo não sofra dano.
+Com `registries`, registre um `Enchantment` no carregamento ou passe os campos do data pack em NBT para `registry_register(REGISTRY_ENCHANTMENT, ...)`. O servidor executa os efeitos vanilla compatíveis de `effects`. Use um manipulador do plugin para aplicar um efeito de status personalizado. Neste exemplo, o plugin também usa `events` e `world_write` para conceder um ponto de experiência por nível em cada tentativa de ataque, mesmo que o alvo não sofra dano.
 
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
@@ -169,9 +169,13 @@ pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
 
 Teste `/enchant @s runes:edge 2` com uma espada na mão. `level_on` lê os níveis ativos, `stored_in` lê os armazenados e `book` cria um livro encantado. `Levels.of` escolhe o componente de um `ItemEdit`. Em `Levels.set`, 0 remove o encantamento e de 1 a 255 define o nível sem verificar os limites normais nem os conflitos. Use `Levels.put` antes de montar a pilha.
 
-O cliente vanilla recebe a entrada na configuração. Inclua o ID em `#minecraft:in_enchanting_table` num data pack para oferecer o encantamento na mesa. Consulte `last_error` após `bad_argument`. Referências ausentes e IDs duplicados impedem o carregamento dos pacotes. Os itens salvos usam o nome do encantamento. Mantenha o ID ao reiniciar.
+O cliente vanilla recebe a entrada na configuração. Inclua o ID em `#minecraft:in_enchanting_table` num data pack para oferecer o encantamento na mesa. Mantenha o mesmo ID ao reiniciar. Um ID duplicado em um pacote impede o carregamento, e uma recarga não pode remover um encantamento.
 
-Uma recarga que remova um encantamento é recusada. Se faltar um plugin ou pacote na inicialização, um item conhecido mantém os níveis personalizados válidos em `calcite:inactive_enchantments`, separado de `custom_data`. Eles só voltam a funcionar quando o item salvo é lido novamente com a definição presente. `ItemEdit` e `inventory_set` preservam o campo ao copiar a pilha. Criar um item do zero descarta o campo. Faça um backup antes de remover tipos de item ou voltar a servidores mais antigos.
+Um encantamento pode mencionar itens, blocos, tipos de entidade, sons e efeitos de status que um plugin ainda vai registrar. O servidor omite da cópia enviada ao cliente vanilla os efeitos que ele não consegue ler. Se uma referência continuar sem destino após o carregamento dos pacotes, o Calcite emite um aviso e ignora a parte afetada. A partir da API 1.49, consulte `last_error` após `bad_argument` para identificar erros na definição. Plugins anteriores, inclusive os da versão 1.0, ainda podem enviar zero bytes ou qualquer composto NBT. O Calcite mantém os campos legíveis, usa valores padrão para os demais e emite um aviso por definição afetada.
+
+Se faltar o plugin ou o pacote na inicialização, um item conhecido mantém os níveis personalizados válidos em `calcite:inactive_enchantments`, na raiz da pilha, separado de `custom_data`. Quando a definição volta, o codec normal restaura os níveis ao ler o item salvo ou ao receber a pilha de volta do cofre de um plugin. A remoção explícita do componente tem prioridade. Caso contrário, o nível atual prevalece sobre o nível salvo com o mesmo ID.
+
+A partir da API 1.49, `ItemEdit` e `inventory_set` podem preservar o campo ao copiar uma pilha. Uma pilha nova não inclui esse campo. Para versões anteriores da API, o Calcite oculta o campo nas leituras do inventário e nos campos de item dos eventos. Ele pode manter os níveis se o plugin ler a pilha e gravar uma edição compatível no mesmo espaço durante a mesma chamada. Copiar para outro espaço pode perder os níveis. Faça um backup antes de remover tipos de item ou voltar a um servidor mais antigo.
 
 ## Callbacks {#callbacks}
 

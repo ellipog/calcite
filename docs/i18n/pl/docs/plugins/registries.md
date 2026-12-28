@@ -127,7 +127,7 @@ Lista o niewłaściwej długości lub zawierająca numer, który nie odpowiada �
 
 ## Zaklęcia {#enchantments}
 
-Z uprawnieniem `registries` zarejestruj `Enchantment` podczas ładowania lub przekaż pola paczki danych jako NBT do `registry_register(REGISTRY_ENCHANTMENT, ...)`. Serwer wykonuje `effects`. W tym przykładzie wtyczka używa też `events` i `world_write`, aby przy każdej próbie ataku przyznać jeden punkt doświadczenia za poziom, nawet jeśli cel nie odniesie obrażeń.
+Z uprawnieniem `registries` zarejestruj `Enchantment` podczas ładowania lub przekaż pola paczki danych jako NBT do `registry_register(REGISTRY_ENCHANTMENT, ...)`. Serwer wykonuje obsługiwane efekty z podstawowej gry podane w `effects`. Do nakładania własnego efektu statusu użyj procedury obsługi zdarzenia we wtyczce. W tym przykładzie wtyczka używa też `events` i `world_write`, aby przy każdej próbie ataku przyznać jeden punkt doświadczenia za poziom, nawet jeśli cel nie odniesie obrażeń.
 
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
@@ -169,9 +169,13 @@ pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
 
 Trzymając miecz, wypróbuj `/enchant @s runes:edge 2`. Funkcja `level_on` odczytuje poziomy aktywne, `stored_in` zapisane, a `book` tworzy zaklętą książkę. `Levels.of` wybiera komponent dla `ItemEdit`. W `Levels.set` wartość 0 usuwa zaklęcie, a wartości od 1 do 255 ustawiają poziom bez sprawdzania zwykłych ograniczeń i konfliktów. Wywołaj `Levels.put` przed utworzeniem stosu.
 
-Klient bez modyfikacji dostaje wpis podczas konfiguracji. Dodaj ID do `#minecraft:in_enchanting_table` w paczce danych, aby udostępnić zaklęcie na stole do zaklinania. Po błędzie `bad_argument` sprawdź `last_error`. Brakujące odwołania i powtórzone ID zatrzymują ładowanie paczek. Przedmioty zapisują nazwę zaklęcia. Zachowaj to samo ID po ponownym uruchomieniu.
+Klient bez modyfikacji dostaje wpis podczas konfiguracji. Dodaj ID do `#minecraft:in_enchanting_table` w paczce danych, aby udostępnić zaklęcie na stole do zaklinania. Zachowaj to samo ID po ponownym uruchomieniu. Powtórzone ID w paczce zatrzymuje ładowanie, a przeładowanie nie może usunąć zaklęcia.
 
-Serwer odrzuca przeładowanie usuwające zaklęcie. Jeśli przy starcie brakuje wtyczki lub paczki, znany przedmiot zachowuje poprawne poziomy niestandardowych zaklęć w `calcite:inactive_enchantments`, oddzielnie od `custom_data`. Zaczną działać po ponownym wczytaniu zapisanego przedmiotu z dostępną definicją. `ItemEdit` i `inventory_set` zachowują pole podczas kopiowania stosu. Nowy przedmiot go nie przejmuje. Przed usunięciem typu przedmiotu lub powrotem do starszej wersji serwera zrób kopię zapasową.
+Zaklęcie może wskazywać na przedmioty, bloki, typy bytów, dźwięki i efekty statusu, które wtyczka zarejestruje później. W kopii wysyłanej do klienta bez modyfikacji serwer pomija efekty, których klient nie potrafi odczytać. Jeśli po załadowaniu paczek nadal brakuje wskazanego wpisu, Calcite zgłasza ostrzeżenie i pomija odpowiednią część. Od API 1.49 przy nieprawidłowej definicji sprawdź `last_error` po błędzie `bad_argument`. Starsze wtyczki, w tym te dla wersji 1.0, nadal mogą przekazać zero bajtów lub dowolny złożony tag NBT. Calcite zachowuje pola, które da się odczytać, dla pozostałych stosuje wartości domyślne i raz ostrzega o każdej takiej definicji.
+
+Jeśli przy starcie brakuje wtyczki lub paczki, znany przedmiot zachowuje poprawne poziomy niestandardowych zaklęć w polu `calcite:inactive_enchantments` w głównym tagu stosu, oddzielnie od `custom_data`. Gdy definicja powróci, zwykły kodek przywraca poziomy przy odczycie zapisanego przedmiotu lub zwróceniu stosu ze schowka wtyczki. Jawne usunięcie komponentu ma pierwszeństwo. W pozostałych przypadkach aktualny poziom ma pierwszeństwo przed zapisanym poziomem o tym samym ID.
+
+Od API 1.49 `ItemEdit` i `inventory_set` mogą zachować pole przy kopiowaniu stosu. W nowym stosie go nie ma. W starszych wersjach API Calcite ukrywa je przy odczycie ekwipunku i w polach zdarzeń zawierających przedmioty. Może zachować poziomy, gdy wtyczka odczyta stos i w tym samym wywołaniu zapisze jego zmodyfikowaną wersję w tym samym slocie. Przy kopiowaniu do innego slotu poziomy mogą zniknąć. Przed usunięciem typów przedmiotów lub powrotem do starszej wersji serwera zrób kopię zapasową.
 
 ## Funkcje zwrotne {#callbacks}
 

@@ -11,6 +11,31 @@ import resources.identifier.{Identifier}
 /// A stack field, never a component or an entry in a plugin's custom_data.
 pub const INACTIVE: str = "calcite:inactive_enchantments"
 
+/// Item codecs can run on workers. Keep one record of missing names on the
+/// server thread, across registry reloads, without changing a stack's value.
+pub struct MissingEnchantments {
+    pub reports: Receiver<List<String>>
+    seen: Set<String> = Set<String>()
+}
+
+impl MissingEnchantments {
+    pub fn new() -> MissingEnchantments {
+        return MissingEnchantments { reports: Receiver<List<String>>() }
+    }
+
+    pub fn take_names(mut self) -> List<String> {
+        var names = List<String>()
+        while let batch = self.reports.next() {
+            for name in batch {
+                if self.seen.contains(name) { continue }
+                self.seen.insert(name.copy())
+                names.push(name.copy())
+            }
+        }
+        return names
+    }
+}
+
 /// Otherwise a merge can spread a level to an ordinary item, or lose it.
 pub fn same_inactive(a: Tag, b: Tag) -> bool {
     if let Tag.Compound(left) = a {
@@ -44,7 +69,7 @@ fn custom(row: Member) -> bool {
 
 // Current levels take precedence over an older copy. A component removal takes
 // precedence over both. Every restored entry goes through the regular stack codec.
-fn split(known: Registry, patch: List<Member>, old: List<Member>, key: str, short: str) -> (usize?, List<Member>, List<Member>)? {
+fn split(known: Registry, patch: List<Member>, old: List<Member>, key: str, short: str, copied: bool, missing: mut List<String>) -> (usize?, List<Member>, List<Member>)? {
     let at = if let pos = index(patch, key) { some(pos) } else { index(patch, short) }
     let had = index(old, key)
     if at == none and had == none { return none }
@@ -55,8 +80,9 @@ fn split(known: Registry, patch: List<Member>, old: List<Member>, key: str, shor
     if let i = at {
         let Json.Object(levels) = patch[i].value else return none
         for row in levels {
-            if custom(row) and known.id_named(row.key) == none {
+            if not copied and custom(row) and known.id_named(row.key) == none {
                 kept.push(row.copy())
+                missing.push(row.key.copy())
                 changed = true
             } else {
                 live.push(row.copy())
@@ -83,9 +109,9 @@ fn split(known: Registry, patch: List<Member>, old: List<Member>, key: str, shor
     return some((at, live, kept))
 }
 
-fn restore(known: Registry, patch: List<Member>, old: List<Member>) -> (List<Member>, Tag?)? {
-    let active = split(known, patch, old, "minecraft:enchantments", "enchantments")
-    let stored = split(known, patch, old, "minecraft:stored_enchantments", "stored_enchantments")
+fn restore(known: Registry, patch: List<Member>, old: List<Member>, copied: bool, missing: mut List<String>) -> (List<Member>, Tag?)? {
+    let active = split(known, patch, old, "minecraft:enchantments", "enchantments", copied, mut missing)
+    let stored = split(known, patch, old, "minecraft:stored_enchantments", "stored_enchantments", copied, mut missing)
     if active == none and stored == none { return none }
     var live = patch.copy()
     var waiting = List<Member>()
@@ -106,22 +132,22 @@ fn restore(known: Registry, patch: List<Member>, old: List<Member>) -> (List<Mem
 
 /// Split just the level maps. Never visit unrelated payloads or treat a lookalike
 /// field in a book, arbitrary NBT or an item made by the host as a saved stack.
-pub fn read_saved_levels(fields: List<Member>, registries: Registries) -> (Json, Tag?)? {
+pub fn read_saved_levels(fields: List<Member>, registries: Registries, copied: bool, missing: mut List<String>) -> (Json, Tag?)? {
     let at = index(fields, "components")
     let prior = index(fields, INACTIVE)
-    if at == none and prior == none { return none }
+    if (at == none or copied) and prior == none { return none }
     let found = registries.find("enchantment") else return none
     let changed = if let i = at {
         let Json.Object(parts) = fields[i].value else return none
         if let k = prior {
             let Json.Object(old) = fields[k].value else return none
-            restore(registries.synced[found], parts, old)
+            restore(registries.synced[found], parts, old, copied, mut missing)
         } else {
-            restore(registries.synced[found], parts, [])
+            restore(registries.synced[found], parts, [], copied, mut missing)
         }
     } else {
         let Json.Object(old) = fields[prior!].value else return none
-        restore(registries.synced[found], [], old)
+        restore(registries.synced[found], [], old, copied, mut missing)
     }
     let (patch, pending) = changed else return none
     var out = fields.copy()
@@ -134,13 +160,12 @@ pub fn read_saved_levels(fields: List<Member>, registries: Registries) -> (Json,
     return some((Json.Object(out), pending))
 }
 
-/// A plugin copying an item may carry an inactive level. It cannot activate it,
-/// bypass the level range or use the field for an entry already in the registry.
-pub fn copied_levels(fields: List<Member>, registries: Registries) -> Tag? ! String {
-    let at = index(fields, INACTIVE) else return none
+/// Validate the copy before restoring any levels. A vault may return an item
+/// long after the enchantment came back. Unknown active levels still fail.
+pub fn check_copied_levels(fields: List<Member>) ! String {
+    let at = index(fields, INACTIVE) else return
     let Json.Object(groups) = fields[at].value else fail String("invalid inactive enchantments")
     if groups.is_empty() { fail String("empty inactive enchantments") }
-    let found = registries.find("enchantment") else fail String("no enchantment registry")
     for group in groups {
         if group.key != "minecraft:enchantments" and group.key != "minecraft:stored_enchantments" {
             fail "invalid inactive component {group.key}"
@@ -148,10 +173,9 @@ pub fn copied_levels(fields: List<Member>, registries: Registries) -> Tag? ! Str
         let Json.Object(rows) = group.value else fail String("invalid inactive levels")
         if rows.is_empty() { fail String("empty inactive levels") }
         for row in rows {
-            if not custom(row) or registries.synced[found].id_named(row.key) != none {
+            if not custom(row) {
                 fail "invalid inactive enchantment {row.key}"
             }
         }
     }
-    return some(Tag.from_typed_json(fields[at].value))
 }

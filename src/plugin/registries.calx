@@ -28,6 +28,7 @@ import nbt.snbt.{parse as parse_snbt}
 import nbt.tag.{Accounter, Tag, read_any}
 import plugin.abi_v1.{BLOCK_CALLBACK_TICK, REGISTRY_MAP_DECORATION_TYPE, STATUS_BUDGET_EXCEEDED}
 import plugin.crafting.{DeclaredRecipes, RecipeReader}
+import plugin.escape.{clipped, escaped}
 import plugin.manifest.{reserved_namespace}
 import plugin.abi_v1.{AbiHandle, HANDLE_REGISTRY_ENTRY, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DENSITY_FUNCTION, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_GAME_EVENT, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_POTION, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, REGISTRY_STRUCTURE, REGISTRY_VILLAGER_PROFESSION, REGISTRY_ATTRIBUTE, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
 import protocol.play.{ClientboundBlockEntityData, ClientboundOpenScreen}
@@ -42,6 +43,7 @@ import registry.names.{Names}
 import registry.registries.{ItemExtensions, Registries, builtin_registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
+import server.log.{Entry as LogEntry}
 import std.bytes.{put_u32_le}
 import world.attributes.{attribute_id, attribute_id_str}
 import world.biome_palette.{BIOME_MAX_BITS, ceil_log2}
@@ -814,7 +816,8 @@ impl PluginRegistries {
         try self.install_items(mut r)
         self.bind_tags(mut r)
         if self.has_synced() {
-            try self.install_synced(mut r)
+            var logs = List<LogEntry>()
+            try self.install_synced(mut r, mut logs)
         }
         let bound = try bind_item_views(r)
         return Shared(bound)
@@ -823,6 +826,11 @@ impl PluginRegistries {
     /// Install new items before reading any enchantment that names one, then check the
     /// items' defaults with all the new entries in place.
     pub fn append_items(self, installed: Shared<Registries>, previous: PluginRegistries) -> Shared<Registries> ! String {
+        var logs = List<LogEntry>()
+        return try self.append_items_report(installed, previous, mut logs)
+    }
+
+    pub fn append_items_report(self, installed: Shared<Registries>, previous: PluginRegistries, logs: mut List<LogEntry>) -> Shared<Registries> ! String {
         if self.custom_count(REGISTRY_ENCHANTMENT) < previous.custom_count(REGISTRY_ENCHANTMENT) {
             fail String("registry reload would remove an enchantment")
         }
@@ -831,11 +839,11 @@ impl PluginRegistries {
         var r = installed.value.copy()
         self.bind_tags(mut r)
         if items == self.custom_count(REGISTRY_ITEM) and components == self.custom_count(REGISTRY_DATA_COMPONENT_TYPE) and previous.custom_count(REGISTRY_BLOCK) == self.custom_count(REGISTRY_BLOCK) and previous.custom_count(REGISTRY_RECIPE_SERIALIZER) == self.custom_count(REGISTRY_RECIPE_SERIALIZER) {
-            return try self.append_synced(Shared(r))
+            return try self.append_synced_report(Shared(r), mut logs)
         }
         let extensions = if let previous_extensions = r.item_extensions { previous_extensions.value.copy() } else { ItemExtensions() }
         try self.extend_items(mut r, extensions, items, components)
-        let synced = try self.append_synced(Shared(r))
+        let synced = try self.append_synced_report(Shared(r), mut logs)
         let bound = try bind_item_views(synced.value.copy())
         return Shared(bound)
     }
@@ -862,7 +870,7 @@ impl PluginRegistries {
 
     /// Frozen holder codecs see the same pack prefix and plugin suffix as configuration.
     /// Registry retagging preserves these lookups across reloads.
-    pub fn install_synced(self, packs: mut Registries) ! String {
+    pub fn install_synced(self, packs: mut Registries, logs: mut List<LogEntry>) ! String {
         for key in 0..REGISTRY_COUNT {
             if self.custom_count(key) == 0 {
                 continue
@@ -872,15 +880,16 @@ impl PluginRegistries {
                 continue
             }
             let at = packs.find(name) else fail "missing synchronized registry {name}"
-            if key == REGISTRY_ENCHANTMENT {
-                try self.install_enchantments(mut packs, at)
-                continue
-            }
+            if key == REGISTRY_ENCHANTMENT { continue }
             var names = List<String>()
             for entry in self.entries[usize(key)] {
                 names.push(entry.name.copy())
             }
             try packs.synced[at].bind_network_tail(names)
+        }
+        // An enchantment may name a plugin's damage type, which comes later in ABI order.
+        if self.custom_count(REGISTRY_ENCHANTMENT) > 0 {
+            try self.install_enchantments(mut packs, mut logs)
         }
     }
 
@@ -906,17 +915,25 @@ impl PluginRegistries {
     }
 
     // Reads the enchantments `name_enchantments` named that `packs` has no contents of yet.
-    fn install_enchantments(self, packs: mut Registries, at: usize) ! String {
+    fn install_enchantments(self, packs: mut Registries, logs: mut List<LogEntry>) ! String {
+        let at = packs.find("enchantment") else fail String("missing synchronized registry enchantment")
         try self.name_enchantments(mut packs.synced[at])
         let first = packs.synced[at].entries.len() - packs.synced[at].added
         while packs.synced[at].contents.len() < first { packs.synced[at].contents.push([]) }
         if packs.synced[at].contents.len() == packs.synced[at].entries.len() { return }
-        let reader = EnchantmentReader.of(packs)
+        var custom_builtins = false
+        for key in 0..REGISTRY_COUNT {
+            if key != REGISTRY_ITEM and key != REGISTRY_DATA_COMPONENT_TYPE and self.custom_count(key) != 0 and registry_name(key).1 == 0 {
+                custom_builtins = true
+                break
+            }
+        }
+        var reader = EnchantmentReader.of(packs)
         for i in packs.synced[at].contents.len()..packs.synced[at].entries.len() {
             let e = self.entries[usize(REGISTRY_ENCHANTMENT)][i - first].copy()
-            let read = match reader.read(e.definition) {
-                ok(r) => r,
-                err(message) => fail "the plugin enchantment {e.name} can't be read: {message}",
+            let (read, warning) = try reader.installed(e.name, e.definition, custom_builtins)
+            if let message = warning {
+                logs.push(LogEntry.warn("Using defaults for unreadable parts of plugin enchantment {clipped(e.name)}: {escaped(clipped(message))}"))
             }
             packs.synced[at].contents.push(read.contents.copy())
             if read.full.is_empty() { continue }
@@ -931,11 +948,20 @@ impl PluginRegistries {
             return packs.copy()
         }
         var r = packs.value.copy()
-        try self.install_synced(mut r)
+        self.bind_tags(mut r)
+        var logs = List<LogEntry>()
+        try self.install_synced(mut r, mut logs)
         return Shared(r)
     }
 
     pub fn append_synced(self, installed: Shared<Registries>) -> Shared<Registries> ! String {
+        var logs = List<LogEntry>()
+        var r = installed.value.copy()
+        self.bind_tags(mut r)
+        return try self.append_synced_report(Shared(r), mut logs)
+    }
+
+    fn append_synced_report(self, installed: Shared<Registries>, logs: mut List<LogEntry>) -> Shared<Registries> ! String {
         if not self.has_synced() { return installed.copy() }
         var r = installed.value.copy()
         for key in 0..REGISTRY_COUNT {
@@ -943,10 +969,7 @@ impl PluginRegistries {
             let (name, group) = registry_name(key)
             if group != 1 { continue }
             let at = r.find(name) else fail "missing synchronized registry {name}"
-            if key == REGISTRY_ENCHANTMENT {
-                try self.install_enchantments(mut r, at)
-                continue
-            }
+            if key == REGISTRY_ENCHANTMENT { continue }
             for e in self.entries[usize(key)] {
                 let index = usize(e.id)
                 if index < r.synced[at].entries.len() {
@@ -970,6 +993,9 @@ impl PluginRegistries {
                 r.synced[at].full.push(bytes)
             }
             try r.synced[at].bind_network_tail([])
+        }
+        if self.custom_count(REGISTRY_ENCHANTMENT) > 0 {
+            try self.install_enchantments(mut r, mut logs)
         }
         return Shared(r)
     }
@@ -1389,8 +1415,9 @@ impl PluginRegistries {
     /// than the server has it, and a block whose `shown` isn't a vanilla state is refused always.
     /// A name in `minecraft` or `calcite`, or one of `vanilla`'s entries, is refused: world loading
     /// and lookups by name take each name to be one entry. With `vanilla`, an enchantment that
-    /// the server couldn't read is refused too.
-    pub fn register_budgeted(mut self, plugin: u32, namespace: String, registry: u32, name: String, definition: List<u8>, left: mut usize, vanilla: Shared<Registries>?, modded: bool = true) -> (i32, AbiHandle) {
+    /// the server couldn't read is refused too, except for older plugins which could register
+    /// any compound. Their definitions are checked when the packs have supplied all the names.
+    pub fn register_budgeted(mut self, plugin: u32, namespace: String, registry: u32, name: String, definition: List<u8>, left: mut usize, vanilla: Shared<Registries>?, modded: bool = true, legacy_enchantments: bool = false) -> (i32, AbiHandle) {
         if self.frozen or self.reload_entries != none {
             if self.reload_entries != none {
                 let full = if name.find(":") == none { "{namespace}:{name}" } else { name.copy() }
@@ -1444,7 +1471,7 @@ impl PluginRegistries {
         if registry == REGISTRY_FLUID and self.entries[usize(registry)].len() >= MAX_FLUIDS {
             return self.failed(STATUS_BAD_ARGUMENT, "there's room for {MAX_FLUIDS} custom fluids, all plugins' together, and {key} is one more")
         }
-        if registry == REGISTRY_ENCHANTMENT {
+        if registry == REGISTRY_ENCHANTMENT and not legacy_enchantments {
             if let v = vanilla {
                 if let err(e) = self.reader_of(v).value.read(tag) {
                     return self.failed(STATUS_BAD_ARGUMENT, "{key}'s definition: {e}")

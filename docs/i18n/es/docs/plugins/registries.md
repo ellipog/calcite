@@ -127,7 +127,7 @@ Una lista de otra longitud, o con un número que no es uno de los estados del bl
 
 ## Encantamientos {#enchantments}
 
-Con `registries`, registra un `Enchantment` al cargar el plugin o pasa sus campos de paquete de datos en NBT a `registry_register(REGISTRY_ENCHANTMENT, ...)`. El servidor ejecuta sus `effects`. Aquí el plugin también usa `events` y `world_write` para dar un punto de experiencia por nivel en cada intento de ataque, aunque el objetivo no sufra daño.
+Con `registries`, registra un `Enchantment` al cargar el plugin o pasa sus campos de paquete de datos en NBT a `registry_register(REGISTRY_ENCHANTMENT, ...)`. El servidor ejecuta los `effects` de vanilla que admite. Para aplicar un efecto de estado personalizado, usa un controlador del plugin. Aquí el plugin también usa `events` y `world_write` para dar un punto de experiencia por nivel en cada intento de ataque, aunque el objetivo no sufra daño.
 
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
@@ -169,9 +169,13 @@ pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
 
 Prueba `/enchant @s runes:edge 2` con una espada en la mano. `level_on` lee los niveles activos, `stored_in` los almacenados y `book` crea un libro encantado. `Levels.of` elige el componente de un `ItemEdit`. Con `Levels.set`, 0 elimina el encantamiento y de 1 a 255 fija el nivel sin comprobar los límites normales ni los conflictos. Usa `Levels.put` antes de crear la pila.
 
-Los clientes de vanilla reciben la entrada al configurarse. Añade su ID a `#minecraft:in_enchanting_table` en un paquete de datos para que aparezca en la mesa. Consulta `last_error` tras `bad_argument`. Las referencias ausentes y los ID duplicados impiden cargar los paquetes. Los objetos guardan el nombre del encantamiento. Conserva su ID entre reinicios.
+Los clientes de vanilla reciben la entrada al configurarse. Añade su ID a `#minecraft:in_enchanting_table` en un paquete de datos para que aparezca en la mesa. Conserva el ID entre reinicios. Un ID duplicado en un paquete impide la carga y una recarga no puede eliminar un encantamiento.
 
-Se rechaza una recarga que quite un encantamiento. Si al arrancar falta un plugin o paquete, un objeto conocido conserva los niveles personalizados válidos en `calcite:inactive_enchantments`, aparte de `custom_data`. No actúan hasta que se vuelva a leer el objeto guardado con la definición disponible. `ItemEdit` e `inventory_set` conservan el campo al copiar la pila. Crear un objeto nuevo lo descarta. Haz una copia de seguridad antes de quitar tipos de objeto o volver a servidores más antiguos.
+Un encantamiento puede hacer referencia a objetos, bloques, tipos de entidad, sonidos y efectos de estado que los plugins registren más tarde. El servidor omite en la copia para el cliente de vanilla los efectos que este no puede leer. Si al cargar los paquetes aún falta una referencia, Calcite avisa y omite la parte afectada. A partir de la API 1.49, consulta `last_error` tras `bad_argument` si la definición no es válida. Los plugins anteriores, incluidos los de la versión 1.0, pueden seguir enviando cero bytes o cualquier compuesto. Calcite conserva los campos legibles, usa valores predeterminados para el resto y avisa una vez por cada definición afectada.
+
+Si al arrancar falta el plugin o paquete, un objeto conocido conserva los niveles personalizados válidos en `calcite:inactive_enchantments`, en la raíz de la pila, aparte de `custom_data`. Cuando vuelve a estar disponible la definición, el códec habitual restaura los niveles al leer el objeto guardado o recuperar una pila del almacén de un plugin. La eliminación explícita del componente tiene prioridad. En los demás casos, el nivel actual prevalece sobre el guardado con el mismo ID.
+
+A partir de la API 1.49, `ItemEdit` e `inventory_set` pueden conservar el campo al copiar una pila. Una pila nueva lo omite. Para versiones anteriores de la API, Calcite oculta el campo en las lecturas de inventario y en los campos de objeto de los eventos. Puede conservar los niveles si el plugin lee una pila y en la misma llamada escribe una modificación compatible en la misma casilla. Al copiarla a otra casilla se pueden perder. Haz una copia de seguridad antes de quitar tipos de objeto o volver a un servidor más antiguo.
 
 ## Callbacks {#callbacks}
 

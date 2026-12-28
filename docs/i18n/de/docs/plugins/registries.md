@@ -127,7 +127,7 @@ Eine falsche Listenlänge oder ungültige Zustandsnummer führt zu `bad_argument
 
 ## Verzauberungen {#enchantments}
 
-Mit `registries` registrierst du beim Laden ein `Enchantment` oder übergibst die Felder des Datenpakets als NBT an `registry_register(REGISTRY_ENCHANTMENT, ...)`. Der Server führt die `effects` aus. Hier vergibt das Plugin mit `events` und `world_write` außerdem bei jedem Angriffsversuch einen Erfahrungspunkt je Stufe, auch wenn das Ziel keinen Schaden nimmt.
+Mit `registries` registrierst du beim Laden ein `Enchantment` oder übergibst die Felder des Datenpakets als NBT an `registry_register(REGISTRY_ENCHANTMENT, ...)`. Aus `effects` übernimmt der Server die Vanilla-Effekte, die er unterstützt. Wende eigene Statuseffekte in einem Plugin-Handler an. Hier vergibt das Plugin mit `events` und `world_write` außerdem bei jedem Angriffsversuch einen Erfahrungspunkt je Stufe, auch wenn das Ziel keinen Schaden nimmt.
 
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
@@ -169,9 +169,13 @@ pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
 
 Probiere mit einem Schwert in der Hand `/enchant @s runes:edge 2` aus. `level_on` liest aktive Stufen, `stored_in` gespeicherte Stufen und `book` erstellt ein verzaubertes Buch. `Levels.of` wählt die Komponente für ein `ItemEdit`. Bei `Levels.set` entfernt 0 die Verzauberung. Werte von 1 bis 255 setzen die Stufe ohne Prüfung der üblichen Grenzen und Konflikte. Rufe vor dem Erstellen des Stapels `Levels.put` auf.
 
-Vanilla-Clients erhalten den Eintrag bei der Konfiguration. Ergänze die ID in einem Datenpaket im Tag `#minecraft:in_enchanting_table`, damit die Verzauberung am Zaubertisch angeboten wird. Prüfe nach `bad_argument` den Text von `last_error`. Fehlende Verweise oder doppelte IDs stoppen das Laden der Pakete. Gegenstände speichern den Namen der Verzauberung. Behalte die ID beim Neustart bei.
+Vanilla-Clients erhalten den Eintrag bei der Konfiguration. Ergänze die ID in einem Datenpaket im Tag `#minecraft:in_enchanting_table`, damit die Verzauberung am Zaubertisch angeboten wird. Verwende nach einem Neustart dieselbe ID. Eine doppelte ID in einem Paket verhindert das Laden. Beim Neuladen darf keine Verzauberung entfallen.
 
-Der Server lehnt das Entfernen einer Verzauberung beim Neuladen ab. Fehlt beim Start ein Plugin oder Datenpaket, behält ein bekannter Gegenstand gültige eigene Stufen in `calcite:inactive_enchantments`, getrennt von `custom_data`. Sie wirken wieder, sobald der gespeicherte Gegenstand mit der verfügbaren Definition gelesen wird. `ItemEdit` und `inventory_set` erhalten das Feld beim Kopieren des Stapels. Ein neu erstellter Gegenstand übernimmt es nicht. Erstelle vor dem Entfernen von Gegenstandstypen oder dem Wechsel auf ältere Server eine Sicherung.
+Eine Verzauberung kann Gegenstände, Blöcke, Entitätstypen, Geräusche und Statuseffekte von Plugins benennen, die erst später registriert werden. In der Kopie für Vanilla-Clients lässt der Server Effekte weg, die der Client nicht lesen kann. Fehlt ein Verweisziel nach dem Laden der Pakete weiterhin, warnt Calcite und überspringt den betroffenen Teil. Prüfe ab API 1.49 bei einer ungültigen Definition nach `bad_argument` den Text von `last_error`. Ältere Plugins bis zurück zu 1.0 dürfen weiter null Bytes oder ein beliebiges Compound übergeben. Calcite übernimmt die lesbaren Felder, setzt für den Rest Standardwerte ein und warnt einmal pro betroffener Definition.
+
+Fehlt beim Start das Plugin oder Paket, behält ein bekannter Gegenstand gültige eigene Stufen im Feld `calcite:inactive_enchantments` an der Wurzel des Stapels, getrennt von `custom_data`. Sobald die Definition wieder vorliegt, stellt der normale Codec diese Stufen beim Lesen des gespeicherten Gegenstands oder bei der Rückgabe aus einem Plugin-Speicher wieder her. Das ausdrückliche Entfernen der Komponente hat Vorrang. Sonst gilt bei derselben ID die aktuelle Stufe vor der gespeicherten.
+
+Ab API 1.49 können `ItemEdit` und `inventory_set` das Feld beim Kopieren des Stapels übernehmen. Ein neuer Stapel enthält es nicht. Bei älteren API-Versionen verbirgt Calcite das Feld beim Lesen des Inventars und in Gegenstandsfeldern von Ereignissen. Liest das Plugin einen Stapel und schreibt im selben Aufruf eine passende Änderung in denselben Platz zurück, kann Calcite die Stufen erhalten. Beim Kopieren in einen anderen Platz können sie verloren gehen. Erstelle vor dem Entfernen von Gegenstandstypen oder dem Wechsel auf einen älteren Server eine Sicherung.
 
 ## Callbacks {#callbacks}
 

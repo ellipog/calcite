@@ -16,7 +16,7 @@ import hash.ops.{hash_bool, hash_list, hash_map, hash_string, hash_tag}
 import json.gson.{JsonWriter, int_value, long_value}
 import json.tree.{Json, Member}
 import nbt.tag.{Tag, is_hidden, typed_number}
-import registry.pending_enchantments.{INACTIVE, copied_levels, read_saved_levels}
+import registry.pending_enchantments.{INACTIVE, check_copied_levels, read_saved_levels}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
@@ -209,6 +209,14 @@ pub enum HolderKind {
     ByName
 }
 
+/// At plugin load a built-in registry can still gain new entries. A vanilla client
+/// knows only entries with a network ID, even once the server can use all of them.
+pub enum PluginHolders {
+    Pending
+    Bound
+    Vanilla
+}
+
 /// A codec, and what's done with what it reads.
 pub struct Then {
     pub of: usize
@@ -385,8 +393,9 @@ pub struct Refs {
     pub syncing: bool = false
     /// Only the world's item reader may recover inactive enchantments.
     pub saved_items: bool = false
-    /// A plugin can copy validated inactive levels but cannot activate them.
+    /// A copied level that exists again goes through the active component codec.
     pub copied_items: bool = false
+    pub missing_levels: List<String> = []
     pub needs_order: bool = false
     pub values: List<(usize, Identifier)>
     pub tags: List<(usize, Identifier)>
@@ -482,8 +491,8 @@ pub struct Codecs {
     /// does when it has no data-pack registries: an entry of a registry that isn't there fails
     /// as it's read, rather than keeping its ID for a registry the caller doesn't model.
     pub empty_access: bool = false
-    /// An enchantment may name a plugin's item before that item has been registered.
-    pub items_later: bool = false
+    /// Which plugin entries an enchantment can name at this stage of loading.
+    pub plugin_holders: PluginHolders = PluginHolders.Bound
     /// The registries the codecs read against, where they're the item codecs', which a text
     /// component's JSON written inside a codec, `flatRestrictedCodec`'s, writes an item's
     /// components and a dialog with, `RegistryOps.withParent(JsonOps.INSTANCE)` (CAL-1152).
@@ -1153,14 +1162,11 @@ impl Codecs {
     // puts them together, and there's a partial value only if every required field has one: an
     // optional field always has one.
     fn read_fields(self, fields: List<Field>, value: Json, members: List<Member>, r: Registries, refs: mut Refs, out: mut JavaHashMap<String, Tag>) -> Read {
-        if refs.copied_items and not fields.is_empty() and fields[0].stack {
-            match copied_levels(members, r) {
-                ok(some(levels)) => out.insert(String(INACTIVE), levels.copy()),
-                ok(none) => {},
-                err(message) => return Read.bad(message),
+        if (refs.copied_items or refs.saved_items) and not fields.is_empty() and fields[0].stack {
+            if refs.copied_items {
+                if let err(message) = check_copied_levels(members) { return Read.bad(message) }
             }
-        } else if refs.saved_items and not fields.is_empty() and fields[0].stack {
-            if let (live, pending) = read_saved_levels(members, r) {
+            if let (live, pending) = read_saved_levels(members, r, refs.copied_items, mut refs.missing_levels) {
                 let Json.Object(ready) = live else return Read.bad(self.not_map(live))
                 if let levels = pending { out.insert(String(INACTIVE), levels.copy()) }
                 return self.read_members(fields, live, ready, r, mut refs, mut out)
@@ -1419,11 +1425,10 @@ impl Codecs {
                 return Read.bad("Can't access registry {h.registry}")
             },
         }
-        let found = known(r.builtin[b], h, key)
-        if self.items_later and h.registry == "minecraft:item" and key.namespace != "minecraft" and not found.is_ok() {
+        if self.plugin_holders == PluginHolders.Pending and key.namespace != "minecraft" and key.namespace != "calcite" {
             return Read.ok(Tag.Str(key.to_string()))
         }
-        return found
+        return known(r.builtin[b], h, key, self.plugin_holders != PluginHolders.Vanilla)
     }
 
     // A map whose keys pick their values' codecs, as `DispatchedMapCodec` reads one: each entry
@@ -1602,7 +1607,7 @@ impl Codecs {
                 }
                 return hash_list(hashes)
             },
-            Codec.Record(_) => return self.hash_fields(at, value, r),
+            Codec.Record(fields) => return self.hash_fields(at, value, r, not fields.is_empty() and fields[0].stack),
             Codec.Dispatch(_) => return self.hash_fields(at, value, r),
             Codec.Matcher(_) => return self.hash_fields(at, value, r),
             Codec.Either(first, second) => {
@@ -1691,12 +1696,13 @@ impl Codecs {
     // A record's fields, or a dispatched kind's, as a map: each key a string, each value hashed
     // with its field's codec, but what only Calcite's memory holds, `is_hidden`, as a fireworks'
     // flight a client sent (CAL-884).
-    fn hash_fields(self, at: usize, value: Tag, r: Registries) -> u32 {
+    fn hash_fields(self, at: usize, value: Tag, r: Registries, stack: bool = false) -> u32 {
         let Tag.Compound(m) = value else return hash_tag(value)
         var entries = List<(u32, u32)>()
         entries.reserve(m.len())
         for (k, v) in m {
-            if is_hidden(k, v) {
+            // Nested stacks keep levels the client never sees. The same key in custom data counts.
+            if is_hidden(k, v) or (k == INACTIVE and (stack or self.is_named(at, "item stack with slot record"))) {
                 continue
             }
             let h = match self.field_codec(at, k, m) {
@@ -2092,8 +2098,8 @@ pub fn after(before: own String?, next: own Read) -> Read {
 }
 
 // The entry `key` of `registry`, which `h` reads, or the error for one that isn't there.
-fn known(registry: Registry, h: HolderCodec, key: Identifier) -> Read {
-    if registry.network_id(key) == none and registry.tagged_id(key) == none {
+fn known(registry: Registry, h: HolderCodec, key: Identifier, plugins: bool = true) -> Read {
+    if registry.network_id(key) == none and (not plugins or registry.tagged_id(key) == none) {
         if h.kind == HolderKind.ByName {
             return Read.bad("Unknown registry key in ResourceKey[minecraft:root / {h.registry}]: {key.to_string()}")
         }
