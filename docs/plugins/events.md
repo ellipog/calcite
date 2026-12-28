@@ -346,7 +346,7 @@ It fires after Curse of Vanishing items are gone and before anything drops. `dro
 | `"item_pickup_committed"` | no | `player`, `record` |
 | `"world_restore_result"` | no | `request`, `world`, `record` |
 | `"item_consumed"` | yes | `player`, `item` |
-| `"inventory_click"` | yes | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `view`?, `reserved_by`?, `loot_prepare`?, `loot_action`*? |
+| `"inventory_click"` | yes | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `reserved_view`?, `reserved_by`?, `loot_prepare`?, `loot_approve`*? |
 | `"recipe_book_place"` | yes | `player`, `inventory`, `recipe`, `all` |
 | `"virtual_menu"` | no | `uuid`, `view`, `key`, `phase`, `size`, `player`?, `slot`?, `button`?, `action`?, `carried`?, `inventory`? |
 | `"container_open"` | yes | `player`, `pos`?, `inventory`, `reserved_by`?, `loot_action`*?, `loot_result`? |
@@ -481,17 +481,23 @@ capabilities = ["events", "virtual", "world_write", "persistence", "reserved_loo
 reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraft:chests/"]
 ```
 
-The reservation covers matching chests and barrels with no stored stacks. Hoppers and hopper minecarts cannot move items in or out. A double chest with only one matching half stays shared when both halves are loaded. Conflicting owners keep the container closed.
+The reservation covers matching chests and barrels with no stored stacks. Hoppers and hopper minecarts cannot move items in or out. If both halves of a double chest are loaded and only one matches, the chest stays shared. At load time, Calcite warns if two plugins claim overlapping loot table directories for the same block type or the owner has no `"container_open"` handler able to approve an open. A handler at `Observe` priority can only watch. In either case, the affected containers stay closed.
 
-For a reserved block, `"container_open"` includes `pos` and the owner’s ID in `reserved_by`. All handlers see an empty, read-only inventory before any roll. Only the owner can set `loot_action` to 1 to resume a saved view or 2 to roll for this player. A veto or missing approval stops the open. Only the owner gets a second call with `loot_result` and a read-only inventory, empty for 1 or filled from the table for 2. The block keeps its table. Open a tracked virtual menu in a player task. Other plugins can still veto opening the virtual menu. That `"container_open"` omits `pos` and needs no `loot_action`.
+**Protect the block.** Breaking or blowing up a reserved chest or barrel drops none of its loot and removes its loot table for everyone. Cancel `"block_break"` where possible. To veto removal before it happens, use `"player_break_check"` with `protect_mining`. In `"explosion"`, remove the block from `blocks` without changing `power`.
 
-By default, all the owner’s tracked virtual menus that only allow withdrawals (`take` nonzero, `put` zero) use this check. To limit it to the key `7` passed to `inventory_track_virtual`, set `reserved_loot_view = 7` at the top level of `plugin.toml`.
+Since API 1.44, `"container_open"` for a reserved block includes `pos` and the owner's ID in `reserved_by`. All handlers see an empty, read-only inventory. Only the owner can set `loot_action`. Choose `LOOT_ACTION_RESUME` (1) to reuse a saved view or `LOOT_ACTION_ROLL` (2) to roll loot for this player. Set `LOOT_ACTION_NONE` (0) to withdraw the request.
 
-On `"inventory_click"`, check `view` and `reserved_by`. Set `loot_action` to 1 on both calls. The second comes only to the owner with `loot_prepare = 1` after the other handlers allow the click. Record a pending withdrawal before approving that call. Save the actual slots from the matching `"virtual_menu"` notification before allowing another withdrawal.
+Both `loot_action` and `loot_result` use the `LootAction` enum. Only the owner gets a second call, with the approved action in `loot_result`. Its read-only inventory is empty for a saved view or contains the new loot. The block keeps its table. Open a tracked virtual menu in a player task. Other plugins can still veto that menu's `"container_open"`, which omits `pos` and needs no `loot_action`.
+
+By default, the withdrawal check covers all the owner's tracked take-only menus (`take` nonzero, `put` zero). To limit it to particular keys passed to `inventory_track_virtual`, set `reserved_loot_view = 7` or `reserved_loot_view = [7, 9]` at the top level of `plugin.toml`. You can specify 1 to 32 nonnegative integer keys.
+
+For these menus, check `reserved_by` and `reserved_view` in `"inventory_click"` (API 1.44). Only the owner can approve the click. It must set `loot_approve = true` on both calls. After the other checks pass, the owner alone gets the second call with `loot_prepare = true`. Record a pending withdrawal before approving that call. To withdraw approval on either call, set `loot_approve = false` before returning. Save the actual slot contents from the matching `"virtual_menu"` notification before allowing another withdrawal.
+
+For reserved opens and clicks, any error from a handler that can veto the action counts as a veto. Missing approval also stops the action.
 
 On busy ticks, Calcite can defer reserved opens and clicks, along with the owner's one-shot player tasks. Queued actions stay in order for each connection.
 
-Set `local_inventory_events = true` in `plugin.toml` only if `container_open`, `inventory_click` and `virtual_menu` can work with just the acting player in the player list. For a broadcast, every enabled plugin must opt in.
+Set `inventory_events_actor_only = true` in `plugin.toml` only if `container_open`, `inventory_click` and `virtual_menu` can work with just the acting player in the player list. A broadcast uses the shorter list only if every enabled plugin listening to that event opts in.
 
 `"container_close"` fires once when an open menu closes or is replaced, including virtual menus. On disconnect it runs before `"player_quit"`. The read-only `inventory` snapshot contains just the container slots as the menu closed. It expires when the handler returns. You can't cancel the close or open a virtual menu from this handler. A refused open and closing the player's own inventory don't fire it.
 

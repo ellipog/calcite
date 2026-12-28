@@ -597,6 +597,16 @@ Eine Blockseite.
 | `west` | 4 | -X. |
 | `east` | 5 | +X. |
 
+### LootAction
+
+Was das Plugin, das den Behälter reserviert hat, beim Öffnen anfordert.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `none` | 0 | Öffnen ablehnen oder eine frühere Anforderung zurücknehmen. |
+| `resume` | 1 | Die gespeicherte Ansicht ohne erneutes Auswürfeln der Beute fortsetzen. |
+| `roll` | 2 | Die Beute für diesen Spieler auswürfeln. |
+
 ### ClickAction
 
 Wirkung eines Inventarklicks gemäß den Klicktypen von Vanilla.

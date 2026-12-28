@@ -346,7 +346,7 @@ O evento dispara depois que os itens com Maldição do Desaparecimento somem e a
 | `"item_pickup_committed"` | não | `player`, `record` |
 | `"world_restore_result"` | não | `request`, `world`, `record` |
 | `"item_consumed"` | sim | `player`, `item` |
-| `"inventory_click"` | sim | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `view`?, `reserved_by`?, `loot_prepare`?, `loot_action`*? |
+| `"inventory_click"` | sim | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `reserved_view`?, `reserved_by`?, `loot_prepare`?, `loot_approve`*? |
 | `"recipe_book_place"` | sim | `player`, `inventory`, `recipe`, `all` |
 | `"virtual_menu"` | não | `uuid`, `view`, `key`, `phase`, `size`, `player`?, `slot`?, `button`?, `action`?, `carried`?, `inventory`? |
 | `"container_open"` | sim | `player`, `pos`?, `inventory`, `reserved_by`?, `loot_action`*?, `loot_result`? |
@@ -481,17 +481,23 @@ capabilities = ["events", "virtual", "world_write", "persistence", "reserved_loo
 reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraft:chests/"]
 ```
 
-A reserva vale para baús e barris que correspondam à regra e não tenham itens armazenados. Funis e carrinhos de mina com funil não podem inserir nem retirar itens. Se as duas metades de um baú duplo estiverem carregadas e só uma corresponder à regra, o baú continua compartilhado. Se houver mais de um proprietário, o contêiner permanece fechado.
+A reserva vale para baús e barris que correspondam à regra e não tenham itens armazenados. Funis e carrinhos de mina com funil não podem inserir nem retirar itens. Se as duas metades de um baú duplo estiverem carregadas e só uma corresponder à regra, o baú continua compartilhado. Ao carregar os plugins, o Calcite avisa se dois deles reservam diretórios de tabelas de saque que se sobrepõem para o mesmo tipo de bloco ou se o proprietário não tem um handler de `"container_open"` que possa aprovar a abertura. Um handler com prioridade `Observe` só pode observar. Nos dois casos, os contêineres afetados permanecem fechados.
 
-Para um bloco reservado, `"container_open"` inclui `pos` e o ID do proprietário em `reserved_by`. Antes do sorteio, todos os handlers recebem um inventário vazio e somente leitura. Só o proprietário pode definir `loot_action` como 1 para restaurar uma visualização salva ou 2 para sortear o saque desse jogador. Um veto ou a falta de aprovação impede a abertura. Só o proprietário recebe a segunda chamada com `loot_result` e um inventário somente leitura. Com 1, ele vem vazio. Com 2, traz os itens sorteados na tabela. O bloco mantém a tabela. Abra um menu virtual rastreado em uma tarefa do jogador. Outros plugins ainda podem vetar a abertura do menu virtual. Essa chamada de `"container_open"` omite `pos` e dispensa `loot_action`.
+**Proteja o bloco.** Se um jogador quebrar um baú ou barril reservado ou uma explosão o destruir, nenhum item do saque cairá e todos perderão acesso à tabela de saque daquele bloco. Cancele `"block_break"` quando possível. Para impedir a quebra antes que o bloco seja removido, use `"player_break_check"` com `protect_mining`. Em `"explosion"`, retire o bloco de `blocks` sem alterar `power`.
 
-Por padrão, essa verificação vale para todos os menus virtuais rastreados do proprietário que só permitem retiradas (`take` diferente de zero e `put` igual a zero). Para limitá-la à chave `7` passada a `inventory_track_virtual`, defina `reserved_loot_view = 7` na raiz de `plugin.toml`.
+Desde a API 1.44, para blocos reservados, `"container_open"` inclui `pos` e o ID do proprietário em `reserved_by`. Todos os handlers recebem um inventário vazio e somente leitura. Só o proprietário pode definir `loot_action`. Escolha `LOOT_ACTION_RESUME` (1) para restaurar uma visualização salva ou `LOOT_ACTION_ROLL` (2) para sortear o saque desse jogador. Para retirar a solicitação, use `LOOT_ACTION_NONE` (0).
 
-Em `"inventory_click"`, confira `view` e `reserved_by`. Defina `loot_action` como 1 nas duas chamadas. Só o proprietário recebe a segunda, com `loot_prepare = 1`, depois que os demais handlers permitem o clique. Registre a retirada pendente antes de aprová-la. Salve o conteúdo real dos slots ao receber a notificação `"virtual_menu"` correspondente antes de permitir outra retirada.
+Só o proprietário recebe a segunda chamada. Os campos `loot_action` e `loot_result` usam a enumeração `LootAction`. Na segunda chamada, `loot_result` indica a ação aprovada. O inventário somente leitura vem vazio ao restaurar uma visualização ou traz o novo saque após o sorteio. O bloco mantém a tabela. Abra um menu virtual rastreado em uma tarefa do jogador. Outros plugins ainda podem vetar a abertura do menu em `"container_open"`. Essa chamada omite `pos` e dispensa `loot_action`.
+
+Por padrão, a verificação vale para todos os menus virtuais rastreados do proprietário que só permitem retiradas (`take` diferente de zero e `put` igual a zero). Para limitá-la a determinadas chaves passadas a `inventory_track_virtual`, defina `reserved_loot_view = 7` ou `reserved_loot_view = [7, 9]` na raiz do `plugin.toml`. É possível indicar de 1 a 32 chaves inteiras não negativas.
+
+Desde a API 1.44, confira `reserved_by` e `reserved_view` em `"inventory_click"` nesses menus. Só o proprietário pode definir `loot_approve = true` e deve fazer isso nas duas chamadas. Quando as demais verificações passam, só ele recebe a segunda chamada, com `loot_prepare = true`. Registre a retirada pendente antes de aprová-la nessa chamada. Em qualquer uma das duas chamadas, você pode revogar a aprovação com `loot_approve = false` antes de retornar. Salve o conteúdo real dos slots ao receber a notificação `"virtual_menu"` correspondente antes de permitir outra retirada.
+
+Tanto ao abrir um contêiner reservado quanto ao clicar, um veto, a falta de aprovação ou um erro em qualquer handler com poder de veto impede a ação.
 
 Em ticks de alta carga, o Calcite pode adiar a abertura de contêineres reservados, os cliques nos menus correspondentes e as tarefas de jogador que o plugin responsável agenda para uma única execução. A fila preserva a ordem das ações de cada conexão.
 
-Use `local_inventory_events = true` em `plugin.toml` somente se `container_open`, `inventory_click` e `virtual_menu` puderem funcionar com apenas o jogador que realizou a ação na lista de jogadores. Para eventos enviados a todos, cada plugin ativo precisa habilitar essa opção.
+Ative `inventory_events_actor_only = true` no `plugin.toml` somente se `container_open`, `inventory_click` e `virtual_menu` funcionarem com apenas o jogador que executou a ação na lista de jogadores. Em uma transmissão, só precisam ativar a opção os plugins habilitados que escutam aquele evento.
 
 `"container_close"` é disparado uma vez ao fechar ou substituir um menu aberto, inclusive um menu virtual. Ao desconectar, o evento ocorre antes de `"player_quit"`. A cópia somente para leitura em `inventory` contém apenas os espaços do contêiner no momento do fechamento e expira ao fim do manipulador. Esse manipulador não pode cancelar o fechamento nem abrir um menu virtual. O evento não ocorre quando a abertura é recusada ou quando o jogador fecha o próprio inventário.
 

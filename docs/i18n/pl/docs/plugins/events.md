@@ -346,7 +346,7 @@ Zdarzenie występuje po zniknięciu przedmiotów z Klątwą znikania, zanim coko
 | `"item_pickup_committed"` | Nie | `player`, `record` |
 | `"world_restore_result"` | Nie | `request`, `world`, `record` |
 | `"item_consumed"` | Tak | `player`, `item` |
-| `"inventory_click"` | Tak | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `view`?, `reserved_by`?, `loot_prepare`?, `loot_action`*? |
+| `"inventory_click"` | Tak | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `reserved_view`?, `reserved_by`?, `loot_prepare`?, `loot_approve`*? |
 | `"recipe_book_place"` | Tak | `player`, `inventory`, `recipe`, `all` |
 | `"virtual_menu"` | Nie | `uuid`, `view`, `key`, `phase`, `size`, `player`?, `slot`?, `button`?, `action`?, `carried`?, `inventory`? |
 | `"container_open"` | Tak | `player`, `pos`?, `inventory`, `reserved_by`?, `loot_action`*?, `loot_result`? |
@@ -481,17 +481,23 @@ capabilities = ["events", "virtual", "world_write", "persistence", "reserved_loo
 reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraft:chests/"]
 ```
 
-Rezerwacja dotyczy pasujących do reguły skrzyń i beczek bez zapisanych przedmiotów. Leje i wagoniki z lejem nie mogą do nich wkładać ani z nich wyjmować przedmiotów. Jeśli wczytano obie połowy dużej skrzyni i tylko jedna pasuje do reguły, skrzynia pozostaje wspólna. Gdy kilka wtyczek rezerwuje ten sam pojemnik, pozostaje on zamknięty.
+Rezerwacja dotyczy pasujących do reguły skrzyń i beczek bez zapisanych przedmiotów. Leje i wagoniki z lejem nie mogą do nich wkładać ani z nich wyjmować przedmiotów. Jeśli wczytano obie połowy dużej skrzyni i tylko jedna pasuje do reguły, skrzynia pozostaje wspólna. Przy wczytywaniu wtyczek Calcite ostrzega, jeśli dwie wtyczki rezerwują pokrywające się katalogi tabel łupów dla tego samego typu bloku lub jeśli właściciel rezerwacji nie ma funkcji obsługi zdarzenia `"container_open"`, która może zezwolić na otwarcie. Funkcja z priorytetem `Observe` może tylko obserwować zdarzenie. W obu przypadkach takie pojemniki pozostają zamknięte.
 
-Dla zarezerwowanego bloku zdarzenie `"container_open"` zawiera pozycję `pos` oraz identyfikator właściciela w `reserved_by`. Przed losowaniem wszystkie funkcje obsługi widzą pusty ekwipunek tylko do odczytu. Tylko właściciel może ustawić `loot_action` na 1, aby przywrócić zapisany widok, lub na 2, aby wylosować łupy dla tego gracza. Sprzeciw lub brak zgody blokuje otwarcie. Tylko właściciel otrzymuje drugie wywołanie z polem `loot_result` i ekwipunkiem tylko do odczytu, pustym przy wartości 1 albo wypełnionym łupami z tabeli przy 2. Blok zachowuje tabelę. Otwórz śledzone wirtualne menu w zadaniu gracza. Inne wtyczki nadal mogą zablokować otwarcie wirtualnego menu. To wywołanie `"container_open"` nie zawiera `pos` i nie wymaga ustawienia `loot_action`.
+**Zabezpiecz blok.** Po zniszczeniu zarezerwowanej skrzyni lub beczki przez gracza lub wybuch nie wypadają z niej żadne łupy, a wszyscy gracze tracą dostęp do tabeli łupów tego bloku. Anuluj `"block_break"`, gdy jest to możliwe. Aby zablokować zniszczenie bloku przed jego usunięciem, użyj `"player_break_check"` z uprawnieniem `protect_mining`. W zdarzeniu `"explosion"` usuń blok z listy `blocks`, nie zmieniając `power`.
 
-Domyślnie kontrola obejmuje wszystkie śledzone wirtualne menu właściciela, z których można tylko wyjmować przedmioty (`take` różne od zera, `put` równe zero). Ustaw `reserved_loot_view = 7` na najwyższym poziomie pliku `plugin.toml`, aby ograniczyć ją do menu, dla których przekazano klucz `7` do `inventory_track_virtual`.
+Od wersji 1.44 API zdarzenie `"container_open"` dla zarezerwowanego bloku zawiera pozycję `pos` i identyfikator właściciela w polu `reserved_by`. Wszystkie funkcje obsługi widzą pusty ekwipunek tylko do odczytu. Tylko właściciel może ustawić `loot_action`. Wybierz `LOOT_ACTION_RESUME` (1), aby przywrócić zapisany widok, lub `LOOT_ACTION_ROLL` (2), aby wylosować łupy dla tego gracza. Ustaw `LOOT_ACTION_NONE` (0), aby wycofać żądanie.
 
-Sprawdź `view` i `reserved_by` w zdarzeniu `"inventory_click"`. W obu wywołaniach ustaw `loot_action` na 1. Tylko właściciel otrzymuje drugie wywołanie z `loot_prepare = 1`, gdy pozostałe funkcje obsługi zezwolą na kliknięcie. Przed zatwierdzeniem oznacz pobranie jako rozpoczęte. Zanim zezwolisz na kolejne pobranie, zapisz faktyczną zawartość pól z odpowiedniego powiadomienia `"virtual_menu"`.
+Tylko właściciel otrzymuje drugie wywołanie. Pola `loot_action` i `loot_result` mają typ wyliczeniowy `LootAction`. W drugim wywołaniu `loot_result` wskazuje zatwierdzoną akcję. Ekwipunek tylko do odczytu jest pusty przy przywracaniu widoku lub zawiera nowo wylosowane łupy. Blok zachowuje tabelę. Otwórz śledzone wirtualne menu w zadaniu gracza. Inne wtyczki mogą nadal zablokować otwarcie tego menu w zdarzeniu `"container_open"`. To wywołanie nie zawiera `pos` i nie wymaga ustawienia `loot_action`.
+
+Domyślnie kontrola obejmuje wszystkie śledzone wirtualne menu właściciela, z których można tylko wyjmować przedmioty (`take` różne od zera, `put` równe zero). Aby ograniczyć ją do wybranych kluczy przekazanych do `inventory_track_virtual`, ustaw `reserved_loot_view = 7` lub `reserved_loot_view = [7, 9]` na najwyższym poziomie pliku `plugin.toml`. Możesz podać od 1 do 32 kluczy w postaci nieujemnych liczb całkowitych.
+
+Od wersji 1.44 API w zdarzeniu `"inventory_click"` dla tych menu sprawdzaj pola `reserved_by` i `reserved_view`. Tylko właściciel może ustawić `loot_approve = true` i musi to zrobić w obu wywołaniach. Po pomyślnym zakończeniu pozostałych kontroli tylko właściciel otrzymuje drugie wywołanie z `loot_prepare = true`. Przed zatwierdzeniem oznacz pobranie jako oczekujące. W obu wywołaniach możesz wycofać zgodę, ustawiając `loot_approve = false` przed powrotem z funkcji. Zanim zezwolisz na kolejne pobranie, zapisz faktyczną zawartość pól z odpowiedniego powiadomienia `"virtual_menu"`.
+
+Zarówno przy otwieraniu zarezerwowanego pojemnika, jak i przy kliknięciu sprzeciw, brak zgody lub błąd dowolnej funkcji obsługi z prawem weta blokuje akcję.
 
 Gdy serwer jest obciążony, Calcite może odłożyć otwieranie zarezerwowanych pojemników, kliknięcia w ich menu i jednorazowe zadania gracza zaplanowane przez wtyczkę zarządzającą rezerwacją. Kolejka zachowuje kolejność działań dla każdego połączenia.
 
-Ustaw `local_inventory_events = true` w `plugin.toml` tylko wtedy, gdy do obsługi `container_open`, `inventory_click` i `virtual_menu` wystarczy lista graczy zawierająca wyłącznie gracza wykonującego czynność. W przypadku zdarzeń rozsyłanych do wszystkich opcję tę muszą włączyć wszystkie aktywne wtyczki.
+Ustaw `inventory_events_actor_only = true` w pliku `plugin.toml` tylko wtedy, gdy do obsługi `container_open`, `inventory_click` i `virtual_menu` wystarczy lista graczy zawierająca wyłącznie gracza wykonującego czynność. Przy rozsyłaniu zdarzenia opcję muszą włączyć tylko te aktywne wtyczki, które go nasłuchują.
 
 Serwer wywołuje `"container_close"` raz przy zamknięciu lub zastąpieniu otwartego menu, również wirtualnego. Przy rozłączeniu robi to przed `"player_quit"`. Migawka `inventory` jest tylko do odczytu i zawiera wyłącznie sloty pojemnika w chwili zamknięcia menu. Traci ważność, gdy funkcja obsługi kończy działanie. W tej funkcji nie możesz anulować zamknięcia ani otworzyć wirtualnego menu. Odmowa otwarcia menu i zamknięcie własnego ekwipunku gracza nie wywołują tego zdarzenia.
 

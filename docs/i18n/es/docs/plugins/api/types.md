@@ -597,6 +597,16 @@ Una cara de un bloque.
 | `west` | 4 | -X. |
 | `east` | 5 | +X. |
 
+### LootAction
+
+Qué solicita el plugin que reservó el contenedor cuando un jugador lo abre.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `none` | 0 | Denegar la apertura o retirar una solicitud anterior. |
+| `resume` | 1 | Retomar una vista guardada sin volver a generar el botín. |
+| `roll` | 2 | Generar el botín para este jugador según la tabla. |
+
 ### ClickAction
 
 Lo que hace un clic de inventario, según los tipos de clic del juego original.

@@ -124,12 +124,20 @@ fn manifests() {
     let plugin = "id = \"loot\"\nversion = \"1.0.0\"\napi_version = \"1.44\"\n"
     let cap = "capabilities = [\"reserved_loot\"]\n"
     let rules = "reserved_loot = [\"minecraft:barrel=sample:chests/\"]\n"
-    let owner = Manifest.parse("{plugin}{cap}{rules}local_inventory_events = true\nreserved_loot_view = 7\n")!
-    check(owner.reserved_loot == [(String("minecraft:barrel"), String("sample:chests/"))] and owner.local_inventory_events and owner.reserved_loot_view == some(7i64), "a barrel reservation with a view key")
-    for extra in [String(cap), String(rules), String("reserved_loot_view = 2"), String("local_inventory_events = 1"),
+    let owner = Manifest.parse("{plugin}{cap}{rules}inventory_events_actor_only = true\nreserved_loot_view = 7\n")!
+    check(owner.reserved_loot == [(String("minecraft:barrel"), String("sample:chests/"))] and owner.inventory_events_actor_only and owner.reserved_loot_views == [7i64], "a barrel reservation with a view key")
+    let all = Manifest.parse("{plugin}{cap}{rules}")!
+    check(all.reserved_loot_views.is_empty() and not all.inventory_events_actor_only, "all take-only views, full player list by default")
+    let several = Manifest.parse("{plugin}{cap}{rules}reserved_loot_view = [0, 7, 9223372036854775807]\n")!
+    check(several.reserved_loot_views == [0i64, 7, 9223372036854775807], "view keys include zero and the largest signed key")
+    let keys = String("0,").repeat(31)
+    check(Manifest.parse("{plugin}{cap}{rules}reserved_loot_view = [{keys}1]")!.reserved_loot_views.len() == 32, "the full view key list")
+    for extra in [String(cap), String(rules), String("reserved_loot_view = 2"), String("inventory_events_actor_only = 1"),
         "{cap}reserved_loot = []", "{cap}reserved_loot = [\"minecraft:hopper=a:loot/\"]",
         "{cap}reserved_loot = [\"minecraft:chest=a:loot\"]", "{cap}reserved_loot = [\"minecraft:chest=bad id:loot/\"]",
-        "{cap}{rules}reserved_loot_view = -1"] {
+        "{cap}{rules}reserved_loot_view = -1", "{cap}{rules}reserved_loot_view = []",
+        "{cap}{rules}reserved_loot_view = [1, -1]", "{cap}{rules}reserved_loot_view = [1, true]",
+        "{cap}{rules}reserved_loot_view = [[7]]", "{cap}{rules}reserved_loot_view = [{keys}1, 2]"] {
         if let ok(_) = Manifest.parse("{plugin}{extra}") { panic("accepted invalid loot reservation: {extra}") }
     }
 
@@ -2061,6 +2069,17 @@ fn notice_texts() {
         }
         let old = why(Problem.Newer(ABI_MINOR + 1, Box(Problem.OnLoad(-14))), loc)
         check(old.contains("{ABI_MAJOR}.{ABI_MINOR + 1}") and old.contains("{ABI_MAJOR}.{ABI_MINOR}") and old.contains("Calcite") and old.ends_with(why(Problem.OnLoad(-14), loc)), "{loc.code()}: a plugin for a newer server: {old}")
+        for n in [Notice.LootReservationConflict("minecraft:chest=sample:chests/", "demo", "other"), Notice.MissingLootListener("demo")] {
+            let logged = entries(n.copy(), loc, 60)
+            check(logged.len() == 1 and logged[0].level == Level.Warn, "{loc.code()}: one warning for a closed reservation")
+            let text = ops_chat(n.copy(), loc, 60)!
+            check(text.contains("demo"), "{loc.code()}: identifies the owner")
+            if let Notice.LootReservationConflict(_, _, _) = n {
+                check(text.contains("other") and text.contains("minecraft:chest=sample:chests/"), "{loc.code()}: identifies the overlap")
+            } else {
+                check(text.contains("container_open"), "{loc.code()}: names the missing listener")
+            }
+        }
         let radius = entries(Notice.BadMiningRadius(String("demo")), loc, 60)
         check(radius.len() == 1 and radius[0].level == Level.Warn, "{loc.code()}: one warning for a bad mining radius")
         for part in ["demo", "mining-origin-radius", "64", "16"] {
@@ -2446,6 +2465,45 @@ fn policy_fail_closed(scratch: String) {
     check(wasmy_policy and src_policy, "every plugin is refused with Problem.Policy")
     check(summary_of(ns) == some((0usize, 2usize)), "summary counts both policy refusals")
     check(drain_events(mut rx).is_empty(), "no runtime calls happen when policy fails")
+}
+
+// The foreign runtime loads without registering any listeners.
+fn loot_reservations(scratch: String) {
+    let dir = join(scratch.copy(), "loot-reservations")
+    make_dir_all(dir.copy())!
+    write_text(join(dir.copy(), "capabilities.toml"), "[plugins.denied]\ndeny = [\"reserved_loot\"]\n")!
+    for (id, rules) in [
+        ("chests", "\"minecraft:chest=demo:loot/\", \"minecraft:chest=demo:loot/mines/\""),
+        ("mines", "\"minecraft:chest=demo:loot/mines/\""),
+        ("other", "\"minecraft:barrel=demo:loot/\", \"minecraft:chest=demo:loot_more/\""),
+        ("denied", "\"minecraft:chest=demo:loot/\""),
+        ("broken", "\"minecraft:chest=demo:loot/\""),
+    ] {
+        let keys = if id == "mines" { "reserved_loot_view = [7, 11]\n" } else { "" }
+        write(join(dir.copy(), "{id}.wasm"), [0u8, 97, 115, 109])!
+        write_text(join(dir.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.44\"\ncapabilities = [\"reserved_loot\"]\nreserved_loot = [{rules}]\n{keys}")!
+    }
+    let rx = Receiver<String>()
+    var host = PluginHost.start(Settings { dir: dir, cache: join(scratch.copy(), "loot-cache") }, [FakeRuntime { log: rx.sender() }])
+    let ns = host.take_notices()
+    check(summary_of(ns) == some((4usize, 1usize)), "a conflict warns without refusing the owners")
+    var conflicts = 0
+    var missing = 0
+    for n in ns {
+        if let Notice.LootReservationConflict(rule, a, b) = n {
+            check(rule == "minecraft:chest=demo:loot/mines/" and ((a == "chests" and b == "mines") or (a == "mines" and b == "chests")), "the overlapping block, directory and owners")
+            conflicts += 1
+        }
+        if let Notice.MissingLootListener(id) = n {
+            check(id == "chests" or id == "mines" or id == "other", "no listener warning without an active claim")
+            missing += 1
+        }
+    }
+    check(conflicts == 1 and missing == 3, "one warning per conflict and missing listener")
+    let mines = host.find("mines")!
+    check(host.reserved_view(mines, 7) and host.reserved_view(mines, 11) and not host.reserved_view(mines, 9), "match either configured key")
+    check(host.reserved_view(host.find("chests")!, 9) and not host.reserved_view(host.find("denied")!, 9), "unrestricted owner and denied reservation")
+    host.shutdown()
 }
 
 fn summary_refusals(scratch: String) {
@@ -4326,6 +4384,7 @@ pub fn main() {
     cache_cleanup(scratch.copy())
     source_hashes(scratch.copy())
     policy_fail_closed(scratch.copy())
+    loot_reservations(scratch.copy())
     summary_refusals(scratch.copy())
     foreign_runtime(scratch.copy())
     never_disabled(scratch.copy())

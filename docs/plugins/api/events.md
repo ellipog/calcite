@@ -302,10 +302,10 @@ A player clicked in an open container or their inventory, a virtual container in
 | `button` | `i32` | no | The mouse button or hotbar key. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | no | What the click does. |
 | `carried` | `item` | no | The stack on the cursor, left out if empty. Optional. |
-| `view` | `i64` | no | The view number of the reserved take-only virtual inventory. Optional. |
-| `reserved_by` | `str` | no | The plugin that owns this reserved view. Optional. |
-| `loot_prepare` | `i32` | no | 1 on the owner's second call, after the other guards have allowed the click. Optional. |
-| `loot_action` | `i32` | yes | Only the owner can set this to 1. Both calls need approval before any items move. Optional. |
+| `reserved_view` | `i64` | no | The view number of the reserved take-only menu. Since 1.44. Optional. |
+| `reserved_by` | `str` | no | The plugin that owns this reserved view. Since 1.44. Optional. |
+| `loot_prepare` | `bool` | no | True on the second call, sent only to the owner after the other checks pass. Since 1.44. Optional. |
+| `loot_approve` | `bool` | yes | Only the owner can approve the click. It must set this to `true` on both calls and can withdraw approval by setting it to `false`. Since 1.44. Optional. |
 
 ## container_open
 
@@ -320,9 +320,9 @@ A player is opening a container.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `pos` | `block_pos` | no | The container's block, left out for one without a block, such as an entity's. Optional. |
 | `inventory` | [`handle:inventory`](README.md#handles) | no | The container's inventory. |
-| `reserved_by` | `str` | no | The plugin that reserved this unopened container. Optional. |
-| `loot_action` | `i32` | yes | Only the owner can request a saved view (1) or a fresh roll (2) before the container opens. Optional. |
-| `loot_result` | `i32` | no | The approved action, sent only to the owner. The inventory is empty for 1 and holds the new loot for 2. Optional. |
+| `reserved_by` | `str` | no | The plugin that reserved this unopened container. Since 1.44. Optional. |
+| `loot_action` | [`enum:LootAction`](types.md#lootaction) | yes | Only the owner can request a `roll` or `resume` a saved view. Setting this back to `none` withdraws the request. Since 1.44. Optional. |
+| `loot_result` | [`enum:LootAction`](types.md#lootaction) | no | Only the owner receives the result. The inventory is empty for `resume` and holds the new loot for `roll`. Since 1.44. Optional. |
 
 ## container_close
 

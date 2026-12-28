@@ -346,7 +346,7 @@ Den utlöses efter att föremål med Curse of Vanishing är borta och innan någ
 | `"item_pickup_committed"` | nej | `player`, `record` |
 | `"world_restore_result"` | nej | `request`, `world`, `record` |
 | `"item_consumed"` | ja | `player`, `item` |
-| `"inventory_click"` | ja | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `view`?, `reserved_by`?, `loot_prepare`?, `loot_action`*? |
+| `"inventory_click"` | ja | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `reserved_view`?, `reserved_by`?, `loot_prepare`?, `loot_approve`*? |
 | `"recipe_book_place"` | ja | `player`, `inventory`, `recipe`, `all` |
 | `"virtual_menu"` | nej | `uuid`, `view`, `key`, `phase`, `size`, `player`?, `slot`?, `button`?, `action`?, `carried`?, `inventory`? |
 | `"container_open"` | ja | `player`, `pos`?, `inventory`, `reserved_by`?, `loot_action`*?, `loot_result`? |
@@ -481,17 +481,23 @@ capabilities = ["events", "virtual", "world_write", "persistence", "reserved_loo
 reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraft:chests/"]
 ```
 
-Reservationen gäller kistor och tunnor som matchar regeln och inte innehåller några lagrade föremål. Trattar och gruvvagnar med tratt kan varken lägga in eller ta ut föremål. Om båda halvorna av en dubbelkista är inlästa och bara den ena matchar förblir kistan gemensam. Om flera pluginer gör anspråk på samma behållare förblir den stängd.
+Reservationen gäller kistor och tunnor som matchar regeln och inte innehåller några lagrade föremål. Trattar och gruvvagnar med tratt kan varken lägga in eller ta ut föremål. Om båda halvorna av en dubbelkista är inlästa och bara den ena matchar förblir kistan gemensam. Vid inläsningen varnar Calcite om två pluginer reserverar överlappande kataloger med loot-tabeller för samma blocktyp eller om ägaren saknar en hanterare för `"container_open"` som kan godkänna öppningen. En hanterare med prioriteten `Observe` kan bara observera. I båda fallen förblir de berörda behållarna stängda.
 
-För ett reserverat block innehåller `"container_open"` både `pos` och ägarens ID i `reserved_by`. Innan bytet lottas ut ser alla hanterare ett tomt, skrivskyddat inventarium. Bara ägaren kan sätta `loot_action` till 1 för att återställa en sparad vy eller 2 för att lotta ut byte till den här spelaren. Ett nej eller ett uteblivet godkännande stoppar öppningen. Bara ägaren får ett andra anrop med `loot_result` och ett skrivskyddat inventarium, tomt vid 1 eller fyllt från tabellen vid 2. Blocket behåller sin tabell. Öppna en spårad virtuell meny i en uppgift för spelaren. Andra pluginer kan fortfarande hindra att den virtuella menyn öppnas. Det anropet till `"container_open"` saknar `pos` och kräver ingen `loot_action`.
+**Skydda blocket.** Om någon slår sönder en reserverad kista eller tunna eller om den sprängs faller inget byte ut och blockets loot-tabell försvinner för alla. Avbryt `"block_break"` när det går. För att stoppa brytningen innan blocket tas bort kan du använda `"player_break_check"` med `protect_mining`. Vid `"explosion"` tar du bort blocket från `blocks` utan att ändra `power`.
 
-Som standard gäller kontrollen alla ägarens spårade virtuella menyer som bara tillåter uttag (`take` skilt från noll och `put` lika med noll). Ange `reserved_loot_view = 7` på översta nivån i `plugin.toml` för att begränsa den till menyer där `inventory_track_virtual` fick nyckeln `7`.
+Sedan API 1.44 innehåller `"container_open"` för ett reserverat block både `pos` och ägarens ID i `reserved_by`. Alla hanterare ser ett tomt, skrivskyddat inventarium. Bara ägaren kan ange `loot_action`. Välj `LOOT_ACTION_RESUME` (1) för att återställa en sparad vy eller `LOOT_ACTION_ROLL` (2) för att lotta ut byte till den här spelaren. Ange `LOOT_ACTION_NONE` (0) för att dra tillbaka begäran.
 
-Kontrollera `view` och `reserved_by` i `"inventory_click"`. Sätt `loot_action` till 1 i båda anropen. Bara ägaren får det andra anropet med `loot_prepare = 1` när övriga hanterare har tillåtit klicket. Registrera uttaget som påbörjat innan du godkänner det. Spara platsernas faktiska innehåll från motsvarande `"virtual_menu"`-meddelande innan du tillåter nästa uttag.
+Bara ägaren får ett andra anrop. Både `loot_action` och `loot_result` använder uppräkningstypen `LootAction`. I det andra anropet anger `loot_result` den godkända åtgärden. Det skrivskyddade inventariet är tomt för en sparad vy eller innehåller det nya bytet. Blocket behåller sin tabell. Öppna en spårad virtuell meny i en uppgift för spelaren. Andra pluginer kan fortfarande hindra att menyn öppnas via `"container_open"`. Det anropet saknar `pos` och kräver ingen `loot_action`.
+
+Som standard gäller kontrollen alla ägarens spårade virtuella menyer som bara tillåter uttag (`take` skilt från noll och `put` lika med noll). Begränsa kontrollen till vissa nycklar som du skickar till `inventory_track_virtual` genom att ange `reserved_loot_view = 7` eller `reserved_loot_view = [7, 9]` på översta nivån i `plugin.toml`. Du kan ange 1 till 32 icke-negativa heltalsnycklar.
+
+Från och med API 1.44 kontrollerar du `reserved_by` och `reserved_view` vid `"inventory_click"` i dessa menyer. Bara ägaren kan ange `loot_approve = true` och måste göra det i båda anropen. När övriga kontroller har godkänt klicket får bara ägaren ett andra anrop med `loot_prepare = true`. Registrera uttaget som påbörjat innan du godkänner det i det anropet. I båda anropen kan du återkalla godkännandet med `loot_approve = false` innan hanteraren returnerar. Spara platsernas faktiska innehåll från motsvarande `"virtual_menu"`-meddelande innan du tillåter nästa uttag.
+
+Både när en reserverad behållare öppnas och vid klick stoppas åtgärden om någon säger nej, om godkännandet saknas eller om någon hanterare med vetorätt ger ett fel.
 
 Vid hög belastning kan Calcite skjuta upp öppning av reserverade behållare, klick i deras menyer och engångsuppgifter som det ansvariga tillägget har schemalagt för en spelare. Köade åtgärder behåller sin ordning för varje anslutning.
 
-Ange `local_inventory_events = true` i `plugin.toml` bara om `container_open`, `inventory_click` och `virtual_menu` klarar sig med enbart spelaren som utförde åtgärden i spelarlistan. Om händelsen skickas till alla måste samtliga aktiverade pluginer ha valt inställningen.
+Ange `inventory_events_actor_only = true` i `plugin.toml` bara om `container_open`, `inventory_click` och `virtual_menu` klarar sig med enbart spelaren som utförde åtgärden i spelarlistan. Vid utskick till flera pluginer behöver bara de aktiverade pluginer som lyssnar på händelsen välja inställningen.
 
 `"container_close"` utlöses en gång när en öppen meny stängs eller ersätts, även virtuella menyer. Vid frånkoppling körs den före `"player_quit"`. Den skrivskyddade ögonblicksbilden `inventory` innehåller bara behållarens platser som menyn stängdes. Den går ut när hanteraren returnerar. Du kan inte avbryta stängningen eller öppna en virtuell meny från den här hanteraren. En nekad öppning och att stänga spelarens eget inventarium utlöser den inte.
 

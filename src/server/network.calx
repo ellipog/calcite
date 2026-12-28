@@ -86,7 +86,7 @@ import plugin.abi_v1.{EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_RESUME}
 import plugin.restore.{RestoreRequest, as_given, same_stacks, stacks_in}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_BREW_START, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_EFFECT_APPLY, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_ENTITY_HEAL, EVENT_ENTITY_TARGET, EVENT_ITEM_CONSUMED, EVENT_PISTON_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_PORTAL_USE, EVENT_PROJECTILE_HIT, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
-import plugin.abi_v1.{EVENT_VIRTUAL_MENU, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_CLOSED, VIRTUAL_MENU_PHASE_REJECTED}
+import plugin.abi_v1.{EVENT_VIRTUAL_MENU, LOOT_ACTION_RESUME, LOOT_ACTION_ROLL, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_CLOSED, VIRTUAL_MENU_PHASE_REJECTED}
 import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
 import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
 import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_RESPAWN}
@@ -95,7 +95,7 @@ import plugin.abi_v1.{EVENT_GAME_RULE_CHANGE, EVENT_WORLD_STATE_CHANGE, STATE_CA
 import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
 import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
 import plugin.abi_v1.{EVENT_FALLING_BLOCK_LAND, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
-import plugin.loader.{AheadAsk, EventOutcome}
+import plugin.loader.{AheadAsk, EventOutcome, RESERVATION_WAIT_TICKS}
 import plugin.escape.{escaped as escape_log_text}
 import plugin.packs.{Pack as PublishedPack}
 import plugin.resource_assets.{Assets, Pack as PluginPackZip, merge as merge_plugin_assets}
@@ -42809,22 +42809,19 @@ impl Network {
         return false
     }
 
-    // A private result or virtual menu goes to its owner alone. Broadcasts
-    // need the full directory unless every enabled plugin opts into local scope.
-    fn local_inventory_events(self, owner: String? = none, view: VirtualMenu? = none) -> bool {
+    // Private results and virtual menus only go to the owner. For a
+    // broadcast, only plugins listening to this event need to opt in.
+    fn inventory_actor_only(self, event: u32, owner: String? = none, view: VirtualMenu? = none) -> bool {
         let driver = self.driver.value else return false
         if let menu = view {
             let i = usize(menu.owner)
-            return i < driver.host.plugins.len() and driver.host.plugins[i].manifest.local_inventory_events
+            return i < driver.host.plugins.len() and driver.host.plugins[i].manifest.inventory_events_actor_only
         }
         if let id = owner {
             let i = driver.host.find(id) else return false
-            return driver.host.plugins[i].manifest.local_inventory_events
+            return driver.host.plugins[i].manifest.inventory_events_actor_only
         }
-        for p in driver.host.plugins {
-            if p.enabled and not p.manifest.local_inventory_events { return false }
-        }
-        return true
+        return driver.host.inventory_events_actor_only(event)
     }
 
     fn slot_event_with_inventory(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>, sent: bool, inventory: own List<Tag?>?, client: u64 = 0, owner: String? = none, target: (usize, i32)? = none, menu_view: VirtualMenu? = none, drop_slots: u64 = 0, live_inventory: bool = false, striker: Striker? = none) -> EventOutcome {
@@ -42838,7 +42835,7 @@ impl Network {
             err(_) => return missed,
         }
         let menu = event == EVENT_CONTAINER_OPEN or event == EVENT_INVENTORY_CLICK or event == EVENT_VIRTUAL_MENU
-        let local = menu and self.local_inventory_events(owner, menu_view)
+        let local = menu and self.inventory_actor_only(event, owner, menu_view)
         let slots = if local { [slot].to_list() } else { self.by_joining() }
         var joined = List<usize>()
         // As for a move, expose the full directory on demand. Keep the
@@ -54567,10 +54564,11 @@ impl Network {
         if decision.cancelled { return }
         let fields = decision.fields else return
         let Tag.Int(action) = fields.find("loot_action") else return
-        if action != 1 and action != 2 { return }
+        let roll = u32.wrap(action) == LOOT_ACTION_ROLL
+        if not roll and u32.wrap(action) != LOOT_ACTION_RESUME { return }
         var slots = List<Tag?>()
         // Check both halves after each callback, including those a roll runs.
-        let rolls = if action == 2 { o.parts.len() } else { 0usize }
+        let rolls = if roll { o.parts.len() } else { 0usize }
         for part in 0..=rolls {
             if menu_identity(con) != window or con.player.mode == GameType.Spectator or not self.open_still_reachable(con, d, o, clicked ?? pos) { return }
             for i in 0..o.parts.len() {
@@ -54583,7 +54581,7 @@ impl Network {
             let p = o.parts[part]
             if not self.fill_for(mut con, p.x, p.y, p.z, false, true, mut slots) { return }
         }
-        if action == 1 { slots = empty }
+        if not roll { slots = empty }
         if slots.len() != o.slots() { return }
         _ = self.container_open_event(mut con, pos, slots, reserved: some(owner.copy()), result: action)
     }
@@ -110053,17 +110051,17 @@ impl Network {
         if let id = owner {
             fields.insert(String("reserved_by"), Tag.Str(id.copy()))
             if let open = con.player.container {
-                if let view = open.tracked { fields.insert(String("view"), Tag.Long(view.view)) }
+                if let view = open.tracked { fields.insert(String("reserved_view"), Tag.Long(view.view)) }
             }
         }
         let only = if prepare { owner.copy() } else { none }
-        if prepare { fields.insert(String("loot_prepare"), Tag.Int(1)) }
+        if prepare { fields.insert(String("loot_prepare"), Tag.Byte(1)) }
         let outcome = self.slot_event_with_inventory(con.conn.slot(), EVENT_INVENTORY_CLICK, fields, true, some(contents), owner: only, drop_slots: if prepare { u64.MAX } else { 0u64 })
         self.take_lent(mut con, lent)
         if owner != none {
             if outcome.cancelled { return true }
             let approved = outcome.fields else return true
-            let Tag.Int(choice) = approved.find("loot_action") else return true
+            let Tag.Byte(choice) = approved.find("loot_approve") else return true
             return choice != 1
         }
         return outcome.cancelled
@@ -130097,14 +130095,15 @@ impl Network {
                     // Count players and start the timer only on the first reservation.
                     if left < 0 {
                         reserved_start = self.profiler.clock_ns()
-                        left = if self.local_inventory_events() { 64 } else if self.players_online() > 384 { 40 } else { 48 }
+                        let local = self.inventory_actor_only(EVENT_CONTAINER_OPEN) and self.inventory_actor_only(EVENT_INVENTORY_CLICK) and self.inventory_actor_only(EVENT_VIRTUAL_MENU)
+                        left = if local { 64 } else if self.players_online() > 384 { 40 } else { 48 }
                     }
                     let used = spent.get(id) ?? 0
                     var defer_input = cost > left or used + cost > share
-                    // Give a blocked head one ordinary attempt after ten seconds.
-                    // All callbacks and regular budget limits still apply. A hot
-                    // restart also drains every packet before handing off streams.
-                    let overdue = delayed and spent.is_empty() and self.ticks.saturating_sub(s.received_tick) >= 200
+                    // A late tick can defer a click for a few turns. After
+                    // that, each waiting player can use their share, still
+                    // within the tick's limit and the usual callback budgets.
+                    let overdue = delayed and self.ticks.saturating_sub(s.received_tick) >= RESERVATION_WAIT_TICKS
                     if not defer_input and not overdue and not drain {
                         if let i = owner {
                             let elapsed = self.profiler.clock_ns().saturating_sub(reserved_start)
@@ -153615,6 +153614,9 @@ impl Network {
     // floating, nor riding, `isPassenger` (CAL-179). Whether they were kicked.
     fn kick_floating(mut self, con: mut Connection) -> bool {
         if con.player.floating and con.player.sleeping == none and con.player.vehicle == none and con.player.entity_data.float(HEALTH) > 0.0f32 {
+            // A landing packet may be waiting behind a reserved menu click.
+            // Keep the count until the connection can move again.
+            if self.menu_wait.contains(con.conn.id()) { return false }
             con.player.floating_ticks += 1
             if con.player.floating_ticks > most_floating(con) {
                 let name = con.name.copy() ?? String()
@@ -153729,6 +153731,7 @@ impl Network {
         con.player.vehicle_first_good = at
         con.player.vehicle_last_good = at
         if con.player.vehicle_floating {
+            if self.menu_wait.contains(con.conn.id()) { return false }
             con.player.vehicle_floating_ticks += 1
             if con.player.vehicle_floating_ticks > most_floating_at(gravity) {
                 self.logs.push(Entry.warn("{player_name(con)} was kicked for floating a vehicle too long!"))
@@ -182497,6 +182500,22 @@ fn missed_kick_still_disconnects() {
     let outcome = missed_player_event(EVENT_PLAYER_KICK)
     assert(not outcome.cancelled and not outcome.skipped)
     assert(missed_player_event(EVENT_ITEM_DROP).cancelled)
+}
+
+@test
+fn a_queued_landing_pauses_floating_without_resetting_it() {
+    let (network, slot) = ticking_server(Net.new()!)
+    var server = network
+    var c = server.take_conn(slot)!
+    c.player.floating = true
+    c.player.floating_ticks = 79
+    let id = c.conn.id()
+    server.menu_wait.insert(id, WaitingInput())
+    for _ in 0..4 { assert(not server.kick_floating(mut c)) }
+    assert(c.player.floating_ticks == 79)
+    _ = server.menu_wait.remove(id)
+    assert(not server.kick_floating(mut c))
+    assert(c.player.floating_ticks == 80)
 }
 
 @test

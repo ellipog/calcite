@@ -346,7 +346,7 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 | `"item_pickup_committed"` | 否 | `player`、`record` |
 | `"world_restore_result"` | 否 | `request`、`world`、`record` |
 | `"item_consumed"` | 是 | `player`、`item` |
-| `"inventory_click"` | 是 | `player`、`inventory`、`slot`、`button`、`action`、`carried`?、`view`?、`reserved_by`?、`loot_prepare`?、`loot_action`*? |
+| `"inventory_click"` | 是 | `player`、`inventory`、`slot`、`button`、`action`、`carried`?、`reserved_view`?、`reserved_by`?、`loot_prepare`?、`loot_approve`*? |
 | `"recipe_book_place"` | 是 | `player`、`inventory`、`recipe`、`all` |
 | `"virtual_menu"` | 否 | `uuid`、`view`、`key`、`phase`、`size`、`player`?、`slot`?、`button`?、`action`?、`carried`?、`inventory`? |
 | `"container_open"` | 是 | `player`、`pos`?、`inventory`、`reserved_by`?、`loot_action`*?、`loot_result`? |
@@ -481,17 +481,23 @@ capabilities = ["events", "virtual", "world_write", "persistence", "reserved_loo
 reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraft:chests/"]
 ```
 
-预留仅适用于符合规则且未存放物品的箱子和木桶。漏斗和漏斗矿车无法向其中放入或从中取出物品。大箱子的两半都已加载时，如果仅有一半符合规则，仍按普通共享箱子处理。多个插件争用同一容器时，容器保持关闭。
+预留仅适用于符合规则且未存放物品的箱子和木桶。漏斗和漏斗矿车无法向其中放入或从中取出物品。大箱子的两半都已加载时，如果仅有一半符合规则，仍按普通共享箱子处理。如果两个插件为同类方块预留的战利品表目录有重叠，或预留容器的插件没有注册能批准打开操作的 `"container_open"` 处理函数，Calcite 会在加载时发出警告。优先级为 `Observe` 的处理函数只能观察，无法批准操作。这两种情况下，受影响的容器都无法打开。
 
-对于预留的方块，`"container_open"` 提供 `pos`，并在 `reserved_by` 中标明预留容器的插件 ID。抽取战利品前，所有处理函数看到的都是空的只读物品栏。只有该插件可以将 `loot_action` 设为 1 来恢复已保存的视图，或设为 2 来为当前玩家抽取战利品。若有插件否决或未获批准，容器不会打开。只有预留容器的插件会收到第二次调用，其中包含 `loot_result` 和只读物品栏。值为 1 时物品栏为空，值为 2 时装有按表抽取的战利品。方块保留原有的战利品表。请在玩家任务中打开受跟踪的虚拟菜单。其他插件仍可否决打开虚拟菜单。此时的 `"container_open"` 没有 `pos`，也无需设置 `loot_action`。
+**请保护好方块。** 预留的箱子或木桶被挖掉或炸毁时，不会掉落任何战利品，该方块的战利品表也会随之消失，所有玩家都无法再从中获取战利品。请在允许取消时取消 `"block_break"`。如需在方块被移除前阻止破坏，请申请 `protect_mining` 权限并使用 `"player_break_check"`。处理 `"explosion"` 时，在不更改 `power` 的情况下从 `blocks` 中移除该方块。
 
-默认情况下，该插件跟踪的所有只能取出物品的虚拟菜单（`take` 非零，`put` 为零）都会执行这项检查。在 `plugin.toml` 顶层设置 `reserved_loot_view = 7`，即可将检查范围限定为调用 `inventory_track_virtual` 时传入键 `7` 的菜单。
+从 API 1.44 起，对于预留的方块，`"container_open"` 提供 `pos`，并在 `reserved_by` 中标明预留容器的插件 ID。所有处理函数看到的都是空的只读物品栏。只有预留容器的插件可以设置 `loot_action`。要恢复已保存的视图，请指定 `LOOT_ACTION_RESUME`（1）。要为当前玩家抽取战利品，请指定 `LOOT_ACTION_ROLL`（2）。改回 `LOOT_ACTION_NONE`（0）即可撤回请求。
 
-在 `"inventory_click"` 中检查 `view` 和 `reserved_by`。两次调用都要将 `loot_action` 设为 1。其他处理函数允许点击后，只有该插件会收到带有 `loot_prepare = 1` 的第二次调用。批准前先记录待处理的取物操作。收到相应的 `"virtual_menu"` 通知后，保存实际槽位内容，再允许下次取物。
+只有预留容器的插件会收到第二次调用。`loot_action` 和 `loot_result` 都使用 `LootAction` 枚举。第二次调用通过 `loot_result` 告知已批准的操作。恢复视图时，只读物品栏为空。抽取战利品时，其中装有新抽取的物品。方块保留原有的战利品表。请在玩家任务中打开受跟踪的虚拟菜单。其他插件仍可通过 `"container_open"` 否决打开虚拟菜单。此次调用没有 `pos`，也无需设置 `loot_action`。
+
+默认情况下，该插件跟踪的所有只能取出物品的虚拟菜单（`take` 非零，`put` 为零）都会执行这项检查。要将检查范围限定为传给 `inventory_track_virtual` 的特定键，请在 `plugin.toml` 顶层设置 `reserved_loot_view = 7` 或 `reserved_loot_view = [7, 9]`。可指定 1 至 32 个非负整数键。
+
+从 API 1.44 起，请在这些菜单的 `"inventory_click"` 中检查 `reserved_by` 和 `reserved_view`。只有预留容器的插件可以设置 `loot_approve = true`，且两次调用都必须设置。其他检查通过后，只有该插件会收到带有 `loot_prepare = true` 的第二次调用。此次批准前先记录待处理的取物操作。两次调用中均可在返回前设置 `loot_approve = false` 撤回批准。收到相应的 `"virtual_menu"` 通知后，请先保存实际槽位内容，再允许下次取物。
+
+无论是打开预留容器还是点击菜单，只要有插件否决、缺少批准或任一有否决权的处理函数出错，操作就会中止。
 
 当某个游戏刻负载较高时，Calcite 可能会延后打开已预留容器的操作、相关菜单中的点击操作，以及预留该容器的插件为玩家安排的一次性任务。每个连接的排队操作仍按原顺序执行。
 
-只有当 `container_open`、`inventory_click` 和 `virtual_menu` 处理函数在玩家列表中只看到操作者也能正常工作时，才在 `plugin.toml` 中设置 `local_inventory_events = true`。广播事件需要所有已启用的插件都选择此模式。
+只有当 `container_open`、`inventory_click` 和 `virtual_menu` 处理函数在玩家列表中只看到操作者也能正常工作时，才在 `plugin.toml` 中设置 `inventory_events_actor_only = true`。广播时，只有监听该事件的已启用插件需要开启此选项。
 
 关闭已打开的菜单或切换到其他菜单时，`"container_close"` 触发一次，虚拟菜单也一样。玩家断开连接时，它在 `"player_quit"` 之前触发。只读快照 `inventory` 仅包含关闭时的容器槽位，处理函数返回后即失效。该处理函数不能取消关闭操作，也不能打开虚拟菜单。打开请求遭拒或玩家关闭自己的物品栏时，不会触发此事件。
 

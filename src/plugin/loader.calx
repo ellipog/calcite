@@ -154,6 +154,9 @@ import world.chunk.{BlockStates, Chunk}
 /// slow.
 pub const SLOW_LOAD_MS: u64 = 250
 
+/// How many ticks the clock alone may put off a reserved click or its menu.
+pub const RESERVATION_WAIT_TICKS: i32 = 3
+
 /// What the loader is told.
 pub struct Settings {
     /// The plugins' folder.
@@ -441,6 +444,10 @@ pub enum Notice {
     FluidRulesConflict(String, String, List<String>)
     TradesConflict(String, String, List<String>)
     LootConflict(String, String, List<String>)
+    /// A block and table prefix reserved by two plugins. Neither can open it.
+    LootReservationConflict(String, String, String)
+    /// A reservation owner with no handler that can answer container_open.
+    MissingLootListener(String)
     /// `[block_rules]` in `plugins/overrides.toml` is invalid or names a plugin without that
     /// claim.
     InvalidBlockRulesOverride
@@ -3573,6 +3580,30 @@ fn mail_host(name: str, got: own Sender<u64>) -> PluginHost {
     return host
 }
 
+@test
+fn only_inventory_listeners_need_to_opt_in() {
+    let rx = Receiver<u64>()
+    var host = mail_host("loot-listeners", rx.sender())
+    _ = host.take_notices()
+    host.plugins[0].manifest.reserved_loot = [(String("minecraft:chest"), String("demo:loot/"))]
+    host.plugins[0].granted |= 1u64 << CAP_RESERVED_LOOT
+    host.subscribe_at(0, EVENT_CONTAINER_OPEN, 1u32 << PRIORITY_OBSERVE)
+    host.reserve_loot()
+    assert(host.take_notices() == [Notice.MissingLootListener("mail")], "an observer can't approve an open")
+    assert(not host.inventory_events_actor_only(EVENT_CONTAINER_OPEN))
+    assert(host.inventory_events_actor_only(EVENT_INVENTORY_CLICK), "an unrelated listener doesn't need to opt in")
+    host.unsubscribe(0)
+    host.subscribe_at(0, EVENT_CONTAINER_OPEN, 1)
+    host.reserve_loot(some(0))
+    assert(host.take_notices().is_empty(), "the owner can now answer")
+    host.plugins[0].manifest.inventory_events_actor_only = true
+    assert(host.inventory_events_actor_only(EVENT_CONTAINER_OPEN))
+    host.plugins[0].manifest.inventory_events_actor_only = false
+    host.plugins[0].enabled = false
+    assert(host.inventory_events_actor_only(EVENT_CONTAINER_OPEN), "disabled listeners don't take part")
+    host.plugins[0].enabled = true
+}
+
 fn letter(channel: u32, size: usize = 0) -> Delivery {
     var payload = List<u8>()
     for _ in 0..size { payload.push(0) }
@@ -4396,8 +4427,8 @@ pub struct PluginHost {
     deadline_watch: Shared<DeadlineWatch>? = none
 }
 
-// Observe-only handlers cannot stop a break, including when they fail.
-fn mining_guard(mask: u32) -> bool {
+// Observe-only handlers cannot approve an open or stop a break.
+fn can_edit_event(mask: u32) -> bool {
     return mask & ((1u32 << PRIORITY_OBSERVE) - 1) != 0
 }
 
@@ -7257,7 +7288,7 @@ impl PluginHost {
             for event in [EVENT_PLAYER_BREAK_CHECK, EVENT_BLOCK_BREAK_CHECK] {
                 let pre = usize(event)
                 if pre >= self.events.len() { continue }
-                if self.events[pre].any(|entry| entry.0 == i and mining_guard(entry.1)) {
+                if self.events[pre].any(|entry| entry.0 == i and can_edit_event(entry.1)) {
                     self.notices.push(Notice.MiningBlocked(self.plugins[i].manifest.id.copy()))
                     break
                 }
@@ -7328,7 +7359,7 @@ impl PluginHost {
         for e in 0..self.events.len() {
             for (plugin, mask) in self.events[e] {
                 // Losing the last protection handler must not turn a refused break into a grant.
-                let protects = mining_check(u32.wrap(e)) and mining_guard(mask)
+                let protects = mining_check(u32.wrap(e)) and can_edit_event(mask)
                 if self.plugins[plugin].enabled or protects {
                     _ = hooks.add(u32.wrap(e))
                     break
@@ -7502,7 +7533,7 @@ impl PluginHost {
             let event = u32.wrap(e)
             if seal_safe_event(event) or (teleport_guarded and event == EVENT_PLAYER_TELEPORT) { continue }
             for (plugin, mask) in self.events[e] {
-                if self.plugins[plugin].enabled or (mining_check(event) and mining_guard(mask)) { return true }
+                if self.plugins[plugin].enabled or (mining_check(event) and can_edit_event(mask)) { return true }
             }
         }
         return false
@@ -7544,21 +7575,49 @@ impl PluginHost {
 
     // Keep a loaded plugin's reservations if a fault disables it. A failed
     // first load never claimed a container.
-    fn reserve_loot(mut self) {
+    fn reserve_loot(mut self, reloaded: usize? = none) {
         var rules = List<(String, String, String)>()
-        for p in self.plugins {
+        let at = usize(EVENT_CONTAINER_OPEN)
+        for (i, p) in self.plugins.enumerate() {
             if not p.reserves_loot() or not self.load_order.contains(p.manifest.id) { continue }
+            if p.enabled and (reloaded == none or reloaded == some(i)) and
+                (at >= self.events.len() or not self.events[at].any(|e| e.0 == i and can_edit_event(e.1))) {
+                self.notices.push(Notice.MissingLootListener(p.manifest.id.copy()))
+            }
+            // One example per pair of owners. A nested directory conflicts
+            // only in the narrower prefix, whichever plugin loaded first.
+            var warned = Set<String>()
             for (block, prefix) in p.manifest.reserved_loot {
+                for (kind, path, other) in rules {
+                    if kind != block or other == p.manifest.id or warned.contains(other) { continue }
+                    if let changed = reloaded {
+                        if changed != i and other != self.plugins[changed].manifest.id { continue }
+                    }
+                    if not prefix.starts_with(path) and not path.starts_with(prefix) { continue }
+                    let overlap = if prefix.len() >= path.len() { prefix.copy() } else { path.copy() }
+                    self.notices.push(Notice.LootReservationConflict("{block}={overlap}", other.copy(), p.manifest.id.copy()))
+                    warned.insert(other.copy())
+                }
                 rules.push((block.copy(), prefix.copy(), p.manifest.id.copy()))
             }
         }
         self.loot_rules = if rules.is_empty() { none } else { some(Shared(rules)) }
     }
 
+    /// A broadcast needs the full player list if any of its enabled listeners needs it.
+    pub fn inventory_events_actor_only(self, event: u32) -> bool {
+        let at = usize(event)
+        if at < self.events.len() {
+            for (i, _) in self.events[at] {
+                if self.plugins[i].enabled and not self.plugins[i].manifest.inventory_events_actor_only { return false }
+            }
+        }
+        return true
+    }
+
     pub fn reserved_view(self, owner: usize, key: i64) -> bool {
         if not self.plugins[owner].reserves_loot() { return false }
-        if let wanted = self.plugins[owner].manifest.reserved_loot_view { return wanted == key }
-        return true
+        return self.plugins[owner].manifest.reserved_loot_views.is_empty() or self.plugins[owner].manifest.reserved_loot_views.contains(key)
     }
 
     pub fn reservation_room(self, owner: usize, elapsed: u64) -> bool {
@@ -7646,7 +7705,21 @@ impl PluginHost {
         let load_call = once or (if let n = notice { n.loading } else { false })
         let budget = if load_call { Budget.Load } else if self.client == 0 { Budget.Tick } else if lifecycle { Budget.Packet } else { Budget.Client }
         let tick_limited = not load_call and event != EVENT_PLAYER_JOIN and event != EVENT_HOT_RESTART_ADOPT
-        let reserved = self.loot_rules != none and (event == EVENT_CONTAINER_OPEN or event == EVENT_INVENTORY_CLICK) and compound_of(input).contains("reserved_by")
+        // These events have a single editable field, the owner's decision.
+        // An ordinary inventory, a result and the virtual open reporting it
+        // have no decision to edit. Cancellation is independent of approval.
+        let loot_event = event == EVENT_CONTAINER_OPEN or event == EVENT_INVENTORY_CLICK
+        var reserved = false
+        var approver: String? = none
+        if loot_event and self.loot_rules != none {
+            let fields = compound_of(input)
+            if let Tag.Str(owner) = fields.find("reserved_by") {
+                reserved = true
+                if event == EVENT_INVENTORY_CLICK or (fields.contains("pos") and not fields.contains("loot_result")) {
+                    approver = some(owner.copy())
+                }
+            }
+        }
         var unjudged = false
         let filters = filterable(event)
         for priority in 0..=PRIORITY_OBSERVE {
@@ -7701,7 +7774,8 @@ impl PluginHost {
                         },
                     }
                 }
-                self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe and notice == none, global: scope == SCOPE_GLOBAL, break_frame: frame.copy(), fixed: fixed.copy(), inventory: snapshot, inventory_writable: live_inventory and not observe, entity: entity })
+                let editable = not loot_event or (if let id = approver { self.plugins[plugin].manifest.id == id } else { false })
+                self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: editable and not observe and notice == none, global: scope == SCOPE_GLOBAL, break_frame: frame.copy(), fixed: fixed.copy(), inventory: snapshot, inventory_writable: live_inventory and not observe, entity: entity })
                 // One that can cancel it is asked however late the tick is, or what it would refuse
                 // happens (CAL-3388, D2716).
                 let refuses = info.cancellable and cancellable and not observe
@@ -9623,11 +9697,18 @@ impl PluginHost {
     // False where this tick had no time left for the task.
     fn fire_taken(mut self, f: Firing) -> bool {
         let i = self.find(f.plugin) else return true
-        // The owner's one-shot player tasks can present a menu. Leave room
-        // for the callback and its menu before the cutoff, or try next tick.
+        // A one-shot can present an approved roll. Its original due tick
+        // survives put_back, so a run of late ticks cannot keep it waiting
+        // for spare time forever. The plugin's own tick budget still applies.
         let presentation = f.period == 0 and self.plugins[i].reserves_loot() and
             (if let Follows.Player(_) = f.follows { true } else { false })
-        if presentation and not gate(self.bindings.clocks, self.plugins[i].guard.reservation_task_room()) { return false }
+        var overdue = false
+        if presentation {
+            if let s = self.services {
+                overdue = s.value.task_tick().saturating_sub(f.due) >= i64(RESERVATION_WAIT_TICKS)
+            }
+            if not overdue and not gate(self.bindings.clocks, self.plugins[i].guard.reservation_task_room()) { return false }
+        }
         let bound = match f.follows {
             Follows.Global => true,
             Follows.Player(id) => self.bind_target(id),
@@ -9636,7 +9717,7 @@ impl PluginHost {
         }
         if not bound { return true }
         let scope = if f.follows == Follows.Global { SCOPE_GLOBAL } else { SCOPE_REGION }
-        let out = self.call(i, "task", scope, Budget.Tick, CALL_KIND_TASK, u64(f.callback), f.captures)
+        let out = self.call(i, "task", scope, Budget.Tick, CALL_KIND_TASK, u64(f.callback), f.captures, tick_limited: not overdue)
         self.clear_region()
         return not self.out_of_time(i, out)
     }
@@ -11291,7 +11372,7 @@ impl PluginHost {
         if let Backend.Native(lib) = mut old.backend { _ = lib.update_batch(0, MineUpdate.Clear) }
         self.retire(old.backend)
         self.plugins.insert(i, fresh)
-        self.reserve_loot()
+        self.reserve_loot(some(i))
         // The events the old version heard and the new one doesn't go as if no plugin heard them,
         // and the ones it adds are heard.
         self.rebuild_hooks()

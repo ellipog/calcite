@@ -302,10 +302,10 @@ Gracz kliknął w otwartym pojemniku lub we własnym ekwipunku. Dotyczy to takż
 | `button` | `i32` | nie | Przycisk myszy lub klawisz paska szybkiego dostępu. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nie | Akcja wywołana kliknięciem. |
 | `carried` | `item` | nie | Stos trzymany na kursorze. Pole pomijane, gdy kursor jest pusty. Opcjonalne. |
-| `view` | `i64` | nie | Numer widoku zarezerwowanego wirtualnego ekwipunku, z którego można tylko wyjmować przedmioty. Opcjonalne. |
-| `reserved_by` | `str` | nie | Wtyczka, do której należy ten zarezerwowany widok. Opcjonalne. |
-| `loot_prepare` | `i32` | nie | Wartość 1 przy drugim wywołaniu właściciela, gdy pozostałe wtyczki zezwoliły już na kliknięcie. Opcjonalne. |
-| `loot_action` | `i32` | tak | Tylko właściciel może ustawić wartość 1. Przed przeniesieniem przedmiotów musi wyrazić zgodę w obu wywołaniach. Opcjonalne. |
+| `reserved_view` | `i64` | nie | Numer widoku zarezerwowanego menu, z którego można tylko zabierać przedmioty. Od wersji 1.44. Opcjonalne. |
+| `reserved_by` | `str` | nie | Wtyczka będąca właścicielem zarezerwowanego widoku. Od wersji 1.44. Opcjonalne. |
+| `loot_prepare` | `bool` | nie | Wartość `true` w drugim wywołaniu, które trafia tylko do właściciela po pomyślnym przejściu pozostałych kontroli. Od wersji 1.44. Opcjonalne. |
+| `loot_approve` | `bool` | tak | Tylko właściciel może zatwierdzić kliknięcie. Musi ustawić `true` w obu wywołaniach i może cofnąć zgodę, ustawiając `false`. Od wersji 1.44. Opcjonalne. |
 
 ## container_open
 
@@ -320,9 +320,9 @@ Gracz otwiera pojemnik.
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `pos` | `block_pos` | nie | Blok pojemnika. Pole pomijane dla pojemników bez bloku, np. należących do bytu. Opcjonalne. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nie | Ekwipunek pojemnika. |
-| `reserved_by` | `str` | nie | Wtyczka, która zarezerwowała ten nieotwarty pojemnik. Opcjonalne. |
-| `loot_action` | `i32` | tak | Przed otwarciem pojemnika tylko właściciel może zażądać przywrócenia zapisanego widoku (1) lub wylosowania nowych łupów (2). Opcjonalne. |
-| `loot_result` | `i32` | nie | Zatwierdzona czynność, którą serwer przekazuje tylko właścicielowi. Przy wartości 1 ekwipunek jest pusty, a przy 2 zawiera nowe łupy. Opcjonalne. |
+| `reserved_by` | `str` | nie | Wtyczka, która zarezerwowała ten nieotwierany jeszcze pojemnik. Od wersji 1.44. Opcjonalne. |
+| `loot_action` | [`enum:LootAction`](types.md#lootaction) | tak | Tylko właściciel może zażądać losowania lub wznowienia zapisanego widoku. Wartość `none` wycofuje żądanie. Od wersji 1.44. Opcjonalne. |
+| `loot_result` | [`enum:LootAction`](types.md#lootaction) | nie | Tylko właściciel otrzymuje wynik. Dla `resume` ekwipunek jest pusty, a dla `roll` zawiera nowe łupy. Od wersji 1.44. Opcjonalne. |
 
 ## container_close
 

@@ -302,10 +302,10 @@ Un jugador hizo clic en un contenedor abierto o en su inventario, incluidos los 
 | `button` | `i32` | no | El botón del ratón o la tecla de la barra rápida. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | no | La acción del clic. |
 | `carried` | `item` | no | La pila en el cursor, omitida si está vacía. Opcional. |
-| `view` | `i64` | no | El número de vista del inventario virtual reservado que solo permite retirar objetos. Opcional. |
-| `reserved_by` | `str` | no | El plugin propietario de esta vista reservada. Opcional. |
-| `loot_prepare` | `i32` | no | Vale 1 en la segunda llamada al propietario, una vez que los demás plugins han permitido el clic. Opcional. |
-| `loot_action` | `i32` | sí | Solo el propietario puede asignarle el valor 1. Debe aprobar ambas llamadas antes de que se mueva ningún objeto. Opcional. |
+| `reserved_view` | `i64` | no | El número de vista del menú reservado que solo permite retirar objetos. Desde la versión 1.44. Opcional. |
+| `reserved_by` | `str` | no | El plugin propietario de esta vista reservada. Desde la versión 1.44. Opcional. |
+| `loot_prepare` | `bool` | no | Vale `true` en la segunda llamada, que solo recibe el propietario una vez superadas las demás comprobaciones. Desde la versión 1.44. Opcional. |
+| `loot_approve` | `bool` | sí | Solo el propietario puede aprobar el clic. Debe indicar `true` en ambas llamadas y puede retirar la aprobación con `false`. Desde la versión 1.44. Opcional. |
 
 ## container_open
 
@@ -320,9 +320,9 @@ Un jugador está abriendo un contenedor.
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `pos` | `block_pos` | no | El bloque del contenedor. Se omite si no tiene bloque, como el contenedor de una entidad. Opcional. |
 | `inventory` | [`handle:inventory`](README.md#handles) | no | El inventario del contenedor. |
-| `reserved_by` | `str` | no | El plugin que reservó este contenedor sin abrir. Opcional. |
-| `loot_action` | `i32` | sí | Solo el propietario puede solicitar una vista guardada (1) o un nuevo sorteo de botín (2) antes de abrir el contenedor. Opcional. |
-| `loot_result` | `i32` | no | La acción aprobada, que solo recibe el propietario. Con 1 el inventario está vacío y con 2 contiene el nuevo botín. Opcional. |
+| `reserved_by` | `str` | no | El plugin que reservó este contenedor aún sin abrir. Desde la versión 1.44. Opcional. |
+| `loot_action` | [`enum:LootAction`](types.md#lootaction) | sí | Solo el propietario puede solicitar botín nuevo o retomar una vista guardada. Con `none` retira la solicitud. Desde la versión 1.44. Opcional. |
+| `loot_result` | [`enum:LootAction`](types.md#lootaction) | no | Solo el propietario recibe el resultado. Con `resume` el inventario está vacío y con `roll` contiene el nuevo botín. Desde la versión 1.44. Opcional. |
 
 ## container_close
 
