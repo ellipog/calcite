@@ -47,6 +47,8 @@ import storage.players.{PlayerFiles}
 import test.support.hostile.{Rig, Vanilla, VanillaBoot, answer, click_slot, information, open_server_on, packet, stopped, use_on}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child, run_child_on}
 import world.enchanting.{enchanting_of}
+import world.entity_errors.{entity_field_errors, player_field_errors}
+import worldgen.block_entities.{loaded_saved_with}
 import world.inventory.{Inventory}
 import world.menu.{same_components}
 import world.pos.{BlockPos}
@@ -634,10 +636,8 @@ fn older_records(blade: Tag) {
     assert(older_event(EVENT_BLOCK_BREAK_COMMITTED, other, none) == none)
 }
 
-fn saved_items(with_plugin: ItemCodecs, vanilla: ItemCodecs) {
-    var missing = MissingEnchantments.new()
-    var without = vanilla.copy()
-    without.missing_levels = some(missing.reports.sender())
+fn saved_items(with_plugin: ItemCodecs, without: ItemCodecs) {
+    var missing = MissingEnchantments {}
     let Tag.Compound(data) = parse(String(#"
     {Inventory:[
         {Slot:0b,id:"minecraft:diamond_sword",components:{"minecraft:enchantments":{"runes:edge":2,"minecraft:unbreaking":3},"minecraft:custom_data":{"runes:owner":"Steve"}}},
@@ -651,16 +651,57 @@ fn saved_items(with_plugin: ItemCodecs, vanilla: ItemCodecs) {
     let loaded = Inventory.read(data, with_plugin)
     let normal = round_trip(loaded, with_plugin)
     let paused = round_trip(loaded, without)
-    assert(missing.take_names() == [String("runes:edge")])
-    _ = round_trip(loaded, without)
-    assert(missing.take_names().is_empty(), "one warning across reads")
+    let names = player_field_errors(without, data).missing_levels
+    assert(names.len() == 6, "equipment, books and nested items: {names}")
+    assert(missing.firsts(names) == [String("runes:edge")])
+    assert(missing.firsts(player_field_errors(without, data).missing_levels).is_empty(), "one warning across reads")
+    assert(player_field_errors(with_plugin, data).missing_levels.is_empty())
+
+    let Tag.Compound(ignored) = parse(String(#"
+    {Inventory:[
+        {Slot:36b,id:"minecraft:stick",components:{"minecraft:enchantments":{"lost:invalid":1}}},
+        {Slot:0b,id:"minecraft:stick",components:{"minecraft:enchantments":{"lost:replaced":1}}},
+        {Slot:0b,id:"minecraft:stick"}
+    ],EnderItems:[
+        {Slot:27b,id:"minecraft:stick",components:{"minecraft:enchantments":{"lost:invalid":1}}},
+        {Slot:26b,id:"minecraft:stick",components:{"minecraft:enchantments":{"lost:kept":1}}}
+    ]}
+    "#))! else panic("saved slots")
+    assert(player_field_errors(without, ignored).missing_levels == [String("lost:kept")])
+
     let absent = parse(String(#"{id:"minecraft:book",components:{"minecraft:enchantments":{"gone:other":1}}}"#))!
     assert(without.copied_stack(absent) == none)
-    assert(missing.take_names().is_empty(), "a rejected plugin copy must not warn")
-    assert(without.saved_stack(absent) != none)
-    assert(missing.take_names() == [String("gone:other")])
+    var drop = JavaHashMap<String, Tag>()
+    drop.insert(String("Item"), absent.copy())
+    let item = entity_field_errors(without, String("minecraft:item"), drop)
+    assert(missing.firsts(item.missing_levels) == [String("gone:other")])
+    let Tag.Compound(chest) = parse(String(#"
+    {Items:[
+        {Slot:0b,id:"minecraft:stick",components:{"minecraft:enchantments":{"lost:replaced":1}}},
+        {Slot:50b,id:"minecraft:stick",components:{"minecraft:enchantments":{"lost:invalid":1}}},
+        {Slot:0b,id:"minecraft:stick",components:{"minecraft:enchantments":{"runes:edge":1}}}
+    ]}
+    "#))! else panic("saved chest")
+    var problems = List<String>()
+    var from_chest = List<String>()
+    let unpacked_chest = loaded_saved_with(String("minecraft:chest"), chest, some(Shared(without.copy())), none, |_: String| true, mut problems, mut from_chest)!
+    assert(problems.is_empty() and unpacked_chest["Items"].to_snbt().contains(INACTIVE))
+    assert(from_chest == [String("runes:edge")] and missing.firsts(from_chest).is_empty())
+
+    let Tag.Compound(vault) = parse(String(#"
+    {server_data:{items_to_eject:[
+        {id:"minecraft:stick",components:{"minecraft:enchantments":{"lost:aborted":1}}},
+        {id:"minecraft:never_existed"}
+    ]}}
+    "#))! else panic("saved vault")
+    var from_vault = List<String>()
+    _ = loaded_saved_with(String("minecraft:vault"), vault, some(Shared(without.copy())), none, |_: String| true, mut problems, mut from_vault)!
+    assert(from_vault.is_empty(), "a discarded batch should not warn")
+
     let still = round_trip(paused, without)
-    assert(missing.take_names().is_empty())
+    var saved_again = JavaHashMap<String, Tag>()
+    still.write(mut saved_again, 0)
+    assert(player_field_errors(without, saved_again).missing_levels.is_empty(), "already inactive levels stay quiet")
     let again = round_trip(still, with_plugin)
     let streams = Streams.new()
     for i in 0usize..5usize {

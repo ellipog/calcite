@@ -211,7 +211,7 @@ import worldgen.blending.{OldChunk}
 import worldgen.secret.{Keyed}
 import worldgen.predicates.{PredAccess, Readers}
 import worldgen.biome_manager.{corner}
-import worldgen.block_entities.{components_loaded, fresh_of, front_across, kept_next_spawn, loaded_reporting_with, plugins_own, spawn_data_reads, spawns_alone, test_instance_reads, wide_spawner_counts}
+import worldgen.block_entities.{components_loaded, fresh_of, front_across, kept_next_spawn, loaded_reporting_with, loaded_saved_with, plugins_own, spawn_data_reads, spawns_alone, test_instance_reads, wide_spawner_counts}
 import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
 import registry.registries.{Registries}
 import world.variants.{MobFacts}
@@ -4006,6 +4006,7 @@ pub struct Level {
     adventure_base: i64 = -(1i64 << 40)
     adventure_made: i64 = 0
     lines: List<Entry> = List<Entry>()
+    missing_enchantments: List<String> = []
     /// The templates the server holds by ID, `StructureTemplateManager`'s `structureRepository`
     /// where a structure block saved one, `getOrCreate`, which every level has (CAL-415).
     pub templates: Map<String, Shared<Template>> = Map<String, Shared<Template>>()
@@ -9393,6 +9394,14 @@ impl Level {
     pub fn take_lines(mut self) -> List<Entry> {
         let out = self.lines.copy()
         self.lines.clear()
+        return out
+    }
+
+    /// Names kept on saved block entities for the server to report once across all levels.
+    pub fn take_missing_enchantments(mut self) -> List<String> {
+        if self.missing_enchantments.is_empty() { return [] }
+        let out = self.missing_enchantments.copy()
+        self.missing_enchantments.clear()
         return out
     }
 
@@ -22335,12 +22344,13 @@ impl Level {
         let state = self.own_state(k, pos.x, pos.y, pos.z) ?? f.ids.air_state
         var lines = List<Entry>()
         var missing = List<String>()
+        var ignored = List<String>()
         let ids = if self.block_entity_ids.is_empty() { block_entity_ids() } else { self.block_entity_ids.copy() }
         if let t = self.terrain {
             let raw = t.value.columns.pending_tag(k, pos) else return none
-            return self.promoted(f, ids, raw, pos, state, mut lines, mut missing)
+            return self.promoted(f, ids, raw, pos, state, mut lines, mut missing, mut ignored)
         }
-        return self.promoted(f, ids, self.columns.pending[k][pos], pos, state, mut lines, mut missing)
+        return self.promoted(f, ids, self.columns.pending[k][pos], pos, state, mut lines, mut missing, mut ignored)
     }
 
     // Whether a block entity waits at `pos` in the chunk at `k` to be promoted (CAL-913).
@@ -22505,7 +22515,8 @@ impl Level {
         }
         var lines = List<Entry>()
         var missing = List<String>()
-        let promoted = self.promoted(f, self.block_entity_ids, t, pos, state, mut lines, mut missing)
+        var enchantments = List<String>()
+        let promoted = self.promoted(f, self.block_entity_ids, t, pos, state, mut lines, mut missing, mut enchantments)
         for e in lines {
             self.lines.push(e.copy())
         }
@@ -22513,6 +22524,7 @@ impl Level {
             self.report(m)
         }
         let made = promoted else return
+        if not enchantments.is_empty() { self.missing_enchantments.extend(enchantments) }
         self.own_block_entities(k)
         self.columns.set_held_hopper(k, pos, is_hopper_tag(made))
         let made_listener = listens(made)
@@ -30052,6 +30064,7 @@ impl Level {
         var kept = List<Tag>()
         var changed = false
         var lines = List<Entry>()
+        var enchantments = List<String>()
         let at = unpacked(k)
         let (cx, cz) = (at.x, at.z)
         for read in all {
@@ -30071,7 +30084,7 @@ impl Level {
             if made != none and kind_of(t) == made {
                 self.note_listener_read(pos, t)
                 self.note_spawner_read(pos, t)
-                let normal = self.loaded_from_disk(f, t.copy(), state, pos, mut lines)
+                let normal = self.loaded_from_disk(f, t.copy(), state, pos, mut lines, mut enchantments)
                 changed = changed or normal != t
                 kept.push(normal)
                 continue
@@ -30080,7 +30093,7 @@ impl Level {
                 some((loaded, rewritten)) => {
                     self.note_listener_read(pos, loaded)
                     self.note_spawner_read(pos, loaded)
-                    let normal = self.loaded_from_disk(f, loaded.copy(), state, pos, mut lines)
+                    let normal = self.loaded_from_disk(f, loaded.copy(), state, pos, mut lines, mut enchantments)
                     changed = changed or rewritten or normal != loaded
                     kept.push(normal)
                 },
@@ -30090,6 +30103,7 @@ impl Level {
         for e in lines {
             self.lines.push(e.copy())
         }
+        if not enchantments.is_empty() { self.missing_enchantments.extend(enchantments) }
         if not changed {
             return waiting
         }
@@ -30216,10 +30230,10 @@ impl Level {
     // `loadStatic`'s, none where it can't make one, loaded by its type as `loaded_from_disk` has
     // it (CAL-869). What vanilla logs goes in `lines`; a fresh one Calcite can't make yet is kept
     // as it was saved, and named in `missing`.
-    fn promoted(self, f: Facts, ids: OpenHashMap<String, i32>, t: Tag, pos: BlockPos, state: u32, lines: mut List<Entry>, missing: mut List<String>) -> Tag? {
+    fn promoted(self, f: Facts, ids: OpenHashMap<String, i32>, t: Tag, pos: BlockPos, state: u32, lines: mut List<Entry>, missing: mut List<String>, enchantments: mut List<String>) -> Tag? {
         let made = f.state_entity_kind(state)
         if made != none and kind_of(t) == made {
-            return some(self.loaded_from_disk(f, t.copy(), state, pos, mut lines))
+            return some(self.loaded_from_disk(f, t.copy(), state, pos, mut lines, mut enchantments))
         }
         if is_dummy(t) {
             let state_text = f.codec.java_text(state)
@@ -30241,7 +30255,7 @@ impl Level {
             return some(made_block_entity(kind, data, pos))
         }
         let (loaded, _) = load_static(t, pos, f.codec.java_text(state), made, ids, true, mut lines) else return none
-        return some(self.loaded_from_disk(f, loaded.copy(), state, pos, mut lines))
+        return some(self.loaded_from_disk(f, loaded.copy(), state, pos, mut lines, mut enchantments))
     }
 
     // A block entity a chunk read from the disk saved, `saved`, whose block is `state`, as it
@@ -30252,20 +30266,22 @@ impl Level {
     // its codecs, or a jigsaw whose block's facing isn't known, is kept as saved (CAL-952).
     // What its `TagValueInput` reported, the block entity at `pos`, is logged as `loadStatic`'s
     // `ScopedCollector` logs it, under the block entity's `problemPath` (CAL-851).
-    fn loaded_from_disk(self, f: Facts, saved: own Tag, state: u32, pos: BlockPos, lines: mut List<Entry>) -> Tag {
+    fn loaded_from_disk(self, f: Facts, saved: own Tag, state: u32, pos: BlockPos, lines: mut List<Entry>, enchantments: mut List<String>) -> Tag {
         let items = self.shared_items.copy() else return saved
         let kind = kind_of(saved.copy()) else return saved
         if self.custom_block_entity_id(kind.copy()) != none { return saved }
         let Tag.Compound(before) = saved else return saved
         var problems = List<String>()
         let trial_loot = self.loot.copy()
-        var after = match loaded_reporting_with(kind.copy(), before.copy(), some(items.copy()), front_across(f.codec, state), |id: String| match trial_loot {
+        var names = List<String>()
+        var after = match loaded_saved_with(kind.copy(), before.copy(), some(items.copy()), front_across(f.codec, state), |id: String| match trial_loot {
             some(l) => l.value.trial_spawner(id) != none,
             none => true,
-        }, mut problems) {
+        }, mut problems, mut names) {
             ok(a) => a,
             err(_) => return Tag.Compound(before),
         }
+        if not names.is_empty() { enchantments.extend(names) }
         // `BlockEntity.loadWithComponents` decodes `components` via `DataComponentMap.CODEC`
         // (`DataComponentType.VALUE_MAP_CODEC`), reporting errors and dropping malformed entries
         // (CAL-1424).
