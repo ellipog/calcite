@@ -187,7 +187,7 @@ Neben `mob` sind für einen solchen Typ `callbacks` (nur `interact`), `category`
 - **Mob-Obergrenzen** zählen ihn in seiner `category` (Standard ist die der Basis). Er erscheint nicht von selbst.
 - **Clients** sehen die Basis, sofern sie den Typ nicht über ihre Registerzuordnung kennen.
 
-Aufrufe und Registrierungen mit seiner ID sowie sein `interact`-Callback sind ab API 1.36 verfügbar.
+Aufrufe und Registrierungen mit seiner ID sowie sein `interact`-Callback sind ab API 1.51 verfügbar.
 
 Attribute werden mit jedem Mob gespeichert, eine geänderte Definition gilt also nur für später erzeugte.
 

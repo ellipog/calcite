@@ -187,7 +187,7 @@ Además de `mob`, un tipo así admite `callbacks` (solo `interact`), `category`,
 - **Los límites de criaturas** la cuentan en su `category` (por defecto, la de la base). No aparece por sí sola.
 - **Los clientes** ven la base, salvo que conozcan el tipo por su remapeo.
 
-Las llamadas y reclamaciones que aceptan su ID y su callback `interact` llegaron con la API 1.36.
+Las llamadas y reclamaciones que aceptan su ID y su callback `interact` llegaron con la API 1.51.
 
 Los atributos se guardan con cada criatura, así que una definición cambiada solo afecta a las que se crean después.
 

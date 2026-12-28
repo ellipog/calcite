@@ -187,7 +187,7 @@ Oprócz `mob` taki typ może mieć `callbacks` (tylko `interact`), `category`, `
 - **Limity mobów** liczą go w jego `category` (domyślnie takiej jak u moba bazowego). Nie pojawia się samoczynnie.
 - **Klienci** widzą moba bazowego, chyba że znają ten typ dzięki mapowaniu rejestrów.
 
-Wywołania i rejestracje przyjmujące jego ID oraz funkcja zwrotna `interact` są dostępne od API 1.36.
+Wywołania i rejestracje przyjmujące jego ID oraz funkcja zwrotna `interact` są dostępne od API 1.51.
 
 Atrybuty są zapisywane z każdym mobem, więc zmieniona definicja dotyczy tylko mobów utworzonych później.
 

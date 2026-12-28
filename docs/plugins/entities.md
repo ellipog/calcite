@@ -187,7 +187,7 @@ Beside `mob`, such a type takes `callbacks` (only `interact`), `category`, `summ
 - **Mob caps** count it in its `category` (default the base's). It doesn't spawn by itself.
 - **Clients** are shown the base, unless they know the type through their remap.
 
-Calls and claims that take its ID, and its `interact` callback, came in API 1.36.
+Calls and claims that take its ID, and its `interact` callback, came in API 1.51.
 
 An attribute is saved with each mob, so a changed definition reaches only those made after it.
 
