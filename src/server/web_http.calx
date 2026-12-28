@@ -14,6 +14,7 @@ module server.web_http
 
 import plugin.web.{climbs}
 import std.bytes.{find}
+import std.net.{Ip}
 
 /// The most bytes a request's head may be, and an answer's.
 pub const MAX_HEAD: usize = 16384
@@ -60,8 +61,15 @@ impl Request {
     pub fn for_page(self) -> bool {
         if self.method != "GET" and self.method != "HEAD" { return false }
         for v in values(self.headers, "accept") {
-            for part in v.split(",") {
-                if trimmed(part.split(";")[0].copy()).to_lower_root() == "text/html" { return true }
+            for part in split_unquoted(v.copy(), b',') {
+                let fields = split_unquoted(part.copy(), b';')
+                if trimmed(fields[0].copy()).to_lower_root() != "text/html" { continue }
+                var refused = false
+                for i in 1..fields.len() {
+                    let param = trimmed(fields[i].copy()).to_lower_root()
+                    if param.starts_with("q=") { refused = quality_is_zero(param[2..].copy()) }
+                }
+                if not refused { return true }
             }
         }
         return false
@@ -213,6 +221,32 @@ fn trimmed(text: String) -> String {
     return text[from..to].copy()
 }
 
+// `text` split at each `sep` outside a quoted string, with `\` escaping the next byte in one.
+fn split_unquoted(text: String, sep: u8) -> List<String> {
+    let bytes = text.to_bytes()
+    var out = List<String>()
+    var start: usize = 0
+    var i: usize = 0
+    var quoted = false
+    var escaped = false
+    while i < bytes.len() {
+        let b = bytes[i]
+        if quoted {
+            if escaped { escaped = false }
+            else if b == b'\\' { escaped = true }
+            else if b == b'"' { quoted = false }
+        } else if b == b'"' {
+            quoted = true
+        } else if b == sep {
+            out.push(text[start..i].copy())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(text[start..].copy())
+    return out
+}
+
 /// The values of each header called `name`, in lowercase, in their order.
 pub fn values(headers: List<(String, String)>, name: str) -> List<String> {
     var out = List<String>()
@@ -267,13 +301,72 @@ fn framing(headers: List<(String, String)>, modern: bool) -> Length? {
     return some(if n == 0 { Length.Nothing } else { Length.Bytes(n) })
 }
 
+// Whether a media range's quality is zero, which refuses its type.
+fn quality_is_zero(q: String) -> bool {
+    let bytes = q.to_bytes()
+    if bytes.is_empty() or bytes[0] != b'0' or bytes.len() > 5 { return false }
+    if bytes.len() == 1 { return true }
+    if bytes[1] != b'.' { return false }
+    for i in 2..bytes.len() {
+        if bytes[i] != b'0' { return false }
+    }
+    return true
+}
+
 // Whether `host` is one a `Host` header may name: a name or an address, and a port.
 fn is_host(host: String) -> bool {
     if host.is_empty() or host.len() > 300 { return false }
-    for b in host.to_bytes() {
-        if not is_plain(b) and b != b'.' and b != b'-' and b != b'_' and b != b':' and b != b'[' and b != b']' { return false }
+    if host.starts_with("[") {
+        let close = host.find("]") else return false
+        let rest = host[close + 1..].copy()
+        if not rest.is_empty() and (not rest.starts_with(":") or not is_port(rest[1..].copy())) { return false }
+        return is_ip_literal(host[1..close].copy())
+    }
+    var name = host.copy()
+    if let at = host.find(":") {
+        name = host[..at].copy()
+        if not is_port(host[at + 1..].copy()) { return false }
+    }
+    if name.is_empty() { return false }
+    for b in name.to_bytes() {
+        if not is_plain(b) and b != b'.' and b != b'-' and b != b'_' { return false }
     }
     return true
+}
+
+// `port = *DIGIT`.
+fn is_port(text: String) -> bool {
+    for b in text.to_bytes() {
+        if b < b'0' or b > b'9' { return false }
+    }
+    return true
+}
+
+// `IP-literal = "[" ( IPv6address / IPvFuture ) "]"`.
+fn is_ip_literal(inner: String) -> bool {
+    if inner.is_empty() or inner.contains("%") { return false }
+    if let ip = Ip.parse(inner.copy()) { return not ip.is_v4() }
+    let bytes = inner.to_bytes()
+    if bytes.len() < 4 or (bytes[0] != b'v' and bytes[0] != b'V') { return false }
+    var i: usize = 1
+    while i < bytes.len() and is_hex(bytes[i]) { i += 1 }
+    if i == 1 or i >= bytes.len() or bytes[i] != b'.' or i + 1 >= bytes.len() { return false }
+    i += 1
+    while i < bytes.len() {
+        if not is_ipvfuture_unit(bytes[i]) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn is_hex(b: u8) -> bool {
+    return (b >= b'0' and b <= b'9') or (b >= b'a' and b <= b'f') or (b >= b'A' and b <= b'F')
+}
+
+// `unreserved / sub-delims / ":"`.
+fn is_ipvfuture_unit(b: u8) -> bool {
+    if is_plain(b) or b == b'-' or b == b'.' or b == b'_' or b == b'~' { return true }
+    return b == b'!' or b == b'$' or b == b'&' or b == b'\'' or b == b'(' or b == b')' or b == b'*' or b == b'+' or b == b',' or b == b';' or b == b'=' or b == b':'
 }
 
 /// The request whose whole head is `head`, or the HTTP status that says why it's refused.
@@ -321,7 +414,7 @@ pub fn read_answer(head: List<u8>, to_head: bool) -> Answer? {
         if b < b'0' or b > b'9' { return none }
     }
     let status = i32(digits[0] - b'0') * 100 + i32(digits[1] - b'0') * 10 + i32(digits[2] - b'0')
-    if status < 100 or (first.len() > 12 and first.to_bytes()[12] != 32) { return none }
+    if status < 100 or status > 599 or (first.len() > 12 and first.to_bytes()[12] != 32) { return none }
     let reason = if first.len() > 13 { first[13..].copy() } else { String() }
     let headers = headers_of(lines) else return none
     if names_too_many(headers) { return none }
@@ -680,6 +773,17 @@ fn a_request_that_could_be_read_two_ways_is_refused() {
 }
 
 @test
+fn a_host_names_one_host_and_port() {
+    for host in ["a", "a.example", "a.example:25565", "a_b.example.", "[::1]", "[2001:db8::1]:25565", "[v1.fe80::a]"] {
+        assert(status_of("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n") == 200, host)
+    }
+    for host in ["a:abc", "a:b:c", ":80", "::1", "[::1", "[]", "[::1]x", "[::1]:abc", "[::1]:80:90", "[127.0.0.1]", "[v1.]", "[v.x]"] {
+        assert(status_of("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n") == 400, host)
+    }
+    assert(status_of("GET / HTTP/1.0\r\nHost: a:abc\r\n\r\n") == 400)
+}
+
+@test
 fn a_name_holds_what_http_lets_it() {
     for b in 0u8..128 {
         let marks = "!#$%&'*+-.^_`|~"
@@ -782,6 +886,36 @@ fn an_answer_ends_where_http_says() {
     }
     let head = text_of(answer_head(read("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close, X-Hop\r\nX-Hop: 1\r\nSet-Cookie: a\r\nSet-Cookie: b", true)!, Length.Nothing, true))
     assert(head == "HTTP/1.1 200 OK\r\nSet-Cookie: a\r\nSet-Cookie: b\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n", head)
+}
+
+@test
+fn a_status_is_a_hundred_to_five_ninety_nine() {
+    let read = |code: str| read_answer("HTTP/1.1 {code} Weird\r\nContent-Length: 0\r\n\r\n".to_bytes(), false)
+    for code in ["099", "600", "700", "999"] {
+        let got: Answer? = read(code)
+        assert(got == none, code)
+    }
+    for code in ["100", "199", "200", "399", "500", "599"] {
+        assert(read(code) != none, code)
+    }
+}
+
+@test
+fn an_accept_that_refuses_html_does_not_open_a_page() {
+    let opens = |accept: str| {
+        let r = read_request("GET /a HTTP/1.1\r\nHost: a\r\nAccept: {accept}\r\n\r\n".to_bytes())!
+        let answer = away_answer(some(r), "not yet", waiting_page("nb", "Ikke ennå", "Snart."), true)
+        String.from_utf8(answer)!.contains("Content-Type: text/html; charset=utf-8\r\n")
+    }
+    assert(not opens("text/html;q=0"))
+    assert(not opens("text/html; q=0.000, application/json"))
+    assert(not opens("text/html;level=1;q=0"))
+    assert(not opens("text/html;Q=0"))
+    assert(not opens("text/html;foo=\"a,b\";q=0"))
+    assert(not opens("text/plain;foo=\"x,text/html;q=0\""))
+    assert(opens("text/html;foo=\"a,b\";q=0.5"))
+    assert(opens("application/xhtml+xml, text/html;q=0.1"))
+    assert(opens("text/html;q=0.001"))
 }
 
 @test
