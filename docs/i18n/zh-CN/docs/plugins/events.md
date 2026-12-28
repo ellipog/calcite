@@ -407,6 +407,14 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 观察者只需 `events`。能否决破坏的处理器还需要 `protect_mining`。处理器出错时服务器会阻止此次破坏。如果插件因多次出错而被停用，挖掘将一直被阻止，直到管理员修复或移除插件并重启服务器。
 
+从 API 1.47 起，不承担保护作用的插件可以使用 `required: false`，让挖掘在插件被停用后无需其处理器也能继续：
+
+```calx
+@on("player_break_check", required: false)
+```
+
+插件运行期间，某次调用失败仍会阻止那一次破坏。默认值为 `true`，保护方块的插件应保留默认值。如果插件在同一优先级有两个处理器，两者都需要 `required: false`。在早于 API 1.47 的服务端上，没有该处理器时挖掘仍会停止。不使用 SDK 属性时，请在加载期间调用 `event_set_required`。
+
 检查时请使用玩家的 UUID 和本地规则。可以读取插件数据或配置，但不能在此调用 `permission_check`、物品栏函数或其他服务。
 
 要请求挖掘其他方块，请在 API 1.2 清单中声明 `events` 和 `mine_as_player`。在区域实例中订阅 `"player_mined"`，在全局实例中订阅 `"player_break_result"`。

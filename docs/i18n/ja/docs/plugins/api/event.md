@@ -169,3 +169,23 @@ int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32
 | `filter` | [`handle:filter`](README.md#handles) | フィルター。このプラグインのもの。 |
 
 結果: [`handle:subscription`](README.md#handles). 購読。
+
+## event_set_required
+
+プラグインが無効になった後も、このプラグインの優先度 `priority` の `player_break_check` ハンドラーなしでプレイヤーがブロックを壊し続けられるかどうかを設定します。この関数で変更しない限り、ハンドラーは必須です。プラグインが無効の間は、サーバーを再起動するまですべての破壊が拒否されます。`required` を false にすると、ハンドラーなしで破壊が続きます。プラグインの実行中にハンドラーの呼び出しが失敗した場合は、これまでどおりその破壊が拒否されます。別のイベントには `unsupported`、破壊を止めることのない `observe` には `bad_argument`、プラグインが `priority` で購読していない場合は `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.47 | global, ロード時のみ | `events` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `event` | `event` | `player_break_check` の ID。 |
+| `priority` | [`enum:Priority`](types.md#priority) | ハンドラーを購読したときの優先度。 |
+| `required` | `bool` | ハンドラーなしでは破壊を拒否するかどうか。 |
+
+成功時は 0 を返します。

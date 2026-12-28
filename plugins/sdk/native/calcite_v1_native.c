@@ -3584,4 +3584,12 @@ int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_ca
     return t->worldgen_config(t->host, ctx, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 443u || (size_t)t->struct_size < offsetof(CalciteHostV1, event_set_required) + sizeof(t->event_set_required) || t->event_set_required == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->event_set_required(t->host, ctx, event, priority, required);
+}
+
 #endif
