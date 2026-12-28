@@ -169,3 +169,23 @@ int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32
 | `filter` | [`handle:filter`](README.md#handles) | O filtro, um dos deste plugin. |
 
 Resultado: [`handle:subscription`](README.md#handles). A inscrição.
+
+## event_set_required
+
+Define se os jogadores podem continuar quebrando blocos sem o manipulador de `player_break_check` deste plugin com a prioridade `priority` depois que o plugin é desativado. Um manipulador é obrigatório, a menos que esta chamada diga o contrário: enquanto o plugin dele estiver desativado, toda quebra é negada até o servidor reiniciar. Com `required` em false, as quebras continuam sem ele. Enquanto o plugin está em execução, uma chamada do manipulador que falha ainda nega aquela quebra. Retorna `unsupported` para outro evento, `bad_argument` para `observe`, que nunca impede uma quebra, e `not_found` se o plugin não assina o evento com `priority`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.47 | global, somente durante o carregamento | `events` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `event` | `event` | O ID de `player_break_check`. |
+| `priority` | [`enum:Priority`](types.md#priority) | A prioridade com que o manipulador foi assinado. |
+| `required` | `bool` | Se as quebras são negadas sem o manipulador. |
+
+Retorna 0 se a operação for bem-sucedida.

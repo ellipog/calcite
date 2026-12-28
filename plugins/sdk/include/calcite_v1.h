@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 47u
-#define CALCITE_V1_ABI_VERSION 0x1002fu
-#define CALCITE_V1_FN_COUNT 444u
+#define CALCITE_V1_ABI_MINOR 63u
+#define CALCITE_V1_ABI_VERSION 0x1003fu
+#define CALCITE_V1_FN_COUNT 450u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -161,6 +161,7 @@ extern "C" {
 #define CALCITE_V1_CAP_HOLD_TICK 30u
 #define CALCITE_V1_CAP_DATA_FOLDER 29u
 #define CALCITE_V1_CAP_WEB 32u
+#define CALCITE_V1_CAP_RESERVED_LOOT 33u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -459,6 +460,9 @@ extern "C" {
 #define CALCITE_V1_FACE_SOUTH 3u
 #define CALCITE_V1_FACE_WEST 4u
 #define CALCITE_V1_FACE_EAST 5u
+#define CALCITE_V1_LOOT_ACTION_NONE 0u
+#define CALCITE_V1_LOOT_ACTION_RESUME 1u
+#define CALCITE_V1_LOOT_ACTION_ROLL 2u
 #define CALCITE_V1_CLICK_ACTION_PICKUP 0u
 #define CALCITE_V1_CLICK_ACTION_QUICK_MOVE 1u
 #define CALCITE_V1_CLICK_ACTION_SWAP 2u
@@ -684,6 +688,8 @@ extern "C" {
 #define CALCITE_V1_SOUND_CATEGORY_AMBIENT 8u
 #define CALCITE_V1_SOUND_CATEGORY_VOICE 9u
 #define CALCITE_V1_SOUND_CATEGORY_UI 10u
+#define CALCITE_V1_PROJECTILE_PHASE_LOAD 0u
+#define CALCITE_V1_PROJECTILE_PHASE_LAUNCH 1u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -771,6 +777,16 @@ extern "C" {
 #define CALCITE_V1_EVENT_PROJECTILE_LAUNCH 83u
 #define CALCITE_V1_EVENT_RECIPE_BOOK_PLACE 84u
 #define CALCITE_V1_EVENT_PLAYER_ATTACK_BLOCK 85u
+#define CALCITE_V1_EVENT_PROJECTILE_PREPARE 86u
+#define CALCITE_V1_EVENT_PROJECTILE_FIRED 87u
+#define CALCITE_V1_EVENT_ITEM_DAMAGE 88u
+#define CALCITE_V1_EVENT_MOB_ITEM_DAMAGE 89u
+#define CALCITE_V1_EVENT_ITEM_MEND 90u
+#define CALCITE_V1_EVENT_ANVIL_PREPARE 91u
+#define CALCITE_V1_EVENT_GRINDSTONE_PREPARE 92u
+#define CALCITE_V1_EVENT_ENCHANTING_PREPARE 93u
+#define CALCITE_V1_EVENT_ENCHANTING_APPLY 94u
+#define CALCITE_V1_EVENT_SMITHING_PREPARE 95u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2382,6 +2398,12 @@ typedef struct CalciteHostV1 {
     int32_t (*entity_matches)(void* host, uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
     int32_t (*worldgen_config_offer)(void* host, uint64_t ctx, const uint8_t* dimension_ptr, size_t dimension_len, const uint8_t* config_ptr, size_t config_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*worldgen_config)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*event_set_required)(void* host, uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+    int32_t (*player_merchant_preview)(void* host, uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
+    int32_t (*player_item_sequence)(void* host, uint64_t ctx, uint64_t player, int64_t* out);
+    int32_t (*player_item_transaction)(void* host, uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
+    int32_t (*player_enchantment_seed)(void* host, uint64_t ctx, uint64_t player, int32_t* out);
+    int32_t (*player_set_enchantment_seed)(void* host, uint64_t ctx, uint64_t player, int32_t seed);
     int32_t (*live_chunk_pause)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);
 } CalciteHostV1;
 
@@ -2645,8 +2667,10 @@ CALCITE_V1_IMPORT("inventory_size") int32_t calcite_v1_inventory_size(uint64_t c
 /* The item stack in a slot. (ID 69) */
 CALCITE_V1_IMPORT("inventory_get") int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
 /* Puts an item stack in a slot. Returns `denied` for a read-only snapshot, such as
- * `inventory_click`'s, and `conflict` for a player's inventory after `player_grant_items` in the
- * same call. (ID 70)
+ * `inventory_click`'s, and `conflict` for a player's inventory after `player_grant_items` or
+ * `player_item_transaction` in the same call. Also returns `conflict` for the player's inventory
+ * in `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` and
+ * `player_advancement_awarded`, including services and custom events they call. (ID 70)
  */
 CALCITE_V1_IMPORT("inventory_set") int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
 /* Queues a chest, anvil, or hopper screen without a backing block. Clicks emit `inventory_click`
@@ -2759,8 +2783,9 @@ CALCITE_V1_IMPORT("service_lookup") int32_t calcite_v1_service_lookup(uint64_t c
  * stands only if the caller's own call succeeds. (ID 96)
  */
 CALCITE_V1_IMPORT("service_call") int32_t calcite_v1_service_call(uint64_t ctx, uint64_t service, uint32_t function, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
-/* Adds an entry to a registry before the world loads. Entries are append-only and saved by
- * namespaced ID, so worlds keep them across plugin updates. (ID 97)
+/* Registers an entry when the plugin loads. Worlds save its namespaced ID. With `reconfigure`, the
+ * same plugin may redeclare an item with compatible changes to its defaults, `swings` or
+ * `breaks_blocks` and keep the handle. (ID 97)
  */
 CALCITE_V1_IMPORT("registry_register") int32_t calcite_v1_registry_register(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len, uint64_t* out);
 /* Gives a custom block its properties, which make its contiguous block-state IDs, with each
@@ -3431,13 +3456,15 @@ CALCITE_V1_IMPORT("async_udp_listen") int32_t calcite_v1_async_udp_listen(uint64
 /* Register a recipe during load. Use the `minecraft:` prefix with `crafting_shaped`,
  * `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`,
  * `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` or `smithing_trim`. Data
- * packs take precedence. Changes require a server restart. Limits are 256 recipes per plugin and
- * 1024 total. For shaped, shapeless and transmutation recipes, set `player_only` to true to skip
- * automatic crafting and dye mixing. Check player permissions in `craft_item`. The default is
- * false. For a trim, supply a named `pattern` instead of `result`. The server skips recipes with
- * missing patterns. Register the custom recipe and its calcite:example example through
- * recipe_register after the serializer. Custom serializer recipes from data packs keep only their
- * type, so examples must be declared through this API. (ID 233)
+ * packs take precedence. Changes require a restart by default. With
+ * `plugin-reload-registry-policy=reconfigure`, a successful reload replaces this plugin's entire
+ * recipe list. Omitted recipes are removed. Limits are 256 recipes per plugin and 1024 total. For
+ * shaped, shapeless and transmutation recipes, set `player_only` to true to skip automatic
+ * crafting and dye mixing. Check player permissions in `craft_item`. The default is false. For a
+ * trim, supply a named `pattern` instead of `result`. The server skips recipes with missing
+ * patterns. Register the custom recipe and its calcite:example example through recipe_register
+ * after the serializer. Custom serializer recipes from data packs keep only their type, so
+ * examples must be declared through this API. (ID 233)
  */
 CALCITE_V1_IMPORT("recipe_register") int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);
 /* Reads the visible textures property of an online player at the last snapshot. Queued changes are
@@ -3911,7 +3938,7 @@ CALCITE_V1_IMPORT("live_block_entity_read") int32_t calcite_v1_live_block_entity
  */
 CALCITE_V1_IMPORT("live_block_entity_write") int32_t calcite_v1_live_block_entity_write(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* saved_ptr, size_t saved_len, const uint8_t* client_ptr, size_t client_len, uint32_t send);
 /* How far a chunk is loaded. Bits: 1 fully loaded, 2 its blocks tick, 4 its entities tick, 8 any
- * plugin paused it with `live_chunk_pause`, since 1.47. Bit 8 can be set on a chunk that isn't
+ * plugin paused it with `live_chunk_pause`, since 1.63. Bit 8 can be set on a chunk that isn't
  * loaded, so to know whether one is, test bit 1 and not whether the result is 0. (ID 312)
  */
 CALCITE_V1_IMPORT("live_chunk_state") int32_t calcite_v1_live_chunk_state(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -4515,6 +4542,52 @@ CALCITE_V1_IMPORT("worldgen_config_offer") int32_t calcite_v1_worldgen_config_of
  * it from load, as each dimension can have another. (ID 442)
  */
 CALCITE_V1_IMPORT("worldgen_config") int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Whether players can go on breaking blocks without this plugin's `player_break_check` handler at
+ * `priority` once the plugin is disabled. A handler is required unless this says otherwise: while
+ * its plugin is disabled, every break is denied until the server restarts. With `required` false,
+ * breaks go on without it. While the plugin runs, a call of the handler that fails still denies
+ * its break. Returns `unsupported` for another event, `bad_argument` for `observe`, which never
+ * stops a break, and `not_found` if the plugin isn't subscribed at `priority`. (ID 443)
+ */
+CALCITE_V1_IMPORT("event_set_required") int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+/* Reserves a villager's future trade batches and sends a preview to the player after the callback
+ * if the same merchant is still open and the client announced the channel. The payload is a byte,
+ * 0 if empty or 1 followed by the vanilla MerchantOffers stream encoding. The reserved batches are
+ * saved with the villager and become its real offers on level-up. Requires `protocol` in
+ * `plugin.toml` or returns `unsupported`. Offers are drawn at the villager's preview location,
+ * before reputation and Hero of the Village discounts. Reset can reroll vanilla explorer maps
+ * until their level unlocks. At unlock the server searches in the background from the villager's
+ * current position. Map offers appear when ready. If no destination is found, the server tries
+ * another unused trade from the same set. Only the vanilla explorer map modifier followed by its
+ * discard filter is deferred. Other datapack layouts can still search during the tick. Batches
+ * with existing maps stay unchanged. Oversized payloads are silently skipped. Request a fresh
+ * preview after each reset or level-up. `not_found` for no open merchant or unregistered channel.
+ * `bad_argument` for a wandering trader. `denied` for a channel the plugin cannot use. (ID 444)
+ */
+CALCITE_V1_IMPORT("player_merchant_preview") int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
+/* Read this plugin's last committed item transaction number for the player. Check in a later call.
+ * It is saved with the inventory. A damaged receipt returns bad_layout. With 1024 plugin IDs
+ * already recorded, a new ID gets budget_exceeded. (ID 445)
+ */
+CALCITE_V1_IMPORT("player_item_sequence") int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+/* Stage replacements and rewards together in the sender's region command or the first
+ * player_use_item handler to set handled to true. Other calls return wrong_phase. A missing or
+ * unchanged used slot or invalid request returns bad_argument. Only lack of space returns denied.
+ * A stale stack, wrong sequence, duplicate slot or competing write such as after_use returns
+ * conflict. Malformed NBT or a damaged receipt returns bad_layout. Receipt and effect limits
+ * return budget_exceeded. A failed command, cancelled use or other inventory write can still
+ * discard the plan silently. Check player_item_sequence later. (ID 446)
+ */
+CALCITE_V1_IMPORT("player_item_transaction") int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
+/* Reads the seed an enchanting table makes a player's offers from. It changes each time they
+ * enchant. Pending changes are excluded. (ID 447)
+ */
+CALCITE_V1_IMPORT("player_enchantment_seed") int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
+/* Sets the seed an enchanting table makes a player's offers from, after a successful call. A table
+ * they have open makes its offers again on the next tick. The same item, seed and bookshelves
+ * always give the same offers. The seed they had already changes nothing. (ID 448)
+ */
+CALCITE_V1_IMPORT("player_set_enchantment_seed") int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);
 /* Pauses a chunk, or resumes it, from the start of the world's next tick. A paused chunk stays
  * loaded and players still see it, walk in it and change it, but its entities, block entities,
  * scheduled ticks and random ticks stand still, as beyond the simulation distance. Nothing in it
@@ -4528,7 +4601,7 @@ CALCITE_V1_IMPORT("worldgen_config") int32_t calcite_v1_worldgen_config(uint64_t
  * returns `budget_exceeded`. A chunk goes on once no plugin has it paused. Guards set with
  * `world_guards_set` don't stop a pause. Pauses aren't saved. They stay when a call of the plugin
  * fails and when it's reloaded, so resume at `stop` what the new version may not want paused. They
- * end when the plugin is disabled or removed. (ID 443)
+ * end when the plugin is disabled or removed. (ID 449)
  */
 CALCITE_V1_IMPORT("live_chunk_pause") int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);
 

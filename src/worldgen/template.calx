@@ -11,7 +11,9 @@ import command.reader.{Reader}
 import datafix.fixes.{fix_structure}
 import json.tree.{Json, Member, as_string}
 import nbt.snbt.{SyntaxError}
-import nbt.tag.{Accounter, Tag}
+import nbt.tag.{Accounter, CompoundScan, Tag}
+import std.bytes.{u32_be}
+import std.zlib.{Format, decompress}
 import std.fs.{is_dir, is_file, read as read_file}
 import std.thread.{Task, set_name as thread_name}
 import pack.data.{Data}
@@ -126,6 +128,8 @@ pub struct Templates {
     // Parallel to `list`: true when the template at index `i` is currently recorded in `asked`,
     // letting `get_or_create` return on a single `ids.get(id)` lookup without hashing `asked`.
     ids_asked: List<bool> = List<bool>()
+    // The sizes read of templates that aren't loaded, by ID, for `size_of`.
+    sizes: Map<String, (i32, i32, i32)> = Map<String, (i32, i32, i32)>()
     // The service snapshot epoch and entry count already merged into this cache.
     snap_epoch: u64 = 0u64
     snap_len: usize = 0usize
@@ -183,6 +187,56 @@ impl Templates {
         }
         self.ids_asked[i] = true
         return i
+    }
+
+    /// The size of the template `id`, asked for as `get_or_create` asks for it. A saved piece's
+    /// box needs no more of its template, and making the blocks of each took most of the time a
+    /// saved chunk's structures took to load. One that isn't loaded yet has its size read from its
+    /// file with the rest skipped, where that can't differ from loading it: the file is vanilla's,
+    /// with no pack or `generated` folder's file over it, and of this version. Any other is loaded.
+    pub fn size_of(mut self, zip: Data, facts: Facts, id: String) -> (i32, i32, i32) ! String {
+        if not self.ids.contains(id) {
+            if let size = self.sizes.get(id) {
+                return size
+            }
+            if self.data == none and zip.is_one_archive() and not self.has_generated(id) {
+                if let t = self.held(id) {
+                    return t.value.saved_size()
+                }
+                if let size = read_size(zip, id) {
+                    self.sizes.insert(id.copy(), size)
+                    return size
+                }
+            }
+        }
+        let i = try self.get_or_create(zip, facts, id)
+        return self.list[i].value.saved_size()
+    }
+
+    // Whether the world's `generated` folder has a file of the template `id`, or its ID isn't one
+    // a file's found by, which looking it up logs.
+    fn has_generated(self, id: String) -> bool {
+        let (namespace, path) = id.split_once(":") else return true
+        if let err(_) = template_file_parts(path.copy()) {
+            return true
+        }
+        let folder = self.generated else return false
+        return is_file("{folder}/{namespace}/structure/{path}.nbt")
+    }
+
+    // The template `id` where the service has it, saved or loaded, which counts as asking for it.
+    fn held(mut self, id: String) -> Shared<Template>? {
+        self.asked.insert(id.copy())
+        let link = self.service.take() else return none
+        var to = link
+        var back = Receiver<TemplateAnswer>()
+        to.send(TemplateAsk.Held(id.copy(), back.sender(), self.reloads))
+        let answer = back.wait()
+        self.service = some(to)
+        return match answer {
+            some(TemplateAnswer.Loaded(t)) => some(t),
+            _ => none,
+        }
     }
 
     // Merges entries newly loaded by the service into this worker's local cache so subsequent
@@ -283,6 +337,7 @@ impl Templates {
         self.looked = Set<String>()
         self.asked = Set<String>()
         self.ids_asked = List<bool>()
+        self.sizes.clear()
         self.snap_epoch = 0u64
         self.snap_len = 0usize
         var held = List<(String, usize)>()
@@ -373,6 +428,7 @@ impl Templates {
     /// is given back, for what was read of the one held to be let go of.
     pub fn saved(mut self, id: String, t: Shared<Template>?) -> usize? {
         self.asked.remove(id)
+        _ = self.sizes.remove(id)
         match t {
             some(held) => {
                 if let i = self.ids.get(id) {
@@ -439,6 +495,8 @@ pub struct SnapEntry {
 /// answer goes (CAL-967). `LoadAsked` combines `Asked` and `Load` and carries the asker's
 /// snapshot epoch and length so `TemplateService` can piggyback newly loaded templates.
 pub enum TemplateAsk {
+    /// The template where it's saved or loaded, else `Yours`, which no one else then waits for.
+    Held(String, Sender<TemplateAnswer>, usize)
     Load(String, Sender<TemplateAnswer>, usize)
     LoadAsked(String, Sender<TemplateAnswer>, usize, u64, usize)
     Done(String, Shared<Template>, usize)
@@ -684,6 +742,21 @@ impl Task for TemplateService {
                         asked.insert(id)
                     }
                 },
+                TemplateAsk.Held(id, back, taken_in) => {
+                    var to = back
+                    if taken_in != reloads {
+                        to.send(TemplateAnswer.Yours)
+                        continue
+                    }
+                    asked.insert(id.copy())
+                    if saved.contains(id) {
+                        to.send(TemplateAnswer.Loaded(saved[id].copy()))
+                    } else if loaded.contains(id) {
+                        to.send(TemplateAnswer.Loaded(loaded[id].copy()))
+                    } else {
+                        to.send(TemplateAnswer.Yours)
+                    }
+                },
                 TemplateAsk.Made(id, back) => {
                     var to = back
                     to.send(TemplateAnswer.Asked(asked.contains(id)))
@@ -797,6 +870,37 @@ fn read_template(zip: Data, facts: Facts, id: String, generated: String?, logged
     }
     logged.push(Entry.error("Couldn't load structure {id}\n{failed}"))
     return empty_template()
+}
+
+// The most bytes a template's file is unpacked to for its size; vanilla's largest is well under it.
+const MOST_TEMPLATE_BYTES: usize = 1 << 26
+
+// The size `read_template` gives the template `id` of the data, read without making its blocks;
+// none where that takes loading it: it isn't there, isn't of this version, or isn't as expected.
+fn read_size(zip: Data, id: String) -> (i32, i32, i32)? {
+    let (namespace, path) = id.split_once(":") else return none
+    let at = zip.find_template("data/{namespace}/structure/{path}.nbt") else return none
+    let ok(packed) = zip.read_place(at) else return none
+    let ok(bytes) = decompress(packed, Format.Gzip, MOST_TEMPLATE_BYTES) else return none
+    let ok(opened) = CompoundScan.open_file(bytes, 9223372036854775807) else return none
+    var scan = opened
+    var size: (i32, i32, i32)? = none
+    var current = false
+    loop {
+        let ok(found) = scan.next(bytes) else return none
+        let (from, to) = found else break
+        let kind = bytes[from - 3]
+        let name = bytes[from..to]
+        // A list of three ints.
+        if name == "size".to_bytes() {
+            if kind != 9 or scan.position() - to != 17 or bytes[to] != 3 { return none }
+            size = some((i32.wrap(u32_be(bytes, to + 5)), i32.wrap(u32_be(bytes, to + 9)), i32.wrap(u32_be(bytes, to + 13))))
+        } else if name == "DataVersion".to_bytes() {
+            if kind != 3 { return none }
+            current = i32.wrap(u32_be(bytes, to)) >= DATA_VERSION
+        }
+    }
+    return if current { size } else { none }
 }
 
 /// `new StructureTemplate()`, which `getOrCreate` has where there's no template: no palettes, so
@@ -1543,11 +1647,22 @@ impl Template {
 
     /// `getBoundingBox(settings, position)`.
     pub fn bounding_box(self, s: Settings, x: i32, y: i32, z: i32) -> Bounds {
-        let (ax, ay, az) = transform(0, 0, 0, s.mirror, s.rotation, s.pivot_x, s.pivot_z)
-        let (bx, by, bz) = transform(self.size_x - 1, self.size_y - 1, self.size_z - 1, s.mirror, s.rotation, s.pivot_x, s.pivot_z)
-        let b = Bounds.of_corners(ax, ay, az, bx, by, bz)
-        return Bounds { min_x: b.min_x + x, min_y: b.min_y + y, min_z: b.min_z + z, max_x: b.max_x + x, max_y: b.max_y + y, max_z: b.max_z + z }
+        return size_box(self.saved_size(), s, x, y, z)
     }
+
+    /// Its size as its file says it, before it's turned.
+    pub fn saved_size(self) -> (i32, i32, i32) {
+        return (self.size_x, self.size_y, self.size_z)
+    }
+}
+
+/// `StructureTemplate.getBoundingBox` of a template of that size.
+pub fn size_box(size: (i32, i32, i32), s: Settings, x: i32, y: i32, z: i32) -> Bounds {
+    let (size_x, size_y, size_z) = size
+    let (ax, ay, az) = transform(0, 0, 0, s.mirror, s.rotation, s.pivot_x, s.pivot_z)
+    let (bx, by, bz) = transform(size_x - 1, size_y - 1, size_z - 1, s.mirror, s.rotation, s.pivot_x, s.pivot_z)
+    let b = Bounds.of_corners(ax, ay, az, bx, by, bz)
+    return Bounds { min_x: b.min_x + x, min_y: b.min_y + y, min_z: b.min_z + z, max_x: b.max_x + x, max_y: b.max_y + y, max_z: b.max_z + z }
 }
 
 // A block to place, where it goes in the world, and where it is in the template.

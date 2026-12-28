@@ -206,7 +206,7 @@ Varje hanterare kräver `events`. De här kräver en till, och att prenumerera u
 | `"player_mined"`, `"player_break_result"` | `mine_as_player` |
 | `"virtual_menu"` | `virtual` |
 
-Som standard beviljar servern det som manifestet ber om, såvida inte operatören nekar det. Med `require-trusted-plugins=true` behöver `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `mine_as_player` och `mine_from_origin` var sin `grant` i `plugins/capabilities.toml`, även för en plugin i `trusted-plugins`. Se [behörigheter](capabilities-and-budgets.md#capabilities).
+Som standard beviljar servern det som manifestet ber om, såvida inte operatören nekar det. Med `require-trusted-plugins=true` behöver `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player` och `mine_from_origin` var sin `grant` i `plugins/capabilities.toml`, även för en plugin i `trusted-plugins`. Se [behörigheter](capabilities-and-budgets.md#capabilities).
 
 ## Händelser {#events}
 
@@ -260,7 +260,7 @@ En tick utlöser högst 16 `"status_ping"`- och 16 `"pre_auth"`-händelser, så 
 | `"player_experience_gain"` | ja | `player`, `amount`*, `reason` |
 | `"player_level_change"` | nej | `player`, `old_level`, `new_level` |
 | `"player_advancement_awarded"` | nej | `player`, `advancement`, `criterion` |
-| `"player_use_item"` | ja | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
+| `"player_use_item"` | ja | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_swing"` | nej | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | ja | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | nej | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
@@ -319,7 +319,10 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-En klient kan skicka `"player_use_item"` för endera handen, även efter att en block- eller entitetsinteraktion passerar. Den garanterar inte att spelaren siktade på luft. Kontrollera `hand`, `item` och `sneaking`. För en egen åtgärd sätter du `handled` till true, vilket behåller stacken. Sätt `cooldown_ticks` (0 till 72000), med eller utan `handled`, för att starta en nedkylning för stackens vanliga grupp. Den startar när användningen startar och ersätter föremålets egen nedkylning. Avbrott har företräde och startar ingen nedkylning. En tom hand, en åskådare eller en stack som redan har nedkylning skickar ingen händelse. SDK:ns [föremålsförmågor](inventories.md#item-abilities) gör de här kontrollerna.
+En klient kan skicka `"player_use_item"` för endera handen, även efter att en block- eller entitetsinteraktion passerar. Den garanterar inte att spelaren siktade på luft. Kontrollera `hand`, `item` och `sneaking`. För en egen åtgärd sätter du `handled` till true. Sätt `cooldown_ticks` (0 till 72000), med eller utan `handled`, för att starta en nedkylning för stackens vanliga grupp. Den startar när användningen startar och ersätter föremålets egen nedkylning. Avbrott har företräde och startar ingen nedkylning. En tom hand, en åskådare eller en stack som redan har nedkylning skickar ingen händelse. SDK:ns [föremålsförmågor](inventories.md#item-abilities) gör de här kontrollerna.
+
+Från version 1.57 kan en hanterare med `world_write` använda `after_use` för att förbruka en laddning när den tar över användningen. Behåll föremålets ID och `use_cooldown` och öka inte antalet. En tom sammansatt NBT-tagg tömmer handen. En tom byteföljd drar tillbaka förslaget. `handled` måste vara true när samma hanterare återvänder. `Observe` ser förslaget innan servern kontrollerar handen. Om användningen avbryts eller innehållet i handen ändras slopas både ändringen och nedkylningen. Laddningen förbrukas även om hanteraren teleporterar spelaren.
+Med bara `handled` ligger föremålet kvar i spelarens hand. Se [föremålstransaktioner](inventories.md#spending-items-and-giving-rewards) om du vill förbruka det och ge en belöning samtidigt.
 
 `"player_swing"` ser en klients begäran om svingning innan servern hanterar den. Den rapporterar huvudhanden, dess föremål om ett hålls, och serverns smygtillstånd. Den kan inte avbrytas. `"player_slot_change"` kan avvisa en annan plats i snabbfältet; servern skickar om den gamla platsen och låter en pågående föremålsanvändning fortsätta. Platserna är 0 till 8.
 
@@ -346,16 +349,86 @@ Den utlöses efter att föremål med Curse of Vanishing är borta och innan någ
 | `"item_pickup_committed"` | nej | `player`, `record` |
 | `"world_restore_result"` | nej | `request`, `world`, `record` |
 | `"item_consumed"` | ja | `player`, `item` |
-| `"inventory_click"` | ja | `player`, `inventory`, `slot`, `button`, `action`, `carried`? |
+| `"inventory_click"` | ja | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `reserved_view`?, `reserved_by`?, `loot_prepare`?, `loot_approve`*? |
 | `"recipe_book_place"` | ja | `player`, `inventory`, `recipe`, `all` |
 | `"virtual_menu"` | nej | `uuid`, `view`, `key`, `phase`, `size`, `player`?, `slot`?, `button`?, `action`?, `carried`?, `inventory`? |
-| `"container_open"` | ja | `player`, `pos`?, `inventory` |
+| `"container_open"` | ja | `player`, `pos`?, `inventory`, `reserved_by`?, `loot_action`*?, `loot_result`? |
 | `"container_close"` | nej | `player`, `inventory` |
 | `"craft_item"` | ja | `player`, `recipe`, `result`*, `grid`, `width`, `batch`, `action`, `button` |
 | `"player_crafted"` | nej | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
+| `"item_damage"` | ja | `player`, `item`, `slot`, `amount`*, `asked`, `entity`, `world`, `equipment`, `left`, `max`, `can_break` |
+| `"mob_item_damage"` | ja | `entity`, `world`, `equipment`, `item`, `amount`*, `asked`, `left`, `max` |
+| `"item_mend"` | ja | `player`, `item`, `slot`, `orb`?, `points`, `amount`*, `world`, `equipment`, `target`*, `worth`, `left`*? |
+| `"anvil_prepare"` | ja | `player`, `pos`?, `first`, `second`?, `name`, `result`*?, `cost`*, `materials`*, `limit`*, `uncapped`?, `uncapped_cost`? |
+| `"grindstone_prepare"` | ja | `player`, `pos`?, `first`?, `second`?, `result`*?, `xp_min`*, `xp_max`* |
+| `"smithing_prepare"` | ja | `player`, `pos`?, `recipe`?, `template`?, `base`, `addition`?, `result`*?, `template_cost`*, `addition_cost`* |
+| `"enchanting_prepare"` | ja | `player`, `pos`?, `item`, `enchantable`, `shelves`, `lapis`, `seed`, `offers`* |
+| `"enchanting_apply"` | ja | `player`, `pos`?, `button`, `item`*, `enchantments`*, `clue`?, `clue_level`?, `required_level`, `levels`*, `lapis`* |
 | `"player_item_wear"` | nej | `player`, `changes` |
 
 `"player_break_check"`, `"block_break"` och `"player_mined"` innehåller `input_flags` när klienten har rapporterat sin rörelsestyrning. Värdet är det senaste som den rapporterade, läst i den tick då blocket går sönder (inklusive sekundära brytningar): framåt 1, bakåt 2, vänster 4, höger 8, hoppa 16, smyga 32, springa 64. Odefinierade högre bitar nollställs.
+
+`"item_damage"` utlöses precis innan ett av spelarens föremål förlorar hållbarhet. `"mob_item_damage"` gör samma sak för en varelse. `asked` är ursprungskostnaden och `amount` det som återstår efter förtrollningar. Händelsen utlöses inte i kreativt läge, för ett oförstörbart föremål eller när kostnaden sjunker till noll. Avbryt eller sätt `amount` till noll för att skona föremålet. Handlingen fortsätter. Med Multiskott har varje projektil en egen kostnad. En kastad treudd behåller minst en poäng även om en plugin höjer kostnaden.
+
+Utmatare och den kopia av vapnet som projektilen bär med sig utlöser inte dessa händelser. Under ett liveanrop från en plugin utlöses varken de båda slitagehändelserna eller `item_mend`. Inte ens med `whole_world` kan en plugin läsa in en saknad chunk under dessa tre händelser.
+
+`slot` följer numreringen i `inventory_get` (0–40) eller är -1 för föremålet på markören och allt annat utanför inventariet. `equipment` anger utrustningsplatsen. Under `item_damage` och `item_mend` ger `inventory_set` på spelarens inventarium för närvarande `STATUS_CONFLICT`. Använd fälten i händelsen. I det här exemplet sparas den sista poängen i en stapel där `heirloom:keep` har heltalsvärdet 1 i `minecraft:custom_data`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.durability.{ItemWear}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "heirloom", api: "1.60")
+pub struct Heirloom {
+    spare: Spare
+}
+
+@on("item_damage")
+pub fn spare(ctx: RegionCtx, e: Event) ! AbiError {
+    var wear = try ItemWear.read(e)
+    if not wear.breaks() { return }
+    let item = try wear.item(ctx)
+    if let Tag.Int(1) = (try item.data_tag(ctx, "keep")) ?? Tag.End {
+        let last = wear.left - 1
+        try wear.set_amount(ctx, last)
+    }
+}
+```
+
+`"item_mend"` utlöses för varje reparation som betalas med erfarenhet. Vid erfarenhet från gruvdrift saknas `orb`. Avbryt för att ge spelaren återstående `points`. Sätt `target` till en annan plats i inventariet för att reparera ett annat skadat föremål. Är platsen tom eller föremålet oskadat får spelaren alla poäng. Servern begränsar `amount` till skadan på målet. Sätt `left` mellan noll och `points` för att ändra den vanliga kostnaden. Överbliven erfarenhet kan reparera ett annat föremål. Kedjan avslutas när en ändring gör reparationen gratis eller efter den 64:e händelsen.
+
+`send_to` ändrar målet, men `Mend.amount()` visar fortfarande reparationen av det ursprungliga föremålet tills du anger en mängd. Som standard använder servern hela `worth` på det nya föremålet, upp till skadan på det. Genom att ange `amount` kan du reparera mer än erfarenheten räcker till. Kostnaden avrundas nedåt, så en reparation som kostar mindre än en poäng är gratis.
+
+Den här pluginen återbetalar halva kostnaden, avrundad nedåt, när `tinker:discount` har heltalsvärdet 1 i stapeln.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.durability.{Mend}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "tinker", api: "1.60")
+pub struct Tinker {
+    save: Save
+}
+
+@on("item_mend")
+pub fn save(ctx: RegionCtx, e: Event) ! AbiError {
+    var mend = try Mend.read(e)
+    let item = try mend.item(ctx)
+    if let Tag.Int(1) = (try item.data_tag(ctx, "discount")) ?? Tag.End {
+        let left = mend.left()
+        let refund = (mend.experience - left) / 2
+        try mend.set_left(ctx, left + refund)
+    }
+}
+```
+
+Om en plugin lyssnar på någon av de här tre händelserna måste hela händelsen, inklusive stapeln och övriga fält, rymmas i 1 MiB (1 048 576 byte). NBT-avkodaren har en minnesgräns på 2 MiB. Om servern inte kan skriva händelsen eller läsa tillbaka den får pluginen ingenting och ändringen räknas som avbruten. Handlingen fortsätter, föremålet förblir oförändrat och spelaren får återstående erfarenhet. Om ingen lyssnar på händelsen gäller den vanliga kostnaden.
 
 `"player_item_wear"` talar om för en plugin vilka av en spelares föremål som förlorade hållbarhet under en tick. Den utlöses på spelarens nästa speltick, efter förtrollningar och reparationer under samma tick, som Mending, och utelämnar en plats utan nettoförlust. `changes` är en lista med ett compound per plats: `slot` (0 till 45 i spelarens egen meny, eller 46 för markören), `item` (stacken före tickens första ändring av den), `max` och `left` (hållbarhet kvar, 0 när föremålet gick sönder). Den här pluginen varnar när ett verktyg nästan är utslitet:
 
@@ -407,6 +480,14 @@ Använd `"player_break_check"` för att skydda ett block före borttagning, äve
 
 En observatör behöver bara `events`. En hanterare som kan lägga veto mot ett brytande behöver också `protect_mining`. Om den hanteraren misslyckas nekar servern brytandet. Om pluginen inaktiveras efter upprepade krascher förblir brytning blockerad tills du åtgärdar eller tar bort pluginen och startar om.
 
+Sedan API 1.47 kan en plugin som inte skyddar något låta brytningen fortsätta utan sin hanterare när den har inaktiverats, med `required: false`:
+
+```calx
+@on("player_break_check", required: false)
+```
+
+Medan pluginen körs nekar ett misslyckat anrop fortfarande det brytandet. Standardvärdet är `true`, och en plugin som skyddar block bör behålla det. Har en plugin två hanterare med samma prioritet behöver båda `required: false`. På en server äldre än API 1.47 stoppas brytningen fortfarande utan hanteraren. Utan SDK:ns attribut anropar du `event_set_required` under laddningen.
+
 Använd spelarens UUID och en lokal regel i kontrollen. Du kan läsa plugindata eller konfiguration, men du kan inte anropa `permission_check`, inventariefunktioner eller andra tjänster här.
 
 För att begära ett annat block, deklarera `events` och `mine_as_player` i ett manifest för API 1.2. Prenumerera på `"player_mined"` i regionen och `"player_break_result"` globalt.
@@ -455,6 +536,81 @@ Med start nästa tick anropar du `poll_breaks(ctx, ticket, offset)` i en region 
 
 `"player_level_change"` utlöses när en spelares nivå ändras, oavsett orsak, vid nästa pluginbarriär. Flera ändringar däremellan kommer som en, från `old_level` till `new_level`, så nivåer kan hoppas över. Dör spelaren och förlorar nivåerna utlöses den vid återuppståndelsen. Att ansluta utlöser den inte.
 
+`"anvil_prepare"` utlöses när någon av staplarna i ett städ eller namnet som skrivs där ändras, så länge något finns på den första platsen. När ett namn skrivs utlöses den en gång per tangent. `result` är det vanilla gör, och saknas när det inte gör något. `cost` är nivåerna det kostar, `materials` hur många av den andra stapeln det använder och `limit` kostnaden där det blir för dyrt. En hanterare kan ändra alla fyra, och kan sätta ett `result` där vanilla inte har något. Det den sista hanteraren lämnar efter sig är det menyn visar, det spelaren får genom att ta resultatet och vad det kostar, hur spelaren än tar det. En `cost` på 0 gör det gratis. Den första stapeln går alltid åt helt. Där vanilla inte gör något börjar `materials` som hela den andra stapeln. Avbryts den finns inget att ta.
+
+När vanilla begränsar nivån på en förtrollning anger `uncapped` och `uncapped_cost` föremålet utan gränsen och vad det skulle kosta. `uncapped_cost` kan vara högre än 32767. Metoden `lift_caps` på `AnvilWork` i `calcite.enchanting` väljer det föremålet och begränsar `cost` till 32767. Det här exemplet fördubblar priset och sätter det högsta pris som kan betalas till 60 nivåer.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchanting.{AnvilWork}
+import calcite.kit.{Event}
+
+@plugin(id: "forge", name: "Forge", version: "0.1.0", api: "1.61")
+pub struct Forge {
+    anvil: Anvil
+}
+
+@on("anvil_prepare")
+pub fn anvil(ctx: RegionCtx, e: Event) ! AbiError {
+    var work = try AnvilWork.read(e)
+    try work.set_limit(ctx, 61)
+    if try work.lift_caps(ctx) {
+        let cost = (work.cost() * 2).min(32767)
+        try work.set_cost(ctx, cost)
+    }
+}
+```
+
+Från 40 nivåer skriver klienten ”För dyrt!” i stället för kostnaden, oavsett vad `limit` är, utom i kreativt läge. Plugins kan inte ändra den texten. En spelare med tillräckligt många nivåer kan ändå ta resultatet, så ett som kostar 40 eller mer får en grå rad med kostnaden sist i sitt verktygstips, bara medan det ligger i menyn. Om texten inte duger får du hålla kostnaden under 40.
+
+`"grindstone_prepare"` utlöses när någon av staplarna i en slipsten ändras, så länge minst en finns där. `xp_min` och `xp_max` är den minsta och största erfarenheten den släpper, och mängden dras mellan dem när resultatet tas. Sätt båda till samma tal för en exakt mängd, eller till 0 för ingen. Båda staplarna går alltid åt helt. `GrindstoneWork` i `calcite.enchanting` läser den här. Båda platserna tar som i vanilla bara emot föremål som kan slitas eller har förtrollningar.
+
+Klienten beräknar själv resultatet från vanilla. Ett klick som skickas innan ett ändrat resultat kommer fram tar ingenting. Om bara en del av stapeln får plats vid Skift-klick släpper spelaren resten endast när en plugin har ändrat själva resultatet eller antalet. En prisändring i sig behåller beteendet från vanilla. En hanterare som misslyckas förlorar sina ändringar. Om det saknas tid att starta den väntar menyn till en senare tick innan den visar ett resultat. När en plugin laddas om eller stängs av uppdateras öppna menyer. Virtuella menyer utlöser inte dessa händelser.
+
+`"smithing_prepare"` utlöses för närvarande bara när ett smidesrecept matchar och ger ett föremål. Både `recipe` och `result` kan saknas. Med `SmithingWork` i `calcite.enchanting` kan en hanterare ersätta resultatet eller ta bort det med `clear_result(ctx)`. Sätt `template_cost` och `addition_cost` mellan noll och antalet på respektive plats. Varje uttag förbrukar ett grundföremål och de bestämda mängderna. Med en lyssnare tar Skift-klick ett resultat och nästa behöver ett nytt beslut. Klienten har ingen etikett för ändrade materialkostnader.
+
+På ett städ, en slipsten eller ett smidesbord kan samma stora stapel förekomma flera gånger i händelsen som förbereder resultatet. De här tre händelserna har extra utrymme för kopiorna. Om händelsen ändå blir för stor hoppar servern över hanterarna, loggar en varning och använder resultatet och kostnaderna från vanilla. Servern loggar varningen en gång per händelsetyp.
+
+`"enchanting_prepare"` utlöses när föremålet eller lapis lazulin i ett förtrollningsbord ändras, så länge det ligger ett föremål där. `offers` har alla tre erbjudandena. Vart och ett har nivån det kräver (`required_level`), allt det ger (`enchantments`) och den enda förtrollning som spelaren får se (`clue` och `clue_level`). Det den sista hanteraren lämnar efter sig är det bordet visar och det varje knapp ger. Ett föremål som vanilla inte förtrollar har `enchantable` satt till false och inga erbjudanden, men en hanterare kan göra några till det. Avbryts den finns inga kvar. Klienten skickar knappens nummer. Om erbjudandena ändras medan knapptryckningen är på väg använder servern det nya erbjudandet på den knappen.
+
+Ledtråden är alltid något som erbjudandet ger. Om en hanterare ändrar `enchantments` och låter ledtråden vara flyttar servern den. En hanterare kan ändå visa en annan förtrollning med flit, eller sätta `clue` till en tom sträng för att inte visa någon. Då visar klienten inget verktygstips för erbjudandet. Klienten kontrollerar också själv att spelaren har 1, 2 eller 3 nivåer och lika mycket lapis lazuli, så ett erbjudande går inte att trycka på med mindre.
+
+`"enchanting_apply"` utlöses när spelaren väljer ett erbjudande som spelaren har råd med. `required_level` anger nivån som krävs för att välja det. `clue` och `clue_level` anger förtrollningen som visas, om det finns någon. En hanterare kan ändra föremålet, vilka `enchantments` det får, hur många nivåer som faktiskt dras (`levels`) och hur mycket lapis lazuli som används (`lapis`). Servern kontrollerar spelaren, den öppna menyn och betalningen igen innan något dras. Ett avbrott eller en misslyckad kontroll stoppar förtrollningen. `TableOffers` och `TableEnchant` i `calcite.enchanting` läser de två händelserna. Den här pluginen lägger Lagning till det sista erbjudandet när minst 30 bokhyllor når bordet och tar 5 nivåer för det erbjudandet.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchanting.{TableEnchant, TableOffers}
+import calcite.kit.{Event}
+
+@plugin(id: "arcane", name: "Arcane", version: "0.1.0", api: "1.61")
+pub struct Arcane {
+    offers: Offers
+    enchant: Enchant
+}
+
+@on("enchanting_prepare")
+pub fn offers(ctx: RegionCtx, e: Event) ! AbiError {
+    var table = try TableOffers.read(e)
+    if not table.enchantable or table.shelves < 30 { return }
+    var best = try table.offer(2)
+    best.enchant("minecraft:mending", 1)
+    try table.set_offer(ctx, 2, best)
+}
+
+@on("enchanting_apply")
+pub fn enchant(ctx: RegionCtx, e: Event) ! AbiError {
+    var work = try TableEnchant.read(e)
+    if work.button != 2 { return }
+    for (id, _) in work.enchantments() {
+        if id == "minecraft:mending" { try work.set_levels(ctx, 5) }
+    }
+}
+```
+
+Erbjudandena görs av ett frö som ändras varje gång spelaren förtrollar. `player_enchantment_seed` läser det, och `player_set_enchantment_seed` sätter det och får ett öppet bord att göra om sina erbjudanden. Om en hanterare för `"enchanting_apply"` sätter det blir det fröet kvar i stället för ett nytt. En hanterare som misslyckas förlorar sina ändringar. Om spelarens andel av ticken inte ger tid åt en hanterare har bordet inga erbjudanden förrän den har körts under en senare tick, och att trycka på ett gör ingenting. När en plugin laddas om, eller servern stänger av den, frågas det igen för varje öppet bord.
+
 `"player_advancement_awarded"` utlöses när ett kriterium fullbordar ett framsteg, före belöningar och tillkännagivanden, som kan dröja. `advancement` är register-ID:t och `criterion` anger det sista kriteriet. Om framsteget återkallas och sedan fullbordas på nytt utlöses händelsen igen. Den utlöses inte när samma kriterium tilldelas igen eller när ett framsteg fullbordas under ett direkt pluginanrop, till exempel `live_player_grant`.
 
 De vanliga tidsbudgetarna för klienter gäller. Om en budget tar slut kan en hanterare missa aviseringen. Under den här händelsen returnerar `inventory_set` värdet `STATUS_CONFLICT` för inventariet som tillhör spelaren i händelsen. Schemalägg ändringar i inventariet till efter att åtgärden har slutförts.
@@ -471,7 +627,33 @@ En `"block_break"` kan inte avbrytas när framstegsbelöningarna som den utlöse
 
 `"item_drop"` körs innan en spelare kastar en stack från en hand, en bunt, markören eller en menyplats, inklusive kast i kreativt läge. För klick körs den efter att `"inventory_click"` tillåtit klicket. Att avbryta håller källan intakt och skickar om menyn. Ett kast i kreativt läge skapar ett föremål, så att avbryta det lägger inte till något i inventariet. Att redigera `item` ändrar vad som hamnar på marken. Den ursprungliga mängden lämnar ändå källan. Drops vid död och föremål som returneras när en meny stängs använder separata vägar. Servern avvisar ett inaktuellt kast om en hanterare skriver om källplatsen, även med ett identiskt föremål. För ett menyklick inkluderar detta varje spelarplats som klicket skulle skriva tillbaka.
 
-`"container_open"` utlöses efter att en eventuell loot-tabell packats upp, innan menyn öppnas. `pos` saknas för en behållare som inte är ett block, som en gruvvagn med kista. Dess `inventory`-handtag är giltigt bara under den hanteraren. Använd `inventory_size` och `inventory_get` för att läsa det. För blockbehållare, enderkistor och behållarfordon kan hanterare som inte bara observerar också använda `inventory_set` när spelaren inte är åskådare. Senare hanterare ser förberedda skrivningar, men de tillämpas bara om öppningen lyckas. Att avbryta förhindrar att menyn öppnas och synkar om spelarens inventarium utan att ångra lootgenereringen.
+För vanliga behållare utlöses `"container_open"` efter att en eventuell loot-tabell packats upp, innan menyn öppnas. `pos` saknas för en behållare som inte är ett block, som en gruvvagn med kista. Dess `inventory`-handtag är giltigt bara under den hanteraren. Använd `inventory_size` och `inventory_get` för att läsa det. För blockbehållare, enderkistor och behållarfordon kan hanterare som inte bara observerar också använda `inventory_set` när spelaren inte är åskådare. Senare hanterare ser förberedda skrivningar, men de tillämpas bara om öppningen lyckas. Att avbryta förhindrar att menyn öppnas och synkar om spelarens inventarium utan att ångra lootgenereringen.
+
+**Reserverat byte (API 1.62).** Begär `reserved_loot` på översta nivån i `plugin.toml` och ange 1 till 32 regler. Varje regel kopplar ett blockentitets-ID till en katalog med loot-tabeller som slutar med `/`.
+
+```toml
+api_version = "1.62"
+capabilities = ["events", "virtual", "world_write", "persistence", "reserved_loot"]
+reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraft:chests/"]
+```
+
+Reservationen gäller kistor och tunnor som matchar regeln och inte innehåller några lagrade föremål. Trattar och gruvvagnar med tratt kan varken lägga in eller ta ut föremål. Om båda halvorna av en dubbelkista är inlästa och bara den ena matchar förblir kistan gemensam. Vid inläsningen varnar Calcite om två pluginer reserverar överlappande kataloger med loot-tabeller för samma blocktyp eller om ägaren saknar en hanterare för `"container_open"` som kan godkänna öppningen. En hanterare med prioriteten `Observe` kan bara observera. I båda fallen förblir de berörda behållarna stängda.
+
+**Skydda blocket.** Om någon slår sönder en reserverad kista eller tunna eller om den sprängs faller inget byte ut och blockets loot-tabell försvinner för alla. Avbryt `"block_break"` när det går. För att stoppa brytningen innan blocket tas bort kan du använda `"player_break_check"` med `protect_mining`. Vid `"explosion"` tar du bort blocket från `blocks` utan att ändra `power`.
+
+Sedan API 1.62 innehåller `"container_open"` för ett reserverat block både `pos` och ägarens ID i `reserved_by`. Alla hanterare ser ett tomt, skrivskyddat inventarium. Bara ägaren kan ange `loot_action`. Välj `LOOT_ACTION_RESUME` (1) för att återställa en sparad vy eller `LOOT_ACTION_ROLL` (2) för att lotta ut byte till den här spelaren. Ange `LOOT_ACTION_NONE` (0) för att dra tillbaka begäran.
+
+Bara ägaren får ett andra anrop. Både `loot_action` och `loot_result` använder uppräkningstypen `LootAction`. I det andra anropet anger `loot_result` den godkända åtgärden. Det skrivskyddade inventariet är tomt för en sparad vy eller innehåller det nya bytet. Blocket behåller sin tabell. Öppna en spårad virtuell meny i en uppgift för spelaren. Ägaren får aldrig `"container_open"` för sin egen reserverade meny. Vänta på `"virtual_menu"` med värdet `opened` i fältet `phase` för att få bekräftat att menyn har öppnats. Andra pluginer kan fortfarande hindra att menyn öppnas via `"container_open"`. Det anropet saknar `pos` och kräver ingen `loot_action`.
+
+Som standard gäller kontrollen alla ägarens spårade virtuella menyer som bara tillåter uttag (`take` skilt från noll och `put` lika med noll). Begränsa kontrollen till vissa nycklar som du skickar till `inventory_track_virtual` genom att ange `reserved_loot_view = 7` eller `reserved_loot_view = [7, 9]` på översta nivån i `plugin.toml`. Du kan ange 1 till 32 icke-negativa heltalsnycklar.
+
+Från och med API 1.62 kontrollerar du `reserved_by` och `reserved_view` vid `"inventory_click"` i dessa menyer. Bara ägaren kan ange `loot_approve = true` och måste göra det i båda anropen. När övriga kontroller har godkänt klicket får bara ägaren ett andra anrop med `loot_prepare = true`. Registrera uttaget som påbörjat innan du godkänner det i det anropet. I båda anropen kan du återkalla godkännandet med `loot_approve = false` innan hanteraren returnerar. Spara platsernas faktiska innehåll från motsvarande `"virtual_menu"`-meddelande innan du tillåter nästa uttag.
+
+Både när en reserverad behållare öppnas och vid klick stoppas åtgärden om någon säger nej, om godkännandet saknas eller om någon hanterare med vetorätt ger ett fel.
+
+Vid hög belastning kan Calcite skjuta upp öppning av reserverade behållare, klick i deras menyer och engångsuppgifter som det ansvariga tillägget har schemalagt för en spelare. Köade åtgärder behåller sin ordning för varje anslutning.
+
+Ange `inventory_events_actor_only = true` i `plugin.toml` bara om `container_open`, `inventory_click` och `virtual_menu` klarar sig med enbart spelaren som utförde åtgärden i spelarlistan. Vid utskick till flera pluginer behöver bara de aktiverade pluginer som lyssnar på händelsen välja inställningen.
 
 `"container_close"` utlöses en gång när en öppen meny stängs eller ersätts, även virtuella menyer. Vid frånkoppling körs den före `"player_quit"`. Den skrivskyddade ögonblicksbilden `inventory` innehåller bara behållarens platser som menyn stängdes. Den går ut när hanteraren returnerar. Du kan inte avbryta stängningen eller öppna en virtuell meny från den här hanteraren. En nekad öppning och att stänga spelarens eget inventarium utlöser den inte.
 
@@ -491,8 +673,10 @@ En `"block_break"` kan inte avbrytas när framstegsbelöningarna som den utlöse
 | `"piston_committed"` | nej | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | nej | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | nej | `entity`, `world`, `pos`, `state`, `dropped` |
+| `"projectile_fired"` | nej | `player`, `hand`, `item`, `ammo`?, `projectile`, `shot`, `index` |
 | `"projectile_hit"` | ja | `projectile`, `entity`?, `pos`? |
 | `"projectile_launch"` | ja | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`* |
+| `"projectile_prepare"` | ja | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | ja | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | ja | `entity`, `target`*? |
 | `"portal_use"` | ja | `entity`, `from`, `to` |
@@ -531,6 +715,14 @@ Ge `progression.Track` en stabil nyckel och stigande kumulativa trösklar för s
 `"entity_heal"` utlöses när en skadad spelare eller mobb just ska läka. `reason` är `eating` för mat, mättnad och det en spelare ger en mobb, till exempel tackan till en järngolem, `peaceful` för svårighetsgraden Fridfull, `regen` för Regenerering och för en mobb som läker av sig själv, till exempel en wither, en allay, en häst eller en happy ghast, `magic` för omedelbar hälsa, eller `wither` när en witherskalle som den sköt dödar något. Sätt `amount` till ett ändligt antal hälsopoäng, minst 0. Hälsan stannar fortfarande vid det högsta värdet. Att avbryta stoppar bara läkningen: drycken eller maten förbrukas ändå och naturlig läkning kostar fortfarande mättnad eller mat. Ändringar som en hanterare begär görs efter det pågående steget. En plugins eget anrop till `entity_heal` och spelare och mobbar med full hälsa utlöser den inte. Det gör inte heller rustningsställ eller en enderdrake som läks av sina kristaller.
 
 `"projectile_hit"` utlöses när en pil, en treudd, ett kastat föremål, ett eldklot, en vindladdning, ett shulkerskott, lamaspott, ett flöte eller en fyrverkeriraket träffar en entitet eller ett block, innan träffen får någon verkan. `entity` är det som träffades och kan vara en spelare. För enderdraken är det själva draken, oavsett vilken del som träffas. Annars är `pos` blocket. Om du avbryter en träff på en entitet flyger projektilen vidare och träffar inte den entiteten igen. Om du avbryter en träff på ett block lämnas blocket som det är. Ett kastat föremål, ett eldklot, ett shulkerskott eller spott försvinner då utan verkan, en pil, treudd eller ett flöte stannar ändå där, och en raket flyger vidare. En pil som träffar flera entiteter utlöser händelsen för var och en. Ett flöte som ligger på ett block, eller en raket som trycks mot ett, utlöser den varje tick. Världsgränsen utlöser den inte. Det en hanterare ändrar i världen ändras efter träffen.
+
+Avbryt `"projectile_prepare"` för att stoppa hela salvan innan ammunition eller hållbarhet förbrukas. Om servern hoppar över en kontroll som ett tillägg prenumererar på nekas användningen också. För ett armborst är `phase` lika med `load` innan ammunitionen tas och `launch` innan skottet avfyras. Övriga projektiler använder `launch`. Avbryter du `launch` förblir armborstet laddat. Endast bågar anger skottstyrkan i `power`, från 0,1 till 1. Ett enderöga frågar innan sökningen efter ett fäste börjar, även när inget hittas. Att veva in linan och använda Riptide utlöser inte händelsen.
+
+`"projectile_fired"` rapporterar varje projektil som världen godkänner innan förtrollningarna vid skapandet får effekt. Jämför `projectile` i `"projectile_hit"`. Båda händelserna gäller bara spelares handlingar, även kastade treuddar, raketer som avfyras för hand och enderögon.
+
+Alla projektiler i en salva har samma positiva nummer `shot` på spelarens aktuella anslutning. `index` börjar på 0, även vid enstaka skott. Avbrutna och nekade projektiler lämnar luckor. Meddelandet kan utebli om spelarens budget tar slut eller händelsen är för stor. Räkna inte ammunition med hjälp av meddelandena.
+
+Båda händelserna anger handen i `hand` och hela stapeln före användning i `item`, inklusive egna data och hela armborstets laddning. Vid ett kast är det föremålet i handen. När `ammo` finns med innehåller fältet den valda stapeln före uttag, den första laddade projektilen innan armborstet avfyras eller just den pil eller raket som avfyrades. Använd `Filter.Weapon` för föremålet i handen och `Filter.Stack` för den separata ammunitionen. I båda återanropen ger `inventory_set` på spelaren `STATUS_CONFLICT`. Det gäller även tjänster och anpassade händelser som någon av de båda hanterarna anropar.
 
 `"projectile_launch"` utlöses innan en spelare skjuter en pil, avfyrar en raket med armborst, kastar en dryck, en enderpärla, en snöboll, en isboll, ett ägg, en erfarenhetsflaska eller en vindladdning, eller kastar ut en fiskekrok. Du kan avbryta varje skott för sig. Då skapas ingen projektil i världen och förtrollningseffekterna som annars skulle aktiveras då uteblir. Användningen räknas fortfarande, inklusive förbrukning av föremålet och slitage på vapnet.
 
@@ -645,4 +837,4 @@ En plugin hör `"plugin_enabled"` för andra pluginer som laddats klart efter de
 
 En bekräftad omladdning skickar `"plugin_disabled"` med `reason` satt till `reload`, sedan `"plugin_enabled"`. En nekad laddning eller ersättning ger ingen notifiering om aktivering eller omladdning. När ett fel inaktiverar en plugin hör observatörer `budget` för en gräns för tid eller bränsle och `faults` för en panik eller misslyckad status. Värden levererar dessa utanför det misslyckade anropet, vid nästa tick eller före en omladdning eller avstängning. Ett lyssnarfel väntar tills den aktuella notifieringen är klar. Den slutliga avstängningen körs i omvänd ordning och rapporterar `unload` bara till lyssnare som fortfarande körs. En reversibel överlämning skickar inga urladdningsnotifieringar.
 
-Utlöses i dag: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_remove"`, `"entity_spawn"`, `"entity_target"`, `"explosion"`, `"falling_block_land"`, `"game_rule_change"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_hit"`, `"projectile_launch"`, `"recipe_book_place"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`.
+Utlöses i dag: `"anvil_prepare"`, `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"enchanting_apply"`, `"enchanting_prepare"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_remove"`, `"entity_spawn"`, `"entity_target"`, `"explosion"`, `"falling_block_land"`, `"game_rule_change"`, `"grindstone_prepare"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_damage"`, `"item_drop"`, `"item_mend"`, `"item_pickup"`, `"item_pickup_committed"`, `"mob_item_damage"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_fired"`, `"projectile_hit"`, `"projectile_launch"`, `"projectile_prepare"`, `"recipe_book_place"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"smithing_prepare"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`.

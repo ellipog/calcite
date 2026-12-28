@@ -249,7 +249,7 @@ Returns 0 on success.
 
 ## live_chunk_state
 
-How far a chunk is loaded. Bits: 1 fully loaded, 2 its blocks tick, 4 its entities tick, 8 any plugin paused it with `live_chunk_pause`, since 1.47. Bit 8 can be set on a chunk that isn't loaded, so to know whether one is, test bit 1 and not whether the result is 0.
+How far a chunk is loaded. Bits: 1 fully loaded, 2 its blocks tick, 4 its entities tick, 8 any plugin paused it with `live_chunk_pause`, since 1.63. Bit 8 can be set on a chunk that isn't loaded, so to know whether one is, test bit 1 and not whether the result is 0.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2392,7 +2392,7 @@ Pauses a chunk, or resumes it, from the start of the world's next tick. A paused
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 443 | 1.47 | live | `live` | `live` | version-resilient |
+| 449 | 1.63 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);

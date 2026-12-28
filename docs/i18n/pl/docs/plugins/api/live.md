@@ -249,7 +249,7 @@ W razie powodzenia zwraca 0.
 
 ## live_chunk_state
 
-Stopień wczytania chunka. Bit 1 oznacza pełne wczytanie, 2 przetwarzanie ticków bloków, a 4 przetwarzanie ticków bytów. Bit 8 oznacza, że dowolna wtyczka wstrzymała go przez `live_chunk_pause`, od wersji 1.47. Może być ustawiony także dla niewczytanego chunka, więc aby sprawdzić, czy chunk jest wczytany, użyj bitu 1, a nie porównania wyniku z 0.
+Stopień wczytania chunka. Bit 1 oznacza pełne wczytanie, 2 przetwarzanie ticków bloków, a 4 przetwarzanie ticków bytów. Bit 8 oznacza, że dowolna wtyczka wstrzymała go przez `live_chunk_pause`, od wersji 1.63. Może być ustawiony także dla niewczytanego chunka, więc aby sprawdzić, czy chunk jest wczytany, użyj bitu 1, a nie porównania wyniku z 0.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2392,7 +2392,7 @@ Wstrzymuje chunk albo go wznawia od początku następnego ticku świata. Wstrzym
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 443 | 1.47 | live | `live` | `live` | odporne na zmiany wersji |
+| 449 | 1.63 | live | `live` | `live` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);

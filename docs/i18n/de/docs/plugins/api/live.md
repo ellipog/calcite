@@ -249,7 +249,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_chunk_state
 
-Der Ladestatus eines Chunks als Bitmaske. Bitwert 1 bedeutet vollständig geladen, 2 steht für aktive Block-Ticks und 4 für aktive Entitäts-Ticks. Bitwert 8 bedeutet, dass irgendein Plugin ihn mit `live_chunk_pause` pausiert hat (seit 1.47). Er kann auch bei einem nicht geladenen Chunk gesetzt sein. Prüfe deshalb Bitwert 1, um zu erfahren, ob der Chunk geladen ist, und nicht, ob das Ergebnis 0 ist.
+Der Ladestatus eines Chunks als Bitmaske. Bitwert 1 bedeutet vollständig geladen, 2 steht für aktive Block-Ticks und 4 für aktive Entitäts-Ticks. Bitwert 8 bedeutet, dass irgendein Plugin ihn mit `live_chunk_pause` pausiert hat (seit 1.63). Er kann auch bei einem nicht geladenen Chunk gesetzt sein. Prüfe deshalb Bitwert 1, um zu erfahren, ob der Chunk geladen ist, und nicht, ob das Ergebnis 0 ist.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2392,7 +2392,7 @@ Pausiert einen Chunk ab dem Beginn des nächsten Ticks der Welt oder setzt ihn f
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 443 | 1.47 | live | `live` | `live` | versionsunabhängig |
+| 449 | 1.63 | live | `live` | `live` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);

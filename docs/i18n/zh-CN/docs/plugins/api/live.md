@@ -249,7 +249,7 @@ int32_t calcite_v1_live_block_entity_write(uint64_t ctx, uint64_t world, int32_t
 
 ## live_chunk_state
 
-区块的加载程度。各位：1 完全加载，2 其方块执行刻，4 其实体执行刻。8 表示有任意插件用 `live_chunk_pause` 暂停了它（自 1.47 起），区块未加载时也可能置位，所以请用位 1 判断区块是否已加载，而不要看结果是否为 0。
+区块的加载程度。各位：1 完全加载，2 其方块执行刻，4 其实体执行刻。8 表示有任意插件用 `live_chunk_pause` 暂停了它（自 1.63 起），区块未加载时也可能置位，所以请用位 1 判断区块是否已加载，而不要看结果是否为 0。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2392,7 +2392,7 @@ int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 443 | 1.47 | live | `live` | `live` | 不绑定协议版本 |
+| 449 | 1.63 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);

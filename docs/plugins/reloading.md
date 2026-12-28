@@ -66,7 +66,7 @@ The server refuses a reload, and the old version runs on, where:
 - the plugin is the local identity provider in use, or is translating a live connection;
 - crashes have put the plugin in quarantine, or a native plugin has been reloaded 32 times in this run;
 - the new version fails the checks a start makes: its API or protocol version, its trust, or its build;
-- the plugin generates terrain, changes network hooks, removes or replaces custom registry entries, or adds entries while the default registry policy is in use;
+- the plugin generates terrain, changes network hooks or makes a registry change the operator's policy disallows.
 - the new version is granted other capabilities or is trusted differently, names another data folder, or its bundle ships another data pack;
 - a plugin that depends on it needs a version the new one isn't, and isn't reloaded after it with a new version that takes it, or the new one needs a plugin that isn't running at the version it asks for;
 - the new version breaks a plugin that calls one of its services, and that plugin isn't reloaded after it;
@@ -75,9 +75,11 @@ The server refuses a reload, and the old version runs on, where:
 
 Each refusal that needs a restart says to use `/restart`, and each that `--cascade` would let through says so.
 
+With `reconfigure`, `/plugin reload` lets a plugin add, change or remove its own [recipes](registries.md#recipes). If only recipes change, players stay in play without going through client configuration.
+
 The old version runs `on_unload` before the replacement runs `on_load`. If the replacement's registrations or service exports are incompatible, or the workers cannot switch to the new registries, the old version resumes with its registrations and services.
 
-The default `plugin-reload-registry-policy=refuse` requires `/restart` for changes to synced registries. Set `reconfigure` to allow additions without disconnecting players. Existing IDs, block-state ranges and handles stay the same. Removals, replacements and network-hook changes still require `/restart`. Reloads are refused while recording or replaying.
+The default `plugin-reload-registry-policy=refuse` requires `/restart` for changes to synced registries. Set `reconfigure` to allow additions and [compatible item edits](registries.md#items-on-vanilla-clients) without disconnecting players. Existing IDs, block-state ranges and handles stay the same. Removing or replacing an entry other than a plugin's own recipe, making an incompatible change or changing network hooks still requires `/restart`. Reloads are refused while recording or replaying.
 
 ## Native libraries
 

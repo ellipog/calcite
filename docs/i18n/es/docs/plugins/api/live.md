@@ -249,7 +249,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## live_chunk_state
 
-Hasta qué punto está cargado un chunk. Bits: 1 completamente cargado, 2 sus bloques hacen tick, 4 sus entidades hacen tick. El bit 8 indica que algún plugin lo pausó con `live_chunk_pause`, desde la 1.47. También puede estar activo en un chunk sin cargar, así que para saber si está cargado mira el bit 1, no si el resultado es 0.
+Hasta qué punto está cargado un chunk. Bits: 1 completamente cargado, 2 sus bloques hacen tick, 4 sus entidades hacen tick. El bit 8 indica que algún plugin lo pausó con `live_chunk_pause`, desde la 1.63. También puede estar activo en un chunk sin cargar, así que para saber si está cargado mira el bit 1, no si el resultado es 0.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2392,7 +2392,7 @@ Pausa un chunk, o lo reanuda, desde el inicio del siguiente tick del mundo. Un c
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 443 | 1.47 | live | `live` | `live` | independiente de la versión del protocolo |
+| 449 | 1.63 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);

@@ -29,6 +29,7 @@ import nbt.tag.{Accounter, FLIGHT, HIDDEN, Tag, calcite_mark, calcite_mark_of, f
 import math.mth.{round_float, table_cos, table_sin}
 import random.source.{RandomSource}
 import registry.components.{ItemCodecs}
+import registry.pending_enchantments.{INACTIVE}
 import std.java.math.{pow}
 import registry.registries.{Registries, builtin_registries}
 import registry.registry.{Tag as TagEntry}
@@ -40,7 +41,7 @@ import world.block_level.{BlockLevel}
 import world.body.{Body}
 import world.lent_world.{LentWorld}
 import world.collision.{Aabb}
-import world.crafting.{dye_name, mixed_dyes}
+import world.crafting.{dye_name, mixed_dyes, pending_after_patch}
 import world.damage.{damage_tag_names}
 import world.adventure_marks.{kept_tag}
 import world.digging.{CAN_BREAK, CAN_PLACE_ON, java_int, keeps_test, kept_for, kept_id, kept_mixed, nbt_holds, properties_match, stamped_kept, value_effect}
@@ -248,6 +249,13 @@ impl Loot {
     /// The loot table `name`, a whole ID, as its codec wrote it.
     pub fn table(self, name: String) -> Tag? {
         return self.entry(TABLES, name)
+    }
+
+    /// Has the loot table `name` be `as_table` where no pack has it, as a plugin's mob drops what
+    /// its base does (CAL-3389).
+    pub fn share_table(mut self, name: String, as_table: String) {
+        if self.names[TABLES].contains(name) { return }
+        if let at = self.names[TABLES].get(as_table) { self.names[TABLES].insert(name.copy(), at) }
     }
 
     /// Whether a pack has the loot table `name`, a whole ID.
@@ -461,6 +469,10 @@ pub struct LootParams {
     /// What the level answered of the exploration maps a roll asked for, in the order it asked
     /// (CAL-167), as `roll_asking` asks and its caller answers.
     pub explored: List<Explored> = List<Explored>()
+    /// Reserve the map type now and locate its target when the trade unlocks.
+    pub defer_trade_maps: bool = false
+    /// Replacing one failed map draws from the remaining entries of its original set.
+    pub tried_trades: List<Tag>? = none
     /// The names of the context's entities as score holders, by the target that names each,
     /// `this` or `target_entity` (CAL-364).
     pub holders: List<(String, String)> = List<(String, String)>()
@@ -675,6 +687,8 @@ struct Stack {
     id: String
     count: i32
     patch: JavaHashMap<String, Tag>
+    // Unavailable levels follow copies and edits but are never active loot components.
+    inactive: Tag? = none
     kept: i64? = none
     // Its `can_place_on`'s, as `kept` is its `can_break`'s, each its own predicate (CAL-765).
     kept_place: i64? = none
@@ -714,7 +728,7 @@ impl Stack {
                 patch = c.copy()
             }
         }
-        return some(Stack { id: id, count: count, patch: patch, kept: kept, kept_place: kept_place })
+        return some(Stack { id: id, count: count, patch: patch, inactive: tag_at(m, INACTIVE), kept: kept, kept_place: kept_place })
     }
 
     // `isEmpty`.
@@ -734,6 +748,9 @@ impl Stack {
         if not self.patch.is_empty() {
             m.insert(String("components"), Tag.Compound(self.patch.copy()))
         }
+        if let levels = self.inactive {
+            m.insert(String(INACTIVE), levels.copy())
+        }
         if let t = kept_tag(self.kept, self.kept_place) {
             m.insert(String(HIDDEN), calcite_mark(t))
         }
@@ -752,7 +769,12 @@ impl Stack {
 
     // A copy of it with `count` of it, `copyWithCount`, its predicates' number kept.
     fn with_count(self, count: i32) -> Stack {
-        return Stack { id: self.id.copy(), count: count, patch: self.patch.copy(), kept: self.kept, kept_place: self.kept_place }
+        return Stack { id: self.id.copy(), count: count, patch: self.patch.copy(), inactive: self.inactive.copy(), kept: self.kept, kept_place: self.kept_place }
+    }
+
+    // Both bundle insertion and a slot edit must keep unlike inactive levels apart.
+    fn same_item(self, other: Stack) -> bool {
+        return self.id == other.id and self.inactive == other.inactive and Tag.Compound(self.patch.copy()) == Tag.Compound(other.patch.copy())
     }
 
     // Its component `name`, a whole ID: its patch's, none where its patch takes it away, or
@@ -793,7 +815,7 @@ impl Stack {
                 _ = patch.remove(k.copy())
             }
         }
-        return Stack { id: id, count: self.count, patch: patch, kept: self.kept, kept_place: self.kept_place }
+        return Stack { id: id, count: self.count, patch: patch, inactive: self.inactive.copy(), kept: self.kept, kept_place: self.kept_place }
     }
 
     // `remove(name)`: out of its patch, and marked taken away where its item has it.
@@ -2666,6 +2688,12 @@ pub fn random_sequence(loot: Loot, name: String) -> String? {
     }
 }
 
+pub fn trade_allows_duplicates(loot: Loot, name: String) -> bool {
+    let Tag.Compound(set) = loot.entry(TRADE_SETS, name) else return false
+    let flag = set.find("allow_duplicates") else return false
+    return flag.number_bool() ?? false
+}
+
 /// The random sequence the trade set `name`, a whole ID, draws from, `TradeSet.randomSequence`,
 /// or none where it names none or isn't there (CAL-160).
 pub fn trade_sequence(loot: Loot, name: String) -> String? {
@@ -2706,14 +2734,15 @@ pub fn trade_asking<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f:
         _ => return (out, List<ExploreAsk>()),
     }
     var roll = Roll { missing: List<String>(), visited: List<String>() }
-    let amount = if set.contains("amount") { int_value(loot, f, level, mut random, params, mut roll, set["amount"]) } else { 0 }
+    let amount = if params.tried_trades != none { 1 } else if set.contains("amount") { int_value(loot, f, level, mut random, params, mut roll, set["amount"]) } else { 0 }
     let again = if set.contains("allow_duplicates") { set["allow_duplicates"].number_bool() ?? false } else { false }
+    var tried = params.tried_trades.copy() ?? List<Tag>()
     var left = List<String>()
     if set.contains("trades") {
         if let Tag.List(ids) = set["trades"] {
             for t in ids {
                 if let Tag.Str(s) = t {
-                    left.push(s.copy())
+                    if not tried.contains(t) { left.push(s.copy()) }
                 }
             }
         }
@@ -2726,6 +2755,7 @@ pub fn trade_asking<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f:
             _ = left.remove(at)
         }
         let had = roll.misses
+        if params.defer_trade_maps and not again { tried.push(Tag.Str(id.copy())) }
         let made = trade_offer(loot, f, level, mut random, params, mut roll, id)
         var offer: Tag? = made
         if roll.misses > had {
@@ -2738,6 +2768,7 @@ pub fn trade_asking<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f:
             },
             none => {
                 if again {
+                    if params.defer_trade_maps { tried.push(Tag.Str(id.copy())) }
                     _ = left.remove(at)
                 }
             },
@@ -2749,7 +2780,44 @@ pub fn trade_asking<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f:
     for w in roll.warned {
         warned.push(w.copy())
     }
+    // Carry the set of attempted entries across reloads and further failed searches.
+    if params.defer_trade_maps {
+        for i in 0..out.len() {
+            let Tag.Compound(fields) = out[i].copy() else continue
+            if not fields.contains("calcite:map_trade") and params.tried_trades == none { continue }
+            var offer = fields
+            offer.insert("calcite:tried", Tag.List(tried.copy()))
+            out[i] = Tag.Compound(offer)
+        }
+    }
     return (out, roll.asks.copy())
+}
+
+// Only defer the explorer map and its discard-on-miss filter. Other modifiers
+// can change the price or consume random draws during selection.
+fn explorer_trade(trade: JavaHashMap<String, Tag>) -> bool {
+    let Tag.List(steps) = trade.find("given_item_modifier") else return false
+    if steps.len() != 2 { return false }
+    let Tag.Compound(map) = steps[0] else return false
+    let Tag.Compound(filter) = steps[1] else return false
+    if text_of(map, "type") != "minecraft:exploration_map" or map.contains("condition") { return false }
+    if text_of(filter, "type") != "minecraft:filtered" or filter.contains("on_pass") { return false }
+    let Tag.Compound(fallback) = filter.find("on_fail") else return false
+    let Tag.Compound(item) = filter.find("item_filter") else return false
+    let Tag.Compound(predicates) = item.find("predicates") else return false
+    return predicates.contains("minecraft:map_id") and text_of(fallback, "type") == "minecraft:discard"
+}
+
+// Resolve saved references through the active trade set. Never execute a modifier from NBT.
+pub fn reserved_map_modifier(loot: Loot, name: String, id: String, sale: Tag) -> Tag? {
+    let Tag.Compound(set) = loot.entry(TRADE_SETS, name) else return none
+    let Tag.List(ids) = set.find("trades") else return none
+    if not ids.contains(Tag.Str(id.copy())) { return none }
+    let Tag.Compound(trade) = loot.entry(TRADES, id) else return none
+    let Tag.Compound(gives) = trade.find("gives") else return none
+    let Tag.Compound(stack) = sale else return none
+    if text_of(gives, "id") != text_of(stack, "id") or not explorer_trade(trade) { return none }
+    return some(trade["given_item_modifier"].copy())
 }
 
 // `VillagerTrade.getOffer` of the trade `id`: none where the merchant isn't what it must be;
@@ -2777,7 +2845,8 @@ fn trade_offer<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Fact
     let unmade = made == none
     var result = Stack.from(made) ?? Stack { id: String("minecraft:air"), count: 0, patch: JavaHashMap<String, Tag>() }
     var extra = 0
-    if trade.contains("given_item_modifier") {
+    let deferred = params.defer_trade_maps and not unmade and explorer_trade(trade)
+    if not deferred and trade.contains("given_item_modifier") {
         result = modify(loot, f, level, mut random, params, mut roll, result, trade["given_item_modifier"])
         // What a modifier does to `ItemStack.EMPTY` leaves it empty (CAL-1234).
         if unmade or result.empty() {
@@ -2809,6 +2878,7 @@ fn trade_offer<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Fact
     let xp = if trade.contains("xp") { int_value(loot, f, level, mut random, params, mut roll, trade["xp"]) } else { 1 }
     let discount = if trade.contains("reputation_discount") { float_value(loot, f, level, mut random, params, mut roll, trade["reputation_discount"]) } else { 0.0f32 }
     var o = JavaHashMap<String, Tag>()
+    if deferred { o.insert(String("calcite:map_trade"), Tag.Str(id.copy())) }
     o.insert(String("buy"), buy)
     if let b = buy_b {
         o.insert(String("buyB"), b)
@@ -3854,6 +3924,8 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
                 s.patch = old
                 s.kept = old_kept
                 s.kept_place = old_place
+            } else if let pending = s.inactive.take() {
+                s.inactive = pending_after_patch(pending, Tag.Compound(patch.copy()))
             }
         }
     } else if kind == "minecraft:set_item" {
@@ -7784,7 +7856,7 @@ fn bundle_insert(loot: Loot, held: mut List<Stack>, weight: Fraction, s: Stack) 
     if stackable(loot, s) {
         var k: usize = 0
         while k < held.len() {
-            if held[k].id == s.id and Tag.Compound(held[k].patch.copy()) == Tag.Compound(s.patch.copy()) {
+            if held[k].same_item(s) {
                 at = some(k)
                 break
             }
@@ -8512,7 +8584,7 @@ impl Loot {
                 var k = i + 1
                 while k < held.len() {
                     if let other = held[k] {
-                        if other.id == one.id and Tag.Compound(other.patch.copy()) == Tag.Compound(one.patch.copy()) {
+                        if other.same_item(one) {
                             at = some(k)
                             break
                         }

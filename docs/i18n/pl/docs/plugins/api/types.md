@@ -597,6 +597,16 @@ Czynność, którą gracz próbował wykonać na wirtualnym bycie.
 | `west` | 4 | -X. |
 | `east` | 5 | +X. |
 
+### LootAction
+
+Żądanie wtyczki, która zarezerwowała pojemnik, gdy gracz go otwiera.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `none` | 0 | Odmów otwarcia lub wycofaj wcześniejsze żądanie. |
+| `resume` | 1 | Wznów zapisany widok bez ponownego losowania łupów. |
+| `roll` | 2 | Wylosuj łupy z tabeli dla tego gracza. |
+
 ### ClickAction
 
 Działanie kliknięcia w ekwipunku zgodne ze standardowymi typami kliknięć w grze.
@@ -1031,6 +1041,15 @@ Suwak, którym klient reguluje głośność danego dźwięku.
 | `ambient` | 8 | Dźwięki otoczenia i środowiska. |
 | `voice` | 9 | Głos i mowa. |
 | `ui` | 10 | Interfejs. |
+
+### ProjectilePhase
+
+Co gracz zamierza zrobić z przedmiotem.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `load` | 0 | Załadować kuszę. |
+| `launch` | 1 | Oddać salwę lub wystrzelić pojedynczy pocisk. |
 
 ## Układy rekordów {#layouts}
 

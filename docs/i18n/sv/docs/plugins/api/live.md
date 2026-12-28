@@ -249,7 +249,7 @@ Returnerar 0 vid framgång.
 
 ## live_chunk_state
 
-Hur långt en chunk är laddad. Bitar: 1 färdigladdad, 2 dess block tickar, 4 dess entiteter tickar. Bit 8 betyder att någon plugin har pausat den med `live_chunk_pause`, sedan 1.47. Den kan även vara satt för en chunk som inte är laddad, så kontrollera bit 1 för att veta om den är laddad, inte om svaret är 0.
+Hur långt en chunk är laddad. Bitar: 1 färdigladdad, 2 dess block tickar, 4 dess entiteter tickar. Bit 8 betyder att någon plugin har pausat den med `live_chunk_pause`, sedan 1.63. Den kan även vara satt för en chunk som inte är laddad, så kontrollera bit 1 för att veta om den är laddad, inte om svaret är 0.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2392,7 +2392,7 @@ Pausar en chunk, eller låter den fortsätta, från början av världens nästa 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 443 | 1.47 | live | `live` | `live` | versionstålig |
+| 449 | 1.63 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);

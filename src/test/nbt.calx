@@ -7,6 +7,7 @@ module test.nbt
 
 import json.tree.{parse}
 import nbt.tag.{Accounter, CompoundScan, HIDDEN, Tag, calcite_mark, read_any}
+import std.text.mutf8.{encode}
 
 fn check(got: String, want: String) {
     if got != want {
@@ -130,6 +131,71 @@ fn class_names() {
         names.push(t.class_name())
     }
     check(names.join(" "), String("EndTag ByteTag ShortTag IntTag LongTag FloatTag DoubleTag ByteArrayTag StringTag ListTag CompoundTag IntArrayTag LongArrayTag"))
+}
+
+// Try both ends of each word, including an overlapping final word.
+// A zero, a supplementary character or a raw zero from Java must
+// still use the same encoding and cost the same number of UTF-16 units.
+fn string_boundaries() {
+    for n in 0usize..=24usize {
+        var padding = String()
+        for _ in 0usize..n {
+            padding.push('a')
+        }
+        for edge in ["", "\u{0}", "\u{7f}", "\u{80}", "\u{800}", "\u{1f417}"] {
+            for suffix in ["", "1234567"] {
+                var s = padding.copy()
+                s.push_str(edge)
+                s.push_str(suffix)
+                let tag = Tag.Str(s.copy())
+                var payload = List<u8>()
+                encode(s, mut payload)
+                var expected: List<u8> = [8, 0, u8.wrap(payload.len())]
+                expected.extend(payload)
+                var actual = List<u8>()
+                tag.write_any(mut actual)!
+                assert(expected == actual)
+                let quota = 36i64 + 2i64 * i64.wrap(s.utf16_len())
+                let end = actual.len()
+                actual.push(255)
+                var at = 0usize
+                var acc = Accounter.with_quota(quota)
+                let Tag.Str(back) = read_any(actual, mut at, mut acc)! else panic("expected a string")
+                assert(at == end and acc.used() == quota and back == s)
+            }
+        }
+    }
+    // readUTF accepts a zero byte too. A four-byte UTF-8 form is invalid.
+    var acc = Accounter.with_quota(52)
+    var offset = 1usize
+    let Tag.Str(value) = read_any([77u8, 8, 0, 8, 97, 98, 99, 0, 100, 101, 102, 103], mut offset, mut acc)! else panic("expected a string")
+    assert(value == "abc\u{0}defg" and acc.used() == 52 and offset == 12usize)
+    check(error("08 0008 61626364 f09f9097", Accounter.unlimited()), "ReportedNbtException: Loading NBT data")
+}
+
+// The last eight bytes of a 65,535-byte string start at an unaligned
+// offset. A zero there expands to two bytes, one over writeUTF's limit.
+fn string_limit() {
+    var prefix = String("abcdefg")
+    for _ in 0..6552 {
+        prefix.push_str("xxxxxxxxxx")
+    }
+    var fitting = prefix.copy()
+    fitting.push_str("12345678")
+    var network = List<u8>()
+    Tag.Str(fitting).write_any(mut network)!
+    assert(network.len() == 65538 and network[0] == 8 and network[1] == 255 and network[2] == 255)
+    prefix.push_str("1234567\u{0}")
+    let tag = Tag.Str(prefix)
+    network.truncate(3)
+    match tag.write_any(mut network) {
+        ok => panic("a string of 65,536 encoded bytes was written"),
+        err(message) => check(message, "encoded string (abcdefgx...1234567\u{0}) too long: 65536 bytes"),
+    }
+    check(hex(network), "08ffff")
+    var file = List<u8>()
+    tag.write_unnamed(mut file)
+    check(hex(file), "0800000000")
 }
 
 fn long_strings() {
@@ -333,6 +399,8 @@ pub fn main() {
     errors()
     printing()
     class_names()
+    string_boundaries()
+    string_limit()
     long_strings()
     from_json()
     println("ok")

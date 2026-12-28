@@ -66,7 +66,7 @@ I følgende tilfeller avviser serveren byttet og lar den gamle versjonen fortset
 - Pluginen er den lokale identitetsleverandøren som er i bruk, eller den oversetter en aktiv tilkobling.
 - Pluginen er satt i karantene etter krasj, eller en native plugin er lastet inn på nytt 32 ganger i denne serverkjøringen.
 - Den nye versjonen består ikke oppstartskontrollene av API-versjon, protokollversjon, tillit eller bygg.
-- Pluginen genererer terreng, endrer nettverkskroker, fjerner eller erstatter egendefinerte registeroppføringer eller legger til oppføringer mens standardreglene for registre gjelder.
+- Pluginen genererer terreng, endrer nettverkskroker eller gjør en registerendring som operatørens regler ikke tillater.
 - Den nye versjonen får andre rettigheter, har et annet tillitsnivå, navngir en annen datamappe eller leveres med en annen datapack i pakken.
 - En avhengig plugin krever en annen versjon og skal ikke selv byttes ut etterpå med en kompatibel versjon. Det samme gjelder hvis den nye versjonen trenger en plugin som ikke kjører i den påkrevde versjonen.
 - Den nye versjonen er inkompatibel med en plugin som kaller en av tjenestene dens, og denne pluginen lastes ikke inn på nytt etterpå.
@@ -75,9 +75,11 @@ I følgende tilfeller avviser serveren byttet og lar den gamle versjonen fortset
 
 Hvis en omstart er nødvendig, ber feilmeldingen deg bruke `/restart`. Hvis `--cascade` ville gjort byttet mulig, står det i meldingen.
 
+Med `reconfigure` kan en plugin legge til, endre eller fjerne egne [oppskrifter](registries.md#recipes) ved `/plugin reload`. Hvis bare oppskriftene endres, kan spillerne fortsette uten at klienten konfigureres på nytt.
+
 Den gamle versjonen kjører `on_unload` før den nye kjører `on_load`. Hvis registreringene eller tjenestene som den nye versjonen eksporterer, er inkompatible, eller arbeidstrådene ikke kan bytte til de nye registrene, fortsetter den gamle versjonen med sine egne registreringer og tjenester.
 
-Med standardinnstillingen `plugin-reload-registry-policy=refuse` krever endringer i synkroniserte registre `/restart`. Velg `reconfigure` for å tillate nye oppføringer uten å koble fra spillere. Eksisterende ID-er, intervaller for blokktilstander og handles forblir uendret. Fjerning, erstatning og endringer av nettverkskroker krever fortsatt `/restart`. Serveren avviser bytter under opptak og avspilling.
+Med standardinnstillingen `plugin-reload-registry-policy=refuse` krever endringer i synkroniserte registre `/restart`. Velg `reconfigure` for å tillate nye oppføringer og [kompatible endringer i items](registries.md#items-on-vanilla-clients) uten å koble fra spillere. Eksisterende ID-er, intervaller for blokktilstander og håndtak forblir uendret. Fjerning eller erstatning av andre oppføringer enn pluginens egne oppskrifter, inkompatible endringer og endringer av nettverkskroker krever fortsatt `/restart`. Serveren avviser bytter under opptak og avspilling.
 
 ## Native biblioteker {#native-libraries}
 
