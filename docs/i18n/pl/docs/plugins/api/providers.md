@@ -140,7 +140,7 @@ Losowanie łupów z tabeli wskazanej w zgłoszeniu.
 
 ## recipes
 
-Dopasowywanie receptur i ustalanie wyników wytwarzania, przetapiania, kowalstwa, cięcia kamienia oraz receptur niestandardowych.
+Dopasowywanie receptur i ich wyniki. Można przejąć `minecraft:crafting`, `minecraft:smithing`, `minecraft:smelting`, `minecraft:blasting`, `minecraft:smoking` lub `minecraft:campfire_cooking`.
 
 | ID | Od wersji | Zakres | Funkcja | Wyłączność |
 | --- | --- | --- | --- | --- |
@@ -148,7 +148,7 @@ Dopasowywanie receptur i ustalanie wyników wytwarzania, przetapiania, kowalstwa
 
 | Operacja | ID | Działanie | Dane wejściowe | Dane wyjściowe |
 | --- | --- | --- | --- | --- |
-| `match` | 0 | Wyszukuje recepturę dla podanych składników. | ID operacji, a następnie tag złożony NBT z polami `type` i `inputs`. | Tag złożony NBT z polami `recipe` i `result` lub brak danych, jeśli nie ma pasującej receptury. |
+| `match` | 0 | Wywoływane po tym, jak vanilla wyszuka recepturę. Odpowiedź obowiązuje w danym świecie do zmiany receptur lub przejęć, ale piec i ognisko pytają ponownie po 20 tickach. W razie błędu host używa receptury dopasowanej przez vanillę, a receptura z `calcite:by_claim` nie pasuje. | ID operacji w porządku little-endian, a następnie binarny tag złożony NBT bez nazwy: `type` (tekst), `world`, czyli ID świata, w którym to się dzieje (tekst), oraz `inputs`, lista z zapisanym stosem przedmiotów dla każdego miejsca, zawsze w liczbie 1, albo pustym tagiem złożonym dla pustego miejsca. Przy wytwarzaniu jest to siatka bez pustych brzegów, a także `width` i `height` (liczby całkowite) oraz `crafter` (bajt, 1, jeśli pyta crafter). Przy kowalstwie są to szablon, przedmiot bazowy i dodatek. Przy pieczeniu jest to jeden przedmiot. | Brak danych, jeśli żadna receptura nie pasuje, w przeciwnym razie binarny tag złożony NBT bez nazwy: `recipe`, czyli ID receptury tego typu (tekst), opcjonalnie `result`, czyli powstający stos przedmiotów, a przy wytwarzaniu opcjonalnie `remaining`, lista tego, co zostaje w każdym miejscu, z pustym tagiem złożonym, gdy nie zostaje nic. Bez `result` obowiązuje to, co receptura sama tworzy z tych przedmiotów, a bez `remaining` każdy przedmiot zostawia to samo co w vanilli. |
 
 ## trades
 

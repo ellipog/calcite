@@ -140,7 +140,7 @@ Ziehungen aus der bei der Übernahme angegebenen Beutetabelle.
 
 ## recipes
 
-Rezeptsuche und Ergebnisse für Herstellung, Schmelzen, Schmieden, Steinsägen und benutzerdefinierte Rezepttypen.
+Rezeptsuche und Ergebnisse. Beansprucht werden können `minecraft:crafting`, `minecraft:smithing`, `minecraft:smelting`, `minecraft:blasting`, `minecraft:smoking` und `minecraft:campfire_cooking`.
 
 | ID | Seit | Gültigkeitsbereich | Merkmal | Exklusiv |
 | --- | --- | --- | --- | --- |
@@ -148,7 +148,7 @@ Rezeptsuche und Ergebnisse für Herstellung, Schmelzen, Schmieden, Steinsägen u
 
 | Operation | ID | Funktion | Eingabe | Ausgabe |
 | --- | --- | --- | --- | --- |
-| `match` | 0 | Sucht das passende Rezept für die angegebenen Zutaten. | Die Operations-ID, dann ein NBT-Compound mit `type` und `inputs`. | Ein NBT-Compound mit `recipe` und `result` oder keine Ausgabe, wenn kein Rezept passt. |
+| `match` | 0 | Wird aufgerufen, nachdem Vanilla das Rezept gesucht hat. Die Antwort gilt für ihre Welt, bis sich die Rezepte oder die Ansprüche ändern, ein Ofen oder ein Lagerfeuer fragt aber nach 20 Ticks erneut. Bei einem Fehler verwendet der Host den Treffer von Vanilla, und ein Rezept mit `calcite:by_claim` passt nicht. | Die Operations-ID in Little-Endian, dann ein binäres NBT-Compound ohne Namen: `type` (Zeichenkette), `world`, die ID der Welt, in der es geschieht (Zeichenkette), und `inputs`, eine Liste mit einem gespeicherten Gegenstandsstapel für jeden Platz, immer mit der Anzahl 1, oder einem leeren Compound für einen leeren Platz. Beim Herstellen ist es das Raster ohne seine leeren Ränder, dazu kommen `width` und `height` (Ganzzahlen) und `crafter` (Byte, 1, wenn ein Crafter fragt). Beim Schmieden sind es die Vorlage, der Grundgegenstand und die Zugabe. Beim Garen ist es ein einzelner Gegenstand. | Keine Ausgabe, wenn kein Rezept passt, sonst ein binäres NBT-Compound ohne Namen: `recipe`, die ID eines Rezepts dieses Typs (Zeichenkette), optional `result`, der Gegenstandsstapel, der dabei entsteht, und beim Herstellen optional `remaining`, eine Liste dessen, was auf jedem Platz übrig bleibt, mit einem leeren Compound für nichts. Ohne `result` gilt, was das Rezept selbst aus diesen Gegenständen macht, und ohne `remaining` hinterlässt jeder Gegenstand dasselbe wie in Vanilla. |
 
 ## trades
 
