@@ -1059,6 +1059,8 @@ pub struct Proxy {
     pub wake_ms: u64 = WAKE_MS
     /// How long a server has to take a held client, and to let one go, before it's told again, in ms.
     pub again_ms: u64 = RESUME_AGAIN_MS
+    /// `STRAY_MS`, which a test shortens.
+    pub stray_ms: u64 = STRAY_MS
     // The next keep-alive challenge.
     challenge: i64 = 1
     // Shared scratch buffer for client socket reads and its shrink-hysteresis state.
@@ -1117,8 +1119,8 @@ const MOST_TRIES: u32 = 3
 /// How long a closed connection the server left to its client is waited on, in ms.
 const LINGER_MS: u64 = 5000
 
-/// How long a client that connects while the server sleeps has to say it came to play before it's
-/// closed, in ms: as long as a server lets a connection be silent.
+/// How long a client that connects while the server sleeps, or has stopped, has to say it came to play
+/// before it's closed, in ms: as long as a server lets a connection be silent.
 const STRAY_MS: u64 = 30000
 
 /// How long a client the gate closed has to take what's queued for it, in ms, as a server with no
@@ -1997,6 +1999,11 @@ impl Proxy {
         g.resumes = 0
     }
 
+    // Whether the server `member` isn't there and isn't being started: it sleeps, or has stopped.
+    fn is_off(self, member: usize) -> bool {
+        return self.members[member].asleep or self.members[member].gone
+    }
+
     // Whether there's no server for a client: the network's stopping, or the entry has stopped.
     fn nowhere(self, g: Gated) -> bool {
         return self.closing or (g.member == self.entry and self.members[g.member].gone)
@@ -2014,6 +2021,13 @@ impl Proxy {
         self.members[member].key = List<u8>()
         self.members[member].asleep = false
         self.server_died(member)
+    }
+
+    /// The server `member` has stopped, and another is started in its place, as for a restart that can't
+    /// hand its players over: who'd go to it waits. It let its players go as it stopped.
+    pub fn server_again(mut self, member: usize) {
+        self.server_died(member)
+        self.members[member].crashed_at = none
     }
 
     /// The network's stopping: from here on a client its server is done with is told why and closed, and
@@ -2582,14 +2596,18 @@ impl Proxy {
                     }
                 },
                 Stage.Answering => {
-                    if self.members[g.member].asleep and ms_since(g.since) >= STRAY_MS {
+                    if self.is_off(g.member) and ms_since(g.since) >= self.stray_ms {
                         self.end_client(g.client)
                         g.stage = Stage.Closing
                     }
                 },
                 Stage.Waiting => {
-                    // An old ping, or no client's bytes: nothing here answers those.
-                    if self.members[g.member].asleep and not came_to_join(g) and (g.inbound.legacy or g.inbound.broken or ms_since(g.since) >= STRAY_MS) {
+                    if came_to_join(g) and (self.closing or self.members[g.member].gone) {
+                        // No server's coming to take it. It logs in, as no server has said otherwise.
+                        g.phase = State.Login
+                        self.send_away(mut g)
+                    } else if self.is_off(g.member) and not came_to_join(g) and (g.inbound.legacy or g.inbound.broken or ms_since(g.since) >= self.stray_ms) {
+                        // An old ping, or no client's bytes: nothing here answers those.
                         self.end_client(g.client)
                         g.stage = Stage.Closing
                     } else if self.members[g.member].up {

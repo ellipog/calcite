@@ -15,7 +15,7 @@ import protocol.configuration.{ClientboundFinishConfiguration, ServerboundFinish
 import protocol.frame.{frame}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION}
-import protocol.login.{ClientboundLoginFinished, ClientboundSetupCompression, FLAG_COMPRESSION, KeySignature, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
+import protocol.login.{ClientboundLoginDisconnect, ClientboundLoginFinished, ClientboundSetupCompression, FLAG_COMPRESSION, KeySignature, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
 import protocol.play.{ClientboundStartConfiguration, ClientboundSystemChat, ServerboundConfigurationAcknowledged}
 import protocol.state.{State}
 import protocol.status.{ClientboundStatusResponse, ServerboundStatusRequest}
@@ -1211,6 +1211,54 @@ fn asleep() {
     }
 }
 
+// The gate of a server that has stopped, in a network that goes on: one who comes to play is told so on
+// the login screen and closed, whether they came before it stopped or after, and one who says nothing is
+// closed in a while. Once it's being started again, who comes waits for it.
+fn stopped() {
+    let hello = packet_bytes(ServerboundHello { name: "Alice", profile_id: Uuid.new(1, 2) }, State.Login)
+    let request = packet_bytes(ServerboundStatusRequest {}, State.Status)
+    for case in ["login", "transfer", "login before", "silent", "status", "handshake alone", "started"] {
+        var gate = Proxy.open(Net.new()!, String("127.0.0.1"), 0)!
+        gate.stray_ms = 300
+        gate.members[0].up = true
+        let other = Net.new()!
+        if case != "login before" { gate.server_gone(0) }
+        if case == "started" { gate.server_starting(0) }
+        let client = other.connect(String("127.0.0.1"), gate.port)!
+        var run = Run { gate: gate, other: other, client: client, codec: Codec.new() }
+        let shake = frame(packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))!
+        match case {
+            "silent" => {},
+            "status" => other.write(client, opening(ClientIntent.Status, request.copy())),
+            "handshake alone" => other.write(client, shake),
+            "transfer" => other.write(client, opening(ClientIntent.Transfer, hello.copy())),
+            _ => other.write(client, opening(ClientIntent.Login, hello.copy())),
+        }
+        if case == "login before" {
+            _ = run.wait_offer(String("login before: the gate offered no client"))
+            run.gate.server_gone(0)
+        }
+        if case == "started" {
+            // Longer than one who says nothing has.
+            let began = unsafe { Instant.now() }
+            while unsafe { Instant.now() }.nanos_since(began) / 1000000 < 600 { run.step(5) }
+            check("{run.closed} {run.got.len()}", "false 0", "{case}: who comes waits")
+            run.gate.server_up()
+            _ = run.taken()
+            continue
+        }
+        run.wait_closed("{case}: the client is still there")
+        if case == "silent" or case == "status" {
+            check("{run.got.len()}", "0", "{case}: what it's told")
+            continue
+        }
+        check("{run.got.len()}", "1", "{case}: how much it's told")
+        var r = Reader.new(run.got_bodies[0].copy())
+        check("{r.varint()!}", "{ClientboundLoginDisconnect.id(State.Login)}", "{case}: a login disconnect")
+        check("{ClientboundLoginDisconnect.read(mut r)!.reason_json.contains("multiplayer.disconnect.server_shutdown")}", "true", "{case}: why")
+    }
+}
+
 // A client that sends more than the gate keeps for a waiting server is closed, not buffered
 // without bound while no server has taken it.
 fn waiting_cap() {
@@ -1825,6 +1873,7 @@ pub fn main() {
     supervisors_come()
     another_version()
     asleep()
+    stopped()
     waiting_cap()
     unread_by_server()
     unread_end()

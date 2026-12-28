@@ -49,7 +49,11 @@ players ──► network (the gate)
 
 Each supervisor is started with `--networked`. Its server gets the rest on its command line: `--member`, `--network`, `--network-names`, `--network-entry`, `--network-icon`, `--member-rules`, `--member-tick-rate` and `--member-idle`.
 
-`restart` restarts the servers one after another, as a server that's restarting takes memory for two.
+`restart` restarts the servers one after another, as a server that's restarting takes memory for two. SIGUSR2 does the same, and starts the servers that ended without being told to. [Hosting](hosting.md#several-servers-behind-one-port) has what signals, `update` and `upgrade` do.
+
+Only its supervisor starts a server. One that has to stop to restart asks its supervisor for that, as it does on its own. It never starts its own replacement, which would be outside the network, on a port of its own and with the world of a server the network believes stopped.
+
+What the network says itself is also in the `logs/latest.log` beside `network.toml`.
 
 ### The channel
 
@@ -64,7 +68,7 @@ When the network ends, however that comes, the channel closes, and each server s
 
 | From | To | Message |
 | --- | --- | --- |
-| Supervisor | Network | `up`, `died`, `sleeping`, `asleep`, and the server's `gate`, `pages` and `pid` lines |
+| Supervisor | Network | `up`, `died`, `again` as it starts a server that stopped to restart, `sleeping`, `asleep`, and the server's `gate`, `pages` and `pid` lines |
 | Network | Supervisor | `tell`, a line for the server, and `stop` |
 | Network | Entry, by `tell` | `crowd`: how many players and places the network has, and some names |
 
@@ -74,10 +78,14 @@ No socket is handed from one process to the other, which Windows can't do. The c
 
 [Deep sleep](hosting.md#deep-sleep) is what it is for a server on its own, but for who wakes it. No supervisor stays for a server that's asleep, as the gate is there already.
 
-1. **At the start**, a server with `deep-sleep` stays off until it's needed. The entry always starts, as the server list shows what it says. It can fall asleep later, and the gate then answers with the last thing it said.
+1. **At the start**, a server with `deep-sleep` stays off until it's needed. One with RCON, the query or the management server on starts, as it stays awake on its own too. The entry always starts, as the server list shows what it says. It can fall asleep later, and the gate then answers with the last thing it said.
 2. **It wakes** when a player goes there, when one joins or is sent back to it as the entry, and with `start`. The server list wakes nothing.
 3. **A player who goes there** plays on where they are until it's ready. If they choose another server meanwhile, they go to that. After 60 seconds they're told it can't be reached.
 4. **If it doesn't start**, as when its world doesn't load, it stays off until `start`.
+
+### When the entry has stopped
+
+Whoever joins is sent a login disconnect that says the server is closed. A connection that says nothing is closed after 30 seconds, as while a server sleeps.
 
 ## Who's on the network
 
@@ -108,7 +116,8 @@ In a world made in adventure mode, vanilla puts a new player at the bottom of th
 | --- | --- |
 | `src/test/network_file.calx` | Reading the file, and its mistakes |
 | `src/test/network_host.calx` | The process, its console, sleep and restarts, with real supervisors |
-| `src/test/proxy.calx` | Who's taken for a supervisor |
+| `src/test/network_restart.calx` | Real servers that restart, one of which has to stop first |
+| `src/test/proxy.calx` | Who's taken for a supervisor, and who comes while the entry is stopped |
 | `src/test/server_switch.calx` | Going to a server that sleeps, the same account twice, how many players there are |
 
 Not measured yet: the gate's processor time with several servers. D1812's measure of the gate, about 0.12% of a core for each player, was with one.
