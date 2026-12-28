@@ -279,7 +279,7 @@ import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_replay_plugin, log_rescue_anew, log_rescue_prune_resumed, log_rescue_prune_waiting, log_rescue_stays, plugin_pack_source, replay_plugin_trust, restart_stores}
 import server.i18n.{Searcher}
 import server.search_wait.{SearchLog}
-import server.i18n.{anti_xray_layers, log_craft_not_stack, log_entities_unread, log_queue_too_deep, log_sets_too_deep, log_spawns_too_deep, mspt_anti_xray}
+import server.i18n.{anti_xray_layers, log_craft_not_stack, log_entities_unread, log_queue_too_deep, log_sets_too_deep, log_spawns_too_deep, log_type_missing, mspt_anti_xray}
 import server.i18n.{log_pack_registry_unfit, log_pack_registry_unread}
 import server.saved_guards.{read_saved_guards}
 import server.i18n.{log_plugin_asset_conflict, log_plugin_assets_behind_velocity, log_plugin_resource_pack, log_plugin_web, log_restart_unclaimed, log_world_delete_failed, log_world_rollback_failed, log_world_snapshot_failed, plugin_invalid_provider_starts}
@@ -496,6 +496,7 @@ import world.villager_brain.{ALL_ACQUIRABLE_JOBS}
 import world.portal.{Heights, PortalSite, Rect, exit_target, free_position, largest_rectangle, largest_rectangle_reading, portal_site, portal_site_reading, relative_position, spiral}
 import world.path_finder.{Node as PathNode}
 import world.plugin_mobs.{PluginMob, PluginMobs, plugin_key}
+import world.plugin_types.{plugin_types_id}
 import world.pos.{BlockPos, ChunkPos}
 import world.change_log.{CHANGE_ENTITY_PUT, CHANGE_ITEM_MADE, CHANGE_ITEM_TAKEN, ChangeCause, HeldView, ItemNote, held_changes, same_tag as same_data, slot_stack, slots_held, tag_bytes, whole_tag_bytes, with_slots}
 import world.edits.{COPY_BIOMES, COPY_ENTITIES, Copying, EDIT_ANY, EDIT_BYTES, EDIT_DONE, EDIT_RUNNING, EDIT_STOPPED, EditJob, EditRow, MAX_EDIT_RATE, MAX_UNDO_ROW, ROW_ADD, ROW_BIOME, ROW_BLOCK, ROW_BOX, ROW_LINE, ROW_MIX, ROW_REMOVE, ROW_SET, ROW_SLOTS, ROW_TURN, SlotEdit, Turn, put_slot, row_at, slots_in}
@@ -8394,12 +8395,25 @@ fn stood(e: own ReadEntity) -> ReadEntity {
     }
 }
 
+// Whether the saved entity `tag`, or anything that rides it, has the UUID `uuid`.
+fn carries_uuid(tag: Tag, uuid: (i64, i64)) -> bool {
+    var left: List<Tag> = [tag.copy()]
+    while let one = left.pop() {
+        let Tag.Compound(m) = one else continue
+        if uuid_of(m, "UUID") == some(uuid) { return true }
+        if let Tag.List(riders) = m.find("Passengers") { left.extend(riders.copy()) }
+    }
+    return false
+}
+
 // Which of `entities` were kept as they were, as `3 minecraft:tnt, 1 minecraft:cow`; empty for none.
-fn kinds_kept(entities: List<ReadEntity>) -> String {
+// Those of `missing`, whose plugins aren't here, are told of by themselves.
+fn kinds_kept(entities: List<ReadEntity>, missing: List<String>) -> String {
     var counts = LinkedMap<String, i32>()
     for e in entities {
         let ReadEntity.Kept(Tag.Compound(tag)) = e else continue
         let Tag.Str(id) = tag.find("id") else continue
+        if missing.contains(id) { continue }
         counts.insert(id.copy(), (counts.get(id) ?? 0) + 1)
     }
     var out = List<String>()
@@ -11944,6 +11958,9 @@ pub struct Network {
     // While a joining player's saved vehicle is read, the UUIDs of its entities read so far, each
     // added as it's read, `addWithUUID`, `spawn_saved_vehicle`; none otherwise (CAL-510).
     vehicle_seen: List<(i64, i64)>? = none
+    // Whether what a chunk or a joining player's vehicle saved is being read, so that entities whose
+    // plugin isn't here stay saved (D2726); they're dropped otherwise.
+    keeping: bool = false
     // Whether a plugin's entity that was read since couldn't be, as its plugin is gone (CAL-3408).
     plugin_entity_gone: bool = false
     // The piglins to tell of what hurt one of them, `broadcastAngerTarget` and
@@ -15437,7 +15454,7 @@ impl Network {
     /// as `applyInitialSettings` sets it up, each level's random is seeded, and each level that
     /// can have weather has its rain and thunder as `prepareWeather` sets them.
     pub fn set_world_state(mut self, state: own WorldState) {
-        let WorldState { weather: weather, clocks: clocks, borders: given_borders, dimension_settings: dimension_settings, advance_time: advance_time, advance_weather: weather_on, pause_when_empty: pause_when_empty, max_world_size: max_world_size, max_chained: max_chained, water_source_conversion: water_converts, lava_source_conversion: lava_converts, seeds: given_seeds, spawn_rules: spawn_rules, random_tick_speed: random_tick_speed, fire_spread_radius: fire_spread_radius, max_snow: max_snow, natural_regeneration: natural_regeneration, cramming: cramming, sleeping_percentage: sleeping_percentage, max_block_modifications: max_block_modifications, trader: trader, trader_seed: trader_seed, tickets: given_tickets, sequences: sequences, block_drops: block_drops, mob_griefing: mob_griefing, mob_drops: mob_drops, entity_drops: entity_drops, damage_rules: damage_rules, movement_check: movement_check, allow_flight: allow_flight, portal_delay: portal_delay, portal_creative_delay: portal_creative_delay, nether_portals: nether_portals, pearls_vanish: pearls_vanish, global_sounds: global_sounds, keep_inventory: keep_inventory, show_death_messages: show_death_messages, show_advancement_messages: show_advancement_messages, pvp: pvp, locator_bar: locator_bar, universal_anger: universal_anger, forgive_dead_players: forgive_dead_players, projectiles_can_break_blocks: projectiles_can_break_blocks, explosions: explosion_rules, scoreboard: scoreboard, scheduled: scheduled, boss_bars: boss_bars, fights: given_fights, game_rules: game_rules, stopwatches: stopwatches, guards: given_guards, raids: given_raids, raid_seeds: raid_seeds } = state
+        let WorldState { weather: weather, clocks: clocks, borders: given_borders, dimension_settings: dimension_settings, advance_time: advance_time, advance_weather: weather_on, pause_when_empty: pause_when_empty, max_world_size: max_world_size, max_chained: max_chained, water_source_conversion: water_converts, lava_source_conversion: lava_converts, seeds: given_seeds, spawn_rules: spawn_rules, random_tick_speed: random_tick_speed, fire_spread_radius: fire_spread_radius, max_snow: max_snow, natural_regeneration: natural_regeneration, cramming: cramming, sleeping_percentage: sleeping_percentage, max_block_modifications: max_block_modifications, trader: trader, trader_seed: trader_seed, tickets: given_tickets, sequences: sequences, block_drops: block_drops, mob_griefing: mob_griefing, mob_drops: mob_drops, entity_drops: entity_drops, damage_rules: damage_rules, movement_check: movement_check, allow_flight: allow_flight, portal_delay: portal_delay, portal_creative_delay: portal_creative_delay, nether_portals: nether_portals, pearls_vanish: pearls_vanish, global_sounds: global_sounds, keep_inventory: keep_inventory, show_death_messages: show_death_messages, show_advancement_messages: show_advancement_messages, pvp: pvp, locator_bar: locator_bar, universal_anger: universal_anger, forgive_dead_players: forgive_dead_players, projectiles_can_break_blocks: projectiles_can_break_blocks, explosions: explosion_rules, scoreboard: scoreboard, scheduled: scheduled, boss_bars: boss_bars, fights: given_fights, game_rules: game_rules, stopwatches: stopwatches, plugin_types: plugin_types, guards: given_guards, raids: given_raids, raid_seeds: raid_seeds } = state
         var borders = given_borders
         var seeds = given_seeds
         var fights = given_fights
@@ -15447,6 +15464,8 @@ impl Network {
         self.world.clocks = clocks
         self.world.game_rules = game_rules
         self.world.stopwatches = stopwatches
+        self.world.plugin_types = plugin_types
+        self.world.learn_plugin_types()
         self.world.raid_seeds = raid_seeds
         self.world.advance_time = advance_time
         self.world.advance_weather = weather_on
@@ -16627,6 +16646,17 @@ impl Network {
         if not self.world.stopwatches.begun() {
             self.world.stopwatches.begin(millis(now))
         }
+        if self.world.plugin_types.dirty { self.save_plugin_types() }
+    }
+
+    // Saves the entity types plugins have had here at once, not with the world: a chunk with an
+    // entity of a new one may be saved before the world is, and the server may end in between.
+    fn save_plugin_types(mut self) {
+        if let saving = mut self.saving {
+            saving.tick = u64.wrap(self.world.game_time)
+            saving.save(Save.Data(plugin_types_id(), self.world.plugin_types.pack()))
+            self.world.plugin_types.dirty = false
+        }
     }
 
     // `Stopwatches.currentTime`, `Util.getMillis`: the caller's monotonic clock as it last handed
@@ -17790,7 +17820,10 @@ impl Network {
             }
             _ = self.quarantine.release(id)
             var lines = List<Entry>()
+            // One whose plugin isn't here stays saved (D2726).
+            self.keeping = true
             let all = self.entities_with_riders(d, tag, mut lines)
+            self.keeping = false
             let why = self.spawning_for(none)
             self.add_group(d, all, true)
             self.spawn_why = why
@@ -19766,6 +19799,9 @@ impl Network {
         }
         if self.world.stopwatches.needs_save() {
             out.push(Save.Data(stopwatches_id(), self.world.stopwatches.pack(self.stopwatch_now())))
+        }
+        if self.world.plugin_types.dirty {
+            out.push(Save.Data(plugin_types_id(), self.world.plugin_types.pack()))
         }
         for d in 0..self.world.dims.len() {
             // A closed world may be deleted, or open again as another level.
@@ -49647,8 +49683,10 @@ impl Network {
             self.reading_at = self.reading_child(Step.Field(String("Entity")))
         }
         self.vehicle_seen = some(List<(i64, i64)>())
+        self.keeping = true
         self.plugin_entity_gone = false
         let group = self.entities_with_riders(d, entity, mut lines)
+        self.keeping = false
         let seat_gone = self.plugin_entity_gone
         self.vehicle_seen = none
         self.reading_at = vehicle_at
@@ -49665,6 +49703,7 @@ impl Network {
         if group.is_empty() {
             return
         }
+        self.keep_missing(d, group)
         if read_id(group[0]) == none {
             // An unsimulated root vehicle cannot attach the player, matching
             // `ServerPlayer.loadAndSpawnParentVehicle`'s discard when `!this.isPassenger()` (CAL-1434).
@@ -49693,6 +49732,15 @@ impl Network {
         }
         if con.player.vehicle == none {
             self.logs.push(Entry.warn(String("Couldn't reattach entity to player")))
+            // Where they sat on one whose plugin isn't here, what carried that stays, with all else on
+            // it (D2726).
+            if let u = attach {
+                for one in group {
+                    if let ReadEntity.Kept(tag) = one {
+                        if carries_uuid(tag, u) { return }
+                    }
+                }
+            }
             // Where a plugin's entity among them can't be read, the rest stay without it (CAL-3408).
             if seat_gone { return }
             var after = self.take_entities(d)
@@ -49706,6 +49754,36 @@ impl Network {
             }
             self.put_entities(d, after)
         }
+    }
+
+    // Those of `group`, what a joining player saved they rode, whose plugin isn't here, kept with
+    // their chunk from now on, as the player's own file loses them (D2726). One that's kept there
+    // already, as a hot restart's player saved it in both, isn't kept twice.
+    fn keep_missing(mut self, d: usize, group: List<ReadEntity>) {
+        for one in group {
+            let ReadEntity.Kept(Tag.Compound(m)) = one else continue
+            if self.missing_type(m) == none { continue }
+            let uuid = uuid_of(m, "UUID")
+            let es = self.take_entities(d)
+            var there = false
+            for (_, tag) in es.kept {
+                let Tag.Compound(other) = tag else continue
+                if uuid != none and uuid_of(other, "UUID") == uuid { there = true }
+            }
+            self.put_entities(d, es)
+            if not there { self.add_read(d, one, loaded: true) }
+        }
+    }
+
+    // The type of the entity `tag` saves, where a plugin has had it in this world and none that's
+    // here registers it (D2726).
+    fn missing_type(self, tag: JavaHashMap<String, Tag>) -> String? {
+        let Tag.Str(id) = tag.find("id") else return none
+        if not self.world.plugin_types.has(id) { return none }
+        if let r = self.world.custom_entities {
+            if r.value.named(REGISTRY_ENTITY_TYPE, id) != none { return none }
+        }
+        return some(id.copy())
     }
 
     // The serial of the player of the UUID `owner` in the world, `Player.serial`, 0 for none or
@@ -94953,16 +95031,23 @@ impl Network {
                     }
                 }
                 roots.reverse()
+                self.keeping = true
                 while let root = roots.pop() {
                     self.reading_at = root.reporter
                     entities.extend(linked(self.entities_placed_in(d, root, mut lines)))
                 }
+                self.keeping = false
                 self.reading_at = 0
                 let problems = self.read_problems.take() ?? chunk.problems.copy()
                 if let line = problems.close(entity_logger()) {
                     lines.push(line)
                 }
-                let what = kinds_kept(entities)
+                var missing = List<String>()
+                for e in entities {
+                    let ReadEntity.Kept(Tag.Compound(tag)) = e else continue
+                    if let name = self.missing_type(tag) { if not missing.contains(name) { missing.push(name) } }
+                }
+                let what = kinds_kept(entities, missing)
                 if not what.is_empty() {
                     let world = self.world.dims[d].id.to_string()
                     lines.push(Entry.error(log_entities_unread(Locale.En, pos.x, pos.z, world, what)).calcite(Look.Words(log_entities_unread(self.locale, pos.x, pos.z, world, what))))
@@ -95093,6 +95178,17 @@ impl Network {
             if not of_a_plugin(bare) { return (none, []) }
             self.plugin_entity_gone = true
             return (none, riders.filter(|r| if let Tag.Compound(m) = r { m.contains("Pos") } else { false }))
+        }
+        if let ReadEntity.Kept(_) = root {
+            if let name = self.missing_type(bare) {
+                // It stays saved with what rides it, all out of the world, and takes no IDs (D2726).
+                let whole = Tag.Compound(original ?? bare)
+                if not self.keeping { return (none, []) }
+                if self.world.plugin_types.first_told(name) {
+                    lines.push(Entry.warn(log_type_missing(Locale.En, name)).calcite(Look.Words(log_type_missing(self.locale, name))))
+                }
+                return (some(ReadEntity.Kept(whole)), [])
+            }
         }
         // Where a joining player's saved vehicle is read, one whose UUID is loaded already, or
         // was read before it there, isn't added, `addWithUUID`, so what rides it isn't read,
@@ -95349,6 +95445,11 @@ impl Network {
         // Unknown types and `minecraft:player` (`createNothing`) are skipped by `EntityType.create`
         // without allocating an ID or loading passengers (CAL-1434).
         let plugin_mob = self.plugin_mob_named(type_id.copy()) != none
+        // One whose plugin isn't here stays saved, where it's read from a chunk or with a player, and
+        // `entity_placed` sees to it (D2726).
+        if self.keeping and self.missing_type(tag) != none {
+            return some(ReadEntity.Kept(Tag.Compound(tag)))
+        }
         if type_id == "minecraft:player" or (not plugin_mob and not self.entity_type_known(type_id.copy())) {
             if type_id != "minecraft:player" {
                 let wrong = "Unknown registry key in ResourceKey[minecraft:root / minecraft:entity_type]: {type_id}"

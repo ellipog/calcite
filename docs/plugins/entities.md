@@ -145,7 +145,7 @@ An order is dropped if the mob doesn't think in its next turn, as with `NoAI`, o
 
 ## Custom entity types
 
-An entity type a plugin [registers](registries.md) is spawned by `entity_spawn`, and by `/summon` where it's `summonable`. Its entity has a position, a rotation, tags and the rest every entity has, at the type's size, which can be 0 by 0. It stays where it is unless the type has a [`physics` callback](registries.md#callbacks), which moves it each tick. Saved, it keeps every key the server doesn't read, such as the plugin's own. A saved one whose plugin isn't loaded is dropped as its chunk loads, as vanilla drops an entity of a type it doesn't know.
+An entity type a plugin [registers](registries.md) is spawned by `entity_spawn`, and by `/summon` where it's `summonable`. Its entity has a position, a rotation, tags and the rest every entity has, at the type's size, which can be 0 by 0. It stays where it is unless the type has a [`physics` callback](registries.md#callbacks), which moves it each tick. Saved, it keeps every key the server doesn't read, such as the plugin's own.
 
 A client that knows the custom type through its [remap](raw-packets.md#registry-remapping) receives that type. Other clients see the vanilla `template` in `add_entity`, or no entity if it is omitted. Without `modded_clients`, `width`, `height` and `eye_height` must equal the template's, or registration returns `bad_argument`. A custom `data` slot within the template's layout must use the same serializer at that index; slots beyond the template are not sent to vanilla clients. Saves keep the custom type ID.
 
@@ -186,5 +186,12 @@ Beside `mob`, such a type takes `category`, `summonable`, and the base's own `te
 - **Clients** are shown the base, unless they know the type through their remap.
 
 An attribute is saved with each mob, so a changed definition reaches only those made after it.
+
+### While the plugin isn't loaded
+
+If your plugin isn't loaded, for whatever reason, the saved entities of its types stay in the world's save. They aren't in the world: players don't see them, selectors don't find them and mob caps don't count them. They come back when the plugin does, with everything they had.
+
+- **Riders:** what rides such an entity comes back on it. If the entity itself rode something else, it comes back beside it.
+- **Changed types:** each entity becomes what your plugin registers under its ID by then. A mob keeps its saved health and attributes, and a plain entity keeps all its keys. Entities of an ID you no longer register stay in the save.
 
 Reference: [entity](api/entity.md).

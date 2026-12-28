@@ -145,7 +145,7 @@ En order släpps om mobben inte tänker under sin nästa tur, som med `NoAI`, el
 
 ## Egna entitetstyper {#custom-entity-types}
 
-En entitetstyp som en plugin [registrerar](registries.md) spawnas av `entity_spawn`, och av `/summon` där den är `summonable`. Dess entitet har en position, en rotation, taggar och resten som varje entitet har, i typens storlek, som kan vara 0 gånger 0. Den stannar där den är om inte typen har ett [`physics`-återanrop](registries.md#callbacks), som flyttar den varje tick. När den sparas behåller den varje nyckel som servern inte läser, som pluginens egna. En sparad entitet vars plugin inte är laddad kastas när dess chunk läses in, som vanilla kastar en entitet av en typ den inte känner till.
+En entitetstyp som en plugin [registrerar](registries.md) spawnas av `entity_spawn`, och av `/summon` där den är `summonable`. Dess entitet har en position, en rotation, taggar och resten som varje entitet har, i typens storlek, som kan vara 0 gånger 0. Den stannar där den är om inte typen har ett [`physics`-återanrop](registries.md#callbacks), som flyttar den varje tick. När den sparas behåller den varje nyckel som servern inte läser, som pluginens egna.
 
 En klient som känner till den egna typen genom sin [ommappning](raw-packets.md#registry-remapping) får den typen. Andra klienter ser vanilla-`template` i `add_entity`, eller ingen entitet om den utelämnas. Utan `modded_clients` måste `width`, `height` och `eye_height` vara lika med mallens, annars returnerar registreringen `bad_argument`. En egen `data`-plats inom mallens layout måste använda samma serialiserare på det indexet; platser bortom mallen skickas inte till vanilla-klienter. Sparningar behåller den egna typens id.
 
@@ -186,5 +186,12 @@ Utöver `mob` kan en sådan typ ha `category`, `summonable` och samma `template`
 - **Klienter** ser basen, om de inte känner till typen genom sin ommappning.
 
 Attribut sparas med varje mobb, så en ändrad definition gäller bara dem som skapas efteråt.
+
+### Medan pluginen inte är laddad {#while-the-plugin-isnt-loaded}
+
+Om din plugin inte är laddad, oavsett varför, ligger de sparade entiteterna av dess typer kvar i världens sparfiler. De finns inte i världen: spelarna ser dem inte, selektorer hittar dem inte och mobbgränserna räknar dem inte. De kommer tillbaka när pluginen gör det, med allt de hade.
+
+- **Ryttare:** det som rider på en sådan entitet kommer tillbaka på den. Om entiteten själv red på något annat kommer den tillbaka bredvid.
+- **Ändrade typer:** varje entitet blir det som din plugin då registrerar under dess id. En mobb behåller sin sparade hälsa och sina attribut, och en vanlig entitet behåller alla sina nycklar. Entiteter med ett id som du inte längre registrerar ligger kvar i sparfilerna.
 
 Referens: [entity](api/entity.md).

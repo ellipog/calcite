@@ -145,7 +145,7 @@ En ordre faller bort hvis moben ikke tenker når det blir dens tur, som med `NoA
 
 ## Egendefinerte entitetstyper {#custom-entity-types}
 
-En entitetstype som en plugin [registrerer](registries.md), kan spawnes med `entity_spawn` og med `/summon` hvis typen er `summonable`. Entiteten har posisjon, rotasjon, tagger og alt annet entiteter har. Størrelsen bestemmes av typen og kan være 0 × 0. Entiteten blir stående der den er, med mindre typen har en [`physics`-callback](registries.md#callbacks), som flytter den i hver tick. Ved lagring beholdes alle nøkler serveren ikke leser, for eksempel pluginens egne. Er pluginen ikke lastet inn når chunken lastes inn, forkastes den lagrede entiteten slik vanilla forkaster entiteter av ukjent type.
+En entitetstype som en plugin [registrerer](registries.md), kan spawnes med `entity_spawn` og med `/summon` hvis typen er `summonable`. Entiteten har posisjon, rotasjon, tagger og alt annet entiteter har. Størrelsen bestemmes av typen og kan være 0 × 0. Entiteten blir stående der den er, med mindre typen har en [`physics`-callback](registries.md#callbacks), som flytter den i hver tick. Ved lagring beholdes alle nøkler serveren ikke leser, for eksempel pluginens egne.
 
 En klient som kjenner den egendefinerte typen gjennom [ID-tilordningen](raw-packets.md#registry-remapping) sin, mottar denne typen. Andre klienter ser vanilla-typen angitt som `template` i `add_entity`, eller ingenting hvis den er utelatt. Uten `modded_clients` må `width`, `height` og `eye_height` være lik verdiene i malen, ellers gir registreringen `bad_argument`. Et egendefinert `data`-felt innenfor oppsettet til malen må bruke samme serialisering på den indeksen. Felt utenfor malen sendes ikke til vanilla-klienter. Ved lagring beholdes den egendefinerte type-ID-en.
 
@@ -186,5 +186,12 @@ Ved siden av `mob` kan en slik type ha `category`, `summonable` og de samme verd
 - **Klienter** ser basen, med mindre de kjenner typen gjennom ID-tilordningen sin.
 
 Attributter lagres med hver mob, så en endret definisjon gjelder bare for dem som lages etterpå.
+
+### Mens pluginen ikke er lastet inn {#while-the-plugin-isnt-loaded}
+
+Hvis pluginen din ikke er lastet inn, uansett grunn, blir de lagrede entitetene av typene dens liggende i verdenens lagring. De er ikke i verdenen: Spillerne ser dem ikke, selektorer finner dem ikke, og mobgrensene teller dem ikke. De kommer tilbake når pluginen gjør det, med alt de hadde.
+
+- **Ryttere:** Det som rir på en slik entitet, kommer tilbake på den. Red entiteten selv på noe annet, kommer den tilbake ved siden av.
+- **Endrede typer:** Hver entitet blir det pluginen din registrerer under ID-en dens da. En mob beholder helsen og attributtene den ble lagret med, og en vanlig entitet beholder alle nøklene sine. Entiteter med en ID du ikke lenger registrerer, blir liggende i lagringen.
 
 Se referansen for [entiteter](api/entity.md).

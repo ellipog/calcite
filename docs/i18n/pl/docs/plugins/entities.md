@@ -145,7 +145,7 @@ Polecenie przepada, jeśli mob w swojej następnej turze nie podejmuje decyzji, 
 
 ## Własne typy bytów {#custom-entity-types}
 
-Gdy wtyczka [zarejestruje](registries.md) własny typ bytu, możesz przywoływać byty tego typu funkcją `entity_spawn`. Możesz też użyć polecenia `/summon`, jeśli typ ma ustawioną flagę `summonable`. Taki byt ma położenie, orientację, tagi i wszystkie pozostałe właściwości wspólne dla bytów. Jego rozmiar zależy od typu i może wynosić nawet 0 × 0. Byt pozostaje w miejscu, chyba że jego typ ma [funkcję zwrotną `physics`](registries.md#callbacks), która porusza nim w każdym ticku. Przy zapisie zachowuje wszystkie klucze, których serwer nie odczytuje, w tym klucze wtyczki. Jeśli podczas wczytywania chunka wtyczka nie jest załadowana, serwer pomija zapisany byt, tak jak standardowy Minecraft pomija byty nieznanego typu.
+Gdy wtyczka [zarejestruje](registries.md) własny typ bytu, możesz przywoływać byty tego typu funkcją `entity_spawn`. Możesz też użyć polecenia `/summon`, jeśli typ ma ustawioną flagę `summonable`. Taki byt ma położenie, orientację, tagi i wszystkie pozostałe właściwości wspólne dla bytów. Jego rozmiar zależy od typu i może wynosić nawet 0 × 0. Byt pozostaje w miejscu, chyba że jego typ ma [funkcję zwrotną `physics`](registries.md#callbacks), która porusza nim w każdym ticku. Przy zapisie zachowuje wszystkie klucze, których serwer nie odczytuje, w tym klucze wtyczki.
 
 Klient, który zna własny typ bytu dzięki [mapowaniu rejestrów](raw-packets.md#registry-remapping), otrzymuje ten typ. Pozostali klienci widzą standardowy typ wskazany przez `template`, który serwer wysyła w pakiecie `add_entity`. Jeśli nie podano szablonu, ci klienci nie widzą bytu. Bez uprawnienia `modded_clients` wartości `width`, `height` i `eye_height` muszą być takie same jak w szablonie, inaczej rejestracja zwróci `bad_argument`. Własne pole `data` na pozycji objętej szablonem musi korzystać z tego samego serializatora co pole szablonu o tym indeksie. Serwer nie wysyła pól spoza szablonu klientom bez modyfikacji. W zapisie pozostaje identyfikator własnego typu.
 
@@ -186,5 +186,12 @@ Oprócz `mob` taki typ może mieć `category`, `summonable` oraz te same wartoś
 - **Klienci** widzą moba bazowego, chyba że znają ten typ dzięki mapowaniu rejestrów.
 
 Atrybuty są zapisywane z każdym mobem, więc zmieniona definicja dotyczy tylko mobów utworzonych później.
+
+### Gdy wtyczka nie jest wczytana {#while-the-plugin-isnt-loaded}
+
+Jeśli wtyczka z jakiegokolwiek powodu nie jest wczytana, zapisane byty jej typów pozostają w zapisie świata. Nie ma ich w samym świecie: gracze ich nie widzą, selektory ich nie znajdują, a limity mobów ich nie uwzględniają. Wracają razem z wtyczką, ze wszystkim, co miały.
+
+- **Pasażerowie:** to, co jechało na takim bycie, wraca na nim. Jeśli sam byt jechał na czymś innym, wraca obok.
+- **Zmienione typy:** każdy byt staje się tym, co wtyczka rejestruje wtedy pod jego identyfikatorem. Mob zachowuje zapisane zdrowie i atrybuty, a zwykły byt wszystkie swoje klucze. Byty o identyfikatorze, którego już nie rejestrujesz, pozostają w zapisie.
 
 Zobacz też [opis funkcji API dla bytów](api/entity.md).
