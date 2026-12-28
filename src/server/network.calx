@@ -50126,18 +50126,31 @@ impl Network {
         if con.player.inventory.all_empty_fast() and con.player.menu.all_unchanged_empty() {
             return
         }
+        let start_rev = con.player.inventory.revision
+        if con.player.menu.inv_unchanged(start_rev) {
+            return
+        }
         var held = self.items.take()
         var all_skipped = con.player.inventory.all_empty_fast()
+        var listened = false
         for n in 0..MENU_SLOTS {
+            let slot_rev = con.player.inventory.slot_rev(n)
+            if con.player.menu.slot_unchanged(n, slot_rev) {
+                all_skipped = false
+                continue
+            }
             if con.player.inventory.menu_slot_is_empty(n) and con.player.menu.slot_unchanged_empty(n) {
+                con.player.menu.mark_slot_synced(n, slot_rev)
                 continue
             }
             all_skipped = false
             if con.player.menu.still_mine(n, con.player.inventory, n) {
+                con.player.menu.mark_slot_synced(n, slot_rev)
                 continue
             }
             let current = con.player.inventory.menu_slot(n)
             if con.player.menu.listen(n, current) and n >= 5 {
+                listened = true
                 if let h = held.take() {
                     self.items = some(h)
                 }
@@ -50156,9 +50169,15 @@ impl Network {
             } else {
                 held = some(taken)
             }
+            if con.player.inventory.slot_rev(n) == slot_rev {
+                con.player.menu.mark_slot_synced(n, slot_rev)
+            }
         }
         if all_skipped and not con.player.menu.is_suppressed() {
             con.player.menu.mark_all_unchanged_empty()
+        }
+        if not listened and con.player.inventory.revision == start_rev {
+            con.player.menu.mark_inv_synced(start_rev)
         }
         let taken = held.take() else return
         let carried = con.player.menu.sync_carried(taken)
@@ -50220,38 +50239,45 @@ impl Network {
         if listening.is_empty() {
             return false
         }
-        var slots = List<Tag?>()
-        for s in con.player.inventory.items {
-            slots.push(s.copy())
-        }
-        for e in [2usize, 3usize, 4usize, 5usize, 1usize, 6usize, 7usize] {
-            slots.push(con.player.inventory.equipment[e].copy())
-        }
+        // Counted only where a criterion bounds them, as most don't, since each stack's most
+        // takes its components (CAL-227).
         var full: i32 = 0
         var empty: i32 = 0
         var occupied: i32 = 0
-        // Counted only where a criterion bounds them, as most don't, since each stack's most
-        // takes its components (CAL-227).
         var bounded = false
         for (_, conditions) in listening {
             bounded = bounded or field_of(conditions, "slots") != Tag.End
         }
-        for s in slots {
-            if not bounded {
-                break
+        if bounded {
+            for s in con.player.inventory.items {
+                match s {
+                    some(stack) => {
+                        occupied += 1
+                        let most = match self.stack_component(stack, String("minecraft:max_stack_size")) {
+                            some(m) => m.number_int() ?? 1,
+                            none => 1,
+                        }
+                        if count_of(stack) >= most {
+                            full += 1
+                        }
+                    },
+                    none => empty += 1,
+                }
             }
-            match s {
-                some(stack) => {
-                    occupied += 1
-                    let most = match self.stack_component(stack.copy(), String("minecraft:max_stack_size")) {
-                        some(m) => m.number_int() ?? 1,
-                        none => 1,
-                    }
-                    if count_of(stack) >= most {
-                        full += 1
-                    }
-                },
-                none => empty += 1,
+            for e in [2usize, 3usize, 4usize, 5usize, 1usize, 6usize, 7usize] {
+                match con.player.inventory.equipment[e] {
+                    some(stack) => {
+                        occupied += 1
+                        let most = match self.stack_component(stack, String("minecraft:max_stack_size")) {
+                            some(m) => m.number_int() ?? 1,
+                            none => 1,
+                        }
+                        if count_of(stack) >= most {
+                            full += 1
+                        }
+                    },
+                    none => empty += 1,
+                }
             }
         }
         var matched = List<Listener>()
@@ -50266,19 +50292,33 @@ impl Network {
                 _ => List<Tag>(),
             }
             if wanted.len() == 1 {
-                if changed == none or not item_holds(shared.value, wanted[0], changed.copy(), mut missing) {
+                if changed == none or not item_holds(shared.value, wanted[0], changed, mut missing) {
                     continue
                 }
             } else if not wanted.is_empty() {
                 var left = wanted.copy()
-                for s in slots {
+                for s in con.player.inventory.items {
                     if left.is_empty() {
                         break
                     }
-                    if let stack = s {
+                    if s != none {
                         var still = List<Tag>()
                         for p in left {
-                            if not item_may_hold(p, some(stack.copy())) or not item_holds(shared.value, p, some(stack.copy()), mut missing) {
+                            if not item_may_hold(p, s) or not item_holds(shared.value, p, s, mut missing) {
+                                still.push(p.copy())
+                            }
+                        }
+                        left = still
+                    }
+                }
+                for e in [2usize, 3usize, 4usize, 5usize, 1usize, 6usize, 7usize] {
+                    if left.is_empty() {
+                        break
+                    }
+                    if con.player.inventory.equipment[e] != none {
+                        var still = List<Tag>()
+                        for p in left {
+                            if not item_may_hold(p, con.player.inventory.equipment[e]) or not item_holds(shared.value, p, con.player.inventory.equipment[e], mut missing) {
                                 still.push(p.copy())
                             }
                         }
@@ -169096,6 +169136,7 @@ impl Network {
                 }
             }
             if let s = con.player.inventory.items[i].take() {
+                con.player.inventory.set_item_raw(i, none)
                 picks.push(pick)
                 if i == hand {
                     hand_at = some(stacks.len())
@@ -169117,6 +169158,7 @@ impl Network {
                 }
             }
             if let s = con.player.inventory.equipment[slot].take() {
+                con.player.inventory.set_equip_raw(slot, none)
                 picks.push(pick)
                 if slot == 1 {
                     offhand_at = some(stacks.len())
