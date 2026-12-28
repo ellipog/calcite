@@ -2,7 +2,9 @@
 // in the machine's hooks, and what a handler does with a packet is in its name.
 import code.{start}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{BYTE_BUF, CLIENTBOUND_BUNDLE_PACKET, CLIENTBOUND_CLEAR_TITLES_PACKET, ILLEGAL_STATE_EXCEPTION, JAVA_PLUGIN, SERVER_HANDLER}
+import jrt.classes.{BYTE_BUF, CLIENTBOUND_BUNDLE_PACKET, CLIENTBOUND_CLEAR_TITLES_PACKET, ENTITY_REMOVE_FROM_WORLD_EVENT, EVENT_PRIORITY, ILLEGAL_STATE_EXCEPTION, JAVA_PLUGIN, OBJECT, PLAYER_CHANGED_WORLD_EVENT, SERVER_HANDLER}
+import jrt.enums_bukkit.{known}
+import jrt.events
 import jrt.minecraft_handles as handles
 import jrt.minecraft_network as network
 import jrt.minecraft_packets.{Body, bundled, bytes_of, fill, new_bundle}
@@ -13,7 +15,8 @@ import jrt.netty_futures as futures
 import jrt.object.{text_of}
 import jrt.outside.{Passing, Uuid}
 import jrt.packet_types as types
-import jrt.players.{player_ref}
+import jrt.player_events.{changes_world}
+import jrt.players.{has_left, player_ref}
 import jrt.plugins
 import jrt.vm.{MESSAGE, Vm}
 
@@ -22,6 +25,9 @@ const PLUGIN_YML: str = ##"
     version: '1.0'
     main: a.Main
     "##
+
+// The place of a channel for the first packet a handler keeps.
+const HELD: usize = 14
 
 fn main() {
     var failed: usize = 0
@@ -36,6 +42,8 @@ fn main() {
         ("a_bundle", a_bundle),
         ("an_exception_disconnects", an_exception_disconnects),
         ("the_end_of_one", the_end_of_one),
+        ("somebody_gone", somebody_gone),
+        ("kept_for_long", kept_for_long),
     ]
     for (name, part) in parts {
         var faults: List<String> = []
@@ -181,6 +189,10 @@ fn away(vm: mut Vm) -> Ref {
 fn writes(vm: mut Vm, this: Ref, context: Ref, msg: Ref, promise: Ref) ! Thrown {
     let on = try made_of(mut vm, this, msg)
     if on == NULL {
+        return
+    }
+    if name_of(vm, this) == "keeps" {
+        // It has the buffer and its promise from here on.
         return
     }
     if name_of(vm, this) == "adds" {
@@ -486,6 +498,95 @@ fn the_end_of_one(faults: mut List<String>) {
     plugins.tick(mut other.vm)
     let after = other.done()
     want(mut faults, after == ["one inactive", "one removed"] and futures.is_success(other.vm, closed)!, "{after}")
+}
+
+// The channel of a player, by the way a plugin gets to it.
+fn way_to(vm: mut Vm, player: Ref) -> Ref ! Thrown {
+    let handle = try handles.get_handle(mut vm, player)
+    let listener = try handles.connection(mut vm, handle)
+    let connection = try network.network(mut vm, listener)
+    return try network.its_channel(mut vm, connection)
+}
+
+// Hears of a player, and puts a handler into their channel.
+fn puts_one_in(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let player = try events.get_subject(vm, event)
+    let channel = try way_to(mut vm, player)
+    vm.host.done.push("{if has_left(vm, player) { "gone" } else { "here" }} {if try channels.is_open(vm, channel) { "open" } else { "closed" }}")
+    let pipeline = try channels.its_pipeline(vm, channel)
+    let handler = vm.new_object(SERVER_HANDLER)
+    let (base, name) = (vm.new_text("packet_handler"), vm.new_text("late"))
+    vm.put_r(handler, 0, name)
+    _ = try channels.add_before(mut vm, pipeline, base, name, handler)
+}
+
+// Whatever the server tells of somebody after they've left, nothing of it is still there when they're back.
+fn somebody_gone(faults: mut List<String>) {
+    var s = set_up()
+    for class in [PLAYER_CHANGED_WORLD_EVENT, ENTITY_REMOVE_FROM_WORLD_EVENT] {
+        let kind = s.vm.class_object(class)
+        let (listener, executor) = (s.vm.new_object(OBJECT), s.vm.new_object(OBJECT))
+        let priority = known(mut s.vm, EVENT_PRIORITY, "NORMAL")
+        let name = s.vm.new_text("Pipes")
+        let plugin = plugins.plugin_named(mut s.vm, NULL, name)!
+        events.register_event(mut s.vm, NULL, kind, listener, priority, executor, plugin)!
+    }
+    s.vm.hooks.execute_event = puts_one_in
+    let who = s.ann
+    let before = player_ref(mut s.vm, who)
+    _ = plugins.player_quit(mut s.vm, who, none, "DISCONNECTED")
+    s.vm.host.players[0].online = false
+    s.vm.host.packets.plays.clear()
+    plugins.tick(mut s.vm)
+    s.vm.out_of_world.clear()
+    _ = s.done()
+    changes_world(mut s.vm, who, "minecraft:overworld")
+    plugins.leaves(mut s.vm, who, "minecraft:overworld")
+    let told = s.done().filter(|d| d.starts_with("gone") or d.starts_with("here"))
+    want(mut faults, told == ["gone closed", "gone closed"], "told of somebody gone: {told}")
+    want(mut faults, s.vm.host.packets.watched.is_empty(), "their packets are watched: {s.vm.host.packets.watched}")
+    let late = player_ref(mut s.vm, who)
+    want(mut faults, late != before and has_left(s.vm, late) and late != player_ref(mut s.vm, who), "one that's kept")
+
+    // They're back. A handle asked for only now of the one who's gone doesn't lead to what's theirs now.
+    s.vm.host.players[0].online = true
+    _ = plugins.player_join(mut s.vm, who, none)
+    let back = player_ref(mut s.vm, who)
+    want(mut faults, back != late and back != before and not has_left(s.vm, back) and back == player_ref(mut s.vm, who), "they've one of their own")
+    let now = way_to(mut s.vm, back)!
+    want(mut faults, channels.is_open(s.vm, now)! and now == way_to(mut s.vm, back)!, "with a channel that's open")
+    s.channel = now
+    s.pipeline = channels.its_pipeline(s.vm, now)!
+    _ = s.put("packet_handler", "looks")
+    let old = way_to(mut s.vm, late)!
+    want(mut faults, old != now and not channels.is_open(s.vm, old)!, "and the other's is closed")
+    _ = s.done()
+    let sent = s.show(false, 40, [1, 2])
+    want(mut faults, sent == "" and s.done() == ["looks 40 0102"], "what they're sent goes through theirs: {sent}")
+}
+
+// A handler may keep what the server lets it, and the log says once that somebody waits for it.
+fn kept_for_long(faults: mut List<String>) {
+    var s = set_up()
+    _ = s.put("encoder", "keeps")
+    let kept = s.show(false, 40, [1, 2])
+    want(mut faults, kept == "dropped", "it's kept: {kept}")
+    // One that's let go of in time isn't told of, but the next is.
+    let buffer = s.vm.peek_r(s.channel, HELD)
+    want(mut faults, buffer != NULL, "nobody knows of it")
+    _ = netty.release(mut s.vm, buffer)!
+    for _ in 0..250 { plugins.tick(mut s.vm) }
+    want(mut faults, s.vm.host.packets.said.is_empty(), "let go of: {s.vm.host.packets.said}")
+    _ = s.show(false, 41, [1])
+    for _ in 0..199 { plugins.tick(mut s.vm) }
+    _ = s.show(false, 42, [1])
+    want(mut faults, s.vm.host.packets.said.is_empty(), "too early: {s.vm.host.packets.said}")
+    plugins.tick(mut s.vm)
+    let line: List<String> = ["A plugin has kept the packet 41 for Ann to itself for 10 seconds, so they haven't got it, nor any other it keeps like that"]
+    want(mut faults, s.vm.host.packets.said == line, "said: {s.vm.host.packets.said}")
+    _ = s.show(false, 43, [1])
+    for _ in 0..250 { plugins.tick(mut s.vm) }
+    want(mut faults, s.vm.host.packets.said == line, "said again: {s.vm.host.packets.said}")
 }
 
 /// Writes down what's said if it isn't so.
