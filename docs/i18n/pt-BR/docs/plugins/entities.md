@@ -176,14 +176,18 @@ pub struct Brute {
 | `experience` | O que ela dá ao ser morta por um jogador, até 1.000.000 (o padrão é o da base). |
 | `name` | Como ela se chama quando um cliente não tem tradução para o tipo. |
 
-Além de `mob`, um tipo assim aceita `category`, `summonable` e os mesmos `template`, `width`, `height` e `eye_height` da base. Registrá-lo com outra chave, também dentro de `mob`, retorna `bad_argument`.
+Além de `mob`, um tipo assim aceita `callbacks` (só `interact`), `category`, `summonable` e os mesmos `template`, `width`, `height` e `eye_height` da base. Registrá-lo com outra chave, também dentro de `mob`, retorna `bad_argument`.
 
 - **Pelo que ela é tomada:** pela sua base. Um golem de ferro ataca uma baseada em um zumbi, e um aldeão morto por ela pode virar um aldeão zumbi. Ela está em todas as tags de tipo de entidade em que a base está, e um pacote de dados pode adicioná-la a outras.
 - **Seletores e predicados** usam o tipo dela: `@e[type=zombie]` não encontra uma baseada em um zumbi.
+- **Metas, caminhos e IA:** [`goal_add`, `goal_remove`, `goal_move`](providers.md#mob-goals), [`path_malus_set`](providers.md#path-costs) e reivindicações de `"mob_ai"`, `"pathfinding"` e `"combat"` aceitam o ID dela, mas as de `"physics"` não. O tipo precisa ser registrado antes, então a parte dele vem antes das outras no seu plugin. O que muda na base não muda nela.
+- **Quando um jogador a usa,** ela faz o que a base faz, a menos que o [callback `interact`](registries.md#callbacks) dela trate o uso. Um clique pode chamá-lo para a mão principal e depois para a secundária, então confira `hand`.
 - **Os drops** vêm da tabela de saque `<namespace>:entities/<path>` quando o pacote de dados do plugin ou do mundo a tem; senão, da tabela da base.
 - **Ela continua sendo o que é.** Água, neve fofa e raios não a transformam em outra criatura, ela não chama reforços e não surge montada em outra criatura. Só se reproduz com as do próprio tipo.
 - **Os limites de criaturas** a contam na sua `category` (o padrão é a da base). Ela não surge sozinha.
 - **Os clientes** veem a base, a menos que conheçam o tipo pelo remapeamento.
+
+As chamadas e reivindicações que aceitam o ID dela e o callback `interact` chegaram na API 1.49.
 
 Os atributos são salvos com cada criatura, então uma definição alterada só vale para as criadas depois.
 

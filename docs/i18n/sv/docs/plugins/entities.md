@@ -176,14 +176,18 @@ pub struct Brute {
 | `experience` | Vad den ger när en spelare dödar den, upp till 1 000 000 (standard är basens). |
 | `name` | Vad den heter när en klient saknar översättning för typen. |
 
-Utöver `mob` kan en sådan typ ha `category`, `summonable` och samma `template`, `width`, `height` och `eye_height` som basen. Att registrera den med en annan nyckel, även inuti `mob`, returnerar `bad_argument`.
+Utöver `mob` kan en sådan typ ha `callbacks` (enbart `interact`), `category`, `summonable` och samma `template`, `width`, `height` och `eye_height` som basen. Att registrera den med en annan nyckel, även inuti `mob`, returnerar `bad_argument`.
 
 - **Vad den räknas som:** sin bas. En järngolem anfaller en som bygger på en zombie, och en bybo som den dödar kan bli en zombiebybo. Den finns i alla entitetstypstaggar som basen finns i, och ett datapaket kan lägga till den i fler.
 - **Selektorer och predikat** går efter dess egen typ: `@e[type=zombie]` hittar inte en som bygger på en zombie.
+- **Mål, vägar och AI:** [`goal_add`, `goal_remove`, `goal_move`](providers.md#mob-goals), [`path_malus_set`](providers.md#path-costs) och anspråk på `"mob_ai"`, `"pathfinding"` och `"combat"` tar dess ID, men det gör inte anspråk på `"physics"`. Typen måste vara registrerad först, så dess del ska stå före dessa i din plugin. Det som ändras för basen ändrar inte den.
+- **När en spelare använder den** gör den det basen gör, om inte dess [`interact`-återanrop](registries.md#callbacks) hanterar användningen. Ett klick kan anropa det för huvudhanden och sedan för den andra handen, så kontrollera `hand`.
 - **Bytet** kommer från loot-tabellen `<namespace>:entities/<path>` när pluginens eller världens datapaket har den, annars från basens.
 - **Den förblir vad den är.** Vatten, pudersnö och blixtar gör den inte till en annan mobb, den kallar inte på förstärkning och rider inte på en annan mobb när den dyker upp. Den förökar sig bara med sin egen typ.
 - **Mobbgränserna** räknar den i dess `category` (standard är basens). Den dyker inte upp av sig själv.
 - **Klienter** ser basen, om de inte känner till typen genom sin ommappning.
+
+Anrop och anspråk som tar dess ID, och återanropet `interact`, kom med API 1.49.
 
 Attribut sparas med varje mobb, så en ändrad definition gäller bara dem som skapas efteråt.
 

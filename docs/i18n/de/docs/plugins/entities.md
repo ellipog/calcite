@@ -176,14 +176,18 @@ pub struct Brute {
 | `experience` | Die Erfahrung, wenn ein Spieler ihn tötet, höchstens 1.000.000 (Standard ist die der Basis). |
 | `name` | Sein Name, wenn ein Client keine Übersetzung für den Typ hat. |
 
-Neben `mob` sind für einen solchen Typ `category`, `summonable` und dieselben Werte wie bei der Basis für `template`, `width`, `height` und `eye_height` zulässig. Mit einem anderen Schlüssel, auch innerhalb von `mob`, gibt die Registrierung `bad_argument` zurück.
+Neben `mob` sind für einen solchen Typ `callbacks` (nur `interact`), `category`, `summonable` und dieselben Werte wie bei der Basis für `template`, `width`, `height` und `eye_height` zulässig. Mit einem anderen Schlüssel, auch innerhalb von `mob`, gibt die Registrierung `bad_argument` zurück.
 
 - **Wofür er gehalten wird:** für seine Basis. Ein Eisengolem greift einen an, der auf einem Zombie aufbaut, und ein Dorfbewohner, den dieser tötet, kann zum Zombiedorfbewohner werden. Er gehört zu jedem Entitätstyp-Tag, zu dem seine Basis gehört, und ein Datenpaket kann ihn weiteren hinzufügen.
 - **Selektoren und Prädikate** richten sich nach seinem eigenen Typ: `@e[type=zombie]` findet keinen, der auf einem Zombie aufbaut.
+- **KI-Ziele, Wege und KI:** [`goal_add`, `goal_remove`, `goal_move`](providers.md#mob-goals), [`path_malus_set`](providers.md#path-costs) und Registrierungen für `"mob_ai"`, `"pathfinding"` und `"combat"` nehmen seine ID an, Registrierungen für `"physics"` nicht. Der Typ muss vorher registriert sein, sein Teil steht im Plugin also vor diesen. Was für die Basis geändert wird, ändert ihn nicht.
+- **Benutzt ihn ein Spieler,** tut er, was seine Basis tut, sofern sein [`interact`-Callback](registries.md#callbacks) das nicht selbst übernimmt. Ein Klick kann ihn für die Haupthand und danach für die Zweithand auslösen, prüfe also `hand`.
 - **Beute** kommt aus der Beutetabelle `<namespace>:entities/<path>`, wenn das Datenpaket des Plugins oder der Welt sie enthält, sonst aus der seiner Basis.
 - **Er bleibt, was er ist.** Wasser, Pulverschnee und Blitze machen keinen anderen Mob aus ihm, er ruft keine Verstärkung und erscheint nicht auf einem anderen Mob reitend. Er vermehrt sich nur mit seinem eigenen Typ.
 - **Mob-Obergrenzen** zählen ihn in seiner `category` (Standard ist die der Basis). Er erscheint nicht von selbst.
 - **Clients** sehen die Basis, sofern sie den Typ nicht über ihre Registerzuordnung kennen.
+
+Aufrufe und Registrierungen mit seiner ID sowie sein `interact`-Callback sind ab API 1.49 verfügbar.
 
 Attribute werden mit jedem Mob gespeichert, eine geänderte Definition gilt also nur für später erzeugte.
 

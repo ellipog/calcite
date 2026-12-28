@@ -176,14 +176,18 @@ pub struct Brute {
 | `experience` | 玩家杀死它时掉落的经验，最多 1,000,000（默认与基础生物相同）。 |
 | `name` | 客户端没有该类型的译名时显示的名称。 |
 
-除 `mob` 外，这样的类型还可以有 `category`、`summonable`，以及与基础生物相同的 `template`、`width`、`height` 和 `eye_height`。使用其他键注册时（包括在 `mob` 中），返回 `bad_argument`。
+除 `mob` 外，这样的类型还可以有 `callbacks`（仅限 `interact`）、`category`、`summonable`，以及与基础生物相同的 `template`、`width`、`height` 和 `eye_height`。使用其他键注册时（包括在 `mob` 中），返回 `bad_argument`。
 
 - **它被当作什么：** 基础生物。铁傀儡会攻击以僵尸为基础的生物，被这种生物杀死的村民可能变成僵尸村民。它属于基础生物所在的每个实体类型标签，数据包还可以把它加入更多标签。
 - **选择器和谓词**按它自己的类型判断：`@e[type=zombie]` 不会选中以僵尸为基础的生物。
+- **goal、路径和 AI：**[`goal_add`、`goal_remove`、`goal_move`](providers.md#mob-goals)、[`path_malus_set`](providers.md#path-costs)，以及对 `"mob_ai"`、`"pathfinding"` 和 `"combat"` 的声明都接受它的 ID，但对 `"physics"` 的声明不接受。类型必须先注册，因此在插件中要把它的部分放在这些之前。对基础生物的更改不会影响它。
+- **玩家使用它时，**它的行为与基础生物相同，除非它的 [`interact` 回调](registries.md#callbacks)处理了这次使用。一次点击可能先为主手、再为副手调用它，因此请检查 `hand`。
 - **掉落物**来自战利品表 `<namespace>:entities/<path>`（如果插件或世界的数据包中有），否则来自基础生物的战利品表。
 - **它不会变成别的生物。** 水、细雪和闪电都不会把它变成其他生物，它不会召来增援，生成时也不会骑乘其他生物。它只与同类型的生物繁殖。
 - **生物上限**按它的 `category` 计算（默认与基础生物相同）。它不会自然生成。
 - **客户端**看到的是基础生物，除非通过重映射认识该类型。
+
+接受它的 ID 的调用和声明，以及它的 `interact` 回调，自 API 1.49 起可用。
 
 属性随每只生物一起保存，因此修改定义只影响之后生成的生物。
 

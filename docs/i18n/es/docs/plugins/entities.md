@@ -176,14 +176,18 @@ pub struct Brute {
 | `experience` | Lo que da cuando la mata un jugador, hasta 1.000.000 (por defecto, lo de la base). |
 | `name` | Cómo se llama cuando un cliente no tiene traducción para el tipo. |
 
-Además de `mob`, un tipo así admite `category`, `summonable` y los mismos `template`, `width`, `height` y `eye_height` de la base. Registrarlo con otra clave, también dentro de `mob`, devuelve `bad_argument`.
+Además de `mob`, un tipo así admite `callbacks` (solo `interact`), `category`, `summonable` y los mismos `template`, `width`, `height` y `eye_height` de la base. Registrarlo con otra clave, también dentro de `mob`, devuelve `bad_argument`.
 
 - **Por qué se la toma:** por su base. Un gólem de hierro ataca a una basada en un zombi, y un aldeano al que esta mata puede convertirse en aldeano zombi. Está en todas las etiquetas de tipos de entidad en las que está su base, y un paquete de datos puede añadirla a más.
 - **Los selectores y predicados** usan su propio tipo: `@e[type=zombie]` no encuentra una basada en un zombi.
+- **Metas, rutas e IA:** [`goal_add`, `goal_remove`, `goal_move`](providers.md#mob-goals), [`path_malus_set`](providers.md#path-costs) y las reclamaciones de `"mob_ai"`, `"pathfinding"` y `"combat"` aceptan su ID, pero las de `"physics"` no. El tipo debe estar registrado antes, así que su parte va delante de las demás en tu plugin. Lo que se cambia en la base no la cambia a ella.
+- **Cuando un jugador la usa,** hace lo que hace su base, salvo que su [callback `interact`](registries.md#callbacks) se encargue del uso. Un clic puede llamarlo para la mano principal y luego para la secundaria, así que comprueba `hand`.
 - **El botín** sale de la tabla `<namespace>:entities/<path>` si la tiene el paquete de datos del plugin o del mundo; si no, de la de su base.
 - **Sigue siendo lo que es.** El agua, la nieve en polvo y los rayos no la convierten en otra criatura, no llama refuerzos y no aparece montada en otra criatura. Solo se reproduce con las de su propio tipo.
 - **Los límites de criaturas** la cuentan en su `category` (por defecto, la de la base). No aparece por sí sola.
 - **Los clientes** ven la base, salvo que conozcan el tipo por su remapeo.
+
+Las llamadas y reclamaciones que aceptan su ID y su callback `interact` llegaron con la API 1.49.
 
 Los atributos se guardan con cada criatura, así que una definición cambiada solo afecta a las que se crean después.
 

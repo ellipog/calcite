@@ -176,14 +176,18 @@ pub struct Brute {
 | `experience` | Erfaringen den gir når en spiller dreper den, opptil 1 000 000 (standard er det samme som basen). |
 | `name` | Hva den heter når klienten ikke har noen oversettelse av typen. |
 
-Ved siden av `mob` kan en slik type ha `category`, `summonable` og de samme verdiene som basen for `template`, `width`, `height` og `eye_height`. Registrering med en annen nøkkel, også inne i `mob`, gir `bad_argument`.
+Ved siden av `mob` kan en slik type ha `callbacks` (bare `interact`), `category`, `summonable` og de samme verdiene som basen for `template`, `width`, `height` og `eye_height`. Registrering med en annen nøkkel, også inne i `mob`, gir `bad_argument`.
 
 - **Hva den regnes som:** basen. En jerngolem angriper en som bygger på en zombie, og en landsbyboer den dreper, kan bli en zombielandsbyboer. Den er med i alle entitetstype-tagger basen er med i, og en datapakke kan legge den til i flere.
 - **Selektorer og predikater** går etter dens egen type: `@e[type=zombie]` finner ikke en som bygger på en zombie.
+- **Mål, stier og KI:** [`goal_add`, `goal_remove`, `goal_move`](providers.md#mob-goals), [`path_malus_set`](providers.md#path-costs) og registreringer for `"mob_ai"`, `"pathfinding"` og `"combat"` tar ID-en dens, men det gjør ikke registreringer for `"physics"`. Typen må være registrert først, så delen dens må stå før disse i pluginen din. Det som endres for basen, endrer ikke den.
+- **Når en spiller bruker den,** gjør den det basen gjør, med mindre [`interact`-callbacken](registries.md#callbacks) dens håndterer bruken. Ett klikk kan kalle den for hovedhånden og så for den andre hånden, så sjekk `hand`.
 - **Loot** kommer fra loot-tabellen `<namespace>:entities/<path>` når datapakken til pluginen eller verdenen har den, ellers fra basens.
 - **Den forblir det den er.** Vann, puddersnø og lyn gjør den ikke om til en annen mob, den tilkaller ikke forsterkninger, og den rir ikke på en annen mob når den dukker opp. Den formerer seg bare med sin egen type.
 - **Mobgrensene** teller den i `category` (standard er basens). Den dukker ikke opp av seg selv.
 - **Klienter** ser basen, med mindre de kjenner typen gjennom ID-tilordningen sin.
+
+Kall og registreringer som tar ID-en dens, og `interact`-callbacken kom med API 1.49.
 
 Attributter lagres med hver mob, så en endret definisjon gjelder bare for dem som lages etterpå.
 
