@@ -5,9 +5,9 @@ import jrt.classes.{CLASS_CAST_EXCEPTION, CLASS_NOT_FOUND_EXCEPTION, CONSTRUCTOR
 import jrt.data.{Data}
 import jrt.generics.{type_parameters, type_text}
 import jrt.lang.{all_constants}
-import jrt.members.{construct, field_info, fields_called, left_out, method_info, methods_called, own_constructors, own_fields, own_methods}
-import jrt.meta.{types_of}
-import jrt.mirrors.{ABSTRACT, ANNOTATION, FINAL, INTERFACE, PUBLIC, STATIC, SYNTHETIC, array_depth, check_use, class_array, class_flags, class_of_type, elements, flag_words, interfaces_of, is_primitive_name, member_class, member_name, member_type, notes_of, number_of, outer_of, slashed, type_name, type_of}
+import jrt.members.{construct, field_info, fields_called, found_called, left_out, method_info, new_methods, own_constructors, own_fields, own_methods}
+import jrt.meta.{Found, types_of}
+import jrt.mirrors.{ABSTRACT, ANNOTATION, FINAL, INTERFACE, PUBLIC, STATIC, SYNTHETIC, array_depth, check_use, class_array, class_flags, class_of_type, elements, flag_words, interfaces_of, is_primitive_name, member_name, member_type, notes_of, number_of, outer_of, slashed, type_name, type_of}
 import jrt.sources.{callers, class_seen, number_of_loader, own_rules}
 import jrt.throwable.{init_cause}
 import jrt.vm.{Vm, java_name}
@@ -525,17 +525,21 @@ pub fn get_declared_fields(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 pub fn get_declared_methods(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let class = try number_of(vm, this)
     try check_types(mut vm, class, "m", false)
-    var all = try own_methods(mut vm, class)
+    var all = Merged()
+    for m in try found_called(mut vm, class, "") {
+        all.push(m)
+    }
     if class < FIRST_PLUGIN_CLASS and is_servers(slashed(vm, class)) and not vm.classes[usize.wrap(class)].is_interface {
         let parent = vm.classes[usize.wrap(class)].parent
-        for m in try public_methods(mut vm, class) {
-            let of = try member_class(vm, m)
-            if vm.classes[usize.wrap(of)].is_interface and (parent < 0 or not vm.extends(parent, of)) {
-                try add_method(vm, mut all, m)
+        let seen = try public_called(mut vm, class, "")
+        for m in seen.value {
+            if vm.classes[usize.wrap(m.class)].is_interface and (parent < 0 or not vm.extends(parent, m.class)) {
+                all.add(vm, m)
             }
         }
     }
-    return vm.new_array_of(METHOD_ARRAY, all)
+    let made = new_methods(mut vm, all.all)
+    return vm.new_array_of(METHOD_ARRAY, made)
 }
 
 fn is_servers(name: String) -> bool {
@@ -599,52 +603,79 @@ pub fn get_fields(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 /// Two with the same name and parameters are both there if they give different types, as a method and
 /// the one the compiler adds for the type it overrides do.
 pub fn public_methods(vm: mut Vm, class: i32) -> List<Ref> ! Thrown {
-    return try public_called(mut vm, class, "")
+    let all = try public_called(mut vm, class, "")
+    return new_methods(mut vm, all.value)
 }
 
-// Those of them that are called `wanted`, or all of them if that's empty.
-fn public_called(vm: mut Vm, class: i32, wanted: String) -> List<Ref> ! Thrown {
+// Those of them that are called `wanted`, or all of them if that's empty. All of a class's are kept, as a script asks
+// for them at each call it makes, and they're hundreds for a player.
+fn public_called(vm: mut Vm, class: i32, wanted: String) -> Shared<List<Found>> ! Thrown {
+    if wanted.is_empty() {
+        if let had = vm.meta.publics.find(class) {
+            return had.copy()
+        }
+    }
     try check_types(mut vm, class, "m", true)
-    var out: List<Ref> = []
-    for m in try methods_called(mut vm, class, wanted) {
-        if (try method_info(mut vm, m)).flags & PUBLIC != 0 {
+    var out = Merged()
+    for m in try found_called(mut vm, class, wanted) {
+        if m.flags & PUBLIC != 0 {
             out.push(m)
         }
     }
     let parent = vm.classes[usize.wrap(class)].parent
     if parent >= 0 and not vm.classes[usize.wrap(class)].is_interface {
-        for m in try public_called(mut vm, parent, wanted) {
-            try add_method(vm, mut out, m)
+        let above = try public_called(mut vm, parent, wanted)
+        for m in above.value {
+            out.add(vm, m)
         }
     }
     for i in interfaces_of(mut vm, class) {
-        for m in try public_called(mut vm, i, wanted) {
-            if (try method_info(mut vm, m)).flags & STATIC == 0 {
-                try add_method(vm, mut out, m)
+        let beside = try public_called(mut vm, i, wanted)
+        for m in beside.value {
+            if m.flags & STATIC == 0 {
+                out.add(vm, m)
             }
         }
     }
-    return out
+    let made = Shared(out.all)
+    if wanted.is_empty() {
+        vm.meta.publics.insert(class, made.copy())
+    }
+    return made
 }
 
-fn add_method(vm: Vm, all: mut List<Ref>, m: Ref) ! Thrown {
-    let name = try member_name(vm, m)
-    let desc = try member_type(vm, m)
-    let class = try member_class(vm, m)
-    for i in 0..all.len() {
-        if (try member_name(vm, all[i])) != name or (try member_type(vm, all[i])) != desc {
-            continue
+// Methods in Java's order, and where those are that have a name and a type in common.
+struct Merged {
+    all: List<Found> = []
+    places: Map<String, List<usize>> = Map()
+}
+
+impl Merged {
+    fn push(mut self, m: Found) {
+        let key = "{m.name}{m.desc}"
+        if let had = mut self.places.find(key) {
+            had.push(self.all.len())
+        } else {
+            self.places.insert(key, [self.all.len()])
         }
-        let had = try member_class(vm, all[i])
-        if not vm.classes[usize.wrap(had)].is_interface or vm.extends(had, class) {
-            return
-        }
-        if vm.extends(class, had) {
-            all[i] = m
-            return
-        }
+        self.all.push(m.copy())
     }
-    all.push(m)
+
+    // An inherited one, unless there's one before it that goes over it.
+    fn add(mut self, vm: Vm, m: Found) {
+        let there: List<usize> = if let some_of = self.places.find("{m.name}{m.desc}") { some_of.copy() } else { [] }
+        for i in there {
+            let had = self.all[i].class
+            if not vm.classes[usize.wrap(had)].is_interface or vm.extends(had, m.class) {
+                return
+            }
+            if vm.extends(m.class, had) {
+                self.all[i] = m.copy()
+                return
+            }
+        }
+        self.push(m)
+    }
 }
 
 //@ java/lang/Class.getMethods()[Ljava/lang/reflect/Method;
@@ -731,25 +762,30 @@ pub fn get_declared_method(vm: mut Vm, this: Ref, name: Ref, types: Ref) -> Ref 
     let class = try number_of(vm, this)
     let wanted = try vm.text(name)
     try check_types(mut vm, class, "m", false)
-    var all = try methods_called(mut vm, class, wanted)
+    var all = Merged()
+    for m in try found_called(mut vm, class, wanted) {
+        all.push(m)
+    }
     // The library has a method once, on the interface, where Paper's class below it has its own:
     // `CraftServer.getCommandMap()`, which command libraries ask for, is `Server`'s here.
     if class < FIRST_PLUGIN_CLASS and not vm.classes[usize.wrap(class)].is_interface {
-        for m in try public_called(mut vm, class, wanted) {
-            let of = try member_class(vm, m)
-            if vm.classes[usize.wrap(of)].is_interface {
-                try add_method(vm, mut all, m)
+        let seen = try public_called(mut vm, class, wanted)
+        for m in seen.value {
+            if vm.classes[usize.wrap(m.class)].is_interface {
+                all.add(vm, m)
             }
         }
     }
-    return try method_called(mut vm, class, all, wanted, types)
+    let made = new_methods(mut vm, all.all)
+    return try method_called(mut vm, class, made, wanted, types)
 }
 
 //@ java/lang/Class.getMethod(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;
 pub fn get_method(vm: mut Vm, this: Ref, name: Ref, types: Ref) -> Ref ! Thrown {
     let class = try number_of(vm, this)
     let wanted = try vm.text(name)
-    let all = try public_called(mut vm, class, wanted)
+    let there = try public_called(mut vm, class, wanted)
+    let all = new_methods(mut vm, there.value)
     return try method_called(mut vm, class, all, wanted, types)
 }
 
