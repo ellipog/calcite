@@ -71,6 +71,10 @@ continues = ">=1.4, <2"
 
 Ohne diese Angabe starten Welten, die die alte Version generiert hat, nicht mit der neuen, und `/plugin update` und `/update --plugins` lassen sie aus, wenn eine Welt im Ordner des Servers die alte braucht. Auch der Weg zurück zu einer älteren Version zählt als Änderung: Nach `/plugin rollback` muss die ältere Version die neuere nennen, oder die Liste muss geleert werden.
 
+Hat das Plugin Einstellungen, die seine Chunks verändern, lass die Welt sie behalten. Biete sie beim Laden mit `worldgen_config_offer(dimension, config)` an, mit bis zu 64 KiB in einem eigenen Format, für jede Dimension, in der es generiert, oder mit `*` für alle, die du nicht nennst. Lies sie bei jedem Aufruf der Weltgenerierung mit `worldgen_config()`. Die Welt behält die Konfiguration, mit der das Plugin eine Dimension zum ersten Mal generiert, in derselben Datei. Für alle Dimensionen und Plugins zusammen behält sie bis zu 8 MiB. Eine Welt, die bei laufendem Server geöffnet wird, bleibt geschlossen, wenn ihre Konfiguration darüber hinausginge.
+
+Ändert jemand die Einstellungen des Plugins später, macht diese Welt mit ihren bisherigen weiter, damit neue Chunks passen, und das Log weist bei jedem Start darauf hin. Wird die Liste wie oben geleert, übernimmt sie die neuen. Der Server vergleicht die Bytes. Biete deshalb für dieselben Einstellungen dieselben Bytes an. Eine neue Version des Plugins bekommt die Konfiguration, die die alte angeboten hat. Nenne eine Version also nur dann in `continues`, wenn du ihre Konfiguration lesen kannst.
+
 Unter [Karten von Welten und Generatoren](../guide/maps.md) erfährst du, wie du das erzeugte Gelände ohne Server darstellst und prüfst, ob der Generator jedes Mal dieselben Chunks erzeugt.
 
 ## Cache pro Worker {#worker-cache}
@@ -118,6 +122,7 @@ Diese Funktionen stehen nur in einem `WorldgenCtx` zur Verfügung. Rufst du sie 
 | `worldgen_stage()` | Ein `StageInfo` mit dem Handle der Welt, dem Dimensionstyp, `chunk_x`, `chunk_z`, den Weltwerten `min_y` und `height` sowie der Phase `stage`. | |
 | `worldgen_seed()` | Ein `u64`-Seed aus dem Welt-Seed, der Plugin-ID, dem Chunk und der Phase. Er bleibt bei jeder Generierung desselben Chunks gleich. | |
 | `worldgen_raw_seed()` | Der ursprüngliche Welt-Seed (`i64`). Die Vanilla-Dimensionen teilen sich diesen Seed. Dynamische Welten verwenden den an `world_create` übergebenen Seed. | |
+| `worldgen_config()` | Die Konfiguration des Plugins für die gerade generierte Welt: die von der Welt behaltene oder die aus `worldgen_config_offer`. | Leer, wenn es keine gibt. |
 | `worldgen_section_read(section_y)` | Ein `ChunkSection` mit 4096 Blockzustands-IDs am jeweiligen Index `(y * 16 + z) * 16 + x`, 64 Biom-IDs und der Anzahl der Blöcke, die keine Luft sind. Der Abschnittsindex `section_y` ergibt sich aus der Y-Koordinate des Blocks geteilt durch 16. | `bad_argument` für einen Abschnitt außerhalb der Welt. |
 | `worldgen_section_write(section_y, section)` | Kein Rückgabewert. Der Host berechnet `non_air` neu. | `bad_argument` für einen Abschnitt außerhalb der Welt oder eine unbekannte Zustands- oder Biom-ID. `bad_layout` bei falscher Länge von `states` oder `biomes` oder wenn `reserved` ungleich 0 ist. |
 | `worldgen_heightmap_write(heightmap, heights)` | Kein Rückgabewert. | 256 Werte vom Typ `i32` im Little-Endian-Format für die jeweils erste freie Höhe, geordnet nach `z * 16 + x`. Beide Grenzen des Bereichs von `min_y` bis `min_y + height` sind eingeschlossen. |
