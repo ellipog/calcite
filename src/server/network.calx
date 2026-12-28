@@ -11185,7 +11185,7 @@ pub struct Network {
     // place, all let go once it's done.
     queue_running: bool = false
     // The levels commands have run in since the levels' loot was last lent the world, where all
-    // they did was read or change command storage, `settle_lent`.
+    // they did was run commands that cannot trigger a level loot roll, `settle_lent`.
     lend_owed: List<usize> = List<usize>()
     // Whether `execute store` has set a score or command storage since, which it does once the
     // command it stores is done.
@@ -20128,6 +20128,7 @@ impl Network {
                 self.loot = none
                 self.ready_loot = none
                 self.reads = none
+                self.world_lent = none
                 self.ahead_lanes = List<AheadLane>()
                 self.world.release_natural_idle()
                 self.spawn_mobs_shared.clear()
@@ -57283,6 +57284,7 @@ impl Network {
         self.loot = some(made.copy())
         // What it reads of the world worked out again as it's next asked (CAL-678).
         self.reads = none
+        self.world_lent = none
         return some(made)
     }
 
@@ -131426,10 +131428,38 @@ impl Network {
     fn perform(mut self, source: Source, p: own Parsed, signed: List<(String, ChatMessage)>) -> i32 ! Failure {
         self.active_cmd_locale = self.source_locale(source)
         // What the loot its level rolls by itself reads of the world lent it as it is now, as the
-        // commands before may have changed it (CAL-678); but a `data` of command storage alone,
-        // which rolls none, leaves it to be lent before what may, as lending copies the namespace.
+        // commands before may have changed it (CAL-678); commands that never trigger a level loot
+        // roll leave it to be lent before one that may, avoiding repeated scoreboard and storage
+        // snapshots inside datapack loops.
         let alone = match p {
             Parsed.Data(action) => storage_alone(action),
+            Parsed.Execute(_, _) => true,
+            Parsed.Function(_, _, _) => true,
+            Parsed.Return(_) => true,
+            Parsed.Scoreboard(_) => true,
+            Parsed.Tag(_, _, _) => true,
+            Parsed.Team(_) => true,
+            Parsed.Trigger(_, _) => true,
+            Parsed.Schedule(_) => true,
+            Parsed.Time(_, _) => true,
+            Parsed.Weather(_, _) => true,
+            Parsed.Stopwatch(_) => true,
+            Parsed.BossBar(_) => true,
+            Parsed.Particle(_) => true,
+            Parsed.PlaySound(_, _, _, _, _, _, _) => true,
+            Parsed.StopSound(_, _, _) => true,
+            Parsed.Title(_, _) => true,
+            Parsed.TellRaw(_, _) => true,
+            Parsed.Say(_) => true,
+            Parsed.Me(_) => true,
+            Parsed.Msg(_, _) => true,
+            Parsed.TeamMsg(_) => true,
+            Parsed.Random(_, _, _) => true,
+            Parsed.RandomReset(_, _) => true,
+            Parsed.Version => true,
+            Parsed.Help(_) => true,
+            Parsed.List(_) => true,
+            Parsed.Seed => true,
             _ => false,
         }
         if not alone {
@@ -142274,21 +142304,39 @@ impl Network {
             }
         }
         made.board = self.world.scoreboard.lend(last, self.lent_scores_at)
-        // A namespace changed after the last was made, or not in it, is copied; the rest are
-        // shared as they were.
-        for (namespace, at) in self.world.storage.stamped() {
-            var kept: Shared<JavaHashMap<String, Tag>>? = none
-            if at <= self.lent_storage_at {
-                for (n, s) in old_storages {
-                    if n == namespace {
-                        kept = some(s.copy())
+        // Only copy storage namespaces that loaded loot tables/predicates actually reference.
+        var filter_storages = false
+        var needed_namespaces = List<String>()
+        if let reads = self.reads {
+            filter_storages = true
+            for written in reads.storages {
+                if let ok(id) = Identifier.parse(written.copy()) {
+                    if not needed_namespaces.contains(id.namespace) {
+                        needed_namespaces.push(id.namespace)
                     }
                 }
             }
-            if let k = kept {
-                made.storages.push((namespace.copy(), k))
-            } else if let contents = self.world.storage.contents(namespace.copy()) {
-                made.storages.push((namespace.copy(), Shared(contents)))
+        }
+        // A namespace changed after the last was made, or not in it, is copied; the rest are
+        // shared as they were.
+        if not filter_storages or not needed_namespaces.is_empty() {
+            for (namespace, at) in self.world.storage.stamped() {
+                if filter_storages and not needed_namespaces.contains(namespace) {
+                    continue
+                }
+                var kept: Shared<JavaHashMap<String, Tag>>? = none
+                if at <= self.lent_storage_at {
+                    for (n, s) in old_storages {
+                        if n == namespace {
+                            kept = some(s.copy())
+                        }
+                    }
+                }
+                if let k = kept {
+                    made.storages.push((namespace.copy(), k))
+                } else if let contents = self.world.storage.contents(namespace.copy()) {
+                    made.storages.push((namespace.copy(), Shared(contents)))
+                }
             }
         }
         made.looked = self.world.storage.looked_at()
