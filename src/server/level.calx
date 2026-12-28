@@ -2664,6 +2664,48 @@ fn weather_loan_refreshes_changed_and_removed_columns() {
 }
 
 @test
+fn weather_loan_keeps_level_edits_and_view_writes_after_a_split() {
+    var level = Level.new(0, 0)
+    var worker = Level.new(0, 0)
+    level.set_bounds(0, 16, 0)
+    let table = BlockStates.new([1], [1], 1)
+    level.table = some(table.copy())
+    var keys = OpenHashSet<i64>()
+    for x in -8..8 {
+        for z in -8..8 {
+            let pos = ChunkPos { x: x, z: z }
+            level.make_weather_ready_for_test(pos, true)
+            keys.insert(pos.pack())
+        }
+    }
+    let a = ChunkPos { x: -1, z: -1 }.pack()
+    let b = ChunkPos { x: 2, z: -3 }.pack()
+    let alias = ChunkPos { x: 63, z: 63 }.pack()
+    level.make_weather_ready_for_test(unpacked(alias), true)
+    keys.insert(alias)
+    for k in [a, b] { level.columns.put_live(k, Chunk.new(table, 0, 1, 0)) }
+    level.track_weather_chunks()
+    level.refresh_weather_loan(mut worker, keys, true)
+
+    // An edit to the level, a local write, and a removal sharing the first edit's bit.
+    level.set_section_block(a, -16, 0, -16, 1)
+    _ = worker.columns.live_chunks[worker.columns.live_idx[b]].set_block(table, 0, 0, 0, 1)
+    worker.note_weather_written(b)
+    _ = level.take_column_body(alias)
+    level.forget_weather_chunk(alias)
+    level.refresh_weather_loan(mut worker, keys, false)
+    assert(worker.columns.live_chunks[worker.columns.live_idx[a]].block(0, 0, 0) == 1)
+    assert(worker.columns.live_chunks[worker.columns.live_idx[b]].block(0, 0, 0) == 0)
+    assert(not worker.columns.slots.contains(alias) and worker.weather_written_keys.is_empty())
+
+    // Lose the edit to a log rollover. The full scan must still restore the view.
+    level.set_section_block(a, -16, 0, -16, 0)
+    for _ in 0..513 { level.mark_weather_chunk(b) }
+    level.refresh_weather_loan(mut worker, keys, false)
+    assert(worker.columns.live_chunks[worker.columns.live_idx[a]].block(0, 0, 0) == 0)
+}
+
+@test
 fn weather_loan_scans_saved_column_instead_of_flat_template() {
     var level = Level.new(0, 0)
     var worker = Level.new(0, 0)
@@ -3663,6 +3705,7 @@ pub struct Level {
     weather_readiness: WeatherReadiness? = none
     weather_readiness_limit: usize = 0
     weather_loan_revisions: OpenHashMap<i64, (u64, bool)> = OpenHashMap<i64, (u64, bool)>()
+    weather_loan_sequence: u64 = 0
     weather_sequence: u64 = 0
     weather_dirty_log: List<(u64, i64)> = List<(u64, i64)>()
     weather_dirty_floor: u64 = 0u64
@@ -5541,8 +5584,37 @@ impl Level {
         }
     }
 
+    // When the same keys come back, only the level's edits since the last full refresh
+    // and the view's own writes can need another copy. The log holds one key per sequence
+    // after its floor. If it rolled over, or many keys changed, check them all as usual.
+    fn refresh_recent_weather(mut self, worker: mut Level, keys: OpenHashSet<i64>, seen: u64) -> bool {
+        if keys.len() < 128usize or seen == 0u64 or seen < self.weather_dirty_floor or seen > self.weather_sequence { return false }
+        let count = self.weather_sequence - seen
+        if count > u64(self.weather_dirty_log.len()) or usize.wrap(count) + worker.weather_written_keys.len() > keys.len() / 2usize { return false }
+        if count == 0u64 and worker.weather_written_keys.is_empty() { return true }
+        // Keep the view's order. Two chunks with matching low bits only cost an extra
+        // revision check. Use the full key for the check and copy.
+        var changed: [u64; 64] = [0u64; 64]
+        let first = self.weather_dirty_log.len() - usize.wrap(count)
+        for i in first..self.weather_dirty_log.len() {
+            let k = self.weather_dirty_log[i].1
+            changed[usize.wrap((k >> 32) & 63)] |= 1u64 << u64.wrap(k & 63)
+        }
+        for k in worker.weather_written_keys {
+            changed[usize.wrap((k >> 32) & 63)] |= 1u64 << u64.wrap(k & 63)
+        }
+        for k in keys {
+            if (changed[usize.wrap((k >> 32) & 63)] & (1u64 << u64.wrap(k & 63))) != 0u64 {
+                self.refresh_weather_loan_column(mut worker, k)
+            }
+        }
+        return true
+    }
+
     pub fn refresh_weather_loan(mut self, worker: mut Level, keys: OpenHashSet<i64>, membership_changed: bool) {
         self.sync_weather_worker_config(mut worker)
+        let seen = worker.weather_loan_sequence
+        worker.weather_loan_sequence = self.weather_sequence
         if worker.weather_loan_revisions.is_empty() {
             worker.columns.cf_origin_x = self.columns.cf_origin_x
             worker.columns.cf_origin_z = self.columns.cf_origin_z
@@ -5555,6 +5627,9 @@ impl Level {
                 _ = worker.weather_loan_revisions.remove(k)
                 worker.remove_weather_loan_column(k)
             }
+        } else if self.refresh_recent_weather(mut worker, keys, seen) {
+            worker.weather_written_keys.clear()
+            return
         }
         for k in keys {
             self.refresh_weather_loan_column(mut worker, k)
