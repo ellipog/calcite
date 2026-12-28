@@ -408,7 +408,7 @@ import world.mob.{tag_item_name, MobOrder, OMINOUS_LAYERS, raiders_tagged, omino
 import world.sulfur.{Archetype, matching as sulfur_matching}
 import world.variants.{MobFacts, SpawnAt}
 import world.loot.{Attacked, context_float_exact, context_int_exact, provider_storages, provider_attributes, contents_can_grow, ItemKey, Burst, Located, LocatedEntry, Loot, LootEntity, LootParams, modify_asking, PostAttack, condition_holds, disk_blocks, disk_holds, distance_holds, doubles_match, doubles_match_sqr, enchanted_amount, equipment_drop_chance, item_entity_value, mob_experience as enchanted_experience, float_sample, ints_hold, inventory_may_hold, item_holds, item_may_hold, item_test_holds, place_holds, location_entries, located_entries_of, location_holds, piercing_entries, post_attack_until, hit_block_until, EffectCursor, random_sequence, state_holds, tick_entries, tick_holds, trade_allows_duplicates, reserved_map_modifier, trade_sequence, weapon_effects, looted_entity, texts_to_resolve, spawned_until}
-import world.item_tracker.{DeltaStep, PathStep, TNT_TRACKING_RANGE, Tracker, Sent, cart_steps_bytes, delta_bytes, delta_rot_bytes, lp_vec3, lp_vec3_bytes, path_sync_bytes, section_of, steps_properties, write_delta}
+import world.item_tracker.{DeltaStep, PathStep, TNT_TRACKING_RANGE, Tracker, Sent, cart_steps_bytes, delta_bytes, delta_rot_bytes, lp_vec3, lp_vec3_bytes, path_sync_bytes, section_of, steps_properties, write_delta, write_path_sync}
 import world.light_again.{LightAgain, add_light}
 import world.clip.{border_shape}
 import world.movement.{AXIS_Y, MovementStates, Mover, WHO_PLAYER, collide_along, collide_with, lit_campfire, meets, swept as swept_box}
@@ -6502,6 +6502,7 @@ const SEE_DIRTY_MASK: u64 = 2047
 
 struct SeeEntHot {
     id: i32
+    high_words: u32 = 0u32
     reach_blocks: i32
     x: f64
     z: f64
@@ -6585,6 +6586,8 @@ struct TrackSeeState {
     dirty_seq: u64 = 0
     dirty_ring: List<DirtySee> = List<DirtySee>()
     ents: List<SeeEntHot> = List<SeeEntHot>()
+    // A direct-mapped hint, also for long-running levels. Fold large IDs
+    // into the same 16K slots. Every reader checks the full ID on the row.
     ent_idx_by_id: List<u16> = List<u16>()
     p_hot: List<SeePlayerHot> = List<SeePlayerHot>()
     ents_valid: bool = false
@@ -6594,6 +6597,47 @@ struct TrackSeeState {
 }
 
 impl TrackSeeState {
+    // A stable row in the same place in the tracker walk needs no write. Check the
+    // dense lookup too, as a different entity might have used this place meanwhile.
+    fn keeps_row(self, at: usize, tr: Tracker, x: f64, z: f64) -> bool {
+        if at >= self.ents.len() or tr.see_ent_idx != at {
+            return false
+        }
+        let old = self.ents[at]
+        if old.id != tr.id or old.x.to_bits() != x.to_bits() or old.z.to_bits() != z.to_bits() or old.ck != tr.see_snap_ck {
+            return false
+        }
+        if old.seen0 != tr.seen_bits0 or old.seen1 != tr.seen_bits1 or old.high_words != tr.high_words or old.fast_seen != (tr.seen_slots.len() == tr.seen_by.len()) or old.reach_blocks != tr.reach() * 16 or old.has_riders != (tr.riders != 0) {
+            return false
+        }
+        if tr.id >= 0 and at < 65535usize {
+            let uid = usize.wrap(tr.id) & 16383usize
+            return uid < self.ent_idx_by_id.len() and self.ent_idx_by_id[uid] == u16.wrap(at)
+        }
+        return true
+    }
+
+    // A distant non-player with no viewer in this slot's word can neither
+    // change visibility nor enter the watch band. A stale ID falls through.
+    @inline
+    fn outside_unseen(self, id: i32, word: u32, x: f64, z: f64, beyond2: f64) -> bool {
+        let uid = usize.wrap(id) & 16383usize
+        if id < 0 or uid >= self.ent_idx_by_id.len() or word == 0u32 {
+            return false
+        }
+        let at = self.ent_idx_by_id[uid]
+        if at == u16.MAX or usize(at) >= self.ents.len() {
+            return false
+        }
+        let e = self.ents[usize(at)]
+        if e.id != id or not e.fast_seen or (e.high_words & word) != 0u32 or e.reach_blocks < 0 or e.reach_blocks > i32.MAX / 1000 {
+            return false
+        }
+        let dx = x - e.x
+        let dz = z - e.z
+        return dx * dx + dz * dz > beyond2
+    }
+
     fn roll_player_tick(mut self, tick: i32) {
         if self.player_drift_tick != tick {
             self.player_drift_base += self.tick_max_player_step
@@ -6628,17 +6672,31 @@ impl TrackSeeState {
         }
     }
 
-    fn note_player(mut self, tick: i32, sync_seq: u64, id: i32, x: f64, z: f64, chunk: i64, view: i32, spec: bool, cam_none: bool, in_w: bool, sender: ChunkSender, slot: usize) {
+    fn note_player(mut self, tick: i32, sync_seq: u64, id: i32, x: f64, z: f64, view: i32, spec: bool, cam_none: bool, in_w: bool, sender: ChunkSender, slot: usize) {
         self.roll_player_tick(tick)
         let sender_gen = sender.gen
         let sender_full_gen = sender.full_gen
         let sender_change_seq = sender.change_seq
         if slot < self.player_snap_slots.len() and self.player_snap_slots[slot] == id {
             let prev = self.player_snap_slot_vals[slot]
-            if prev.view == view and prev.spec == spec and prev.cam_none == cam_none and prev.in_world == in_w and prev.slot == slot and prev.sender_gen == sender_gen and prev.chunk == chunk and prev.x == x and prev.z == z and (sync_seq == 0 or prev.seen_sync == sync_seq) {
+            // Every snapshot records the chunk of its x and z. The same point needs
+            // no conversion or dirty entry, even when a new scan marks it present.
+            if prev.view == view and prev.spec == spec and prev.cam_none == cam_none and prev.in_world == in_w and prev.slot == slot and prev.sender_gen == sender_gen and prev.x == x and prev.z == z {
+                if sync_seq != 0 and prev.seen_sync != sync_seq {
+                    if prev.tick_id != tick {
+                        self.player_snap_slot_vals[slot].tick_id = tick
+                        self.player_snap_slot_vals[slot].tick_disp = 0.0
+                    }
+                    self.player_snap_slot_vals[slot].seen_sync = sync_seq
+                    self.player_snap_slot_vals[slot].sender_full_gen = sender_full_gen
+                    self.player_snap_slot_vals[slot].sender_change_seq = sender_change_seq
+                    self.player_snap_slot_vals[slot].x = x
+                    self.player_snap_slot_vals[slot].z = z
+                }
                 return
             }
         }
+        let chunk = ChunkPos.containing(x, z).pack()
         var push_mode: u8 = 0u8
         var prev_seq: u64 = 0
         var prev_chunk_changed = false
@@ -6842,6 +6900,256 @@ impl TrackSeeState {
     }
 }
 
+// Check the preceding visibility rows against one immutable view of the level.
+// A match includes the live index, since even an unmoved entity can need a new
+// tracker hint. The serial walk still checks IDs, bits, reach and row order.
+fn matching_see_hints(list: Entities, rows: List<SeeEntHot>) -> List<usize> {
+    var hints: List<usize> = [~0usize; rows.len()]
+    parallel for i in 0usize..rows.len() {
+        let row = rows[i]
+        var hint = ~0usize
+        if let (x, z, needs) = list.track_place_hint(row.id, mut hint) {
+            if not needs and not x.is_nan() and not z.is_nan() and x.to_bits() == row.x.to_bits() and z.to_bits() == row.z.to_bits() {
+                hints[i] = hint
+            }
+        }
+    }
+    return hints
+}
+
+@test
+fn visibility_hints_cover_only_exact_settled_positions() {
+    var list = Entities.new()
+    list.add(ItemEntity.new(2, 7, -16.5, 64.0, 0.0, item_stack(String("minecraft:stone"))))
+    let row = SeeEntHot { id: 2, reach_blocks: 48, x: -16.5, z: 0.0, ck: 0, seen0: 0, seen1: 0, fast_seen: true, has_riders: false }
+    var rows: List<SeeEntHot> = [row, row, row, row]
+    rows[1].z = -0.0
+    rows[2].x = -16.25
+    rows[3].id = 3
+    var first = ~0usize
+    assert(list.track_place_hint(2, mut first) == some((-16.5, 0.0, false)))
+    assert(first != ~0usize)
+    for hot in [true, false] {
+        _ = list.hot_rows(some(hot))
+        let hints = matching_see_hints(list, rows)
+        assert(hints == [first, ~0usize, ~0usize, ~0usize])
+    }
+    var item = list.lend(2)!
+    assert(matching_see_hints(list, rows)[0] == ~0usize)
+    item.body.x = -16.25
+    list.give_back(item)
+    assert(matching_see_hints(list, rows) == [~0usize, ~0usize, first, ~0usize])
+}
+
+@test
+fn visibility_sync_repairs_compacted_and_reused_slots() {
+    let net = Net.new()!
+    var server = network_for_test(Link.live(net))
+    server.take_connection(Conn.from_id(0), none, Outbox.new(), 0)
+    var con = server.take_conn(0)!
+    con.phase = Phase.Play
+    con.player.entity_id = 1
+    let stack = item_stack(String("minecraft:stone"))
+    var scene = server.take_entities(0)
+    for id in 2..2050 {
+        let item = ItemEntity.new(id, i64(id), -16.25, 64.0, f64(id) * 16.0, stack.copy())
+        scene.track_add(id, false)
+        scene.trackers.insert(id, Tracker.new(item.body, item.stack.copy()))
+        scene.list.add(item)
+    }
+    server.put_entities(0, scene)
+    server.sync_see_snapshots(0, con)
+
+    // Keep the trackers and row order intact. Compact the remaining items into
+    // the vacated slots, then reuse the removed IDs at their exact old positions.
+    var next = server.take_entities(0)
+    assert(next.see_state!.value.snap_ok and next.see_state!.value.ents_valid)
+    assert(next.see_state!.value.tracked_order_gen == next.tracked_gen)
+    let old_slot = next.trackers[2].see_hot_idx
+    for id in 2..1027 { next.list.remove(id) }
+    next.list.end_tick()
+    for id in 2..1027 {
+        next.list.add(ItemEntity.new(id, i64(id) + 5000, -16.25, 64.0, f64(id) * 16.0, stack.copy()))
+    }
+    var now = ~0usize
+    assert(next.list.track_place_hint(1027, mut now) != none)
+    assert(now == old_slot)
+    _ = next.list.hot_rows(some(true))
+    next.trackers[3].add_viewer(1, 0)
+    var moved = next.list.lend(2049)!
+    moved.body.x = -15.75
+    next.list.give_back(moved)
+    server.put_entities(0, next)
+    server.sync_see_snapshots(0, con)
+
+    let result = server.take_entities(0)
+    assert(result.see_state!.value.snap_ok and result.see_state!.value.ents_valid)
+    for id in [2, 1027, 2049] {
+        var expected = ~0usize
+        let (x, z, needs) = result.list.track_place_hint(id, mut expected)!
+        assert(not needs and result.trackers[id].see_hot_idx == expected)
+        let row = result.see_state!.value.ents[result.trackers[id].see_ent_idx]
+        assert(row.id == id and row.x == x and row.z == z and row.ck == ChunkPos.containing(x, z).pack())
+    }
+    assert(result.see_state!.value.ents[result.trackers[3].see_ent_idx].seen0 == 1u64)
+    server.put_entities(0, result)
+    server.put_conn(0, con)
+    end_server(server)
+}
+
+@test
+fn see_keeps_exact_rows() {
+    var state = TrackSeeState()
+    let e = ItemEntity.new(2, 7, -16.5, 64.0, 0.0, item_stack(String("minecraft:stone")))
+    var tr = Tracker.new(e.body, e.stack.copy())
+    tr.see_snap_ck = ChunkPos.containing(-16.5, 0.0).pack()
+    state.ents.push(SeeEntHot { id: 2, reach_blocks: tr.reach() * 16, x: -16.5, z: 0.0, ck: tr.see_snap_ck, seen0: 0, seen1: 0, fast_seen: true, has_riders: false })
+    assert(not state.keeps_row(0, tr, -16.5, 0.0))
+    state.ent_idx_by_id = [u16.MAX, u16.MAX, 0u16]
+    assert(state.keeps_row(0, tr, -16.5, 0.0))
+    assert(not state.keeps_row(0, tr, -16.5, -0.0))
+    assert(not state.keeps_row(0, tr, -16.125, 0.0))
+    tr.see_ent_idx = 1
+    assert(not state.keeps_row(0, tr, -16.5, 0.0))
+    tr.see_ent_idx = 0
+    tr.add_viewer(93, 64)
+    assert(not state.keeps_row(0, tr, -16.5, 0.0))
+    state.ents[0].seen1 = tr.seen_bits1
+    assert(state.keeps_row(0, tr, -16.5, 0.0))
+    tr.riders = 1
+    assert(not state.keeps_row(0, tr, -16.5, 0.0))
+}
+
+@test
+fn see_high_words() {
+    let e = ItemEntity.new(2, 7, -16.5, 64.0, 0.0, item_stack(String("minecraft:stone")))
+    var tr = Tracker.new(e.body, e.stack.copy())
+    assert(Tracker.high_word(127) == 0u32 and Tracker.high_word(2176) == 0u32)
+    tr.add_viewer(91, 128)
+    tr.add_viewer(92, 191)
+    tr.add_viewer(93, 192)
+    tr.add_viewer(94, 2175)
+    tr.add_viewer(95, 2176)
+    assert(tr.high_words == 0x80000003u32 and tr.sees_slot(2176))
+    tr.remove_viewer(91, true)
+    assert(tr.high_words == 0x80000003u32 and tr.sees_slot(191) and not tr.sees_slot(128))
+    tr.remove_viewer(92, false)
+    assert(tr.high_words == 0x80000002u32 and tr.sees_slot(192))
+    var viewers = OpenHashSet<i32>()
+    viewers.insert(101)
+    tr.reset_viewers([101], viewers, [499usize])
+    let word = Tracker.high_word(499)
+    assert(tr.high_words == word and tr.sees_slot(499) and not tr.sees_slot(2176))
+    var snap = TrackSeeState()
+    snap.ent_idx_by_id = [u16.MAX, u16.MAX, 0u16]
+    snap.ents.push(SeeEntHot { id: 2, reach_blocks: 48, x: 3.0, z: 4.0, ck: 0, seen0: 0, seen1: 0, fast_seen: true, has_riders: false, high_words: word })
+    assert(not snap.outside_unseen(2, word, 0.0, 0.0, 24.0))
+    let other = Tracker.high_word(128)
+    assert(not snap.outside_unseen(2, other, 0.0, 0.0, 25.0))
+    assert(snap.outside_unseen(2, other, 0.0, 0.0, 24.0))
+    snap.ents[0].reach_blocks = i32.MAX
+    assert(not snap.outside_unseen(2, other, 0.0, 0.0, 24.0))
+    snap.ents[0].reach_blocks = 48
+    snap.ents[0].fast_seen = false
+    assert(not snap.outside_unseen(2, other, 0.0, 0.0, 24.0))
+    snap.ents[0].fast_seen = true
+    snap.ents[0].id = 3
+    assert(not snap.outside_unseen(2, other, 0.0, 0.0, 24.0))
+    snap.ents[0].id = 16386
+    assert(snap.outside_unseen(16386, other, 0.0, 0.0, 24.0))
+    assert(not snap.outside_unseen(2, other, 0.0, 0.0, 24.0))
+    assert(not snap.outside_unseen(32770, other, 0.0, 0.0, 24.0))
+}
+
+fn distant_viewer_packets(cache: bool) -> List<List<u8>> {
+    let net = Net.new()!
+    var server = network_for_test(Link.live(net))
+    let r = Registries { synced: [], builtin: builtin_registries() }
+    let bi = r.find_builtin(String("block"))!
+    let fi = r.find_builtin(String("fluid"))!
+    let f = Facts.new(r.builtin[bi], r.builtin[fi], BlockStates.new([1], [1], 1))!
+    server.items = some(codecs_of(Shared(r), server.lang))
+    server.levels[0].set_env(Env { facts: f, ctx: GenContext { min_y: -64, depth: 384, sea: 63 }, sky_light: true, gen_depth: 384 })
+    let pos = ChunkPos { x: 0, z: 0 }
+    _ = server.levels[0].set_forced(pos, true)
+    _ = server.levels[0].take_full_changes()
+    server.levels[0].shown(pos)
+    assert(server.levels[0].accessible(pos) and not server.levels[0].ready_to_send(pos))
+    server.see_cache_enabled = cache
+    let slot = 499usize
+    server.take_connection(Conn.from_id(u32.wrap(slot)), none, Outbox.new(), 0)
+    var con = server.take_conn(slot)!
+    con.phase = Phase.Play
+    con.outbound = State.Play
+    con.player.entity_id = 1
+    con.player.view = 2
+    con.player.z = 8.5
+    con.player.sender.move_to(pos, 2)
+    con.player.sender.mark_all()
+    con.player.sender.enter(pos)
+    con.carried.adopting = true
+    var scene = server.take_entities(0)
+    // Three IDs share the same hint. Only the first is in the sent chunk.
+    for id in [2, 16386, 32770, 11, 12] {
+        let x = if id == 2 { 8.5 } else { 2048.5 }
+        let item = ItemEntity.new(id, 7i64, x, 65.0, 8.5, item_stack(String("minecraft:sand")))
+        server.register_item(mut scene, 0, item, none)
+    }
+    // The distant viewer of 11 must get a removal even outside the watch band.
+    scene.trackers[11].add_viewer(1, slot)
+    server.put_entities(0, scene)
+    let before = server.seen_gen
+    for x in [8.0, -23.5, -23.625, -23.5, 1024.0, 8.0] {
+        con.player.x = x
+        server.items_see(mut con, true)
+        let near = x >= -23.5 and x <= 40.5
+        assert(server.entities[0]!.value!.trackers[2].sees_slot(slot) == near)
+        for id in [16386, 32770, 11, 12] {
+            assert(not server.entities[0]!.value!.trackers[id].sees_slot(slot))
+        }
+    }
+    assert(server.seen_gen == before + 6)
+    let sent = con.carried.captured.copy()
+    server.put_conn(slot, con)
+    end_server(server)
+    return sent
+}
+
+@test
+fn see_distant_viewer_packets() {
+    let sent = distant_viewer_packets(true)
+    assert(not sent.is_empty() and sent == distant_viewer_packets(false))
+}
+
+@test
+fn see_repeated_player_sync() {
+    var state = TrackSeeState()
+    var sender = ChunkSender.with_rate(64, 1.0f32, 1.0f32)
+    state.note_player(7, 1, 93, -16.0, 0.0, 10, false, true, true, sender, 8)
+    state.note_player(7, 0, 93, -15.75, 0.0, 10, false, true, true, sender, 8)
+    let dirty = state.dirty_seq
+    assert(state.player_snap_slot_vals[8].tick_disp == 0.25)
+    state.note_player(7, 2, 93, -15.75, 0.0, 10, false, true, true, sender, 8)
+    assert(state.player_snap_slot_vals[8].seen_sync == 2 and state.player_snap_slot_vals[8].tick_disp == 0.25)
+    state.note_player(8, 0, 93, -15.75, 0.0, 10, false, true, true, sender, 8)
+    assert(state.player_snap_slot_vals[8].tick_id == 7 and state.player_drift_base == 0.25)
+    sender.full_gen += 1
+    sender.change_seq += 1
+    state.note_player(8, 3, 93, -15.75, 0.0, 10, false, true, true, sender, 8)
+    let snap = state.player_snap_slot_vals[8]
+    assert(snap.tick_id == 8 and snap.tick_disp == 0.0 and snap.seen_sync == 3)
+    assert(snap.sender_full_gen == sender.full_gen and snap.sender_change_seq == sender.change_seq)
+    assert(state.dirty_seq == dirty)
+    state.note_player(8, 0, 93, -16.125, 0.0, 10, false, true, true, sender, 8)
+    assert(state.player_snap_slot_vals[8].chunk == ChunkPos.containing(-16.125, 0.0).pack())
+    assert(state.dirty_seq == dirty + 1)
+    state.note_player(8, 4, 93, -16.125, 0.0, 11, true, true, true, sender, 8)
+    assert(state.dirty_seq == dirty + 2)
+    state.remove_player_snap(93)
+    state.note_player(8, 5, 94, -16.125, 0.0, 11, true, true, true, sender, 8)
+    assert(state.player_snap_slots[8] == 94 and state.dirty_seq == dirty + 3)
+}
+
 struct WatchPosMap {
     dense: List<u16> = List<u16>()
     spill: OpenHashMap<i32, usize> = OpenHashMap<i32, usize>()
@@ -6963,6 +7271,63 @@ impl WatchPosMap {
     }
 }
 
+// Only the current dirty scan uses these marks. The next scan starts a new generation,
+// even for another connection or level. The lists of what to check stay with each player.
+struct SeeStamps {
+    generation: u32 = 0
+    entities: List<u32> = List<u32>()
+    players: List<u32> = List<u32>()
+    viewers: List<u32> = List<u32>()
+}
+
+impl SeeStamps {
+    fn begin(mut self) -> u32 {
+        if self.generation == u32.MAX {
+            self.entities.clear()
+            self.players.clear()
+            self.viewers.clear()
+            self.generation = 0u32
+        }
+        self.generation += 1u32
+        return self.generation
+    }
+
+    // Only called for IDs from 0 through 65535. Others use the player's list as before.
+    @inline
+    fn first(stamps: mut List<u32>, id: i32, generation: u32) -> bool {
+        let at = usize.wrap(id)
+        while stamps.len() <= at {
+            stamps.push(0u32)
+        }
+        if stamps[at] == generation {
+            return false
+        }
+        stamps[at] = generation
+        return true
+    }
+}
+
+@test
+fn see_stamps_last_one_scan() {
+    var scans = SeeStamps {}
+    let a = scans.begin()
+    assert(SeeStamps.first(mut scans.entities, 65535, a))
+    assert(not SeeStamps.first(mut scans.entities, 65535, a))
+    assert(SeeStamps.first(mut scans.entities, 0, a))
+    assert(SeeStamps.first(mut scans.players, 0, a))
+    assert(SeeStamps.first(mut scans.viewers, 0, a))
+    assert(not SeeStamps.first(mut scans.viewers, 0, a))
+    let b = scans.begin()
+    assert(SeeStamps.first(mut scans.entities, 65535, b))
+    assert(not SeeStamps.first(mut scans.entities, 65535, b))
+    scans.generation = u32.MAX
+    let c = scans.begin()
+    assert(c == a)
+    assert(SeeStamps.first(mut scans.entities, 0, c))
+    assert(SeeStamps.first(mut scans.players, 0, c))
+    assert(SeeStamps.first(mut scans.viewers, 0, c))
+}
+
 struct SeeCache {
     dim: usize
     me_id: i32
@@ -7012,10 +7377,6 @@ struct SeeCache {
     watch_entities_set: WatchPosMap
     watch_players_set: WatchPosMap
     watch_viewers_set: WatchPosMap
-    stamp_gen: u32 = 0
-    stamp_e: List<u32> = List<u32>()
-    stamp_p: List<u32> = List<u32>()
-    stamp_v: List<u32> = List<u32>()
     watch_e_prune_at: usize
     watch_p_prune_at: usize
     watch_v_prune_at: usize
@@ -12298,6 +12659,7 @@ pub struct Network {
     activity_at: u64? = none
     status_sent: String = String()
     mode_setting: GameType = GameType.Survival
+    see_stamps: Box<SeeStamps>? = none
 }
 
 /// The management server's heartbeat, as `ManagementServer.scheduleHeartbeat` keeps its future
@@ -27643,7 +28005,7 @@ impl Network {
             }
         }
         var lf_opt = self.living_facts.take()
-        let fast_ent_ok = self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.intercepts_sends() and not self.sending.contain_test and self.world.scoreboard.objectives.is_empty()
+        let fast_ent_ok = self.can_frame_entities()
         let fast_threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
         var fast_valid0 = 0u64
         var fast_valid1 = 0u64
@@ -27734,9 +28096,7 @@ impl Network {
                     out.clear()
                     var has_player_viewers = false
                     var did_sync = false
-                    var p_fast_bits = false
-                    var p_rb0 = 0u64
-                    var p_rb1 = 0u64
+                    var p_viewers: (u64, u64)? = none
                     if let es_bx = mut es_opt {
                         if let es = mut es_bx.value {
                             if let tr = mut es.trackers.find(id) {
@@ -27760,14 +28120,8 @@ impl Network {
                                     did_sync = true
                                     if not out.is_empty() and not tr.seen_by.is_empty() {
                                         has_player_viewers = true
-                                        if fast_ent_ok and tr.seen_slots.len() == tr.seen_by.len() {
-                                            let b0 = tr.seen_bits0
-                                            let b1 = tr.seen_bits1
-                                            if (b0 & ~fast_valid0) == 0u64 and (b1 & ~fast_valid1) == 0u64 and b0.count_ones() + b1.count_ones() == i32.wrap(tr.seen_by.len()) {
-                                                p_fast_bits = true
-                                                p_rb0 = b0
-                                                p_rb1 = b1
-                                            }
+                                        if fast_ent_ok {
+                                            p_viewers = self.entity_batch_viewers(tr, fast_threshold, fast_valid0, fast_valid1)
                                         }
                                     }
                                 }
@@ -27785,7 +28139,7 @@ impl Network {
                     }
                     if not out.is_empty() {
                         var did_fast_p = false
-                        if p_fast_bits {
+                        if let (p_rb0, p_rb1) = p_viewers {
                             var has_vel = false
                             for s in out {
                                 if let Sent.Velocity(_, _, _) = s {
@@ -27797,12 +28151,7 @@ impl Network {
                                 let (last_pid, ret_pkt) = try_preframe_sent_list(id, out, fast_threshold, fast_pkt_buf, mut fast_f_buf)
                                 fast_pkt_buf = ret_pkt
                                 if last_pid >= 0 and not fast_f_buf.is_empty() {
-                                    let off = self.ent_batch_wire.len()
-                                    let flen = fast_f_buf.len()
-                                    append_fast_raw(mut self.ent_batch_wire, false, fast_f_buf)
-                                    self.ent_batch_recs.push((off, flen, last_pid, p_rb0, p_rb1))
-                                    batch_b0 = batch_b0 | p_rb0
-                                    batch_b1 = batch_b1 | p_rb1
+                                    self.queue_fast_ent(fast_f_buf, last_pid, p_rb0, p_rb1, mut batch_b0, mut batch_b1)
                                     did_fast_p = true
                                 }
                             }
@@ -27811,53 +28160,8 @@ impl Network {
                             if let es_bx = es_opt {
                                 if let es = es_bx.value {
                                     if let tr = es.trackers.find(id) {
-                                        if not p_fast_bits and fast_ent_ok and has_player_viewers and tr.seen_slots.len() == tr.seen_by.len() {
-                                            var has_vel = false
-                                            for s in out {
-                                                if let Sent.Velocity(_, _, _) = s {
-                                                    has_vel = true
-                                                    break
-                                                }
-                                            }
-                                            if not has_vel {
-                                                let (last_pid, ret_pkt) = try_preframe_sent_list(id, out, fast_threshold, fast_pkt_buf, mut fast_f_buf)
-                                                fast_pkt_buf = ret_pkt
-                                                if last_pid >= 0 and not fast_f_buf.is_empty() {
-                                                    var all_fast = true
-                                                    let fast_len = self.fast_send.len()
-                                                    let vn = tr.seen_by.len()
-                                                    var rb0 = 0u64
-                                                    var rb1 = 0u64
-                                                    for vi in 0..vn {
-                                                        let vid = tr.seen_by[vi]
-                                                        let cached = tr.seen_slots[vi]
-                                                        if cached < fast_len and cached < 128usize and self.fast_send[cached].entity_id == vid and self.fast_send[cached].fast_play and self.fast_send[cached].threshold == fast_threshold and self.fast_send[cached].no_fakes {
-                                                            if cached < 64usize {
-                                                                rb0 = rb0 | (1u64 << u64(cached))
-                                                            } else {
-                                                                rb1 = rb1 | (1u64 << u64(cached - 64usize))
-                                                            }
-                                                        } else {
-                                                            all_fast = false
-                                                            break
-                                                        }
-                                                    }
-                                                    if all_fast {
-                                                        let off = self.ent_batch_wire.len()
-                                                        let flen = fast_f_buf.len()
-                                                        append_fast_raw(mut self.ent_batch_wire, false, fast_f_buf)
-                                                        self.ent_batch_recs.push((off, flen, last_pid, rb0, rb1))
-                                                        batch_b0 = batch_b0 | rb0
-                                                        batch_b1 = batch_b1 | rb1
-                                                        did_fast_p = true
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if not did_fast_p {
-                                            self.flush_fast_ent_batch(mut batch_b0, mut batch_b1)
-                                        }
-                                        if not did_fast_p and out.len() > 1 and has_player_viewers {
+                                        self.flush_fast_ent_batch(mut batch_b0, mut batch_b1)
+                                        if out.len() > 1 and has_player_viewers {
                                             var batch = List<List<u8>>()
                                             for s in out {
                                                 match s {
@@ -27876,7 +28180,7 @@ impl Network {
                                             if not batch.is_empty() {
                                                 self.send_to_viewers_batch(tr, batch)
                                             }
-                                        } else if not did_fast_p {
+                                        } else {
                                             for s in out {
                                                 match s {
                                                     Sent.Dirty => {},
@@ -27923,9 +28227,7 @@ impl Network {
             var handled = false
             var idle = false
             var has_viewers = false
-            var e_fast_bits = false
-            var e_rb0 = 0u64
-            var e_rb1 = 0u64
+            var e_viewers: (u64, u64)? = none
             var packed_dirty: List<u8>? = none
             var attrs_dirty = List<Snapshot>()
             out.clear()
@@ -27959,14 +28261,8 @@ impl Network {
                                     has_viewers = true
                                 }
                             }
-                            if has_viewers and fast_ent_ok and tr.seen_slots.len() == tr.seen_by.len() {
-                                let b0 = tr.seen_bits0
-                                let b1 = tr.seen_bits1
-                                if (b0 & ~fast_valid0) == 0u64 and (b1 & ~fast_valid1) == 0u64 and b0.count_ones() + b1.count_ones() == i32.wrap(tr.seen_by.len()) {
-                                    e_fast_bits = true
-                                    e_rb0 = b0
-                                    e_rb1 = b1
-                                }
+                            if has_viewers and fast_ent_ok {
+                                e_viewers = self.entity_batch_viewers(tr, fast_threshold, fast_valid0, fast_valid1)
                             }
                         }
                     } else {
@@ -27980,16 +28276,11 @@ impl Network {
             if handled {
                 if has_viewers {
                     var did_fast_e = false
-                    if e_fast_bits {
+                    if let (e_rb0, e_rb1) = e_viewers {
                         let (last_pid, ret_pkt) = try_preframe_sent_list(id, out, fast_threshold, fast_pkt_buf, mut fast_f_buf)
                         fast_pkt_buf = ret_pkt
                         if last_pid >= 0 and not fast_f_buf.is_empty() {
-                            let off = self.ent_batch_wire.len()
-                            let flen = fast_f_buf.len()
-                            append_fast_raw(mut self.ent_batch_wire, false, fast_f_buf)
-                            self.ent_batch_recs.push((off, flen, last_pid, e_rb0, e_rb1))
-                            batch_b0 = batch_b0 | e_rb0
-                            batch_b1 = batch_b1 | e_rb1
+                            self.queue_fast_ent(fast_f_buf, last_pid, e_rb0, e_rb1, mut batch_b0, mut batch_b1)
                             did_fast_e = true
                         }
                     }
@@ -27997,44 +28288,8 @@ impl Network {
                         if let es_bx = es_opt {
                             if let es = es_bx.value {
                                 if let tr = es.trackers.find(id) {
-                                    if not e_fast_bits and fast_ent_ok and tr.seen_slots.len() == tr.seen_by.len() {
-                                        let (last_pid, ret_pkt) = try_preframe_sent_list(id, out, fast_threshold, fast_pkt_buf, mut fast_f_buf)
-                                        fast_pkt_buf = ret_pkt
-                                        if last_pid >= 0 and not fast_f_buf.is_empty() {
-                                            var all_fast = true
-                                            let fast_len = self.fast_send.len()
-                                            let vn = tr.seen_by.len()
-                                            var rb0 = 0u64
-                                            var rb1 = 0u64
-                                            for vi in 0..vn {
-                                                let vid = tr.seen_by[vi]
-                                                let cached = tr.seen_slots[vi]
-                                                if cached < fast_len and cached < 128usize and self.fast_send[cached].entity_id == vid and self.fast_send[cached].fast_play and self.fast_send[cached].threshold == fast_threshold and self.fast_send[cached].no_fakes {
-                                                    if cached < 64usize {
-                                                        rb0 = rb0 | (1u64 << u64(cached))
-                                                    } else {
-                                                        rb1 = rb1 | (1u64 << u64(cached - 64usize))
-                                                    }
-                                                } else {
-                                                    all_fast = false
-                                                    break
-                                                }
-                                            }
-                                            if all_fast {
-                                                let off = self.ent_batch_wire.len()
-                                                let flen = fast_f_buf.len()
-                                                append_fast_raw(mut self.ent_batch_wire, false, fast_f_buf)
-                                                self.ent_batch_recs.push((off, flen, last_pid, rb0, rb1))
-                                                batch_b0 = batch_b0 | rb0
-                                                batch_b1 = batch_b1 | rb1
-                                                did_fast_e = true
-                                            }
-                                        }
-                                    }
-                                    if not did_fast_e {
-                                        self.flush_fast_ent_batch(mut batch_b0, mut batch_b1)
-                                    }
-                                    if not did_fast_e and out.len() > 1 and (tr.dirty_values_replay_check or (not self.link.recording() and not self.link.replaying())) {
+                                    self.flush_fast_ent_batch(mut batch_b0, mut batch_b1)
+                                    if out.len() > 1 and (tr.dirty_values_replay_check or (not self.link.recording() and not self.link.replaying())) {
                                         var batch = List<List<u8>>()
                                         for s in out {
                                             match s {
@@ -28043,9 +28298,8 @@ impl Network {
                                                         batch.push(encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
                                                     }
                                                     if not attrs_dirty.is_empty() {
-                                                        let changed = attrs_dirty.copy()
+                                                        batch.push(encode_play(attributes_packet(id, attrs_dirty)))
                                                         attrs_dirty.clear()
-                                                        batch.push(encode_play(attributes_packet(id, changed)))
                                                     }
                                                 },
                                                 _ => {
@@ -28056,7 +28310,7 @@ impl Network {
                                         if not batch.is_empty() {
                                             self.send_to_viewers_batch(tr, batch)
                                         }
-                                    } else if not did_fast_e {
+                                    } else {
                                         for s in out {
                                             match s {
                                                 Sent.Dirty => {
@@ -28064,9 +28318,8 @@ impl Network {
                                                         self.send_to_viewers(tr, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }), replay_check: tr.dirty_values_replay_check)
                                                     }
                                                     if not attrs_dirty.is_empty() {
-                                                        let changed = attrs_dirty.copy()
+                                                        self.send_to_viewers(tr, encode_play(attributes_packet(id, attrs_dirty)))
                                                         attrs_dirty.clear()
-                                                        self.send_to_viewers(tr, encode_play(attributes_packet(id, changed)))
                                                     }
                                                 },
                                                 _ => {
@@ -28428,43 +28681,56 @@ impl Network {
         }
     }
 
-    // Sends pre-grouped waypoint batches while `con` is taken out of `self.connections`, encoding
-    // and pre-framing each distinct `(operation, body)` payload once while strictly preserving
-    // receiver dispatch order across non-adjacent runs (CAL-1768, CAL-1774).
+    // The waypoint's body is the rest of the packet and is already encoded.
+    // Write the packet header and operation as usual, then append the borrowed bytes.
+    fn waypoint_packet(b: ToldBatch) -> List<u8> {
+        var w = Writer.with_capacity(b.body.len() + 10usize)
+        write_packet(ClientboundWaypoint { operation: b.operation, body: [] }, State.Play, mut w)
+        w.raw(b.body)
+        return w.into_bytes()
+    }
+
+    // Send in receiver order, even for non-adjacent runs of the same packet (CAL-1768,
+    // CAL-1774). The first eight distinct payloads still keep their fanouts for later runs.
     fn tell_waypoint_batches(mut self, batches: List<ToldBatch>, con: mut Connection) {
         if batches.len() <= 1 {
             for b in batches {
-                if b.receivers.is_empty() {
-                    continue
+                if not b.receivers.is_empty() {
+                    self.send_to_seen_with(b.receivers, Network.waypoint_packet(b), mut con)
                 }
-                let packet = encode_play(ClientboundWaypoint { operation: b.operation, body: b.body.copy() })
-                self.send_to_seen_with(b.receivers, packet, mut con)
             }
             return
         }
-        var cache = List<(i32, List<u8>, List<u8>, Fanout)>()
-        for b in batches {
-            if b.receivers.is_empty() {
+        // Keep a batch index instead of copying its body. In particular azimuths often
+        // have the same source and icon, so compare the last byte before the whole body.
+        var cache = List<(usize, u8, List<u8>, Fanout?)>()
+        cache.reserve(if batches.len() < 8 { batches.len() } else { 8usize })
+        for at in 0..batches.len() {
+            let op = batches[at].operation
+            if batches[at].receivers.is_empty() {
                 continue
             }
+            let tail = if batches[at].body.is_empty() { 0u8 } else { batches[at].body[batches[at].body.len() - 1] }
             var found: usize? = none
             for i in 0..cache.len() {
-                if cache[i].0 == b.operation and cache[i].1 == b.body {
-                    found = some(i)
-                    break
+                if cache[i].1 == tail {
+                    let prior = cache[i].0
+                    if batches[prior].operation == op and batches[prior].body == batches[at].body {
+                        found = some(i)
+                        break
+                    }
                 }
             }
             if let idx = found {
-                let pkt = cache[idx].2.copy()
-                var fan = cache[idx].3.copy()
-                self.send_to_seen_with_fanout(b.receivers, mut fan, pkt, mut con)
-                cache[idx].3 = fan
+                var fan = cache[idx].3.take()!
+                self.send_to_seen_with_fanout(batches[at].receivers, mut fan, cache[idx].2, mut con)
+                cache[idx].3 = some(fan)
             } else {
-                let pkt = encode_play(ClientboundWaypoint { operation: b.operation, body: b.body.copy() })
+                let pkt = Network.waypoint_packet(batches[at])
                 var fan = self.fanout_of(pkt)
-                self.send_to_seen_with_fanout(b.receivers, mut fan, pkt, mut con)
+                self.send_to_seen_with_fanout(batches[at].receivers, mut fan, pkt, mut con)
                 if cache.len() < 8 {
-                    cache.push((b.operation, b.body.copy(), pkt, fan))
+                    cache.push((at, tail, pkt, some(fan)))
                 }
             }
         }
@@ -29186,9 +29452,11 @@ impl Network {
                 tr.section = now
                 tr.section_changed = true
                 for slot in self.level_slots(d) {
-                    var con = self.take_conn(slot) else continue
-                    self.item_seen(mut tr, e, mut con)
-                    self.put_conn(slot, con)
+                    var viewer = self.take_tracking_viewer(slot) else continue
+                    if let con = mut viewer.value {
+                        self.item_seen(mut tr, e, mut con)
+                    }
+                    self.put_tracking_viewer(slot, viewer)
                 }
             }
         } else {
@@ -29564,9 +29832,11 @@ impl Network {
                 tr.section = now
                 tr.section_changed = true
                 for slot in self.level_slots(d) {
-                    var con = self.take_conn(slot) else continue
-                    self.falling_seen(mut tr, p, mut con)
-                    self.put_conn(slot, con)
+                    var viewer = self.take_tracking_viewer(slot) else continue
+                    if let con = mut viewer.value {
+                        self.falling_seen(mut tr, p, mut con)
+                    }
+                    self.put_tracking_viewer(slot, viewer)
                 }
             }
         } else {
@@ -34679,6 +34949,38 @@ impl Network {
         self.flush()
     }
 
+    fn can_frame_entities(self) -> bool {
+        return self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.intercepts_sends() and not self.sending.contain_test and self.world.scoreboard.objectives.is_empty()
+    }
+
+    // Decide before framing. An unbatchable viewer still takes the regular viewer path,
+    // but a packet for that tracker no longer needs a throwaway encoding first.
+    fn entity_batch_viewers(self, tr: Tracker, threshold: i32, valid0: u64, valid1: u64) -> (u64, u64)? {
+        let n = tr.seen_by.len()
+        if tr.seen_slots.len() != n { return none }
+        let b0 = tr.seen_bits0
+        let b1 = tr.seen_bits1
+        if (b0 & ~valid0) == 0u64 and (b1 & ~valid1) == 0u64 and b0.count_ones() + b1.count_ones() == i32.wrap(n) {
+            return some((b0, b1))
+        }
+        // Keep the fallback's own checks. It can still accept a slot outside the valid masks.
+        var lo = 0u64
+        var hi = 0u64
+        for i in 0..n {
+            let slot = tr.seen_slots[i]
+            if slot >= 128usize or slot >= self.fast_send.len() { return none }
+            if self.fast_send[slot].entity_id != tr.seen_by[i] or not self.fast_send[slot].fast_play or self.fast_send[slot].threshold != threshold or not self.fast_send[slot].no_fakes {
+                return none
+            }
+            if slot < 64usize {
+                lo |= 1u64 << u64(slot)
+            } else {
+                hi |= 1u64 << u64(slot - 64usize)
+            }
+        }
+        return some((lo, hi))
+    }
+
     fn ensure_fast_send(mut self, slot: usize) {
         while self.fast_send.len() <= slot {
             let idx = self.fast_send.len()
@@ -34691,6 +34993,24 @@ impl Network {
         return 1usize
     }
 
+    fn queue_fast_ent(mut self, frames: List<u8>, last_pid: i32, b0: u64, b1: u64, all_b0: mut u64, all_b1: mut u64) {
+        let off = self.ent_batch_wire.len()
+        append_fast_raw(mut self.ent_batch_wire, false, frames)
+        // Adjacent frames for exactly the same viewers are one contiguous copy per viewer.
+        // Only the last packet ID of the run survives the flush.
+        let n = self.ent_batch_recs.len()
+        if n > 0usize {
+            let (start, len, _, prev0, prev1) = self.ent_batch_recs[n - 1usize]
+            if b0 == prev0 and b1 == prev1 {
+                self.ent_batch_recs[n - 1usize] = (start, len + frames.len(), last_pid, b0, b1)
+                return
+            }
+        }
+        self.ent_batch_recs.push((off, frames.len(), last_pid, b0, b1))
+        all_b0 |= b0
+        all_b1 |= b1
+    }
+
     fn flush_fast_ent_batch(mut self, all_b0: mut u64, all_b1: mut u64) {
         if self.ent_batch_recs.is_empty() {
             return
@@ -34700,7 +35020,8 @@ impl Network {
         let b1 = all_b1
         all_b0 = 0u64
         all_b1 = 0u64
-        if n_recs >= 32usize and self.fast_send.len() >= 16usize and self.ensure_tick_pool() > 1usize {
+        let parallel_copy = n_recs >= 32usize and self.fast_send.len() >= 16usize and self.ensure_tick_pool() > 1usize
+        if parallel_copy {
             if let pool = self.tick_pool.take() {
                 parallel(pool) for fs in mut self.fast_send {
                     let si = fs.slot_idx
@@ -34730,50 +35051,29 @@ impl Network {
                 }
                 self.tick_pool = some(pool)
             }
-            for si in 0..self.fast_send.len() {
-                let hit = if si < 64usize { (b0 & (1u64 << u64(si))) != 0u64 } else if si < 128usize { (b1 & (1u64 << u64(si - 64usize))) != 0u64 } else { false }
-                if hit and not self.fast_send[si].listed {
+        }
+        // Both paths list connections in slot order, including when a higher slot was queued first.
+        for word in 0usize..2usize {
+            var mask = if word == 0usize { b0 } else { b1 }
+            while mask != 0u64 {
+                let bit = usize.wrap(mask.trailing_zeros())
+                let si = word * 64usize + bit
+                if si >= self.fast_send.len() { break }
+                mask &= mask - 1u64
+                if not parallel_copy {
+                    let flag = 1u64 << u64(bit)
+                    for (off, len, lpid, rb0, rb1) in self.ent_batch_recs {
+                        let viewers = if word == 0usize { rb0 } else { rb1 }
+                        if (viewers & flag) != 0u64 {
+                            self.fast_send[si].last_pid = lpid
+                            append_fast_raw_slice(mut self.fast_send[si].raw_buf, self.fast_send[si].gated, self.ent_batch_wire, off, len)
+                        }
+                    }
+                }
+                if not self.fast_send[si].listed {
                     self.fast_send[si].listed = true
                     if let fc = self.fast_send[si].conn {
                         self.to_flush.push(fc)
-                    }
-                }
-            }
-        } else {
-            for si in 0..self.fast_send.len() {
-                if si < 64usize {
-                    let bit = 1u64 << u64(si)
-                    if (b0 & bit) != 0u64 {
-                        for ri in 0..n_recs {
-                            let (off, len, lpid, rb0, _) = self.ent_batch_recs[ri]
-                            if (rb0 & bit) != 0u64 {
-                                self.fast_send[si].last_pid = lpid
-                                append_fast_raw_slice(mut self.fast_send[si].raw_buf, self.fast_send[si].gated, self.ent_batch_wire, off, len)
-                            }
-                        }
-                        if not self.fast_send[si].listed {
-                            self.fast_send[si].listed = true
-                            if let fc = self.fast_send[si].conn {
-                                self.to_flush.push(fc)
-                            }
-                        }
-                    }
-                } else if si < 128usize {
-                    let bit = 1u64 << u64(si - 64usize)
-                    if (b1 & bit) != 0u64 {
-                        for ri in 0..n_recs {
-                            let (off, len, lpid, _, rb1) = self.ent_batch_recs[ri]
-                            if (rb1 & bit) != 0u64 {
-                                self.fast_send[si].last_pid = lpid
-                                append_fast_raw_slice(mut self.fast_send[si].raw_buf, self.fast_send[si].gated, self.ent_batch_wire, off, len)
-                            }
-                        }
-                        if not self.fast_send[si].listed {
-                            self.fast_send[si].listed = true
-                            if let fc = self.fast_send[si].conn {
-                                self.to_flush.push(fc)
-                            }
-                        }
                     }
                 }
             }
@@ -35061,6 +35361,24 @@ impl Network {
             }
         }
         self.fast_send[slot].raw_buf.clear()
+    }
+
+    // These viewers stay out of their slots during tracking, like take_conn and put_conn,
+    // but each keeps its box as an entity goes through the level's players.
+    fn take_tracking_viewer(mut self, slot: usize) -> Box<Connection?>? {
+        var viewer = self.connections[slot].take() else return none
+        if let con = mut viewer.value {
+            self.drain_fast_send(mut con)
+            self.clear_player_hot(slot)
+        } else {
+            return none
+        }
+        return some(viewer)
+    }
+
+    fn put_tracking_viewer(mut self, slot: usize, viewer: own Box<Connection?>) {
+        self.sync_fast_send(slot, viewer.value!)
+        self.connections[slot] = some(viewer)
     }
 
     fn take_conn(mut self, slot: usize) -> Connection? {
@@ -88577,7 +88895,7 @@ impl Network {
         if con.phase != Phase.Play or con.gone {
             return
         }
-        state_box.value.note_player(self.ticks, 0, con.player.entity_id, con.player.x, con.player.z, ChunkPos.containing(con.player.x, con.player.z).pack(), con.player.view, con.player.mode == GameType.Spectator, con.player.camera == none, in_world(con), con.player.sender, con.conn.slot())
+        state_box.value.note_player(self.ticks, 0, con.player.entity_id, con.player.x, con.player.z, con.player.view, con.player.mode == GameType.Spectator, con.player.camera == none, in_world(con), con.player.sender, con.conn.slot())
     }
 
     fn sync_see_snapshots(mut self, d: usize, con: Connection) {
@@ -88585,9 +88903,11 @@ impl Network {
             return
         }
         var did_entity_sync = false
-        var p_snaps = List<(i32, i32, u64, u64, bool)>()
         let p_hot_cap = self.player_hot.len()
-        if let cx_eb_65210 = mut self.entities[d] {
+        // Lend the box for this scan. slot_of_entity reads only the connection and
+        // slot tables, which stay fixed until all the snapshots have been recorded.
+        var held = self.entities[d].take()
+        if let cx_eb_65210 = mut held {
             if let es = mut cx_eb_65210.value {
                 if es.see_state == none {
                     es.see_state = some(Box(TrackSeeState()))
@@ -88603,8 +88923,11 @@ impl Network {
                     }
                     if es.trackers.len() == es.tracked.len() {
                         var state_box = es.see_state.take()!
-                        state_box.value.ents.clear()
-                        state_box.value.ents.reserve(es.trackers.len())
+                        // Replace rows as we go, retaining equal rows in their original order.
+                        var used = 0usize
+                        if state_box.value.ents.is_empty() {
+                            state_box.value.ents.reserve(es.trackers.len())
+                        }
                         if state_box.value.p_hot.len() < p_hot_cap {
                             while state_box.value.p_hot.len() < p_hot_cap {
                                 state_box.value.p_hot.push(SeePlayerHot())
@@ -88612,6 +88935,12 @@ impl Network {
                         }
                         for psi in 0..state_box.value.p_hot.len() {
                             state_box.value.p_hot[psi].id = -1
+                        }
+                        var hints = List<usize>()
+                        // The first scan after a tick can have many new positions.
+                        // Check in parallel only on repeat scans that tick.
+                        if state_box.value.ents.len() >= 2048usize and state_box.value.player_sync_tick == self.ticks and state_box.value.snap_ok and state_box.value.ents_valid and state_box.value.tracked_order_gen == es.tracked_gen and self.live_actors == none and not self.split_entities and not es.list.cut_open() and unsafe { workers() } >= 4usize {
+                            hints = matching_see_hints(es.list, state_box.value.ents)
                         }
                         for tr in mut es.trackers.values() {
                             let id = tr.id
@@ -88636,21 +88965,37 @@ impl Network {
                                 force_dirty = true
                             }
                             if not is_player {
-                                let (ex, ez, needs) = es.list.track_place_hint(id, mut tr.see_hot_idx) else {
-                                    all_ok = false
-                                    break
+                                if used < hints.len() and hints[used] != ~0usize and hints[used] == tr.see_hot_idx and not dirty_id and tr.see_snap_valid and state_box.value.keeps_row(used, tr, new_x, new_z) {
+                                    used += 1
+                                    continue
                                 }
-                                if needs {
-                                    es.list.settle(id)
+                                if not tr.see_snap_valid or not es.list.track_still_at(id, tr.see_hot_idx, new_x, new_z) {
+                                    let (x, z, needs) = es.list.track_place_hint(id, mut tr.see_hot_idx) else {
+                                        all_ok = false
+                                        break
+                                    }
+                                    if needs {
+                                        // A section change ends the read-only interval.
+                                        hints.clear()
+                                        es.list.settle(id)
+                                    }
+                                    new_x = x
+                                    new_z = z
                                 }
-                                let ec = ChunkPos.containing(ex, ez).pack()
-                                new_x = ex
-                                new_z = ez
+                                let ex = new_x
+                                let ez = new_z
+                                let eidx = used
+                                used += 1
+                                if not dirty_id and tr.see_snap_valid and tr.see_snap_x == ex and tr.see_snap_z == ez and state_box.value.keeps_row(eidx, tr, ex, ez) {
+                                    continue
+                                }
+                                // A valid snapshot records the chunk of exactly this X and Z.
                                 if tr.see_snap_valid {
                                     let ox = tr.see_snap_x
                                     let oz = tr.see_snap_z
-                                    let oc = tr.see_snap_ck
-                                    if ex != ox or ez != oz or ec != oc {
+                                    if ex != ox or ez != oz {
+                                        let oc = tr.see_snap_ck
+                                        let ec = ChunkPos.containing(ex, ez).pack()
                                         tr.see_snap_x = ex
                                         tr.see_snap_z = ez
                                         tr.see_snap_ck = ec
@@ -88686,15 +89031,14 @@ impl Network {
                                     tr.see_snap_z = ez
                                     tr.see_anchor_x = ex
                                     tr.see_anchor_z = ez
-                                    tr.see_snap_ck = ec
+                                    tr.see_snap_ck = ChunkPos.containing(ex, ez).pack()
                                     tr.see_snap_valid = true
                                     dirty_id = true
                                     force_dirty = true
                                 }
-                                let eidx = state_box.value.ents.len()
                                 tr.see_ent_idx = eidx
-                                if id >= 0 and id < 16384 and eidx < 65535usize {
-                                    let uid = usize.wrap(id)
+                                if id >= 0 and eidx < 65535usize {
+                                    let uid = usize.wrap(id) & 16383usize
                                     if uid >= state_box.value.ent_idx_by_id.len() {
                                         while state_box.value.ent_idx_by_id.len() <= uid {
                                             state_box.value.ent_idx_by_id.push(u16.MAX)
@@ -88702,19 +89046,29 @@ impl Network {
                                     }
                                     state_box.value.ent_idx_by_id[uid] = u16.wrap(eidx)
                                 }
-                                state_box.value.ents.push(SeeEntHot {
+                                let entry = SeeEntHot {
                                     id: id,
                                     reach_blocks: tr.reach() * 16,
                                     x: ex,
                                     z: ez,
-                                    ck: ec,
+                                    ck: tr.see_snap_ck,
                                     seen0: tr.seen_bits0,
                                     seen1: tr.seen_bits1,
+                                    high_words: tr.high_words,
                                     fast_seen: tr.seen_slots.len() == tr.seen_by.len(),
                                     has_riders: r_now != 0,
-                                })
+                                }
+                                if eidx == state_box.value.ents.len() {
+                                    state_box.value.ents.push(entry)
+                                } else {
+                                    state_box.value.ents[eidx] = entry
+                                }
                             } else {
-                                p_snaps.push((id, tr.reach() * 16, tr.seen_bits0, tr.seen_bits1, tr.seen_slots.len() == tr.seen_by.len()))
+                                if let slot = self.slot_of_entity(id) {
+                                    if slot < state_box.value.p_hot.len() {
+                                        state_box.value.p_hot[slot] = SeePlayerHot { id: id, reach_blocks: tr.reach() * 16, seen0: tr.seen_bits0, seen1: tr.seen_bits1, fast_seen: tr.seen_slots.len() == tr.seen_by.len() }
+                                    }
+                                }
                                 if dirty_id {
                                     force_dirty = true
                                 }
@@ -88727,6 +89081,7 @@ impl Network {
                                 }
                             }
                         }
+                        state_box.value.ents.truncate(used)
                         state_box.value.ents_valid = all_ok
                         state_box.value.ents_seen_gen = self.seen_gen
                         es.see_state = some(state_box)
@@ -88764,14 +89119,14 @@ impl Network {
                                 if needs {
                                     es.list.settle(id)
                                 }
-                                let ec = ChunkPos.containing(ex, ez).pack()
                                 new_x = ex
                                 new_z = ez
                                 if tr.see_snap_valid {
                                     let ox = tr.see_snap_x
                                     let oz = tr.see_snap_z
-                                    let oc = tr.see_snap_ck
-                                    if ex != ox or ez != oz or ec != oc {
+                                    if ex != ox or ez != oz {
+                                        let oc = tr.see_snap_ck
+                                        let ec = ChunkPos.containing(ex, ez).pack()
                                         tr.see_snap_x = ex
                                         tr.see_snap_z = ez
                                         tr.see_snap_ck = ec
@@ -88807,7 +89162,7 @@ impl Network {
                                     tr.see_snap_z = ez
                                     tr.see_anchor_x = ex
                                     tr.see_anchor_z = ez
-                                    tr.see_snap_ck = ec
+                                    tr.see_snap_ck = ChunkPos.containing(ex, ez).pack()
                                     tr.see_snap_valid = true
                                     dirty_id = true
                                     force_dirty = true
@@ -88856,7 +89211,7 @@ impl Network {
                         let seq = state_box.value.player_sync_seq
                         var present: usize = 0
                         if con.phase == Phase.Play and not con.gone and con.player.dim == d {
-                            state_box.value.note_player(self.ticks, seq, con.player.entity_id, con.player.x, con.player.z, ChunkPos.containing(con.player.x, con.player.z).pack(), con.player.view, con.player.mode == GameType.Spectator, con.player.camera == none, in_world(con), con.player.sender, con.conn.slot())
+                            state_box.value.note_player(self.ticks, seq, con.player.entity_id, con.player.x, con.player.z, con.player.view, con.player.mode == GameType.Spectator, con.player.camera == none, in_world(con), con.player.sender, con.conn.slot())
                             present += 1
                         }
                         let my_slot = con.conn.slot()
@@ -88869,7 +89224,7 @@ impl Network {
                             if c.phase != Phase.Play or c.gone or c.player.dim != d {
                                 continue
                             }
-                            state_box.value.note_player(self.ticks, seq, c.player.entity_id, c.player.x, c.player.z, ChunkPos.containing(c.player.x, c.player.z).pack(), c.player.view, c.player.mode == GameType.Spectator, c.player.camera == none, in_world(c), c.player.sender, slot)
+                            state_box.value.note_player(self.ticks, seq, c.player.entity_id, c.player.x, c.player.z, c.player.view, c.player.mode == GameType.Spectator, c.player.camera == none, in_world(c), c.player.sender, slot)
                             present += 1
                         }
                         if present != state_box.value.player_snap.len() {
@@ -88892,32 +89247,13 @@ impl Network {
                         state_box.value.player_sync_tick = self.ticks
                         state_box.value.player_sync_epoch = self.player_state_epoch
                     } else if con.phase == Phase.Play and not con.gone and con.player.dim == d {
-                        state_box.value.note_player(self.ticks, 0, con.player.entity_id, con.player.x, con.player.z, ChunkPos.containing(con.player.x, con.player.z).pack(), con.player.view, con.player.mode == GameType.Spectator, con.player.camera == none, in_world(con), con.player.sender, con.conn.slot())
+                        state_box.value.note_player(self.ticks, 0, con.player.entity_id, con.player.x, con.player.z, con.player.view, con.player.mode == GameType.Spectator, con.player.camera == none, in_world(con), con.player.sender, con.conn.slot())
                     }
                 }
             }
         }
+        self.entities[d] = held
         if did_entity_sync {
-            if not p_snaps.is_empty() {
-                var p_resolved = List<(usize, SeePlayerHot)>()
-                p_resolved.reserve(p_snaps.len())
-                for (pid, rb, s0, s1, fs) in p_snaps {
-                    if let pslot = self.slot_of_entity(pid) {
-                        p_resolved.push((pslot, SeePlayerHot { id: pid, reach_blocks: rb, seen0: s0, seen1: s1, fast_seen: fs }))
-                    }
-                }
-                if let cx_eb_ps = mut self.entities[d] {
-                    if let es = mut cx_eb_ps.value {
-                        if let sb = mut es.see_state {
-                            for (pslot, ph) in p_resolved {
-                                if pslot < sb.value.p_hot.len() {
-                                    sb.value.p_hot[pslot] = ph
-                                }
-                            }
-                        }
-                    }
-                }
-            }
             self.items_see_snap_scans += 1
         }
     }
@@ -88946,6 +89282,7 @@ impl Network {
                         if sb.value.ents_valid and eidx < sb.value.ents.len() and sb.value.ents[eidx].id == id {
                             sb.value.ents[eidx].seen0 = tr.seen_bits0
                             sb.value.ents[eidx].seen1 = tr.seen_bits1
+                            sb.value.ents[eidx].high_words = tr.high_words
                             sb.value.ents[eidx].fast_seen = tr.seen_slots.len() == tr.seen_by.len()
                             if sb.value.ents_seen_gen == gen_before {
                                 sb.value.ents_seen_gen = self.seen_gen
@@ -89059,6 +89396,7 @@ impl Network {
                 var multi_fallback = false
                 var cache_changed = List<(i32, bool)>()
                 var cache_self = List<(u64, usize)>()
+                var stamps = self.see_stamps.take() ?? Box(SeeStamps {})
                 if let cx_eb_65453 = self.entities[d] {
                     let es_ref = cx_eb_65453.value else panic("empty es")
                     if let state_box = es_ref.see_state {
@@ -89141,19 +89479,11 @@ impl Network {
                                         if not cache_box.value.scratch_chunks.is_empty() {
                                             cache_box.value.scratch_extra_e.clear()
                                             cache_box.value.scratch_extra_p.clear()
-                                            let n_ck = cache_box.value.scratch_chunks.len()
-                                            for ci in 0..n_ck {
+                                            // Both change rings append a key only on its first occurrence in
+                                            // scratch_chunks, including keys already added by the other ring.
+                                            for ci in 0..cache_box.value.scratch_chunks.len() {
                                                 let ck = cache_box.value.scratch_chunks[ci]
-                                                var dup = false
-                                                for cj in 0..ci {
-                                                    if cache_box.value.scratch_chunks[cj] == ck {
-                                                        dup = true
-                                                        break
-                                                    }
-                                                }
-                                                if not dup {
-                                                    es_ref.list.append_chunk_tracked(ck, mut cache_box.value.scratch_extra_e, mut cache_box.value.scratch_extra_p)
-                                                }
+                                                es_ref.list.append_chunk_tracked(ck, mut cache_box.value.scratch_extra_e, mut cache_box.value.scratch_extra_p)
                                             }
                                             chunk_has_any = not cache_box.value.scratch_extra_e.is_empty() or not cache_box.value.scratch_extra_p.is_empty()
                                         }
@@ -89259,17 +89589,7 @@ impl Network {
                                             if cache_box.value.dirty_seq < state_box.value.dirty_seq {
                                                 let dirty_count = state_box.value.dirty_seq - cache_box.value.dirty_seq
                                                 let use_stamps = dirty_count > 8 and not chunk_has_any and not me_chunk_changed
-                                                var gen = 0u32
-                                                if use_stamps {
-                                                    cache_box.value.stamp_gen += 1
-                                                    if cache_box.value.stamp_gen == 0u32 {
-                                                        cache_box.value.stamp_e.clear()
-                                                        cache_box.value.stamp_p.clear()
-                                                        cache_box.value.stamp_v.clear()
-                                                        cache_box.value.stamp_gen = 1u32
-                                                    }
-                                                    gen = cache_box.value.stamp_gen
-                                                }
+                                                let gen = if use_stamps { stamps.value.begin() } else { 0u32 }
                                                 let me_p_range = f64(min(pct * 512 / 100, me_view_blocks))
                                                 let pad = promo_band + SEE_ANCHOR_R + 1.0
                                                 var seq = cache_box.value.dirty_seq + 1
@@ -89303,14 +89623,7 @@ impl Network {
                                                             }
                                                         }
                                                         if use_stamps and did >= 0 and did < 65536 {
-                                                            let uidx = usize.wrap(did)
-                                                            if uidx >= cache_box.value.stamp_e.len() {
-                                                                while cache_box.value.stamp_e.len() <= uidx {
-                                                                    cache_box.value.stamp_e.push(0u32)
-                                                                }
-                                                            }
-                                                            if cache_box.value.stamp_e[uidx] != gen {
-                                                                cache_box.value.stamp_e[uidx] = gen
+                                                            if SeeStamps.first(mut stamps.value.entities, did, gen) {
                                                                 cache_box.value.scratch_extra_e.push(did)
                                                                 if need_watch_e and cache_box.value.watch_entities_set.contains(did) {
                                                                     cache_box.value.scratch_dwe.push(did)
@@ -89359,14 +89672,7 @@ impl Network {
                                                             }
                                                         }
                                                         if use_stamps and did >= 0 and did < 65536 {
-                                                            let uidx = usize.wrap(did)
-                                                            if uidx >= cache_box.value.stamp_v.len() {
-                                                                while cache_box.value.stamp_v.len() <= uidx {
-                                                                    cache_box.value.stamp_v.push(0u32)
-                                                                }
-                                                            }
-                                                            if cache_box.value.stamp_v[uidx] != gen {
-                                                                cache_box.value.stamp_v[uidx] = gen
+                                                            if SeeStamps.first(mut stamps.value.viewers, did, gen) {
                                                                 cache_box.value.scratch_extra_v.push(did)
                                                                 if need_watch_v and cache_box.value.watch_viewers_set.contains(did) {
                                                                     cache_box.value.scratch_dwv.push(did)
@@ -89436,14 +89742,7 @@ impl Network {
                                                         }
                                                         if want_p {
                                                             if use_stamps and did >= 0 and did < 65536 {
-                                                                let uidx = usize.wrap(did)
-                                                                if uidx >= cache_box.value.stamp_p.len() {
-                                                                    while cache_box.value.stamp_p.len() <= uidx {
-                                                                        cache_box.value.stamp_p.push(0u32)
-                                                                    }
-                                                                }
-                                                                if cache_box.value.stamp_p[uidx] != gen {
-                                                                    cache_box.value.stamp_p[uidx] = gen
+                                                                if SeeStamps.first(mut stamps.value.players, did, gen) {
                                                                     cache_box.value.scratch_extra_p.push(did)
                                                                     if need_watch_p and cache_box.value.watch_players_set.contains(did) {
                                                                         cache_box.value.scratch_dwp.push(did)
@@ -89458,14 +89757,7 @@ impl Network {
                                                         }
                                                         if want_v {
                                                             if use_stamps and did >= 0 and did < 65536 {
-                                                                let uidx = usize.wrap(did)
-                                                                if uidx >= cache_box.value.stamp_v.len() {
-                                                                    while cache_box.value.stamp_v.len() <= uidx {
-                                                                        cache_box.value.stamp_v.push(0u32)
-                                                                    }
-                                                                }
-                                                                if cache_box.value.stamp_v[uidx] != gen {
-                                                                    cache_box.value.stamp_v[uidx] = gen
+                                                                if SeeStamps.first(mut stamps.value.viewers, did, gen) {
                                                                     cache_box.value.scratch_extra_v.push(did)
                                                                     if need_watch_v and cache_box.value.watch_viewers_set.contains(did) {
                                                                         cache_box.value.scratch_dwv.push(did)
@@ -89483,6 +89775,8 @@ impl Network {
                                                 cache_box.value.dirty_seq = state_box.value.dirty_seq
                                             }
                                             let all_tracked_eq = es_ref.trackers.len() == es_ref.tracked.len()
+                                            let high_word = Tracker.high_word(me_slot)
+                                            let dense_slot = me_slot < 128usize or (high_word != 0u32 and all_tracked_eq and state_box.value.tracked_order_gen == es_ref.tracked_gen and state_box.value.snap_epoch == state_box.value.mut_epoch)
                                             let me_all_sent = con.player.sender.all_sent()
                                             let (me_scx, me_scz, me_sview) = con.player.sender.placed()
                                             let me_scenter = ChunkPos { x: me_scx, z: me_scz }
@@ -89508,7 +89802,7 @@ impl Network {
                                                         }
                                                     }
                                                 }
-                                                let ents_ok = state_box.value.ents_valid and state_box.value.ents_seen_gen == self.seen_gen and me_slot < 128usize
+                                                let ents_ok = state_box.value.ents_valid and state_box.value.ents_seen_gen == self.seen_gen and dense_slot
                                                 let ents_len = if ents_ok { state_box.value.ents.len() } else { 0usize }
                                                 let has_e_idx = cache_box.value.watch_e_idx.len() == cur_len
                                                 let me_bit0 = if me_slot < 64usize { 1u64 << me_slot } else { 0u64 }
@@ -89566,7 +89860,7 @@ impl Network {
                                                     if ents_ok {
                                                         if has_e_idx and cur_eidx < ents_len {
                                                             let eh = state_box.value.ents[cur_eidx]
-                                                            if eh.id == id and eh.fast_seen {
+                                                            if eh.id == id and eh.fast_seen and (eh.high_words & high_word) == 0u32 {
                                                                 hit_hot = true
                                                                 ex = eh.x
                                                                 ez = eh.z
@@ -89577,12 +89871,12 @@ impl Network {
                                                             }
                                                         }
                                                         if not hit_hot and id >= 0 {
-                                                            let uid = usize.wrap(id)
+                                                            let uid = usize.wrap(id) & 16383usize
                                                             if uid < state_box.value.ent_idx_by_id.len() {
                                                                 let mapped_idx = usize(state_box.value.ent_idx_by_id[uid])
                                                                 if mapped_idx < ents_len {
                                                                     let eh = state_box.value.ents[mapped_idx]
-                                                                    if eh.id == id and eh.fast_seen {
+                                                                    if eh.id == id and eh.fast_seen and (eh.high_words & high_word) == 0u32 {
                                                                         hit_hot = true
                                                                         cur_eidx = mapped_idx
                                                                         ex = eh.x
@@ -89852,7 +90146,7 @@ impl Network {
                                                 }
                                             }
                                             if ok_cache and me_in_world and not cache_box.value.scratch_extra_e.is_empty() {
-                                                let extra_ents_ok = state_box.value.ents_valid and state_box.value.ents_seen_gen == self.seen_gen and me_slot < 128usize
+                                                let extra_ents_ok = state_box.value.ents_valid and state_box.value.ents_seen_gen == self.seen_gen and dense_slot
                                                 let extra_ents_len = if extra_ents_ok { state_box.value.ents.len() } else { 0usize }
                                                 let extra_map_len = if extra_ents_ok { state_box.value.ent_idx_by_id.len() } else { 0usize }
                                                 let extra_bit0 = if me_slot < 64usize { 1u64 << me_slot } else { 0u64 }
@@ -89868,12 +90162,12 @@ impl Network {
                                                     var seen_now = false
                                                     var mapped_eidx: usize = 0usize
                                                     if extra_ents_ok and id >= 0 {
-                                                        let uid = usize.wrap(id)
+                                                        let uid = usize.wrap(id) & 16383usize
                                                         if uid < extra_map_len {
                                                             let m_idx = usize(state_box.value.ent_idx_by_id[uid])
                                                             if m_idx < extra_ents_len {
                                                                 let eh = state_box.value.ents[m_idx]
-                                                                if eh.id == id and eh.fast_seen {
+                                                                if eh.id == id and eh.fast_seen and (eh.high_words & high_word) == 0u32 {
                                                                     hit_eh = true
                                                                     mapped_eidx = m_idx
                                                                     ex = eh.x
@@ -91233,6 +91527,7 @@ impl Network {
                         }
                     }
                 }
+                self.see_stamps = some(stamps)
                 if multi_fallback {
                     self.items_see_multi_fallbacks += 1
                 }
@@ -91557,7 +91852,21 @@ impl Network {
                             }
                         }
                     } else {
+                        let word = Tracker.high_word(me_slot)
+                        var skip_far = word != 0u32 and build_cache and synced_riders and me_in_world and pct >= 0 and pct <= 1000 and me_view_blocks >= 0 and es_ref.tracked.len() == es_ref.trackers.len() and es_ref.see_state!.value.ents_valid and es_ref.see_state!.value.ents_seen_gen == self.seen_gen and es_ref.see_state!.value.tracked_order_gen == es_ref.tracked_gen and es_ref.see_state!.value.snap_epoch == es_ref.see_state!.value.mut_epoch
+                        let beyond = f64(me_view_blocks) + SEE_BAND
+                        // In a dense crowd the extra lookup needn't pay.
+                        // Resume the ordinary walk after a run of misses.
+                        var misses = 0
                         for (id, player) in es_ref.tracked {
+                            if skip_far and not player {
+                                if es_ref.see_state!.value.outside_unseen(id, word, me_x, me_z, beyond * beyond) {
+                                    misses = 0
+                                    continue
+                                }
+                                misses += 1
+                                if misses == 16 { skip_far = false }
+                            }
                             let tr_ref = es_ref.trackers.find(id) else {
                                 ok_fast = false
                                 break
@@ -92031,7 +92340,21 @@ impl Network {
 
     // `updatePlayer` of the item `id`'s tracker in the level `d` for the player `con`.
     fn item_sees(mut self, d: usize, id: i32, con: mut Connection) {
-        var es = self.take_entities(d)
+        // Each viewer still settles this entity and drains pending effects before the
+        // next one. Keep the level in its box, materializing as take_entities does.
+        var held = self.take_entities_box(d)
+        if let es = mut held.value {
+            if es.list.has_compact_falling() {
+                self.materialize_compact_falling(d, mut es)
+            }
+            self.item_sees_in(d, id, mut es, mut con)
+        } else {
+            panic("the entities of level {d} are taken already")
+        }
+        self.put_entities_box(d, held)
+    }
+
+    fn item_sees_in(mut self, d: usize, id: i32, es: mut LevelEntities, con: mut Connection) {
         var unchanged = false
         if let tr_ref = es.trackers.find(id) {
             if tr_ref.riders == 0 and not es.list.has_passengers(id) and self.sight_unchanged(tr_ref, es.list, id, con) {
@@ -92040,7 +92363,6 @@ impl Network {
         }
         if unchanged {
             es.list.settle(id)
-            self.put_entities(d, es)
             return
         }
         if let kept = es.trackers.remove(id) {
@@ -92051,7 +92373,6 @@ impl Network {
             self.update_tracked_entity(d, mut es, id, mut tr, mut con)
             es.trackers.insert(id, tr)
         }
-        self.put_entities(d, es)
     }
 
     // `TrackedEntity.updatePlayer` (CAL-148): the player sees the item where it's no further
@@ -93148,13 +93469,13 @@ impl Network {
     // the connections.
     fn send_to_viewers_batch(mut self, tr: Tracker, packets: List<List<u8>>) {
         if packets.len() == 1 {
-            self.send_to_viewers(tr, packets[0].copy())
+            self.send_to_viewers(tr, packets[0])
             return
         }
         if tr.seen_by.is_empty() {
             return
         }
-        if tr.seen_slots.len() == tr.seen_by.len() and self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.intercepts_sends() and not self.sending.contain_test and self.world.scoreboard.objectives.is_empty() {
+        if tr.seen_slots.len() == tr.seen_by.len() and self.can_frame_entities() {
             let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
             var f = self.fanout_buf.take() ?? List<u8>()
             f.clear()
@@ -97754,9 +98075,11 @@ impl Network {
         self.put_entities(d, es)
         for id in ids {
             for slot in self.level_slots(d) {
-                var con = self.take_conn(slot) else continue
-                self.item_sees(d, id, mut con)
-                self.put_conn(slot, con)
+                var viewer = self.take_tracking_viewer(slot) else continue
+                if let con = mut viewer.value {
+                    self.item_sees(d, id, mut con)
+                }
+                self.put_tracking_viewer(slot, viewer)
             }
         }
     }
@@ -98876,9 +99199,11 @@ impl Network {
         self.put_entities(d, es)
         if has_tracker {
             for slot in self.level_slots(d) {
-                var con = self.take_conn(slot) else continue
-                self.item_sees(d, id, mut con)
-                self.put_conn(slot, con)
+                var viewer = self.take_tracking_viewer(slot) else continue
+                if let con = mut viewer.value {
+                    self.item_sees(d, id, mut con)
+                }
+                self.put_tracking_viewer(slot, viewer)
             }
         }
         if let l = new_listener {
@@ -99357,11 +99682,13 @@ impl Network {
         tr.named = item.named.non_default_entries()
         tr.floating = item.body.no_gravity
         for slot in self.level_slots(d) {
-            var con = self.take_conn(slot) else continue
-            if except != some(con.player.entity_id) {
-                self.item_seen(mut tr, item, mut con)
+            var viewer = self.take_tracking_viewer(slot) else continue
+            if let con = mut viewer.value {
+                if except != some(con.player.entity_id) {
+                    self.item_seen(mut tr, item, mut con)
+                }
             }
-            self.put_conn(slot, con)
+            self.put_tracking_viewer(slot, viewer)
         }
         es.track_add(id, false)
         es.trackers.insert(id, tr)
@@ -100372,11 +100699,13 @@ impl Network {
         }
         var tr = Tracker.of_falling(falling.body, falling.data.pack_non_default())
         for slot in self.level_slots(d) {
-            var con = self.take_conn(slot) else continue
-            if except != some(con.player.entity_id) {
-                self.falling_seen(mut tr, falling, mut con)
+            var viewer = self.take_tracking_viewer(slot) else continue
+            if let con = mut viewer.value {
+                if except != some(con.player.entity_id) {
+                    self.falling_seen(mut tr, falling, mut con)
+                }
             }
-            self.put_conn(slot, con)
+            self.put_tracking_viewer(slot, viewer)
         }
         es.track_add(id, false)
         es.trackers.insert(id, tr)
@@ -175346,6 +175675,85 @@ fn gate_records_of(wire: List<u8>) -> List<(u8, List<u8>)> {
     return out
 }
 
+@test
+fn entity_batch_viewers_check_every_uncached_slot() {
+    let net = Net.new()!
+    var server = network_for_test(Link.live(net))
+    var tr = Tracker.of_falling_compact(1, 0, 0, 0.0, 0.0, 0, 0, 0, false, none)
+    tr.add_viewer(20, 63)
+    tr.add_viewer(21, 64)
+    let high = 1u64 << 63
+    server.ensure_fast_send(64)
+    server.fast_send[63] = FastSend { slot_idx: 63, entity_id: 20, fast_play: true, threshold: 256, no_fakes: true }
+    server.fast_send[64] = FastSend { slot_idx: 64, entity_id: 21, fast_play: true, threshold: 256, no_fakes: true }
+    assert(server.entity_batch_viewers(tr, 256, high, 1) == some((high, 1u64)))
+    assert(server.entity_batch_viewers(tr, 256, 0, 0) == some((high, 1u64)))
+    server.fast_send[64].entity_id = 27
+    assert(server.entity_batch_viewers(tr, 256, high, 0) == none)
+    server.fast_send[64].entity_id = 21
+    server.fast_send[64].no_fakes = false
+    assert(server.entity_batch_viewers(tr, 256, 0, 0) == none)
+    server.fast_send[64].no_fakes = true
+    server.fast_send[64].fast_play = false
+    assert(server.entity_batch_viewers(tr, 256, 0, 0) == none)
+    server.fast_send[64].fast_play = true
+    assert(server.entity_batch_viewers(tr, -1, 0, 0) == none)
+    tr.add_viewer(22, 127)
+    assert(server.entity_batch_viewers(tr, 256, 0, 0) == none)
+    server.ensure_fast_send(128)
+    server.fast_send[127] = FastSend { slot_idx: 127, entity_id: 22, fast_play: true, threshold: 256, no_fakes: true }
+    assert(server.entity_batch_viewers(tr, 256, 0, 0) == some((high, high | 1u64)))
+    tr.add_viewer(23, 128)
+    server.fast_send[128] = FastSend { slot_idx: 128, entity_id: 23, fast_play: true, threshold: 256, no_fakes: true }
+    assert(server.entity_batch_viewers(tr, 256, high, high | 1u64) == none)
+    tr.seen_slots.clear()
+    assert(server.entity_batch_viewers(tr, 256, high, high | 1u64) == none)
+    end_server(server)
+}
+
+@test
+fn entity_batches_keep_frames_and_flush_in_slot_order() {
+    let net = Net.new()!
+    var server = network_for_test(Link.live(net))
+    server.ensure_fast_send(200usize)
+    for slot in [0usize, 63usize, 64usize, 127usize, 128usize, 200usize] {
+        server.fast_send[slot].conn = some(Conn.from_id(u32.wrap(slot)))
+    }
+    server.fast_send[64].listed = true
+    server.fast_send[64].raw_buf = [1, 19]
+    server.to_flush.push(Conn.from_id(64))
+    server.fast_send[63].gated = true
+    server.fast_send[127].gated = true
+    var lo = 0u64
+    var hi = 0u64
+    let ends = 1u64 | (1u64 << 63)
+    server.queue_fast_ent([1, 20], 20, 0u64, ends, mut lo, mut hi)
+    server.queue_fast_ent([1, 21], 21, 0u64, ends, mut lo, mut hi)
+    // 126 has no connection but still receives its raw bytes. A later frame for
+    // 64 and 127 cannot include any part of that intervening update.
+    server.queue_fast_ent([1, 22], 22, ends, 1u64 << 62, mut lo, mut hi)
+    server.queue_fast_ent([1, 23], 23, 0u64, ends, mut lo, mut hi)
+    assert(server.ent_batch_recs.len() == 3)
+    server.flush_fast_ent_batch(mut lo, mut hi)
+    assert(lo == 0u64 and hi == 0u64 and server.ent_batch_wire.is_empty() and server.ent_batch_recs.is_empty())
+    assert(server.fast_send[64].raw_buf == [1, 19, 1, 20, 1, 21, 1, 23])
+    assert(server.fast_send[64].last_pid == 23)
+    assert(server.fast_send[126].raw_buf == [1, 22] and server.fast_send[126].listed)
+    assert(server.fast_send[126].last_pid == 22)
+    server.queue_fast_ent([1, 24], 24, ends, 1u64 << 63, mut lo, mut hi)
+    server.flush_fast_ent_batch(mut lo, mut hi)
+    server.flush_fast_ent_batch(mut lo, mut hi)
+    assert(server.fast_send[0].raw_buf == [1, 22, 1, 24])
+    assert(server.fast_send[63].raw_buf == [0, 0, 0, 0, DATA, 1, 22, 1, 24])
+    assert(server.fast_send[127].raw_buf == [0, 0, 0, 0, DATA, 1, 20, 1, 21, 1, 23, 1, 24])
+    assert(server.fast_send[127].last_pid == 24 and server.fast_send[0].last_pid == 24)
+    assert(server.fast_send[128].raw_buf.is_empty() and not server.fast_send[200].listed)
+    var slots = List<usize>()
+    for c in server.to_flush { slots.push(c.slot()) }
+    assert(slots == [64usize, 0usize, 63usize, 127usize])
+    end_server(server)
+}
+
 // A gated, unencrypted connection's small packets that change the client's state go through
 // `Outbox.push_plain`, and the gate is still told the state each leaves the client in, with the
 // profile at the login's end, once each, in the same bytes as where every packet's encoded
@@ -181316,7 +181724,8 @@ fn try_preframe_sent_list(id: i32, out: List<Sent>, threshold: i32, pkt_buf: own
             },
             Sent.StepsSync(path, immediate, yr, xr, yhr, ground) => {
                 pid = ClientboundEntityPathSync.id(State.Play)
-                write_packet(ClientboundEntityPathSync { entity_id: id, body: path_sync_bytes(path, immediate, yr, xr, yhr, ground) }, State.Play, mut w)
+                write_packet(ClientboundEntityPathSync { entity_id: id, body: [] }, State.Play, mut w)
+                write_path_sync(mut w, path, immediate, yr, xr, yhr, ground)
             },
             Sent.Rot(yr, xr, ground) => {
                 pid = ClientboundMoveEntityRot.id(State.Play)
@@ -181853,6 +182262,222 @@ pub fn send_waiting_chunks_for_test(level: own Level, hooks: own NetHooks, remap
         server.put_conn(i, con)
     }
     server.link.finish_packet_dump()!
+}
+
+fn pairing_viewers(server: mut Network, camera: bool) -> List<usize> {
+    let r = Registries { synced: [], builtin: builtin_registries() }
+    let bi = r.find_builtin(String("block"))!
+    let fi = r.find_builtin(String("fluid"))!
+    let f = Facts.new(r.builtin[bi], r.builtin[fi], BlockStates.new([1], [1], 1))!
+    server.items = some(codecs_of(Shared(r), server.lang))
+    server.levels[0].set_env(Env { facts: f, ctx: GenContext { min_y: -64, depth: 384, sea: 63 }, sky_light: true, gen_depth: 384 })
+    let pos = ChunkPos { x: 0, z: 0 }
+    _ = server.levels[0].set_forced(pos, true)
+    _ = server.levels[0].take_full_changes()
+    server.levels[0].shown(pos)
+    assert(server.levels[0].accessible(pos) and not server.levels[0].ready_to_send(pos))
+    let slots: List<usize> = [0usize, 63usize, 64usize, 128usize, 257usize]
+    for slot in slots {
+        let c = Conn.from_id(u32.wrap(slot))
+        server.take_connection(c, none, Outbox.new(), 0)
+        var con = server.take_conn(slot)!
+        con.phase = Phase.Play
+        con.outbound = State.Play
+        con.player.entity_id = 100 + i32.wrap(slot)
+        con.player.entered = 1000u64 - u64(slot)
+        con.player.view = 2
+        con.player.x = if slot == 257 { 1024.0 } else { 8.0 }
+        con.player.z = 8.0
+        con.player.sender.move_to(pos, 2)
+        con.player.sender.mark_all()
+        con.player.sender.enter(pos)
+        con.carried.adopting = slot != 257
+        if camera and slot == 128 {
+            con.player.mode = GameType.Spectator
+            con.player.camera = some(Picked.Player(0usize))
+            con.player.camera_id = 100
+        }
+        server.put_conn(slot, con)
+    }
+    return slots
+}
+
+@test
+fn drops_pair_in_entry_order_and_drain_pending_frames() {
+    let net = Net.new()!
+    var server = network_for_test(Link.live(net))
+    let slots = pairing_viewers(mut server, false)
+    // This player is out of sight but has frames waiting before the drop.
+    server.fast_send[257].listed = true
+    server.fast_send[257].raw_buf = [1, 12]
+    server.fast_send[257].last_pid = 12
+    server.to_flush.push(Conn.from_id(257))
+    var es = server.take_entities(0)
+    let item = ItemEntity.new(400, 3i64, 8.5, 65.0, 8.5, item_stack(String("minecraft:sand")))
+    server.register_item(mut es, 0, item, some(164))
+    assert(es.trackers[400].seen_by == [228, 163, 100])
+    assert(server.fast_send[257].raw_buf.is_empty() and server.fast_send[257].listed)
+    assert(server.connections[257]!.value!.last_sent == (State.Play, 12))
+    let block = FallingBlock.fall(401, 7i64, 8, 65, 8, 1, Tag.End)
+    server.register_falling(mut es, 0, block, some(163), true)
+    assert(es.trackers[401].seen_by == [228, 164, 100])
+    server.put_entities(0, es)
+    for slot in slots {
+        let viewer = server.connections[slot] else panic("missing viewer")
+        let c = viewer.value else panic("empty viewer")
+        assert(server.player_hot[slot].valid and server.player_hot[slot].entity_id == c.player.entity_id)
+        assert(server.fast_send[slot].entity_id == c.player.entity_id and server.fast_send[slot].conn == some(c.conn))
+        var added = List<i32>()
+        for packet in c.carried.captured {
+            var input = Reader.new(packet.copy())
+            if input.varint()! == ClientboundAddEntity.id(State.Play) {
+                added.push(input.varint()!)
+            }
+        }
+        if slot == 257 {
+            assert(added.is_empty())
+        } else if slot == 63 {
+            assert(added == [400])
+        } else if slot == 64 {
+            assert(added == [401])
+        } else {
+            assert(added == [400, 401])
+        }
+    }
+    end_server(server)
+}
+
+@test
+fn tracking_pairs_and_moves_keep_viewer_order_and_pending_frames() {
+    let net = Net.new()!
+    var server = network_for_test(Link.live(net))
+    let slots = pairing_viewers(mut server, true)
+    let pos = ChunkPos { x: 0, z: 0 }
+    server.pairs_held = some(0usize)
+    var es = server.take_entities(0)
+    let item = ItemEntity.new(801, 3i64, 8.5, 65.0, 8.5, item_stack(String("minecraft:sand")))
+    server.register_item(mut es, 0, item, none)
+    let block = FallingBlock.fall(802, 7i64, 8, 65, 8, 1, Tag.End)
+    server.register_falling(mut es, 0, block, none, true)
+    assert(es.trackers[801].seen_by.is_empty() and es.trackers[802].seen_by.is_empty())
+    server.put_entities(0, es)
+    server.pairs_held = none
+    server.fast_send[257].listed = true
+    server.fast_send[257].raw_buf = [1, 12]
+    server.fast_send[257].last_pid = 12
+    server.to_flush.push(Conn.from_id(257))
+    // The two entities share a section. Its order wins over the order recorded here.
+    let before = server.seen_gen
+    server.pair_added_list(0, pos, [(802, false), (801, false), (801, false)])
+    assert(server.seen_gen == before + 8)
+    assert(server.fast_send[257].raw_buf.is_empty() and server.fast_send[257].listed)
+    assert(server.connections[257]!.value!.last_sent == (State.Play, 12))
+    // Both trackers are crossing a section. The player on the other camera leaves
+    // sight, then the slot comes back with a different entity ID.
+    var out = server.take_conn(128)!
+    out.player.x = 768.0
+    server.put_conn(128, out)
+    var rows = server.take_entities(0)
+    for id in [801, 802] {
+        assert(rows.trackers[id].seen_by == [228, 164, 163, 100])
+        rows.trackers[id].section = (1, 4, 0)
+    }
+    server.put_entities(0, rows)
+    for id in [801, 802] {
+        server.track_item(0, id, false)
+    }
+    assert(server.seen_gen == before + 10)
+    var back = server.take_conn(128)!
+    back.player.x = 8.0
+    back.player.entity_id = 900
+    server.put_conn(128, back)
+    for id in [801, 802] {
+        server.start_tracking_entity(0, id)
+        server.start_tracking_entity(0, id)
+    }
+    assert(server.seen_gen == before + 12)
+    let after = server.take_entities(0)
+    for id in [801, 802] {
+        assert(after.trackers[id].seen_by == [100, 164, 163, 900])
+        assert(after.trackers[id].seen_slots == [0usize, 64usize, 63usize, 128usize])
+        assert(after.trackers[id].sees_slot(128) and not after.trackers[id].seen_set.contains(228))
+    }
+    server.put_entities(0, after)
+    for slot in slots {
+        let viewer = server.connections[slot] else panic("missing viewer")
+        let c = viewer.value else panic("empty viewer")
+        assert(server.player_hot[slot].valid and server.player_hot[slot].entity_id == c.player.entity_id)
+        assert(server.fast_send[slot].entity_id == c.player.entity_id and server.fast_send[slot].conn == some(c.conn))
+        var order = List<i32>()
+        for packet in c.carried.captured {
+            var input = Reader.new(packet.copy())
+            let pid = input.varint()!
+            if pid == ClientboundAddEntity.id(State.Play) {
+                order.push(input.varint()!)
+            } else if pid == ClientboundRemoveEntities.id(State.Play) {
+                assert(input.varint()! == 1)
+                order.push(-input.varint()!)
+            }
+        }
+        if slot == 257 {
+            assert(order.is_empty())
+        } else if slot == 128 {
+            assert(not server.player_hot[slot].cam_none and server.player_hot[slot].spec)
+            assert(order == [801, 802, -801, -802, 801, 802])
+        } else {
+            assert(order == [801, 802])
+        }
+    }
+    end_server(server)
+}
+
+@test
+fn waypoint_batches_preserve_frames_and_order() {
+    let net = Net.new()!
+    var server = network_for_test(Link.live(net))
+    server.take_connection(Conn.from_id(0), none, Outbox.new(), 0)
+    var con = server.take_conn(0)!
+    con.player.entity_id = 100
+    server.ensure_fast_send(128)
+    server.fast_send[128] = FastSend { slot_idx: 128, entity_id: 20, conn: some(Conn.from_id(128)), fast_play: true, threshold: 256, no_fakes: true, gated: true }
+    server.fast_send[63] = FastSend { slot_idx: 63, entity_id: 21, conn: some(Conn.from_id(63)), fast_play: true, threshold: 256, no_fakes: true }
+    server.set_entity_slot(20, 128)
+    server.set_entity_slot(21, 63)
+    var batches = List<ToldBatch>()
+    batches.push(ToldBatch { receivers: [], operation: 0, body: [] })
+    // Two payloads with the same last byte, a repeat under another operation,
+    // and a non-adjacent repeat after the table filled.
+    for v in [1, 2, 1, 3, 4, 5, 6, 7, 8, 9, 10, 9, 2, 1] {
+        let receivers: List<i32> = if v % 2 == 0 { [21] } else { [20, 21] }
+        batches.push(ToldBatch { receivers: receivers, operation: 2, body: [1u8, u8.wrap(v), 7u8] })
+    }
+    batches.push(ToldBatch { receivers: [20], operation: 0, body: [1u8, 1u8, 7u8] })
+    batches.push(ToldBatch { receivers: [21], operation: 1, body: [] })
+    var gated_bytes = List<u8>()
+    var plain = List<u8>()
+    for b in batches {
+        let packet = encode_play(ClientboundWaypoint { operation: b.operation, body: b.body.copy() })
+        assert(Network.waypoint_packet(b) == packet)
+        let wire = preframe_plain(packet, 256)!
+        for receiver in b.receivers {
+            if receiver == 20 {
+                append_fast_raw(mut gated_bytes, true, wire)
+            } else {
+                append_fast_raw(mut plain, false, wire)
+            }
+        }
+    }
+    server.tell_waypoint_batches(batches, mut con)
+    assert(server.fast_send[128].raw_buf == gated_bytes and server.fast_send[63].raw_buf == plain)
+    var order = List<usize>()
+    for c in server.to_flush { order.push(c.slot()) }
+    assert(order == [128usize, 63usize])
+    let last = ToldBatch { receivers: [21], operation: 2, body: [3u8, 0u8] }
+    let packet = encode_play(ClientboundWaypoint { operation: last.operation, body: last.body.copy() })
+    append_fast_raw(mut plain, false, preframe_plain(packet, 256)!)
+    server.tell_waypoint_batches([last], mut con)
+    assert(server.fast_send[63].raw_buf == plain and server.to_flush.len() == 2)
+    end_server(server)
 }
 
 @test
