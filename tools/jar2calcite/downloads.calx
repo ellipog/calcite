@@ -1,7 +1,7 @@
 module tools.jar2calcite.downloads
 
 import std.bytes.{base64, hex}
-import std.fs.{is_dir, is_file, list, metadata, read, read_text}
+import std.fs.{is_dir, is_file, list, make_dir_all, metadata, read, read_text, remove_dir_all, temp_dir, write_text}
 import std.hash.{md5, sha1, sha256}
 import std.path
 import std.zip.{Zip}
@@ -10,7 +10,7 @@ import tools.jar2calcite.jar.{Jar, PluginInfo}
 import tools.jar2calcite.licences.{NOT_LOOKED_UP, OWN_TERMS, UNSAID, judge, licensed_elsewhere, own_files}
 import tools.jar2calcite.loaders.{LibraryJar, open_downloaded}
 import tools.jar2calcite.marks.{Marks}
-import tools.jar2calcite.maven.{Artifact, MOST_JAR, NOT_THERE, Named, Resolved, Store, about_by_own_pom, artifact, is_not_asked, is_not_there}
+import tools.jar2calcite.maven.{Artifact, MOST_JAR, NOT_THERE, Named, Resolved, Store, about_by_own_pom, artifact, is_not_asked, is_not_there, store_at}
 import tools.jar2calcite.mined.{Wanted, by_its_file, has_hole, mine, shown_with_hole}
 import tools.jar2calcite.origins.{licence_of, licensed_at_home}
 import tools.jar2calcite.renames.{Rule, moved}
@@ -116,6 +116,8 @@ struct Here {
     from: String
     host: String
     is_given: bool
+    /// Which one it is of all that are wanted, in the order they're loaded.
+    at: usize
 }
 
 // Libraries that are left out, by `GROUP:NAME`, each with a part of its packages' names and why it can't work, or
@@ -201,34 +203,44 @@ pub fn jars_downloaded(store: mut Store, jar: Jar, nested: List<LibraryJar>, inf
     if not unknown.is_empty() {
         said.push("it downloads {some_of(unknown)} as it runs, with something in place of the * that can't be told before that. {how_else(info)}")
     }
-    if mined.reads_poms and not wanted.is_empty() {
+    let brings = if mined.asks_libby { needed_by_each(mut shop, wanted) } else { [] }
+    if mined.asks_libby {
+        // Where nothing says for which libraries, it's for all of them.
+        let says_which = wanted.any(|w| w.asks)
+        wanted = with_all_brought(wanted, left_out, brings.filter(|b| not says_which or wanted.any(|w| w.asks and w.artifact.shown() == b.0.shown())))
+    } else if mined.reads_poms and not wanted.is_empty() {
         add_needed(mut shop, mut wanted)
     }
-    let brings = if mined.asks_libby { needed_by_each(mut shop, wanted) } else { [] }
     var here: List<Here> = []
-    var left: List<Wanted> = []
-    for w in wanted {
+    var left: List<(usize, Wanted)> = []
+    for (at, w) in wanted.enumerate() {
         if let k = local.position(|l| l.is_one(w)) {
             local[k].is_used = true
             let bytes = try read(local[k].file)
             let sum = hex(sha256(bytes))
-            here.push(Here { wanted: w.copy(), bytes: bytes, from: "from the folder given with --libraries, SHA-256 {sum}", host: "", is_given: true })
+            here.push(Here { wanted: w.copy(), bytes: bytes, from: "from the folder given with --libraries, SHA-256 {sum}", host: "", is_given: true, at: at })
         } else {
-            left.push(w.copy())
+            left.push((at, w.copy()))
         }
     }
-    let to_get = left.filter(|w| not shop.has_jar(w.artifact, w.sums))
+    var to_get: List<String> = []
+    for (_, w) in left {
+        let name = w.artifact.shown()
+        if not to_get.contains(name) and not shop.has_jar(w.artifact, w.sums) {
+            to_get.push(name)
+        }
+    }
     if not to_get.is_empty() and not wishes.is_offline and not shop.places().is_empty() {
         let how_many = if to_get.len() == 1 { String("1 library") } else { "{to_get.len()} libraries" }
-        tell("  {info.name} downloads {how_many} as it runs, so this gets the same, with the POMs that have their licences, from {shop.places().join(" or ")}: {to_get.map(|w| w.artifact.shown()).join(", ")}")
+        tell("  {info.name} downloads {how_many} as it runs, so this gets the same, with the POMs that have their licences, from {shop.places().join(" or ")}: {to_get.join(", ")}")
     }
-    for w in left {
+    for (at, w) in left {
         match shop.own_jar(w.artifact, w.sums) {
             ok(got) => {
                 if not got.build.is_empty() {
                     said.push("it downloads {w.artifact.shown()} as it runs, whose author can put a newer build in its place at any time. The plugin has {got.build}. Once there's a newer one, it goes on with this one's classes, or it doesn't find them and the server's log says so. Convert it again then")
                 }
-                here.push(Here { wanted: w.copy(), bytes: got.bytes, from: "from {w.artifact.address_of(got.host, got.build)}, SHA-256 {got.sum}", host: got.host, is_given: false })
+                here.push(Here { wanted: w.copy(), bytes: got.bytes, from: "from {w.artifact.address_of(got.host, got.build)}, SHA-256 {got.sum}", host: got.host, is_given: false, at: at })
             },
             err(e) => {
                 if is_not_there("{e}") and shop.has_no_jar(w.artifact) {
@@ -255,12 +267,16 @@ pub fn jars_downloaded(store: mut Store, jar: Jar, nested: List<LibraryJar>, inf
     if failed.len() > MOST_LINES {
         said.push("it downloads more libraries as it runs that couldn't be got: {some_of(failed[MOST_LINES..].map(|f| f.0.copy()))}")
     }
+    // The first jar with a class is the one that counts, so they're in the order they're loaded in.
+    here.sort_by(|a, b| a.at.cmp(b.at))
     if let had = needs.take() {
         needs = some("{had}{needs_text(brings, here)}")
     }
     add_placed(mut here, mut local, wanted, adds_to_a_loader(classes))
     if here.map(|h| code_in(h.bytes)).sum() > MANY {
-        here = without_older(here, mut said)
+        if not mined.asks_libby {
+            here = without_older(here, mut said)
+        }
         here = without_clients(here, left_out, info, mut said)
     }
     // The names are only known once all of them are here.
@@ -271,8 +287,15 @@ pub fn jars_downloaded(store: mut Store, jar: Jar, nested: List<LibraryJar>, inf
     // Whether the plugin names each itself, and not only another library's POM.
     var is_asked: List<bool> = []
     var places: List<String> = []
+    var is_brought: List<bool> = []
+    // The same one can be here with its packages renamed in several ways.
+    var known_of = Map<String, Resolved>()
     for h in here {
-        let r = about(mut shop, h.wanted.artifact, h.bytes, tell)
+        let name = h.wanted.artifact.shown()
+        if not known_of.contains(name) {
+            known_of.insert(name.copy(), about(mut shop, h.wanted.artifact, h.bytes, tell))
+        }
+        let r = if let had = known_of.find(name) { had.copy() } else { panic("it was just put there") }
         let before = refused.len()
         if let l = opened_with_licence(wishes, r, h.bytes, h.from, h.host, mut said, mut refused) {
             opened.push(l)
@@ -288,6 +311,7 @@ pub fn jars_downloaded(store: mut Store, jar: Jar, nested: List<LibraryJar>, inf
         renames.push(h.wanted.renames.filter(|p| not wanted.any(|w| w.artifact.group == p.0 and w.artifact.name == p.1)))
         is_asked.push(mined.libraries.any(|w| w.artifact.group == h.wanted.artifact.group and w.artifact.name == h.wanted.artifact.name))
         places.push(place_of(h.wanted.artifact))
+        is_brought.push(h.wanted.is_brought)
     }
     var known = rules_for(opened, renames, classes)
     let worked_out = unsaid_rules(opened, is_asked, known, nobodys(classes), info.main)
@@ -310,7 +334,7 @@ pub fn jars_downloaded(store: mut Store, jar: Jar, nested: List<LibraryJar>, inf
         if in_one {
             for name in l.names() {
                 if let first = firsts.get(name) {
-                    if places[first] != places[i] {
+                    if places[first] != places[i] or is_brought[first] or is_brought[i] {
                         l.leave_out(name)
                     }
                 } else {
@@ -476,7 +500,7 @@ fn without_clients(here: own List<Here>, left_out: LeftOut, info: PluginInfo, sa
     var kept: List<Here> = []
     var services: List<String> = []
     for h in here {
-        if not h.is_given {
+        if not h.is_given and not h.wanted.is_brought {
             if let service = left_out.clients.find(place_of(h.wanted.artifact)) {
                 if not services.contains(service) {
                     services.push(service.copy())
@@ -596,7 +620,7 @@ fn add_placed(here: mut List<Here>, local: mut List<Local>, wanted: List<Wanted>
         }
         let ok(bytes) = read(local[i].file) else continue
         let sum = hex(sha256(bytes))
-        here.push(Here { wanted: Wanted { artifact: a, sums: [], renames: renames.copy(), beside: 0 }, bytes: bytes, from: "from the folder given with --libraries, SHA-256 {sum}", host: "", is_given: true })
+        here.push(Here { wanted: Wanted { artifact: a, sums: [], renames: renames.copy(), beside: 0 }, bytes: bytes, from: "from the folder given with --libraries, SHA-256 {sum}", host: "", is_given: true, at: wanted.len() + i })
         local[i].is_used = true
     }
 }
@@ -614,23 +638,39 @@ fn add_needed(shop: mut Store, wanted: mut List<Wanted>) {
     }
 }
 
-// Each library whose POM is there, with what it needs, in the versions that all of them together take.
+// Each library whose POM is there, with what it needs, as Maven's resolver tells libby on Paper: each time only for that
+// one, so the next can need another version of the same.
 fn needed_by_each(shop: mut Store, wanted: List<Wanted>) -> List<(Artifact, List<Artifact>)> {
     var out: List<(Artifact, List<Artifact>)> = []
     for w in wanted {
-        var lost: List<Artifact> = []
-        let ok(all) = shop.resolve([w.artifact.copy()], mut lost) else continue
-        if lost.any(|l| l.shown() == w.artifact.shown()) {
-            continue
-        }
-        var its: List<Artifact> = []
-        for r in all {
-            let one = wanted.find(|o| o.artifact.group == r.artifact.group and o.artifact.name == r.artifact.name) else continue
-            if place_of(one.artifact) != place_of(w.artifact) {
-                its.push(one.artifact.copy())
+        let ok(all) = shop.needed_by(w.artifact) else continue
+        out.push((w.artifact.copy(), all))
+    }
+    return out
+}
+
+// The libraries with all that libby loads for them, in its order: what one needs is there before it is. The packages
+// that are renamed in it are renamed in those too.
+fn with_all_brought(wanted: List<Wanted>, left_out: LeftOut, brings: List<(Artifact, List<Artifact>)>) -> List<Wanted> {
+    var out: List<Wanted> = []
+    var seen = Set<String>()
+    for w in wanted {
+        let how = w.renames.map(|r| "{r.0} {r.1}").join(" ")
+        if let had = brings.find(|b| b.0.shown() == w.artifact.shown()) {
+            for a in had.1 {
+                let key = "{a.shown()} {how}"
+                if w.without.contains(place_of(a)) or left_out.never.contains(place_of(a)) or seen.contains(key) {
+                    continue
+                }
+                seen.insert(key)
+                out.push(Wanted { artifact: a.copy(), sums: [], renames: w.renames.copy(), beside: 0, is_brought: true })
             }
         }
-        out.push((w.artifact.copy(), its))
+        let key = "{w.artifact.shown()} {how}"
+        if not seen.contains(key) or not w.sums.is_empty() {
+            seen.insert(key)
+            out.push(w.copy())
+        }
     }
     return out
 }
@@ -689,8 +729,31 @@ pub fn about(shop: mut Store, a: Artifact, bytes: List<u8>, tell: Fn(String)) ->
             is_silent = is_silent and (file.to_lower_root().contains("notice") or licence_of(text) != none)
         }
     }
-    let known: List<Named> = if not is_silent { [Named { name: OWN_TERMS, url: "" }] } else if not is_sure { [Named { name: NOT_LOOKED_UP, url: "" }] } else { [] }
+    var known: List<Named> = []
+    if let above = shop.without_above(a) {
+        known.push(Named { name: "{NOT_LOOKED_UP}, as its POM builds on that of {above}, which couldn't be got", url: "" })
+    } else if not is_sure {
+        known.push(Named { name: NOT_LOOKED_UP, url: "" })
+    } else if not is_silent {
+        known.push(Named { name: OWN_TERMS, url: "" })
+    }
     return Resolved { artifact: a.copy(), licences: known, about: "" }
+}
+
+@test
+fn a_licence_in_a_pom_that_isnt_there_is_said_to_be() {
+    let folder = temp_dir()!
+    let a = Artifact { group: "org.free", name: "tool", version: "1", classifier: "" }
+    let at = path.join(folder, "mine/org/free/tool/1")
+    make_dir_all(at)!
+    let pom = "<project><parent><groupId>org.apache</groupId><artifactId>apache</artifactId><version>18</version></parent></project>"
+    write_text(path.join(at, "tool-1.pom"), pom)!
+    write_text(path.join(at, "tool-1.pom.sha1"), hex(sha1(pom.to_bytes())))!
+    var store = store_at(path.join(folder, "cache"), path.join(folder, "mine"))
+    let its = about(mut store, a, [], |_line| {})
+    let wishes = Wishes {}
+    if let err(why) = wishes.takes(a, its.licences) { assert(why == "{NOT_LOOKED_UP}, as its POM builds on that of org.apache:apache:18, which couldn't be got", why) } else { panic("it's taken") }
+    remove_dir_all(folder)!
 }
 
 fn opened_with_licence(wishes: Wishes, r: Resolved, bytes: List<u8>, from: String, host: String, said: mut List<String>, refused: mut List<Refused>) -> LibraryJar? {

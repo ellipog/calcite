@@ -209,6 +209,8 @@ pub struct Store {
     instead: String
     /// The POMs read so far.
     poms: Map<String, Element> = Map()
+    /// What those say, once it was worked out.
+    models: Map<String, Model> = Map()
     /// The builds of snapshots that the repositories have, by the repository and the library.
     builds: Map<String, String> = Map()
     /// The repositories a POM can be in, in order.
@@ -219,6 +221,10 @@ pub struct Store {
     is_offline: bool = false
     requests: usize = 0
     fetched_so_far: usize = 0
+    /// The files that were asked for and that what stands in for the repositories hasn't got, by their places in it.
+    missing: List<String> = []
+    /// The libraries with a POM that builds on another, where that one couldn't be got, and which it is.
+    lacks_above: Map<String, String> = Map()
 }
 
 /// `JAR2CALCITE_CACHE` if that's set, or the folder this system keeps what can be downloaded again in,
@@ -286,9 +292,9 @@ pub fn open_store() -> Store {
     return Store { folder: cache_folder(), instead: variable("JAR2CALCITE_REPOSITORY") ?? "", hosts: [CENTRAL] }
 }
 
-/// A store in `folder` that asks the real repositories, for tests.
-pub fn store_at(folder: String) -> Store {
-    return Store { folder: folder.copy(), instead: "", hosts: [CENTRAL] }
+/// A store in `folder` that asks the real repositories, or `instead`, for tests.
+pub fn store_at(folder: String, instead: String = "") -> Store {
+    return Store { folder: folder.copy(), instead: instead.copy(), hosts: [CENTRAL] }
 }
 
 /// The repository's address as it's used here: Maven Central has several.
@@ -347,7 +353,7 @@ impl Store {
             _ = hosts.remove(k)
             hosts.insert(0, CENTRAL)
         }
-        return Store { folder: self.folder.copy(), instead: self.instead.copy(), hosts: hosts, is_plugins: true, is_offline: is_offline, requests: self.requests, fetched_so_far: self.fetched_so_far }
+        return Store { folder: self.folder.copy(), instead: self.instead.copy(), hosts: hosts, is_plugins: true, is_offline: is_offline, requests: self.requests, fetched_so_far: self.fetched_so_far, missing: self.missing.copy() }
     }
 
     /// The repositories it asks.
@@ -360,8 +366,34 @@ impl Store {
         return not self.is_offline
     }
 
+    /// The repository or the folder that the owner set for all of them, or nothing.
+    pub fn owners(self) -> String {
+        return self.instead.copy()
+    }
+
+    /// What that one was asked for and hasn't got.
+    pub fn not_there(self) -> List<String> {
+        return self.missing.copy()
+    }
+
+    /// The POM that the one of `a` builds on, if it couldn't be got.
+    pub fn without_above(self, a: Artifact) -> String? {
+        return self.lacks_above.find(a.shown())?.copy()
+    }
+
+    // Keeps the place of a file that isn't there, of which `why` has the whole address.
+    fn note_missing(mut self, why: String) {
+        let (_, rest) = why.split_once("{NOT_THERE} (") else return
+        let whole = rest[..rest.find_last(")") ?? rest.len()].copy()
+        let place = whole.trim_prefix(self.instead.trim_suffix("/")).trim_prefix("/").replace("\\", "/")
+        if not self.missing.contains(place) {
+            self.missing.push(place)
+        }
+    }
+
     /// Counts what another store asked for, so that the limits are for all of a bundle.
     pub fn count(mut self, other: Store) {
+        self.missing = other.missing.copy()
         self.requests = other.requests
         self.fetched_so_far = other.fetched_so_far
     }
@@ -390,7 +422,12 @@ impl Store {
             return false
         }
         let ok(doc) = self.pom(a) else return false
-        return text_of(doc, "packaging") == "pom"
+        if text_of(doc, "packaging") != "pom" {
+            return false
+        }
+        let its = "{a.folder()}/{a.jar_name()}"
+        self.missing = self.missing.filter(|m| not m.ends_with(its))
+        return true
     }
 
     /// The text of the file `name` in the repository `a` is built from, whose files are at `files`.
@@ -498,6 +535,9 @@ impl Store {
         }
         if why.is_empty() {
             why = "{a.shown()}: {NOT_THERE}: the plugin names no repository"
+        }
+        if not self.instead.is_empty() and is_not_there(why) {
+            self.note_missing(why)
         }
         fail why
     }
@@ -653,7 +693,12 @@ impl Store {
 
     /// Fails if no repository has `a`, by its POM.
     pub fn look_for(mut self, a: Artifact) ! Error {
-        _ = try self.pom(a)
+        // It's a guess, so nobody has to have it.
+        let before = self.missing.copy()
+        if let err(e) = self.pom(a) {
+            self.missing = before
+            fail e
+        }
     }
 
     /// `a` with the licences its POM names, and nothing of what it needs.
@@ -710,13 +755,29 @@ impl Store {
             }
             let above = Artifact { group: text_of(up, "groupId"), name: text_of(up, "artifactId"), version: text_of(up, "version"), classifier: "" }
             try check(above, a)
-            chain.push(try self.pom(above))
+            match self.pom(above) {
+                ok(doc) => chain.push(doc),
+                err(e) => {
+                    self.lacks_above.insert(a.shown(), above.shown())
+                    fail "{a.shown()}: its POM builds on another. {e}"
+                },
+            }
         }
         return chain
     }
 
     // What the POM of `a` says, with what it has from the POMs it builds on.
     fn model(mut self, a: Artifact, depth: i32) -> Model ! Error {
+        let key = a.shown()
+        if let had = self.models.find(key) {
+            return had.copy()
+        }
+        let m = try self.worked_out(a, depth)
+        self.models.insert(key, m.copy())
+        return m
+    }
+
+    fn worked_out(mut self, a: Artifact, depth: i32) -> Model ! Error {
         if depth > MOST_ABOVE {
             fail "{a.shown()}: its POM builds on more than {MOST_ABOVE} others"
         }
@@ -827,6 +888,86 @@ impl Store {
         }
         return out
     }
+
+    /// What Maven's own resolver answers where it's asked for one library and what that needs, which is how libby asks:
+    /// all it needs as it runs, each before what comes with the next, and itself not among them. It differs from
+    /// `resolve` in that the library is where it starts. So what's optional to that one is there too, and what its POM
+    /// says of versions counts for what the others need.
+    pub fn needed_by(mut self, a: Artifact) -> List<Artifact> ! Error {
+        let root = try self.model_there(a)
+        var all: List<Node> = [Node { artifact: root.artifact.copy(), depth: 0 }]
+        var models: List<Model> = [root.copy()]
+        var seen = Set<String>()
+        seen.insert(a.key())
+        seen.insert(root.artifact.key())
+        var at: usize = 0
+        while at < all.len() {
+            let here = all[at].copy()
+            let m = models[at].copy()
+            for d in m.dependencies {
+                let dep = if here.depth == 0 { d.copy() } else { root.forced(d) }
+                let is_out = dep.scope == "test" or dep.scope == "provided" or dep.scope == "system" or (dep.is_optional and here.depth > 0) or (dep.kind != "bundle" and not is_jar(dep.kind))
+                if is_out or seen.contains(dep.artifact.key()) or here.without.any(|w| is_excluded(dep.artifact, w)) {
+                    continue
+                }
+                if dep.artifact.version.starts_with("[") or dep.artifact.version.starts_with("(") {
+                    fail "{here.artifact.shown()} needs {dep.artifact.group}:{dep.artifact.name} in one of the versions {dep.artifact.version}, and this only knows single versions"
+                }
+                try check(dep.artifact, here.artifact)
+                if all.len() > MOST_LIBRARIES {
+                    fail "{a.shown()} needs over {MOST_LIBRARIES} libraries, which is the most"
+                }
+                seen.insert(dep.artifact.key())
+                var its = Model { artifact: dep.artifact.copy() }
+                match self.model_there(dep.artifact) {
+                    ok(found) => its = found,
+                    // One without a POM needs nothing that anybody knows of.
+                    err(e) => if not is_not_there("{e}") { fail e },
+                }
+                seen.insert(its.artifact.key())
+                var also = here.without.copy()
+                also.extend(dep.without)
+                all[at].brings.push(all.len())
+                all.push(Node { artifact: its.artifact.copy(), depth: here.depth + 1, without: also, has_jar: its.packaging != "pom" or not its.artifact.classifier.is_empty() })
+                models.push(its)
+            }
+            at += 1
+        }
+        var out: List<Artifact> = []
+        var next: List<usize> = [0]
+        while let i = next.pop() {
+            if i > 0 and all[i].has_jar {
+                out.push(all[i].artifact.copy())
+            }
+            var its = all[i].brings.copy()
+            its.reverse()
+            next.extend(its)
+        }
+        return out
+    }
+
+    // What the POM of `a` says, or that of what it's called now.
+    fn model_there(mut self, a: Artifact) -> Model ! Error {
+        var m = try self.model(a, 0)
+        var moves = 0
+        while let to = m.moved.copy() {
+            moves += 1
+            if moves > MOST_ABOVE {
+                fail "{a.shown()} has moved more than {MOST_ABOVE} times"
+            }
+            m = try self.model(to, 0)
+        }
+        return m
+    }
+}
+
+// A library among those that one needs, how far from that it is, and the places of what it brings along.
+struct Node {
+    artifact: Artifact
+    depth: i32
+    without: List<String> = []
+    has_jar: bool = true
+    brings: List<usize> = []
 }
 
 // What a library's POM and those it builds on say of it, without what it needs.
@@ -980,6 +1121,17 @@ impl Model {
             is_optional: self.filled(text_of(e, "optional")) == "true",
             without: e.find_all("exclusions/exclusion").map(|x| "{self.filled(text_of(x, "groupId"))}:{self.filled(text_of(x, "artifactId"))}"),
         }
+    }
+
+    // What this POM says about a library that another one needs goes before what that says.
+    fn forced(self, d: Dependency) -> Dependency {
+        let had = self.managed.find(|m| m.artifact.key() == d.artifact.key() and (m.kind == d.kind or (is_jar(m.kind) and is_jar(d.kind)))) else return d.copy()
+        var out = d.copy()
+        out.artifact.version = filled_or(had.artifact.version, d.artifact.version)
+        out.scope = filled_or(had.scope, d.scope)
+        out.is_optional = d.is_optional or had.is_optional
+        out.without.extend(had.without)
+        return out
     }
 
     // What the POM says about it apart goes for what it leaves out.
@@ -1196,4 +1348,52 @@ fn a_jar_beside_a_pom_alone_is_got_by_its_classifier() {
     let got = store.resolve([beside.copy(), alone.copy()], mut lost)!.map(|r| r.artifact.shown())
     assert(got == [beside.shown()] and lost.is_empty(), "{got}")
     assert(store.has_no_jar(alone) and not store.has_no_jar(beside), "only the one without a classifier has none")
+}
+
+// How a POM names what it needs. `more` is what else it says of it.
+fn need(name: str, version: str, more: str) -> String {
+    return "<dependency><groupId>org.free</groupId><artifactId>{name}</artifactId><version>{version}</version>{more}</dependency>"
+}
+
+@test
+fn what_a_library_needs_comes_in_the_order_mavens_resolver_has() {
+    let optional = "<optional>true</optional>"
+    let without_d = "<exclusions><exclusion><groupId>org.free</groupId><artifactId>d</artifactId></exclusion></exclusions>"
+    var store = store_at("build/no-such-library-cache").for_downloads([CENTRAL], true)
+    for (name, inside) in [
+        // What it says of versions counts for what the others need, and what's optional to it is there.
+        ("org.free:top:1", "<dependencyManagement><dependencies>{need("c", "9", "")}</dependencies></dependencyManagement><dependencies>{need("a", "1", without_d)}{need("b", "1", optional)}{need("t", "1", "<scope>test</scope>")}</dependencies>"),
+        ("org.free:a:1", "<dependencies>{need("c", "1", "")}{need("d", "1", "")}{need("b", "2", "")}</dependencies>"),
+        ("org.free:b:1", "<dependencies>{need("d", "2", "")}{need("e", "1", optional)}{need("all", "1", "")}</dependencies>"),
+        ("org.free:c:9", ""),
+        ("org.free:d:2", ""),
+        // One that's only a POM has no jar, and brings what it needs.
+        ("org.free:all:1", "<packaging>pom</packaging><dependencies>{need("f", "1", "")}</dependencies>"),
+        ("org.free:f:1", ""),
+    ] {
+        store.poms.insert(artifact(name)!.shown(), parse_xml("<project>{inside}</project>")!)
+    }
+    let got = store.needed_by(artifact("org.free:top:1")!)!.map(|a| "{a.name} {a.version}")
+    assert(got == ["a 1", "c 9", "b 1", "d 2", "f 1"], "{got}")
+}
+
+@test
+fn a_pom_that_builds_on_one_that_isnt_there_is_said_to() {
+    let folder = temp_dir()!
+    var store = store_at(path.join(folder, "cache"))
+    store.instead = path.join(folder, "mine")
+    let a = artifact("org.free:tool:1")!
+    let at = path.join(store.instead, a.folder())
+    make_dir_all(at)!
+    let pom = "<project><parent><groupId>org.free</groupId><artifactId>above</artifactId><version>39</version></parent></project>"
+    write_text(path.join(at, a.pom_name()), pom)!
+    write_text(path.join(at, "{a.pom_name()}.sha1"), hex(sha1(pom.to_bytes())))!
+    let err(e) = store.about(a) else panic("it has all of it")
+    assert(is_not_there("{e}") and store.without_above(a) == some("org.free:above:39"), "{e}")
+    // Each file that isn't there is noted once, by its place there, and not one that's only guessed.
+    if let ok(_) = store.own_jar(a, []) { panic("it has no jar") }
+    if let ok(_) = store.own_jar(a, []) { panic("it has no jar") }
+    if let ok = store.look_for(artifact("org.free:guess:1")!) { panic("nobody has it") }
+    assert(store.not_there() == ["org/free/above/39/above-39.pom", "org/free/tool/1/tool-1.jar"], store.not_there().join(" "))
+    remove_dir_all(folder)!
 }
