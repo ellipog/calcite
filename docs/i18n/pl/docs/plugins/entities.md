@@ -145,7 +145,7 @@ Polecenie przepada, jeśli mob w swojej następnej turze nie podejmuje decyzji, 
 
 ## Własne typy bytów {#custom-entity-types}
 
-Gdy wtyczka [zarejestruje](registries.md) własny typ bytu, możesz przywoływać byty tego typu funkcją `entity_spawn`. Możesz też użyć polecenia `/summon`, jeśli typ ma ustawioną flagę `summonable`. Taki byt ma położenie, orientację, tagi i wszystkie pozostałe właściwości wspólne dla bytów. Jego rozmiar zależy od typu i może wynosić nawet 0 × 0. Byt pozostaje w miejscu, chyba że jego typ ma [funkcję zwrotną `physics`](registries.md#callbacks), która porusza nim w każdym ticku. Przy zapisie zachowuje wszystkie klucze, których serwer nie odczytuje, w tym klucze wtyczki. Jeśli podczas wczytywania chunka wtyczka nie jest załadowana, serwer pomija zapisany byt, tak jak standardowy Minecraft pomija byty nieznanego typu.
+Gdy wtyczka [zarejestruje](registries.md) własny typ bytu, możesz przywoływać byty tego typu funkcją `entity_spawn`. Możesz też użyć polecenia `/summon`, jeśli typ ma ustawioną flagę `summonable`. Taki byt ma położenie, orientację, tagi i wszystkie pozostałe właściwości wspólne dla bytów. Jego rozmiar zależy od typu i może wynosić nawet 0 × 0. Byt pozostaje w miejscu, chyba że jego typ ma [funkcję zwrotną `physics`](registries.md#callbacks), która porusza nim w każdym ticku. Przy zapisie zachowuje wszystkie klucze, których serwer nie odczytuje, w tym klucze wtyczki.
 
 Klient, który zna własny typ bytu dzięki [mapowaniu rejestrów](raw-packets.md#registry-remapping), otrzymuje ten typ. Pozostali klienci widzą standardowy typ wskazany przez `template`, który serwer wysyła w pakiecie `add_entity`. Jeśli nie podano szablonu, ci klienci nie widzą bytu. Bez uprawnienia `modded_clients` wartości `width`, `height` i `eye_height` muszą być takie same jak w szablonie, inaczej rejestracja zwróci `bad_argument`. Własne pole `data` na pozycji objętej szablonem musi korzystać z tego samego serializatora co pole szablonu o tym indeksie. Serwer nie wysyła pól spoza szablonu klientom bez modyfikacji. W zapisie pozostaje identyfikator własnego typu.
 
@@ -171,20 +171,70 @@ pub struct Brute {
 
 | Klucz w `mob` | Znaczenie |
 | --- | --- |
-| `base` | Mob, na którym się opiera: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow` lub `minecraft:pig`. |
-| `attributes` | Wartości bazowe atrybutów (domyślnie takie jak u moba bazowego). Mob zaczyna z pełnym zdrowiem. `minecraft:scale` nadaje mu inny rozmiar, który widzą też klienci bez modyfikacji. Serwer odrzuca atrybut, którego mob bazowy nie ma, oraz wartość spoza zakresu. |
+| `base` | Mob, na którym się opiera: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` lub od API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` albo `minecraft:iron_golem`. |
+| `attributes` | Wartości bazowe atrybutów (domyślnie takie jak u moba bazowego). Mob zaczyna z pełnym zdrowiem. `minecraft:scale` nadaje mu inny rozmiar, który widzą też klienci bez modyfikacji. Serwer odrzuca atrybut, którego nie ma mob bazowy ani nie daje cel z `goals`, oraz wartość spoza zakresu. |
 | `experience` | Doświadczenie za zabicie go przez gracza, najwyżej 1 000 000 (domyślnie takie jak u moba bazowego). |
 | `name` | Jego nazwa, gdy klient nie ma tłumaczenia dla tego typu. |
+| `goals` | Co robi: `'base'` (domyślnie), `'none'` lub [lista celów](#goals-of-its-own). |
+| `sounds` | Jak brzmi: `ambient`, `hurt`, `death` i `step`, każdy to ID dźwięku lub `'none'` (domyślnie takie jak u moba bazowego), oraz `ambient_interval`, ile ticków co najmniej milczy po dźwięku otoczenia. ID spoza `minecraft:` słyszą gracze, których paczka zasobów je zawiera. Od API 1.51. |
 
-Oprócz `mob` taki typ może mieć `category`, `summonable` oraz te same wartości `template`, `width`, `height` i `eye_height` co mob bazowy. Rejestracja z innym kluczem, także wewnątrz `mob`, zwraca `bad_argument`.
+Oprócz `mob` taki typ może mieć `callbacks` (tylko `interact`), `category`, `summonable` oraz te same wartości `template`, `width`, `height` i `eye_height` co mob bazowy. Rejestracja z innym kluczem, także wewnątrz `mob`, zwraca `bad_argument`.
 
 - **Za co jest uważany:** za moba bazowego. Żelazny golem atakuje moba opartego na zombie, a osadnik zabity przez takiego moba może zmienić się w osadnika zombie. Należy do każdego tagu typów bytów, do którego należy mob bazowy, a paczka danych może dodać go do kolejnych.
 - **Selektory i predykaty** kierują się jego własnym typem: `@e[type=zombie]` nie znajduje moba opartego na zombie.
+- **Cele, ścieżki i AI:** [`goal_add`, `goal_remove`, `goal_move`](providers.md#mob-goals), [`path_malus_set`](providers.md#path-costs) oraz rejestracje dostawców `"mob_ai"`, `"pathfinding"` i `"combat"` przyjmują jego ID, a rejestracje `"physics"` nie. Typ musi być już zarejestrowany, więc jego część umieść we wtyczce przed nimi. Zmiany dotyczące moba bazowego nie zmieniają jego.
+- **Gdy użyje go gracz,** robi to samo co mob bazowy, chyba że interakcję obsłuży jego [funkcja zwrotna `interact`](registries.md#callbacks). Jedno kliknięcie może wywołać ją dla głównej ręki, a potem dla drugiej, więc sprawdzaj `hand`.
 - **Łupy** pochodzą z tabeli łupów `<namespace>:entities/<path>`, jeśli ma ją paczka danych wtyczki lub świata, a w przeciwnym razie z tabeli moba bazowego.
 - **Pozostaje tym, czym jest.** Woda, sypki śnieg i pioruny nie zmieniają go w innego moba, nie wzywa posiłków i nie pojawia się na grzbiecie innego moba. Rozmnaża się tylko z mobami własnego typu.
 - **Limity mobów** liczą go w jego `category` (domyślnie takiej jak u moba bazowego). Nie pojawia się samoczynnie.
 - **Klienci** widzą moba bazowego, chyba że znają ten typ dzięki mapowaniu rejestrów.
 
+Wywołania i rejestracje przyjmujące jego ID oraz funkcja zwrotna `interact` są dostępne od API 1.49.
+
 Atrybuty są zapisywane z każdym mobem, więc zmieniona definicja dotyczy tylko mobów utworzonych później.
+
+### Własne cele {#goals-of-its-own}
+
+`goals` może wymieniać cele z gry vanilla. Mob ma wtedy tylko je i żadnego z celów moba bazowego:
+
+```calx
+@entity("brutes:bull")
+pub struct Bull {
+    pub mob: String = #"{base:'minecraft:cow',goals:[
+        {goal:'FloatGoal',priority:0},
+        {goal:'MeleeAttackGoal',priority:1,speed:1.5d},
+        {goal:'WaterAvoidingRandomStrollGoal',priority:5},
+        {goal:'HurtByTargetGoal',priority:1},
+        {goal:'NearestAttackableTargetGoal',priority:2}
+    ]}"#
+}
+```
+
+Każdy ma `priority` od 0 do 1000 (najniższy idzie pierwszy) oraz te klucze:
+
+| Cel | Klucze i wartości domyślne |
+| --- | --- |
+| `FloatGoal`, `RandomLookAroundGoal` | Brak. Bez `FloatGoal` mob tonie. |
+| `WaterAvoidingRandomStrollGoal` | `speed` 1; `chance` 0.001, jak często idzie w dowolne miejsce zamiast na ląd |
+| `LookAtPlayerGoal` | `distance` 8; `chance` 0.02 |
+| `PanicGoal` | `speed` 1.25 |
+| `MeleeAttackGoal` | `speed` 1; `follow_unseen` false. Daje mobowi `minecraft:attack_damage`, 2, gdy mob bazowy go nie ma. Nie na creeperze, którego ciosy nic nie robią. |
+| `AvoidEntityGoal` | `target` `minecraft:player`; `distance` 6; `speed` 1; `near_speed` 1.2, prędkość w odległości do 7 bloków |
+| `TemptGoal` | `items`, tag z tym, za czym moby z vanilla chodzą lub co jedzą, np. `#minecraft:wolf_food` (domyślnie jedzenie moba bazowego, jeśli jest zwierzęciem); `speed` 1.2. Daje mobowi `minecraft:tempt_range`, 10, gdy mob bazowy go nie ma. |
+| `BreedGoal` | `speed` 1. Tylko na krowie, świni, owcy, kurczaku lub wilku. |
+| `FollowParentGoal` | `speed` 1.1. Tylko na krowie, świni, owcy, kurczaku lub wilku. |
+| `HurtByTargetGoal` | `alert` false, czy dołączają inne moby tego rodzaju |
+| `NearestAttackableTargetGoal` | `target` `minecraft:player`; `interval` 10; `must_see` true |
+
+`target` to `minecraft:player` lub jeden z mobów z vanilla i nigdy nie obejmuje własnego typu moba. Prędkości mnożą jego szybkość ruchu, najwyżej przez 3. Cele działają bez wywoływania wtyczki, a `goal_add`, `goal_remove` i `goal_move` działają obok nich, z nazwami podanymi tutaj. `goals` jest dostępne od API 1.50.
+
+Ograniczenia: `distance` wynosi od 1 do 64, `interval` od 0 do 1200 ticków, a `chance` od 0 do 1. Typ może mieć najwyżej 32 cele. Typ, który przekracza któreś z nich, nie zostanie zarejestrowany: `bad_argument`.
+
+### Gdy wtyczka nie jest wczytana {#while-the-plugin-isnt-loaded}
+
+Jeśli wtyczka z jakiegokolwiek powodu nie jest wczytana, zapisane byty jej typów pozostają w zapisie świata. Nie ma ich w samym świecie: gracze ich nie widzą, selektory ich nie znajdują, a limity mobów ich nie uwzględniają. Wracają razem z wtyczką, ze wszystkim, co miały.
+
+- **Pasażerowie:** to, co jechało na takim bycie, wraca na nim. Jeśli sam byt jechał na czymś innym, wraca obok.
+- **Zmienione typy:** każdy byt staje się tym, co wtyczka rejestruje wtedy pod jego identyfikatorem. Mob zachowuje zapisane zdrowie i atrybuty, a zwykły byt wszystkie swoje klucze. Byty o identyfikatorze, którego już nie rejestrujesz, pozostają w zapisie.
 
 Zobacz też [opis funkcji API dla bytów](api/entity.md).

@@ -145,7 +145,7 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## 自定义实体类型 {#custom-entity-types}
 
-插件[注册](registries.md)的实体类型由 `entity_spawn` 生成；如果它是 `summonable`，也可以由 `/summon` 生成。它的实体有位置、朝向、标签以及每个实体都有的其他内容，大小是该类型的大小，可以是 0 × 0。它会停在原处，除非该类型有 [`physics` 回调](registries.md#callbacks)，由该回调在每个游戏刻移动它。保存时，它会保留服务器不读取的每个键，比如插件自己的键。如果已保存实体的插件没有加载，它会在所在区块加载时被丢弃，就像原版丢弃它不认识类型的实体一样。
+插件[注册](registries.md)的实体类型由 `entity_spawn` 生成；如果它是 `summonable`，也可以由 `/summon` 生成。它的实体有位置、朝向、标签以及每个实体都有的其他内容，大小是该类型的大小，可以是 0 × 0。它会停在原处，除非该类型有 [`physics` 回调](registries.md#callbacks)，由该回调在每个游戏刻移动它。保存时，它会保留服务器不读取的每个键，比如插件自己的键。
 
 通过[重映射](raw-packets.md#registry-remapping)认识自定义类型的客户端会收到该类型。其他客户端在 `add_entity` 中收到原版 `template`，省略时则不会收到该实体。没有 `modded_clients` 时，`width`、`height` 和 `eye_height` 必须与模板一致，否则注册返回 `bad_argument`。模板范围内的 `data` 槽必须使用同索引的序列化器；超出模板的槽不会发送给原版客户端。存档保留自定义类型的 ID。
 
@@ -171,20 +171,70 @@ pub struct Brute {
 
 | `mob` 中的键 | 含义 |
 | --- | --- |
-| `base` | 作为基础的生物：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow` 或 `minecraft:pig`。 |
-| `attributes` | 各属性的基础值（默认与基础生物相同）。生物生成时生命值是满的。`minecraft:scale` 改变它的大小，原版客户端也会照此显示。基础生物没有的属性或超出范围的值会被拒绝。 |
+| `base` | 作为基础的生物：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow`、`minecraft:pig`，从 API 1.51 起还有 `minecraft:sheep`、`minecraft:chicken`、`minecraft:wolf`、`minecraft:creeper`、`minecraft:enderman` 或 `minecraft:iron_golem`。 |
+| `attributes` | 各属性的基础值（默认与基础生物相同）。生物生成时生命值是满的。`minecraft:scale` 改变它的大小，原版客户端也会照此显示。基础生物和 `goals` 中的 goal 都不提供的属性，或超出范围的值会被拒绝。 |
 | `experience` | 玩家杀死它时掉落的经验，最多 1,000,000（默认与基础生物相同）。 |
 | `name` | 客户端没有该类型的译名时显示的名称。 |
+| `goals` | 它的行为：`'base'`（默认）、`'none'` 或 [goal 列表](#goals-of-its-own)。 |
+| `sounds` | 它的声音：`ambient`、`hurt`、`death` 和 `step`，各为一个声音的 ID 或 `'none'`（默认与基础生物相同），以及 `ambient_interval`，即发出环境声后至少安静多少刻。不属于 `minecraft:` 的 ID，只有资源包中含有该声音的玩家才能听到。自 API 1.51 起可用。 |
 
-除 `mob` 外，这样的类型还可以有 `category`、`summonable`，以及与基础生物相同的 `template`、`width`、`height` 和 `eye_height`。使用其他键注册时（包括在 `mob` 中），返回 `bad_argument`。
+除 `mob` 外，这样的类型还可以有 `callbacks`（仅限 `interact`）、`category`、`summonable`，以及与基础生物相同的 `template`、`width`、`height` 和 `eye_height`。使用其他键注册时（包括在 `mob` 中），返回 `bad_argument`。
 
 - **它被当作什么：** 基础生物。铁傀儡会攻击以僵尸为基础的生物，被这种生物杀死的村民可能变成僵尸村民。它属于基础生物所在的每个实体类型标签，数据包还可以把它加入更多标签。
 - **选择器和谓词**按它自己的类型判断：`@e[type=zombie]` 不会选中以僵尸为基础的生物。
+- **goal、路径和 AI：**[`goal_add`、`goal_remove`、`goal_move`](providers.md#mob-goals)、[`path_malus_set`](providers.md#path-costs)，以及对 `"mob_ai"`、`"pathfinding"` 和 `"combat"` 的声明都接受它的 ID，但对 `"physics"` 的声明不接受。类型必须先注册，因此在插件中要把它的部分放在这些之前。对基础生物的更改不会影响它。
+- **玩家使用它时，**它的行为与基础生物相同，除非它的 [`interact` 回调](registries.md#callbacks)处理了这次使用。一次点击可能先为主手、再为副手调用它，因此请检查 `hand`。
 - **掉落物**来自战利品表 `<namespace>:entities/<path>`（如果插件或世界的数据包中有），否则来自基础生物的战利品表。
 - **它不会变成别的生物。** 水、细雪和闪电都不会把它变成其他生物，它不会召来增援，生成时也不会骑乘其他生物。它只与同类型的生物繁殖。
 - **生物上限**按它的 `category` 计算（默认与基础生物相同）。它不会自然生成。
 - **客户端**看到的是基础生物，除非通过重映射认识该类型。
 
+接受它的 ID 的调用和声明，以及它的 `interact` 回调，自 API 1.49 起可用。
+
 属性随每只生物一起保存，因此修改定义只影响之后生成的生物。
+
+### 自己的 goal {#goals-of-its-own}
+
+`goals` 可以列出原版的 goal。这样该生物只有列出的这些，没有基础生物的任何 goal：
+
+```calx
+@entity("brutes:bull")
+pub struct Bull {
+    pub mob: String = #"{base:'minecraft:cow',goals:[
+        {goal:'FloatGoal',priority:0},
+        {goal:'MeleeAttackGoal',priority:1,speed:1.5d},
+        {goal:'WaterAvoidingRandomStrollGoal',priority:5},
+        {goal:'HurtByTargetGoal',priority:1},
+        {goal:'NearestAttackableTargetGoal',priority:2}
+    ]}"#
+}
+```
+
+每个 goal 都有 0 到 1,000 的 `priority`（数值小的优先），以及下列键：
+
+| goal | 键及默认值 |
+| --- | --- |
+| `FloatGoal`、`RandomLookAroundGoal` | 无。没有 `FloatGoal` 的生物会下沉。 |
+| `WaterAvoidingRandomStrollGoal` | `speed` 1；`chance` 0.001，走向任意位置而不是陆地位置的概率 |
+| `LookAtPlayerGoal` | `distance` 8；`chance` 0.02 |
+| `PanicGoal` | `speed` 1.25 |
+| `MeleeAttackGoal` | `speed` 1；`follow_unseen` false。它会给生物 `minecraft:attack_damage`，基础生物没有时为 2。不能以苦力怕为基础，因为它的近战攻击不造成伤害。 |
+| `AvoidEntityGoal` | `target` `minecraft:player`；`distance` 6；`speed` 1；`near_speed` 1.2，7 格以内的速度 |
+| `TemptGoal` | `items`，原版生物会跟随或食用的物品标签，例如 `#minecraft:wolf_food`（基础生物是动物时，默认是它的食物）；`speed` 1.2。它会给生物 `minecraft:tempt_range`，基础生物没有时为 10。 |
+| `BreedGoal` | `speed` 1。仅限以牛、猪、羊、鸡或狼为基础。 |
+| `FollowParentGoal` | `speed` 1.1。仅限以牛、猪、羊、鸡或狼为基础。 |
+| `HurtByTargetGoal` | `alert` false，同类是否会一起参与 |
+| `NearestAttackableTargetGoal` | `target` `minecraft:player`；`interval` 10；`must_see` true |
+
+`target` 是 `minecraft:player` 或某种原版生物，绝不包括该生物自己的类型。速度是其移动速度的倍数，最大为 3。这些 goal 运行时不会调用你的插件，`goal_add`、`goal_remove` 和 `goal_move` 可以与它们一起使用，名称以此处为准。`goals` 自 API 1.50 起可用。
+
+限制：`distance` 为 1 到 64，`interval` 为 0 到 1,200 刻，`chance` 为 0 到 1，一个类型最多列出 32 个 goal。超出任何一项的类型都不会被注册，返回 `bad_argument`。
+
+### 插件未加载时 {#while-the-plugin-isnt-loaded}
+
+无论出于什么原因，只要你的插件没有加载，其类型的已保存实体就会留在世界存档中。它们不在世界里：玩家看不到，选择器找不到，生物上限也不会计入。插件恢复后，它们会带着原有的一切回来。
+
+- **骑乘：** 骑在这类实体上的实体会随它一起回来，仍骑在上面。如果这个实体自己骑着别的东西，它会回到那东西旁边。
+- **类型有变：** 每个实体都会成为你的插件届时以其 ID 注册的类型。生物保留已保存的生命值和属性，普通实体保留所有键。你不再注册的 ID，其实体会继续留在存档中。
 
 参考文档（英文）：[entity](../../../../../docs/plugins/api/entity.md)。
