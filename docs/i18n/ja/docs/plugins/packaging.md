@@ -120,6 +120,8 @@ Calcite は、すべてのパスが次の規則に従うパッケージだけを
 
 ## MCP で公開する {#publish-through-mcp}
 
+エージェントの接続、GitHub Actions からの公開、ストアの読み取りについては[プラグインストア API](store-api.md) を参照してください。
+
 ディレクトリにサインインしてクリエイターキーを発行します。HTTP クライアントは `POST /mcp` に Bearer トークンを送ります。stdio を使う場合は `calx build src/directory/agent.calx -o build/directory-agent` でエージェントをビルドし、MCP の完全な URL、キーファイルの絶対パス、専用の信頼できるバンドルディレクトリの絶対パスを指定します。ループバック以外では HTTPS を使います。
 
 `create_project` で非公開の下書きを作成し、編集やアップロードの前に `get_project` で現在のリビジョンを取得します。Base64 のアーカイブは `upload_release` で送ります。stdio の `upload_file` には `.calcite` のファイル名だけを指定します。MCP で送れるアーカイブは 50 MiB（52428800 バイト）までです。それより大きいものは Creator Studio からアップロードしてください。下書きはプラグイン ID を予約せず、署名済みの掲載情報も変更しません。

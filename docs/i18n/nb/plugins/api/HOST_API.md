@@ -133,3 +133,4 @@ Sidene beskriver ABI 1.61. Hosten har ennå ikke implementert alle funksjonene e
 23. [Last inn på nytt](../../docs/plugins/reloading.md)
 24. [Rettigheter og budsjetter](../../docs/plugins/capabilities-and-budgets.md)
 25. [Test en plugin](../../docs/plugins/testing.md)
+26. [API for pluginbutikken](../../docs/plugins/store-api.md)

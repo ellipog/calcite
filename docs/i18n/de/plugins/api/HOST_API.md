@@ -133,3 +133,4 @@ Diese Seiten beschreiben die ABI 1.61. Der Host implementiert noch nicht alle Fu
 23. [Plugins neu laden](../../docs/plugins/reloading.md)
 24. [Berechtigungen und Budgets](../../docs/plugins/capabilities-and-budgets.md)
 25. [Plugins testen](../../docs/plugins/testing.md)
+26. [API des Plugin-Stores](../../docs/plugins/store-api.md)

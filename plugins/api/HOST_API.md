@@ -133,3 +133,4 @@ The pages describe ABI 1.61. The host doesn't implement every function or fire e
 23. [Reloading](../../docs/plugins/reloading.md)
 24. [Capabilities and budgets](../../docs/plugins/capabilities-and-budgets.md)
 25. [Testing a plugin](../../docs/plugins/testing.md)
+26. [Plugin store API](../../docs/plugins/store-api.md)

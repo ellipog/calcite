@@ -120,6 +120,8 @@ Wtyczki natywne i WASM mogą korzystać ze zdarzenia `player_join` lub globalneg
 
 ## Publikowanie przez MCP {#publish-through-mcp}
 
+[API sklepu z wtyczkami](store-api.md) pokazuje, jak podłączyć agenta, publikować z GitHub Actions i odczytywać sklep.
+
 Zaloguj się na swoje konto w katalogu wtyczek i wygeneruj klucz twórcy. Klient HTTP przesyła go jako token typu Bearer w żądaniu `POST /mcp`. Jeśli korzystasz ze standardowego wejścia i wyjścia (stdio), skompiluj agenta poleceniem `calx build src/directory/agent.calx -o build/directory-agent`. Podaj agentowi pełny adres URL usługi MCP oraz bezwzględne ścieżki do pliku z kluczem i do osobnego, zaufanego katalogu z pakietami. Używaj HTTPS do wszystkich połączeń poza połączeniami przez lokalny interfejs zwrotny.
 
 Utwórz prywatną wersję roboczą za pomocą `create_project`. Przed edycją lub przesłaniem pliku odczytaj bieżącą rewizję za pomocą `get_project`. Aby przesłać archiwum zakodowane w Base64, użyj `upload_release`. W trybie stdio możesz też użyć `upload_file` i podać samą nazwę pliku `.calcite` bez ścieżki. Przez MCP można przesłać archiwum o rozmiarze do 50 MiB (52 428 800 bajtów). Większe archiwa prześlij w Creator Studio. Wersja robocza nie rezerwuje identyfikatora wtyczki ani nie zmienia podpisanego wpisu w katalogu.
