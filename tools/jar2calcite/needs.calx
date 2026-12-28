@@ -1,0 +1,147 @@
+module tools.jar2calcite.needs
+
+import tools.jar2calcite.classfile.{Member}
+import tools.jar2calcite.ir.{CallKind, Lambda}
+import tools.jar2calcite.program.{Program, Target, owner_of, shown}
+import tools.jar2calcite.versions.{has_exactly, open_game}
+
+// What a plugin needs and the library hasn't got, as a table for whoever works on the library: for each thing whether it
+// counts, and when the plugin gets to it. `--inspect PLUGIN.jar --table OUT.tsv` writes it, and over many plugins it says
+// what to mend first.
+//
+// A line has, with tabs between:
+//   WHEN   `start` where the plugin's `onLoad` or `onEnable` gets to it on the only way there is, or the setup of a class
+//          they touch. `maybe` where a call on the way can end up at several methods, or where a lambda is made at start
+//          that somebody runs then or later. `later` for the rest, such as what a command or an event leads to.
+//   WHOSE  `own` for the plugin's own code, `library` where only libraries packed in it need it.
+//   GAME   For something of Minecraft's: `there` if this version's jar has it by that name and type, and `unsure` if not,
+//          where Paper may have added it or an older version had it. `craft` for CraftBukkit's, which no jar here tells of,
+//          and `-` for all else.
+//   WHAT, and the method that needs it.
+
+/// What a plugin is started by, and its constructor and setup.
+const STARTS: [str; 6] = ["onLoad", "onEnable", "<init>", "<clinit>", "bootstrap", "createPlugin"]
+
+struct Walk {
+    /// By the number of a function, 0 for what's surely run at start, 1 for what may be, and 2 for the rest.
+    level: List<i32>
+    queue: List<usize> = []
+    /// The lambdas that were looked at for each level.
+    lambdas: List<Set<usize>> = [Set(), Set()]
+}
+
+impl Walk {
+    fn meets(mut self, function: usize, level: i32) {
+        if self.level[function] > level {
+            self.level[function] = level
+            self.queue.push(function)
+        }
+    }
+
+    fn meets_target(mut self, p: Program, t: Target, level: i32) {
+        match t {
+            Function(i) => self.meets(i, level),
+            Lambda(k) => {
+                let at = usize.wrap(level)
+                if self.lambdas[at].contains(k) { return }
+                self.lambdas[at].insert(k)
+                self.meets_lambda(p, p.lambdas[k].lambda, level)
+            },
+            _ => {},
+        }
+    }
+
+    // A lambda's code is a method of the class that makes it, or the method it names.
+    fn meets_lambda(mut self, p: Program, l: Lambda, level: i32) {
+        let how = match l.handle {
+            6 => CallKind.Static,
+            7 | 8 => CallKind.Special,
+            9 => CallKind.Interface,
+            _ => CallKind.Virtual,
+        }
+        self.meets_call(p, how, l.target, level)
+    }
+
+    fn meets_call(mut self, p: Program, how: CallKind, m: Member, level: i32) {
+        self.sets_up(p, m.owner, level)
+        if p.is_exact(how, m) {
+            self.meets_target(p, p.exact_target(m.owner, m.name, m.desc), level)
+        } else if let v = p.virtual_of(m) {
+            let (some_of, other) = p.chosen[v].copy()
+            let is_sure = some_of.len() == 1 and (match other { Nothing => true, _ => false })
+            for (t, _) in some_of { self.meets_target(p, t, if is_sure { level } else { level.max(1) }) }
+        }
+    }
+
+    // The first use of a class runs its setup.
+    fn sets_up(mut self, p: Program, class: String, level: i32) {
+        let id = p.class_ids.get(class) else return
+        var all = p.set_up_before(id)
+        all.push(id)
+        for c in all {
+            if let f = p.setup_of(c) { self.meets(f, level) }
+        }
+    }
+
+    fn goes_on(mut self, p: Program) {
+        while let i = self.queue.pop() {
+            let level = self.level[i]
+            for b in p.functions[i].body.blocks {
+                for s in b.stmts {
+                    match s.op {
+                        Call(how, m, _) => self.meets_call(p, how, m, level),
+                        GetStatic(m) => self.sets_up(p, m.owner, level),
+                        PutStatic(m, _) => self.sets_up(p, m.owner, level),
+                        New(class) => self.sets_up(p, class, level),
+                        // It may be run at once, as `forEach` does, or much later.
+                        MakeLambda(l, _) => self.meets_lambda(p, l, level.max(1)),
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The table for `missing`, which is what counts, of a program whose main classes are `mains`. `jar` is Minecraft's own.
+pub fn needs_of(p: mut Program, missing: SortedMap<String, String>, mains: List<String>, jar: String) -> String {
+    p.find_choices()
+    var walk = Walk { level: p.functions.map(|_| 2) }
+    for (i, f) in p.functions.enumerate() {
+        let class = p.files[f.class].name.copy()
+        let name = p.files[f.class].methods[f.method].name.copy()
+        // What it inherits is started too, as for a plugin whose main class only extends another.
+        let id = p.class_ids.get(class) ?? -1
+        if STARTS.any(|s| name == s) and mains.any(|m| m == class or is_below(p, m, id)) { walk.meets(i, 0) }
+    }
+    walk.goes_on(p)
+    // By its class and its name, as `places` has it.
+    var when: Map<String, i32> = Map()
+    for (i, f) in p.functions.enumerate() {
+        let at = shown("{p.files[f.class].name}.{p.files[f.class].methods[f.method].name}")
+        when.insert(at.copy(), (when.get(at) ?? 2).min(walk.level[i]))
+    }
+    var game = open_game(jar)
+    var out = String()
+    for (what, needed_by) in missing {
+        var level = 2
+        if let all = p.places.find(what) {
+            for place in all {
+                // `CLASS.method on a CLASS` for a call that only some objects can't answer.
+                let (method, _) = place.split_once(" on a ") ?? (place.copy(), String())
+                let (at, _) = method.split_once(":") ?? (method.copy(), String())
+                level = level.min(when.get(at) ?? 2)
+            }
+        }
+        let owner = owner_of(what)
+        let known = if owner.contains("net/minecraft/") { if has_exactly(mut game, what) { "there" } else { "unsure" } } else if owner.contains("org/bukkit/craftbukkit/") { "craft" } else { "-" }
+        let word = match level { 0 => "start", 1 => "maybe", _ => "later" }
+        out.push_str("{word}\t{if p.only_libraries.contains(what) { "library" } else { "own" }}\t{known}\t{what}\t{needed_by}\n")
+    }
+    return out
+}
+
+fn is_below(p: Program, main: String, id: i32) -> bool {
+    let of = p.class_ids.get(main) else return false
+    return id >= 0 and p.classes[usize.wrap(of)].above.contains(id)
+}
