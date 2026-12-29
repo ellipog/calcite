@@ -1630,6 +1630,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `vehicle` | [`handle:entity`](README.md#handles) | 否 | 被骑乘的实体。 |
 | `on` | `bool` | 否 | 是否为骑上。 |
 | `asked` | `bool` | 否 | 取消是否能够阻止。 |
+| `gone` | `nbt` | 否 | 所骑乘的对象已经不在时的信息，例如被移除的矿车。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
 
 ## vehicle_damage
 

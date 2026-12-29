@@ -1630,6 +1630,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `vehicle` | [`handle:entity`](README.md#handles) | いいえ | 乗られるもの。 |
 | `on` | `bool` | いいえ | 乗るときかどうか。 |
 | `asked` | `bool` | いいえ | キャンセルで止められるかどうか。 |
+| `gone` | `nbt` | いいえ | 乗っていたものがすでにない場合のその情報。取り除かれたトロッコなど。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
 
 ## vehicle_damage
 

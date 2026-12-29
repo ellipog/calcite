@@ -1630,6 +1630,7 @@ An entity or a player gets on another one, or off it. Cancelling prevents that w
 | `vehicle` | [`handle:entity`](README.md#handles) | no | What it rides. |
 | `on` | `bool` | no | Whether it gets on. |
 | `asked` | `bool` | no | Whether cancelling prevents it. |
+| `gone` | `nbt` | no | What it rode, where that has gone already, such as a minecart that was taken away. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Optional. |
 
 ## vehicle_damage
 

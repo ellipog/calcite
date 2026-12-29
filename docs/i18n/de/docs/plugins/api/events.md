@@ -1630,6 +1630,7 @@ Eine Entität oder ein Spieler steigt auf eine andere Entität auf oder davon ab
 | `vehicle` | [`handle:entity`](README.md#handles) | nein | Worauf er reitet. |
 | `on` | `bool` | nein | Ob er aufsteigt. |
 | `asked` | `bool` | nein | Ob ein Abbruch es verhindert. |
+| `gone` | `nbt` | nein | Worauf die Entität saß, falls es schon verschwunden ist, etwa eine entfernte Lore. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Optional. |
 
 ## vehicle_damage
 

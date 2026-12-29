@@ -1630,6 +1630,7 @@ Byt lub gracz wsiada na inny byt albo z niego zsiada. Anulowanie temu zapobiega,
 | `vehicle` | [`handle:entity`](README.md#handles) | nie | Na czym jedzie. |
 | `on` | `bool` | nie | Czy wsiada. |
 | `asked` | `bool` | nie | Czy anulowanie temu zapobiega. |
+| `gone` | `nbt` | nie | To, na czym siedział byt, jeśli już tego nie ma, na przykład usunięty wagonik. Lista złożonych tagów z uchwytami `entity` i `world` oraz z `body`, czyli zapisanymi danymi bytu z `id` i `UUID`. Opcjonalne. |
 
 ## vehicle_damage
 

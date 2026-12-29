@@ -1630,6 +1630,7 @@ Una entidad o un jugador se sube a otra entidad o se baja de ella. Cancelar lo i
 | `vehicle` | [`handle:entity`](README.md#handles) | no | Lo que monta. |
 | `on` | `bool` | no | Si se sube. |
 | `asked` | `bool` | no | Si cancelar lo impide. |
+| `gone` | `nbt` | no | Lo que montaba, si ya no está, como una vagoneta que se quitó. Una lista de compounds: los handles `entity` y `world`, y `body`, sus datos guardados con `id` y `UUID`. Opcional. |
 
 ## vehicle_damage
 

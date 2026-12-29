@@ -1630,6 +1630,7 @@ Uma entidade ou um jogador monta em outra entidade ou desmonta dela. Cancelar im
 | `vehicle` | [`handle:entity`](README.md#handles) | não | O que é montado. |
 | `on` | `bool` | não | Se está montando. |
 | `asked` | `bool` | não | Se cancelar impede isso. |
+| `gone` | `nbt` | não | O que era montado, se já não está lá, como um carrinho que foi removido. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Opcional. |
 
 ## vehicle_damage
 

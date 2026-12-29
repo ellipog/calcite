@@ -1630,6 +1630,7 @@ En entitet eller en spiller setter seg på en annen entitet, eller går av den. 
 | `vehicle` | [`handle:entity`](README.md#handles) | nei | Det den rir på. |
 | `on` | `bool` | nei | Om den setter seg på. |
 | `asked` | `bool` | nei | Om det kan hindres ved å avbryte. |
+| `gone` | `nbt` | nei | Det den satt på, hvis det er borte allerede, som en gruvevogn som ble fjernet. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
 
 ## vehicle_damage
 

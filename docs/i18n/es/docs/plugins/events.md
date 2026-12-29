@@ -613,7 +613,7 @@ Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos
 | `"entity_target"` | sí | `entity`, `target`*? |
 | `"entity_combust"` | sí | `entity`, `seconds`*, `by`?, `why`, `gone`? |
 | `"entity_interact"` | sí | `entity`, `world`, `pos`, `how` |
-| `"entity_mount"` | sí | `entity`, `vehicle`, `on`, `asked` |
+| `"entity_mount"` | sí | `entity`, `vehicle`, `on`, `asked`, `gone`? |
 | `"vehicle_damage"` | sí | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks`, `gone`? |
 | `"vehicle_move"` | no | `entity`, `world`, `from`, `to`, `from_yaw`, `from_pitch`, `yaw`, `pitch` |
 | `"hanging_break"` | sí | `entity`, `cause`, `by`?, `direct`?, `source`?, `item`, `gone`? |
