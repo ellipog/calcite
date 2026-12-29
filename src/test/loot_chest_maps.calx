@@ -1,0 +1,109 @@
+/// The world's maps are lent to the level while a player's opening or breaking of a container has its
+/// loot made (CAL-167, CAL-465), and all come back as they were: one map and several, for a chest
+/// opened, a chest whose loot table there isn't, a double chest, and a shulker box broken in creative.
+module test.loot_chest_maps
+
+import nbt.tag.{Tag}
+import protocol.wire.{Writer}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.players.{PlayerFiles}
+import storage.world.{gzipped}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, named, one_player, stopped, use_on}
+import world.maps.{MapData}
+import world.modes.{Difficulty, GameType}
+import world.pos.{BlockPos}
+
+fn color(i: i32) -> u8 { return u8.wrap(4 + i * 4) }
+
+fn whole(rig: mut Rig, count: i32, what: str) {
+    for i in 0..count {
+        let got = rig.server.map_colors_snapshot(i)
+        assert(got.len() == 16384, "{what}: map {i} of {count} is gone")
+        assert(got[0] == color(i) and got[16383] == color(i), "{what}: map {i} of {count} is another's")
+    }
+    assert(rig.server.map_colors_snapshot(count).is_empty(), "{what}: a map more than {count}")
+}
+
+// The block at 0, -60, 0 used, or broken, by the player, who's ticked after.
+fn does(rig: mut Rig, packet: own List<u8>) {
+    let net = rig.net
+    rig.clients[0].send(net, packet)
+    rig.settle()
+    rig.tick_n(2)
+}
+
+fn broken(pos: BlockPos, sequence: i32) -> List<u8> {
+    var w = Writer.new()
+    w.varint(0)
+    w.i64(pos.pack())
+    w.u8(1)
+    w.varint(sequence)
+    return named(String("player_action"), w)
+}
+
+fn with_maps(base: Vanilla, count: i32) {
+    let dir = temp_dir()!
+    let maps = join(dir.copy(), "data/minecraft/maps")
+    make_dir_all(maps.copy())!
+    for i in 0..count {
+        let sample = MapData { dimension: String("minecraft:overworld"), center_x: 0, center_z: 0, scale: 0, colors: [color(i); 16384] }
+        var root = JavaHashMap<String, Tag>()
+        root.insert(String("data"), sample.pack())
+        write(join(maps.copy(), "{i}.dat"), gzipped(Tag.Compound(root)))!
+    }
+    let (made, _) = one_player(base.copy(), RsaKey.generate(1024), "loot-chest-maps-{count}", String("A"), true)
+    var rig = made
+    var data = LevelData.new_world(String("maps"), GameType.Creative, Difficulty.Normal, false, DataPacks { enabled: [String("vanilla")], disabled: [] }, VANILLA_FEATURES)
+    data.time = i64(rig.game_time())
+    rig.server.set_level(some(data), String("maps"), String("calcite"))
+    rig.server.open_saving(PlayerFiles { folder: join(dir.copy(), "players") }, dir.copy())
+    for c in ["gamerule spawn_mobs false", "gamemode survival A", "tp A 0.5 -60 2.5 180 40"] { rig.console(String(c)) }
+    rig.accept_pending(0)
+    rig.tick_n(5)
+    whole(mut rig, count, "before")
+    let at = BlockPos { x: 0, y: -60, z: 0 }
+
+    rig.console("setblock 0 -60 0 chest\{LootTable:\"minecraft:chests/simple_dungeon\",LootTableSeed:5L\}")
+    does(mut rig, use_on(at, 1))
+    let made_loot = answer(mut rig, "data get block 0 -60 0")
+    assert(made_loot.contains("Items") and not made_loot.contains("LootTable"), "the chest's loot wasn't made: {made_loot}")
+    whole(mut rig, count, "a chest opened")
+
+    rig.console("setblock 0 -60 0 air")
+    rig.console("setblock 0 -60 0 chest\{LootTable:\"t:none\"\}")
+    does(mut rig, use_on(at, 2))
+    whole(mut rig, count, "a loot table there isn't")
+
+    rig.console("setblock 0 -60 0 chest[facing=south,type=right]\{LootTable:\"minecraft:chests/simple_dungeon\",LootTableSeed:6L\} strict")
+    rig.console("setblock 1 -60 0 chest[facing=south,type=left]\{LootTable:\"minecraft:chests/simple_dungeon\",LootTableSeed:7L\} strict")
+    does(mut rig, use_on(at, 3))
+    for x in 0..2 {
+        let half = answer(mut rig, "data get block {x} -60 0")
+        assert(not half.contains("LootTable"), "the double chest's half {x} wasn't made: {half}")
+    }
+    whole(mut rig, count, "a double chest opened")
+
+    rig.console("fill 0 -60 0 1 -60 0 air")
+    rig.console("setblock 0 -60 0 shulker_box\{LootTable:\"minecraft:chests/simple_dungeon\",LootTableSeed:8L\}")
+    rig.console("gamemode creative A")
+    rig.tick_n(2)
+    does(mut rig, broken(at, 4))
+    let gone = answer(mut rig, "execute if block 0 -60 0 air")
+    assert(gone.contains("passed"), "the shulker box wasn't broken: {gone}")
+    let dropped = answer(mut rig, "execute if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:shulker_box\"\}\}]")
+    assert(dropped.contains("passed"), "the shulker box didn't drop: {dropped}")
+    whole(mut rig, count, "a shulker box broken in creative")
+
+    stopped(mut rig)
+    match remove_dir_all(dir) { ok => {}, err(_) => {} }
+    println("ok with {count}")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    for count in [1, 3] { with_maps(v, count) }
+    println("ok")
+}
