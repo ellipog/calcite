@@ -235,9 +235,9 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## 临时盟友 {#temporary-allies}
 
-从 API 1.74 起，拥有 `world_write` 的插件可让所在区域的玩家与记分板上的队伍暂时结盟。例如，`ctx.player_set_ally_rule(player, "camp:visit", "keepers")` 可以让守卫放行访客。游戏在选择目标、横扫攻击等需要判断盟友的场合，会把该队伍的生物和盔甲架视为盟友。玩家的队伍、PvP 和直接伤害规则不变。若队伍不存在，规则要等到出现同名队伍后才生效。
+从 API 1.112 起，拥有 `world_write` 的插件可让所在区域的玩家与记分板上的队伍暂时结盟。例如，`ctx.player_set_ally_rule(player, "camp:visit", "keepers")` 可以让守卫放行访客。游戏在选择目标、横扫攻击等需要判断盟友的场合，会把该队伍的生物和盔甲架视为盟友。大多数正在追击该玩家的生物会放弃追击。玩家攻击它们时，它们不会还手。玩家的宠物不享有停战。玩家的队伍、PvP 和直接伤害规则不变。若队伍不存在，规则要等到出现同名队伍后才生效。
 
-键必须位于插件的命名空间内，最长 128 字节。复用键会替换规则。每名玩家的四个键由所有插件共享，添加第五个键会返回 `budget_exceeded`。`player_ally_rules(player)` 返回网络格式的 NBT 复合标签，包含本插件的键和队伍名称，也包括本次调用中待提交的更改。`player_remove_ally_rule(player, key)` 移除一条规则。调用失败时会丢弃本次更改。玩家断开连接、插件停止或重载、服务器重启时规则失效。
+键必须位于插件的命名空间内，最长 128 字节。复用键会替换规则。每名玩家同时最多有四条规则，由所有插件共享，添加第五条会返回 `budget_exceeded`。以后的版本可能会放宽。`player_ally_rules(player)` 以网络格式的 NBT 复合标签返回本插件的规则，例如 `{"camp:visit": {team: "keepers"}}`，也包括本次调用中待提交的更改。以后的版本可能会增加字段。`player_remove_ally_rule(player, key)` 移除一条规则。调用失败时会丢弃本次更改。玩家断开连接、插件停止或重载、服务器重启时规则失效。
 
 ## 标题、饥饿值与成书 {#titles-food-and-books}
 
