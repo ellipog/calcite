@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The world. |
-| `particle` | `bytes` | The particle as a nameless binary NBT compound: its `type` and options, as `/particle` reads them. |
+| `particle` | `bytes` | The particle as a nameless binary NBT compound: its `type` and options, as `/particle` reads them. From API 1.97 on, a vibration's `destination` can also be an entity. An older server refuses that with `bad_argument`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | The center. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | The spread along each axis. |
 | `speed` | `f32` | Their speed. |
