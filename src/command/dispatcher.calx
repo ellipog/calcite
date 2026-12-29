@@ -198,8 +198,9 @@ pub struct Node {
     pub parser: i32
     pub properties: List<u8>
     pub suggestions: CustomSuggestion?
-    pub utf16_len: usize = 0
     pub parent: usize = 0
+    pub indexed_valid: bool = true
+    pub indexed_len: usize = 0
     pub lit_children: List<usize> = List<usize>()
     pub arg_children: List<usize> = List<usize>()
     pub lit_table: List<usize> = List<usize>()
@@ -208,9 +209,7 @@ pub struct Node {
 impl Node {
     /// A literal named `name`.
     pub fn literal(name: str, executable: bool, level: i32) -> Node {
-        let s = String(name)
-        let ulen = s.utf16_len()
-        return Node { kind: Kind.Literal, name: s, children: [], executable: executable, level: level, redirect: none, parser: -1, properties: [], suggestions: none, utf16_len: ulen }
+        return Node { kind: Kind.Literal, name: String(name), children: [], executable: executable, level: level, redirect: none, parser: -1, properties: [], suggestions: none }
     }
 
     /// An argument named `name` of the type named `parser` in `command_argument_type`, such as
@@ -373,6 +372,7 @@ fn rebuild_lit_table(nodes: mut List<Node>, parent_idx: usize) {
 enum Relevant {
     Literal(usize)
     Args
+    UnindexedArgs
 }
 
 impl Tree {
@@ -426,9 +426,8 @@ impl Tree {
                 suggestions = some(CustomSuggestion { kind: kind_id, literals: literals })
             }
             let node_name = String(name[i])
-            let ulen = if is_lit { node_name.utf16_len() } else { 0usize }
             let par = if i > 0 { usize.wrap(parent[i]) } else { 0usize }
-            nodes.push(Node { kind: kind, name: node_name, children: [], executable: f & 4 != 0, level: i32.wrap((f >> 3) & 7), redirect: none, parser: parser, properties: properties, suggestions: suggestions, utf16_len: ulen, parent: par })
+            nodes.push(Node { kind: kind, name: node_name, children: [], executable: f & 4 != 0, level: i32.wrap((f >> 3) & 7), redirect: none, parser: parser, properties: properties, suggestions: suggestions, parent: par })
             if i > 0 {
                 nodes[par].children.push(i)
                 if is_lit {
@@ -439,6 +438,7 @@ impl Tree {
             }
         }
         for i in 0..NODES {
+            nodes[i].indexed_len = nodes[i].children.len()
             if nodes[i].lit_children.len() >= 8 {
                 rebuild_lit_table(mut nodes, i)
             }
@@ -452,33 +452,54 @@ impl Tree {
         return Tree { nodes: nodes }
     }
 
+    // Whether `node`'s pre-split literal/argument child index is still in sync with `children`.
+    // External callers may mutate `nodes[i].children` directly (`clear`, `pop`, `retain`, etc.);
+    // once out of sync, `relevant` and `literal_under` fall back to scanning `children` directly.
+    fn node_indexed(self, node: usize) -> bool {
+        return self.nodes[node].indexed_valid and self.nodes[node].indexed_len == self.nodes[node].children.len()
+    }
+
     /// `node`, added under `parent` after its other children, at its place in the tree.
     pub fn add(mut self, parent: usize, node: own Node) -> usize {
         var added = node
         added.parent = parent
+        if not added.children.is_empty() {
+            added.indexed_valid = false
+        }
         let is_lit = match added.kind { Kind.Literal => true, _ => false }
         let is_arg = match added.kind { Kind.Argument(_) => true, _ => false }
-        if is_lit and added.utf16_len == 0 and not added.name.is_empty() {
-            added.utf16_len = added.name.utf16_len()
-        }
         self.nodes.push(added)
         let at = self.nodes.len() - 1
+        let synced = self.nodes[parent].indexed_valid and self.nodes[parent].indexed_len == self.nodes[parent].children.len()
         self.nodes[parent].children.push(at)
-        if is_lit {
-            self.nodes[parent].lit_children.push(at)
-            if self.nodes[parent].lit_children.len() >= 8 {
-                rebuild_lit_table(mut self.nodes, parent)
+        if synced {
+            self.nodes[parent].indexed_len += 1
+            if is_lit {
+                self.nodes[parent].lit_children.push(at)
+                if self.nodes[parent].lit_children.len() >= 8 {
+                    rebuild_lit_table(mut self.nodes, parent)
+                }
+            } else if is_arg {
+                self.nodes[parent].arg_children.push(at)
             }
-        } else if is_arg {
-            self.nodes[parent].arg_children.push(at)
+        } else {
+            self.nodes[parent].indexed_valid = false
         }
         return at
     }
 
     /// The literal named `name` among `node`'s children, if there is one.
     pub fn literal_under(self, node: usize, name: str) -> usize? {
-        for c in self.nodes[node].lit_children {
-            if self.nodes[c].name == name {
+        if self.node_indexed(node) {
+            for c in self.nodes[node].lit_children {
+                if self.nodes[c].name == name {
+                    return some(c)
+                }
+            }
+            return none
+        }
+        for c in self.nodes[node].children {
+            if self.is_literal(c, name) {
                 return some(c)
             }
         }
@@ -488,6 +509,7 @@ impl Tree {
     /// Takes the literal named `name` out of `node`'s children. It stays in the list, where
     /// nothing reaches it.
     pub fn unlink(mut self, node: usize, name: str) {
+        let synced = self.nodes[node].indexed_valid and self.nodes[node].indexed_len == self.nodes[node].children.len()
         var kept = List<usize>()
         for c in self.nodes[node].children {
             if not self.is_literal(c, name) {
@@ -495,14 +517,19 @@ impl Tree {
             }
         }
         self.nodes[node].children = kept
-        var kept_lits = List<usize>()
-        for c in self.nodes[node].lit_children {
-            if self.nodes[c].name != name {
-                kept_lits.push(c)
+        if synced {
+            var kept_lits = List<usize>()
+            for c in self.nodes[node].lit_children {
+                if self.nodes[c].name != name {
+                    kept_lits.push(c)
+                }
             }
+            self.nodes[node].lit_children = kept_lits
+            self.nodes[node].indexed_len = self.nodes[node].children.len()
+            rebuild_lit_table(mut self.nodes, node)
+        } else {
+            self.nodes[node].indexed_valid = false
         }
-        self.nodes[node].lit_children = kept_lits
-        rebuild_lit_table(mut self.nodes, node)
     }
 
     // Whether node `at` is the literal `name`.
@@ -514,8 +541,39 @@ impl Tree {
     }
 
     /// Zero-alloc `getRelevantNodes`: where `node` has literals, returns `Relevant.Literal(c)`
-    /// for the matched literal child without allocating a `String` or `List`, else `Relevant.Args`.
+    /// for the matched literal child without allocating a `String` or `List`, else `Relevant.Args`
+    /// (or `Relevant.UnindexedArgs` if `children` was mutated directly outside `Tree.add`/`unlink`).
     fn relevant(self, node: usize, r: Reader) -> Relevant {
+        if not self.node_indexed(node) {
+            var has_lit = false
+            for c in self.nodes[node].children {
+                if let Kind.Literal = self.nodes[c].kind {
+                    has_lit = true
+                    break
+                }
+            }
+            if has_lit {
+                var word_end = r.at
+                let n = r.len()
+                if r.ascii {
+                    while word_end < n and r.text.value.byte_at(word_end) != 32u8 {
+                        word_end += 1
+                    }
+                } else {
+                    while word_end < n and r.unit_at(word_end) != ' ' {
+                        word_end += 1
+                    }
+                }
+                for c in self.nodes[node].children {
+                    if let Kind.Literal = self.nodes[c].kind {
+                        if r.eq_str(r.at, word_end, self.nodes[c].name) {
+                            return Relevant.Literal(c)
+                        }
+                    }
+                }
+            }
+            return Relevant.UnindexedArgs
+        }
         if self.nodes[node].lit_children.is_empty() {
             return Relevant.Args
         }
@@ -560,7 +618,17 @@ impl Tree {
         var at = node
         while at != 0 {
             names.push(self.nodes[at].name.copy())
-            at = self.nodes[at].parent
+            var next = self.nodes[at].parent
+            if not self.nodes[next].children.contains(at) {
+                next = 0
+                for i in 0..self.nodes.len() {
+                    if self.nodes[i].children.contains(at) {
+                        next = i
+                        break
+                    }
+                }
+            }
+            at = next
         }
         var out = String()
         var i = names.len()
@@ -2130,6 +2198,7 @@ fn parse_nodes(t: Tree, from: usize, r: mut Reader, begun: own Context, level: i
         let rel = t.relevant(node, r)
         var single_child: usize? = none
         var multi_count: usize = 0
+        var unindexed = false
         match rel {
             Relevant.Literal(c) => {
                 if t.nodes[c].level <= level {
@@ -2143,6 +2212,19 @@ fn parse_nodes(t: Tree, from: usize, r: mut Reader, begun: own Context, level: i
                             single_child = some(c)
                         }
                         multi_count += 1
+                    }
+                }
+            },
+            Relevant.UnindexedArgs => {
+                unindexed = true
+                for c in t.nodes[node].children {
+                    if let Kind.Argument(_) = t.nodes[c].kind {
+                        if t.nodes[c].level <= level {
+                            if single_child == none {
+                                single_child = some(c)
+                            }
+                            multi_count += 1
+                        }
                     }
                 }
             },
@@ -2205,9 +2287,19 @@ fn parse_nodes(t: Tree, from: usize, r: mut Reader, begun: own Context, level: i
         var potentials = List<Found>()
         var usable = List<usize>()
         usable.reserve(multi_count)
-        for c in t.nodes[node].arg_children {
-            if t.nodes[c].level <= level {
-                usable.push(c)
+        if unindexed {
+            for c in t.nodes[node].children {
+                if let Kind.Argument(_) = t.nodes[c].kind {
+                    if t.nodes[c].level <= level {
+                        usable.push(c)
+                    }
+                }
+            }
+        } else {
+            for c in t.nodes[node].arg_children {
+                if t.nodes[c].level <= level {
+                    usable.push(c)
+                }
             }
         }
         var onward: (usize, Context)? = none
@@ -2288,7 +2380,11 @@ fn read_node(t: Tree, at: usize, r: mut Reader, context: mut Context, level: i32
     match t.nodes[at].kind {
         Kind.Literal => {
             // `relevant` only gives a literal its own word, which reads.
-            r.at += t.nodes[at].utf16_len
+            if r.ascii {
+                r.at += t.nodes[at].name.len()
+            } else {
+                r.at += t.nodes[at].name.utf16_len()
+            }
         },
         Kind.Argument(reads) => {
             let value = try read_argument(reads, mut r, level, types, t.resources, t.items, t.blocks, t.loot, t.features, t.validating)
