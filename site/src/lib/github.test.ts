@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { countNumbers, modelBands, modelName, modelsIn, readCounted, readPull, readRun, type Counted, type GithubNumbers } from './github';
+import { countNumbers, modelBands, modelName, modelsIn, pullsWith, readCounted, readPull, readRun, sameModel, type Counted, type GithubNumbers } from './github';
 import { catchUp, githubNumbers, isKey, listen, merged, take, tell } from './github-live';
 import { LOCALES } from './i18n/config';
 import { getGithubDict } from './i18n/github';
@@ -92,7 +92,7 @@ test("reads GitHub's own pull requests and runs", () => {
 
 test('puts newer ones in, and leaves out what the sums hold already', () => {
 	const c = readCounted(file) as Counted;
-	const pull = (number: number, day: string) => ({ pull: { number, opened: at(day), merged: at(day), login: '', id: 0, models: [] } });
+	const pull = (number: number, day: string) => ({ pull: { number, opened: at(day), merged: at(day), login: '', id: 0, models: [], title: '' } });
 	assert.deepEqual(merged(c, [pull(10, '2026-12-28T12:00:00Z'), pull(12, '2026-12-29T12:00:00Z'), pull(1, '2026-11-20T12:00:00Z')]).pulls.map((p) => p.number), [10, 11, 12]);
 });
 
@@ -149,6 +149,20 @@ test('counts what the webhook says and what was missed, and tells the open pages
 	}
 });
 
+test('counts a model once, however it is named', () => {
+	assert.equal(sameModel('gemini-4-neon-high'), 'gemini-neon');
+	assert.equal(sameModel('gemini-4-helium'), 'gemini-helium');
+	for (const id of ['gpt-6-3-astra', 'gemini-neon', 'gemini-3-5-pro', 'high', 'none']) assert.equal(sameModel(id), id);
+	assert.deepEqual(readPull(pullOf(1, '2026-12-29T10:00:00Z', 'AI-Models: Gemini Neon, gemini-4-neon-high, gpt-5.4'))?.models, ['gemini-neon', 'gpt-5-4']);
+	const c = readCounted({
+		...file,
+		before: { ...file.before, models: [{ day: '2026-11-20', models: { 'gemini-neon': 1.5, 'gemini-4-neon': 1 } }] },
+		pulls: [[10, at('2026-12-28T10:00:00Z'), at('2026-12-28T10:30:00Z'), '', 0, ['gemini-helium', 'gemini-4-helium']]],
+	});
+	assert.deepEqual(c?.before.models[0].models, { 'gemini-neon': 2.5 });
+	assert.deepEqual(c?.pulls[0].models, ['gemini-helium']);
+});
+
 test('names a model from its id', () => {
 	assert.equal(modelName('claude-opus-5-6'), 'Claude Opus 5.6');
 	assert.equal(modelName('gpt-6-3-astra'), 'GPT 6.3 Astra');
@@ -167,6 +181,11 @@ test('fills every day, with the least used models together', () => {
 	assert.ok(Math.abs(shares[0][2] - 0.2) < 1e-9);
 	assert.deepEqual(shares[1], [1, 0, 0]);
 	assert.deepEqual(modelBands(days, 3).bands, ['b', 'a', 'c', 'd']);
+	const also = modelBands(days, 1, 'd');
+	assert.deepEqual(also.bands, ['b', 'd', null], 'a picked one has its own band');
+	assert.ok(Math.abs(also.shares[0][1] - 0.1) < 1e-9);
+	assert.deepEqual(modelBands(days, 2, 'b').bands, ['b', 'a', null]);
+	assert.deepEqual(modelBands(days, 2, 'gone').bands, ['b', 'a', null]);
 });
 
 test('every language has the same text, with the same values in it', () => {
@@ -181,4 +200,20 @@ test('every language has the same text, with the same values in it', () => {
 			assert.deepEqual(fields(t), fields(english[i]), `${locale}: ${t}`);
 		});
 	}
+});
+
+test("lists a model's pull requests, newest first", () => {
+	const now = at('2026-12-29T12:00:00Z');
+	const c = readCounted({
+		...file,
+		pulls: [
+			[9, at('2026-11-28T10:00:00Z'), at('2026-11-28T10:30:00Z'), 'someone', 1, ['b'], 'Too old'],
+			...file.pulls,
+			[12, at('2026-12-29T09:00:00Z'), at('2026-12-29T10:00:00Z'), 'someone', 1, ['b'], 'Say "hi"'],
+		],
+	}) as Counted;
+	assert.deepEqual(pullsWith(c.pulls, 'b', 1, now), { total: 2, pulls: [{ number: 12, title: 'Say "hi"', login: 'someone', merged: at('2026-12-29T10:00:00Z') }] });
+	assert.deepEqual(pullsWith(c.pulls, 'b', 9, now).pulls.map((p) => [p.number, p.title]), [[12, 'Say "hi"'], [10, '']]);
+	assert.deepEqual(countNumbers(c, now).named, { a: 1, b: 2 });
+	assert.equal(readPull({ ...pullOf(1, '2026-12-29T10:00:00Z'), title: 'Add it' })?.title, 'Add it');
 });
