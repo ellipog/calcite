@@ -38,7 +38,7 @@ import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, FRAME_DIRECTION_CLO
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
-import plugin.abi_v1.{EVENT_JUKEBOX_PLAYLIST_ADVANCE}
+import plugin.abi_v1.{EVENT_JUKEBOX_PLAYLIST_ADVANCE, EVENT_PHANTOM_SPAWN}
 import plugin.abi_v1.{PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_4}
 import plugin.abi_v1.{EVENT_BLOCK_PHYSICS, EVENT_BLOCK_PLACE, EVENT_BREW, EVENT_BREW_START, EVENT_ITEM_CONSUMED, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TELEPORT, EVENT_PLAYER_USE_ITEM, EVENT_REDSTONE_CHANGE}
 import plugin.abi_v1.{CAP_RESERVED_LOOT, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_OPEN, EVENT_ENTITY_REMOVE}
@@ -69,8 +69,7 @@ import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATUR
 import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, CAP_MODERATION, PROVIDER_MOB_AI}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
 import plugin.abi_v1.{CALL_KIND_LIVE, CAP_LIVE, CAP_MODDED_CLIENTS, FEATURE_LIVE, LIVE_CALL_START, REGISTRY_RECIPE_SERIALIZER}
-import plugin.abi_v1.{EVENT_ENTITY_LAND}
-import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_WORLD_WRITE, EVENT_WORLD_RESTORE_RESULT}
+import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_WORLD_WRITE, EVENT_PLAYER_TELEPORT_RESULT, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{EVENT_GAME_RULE_CHANGE, EVENT_WORLD_STATE_CHANGE}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
@@ -4311,6 +4310,18 @@ fn target_of_task(follows: Follows) -> Target? {
     }
 }
 
+/// A teleport waiting on the barrier or its destination chunks.
+pub struct Trip {
+    pub owner: usize
+    pub epoch: u64
+    pub player: u64
+    pub to: Location
+    pub request: i64
+    /// Tries that found a chunk missing, and those that found no free terrain ticket to ask with.
+    pub waited: u32 = 0
+    pub crowded: u32 = 0
+}
+
 /// The plugins, loaded or not, and everything else the host keeps about them.
 @handle
 pub struct PluginHost {
@@ -4446,6 +4457,12 @@ pub struct PluginHost {
     pub ready_restores: List<(usize, u64, RestoreRequest)> = []
     pub restore_results: List<(usize, u64, List<u8>, u32?)> = []
     pub restores_in_hand: usize = 0
+    // One place per accepted trip, including when it is in progress or a
+    // priority has yet to hear its result. A handler may queue another.
+    pub trips: List<Trip> = []
+    pub trip_results: List<(usize, u64, List<u8>, u32?)> = []
+    pub trip_count: usize = 0
+    trip_serial: i64 = 0
     // Each world's guards and who watches its changes, by plugin and world: what of it, and the
     // first change not read yet. `protection` counts how often any of it changed, and `protected` has
     // that count as each world's last did.
@@ -4613,6 +4630,8 @@ fn seal_safe_event(event: u32) -> bool {
         EVENT_PLAYER_INTERACT_BLOCK | EVENT_PLAYER_ATTACK_BLOCK | EVENT_PLAYER_INTERACT_ENTITY | EVENT_VIRTUAL_INTERACT | EVENT_PLAYER_SWING | EVENT_PLAYER_SIGN_COMMAND | EVENT_PLAYER_SLOT_CHANGE => true,
         EVENT_PLAYER_USE_ITEM | EVENT_PLAYER_CRAFTED | EVENT_PLAYER_BREAK_RESULT | EVENT_PLAYER_EFFECT_REMOVED | EVENT_PLAYER_LEVEL_CHANGE => true,
         EVENT_BLOCK_PLACE | EVENT_PISTON_MOVE | EVENT_BREW | EVENT_BREW_START | EVENT_JUKEBOX_PLAYLIST_ADVANCE => true,
+        // Insomnia runs at the end of the chunk tick, before any split entity turns.
+        EVENT_PHANTOM_SPAWN => true,
         EVENT_ITEM_DROP | EVENT_ITEM_PICKUP | EVENT_ITEM_PICKUP_COMMITTED | EVENT_ITEM_CONSUMED => true,
         EVENT_INVENTORY_CLICK | EVENT_CRAFT_ITEM | EVENT_RECIPE_BOOK_PLACE => true,
         // Asked for a click or a name typed, or between ticks after a reload.
@@ -4621,7 +4640,7 @@ fn seal_safe_event(event: u32) -> bool {
         EVENT_TICK_START | EVENT_TICK_END | EVENT_EXPERIENCE_ORB_RULES => true,
         // What went as entities ticked is told once they have (CAL-2896).
         EVENT_ENTITY_REMOVE => true,
-        EVENT_WEATHER_CHANGE | EVENT_DATAPACK_RELOAD | EVENT_SERVER_STARTED | EVENT_SERVER_STOPPING | EVENT_AUTOSAVE | EVENT_PLUGIN_ENABLED | EVENT_PLUGIN_DISABLED | EVENT_WORLD_RESTORE_RESULT => true,
+        EVENT_WEATHER_CHANGE | EVENT_DATAPACK_RELOAD | EVENT_SERVER_STARTED | EVENT_SERVER_STOPPING | EVENT_AUTOSAVE | EVENT_PLUGIN_ENABLED | EVENT_PLUGIN_DISABLED | EVENT_PLAYER_TELEPORT_RESULT | EVENT_WORLD_RESTORE_RESULT => true,
         EVENT_WORLD_STATE_CHANGE | EVENT_GAME_RULE_CHANGE => true,
         _ => false,
     }
@@ -5246,6 +5265,7 @@ impl PluginHost {
             }
             self.fold_carried(id)
             self.load_order.push(id.copy())
+            if let s = mut self.services { s.value.plugin_started(id, p.manifest.version) }
         } else {
             p.guard.disable()
             self.drop_services(id)
@@ -6980,6 +7000,16 @@ impl PluginHost {
                     self.batch_serial += 4096
                 }
             }
+        if (fired_in == SCOPE_REGION or whole) and self.hooks.has(EVENT_PLAYER_TELEPORT_RESULT) and kind != CALL_KIND_PROVIDER and
+            not self.bindings.lent and not self.bindings.serving and self.bindings.subject == none and
+            self.trip_owner_live(i, self.plugins[i].reload_epoch) {
+            // Reserve a range even if this call fails. Neither a rollback
+            // nor a different region can issue the same number again.
+            if self.trip_serial <= 9223372036854775551 {
+                self.bindings.travelling = some((id.copy(), 256usize.saturating_sub(self.trip_count), self.trip_serial + 1, self.trips_by_player()))
+                self.trip_serial += 256
+            } else { self.bindings.travelling = some((id.copy(), 0, 0, [])) }
+        }
         // A restore needs its result event to say how it went (CAL-2537). With 256 waiting, those
         // this tick runs and results not yet told among them, a call has no room, and fails with
         // `budget_exceeded`.
@@ -7048,6 +7078,7 @@ impl PluginHost {
         self.bindings.mining = none
         self.bindings.batch_mining = none
         self.bindings.restoring = none
+        self.bindings.travelling = none
         if let start = since {
             let (wall, held) = self.held_since(start, out.nanos)
             self.note_held(i, handler, wall, held)
@@ -7093,6 +7124,12 @@ impl PluginHost {
                 self.batch_mines.push(i, self.plugins[i].reload_epoch, request, self.permission_tick)
             }
             self.keep_protection(id, out.effects)
+            if not out.effects.trips.is_empty() and out.effects.replies.position(|r| r.1) == none {
+                for (player, to, number) in out.effects.trips {
+                    self.trips.push(Trip { owner: i, epoch: self.plugins[i].reload_epoch, player: player, to: to, request: number })
+                    self.trip_count += 1
+                }
+            }
             for request in out.effects.restores {
                 self.restores.push((i, self.plugins[i].reload_epoch, request.copy()))
             }
@@ -7513,6 +7550,18 @@ impl PluginHost {
         if let Backend.Native(lib) = mut self.plugins[i].backend { lib.swap_lent(mut self.bindings) }
     }
 
+    fn trips_by_player(self) -> List<(u64, usize)> {
+        var out = List<(u64, usize)>()
+        for trip in self.trips {
+            if let at = out.position(|w| w.0 == trip.player) { out[at] = (trip.player, out[at].1 + 1) } else { out.push((trip.player, 1)) }
+        }
+        return out
+    }
+
+    pub fn trip_owner_live(self, owner: usize, epoch: u64) -> bool {
+        return self.can_charge_travel(owner, epoch) and self.subscribed_to(owner, EVENT_PLAYER_TELEPORT_RESULT)
+    }
+
     pub fn can_charge_travel(self, owner: usize, epoch: u64) -> bool {
         return owner < self.plugins.len() and self.plugins[owner].reload_epoch == epoch and
             self.calls_run(owner) and not self.plugins[owner].guard.disabled and
@@ -7834,17 +7883,17 @@ impl PluginHost {
         return out
     }
 
-    /// Types whose landing a plugin can decide in the middle of a turn.
-    /// Keep all other types eligible for worker turns.
-    pub fn landing_types(self) -> KindSet {
-        let at = usize(EVENT_ENTITY_LAND)
+    /// The types whose `event` a plugin can decide in the middle of a turn, such as `EVENT_ENTITY_LAND`.
+    /// All other types stay eligible for worker turns.
+    pub fn turn_types(self, event: u32) -> KindSet {
+        let at = usize(event)
         var kinds = KindSet()
         if at >= self.events.len() { return kinds }
         for (plugin, mask) in self.events[at] {
             if not self.calls_run(plugin) { continue }
             for priority in 0..=PRIORITY_OBSERVE {
                 if mask & (1u32 << priority) == 0 { continue }
-                let wanted = self.plugins[plugin].wanted_by(EVENT_ENTITY_LAND, priority) else return KindSet.all()
+                let wanted = self.plugins[plugin].wanted_by(event, priority) else return KindSet.all()
                 kinds.join(wanted)
             }
         }
@@ -9035,6 +9084,7 @@ impl PluginHost {
                 self.drain_logs(mut p)
                 self.plugins.insert(i, p)
                 if final_stop {
+                    if let s = mut self.services { s.value.plugin_stopped(id) }
                     self.queue_change(i, PluginChange.Unload)
                     self.publish_changes(true, some(i))
                 }
@@ -9159,6 +9209,10 @@ impl PluginHost {
         // failed to open. In that case the link alone reports a live server.
         let live = tape.allows_live_services() and not self.settings.terrain_inputs
         var services = ServiceHost.new(self.settings.universe.copy(), self.settings.dir.copy(), 0, replay, Snapshot {}, live_services: live)
+        // Plugins on another runtime may have started before the first built-in runtime.
+        for p in self.plugins {
+            if p.enabled { services.plugin_started(p.manifest.id, p.manifest.version) }
+        }
         services.use_recovered_data(self.settings.recovered_data.copy())
         if self.settings.require_trusted { services.permissions.keep_from_untrusted() }
         if let kept = self.idle.take() { services.store = kept }
@@ -11883,6 +11937,7 @@ impl PluginHost {
         if let Backend.Native(lib) = mut old.backend { _ = lib.update_batch(0, MineUpdate.Clear) }
         self.retire(old.backend)
         self.plugins.insert(i, fresh)
+        if let s = mut self.services { s.value.plugin_started(id, self.plugins[i].manifest.version) }
         self.reserve_loot(some(i))
         // The events the old version heard and the new one doesn't go as if no plugin heard them,
         // and the ones it adds are heard.

@@ -541,6 +541,22 @@ Por que um jogador se moveu. Hoje `player_move_block` só informa `walk`.
 | `vehicle` | 2 | Um veículo em que o jogador está montado. |
 | `pushed` | 3 | Empurrado por uma entidade, um pistão ou pela água. |
 
+### TeleportRelative
+
+Quais partes do teletransporte são relativas no início do evento. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `x` | 1 | Mover em relação à coordenada X atual do jogador. |
+| `y` | 2 | Mover em relação à coordenada Y atual do jogador. |
+| `z` | 4 | Mover em relação à coordenada Z atual do jogador. |
+| `yaw` | 8 | Girar em relação à orientação horizontal atual do jogador. |
+| `pitch` | 16 | Girar em relação à inclinação vertical atual do jogador. |
+| `velocity_x` | 32 | Manter a velocidade no eixo X. |
+| `velocity_y` | 64 | Manter a velocidade no eixo Y. |
+| `velocity_z` | 128 | Manter a velocidade no eixo Z. |
+| `rotate_velocity` | 256 | Antes de manter os componentes da velocidade, girar o vetor de acordo com a mudança dos ângulos horizontal e vertical. |
+
 ### TeleportCause
 
 Por que um jogador é teletransportado fora do renascimento.
@@ -996,7 +1012,7 @@ Onde uma entidade tem uma pilha.
 | `head` | 5 | Sua cabeça. |
 | `body` | 6 | Seu corpo, como a armadura de um cavalo. |
 | `saddle` | 7 | Sua sela. |
-| `item` | 8 | A pilha que uma entidade de item é, ou o primeiro `item` no `data` de um dos tipos do plugin. |
+| `item` | 8 | Um item solto, o item de um mostrador ou de uma moldura, a pilha recolhida de uma flecha ou de um tridente, a de uma bola de fogo pequena ou grande ou o primeiro campo `item` de um tipo do plugin. Antes de 1.93, só o item solto e o tipo do plugin: os demais davam `bad_argument`. |
 
 ### LiveActKind
 
@@ -1085,6 +1101,21 @@ A situação da invasão de um invasor.
 | `victory` | 2 | Os jogadores venceram. |
 | `loss` | 3 | Os invasores venceram. |
 | `stopped` | 4 | Cancelada. |
+
+### QuitCause
+
+Por que um jogador saiu.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `disconnected` | 0 | A outra ponta fechou a conexão ou a causa exata é desconhecida. |
+| `kicked` | 1 | Uma expulsão, um banimento ou a remoção da lista de jogadores permitidos encerrou a sessão. |
+| `timed_out` | 2 | O prazo de leitura ou de resposta ao keep-alive expirou. |
+| `fault` | 3 | Houve uma falha ao ler, processar ou codificar um pacote. |
+| `server` | 4 | O servidor encerrou a sessão por outro motivo, como o envio de mensagens demais. |
+| `transferred` | 5 | O gateway liberou o jogador para outro servidor. |
+| `replaced` | 6 | A mesma conta entrou de novo, aqui ou em outro servidor da rede. |
+| `idle` | 7 | O jogador ficou inativo por mais tempo do que o servidor permite. |
 
 ## Layouts {#layouts}
 

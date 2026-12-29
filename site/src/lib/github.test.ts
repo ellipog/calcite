@@ -1,53 +1,149 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { githubNumbers, modelBands, modelName, readNumbers, type GithubNumbers } from './github';
+import { countNumbers, modelBands, modelName, modelsIn, readCounted, readPull, readRun, type Counted, type GithubNumbers } from './github';
+import { catchUp, githubNumbers, isKey, listen, merged, take, tell } from './github-live';
 import { LOCALES } from './i18n/config';
 import { getGithubDict } from './i18n/github';
 
+const at = (iso: string) => Date.parse(iso) / 1000;
 const file = {
-	updated: '2026-12-29',
-	first: '2026-12-02',
-	merged: 1944,
-	week: { merged: 757, minutes: 43 },
-	ci: { passed: 1027, failed: 114, minutes: 14, slow: 42 },
-	days: [{ day: '2026-12-28', merged: 132 }],
-	speed: [{ day: '2026-12-28', merge: 66, ci: 13 }],
-	hours: Array.from({ length: 168 }, () => 1),
-	models: [{ day: '2026-12-28', models: { 'gpt-6-3-astra': 3, none: 1 } }],
-	people: [{ login: 'someone', id: 1, merged: 2 }],
+	counted: at('2026-12-29T00:25:00Z'),
+	first: '2026-11-20',
+	before: { merged: 100, people: [{ login: 'someone', id: 1, merged: 90 }], models: [{ day: '2026-11-20', models: { none: 2.5 } }] },
+	pulls: [
+		[10, at('2026-12-28T10:00:00Z'), at('2026-12-28T10:30:00Z'), 'someone', 1, ['a', 'b']],
+		[11, at('2026-12-28T10:00:00Z'), at('2026-12-28T11:00:00Z'), '', 0, []],
+	],
+	runs: [
+		[1, at('2026-12-28T10:00:00Z'), 1, 12],
+		[2, at('2026-12-28T10:00:00Z'), 1, 1],
+		[3, at('2026-12-28T10:00:00Z'), 0, 40],
+	],
 };
+const pullOf = (number: number, mergedAt: string | null, body = 'AI-Models: b') => ({
+	number,
+	created_at: '2026-12-29T09:00:00Z',
+	merged_at: mergedAt,
+	updated_at: mergedAt,
+	body,
+	user: { login: 'newcomer', id: 2, type: 'User' },
+});
+const runOf = (id: number, conclusion = 'success') => ({
+	id,
+	path: '.github/workflows/rig.yml',
+	event: 'pull_request',
+	status: 'completed',
+	conclusion,
+	created_at: '2026-12-29T09:00:00Z',
+	run_started_at: '2026-12-29T09:00:00Z',
+	updated_at: '2026-12-29T09:20:30Z',
+});
 
-test('reads the numbers, and nothing when a part is missing or wrong', () => {
-	assert.deepEqual(readNumbers(file), file);
+test('reads the list, and nothing when a part is missing or wrong', () => {
+	const c = readCounted(file);
+	assert.equal(c?.pulls[0].login, 'someone');
+	assert.deepEqual(c?.runs[2], { id: 3, started: file.runs[2][1], passed: false, minutes: 40 });
 	for (const wrong of [
 		null,
 		'x',
 		{},
-		{ ...file, updated: '29.12.2026' },
-		{ ...file, week: { merged: 1 } },
-		{ ...file, hours: [1, 2] },
-		{ ...file, days: [] },
-		{ ...file, speed: [null] },
-		{ ...file, models: [{ day: '2026-12-28', models: {} }] },
-		{ ...file, models: [{ day: '2026-12-28', models: { '<b>': 1 } }] },
-		{ ...file, people: [{ login: 'a/b', id: 1, merged: 1 }] },
+		{ ...file, first: '29.12.2026' },
+		{ ...file, pulls: [] },
+		{ ...file, pulls: [null] },
+		{ ...file, pulls: [[1, 2, 3, 'a/b', 1, []]] },
+		{ ...file, pulls: [[1, 2, 3, 'a', 1, ['<b>']]] },
+		{ ...file, runs: [[1, 2, 3]] },
+		{ ...file, before: { ...file.before, models: [{ day: '2026-12-28', models: { a: 0 } }] } },
 	]) {
-		assert.equal(readNumbers(wrong), null);
+		assert.equal(readCounted(wrong), null);
 	}
 });
 
-test('keeps the last numbers when GitHub is away', async () => {
+test('counts up to now', () => {
+	const n = countNumbers(readCounted(file) as Counted, at('2026-12-29T12:00:00Z'));
+	assert.equal(n.merged, 102);
+	assert.deepEqual(n.week, { merged: 2, minutes: 60 });
+	assert.deepEqual(n.ci, { passed: 2, failed: 1, minutes: 12, slow: 12 }, 'the short run counts as passed, not as a time');
+	assert.equal(n.days.length, 28);
+	assert.deepEqual(n.days.slice(-2), [{ day: '2026-12-28', merged: 2 }, { day: '2026-12-29', merged: 0 }]);
+	assert.equal(n.hours[10], 1, 'Monday at 10');
+	assert.equal(n.hours[11], 1, 'Monday at 11');
+	assert.deepEqual(n.models, [{ day: '2026-11-20', models: { none: 2.5 } }, { day: '2026-12-28', models: { a: 0.5, b: 0.5 } }]);
+	assert.deepEqual(n.people, [{ login: 'someone', id: 1, merged: 91 }], 'without the bot');
+	assert.equal(countNumbers(readCounted(file) as Counted, at('2027-01-05T12:00:00Z')).week.merged, 0, 'a week later');
+});
+
+test('reads the models a pull request names, as tools/github_stats.calx does', () => {
+	assert.deepEqual(modelsIn('AI-Models: gpt-5.4\n\nText\n\nai-models: Claude Opus 5.6, openai/gpt-6.3-astra, claude-opus-5-6\r\n'), ['claude-opus-5-6', 'gpt-6-3-astra']);
+	assert.deepEqual(modelsIn('AI-Models: None'), ['none']);
+	assert.deepEqual(modelsIn('AI-Models:\nText'), []);
+	assert.deepEqual(modelsIn('No line'), []);
+});
+
+test("reads GitHub's own pull requests and runs", () => {
+	assert.equal(readPull(pullOf(1, null)), null, 'closed without a merge');
+	assert.equal(readPull({ ...pullOf(1, '2026-12-29T10:00:00Z'), user: { login: 'x[bot]', id: 3, type: 'Bot' } })?.login, '');
+	assert.equal(readRun(runOf(1))?.minutes, 20);
+	assert.equal(readRun(runOf(1, 'cancelled')), null);
+	assert.equal(readRun({ ...runOf(1), event: 'push' }), null);
+	assert.equal(readRun({ ...runOf(1), path: '.github/workflows/panel.yml' }), null);
+});
+
+test('puts newer ones in, and leaves out what the sums hold already', () => {
+	const c = readCounted(file) as Counted;
+	const pull = (number: number, day: string) => ({ pull: { number, opened: at(day), merged: at(day), login: '', id: 0, models: [] } });
+	assert.deepEqual(merged(c, [pull(10, '2026-12-28T12:00:00Z'), pull(12, '2026-12-29T12:00:00Z'), pull(1, '2026-11-20T12:00:00Z')]).pulls.map((p) => p.number), [10, 11, 12]);
+});
+
+test('takes only the key with the right hash', () => {
+	const hash = createHash('sha256').update('k').digest('hex');
+	assert.ok(isKey('k', hash));
+	assert.ok(!isKey('x', hash));
+	assert.ok(!isKey(null, hash));
+	assert.ok(!isKey('k'));
+});
+
+test('counts what the webhook says and what was missed, and tells the open pages', async () => {
 	const real = globalThis.fetch;
-	let answer: () => Response = () => new Response('busy', { status: 503 });
-	globalThis.fetch = (async () => answer()) as unknown as typeof fetch;
+	let away = true, asked = 0;
+	globalThis.fetch = (async (url: string) => {
+		if (away) return new Response('busy', { status: 503 });
+		if (url.includes('raw.githubusercontent.com')) return Response.json(file);
+		asked++;
+		if (url.includes('/pulls?')) return Response.json([pullOf(20, '2026-12-29T09:30:00Z'), pullOf(12, '2026-12-29T09:30:00Z', 'AI-Models: old')]);
+		return Response.json({ workflow_runs: [runOf(4)] });
+	}) as unknown as typeof fetch;
+	const repository = { full_name: 'ellipog/calcite' };
 	try {
 		assert.equal(await githubNumbers(), null);
-		answer = () => Response.json(file);
-		assert.equal((await githubNumbers())?.merged, 1944);
-		answer = () => {
-			throw new Error('refused');
-		};
-		assert.equal((await githubNumbers())?.merged, 1944);
+		away = false;
+		const before = await githubNumbers();
+		assert.equal(before?.numbers.merged, 102);
+
+		const told: string[] = [];
+		const end = listen({ send: (v) => told.push(v), close: () => {} });
+		assert.ok(take('pull_request', { action: 'closed', repository, pull_request: pullOf(12, '2026-12-29T09:30:00Z') }));
+		assert.ok(take('workflow_run', { action: 'completed', repository, workflow_run: runOf(5, 'failure') }));
+		assert.ok(!take('pull_request', { action: 'opened', repository, pull_request: pullOf(13, null) }));
+		assert.ok(!take('pull_request', { action: 'closed', repository: { full_name: 'x/y' }, pull_request: pullOf(14, '2026-12-29T09:30:00Z') }));
+		assert.ok(!take('ping', { repository }));
+		tell();
+		const now = await githubNumbers();
+		assert.equal(now?.numbers.merged, 103);
+		assert.notEqual(now?.version, before?.version);
+		assert.deepEqual(told, [now?.version]);
+		end?.();
+
+		await catchUp();
+		await catchUp();
+		assert.equal(asked, 2, 'asked once');
+		const all = await githubNumbers();
+		assert.equal(all?.numbers.merged, 104);
+		assert.ok(!all?.numbers.models.some((d) => 'old' in d.models), "the webhook's own is kept");
+
+		away = true;
+		assert.equal((await githubNumbers())?.numbers.merged, 104, 'the last list stays when GitHub is away');
 	} finally {
 		globalThis.fetch = real;
 	}

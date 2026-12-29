@@ -83,6 +83,7 @@ Ein Spieler hat den Server verlassen.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `message` | `text` | ja | Die Abschiedsnachricht. Lass das Feld weg, um keine Nachricht zu senden. Optional. |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | nein | Warum diese Sitzung endete. Seit 1.99. |
 
 ## player_kick
 
@@ -127,6 +128,7 @@ Ein Spieler wird gleich teleportiert.
 | `to` | `vec3` | ja | Das Ziel. |
 | `to_world` | [`handle:world`](README.md#handles) | ja | Die Zielwelt des Spielers. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nein | Der Grund für die Teleportation. |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | nein | Die ursprünglichen Flags für relative Werte. Die Koordinaten in `to` sind immer absolut. |
 
 ## player_change_world
 
@@ -272,8 +274,8 @@ Ein Spieler ist im Begriff, eine Gegenstandsentität aufzusammeln.
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Gegenstandsentität. |
 | `item` | `item` | nein | Der Stapel der Gegenstandsentität. |
-| `remaining` | `i32` | nein | Wie viele Gegenstände mit dem Inventar vor dem ersten Handler am Boden bleiben würden. |
-| `show_pickup` | `bool` | ja | Ob beim Aufsammeln des ganzen Stapels alle Spieler, die den Gegenstand sehen, die Animation erhalten. Anfangs true. |
+| `remaining` | `i32` | nein | Wie viele Gegenstände mit dem Inventar vor dem ersten Handler am Boden bleiben würden. Seit 1.108. |
+| `show_pickup` | `bool` | ja | Ob beim Aufsammeln des ganzen Stapels alle Spieler, die den Gegenstand sehen, die Animation erhalten. Anfangs true. Clients spielen das Geräusch beim Aufsammeln mit ihr ab. Seit 1.108. |
 
 ## item_consumed
 
@@ -370,6 +372,7 @@ Eine Entität kommt gleich in eine Welt, unabhängig vom Auslöser. Ein Abbruch 
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nein | Warum die Entität spawnt. |
+| `parent` | [`handle:entity`](README.md#handles) | nein | Bei der Verdopplung eines Shulkers gesetzt: der ursprüngliche Shulker, der sich bereits teleportiert hat. Ein Abbruch verhindert das Duplikat und lässt den Shulker am Ziel. Spätere Versionen können es auch bei anderen Entitäten setzen, prüfe daher den Typ der Entität. Optional. |
 
 ## entity_remove
 
@@ -1643,3 +1646,54 @@ Ein Spieler oder Lebewesen ist auf einen Block gefallen. Abbrechen unterbindet d
 | `pos` | `block_pos` | nein | Der Block unter dem Wesen. |
 | `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands. |
 | `distance` | `f64` | ja | Die Fallstrecke in Blöcken, endlich und mindestens null. |
+
+## player_teleport_result
+
+Das Ergebnis von `player_teleport_request` erhält nur die Plugin-Instanz, die die Anfrage gestellt hat. Erfordert `world_write`. Nur bei Erfolg ist das Ziel enthalten.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 104 | 1.89 | global | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `request` | `i64` | nein | Die zurückgegebene Nummer. |
+| `reason` | `str` | nein | `moved` bei Erfolg, `unavailable`, wenn der Spieler weg ist, tot ist oder noch nicht wieder eingestiegen ist oder die Welt fehlt, `unloaded` bei fehlenden Chunks oder `denied` bei Ablehnung. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt nach dem Wechsel. Optional. |
+| `position` | `vec3` | nein | Die Fußposition nach Umleitungen. Optional. |
+| `yaw` | `f32` | nein | Der endgültige Gierwinkel in Grad. Optional. |
+| `pitch` | `f32` | nein | Der endgültige Nickwinkel in Grad. Optional. |
+
+## phantom_spawn
+
+Der Spawner für Schlaflosigkeit hat einen Platz für eine Gruppe gefunden. Vor dem Erzeugen der Gruppe fragt er für jedes Mitglied einmal nach. Ein Abbruch überspringt ein Mitglied. Für jedes erzeugte Phantom folgt wie gewohnt entity_spawn.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 105 | 1.91 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, dessen Schlafmangel die Gruppe ausgelöst hat. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der vorgesehene Block für die ganze Gruppe. |
+| `index` | `i32` | nein | Die Position in der ursprünglichen Gruppe, ab null. |
+| `count` | `i32` | nein | Die vor allen Abbrüchen ausgewürfelte Zahl der Phantome. |
+| `abort_group` | `bool` | ja | Auf true setzen und abbrechen, um den Rest der Gruppe dieses Spielers zu überspringen. Die Voreinstellung ist false. Andere Spieler kommen weiterhin an die Reihe. |
+
+## entity_effect_tick
+
+Ein aktiver Effekt steht kurz vor seiner nächsten Wirkung. Ein Abbruch überspringt nur diese Wirkung. Die Zeit läuft weiter.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der betroffene Spieler, die Kreatur oder der Rüstungsständer. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nein | Der aktive Statuseffekt. |
+| `duration` | `i32` | nein | Verbleibende Ticks vor dieser Wirkung, bei unbegrenzter Dauer -1. |
+| `amplifier` | `i32` | nein | Die Effektstufe minus eins. |
+| `flags` | `u32` | nein | Addiere 1 für Umgebungseffekte, 2 für Partikel und 4 für das Symbol. |
+| `player` | [`handle:player`](README.md#handles) | nein | Nur vorhanden, wenn ein Spieler betroffen ist. Optional. |

@@ -1,0 +1,225 @@
+/// One input of a shaped or shapeless recipe for `recipe_register`.
+module ingredients
+
+import calcite.{AbiError, REGISTRY_BLOCK, REGISTRY_ITEM, STATUS_BAD_ARGUMENT}
+import items.{ModelData}
+import pack_entries.{bad_entry, json_component, resource_key}
+import registry_sets.{RegistrySet}
+import std.json.{Json, parse}
+
+/// A grid ingredient matches one stack. `Choices` takes a nonempty set of
+/// items or one item tag (API 1.107). `Matching` checks one item and every listed
+/// component in full. The stack may also have other components.
+pub enum GridIngredient {
+    Item(String)
+    Choices(RegistrySet)
+    Matching(String, List<IngredientPart>)
+}
+
+/// The components a grid ingredient can require. Rich text and potion
+/// contents use their recipe JSON forms. The host checks the values at load.
+pub enum IngredientPart {
+    CustomName(Json)
+    ItemName(Json)
+    Lore(List<Json>)
+    ItemModel(String)
+    CustomModelData(ModelData)
+    PotionContents(Json)
+    PotionDurationScale(f32)
+}
+
+fn item_key(name: String) -> String ! AbiError {
+    let id = try resource_key(name)
+    if id == "minecraft:air" { fail bad_entry() }
+    return id
+}
+
+fn choices(set: RegistrySet) -> Json ! AbiError {
+    if set.registry() != REGISTRY_ITEM { fail bad_entry() }
+    // The server looks a tag up each time its packs load. Never expand one to a stale list.
+    if let tag = set.tag_name() { return Json.Str("#{tag}") }
+    let names = set.names() else fail bad_entry()
+    if names.is_empty() { fail bad_entry() }
+    var array = List<Json>()
+    for name in names {
+        if name == "minecraft:air" { fail bad_entry() }
+        if names.len() == 1 { return Json.Str(name.copy()) }
+        array.push(Json.Str(name.copy()))
+    }
+    return Json.Array(array)
+}
+
+// The JSON writer emits a nonfinite number as null and a Big verbatim.
+// Reject either inside a supplied value before copying it. The recipe,
+// key or ingredients, ingredient and components already use four levels.
+fn check_value(value: Json, depth: usize) ! AbiError {
+    match value {
+        Json.Big(_) => fail bad_entry(),
+        Json.Float(n) => if not n.is_finite() { fail bad_entry() },
+        Json.Array(items) => {
+            if depth >= 255 { fail bad_entry() }
+            for item in items { try check_value(item, depth + 1) }
+        },
+        Json.Object(fields) => {
+            if depth >= 255 { fail bad_entry() }
+            for (_, item) in fields { try check_value(item, depth + 1) }
+        },
+        _ => {},
+    }
+}
+
+fn model_data(data: ModelData) -> Json ! AbiError {
+    var fields = LinkedMap<String, Json>()
+    var floats = List<Json>()
+    for n in data.floats {
+        if not n.is_finite() { fail bad_entry() }
+        floats.push(Json.Float(f64(n)))
+    }
+    var flags = List<Json>()
+    for flag in data.flags { flags.push(Json.Bool(flag)) }
+    var strings = List<Json>()
+    for s in data.strings { strings.push(Json.Str(s.copy())) }
+    var colors = List<Json>()
+    for rgb in data.colors {
+        if rgb < 0 or rgb > 0xffffff { fail bad_entry() }
+        colors.push(Json.Int(i64(rgb)))
+    }
+    if not floats.is_empty() { fields.insert("floats", Json.Array(floats)) }
+    if not flags.is_empty() { fields.insert("flags", Json.Array(flags)) }
+    if not strings.is_empty() { fields.insert("strings", Json.Array(strings)) }
+    if not colors.is_empty() { fields.insert("colors", Json.Array(colors)) }
+    return Json.Object(fields)
+}
+
+impl IngredientPart {
+    fn entry(self) -> (str, Json) ! AbiError {
+        return match self {
+            IngredientPart.CustomName(text) => {
+                try check_value(text, 4)
+                ("minecraft:custom_name", try json_component(text))
+            },
+            IngredientPart.ItemName(text) => {
+                try check_value(text, 4)
+                ("minecraft:item_name", try json_component(text))
+            },
+            IngredientPart.Lore(lines) => {
+                if lines.len() > 256 { fail bad_entry() }
+                var lore = List<Json>()
+                for line in lines {
+                    try check_value(line, 5)
+                    lore.push(try json_component(line))
+                }
+                ("minecraft:lore", Json.Array(lore))
+            },
+            IngredientPart.ItemModel(name) => ("minecraft:item_model", Json.Str(try resource_key(name))),
+            IngredientPart.CustomModelData(data) => ("minecraft:custom_model_data", try model_data(data)),
+            IngredientPart.PotionContents(contents) => {
+                let value = match contents {
+                    Json.Str(potion) => Json.Str(try resource_key(potion)),
+                    Json.Object(_) => {
+                        try check_value(contents, 4)
+                        contents.copy()
+                    },
+                    _ => fail bad_entry(),
+                }
+                ("minecraft:potion_contents", value)
+            },
+            IngredientPart.PotionDurationScale(n) => {
+                if not n.is_finite() or n < 0.0f32 or n > 64.0f32 { fail bad_entry() }
+                // Registration compares the decimal that round-trips the f32.
+                // Widening 0.1f32 directly would give 0.10000000149011612.
+                let decimal = f64.parse("{n}") else fail bad_entry()
+                ("minecraft:potion_duration_scale", if n == 0.0f32 { Json.Int(0) } else { Json.Float(decimal) })
+            },
+        }
+    }
+}
+
+impl GridIngredient {
+    /// The JSON value for one shaped key or one entry in a shapeless list.
+    /// No registry calls. Register the whole recipe to check item ownership,
+    /// component values, pattern and size.
+    pub fn json(self) -> Json ! AbiError {
+        return match self {
+            GridIngredient.Item(name) => Json.Str(try item_key(name)),
+            GridIngredient.Choices(set) => try choices(set),
+            GridIngredient.Matching(name, required) => {
+                if required.is_empty() { fail bad_entry() }
+                var fields = LinkedMap<String, Json>()
+                fields.insert("item", Json.Str(try item_key(name)))
+                var parts = LinkedMap<String, Json>()
+                for part in required {
+                    let (key, value) = try part.entry()
+                    if parts.contains(String(key)) { fail bad_entry() }
+                    parts.insert(String(key), value)
+                }
+                fields.insert("components", Json.Object(parts))
+                Json.Object(fields)
+            },
+        }
+    }
+}
+
+@test
+fn ingredients_encode_names_and_required_components() {
+    assert(GridIngredient.Item("book").json()! == Json.Str("minecraft:book"))
+    let model = ModelData { floats: [0.5f32], flags: [true], strings: ["sun"], colors: [0x123456] }
+    let value = GridIngredient.Matching("demo:token", [
+        IngredientPart.CustomName(Json.Str("Folded \"book\"")), IngredientPart.ItemName(Json.Str("Token")),
+        IngredientPart.Lore([Json.Str("One"), Json.Str("Two")]), IngredientPart.ItemModel("demo:sun"),
+        IngredientPart.CustomModelData(model), IngredientPart.PotionContents(Json.Str("water")),
+        IngredientPart.PotionDurationScale(0.1f32),
+    ]).json()!
+    let got = parse("{value}")!
+    assert(got.get("item") == some(Json.Str("demo:token")))
+    let parts = got.get("components")!
+    assert(parts.len() == 7)
+    assert(parts.get("minecraft:custom_name") == some(Json.Str("Folded \"book\"")))
+    assert(parts.get("minecraft:item_name") == some(Json.Str("Token")))
+    assert(parts.get("minecraft:lore") == some(Json.Array([Json.Str("One"), Json.Str("Two")])))
+    assert(parts.get("minecraft:item_model") == some(Json.Str("demo:sun")))
+    let data = parts.get("minecraft:custom_model_data")!
+    assert(data.get("floats") == some(Json.Array([Json.Float(0.5)])))
+    assert(data.get("flags") == some(Json.Array([Json.Bool(true)])))
+    assert(data.get("strings") == some(Json.Array([Json.Str("sun")])))
+    assert(data.get("colors") == some(Json.Array([Json.Int(0x123456)])))
+    assert(parts.get("minecraft:potion_contents") == some(Json.Str("minecraft:water")))
+    assert(parts.get("minecraft:potion_duration_scale") == some(Json.Float(0.1)))
+    for n in [0.0f32, 64.0f32] {
+        let scale = GridIngredient.Matching("potion", [IngredientPart.PotionDurationScale(n)]).json()!
+        assert(scale.get("components")!.get("minecraft:potion_duration_scale")!.as_f64() == some(f64(n)))
+    }
+}
+
+@test
+fn invalid_choices_never_become_an_unrestricted_ingredient() {
+    let name = IngredientPart.CustomName(Json.Str("Folded"))
+    let bad: List<GridIngredient> = [
+        GridIngredient.Item(""), GridIngredient.Item(":air"), GridIngredient.Item("minecraft:air"), GridIngredient.Item("#planks"),
+        GridIngredient.Choices(RegistrySet.empty(REGISTRY_ITEM)), GridIngredient.Choices(RegistrySet.empty(REGISTRY_BLOCK)),
+        GridIngredient.Choices(RegistrySet.tag(REGISTRY_BLOCK, "planks")!),
+        GridIngredient.Matching("book", []), GridIngredient.Matching("air", [name.copy()]),
+        GridIngredient.Matching("#planks", [name.copy()]), GridIngredient.Matching("book", [name.copy(), name]),
+    ]
+    assert(GridIngredient.Choices(RegistrySet.tag(REGISTRY_ITEM, "planks")!).json()! == Json.Str("#minecraft:planks"))
+    for choice in bad {
+        let err(e) = choice.json() else panic("accepted an invalid grid ingredient")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    let nan = f32.from_bits(0x7fc0_0000)
+    var lines = List<Json>()
+    for _ in 0..256 { lines.push(Json.Str("x")) }
+    _ = GridIngredient.Matching("book", [IngredientPart.Lore(lines.copy())]).json()!
+    lines.push(Json.Str("y"))
+    let parts: List<IngredientPart> = [
+        IngredientPart.Lore(lines), IngredientPart.ItemName(Json.Null), IngredientPart.ItemModel("invalid name"),
+        IngredientPart.CustomName(Json.Array([Json.Big("0,false")])), IngredientPart.Lore([Json.Array([Json.Float(f64(nan))])]),
+        IngredientPart.CustomModelData(ModelData { colors: [0x1000000] }), IngredientPart.CustomModelData(ModelData { floats: [nan] }),
+        IngredientPart.PotionContents(Json.Array([])), IngredientPart.PotionDurationScale(-0.1f32),
+        IngredientPart.PotionDurationScale(65.0f32), IngredientPart.PotionDurationScale(nan),
+    ]
+    for part in parts {
+        let err(e) = GridIngredient.Matching("book", [part.copy()]).json() else panic("accepted an invalid component")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+}
