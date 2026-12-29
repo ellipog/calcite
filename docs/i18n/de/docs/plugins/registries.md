@@ -127,6 +127,8 @@ Die Reichweite bestimmt, welche Chunk-Abschnitte der Server durchsucht. Jeder Em
 
 Für fehlende Schlüssel gelten die Standardwerte. Unbekannte Schlüssel bleiben erhalten. Blöcke und Entitätstypen unterstützen außerdem `callbacks` für die vom Plugin implementierten Methoden (siehe unten). Biome und Schadensarten behalten die übergebene Definition bei. Der Host prüft [Verzauberungen](#enchantments) mit demselben Codec wie ein Datenpaket.
 
+Die Schadenstypen der Plugins folgen auf die der ausgewählten Pakete. Ein Paket kann `frost:chill` in `data/minecraft/tags/damage_type/is_freezing.json` aufnehmen. Ab dem ersten Treffer gelten das Tag und die registrierte Definition. Ein Paket und ein Plugin können nicht denselben Typ definieren.
+
 Ein Block, dessen Definition `container` hat, ist für die Live-Instanz eines anderen Plugins nur erreichbar, wenn die Definition auch `container_shared: 1b` hat; ohne diesen Schlüssel ergeben jene Aufrufe `not_found` und die Instanz des Blocks wird nicht gefragt, während Trichter, Spender und Werker ihn weiterhin erreichen.
 
 Ein Block, dessen Definition `storage: 1b` hat, lässt die Instanzen anderer Plugins über `live_storage_read` und `live_storage_move` auf seinen Ressourcenspeicher zugreifen, mit einem `StorageKind`: Gegenstand, Flüssigkeit oder Energie. Seine Instanz beantwortet `storage_read` und `storage_move`. Bei Arten, die sie nicht unterstützt, antwortet sie nichts. Ohne `storage` ergeben solche Aufrufe `not_found` und die Instanz des Blocks wird nicht gefragt. Die slotbasierte Schnittstelle `container` bleibt davon getrennt, für Trichter und Inventare. Ein Plugin auf der aufrufenden Seite kann die typisierten Speicher in [`calcite.transfer`](live-instance.md#containers-and-stacks) verwenden.
