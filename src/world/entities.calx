@@ -3429,6 +3429,15 @@ impl Entities {
         }
     }
 
+    @inline
+    fn ensure_frozen_only(mut self, i: usize) {
+        if self.cut_active {
+            let k = self.home[i]
+            let off = self.offset[i]
+            self.ensure_frozen_slot(k, off)
+        }
+    }
+
     /// Makes on the pool, in one batch, the cut copies the turns of the mobs each owner ticks
     /// before `before` would each make on the tick thread one at a time (CAL-2547). Only
     /// `tick_items` calls it, as its turns begin and before any lend reads another owner's rows:
@@ -12950,13 +12959,39 @@ impl Entities {
                 }
             }
         }
-        let kind = self.entity_kind_idx(idx)
+        let kind = if has_hot {
+            match self.hot[idx].kind_bit {
+                8 => 4u8,
+                1 => 1u8,
+                4 => 3u8,
+                2 => 2u8,
+                16 => 5u8,
+                32 => 6u8,
+                64 => 7u8,
+                128 => 8u8,
+                256 => 9u8,
+                512 => 10u8,
+                1024 => 11u8,
+                FALLING => 12u8,
+                BOATS => 13u8,
+                CARTS => 14u8,
+                2048 => 15u8,
+                HANGING => 16u8,
+                8192 => 17u8,
+                32768 => 18u8,
+                OMENS => 19u8,
+                _ => self.entity_kind_idx(idx),
+            }
+        } else {
+            self.entity_kind_idx(idx)
+        }
         if kind == 3u8 or kind == 4u8 {
             var handled = false
             var packed: List<u8>? = none
             var attrs = List<Snapshot>()
             var new_sync = false
-            self.ensure_frozen_handle(idx)
+            var did_effects = false
+            self.ensure_frozen_only(idx)
             if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
                 if let cx_ev = mut slot.value {
                     match mut cx_ev {
@@ -12966,6 +13001,7 @@ impl Entities {
                             if mb.living.effects_dirty {
                                 if let facts = lf {
                                     mb.living.update_dirty_effects(facts)
+                                    did_effects = true
                                 }
                             }
                             if tr.section_changed or mb.living.body.needs_sync or ticking {
@@ -12973,19 +13009,26 @@ impl Entities {
                                 let head = mb.living.y_head_rot
                                 tr.send_living_changes(mut mb.living.body, dirty, head, mut out)
                                 tr.section_changed = false
-                                var has_dirty = false
-                                for s in out {
-                                    if let Sent.Dirty = s {
-                                        has_dirty = true
-                                        break
+                                let has_attrs = mb.living.attributes.has_synced()
+                                if dirty or has_attrs {
+                                    var has_dirty = false
+                                    for s in out {
+                                        if let Sent.Dirty = s {
+                                            has_dirty = true
+                                            break
+                                        }
                                     }
-                                }
-                                if has_dirty {
-                                    if let p = mb.living.data.pack_dirty() {
-                                        tr.values = mb.living.data.pack_non_default()
-                                        packed = some(p)
+                                    if has_dirty {
+                                        if dirty {
+                                            if let p = mb.living.data.pack_dirty() {
+                                                tr.values = mb.living.data.pack_non_default()
+                                                packed = some(p)
+                                            }
+                                        }
+                                        if has_attrs {
+                                            attrs = mb.living.attributes.take_synced()
+                                        }
                                     }
-                                    attrs = mb.living.attributes.take_synced()
                                 }
                             }
                             new_sync = mb.living.body.needs_sync or mb.living.effects_dirty
@@ -12996,6 +13039,7 @@ impl Entities {
                             if a.living.effects_dirty {
                                 if let facts = lf {
                                     a.living.update_dirty_effects(facts)
+                                    did_effects = true
                                 }
                             }
                             if tr.section_changed or a.living.body.needs_sync or ticking {
@@ -13003,19 +13047,26 @@ impl Entities {
                                 let head = a.living.y_head_rot
                                 tr.send_living_changes(mut a.living.body, dirty, head, mut out)
                                 tr.section_changed = false
-                                var has_dirty = false
-                                for s in out {
-                                    if let Sent.Dirty = s {
-                                        has_dirty = true
-                                        break
+                                let has_attrs = a.living.attributes.has_synced()
+                                if dirty or has_attrs {
+                                    var has_dirty = false
+                                    for s in out {
+                                        if let Sent.Dirty = s {
+                                            has_dirty = true
+                                            break
+                                        }
                                     }
-                                }
-                                if has_dirty {
-                                    if let p = a.living.data.pack_dirty() {
-                                        tr.values = a.living.data.pack_non_default()
-                                        packed = some(p)
+                                    if has_dirty {
+                                        if dirty {
+                                            if let p = a.living.data.pack_dirty() {
+                                                tr.values = a.living.data.pack_non_default()
+                                                packed = some(p)
+                                            }
+                                        }
+                                        if has_attrs {
+                                            attrs = a.living.attributes.take_synced()
+                                        }
                                     }
-                                    attrs = a.living.attributes.take_synced()
                                 }
                             }
                             new_sync = a.living.body.needs_sync or a.living.effects_dirty
@@ -13024,31 +13075,37 @@ impl Entities {
                     }
                 }
             }
-            if handled and has_hot {
+            if did_effects {
+                self.unsee(idx)
+            }
+            if handled and has_hot and self.hot[idx].needs_sync != new_sync {
                 self.hot[idx].needs_sync = new_sync
             }
             return (false, handled, kind, packed, attrs)
         }
         if kind == 1u8 {
-            let handled = self.track_item_send(id, mut tr, ticking, mut out)
+            let handled = self.track_item_send_at(idx, mut tr, ticking, mut out)
             return (false, handled, kind, none, List<Snapshot>())
         }
         if kind == 11u8 {
-            let (handled, pk) = self.track_tnt_send(id, mut tr, ticking, has_players, mut out)
+            let (handled, pk) = self.track_tnt_send_at(idx, mut tr, ticking, has_players, mut out)
             return (false, handled, kind, pk, List<Snapshot>())
         }
         if kind == 12u8 {
-            let (handled, pk) = self.track_falling_send(id, mut tr, ticking, has_players, mut out)
+            if has_hot and self.hot[idx].falling_clean and not tr_sec_changed and ticking and not tr.values_stale and tr.try_skip_clean_thrown() {
+                return (false, true, kind, none, List<Snapshot>())
+            }
+            let (handled, pk) = self.track_falling_send_at(idx, mut tr, ticking, has_players, mut out)
             return (false, handled, kind, pk, List<Snapshot>())
         }
         if kind == 14u8 {
-            let (handled, pk) = self.track_cart_send(id, mut tr, ticking, mut out)
+            let (handled, pk) = self.track_cart_send_at(idx, mut tr, ticking, mut out)
             return (false, handled, kind, pk, List<Snapshot>())
         }
         // Dirty values still need the type-specific metadata codecs in Network.
         // Fireballs also bundle projectile power with motion, even with clean data.
         if not self.nonlocal(idx) and kind != 10u8 and kind != 16u8 and kind != 21u8 {
-            self.ensure_frozen_handle(idx)
+            self.ensure_frozen_only(idx)
             if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
                 if let entity = mut slot.value {
                     let sync = match mut entity {
@@ -13088,11 +13145,15 @@ impl Entities {
                     }
                     if let needs_sync = sync {
                         // The tracker marks the metadata position even if nothing changed.
-                        out.retain(|s| match s {
-                            Sent.Dirty => false,
-                            _ => true,
-                        })
-                        if has_hot { self.hot[idx].needs_sync = needs_sync }
+                        if not out.is_empty() {
+                            out.retain(|s| match s {
+                                Sent.Dirty => false,
+                                _ => true,
+                            })
+                        }
+                        if has_hot and self.hot[idx].needs_sync != needs_sync {
+                            self.hot[idx].needs_sync = needs_sync
+                        }
                         return (false, true, kind, none, List<Snapshot>())
                     }
                 }
@@ -13214,9 +13275,13 @@ impl Entities {
     /// `lend` / `give_back` (CAL-589).
     pub fn track_item_send(mut self, id: i32, tr: mut ItemTracker, ticking: bool, out: mut List<Sent>) -> bool {
         let idx = self.at.get(id) else return false
+        return self.track_item_send_at(idx, mut tr, ticking, mut out)
+    }
+
+    fn track_item_send_at(mut self, idx: usize, tr: mut ItemTracker, ticking: bool, out: mut List<Sent>) -> bool {
         var handled = false
         var new_sync = false
-        self.ensure_frozen_handle(idx)
+        self.ensure_frozen_only(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -13229,7 +13294,12 @@ impl Entities {
                             let frozen: i32? = if e.frozen_changed { some(e.body.frozen()) } else { none }
                             e.frozen_changed = false
                             e.flags_changed = false
-                            let named = (e.named.dirty_entries(), e.named.non_default_entries())
+                            let named = if e.named.is_dirty() {
+                                let nd = e.named.dirty_entries()
+                                if nd.is_empty() { (nd, List<u8>()) } else { (nd, e.named.non_default_entries()) }
+                            } else {
+                                (List<u8>(), List<u8>())
+                            }
                             tr.send_changes(mut e.body, flags, named, frozen, changed, mut out)
                             tr.section_changed = false
                         }
@@ -13239,7 +13309,7 @@ impl Entities {
                 }
             }
         }
-        if handled and idx < self.hot.len() and self.hot[idx].valid {
+        if handled and idx < self.hot.len() and self.hot[idx].valid and self.hot[idx].needs_sync != new_sync {
             self.hot[idx].needs_sync = new_sync
         }
         return handled
@@ -13247,10 +13317,14 @@ impl Entities {
 
     pub fn track_tnt_send(mut self, id: i32, tr: mut ItemTracker, ticking: bool, has_players: bool, out: mut List<Sent>) -> (bool, List<u8>?) {
         let idx = self.at.get(id) else return (false, none)
+        return self.track_tnt_send_at(idx, mut tr, ticking, has_players, mut out)
+    }
+
+    fn track_tnt_send_at(mut self, idx: usize, tr: mut ItemTracker, ticking: bool, has_players: bool, out: mut List<Sent>) -> (bool, List<u8>?) {
         var handled = false
         var packed: List<u8>? = none
         var new_sync = false
-        self.ensure_frozen_handle(idx)
+        self.ensure_frozen_only(idx)
         let still = self.tnt_shown_still or self.tnt_waited
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
@@ -13272,29 +13346,31 @@ impl Entities {
                                 tr.section_changed = false
                                 packed = tr.stand_still(p, mut out)
                                 p.data.clear_dirty()
-                                if idx < self.hot.len() and self.hot[idx].valid {
+                                if idx < self.hot.len() and self.hot[idx].valid and self.hot[idx].needs_sync != p.body.needs_sync {
                                     self.hot[idx].needs_sync = p.body.needs_sync
                                 }
                                 return (true, packed)
                             }
                             tr.send_thrown_changes(mut p.body, dirty, mut out)
                             tr.section_changed = false
-                            var has_dirty = false
-                            for s in out {
-                                if let Sent.Dirty = s {
-                                    has_dirty = true
-                                    break
+                            if dirty {
+                                var has_dirty = false
+                                for s in out {
+                                    if let Sent.Dirty = s {
+                                        has_dirty = true
+                                        break
+                                    }
                                 }
-                            }
-                            if has_dirty {
-                                if not has_players and p.data.only_tnt_fuse_non_default() {
-                                    p.data.clear_dirty()
-                                    tr.values_stale = true
-                                    tr.stale_tnt_fuse = p.fuse()
-                                } else if let pk = p.data.pack_dirty() {
-                                    tr.values = p.data.pack_non_default()
-                                    tr.values_stale = false
-                                    packed = some(pk)
+                                if has_dirty {
+                                    if not has_players and p.data.only_tnt_fuse_non_default() {
+                                        p.data.clear_dirty()
+                                        tr.values_stale = true
+                                        tr.stale_tnt_fuse = p.fuse()
+                                    } else if let pk = p.data.pack_dirty() {
+                                        tr.values = p.data.pack_non_default()
+                                        tr.values_stale = false
+                                        packed = some(pk)
+                                    }
                                 }
                             }
                         }
@@ -13304,7 +13380,7 @@ impl Entities {
                 }
             }
         }
-        if handled and idx < self.hot.len() and self.hot[idx].valid {
+        if handled and idx < self.hot.len() and self.hot[idx].valid and self.hot[idx].needs_sync != new_sync {
             self.hot[idx].needs_sync = new_sync
         }
         return (handled, packed)
@@ -13315,7 +13391,7 @@ impl Entities {
         var packed: List<u8>? = none
         var new_sync = false
         var new_clean = false
-        self.ensure_frozen_handle(idx)
+        self.ensure_frozen_only(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -13328,10 +13404,12 @@ impl Entities {
                                 has_dirty = tr.send_thrown_changes_silent(mut p.body, dirty)
                             } else {
                                 tr.send_thrown_changes(mut p.body, dirty, mut out)
-                                for s in out {
-                                    if let Sent.Dirty = s {
-                                        has_dirty = true
-                                        break
+                                if dirty {
+                                    for s in out {
+                                        if let Sent.Dirty = s {
+                                            has_dirty = true
+                                            break
+                                        }
                                     }
                                 }
                             }
@@ -13358,8 +13436,8 @@ impl Entities {
             }
         }
         if handled and idx < self.hot.len() and self.hot[idx].valid {
-            self.hot[idx].needs_sync = new_sync
-            self.hot[idx].falling_clean = new_clean
+            if self.hot[idx].needs_sync != new_sync { self.hot[idx].needs_sync = new_sync }
+            if self.hot[idx].falling_clean != new_clean { self.hot[idx].falling_clean = new_clean }
         }
         return (handled, packed)
     }
@@ -13426,69 +13504,59 @@ impl Entities {
 
     pub fn track_cart_send(mut self, id: i32, tr: mut ItemTracker, ticking: bool, out: mut List<Sent>) -> (bool, List<u8>?) {
         let idx = self.at.get(id) else return (false, none)
-        let live_cart = {
-            let source_slot = self.stores[self.source(idx)].rows[self.offset[idx]] else return (false, none)
-            if let entity = source_slot.value {
-                if let Entity.Cart(cart) = entity {
-                    not cart.body.removed
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        }
-        if not live_cart {
+        return self.track_cart_send_at(idx, mut tr, ticking, mut out)
+    }
+
+    fn track_cart_send_at(mut self, idx: usize, tr: mut ItemTracker, ticking: bool, out: mut List<Sent>) -> (bool, List<u8>?) {
+        if self.nonlocal(idx) {
             return (false, none)
         }
-
         var handled = false
         var packed: List<u8>? = none
-        var key: i64 = 0
-        self.ensure_frozen_handle(idx)
-        self.invalidate_hot(idx)
+        var new_sync = false
+        self.ensure_frozen_only(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
                     Entity.Cart(c) => {
-                        handled = true
-                        c.tnt_explodes = self.tnt_explodes
-                        key = section_key(c.body.x, c.body.y, c.body.z)
-                        if tr.section_changed or c.body.needs_sync or ticking {
-                            let dirty = c.data.is_dirty()
-                            if c.experimental {
-                                if tr.send_new_cart_changes(mut c.body, dirty, c.lerp_steps.copy(), mut out) {
-                                    c.lerp_steps.clear()
+                        if not c.body.removed {
+                            handled = true
+                            c.tnt_explodes = self.tnt_explodes
+                            if tr.section_changed or c.body.needs_sync or ticking {
+                                let dirty = c.data.is_dirty()
+                                if c.experimental {
+                                    if tr.send_new_cart_changes(mut c.body, dirty, c.lerp_steps.copy(), mut out) {
+                                        c.lerp_steps.clear()
+                                    }
+                                } else {
+                                    tr.send_thrown_changes(mut c.body, dirty, mut out)
                                 }
-                            } else {
-                                tr.send_thrown_changes(mut c.body, dirty, mut out)
-                            }
-                            tr.section_changed = false
-                            var has_dirty = false
-                            for sent in out {
-                                if let Sent.Dirty = sent {
-                                    has_dirty = true
-                                    break
+                                tr.section_changed = false
+                                var has_dirty = false
+                                for sent in out {
+                                    if let Sent.Dirty = sent {
+                                        has_dirty = true
+                                        break
+                                    }
+                                }
+                                if has_dirty {
+                                    tr.dirty_values_replay_check = c.dirty_output_replay_check()
+                                    if let pk = c.data.pack_dirty() {
+                                        tr.values = c.data.pack_non_default()
+                                        tr.values_replay_check = c.output_replay_check
+                                        packed = some(pk)
+                                    }
                                 }
                             }
-                            if has_dirty {
-                                tr.dirty_values_replay_check = c.dirty_output_replay_check()
-                                if let pk = c.data.pack_dirty() {
-                                    tr.values = c.data.pack_non_default()
-                                    tr.values_replay_check = c.output_replay_check
-                                    packed = some(pk)
-                                }
-                            }
+                            new_sync = c.body.needs_sync
                         }
                     },
                     _ => {},
                 }
             }
         }
-        if handled {
-            self.place_dirty = true
-            self.hopper_gen += 1
-            self.move_section(id, key)
+        if handled and idx < self.hot.len() and self.hot[idx].valid and self.hot[idx].needs_sync != new_sync {
+            self.hot[idx].needs_sync = new_sync
         }
         return (handled, packed)
     }
