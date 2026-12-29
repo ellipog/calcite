@@ -1111,9 +1111,11 @@ Dlaczego gracz opuścił serwer.
 | `disconnected` | 0 | Druga strona zamknęła połączenie lub dokładna przyczyna jest nieznana. |
 | `kicked` | 1 | Sesję zakończyło wyrzucenie gracza, blokada lub usunięcie z listy dozwolonych graczy. |
 | `timed_out` | 2 | Upłynął czas oczekiwania na odczyt lub odpowiedź na pakiet podtrzymujący połączenie. |
-| `fault` | 3 | Nie udało się odczytać, przetworzyć lub zapisać pakietu. |
-| `server` | 4 | Serwer zakończył sesję z innego powodu, na przykład braku aktywności. |
+| `fault` | 3 | Nie udało się odczytać, przetworzyć lub zakodować pakietu. |
+| `server` | 4 | Serwer zakończył sesję z innego powodu, na przykład zbyt wielu wiadomości. |
 | `transferred` | 5 | Brama zwolniła gracza, by mógł przejść na inny serwer. |
+| `replaced` | 6 | To samo konto zalogowało się ponownie, tutaj lub na innym serwerze sieci. |
+| `idle` | 7 | Gracz był nieaktywny dłużej, niż pozwala serwer. |
 
 ## Układy rekordów {#layouts}
 

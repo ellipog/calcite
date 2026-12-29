@@ -1111,9 +1111,11 @@ Warum ein Spieler den Server verlassen hat.
 | `disconnected` | 0 | Die Gegenseite hat die Verbindung geschlossen oder der genaue Grund ist unbekannt. |
 | `kicked` | 1 | Ein Rauswurf, eine Sperre oder der Entzug der Zugangsberechtigung beendete die Sitzung. |
 | `timed_out` | 2 | Die Frist für das Lesen oder die Antwort auf ein Keep-alive lief ab. |
-| `fault` | 3 | Das Lesen, Verarbeiten oder Schreiben eines Pakets ist fehlgeschlagen. |
-| `server` | 4 | Der Server beendete die Sitzung aus einem anderen Grund, etwa wegen Inaktivität. |
+| `fault` | 3 | Das Lesen, Verarbeiten oder Kodieren eines Pakets ist fehlgeschlagen. |
+| `server` | 4 | Der Server beendete die Sitzung aus einem anderen Grund, etwa wegen zu vieler Nachrichten. |
 | `transferred` | 5 | Das Gateway gab den Spieler für den Wechsel auf einen anderen Server frei. |
+| `replaced` | 6 | Dasselbe Konto hat sich erneut angemeldet, hier oder auf einem anderen Server des Netzwerks. |
+| `idle` | 7 | Der Spieler war länger inaktiv, als der Server erlaubt. |
 
 ## Layouts {#layouts}
 

@@ -1111,9 +1111,11 @@ Por que um jogador saiu.
 | `disconnected` | 0 | A outra ponta fechou a conexão ou a causa exata é desconhecida. |
 | `kicked` | 1 | Uma expulsão, um banimento ou a remoção da lista de jogadores permitidos encerrou a sessão. |
 | `timed_out` | 2 | O prazo de leitura ou de resposta ao keep-alive expirou. |
-| `fault` | 3 | Houve uma falha ao ler, processar ou gravar um pacote. |
-| `server` | 4 | O servidor encerrou a sessão por outro motivo, como inatividade. |
+| `fault` | 3 | Houve uma falha ao ler, processar ou codificar um pacote. |
+| `server` | 4 | O servidor encerrou a sessão por outro motivo, como o envio de mensagens demais. |
 | `transferred` | 5 | O gateway liberou o jogador para outro servidor. |
+| `replaced` | 6 | A mesma conta entrou de novo, aqui ou em outro servidor da rede. |
+| `idle` | 7 | O jogador ficou inativo por mais tempo do que o servidor permite. |
 
 ## Layouts {#layouts}
 
