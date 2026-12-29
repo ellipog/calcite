@@ -479,7 +479,7 @@ Usuwa jedno pole NBT najwyższego poziomu podczas wprowadzania zmiany. Brak pola
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 481 | 1.92 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);

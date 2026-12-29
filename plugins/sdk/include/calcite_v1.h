@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 92u
-#define CALCITE_V1_ABI_VERSION 0x1005cu
-#define CALCITE_V1_FN_COUNT 482u
+#define CALCITE_V1_ABI_MINOR 98u
+#define CALCITE_V1_ABI_VERSION 0x10062u
+#define CALCITE_V1_FN_COUNT 484u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -440,6 +440,15 @@ extern "C" {
 #define CALCITE_V1_MOVE_CAUSE_TELEPORT 1u
 #define CALCITE_V1_MOVE_CAUSE_VEHICLE 2u
 #define CALCITE_V1_MOVE_CAUSE_PUSHED 3u
+#define CALCITE_V1_TELEPORT_RELATIVE_X 1u
+#define CALCITE_V1_TELEPORT_RELATIVE_Y 2u
+#define CALCITE_V1_TELEPORT_RELATIVE_Z 4u
+#define CALCITE_V1_TELEPORT_RELATIVE_YAW 8u
+#define CALCITE_V1_TELEPORT_RELATIVE_PITCH 16u
+#define CALCITE_V1_TELEPORT_RELATIVE_VELOCITY_X 32u
+#define CALCITE_V1_TELEPORT_RELATIVE_VELOCITY_Y 64u
+#define CALCITE_V1_TELEPORT_RELATIVE_VELOCITY_Z 128u
+#define CALCITE_V1_TELEPORT_RELATIVE_ROTATE_VELOCITY 256u
 #define CALCITE_V1_TELEPORT_CAUSE_COMMAND 0u
 #define CALCITE_V1_TELEPORT_CAUSE_PLUGIN 1u
 #define CALCITE_V1_TELEPORT_CAUSE_PORTAL 2u
@@ -812,6 +821,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_ENTITY_LAND 103u
 #define CALCITE_V1_EVENT_PLAYER_TELEPORT_RESULT 104u
 #define CALCITE_V1_EVENT_PHANTOM_SPAWN 105u
+#define CALCITE_V1_EVENT_ENTITY_EFFECT_TICK 106u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2514,6 +2524,8 @@ typedef struct CalciteHostV1 {
     int32_t (*live_hook_retrieve)(void* host, uint64_t ctx, uint64_t hook, uint32_t hand);
     int32_t (*player_teleport_request)(void* host, uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
     int32_t (*item_crafting_remainder)(void* host, uint64_t ctx, uint64_t item, uint64_t* out);
+    int32_t (*live_craft_preview)(void* host, uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*chunk_entities_loaded)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
     int32_t (*entity_nbt_remove)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
 } CalciteHostV1;
 
@@ -4641,10 +4653,11 @@ CALCITE_V1_IMPORT("world_guards_read") int32_t calcite_v1_world_guards_read(uint
 CALCITE_V1_IMPORT("entity_filter") int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
 /* Subscribes the plugin to an event for the entities a filter takes, so its handler isn't called
  * for the others. It works for `entity_death`, `entity_land`, `player_attack_entity`,
- * `player_interact_entity`, `effect_apply`, `projectile_hit`, `projectile_enter_liquid` and
- * `portal_use`, and returns `bad_argument` for other events. For both projectile events the filter
- * looks at the projectile, not at what it hits. A plugin can subscribe to an event once at each
- * priority, with a filter or without: a second time returns `conflict`. (ID 439)
+ * `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `projectile_hit`,
+ * `projectile_enter_liquid` and `portal_use`, and returns `bad_argument` for other events. For
+ * both projectile events the filter looks at the projectile, not at what it hits. A plugin can
+ * subscribe to an event once at each priority, with a filter or without: a second time returns
+ * `conflict`. (ID 439)
  */
 CALCITE_V1_IMPORT("event_subscribe_filtered") int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
 /* Whether an entity, a player or not, passes a filter. (ID 440) */
@@ -4892,7 +4905,18 @@ CALCITE_V1_IMPORT("player_teleport_request") int32_t calcite_v1_player_teleport_
  * registries are ready. (ID 480)
  */
 CALCITE_V1_IMPORT("item_crafting_remainder") int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);
-/* Removes one top-level NBT field when the change runs. A missing field does nothing. (ID 481) */
+/* Previews one craft in recipe order without changing an inventory. Returns `not_found` for no
+ * result or `pending` if an earlier recipe still needs its owner's answer. No callback is made.
+ * It's a craft in a player's grid or a crafting table, not in a crafter. (ID 481)
+ */
+CALCITE_V1_IMPORT("live_craft_preview") int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+/* Whether the chunk is fully loaded and its entities are ready. A paused chunk can be ready. An
+ * empty chunk can be ready too. This check never loads the chunk or starts a read. It stays false
+ * for a chunk whose saved entities can't be read. A chunk's entities can also go and be read again
+ * while it stays loaded, so check and search in the same call. (ID 482)
+ */
+CALCITE_V1_IMPORT("chunk_entities_loaded") int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+/* Removes one top-level NBT field when the change runs. A missing field does nothing. (ID 483) */
 CALCITE_V1_IMPORT("entity_nbt_remove") int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with

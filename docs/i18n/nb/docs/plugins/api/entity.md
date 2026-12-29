@@ -479,7 +479,7 @@ Fjerner ett NBT-felt på øverste nivå når endringen utføres. Hvis feltet man
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 481 | 1.92 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);

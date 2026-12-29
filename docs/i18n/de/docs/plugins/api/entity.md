@@ -479,7 +479,7 @@ Entfernt beim Ausführen der Änderung ein NBT-Feld auf oberster Ebene. Fehlt da
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 481 | 1.92 | region, server, live | `world_write` | `core` | versionsunabhängig |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);

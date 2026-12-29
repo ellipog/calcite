@@ -479,7 +479,7 @@ Remove um campo NBT do nível superior ao aplicar a alteração. Se o campo não
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 481 | 1.92 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);

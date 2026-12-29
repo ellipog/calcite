@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 世界。 |
-| `particle` | `bytes` | 粒子，一个无名二进制 NBT 复合标签：其 `type` 和选项，与 `/particle` 读取的相同。 |
+| `particle` | `bytes` | 粒子，一个无名二进制 NBT 复合标签：其 `type` 和选项，与 `/particle` 读取的相同。从 API 1.97 起，振动粒子的 `destination` 也可以是实体。较旧的服务器会以 `bad_argument` 拒绝。 |
 | `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
 | `spread` | [`layout:Vec3`](types.md#vec3) | 在各坐标轴上的散布范围。 |
 | `speed` | `f32` | 粒子速度。 |
@@ -2650,3 +2650,24 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
 | `hand` | `u32` | 拿着钓鱼竿的手，0 为主手，1 为副手。 |
 
 返回数量。 应消耗的耐久度点数。
+
+## live_craft_preview
+
+预览一次合成，不改变物品栏。按配方顺序查找，没有结果时返回 `not_found`，遇到尚未得到所属插件答复的配方时返回 `pending`。不会触发回调。这是在玩家合成栏或工作台中的合成，而不是在合成器中的合成。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界，地图的配方会读取其中的地图。 |
+| `width` | `u32` | 网格的宽度，1 至 16。 |
+| `height` | `u32` | 其高度，1 至 16。 |
+| `grid` | `bytes` | 逐行给出其中的物品堆，每个前面加上其长度（小端序 `u32`）。 |
+
+结果： `bytes`. 依次为 UTF-8 编码的配方 ID、产物堆、合成后原网格每个格子的物品堆。随后是放不下的返还物品的数量（小端序 `u32`），以及按槽位顺序排列的每一项：其槽位（小端序 `u32`）和物品堆。ID 和每个物品堆都以小端序 `u32` 表示的字节长度开头。以后的版本可能会在末尾添加内容，因此请忽略其后的数据。

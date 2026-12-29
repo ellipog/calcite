@@ -127,6 +127,7 @@ Um jogador está prestes a se teletransportar.
 | `to` | `vec3` | sim | A posição para a qual o jogador vai. |
 | `to_world` | [`handle:world`](README.md#handles) | sim | O mundo para o qual o jogador vai. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | não | Por que está sendo teletransportado. |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | não | Os sinalizadores originais de valores relativos. As coordenadas em `to` são sempre absolutas. |
 
 ## player_change_world
 
@@ -1676,3 +1677,20 @@ O gerador de fantasmas por insônia encontrou um lugar para um grupo. Antes de c
 | `index` | `i32` | não | A posição do membro no grupo original, a partir de zero. |
 | `count` | `i32` | não | O número de fantasmas sorteado antes dos cancelamentos. |
 | `abort_group` | `bool` | sim | Defina como true e cancele para pular o restante do grupo desse jogador. O padrão é false. Os outros jogadores mantêm sua vez. |
+
+## entity_effect_tick
+
+Um efeito ativo está prestes a agir. O cancelamento pula apenas esta ação. A contagem do tempo continua.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | O jogador, a criatura ou o suporte de armaduras afetado. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | não | O efeito de estado ativo. |
+| `duration` | `i32` | não | Ticks restantes antes desta ação, ou -1 para um efeito infinito. |
+| `amplifier` | `i32` | não | O nível do efeito menos um. |
+| `flags` | `u32` | não | Some 1 para efeito ambiente, 2 para partículas e 4 para o ícone. |
+| `player` | [`handle:player`](README.md#handles) | não | Presente apenas quando a entidade afetada é um jogador. Opcional. |
