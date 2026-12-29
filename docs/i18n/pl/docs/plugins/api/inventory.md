@@ -354,3 +354,81 @@ int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t
 | `item` | [`handle:registry_entry`](README.md#handles) | Wpis składnika w rejestrze przedmiotów. |
 
 Wynik: [`handle:registry_entry`](README.md#handles). Wpis pozostałego przedmiotu w rejestrze.
+
+## enchantment_conflicts
+
+Sprawdza, czy zaklęcia są identyczne lub jedno wyklucza drugie. Podczas wczytywania zwraca `wrong_phase`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.101 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `first` | [`handle:registry_entry`](README.md#handles) | Pierwsze zaklęcie. |
+| `second` | [`handle:registry_entry`](README.md#handles) | Drugie zaklęcie. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## enchantment_supports
+
+Sprawdza, czy bieżące reguły pozwalają nałożyć zaklęcie na ten typ przedmiotu. Podczas wczytywania zwraca `wrong_phase`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 486 | 1.101 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | Zaklęcie. |
+| `item` | [`handle:registry_entry`](README.md#handles) | Typ przedmiotu. |
+| `primary` | `bool` | Wymaga też, by przedmiot należał do podstawowych przy wyborze według poziomów. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## item_enchantment_preview
+
+Losuje zaklęcia bez nakładania ich na przedmiot i bez użycia ziarna gracza. Pomija istniejące poziomy. Zwraca `wrong_phase` podczas wczytywania i `not_found`, jeśli brakuje tagu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 487 | 1.101 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `stack` | `bytes` | Niepusty stos przedmiotów w formacie NBT z ewentualnymi zmianami `enchantable`. |
+| `cost` | `i32` | Koszt w poziomach przed losową korektą, od 1 do 238609311. |
+| `seed` | `i64` | Ziarno dla nowego generatora liczb losowych starszego typu. |
+| `tag` | `str` | Tag zaklęć bez `#` lub pusty ciąg znaków dla wszystkich zaklęć. |
+
+Wynik: `bytes`. Nienazwany tag złożony NBT zawierający poziomy typu Int według identyfikatorów zaklęć. Jest pusty, jeśli żadne zaklęcie nie spełnia warunków.
+
+## item_defaults
+
+Domyślne wartości zarejestrowane dla typu przedmiotu przed zastosowaniem zmian i usunięć ze stosu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 488 | 1.101 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | Typ przedmiotu. |
+
+Wynik: `bytes`. Binarny znacznik NBT typu compound z pełnymi identyfikatorami komponentów jako kluczami.

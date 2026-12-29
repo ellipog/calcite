@@ -117,6 +117,10 @@ Na mesma chamada de região, passe o conteúdo atual do espaço de `inventory_ge
 
 `change` consulta a alteração e `component` o valor efetivo. `unset` oculta o padrão, `reset` o restaura e `copy_component` copia um valor resolvido. Use `set` para qualquer componente persistente aceito pelo codec. As regras de `Tool` determinam velocidade e drops separadamente, em ordem. `modifier` substitui um par de atributo e ID. `on_consume` acrescenta um efeito.
 
+A partir da API 1.101, `components(ctx)` ([`item_defaults`](api/inventory.md#item_defaults)) retorna todos os valores efetivos, inclusive os herdados. `changed_keys()` lista apenas as alterações, inclusive as remoções. `overridden` verifica se o valor difere do padrão.
+
+`with_changes` copia as alterações selecionadas para uma nova pilha e valida o resultado inteiro. O filtro recebe IDs completos. `matches_without` ignora os componentes listados e, se o último argumento for `true`, a quantidade. Sempre compara o tipo de item e os encantamentos inativos.
+
 `parry` define o alcance máximo normal em quatro blocos e reduz pela metade o dano dos golpes que atendem às condições durante o bloqueio. Um item sem `attack_range` usa o `entity_interaction_range` do jogador. Depois de `parry`, ele usa os valores do componente, com uma margem de 0.3 ao redor da entidade e alcance de 5 no modo criativo. `read` inclui os valores herdados e retorna `none` se o componente estiver ausente. `set` substitui apenas esse componente. Todas as regras aplicáveis em `damage_reductions` são executadas em ordem. Uma lista vazia não bloqueia nenhum dano. Use um `RegistrySet` de `REGISTRY_DAMAGE_TYPE` para `types` ou `bypassed_by`, `BlockingWear` para o desgaste do item e `SoundEvent` para os sons.
 
 `put_data` e `put_tag` salvam `custom_data` com namespace visível ao cliente. Não confie nesses dados para verificar cargas ou propriedade. Componentes privados ficam no servidor e podem ser lidos por outros plugins.

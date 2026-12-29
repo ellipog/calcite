@@ -3920,4 +3920,36 @@ int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t ta
     return t->player_reconfigure(t->host, ctx, player, task);
 }
 
+int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 485u || (size_t)t->struct_size < offsetof(CalciteHostV1, enchantment_conflicts) + sizeof(t->enchantment_conflicts) || t->enchantment_conflicts == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->enchantment_conflicts(t->host, ctx, first, second);
+}
+
+int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 486u || (size_t)t->struct_size < offsetof(CalciteHostV1, enchantment_supports) + sizeof(t->enchantment_supports) || t->enchantment_supports == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->enchantment_supports(t->host, ctx, enchantment, item, primary);
+}
+
+int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 487u || (size_t)t->struct_size < offsetof(CalciteHostV1, item_enchantment_preview) + sizeof(t->item_enchantment_preview) || t->item_enchantment_preview == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->item_enchantment_preview(t->host, ctx, stack_ptr, stack_len, cost, seed, tag_ptr, tag_len, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 488u || (size_t)t->struct_size < offsetof(CalciteHostV1, item_defaults) + sizeof(t->item_defaults) || t->item_defaults == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->item_defaults(t->host, ctx, item, out_ptr, out_cap);
+}
+
 #endif

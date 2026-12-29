@@ -117,6 +117,10 @@ En una misma llamada de región, pasa la ranura actual de `inventory_get` a `spe
 
 `change` consulta el parche y `component` el valor efectivo. `unset` oculta el valor predeterminado, `reset` lo restaura y `copy_component` copia un valor resuelto. `set` acepta los componentes persistentes que valide su códec. Las reglas de `Tool` deciden por separado la velocidad y las recompensas en orden. `modifier` sustituye el par de atributo e ID. `on_consume` añade un efecto.
 
+Desde la API 1.101, `components(ctx)` ([`item_defaults`](api/inventory.md#item_defaults)) devuelve todos los valores efectivos, incluidos los heredados. `changed_keys()` solo enumera los cambios, incluidas las eliminaciones. `overridden` comprueba si el valor difiere del predeterminado.
+
+`with_changes` copia los cambios elegidos en una pila nueva y valida el resultado completo. El filtro recibe identificadores completos. `matches_without` ignora los componentes de la lista y, si el último argumento es `true`, la cantidad. Siempre compara el tipo de objeto y los encantamientos inactivos.
+
 `parry` fija el alcance máximo normal en cuatro bloques y reduce a la mitad el daño de los golpes que cumplan las condiciones al bloquear. Un objeto sin `attack_range` usa el `entity_interaction_range` del jugador. Después de `parry` usa los valores del componente, con un margen de 0.3 alrededor de la entidad y un alcance de 5 en modo creativo. `read` incluye los valores heredados y devuelve `none` si falta el componente. `set` sustituye solo ese componente. En `damage_reductions` se aplican en orden todas las reglas que coincidan. Una lista vacía no bloquea ningún daño. Usa un `RegistrySet` de `REGISTRY_DAMAGE_TYPE` para `types` o `bypassed_by`, `BlockingWear` para el desgaste del objeto y `SoundEvent` para los sonidos.
 
 `put_data` y `put_tag` guardan `custom_data` con espacio de nombres visible para el cliente. No lo uses para comprobar cargas ni propietarios. Los demás plugins del servidor pueden leer los componentes privados, que no se envían al cliente.

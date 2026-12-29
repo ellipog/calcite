@@ -354,3 +354,81 @@ int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t
 | `item` | [`handle:registry_entry`](README.md#handles) | La entrada del ingrediente en el registro de objetos. |
 
 Resultado: [`handle:registry_entry`](README.md#handles). La entrada del objeto que queda en el registro.
+
+## enchantment_conflicts
+
+Indica si los encantamientos son iguales o si uno excluye al otro. Durante la carga devuelve `wrong_phase`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.101 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `first` | [`handle:registry_entry`](README.md#handles) | El primer encantamiento. |
+| `second` | [`handle:registry_entry`](README.md#handles) | El segundo encantamiento. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## enchantment_supports
+
+Indica si las reglas actuales permiten aplicar el encantamiento a este tipo de objeto. Durante la carga devuelve `wrong_phase`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 486 | 1.101 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | El encantamiento. |
+| `item` | [`handle:registry_entry`](README.md#handles) | El tipo de objeto. |
+| `primary` | `bool` | Exige además que sea un objeto principal para la selección por niveles. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## item_enchantment_preview
+
+Elige encantamientos sin aplicarlos ni usar la semilla del jugador. Omite los niveles existentes. Devuelve `wrong_phase` durante la carga y `not_found` si falta la etiqueta.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 487 | 1.101 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `stack` | `bytes` | Una pila de objetos no vacía en NBT, incluidos los cambios en `enchantable`. |
+| `cost` | `i32` | El coste en niveles antes del ajuste aleatorio, de 1 a 238609311. |
+| `seed` | `i64` | La semilla para un nuevo generador de números aleatorios de tipo clásico. |
+| `tag` | `str` | Una etiqueta de encantamientos sin `#` o una cadena vacía para incluirlos todos. |
+
+Resultado: `bytes`. Un compuesto NBT sin nombre con un nivel de tipo Int por ID de encantamiento. Está vacío si ninguno cumple los requisitos.
+
+## item_defaults
+
+Valores predeterminados del tipo de objeto antes de aplicar los cambios y las eliminaciones de la pila.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 488 | 1.101 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | El tipo de objeto. |
+
+Resultado: `bytes`. Un compuesto NBT binario con los identificadores completos de los componentes como claves.

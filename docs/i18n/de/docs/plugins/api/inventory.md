@@ -354,3 +354,81 @@ int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t
 | `item` | [`handle:registry_entry`](README.md#handles) | Der Eintrag der Zutat im Gegenstandsregister. |
 
 Ergebnis: [`handle:registry_entry`](README.md#handles). Der Registereintrag des verbleibenden Gegenstands.
+
+## enchantment_conflicts
+
+Ob die Verzauberungen gleich sind oder eine die andere ausschließt. Gibt beim Laden `wrong_phase` zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.101 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `first` | [`handle:registry_entry`](README.md#handles) | Die erste Verzauberung. |
+| `second` | [`handle:registry_entry`](README.md#handles) | Die zweite Verzauberung. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## enchantment_supports
+
+Ob die Verzauberung nach den aktuellen Regeln auf diesen Gegenstandstyp passt. Gibt beim Laden `wrong_phase` zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 486 | 1.101 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | Die Verzauberung. |
+| `item` | [`handle:registry_entry`](README.md#handles) | Der Gegenstandstyp. |
+| `primary` | `bool` | Verlangt zusätzlich, dass der Gegenstand bei der Auswahl nach Stufen zu den primären Gegenständen zählt. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## item_enchantment_preview
+
+Wählt Verzauberungen aus, ohne sie anzuwenden oder den Startwert des Spielers zu nutzen. Vorhandene Stufen werden ignoriert. Gibt beim Laden `wrong_phase` und bei fehlendem Tag `not_found` zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 487 | 1.101 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `stack` | `bytes` | Ein nicht leerer Gegenstandsstapel als NBT mit allen Änderungen an `enchantable`. |
+| `cost` | `i32` | Die Kosten in Stufen vor der zufälligen Anpassung, von 1 bis 238609311. |
+| `seed` | `i64` | Der Startwert für einen neuen Zufallszahlengenerator nach dem alten Verfahren. |
+| `tag` | `str` | Ein Verzauberungstag ohne `#` oder eine leere Zeichenfolge für alle Verzauberungen. |
+
+Ergebnis: `bytes`. Ein unbenanntes NBT-Compound mit einer Stufe vom Typ Int pro Verzauberungs-ID. Es bleibt leer, wenn keine Verzauberung infrage kommt.
+
+## item_defaults
+
+Die registrierten Standardwerte des Gegenstandstyps, bevor der Stapel Werte überschreibt oder entfernt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 488 | 1.101 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | Der Gegenstandstyp. |
+
+Ergebnis: `bytes`. Ein binäres NBT-Compound mit vollständigen Komponenten-IDs als Schlüsseln.

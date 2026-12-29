@@ -217,6 +217,10 @@ pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
 
 剣を持って `/enchant @s runes:edge 2` を試してください。`level_on` は有効なレベルを、`stored_in` は保存されたレベルを読み、`book` はエンチャントの本を作ります。`Levels.of` は `ItemEdit` に合うコンポーネントを選びます。`Levels.set` の 0 は削除、1～255 は通常の上限や競合を無視したレベル指定です。スタックを作る前に `Levels.put` を呼びます。
 
+ロード後に `calcite.enchantments` の `supports(ctx, id, edit.item_id())` ([`enchantment_supports`](api/inventory.md#enchantment_supports)) でアイテムの種類を確認します。`primary: true` を付けると、レベルに応じた抽選の優先対象かも確認できます。`conflicts(ctx, a, b)` ([`enchantment_conflicts`](api/inventory.md#enchantment_conflicts)) は双方の排他条件を調べ、同じエンチャントも競合と判定します。有効なレベルや保存されたレベルには `levels.conflicts(ctx, id)` を使います。競合がすでにあっても、存在しない名前があればエラーになります。
+
+`preview(ctx, edit, 20, 42)` ([`item_enchantment_preview`](api/inventory.md#item_enchantment_preview)) はコスト 20、シード 42 の結果を独立した `Levels` で返します。スタックの `enchantable` の値と `minecraft:in_enchanting_table` を使います。`tag: ""` を指定するとすべてのエンチャントが対象です。存在しないタグはエラーになります。本の場合は保存されるレベルを返します。組み合わせる前に既存のレベルを別途確認してください。プレビューはアイテム、インベントリ、経験値、プレイヤーのシードを変更しません。エンチャントテーブルではさらに本の結果を調整し、ヒントを抽選します。
+
 バニラクライアントには設定時に項目が届きます。エンチャントテーブルに出すにはデータパックで ID を `#minecraft:in_enchanting_table` に追加します。再起動後も同じ ID を使ってください。パック内の ID と重複すると読み込みが止まります。再読み込み時にエンチャントを削除することもできません。
 
 エンチャントは、プラグインが後から登録するアイテム、ブロック、エンティティの種類、サウンド、ステータス効果を参照できます。サーバーはバニラクライアントに送るコピーから、そのクライアントが読み取れない効果を除きます。パックを読み込んでも参照先が見つからない場合、Calcite は警告を出し、該当部分をスキップします。API 1.56 以降で定義に誤りがあり `bad_argument` が返ったら、`last_error` を確認してください。1.0 を含む以前のバージョン向けのプラグインでは、引き続き 0 バイトのデータや任意のコンパウンドを渡せます。Calcite は読み取れるフィールドを残し、残りには既定値を使い、該当する定義ごとに 1 回警告します。

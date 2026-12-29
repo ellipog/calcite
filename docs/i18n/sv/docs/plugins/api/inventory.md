@@ -354,3 +354,81 @@ int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t
 | `item` | [`handle:registry_entry`](README.md#handles) | Ingrediensens post i föremålsregistret. |
 
 Resultat: [`handle:registry_entry`](README.md#handles). Registerposten för föremålet som blir kvar.
+
+## enchantment_conflicts
+
+Om förtrollningarna är likadana eller om den ena utesluter den andra. Returnerar `wrong_phase` under inläsning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.101 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `first` | [`handle:registry_entry`](README.md#handles) | Den första förtrollningen. |
+| `second` | [`handle:registry_entry`](README.md#handles) | Den andra förtrollningen. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## enchantment_supports
+
+Om förtrollningen kan användas på den här föremålstypen enligt nuvarande regler. Returnerar `wrong_phase` under inläsning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 486 | 1.101 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | Förtrollningen. |
+| `item` | [`handle:registry_entry`](README.md#handles) | Föremålstypen. |
+| `primary` | `bool` | Kräv också att föremålet är ett av de primära vid nivåbaserat urval. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## item_enchantment_preview
+
+Väljer förtrollningar utan att lägga till dem på föremålet eller använda spelarens frö. Bortser från befintliga nivåer. Returnerar `wrong_phase` under inläsning och `not_found` om taggen saknas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 487 | 1.101 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `stack` | `bytes` | En icke-tom föremålsstapel som NBT med eventuella ändringar i `enchantable`. |
+| `cost` | `i32` | Kostnaden i nivåer före slumpmässig justering, från 1 till 238609311. |
+| `seed` | `i64` | Fröet till en ny slumptalsgenerator av den äldre typen. |
+| `tag` | `str` | En förtrollningstagg utan `#` eller en tom sträng för alla förtrollningar. |
+
+Resultat: `bytes`. En namnlös NBT-sammansättning med en nivå av typen Int för varje förtrollnings-ID. Den är tom om ingen uppfyller kraven.
+
+## item_defaults
+
+Föremålstypens registrerade standardvärden före stackens ändringar och borttagningar.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 488 | 1.101 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | Föremålstypen. |
+
+Resultat: `bytes`. En binär NBT-tagg av typen compound med fullständiga komponent-ID:n som nycklar.

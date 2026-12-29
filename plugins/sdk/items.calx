@@ -4,7 +4,7 @@ module items
 
 import abi
 import calcite.{AbiError, Player, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, Uuid}
-import item_nbt.{item_bytes}
+import item_nbt.{item_bytes, same_item_tag}
 import kit.{Ctx, Nbt, checked, one_tag, plugin_id}
 import std.nbt.{Tag}
 
@@ -276,6 +276,83 @@ impl ItemEdit {
         _ = try checked(abi.item_component(ctx.token_of(), bytes, raw, mut out))
         if out.is_empty() { return none }
         return some(try one_tag(out))
+    }
+
+    /// The component IDs in the patch, including removals. Use change to
+    /// distinguish the two. A pending value may still equal its default.
+    pub fn changed_keys(self) -> List<String> {
+        var keys = List<String>()
+        for (name, _) in self.patch { keys.push(name.trim_prefix("!").copy()) }
+        return keys
+    }
+
+    fn defaults<C: Ctx>(self, ctx: C) -> LinkedMap<String, Tag> ! AbiError {
+        let item = try handle(ctx, REGISTRY_ITEM, self.id.copy())
+        var out = List<u8>()
+        _ = try checked(abi.item_defaults(ctx.token_of(), item, mut out))
+        let Tag.Compound(fields) = try one_tag(out) else fail AbiError { code: STATUS_BAD_LAYOUT }
+        return fields
+    }
+
+    fn apply_changes(self, values: mut LinkedMap<String, Tag>) {
+        for (key, value) in self.patch {
+            if key.starts_with("!") {
+                _ = values.remove(key[1..].copy())
+            } else {
+                values.insert(key.copy(), value.copy())
+            }
+        }
+    }
+
+    /// Snapshot the effective components of the finished stack in one map.
+    pub fn components<C: Ctx>(self, ctx: C) -> LinkedMap<String, Tag> ! AbiError {
+        let saved = try unpack(try self.build(ctx))
+        var values = try saved.defaults(ctx)
+        saved.apply_changes(mut values)
+        return values
+    }
+
+    /// Is the effective value different from the registered default?
+    pub fn overridden<C: Ctx>(self, ctx: C, name: String) -> bool ! AbiError {
+        let key = try qualified(name)
+        let current = try self.component(ctx, key.copy())
+        let defaults = try self.defaults(ctx)
+        let before = defaults.find(key) else return current != none
+        let after = current else return true
+        return not same_item_tag(before, after)
+    }
+
+    /// Copy selected overrides and removals. Inherited defaults stay with
+    /// the item type. Check the complete result before returning it.
+    pub fn with_changes<C: Ctx>(self, ctx: C, other: ItemEdit, take: FnMut(String) -> bool) -> ItemEdit ! AbiError {
+        let saved = try unpack(try other.build(ctx))
+        var next = self.copy()
+        for (name, value) in saved.patch {
+            let key = name.trim_prefix("!").copy()
+            if not take(key.copy()) { continue }
+            try next.reset(key)
+            next.patch.insert(name.copy(), value.copy())
+        }
+        return try unpack(try next.build(ctx))
+    }
+
+    /// Compare effective values, leaving both inputs untouched. Inactive
+    /// enchantments are saved outside the component patch and always count.
+    pub fn matches_without<C: Ctx>(self, ctx: C, other: ItemEdit, except: List<String>, ignore_count: bool = false) -> bool ! AbiError {
+        let left = try unpack(try self.build(ctx))
+        let right = try unpack(try other.build(ctx))
+        if left.id != right.id or (not ignore_count and left.count != right.count) { return false }
+        var a = try left.defaults(ctx)
+        var b = a.copy()
+        left.apply_changes(mut a)
+        right.apply_changes(mut b)
+        if not same_item_tag(left.inactive ?? Tag.End, right.inactive ?? Tag.End) { return false }
+        for name in except {
+            let key = try qualified(name)
+            _ = a.remove(key.copy())
+            _ = b.remove(key)
+        }
+        return same_item_tag(Tag.Compound(a), Tag.Compound(b))
     }
 
     /// Copy one resolved value. Absence also overrides the destination's default.

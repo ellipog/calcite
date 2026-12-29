@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 100u
-#define CALCITE_V1_ABI_VERSION 0x10064u
-#define CALCITE_V1_FN_COUNT 485u
+#define CALCITE_V1_ABI_MINOR 101u
+#define CALCITE_V1_ABI_VERSION 0x10065u
+#define CALCITE_V1_FN_COUNT 489u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2536,6 +2536,10 @@ typedef struct CalciteHostV1 {
     int32_t (*chunk_entities_loaded)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
     int32_t (*entity_nbt_remove)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
     int32_t (*player_reconfigure)(void* host, uint64_t ctx, uint64_t player, uint64_t task);
+    int32_t (*enchantment_conflicts)(void* host, uint64_t ctx, uint64_t first, uint64_t second);
+    int32_t (*enchantment_supports)(void* host, uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+    int32_t (*item_enchantment_preview)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*item_defaults)(void* host, uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4938,6 +4942,20 @@ CALCITE_V1_IMPORT("entity_nbt_remove") int32_t calcite_v1_entity_nbt_remove(uint
  * player who is dead or already configuring. (ID 484)
  */
 CALCITE_V1_IMPORT("player_reconfigure") int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+/* Whether the enchantments are the same or either excludes the other. Returns `wrong_phase` during
+ * load. (ID 485)
+ */
+CALCITE_V1_IMPORT("enchantment_conflicts") int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
+/* Whether the enchantment supports this item type under the current rules. Returns `wrong_phase`
+ * during load. (ID 486)
+ */
+CALCITE_V1_IMPORT("enchantment_supports") int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+/* Selects enchantments without applying them or using a player's seed. Ignores existing levels.
+ * Returns `wrong_phase` during load and `not_found` for a missing tag. (ID 487)
+ */
+CALCITE_V1_IMPORT("item_enchantment_preview") int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+/* The registered defaults of an item type, before any stack overrides or removals. (ID 488) */
+CALCITE_V1_IMPORT("item_defaults") int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
