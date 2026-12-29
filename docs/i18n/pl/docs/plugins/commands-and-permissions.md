@@ -57,7 +57,7 @@ Wtyczka prosi o uprawnienie `commands` w pliku `plugin.toml`. Serwer przyznaje j
 
 Oznacz funkcję atrybutem `@command("name")`, aby podczas wczytywania wtyczki zarejestrować ją jako polecenie `/name`. Parametry funkcji określają sposób wykonania polecenia.
 
-- Pierwszy parametr to kontekst. Gdy podasz `ctx: RegionCtx`, polecenie mogą wykonać tylko gracze, każdy w swoim regionie. Gdy podasz `ctx: GlobalCtx`, polecenie wykonuje się w instancji globalnej. Można je wtedy wydać także z konsoli lub przez RCON.
+- Pierwszy parametr to kontekst. Gdy podasz `ctx: RegionCtx`, polecenie mogą wykonać tylko gracze, każdy w swoim regionie. Gdy podasz `ctx: GlobalCtx`, polecenie wykonuje się w instancji globalnej. Można je wtedy wydać także z konsoli lub przez RCON. Gdy podasz `ctx: ServerCtx`, polecenie działa w zakresie serwera, jeśli wtyczka ma uprawnienie `whole_world`; mogą je wykonać gracze, konsola i RCON.
 - Opcjonalny drugi parametr `src: Source` wskazuje, kto wydał polecenie. Może to być `Source.Player(p)`, `Source.Console` lub `Source.Rcon`. Jeśli polecenie wydał gracz, `src.player()` zwraca jego uchwyt.
 - Pozostałe parametry to kolejne argumenty polecenia. Argument typu opcjonalnego (`Player?`) lub z wartością domyślną można pominąć. Wszystkie następne argumenty też muszą być opcjonalne.
 - Parametr `requires: "node"` wskazuje wymagany węzeł uprawnień, a `aliases: "a, b"` rejestruje to samo polecenie pod dodatkowymi nazwami.
@@ -97,7 +97,7 @@ Atrybut `@command` generuje kod odczytujący argumenty. Jeśli wtyczka sama reje
 | `need(value, name)` | Zwraca wartość lub błąd „missing argument”, jeśli brakuje wymaganego argumentu. |
 | `reply(ctx, text, failure)` | Wysyła `text` do nadawcy. Jeśli flaga `failure` jest ustawiona, tekst jest czerwony. |
 | `suggest(ctx, options)` | Odpowiada na prośbę o podpowiedzi. Wysyła pierwsze 256 propozycji. Wybrana propozycja zastępuje cały argument. Aby uzupełnić kolejne słowo argumentu typu `greedy`, zwróć znacznik złożony z polami `options` i `from`. W drugim polu podaj liczbę jednostek kodowych UTF-16 przed tym słowem. |
-| `command_spec(path, args, optional_from, permission, scope)` | Tworzy specyfikację dla funkcji `command_register`. Do tworzenia poszczególnych argumentów służy `arg_spec`. |
+| `command_spec(path, args, optional_from, permission, scope, replace)` | Tworzy specyfikację dla funkcji `command_register`. Parametr `replace` jest opcjonalny i po ustawieniu na true przejmuje `/<name>` od Vanilla, jak klucz specyfikacji poniżej. Do tworzenia poszczególnych argumentów służy `arg_spec`. |
 
 Jeśli pominięto argument, funkcje pomocnicze z prefiksem `arg_` zwracają `none`. Jeśli nie da się odczytać argumentu jako wartości oczekiwanego typu, zgłaszają błąd typu `Text`.
 

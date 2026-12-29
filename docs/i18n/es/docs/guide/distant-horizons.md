@@ -25,7 +25,7 @@ Los jugadores sin el mod pueden entrar en los tres.
    plugin install ridgeline
    ```
 
-2. Escribe `restart`. El registro dice `Loaded plugin ridgeline`.
+2. Escribe `restart`. El registro dice `Plugin ridgeline`.
 3. Si [ocultas las menas al x-ray](stop-xray.md), pon `anti_xray = 1` en `plugins/ridgeline/config.toml` antes de que se conecten jugadores, y vuelve a escribir `restart`. Ridgeline envía el terreno tal cual, así que `hide-ores` no lo cubre.
 
 ### Qué hacen los jugadores {#what-players-do}
