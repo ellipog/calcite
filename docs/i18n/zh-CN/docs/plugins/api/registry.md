@@ -69,7 +69,7 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 
 ## recipe_stream
 
-为模组客户端编码当前有效的配方，包括兼容的数据包配方、插件声明和 player_only 配方。自定义合成序列化器可通过 recipe_register 在 calcite:example 中提供经过验证的有序或无序合成示例。省略带有材料组件条件的配方和未提供示例的自定义匹配器。配方尚未就绪时返回 wrong_phase。
+为模组客户端编码当前配方表中的配方。包括已加载数据包中的配方，以及受支持的原版流编解码器能够表示的插件声明。自定义合成序列化器可通过 `calcite:example` 提供经过验证的有序或无序合成示例。仅玩家的配方也会包含。带有组件约束的原料和没有示例的自定义匹配器会被省略。配方尚未就绪时返回 `wrong_phase`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -88,7 +88,7 @@ int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, s
 
 ## recipe_holders_stream
 
-为模组客户端编码当前有效的配方，包括兼容的数据包配方、插件声明和 player_only 配方。自定义合成序列化器可通过 recipe_register 在 calcite:example 中提供经过验证的有序或无序合成示例。省略带有材料组件条件的配方和未提供示例的自定义匹配器。配方尚未就绪时返回 wrong_phase。
+将当前配方编码为原版配方持有者，并包含其中出现的配方类型。自定义合成序列化器可通过 `calcite:example` 提供经过验证的有序或无序合成示例。仅玩家的配方也会包含。带有组件约束的原料和没有示例的自定义匹配器会被省略。配方尚未就绪时返回 `wrong_phase`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

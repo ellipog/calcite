@@ -7,7 +7,7 @@ description: So funktioniert die Plugin-API von Calcite. Hier findest du die Auf
 
 Von tools/gen_plugin_abi.calx aus plugins/api/v1/calcite_v1.toml generiert. Nicht bearbeiten.
 
-Version 1.67, basierend auf [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Den Entwurf findest du in [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Version 1.68, basierend auf [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Den Entwurf findest du in [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Die stabile, flache ABI zwischen Calcite und seinen Plugins. Native Plugins greifen über die an `calcite_v1_bind` übergebene Host-Tabelle darauf zu. WASM-Plugins importieren dieselben Funktionen aus dem Modul `calcite_v1`. Als Argumente dienen ausschließlich einfache C- und WASM-Werte: Ganzzahlen, Gleitkommazahlen, 64-Bit-Handles, ein Kontexttoken sowie Paare aus Zeiger und Länge für den eigenen Speicher des Plugins.
 
@@ -156,7 +156,7 @@ Ein Handle ist ein `u64`. Bits 0 bis 31 enthalten den Slotindex, Bits 32 bis 55 
 
 ## Berechtigungen {#capabilities}
 
-Ein Plugin fordert Berechtigungen in `plugin.toml` an. Standardmäßig erhält es alle außer denen, die der Operator in `plugins/capabilities.toml` unter `deny` aufführt. Bei `require-trusted-plugins=true` genügt für die auf Anfrage erteilten Berechtigungen weiterhin die Anfrage. Alle anderen muss der Operator dort freigeben. Bis auf sechs Ausnahmen genügt es auch, das Plugin unter `trusted-plugins` als vertrauenswürdig einzustufen (D15, D2514).
+Ein Plugin fordert seine Berechtigungen in `plugin.toml` an. Standardmäßig erhält es alle, die der Betreiber in `plugins/capabilities.toml` nicht verweigert. Für `ore_settings` ist dort immer eine ausdrückliche Freigabe nötig. Bei `require-trusted-plugins=true` genügt für die entsprechend gekennzeichneten Berechtigungen die Anforderung. Die anderen muss der Betreiber dort freigeben oder, soweit zulässig, das Plugin in `trusted-plugins` eintragen (D15, D2514).
 
 | Berechtigung | Bit | Auf Anfrage erteilt | Erlaubt |
 | --- | --- | --- | --- |
@@ -194,6 +194,7 @@ Ein Plugin fordert Berechtigungen in `plugin.toml` an. Standardmäßig erhält e
 | `data_folder` | 29 | nein | Den unter `data_folder` in `plugin.toml` angegebenen Ordner `plugins/<data_folder>/` mit synchronen Aufrufen lesen und beschreiben. Bei `require-trusted-plugins=true` muss der Operator dies erlauben oder das Plugin als vertrauenswürdig einstufen. |
 | `web` | 32 | nein | Webanfragen von außen an ein Programm auf diesem Rechner weiterleiten, das zuvor nur dieser Rechner erreichen konnte. |
 | `reserved_loot` | 33 | nein | Ungeöffnete Truhen und Fässer anhand ihrer Beutetabelle reservieren. Im strengen Modus brauchen selbst vertrauenswürdige Plugins eine ausdrückliche Freigabe. |
+| `ore_settings` | 34 | nein | Ändert vier Erzeinstellungen in `calcite.properties` für den nächsten Start. Der Betreiber muss dies ausdrücklich erlauben, auch bei vertrauenswürdigen Plugins mit `require-trusted-plugins=false`. |
 
 ### Importe nach Berechtigung {#imports-by-capability}
 
@@ -230,6 +231,7 @@ Importiert eine `plugin.wasm` eine dieser `calcite_v1`-Funktionen, muss sie die 
 | `live` | `live_event`, `live_block_get`, `live_blocks_read`, `live_block_set`, `live_block_break`, `live_block_update`, `live_signal`, `live_signal_set`, `live_tick_schedule`, `live_block_entity_read`, `live_block_entity_write`, `live_chunk_state`, `live_worlds`, `live_world`, `live_clip`, `live_collide`, `live_level_event`, `live_destroy_progress`, `live_sound`, `live_particles`, `live_game_event`, `live_explode`, `live_drops`, `live_loot`, `live_light`, `live_biome`, `live_survives`, `live_entities`, `live_entity`, `live_entity_by_uuid`, `live_entity_spawn`, `live_item_spawn`, `live_entity_remove`, `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_set`, `live_entity_read`, `live_entity_write`, `live_entity_kept`, `live_entity_keep`, `live_entity_client`, `live_entity_slot`, `live_entity_hurt`, `live_entity_ride`, `live_entity_riders`, `live_entity_stack`, `live_entity_stack_set`, `live_watchers`, `live_chunk_watchers`, `live_player`, `live_player_stack`, `live_player_stack_set`, `live_player_give`, `live_player_cooldown`, `live_player_grant`, `live_player_stat_add`, `live_player_using`, `live_menu_open`, `live_menu_slots`, `live_menu_slot`, `live_menu_number`, `live_menu_close`, `live_container`, `live_container_read`, `live_container_set`, `live_container_side`, `live_container_may`, `live_tag`, `live_resources`, `live_resource`, `live_item`, `live_burn_time`, `live_act`, `live_stack_encode`, `live_stack_decode`, `live_stack_json`, `live_may_build`, `live_craft`, `live_player_stacks`, `live_block_shape`, `live_block_entity_client`, `live_portal_exit`, `live_entity_effect`, `live_fluid_tick`, `live_scores`, `live_objective_add`, `live_score_set`, `live_player_stat_value`, `live_text_resolve`, `live_entity_level`, `live_entity_box`, `live_entity_seat`, `live_entity_held`, `live_entity_spawn_data`, `live_entity_numbered`, `live_entity_extra`, `live_entity_watch`, `live_block_projectile`, `live_entity_attacked`, `live_entity_event`, `live_tree`, `live_entity_through`, `live_dispense`, `live_entity_block_effects`, `live_may_build_as`, `live_block_boxes`, `live_may_use`, `live_entity_swing`, `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data`, `live_data_fix`, `live_block_placed`, `live_guarded`, `live_chunk_pause` |
 | `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename` |
 | `web` | `web_route`, `web_url` |
+| `ore_settings` | `ore_setting` |
 
 ## Exporte {#exports}
 

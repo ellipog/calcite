@@ -57,7 +57,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 
 `@command("name")` 用于函数，在插件加载时将其注册为 `/name`。函数的参数决定它如何运行：
 
-- 第一个参数是上下文。使用 `ctx: RegionCtx` 时，只有玩家能运行它，并在玩家所在的区域中运行。使用 `ctx: GlobalCtx` 时，它在全局实例中运行，除玩家外，控制台和 RCON 也能运行它。
+- 第一个参数是上下文。使用 `ctx: RegionCtx` 时，只有玩家能运行它，并在玩家所在的区域中运行。使用 `ctx: GlobalCtx` 时，它在全局实例中运行，除玩家外，控制台和 RCON 也能运行它。使用 `ctx: ServerCtx` 时（插件需获得 `whole_world` 能力），它在服务器作用域中运行，玩家、控制台和 RCON 都能运行它。
 - 接下来可选的 `src: Source` 表示运行者：`Source.Player(p)`、`Source.Console` 或 `Source.Rcon`。如果是玩家运行的，`src.player()` 给出该玩家。
 - 其余参数按顺序是命令的参数。类型为可选（`Player?`）或带有默认值的参数可以省略，其后的每个参数也必须是可选的。
 - `requires: "node"` 指定所需的权限节点，`aliases: "a, b"` 以其他名称注册同一条命令。
@@ -97,7 +97,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `need(value, name)` | 该值；必需参数缺失时，失败并给出“missing argument”。 |
 | `reply(ctx, text, failure)` | 向发送者发送 `text`，`failure` 为 true 时显示为红色。 |
 | `suggest(ctx, options)` | 答复补全请求。只发送前 256 个选项，它们会替换整个参数。要补全 `greedy` 参数中靠后的单词，请把输出设为包含 `options` 和 `from` 的复合标签，`from` 是该单词之前的 UTF-16 单元数。 |
-| `command_spec(path, args, optional_from, permission, scope)` | 构建 `command_register` 接受的规格。每个参数由 `arg_spec` 构建。 |
+| `command_spec(path, args, optional_from, permission, scope, replace)` | 构建 `command_register` 接受的规格；`replace` 可选，为 true 时像下文的规格键一样占用原版的 `/<name>`。每个参数由 `arg_spec` 构建。 |
 
 `arg_` 系列辅助函数对未给出的参数返回 `none`，对无法按该类型读取的参数以 `Text` 失败。
 
@@ -162,6 +162,7 @@ impl Part for KitCommand {
 | `default: Access.Everyone`（默认） | `everyone` | 所有玩家。 |
 | `default: Access.Op, level: n` | `op_level_1` 到 `op_level_4` | 等级 `n` 及以上的管理员。未给出 `level` 时为 1。 |
 | `default: Access.Nobody` | `nobody` | 任何人都没有，直到权限提供者授予。 |
+| 仅 `permission_register` | `not_op` | 所有不是管理员的玩家。 |
 
 声明了权限提供者的插件可以为任何玩家授予或拒绝任何节点。设为 `require-trusted-plugins=true` 时，权限提供者对 Minecraft 命令的授予只有在插件同时拥有 `session_op` 时才有效，拒绝则始终有效。提供者无意见时，使用默认值。见[提供者](providers.md)。没有任何插件注册的节点只有等级 4 的管理员拥有。要授予 Minecraft 命令的提供者应在其 `plugin.toml` 中申请 `session_op`。
 
@@ -174,11 +175,11 @@ impl Part for KitCommand {
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `command_register(spec)` | 根据 NBT 规格注册一条命令：其字面路径、参数及其解析器、第一个可选参数、权限节点和作用域。返回命令的句柄。`@command` 会调用它。仅限全局实例的加载阶段。需要 `commands`。 | 规格无法读取时返回 `bad_layout`，原因写入服务器日志：路径超过 8 个词、某个词不是 1 到 64 个小写字母、数字、`_`、`-` 或 `.`（第一个词前面可以有一个 `/`）、参数超过 16 个、两个参数同名、`message` 参数的名称超过 16 个字符、限制与解析器不符，或使用了插件命令不能使用的解析器。插件已注册过该路径，或同一位置上有同名的字面量和参数时返回 `conflict`。插件 ID 含有 `.`（不能用作命令前缀）时返回 `bad_argument`。插件没有 `whole_world` 而规格的 `replace` 为 true 时返回 `missing_capability`。加载之后调用返回 `wrong_phase`。 |
-| `command_reply(text, failure)` | 回复当前命令的运行者，`failure` 为 true 时显示为红色。`text` 是 NBT 文本组件。回复在调用返回时按顺序发送，调用失败时丢弃。区域或全局实例。 | `text` 不是文本组件或超过 1 MiB 时返回 `bad_argument`。调用排队的更改超过 8 MiB 后返回 `budget_exceeded`。 |
-| `command_run_console(line)` | 将不带 `/` 的命令加入队列，在同步屏障处以控制台身份执行。失败的回调所排入的命令会被丢弃。全局实例。需要 `console`，它可以运行任何现有的命令，因此设为 `require-trusted-plugins=true` 时，管理员必须[授予它](capabilities-and-budgets.md#capabilities)或信任该插件。 | 空行或包含换行符时返回 `bad_argument`；调用耗尽效果预算时返回 `budget_exceeded`。 |
+| `command_reply(text, failure)` | 回复当前命令的运行者，`failure` 为 true 时显示为红色。`text` 是 NBT 文本组件。回复在调用返回时按顺序发送，调用失败时丢弃。区域、全局实例、server 和 live。 | `text` 不是文本组件或超过 1 MiB 时返回 `bad_argument`。调用排队的更改超过 8 MiB 后返回 `budget_exceeded`。 |
+| `command_run_console(line)` | 将不带 `/` 的命令加入队列，在同步屏障处以控制台身份执行。失败的回调所排入的命令会被丢弃。全局实例、server 和 live。需要 `console`，它可以运行任何现有的命令，因此设为 `require-trusted-plugins=true` 时，管理员必须[授予它](capabilities-and-budgets.md#capabilities)或信任该插件。 | 空行或包含换行符时返回 `bad_argument`；调用耗尽效果预算时返回 `budget_exceeded`。 |
 | `permission_register(node, granted_to)` | 注册一个节点及其 `PermissionDefault`。再次注册会更改其默认值。`@permission` 会调用它。仅限全局实例的加载阶段。 | 节点无效或默认值大于 6 时返回 `bad_argument`。节点已由其他插件注册时返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `permission_register_namespace(prefix, granted_to)` | 为 `prefix` 下的每个节点设置默认值，包括之后才首次使用的节点，例如 `homes.warp` 下的 `homes.warp.spawn`。不包括前缀本身。在插件卸载之前一直有效。仅限全局实例的加载阶段。 | 前缀不是插件的 ID 且不在其下、超过 126 字节，或默认值大于 6 时返回 `bad_argument`。加载之后调用返回 `wrong_phase`。 |
-| `permission_check(player, node)` | 玩家是否拥有该节点：1 表示是，0 表示否。如果有插件声明了权限提供者，则询问该提供者，否则按默认值和玩家的管理员等级判断。区域、全局实例和 net。 | 句柄不是玩家的句柄时返回 `bad_handle`。服务器不认识该玩家时返回 `stale_handle`。在权限提供者自己的检查中调用时返回 `denied`。 |
+| `permission_check(player, node)` | 玩家是否拥有该节点：1 表示是，0 表示否。如果有插件声明了权限提供者，则询问该提供者，否则按默认值和玩家的管理员等级判断。区域、全局实例、net、server 和 live。 | 句柄不是玩家的句柄时返回 `bad_handle`。服务器不认识该玩家时返回 `stale_handle`。在权限提供者自己的检查中调用时返回 `denied`。 |
 
 同时适用多个时，权限提供者的答复优先，其次是节点自己的注册，最后是最长的前缀。
 

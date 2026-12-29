@@ -321,7 +321,7 @@ Ein Spieler öffnet einen Container.
 | `pos` | `block_pos` | nein | Der Block des Containers. Bei Containern ohne Block, etwa dem einer Entität, entfällt dieses Feld. Optional. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nein | Das Inventar des Containers. |
 | `reserved_by` | `str` | nein | Das Plugin, das diesen ungeöffneten Behälter reserviert hat. Seit 1.62. Optional. |
-| `loot_action` | [`enum:LootAction`](types.md#lootaction) | ja | Nur der Besitzer kann Beute auswürfeln lassen oder eine gespeicherte Ansicht fortsetzen. Mit `none` nimmt er die Anforderung zurück. Seit 1.62. Optional. |
+| `loot_action` | [`enum:LootAction`](types.md#lootaction) | ja | Nur der Besitzer kann `roll` (Beute auswürfeln lassen) oder `resume` (eine gespeicherte Ansicht fortsetzen) anfordern. Mit `none` nimmt er die Anforderung zurück. Seit 1.62. Optional. |
 | `loot_result` | [`enum:LootAction`](types.md#lootaction) | nein | Nur der Besitzer erhält das Ergebnis. Bei `resume` ist das Inventar leer, bei `roll` enthält es die neue Beute. Seit 1.62. Optional. |
 
 ## container_close

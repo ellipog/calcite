@@ -120,6 +120,16 @@ El host lee el archivo cuando se carga el plugin, y de nuevo cuando una [recarga
 | `config_read()` | El texto de `config.toml` tal como está en este tick. En una región o en la instancia global. | |
 | `config_write_default(toml)` | Escribe `toml` como configuración si aún no hay archivo, o añade las claves de él que le faltan al archivo. El archivo se escribe cuando la carga tiene éxito. `@config` la llama. Instancia global, solo durante la carga. | `bad_argument` si `toml` no es TOML. `io_error` si el archivo existente no se puede leer. Un archivo que no se puede escribir se registra en el log. `wrong_phase` después de la carga. |
 
+## Ajustes de ocultación de minerales del servidor {#server-ore-settings}
+
+Solicita `commands` y `ore_settings` en `plugin.toml` (`api_version = "1.68"`) y pide al propietario que [conceda el permiso explícitamente](../guide/configuration.md#anti-xray). Restringe el comando a los administradores. En el manejador de un comando de región, global o de servidor, usa `try ctx.ore_setting("hide-ores", "true")`. Pasa cada clave como máximo una vez por comando.
+
+`hide-ores` y `hide-ores-raycast` admiten `true` o `false`. `hide-ores-decoys` admite `false`, `veins`, `true` (equivale a `veins`) o `full`. `hide-ores-extra-blocks` admite hasta 64 ID de bloques registrados separados por comas, como `vault,trial_spawner`. Una cadena vacía borra la lista. El límite es de 4096 bytes con los espacios de nombres incluidos.
+
+La llamada pone el cambio en cola. Si el manejador termina correctamente sin responder con un error, Calcite guarda los cambios juntos fuera del hilo del tick para el próximo arranque. Consulta el registro para ver los valores anteriores y nuevos o un error de escritura.
+
+Una clave repetida o una escritura pendiente devuelven `conflict`. Una clave o un valor no válidos devuelven `bad_argument`, un bloque desconocido devuelve `not_found` y una llamada fuera de un comando, incluido el autocompletado, devuelve `wrong_phase`. Durante la grabación, la reproducción o el apagado o si la escritura está desactivada, se devuelve `denied`. Se rechazan los ajustes controlados por variables de entorno y las entradas ambiguas del archivo.
+
 ## La carpeta de datos {#the-data-folder}
 
 Un plugin que antes era de Java tiene sus archivos en `plugins/<Name>/`, y los lee y escribe en medio de su código. Puede seguir haciendo ambas cosas. `data_folder`, en `plugin.toml`, indica una carpeta de `plugins/`, y las llamadas siguientes trabajan en ella y responden al momento, también en `on_load`:

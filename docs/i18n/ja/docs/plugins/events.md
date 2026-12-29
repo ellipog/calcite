@@ -206,7 +206,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"player_mined"`、`"player_break_result"` | `mine_as_player` |
 | `"virtual_menu"` | `virtual` |
 
-既定では、サーバー管理者が拒否しない限り、サーバーはマニフェストが要求する権限を付与します。`require-trusted-plugins=true` の場合、`action_audit`、`protect_mining`、`mining_observer`、`visibility_control`、`reserved_loot`、`mine_as_player`、`mine_from_origin` は、`trusted-plugins` にあるプラグインでも、それぞれ `plugins/capabilities.toml` の `grant` が必要です。[権限](capabilities-and-budgets.md#capabilities)を参照してください。
+デフォルトでは、管理者が拒否しない限り、これらのイベントに必要な権限は要求すると付与されます。`require-trusted-plugins=true` の場合、`action_audit`、`protect_mining`、`mining_observer`、`visibility_control`、`reserved_loot`、`mine_as_player`、`mine_from_origin` は、`trusted-plugins` にあるプラグインでも、それぞれ `plugins/capabilities.toml` の `grant` が必要です。[権限](capabilities-and-budgets.md#capabilities)を参照してください。
 
 ## イベント {#events}
 

@@ -206,7 +206,7 @@ Todo handler precisa de `events`. Estes precisam de mais uma, e a inscrição se
 | `"player_mined"`, `"player_break_result"` | `mine_as_player` |
 | `"virtual_menu"` | `virtual` |
 
-Por padrão, o servidor concede o que o manifesto pede, a menos que o operador negue. Com `require-trusted-plugins=true`, `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player` e `mine_from_origin` precisam cada uma de um `grant` em `plugins/capabilities.toml`, mesmo para um plugin em `trusted-plugins`. Veja [capacidades](capabilities-and-budgets.md#capabilities).
+Por padrão, o servidor concede as capacidades pedidas para esses eventos, a menos que o operador as negue. Com `require-trusted-plugins=true`, `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player` e `mine_from_origin` precisam cada uma de um `grant` em `plugins/capabilities.toml`, mesmo para um plugin em `trusted-plugins`. Veja [capacidades](capabilities-and-budgets.md#capabilities).
 
 ## Eventos {#events}
 

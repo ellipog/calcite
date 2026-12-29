@@ -321,7 +321,7 @@ En spelare håller på att öppna en behållare.
 | `pos` | `block_pos` | nej | Behållarens block, utelämnat för en behållare utan block, som en entitets. Valfritt. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nej | Behållarens inventarium. |
 | `reserved_by` | `str` | nej | Insticksprogrammet som reserverade den här oöppnade behållaren. Från och med 1.62. Valfritt. |
-| `loot_action` | [`enum:LootAction`](types.md#lootaction) | ja | Bara ägaren kan begära nytt byte eller återuppta en sparad vy. Med `none` drar ägaren tillbaka sin begäran. Från och med 1.62. Valfritt. |
+| `loot_action` | [`enum:LootAction`](types.md#lootaction) | ja | Bara ägaren kan begära `roll` (nytt byte) eller `resume` (återuppta en sparad vy). Med `none` drar ägaren tillbaka sin begäran. Från och med 1.62. Valfritt. |
 | `loot_result` | [`enum:LootAction`](types.md#lootaction) | nej | Bara ägaren får resultatet. Vid `resume` är inventariet tomt och vid `roll` innehåller det det nya bytet. Från och med 1.62. Valfritt. |
 
 ## container_close

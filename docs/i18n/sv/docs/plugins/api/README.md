@@ -7,7 +7,7 @@ description: Så fungerar plugin-API:et i Calcite, med anropskonvention, version
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-Version 1.67, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Version 1.68, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når det genom värdtabellen som lämnas till `calcite_v1_bind`; WASM-pluginer importerar samma funktioner från modulen `calcite_v1`. Argument är bara vanliga C- och WASM-värden: heltal, flyttal, 64-bitarshandtag, en kontexttoken och par av pekare och längd in i pluginens eget minne.
 
@@ -156,7 +156,7 @@ Ett handtag är en `u64`: platsens index i bit 0 till 31, platsens generation i 
 
 ## Behörigheter {#capabilities}
 
-En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom de som operatören listar under `deny` i `plugins/capabilities.toml`. Med `require-trusted-plugins=true` behöver de som ges på begäran inget mer. Resten kräver att operatören ger dem där eller, för alla utom sex, litar på pluginen med `trusted-plugins` (D15, D2514).
+Ett insticksprogram begär behörigheter i `plugin.toml`. Som standard får det alla som operatören inte nekat i `plugins/capabilities.toml`, utom `ore_settings` som alltid kräver uttryckligt tillstånd där. Med `require-trusted-plugins=true` räcker det att begära de behörigheter som ges på begäran. Övriga måste operatören ge där eller, om behörigheten tillåter det, lista insticksprogrammet i `trusted-plugins` (D15, D2514).
 
 | Behörighet | Bit | Ges på begäran | Tillåter |
 | --- | --- | --- | --- |
@@ -194,6 +194,7 @@ En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom
 | `data_folder` | 29 | nej | Läsa och skriva mappen som `data_folder` anger i `plugin.toml`, `plugins/<data_folder>/`, med anrop som svarar direkt. Med `require-trusted-plugins=true` måste operatören ge behörigheten, eller så måste pluginen vara betrodd. |
 | `web` | 32 | nej | Skicka webbförfrågningar utifrån vidare till ett program på den här maskinen, som annars bara kunde nås härifrån. |
 | `reserved_loot` | 33 | nej | Reservera oöppnade kistor och tunnor efter vilken loot-tabell de använder. I strikt läge behöver även betrodda pluginer ett uttryckligt medgivande. |
+| `ore_settings` | 34 | nej | Ändra fyra malminställningar i `calcite.properties` för nästa start. Ägaren måste alltid ge uttryckligt tillstånd, även för betrodda insticksprogram med `require-trusted-plugins=false`. |
 
 ### Importer efter behörighet {#imports-by-capability}
 
@@ -230,6 +231,7 @@ En `plugin.wasm` som importerar någon av de här `calcite_v1`-funktionerna mås
 | `live` | `live_event`, `live_block_get`, `live_blocks_read`, `live_block_set`, `live_block_break`, `live_block_update`, `live_signal`, `live_signal_set`, `live_tick_schedule`, `live_block_entity_read`, `live_block_entity_write`, `live_chunk_state`, `live_worlds`, `live_world`, `live_clip`, `live_collide`, `live_level_event`, `live_destroy_progress`, `live_sound`, `live_particles`, `live_game_event`, `live_explode`, `live_drops`, `live_loot`, `live_light`, `live_biome`, `live_survives`, `live_entities`, `live_entity`, `live_entity_by_uuid`, `live_entity_spawn`, `live_item_spawn`, `live_entity_remove`, `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_set`, `live_entity_read`, `live_entity_write`, `live_entity_kept`, `live_entity_keep`, `live_entity_client`, `live_entity_slot`, `live_entity_hurt`, `live_entity_ride`, `live_entity_riders`, `live_entity_stack`, `live_entity_stack_set`, `live_watchers`, `live_chunk_watchers`, `live_player`, `live_player_stack`, `live_player_stack_set`, `live_player_give`, `live_player_cooldown`, `live_player_grant`, `live_player_stat_add`, `live_player_using`, `live_menu_open`, `live_menu_slots`, `live_menu_slot`, `live_menu_number`, `live_menu_close`, `live_container`, `live_container_read`, `live_container_set`, `live_container_side`, `live_container_may`, `live_tag`, `live_resources`, `live_resource`, `live_item`, `live_burn_time`, `live_act`, `live_stack_encode`, `live_stack_decode`, `live_stack_json`, `live_may_build`, `live_craft`, `live_player_stacks`, `live_block_shape`, `live_block_entity_client`, `live_portal_exit`, `live_entity_effect`, `live_fluid_tick`, `live_scores`, `live_objective_add`, `live_score_set`, `live_player_stat_value`, `live_text_resolve`, `live_entity_level`, `live_entity_box`, `live_entity_seat`, `live_entity_held`, `live_entity_spawn_data`, `live_entity_numbered`, `live_entity_extra`, `live_entity_watch`, `live_block_projectile`, `live_entity_attacked`, `live_entity_event`, `live_tree`, `live_entity_through`, `live_dispense`, `live_entity_block_effects`, `live_may_build_as`, `live_block_boxes`, `live_may_use`, `live_entity_swing`, `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data`, `live_data_fix`, `live_block_placed`, `live_guarded`, `live_chunk_pause` |
 | `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename` |
 | `web` | `web_route`, `web_url` |
+| `ore_settings` | `ore_setting` |
 
 ## Exporter {#exports}
 

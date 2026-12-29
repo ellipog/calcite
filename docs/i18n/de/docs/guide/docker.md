@@ -223,7 +223,7 @@ Soll die Generierung von Gelände Vorrang haben, setze `leave-cpu-for-ticks=fals
 
 `chunk-workers` bestimmt weiterhin die Zahl der Threads für die Weltgenerierung. Die Zahl der Threads zum Lesen und Speichern von Chunks richtet sich bis zu einer Obergrenze von 10 ebenfalls danach. Ältere Builds bemessen ihre Threadpools nach den Prozessoren des Hosts und schreiben die obige Zeile nicht ins Log. Setze `chunk-workers` bei diesen Builds um eins niedriger als das CPU-Limit. Verwende bei 4 CPUs `CALCITE_PROPERTY_CHUNK_WORKERS=3` oder im Panel `chunk-workers=3` in `calcite.properties`.
 
-Ab drei Prozessoren verteilt der Server auch das Spawnen von Kreaturen, zufällige Ticks und die Verarbeitung von Regen und Schnee auf mehrere Threads, wenn Spieler weit voneinander entfernt sind. Im englischen Log steht dann `Parallel regions: on`. Um selbst darüber zu entscheiden, setze `parallel-regions` auf `true` oder `false` oder verwende `CALCITE_PROPERTY_PARALLEL_REGIONS`.
+Ab drei Prozessoren verteilt der Server auch das Spawnen von Kreaturen, zufällige Ticks und die Verarbeitung von Regen und Schnee auf mehrere Threads, wenn Spieler weit voneinander entfernt sind. Im Log steht dann `Parallele Regionen: an`. Um selbst darüber zu entscheiden, setze `parallel-regions` auf `true` oder `false` oder verwende `CALCITE_PROPERTY_PARALLEL_REGIONS`.
 
 ### Eigenes Image {#your-own-image}
 

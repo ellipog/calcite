@@ -164,6 +164,7 @@ export const STORE_PL: StoreDict = {
 		capabilities: 'Uprawnienia',
 		grant: '(przy włączonym require-trusted-plugins wymaga zgody, chyba że wtyczka jest zaufana)',
 		ownerGrant: '(przy włączonym require-trusted-plugins wymaga zgody)',
+		alwaysGrant: '(zawsze wymaga wyraźnej zgody właściciela serwera)',
 	},
 	capabilities: {
 		events: 'Reaguje na zdarzenia w grze',
@@ -200,6 +201,7 @@ export const STORE_PL: StoreDict = {
 		hold_tick: 'Może wstrzymać pracę serwera na maksymalnie 5 sekund za każdym razem',
 		web: 'Udostępnia pod adresem serwera strony internetowe programu działającego na tym komputerze',
 		live: 'Korzysta z własnej pamięci, aby natychmiast odczytywać i zmieniać świat, jego byty oraz graczy',
+		ore_settings: 'Zmienia sposób ukrywania rud na serwerze od następnego uruchomienia',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

@@ -120,6 +120,16 @@ greeting = "Welcome back"
 | `config_read()` | このティック時点の `config.toml` のテキスト。リージョンまたはグローバルインスタンス。 | |
 | `config_write_default(toml)` | ファイルがまだなければ `toml` を設定として書き込み、あればファイルにないキーを追加します。ファイルは読み込みが成功したときに書き込まれます。`@config` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。 | `toml` が TOML でなければ `bad_argument`。既存のファイルが読み取れなければ `io_error`。書き込めないファイルはログに記録されます。読み込み後は `wrong_phase`。 |
 
+## サーバーの鉱石の非表示設定 {#server-ore-settings}
+
+`plugin.toml` (`api_version = "1.68"`) で `commands` と `ore_settings` を要求し、所有者に[明示的な付与](../guide/configuration.md#anti-xray)を依頼してください。コマンドは管理者だけが実行できるようにします。リージョン、グローバル、サーバーの各スコープのコマンドハンドラーで `try ctx.ore_setting("hide-ores", "true")` を呼び出します。キーごとに 1 コマンドにつき 1 回まで設定できます。
+
+`hide-ores` と `hide-ores-raycast` は `true` または `false` を受け付けます。`hide-ores-decoys` は `false`、`veins`、`true`（`veins` と同じ）、`full` を受け付けます。`hide-ores-extra-blocks` には `vault,trial_spawner` のように、登録済みのブロック ID をカンマ区切りで 64 個まで指定します。空文字列でリストを消去します。名前空間を含めて 4096 バイト以内にしてください。
+
+呼び出しが成功すると変更がキューに入ります。ハンドラーが失敗の応答を返さずに正常終了すると、Calcite がティックスレッドの外で変更をまとめて書き込み、次回起動時に反映します。変更前後の値や書き込みエラーはログで確認します。
+
+キーの重複時や前の書き込みが未完了の場合は `conflict` が返ります。キーや値が不正なら `bad_argument`、未知のブロックなら `not_found`、コマンド処理以外（入力候補の生成時など）では `wrong_phase` が返ります。記録中、再生中、サーバーの停止処理中、書き込み禁止時には `denied` が返ります。環境変数で上書きされる設定やファイル内で解釈が曖昧な項目への書き込みは拒否されます。
+
 ## データフォルダー {#the-data-folder}
 
 もともと Java プラグインだったプラグインのファイルは `plugins/<Name>/` にあり、コードの途中でそのファイルを読み書きします。Calcite でも同じことができます。`plugin.toml` の `data_folder` で `plugins/` 内のフォルダーを 1 つ指定すると、以下の呼び出しがその中で動き、`on_load` でもその場で結果を返します。
