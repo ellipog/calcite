@@ -10,7 +10,7 @@ module storage.entities
 
 import datafix.chunk.{upgrade_entity_chunk}
 import datafix.fixes.{Upgrade}
-import nbt.tag.{Tag}
+import nbt.tag.{Tag, put_end, put_entry, put_int_entry, put_key, put_list_head}
 import protocol.ids.{DATA_VERSION}
 import server.log.{Entry}
 import storage.chunk.{field_error}
@@ -90,7 +90,9 @@ impl EntityChunk {
         match tags.remove("Entities") {
             none => {},
             some(Tag.List(items)) => {
-                var rest = reversed(items)
+                var rest = items
+                rest.reverse()
+                entities.reserve(rest.len())
                 var i: i32 = 0
                 while let item = rest.pop() {
                     match item {
@@ -124,15 +126,93 @@ pub fn write_entities(pos: ChunkPos, entities: own List<Tag>?) -> Tag? {
     return some(Tag.Compound(root))
 }
 
+fn put_be_i32(out: mut List<u8>, v: i32) {
+    let u = u32.wrap(v)
+    out.push(u8.wrap(u >> 24u32))
+    out.push(u8.wrap(u >> 16u32))
+    out.push(u8.wrap(u >> 8u32))
+    out.push(u8.wrap(u))
+}
+
+/// Streams an empty entity chunk directly to unnamed binary NBT in exact `JavaHashMap` key order
+/// (`Position`, `DataVersion`, `Entities`), without allocating a root `Tag.Compound`.
+pub fn write_empty_entities_bytes(pos: ChunkPos, out: mut List<u8>) {
+    out.reserve(64usize)
+    out.push(10u8)
+    out.push(0u8)
+    out.push(0u8)
+    put_key(mut out, 11, "Position")
+    put_be_i32(mut out, 2)
+    put_be_i32(mut out, pos.x)
+    put_be_i32(mut out, pos.z)
+    put_int_entry(mut out, "DataVersion", DATA_VERSION)
+    put_key(mut out, 9, "Entities")
+    put_list_head(mut out, 0, 0)
+    put_end(mut out)
+}
+
+/// Streams an entity chunk directly to unnamed binary NBT in exact `JavaHashMap` key order
+/// (`Position`, `DataVersion`, `Entities`), matching `write_entities(pos, some(entities))!.write_unnamed`.
+pub fn write_entities_bytes(pos: ChunkPos, entities: List<Tag>, out: mut List<u8>) {
+    if entities.is_empty() {
+        write_empty_entities_bytes(pos, mut out)
+        return
+    }
+    out.push(10u8)
+    out.push(0u8)
+    out.push(0u8)
+    put_key(mut out, 11, "Position")
+    put_be_i32(mut out, 2)
+    put_be_i32(mut out, pos.x)
+    put_be_i32(mut out, pos.z)
+    put_int_entry(mut out, "DataVersion", DATA_VERSION)
+    var all_compound = true
+    for e in entities {
+        if e.id() != 10u8 {
+            all_compound = false
+            break
+        }
+    }
+    if all_compound {
+        put_key(mut out, 9, "Entities")
+        put_list_head(mut out, 10, entities.len())
+        for e in entities {
+            e.write_payload(mut out)
+        }
+    } else {
+        put_entry(mut out, "Entities", Tag.List(entities.copy()))
+    }
+    put_end(mut out)
+}
+
+@test
+fn write_entities_bytes_matches_tag() {
+    let pos = ChunkPos { x: -17, z: 42 }
+    var a = List<u8>()
+    write_empty_entities_bytes(pos, mut a)
+    var b = List<u8>()
+    write_entities(pos, some(List<Tag>()))!.write_unnamed(mut b)
+    assert(a == b, "empty entity chunk bytes differ")
+
+    var m = JavaHashMap<String, Tag>()
+    m.insert("id", Tag.Str(String("minecraft:pig")))
+    let list: List<Tag> = [Tag.Compound(m)]
+    var c = List<u8>()
+    write_entities_bytes(pos, list, mut c)
+    var d = List<u8>()
+    write_entities(pos, some(list))!.write_unnamed(mut d)
+    assert(c == d, "populated entity chunk bytes differ")
+}
+
 // Where the chunk's `Position` says it is, as `loadEntities` reads it with `ChunkPos.CODEC`,
 // with the lines that logs.
 fn position(pos: ChunkPos, tags: JavaHashMap<String, Tag>, lines: mut List<Entry>) -> Placed {
     var stored: ChunkPos? = none
-    if tags.contains("Position") {
+    if let ptag = tags.find("Position") {
         var error: String? = none
-        let ints = tags["Position"].fixed_ints(2, mut error)
+        let ints = ptag.fixed_ints(2, mut error)
         if let message = error {
-            lines.push(Entry.error(field_error("Position", tags["Position"], message)))
+            lines.push(Entry.error(field_error("Position", ptag, message)))
         }
         if let xz = ints {
             stored = some(ChunkPos { x: xz[0], z: xz[1] })
@@ -147,14 +227,4 @@ fn position(pos: ChunkPos, tags: JavaHashMap<String, Tag>, lines: mut List<Entry
     }
     lines.push(Entry.error("Chunk file at [{pos.x}, {pos.z}] is in the wrong location. (Expected [{pos.x}, {pos.z}], got [{at.x}, {at.z}])"))
     return Placed.Misplaced(at)
-}
-
-// The list's elements, last first, to pop in order.
-fn reversed(items: own List<Tag>) -> List<Tag> {
-    var rest = items
-    var out = List<Tag>()
-    while let item = rest.pop() {
-        out.push(item)
-    }
-    return out
 }

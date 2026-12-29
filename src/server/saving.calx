@@ -58,11 +58,11 @@ import server.entity_io.{EntityGate}
 import server.player_save.{PlayerSaveSnap, build_player_tag}
 import server.users.{KnownUsers}
 import storage.chunk.{SaveCache}
-import storage.entities.{write_entities}
+import storage.entities.{write_entities_bytes}
 import storage.held.{Contents, Room}
 import storage.section_delta.{MAX_SECTION_PAYLOAD, SectionState, read_section_state}
-import storage.region.{Compression}
-import storage.regions.{encode_tag}
+import storage.region.{Compression, encode_cached}
+import storage.regions.{encode_tag_cached}
 import storage.rescue.{Journal, JournalSetup, LiveJournal, ProviderMutation, Record, SAVER, dimension_of as storage_dimension, end_past, forget_ended, is_chunk_key, journal_files, keep_past, mark_all_past, mark_dimension_past, mark_past, marked_at, mark_stores_past, remove_journals, remove_plugin_file, shared_provider_record, shared_record_problem, shared_section_record, spatial_key}
 import storage.saved.{SavedFiles}
 import storage.store.{Checkpointed, Given, JournalRevision, JournalWrite, MUTATE_BATCH_BYTES, MUTATE_BATCH_MAX, NO_ROOM, Prepared, ProviderCheckpoint, RecordKind, checkpoint_contents, kinds}
@@ -651,6 +651,8 @@ struct Saver {
     // The newest tick of a batch handed over.
     last_tick: u64 = 0
     save_cache: SaveCache? = none
+    nbt_buf: List<u8> = List<u8>()
+    comp_buf: List<u8> = List<u8>()
     // The levels' chunk IO threads, which write no chunk ahead of the journal, and the game time
     // they were last told its batches are on the disk up to (CAL-1040).
     gates: List<ChunkGate> = List<ChunkGate>()
@@ -2574,12 +2576,14 @@ impl Saver {
                 if encoded == none { fail why }
                 encoded
             },
-            Save.Entities(_, _, tag) => if let t = tag { some(encode_tag(t, Compression.Deflate)) } else { none },
+            Save.Entities(_, _, tag) => if let t = tag { some(encode_tag_cached(t, Compression.Deflate, mut self.nbt_buf, mut self.comp_buf)) } else { none },
             Save.EntitiesSnap(_, _, items) => {
                 let tags = materialize_deferred_entity_tags(items.value)
-                if let t = write_entities(pos, some(tags)) { some(encode_tag(t, Compression.Deflate)) } else { none }
+                self.nbt_buf.clear()
+                write_entities_bytes(pos, tags, mut self.nbt_buf)
+                some(encode_cached(self.nbt_buf, Compression.Deflate, mut self.comp_buf))
             },
-            Save.Poi(_, _, tag) => some(encode_tag(tag, Compression.Deflate)),
+            Save.Poi(_, _, tag) => some(encode_tag_cached(tag, Compression.Deflate, mut self.nbt_buf, mut self.comp_buf)),
             _ => return none,
         }
         return some(try checkpoint_contents(pos, bytes, mut self.notes))
@@ -2925,7 +2929,7 @@ impl Saver {
             },
             Save.Entities(folder, pos, tag) => {
                 let bytes = match tag {
-                    some(t) => encode_tag(t, Compression.Deflate),
+                    some(t) => encode_tag_cached(t, Compression.Deflate, mut self.nbt_buf, mut self.comp_buf),
                     none => List<u8>(),
                 }
                 return some((spatial_key(folder, pos), tick, bytes))
@@ -2935,15 +2939,14 @@ impl Saver {
                 let bytes = if tags.is_empty() {
                     List<u8>()
                 } else {
-                    match write_entities(pos, some(tags)) {
-                        some(t) => encode_tag(t, Compression.Deflate),
-                        none => List<u8>(),
-                    }
+                    self.nbt_buf.clear()
+                    write_entities_bytes(pos, tags, mut self.nbt_buf)
+                    encode_cached(self.nbt_buf, Compression.Deflate, mut self.comp_buf)
                 }
                 return some((spatial_key(folder, pos), tick, bytes))
             },
             Save.Plugin(key, bytes, _) => return some((key.copy(), tick, bytes.copy())),
-            Save.Poi(folder, pos, tag) => return some((spatial_key(folder, pos), tick, encode_tag(tag, Compression.Deflate))),
+            Save.Poi(folder, pos, tag) => return some((spatial_key(folder, pos), tick, encode_tag_cached(tag, Compression.Deflate, mut self.nbt_buf, mut self.comp_buf))),
         }
     }
 
