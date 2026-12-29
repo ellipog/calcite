@@ -54,8 +54,10 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 要在放置前移除部分结构起点，请用 `stages: 1` 仅包装这个阶段。此示例用 `Prune.call_next` 向下一层请求起点，保留废弃矿井以外的所有结构。起点描述的是当前区块的生成计划，不能证明方块已经放置。
 
+`/locate`、探险家地图、末影之眼和海豚都会忽略这个过滤器。它们可能指向最终不会生成的结构起点。
+
 ```calx
-import calcite.{AbiError, WorldgenCtx}
+import calcite.{AbiError, STATUS_BUDGET_EXCEEDED, WorldgenCtx}
 import calcite.attrs.{override, plugin}
 import calcite.structure_filter.{StructureFilter}
 
@@ -68,12 +70,20 @@ pub struct Cutstarts {
 pub fn prune(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
     let stage = try ctx.worldgen_stage()
     let data = try Prune.call_next(ctx, op, input)
-    let starts = try StructureFilter.read(stage, data)
+    let starts = match StructureFilter.read(stage, data.copy()) {
+        ok(value) => value,
+        err(e) => {
+            if e.code == STATUS_BUDGET_EXCEEDED { return data }
+            fail e
+        },
+    }
     return starts.retain(|start| start.structure != "minecraft:mineshaft")
 }
 ```
 
 `StructureFilter.read` 要求传入独立的 NBT 数据，其中包含带命名空间的 ID、当前区块的坐标和非空的结构部件列表。每个部件的 `BB` 数组必须按顺序列出六个整数坐标。过滤器会拒绝格式错误或重复的条目、容器嵌套超过 64 层的数据，以及编码大小或服务器计算的 NBT 大小超过 2 MiB 的数据。服务器仍会检查对注册表和模板的引用。
+
+如果编码后的大小或服务器计算的 NBT 大小超过 2 MiB，SDK 会返回 `STATUS_BUDGET_EXCEEDED`。容器嵌套超过 64 层时也会返回同一状态。此时，示例会跳过整个区块的过滤，原样返回下一层提供的字节。这样就能保留所有起点并继续生成区块。其他错误仍会导致提供器调用失败。
 
 使用 `len` 和 `get` 可以读取结构 ID、区块坐标、引用计数，以及各部件的 ID 和包含两端的边界。`retain` 保留起点的顺序和每个保留起点的所有字节，包括未知字段。全部保留时会返回原始字节，全部移除时会返回编码后的空列表。如果返回空字节缓冲区，服务器将沿用下一层的结果。
 

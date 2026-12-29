@@ -54,8 +54,10 @@ Jeśli zastępujesz etap `structure_starts`, zwróć przez `invocation_output` l
 
 Aby usunąć wybrane wpisy początkowe przed rozmieszczeniem struktur, użyj `stages: 1` i obejmij funkcją tylko ten etap. W przykładzie `Prune.call_next` pobiera wpisy z następnej warstwy, po czym filtr zachowuje wszystkie struktury oprócz opuszczonych kopalń. Wpis opisuje plan dla tego chunka. Nie potwierdza, że umieszczono już jakiekolwiek bloki.
 
+`/locate`, mapy odkrywcy, oczy Endera i delfiny ignorują ten filtr. Mogą wskazać początek struktury, która nigdy nie zostanie wygenerowana.
+
 ```calx
-import calcite.{AbiError, WorldgenCtx}
+import calcite.{AbiError, STATUS_BUDGET_EXCEEDED, WorldgenCtx}
 import calcite.attrs.{override, plugin}
 import calcite.structure_filter.{StructureFilter}
 
@@ -68,12 +70,20 @@ pub struct Cutstarts {
 pub fn prune(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
     let stage = try ctx.worldgen_stage()
     let data = try Prune.call_next(ctx, op, input)
-    let starts = try StructureFilter.read(stage, data)
+    let starts = match StructureFilter.read(stage, data.copy()) {
+        ok(value) => value,
+        err(e) => {
+            if e.code == STATUS_BUDGET_EXCEEDED { return data }
+            fail e
+        },
+    }
     return starts.retain(|start| start.structure != "minecraft:mineshaft")
 }
 ```
 
 `StructureFilter.read` oczekuje samodzielnych danych NBT z identyfikatorami zawierającymi przestrzeń nazw, współrzędnymi bieżącego chunka i niepustą listą części. Tablica `BB` każdej części musi zawierać sześć całkowitych współrzędnych we właściwej kolejności. Filtr odrzuca błędne lub powtarzające się wpisy, zagnieżdżenia przekraczające 64 poziomy kontenerów oraz dane większe niż 2 MiB po zakodowaniu lub według obliczeń serwera dla NBT. Serwer nadal sprawdza odwołania do rejestrów i szablonów.
+
+Jeśli rozmiar po zakodowaniu lub rozmiar danych NBT obliczony przez serwer przekracza 2 MiB, SDK zwraca `STATUS_BUDGET_EXCEEDED`. Ten sam kod oznacza też przekroczenie limitu 64 poziomów zagnieżdżenia kontenerów. W tym przykładzie filtr pomija wtedy cały chunk i zwraca bez zmian bajty z następnej warstwy. Wszystkie wpisy początkowe zostają zachowane, a generowanie trwa dalej. Pozostałe błędy nadal powodują niepowodzenie wywołania dostawcy.
 
 Za pomocą `len` i `get` odczytasz identyfikator struktury, współrzędne chunka, liczbę odwołań i części wraz z ich identyfikatorami i granicami obejmującymi oba końce. `retain` zachowuje kolejność i wszystkie bajty pozostawionych wpisów, w tym nieznane pola. Gdy zachowasz wszystko, otrzymasz oryginalne bajty. Gdy usuniesz wszystko, otrzymasz zakodowaną pustą listę. Pusty bufor bajtów spowodowałby ponowne użycie wyniku następnej warstwy.
 

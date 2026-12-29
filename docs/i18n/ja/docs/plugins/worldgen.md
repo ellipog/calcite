@@ -54,8 +54,10 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 配置前に一部の開始データを取り除くには、`stages: 1` でこの段階だけをラップします。この例では `Prune.call_next` で次の層から開始データを取得し、廃坑以外の構造物を残します。開始データはこのチャンクでの生成計画を表すもので、ブロックの配置が済んだことを示すものではありません。
 
+`/locate`、探検家の地図、エンダーアイ、イルカはこのフィルターを考慮しません。実際には生成されない構造物の開始位置を示すことがあります。
+
 ```calx
-import calcite.{AbiError, WorldgenCtx}
+import calcite.{AbiError, STATUS_BUDGET_EXCEEDED, WorldgenCtx}
 import calcite.attrs.{override, plugin}
 import calcite.structure_filter.{StructureFilter}
 
@@ -68,12 +70,20 @@ pub struct Cutstarts {
 pub fn prune(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
     let stage = try ctx.worldgen_stage()
     let data = try Prune.call_next(ctx, op, input)
-    let starts = try StructureFilter.read(stage, data)
+    let starts = match StructureFilter.read(stage, data.copy()) {
+        ok(value) => value,
+        err(e) => {
+            if e.code == STATUS_BUDGET_EXCEEDED { return data }
+            fail e
+        },
+    }
     return starts.retain(|start| start.structure != "minecraft:mineshaft")
 }
 ```
 
 `StructureFilter.read` は、名前空間付きの ID、現在のチャンクの座標、空でないピースのリストを含む単独の NBT を受け取ります。各ピースの `BB` 配列には 6 個の整数座標を正しい順序で指定します。形式が不正な項目や重複した項目、コンテナの入れ子が 64 段を超えるデータは拒否されます。エンコード後のサイズとサーバーが算出する NBT のサイズのどちらにも 2 MiB の上限があります。レジストリやテンプレートへの参照は引き続きサーバーが確認します。
+
+エンコード後のサイズか、サーバーが算出する NBT のサイズのどちらかが 2 MiB を超えると、SDK は `STATUS_BUDGET_EXCEEDED` を返します。コンテナの入れ子が 64 段を超えた場合も同じステータスが返ります。この例ではチャンク全体のフィルタリングを省略し、次の層から受け取ったバイト列をそのまま返します。これによりすべての開始データが保持され、生成が続きます。それ以外のエラーではプロバイダーの呼び出しが失敗します。
 
 `len` と `get` で、構造物の ID、チャンクの座標、参照数、各ピースの ID と両端を含む境界を読み取れます。`retain` は残す開始データの順序とバイト列を未知のフィールドも含めて維持します。すべて残すと元のバイト列が返り、すべて取り除くとエンコード済みの空リストが返ります。空のバイトバッファを返すと次の層の結果が再利用されます。
 

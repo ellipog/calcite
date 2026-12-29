@@ -54,8 +54,10 @@ Para `structure_starts`, un reemplazo devuelve mediante `invocation_output` una 
 
 Para quitar algunos inicios antes de colocar las estructuras, envuelve solo esta etapa con `stages: 1`. El ejemplo pide los inicios a la siguiente capa con `Prune.call_next` y conserva todas las estructuras salvo las minas abandonadas. Un inicio describe lo previsto para este chunk. No confirma que ya se hayan colocado bloques.
 
+`/locate`, los mapas de exploración, los ojos de ender y los delfines ignoran este filtro. Pueden señalar el inicio de una estructura que nunca llega a generarse.
+
 ```calx
-import calcite.{AbiError, WorldgenCtx}
+import calcite.{AbiError, STATUS_BUDGET_EXCEEDED, WorldgenCtx}
 import calcite.attrs.{override, plugin}
 import calcite.structure_filter.{StructureFilter}
 
@@ -68,12 +70,20 @@ pub struct Cutstarts {
 pub fn prune(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
     let stage = try ctx.worldgen_stage()
     let data = try Prune.call_next(ctx, op, input)
-    let starts = try StructureFilter.read(stage, data)
+    let starts = match StructureFilter.read(stage, data.copy()) {
+        ok(value) => value,
+        err(e) => {
+            if e.code == STATUS_BUDGET_EXCEEDED { return data }
+            fail e
+        },
+    }
     return starts.retain(|start| start.structure != "minecraft:mineshaft")
 }
 ```
 
 `StructureFilter.read` espera NBT independiente con identificadores que incluyan el espacio de nombres, las coordenadas del chunk actual y una lista no vacía de piezas. Cada pieza debe tener seis coordenadas enteras en orden en el arreglo `BB`. El filtro rechaza entradas incorrectas o duplicadas, más de 64 contenedores anidados y datos que superen los 2 MiB por tamaño codificado o según el cálculo de NBT del servidor. El servidor sigue comprobando las referencias al registro y a las plantillas.
+
+Si el tamaño codificado o el tamaño del NBT calculado por el servidor supera los 2 MiB, el SDK devuelve `STATUS_BUDGET_EXCEEDED`. Se devuelve el mismo estado si se superan los 64 contenedores anidados. El ejemplo omite el filtrado de todo el chunk y devuelve sin cambios los bytes de la siguiente capa. Así se conservan todos los inicios y continúa la generación. Los demás errores siguen haciendo que falle el proveedor.
 
 Con `len` y `get` puedes leer el identificador de la estructura, las coordenadas del chunk, el número de referencias y las piezas con sus identificadores y límites inclusivos. `retain` conserva el orden y todos los bytes de cada inicio que se mantiene, incluidos los campos desconocidos. Si conservas todo, devuelve los bytes originales. Si lo quitas todo, devuelve una lista vacía codificada. Un búfer de bytes vacío reutilizaría el resultado de la siguiente capa.
 

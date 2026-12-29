@@ -2,6 +2,9 @@
 module test.plugin_structure_filter
 
 import nbt.snbt.{parse}
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import server.log.{Entry}
 import plugin.abi_v1.{AbiHandle, HANDLE_WORLD, WORLDGEN_STAGE_FEATURES}
 import plugin.loader.{PluginHost, Settings}
 import plugin.service_host.{LiveInputs, Snapshot}
@@ -14,7 +17,10 @@ import std.fs.{copy_dir_all, is_file, temp_dir, write_text}
 import std.path.{join}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes, published, run_child}
 import world.chunk.{Chunk}
-import worldgen.generator.{StartsResult}
+import worldgen.generator.{GenSetup, StartsResult, TerrainHook, Worker, setup_data}
+import worldgen.provider_starts.{encode_starts}
+import worldgen.terrain_tape.{RecordedStarts, ReplayTerrain, TerrainTape, encode_recorded_starts}
+import worldgen.structures.{Rings}
 
 const CODE: str = #"
 import calcite.{AbiError, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_WRONG_PHASE, StageInfo, WORLDGEN_STAGE_FEATURES, WorldgenCtx}
@@ -107,7 +113,13 @@ fn bad_inputs(stage: StageInfo, data: List<u8>) {
 pub fn prune(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
     let stage = try ctx.worldgen_stage()
     let data = try Prune.call_next(ctx, op, input)
-    let starts = try StructureFilter.read(stage, data.copy())
+    let starts = match StructureFilter.read(stage, data.copy()) {
+        ok(value) => value,
+        err(e) => {
+            if e.code == STATUS_BUDGET_EXCEEDED { return data }
+            fail e
+        },
+    }
     assert(starts.get(starts.len()) == none)
     if let start = starts.get(0) {
         if start.structure == "minecraft:buried_treasure" {
@@ -157,7 +169,7 @@ fn run(dir: String) {
         settings.wasm = some(WasmConfig { allow_download: true, limits: WasmLimits { fuel_per_ms: 1000000000000 } })
     }
     var host = PluginHost.before_packs(settings)
-    host.bind_registries(regs)
+    host.bind_registries(regs.copy())
     var tape = LiveInputs {}
     host.publish_services(Snapshot { worlds: [(AbiHandle.make(HANDLE_WORLD, 0, 1).raw, "minecraft:overworld")] }, mut tape)
     if host.load_order != ["cutstarts"] { panic("loading cutstarts failed: {host.take_notices()}") }
@@ -176,6 +188,49 @@ fn run(dir: String) {
     assert(some_kept.bytes == wire([first, last]))
     let StartsResult.Replaced(no_starts) = hook.value.replace_starts(-1, 2, table, source, wire([middle]), none, none) else panic("expected an encoded empty list: {host.take_notices()}")
     assert(no_starts.bytes == [9, 0, 0, 0, 0, 0])
+
+    // A deeply nested extension is outside the reader's budget. Let the
+    // server keep its own bytes rather than failing the provider.
+    var deep = mixed[..mixed.len() - 1]
+    for _ in 0..63 { deep.extend([9, 0, 1, 120, 10, 0, 0, 0, 1]) }
+    for _ in 0..64 { deep.push(0) }
+    let StartsResult.Vanilla = hook.value.replace_starts(-1, 2, table, source, deep, none, none) else panic("budget prevented generation")
+
+    // Here a real plains village shares a chunk with a mineshaft. Its third
+    // piece occupies more space at generation time than the template alone.
+    let blocks = regs.value.builtin[regs.value.find_builtin("block")!].copy()
+    var setup = GenSetup {
+        settings: "minecraft:overworld", seed: -173,
+        data: some(Shared(Data.of_zip(vanilla_jar("oracle/jars/server-26.4.1.jar")!))),
+        uncarvable: blocks.tag_values("uncarvable"), blocks: blocks, table: table.copy(),
+        fluids: regs.value.builtin[regs.value.find_builtin("fluid")!].copy(),
+        biomes: regs.value.synced[regs.value.find("worldgen/biome")!].copy(),
+    }
+    var lines = List<Entry>()
+    let zip = setup_data(setup, mut lines)!
+    var plain = Worker.new(zip.copy(), setup.copy())!
+    setup.terrain_hook = some(hook.copy())
+    var pruned = Worker.new(zip.copy(), setup.copy())!
+    let rings = Rings { sets: [], lists: [] }
+    let (x, z) = (-733, -1446)
+    let (before, warnings) = plain.starts_one(x, z, rings.copy(), false)
+    assert(warnings.is_empty() and before.len() == 2)
+    assert(before[0].id == "minecraft:mineshaft" and before[1].id == "minecraft:village_plains")
+    let village = before[1].copy()
+    assert(village.pieces[2].bb.min_y == 76 and village.pieces[2].bb.max_y == 89)
+    let (after, errors) = pruned.starts_one(x, z, rings.copy(), false)
+    assert(errors.is_empty() and after.len() == 1 and after[0].id == village.id)
+    assert(after[0].tag().java_equals(village.tag()), "a retained village changed during filtering")
+
+    let recorded = TerrainTape.new()
+    let bytes = encode_recorded_starts(RecordedStarts { id: "cutstarts", output: encode_starts(after)! })
+    assert(recorded.take_in(x, z, bytes, table, 24, [String("cutstarts")]) == none)
+    setup.terrain_hook = some(TerrainHook.new(ReplayTerrain.new(recorded.copy())))
+    var replay = Worker.new(zip, setup)!
+    recorded.looking(true)
+    let (replayed, issues) = replay.starts_one(x, z, rings, false)
+    recorded.looking(false)
+    assert(issues.is_empty() and replayed.len() == 1 and replayed[0].tag().java_equals(village.tag()))
     host.shutdown()
 }
 

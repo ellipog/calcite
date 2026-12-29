@@ -407,4 +407,4 @@ int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t*
 | --- | --- | --- |
 | `chunk` | [`handle:chunk`](README.md#handles) | A chunk in this region, from `chunk_at` or the current `chunk_load` event. |
 
-Result: `bytes`. Little-endian chunk X and Z as `i32`, then records to the end. Each has the UTF-8 ID length in bytes as `u32`, the saved reference count as `i32`, the piece count as `u32`, the ID and one inclusive `BlockBox` per piece in saved order.
+Result: `bytes`. Little-endian chunk X and Z as `i32`, then starts to the end. Each start and each piece begins with its payload length as `u32`, excluding the length itself. A start has the UTF-8 ID length as `u32`, the reference count as `i32`, the piece count as `u32`, the ID and the pieces in saved order. Each piece has the UTF-8 kind length as `u32`, an inclusive `BlockBox` and the kind, empty if unknown. Skip any trailing bytes within a record.

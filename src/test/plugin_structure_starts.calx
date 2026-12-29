@@ -16,7 +16,7 @@ import calcite.{AbiError, BlockBox, Chunk, DATA_OWNER_GLOBAL, LIFETIME_SESSION, 
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, from_bytes, to_bytes}
 import calcite.structure_starts.{ChunkStarts, StructurePlacement}
-import std.bytes.{put_i32_le, put_u32_le}
+import std.bytes.{put_i32_le, put_u32_le, set_u32_le}
 import std.nbt.{Tag}
 
 @plugin(id: "landmarks", api: "1.100")
@@ -35,33 +35,58 @@ fn check_boxes() ! AbiError {
     put_i32_le(mut bytes, -1)
     put_i32_le(mut bytes, 2)
     let id = String("test:hall")
+    put_u32_le(mut bytes, 0)
     put_u32_le(mut bytes, u32.wrap(id.len()))
     put_i32_le(mut bytes, 7)
     put_u32_le(mut bytes, 2)
     bytes.extend(id.to_bytes())
     let west = BlockBox { min_x: -20, min_y: 4, min_z: 40, max_x: -16, max_y: 9, max_z: 44 }
     let east = BlockBox { min_x: -4, min_y: -2, min_z: 38, max_x: 2, max_y: 7, max_z: 42 }
+    let first = bytes.len()
+    let kind = String("test:tower")
+    put_u32_le(mut bytes, 29 + u32.wrap(kind.len()))
+    put_u32_le(mut bytes, u32.wrap(kind.len()))
     west.put(mut bytes)
+    bytes.extend(kind.to_bytes())
+    bytes.push(42) // A field added after the piece.
+    let second = bytes.len()
+    put_u32_le(mut bytes, 28)
+    put_u32_le(mut bytes, 0)
     east.put(mut bytes)
+    bytes.push(18) // A field added after the start.
+    let length = u32.wrap(bytes.len() - 12)
+    set_u32_le(mut bytes, 8, length)
     let snapshot = try ChunkStarts.read(bytes)
-    assert(snapshot.x == -1 and snapshot.z == 2 and snapshot.starts.len() == 1)
+    assert(snapshot.chunk_x == -1 and snapshot.chunk_z == 2 and snapshot.starts.len() == 1)
     let start = snapshot.starts[0].copy()
     assert(start.structure == id and start.references == 7 and start.pieces.len() == 2)
-    assert(start.pieces[0].min_x == -20 and start.pieces[1].max_x == 2)
+    assert(start.pieces[0].kind == kind and start.pieces[1].kind.is_empty())
+    assert(start.pieces[0].bounds.min_x == -20 and start.pieces[1].bounds.max_x == 2)
     let b = start.bounds
     assert(b.min_x == -20 and b.min_y == -2 and b.min_z == 38)
     assert(b.max_x == 2 and b.max_y == 9 and b.max_z == 44)
     rejected(bytes[0..7])
-    rejected(bytes[0..bytes.len() - 1])
-    bytes[20] = 255
-    rejected(bytes, STATUS_BAD_UTF8)
-    bytes[20] = 116
-    bytes[16] = 0
+    for n in 9usize..bytes.len() { rejected(bytes[0..n]) }
+    var extended = bytes.copy()
+    extended.extend(bytes[8..])
+    let both = try ChunkStarts.read(extended)
+    assert(both.starts.len() == 2 and both.starts[1].pieces[0].kind == kind)
+    for field in [8usize, 12, 20, first, first + 4, second, second + 4] {
+        var bad = bytes.copy()
+        set_u32_le(mut bad, field, u32.MAX)
+        rejected(bad)
+    }
+    for field in [24usize, first + 32] {
+        var bad = bytes.copy()
+        bad[field] = 255
+        rejected(bad, STATUS_BAD_UTF8)
+    }
+    set_u32_le(mut bytes, 8, length - 2)
     rejected(bytes)
-    bytes[16] = 255
+    set_u32_le(mut bytes, 8, length)
+    set_u32_le(mut bytes, second, 27)
     rejected(bytes)
-    bytes[16] = 2
-    bytes[8] = 255
+    set_u32_le(mut bytes, 20, 0)
     rejected(bytes)
 }
 
@@ -70,11 +95,11 @@ pub fn loaded(ctx: RegionCtx, e: Event) ! AbiError {
     let chunk = Chunk { raw: e.get<u64>("chunk")! }
     let bytes = try ctx.chunk_structure_starts(chunk)
     let view = try ChunkStarts.read(bytes)
-    if view.x != 64 or view.z != 0 { return }
+    if view.chunk_x != 64 or view.chunk_z != 0 { return }
     let world = World { raw: e.get<u64>("world")! }
     if (try ctx.world_name(world)) != "minecraft:overworld" { return }
     assert(view.starts.is_empty())
-    let persistent = try ctx.chunk_at(world, view.x, view.z)
+    let persistent = try ctx.chunk_at(world, view.chunk_x, view.chunk_z)
     assert(persistent.raw != chunk.raw and (try ctx.chunk_structure_starts(persistent)) == bytes)
     var data = LinkedMap<String, Tag>()
     data.insert("handle", Tag.Long(i64.wrap(chunk.raw)))
@@ -99,7 +124,7 @@ pub fn placed(ctx: RegionCtx, e: Event) ! AbiError {
     assert(stale.code == STATUS_STALE_HANDLE)
     let here = try ctx.chunk_at(result.world, 0, 0)
     let local = try ChunkStarts.read(try ctx.chunk_structure_starts(here))
-    assert(local.x == 0 and local.z == 0 and local.starts.is_empty())
+    assert(local.chunk_x == 0 and local.chunk_z == 0 and local.starts.is_empty())
     let err(denied) = Event.cancel(ctx, true) else panic("cancelled a completed command")
     assert(denied.code == STATUS_DENIED)
     try ctx.log(LOG_LEVEL_INFO, "pyramid placed")

@@ -54,8 +54,10 @@ För `structure_starts` returnerar en ersättning en NBT-lista med strukturstart
 
 För att ta bort vissa starter före placeringen kan du låta en funktion omsluta bara det här steget med `stages: 1`. Exemplet hämtar starterna från nästa lager med `Prune.call_next` och behåller alla strukturer utom övergivna gruvor. En start beskriver planen för den här chunken. Den bekräftar inte att några block har placerats.
 
+`/locate`, utforskarkartor, enderögon och delfiner ignorerar filtret. De kan peka på starten för en struktur som aldrig genereras.
+
 ```calx
-import calcite.{AbiError, WorldgenCtx}
+import calcite.{AbiError, STATUS_BUDGET_EXCEEDED, WorldgenCtx}
 import calcite.attrs.{override, plugin}
 import calcite.structure_filter.{StructureFilter}
 
@@ -68,12 +70,20 @@ pub struct Cutstarts {
 pub fn prune(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
     let stage = try ctx.worldgen_stage()
     let data = try Prune.call_next(ctx, op, input)
-    let starts = try StructureFilter.read(stage, data)
+    let starts = match StructureFilter.read(stage, data.copy()) {
+        ok(value) => value,
+        err(e) => {
+            if e.code == STATUS_BUDGET_EXCEEDED { return data }
+            fail e
+        },
+    }
     return starts.retain(|start| start.structure != "minecraft:mineshaft")
 }
 ```
 
 `StructureFilter.read` förväntar sig fristående NBT med namnrymd i alla ID:n, den aktuella chunkens koordinater och en lista med minst en del. Varje del ska ha sex heltalskoordinater i rätt ordning i fältet `BB`. Filtret avvisar felaktiga eller dubbla poster, fler än 64 nivåer av nästlade behållare och data som överskrider 2 MiB antingen i kodad form eller enligt serverns storleksberäkning för NBT. Servern kontrollerar fortfarande hänvisningar till register och mallar.
+
+Om den kodade storleken eller den storlek som servern beräknar för NBT överstiger 2 MiB blir svaret från SDK `STATUS_BUDGET_EXCEEDED`. Samma status gäller när fler än 64 behållare är nästlade i varandra. Exemplet hoppar då över filtreringen av hela chunken och returnerar byten från nästa lager oförändrade. Alla starter bevaras och genereringen fortsätter. Andra fel gör fortfarande att anropet till leverantören misslyckas.
 
 Med `len` och `get` kan du läsa strukturens ID, chunkens koordinater, antalet hänvisningar och delarna med deras ID:n och gränser inklusive båda ändpunkterna. `retain` bevarar ordningen och varje byte i de starter du behåller, även okända fält. Behåller du allt får du de ursprungliga byten. Tar du bort allt får du en kodad tom lista. En tom bytebuffert skulle återanvända resultatet från nästa lager.
 

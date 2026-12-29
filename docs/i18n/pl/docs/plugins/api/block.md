@@ -407,4 +407,4 @@ int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t*
 | --- | --- | --- |
 | `chunk` | [`handle:chunk`](README.md#handles) | Chunk w tym regionie uzyskany z `chunk_at` lub bieżącego zdarzenia `chunk_load`. |
 
-Wynik: `bytes`. Współrzędne X i Z chunka jako `i32`, a następnie rekordy do końca, wszystko w formacie little-endian. Każdy rekord zawiera długość identyfikatora UTF-8 w bajtach jako `u32`, zapisaną liczbę odwołań jako `i32`, liczbę części jako `u32`, identyfikator i po jednej `BlockBox` z granicami włącznie dla każdej części w kolejności zapisu.
+Wynik: `bytes`. Współrzędne X i Z chunka jako `i32` w porządku little-endian, a następnie początki aż do końca danych. Każdy początek i każda część zaczynają się od długości danych jako `u32`, bez uwzględniania samego pola długości. Początek zawiera długość identyfikatora w UTF-8 jako `u32`, liczbę odwołań jako `i32`, liczbę części jako `u32`, identyfikator i części w kolejności zapisu. Każda część zawiera długość nazwy typu w UTF-8 jako `u32`, obwiednię `BlockBox` wraz z granicami i nazwę typu, pustą dla nieznanego typu. Pomiń pozostałe bajty na końcu każdego rekordu.

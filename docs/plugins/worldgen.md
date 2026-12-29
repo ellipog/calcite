@@ -54,8 +54,10 @@ For `structure_starts`, a replacement returns an NBT list of saved-format struct
 
 To remove selected starts before placement, wrap just this stage with `stages: 1`. This example asks the next layer for its starts with `Prune.call_next` and keeps every structure except mineshafts. A start describes a plan for this chunk. It does not confirm that any blocks were placed.
 
+`/locate`, explorer maps, eyes of ender and dolphins ignore this filter. They can point to a structure start that never generates.
+
 ```calx
-import calcite.{AbiError, WorldgenCtx}
+import calcite.{AbiError, STATUS_BUDGET_EXCEEDED, WorldgenCtx}
 import calcite.attrs.{override, plugin}
 import calcite.structure_filter.{StructureFilter}
 
@@ -68,12 +70,20 @@ pub struct Cutstarts {
 pub fn prune(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
     let stage = try ctx.worldgen_stage()
     let data = try Prune.call_next(ctx, op, input)
-    let starts = try StructureFilter.read(stage, data)
+    let starts = match StructureFilter.read(stage, data.copy()) {
+        ok(value) => value,
+        err(e) => {
+            if e.code == STATUS_BUDGET_EXCEEDED { return data }
+            fail e
+        },
+    }
     return starts.retain(|start| start.structure != "minecraft:mineshaft")
 }
 ```
 
 `StructureFilter.read` expects standalone NBT with namespaced IDs, the current chunk coordinates and a nonempty list of pieces with six ordered integer coordinates in each `BB` array. It rejects malformed or duplicate entries, nesting beyond 64 containers and data over 2 MiB in either encoded size or the server’s NBT accounting. The server still checks registry and template references.
+
+If either the encoded size or the accounted NBT size exceeds 2 MiB, the SDK returns `STATUS_BUDGET_EXCEEDED`. The same status applies when nesting exceeds 64 containers. The example skips filtering for the entire chunk and returns the next layer’s bytes unchanged. This preserves all its starts and lets generation continue. Other errors still fail the provider.
 
 Use `len` and `get` to read a start’s structure ID, chunk coordinates, reference count and pieces with their IDs and inclusive bounds. `retain` preserves order and every byte of each kept start, including unknown fields. Keeping everything returns the original bytes. Removing everything returns an encoded empty list. An empty byte buffer would reuse the next layer’s result.
 

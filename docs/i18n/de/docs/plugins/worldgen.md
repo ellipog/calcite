@@ -54,8 +54,10 @@ Wenn du `structure_starts` ersetzt, gibst du über `invocation_output` eine NBT-
 
 Um vor dem Platzieren einzelne Starts zu entfernen, umschließe nur diesen Schritt mit `stages: 1`. Dieses Beispiel fragt die Starts der nächsten Ebene über `Prune.call_next` ab und behält alle Strukturen außer Minenschächten. Ein Start beschreibt die Planung für diesen Chunk. Er bestätigt nicht, dass bereits Blöcke platziert wurden.
 
+`/locate`, Entdeckerkarten, Enderaugen und Delfine ignorieren diesen Filter. Sie können auf einen Strukturstart verweisen, der nie generiert wird.
+
 ```calx
-import calcite.{AbiError, WorldgenCtx}
+import calcite.{AbiError, STATUS_BUDGET_EXCEEDED, WorldgenCtx}
 import calcite.attrs.{override, plugin}
 import calcite.structure_filter.{StructureFilter}
 
@@ -68,12 +70,20 @@ pub struct Cutstarts {
 pub fn prune(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
     let stage = try ctx.worldgen_stage()
     let data = try Prune.call_next(ctx, op, input)
-    let starts = try StructureFilter.read(stage, data)
+    let starts = match StructureFilter.read(stage, data.copy()) {
+        ok(value) => value,
+        err(e) => {
+            if e.code == STATUS_BUDGET_EXCEEDED { return data }
+            fail e
+        },
+    }
     return starts.retain(|start| start.structure != "minecraft:mineshaft")
 }
 ```
 
 `StructureFilter.read` erwartet eigenständige NBT-Daten mit IDs samt Namensraum, den Koordinaten des aktuellen Chunks und einer nicht leeren Liste von Teilen. Jedes Teil braucht im Array `BB` sechs ganzzahlige Koordinaten in der richtigen Reihenfolge. Der Filter weist fehlerhafte und doppelte Einträge sowie mehr als 64 ineinander verschachtelte Container zurück. Sowohl für die kodierte Größe als auch für die NBT-Größenberechnung des Servers gilt eine Obergrenze von 2 MiB. Der Server prüft weiterhin Verweise auf Registereinträge und Vorlagen.
+
+Übersteigt die kodierte Größe oder die vom Server berechnete NBT-Größe 2 MiB, gibt das SDK `STATUS_BUDGET_EXCEEDED` zurück. Derselbe Status gilt bei mehr als 64 ineinander verschachtelten Containern. Das Beispiel überspringt dann die Filterung für den gesamten Chunk und gibt die Bytes der nächsten Schicht unverändert zurück. So bleiben alle Starts erhalten und die Generierung geht weiter. Bei anderen Fehlern schlägt der Anbieteraufruf weiterhin fehl.
 
 Mit `len` und `get` liest du die Struktur-ID, die Chunk-Koordinaten, die Anzahl der Verweise und die Teile mit ihren IDs und Grenzen inklusive beider Endpunkte aus. `retain` erhält die Reihenfolge und jedes Byte der beibehaltenen Starts, auch unbekannte Felder. Behältst du alles, bekommst du die ursprünglichen Bytes zurück. Entfernst du alles, bekommst du eine kodierte leere Liste. Bei einem leeren Bytepuffer würde das Ergebnis der nächsten Ebene gelten.
 
