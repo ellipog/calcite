@@ -18,7 +18,7 @@ import worldgen.codec.{bool_of, field, float_range_field, int_of, int_range_fiel
 import worldgen.facts.{BlockSet, DOWN, EAST, Facts, NORTH, SOUTH, UP, WATER_FLUID, WEST, clockwise, direction_name, horizontal, opposite, step_x, step_y, step_z}
 import worldgen.interval.{Thrown}
 import worldgen.predicates.{Readers, list_of, read_blocks, read_direction}
-import worldgen.providers.{IntProvider, int_provider_field, next_below}
+import worldgen.providers.{IntProvider, int_provider_field, next_below, read_int_range}
 import worldgen.region.{Region}
 import worldgen.shapes.{Shape, set_live_block, update_edges}
 import worldgen.state_providers.{Providers, get_state, optional_state}
@@ -46,7 +46,7 @@ impl JavaHash for Pos {
 
 /// A trunk placer's kind and what it reads beyond the heights.
 pub enum TrunkKind {
-    Straight
+    Straight { width: IntProvider }
     Forking
     Giant
     MegaJungle
@@ -263,9 +263,14 @@ fn read_trunk(facts: Facts, rd: Readers, value: Json) -> TrunkPlacer ! String {
     let base = try int_range_field(m, "base_height", 0, 32)
     let rand_a = try int_range_field(m, "height_rand_a", 0, 24)
     let rand_b = try int_range_field(m, "height_rand_b", 0, 24)
-    var k = TrunkKind.Straight
+    var k = TrunkKind.Straight { width: IntProvider.Constant(1) }
     if kind == "minecraft:straight_trunk_placer" {
-        k = TrunkKind.Straight
+        // `IntProviders.POSITIVE_CODEC.optionalFieldOf("trunk_width", ConstantInt(1))`.
+        var width = IntProvider.Constant(1)
+        if let wv = field(m, "trunk_width") {
+            width = try read_int_range(wv, 1, 2147483647)
+        }
+        k = TrunkKind.Straight { width: width }
     } else if kind == "minecraft:forking_trunk_placer" {
         k = TrunkKind.Forking
     } else if kind == "minecraft:giant_trunk_placer" {
@@ -908,12 +913,34 @@ fn place_root<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: mut T
 
 fn place_trunk<T: RandomSource>(e: Env, ps: Providers, sin_table: SinTable, r: mut Region, rand: mut T, t: Tree, g: mut Grow, height: i32, x: i32, y: i32, z: i32) -> List<Attachment> ! Thrown {
     match t.trunk.kind {
-        TrunkKind.Straight => {
-            try place_below_trunk(e, ps, mut r, mut rand, t, mut g, x, y - 1, z)
-            for i in 0..height {
-                _ = try place_log(e, ps, mut r, mut rand, t, mut g, x, y + i, z, -1)
+        TrunkKind.Straight { width } => {
+            // `StraightTrunkPlacer.placeTrunk`: a square of `width` columns from `start` minus
+            // `(width - 1) / 2` to `start` plus `width / 2`, the below-trunk blocks then the logs
+            // at each height walked by `BlockPos.betweenClosed` (x fastest, then z), the count
+            // wrapping as Java's int product does. Its one attachment is at the square's lower
+            // corner, a double trunk only for a width of 2.
+            let w = try width.sample(mut rand)
+            let min = (w - 1) / 2
+            let lo_x = x - min
+            let lo_z = z - min
+            let end = w.wrapping_mul(w)
+            var index = 0
+            while index != end {
+                let dx = index % w
+                let dz = index / w
+                try place_below_trunk(e, ps, mut r, mut rand, t, mut g, lo_x + dx, y - 1, lo_z + dz)
+                index = index.wrapping_add(1)
             }
-            return [attach(x, y + height, z, 0, false)]
+            for iy in 0..height {
+                var log_index = 0
+                while log_index != end {
+                    let dx = log_index % w
+                    let dz = log_index / w
+                    _ = try place_log(e, ps, mut r, mut rand, t, mut g, lo_x + dx, y + iy, lo_z + dz, -1)
+                    log_index = log_index.wrapping_add(1)
+                }
+            }
+            return [attach(lo_x, y + height, lo_z, 0, w == 2)]
         },
         TrunkKind.Forking => return try forking_trunk(e, ps, mut r, mut rand, t, mut g, height, x, y, z),
         TrunkKind.Giant => return try giant_trunk(e, ps, mut r, mut rand, t, mut g, height, x, y, z),

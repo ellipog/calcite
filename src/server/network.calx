@@ -13312,6 +13312,9 @@ pub struct Network {
     agent_names: List<String> = List<String>()
     // The thread with the clients of the agents' players, once one has joined (CAL-3710).
     agent_players: AgentPlayers? = none
+    // The agents' calls of `leave_game` that aren't answered yet, the connections their players had
+    // then, and what their clients said to them.
+    agent_leaves: List<(u64, List<Conn>, AgentAnswer?)> = []
     see_stamps: Box<SeeStamps>? = none
 }
 
@@ -22131,6 +22134,8 @@ impl Network {
         }
         // Agents' calls that had no time left are run at the loop's next turn (CAL-3676).
         if not self.agent_jobs.is_empty() or not self.agent_runs.is_empty() { return false }
+        // A tick sees the player out before its agent hears that it left (CAL-3881).
+        if not self.agent_leaves.is_empty() { return false }
         // What a command asked of the updater is handed on at the loop's next turn.
         if not self.hot.update_asked.is_empty() or not self.hot.upgrade_asked.is_empty() { return false }
         if self.players_online() > 0 or not self.pregens.is_empty() or self.tick_rate.sprinting() {
@@ -53209,47 +53214,8 @@ impl Network {
             if not ints_hold(field_of(bounds, "full"), full) or not ints_hold(field_of(bounds, "empty"), empty) or not ints_hold(field_of(bounds, "occupied"), occupied) {
                 continue
             }
-            let wanted = match field_of(conditions.value, "items") {
-                Tag.List(l) => l.copy(),
-                _ => List<Tag>(),
-            }
-            if wanted.len() == 1 {
-                if changed == none or not item_holds(shared.value, wanted[0], changed, mut missing) {
-                    continue
-                }
-            } else if not wanted.is_empty() {
-                var left = wanted.copy()
-                for s in con.player.inventory.items {
-                    if left.is_empty() {
-                        break
-                    }
-                    if s != none {
-                        var still = List<Tag>()
-                        for p in left {
-                            if not item_may_hold(p, s) or not item_holds(shared.value, p, s, mut missing) {
-                                still.push(p.copy())
-                            }
-                        }
-                        left = still
-                    }
-                }
-                for e in [2usize, 3usize, 4usize, 5usize, 1usize, 6usize, 7usize] {
-                    if left.is_empty() {
-                        break
-                    }
-                    if con.player.inventory.equipment[e] != none {
-                        var still = List<Tag>()
-                        for p in left {
-                            if not item_may_hold(p, con.player.inventory.equipment[e]) or not item_holds(shared.value, p, con.player.inventory.equipment[e], mut missing) {
-                                still.push(p.copy())
-                            }
-                        }
-                        left = still
-                    }
-                }
-                if not left.is_empty() {
-                    continue
-                }
+            if not Network.inventory_items_hold(shared.value, conditions.value, changed, con.player.inventory, mut missing) {
+                continue
             }
             if not self.player_holds(con, conditions.value) {
                 continue
@@ -53261,6 +53227,43 @@ impl Network {
         }
         self.award_all(mut con, matched)
         return not matched.is_empty()
+    }
+
+    // A single predicate tests only the changed stack. For several, keep the indices still
+    // needed, so each occupied slot can use the same predicates without copying their NBT.
+    fn inventory_items_hold(loot: Loot, conditions: Tag, changed: Tag?, inv: Inventory, missing: mut List<String>) -> bool {
+        let Tag.Compound(m) = conditions else return true
+        let Tag.List(wanted) = m.find("items") else return true
+        if wanted.len() == 1 {
+            return changed != none and item_holds(loot, wanted[0], changed, mut missing)
+        }
+        var left = List<usize>()
+        left.reserve(wanted.len())
+        for i in 0..wanted.len() { left.push(i) }
+        for stack in inv.items {
+            if left.is_empty() { return true }
+            Network.match_inventory_slot(loot, wanted, mut left, stack, mut missing)
+        }
+        for e in [2usize, 3usize, 4usize, 5usize, 1usize, 6usize, 7usize] {
+            if left.is_empty() { return true }
+            Network.match_inventory_slot(loot, wanted, mut left, inv.equipment[e], mut missing)
+        }
+        return left.is_empty()
+    }
+
+    fn match_inventory_slot(loot: Loot, wanted: List<Tag>, left: mut List<usize>, stack: Tag?, missing: mut List<String>) {
+        if stack == none { return }
+        // One stack can meet several predicates. Keep the rest in order so later slots
+        // report unsupported predicates in the same order too.
+        var kept = 0usize
+        for i in 0..left.len() {
+            let at = left[i]
+            if not item_may_hold(wanted[at], stack) or not item_holds(loot, wanted[at], stack, mut missing) {
+                left[kept] = at
+                kept += 1
+            }
+        }
+        left.truncate(kept)
     }
 
     // `CriteriaTriggers.CONSUME_ITEM.trigger` for the player, who used up `stack` (CAL-164).
@@ -185196,6 +185199,7 @@ impl Network {
         self.agents_waker = none
         if let players = mut self.agent_players { players.stop() }
         self.agent_players = none
+        self.agent_leaves = []
     }
 
     // --- AI agents (CAL-3518) ---
@@ -185237,7 +185241,41 @@ impl Network {
             if not self.halted and unsafe { Instant.now() }.nanos_since(began) >= AGENTS_NS { break }
         }
         self.answer_agents()
-        while let (number, a) = self.agent_played() { self.tell_agents(ToManagement.Answered(number, a.copy())) }
+        while let (number, a) = self.agent_played() {
+            if let at = self.agent_leaves.position(|l| l.0 == number) { self.agent_leaves[at].2 = some(a.copy()) } else { self.tell_agents(ToManagement.Answered(number, a.copy())) }
+        }
+        self.answer_leaves()
+    }
+
+    // Answers each `leave_game` once the player is out of the game. Its client closes its own end of
+    // the connection first, and an agent that joined again before the server saw that was told that its
+    // player is in the game already (CAL-3881). It's the tick that sees a player out, so `calcite.calx`
+    // calls this after each as well.
+    pub fn answer_leaves(mut self) {
+        if self.agent_leaves.is_empty() { return }
+        var left: List<(u64, List<Conn>, AgentAnswer?)> = []
+        let leaves = self.agent_leaves.copy()
+        for (number, conns, said) in leaves {
+            if let a = said {
+                if not conns.any(|c| self.owns(c)) {
+                    self.tell_agents(ToManagement.Answered(number, a.copy()))
+                    continue
+                }
+            }
+            left.push((number, conns.copy(), said.copy()))
+        }
+        self.agent_leaves = left
+    }
+
+    // The connections the agent `name`'s player has, each till a tick has seen it out.
+    fn agent_connections(self, name: String) -> List<Conn> {
+        var all: List<Conn> = []
+        for held in self.connections {
+            let kept = held else continue
+            let c = kept.value else continue
+            if c.agent == some(name.copy()) { all.push(c.conn) }
+        }
+        return all
     }
 
     fn agent_played(mut self) -> (u64, AgentAnswer)? {
@@ -185257,8 +185295,10 @@ impl Network {
     // One of the tools of an agent's player (CAL-3710), or none where its client answers it.
     fn agent_plays(mut self, call: AgentCall) -> AgentAnswer? {
         if call.tool != "join_game" {
+            let conns = if call.tool == "leave_game" { self.agent_connections(call.agent) } else { [] }
             if let players = mut self.agent_players {
                 players.ask(call)
+                if call.tool == "leave_game" { self.agent_leaves.push((call.number, conns, none)) }
                 return none
             }
             return some(AgentAnswer.Failed(String("Your player isn't in the game. Join it with join_game")))
