@@ -204,7 +204,7 @@ z = 0.5
 yaw = 90
 ```
 
-Zapisz w pliku identyfikator wymiaru. Pobierz go przez `NamedLocation.capture(ctx, at)`, a gdy potrzebujesz położenia, znajdź wczytany świat przez `resolve(ctx)`. Wyszukiwanie nigdy nie wczytuje świata. W tej samej migawce funkcje `set_rgb`, `set_block_pos`, `set_vector` i `set_location` zastępują w pamięci całe wybrane ustawienie.
+Zapisz pełny identyfikator wymiaru w polu `world`. Wyszukiwanie wymaga dokładnej zgodności nazwy. Dla Nadziemia użyj `minecraft:overworld`. Skrócona nazwa `overworld` nie zostanie rozpoznana. Pobierz go przez `NamedLocation.capture(ctx, at)`, a gdy potrzebujesz położenia, znajdź wczytany świat przez `resolve(ctx)`. Wyszukiwanie nigdy nie wczytuje świata. W tej samej migawce funkcje `set_rgb`, `set_block_pos`, `set_vector` i `set_location` zastępują w pamięci całe wybrane ustawienie.
 
 ```calx
 import calcite.configuration.{NamedLocation, Section, quote}
@@ -215,6 +215,19 @@ fn destination(settings: Section, name: String) -> NamedLocation? ! String {
 ```
 
 Gdy rejestry przedmiotów są dostępne, `settings.get_item(ctx, "reward")` odczytuje cały stos z jednego ciągu SNBT. Przed zmianą migawki `settings.set_item(ctx, "reward", item)` sprawdza, czy zapisanie i ponowne odczytanie stosu zachowuje jego zawartość. Oba wywołania używają mechanizmów sprawdzania przedmiotów hosta i ograniczają tekst SNBT do 2 MiB. Nie zmieniają ekwipunku.
+
+Jeśli brak ustawienia przedmiotu, odczyt zwraca `none`. Błędy typu `String` wskazują ścieżkę i przyczynę niepowodzenia podczas analizy lub weryfikacji. Limit 64 poziomów zagnieżdżenia kontenerów dotyczy całego stosu, w tym korzenia i komponentów.
+
+```calx
+import calcite.{RegionCtx}
+import calcite.configuration.{Section}
+
+fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: i32) ! String {
+    var item = try settings.get_item(ctx, path) else return
+    item.set_amount(count)
+    try settings.set_item(ctx, path, item)
+}
+```
 
 ## Ustawienia ukrywania rud na serwerze {#server-ore-settings}
 

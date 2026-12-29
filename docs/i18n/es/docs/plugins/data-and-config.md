@@ -204,7 +204,7 @@ z = 0.5
 yaw = 90
 ```
 
-Guarda el ID de la dimensión en el archivo. Usa `NamedLocation.capture(ctx, at)` para obtenerlo y `resolve(ctx)` para buscar el mundo cargado cuando necesites la ubicación. La búsqueda nunca carga un mundo. En la misma instantánea, `set_rgb`, `set_block_pos`, `set_vector` y `set_location` reemplazan cada uno el ajuste completo en memoria.
+Guarda el ID completo de la dimensión en `world`. La búsqueda exige una coincidencia exacta. Para el mundo normal usa `minecraft:overworld`. El nombre abreviado `overworld` no se reconoce. Usa `NamedLocation.capture(ctx, at)` para obtenerlo y `resolve(ctx)` para buscar el mundo cargado cuando necesites la ubicación. La búsqueda nunca carga un mundo. En la misma instantánea, `set_rgb`, `set_block_pos`, `set_vector` y `set_location` reemplazan cada uno el ajuste completo en memoria.
 
 ```calx
 import calcite.configuration.{NamedLocation, Section, quote}
@@ -215,6 +215,19 @@ fn destination(settings: Section, name: String) -> NamedLocation? ! String {
 ```
 
 Cuando estén disponibles los registros de objetos, `settings.get_item(ctx, "reward")` lee una pila completa de una cadena SNBT. Antes de cambiar la instantánea, `settings.set_item(ctx, "reward", item)` comprueba que la pila se conserve al escribirla y volver a leerla. Ambas llamadas usan las comprobaciones de objetos del servidor y limitan el texto SNBT a 2 MiB. Ninguna modifica el inventario.
+
+Si falta el objeto, la lectura devuelve `none`. Los errores de tipo `String` indican la ruta y el problema de análisis o validación. El límite de 64 niveles de anidamiento de contenedores abarca toda la pila, incluida la raíz y sus componentes.
+
+```calx
+import calcite.{RegionCtx}
+import calcite.configuration.{Section}
+
+fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: i32) ! String {
+    var item = try settings.get_item(ctx, path) else return
+    item.set_amount(count)
+    try settings.set_item(ctx, path, item)
+}
+```
 
 ## Ajustes de ocultación de minerales del servidor {#server-ore-settings}
 

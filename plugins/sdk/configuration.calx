@@ -5,10 +5,10 @@ module configuration
 import abi
 import calcite.{AbiError, BlockPos, GlobalCtx, LOG_LEVEL_WARN, Location, STATUS_BAD_ARGUMENT, STATUS_BAD_UTF8, Vec3}
 import geometry.{finite}
-import item_nbt.{item_bytes, same_item_tag}
+import item_nbt.{item_bytes, item_size, same_item_tag}
 import items.{ItemEdit, edit_item}
 import kit.{Ctx, TickCtx, checked, one_tag}
-import std.nbt.{parse_snbt}
+import std.nbt.{Tag, parse_snbt}
 import std.toml.{Toml, parse as parse_toml, write as write_toml}
 
 // Bound recursion on constructed tables and paths as well as parsed arrays and inline tables.
@@ -223,25 +223,35 @@ impl Section {
 
     /// Read a complete stack from one SNBT string. The host validates the ID,
     /// count and components against the current registries. No inventory changes.
-    pub fn get_item<C: Ctx>(self, ctx: C, path: String) -> ItemEdit? ! AbiError {
-        let bad = AbiError { code: STATUS_BAD_ARGUMENT }
-        let ok(setting) = self.get_string(path) else fail bad
-        let text = setting else return none
-        if text.len() > MAX_STACK_TEXT { fail bad }
-        let ok(tag) = parse_snbt(text) else fail bad
-        return some(try edit_item(ctx, try item_bytes(tag)))
+    pub fn get_item<C: Ctx>(self, ctx: C, path: String) -> ItemEdit? ! String {
+        let setting = match self.get(path) {
+            ok(v) => v,
+            err(e) => fail "cannot read `{path}` ({e})",
+        }
+        let value = setting else return none
+        let text = value.as_str() else fail "`{path}` should be an SNBT string"
+        let tag = try stack_tag(path, text)
+        let ok(bytes) = item_bytes(tag) else fail "`{path}` exceeds the item size or depth limit"
+        return match edit_item(ctx, bytes) {
+            ok(item) => some(item),
+            err(e) => fail "`{path}` has an invalid item stack ({e.name()})",
+        }
     }
 
     /// Store the host-checked stack in the snapshot. Reject an encoding that
     /// cannot preserve every component, including the numeric tag types.
-    pub fn set_item<C: Ctx>(mut self, ctx: C, path: String, item: ItemEdit) ! AbiError {
-        let bad = AbiError { code: STATUS_BAD_ARGUMENT }
-        let tag = try one_tag(try item.build(ctx))
+    pub fn set_item<C: Ctx>(mut self, ctx: C, path: String, item: ItemEdit) ! String {
+        let bytes = match item.build(ctx) {
+            ok(data) => data,
+            err(e) => fail "cannot build the item at `{path}` ({e.name()})",
+        }
+        let ok(tag) = one_tag(bytes) else fail "malformed item NBT at `{path}`"
+        // Building checks the component patch. The reader checks the whole stack.
+        if let err(_) = item_size(tag) { fail "`{path}` exceeds the item size or depth limit" }
         let text = tag.to_snbt()
-        if text.len() > MAX_STACK_TEXT { fail bad }
-        let ok(back) = parse_snbt(text) else fail bad
-        if not same_item_tag(tag, back) { fail bad }
-        if let err(_) = self.set(path, Toml.Str(text)) { fail bad }
+        let back = try stack_tag(path, text)
+        if not same_item_tag(tag, back) { fail "the item at `{path}` cannot round-trip through SNBT" }
+        if let err(e) = self.set(path, Toml.Str(text)) { fail "cannot set `{path}` ({e})" }
     }
 
     pub fn get_strings(self, path: String) -> List<String>? ! String {
@@ -366,6 +376,14 @@ impl Section {
     pub fn write_defaults(self, ctx: GlobalCtx) ! AbiError {
         let ok(text) = self.encode(true) else fail AbiError { code: STATUS_BAD_ARGUMENT }
         try ctx.config_write_default(text)
+    }
+}
+
+fn stack_tag(path: String, text: String) -> Tag ! String {
+    if text.len() > MAX_STACK_TEXT { fail "`{path}` exceeds the 2 MiB SNBT text limit" }
+    return match parse_snbt(text) {
+        ok(tag) => tag,
+        err(e) => fail "invalid SNBT at `{path}` ({e})",
     }
 }
 

@@ -204,7 +204,7 @@ z = 0.5
 yaw = 90
 ```
 
-Lagre dimensjons-ID-en i filen. Bruk `NamedLocation.capture(ctx, at)` for å hente den og `resolve(ctx)` for å finne den innlastede verdenen når du trenger posisjonen. Oppslaget laster aldri inn en verden. I det samme øyeblikksbildet erstatter `set_rgb`, `set_block_pos`, `set_vector` og `set_location` hver sin innstilling i sin helhet i minnet.
+Lagre hele dimensjons-ID-en i `world`. Oppslaget krever at navnet stemmer nøyaktig. For oververdenen bruker du `minecraft:overworld`. Kortformen `overworld` gir ingen treff. Bruk `NamedLocation.capture(ctx, at)` for å hente den og `resolve(ctx)` for å finne den innlastede verdenen når du trenger posisjonen. Oppslaget laster aldri inn en verden. I det samme øyeblikksbildet erstatter `set_rgb`, `set_block_pos`, `set_vector` og `set_location` hver sin innstilling i sin helhet i minnet.
 
 ```calx
 import calcite.configuration.{NamedLocation, Section, quote}
@@ -215,6 +215,19 @@ fn destination(settings: Section, name: String) -> NamedLocation? ! String {
 ```
 
 Når gjenstandsregistrene er tilgjengelige, leser `settings.get_item(ctx, "reward")` en hel stabel fra én SNBT-streng. `settings.set_item(ctx, "reward", item)` sjekker at stabelen er den samme etter skriving og ny lesing før øyeblikksbildet endres. Begge kallene bruker vertens gjenstandskontroller og begrenser SNBT-teksten til 2 MiB. Ingen av dem endrer inventaret.
+
+Mangler innstillingen for gjenstanden, gir lesingen `none`. Feil av typen `String` angir stien og hva som gikk galt under tolkingen eller valideringen. Grensen på 64 nivåer med nøstede beholdere gjelder hele stabelen, inkludert roten og komponentene.
+
+```calx
+import calcite.{RegionCtx}
+import calcite.configuration.{Section}
+
+fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: i32) ! String {
+    var item = try settings.get_item(ctx, path) else return
+    item.set_amount(count)
+    try settings.set_item(ctx, path, item)
+}
+```
 
 ## Serverens innstillinger for å skjule malm {#server-ore-settings}
 

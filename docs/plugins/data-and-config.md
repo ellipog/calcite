@@ -204,7 +204,7 @@ z = 0.5
 yaw = 90
 ```
 
-Keep the dimension ID in the file. Use `NamedLocation.capture(ctx, at)` to record it and `resolve(ctx)` to find the loaded world when you need the location. The lookup never loads a world. The same snapshot supports `set_rgb`, `set_block_pos`, `set_vector` and `set_location`. Each replaces the whole setting in memory.
+Save the full dimension ID in `world`. Lookup matches the name exactly. For the Overworld use `minecraft:overworld`. The short name `overworld` will not resolve. Use `NamedLocation.capture(ctx, at)` to record it and `resolve(ctx)` to find the loaded world when you need the location. The lookup never loads a world. The same snapshot supports `set_rgb`, `set_block_pos`, `set_vector` and `set_location`. Each replaces the whole setting in memory.
 
 ```calx
 import calcite.configuration.{NamedLocation, Section, quote}
@@ -215,6 +215,19 @@ fn destination(settings: Section, name: String) -> NamedLocation? ! String {
 ```
 
 Once the item registries are available, `settings.get_item(ctx, "reward")` reads a complete stack from one SNBT string. `settings.set_item(ctx, "reward", item)` checks that the stack survives a round trip before changing the snapshot. Both use the host's item checks and limit SNBT text to 2 MiB. Neither changes an inventory.
+
+A missing item gives `none`. Errors are `String` values naming the path and the parsing or validation problem. The limit of 64 nested containers counts the whole stack, including its root and components.
+
+```calx
+import calcite.{RegionCtx}
+import calcite.configuration.{Section}
+
+fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: i32) ! String {
+    var item = try settings.get_item(ctx, path) else return
+    item.set_amount(count)
+    try settings.set_item(ctx, path, item)
+}
+```
 
 ## Server ore settings
 

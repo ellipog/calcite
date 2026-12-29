@@ -204,7 +204,7 @@ z = 0.5
 yaw = 90
 ```
 
-ファイルにはディメンション ID を保存します。`NamedLocation.capture(ctx, at)` で記録し、位置が必要なときに `resolve(ctx)` で読み込み済みのワールドを探します。検索時にワールドを読み込むことはありません。同じスナップショットで `set_rgb`、`set_block_pos`、`set_vector`、`set_location` を使うと、それぞれメモリ上の設定全体を置き換えます。
+`world` には完全なディメンション ID を保存します。検索には名前の完全一致が必要です。オーバーワールドには `minecraft:overworld` を使います。`overworld` だけでは解決できません。`NamedLocation.capture(ctx, at)` で記録し、位置が必要なときに `resolve(ctx)` で読み込み済みのワールドを探します。検索時にワールドを読み込むことはありません。同じスナップショットで `set_rgb`、`set_block_pos`、`set_vector`、`set_location` を使うと、それぞれメモリ上の設定全体を置き換えます。
 
 ```calx
 import calcite.configuration.{NamedLocation, Section, quote}
@@ -215,6 +215,19 @@ fn destination(settings: Section, name: String) -> NamedLocation? ! String {
 ```
 
 アイテムのレジストリが使えるようになると、`settings.get_item(ctx, "reward")` で 1 つの SNBT 文字列からスタック全体を読み取れます。`settings.set_item(ctx, "reward", item)` は書き出して読み直したスタックが同じことを確認してからスナップショットを変更します。どちらもホストのアイテム検証を使い、SNBT テキストは最大 2 MiB です。インベントリは変更しません。
+
+アイテムの設定がなければ `none` を返します。`String` 型のエラーにはパスと解析または検証に失敗した理由が含まれます。コンテナの入れ子はスタック全体で 64 階層までで、ルートとコンポーネントも数えます。
+
+```calx
+import calcite.{RegionCtx}
+import calcite.configuration.{Section}
+
+fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: i32) ! String {
+    var item = try settings.get_item(ctx, path) else return
+    item.set_amount(count)
+    try settings.set_item(ctx, path, item)
+}
+```
 
 ## サーバーの鉱石の非表示設定 {#server-ore-settings}
 

@@ -204,7 +204,7 @@ z = 0.5
 yaw = 90
 ```
 
-Spara dimensions-ID:t i filen. Använd `NamedLocation.capture(ctx, at)` för att hämta det och `resolve(ctx)` för att hitta den inlästa världen när du behöver platsen. Sökningen läser aldrig in en värld. I samma ögonblicksbild ersätter `set_rgb`, `set_block_pos`, `set_vector` och `set_location` hela den berörda inställningen i minnet.
+Spara hela dimensions-ID:t i `world`. Sökningen kräver en exakt matchning. Använd `minecraft:overworld` för övervärlden. Kortformen `overworld` ger ingen träff. Använd `NamedLocation.capture(ctx, at)` för att hämta det och `resolve(ctx)` för att hitta den inlästa världen när du behöver platsen. Sökningen läser aldrig in en värld. I samma ögonblicksbild ersätter `set_rgb`, `set_block_pos`, `set_vector` och `set_location` hela den berörda inställningen i minnet.
 
 ```calx
 import calcite.configuration.{NamedLocation, Section, quote}
@@ -215,6 +215,19 @@ fn destination(settings: Section, name: String) -> NamedLocation? ! String {
 ```
 
 När föremålsregistren är tillgängliga läser `settings.get_item(ctx, "reward")` en hel stapel ur en SNBT-sträng. Innan `settings.set_item(ctx, "reward", item)` ändrar ögonblicksbilden kontrollerar den att stapeln bevaras när den skrivs och läses tillbaka. Båda anropen använder värdens föremålskontroller och begränsar SNBT-texten till 2 MiB. Inget av dem ändrar inventariet.
+
+Om inställningen för föremålet saknas ger läsningen `none`. Fel av typen `String` anger sökvägen och vad som gick fel vid tolkningen eller valideringen. Gränsen på 64 nivåer med nästlade behållare gäller hela stapeln, inklusive roten och komponenterna.
+
+```calx
+import calcite.{RegionCtx}
+import calcite.configuration.{Section}
+
+fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: i32) ! String {
+    var item = try settings.get_item(ctx, path) else return
+    item.set_amount(count)
+    try settings.set_item(ctx, path, item)
+}
+```
 
 ## Serverns inställningar för att dölja malm {#server-ore-settings}
 

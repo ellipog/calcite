@@ -204,7 +204,7 @@ z = 0.5
 yaw = 90
 ```
 
-将维度 ID 保存在文件中。用 `NamedLocation.capture(ctx, at)` 记录它，需要位置时用 `resolve(ctx)` 查找已加载的世界。查找操作不会加载世界。对同一份快照调用 `set_rgb`、`set_block_pos`、`set_vector` 和 `set_location` 时，每次都会替换内存中的整个对应设置。
+在 `world` 中保存完整的维度 ID。查找时名称必须完全匹配。主世界应写作 `minecraft:overworld`，简写 `overworld` 无法解析。用 `NamedLocation.capture(ctx, at)` 记录它，需要位置时用 `resolve(ctx)` 查找已加载的世界。查找操作不会加载世界。对同一份快照调用 `set_rgb`、`set_block_pos`、`set_vector` 和 `set_location` 时，每次都会替换内存中的整个对应设置。
 
 ```calx
 import calcite.configuration.{NamedLocation, Section, quote}
@@ -215,6 +215,19 @@ fn destination(settings: Section, name: String) -> NamedLocation? ! String {
 ```
 
 物品注册表可用后，`settings.get_item(ctx, "reward")` 从一个 SNBT 字符串中读取完整的物品堆。`settings.set_item(ctx, "reward", item)` 会先确认写出并重新读取后物品堆仍保持原样，再修改快照。两者均使用宿主的物品检查，SNBT 文本上限为 2 MiB，且不会更改物品栏。
+
+物品设置缺失时返回 `none`。发生错误时，`String` 类型的错误信息会指出设置路径以及解析或校验失败的原因。容器最多可嵌套 64 层，计数包括整个物品堆的根标签和组件。
+
+```calx
+import calcite.{RegionCtx}
+import calcite.configuration.{Section}
+
+fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: i32) ! String {
+    var item = try settings.get_item(ctx, path) else return
+    item.set_amount(count)
+    try settings.set_item(ctx, path, item)
+}
+```
 
 ## 服务器的矿石隐藏设置 {#server-ore-settings}
 

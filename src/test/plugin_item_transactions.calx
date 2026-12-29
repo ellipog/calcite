@@ -69,12 +69,19 @@ fn ticket(ctx: RegionCtx, charges: i32, revision: i64) -> List<u8> {
     return pass.build(ctx)!
 }
 
+fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: i32) ! String {
+    var item = try settings.get_item(ctx, path) else return
+    item.set_amount(count)
+    try settings.set_item(ctx, path, item)
+}
+
 fn configured_items(ctx: RegionCtx) {
     var defaults = Section.new()
     let pass = edit_item(ctx, ticket(ctx, 2, 7))!
     defaults.set_item(ctx, "rewards.key", pass)!
     var cfg = Section.new()
     cfg.set_defaults(defaults)
+    set_reward_count(ctx, mut cfg, "missing", 2)!
     assert(cfg.get_item(ctx, "missing")! == none)
     let key = cfg.get_item(ctx, "rewards.key")!!
     assert(key.item_id() == "tickets:pass" and key.amount() == 1)
@@ -88,15 +95,54 @@ fn configured_items(ctx: RegionCtx) {
     let restored = Section.parse(saved)!.get_item(ctx, "rewards.key")!!
     assert(restored.item_id() == "minecraft:emerald" and restored.amount() == 3)
     assert(restored.component(ctx, "custom_data")! == gem.component(ctx, "custom_data")!)
-    gem.set_amount(0)
-    if let ok = cfg.set_item(ctx, "rewards.key", gem) { panic("saved an invalid count") }
+    let err(read_path) = cfg.get_item(ctx, "rewards.key.child") else panic("read through an item")
+    let err(write_path) = cfg.set_item(ctx, "rewards.key.child", pass) else panic("wrote through an item")
+    for reason in [read_path, write_path] {
+        assert(reason.contains("rewards.key.child") and reason.contains("table"), reason)
+    }
+
+    // The patch and custom_data use two containers. Saving the whole item adds a third.
+    for depth in [61usize, 62usize] {
+        let data = parse_snbt("\{nested:{"[".repeat(depth)}1{"]".repeat(depth)}\}")!
+        gem.set("custom_data", data)!
+        var edge = Section.new()
+        if depth == 61 {
+            edge.set_item(ctx, "reward", gem)!
+            assert(edge.get_item(ctx, "reward")!!.component(ctx, "custom_data")! == some(data.copy()))
+        } else {
+            let err(deep) = cfg.set_item(ctx, "rewards.key", gem) else panic("saved an unreadable stack")
+            assert(deep.contains("rewards.key") and deep.contains("depth"), deep)
+            edge.set("reward", Toml.Str(from_bytes(gem.build(ctx)!)!.to_snbt()))!
+            let err(limit) = edge.get_item(ctx, "reward") else panic("read an over-deep stack")
+            assert(limit.contains("reward") and limit.contains("depth"), limit)
+        }
+    }
+    assert(cfg.encode()! == saved)
+
+    // The double writes as a bare word, which the SNBT reader takes for a string.
+    var fields = LinkedMap<String, Tag>()
+    fields.insert("reading", Tag.Double(f64.NAN))
+    gem.set("custom_data", Tag.Compound(fields))!
+    let err(loss) = cfg.set_item(ctx, "rewards.key", gem) else panic("changed a double into a string")
+    assert(loss.contains("rewards.key") and loss.contains("round-trip"), loss)
+    assert(cfg.encode()! == saved)
+    let err(count) = set_reward_count(ctx, mut cfg, "rewards.key", 0) else panic("saved an invalid count")
+    assert(count.contains("rewards.key") and count.contains("bad_argument"), count)
     assert(cfg.encode()! == saved)
     for value in ["\{", "[]", "\{id:'minecraft:stone',count:0\}", "\{id:'minecraft:stone',Slot:4b\}"] {
         cfg.set("rewards.key", Toml.Str(String(value)))!
-        if let ok(_) = cfg.get_item(ctx, "rewards.key") { panic("accepted a malformed stack or used its default") }
+        let err(reason) = cfg.get_item(ctx, "rewards.key") else panic("accepted a malformed stack or used its default")
+        assert(reason.contains("rewards.key"), reason)
+        if value == "\{" {
+            let err(parse) = parse_snbt(String(value)) else panic("parsed an unfinished compound")
+            assert(reason.contains("{parse}"), reason)
+        } else {
+            assert(reason.contains("bad_argument"), reason)
+        }
     }
     cfg.set("rewards.key", Toml.Int(1))!
-    if let ok(_) = cfg.get_item(ctx, "rewards.key") { panic("read an integer as an item") }
+    let err(kind) = cfg.get_item(ctx, "rewards.key") else panic("read an integer as an item")
+    assert(kind.contains("rewards.key") and kind.contains("string"), kind)
     assert(cfg.remove("rewards.key")! and cfg.get_item(ctx, "rewards.key")!!.item_id() == "tickets:pass")
 }
 

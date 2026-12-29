@@ -204,7 +204,7 @@ z = 0.5
 yaw = 90
 ```
 
-Guarde o ID da dimensão no arquivo. Use `NamedLocation.capture(ctx, at)` para obtê-lo e `resolve(ctx)` para encontrar o mundo carregado quando precisar da localização. A busca nunca carrega um mundo. Na mesma captura, `set_rgb`, `set_block_pos`, `set_vector` e `set_location` substituem por inteiro o ajuste correspondente na memória.
+Guarde o ID completo da dimensão em `world`. A busca exige uma correspondência exata. Para o mundo normal, use `minecraft:overworld`. O nome abreviado `overworld` não será reconhecido. Use `NamedLocation.capture(ctx, at)` para obtê-lo e `resolve(ctx)` para encontrar o mundo carregado quando precisar da localização. A busca nunca carrega um mundo. Na mesma captura, `set_rgb`, `set_block_pos`, `set_vector` e `set_location` substituem por inteiro o ajuste correspondente na memória.
 
 ```calx
 import calcite.configuration.{NamedLocation, Section, quote}
@@ -215,6 +215,19 @@ fn destination(settings: Section, name: String) -> NamedLocation? ! String {
 ```
 
 Quando os registros de itens estiverem disponíveis, `settings.get_item(ctx, "reward")` lê uma pilha completa de uma string SNBT. Antes de alterar a captura, `settings.set_item(ctx, "reward", item)` verifica se a pilha é preservada ao gravá-la e lê-la novamente. As duas chamadas usam as verificações de itens do servidor e limitam o texto SNBT a 2 MiB. Nenhuma altera o inventário.
+
+Se o item não estiver configurado, a leitura retorna `none`. Os erros do tipo `String` indicam o caminho e o problema de análise ou validação. O limite de 64 níveis de aninhamento de contêineres vale para a pilha inteira, incluindo a raiz e os componentes.
+
+```calx
+import calcite.{RegionCtx}
+import calcite.configuration.{Section}
+
+fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: i32) ! String {
+    var item = try settings.get_item(ctx, path) else return
+    item.set_amount(count)
+    try settings.set_item(ctx, path, item)
+}
+```
 
 ## Configurações de minérios do servidor {#server-ore-settings}
 
