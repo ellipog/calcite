@@ -139,6 +139,10 @@ W trybie `mode: sidebar` możesz też podać do 15 wpisów w `entries` zamiast `
 
 Tryb `mode: team` obsługuje też pola `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`) i `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`) oraz flagi `friendly_fire` i `see_friendly_invisibles` zapisane jako bajty NBT (`0b` lub `1b`). Domyślne wartości to odpowiednio `always`, `always` i `0b` dla obu flag. Ustawienia te trafiają tylko do gracza, który widzi obiekt. Nie wpływają na obsługę kolizji ani walki po stronie serwera.
 
+Do tworzenia tablicy wyników służy `calcite.scoreboards`. Użyj `Sidebar.plain` do wyświetlenia prostych wierszy lub `SidebarRows.Entries`, aby ustawić wynik i format liczby dla każdego wpisu. Aby wyświetlić wyniki przy nazwach graczy, użyj `ScoreView` z `ScoreSlot.PlayerList` lub `ScoreSlot.BelowName`.
+
+Aby utworzyć drużynę, zacznij od `var team = TeamView.named("Blue")` i ustaw `team.members = some(["Alex"])`. Przekaż `VIRTUAL_KIND_SCOREBOARD` i `try team.spec()` do `virtual_create`. Pokaż drużynę graczowi za pomocą `virtual_show`. Aby ukryć nazwy nad głowami graczy, zdefiniuj `let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` i przekaż uchwyt wraz z `try patch.spec()` do `virtual_update`. Jeśli pominiesz `members`, Alex pozostanie w drużynie. Ustawienie `members: some(List<String>())` usuwa wszystkich członków z wirtualnej drużyny.
+
 Tryb `mode: hidden_players` przyjmuje w polu `players` listę maksymalnie 64 różnych identyfikatorów UUID graczy w postaci ciągów znaków. Gracz o danym UUID pozostaje ukryty na liście u odbiorcy, dopóki ukrywa go choć jeden widoczny dla odbiorcy obiekt. Dotyczy to również sytuacji, gdy ukryty gracz ponownie dołączy do gry. Ukrycie wpisu nie usuwa profilu ani nie wpływa na byt gracza czy jego skórkę. Ukrycie lub usunięcie ostatniego takiego obiektu albo przeładowanie jego wtyczki przywraca wpis. Po restarcie na gorąco wpisy ukryte przez załadowane wtyczki pozostają ukryte. Wracają te, które ukrywały wyłącznie wtyczki niezaładowane po restarcie.
 
 ## Wirtualne bloki {#fake-blocks}

@@ -338,6 +338,7 @@ Kommandon, strukturer och föremål lägger NBT i en blockentitet utan att fråg
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Skadar den, gör det som följer på en attack, ger eller tar bort en effekt, skickar dess händelse till klienter, svingar dess arm. |
 | `live_entity_hurt_animation` | Visar träffen direkt utan att orsaka skada. Tar samma argument som `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Att rida, vem som rider, var en ryttare sitter. |
+| `live_raider`, `live_raider_join`, `live_raider_leave` | Kontrollera `raid_status` innan du använder rädens id. Lämna den nuvarande räden innan du går med i en annan. Ange false till `live_raider_leave` för att en räd i närheten inte ska ta tillbaka angriparen. En skyddsregel vid angriparen eller rädens mitt kan hindra ändringen. |
 | `live_entity_stack`, `live_entity_stack_set` | Det som den håller, bär eller är, efter en `LIVE_SLOT_*`. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Det som klienter får veta om den: synkade värden, data när de börjar se den, ett eget spawnpaket från modden, synkade värden på entiteter som inte är pluginens. |
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Dess låda, ett block som den går igenom, och vad blocken som den är i gör med den. |
@@ -459,6 +460,7 @@ Båda kräver `modded_clients`. Den går ut när anropet är slut. Om anropet ta
 | `live_light`, `live_biome` | Ljus och biom på en position. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Ljud, partiklar, nivåhändelser och sprickor, för spelarna i närheten. |
 | `live_game_event`, `live_explode` | Säger till sculk-sensorer, utlöser en explosion. |
+| `live_minecart_explode` | Spränger en TNT-gruvvagn. Skadan tillskrivs `igniter`, eller med `none` den som tände stubinen. `speed` anges i block per tick, och `-1.0` använder vagnens egen horisontella hastighet. När `tnt_explodes` är avstängd ger anropet false och tar bara bort vagnar med tänd stubin. Skadehanterare kan köras men ingen nästlad `explosion`-händelse utlöses. |
 | `live_loot` | Slår en loot table. |
 | `live_portal_exit` | Vart en netherportal leder. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Mål på resultattavlan. |

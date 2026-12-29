@@ -338,6 +338,7 @@ Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine B
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Fügen Schaden zu, lösen die Folgen eines Angriffs aus, verleihen oder entfernen einen Effekt, senden ein Entitätsereignis an Clients oder lassen die Entität den Arm schwingen. |
 | `live_entity_hurt_animation` | Zeigt den Treffer sofort ohne Schaden. Die Argumente sind dieselben wie bei `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Steuern das Reiten und liefern Informationen zu Reitern und Sitzpositionen. |
+| `live_raider`, `live_raider_join`, `live_raider_leave` | Vor der Verwendung der Überfall-ID `raid_status` prüfen. Vor einem Wechsel erst den bisherigen Überfall verlassen. Mit false bei `live_raider_leave` holt ein naher Überfall den Angreifer nicht zurück. Eine Schutzregel beim Angreifer oder im Zentrum des Überfalls kann die Änderung verhindern. |
 | `live_entity_stack`, `live_entity_stack_set` | Lesen oder ändern über `LIVE_SLOT_*`, was die Entität hält, trägt oder selbst als Stapel darstellt. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Bestimmen, was Clients über die Entität erfahren. Dazu gehören synchronisierte Werte, Daten beim ersten Sichtkontakt, ein eigenes Spawn-Paket der Mod und synchronisierte Werte für fremde Entitäten. |
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Betreffen den Begrenzungsquader, einen Block, den die Entität durchquert, und die Wirkung der Blöcke, in denen sie sich befindet. |
@@ -459,6 +460,7 @@ Für beides brauchst du `modded_clients`. Der Server sendet die Nutzdaten nach E
 | `live_light`, `live_biome` | Ermitteln Licht und Biom an einer Position. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Übermitteln Spielern in der Nähe Geräusche, Partikel, Weltereignisse und Abbaurisse. |
 | `live_game_event`, `live_explode` | Benachrichtigen Sculk-Sensoren oder lösen eine Explosion aus. |
+| `live_minecart_explode` | Lässt eine TNT-Lore explodieren. Der Schaden wird `igniter` zugerechnet, bei `none` dem, der die Lore gezündet hat. `speed` gibt Blöcke pro Tick an, `-1.0` steht für die eigene horizontale Geschwindigkeit der Lore. Ist `tnt_explodes` aus, gibt der Aufruf false zurück und entfernt nur gezündete Loren. Schadenshandler können laufen. Ein verschachteltes `explosion`-Ereignis wird nicht ausgelöst. |
 | `live_loot` | Ermittelt zufällige Beute anhand einer Beutetabelle. |
 | `live_portal_exit` | Ermittelt das Ziel eines Netherportals. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Verwalten die Ziele und Punktestände der Anzeigetafel. |

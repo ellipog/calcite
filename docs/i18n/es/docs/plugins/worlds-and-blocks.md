@@ -895,6 +895,12 @@ Pide `commands`, `permissions`, `persistence` y `world_write`.
 
 Las llamadas de datos de entidades de bloque y chunks requieren una llamada normal de región y un chunk completo en ella. Las escrituras se aplican si la llamada termina bien; las lecturas ven los datos confirmados. El identificador devuelto por `chunk_at` se puede conservar entre llamadas. El de un evento de chunk solo es válido durante su callback. Cada lectura comprueba que el chunk siga completamente cargado en la región de quien llama. Lee el NBT de Anvil sin comprimir con `scratch_read` y libéralo con `scratch_free`.
 
+En una llamada de región o de `whole_world`, `calcite.chunk_view.ChunkView` guarda una copia de un chunk cargado. Usa `ChunkView.section(ctx, world, cx, sy, cz)` para una sección con `sy = y >> 4`. `ChunkView.capture(ctx, world, cx, cz)` lee todas las secciones en orden. Ninguna de las dos llamadas carga terreno. Si falla una lectura, se cancela la captura.
+
+`state(x, y, z)` y `biome(x, y, z)` usan X y Z locales de 0 a 15 y la Y del mundo. Devuelven `none` fuera de la copia. `section_non_air(sy)` cuenta los bloques que no son aire en la sección. `contains_state` y `contains_biome` buscan en la copia. Estas consultas no vuelven a leer el mundo.
+
+Para obtener las alturas de las columnas, pasa `some(HEIGHTMAP_WORLD_SURFACE)` como último argumento de `capture`. Esto añade 256 lecturas. `top_y(x, z)` devuelve la Y justo encima del bloque más alto que cumple la condición, o `none` si falta el mapa o la columna queda fuera del chunk.
+
 ## Reflejar y girar una selección {#mirror-and-rotate-a-selection}
 
 `blocks_transform(box, states, mirror, rotation)` toma los bytes que dio `blocks_read` para una caja, los refleja, luego los gira y devuelve bytes para `blocks_write`. Las escaleras, las puertas y similares giran con la caja, como en las estructuras de vanilla. No cambia ningún bloque. Las entidades de bloque y las entidades no están en los bytes, así que un cofre sale vacío.
